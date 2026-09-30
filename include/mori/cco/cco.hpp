@@ -554,11 +554,6 @@ struct ccoDevCommRequirements {
   // independent of the GDA QPs (CCO_TEAM_GDA peers index its team), or
   // CCO_PROXY_CONNECTION_FOLLOW_GDA (default).
   int proxyConnectionType;
-
-  // Minimum # of uint64 slots in the per-DevComm SDMA signal pool
-  // (sdma.signalBuf). The pool is max(lsaSize * sdmaNumQueue, this).
-  // 0 = no floor.
-  int sdmaSignalCount;
 };
 
 #define CCO_DEV_COMM_REQUIREMENTS_INITIALIZER                                      \
@@ -583,7 +578,6 @@ struct ccoDevCommRequirements {
       0,                                            /* proxyQueueCapacity */       \
       0,                                            /* proxyQpsPerPeer    */       \
       ::mori::cco::CCO_PROXY_CONNECTION_FOLLOW_GDA, /* proxyConnectionType*/       \
-      0,                                         /* sdmaSignalCount    */       \
   }
 
 /* ════════════════════════════════════════════════════════════════════════════
