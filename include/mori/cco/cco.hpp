@@ -391,7 +391,7 @@ struct ccoSdmaContext {
   // Written by a put's trailing ATOMIC (localSignal → own pool; remoteSignal →
   // peer's pool via peerSignalPtrs). Polled by waitSignal. Not used by quiet
   // (quiet drains via rptr/wptr).
-  uint64_t* signalBuf;        // [max(lsaSize * sdmaNumQueue, reqs.sdmaSignalCount)], local
+  uint64_t* signalBuf;        // [lsaSize * sdmaNumQueue], local
   uint64_t** peerSignalPtrs;  // [lsaSize], peer signalBuf base via IPC
 };
 
@@ -547,11 +547,6 @@ struct ccoDevCommRequirements {
   // independent of the GDA QPs (CCO_TEAM_GDA peers index its team), or
   // CCO_PROXY_CONNECTION_FOLLOW_GDA (default).
   int proxyConnectionType;
-
-  // Minimum # of uint64 slots in the per-DevComm SDMA signal pool
-  // (sdma.signalBuf). The pool is max(lsaSize * sdmaNumQueue, this).
-  // 0 = no floor.
-  int sdmaSignalCount;
 };
 
 #define CCO_DEV_COMM_REQUIREMENTS_INITIALIZER                                      \
@@ -576,7 +571,6 @@ struct ccoDevCommRequirements {
       0,                                            /* proxyQueueCapacity */       \
       0,                                            /* proxyQpsPerPeer    */       \
       ::mori::cco::CCO_PROXY_CONNECTION_FOLLOW_GDA, /* proxyConnectionType*/       \
-      0,                                         /* sdmaSignalCount    */       \
   }
 
 /* ════════════════════════════════════════════════════════════════════════════
