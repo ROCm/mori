@@ -17,7 +17,10 @@ selection. See [configuration](runtime-env-vars.md).
 A worker can disappear during descriptor handoff. Waiting indefinitely
 for that worker would also prevent unrelated users from shutting down.
 Conversely, closing a socket alone gives no evidence that an outstanding
-transfer has stopped touching the mapping. The [IPC tests](../../../tests/cpp/umbp/distributed/test_standalone_shm_ipc.cpp)
+transfer has stopped touching the mapping. A stopping server therefore lets
+its running data calls answer before gRPC may cancel anything: a cancelled
+call looks failed to a worker, which then reuses memory the server is still
+copying. The [IPC tests](../../../tests/cpp/umbp/distributed/test_standalone_shm_ipc.cpp)
 cover half-open connections, a deregistration race and writer progress.
 
 ## 6.3 Backend registration lifecycle
