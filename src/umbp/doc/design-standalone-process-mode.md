@@ -39,6 +39,12 @@ server may use the caller's memory until it answers. For the same reason a
 call that the server's death cuts off fails half a second later: remote data the
 server had asked its NIC for can still be on its way.
 
+One server serves an address. A second one, whether auto-start raced a
+supervisor or a restart came before the old server was gone, refuses to start
+instead of taking the sockets over and splitting the workers between the two.
+The lock is `<socket path>.lock`; it is let go when its holder exits, however
+it exits.
+
 ## 5.3 Shutdown
 
 A worker can disappear during descriptor handoff. Waiting indefinitely
