@@ -12,6 +12,12 @@ cannot configure a process that is already serving other workers. The
 [server parser](../standalone/bin/standalone_server_main.cpp) owns deployment
 selection. See [configuration](runtime-env-vars.md).
 
+One server serves an address. A second one, whether auto-start raced a
+supervisor or a restart came before the old server was gone, refuses to start
+instead of taking the sockets over and splitting the workers between the two.
+The lock is `<socket path>.lock`; it is let go when its holder exits, however
+it exits.
+
 ## 5.3 Shutdown
 
 A worker can disappear during descriptor handoff. Waiting indefinitely
