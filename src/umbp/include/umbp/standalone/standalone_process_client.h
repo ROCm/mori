@@ -153,6 +153,11 @@ class StandaloneProcessClient : public IUMBPClient {
   bool WaitReady(int timeout_ms);
   void MaybeAutoStart();
   std::string ClientId();
+  // Opens the lifeline the server reclaims this client's memory by, or
+  // replaces one the server closed. Call ahead of a registration, so that no
+  // exit after it goes unnoticed, with op_mutex_ held as Attach or
+  // RegisterMemory hold it.
+  void EnsureLifeline();
   void DeregisterMemoryLocked();
   bool RegisterDeviceMemory(uintptr_t ptr, size_t size, int device_id);
   // A HIP GEM allocator buffer: hands the server its dma-buf instead of an IPC handle.
@@ -211,6 +216,7 @@ class StandaloneProcessClient : public IUMBPClient {
   mutable std::shared_mutex op_mutex_;
   std::atomic<bool> closing_{false};
   bool closed_ = false;
+  int lifeline_fd_ = -1;  // see EnsureLifeline
   std::atomic<UMBPDeploymentMode> backend_mode_{UMBPDeploymentMode::StandaloneProcess};
   std::atomic<bool> supports_ranged_io_{false};
 

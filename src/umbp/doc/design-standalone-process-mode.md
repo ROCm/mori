@@ -56,5 +56,17 @@ The shared pool identifies a server. External KV identifies state held by
 an individual worker. Collapsing these identities could attribute one
 worker's blocks to a sibling. A heartbeat issued by the
 [identity client](../standalone/external_kv_identity_client.cpp) in a
-surviving server alone cannot establish that the worker is alive. Account
-for abnormal worker exit when interpreting external cache hits.
+surviving server alone cannot establish that the worker is alive; its
+[lifeline](#worker-exit) does.
+
+## Worker exit
+
+Before it registers memory a worker opens a lifeline, a connection to the
+descriptor socket that it holds for as long as it lives. The kernel closes it
+however the worker exits, and the server then releases what the worker had
+registered, as if it had deregistered. Otherwise the server's mapping would
+keep a dead worker's GPU memory allocated, so that an engine restarted on
+that GPU finds it taken, and the worker's external KV identity would go on
+heartbeating for blocks that are gone. A worker that forks shares its
+lifeline with the child: its exit is noticed once both have exited. An older
+server refuses the lifeline, and the worker goes on without one.
