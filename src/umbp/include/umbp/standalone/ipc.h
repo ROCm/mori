@@ -32,7 +32,11 @@ namespace mori::umbp::standalone {
 
 constexpr uint32_t kFdRegistrationMagic = 0x554d4250;  // "UMBP"
 constexpr uint32_t kFdRegistrationVersion = 1;
+// Preserve the deployed GEM v2 message; process-watch must not alias it.
 constexpr uint32_t kGpuFdRegistrationVersion = 2;
+constexpr uint32_t kWatchedFdRegistrationVersion = 3;
+constexpr uint32_t kProcessWatchVersion = 4;
+constexpr uint32_t kWatchedGpuFdRegistrationVersion = 5;
 constexpr size_t kClientIdBytes = 64;
 
 struct FdRegistrationMessage {
@@ -55,7 +59,7 @@ bool EnsureParentDirectory(const std::string& path, std::string* error = nullptr
 
 int SendFdRegistration(const std::string& socket_path, int fd, const std::string& client_id,
                        uintptr_t worker_base, size_t size, int timeout_ms, std::string* error,
-                       int device_id = -1);
+                       uint32_t version = kFdRegistrationVersion, int device_id = -1);
 int RecvFdRegistration(int socket_fd, FdRegistrationMessage* message, std::string* error);
 
 bool SendStatus(int socket_fd, int32_t status, std::string* error = nullptr);
