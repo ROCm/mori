@@ -351,27 +351,17 @@ def cross_dtype_hidden_dims(logical_hidden_dim, data_type, combine_data_type):
     )
 
 
-def cross_dtype_skip_reason(quant_type, data_type, combine_data_type):
-    """Return why a (quant, dispatch dtype, combine dtype) triple is unsupported.
+def cross_dtype_skip_reason(data_type, combine_data_type):
+    """Return why a (dispatch dtype, combine dtype) pair is unsupported.
 
     Returns ``None`` when the combination is expected to work. Centralized here
     so every kernel-type test file agrees on which cells of the matrix are
     legitimately out of scope rather than genuine failures.
-
-    Note that the FP8/FP4 quant types constrain the *combine* element type, not
-    the dispatch one: ``fp8_direct_cast`` casts the bf16 combine payload to FP8
-    on the wire and is orthogonal to what dispatch transported.
     """
     if _is_fp4x2_dtype(combine_data_type):
         # unpack-and-compare has no packed-FP4 reference; combine verification
         # early-returns, so such a case would assert nothing.
         return "packed FP4 combine output is not verifiable by this harness"
-    if quant_type == "fp8_direct_cast" and combine_data_type is not torch.bfloat16:
-        return "fp8_direct_cast requires a bfloat16 combine dtype"
-    if quant_type in ("fp8_blockwise", "fp4_blockwise") and (
-        data_type is not torch.bfloat16 or combine_data_type is not torch.bfloat16
-    ):
-        return f"{quant_type} requires bfloat16 dispatch and combine dtypes"
     return None
 
 
@@ -609,6 +599,11 @@ class EpDispatchCombineTestCase:
                     # the remaining tokens keep the selected routing.
                     indices[0, :] = -1
                     sentinel_slots = []
+                elif sentinel_pattern == "padded_tail":
+                    # Graph-padding style batch: every row at or past half the
+                    # count is a padding row routed entirely to -1.
+                    indices[n // 2 :, :] = -1
+                    sentinel_slots = []
                 elif sentinel_pattern == "every_other":
                     sentinel_slots = list(range(1, k, 2))
                 elif sentinel_pattern == "first_only":
@@ -816,9 +811,7 @@ class EpDispatchCombineTestCase:
                 result_match = bool((diff <= tol).all())
             else:
                 atol, rtol = 1e-2, 1e-2
-                if quant == "fp8_direct_cast":
-                    atol, rtol = 1e-1, 1e-1
-                elif quant == "fp8_blockwise":
+                if quant == "fp8_blockwise":
                     # FP8 E4M3 quantization can exceed 5% after combine accumulation.
                     atol, rtol = 7e-2, 7e-2
                 result_match = torch.allclose(
@@ -917,6 +910,36 @@ class EpDispatchCombineTestCase:
                 combine_output_weight,
                 combine_data_type=self.combine_data_type,
             )
+
+
+def check_dispatch_rows_routed_here(op, config, test_data, dispatch_recv_num_token):
+    """This rank receives exactly the source rows that route a valid expert to it.
+
+    A -1 routing id routes nowhere, so a padding row (every id -1) must reach no
+    rank, and a row whose only tie to this rank is a -1 slot must not reach it.
+    """
+    all_rank_num_token, all_rank_indices = test_data[0], test_data[1]
+    my_pe = config.rank
+    expected = set()
+    for src_rank in range(config.world_size):
+        n = int(all_rank_num_token[src_rank])
+        for t, ids in enumerate(all_rank_indices[src_rank][:n].cpu().tolist()):
+            if any(i >= 0 and i // config.num_experts_per_rank == my_pe for i in ids):
+                expected.add((src_rank, t))
+
+    got = [
+        op.decode_send_flat_idx(pos)
+        for pos in op.get_dispatch_src_token_pos().cpu().tolist()
+    ]
+    assert len(got) == int(dispatch_recv_num_token[0])
+    assert len(set(got)) == len(got), f"Rank[{my_pe}] received a source row twice"
+    stray = sorted(set(got) - expected)
+    missing = sorted(expected - set(got))
+    assert not stray and not missing, (
+        f"Rank[{my_pe}] received {len(got)} rows, expected {len(expected)}: "
+        f"{len(stray)} route nothing here (first: {stray[:4]}), "
+        f"{len(missing)} missing (first: {missing[:4]})"
+    )
 
 
 def check_local_expert_count(op, dispatch_indices, dispatch_recv_num_token):

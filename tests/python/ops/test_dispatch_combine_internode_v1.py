@@ -28,6 +28,7 @@ from tests.python.ops.dispatch_combine_test_utils import (
     cross_dtype_skip_reason,
     EpDispatchCombineTestCase,
     assert_worker_results,
+    check_dispatch_rows_routed_here,
     run_ep_dispatch_combine_test,
     run_ep_dispatch_local_expert_count_test,
 )
@@ -195,12 +196,11 @@ def test_dispatch_combine(
 # ---------------------------------------------------------------------------
 # Quantized / cross-dtype coverage for the InterNodeV1 kernels.
 #
-# The matrix above sweeps dtypes but leaves quant_type at its default (none)
-# and derives the combine element type from config.data_type, so the quantized
-# internode configurations the tuning matrix actually ships
-# (tools/run_all_internode_tuning.sh pairs v1 and v1_ll with FP4/FP8 dispatch
-# and a BF16 combine) had no correctness coverage at all. These tests add the
-# quant_type axis and an independent combine dtype.
+# The matrix above sweeps dtypes but derives the combine element type from
+# config.data_type, so the internode configurations the tuning matrix actually
+# ships (tools/run_all_internode_tuning.sh pairs v1 and v1_ll with FP4/FP8
+# dispatch and a BF16 combine) had no correctness coverage at all. These tests
+# add an independent combine dtype.
 # ---------------------------------------------------------------------------
 
 
@@ -215,7 +215,6 @@ def _test_dispatch_combine_cross_dtype(
     num_experts_per_rank,
     num_experts_per_token,
     gpu_per_node,
-    quant_type,
 ):
     dispatch_hidden_dim, combine_hidden_dim, _ = cross_dtype_hidden_dims(
         hidden_dim, data_type, combine_data_type
@@ -230,7 +229,6 @@ def _test_dispatch_combine_cross_dtype(
         num_experts_per_rank=num_experts_per_rank,
         num_experts_per_token=num_experts_per_token,
         gpu_per_node=gpu_per_node,
-        quant_type=quant_type,
         combine_data_type=combine_data_type,
     )
     run_ep_dispatch_combine_test(
@@ -251,7 +249,6 @@ def _test_dispatch_combine_cross_dtype(
 @pytest.mark.parametrize("max_num_inp_token_per_rank", (128,))
 @pytest.mark.parametrize("num_experts_per_rank", (32,))
 @pytest.mark.parametrize("num_experts_per_token", (8,))
-@pytest.mark.parametrize("quant_type", ("none", "fp8_direct_cast"))
 # gpu_per_node=8 keeps this on a single node; gpu_per_node=4 would additionally
 # route half the traffic over RDMA (see the note on test_dispatch_combine).
 @pytest.mark.parametrize("gpu_per_node", (8,))
@@ -265,10 +262,9 @@ def test_dispatch_combine_cross_dtype(
     max_num_inp_token_per_rank,
     num_experts_per_rank,
     num_experts_per_token,
-    quant_type,
     gpu_per_node,
 ):
-    skip = cross_dtype_skip_reason(quant_type, data_type, combine_data_type)
+    skip = cross_dtype_skip_reason(data_type, combine_data_type)
     if skip:
         pytest.skip(skip)
 
@@ -286,7 +282,6 @@ def test_dispatch_combine_cross_dtype(
                     num_experts_per_rank,
                     num_experts_per_token,
                     gpu_per_node,
-                    quant_type,
                 ],
             )
         )
@@ -367,10 +362,17 @@ def test_blockwise_combine_unsupported_internode(
 
 
 # ---------------------------------------------------------------------------
-# -1 routing sentinel tests (InterNodeV1, default dispatch/combine path)
+# -1 routing sentinel tests (InterNodeV1 and InterNodeV1LL)
 # gpu_per_node=4: 2 nodes × 4 GPUs — exercises RDMA send/recv with sentinels
 # gpu_per_node=8: 1 node × 8 GPUs — XGMI-only paths inside InterNodeV1
 # ---------------------------------------------------------------------------
+
+
+class _SentinelTestCase(EpDispatchCombineTestCase):
+    def check_dispatch_result(self, op, test_data, *args):
+        super().check_dispatch_result(op, test_data, *args)
+        # args[-1] is dispatch_recv_num_token.
+        check_dispatch_rows_routed_here(op, self.config, test_data, args[-1])
 
 
 def _test_dispatch_combine_sentinel(
@@ -402,13 +404,13 @@ def _test_dispatch_combine_sentinel(
     )
     run_ep_dispatch_combine_test(
         config,
-        EpDispatchCombineTestCase,
+        _SentinelTestCase,
         sentinel_pattern=sentinel_pattern,
     )
 
 
 @pytest.mark.parametrize("world_size", (8,))
-@pytest.mark.parametrize("kernel_type", ("internode_v1",))
+@pytest.mark.parametrize("kernel_type", ("internode_v1", "internode_v1_ll"))
 @pytest.mark.parametrize("data_type", (torch.bfloat16,))
 @pytest.mark.parametrize("hidden_dim", (4096,))
 @pytest.mark.parametrize("max_num_inp_token_per_rank", (1, 32))
@@ -417,7 +419,7 @@ def _test_dispatch_combine_sentinel(
 @pytest.mark.parametrize("gpu_per_node", (4, 8))
 @pytest.mark.parametrize(
     "sentinel_pattern",
-    ("every_other", "first_only", 1),
+    ("unrouted_token", "padded_tail", "every_other", "first_only", 1),
 )
 def test_dispatch_combine_minus_one_sentinel(
     torch_dist_process_manager,
@@ -431,7 +433,7 @@ def test_dispatch_combine_minus_one_sentinel(
     gpu_per_node,
     sentinel_pattern,
 ):
-    """InterNodeV1 dispatch + combine must skip -1 routing sentinel entries."""
+    """InterNodeV1(LL) dispatch + combine must skip -1 routing sentinel entries."""
     for _ in range(world_size):
         torch_dist_process_manager.task_queue.put(
             (
