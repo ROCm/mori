@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -392,6 +393,39 @@ TEST(SdmaEnginePlan, Gfx1250GrowthStaysInBlock) {
           if (d == src) continue;
           EXPECT_TRUE(engines.insert(s.ch[d][(d + o) % n]).second)
               << w << " GPUs, " << counts.front() << " then " << n << ", src " << src;
+        }
+      }
+    }
+  }
+}
+
+// gfx1250, a link mask that is not a multiple of the block (a partial mask): links
+// take whole blocks of it, so two peers share a block or none of it.
+TEST(SdmaEnginePlan, Gfx1250PartialMaskKeepsWholeBlocks) {
+  for (uint32_t m : {0x3fffu, 0xfffcu, 0x0fffu, 0x03ffu}) {
+    auto mask = [m](int, int) { return m; };
+    for (int w : {2, 3, 4}) {
+      for (int n : {4, 8}) {
+        for (int src = 0; src < w; ++src) {
+          Source s(kGfx1250);
+          ASSERT_TRUE(ConnectJob(s, src, Range(0, w), {n}, mask, NoOam));
+          std::vector<std::set<uint32_t>> peers;
+          for (const auto& [dst, engines] : s.ch) {
+            if (dst == src) continue;
+            for (uint32_t e : engines) EXPECT_TRUE(m & (1u << e)) << "engine " << e;
+            peers.emplace_back(engines.begin(), engines.end());
+          }
+          for (size_t a = 0; a < peers.size(); ++a) {
+            for (size_t b = a + 1; b < peers.size(); ++b) {
+              std::vector<uint32_t> both;
+              std::set_intersection(peers[a].begin(), peers[a].end(), peers[b].begin(),
+                                    peers[b].end(), std::back_inserter(both));
+              EXPECT_TRUE(both.empty() || peers[a] == peers[b])
+                  << std::hex << "mask 0x" << m << std::dec << ", " << w << " GPUs, " << n
+                  << " channels, src " << src << ": peers share " << both.size()
+                  << " engines of their blocks";
+            }
+          }
         }
       }
     }

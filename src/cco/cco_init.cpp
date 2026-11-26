@@ -1704,14 +1704,16 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
                     reqs->version, CCO_API_VERSION);
   }
 
-  // Comm SDMA queues from reqs.sdmaQueueCount (0 = env default), set up before
-  // anything is allocated. When SDMA is in play the ranks then compare counts, and
-  // all fail here if one could not create its queues, a node's ranks differ (a
-  // retry after such a failure), or nodes disagree on having queues at all (the
-  // signal pool below is exchanged over the whole comm).
+  // Comm SDMA queues from reqs.sdmaQueueCount (0 = none), set up before anything
+  // is allocated. When the count asks for queues the ranks then compare what they
+  // got, and all fail here if one could not create its queues, a node's ranks
+  // differ (a retry after such a failure), or nodes disagree on having queues at
+  // all (the signal pool below is exchanged over the whole comm). The gate is the
+  // count, an argument every rank passes alike, not per-process state such as
+  // MORI_ENABLE_SDMA, so every rank enters this Allgather or none does.
   int sdmaQueues =
       ccoSdmaSetupCommQueues(comm, reqs->sdmaQueueCount) == 0 ? comm->sdmaNumQueue : -1;
-  if (reqs->sdmaQueueCount > 0 || comm->ctx->IsSdmaEnabled()) {
+  if (reqs->sdmaQueueCount > 0) {
     std::vector<int> sdmaQueuesAll(comm->worldSize, 0);
     comm->bootNet->Allgather(&sdmaQueues, sdmaQueuesAll.data(), sizeof(int));
     std::string why;

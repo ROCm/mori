@@ -40,13 +40,15 @@
 //   - A partition mode without xGMI engines (CPX) uses KFD's mask folded to even ids.
 // Gfx125x (gfx1250): all 16 engines are general and every link may use them all.
 //   One engine cannot fill a link there, so a link's queues spread over
-//   consecutive engines. Links take aligned blocks of bit_ceil(queues) engines, so
-//   AsyncLL's queue (destPe + offset) % n gives distinct peers distinct engines.
+//   consecutive engines. Links take aligned, whole blocks of bit_ceil(queues) engines
+//   of their KFD mask (two links share a block or none of it), so AsyncLL's queue
+//   (destPe + offset) % n gives distinct peers distinct engines.
 //   The block is sized by the link's first connect; queues added later wrap over it.
 // Generic (any other arch): KFD's mask, channel c on engine c % n, as before.
-// In every class a queue that cannot be created marks its engine full and the next
-// candidate is tried; queue counts only order the candidates, because KFD's slots
-// are shared with ROCr and other processes.
+// In every class a queue KFD refuses for lack of slots (NO_MEMORY, OUT_OF_RESOURCES)
+// marks its engine full and the next candidate is tried; any other refusal is an
+// error. Queue counts only order the candidates, because KFD's slots are shared
+// with ROCr and other processes.
 
 #include <algorithm>
 #include <array>
@@ -249,14 +251,17 @@ class SourcePlan {
       size_t block = 1;
       while (block < static_cast<size_t>(std::max(1, nRequested))) block <<= 1;
       block = std::min(block, n);
-      // Rank block starts by the load in the block, then links homed there.
+      // Rank block starts by the load in the block, then links homed there. Only
+      // whole blocks: with n not a multiple of block, a last start wrapping onto
+      // the first engines would partly overlap block 0. Leftover engines still
+      // take spills.
       size_t bestStart = 0;
       auto rank = [&](size_t start) {
         int load = 0;
-        for (size_t i = 0; i < block; ++i) load += Load(ring[(start + i) % n]);
+        for (size_t i = 0; i < block; ++i) load += Load(ring[start + i]);
         return std::make_tuple(load, linksOn_[ring[start]], start);
       };
-      for (size_t start = 0; start < n; start += block)
+      for (size_t start = 0; start + block <= n; start += block)
         if (rank(start) < rank(bestStart)) bestStart = start;
       linksOn_[ring[bestStart]]++;
       it = links_.emplace(dst, Link{ring[bestStart], 0, block}).first;

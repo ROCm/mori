@@ -404,7 +404,6 @@ bool AnvilLib::connect(int srcNode, int dstNode, int numChannels) {
   for (int c = static_cast<int>(channels.size()); c < numChannels; ++c) {
     std::unique_ptr<SdmaQueue> q;
     std::string tried;
-    bool noSlot = true;  // every refusal was KFD running out of queue slots
     for (uint32_t e : sp.Candidates(dstNode, loopback, c, numChannels, mask, oam)) {
       HSAKMT_STATUS st = HSAKMT_STATUS_SUCCESS;
       q = SdmaQueue::tryCreate(hsakmtNode, e, &st);
@@ -413,8 +412,15 @@ bool AnvilLib::connect(int srcNode, int dstNode, int numChannels) {
         MORI_APP_DEBUG("SDMA: node {} -> {} channel {} on engine {}", srcNode, dstNode, c, e);
         break;
       }
+      // Only a full engine is skipped for good; any other refusal is not something
+      // another engine fixes, so fail as before the plan.
+      if (st != HSAKMT_STATUS_NO_MEMORY && st != HSAKMT_STATUS_OUT_OF_RESOURCES) {
+        throw std::runtime_error(
+            fmt::format("SDMA: node {} engine {} refused a queue for node {} -> {} channel {} "
+                        "(status {})",
+                        srcNode, e, srcNode, dstNode, c, static_cast<int>(st)));
+      }
       sp.MarkFull(e);
-      noSlot &= st == HSAKMT_STATUS_NO_MEMORY || st == HSAKMT_STATUS_OUT_OF_RESOURCES;
       tried += fmt::format("{}{} (status {})", tried.empty() ? "" : ", ", e, static_cast<int>(st));
       MORI_APP_WARN(
           "SDMA: node {} engine {} refused a queue (status {}); node {} -> {} "
@@ -427,11 +433,10 @@ bool AnvilLib::connect(int srcNode, int dstNode, int numChannels) {
         if (sp.QueuesOn(e)) counts += fmt::format(" {}:{}", e, sp.QueuesOn(e));
       throw std::runtime_error(fmt::format(
           "SDMA queue exhausted [anvil.cpp]: node {} -> {} channel {} of {}, KFD mask {:#x}, "
-          "engines tried [{}], this process's queues per engine:{}{}",
-          srcNode, dstNode, c, numChannels, mask, tried, counts,
-          noSlot ? "; restart with fewer SDMA channels per peer (MORI_SDMA_NUM_CHANNELS, "
-                   "sdmaQueueCount): queues are freed only when the process exits"
-                 : ""));
+          "engines tried [{}], this process's queues per engine:{}; restart with fewer SDMA "
+          "channels per peer (MORI_SDMA_NUM_CHANNELS, sdmaQueueCount): queues are freed only "
+          "when the process exits",
+          srcNode, dstNode, c, numChannels, mask, tried, counts));
     }
     channels.push_back(std::move(q));
   }
