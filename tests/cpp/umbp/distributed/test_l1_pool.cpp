@@ -1051,7 +1051,8 @@ TEST_F(L1PartsTest, DetachReleasesEveryPart) {
 // decides what it refuses, drops and how much it holds.
 class FakeStore final : public BackingStore {
  public:
-  bool AddMemory(void* base, uint64_t bytes, int device, std::string* error) override {
+  bool AddMemory(void* base, uint64_t bytes, int device, std::string* error,
+                 const ExternalMemory* = nullptr) override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (refuse_memory) {
       *error = "injected";
@@ -1071,6 +1072,7 @@ class FakeStore final : public BackingStore {
     if (on_call) on_call();
     std::lock_guard<std::mutex> lock(mutex_);
     ++write_calls;
+    if (unknown_write) throw BackingStoreCompletionUnknown("");
     largest_write = std::max(largest_write, blocks.size());
     std::vector<bool> stored(blocks.size(), false);
     for (size_t i = 0; i < blocks.size(); ++i) {
@@ -1101,6 +1103,7 @@ class FakeStore final : public BackingStore {
     if (on_call) on_call();
     std::lock_guard<std::mutex> lock(mutex_);
     ++read_calls;
+    if (unknown_read) throw BackingStoreCompletionUnknown("");
     std::vector<bool> filled(blocks.size(), false);
     for (size_t i = 0; i < blocks.size(); ++i) {
       const Block& block = blocks[i];
@@ -1186,6 +1189,8 @@ class FakeStore final : public BackingStore {
   size_t largest_write = 0;
   size_t fragments_of_last_block = 0;
   size_t capacity = 0;  // objects; 0: no bound
+  bool unknown_write = false;
+  bool unknown_read = false;
   bool refuse_memory = false;
   bool refuse_writes = false;
   std::function<void()> on_call;       // on entry to Write, Read and Contains
@@ -1270,6 +1275,49 @@ class L1StoreTest : public L1PoolTest {
 
   std::shared_ptr<FakeStore> store;
 };
+
+TEST_F(L1StoreTest, UnknownStoreReadRetainsDestinationAndRegistration) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  const auto slots = manager->Allocate("p1", 1).slots;
+  ASSERT_EQ(slots.size(), 1u);
+  store->unknown_read = true;
+  FetchOptions options;
+  options.dst_slots = slots;
+  const auto result = manager->Fetch("p1", {"a"}, options);
+  EXPECT_FALSE(result.status.ok);
+  EXPECT_TRUE(result.completion_unknown);
+  EXPECT_TRUE(result.slots.empty());
+  EXPECT_TRUE(manager->HasPendingCopies());
+  EXPECT_FALSE(manager->Apply("p1", {{OpKind::kRelease, slots[0], ""}}).ok);
+  EXPECT_FALSE(manager->Detach("p1").ok);
+  EXPECT_EQ(store->removes, 0);
+}
+
+TEST_F(L1StoreTest, UnknownEvictionWriteRetainsSourceAndRegistration) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  store->unknown_write = true;
+  const auto result = manager->Allocate("p0", kSlots);
+  EXPECT_FALSE(result.status.ok);
+  EXPECT_TRUE(result.slots.empty());
+  EXPECT_TRUE(manager->HasPendingCopies());
+  EXPECT_FALSE(manager->Allocate("p0", 1).status.ok);
+  EXPECT_FALSE(manager->Detach("p0").ok);
+  EXPECT_EQ(store->removes, 0);
+}
+
+TEST_F(L1StoreTest, UnknownPublishWriteQuarantinesWithoutStoppingTheWorker) {
+  BringWriteThrough();
+  store->unknown_write = true;
+  const uint32_t slot = PublishHeld(0, "a", 1);
+  ASSERT_TRUE(Eventually([&] { return !manager->Apply("p0", {{OpKind::kHold, slot, ""}}).ok; }));
+  EXPECT_TRUE(manager->HasPendingCopies());
+  EXPECT_FALSE(manager->Detach("p0").ok);
+  manager->StopBackingStore();
+  EXPECT_EQ(store->removes, 0);
+}
 
 TEST_F(L1StoreTest, ContentAnEngineJustComputedIsNotWrittenToTheStore) {
   Bring();
@@ -2378,9 +2426,9 @@ TEST(L1ServiceTest, RoundTripsOverAUnixSocket) {
     }
     AllocateResult shard = client.Allocate("r0", 1, 1);
     ASSERT_TRUE(client.Apply("r0", {Op{OpKind::kPublish, shard.slots[0], "s"}}, 700).ok);
-    ASSERT_TRUE(client.Commit("r0", 700, 0).ok);
+    ASSERT_TRUE(client.Commit("r0", 700, 120000, 0).ok);
     EXPECT_TRUE(client.Fetch("r1", {"s"}).slots.empty());
-    ASSERT_TRUE(client.Commit("r0", 700, 1).ok);
+    ASSERT_TRUE(client.Commit("r0", 700, 120000, 1).ok);
     FetchResult both = client.Fetch("r1", {"s"});
     EXPECT_EQ(both.slots.size(), 1u);
     EXPECT_EQ(both.copied_bytes, 2 * (kUnitA + kUnitB));

@@ -155,6 +155,8 @@ class BackingStoreCompletionUnknown : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+struct ExternalMemory;
+
 class BackingStore {
  public:
   struct Fragment {
@@ -172,7 +174,8 @@ class BackingStore {
   virtual ~BackingStore() = default;
   // An allocation of a pool, on `device`, that later blocks point into. Called
   // once when a pool attaches the memory, never on the copy path.
-  virtual bool AddMemory(void* base, uint64_t bytes, int device, std::string* error) = 0;
+  virtual bool AddMemory(void* base, uint64_t bytes, int device, std::string* error,
+                         const ExternalMemory* external = nullptr) = 0;
   virtual void RemoveMemory(void* base) = 0;
   // Store every block under (`space`, key) and return once its bytes are out
   // of the pool. result[i]: block i is stored; a key already there counts.

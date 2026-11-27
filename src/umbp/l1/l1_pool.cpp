@@ -1679,7 +1679,7 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
   // allocation rather than fragment by fragment.
   if (ok && store != nullptr) {
     std::string why;
-    part.registered = store->AddMemory(part.base, bytes, device, &why);
+    part.registered = store->AddMemory(part.base, bytes, device, &why, adopt ? &external : nullptr);
     if (!part.registered) {
       MORI_UMBP_WARN(
           "[L1Pool] the backing store did not take pool={} part={}: {}; the pool's evicted "
@@ -2245,8 +2245,8 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id, const std::vecto
         break;
       }
       Slot& target = pool->slots[dst];
-      if (target.writers != 0 || target.pins != 0 ||
-          (api_->SupportsFabric() && target.content != nullptr)) {
+      if (api_->SupportsFabric() &&
+          (target.writers != 0 || target.pins != 0 || target.content != nullptr)) {
         result.status = Status::Error("fetch destination is indexed, pinned or being written");
         break;
       }

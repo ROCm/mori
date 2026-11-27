@@ -375,6 +375,16 @@ bool DistributedClient::RegisterMemory(uintptr_t ptr, size_t size, mori::io::Mem
       pool_client_->RegisterMemory(reinterpret_cast<void*>(ptr), size, loc, device, mode));
 }
 
+bool DistributedClient::RegisterFabricMemory(uintptr_t ptr, size_t size, int device,
+                                              const mori::io::MemoryDesc& exported) {
+  if (closing_) return false;
+  std::shared_lock lock(op_mutex_);
+  if (closed_) return false;
+  return pool_client_->RegisterMemory(reinterpret_cast<void*>(ptr), size,
+                                     mori::io::MemoryLocationType::GPU, device,
+                                     MemoryRegistration::kPinned, &exported);
+}
+
 void DistributedClient::DeregisterMemory(uintptr_t ptr) {
   SimCall call(sim_trace_.get(), "deregister_memory", 0, 0, -1);
   if (closing_) return;
@@ -559,7 +569,7 @@ bool DistributedClient::SupportsRangedIO() const {
   // touches an arena.  Requiring one there would make an embedded deployment
   // either report ranged I/O as unsupported or allocate two arenas it cannot
   // use.
-  if (local_only_) return true;
+  if (local_only_ || config_.distributed->io_engine.mode == UMBPTransferMode::kFabricStrict) return true;
   return !ranged_get_scratch_.empty() && !ranged_put_scratch_.empty();
 }
 

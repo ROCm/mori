@@ -505,6 +505,10 @@ std::vector<AllocateResult> PageBackend::BatchAllocate(
   for (size_t i = 0; i < entries.size(); ++i) {
     out[i] = AllocateLocked(entries[i].key, entries[i].size, entries[i].preferred_numa_node);
     if (out[i].outcome == AllocateOutcome::kSuccessAllocated) {
+      if (entries[i].hold_until_commit) {
+        pending_.at(out[i].slot_id).deadline = std::chrono::steady_clock::time_point::max();
+        out[i].pending_ttl_ms = 0;
+      }
       out[i].descs = BuildBufferDescsLocked(out[i].pages);
     }
   }
