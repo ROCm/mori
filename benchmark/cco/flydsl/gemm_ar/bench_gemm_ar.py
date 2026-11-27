@@ -334,6 +334,19 @@ def run(args) -> int:
         raise SystemExit(
             "--mode split-rccl moves bf16; --gather-dtype fp8 is SDMA only"
         )
+    if args.pipe_groups and (
+        args.mode != "fused-sdma"
+        or rs
+        or args.quant == "bf16"
+        or args.gather_dtype != "bf16"
+        or args.scatter_dtype != "bf16"
+        or args.fuse_reduce_push
+        or args.relaxed_rows
+    ):
+        raise SystemExit(
+            "--pipe-groups is for --mode fused-sdma, the all-reduce, an fp8 GEMM and "
+            "BF16 on both wire legs (no --fuse-reduce-push, no --relaxed-rows)"
+        )
     local_rank, rank, world_size, uid = _setup_distributed()
     if args.scatter_dtype == "fp8" and args.mode != "fused-sdma":
         raise ValueError("FP8 scatter experiment is wired only through fused-sdma")
@@ -493,6 +506,7 @@ def run(args) -> int:
                 atomic_order=args.atomic,
                 chunk_bands=args.chunk_bands,
                 relaxed_rows=args.relaxed_rows,
+                pipe_groups=args.pipe_groups,
             )
         if not args.raw_jit:
             gemm = _PinnedLaunch(gemm)
@@ -558,6 +572,7 @@ def run(args) -> int:
                 fuse_quantize=args.fuse_quantize,
                 fuse_reduce_push=args.fuse_reduce_push,
                 publish=args.publish,
+                pipe_groups=args.pipe_groups,
             )
             if not args.raw_jit:
                 orders = ("order", "fused_order", "rs_order", "fused_rs_order")
@@ -709,6 +724,7 @@ def run(args) -> int:
                 "fuse_quantize": args.fuse_quantize,
                 "fuse_reduce_push": args.fuse_reduce_push,
                 "publish": args.publish,
+                "pipe_groups": args.pipe_groups,
                 "gather_bands": args.gather_bands,
                 "sdma_queues": args.sdma_queues,
                 "atomic_order": args.atomic,
@@ -779,6 +795,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="experimental fixed bands per PUT, allowing a short final chunk",
     )
     p.add_argument("--relaxed-rows", action="store_true")
+    p.add_argument(
+        "--pipe-groups",
+        type=int,
+        default=0,
+        help="fused-sdma, BF16 wire: pipeline the reduce and the gather behind the "
+        "scatter in this many signal groups (GemmAllReduceOp's pipe_groups; 0 = off)",
+    )
     p.add_argument("--waves-per-eu", type=int, default=2)
     p.add_argument("--xcd-swizzle", type=int, default=0)
     p.add_argument(

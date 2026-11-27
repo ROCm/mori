@@ -108,7 +108,7 @@ from ._compat import (
 )
 from .kernels_lsa import _spin_until
 from ._gemm_a8w8_8wave import wait_barrier
-from .layout import PACK_BYTES
+from .layout import MAX_WORLD, PACK_BYTES
 from .kernels_fused import _acquire_peer_lock
 
 #: e4m3's largest finite magnitude. ``scale = amax / FP8_E4M3_MAX`` puts a row's
@@ -224,6 +224,7 @@ def build_sdma_phases(
     fuse_quantize: bool = False,
     fuse_reduce_push: bool = False,
     publish: str = "writethrough",
+    pipe_groups: int = 0,
 ):
     """Compile the phases separately, so the fused GEMM can reuse the tail.
 
@@ -270,6 +271,7 @@ def build_sdma_phases(
                 fuse_quantize,
                 fuse_reduce_push,
                 publish,
+                pipe_groups,
             )
         ).encode()
     ).hexdigest()[:16]
@@ -280,6 +282,15 @@ def build_sdma_phases(
         )
     if queues < 1:
         raise ValueError(f"queues must be >= 1, got {queues}")
+    if pipe_groups and (cfg.fp8_gather or cfg.fp8_scatter or fuse_reduce_push):
+        raise ValueError(
+            "pipe_groups is for the BF16 wire, and replaces fuse_reduce_push"
+        )
+    if pipe_groups and (pipe_groups > 4 or ws > 4 or cfg.packs_per_rank % pipe_groups):
+        raise ValueError(
+            f"pipe_groups={pipe_groups} must be <= 4 and divide the slice's packs, at "
+            f"world_size <= 4 (got {ws})"
+        )
     if cfg.fp8_scatter and (fuse_quantize or fuse_reduce_push):
         # These fused reducers still consume BF16 receive data. FP8 decoding
         # and scale application are implemented in the separate reduce only.
@@ -1166,6 +1177,125 @@ def build_sdma_phases(
             src_off_expr=lambda tid: fx.Int64(out_off + my_slice_off),
         )
 
+    # --- the reduce and the gather behind the scatter (``pipe_groups``) ------------
+    #
+    # The fused GEMM (compile_fused_gemm_scatter's ``pipe_groups``) posts each
+    # destination's chunks in chunk order and puts a remote signal on every group's
+    # last chunk, so signal_slot(src, 0) here counts the groups of my slice that
+    # ``src`` has landed. This kernel runs right after the GEMM: for each group it
+    # waits for every peer's signal, reduces those rows of my slice (write-through),
+    # and the block completing the group posts their gather to every peer on the same
+    # queue as the scatter. Each link goes from scatter bytes to gather bytes with no
+    # idle gap, no drain kernel and no barrier between the legs. The running signal
+    # totals are kept in ``consumed[src]`` (row 1 of the ``start`` array, which the
+    # push kernels leave alone) and advanced by the block that completes the last
+    # group. The end barrier (quiet, fence, flags) follows as its own kernel.
+    if pipe_groups:
+        pg_packs = part // pipe_groups
+        pg_bytes = pg_packs * PACK_BYTES
+        pg_ctr_off = cfg.gather_counter_off
+        consumed_off = start_off + 1 * MAX_WORLD * 4
+
+        @flyc.kernel(
+            name=f"mori_sdma_reduce_pipe_{specialization}",
+            known_block_size=[threads, 1, 1],
+        )
+        def reduce_pipe(dev_comm: Int64, win: Int64):
+            tid = fx.thread_idx.x
+            bid = fx.block_idx.x
+            w = cco.CachedWindow(win)
+            sdma = cco.DevComm(dev_comm).sdma()
+            srcs = [
+                create_buffer_resource_from_addr(
+                    wave_uniform_i64(w.lsa_ptr(rank, in_off + my_slice_off))
+                )
+            ] + [
+                create_buffer_resource_from_addr(
+                    wave_uniform_i64(
+                        w.lsa_ptr(rank, cfg.recv_slot_off((rank + j) % ws))
+                    )
+                )
+                for j in range(1, ws)
+            ]
+            out = create_buffer_resource_from_addr(
+                wave_uniform_i64(w.lsa_ptr(rank, out_off + my_slice_off))
+            )
+            ctr_base = fx.Int64(w.lsa_ptr(rank, pg_ctr_off))
+            lock_base = fx.Int64(w.lsa_ptr(rank, lock_off))
+            cons_base = fx.Int64(w.lsa_ptr(rank, consumed_off))
+            # A sender posts to this rank on its queue rank % queues (the scatter's
+            # dest % sdma_queues), so its remote signals land in that queue's slot.
+            sig_addrs = [
+                fx.Int64(
+                    sdma.signal_slot(fx.Int32((rank + j) % ws), fx.Int32(rank % queues))
+                )
+                for j in range(1, ws)
+            ]
+            cons_ptrs = [
+                signal_ptr(cons_base + fx.Int64(((rank + j) % ws) * 4))
+                for j in range(1, ws)
+            ]
+            gtid = bid * threads + tid
+            for g in range_constexpr(pipe_groups):
+                if tid == fx.Int32(0):
+                    for j in range_constexpr(ws - 1):
+                        want = fx.Int32(local_load_u32(cons_ptrs[j])) + fx.Int32(g + 1)
+                        _spin_until(signal_ptr(sig_addrs[j]), want)
+                fgpu.barrier()
+                base = g * pg_packs
+                for pk in range(gtid + base, base + pg_packs, red_blocks * threads):
+                    i32_off = pk * I32_PER_PACK
+                    acc = None
+                    for j in range_constexpr(ws):
+                        raw = fx.Vector(
+                            buffer_load(
+                                srcs[j],
+                                i32_off,
+                                vec_width=4,
+                                dtype=i32_type(),
+                                # landed during this kernel: skip this GPU's L2
+                                cache_modifier=CM_CACHED if j == 0 else CM_SC1,
+                            )
+                        )
+                        v = (
+                            raw.bitcast(fx.Float32)
+                            if elem_dtype is fx.Float32
+                            else raw.bitcast(elem_dtype).to(fx.Float32)
+                        )
+                        acc = v if acc is None else acc + v
+                    packed = (
+                        acc.bitcast(fx.Int32)
+                        if elem_dtype is fx.Float32
+                        else acc.to(elem_dtype).bitcast(fx.Int32)
+                    )
+                    buffer_store(packed, out, i32_off, cache_modifier=CM_SC0_SC1)
+                wait_barrier(0)
+                if tid == fx.Int32(0):
+                    ctr = signal_ptr(ctr_base + fx.Int64(g) * fx.Int64(4))
+                    seq = fx.Int32(atomic_add_u32(ctr, 1)) + fx.Int32(1)
+                    if seq % fx.Int32(red_blocks) == fx.Int32(0):
+                        for j in range_constexpr(1, ws):
+                            dest = (rank + j) % ws
+                            lock = signal_ptr(lock_base + fx.Int64(dest) * fx.Int64(4))
+                            _acquire_peer_lock(lock)
+                            sdma.put(
+                                dest,
+                                win,
+                                fx.Int64(out_off + my_slice_off + g * pg_bytes),
+                                win,
+                                fx.Int64(out_off + my_slice_off + g * pg_bytes),
+                                fx.Int64(pg_bytes),
+                                dest % fx.Int32(queues),
+                                coop=cco.CoopScope.THREAD,
+                                signal=False,
+                            )
+                            atomic_store_u32(lock, 0)
+                        if const_expr(g == pipe_groups - 1):
+                            # Every block read consumed[] before its first group;
+                            # advance the totals for the next call.
+                            for j in range_constexpr(ws - 1):
+                                atomic_add_u32(cons_ptrs[j], pipe_groups)
+
     # Barrier on the gather's signal row, no puts. The LSA pull needs every
     # peer's quantise to have landed before it reads, and a push kernel with no
     # puts is exactly that barrier.
@@ -1196,6 +1326,10 @@ def build_sdma_phases(
         "reduce": _phase(sdma_reduce, red_blocks, threads),
         "gather": _phase(gather, 1, PUSH_THREADS),
     }
+    if pipe_groups:
+        phases["reduce_pipe"] = _phase(reduce_pipe, red_blocks, threads)
+        # The gather's puts are already out: drain them and run the end barrier.
+        phases["pipe_drain"] = _phase(_push_kernel(end_off), 1, PUSH_THREADS)
     if fuse_reduce_push:
         phases["reduce_push"] = _phase(sdma_reduce_push, red_blocks, threads)
         # The puts are already out; this only drains the queues and runs the
@@ -1238,6 +1372,9 @@ def build_sdma_phases(
     #: The same sequence for the fused GEMM, which issued the scatter's puts from
     #: its own epilogue and only has to drain them.
     phases["fused_order"] = ("drain",) + tail
+    if pipe_groups:
+        # The scatter's drain and barrier are gone: the GEMM's signals replace them.
+        phases["fused_order"] = ("reduce_pipe", "pipe_drain")
     #: Reduce-scatter only: stop once my slice is reduced into
     #: ``output + rank*slice``. That slice is row band ``rank`` of the sum, which
     #: is what a sequence-parallel layer keeps, so the gather -- and with it any

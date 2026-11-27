@@ -349,6 +349,31 @@ def _option_constraint(
     return None
 
 
+def _pipe_constraint(
+    pipe_groups: int,
+    world_size: int,
+    quant: str,
+    scatter_dtype: str,
+    gather_dtype: str,
+) -> str | None:
+    """Why the op cannot run ``pipe_groups``, or None (always None when it is 0)."""
+    if not pipe_groups:
+        return None
+    if not isinstance(pipe_groups, int) or not 1 <= pipe_groups <= 4:
+        return f"pipe_groups must be 0 (off) or 1-4, got {pipe_groups!r}"
+    if quant == BF16_QUANT:
+        return (
+            "pipe_groups needs an fp8 quantisation: the BF16 GEMM has no pipe epilogue"
+        )
+    if scatter_dtype != "bf16" or gather_dtype != "bf16":
+        return "pipe_groups is for BF16 on both wire legs"
+    if world_size > 4:
+        # Its counters live in the gather's band counters: 4 group tickets and one
+        # posted-chunk count per destination.
+        return f"pipe_groups is for world_size <= 4, got {world_size}"
+    return None
+
+
 def _gemm_constraints(
     n: int, k: int, block_n: int, quant: str = "blockscale"
 ) -> str | None:
@@ -436,6 +461,7 @@ def supports(
     quant: str = "blockscale",
     scatter_dtype: str = "bf16",
     schedule: str = "default",
+    pipe_groups: int = 0,
 ) -> bool:
     """Whether this shape is *expressible*, which is not whether it is faster.
 
@@ -463,6 +489,8 @@ def supports(
     ):
         return False
     if m <= 0 or _gemm_constraints(n, k, block_n, quant) is not None:
+        return False
+    if _pipe_constraint(pipe_groups, world_size, quant, scatter_dtype, gather_dtype):
         return False
     try:
         planner = _Schedule(
@@ -703,6 +731,15 @@ class GemmAllReduceOp:
 
     The window cannot grow once allocated, so size ``m_max`` for the largest M
     the deployment will see, not for the first one it does.
+
+    ``pipe_groups`` (off by default; 1-4, BF16 on both wire legs, world_size <= 4)
+    pipelines the reduce and the gather behind the scatter. The GEMM posts every
+    destination's chunks in order and signals each of ``pipe_groups`` groups; one
+    kernel then reduces each group as it lands and posts its gather on the scatter's
+    own queue, with no drain kernel and no barrier between the legs. An M whose plan
+    cannot pipeline (relaxed rows, or chunk bands that do not divide) keeps the
+    default schedule. Measured on DeepSeek-V4.1-Flash ``wo_b`` at TP4: see the
+    README's "Pipelined reduce and gather".
     """
 
     #: Which of ``build_sdma_phases``' sequences this op runs: the split one is
@@ -729,6 +766,7 @@ class GemmAllReduceOp:
         max_shapes: int | None = None,
         scatter_dtype: str = "bf16",
         schedule: str = "default",
+        pipe_groups: int = 0,
     ):
         # Cleanup state before anything can raise. The rollback below calls
         # close(), which clears these; initialising them after the try block
@@ -755,6 +793,11 @@ class GemmAllReduceOp:
                 f"m_max and sdma_queues must both be >= 1; got m_max={m_max} "
                 f"sdma_queues={sdma_queues}"
             )
+        why = _pipe_constraint(
+            pipe_groups, comm.nranks, quant, scatter_dtype, gather_dtype
+        )
+        if why is not None:
+            raise ValueError(why)
         if comm.nranks < 1:
             raise ValueError("world_size must be positive")
         self._schedule = _Schedule(
@@ -798,6 +841,8 @@ class GemmAllReduceOp:
         #: dequantise, and it does not read the landed fp8 back out of HBM.
         #: Measured 957us against SDMA's 1019 on the fused layer.
         self.gather_transport = gather_transport
+        #: Groups of scatter chunks the pipelined reduce and gather work in; 0 = off.
+        self.pipe_groups = pipe_groups
         self.max_shapes = max_shapes
         self.m_max = padded_m(m_max, self.world_size, block_m)
         #: Which counter set each M uses, assigned in first-seen order. The sets
@@ -847,6 +892,7 @@ class GemmAllReduceOp:
         quant: str = "blockscale",
         scatter_dtype: str = "bf16",
         schedule: str = "default",
+        pipe_groups: int = 0,
     ) -> int:
         """Window bytes, using the same scheduling/capacity rules as the op.
 
@@ -857,6 +903,12 @@ class GemmAllReduceOp:
             raise ValueError(f"unknown quant={quant!r}")
         if schedule != "default" and k is None:
             raise ValueError("k is required for a non-default schedule")
+        # pipe_groups uses counters the window already has: checked, not sized.
+        why = _pipe_constraint(
+            pipe_groups, world_size, quant, scatter_dtype, gather_dtype
+        )
+        if why is not None:
+            raise ValueError(why)
         block_m = _default_block_m(quant) if block_m is None else block_m
         why = _tile_constraints(block_m, DEFAULT_BLOCK_N) or _quant_tile_constraint(
             quant, block_m
@@ -990,8 +1042,14 @@ class GemmAllReduceOp:
                 swap_ab=True,
                 permlane=True,
                 lane_transpose=True,
+                pipe_groups=self._pipe_groups_for(cfg, row_plan),
             )
-        parts = build_sdma_phases(cfg, self.rank, queues=self.sdma_queues)
+        parts = build_sdma_phases(
+            cfg,
+            self.rank,
+            queues=self.sdma_queues,
+            pipe_groups=self._pipe_groups_for(cfg, row_plan),
+        )
         # fused_order rather than a literal list: the fp8 wire inserts a
         # quantise and a dequantise around the gather, and a hardcoded
         # drain/reduce/gather would skip them and reduce into zeros.
@@ -1011,6 +1069,21 @@ class GemmAllReduceOp:
         )
         self._cache[row_plan] = hit
         return hit
+
+    def _pipe_groups_for(self, cfg: ArConfig, row_plan: _RowPlan) -> int:
+        """The signal groups this M's plan runs: the largest g <= ``pipe_groups``
+        that divides its chunks, or 0 where the plan cannot pipeline (relaxed rows,
+        chunk bands that do not divide, the BF16 GEMM), which keeps the default
+        schedule."""
+        if not self.pipe_groups or self.quant == BF16_QUANT or row_plan.relaxed_rows:
+            return 0
+        bands = row_plan.m_pad // self.world_size // self.block_m
+        if row_plan.chunk_bands and bands % row_plan.chunk_bands:
+            return 0
+        chunks = cfg.counter_chunks
+        return max(
+            g for g in range(1, min(self.pipe_groups, chunks) + 1) if chunks % g == 0
+        )
 
     def _output_view(self, cfg: ArConfig, m: int) -> torch.Tensor:
         """What :meth:`__call__` returns: the whole all-reduced ``[m, n]``."""
