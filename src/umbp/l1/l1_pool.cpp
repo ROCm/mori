@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -351,6 +352,10 @@ constexpr int kAheadRest = 9;
 // and the run of ones that have not at which it stops looking.
 constexpr size_t kFreshScan = 8192;
 constexpr size_t kFreshUnsettledRun = 64;
+// Cached slots `ReleaseToStore` walks before it gives the lock up, and one
+// line per this many keys the store said it dropped.
+constexpr size_t kReleaseSlice = 8192;
+constexpr uint64_t kStoreDropLogEvery = 65536;
 // How long the report of a stuck call tries for the pool manager's lock.
 constexpr int kLockProbes = 20;
 constexpr std::chrono::milliseconds kLockProbeGap{10};
@@ -409,6 +414,7 @@ BackingStoreOptions BackingStoreOptionsFromEnv() {
   options.ahead = EnvFraction("UMBP_L1_DRAM_AHEAD", 0.0);
   options.write_at_eviction = EnvCount("UMBP_L1_DRAM_WRITE_AT_EVICTION", 1) != 0;
   options.threads = std::max<uint32_t>(1, EnvCount("UMBP_L1_DRAM_THREADS", options.threads));
+  options.release_held = EnvCount("UMBP_L1_STORE_EVICT_HELD", 1) != 0;
   const char* write = std::getenv("UMBP_L1_DRAM_WRITE");
   if (write != nullptr && *write != '\0') {
     const std::string policy(write);
@@ -440,6 +446,12 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
       store_options_.write_at_eviction ? "at its eviction" : "only ahead of its eviction",
       store_options_.write_at_eviction && store_options_.ahead > 0 ? " and ahead of it" : "",
       store_options_.threads);
+  MORI_UMBP_INFO(
+      "[L1Pool] backing store eviction: a key the store drops while a pool holds it is written "
+      "again before its last L1 copy goes; keys the pools hold are {} to a store that must evict "
+      "(UMBP_L1_STORE_EVICT_HELD={})",
+      store_options_.release_held ? "named first" : "not named",
+      store_options_.release_held ? 1 : 0);
   if ((store_options_.ahead > 0 || store_options_.write_at_publish) && !store_worker_.joinable()) {
     stopping_ = false;
     store_worker_ = std::thread(&PoolManager::StoreWorker, this);
@@ -630,6 +642,7 @@ PoolManager::StoreCall PoolManager::StoreCallLocked(const Pool* pool) const {
   call.generation = pool->content_group->generation;
   call.space = pool->space_prefix + "/" + std::to_string(call.generation);
   call.threads = store_options_.threads;
+  call.drop_events = store_drop_events_;
   return call;
 }
 
@@ -721,7 +734,11 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
   // write. Not after a Clear, which moved the group to another key space:
   // what was just written is not where a fetch would look.
   if (pool->content_group != nullptr) {
-    const bool current = pool->content_group->generation == call.generation;
+    // Nor when the store reported an eviction while the write ran: it may
+    // have dropped what it had just taken, or answered for a key it was about
+    // to drop. Such a key is offered again, which costs the store a lookup.
+    const bool current = pool->content_group->generation == call.generation &&
+                         store_drop_events_ == call.drop_events;
     Content& content = pool->content_group->content;
     for (size_t i = 0; i < slots.size(); ++i) {
       const auto entry = content.find(slots[i].key);
@@ -737,10 +754,12 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
   if ((before + written) / kStoreLogEvery != before / kStoreLogEvery) {
     MORI_UMBP_INFO(
         "[L1Pool] backing store pool={} published={} offered={} written_at_eviction={} "
-        "written_ahead={} unstored={} loaded={} lost={} micros={}",
+        "written_ahead={} unstored={} loaded={} lost={} micros={} released_to_store={} "
+        "store_dropped_held={} store_dropped_keys={}",
         pool->id, pool->published_slots, pool->offered_slots, pool->written_back_slots,
         pool->written_ahead_slots, pool->unstored, pool->loaded_slots, pool->lost_slots,
-        pool->tier_micros);
+        pool->tier_micros, pool->store_released_slots, pool->store_dropped_held_slots,
+        pool->content_group == nullptr ? 0 : pool->content_group->store_dropped_keys);
   }
   return stored;
 }
@@ -754,17 +773,22 @@ void PoolManager::HolderLostLocked(Pool* pool, const Holders& holders) {
 }
 
 void PoolManager::MarkStoredLocked(Holders* holders) {
-  if (holders->stored) return;
+  // Not a key the store is about to drop, whatever it has just answered.
+  if (holders->stored || holders->dropping) return;
   for (const Holder& holder : *holders) --holder.pool->unstored;
   holders->stored = true;
 }
 
+void PoolManager::ClearStoredLocked(Holders* holders) {
+  if (!holders->stored) return;
+  for (const Holder& holder : *holders) ++holder.pool->unstored;
+  holders->stored = false;
+}
+
 void PoolManager::ForgetStoredLocked(Group* group) {
   for (auto& entry : group->content) {
-    Holders& holders = entry.second;
-    if (!holders.stored) continue;
-    for (const Holder& holder : holders) ++holder.pool->unstored;
-    holders.stored = false;
+    entry.second.dropping = false;
+    ClearStoredLocked(&entry.second);
   }
 }
 
@@ -786,6 +810,224 @@ auto PoolsAfter(Pools& pools, uint64_t serial) {
 }
 
 }  // namespace
+
+// --------------------------- the store's eviction -------------------------- //
+
+PoolManager::Group* PoolManager::GroupOfSpaceLocked(const std::string& space) {
+  for (auto& entry : pools_) {
+    const Pool* pool = entry.second.get();
+    if (!pool->bound || !BackedLocked(pool) || pool->content_group == nullptr) continue;
+    // The space is the prefix, a slash, the generation: compared in pieces,
+    // so that nothing is built for a pool of another space.
+    const std::string& prefix = pool->space_prefix;
+    if (space.size() <= prefix.size() + 1 || space[prefix.size()] != '/' ||
+        space.compare(0, prefix.size(), prefix) != 0) {
+      continue;
+    }
+    if (space.compare(prefix.size() + 1, std::string::npos,
+                      std::to_string(pool->content_group->generation)) == 0) {
+      return pool->content_group;
+    }
+  }
+  return nullptr;
+}
+
+std::vector<std::string> PoolManager::StoreSpaces() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<std::string> spaces;
+  for (const auto& entry : pools_) {
+    const StoreCall call = StoreCallLocked(entry.second.get());
+    if (call.store == nullptr || !entry.second->bound) continue;
+    if (std::find(spaces.begin(), spaces.end(), call.space) == spaces.end()) {
+      spaces.push_back(call.space);
+    }
+  }
+  return spaces;
+}
+
+void PoolManager::StoreWillDrop(const std::string& space, const std::vector<std::string>& keys) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ++store_drop_events_;
+  Group* group = GroupOfSpaceLocked(space);
+  if (group == nullptr) return;
+  for (const std::string& key : keys) {
+    const auto entry = group->content.find(key);
+    if (entry == group->content.end()) continue;
+    ClearStoredLocked(&entry->second);
+    entry->second.dropping = true;
+  }
+}
+
+void PoolManager::StoreDropped(const std::string& space, const std::vector<std::string>& keys,
+                               const std::vector<bool>& gone) {
+  bool unstored = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++store_drop_events_;
+    Group* group = GroupOfSpaceLocked(space);
+    if (group == nullptr) return;
+    const uint64_t before = group->store_dropped_keys;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const bool dropped = i >= gone.size() || gone[i];
+      if (dropped) ++group->store_dropped_keys;
+      const auto entry = group->content.find(keys[i]);
+      if (entry == group->content.end()) continue;
+      Holders& holders = entry->second;
+      holders.dropping = false;
+      if (!dropped) {
+        // The store kept it after all (a reader held it): it is there.
+        MarkStoredLocked(&holders);
+        continue;
+      }
+      ClearStoredLocked(&holders);
+      unstored = true;
+      // Held in L1: nothing is lost with it. Counted once, for the pool whose
+      // copy is the newest.
+      if (!holders.empty()) {
+        ++holders[holders.size() - 1].pool->store_dropped_held_slots;
+        ++group->store_dropped_held_keys;
+      }
+    }
+    if (group->store_dropped_keys / kStoreDropLogEvery != before / kStoreDropLogEvery) {
+      MORI_UMBP_INFO(
+          "[L1Pool] the backing store has dropped {} keys of space {}: {} of them a pool still "
+          "held (nothing lost; written again before their last L1 copy goes)",
+          group->store_dropped_keys, space, group->store_dropped_held_keys);
+    }
+  }
+  // What a pool holds unwritten again may be in the share the writer keeps
+  // written.
+  if (unstored) store_wake_.notify_one();
+}
+
+void PoolManager::StoreCleared() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++store_drop_events_;
+    for (auto& entry : groups_) ForgetStoredLocked(&entry.second);
+  }
+  MORI_UMBP_INFO("[L1Pool] the backing store was cleared: nothing the pools hold counts as stored");
+  store_wake_.notify_one();
+}
+
+void PoolManager::SetReleaseRest(std::chrono::milliseconds rest) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  release_rest_ = rest;
+}
+
+// Which of the store's keys it may drop for nothing: those a pool holds, the
+// most recently used first -- they stay in L1 the longest, so their copy in
+// the store is the one least likely to be asked for. A key named is no longer
+// counted as stored, so when its last L1 copy cools into the share the writer
+// ahead keeps written it is written again, as content never written is.
+//
+// Never from that share itself (the coldest slots of a pool, twice the
+// writer's fraction of it to leave the writer room): what is evicted from L1
+// next is what the store must go on holding.
+std::vector<PoolManager::StoreKeys> PoolManager::ReleaseToStore(uint64_t bytes, size_t max_keys) {
+  std::vector<StoreKeys> out;
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (!store_on_ || !store_options_.release_held || bytes == 0 || max_keys == 0) return out;
+  uint64_t wanted_bytes = bytes;
+  size_t wanted_keys = max_keys;
+  // Each pool an even share of what is still wanted, in turn; then, from the
+  // pools that had their share to give, what the others could not supply.
+  for (int pass = 0; pass < 3 && wanted_bytes != 0 && wanted_keys != 0; ++pass) {
+    struct Source {
+      std::string id;
+      uint64_t serial = 0;
+      uint64_t slot_bytes = 0;
+    };
+    std::vector<Source> sources;
+    const auto now = std::chrono::steady_clock::now();
+    for (Pool* pool : PoolsAfter(pools_, release_last_serial_)) {
+      if (!pool->bound || !BackedLocked(pool) || pool->content_group == nullptr) continue;
+      if (now < pool->release_not_before) continue;
+      uint64_t slot_bytes = 0;
+      for (const Part& part : pool->parts) {
+        for (const Region& region : part.layout.regions) slot_bytes += region.unit_bytes;
+      }
+      if (slot_bytes != 0) sources.push_back(Source{pool->id, pool->serial, slot_bytes});
+    }
+    if (sources.empty()) break;
+    for (size_t index = 0; index < sources.size() && wanted_bytes != 0 && wanted_keys != 0;
+         ++index) {
+      const Source& source = sources[index];
+      Pool* pool = FindLocked(source.id);
+      if (pool == nullptr || pool->serial != source.serial || !pool->bound) continue;
+      const size_t pools_left = sources.size() - index;
+      const uint64_t need = std::min<uint64_t>(
+          (wanted_bytes + source.slot_bytes - 1) / source.slot_bytes, wanted_keys);
+      const size_t share = static_cast<size_t>((need + pools_left - 1) / pools_left);
+      const size_t cached = pool->lru.size + pool->kept.size;
+      const size_t reserve =
+          static_cast<size_t>(std::ceil(2.0 * store_options_.ahead * pool->num_slots));
+      size_t walk_left = cached > reserve ? cached - reserve : 0;
+      StoreKeys keys;
+      keys.space = StoreCallLocked(pool).space;
+      keys.key_bytes = source.slot_bytes;
+      // From the hot end: `lru` backwards, then the copies set aside in `kept`.
+      bool in_kept = false;
+      uint32_t cursor = pool->lru.tail;
+      release_last_serial_ = pool->serial;
+      ++pool->busy;  // the pool stays while the lock is given up between slices
+      while (keys.keys.size() < share && walk_left != 0) {
+        size_t slice = 0;
+        while (keys.keys.size() < share && walk_left != 0 && slice < kReleaseSlice) {
+          if (cursor == kNoSlot) {
+            if (in_kept) {
+              walk_left = 0;
+              break;
+            }
+            in_kept = true;
+            cursor = pool->kept.tail;
+            continue;
+          }
+          Slot& s = pool->slots[cursor];
+          cursor = s.prev;
+          ++slice;
+          --walk_left;
+          if (s.content == nullptr || s.pins != 0) continue;
+          Holders& holders = s.content->second;
+          if (!holders.stored || holders.writing || holders.dropping) continue;
+          ClearStoredLocked(&holders);
+          ++pool->store_released_slots;
+          keys.keys.push_back(s.content->first);
+        }
+        if (keys.keys.size() >= share || walk_left == 0) break;
+        // Every call of every engine takes this lock: give it up between
+        // slices and come back to the same place, unless the slot there has
+        // moved on.
+        lock.unlock();
+        std::this_thread::yield();
+        lock.lock();
+        if (cursor != kNoSlot) {
+          const Slot& at = pool->slots[cursor];
+          if (at.state != SlotState::kCached || at.kept != in_kept) break;
+        }
+      }
+      --pool->busy;
+      idle_.notify_all();
+      // A pool that could not supply its share has nothing more to name for
+      // now: the walks that find nothing are not repeated at once.
+      if (keys.keys.size() < share) pool->release_not_before = now + release_rest_;
+      if (keys.keys.empty()) continue;
+      const uint64_t freed = keys.keys.size() * source.slot_bytes;
+      wanted_bytes -= std::min(wanted_bytes, freed);
+      wanted_keys -= std::min(wanted_keys, keys.keys.size());
+      auto same = std::find_if(out.begin(), out.end(), [&](const StoreKeys& other) {
+        return other.space == keys.space && other.key_bytes == keys.key_bytes;
+      });
+      if (same == out.end()) {
+        out.push_back(std::move(keys));
+      } else {
+        same->keys.insert(same->keys.end(), std::make_move_iterator(keys.keys.begin()),
+                          std::make_move_iterator(keys.keys.end()));
+      }
+    }
+  }
+  return out;
+}
 
 int PoolManager::WritePinnedLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
                                    const std::vector<StoreSlot>& slots) {
@@ -821,7 +1063,7 @@ PoolManager::WriterRound PoolManager::WriteFresh() {
     if (slot >= pool.slots.size()) return false;
     const Slot& s = pool.slots[slot];
     return s.content != nullptr && (s.state == SlotState::kHeld || s.state == SlotState::kCached) &&
-           !s.content->second.stored && !s.content->second.writing;
+           OfferableLocked(s.content->second);
   };
   for (Pool* pool : PoolsAfter(pools_, fresh_last_serial_)) {
     if (!pool->bound || !BackedLocked(pool)) {
@@ -936,10 +1178,7 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
         break;
       }
       --pass.budget;
-      if (s.pins != 0 || !Readable(*pool, s) || s.content->second.stored ||
-          s.content->second.writing) {
-        continue;
-      }
+      if (s.pins != 0 || !Readable(*pool, s) || !OfferableLocked(s.content->second)) continue;
       slots.push_back(StoreSlot{slot, s.content->first});
     }
     const auto walked_for = std::chrono::steady_clock::now() - started;
@@ -1285,8 +1524,10 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
     if (copies(s) > 1) ++pool->evicted_spare;
     if (victims != nullptr && NeedsWriteBackLocked(pool, s)) {
       // Content its owner is still writing cannot be read out: it is lost. So
-      // is content not written ahead when evictions do not wait for the store.
-      if (store_options_.write_at_eviction && Readable(*pool, s)) {
+      // is content not written ahead when evictions do not wait for the store,
+      // and content the store is dropping right now: it would answer that it
+      // has the key, and then not have it.
+      if (store_options_.write_at_eviction && Readable(*pool, s) && !s.content->second.dropping) {
         victims->push_back(StoreSlot{victim, s.content->first});
       } else {
         ++pool->lost_slots;
@@ -2119,7 +2360,10 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
       HolderAddedLocked(&entry->second);
       // What was just read from the store is there: evicting this copy, the
       // last one or not, writes nothing. Not so after a Clear during the read.
-      if (step.src == nullptr && store_generation_now == store_call.generation) {
+      // Nor when the store reported an eviction while the read ran: it may
+      // have dropped the key right after supplying it.
+      if (step.src == nullptr && store_generation_now == store_call.generation &&
+          store_drop_events_ == store_call.drop_events) {
         MarkStoredLocked(&entry->second);
       }
       count_source();
@@ -2252,6 +2496,10 @@ std::vector<PoolStats> PoolManager::Stats() const {
     stats.published_slots = pool.published_slots;
     stats.offered_slots = pool.offered_slots;
     stats.unstored_slots = pool.unstored;
+    stats.store_released_slots = pool.store_released_slots;
+    stats.store_dropped_held_slots = pool.store_dropped_held_slots;
+    stats.store_dropped_keys =
+        pool.content_group == nullptr ? 0 : pool.content_group->store_dropped_keys;
     out.push_back(std::move(stats));
   }
   std::sort(out.begin(), out.end(),

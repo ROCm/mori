@@ -181,6 +181,9 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
       out->set_published_slots(stats.published_slots);
       out->set_offered_slots(stats.offered_slots);
       out->set_unstored_slots(stats.unstored_slots);
+      out->set_store_released_slots(stats.store_released_slots);
+      out->set_store_dropped_held_slots(stats.store_dropped_held_slots);
+      out->set_store_dropped_keys(stats.store_dropped_keys);
     }
     return grpc::Status::OK;
   }
@@ -417,6 +420,9 @@ Status L1Client::Stats(std::vector<PoolStats>* out) {
     stats.published_slots = in.published_slots();
     stats.offered_slots = in.offered_slots();
     stats.unstored_slots = in.unstored_slots();
+    stats.store_released_slots = in.store_released_slots();
+    stats.store_dropped_held_slots = in.store_dropped_held_slots();
+    stats.store_dropped_keys = in.store_dropped_keys();
     out->push_back(std::move(stats));
   }
   return Status{};

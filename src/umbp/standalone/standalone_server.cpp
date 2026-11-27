@@ -712,6 +712,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     UnregisterAllExternalIdentities();
     // The pools stop writing evicted content to the store before it closes.
     if (l1_manager_) l1_manager_->StopBackingStore();
+    if (l1_manager_ && client_) client_->SetLocalEvictionHooks(LocalEvictionHooks{});
     {
       std::unique_lock<std::shared_mutex> lock(client_mu_);
       client_->Flush();
@@ -1384,6 +1385,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
           "evicted L1 slot the master routes to another node cannot be sent and is lost");
     }
     l1_manager_->SetBackingStore(std::make_shared<L1Store>(this), l1::BackingStoreOptionsFromEnv());
+    // The store evicts on its own: the pools hear what it drops, and name the
+    // keys they still hold for it to drop first.
+    const bool told = ConnectL1StoreEviction(client_.get(), l1_manager_);
+    MORI_UMBP_INFO("[StandaloneServer] this server's store {} the L1 pools what it evicts",
+                   told ? "tells" : "cannot tell");
     MORI_UMBP_INFO(
         "[StandaloneServer] L1 pools write their evicted last copies to this server's store "
         "({})",

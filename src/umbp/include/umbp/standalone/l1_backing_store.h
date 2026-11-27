@@ -70,4 +70,20 @@ std::shared_ptr<l1::BackingStore> MakeL1BackingStore(
 // are opaque bytes, so one that is not printable is written in hex.
 std::string L1StoreKey(const std::string& space, const std::string& key);
 
+// The pools' key behind a store key of one of `spaces`, and which space: the
+// reverse of `L1StoreKey`. False for a key that is in none of them: another
+// user's, or one of a key space a Clear left behind.
+bool SplitL1StoreKey(const std::string& store_key, const std::vector<std::string>& spaces,
+                     size_t* space, std::string* key);
+
+// Wire the eviction of the store behind `client` to the pools: the store tells
+// them what it is about to drop and what it dropped (`PoolManager::StoreWillDrop`
+// / `StoreDropped` / `StoreCleared`), and when it has to evict it asks them for
+// the keys they still hold, to drop those first (`PoolManager::ReleaseToStore`).
+// The store's watermarks, its eviction thread and the drops themselves are
+// unchanged; nothing is asked of a store placed on another node by a master.
+// False when the client has no store in this process to wire. The pools may go
+// before the client: the hooks then do nothing.
+bool ConnectL1StoreEviction(IUMBPClient* client, const std::shared_ptr<l1::PoolManager>& pools);
+
 }  // namespace mori::umbp::standalone

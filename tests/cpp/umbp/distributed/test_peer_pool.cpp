@@ -1764,6 +1764,113 @@ TEST(PeerPoolLocalEviction, RankedCandidatesGoFirstAndTheMediumCoversTheRest) {
   EXPECT_EQ(pool.LocalEvictionStats().master_keys, 2u);
 }
 
+TEST(PeerPoolLocalEviction, AnInProcessSourceIsAskedOnThePassAndUsedUntilItHasNothingLeft) {
+  // The L1 pools: the keys they still hold go before the medium's coldest,
+  // answer after answer, and the medium's order covers only the rest.
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  std::vector<std::string> held = {"k8", "k7", "k6"};  // most recently used first
+  std::atomic<int> queries{0};
+  pool.SetEvictionCandidateSource(
+      [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+        ++queries;
+        // One key an answer, slowly: the pass has nothing better to do than wait.
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        if (held.empty()) return std::nullopt;
+        std::vector<EvictionOffer> one = {{held.front(), 64}};
+        held.erase(held.begin());
+        return one;
+      },
+      /*in_process=*/true);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+
+  for (int i = 0; i < 9; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(dram->OwnedKeyCount(), 5u);
+  // Three from the source, in three answers; the fourth key is the medium's coldest.
+  for (const char* gone : {"k8", "k7", "k6", "k0"}) EXPECT_FALSE(dram->Contains(gone)) << gone;
+  for (int i = 1; i <= 5; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
+  EXPECT_EQ(queries.load(), 4)
+      << "asked again each time an answer ran out, once after the empty one";
+  EXPECT_EQ(pool.LocalEvictionStats().master_keys, 3u);
+}
+
+TEST(PeerPoolLocalEviction, AnObserverHearsOfEveryDropBeforeAndAfterAndOfAClear) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto* dram = registry.Get("dram");
+  std::mutex mutex;
+  std::vector<std::string> events;
+  PeerPool::DropObserver observer;
+  observer.will_drop = [&](const std::vector<std::string>& keys) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const std::string& key : keys) {
+      // Told before the key goes: it can still be read.
+      events.push_back("will " + key + (dram->Contains(key) ? " here" : " gone"));
+    }
+  };
+  observer.dropped = [&](const std::vector<std::string>& keys, const std::vector<bool>& gone) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      events.push_back("did " + keys[i] + (gone[i] ? " gone" : " kept") +
+                       (dram->Contains(keys[i]) ? " here" : ""));
+    }
+  };
+  observer.cleared = [&] {
+    std::lock_guard<std::mutex> lock(mutex);
+    events.push_back("cleared");
+  };
+  pool.SetDropObserver(observer);
+  const auto seen = [&] {
+    std::lock_guard<std::mutex> lock(mutex);
+    return events;
+  };
+
+  for (int i = 0; i < 4; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));  // the write's lease lapses
+  // An explicit eviction, of one key held and one that is not there.
+  pool.Evict(std::vector<std::string>{"k1", "missing"}, PoolEvictMode::kReclaim);
+  EXPECT_EQ(seen(), (std::vector<std::string>{"will k1 here", "did k1 gone"}));
+
+  // A key a reader holds is named, and reported kept.
+  {
+    const auto reading = pool.BatchResolve({"k2"}, false);
+    ASSERT_TRUE(reading.front().resolved.found);
+    pool.Evict(std::vector<std::string>{"k2"}, PoolEvictMode::kReclaim);
+    EXPECT_EQ(seen().back(), "did k2 kept here");
+  }
+
+  // The watermark worker's drops are reported the same way.
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.9, 0.5));
+  for (int i = 4; i < 10; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  ASSERT_TRUE(WaitUntil([&] {
+    const auto now = seen();
+    return std::count(now.begin(), now.end(), "did k0 gone") == 1;
+  }));
+
+  // Removed: nothing more is said.
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));  // the worker's pass is over
+  pool.SetDropObserver(PeerPool::DropObserver{});
+  const size_t said = seen().size();
+  ASSERT_TRUE(dram->Contains("k9"));
+  pool.Evict(std::vector<std::string>{"k9"}, PoolEvictMode::kReclaim);
+  EXPECT_FALSE(dram->Contains("k9"));
+  EXPECT_EQ(seen().size(), said);
+
+  pool.SetDropObserver(observer);
+  pool.ClearLocal();
+  EXPECT_EQ(seen().back(), "cleared");
+}
+
 TEST(PeerPoolLocalEviction, KeysUnderAReadLeaseAreNeverOffered) {
   LocalCopyEngine engine;
   BackendRegistry registry;

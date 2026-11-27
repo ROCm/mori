@@ -128,7 +128,7 @@ class L1BackingStoreTest : public ::testing::Test {
 
   void Bring(size_t pages = 256) {
     BringStore(pages);
-    manager = std::make_unique<PoolManager>(l1::MakeHostMemoryApi());
+    manager = std::make_shared<PoolManager>(l1::MakeHostMemoryApi());
     manager->SetBackingStore(store);
     BringPool(0);
     BringPool(1);
@@ -202,10 +202,57 @@ class L1BackingStoreTest : public ::testing::Test {
     return PoolStats{};
   }
 
+  // A small store whose own eviction is wired to the pools, as the standalone
+  // server wires it: 100 pages, so it evicts at 95 down to 90.
+  void BringEvicting(const l1::BackingStoreOptions& options) {
+    BringStore(100);
+    manager = std::make_shared<PoolManager>(l1::MakeHostMemoryApi());
+    manager->SetBackingStore(store, options);
+    ASSERT_TRUE(standalone::ConnectL1StoreEviction(client.get(), manager));
+    BringPool(0);
+    BringPool(1);
+    const std::vector<std::string> spaces = manager->StoreSpaces();
+    ASSERT_EQ(spaces.size(), 1u);
+    space = spaces[0];
+  }
+  // Whether the store holds the object of the pools' `key`.
+  bool InStore(const std::string& key) {
+    return client->Exists(standalone::L1StoreKey(space, key));
+  }
+  // Put one-page objects of someone else's into the store, one at a time,
+  // until `done`: what pushes it over its watermark.
+  template <typename Fn>
+  bool FillStoreUntil(Fn&& done) {
+    const std::vector<uint8_t> page(kPage, 0x5A);
+    for (int i = 0; i < 400; ++i) {
+      if (done()) return true;
+      client->Put("filler/" + std::to_string(fillers++), reinterpret_cast<uintptr_t>(page.data()),
+                  page.size());
+      // The store evicts in the background once a put leaves it over the mark.
+      for (int wait = 0; wait < 20 && !done(); ++wait) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    return done();
+  }
+  template <typename Fn>
+  static bool Eventually(Fn&& done) {
+    for (int i = 0; i < 5000; ++i) {
+      if (done()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  }
+  uint64_t DroppedHeld() {
+    return StatsOf("r0").store_dropped_held_slots + StatsOf("r1").store_dropped_held_slots;
+  }
+
   std::unique_ptr<IUMBPClient> client;
   std::shared_ptr<l1::BackingStore> store;
-  std::unique_ptr<PoolManager> manager;
+  std::shared_ptr<PoolManager> manager;
   std::vector<uint8_t> memory[2][2];
+  std::string space;
+  int fillers = 0;
 };
 
 TEST_F(L1BackingStoreTest, AnEvictedSlotIsStoredAsOneObjectAndReadBackIntoAnotherPool) {
@@ -334,7 +381,7 @@ TEST_F(L1BackingStoreTest, WithoutPeerSourcesAPoolIsServedFromTheStoreOnly) {
 // another rank gets it when pools are not each other's sources.
 TEST_F(L1BackingStoreTest, WriteThroughMakesAPublishedBlockAnObjectOfTheStoreAtOnce) {
   BringStore(256);
-  manager = std::make_unique<PoolManager>(l1::MakeHostMemoryApi());
+  manager = std::make_shared<PoolManager>(l1::MakeHostMemoryApi());
   l1::BackingStoreOptions options;
   options.write_at_publish = true;
   manager->SetBackingStore(store, options);
@@ -415,6 +462,134 @@ TEST_F(L1BackingStoreTest, AnAllocationTwoPoolsShareIsRegisteredOnce) {
   // A key already stored is not an error: the pools may offer one twice.
   EXPECT_EQ(store->Write("space", {block}), std::vector<bool>({true}));
   store->RemoveMemory(shared.data());
+}
+
+// ---- The store's own eviction, over the real store. ----
+
+// A store key names its key space and the pools' key, in either spelling.
+TEST_F(L1BackingStoreTest, AStoreKeyGivesBackThePoolsKeyAndItsSpace) {
+  const std::vector<std::string> spaces = {"g/2x00/7", "g/2x00/71", "h/1xff/7"};
+  const std::string binary("\x00\xff\x80 k\n", 6);
+  for (size_t i = 0; i < spaces.size(); ++i) {
+    for (const std::string& key : {std::string("plain"), binary, std::string("a/s/b/x/c")}) {
+      size_t space_index = 99;
+      std::string back;
+      ASSERT_TRUE(standalone::SplitL1StoreKey(standalone::L1StoreKey(spaces[i], key), spaces,
+                                              &space_index, &back));
+      EXPECT_EQ(space_index, i);
+      EXPECT_EQ(back, key);
+    }
+  }
+  size_t space_index = 0;
+  std::string back;
+  EXPECT_FALSE(standalone::SplitL1StoreKey("filler/3", spaces, &space_index, &back));
+  EXPECT_FALSE(standalone::SplitL1StoreKey(standalone::L1StoreKey("g/2x00/8", "k"), spaces,
+                                           &space_index, &back));
+}
+
+// The store evicts a key a pool still holds: the pools are told, the key is
+// written again, and its last L1 copy is then evicted without loss.
+TEST_F(L1BackingStoreTest, AKeyTheStoreEvictsWhileAPoolHoldsItIsWrittenAgainAndNotLost) {
+  l1::BackingStoreOptions options;
+  options.ahead = 1.0;  // every cached last copy is kept written: none is named to the store
+  BringEvicting(options);
+  Cache(0, {"a", "b"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("r0").written_ahead_slots == 2; }));
+  ASSERT_TRUE(InStore("a"));
+  // Its own order: "a" and "b" are the oldest objects it has.
+  ASSERT_TRUE(FillStoreUntil([&] { return DroppedHeld() == 2; }))
+      << "the store never said it dropped the keys r0 holds";
+  EXPECT_EQ(StatsOf("r0").store_released_slots, 0u);
+  EXPECT_GE(StatsOf("r0").store_dropped_keys, 2u);
+  // Written again by the writer ahead, as content never written is.
+  ASSERT_TRUE(Eventually(
+      [&] { return StatsOf("r0").written_ahead_slots >= 4 && InStore("a") && InStore("b"); }));
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("r0").lost_slots, 0u);
+  FetchResult fetched = manager->Fetch("r1", {"a", "b"});
+  ASSERT_EQ(fetched.slots.size(), 2u);
+  EXPECT_TRUE(Holds(1, fetched.slots[0], 1));
+  EXPECT_TRUE(Holds(1, fetched.slots[1], 2));
+  EXPECT_EQ(StatsOf("r1").loaded_slots, 2u);
+}
+
+// UMBP_L1_STORE_EVICT_HELD=1 (the default): a store over its watermark drops
+// the keys the pools still hold before its own coldest, which no pool holds
+// and would be gone for good. Once nothing held is left to name, its own
+// order takes over, and what only the store had is evicted as before.
+//
+// The store is not asked whether it holds a key while it is being filled: a
+// lookup counts as a use there, and would keep the key from being its coldest.
+TEST_F(L1BackingStoreTest, AFullStoreDropsWhatThePoolsStillHoldBeforeItsOwnColdest) {
+  BringEvicting(l1::BackingStoreOptions{});
+  Cache(0, {"c", "d"}, 3);
+  EvictAll(0);  // "c", "d": in the store only, and its oldest objects
+  Cache(0, {"a", "b"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("r1", {"a", "b"}).slots.size(), 2u);  // in r1 and in the store
+  ASSERT_TRUE(FillStoreUntil([&] { return DroppedHeld() == 2; }))
+      << "the store did not take the keys r1 holds";
+  EXPECT_EQ(StatsOf("r1").store_released_slots, 2u);
+  EXPECT_EQ(StatsOf("r1").store_dropped_keys, 2u) << "what only the store has was spared";
+  // Nothing was lost: r1 still serves them.
+  FetchResult from_l1 = manager->Fetch("r0", {"a", "b"});
+  ASSERT_EQ(from_l1.slots.size(), 2u);
+  EXPECT_TRUE(Holds(0, from_l1.slots[0], 1));
+  EXPECT_EQ(StatsOf("r0").loaded_slots, 0u);
+  // Over the mark again, with no stored key left in a pool: the store's own
+  // coldest go now, as they always did.
+  ASSERT_TRUE(FillStoreUntil([&] { return StatsOf("r1").store_dropped_keys == 4; }))
+      << "a key only the store holds must still be evictable";
+  EXPECT_EQ(DroppedHeld(), 2u);
+  EXPECT_FALSE(InStore("a"));
+  EXPECT_FALSE(InStore("b"));
+  EXPECT_FALSE(InStore("c"));
+  EXPECT_FALSE(InStore("d"));
+  // And the keys the store gave up go back to it when L1 evicts them.
+  EvictAll(0);
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("r0").lost_slots + StatsOf("r1").lost_slots, 0u);
+  EXPECT_EQ(StatsOf("r0").written_back_slots + StatsOf("r1").written_back_slots, 6u);
+  FetchResult back = manager->Fetch("r0", {"a", "b"});
+  ASSERT_EQ(back.slots.size(), 2u);
+  EXPECT_TRUE(Holds(0, back.slots[0], 1));
+  EXPECT_TRUE(Holds(0, back.slots[1], 2));
+}
+
+// UMBP_L1_STORE_EVICT_HELD=0: the store goes by its own order alone, so what
+// only it holds is the first to go; the pools are still told what it dropped.
+TEST_F(L1BackingStoreTest, WithTheSwitchOffAFullStoreGoesByItsOwnOrderAlone) {
+  l1::BackingStoreOptions options;
+  options.release_held = false;
+  BringEvicting(options);
+  Cache(0, {"c", "d"}, 3);
+  EvictAll(0);
+  Cache(0, {"a", "b"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("r1", {"a", "b"}).slots.size(), 2u);
+  ASSERT_TRUE(FillStoreUntil([&] { return StatsOf("r1").store_dropped_keys >= 2; }));
+  EXPECT_EQ(StatsOf("r1").store_dropped_keys, 2u);
+  EXPECT_EQ(DroppedHeld(), 0u) << "its coldest were the two no pool holds";
+  EXPECT_EQ(StatsOf("r1").store_released_slots, 0u);
+  EXPECT_TRUE(InStore("a"));
+  EXPECT_TRUE(InStore("b"));
+  EXPECT_TRUE(manager->Fetch("r0", {"c"}).slots.empty()) << "gone for good";
+}
+
+// Clearing the store is told to the pools too: what they hold is written again.
+TEST_F(L1BackingStoreTest, AClearedStoreIsToldToThePools) {
+  BringEvicting(l1::BackingStoreOptions{});
+  Cache(0, {"a"}, 5);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("r1", {"a"}).slots.size(), 1u);
+  ASSERT_TRUE(client->Clear());
+  EXPECT_EQ(StatsOf("r1").unstored_slots, 1u);
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("r1").written_back_slots, 1u);
+  EXPECT_EQ(StatsOf("r1").lost_slots, 0u);
+  FetchResult fetched = manager->Fetch("r0", {"a"});
+  ASSERT_EQ(fetched.slots.size(), 1u);
+  EXPECT_TRUE(Holds(0, fetched.slots[0], 5));
 }
 
 }  // namespace
