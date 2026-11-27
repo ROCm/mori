@@ -152,6 +152,10 @@ class SSDTier : public TierBackend {
   // worth of free space, so a drive something else is filling fails writes
   // cleanly instead of with ENOSPC partway through a record.
   bool HasRoomForNewSegment() const;
+  // Logs (sampled) why `records` records (`bytes` on disk) were not written: `io` is the
+  // failed device call, or nullptr when the tier refused them for `reason`.
+  void NoteWriteFailure(const char* reason, size_t records, uint64_t bytes, uint64_t disk_used,
+                        uint64_t capacity, const IoStatus* io) const;
 
   // If `segment_id` can be deleted, moves it from the index into `doomed`.  An
   // emptied active segment is rolled past first.  Owner only.
@@ -211,6 +215,9 @@ class SSDTier : public TierBackend {
   std::atomic<uint64_t> segments_reclaimed_{0};
   std::atomic<uint64_t> bytes_reclaimed_{0};
   mutable std::atomic<uint64_t> no_room_refusals_{0};
+  // Records a write failed for, and failing calls (the log is sampled by call).
+  mutable std::atomic<uint64_t> write_failures_{0};
+  mutable std::atomic<uint64_t> write_failure_calls_{0};
 
   mutable std::mutex mu_;
   mutable std::mutex io_mu_;

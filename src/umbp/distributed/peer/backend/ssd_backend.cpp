@@ -29,6 +29,7 @@
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp/distributed/master/master_metrics.h"
+#include "umbp/local/tiers/segment/segment_format.h"
 
 namespace mori::umbp {
 
@@ -400,13 +401,22 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
     return results;
   }
 
-  const uint64_t ssd_capacity = static_cast<uint64_t>(ssd_->Capacity().second);
+  const auto [disk_used, ssd_capacity_sz] = ssd_->Capacity();
+  const uint64_t ssd_capacity = static_cast<uint64_t>(ssd_capacity_sz);
   const uint64_t staging_capacity =
       static_cast<uint64_t>(staging_page_used_.size()) * cfg_.page_size;
   const auto fits = [&](uint64_t size) {
     const uint32_t pages = SizeToPages(size, cfg_.page_size);
     return pages != 0 && size <= ssd_capacity && pages <= staging_page_used_.size();
   };
+  // The tier admits a write by bytes on disk, dead records included, and only
+  // at commit -- after the source was copied into staging.  Refuse up front
+  // what cannot land on the disk as it is now: kFailedNoSpace keeps a demotion
+  // retryable while the reclaim catches up, and a put tries elsewhere.  Only a
+  // first filter (concurrent allocations are not counted); commit admission
+  // stays the rule.
+  const uint64_t disk_now = static_cast<uint64_t>(disk_used);
+  uint64_t admitted = 0;
 
   // A local file engine writes straight into a reserved file range, so it
   // needs no staging; the reservation's disk write runs outside mutex_.
@@ -440,6 +450,20 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
       out.outcome = AllocateOutcome::kSuccessAlreadyExists;
       continue;
     }
+    const uint64_t on_disk =
+        records[i] ? 0 : segment::RecordBytes(req.key.size(), static_cast<size_t>(req.size));
+    if (!records[i] && disk_now + admitted + on_disk > ssd_capacity) {
+      const uint64_t n = disk_full_rejects_.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 16 || n % 10000 == 0) {
+        MORI_UMBP_WARN(
+            "[SsdBackend] Allocate key='{}' size={}: SSD tier full on disk ({}B of {}B, dead "
+            "records included), refused before the copy [{} so far]",
+            req.key, req.size, disk_now + admitted, ssd_capacity, n);
+      }
+      out.outcome = AllocateOutcome::kFailedNoSpace;
+      continue;
+    }
+    admitted += on_disk;
     if (records[i]) {
       const RecordLocation& loc = records[i]->location;
       const uint64_t slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
@@ -566,8 +590,10 @@ std::vector<CommitResult> SsdBackend::BatchCommit(const std::vector<CommitReques
   for (size_t j = 0; j < batched.size(); ++j) {
     const size_t i = batched[j];
     if (!ok[j]) {
-      MORI_UMBP_ERROR("[SsdBackend] Commit: SSD write failed for key '{}' ({} bytes)",
-                      entries[i].key, slots[i].size);
+      MORI_UMBP_ERROR(
+          "[SsdBackend] Commit: SSD write failed for key '{}' ({} bytes; the [SSDTier] line "
+          "says why)",
+          entries[i].key, slots[i].size);
       continue;
     }
     results[i].success = true;
@@ -1073,15 +1099,36 @@ size_t SsdBackend::Touch(const std::vector<std::string>& keys) {
 
 std::vector<EvictionOffer> SsdBackend::EvictionCandidates(size_t max_count) {
   if (ssd_ == nullptr || max_count == 0) return {};
-  auto candidates = ssd_->EvictionCandidates(max_count);
+  // Ask for enough extra that the leased keys filtered out below do not
+  // shorten the answer: a short answer reads to the pool as "nothing more to
+  // offer", and the tier's order puts the coldest segments first -- exactly
+  // the ones a read-back of old prefixes keeps leased -- so the reclaim pass
+  // stopped there while the writers filled the disk.
+  size_t leased = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    leased = read_leases_.size() + migration_reads_.size();
+  }
+  auto candidates = ssd_->EvictionCandidates(max_count + leased);
   std::lock_guard<std::mutex> lock(mutex_);
-  if (read_leases_.empty() && migration_reads_.empty()) return candidates;
-  candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
-                                  [&](const EvictionOffer& offer) {
-                                    return read_leases_.count(offer.key) != 0 ||
-                                           migration_reads_.count(offer.key) != 0;
-                                  }),
-                   candidates.end());
+  if (!read_leases_.empty() || !migration_reads_.empty()) {
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                                    [&](const EvictionOffer& offer) {
+                                      return read_leases_.count(offer.key) != 0 ||
+                                             migration_reads_.count(offer.key) != 0;
+                                    }),
+                     candidates.end());
+  }
+  if (candidates.size() > max_count) candidates.resize(max_count);
+  if (candidates.empty() && leased > 0) {
+    const uint64_t n = leased_only_answers_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16 || n % 1000 == 0) {
+      MORI_UMBP_WARN(
+          "[SsdBackend] no eviction candidate: every key offered is read-leased or being "
+          "migrated ({} read leases, {} migration reads) [{} so far]",
+          read_leases_.size(), migration_reads_.size(), n);
+    }
+  }
   return candidates;
 }
 

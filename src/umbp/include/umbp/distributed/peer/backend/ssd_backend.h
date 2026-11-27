@@ -330,6 +330,9 @@ class SsdBackend : public MediumBackend {
   // Puts refused because the arena had no span for them.  The master routes
   // the next put the same way, so without this a full arena fails puts silently.
   std::atomic<uint64_t> put_full_rejects_{0};
+  // Allocations refused because the tier was full on disk (BatchAllocate).
+  std::atomic<uint64_t> disk_full_rejects_{0};
+  std::atomic<uint64_t> leased_only_answers_{0};  // EvictionCandidates: all leased
   std::atomic<uint64_t> staging_expired_reclaims_{0};
   // Leases their last remote reader ended before the timer did.
   std::atomic<uint64_t> staging_reader_releases_{0};

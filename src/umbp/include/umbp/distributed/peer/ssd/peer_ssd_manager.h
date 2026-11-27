@@ -259,6 +259,8 @@ class PeerSsdManager {
   std::vector<KvEvent> SnapshotOwnedKeysLocked() const;
 
   mutable std::mutex mutex_;
+  // EvictionCandidates answers that were empty (sampled WARN says why).
+  std::atomic<uint64_t> empty_candidate_answers_{0};
   std::unique_ptr<TierBackend> backend_;  // null when cfg.enabled == false
   FanoutCopy fanout_copy_;
   bool CopyFollower(void* dst, const void* src, size_t size) noexcept;

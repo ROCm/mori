@@ -1532,11 +1532,15 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
         continue;
       }
       if (settled.empty()) {
-        local_evict_no_candidate_.fetch_add(1, std::memory_order_relaxed);
-        MORI_UMBP_DEBUG(
-            "[PeerPool] local eviction: backend {} over its watermark but offers no "
-            "candidate (all leased or pinned)",
-            backend_id);
+        const uint64_t n = local_evict_no_candidate_.fetch_add(1, std::memory_order_relaxed) + 1;
+        // Sampled at WARN: a tier that stays over its watermark with nothing to
+        // offer fills up and starts refusing writes.
+        if (n <= 16 || n % 1000 == 0) {
+          MORI_UMBP_WARN(
+              "[PeerPool] local eviction: backend {} over its watermark ({}/{}B) but offers no "
+              "candidate (all leased or pinned) [{} passes so far]",
+              backend_id, used, capacity.total_bytes, n);
+        }
       }
       break;
     }
@@ -1548,7 +1552,13 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
     }
     if (!progressed) {
       // All got leased or pinned since offered; retry on the next wake.
-      local_evict_stalled_.fetch_add(1, std::memory_order_relaxed);
+      const uint64_t n = local_evict_stalled_.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 16 || n % 1000 == 0) {
+        MORI_UMBP_WARN(
+            "[PeerPool] local eviction: backend {} over its watermark ({}/{}B) but none of {} "
+            "offers could go (leased, pinned or in flight) [{} passes so far]",
+            backend_id, used, capacity.total_bytes, offers.size(), n);
+      }
       break;
     }
   }
