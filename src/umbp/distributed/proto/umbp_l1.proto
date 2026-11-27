@@ -215,7 +215,8 @@ message PoolStats {
   uint64 offered_slots = 23;
   uint64 unstored_slots = 24;
   // The store's own eviction: keys this pool held that it named to a store
-  // that had to evict; keys the store dropped while this pool held the newest
+  // that had to evict (named, not necessarily dropped; a key named in two
+  // walks counts twice); keys the store dropped while this pool held the newest
   // L1 copy (nothing lost); and every key of the pool's key space the store
   // said it dropped -- a count of the group, the same in each of its pools.
   uint64 store_released_slots = 25;
