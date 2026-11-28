@@ -659,6 +659,18 @@ target_link_libraries(test_standalone_shm_ipc PRIVATE umbp_common
 target_compile_features(test_standalone_shm_ipc PRIVATE cxx_std_17)
 add_test(NAME test_standalone_shm_ipc COMMAND test_standalone_shm_ipc)
 
+# test_standalone_gem_dmabuf — HIP GEM allocator buffers registered with a real
+# umbp_standalone_server through their dma-buf (they have no IPC handle). Skips
+# without a GPU and an RDMA NIC whose dma-buf MRs pin memory.
+add_executable(test_standalone_gem_dmabuf test_standalone_gem_dmabuf.cpp)
+target_link_libraries(test_standalone_gem_dmabuf PRIVATE umbp_common
+                                                         GTest::gtest_main)
+target_compile_features(test_standalone_gem_dmabuf PRIVATE cxx_std_17)
+add_test(NAME test_standalone_gem_dmabuf COMMAND test_standalone_gem_dmabuf)
+set_tests_properties(
+  test_standalone_gem_dmabuf
+  PROPERTIES ENVIRONMENT "UMBP_STANDALONE_BIN=$<TARGET_FILE:umbp_standalone_server>")
+
 # test_batch_resolve_codec — struct-of-arrays BatchResolveKeysResponse wire
 # codec (batch_resolve_codec.h): encode/decode round-trip, page flattening, desc
 # dedup / omit_descs, malformed-response rejection, and the payload-size win.

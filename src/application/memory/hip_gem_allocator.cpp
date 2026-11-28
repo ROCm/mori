@@ -91,6 +91,7 @@ struct GemEntry {
   hipMemGenericAllocationHandle_t imported{nullptr};
   bool mapped{false};
   ibv_mr* pin{nullptr};
+  bool foreign{false};  // another process's buffer, mapped by HipGemImport
 };
 
 std::mutex gMutex;
@@ -278,6 +279,58 @@ class DeviceGuard {
   int prev{-1};
 };
 
+// Caller holds gMutex and has selected e.device. Imports e.dmabufFd (e.size bytes) into
+// HIP and maps it whole on e.device. *ptr receives the reserved address, also on failure,
+// when the caller Destroys e with it.
+bool MapDmabuf(GemEntry& e, void** ptr) {
+  *ptr = nullptr;
+  struct stat st{};
+  if (fstat(e.dmabufFd, &st) == 0) {
+    e.dmabufDev = st.st_dev;
+    e.dmabufIno = st.st_ino;
+  }
+
+  e.importFd = dup(e.dmabufFd);
+  if (e.importFd < 0) {
+    MORI_APP_ERROR("HIP GEM allocator: duplicating dma-buf descriptor: {}", strerror(errno));
+    return false;
+  }
+  // ExternalMemory imports can report device 0 in cold nonzero-device
+  // processes. VMM mapping establishes the owning device explicitly.
+  hipError_t err = hipMemImportFromShareableHandleCompat(&e.imported, e.importFd,
+                                                         hipMemHandleTypePosixFileDescriptor);
+  if (err != hipSuccess) {
+    MORI_APP_ERROR("HIP GEM allocator: VMM import of {} bytes on device {}: {}", e.size, e.device,
+                   hipGetErrorString(err));
+    return false;
+  }
+  err = hipMemAddressReserve(ptr, e.size, kAlign, nullptr, 0);
+  if (err == hipSuccess) {
+    err = hipMemMap(*ptr, e.size, 0, e.imported, 0);
+    e.mapped = err == hipSuccess;
+  }
+  if (err == hipSuccess) {
+    hipMemAccessDesc access{};
+    access.location.type = hipMemLocationTypeDevice;
+    access.location.id = e.device;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    err = hipMemSetAccess(*ptr, e.size, &access, 1);
+  }
+  if (err != hipSuccess) {
+    MORI_APP_ERROR("HIP GEM allocator: VMM mapping on device {}: {}", e.device,
+                   hipGetErrorString(err));
+    return false;
+  }
+  hipPointerAttribute_t attributes{};
+  err = hipPointerGetAttributes(&attributes, *ptr);
+  if (err != hipSuccess || attributes.device != e.device) {
+    MORI_APP_ERROR("HIP GEM allocator: expected pointer device {}, got {} (HIP status {})",
+                   e.device, attributes.device, hipGetErrorString(err));
+    return false;
+  }
+  return true;
+}
+
 void* Allocate(size_t size, int device) {
   std::lock_guard<std::mutex> lock(gMutex);
   DeviceGuard guard(device);
@@ -308,52 +361,8 @@ void* Allocate(size_t size, int device) {
     return nullptr;
   }
   e.dmabufFd = ph.fd;
-  struct stat st{};
-  if (fstat(e.dmabufFd, &st) == 0) {
-    e.dmabufDev = st.st_dev;
-    e.dmabufIno = st.st_ino;
-  }
-
-  e.importFd = dup(e.dmabufFd);
-  if (e.importFd < 0) {
-    MORI_APP_ERROR("HIP GEM allocator: duplicating dma-buf descriptor: {}", strerror(errno));
-    Destroy(nullptr, e);
-    return nullptr;
-  }
-  // ExternalMemory imports can report device 0 in cold nonzero-device
-  // processes. VMM mapping establishes the owning device explicitly.
-  hipError_t err = hipMemImportFromShareableHandleCompat(&e.imported, e.importFd,
-                                                         hipMemHandleTypePosixFileDescriptor);
-  if (err != hipSuccess) {
-    MORI_APP_ERROR("HIP GEM allocator: VMM import of {} bytes on device {}: {}", e.size, device,
-                   hipGetErrorString(err));
-    Destroy(nullptr, e);
-    return nullptr;
-  }
   void* ptr = nullptr;
-  err = hipMemAddressReserve(&ptr, e.size, kAlign, nullptr, 0);
-  if (err == hipSuccess) {
-    err = hipMemMap(ptr, e.size, 0, e.imported, 0);
-    e.mapped = err == hipSuccess;
-  }
-  if (err == hipSuccess) {
-    hipMemAccessDesc access{};
-    access.location.type = hipMemLocationTypeDevice;
-    access.location.id = device;
-    access.flags = hipMemAccessFlagsProtReadWrite;
-    err = hipMemSetAccess(ptr, e.size, &access, 1);
-  }
-  if (err != hipSuccess) {
-    MORI_APP_ERROR("HIP GEM allocator: VMM mapping on device {}: {}", device,
-                   hipGetErrorString(err));
-    Destroy(ptr, e);
-    return nullptr;
-  }
-  hipPointerAttribute_t attributes{};
-  err = hipPointerGetAttributes(&attributes, ptr);
-  if (err != hipSuccess || attributes.device != device) {
-    MORI_APP_ERROR("HIP GEM allocator: expected pointer device {}, got {} (HIP status {})", device,
-                   attributes.device, hipGetErrorString(err));
+  if (!MapDmabuf(e, &ptr)) {
     Destroy(ptr, e);
     return nullptr;
   }
@@ -398,6 +407,48 @@ bool HipGemLookup(const void* addr, HipGemBuffer* out, bool wantFd) {
   return true;
 }
 
+void* HipGemImport(int dmabufFd, size_t size, int device) {
+  if (dmabufFd < 0) return nullptr;
+  // A dma-buf reports its size to SEEK_END; size comes from another process, so check it
+  // before mapping that much.
+  const off_t actual = lseek(dmabufFd, 0, SEEK_END);
+  if (actual < 0 || static_cast<size_t>(actual) < size) {
+    MORI_APP_ERROR("HIP GEM allocator: dma-buf of {} bytes offered as {} bytes", actual, size);
+    close(dmabufFd);
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(gMutex);
+  DeviceGuard guard(device);
+  GemEntry e;
+  e.size = size;
+  e.device = device;
+  e.dmabufFd = dmabufFd;
+  e.foreign = true;
+  void* ptr = nullptr;
+  if (!MapDmabuf(e, &ptr)) {
+    Destroy(ptr, e);
+    return nullptr;
+  }
+  gBuffers[reinterpret_cast<uintptr_t>(ptr)] = e;
+  MORI_APP_DEBUG("HIP GEM allocator: imported {} bytes at {} on device {}", size, ptr, device);
+  return ptr;
+}
+
+bool HipGemRelease(void* ptr) {
+  GemEntry e;
+  {
+    std::lock_guard<std::mutex> lock(gMutex);
+    auto it = gBuffers.find(reinterpret_cast<uintptr_t>(ptr));
+    if (it == gBuffers.end() || !it->second.foreign) return false;
+    e = it->second;
+    gBuffers.erase(it);
+  }
+  DeviceGuard guard(e.device);
+  (void)hipDeviceSynchronize();
+  Destroy(ptr, e);
+  return true;
+}
+
 }  // namespace application
 }  // namespace mori
 
@@ -416,7 +467,7 @@ void mori_hip_gem_free(void* ptr, ssize_t size, int device, hipStream_t stream) 
   {
     std::lock_guard<std::mutex> lock(gMutex);
     auto it = gBuffers.find(reinterpret_cast<uintptr_t>(ptr));
-    if (it == gBuffers.end()) {
+    if (it == gBuffers.end() || it->second.foreign) {
       MORI_APP_ERROR("HIP GEM allocator: free of unknown pointer {} on device {}", ptr, device);
       return;
     }
