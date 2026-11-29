@@ -159,13 +159,18 @@ _TDM_A2A_BLOCKS = 64
 _TDM_A2A_MAX_BLOCKS = 128
 _TDM_A2A_SHARED_MEM = (_TDM_THREADS // _TDM_WAVE_SIZE) * _TDM_A2A_TILE_BYTES
 # Reduce-scatter calls of at least this many bytes a rank take the kernel whose
-# second half of the grid sums while the first transfers (TdmReduceWideKernel_u32);
-# below it the sums keep up inside the blocks that push.
+# extra blocks sum while the others transfer (TdmReduceWideKernel_u32); below it
+# the sums keep up inside the blocks that push.
 _TDM_WIDE_MIN_BYTES = 64 * 1024 * 1024
+# Blocks of that kernel that only sum, at most 2 * _TDM_A2A_MAX_BLOCKS. With 64
+# blocks transferring, fewer leave sums to finish after the transfer and more
+# get in each other's way.
+_TDM_WIDE_SUM_BLOCKS = 96
 # Must equal MORI_CCL_TDM_A2A_SYNC_WORDS: a slot per block, the go word, the
 # two masks of the registered-output handshake, the counter of its push and the
-# ranks whose scratch is reached.
-_TDM_A2A_SYNC_WORDS = 2 * _TDM_A2A_MAX_BLOCKS + 5
+# ranks whose scratch is reached; then, for the reduce with blocks that only sum,
+# a call number a transfer block and the last call of each of those blocks.
+_TDM_A2A_SYNC_WORDS = 4 * _TDM_A2A_MAX_BLOCKS + 5
 # With copy_output_to_user, calls of at least this many bytes a rank
 # (count * npes * 4) push every tile first, exchange one word a block and then
 # copy (CclTdmA2aCopyAfterPush in the kernel header); smaller ones raise a word
@@ -590,13 +595,12 @@ class All2allSdma:
         self._tdm_auto_outputs.append(output_data)
 
     def _tdm_wide(self, count: int) -> bool:
-        # Whether a reduce takes the kernel whose second half of the grid sums:
-        # the call is large, the blocks of both halves fit the slots of sync, and
-        # a rank holds a word a block among the tile words of a rank.
+        # Whether a reduce takes the kernel with blocks that only sum: the call is
+        # large, and a rank holds a word a transfer block among the tile words of a
+        # rank.
         tile_stride = -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
         return (
             count * self.npes * 4 >= _TDM_WIDE_MIN_BYTES
-            and 2 * self._tdm_blocks <= _TDM_A2A_MAX_BLOCKS
             and tile_stride >= self._tdm_blocks
         )
 
@@ -627,7 +631,11 @@ class All2allSdma:
         ctypes.c_uint64.from_buffer(
             self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 56
         ).value = (reg[1] if reg else 0)
+        wide = bool(self._reduce) and not ll and self._tdm_wide(count)
         word = 2 if self._tdm_reg_count else 0
+        if wide:
+            # Bits 40-47: the blocks of the grid that transfer.
+            word |= self._tdm_blocks << 40
         if self._reduce:
             word |= self._reduce << 60
             if self._tdm_scratch_ok:
@@ -647,9 +655,9 @@ class All2allSdma:
         grid = self._tdm_blocks
         if self._reduce and not ll:
             name = "TdmReduceOneKernel_u32"
-            if self._tdm_wide(count):
+            if wide:
                 name = "TdmReduceWideKernel_u32"
-                grid = 2 * self._tdm_blocks
+                grid = self._tdm_blocks + _TDM_WIDE_SUM_BLOCKS
         _get_ccl_func(name).launch_struct(
             (grid,),
             (_TDM_THREADS,),
@@ -1728,10 +1736,13 @@ class _AllreduceTdm:
     that, where a warp adds a tile while the other warps of its block keep
     sending.
 
-    Larger buffers, other element types, and in-place calls small enough for
-    LL128 lines run as separate kernels on the caller's stream: the transfers,
-    with the result of the first left in memory of the handle, and a sum between
-    them.
+    Larger buffers of those types take two kernels: a reduce-scatter that leaves
+    each rank the sum of its own chunk (All2allSdma with _reduce and _scatter) and
+    an all-gather of that chunk.
+
+    Other element types, and in-place calls small enough for LL128 lines, run
+    the transfers and a sum between them as separate kernels on the caller's
+    stream, with the result of the first transfer left in memory of the handle.
 
     Nothing synchronizes with the host, so a graph can capture a call. A count
     that does not split into npes chunks of whole 4-byte words goes through padded
@@ -1802,15 +1813,30 @@ class _AllreduceTdm:
             _gather=True,
         )
         self._rs = None
+        self._rs_sum = None
         self._ag = None
         if room > self._ONESHOT_MAX_BYTES:
-            self._rs = All2allSdma(
-                my_pe,
-                npes,
-                input_buffer_size=room,
-                output_buffer_size=room,
-                copy_output_to_user=False,
-            )
+            if kind:
+                # The first transfer with its sums: a reduce-scatter into this rank's
+                # chunk of the output.
+                self._rs_sum = All2allSdma(
+                    my_pe,
+                    npes,
+                    input_buffer_size=room,
+                    output_buffer_size=2 * room,
+                    copy_output_to_user=True,
+                    _reduce=kind,
+                    _scatter=True,
+                    _ll_max=0,
+                )
+            else:
+                self._rs = All2allSdma(
+                    my_pe,
+                    npes,
+                    input_buffer_size=room,
+                    output_buffer_size=room,
+                    copy_output_to_user=False,
+                )
             # Into the caller's output, so two halves of the largest buffer.
             self._ag = All2allSdma(
                 my_pe,
@@ -1820,7 +1846,7 @@ class _AllreduceTdm:
                 copy_output_to_user=True,
                 _gather=True,
             )
-        self._two_shot = self._rs is not None
+        self._two_shot = self._ag is not None
         self._pad_in = None
         self._pad_out = None
 
@@ -1858,11 +1884,14 @@ class _AllreduceTdm:
             )
         chunk = count // n
         u32 = chunk * es // 4
-        self._rs(input_data, None, u32, stream)
-        parts = self._rs.get_output_transit_buffer(dtype=self._sum_dtype)
         out = self._typed(output_data)
         own = out[self.my_pe * chunk : (self.my_pe + 1) * chunk]
-        self._reduce(parts, n, chunk, own)
+        if self._rs_sum is not None:
+            self._rs_sum(input_data, own, u32, stream)
+        else:
+            self._rs(input_data, None, u32, stream)
+            parts = self._rs.get_output_transit_buffer(dtype=self._sum_dtype)
+            self._reduce(parts, n, chunk, own)
         self._ag(own, output_data, u32, stream)
 
     def __call__(self, input_data, output_data, count: int, stream=None) -> bool:
