@@ -364,27 +364,64 @@ hipError_t CollectivesFacade::RunAllReduce(const void* input, void* output, size
 
 hipError_t CollectivesFacade::RunAllGather(const void* input, void* output, size_t chunkBytes,
                                            hipStream_t stream, bool isAsync) {
-  constexpr int kThreads = 64;
   isAsync = isAsync && !AsyncDisabled();
-  if (isAsync && groupDepth_ > 0) {
-    return deferAsync([=](bool a) {
-      return RunAllGather(input, output, chunkBytes, stream, a);
-    });
+  if (groupDepth_ == 0) {
+    AllGatherGroup g;
+    g.tuple.send[0] = input;
+    g.tuple.recv[0] = output;
+    g.tuple.bytes[0] = chunkBytes;
+    g.tuple.n = 1;
+    g.stream = stream;
+    return launchAllGather(g, isAsync);
   }
+
+  // Inside a group: collect into the tuple, issued when the group flushes it.
+  // A full tuple is flushed by registering the next one (deferAsync runs the
+  // held flush synchronously first, which empties agGroup_).
+  AllGatherGroup& g = agGroup_;
+  if (g.tuple.n > 0 && (g.stream != stream || g.isAsync != isAsync)) {
+    FACADE_PRINTF("AllGather: grouped all-gathers disagree (async %d/%d, or stream)",
+                  g.isAsync, isAsync);
+    return hipErrorInvalidValue;
+  }
+  if (g.tuple.n == 0 || g.tuple.n == kCopyMaxTuple) {
+    hipError_t err = deferAsync([this](bool a) {
+      const AllGatherGroup tuple = std::exchange(agGroup_, AllGatherGroup{});
+      return launchAllGather(tuple, a && tuple.isAsync);
+    });
+    if (err != hipSuccess) return err;
+    g.stream = stream;
+    g.isAsync = isAsync;
+  }
+  g.tuple.send[g.tuple.n] = input;
+  g.tuple.recv[g.tuple.n] = output;
+  g.tuple.bytes[g.tuple.n] = chunkBytes;
+  g.tuple.n++;
+  return hipSuccess;
+}
+
+hipError_t CollectivesFacade::launchAllGather(const AllGatherGroup& g, bool isAsync) {
+  constexpr int kThreads = 64;
+  const CopyTuple& tuple = g.tuple;
+  hipStream_t stream = g.stream;
   if (isAsync) {
     // Start only: issue the SDMA scatter and exit; AsyncDone waits for it.
-    AllGatherPushKernel<kAsyncStart><<<1, kThreads, 0, stream>>>(myPe_, nPes_, input, output,
-                                     chunkBytes, devComm_, state_.heapWin, barrierCtr_, arrived_);
+    AllGatherPushKernel<kAsyncStart><<<1, kThreads, 0, stream>>>(myPe_, nPes_, tuple,
+                                     devComm_, state_.heapWin, barrierCtr_, arrived_);
     hipError_t err = hipGetLastError();
     if (err == hipSuccess) pending_ = {AsyncOp::kAllGather};
     return err;
   }
+  // A tuple always pushes.
+  const void* input = tuple.send[0];
+  void* output = tuple.recv[0];
+  const size_t chunkBytes = tuple.bytes[0];
   const size_t totalBytes = chunkBytes * nPes_;
   // Pull needs every peer slot (output + peer*chunkBytes) 16B-aligned, i.e.
   // chunkBytes and both bases 16B-aligned; otherwise fall through to push.
   const uintptr_t bits = chunkBytes/* | reinterpret_cast<uintptr_t>(input) |
                          reinterpret_cast<uintptr_t>(output)*/;
-  if (resolveCopyMode(totalBytes, kAutoPullMaxBytesAg) == RsMode::kPull &&
+  if (tuple.n == 1 && resolveCopyMode(totalBytes, kAutoPullMaxBytesAg) == RsMode::kPull &&
       PullCopy16Aligned(bits) && PullNpesSupported(nPes_)) {
     constexpr int kPullThreads = 256;
     const int blocks =
@@ -399,8 +436,9 @@ hipError_t CollectivesFacade::RunAllGather(const void* input, void* output, size
       return hipGetLastError();
     });
   }
-  // Single block: SDMA pushes my shard to every peer's output[myPe] slot (+ self).
-  AllGatherPushKernel<kSync><<<1, kThreads, 0, stream>>>(myPe_, nPes_, input, output, chunkBytes,
+  // Single block: SDMA pushes every entry's shard to every peer's output[myPe]
+  // slot (+ self).
+  AllGatherPushKernel<kSync><<<1, kThreads, 0, stream>>>(myPe_, nPes_, tuple,
                                      devComm_, state_.heapWin, barrierCtr_, arrived_);
   return hipGetLastError();
 }
@@ -414,8 +452,8 @@ hipError_t CollectivesFacade::AsyncDone(hipStream_t stream) {
     case AsyncOp::kNone:
       return hipSuccess;
     case AsyncOp::kAllGather:
-      AllGatherPushKernel<kAsyncDone><<<1, kThreads, 0, stream>>>(myPe_, nPes_, nullptr,
-                       nullptr, 0, devComm_, state_.heapWin, barrierCtr_, arrived_);
+      AllGatherPushKernel<kAsyncDone><<<1, kThreads, 0, stream>>>(myPe_, nPes_, CopyTuple{},
+                       devComm_, state_.heapWin, barrierCtr_, arrived_);
       break;
     case AsyncOp::kAllToAll:
       AllToAllPushKernel<kAsyncDone><<<1, kThreads, 0, stream>>>(myPe_, nPes_, AddressPairs{}, 0,
@@ -428,7 +466,7 @@ hipError_t CollectivesFacade::AsyncDone(hipStream_t stream) {
       break;
     case AsyncOp::kPermute:
       CollectivePermutePushKernel<kAsyncDone><<<1, kThreads, 0, stream>>>(
-                       p.npes, p.dstPe, p.srcPe, PermuteTuple{}, state_.devComm,
+                       p.npes, p.dstPe, p.srcPe, CopyTuple{}, state_.devComm,
                        state_.heapWin, state_.permuteCtr, state_.permuteNum);
       break;
     case AsyncOp::kReduceScatter:
@@ -584,8 +622,17 @@ hipError_t CollectivesFacade::RunCollectivePermute(const void* sendBuf, void* re
   }
 
   // Inside a group: collect into the tuple, issued when the group flushes it.
+  // A full tuple is flushed by registering the next one (deferAsync runs the
+  // held flush synchronously first, which empties permGroup_).
   PermuteGroup& g = permGroup_;
-  if (g.tuple.n == 0) {
+  if (g.tuple.n > 0 && (g.srcPe != srcPe || g.dstPe != dstPe || g.stream != stream ||
+                        g.isAsync != isAsync)) {
+    FACADE_PRINTF("CollectivePermute: grouped permutes disagree (src %d/%d, dst %d/%d, "
+                  "async %d/%d, or stream)", g.srcPe, srcPe, g.dstPe, dstPe, g.isAsync,
+                  isAsync);
+    return hipErrorInvalidValue;
+  }
+  if (g.tuple.n == 0 || g.tuple.n == kCopyMaxTuple) {
     hipError_t err = deferAsync([this](bool a) {
       const PermuteGroup tuple = std::exchange(permGroup_, PermuteGroup{});
       return launchPermute(tuple, a && tuple.isAsync);
@@ -595,15 +642,6 @@ hipError_t CollectivesFacade::RunCollectivePermute(const void* sendBuf, void* re
     g.dstPe = dstPe;
     g.stream = stream;
     g.isAsync = isAsync;
-  } else if (g.srcPe != srcPe || g.dstPe != dstPe || g.stream != stream ||
-             g.isAsync != isAsync) {
-    FACADE_PRINTF("CollectivePermute: grouped permutes disagree (src %d/%d, dst %d/%d, "
-                  "async %d/%d, or stream)", g.srcPe, srcPe, g.dstPe, dstPe, g.isAsync,
-                  isAsync);
-    return hipErrorInvalidValue;
-  } else if (g.tuple.n == kPermuteMaxTuple) {
-    FACADE_PRINTF("CollectivePermute: at most %d permutes per group", kPermuteMaxTuple);
-    return hipErrorInvalidValue;
   }
   g.tuple.send[g.tuple.n] = sendBuf;
   g.tuple.recv[g.tuple.n] = recvBuf;
@@ -613,7 +651,7 @@ hipError_t CollectivesFacade::RunCollectivePermute(const void* sendBuf, void* re
 }
 
 hipError_t CollectivesFacade::launchPermute(const PermuteGroup& g, bool isAsync) {
-  const PermuteTuple& tuple = g.tuple;
+  const CopyTuple& tuple = g.tuple;
   hipStream_t stream = g.stream;
   // The permute kernels address peers by global LSA rank (heapWin->lsaRank) with
   // the unshifted devComm, so map the communicator-local ranks to global PEs.

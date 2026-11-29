@@ -26,7 +26,7 @@
 // SDMA-based "push" collective-permute for at most one destination. PE myPe copies
 // sendBuf into peer dstPe's recvBuf (self-copy when dstPe == myPe; dstPe < 0 means
 // no outgoing) and waits for srcPe's copy to land in our recvBuf (srcPe < 0 means
-// no incoming). The push kernel moves a tuple of up to kPermuteMaxTuple such
+// no incoming). The push kernel moves a tuple of up to kCopyMaxTuple such
 // buffers in one launch.
 //
 // Compute-free: one block, reusing StartSdmaTupleCopy from
@@ -43,7 +43,7 @@ namespace mori {
 namespace ccl {
 
 // Single-block, compute-free collective-permute (one destination) of a tuple of
-// up to kPermuteMaxTuple buffers.
+// up to kCopyMaxTuple buffers.
 //   tuple    : entry i sends tuple.bytes[i] from tuple.send[i] into the
 //              destination's tuple.recv[i] (raw symmetric-heap pointers)
 //   dstPe    : peer that receives our sendBuf (may be myPe), or -1 if nobody does
@@ -94,7 +94,7 @@ namespace ccl {
 // Launch <<<1, 64>>> with npes <= 8 (SDMA fast path).
 template <int Flags>
 __global__ void CollectivePermutePushKernel(int npes, int dstPe, int srcPe,
-                                            PermuteTuple tuple,
+                                            CopyTuple tuple,
                                             cco::ccoDevComm devComm,
                                             cco::ccoWindow_t heapWin,
                                             uint64_t* __restrict__ permuteCtr,

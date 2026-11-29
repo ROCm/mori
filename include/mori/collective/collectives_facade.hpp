@@ -389,6 +389,11 @@ class CollectivesFacade {
   // isAsync always pushes and returns once the SDMA copies are issued: input
   // must stay untouched and output unread until AsyncDone, and no other
   // collective may run on this communicator in between.
+  // Inside a group, consecutive calls are collected into tuples of at most
+  // kCopyMaxTuple (all with the same stream and isAsync, else
+  // hipErrorInvalidValue) and issued when the group flushes them: a single call
+  // as above, two or more as one SDMA push launch. A call that finds the tuple
+  // full flushes it (synchronously) and starts the next one.
   hipError_t RunAllGather(const void* input, void* output, size_t chunkBytes, hipStream_t stream,
                           bool isAsync = false);
 
@@ -437,10 +442,11 @@ class CollectivesFacade {
   // push (SDMA) or pull (the receiver reads srcPe's sendBuf over XGMI).
   // isAsync: as for RunAllGather (sendBuf untouched, recvBuf unread until
   // AsyncDone).
-  // Inside a group, consecutive calls are collected into one tuple (at most
-  // kPermuteMaxTuple, all with the same srcPe, dstPes, stream and isAsync, else
-  // hipErrorInvalidValue) and issued together when the group flushes them: a
-  // single call as above, two or more as one SDMA push launch.
+  // Inside a group, consecutive calls are collected into tuples of at most
+  // kCopyMaxTuple (all with the same srcPe, dstPes, stream and isAsync, else
+  // hipErrorInvalidValue) and issued when the group flushes them: a single call
+  // as above, two or more as one SDMA push launch. A call that finds the tuple
+  // full flushes it (synchronously) and starts the next one.
   hipError_t RunCollectivePermute(const void* sendBuf, void* recvBuf, size_t numBytes,
                                   int srcPe, const std::vector<int>& dstPes,
                                   hipStream_t stream, bool isAsync = false);
@@ -455,8 +461,9 @@ class CollectivesFacade {
   // GroupEnd() (groups may nest). Inside a group an async Run* call is held
   // back: the next async call flushes it synchronously, and the outermost
   // GroupEnd() issues the last one async, so at most one collective is left
-  // pending for AsyncDone. Sync calls run immediately, except collective-permutes,
-  // which are batched into a tuple (see RunCollectivePermute). GroupEnd(discard=true)
+  // pending for AsyncDone. Sync calls run immediately, except collective-permutes
+  // and all-gathers, which are batched into tuples (see RunCollectivePermute,
+  // RunAllGather). GroupEnd(discard=true)
   // drops the held call instead of issuing it (e.g. when the group failed).
   hipError_t GroupStart() {
     ++groupDepth_;
@@ -472,6 +479,7 @@ class CollectivesFacade {
     auto last = std::exchange(deferred_, nullptr);
     if (discard) {
       permGroup_ = {};
+      agGroup_ = {};
       return hipSuccess;
     }
     return last(/*isAsync=*/true);
@@ -625,12 +633,21 @@ class CollectivesFacade {
   // none) and tuple holds the buffers. Inside a group, permGroup_ accumulates
   // the calls until the group flushes them.
   struct PermuteGroup {
-    PermuteTuple tuple{};
+    CopyTuple tuple{};
     int srcPe = -1, dstPe = -1;
     hipStream_t stream = nullptr;
     bool isAsync = false;
   };
   hipError_t launchPermute(const PermuteGroup& g, bool isAsync);
+
+  // An all-gather launch: tuple holds the (input, output, chunkBytes) entries.
+  // Inside a group, agGroup_ accumulates the calls until the group flushes them.
+  struct AllGatherGroup {
+    CopyTuple tuple{};
+    hipStream_t stream = nullptr;
+    bool isAsync = false;
+  };
+  hipError_t launchAllGather(const AllGatherGroup& g, bool isAsync);
 
   // Holds `launch` until the next async call or the outermost GroupEnd(),
   // first flushing the previously held one synchronously.
@@ -666,8 +683,10 @@ private:
   // GroupStart nesting depth and the async call held back within the group.
   int groupDepth_ = 0;
   std::function<hipError_t(bool isAsync)> deferred_;
-  // Collective-permutes collected in the current group (tuple.n == 0: none).
+  // Collective-permutes / all-gathers collected in the current group
+  // (tuple.n == 0: none).
   PermuteGroup permGroup_;
+  AllGatherGroup agGroup_;
 };
 
 }  // namespace ccl
