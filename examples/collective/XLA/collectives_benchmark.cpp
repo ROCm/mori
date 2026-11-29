@@ -45,6 +45,9 @@
 //   --iters  <n>                                                       [5]
 //   --sub    base:n run on the contiguous sub-communicator of PEs
 //            [base, base+n); size is then split over n ranks        [0:npes]
+//   --tuple  all_gather / collective_permute: issue <n> calls (separate
+//            buffers) inside one GroupStart/GroupEnd, so they are batched
+//            into tuples of at most kCopyMaxTuple per launch            [1]
 //   --mix    with --sub: run the collective on the sub-communicator, then
 //            on the full communicator, so the two interleave on the
 //            sub-communicator's PEs (regression test for per-communicator
@@ -125,6 +128,7 @@ struct Config {
   int subBase{0};
   int subN{0};
   bool mix{false};
+  int tuple{1};  // --tuple: grouped all_gather / collective_permute calls
   // ragged_all_to_all
   size_t rowElems{4096};
   int updates{1};
@@ -596,22 +600,37 @@ static int RunCollective(const Config& cfg, CollectivesFacade* facade, ccoComm* 
     case Collective::kAllGather: {
       const size_t chunk = size / npes, N = size;
       const size_t chunkBytes = chunk * elemSize;
-      void* in = allocBytes(chunk);
-      void* out = allocBytes(N);
-      if (in == nullptr || out == nullptr) { XPUT("ERROR: Allocate failed"); return 1; }
-      HIP_RUNTIME_CHECK(hipMemsetAsync(in, 0, chunkBytes, stream));
-      HIP_RUNTIME_CHECK(hipMemsetAsync(out, 0, N * elemSize, stream));
-      LaunchFillCommon(dt, in, chunk, myPe, blocksFor(chunk), kThreads, stream);
+      const int T = cfg.tuple;
+      std::vector<void*> ins(T), outs(T);
+      for (int t = 0; t < T; t++) {
+        ins[t] = allocBytes(chunk);
+        outs[t] = allocBytes(N);
+        if (ins[t] == nullptr || outs[t] == nullptr) { XPUT("ERROR: Allocate failed"); return 1; }
+        HIP_RUNTIME_CHECK(hipMemsetAsync(ins[t], 0, chunkBytes, stream));
+        HIP_RUNTIME_CHECK(hipMemsetAsync(outs[t], 0, N * elemSize, stream));
+        LaunchFillCommon(dt, ins[t], chunk, myPe, blocksFor(chunk), kThreads, stream);
+      }
       HIP_RUNTIME_CHECK(hipStreamSynchronize(stream));
       ccoBarrierAll(comm);
       return BenchAndVerify(
-          cfg, comm, myPe, stream, static_cast<double>(npes - 1) * chunkBytes, nullptr,
+          cfg, comm, myPe, stream, static_cast<double>(npes - 1) * chunkBytes * T, nullptr,
           [&] {
             toggle();
-            return facade->RunAllGather(in, out, chunkBytes, stream);
+            if (T == 1) return facade->RunAllGather(ins[0], outs[0], chunkBytes, stream);
+            facade->GroupStart();
+            for (int t = 0; t < T; t++) {
+              const hipError_t err = facade->RunAllGather(ins[t], outs[t], chunkBytes, stream);
+              if (err != hipSuccess) {
+                facade->GroupEnd(/*discard=*/true);
+                return err;
+              }
+            }
+            return facade->GroupEnd();
           },
           [&](uint32_t* e) {
-            LaunchVerifyGather(dt, out, chunk, npes, e, blocksFor(N), kThreads, stream);
+            for (int t = 0; t < T; t++) {
+              LaunchVerifyGather(dt, outs[t], chunk, npes, e, blocksFor(N), kThreads, stream);
+            }
           });
     }
     case Collective::kAllToAll: {
@@ -648,22 +667,44 @@ static int RunCollective(const Config& cfg, CollectivesFacade* facade, ccoComm* 
       const size_t numBytes = n * elemSize;
       const int dstPe = (myPe + 1) % npes;
       const int srcPe = (myPe + npes - 1) % npes;
-      void* send = allocBytes(n);
-      void* recv = allocBytes(n);
-      if (send == nullptr || recv == nullptr) { XPUT("ERROR: Allocate failed"); return 1; }
-      HIP_RUNTIME_CHECK(hipMemsetAsync(send, 0, numBytes, stream));
-      HIP_RUNTIME_CHECK(hipMemsetAsync(recv, 0, numBytes, stream));
-      LaunchFillCommon(dt, send, n, myPe, blocksFor(n), kThreads, stream);
+      const int T = cfg.tuple;
+      std::vector<void*> sends(T), recvs(T);
+      for (int t = 0; t < T; t++) {
+        sends[t] = allocBytes(n);
+        recvs[t] = allocBytes(n);
+        if (sends[t] == nullptr || recvs[t] == nullptr) {
+          XPUT("ERROR: Allocate failed");
+          return 1;
+        }
+        HIP_RUNTIME_CHECK(hipMemsetAsync(sends[t], 0, numBytes, stream));
+        HIP_RUNTIME_CHECK(hipMemsetAsync(recvs[t], 0, numBytes, stream));
+        LaunchFillCommon(dt, sends[t], n, myPe, blocksFor(n), kThreads, stream);
+      }
       HIP_RUNTIME_CHECK(hipStreamSynchronize(stream));
       ccoBarrierAll(comm);
       return BenchAndVerify(
-          cfg, comm, myPe, stream, static_cast<double>(numBytes), nullptr,
+          cfg, comm, myPe, stream, static_cast<double>(numBytes) * T, nullptr,
           [&] {
             toggle();
-            return facade->RunCollectivePermute(send, recv, numBytes, srcPe, {dstPe}, stream);
+            if (T == 1) {
+              return facade->RunCollectivePermute(sends[0], recvs[0], numBytes, srcPe, {dstPe},
+                                                  stream);
+            }
+            facade->GroupStart();
+            for (int t = 0; t < T; t++) {
+              const hipError_t err = facade->RunCollectivePermute(sends[t], recvs[t], numBytes,
+                                                                  srcPe, {dstPe}, stream);
+              if (err != hipSuccess) {
+                facade->GroupEnd(/*discard=*/true);
+                return err;
+              }
+            }
+            return facade->GroupEnd();
           },
           [&](uint32_t* e) {
-            LaunchVerifyPermute(dt, recv, n, srcPe, e, blocksFor(n), kThreads, stream);
+            for (int t = 0; t < T; t++) {
+              LaunchVerifyPermute(dt, recvs[t], n, srcPe, e, blocksFor(n), kThreads, stream);
+            }
           });
     }
     case Collective::kRaggedAllToAll: {
@@ -896,6 +937,7 @@ static void Usage(const char* prog) {
        "[--dtype f32|bf16|f16|s32|s64|u8] [--op sum|prod|min|max] "
        "[--mode push|pull|auto|alt (alt: flip push/pull every call)] "
        "[--logS <n>, -1 = auto] [--warmup <n>] [--iters <n>] [--sub base:n [--mix]] "
+       "[--tuple <n>] "
        "[--row <elems>] [--updates <n>] [--zero-frac <f>] [--seed <n>] [--uniform]\n"
        "  coll: reduce_scatter|all_reduce|all_gather|all_to_all|collective_permute|"
        "ragged_all_to_all (rs|ar|ag|a2a|cp|ra2a)",
@@ -923,10 +965,14 @@ static std::pair<size_t, size_t> CollectiveBytes(const Config& cfg, size_t npes)
   size_t bufBytes = 0;
   switch (cfg.coll) {
     case Collective::kReduceScatter: bufBytes = N + chunkBytes; break;
-    case Collective::kAllGather: bufBytes = chunkBytes + N; break;
+    case Collective::kAllGather:
+      bufBytes = cfg.tuple * (chunkBytes + N + 2 * CollectivesFacade::kDefAlign);
+      break;
     case Collective::kAllReduce:
-    case Collective::kAllToAll:
-    case Collective::kCollectivePermute: bufBytes = 2 * N; break;
+    case Collective::kAllToAll: bufBytes = 2 * N; break;
+    case Collective::kCollectivePermute:
+      bufBytes = cfg.tuple * (2 * N + 2 * CollectivesFacade::kDefAlign);
+      break;
     case Collective::kRaggedAllToAll:
       bufBytes = 2 * N + 3 * npes * cfg.updates * sizeof(int64_t) +
                  3 * CollectivesFacade::kDefAlign;
@@ -1010,6 +1056,8 @@ int main(int argc, char* argv[]) {
       }
     } else if (!std::strcmp(argv[i], "--mix")) {
       cfg.mix = true;
+    } else if (!std::strcmp(argv[i], "--tuple")) {
+      cfg.tuple = std::atoi(need("--tuple"));
     } else if (!std::strcmp(argv[i], "--row")) {
       cfg.rowElems = static_cast<size_t>(std::atoll(need("--row")));
     } else if (!std::strcmp(argv[i], "--updates")) {
@@ -1045,6 +1093,11 @@ int main(int argc, char* argv[]) {
   }
   if (cfg.subBase < 0 || cfg.subN < 1 || cfg.subBase + cfg.subN > cfg.npes) {
     XPUT("ERROR: --sub %d:%d must lie within [0, %d)", cfg.subBase, cfg.subN, cfg.npes);
+    return 1;
+  }
+  if (cfg.tuple < 1 || (cfg.tuple > 1 && cfg.coll != Collective::kAllGather &&
+                         cfg.coll != Collective::kCollectivePermute)) {
+    XPUT("ERROR: --tuple must be >= 1, and > 1 only for all_gather / collective_permute");
     return 1;
   }
   if (cfg.mix && cfg.subN == cfg.npes) {
