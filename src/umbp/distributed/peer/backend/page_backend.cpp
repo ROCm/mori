@@ -912,6 +912,16 @@ size_t PageBackend::Touch(const std::vector<std::string>& keys) {
   return held.size();
 }
 
+std::vector<uint64_t> PageBackend::ObjectSizes(const std::vector<std::string>& keys) const {
+  std::vector<uint64_t> sizes(keys.size(), 0);
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    auto it = owned_.find(keys[i]);
+    if (it != owned_.end()) sizes[i] = it->second.size;
+  }
+  return sizes;
+}
+
 void PageBackend::TouchLruLocked(const std::string& key, OwnedSlot& slot) {
   if (!track_eviction_order_) return;
   if (slot.in_lru) {

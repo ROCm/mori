@@ -163,6 +163,13 @@ class PeerPool {
                                      PoolEvictMode mode);
   // Every key unscoped: freed from the medium that currently holds it.
   std::vector<PoolEvictResult> Evict(const std::vector<std::string>& keys, PoolEvictMode mode);
+  // Discard (as `Evict(keys, kDiscard)`) each key whose object on this peer is
+  // exactly `sizes[i]` bytes: for a reader that has just taken a whole object
+  // and keeps it elsewhere.  A key this peer's media do not hold, one held
+  // with another size, and one a medium cannot size are left alone.  Returns
+  // the keys that freed something.
+  size_t EvictWholeObjects(const std::vector<std::string>& keys,
+                           const std::vector<uint64_t>& sizes);
   void ClearLocal();
   std::vector<KvEvent> DrainPendingEvents();
   std::vector<KvEvent> SnapshotOwnedKeysForFullSync();

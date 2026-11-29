@@ -326,6 +326,7 @@ class PageBackend : public MediumBackend {
   // Moves held keys to the recent end of the order, as a read would, without
   // the read's lease.  0 until TrackEvictionOrder().
   size_t Touch(const std::vector<std::string>& keys) override;
+  std::vector<uint64_t> ObjectSizes(const std::vector<std::string>& keys) const override;
 
   // ==================== Reaper ====================
 

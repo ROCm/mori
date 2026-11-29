@@ -223,6 +223,11 @@ class PoolClient {
   // dropped (never demoted), and the pool's drop observer hears of it.
   // Returns the keys that freed something.  Never contacts another peer.
   size_t BatchRemove(const std::vector<std::string>& keys);
+  // IUMBPClient::BatchRemoveIfSize: as BatchRemove, for the keys this node's
+  // media hold with exactly that size.  A key held only by another node is
+  // never touched.
+  size_t BatchRemoveIfSize(const std::vector<std::string>& keys,
+                           const std::vector<uint64_t>& sizes);
 
   // IUMBPClient::SetLocalEvictionHooks, on this node's pool.  The drop hooks
   // always apply; `candidates` only where this node chooses its own victims

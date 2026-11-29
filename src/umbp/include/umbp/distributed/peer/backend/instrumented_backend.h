@@ -117,6 +117,9 @@ class InstrumentedBackend final : public MediumBackend {
   }
   bool OwnsEvictionOrder() const override { return inner_->OwnsEvictionOrder(); }
   size_t Touch(const std::vector<std::string>& keys) override { return inner_->Touch(keys); }
+  std::vector<uint64_t> ObjectSizes(const std::vector<std::string>& keys) const override {
+    return inner_->ObjectSizes(keys);
+  }
 
   void SetAutoFlushHook(size_t threshold, std::function<void()> cb) override {
     inner_->SetAutoFlushHook(threshold, std::move(cb));

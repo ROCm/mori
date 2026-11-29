@@ -5340,6 +5340,12 @@ size_t PoolClient::BatchRemove(const std::vector<std::string>& keys) {
   return freed;
 }
 
+size_t PoolClient::BatchRemoveIfSize(const std::vector<std::string>& keys,
+                                     const std::vector<uint64_t>& sizes) {
+  if (!initialized_ || keys.empty() || default_pool_ == nullptr) return 0;
+  return default_pool_->EvictWholeObjects(keys, sizes);
+}
+
 bool PoolClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
   if (!initialized_ || default_pool_ == nullptr) return false;
   PeerPool::DropObserver observer;

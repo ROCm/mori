@@ -348,6 +348,14 @@ class MediumBackend : public MetricSource {
   // counted each time; a medium that keeps no order returns 0.
   virtual size_t Touch(const std::vector<std::string>& /*keys*/) { return 0; }
 
+  // The size in bytes of each key's object as committed here, 0 for a key this
+  // backend does not hold or a medium that cannot say.  No lease, no recency:
+  // only the answer.  For a caller that drops a key once it has been read in
+  // full and has to know what "in full" is.
+  virtual std::vector<uint64_t> ObjectSizes(const std::vector<std::string>& keys) const {
+    return std::vector<uint64_t>(keys.size(), 0);
+  }
+
   // ---- observability ----
   //
   // A backend does NOT report its own operation counts, byte volumes or

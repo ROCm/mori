@@ -1190,5 +1190,216 @@ TEST(StandaloneShmIpcTest, BatchTouchCountsTheKeysTheServerHolds) {
   unlink(fd_path.c_str());
 }
 
+// A standalone server over a small DRAM store, one client and one registered
+// region, for the UMBP_STANDALONE_READ_MOVES tests. The switch is read when
+// the server is built.
+class ReadMovesRig {
+ public:
+  ReadMovesRig(const char* tag, bool read_moves) {
+    address_ = std::string("unix:///tmp/umbp_standalone_readmoves_") + tag + "_" +
+               std::to_string(getpid()) + ".grpc.sock";
+    grpc_path_ = standalone::UnixPathFromGrpcAddress(address_);
+    fd_path_ = standalone::DeriveFdSocketPath(address_);
+    unlink(grpc_path_.c_str());
+    unlink(fd_path_.c_str());
+    if (read_moves) {
+      setenv("UMBP_STANDALONE_READ_MOVES", "1", 1);
+    } else {
+      unsetenv("UMBP_STANDALONE_READ_MOVES");
+    }
+    UMBPConfig server_cfg;
+    server_cfg.dram.capacity_bytes = 1 << 20;
+    server_cfg.ssd.enabled = false;
+    UMBPStandaloneProcessConfig sp_cfg;
+    sp_cfg.address = address_;
+    sp_cfg.startup_timeout_ms = 5000;
+    server_cfg.standalone_process = sp_cfg;
+    server_ = std::make_unique<standalone::StandaloneServer>(server_cfg, address_);
+    unsetenv("UMBP_STANDALONE_READ_MOVES");
+    started_ = server_->Start();
+    if (!started_) return;
+    server_thread_ = std::thread([this]() { server_->Run(); });
+    client = CreateUMBPClient(server_cfg);
+    HostBufferOptions opts;
+    opts.backing = HostBufferBacking::kAnonymousShm;
+    opts.prefault = false;
+    region_ = allocator_.Alloc(65536, opts);
+    bytes = static_cast<unsigned char*>(region_.ptr);
+    registered_ =
+        region_.valid() && client != nullptr &&
+        client->RegisterMemory(reinterpret_cast<uintptr_t>(region_.ptr), region_.mapped_size);
+  }
+  ~ReadMovesRig() {
+    if (client) {
+      if (registered_) client->DeregisterMemory(reinterpret_cast<uintptr_t>(region_.ptr));
+      client->Close();
+    }
+    if (region_.valid()) allocator_.Free(region_);
+    if (started_) {
+      server_->Shutdown();
+      server_thread_.join();
+    }
+    unlink(grpc_path_.c_str());
+    unlink(fd_path_.c_str());
+  }
+  bool Ready() const { return started_ && registered_; }
+
+  static constexpr size_t kObject = 64;
+  static constexpr size_t kPiece = 16;  // an object is four pieces
+  static unsigned char ByteOf(size_t key, size_t i) {
+    return static_cast<unsigned char>(key * 37 + i * 3 + 1);
+  }
+  // Put object `k` under `name`, as four ranges with the object size given:
+  // how a client that holds a block in pieces writes it.
+  bool PutInPieces(const std::string& name, size_t k) {
+    unsigned char* src = bytes + 1024 + k * kObject;
+    for (size_t i = 0; i < kObject; ++i) src[i] = ByteOf(k, i);
+    std::vector<uintptr_t> ptrs;
+    std::vector<size_t> sizes;
+    std::vector<size_t> offsets;
+    for (size_t piece = 0; piece < kObject / kPiece; ++piece) {
+      ptrs.push_back(reinterpret_cast<uintptr_t>(src + piece * kPiece));
+      sizes.push_back(kPiece);
+      offsets.push_back(piece * kPiece);
+    }
+    return client->BatchPutRanges({name}, {kObject}, {ptrs}, {sizes}, {offsets}) ==
+           std::vector<bool>({true});
+  }
+  // Read pieces `first`..`last` of `name` in ONE call, each to its own
+  // address. True when the call succeeded and the bytes are object `k`'s.
+  bool ReadPieces(const std::string& name, size_t k, size_t first, size_t last) {
+    unsigned char* dst = bytes + 16384 + k * 2 * kObject;
+    std::memset(dst, 0, 2 * kObject);
+    std::vector<uintptr_t> ptrs;
+    std::vector<size_t> sizes;
+    std::vector<size_t> offsets;
+    for (size_t piece = first; piece <= last; ++piece) {
+      // Scattered destinations: piece p lands 24 bytes apart from its neighbour.
+      ptrs.push_back(reinterpret_cast<uintptr_t>(dst + piece * 24));
+      sizes.push_back(kPiece);
+      offsets.push_back(piece * kPiece);
+    }
+    if (client->BatchGetRanges({name}, {ptrs}, {sizes}, {offsets}) != std::vector<bool>({true})) {
+      return false;
+    }
+    for (size_t piece = first; piece <= last; ++piece) {
+      for (size_t i = 0; i < kPiece; ++i) {
+        if (dst[piece * 24 + i] != ByteOf(k, piece * kPiece + i)) return false;
+      }
+    }
+    return true;
+  }
+
+  std::unique_ptr<IUMBPClient> client;
+  unsigned char* bytes = nullptr;
+
+ private:
+  std::string address_;
+  std::string grpc_path_;
+  std::string fd_path_;
+  std::unique_ptr<standalone::StandaloneServer> server_;
+  std::thread server_thread_;
+  HostMemAllocator allocator_;
+  HostBufferHandle region_;
+  bool started_ = false;
+  bool registered_ = false;
+};
+
+// UMBP_STANDALONE_READ_MOVES=1: a key whose ranges in one call cover the whole
+// object leaves the store; the reader holds it and puts it again.
+TEST(StandaloneShmIpcTest, WithReadMovesAKeyReadWholeInOneCallLeavesTheStore) {
+  ReadMovesRig rig("whole", /*read_moves=*/true);
+  ASSERT_TRUE(rig.Ready());
+  ASSERT_TRUE(rig.PutInPieces("whole", 0));
+  ASSERT_TRUE(rig.client->Exists("whole"));
+  // Four ranges, to four addresses, that together are the object.
+  ASSERT_TRUE(rig.ReadPieces("whole", 0, 0, 3));
+  EXPECT_FALSE(rig.client->Exists("whole")) << "read whole: dropped";
+  // A second reader finds nothing, cleanly.
+  unsigned char* dst = rig.bytes + 40000;
+  EXPECT_EQ(rig.client->BatchGetRanges({"whole"}, {{reinterpret_cast<uintptr_t>(dst)}},
+                                       {{ReadMovesRig::kObject}}, {{0}}),
+            std::vector<bool>({false}));
+  // The reader puts it again when it lets go of it, and it is whole again.
+  ASSERT_TRUE(rig.PutInPieces("whole", 0));
+  EXPECT_TRUE(rig.client->Exists("whole"));
+  ASSERT_TRUE(rig.ReadPieces("whole", 0, 0, 3));
+  EXPECT_FALSE(rig.client->Exists("whole"));
+}
+
+TEST(StandaloneShmIpcTest, WithReadMovesAKeyReadInPartStays) {
+  ReadMovesRig rig("part", /*read_moves=*/true);
+  ASSERT_TRUE(rig.Ready());
+  ASSERT_TRUE(rig.PutInPieces("part", 1));
+  // Three of the four pieces: not the whole object.
+  ASSERT_TRUE(rig.ReadPieces("part", 1, 0, 2));
+  EXPECT_TRUE(rig.client->Exists("part"));
+  // The last three: covers the end, not the beginning.
+  ASSERT_TRUE(rig.ReadPieces("part", 1, 1, 3));
+  EXPECT_TRUE(rig.client->Exists("part"));
+  // A gap in the middle: pieces 0 and 2-3 in one call.
+  unsigned char* dst = rig.bytes + 40000;
+  const std::vector<uintptr_t> ptrs{reinterpret_cast<uintptr_t>(dst),
+                                    reinterpret_cast<uintptr_t>(dst + 64)};
+  ASSERT_EQ(rig.client->BatchGetRanges({"part"}, {ptrs}, {{16, 32}}, {{0, 32}}),
+            std::vector<bool>({true}));
+  EXPECT_TRUE(rig.client->Exists("part"));
+  // The whole object over two calls, a half each: neither call read it whole.
+  ASSERT_TRUE(rig.ReadPieces("part", 1, 0, 1));
+  ASSERT_TRUE(rig.ReadPieces("part", 1, 2, 3));
+  EXPECT_TRUE(rig.client->Exists("part"));
+  // And then in one call: gone.
+  ASSERT_TRUE(rig.ReadPieces("part", 1, 0, 3));
+  EXPECT_FALSE(rig.client->Exists("part"));
+}
+
+TEST(StandaloneShmIpcTest, WithReadMovesOnlyTheKeysOfACallThatWereReadWholeGo) {
+  ReadMovesRig rig("mixed", /*read_moves=*/true);
+  ASSERT_TRUE(rig.Ready());
+  ASSERT_TRUE(rig.PutInPieces("mixed-a", 2));
+  ASSERT_TRUE(rig.PutInPieces("mixed-b", 3));
+  unsigned char* dst = rig.bytes + 40000;
+  // One call: all of "mixed-a" (two ranges, given out of order), half of
+  // "mixed-b", and a key the store does not have.
+  const std::vector<std::vector<uintptr_t>> ptrs{
+      {reinterpret_cast<uintptr_t>(dst + 32), reinterpret_cast<uintptr_t>(dst)},
+      {reinterpret_cast<uintptr_t>(dst + 128)},
+      {reinterpret_cast<uintptr_t>(dst + 256)}};
+  EXPECT_EQ(rig.client->BatchGetRanges({"mixed-a", "mixed-b", "mixed-missing"}, ptrs,
+                                       {{32, 32}, {32}, {64}}, {{32, 0}, {0}, {0}}),
+            (std::vector<bool>{true, true, false}));
+  for (size_t i = 0; i < ReadMovesRig::kObject; ++i) {
+    EXPECT_EQ(dst[i], ReadMovesRig::ByteOf(2, i)) << "byte " << i;
+  }
+  EXPECT_EQ(rig.client->BatchExists({"mixed-a", "mixed-b"}), (std::vector<bool>{false, true}));
+}
+
+TEST(StandaloneShmIpcTest, WithReadMovesAPlainGetOfTheWholeObjectMovesItToo) {
+  ReadMovesRig rig("plain", /*read_moves=*/true);
+  ASSERT_TRUE(rig.Ready());
+  ASSERT_TRUE(rig.PutInPieces("plain-a", 4));
+  ASSERT_TRUE(rig.PutInPieces("plain-b", 5));
+  unsigned char* dst = rig.bytes + 40000;
+  ASSERT_TRUE(rig.client->Get("plain-a", reinterpret_cast<uintptr_t>(dst), ReadMovesRig::kObject));
+  for (size_t i = 0; i < ReadMovesRig::kObject; ++i) EXPECT_EQ(dst[i], ReadMovesRig::ByteOf(4, i));
+  EXPECT_FALSE(rig.client->Exists("plain-a"));
+  ASSERT_EQ(rig.client->BatchGet({"plain-b"}, {reinterpret_cast<uintptr_t>(dst + 128)},
+                                 {ReadMovesRig::kObject}),
+            std::vector<bool>({true}));
+  EXPECT_FALSE(rig.client->Exists("plain-b"));
+}
+
+// Off, the default: reading a key whole leaves it where it is.
+TEST(StandaloneShmIpcTest, WithoutReadMovesAKeyReadWholeStays) {
+  ReadMovesRig rig("off", /*read_moves=*/false);
+  ASSERT_TRUE(rig.Ready());
+  ASSERT_TRUE(rig.PutInPieces("kept", 6));
+  ASSERT_TRUE(rig.ReadPieces("kept", 6, 0, 3));
+  EXPECT_TRUE(rig.client->Exists("kept"));
+  unsigned char* dst = rig.bytes + 40000;
+  ASSERT_TRUE(rig.client->Get("kept", reinterpret_cast<uintptr_t>(dst), ReadMovesRig::kObject));
+  EXPECT_TRUE(rig.client->Exists("kept"));
+}
+
 }  // namespace
 }  // namespace mori::umbp

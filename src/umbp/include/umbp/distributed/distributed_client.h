@@ -83,6 +83,8 @@ class DistributedClient : public IUMBPClient {
   size_t BatchPrefetch(const std::vector<std::string>& keys) override;
   size_t BatchTouch(const std::vector<std::string>& keys) override;
   size_t BatchRemove(const std::vector<std::string>& keys) override;
+  size_t BatchRemoveIfSize(const std::vector<std::string>& keys,
+                           const std::vector<uint64_t>& sizes) override;
   bool SetLocalEvictionHooks(LocalEvictionHooks hooks) override;
 
   bool Clear() override;

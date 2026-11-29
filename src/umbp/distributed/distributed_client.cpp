@@ -368,6 +368,14 @@ size_t DistributedClient::BatchRemove(const std::vector<std::string>& keys) {
   return pool_client_->BatchRemove(keys);
 }
 
+size_t DistributedClient::BatchRemoveIfSize(const std::vector<std::string>& keys,
+                                            const std::vector<uint64_t>& sizes) {
+  if (closing_ || keys.empty()) return 0;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return 0;
+  return pool_client_->BatchRemoveIfSize(keys, sizes);
+}
+
 bool DistributedClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
   if (closing_) return false;
   std::shared_lock lk(op_mutex_);

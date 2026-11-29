@@ -690,6 +690,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     } else {
       MORI_UMBP_INFO("[StandaloneServer] data plane: serialized reads (SSD medium)");
     }
+    if (read_moves_) {
+      MORI_UMBP_INFO(
+          "[StandaloneServer] client reads move (UMBP_STANDALONE_READ_MOVES=1): a key a client "
+          "has read whole in one call is dropped from this node's store; the client holds it and "
+          "puts it again. A partial read, a key held by another node only, and the L1 pools' own "
+          "reads (UMBP_L1_STORE_MOVE) drop nothing");
+    }
     return true;
   }
 
@@ -756,7 +763,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status Get(grpc::ServerContext*, const ::umbp::GetRequest* request,
                    ::umbp::BoolResponse* response) override {
-    DataPathLock lock(client_mu_, ReadLocking());
+    std::optional<DataPathLock> lock;
+    lock.emplace(client_mu_, ReadLocking());
     uintptr_t ptr = 0;
     if (!ResolveRange(request->client_id(), request->region_base(), request->shm_offset(),
                       request->size(), &ptr)) {
@@ -767,7 +775,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
     }
-    SetBool(response, client_->Get(request->key(), ptr, static_cast<size_t>(request->size())));
+    const bool got = client_->Get(request->key(), ptr, static_cast<size_t>(request->size()));
+    SetBool(response, got);
+    if (read_moves_ && got) {
+      lock.reset();
+      DropWholeReads({request->key()}, {request->size()});
+    }
     return grpc::Status::OK;
   }
 
@@ -888,7 +901,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                         ::umbp::BatchBoolResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<size_t> sizes = Sizes(*request);
-    DataPathLock lock(client_mu_, ReadLocking());
+    std::optional<DataPathLock> lock;
+    lock.emplace(client_mu_, ReadLocking());
     std::vector<uintptr_t> ptrs;
     if (!ResolveBatch(*request, &ptrs)) {
       FillFalse(request->keys_size(), response);
@@ -898,7 +912,19 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       FillFalse(request->keys_size(), response);
       return grpc::Status::OK;
     }
-    FillResults(client_->BatchGet(keys, ptrs, sizes), response);
+    const std::vector<bool> got = client_->BatchGet(keys, ptrs, sizes);
+    FillResults(got, response);
+    if (read_moves_) {
+      lock.reset();
+      std::vector<std::string> whole;
+      std::vector<uint64_t> covered;
+      for (size_t i = 0; i < keys.size() && i < got.size(); ++i) {
+        if (!got[i] || sizes[i] == 0) continue;
+        whole.push_back(keys[i]);
+        covered.push_back(sizes[i]);
+      }
+      DropWholeReads(whole, covered);
+    }
     return grpc::Status::OK;
   }
 
@@ -953,7 +979,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                          request->sizes(static_cast<int>(i))});
     }
 
-    DataPathLock lock(client_mu_, ReadLocking());
+    std::optional<DataPathLock> lock;
+    lock.emplace(client_mu_, ReadLocking());
     std::vector<uintptr_t> flat_ptrs;
     if (!ResolveRanges(request->client_id(), queries, &flat_ptrs, /*allow_zero=*/true) ||
         shutdown_.load()) {
@@ -977,7 +1004,22 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
             static_cast<size_t>(request->object_offsets(static_cast<int>(cursor))));
       }
     }
-    FillResults(client_->BatchGetRanges(*keys, ptrs, sizes, offsets), response);
+    const std::vector<bool> got = client_->BatchGetRanges(*keys, ptrs, sizes, offsets);
+    FillResults(got, response);
+    if (read_moves_) {
+      lock.reset();
+      // A key whose ranges in this call cover its object from byte 0 on with
+      // no gap is a candidate; the store drops it only if that is all of it.
+      std::vector<std::string> whole;
+      std::vector<uint64_t> covered;
+      for (size_t i = 0; i < key_count && i < got.size(); ++i) {
+        uint64_t bytes = 0;
+        if (!got[i] || !CoveredFromZero(offsets[i], sizes[i], &bytes)) continue;
+        whole.push_back((*keys)[i]);
+        covered.push_back(bytes);
+      }
+      DropWholeReads(whole, covered);
+    }
     return grpc::Status::OK;
   }
 
@@ -1965,6 +2007,53 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   // `key_count` rather than request.keys_size(): a get may name its keys by a
   // handle, in which case the request carries none.
+  // Whether the ranges (`offsets`, `sizes`, parallel) cover an object from its
+  // first byte on without a gap, and up to which byte: overlapping and
+  // unordered ranges count, empty ones do not.
+  static bool CoveredFromZero(const std::vector<size_t>& offsets, const std::vector<size_t>& sizes,
+                              uint64_t* covered) {
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(offsets.size());
+    for (size_t i = 0; i < offsets.size() && i < sizes.size(); ++i) {
+      if (sizes[i] != 0) ranges.emplace_back(offsets[i], sizes[i]);
+    }
+    if (ranges.empty()) return false;
+    if (!std::is_sorted(ranges.begin(), ranges.end())) std::sort(ranges.begin(), ranges.end());
+    uint64_t end = 0;
+    for (const auto& range : ranges) {
+      if (range.first > end) return false;
+      end = std::max(end, range.first + range.second);
+    }
+    *covered = end;
+    return true;
+  }
+
+  // UMBP_STANDALONE_READ_MOVES. `keys` were just read by a client, each from
+  // byte 0 up to `covered[i]` with no gap, and the bytes are in the client's
+  // memory (a get returns once they are). The store drops those whose object
+  // is exactly that long -- read whole -- from this node's media; the client
+  // holds the block and puts it again when it lets go of it. Not under the
+  // read's lock. A key another reader still holds stays (the store keeps what
+  // a read is using), as does one only another node holds.
+  void DropWholeReads(const std::vector<std::string>& keys, const std::vector<uint64_t>& covered) {
+    if (keys.empty()) return;
+    size_t dropped = 0;
+    {
+      DataPathLock lock(client_mu_, WriteLocking());
+      if (shutdown_.load()) return;
+      dropped = client_->BatchRemoveIfSize(keys, covered);
+    }
+    if (dropped == 0) return;
+    constexpr uint64_t kLogEvery = 16384;
+    const uint64_t before = read_moved_keys_.fetch_add(dropped, std::memory_order_relaxed);
+    if ((before + dropped) / kLogEvery != before / kLogEvery) {
+      MORI_UMBP_INFO(
+          "[StandaloneServer] client reads move: {} keys dropped from the store after a client "
+          "read them whole",
+          before + dropped);
+    }
+  }
+
   static bool ValidateRangeRequest(const ::umbp::BatchRangeDataRequest& request, bool put,
                                    size_t key_count, size_t* total_ranges) {
     if (!total_ranges || static_cast<size_t>(request.range_counts_size()) != key_count)
@@ -2078,6 +2167,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   KeyHandleTable key_handles_;
   KeyHandleStats key_handle_stats_;
+
+  // UMBP_STANDALONE_READ_MOVES: a key a client read whole leaves the store.
+  const bool read_moves_ = EnvSwitchOn("UMBP_STANDALONE_READ_MOVES");
+  std::atomic<uint64_t> read_moved_keys_{0};
 
   std::atomic<bool> fd_running_{false};
   int listen_fd_ = -1;

@@ -157,6 +157,15 @@ class IUMBPClient {
   /// that has no such call.
   virtual size_t BatchRemove(const std::vector<std::string>& /*keys*/) { return 0; }
 
+  /// `BatchRemove` for the keys whose object on this node is exactly
+  /// `sizes[i]` bytes; the others are left alone.  For a server that drops a
+  /// key once a reader has taken the whole of it.  Returns the keys that freed
+  /// something here; 0 from an implementation that has no such call.
+  virtual size_t BatchRemoveIfSize(const std::vector<std::string>& /*keys*/,
+                                   const std::vector<uint64_t>& /*sizes*/) {
+    return 0;
+  }
+
   /// Install (or, with empty functions, remove) the hooks above on this
   /// node's store.  False where there is no store in this process to hook: a
   /// client that forwards to a server.  The functions must stay callable

@@ -1243,6 +1243,35 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<std::string>& key
   return Evict(requests, mode);
 }
 
+size_t PeerPool::EvictWholeObjects(const std::vector<std::string>& keys,
+                                   const std::vector<uint64_t>& sizes) {
+  if (keys.empty() || sizes.size() != keys.size()) return 0;
+  std::vector<std::string> whole;
+  {
+    std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
+    if (backends_ == nullptr) return 0;
+    // Held here with exactly that size, and with no other size on any medium.
+    std::vector<char> match(keys.size(), 0);
+    std::vector<char> differs(keys.size(), 0);
+    for (auto* backend : backends_->All()) {
+      const std::vector<uint64_t> held = backend->ObjectSizes(keys);
+      for (size_t i = 0; i < keys.size() && i < held.size(); ++i) {
+        if (held[i] == 0) continue;
+        (held[i] == sizes[i] ? match[i] : differs[i]) = 1;
+      }
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (match[i] != 0 && differs[i] == 0) whole.push_back(keys[i]);
+    }
+  }
+  if (whole.empty()) return 0;
+  size_t freed = 0;
+  for (const PoolEvictResult& result : Evict(whole, PoolEvictMode::kDiscard)) {
+    if (result.bytes_freed > 0) ++freed;
+  }
+  return freed;
+}
+
 std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>& requests,
                                              PoolEvictMode mode) {
   // Drops run without operation_mutex_; this keeps ClearLocal out meanwhile.
