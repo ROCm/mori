@@ -682,8 +682,10 @@ TransferRef ClassifiedUserBytes(void* ptr, uint64_t size) {
 // What the local copy engines read of an endpoint: they plan and copy from the
 // host pointer, location and device alone.  A registered ref also carries the
 // mori-io MemoryDesc -- strings and a map of backend blobs -- that only a
-// remote transfer needs.
-TransferRef LocalEndpoint(const TransferRef& ref) {
+// remote transfer, or a NIC-loopback copy, needs.  `keep_descriptor` (the
+// engine's LocalItemsUseDescriptors) returns the ref whole.
+TransferRef LocalEndpoint(const TransferRef& ref, bool keep_descriptor) {
+  if (keep_descriptor) return ref;
   return TransferRef::HostBytes(ref.host_ptr, ref.size, ref.loc, ref.device);
 }
 
@@ -1847,6 +1849,14 @@ bool PoolClient::BuildLocalRangeTransfers(MediumBackend* backend,
   // imports, so this is the path a real deployment takes; ClassifiedUserBytes
   // stays as the answer for genuinely unregistered memory, where the pointer
   // really does have to be interrogated.
+  //
+  // Each fragment's item holds both endpoints by value, and a batch can emit
+  // hundreds of thousands of fragments.  Copying the registered refs whole
+  // copied their MemoryDescs too -- several heap allocations per fragment, and
+  // items large enough that the list for one put batch ran to hundreds of
+  // megabytes -- so items get the local endpoints only, unless the engine
+  // routes local items by their descriptors (UMBP_LOCAL_RDMA_COPY).
+  const bool keep_descriptors = transfer_engine_->LocalItemsUseDescriptors();
   std::vector<TransferRef> user_refs;
   std::vector<uint64_t> user_offsets;
   {
@@ -1858,7 +1868,7 @@ bool PoolClient::BuildLocalRangeTransfers(MediumBackend* backend,
     for (const auto& range : ranges) {
       if (range.user == nullptr) return false;
       if (const RegisteredRegion* reg = FindRegisteredRegionLocked(range.user, range.size)) {
-        user_refs.push_back(LocalEndpoint(reg->ref));
+        user_refs.push_back(LocalEndpoint(reg->ref, keep_descriptors));
         user_offsets.push_back(reinterpret_cast<uintptr_t>(range.user) -
                                reinterpret_cast<uintptr_t>(reg->base));
       } else {
@@ -1868,14 +1878,9 @@ bool PoolClient::BuildLocalRangeTransfers(MediumBackend* backend,
     }
   }
 
-  // Each fragment's item holds both endpoints by value, and a batch can emit
-  // hundreds of thousands of fragments.  Copying the registered refs whole
-  // copied their MemoryDescs too -- several heap allocations per fragment, and
-  // items large enough that the list for one put batch ran to hundreds of
-  // megabytes -- so every item gets the local endpoints only.
   std::vector<TransferRef> buffer_refs(backend->BufferCount());
   for (size_t i = 0; i < buffer_refs.size(); ++i) {
-    buffer_refs[i] = LocalEndpoint(backend->BufferRef(static_cast<uint32_t>(i)));
+    buffer_refs[i] = LocalEndpoint(backend->BufferRef(static_cast<uint32_t>(i)), keep_descriptors);
   }
 
   for (size_t r = 0; r < ranges.size(); ++r) {

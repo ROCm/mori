@@ -405,6 +405,13 @@ class TransferEngine : public MemoryRegistrar, public MetricSource {
     return CanHandle(src, dst);
   }
 
+  // Whether this engine may route an item whose endpoints are both on this
+  // node by their mori-io descriptors (TransferRef::mem), not just by host
+  // pointer, location and device.  A caller that builds many local items may
+  // drop the descriptors, which are costly to copy, only while this is false.
+  // Default: local items are routed and copied by host pointer alone.
+  virtual bool LocalItemsUseDescriptors() const { return false; }
+
   // The one planning hook; see TransferPlanBuilder.  `expected_items` is a
   // reservation hint.
   virtual std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(

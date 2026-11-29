@@ -202,6 +202,13 @@ bool CompositeTransferEngine::CanHandle(const TransferRef& src, const TransferRe
   return SelectEngine(src, dst) != nullptr;
 }
 
+bool CompositeTransferEngine::LocalItemsUseDescriptors() const {
+  for (const auto& engine : engines_) {
+    if (engine->LocalItemsUseDescriptors()) return true;
+  }
+  return false;
+}
+
 class CompositeTransferEngine::PlanBuilder final : public TransferPlanBuilder {
  public:
   PlanBuilder(const CompositeTransferEngine& owner, size_t expected_items)

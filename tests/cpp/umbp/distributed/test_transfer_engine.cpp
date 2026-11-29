@@ -1053,6 +1053,23 @@ TEST(CompositeTransferEngine, BuilderGroupsHbmAndBatchesOtherEngines) {
   ExpectPlanContract(items, planned);
 }
 
+// A caller may drop the descriptors of the local items it builds (PoolClient's
+// ranged I/O does, to keep each item small) only while no engine routes a local
+// pair by them; the NIC loopback recognizes its pairs by both descriptors.
+TEST(CompositeTransferEngine, LocalItemsUseDescriptorsOnlyWithTheNicLoopback) {
+  CompositeTransferEngine composite;
+  composite.AddEngine(std::make_unique<LocalCopyEngine>());
+  composite.AddEngine(std::make_unique<HbmCopyEngine>());
+  EXPECT_FALSE(composite.LocalItemsUseDescriptors());
+  auto rdma_owned = std::make_unique<MoriIoEngine>("local", mori::io::IOEngineConfig{},
+                                                   /*bounce_bytes=*/0);
+  MoriIoEngine* rdma = rdma_owned.get();
+  composite.AddEngine(std::move(rdma_owned));
+  EXPECT_FALSE(composite.LocalItemsUseDescriptors());
+  rdma->SetLocalLoopback(true, /*min_item_bytes=*/0);
+  EXPECT_TRUE(composite.LocalItemsUseDescriptors());
+}
+
 TEST(CompositeTransferEngine, RejectsAPairNoEngineClaims) {
   auto composite = std::make_unique<CompositeTransferEngine>();
   composite->AddEngine(std::make_unique<LocalCopyEngine>());

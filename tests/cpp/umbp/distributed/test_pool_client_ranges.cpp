@@ -30,7 +30,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -43,8 +45,11 @@
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/master/master_server.h"
+#include "umbp/distributed/metrics/component_metrics.h"
+#include "umbp/distributed/metrics/metric_sink.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/pool_client.h"
+#include "umbp/distributed/transfer/mori_io_engine.h"
 #include "umbp/umbp_client.h"
 
 namespace mori::umbp {
@@ -755,6 +760,101 @@ TEST_F(PoolClientRangesTest, StaleSelfLocationIsExcludedBeforeRemoteFetch) {
   ASSERT_EQ(result, std::vector<bool>({true}));
   EXPECT_EQ(std::memcmp(out_a.data(), remote_object.data() + 123, out_a.size()), 0);
   EXPECT_EQ(std::memcmp(out_b.data(), remote_object.data() + 5000, out_b.size()), 0);
+}
+
+// Transfer plans each engine carried, from the transfer engine's own counters.
+class EngineOpsSink final : public MetricSink {
+ public:
+  void AddCounter(std::string name, std::string, Labels labels, double delta) override {
+    if (name != MORI_UMBP_METRIC_TRANSFER_OPS_TOTAL) return;
+    std::string engine, status;
+    for (const auto& [key, value] : labels) {
+      if (key == "engine") engine = value;
+      if (key == "status") status = value;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    if (status == "ok") ops_[engine] += delta;
+  }
+  void SetGauge(std::string, std::string, Labels, double) override {}
+  void Observe(std::string, std::string, Labels, const std::vector<double>&, double) override {}
+  double Ops(const std::string& engine) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return ops_[engine];
+  }
+
+ private:
+  std::mutex mu_;
+  std::map<std::string, double> ops_;
+};
+
+// With UMBP_LOCAL_RDMA_COPY, a ranged put or get between a registered GPU
+// buffer and the pool goes over the NIC: the loopback recognizes the pair by
+// both endpoints' mori-io descriptors, so the ranged items must keep them, or
+// the copy engine carries the pair instead.
+TEST(PoolClientLocalRdmaCopy, RangedIoOfRegisteredGpuMemoryTakesTheNic) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "requires a GPU";
+  {
+    MoriIoEngine probe("local-rdma-copy-probe", mori::io::IOEngineConfig{"127.0.0.1", 0}, 0);
+    probe.SetLocalLoopback(true, 0);
+    if (!probe.Init() || !probe.LocalLoopback()) GTEST_SKIP() << "no NIC loopback here";
+  }
+  struct EnvGuard {
+    EnvGuard() {
+      setenv("UMBP_LOCAL_RDMA_COPY", "1", 1);
+      setenv("UMBP_LOCAL_RDMA_COPY_MIN_BYTES", "0", 1);
+    }
+    ~EnvGuard() {
+      unsetenv("UMBP_LOCAL_RDMA_COPY");
+      unsetenv("UMBP_LOCAL_RDMA_COPY_MIN_BYTES");
+    }
+  } env;
+
+  EngineOpsSink sink;
+  PoolClientConfig cfg;
+  cfg.master_config.node_id = "local-rdma-copy-ranges";
+  cfg.master_config.node_address = "127.0.0.1";
+  cfg.io_engine.host = "127.0.0.1";
+  cfg.io_engine.port = 0;
+  cfg.dram_page_size = kPageSize;
+  cfg.dram.buffer_sizes = {64 * kPageSize};
+  cfg.metric_sink = &sink;
+  PoolClient client(cfg);
+  ASSERT_TRUE(client.Init());
+
+  constexpr size_t kObject = 4 * kPageSize;
+  void* gpu = nullptr;
+  ASSERT_EQ(hipMalloc(&gpu, 2 * kObject), hipSuccess);
+  std::unique_ptr<void, decltype(&hipFree)> allocation(gpu, hipFree);
+  char* const src = static_cast<char*>(gpu);
+  char* const dst = src + kObject;
+  std::vector<char> expected(kObject);
+  for (size_t i = 0; i < kObject; ++i) expected[i] = static_cast<char>((i * 13 + 5) & 0xff);
+  ASSERT_EQ(hipMemcpy(src, expected.data(), kObject, hipMemcpyHostToDevice), hipSuccess);
+  ASSERT_EQ(hipMemset(dst, 0, kObject), hipSuccess);
+  ASSERT_TRUE(client.RegisterMemory(gpu, 2 * kObject, mori::io::MemoryLocationType::GPU, 0));
+
+  // Three ranges, the middle one across a page boundary.
+  const std::vector<size_t> sizes = {1024, 2 * kPageSize, kObject - 1024 - 2 * kPageSize};
+  const std::vector<size_t> offsets = {0, 1024, 1024 + 2 * kPageSize};
+  std::vector<const void*> put_ptrs;
+  std::vector<void*> get_ptrs;
+  for (size_t offset : offsets) {
+    put_ptrs.push_back(src + offset);
+    get_ptrs.push_back(dst + offset);
+  }
+  ASSERT_EQ(client.BatchPutRanges({"nic-ranges"}, {kObject}, {put_ptrs}, {sizes}, {offsets}),
+            std::vector<bool>{true});
+  ASSERT_EQ(client.BatchGetRanges({"nic-ranges"}, {get_ptrs}, {sizes}, {offsets}),
+            std::vector<bool>{true});
+
+  std::vector<char> actual(kObject);
+  ASSERT_EQ(hipMemcpy(actual.data(), dst, kObject, hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(actual, expected);
+  client.DeregisterMemory(gpu);
+  client.Shutdown();                         // publishes the counters one last time
+  EXPECT_GE(sink.Ops("MoriIoEngine"), 2.0);  // at least a push and a pull
+  EXPECT_EQ(sink.Ops("HbmCopyEngine"), 0.0);
 }
 
 TEST_F(PoolClientRangesTest, GpuRangesUseGatherKernel) {

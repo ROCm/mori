@@ -121,6 +121,8 @@ class MoriIoEngine final : public TransferEngine, public PeerDirectory {
   // declined (see SetLocalLoopback).  A remote pair is size-independent.
   bool CanHandleSized(const TransferRef& src, const TransferRef& dst,
                       uint64_t item_bytes) const override;
+  // A loopback pair is recognized by both endpoints' descriptors.
+  bool LocalItemsUseDescriptors() const override { return local_loopback_; }
 
   // Group by (src MR id, dst MR id), first-appearance order, coalescing
   // segments that are exactly contiguous on BOTH sides.  Items whose local side

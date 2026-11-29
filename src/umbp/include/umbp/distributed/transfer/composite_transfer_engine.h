@@ -75,6 +75,8 @@ class CompositeTransferEngine final : public TransferEngine {
   void Deregister(const TransferRef& ref) override;
 
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override;
+  // True if any sub-engine's is.
+  bool LocalItemsUseDescriptors() const override;
 
   // Routes each item to its engine's builder and tags plans with the engine.
   // Plans are grouped by engine, in first-seen order.
