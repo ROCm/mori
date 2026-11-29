@@ -158,13 +158,14 @@ _TDM_A2A_BLOCKS = 64
 # only: 64 is what ships. Must equal MORI_CCL_TDM_A2A_MAX_BLOCKS.
 _TDM_A2A_MAX_BLOCKS = 128
 _TDM_A2A_SHARED_MEM = (_TDM_THREADS // _TDM_WAVE_SIZE) * _TDM_A2A_TILE_BYTES
-# Reduce-scatter calls of at least this many bytes a rank take the kernel whose
-# extra blocks sum while the others transfer (TdmReduceWideKernel_u32); below it
-# the sums keep up inside the blocks that push.
+# Calls of at least this many bytes a rank take the kernel whose extra blocks sum
+# or copy while the others transfer (TdmWideKernel_u32): a reduce-scatter, and
+# an all-to-all or all-gather into an output no rank writes directly. Below it
+# the blocks that push keep up with both.
 _TDM_WIDE_MIN_BYTES = 64 * 1024 * 1024
-# Blocks of that kernel that only sum, at most 2 * _TDM_A2A_MAX_BLOCKS. With 64
-# blocks transferring, fewer leave sums to finish after the transfer and more
-# get in each other's way.
+# Blocks of that kernel that only sum or copy, at most 2 * _TDM_A2A_MAX_BLOCKS.
+# With 64 blocks transferring, fewer leave work to finish after the transfer
+# and more get in each other's way.
 _TDM_WIDE_SUM_BLOCKS = 96
 # Must equal MORI_CCL_TDM_A2A_SYNC_WORDS: a slot per block, the go word, the
 # two masks of the registered-output handshake, the counter of its push and the
@@ -595,8 +596,8 @@ class All2allSdma:
         self._tdm_auto_outputs.append(output_data)
 
     def _tdm_wide(self, count: int) -> bool:
-        # Whether a reduce takes the kernel with blocks that only sum: the call is
-        # large, and a rank holds a word a transfer block among the tile words of a
+        # Whether a call is large enough for the kernel with blocks that only sum or
+        # copy, and a rank holds a word a transfer block among the tile words of a
         # rank.
         tile_stride = -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
         return (
@@ -604,7 +605,9 @@ class All2allSdma:
             and tile_stride >= self._tdm_blocks
         )
 
-    def _launch_tdm(self, args, output_ptr: int, count: int, s: int) -> None:
+    def _launch_tdm(
+        self, args, input_ptr: int, output_ptr: int, count: int, s: int
+    ) -> None:
         # hipModuleLaunchKernel copies the argument bytes at launch, and a graph
         # capture keeps that copy, so the buffer is reused for every call.
         ctypes.memmove(self._tdm_args, args, _TDM_A2A_BASE_ARGS_BYTES)
@@ -631,7 +634,28 @@ class All2allSdma:
         ctypes.c_uint64.from_buffer(
             self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 56
         ).value = (reg[1] if reg else 0)
-        wide = bool(self._reduce) and not ll and self._tdm_wide(count)
+        wide = not ll and self._tdm_wide(count)
+        if wide and not self._reduce:
+            # An all-to-all: the extra blocks copy what lands into the output, if no
+            # rank writes it directly and it does not overlap the input, which is
+            # still being sent while they copy. An all-gather may send this rank's
+            # own chunk of the output: nothing is copied over it.
+            nbytes = count * self.npes * 4
+            wide = (
+                self._copy_out
+                and self._tdm_result is None
+                and not self._tdm_reg_count
+                and (
+                    not (
+                        input_ptr < output_ptr + nbytes
+                        and output_ptr < input_ptr + nbytes
+                    )
+                    or (
+                        self._gather
+                        and input_ptr == output_ptr + self.my_pe * count * 4
+                    )
+                )
+            )
         word = 2 if self._tdm_reg_count else 0
         if wide:
             # Bits 40-47: the blocks of the grid that transfer.
@@ -655,9 +679,9 @@ class All2allSdma:
         grid = self._tdm_blocks
         if self._reduce and not ll:
             name = "TdmReduceOneKernel_u32"
-            if wide:
-                name = "TdmReduceWideKernel_u32"
-                grid = self._tdm_blocks + _TDM_WIDE_SUM_BLOCKS
+        if wide:
+            name = "TdmWideKernel_u32"
+            grid = self._tdm_blocks + _TDM_WIDE_SUM_BLOCKS
         _get_ccl_func(name).launch_struct(
             (grid,),
             (_TDM_THREADS,),
@@ -680,7 +704,9 @@ class All2allSdma:
             # Ordered on the stream like any kernel: no host synchronization,
             # so it can be captured into a graph.
             self._tdm_auto_register(output_data, count)
-            self._launch_tdm(args, output_data.data_ptr(), count, s)
+            self._launch_tdm(
+                args, input_data.data_ptr(), output_data.data_ptr(), count, s
+            )
             return time.perf_counter() - t0
         _get_ccl_func("OneShotAll2allSdmaKernel_u32").launch_struct(
             (1,), (64,), 0, s, args
@@ -699,7 +725,9 @@ class All2allSdma:
         )
         if self._backend == "tdm":
             self._tdm_auto_register(output_data, count)
-            self._launch_tdm(args, output_data.data_ptr(), count, s)
+            self._launch_tdm(
+                args, input_data.data_ptr(), output_data.data_ptr(), count, s
+            )
         else:
             _get_ccl_func("OneShotAll2allSdmaAsyncPutKernel_u32").launch_struct(
                 (1,), (64,), 0, s, args

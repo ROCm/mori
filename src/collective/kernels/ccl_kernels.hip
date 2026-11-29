@@ -192,9 +192,10 @@ extern "C" __global__ void TdmAll2allKernel_u32(CclTdmAll2allArgs args) {
                                   args.outputMemObj, args.outputReg, args.scratchMemObj);
 }
 
-// The reduces of a handle through TDM, for calls too large for LL128 lines: the kernel in which
-// every block pushes and then sums, the one whose second half of the grid sums while the first
-// transfers, and the one that only exchanges the start tokens of a handle.
+// Kernels of their own for the reduces of a handle through TDM, calls too large for LL128
+// lines: the one in which every block pushes and then sums, the one with blocks that only
+// sum or copy while the others transfer (also the all-to-all of large calls into an output
+// no rank writes directly), and the one that only exchanges the start tokens of a handle.
 extern "C" __global__ void TdmReduceTokensKernel_u32(CclTdmAll2allArgs args) {
   const CclAll2allArgs<uint32_t>& a = args.base;
   TdmReduceTokensKernel_body(a.myPe, a.npes, a.flagsMemObj, args.sync, args.outputReg);
@@ -208,7 +209,7 @@ extern "C" __global__ void TdmReduceTokensKernel_u32(CclTdmAll2allArgs args) {
                    args.outputReg, args.scratchMemObj);                                       \
   }
 CCL_WRAP_TDM_REDUCE(TdmReduceOneKernel_u32, TdmReduceOneKernel_body)
-CCL_WRAP_TDM_REDUCE(TdmReduceWideKernel_u32, TdmReduceWideKernel_body)
+CCL_WRAP_TDM_REDUCE(TdmWideKernel_u32, TdmWideKernel_body)
 #endif
 
 // ============================================================================

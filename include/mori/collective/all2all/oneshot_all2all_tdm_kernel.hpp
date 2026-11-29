@@ -106,7 +106,7 @@ namespace collective {
 // The ranks whose registered scratch this rank writes, one bit a rank, under the call number
 // like the two masks; block 0 leaves it for the other blocks before the go word.
 #define MORI_CCL_TDM_A2A_SYNC_SCRATCH (MORI_CCL_TDM_A2A_MAX_BLOCKS + 4)
-// The reduce with blocks that only sum (TdmReduceWideKernel_body): the call number each
+// The kernel with blocks that only sum or copy (TdmWideKernel_body): the call number each
 // transfer block leaves for them, a word a block, and after those the last call of each block
 // that sums, up to twice as many.
 #define MORI_CCL_TDM_A2A_SYNC_WIDE (MORI_CCL_TDM_A2A_MAX_BLOCKS + 5)
@@ -1002,12 +1002,15 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
   }
 }
 
-// A reduce in which some blocks transfer and the others sum what lands meanwhile, so that
-// the sums do not hold up the transfer: an all-reduce in one transfer (srcStride 0: every rank
-// sends its chunk4 elements whole and keeps the sum of all of them) or a reduce-scatter
-// (srcStride chunk4: every rank sends chunk j to rank j and keeps the sum of the chunks sent to
-// it). src4 and res4 must not overlap, except that res4 may be this rank's own chunk of src4,
-// which only the warp that sums a piece of it reads.
+// A call in which some blocks transfer and the others take what lands meanwhile, so that
+// neither waits for the other. With a kind (CclArAdd) it is a reduce: an all-reduce in one
+// transfer (srcStride 0: every rank sends its chunk4 elements whole and keeps the sum of all
+// of them) or a reduce-scatter (srcStride chunk4: every rank sends chunk j to rank j and
+// keeps the sum of the chunks sent to it); src4 and res4 must not overlap, except that res4
+// may be this rank's own chunk of src4, which only the warp that sums a piece of it reads.
+// With kind 0 it is an all-to-all (or, with srcStride 0, an all-gather) into res4, npes
+// chunks: the other blocks copy; res4 must not overlap src4, except that an all-gather may
+// send this rank's own chunk of res4.
 //   Transfer blocks (the first `grid` blocks) push as the all-to-all does: item i is tile
 // i / npes for rank d(i), and a tile for rank r lands at myPe * region of the half of r's
 // landing memory the call number selects. Warp 0 of a block does not push: the other warps
@@ -1015,20 +1018,24 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
 // those counts whenever it grows, in word 5 of slot (myPe, block) among the tile words of the
 // peer's output transit buffer, under the call number. A word to three peers costs a warp
 // about as much as half a tile, which is why the pushing warps do not raise it themselves.
-//   Sum blocks (the other sumGrid blocks) take the pieces of this rank's tiles in order. A
-// tile is the same item on every rank, so a warp waits for the count of one block of each peer
-// to pass that item, then adds the piece of this rank's input and of the peers' copies
-// (CclTdmArSumPiece) and stores the sum in res4.
+//   The other sumGrid blocks. For a reduce they take the pieces of this rank's tiles in
+// order. A tile is the same item on every rank, so a warp waits for the count of one block
+// of each peer to pass that item, then adds the piece of this rank's input and of the peers'
+// copies (CclTdmArSumPiece) and stores the sum in res4. For an all-to-all they take the
+// tiles of every rank's chunk in order, wait for that rank's count alone, and copy the tile
+// out of the landing memory; this rank's own chunk comes from its input.
 //   The landing memory is the output transit buffer, or the scratch the handle registered
 // (landMemObj); the words are always in the output transit buffer.
 constexpr unsigned kCclTdmWideDone = 0xFFFFFFFFU;
-__device__ __forceinline__ void CclTdmReduceWide(
-    int myPe, int npes, const uint32_t* src4, uint32_t* res4, uint32_t* localTransit,
-    const application::SymmMemObjPtr& landMemObj,
-    const application::SymmMemObjPtr& outputTransitMemObj, size_t chunk4, uint64_t call,
-    size_t halfElems, size_t wordsElems, size_t grid, size_t sumGrid, size_t blk, bool sums,
-    int warpId, size_t warpsPerBlock, unsigned* done, uint32_t* ldsTile, int laneId, int waveSize,
-    int kind, size_t srcStride) {
+__device__ __forceinline__ void CclTdmWide(int myPe, int npes, const uint32_t* src4, uint32_t* res4,
+                                           uint32_t* localTransit,
+                                           const application::SymmMemObjPtr& landMemObj,
+                                           const application::SymmMemObjPtr& outputTransitMemObj,
+                                           size_t chunk4, uint64_t call, size_t halfElems,
+                                           size_t wordsElems, size_t grid, size_t sumGrid,
+                                           size_t blk, bool sums, int warpId, size_t warpsPerBlock,
+                                           unsigned* done, uint32_t* ldsTile, int laneId,
+                                           int waveSize, int kind, size_t srcStride) {
   const size_t np = static_cast<size_t>(npes);
   const size_t me = static_cast<size_t>(myPe);
   const size_t tiles = (chunk4 + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
@@ -1092,6 +1099,36 @@ __device__ __forceinline__ void CclTdmReduceWide(
   const uint32_t* const own = src4 + me * srcStride;
   const uint32_t* const land = reinterpret_cast<const uint32_t*>(landMemObj->localPtr) + half;
   const uint64_t* const words = reinterpret_cast<const uint64_t*>(localTransit + wordsElems);
+  if (kind == 0) {
+    // An all-to-all: nothing to add. A tile of every rank's chunk is copied out of the landing
+    // memory as soon as that rank has it out, and this rank's own from its input.
+    for (size_t u = sumWarp; u < items; u += totalSumWarps) {
+      const size_t tile = u / np;
+      const size_t s = u % np;
+      const size_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
+      const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                           ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                           : chunk4 - off;
+      if (s == me) {
+        // An all-gather out of this rank's own chunk of the output has it in place already.
+        if (res4 + me * chunk4 != own) {
+          CclTdmA2aWarpCopy(res4 + me * chunk4 + off, own + off, n, ldsTile, laneId, waveSize);
+        }
+        continue;
+      }
+      size_t i = tile * np;
+      while ((rotate ? (i + i / grid) % np : i % np) != me) ++i;
+      if (laneId == 0) {
+        CclTdmA2aWaitPeer(words + (s * tileStride + i % pushWarps % grid) * kCclTdmA2aWordGap + 5,
+                          (call << 32) | (i / pushWarps + 1), myPe, static_cast<int>(s));
+      }
+      // Another GPU wrote the tile, which an agent-scope acquire does not cover.
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      CclTdmA2aWarpCopy(res4 + s * chunk4 + off, land + s * region + off, n, ldsTile, laneId,
+                        waveSize);
+    }
+    return;
+  }
   // More ranks than the tile has pairs of rows: a row at a time, all of it by the lanes.
   const size_t slotRows = np <= MORI_CCL_TDM_A2A_TILE_H / 2 ? MORI_CCL_TDM_A2A_TILE_H / np : 0;
   const size_t slot = slotRows != 0 ? slotRows * MORI_CCL_TDM_A2A_TILE_W
@@ -1498,20 +1535,21 @@ __device__ __forceinline__ void TdmReduceOneKernel_body(
   }
 }
 
-// The all-reduce in one transfer and the reduce-scatter of calls too large for LL128 lines
-// (detail::CclTdmReduceWide), with the arguments of TdmReduceOneKernel_body. Bits 40-47 of
-// outputReg: how many blocks transfer, the first of the grid; the others sum. Bit 63: the
-// all-reduce.
+// Large calls with blocks that only sum or copy (detail::CclTdmWide): the reduce-scatter,
+// the all-reduce in one transfer, and the all-to-all or all-gather into an output no rank
+// writes directly. The arguments are those of TdmReduceOneKernel_body. Bits 40-47 of
+// outputReg: how many blocks transfer, the first of the grid. Bits 60-61: the element type
+// of a reduce, 0 for an all-to-all. Bit 63: every rank sends one chunk to all the others.
 //   A transfer block numbers the call from its word of sync like every kernel of the handle and
 // leaves the number in sync[MORI_CCL_TDM_A2A_SYNC_WIDE + block]. A sum block waits there, for
 // a number above the last one it finished, which it keeps in the word after those of the
 // transfer blocks.
 template <typename T>
-__device__ __forceinline__ void TdmReduceWideKernel_body(
+__device__ __forceinline__ void TdmWideKernel_body(
     int myPe, int npes, const T* input, const application::SymmMemObjPtr outputTransitMemObj,
     size_t elementCount, uint64_t* sync, T* output, size_t halfElems, size_t wordsElems,
     uint64_t outputReg, const application::SymmMemObjPtr scratchMemObj) {
-  static_assert(sizeof(T) % 4 == 0, "TdmReduceWideKernel moves 4-byte words");
+  static_assert(sizeof(T) % 4 == 0, "TdmWideKernel moves 4-byte words");
   if (elementCount == 0 || npes < 2 || output == nullptr) return;
 
   const size_t chunk4 = elementCount * (sizeof(T) / 4);
@@ -1551,7 +1589,7 @@ __device__ __forceinline__ void TdmReduceWideKernel_body(
   // Bit 59: every rank's scratch is reached, and the data lands in it instead of the output
   // transit buffer, which is uncached memory.
   const bool inScratch = ((outputReg >> 59) & 1ULL) != 0;
-  detail::CclTdmReduceWide(
+  detail::CclTdmWide(
       myPe, npes, reinterpret_cast<const uint32_t*>(input), reinterpret_cast<uint32_t*>(output),
       reinterpret_cast<uint32_t*>(outputTransitMemObj->localPtr),
       inScratch ? scratchMemObj : outputTransitMemObj, outputTransitMemObj, chunk4, call, halfElems,

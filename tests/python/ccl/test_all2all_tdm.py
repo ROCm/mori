@@ -69,6 +69,8 @@ _CHECK_COUNTS = (
     3 * 4096 + 5 * 256,
     3 * 4096 + 5 * 256 + 7,
     1 << 19,
+    1 << 22,  # 64 MiB a rank on 4 ranks: the smallest call whose extra blocks copy
+    (1 << 22) + 4096 + 7,
 )
 _CHECK_CALLS = 3
 # Every power of two from the smallest call 4 ranks can make (one element a rank) to 1 GiB.
