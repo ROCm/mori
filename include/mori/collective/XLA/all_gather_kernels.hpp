@@ -114,21 +114,22 @@ __device__ __forceinline__ void PullCopyInterleaved(size_t bytes, SrcDstFn srcDs
 
 } // namespace detail
 
-// Single-block, compute-free all-gather.
-//   input  : raw symmetric-heap pointer, my shard of chunkBytes bytes
-//   output : raw symmetric-heap pointer, npes*chunkBytes bytes (all shards)
+// Single-block, compute-free all-gather of a tuple of up to kCopyMaxTuple
+// buffers. Entry i:
+//   tuple.send[i]  : raw symmetric-heap pointer, my shard of tuple.bytes[i] bytes
+//   tuple.recv[i]  : raw symmetric-heap pointer, npes*tuple.bytes[i] bytes (all shards)
 //
-// SDMA scatters my shard into every peer's output[myPe] slot
-// (self included), each copy trailed by an atomic swap storing the push
-// generation into slot 0 of my row of the receiver's `arrived`; each peer's copy
-// is held back by a POLL_REGMEM until that peer has entered. kAsyncDone phase:
+// SDMA scatters every entry's shard into every peer's recv[i][myPe] slot
+// (self included). Per peer all entries go onto one in-order queue, trailed by
+// a single atomic swap storing the push generation into slot 0 of my row of the
+// receiver's `arrived`; each peer's copies are held back by a POLL_REGMEM until
+// that peer has entered. kAsyncDone phase:
 // the first wave waits until every row (self included) reached the generation
 // and my row reached it at every peer, then an acquire fence makes the peer SDMA
 // writes to output visible. No third phase -- output is already fully written by
 // SDMA. Finally thread 0 advances the generation.
 template <int Flags>
-__global__ void AllGatherPushKernel(int myPe, int npes, const void* __restrict__ input,
-                                    void* __restrict__ output, size_t chunkBytes,
+__global__ void AllGatherPushKernel(int myPe, int npes, CopyTuple tuple,
                                     cco::ccoDevComm devComm,
                                     cco::ccoWindow_t heapWin,
                                     uint64_t* __restrict__ barrierCtr,
@@ -142,7 +143,9 @@ __global__ void AllGatherPushKernel(int myPe, int npes, const void* __restrict__
   if constexpr (Flags & kAsyncStart) {
     // A start-only launch is the timing base; its done launch records t0.
     MORI_PT_IF(
-      PtShape(PushTimingKind::kAllGather, npes, 1, chunkBytes, Flags == kAsyncStart);
+      size_t tupleBytes = 0;
+      for (int i = 0; i < tuple.n; i++) tupleBytes += tuple.bytes[i];
+      PtShape(PushTimingKind::kAllGather, npes, 1, tupleBytes, Flags == kAsyncStart);
       if constexpr (Flags == kAsyncStart) PT().tStart = tEntry;
     )
     // A peer finishing its previous launch only proves our shard reached it; each
@@ -151,23 +154,20 @@ __global__ void AllGatherPushKernel(int myPe, int npes, const void* __restrict__
     __syncthreads();
     MORI_PT_IF(PT().tPost = wall_clock64();)
 
-    // Single block: push my shard to every peer's output[myPe] slot (+ self). The
-    // destination slot is myPe for every peer, so my local output[myPe] pointer
-    // maps to peer p's copy by the flat-VA rank delta (pe - myPe)*stride4G<<32 --
-    // the same inline LSA addressing the reduce-scatter/all-reduce push kernels
-    // use. winBase cancels out, so this needs no ccoGetLocalPtr/ccoGetLsaPeerPtr
-    // round trip and keeps no "output at heap offset 0" assumption. The source is
-    // our single shard (same for all peers).
-    StartSdmaScatter(
-        devComm.sdma, npes, /*logS=*/0, pushGen,
+    // Single block: push every entry's shard to every peer's recv[i][myPe] slot
+    // (+ self). The destination slot is myPe for every peer, so my local
+    // recv[i][myPe] pointer maps to peer p's copy by the flat-VA rank delta
+    // (pe - myPe)*stride4G<<32 -- the same inline LSA addressing the
+    // reduce-scatter/all-reduce push kernels use. winBase cancels out, so this
+    // needs no ccoGetLocalPtr/ccoGetLsaPeerPtr round trip and keeps no "output at
+    // heap offset 0" assumption. The sources are our shards (same for all peers).
+    StartSdmaTupleScatter(
+        devComm.sdma, npes, myPe, stride4G, tuple, pushGen,
         [=](int peer) {
-          auto *localDst = reinterpret_cast<uint8_t*>(output) + myPe * chunkBytes;
-          auto [dstP, sigP] = PeerPtrs(localDst, arrived + myPe * kArrivedStride,
-                                       peer, myPe, stride4G);
-          return ScatterPeer{true, chunkBytes, reinterpret_cast<const uint8_t*>(input),
-                             dstP, sigP,
-                             peer != myPe ? BarrierGate(barrierCtr, peer) : nullptr,
-                             static_cast<uint32_t>(pushGen - 1)};
+          return TuplePeer{peer, static_cast<size_t>(myPe),
+                           PeerPtr(arrived + myPe * kArrivedStride, peer, myPe, stride4G),
+                           peer != myPe ? BarrierGate(barrierCtr, peer) : nullptr,
+                           static_cast<uint32_t>(pushGen - 1)};
         });
     MORI_PT_IF(PT().tIssue = wall_clock64();)
   }
