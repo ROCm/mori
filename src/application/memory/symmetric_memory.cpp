@@ -405,6 +405,7 @@ void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
       if (closeErr != hipSuccess) {
         MORI_APP_WARN("hipIpcCloseMemHandle failed for peer {} ptr {:p}: {}", i, peerPtr,
                       hipGetErrorString(closeErr));
+        (void)hipGetLastError();
       } else {
         memObjPtr.cpu->p2pPeerPtrs[i] = 0;
       }
@@ -423,6 +424,7 @@ void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
         if (closeErr != hipSuccess) {
           MORI_APP_WARN("hipIpcCloseMemHandle failed for SDMA signal peer {}: {}", i,
                         hipGetErrorString(closeErr));
+          (void)hipGetLastError();
         }
       }
     }
