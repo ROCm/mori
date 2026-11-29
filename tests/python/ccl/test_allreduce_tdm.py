@@ -58,7 +58,9 @@ _CHECK_COUNTS = (
     (1 << 20) + 4,  # the smallest two-shot call
     (1 << 20) + 7,  # not a multiple of the ranks
     3 * (1 << 20) + 12,
-    1 << 24,  # 64 MiB: the peers write the output directly when it is registered
+    1 << 24,  # 64 MiB: registered outputs are reached from this size on
+    1 << 25,  # 128 MiB: the smallest ring reduce into a registered output
+    (1 << 25) + 5004,
 )
 _CHECK_CALLS = 3
 _BENCH_BYTES_PER_GPU = tuple(1 << k for k in range(4, 31))
@@ -127,15 +129,18 @@ def _worker(rank, world_size, port, bench, rounds, iters, warmup):
     stream = torch.cuda.Stream(device=dev)
     calls = {m: 0 for m in handles}
     calls["in place"] = 0
+    calls["registered in place"] = 0
     failed = 0
 
     def check(mode, count, in_place=False):
         nonlocal failed
-        h = handles["into output" if in_place else mode]
-        name = "in place" if in_place else mode
+        h = handles[mode]
+        name = mode
+        if in_place:
+            name = "in place" if mode == "into output" else f"{mode} in place"
         calls[name] += 1
         call = calls[name]
-        dtype = dtypes["into output" if in_place else mode]
+        dtype = dtypes[mode]
         inp = _data(my_pe, call, count, dtype, dev)
         if mode == "uint32" and not in_place:
             inp = inp.view(torch.uint32)
@@ -171,6 +176,7 @@ def _worker(rank, world_size, port, bench, rounds, iters, warmup):
                 check(mode, count)
     for count in _CHECK_COUNTS:
         check("into output", count, in_place=True)
+        check("registered", count, in_place=True)
 
     if bench:
         start = torch.cuda.Event(enable_timing=True)
@@ -268,7 +274,7 @@ def _run(world_size, bench=False, rounds=5, iters=100, warmup=2):
     os.environ.pop("MORI_CCL_ALLREDUCE_BACKEND", None)
     # Four handles; each holds an input buffer, two halves for the reduce-scatter and two
     # for the all-gather of the largest size, plus words and LL128 areas.
-    largest = max(_BENCH_BYTES_PER_GPU) if bench else 2 * _CHECK_ONCE_BYTES
+    largest = max(_BENCH_BYTES_PER_GPU) if bench else 4 * max(_CHECK_COUNTS)
     os.environ.setdefault(
         "MORI_SHMEM_HEAP_SIZE", str(max(4 << 30, 26 * largest + (1 << 30)))
     )

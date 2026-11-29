@@ -132,11 +132,10 @@ _TDM_TILE_BYTES = 256 * 8 * 4
 # gfx125x-only anyway.
 _TDM_WAVE_SIZE = 32
 # 64 blocks x 16 wave32 puts 1024 warps in flight. That number, not the CU
-# count, is what bounds a TDM payload phase: the EP dispatch sweep reaches the
-# same 1366 GB/s at 64 blocks x 16 warps and at 128 blocks x 8 warps, and only
-# 1278 at 64 x 8 (python/mori/ops/dispatch_combine.py, _resolve_launch_params).
-# Also stays well under the CU count, which the kernel's grid rendezvous needs
-# because it spins on blocks being co-resident.
+# count, is what bounds a TDM payload phase (_resolve_launch_params in
+# python/mori/ops/dispatch_combine.py). Also stays well under the CU count,
+# which the kernel's grid rendezvous needs because it spins on blocks being
+# co-resident.
 _TDM_MAX_BLOCKS = 64
 _TDM_THREADS = 512
 
@@ -159,9 +158,14 @@ _TDM_A2A_BLOCKS = 64
 # only: 64 is what ships. Must equal MORI_CCL_TDM_A2A_MAX_BLOCKS.
 _TDM_A2A_MAX_BLOCKS = 128
 _TDM_A2A_SHARED_MEM = (_TDM_THREADS // _TDM_WAVE_SIZE) * _TDM_A2A_TILE_BYTES
+# Reduce-scatter calls of at least this many bytes a rank take the kernel whose
+# second half of the grid sums while the first transfers (TdmReduceWideKernel_u32);
+# below it the sums keep up inside the blocks that push.
+_TDM_WIDE_MIN_BYTES = 64 * 1024 * 1024
 # Must equal MORI_CCL_TDM_A2A_SYNC_WORDS: a slot per block, the go word, the
-# two masks of the registered-output handshake and the counter of its push.
-_TDM_A2A_SYNC_WORDS = _TDM_A2A_MAX_BLOCKS + 4
+# two masks of the registered-output handshake, the counter of its push and the
+# ranks whose scratch is reached.
+_TDM_A2A_SYNC_WORDS = 2 * _TDM_A2A_MAX_BLOCKS + 5
 # With copy_output_to_user, calls of at least this many bytes a rank
 # (count * npes * 4) push every tile first, exchange one word a block and then
 # copy (CclTdmA2aCopyAfterPush in the kernel header); smaller ones raise a word
@@ -173,10 +177,11 @@ _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES = 64 * 1024 * 1024
 # the 4-byte elements in a transit half, the 4-byte elements before the words,
 # the 4-byte elements before the LL128 area and in a half of it, and the two
 # pointers of the registered output's symmetric object, zero when the output is
-# not registered, and the word that says which registration it is
+# not registered, the word that says which registration it is and what kind of
+# call this is, and the two pointers of the scratch's symmetric object
 # (CclTdmAll2allArgs, which static_asserts every offset).
 _TDM_A2A_BASE_ARGS_BYTES = 72
-_TDM_A2A_ARGS_BYTES = _TDM_A2A_BASE_ARGS_BYTES + 72
+_TDM_A2A_ARGS_BYTES = _TDM_A2A_BASE_ARGS_BYTES + 88
 # Each half of the output transit buffer starts on a 128 B boundary, the
 # alignment TDM needs.
 _TDM_A2A_HALF_ALIGN = 128
@@ -185,12 +190,9 @@ _TDM_A2A_HALF_ALIGN = 128
 # in the kernel header. The words start on a boundary of the same size.
 _TDM_A2A_WORD_GAP_BYTES = 256
 # Calls of at most this many bytes a rank (count * npes * 4) move as LL128
-# lines instead of TDM tiles (CclTdmA2aLl128 in the kernel header). Measured on
-# 4 gfx1250 GPUs with graphs of 100 calls: 9.87 us a call at 512 KiB against
-# 13.36 us through TDM, and 14.91 against 13.57 at 1 MiB.
-# MORI_CCL_ALL2ALL_LL128_MAX_BYTES overrides it per handle and 0 turns the path
-# off; every rank must use the same value. Receivers poll the lines, which has
-# been verified only on GPUs whose local memory the driver maps MTYPE_RW.
+# lines instead of TDM tiles (CclTdmA2aLl128 in the kernel header). Every rank
+# must use the same value. Receivers poll the lines, which has been verified
+# only on GPUs whose local memory the driver maps MTYPE_RW.
 _TDM_A2A_LL128_MAX_BYTES = 512 * 1024
 # Must equal kCclLlUnitBytes and kCclLlUnitPayload in the kernel header.
 _TDM_A2A_LL128_UNIT_BYTES = 512
@@ -198,21 +200,6 @@ _TDM_A2A_LL128_UNIT_PAYLOAD = 480
 # Each half of the LL128 area starts on a page, which is also a whole number of
 # 128 B lines.
 _TDM_A2A_LL128_ALIGN = 4096
-
-
-def _resolve_all2all_ll128_max_bytes() -> int:
-    raw = os.environ.get("MORI_CCL_ALL2ALL_LL128_MAX_BYTES", "").strip()
-    if not raw:
-        return _TDM_A2A_LL128_MAX_BYTES
-    try:
-        value = int(raw, 0)
-    except ValueError:
-        value = -1
-    if value < 0:
-        raise ValueError(
-            f"MORI_CCL_ALL2ALL_LL128_MAX_BYTES must be a byte count >= 0, got {raw!r}"
-        )
-    return value
 
 
 # MORI_CCL_ALL2ALL_AUTO_REGISTER=1 makes a handle register, on its own, every
@@ -241,23 +228,16 @@ def _resolve_all2all_auto_register() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
-# Without copy_output_to_user the result used to land in the output transit
-# buffer, in the symmetric heap. That heap is uncached memory by default, and
-# blocks of this rank copying into it while the peers push into it are slow:
-# with 5 of 64 blocks copying the kept chunk during the push a call took 808 us
-# at 1 GiB a rank on 4 gfx1250 GPUs, against 558 on a heap of ordinary memory
-# and 594 with the copy after the push. So the handle now keeps the result in
-# ordinary device memory of its own, registered like a caller's output: the
-# peers write it directly and the kernel runs as it does for a registered
-# output. get_output_transit_buffer returns that memory. The output transit
-# buffer is then twice the room the caller asked for, so that a rank whose
-# memory the peers cannot reach still receives through a half of it, and the
-# handle takes three times that room in all, as one with copy_output_to_user
-# does with the caller's output. MORI_CCL_ALL2ALL_RESULT_IN_HEAP=1 restores
-# the result in the output transit buffer.
-def _resolve_all2all_result_in_heap() -> bool:
-    raw = os.environ.get("MORI_CCL_ALL2ALL_RESULT_IN_HEAP", "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+# Without copy_output_to_user the handle keeps the result in ordinary device
+# memory of its own, registered like a caller's output: the peers write it
+# directly and the kernel runs as it does for a registered output. The output
+# transit buffer is in the symmetric heap, which is uncached memory by default,
+# and blocks of this rank copying into it while the peers push into it are
+# slow. get_output_transit_buffer returns the handle's memory. The output
+# transit buffer is then twice the room the caller asked for, so that a rank
+# whose memory the peers cannot reach still receives through a half of it, and
+# the handle takes three times that room in all, as one with
+# copy_output_to_user does with the caller's output.
 
 
 def _resolve_all2all_blocks() -> int:
@@ -383,6 +363,7 @@ class All2allSdma:
         transit_buffer_size: Optional[int] = None,
         copy_output_to_user: bool = True,
         _gather: bool = False,
+        _scatter: bool = False,
         _reduce: int = 0,
         _ll_max: Optional[int] = None,
     ):
@@ -393,11 +374,13 @@ class All2allSdma:
         # elements of the input instead of the chunk the input holds for it
         # (AllgatherSdma on gfx125x).
         self._gather = _gather
+        # A reduce-scatter (with _reduce): every rank keeps the sum of the chunks
+        # the ranks hold for it (ReduceScatterSdma).
+        self._scatter = _scatter
         # With _gather, calls small enough for LL128 lines are an all-reduce:
         # each rank adds what the others send to its own input (1 = 32-bit
         # integers, 2 = float32). _ll_max is the LL128 limit of this handle.
         self._reduce = _reduce
-        self._ll_max_arg = _ll_max
         # The TDM kernel carries every size itself and never touches an SDMA
         # queue, unlike AllreduceSdma's TDM backend, which keeps small messages
         # on SDMA.
@@ -408,12 +391,8 @@ class All2allSdma:
         self.npes = npes
         # How the kernel is driven: with an output to fill, the caller's or, for a
         # handle without copy_output_to_user on the TDM transport, the handle's
-        # own (see _resolve_all2all_result_in_heap).
-        own_result = (
-            self._backend == "tdm"
-            and not copy_output_to_user
-            and not _resolve_all2all_result_in_heap()
-        )
+        # own.
+        own_result = self._backend == "tdm" and not copy_output_to_user
         self._copy_out = copy_output_to_user or own_result
         self._tdm_result = None
         # The TDM kernel copies into the caller's output itself, so the C++
@@ -427,9 +406,7 @@ class All2allSdma:
         extra = 0
         ll_half = 0
         if self._backend == "tdm":
-            self._tdm_ll_max = (
-                _resolve_all2all_ll128_max_bytes() if _ll_max is None else _ll_max
-            )
+            self._tdm_ll_max = _TDM_A2A_LL128_MAX_BYTES if _ll_max is None else _ll_max
             self._tdm_blocks = _resolve_all2all_blocks()
             ll_half = _tdm_ll128_half_bytes(npes, self._tdm_ll_max)
             # The room the caller asked for, split as below.
@@ -546,6 +523,34 @@ class All2allSdma:
             ctypes.c_uint64.from_buffer(
                 self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 40
             ).value = (ll_half // 4)
+            # A reduce handle: what the peers send to be summed lands in ordinary
+            # memory of the handle, registered like an output, because the symmetric
+            # heap is uncached. It holds two halves, which consecutive calls alternate
+            # between. The ranks tell each other once, here, whether their scratch is
+            # reached (a call of the kernel that only exchanges start tokens); unless
+            # every rank's is, every rank lands the data in the transit buffers
+            # instead.
+            self._tdm_scratch = None
+            self._tdm_scratch_ok = False
+            if self._reduce:
+                # A tile of slack: the load of a last piece is rounded up to whole rows.
+                scratch_bytes = 2 * self._tdm_half_bytes + _TDM_A2A_TILE_BYTES
+                self._tdm_scratch = torch.empty(
+                    scratch_bytes // 4,
+                    dtype=torch.int32,
+                    device=self._tdm_sync.device,
+                )
+                cpu, gpu, _number, direct = self._handle.register_output_buffer(
+                    self._tdm_scratch.data_ptr(), scratch_bytes
+                )
+                _TDM_A2A_REGISTERED_PTRS.add(self._tdm_scratch.data_ptr())
+                ctypes.c_uint64.from_buffer(
+                    self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 72
+                ).value = cpu
+                ctypes.c_uint64.from_buffer(
+                    self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 80
+                ).value = gpu
+                self._tdm_scratch_ok = self._tdm_all_ranks(direct)
             if own_result:
                 self._tdm_result = torch.empty(
                     result_bytes // 4, dtype=torch.int32, device=self._tdm_sync.device
@@ -584,6 +589,17 @@ class All2allSdma:
         self.register_output_buffer(output_data)
         self._tdm_auto_outputs.append(output_data)
 
+    def _tdm_wide(self, count: int) -> bool:
+        # Whether a reduce takes the kernel whose second half of the grid sums:
+        # the call is large, the blocks of both halves fit the slots of sync, and
+        # a rank holds a word a block among the tile words of a rank.
+        tile_stride = -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
+        return (
+            count * self.npes * 4 >= _TDM_WIDE_MIN_BYTES
+            and 2 * self._tdm_blocks <= _TDM_A2A_MAX_BLOCKS
+            and tile_stride >= self._tdm_blocks
+        )
+
     def _launch_tdm(self, args, output_ptr: int, count: int, s: int) -> None:
         # hipModuleLaunchKernel copies the argument bytes at launch, and a graph
         # capture keeps that copy, so the buffer is reused for every call.
@@ -613,9 +629,11 @@ class All2allSdma:
         ).value = (reg[1] if reg else 0)
         word = 2 if self._tdm_reg_count else 0
         if self._reduce:
-            if not ll:
-                raise ValueError("an all-reduce handle takes LL128 calls only")
             word |= self._reduce << 60
+            if self._tdm_scratch_ok:
+                word |= 1 << 59
+        if self._scatter:
+            word |= 1 << 57
         if self._gather:
             word |= 1 << 63
         if reg:
@@ -623,8 +641,17 @@ class All2allSdma:
         ctypes.c_uint64.from_buffer(
             self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 64
         ).value = word
-        _get_ccl_func("TdmAll2allKernel_u32").launch_struct(
-            (self._tdm_blocks,),
+        # Calls of an all-reduce or a reduce-scatter too large for LL128 lines have
+        # kernels of their own.
+        name = "TdmAll2allKernel_u32"
+        grid = self._tdm_blocks
+        if self._reduce and not ll:
+            name = "TdmReduceOneKernel_u32"
+            if self._tdm_wide(count):
+                name = "TdmReduceWideKernel_u32"
+                grid = 2 * self._tdm_blocks
+        _get_ccl_func(name).launch_struct(
+            (grid,),
             (_TDM_THREADS,),
             _TDM_A2A_SHARED_MEM,
             s,
@@ -706,7 +733,7 @@ class All2allSdma:
         all. A peer writes into the tensor only while this rank is
         inside the call. A rank whose tensor the runtime cannot export to the
         peers still takes part: it receives through the output transit buffer
-        as before and sends directly. The handle holds the tensor until
+        and sends directly. The handle holds the tensor until
         deregister_output_buffer, so its memory is not reused while peers can
         still reach it.
         """
@@ -752,6 +779,33 @@ class All2allSdma:
             direct,
         )
 
+    def _tdm_all_ranks(self, mine: bool) -> bool:
+        # Whether `mine` holds on every rank: one call of the kernel that only
+        # exchanges start tokens. Collective, and not inside a graph capture.
+        ptr = self._tdm_sync.data_ptr()
+        args = self._handle.prepare_sync(ptr, ptr, 1, 0)
+        ctypes.memmove(self._tdm_args, args, _TDM_A2A_BASE_ARGS_BYTES)
+        ctypes.c_uint64.from_buffer(
+            self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 8
+        ).value = ptr
+        ctypes.c_uint64.from_buffer(
+            self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 32
+        ).value = 0
+        ctypes.c_uint64.from_buffer(
+            self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 64
+        ).value = ((1 << 56) | (int(bool(mine)) << 59) | (1 << 60))
+        _get_ccl_func("TdmReduceTokensKernel_u32").launch_struct(
+            (self._tdm_blocks,),
+            (_TDM_THREADS,),
+            _TDM_A2A_SHARED_MEM,
+            0,
+            ctypes.addressof(self._tdm_args),
+        )
+        torch.cuda.synchronize(self._tdm_sync.device)
+        reached = int(self._tdm_sync[_TDM_A2A_MAX_BLOCKS + 4].item()) & 0xFFFFFFFF
+        peers = ((1 << self.npes) - 1) & ~(1 << self.my_pe)
+        return bool(mine) and reached == peers
+
     def deregister_output_buffer(self, tensor) -> None:
         """Undo register_output_buffer. Collective, like it."""
         if self._tdm_registered.pop(tensor.data_ptr(), None) is not None:
@@ -792,6 +846,7 @@ class AllgatherSdma:
         output_buffer_size: Optional[int] = None,
         transit_buffer_size: Optional[int] = None,
         copy_output_to_user: bool = True,
+        _ll_max: Optional[int] = None,
     ):
         # gfx125x has no SDMA all-gather: the TDM all-to-all kernel carries it,
         # every rank sending the same chunk to all the others. The handle is an
@@ -810,6 +865,7 @@ class AllgatherSdma:
                 transit_buffer_size,
                 copy_output_to_user,
                 _gather=True,
+                _ll_max=_ll_max,
             )
             a2a = self._a2a
 
@@ -1662,19 +1718,24 @@ class _AllreduceTdm:
 
     On the links an all-reduce is an all-to-all followed by an all-gather: every
     rank sends chunk j of its input to rank j, each rank sums the npes chunks it
-    then holds, and sends that sum to all the others. So the handle is two
-    All2allSdma handles and a sum between them, three kernels on the caller's
-    stream and no host synchronization, which a graph can capture:
+    then holds, and sends that sum to all the others. Buffers of at most
+    _ONESHOT_MAX_BYTES take one transfer instead: every rank sends its whole
+    buffer to all the others and each sums locally.
 
-    * reduce-scatter: an all-to-all whose result stays in memory of the handle;
-    * the sum of its npes chunks, written into this rank's chunk of the output;
-    * all-gather of that chunk into the output of every rank.
+    A one-transfer call of 32-bit integers or float32 is one kernel, which takes
+    the sum as part of the transfer (All2allSdma with _reduce): while it reads
+    LL128 lines for buffers of at most _LL_MAX_BYTES, and in the TDM kernel above
+    that, where a warp adds a tile while the other warps of its block keep
+    sending.
 
-    Buffers of at most _ONESHOT_MAX_BYTES take one transfer instead of two:
-    every rank sends its whole buffer to all the others and each sums locally.
+    Larger buffers, other element types, and in-place calls small enough for
+    LL128 lines run as separate kernels on the caller's stream: the transfers,
+    with the result of the first left in memory of the handle, and a sum between
+    them.
 
-    A count that does not split into npes chunks of whole 4-byte words goes
-    through padded copies in memory of the handle.
+    Nothing synchronizes with the host, so a graph can capture a call. A count
+    that does not split into npes chunks of whole 4-byte words goes through padded
+    copies in memory of the handle.
     """
 
     _ONESHOT_MAX_BYTES = 4 << 20
@@ -1697,14 +1758,6 @@ class _AllreduceTdm:
         # torch has no arithmetic on uint32; the sum of the bits is the same.
         self._sum_dtype = torch.int32 if dtype == torch.uint32 else dtype
         self._element_size = torch.empty((), dtype=dtype).element_size()
-        # For measurements: MORI_CCL_ALLREDUCE_ONESHOT_MAX_BYTES and
-        # MORI_CCL_ALLREDUCE_LL128_MAX_BYTES move the two thresholds of a handle.
-        raw = os.environ.get("MORI_CCL_ALLREDUCE_ONESHOT_MAX_BYTES", "").strip()
-        if raw:
-            self._ONESHOT_MAX_BYTES = int(raw, 0)
-        raw = os.environ.get("MORI_CCL_ALLREDUCE_LL128_MAX_BYTES", "").strip()
-        if raw:
-            self._LL_MAX_BYTES = int(raw, 0)
         if input_buffer_size is not None:
             room = input_buffer_size
         elif transit_buffer_size is not None:
@@ -1718,7 +1771,28 @@ class _AllreduceTdm:
         one = min(room, self._ONESHOT_MAX_BYTES)
         one = -(-one // 4096) * 4096
         self._one_room = one
-        # One-shot: an all-gather of the whole buffer; the result holds npes of them.
+        kind = {torch.int32: 1, torch.uint32: 1, torch.float32: 2}.get(dtype, 0)
+        # The kernels that sum give every rank at least two rows of a warp's tile.
+        if npes > 8:
+            kind = 0
+        self._ll_bytes = 0
+        self._one_sum = None
+        if kind:
+            self._ll_bytes = min(one, max(self._LL_MAX_BYTES, 0)) // 4096 * 4096
+            # One transfer: the scratch (the input transit buffer) and a half of the
+            # output transit buffer each hold the whole buffer of every rank.
+            self._one_sum = All2allSdma(
+                my_pe,
+                npes,
+                input_buffer_size=npes * one,
+                output_buffer_size=2 * npes * one,
+                copy_output_to_user=True,
+                _gather=True,
+                _reduce=kind,
+                _ll_max=npes * self._ll_bytes,
+            )
+        # One transfer with the sum apart: an all-gather of the whole buffer into
+        # memory of the handle.
         self._one = All2allSdma(
             my_pe,
             npes,
@@ -1727,21 +1801,6 @@ class _AllreduceTdm:
             copy_output_to_user=False,
             _gather=True,
         )
-        kind = {torch.int32: 1, torch.uint32: 1, torch.float32: 2}.get(dtype, 0)
-        self._ll = None
-        self._ll_bytes = 0
-        if kind and self._LL_MAX_BYTES > 0:
-            self._ll_bytes = min(one, self._LL_MAX_BYTES) // 4096 * 4096
-            self._ll = All2allSdma(
-                my_pe,
-                npes,
-                input_buffer_size=self._ll_bytes,
-                output_buffer_size=2 * npes * self._ll_bytes,
-                copy_output_to_user=True,
-                _gather=True,
-                _reduce=kind,
-                _ll_max=npes * self._ll_bytes,
-            )
         self._rs = None
         self._ag = None
         if room > self._ONESHOT_MAX_BYTES:
@@ -1761,13 +1820,14 @@ class _AllreduceTdm:
                 copy_output_to_user=True,
                 _gather=True,
             )
+        self._two_shot = self._rs is not None
         self._pad_in = None
         self._pad_out = None
 
     def _typed(self, tensor):
-        return (
-            tensor if tensor.dtype == self._sum_dtype else tensor.view(self._sum_dtype)
-        )
+        if tensor.dtype == self._sum_dtype:
+            return tensor
+        return tensor.view(self._sum_dtype)
 
     def _reduce(self, parts, rows: int, cols: int, out) -> None:
         torch.sum(self._typed(parts)[: rows * cols].view(rows, cols), dim=0, out=out)
@@ -1776,24 +1836,21 @@ class _AllreduceTdm:
         n = self.npes
         es = self._element_size
         nbytes = count * es
-        # Not in place: a warp may store the sum of a unit another warp has yet to send.
-        if (
-            self._ll is not None
-            and nbytes <= self._ll_bytes
-            and input_data.data_ptr() != output_data.data_ptr()
-        ):
-            self._ll(input_data, output_data, nbytes // 4, stream)
-            return
-        out = self._typed(output_data)
-        if nbytes <= self._ONESHOT_MAX_BYTES or self._rs is None:
+        in_place = input_data.data_ptr() == output_data.data_ptr()
+        if nbytes <= self._ONESHOT_MAX_BYTES or not self._two_shot:
             if nbytes > self._one_room:
                 raise ValueError(
                     f"count={count} needs {nbytes} bytes a rank, the handle has "
                     f"{self._one_room}"
                 )
+            # Not LL128 lines in place: a warp may store the sum of a unit another
+            # warp has yet to send.
+            if self._one_sum is not None and not in_place:
+                self._one_sum(input_data, output_data, nbytes // 4, stream)
+                return
             self._one(input_data, None, nbytes // 4, stream)
             parts = self._one.get_output_transit_buffer(dtype=self._sum_dtype)
-            self._reduce(parts, n, count, out[:count])
+            self._reduce(parts, n, count, self._typed(output_data)[:count])
             return
         if nbytes > self._room:
             raise ValueError(
@@ -1803,6 +1860,7 @@ class _AllreduceTdm:
         u32 = chunk * es // 4
         self._rs(input_data, None, u32, stream)
         parts = self._rs.get_output_transit_buffer(dtype=self._sum_dtype)
+        out = self._typed(output_data)
         own = out[self.my_pe * chunk : (self.my_pe + 1) * chunk]
         self._reduce(parts, n, chunk, own)
         self._ag(own, output_data, u32, stream)
@@ -1812,7 +1870,7 @@ class _AllreduceTdm:
         es = self._element_size
         # Elements a chunk must hold whole 4-byte words; a one-shot call only whole words.
         step = 4 // es
-        one_shot = count * es <= self._ONESHOT_MAX_BYTES or self._rs is None
+        one_shot = count * es <= self._ONESHOT_MAX_BYTES or not self._two_shot
         unit = step if one_shot else n * step
         padded = -(-count // unit) * unit
         ctx = torch.cuda.stream(stream) if stream is not None else None
@@ -1861,6 +1919,135 @@ _HANDLE_MAP = {
     torch.float16: "AllreduceSdmaHandleFp16",
     torch.bfloat16: "AllreduceSdmaHandleBf16",
 }
+
+
+class ReduceScatterSdma:
+    """Reduce-scatter (sum) on gfx125x without SDMA, on the TDM All2all kernel.
+
+    The input of every rank holds npes chunks of ``count`` elements; rank r ends
+    with the sum over the ranks of their chunk r, ``count`` elements, as
+    ``torch.distributed.reduce_scatter_tensor`` does.
+
+    For 32-bit integers and float32 a call is one kernel (All2allSdma with
+    _reduce and _scatter): every rank sends chunk j to rank j and adds what it
+    receives to its own chunk as the tiles arrive: as LL128 lines for small
+    calls, through TDM above that, and for large calls with as many blocks again
+    that only sum, so that the sums do not hold up the transfer. Other element
+    types run an all-to-all into memory of the handle and a sum after it.
+
+    Nothing synchronizes with the host, so a graph can capture a call. The output
+    must not overlap the input; a call where it does goes through a copy.
+    """
+
+    def __init__(
+        self,
+        my_pe: int,
+        npes: int,
+        input_buffer_size: Optional[int] = None,
+        dtype: torch.dtype = torch.uint32,
+    ):
+        if not _detect_arch_str().startswith("gfx125") or _sdma_env_enabled():
+            raise NotImplementedError(
+                "ReduceScatterSdma runs on gfx125x without MORI_ENABLE_SDMA only"
+            )
+        self.my_pe = my_pe
+        self.npes = npes
+        self.dtype = dtype
+        self._sum_dtype = torch.int32 if dtype == torch.uint32 else dtype
+        self._element_size = torch.empty((), dtype=dtype).element_size()
+        room = 256 * 1024 * 1024 if input_buffer_size is None else input_buffer_size
+        # Whole pages a rank: the TDM kernel wants its halves on 128 B.
+        chunk = -(-room // (npes * 4096)) * 4096
+        room = chunk * npes
+        self._room = room
+        kind = {torch.int32: 1, torch.uint32: 1, torch.float32: 2}.get(dtype, 0)
+        if npes > 8:
+            kind = 0
+        self._sum = None
+        self._a2a = None
+        if kind:
+            self._sum = All2allSdma(
+                my_pe,
+                npes,
+                input_buffer_size=room,
+                output_buffer_size=2 * room,
+                copy_output_to_user=True,
+                _reduce=kind,
+                _scatter=True,
+            )
+        else:
+            self._a2a = All2allSdma(
+                my_pe,
+                npes,
+                input_buffer_size=room,
+                output_buffer_size=room,
+                copy_output_to_user=False,
+            )
+        self._pad_in = None
+        self._tmp_out = None
+
+    def _typed(self, tensor):
+        if tensor.dtype == self._sum_dtype:
+            return tensor
+        return tensor.view(self._sum_dtype)
+
+    def _run(self, input_data, output_data, count: int, stream) -> None:
+        n = self.npes
+        u32 = count * self._element_size // 4
+        if self._sum is not None:
+            self._sum(input_data, output_data, u32, stream)
+            return
+        self._a2a(input_data, None, u32, stream)
+        # Viewed from 32-bit words: the buffer view knows few element types.
+        parts = self._a2a.get_output_transit_buffer(dtype=torch.int32).view(
+            self._sum_dtype
+        )
+        torch.sum(
+            parts[: n * count].view(n, count),
+            dim=0,
+            out=self._typed(output_data)[:count],
+        )
+
+    def __call__(self, input_data, output_data, count: int, stream=None) -> bool:
+        n = self.npes
+        es = self._element_size
+        if count * n * es > self._room:
+            raise ValueError(
+                f"count={count} needs {count * n * es} bytes a rank, the handle has "
+                f"{self._room}"
+            )
+        step = 4 // es if es < 4 else 1
+        padded = -(-count // step) * step
+        lo = input_data.data_ptr()
+        hi = lo + count * n * es
+        overlaps = lo <= output_data.data_ptr() < hi
+        ctx = torch.cuda.stream(stream) if stream is not None else None
+        if ctx is not None:
+            ctx.__enter__()
+        try:
+            if padded == count and not overlaps:
+                self._run(input_data, output_data, count, stream)
+                return True
+            dev = input_data.device
+            src = input_data
+            if padded != count:
+                if self._pad_in is None or self._pad_in.numel() < padded * n:
+                    self._pad_in = torch.zeros(
+                        padded * n, dtype=self._sum_dtype, device=dev
+                    )
+                self._pad_in[: padded * n].view(n, padded)[:, :count].copy_(
+                    self._typed(input_data)[: count * n].view(n, count)
+                )
+                self._pad_in[: padded * n].view(n, padded)[:, count:].zero_()
+                src = self._pad_in
+            if self._tmp_out is None or self._tmp_out.numel() < padded:
+                self._tmp_out = torch.zeros(padded, dtype=self._sum_dtype, device=dev)
+            self._run(src, self._tmp_out, padded, stream)
+            self._typed(output_data)[:count].copy_(self._tmp_out[:count])
+            return True
+        finally:
+            if ctx is not None:
+                ctx.__exit__(None, None, None)
 
 
 class AllreduceSdma:

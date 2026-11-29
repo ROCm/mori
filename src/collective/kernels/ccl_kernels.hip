@@ -185,11 +185,30 @@ extern "C" __global__ void OneShotAll2allSdmaAsyncWaitKernel_u32(
 #if defined(MORI_CCL_HAS_TDM)
 extern "C" __global__ void TdmAll2allKernel_u32(CclTdmAll2allArgs args) {
   const CclAll2allArgs<uint32_t>& a = args.base;
-  TdmAll2allKernel_body<uint32_t>(
-      a.myPe, a.npes, a.input, a.inputTransitMemObj, a.outputTransitMemObj, a.flagsMemObj,
-      a.elementCount, args.sync, static_cast<uint32_t*>(args.output), args.halfElems,
-      args.wordsElems, args.llElems, args.llHalfElems, args.outputMemObj, args.outputReg);
+  TdmAll2allKernel_body<uint32_t>(a.myPe, a.npes, a.input, a.inputTransitMemObj,
+                                  a.outputTransitMemObj, a.flagsMemObj, a.elementCount, args.sync,
+                                  static_cast<uint32_t*>(args.output), args.halfElems,
+                                  args.wordsElems, args.llElems, args.llHalfElems,
+                                  args.outputMemObj, args.outputReg, args.scratchMemObj);
 }
+
+// The reduces of a handle through TDM, for calls too large for LL128 lines: the kernel in which
+// every block pushes and then sums, the one whose second half of the grid sums while the first
+// transfers, and the one that only exchanges the start tokens of a handle.
+extern "C" __global__ void TdmReduceTokensKernel_u32(CclTdmAll2allArgs args) {
+  const CclAll2allArgs<uint32_t>& a = args.base;
+  TdmReduceTokensKernel_body(a.myPe, a.npes, a.flagsMemObj, args.sync, args.outputReg);
+}
+
+#define CCL_WRAP_TDM_REDUCE(NAME, BODY)                                                       \
+  extern "C" __global__ void NAME(CclTdmAll2allArgs args) {                                   \
+    const CclAll2allArgs<uint32_t>& a = args.base;                                            \
+    BODY<uint32_t>(a.myPe, a.npes, a.input, a.outputTransitMemObj, a.elementCount, args.sync, \
+                   static_cast<uint32_t*>(args.output), args.halfElems, args.wordsElems,      \
+                   args.outputReg, args.scratchMemObj);                                       \
+  }
+CCL_WRAP_TDM_REDUCE(TdmReduceOneKernel_u32, TdmReduceOneKernel_body)
+CCL_WRAP_TDM_REDUCE(TdmReduceWideKernel_u32, TdmReduceWideKernel_body)
 #endif
 
 // ============================================================================

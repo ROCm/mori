@@ -29,6 +29,7 @@ try:
     from .collective import All2allSdma
     from .collective import AllgatherSdma
     from .collective import AllreduceSdma
+    from .collective import ReduceScatterSdma
     from .collective import InterNodeRingAllgather
     from .collective import IntraNodeSubGroupAllgatherSdma
     from .collective import IntraNodeSubGroupBroadcastSdma
@@ -51,6 +52,7 @@ try:
         "All2allSdma",
         "AllgatherSdma",
         "AllreduceSdma",
+        "ReduceScatterSdma",
         "InterNodeRingAllgather",
         "IntraNodeSubGroupAllgatherSdma",
         "IntraNodeSubGroupBroadcastSdma",

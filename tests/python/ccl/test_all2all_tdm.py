@@ -36,7 +36,7 @@ to the lanes, and chunk sizes whose offsets are not 128 B aligned, which the
 kernel copies with the lanes alone.
 
 Calls of up to _TDM_A2A_LL128_MAX_BYTES a rank move as LL128 lines and larger
-ones as TDM tiles. A third handle, built with MORI_CCL_ALL2ALL_LL128_MAX_BYTES=0,
+ones as TDM tiles. A third handle, built with _ll_max=0,
 sends every size through TDM, so both paths see the small sizes. The sizes also
 include the largest LL128 call and one element more, and consecutive calls of a
 handle switch between the two paths.
@@ -155,18 +155,14 @@ def _worker(rank, world_size, port, bench, rounds, iters, warmup):
             copy_output_to_user=False,
         ),
     }
-    ll_env = os.environ.pop("MORI_CCL_ALL2ALL_LL128_MAX_BYTES", None)
-    os.environ["MORI_CCL_ALL2ALL_LL128_MAX_BYTES"] = "0"
     handles["TDM only"] = Handle(
         my_pe,
         npes,
         input_buffer_size=nbytes,
         output_buffer_size=2 * nbytes,
         copy_output_to_user=True,
+        _ll_max=0,
     )
-    del os.environ["MORI_CCL_ALL2ALL_LL128_MAX_BYTES"]
-    if ll_env is not None:
-        os.environ["MORI_CCL_ALL2ALL_LL128_MAX_BYTES"] = ll_env
     # Its outputs are registered on every rank, so large calls land in them directly.
     handles["registered"] = Handle(
         my_pe,
