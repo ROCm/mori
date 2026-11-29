@@ -219,6 +219,11 @@ class PoolClient {
   // reads reported to the master.  Never contacts another peer.
   size_t BatchTouch(const std::vector<std::string>& keys);
 
+  // IUMBPClient::BatchRemove: every copy of each key on this node's media is
+  // dropped (never demoted), and the pool's drop observer hears of it.
+  // Returns the keys that freed something.  Never contacts another peer.
+  size_t BatchRemove(const std::vector<std::string>& keys);
+
   // IUMBPClient::SetLocalEvictionHooks, on this node's pool.  The drop hooks
   // always apply; `candidates` only where this node chooses its own victims
   // (no master, or UMBP_EVICTION_MODE=local): in the master modes the victims

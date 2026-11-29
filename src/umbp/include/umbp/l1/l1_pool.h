@@ -175,6 +175,12 @@ class BackingStore {
   // key before it is read.
   virtual std::vector<bool> Contains(const std::string& space,
                                      const std::vector<std::string>& keys) = 0;
+  // Stop holding `keys` of `space`: the pools hold them and will write them
+  // again before their last L1 copy goes (`BackingStoreOptions::move_on_load`).
+  // A store that cannot drop a key keeps it; that costs room, nothing else. A
+  // store that reports its drops (`PoolManager::StoreWillDrop`,
+  // `StoreDropped`) reports these too, from inside this call or after it.
+  virtual void Drop(const std::string& /*space*/, const std::vector<std::string>& /*keys*/) {}
   // What the store's calls are waiting for right now, in a few words, for the
   // report of a call that does not come back. Must not block.
   virtual std::string Describe() { return {}; }
@@ -239,10 +245,24 @@ struct BackingStoreOptions {
   // Off, the store evicts in its own order alone (the pools are still told
   // what it dropped).
   bool release_held = true;
+  // One copy: a slot a fetch fills from the store takes the store's copy with
+  // it. The store is told to drop the key (`BackingStore::Drop`) once the
+  // fetch has landed, the key counts as not stored, and the rules above write
+  // it again before its last L1 copy goes -- so the store holds what no pool
+  // holds, and the pools' memory adds to the store's instead of mirroring its
+  // most recently read keys. The price is that write: every block read from
+  // the store is written again when it leaves L1. Only between pools that are
+  // each other's fetch sources (`SetPeerSource`): without that another pool
+  // can reach the key in the store alone, and this is ignored. A fetch into
+  // the caller's slots moves the key too: it is the caller's to publish, and
+  // until it does no pool's index and no store names the key -- another
+  // request for it meanwhile is a miss, and a caller that never publishes
+  // what it fetched (an aborted request) has lost the block.
+  bool move_on_load = false;
 };
 // From UMBP_L1_DRAM_AHEAD, UMBP_L1_DRAM_WRITE_AT_EVICTION, UMBP_L1_DRAM_THREADS,
-// UMBP_L1_DRAM_WRITE (`ahead`, the default, or `publish`) and
-// UMBP_L1_STORE_EVICT_HELD (default 1).
+// UMBP_L1_DRAM_WRITE (`ahead`, the default, or `publish`),
+// UMBP_L1_STORE_EVICT_HELD (default 1) and UMBP_L1_STORE_MOVE (default 0).
 BackingStoreOptions BackingStoreOptionsFromEnv();
 
 struct AttachResult {
@@ -330,6 +350,10 @@ struct PoolStats {
   uint64_t store_released_slots = 0;
   uint64_t store_dropped_held_slots = 0;
   uint64_t store_dropped_keys = 0;
+  // Slots this pool filled from the store whose key the store was then told
+  // to drop (`BackingStoreOptions::move_on_load`). Not among the store's own
+  // drops counted above.
+  uint64_t store_moved_slots = 0;
 };
 
 // What the always-on stall diagnostics have seen (`PoolManager::Diagnostics`).
@@ -635,6 +659,7 @@ class PoolManager {
     uint64_t tier_micros = 0;
     uint64_t published_slots = 0;
     uint64_t offered_slots = 0;
+    uint64_t store_moved_slots = 0;  // `PoolStats::store_moved_slots`
     // Slots holding a key the store has not been given (`Holders::stored`).
     uint64_t unstored = 0;
     uint64_t store_released_slots = 0;
@@ -695,6 +720,12 @@ class PoolManager {
     // still held.
     uint64_t store_dropped_keys = 0;
     uint64_t store_dropped_held_keys = 0;
+    // Keys a fetch into its caller's slots took out of the store
+    // (`move_on_load`) and the caller has not published yet. Their publish is
+    // not a write-through: the block has just come from the store and goes
+    // back when its last L1 copy does. Bounded: a caller that never publishes
+    // what it fetched leaves its keys here until the set is emptied.
+    std::unordered_set<std::string> moved_unpublished;
   };
 
   struct CopyStep {
@@ -869,6 +900,11 @@ class PoolManager {
     bool dropped = false;
   };
   std::unordered_map<std::string, StoreFlight> store_flights_;
+  // The keys ("space\0key") whose store copy a fetch is having the store drop
+  // (`BackingStoreOptions::move_on_load`), and how many fetches at once: the
+  // store's report of such a drop is this manager's own doing, so it counts
+  // neither as a drop of the store's nor as one of a key a pool held.
+  std::unordered_map<std::string, uint32_t> store_moving_;
   // Where `ReleaseToStore` left off: the pools take turns.
   uint64_t release_last_serial_ = 0;
   std::chrono::milliseconds release_rest_{5000};

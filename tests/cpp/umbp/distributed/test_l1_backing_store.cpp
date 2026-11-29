@@ -577,6 +577,54 @@ TEST_F(L1BackingStoreTest, WithTheSwitchOffAFullStoreGoesByItsOwnOrderAlone) {
 }
 
 // Clearing the store is told to the pools too: what they hold is written again.
+// UMBP_L1_STORE_MOVE=1: a block a pool loads from the store leaves the store
+// (the server's client drops the object and reports the drop to the pools as
+// it does its own evictions), and is put back when its last L1 copy goes.
+TEST_F(L1BackingStoreTest, WithOneCopyALoadTakesTheObjectOutOfTheStoreAndTheLastCopyPutsItBack) {
+  l1::BackingStoreOptions options;
+  options.move_on_load = true;
+  BringEvicting(options);
+  Cache(0, {"a", "b"}, 1);
+  EvictAll(0);
+  ASSERT_TRUE(InStore("a"));
+  ASSERT_TRUE(InStore("b"));
+  FetchResult fetched = manager->Fetch("r1", {"a", "b"});
+  ASSERT_TRUE(fetched.status.ok) << fetched.status.error;
+  ASSERT_EQ(fetched.slots.size(), 2u);
+  EXPECT_TRUE(Holds(1, fetched.slots[0], 1));
+  EXPECT_TRUE(Holds(1, fetched.slots[1], 2));
+  EXPECT_FALSE(InStore("a")) << "the store holds nothing a pool holds";
+  EXPECT_FALSE(InStore("b"));
+  EXPECT_EQ(StatsOf("r1").store_moved_slots, 2u);
+  EXPECT_EQ(StatsOf("r1").unstored_slots, 2u);
+  EXPECT_EQ(StatsOf("r1").store_dropped_keys, 0u) << "not an eviction of the store's";
+  EXPECT_EQ(DroppedHeld(), 0u);
+  // The other pool takes them from r1, not from the store.
+  ASSERT_EQ(manager->Fetch("r0", {"a", "b"}).slots.size(), 2u);
+  EXPECT_EQ(StatsOf("r1").served_out_slots, 2u);
+  // Both copies go; the last one of each key is put back.
+  EvictAll(0);
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("r0").lost_slots + StatsOf("r1").lost_slots, 0u);
+  EXPECT_TRUE(InStore("a"));
+  EXPECT_TRUE(InStore("b"));
+  FetchResult again = manager->Fetch("r0", {"a", "b"});
+  ASSERT_EQ(again.slots.size(), 2u);
+  EXPECT_TRUE(Holds(0, again.slots[0], 1));
+  EXPECT_TRUE(Holds(0, again.slots[1], 2));
+}
+
+// Off (the default): the object stays in the store through the load.
+TEST_F(L1BackingStoreTest, WithoutOneCopyALoadLeavesTheObjectInTheStore) {
+  BringEvicting(l1::BackingStoreOptions{});
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("r1", {"a"}).slots.size(), 1u);
+  EXPECT_TRUE(InStore("a"));
+  EXPECT_EQ(StatsOf("r1").store_moved_slots, 0u);
+  EXPECT_EQ(StatsOf("r1").unstored_slots, 0u);
+}
+
 TEST_F(L1BackingStoreTest, AClearedStoreIsToldToThePools) {
   BringEvicting(l1::BackingStoreOptions{});
   Cache(0, {"a"}, 5);
