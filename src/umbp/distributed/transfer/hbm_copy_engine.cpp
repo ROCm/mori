@@ -481,14 +481,17 @@ void* HbmCopyEngine::HostRegionDeviceAddress(const void* ptr, size_t size, int d
 
 uint64_t HbmCopyEngine::GatherStreamsCreated() { return GatherStreamPool::Instance().Created(); }
 
-std::optional<bool> HbmCopyEngine::CopyPagedRanges(
-    const MediumBackend& backend, const std::vector<size_t>& candidates,
-    const std::vector<ResolvedEntry>& resolved, const std::vector<std::vector<void*>>& dsts,
-    const std::vector<std::vector<size_t>>& sizes,
-    const std::vector<std::vector<size_t>>& offsets, int device) {
-    // TODO(Badr): Allow striped restores to use the PagedGather kernel!!
+std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
+                                                   std::vector<size_t>& candidates,
+                                                   const std::vector<ResolvedEntry>& resolved,
+                                                   const std::vector<std::vector<void*>>& dsts,
+                                                   const std::vector<std::vector<size_t>>& sizes,
+                                                   const std::vector<std::vector<size_t>>& offsets,
+                                                   int device) {
+  // TODO(Badr): Allow striped restores to use the PagedGather kernel!!
   if (GatherDisabled().load(std::memory_order_relaxed) || !DeviceGatherEnabled() ||
-      StripedRestoreEnabled() || device < 0) return std::nullopt;
+      StripedRestoreEnabled() || device < 0)
+    return std::nullopt;
   const size_t page_size = backend.PageSize();
   // PoolClient already validated these resolved objects and holds their pages.
   // Build kernel metadata here, translating each page directly to a GPU address.
@@ -503,26 +506,31 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(
   object_page_offsets.reserve(candidates.size());
   ranges.reserve(range_count);
   page_addresses.reserve(page_count);
+  size_t copied_count = 0;
   for (size_t i : candidates) {
     const size_t object_index = object_page_offsets.size();
-    object_page_offsets.push_back(page_addresses.size());
+    const size_t first_page = page_addresses.size();
     const auto& pages = resolved[i].pages;
-    std::transform(pages.begin(), pages.end(), std::back_inserter(page_addresses),
-                   [&](const PageLocation& page) {
-                     const auto buffer = backend.BufferRef(page.buffer_index);
-                     const auto* source = static_cast<const char*>(buffer.host_ptr) +
-                                          page.page_index * page_size;
-                     return HostRegionDeviceAddress(source, page_size, device);
-                   });
+    for (const auto& page : pages) {
+      const auto buffer = backend.BufferRef(page.buffer_index);
+      const auto* source = static_cast<const char*>(buffer.host_ptr) + page.page_index * page_size;
+      const void* address = HostRegionDeviceAddress(source, page_size, device);
+      if (!address || reinterpret_cast<uintptr_t>(address) % 16 != 0) break;
+      page_addresses.push_back(address);
+    }
+    if (page_addresses.size() - first_page != pages.size()) {
+      page_addresses.resize(first_page);
+      continue;
+    }
+    candidates[copied_count++] = i;
+    object_page_offsets.push_back(first_page);
     for (size_t j = 0; j < sizes[i].size(); ++j) {
       if (sizes[i][j] != 0)
         ranges.push_back({dsts[i][j], object_index, offsets[i][j], sizes[i][j]});
     }
   }
-  if (ranges.empty() ||
-      !std::all_of(page_addresses.begin(), page_addresses.end(), [](const void* address) {
-        return address && reinterpret_cast<uintptr_t>(address) % 16 == 0;
-      })) return std::nullopt;
+  candidates.resize(copied_count);
+  if (ranges.empty()) return std::nullopt;
   ScopedHipDevice device_guard(device);
   if (!device_guard.IsValid()) return std::nullopt;
   hipStream_t stream = GatherStreamPool::Instance().Acquire(device);
@@ -544,8 +552,8 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(
     MORI_UMBP_ERROR("[PagedGather] launch_ok={} sync={}", launched, hipGetErrorString(status));
     return false;
   }
-  MORI_UMBP_DEBUG("[PagedGather] objects={} pages={} ranges={}",
-                   object_page_offsets.size(), page_addresses.size(), ranges.size());
+  MORI_UMBP_DEBUG("[PagedGather] objects={} pages={} ranges={}", object_page_offsets.size(),
+                  page_addresses.size(), ranges.size());
   return true;
 }
 

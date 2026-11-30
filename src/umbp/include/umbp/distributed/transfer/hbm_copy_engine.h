@@ -107,12 +107,12 @@ class HbmCopyEngine final : public TransferEngine {
   void AddHostGatherRegion(void* base, size_t bytes);
   void ClearHostGatherRegions();
 
-  // nullopt: unsupported/no copy issued; false: execution failed; true: complete.
-  std::optional<bool> CopyPagedRanges(
-      const MediumBackend& backend, const std::vector<size_t>& candidates,
-      const std::vector<ResolvedEntry>& resolved, const std::vector<std::vector<void*>>& dsts,
-      const std::vector<std::vector<size_t>>& sizes,
-      const std::vector<std::vector<size_t>>& offsets, int device);
+  // nullopt: no copy; false: failed; true: candidates contains the copied objects.
+  std::optional<bool> CopyPagedRanges(const MediumBackend& backend, std::vector<size_t>& candidates,
+                                      const std::vector<ResolvedEntry>& resolved,
+                                      const std::vector<std::vector<void*>>& dsts,
+                                      const std::vector<std::vector<size_t>>& sizes,
+                                      const std::vector<std::vector<size_t>>& offsets, int device);
 
   // Both endpoints addressable in this process, at least one of them GPU.
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override;

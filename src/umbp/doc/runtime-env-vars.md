@@ -210,10 +210,13 @@ For standalone mode set it on the UMBP server, not just the Python client.
 
 The kernel requires one DRAM backend, a common page size, complete local
 hits, registered destinations on one GPU, and kernel-addressable host pages.
-Helpers must be off (`UMBP_HBM_RESTORE_SCHEDULER=off`). Unsupported batches
-use the existing path; an execution failure is reported as a failed restore,
-not retried as an unsupported batch. CPU validation, object resolution, and
-source-page lifetime holds remain in place through kernel completion.
+Helpers must be off (`UMBP_HBM_RESTORE_SCHEDULER=off`). Objects with a page
+that cannot be addressed by the kernel (for example, across host-registration
+pieces) use the existing path; eligible objects in the batch still use fused
+gather. Other unsupported batches use the existing path. An execution failure
+is reported as a failed restore, not retried as an unsupported batch. CPU
+validation, object resolution, and source-page lifetime holds remain in place
+through kernel completion.
 
 If stream synchronization fails, the failed stream is discarded and the same
 process-wide failure latch used by the existing gather kernel is set. Subsequent
