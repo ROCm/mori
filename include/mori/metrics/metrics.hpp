@@ -750,7 +750,7 @@ inline DeviceCounterBlock::DeviceCounterBlock(size_t slots, Placement placement)
     : slots_(slots), placement_(placement) {}
 inline DeviceCounterBlock::~DeviceCounterBlock() {}
 inline RdmaTrafficCounters::RdmaTrafficCounters(std::string, int, std::vector<metrics::PeIdentity>)
-    : rank_(0), block_(0, DeviceCounterBlock::Placement::kDevice) {}
+    : rank_(0), block_(0) {}
 inline RdmaTrafficCounters::~RdmaTrafficCounters() {}
 inline std::vector<metrics::MetricSample> RdmaTrafficCounters::SampleMetrics() const { return {}; }
 }  // namespace application
@@ -758,7 +758,7 @@ namespace moe {
 inline EpTrafficStats::EpTrafficStats(EpTrafficStatsConfig config)
     : config_(std::move(config)),
       block_(0, application::DeviceCounterBlock::Placement::kDevice),
-      mirror_(0, application::DeviceCounterBlock::Placement::kDevice) {}
+      mirror_(0, application::DeviceCounterBlock::Placement::kHostMapped) {}
 inline EpTrafficStats::~EpTrafficStats() {}
 inline EpTrafficStats::Snapshot EpTrafficStats::Read() const { return {}; }
 inline std::vector<metrics::MetricSample> EpTrafficStats::SampleMetrics() const { return {}; }
