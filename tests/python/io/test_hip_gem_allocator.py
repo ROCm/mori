@@ -77,7 +77,8 @@ DEVICE = torch.device("cuda", 0)
 @pytest.mark.parametrize("device", range(torch.cuda.device_count()))
 def test_cold_worker_pointer_device(device):
     """HIP, not just MoRI's registry, must identify a cold worker's device."""
-    code = textwrap.dedent("""
+    code = textwrap.dedent(
+        """
         import ctypes
         import sys
         import torch
@@ -93,7 +94,12 @@ def test_cold_worker_pointer_device(device):
                         ("device_pointer", ctypes.c_void_p), ("host_pointer", ctypes.c_void_p),
                         ("managed", ctypes.c_int), ("flags", ctypes.c_uint)]
         attributes = Attributes()
-        hip = ctypes.CDLL("libamdhip64.so")
+        # The HIP runtime torch loaded: pip ROCm wheels ship it under their own name and path.
+        with open("/proc/self/maps") as maps:
+            hip_path = next(
+                line.split()[-1] for line in maps if "libamdhip64.so" in line.split()[-1]
+            )
+        hip = ctypes.CDLL(hip_path)
         status = hip.hipPointerGetAttributes(
             ctypes.byref(attributes), ctypes.c_void_p(tensor.data_ptr()))
         assert status == 0, status
@@ -106,7 +112,8 @@ def test_cold_worker_pointer_device(device):
         graph.replay()
         torch.cuda.synchronize()
         assert bool((output == 18).all())
-        """)
+        """
+    )
     result = subprocess.run(
         [sys.executable, "-c", code, str(device)],
         capture_output=True,
