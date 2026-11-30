@@ -300,24 +300,6 @@ TEST_F(HipGemAllocatorTest, DeviceComesFromTheAllocator) {
   mori_hip_gem_free(p, static_cast<ssize_t>(16 * kMiB), 1, nullptr);
 }
 
-// mori's guard for foreign GEM buffers (IsImportedDeviceMemory in rdma.cpp) relies on
-// HIP knowing no allocation range for imported memory.
-TEST_F(HipGemAllocatorTest, HipKnowsNoRangeForImportedMemory) {
-  void* p = mori_hip_gem_malloc(static_cast<ssize_t>(16 * kMiB), 0, nullptr);
-  ASSERT_NE(p, nullptr);
-  hipPointerAttribute_t attr{};
-  ASSERT_EQ(hipPointerGetAttributes(&attr, p), hipSuccess);
-  EXPECT_EQ(attr.type, hipMemoryTypeDevice);
-  hipDeviceptr_t base = 0;
-  size_t range = 0;
-  hipError_t err = hipMemGetAddressRange(&base, &range, reinterpret_cast<hipDeviceptr_t>(p));
-  (void)hipGetLastError();
-  EXPECT_TRUE(err != hipSuccess || base == 0)
-      << "HIP now reports a range for imported memory; IsImportedDeviceMemory no longer "
-         "catches foreign GEM buffers";
-  mori_hip_gem_free(p, static_cast<ssize_t>(16 * kMiB), 0, nullptr);
-}
-
 TEST_F(HipGemAllocatorTest, ExportsItsOwnDmabuf) {
   const size_t n = 64 * kMiB;
   auto* p = static_cast<char*>(mori_hip_gem_malloc(static_cast<ssize_t>(n), 0, nullptr));

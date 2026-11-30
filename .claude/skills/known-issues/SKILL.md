@@ -561,10 +561,9 @@ GEM allocator on one GPU and prints which row of the table above a host is in
 `hipImportExternalMemory`) through `ibv_reg_mr` on a host with the amdgpu peer-memory
 client. Its `amd_acquire()` (`kfd_peerdirect.c`, untouched by the fix) dereferences the BO's
 `kfd_bo`, which is NULL for such BOs, and the kernel oopses. MoRI-IO registers buffers from
-`HipGemAllocator` through their dma-buf only, and refuses other device memory that HIP
-knows no allocation range for (memory imported elsewhere) unless it can export a dma-buf
-for it. A probe that registered a GEM BO through dma-buf and then through `ibv_reg_mr` on
-6.16.6 + ionic crashed its node.
+`HipGemAllocator` through their dma-buf only; it cannot tell memory imported by another
+library, so do not hand it such memory. A probe that registered a GEM BO through dma-buf
+and then through `ibv_reg_mr` on 6.16.6 + ionic crashed its node.
 
 ---
 

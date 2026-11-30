@@ -491,46 +491,6 @@ static ibv_mr* RegisterHipGemMr(ibv_pd* pd, void* ptr, size_t size, int accessFl
   return mr;
 }
 
-// True for device memory HIP knows no allocation range for: memory imported with
-// hipImportExternalMemory, such as an amdgpu GEM BO of an allocator other than this
-// library's. It is not a KFD BO, so it must not reach ibv_reg_mr either.
-static bool IsImportedDeviceMemory(void* ptr) {
-  hipPointerAttribute_t attr{};
-  if (hipPointerGetAttributes(&attr, ptr) != hipSuccess) {
-    (void)hipGetLastError();
-    return false;
-  }
-  if (attr.type != hipMemoryTypeDevice) return false;
-  hipDeviceptr_t base = 0;
-  size_t rangeSize = 0;
-  if (hipMemGetAddressRange(&base, &rangeSize, reinterpret_cast<hipDeviceptr_t>(ptr)) ==
-          hipSuccess &&
-      base != 0) {
-    return false;
-  }
-  (void)hipGetLastError();
-  return true;
-}
-
-// Registers imported device memory through a dma-buf, if one can be exported for it.
-static ibv_mr* RegisterImportedDeviceMr(ibv_pd* pd, void* ptr, size_t size, int accessFlag) {
-  uint64_t offset = 0;
-  int fd = TryExportDmabufFd(ptr, size, &offset);
-  if (fd < 0) {
-    MORI_APP_ERROR(
-        "{} is device memory HIP has no allocation range for (imported, e.g. an amdgpu GEM "
-        "BO) and no dma-buf could be exported for it; ibv_reg_mr would crash the amdgpu "
-        "peer-memory client. Allocate it with mori.io.HipGemAllocator.",
-        ptr);
-    std::abort();
-  }
-  ibv_mr* mr = ibv_reg_dmabuf_mr(pd, offset, size, reinterpret_cast<uint64_t>(ptr), fd, accessFlag);
-  const int err = errno;
-  close(fd);
-  errno = err;
-  return mr;
-}
-
 application::RdmaMemoryRegion RdmaDeviceContext::RegisterRdmaMemoryRegion(void* ptr, size_t size,
                                                                           int accessFlag) {
   int effectiveAccessFlag = MaybeAddRelaxedOrderingFlag(accessFlag);
@@ -538,8 +498,6 @@ application::RdmaMemoryRegion RdmaDeviceContext::RegisterRdmaMemoryRegion(void* 
   ibv_mr* mr = nullptr;
   if (HipGemLookup(ptr, &gem, /*wantFd=*/true)) {
     mr = RegisterHipGemMr(pd, ptr, size, effectiveAccessFlag, gem);
-  } else if (IsImportedDeviceMemory(ptr)) {
-    mr = RegisterImportedDeviceMr(pd, ptr, size, effectiveAccessFlag);
   } else {
     mr = ibv_reg_mr(pd, ptr, size, effectiveAccessFlag);
   }
@@ -739,8 +697,6 @@ application::RdmaMemoryRegion RdmaDeviceContext::RegisterRdmaMemoryRegionAuto(vo
 
   // Host memory has no dma-buf exporter, so the dma-buf leg can only fail on it.
   if (IsHostMemory(ptr)) return RegisterRdmaMemoryRegion(ptr, size, accessFlag);
-  // Neither has imported device memory an ibv_reg_mr leg; see IsImportedDeviceMemory.
-  if (IsImportedDeviceMemory(ptr)) return RegisterRdmaMemoryRegion(ptr, size, accessFlag);
 
   int effectiveAccessFlag = MaybeAddRelaxedOrderingFlag(accessFlag);
 
