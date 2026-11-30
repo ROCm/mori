@@ -214,6 +214,11 @@ __device__ inline int LocalTokIdFromFlatTokenIndex(const EpInterNodeDeviceCfg& c
 __device__ inline int NullFlatTokenIndex(const EpInterNodeDeviceCfg& config) {
   return config.worldSize * config.MaxNumTokensToSend();
 }
+// An expert id outside [0, worldSize * numExpertPerRank) drops its slot.
+__device__ inline bool DroppedExpert(const EpInterNodeDeviceCfg& config, int expert) {
+  return static_cast<unsigned>(expert) >=
+         static_cast<unsigned>(config.worldSize * config.numExpertPerRank);
+}
 
 // Offset into a per-PE send staging buffer; stride is MaxNumTokensToSendPerRank,
 // which is what the host allocated per PE.

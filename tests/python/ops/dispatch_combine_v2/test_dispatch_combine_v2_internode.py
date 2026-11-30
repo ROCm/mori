@@ -216,7 +216,7 @@ def _parse_args(argv):
     parser.add_argument(
         "--routing",
         default="uniform",
-        choices=["uniform", "skewed", "local", "replica"],
+        choices=["uniform", "skewed", "local", "replica", "dropped"],
     )
     parser.add_argument("--dtype", default="bf16", choices=list(_DTYPES))
     # Unset: the dispatch dtype, or bf16 under an fp4 dispatch.
@@ -348,6 +348,10 @@ def _generate_round(rng, cfg, num_tokens, device, dtype, routing="uniform"):
                  on the per-node token count to retire them.
     ``local``    every expert is on the sender's own node, so a peer receives
                  NOTHING and every one of its chunks is empty. The extreme.
+    ``dropped``  ``uniform`` with padding rows of -1, rows with some -1 and an id
+                 past the last expert mixed in; each of those slots is dropped. The
+                 pattern moves every round, so a slot sent last round can be dropped
+                 in this one and must not combine its old route.
     ``replica``  one shared expert fused in as a routed one, the way ATOM lays it
                  out (SharedExpertMode.LOCAL_REPLICA): every rank's last expert
                  slot is a replica of the shared expert and each token's last
@@ -379,7 +383,7 @@ def _generate_round(rng, cfg, num_tokens, device, dtype, routing="uniform"):
             device=device,
         )
         idx = torch.cat((routed, shared), dim=1).to(torch.int32)
-    elif routing == "uniform":
+    elif routing in ("uniform", "dropped"):
         idx = torch.stack(
             [
                 torch.randperm(num_experts, generator=rng, device=device)[
@@ -409,6 +413,12 @@ def _generate_round(rng, cfg, num_tokens, device, dtype, routing="uniform"):
             pool = torch.randperm(experts_per_node, generator=rng, device=device)
             rows.append(pool[: cfg.num_experts_per_token] + node * experts_per_node)
         idx = torch.stack(rows).to(torch.int32)
+    if routing == "dropped":
+        off = int(torch.randint(0, 8, (1,), generator=rng, device=device).item())
+        row = (torch.arange(num_tokens, device=device) - off) % 8
+        idx[row == 0] = -1
+        idx[row == 1, off % 2 :: 2] = -1
+        idx[row == 2, off % cfg.num_experts_per_token] = num_experts + 3
     wts = torch.rand(
         num_tokens, cfg.num_experts_per_token, generator=rng, device=device
     )
@@ -457,10 +467,17 @@ def _golden(cfg, args, inp, idx, wts=None):
     can make arbitrarily small. v1's harness bounds the same way. Weights are
     summed in f32, so theirs is much tighter; both are None without ``wts``.
     """
-    pes = idx.long() // cfg.num_experts_per_rank
+    num_experts = cfg.world_size * cfg.num_experts_per_rank
+    valid = (idx >= 0) & (idx < num_experts)
+    # A dropped slot gets its own negative rank, so it matches nothing.
+    lanes = torch.arange(idx.shape[1], device=idx.device)
+    pes = torch.where(valid, idx.long() // cfg.num_experts_per_rank, -1 - lanes)
     unique = (
         torch.stack(
-            [(pes[:, j : j + 1] != pes[:, :j]).all(dim=1) for j in range(pes.shape[1])],
+            [
+                valid[:, j] & (pes[:, j : j + 1] != pes[:, :j]).all(dim=1)
+                for j in range(pes.shape[1])
+            ],
             dim=1,
         )
         .sum(dim=1, keepdim=True)
@@ -630,9 +647,11 @@ def _rdma_algo_token_count(idx, cfg, ll):
     if ll:
         return idx.shape[0] * nodes
     experts_per_node = cfg.num_experts_per_rank * cfg.gpu_per_node
-    seen = torch.zeros(idx.shape[0], nodes, dtype=torch.bool, device=idx.device)
-    seen.scatter_(1, (idx // experts_per_node).long(), True)
-    return int(seen.sum().item())
+    node = (idx // experts_per_node).long()
+    valid = (idx >= 0) & (node < nodes)
+    seen = torch.zeros(idx.shape[0], nodes + 1, dtype=torch.bool, device=idx.device)
+    seen.scatter_(1, torch.where(valid, node, nodes), True)
+    return int(seen[:, :nodes].sum().item())
 
 
 def _phase_stats(column):
