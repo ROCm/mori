@@ -1471,7 +1471,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   }
 
   bool RegisterGpuDmaBuf(int fd, const FdRegistrationMessage& msg) {
-    std::lock_guard<std::mutex> lifecycle_lock(external_identity_lifecycle_mu_);
+    // HandleFdConnection holds external_identity_lifecycle_mu_ across the
+    // process-watch check and import. Reacquiring it here deadlocks GEM handoff.
     auto mapping = std::make_shared<GpuDmaBufMapping>();
     mapping->fd = fd;
     mapping->device = msg.device_id;

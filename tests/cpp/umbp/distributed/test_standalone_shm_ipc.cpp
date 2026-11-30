@@ -471,6 +471,13 @@ TEST(StandaloneShmIpcTest, ProcessExitRevokesRegionsAndRejectsLateRegistration) 
       HostMemAllocator::LookupShmAllocation(reinterpret_cast<uintptr_t>(buffer.ptr), 4096);
   ASSERT_TRUE(allocation.has_value());
   const auto base = reinterpret_cast<uintptr_t>(buffer.ptr);
+  // The non-distributed server must reject GEM handoff promptly, then remain
+  // usable. This also exercises the watched-GEM dispatch without a GPU: an
+  // inner lifecycle lock used to deadlock before the backend check.
+  EXPECT_NE(standalone::SendFdRegistration(fd_path, allocation->fd, id, base, 4096, 1000,
+                                           &error, standalone::kWatchedFdRegistrationVersion, 0),
+            0);
+  EXPECT_TRUE(error.empty()) << "GEM rejection timed out instead of replying: " << error;
   ASSERT_EQ(standalone::SendFdRegistration(fd_path, allocation->fd, id, base, 4096, 5000, &error,
                                            standalone::kWatchedFdRegistrationVersion),
             0);
