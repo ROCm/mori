@@ -208,6 +208,15 @@ Linux pidfd over the FD socket before exporting any host or GPU memory.
 The pidfd refers to the process generation, including across PID namespaces;
 it does not depend on a container-local numeric PID remaining unique.
 This requires Linux 5.3 or later and permission to call `pidfd_open`.
+
+The GEM integration branch retains FD wire versions 1 (host) and 2 (GPU
+dma-buf), and assigns 3 to watched host memory, 4 to process-watch, and 5 to
+watched GPU dma-buf. The latter carries the same device extension as version 2.
+Both the FD handoff and RPC confirmation reject watched registrations after
+process exit. Build the client and server from the same integration revision:
+the standalone #1079 branch used version 2 for process-watch and is not wire
+compatible with this combined GEM stack. Legacy clients without process-watch
+continue using versions 1/2.
 Failure to establish the advertised watch fails memory registration.
 
 The owner polls for process exit every 100 ms. On exit it revokes that
