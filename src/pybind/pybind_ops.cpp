@@ -248,6 +248,29 @@ void LaunchReset(mori::moe::EpDispatchCombineHandle& handle, int64_t stream) {
   handle.LaunchReset(reinterpret_cast<hipStream_t>(stream));
 }
 
+void SetPeerWaitTimeoutMs(mori::moe::EpDispatchCombineHandle& handle, uint64_t timeoutMs) {
+  handle.SetPeerWaitTimeoutMs(timeoutMs);
+}
+
+void LaunchQueryPeerFaultMask(mori::moe::EpDispatchCombineHandle& handle, int64_t dstPtr,
+                              int64_t stream) {
+  handle.LaunchQueryPeerFaultMask(reinterpret_cast<uint32_t*>(dstPtr),
+                                  reinterpret_cast<hipStream_t>(stream));
+}
+
+void LaunchUpdatePeerFaultMask(mori::moe::EpDispatchCombineHandle& handle, int rank, bool masked,
+                               int64_t stream) {
+  handle.LaunchUpdatePeerFaultMask(rank, masked, reinterpret_cast<hipStream_t>(stream));
+}
+
+void LaunchCleanPeerFaultMask(mori::moe::EpDispatchCombineHandle& handle, int64_t stream) {
+  handle.LaunchCleanPeerFaultMask(reinterpret_cast<hipStream_t>(stream));
+}
+
+void LaunchFaultRecovery(mori::moe::EpDispatchCombineHandle& handle, int64_t stream) {
+  handle.LaunchFaultRecovery(reinterpret_cast<hipStream_t>(stream));
+}
+
 void PyLaunchLocalExpertCount(const mori::moe::EpDispatchCombineConfig& config, int64_t indices_ptr,
                               int64_t total_recv_token_num_ptr, int64_t local_expert_count_ptr,
                               int block_num, int warp_per_block, int64_t stream) {
@@ -340,6 +363,11 @@ void DeclareEpDispatchCombineHandle(pybind11::module& m) {
 #endif
 
   m.def("launch_reset", &LaunchReset);
+  m.def("set_peer_wait_timeout_ms", &SetPeerWaitTimeoutMs);
+  m.def("launch_query_peer_fault_mask", &LaunchQueryPeerFaultMask);
+  m.def("launch_update_peer_fault_mask", &LaunchUpdatePeerFaultMask);
+  m.def("launch_clean_peer_fault_mask", &LaunchCleanPeerFaultMask);
+  m.def("launch_fault_recovery", &LaunchFaultRecovery);
 
   m.def("get_cur_rank_num_token", &mori::moe::EpDispatchCombineHandle::GetCurRankNumToken);
   m.def("get_dispatch_src_token_pos", &GetDispatchSrcTokenId);

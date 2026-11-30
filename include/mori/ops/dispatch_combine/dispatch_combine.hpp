@@ -293,6 +293,18 @@ class EpDispatchCombineHandle {
 
   void LaunchReset(hipStream_t = 0);
 
+  // Fault tolerance (IntraNode / IntraNodeLL kernels). With a non-zero timeout, a wait on a peer
+  // gives up after timeoutMs and sets that peer in the fault mask; later waits on a masked peer
+  // return at once and tokens routed to it are dropped. 0 (default) waits forever.
+  void SetPeerWaitTimeoutMs(uint64_t timeoutMs);
+  // Copy the fault mask (worldSize x uint32, 1 = masked) to a device buffer.
+  void LaunchQueryPeerFaultMask(uint32_t* dst, hipStream_t = 0);
+  void LaunchUpdatePeerFaultMask(int rank, bool masked, hipStream_t = 0);
+  void LaunchCleanPeerFaultMask(hipStream_t = 0);
+  // Zero this rank's dispatch/combine handshake state after a fault. Every live rank must call it
+  // with no dispatch or combine in flight, before any rank resumes.
+  void LaunchFaultRecovery(hipStream_t = 0);
+
   index_t GetCurRankNumToken() const { return curRankNumToken; }
   int Fp8BlockwiseCombineScaleDim() const { return fp8BlockwiseCombineScaleDim; }
   int Fp8BlockwiseCombineScaleTypeSize() const { return fp8BlockwiseCombineScaleTypeSize; }
@@ -427,7 +439,10 @@ class EpDispatchCombineHandle {
   index_t* dispDestTokIdMap{nullptr};
   index_t* totalRecvTokenNum{nullptr};
   mori::application::SymmMemObjPtr crossDeviceBarrierMemObj;
+  size_t crossDeviceBarrierBytes{0};
   uint64_t* crossDeviceBarrierFlag{nullptr};
+  uint32_t* peerFaultMask{nullptr};
+  uint64_t peerWaitTimeoutTicks{0};
 
   // Inter-node v1 kernel parameters
   // Signal the completion of inter-node token transfer
@@ -496,6 +511,8 @@ struct EpDispatchCombineArgs {
   index_t* dispTokIdToSrcTokIdLocal{nullptr};
   mori::application::SymmMemObjPtr crossDeviceBarrierMemObj;
   uint64_t* crossDeviceBarrierFlag{nullptr};
+  uint32_t* peerFaultMask{nullptr};
+  uint64_t peerWaitTimeoutTicks{0};
   mori::application::SymmMemObjPtr interNodeChunkFlagMemObj;
   index_t* destNodeTokenCounter{nullptr};
   mori::application::SymmMemObjPtr nodeRecvTokenNumMemObj;
@@ -561,6 +578,8 @@ struct EpDispatchCombineArgsRaw {
   index_t* dispTokIdToSrcTokIdLocal{nullptr};
   mori::application::SymmMemObjPtr crossDeviceBarrierMemObj;
   uint64_t* crossDeviceBarrierFlag{nullptr};
+  uint32_t* peerFaultMask{nullptr};
+  uint64_t peerWaitTimeoutTicks{0};
   mori::application::SymmMemObjPtr interNodeChunkFlagMemObj;
   index_t* destNodeTokenCounter{nullptr};
   mori::application::SymmMemObjPtr nodeRecvTokenNumMemObj;
