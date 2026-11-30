@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI CCO Guide &mdash; MORI development (cbf64eef) documentation</title>
+  <title>MORI CCO Guide &mdash; MORI development (f29ea085) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=0a01d090"></script>
+      <script src="_static/documentation_options.js?v=6dca47e4"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -103,6 +103,16 @@
 <li class="toctree-l2"><a class="reference internal" href="#examples">7. Examples</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#c-api">8. C++ API</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#environment-variables">9. Environment Variables</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#ccoproxy-host-proxy-rdma">10. ccoProxy (host-proxy RDMA)</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#enabling-it">Enabling it</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#device-api">Device API</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#choosing-a-coop">Choosing a Coop</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#signal-slots">Signal slots</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#ordering-and-failure">Ordering and failure</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#example">Example</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#checking-it-on-your-platform">Checking it on your platform</a></li>
+</ul>
+</li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="cco-device-api.html">Device API for FlyDSL and Triton</a></li>
@@ -178,7 +188,7 @@ every <code class="docutils literal notranslate"><span class="pre">ccoComm</span
 independent communicators and drive them concurrently from multiple threads.</p>
 <p>The fused GEMM + collective operators built on CCO have their own section,
 <a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html"><span class="std std-doc">MORI-FUSED</span></a>.</p>
-<p>CCO exposes GPU-initiated one-sided communication over three transports:</p>
+<p>CCO exposes GPU-initiated one-sided communication over four transports:</p>
 <ul class="simple">
 <li><p><strong>LSA</strong> (Local Symmetric Access) — intra-node peer-to-peer over a flat
 symmetric virtual address space (XGMI). The kernel gets a peer’s
@@ -186,6 +196,9 @@ load/store-addressable pointer and writes it directly.</p></li>
 <li><p><strong>GDA</strong> (GPU-Direct Async) — cross-node one-sided RDMA (put / get / signal /
 counter) issued from the device.</p></li>
 <li><p><strong>SDMA</strong> — copy-engine transfers with a device-visible signal pool.</p></li>
+<li><p><strong>ccoProxy</strong> — cross-node RDMA with the GDA window API, where the kernel
+queues each op and a host thread posts it
+(see <a class="reference internal" href="#ccoproxy-host-proxy-rdma">ccoProxy</a>).</p></li>
 </ul>
 <p>CCO is built for compute-communication fusion: a GEMM kernel can issue the
 transfer itself, on symmetric memory, and overlap it with its own math. The
@@ -194,18 +207,19 @@ fused GEMM + collective operators (<code class="docutils literal notranslate"><s
 <a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html"><span class="std std-doc">Fused GEMM + Collective Guide</span></a>.</p>
 <section id="table-of-contents">
 <h2>Table of Contents<a class="headerlink" href="#table-of-contents" title="Link to this heading"></a></h2>
-<ol class="arabic simple">
+<ul class="simple">
 <li><p><a class="reference internal" href="#quick-reference">Quick Reference</a></p></li>
-<li><p><a class="reference internal" href="#concepts">Concepts</a></p></li>
-<li><p><a class="reference internal" href="#initialization">Initialization</a></p></li>
-<li><p><a class="reference internal" href="#memory-and-windows">Memory and Windows</a></p></li>
-<li><p><a class="reference internal" href="#device-communicator">Device Communicator</a></p></li>
-<li><p><a class="reference internal" href="#host-barrier">Host Barrier</a></p></li>
-<li><p><a class="reference internal" href="#device-side-programming">Device-Side Programming</a></p></li>
-<li><p><a class="reference internal" href="#examples">Examples</a></p></li>
-<li><p><a class="reference internal" href="#c-api">C++ API</a></p></li>
-<li><p><a class="reference internal" href="#environment-variables">Environment Variables</a></p></li>
-</ol>
+<li><p><a class="reference internal" href="#concepts">1. Concepts</a></p></li>
+<li><p><a class="reference internal" href="#initialization">2. Initialization</a></p></li>
+<li><p><a class="reference internal" href="#memory-and-windows">3. Memory and Windows</a></p></li>
+<li><p><a class="reference internal" href="#device-communicator">4. Device Communicator</a></p></li>
+<li><p><a class="reference internal" href="#host-barrier">5. Host Barrier</a></p></li>
+<li><p><a class="reference internal" href="#device-side-programming">6. Device-Side Programming</a></p></li>
+<li><p><a class="reference internal" href="#examples">7. Examples</a></p></li>
+<li><p><a class="reference internal" href="#c-api">8. C++ API</a></p></li>
+<li><p><a class="reference internal" href="#environment-variables">9. Environment Variables</a></p></li>
+<li><p><a class="reference internal" href="#ccoproxy-host-proxy-rdma">10. ccoProxy (host-proxy RDMA)</a></p></li>
+</ul>
 </section>
 <section id="quick-reference">
 <h2>Quick Reference<a class="headerlink" href="#quick-reference" title="Link to this heading"></a></h2>
@@ -307,7 +321,8 @@ with the same size.</p></li>
 <section id="device-communicator">
 <h2>4. Device Communicator<a class="headerlink" href="#device-communicator" title="Link to this heading"></a></h2>
 <p><code class="docutils literal notranslate"><span class="pre">create_dev_comm</span></code> allocates the per-session device resources described by a
-<code class="docutils literal notranslate"><span class="pre">CCODevCommRequirements</span></code>. Common fields:</p>
+<code class="docutils literal notranslate"><span class="pre">CCODevCommRequirements</span></code>. It is collective, as is C++ <code class="docutils literal notranslate"><span class="pre">ccoDevCommCreate</span></code>:
+every rank calls it, in the same order. Common fields:</p>
 <table class="docutils align-default">
 <thead>
 <tr class="row-odd"><th class="head"><p>Field</p></th>
@@ -333,10 +348,11 @@ with the same size.</p></li>
 </tbody>
 </table>
 <p>The NICs are opened only when a peer needs RDMA. That happens at communicator
-creation when some peers are outside the LSA team, or at the first <code class="docutils literal notranslate"><span class="pre">FULL</span></code> device
-communicator (NIC loopback to LSA peers). A job whose ranks all share one LSA
-team, such as a single node or a scale-up fabric spanning hosts, never touches a
-NIC under <code class="docutils literal notranslate"><span class="pre">NONE</span></code>, <code class="docutils literal notranslate"><span class="pre">CROSSNODE</span></code> or <code class="docutils literal notranslate"><span class="pre">RAIL</span></code>.</p>
+creation when some peers are outside the LSA team, or at the first device
+communicator with a <code class="docutils literal notranslate"><span class="pre">FULL</span></code> GDA or ccoProxy connection (NIC loopback to LSA
+peers). A job whose ranks all share one LSA team, such as a single node or a
+scale-up fabric spanning hosts, never touches a NIC under <code class="docutils literal notranslate"><span class="pre">NONE</span></code>, <code class="docutils literal notranslate"><span class="pre">CROSSNODE</span></code> or
+<code class="docutils literal notranslate"><span class="pre">RAIL</span></code>.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">reqs</span> <span class="o">=</span> <span class="n">CCODevCommRequirements</span><span class="p">()</span>          <span class="c1"># safe defaults</span>
 <span class="n">reqs</span><span class="o">.</span><span class="n">gda_connection_type</span> <span class="o">=</span> <span class="n">GDA_CONNECTION_CROSSNODE</span>
 <span class="n">reqs</span><span class="o">.</span><span class="n">gda_signal_count</span> <span class="o">=</span> <span class="mi">128</span>
@@ -592,13 +608,17 @@ torchrun<span class="w"> </span>--standalone<span class="w"> </span>--nproc_per_
 <td><p>c++</p></td>
 <td><p>GPU-initiated RDMA put + signal/wait (<code class="docutils literal notranslate"><span class="pre">cco_scale_out.hpp</span></code>)</p></td>
 </tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">cpp/03_proxy_put.cpp</span></code></p></td>
+<td><p>c++</p></td>
+<td><p>ccoProxy put + SignalSet/wait on a proxy-only DevComm, with timeouts</p></td>
+</tr>
 </tbody>
 </table>
 </section>
 <section id="c-api">
 <h2>8. C++ API<a class="headerlink" href="#c-api" title="Link to this heading"></a></h2>
 <p>The host control plane and device layer are a self-contained header pair;
-include <code class="docutils literal notranslate"><span class="pre">cco.hpp</span></code> for host + LSA, or <code class="docutils literal notranslate"><span class="pre">cco_scale_out.hpp</span></code> for GDA.</p>
+include <code class="docutils literal notranslate"><span class="pre">cco.hpp</span></code> for host + LSA, or <code class="docutils literal notranslate"><span class="pre">cco_scale_out.hpp</span></code> for GDA and ccoProxy.</p>
 <div class="highlight-cpp notranslate"><div class="highlight"><pre><span></span><span class="cp">#include</span><span class="w"> </span><span class="cpf">"mori/cco/cco.hpp"</span>
 
 <span class="n">ccoUniqueId</span><span class="w"> </span><span class="n">id</span><span class="p">;</span>
@@ -653,6 +673,9 @@ include <code class="docutils literal notranslate"><span class="pre">cco.hpp</sp
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_CPU_AFFINITY_NO_SPLIT</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> binds to the whole NUMA node instead of this rank’s own slice of it</p></td>
 </tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_CCO_DISABLE_PROXY</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_CCO_PROXY_CPUS</span></code></p></td>
+<td><p>ccoProxy; see <a class="reference internal" href="#ccoproxy-host-proxy-rdma">§10</a></p></td>
+</tr>
 </tbody>
 </table>
 <p>Communicator creation (<code class="docutils literal notranslate"><span class="pre">ccoCommCreate</span></code>) pins the calling thread to the CPUs
@@ -667,6 +690,443 @@ one GPU on that NUMA node and there is at least one physical core per GPU;
 otherwise it falls back to binding the whole node.</p>
 <p>Supported GPUs: MI308X / MI300X / MI325X / MI355X. Supported NICs: AMD Pollara
 (AINIC), Mellanox ConnectX-7, Broadcom Thor2.</p>
+</section>
+<section id="ccoproxy-host-proxy-rdma">
+<h2>10. ccoProxy (host-proxy RDMA)<a class="headerlink" href="#ccoproxy-host-proxy-rdma" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">ccoProxy</span></code> (in <code class="docutils literal notranslate"><span class="pre">mori/cco/cco_scale_out.hpp</span></code>) is a cross-node transport with the
+same window and signal model as GDA, but the GPU does not drive the NIC. A
+kernel pushes each op as a small descriptor into a device-to-host queue (KIWI);
+host proxy threads pop it and post the RDMA work request on host-created RC
+QPs. Keys and remote offsets are resolved on the GPU exactly as for GDA, so the
+same windows and signal slots work for both.</p>
+<p>Use it where GPU-initiated RDMA is unavailable or slow, or where NIC atomics
+into GPU memory fail (e.g. ionic VFs in VMs; signal with the atomic-free
+<code class="docutils literal notranslate"><span class="pre">ccoGda_SignalSet</span></code>). The cost is host CPU: each DevComm with proxy queues runs
+busy-polling proxy threads.</p>
+<section id="enabling-it">
+<h3>Enabling it<a class="headerlink" href="#enabling-it" title="Link to this heading"></a></h3>
+<ul class="simple">
+<li><p><strong>Build:</strong> <code class="docutils literal notranslate"><span class="pre">BUILD_CCO_PROXY</span></code> (CMake option and <code class="docutils literal notranslate"><span class="pre">setup.py</span></code> env var) is <code class="docutils literal notranslate"><span class="pre">ON</span></code> by
+default. The host engine is built when <code class="docutils literal notranslate"><span class="pre">GPU_TARGETS</span></code> contains gfx942 or
+gfx950, and at run time <code class="docutils literal notranslate"><span class="pre">ccoDevCommCreate</span></code> accepts proxy queues only on those
+GPUs. Targets in mori’s own CMake build that link <code class="docutils literal notranslate"><span class="pre">mori_cco</span></code> see
+<code class="docutils literal notranslate"><span class="pre">MORI_CCO_PROXY</span></code> when the engine is built in. Code built against the installed
+headers or the wheel can only find out at run time: without the engine,
+<code class="docutils literal notranslate"><span class="pre">ccoDevCommCreate</span></code> rejects proxy queues.</p></li>
+<li><p><strong>Requirements:</strong> request proxy queues per DevComm. Pass the same queue,
+thread and QP counts, connection type and <code class="docutils literal notranslate"><span class="pre">gdaSignalCount</span></code> on every rank (0
+takes the default; negative values are rejected). If the ranks disagree, a
+rank cannot run the proxy, or the proxy engine fails to set up,
+<code class="docutils literal notranslate"><span class="pre">ccoDevCommCreate</span></code> fails on every rank; the communicator stays usable and you
+can retry with other requirements.</p></li>
+<li><p><strong>Versions:</strong> the layout of <code class="docutils literal notranslate"><span class="pre">ccoDevComm</span></code> and of the proxy descriptors can
+change between mori versions, so compile kernels against the headers of the
+mori they run with.</p></li>
+</ul>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Field</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">proxySpscQueueCount</span></code></p></td>
+<td><p>SPSC queues (one wavefront at a time per queue)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">proxyMpscQueueCount</span></code></p></td>
+<td><p>MPSC queues (any number of wavefronts, and <code class="docutils literal notranslate"><span class="pre">ccoCoopThread</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">proxyThreadCount</span></code></p></td>
+<td><p>host proxy threads (0 = 4), capped at the queue count</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">proxyQueueCapacity</span></code></p></td>
+<td><p>ring size in 64-byte lines, power of two (0 = 4096). A lane-masked or thread call takes up to 2 lines per calling lane; a call that cannot fit in the ring traps</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">proxyQpsPerPeer</span></code></p></td>
+<td><p>RC QPs per (proxy thread, peer) (0 = 4). A thread creates at most one per queue it polls, and each queue uses one of them per peer (round robin over the thread’s queues)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">proxyConnectionType</span></code></p></td>
+<td><p>peers that get proxy QPs: a <code class="docutils literal notranslate"><span class="pre">CCO_GDA_CONNECTION_*</span></code> value, or <code class="docutils literal notranslate"><span class="pre">CCO_PROXY_CONNECTION_FOLLOW_GDA</span></code> (-1, the default) to follow <code class="docutils literal notranslate"><span class="pre">gdaConnectionType</span></code></p></td>
+</tr>
+</tbody>
+</table>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">proxyConnectionType</span></code> chooses the proxy’s peers independently of the GDA QPs
+and resolves like <code class="docutils literal notranslate"><span class="pre">gdaConnectionType</span></code>: CROSSNODE on a single node, no RDMA,
+or no matching peer give NONE, and proxy queues on a NONE connection fail
+creation.</p></li>
+<li><p>For a proxy-only DevComm, set <code class="docutils literal notranslate"><span class="pre">gdaConnectionType</span> <span class="pre">=</span> <span class="pre">CCO_GDA_CONNECTION_NONE</span></code>
+and <code class="docutils literal notranslate"><span class="pre">proxyConnectionType</span></code> to the peers you need. No GDA QPs are created.</p></li>
+<li><p>Signals use the GDA signal slots, so set <code class="docutils literal notranslate"><span class="pre">gdaSignalCount</span></code>. The other <code class="docutils literal notranslate"><span class="pre">gda*</span></code>
+fields do not affect ccoProxy: <code class="docutils literal notranslate"><span class="pre">gdaContextCount</span></code> sizes the GDA QPs, and
+<code class="docutils literal notranslate"><span class="pre">gdaCounterCount</span></code> the counter slots, which exist only with GDA QPs.</p></li>
+<li><p>The GPU’s VRAM must be host-mapped (large BAR).</p></li>
+<li><p>Create one DevComm with proxy queues per communicator: each one starts its
+own threads, and the CPU choice below puts thread t of every one on the same
+core.</p></li>
+<li><p>For full bandwidth, use large messages (at least a few hundred KB) and set
+<code class="docutils literal notranslate"><span class="pre">proxyQpsPerPeer</span></code> / <code class="docutils literal notranslate"><span class="pre">proxyThreadCount</span></code>. On NICs that serve each QP serially
+(e.g. ionic), use several QPs per peer so a thread’s queues run in parallel.</p></li>
+</ul>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Variable</p></th>
+<th class="head"><p>Purpose</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_CCO_DISABLE_PROXY</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> makes <code class="docutils literal notranslate"><span class="pre">ccoDevCommCreate</span></code> reject proxy queues</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_CCO_PROXY_CPUS</span></code></p></td>
+<td><p>cpulist for the proxy threads (thread t on entry t mod size). Default: GPU-local cores in the affinity mask, one physical core per thread, from the top, skipping the core of CPU 0. It applies to the whole process tree: with several ranks per node, set it per rank to disjoint CPUs, or the ranks’ threads share cores</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="device-api">
+<h3>Device API<a class="headerlink" href="#device-api" title="Link to this heading"></a></h3>
+<p>Construct <code class="docutils literal notranslate"><span class="pre">ccoProxy&lt;Queue&gt;</span></code> in the kernel from the DevComm and a queue index.
+<code class="docutils literal notranslate"><span class="pre">Queue</span></code> is <code class="docutils literal notranslate"><span class="pre">ccoProxySpsc</span></code> (the default) or <code class="docutils literal notranslate"><span class="pre">ccoProxyMpsc</span></code>.</p>
+<p>Differences from <code class="docutils literal notranslate"><span class="pre">ccoGda</span></code>:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p><code class="docutils literal notranslate"><span class="pre">ccoGda</span></code></p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">ccoProxy</span></code></p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">get</span></code></p></td>
+<td><p>none</p></td>
+</tr>
+<tr class="row-odd"><td><p>counters (<code class="docutils literal notranslate"><span class="pre">counter</span></code>, <code class="docutils literal notranslate"><span class="pre">readCounter</span></code>, <code class="docutils literal notranslate"><span class="pre">waitCounter</span></code>, <code class="docutils literal notranslate"><span class="pre">resetCounter</span></code>)</p></td>
+<td><p>none</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">flushAsync</span></code> / <code class="docutils literal notranslate"><span class="pre">wait</span></code></p></td>
+<td><p>none</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ccoGdaBarrier</span></code> / <code class="docutils literal notranslate"><span class="pre">ccoGdaBarrierSession</span></code></p></td>
+<td><p>none; build a barrier from signals</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">flush(peer,</span> <span class="pre">coop)</span></code> waits for that peer</p></td>
+<td><p>waits for every peer, as <code class="docutils literal notranslate"><span class="pre">flush(coop)</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">put</span></code> / <code class="docutils literal notranslate"><span class="pre">putValue</span></code> / <code class="docutils literal notranslate"><span class="pre">signal</span></code> default the Coop to <code class="docutils literal notranslate"><span class="pre">ccoCoopThread</span></code>, and <code class="docutils literal notranslate"><span class="pre">put</span></code> / <code class="docutils literal notranslate"><span class="pre">putValue</span></code> the action to <code class="docutils literal notranslate"><span class="pre">ccoGda_NoSignal</span></code></p></td>
+<td><p>no defaults: pass the action and the Coop</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">waitSignal(...,</span> <span class="pre">bits)</span></code></p></td>
+<td><p>no <code class="docutils literal notranslate"><span class="pre">bits</span></code> argument; ends with a system-scope acquire</p></td>
+</tr>
+<tr class="row-odd"><td><p>a signal to a slot id past <code class="docutils literal notranslate"><span class="pre">gdaSignalCount</span></code> is posted</p></td>
+<td><p>fails the DevComm with <code class="docutils literal notranslate"><span class="pre">BAD_REQUEST</span></code>, before anything is posted</p></td>
+</tr>
+<tr class="row-even"><td><p>no failure state</p></td>
+<td><p>the first proxy error fails the DevComm: <code class="docutils literal notranslate"><span class="pre">flush()</span></code> and <code class="docutils literal notranslate"><span class="pre">waitSignal()</span></code> trap, their timeout overloads return 2</p></td>
+</tr>
+<tr class="row-odd"><td><p>rejects <code class="docutils literal notranslate"><span class="pre">ccoGda_SignalSet</span></code> / <code class="docutils literal notranslate"><span class="pre">WindowSignalSet</span></code> and the lane-masked Coops</p></td>
+<td><p>takes them</p></td>
+</tr>
+</tbody>
+</table>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Call</p></th>
+<th class="head"><p>Does</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ccoProxy&lt;&gt;(dc,</span> <span class="pre">i)</span></code> / <code class="docutils literal notranslate"><span class="pre">ccoProxy&lt;ccoProxyMpsc&gt;(dc,</span> <span class="pre">i)</span></code></p></td>
+<td><p>SPSC queue <code class="docutils literal notranslate"><span class="pre">i</span></code> (out of range traps); MPSC queue <code class="docutils literal notranslate"><span class="pre">i</span></code> mod the pool size. An empty pool traps</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">put&lt;CCO_TEAM_GDA&gt;(peer,</span> <span class="pre">...)</span></code> etc.</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">peer</span></code> indexes the team of the proxy’s connection type (<code class="docutils literal notranslate"><span class="pre">dc.proxy.connType</span></code>), as <code class="docutils literal notranslate"><span class="pre">ccoGda</span></code> does for <code class="docutils literal notranslate"><span class="pre">gdaConnectionType</span></code>; the default <code class="docutils literal notranslate"><span class="pre">CCO_TEAM_WORLD</span></code> takes world ranks</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">put(peer,</span> <span class="pre">dstWin,</span> <span class="pre">dstOff,</span> <span class="pre">srcWin,</span> <span class="pre">srcOff,</span> <span class="pre">bytes,</span> <span class="pre">action,</span> <span class="pre">coop)</span></code></p></td>
+<td><p>RDMA write, optionally followed by a signal on the same QP. Larger transfers are split into pieces of at most <code class="docutils literal notranslate"><span class="pre">dc.proxy.maxPutBytes</span></code> (the smallest port <code class="docutils literal notranslate"><span class="pre">max_msg_sz</span></code> of any rank, capped at 1 GiB), with the signal on the last piece</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">putValue(peer,</span> <span class="pre">dstWin,</span> <span class="pre">dstOff,</span> <span class="pre">value,</span> <span class="pre">action,</span> <span class="pre">coop)</span></code></p></td>
+<td><p>inline write of a 1–8 byte value, optionally followed by a signal</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">signal(peer,</span> <span class="pre">action,</span> <span class="pre">coop)</span></code></p></td>
+<td><p>signal only</p></td>
+</tr>
+<tr class="row-odd"><td><p>action</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ccoGda_NoSignal</span></code>, <code class="docutils literal notranslate"><span class="pre">ccoGda_SignalInc</span></code> / <code class="docutils literal notranslate"><span class="pre">SignalAdd</span></code> / <code class="docutils literal notranslate"><span class="pre">WindowSignalAdd</span></code> (NIC atomics), <code class="docutils literal notranslate"><span class="pre">ccoGda_SignalSet</span></code> / <code class="docutils literal notranslate"><span class="pre">WindowSignalSet</span></code> (8-byte write, no atomic). Window offsets must be 8-byte aligned</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">flush(coop)</span></code></p></td>
+<td><p>waits until every op pushed to this queue before the flush has completed remotely; then the sources can be reused. It does not notify the peer: send a signal to publish the data</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">int</span> <span class="pre">flush(coop,</span> <span class="pre">timeoutCycles)</span></code></p></td>
+<td><p>0 done, 1 timed out (earlier ops may still be in flight; a later flush covers them), 2 DevComm failed. It does not trap on a timeout or a failed DevComm; usage errors still trap. <code class="docutils literal notranslate"><span class="pre">timeoutCycles</span></code> counts <code class="docutils literal notranslate"><span class="pre">clock64</span></code> cycles, whose rate follows the shader clock</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">int</span> <span class="pre">waitSignal(id,</span> <span class="pre">least,</span> <span class="pre">coop,</span> <span class="pre">timeoutCycles)</span></code></p></td>
+<td><p>0 consumed, 1 timed out, 2 DevComm failed; consumes only on 0. It does not trap on a timeout or a failed DevComm</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">readSignal</span></code> / <code class="docutils literal notranslate"><span class="pre">waitSignal</span></code> / <code class="docutils literal notranslate"><span class="pre">resetSignal</span></code></p></td>
+<td><p>local signal slots, shared with GDA (see <a class="reference internal" href="#signal-slots">Signal slots</a>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">failed()</span></code></p></td>
+<td><p>whether the DevComm has failed</p></td>
+</tr>
+</tbody>
+</table>
+<p><strong>Fences.</strong> Every put, putValue and signal does a system-scope release fence
+before it pushes, so stores made earlier are visible to the NIC. <code class="docutils literal notranslate"><span class="pre">waitSignal</span></code>
+and <code class="docutils literal notranslate"><span class="pre">flush</span></code> end with a system-scope acquire; after <code class="docutils literal notranslate"><span class="pre">readSignal</span></code>, or after
+polling a window yourself, issue one.</p>
+<p><strong>SPSC queues.</strong> Use an SPSC queue from one wavefront at a time. The handle
+saves its state in its destructor (or <code class="docutils literal notranslate"><span class="pre">release()</span></code>).</p>
+<ul class="simple">
+<li><p>To hand a queue to another wavefront in the same kernel, call <code class="docutils literal notranslate"><span class="pre">release()</span></code> (or
+let the handle go out of scope) in the old owner, then publish with an
+agent-scope release (e.g. a flag store); the new owner does an agent-scope
+acquire of it before constructing its handle. <code class="docutils literal notranslate"><span class="pre">__syncthreads()</span></code> does both
+within a block.</p></li>
+<li><p>Across launches on one stream, stream order is enough. Give kernels that may
+run concurrently (on other streams) different SPSC queues.</p></li>
+<li><p>If you only call <code class="docutils literal notranslate"><span class="pre">readSignal</span></code>, <code class="docutils literal notranslate"><span class="pre">waitSignal</span></code>, <code class="docutils literal notranslate"><span class="pre">resetSignal</span></code> or <code class="docutils literal notranslate"><span class="pre">failed</span></code> on a
+handle, you may construct it with any valid queue index (SPSC: below
+<code class="docutils literal notranslate"><span class="pre">proxySpscQueueCount</span></code>), even one another wavefront is pushing to.</p></li>
+</ul>
+</section>
+<section id="choosing-a-coop">
+<h3>Choosing a Coop<a class="headerlink" href="#choosing-a-coop" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">put</span></code>, <code class="docutils literal notranslate"><span class="pre">putValue</span></code> and <code class="docutils literal notranslate"><span class="pre">signal</span></code> take no default Coop, so pick one of these:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Coop</p></th>
+<th class="head"><p>Who calls</p></th>
+<th class="head"><p>Ops per call</p></th>
+<th class="head"><p>Queues</p></th>
+<th class="head"><p>Signals</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ccoCoopWarp</span></code></p></td>
+<td><p>all 64 lanes of the wavefront, converged, same arguments</p></td>
+<td><p>one</p></td>
+<td><p>SPSC, MPSC</p></td>
+<td><p>one</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ccoCoopBlock</span></code></p></td>
+<td><p>the whole block, converged, same arguments; wavefront 0 issues</p></td>
+<td><p>one</p></td>
+<td><p>SPSC, MPSC</p></td>
+<td><p>one</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ccoCoopLaneMasked{active}</span></code></p></td>
+<td><p>all 64 lanes, converged</p></td>
+<td><p>one per lane with <code class="docutils literal notranslate"><span class="pre">active</span></code>, in one push, in lane order</p></td>
+<td><p>SPSC, MPSC</p></td>
+<td><p>one per lane</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ccoCoopLaneMaskedGroup{active}</span></code></p></td>
+<td><p>all 64 lanes, converged</p></td>
+<td><p>as <code class="docutils literal notranslate"><span class="pre">ccoCoopLaneMasked</span></code></p></td>
+<td><p>SPSC, MPSC</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">put</span></code> / <code class="docutils literal notranslate"><span class="pre">putValue</span></code>: one per peer group; <code class="docutils literal notranslate"><span class="pre">signal</span></code>: one per lane</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ccoCoopThread</span></code></p></td>
+<td><p>any lanes: from divergent code, or a single lane</p></td>
+<td><p>one per calling lane</p></td>
+<td><p>MPSC only</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">put</span></code> / <code class="docutils literal notranslate"><span class="pre">putValue</span></code>: one per peer group; <code class="docutils literal notranslate"><span class="pre">signal</span></code>: one per lane</p></td>
+</tr>
+</tbody>
+</table>
+<ul class="simple">
+<li><p>Builds without <code class="docutils literal notranslate"><span class="pre">NDEBUG</span></code> check that the lanes of the issuing wavefront pass the
+same arguments with <code class="docutils literal notranslate"><span class="pre">ccoCoopWarp</span></code> / <code class="docutils literal notranslate"><span class="pre">ccoCoopBlock</span></code>. For <code class="docutils literal notranslate"><span class="pre">ccoCoopBlock</span></code> that
+is wavefront 0 (linear thread ids 0–63, also in 2-D and 3-D blocks); the
+other wavefronts’ arguments are not read. A partial wavefront traps with
+every Coop but <code class="docutils literal notranslate"><span class="pre">ccoCoopThread</span></code>.</p></li>
+<li><p>The calling lanes of one <code class="docutils literal notranslate"><span class="pre">ccoCoopThread</span></code> call enter the queue together, in
+lane order, as in <code class="docutils literal notranslate"><span class="pre">ccoGda</span></code>. A peer group is the lanes of one call with the
+same peer: its signal comes after the group’s data and carries the group’s
+highest lane’s arguments, so count expected signals per group.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ccoGdaThreadAggregate</span></code> (<code class="docutils literal notranslate"><span class="pre">put&lt;CCO_TEAM_WORLD,</span> <span class="pre">ccoGdaThreadAggregate&gt;(...)</span></code>)
+needs <code class="docutils literal notranslate"><span class="pre">ccoCoopThread</span></code> or <code class="docutils literal notranslate"><span class="pre">ccoCoopLaneMaskedGroup</span></code> and only changes a <code class="docutils literal notranslate"><span class="pre">put</span></code> /
+<code class="docutils literal notranslate"><span class="pre">putValue</span></code> carrying a signal: it promises that all calling lanes target one
+peer, so they send one signal, from the highest lane. Builds without
+<code class="docutils literal notranslate"><span class="pre">NDEBUG</span></code> check the single peer.</p></li>
+<li><p>SPSC queues reject <code class="docutils literal notranslate"><span class="pre">ccoCoopThread</span></code>, and <code class="docutils literal notranslate"><span class="pre">ccoGda</span></code> rejects the lane-masked Coops,
+at compile time.</p></li>
+<li><p>Call <code class="docutils literal notranslate"><span class="pre">flush()</span></code> with <code class="docutils literal notranslate"><span class="pre">ccoCoopWarp</span></code> or <code class="docutils literal notranslate"><span class="pre">ccoCoopBlock</span></code>, as in <code class="docutils literal notranslate"><span class="pre">ccoGda</span></code>: after
+lane-masked or thread ops, flush from the converged wavefront.
+<code class="docutils literal notranslate"><span class="pre">flush(ccoCoopBlock)</span></code> flushes each wavefront of the block that pushed through
+its own handle since its last completed flush; on an MPSC queue, also
+wavefront 0.</p></li>
+</ul>
+<p>How to choose:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>You want</p></th>
+<th class="head"><p>Use</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>the lowest cost per op, with a queue per wavefront or block</p></td>
+<td><p>SPSC with <code class="docutils literal notranslate"><span class="pre">ccoCoopWarp</span></code> / <code class="docutils literal notranslate"><span class="pre">ccoCoopBlock</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p>many wavefronts sharing a few queues</p></td>
+<td><p>MPSC</p></td>
+</tr>
+<tr class="row-even"><td><p>a different peer, offset or size per thread, from a full wavefront</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ccoCoopLaneMasked</span></code>, or <code class="docutils literal notranslate"><span class="pre">ccoCoopLaneMaskedGroup</span></code> for one signal per peer group</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ccoGda</span></code> thread code as is (divergent calls, single lanes)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ccoCoopThread</span></code> on MPSC</p></td>
+</tr>
+<tr class="row-even"><td><p>one signal for calling lanes that all go to one peer</p></td>
+<td><p>add <code class="docutils literal notranslate"><span class="pre">ccoGdaThreadAggregate</span></code></p></td>
+</tr>
+</tbody>
+</table>
+<p>Prefer SPSC queues and one push per wavefront: an SPSC push needs no atomic,
+while each MPSC push claims its lines with a device-memory atomic, and each
+<code class="docutils literal notranslate"><span class="pre">ccoCoopThread</span></code> call pushes on its own, so calls on both sides of a branch
+claim twice. Compute the per-lane arguments and call once from converged code,
+e.g. <code class="docutils literal notranslate"><span class="pre">put(c</span> <span class="pre">?</span> <span class="pre">p1</span> <span class="pre">:</span> <span class="pre">p2,</span> <span class="pre">...)</span></code> or a lane-masked Coop.</p>
+</section>
+<section id="signal-slots">
+<h3>Signal slots<a class="headerlink" href="#signal-slots" title="Link to this heading"></a></h3>
+<p>A slot is a 64-bit word that remote signals add to (<code class="docutils literal notranslate"><span class="pre">SignalInc</span></code> /
+<code class="docutils literal notranslate"><span class="pre">SignalAdd</span></code>) or overwrite (<code class="docutils literal notranslate"><span class="pre">SignalSet</span></code>), plus a count of what local waits have
+consumed. The semantics are the same as <code class="docutils literal notranslate"><span class="pre">ccoGda</span></code>’s:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">readSignal(id)</span></code> returns the unconsumed amount: the slot’s value minus what
+was consumed.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">waitSignal(id,</span> <span class="pre">least,</span> <span class="pre">coop)</span></code> waits until at least <code class="docutils literal notranslate"><span class="pre">least</span></code> is unconsumed,
+then consumes <code class="docutils literal notranslate"><span class="pre">least</span></code>. It is not an absolute target: a second
+<code class="docutils literal notranslate"><span class="pre">waitSignal(id,</span> <span class="pre">n)</span></code> waits for <code class="docutils literal notranslate"><span class="pre">n</span></code> more. (<code class="docutils literal notranslate"><span class="pre">ccoSdma::waitSignal</span></code> does take an
+absolute value.)</p></li>
+<li><p>Have one waiter per slot at a time: two concurrent waiters on one slot can
+both take the same arrival. <code class="docutils literal notranslate"><span class="pre">waitSignal</span></code> does not take the lane-masked Coops.</p></li>
+<li><p>Call <code class="docutils literal notranslate"><span class="pre">resetSignal(id)</span></code> only when no signal to the slot is in flight. It zeroes
+the slot and its consumed count.</p></li>
+<li><p>Use slot ids from 0 to <code class="docutils literal notranslate"><span class="pre">gdaSignalCount</span> <span class="pre">-</span> <span class="pre">1</span></code>, and 8-byte aligned offsets for
+<code class="docutils literal notranslate"><span class="pre">WindowSignalAdd</span></code> / <code class="docutils literal notranslate"><span class="pre">WindowSignalSet</span></code>. <code class="docutils literal notranslate"><span class="pre">ccoProxy</span></code> rejects a signal to a
+larger id or an unaligned offset: the DevComm fails with <code class="docutils literal notranslate"><span class="pre">BAD_REQUEST</span></code>
+before anything is posted. The local <code class="docutils literal notranslate"><span class="pre">readSignal</span></code> / <code class="docutils literal notranslate"><span class="pre">waitSignal</span></code> /
+<code class="docutils literal notranslate"><span class="pre">resetSignal</span></code> do not check the id, in either transport.</p></li>
+</ul>
+<p>With <code class="docutils literal notranslate"><span class="pre">SignalSet</span></code>, the sender sets 1, 2, 3, … (one per round) and the receiver
+calls <code class="docutils literal notranslate"><span class="pre">waitSignal(slot,</span> <span class="pre">1)</span></code> once per round.</p>
+</section>
+<section id="ordering-and-failure">
+<h3>Ordering and failure<a class="headerlink" href="#ordering-and-failure" title="Link to this heading"></a></h3>
+<ul class="simple">
+<li><p>Ops one wavefront pushes to one queue reach each peer in program order on one
+QP, so a put followed by a signal (or a put carrying a signal) to the same
+peer is delivered data first. Different queues are unordered, as different
+GDA contexts are, and so are <code class="docutils literal notranslate"><span class="pre">ccoGda</span></code> and <code class="docutils literal notranslate"><span class="pre">ccoProxy</span></code> ops, even to the same
+peer. On an MPSC queue, the ops of different wavefronts interleave.</p></li>
+<li><p>For <code class="docutils literal notranslate"><span class="pre">SignalSet</span></code> / <code class="docutils literal notranslate"><span class="pre">WindowSignalSet</span></code>, send every set of a slot through one
+queue (sets through two queues can land out of order and move the slot back),
+use increasing values, and don’t also use <code class="docutils literal notranslate"><span class="pre">SignalInc</span></code> / <code class="docutils literal notranslate"><span class="pre">SignalAdd</span></code> on that
+slot. A set is a plain RDMA write (as is a <code class="docutils literal notranslate"><span class="pre">putValue</span></code> used as a flag), so
+the data before it is visible first only if writes reach GPU memory in the
+order the NIC issued them:</p>
+<ul>
+<li><p>don’t use relaxed ordering on the window MRs (<code class="docutils literal notranslate"><span class="pre">ccoDevCommCreate</span></code> warns when
+<code class="docutils literal notranslate"><span class="pre">MORI_IB_ENABLE_RELAXED_ORDERING=1</span></code> applies it);</p></li>
+<li><p>run on a NIC-to-GPU path that keeps PCIe write order, including under
+SR-IOV VFs and device passthrough.</p></li>
+</ul>
+</li>
+<li><p>The first proxy error fails the DevComm for good: later ops are dropped,
+<code class="docutils literal notranslate"><span class="pre">failed()</span></code> returns true, and <code class="docutils literal notranslate"><span class="pre">flush(coop,</span> <span class="pre">timeoutCycles)</span></code> and
+<code class="docutils literal notranslate"><span class="pre">waitSignal(id,</span> <span class="pre">least,</span> <span class="pre">coop,</span> <span class="pre">timeoutCycles)</span></code> return 2. The proxy keeps
+draining the queues, so pushes still return, except on a queue it found
+corrupted (an <code class="docutils literal notranslate"><span class="pre">INTERNAL</span></code> error): it stops reading that one, and an MPSC push
+to it blocks once the ring is full.</p></li>
+<li><p>On the host, <code class="docutils literal notranslate"><span class="pre">ccoDevCommGetError(comm,</span> <span class="pre">&amp;dc,</span> <span class="pre">&amp;err)</span></code> returns 1 and the first
+error (code, peer, queue, op, completion status, message). You can call it
+while kernels run. It reports ccoProxy errors only; GDA errors on the same
+DevComm do not show up there.</p></li>
+<li><p>A trap ends the process: <code class="docutils literal notranslate"><span class="pre">flush()</span></code> and <code class="docutils literal notranslate"><span class="pre">waitSignal()</span></code> without a timeout trap
+on a failed DevComm, every call traps on a usage error, and HIP then reports
+the queue error and aborts. Builds without <code class="docutils literal notranslate"><span class="pre">NDEBUG</span></code> print the reason first.
+To keep the process on a failure, use the timeout overloads or <code class="docutils literal notranslate"><span class="pre">failed()</span></code>.</p></li>
+<li><p>Only the rank that hit the error sees it; peers are not notified. A rank that
+only receives keeps waiting for data that will not come, so give receivers
+their own timeout (<code class="docutils literal notranslate"><span class="pre">waitSignal(...,</span> <span class="pre">timeoutCycles)</span></code>).</p></li>
+<li><p>To recover, detect the failure (a 2, <code class="docutils literal notranslate"><span class="pre">failed()</span></code>, or <code class="docutils literal notranslate"><span class="pre">ccoDevCommGetError</span></code>),
+agree on it across ranks out of band, then have every rank call
+<code class="docutils literal notranslate"><span class="pre">ccoDevCommDestroy</span></code> and create a new DevComm. Other DevComms are unaffected.</p></li>
+<li><p>Teardown is local, as for GDA: <code class="docutils literal notranslate"><span class="pre">ccoDevCommDestroy</span></code> and <code class="docutils literal notranslate"><span class="pre">ccoCommDestroy</span></code> never
+wait for other ranks. Before destroying, make sure no peer still pushes to
+this rank: end the last kernels with <code class="docutils literal notranslate"><span class="pre">flush()</span></code>, synchronize, then call
+<code class="docutils literal notranslate"><span class="pre">ccoBarrierAll</span></code>. An op still in flight to a rank that has destroyed fails on
+the sender once the QP’s retries run out (by default 8 tries with a 67 ms ACK
+timeout each, about 0.5 s; <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_TIMEOUT</span></code> and <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_RETRY_CNT</span></code>
+change them) and is reported as a teardown error.</p></li>
+<li><p>Destroy each DevComm once, on the struct <code class="docutils literal notranslate"><span class="pre">ccoDevCommCreate</span></code> filled. After
+<code class="docutils literal notranslate"><span class="pre">ccoCommDestroy</span></code>, the only valid call on it is <code class="docutils literal notranslate"><span class="pre">ccoDevCommDestroy(nullptr,</span> <span class="pre">&amp;dc)</span></code>.</p></li>
+</ul>
+</section>
+<section id="example">
+<h3>Example<a class="headerlink" href="#example" title="Link to this heading"></a></h3>
+<div class="highlight-cpp notranslate"><div class="highlight"><pre><span></span><span class="cp">#include</span><span class="w"> </span><span class="cpf">"mori/cco/cco_scale_out.hpp"</span>
+
+<span class="k">using</span><span class="w"> </span><span class="k">namespace</span><span class="w"> </span><span class="nn">mori</span><span class="o">::</span><span class="nn">cco</span><span class="p">;</span>
+
+<span class="c1">// Host: reqs.gdaConnectionType = CCO_GDA_CONNECTION_NONE;  // no GDA QPs</span>
+<span class="c1">//       reqs.proxyConnectionType = CCO_GDA_CONNECTION_FULL;</span>
+<span class="c1">//       reqs.proxySpscQueueCount = nBlocks; reqs.gdaSignalCount &gt;= nBlocks.</span>
+<span class="c1">// Round r = 1, 2, ...: block b sends chunk b and sets slot b to r (no NIC atomics).</span>
+<span class="n">__global__</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="n">send</span><span class="p">(</span><span class="n">ccoDevComm</span><span class="w"> </span><span class="n">dc</span><span class="p">,</span><span class="w"> </span><span class="n">ccoWindow_t</span><span class="w"> </span><span class="n">dst</span><span class="p">,</span><span class="w"> </span><span class="n">ccoWindow_t</span><span class="w"> </span><span class="n">src</span><span class="p">,</span><span class="w"> </span><span class="kt">size_t</span><span class="w"> </span><span class="n">chunk</span><span class="p">,</span><span class="w"> </span><span class="kt">int</span><span class="w"> </span><span class="n">peer</span><span class="p">,</span>
+<span class="w">                     </span><span class="kt">uint64_t</span><span class="w"> </span><span class="n">round</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">ccoProxy</span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">proxy</span><span class="p">{</span><span class="n">dc</span><span class="p">,</span><span class="w"> </span><span class="k">static_cast</span><span class="o">&lt;</span><span class="kt">int</span><span class="o">&gt;</span><span class="p">(</span><span class="n">blockIdx</span><span class="p">.</span><span class="n">x</span><span class="p">)};</span>
+<span class="w">  </span><span class="k">const</span><span class="w"> </span><span class="kt">size_t</span><span class="w"> </span><span class="n">off</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">blockIdx</span><span class="p">.</span><span class="n">x</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="n">chunk</span><span class="p">;</span>
+<span class="w">  </span><span class="n">proxy</span><span class="p">.</span><span class="n">put</span><span class="p">(</span><span class="n">peer</span><span class="p">,</span><span class="w"> </span><span class="n">dst</span><span class="p">,</span><span class="w"> </span><span class="n">off</span><span class="p">,</span><span class="w"> </span><span class="n">src</span><span class="p">,</span><span class="w"> </span><span class="n">off</span><span class="p">,</span><span class="w"> </span><span class="n">chunk</span><span class="p">,</span><span class="w"> </span><span class="n">ccoGda_SignalSet</span><span class="p">{</span><span class="n">blockIdx</span><span class="p">.</span><span class="n">x</span><span class="p">,</span><span class="w"> </span><span class="n">round</span><span class="p">},</span>
+<span class="w">            </span><span class="n">ccoCoopBlock</span><span class="p">{});</span>
+<span class="w">  </span><span class="n">proxy</span><span class="p">.</span><span class="n">flush</span><span class="p">(</span><span class="n">ccoCoopBlock</span><span class="p">{});</span><span class="w">  </span><span class="c1">// src may be overwritten now</span>
+<span class="p">}</span>
+
+<span class="c1">// Once per round: consumes one, so chunk blockIdx.x of this round has landed.</span>
+<span class="n">__global__</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="n">recv</span><span class="p">(</span><span class="n">ccoDevComm</span><span class="w"> </span><span class="n">dc</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">ccoProxy</span><span class="o">&lt;&gt;</span><span class="w"> </span><span class="n">proxy</span><span class="p">{</span><span class="n">dc</span><span class="p">,</span><span class="w"> </span><span class="k">static_cast</span><span class="o">&lt;</span><span class="kt">int</span><span class="o">&gt;</span><span class="p">(</span><span class="n">blockIdx</span><span class="p">.</span><span class="n">x</span><span class="p">)};</span>
+<span class="w">  </span><span class="n">proxy</span><span class="p">.</span><span class="n">waitSignal</span><span class="p">(</span><span class="n">blockIdx</span><span class="p">.</span><span class="n">x</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="n">ccoCoopBlock</span><span class="p">{});</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<p>A complete program (host setup, data check, timeouts, <code class="docutils literal notranslate"><span class="pre">ccoDevCommGetError</span></code>) is
+<a class="reference external" href="https://github.com/ROCm/mori/blob/main/examples/cco/cpp/03_proxy_put.cpp"><code class="docutils literal notranslate"><span class="pre">examples/cco/cpp/03_proxy_put.cpp</span></code></a>.</p>
+</section>
+<section id="checking-it-on-your-platform">
+<h3>Checking it on your platform<a class="headerlink" href="#checking-it-on-your-platform" title="Link to this heading"></a></h3>
+<p>Run <code class="docutils literal notranslate"><span class="pre">tests/cpp/cco/test_proxy_put</span></code> (built with <code class="docutils literal notranslate"><span class="pre">BUILD_TESTS=ON</span></code>) before relying
+on ccoProxy on a new platform, with one rank on each of two nodes. Both ranks
+must use GPUs whose NICs are on the same rail (here GPU 0 on both nodes):</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># both nodes</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">MORI_SOCKET_IFNAME</span><span class="o">=</span>&lt;iface&gt;<span class="w"> </span><span class="nv">HIP_VISIBLE_DEVICES</span><span class="o">=</span><span class="m">0</span>
+<span class="c1"># node A: write the bootstrap id, copy it to node B, then start rank 0</span>
+./test_proxy_put<span class="w"> </span>--gen-uid<span class="w"> </span>&lt;iface&gt;<span class="w"> </span><span class="m">0</span><span class="w"> </span>uid.bin
+<span class="nv">MORI_CCO_PROXY_TEST_CASES</span><span class="o">=</span>atomic_free<span class="w"> </span>./test_proxy_put<span class="w"> </span>--rank<span class="w"> </span><span class="m">0</span><span class="w"> </span>--world<span class="w"> </span><span class="m">2</span><span class="w"> </span>--uid-file<span class="w"> </span>uid.bin
+<span class="c1"># node B</span>
+<span class="nv">MORI_CCO_PROXY_TEST_CASES</span><span class="o">=</span>atomic_free<span class="w"> </span>./test_proxy_put<span class="w"> </span>--rank<span class="w"> </span><span class="m">1</span><span class="w"> </span>--world<span class="w"> </span><span class="m">2</span><span class="w"> </span>--uid-file<span class="w"> </span>uid.bin
+</pre></div>
+</div>
+<ol class="arabic simple">
+<li><p>Run the atomic-free cases first (as above), then the full suite (without
+<code class="docutils literal notranslate"><span class="pre">MORI_CCO_PROXY_TEST_CASES</span></code>). <code class="docutils literal notranslate"><span class="pre">MORI_CCO_PROXY_TEST_NEGATIVE=all</span></code> adds the
+failure-path cases. Each rank prints <code class="docutils literal notranslate"><span class="pre">PASSED</span></code> at the end; a case name in
+either variable that matches no case fails the run. A build with MPI also
+runs under <code class="docutils literal notranslate"><span class="pre">mpirun</span> <span class="pre">-np</span> <span class="pre">2</span></code>.</p></li>
+<li><p>If the atomic-free cases pass but the full suite aborts at the first case
+that uses <code class="docutils literal notranslate"><span class="pre">SignalInc</span></code> / <code class="docutils literal notranslate"><span class="pre">SignalAdd</span></code>, after the proxy prints a <code class="docutils literal notranslate"><span class="pre">COMPLETION</span></code>
+error on stderr, NIC atomics into GPU memory do not work on this platform:
+use <code class="docutils literal notranslate"><span class="pre">SignalSet</span></code> / <code class="docutils literal notranslate"><span class="pre">WindowSignalSet</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">MORI_SHMEM_LOG_LEVEL=info</span></code> prints the engine’s setup at <code class="docutils literal notranslate"><span class="pre">ccoDevCommCreate</span></code>:
+queues, threads, QPs per peer (summed over the threads) and the CPUs the proxy
+threads run on.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">cco_p2p_put_bw</span> <span class="pre">-t</span> <span class="pre">proxy</span></code> and <code class="docutils literal notranslate"><span class="pre">cco_p2p_put_latency</span> <span class="pre">-t</span> <span class="pre">proxy</span></code>
+(<a class="reference external" href="https://github.com/ROCm/mori/blob/main/benchmark/cco/README.md">benchmark/cco</a>)
+measure bandwidth and latency but do not check the data; they are no
+substitute for the test.</p></li>
+</ol>
+</section>
 </section>
 </section>
 

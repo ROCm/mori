@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CCO point-to-point benchmarks &mdash; MORI development (cbf64eef) documentation</title>
+  <title>CCO point-to-point benchmarks &mdash; MORI development (f29ea085) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=0a01d090"></script>
+      <script src="_static/documentation_options.js?v=6dca47e4"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -78,6 +78,7 @@
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Benchmarks</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="#build">Build</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#run">Run</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#ccoproxy-vs-ccogda">ccoProxy vs ccoGda</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#triton-benchmark">Triton benchmark</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#automated-triton-vs-c-comparison">Automated Triton vs C++ comparison</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#sdma-specifics">SDMA specifics</a></li>
@@ -176,6 +177,10 @@ CCO transports:</p>
 <li><p><code class="docutils literal notranslate"><span class="pre">lsa</span></code> — intra-node flat-VA loads/stores from the kernel. No copy engine.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">sdma</span></code> — intra-node copy engine, driven from the kernel (<code class="docutils literal notranslate"><span class="pre">ccoSdma</span></code>).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">ibgda</span></code> — cross-node one-sided RDMA.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">proxy</span></code> — the same one-sided RDMA through <code class="docutils literal notranslate"><span class="pre">ccoProxy</span></code>: kernels push descriptors
+into a KIWI queue and host proxy threads post the ibverbs work requests. This
+needs a <code class="docutils literal notranslate"><span class="pre">BUILD_CCO_PROXY=ON</span></code> build and supports <code class="docutils literal notranslate"><span class="pre">put_bw</span></code> and <code class="docutils literal notranslate"><span class="pre">put_latency</span></code>
+only (see below).</p></li>
 </ul>
 <p>Run <code class="docutils literal notranslate"><span class="pre">&lt;binary&gt;</span> <span class="pre">-h</span></code> for the full option list.</p>
 <section id="build">
@@ -199,6 +204,55 @@ mpirun<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span
 
 <span class="c1"># Same link with the kernel doing the copy instead, for comparison</span>
 mpirun<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/benchmark/cco_p2p_put_bw<span class="w"> </span>-t<span class="w"> </span>lsa<span class="w"> </span>-b<span class="w"> </span>1M<span class="w"> </span>-e<span class="w"> </span>1G<span class="w"> </span>-f<span class="w"> </span><span class="m">4</span><span class="w"> </span>-n<span class="w"> </span><span class="m">20</span><span class="w"> </span>-w<span class="w"> </span><span class="m">5</span>
+</pre></div>
+</div>
+</section>
+<section id="ccoproxy-vs-ccogda">
+<h2>ccoProxy vs ccoGda<a class="headerlink" href="#ccoproxy-vs-ccogda" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">-t</span> <span class="pre">proxy</span></code> runs ccoProxy kernels with the ibgda kernels’ split, on a proxy-only
+DevComm (proxy QPs to ibgda’s peers, no GDA QPs). Options that a binary does
+not take are rejected rather than ignored.</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">cco_p2p_put_latency</span> <span class="pre">-t</span> <span class="pre">proxy</span></code> (<code class="docutils literal notranslate"><span class="pre">-s</span> <span class="pre">warp</span></code> or <code class="docutils literal notranslate"><span class="pre">-s</span> <span class="pre">block</span></code>): one put + flush per
+iteration.</p>
+<ul>
+<li><p><code class="docutils literal notranslate"><span class="pre">-P</span></code> switches ibgda or proxy to a ping-pong: put + SignalInc, PE 1 echoes,
+and the reported value is round trip / 2.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">-S</span></code> is the same ping-pong with bare signals.</p></li>
+</ul>
+</li>
+<li><p><code class="docutils literal notranslate"><span class="pre">cco_p2p_put_bw</span> <span class="pre">-t</span> <span class="pre">proxy</span></code>: ibgda’s split. Each unit (block, wavefront with
+<code class="docutils literal notranslate"><span class="pre">-s</span> <span class="pre">warp</span></code>, or thread with <code class="docutils literal notranslate"><span class="pre">-s</span> <span class="pre">thread</span></code> or <code class="docutils literal notranslate"><span class="pre">-s</span> <span class="pre">lane</span></code>) puts its slice every
+iteration, then one flush per launch.</p>
+<ul>
+<li><p><code class="docutils literal notranslate"><span class="pre">-s</span> <span class="pre">thread</span></code> needs <code class="docutils literal notranslate"><span class="pre">-q</span> <span class="pre">mpsc</span></code>; <code class="docutils literal notranslate"><span class="pre">-s</span> <span class="pre">lane</span></code> (<code class="docutils literal notranslate"><span class="pre">ccoCoopLaneMasked</span></code>) needs <code class="docutils literal notranslate"><span class="pre">-T</span></code> in
+whole wavefronts. <code class="docutils literal notranslate"><span class="pre">-s</span> <span class="pre">thread_agg</span></code> is rejected: <code class="docutils literal notranslate"><span class="pre">ccoGdaThreadAggregate</span></code> only
+changes a put carrying a signal.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">-Q</span></code> and <code class="docutils literal notranslate"><span class="pre">-K</span></code> set the proxy threads and the QPs per (thread, peer); 0, the
+default, takes the engine’s. The banner prints the requested values; the
+engine caps them by the queue count.</p></li>
+</ul>
+</li>
+<li><p>Message rate: run small sizes with <code class="docutils literal notranslate"><span class="pre">-s</span> <span class="pre">warp</span></code>, <code class="docutils literal notranslate"><span class="pre">-s</span> <span class="pre">lane</span></code> or <code class="docutils literal notranslate"><span class="pre">-s</span> <span class="pre">thread</span></code> and
+many wavefronts. The <code class="docutils literal notranslate"><span class="pre">Mpps</span></code> column gives the per-message issue rate.</p></li>
+</ul>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cmake<span class="w"> </span>-S<span class="w"> </span>.<span class="w"> </span>-B<span class="w"> </span>build<span class="w"> </span>-GNinja<span class="w"> </span>-DCMAKE_BUILD_TYPE<span class="o">=</span>Release<span class="w"> </span>-DBUILD_BENCHMARK<span class="o">=</span>ON
+ninja<span class="w"> </span>-C<span class="w"> </span>build<span class="w"> </span>cco_p2p_put_bw<span class="w"> </span>cco_p2p_put_latency<span class="w"> </span>test_proxy_put
+
+<span class="c1"># put + flush latency (proxy vs ibgda)</span>
+mpirun<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/benchmark/cco_p2p_put_latency<span class="w"> </span>-t<span class="w"> </span>proxy<span class="w"> </span>-s<span class="w"> </span>block<span class="w"> </span>-b<span class="w"> </span><span class="m">8</span><span class="w"> </span>-e<span class="w"> </span>1M<span class="w"> </span>-n<span class="w"> </span><span class="m">1000</span><span class="w"> </span>-w<span class="w"> </span><span class="m">50</span>
+mpirun<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/benchmark/cco_p2p_put_latency<span class="w"> </span>-t<span class="w"> </span>ibgda<span class="w"> </span>-s<span class="w"> </span>block<span class="w"> </span>-b<span class="w"> </span><span class="m">8</span><span class="w"> </span>-e<span class="w"> </span>1M<span class="w"> </span>-n<span class="w"> </span><span class="m">1000</span><span class="w"> </span>-w<span class="w"> </span><span class="m">50</span>
+<span class="c1"># put + signal ping-pong, and signal-only ping-pong</span>
+mpirun<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/benchmark/cco_p2p_put_latency<span class="w"> </span>-t<span class="w"> </span>proxy<span class="w"> </span>-P<span class="w"> </span>-s<span class="w"> </span>warp<span class="w"> </span>-b<span class="w"> </span><span class="m">8</span><span class="w"> </span>-e<span class="w"> </span>1M<span class="w"> </span>-n<span class="w"> </span><span class="m">1000</span><span class="w"> </span>-w<span class="w"> </span><span class="m">50</span>
+mpirun<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/benchmark/cco_p2p_put_latency<span class="w"> </span>-t<span class="w"> </span>proxy<span class="w"> </span>-S<span class="w"> </span>-s<span class="w"> </span>warp<span class="w"> </span>-n<span class="w"> </span><span class="m">1000</span><span class="w"> </span>-w<span class="w"> </span><span class="m">50</span>
+<span class="c1"># bandwidth: 32 blocks, 4 proxy threads</span>
+mpirun<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/benchmark/cco_p2p_put_bw<span class="w"> </span>-t<span class="w"> </span>proxy<span class="w"> </span>-Q<span class="w"> </span><span class="m">4</span><span class="w"> </span>-c<span class="w"> </span><span class="m">32</span><span class="w"> </span>-T<span class="w"> </span><span class="m">256</span><span class="w"> </span>-s<span class="w"> </span>block<span class="w"> </span>-b<span class="w"> </span>64K<span class="w"> </span>-e<span class="w"> </span>256M<span class="w"> </span>-n<span class="w"> </span><span class="m">200</span>
+<span class="c1"># message rate: 32 blocks x 4 wavefronts = 128 SPSC queues, 8 B..4 KiB per message</span>
+mpirun<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/benchmark/cco_p2p_put_bw<span class="w"> </span>-t<span class="w"> </span>proxy<span class="w"> </span>-Q<span class="w"> </span><span class="m">4</span><span class="w"> </span>-c<span class="w"> </span><span class="m">32</span><span class="w"> </span>-T<span class="w"> </span><span class="m">256</span><span class="w"> </span>-s<span class="w"> </span>warp<span class="w"> </span>-b<span class="w"> </span>1K<span class="w"> </span>-e<span class="w"> </span>512K<span class="w"> </span>-n<span class="w"> </span><span class="m">2000</span>
+mpirun<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/benchmark/cco_p2p_put_bw<span class="w"> </span>-t<span class="w"> </span>proxy<span class="w"> </span>-q<span class="w"> </span>mpsc<span class="w"> </span>-Q<span class="w"> </span><span class="m">4</span><span class="w"> </span>-c<span class="w"> </span><span class="m">32</span><span class="w"> </span>-T<span class="w"> </span><span class="m">256</span><span class="w"> </span>-s<span class="w"> </span>warp<span class="w"> </span>-b<span class="w"> </span>1K<span class="w"> </span>-e<span class="w"> </span>512K<span class="w"> </span>-n<span class="w"> </span><span class="m">2000</span>
+<span class="c1"># per-thread puts, 8 B..1 KiB per message: lane-masked (64 per wavefront push), then ccoCoopThread</span>
+mpirun<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/benchmark/cco_p2p_put_bw<span class="w"> </span>-t<span class="w"> </span>proxy<span class="w"> </span>-Q<span class="w"> </span><span class="m">4</span><span class="w"> </span>-c<span class="w"> </span><span class="m">32</span><span class="w"> </span>-T<span class="w"> </span><span class="m">256</span><span class="w"> </span>-s<span class="w"> </span>lane<span class="w"> </span>-b<span class="w"> </span>64K<span class="w"> </span>-e<span class="w"> </span>8M<span class="w"> </span>-n<span class="w"> </span><span class="m">200</span>
+mpirun<span class="w"> </span>-np<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/benchmark/cco_p2p_put_bw<span class="w"> </span>-t<span class="w"> </span>proxy<span class="w"> </span>-q<span class="w"> </span>mpsc<span class="w"> </span>-Q<span class="w"> </span><span class="m">4</span><span class="w"> </span>-c<span class="w"> </span><span class="m">32</span><span class="w"> </span>-T<span class="w"> </span><span class="m">256</span><span class="w"> </span>-s<span class="w"> </span>thread<span class="w"> </span>-b<span class="w"> </span>64K<span class="w"> </span>-e<span class="w"> </span>8M<span class="w"> </span>-n<span class="w"> </span><span class="m">200</span>
 </pre></div>
 </div>
 </section>

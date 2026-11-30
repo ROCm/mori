@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CCO examples &mdash; MORI development (cbf64eef) documentation</title>
+  <title>CCO examples &mdash; MORI development (f29ea085) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=0a01d090"></script>
+      <script src="_static/documentation_options.js?v=6dca47e4"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -225,6 +225,10 @@ the cco host runtime) and C++.</p>
 <td><p>c++</p></td>
 <td><p>GPU-initiated RDMA put + signal/wait (includes only <code class="docutils literal notranslate"><span class="pre">cco_scale_out.hpp</span></code>)</p></td>
 </tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">cpp/03_proxy_put.cpp</span></code></p></td>
+<td><p>c++</p></td>
+<td><p>ccoProxy (host-proxy RDMA) put + SignalSet/wait on a proxy-only DevComm, timeouts and <code class="docutils literal notranslate"><span class="pre">ccoDevCommGetError</span></code></p></td>
+</tr>
 </tbody>
 </table>
 <p>GDA examples move data over RDMA (cross-node capable). LSA examples are
@@ -425,16 +429,18 @@ into <code class="docutils literal notranslate"><span class="pre">site-packages/
 <span class="nb">export</span><span class="w"> </span><span class="nv">MORI_SOCKET_IFNAME</span><span class="o">=</span>&lt;iface&gt;
 mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>-n<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="nv">$SP</span>/examples/cco/cco_lsa_put
 mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>-n<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="nv">$SP</span>/examples/cco/cco_gda_put
+mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>-n<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="nv">$SP</span>/examples/cco/cco_proxy_put
 </pre></div>
 </div>
 <p><strong>(b) Build in a local <code class="docutils literal notranslate"><span class="pre">build/</span></code> and run in place</strong> (dev loop):</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">cd</span><span class="w"> </span>&lt;repo&gt;
 pip<span class="w"> </span>install<span class="w"> </span>pybind11<span class="w"> </span>-q
 cmake<span class="w"> </span>-S<span class="w"> </span>.<span class="w"> </span>-B<span class="w"> </span>build<span class="w"> </span>-GNinja<span class="w"> </span>-DBUILD_EXAMPLES<span class="o">=</span>ON<span class="w"> </span>-DGPU_TARGETS<span class="o">=</span>gfx942
-ninja<span class="w"> </span>-C<span class="w"> </span>build<span class="w"> </span>cco_lsa_put<span class="w"> </span>cco_gda_put
+ninja<span class="w"> </span>-C<span class="w"> </span>build<span class="w"> </span>cco_lsa_put<span class="w"> </span>cco_gda_put<span class="w"> </span>cco_proxy_put
 <span class="nb">export</span><span class="w"> </span><span class="nv">MORI_SOCKET_IFNAME</span><span class="o">=</span>&lt;iface&gt;
 mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>-n<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/examples/cco_lsa_put<span class="w">     </span><span class="c1"># no LD_LIBRARY_PATH needed</span>
 mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>-n<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/examples/cco_gda_put
+mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>-n<span class="w"> </span><span class="m">2</span><span class="w"> </span>./build/examples/cco_proxy_put<span class="w">  </span><span class="c1"># gfx942 / gfx950 only</span>
 </pre></div>
 </div>
 <p>The example binaries carry an <code class="docutils literal notranslate"><span class="pre">$ORIGIN/../..</span></code> rpath (for the installed location)
