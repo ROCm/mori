@@ -54,6 +54,7 @@ endif()
 # test_ras_protocol replays its seed corpus with fixed mutations in every build.
 option(MORI_RAS_FUZZ "Build fuzz_ras_protocol, a libFuzzer target for the RAS decoder" OFF)
 if(MORI_RAS_FUZZ)
+  add_executable(write_ras_fuzz_corpus write_fuzz_corpus.cpp)
   add_executable(fuzz_ras_protocol fuzz_protocol.cpp ${CMAKE_SOURCE_DIR}/src/ras/protocol.cpp)
   target_include_directories(
     fuzz_ras_protocol PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
