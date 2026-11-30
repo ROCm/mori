@@ -151,11 +151,14 @@ class IUMBPClient {
 
   /// Drop objects the caller knows it will never read again, so they stop
   /// taking capacity from ones it will: every copy on this node's media, and
-  /// only without a master, whose index would still name them.  Keys not
-  /// stored are skipped, and copies being read or moved between tiers right
-  /// now are kept.  Returns the objects dropped: 0 where unsupported, or from
-  /// an older server.
-  virtual size_t BatchRemove(const std::vector<std::string>& /*keys*/) { return 0; }
+  /// only without a master, whose index would still name them.  Copies under
+  /// a read lease or pin, or moving between tiers right now, are kept.
+  /// Returns, per key in order, whether no copy is left on this node: true
+  /// for a key that was not stored, false for one a kept copy still holds,
+  /// and false for every key where unsupported or from an older server.
+  virtual std::vector<bool> BatchRemove(const std::vector<std::string>& keys) {
+    return std::vector<bool>(keys.size(), false);
+  }
 
   // ---- Lifecycle ----
 

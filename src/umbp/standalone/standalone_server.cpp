@@ -1064,16 +1064,16 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return grpc::Status::OK;
   }
 
-  // Frees bytes, so it serializes with the writers.
+  // Frees bytes, so it locks as the writers do.
   grpc::Status BatchRemove(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,
-                           ::umbp::CountResponse* response) override {
+                           ::umbp::BatchBoolResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
-    std::unique_lock<std::shared_mutex> lock(client_mu_);
+    DataPathLock lock(client_mu_, WriteLocking());
     if (shutdown_.load()) {
-      response->set_count(0);
+      FillFalse(request->keys_size(), response);
       return grpc::Status::OK;
     }
-    response->set_count(client_->BatchRemove(keys));
+    FillResults(client_->BatchRemove(keys), response);
     return grpc::Status::OK;
   }
 

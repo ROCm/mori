@@ -1335,6 +1335,22 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
   return out;
 }
 
+std::vector<bool> PeerPool::Discard(const std::vector<std::string>& keys) {
+  Evict(keys, PoolEvictMode::kDiscard);
+  std::vector<bool> gone(keys.size(), true);
+  std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
+  if (backends_ == nullptr) return gone;
+  // Evict counts a key freed once any medium frees a copy, so ask every medium
+  // what it still holds. Its own BatchContains leaves recency and leases alone.
+  for (auto* backend : backends_->All()) {
+    const auto held = backend->BatchContains(keys);
+    for (size_t i = 0; i < keys.size() && i < held.size(); ++i) {
+      if (held[i]) gone[i] = false;
+    }
+  }
+  return gone;
+}
+
 // ---- Local watermark eviction: picks when and what, then calls Evict(). ----
 
 bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark,

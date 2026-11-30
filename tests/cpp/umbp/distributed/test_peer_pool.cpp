@@ -982,6 +982,37 @@ TEST(PeerPool, DiscardDeletesInsteadOfDemoting) {
   EXPECT_EQ(pool.PlacementCount(), 0u);
 }
 
+// Discard says per key whether no copy is left: a leased copy stays, so a key
+// with one on any medium is not gone even where its other copies were freed.
+TEST(PeerPool, DiscardReportsWhetherAnyCopyIsLeft) {
+  constexpr uint64_t kPageSize = 64;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "a", TierType::DRAM, kPageSize, 4);
+  RegisterPageBackend(&registry, &engine, "b", TierType::DRAM, kPageSize, 4);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto commit = [&](const char* name, const std::string& key) {
+    auto* backend = registry.Get(name);
+    auto allocated = backend->BatchAllocate({AllocateRequest{key, kPageSize}}).front();
+    ASSERT_TRUE(backend->BatchCommit({CommitRequest{allocated.slot_id, key}}).front().success);
+  };
+  commit("a", "free");
+  commit("a", "leased");
+  commit("a", "split");
+  commit("b", "split");
+  // The reads hold their copies on "a" for kNoExpiry.
+  for (const auto& entry : registry.Get("a")->BatchResolve({"leased", "split"}, false)) {
+    ASSERT_TRUE(entry.found);
+  }
+
+  EXPECT_EQ(pool.Discard({"free", "leased", "split", "missing"}),
+            (std::vector<bool>{true, false, false, true}));
+  EXPECT_FALSE(registry.Get("a")->Contains("free"));
+  EXPECT_TRUE(registry.Get("a")->Contains("leased"));
+  EXPECT_TRUE(registry.Get("a")->Contains("split"));
+  EXPECT_FALSE(registry.Get("b")->Contains("split"));
+}
+
 // Copy-promotes `key`: both media hold it, the placement is the hot copy, and
 // the read's lease on the hot copy has lapsed.
 void PromoteByCopy(PeerPool* pool, BackendRegistry* registry, const std::string& key) {

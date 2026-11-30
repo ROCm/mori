@@ -163,6 +163,10 @@ class PeerPool {
                                      PoolEvictMode mode);
   // Every key unscoped: freed from the medium that currently holds it.
   std::vector<PoolEvictResult> Evict(const std::vector<std::string>& keys, PoolEvictMode mode);
+  // Evicts each key with kDiscard and says, per key, whether no copy is left
+  // on this peer. A copy under a read lease or pin, or moving between tiers,
+  // stays and makes it false; a key that was never stored is true.
+  std::vector<bool> Discard(const std::vector<std::string>& keys);
   void ClearLocal();
   std::vector<KvEvent> DrainPendingEvents();
   std::vector<KvEvent> SnapshotOwnedKeysForFullSync();

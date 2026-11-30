@@ -240,7 +240,7 @@ TEST_F(PeerDrivenEvictionTest, BatchRemoveKeepsTheCopiesAMasterIndexes) {
     auto* node = Start(/*master_supports=*/true, mode);
     ASSERT_NE(node, nullptr);
     ASSERT_TRUE(PutKeysTheMasterKnows(2));
-    EXPECT_EQ(node->BatchRemove({Key(0), Key(1)}), 0u);
+    EXPECT_EQ(node->BatchRemove({Key(0), Key(1)}), (std::vector<bool>{false, false}));
     EXPECT_TRUE(Dram()->Contains(Key(0)));
     EXPECT_TRUE(Dram()->Contains(Key(1)));
     Stop();

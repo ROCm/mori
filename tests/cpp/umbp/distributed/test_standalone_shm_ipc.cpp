@@ -1226,9 +1226,10 @@ TEST(StandaloneShmIpcTest, BatchRemoveDropsTheKeysTheServerHolds) {
   ASSERT_TRUE(client->Put("remove-b", reinterpret_cast<uintptr_t>(bytes + 32), 32));
   ASSERT_TRUE(client->Put("remove-kept", reinterpret_cast<uintptr_t>(bytes + 64), 32));
 
-  // Named twice, a key is dropped once.
-  EXPECT_EQ(client->BatchRemove({"remove-a", "remove-missing", "remove-b", "remove-a"}), 2u);
-  EXPECT_EQ(client->BatchRemove({}), 0u);
+  // Every key is gone afterwards, a missing one and one named twice included.
+  EXPECT_EQ(client->BatchRemove({"remove-a", "remove-missing", "remove-b", "remove-a"}),
+            (std::vector<bool>{true, true, true, true}));
+  EXPECT_TRUE(client->BatchRemove({}).empty());
   EXPECT_EQ(client->BatchExists({"remove-a", "remove-b", "remove-kept"}),
             (std::vector<bool>{false, false, true}));
 
