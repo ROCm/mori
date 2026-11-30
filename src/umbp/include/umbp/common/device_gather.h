@@ -43,10 +43,10 @@ struct DeviceGatherRange {
 };
 
 // object_page_offsets indexes each object's first entry in pages.
-bool LaunchDevicePagedGather(const size_t* object_page_offsets, size_t object_count, size_t page_size,
-                            const void* const* pages, size_t page_count,
-                            const DeviceGatherRange* ranges, size_t range_count,
-                            int device_id, hipStream_t stream);
+bool LaunchDevicePagedGather(const size_t* object_page_offsets, size_t object_count,
+                             size_t page_size, const void* const* pages, size_t page_count,
+                             const DeviceGatherRange* ranges, size_t range_count, int device_id,
+                             hipStream_t stream);
 
 // Copies `count` independent fragments between a HostTierRegistration-covered
 // region and one GPU in a single kernel launch, in either direction, or between

@@ -764,12 +764,13 @@ TEST_F(PoolClientRangesTest, GpuPagedRangesPreserveBytesAndFailures) {
     source[i] = static_cast<char>(i * 43 + i / kPageSize * 11);
   const std::vector<std::string> keys = {"paged-0", "paged-1"};
   ASSERT_EQ(target_->BatchPut(keys, {source.data(), source.data() + kObjectSize},
-                            {kObjectSize, kObjectSize}), std::vector<bool>({true, true}));
+                              {kObjectSize, kObjectSize}),
+            std::vector<bool>({true, true}));
   void* gpu = nullptr;
   ASSERT_EQ(hipMalloc(&gpu, 512), hipSuccess);
   std::unique_ptr<void, decltype(&hipFree)> allocation(gpu, hipFree);
   ASSERT_TRUE(target_->RegisterMemory(gpu, 512, mori::io::MemoryLocationType::GPU, 0,
-                                     MemoryRegistration::kLocalCopyOnly));
+                                      MemoryRegistration::kLocalCopyOnly));
   auto* dst = static_cast<char*>(gpu);
   const std::vector<std::vector<void*>> pointers = {{dst + 16, dst + 128}, {dst + 256}};
   const std::vector<std::vector<size_t>> sizes = {{64, 31}, {79}};
@@ -778,9 +779,9 @@ TEST_F(PoolClientRangesTest, GpuPagedRangesPreserveBytesAndFailures) {
   for (bool missing : {false, true}) {
     ASSERT_EQ(hipMemset(gpu, 0x5a, 512), hipSuccess);
     const auto launches_before = DeviceGatherLaunchCount();
-    ASSERT_EQ(target_->BatchGetRanges({keys[0], missing ? "absent" : keys[1]},
-                                     pointers, sizes, offsets),
-              std::vector<bool>({true, !missing}));
+    ASSERT_EQ(
+        target_->BatchGetRanges({keys[0], missing ? "absent" : keys[1]}, pointers, sizes, offsets),
+        std::vector<bool>({true, !missing}));
     if (!missing) EXPECT_EQ(DeviceGatherLaunchCount(), launches_before + 1);
     std::vector<char> expected(512, 0x5a);
     std::memcpy(expected.data() + 16, source.data() + kPageSize - 16, 64);
