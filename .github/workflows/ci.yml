@@ -641,8 +641,8 @@ jobs:
                 chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           fi
 
-  jax-intranode-test:
-    name: mori JAX intranode test (${{ matrix.platform }})
+  jax-ep-test:
+    name: mori JAX EP test (${{ matrix.platform }})
     needs: scope
     if: needs.scope.outputs.mori == 'true' && contains(fromJSON(needs.scope.outputs.groups), 'ep')
     runs-on: ${{ matrix.runner }}
@@ -719,14 +719,19 @@ jobs:
           $CT exec ${CONTAINER}_jax bash -c \
             "cd $GITHUB_WORKSPACE && \
              export XLA_FFI_INCLUDE_DIR=\$(python3 -c 'from jax import ffi; print(ffi.include_dir())') && \
-             BUILD_UMBP=OFF BUILD_XLA_FFI_OPS=ON pip install . && pip install pytest"
+             BUILD_UMBP=OFF BUILD_XLA_FFI_OPS=ON pip install . && pip install pytest pytest-timeout"
 
       - name: MORI-EP JAX test
         run: |
+          # This file runs IntraNode plus the InterNodeV1/InterNodeV1LL/AsyncLL
+          # cases (gpu_per_node < world_size on one host). InterNodeV1LL has an
+          # occasional RDMA-level hang (unresponsive to SIGTERM) that is
+          # independent of these bindings.
           $CT exec ${CONTAINER}_jax bash -c "
             cd $GITHUB_WORKSPACE
             MORI_KERNEL_DIR=\$(ls -d $GITHUB_WORKSPACE/build/lib/gfx* | head -1) \
-            timeout 300 pytest tests/python/ops/test_dispatch_combine_jax.py -s -v
+            MORI_TEST_TIMEOUT=100 \
+            timeout 300 pytest tests/python/ops/test_dispatch_combine_jax.py -s -v --timeout=120 --timeout-method=thread
           "
 
       - name: MORI-EP JAX MoE example
@@ -1553,7 +1558,7 @@ jobs:
     # One check that is green when every lane the scope picked passed, CCO's
     # included; a lane the scope skipped counts as passed.
     if: always()
-    needs: [scope, build, intranode-test, intranode-test-mi300x, intranode-test-rocm714, jax-intranode-test, umbp-unit-test, internode-test, internode-test-mi300x, cco]
+    needs: [scope, build, intranode-test, intranode-test-mi300x, intranode-test-rocm714, jax-ep-test, umbp-unit-test, internode-test, internode-test-mi300x, cco]
     runs-on: ubuntu-latest
     permissions:
       actions: read

@@ -30,9 +30,11 @@ Environment variables:
     MORI_TOTAL_GPUS      — total GPUs available (default: 8)
     MORI_SHMEM_HEAP_SIZE — shared-memory heap size  (default: 16G)
 """
+import functools
 import os
 import multiprocessing
 import socket
+import time
 import traceback
 
 import pytest
@@ -50,6 +52,19 @@ os.environ.setdefault(
 _NUM_PROCS = int(os.environ.get("MORI_NUM_PROCS", "8"))
 _TOTAL_GPUS = int(os.environ.get("MORI_TOTAL_GPUS", "8"))
 _WORKER_TIMEOUT = int(os.environ.get("MORI_TEST_TIMEOUT", "300"))
+
+# Per-kernel-type launch geometry. Mirrors the AUTO-tuning defaults used on the
+# torch side (python/mori/ops/dispatch_combine.py) and documented in
+# docs/MORI-EP-GUIDE.md: InterNodeV1/InterNodeV1LL need much larger
+# block_num/rdma_block_num than IntraNode. AsyncLL does not consume
+# rdma_block_num in its launch path (src/ops/dispatch_combine/launch.cpp), so
+# it just reuses the IntraNode geometry here.
+_KERNEL_TUNING = {
+    "IntraNode": dict(block_num=80, rdma_block_num=16, warp_num_per_block=8),
+    "InterNodeV1": dict(block_num=96, rdma_block_num=64, warp_num_per_block=8),
+    "InterNodeV1LL": dict(block_num=256, rdma_block_num=128, warp_num_per_block=8),
+    "AsyncLL": dict(block_num=80, rdma_block_num=16, warp_num_per_block=8),
+}
 
 # ---------------------------------------------------------------------------
 # Multi-process infrastructure (mirrors TorchDistProcessManager for JAX)
@@ -146,21 +161,45 @@ class JaxDistProcessManager:
                 failures.append((rank, tb))
         return failures
 
+    def _join_all_until(self, deadline):
+        """Join every still-alive process, but never spend more than
+        ``deadline`` (wall-clock) total across all of them -- NOT
+        ``timeout`` per process. ``Process.join(timeout=T)`` blocks up to
+        T *per call*, so looping it over N processes costs up to N*T."""
+        for p in self.processes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if p.is_alive():
+                p.join(timeout=remaining)
+
     def shutdown(self):
+        # Three escalating phases, each wall-clock-bounded across *all*
+        # processes together (see _join_all_until) rather than per
+        # process: well-behaved workers that picked up "STOP" return
+        # almost immediately, so this only costs real time for a
+        # genuinely stuck worker (e.g. parked in a blocking HIP/RDMA
+        # call).
         for _ in self.processes:
             self.task_queue.put("STOP")
+        self._join_all_until(time.monotonic() + 10)
         for p in self.processes:
-            p.join(timeout=60)
             if p.is_alive():
                 p.terminate()
+        self._join_all_until(time.monotonic() + 5)
+        for p in self.processes:
+            if p.is_alive():
+                p.kill()
+        self._join_all_until(time.monotonic() + 5)
 
 
 # ---------------------------------------------------------------------------
-# Session-scoped fixture — workers stay alive across all tests in the file
+# Function-scoped fixture — a fresh worker pool (and therefore a fresh
+# EpDispatchCombineHandle cache / shmem heap) per test.
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def jax_dist_manager():
     manager = JaxDistProcessManager()
     manager.start_workers(world_size=_NUM_PROCS, total_gpus=_TOTAL_GPUS)
@@ -181,9 +220,28 @@ def _run_ep_dispatch_combine(
     max_num_inp_token_per_rank=4096,
     num_experts_per_rank=32,
     num_experts_per_token=56,
+    kernel_type_name="IntraNode",
+    gpu_per_node=None,
+    block_num=None,
+    rdma_block_num=None,
+    warp_num_per_block=None,
 ):
     """Executed in every worker — creates an op, generates data, and
-    validates dispatch + combine round-trip."""
+    validates dispatch + combine round-trip.
+
+    ``kernel_type_name`` selects the EP kernel (``"IntraNode"``,
+    ``"InterNodeV1"``, ``"InterNodeV1LL"``, ``"AsyncLL"``, ...) by name rather
+    than by enum value, so the caller does not need to import ``mori.cpp`` in
+    the pytest-collection process just to pass it across the multiprocessing
+    queue.
+
+    ``gpu_per_node`` defaults to ``_TOTAL_GPUS`` (i.e. "one node"). Passing a
+    value smaller than ``world_size`` forces MORI to treat the ranks as
+    spanning multiple logical nodes, exercising the RDMA/inter-node kernel
+    path even though all ranks are spawned on this single physical host —
+    the same trick ``tests/python/ops/test_dispatch_combine_internode_v1.py``
+    uses on the torch side.
+    """
     import random
     from functools import partial
 
@@ -201,6 +259,17 @@ def _run_ep_dispatch_combine(
     dtype = jnp.bfloat16
     jax_scale_dtype = jnp.float8_e4m3fnuz
 
+    kernel_type = getattr(mori.cpp.EpDispatchCombineKernelType, kernel_type_name)
+    tuning = _KERNEL_TUNING[kernel_type_name]
+    if gpu_per_node is None:
+        gpu_per_node = _TOTAL_GPUS
+    if block_num is None:
+        block_num = tuning["block_num"]
+    if rdma_block_num is None:
+        rdma_block_num = tuning["rdma_block_num"]
+    if warp_num_per_block is None:
+        warp_num_per_block = tuning["warp_num_per_block"]
+
     config = mori.cpp.EpDispatchCombineConfig(
         rank=rank,
         world_size=world_size,
@@ -211,12 +280,12 @@ def _run_ep_dispatch_combine(
         max_num_inp_token_per_rank=max_num_inp_token_per_rank,
         num_experts_per_rank=num_experts_per_rank,
         num_experts_per_token=num_experts_per_token,
-        warp_num_per_block=8,
-        block_num=80,
+        warp_num_per_block=warp_num_per_block,
+        block_num=block_num,
         use_external_inp_buf=True,
-        kernel_type=mori.cpp.EpDispatchCombineKernelType.IntraNode,
-        gpu_per_node=_TOTAL_GPUS,
-        rdma_block_num=16,
+        kernel_type=kernel_type,
+        gpu_per_node=gpu_per_node,
+        rdma_block_num=rdma_block_num,
         num_qp_per_pe=1,
         quant_type=mori.cpp.EpDispatchCombineQuantType.None_,
     )
@@ -308,8 +377,28 @@ def _run_ep_dispatch_combine(
             ) = op.dispatch(inputs, weights, scales, indices)
             src_token_pos = op.get_dispatch_src_token_pos(num)
 
+            # combine()'s `indices` argument must be this rank's own
+            # [num_tokens, topk] routing -- the same tensor handed to
+            # dispatch() -- not dispatch()'s returned (received-token)
+            # indices. Passing dispatch_indices here happened to validate for
+            # IntraNode/InterNodeV1 (their dispatch-output layout places this
+            # rank's own tokens at an offset combine's curRankNumToken read
+            # happens to line up with), but is wrong per the documented
+            # contract (see python/mori/ops/dispatch_combine.py's `combine()`
+            # docstring).
+            #
+            # AsyncLL: weight reconstruction through combine() is not
+            # implemented by the AsyncLL kernels (src/ops/dispatch_combine/
+            # low_latency_async.cpp has no weight-handling code at all) --
+            # the torch reference test (test_dispatch_combine_async_ll.py)
+            # documents this directly ("AsyncLL combine weight
+            # reconstruction is not exercised in the reference example
+            # yet") and passes weights=None into combine_send().
+            combine_weights_in = (
+                None if kernel_type_name == "AsyncLL" else dispatch_weights
+            )
             combine_output, combine_weights = op.combine(
-                dispatch_output.astype(dtype), dispatch_weights, dispatch_indices
+                dispatch_output.astype(dtype), combine_weights_in, indices
             )
             return (
                 (
@@ -462,11 +551,19 @@ def _run_ep_dispatch_combine(
 
         print(f"{rank} running validate combine", flush=True)
 
+        # See the comment above the op.combine() call: AsyncLL does not
+        # reconstruct weights, so skip weight validation for it (matching
+        # the torch reference test's check_combine_result(..., None, ...)).
+        combine_weights_for_check = (
+            None if kernel_type_name == "AsyncLL" else combine_weights
+        )
+        weights_for_check = None if kernel_type_name == "AsyncLL" else weights
+
         res = validate_combine(
             combine_output,
-            combine_weights,
+            combine_weights_for_check,
             inputs,
-            weights,
+            weights_for_check,
             indices,
             config.num_experts_per_rank,
             num_tokens,
@@ -516,4 +613,39 @@ def test_ep_dispatch_combine(jax_dist_manager):
     if failures:
         pytest.fail(
             f"{len(failures)} rank(s) failed: " + ", ".join(str(r) for r, _ in failures)
+        )
+
+
+@pytest.mark.parametrize(
+    "kernel_type_name", ("InterNodeV1", "InterNodeV1LL", "AsyncLL")
+)
+def test_ep_dispatch_combine_internode(jax_dist_manager, kernel_type_name):
+    """Run EP dispatch + combine through the inter-node kernel types.
+
+    Gets its own fresh ``jax_dist_manager`` worker pool per parametrized
+    case (see that fixture's docstring for why) and sets
+    ``gpu_per_node = world_size // 2`` so the ranks are split into two
+    logical nodes, forcing the RDMA/inter-node code path on a single
+    physical host (see ``_run_ep_dispatch_combine``'s docstring and
+    ``tests/python/ops/test_dispatch_combine_internode_v1.py``, which uses
+    the identical trick on the torch bindings).
+
+    The underlying C++ (``EpDispatchCombineHandle``/``LaunchDispatch``/
+    ``LaunchCombine``) and the JAX wrapper (``mori.jax.EpDispatchCombineOp``)
+    are already kernel-type agnostic — this test is what's new, not the
+    bindings themselves.
+    """
+    gpu_per_node = _NUM_PROCS // 2
+    func = functools.partial(
+        _run_ep_dispatch_combine,
+        kernel_type_name=kernel_type_name,
+        gpu_per_node=gpu_per_node,
+    )
+    failures = jax_dist_manager.run_on_all_workers(func)
+    for r, tb in failures:
+        print(f"\n=== Rank {r} FAILED ({kernel_type_name}) ===\n{tb}")
+    if failures:
+        pytest.fail(
+            f"{len(failures)} rank(s) failed for kernel_type={kernel_type_name}: "
+            + ", ".join(str(r) for r, _ in failures)
         )
