@@ -209,7 +209,13 @@ extern "C" __global__ void TdmReduceTokensKernel_u32(CclTdmAll2allArgs args) {
                    args.outputReg, args.scratchMemObj);                                       \
   }
 CCL_WRAP_TDM_REDUCE(TdmReduceOneKernel_u32, TdmReduceOneKernel_body)
-CCL_WRAP_TDM_REDUCE(TdmWideKernel_u32, TdmWideKernel_body)
+extern "C" __global__ void TdmWideKernel_u32(CclTdmAll2allArgs args) {
+  const CclAll2allArgs<uint32_t>& a = args.base;
+  TdmWideKernel_body<uint32_t>(a.myPe, a.npes, a.input, a.outputTransitMemObj, a.elementCount,
+                               args.sync, static_cast<uint32_t*>(args.output), args.halfElems,
+                               args.wordsElems, args.outputReg, args.scratchMemObj,
+                               args.outputMemObj);
+}
 #endif
 
 // ============================================================================

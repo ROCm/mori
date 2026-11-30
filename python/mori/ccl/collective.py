@@ -613,19 +613,21 @@ class All2allSdma:
         self.register_output_buffer(output_data)
         self._tdm_auto_outputs.append(output_data)
 
-    def fuses(self, count: int) -> bool:
-        """Whether a call of a handle built with _fused is the all-reduce in one
-        kernel: it is large enough to gain by it, every rank's scratch is reached,
-        and the tile words of a rank hold a word for every round of a warp. The
-        same on every rank."""
+    def fuse_ready(self) -> bool:
+        """Whether a handle built with _fused can run the all-reduce in one kernel:
+        every rank's scratch is reached, and the tile words of a rank hold a word
+        for every round of a warp. The same on every rank."""
         tile_stride = -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
         return (
             self._fused
             and self._tdm_scratch_ok
-            and count * self.npes * 4 >= _TDM_WIDE_FUSE_MIN_BYTES
             and self.npes <= 16
             and tile_stride >= 2 * _TDM_WIDE_SUM_BLOCKS
         )
+
+    def fuses(self, count: int) -> bool:
+        """Whether a call of such a handle is large enough to gain by it."""
+        return self.fuse_ready() and count * self.npes * 4 >= _TDM_WIDE_FUSE_MIN_BYTES
 
     def _tdm_wide(self, count: int) -> bool:
         # Whether a call is large enough for the kernel with blocks that only sum or
@@ -702,6 +704,9 @@ class All2allSdma:
             if fused:
                 # Bit 58: the all-reduce in two transfers.
                 word |= 1 << 58
+                if reg and reg[5]:
+                    # Bit 38: the sums go straight into the registered outputs.
+                    word |= 1 << 38
         if self._reduce:
             word |= self._reduce << 60
             if self._tdm_scratch_ok:
@@ -802,7 +807,7 @@ class All2allSdma:
     def reset_flags(self):
         self._handle.reset_flags()
 
-    def register_output_buffer(self, tensor) -> None:
+    def register_output_buffer(self, tensor) -> bool:
         """Let the peers write results straight into ``tensor`` (TDM transport,
         copy_output_to_user).
 
@@ -818,6 +823,10 @@ class All2allSdma:
         and sends directly. The handle holds the tensor until
         deregister_output_buffer, so its memory is not reused while peers can
         still reach it.
+
+        Returns whether the peers reach this rank's tensor; on a handle of the
+        all-reduce in one kernel, whether every rank's is reached, which is the
+        same on every rank.
         """
         if self._backend != "tdm" or not self._copy_out:
             raise RuntimeError(
@@ -825,11 +834,12 @@ class All2allSdma:
                 "copy_output_to_user=True"
             )
         size = tensor.numel() * tensor.element_size()
-        if size < _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES:
-            # No call into it could be large enough to land directly, and small
-            # tensors come out of allocator blocks that cannot always be exported
-            # to the peers (hipIpcGetMemHandle then fails, which ends the process).
-            return
+        least = _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
+        if self._fused:
+            least = _TDM_WIDE_FUSE_MIN_BYTES
+        if size < least:
+            # No call into it could be large enough to land directly.
+            return False
         ptr = tensor.data_ptr()
         if ptr in _TDM_A2A_REGISTERED_PTRS and ptr not in self._tdm_registered:
             raise RuntimeError(
@@ -841,6 +851,10 @@ class All2allSdma:
         )
         self._tdm_reg_count = max(self._tdm_reg_count, number)
         direct = direct and not self._tdm_test_no_direct
+        if self._fused:
+            # The all-reduce in one kernel writes into registered outputs only if
+            # every rank's is reached, which every rank must know alike.
+            direct = self._tdm_all_ranks(direct)
         stale = [
             p
             for p, r in self._tdm_registered.items()
@@ -860,6 +874,7 @@ class All2allSdma:
             number,
             direct,
         )
+        return direct
 
     def _tdm_all_ranks(self, mine: bool) -> bool:
         # Whether `mine` holds on every rank: one call of the kernel that only
@@ -2001,13 +2016,24 @@ class _AllreduceTdm:
             if ctx is not None:
                 ctx.__exit__(None, None, None)
 
-    def register_output_buffer(self, tensor) -> None:
+    def register_output_buffer(self, tensor) -> bool:
         """Let the peers write the result straight into ``tensor``; collective,
-        like All2allSdma.register_output_buffer, whose rules apply."""
-        if self._ag is not None:
-            self._ag.register_output_buffer(tensor)
+        like All2allSdma.register_output_buffer, whose rules apply.
+
+        Returns whether the results will be written straight into it, the same on
+        every rank. False when the tensor is too small to gain by it, or when the
+        runtime cannot give some rank's tensor to its peers: the calls then go
+        through the memory of the handle, and another tensor may do better."""
+        fused = self._rs_sum is not None and self._rs_sum.fuse_ready()
+        if fused:
+            return self._rs_sum.register_output_buffer(tensor)
+        if self._ag is None:
+            return False
+        return self._ag._tdm_all_ranks(self._ag.register_output_buffer(tensor))
 
     def deregister_output_buffer(self, tensor) -> None:
+        if self._rs_sum is not None:
+            self._rs_sum.deregister_output_buffer(tensor)
         if self._ag is not None:
             self._ag.deregister_output_buffer(tensor)
 

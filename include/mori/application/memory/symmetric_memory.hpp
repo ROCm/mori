@@ -104,6 +104,8 @@ class SymmMemManager {
   BootstrapNetwork& bootNet;
   Context& context;
   std::unordered_map<void*, SymmMemObjPtr> memObjPool;
+  // Where in its allocation each rank's buffer starts, for the registrations in which any does.
+  std::unordered_map<void*, std::vector<uintptr_t>> ipcPeerOffsets;
 
   // VMM Heap State
   struct VMMChunkInfo {

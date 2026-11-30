@@ -1052,6 +1052,9 @@ __device__ __forceinline__ void CclTdmWideLoad(uint32_t* lds, const uint32_t* sr
 //                 is safe: a piece of a chunk is written only once every rank has sent its copy
 //                 of it. A rank ends a call only after every peer has sent it all its sums, so
 //                 after its own tiles of that call were read: the third half needs no pair.
+//                 With `direct` every rank's res4 is registered and reached through
+//                 outputMemObj: the sums go straight into the peers' results, which then
+//                 copy nothing and only wait for the words.
 //   res4 may otherwise overlap what this rank sends only with ownDone set, the words of sync in
 // which this rank's transfer blocks leave the call number when they are through: the other
 // blocks then start after them. That is this rank's business alone; its peers run as ever.
@@ -1065,7 +1068,8 @@ __device__ __forceinline__ void CclTdmWide(
     const application::SymmMemObjPtr& outputTransitMemObj, size_t chunk4, uint64_t call,
     size_t halfElems, size_t wordsElems, size_t grid, size_t sumGrid, size_t blk, bool sums,
     int warpId, size_t warpsPerBlock, unsigned* done, uint32_t* ldsTile, int laneId, int waveSize,
-    int kind, size_t srcStride, const uint64_t* ownDone, size_t tileElems, size_t gatherOff) {
+    int kind, size_t srcStride, const uint64_t* ownDone, size_t tileElems, size_t gatherOff,
+    const application::SymmMemObjPtr& outputMemObj, bool direct) {
   const size_t np = static_cast<size_t>(npes);
   const size_t me = static_cast<size_t>(myPe);
   const size_t tiles = (chunk4 + tileElems - 1) / tileElems;
@@ -1203,9 +1207,12 @@ __device__ __forceinline__ void CclTdmWide(
     auto send = [&](uint32_t* lds, size_t at, size_t n) {
       bool lanes = false;
       for (size_t k = 1; k < np; ++k) {
-        uint32_t* const out = reinterpret_cast<uint32_t*>(
-                                  landMemObj->GetAs<uint8_t*>(static_cast<int>((me + k) % np))) +
-                              gatherOff + me * region + at;
+        const int peer = static_cast<int>((me + k) % np);
+        uint32_t* const out =
+            direct ? reinterpret_cast<uint32_t*>(outputMemObj->GetAs<uint8_t*>(peer)) +
+                         me * chunk4 + at
+                   : reinterpret_cast<uint32_t*>(landMemObj->GetAs<uint8_t*>(peer)) + gatherOff +
+                         me * region + at;
         CclTdmArStoreTile(out, lds, n, true, laneId, waveSize);
         lanes = lanes || n % MORI_CCL_TDM_A2A_TILE_W != 0 || n < 2 * MORI_CCL_TDM_A2A_TILE_W ||
                 (reinterpret_cast<uintptr_t>(out) & 127) != 0;
@@ -1263,7 +1270,7 @@ __device__ __forceinline__ void CclTdmWide(
       }
       // Other GPUs wrote the pieces, which an agent-scope acquire does not cover.
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-      for (size_t j = 0; j < take; ++j) {
+      for (size_t j = 0; !direct && j < take; ++j) {
         size_t at = 0;
         const size_t n = unit((r * batch + j) * stride + mineFirst, at);
         if (n == 0) continue;
@@ -1690,7 +1697,8 @@ __device__ __forceinline__ void TdmReduceOneKernel_body(
 // writes directly. The arguments are those of TdmReduceOneKernel_body. Bits 40-47 of
 // outputReg, bits 40-47: how many blocks transfer, the first of the grid. Bits 32-37: the rows
 // of a warp's tile. Bit 39: the output overlaps what this rank sends. Bit 58: the all-reduce
-// in two transfers (gatherOff). Bits 60-61: the element type of a reduce, 0 for an
+// in two transfers (gatherOff). Bit 38: its sums go straight into the registered outputs
+// (outputMemObj). Bits 60-61: the element type of a reduce, 0 for an
 // all-to-all. Bit 63: every rank sends one chunk to all the others.
 //   A transfer block numbers the call from its word of sync like every kernel of the handle and
 // leaves the number in sync[MORI_CCL_TDM_A2A_SYNC_WIDE + block]. A sum block waits there, for
@@ -1700,7 +1708,8 @@ template <typename T>
 __device__ __forceinline__ void TdmWideKernel_body(
     int myPe, int npes, const T* input, const application::SymmMemObjPtr outputTransitMemObj,
     size_t elementCount, uint64_t* sync, T* output, size_t halfElems, size_t wordsElems,
-    uint64_t outputReg, const application::SymmMemObjPtr scratchMemObj) {
+    uint64_t outputReg, const application::SymmMemObjPtr scratchMemObj,
+    const application::SymmMemObjPtr outputMemObj) {
   static_assert(sizeof(T) % 4 == 0, "TdmWideKernel moves 4-byte words");
   if (elementCount == 0 || npes < 2 || output == nullptr) return;
 
@@ -1750,7 +1759,8 @@ __device__ __forceinline__ void TdmWideKernel_body(
       static_cast<size_t>(warpsPerBlock), s_done, ldsTile, laneId, waveSize,
       static_cast<int>((outputReg >> 60) & 3ULL), (outputReg >> 63) != 0 ? 0 : chunk4,
       ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr, tileElems,
-      ((outputReg >> 58) & 1ULL) != 0 ? 2 * halfElems : 0);
+      ((outputReg >> 58) & 1ULL) != 0 ? 2 * halfElems : 0, outputMemObj,
+      ((outputReg >> 38) & 1ULL) != 0);
   // Warp 0 may be through before the block is.
   __syncthreads();
   if (threadIdx.x == 0) {

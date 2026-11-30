@@ -58,8 +58,10 @@ _CHECK_COUNTS = (
     (1 << 20) + 4,  # the smallest two-shot call
     (1 << 20) + 7,  # not a multiple of the ranks
     3 * (1 << 20) + 12,
-    1 << 24,  # 64 MiB: registered outputs are reached from this size on
-    1 << 25,  # 128 MiB: the smallest ring reduce into a registered output
+    1 << 22,  # 16 MiB: the smallest call in one kernel, into a registered output too
+    (1 << 22) + 5004,
+    1 << 24,  # 64 MiB: single pieces
+    1 << 25,  # 128 MiB: whole tiles
     (1 << 25) + 5004,
 )
 _CHECK_CALLS = 3
@@ -183,12 +185,24 @@ def _worker(rank, world_size, port, bench, rounds, iters, warmup):
         end = torch.cuda.Event(enable_timing=True)
         modes = ("into output", "registered")
         times = {m: {b: [] for b in _BENCH_BYTES_PER_GPU} for m in modes}
+        # Sizes whose registered output the peers wrote into. The runtime cannot give
+        # every allocation to the peers, so a few tensors are tried.
+        direct = []
         for b, count in zip(_BENCH_BYTES_PER_GPU, bench_counts):
             inp = torch.zeros(count, dtype=torch.int32, device=dev)
             out = torch.empty_like(inp)
             for mode in modes:
                 if mode == "registered":
-                    handles[mode].register_output_buffer(out)
+                    refused = []
+                    while not handles[mode].register_output_buffer(out):
+                        if len(refused) == 3:
+                            break
+                        handles[mode].deregister_output_buffer(out)
+                        refused.append(out)
+                        out = torch.empty_like(inp)
+                    else:
+                        direct.append(b)
+                    del refused
                 graph = torch.cuda.CUDAGraph()
                 torch.cuda.synchronize()
                 with torch.cuda.graph(graph, stream=stream):
@@ -220,6 +234,11 @@ def _worker(rank, world_size, port, bench, rounds, iters, warmup):
                 f"[bench] npes {npes}, one graph of {iters} calls per size and mode, "
                 f"{warmup} warmup replays, {rounds} timed; us per call = slowest rank, "
                 "median over the timed replays",
+                flush=True,
+            )
+            print(
+                "[bench] registered outputs written into directly: "
+                + (" ".join(_fmt_bytes(b) for b in direct) or "none"),
                 flush=True,
             )
             for mode in modes:

@@ -161,12 +161,10 @@ class All2allSdma {
     return reached;
   }
 
-  // Whether the peers can be given this buffer. Two things were seen to go wrong, both a property
-  // of the memory and both repeatable. For some allocations hipIpcGetMemHandle fails every time
-  // ("invalid argument"), which the symmetric registration treats as fatal. And when the buffer
-  // does not start its allocation (the caller's allocator carved it out of a larger block), the
-  // peers' writes through the mapping they get land elsewhere in that allocation: every call
-  // into such a buffer came out wrong, and every call into one that starts its allocation right.
+  // Whether the peers can be given this buffer. For some allocations hipIpcGetMemHandle fails
+  // every time ("invalid argument"), which the symmetric registration treats as fatal. A buffer
+  // that does not start its allocation (the caller's allocator carved it out of a larger block)
+  // is fine: the registration exports the allocation and tells the peers where the buffer is.
   static bool can_export(void* ptr, size_t size) {
     hipDeviceptr_t base = nullptr;
     size_t allocSize = 0;
@@ -174,9 +172,11 @@ class All2allSdma {
       (void)hipGetLastError();
       return false;
     }
-    if (base != ptr || allocSize < size) return false;
+    if (reinterpret_cast<uintptr_t>(ptr) + size > reinterpret_cast<uintptr_t>(base) + allocSize) {
+      return false;
+    }
     hipIpcMemHandle_t probe;
-    if (hipIpcGetMemHandle(&probe, ptr) == hipSuccess) return true;
+    if (hipIpcGetMemHandle(&probe, base) == hipSuccess) return true;
     (void)hipGetLastError();
     return false;
   }

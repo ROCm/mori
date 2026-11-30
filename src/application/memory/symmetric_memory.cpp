@@ -129,8 +129,22 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
   cpuMemObj->p2pPeerPtrs = static_cast<uintptr_t*>(calloc(worldSize, sizeof(uintptr_t)));
   cpuMemObj->p2pPeerPtrs[rank] = reinterpret_cast<uintptr_t>(localPtr);  // Set self pointer
 
+  // An IPC handle names a whole allocation, and a peer maps that allocation from its base. A
+  // buffer inside one is exported by the base, and the ranks tell each other where in their
+  // allocation the buffer starts.
+  hipDeviceptr_t allocBase = nullptr;
+  size_t allocSize = 0;
+  if (hipMemGetAddressRange(&allocBase, &allocSize, localPtr) != hipSuccess ||
+      allocBase == nullptr) {
+    (void)hipGetLastError();
+    allocBase = localPtr;
+  }
+  const uintptr_t ipcOffset =
+      reinterpret_cast<uintptr_t>(localPtr) - reinterpret_cast<uintptr_t>(allocBase);
+  std::vector<uintptr_t> peerOffsets(worldSize, 0);
+  bootNet.Allgather(const_cast<uintptr_t*>(&ipcOffset), peerOffsets.data(), sizeof(uintptr_t));
   hipIpcMemHandle_t handle;
-  HIP_RUNTIME_CHECK(hipIpcGetMemHandle(&handle, localPtr));
+  HIP_RUNTIME_CHECK(hipIpcGetMemHandle(&handle, allocBase));
   cpuMemObj->ipcMemHandles =
       static_cast<hipIpcMemHandle_t*>(calloc(worldSize, sizeof(hipIpcMemHandle_t)));
   bootNet.Allgather(&handle, cpuMemObj->ipcMemHandles, sizeof(hipIpcMemHandle_t));
@@ -165,6 +179,14 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
     HIP_RUNTIME_CHECK(hipIpcOpenMemHandle(reinterpret_cast<void**>(&cpuMemObj->p2pPeerPtrs[i]),
                                           cpuMemObj->ipcMemHandles[i],
                                           hipIpcMemLazyEnablePeerAccess));
+    cpuMemObj->p2pPeerPtrs[i] += peerOffsets[i];
+  }
+
+  for (uintptr_t offset : peerOffsets) {
+    if (offset != 0) {
+      ipcPeerOffsets[localPtr] = peerOffsets;
+      break;
+    }
   }
 
   // Update peerPtrs based on transport type:
@@ -391,6 +413,9 @@ void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
     }
   };
 
+  const auto offsetsIt = ipcPeerOffsets.find(localPtr);
+  const std::vector<uintptr_t>* offsets =
+      offsetsIt != ipcPeerOffsets.end() ? &offsetsIt->second : nullptr;
   // Close IPC handles for peers that had P2P connection.
   // Skip same-process peers: their p2pPeerPtrs are direct VA pointers, not
   // IPC-mapped, so hipIpcCloseMemHandle would fail.
@@ -400,7 +425,9 @@ void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
     if (!context.CanUseP2P(i)) continue;
     if (context.SameProcessP2P(i)) continue;
     if (memObjPtr.cpu->p2pPeerPtrs && memObjPtr.cpu->p2pPeerPtrs[i] != 0) {
-      void* peerPtr = reinterpret_cast<void*>(memObjPtr.cpu->p2pPeerPtrs[i]);
+      // The mapping starts at the base of the peer's allocation.
+      void* peerPtr = reinterpret_cast<void*>(memObjPtr.cpu->p2pPeerPtrs[i] -
+                                             (offsets != nullptr ? (*offsets)[i] : 0));
       hipError_t closeErr = hipIpcCloseMemHandle(peerPtr);
       if (closeErr != hipSuccess) {
         MORI_APP_WARN("hipIpcCloseMemHandle failed for peer {} ptr {:p}: {}", i, peerPtr,
@@ -437,6 +464,7 @@ void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
     freeGpuMetadata(gpuMemObjHost.deviceHandles_d, "deviceHandles_d");
   }
 
+  ipcPeerOffsets.erase(localPtr);
   free(memObjPtr.cpu->peerPtrs);
   free(memObjPtr.cpu->p2pPeerPtrs);
   free(memObjPtr.cpu->peerRkeys);
