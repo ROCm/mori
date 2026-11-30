@@ -1767,6 +1767,43 @@ class EpDispatchCombineOp:
     def reset(self):
         self._reset_func(self._handle, _current_stream())
 
+    # ------------------------------------------------------------------
+    # Fault tolerance (IntraNode / IntraNodeLL kernels)
+    # ------------------------------------------------------------------
+    def set_peer_wait_timeout(self, timeout_ms: int) -> None:
+        """Bound every wait on a peer rank in dispatch and combine.
+
+        A wait that exceeds ``timeout_ms`` gives up and marks that peer in the
+        fault mask; the step's outputs are then invalid. Waits on a masked
+        peer return at once and tokens routed to it are dropped. ``0``
+        restores the default of waiting forever.
+        """
+        mori_cpp.set_peer_wait_timeout_ms(self._handle, int(timeout_ms))
+
+    def query_mask_buffer(self, mask: torch.Tensor) -> None:
+        """Copy the fault mask into ``mask``: int32, ``world_size`` long, on
+        this device. ``1`` marks a masked rank."""
+        assert mask.dtype == torch.int32 and mask.numel() == self.config.world_size
+        mori_cpp.launch_query_peer_fault_mask(
+            self._handle, mask.data_ptr(), _current_stream()
+        )
+
+    def update_mask_buffer(self, rank: int, masked: bool = True) -> None:
+        mori_cpp.launch_update_peer_fault_mask(
+            self._handle, int(rank), bool(masked), _current_stream()
+        )
+
+    def clean_mask_buffer(self) -> None:
+        mori_cpp.launch_clean_peer_fault_mask(self._handle, _current_stream())
+
+    def recover(self) -> None:
+        """Reset this rank's dispatch/combine handshake state after a fault.
+
+        Every live rank must call this with no dispatch or combine in flight,
+        before any of them resumes. The fault mask is left as it is.
+        """
+        mori_cpp.launch_fault_recovery(self._handle, _current_stream())
+
     def _allgather_with_token_num_padding(self, input, max_token_num):
         shape = list(input.shape)
 

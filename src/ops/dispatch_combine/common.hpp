@@ -60,6 +60,39 @@ inline __device__ int NullSendBufSlotOffset(const EpDispatchCombineConfig& confi
   return config.worldSize * config.MaxNumTokensToSendPerRank();
 }
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+// Spin until ready() holds for something peer `pe` writes. With a peer-wait timeout set, give up
+// once it expires and mark the peer in the fault mask; a peer that is already masked is not waited
+// on. Returns whether ready() held.
+template <typename ArgsT, typename Ready>
+inline __device__ bool WaitForPeer(const ArgsT& args, int pe, Ready ready) {
+  if (args.peerWaitTimeoutTicks == 0) {
+    while (!ready()) {
+    }
+    return true;
+  }
+  if (__hip_atomic_load(args.peerFaultMask + pe, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0) {
+    return false;
+  }
+  const uint64_t deadline = static_cast<uint64_t>(wall_clock64()) + args.peerWaitTimeoutTicks;
+  while (!ready()) {
+    if (static_cast<uint64_t>(wall_clock64()) >= deadline) {
+      __hip_atomic_store(args.peerFaultMask + pe, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether tokens routed to `pe` must be dropped because the peer is masked.
+template <typename ArgsT>
+inline __device__ bool PeerMasked(const ArgsT& args, int pe) {
+  return args.peerWaitTimeoutTicks != 0 &&
+         __hip_atomic_load(args.peerFaultMask + pe, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) !=
+             0;
+}
+#endif  // __HIPCC__ || __CUDACC__
+
 // Partitions a loop over (numItems x dimSize) work across globalWarpNum warps.
 // When there are more warps than items, multiple warps collaborate on a single item
 // by splitting dimSize; when there are fewer warps, each warp handles multiple items.
