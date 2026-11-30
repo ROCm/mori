@@ -53,8 +53,6 @@ KernelDescriptor DescriptorFor(EpInterNodeKernel kind) {
       return {"dispatch_ll", "EpDispatchInterNodeV2LL_body", true};
     case EpInterNodeKernel::CombineSync:
       return {"combinesync", "EpCombineSync_body", false};
-    case EpInterNodeKernel::CombineSyncBarrier:
-      return {"combinesyncbarrier", "EpCombineSyncBarrier_body", false};
     case EpInterNodeKernel::Combine:
       return {"combine", "EpCombineInterNodeV2_body", true};
     case EpInterNodeKernel::CombineLL:
@@ -100,7 +98,13 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   // Only the ordinary Combine pass reads it; keeping it false elsewhere lets the
   // other passes share one compiled module across load-first and plain buckets.
   cfg.kernelCfg.combineLoadFirst = (kind == EpInterNodeKernel::Combine) && request.combineLoadFirst;
+  // Only the passes with cross-node traffic read it; the local ones (copystaging, combinesync,
+  // combineall) then share one module between atomic and atomic-free ops.
+  cfg.kernelCfg.noRdmaAtomics = request.noRdmaAtomics && DescriptorFor(kind).takesComm;
+  cfg.kernelCfg.windowUncached = request.windowUncached && (kind == EpInterNodeKernel::Combine ||
+                                                            kind == EpInterNodeKernel::CombineLL);
   cfg.asyncLlMode = request.asyncLlMode;
+  cfg.kernelCfg.combineQGroup = request.combineQGroup;
 
   cfg.waveSize = mori::jit::v2::WaveSizeForArch(arch);
 
@@ -131,11 +135,17 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
         "mori ep v2: asyncLlMode must be 0 (legacy), 1 (early), or "
         "2 (fused CTA receive)");
   }
+  if (request.noRdmaAtomics && family == EpInterNodeFamily::AsyncLL) {
+    throw std::runtime_error("mori ep v2: AsyncLL has no write-signalling (noRdmaAtomics) variant");
+  }
   if (cfg.asyncLlMode != 0 && family != EpInterNodeFamily::AsyncLL) {
     throw std::runtime_error("mori ep v2: asyncLlMode is only supported by AsyncLL plans");
   }
   if (cfg.asyncLlMode != 0 && cfg.kernelCfg.worldSize != cfg.kernelCfg.gpuPerNode) {
     throw std::runtime_error("mori ep v2: asyncLlMode > 0 requires a single-node SDMA plan");
+  }
+  if (cfg.kernelCfg.combineQGroup != 0 && family != EpInterNodeFamily::AsyncLL) {
+    throw std::runtime_error("mori ep v2: combineQGroup is only supported by AsyncLL plans");
   }
   if (request.asyncLlFusedRecvCtas < 0) {
     throw std::runtime_error("mori ep v2: asyncLlFusedRecvCtas must be >= 0");
@@ -287,12 +297,6 @@ mori::jit::v2::LaunchGeometry EpInterNodeGeometry(const EpInterNodeCfg& cfg,
       geometry.gridX = static_cast<unsigned>(cfg.mpCount);
       geometry.sharedBytes = 0;
       break;
-    case EpInterNodeKernel::CombineSyncBarrier:
-      // One wavefront, by construction: the barrier is a single-block fan-in.
-      geometry.gridX = 1;
-      geometry.blockX = static_cast<unsigned>(cfg.waveSize);
-      geometry.sharedBytes = 0;
-      break;
     case EpInterNodeKernel::Combine:
     case EpInterNodeKernel::CombineLL:
       geometry.gridX = static_cast<unsigned>(cfg.blockNum);
@@ -307,7 +311,7 @@ mori::jit::v2::LaunchGeometry EpInterNodeGeometry(const EpInterNodeCfg& cfg,
 }
 
 // ---------------------------------------------------------------------------
-// The eight Specs. Every one of them is the same three delegations.
+// The seven Specs. Every one of them is the same three delegations.
 // ---------------------------------------------------------------------------
 #define MORI_EP_INTERNODE_DEFINE_SPEC(ClassName, KIND)                \
   std::string ClassName::EntryName(const Cfg& cfg) {                  \
@@ -325,7 +329,6 @@ MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCopyToStagingSpec, CopyToStaging)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeDispatchSpec, Dispatch)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeDispatchLLSpec, DispatchLL)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineSyncSpec, CombineSync)
-MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineSyncBarrierSpec, CombineSyncBarrier)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineSpec, Combine)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineLLSpec, CombineLL)
 MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineAllSpec, CombineAll)
@@ -337,7 +340,7 @@ MORI_EP_INTERNODE_DEFINE_SPEC(EpInterNodeCombineAllSpec, CombineAll)
 }  // namespace mori
 
 // ===========================================================================
-// Plan registration. Eight kernels, one Cfg, one Request, one Args schema --
+// Plan registration. Seven kernels, one Cfg, one Request, one Args schema --
 // the only thing that differs is which Spec and which geometry.
 // ===========================================================================
 
@@ -354,7 +357,7 @@ mori::ops::v2::EpInterNodeCfg EpInterNodeCfgFromFields(const mori::jit::v2::Fiel
     using mori::jit::v2::WireAssign;
     if (fields.Has(name)) WireAssign(slot, fields.Get(name, 0));
   });
-  return MakeEpInterNodeCfg(mori::jit::v2::GetToolchain().arch, request, kind);
+  return MakeEpInterNodeCfg(mori::jit::v2::ActiveArch(), request, kind);
 }
 
 // No C++-side AOT: a precompiled entry only helps if it renders the Cfg a live
@@ -378,8 +381,6 @@ MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_copystaging, EpInterNodeCopyToStaging
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_dispatch, EpInterNodeDispatchSpec, Dispatch)
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_dispatch_ll, EpInterNodeDispatchLLSpec, DispatchLL)
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_combinesync, EpInterNodeCombineSyncSpec, CombineSync)
-MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_combinesyncbarrier, EpInterNodeCombineSyncBarrierSpec,
-                              CombineSyncBarrier)
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_combine, EpInterNodeCombineSpec, Combine)
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_combine_ll, EpInterNodeCombineLLSpec, CombineLL)
 MORI_EP_INTERNODE_DEFINE_PLAN(ep_internode_combineall, EpInterNodeCombineAllSpec, CombineAll)

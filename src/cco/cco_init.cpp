@@ -72,10 +72,8 @@ struct vmmProcessLock {
 // one that most needs to say so. ERROR, not WARN -- the default global level is
 // ERROR. Not fatal: a comm without SDMA is legal and every other path works.
 //
-// `asked` covers both ways of asking -- an explicit sdmaQueueCount and
-// MORI_ENABLE_SDMA -- because the count defaults to 0 and almost every caller
-// leaves it there. Nobody asking is the default configuration, and not wanting
-// SDMA is not an error, so that case stays silent.
+// `asked` is an explicit sdmaQueueCount > 0. A count of 0 does not want SDMA,
+// which is not an error, so that case stays silent.
 void ccoSdmaReportNoQueues(bool asked, int requestedChannels, const char* why) {
   if (!asked) return;
   MORI_SHMEM_ERROR(
@@ -86,13 +84,21 @@ void ccoSdmaReportNoQueues(bool asked, int requestedChannels, const char* why) {
 
 void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
 #if BUILD_CCO_SDMA
-  // Idempotent: first DevComm fixes the channel count; later ones reuse it.
+  // Idempotent: the first DevComm that asks fixes the channel count; later ones,
+  // including those that ask for 0, reuse it.
   if (comm->sdmaDevHandles != nullptr) {
     int want = std::min(requestedChannels, anvil::kMaxSdmaChannelsPerPair);
     if (want > 0 && want != comm->sdmaNumQueue) {
       MORI_SHMEM_WARN("sdmaQueueCount {} ignored; comm already has {}", requestedChannels,
                       comm->sdmaNumQueue);
     }
+    return;
+  }
+
+  // Only an explicit count creates queues; MORI_ENABLE_SDMA just permits them.
+  // Idle queues still cost: each KFD sdma_<gpu_id> read scans their registers.
+  if (requestedChannels <= 0) {
+    comm->sdmaNumQueue = 0;
     return;
   }
 
@@ -106,14 +112,13 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
   if (!(comm->ctx->IsSdmaEnabled() && anySdmaCapable)) {
     bool envOn = comm->ctx->IsSdmaEnabled();
     ccoSdmaReportNoQueues(
-        requestedChannels > 0 || envOn, requestedChannels,
+        true, requestedChannels,
         !envOn ? "MORI_ENABLE_SDMA is not enabled" : "no peer reports SDMA capability");
     comm->sdmaNumQueue = 0;
     return;
   }
 
-  // requestedChannels: reqs.sdmaQueueCount, 0 = env default. Adopt the count
-  // actually connected so device-side indexing stays in bounds.
+  // Adopt the count actually connected so device-side indexing stays in bounds.
   comm->ctx->EnsureSdmaTransport(requestedChannels);
   comm->sdmaNumQueue = comm->ctx->SdmaChannels();
 
@@ -148,7 +153,7 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
     }
   }
 #else
-  ccoSdmaReportNoQueues(requestedChannels > 0 || comm->ctx->IsSdmaEnabled(), requestedChannels,
+  ccoSdmaReportNoQueues(requestedChannels > 0, requestedChannels,
                         "this mori was built BUILD_CCO_SDMA=OFF");
   comm->sdmaNumQueue = 0;
 #endif  // BUILD_CCO_SDMA
@@ -182,12 +187,17 @@ ccoComm::~ccoComm() = default;
 
 static size_t AlignUp(size_t x, size_t align) { return (x + align - 1) & ~(align - 1); }
 
+// Host endpoints of each DevComm's QPs, keyed by its ibgda.endpoints, for ccoDevCommDestroy.
+static std::mutex gDevCommEpsMutex;
+static std::unordered_map<const void*, std::vector<application::RdmaEndpoint>> gDevCommEps;
+
 static constexpr size_t kMrPadThreshold = 2ULL << 30;
 static constexpr size_t kMrPadAlign = 2ULL << 20;
 
 // Symmetric-window VMM allocation type. Default = uncached (fine-grained),
 // matching mori-shmem's hipDeviceMallocUncached heap: P2P remote reads/writes
 // stay coherent over the fabric without coarse-grained L2 coherence handling.
+// HIP runtimes before 7.14 still place it in the cached pool (ccoWindowUncached).
 // Opt out with CCO_UNCACHED_WINDOW=0 (reverts to coarse-grained pinned memory).
 // MUST be used for BOTH the granularity query and the actual hipMemCreate so
 // the granularity matches the allocation.
@@ -509,8 +519,8 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
   MORI_SHMEM_TRACE("ccoCommCreate: rank={} worldSize={} groupId={}", comm->rank, comm->worldSize,
                    comm->groupId);
 
-  // Step 2: context (RDMA endpoints + transport-type negotiation).
-  comm->ctx = new application::Context(*comm->bootNet);
+  // Step 2: context (peer capabilities). NICs stay closed until a peer needs RDMA (below).
+  comm->ctx = new application::Context(*comm->bootNet, /*deferRdma=*/true);
   comm->defaultNumQpPerPe = comm->ctx->GetNumQpPerPe();
 
   // Cache the bound device once (used by topology detection below and later by
@@ -753,6 +763,8 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
 
   // Every peer is LSA-mapped on a single node, so windows need no MR until a FULL DevComm.
   comm->windowMrsEnabled = comm->lsaSize < comm->worldSize;
+  // Peers outside the LSA team are reached over RDMA; otherwise only a FULL DevComm opens the NIC.
+  if (comm->lsaSize < comm->worldSize) comm->ctx->EnsureRdmaTransport();
 
   MORI_SHMEM_INFO(
       "ccoCommCreate: rank={}/{} groupId={} flatBase={} perRankSize={} "
@@ -822,6 +834,18 @@ int ccoCommDestroy(ccoComm* comm) {
 /* ========================================================================== */
 /*                              ccoMemAlloc                                */
 /* ========================================================================== */
+
+// ROCm before 7.14 accepts hipMemAllocationTypeUncached for a VMM allocation but still places it in
+// the coarse-grained (cached) pool, so the request alone does not make the window uncached.
+static bool CcoRuntimeHonoursUncachedVmm() {
+  int version = 0;
+  return hipRuntimeGetVersion(&version) == hipSuccess && version >= 71400000;
+}
+
+int ccoWindowUncached() {
+  return CcoWindowAllocType() != hipMemAllocationTypePinned && CcoRuntimeHonoursUncachedVmm() ? 1
+                                                                                              : 0;
+}
 
 int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
   if (outPtr == nullptr) {
@@ -1696,6 +1720,8 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     MORI_SHMEM_TRACE("ccoDevCommCreate: single-node, CROSSNODE -> NONE");
     connType = CCO_GDA_CONNECTION_NONE;
   }
+  // FULL reaches LSA peers by NIC loopback; keyed on the requested type so all ranks open theirs.
+  if (reqs->gdaConnectionType == CCO_GDA_CONNECTION_FULL) comm->ctx->EnsureRdmaTransport();
 
   ccoDevComm hostShadow = {};
   hostShadow.rank = comm->rank;
@@ -1777,9 +1803,10 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     }
   }
 
+  std::vector<application::RdmaEndpoint> newEps;
   if (connType != CCO_GDA_CONNECTION_NONE && comm->ctx->RdmaTransportEnabled()) {
     // Collective: every rank must call CreateAdditionalEndpoints together.
-    auto newEps = comm->ctx->CreateAdditionalEndpoints(numQpPerPe, peerMask);
+    newEps = comm->ctx->CreateAdditionalEndpoints(numQpPerPe, peerMask);
     comm->ctx->ConnectAdditionalEndpoints(newEps, numQpPerPe, peerMask);
 
     // Note: post-Connect RTS verification via ibv_query_qp doesn't work for
@@ -1824,6 +1851,11 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     HIP_RUNTIME_CHECK(hipMemcpy(epsGpu, epsHost.data(), epsBytes, hipMemcpyHostToDevice));
   }
   ibgda.endpoints = epsGpu;
+  // Undoes the endpoints above when a later step fails.
+  auto releaseEndpoints = [&] {
+    comm->ctx->DestroyAdditionalEndpoints(newEps, numQpPerPe);
+    if (epsGpu) HIP_RUNTIME_CHECK(hipFree(epsGpu));
+  };
 
   // Resource window backing this DevComm's session state (IBGDA
   // signal/shadows/counter pool, LSA barrier inbox+state). signalBufOffset is
@@ -1905,7 +1937,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
   if (layout.totalSize > 0) {
     if (ccoMemAlloc(comm, layout.totalSize, &resourceWindowPtr) != 0) {
       MORI_SHMEM_ERROR("ccoDevCommCreate: resource window MemAlloc failed");
-      if (epsGpu) HIP_RUNTIME_CHECK(hipFree(epsGpu));
+      releaseEndpoints();
       return -1;
     }
     // resourceWindowPtr is fabric-exportable (ccoMemAlloc) — avoid hipMemset,
@@ -1914,7 +1946,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     if (ccoWindowRegister(comm, resourceWindowPtr, layout.totalSize, &resourceWindow) != 0) {
       MORI_SHMEM_ERROR("ccoDevCommCreate: resource window Register failed");
       (void)ccoMemFree(comm, resourceWindowPtr);
-      if (epsGpu) HIP_RUNTIME_CHECK(hipFree(epsGpu));
+      releaseEndpoints();
       return -1;
     }
     auto* base = static_cast<uint8_t*>(resourceWindowPtr);
@@ -1941,6 +1973,10 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
                                 sizeof(ccoWindowDevice), hipMemcpyDeviceToHost));
   }
   hostShadow.resourceWindow = resourceWindow;
+  if (epsGpu) {
+    std::lock_guard<std::mutex> lock(gDevCommEpsMutex);
+    gDevCommEps[epsGpu] = std::move(newEps);
+  }
 
   // GDA barrier handles point into ibgda.signalBuf; no resource-window bytes
   // consumed. Disabled handles stay {0,0}.
@@ -2001,7 +2037,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
   // handle was exported by the same process, so for SPMT we Allgather raw
   // VAs alongside IPC handles and pick per-peer based on SameProcessP2P.
   // (See shmem's SymmMemManager::Register for the same pattern.)
-  // Set up comm SDMA queues from reqs.sdmaQueueCount (0 = env default).
+  // Set up comm SDMA queues from reqs.sdmaQueueCount (0 = none).
   ccoSdmaSetupCommQueues(comm, reqs != nullptr ? reqs->sdmaQueueCount : 0);
 
   ccoSdmaContext& sdma = hostShadow.sdma;
@@ -2079,9 +2115,9 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
                   comm->rank, numWindows, signalCount, counterCount, (void*)resourceWindow);
 
   // Optional transport map dump, gated on MORI_CCO_LOG_TRANSPORT. Shows each
-  // peer's hardware capability (canP2P/canSDMA/canRDMA) alongside whether
-  // this DevComm has materialized resources for that transport — useful for
-  // verifying gdaConnectionType behavior end-to-end.
+  // peer's capability (canP2P/canSDMA/canRDMA; RDMA only once this comm has
+  // opened its NIC) alongside whether this DevComm has materialized resources
+  // for that transport — useful for verifying gdaConnectionType behavior end-to-end.
   if (const char* env = std::getenv("MORI_CCO_LOG_TRANSPORT")) {
     if (env[0] != '0') {
       const char* connTypeStr = "?";
@@ -2106,11 +2142,12 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
       // interleaving when ranks fork-write to the same stderr concurrently.
       std::string buf;
       buf.reserve(256 + 64 * comm->worldSize);
-      char line[160];
+      char line[192];
       snprintf(line, sizeof(line),
                "[cco] DevComm rank=%d/%d connType=%s — transport map "
-               "(CAP=hardware capability, ACT=materialized by this DevComm):\n",
-               comm->rank, comm->worldSize, connTypeStr);
+               "(CAP=capability, ACT=materialized by this DevComm%s):\n",
+               comm->rank, comm->worldSize, connTypeStr,
+               comm->ctx->GetRdmaContext() ? "" : "; NIC not opened, no peer needs RDMA");
       buf += line;
       buf += "  peer  | cap                | active\n";
       buf += "  ------+--------------------+--------------------\n";
@@ -2191,7 +2228,21 @@ int ccoDevCommDestroy(ccoComm* comm, ccoDevComm* devComm) {
   // QP endpoints array. signalBuf/Shadows/counterBuf are sub-pointers into
   // the resource window — they were freed above by ccoWindowDeregister +
   // ccoMemFree, so no separate hipFree needed.
-  if (ibgda.endpoints) HIP_RUNTIME_CHECK(hipFree(ibgda.endpoints));
+  if (ibgda.endpoints) {
+    std::vector<application::RdmaEndpoint> eps;
+    {
+      std::lock_guard<std::mutex> lock(gDevCommEpsMutex);
+      auto it = gDevCommEps.find(ibgda.endpoints);
+      if (it != gDevCommEps.end()) {
+        eps = std::move(it->second);
+        gDevCommEps.erase(it);
+      }
+    }
+    if (!eps.empty() && comm && comm->ctx) {
+      comm->ctx->DestroyAdditionalEndpoints(eps, ibgda.numQpPerPe);
+    }
+    HIP_RUNTIME_CHECK(hipFree(ibgda.endpoints));
+  }
 
   // SDMA pool cleanup. peerSignalPtrs is a GPU array of host-mapped peer
   // pointers — only the cross-process entries came from hipIpcOpenMemHandle

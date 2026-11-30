@@ -423,6 +423,7 @@ class PoolClient {
   std::pair<TransferRef, uint64_t> UserBufferRef(void* ptr, size_t size) const;
   TransferRef LocalUserBytes(void* ptr, size_t size) const;
   int PreferredNumaNodeFor(void* ptr, size_t size) const;
+  int SourceDeviceFor(const void* ptr, size_t size) const;
   // The NUMA node a write's source lives on: its GPU's, or the node its registered
   // host region was placed on; -1 when unknown.
   int SourceNumaHint(const void* src, size_t size) const;
@@ -1124,6 +1125,8 @@ class PoolClient {
     size_t result_index;
     const BatchGetItem* item;
     SlotPlan plan;
+    // Which copy the peer resolved (0 = unstamped, nothing to check).
+    uint64_t generation = 0;
     bool failed = false;
   };
 
@@ -1148,6 +1151,11 @@ class PoolClient {
                                std::vector<TransferItem>* items);
   void FinalizeRemoteGetEntries(std::vector<RemoteGetEntry>& entries, std::vector<bool>* results,
                                 bool recache_remote);
+  // Check-after-read: the peer's read lease is only a timer and may lapse
+  // while the RDMA read runs, so ask it whether each copy read is still the one
+  // it resolved.  Marks entries whose copy changed (or that cannot be
+  // confirmed) failed, so they become misses instead of another key's bytes.
+  void ValidateRemoteGetEntries(PeerConnection& peer, std::vector<RemoteGetEntry>& entries);
 
   // One posted-but-not-yet-waited remote read for a single peer; the scheduler
   // waits it later.  The lifetime contract that used to live here — statuses
