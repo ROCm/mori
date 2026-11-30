@@ -294,12 +294,6 @@ class MetricPublisher {
   void Publish(const std::string& source_id, const MetricLabels& source_labels,
                const std::vector<MetricSample>& samples, const Sink& sink);
 
-  // Drop every baseline.
-  void Reset() {
-    last_.clear();
-    last_hist_.clear();
-  }
-
   // Drop the baselines of one source.  Call it when the source goes away.
   void Forget(const std::string& source_id);
 
@@ -429,18 +423,12 @@ class Registry {
 
   // Period of the sampling thread now; 0 when there is none.
   int interval_ms() const { return interval_ms_.load(std::memory_order_relaxed); }
-  void SetIntervalMs(int ms);
 
   // The sampling in effect; the interval is this registry's thread's.
   Sampling GetSampling() const;
   // Changes the settings that are not negative and returns those in effect. A value out of
   // range changes nothing: `error`, when given, says what was wrong.
   Sampling SetSampling(int64_t ep, int64_t io, int64_t interval_ms, std::string* error = nullptr);
-
-  // GET or POST /sampling: the answer's body, and its HTTP status in `status`. `query` is what
-  // follows the '?', "ep=8&io=1".
-  std::string HandleSamplingRequest(const std::string& method, const std::string& query,
-                                    std::string* status);
 
   // The port being served, or -1.
   int port() const { return port_.load(std::memory_order_acquire); }
@@ -485,6 +473,13 @@ class Registry {
   void TickLocked();
   void Loop();
   void PushLoop();
+  void SetIntervalMs(int ms);
+  // GET or POST /sampling: the answer's body, and its HTTP status in `status`. `query` is what
+  // follows the '?', "ep=8&io=1".
+  std::string HandleSamplingRequest(const std::string& method, const std::string& query,
+                                    std::string* status);
+  static void RemoveTargetFileAtExit();
+  static void FlushPushAtExit();
   const std::string* PushHeadLocked(const std::string& name, const MetricLabels& labels,
                                     const char* le = nullptr);
   void KeepLocked(Stored& stored, std::size_t slot, double value, int64_t ts_ms);
@@ -505,7 +500,9 @@ class Registry {
   std::atomic<int> interval_ms_{0};
   std::unique_ptr<MetricSource> sampling_source_;
   std::string target_file_;
-  std::thread thread_;
+  // kSample runs Loop(), kPush runs PushLoop().  Filled in StartLocked(), joined in that order.
+  enum class ThreadRole { kSample, kPush };
+  std::map<ThreadRole, std::thread> threads_;
 
   // Push.  pending_, push_heads_ and heartbeat_ms_ are under mu_; a send holds
   // push_mu_ (never together with mu_).
@@ -514,12 +511,9 @@ class Registry {
   std::deque<std::string> push_heads_;
   int64_t heartbeat_ms_ = 0;
   std::mutex push_mu_;
-  std::thread push_thread_;
   std::atomic<uint64_t> push_sent_{0};
   std::atomic<uint64_t> push_dropped_{0};
   std::atomic<uint64_t> push_failures_{0};
-
-  friend struct RegistryForkAccess;
 };
 
 }  // namespace mori::metrics

@@ -462,21 +462,19 @@ std::string FileNamePart(const std::string& s) {
 
 }  // namespace
 
-// For a registry that may be an abandoned, inherited one: neither read takes its lock.
-struct RegistryForkAccess {
-  static pid_t Owner(const Registry* r) { return r->owner_pid_; }
-  static void RemoveTargetFile() {
-    Registry* r = g_target_owner.load(std::memory_order_acquire);
-    if (r == nullptr || r->owner_pid_ != getpid()) return;
-    if (!r->target_file_.empty()) ::unlink(r->target_file_.c_str());
-  }
-  static void FlushPushAtExit() {
-    Registry* r = g_instance.load(std::memory_order_acquire);
-    if (r == nullptr || r->owner_pid_ != getpid() || !r->pushing_) return;
-    r->Tick();
-    r->FlushPush(1000);
-  }
-};
+// At exit, for a registry that may be an abandoned, inherited one: neither takes its lock.
+void Registry::RemoveTargetFileAtExit() {
+  Registry* r = g_target_owner.load(std::memory_order_acquire);
+  if (r == nullptr || r->owner_pid_ != getpid()) return;
+  if (!r->target_file_.empty()) ::unlink(r->target_file_.c_str());
+}
+
+void Registry::FlushPushAtExit() {
+  Registry* r = g_instance.load(std::memory_order_acquire);
+  if (r == nullptr || r->owner_pid_ != getpid() || !r->pushing_) return;
+  r->Tick();
+  r->FlushPush(1000);
+}
 
 uint32_t EpSamplePeriod() { return Periods().ep.load(std::memory_order_relaxed); }
 
@@ -537,7 +535,7 @@ Registry& Registry::Instance() {
   const pid_t pid = getpid();
   Registry* current = g_instance.load(std::memory_order_acquire);
   // Decided without a lock: one inside an inherited registry may be held by a thread lost at fork.
-  while (current == nullptr || RegistryForkAccess::Owner(current) != pid) {
+  while (current == nullptr || current->owner_pid_ != pid) {
     auto* fresh = new Registry(Options::FromEnv());
     if (g_instance.compare_exchange_strong(current, fresh, std::memory_order_acq_rel)) {
       // The parent's registry is abandoned: its destructor would join a thread we never had.
@@ -568,8 +566,9 @@ Registry::~Registry() {
     stopping_ = true;
   }
   cv_.notify_all();
-  if (thread_.joinable()) thread_.join();
-  if (push_thread_.joinable()) push_thread_.join();
+  for (auto& [role, thread] : threads_) {
+    if (thread.joinable()) thread.join();
+  }
   FlushPush(1000);
   if (!target_file_.empty()) {
     ::unlink(target_file_.c_str());
@@ -652,11 +651,15 @@ void Registry::StartLocked() {
     src.source = sampling_source_.get();
     PublishLocked(src);
   }
-  if (options_.interval_ms > 0) thread_ = std::thread(&Registry::Loop, this);
+  if (options_.interval_ms > 0) {
+    threads_.emplace(ThreadRole::kSample, std::thread(&Registry::Loop, this));
+  }
   if (pushing_) {
-    if (options_.push_flush_ms > 0) push_thread_ = std::thread(&Registry::PushLoop, this);
+    if (options_.push_flush_ms > 0) {
+      threads_.emplace(ThreadRole::kPush, std::thread(&Registry::PushLoop, this));
+    }
     static std::once_flag once;
-    std::call_once(once, [] { std::atexit(&RegistryForkAccess::FlushPushAtExit); });
+    std::call_once(once, [] { std::atexit(&Registry::FlushPushAtExit); });
     MORI_METRICS_INFO("pushing metrics to {}: sampled every {} ms, sent every {} ms",
                       options_.push_url, options_.interval_ms, options_.push_flush_ms);
   }
@@ -723,7 +726,7 @@ void Registry::WriteTargetFileLocked() {
   }
   target_file_ = final_path;
   static std::once_flag once;
-  std::call_once(once, [] { std::atexit(&RegistryForkAccess::RemoveTargetFile); });
+  std::call_once(once, [] { std::atexit(&Registry::RemoveTargetFileAtExit); });
   g_target_owner.store(this, std::memory_order_release);
 }
 
