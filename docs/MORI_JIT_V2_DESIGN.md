@@ -173,7 +173,7 @@ hash = sha256(name $$ hipcc签名 $$ nic $$ flags $$ include哈希 $$ 源码文�
 ——赢家的内容一定字节相同，因为目录名就是内容哈希。
 
 `<arch>_<nic>` 只为人读，正确性不依赖它，两者都已在摘要里。**NIC 必须进 key**：intranode LSA 不链
-NIC 相关的东西，但设备侧 GDA 会——`libmori_cco_device.bc` 本身就按 arch+NIC 现编。NIC 是进程级事实，
+NIC 相关的东西，但设备侧 GDA 会——`ccoGda<P>` 的 provider 由 NIC 宏选定。NIC 是进程级事实，
 读 `MORI_DEVICE_NIC`（与 CMake、`python/mori/jit/config.py` 同一个权威），不在 JIT 层另做探测。
 
 > **纪律：凡是以二进制形式进入编译的东西，哈希它的字节，不是它的路径。**

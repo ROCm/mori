@@ -9,9 +9,9 @@ device implementation (`ccoGda<P, Mode>` / `ccoSdma`) is reused unchanged.
 ```
 CCO_DEVICE_FUNCTIONS (one scalar ABI table)
   ├─ FlyDSL: cco.DevComm(h).gda(0).put(...)
-  │    └─ link_extern(ffi(...), cov6 bitcode)
+  │    └─ link_extern(ffi(...), bitcode) + NIC parameters
   └─ Triton: mori.ir.triton.cco.gda_put_iw_inc(...)
-       └─ core.extern_elementwise(..., cov5 bitcode)
+       └─ core.extern_elementwise(..., bitcode) + NIC parameters
             └─ llvm.call @cco_gda_put__iw__inc
                  └─ ccoGda<P, Mode>::put<...>() / ccoSdma::put<...>()
 ```
@@ -29,9 +29,9 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
 | `_ffi` factory + `cco_struct` (handle keeps methods across `if`/`for`) | `flydsl/_internal.py` |
 | Buffer load/store with a cache policy that holds on every FlyDSL version | `flydsl/buffer.py` |
 | u32 signal-slot accessors (peer flags, rank-private epochs) | `flydsl/signals.py` |
-| How the `.bc` is located at runtime | `python/mori/cco/device/bitcode.py` (`find_cco_bitcode`) |
-| How the `.bc` is built (JIT, per arch+NIC+cov) | `bitcode.py::_jit_compile` (reuses `mori.jit`) |
-| How to prebuild the `.bc` manually | `tools/build_cco_bitcode.sh` |
+| How the `.bc` and its NIC parameters are located | `python/mori/cco/device/bitcode.py` (`find_cco_link_libs`) |
+| How the `.bc` is built (one per arch) | `bitcode.py::build_cco_bitcode`, on first use or ahead of time |
+| How to build the `.bc` ahead of time | `python -m mori.cco.device.aot --arch ...` (from a checkout: `tools/build_cco_bitcode.sh`) |
 | Runnable examples | `examples/cco/python/03..06_flydsl_*` |
 
 ## Key design points
@@ -56,8 +56,11 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
 - **Concrete status returns.** Side-effect wrappers return `int32` status 0.
   FlyDSL ignores it; Triton needs a concrete element return type for
   `extern_elementwise`, especially when an argument is a block value.
-- **Provider fixed at build time** via `CCO_GDA_BUILD_PROVIDER` (NIC macro) — one
-  `ccoGda<P, Mode>` per NIC, same as the C++ kernels / shmem bitcode.
+- **Provider and CCQE are link-time parameters.** The bitcode builds
+  `ccoGda<P, Mode>` for every provider and leaves two constants undefined
+  (`__mori_cco_gda_provider`, `__mori_ionic_ccqe`). A `nic_<name>.ll` linked
+  after the bitcode defines them, and the kernel compiler folds the wrappers to
+  that provider. One bitcode per GPU arch therefore serves every NIC.
 - **OO handles** (`DevComm/Window/Gda`) are method-carrying `fx.struct`s
   (`cco_struct`): build once, reuse across control flow. `Gda.ctx` and
   `Gda.doorbell` are `Constexpr` so the handle carries a single IR value; an op
@@ -118,8 +121,8 @@ pip install mpi4py "flydsl==0.4.0"     # mpi4py: bootstrap; flydsl: the device b
 
 After `pip install .` no `PYTHONPATH` / `LD_LIBRARY_PATH` / `MORI_CCO_BC` is
 needed — the libs are co-located in `site-packages/mori/` (RUNPATH `$ORIGIN`) and
-the device bitcode is JIT-compiled on first use (cached in `~/.mori/jit`, per
-arch+NIC+cov). The only run-time env var is the RDMA interface:
+the device bitcode is built on first use (cached in `~/.mori/jit`, per arch)
+unless it was built ahead of time. The only run-time env var is the RDMA interface:
 
 ```bash
 export MORI_SOCKET_IFNAME=<iface>      # e.g. enp159s0np0
@@ -129,10 +132,10 @@ mpirun -n 2 python examples/cco/python/03_flydsl_put/main.py
 
 See [`examples/cco/README.md`](https://github.com/ROCm/mori/blob/main/examples/cco/README.md) for the full
 run guide (Python + C++), including the two-node (`crossnode`) setup. To skip
-JIT, override with `MORI_CCO_BC=/path/to/libmori_cco_device.bc` or prebuild via
-`tools/build_cco_bitcode.sh`.
+the build on first use, run `python -m mori.cco.device.aot --arch <gfx...>` once
+(no GPU needed), or override with `MORI_CCO_BC=/path/to/libmori_cco_device.bc`.
 
-Triton uses code object version 5 and passes CCO state explicitly:
+Triton passes CCO state explicitly:
 
 ```python
 from mori.ir.triton import cco

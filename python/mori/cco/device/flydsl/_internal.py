@@ -47,7 +47,7 @@ except ImportError as e:  # optional dependency
         "cco FlyDSL bindings require FlyDSL. Install it with: pip install flydsl"
     ) from e
 
-from mori.cco.device.bitcode import find_cco_bitcode
+from mori.cco.device.bitcode import find_cco_link_libs
 
 
 # ── FFI factory ──
@@ -72,20 +72,32 @@ class _LazyExtern:
     def __init__(self, symbol, args, ret, pure=False):
         self._symbol, self._args, self._ret, self._pure = symbol, list(args), ret, pure
         self._fn = None
+        self._params = []
 
     def __call__(self, *args):
         if self._fn is None:
             ffi, link_extern = _load_flydsl()
+            bitcode, *self._params = find_cco_link_libs()
             self._fn = link_extern(
                 ffi(self._symbol, self._args, self._ret, is_pure=self._pure),
-                bitcode_path=find_cco_bitcode(),
+                bitcode_path=bitcode,
                 module_init_fn=None,
             )
-        return self._fn(*args)
+        out = self._fn(*args)  # registers the bitcode with the kernel being traced
+        # The NIC parameters go after it: a library is linked only for symbols
+        # already referenced, and it is the bitcode that references them.
+        if self._params:
+            from flydsl.compiler.kernel_function import CompilationContext
+
+            ctx = CompilationContext.get_current()
+            if ctx is not None:
+                for path in self._params:
+                    ctx.add_link_lib(path)
+        return out
 
 
 def _ffi(symbol, args, ret, pure=False):
-    """Lazy ``link_extern(ffi(...), bitcode_path=libmori_cco_device.bc)``."""
+    """Lazy ``link_extern(ffi(...), bitcode_path=libmori_cco_device.bc)`` plus its NIC parameters."""
     return _LazyExtern(symbol, args, ret, pure=pure)
 
 

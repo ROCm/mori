@@ -441,35 +441,23 @@ def test_flydsl_gda_doorbell_picks_symbols(monkeypatch):
         handles.DevComm.gda(None, 0, doorbell=3)
 
 
-def test_cco_bitcode_cache_key_follows_ccqe(monkeypatch, tmp_path):
-    """-DIONIC_CCQE changes the bitcode, so each mode gets its own cache dir."""
-    from types import SimpleNamespace
-
-    import mori.jit.cache as jit_cache
-    import mori.jit.config as jit_config
-    import mori.jit.core as jit_core
+def test_cco_bitcode_is_shared_and_the_nic_picks_the_parameters(monkeypatch, tmp_path):
+    """One bitcode for every NIC and CCQE mode; that only selects the module linked after it."""
     from mori.cco.device import bitcode
 
-    repo = Path(__file__).resolve().parents[3]
-    monkeypatch.setattr(jit_config, "get_mori_source_root", lambda: repo)
-    monkeypatch.setattr(
-        jit_config, "detect_build_config", lambda: SimpleNamespace(arch="gfx950")
-    )
-    monkeypatch.setattr(jit_config, "detect_nic_type", lambda: "ionic")
-    monkeypatch.setattr(bitcode, "_sdma_enabled", lambda: False)
-    keys = []
-
-    def fake_cache_dir(arch, paths, nic, profiler=False, *, cov=None, ccqe=False):
-        keys.append(ccqe)
-        cache_dir = tmp_path / f"{arch}_{nic}_cov{cov}_ccqe{int(ccqe)}"
-        cache_dir.mkdir(exist_ok=True)
-        (cache_dir / bitcode._BC_FILENAME).write_bytes(b"")  # cached: nothing compiles
-        return cache_dir
-
-    monkeypatch.setattr(jit_cache, "get_cache_dir", fake_cache_dir)
-    paths = []
-    for ccqe in (True, False):
-        monkeypatch.setattr(jit_core, "is_ccqe_enabled", lambda on=ccqe: on)
-        paths.append(bitcode._jit_compile(6))
-    assert keys == [True, False]
-    assert None not in paths and paths[0] != paths[1]
+    for name in bitcode._NIC_PARAMS:
+        (tmp_path / f"nic_{name}.ll").write_text("")
+    bc = tmp_path / bitcode._BC_FILENAME
+    bc.write_bytes(b"")
+    monkeypatch.setenv("MORI_CCO_BC", str(bc))
+    libs = []
+    for nic in ("ionic_ccqe", "ionic", "bnxt"):
+        monkeypatch.setenv("MORI_CCO_NIC", nic)
+        monkeypatch.setattr(bitcode, "_cached_libs", None)
+        libs.append(bitcode.find_cco_link_libs())
+    assert {pair[0] for pair in libs} == {str(bc)}
+    assert [Path(pair[1]).name for pair in libs] == [
+        "nic_ionic_ccqe.ll",
+        "nic_ionic.ll",
+        "nic_bnxt.ll",
+    ]
