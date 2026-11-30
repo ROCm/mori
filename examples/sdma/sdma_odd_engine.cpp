@@ -22,19 +22,20 @@
 //
 // EXPERIMENTAL: can a GPU kernel start a copy on an ODD SDMA engine?
 //
-// One GPU, one queue per engine, a device-posted COPY + FENCE on each. On a
-// driver without ee1379e6d7da an odd engine's first queues get a doorbell that
-// is not 32B aligned, the kernel's write lands on the previous engine, and the
-// copy never starts -- the same doorbell value written by the host then starts
-// it. MORI_SDMA_ALIGN_DEVICE_DOORBELL=1 makes SdmaQueue burn those queues until
-// the doorbell is aligned, which is what this example checks:
+// One GPU, queues on the given engines, a device-posted COPY + FENCE on each. On a
+// driver without ee1379e6d7da an odd engine's first queues get a doorbell whose 32 B
+// block belongs to the previous engine, the kernel's write lands there, and the copy
+// never starts -- the same doorbell value written by the host then starts it. Each
+// queue is checked against anvil::KernelCanRingSdmaDoorbell, and then connect() must
+// give a peer link only queues a kernel can ring, with or without
+// MORI_SDMA_ALIGN_DEVICE_DOORBELL=1 (which lets it use the link's odd engine there):
 //
 //   sdma_odd_engine                             # as KFD hands the queues out
 //   MORI_SDMA_ALIGN_DEVICE_DOORBELL=1 sdma_odd_engine
 //
 // usage: sdma_odd_engine [engines, default 0,1,2,3,4,5] [queues per engine,
 //                         default 1] [hip device, default 0]
-// Exits nonzero if a queue that should run does not, or if a copy lands wrong.
+// Exits nonzero if a queue the rule accepts does not run, or if a copy lands wrong.
 
 #include <hip/hip_runtime.h>
 
@@ -48,6 +49,7 @@
 #include <vector>
 
 #include "mori/application/transport/sdma/anvil.hpp"
+#include "mori/application/transport/sdma/sdma_doorbell.hpp"
 #include "mori/application/utils/check.hpp"
 #include "mori/utils/env_utils.hpp"
 
@@ -112,7 +114,8 @@ int main(int argc, char** argv) {
 
   printf("MORI_SDMA_ALIGN_DEVICE_DOORBELL=%d, device %d, %zu B self-copy\n", fixOn ? 1 : 0, device,
          kCopyBytes);
-  printf("%-6s %-18s %-7s %-10s %s\n", "eng/ch", "doorbell", "db%32", "device", "host rings it");
+  printf("%-6s %-18s %-7s %-6s %-10s %s\n", "eng/ch", "doorbell", "db%32", "rule", "device",
+         "host rings it");
 
   int failures = 0;
   uint32_t value = 0;
@@ -122,7 +125,7 @@ int main(int argc, char** argv) {
     CHECK_HIP_ERROR(
         hipMemcpy(&handle, queue.deviceHandle(), sizeof(handle), hipMemcpyDeviceToHost));
     const uintptr_t db = reinterpret_cast<uintptr_t>(handle.doorbell);
-    const bool aligned = (db % 32) == 0;
+    const bool ringable = anvil::KernelCanRingSdmaDoorbell(db);
 
     CHECK_HIP_ERROR(hipMemsetD8(reinterpret_cast<hipDeviceptr_t>(dstBuf), 0, kCopyBytes));
     ++value;
@@ -152,19 +155,20 @@ int main(int argc, char** argv) {
       copied = got.front() == 0x5a && got.back() == 0x5a;
     }
 
-    printf("%-6s 0x%-16lx %-7lu %-10s %s%s\n", label, (unsigned long)db, (unsigned long)(db % 32),
-           ran ? "OK" : "STUCK", afterHost, (*flag == value && !copied) ? "  (BAD DATA)" : "");
+    printf("%-6s 0x%-16lx %-7lu %-6s %-10s %s%s\n", label, (unsigned long)db,
+           (unsigned long)(db % 32), ringable ? "ok" : "no", ran ? "OK" : "STUCK", afterHost,
+           (*flag == value && !copied) ? "  (BAD DATA)" : "");
 
-    // With the fix on every queue must run, aligned or not: past an engine's
-    // first 32B boundary the alignment of the doorbell no longer matters.
-    if ((fixOn || aligned) && !ran) ++failures;
+    // A queue the rule rejects may still run now and then, so only its misses count.
+    if (ringable && !ran) ++failures;
     if (*flag == value && !copied) ++failures;
   };
 
-  // All kept alive to the end: the second queue of an engine is the interesting
-  // one (the burn must not repeat per queue), a destroyed queue hands its
-  // doorbell slot straight back, and holding them lets `<odd engine> 4` leave
-  // the engine full, which is what makes connect() below take its fallback.
+  // All kept alive to the end: a destroyed queue hands its doorbell slot straight
+  // back. Holding them shapes connect() below when its link uses that odd engine:
+  // `<odd engine> 4` holds the slots a kernel cannot ring, so connect() gets a good
+  // one without parking; `<odd engine> 8` fills the engine, so it falls back to the
+  // even engine.
   std::vector<std::unique_ptr<anvil::SdmaQueue>> queues;
   for (uint32_t e : engines) {
     const size_t first = queues.size();
@@ -174,8 +178,8 @@ int main(int argc, char** argv) {
       testQueue(std::to_string(e).c_str(), *queues[i], dst);
   }
 
-  // The real path: connect() picks the engines, creates the channels and hands
-  // the burned doorbell slots back. The channels must still run after that.
+  // The real path: connect() picks the engines and creates the channels. Every
+  // channel must pass the rule and run, whether or not odd engines are enabled.
   int peerCount = 0;
   CHECK_HIP_ERROR(hipGetDeviceCount(&peerCount));
   if (peerCount > 1) {
@@ -197,6 +201,7 @@ int main(int argc, char** argv) {
         ++failures;
         continue;
       }
+      if (!anvil::KernelCanRingSdmaDoorbell(q->doorbellAddress())) ++failures;
       testQueue(("ch" + std::to_string(c)).c_str(), *q, peerDst);
     }
   }
