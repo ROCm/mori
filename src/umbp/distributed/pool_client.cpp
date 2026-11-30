@@ -3307,19 +3307,6 @@ void FillReadRanges(const std::vector<void*>& dsts, const std::vector<size_t>& s
   for (size_t r = 0; r < dsts.size(); ++r) out->push_back({dsts[r], sizes[r], offsets[r]});
 }
 
-// [first byte, last byte) of a key's ranges: what a staging medium needs to read.
-ObjectExtent ReadExtent(const std::vector<size_t>& sizes, const std::vector<size_t>& offsets) {
-  uint64_t lo = std::numeric_limits<uint64_t>::max();
-  uint64_t hi = 0;
-  for (size_t r = 0; r < sizes.size() && r < offsets.size(); ++r) {
-    if (sizes[r] == 0) continue;
-    lo = std::min<uint64_t>(lo, offsets[r]);
-    hi = std::max<uint64_t>(hi, static_cast<uint64_t>(offsets[r]) + sizes[r]);
-  }
-  if (hi <= lo) return ObjectExtent{};  // nothing to read: let the medium decide
-  return ObjectExtent{lo, hi - lo};
-}
-
 // Moves a key's ranges onto the window its resolve staged, if it staged only
 // part of the object.  False if any range falls outside that window.
 bool RebaseRangesOntoCoveredWindow(const ResolvedEntry& resolved,

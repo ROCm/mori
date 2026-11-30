@@ -577,31 +577,36 @@ TEST(HbmCopyEngine, PagedGatherLeavesSplitPagesForFallback) {
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
   if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
   constexpr size_t kPage = 8192;
+  constexpr size_t kReadBytes = 64;
+  constexpr size_t kRegistrationSplit = kPage + kPage / 2;
+  constexpr size_t kCrossPageOffset = kPage - kReadBytes / 2;
+  constexpr size_t kLastPageOffset = 2 * kPage + 1;  // Exercise an unaligned read.
   AlignedBuffer host(3 * kPage);
-  for (size_t i = 0; i < host.size(); ++i) host.data()[i] = static_cast<char>(i / kPage + 1);
+  for (size_t i = 0; i < host.size(); ++i) host.data()[i] = static_cast<char>(i + i / kPage);
   PageBackend backend(TierType::DRAM, kPage,
                       PageBackend::TierConfig{{host.size()}, {{}}, {host.data()}},
                       std::chrono::seconds(30));
   HbmCopyEngine engine;
-  // Object 0's second page crosses the registration cut; object 1 is valid.
-  engine.AddHostGatherRegion(host.data(), kPage + 4096);
-  engine.AddHostGatherRegion(host.data() + kPage + 4096, kPage + 4096);
+  // Object 0 reads across the split page; object 1 only reads its last page.
+  engine.AddHostGatherRegion(host.data(), kRegistrationSplit);
+  engine.AddHostGatherRegion(host.data() + kRegistrationSplit, host.size() - kRegistrationSplit);
   DevicePair pair(0, 0);
   auto* dst = static_cast<char*>(pair.Dst().host_ptr);
   std::vector<ResolvedEntry> resolved(2);
   resolved[0].pages = {{0, 0}, {0, 1}};
-  resolved[1].pages = {{0, 2}};
+  resolved[1].pages = {{0, 0}, {0, 1}, {0, 2}};
   auto copy = [&](std::vector<size_t>& candidates) {
-    return engine.CopyPagedRanges(backend, candidates, resolved, {{dst}, {dst + 64}}, {{64}, {64}},
-                                  {{0}, {0}}, 0);
+    return engine.CopyPagedRanges(backend, candidates, resolved, {{dst}, {dst + kReadBytes}},
+                                  {{kReadBytes}, {kReadBytes}},
+                                  {{kCrossPageOffset}, {kLastPageOffset}}, 0);
   };
   std::vector<size_t> candidates = {0, 1};
   const auto before = DeviceGatherLaunchCount();
   ASSERT_EQ(copy(candidates), std::optional<bool>{true});
   EXPECT_EQ(candidates, std::vector<size_t>({1}));
   EXPECT_EQ(DeviceGatherLaunchCount(), before + 1);
-  std::vector<char> actual(128), expected(128, 0);
-  std::memcpy(expected.data() + 64, host.data() + 2 * kPage, 64);
+  std::vector<char> actual(2 * kReadBytes), expected(2 * kReadBytes, 0);
+  std::memcpy(expected.data() + kReadBytes, host.data() + kLastPageOffset, kReadBytes);
   ASSERT_EQ(hipMemcpy(actual.data(), dst, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
   EXPECT_EQ(actual, expected);
   candidates = {0};

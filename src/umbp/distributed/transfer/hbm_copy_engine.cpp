@@ -500,7 +500,9 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
   std::vector<const void*> page_addresses;
   size_t page_count = 0, range_count = 0;
   for (size_t i : candidates) {
-    page_count += resolved[i].pages.size();
+    const auto extent = ReadExtent(sizes[i], offsets[i]);
+    if (extent.length != 0)
+      page_count += (extent.offset + extent.length - 1) / page_size - extent.offset / page_size + 1;
     range_count += sizes[i].size();
   }
   object_page_offsets.reserve(candidates.size());
@@ -511,14 +513,19 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
     const size_t object_index = object_page_offsets.size();
     const size_t first_page = page_addresses.size();
     const auto& pages = resolved[i].pages;
-    for (const auto& page : pages) {
+    const auto extent = ReadExtent(sizes[i], offsets[i]);
+    const size_t page_begin = extent.offset / page_size;
+    const size_t page_end =
+        extent.length != 0 ? (extent.offset + extent.length - 1) / page_size + 1 : page_begin;
+    for (size_t p = page_begin; p < page_end; ++p) {
+      const auto& page = pages[p];
       const auto buffer = backend.BufferRef(page.buffer_index);
       const auto* source = static_cast<const char*>(buffer.host_ptr) + page.page_index * page_size;
       const void* address = HostRegionDeviceAddress(source, page_size, device);
       if (!address || reinterpret_cast<uintptr_t>(address) % 16 != 0) break;
       page_addresses.push_back(address);
     }
-    if (page_addresses.size() - first_page != pages.size()) {
+    if (page_addresses.size() - first_page != page_end - page_begin) {
       page_addresses.resize(first_page);
       continue;
     }
@@ -526,7 +533,8 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
     object_page_offsets.push_back(first_page);
     for (size_t j = 0; j < sizes[i].size(); ++j) {
       if (sizes[i][j] != 0)
-        ranges.push_back({dsts[i][j], object_index, offsets[i][j], sizes[i][j]});
+        ranges.push_back(
+            {dsts[i][j], object_index, offsets[i][j] - page_begin * page_size, sizes[i][j]});
     }
   }
   candidates.resize(copied_count);

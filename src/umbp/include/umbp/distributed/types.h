@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -63,6 +64,20 @@ struct ObjectExtent {
   uint64_t offset = 0;
   uint64_t length = 0;
 };
+
+// [first byte, last byte) of nonempty ranges; an empty extent means no ranges.
+inline ObjectExtent ReadExtent(const std::vector<size_t>& sizes,
+                               const std::vector<size_t>& offsets) {
+  uint64_t lo = std::numeric_limits<uint64_t>::max();
+  uint64_t hi = 0;
+  for (size_t r = 0; r < sizes.size() && r < offsets.size(); ++r) {
+    if (sizes[r] == 0) continue;
+    lo = std::min<uint64_t>(lo, offsets[r]);
+    hi = std::max<uint64_t>(hi, static_cast<uint64_t>(offsets[r]) + sizes[r]);
+  }
+  if (hi <= lo) return ObjectExtent{};
+  return ObjectExtent{lo, hi - lo};
+}
 
 struct TierCapacity {
   uint64_t total_bytes = 0;

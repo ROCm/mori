@@ -205,7 +205,10 @@ owned by MORI-IO (`src/io/rdma/common.cpp`).
 `UMBP_FUSED_PAGED_GATHER=1` enables a local DRAM-to-GPU restore path that
 passes resolved pages and requested ranges directly to a HIP kernel. The
 kernel computes page fragments while copying, bypassing CPU transfer-item
-and transfer-plan construction. Default: off; cached on first ranged restore.
+and transfer-plan construction. Only the page window from the first to the
+last requested byte of each object is translated and uploaded; range offsets
+are rebased onto that window. Gaps between requested ranges remain in the
+window. Default: off; cached on first ranged restore.
 For standalone mode set it on the UMBP server, not just the Python client.
 
 The kernel requires one DRAM backend, a common page size, complete local
