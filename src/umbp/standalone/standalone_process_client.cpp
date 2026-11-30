@@ -941,9 +941,8 @@ bool StandaloneProcessClient::RegisterMemory(uintptr_t ptr, size_t size,
 
 bool StandaloneProcessClient::RegisterDeviceMemory(uintptr_t ptr, size_t size, int device_id) {
   if (ptr == 0 || size == 0) return false;
-  // A HIP GEM allocator buffer (mori.io.HipGemAllocator) has neither an allocation range
-  // HIP knows nor an IPC handle; the server maps it through its dma-buf instead. Its
-  // device comes from the allocator: HIP reports imported memory as device 0's.
+  // A HIP GEM allocator buffer (mori.io.HipGemAllocator) has no IPC handle; the server
+  // maps it through its dma-buf instead, on the device the allocator recorded for it.
   mori::application::HipGemBuffer gem;
   if (mori::application::HipGemLookup(reinterpret_cast<void*>(ptr), &gem, /*wantFd=*/true)) {
     return RegisterGemDeviceMemory(ptr, size, reinterpret_cast<uintptr_t>(gem.base), gem.size,
