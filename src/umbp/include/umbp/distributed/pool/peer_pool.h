@@ -132,8 +132,10 @@ class PeerPool {
                                               const std::vector<ObjectExtent>* extents = nullptr);
   // Existence only, in request order. Cheaper than BatchResolve, which
   // heap-copies the page vector of every key it finds -- work an existence
-  // check discards. Takes no read lease, but renews recency: a client looks
-  // keys up to load them next, and evicting them in between fails that load.
+  // check discards. Changes nothing, not even recency: a client looks up far
+  // more than it loads (a hybrid model asks for its state at every boundary and
+  // loads one), so renewing what a lookup finds keeps what is never read over
+  // what is. A client that goes on to load keys touches them (IUMBPClient::BatchTouchAndCheck).
   std::vector<bool> BatchContains(const std::vector<std::string>& keys);
   // Copies keys held on SSD into DRAM of the same tier, else of a tier above, so
   // the coming read is served from DRAM. The SSD copy stays, and the oldest

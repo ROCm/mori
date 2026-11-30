@@ -72,6 +72,7 @@ class StandaloneProcessClient : public IUMBPClient {
   size_t BatchExistsConsecutive(const std::vector<std::string>& keys) const override;
   size_t BatchPrefetch(const std::vector<std::string>& keys) override;
   size_t BatchTouch(const std::vector<std::string>& keys) override;
+  std::vector<bool> BatchTouchAndCheck(const std::vector<std::string>& keys) override;
 
   void ConfigureKvIndexer(const KvIndexerConfig& config) override;
 
@@ -136,6 +137,9 @@ class StandaloneProcessClient : public IUMBPClient {
 
   mutable std::shared_mutex op_mutex_;
   std::atomic<bool> closing_{false};
+  // The server answered BatchTouchAndCheck UNIMPLEMENTED: it predates it, so
+  // later calls answer unknown without asking again.
+  std::atomic<bool> touch_and_check_unimplemented_{false};
   bool closed_ = false;
   UMBPDeploymentMode backend_mode_ = UMBPDeploymentMode::StandaloneProcess;
   bool supports_ranged_io_ = false;

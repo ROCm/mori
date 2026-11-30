@@ -873,6 +873,35 @@ size_t StandaloneProcessClient::BatchTouch(const std::vector<std::string>& keys)
   return status.ok() ? static_cast<size_t>(resp.count()) : 0;
 }
 
+std::vector<bool> StandaloneProcessClient::BatchTouchAndCheck(
+    const std::vector<std::string>& keys) {
+  if (closing_ || keys.empty() || touch_and_check_unimplemented_) return {};
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return {};
+  grpc::ClientContext ctx;
+  // On the caller's lookup path, so under the lookup deadline.
+  SetLookupDeadline(&ctx, standalone_config_.lookup_timeout_ms);
+  ::umbp::BatchKeysRequest req;
+  for (const auto& key : keys) req.add_keys(key);
+  ::umbp::BatchBoolResponse resp;
+  const grpc::Status status = stub_->BatchTouchAndCheck(&ctx, req, &resp);
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+    if (!touch_and_check_unimplemented_.exchange(true)) {
+      MORI_UMBP_WARN(
+          "[StandaloneProcessClient] server {} predates BatchTouchAndCheck; callers look up "
+          "instead",
+          address_);
+    }
+    return {};
+  }
+  if (!status.ok()) {
+    WarnLookupFailure("BatchTouchAndCheck", status, standalone_config_.lookup_timeout_ms);
+    return {};
+  }
+  if (resp.ok_size() != static_cast<int>(keys.size())) return {};
+  return std::vector<bool>(resp.ok().begin(), resp.ok().end());
+}
+
 bool StandaloneProcessClient::Clear() {
   SimCall call(sim_trace_.get(), "clear", 0, 0);
   if (closing_) return call.Result(true);

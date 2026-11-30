@@ -5277,12 +5277,19 @@ size_t PoolClient::BatchPrefetch(const std::vector<std::string>& keys) {
 
 std::vector<bool> PoolClient::BatchExists(const std::vector<std::string>& keys) {
   if (!initialized_ || keys.empty()) return std::vector<bool>(keys.size(), false);
+  std::vector<bool> out;
+  // A failed master lookup leaves the keys this node does not hold false.
+  (void)ExistsInPool(keys, &out);
+  return out;
+}
 
+bool PoolClient::ExistsInPool(const std::vector<std::string>& keys, std::vector<bool>* answer) {
+  std::vector<bool>& out = *answer;
   // Local-first: this node's own backends answer conclusively for the keys they
   // hold, so a batch that is entirely local needs no master round trip at all.
   // The misses are NOT conclusive -- a peer may hold them -- so they still go to
   // the master, and only they do.
-  std::vector<bool> out(keys.size(), false);
+  out.assign(keys.size(), false);
   std::vector<std::string> unknown;
   std::vector<size_t> unknown_indices;
   if (config_.local_first) {
@@ -5300,7 +5307,7 @@ std::vector<bool> PoolClient::BatchExists(const std::vector<std::string>& keys) 
         unknown_indices.push_back(i);
       }
     }
-    if (unknown.empty()) return out;
+    if (unknown.empty()) return true;
   } else {
     unknown = keys;
     unknown_indices.resize(keys.size());
@@ -5309,18 +5316,18 @@ std::vector<bool> PoolClient::BatchExists(const std::vector<std::string>& keys) 
 
   // With no master this node is the whole cluster, so what it does not hold
   // does not exist.  `out` already carries that answer.
-  if (!HasMaster()) return out;
+  if (!HasMaster()) return true;
 
   std::vector<bool> remote;
   auto status = master_client_->BatchLookup(unknown, &remote);
   // A lookup failure must not downgrade a local hit to a miss: the local half of
   // the answer did not depend on the RPC.  Only the keys we could not answer
-  // ourselves fall back to false.
-  if (!status.ok() || remote.size() != unknown.size()) return out;
+  // ourselves stay false, and the caller hears the answer is incomplete.
+  if (!status.ok() || remote.size() != unknown.size()) return false;
   for (size_t j = 0; j < unknown_indices.size(); ++j) {
     if (remote[j]) out[unknown_indices[j]] = true;
   }
-  return out;
+  return true;
 }
 
 size_t PoolClient::BatchTouch(const std::vector<std::string>& keys) {
@@ -5359,6 +5366,18 @@ bool PoolClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
         "master");
   }
   return true;
+}
+
+std::vector<bool> PoolClient::BatchTouchAndCheck(const std::vector<std::string>& keys) {
+  if (!initialized_ || keys.empty()) return {};
+  // Touch first: a key that survives to the existence check below has already
+  // moved to the recent end, so the answer holds for longer than a lookup's.
+  BatchTouch(keys);
+  // False must mean gone: a key a failed master lookup could not answer for
+  // is unknown, so the whole answer is.
+  std::vector<bool> out;
+  if (!ExistsInPool(keys, &out)) return {};
+  return out;
 }
 
 // ---------------------------------------------------------------------------

@@ -368,6 +368,13 @@ bool DistributedClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
   return pool_client_->SetLocalEvictionHooks(std::move(hooks));
 }
 
+std::vector<bool> DistributedClient::BatchTouchAndCheck(const std::vector<std::string>& keys) {
+  if (closing_ || keys.empty()) return {};
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return {};
+  return pool_client_->BatchTouchAndCheck(keys);
+}
+
 // ---------------------------------------------------------------------------
 // RegisterMemory / DeregisterMemory
 // ---------------------------------------------------------------------------
