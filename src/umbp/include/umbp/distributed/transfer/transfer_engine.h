@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <stdexcept>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -33,6 +34,14 @@
 #include "umbp/distributed/types.h"
 
 namespace mori::umbp {
+
+// The caller's buffers may still be used by a peer. This must never become a
+// cache miss: keep their registrations and ownership until the peer is drained.
+class TransferCompletionUnknown : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
 
 // ---------------------------------------------------------------------------
 //  The transfer layer (design doc §4)
@@ -174,6 +183,12 @@ class MemoryRegistrar {
   // still gets a usable local-only endpoint rather than a failure.
   virtual TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
                                      int device) = 0;
+
+  // Native L1 imported arenas cannot be re-exported by HIP. Adopt the original
+  // owner token while assigning an identity in this process's engine.
+  virtual TransferRef RegisterFabricMemory(void*, size_t, int, const mori::io::MemoryDesc&) {
+    return {};
+  }
 
   // Register an O_DIRECT file range so a file engine can move it directly
   // between the drive and device memory, returning a File TransferRef with the

@@ -72,6 +72,8 @@ class CompositeTransferEngine final : public TransferEngine {
   // registration outright and returns a File ref carrying its handle.  Invalid
   // when no file engine is configured.
   TransferRef RegisterFile(int fd, uint64_t offset, uint64_t size) override;
+  TransferRef RegisterFabricMemory(void* base, size_t size, int device,
+                                   const mori::io::MemoryDesc& exported) override;
   void Deregister(const TransferRef& ref) override;
 
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override;

@@ -20,6 +20,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "umbp/standalone/l1_backing_store.h"
+#include "umbp/distributed/transfer/transfer_engine.h"
+#include "umbp/l1/l1_fabric.h"
+
 
 #include <cstdint>
 #include <map>
@@ -33,10 +36,12 @@ namespace {
 
 class ClientL1BackingStore final : public l1::BackingStore {
  public:
-  ClientL1BackingStore(IUMBPClient* client, mori::io::MemoryLocationType location)
-      : client_(client), location_(location) {}
+  ClientL1BackingStore(IUMBPClient* client, mori::io::MemoryLocationType location,
+                       MemoryRegistration registration)
+      : client_(client), location_(location), registration_(registration) {}
 
-  bool AddMemory(void* base, uint64_t bytes, int device, std::string* error) override {
+  bool AddMemory(void* base, uint64_t bytes, int device, std::string* error,
+                 const l1::ExternalMemory* external = nullptr) override {
     std::lock_guard<std::mutex> lock(mutex_);
     // Two pools over one allocation register it once and keep it until both
     // have gone: the store holds one region per base address.
@@ -50,9 +55,17 @@ class ClientL1BackingStore final : public l1::BackingStore {
       return true;
     }
     const bool gpu = location_ == mori::io::MemoryLocationType::GPU;
-    if (!client_->RegisterMemory(reinterpret_cast<uintptr_t>(base), static_cast<size_t>(bytes),
-                                 location_, gpu ? device : -1,
-                                 MemoryRegistration::kLocalCopyOnly)) {
+    bool registered = false;
+    if (gpu && external && external->kind == "hip_fabric") {
+      mori::io::MemoryDesc exported;
+      if (!l1::DescribeFabricMemory(*external, bytes, &exported, error)) return false;
+      registered = client_->RegisterFabricMemory(reinterpret_cast<uintptr_t>(base), bytes,
+                                                 device, exported);
+    } else {
+      registered = client_->RegisterMemory(reinterpret_cast<uintptr_t>(base), bytes, location_,
+                                           gpu ? device : -1, registration_);
+    }
+    if (!registered) {
       *error = "the store refused the registration";
       return false;
     }
@@ -70,13 +83,21 @@ class ClientL1BackingStore final : public l1::BackingStore {
 
   std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks) override {
     Ranges ranges(space, blocks);
-    return client_->BatchPutRanges(ranges.keys, ranges.object_sizes, ranges.addresses, ranges.sizes,
-                                   ranges.offsets);
+    try {
+      return client_->BatchPutRanges(ranges.keys, ranges.object_sizes, ranges.addresses, ranges.sizes,
+                                    ranges.offsets);
+    } catch (const TransferCompletionUnknown& error) {
+      throw l1::BackingStoreCompletionUnknown(error.what());
+    }
   }
 
   std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
     Ranges ranges(space, blocks);
-    return client_->BatchGetRanges(ranges.keys, ranges.addresses, ranges.sizes, ranges.offsets);
+    try {
+      return client_->BatchGetRanges(ranges.keys, ranges.addresses, ranges.sizes, ranges.offsets);
+    } catch (const TransferCompletionUnknown& error) {
+      throw l1::BackingStoreCompletionUnknown(error.what());
+    }
   }
 
   std::vector<bool> Contains(const std::string& space,
@@ -128,6 +149,7 @@ class ClientL1BackingStore final : public l1::BackingStore {
 
   IUMBPClient* const client_;
   const mori::io::MemoryLocationType location_;
+  const MemoryRegistration registration_;
   std::mutex mutex_;
   std::map<void*, Region> regions_;
 };
@@ -162,8 +184,9 @@ std::string L1StoreKey(const std::string& space, const std::string& key) {
 }
 
 std::shared_ptr<l1::BackingStore> MakeL1BackingStore(IUMBPClient* client,
-                                                     mori::io::MemoryLocationType location) {
-  return std::make_shared<ClientL1BackingStore>(client, location);
+                                                     mori::io::MemoryLocationType location,
+                                                     MemoryRegistration registration) {
+  return std::make_shared<ClientL1BackingStore>(client, location, registration);
 }
 
 }  // namespace mori::umbp::standalone

@@ -492,6 +492,8 @@ target_include_directories(
 target_include_directories(umbp_l1 BEFORE PUBLIC "${_PROTOBUF_COMPAT_DIR}")
 target_link_libraries(umbp_l1 PUBLIC mori_logging hip::host mori_fabric_helpers ${_PROTOBUF_LIBS}
                                      ${_GRPCPP_LIB})
+target_include_directories(umbp_l1 PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/msgpack-c/include)
+target_compile_definitions(umbp_l1 PRIVATE MSGPACK_NO_BOOST)
 target_compile_features(umbp_l1 PUBLIC cxx_std_17)
 target_link_libraries(umbp_common PUBLIC umbp_l1)
 

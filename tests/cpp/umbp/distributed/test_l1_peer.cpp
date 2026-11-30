@@ -189,6 +189,43 @@ class L1PeerTest : public ::testing::Test {
   std::shared_ptr<LoopPeer> peer;
 };
 
+class AlwaysHitStore final : public BackingStore {
+ public:
+  bool AddMemory(void*, uint64_t, int, std::string*,
+                 const ExternalMemory* = nullptr) override { return true; }
+  void RemoveMemory(void*) override {}
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
+    ++reads;
+    for (const auto& block : blocks)
+      for (const auto& fragment : block.fragments)
+        std::memset(fragment.address, 91, fragment.bytes);
+    return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
+    return std::vector<bool>(keys.size(), true);
+  }
+  int reads = 0;
+};
+
+TEST_F(L1PeerTest, RemoteHbmPrecedesStoreAndStoreFillsTheRemainingPrefix) {
+  ASSERT_TRUE(dest->Detach("dst").ok);
+  auto store = std::make_shared<AlwaysHitStore>();
+  dest->SetBackingStore(store);
+  Attach(*dest, "dst", 2);
+  Publish(*source, "src", {"a"});
+  auto options = Destinations(2);
+  auto result = dest->Fetch("dst", {"a", "store"}, options);
+  ASSERT_TRUE(result.status.ok) << result.status.error;
+  ASSERT_EQ(result.slots, options.dst_slots);
+  EXPECT_TRUE(Equals("dst", result.slots[0], 11));
+  EXPECT_TRUE(Equals("dst", result.slots[1], 91));
+  EXPECT_EQ(peer->acquires, 1);
+  EXPECT_EQ(store->reads, 1);
+}
+
 class L1PeerRunTest : public L1PeerTest, public ::testing::WithParamInterface<std::string> {};
 
 TEST_P(L1PeerRunTest, CoalescesOnlyValidatedContiguousRangesInOneDescriptor) {
@@ -360,6 +397,8 @@ TEST_F(L1PeerTest, RetiringMappingDoesNotBlockOtherPoolsOrAcknowledgeItsOwnDetac
 }
 
 TEST_F(L1PeerTest, UnimportExceptionCannotAcknowledgeDetachOrPermitReuse) {
+  // PoolManager owns a watchdog thread; reconstruct it after exec, never fork it.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_EXIT(
       ([&] {
         Attach(*source, "idle", 3);  // Its destructor must also contain an Unimport exception.
@@ -688,6 +727,7 @@ TEST_F(L1PeerTest, ConfirmedOwnerRestartStopsReleaseRetries) {
 
 TEST_F(L1PeerFetchTest, UnknownLaterCompletionRetainsCurrentGrantAndQuarantines) {
   // Intentional retention needs child-process teardown; no GPU is involved.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   for (bool unimport_failure : {false, true}) {
     SCOPED_TRACE(unimport_failure);
     EXPECT_EXIT(([&] {

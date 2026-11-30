@@ -89,6 +89,9 @@ class IOEngine {
   void DeregisterRemoteEngine(const EngineDesc&);
 
   MemoryDesc RegisterMemory(void* data, size_t size, int device, MemoryLocationType loc);
+  // Adopt the owner's FABRIC token for an already imported local VA. The caller
+  // keeps that mapping and its owner alive through DeregisterMemory + drain.
+  MemoryDesc RegisterFabricMemory(void* data, size_t size, int device, const MemoryDesc& exported);
   void DeregisterMemory(const MemoryDesc& desc);
 
   TransferUniqueId AllocateTransferUniqueId();

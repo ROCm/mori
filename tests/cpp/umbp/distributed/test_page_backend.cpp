@@ -508,6 +508,24 @@ TEST(PageBackend, PendingSlotExpiresAfterTtl) {
   EXPECT_EQ(cap.available_bytes, cap.total_bytes);
 }
 
+TEST(PageBackend, GpuWriterReservationRequiresExplicitSettlement) {
+  auto a = MakeAllocator(std::chrono::milliseconds{1});
+  auto slots = a->BatchAllocate({{"commit", kPageSize, -1, false, true},
+                                 {"abort", kPageSize, -1, false, true}});
+  ASSERT_EQ(slots.size(), 2u);
+  for (const auto& slot : slots) {
+    ASSERT_TRUE(HasSlot(slot));
+    EXPECT_EQ(slot.pending_ttl_ms, 0u);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds{20});
+  a->RunReaperOnceForTest();
+  uint64_t bytes = 0;
+  EXPECT_TRUE(a->Commit(slots[0].slot_id, "commit", bytes));
+  EXPECT_EQ(bytes, kPageSize);
+  EXPECT_TRUE(a->BatchAbort({slots[1].slot_id})[0]);
+  EXPECT_EQ(a->Capacity().available_bytes, a->Capacity().total_bytes - kPageSize);
+}
+
 // ---- Abort idempotency ------------------------------------------------------
 
 TEST(PageBackend, AbortIsIdempotent) {
