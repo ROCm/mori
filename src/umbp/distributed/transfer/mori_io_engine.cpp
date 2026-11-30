@@ -185,6 +185,7 @@ bool MoriIoEngine::Init() {
   if (strict) {
     // No RDMA backend and so no bounce pool: an endpoint is fabric or nothing.
     bounce_size_ = 0;
+    local_loopback_ = false;
     MORI_UMBP_INFO("[MoriIoEngine] initialized key={} mode=fabric_strict host_view_device={}",
                    local_engine_key_, host_view_device_);
     return true;
@@ -260,6 +261,14 @@ void MoriIoEngine::Shutdown() {
 // ---------------------------------------------------------------------------
 //  Registration
 // ---------------------------------------------------------------------------
+
+TransferRef MoriIoEngine::RegisterFabricMemory(
+    void* base, size_t size, int device, const mori::io::MemoryDesc& exported) {
+  if (!io_engine_ || transport_.mode != UMBPTransferMode::kFabricStrict) return {};
+  auto ref = TransferRef::HostBytes(base, size, mori::io::MemoryLocationType::GPU, device);
+  ref.mem = io_engine_->RegisterFabricMemory(base, size, device, exported);
+  return ref;
+}
 
 TransferRef MoriIoEngine::RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
                                          int device) {

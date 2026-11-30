@@ -71,7 +71,7 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           "attach",
           [](L1Client& client, const std::string& pool_id, const std::string& group, int device,
              uint64_t bytes, const py::bytes& external_handle, uint64_t external_offset,
-             uint32_t part, uint32_t num_parts, const std::string& external_kind) {
+             const std::string& external_kind, uint32_t part, uint32_t num_parts) {
             ExternalMemory external{std::string(external_handle), external_offset, external_kind};
             const PartSpec spec{part, num_parts};
             AttachResult result;
@@ -85,8 +85,8 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           },
           py::arg("pool_id"), py::arg("group"), py::arg("device"), py::arg("bytes"),
           py::arg("external_handle") = py::bytes(), py::arg("external_offset") = 0,
-          py::arg("part") = 0, py::arg("num_parts") = 1,
-          py::arg("external_kind") = "",
+          py::arg("external_kind") = "", py::kw_only(), py::arg("part") = 0,
+          py::arg("num_parts") = 1,
           "Create or re-attach a pool. Returns (handle_kind, handle, bytes, created). With "
           "`external_handle` (a hip_ipc handle of the caller's allocation; on the host test "
           "server, its 8-byte address) the pool adopts that memory at `external_offset` "
@@ -172,16 +172,16 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
       .def(
           "commit",
           [](L1Client& client, const std::string& pool_id, uint64_t committed,
-             uint32_t part, uint32_t timeout_ms) {
+             uint32_t timeout_ms, uint32_t part) {
             Status status;
             {
               py::gil_scoped_release release;
-              status = client.Commit(pool_id, committed, part, timeout_ms);
+              status = client.Commit(pool_id, committed, timeout_ms, part);
             }
             Check(status);
           },
-          py::arg("pool_id"), py::arg("committed"), py::arg("part") = 0,
-          py::arg("timeout_ms") = 120000,
+          py::arg("pool_id"), py::arg("committed"), py::arg("timeout_ms") = 120000,
+          py::kw_only(), py::arg("part") = 0,
           "The device of part `part` has finished every write before `committed`. "
           "timeout_ms bounds RPC waiting; a timeout does not establish cancellation or drain.")
       .def(

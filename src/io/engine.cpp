@@ -573,6 +573,26 @@ MemoryDesc IOEngine::RegisterMemory(void* data, size_t size, int device, MemoryL
   return memDesc;
 }
 
+MemoryDesc IOEngine::RegisterFabricMemory(void* data, size_t size, int device,
+                                          const MemoryDesc& exported) {
+  auto backend = backends.find(BackendType::FABRIC);
+  if (backends.size() != 1 || backend == backends.end() || data == nullptr || size == 0)
+    throw std::invalid_argument("adopted memory requires a FABRIC-only engine and valid local VA");
+  MemoryDesc memory = exported;
+  memory.engineKey = desc.key;
+  memory.id = nextMemUid.fetch_add(1, std::memory_order_relaxed);
+  memory.deviceId = device;
+  memory.deviceBusId = QueryDeviceBusId(device);
+  memory.data = reinterpret_cast<uintptr_t>(data);
+  memory.size = size;
+  memory.loc = MemoryLocationType::GPU;
+  backend->second->RegisterMemory(memory);
+  if (std::all_of(memory.fabricHandle.begin(), memory.fabricHandle.end(), [](auto b) { return b == 0; }))
+    throw std::invalid_argument("adopted memory has no FABRIC token");
+  memPool.insert({memory.id, memory});
+  return memory;
+}
+
 void IOEngine::DeregisterMemory(const MemoryDesc& desc) {
   for (auto& it : backends) {
     it.second->DeregisterMemory(desc);

@@ -77,8 +77,8 @@ class L1Client {
   OpenResult Open(const std::string& pool_id);
   AllocateResult Allocate(const std::string& pool_id, uint32_t count, uint32_t min_count);
   Status Apply(const std::string& pool_id, const std::vector<Op>& ops, uint64_t stamp = 0);
-  Status Commit(const std::string& pool_id, uint64_t committed, uint32_t part = 0,
-                uint32_t timeout_ms = 120000);
+  Status Commit(const std::string& pool_id, uint64_t committed, uint32_t timeout_ms = 120000,
+                uint32_t part = 0);
   FetchResult Fetch(const std::string& pool_id, const std::vector<std::string>& keys,
                     const FetchOptions& options = {});
   Status Clear(const std::string& pool_id);

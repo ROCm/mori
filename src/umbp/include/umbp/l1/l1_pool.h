@@ -148,6 +148,15 @@ class MemoryApi {
 //
 // Every call may come from several threads at once, and none is made with the
 // pool manager's lock held.
+// A store operation may still access its source or destination memory.
+// False results are clean misses/failures; this exception requires retaining it.
+class BackingStoreCompletionUnknown : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+struct ExternalMemory;
+
 class BackingStore {
  public:
   struct Fragment {
@@ -165,7 +174,8 @@ class BackingStore {
   virtual ~BackingStore() = default;
   // An allocation of a pool, on `device`, that later blocks point into. Called
   // once when a pool attaches the memory, never on the copy path.
-  virtual bool AddMemory(void* base, uint64_t bytes, int device, std::string* error) = 0;
+  virtual bool AddMemory(void* base, uint64_t bytes, int device, std::string* error,
+                         const ExternalMemory* external = nullptr) = 0;
   virtual void RemoveMemory(void* base) = 0;
   // Store every block under (`space`, key) and return once its bytes are out
   // of the pool. result[i]: block i is stored; a key already there counts.
@@ -451,6 +461,7 @@ class PoolManager {
   // ahead. For the store's owner, before it closes the store; the pools'
   // memory is still taken out of it as they go.
   void StopBackingStore();
+  bool HasPendingCopies() const;
   // Whether a grant passes over vacant slots their owner's device may still
   // be writing, evicting cold content instead, until nothing else is free.
   // Read from UMBP_L1_GRANT_SETTLED_FIRST at construction (default 1). Set
@@ -702,6 +713,8 @@ class PoolManager {
   void FinishRelease(const std::string& operation, const PeerReleaseResult& result);
   void RetryReleases();
   FetchResult FetchLocal(const std::string& pool_id, const std::vector<std::string>& keys,
+                         const FetchOptions& options, bool allow_store = false);
+  FetchResult FetchPeers(const std::string& pool_id, const std::vector<std::string>& keys,
                          const FetchOptions& options);
   const Holder* PeerSourceLocked(const std::string& group, const std::string& key);
   Pool* FindLocked(const std::string& pool_id);
@@ -734,7 +747,7 @@ class PoolManager {
                       bool settled_only = false, std::vector<StoreSlot>* victims = nullptr);
   // The pool's store call; `.store` is null when the pool has none.
   StoreCall StoreCallLocked(const Pool* pool) const;
-  bool BackedLocked(const Pool* pool) const { return store_on_ && pool->backed; }
+  bool BackedLocked(const Pool* pool) const { return store_on_ && pool->backed && !pool->quarantined; }
   // Whether `slot`'s content is the last a fetch could reach in L1: no other
   // pool of the group holds its key, or pools are not each other's sources.
   bool LastCopyLocked(const Slot& slot) const;
@@ -806,7 +819,7 @@ class PoolManager {
   };
   class CallScope;
   static bool Readable(const Pool& pool, const Slot& slot) {
-    return slot.written <= pool.committed;
+    return !pool.quarantined && slot.writers == 0 && slot.written <= pool.committed;
   }
   static bool Fillable(const Pool& pool, const Slot& slot) {
     return slot.released <= pool.committed && slot.written <= pool.committed;
@@ -816,11 +829,11 @@ class PoolManager {
                         const char* operation);
   // Waits, without the lock, for the pool's copies to finish. Destroys nothing
   // if the pool was detached or replaced under its id in the meantime.
-  void DestroyLocked(std::unique_lock<std::mutex>& lock, Pool* pool);
+  Status DestroyLocked(std::unique_lock<std::mutex>& lock, Pool* pool);
   // Take a part's memory out of the backing store, then unmap it if adopted
   // or free it if allocated. Without the lock: the store may make this wait
   // for its calls in flight.
-  void ReleasePart(const Part& part);
+  Status ReleasePart(Part& part);
   // Whether a slot of `src` can be copied into `dst`: the same parts, each
   // with the same regions.
   static bool SameShape(const Pool& src, const Pool& dst);
