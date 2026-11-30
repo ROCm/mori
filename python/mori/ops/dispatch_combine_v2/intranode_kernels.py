@@ -195,11 +195,14 @@ def make_dispatch(
             is_dup = arith.select(invalid, invalid, dup_ballot != 0)
 
             if const_expr(replay):
-                # Rank and row come from the cached tok_map (no atomic), as HIP's replay
-                # decodes them, so ids that differ from the handle's cannot misaddress.
+                # Replay decodes rank and row from the cached tok_map (no atomic), as HIP does.
                 cached = buffer_load(rsrc_tok_map, work_idx, vec_width=1, dtype=T.i32())
-                is_dup_or_overflow = cached >= sentinel_val
-                do_publish = cached < sentinel_val
+                is_dup_or_overflow = arith.cmpi(
+                    arith.CmpIPredicate.uge, cached, arith.constant(sentinel_val)
+                )
+                do_publish = arith.cmpi(
+                    arith.CmpIPredicate.ult, cached, arith.constant(sentinel_val)
+                )
                 dest_pe = arith.select(
                     do_publish, cached // max_recv, arith.constant(0)
                 )

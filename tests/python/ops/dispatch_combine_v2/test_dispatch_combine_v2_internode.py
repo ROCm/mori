@@ -212,7 +212,8 @@ def _parse_args(argv):
     # known until the workers start, so the default has to be resolved there.
     parser.add_argument("--experts-per-rank", type=int, default=None)
     # Where tokens go. "uniform" keeps every chunk full and so never exercises
-    # the empty-chunk path; "skewed" and "local" do. See _generate_round.
+    # the empty-chunk path; "skewed" and "local" do; "dropped" mixes in dropped
+    # slots. See _generate_round.
     parser.add_argument(
         "--routing",
         default="uniform",
@@ -348,16 +349,16 @@ def _generate_round(rng, cfg, num_tokens, device, dtype, routing="uniform"):
                  on the per-node token count to retire them.
     ``local``    every expert is on the sender's own node, so a peer receives
                  NOTHING and every one of its chunks is empty. The extreme.
-    ``dropped``  ``uniform`` with padding rows of -1, rows with some -1 and an id
-                 past the last expert mixed in; each of those slots is dropped. The
-                 pattern moves every round, so a slot sent last round can be dropped
-                 in this one and must not combine its old route.
     ``replica``  one shared expert fused in as a routed one, the way ATOM lays it
                  out (SharedExpertMode.LOCAL_REPLICA): every rank's last expert
                  slot is a replica of the shared expert and each token's last
                  column is its own rank's replica; the other topk - 1 columns are
                  distinct routed experts drawn uniformly over every rank's other
                  slots. DeepSeek-V3/R1 at EP16 is 17 experts a rank, topk 9.
+    ``dropped``  ``uniform`` with padding rows of -1, rows with some -1 and ids
+                 past the last expert mixed in; each of those slots is dropped. The
+                 pattern is redrawn every round, so a slot sent last round can be
+                 dropped in this one and must not combine its old route.
     """
     inp = torch.randn(num_tokens, cfg.hidden_dim, generator=rng, device=device)
     # fp4 takes the bf16 draw rounded to e2m1, so its routing is the bf16 run's.
@@ -419,6 +420,7 @@ def _generate_round(rng, cfg, num_tokens, device, dtype, routing="uniform"):
         idx[row == 0] = -1
         idx[row == 1, off % 2 :: 2] = -1
         idx[row == 2, off % cfg.num_experts_per_token] = num_experts + 3
+        idx[row == 3, -1] = 2**31 - 1
     wts = torch.rand(
         num_tokens, cfg.num_experts_per_token, generator=rng, device=device
     )
@@ -469,9 +471,7 @@ def _golden(cfg, args, inp, idx, wts=None):
     """
     num_experts = cfg.world_size * cfg.num_experts_per_rank
     valid = (idx >= 0) & (idx < num_experts)
-    # A dropped slot gets its own negative rank, so it matches nothing.
-    lanes = torch.arange(idx.shape[1], device=idx.device)
-    pes = torch.where(valid, idx.long() // cfg.num_experts_per_rank, -1 - lanes)
+    pes = torch.where(valid, idx.long() // cfg.num_experts_per_rank, -1)
     unique = (
         torch.stack(
             [

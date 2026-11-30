@@ -948,9 +948,7 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
     int globalTokenId = SendBufSlotOffset(config, node, tokenId);
     index_t* indices =
         reinterpret_cast<index_t*>(stagingPtr + globalTokenId * xferBytes + hiddenBytes);
-    // Dropped lanes get a unique impossible destPe to avoid false dup-matches,
-    // exactly as DispatchInterNodeRecv does. -1 / numExpertPerRank truncates toward
-    // zero, so without this an unfilled slot reads as PE 0.
+    // Dropped lanes get a unique impossible destPe, as in DispatchInterNodeRecv.
     int lanePe = -1;
     if (laneId < config.numExpertPerToken) {
       index_t laneExpert = indices[laneId];
@@ -963,8 +961,7 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
 
     int destPe = __shfl(lanePe, expertId);
     int destNode = destPe / config.gpuPerNode;
-    // HSA-RCA Signature 1 guard, mirroring the DispatchInterNodeRecv site: a
-    // dropped lane's destPe is negative, and is skipped instead of writing OOB.
+    // A dropped lane's destPe is negative; skip it rather than write OOB.
     bool peOutOfRange = (destPe < 0) || (destPe >= config.worldSize);
     bool shouldSkip =
         peOutOfRange || (destNode != myNode) || __any((laneId < expertId) && (destPe == lanePe));
@@ -1049,7 +1046,7 @@ inline __device__ void DispatchInterNodeLLRecvTok(EpDispatchCombineArgs& args) {
     fwd.Load(slot);
 
     // Lane e < topk is expert e. A representative lane is the first expert of a local PE;
-    // Dropped experts get a unique impossible PE, as in DispatchInterNodeLLRecv.
+    // dropped experts get a unique impossible PE, as in DispatchInterNodeLLRecv.
     int lanePe = -1;
     if (laneId < kTopk) {
       index_t laneExpert = reinterpret_cast<const index_t*>(slot + kH)[laneId];

@@ -31,7 +31,7 @@ buffers mirror hip_backend's intranode setup. Identity expert throughout.
 
     python3 test_ep_smoke_no_torch.py [--world N] [--cases bf16,fp8,fp4] [--dropped]
 
---dropped mixes in padding rows of -1, rows with some -1 and an id past the last
+--dropped mixes in padding rows of -1, rows with some -1 and ids past the last
 expert; each drops its slot, and a row of only those combines to zeros.
 """
 
@@ -214,6 +214,7 @@ def _inputs(case, src, world, dropped=False):
         idx[0::8] = -1
         idx[1::8, ::2] = -1
         idx[2::8, 0] = world * EPR + 3
+        idx[3::8, -1] = 2**31 - 1
     # k/1024: sums of up to K copies stay exact in f32.
     wts = (rng.integers(1, 1024, (M, K)) / 1024).astype(np.float32)
     scales = None

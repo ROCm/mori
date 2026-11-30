@@ -214,11 +214,6 @@ __device__ inline int LocalTokIdFromFlatTokenIndex(const EpInterNodeDeviceCfg& c
 __device__ inline int NullFlatTokenIndex(const EpInterNodeDeviceCfg& config) {
   return config.worldSize * config.MaxNumTokensToSend();
 }
-// An expert id outside [0, worldSize * numExpertPerRank) drops its slot.
-__device__ inline bool DroppedExpert(const EpInterNodeDeviceCfg& config, int expert) {
-  return static_cast<unsigned>(expert) >=
-         static_cast<unsigned>(config.worldSize * config.numExpertPerRank);
-}
 
 // Offset into a per-PE send staging buffer; stride is MaxNumTokensToSendPerRank,
 // which is what the host allocated per PE.
@@ -236,6 +231,12 @@ __device__ inline int SlotIdFromSendBufSlotOffset(const EpInterNodeDeviceCfg& co
 // reader tests for, so it must use the SAME stride as the encoder above.
 __device__ inline int NullSendBufSlotOffset(const EpInterNodeDeviceCfg& config) {
   return config.worldSize * config.MaxNumTokensToSendPerRank();
+}
+
+// An expert id outside [0, worldSize * numExpertPerRank) drops its slot.
+__device__ inline bool DroppedExpert(const EpInterNodeDeviceCfg& config, int expert) {
+  return static_cast<unsigned>(expert) >=
+         static_cast<unsigned>(config.worldSize) * static_cast<unsigned>(config.numExpertPerRank);
 }
 
 // ---------------------------------------------------------------------------
