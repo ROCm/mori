@@ -424,6 +424,8 @@ MORI_COUNTER_DEVICE_FN void RdmaTrafficCount(uint64_t*, int, int, int, uint64_t)
 //    weight         1       what the dispatch in progress and its combine count for; 0 = skipped
 //    seq            1       dispatches so far, counted or not
 //    mark           1       1 in a skipped dispatch right before one that counts
+//    pending[pe]    n       tokens the dispatch in progress has sent to pe so far
+//    (EpStatsPendingAdd)
 //
 //  Hops. Each PHYSICAL hop is counted, `pe` being the rank at its other end: a
 //  token forwarded by a proxy counts on the RDMA hop and again on the proxy's
@@ -474,7 +476,8 @@ constexpr size_t EpStatsPeriodOffset(int n) { return EpStatsCounterSlots(n) + 5;
 constexpr size_t EpStatsWeightOffset(int n) { return EpStatsCounterSlots(n) + 6; }
 constexpr size_t EpStatsSeqOffset(int n) { return EpStatsCounterSlots(n) + 7; }
 constexpr size_t EpStatsMarkOffset(int n) { return EpStatsCounterSlots(n) + 8; }
-constexpr size_t EpStatsSlots(int n) { return EpStatsCounterSlots(n) + 9; }
+constexpr size_t EpStatsPendingOffset(int n) { return EpStatsCounterSlots(n) + 9; }
+constexpr size_t EpStatsSlots(int n) { return EpStatsCounterSlots(n) + 9 + static_cast<size_t>(n); }
 
 // Place (0 .. period - 1) of the dispatch that counts within row `row` of `period`
 // dispatches. The same on every rank; the FlyDSL kernels compute it too (20-bit steps).
@@ -574,6 +577,23 @@ MORI_COUNTER_DEVICE_FN void EpStatsDispatchRecvChunk(uint64_t* stats, int n, int
   tokens *= weight;
   EpStatsAdd(stats + EpStatsRecvOffset(kEpStatsDispatch, n) + pe, tokens);
   EpStatsAdd(stats + EpStatsLastRecvOffset(n) + pe, tokens);
+}
+
+// A hop whose kernels keep no count of it (the same-node hop of an inter-node dispatch): each
+// thread group adds what it sent to `pe`, then one thread per (dispatch, pe) takes the total
+// for EpStatsDispatchSent and for telling `pe`. The add has been performed when this returns.
+MORI_COUNTER_DEVICE_FN void EpStatsPendingAdd(uint64_t* stats, int n, int pe, uint64_t tokens) {
+  if (tokens == 0 || EpStatsWeight(stats, n) == 0) return;
+  const uint32_t before = static_cast<uint32_t>(__hip_atomic_fetch_add(
+      stats + EpStatsPendingOffset(n) + pe, tokens, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+  __asm__ volatile("" ::"v"(before) : "memory");
+}
+
+// The total for `pe`, taken (zeroed); 0 when the dispatch does not count.
+MORI_COUNTER_DEVICE_FN uint64_t EpStatsPendingTake(uint64_t* stats, int n, int pe) {
+  if (EpStatsWeight(stats, n) == 0) return 0;
+  return __hip_atomic_exchange(stats + EpStatsPendingOffset(n) + pe, static_cast<uint64_t>(0),
+                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
 
 // Counts one dispatch or combine, for kernels timed with EpStatsSpan (which does not
@@ -747,6 +767,8 @@ MORI_COUNTER_DEVICE_FN void EpStatsDispatchSent(uint64_t*, int, int, uint64_t) {
 MORI_COUNTER_DEVICE_FN void EpStatsDispatchRecv(uint64_t*, int, int, uint64_t) {}
 MORI_COUNTER_DEVICE_FN void EpStatsDispatchSentChunk(uint64_t*, int, int, uint64_t) {}
 MORI_COUNTER_DEVICE_FN void EpStatsDispatchRecvChunk(uint64_t*, int, int, uint64_t) {}
+MORI_COUNTER_DEVICE_FN void EpStatsPendingAdd(uint64_t*, int, int, uint64_t) {}
+MORI_COUNTER_DEVICE_FN uint64_t EpStatsPendingTake(uint64_t*, int, int) { return 0; }
 MORI_COUNTER_DEVICE_FN void EpStatsCall(uint64_t*, int, int) {}
 MORI_COUNTER_DEVICE_FN void EpStatsSeqBegin(uint64_t*, int, int) {}
 MORI_COUNTER_DEVICE_FN void EpStatsCombinePeer(uint64_t*, int, int) {}
