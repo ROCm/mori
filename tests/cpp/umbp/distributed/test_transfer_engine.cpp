@@ -43,6 +43,7 @@
 #include "umbp/common/aligned_buffer.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
+#include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/transfer/composite_transfer_engine.h"
 #include "umbp/distributed/transfer/hbm_copy_engine.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
@@ -731,6 +732,96 @@ TEST(HbmCopyEngine, SameGpuFragmentsTakeOneGatherLaunch) {
   EXPECT_TRUE(SubmitAndWait(engine, items).empty());
   EXPECT_EQ(DeviceGatherLaunchCount(), launches_before + 1);
   pair.ExpectCopied(items);
+}
+
+TEST(HbmCopyEngine, PagedGatherCopiesShuffledPagesAndPreservesGaps) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
+  if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  constexpr size_t kPageSize = 4096;
+  AlignedBuffer host(4 * kPageSize);
+  for (size_t i = 0; i < host.size(); ++i)
+    host.data()[i] = static_cast<char>(i * 37 + i / kPageSize * 19);
+  HostTierRegistration registration(host.data(), host.size());
+  std::vector<const void*> pages;
+  for (size_t page : {2u, 0u, 3u, 1u}) {
+    const void* address = registration.DeviceAddress(host.data() + page * kPageSize, kPageSize, 0);
+    if (!address) GTEST_SKIP() << "host region not gatherable on this device";
+    pages.push_back(address);
+  }
+  void* gpu = nullptr;
+  ASSERT_EQ(hipMalloc(&gpu, 256), hipSuccess);
+  std::unique_ptr<void, decltype(&hipFree)> allocation(gpu, hipFree);
+  ASSERT_EQ(hipMemset(gpu, 0x5a, 256), hipSuccess);
+  auto* dst = static_cast<char*>(gpu);
+  const std::vector<size_t> object_pages = {0, 2};
+  const std::vector<DeviceGatherRange> ranges{{dst, 0, kPageSize - 16, 48},
+                                              {dst + 65, 1, kPageSize - 17, 51},
+                                              {dst + 144, 0, 100, 7},
+                                              {dst + 192, 1, 0, 0}};
+  const auto launches_before = DeviceGatherLaunchCount();
+  ASSERT_TRUE(LaunchDevicePagedGather(object_pages.data(), object_pages.size(), kPageSize,
+                                      pages.data(), pages.size(), ranges.data(), ranges.size(), 0,
+                                      nullptr));
+  ASSERT_EQ(hipStreamSynchronize(nullptr), hipSuccess);
+  EXPECT_EQ(DeviceGatherLaunchCount(), launches_before + 1);
+  std::vector<char> expected(256, 0x5a), actual(256);
+  std::memcpy(expected.data(), host.data() + 3 * kPageSize - 16, 16);
+  std::memcpy(expected.data() + 16, host.data(), 32);
+  std::memcpy(expected.data() + 65, host.data() + 4 * kPageSize - 17, 17);
+  std::memcpy(expected.data() + 82, host.data() + kPageSize, 34);
+  std::memcpy(expected.data() + 144, host.data() + 2 * kPageSize + 100, 7);
+  ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(HbmCopyEngine, PagedGatherLeavesSplitPagesForFallback) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
+  if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
+  constexpr size_t kPage = 8192;
+  constexpr size_t kReadBytes = 64;
+  constexpr size_t kRegistrationSplit = kPage + kPage / 2;
+  constexpr size_t kCrossPageOffset = kPage - kReadBytes / 2;
+  constexpr size_t kLastPageOffset = 2 * kPage + 1;  // Exercise an unaligned read.
+  AlignedBuffer host(3 * kPage);
+  for (size_t i = 0; i < host.size(); ++i) host.data()[i] = static_cast<char>(i + i / kPage);
+  PageBackend backend(TierType::DRAM, kPage,
+                      PageBackend::TierConfig{{host.size()}, {{}}, {host.data()}},
+                      std::chrono::seconds(30));
+  HbmCopyEngine engine;
+  // Object 0 reads across the split page; object 1 only reads its last page.
+  engine.AddHostGatherRegion(host.data(), kRegistrationSplit);
+  engine.AddHostGatherRegion(host.data() + kRegistrationSplit, host.size() - kRegistrationSplit);
+  DevicePair pair(0, 0);
+  auto* dst = static_cast<char*>(pair.Dst().host_ptr);
+  std::vector<ResolvedEntry> resolved(2);
+  resolved[0].pages = {{0, 0}, {0, 1}};
+  resolved[1].pages = {{0, 0}, {0, 1}, {0, 2}};
+  auto copy = [&](std::vector<size_t>& candidates) {
+    return engine.CopyPagedRanges(backend, candidates, resolved, {{dst}, {dst + kReadBytes}},
+                                  {{kReadBytes}, {kReadBytes}},
+                                  {{kCrossPageOffset}, {kLastPageOffset}}, 0);
+  };
+  std::vector<size_t> candidates = {0, 1};
+  const auto before = DeviceGatherLaunchCount();
+  ASSERT_EQ(copy(candidates), std::optional<bool>{true});
+  EXPECT_EQ(candidates, std::vector<size_t>({1}));
+  EXPECT_EQ(DeviceGatherLaunchCount(), before + 1);
+  std::vector<char> actual(2 * kReadBytes), expected(2 * kReadBytes, 0);
+  std::memcpy(expected.data() + kReadBytes, host.data() + kLastPageOffset, kReadBytes);
+  ASSERT_EQ(hipMemcpy(actual.data(), dst, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(actual, expected);
+  candidates = {0};
+  EXPECT_EQ(copy(candidates), std::nullopt);
+  EXPECT_EQ(DeviceGatherLaunchCount(), before + 1);
+}
+
+TEST(HbmCopyEngine, EmptyPagedGatherDoesNotLaunch) {
+  const auto launches_before = DeviceGatherLaunchCount();
+  EXPECT_TRUE(LaunchDevicePagedGather(nullptr, 0, 4096, nullptr, 0, nullptr, 0, 0, nullptr));
+  EXPECT_EQ(DeviceGatherLaunchCount(), launches_before);
 }
 
 // Reads from two source buffers into one destination are two plans, and still

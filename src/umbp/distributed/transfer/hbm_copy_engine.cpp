@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -39,7 +40,9 @@
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/device_copy.h"
 #include "umbp/common/device_gather.h"
+#include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/distributed/transfer/restore_scheduler.h"
 
@@ -498,6 +501,99 @@ void* HbmCopyEngine::HostRegionDeviceAddress(const void* ptr, size_t size, int d
 }
 
 uint64_t HbmCopyEngine::GatherStreamsCreated() { return GatherStreamPool::Instance().Created(); }
+
+std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
+                                                   std::vector<size_t>& candidates,
+                                                   const std::vector<ResolvedEntry>& resolved,
+                                                   const std::vector<std::vector<void*>>& dsts,
+                                                   const std::vector<std::vector<size_t>>& sizes,
+                                                   const std::vector<std::vector<size_t>>& offsets,
+                                                   int device) {
+  if (GatherDisabled().load(std::memory_order_relaxed) || !DeviceGatherEnabled() || device < 0)
+    return std::nullopt;
+  const bool striped = StripedRestoreEnabled();
+  const size_t page_size = backend.PageSize();
+  // PoolClient already validated these resolved objects and holds their pages.
+  // Build kernel metadata here, translating each page directly to a GPU address.
+  std::vector<size_t> object_page_offsets;
+  std::vector<DeviceGatherRange> ranges;
+  std::vector<const void*> page_addresses;
+  size_t page_count = 0, range_count = 0;
+  for (size_t i : candidates) {
+    const auto extent = ReadExtent(sizes[i], offsets[i]);
+    if (extent.length != 0)
+      page_count += (extent.offset + extent.length - 1) / page_size - extent.offset / page_size + 1;
+    range_count += sizes[i].size();
+  }
+  object_page_offsets.reserve(candidates.size());
+  ranges.reserve(range_count);
+  page_addresses.reserve(page_count);
+  size_t copied_count = 0;
+  for (size_t i : candidates) {
+    const size_t object_index = object_page_offsets.size();
+    const size_t first_page = page_addresses.size();
+    const auto& pages = resolved[i].pages;
+    const auto extent = ReadExtent(sizes[i], offsets[i]);
+    const size_t page_begin = extent.offset / page_size;
+    const size_t page_end =
+        extent.length != 0 ? (extent.offset + extent.length - 1) / page_size + 1 : page_begin;
+    for (size_t p = page_begin; p < page_end; ++p) {
+      const auto& page = pages[p];
+      const auto buffer = backend.BufferRef(page.buffer_index);
+      const auto* source = static_cast<const char*>(buffer.host_ptr) + page.page_index * page_size;
+      const void* address = HostRegionDeviceAddress(source, page_size, device);
+      if (!address || reinterpret_cast<uintptr_t>(address) % 16 != 0) break;
+      page_addresses.push_back(striped ? static_cast<const void*>(source) : address);
+    }
+    if (page_addresses.size() - first_page != page_end - page_begin) {
+      page_addresses.resize(first_page);
+      continue;
+    }
+    candidates[copied_count++] = i;
+    object_page_offsets.push_back(first_page);
+    for (size_t j = 0; j < sizes[i].size(); ++j) {
+      if (sizes[i][j] != 0)
+        ranges.push_back(
+            {dsts[i][j], object_index, offsets[i][j] - page_begin * page_size, sizes[i][j]});
+    }
+  }
+  candidates.resize(copied_count);
+  if (ranges.empty()) return std::nullopt;
+  if (striped) {
+    auto map_host = [this](const void* ptr, size_t bytes, int helper) {
+      return HostRegionDeviceAddress(ptr, bytes, helper);
+    };
+    if (TryStripedRestore(object_page_offsets, page_size, page_addresses, ranges, device, map_host,
+                          RestoreChunkBytes()))
+      return true;
+    // The scheduler drains failed chunks before the existing path retries.
+    return std::nullopt;
+  }
+  ScopedHipDevice device_guard(device);
+  if (!device_guard.IsValid()) return std::nullopt;
+  hipStream_t stream = GatherStreamPool::Instance().Acquire(device);
+  if (!stream) return std::nullopt;
+  const bool launched = LaunchDevicePagedGather(
+      object_page_offsets.data(), object_page_offsets.size(), page_size, page_addresses.data(),
+      page_addresses.size(), ranges.data(), ranges.size(), device, stream);
+  const auto status = hipStreamSynchronize(stream);
+  if (status == hipSuccess) {
+    GatherStreamPool::Instance().Release(device, stream);
+  } else {
+    // Match the existing gather path: a failed stream is not reused, and
+    // subsequent restores take the fallback rather than retrying the kernel.
+    (void)hipGetLastError();
+    GatherStreamPool::Instance().Discard(device);
+    GatherDisabled().store(true, std::memory_order_relaxed);
+  }
+  if (!launched || status != hipSuccess) {
+    MORI_UMBP_ERROR("[PagedGather] launch_ok={} sync={}", launched, hipGetErrorString(status));
+    return false;
+  }
+  MORI_UMBP_DEBUG("[PagedGather] objects={} pages={} ranges={}", object_page_offsets.size(),
+                  page_addresses.size(), ranges.size());
+  return true;
+}
 
 void HbmCopyEngine::Prewarm(size_t gather_streams_per_device) {
   if (gather_streams_per_device == 0) return;
