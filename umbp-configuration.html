@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (f29ea085) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (bac59d59) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=6dca47e4"></script>
+      <script src="_static/documentation_options.js?v=4ab286d8"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -92,6 +92,11 @@
 <li class="toctree-l2"><a class="reference internal" href="#spdk-proxy">SPDK proxy</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#umbpconfig-overlay">UMBPConfig overlay</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#deployment-launcher-env-vars">Deployment / launcher env vars</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#host-memory-registered-for-gpu-access">Host memory registered for GPU access</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#l1-pools-over-the-store">L1 pools over the store</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#a-diagnostic-switch">A diagnostic switch</a></li>
+</ul>
+</li>
 <li class="toctree-l2"><a class="reference internal" href="#pre-existing-unrelated-knobs">Pre-existing / unrelated knobs</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#testing">Testing</a></li>
 </ul>
@@ -703,6 +708,114 @@ operators can find them in one place.</p>
 </table>
 </section>
 <hr class="docutils" />
+<section id="host-memory-registered-for-gpu-access">
+<h2>Host memory registered for GPU access<a class="headerlink" href="#host-memory-registered-for-gpu-access" title="Link to this heading"></a></h2>
+<p>Read by any process that hosts a DRAM medium (<code class="docutils literal notranslate"><span class="pre">umbp_standalone_server</span></code>, an
+embedded client). The store’s DRAM buffers, and the ranged scratch arenas, are
+registered with the GPU runtime (<code class="docutils literal notranslate"><span class="pre">hipHostRegister</span></code>) so that copies between
+them and GPU memory take the pinned path and the gather kernel. A piece that
+is not registered is still used: a copy touching it takes the pageable path,
+and the gather kernel is never pointed at it.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Env var</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_DRAM_HOST_REGISTER</span></code></p></td>
+<td><p>on</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">off</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>: register nothing.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_DRAM_HOST_REGISTER_CHUNK_MB</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1024</span></code></p></td>
+<td><p>Size of the pieces a region is registered in (a power of two of at least 2 MiB; <code class="docutils literal notranslate"><span class="pre">0</span></code>: each region whole). Pieces are cut at absolute multiples of it.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_DRAM_HOST_REGISTER_MAX_MB</span></code></p></td>
+<td><p>unset: no limit</p></td>
+<td><p>The most host memory the process registers, over every region. Regions take their share in the order they are declared – the medium’s buffers in index order, then the scratch arenas – each from its lowest address up in whole pieces: the first regions are registered whole, one region up to the last piece that fits, and the rest not at all. For a store larger than the host can register next to an engine that registers host memory of its own. The page allocator fills the lowest buffer that has room first, so the registered part is what the store uses first and reuses first; the unregistered tail takes what does not fit there. Each region still logs its <code class="docutils literal notranslate"><span class="pre">host</span> <span class="pre">memory</span> <span class="pre">registered</span> <span class="pre">for</span> <span class="pre">GPU</span> <span class="pre">access</span></code> line, with <code class="docutils literal notranslate"><span class="pre">N</span> <span class="pre">MiB</span> <span class="pre">left</span> <span class="pre">unregistered</span> <span class="pre">(UMBP_DRAM_HOST_REGISTER_MAX_MB)</span></code> when the limit cut it short. <code class="docutils literal notranslate"><span class="pre">0</span></code> is no limit.</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<hr class="docutils" />
+<section id="l1-pools-over-the-store">
+<h2>L1 pools over the store<a class="headerlink" href="#l1-pools-over-the-store" title="Link to this heading"></a></h2>
+<p>Read by <code class="docutils literal notranslate"><span class="pre">umbp_standalone_server</span></code>. The L1 pool manager manages HBM only. With
+<code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_STORE=1</span></code> what the pools evict goes to <strong>this server’s store</strong>
+and is read back from it when no pool holds the key: one store object per
+slot, placed, moved and evicted by the store as any other object is. The
+pools have no DRAM of their own: how much is kept, and on which node, is the
+store’s configuration (<code class="docutils literal notranslate"><span class="pre">UMBP_DRAM_CAPACITY</span></code>, the master’s routing), and what
+the store evicts is gone for the pools too.</p>
+<p>A block is written to the store at one of three moments: <strong>at its eviction</strong>
+(the eviction waits for the write), <strong>ahead of its eviction</strong> by a background
+writer, or, with write-through, <strong>once its publish has landed</strong>. The first
+two write only a key’s last L1 copy – a copy another pool also holds is
+dropped, not written.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Env var</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_STORE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code>: put the store under the L1 pools. Needs the server’s store on the DRAM medium. With a master, also needs the ranged scratch arenas (<code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES</span></code>, a shard at least one slot large): a slot the master routes to another node is assembled there before it is sent, and one read from another node is staged there or in this node’s DRAM.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_WRITE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ahead</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">publish</span></code>: write-through. Every published block is offered to the store as soon as its owner’s writes have landed, the newest first, whether or not it is cold, held or a last copy; the first holder whose copy has landed writes it, once. For a store other ranks and nodes read what a rank has just computed from, and one that must already hold a block when an eviction that does not wait takes it. <code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_AHEAD</span></code> and the write at eviction stay as the fallback for a block the store refused.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_AHEAD</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>Fraction of each pool’s slots (<code class="docutils literal notranslate"><span class="pre">0</span></code>..<code class="docutils literal notranslate"><span class="pre">1</span></code>) whose content – the cached last copies an eviction takes next – a background thread keeps already written, so the eviction does not wait for the write.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_WRITE_AT_EVICTION</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code>: an eviction never waits for the store; a last copy the store was not given beforehand is lost and counted (<code class="docutils literal notranslate"><span class="pre">lost_slots</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_THREADS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">4</span></code></p></td>
+<td><p>Store calls one burst of evictions, or one load, is split over.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_KEEP_COPIES</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
+<td><p>Copies of a key eviction keeps in L1: a pool gives up a copy that this many other pools hold a newer copy of before it gives up its coldest slot. <code class="docutils literal notranslate"><span class="pre">0</span></code>: least recently released.</p></td>
+</tr>
+</tbody>
+</table>
+<p>The L1 stats (<code class="docutils literal notranslate"><span class="pre">Stats</span></code> RPC, <code class="docutils literal notranslate"><span class="pre">L1Client.stats()</span></code>) say what the store was given:
+<code class="docutils literal notranslate"><span class="pre">written_back_slots</span></code> (at eviction), <code class="docutils literal notranslate"><span class="pre">written_ahead_slots</span></code> (before it,
+write-through included), <code class="docutils literal notranslate"><span class="pre">loaded_slots</span></code>, <code class="docutils literal notranslate"><span class="pre">lost_slots</span></code>, and <code class="docutils literal notranslate"><span class="pre">published_slots</span></code>,
+<code class="docutils literal notranslate"><span class="pre">offered_slots</span></code> and <code class="docutils literal notranslate"><span class="pre">unstored_slots</span></code> – the last is the number of a pool’s
+slots whose key the store has not been given by any pool, which under
+write-through is the writer’s backlog.</p>
+<p>A store call or a copy between pools that takes more than a second is logged
+at WARN when it returns, and one still out after ten seconds is logged once
+with what else is in flight.</p>
+<section id="a-diagnostic-switch">
+<h3>A diagnostic switch<a class="headerlink" href="#a-diagnostic-switch" title="Link to this heading"></a></h3>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Env var</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_PEER_SOURCE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code>: the pools of a group are not each other’s fetch sources and share only the store. A fetch or a probe finds a key its pool does not hold in the store or not at all; every copy is written to the store as a last copy is, once; eviction is least recently released whatever <code class="docutils literal notranslate"><span class="pre">UMBP_L1_KEEP_COPIES</span></code> says. For measuring, on one binary and one server, what the HBM-to-HBM exchange adds over the shared store: run it with <code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_WRITE=publish</span></code>, since a key another pool computed is reachable only once it is in the store. Not a mode to serve in.</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+</section>
+<hr class="docutils" />
 <section id="pre-existing-unrelated-knobs">
 <h2>Pre-existing / unrelated knobs<a class="headerlink" href="#pre-existing-unrelated-knobs" title="Link to this heading"></a></h2>
 <table class="docutils align-default">
@@ -753,7 +866,7 @@ entire process.</p></li>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-11-30.
+      <span class="lastupdated">Last updated on 2026-12-01.
       </span></p>
   </div>
 
