@@ -928,6 +928,23 @@ TEST_F(SsdBackendTest, PoolLookupRenewsTheKeysEvictionOrder) {
   EXPECT_EQ(offers[0].key, "b");
 }
 
+// With UMBP_LOOKUP_LEASE_MS=0 a lookup leaves SSD's order alone too.
+TEST_F(SsdBackendTest, PoolLookupLeavesTheOrderAloneWithTheLeaseOff) {
+  SsdBackend* ssd = Start();
+  ASSERT_TRUE(Put(ssd, "a", Payload(1024, 1)));
+  ASSERT_TRUE(Put(ssd, "b", Payload(1024, 2)));
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("ssd", std::move(backend_)));
+  setenv("UMBP_LOOKUP_LEASE_MS", "0", 1);
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+  unsetenv("UMBP_LOOKUP_LEASE_MS");
+
+  ASSERT_TRUE(pool.BatchContains({"a"})[0]);
+  const auto offers = ssd->EvictionCandidates(10);
+  ASSERT_EQ(offers.size(), 2u);
+  EXPECT_EQ(offers[0].key, "a");
+}
+
 TEST_F(SsdBackendTest, PoolLocalEvictionDrainsTheSsdMediumThroughEvict) {
   // SSD's watermark eviction now runs in the pool and reaches it via Evict().
   constexpr uint64_t kCapacity = 1024 * 1024;

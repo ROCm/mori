@@ -136,7 +136,9 @@ class PeerPool {
   // looks keys up to load them next, and evicting them in between fails that
   // load.  Recency stays put: a lookup asks about more than the client loads
   // (a hybrid model asks for its state at every boundary and loads one), and
-  // renewing all of it would keep what is never read over what is.
+  // renewing all of it would keep what is never read over what is.  A medium
+  // without leases (SSD) renews instead.  With UMBP_LOOKUP_LEASE_MS=0 a lookup
+  // changes nothing on any medium.
   std::vector<bool> BatchContains(const std::vector<std::string>& keys);
   // Copies keys held on SSD into DRAM of the same tier, else of a tier above, so
   // the coming read is served from DRAM. The SSD copy stays, and the oldest
@@ -301,6 +303,8 @@ class PeerPool {
   TransferEngine* transfer_engine_;
   std::shared_ptr<const LogicalTierGraph> tier_graph_;
   TierTransitionExecutor transition_executor_;
+  // UMBP_LOOKUP_LEASE_MS, read once per pool; zero turns lookup leases off.
+  const std::chrono::milliseconds lookup_lease_ttl_;
   // Only watermark-driven offload consumes recency order. On-evict policies
   // name their victim explicitly, and non-tiered pools never read the LRU.
   bool track_access_order_ = false;

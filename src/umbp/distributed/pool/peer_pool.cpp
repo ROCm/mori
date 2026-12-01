@@ -52,14 +52,6 @@ std::chrono::milliseconds EvictDemotionRetryBudget() {
 // Pause before a lone retry, so waiting out pressure does not spin the worker.
 constexpr std::chrono::milliseconds kEvictRetryIdlePause{20};
 
-// How long a lookup keeps the keys it finds from eviction, so the load that
-// follows it still finds them.
-std::chrono::milliseconds LookupLeaseTtl() {
-  static const auto v = GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", std::chrono::milliseconds(5000),
-                                           /*min_allowed=*/0);
-  return v;
-}
-
 // One tier over one backend that never offloads or promotes (pure SSD): no
 // transition to plan, so a resolve can take the policy-free direct path.
 bool TrivialTierGraph(const LogicalTierGraph& graph) {
@@ -103,7 +95,11 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
       policy_(std::move(policy)),
       transfer_engine_(transfer_engine),
       tier_graph_(policy_ == nullptr ? nullptr : policy_->TierGraph()),
-      transition_executor_(backends, transfer_engine) {
+      transition_executor_(backends, transfer_engine),
+      // How long a lookup keeps the keys it finds from eviction, so the load
+      // that follows it still finds them; 0 takes no lease.
+      lookup_lease_ttl_(GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", std::chrono::milliseconds(5000),
+                                           /*min_allowed=*/0)) {
   if (backends_ != nullptr) {
     uint64_t keys = 0;
     for (uint32_t id = 0; id < BackendRegistry::kMaxBackends; ++id) {
@@ -1123,7 +1119,9 @@ std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys) 
     batch.reserve(pending.size());
     for (size_t i : pending) batch.push_back(keys[i]);
 
-    const auto hits = backend->Lease(batch, LookupLeaseTtl());
+    // With the lease off a lookup changes nothing, on any medium.
+    const auto hits = lookup_lease_ttl_.count() > 0 ? backend->Lease(batch, lookup_lease_ttl_)
+                                                    : backend->BatchContains(batch);
     still_missing.clear();
     for (size_t j = 0; j < pending.size(); ++j) {
       if (j < hits.size() && hits[j]) {
