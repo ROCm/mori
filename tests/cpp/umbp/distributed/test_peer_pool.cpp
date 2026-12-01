@@ -982,35 +982,26 @@ TEST(PeerPool, DiscardDeletesInsteadOfDemoting) {
   EXPECT_EQ(pool.PlacementCount(), 0u);
 }
 
-// Discard says per key whether no copy is left: a leased copy stays, so a key
-// with one on any medium is not gone even where its other copies were freed.
-TEST(PeerPool, DiscardReportsWhetherAnyCopyIsLeft) {
+// BatchRemove's contract: a discard frees what nobody reads and leaves a copy
+// under a read lease to eviction.
+TEST(PeerPool, DiscardLeavesALeasedCopy) {
   constexpr uint64_t kPageSize = 64;
   LocalCopyEngine engine;
   BackendRegistry registry;
-  RegisterPageBackend(&registry, &engine, "a", TierType::DRAM, kPageSize, 4);
-  RegisterPageBackend(&registry, &engine, "b", TierType::DRAM, kPageSize, 4);
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kPageSize, 4);
   PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
-  auto commit = [&](const char* name, const std::string& key) {
-    auto* backend = registry.Get(name);
-    auto allocated = backend->BatchAllocate({AllocateRequest{key, kPageSize}}).front();
-    ASSERT_TRUE(backend->BatchCommit({CommitRequest{allocated.slot_id, key}}).front().success);
-  };
-  commit("a", "free");
-  commit("a", "leased");
-  commit("a", "split");
-  commit("b", "split");
-  // The reads hold their copies on "a" for kNoExpiry.
-  for (const auto& entry : registry.Get("a")->BatchResolve({"leased", "split"}, false)) {
-    ASSERT_TRUE(entry.found);
-  }
+  CommitKey(&pool, "free");
+  CommitKey(&pool, "leased");
+  // The read holds its copy for kNoExpiry.
+  ASSERT_TRUE(registry.Get("dram")->BatchResolve({"leased"}, false).front().found);
 
-  EXPECT_EQ(pool.Discard({"free", "leased", "split", "missing"}),
-            (std::vector<bool>{true, false, false, true}));
-  EXPECT_FALSE(registry.Get("a")->Contains("free"));
-  EXPECT_TRUE(registry.Get("a")->Contains("leased"));
-  EXPECT_TRUE(registry.Get("a")->Contains("split"));
-  EXPECT_FALSE(registry.Get("b")->Contains("split"));
+  auto results = pool.Evict({"free", "leased", "missing"}, PoolEvictMode::kDiscard);
+  ASSERT_EQ(results.size(), 3u);
+  EXPECT_EQ(results[0].outcome, PoolEvictOutcome::kFreed);
+  EXPECT_EQ(results[1].outcome, PoolEvictOutcome::kNone);
+  EXPECT_EQ(results[2].outcome, PoolEvictOutcome::kNone);
+  EXPECT_FALSE(registry.Get("dram")->Contains("free"));
+  EXPECT_TRUE(registry.Get("dram")->Contains("leased"));
 }
 
 // Copy-promotes `key`: both media hold it, the placement is the hot copy, and

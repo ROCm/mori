@@ -5331,11 +5331,13 @@ size_t PoolClient::BatchTouch(const std::vector<std::string>& keys) {
   return default_pool_->BatchTouch(keys);
 }
 
-std::vector<bool> PoolClient::BatchRemove(const std::vector<std::string>& keys) {
-  if (!initialized_ || keys.empty() || default_pool_ == nullptr || master_client_) {
-    return std::vector<bool>(keys.size(), false);
+size_t PoolClient::BatchRemove(const std::vector<std::string>& keys) {
+  if (!initialized_ || keys.empty() || default_pool_ == nullptr || master_client_) return 0;
+  size_t freed = 0;
+  for (const auto& result : default_pool_->Evict(keys, PoolEvictMode::kDiscard)) {
+    if (result.outcome == PoolEvictOutcome::kFreed) ++freed;
   }
-  return default_pool_->Discard(keys);
+  return freed;
 }
 
 // ---------------------------------------------------------------------------

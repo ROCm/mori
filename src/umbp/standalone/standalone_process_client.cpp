@@ -873,20 +873,17 @@ size_t StandaloneProcessClient::BatchTouch(const std::vector<std::string>& keys)
   return status.ok() ? static_cast<size_t>(resp.count()) : 0;
 }
 
-std::vector<bool> StandaloneProcessClient::BatchRemove(const std::vector<std::string>& keys) {
-  std::vector<bool> gone(keys.size(), false);
-  if (closing_ || keys.empty()) return gone;
+size_t StandaloneProcessClient::BatchRemove(const std::vector<std::string>& keys) {
+  if (closing_ || keys.empty()) return 0;
   std::shared_lock lk(op_mutex_);
-  if (closed_) return gone;
+  if (closed_) return 0;
   grpc::ClientContext ctx;
   ::umbp::BatchKeysRequest req;
   for (const auto& key : keys) req.add_keys(key);
-  ::umbp::BatchBoolResponse resp;
+  ::umbp::CountResponse resp;
   // A server built before BatchRemove answers UNIMPLEMENTED: nothing removed.
   grpc::Status status = stub_->BatchRemove(&ctx, req, &resp);
-  if (!status.ok() || static_cast<size_t>(resp.ok_size()) != keys.size()) return gone;
-  for (size_t i = 0; i < keys.size(); ++i) gone[i] = resp.ok(static_cast<int>(i));
-  return gone;
+  return status.ok() ? static_cast<size_t>(resp.count()) : 0;
 }
 
 bool StandaloneProcessClient::Clear() {

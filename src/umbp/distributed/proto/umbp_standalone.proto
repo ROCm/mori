@@ -20,7 +20,7 @@ service UMBPStandalone {
   // IUMBPClient::BatchTouch; a server without it answers UNIMPLEMENTED.
   rpc BatchTouch(BatchKeysRequest) returns (CountResponse);
   // IUMBPClient::BatchRemove; a server without it answers UNIMPLEMENTED.
-  rpc BatchRemove(BatchKeysRequest) returns (BatchBoolResponse);
+  rpc BatchRemove(BatchKeysRequest) returns (CountResponse);
 
   rpc Clear(Empty) returns (BoolResponse);
   rpc Flush(Empty) returns (BoolResponse);

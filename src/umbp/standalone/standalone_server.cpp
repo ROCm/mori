@@ -1066,14 +1066,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   // Frees bytes, so it locks as the writers do.
   grpc::Status BatchRemove(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,
-                           ::umbp::BatchBoolResponse* response) override {
+                           ::umbp::CountResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     DataPathLock lock(client_mu_, WriteLocking());
     if (shutdown_.load()) {
-      FillFalse(request->keys_size(), response);
+      response->set_count(0);
       return grpc::Status::OK;
     }
-    FillResults(client_->BatchRemove(keys), response);
+    response->set_count(client_->BatchRemove(keys));
     return grpc::Status::OK;
   }
 

@@ -218,10 +218,10 @@ class PoolClient {
   // node's media.  In the master eviction modes the keys also join the local
   // reads reported to the master.  Never contacts another peer.
   size_t BatchTouch(const std::vector<std::string>& keys);
-  // Drops keys the caller will never read again and says, per key, whether
-  // no copy is left; this node only, and only without a master, whose index
-  // would still name the dropped copies (every key false).
-  std::vector<bool> BatchRemove(const std::vector<std::string>& keys);
+  // Drops every copy of keys the caller will never read again, best effort;
+  // this node only, and only without a master, whose index would still name
+  // the dropped copies.  Returns the keys that had a copy freed.
+  size_t BatchRemove(const std::vector<std::string>& keys);
 
   MasterClient& Master();
 
