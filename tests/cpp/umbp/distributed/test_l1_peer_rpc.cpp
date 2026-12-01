@@ -1,9 +1,30 @@
 // Copyright © Advanced Micro Devices, Inc. All rights reserved.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+// Copyright © Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: MIT
 // CPU-only peer RPC tests: real clients and PoolManager grants, with
 // host memory standing in for an external allocation. No HIP call is issued.
-#include <gtest/gtest.h>
 #include <grpcpp/grpcpp.h>
+#include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
@@ -86,7 +107,9 @@ class ControlledPeer : public pb::UMBPL1Pool::Service {
   }
   grpc::Status AcquireRead(grpc::ServerContext* context, const pb::AcquireReadRequest* request,
                            pb::AcquireReadResponse* response) override {
-    PeerReadRequest read{request->operation_id(), request->expected_incarnation(), request->group(),
+    PeerReadRequest read{request->operation_id(),
+                         request->expected_incarnation(),
+                         request->group(),
                          {request->keys().begin(), request->keys().end()},
                          {request->unit_bytes().begin(), request->unit_bytes().end()}};
     auto result = owner_->AcquireRead(read);
@@ -119,7 +142,8 @@ class ControlledPeer : public pb::UMBPL1Pool::Service {
   grpc::Status Commit(grpc::ServerContext* context, const pb::CommitRequest*,
                       pb::StatusResponse* response) override {
     commit_deadline_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             context->deadline() - std::chrono::system_clock::now()).count();
+                             context->deadline() - std::chrono::system_clock::now())
+                             .count();
     if (!Wait(context, Block::kCommit)) return Cancelled();
     response->set_ok(true);
     return grpc::Status::OK;
@@ -138,8 +162,7 @@ class ControlledPeer : public pb::UMBPL1Pool::Service {
 
 class PeerServer {
  public:
-  explicit PeerServer(ControlledPeer& service)
-      : PeerServer(static_cast<grpc::Service&>(service)) {
+  explicit PeerServer(ControlledPeer& service) : PeerServer(static_cast<grpc::Service&>(service)) {
     controlled_ = &service;
   }
   explicit PeerServer(grpc::Service& service) {
@@ -217,9 +240,8 @@ TEST_F(L1PeerRpcTest, SlowProbeLeavesTimeForAHealthyPeer) {
   Attach(destination, "destination");
   FetchOptions options;
   options.probe_only = true;
-  auto pending = std::async(std::launch::async, [&] {
-    return destination.Fetch("destination", {"a"}, options);
-  });
+  auto pending = std::async(std::launch::async,
+                            [&] { return destination.Fetch("destination", {"a"}, options); });
   const bool bounded = pending.wait_for(4s) == std::future_status::ready;
   slow.Unblock();
   const auto result = pending.get();
@@ -260,7 +282,8 @@ TEST_P(L1PeerWireTest, DictionaryRoundTripPreservesRegionsAndOneReplayableGrant)
   }
   for (uint32_t s = 0; s < slots; ++s) {
     read.keys.push_back(std::to_string(s));
-    ASSERT_TRUE(owner->Apply(std::to_string(s % pools), {{OpKind::kPublish, s, read.keys.back()}}).ok);
+    ASSERT_TRUE(
+        owner->Apply(std::to_string(s % pools), {{OpKind::kPublish, s, read.keys.back()}}).ok);
   }
   auto service = MakeL1PoolService(owner);
   PeerServer server(*service);
@@ -272,8 +295,8 @@ TEST_P(L1PeerWireTest, DictionaryRoundTripPreservesRegionsAndOneReplayableGrant)
     EXPECT_EQ(decoded.handles, handles);
     for (uint32_t i = 0; i < slots * regions; ++i) {
       EXPECT_EQ(decoded.regions[i].handle_index, (i / regions) % pools);
-      EXPECT_EQ(decoded.regions[i].offset, layout.regions[i % regions].offset +
-                                              (i / regions) * read.unit_bytes[i % regions]);
+      EXPECT_EQ(decoded.regions[i].offset,
+                layout.regions[i % regions].offset + (i / regions) * read.unit_bytes[i % regions]);
       EXPECT_EQ(decoded.regions[i].bytes, read.unit_bytes[i % regions]);
     }
   }
@@ -285,8 +308,8 @@ TEST_P(L1PeerWireTest, DictionaryRoundTripPreservesRegionsAndOneReplayableGrant)
 }
 
 INSTANTIATE_TEST_SUITE_P(Shapes, L1PeerWireTest,
-                        ::testing::Values(std::make_tuple(1u, 1u, 1u), std::make_tuple(4u, 3u, 2u),
-                                          std::make_tuple(128u, 16u, 1u)));
+                         ::testing::Values(std::make_tuple(1u, 1u, 1u), std::make_tuple(4u, 3u, 2u),
+                                           std::make_tuple(128u, 16u, 1u)));
 
 class L1MalformedHandleTest : public L1PeerRpcTest, public ::testing::WithParamInterface<int> {};
 

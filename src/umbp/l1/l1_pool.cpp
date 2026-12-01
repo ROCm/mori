@@ -2350,7 +2350,8 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
       case OpKind::kHold:
         if (s.state == SlotState::kHeld) break;
         if (s.state == SlotState::kFilling) return fail("hold of a slot being filled");
-        if (fabric && s.pins != 0 && s.content == nullptr) return fail("reuse of a slot pinned by a reader");
+        if (fabric && s.pins != 0 && s.content == nullptr)
+          return fail("reuse of a slot pinned by a reader");
         if (s.state == SlotState::kCached) {
           UncacheLocked(pool, op.slot);
           HolderUsedLocked(pool, op.slot);
@@ -3248,8 +3249,7 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
       const uint32_t id = options.dst_slots[leading + reserved];
       if (id >= pool->slots.size() || pool->slots[id].state != SlotState::kHeld ||
           pool->slots[id].content != nullptr || pool->slots[id].writers != 0 ||
-          pool->slots[id].pins != 0 ||
-          !Fillable(*pool, pool->slots[id]))
+          pool->slots[id].pins != 0 || !Fillable(*pool, pool->slots[id]))
         break;
       ++pool->slots[id].writers;
     }

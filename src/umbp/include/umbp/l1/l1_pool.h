@@ -623,7 +623,7 @@ class PoolManager {
     SlotState state = SlotState::kVacant;
     // A cached slot stands in `Pool::lru`, or in `Pool::kept` when `kept`.
     bool kept = false;
-    uint32_t pins = 0;  // in-flight copies reading this slot
+    uint32_t pins = 0;     // in-flight copies reading this slot
     uint32_t writers = 0;  // held destinations may not be released or published while writing
     // Its neighbours in that list.
     uint32_t prev = kNoSlot;
