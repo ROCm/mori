@@ -153,6 +153,7 @@ def _fake_build(root: Path, arch: str) -> Path:
     (out / bitcode._BC_FILENAME).write_bytes(b"BC __mori_cco_gda_provider")
     for name in bitcode._NIC_PARAMS:
         (out / f"nic_{name}.ll").write_text("")
+    (out / bitcode._TOOLCHAIN_FILENAME).write_text("clang A\n")
     return out
 
 
@@ -269,13 +270,14 @@ def test_flydsl_binding_links_the_bitcode_of_the_arch_flydsl_compiles_for(monkey
     pytest.importorskip("flydsl")
     from mori.cco.device.flydsl import _internal
 
-    asked, linked = [], []
+    asked, externs, linked = [], [], []
 
     def find(arch=None, **_kwargs):
         asked.append(arch)
         return [f"/{arch}/libmori_cco_device.bc"]
 
     def link_extern(proto, bitcode_path, module_init_fn):
+        externs.append(bitcode_path)
         return lambda *args: linked.append(bitcode_path)
 
     monkeypatch.setattr(_internal, "find_cco_link_libs", find)
@@ -290,9 +292,12 @@ def test_flydsl_binding_links_the_bitcode_of_the_arch_flydsl_compiles_for(monkey
     # ARCH is FlyDSL's compile target when set, whatever FLYDSL_GPU_ARCH says.
     monkeypatch.setenv("ARCH", "gfx942")
     extern(1)
-    assert asked == ["gfx950", "gfx1250", "gfx942"]  # looked up once per arch
-    assert linked == [
-        f"/{a}/libmori_cco_device.bc" for a in ("gfx950", "gfx1250", "gfx950", "gfx942")
+    calls = ("gfx950", "gfx1250", "gfx950", "gfx942")
+    assert asked == list(calls)  # every call asks: the lookup is what caches
+    assert linked == [f"/{a}/libmori_cco_device.bc" for a in calls]
+    # One extern per bitcode, built on its first call.
+    assert externs == [
+        f"/{a}/libmori_cco_device.bc" for a in ("gfx950", "gfx1250", "gfx942")
     ]
 
 
@@ -319,28 +324,52 @@ def test_flydsl_binding_links_the_nic_parameters_only_for_wrappers_that_read_the
     for symbol in ("cco_lsa_ptr", "cco_sdma_quiet_queue", "cco_devcomm_rank"):
         _internal._ffi(symbol, ["uint64"], "uint64")(1)
     assert linked == []
-    _internal._ffi("cco_gda_wait_signal__thread", ["uint64"], "int32")(1)
+    gda = _internal._ffi("cco_gda_wait_signal__thread", ["uint64"], "int32")
+    gda(1)
     assert linked == ["/nic_mlx5.ll"]
+    # The next kernel may be for another NIC (MORI_CCO_NIC): asked again each call.
+    monkeypatch.setattr(
+        _internal, "find_cco_link_libs", lambda arch=None: ["/bc", "/nic_ionic.ll"]
+    )
+    gda(1)
+    assert linked == ["/nic_mlx5.ll", "/nic_ionic.ll"]
 
 
 def test_build_key_must_cover_every_mori_file_the_wrapper_includes(tmp_path):
     inc = tmp_path / "include" / "mori"
     (inc / "cco").mkdir(parents=True)
     (inc / "umbp").mkdir()
-    (inc / "hip_compat.hpp").write_text("")
+    for name in ("cco/cco.hpp", "cco/table.inc", "hip_compat.hpp", "umbp/x.hpp"):
+        (inc / name).write_text("")
     covered = f". {inc}/cco/cco.hpp\n.. {inc}/hip_compat.hpp\n. /opt/rocm/include/hip/hip_runtime.h\n"
     # A toolchain that lives under the checkout (a venv) is not mori's to hash.
     covered += f". {tmp_path}/.venv/rocm/include/hip/hip_runtime.h\n"
     bitcode._check_key_covers(tmp_path, covered)
     with pytest.raises(RuntimeError, match="umbp/x.hpp.*_key_sources"):
         bitcode._check_key_covers(tmp_path, covered + f"... {inc}/umbp/x.hpp\n")
+    # In a hashed directory, but of a suffix the key does not hash.
+    with pytest.raises(RuntimeError, match="cco/table.inc.*_KEY_SUFFIXES"):
+        bitcode._check_key_covers(tmp_path, covered + f".. {inc}/cco/table.inc\n")
+
+
+def test_build_key_covers_the_recipe_as_well_as_the_sources(fresh, tmp_path):
+    root = get_mori_source_root()
+    if root is None:
+        pytest.skip("mori sources not available")
+    key = bitcode._build_key(root, "gfx950")
+    assert key != bitcode._build_key(root, "gfx942")
+    # What is stripped and the NIC parameter modules are made by bitcode.py: a
+    # change there must not leave the builds it made before in place.
+    edited = tmp_path / "bitcode.py"
+    edited.write_bytes(Path(bitcode.__file__).read_bytes() + b"# edited\n")
+    fresh.setattr(bitcode, "__file__", str(edited))
+    assert bitcode._build_key(root, "gfx950") != key
 
 
 def test_a_named_toolchain_keeps_only_a_build_it_made(fresh, tmp_path):
     if get_mori_source_root() is None:
         pytest.skip("mori sources not available")
     out = _fake_build(tmp_path, "gfx950")
-    (out / bitcode._TOOLCHAIN_FILENAME).write_text("clang A\n")
     fresh.setattr(bitcode, "_toolchain", lambda rocm_path=None: ("hipcc", "opt"))
     fresh.setattr(bitcode, "_run", _no_compiler)
 
@@ -354,6 +383,107 @@ def test_a_named_toolchain_keeps_only_a_build_it_made(fresh, tmp_path):
     assert bitcode.build_cco_bitcode(
         "gfx950", tmp_path, rocm_path="/opt/rocm-a"
     ).is_file()
+
+
+def _fake_toolchain(fresh, made_by: str, *, final_step_fails: bool = False):
+    """Stand in for hipcc and opt: `made_by` compiles _IR."""
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd[0])
+        out = Path(cmd[-1])
+        if cmd[0] == "hipcc":
+            out.write_bytes(b"raw")
+        elif "-S" in cmd:
+            out.write_text(_IR)
+        elif final_step_fails:
+            raise RuntimeError("opt failed")
+        else:
+            out.write_bytes(f"BC by {made_by} __mori_cco_gda_provider".encode())
+        return ""
+
+    fresh.setattr(bitcode, "_toolchain", lambda rocm_path=None: ("hipcc", "opt"))
+    fresh.setattr(bitcode, "_toolchain_id", lambda hipcc: made_by)
+    fresh.setattr(bitcode, "_run", run)
+    return calls
+
+
+@pytest.mark.parametrize("missing", ["nic_ionic.ll", "toolchain.txt"])
+def test_a_build_missing_a_file_is_made_again(fresh, tmp_path, missing):
+    if get_mori_source_root() is None:
+        pytest.skip("mori sources not available")
+    out = _fake_build(tmp_path, "gfx950")
+    (out / missing).unlink()
+    calls = _fake_toolchain(fresh, "clang A\n")
+    bc = bitcode.build_cco_bitcode("gfx950", tmp_path)
+    assert calls == ["hipcc", "opt", "opt"]
+    assert (out / missing).is_file() and bc.read_bytes().startswith(b"BC by clang A")
+    assert bitcode.build_cco_bitcode("gfx950", tmp_path) == bc and len(calls) == 3
+
+
+def test_a_rebuild_cut_short_does_not_pass_the_old_bitcode_off_as_the_new(
+    fresh, tmp_path
+):
+    if get_mori_source_root() is None:
+        pytest.skip("mori sources not available")
+    out = _fake_build(tmp_path, "gfx950")  # made by "clang A"
+    bc = out / bitcode._BC_FILENAME
+    old = bc.read_bytes()
+
+    _fake_toolchain(fresh, "clang B\n", final_step_fails=True)
+    with pytest.raises(RuntimeError, match="opt failed"):
+        bitcode.build_cco_bitcode("gfx950", tmp_path, rocm_path="/opt/rocm-b")
+    # The old bitcode is still what lookups read, but nothing calls it clang B's.
+    assert bc.read_bytes() == old and bitcode.toolchain_of(bc) != "clang B\n"
+    assert [f.name for f in out.iterdir() if ".tmp" in f.name] == []
+
+    calls = _fake_toolchain(fresh, "clang B\n")
+    bitcode.build_cco_bitcode("gfx950", tmp_path, rocm_path="/opt/rocm-b")
+    assert calls == ["hipcc", "opt", "opt"]  # made again, not kept
+    assert bc.read_bytes().startswith(b"BC by clang B")
+    assert bitcode.toolchain_of(bc) == "clang B\n"
+
+
+def test_a_failed_compile_leaves_the_build_already_there_untouched(fresh, tmp_path):
+    if get_mori_source_root() is None:
+        pytest.skip("mori sources not available")
+    out = _fake_build(tmp_path, "gfx950")
+    before = {f.name: f.read_bytes() for f in out.iterdir()}
+    fresh.setattr(bitcode, "_toolchain", lambda rocm_path=None: ("hipcc", "opt"))
+    fresh.setattr(bitcode, "_toolchain_id", lambda hipcc: "clang B\n")
+    fresh.setattr(bitcode, "_run", _no_compiler)
+    with pytest.raises(AssertionError, match="nothing may compile"):
+        bitcode.build_cco_bitcode("gfx950", tmp_path, force=True)
+    after = {f.name: f.read_bytes() for f in out.iterdir() if f.suffix != ".flock"}
+    assert after == before
+
+
+def test_lookup_follows_a_setting_changed_inside_the_process(fresh, tmp_path):
+    if get_mori_source_root() is None:
+        pytest.skip("mori sources not available")
+    _fake_build(tmp_path / "a", "gfx950")
+    fresh.setattr(jit_config, "detect_nic_type", lambda: "mlx5")
+    fresh.setattr(jit_core, "is_ccqe_enabled", lambda: False)
+    fresh.setattr(bitcode, "build_cco_bitcode", _no_compiler)
+    fresh.setenv("MORI_CCO_AOT_DIR", str(tmp_path / "a"))
+
+    def nic():
+        return Path(bitcode.find_cco_link_libs("gfx950")[1]).name
+
+    # Kernels for several target machines compiled by one process.
+    assert nic() == "nic_mlx5.ll"
+    fresh.setenv("MORI_CCO_NIC", "ionic_ccqe")
+    assert nic() == "nic_ionic_ccqe.ll"
+    fresh.delenv("MORI_CCO_NIC")
+    assert nic() == "nic_mlx5.ll"
+
+    other = _fake_build(tmp_path / "b", "gfx950")
+    fresh.setenv("MORI_CCO_AOT_DIR", str(tmp_path / "b"))
+    assert bitcode.find_cco_link_libs("gfx950")[0] == str(other / bitcode._BC_FILENAME)
+    explicit = tmp_path / "explicit.bc"
+    explicit.write_bytes(b"BC for one nic")
+    fresh.setenv("MORI_CCO_BC", str(explicit))
+    assert bitcode.find_cco_link_libs("gfx950") == [str(explicit)]
 
 
 def test_build_leaves_nic_and_ccqe_as_link_time_parameters(tmp_path):

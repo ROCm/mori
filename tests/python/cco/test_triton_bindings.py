@@ -29,7 +29,7 @@ import triton
 import triton.language as tl
 from triton.compiler.errors import CompilationError
 
-from mori.cco.device.bitcode import _sdma_enabled, find_cco_bitcode
+from mori.cco.device.bitcode import find_cco_bitcode
 from mori.cco.device.ops import (
     CCO_DEVICE_FUNCTIONS,
     CCO_DEVICE_FUNCTIONS_BY_SYMBOL,
@@ -75,9 +75,6 @@ def sdma_runtime_flags_kernel(dev_comm, dst, src, flags):
 def test_sdma_constant_flags_fold_to_one_instantiation():
     # The handles pass SdmaFlags as a constant so the wrapper's dispatch over
     # every instantiation compiles away; a runtime `flags` keeps all of them.
-    if not _sdma_enabled():
-        pytest.skip("MORI was not built with BUILD_CCO_SDMA=ON")
-
     def instructions(kernel, *args):
         compiled = kernel.warmup(
             *args, grid=(1,), extern_libs=cco.get_extern_libs(), num_warps=1
@@ -322,11 +319,9 @@ def test_cov5_bitcode_contains_every_enabled_wrapper_symbol():
         text=True,
     )
     defined = {line.split()[0] for line in result.stdout.splitlines() if line}
-    expected = {
-        meta["symbol"]
-        for meta in CCO_DEVICE_FUNCTIONS.values()
-        if _sdma_enabled() or not meta["family"].startswith("sdma_")
-    }
+    # Every wrapper, SDMA included: the bitcode carries them whatever the host
+    # library was built with.
+    expected = {meta["symbol"] for meta in CCO_DEVICE_FUNCTIONS.values()}
     assert expected <= defined
     # And the other way: a wrapper nobody registered is unreachable from
     # FlyDSL and Triton, so it must not ship silently.
@@ -365,7 +360,6 @@ def test_cov5_bitcode_signatures_match_the_declared_abi():
     expected = {
         symbol: (llvm_type[meta["ret"]], [llvm_type[arg] for arg in meta["args"]])
         for symbol, (_, meta) in CCO_DEVICE_FUNCTIONS_BY_SYMBOL.items()
-        if _sdma_enabled() or not meta["family"].startswith("sdma_")
     }
 
     assert expected.keys() <= definitions.keys()
@@ -453,7 +447,6 @@ def test_cco_bitcode_is_shared_and_the_nic_picks_the_parameters(monkeypatch, tmp
     libs = []
     for nic in ("ionic_ccqe", "ionic", "bnxt"):
         monkeypatch.setenv("MORI_CCO_NIC", nic)
-        monkeypatch.setattr(bitcode, "_cached_libs", {})
         libs.append(bitcode.find_cco_link_libs())
     assert {pair[0] for pair in libs} == {str(bc)}
     # Triton links a library only for a called function whose name contains the
@@ -464,3 +457,19 @@ def test_cco_bitcode_is_shared_and_the_nic_picks_the_parameters(monkeypatch, tmp
         "nic_ionic.ll",
         "nic_bnxt.ll",
     ]
+
+
+def test_extern_libs_are_those_of_the_arch_the_caller_names(monkeypatch):
+    from mori.ir.triton.cco import runtime
+
+    asked = []
+
+    def find(arch=None):
+        asked.append(arch)
+        return ["/bc", "/nic_mlx5.ll"]
+
+    monkeypatch.setattr(runtime, "find_cco_link_libs", find)
+    # Triton compiling for another arch than mori detects: the caller names it.
+    assert cco.get_extern_libs("gfx942") == {"cco": "/bc", "cco_gda_": "/nic_mlx5.ll"}
+    cco.get_extern_libs()
+    assert asked == ["gfx942", None]

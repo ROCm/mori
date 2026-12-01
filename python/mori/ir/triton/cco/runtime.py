@@ -32,15 +32,19 @@ _LIB_KEY = "cco"
 _PARAMS_KEY = NIC_PARAMS_USERS
 
 
-def get_extern_libs() -> dict[str, str]:
+def get_extern_libs(arch: "str | None" = None) -> dict[str, str]:
     """Return the CCO bitcode mapping for a Triton kernel launch.
+
+    *arch* is the arch Triton compiles the kernel for. It defaults to the one
+    mori detects for this machine's GPU; name it where Triton is given another
+    target (``TRITON_OVERRIDE_ARCH``, a driver without a GPU).
 
     CCO carries all device state through explicit ``dev_comm`` and window
     handles, so unlike shmem this integration does not install a post-compile
     module initialization hook.
     """
 
-    bitcode, *params = find_cco_link_libs()
+    bitcode, *params = find_cco_link_libs(arch)
     libs = {_LIB_KEY: bitcode}
     if params:
         libs[_PARAMS_KEY] = params[0]

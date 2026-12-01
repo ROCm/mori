@@ -167,11 +167,12 @@ torchrun --standalone --nproc_per_node=2 \
      GDA ops that take a peer). The wrapper is inlined, so a
      compile-time constant `flags` folds to one instantiation; the Python
      handles always pass one. Prefer this for an axis with many combinations.
-   SDMA wrappers go inside `#if BUILD_CCO_SDMA`. JIT re-compiles automatically —
-   the cache key includes the wrapper source and the cco headers.
+   SDMA wrappers go inside `#if BUILD_CCO_SDMA`; the bitcode is always built
+   with it on. JIT re-compiles automatically — the cache key includes the
+   wrapper source and the cco headers.
 2. Add the scalar signature once to `CCO_DEVICE_FUNCTIONS` in `ops.py`. Give an
-   SDMA op a `family` starting with `sdma_`: the bitcode tests use it to skip
-   the op when BUILD_CCO_SDMA is off (the `#if` above is what drops the symbol).
+   SDMA op a `family` starting with `sdma_`: tests that run a kernel use it to
+   skip the op when the host library was built without SDMA queues.
    Triton exports the entry and FlyDSL binds it (`_bindings.ALL`) automatically.
 3. Expose it as a method in both `flydsl/handles.py` and
    `mori/ir/triton/cco/handles.py`, with the keywords of the C++ template

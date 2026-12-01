@@ -43,12 +43,13 @@ calls one: a kernel of the LSA and SDMA wrappers links the bitcode alone.
 
 Building ahead of time and building on first use are the same function. Each
 build goes to ``<root>/<arch>/<key>/``, where the key hashes the sources the
-wrapper includes and the compile flags; only the root differs::
+wrapper includes, the compile flags and this file; only the root differs::
 
     python -m mori.cco.device.aot --arch gfx942 gfx950 gfx1250
 
 needs hipcc but no GPU and no NIC, and writes into the installed package (or
-``--out``). Each build records the toolchain that made it (``toolchain.txt``).
+``--out``). Each build records the toolchain that made it (``toolchain.txt``),
+written last: a build without it is not whole and is made again.
 Resolution order:
 
   1. ``MORI_CCO_BC``: an explicit bitcode; its ``nic_*.ll`` are looked up beside it
@@ -94,10 +95,16 @@ _NIC_PARAMS = {
     "ionic_ccqe": (3, 1),
 }
 
+# Suffixes of the mori sources the build key hashes (the wheel ships these).
+_KEY_SUFFIXES = (".hpp", ".h", ".cuh", ".cpp", ".hip")
+
 # The wrappers that read the parameters: every GDA one, and no other.
 NIC_PARAMS_USERS = "cco_gda_"
 
-_cached_libs: "dict[str | None, list[str]]" = {}
+# Keyed by the arch and the settings the lookup reads, so changing one of them
+# inside a process (kernels for several target machines) takes effect.
+_LOOKUP_ENV = ("MORI_CCO_BC", _AOT_ENV, "MORI_CCO_NIC")
+_cached_libs: "dict[tuple, list[str]]" = {}
 
 
 def _sdma_enabled() -> bool:
@@ -178,13 +185,33 @@ def _key_sources(mori_root: Path) -> "list[Path]":
     return [mori_root / _WRAPPER, include / "cco", include / "core", *top_level]
 
 
-def _build_key(mori_root: Path, arch: str) -> str:
-    """Directory name of one build: the sources it includes and its flags."""
-    from mori.jit.cache import _hash_tree
+def _key_files(mori_root: Path) -> "list[Path]":
+    """Every file the build key hashes: _key_sources(), directories expanded."""
+    files = []
+    for source in _key_sources(mori_root):
+        if source.is_dir():
+            files += sorted(
+                f
+                for f in source.rglob("*")
+                if f.suffix in _KEY_SUFFIXES and f.is_file()
+            )
+        elif source.is_file():
+            files.append(source)
+    return files
 
-    sources = _hash_tree(_key_sources(mori_root))
-    flags = "|".join(_compile_flags(arch))
-    return hashlib.sha256(f"{sources}|{flags}".encode()).hexdigest()[:12]
+
+def _build_key(mori_root: Path, arch: str) -> str:
+    """Directory name of one build: what goes into it, hashed.
+
+    The sources the wrapper includes, the flags, and this file: it holds the rest
+    of the recipe (what is stripped, the NIC parameter modules).
+    """
+    h = hashlib.sha256()
+    for f in _key_files(mori_root):
+        h.update(f.read_bytes())
+    h.update(Path(__file__).read_bytes())
+    h.update("|".join(_compile_flags(arch)).encode())
+    return h.hexdigest()[:12]
 
 
 def _check_key_covers(mori_root: Path, include_trace: str) -> None:
@@ -194,7 +221,7 @@ def _check_key_covers(mori_root: Path, include_trace: str) -> None:
     outside _key_sources would leave stale bitcode in place after an edit.
     """
     own = [(mori_root / d).resolve() for d in ("include", "src", "3rdparty")]
-    covered = [p.resolve() for p in _key_sources(mori_root)]
+    hashed = {f.resolve() for f in _key_files(mori_root)}
     for line in include_trace.splitlines():
         match = re.match(r"^\.+ (\S.*)$", line)
         if match is None:
@@ -202,10 +229,10 @@ def _check_key_covers(mori_root: Path, include_trace: str) -> None:
         path = Path(match.group(1)).resolve()
         if not any(tree in path.parents for tree in own):
             continue  # a system or HIP header
-        if not any(c == path or c in path.parents for c in covered):
+        if path not in hashed:
             raise RuntimeError(
                 f"{path} is included by {_WRAPPER} but is not in the bitcode's build "
-                "key: add it to _key_sources()"
+                "key: add it to _key_sources() or _KEY_SUFFIXES"
             )
 
 
@@ -321,6 +348,17 @@ def toolchain_of(bc_path: Path) -> str:
     return record.read_text() if record.is_file() else ""
 
 
+def _usable(build: Path, toolchain: "str | None") -> bool:
+    """Whether *build* is whole and, when a toolchain is named, made by it.
+
+    toolchain.txt is written last, so a build that has it has everything.
+    """
+    names = [_BC_FILENAME, _TOOLCHAIN_FILENAME, *(f"nic_{n}.ll" for n in _NIC_PARAMS)]
+    if not all((build / name).is_file() for name in names):
+        return False
+    return toolchain is None or toolchain_of(build / _BC_FILENAME) == toolchain
+
+
 def _run(cmd: "list[str]") -> str:
     result = subprocess.run(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
@@ -343,8 +381,8 @@ def build_cco_bitcode(
     """Build the bitcode and its NIC parameter modules for *arch* under *root*.
 
     The one build used ahead of time and on first use. Needs hipcc and the mori
-    sources, no GPU and no NIC. Returns the bitcode path; a build already there is
-    kept unless *force*.
+    sources, no GPU and no NIC. Returns the bitcode path; a whole build already
+    there is kept unless *force*, one missing a file is made again.
 
     *rocm_path* names the ROCm whose hipcc compiles it (default: ``ROCM_PATH``).
     A bitcode can be read only by an LLVM at least as new as the one that wrote
@@ -352,7 +390,7 @@ def build_cco_bitcode(
     is named, a build already there is kept only if that toolchain made it.
     """
     from mori.jit.config import get_mori_source_root
-    from mori.jit.core import FileBaton
+    from mori.jit.core import FileBaton, _atomic_output
 
     mori_root = mori_root or get_mori_source_root()
     if mori_root is None or not (mori_root / _WRAPPER).is_file():
@@ -360,21 +398,16 @@ def build_cco_bitcode(
 
     out_dir = build_dir(root, arch, mori_root)
     bc_path = out_dir / _BC_FILENAME
-    if bc_path.is_file() and not force:
-        if rocm_path is None:
-            return bc_path
-        if toolchain_of(bc_path) == _toolchain_id(_toolchain(rocm_path)[0]):
-            return bc_path
-        force = True  # there, but made by another toolchain than the one asked for
+    named = _toolchain_id(_toolchain(rocm_path)[0]) if rocm_path else None
+    if not force and _usable(out_dir, named):
+        return bc_path
     hipcc, opt = _toolchain(rocm_path)
     made_by = _toolchain_id(hipcc)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with FileBaton(
-        out_dir / f".{_BC_FILENAME}.flock", wait_for=None if force else bc_path
-    ) as baton:
-        if not force and (baton.skipped or bc_path.is_file()):
-            return bc_path
+    with FileBaton(out_dir / f".{_BC_FILENAME}.flock"):
+        if not force and _usable(out_dir, named):
+            return bc_path  # another process built it while this one waited
         with tempfile.TemporaryDirectory(prefix="mori_cco_bc_") as tmp:
             raw_bc, raw_ll, out_ll = (
                 Path(tmp) / n for n in ("raw.bc", "raw.ll", "out.ll")
@@ -388,24 +421,18 @@ def build_cco_bitcode(
             ir_text = _strip_fixed_parameters(raw_ll.read_text())
             out_ll.write_text(ir_text)
 
-            # Readers take the bitcode as soon as it exists: write everything
-            # else first, then move the bitcode into place.
-            suffix = f".{os.getpid()}.tmp"
-            files = {
-                f"nic_{name}.ll": _nic_params_ir(ir_text, provider, ccqe)
-                for name, (provider, ccqe) in _NIC_PARAMS.items()
-            }
-            files[_TOOLCHAIN_FILENAME] = made_by
-            for name, text in files.items():
-                tmp_file = out_dir / f".{name}{suffix}"
-                tmp_file.write_text(text)
-                os.replace(tmp_file, out_dir / name)
-            tmp_bc = out_dir / f".{_BC_FILENAME}{suffix}"
-            try:
+            # Readers take the bitcode as soon as it exists, so its parameter
+            # modules go in before it. toolchain.txt marks the build whole: gone
+            # first and back last, so a build cut short is made again and an old
+            # bitcode is never left under a new toolchain's name.
+            (out_dir / _TOOLCHAIN_FILENAME).unlink(missing_ok=True)
+            for name, (provider, ccqe) in _NIC_PARAMS.items():
+                with _atomic_output(out_dir / f"nic_{name}.ll") as tmp_file:
+                    tmp_file.write_text(_nic_params_ir(ir_text, provider, ccqe))
+            with _atomic_output(bc_path) as tmp_bc:
                 _run([opt, str(out_ll), "-o", str(tmp_bc)])
-                os.replace(tmp_bc, bc_path)
-            finally:
-                tmp_bc.unlink(missing_ok=True)
+            with _atomic_output(out_dir / _TOOLCHAIN_FILENAME) as tmp_file:
+                tmp_file.write_text(made_by)
     return bc_path
 
 
@@ -418,8 +445,9 @@ def _find_built(arch: str) -> "Path | None":
         # The sources are the key. Without them a build cannot be matched to this
         # mori, and a bitcode of another version corrupts memory rather than fails.
         raise FileNotFoundError(f"mori sources not found (need {_WRAPPER})")
+    key = _build_key(mori_root, arch)
     for root in (*_aot_roots(), _jit_root()):
-        bc = build_dir(root, arch, mori_root) / _BC_FILENAME
+        bc = Path(root) / arch / key / _BC_FILENAME
         if bc.is_file():
             return bc
     return None
@@ -472,7 +500,8 @@ def find_cco_link_libs(arch: "str | None" = None, *, build: bool = True) -> "lis
     *arch* defaults to this machine's GPU. With ``build=False`` only a prebuilt
     bitcode is taken.
     """
-    libs = _cached_libs.get(arch)
+    cache_key = (arch, *(os.environ.get(name) for name in _LOOKUP_ENV))
+    libs = _cached_libs.get(cache_key)
     if libs is None:
         bc = _locate(arch, build)
         libs = [str(bc)]
@@ -484,7 +513,7 @@ def find_cco_link_libs(arch: "str | None" = None, *, build: bool = True) -> "lis
                 f"{bc} takes its NIC as a link-time parameter, but {params.name} is "
                 "not next to it: copy the whole build directory, not the bitcode alone"
             )
-        _cached_libs[arch] = libs
+        _cached_libs[cache_key] = libs
     return list(libs)
 
 

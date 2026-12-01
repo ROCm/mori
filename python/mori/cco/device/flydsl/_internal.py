@@ -66,11 +66,11 @@ def _load_flydsl():
 
 
 class _LazyExtern:
-    """Builds the linked extern on first call (defers bitcode lookup), per arch."""
+    """Builds the linked extern on first call (defers bitcode lookup), per bitcode."""
 
     def __init__(self, symbol, args, ret, pure=False):
         self._symbol, self._args, self._ret, self._pure = symbol, list(args), ret, pure
-        self._by_arch = {}
+        self._by_bitcode = {}
 
     def __call__(self, *args):
         # The arch FlyDSL compiles this kernel for: ARCH, else FLYDSL_GPU_ARCH,
@@ -81,16 +81,17 @@ class _LazyExtern:
             arch = get_backend().target.arch
         except (ImportError, RuntimeError):  # older FlyDSL, or no target named
             arch = None  # this machine's, as find_cco_link_libs() detects it
-        if arch not in self._by_arch:
+        # Asked on every call (the lookup caches): the arch and MORI_CCO_NIC may
+        # differ from one kernel to the next.
+        bitcode, *params = find_cco_link_libs(arch)
+        fn = self._by_bitcode.get(bitcode)
+        if fn is None:
             ffi, link_extern = _load_flydsl()
-            bitcode, *params = find_cco_link_libs(arch)
-            fn = link_extern(
+            fn = self._by_bitcode[bitcode] = link_extern(
                 ffi(self._symbol, self._args, self._ret, is_pure=self._pure),
                 bitcode_path=bitcode,
                 module_init_fn=None,
             )
-            self._by_arch[arch] = (fn, params)
-        fn, params = self._by_arch[arch]
         out = fn(*args)  # registers the bitcode with the kernel being traced
         # The NIC parameters go after it: a library is linked only for symbols
         # already referenced, and it is the bitcode that references them. Only

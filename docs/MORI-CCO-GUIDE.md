@@ -230,7 +230,7 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table, mori.cco.device)
 | `mori.cco.device.find_cco_link_libs()` | Locate both, in link order (see below) |
 | `mori.cco.device.CCO_DEVICE_FUNCTIONS` | ABI metadata for the wrappers, shared by both frameworks |
 | `mori.cco.device.flydsl` | FlyDSL bindings |
-| `mori.ir.triton.cco` | Triton bindings. `get_extern_libs()` returns the `extern_libs` dict |
+| `mori.ir.triton.cco` | Triton bindings. `get_extern_libs()` returns the `extern_libs` dict; `get_extern_libs(arch)` for a kernel Triton compiles for another arch than this machine's GPU |
 
 Each template axis (coop scope, thread mode, signal action, doorbell mode) is a separate `extern "C"` symbol. The framework picks the symbol at trace time, so the kernel makes one direct call and pays no dispatch cost.
 
@@ -278,7 +278,7 @@ To ship it in a wheel, name the archs when the wheel is built:
 MORI_CCO_AOT_ARCHS='gfx942;gfx950;gfx1250' pip wheel --no-deps .
 ```
 
-A bitcode can be read only by an LLVM at least as new as the one that wrote it, and FlyDSL and Triton each bundle their own. So build it with the oldest ROCm in use: `MORI_CCO_AOT_ROCM_PATH` (or `--rocm-path`) names the ROCm whose hipcc compiles it, by default the one building the wheel. Each build records its toolchain in `toolchain.txt`, and a named toolchain keeps an existing build only if it made it.
+A bitcode can be read only by an LLVM at least as new as the one that wrote it, and FlyDSL and Triton each bundle their own. So build it with the oldest ROCm in use: `MORI_CCO_AOT_ROCM_PATH` (or `--rocm-path`) names the ROCm whose hipcc compiles it, by default the one building the wheel. Each build records its toolchain in `toolchain.txt`, written last: a named toolchain keeps an existing build only if it made it, and a build missing a file is made again.
 
 A build already in `python/mori/cco/device/aot` for the same sources is kept, so the bitcode can also be made once with that ROCm and dropped into each wheel build. The wheel ships that directory as it is: a build of other sources or archs found there fails the wheel build. A wheel built without `MORI_CCO_AOT_ARCHS` ships none.
 

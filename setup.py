@@ -458,18 +458,18 @@ def _build_cco_bitcode(root_dir: Path) -> None:
             elif before == path.stat().st_mtime_ns:
                 how = "kept the one already there"
             else:
-                how = "rebuilt (another toolchain had made it)"
+                how = "rebuilt (it was incomplete, or another toolchain's)"
             print(f"[mori] cco device bitcode for {arch}: {how}, made by {made_by}")
     finally:
         sys.path.remove(python_dir)
 
 
 def _write_cco_build_flags(root_dir: Path, *, sdma: bool) -> None:
-    """Bake the SDMA build flag into the package so the runtime JIT matches it.
+    """Record in the package whether the host library was built with SDMA.
 
-    Writes python/mori/cco/device/_build_flags.py; mori.cco.device.bitcode reads
-    it so `BUILD_CCO_SDMA=ON pip install .` JITs a matching device wrapper by
-    default (env still overrides).
+    Writes python/mori/cco/device/_build_flags.py. The device bitcode carries the
+    SDMA wrappers either way; tests read this (env overrides) to skip the cases
+    that need SDMA queues.
     """
     flags_path = root_dir / "python" / "mori" / "cco" / "device" / "_build_flags.py"
     flags_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1314,8 +1314,8 @@ setup(
     },
     exclude_package_data={
         "mori": ["*.a"],
-        # MANIFEST.in includes every *.bc under python/: without this a build left
-        # in the tree by `python -m mori.cco.device.aot` would ship unasked.
+        # A build left in the tree by `python -m mori.cco.device.aot` ships only
+        # when asked (MANIFEST.in prunes it from the sdist as well).
         "mori.cco.device": [] if _SHIP_CCO_BITCODE else ["*.bc", *_CCO_BITCODE_FILES],
     },
     cmdclass={

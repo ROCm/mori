@@ -24,6 +24,13 @@ jobs:
     env:
       IMAGE: rocm/mori:manylinux-rocm${{ matrix.rocm }}
       MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64
+      # docker/Dockerfile.manylinux arguments for ROCm 7.2.4: the py3.10 lane's
+      # image, and the one both lanes build the cco device bitcode in.
+      ROCM_7_2_4_ARGS: >-
+        --build-arg ROCM_VERSION=7.2.4
+        --build-arg ROCM_REPO=https://repo.radeon.com/rocm/rhel8/7.2.4/main
+        --build-arg ROCM_GPG=https://repo.radeon.com/rocm/rocm.gpg.key
+        --build-arg "ROCM_PACKAGES=rocm-hip-runtime-devel rocm-smi-lib"
     strategy:
       fail-fast: false
       matrix:
@@ -35,14 +42,8 @@ jobs:
           # every night, and 10.1, the Dockerfile's default, for py3.12.
           - python: "3.10"
             rocm: "7.2.4"
-            rocm_build_args: >-
-              --build-arg ROCM_VERSION=7.2.4
-              --build-arg ROCM_REPO=https://repo.radeon.com/rocm/rhel8/7.2.4/main
-              --build-arg ROCM_GPG=https://repo.radeon.com/rocm/rocm.gpg.key
-              --build-arg "ROCM_PACKAGES=rocm-hip-runtime-devel rocm-smi-lib"
           - python: "3.12"
             rocm: "10.1"
-            rocm_build_args: ""
     steps:
       # Must precede Checkout: later steps run as root inside the CI container
       # and write build output into the mounted workspace. Cleanup chowns it
@@ -73,7 +74,7 @@ jobs:
             rm -rf /runner_temp/dist /runner_temp/dist-pypi || true
 
       - name: Build manylinux image
-        run: $CT build --network=host ${{ matrix.rocm_build_args }} -t $IMAGE -f docker/Dockerfile.manylinux .
+        run: $CT build --network=host ${{ matrix.rocm == '7.2.4' && env.ROCM_7_2_4_ARGS || '' }} -t $IMAGE -f docker/Dockerfile.manylinux .
 
       # The wheels carry the cco device bitcode, so a machine without hipcc can
       # still compile FlyDSL and Triton kernels. A bitcode can be read only by an
@@ -86,11 +87,7 @@ jobs:
         env:
           BITCODE_IMAGE: rocm/mori:manylinux-rocm7.2.4
         run: |
-          $CT build --network=host \
-            --build-arg ROCM_VERSION=7.2.4 \
-            --build-arg ROCM_REPO=https://repo.radeon.com/rocm/rhel8/7.2.4/main \
-            --build-arg ROCM_GPG=https://repo.radeon.com/rocm/rocm.gpg.key \
-            --build-arg "ROCM_PACKAGES=rocm-hip-runtime-devel rocm-smi-lib" \
+          $CT build --network=host ${{ env.ROCM_7_2_4_ARGS }} \
             -t $BITCODE_IMAGE -f docker/Dockerfile.manylinux .
           $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE -w $GITHUB_WORKSPACE \
             $BITCODE_IMAGE bash -c "
