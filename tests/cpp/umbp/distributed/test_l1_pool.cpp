@@ -1085,6 +1085,7 @@ class FakeStore final : public BackingStore {
 
   std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
     if (on_call) on_call();
+    if (on_read) on_read();
     std::lock_guard<std::mutex> lock(mutex_);
     ++read_calls;
     std::vector<bool> filled(blocks.size(), false);
@@ -1175,6 +1176,7 @@ class FakeStore final : public BackingStore {
   bool refuse_memory = false;
   bool refuse_writes = false;
   std::function<void()> on_call;       // on entry to Write, Read and Contains
+  std::function<void()> on_read;       // on entry to Read
   std::function<void()> after_lookup;  // once Contains has its answer
 
  private:
@@ -1214,6 +1216,7 @@ class L1StoreTest : public L1PoolTest {
     options.write_at_eviction = write_at_eviction;
     options.write_at_publish = write_at_publish;
     options.threads = 2;
+    options.release_held = release_held;
     manager->SetBackingStore(store, options);
     L1PoolTest::BringPools();
   }
@@ -1254,7 +1257,32 @@ class L1StoreTest : public L1PoolTest {
 
   uint64_t Written() { return StatsOf("p0").written_back_slots + StatsOf("p1").written_back_slots; }
 
+  // The key space the pools write under: what a report of the store's own
+  // eviction names its keys in.
+  std::string Space() {
+    const std::vector<std::string> spaces = manager->StoreSpaces();
+    EXPECT_EQ(spaces.size(), 1u);
+    return spaces.empty() ? std::string() : spaces[0];
+  }
+  // The store evicts `key` on its own, and says so before and after.
+  void StoreEvicts(const std::string& key) {
+    manager->StoreWillDrop(Space(), {key});
+    store->Drop(key);
+    manager->StoreDropped(Space(), {key}, {true});
+  }
+  // The keys a store that must free `slots` slots' worth is named, in order.
+  std::vector<std::string> Released(size_t slots) {
+    std::vector<std::string> keys;
+    for (const PoolManager::StoreKeys& named : manager->ReleaseToStore(slots * kSlotBytes)) {
+      EXPECT_EQ(named.space, Space());
+      EXPECT_EQ(named.key_bytes, kSlotBytes);
+      keys.insert(keys.end(), named.keys.begin(), named.keys.end());
+    }
+    return keys;
+  }
+
   std::shared_ptr<FakeStore> store;
+  bool release_held = true;  // UMBP_L1_STORE_EVICT_HELD
 };
 
 TEST_F(L1StoreTest, ContentAnEngineJustComputedIsNotWrittenToTheStore) {
@@ -2131,6 +2159,533 @@ TEST_F(L1PoolTest, ASlowCopyBetweenPoolsIsReported) {
                            std::to_string(2 * (kUnitA + kUnitB))),
             std::string::npos)
       << seen.last;
+}
+
+// ---- The store evicts on its own, and tells the pools. ----
+
+TEST_F(L1StoreTest, AKeyTheStoreDroppedWhileAPoolHeldItIsWrittenAgainBeforeItsLastCopyGoes) {
+  Bring(/*ahead=*/1.0);
+  Cache(0, {"a", "b"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").written_ahead_slots == 2; }));
+  StoreEvicts("a");
+  EXPECT_EQ(StatsOf("p0").store_dropped_held_slots, 1u) << "held in L1: nothing was lost";
+  EXPECT_EQ(StatsOf("p0").store_dropped_keys, 1u);
+  EXPECT_EQ(StatsOf("p1").store_dropped_keys, 1u) << "a count of the group";
+  // No longer remembered as written, so the writer ahead writes it again.
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").written_ahead_slots == 3; }));
+  EXPECT_EQ(store->written, 3);
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  FetchResult fetched = manager->Fetch("p1", {"a", "b"});
+  ASSERT_EQ(fetched.slots.size(), 2u);
+  EXPECT_TRUE(Holds(1, fetched.slots[0], 1));
+  EXPECT_TRUE(Holds(1, fetched.slots[1], 2));
+}
+
+TEST_F(L1StoreTest, AKeyTheStoreDroppedIsWrittenAtItsEvictionWhenNothingWritesAhead) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);                                              // in the store only
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);  // back in L1, still in the store
+  StoreEvicts("a");
+  EXPECT_EQ(StatsOf("p1").unstored_slots, 1u);
+  EvictAll(1);  // the last copy, of a key the store no longer has
+  EXPECT_EQ(StatsOf("p1").written_back_slots, 1u);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  FetchResult fetched = manager->Fetch("p0", {"a"});
+  ASSERT_EQ(fetched.slots.size(), 1u);
+  EXPECT_TRUE(Holds(0, fetched.slots[0], 1));
+}
+
+TEST_F(L1StoreTest, AStoreThatSaysNothingLosesTheKeyUnseen) {
+  // What the reports are for: the same steps without them.
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  store->Drop("a");
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("p1").written_back_slots, 0u) << "believed to be in the store";
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u) << "and so not even counted";
+  EXPECT_TRUE(manager->Fetch("p0", {"a"}).slots.empty());
+}
+
+TEST_F(L1StoreTest, AKeyTheStoreDroppedThatNoPoolHoldsIsOnlyCounted) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  StoreEvicts("a");
+  EXPECT_EQ(StatsOf("p0").store_dropped_keys, 1u);
+  EXPECT_EQ(StatsOf("p0").store_dropped_held_slots + StatsOf("p1").store_dropped_held_slots, 0u);
+  EXPECT_TRUE(manager->Fetch("p1", {"a"}).slots.empty());
+}
+
+TEST_F(L1StoreTest, ALastCopyEvictedWhileTheStoreIsDroppingItsKeyIsCountedLost) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  const int writes = store->write_calls;
+  manager->StoreWillDrop(Space(), {"a"});
+  // The store would still answer that it has the key: it is not asked.
+  EvictAll(1);
+  EXPECT_EQ(store->write_calls, writes);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 1u);
+}
+
+TEST_F(L1StoreTest, AKeyTheStoreIsDroppingIsNotOfferedUntilTheStoreSaysWhatBecameOfIt) {
+  Bring(/*ahead=*/1.0);
+  Cache(0, {"a"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").written_ahead_slots == 1; }));
+  manager->StoreWillDrop(Space(), {"a"});
+  EXPECT_EQ(StatsOf("p0").unstored_slots, 1u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  EXPECT_EQ(StatsOf("p0").written_ahead_slots, 1u) << "the writer ahead leaves it alone";
+  store->Drop("a");
+  manager->StoreDropped(Space(), {"a"}, {true});
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").written_ahead_slots == 2; }));
+  EXPECT_EQ(StatsOf("p0").unstored_slots, 0u);
+}
+
+TEST_F(L1StoreTest, AKeyTheStoreKeptAfterAllCountsAsStoredAgain) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  const int writes = store->write_calls;
+  manager->StoreWillDrop(Space(), {"a"});
+  manager->StoreDropped(Space(), {"a"}, {false});  // a reader held it: not dropped
+  EXPECT_EQ(StatsOf("p1").unstored_slots, 0u);
+  EXPECT_EQ(StatsOf("p1").store_dropped_keys, 0u);
+  EvictAll(1);
+  EXPECT_EQ(store->write_calls, writes);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u);
+}
+
+TEST_F(L1StoreTest, AWriteTheStoreDroppedItsKeyDuringDoesNotCountAsStored) {
+  Bring(/*ahead=*/1.0);
+  const std::string space = Space();
+  std::atomic<bool> reported{false};
+  // The store reports that it dropped the key while the first write of it is
+  // inside the store: it may have dropped what that write put there.
+  store->on_call = [&] {
+    if (!reported.exchange(true)) manager->StoreDropped(space, {"a"}, {true});
+  };
+  Cache(0, {"a"}, 1);
+  ASSERT_TRUE(Eventually([&] { return store->write_calls >= 2; })) << "offered again";
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  EXPECT_EQ(store->written, 1) << "the store had it: the second offer copied nothing";
+}
+
+TEST_F(L1StoreTest, AWriteTheStoreDroppedAnotherKeyDuringCountsAsStored) {
+  Bring(/*ahead=*/1.0);
+  const std::string space = Space();
+  // Every write runs while the store reports the drop of some other key, as
+  // every one does while a store over its watermark evicts.
+  store->on_call = [&] {
+    manager->StoreWillDrop(space, {"another"});
+    manager->StoreDropped(space, {"another"}, {true});
+  };
+  Cache(0, {"a", "b"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  EXPECT_EQ(StatsOf("p0").offered_slots, 2u) << "each key offered once: neither write forgotten";
+  EXPECT_EQ(StatsOf("p0").written_ahead_slots, 2u);
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 0u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+}
+
+TEST_F(L1StoreTest, ALoadTheStoreDroppedItsKeyDuringIsWrittenAgainAtItsEviction) {
+  Bring();
+  const std::string space = Space();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  store->on_read = [&] { manager->StoreDropped(space, {"a"}, {true}); };
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  store->on_read = nullptr;
+  EXPECT_EQ(StatsOf("p1").unstored_slots, 1u) << "the store may have dropped it since";
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("p1").written_back_slots, 1u);
+  EXPECT_EQ(store->written, 1) << "it had not: the write copied nothing";
+}
+
+TEST_F(L1StoreTest, ALoadTheStoreDroppedAnotherKeyDuringCountsAsStored) {
+  Bring();
+  const std::string space = Space();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  store->on_read = [&] {
+    manager->StoreWillDrop(space, {"another"});
+    manager->StoreDropped(space, {"another"}, {true});
+  };
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  store->on_read = nullptr;
+  EXPECT_EQ(StatsOf("p1").unstored_slots, 0u) << "the drop was of another key";
+  const int writes = store->write_calls;
+  EvictAll(1);
+  EXPECT_EQ(store->write_calls, writes) << "in the store: its eviction writes nothing";
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u);
+}
+
+TEST_F(L1StoreTest, OfTwoEvictionsOfOneKeyTheOneThatDroppedItIsBelieved) {
+  Bring();
+  const std::string space = Space();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);  // held, and in the store
+  // Two of the store's evictions name the key; one drops it, and the other,
+  // which had looked before that, reports afterwards that the key was kept.
+  manager->StoreWillDrop(space, {"a"});
+  manager->StoreWillDrop(space, {"a"});
+  store->Drop("a");
+  manager->StoreDropped(space, {"a"}, {true});
+  manager->StoreDropped(space, {"a"}, {false});
+  EXPECT_EQ(StatsOf("p1").unstored_slots, 1u) << "the stale report made it stored again";
+  EvictAll(1);
+  EXPECT_EQ(StatsOf("p1").written_back_slots, 1u);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u);
+}
+
+TEST_F(L1StoreTest, AClearedStoreHoldsNothingThePoolsCountOn) {
+  Bring(/*ahead=*/1.0);
+  Cache(0, {"a", "b"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").written_ahead_slots == 2; }));
+  store->Drop("a");
+  store->Drop("b");
+  manager->StoreCleared();
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").written_ahead_slots == 4; }));
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  EXPECT_EQ(manager->Fetch("p1", {"a", "b"}).slots.size(), 2u);
+}
+
+TEST_F(L1StoreTest, AReportForAKeySpaceAClearLeftBehindChangesNothing) {
+  Bring(/*ahead=*/1.0);
+  Cache(0, {"a"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").written_ahead_slots == 1; }));
+  const std::string old_space = Space();
+  ASSERT_TRUE(manager->Clear("p1").ok);  // the group moves to a new key space
+  ASSERT_NE(Space(), old_space);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  manager->StoreWillDrop(old_space, {"a"});
+  manager->StoreDropped(old_space, {"a"}, {true});
+  EXPECT_EQ(StatsOf("p0").unstored_slots, 0u);
+  EXPECT_EQ(StatsOf("p0").store_dropped_keys, 0u);
+}
+
+// ---- A store that must evict is named the keys the pools still hold. ----
+
+TEST_F(L1StoreTest, AStoreThatMustEvictIsNamedTheKeysAPoolHoldsTheMostRecentlyUsedFirst) {
+  BringWriteThrough();
+  Cache(0, {"k0", "k1", "k2", "k3", "k4"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  EXPECT_EQ(Released(2), (std::vector<std::string>{"k4", "k3"}));
+  EXPECT_EQ(StatsOf("p0").store_released_slots, 2u);
+  EXPECT_EQ(StatsOf("p0").unstored_slots, 0u) << "naming a key changes nothing";
+  // The walk goes on from where it stopped: each key is named once in it.
+  EXPECT_EQ(Released(1), (std::vector<std::string>{"k2"}));
+  EXPECT_EQ(Released(8), (std::vector<std::string>{"k1", "k0"}));
+  EXPECT_TRUE(Released(8).empty()) << "the walk is over; the pool is left alone for a while";
+  EXPECT_EQ(StatsOf("p0").store_released_slots, 5u);
+}
+
+TEST_F(L1StoreTest, ANamedKeyTheStoreDoesNotDropStaysStored) {
+  BringWriteThrough();
+  Cache(0, {"a"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  ASSERT_EQ(Released(1), (std::vector<std::string>{"a"}));
+  // The store had enough without it: nothing is reported, nothing to correct.
+  EXPECT_EQ(StatsOf("p0").unstored_slots, 0u);
+  const int writes = store->write_calls;
+  EvictAll(0);
+  EXPECT_EQ(store->write_calls, writes) << "still in the store: its eviction writes nothing";
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  FetchResult fetched = manager->Fetch("p1", {"a"});
+  ASSERT_EQ(fetched.slots.size(), 1u);
+  EXPECT_TRUE(Holds(1, fetched.slots[0], 1));
+}
+
+TEST_F(L1StoreTest, ANamedKeyEvictedFromL1BeforeTheStoreDropsItIsCountedAsDroppedUnheld) {
+  BringWriteThrough();
+  Cache(0, {"a"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  ASSERT_EQ(Released(1), (std::vector<std::string>{"a"}));
+  EvictAll(0);       // believed stored, and it is
+  StoreEvicts("a");  // the store then drops what it was named
+  EXPECT_EQ(StatsOf("p0").store_dropped_keys, 1u);
+  EXPECT_EQ(StatsOf("p0").store_dropped_held_slots + StatsOf("p1").store_dropped_held_slots, 0u)
+      << "no pool held it any more: the counters say the key is gone";
+}
+
+TEST_F(L1StoreTest, ACallLooksAtABoundedNumberOfSlotsAndGoesOnWhereTheLastOneStopped) {
+  BringWriteThrough();
+  manager->SetReleaseWalkLimits(/*slice_slots=*/2, /*call_slices=*/2);
+  Cache(0, {"k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  std::vector<std::string> named;
+  for (int call = 0; call < 8; ++call) {
+    const uint64_t before = manager->ReleaseWalked().slots;
+    const std::vector<std::string> keys = Released(100);  // far more than a call may look at
+    EXPECT_LE(manager->ReleaseWalked().slots - before, 4u) << "two slices of two slots a call";
+    EXPECT_LE(keys.size(), 4u);
+    named.insert(named.end(), keys.begin(), keys.end());
+  }
+  // Each call went on at the slot the one before stopped at: every slot was
+  // looked at once, never the pool from its newest slot again.
+  EXPECT_EQ(named, (std::vector<std::string>{"k7", "k6", "k5", "k4", "k3", "k2", "k1", "k0"}));
+  EXPECT_EQ(manager->ReleaseWalked().slots, 8u);
+  EXPECT_EQ(manager->ReleaseWalked().longest_hold, 2u) << "slots looked at in one hold of the lock";
+}
+
+TEST_F(L1StoreTest, EvictionsSinceAWalkBeganCountAgainstItsBudget) {
+  BringWriteThrough();
+  manager->SetReleaseWalkLimits(/*slice_slots=*/2, /*call_slices=*/1);
+  Cache(0, {"k0", "k1", "k2", "k3", "k4", "k5"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  ASSERT_EQ(Released(100), (std::vector<std::string>{"k5", "k4"}));
+  // p0 evicts its four coldest: the slot the walk would look at next is gone,
+  // and what is left stands where the kept share would have begun.
+  AllocateResult taken = manager->Allocate("p0", 2 + 4);  // two vacant slots, four evictions
+  ASSERT_EQ(taken.slots.size(), 6u);
+  std::vector<Op> ops;
+  for (uint32_t slot : taken.slots) ops.push_back(Op{OpKind::kRelease, slot, ""});
+  ASSERT_TRUE(manager->Apply("p0", ops).ok);
+  ASSERT_EQ(StatsOf("p0").cached, 2u);
+  const uint64_t before = manager->ReleaseWalked().slots;
+  // Six slots stood before the walk; two were looked at and four evicted
+  // since: nothing is left of its budget, so it does not start over at the
+  // two it has named already.
+  for (int call = 0; call < 4; ++call) EXPECT_TRUE(Released(100).empty());
+  EXPECT_EQ(manager->ReleaseWalked().slots, before);
+}
+
+TEST_F(L1StoreTest, AWalkNotAskedForLongerThanTheRestStartsAnew) {
+  BringWriteThrough();
+  manager->SetReleaseRest(std::chrono::milliseconds(100));
+  manager->SetReleaseWalkLimits(/*slice_slots=*/2, /*call_slices=*/1);
+  Cache(0, {"k0", "k1", "k2", "k3", "k4", "k5"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  ASSERT_EQ(Released(100), (std::vector<std::string>{"k5", "k4"}));
+  // The store's eviction is over, and another begins much later: from the
+  // slots used since, not from where the old walk had got to.
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_EQ(Released(100), (std::vector<std::string>{"k5", "k4"}));
+  EXPECT_EQ(Released(100), (std::vector<std::string>{"k3", "k2"}));
+}
+
+TEST_F(L1StoreTest, APoolWhoseWalkHasEndedIsLeftAloneForAWhile) {
+  BringWriteThrough();
+  manager->SetReleaseRest(std::chrono::milliseconds(150));
+  Cache(0, {"a"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  EXPECT_EQ(Released(8), (std::vector<std::string>{"a"}));  // fewer than asked for
+  Cache(0, {"b"}, 2);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").written_ahead_slots == 2; }));
+  EXPECT_TRUE(Released(8).empty()) << "its slots are not walked again at once";
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  // A new walk: the key named before and not dropped is still the store's to drop.
+  EXPECT_EQ(Released(8), (std::vector<std::string>{"b", "a"}));
+}
+
+TEST_F(L1StoreTest, AKeyTwoPoolsHoldIsNamedOnce) {
+  BringWriteThrough();
+  Cache(0, {"a"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);
+  EXPECT_EQ(Released(8), (std::vector<std::string>{"a"}));
+  EXPECT_EQ(StatsOf("p0").store_released_slots + StatsOf("p1").store_released_slots, 1u);
+}
+
+TEST_F(L1StoreTest, OnlyKeysTheStoreWasGivenAreNamed) {
+  Bring();  // nothing is written before an eviction
+  Cache(0, {"a", "b"}, 1);
+  EXPECT_TRUE(Released(8).empty());
+}
+
+TEST_F(L1StoreTest, TheShareOfAPoolTheWriterAheadKeepsWrittenIsNeverNamed) {
+  // A quarter of the pool written ahead: twice that, its coldest slots, stay
+  // the store's to keep. They are what L1 evicts next.
+  BringWriteThrough(/*ahead=*/0.25);
+  Cache(0, {"k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  EXPECT_EQ(Released(100), (std::vector<std::string>{"k7", "k6", "k5", "k4"}));
+  EXPECT_TRUE(Released(100).empty());
+  EXPECT_EQ(StatsOf("p0").unstored_slots, 0u);
+}
+
+TEST_F(L1StoreTest, AKeyACopyIsReadingIsNotNamed) {
+  BringWriteThrough();
+  Cache(0, {"a", "b"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  manager->SetReleaseRest(std::chrono::milliseconds(0));
+  std::vector<std::string> during;
+  bool asked = false;
+  // While p1 copies "b" out of p0, that slot is pinned.
+  api->on_synchronize = [&](int) {
+    if (asked) return;
+    asked = true;
+    during = Released(8);
+  };
+  ASSERT_EQ(manager->Fetch("p1", {"b"}).slots.size(), 1u);
+  api->on_synchronize = nullptr;
+  ASSERT_TRUE(asked);
+  EXPECT_EQ(during, (std::vector<std::string>{"a"}));
+  std::vector<std::string> after = Released(8);
+  std::sort(after.begin(), after.end());
+  EXPECT_EQ(after, (std::vector<std::string>{"a", "b"})) << "once the copy is done";
+}
+
+TEST_F(L1StoreTest, AKeyBeingWrittenOrDroppedIsNotNamed) {
+  Bring(/*ahead=*/0.0);
+  Cache(0, {"a", "b"}, 1);
+  EvictAll(0);
+  ASSERT_EQ(manager->Fetch("p1", {"a", "b"}).slots.size(), 2u);  // held and stored
+  manager->SetReleaseRest(std::chrono::milliseconds(0));
+  manager->StoreWillDrop(Space(), {"b"});
+  EXPECT_EQ(Released(8), (std::vector<std::string>{"a"}));
+  manager->StoreDropped(Space(), {"b"}, {false});
+  EXPECT_EQ(Released(8), (std::vector<std::string>{"b", "a"}));
+}
+
+TEST_F(L1StoreTest, WithTheSwitchOffNoKeyIsNamedAndTheReportsStillCount) {
+  release_held = false;  // UMBP_L1_STORE_EVICT_HELD=0
+  BringWriteThrough();
+  Cache(0, {"a", "b"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  EXPECT_TRUE(Released(8).empty());
+  EXPECT_EQ(StatsOf("p0").store_released_slots, 0u);
+  StoreEvicts("a");
+  EXPECT_EQ(StatsOf("p0").store_dropped_held_slots, 1u);
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").written_back_slots, 1u) << "written again at its eviction";
+}
+
+TEST_F(L1StoreTest, AKeyNamedToTheStoreAndDroppedComesBackFromL1AndIsWrittenAgainWhenItCools) {
+  BringWriteThrough();
+  Cache(0, {"a"}, 7);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p0").unstored_slots == 0; }));
+  ASSERT_EQ(Released(1), (std::vector<std::string>{"a"}));
+  StoreEvicts("a");
+  EXPECT_EQ(store->Objects(), 0u);
+  // Still served: the copy in L1 is the one that was kept.
+  FetchResult fetched = manager->Fetch("p1", {"a"});
+  ASSERT_EQ(fetched.slots.size(), 1u);
+  EXPECT_TRUE(Holds(1, fetched.slots[0], 7));
+  EXPECT_EQ(StatsOf("p1").loaded_slots, 0u);
+  EvictAll(0);  // a spare copy
+  EvictAll(1);  // the last one: back to the store
+  EXPECT_EQ(StatsOf("p1").written_back_slots, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots + StatsOf("p1").lost_slots, 0u);
+  EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u);
+}
+
+// The reports and the naming against owners at work: whatever the order of
+// events, a key L1 or the store still has when things settle is not lost when
+// L1 then evicts it -- nothing is believed stored that the store dropped.
+TEST_F(L1StoreTest, TheStoreEvictingWhileOwnersWorkLosesNothingItWasNotToldToDrop) {
+  // Write-through, so that what a pool has just published is in the store
+  // while still hot in L1: the keys there are to name.
+  BringWriteThrough(/*ahead=*/0.25);
+  manager->SetReleaseRest(std::chrono::milliseconds(0));
+  const std::string space = Space();
+  std::atomic<bool> stop{false};
+  std::atomic<int> published{0};
+  // p0 computes new keys, evicting its oldest as it goes.
+  std::thread owner([&] {
+    for (int i = 0; !stop; ++i) {
+      AllocateResult got = manager->Allocate("p0", 1);
+      if (got.slots.size() != 1) continue;
+      Fill(0, got.slots[0], static_cast<uint8_t>(i % 200));
+      const std::string key = "s" + std::to_string(i);
+      if (!manager
+               ->Apply("p0", {Op{OpKind::kPublish, got.slots[0], key},
+                              Op{OpKind::kRelease, got.slots[0], ""}})
+               .ok) {
+        ADD_FAILURE() << "publish of " << key;
+      }
+      published = i + 1;
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+  });
+  // p1 copies recent ones, from p0 or from the store.
+  std::thread reader([&] {
+    for (uint32_t round = 0; !stop; ++round) {
+      const int known = published.load();
+      if (known < 4) continue;
+      const int at = known - 1 - static_cast<int>((round * 7919u) % 12u);
+      if (at >= 0) (void)manager->Fetch("p1", {"s" + std::to_string(at)});
+      std::this_thread::sleep_for(std::chrono::microseconds(300));
+    }
+  });
+  // The store evicts: the keys the pools name to it, and now and then one of
+  // its own choosing, each reported before and after.
+  std::atomic<uint64_t> dropped_named{0};
+  std::thread evictor([&] {
+    for (uint32_t round = 0; !stop; ++round) {
+      std::vector<std::string> keys = Released(2);
+      dropped_named += keys.size();
+      const int known = published.load();
+      if (round % 5 == 0 && known > 0) {
+        keys.push_back("s" + std::to_string((round * 104729u) % static_cast<uint32_t>(known)));
+      }
+      if (!keys.empty()) {
+        manager->StoreWillDrop(space, keys);
+        for (const std::string& key : keys) store->Drop(key);
+        manager->StoreDropped(space, keys, std::vector<bool>(keys.size(), true));
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  stop = true;
+  owner.join();
+  reader.join();
+  evictor.join();
+  EXPECT_GT(dropped_named.load(), 0u) << "the pools never named a key";
+  // Settled: the writer ahead has nothing in flight.
+  ASSERT_TRUE(Eventually([&] {
+    const uint64_t before = StatsOf("p0").offered_slots + StatsOf("p1").offered_slots;
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    return StatsOf("p0").offered_slots + StatsOf("p1").offered_slots == before;
+  }));
+  for (const char* id : {"p0", "p1"}) {
+    EXPECT_LE(StatsOf(id).unstored_slots, kSlots) << id << ": the count went below zero";
+  }
+  // What can be found now, in a pool or in the store...
+  FetchOptions probe;
+  probe.probe_only = true;
+  std::vector<std::string> present;
+  for (int i = 0; i < published.load(); ++i) {
+    const std::string key = "s" + std::to_string(i);
+    if (manager->Fetch("p0", {key}, probe).available == 1) present.push_back(key);
+  }
+  ASSERT_FALSE(present.empty());
+  const uint64_t lost = StatsOf("p0").lost_slots + StatsOf("p1").lost_slots;
+  // ...is still there once L1 has evicted all it holds: every last copy the
+  // store did not have was written, none was skipped as "already stored".
+  ASSERT_TRUE(Eventually([&] {
+    AllocateResult all = manager->Allocate("p0", kSlots);
+    std::vector<Op> ops;
+    for (uint32_t slot : all.slots) ops.push_back(Op{OpKind::kRelease, slot, ""});
+    EXPECT_TRUE(manager->Apply("p0", ops).ok);
+    return all.slots.size() == kSlots;
+  }));
+  ASSERT_TRUE(Eventually([&] {
+    AllocateResult all = manager->Allocate("p1", kSlots);
+    std::vector<Op> ops;
+    for (uint32_t slot : all.slots) ops.push_back(Op{OpKind::kRelease, slot, ""});
+    EXPECT_TRUE(manager->Apply("p1", ops).ok);
+    return all.slots.size() == kSlots;
+  }));
+  EXPECT_EQ(StatsOf("p0").lost_slots + StatsOf("p1").lost_slots, lost);
+  EXPECT_EQ(StatsOf("p0").cached + StatsOf("p1").cached, 0u);
+  for (const std::string& key : present) {
+    EXPECT_EQ(manager->Fetch("p0", {key}, probe).available, 1u) << key << " was lost unseen";
+  }
 }
 
 // The store under pools of two parts: a slot is one object, a piece per part.

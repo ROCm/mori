@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -164,6 +165,117 @@ std::string L1StoreKey(const std::string& space, const std::string& key) {
 std::shared_ptr<l1::BackingStore> MakeL1BackingStore(IUMBPClient* client,
                                                      mori::io::MemoryLocationType location) {
   return std::make_shared<ClientL1BackingStore>(client, location);
+}
+
+bool SplitL1StoreKey(const std::string& store_key, const std::vector<std::string>& spaces,
+                     size_t* space, std::string* key) {
+  static const std::string kHead = "l1/";
+  if (store_key.compare(0, kHead.size(), kHead) != 0) return false;
+  for (size_t i = 0; i < spaces.size(); ++i) {
+    const std::string& name = spaces[i];
+    // "l1/" <space> "/s/" <key>, or "/x/" and the key in hex.
+    const size_t at = kHead.size() + name.size();
+    if (store_key.size() < at + 3 || store_key.compare(kHead.size(), name.size(), name) != 0 ||
+        store_key[at] != '/' || store_key[at + 2] != '/') {
+      continue;
+    }
+    const char spelling = store_key[at + 1];
+    if (spelling == 's') {
+      *space = i;
+      key->assign(store_key, at + 3, std::string::npos);
+      return true;
+    }
+    if (spelling != 'x' || (store_key.size() - at - 3) % 2 != 0) continue;
+    const auto nibble = [](char c) -> int {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      return -1;
+    };
+    std::string bytes;
+    bytes.reserve((store_key.size() - at - 3) / 2);
+    bool valid = true;
+    for (size_t c = at + 3; c + 1 < store_key.size() && valid; c += 2) {
+      const int high = nibble(store_key[c]);
+      const int low = nibble(store_key[c + 1]);
+      valid = high >= 0 && low >= 0;
+      if (valid) bytes.push_back(static_cast<char>((high << 4) | low));
+    }
+    if (!valid) continue;
+    *space = i;
+    *key = std::move(bytes);
+    return true;
+  }
+  return false;
+}
+
+namespace {
+
+// The store's keys sorted into the pools' key spaces: `fn(space, keys,
+// positions)` once for each space any of them is in, `positions` being where
+// each stood in `store_keys`.
+template <typename Fn>
+void ForEachL1Space(const l1::PoolManager& pools, const std::vector<std::string>& store_keys,
+                    Fn&& fn) {
+  const std::vector<std::string> spaces = pools.StoreSpaces();
+  if (spaces.empty()) return;
+  std::vector<std::vector<std::string>> keys(spaces.size());
+  std::vector<std::vector<size_t>> positions(spaces.size());
+  std::string key;
+  for (size_t i = 0; i < store_keys.size(); ++i) {
+    size_t space = 0;
+    if (!SplitL1StoreKey(store_keys[i], spaces, &space, &key)) continue;
+    keys[space].push_back(std::move(key));
+    positions[space].push_back(i);
+    key.clear();
+  }
+  for (size_t space = 0; space < spaces.size(); ++space) {
+    if (!keys[space].empty()) fn(spaces[space], keys[space], positions[space]);
+  }
+}
+
+}  // namespace
+
+bool ConnectL1StoreEviction(IUMBPClient* client, const std::shared_ptr<l1::PoolManager>& pools) {
+  if (client == nullptr || pools == nullptr) return false;
+  const std::weak_ptr<l1::PoolManager> weak = pools;
+  LocalEvictionHooks hooks;
+  hooks.candidates = [weak](uint64_t bytes) {
+    std::vector<EvictionOffer> offers;
+    const auto manager = weak.lock();
+    if (manager == nullptr) return offers;
+    for (const l1::PoolManager::StoreKeys& released : manager->ReleaseToStore(bytes)) {
+      offers.reserve(offers.size() + released.keys.size());
+      for (const std::string& key : released.keys) {
+        offers.push_back(EvictionOffer{L1StoreKey(released.space, key), released.key_bytes});
+      }
+    }
+    return offers;
+  };
+  hooks.will_drop = [weak](const std::vector<std::string>& store_keys) {
+    const auto manager = weak.lock();
+    if (manager == nullptr) return;
+    ForEachL1Space(*manager, store_keys,
+                   [&](const std::string& space, const std::vector<std::string>& keys,
+                       const std::vector<size_t>&) { manager->StoreWillDrop(space, keys); });
+  };
+  hooks.dropped = [weak](const std::vector<std::string>& store_keys,
+                         const std::vector<bool>& gone) {
+    const auto manager = weak.lock();
+    if (manager == nullptr) return;
+    ForEachL1Space(*manager, store_keys,
+                   [&](const std::string& space, const std::vector<std::string>& keys,
+                       const std::vector<size_t>& positions) {
+                     std::vector<bool> space_gone(keys.size(), true);
+                     for (size_t i = 0; i < positions.size(); ++i) {
+                       if (positions[i] < gone.size()) space_gone[i] = gone[positions[i]];
+                     }
+                     manager->StoreDropped(space, keys, space_gone);
+                   });
+  };
+  hooks.cleared = [weak] {
+    if (const auto manager = weak.lock()) manager->StoreCleared();
+  };
+  return client->SetLocalEvictionHooks(std::move(hooks));
 }
 
 }  // namespace mori::umbp::standalone

@@ -248,6 +248,9 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           d["published_slots"] = stats.published_slots;
           d["offered_slots"] = stats.offered_slots;
           d["unstored_slots"] = stats.unstored_slots;
+          d["store_released_slots"] = stats.store_released_slots;
+          d["store_dropped_held_slots"] = stats.store_dropped_held_slots;
+          d["store_dropped_keys"] = stats.store_dropped_keys;
           out.append(std::move(d));
         }
         return out;
