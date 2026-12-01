@@ -177,7 +177,8 @@ class PoolClient {
   std::vector<bool> BatchGetRanges(const std::vector<std::string>& keys,
                                    const std::vector<std::vector<void*>>& dsts,
                                    const std::vector<std::vector<size_t>>& sizes,
-                                   const std::vector<std::vector<size_t>>& src_offsets);
+                                   const std::vector<std::vector<size_t>>& src_offsets,
+                                   size_t destination_count = 1);
 
   // Write ranges for each key must cover [0, object_size) exactly, without overlaps or gaps.
   std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
@@ -298,7 +299,7 @@ class PoolClient {
                                      const std::vector<std::vector<void*>>& dsts,
                                      const std::vector<std::vector<size_t>>& sizes,
                                      const std::vector<std::vector<size_t>>& offsets,
-                                     double* copy_seconds = nullptr);
+                                     size_t destination_count, double* copy_seconds = nullptr);
   PoolClientConfig config_;
   std::shared_ptr<PoolPlatform> platform_;
   std::atomic<bool> initialized_{false};
@@ -1086,7 +1087,7 @@ class PoolClient {
                                        const std::vector<std::vector<void*>>& dsts,
                                        const std::vector<std::vector<size_t>>& sizes,
                                        const std::vector<std::vector<size_t>>& src_offsets,
-                                       RangedFollowers* followers);
+                                       RangedFollowers* followers, size_t destination_count = 1);
   // Splits whole-object units into leaders (kept, episode registered in `led`)
   // and keys another call is pulling or that are already local (moved to
   // `followers` and out of `units` / `unit_ok`).

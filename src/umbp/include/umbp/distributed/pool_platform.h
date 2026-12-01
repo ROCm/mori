@@ -63,6 +63,7 @@ class PoolPlatform {
                                               const std::vector<std::vector<void*>>&,
                                               const std::vector<std::vector<size_t>>&,
                                               const std::vector<std::vector<size_t>>&, int,
+                                              size_t destination_count = 1,
                                               double* copy_seconds = nullptr) {
     return std::nullopt;
   }

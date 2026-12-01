@@ -508,6 +508,9 @@ void RegisterMoriUmbp(py::module_& m) {
           py::arg("dst_offsets"), py::arg("pool") = std::string(),
           py::arg("tags") = std::vector<uint32_t>(), py::arg("labels") = std::vector<uint64_t>(),
           py::call_guard<py::gil_scoped_release>())
+      .def("batch_get_ranges_to_many", &IUMBPClient::BatchGetRangesToMany, py::arg("keys"),
+           py::arg("destinations"), py::arg("destination_count"), py::arg("sizes"),
+           py::arg("src_offsets"), py::call_guard<py::gil_scoped_release>())
       .def("batch_exists", &IUMBPClient::BatchExists, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())
       .def("batch_exists_consecutive", &IUMBPClient::BatchExistsConsecutive, py::arg("keys"),
