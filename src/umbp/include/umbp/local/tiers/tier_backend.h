@@ -64,6 +64,11 @@ struct TierSpaceStats {
   uint64_t files_deleted = 0;  // emptied segment files deleted
   uint64_t bytes_deleted = 0;  // disk those files held
   uint64_t no_room = 0;        // new segments refused: the filesystem was full
+  // offset_allocator layout only (ssd.layout_mode=OffsetAllocator).  0 otherwise.
+  uint64_t allocated_bytes = 0;      // allocations held, freed-but-leased ones included
+  uint64_t largest_free_bytes = 0;   // largest record that would still fit (max over drives)
+  uint64_t padding_bytes = 0;        // allocated past live records' bytes: granularity rounding
+  uint64_t node_limit_refusals = 0;  // writes refused: allocator node limit, not bytes
 };
 
 // Physical location of a value inside a segment file, for a zero-copy reader
@@ -160,6 +165,11 @@ class TierBackend {
 
   // Default: a tier that deletes no files reports nothing.
   virtual TierSpaceStats SpaceStats() const { return {}; }
+
+  // Bytes of the last write that this tier refused for want of one free range
+  // that large.  The value stays until a free range that large exists or an
+  // eviction runs.  0 means no need.  Default: 0.
+  virtual uint64_t ContiguousNeedBytes() const { return 0; }
 
   // Batch write: write multiple keys in one call.
   // Default loops over Write(). Override for deep-queue NVMe pipeline.

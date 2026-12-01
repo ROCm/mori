@@ -291,6 +291,25 @@ TierCapacity SsdBackend::Capacity() const {
   const uint64_t staging_capacity =
       static_cast<uint64_t>(staging_page_used_.size()) * cfg_.page_size;
   cap.max_allocatable_bytes = std::min({cap.available_bytes, cap.total_bytes, staging_capacity});
+  cap.contiguous_need_bytes = ssd_->ContiguousNeedBytes();
+  // offset_allocator layout: a record must fit in one free range.  So placement
+  // gets at most the largest free range.  A record of that size or smaller fits.
+  // Under GDS, freed allocations wait for the end of the read lease.  Meanwhile
+  // they count as free, so eviction does not evict again for them
+  // (SSDTier::Capacity()).  But the tier cannot place a record on them until the
+  // lease ends, so placement gets only the rest.  (1, not 0: 0 means "not
+  // reported" to the router.)
+  if (cfg_.ssd.ssd.layout_mode == UMBPSsdLayoutMode::OffsetAllocator && cap.available_bytes > 0) {
+    const TierSpaceStats space = ssd_->SpaceStats();
+    uint64_t placeable = space.largest_free_bytes;
+    if (gds_enabled_) {
+      placeable = std::min(placeable, cap.total_bytes > space.allocated_bytes
+                                          ? cap.total_bytes - space.allocated_bytes
+                                          : 0);
+    }
+    cap.max_allocatable_bytes =
+        std::max<uint64_t>(1, std::min(cap.max_allocatable_bytes, placeable));
+  }
   return cap;
 }
 
@@ -1310,6 +1329,12 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   event("segment_no_room", space.no_room);
   state("live_bytes", space.live_bytes);
   state("segment_files", space.files);
+  // offset_allocator layout: per-key reclaim, so fragmentation is the thing to watch.
+  state("offset_allocator_allocated_bytes", space.allocated_bytes);
+  state("offset_allocator_largest_free_bytes", space.largest_free_bytes);
+  state("offset_allocator_contiguous_need_bytes", ssd_->ContiguousNeedBytes());
+  state("offset_allocator_padding_bytes", space.padding_bytes);
+  event("offset_allocator_node_limit_refusals", space.node_limit_refusals);
 
   state("staging_pages_in_use", staging_pages_in_use_.load(std::memory_order_relaxed));
   state("staging_pages_peak", staging_pages_peak_.load(std::memory_order_relaxed));
