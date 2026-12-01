@@ -406,6 +406,9 @@ struct ccoProxyContext {
   // (fine-grained device memory); bit 63 = impl::ccoProxyFailedBit.
   uint64_t* flushDone;
   uint64_t* flushTicket;  // [as flushDone] flush tickets taken (kernel fetch-adds)
+  // [MPSC pool] the largest consumer line any handle of the queue has read (device memory).
+  // MPSC handles are never saved, so each starts its credit here, not at the ring's creation.
+  uint64_t* mpscCredit;
   // Largest single RDMA write: impl::ccoProxyMaxPutBytes capped at the smallest
   // max_msg_sz of any rank's port. put() splits larger transfers.
   uint32_t maxPutBytes;
@@ -462,7 +465,7 @@ typedef ccoDevComm* ccoDevComm_t;
 static_assert(std::is_trivially_copyable<ccoDevComm>::value,
               "ccoDevComm must be trivially copyable for hipMemcpy");
 // Pinned so layout changes are deliberate (rebuild JIT bitcode).
-static_assert(sizeof(ccoDevComm) == 256 && offsetof(ccoDevComm, proxy) == 200,
+static_assert(sizeof(ccoDevComm) == 264 && offsetof(ccoDevComm, proxy) == 200,
               "ccoDevComm layout changed: rebuild the JIT bitcode");
 
 // Look up a registered window by a local pointer that lies within it. Backend-

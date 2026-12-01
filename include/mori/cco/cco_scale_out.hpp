@@ -2245,6 +2245,7 @@ struct ccoProxy {
   uint64_t* flushTicket;  // this queue's flush ticket counter (device memory)
   bool dirty;             // SPSC: pushed since the handle was loaded / saved
   bool unflushed;         // pushed since the last completed flush (or construction)
+  uint64_t creditSeen;    // MPSC: the credit last published to comm.proxy.mpscCredit
   typename DeviceContext::DeviceHandle handle;
 
   // ── Coop checks and selection ──
@@ -2394,6 +2395,7 @@ struct ccoProxy {
           return handle.queue.push_reg(desc, static_cast<uint32_t>(op));
         }
       });
+      noteCredit(handle.queue.consumer_index_cached);
       unflushed = true;
     }
   }
@@ -2407,6 +2409,7 @@ struct ccoProxy {
     if constexpr (!kSpsc) {  // SPSC: rejected by checkOpCoop
       __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
       handle.queue.push_active_lanes(desc, bytes, static_cast<uint32_t>(op));
+      noteCredit(handle.queue.divergent_consumer_index_cached);
       unflushed = true;
     }
   }
@@ -2415,6 +2418,23 @@ struct ccoProxy {
   __device__ inline void pushFlush() {
     checkFullWave();
     pushRetried([&] { return handle.queue.push_lanes(0, 0, ccoProxyOpFlush); });
+    noteCredit(handle.queue.consumer_index_cached);
+  }
+
+  // MPSC: a push that refreshed its credit from host memory publishes the new consumer line, so
+  // later handles of this queue start from it instead of re-reading host memory on every push
+  // once the ring has wrapped. Any consumer line read earlier is a safe lower bound. `cached` is
+  // the same on every executing lane.
+  __device__ inline void noteCredit([[maybe_unused]] uint64_t cached) {
+    if constexpr (!kSpsc) {
+      if (cached > creditSeen) {
+        if (impl::proxyFirstLane()) {
+          __hip_atomic_fetch_max(comm.proxy.mpscCredit + queueId, cached, __ATOMIC_RELAXED,
+                                 __HIP_MEMORY_SCOPE_AGENT);
+        }
+        creditSeen = cached;
+      }
+    }
   }
 
   // Retries a full SPSC ring, and drops the op once the DevComm failed. MPSC
@@ -2583,7 +2603,8 @@ __device__ inline ccoProxy<Queue>::ccoProxy(ccoDevComm const& comm_, int queueIn
       ctx(nullptr),
       flushTicket(nullptr),
       dirty(false),
-      unflushed(false) {
+      unflushed(false),
+      creditSeen(0) {
   impl::proxyCheckTarget();
   impl::GdaTeamRankSize(comm, comm.proxy.connType, rank, nRanks);
   const int poolSize = kSpsc ? comm.proxy.numSpscQueues : comm.proxy.numMpscQueues;
@@ -2611,6 +2632,20 @@ __device__ inline ccoProxy<Queue>::ccoProxy(ccoDevComm const& comm_, int queueIn
   const int pool = kSpsc ? 0 : comm.proxy.numSpscQueues;
   flushDone = comm.proxy.flushDone + pool + queueId;
   flushTicket = comm.proxy.flushTicket + pool + queueId;
+  if constexpr (!kSpsc) {
+    // Start both credit caches at the queue's last published consumer line (wave-uniform).
+    const uint64_t seen = __hip_atomic_load(comm.proxy.mpscCredit + queueId, __ATOMIC_RELAXED,
+                                            __HIP_MEMORY_SCOPE_AGENT);
+    creditSeen =
+        (static_cast<uint64_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(seen >> 32)))
+         << 32) |
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(seen));
+    if (creditSeen > handle.queue.consumer_index_cached)
+      handle.queue.consumer_index_cached = creditSeen;
+    if (creditSeen > handle.queue.divergent_consumer_index_cached) {
+      handle.queue.divergent_consumer_index_cached = creditSeen;
+    }
+  }
 }
 
 template <typename Queue>
