@@ -41,8 +41,6 @@ KV a queue of its own.
    framework's own variables may not reach MORI-IO (some vLLM builds ignore `VLLM_MORIIO_QP_PER_TRANSFER` and log a
    warning; they read `qp_per_transfer` from `kv_connector_extra_config`).
 4. **Receive buffers**: GPU memory, or host memory and on which NUMA node relative to the NIC.
-5. **NIC firmware**: `ethtool -i <netdev> | grep firmware`. AINIC `1.117.5` builds after `a-45` mishandle
-   retransmitted RDMA READs (`docs/MORI-IO-GUIDE.md`, Known Issues).
 
 ## 2. Confirm that EP queues behind KV
 
@@ -79,7 +77,6 @@ done
 | READ-style KV with 1 QP per transfer, no ECN rise at the decode | Leave the defaults |
 | Transfers reach line rate, one source per receiving NIC | A or B |
 | Several sources write one receiving NIC at once | A and B |
-| READs in a lossy class on AINIC `1.117.5` after `a-45` | A, or B with `MORI_IO_QP_MAX_RD_ATOMIC=1` |
 | Host-memory receive buffers on the far NUMA node | Move them to the NIC's NUMA node first |
 
 **A. Bound the bytes in flight per transfer** (KV stays in the lossless class, nothing is lost):

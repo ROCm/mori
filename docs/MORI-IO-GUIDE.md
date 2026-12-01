@@ -318,9 +318,6 @@ PD in vLLM with MoRIIO's READ mode (each decode node reads every new request's K
      Reads recovered only through the local ACK timeout (`4.096 us * 2^MORI_IO_QP_TIMEOUT`, 67 ms at the default
      14), which more than doubled their p99. No transfer failed: an RC QP fails only after `MORI_IO_QP_RETRY_CNT`
      (default 7) retries of one packet.
-   - On AINIC firmware 1.117.5 builds after `a-45`, retransmitted READs can lose data (see
-     [Known Issues](#known-issues)); set `MORI_IO_QP_MAX_RD_ATOMIC=1` before putting READs in a lossy class there.
-     The runs above used `1.117.5-a-45`.
    - Receive buffers in host memory on the NUMA node away from the NIC cannot take line rate. In the lossy class the
      NIC then drops (3,400 retransmitted packets/s); in the lossless class it sends PFC pauses instead and EP waits
      behind them (+23% decode step). Keep host-memory KV buffers on the NIC's NUMA node.
