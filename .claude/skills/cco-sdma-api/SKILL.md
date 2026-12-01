@@ -301,9 +301,20 @@ is cheap too: a wave posts a 64-packet `SameQueue` group at about 30 ns per
 packet.
 
 Earlier versions of this file quoted ~2 µs per packet. That was not the
-engine: cco used to pad every COPY to 32 B with a NOP dword, and each NOP costs
-the engine about as much as a small COPY. Since 2026-11 the ring holds packets
-back to back with no padding.
+engine: cco used to pad every COPY to 32 B with a NOP dword, and a NOP behind a
+copy makes the engine drain it first (~2 µs). Since 2026-12 the ring holds
+packets back to back, with two exceptions that cco applies for you:
+
+- **Every doorbell covers at least two packets.** A doorbell that covers a
+  single packet can stop the queue for good when the next doorbell arrives
+  ~1 µs later (MI355X). A signal-less put of one COPY is therefore posted as
+  two half COPYs, and a lone 2D copy as two half rectangles. A lone POLL or
+  broadcast gets a NOP dword.
+- **gfx12.5 keeps each put's copies ordered.** SDMA 7.1 can complete
+  back-to-back copies out of order, so there each put's copies end with a NOP
+  dword. A small put used as a ready word therefore still lands after the
+  payload put before it. gfx9 completes copies in order and needs no NOP.
+  ATOMIC signals are ordered behind copies on both.
 
 ## Engine-side wait and broadcast
 
@@ -406,7 +417,8 @@ queue (122 GB/s for two `put`s on two queues), and local + remote was the same 4
 fan-out to peers, issue puts on separate queues.
 
 The packet is 36 B and sits back to back with the packets around it, like every
-other packet; it may straddle the ring end.
+other packet; it may straddle the ring end. A broadcast without signals is followed
+by one NOP dword (the two-packet rule), and on gfx12.5 every broadcast is.
 
 ## Failure modes
 
