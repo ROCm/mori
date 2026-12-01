@@ -160,14 +160,19 @@ _ASYNCLL_SDMA_QUEUE_CAP = {"mi308x": 3}
 _ASYNCLL_QUEUE_OFFSET_USERS = collections.defaultdict(collections.Counter)
 
 
-def _take_sdma_queue_offset(device_index: int, num_queues: int) -> int:
+def _take_sdma_queue_offset(
+    device_index: int, num_queues: int, even: bool = False
+) -> int:
     """Least-used offset among live ops on the device, lowest on a tie.
 
     close() gives it back. More live ops than queues share one: slower, still
-    correct.
+    correct. even: the kernels take even channels from 4 queues (MORI_ASYNCLL_EVEN_QUEUE,
+    gfx942 and gfx950) and pair each with the next one on the link's other engine, so
+    ops get distinct even offsets there.
     """
     users = _ASYNCLL_QUEUE_OFFSET_USERS[device_index]
-    offset = min(range(num_queues), key=lambda o: (users[o], o))
+    step = 2 if even and num_queues % 2 == 0 and num_queues >= 4 else 1
+    offset = min(range(0, num_queues, step), key=lambda o: (users[o], o))
     users[offset] += 1
     return offset
 
@@ -371,6 +376,12 @@ _SCATTER_QUANT_TYPES = ("fp8_blockwise_1x32", "fp8_blockwise_1x128")
 _SCATTER_FP4_QUANT_TYPES = ("fp4_blockwise_1x32", "fp4_blockwise_1x128")
 # The AsyncLL combine's fp8 wires: elements per scale (EpInterNodeKernelCfg.combineQGroup).
 _ASYNCLL_QUANT_GROUPS = {"fp8_blockwise_1x32": 32, "fp8_blockwise_1x128": 128}
+# intranode_kernel="v2_sdma"'s most rows per source: rows + 1 fits the count trigger's 16 bits.
+_ASYNCLL_SYNC_MAX_ROWS = 65534
+# v2_sdma's receive schedule when neither RECV variable is set: the fewest blocks
+# that keep the combine receive's time (16 up to 16 tokens, 32 up to 32, 64 up to 128, then
+# the fused receive's ceiling).
+_ASYNCLL_SYNC_RECV_SCHEDULE = ((16, 16), (32, 32), (128, 64), (0, 0))
 
 
 def _card_layout(cfg):
@@ -484,6 +495,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # This round's segmented stride, 0 for the compact layout (see
         # _set_segment_stride). Combine and the views follow the last dispatch.
         self._seg_stride = 0
+        # intranode_kernel="v2_sdma" (and MORI_V2_SDMA_COMBINE), resolved with the AsyncLL options below,
+        # and the round hint its kernels pick queues and the combine by (the last
+        # dispatch's max_num_inp_token_across_ranks, else the capacity).
+        self._asyncll_sync_on = False
+        self._asyncll_sync_stream = False
+        self._sync_hint = cfg.max_num_inp_token_per_rank
         # gfx125x routes to the TDM kernel, which needs a superset arena (plan A).
         _arch = getattr(torch.cuda.get_device_properties(dev), "gcnArchName", "") or ""
         self._arch = _arch.split(":")[0]
@@ -575,12 +592,22 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             # every AsyncLL kernel renders the same two values (_asyncll_request).
             # The second value (MORI_ASYNCLL_SKIP_RESET) selects nothing; it is
             # parsed only so existing settings validate.
-            self._asyncll_mode, _ = self._asyncll_options(cfg, self._arch)
-            self._asyncll_reserve_on = self._asyncll_reserve(
+            # The gate (_asyncll_sync_unsupported) already refused what it cannot serve.
+            # v2_sdma rounds are compact reserve rounds with the fused receive: they take
+            # its arena and views whatever the AsyncLL variables say.
+            self._asyncll_sync_on = cfg.intranode_kernel == "v2_sdma"
+            if self._asyncll_sync_on:
+                self._asyncll_mode = 2
+            else:
+                self._asyncll_mode, _ = self._asyncll_options(cfg, self._arch)
+            self._asyncll_reserve_on = self._asyncll_sync_on or self._asyncll_reserve(
                 self._asyncll_mode, cfg, self._arch
             )
-            # Resolved even when reserve decides it, so a bad value still raises.
-            direct = self._asyncll_direct(self._asyncll_mode, cfg, self._arch)
+            # Resolved even when reserve decides it, so a bad value still raises (not for
+            # v2_sdma, which the AsyncLL variables do not configure).
+            direct = self._asyncll_sync_on or self._asyncll_direct(
+                self._asyncll_mode, cfg, self._arch
+            )
             self._asyncll_direct_on = self._asyncll_reserve_on or direct
             if self._asyncll_direct_on and not self._arch.startswith(
                 ("gfx942", "gfx950")
@@ -588,6 +615,15 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 raise ValueError(
                     f"MORI_ASYNCLL_DIRECT=1 is supported on gfx942/gfx950, not {self._arch}"
                 )
+            self._asyncll_sync_stream = (
+                self._v2_sdma_combine() if self._asyncll_sync_on else False
+            )
+            # auto: the streamed combine from this round hint up, the pair below.
+            self._asyncll_stream_min = (
+                self._asyncll_env_int("MORI_V2_SDMA_STREAM_MIN", 2048)
+                if self._asyncll_sync_on
+                else 2048
+            )
         self.arena = SymmArena(comm, self._regions(cfg))
         try:
             self._build(cfg, comm)
@@ -665,7 +701,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             and self._dev_comm.sdma_num_queue > 1
         ):
             self._sdma_queue_offset = _take_sdma_queue_offset(
-                self._device_index, self._dev_comm.sdma_num_queue
+                self._device_index,
+                self._dev_comm.sdma_num_queue,
+                even=self._arch.startswith(("gfx942", "gfx950")),
             )
             self._holds_sdma_queue_offset = True
 
@@ -1173,9 +1211,13 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 cfg = dataclasses.replace(
                     cfg, async_ll_recv_layout="segmented" if supported else "compact"
                 )
-            mode, _ = cls._asyncll_options(cfg, arch)
-            reserve = cls._asyncll_reserve(mode, cfg, arch)
-            direct = cls._asyncll_direct(mode, cfg, arch)
+            # v2_sdma: compact reserve (direct) whatever the AsyncLL variables say.
+            if cfg.intranode_kernel == "v2_sdma":
+                reserve = direct = True
+            else:
+                mode, _ = cls._asyncll_options(cfg, arch)
+                reserve = cls._asyncll_reserve(mode, cfg, arch)
+                direct = cls._asyncll_direct(mode, cfg, arch)
             regions = asyncll_regions(cfg, direct=reserve or direct, reserve=reserve)
         else:
             regions = internode_regions(cfg)
@@ -1236,7 +1278,33 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             )
         if cfg.async_ll_segmented:
             bad.extend(self._asyncll_segmented_unsupported(cfg))
+        if cfg.intranode_kernel == "v2_sdma":
+            bad.extend(self._asyncll_sync_unsupported(cfg))
         return tuple(bad)
+
+    def _asyncll_sync_unsupported(self, cfg) -> list[str]:
+        """What intranode_kernel="v2_sdma" needs beyond the config's own checks (one
+        node, the sdma transport, the compact layout): gfx942/gfx950, no quant_type and
+        rows + 1 within the count trigger's 16 bits. It runs the compact reserve path
+        with the fused receive whatever the AsyncLL variables say."""
+        need = "intranode_kernel='v2_sdma' needs"
+        bad = []
+        if not self._arch.startswith(("gfx942", "gfx950")):
+            bad.append(f"{need} gfx942/gfx950, not {self._arch or 'this GPU'}")
+        if cfg.quant_type != "none":
+            bad.append(
+                f"{need} quant_type='none' (it sends the expert output in place)"
+            )
+        if cfg.max_num_inp_token_per_rank > _ASYNCLL_SYNC_MAX_ROWS:
+            bad.append(
+                f"{need} max_num_inp_token_per_rank of at most {_ASYNCLL_SYNC_MAX_ROWS}, "
+                f"got {cfg.max_num_inp_token_per_rank}"
+            )
+        try:
+            self._v2_sdma_combine()
+        except ValueError as e:
+            bad.append(f"{need} {e}")
+        return bad
 
     def _plan_requests(self, cfg):
         """(dispatch, combine) request fields every plan of this op shares."""
@@ -1648,6 +1716,31 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         "combine_recv": ("combine_recvtransfer", "combine_recvcopy_seg"),
     }
 
+    # intranode_kernel="v2_sdma": the whole dispatch in one pass, then the fused (compact
+    # reserve) combine receive.
+    _ASYNCLL_SYNC_SEQ = {
+        "dispatch_send": ("dispatch_sync",),
+        "combine_send": ("combine_sendtransfer_sync",),
+        "combine_recv": ("combine_recvcopy",),
+    }
+    # MORI_V2_SDMA_COMBINE=stream: one combine pass, sized as a receive (RECV_BLOCKS).
+    _ASYNCLL_SYNC_STREAM_SEQ = {
+        "dispatch_send": ("dispatch_sync",),
+        "combine_recv": ("combine_sync",),
+    }
+    # auto: both; a call takes combine_stream from a round hint of MORI_V2_SDMA_STREAM_MIN.
+    _ASYNCLL_SYNC_AUTO_SEQ = {**_ASYNCLL_SYNC_SEQ, "combine_stream": ("combine_sync",)}
+
+    @classmethod
+    def _asyncll_sync_seq(cls, stream):
+        return dict(
+            {
+                True: cls._ASYNCLL_SYNC_STREAM_SEQ,
+                "stream": cls._ASYNCLL_SYNC_STREAM_SEQ,
+                "auto": cls._ASYNCLL_SYNC_AUTO_SEQ,
+            }.get(stream, cls._ASYNCLL_SYNC_SEQ)
+        )
+
     @classmethod
     def _asyncll_seg_seq(cls, mode, fuse_meta):
         seq = dict(cls._ASYNCLL_SEG_SEQ)
@@ -1740,6 +1833,28 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         if bad and value == "1":
             raise ValueError("MORI_ASYNCLL_COMPACT_RESERVE=1 needs " + ", ".join(bad))
         return not bad
+
+    @staticmethod
+    def _v2_sdma_combine():
+        # MORI_V2_SDMA_COMBINE (intranode_kernel="v2_sdma"): "auto" (default), "pair" or
+        # "stream"; read only by a v2_sdma op.
+        value = os.environ.get("MORI_V2_SDMA_COMBINE", "auto")
+        if value not in ("pair", "stream", "auto"):
+            raise ValueError(
+                f"MORI_V2_SDMA_COMBINE must be 'pair', 'stream' or 'auto', got {value!r}"
+            )
+        return value
+
+    @staticmethod
+    def _asyncll_env_int(name, default):
+        value = os.environ.get(name, str(default))
+        try:
+            n = int(value)
+        except ValueError:
+            n = -1
+        if n < 0:
+            raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+        return n
 
     @staticmethod
     def _asyncll_fuse_meta(direct, segmented, reserve=False):
@@ -1918,6 +2033,14 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             "send": self._asyncll_blocks_schedule("SEND"),
             "recv": self._asyncll_blocks_schedule("RECV"),
         }
+        # Only for the pair's receive: =stream's combine_recv takes the cap as its grid.
+        if (
+            getattr(self, "_asyncll_sync_on", False)
+            and getattr(self, "_asyncll_sync_stream", False) != "stream"
+            and schedules["recv"] is None
+            and "MORI_ASYNCLL_RECV_BLOCKS" not in os.environ
+        ):
+            schedules["recv"] = _ASYNCLL_SYNC_RECV_SCHEDULE
         out = [{} for _ in layouts]
         if not any(schedules.values()):
             return out
@@ -1932,6 +2055,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         desc = []
         for (sequences, groups), buckets_out in zip(layouts, out):
             for group, names in sequences.items():
+                if group == "combine_stream":
+                    continue
                 side = "send" if group.endswith("_send") else "recv"
                 schedule = schedules[side]
                 if not schedule:
@@ -2010,14 +2135,22 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 f"AsyncLL compact reserve={self._asyncll_reserve_on} differs from the "
                 f"reserve={self._arena_reserve} the arena was sized with"
             )
-        self._asyncll_fuse_meta_on = self._asyncll_fuse_meta(
+        # v2_sdma (compact reserve) always fuses the metadata.
+        self._asyncll_fuse_meta_on = self._asyncll_sync_on or self._asyncll_fuse_meta(
             self._asyncll_direct_on, cfg.async_ll_segmented, self._asyncll_reserve_on
         )
         self._asyncll_fused_blocks = self._asyncll_fused_recv_blocks(
             self._asyncll_mode, self._device_index, self._multi_processor_count
         )
-        sequences = self._asyncll_seq(
-            cfg, self._asyncll_mode, self._asyncll_direct_on, self._asyncll_reserve_on
+        sequences = (
+            self._asyncll_sync_seq(self._asyncll_sync_stream)
+            if self._asyncll_sync_on
+            else self._asyncll_seq(
+                cfg,
+                self._asyncll_mode,
+                self._asyncll_direct_on,
+                self._asyncll_reserve_on,
+            )
         )
         seg_sequences = (
             self._asyncll_seg_seq(self._asyncll_mode, self._asyncll_fuse_meta_on)
@@ -2036,6 +2169,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             request["quantType"] = "none"
             if leg == "combine":
                 request["combineQGroup"] = _ASYNCLL_QUANT_GROUPS.get(cfg.quant_type, 0)
+            if group == "combine_stream":  # its own grid, not the receive schedule
+                request["asyncLlRecvBlocks"] = self._asyncll_env_int(
+                    "MORI_V2_SDMA_STREAM_BLOCKS", 64
+                )
             return request
 
         for group, names in [*sequences.items(), *seg_sequences.items()]:
@@ -2055,6 +2192,33 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             group: plan_api.make_launch_group([plans_by_pass[n] for n in names])
             for group, names in sequences.items()
         }
+        if self._asyncll_sync_on:
+            # v2_sdma's routing replay: the same dispatch pass on its own plan, bound to
+            # reuse the last fresh round's reservation (replayMode).
+            replay = cb.asyncll_plan("dispatch_sync")(**pass_request("dispatch_send"))
+            replay.bind(rdmaBlockNum=0, replayMode=1)
+            self._plans.append(replay)
+            self._asyncll_groups["dispatch_replay"] = plan_api.make_launch_group(
+                [replay]
+            )
+            # The weight fold: the combine passes built again with it (asyncLlSyncFold), so
+            # the plain ones keep their registers. A fold round launches these, at the
+            # single-cap grid.
+            fold_plans = {}
+            for group, names in sequences.items():
+                if not group.startswith("combine"):
+                    continue
+                for name in names:
+                    if name not in fold_plans:
+                        plan = cb.asyncll_plan(name)(
+                            **dict(pass_request(group), asyncLlSyncFold=True)
+                        )
+                        plan.bind(rdmaBlockNum=0, replayMode=0)
+                        self._plans.append(plan)
+                        fold_plans[name] = plan
+                self._asyncll_groups[group + "_fold"] = plan_api.make_launch_group(
+                    [fold_plans[n] for n in names]
+                )
         self._asyncll_groups_seg = {
             group: plan_api.make_launch_group([plans_by_pass[n] for n in names])
             for group, names in seg_sequences.items()
@@ -2097,9 +2261,19 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             dispatch_recv=table("dispatch_recv"),
             combine_send=table("combine_send"),
             combine_recv=table("combine_recv"),
-            dispatch_replay=None,
+            dispatch_replay=(
+                {
+                    spec: self._wrap_asyncll("dispatch_replay", "dispatch_recv")
+                    for spec in self._dispatch_specs
+                }
+                if self._asyncll_sync_on
+                else None
+            ),
             stages_in_kernel=True,
-            capabilities=frozenset({"gather", "scales", "async_ll"}),
+            capabilities=frozenset(
+                {"gather", "scales", "async_ll"}
+                | ({"replay"} if self._asyncll_sync_on else set())
+            ),
         )
 
     def _wrap_asyncll(self, *groups):
@@ -2117,6 +2291,19 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 input = self._seg_combine_input(input, stride)
             elif phase == "combine" and self._reserve_on():
                 input = self._reserve_combine_input(input, "combine_send" in groups)
+            if phase == "dispatch" and self._asyncll_sync_on:
+                # A replay reuses the bases the last fresh round staged, and reads that
+                # round's routing from the dest map it wrote: the handle it returned.
+                if groups[0] == "dispatch_replay":
+                    fresh = (dest_map.data_ptr(), num_tokens)
+                    if fresh != getattr(self, "_v2_sdma_fresh_map", None):
+                        raise ValueError(
+                            "intranode_kernel='v2_sdma' replays only the routing of the "
+                            "last dispatch(return_routing=True) since the op was built or "
+                            "reset: pass the handle that dispatch returned"
+                        )
+                else:
+                    self._v2_sdma_fresh_map = (dest_map.data_ptr(), num_tokens)
             if phase == "dispatch":
                 if groups[0] == "dispatch_recv":
                     # dispatch_recv() launches this half with only input/dest_map/
@@ -2154,14 +2341,16 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 # transfer this kernel family exists to make cheap. v1's AsyncLL
                 # makes the same trade: low_latency_async.cpp writes weights on
                 # dispatch and never on combine.
-                if kwargs.get("want_weights", False):
+                weights_ptr = 0
+                if kwargs.get("want_weights", False) and self._asyncll_sync_on:
+                    weights_ptr = self._v2_sdma_fold_source()
+                elif kwargs.get("want_weights", False):
                     raise NotImplementedError(
                         "AsyncLL combine does not produce output weights: its "
                         "combine payload carries no per-token metadata (v1's "
                         "AsyncLL is the same). Call combine() with weights=None, "
                         "or use a non-AsyncLL kernel family if you need the fold."
                     )
-                weights_ptr = 0
                 indices = getattr(self, "_asyncll_indices", None)
 
             # Only what varies; everything fixed for the op's lifetime was bound
@@ -2182,10 +2371,24 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 # Bit 63 marks a segmented-capable op, so compact rounds on it
                 # still exchange the mode word (asyncll::SegModeWord).
                 args["segStride"] = SEG_CAPABLE_BIT | stride
+            elif self._asyncll_sync_on:
+                # The round hint, in the stride's field (asyncll::SegStrideOf).
+                args["segStride"] = self._sync_hint
             table = self._asyncll_groups_seg if stride else self._asyncll_groups
             buckets = self._asyncll_buckets_seg if stride else self._asyncll_buckets
             stream = _raw_stream(self._device_index)
-            for group in groups:
+            run_groups = groups
+            if "combine_stream" in table and "combine_recv" in groups:
+                if self._sync_hint >= self._asyncll_stream_min:
+                    run_groups = ("combine_stream",)
+            fold = phase == "combine" and self._asyncll_sync_on and weights_ptr != 0
+            for group in run_groups:
+                if group not in table:  # sync: no dispatch_recv or combine_send
+                    continue
+                if group == "combine_stream" and run_groups is groups:
+                    continue
+                if fold:
+                    group += "_fold"
                 launch = table[group]
                 schedule = buckets.get(group)
                 if schedule:
@@ -2208,8 +2411,23 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 lower = row.max_tokens if row.max_tokens is not None else lower
         return rows
 
-    def _set_segment_stride(self, stride, num_tokens):
+    def _asyncll_call(self, call):
+        # Split calls name the switch before the call-order check or any state moves.
+        if self._asyncll_sync_on and call not in ("dispatch", "combine"):
+            raise ValueError(
+                f"{call}() is refused with intranode_kernel='v2_sdma': each phase is one "
+                "launch there; call dispatch() and combine()"
+            )
+        return super()._asyncll_call(call)
+
+    def _set_segment_stride(self, stride, num_tokens, peak=None):
         if not stride:
+            if self._asyncll_sync_on:
+                # The round hint: it picks the queues and the combine on both ends of
+                # every link, so it must be the same on every rank.
+                self._sync_hint = int(
+                    peak if peak is not None else self.cfg.max_num_inp_token_per_rank
+                )
             self._seg_stride = 0
             return
         cfg = self.cfg
@@ -2316,7 +2534,14 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         device memory, so it synchronizes.
 
         A compact-reserve op (MORI_ASYNCLL_COMPACT_RESERVE) counts mismatches the same
-        way: a source whose word is not a reservation of this round."""
+        way: a source whose word is not a reservation of this round. With
+        intranode_kernel="v2_sdma" it is a source whose round hint
+        (max_num_inp_token_across_ranks) differs from this rank's, which the count
+        trigger carries as hint % 251, so hints that differ by a multiple of 251
+        are not counted; hints on both sides of 512 split the dispatch's rows over
+        different queues, and with MORI_V2_SDMA_COMBINE=auto hints on both sides of
+        MORI_V2_SDMA_STREAM_MIN pick different combines: both hang before anything is
+        counted."""
         if not (self.cfg.async_ll_segmented or self._reserve_on()):
             return (0, 0)
         first = asyncll_seg_words(self.cfg.world_size)["errors"]
@@ -2341,6 +2566,25 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
     def _reserve_on(self):
         return bool(getattr(self, "_asyncll_reserve_on", False))
+
+    def _v2_sdma_fold_source(self):
+        """The weight fold's source for intranode_kernel="v2_sdma": the weights dispatch
+        delivered, copied on the stream first. The replies read them before any peer can
+        start its next round, but own rows are read during the reduce, which a peer's next
+        dispatch into the recv views can overlap."""
+        if not getattr(self, "_asyncll_has_weights", False):
+            raise ValueError(
+                "combine(weights=...) asks for the weight fold, but the preceding "
+                "dispatch carried no weights: the combine folds the weights dispatch "
+                "delivered, not the argument"
+            )
+        recv = self.recv_weights()
+        staged = getattr(self, "_v2_sdma_fold_weights", None)
+        if staged is None or staged.shape != recv.shape:
+            staged = torch.empty_like(recv)
+            self._v2_sdma_fold_weights = staged
+        staged.copy_(recv)
+        return staged.data_ptr()
 
     def _reserve_bases(self):
         """Compact reserve only (tests): device int64 [world_size], where source s's rows
@@ -2784,6 +3028,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # The arena zero above also cleared the segment error counters, so the
         # segment_error_flags() baseline restarts with them.
         self._seg_error_base = (0, 0)
+        # ... and the bases a v2_sdma replay would reuse: no replay before a fresh dispatch.
+        self._v2_sdma_fresh_map = None
 
     def _close_backend(self):
         for plan in getattr(self, "_plans", ()):

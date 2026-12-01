@@ -239,6 +239,73 @@ when the device may be shared. On MI355X, two streams gained nothing from
 fusion over early notification, so dual-stream callers should use early
 notification alone, which is the gfx950 default.
 
+v2 SDMA intranode kernel
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+``intranode_kernel="v2_sdma"`` in ``EpDispatchCombineConfig`` moves every byte
+between ranks with the SDMA copy engines, so the transfers occupy no compute
+units. Dispatch is one launch: one block per peer reserves its rows in the peer's
+output and posts them straight from the input, so the receive side copies
+nothing. Combine is one launch or two (``MORI_V2_SDMA_COMBINE`` below). The recv
+views, ``total_recv`` and the routing handle are those of ``"v2"``: a dense prefix
+of received rows, the same rows, indices, weights and scales (in another order)
+and the same combine output, weight fold (``combine(..., weights=...)``) included.
+
+A dispatch with ``routing=`` replays the routing of the op's last
+``dispatch(return_routing=True)``, on every rank, with that dispatch's indices
+(as for ``"v2"``). It routes by the handle's dest map: the rows land where that
+round put them, and the replay skips the count and the reservation. A replay
+after a dispatch without ``return_routing``, or after ``reset()``, is refused. As
+for every kernel, a handle that aliases the op's buffers stays valid only until the
+next ``dispatch(return_routing=True)``.
+
+The weight fold is collective: every rank passes ``weights=`` to the same
+``combine()``, or none does. A reply carries its weight rows only when its sender
+asked for the fold.
+
+It runs on the HIP backend (picked when ``kernel_backend`` is unset), on one
+gfx942 or gfx950 node with ``MORI_ENABLE_SDMA=1``, without a ``quant_type``, and
+with at most 65534 tokens per rank. Call ``dispatch()`` and ``combine()``; the
+split calls are refused. Pass ``max_num_inp_token_across_ranks`` to every
+``dispatch()``, with the same value on every rank. It picks the round's copy queues
+and combine, and ranks that pass different values can hang. Without it the op
+picks them from ``max_num_inp_token_per_rank``.
+
+The op posts to the process's SDMA queues through their commit chain. It shares
+them with the process's other SDMA users, including ops on other streams. Ops built
+with ``async_ll_own_sdma_queue=True`` take different queues from each other (with
+at least 4 queues per peer), so one does not wait behind another's copies. From a
+``max_num_inp_token_across_ranks`` of 512, each peer's rows split over two of the
+link's queues on two engines, when every rank's links have their odd queues on the
+odd sibling engine (a driver with amdkfd ee1379e6d7da, or
+``MORI_SDMA_ALIGN_DEVICE_DOORBELL=1`` on one without); otherwise each peer's rows
+stay on one queue.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Environment variable
+     - Default and effect
+   * - ``MORI_V2_SDMA_COMBINE``
+     - ``auto``. ``pair`` sends the replies in one launch and reduces them in a
+       second once all have landed. ``stream`` runs the combine as one launch:
+       the replies go back in chunks, and each token is reduced as soon as its
+       rows have landed. ``auto`` takes ``stream`` from a
+       ``max_num_inp_token_across_ranks`` of ``MORI_V2_SDMA_STREAM_MIN`` and
+       ``pair`` below it. Every rank must use the same value.
+   * - ``MORI_V2_SDMA_STREAM_MIN``
+     - ``2048``.
+   * - ``MORI_V2_SDMA_STREAM_BLOCKS``
+     - ``64``. The streamed combine's grid under ``auto``. Under ``stream``,
+       ``MORI_ASYNCLL_RECV_BLOCKS`` or the receive schedule sets it, and 0 means
+       24 blocks.
+   * - ``MORI_ASYNCLL_RECV_BLOCKS``, ``MORI_ASYNCLL_RECV_BLOCKS_SCHEDULE``
+     - The pair combine's receive grid, as for AsyncLL. With neither set, the
+       schedule is ``16:16,32:32,128:64,0:0``.
+
+``MORI_ASYNCLL_FUSED_RECV_BLOCKS`` still caps the combine's receive grids. The
+other AsyncLL variables do not apply to a ``v2_sdma`` op.
+
 MORI Shmem (Symmetric Memory)
 -------------------------------
 

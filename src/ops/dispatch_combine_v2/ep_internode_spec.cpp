@@ -105,6 +105,7 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   cfg.asyncLlDirect = request.asyncLlDirect;
   cfg.asyncLlFuseMeta = request.asyncLlFuseMeta;
   cfg.asyncLlCompactReserve = request.asyncLlCompactReserve;
+  cfg.asyncLlSyncFold = request.asyncLlSyncFold;
 
   cfg.waveSize = mori::jit::v2::WaveSizeForArch(arch);
 

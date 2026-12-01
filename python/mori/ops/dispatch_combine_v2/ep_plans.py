@@ -285,6 +285,10 @@ _ASYNCLL_SEG_PASSES = frozenset(
         "dispatch_recvfinalize_seg",
         "combine_sendtransfer_seg",
         "combine_recvcopy_seg",
+        # intranode_kernel="v2_sdma"
+        "dispatch_sync",
+        "combine_sendtransfer_sync",
+        "combine_sync",
     }
 )
 _asyncll_seg_plans = {}

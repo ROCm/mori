@@ -62,6 +62,9 @@ class SdmaQueue {
     return reinterpret_cast<uintptr_t>(queue_.Queue_DoorBell_aql);
   }
 
+  // The SDMA engine the queue was created on.
+  uint32_t engineId() const { return engineId_; }
+
  private:
   SdmaQueue() = default;
   void initDeviceHandle();
@@ -69,6 +72,7 @@ class SdmaQueue {
   uint64_t* cachedWptr_ = nullptr;
   uint64_t* committedWptr_ = nullptr;
   void* queueBuffer_ = nullptr;
+  uint32_t engineId_ = 0;
   HsaQueueResource queue_{};
   SdmaQueueDeviceHandle* deviceHandle_ = nullptr;
 };

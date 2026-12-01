@@ -63,6 +63,7 @@ import torch.distributed as dist
 import mori.cco as cco
 from mori.ops.dispatch_combine_v2 import EpDispatchCombineConfig, EpDispatchCombineOp
 from mori.ops.dispatch_combine_v2.quant_types import is_gfx125x, resolve_quant_type
+from mori.tensor_utils import from_gpu_ptr
 
 import _data
 import _report
@@ -100,14 +101,18 @@ COMB_MODE = os.environ.get("COMB_MODE", "push")
 # times the whole phase; the send/recv seam only pays off with real work in it,
 # and this bench has none to put there.
 ASYNC_LL = int(os.environ.get("ASYNC_LL", 0)) == 1
+# INTRANODE_KERNEL=v2_sdma builds the ops intranode_kernel="v2_sdma" (hip backend, on
+# the AsyncLL arena, so the AsyncLL rules below apply: COMB_MODE=pull, no combine
+# weights).
+INTRANODE_KERNEL = os.environ.get("INTRANODE_KERNEL", "v2")
+ASYNC_LL = ASYNC_LL or INTRANODE_KERNEL == "v2_sdma"
 # "sdma" (copy engine, overlappable) or "lsa" (peer stores, faster on one node).
 ASYNC_LL_TRANSPORT = os.environ.get("ASYNC_LL_TRANSPORT", "sdma")
 # The AsyncLL combine's quant_type (none, fp8_blockwise_1x128, fp8_blockwise_1x32).
 #
-# ASYNC_LL=1 needs COMB_MODE=pull and CHECK=0, quant type or not. Both predate the
-# knob above: the default COMB_MODE=push hands AsyncLL the push quant type, which the
-# op refuses, and CHECK=1 raises NotImplementedError because the check asks AsyncLL
-# for combine weights.
+# ASYNC_LL=1 needs COMB_MODE=pull: the default push hands AsyncLL the push quant
+# type, which the op refuses. Its CHECK compares the combined rows only: AsyncLL's
+# combine takes no weights; with a quant_type, to fp8 accuracy.
 ASYNC_LL_QUANT = os.environ.get("ASYNC_LL_QUANT", "none")
 if COMB_MODE not in ("pull", "push", "scatter"):
     raise ValueError(f"COMB_MODE={COMB_MODE!r}: want pull|push|scatter")
@@ -141,6 +146,7 @@ _PUSH_WIRE = (
 CHECK = int(os.environ.get("CHECK", 1))
 if (COMB_MODE == "push" and not _GFX125X) or _SCATTER:
     CHECK = 0
+# Checked rounds past the first (payload x * 2^k): push, and AsyncLL back to back.
 CHECK_REPEAT = int(os.environ.get("CHECK_REPEAT", 0))
 PUSH_QCHECK_DEV = int(os.environ.get("PUSH_QCHECK_DEV", 0))
 # ROUTE=rand (default): TOPK distinct experts per token, drawn at random.
@@ -333,6 +339,7 @@ def main():
             combine_mode="scatter" if _SCATTER else "gather",
             async_ll=ASYNC_LL,
             async_ll_transport=ASYNC_LL_TRANSPORT,
+            intranode_kernel=INTRANODE_KERNEL,
         )
         return EpDispatchCombineOp(cfg, comm)
 
@@ -346,7 +353,12 @@ def main():
             f"iters={ITERS} combine_in={COMBINE_IN} check={CHECK} comb_mode={COMB_MODE}"
             f" route={ROUTE}"
             + (f" push_quant={PUSH_QUANT} rule={PUSH_QRULE}" if _PUSH else "")
-            + (f" asyncll_quant={ASYNC_LL_QUANT}" if ASYNC_LL else ""),
+            + (
+                f" asyncll_quant={ASYNC_LL_QUANT} intranode_kernel={INTRANODE_KERNEL}"
+                f" v2_sdma_combine={os.environ.get('MORI_V2_SDMA_COMBINE', 'auto')}"
+                if ASYNC_LL
+                else ""
+            ),
             flush=True,
         )
 
@@ -621,6 +633,12 @@ def main():
             checked = False
         if checked:  # identity expert: stage the dispatched tokens unchanged
             stage.copy_(op.recv_tokens()[:total].to(stage.dtype))
+        if checked and ASYNC_LL:  # NaN landing: a reduce that reads a reply early fails
+            land_inp = "inter_combine_inp"
+            from_gpu_ptr(
+                op.arena.local_ptr(land_inp), (op.arena.size(land_inp),), torch.uint8
+            ).fill_(255)
+            lockstep()
         land = bf16_landing(op) if checked else None
         if land is not None:
             land.zero_()
@@ -637,7 +655,9 @@ def main():
             buf = stage
         out, outw = op.combine(
             buf,
-            weights=w_ if checked and not _PUSH and land is None else None,
+            weights=(
+                w_ if checked and not _PUSH and land is None and not ASYNC_LL else None
+            ),
             routing=r,
         )
         lockstep()
@@ -661,7 +681,9 @@ def main():
         if not checked:
             return total, buf, True, bool(CHECK)
         exp = U[:ct].view(ct, 1).float() * inp[:ct].float().cpu()
-        lossy = _DISP_DT is torch.float8_e4m3fn
+        lossy = _DISP_DT is torch.float8_e4m3fn or (
+            ASYNC_LL and ASYNC_LL_QUANT != "none"
+        )
         atol, rtol = (1.0, 1.5e-1) if lossy else (2e-2, 2e-2)
         bad = torch.tensor(
             [0 if torch.allclose(out.float().cpu(), exp, atol=atol, rtol=rtol) else 1]
@@ -674,6 +696,22 @@ def main():
                 f"[{int(U[:ct].min())},{int(U[:ct].max())}])",
                 flush=True,
             )
+        if ASYNC_LL:  # no weights; repeats with no lockstep, so a stale reply shows
+            rep = torch.zeros(1, dtype=torch.int64)
+            for k in range(1, CHECK_REPEAT + 1):
+                *_, r = op.dispatch(i_, w_, s_, x_, **route)
+                buf.copy_(op.recv_tokens()[:total].to(buf.dtype) * float(2**k))
+                out, _ = op.combine(buf, routing=r)
+                got = out.float().cpu() / 2**k
+                rep += not torch.allclose(got, exp, atol=atol, rtol=rtol)
+            dist.all_reduce(rep)
+            if rank == 0 and rep.item():
+                print(
+                    f"  ct={ct:<5d} [{op.backend_name}] CHECK_REPEAT FAIL "
+                    f"({int(rep.item())} rank-rounds)",
+                    flush=True,
+                )
+            return total, buf, bad.item() == 0 and rep.item() == 0, True
         if land is not None:
             *_, total_t, r = op.dispatch(i_, w_, s_, x_, **route)
             lockstep()
@@ -1160,6 +1198,11 @@ def main():
                     run_c,
                 )
                 lockstep()
+                # The state the timed rounds left: one more checked prime.
+                recheck = (
+                    not (was_checked and ASYNC_LL) or prime(op, ct, i_, w_, x_, s_)[2]
+                )
+                failures += not recheck
                 if rank == 0:
                     rows.append(
                         dict(
@@ -1175,6 +1218,11 @@ def main():
                             combine_bus_gbps=round(c_bus, 1),
                             verified=VERIFY_SCOPE,
                             **clocks(smi),
+                            **(
+                                {}
+                                if recheck
+                                else {"err_msg": "re-check after timing failed"}
+                            ),
                         )
                     )
 

@@ -251,6 +251,15 @@ def asyncll_regions(cfg, direct=False, reserve=False):
         regions["send_count"] = asyncll_reserve_words(world_size)["words"] * _U64
     if direct or reserve:
         _asyncll_direct_regions(cfg, regions, order, per_rank, reserve)
+    if getattr(cfg, "intranode_kernel", "v2") == "v2_sdma":
+        # The weight fold: replies' weight rows land past the hidden rows of
+        # inter_combine_inp (asyncll::SyncWeightLanding), and the fold's output stays.
+        regions["inter_combine_inp"] += send_slots * topk * _F32
+        if "combine_out_weights" not in order:
+            order.insert(
+                [n for n, _ in internode_regions(cfg)].index("combine_out_weights"),
+                "combine_out_weights",
+            )
     return [(name, regions[name]) for name in order]
 
 
@@ -329,17 +338,24 @@ def asyncll_reserve_words(world_size):
     """Indices (u64 words) of the compact-reserve words in ``send_count``, past the
     segmented ones (asyncll_seg_words): each source's base this round (``base``),
     this rank's reservation at each peer (``place``) and the round it is for
-    (``tag``), and the counter peers reserve from (``counter``, alone on a 256 B
-    line). ``words`` is the region's length. Must match the Reserve*Slot helpers in
+    (``tag``), the counter peers reserve from (``counter``, alone on a 256 B
+    line), then intranode_kernel="v2_sdma"'s u32 words, one per source: the combine's
+    progress (``progress``), the dispatch's second-queue trigger (``trigger2``)
+    and the combine's second-queue progress (``progress2``). ``words`` is the
+    region's length. Must match the Reserve*Slot and Sync*Slot helpers in
     ep_asyncll_kernel.hpp."""
     w = world_size
     counter = -(-(7 * w + 3) // 32) * 32
+    half = (w + 1) // 2
     return {
         "base": 4 * w + 3,
         "place": 5 * w + 3,
         "tag": 6 * w + 3,
         "counter": counter,
-        "words": counter + 32,
+        "progress": counter + 32,
+        "trigger2": counter + 32 + half,
+        "progress2": counter + 32 + 2 * half,
+        "words": counter + 32 + 3 * half,
     }
 
 

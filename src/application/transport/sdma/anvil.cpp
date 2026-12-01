@@ -273,7 +273,7 @@ void* createQueue(uint32_t hsakmtNodeId, uint32_t engineId, HsaQueueResource* qu
 
 }  // namespace
 
-SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) {
+SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) : engineId_(engineId) {
   HSAKMT_STATUS status;
   queueBuffer_ = createQueue(hsakmtNodeId, engineId, &queue_, &status);
   CHECK_HSAKMT_SUCCESS(status, "Failed");
@@ -287,6 +287,7 @@ std::unique_ptr<SdmaQueue> SdmaQueue::tryCreate(uint32_t hsakmtNodeId, uint32_t 
   if (buffer == nullptr) return nullptr;
   std::unique_ptr<SdmaQueue> q(new SdmaQueue());
   q->queueBuffer_ = buffer;
+  q->engineId_ = engineId;
   q->queue_ = queue;
   q->initDeviceHandle();
   return q;

@@ -36,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -790,6 +791,118 @@ TEST(AsyncLLMode, DirectSendTransferSplitsPeersByTheSendCeiling) {
   EXPECT_EQ(grid(true, 32), 32u);  // four per peer
   EXPECT_EQ(grid(true, 36), 32u);  // rounded down to the world size
   EXPECT_EQ(grid(false, 32), 8u);  // only the fused-metadata transfer shares its peers
+}
+
+TEST(AsyncLLMode, SyncKindsArePerPeerAndNeedCompactReserveFusedPlans) {
+  EpInterNodeRequest request;
+  request.worldSize = 8;
+  request.gpuPerNode = 8;
+  request.mpCount = 256;
+  request.asyncLlMode = 2;
+  request.asyncLlDirect = true;
+  request.asyncLlFuseMeta = true;
+  request.asyncLlCompactReserve = true;
+  const auto cfg = MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                      EpInterNodeFamily::AsyncLL);
+  // Block p = peer p: four waves for the dispatch, one for the combine send.
+  const auto dispatch = EpAsyncLLGeometry(cfg, EpAsyncLLKernel::DispatchSync);
+  EXPECT_EQ(dispatch.gridX, 8u);
+  EXPECT_EQ(dispatch.blockX, 256u);
+  const auto send = EpAsyncLLGeometry(cfg, EpAsyncLLKernel::CombineSendSync);
+  EXPECT_EQ(send.gridX, 8u);
+  EXPECT_EQ(send.blockX, 64u);
+  for (const auto& [kind, tag, body] :
+       std::vector<std::tuple<EpAsyncLLKernel, std::string, std::string>>{
+           {EpAsyncLLKernel::DispatchSync, "_dispatch_sync_bf16", "EpDispatchAsyncLLSync_body"},
+           {EpAsyncLLKernel::CombineSendSync, "_combine_sendtransfer_sync_bf16",
+            "EpCombineAsyncLLSendTransferSync_body"}}) {
+    EXPECT_TRUE(EpAsyncLLTakesComm(kind));
+    const std::string entry = EpAsyncLLEntryName(cfg, kind);
+    EXPECT_EQ(entry.substr(entry.size() - tag.size()), tag);
+    EXPECT_NE(EpAsyncLLRenderSource(cfg, kind).find("MORI_EP_INTERNODE_CCO_ENTRY(" + entry + ", " +
+                                                    body + ")"),
+              std::string::npos);
+    // The send and receive caps never reach them.
+    auto capped = cfg;
+    capped.asyncLlSendBlocks = capped.asyncLlRecvBlocks = 4;
+    EXPECT_EQ(EpAsyncLLGeometry(capped, kind).gridX, 8u);
+  }
+  // The weight fold: a module of its own (name and define); off by default.
+  EXPECT_NE(EpAsyncLLRenderSource(cfg, EpAsyncLLKernel::CombineSync)
+                .find("#define MORI_ASYNCLL_SYNC_FOLD 0\n"),
+            std::string::npos);
+  request.asyncLlSyncFold = true;
+  const auto fold =
+      MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Combine, EpInterNodeFamily::AsyncLL);
+  EXPECT_NE(EpAsyncLLEntryName(fold, EpAsyncLLKernel::CombineSync).find("fold_"),
+            std::string::npos);
+  EXPECT_EQ(EpAsyncLLEntryName(cfg, EpAsyncLLKernel::CombineSync).find("fold_"), std::string::npos);
+  EXPECT_NE(EpAsyncLLRenderSource(fold, EpAsyncLLKernel::CombineSync)
+                .find("#define MORI_ASYNCLL_SYNC_FOLD 1\n"),
+            std::string::npos);
+  request.asyncLlSyncFold = false;
+  request.asyncLlMode = 1;
+  const auto early = MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                        EpInterNodeFamily::AsyncLL);
+  request.asyncLlMode = 2;
+  request.asyncLlCompactReserve = false;
+  const auto noReserve = MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                            EpInterNodeFamily::AsyncLL);
+  for (const auto kind : {EpAsyncLLKernel::DispatchSync, EpAsyncLLKernel::CombineSendSync}) {
+    EXPECT_THROW(EpAsyncLLRenderSource(early, kind), std::runtime_error);
+    EXPECT_THROW(EpAsyncLLRenderSource(noReserve, kind), std::runtime_error);
+  }
+}
+
+TEST(AsyncLLMode, SyncCombineIsRBlocksOfSixteenWavesFromTheReceiveCap) {
+  EpInterNodeRequest request;
+  request.worldSize = 8;
+  request.gpuPerNode = 8;
+  request.mpCount = 256;
+  request.asyncLlMode = 2;
+  request.asyncLlDirect = true;
+  request.asyncLlFuseMeta = true;
+  request.asyncLlCompactReserve = true;
+  const auto cfg = MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                      EpInterNodeFamily::AsyncLL);
+  const auto kind = EpAsyncLLKernel::CombineSync;
+  EXPECT_TRUE(EpAsyncLLTakesComm(kind));
+  const std::string entry = EpAsyncLLEntryName(cfg, kind);
+  const std::string tag = "_combine_sync_bf16";
+  EXPECT_EQ(entry.substr(entry.size() - tag.size()), tag);
+  EXPECT_NE(EpAsyncLLRenderSource(cfg, kind).find("MORI_EP_INTERNODE_CCO_ENTRY(" + entry +
+                                                  ", EpCombineAsyncLLSync_body)"),
+            std::string::npos);
+  // 24 blocks uncapped; the receive cap sets R (worldSize-aligned), the send cap does not.
+  const auto plain = EpAsyncLLGeometry(cfg, kind);
+  EXPECT_EQ(plain.gridX, 24u);
+  EXPECT_EQ(plain.blockX, 1024u);
+  EXPECT_EQ(plain.sharedBytes, 0u);
+  for (const auto& [recv, grid] :
+       std::vector<std::pair<int, unsigned>>{{16, 16u}, {20, 16u}, {64, 64u}, {4, 8u}}) {
+    auto capped = cfg;
+    capped.asyncLlRecvBlocks = recv;
+    capped.asyncLlSendBlocks = 8;
+    EXPECT_EQ(EpAsyncLLGeometry(capped, kind).gridX, grid);
+  }
+  // The fused-receive ceiling still bounds it.
+  auto ceiling = cfg;
+  ceiling.asyncLlRecvBlocks = 128;
+  ceiling.asyncLlFusedRecvBlocks = 32;
+  EXPECT_EQ(EpAsyncLLGeometry(ceiling, kind).gridX, 32u);
+  request.asyncLlMode = 1;
+  EXPECT_THROW(
+      EpAsyncLLRenderSource(MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                               EpInterNodeFamily::AsyncLL),
+                            kind),
+      std::runtime_error);
+  request.asyncLlMode = 2;
+  request.asyncLlCompactReserve = false;
+  EXPECT_THROW(
+      EpAsyncLLRenderSource(MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                                               EpInterNodeFamily::AsyncLL),
+                            kind),
+      std::runtime_error);
 }
 
 TEST(AsyncLLMode, ReceiveEntryAndDefinesUseThePlanMode) {

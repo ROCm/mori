@@ -82,6 +82,12 @@ enum class EpAsyncLLKernel {
   DispatchRecvFinalizeSeg,
   CombineSendTransferSeg,
   CombineRecvCopySeg,
+  // MORI_ASYNCLL_SYNC (compact reserve, fused receive): the whole dispatch in one pass, block p
+  // per peer p, and the combine send that reads its counts; CombineRecvCopy follows it.
+  DispatchSync,
+  CombineSendSync,
+  // MORI_ASYNCLL_SYNC_COMBINE=stream: the whole combine in one pass.
+  CombineSync,
 };
 
 // True for the passes that take the device communicator, i.e. the ones that
@@ -139,6 +145,9 @@ MORI_EP_ASYNCLL_DECLARE_SPEC(EpAsyncLLDispatchRecvFinalizeSegSpec,
 MORI_EP_ASYNCLL_DECLARE_SPEC(EpAsyncLLCombineSendTransferSegSpec,
                              "ep_asyncll_combine_sendtransfer_seg");
 MORI_EP_ASYNCLL_DECLARE_SPEC(EpAsyncLLCombineRecvCopySegSpec, "ep_asyncll_combine_recvcopy_seg");
+MORI_EP_ASYNCLL_DECLARE_SPEC(EpAsyncLLDispatchSyncSpec, "ep_asyncll_dispatch_sync");
+MORI_EP_ASYNCLL_DECLARE_SPEC(EpAsyncLLCombineSendSyncSpec, "ep_asyncll_combine_sendtransfer_sync");
+MORI_EP_ASYNCLL_DECLARE_SPEC(EpAsyncLLCombineSyncSpec, "ep_asyncll_combine_sync");
 
 #undef MORI_EP_ASYNCLL_DECLARE_SPEC
 

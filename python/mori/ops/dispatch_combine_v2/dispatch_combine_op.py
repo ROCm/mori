@@ -92,6 +92,17 @@ def _default_backend() -> str:
     return "hip" if _gfx125x() else "flydsl"
 
 
+def _backend_for(cfg) -> str:
+    """The backend a config names, else hip for intranode_kernel='v2_sdma', else
+    MORI_V2_KERNEL_BACKEND, else the default."""
+    return (
+        getattr(cfg, "kernel_backend", None)
+        or ("hip" if getattr(cfg, "intranode_kernel", "v2") == "v2_sdma" else None)
+        or os.environ.get("MORI_V2_KERNEL_BACKEND")
+        or _default_backend()
+    )
+
+
 # The LDS a gfx125x dispatch block can give its token-row slabs: ep_cfg.hpp's
 # Ep1250xLdsBytes less EpDispatch1250xStaticLdsBytes.
 _DISPATCH_SLAB_LDS_1250 = 327680 - 4096
@@ -118,6 +129,7 @@ _PUSH_QUANT_TYPES = _FP4_QUANT_TYPES + ("fp8_blockwise_1x32",)
 _REMOVED_QUANT_TYPES = {"fp8_direct_cast": "fp8_blockwise"}
 
 _INTERNODE_KERNELS = ("auto", "v2", "v2_ll")
+_INTRANODE_KERNELS = ("v2", "v2_sdma")
 
 _UNKNOWN_PEAK = object()
 
@@ -228,6 +240,19 @@ class EpDispatchCombineConfig:
     # of the shape. Unrelated to max_num_inp_token_per_rank, which is the
     # capacity. Read only when internode_kernel == "auto".
     internode_auto_ll_max_tokens: int = 512
+    # Which single-node kernel runs.
+    #   "v2"       (default) the v2 intranode kernels, peer stores over the flat VA
+    #              (the AsyncLL kernels with async_ll=True).
+    #   "v2_sdma"  every byte between ranks by SDMA, the copy engines: dispatch is
+    #              one launch on one block per peer, combine one or two
+    #              (MORI_V2_SDMA_COMBINE), so few CUs. Into the same compact recv
+    #              views as "v2". hip backend (picked
+    #              when kernel_backend is unset), gfx942/gfx950, one node, no
+    #              quant_type, at most 65534 tokens per rank. dispatch() and combine()
+    #              only. max_num_inp_token_across_ranks picks each round's copy queues
+    #              and combine (the capacity when it is not given), so every rank must
+    #              pass the same value. Built on the AsyncLL arena (async_ll is set).
+    intranode_kernel: str = "v2"
     # Which kernel backend serves this op: "flydsl" (default except on gfx125x,
     # full intranode feature set) or "hip" (HIP/JIT: gather, the quantized combine,
     # and on gfx942/gfx950 the recv cap, routing replay, the unquantized scatter,
@@ -391,6 +416,23 @@ class EpDispatchCombineConfig:
                 "async_ll_recv_layout must be 'compact', 'segmented' or 'auto', "
                 f"got {self.async_ll_recv_layout!r}"
             )
+        if self.intranode_kernel not in _INTRANODE_KERNELS:
+            raise ValueError(
+                f"intranode_kernel must be one of {_INTRANODE_KERNELS}, got "
+                f"{self.intranode_kernel!r}"
+            )
+        if self.intranode_kernel == "v2_sdma":
+            bad = []
+            if self.is_internode:
+                bad.append("one node (gpu_per_node == world_size)")
+            if self.async_ll_transport != "sdma":
+                bad.append("async_ll_transport='sdma'")
+            if self.async_ll_recv_layout == "segmented":
+                bad.append("the compact receive layout")
+            if bad:
+                raise ValueError("intranode_kernel='v2_sdma' needs " + ", ".join(bad))
+            self.async_ll = True
+            self.async_ll_recv_layout = "compact"
         if self.async_ll_recv_layout == "auto" and not self.async_ll:
             self.async_ll_recv_layout = "compact"
         if self.async_ll_recv_layout == "segmented" and not self.async_ll:
@@ -580,11 +622,7 @@ class EpDispatchCombineConfig:
         # default; one the caller pinned is left alone.
         warp_cap = _dispatch_warp_cap(self.token_nbytes) if _gfx125x() else None
         if not pinned:
-            backend = (
-                self.kernel_backend
-                or os.environ.get("MORI_V2_KERNEL_BACKEND")
-                or _default_backend()
-            )
+            backend = _backend_for(self)
             if backend == "hip":
                 from .hip_tuning_configs import default_profile, lookup, tuning_profile
 
@@ -1029,12 +1067,7 @@ class EpDispatchCombineOp:
     def __new__(cls, cfg=None, comm=None, *a, **kw):
         # Only the base dispatches; instantiating a subclass directly is honoured.
         if cls is EpDispatchCombineOp:
-            name = (
-                getattr(cfg, "kernel_backend", None)
-                or os.environ.get("MORI_V2_KERNEL_BACKEND")
-                or _default_backend()
-            )
-            cls = EpDispatchCombineOp._resolve_backend(name)
+            cls = EpDispatchCombineOp._resolve_backend(_backend_for(cfg))
         return super().__new__(cls)
 
     @classmethod
@@ -1060,11 +1093,7 @@ class EpDispatchCombineOp:
         """
         backend = cls
         if cls is EpDispatchCombineOp:
-            backend = cls._resolve_backend(
-                getattr(cfg, "kernel_backend", None)
-                or os.environ.get("MORI_V2_KERNEL_BACKEND")
-                or _default_backend()
-            )
+            backend = cls._resolve_backend(_backend_for(cfg))
         return backend._per_rank_vmm(cfg, n_ops, arch)
 
     @classmethod
@@ -1129,9 +1158,10 @@ class EpDispatchCombineOp:
             f"{cls.backend_name} backend serves {', '.join(formats) or 'none'})",
         )
 
-    def _set_segment_stride(self, stride, num_tokens):
-        """Record this round's segment stride (None or 0 = compact). Only the
-        hip backend's AsyncLL has the segmented layout."""
+    def _set_segment_stride(self, stride, num_tokens, peak=None):
+        """Record this round's segment stride (None or 0 = compact) and the
+        max_num_inp_token_across_ranks it was given (`peak`, None if not). Only
+        the hip backend's AsyncLL has the segmented layout."""
         if stride:
             raise NotImplementedError(
                 f"the {self.backend_name} backend has no segmented dispatch"
@@ -1444,8 +1474,10 @@ class EpDispatchCombineOp:
         passes to this call. It picks LL128 on a gfx125x op whose capacity is
         above the LL128 limit, and the family under internode "auto"; without
         it those ops run their regular kernels (with low_latency=True the
-        gfx125x one raises). Pass the same value on every rank: only
-        n <= value <= capacity is checked, and ranks that pass different
+        gfx125x one raises). With intranode_kernel="v2_sdma" it also picks the
+        round's copy queues and combine, and without it the op picks them from
+        max_num_inp_token_per_rank. Pass the same value on every rank:
+        only n <= value <= capacity is checked, and ranks that pass different
         values, or pass it on some ranks only, can pick different kernels and
         hang. The returned handle keeps it for combine.
 
@@ -1578,7 +1610,7 @@ class EpDispatchCombineOp:
                 dest_map = self.token_dest_map
 
         # Last check before the launch, so a refused stride leaves no state behind.
-        self._set_segment_stride(segment_stride, n)
+        self._set_segment_stride(segment_stride, n, peak)
         kern(
             input=input,
             indices=indices,
@@ -1770,7 +1802,11 @@ class EpDispatchCombineOp:
         places to find out: a caller that catches the error is left with a
         half-written staging buffer and a state machine that has moved on.
         """
-        if weights is not None and getattr(self.cfg, "async_ll", False):
+        if (
+            weights is not None
+            and getattr(self.cfg, "async_ll", False)
+            and getattr(self.cfg, "intranode_kernel", "v2") != "v2_sdma"
+        ):
             raise NotImplementedError(
                 "AsyncLL combine does not produce output weights: its combine "
                 "payload carries no per-token metadata (v1's AsyncLL is the "

@@ -365,7 +365,9 @@ struct ccoGdaBarrierHandle {
 // SDMA context: per-DevComm signal pool + IPC-mapped peer pointers.
 // Empty when SDMA is not used by this DevComm.
 struct ccoSdmaContext {
-  uint32_t sdmaNumQueue;                     // 0 when SDMA disabled
+  uint32_t sdmaNumQueue;  // 0 when SDMA disabled
+  // 1 when, on every rank, each peer's queues q and q ^ 1 (q even) sit on different engines.
+  uint32_t sdmaPairedEngines;
   ccoSdmaQueueDeviceHandle** deviceHandles;  // [lsaSize * sdmaNumQueue], shared from comm
   // signalBuf: local pool indexed by SENDER src: signalBuf[srcLsaRank * n + qId].
   // Written by a put's trailing ATOMIC (localSignal → own pool; remoteSignal →
@@ -895,6 +897,8 @@ struct ccoComm {
   // SDMA queue handles (per-comm, sized lsaSize * sdmaNumQueue, indexed by lsaRank).
   ccoSdmaQueueDeviceHandle** sdmaDevHandles{nullptr};
   int sdmaNumQueue{0};
+  // This rank's peers' queues q and q ^ 1 (q even) all on different engines.
+  bool sdmaPairedLocal{false};
 
   struct AllocMeta {
     hipMemGenericAllocationHandle_t physHandle;

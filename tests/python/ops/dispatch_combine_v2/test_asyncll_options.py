@@ -660,7 +660,12 @@ class AsyncLLCompactReserveTest(unittest.TestCase):
                 # The counter sits alone on a 256 B line past the tags.
                 self.assertGreaterEqual(res["counter"], res["tag"] + w)
                 self.assertEqual(res["counter"] % 32, 0)
-                self.assertEqual(res["words"], res["counter"] + 32)
+                # Then v2_sdma's three u32 words per source.
+                half = (w + 1) // 2
+                self.assertEqual(res["progress"], res["counter"] + 32)
+                self.assertEqual(res["trigger2"], res["progress"] + half)
+                self.assertEqual(res["progress2"], res["trigger2"] + half)
+                self.assertEqual(res["words"], res["progress2"] + half)
 
     def test_regions_drop_the_landing(self):
         for scale_dim, token_nbytes, cap in (
@@ -722,11 +727,343 @@ class AsyncLLCompactReserveTest(unittest.TestCase):
         )
 
 
+class AsyncLLSyncTest(unittest.TestCase):
+    """intranode_kernel="v2_sdma": the config, its sequences and what it refuses."""
+
+    _ENV = {"MORI_ENABLE_SDMA": "1"}
+    _SEQ = {
+        "dispatch_send": ("dispatch_sync",),
+        "combine_send": ("combine_sendtransfer_sync",),
+        "combine_recv": ("combine_recvcopy",),
+    }
+
+    @staticmethod
+    def cfg(**overrides):
+        base = dict(
+            rank=0,
+            world_size=8,
+            hidden_dim=7168,
+            max_num_inp_token_per_rank=128,
+            num_experts_per_rank=32,
+            num_experts_per_token=8,
+            intranode_kernel="v2_sdma",
+        )
+        return EpDispatchCombineConfig(**{**base, **overrides})
+
+    @staticmethod
+    def op(arch="gfx950", sync=False):
+        op = object.__new__(EpDispatchCombineOpHip)
+        op._arch = arch
+        op._asyncll_sync_on = sync
+        op._asyncll_reserve_on = sync
+        return op
+
+    def refusals(self, env, cfg=None, arch="gfx950"):
+        with patch.dict(os.environ, env, clear=True):
+            return self.op(arch)._asyncll_unsupported(cfg or self.cfg())
+
+    def test_config(self):
+        from mori.ops.dispatch_combine_v2.dispatch_combine_op import _backend_for
+
+        cfg = self.cfg()
+        # v2_sdma rides on the AsyncLL arena, compact, and picks the hip backend.
+        self.assertIs(cfg.async_ll, True)
+        self.assertEqual(cfg.async_ll_recv_layout, "compact")
+        self.assertEqual(
+            self.cfg(async_ll_recv_layout="auto").async_ll_recv_layout, "compact"
+        )
+        with patch.dict(os.environ, {"MORI_V2_KERNEL_BACKEND": "flydsl"}, clear=True):
+            self.assertEqual(_backend_for(cfg), "hip")
+            self.assertEqual(_backend_for(self.cfg(intranode_kernel="v2")), "flydsl")
+        self.assertIs(self.cfg(intranode_kernel="v2").async_ll, False)
+        for overrides, needle in (
+            (dict(intranode_kernel="v3"), "intranode_kernel must be one of"),
+            (dict(world_size=16, gpu_per_node=8), "one node"),
+            (dict(async_ll_transport="lsa"), "async_ll_transport='sdma'"),
+            (dict(async_ll_recv_layout="segmented"), "compact receive layout"),
+        ):
+            with (
+                self.subTest(overrides=overrides),
+                self.assertRaisesRegex(ValueError, needle),
+            ):
+                self.cfg(**overrides)
+
+    def test_sequences(self):
+        seq = EpDispatchCombineOpHip._asyncll_sync_seq
+        for stream in (False, "pair"):
+            with self.subTest(stream=stream):
+                self.assertEqual(seq(stream), self._SEQ)
+        # The segmented sequences are untouched.
+        self.assertEqual(
+            EpDispatchCombineOpHip._asyncll_seg_seq(2, True)["dispatch_send"],
+            ("dispatch_slotassign", "dispatch_sendtransfer_seg"),
+        )
+
+    def test_served_configs(self):
+        self.assertEqual(self.refusals(self._ENV), ())
+        # The AsyncLL variables do not reach it (gfx942 notifies late by default).
+        self.assertEqual(self.refusals(self._ENV, arch="gfx942"), ())
+        for name in (
+            "MORI_ASYNCLL_DIRECT",
+            "MORI_ASYNCLL_COMPACT_RESERVE",
+            "MORI_ASYNCLL_FUSE_META",
+            "MORI_ASYNCLL_FUSED_RECV",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(self.refusals(dict(self._ENV, **{name: "0"})), ())
+        # The most tokens whose rows + 1 fit the trigger, with or without a receive cap.
+        for overrides in (
+            dict(max_num_inp_token_per_rank=65534),
+            dict(max_num_inp_token_per_rank=4096, max_total_recv_tokens=8 * 1024),
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(self.refusals(self._ENV, self.cfg(**overrides)), ())
+        # An AsyncLL op refuses none of it.
+        off = self.cfg(intranode_kernel="v2", kernel_backend="hip", async_ll=True)
+        self.assertEqual(
+            self.refusals(dict(self._ENV, MORI_V2_SDMA_COMBINE="x"), off), ()
+        )
+
+    def test_refusals_name_the_switch(self):
+        for env, overrides, arch, needle in [
+            ({}, {}, "gfx1250", "gfx942/gfx950"),
+            ({}, dict(quant_type="fp8_blockwise_1x128"), "gfx950", "quant_type='none'"),
+            ({}, dict(max_num_inp_token_per_rank=65535), "gfx950", "65534"),
+            ({"MORI_V2_SDMA_COMBINE": "on"}, {}, "gfx950", "MORI_V2_SDMA_COMBINE"),
+        ]:
+            with self.subTest(env=env, overrides=overrides, arch=arch):
+                bad = self.refusals(dict(self._ENV, **env), self.cfg(**overrides), arch)
+                self.assertTrue(
+                    any(
+                        b.startswith("intranode_kernel='v2_sdma'") and needle in b
+                        for b in bad
+                    ),
+                    bad,
+                )
+
+    def test_split_api_and_segment_stride_are_refused(self):
+        op = self.op(sync=True)
+        op.cfg = self.cfg()
+        x = object()
+        calls = (
+            ("dispatch_send", (x, None, None, x), {}),
+            ("dispatch_recv", (), {}),
+            ("combine_send", (x,), {"routing": None}),
+            ("combine_recv", (), {}),
+        )
+        # A sync op is idle or dispatched; the switch is named before the call order.
+        for state in ("idle", "dispatched"):
+            for name, args, kwargs in calls:
+                op._asyncll_state = state
+                with (
+                    self.subTest(state=state, call=name),
+                    self.assertRaisesRegex(
+                        ValueError, rf"{name}\(\).*intranode_kernel='v2_sdma'"
+                    ),
+                ):
+                    getattr(op, name)(*args, **kwargs)
+                self.assertEqual(op._asyncll_state, state)
+        for call, state, nxt in (
+            ("dispatch", "idle", "dispatched"),
+            ("combine", "dispatched", "idle"),
+        ):
+            op._asyncll_state = state
+            with op._asyncll_call(call):
+                pass
+            self.assertEqual(op._asyncll_state, nxt)
+        # Compact rounds: the hint is the peak, else the capacity; a stride is refused
+        # and leaves the hint as it was.
+        for stride, peak, hint in ((None, 96, 96), (0, None, 128), (None, 4, 4)):
+            with self.subTest(stride=stride, peak=peak):
+                op._set_segment_stride(stride, 4, peak)
+                self.assertEqual((op._seg_stride, op._sync_hint), (0, hint))
+        with self.assertRaisesRegex(ValueError, "segment_stride"):
+            op._set_segment_stride(8, 4, 96)
+        self.assertEqual(op._sync_hint, 4)
+        off = self.op(sync=False)
+        off.cfg = self.cfg()
+        off._set_segment_stride(None, 4, 96)
+        self.assertEqual(off._seg_stride, 0)
+        self.assertFalse(hasattr(off, "_sync_hint"))
+
+    def test_dispatch_launches_the_one_sync_pass(self):
+        from mori.ops.dispatch_combine_v2 import hip_backend
+
+        launched = []
+
+        class Launch:
+            def __init__(self, group):
+                self.group = group
+
+            def launch(self, stream, **args):
+                launched.append((self.group, args["segStride"]))
+
+        op = self.op(sync=True)
+        op.cfg = self.cfg()
+        op._seg_stride = 0
+        op._sync_hint = 96
+        op._device_index = 0
+        op._asyncll_groups_seg, op._asyncll_buckets, op._asyncll_buckets_seg = (
+            {},
+            {},
+            {},
+        )
+        op._asyncll_groups = {g: Launch(g) for g in self._SEQ}
+        tensor = SimpleNamespace(data_ptr=lambda: 0x1000)
+        with patch.object(hip_backend, "_raw_stream", lambda device: 0):
+            op._wrap_asyncll("dispatch_send", "dispatch_recv")(
+                input=tensor, num_tokens=4, dest_map=tensor
+            )
+        # The hint rides in the stride's field, without the segmented bit.
+        self.assertEqual(launched, [("dispatch_send", 96)])
+
+    _STREAM_SEQ = {
+        "dispatch_send": ("dispatch_sync",),
+        "combine_recv": ("combine_sync",),
+    }
+
+    def test_combine_switch(self):
+        resolve = EpDispatchCombineOpHip._v2_sdma_combine
+        for env, want in (
+            ({}, "auto"),
+            ({"MORI_V2_SDMA_COMBINE": "pair"}, "pair"),
+            ({"MORI_V2_SDMA_COMBINE": "stream"}, "stream"),
+        ):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(resolve(), want)
+        for bad in ("1", "Stream", ""):
+            with (
+                self.subTest(bad=bad),
+                patch.dict(os.environ, {"MORI_V2_SDMA_COMBINE": bad}, clear=True),
+                self.assertRaises(ValueError),
+            ):
+                resolve()
+
+    def test_own_queue_offsets_stay_distinct(self):
+        from mori.ops.dispatch_combine_v2 import hip_backend
+
+        take = hip_backend._take_sdma_queue_offset
+        give = hip_backend._give_back_sdma_queue_offset
+        # Even offsets only where the kernels take even channels (4 queues and up).
+        for queues, even, want in (
+            (2, True, [0, 1]),
+            (2, False, [0, 1]),
+            (8, True, [0, 2, 4, 6]),
+            (8, False, [0, 1, 2, 3]),
+        ):
+            with self.subTest(queues=queues, even=even):
+                dev = 1000 + queues * 2 + even
+                got = [take(dev, queues, even=even) for _ in want]
+                self.assertEqual(got, want)
+                for o in got:
+                    give(dev, o)
+
+    def test_stream_sequences(self):
+        seq = EpDispatchCombineOpHip._asyncll_sync_seq
+        for stream in (True, "stream"):
+            with self.subTest(stream=stream):
+                self.assertEqual(seq(stream), self._STREAM_SEQ)
+        self.assertEqual(seq(False), self._SEQ)
+
+    def test_auto_sequences_hold_both_combines(self):
+        seq = EpDispatchCombineOpHip._asyncll_sync_seq("auto")
+        self.assertEqual(seq["combine_stream"], ("combine_sync",))
+        self.assertEqual(seq["combine_recv"], ("combine_recvcopy",))
+        with patch.dict(os.environ, {"MORI_V2_SDMA_COMBINE": "auto"}, clear=True):
+            self.assertEqual(EpDispatchCombineOpHip._v2_sdma_combine(), "auto")
+
+    def test_stream_gate(self):
+        stream = dict(self._ENV, MORI_V2_SDMA_COMBINE="stream")
+        self.assertEqual(self.refusals(stream), ())
+        # The v2_sdma refusals still apply.
+        bad = self.refusals(stream, arch="gfx1250")
+        self.assertTrue(
+            any(b.startswith("intranode_kernel='v2_sdma'") for b in bad), bad
+        )
+
+    def test_combine_launches_the_one_stream_pass(self):
+        from mori.ops.dispatch_combine_v2 import hip_backend
+
+        launched = []
+
+        class Launch:
+            def __init__(self, group):
+                self.group = group
+
+            def launch(self, stream, **args):
+                launched.append((self.group, args["segStride"]))
+
+        op = self.op(sync=True)
+        op.cfg = self.cfg()
+        op._seg_stride = 0
+        op._sync_hint = 96
+        op._device_index = 0
+        op._asyncll_groups_seg, op._asyncll_buckets, op._asyncll_buckets_seg = (
+            {},
+            {},
+            {},
+        )
+        op._asyncll_groups = {g: Launch(g) for g in self._STREAM_SEQ}
+        tensor = SimpleNamespace(data_ptr=lambda: 0x1000)
+        staged = []
+        op._reserve_combine_input = lambda x, copy: staged.append(copy) or x
+        with patch.object(hip_backend, "_raw_stream", lambda device: 0):
+            op._wrap_asyncll("combine_send", "combine_recv")(
+                input=tensor, num_tokens=4, dest_map=tensor
+            )
+        # An input inside the recv views moves out first, copied (compact reserve's rule).
+        self.assertEqual(staged, [True])
+        self.assertEqual(launched, [("combine_recv", 96)])
+
+    def test_auto_picks_the_combine_by_hint(self):
+        from mori.ops.dispatch_combine_v2 import hip_backend
+
+        launched = []
+
+        class Launch:
+            def __init__(self, group):
+                self.group = group
+
+            def launch(self, stream, **args):
+                launched.append(self.group)
+
+        seq = EpDispatchCombineOpHip._asyncll_sync_seq("auto")
+        op = self.op(sync=True)
+        op.cfg = self.cfg()
+        op._device_index = 0
+        op._seg_stride = 0
+        op._asyncll_stream_min = 2048
+        op._asyncll_groups_seg, op._asyncll_buckets, op._asyncll_buckets_seg = (
+            {},
+            {},
+            {},
+        )
+        op._asyncll_groups = {g: Launch(g) for g in seq}
+        tensor = SimpleNamespace(data_ptr=lambda: 0x1000)
+        op._reserve_combine_input = lambda x, copy: x
+        for hint, want in (
+            (2047, ["combine_send", "combine_recv"]),
+            (2048, ["combine_stream"]),
+            (4096, ["combine_stream"]),
+        ):
+            launched.clear()
+            op._sync_hint = hint
+            with (
+                self.subTest(hint=hint),
+                patch.object(hip_backend, "_raw_stream", lambda device: 0),
+            ):
+                op._wrap_asyncll("combine_send", "combine_recv")(
+                    input=tensor, num_tokens=4, dest_map=tensor
+                )
+                self.assertEqual(launched, want)
+
+
 def _fake_plan_type(name):
     # Grid as EpAsyncLLGeometry derives it: capped copy passes, a per-peer transfer.
     field = {
         "dispatch_slotassign": "asyncLlSendBlocks",
         "combine_recvcopy_seg": "asyncLlRecvBlocks",
+        "combine_recvcopy": "asyncLlRecvBlocks",
     }.get(name)
 
     class Plan:
@@ -737,7 +1074,9 @@ def _fake_plan_type(name):
         @classmethod
         def describe(cls, **request):
             grid = 8
-            if field:
+            if name == "combine_sync":  # the receive cap sets R, 0 = 24
+                grid = request["asyncLlRecvBlocks"] or 24
+            elif field:
                 ceiling = 128 if field == "asyncLlRecvBlocks" else 256
                 grid = min(request[field] or ceiling, ceiling)
             return {"gridX": grid, "blockX": 256, "sharedBytes": 0, "cacheDir": ""}
@@ -780,7 +1119,7 @@ class AsyncLLBlocksScheduleTest(unittest.TestCase):
             with self.subTest(t=t):
                 self.assertEqual(pick(buckets, t), want)
 
-    def build(self, env):
+    def build(self, env, seq=None, sync=False, stream=False):
         from mori.jit.v2 import plan_api
         from mori.ops.dispatch_combine_v2 import hip_backend
 
@@ -789,7 +1128,7 @@ class AsyncLLBlocksScheduleTest(unittest.TestCase):
         def plan_type(name):
             return types.setdefault(name, _fake_plan_type(name))
 
-        seq = {
+        seq = seq or {
             "dispatch_send": ("dispatch_slotassign", "dispatch_sendtransfer_seg"),
             "combine_send": ("combine_sendtransfer_seg",),
             "combine_recv": ("combine_recvcopy_seg",),
@@ -801,6 +1140,8 @@ class AsyncLLBlocksScheduleTest(unittest.TestCase):
         groups = {g: tuple(plans_by_pass[n] for n in names) for g, names in seq.items()}
         op = object.__new__(EpDispatchCombineOpHip)
         op._plans = list(plans_by_pass.values())
+        op._asyncll_sync_on = sync
+        op._asyncll_sync_stream = stream
         with (
             patch.dict(os.environ, env, clear=True),
             patch.object(hip_backend.cb, "asyncll_plan", plan_type),
@@ -846,6 +1187,63 @@ class AsyncLLBlocksScheduleTest(unittest.TestCase):
         self.assertNotIn("dispatch_recv", buckets)
         # No pass of combine_send takes the cap, so it launches as without a schedule.
         self.assertNotIn("combine_send", buckets)
+
+    def test_stream_combine_takes_the_receive_schedule(self):
+        seq = EpDispatchCombineOpHip._asyncll_sync_seq(True)
+        _, plans_by_pass, groups, buckets = self.build(
+            {
+                "MORI_ASYNCLL_SEND_BLOCKS_SCHEDULE": "0:8",
+                "MORI_ASYNCLL_RECV_BLOCKS_SCHEDULE": "128:16,1024:0,0:32",
+            },
+            seq,
+        )
+        # dispatch_sync takes no cap; the receive schedule sets combine_sync's grid (0 = 24).
+        self.assertEqual(set(buckets), {"combine_recv"})
+        recv = buckets["combine_recv"]
+        self.assertEqual([b for b, _ in recv], [128, 1024, None])
+        self.assertEqual([g[0].info["gridX"] for _, g in recv], [16, 24, 32])
+        self.assertEqual(
+            {g[0].info["cacheDir"] for _, g in recv}, {"/cache/combine_sync"}
+        )
+
+    def test_sync_receive_schedule_defaults_to_the_fewest_blocks(self):
+        seq = EpDispatchCombineOpHip._asyncll_sync_seq(False)
+        _, _, groups, buckets = self.build({}, seq, sync=True)
+        recv = buckets["combine_recv"]
+        self.assertEqual([b for b, _ in recv], [16, 32, 128, None])
+        self.assertEqual([g[0].info["gridX"] for _, g in recv], [16, 32, 64, 128])
+        self.assertIs(recv[2][1], groups["combine_recv"])  # 64 is the single cap's grid
+        # Either RECV variable set by the caller wins; without the switch nothing changes.
+        for env in (
+            {"MORI_ASYNCLL_RECV_BLOCKS": "64"},
+            {"MORI_ASYNCLL_RECV_BLOCKS": "0"},
+        ):
+            with self.subTest(env=env):
+                self.assertEqual(self.build(env, seq, sync=True)[3], {})
+        explicit = {"MORI_ASYNCLL_RECV_BLOCKS_SCHEDULE": "128:64,0:128"}
+        recv = self.build(explicit, seq, sync=True)[3]["combine_recv"]
+        self.assertEqual([b for b, _ in recv], [128, None])
+        self.assertEqual(self.build({}, seq, sync=False)[3], {})
+        # =stream: combine_recv is combine_sync, whose grid the cap sets (0 = 24).
+        stream = EpDispatchCombineOpHip._asyncll_sync_seq(True)
+        self.assertEqual(self.build({}, stream, sync=True, stream="stream")[3], {})
+        auto = EpDispatchCombineOpHip._asyncll_sync_seq("auto")
+        recv = self.build({}, auto, sync=True, stream="auto")[3]["combine_recv"]
+        self.assertEqual(
+            {g[0].info["cacheDir"] for _, g in recv}, {"/cache/combine_recvcopy"}
+        )
+
+    def test_auto_stream_combine_keeps_its_own_grid(self):
+        seq = EpDispatchCombineOpHip._asyncll_sync_seq("auto")
+        _, _, _, buckets = self.build(
+            {"MORI_ASYNCLL_RECV_BLOCKS_SCHEDULE": "128:64,0:128"}, seq
+        )
+        # STREAM_BLOCKS sizes combine_stream; the receive schedule only the pair's.
+        self.assertEqual(set(buckets), {"combine_recv"})
+        self.assertEqual(
+            {g[0].info["cacheDir"] for _, g in buckets["combine_recv"]},
+            {"/cache/combine_recvcopy"},
+        )
 
 
 class AsyncLLSdmaQueuesTest(unittest.TestCase):

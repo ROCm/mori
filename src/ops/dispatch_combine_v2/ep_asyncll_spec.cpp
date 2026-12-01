@@ -82,6 +82,12 @@ AsyncLLDescriptor DescriptorFor(EpAsyncLLKernel kind) {
       return {"combine_sendtransfer_seg", "EpCombineAsyncLLSendTransferSeg_body"};
     case EpAsyncLLKernel::CombineRecvCopySeg:
       return {"combine_recvcopy_seg", "EpCombineAsyncLLRecvCopySeg_body"};
+    case EpAsyncLLKernel::DispatchSync:
+      return {"dispatch_sync", "EpDispatchAsyncLLSync_body"};
+    case EpAsyncLLKernel::CombineSendSync:
+      return {"combine_sendtransfer_sync", "EpCombineAsyncLLSendTransferSync_body"};
+    case EpAsyncLLKernel::CombineSync:
+      return {"combine_sync", "EpCombineAsyncLLSync_body"};
   }
   throw std::runtime_error("mori ep asyncll jit: unknown kernel");
 }
@@ -104,6 +110,9 @@ bool EpAsyncLLTakesComm(EpAsyncLLKernel kind) {
     case EpAsyncLLKernel::CombineRecvTransfer:
     case EpAsyncLLKernel::DispatchSendTransferSeg:
     case EpAsyncLLKernel::CombineSendTransferSeg:
+    case EpAsyncLLKernel::DispatchSync:
+    case EpAsyncLLKernel::CombineSendSync:
+    case EpAsyncLLKernel::CombineSync:
       return true;
     // The LSA variants cross over the flat VA, so they take no communicator --
     // the window handle they already have is the whole addressing mechanism.
@@ -117,6 +126,7 @@ std::string EpAsyncLLEntryName(const EpInterNodeCfg& cfg, EpAsyncLLKernel kind) 
   if (cfg.asyncLlDirect) name += "direct_";
   if (cfg.asyncLlFuseMeta) name += "fusemeta_";
   if (cfg.asyncLlCompactReserve) name += "reserve_";
+  if (cfg.asyncLlSyncFold) name += "fold_";
   if (cfg.asyncLlMode == 2)
     name += "fused_";
   else if (cfg.asyncLlMode == 1)
@@ -168,6 +178,10 @@ std::string EpAsyncLLRenderSource(const EpInterNodeCfg& cfg, EpAsyncLLKernel kin
                 kind == EpAsyncLLKernel::CombineSendTransferLsa ||
                 kind == EpAsyncLLKernel::CombineRecvTransferLsa))
     throw std::runtime_error("AsyncLL early notification requires the SDMA transport");
+  if ((kind == EpAsyncLLKernel::DispatchSync || kind == EpAsyncLLKernel::CombineSendSync ||
+       kind == EpAsyncLLKernel::CombineSync) &&
+      !(cfg.asyncLlCompactReserve && fused))
+    throw std::runtime_error("AsyncLL sync kernels require compact reserve and the fused receive");
   const AsyncLLDescriptor descriptor = DescriptorFor(kind);
   const std::string entry = EpAsyncLLEntryName(cfg, kind);
 
@@ -178,6 +192,7 @@ std::string EpAsyncLLRenderSource(const EpInterNodeCfg& cfg, EpAsyncLLKernel kin
   source += "#define MORI_ASYNCLL_FUSE_META " + std::to_string(cfg.asyncLlFuseMeta ? 1 : 0) + "\n";
   source += "#define MORI_ASYNCLL_COMPACT_RESERVE " +
             std::to_string(cfg.asyncLlCompactReserve ? 1 : 0) + "\n";
+  source += "#define MORI_ASYNCLL_SYNC_FOLD " + std::to_string(cfg.asyncLlSyncFold ? 1 : 0) + "\n";
   source +=
       "#include \"src/ops/dispatch_combine_v2/ep_asyncll_kernel.hpp\"\n"
       "constexpr ::mori::ops::v2::EpInterNodeKernelCfg kConfig = ";
@@ -251,6 +266,7 @@ mori::jit::v2::LaunchGeometry EpAsyncLLGeometry(const EpInterNodeCfg& cfg, EpAsy
     case EpAsyncLLKernel::CombineRecvTransfer:
     case EpAsyncLLKernel::DispatchSendTransferSeg:
     case EpAsyncLLKernel::CombineSendTransferSeg:
+    case EpAsyncLLKernel::CombineSendSync:
       geometry.gridX = static_cast<unsigned>(worldSize);
       geometry.blockX = static_cast<unsigned>(cfg.waveSize);
       // Direct dispatch places a packet per run of rows (two with scales), every wave of the
@@ -264,6 +280,22 @@ mori::jit::v2::LaunchGeometry EpAsyncLLGeometry(const EpInterNodeCfg& cfg, EpAsy
           kind == EpAsyncLLKernel::DispatchSendTransferSeg && cfg.asyncLlSendBlocks > 0)
         geometry.gridX = static_cast<unsigned>(
             EpAsyncLLAlignGrid(std::min(cfg.asyncLlSendBlocks, cfg.mpCount), worldSize));
+      geometry.sharedBytes = 0;
+      break;
+
+    // Block p = peer p; four waves (wave 1 drains while wave 0 waits).
+    case EpAsyncLLKernel::DispatchSync:
+      geometry.gridX = static_cast<unsigned>(worldSize);
+      geometry.blockX = static_cast<unsigned>(cfg.waveSize) * 4;
+      geometry.sharedBytes = 0;
+      break;
+
+    // R blocks of 16 waves, no LDS: R is the receive cap (it sets, not caps, the grid), else 24.
+    case EpAsyncLLKernel::CombineSync:
+      geometry.gridX = static_cast<unsigned>(EpAsyncLLAlignGrid(
+          std::min(cfg.asyncLlRecvBlocks > 0 ? cfg.asyncLlRecvBlocks : 24, cfg.mpCount),
+          worldSize));
+      geometry.blockX = static_cast<unsigned>(cfg.waveSize) * 16;
       geometry.sharedBytes = 0;
       break;
 
@@ -314,7 +346,7 @@ mori::jit::v2::LaunchGeometry EpAsyncLLGeometry(const EpInterNodeCfg& cfg, EpAsy
       cfg.asyncLlMode == 2 &&
       (kind == EpAsyncLLKernel::DispatchRecvCopy || kind == EpAsyncLLKernel::CombineRecvCopy ||
        kind == EpAsyncLLKernel::DispatchRecvFinalizeSeg ||
-       kind == EpAsyncLLKernel::CombineRecvCopySeg);
+       kind == EpAsyncLLKernel::CombineRecvCopySeg || kind == EpAsyncLLKernel::CombineSync);
   const bool sendCopy =
       kind == EpAsyncLLKernel::DispatchSlotAssign || kind == EpAsyncLLKernel::DispatchSendCopy ||
       kind == EpAsyncLLKernel::DispatchSendCopySeg || kind == EpAsyncLLKernel::CombineSendCopy;
@@ -369,6 +401,9 @@ MORI_EP_ASYNCLL_DEFINE_SPEC(EpAsyncLLDispatchSendTransferSegSpec, DispatchSendTr
 MORI_EP_ASYNCLL_DEFINE_SPEC(EpAsyncLLDispatchRecvFinalizeSegSpec, DispatchRecvFinalizeSeg)
 MORI_EP_ASYNCLL_DEFINE_SPEC(EpAsyncLLCombineSendTransferSegSpec, CombineSendTransferSeg)
 MORI_EP_ASYNCLL_DEFINE_SPEC(EpAsyncLLCombineRecvCopySegSpec, CombineRecvCopySeg)
+MORI_EP_ASYNCLL_DEFINE_SPEC(EpAsyncLLDispatchSyncSpec, DispatchSync)
+MORI_EP_ASYNCLL_DEFINE_SPEC(EpAsyncLLCombineSendSyncSpec, CombineSendSync)
+MORI_EP_ASYNCLL_DEFINE_SPEC(EpAsyncLLCombineSyncSpec, CombineSync)
 
 #undef MORI_EP_ASYNCLL_DEFINE_SPEC
 
@@ -438,3 +473,6 @@ MORI_EP_ASYNCLL_DEFINE_PLAN(ep_asyncll_dispatch_recvfinalize_seg,
 MORI_EP_ASYNCLL_DEFINE_PLAN(ep_asyncll_combine_sendtransfer_seg,
                             EpAsyncLLCombineSendTransferSegSpec)
 MORI_EP_ASYNCLL_DEFINE_PLAN(ep_asyncll_combine_recvcopy_seg, EpAsyncLLCombineRecvCopySegSpec)
+MORI_EP_ASYNCLL_DEFINE_PLAN(ep_asyncll_dispatch_sync, EpAsyncLLDispatchSyncSpec)
+MORI_EP_ASYNCLL_DEFINE_PLAN(ep_asyncll_combine_sendtransfer_sync, EpAsyncLLCombineSendSyncSpec)
+MORI_EP_ASYNCLL_DEFINE_PLAN(ep_asyncll_combine_sync, EpAsyncLLCombineSyncSpec)
