@@ -2282,6 +2282,9 @@ AllocateResult PoolManager::Allocate(const std::string& pool_id, uint32_t count,
   }
   --pool->busy;
   idle_.notify_all();
+  if (pool->quarantined) {
+    result.status = Status::Error("pool " + pool_id + " was quarantined during allocation");
+  }
   return result;
 }
 
@@ -2497,7 +2500,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   // cleared, and then the answer is for a key space nobody reads any more.
   const auto after_lookup = [&]() {
     pool = FindLocked(pool_id);
-    if (pool == nullptr || !pool->bound) return false;
+    if (pool == nullptr || !pool->bound || pool->quarantined) return false;
     content = &pool->content_group->content;
     const StoreCall now = StoreCallLocked(pool);
     if (now.store == nullptr || now.space != store_call.space) in_store.clear();
@@ -2511,7 +2514,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     if (store_call.store != nullptr) {
       look_in_store(/*local_counts=*/true);
       if (!after_lookup()) {
-        result.status = Status::Error("pool " + pool_id + " was detached");
+        result.status = Status::Error("pool " + pool_id + " was detached or quarantined");
         return result;
       }
     }
@@ -2558,7 +2561,9 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   if (store_call.store != nullptr) {
     look_in_store(/*local_counts=*/!into);
     if (!after_lookup()) {
-      result.status = Status::Error("pool " + pool_id + " was detached");
+      result.status = Status::Error("pool " + pool_id + " was detached or quarantined");
+      if (pool != nullptr) --pool->busy;
+      idle_.notify_all();
       return result;
     }
   }
@@ -3229,10 +3234,23 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
       }
     }
     hint = {};
-    if (!chosen) break;
+    lock.lock();
+    // Peer discovery gave up the lock; another fetch may have quarantined
+    // this allocation before this call reserves any remote destinations.
+    if (pool->quarantined) {
+      result.status = Status::Error("native L1 pool was quarantined during peer discovery");
+      result.slots.clear();
+      result.available = 0;
+      --pool->busy;
+      idle_.notify_all();
+      return result;
+    }
+    if (!chosen) {
+      lock.unlock();
+      break;
+    }
     if (options.probe_only) {
       if (leading == local_prefix) {
-        std::lock_guard<std::mutex> save(mutex_);
         pool->probe_hint = {{suffix.begin(), suffix.begin() + best.available},
                             chosen,
                             best.incarnation,
@@ -3240,10 +3258,10 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
       }
       result.available += best.available;
       leading += best.available;
+      lock.unlock();
       if (best.available < count) break;
       continue;
     }
-    lock.lock();
     size_t reserved = 0;
     for (; reserved < best.available; ++reserved) {
       const uint32_t id = options.dst_slots[leading + reserved];

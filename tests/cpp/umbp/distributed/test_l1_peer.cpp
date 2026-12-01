@@ -789,5 +789,105 @@ TEST_F(L1PeerFetchTest, UnknownLaterCompletionRetainsCurrentGrantAndQuarantines)
   }
 }
 
+void RunOnce(std::function<void()>& hook) {
+  auto action = std::move(hook);
+  hook = {};
+  if (action) std::async(std::launch::async, std::move(action)).get();
+}
+
+class CallbackStore final : public BackingStore {
+ public:
+  bool AddMemory(void*, uint64_t, int, std::string*) override { return true; }
+  void RemoveMemory(void*) override {}
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+    for (const auto& block : blocks)
+      for (const auto& fragment : block.fragments) {
+        const auto* bytes = static_cast<const unsigned char*>(fragment.address);
+        written.insert(written.end(), bytes, bytes + fragment.bytes);
+      }
+    RunOnce(on_write);
+    return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), false);
+  }
+  std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
+    RunOnce(on_lookup);
+    return std::vector<bool>(keys.size(), false);
+  }
+  std::function<void()> on_lookup, on_write;
+  std::vector<unsigned char> written;
+};
+
+class L1QuarantineWindowTest : public L1PeerTest,
+                               public ::testing::WithParamInterface<std::string> {};
+
+TEST_P(L1QuarantineWindowTest, RejectsWorkWhenAnotherFetchQuarantinesThePool) {
+  const auto mode = GetParam();
+  // Unknown completion intentionally retains allocations and grants until process exit.
+  EXPECT_EXIT(([&] {
+                const bool lookup = mode == "StoreProbe" || mode == "StoreFetch";
+                const bool writeback = mode == "WriteBack";
+                const bool probe = mode == "StoreProbe" || mode == "PeerProbe";
+                auto store = std::make_shared<CallbackStore>();
+                if (lookup || writeback) {
+                  ASSERT_TRUE(dest->Detach("dst").ok);
+                  dest->SetBackingStore(store);
+                  Attach(*dest, "dst", 2);
+                }
+                Publish(*source, "src", {"remote"});
+                const auto other = Destinations(1);
+                auto options = writeback ? FetchOptions{} : Destinations(2);
+                options.probe_only = probe;
+                if (lookup) {
+                  Attach(*dest, "local", 3);
+                  Publish(*dest, probe ? "dst" : "local", {"local"});
+                }
+                if (writeback) {
+                  std::vector<std::string> keys;
+                  for (uint32_t i = 0; i < kSlots - 1; ++i) keys.push_back(std::to_string(i));
+                  for (auto slot : Publish(*dest, "dst", keys))
+                    ASSERT_TRUE(dest->Apply("dst", {{OpKind::kRelease, slot, ""}}).ok);
+                }
+                std::function<void()> quarantine = [&] {
+                  dest_api->outcome = {false, false, "injected unknown completion"};
+                  EXPECT_TRUE(dest->Fetch("dst", {"remote"}, other).completion_unknown);
+                  EXPECT_FALSE(dest->Allocate("dst", 1).status.ok);
+                  dest_api->outcome = {true, true, {}};
+                };
+                if (lookup)
+                  store->on_lookup = std::move(quarantine);
+                else if (writeback)
+                  store->on_write = std::move(quarantine);
+                else
+                  peer->on_probe = [&] { RunOnce(quarantine); };
+                if (writeback) {
+                  const auto result = dest->Allocate("dst", 1);
+                  EXPECT_FALSE(result.status.ok);
+                  EXPECT_EQ(result.evicted_keys, (std::vector<std::string>{"0"}));
+                  EXPECT_EQ(store->written, (std::vector<unsigned char>(20, 11)));
+                } else {
+                  const auto result =
+                      dest->Fetch("dst",
+                                  lookup ? std::vector<std::string>{"local", "missing"}
+                                         : std::vector<std::string>{"remote"},
+                                  options);
+                  EXPECT_FALSE(result.status.ok);
+                  EXPECT_TRUE(result.slots.empty());
+                  EXPECT_EQ(result.available, 0u);
+                }
+                EXPECT_EQ(dest_api->copies, 1);  // Only the quarantining call may copy.
+                EXPECT_EQ(peer->acquires, 1);
+                EXPECT_EQ(peer->releases, 0);  // Its unconfirmed grant must stay pinned.
+                EXPECT_FALSE(dest->Detach("dst").ok);
+                _exit(::testing::Test::HasFailure() ? 1 : 0);
+              }()),
+              ::testing::ExitedWithCode(0), "");
+}
+INSTANTIATE_TEST_SUITE_P(UnlockedCalls, L1QuarantineWindowTest,
+                         ::testing::Values("StoreProbe", "StoreFetch", "PeerProbe", "PeerFetch",
+                                           "WriteBack"),
+                         [](const auto& info) { return info.param; });
+
 }  // namespace
 }  // namespace mori::umbp::l1
