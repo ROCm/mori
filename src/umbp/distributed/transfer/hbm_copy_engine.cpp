@@ -40,6 +40,7 @@
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_gather.h"
+#include "umbp/common/hsa_batch_copy.h"
 #include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/distributed/transfer/restore_scheduler.h"
 
@@ -432,6 +433,79 @@ class SettledHandle final : public TransferHandle {
   std::vector<TransferFailure> failures_;
   bool reported_ = false;
 };
+
+// With UMBP_HBM_COPY_HSA on, carries the plans the SDMA batch copy can take and
+// hands back the rest for the gather kernel and hipMemcpy.  A plan is taken
+// where the gather kernel would be: two or more fragments of under 128 KiB on
+// average, a host side inside a registered region, and for GPU <-> GPU two
+// different devices with peer access (within one GPU a kernel is several times
+// faster than the copy engine).  Unlike the kernel, this takes no compute units.
+//
+// A plan the batch copy could not start comes back with the rest, to be copied
+// the old way.  One that may still be in flight fails: its destination cannot be
+// rewritten.
+std::vector<TransferPlan> TakeHsaPlans(
+    std::vector<TransferPlan> plans, const std::function<void*(const void*, size_t, int)>& map_host,
+    std::vector<TransferFailure>* failures) {
+  std::vector<TransferPlan> rest;
+  rest.reserve(plans.size());
+  const bool debug = DebugEnabled();
+  for (auto& plan : plans) {
+    const hipMemcpyKind kind = KindFor(plan.src, plan.dst);
+    size_t bytes = 0;
+    for (const size_t size : plan.sizes) bytes += size;
+    const int src_device = IsGpu(plan.src) ? plan.src.device : -1;
+    const int dst_device = IsGpu(plan.dst) ? plan.dst.device : -1;
+    const char* src = static_cast<const char*>(plan.src.host_ptr);
+    char* dst = static_cast<char*>(plan.dst.host_ptr);
+
+    bool eligible = kind != hipMemcpyHostToHost && GatherShapeEligible(plan.sizes.size(), bytes);
+    if (eligible && kind == hipMemcpyDeviceToDevice) {
+      eligible = src_device >= 0 && dst_device >= 0 && src_device != dst_device &&
+                 PeerAccessReady(dst_device, src_device);
+    } else if (eligible) {
+      const bool host_is_src = kind == hipMemcpyHostToDevice;
+      const int device_id = DeviceFor(plan);
+      for (size_t i = 0; eligible && i < plan.sizes.size(); ++i) {
+        const void* host_side = host_is_src ? src + plan.src_offsets[i] : dst + plan.dst_offsets[i];
+        eligible = device_id >= 0 && map_host(host_side, plan.sizes[i], device_id) != nullptr;
+      }
+    }
+    if (!eligible) {
+      rest.push_back(std::move(plan));
+      continue;
+    }
+
+    std::vector<HsaCopyFragment> fragments;
+    fragments.reserve(plan.sizes.size());
+    for (size_t i = 0; i < plan.sizes.size(); ++i) {
+      fragments.push_back({src + plan.src_offsets[i], dst + plan.dst_offsets[i], plan.sizes[i]});
+    }
+    const auto started = std::chrono::steady_clock::now();
+    std::string error;
+    switch (HsaBatchCopy(src_device, dst_device, fragments.data(), fragments.size(), &error)) {
+      case HsaCopyStatus::kDone:
+        if (debug && DebugSampleThisCall()) {
+          const double seconds = Seconds(started, std::chrono::steady_clock::now());
+          MORI_UMBP_INFO(
+              "[HbmCopyEngine][dbg] path=hsa src_dev={} dst_dev={} kind={} segs={} bytes={} "
+              "seg_mean={} seconds={:.6f} GiBps={:.3f}",
+              src_device, dst_device, KindName(kind), fragments.size(), bytes,
+              bytes / fragments.size(), seconds, GiBps(static_cast<double>(bytes), seconds));
+        }
+        break;
+      case HsaCopyStatus::kNotTaken:
+        MORI_UMBP_WARN("[HbmCopyEngine] hsa batch copy not taken ({}), using hipMemcpy", error);
+        rest.push_back(std::move(plan));
+        break;
+      case HsaCopyStatus::kFailed:
+        failures->push_back(
+            TransferFailure{plan.tags, 1, "hsa batch copy: " + error, std::string("hbm:hsa")});
+        break;
+    }
+  }
+  return rest;
+}
 
 }  // namespace
 
@@ -847,6 +921,14 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
   if (StripedRestoreEnabled() && TryStripedRestore(plans, map_host, RestoreChunkBytes())) {
     if (device_touched && entry_device >= 0) (void)hipSetDevice(entry_device);
     return std::make_unique<SettledHandle>(std::move(failures));
+  }
+
+  if (HsaBatchCopyEnabled()) {
+    plans = TakeHsaPlans(std::move(plans), map_host, &failures);
+    if (plans.empty()) {
+      if (device_touched && entry_device >= 0) (void)hipSetDevice(entry_device);
+      return std::make_unique<SettledHandle>(std::move(failures));
+    }
   }
 
   const bool debug = DebugEnabled();

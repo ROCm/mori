@@ -612,6 +612,15 @@ target_link_libraries(test_hbm_backend PRIVATE umbp_common hip::host
 target_compile_features(test_hbm_backend PRIVATE cxx_std_17)
 add_test(NAME test_hbm_backend COMMAND test_hbm_backend)
 
+# test_hbm_copy_hsa — the SDMA batch copy (UMBP_HBM_COPY_HSA): fragment batches
+# over 1024 entries, host <-> GPU and GPU <-> GPU, and HbmCopyEngine taking plans
+# through it.  Its own main sets the environment ROCr reads at initialisation.
+# Skipped without a GPU or without ROCr's batch copy.
+add_executable(test_hbm_copy_hsa test_hbm_copy_hsa.cpp)
+target_link_libraries(test_hbm_copy_hsa PRIVATE umbp_common hip::host GTest::gtest)
+target_compile_features(test_hbm_copy_hsa PRIVATE cxx_std_17)
+add_test(NAME test_hbm_copy_hsa COMMAND test_hbm_copy_hsa)
+
 # test_ssd_backend — SSD as a MediumBackend, staged through registered host
 # DRAM: Put spills to the tier, Get stages back under a read lease, and the
 # staging arena's exhaustion / reaping / eviction interactions.
