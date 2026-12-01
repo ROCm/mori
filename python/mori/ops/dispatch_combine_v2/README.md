@@ -467,6 +467,16 @@ AsyncLL op. Every rank must set it alike and, with it, drain the same QP count;
 when torch.distributed's default group is exactly the op's ranks, construction
 checks both across ranks.
 
+`MORI_EP_TRANSPORT` picks how the `v2` and `v2_ll` plans post their cross-node
+traffic: `gda` (the default) posts from the GPU through ccoGda, and `proxy`
+pushes each op to a cco host proxy queue (ccoProxy) whose CPU threads post it.
+The kernels and their tuning are otherwise the same. With `proxy` the op's
+DevComm carries one MPSC proxy queue per QP context over the same RAIL peer set
+instead of GDA QPs, so it needs no GPU-mapped NIC rings, and each rank runs cco's
+busy-polling proxy threads. It combines with
+`MORI_EP_DISABLE_RDMA_ATOMICS`, but not with a cross-node AsyncLL op. Every rank
+must set it alike; construction checks it with the settings above.
+
 A combine whose input is `combine_in_view()` and that folds no weights skips the
 CombineSync pass: the input already is the staging area. `--combine-zero-copy`
 feeds the test's and the bench's combines through `combine_in_view()`; the test

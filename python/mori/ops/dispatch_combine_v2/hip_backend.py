@@ -86,7 +86,7 @@ logger = logging.getLogger(__name__)
 def _check_ranks_agree(cfg, **settings):
     """Raise when ranks disagree on op-wide settings their kernels must share.
 
-    Every rank must agree on MORI_EP_DISABLE_RDMA_ATOMICS, and atomic-free ops
+    Every rank must agree on MORI_EP_DISABLE_RDMA_ATOMICS and MORI_EP_TRANSPORT, and atomic-free ops
     also on the drained QP count, which their dispatch pieces and combine
     barrier slots follow; a rank that differs reads a piece before it lands or
     waits on the wrong slot. Checked through torch.distributed when its default
@@ -106,7 +106,7 @@ def _check_ranks_agree(cfg, **settings):
         raise ValueError(
             f"mori ep v2: ranks disagree on {dict(mine)} (this rank "
             f"{dist.get_rank()}); differing ranks: {differ}. Set "
-            "MORI_EP_DISABLE_RDMA_ATOMICS, the tuning table, active_qp_counts and "
+            "MORI_EP_DISABLE_RDMA_ATOMICS, MORI_EP_TRANSPORT, the tuning table, active_qp_counts and "
             "MORI_EP_*_GEOM the same on every rank."
         )
 
@@ -490,6 +490,15 @@ def _rdma_atomics_disabled():
     return value.lower() not in ("", "0", "false", "off", "no")
 
 
+def _ep_transport_is_proxy():
+    """MORI_EP_TRANSPORT: "gda" (the default) or "proxy", the cross-node transport of the v2 /
+    v2_ll kernels (kConfig.proxyTransport)."""
+    value = os.environ.get("MORI_EP_TRANSPORT", "gda").strip().lower() or "gda"
+    if value not in ("gda", "proxy"):
+        raise ValueError(f"MORI_EP_TRANSPORT={value!r}: expected 'gda' or 'proxy'")
+    return value == "proxy"
+
+
 def _relaxed_ordering_enabled():
     """MORI_IB_ENABLE_RELAXED_ORDERING as rdma.cpp reads it: exactly the value 1."""
     try:
@@ -533,6 +542,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         ).multi_processor_count
         # Compiled into the v2 / v2_ll plans (kConfig.noRdmaAtomics).
         self._no_rdma_atomics = _rdma_atomics_disabled()
+        # Compiled into the v2 / v2_ll plans (kConfig.proxyTransport); the DevComm gets the queues.
+        self._proxy_transport = _ep_transport_is_proxy()
         # Whether cco allocated its windows uncached, so a combine relay's staging stores bypass
         # L2 (kConfig.windowUncached); the kernel also requires gfx942/gfx950 for that.
         from mori.cco import cco as _cco
@@ -678,7 +689,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # communicator, not off the window -- which is why the test is not just
         # is_internode.
         self._dev_comm = (
-            self._make_dev_comm(cfg, comm)
+            self._make_dev_comm(
+                cfg, comm, proxy=self._proxy_transport and cfg.is_internode
+            )
             if (cfg.is_internode or cfg.async_ll)
             else None
         )
@@ -770,7 +783,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     # in a backend of its own.
 
     @staticmethod
-    def _make_dev_comm(cfg, comm):
+    def _make_dev_comm(cfg, comm, proxy=False):
         """The communicator the internode kernels take by value.
 
         Two requirements the defaults do not meet, made here so no caller has to
@@ -783,6 +796,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
           them (its active count, KernelConfig.active_qps); the count stored in
           the DevComm stays the allocation because it is also the endpoint-array
           stride for world-rank addressing.
+
+        With proxy=True (MORI_EP_TRANSPORT=proxy) it carries one MPSC proxy queue per QP context
+        over the same RAIL peer set instead of the GDA QPs: the kernels push to queue qpId where
+        they would post on QP qpId. Proxy threads and QPs keep cco's defaults.
         """
         from mori.cco import cco as _cco
         from mori.cco.communicator import DevCommHandle
@@ -803,6 +820,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             # succeeds; no data moves), so confirm the fabric with an ib_write_bw
             # between two DIFFERENT rails before trusting a multi-node run.
             requirements.gda_connection_type = _cco.GDA_CONNECTION_CROSSNODE
+        if proxy:
+            # The proxy QPs carry every cross-node op, so the DevComm needs no GDA QPs, nor their
+            # GPU-mapped rings (which some platforms cannot create).
+            requirements.proxy_connection_type = _cco.GDA_CONNECTION_RAIL
+            requirements.gda_connection_type = _cco.GDA_CONNECTION_NONE
+            requirements.proxy_mpsc_queue_count = max(1, cfg.num_qp_per_pe)
         if cfg.async_ll and cfg.async_ll_transport == "sdma":
             # One SDMA queue per peer. The transfer kernels run one issuing warp
             # per destination and the queue is picked as (destPe + the op's
@@ -1214,6 +1237,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 "MORI_EP_DISABLE_RDMA_ATOMICS (cross-node AsyncLL signals with RDMA "
                 "atomics; use v2 / v2_ll)"
             )
+        if cfg.nodes > 1 and getattr(self, "_proxy_transport", False):
+            bad.append(
+                "MORI_EP_TRANSPORT=proxy (cross-node AsyncLL posts with ccoGda; use v2 / v2_ll)"
+            )
         if cfg.nodes > 1 and cfg.async_ll_transport == "lsa":
             bad.append(
                 "async_ll_transport='lsa' with gpu_per_node="
@@ -1511,6 +1538,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             numQpPerPe=active_qps,
             numQpToDrain=num_qp_to_drain,
             noRdmaAtomics=getattr(self, "_no_rdma_atomics", False),
+            proxyTransport=getattr(self, "_proxy_transport", False),
             windowUncached=getattr(self, "_window_uncached", False),
             quantType=(
                 cfg.quant_type.replace("_", "").lower()
@@ -1741,6 +1769,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         request["mpCount"] = self._multi_processor_count
         # AsyncLL has no write-signalling variant; cross-node ones are refused in the gate.
         request["noRdmaAtomics"] = False
+        request["proxyTransport"] = False
         request["asyncLlMode"] = self._asyncll_mode
         request["asyncLlFusedRecvCtas"] = self._asyncll_fused_ctas
         return request
@@ -2068,7 +2097,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             ]
             + list(self._selectable_active_qps)
         )
-        shared = {"no_rdma_atomics": bool(getattr(self, "_no_rdma_atomics", False))}
+        shared = {
+            "no_rdma_atomics": bool(getattr(self, "_no_rdma_atomics", False)),
+            "proxy_transport": bool(getattr(self, "_proxy_transport", False)),
+        }
         if shared["no_rdma_atomics"]:
             shared["num_qp_to_drain"] = num_qp_to_drain
         _check_ranks_agree(cfg, **shared)
