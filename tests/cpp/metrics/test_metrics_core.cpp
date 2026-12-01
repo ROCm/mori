@@ -267,6 +267,34 @@ TEST(HasDuplicateLabelNames, FindsARepeatedName) {
   EXPECT_TRUE(HasDuplicateLabelNames({{"gpu", "0"}, {"gpu", "0"}}));
 }
 
+TEST(MergeSameSeries, SumsCountersWithTheSameNameAndLabels) {
+  std::vector<MetricSample> samples = {
+      {"t_tokens_total", "", {{"peer_gpu", "1"}}, 5},
+      {"t_tokens_total", "", {{"peer_gpu", "2"}}, 7},
+      {"t_gauge", "", {{"peer_gpu", "1"}}, 1, MetricKind::kGauge},
+      {"t_tokens_total", "", {{"peer_gpu", "1"}}, 30},
+      {"t_bytes_total", "", {{"peer_gpu", "1"}}, 9},
+      {"t_gauge", "", {{"peer_gpu", "1"}}, 1, MetricKind::kGauge},
+  };
+  MergeSameSeries(&samples);
+  ASSERT_EQ(samples.size(), 5u);
+  EXPECT_EQ(samples[0].value, 35u);
+  EXPECT_EQ(samples[1].value, 7u);
+  EXPECT_STREQ(samples[3].name, "t_bytes_total");
+  EXPECT_EQ(samples[3].value, 9u);
+  EXPECT_EQ(samples[4].kind, MetricKind::kGauge);  // gauges are left alone
+}
+
+TEST(AnySameGpu, IsTrueForTwoRanksOnOneGpu) {
+  PeIdentity a{"node-a", 0, "0000:05:00.0", "", ""};
+  PeIdentity b{"node-a", 1, "0000:06:00.0", "", ""};
+  PeIdentity other_host{"node-b", 0, "0000:05:00.0", "", ""};
+  EXPECT_FALSE(AnySameGpu({}));
+  EXPECT_FALSE(AnySameGpu({a, b, other_host}));
+  EXPECT_TRUE(AnySameGpu({a, b, a}));
+  EXPECT_TRUE(AnySameGpu({PeIdentity{"node-a"}, PeIdentity{"node-a"}}));  // both "unknown"
+}
+
 TEST(MetricPublisher, CounterShipsDeltasAndStartsAtZero) {
   MetricPublisher pub;
   Recorder rec;
@@ -649,6 +677,30 @@ TEST(Registry, TakenPortMovesToTheNextOneAndWritesTheTargetFile) {
     reg.Unregister(h);
   }
   EXPECT_NE(access(file.c_str(), F_OK), 0);  // gone with the registry
+  ASSERT_EQ(std::system(("rm -rf " + dir).c_str()), 0);
+}
+
+TEST(Registry, TargetIsTheHostnameNotTheHostLabel) {
+  char tmpl[] = "/tmp/mori_registry_addr_XXXXXX";
+  ASSERT_NE(mkdtemp(tmpl), nullptr);
+  const std::string dir = tmpl;
+  for (const char* bind : {"", "0.0.0.0"}) {
+    Registry::Options o = Quiet();  // host label "node-a", which need not resolve
+    o.bind_addr = bind;
+    MetricsServer probe(0, "127.0.0.1");
+    o.port = probe.port() + 1;
+    o.port_dir = dir;
+    Registry reg(o);
+    Component c;
+    uint64_t h = reg.Register("io", {}, &c);
+    std::ifstream in(dir + "/node-a-" + std::to_string(getpid()) + ".json");
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string want =
+        "[{\"targets\":[\"" + Hostname() + ":" + std::to_string(reg.port()) + "\"]";
+    EXPECT_EQ(ss.str().compare(0, want.size(), want), 0) << ss.str();
+    reg.Unregister(h);
+  }
   ASSERT_EQ(std::system(("rm -rf " + dir).c_str()), 0);
 }
 

@@ -188,6 +188,23 @@ TEST(PerTransferMeter, RacingFinishersFinishOnce) {
   EXPECT_EQ(LatencyCount(w), static_cast<uint64_t>(kRounds));
 }
 
+TEST(PerTransferMeter, IsFinishedWhenAWaiterSeesTheTerminalCode) {
+  IoFlowCounters flow;
+  const IoOpCounters& w = flow.op[static_cast<int>(IoOp::kWrite)];
+  for (uint64_t i = 1; i <= 2000; ++i) {
+    TransferStatus st;
+    st.StartMeter(&flow, IoOp::kWrite, 1);
+    st.SetCode(StatusCode::IN_PROGRESS);
+    std::thread done([&] { st.SetCode(StatusCode::SUCCESS); });
+    while (!st.Succeeded()) {
+    }
+    // The waiter may destroy or reuse the status from here on.
+    const uint64_t counted = L(w.completedOk);
+    done.join();
+    ASSERT_EQ(counted, i);
+  }
+}
+
 void RunTransfers(IoFlowCounters* flow, IoOp op, int n, uint64_t bytes) {
   for (int i = 0; i < n; ++i) {
     TransferStatus st;
@@ -1131,6 +1148,30 @@ TEST(RdmaTrafficCounters, FlowsAreLabelledWithBothEnds) {
   EXPECT_EQ(byOp["get"], get);
   EXPECT_EQ(value["get"], 300);
   EXPECT_EQ(mori::metrics::Registry::Instance().RejectedSamples(), 0u);
+}
+
+// Two ranks on one GPU are one series: their bytes add up.
+TEST(RdmaTrafficCounters, RanksOnOneGpuAreSummed) {
+  if (!HaveGpu()) GTEST_SKIP() << "needs a GPU";
+  std::vector<PeIdentity> world = World();
+  world[3] = world[2];
+  RdmaTrafficCounters counters("test-shared", 1, world);
+  ASSERT_NE(counters.DevicePtr(), nullptr);
+  auto puts = [] {
+    std::vector<double> values;
+    for (const auto& s : Named("mori_gpu_rdma_bytes_total")) {
+      if (ToMap(s.labels)["api"] == "test-shared") values.push_back(s.value);
+    }
+    return values;
+  };
+  std::vector<uint64_t> block(RdmaTrafficSlots(4), 0);
+  block[RdmaTrafficSlot(kRdmaTrafficPut, 4, 2)] = 1000;
+  block[RdmaTrafficSlot(kRdmaTrafficPut, 4, 3)] = 24;
+  counters.Block().Write(block);
+  EXPECT_EQ(puts(), std::vector<double>{1024});
+  block[RdmaTrafficSlot(kRdmaTrafficPut, 4, 3)] = 30;
+  counters.Block().Write(block);
+  EXPECT_EQ(puts(), std::vector<double>{1030});
 }
 
 TEST(RdmaTrafficCounters, NicInfoNamesTheRanksNicAndGoesAwayWithIt) {

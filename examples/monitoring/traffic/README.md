@@ -9,8 +9,6 @@ Grafana dashboards for the traffic metrics every MORI process exports (`mori_io_
 | **MORI EP traffic** | dispatch / combine kernel bandwidth, GPU-to-GPU matrix, per-GPU XGMI and per-NIC RDMA |
 | **MORI IO traffic** | throughput, latency, failures, GPU-to-GPU matrix, per-GPU and per-NIC traffic by backend |
 
-![Overview](images/overview.png)
-
 ## Start
 
 1. Run the jobs with metrics on:
@@ -29,8 +27,10 @@ Grafana dashboards for the traffic metrics every MORI process exports (`mori_io_
    ./traffic.sh down                                        # stop; data is kept
    ```
 
-   Everything listens on 127.0.0.1 (no login). From another machine:
-   `ssh -N -L 3000:127.0.0.1:3000 <host>`, then open `http://localhost:3000`.
+   Everything listens on 127.0.0.1 (no login, every visitor is a Grafana admin). From another
+   machine: `ssh -N -L 3000:127.0.0.1:3000 <host>`, then open `http://localhost:3000`.
+   `TRAFFIC_LISTEN=<address>` listens there instead; visitors are then viewers, who can still
+   press the buttons below (`TRAFFIC_GRAFANA_ROLE=Admin` to change that).
    Ports: `TRAFFIC_PROM_PORT`, `TRAFFIC_GRAFANA_PORT`, `TRAFFIC_VM_PORT`, `TRAFFIC_GATEWAY_PORT`.
 
 3. Check `http://127.0.0.1:9090/targets`: every MORI process is one target; only `UP` ones show.
@@ -73,8 +73,9 @@ effect has a ring.
 - **Metrics sampling** (`1/1`, `1/8`, `1/64`, `1/100`, `off`, for EP and for IO): count one call
   in N, N-fold, so the charts keep the same scale and the counting costs less. Same as
   `./traffic.sh sampling ep=8 io=64`, `POST /sampling?ep=8` on a process, or
-  `mori.metrics.set_sampling(ep=8)`. All ranks sample the same dispatches. Per-NIC RDMA bytes are
-  never sampled.
+  `mori.metrics.set_sampling(ep=8)`. All ranks sample the same dispatches, so give every rank
+  of an EP job the same EP period (and metrics on every rank or none): a rank whose same-node
+  peer does not count a dispatch reads no `rx` from it. Per-NIC RDMA bytes are never sampled.
 - **Prometheus scrape interval** (`1s`, `2s`, `5s`, `10s`): rewrites `scrape_interval` and
   reloads Prometheus. Shorter = finer `mori-traffic` charts, more load. Does not affect
   `mori-traffic-ms`.

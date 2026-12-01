@@ -87,13 +87,18 @@ inline bool Enabled() {
   return on;
 }
 
-// The host label: MORI_METRICS_HOST_ID, else gethostname() as it is (not cut at the first dot).
-inline std::string HostId() {
-  const char* forced = std::getenv("MORI_METRICS_HOST_ID");
-  if (forced != nullptr && *forced != '\0') return forced;
+// gethostname() as it is (not cut at the first dot).
+inline std::string Hostname() {
   char buf[256] = {0};
   if (gethostname(buf, sizeof(buf) - 1) != 0) return "unknown";
   return buf;
+}
+
+// The host label: MORI_METRICS_HOST_ID, else the hostname.
+inline std::string HostId() {
+  const char* forced = std::getenv("MORI_METRICS_HOST_ID");
+  if (forced != nullptr && *forced != '\0') return forced;
+  return Hostname();
 }
 
 // "0000:05:00.0": lower case, with the PCI domain.
@@ -268,6 +273,11 @@ class MetricSource {
 
 // True when `labels` names the same label twice; the publisher refuses such a sample.
 bool HasDuplicateLabelNames(const MetricLabels& labels);
+
+// Sums the counter samples of one series (same name and labels) into the first of them.
+void MergeSameSeries(std::vector<MetricSample>* samples);
+// True when two of `peers` get the same host and gpu labels (ranks sharing a GPU).
+bool AnySameGpu(const std::vector<PeIdentity>& peers);
 
 // Turns snapshots into deltas and hands them to a sink; baselines are keyed by (source id, metric
 // name, labels).  Not thread-safe: one publisher belongs to one publishing thread.
@@ -611,6 +621,7 @@ class RdmaTrafficCounters : public metrics::MetricSource {
   int rank_;
   std::vector<metrics::PeIdentity> peers_;
   DeviceCounterBlock block_;
+  bool sameGpuPeers_{false};    // AnySameGpu(peers_)
   uint64_t registryHandle_{0};  // 0: not registered
 };
 
@@ -679,6 +690,7 @@ class EpTrafficStats : public metrics::MetricSource {
   // [op][tx|rx][pe]: the tokens last seen, and the bytes they have added up to.
   mutable std::vector<uint64_t> lastTokens_[kEpStatsOpCount][2];
   mutable std::vector<uint64_t> bytes_[kEpStatsOpCount][2];
+  bool sameGpuPeers_{false};    // AnySameGpu(config_.peers)
   uint64_t registryHandle_{0};  // 0: not registered
 };
 

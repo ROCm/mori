@@ -112,6 +112,35 @@ bool HasDuplicateLabelNames(const MetricLabels& labels) {
   return false;
 }
 
+void MergeSameSeries(std::vector<MetricSample>* samples) {
+  std::map<std::pair<std::string, MetricLabels>, std::size_t> first;
+  std::size_t kept = 0;
+  for (std::size_t i = 0; i < samples->size(); ++i) {
+    MetricSample& s = (*samples)[i];
+    if (s.kind == MetricKind::kCounter && s.name != nullptr) {
+      const auto [it, fresh] = first.try_emplace({s.name, s.labels}, kept);
+      if (!fresh) {
+        (*samples)[it->second].value += s.value;
+        continue;
+      }
+    }
+    if (kept != i) (*samples)[kept] = std::move(s);
+    ++kept;
+  }
+  samples->resize(kept);
+}
+
+bool AnySameGpu(const std::vector<PeIdentity>& peers) {
+  for (std::size_t i = 1; i < peers.size(); ++i) {
+    for (std::size_t j = 0; j < i; ++j) {
+      if (peers[i].hostname == peers[j].hostname && peers[i].GpuLabel() == peers[j].GpuLabel()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 void MetricPublisher::Publish(const std::string& source_id, const MetricLabels& source_labels,
                               const MetricSource& source, const Sink& sink) {
   Publish(source_id, source_labels, source.SampleMetrics(), sink);
@@ -699,8 +728,10 @@ void Registry::StartServerLocked() {
 
 void Registry::WriteTargetFileLocked() {
   if (options_.port_dir.empty()) return;
+  // The hostname, not the host label (MORI_METRICS_HOST_ID need not resolve).
+  const bool any = options_.bind_addr.empty() || options_.bind_addr == "0.0.0.0";
+  const std::string addr = any ? Hostname() : options_.bind_addr;
   // Written to a name the *.json glob does not match, then renamed: never read half-written.
-  const std::string addr = options_.bind_addr.empty() ? options_.host : options_.bind_addr;
   std::string body = "[{\"targets\":[" + JsonString(addr + ":" + std::to_string(server_->port())) +
                      "],\"labels\":{\"pid\":" + JsonString(std::to_string(owner_pid_));
   for (const auto& [k, v] : options_.target_labels) {
@@ -1179,6 +1210,7 @@ std::vector<MetricSample> RdmaTrafficCounters::SampleMetrics() const {
                                1,
                                MetricKind::kGauge});
   }
+  if (sameGpuPeers_) mori::metrics::MergeSameSeries(&out);
   return out;
 }
 
@@ -1191,6 +1223,7 @@ RdmaTrafficCounters::RdmaTrafficCounters(std::string api, int rank, std::vector<
     MORI_METRICS_ERROR("{} RDMA traffic counters are off: their block could not be set up", api_);
     return;
   }
+  sameGpuPeers_ = mori::metrics::AnySameGpu(peers_);
   registryHandle_ = mori::metrics::Registry::Instance().Register("mori_gpu_rdma_" + api_, {}, this);
 }
 
@@ -1305,6 +1338,7 @@ std::vector<MetricSample> EpTrafficStats::SampleMetrics() const {
       out.push_back(std::move(seconds));
     }
   }
+  if (sameGpuPeers_) mori::metrics::MergeSameSeries(&out);
   return out;
 }
 
@@ -1345,6 +1379,7 @@ EpTrafficStats::EpTrafficStats(EpTrafficStatsConfig config)
   ready_ = true;
 
   const bool known = static_cast<int>(config_.peers.size()) == config_.worldSize;
+  sameGpuPeers_ = known && mori::metrics::AnySameGpu(config_.peers);
   MetricLabels labels = {
       {"gpu", known ? config_.peers[config_.rank].GpuLabel() : std::to_string(config_.rank)},
       {"rank", std::to_string(config_.rank)}};

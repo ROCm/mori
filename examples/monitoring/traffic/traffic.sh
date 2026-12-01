@@ -21,6 +21,8 @@ up() {
   grafana_url="${TRAFFIC_GRAFANA_URL:-}"
   retention="${TRAFFIC_RETENTION:-15d}"
   listen="${TRAFFIC_LISTEN:-127.0.0.1}"
+  # No login: a visitor is an admin only where nobody else can reach Grafana.
+  role="${TRAFFIC_GRAFANA_ROLE:-$([ "$listen" = 127.0.0.1 ] && echo Admin || echo Viewer)}"
   targets_dir="$(realpath -m "${TRAFFIC_TARGETS_DIR:-/tmp/mori-metrics}")"
   if ! [[ $prom_port =~ ^[0-9]+$ && $grafana_port =~ ^[0-9]+$ && $vm_port =~ ^[0-9]+$ && $gateway_port =~ ^[0-9]+$ && $retention =~ ^[0-9]+[a-z]+$ ]]; then
     echo "error: TRAFFIC_PROM_PORT / TRAFFIC_GRAFANA_PORT / TRAFFIC_VM_PORT / TRAFFIC_GATEWAY_PORT must be numbers, TRAFFIC_RETENTION like 15d" >&2
@@ -48,6 +50,10 @@ up() {
   fi
   if ! [[ $listen =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
     echo "error: TRAFFIC_LISTEN must be an IPv4 address of this host" >&2
+    exit 1
+  fi
+  if ! [[ $role =~ ^(Admin|Editor|Viewer)$ ]]; then
+    echo "error: TRAFFIC_GRAFANA_ROLE must be Admin, Editor or Viewer" >&2
     exit 1
   fi
   if [ -n "${TRAFFIC_TARGETS:-}" ] && ! [[ $TRAFFIC_TARGETS =~ ^[A-Za-z0-9_.:,-]+$ ]]; then
@@ -119,7 +125,7 @@ up() {
     -e GF_SECURITY_ACTIONS_ALLOW_POST_URL="/api/datasources/proxy/uid/mori-sampling/*" \
     -e TRAFFIC_GATEWAY_URL="http://127.0.0.1:$gateway_port" \
     -e GF_SERVER_HTTP_ADDR="$listen" -e GF_SERVER_HTTP_PORT="$grafana_port" \
-    -e GF_AUTH_ANONYMOUS_ENABLED=true -e GF_AUTH_ANONYMOUS_ORG_ROLE=Admin \
+    -e GF_AUTH_ANONYMOUS_ENABLED=true -e GF_AUTH_ANONYMOUS_ORG_ROLE="$role" \
     -e GF_AUTH_DISABLE_LOGIN_FORM=true \
     -e GF_DASHBOARDS_MIN_REFRESH_INTERVAL=1s \
     -e GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/mori-traffic/mori_traffic_overview.json \

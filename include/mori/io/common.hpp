@@ -225,9 +225,10 @@ struct TransferStatus {
       if (current > StatusCode::ERR_BEGIN) return;
 
       msg = message;
+      // Before the code: a waiter that sees it may destroy or reuse this status.
+      FinishMeter(val);
       code.store(val, std::memory_order_release);
     }
-    FinishMeter(val);
     cv_.notify_all();
   }
 
@@ -239,9 +240,9 @@ struct TransferStatus {
   void SetCode(enum StatusCode val) {
     {
       std::lock_guard<std::mutex> lock(msgMu);
+      FinishMeter(val);
       code.store(val, std::memory_order_release);
     }
-    FinishMeter(val);
     if (val != StatusCode::INIT && val != StatusCode::IN_PROGRESS) {
       cv_.notify_all();
     }

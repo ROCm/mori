@@ -569,7 +569,7 @@ MORI_COUNTER_DEVICE_FN void EpStatsDispatchRecv(uint64_t* stats, int n, int pe, 
 }
 
 // The same two for a hop that reaches a peer in several pieces per dispatch (the RDMA
-// chunks of an inter-node dispatch): the pieces add up in last*.
+// chunks of an inter-node dispatch): the pieces add up in last*, zeroed by EpStatsSeqBegin.
 MORI_COUNTER_DEVICE_FN void EpStatsDispatchSentChunk(uint64_t* stats, int n, int pe,
                                                      uint64_t tokens) {
   const uint64_t weight = EpStatsWeight(stats, n);
@@ -671,6 +671,10 @@ MORI_COUNTER_DEVICE_FN void EpStatsSeqBegin(uint64_t* stats, int n, int op) {
   if (stats == nullptr) return;
   if (op == kEpStatsDispatch) EpStatsDecide(stats, n);
   if (EpStatsWeight(stats, n) == 0) return;
+  if (op == kEpStatsDispatch) {
+    // What a dispatch that was never combined left in lastSent and lastRecv.
+    for (int i = 0; i < 2 * n; ++i) stats[EpStatsLastSentOffset(n) + i] = 0;
+  }
   uint64_t start = __ockl_steadyctr_u64();
   const uint64_t prev = stats[EpStatsLastEndOffset(n)];
   if (prev != 0 && start - prev < stats[EpStatsGapLimitOffset(n)]) start = prev;

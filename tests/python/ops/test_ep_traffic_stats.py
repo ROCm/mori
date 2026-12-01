@@ -45,9 +45,10 @@ from tests.python.ops.test_dispatch_combine_internode_v1 import (
 ROUNDS = 3
 HIDDEN = 512
 EXPERTS_PER_TOKEN = 4
-# bfloat16 tokens: hidden + expert indices + weights + source token id.
+# bfloat16 tokens: hidden + expert indices + weights + source token id, padded
+# to 16 B (XferBytesPerToken).
 DISPATCH_BYTES_PER_TOKEN = (
-    HIDDEN * 2 + EXPERTS_PER_TOKEN * 4 + EXPERTS_PER_TOKEN * 4 + 4
+    (HIDDEN * 2 + EXPERTS_PER_TOKEN * 4 + EXPERTS_PER_TOKEN * 4 + 4 + 15) // 16 * 16
 )
 # hidden + weights.
 COMBINE_BYTES_PER_TOKEN = HIDDEN * 2 + EXPERTS_PER_TOKEN * 4

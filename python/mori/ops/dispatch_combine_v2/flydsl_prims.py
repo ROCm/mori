@@ -84,9 +84,10 @@ def atomic_xchg_global(addr_i64, val):
 
 
 def realtime():
-    """``s_memrealtime``: the device wall clock in ticks (HIP's ``wall_clock64()``)."""
+    """The device wall clock in ticks (HIP's ``wall_clock64()``); not
+    ``llvm.amdgcn.s.memrealtime``, which gfx11 and later cannot select."""
     return fx.Int64(
-        _llvm_d.call_intrinsic(_I64(), "llvm.amdgcn.s.memrealtime", [], [], [])
+        _llvm_d.call_intrinsic(_I64(), "llvm.readsteadycounter", [], [], [])
     )
 
 
