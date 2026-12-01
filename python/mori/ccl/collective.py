@@ -163,6 +163,10 @@ _TDM_A2A_SHARED_MEM = (_TDM_THREADS // _TDM_WAVE_SIZE) * _TDM_A2A_TILE_BYTES
 # an all-to-all or all-gather into an output no rank writes directly. Below it
 # the blocks that push keep up with both.
 _TDM_WIDE_MIN_BYTES = 64 * 1024 * 1024
+# An all-to-all or all-gather takes that kernel from this many bytes a rank on:
+# from here the warps of the 64 blocks that transfer push more than one tile
+# each, and the extra blocks copy the first ones meanwhile.
+_TDM_WIDE_COPY_MIN_BYTES = 32 * 1024 * 1024
 # The blocks of that kernel have 8 warps with a tile of 32 KiB each instead of the
 # 16 warps and 16 KiB of the all-to-all kernel: a block has 8 channels into the
 # TDM engine, and two warps on one take turns.
@@ -635,7 +639,8 @@ class All2allSdma:
         # rank.
         tile_stride = -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
         return (
-            count * self.npes * 4 >= _TDM_WIDE_MIN_BYTES
+            count * self.npes * 4
+            >= (_TDM_WIDE_MIN_BYTES if self._reduce else _TDM_WIDE_COPY_MIN_BYTES)
             and tile_stride >= self._tdm_blocks
         )
 
@@ -672,10 +677,12 @@ class All2allSdma:
         fused = not ll and self.fuses(count)
         wide = not ll and (fused or self._tdm_wide(count))
         if wide and not self._reduce:
-            # An all-to-all: the extra blocks copy what lands into the output, on a
-            # handle no rank of which writes outputs directly. Every rank decides
-            # alike.
-            wide = self._copy_out and not self._tdm_reg_count
+            # An all-to-all: the extra blocks copy what lands into the output, unless
+            # the call is large enough for registered outputs to be written directly
+            # and the handle has any. Every rank decides alike.
+            wide = self._copy_out and (
+                not self._tdm_reg_count or nbytes < _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
+            )
         # Whether the output overlaps what this rank sends, in which case its extra
         # blocks start once its transfer is through. Not an overlap: the sum of a
         # reduce-scatter in this rank's own chunk of the input, which is not sent,
