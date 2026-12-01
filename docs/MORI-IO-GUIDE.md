@@ -10,6 +10,7 @@ MORI-IO is AMD's point-to-point communication library that leverages GDR (GPU Di
 - [Python API Quick Reference](#python-api-quick-reference)
 - [Example: Basic Read/Write](#example-basic-readwrite)
 - [Environment & Configuration](#environment--configuration)
+- [Sharing NICs with MoRI EP](#sharing-nics-with-mori-ep)
 - [Known Issues](#known-issues)
 - [Simulation Mode](#simulation-mode)
 - [Profiling MORI-IO with ROCTX Markers](#profiling-mori-io-with-roctx-markers)
@@ -184,6 +185,8 @@ See `examples/io/example.py` for more complete examples including batch transfer
 | `RdmaBackendConfig.chunk_bytes` | Chunk size when chunking is on (default `65536` = 64 KB). Messages ≤ this are unchanged. Env: `MORI_IO_CHUNK_BYTES` |
 | `RdmaBackendConfig.max_chunks_per_transfer` | Cap on chunks per transfer to bound WR/SQ usage (default `64`). Env: `MORI_IO_MAX_CHUNKS` |
 | `RdmaBackendConfig.num_nics_per_transfer` | Stripe a transfer across this many NICs (default `1`). Adaptive by memory type: GPU memory stays single-NIC (PCIe-bound); host memory stripes across NUMA-local NICs. Env: `MORI_IO_NUM_NICS_PER_TRANSFER` |
+| `MORI_IO_TC` / `MORI_IO_SL` | Traffic class (the IP TOS byte: `104` is DSCP 26) and service level of the IO QPs. When unset they take `MORI_RDMA_TC` / `MORI_RDMA_SL`, the values MoRI EP and shmem use (`source $(mori setup --path)` exports them), so by default IO shares EP's class; the SL is `0` if neither is set. `MORI_IO_TC_DISABLE=1` leaves the traffic class to the device default. See [Sharing NICs with MoRI EP](#sharing-nics-with-mori-ep). |
+| `MORI_IO_QP_MAX_SEND_WR` | SQ depth of each IO QP in WRs (default `8192`, capped by the device; 32767 on ionic). A transfer keeps at most this many WRs per QP posted: a post that finds the SQ full waits for completions, up to `MORI_IO_SQ_BACKOFF_TIMEOUT_US` (default 5 s), then fails the transfer. The post batch (`post_batch_size`) is clamped to it. With chunking it bounds the bytes a transfer keeps in flight (QPs × depth × chunk). |
 | RC retry budget | The RC QP retry attributes applied at RTS, bounded so an out-of-range value is ignored rather than failing QP setup. `MORI_IO_QP_TIMEOUT` (0–31, default `14`; local ACK timeout = `4.096us * 2^timeout`; `0` disables it and lets an unresponsive peer stall indefinitely), `MORI_IO_QP_RETRY_CNT` (0–7, default `7`), `MORI_IO_QP_RNR_RETRY` (0–7, default `7`; `7` = retry RNR NAKs forever), `MORI_IO_QP_MIN_RNR_TIMER` (0–31, default `12`; IB-spec RNR NAK backoff). Each also honors a transport-wide `MORI_RDMA_QP_*` fallback (e.g. `MORI_RDMA_QP_TIMEOUT`) that tunes the shmem/CCO QPs sharing this path. The `MORI_IO_QP_*` name wins whenever it is set, including when its value is out of range — an invalid IO-specific value falls back to the built-in default, never to the `MORI_RDMA_QP_*` value. |
 | `MORI_IO_QP_MAX_RD_ATOMIC` | RDMA READs (and atomics) each QP keeps in flight, applied as `max_rd_atomic` at RTS. Unset (the default) keeps the device limit; a value of `0`, or at or above the device limit, is ignored. The ionic driver rounds the value down to `2^k - 1` (1, 3, 7, 15). Set it to `1` on AINIC firmware that mishandles retransmitted READs (see [Known Issues](#known-issues)). Also honors the transport-wide `MORI_RDMA_QP_MAX_RD_ATOMIC` fallback, like the RC retry attributes. |
 | `MORI_IO_FAIL_ON_ASYNC_EVENT` | When enabled, a fatal verbs async event (QP/CQ/device fatal) fails every in-flight transfer on the affected endpoints and marks them degraded so later submissions fail fast instead of hanging on a dead QP. Default on; set `0` to disable and restore the previous hang-until-timeout behavior. |
@@ -195,6 +198,162 @@ See `examples/io/example.py` for more complete examples including batch transfer
 UMBP (the upper-layer cache pool) exposes a separate set of runtime-tunable
 env vars for distributed master / pool client / SPDK proxy timing. Those are
 out of scope for MORI-IO; see [`src/umbp/doc/runtime-env-vars.md`](https://github.com/ROCm/mori/blob/main/src/umbp/doc/runtime-env-vars.md).
+
+## Sharing NICs with MoRI EP
+
+When MORI-IO moves KV cache over the NICs that MoRI EP uses for dispatch and combine (prefill to decode in PD
+disaggregation, a KV store feeding the decode nodes), the transfers can slow EP although the NICs' average load is
+far below line rate. This section covers when that happens, how to confirm it, and the MORI-IO settings that avoid it.
+
+The numbers are from MI355X nodes with 8 AMD Pollara 400 (AINIC, 400 GbE) NICs each, rail-only RoCE, with the QoS
+that `mori setup` applies on ionic: DSCP 26 to priority 3, the only PFC no-drop class, 90% of the DWRR weight; every
+other DSCP to priority 0, lossy, 10%; CNPs on DSCP 48. EP is the EP16 MoE decode of vLLM over two nodes (64 sequences
+per rank, 92 MoE layers, a decode step of about 185 ms of which 56 ms are dispatch and combine). EP and KV both use
+traffic class 104 (DSCP 26) unless a row says otherwise. KV comes from MORI-IO on a third node writing into one of
+the decode nodes, unless a row says otherwise.
+
+### Why KV slows EP
+
+- MORI-IO hands a transfer to the NIC as fast as its QPs take WRs. With the defaults (an SQ depth of 8192 WRs per QP,
+  the post batch sized to the transfer) a transfer is posted at once and leaves back to back at line rate.
+- When KV and EP use the same traffic class they share one egress queue on the switch port toward the receiving
+  node. EP packets that arrive while a KV burst fills that queue wait behind it; every dispatch and combine waits for
+  its slowest peer, so the whole decode step gets longer. A NIC that sends both (a KV source that also runs EP) adds
+  the same wait on its own side.
+- What decides the slowdown is how many bytes of a transfer are in flight at line rate, not the average bandwidth.
+  The same 20 GiB/s of KV into one node slowed the decode by 12% when posted as 16 MiB batches with 2 in flight, and
+  by 0.3% as 2 MiB batches with 1 in flight. Pacing does not help while the batches stay large (16 MiB batches at
+  25 GB/s per NIC: +11%).
+- It happens per step. At a quarter of that rate, the 4 of 19 decode steps that a KV burst overlapped took 197 to
+  219 ms instead of 185 ms, while the average over the window rose by only 0.3%.
+- NIC byte counters do not show it: EP sends the same bytes, spread over a longer step. What shows it is ECN marks at
+  the receiving node during each KV burst, CNPs at the nodes sending to it, and the per-step time or EP kernel time
+  (see [Checking a deployment](#checking-a-deployment)).
+
+### Measured
+
+KV written into one decode node, every transfer 1 GiB on each of 3 NICs, 6.7 transfers per second (about 20 GiB/s).
+Change of the decode step and of the mean dispatch time against the time just before the KV started:
+
+| KV posted as | KV traffic class | Decode step | Dispatch |
+|---|---|---|---|
+| 16 MiB batches, 2 in flight per NIC | 104, EP's | +12.2% | +27% |
+| the same | 0 (lossy) | +0.1% | -0.5% |
+| 2 MiB batches, 1 in flight | 104 | +0.3% | -0.5% |
+| 4 MiB batches, 1 in flight | 104 | +0.8% | -0.1% |
+| 16 MiB batches paced to 25 GB/s per NIC | 104 | +10.9% | +27% |
+
+KV shaped like PD transfers (170 MiB on each of the 8 NICs per transfer, 5 transfers per second into one node,
+16 MiB batches with 2 in flight), written by the source or read by the decode node as MoRIIO's READ mode does:
+
+| KV | Written | Read |
+|---|---|---|
+| traffic class 104 | +4.4% to +4.6% | +4.7% |
+| traffic class 104, 4 MiB batches with 1 in flight | +0.2% | +0.4% |
+| traffic class 0 | +0.1% | +0.2% |
+
+Two sources writing one decode node at once (2:1 incast, the same total KV):
+
+| KV posted as | KV traffic class | Decode step | Retransmitted packets/s | Time per transfer p50 / p99 |
+|---|---|---|---|---|
+| 16 MiB batches, 2 in flight | 104 | +9.1% | 0 | 29.7 / 50.3 ms |
+| the same | 0 | +0.4% | about 100,000 | 23.9 / 68.5 ms |
+| 2 MiB batches, 1 in flight | 104 | +0.5% | 0 | 38.6 / 57.3 ms |
+| the same | 0 | +0.7% | 0 | 38.9 / 57.3 ms |
+
+The decode node reading from two sources at once in traffic class 0: time per transfer p99 51 ms to 118 ms (lost READ
+responses wait for the ACK timeout, 67 ms at the default `MORI_IO_QP_TIMEOUT=14`).
+
+PD in vLLM with MoRIIO's READ mode (each decode node reads every new request's KV, about 19 GB/s per decode node):
+
+| MORI-IO settings | KV traffic class | Decode step | KV bursts, p99 over 2 ms per NIC |
+|---|---|---|---|
+| defaults (1 QP per transfer) | 104 / 0 | 215.0 / 215.0 ms | 226 Gb/s |
+| `MORI_IO_QP_PER_TRANSFER=4` | 104 / 0 | 215.0 / 212.2 ms | 354 Gb/s |
+| 4 QPs, 1 MiB chunks, SQ depth 4 (16 MiB in flight per transfer) | 104 | 215.0 ms | 322 Gb/s |
+
+### Configuring MORI-IO next to MoRI EP
+
+1. **Know which traffic class each uses.** EP's QPs take `MORI_RDMA_TC` / `MORI_RDMA_SL`; MORI-IO's take `MORI_IO_TC`
+   / `MORI_IO_SL` and fall back to `MORI_RDMA_TC` / `MORI_RDMA_SL`. After `source $(mori setup --path)` both are in
+   the one lossless class unless `MORI_IO_TC` is set. With `MORI_APP_LOG_LEVEL=info` every QP logs the SL and traffic
+   class it got (`ibverbs attr.ah_attr.sl:... traffic_class:...` for MORI-IO; `ionic attr.ah_attr.sl:...` for EP on
+   ionic).
+2. **Pull-style KV with one QP per transfer needs nothing.** With the defaults, MoRIIO's READ mode stays well below
+   line rate per NIC and did not slow EP (above). Revisit when raising `qp_per_transfer` or enabling chunking for
+   more KV bandwidth: that is what brings the KV to line rate.
+3. **Transfers that reach line rate: bound the bytes each transfer keeps in flight.** KV stays in the lossless class
+   and nothing is lost:
+
+   ```bash
+   export MORI_IO_ENABLE_CHUNKING=1
+   export MORI_IO_CHUNK_BYTES=1048576   # 1 MiB WRs
+   export MORI_IO_MAX_CHUNKS=4096       # >= the largest transfer / chunk size, or the chunks grow
+   export MORI_IO_QP_PER_TRANSFER=1
+   export MORI_IO_QP_MAX_SEND_WR=2      # in flight per transfer: QPs x SQ depth x chunk = 2 MiB
+   ```
+
+   - The bound is per transfer, summed over its QPs. Raising the QPs per transfer needs a smaller SQ depth: 4 QPs
+     with depth 4 and 1 MiB chunks keep 16 MiB in flight, which did not help (last table).
+   - The default `MORI_IO_MAX_CHUNKS=64` turns a 1 GiB transfer into 64 chunks of 16 MiB.
+   - A post that finds the SQ full waits for completions (up to `MORI_IO_SQ_BACKOFF_TIMEOUT_US`), so the SQ depth acts
+     as flow control rather than an error. The post batch is clamped to the SQ depth; MORI-IO releases without the
+     clamp fail a post batch larger than the depth with `SQ request exceeds capacity`, so set
+     `MORI_IO_POST_BATCH_SIZE` to at most the depth there (and the framework's own post batch setting, for example
+     vLLM's `VLLM_MORIIO_POST_BATCH_SIZE`).
+   - The cost is the peak rate of one transfer: with 2 MiB in flight one NIC moved about 27 GB/s when uncongested,
+     against about 45 GB/s unbounded. Transfers no larger than the bound are not affected.
+   - `MORI_IO_*` environment variables override the matching `RdmaBackendConfig` fields that a framework passes.
+4. **Or move KV to its own traffic class** with `MORI_IO_TC` (and `MORI_IO_SL` where the SL selects the priority), so
+   that EP no longer queues behind it. It has to be a separate queue on the switch as well. With `mori setup`'s QoS
+   the only other class is priority 0 (`MORI_IO_TC=0`), which is lossy and gets 10% of the DWRR weight:
+   - With one source per receiving NIC nothing is lost, and KV transfers get faster (median 24 ms instead of 32 ms)
+     because they no longer share EP's queue.
+   - With several sources writing one NIC at once (incast) the switch drops packets. Writes recover through NAKs: a
+     loss resends what was in flight behind it (about 1,400 packets per loss here), adding 15 to 20 ms to the p99.
+     Reads recovered only through the local ACK timeout (`4.096 us * 2^MORI_IO_QP_TIMEOUT`, 67 ms at the default
+     14), which more than doubled their p99. No transfer failed: an RC QP fails only after `MORI_IO_QP_RETRY_CNT`
+     (default 7) retries of one packet.
+   - On AINIC firmware 1.117.5 builds after `a-45`, retransmitted READs can lose data (see
+     [Known Issues](#known-issues)); set `MORI_IO_QP_MAX_RD_ATOMIC=1` before putting READs in a lossy class there.
+     The runs above used `1.117.5-a-45`.
+   - Receive buffers in host memory on the NUMA node away from the NIC cannot take line rate. In the lossy class the
+     NIC then drops (3,400 retransmitted packets/s); in the lossless class it sends PFC pauses instead and EP waits
+     behind them (+23% decode step). Keep host-memory KV buffers on the NIC's NUMA node.
+5. **Several sources per receiving NIC: do both.** KV in its own traffic class with the in-flight bound above had no
+   retransmissions and slowed EP by 0.7% under 2:1 incast.
+6. **What did not help.**
+   - Pacing that keeps large batches (above).
+   - DCQCN: on ionic `mori setup` writes its DCQCN parameters to DCQCN profile 1. On the nodes measured here the
+     QPs stayed on profile 0 (`match_default` 0, no match rules; `nicctl show dcqcn`), which has DCQCN off: CNPs were
+     sent, but no QP slowed down.
+   - Sending KV only between decode steps (the framework signals each step and the KV source waits for it) removed the
+     slowdown (+4.6% to +0.1%), but delayed every transfer by about one step (p50 about 250 ms) and fit only about
+     10 GB/s per node into the gaps between steps.
+
+### Checking a deployment
+
+- `nicctl show qos` on ionic: the DSCP to priority map, the PFC no-drop priorities and the DWRR weights. A
+  separate traffic class for KV helps only if the switch maps its DSCP to a separate queue too.
+- Counters of each RDMA device under `/sys/class/infiniband/<dev>/ports/1/hw_counters/` (the ionic names; mlx5 and
+  bnxt name theirs differently):
+
+  | Counter | What it tells here |
+  |---|---|
+  | `rx_rdma_ecn_pkts` | ECN-marked packets this node received: the switch queue toward this node is filling. Rises during every KV burst into the node when KV shares EP's class |
+  | `rx_rdma_cnp_pkts` | CNPs this node received: its packets were marked at the far end. Rises at the KV source and at the EP peers of a node that receives KV |
+  | `tx_rdma_retx_pkts`, `tx_rdma_ack_timeout` | Retransmitted packets and local ACK timeouts of this node's QPs |
+  | `resp_rx_outouf_seq`, `req_rx_pkt_seq_err` | Out-of-sequence packets seen as responder, sequence-error NAKs received as requester: about one per loss recovered through a NAK |
+
+  With one source writing one decode node in EP's class: 55,884 ECN marks/s at that node, CNPs 37,171/s at the
+  source and 5,470/s at the other decode node; all zero with the KV in traffic class 0.
+- PFC pause time per priority: `ethtool -S <netdev>`, `tx_pripause_<p>_1us_count` (sent) and
+  `rx_pripause_<p>_1us_count` (received).
+- [`ainic-netmon`](https://github.com/ROCm/mori/blob/main/tools/netmon/README.md) samples the RDMA counters every
+  2 ms; its Grafana dashboards are in
+  [`examples/monitoring/netmon`](https://github.com/ROCm/mori/blob/main/examples/monitoring/netmon/README.md). To see
+  EP slowing, put the decode's per-step time (or its EP kernel time from a profiler trace) on the same time axis as
+  one node's receive rate and ECN marks: the steps a KV burst overlaps are the long ones.
 
 ## Known Issues
 
