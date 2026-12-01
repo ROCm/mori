@@ -233,15 +233,16 @@ the decode nodes, unless a row says otherwise.
 ### Measured
 
 KV written into one decode node, every transfer 1 GiB on each of 3 NICs, 6.7 transfers per second (about 20 GiB/s).
-Change of the decode step and of the mean dispatch time against the time just before the KV started:
+Change of the decode step and of the mean dispatch time against the time just before the KV started, ECN-marked
+packets the decode node received, and the time of one transfer (1 GiB on one NIC):
 
-| KV posted as | KV traffic class | Decode step | Dispatch |
-|---|---|---|---|
-| 16 MiB batches, 2 in flight per NIC | 104, EP's | +12.2% | +27% |
-| the same | 0 (lossy) | +0.1% | -0.5% |
-| 2 MiB batches, 1 in flight | 104 | +0.3% | -0.5% |
-| 4 MiB batches, 1 in flight | 104 | +0.8% | -0.1% |
-| 16 MiB batches paced to 25 GB/s per NIC | 104 | +10.9% | +27% |
+| KV posted as | KV traffic class | Decode step | Dispatch | ECN marks/s | Transfer p50 (per NIC) |
+|---|---|---|---|---|---|
+| 16 MiB batches, 2 in flight per NIC | 104, EP's | +12.2% | +27% | 64,178 | 32.4 ms (33 GB/s) |
+| the same | 0 (lossy) | +0.1% | -0.5% | 0 | 23.8 ms (45 GB/s) |
+| 2 MiB batches, 1 in flight | 104 | +0.3% | -0.5% | 11 | 38.2 ms (28 GB/s) |
+| 4 MiB batches, 1 in flight | 104 | +0.8% | -0.1% | 8,119 | 31.6 ms (34 GB/s) |
+| 16 MiB batches paced to 25 GB/s per NIC | 104 | +10.9% | +27% | 49,722 | 42.6 ms (25 GB/s) |
 
 KV shaped like PD transfers (170 MiB on each of the 8 NICs per transfer, 5 transfers per second into one node,
 16 MiB batches with 2 in flight), written by the source or read by the decode node as MoRIIO's READ mode does:
@@ -301,8 +302,8 @@ PD in vLLM with MoRIIO's READ mode (each decode node reads every new request's K
      clamp fail a post batch larger than the depth with `SQ request exceeds capacity`, so set
      `MORI_IO_POST_BATCH_SIZE` to at most the depth there (and the framework's own post batch setting, for example
      vLLM's `VLLM_MORIIO_POST_BATCH_SIZE`).
-   - The cost is the peak rate of one transfer: with 2 MiB in flight one NIC moved about 27 GB/s when uncongested,
-     against about 45 GB/s unbounded. Transfers no larger than the bound are not affected.
+   - The cost is the peak rate of one transfer: with 2 MiB in flight one NIC moved 28 GB/s, against 45 GB/s
+     unbounded in a class of its own (first table). Transfers no larger than the bound are not affected.
    - `MORI_IO_*` environment variables override the matching `RdmaBackendConfig` fields that a framework passes.
 4. **Or move KV to its own traffic class** with `MORI_IO_TC` (and `MORI_IO_SL` where the SL selects the priority), so
    that EP no longer queues behind it. It has to be a separate queue on the switch as well. With `mori setup`'s QoS

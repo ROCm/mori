@@ -97,8 +97,8 @@ export MORI_IO_QP_MAX_SEND_WR=2      # in flight per transfer: QPs x depth x chu
 - A full SQ makes the post wait (up to `MORI_IO_SQ_BACKOFF_TIMEOUT_US`, default 5 s). Current MORI-IO clamps the post
   batch to the SQ depth; older builds fail a larger batch with `SQ request exceeds capacity`, so there also set
   `MORI_IO_POST_BATCH_SIZE` (and the framework's post batch, e.g. `VLLM_MORIIO_POST_BATCH_SIZE`) to at most the depth.
-- Cost: the peak rate of a single transfer drops (about 27 GB/s per NIC at 2 MiB in flight, against 45 GB/s). Check
-  that the KV demand still fits.
+- Cost: the peak rate of a single transfer drops (28 GB/s per NIC at 2 MiB in flight, against 45 GB/s). Check that
+  the KV demand still fits.
 
 **B. Give KV its own traffic class**: set `MORI_IO_TC` (and `MORI_IO_SL` where the SL selects the priority) to a DSCP
 that maps to another queue. With the `mori setup` QoS that is `MORI_IO_TC=0`, a lossy class:
