@@ -11,6 +11,9 @@ an incomplete window, an unrecovered read/copy failure, or an unconfirmed releas
 returning the confirmed prefix unless completion is unknown.
 Probe-only Fetch counts the same windowed prefix without acquiring read pins.
 Limits are eight peers, 64 layout regions, and serialized mapping/copy operations.
+FABRIC pools have one part; an Attach with `num_parts > 1` is rejected before
+importing or replacing memory. The default IPC service supports multi-part pools.
+`UMBP_L1_PEER_SOURCE=0` disables both local pool sharing and cross-tray peer reads.
 
 Probe-only Fetch saves one first-remote-window hint per destination pool. Fetch
 consumes it only when its current window fits the proved key prefix; AcquireRead
@@ -36,6 +39,10 @@ tenants because a descriptor holder controls its own mappings.
 GPU ordinals and visibility must match between each worker and its service.
 Install matching MORI Python and native packages on all workers and services
 (`NATIVE_L1_FABRIC_VERSION=2`); #1045 alone lacks the FABRIC helper APIs.
+Rebuild both clients and services after this main integration: Attach preserves
+main's `part` / `num_parts` wire fields and uses field 9 for `external_kind`.
+Python callers should pass `external_kind` and `timeout_ms` by keyword; the
+positional Attach and Commit arguments retain main's part indices.
 The worker also requires the MORI-IO allocator and PyTorch MemPool support.
 Only arenas allocated through MORI-IO `FabricMalloc` / `make_fabric_mem_pool`
 are supported: one exportable allocation handle mapped at offset zero.

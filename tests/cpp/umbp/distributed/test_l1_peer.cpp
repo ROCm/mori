@@ -45,6 +45,7 @@ class TestMemory final : public MemoryApi {
   void Free(int, void*, uint64_t) override { ADD_FAILURE() << "externally owned allocation freed"; }
   bool Import(int, const std::string& handle, uint64_t offset, void** base, void** mapped,
               std::string* error) override {
+    if (on_import) on_import();
     if (fail_import || directory_->count(handle) == 0) {
       *error = "injected import failure";
       return false;
@@ -77,6 +78,7 @@ class TestMemory final : public MemoryApi {
   CopyOutcome outcome{true, true, {}};
   std::vector<Fragment> last_fragments;
   std::function<void()> on_copy;
+  std::function<void()> on_import;
   std::function<void(int, void*)> on_unimport;
 
  private:
@@ -123,6 +125,9 @@ class LoopPeer final : public PeerApi {
 class L1PeerTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    // PoolManager now starts a watchdog. Re-exec death tests instead of
+    // inheriting its condition variables from a multithreaded parent.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
     directory = std::make_shared<Directory>();
     source_api = std::make_shared<TestMemory>(directory);
     dest_api = std::make_shared<TestMemory>(directory);
@@ -190,6 +195,50 @@ class L1PeerTest : public ::testing::Test {
 };
 
 class L1PeerRunTest : public L1PeerTest, public ::testing::WithParamInterface<std::string> {};
+
+TEST_F(L1PeerTest, RejectsMultipartFabricBeforeImportOrReplacement) {
+  Publish(*source, "src", {"a"});
+  const int imports = source_api->imports;
+  const auto result =
+      source->Attach("src", "g", 1, arena_bytes, {handles["src"], 0, "hip_fabric"}, PartSpec{0, 2});
+  EXPECT_FALSE(result.status.ok);
+  EXPECT_EQ(source_api->imports, imports);
+  EXPECT_EQ(source_api->unimports, 0);
+  EXPECT_EQ(source->Probe("g", {"a"}, {16, 4}).available, 1u);
+  EXPECT_EQ(dest->Fetch("dst", {"a"}, Destinations(1)).copied_slots, 1u);
+}
+
+TEST_F(L1PeerTest, DisabledPeerSourcesDoNotDiscoverOrGrantRemoteReads) {
+  Publish(*source, "src", {"a"});
+  dest->SetPeerSource(false);
+  EXPECT_EQ(Probe({"a"}).available, 0u);
+  EXPECT_EQ(dest->Fetch("dst", {"a"}, Destinations(1)).copied_slots, 0u);
+  EXPECT_EQ(peer->probes, 0);
+  EXPECT_EQ(peer->acquires, 0);
+  source->SetPeerSource(false);
+  EXPECT_EQ(source->Probe("g", {"a"}, {16, 4}).available, 0u);
+  const auto request = Read();
+  EXPECT_EQ(source->AcquireRead(request).available, 0u);
+  EXPECT_TRUE(source->ReleaseRead(request.operation_id, source->Incarnation(), true).ok);
+}
+
+TEST_F(L1PeerTest, DetachCannotAcknowledgeWhileAnInitialPartIsImporting) {
+  std::promise<void> entered, resume;
+  auto proceed = resume.get_future().share();
+  source_api->on_import = [&] {
+    entered.set_value();
+    proceed.wait();
+  };
+  auto attaching = std::async(std::launch::async, [&] {
+    return source->Attach("pending", "g", 1, arena_bytes, {handles["src"], 0, "hip_fabric"});
+  });
+  entered.get_future().wait();
+  EXPECT_FALSE(source->Detach("pending").ok);
+  resume.set_value();
+  ASSERT_TRUE(attaching.get().status.ok);
+  source_api->on_import = {};
+  EXPECT_TRUE(source->Detach("pending").ok);
+}
 
 TEST_P(L1PeerRunTest, CoalescesOnlyValidatedContiguousRangesInOneDescriptor) {
   const auto& mode = GetParam();

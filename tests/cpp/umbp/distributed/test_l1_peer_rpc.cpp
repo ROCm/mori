@@ -386,7 +386,7 @@ TEST(L1ClientPolicyTest, CommitOptionalDeadlineBoundsAnUnresponsiveControlRPC) {
   EXPECT_GT(service.commit_deadline_ms, 110000);
   service.blocked = ControlledPeer::Block::kCommit;
   const auto started = std::chrono::steady_clock::now();
-  EXPECT_FALSE(client.Commit("pool", 2, 1000).ok);
+  EXPECT_FALSE(client.Commit("pool", 2, 0, 1000).ok);
   const auto elapsed = std::chrono::steady_clock::now() - started;
   EXPECT_GE(elapsed, 900ms);
   EXPECT_LT(elapsed, 3s);
