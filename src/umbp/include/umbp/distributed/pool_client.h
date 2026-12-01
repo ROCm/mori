@@ -223,6 +223,12 @@ class PoolClient {
   // the dropped copies.  Returns the keys that had a copy freed.
   size_t BatchRemove(const std::vector<std::string>& keys);
 
+  // IUMBPClient::SetLocalEvictionHooks, on this node's pool.  The drop hooks
+  // always apply; `candidates` only where this node chooses its own victims
+  // (no master, or UMBP_EVICTION_MODE=local): in the master modes the victims
+  // are the master's to rank.
+  bool SetLocalEvictionHooks(LocalEvictionHooks hooks);
+
   MasterClient& Master();
 
   // Every named storage backend live on this node.  Callers use them through

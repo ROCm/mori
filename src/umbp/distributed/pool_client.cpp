@@ -5340,6 +5340,36 @@ size_t PoolClient::BatchRemove(const std::vector<std::string>& keys) {
   return freed;
 }
 
+bool PoolClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
+  if (!initialized_ || default_pool_ == nullptr) return false;
+  PeerPool::DropObserver observer;
+  observer.will_drop = std::move(hooks.will_drop);
+  observer.dropped = std::move(hooks.dropped);
+  observer.cleared = std::move(hooks.cleared);
+  default_pool_->SetDropObserver(std::move(observer));
+  const bool own_victims = !master_client_ || config_.eviction_mode == PeerEvictionMode::kLocal;
+  if (own_victims) {
+    PeerPool::EvictionCandidateSource source;
+    if (hooks.candidates) {
+      source = [candidates = std::move(hooks.candidates)](
+                   TierType, const std::string&,
+                   uint64_t bytes) -> std::optional<std::vector<EvictionOffer>> {
+        auto offers = candidates(bytes);
+        // None: the pool goes by its own order at once, not after the wait
+        // an empty answer would cost it.
+        if (offers.empty()) return std::nullopt;
+        return offers;
+      };
+    }
+    default_pool_->SetEvictionCandidateSource(std::move(source), /*in_process=*/true);
+  } else if (hooks.candidates) {
+    MORI_UMBP_INFO(
+        "[PoolClient] local eviction candidates ignored: this node's victims are ranked by the "
+        "master");
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 //  External KV
 // ---------------------------------------------------------------------------

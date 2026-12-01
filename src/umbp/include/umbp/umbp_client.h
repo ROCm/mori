@@ -157,6 +157,12 @@ class IUMBPClient {
   /// monitoring: 0 where unsupported, or from an older server.
   virtual size_t BatchRemove(const std::vector<std::string>& /*keys*/) { return 0; }
 
+  /// Install (or, with empty functions, remove) the hooks above on this
+  /// node's store.  False where there is no store in this process to hook: a
+  /// client that forwards to a server.  The functions must stay callable
+  /// until they are replaced or the client is closed.
+  virtual bool SetLocalEvictionHooks(LocalEvictionHooks /*hooks*/) { return false; }
+
   // ---- Lifecycle ----
 
   /// Remove all stored entries.  Returns true when the empty state is

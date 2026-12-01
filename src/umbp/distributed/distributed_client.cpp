@@ -368,6 +368,13 @@ size_t DistributedClient::BatchRemove(const std::vector<std::string>& keys) {
   return pool_client_->BatchRemove(keys);
 }
 
+bool DistributedClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
+  if (closing_) return false;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return false;
+  return pool_client_->SetLocalEvictionHooks(std::move(hooks));
+}
+
 // ---------------------------------------------------------------------------
 // RegisterMemory / DeregisterMemory
 // ---------------------------------------------------------------------------
