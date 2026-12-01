@@ -192,9 +192,16 @@ class PeerPool {
                                               const std::vector<ObjectExtent>* extents = nullptr);
   // Existence only, in request order. Cheaper than BatchResolve, which
   // heap-copies the page vector of every key it finds -- work an existence
-  // check discards. Takes no read lease, but renews recency: a client looks
-  // keys up to load them next, and evicting them in between fails that load.
+  // check discards. Changes nothing.
   std::vector<bool> BatchContains(const std::vector<std::string>& keys);
+  // BatchContains for keys a client means to read next: leases what it finds
+  // for UMBP_LOOKUP_LEASE_MS, since evicting a key between the lookup and the
+  // read fails that read.  Recency stays put: a lookup asks about more than
+  // the client reads (a hybrid model asks for its state at every boundary and
+  // reads one), and renewing all of it would keep what is never read over
+  // what is.  A medium that takes no lookup lease (SSD) renews instead.  With
+  // UMBP_LOOKUP_LEASE_MS=0 this is BatchContains.
+  std::vector<bool> Lookup(const std::vector<std::string>& keys);
   // Copies keys held on SSD into DRAM of the same tier, else of a tier above, so
   // the coming read is served from DRAM. The SSD copy stays, and the oldest
   // prefetched copies are dropped past `budget_bytes`. Returns the keys copied.
@@ -282,6 +289,8 @@ class PeerPool {
     uint64_t page_size = 0;
     uint64_t size = 0;
   };
+  // BatchContains, or with `lease` Lookup.
+  std::vector<bool> FindKeys(const std::vector<std::string>& keys, bool lease);
   // See the definition: the source GPU's HBM backend first, among equals.
   void PreferSourceDevice(int device, std::vector<uint32_t>* order) const;
   struct PendingPlacement {
@@ -388,6 +397,8 @@ class PeerPool {
   TransferEngine* transfer_engine_;
   std::shared_ptr<const LogicalTierGraph> tier_graph_;
   TierTransitionExecutor transition_executor_;
+  // UMBP_LOOKUP_LEASE_MS, read once per pool; zero turns lookup leases off.
+  const std::chrono::milliseconds lookup_lease_ttl_;
   // Only watermark-driven offload consumes recency order. On-evict policies
   // name their victim explicitly, and non-tiered pools never read the LRU.
   bool track_access_order_ = false;

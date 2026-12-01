@@ -1122,6 +1122,12 @@ class FakeStore final : public BackingStore {
     return found;
   }
 
+  std::vector<bool> Lookup(const std::string& space,
+                           const std::vector<std::string>& keys) override {
+    ++probe_lookups;
+    return Contains(space, keys);
+  }
+
   // The store evicts `key`, in whichever space it is.
   void Drop(const std::string& key) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1168,6 +1174,8 @@ class FakeStore final : public BackingStore {
   std::atomic<int> write_calls{0};
   std::atomic<int> read_calls{0};
   std::atomic<int> lookups{0};
+  // Of `lookups`, those a probe made, which may keep the keys for a later read.
+  std::atomic<int> probe_lookups{0};
   std::atomic<int> written{0};  // objects copied in; a key already there is not
   std::atomic<int> read{0};
   size_t largest_write = 0;
@@ -1377,6 +1385,7 @@ TEST_F(L1StoreTest, AProbeCountsWhatTheStoreHoldsAndCopiesNothing) {
   probe.probe_only = true;
   EXPECT_EQ(manager->Fetch("p1", {"a", "b", "c", "missing", "a"}, probe).available, 3u);
   EXPECT_EQ(store->lookups, 1) << "one lookup for the keys no pool holds";
+  EXPECT_EQ(store->probe_lookups, 1) << "a probe asks as a lookup: its fetch may come later";
   EXPECT_EQ(store->read_calls, 0);
   // Keys the pools hold are not asked about at all.
   EXPECT_EQ(manager->Fetch("p1", {"c"}, probe).available, 1u);
@@ -1392,6 +1401,7 @@ TEST_F(L1StoreTest, AFetchTakesWhatPoolsHoldFromThemAndTheRestFromTheStore) {
   ASSERT_EQ(fetched.slots.size(), 2u);
   EXPECT_TRUE(Holds(1, fetched.slots[0], 1));
   EXPECT_TRUE(Holds(1, fetched.slots[1], 2));
+  EXPECT_EQ(store->probe_lookups, 0) << "a fetch reads at once and asks without a lookup's hold";
   EXPECT_EQ(fetched.copied_bytes, 2 * kSlotBytes);
   EXPECT_EQ(StatsOf("p1").loaded_slots, 1u);
   EXPECT_EQ(StatsOf("p0").served_out_slots, 1u);

@@ -5616,7 +5616,9 @@ bool PoolClient::Exists(const std::string& key) {
 
 size_t PoolClient::BatchPrefetch(const std::vector<std::string>& keys) {
   if (!initialized_ || default_pool_ == nullptr || config_.prefetch_budget_bytes == 0) return 0;
-  const auto here = default_pool_->BatchContains(keys);
+  // Keys about to be read: leased as a lookup's are.
+  const auto here =
+      LookupsLease() ? default_pool_->Lookup(keys) : default_pool_->BatchContains(keys);
   std::vector<std::string> local;
   std::vector<size_t> elsewhere;
   for (size_t i = 0; i < keys.size(); ++i) {
@@ -5644,7 +5646,23 @@ size_t PoolClient::BatchPrefetch(const std::vector<std::string>& keys) {
   return started;
 }
 
+bool PoolClient::LookupsLease() const {
+  // In the master mode the master picks DRAM's victims without knowing of
+  // leases: a key a lookup keeps leasing would be picked, refused and picked
+  // again, and eviction would stall.  There a lookup leases nothing, as
+  // before leases.
+  return !(master_client_ != nullptr && config_.eviction_mode == PeerEvictionMode::kMaster);
+}
+
 std::vector<bool> PoolClient::BatchExists(const std::vector<std::string>& keys) {
+  return ExistsInPool(keys, /*lease=*/true);
+}
+
+std::vector<bool> PoolClient::BatchContains(const std::vector<std::string>& keys) {
+  return ExistsInPool(keys, /*lease=*/false);
+}
+
+std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys, bool lease) {
   if (!initialized_ || keys.empty()) return std::vector<bool>(keys.size(), false);
 
   // Local-first: this node's own backends answer conclusively for the keys they
@@ -5656,11 +5674,12 @@ std::vector<bool> PoolClient::BatchExists(const std::vector<std::string>& keys) 
   std::vector<size_t> unknown_indices;
   if (config_.local_first) {
     // Containment, not resolution: this only needs to know whether the key is
-    // here. A resolve would heap-copy the page vector of every key it finds and
-    // renew a read lease on it, and every byte of that is discarded one line
-    // below.
+    // here. A resolve would heap-copy the page vector of every key it finds,
+    // and every byte of that is discarded one line below.  A lookup leases
+    // what it finds (PeerPool::Lookup); BatchContains changes nothing.
     if (default_pool_ != nullptr) {
-      const auto local = default_pool_->BatchContains(keys);
+      const auto local = lease && LookupsLease() ? default_pool_->Lookup(keys)
+                                                 : default_pool_->BatchContains(keys);
       for (size_t i = 0; i < keys.size() && i < local.size(); ++i) out[i] = local[i];
     }
     for (size_t i = 0; i < keys.size(); ++i) {

@@ -341,12 +341,29 @@ class MediumBackend : public MetricSource {
   // keys picked by recency alone can leave every segment partly live.
   virtual bool OwnsEvictionOrder() const { return false; }
 
-  // Renew these keys' recency without reading them: a client looked them up to
-  // load next, or used them from a faster cache of its own.  Recency is the
+  // Renew these keys' recency without reading them: a client used them from a
+  // faster cache of its own, or (on a medium without Lease) looked them up to
+  // read next.  Recency is the
   // only thing that moves: no lease, no read.  Keys move in the order given, so
   // the last is the most recent.  Returns how many are held here, a duplicate
   // counted each time; a medium that keeps no order returns 0.
   virtual size_t Touch(const std::vector<std::string>& /*keys*/) { return 0; }
+
+  // Keep these keys from eviction until `ttl` from now, leaving their recency
+  // alone: a client looked them up and loads some of them next.  A medium that
+  // keeps no leases renews their recency instead.
+  // Return the keys actually found, in input order. Leasing backends must
+  // confirm presence and acquire the lease atomically against eviction.
+  virtual std::vector<bool> Lease(const std::vector<std::string>& keys,
+                                  std::chrono::milliseconds /*ttl*/) {
+    auto found = BatchContains(keys);
+    std::vector<std::string> held;
+    for (size_t i = 0; i < keys.size() && i < found.size(); ++i) {
+      if (found[i]) held.push_back(keys[i]);
+    }
+    Touch(held);
+    return found;
+  }
 
   // ---- observability ----
   //
