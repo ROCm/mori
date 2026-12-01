@@ -1,0 +1,284 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Native L1 sharing across trays &mdash; MORI development (797896f9) documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=860f6611"></script>
+      <script src="../_static/doctools.js?v=9bcbadda"></script>
+      <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="MORI-VIZ (Visualizer)" href="../PROFILER.html" />
+    <link rel="prev" title="UMBP transfer calibration" href="../umbp-calibration.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search"  style="background: #C00000" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            MORI
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Install MORI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quickstart.html">Quickstart</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-EP</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../MORI-EP-GUIDE.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ep_backends.html">Choosing an API and backend</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../MORI-EP-BENCHMARK.html">Benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../EPv2_PERF.html">V1 vs V2 inter-node performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../rdma_bandwidth_utilization.html">RDMA bandwidth in the kernels</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-FUSED</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../MORI-CCO-FUSED-OPS-GUIDE.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../fused-gemm-ar.html">GEMM + all-reduce</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../fused-gemm-rs.html">GEMM + reduce-scatter</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../fused-gemm-a2a.html">GEMM + all-to-all</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../fused-gemm-ag.html">GEMM + all-gather</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../fused-ag-gemm.html">All-gather + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../fused-a2a-gemm.html">All-to-all + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../MORI-SHMEM-GUIDE.html">SHMEM guide</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-CCO</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../MORI-CCO-GUIDE.html">CCO guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../cco-device-api.html">Device API for FlyDSL and Triton</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../cco-examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../cco-benchmarks.html">Benchmarks</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-IO</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../MORI-IO-GUIDE.html">IO guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../MORI-IO-BENCHMARK.html">Benchmark</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-UMBP</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../umbp-overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp-configuration.html">Configuration and environment variables</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp-kv-indexer-export.html">KV indexer export</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp-monitoring.html">Monitoring</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp-simulation.html">Simulation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp-calibration.html">Calibration</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Native L1 sharing across trays</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#deployment">Deployment</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#ownership-and-shutdown">Ownership and shutdown</a></li>
+</ul>
+</li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Tools</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../PROFILER.html">MORI-VIZ kernel profiler</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../api/communication.html">Communication APIs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/profiler.html">Profiler API</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/umbp.html">UMBP master client</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developer Guides</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../MORI_JIT_ARCHITECTURE.html">JIT compilation framework</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../MORI_JIT_V2_DESIGN.html">JIT v2 (in Chinese)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../MORI-UMBP-SINGLE-NODE-GUIDE.html">UMBP single-node smoke test</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu"  style="background: #C00000" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">MORI</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Native L1 sharing across trays</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../_sources/umbp/native-l1-cross-tray.md.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="native-l1-sharing-across-trays">
+<h1>Native L1 sharing across trays<a class="headerlink" href="#native-l1-sharing-across-trays" title="Link to this heading"></a></h1>
+<p>Built on <a class="reference external" href="https://github.com/ROCm/mori/pull/1045">MORI #1045</a>, with
+<a class="reference external" href="https://github.com/ROCm/ATOM/pull/3828">ATOM #3828</a>. The consumer imports the
+owner’s FABRIC HBM and copies directly into its held KV slots. gRPC carries
+metadata; there is no staging buffer, lower tier, or persistent mapping cache.
+Local sharing runs first; peers extend the prefix in windows of up to 128 keys.
+Each window selects one peer and is pinned, copied and released before the next
+window. Peer discovery stops at the first valid full-window hit. Fetch stops at
+an incomplete window, an unrecovered read/copy failure, or an unconfirmed release,
+returning the confirmed prefix unless completion is unknown.
+Probe-only Fetch counts the same windowed prefix without acquiring read pins.
+Limits are eight peers, 64 layout regions, and serialized mapping/copy operations.
+FABRIC pools have one part; an Attach with <code class="docutils literal notranslate"><span class="pre">num_parts</span> <span class="pre">&gt;</span> <span class="pre">1</span></code> is rejected before
+importing or replacing memory. The default IPC service supports multi-part pools.
+<code class="docutils literal notranslate"><span class="pre">UMBP_L1_PEER_SOURCE=0</span></code> disables both local pool sharing and cross-tray peer reads.</p>
+<p>Probe-only Fetch saves one first-remote-window hint per destination pool. Fetch
+consumes it only when its current window fits the proved key prefix; AcquireRead
+still resolves and pins current data. A stale or rejected hint can retry discovery
+once, after confirming that no copy was submitted and the grant was released (or
+the new owner rejected the old incarnation before granting). An unconfirmed
+release or unknown copy completion never retries discovery or copying.
+Drained ReleaseRead itself can retry in the background as described below.
+Concurrent requests can replace
+the hint, reducing its hit rate without bypassing read validation.</p>
+<section id="deployment">
+<h2>Deployment<a class="headerlink" href="#deployment" title="Link to this heading"></a></h2>
+<p>Both trays need HIP FABRIC GPUs in the same active vPOD/fabric domain. Workers,
+services and peers must belong to the same trust domain: gRPC is insecure and
+does not authenticate callers. Exported descriptors grant access to the whole
+backing allocation, not just the slots in a read grant. Keep unrelated tenant
+data out of that allocation and restrict endpoint access to trusted peers.
+Current FABRIC mappings are read-write. Internal interface binding does not
+authenticate callers; even client-side read-only mappings would not isolate
+tenants because a descriptor holder controls its own mappings.</p>
+<p>GPU ordinals and visibility must match between each worker and its service.
+Install matching MORI Python and native packages on all workers and services
+(<code class="docutils literal notranslate"><span class="pre">NATIVE_L1_FABRIC_VERSION=2</span></code>); #1045 alone lacks the FABRIC helper APIs.
+Rebuild both clients and services after this main integration: Attach preserves
+main’s <code class="docutils literal notranslate"><span class="pre">part</span></code> / <code class="docutils literal notranslate"><span class="pre">num_parts</span></code> wire fields and uses field 9 for <code class="docutils literal notranslate"><span class="pre">external_kind</span></code>.
+Python callers should pass <code class="docutils literal notranslate"><span class="pre">external_kind</span></code> and <code class="docutils literal notranslate"><span class="pre">timeout_ms</span></code> by keyword; the
+positional Attach and Commit arguments retain main’s part indices.
+The worker also requires the MORI-IO allocator and PyTorch MemPool support.
+Only arenas allocated through MORI-IO <code class="docutils literal notranslate"><span class="pre">FabricMalloc</span></code> / <code class="docutils literal notranslate"><span class="pre">make_fabric_mem_pool</span></code>
+are supported: one exportable allocation handle mapped at offset zero.
+Arbitrary VMM arenas, including expandable segments or arenas assembled from
+multiple allocation handles, are unsupported.
+Use one compatible HIP runtime for PyTorch, MORI-IO and native L1 within each
+worker process; mixing SDK core and devel libraries can break GPU discovery.</p>
+<p>In a configured ROCm build, enable <code class="docutils literal notranslate"><span class="pre">BUILD_IO</span></code>, <code class="docutils literal notranslate"><span class="pre">BUILD_UMBP</span></code>, and
+<code class="docutils literal notranslate"><span class="pre">BUILD_UMBP_L1_PYTHON</span></code>, with <code class="docutils literal notranslate"><span class="pre">GPU_TARGETS</span></code> set for the deployed GPUs, for example
+<code class="docutils literal notranslate"><span class="pre">gfx1250</span></code> or <code class="docutils literal notranslate"><span class="pre">gfx942;gfx1250</span></code>. The build compiles each architecture separately
+with <code class="docutils literal notranslate"><span class="pre">--no-gpu-bundle-output</span></code> to produce a loadable device ELF directly.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cmake<span class="w"> </span>--build<span class="w"> </span>/path/to/build<span class="w"> </span>--target<span class="w"> </span>mori_umbp_l1<span class="w"> </span>mori_fabric_copy_kernel
+<span class="nb">export</span><span class="w"> </span><span class="nv">PYTHONPATH</span><span class="o">=</span><span class="s2">"/path/to/build/src/umbp</span><span class="si">${</span><span class="nv">PYTHONPATH</span><span class="p">:+:</span><span class="nv">$PYTHONPATH</span><span class="si">}</span><span class="s2">"</span>
+<span class="c1"># Tray A, using example internal addresses and gfx1250 GPUs.</span>
+python<span class="w"> </span>tools/umbp_l1_fabric_server.py<span class="w"> </span>--listen<span class="w"> </span><span class="m">10</span>.0.0.10:29620<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--peer<span class="w"> </span><span class="m">10</span>.0.0.11:29620<span class="w"> </span>--kernel<span class="w"> </span>/path/to/build/lib/fabric_copy.gfx1250.hsaco
+<span class="c1"># Tray B.</span>
+python<span class="w"> </span>tools/umbp_l1_fabric_server.py<span class="w"> </span>--listen<span class="w"> </span><span class="m">10</span>.0.0.11:29620<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--peer<span class="w"> </span><span class="m">10</span>.0.0.10:29620<span class="w"> </span>--kernel<span class="w"> </span>/path/to/build/lib/fabric_copy.gfx1250.hsaco
+</pre></div>
+</div>
+<p>Adjust addresses and paths to the deployment. Select the local GPU architecture’s
+<code class="docutils literal notranslate"><span class="pre">lib/fabric_copy.&lt;arch&gt;.hsaco</span></code> explicitly with <code class="docutils literal notranslate"><span class="pre">--kernel</span></code>; manual unbundling is
+unnecessary. FABRIC mode requires the kernel and never falls back to HIP memcpy.
+The service is L1-only; no tier server is needed.</p>
+<p>Configure ATOM <code class="docutils literal notranslate"><span class="pre">umbp_pool</span></code> with <code class="docutils literal notranslate"><span class="pre">transport:</span> <span class="pre">&quot;fabric&quot;</span></code>, the local service
+<code class="docutils literal notranslate"><span class="pre">address</span></code>, a unique <code class="docutils literal notranslate"><span class="pre">node_id</span></code> per tray, and a common explicit <code class="docutils literal notranslate"><span class="pre">group</span></code>.
+Each engine needs a distinct namespace. Group members must match the model
+revision, KV/hash conventions, block size, layer/shard layout, and speculative
+configuration; equal region sizes alone are insufficient. IPC remains the default.</p>
+</section>
+<section id="ownership-and-shutdown">
+<h2>Ownership and shutdown<a class="headerlink" href="#ownership-and-shutdown" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">NativeL1Memory</span></code> allocates and zeroes the final KV arena inside the worker and
+owns its allocator, descriptor, registration, and Detach. ATOM supplies layout,
+slots, and write progress. Keep the helper alive while any arena view is in use:</p>
+<p>Use <code class="docutils literal notranslate"><span class="pre">allocate(nbytes,</span> <span class="pre">device)</span></code> and <code class="docutils literal notranslate"><span class="pre">bind_layout(arena,</span> <span class="pre">num_slots,</span> <span class="pre">regions)</span></code>;
+each region is a <code class="docutils literal notranslate"><span class="pre">(byte</span> <span class="pre">offset,</span> <span class="pre">unit</span> <span class="pre">size)</span></code> pair. Stop admission/local writes
+and confirm peer drain before <code class="docutils literal notranslate"><span class="pre">close()</span></code> or releasing views.</p>
+<p>Owner Commit confirms writes; AcquireRead pins current source slots and
+destination writers prevent reuse. Incarnation and operation IDs fence stale
+or replayed requests. ReleaseRead unpins only after confirmed completion or
+no submitted work. Full descriptor identity, range and allocation-level alias
+checks remain enforced despite descriptor deduplication and copy coalescing.</p>
+<p>Unknown completion retains mappings, pins, destinations, and the worker’s arena;
+ATOM stops serving after a FABRIC Fetch exception. A failed <code class="docutils literal notranslate"><span class="pre">close()</span></code> retains
+memory and requires Detach from the original service incarnation. Propagate
+that failure and keep owners/services alive until drain is confirmed. The
+busy-pool wait is bounded to two seconds; timeout never permits memory reuse.
+Python references cannot protect HBM after process exit.</p>
+<p>Read admission uses owner-issued epochs. After an epoch ends, delayed AcquireRead
+requests from it are rejected and released receipts can be reclaimed; active
+grants remain pinned until ReleaseRead confirms drain. Each service retains at
+most 65,536 active receipts and current-epoch tombstones.</p>
+<p>After confirmed drain or no submitted work, a failed ReleaseRead stops that Fetch
+and is retried in the background with bounded pending records and capped backoff.
+Retries end on acknowledgement or owner incarnation change. Unknown completion
+is never released automatically; consumer crashes still require coordinated
+drain and recovery.
+<code class="docutils literal notranslate"><span class="pre">UMBP_L1_KEEP_COPIES</span></code> is local to each PoolManager.
+Remote copies log <code class="docutils literal notranslate"><span class="pre">[L1Peer]</span> <span class="pre">fabric</span> <span class="pre">completed</span></code> and count at the destination;
+source <code class="docutils literal notranslate"><span class="pre">served_out_slots</span></code> counts local copies only.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="../umbp-calibration.html" class="btn btn-neutral float-left" title="UMBP transfer calibration" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../PROFILER.html" class="btn btn-neutral float-right" title="MORI-VIZ (Visualizer)" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, AMD.
+      <span class="lastupdated">Last updated on 2026-12-01.
+      </span></p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
