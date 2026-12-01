@@ -1782,9 +1782,9 @@ enum ccoSdmaOptFlags : uint32_t {
 //
 // Every run holds at least two packets. On MI355X the engine stops for good when doorbells from
 // different waves each cover a single packet, which is what single-lane signal-less puts from two
-// workgroups produce. A lone COPY is therefore posted as two halves (a second COPY costs about as
-// much as a few bytes of copy, while a NOP behind a COPY makes the engine drain it, ~1.3 us); any
-// other lone packet gets one trailing NOP dword.
+// workgroups produce. A lone COPY or 2D COPY is therefore posted as two halves (a second copy costs
+// little, while a NOP behind a copy makes the engine drain it, ~2 us); a lone POLL or broadcast gets
+// one trailing NOP dword.
 constexpr uint64_t CCO_SDMA_COPY_BYTES = sizeof(CCO_SDMA_PKT_COPY_LINEAR);
 constexpr uint64_t CCO_SDMA_NOP_BYTES = sizeof(uint32_t);
 constexpr uint64_t CCO_SDMA_ATOMIC_BYTES = sizeof(CCO_SDMA_PKT_ATOMIC);
@@ -1890,6 +1890,28 @@ struct ccoSdmaRect {
   uint32_t widthBytes;
   uint32_t height;
 };
+
+// Two rectangles covering `r`: top and bottom rows, or for a single row the left and right parts
+// split at a 16 B boundary. False when `r` is too small to split.
+inline __device__ bool ccoSdmaSplit2D(const ccoSdmaRect& r, ccoSdmaRect (&out)[2]) {
+  out[0] = r;
+  out[1] = r;
+  if (r.height >= 2) {
+    const uint32_t top = r.height / 2;
+    out[0].height = top;
+    out[1].height = r.height - top;
+    out[1].src = static_cast<char*>(r.src) + static_cast<size_t>(top) * r.srcPitch;
+    out[1].dst = static_cast<char*>(r.dst) + static_cast<size_t>(top) * r.dstPitch;
+    return true;
+  }
+  const uint32_t left = (r.widthBytes / 2) & ~15u;
+  if (left == 0) return false;
+  out[0].widthBytes = left;
+  out[1].widthBytes = r.widthBytes - left;
+  out[1].src = static_cast<char*>(r.src) + left;
+  out[1].dst = static_cast<char*>(r.dst) + left;
+  return true;
+}
 
 inline __device__ void ccoSdmaWriteCopy2D(uint32_t* queueBuf, uint64_t at, const ccoSdmaRect& r) {
   ccoSdmaWritePacket(queueBuf, at,
@@ -2325,13 +2347,23 @@ inline __device__ void ccoSdmaPut2DThread(const ccoSdmaRect& rect,
       const unsigned myIdx = impl::waveLanesBelow(group);
 
       ccoSdmaQueueDeviceHandle handle = *impl::global(shared);
+      // A lone rectangle goes out as two halves (a NOP behind a 2D COPY drains it, ~2 us); only one
+      // too small to split gets the NOP.
       const bool lone = kSigBytes == 0 && cnt == 1;
-      const uint64_t runBytes = cnt * CCO_SDMA_2D_BYTES + kSigBytes + (lone ? CCO_SDMA_NOP_BYTES : 0);
+      ccoSdmaRect halves[2] = {rect, rect};
+      const bool split = lone && ccoSdmaSplit2D(rect, halves);
+      const uint64_t runBytes = cnt * CCO_SDMA_2D_BYTES + kSigBytes +
+                                (split ? CCO_SDMA_2D_BYTES : lone ? CCO_SDMA_NOP_BYTES : 0);
       uint64_t base = (myIdx == 0) ? handle.ReserveSlot(runBytes, shared) : 0;
       base = impl::waveBcastLane(base, probe);  // the leader is the probe lane
 
-      ccoSdmaWriteCopy2D(handle.queueBuf, base + myIdx * CCO_SDMA_2D_BYTES, rect);
-      if (lone) ccoSdmaWriteNop(handle.queueBuf, base + CCO_SDMA_2D_BYTES);
+      if (split) {
+        ccoSdmaWriteCopy2D(handle.queueBuf, base, halves[0]);
+        ccoSdmaWriteCopy2D(handle.queueBuf, base + CCO_SDMA_2D_BYTES, halves[1]);
+      } else {
+        ccoSdmaWriteCopy2D(handle.queueBuf, base + myIdx * CCO_SDMA_2D_BYTES, rect);
+        if (lone) ccoSdmaWriteNop(handle.queueBuf, base + CCO_SDMA_2D_BYTES);
+      }
       if (myIdx == cnt - 1)
         ccoSdmaWriteSignals<localSignal, remoteSignal>(
             handle.queueBuf, base + cnt * CCO_SDMA_2D_BYTES, localTarget, remoteTarget);
