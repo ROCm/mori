@@ -1091,7 +1091,7 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
   return out;
 }
 
-std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys) {
+std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys, bool lease) {
   std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   std::vector<bool> out(keys.size(), false);
   if (keys.empty()) return out;
@@ -1120,8 +1120,9 @@ std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys) 
     for (size_t i : pending) batch.push_back(keys[i]);
 
     // With the lease off a lookup changes nothing, on any medium.
-    const auto hits = lookup_lease_ttl_.count() > 0 ? backend->Lease(batch, lookup_lease_ttl_)
-                                                    : backend->BatchContains(batch);
+    const auto hits = lease && lookup_lease_ttl_.count() > 0
+                          ? backend->Lease(batch, lookup_lease_ttl_)
+                          : backend->BatchContains(batch);
     still_missing.clear();
     for (size_t j = 0; j < pending.size(); ++j) {
       if (j < hits.size() && hits[j]) {

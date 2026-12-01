@@ -5276,6 +5276,14 @@ size_t PoolClient::BatchPrefetch(const std::vector<std::string>& keys) {
 }
 
 std::vector<bool> PoolClient::BatchExists(const std::vector<std::string>& keys) {
+  return ExistsInPool(keys, /*lease=*/true);
+}
+
+std::vector<bool> PoolClient::BatchContains(const std::vector<std::string>& keys) {
+  return ExistsInPool(keys, /*lease=*/false);
+}
+
+std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys, bool lease) {
   if (!initialized_ || keys.empty()) return std::vector<bool>(keys.size(), false);
 
   // Local-first: this node's own backends answer conclusively for the keys they
@@ -5291,7 +5299,7 @@ std::vector<bool> PoolClient::BatchExists(const std::vector<std::string>& keys) 
     // renew a read lease on it, and every byte of that is discarded one line
     // below.
     if (default_pool_ != nullptr) {
-      const auto local = default_pool_->BatchContains(keys);
+      const auto local = default_pool_->BatchContains(keys, lease);
       for (size_t i = 0; i < keys.size() && i < local.size(); ++i) out[i] = local[i];
     }
     for (size_t i = 0; i < keys.size(); ++i) {

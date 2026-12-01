@@ -85,7 +85,8 @@ class ClientL1BackingStore final : public l1::BackingStore {
     std::vector<std::string> store_keys;
     store_keys.reserve(keys.size());
     for (const std::string& key : keys) store_keys.push_back(L1StoreKey(space, key));
-    return client_->BatchExists(store_keys);
+    // Not a lookup: a fetch reads at once, a probe never, so nothing to lease.
+    return client_->BatchContains(store_keys);
   }
 
  private:

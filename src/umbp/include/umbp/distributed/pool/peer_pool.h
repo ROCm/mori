@@ -137,9 +137,9 @@ class PeerPool {
   // load.  Recency stays put: a lookup asks about more than the client loads
   // (a hybrid model asks for its state at every boundary and loads one), and
   // renewing all of it would keep what is never read over what is.  A medium
-  // without leases (SSD) renews instead.  With UMBP_LOOKUP_LEASE_MS=0 a lookup
-  // changes nothing on any medium.
-  std::vector<bool> BatchContains(const std::vector<std::string>& keys);
+  // without leases (SSD) renews instead.  With `lease` false, or with
+  // UMBP_LOOKUP_LEASE_MS=0, a lookup changes nothing on any medium.
+  std::vector<bool> BatchContains(const std::vector<std::string>& keys, bool lease = true);
   // Copies keys held on SSD into DRAM of the same tier, else of a tier above, so
   // the coming read is served from DRAM. The SSD copy stays, and the oldest
   // prefetched copies are dropped past `budget_bytes`. Returns the keys copied.
