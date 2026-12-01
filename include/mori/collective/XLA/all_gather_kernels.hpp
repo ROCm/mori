@@ -116,8 +116,8 @@ __device__ __forceinline__ void PullCopyInterleaved(size_t bytes, SrcDstFn srcDs
 
 // Single-block, compute-free all-gather of a tuple of up to CopyTuple::Size
 // buffers. Entry i:
-//   tuple.send[i]  : raw symmetric-heap pointer, my shard of tuple.bytes[i] bytes
-//   tuple.recv[i]  : raw symmetric-heap pointer, npes*tuple.bytes[i] bytes (all shards)
+//   tuple.p[i].send  : raw symmetric-heap pointer, my shard of tuple.p[i].bytes bytes
+//   tuple.p[i].recv  : raw symmetric-heap pointer, npes*tuple.p[i].bytes bytes (all shards)
 //
 // SDMA scatters every entry's shard into every peer's recv[i][myPe] slot
 // (self included). Per peer all entries go onto one in-order queue, trailed by
@@ -144,7 +144,7 @@ __global__ void AllGatherPushKernel(int myPe, int npes, CopyTuple tuple,
     // A start-only launch is the timing base; its done launch records t0.
     MORI_PT_IF(
       size_t tupleBytes = 0;
-      for (int i = 0; i < tuple.n; i++) tupleBytes += tuple.bytes[i];
+      for (int i = 0; i < tuple.n; i++) tupleBytes += tuple.p[i].bytes;
       PtShape(PushTimingKind::kAllGather, npes, 1, tupleBytes, Flags == kAsyncStart);
       if constexpr (Flags == kAsyncStart) PT().tStart = tEntry;
     )
