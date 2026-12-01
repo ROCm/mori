@@ -107,6 +107,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   ccoDevComm dc{};
   if (ccoDevCommCreate(comm, &reqs, &dc) != 0) return 1;
   int fails = 0;
+  if (dc.sdma.sdmaNumQueue == 0) printf("[rank %d] SKIP: no SDMA queues (set MORI_ENABLE_SDMA=1)\n", rank);
   const int rounds = getenv("ORDER_ROUNDS") ? atoi(getenv("ORDER_ROUNDS")) : 2000;
   unsigned long long* stale = nullptr;
   HIP_CHECK(hipMalloc(&stale, 8));
