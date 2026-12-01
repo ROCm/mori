@@ -1142,8 +1142,9 @@ TEST(StandaloneShmIpcTest, DisablingKeyHandlesAlsoStopsTheServerRemembering) {
 }
 
 // The recency hint crosses the process boundary and reaches the server's
-// paged medium, whose order an embedded deployment tracks for local eviction.
-TEST(StandaloneShmIpcTest, BatchTouchCountsTheKeysTheServerHolds) {
+// paged medium, whose order an embedded deployment tracks for local eviction;
+// the checked touch also answers, per key, what the server still holds.
+TEST(StandaloneShmIpcTest, TouchesReachTheServerAndTheCheckAnswersPerKey) {
   const std::string address =
       "unix:///tmp/umbp_standalone_touch_" + std::to_string(getpid()) + ".grpc.sock";
   const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
@@ -1178,6 +1179,9 @@ TEST(StandaloneShmIpcTest, BatchTouchCountsTheKeysTheServerHolds) {
 
   EXPECT_EQ(client->BatchTouch({"touch-a", "touch-missing", "touch-b"}), 2u);
   EXPECT_EQ(client->BatchTouch({}), 0u);
+  EXPECT_EQ(client->BatchTouchAndCheck({"touch-a", "touch-missing", "touch-b"}),
+            (std::vector<bool>{true, false, true}));
+  EXPECT_TRUE(client->BatchTouchAndCheck({}).empty());
   // A touch is not a read and does not change what exists.
   EXPECT_EQ(client->BatchExists({"touch-a", "touch-missing"}), (std::vector<bool>{true, false}));
 

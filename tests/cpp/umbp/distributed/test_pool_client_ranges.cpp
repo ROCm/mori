@@ -629,6 +629,20 @@ TEST_F(PoolClientRangesTest, LocalCopyOnlyRegistrationServesRangesAndSharesOnePl
   caller_->DeregisterMemory(dst.data());
 }
 
+// A checked touch answers for the whole pool, as a lookup does: a key only a
+// peer holds exists, so a reader about to fetch it from that peer goes ahead.
+TEST_F(PoolClientRangesTest, TouchAndCheckAnswersForKeysOnlyAPeerHolds) {
+  std::vector<char> object(kObjectSize, 0x3c);
+  PutLocalReplica(caller_.get(), "checked-local", object);
+  PutLocalReplica(target_.get(), "checked-remote", object);
+  target_->Master().FlushHeartbeat();
+  caller_->Master().FlushHeartbeat();
+  ASSERT_TRUE(WaitForExists(caller_.get(), "checked-remote"));
+  EXPECT_EQ(caller_->BatchTouchAndCheck({"checked-local", "checked-remote", "checked-missing"}),
+            (std::vector<bool>{true, true, false}));
+  EXPECT_TRUE(caller_->BatchTouchAndCheck({}).empty());
+}
+
 TEST_F(PoolClientRangesTest, InvalidRangesFailWithoutPublishing) {
   std::vector<char> src(kObjectSize, 0x5a);
   std::vector<std::string> keys = {"range-gap", "range-overlap"};

@@ -218,6 +218,9 @@ class PoolClient {
   // node's media.  In the master eviction modes the keys also join the local
   // reads reported to the master.  Never contacts another peer.
   size_t BatchTouch(const std::vector<std::string>& keys);
+  // IUMBPClient::BatchTouchAndCheck: BatchTouch, then BatchExists, or empty
+  // when the master could not answer for the keys this node does not hold.
+  std::vector<bool> BatchTouchAndCheck(const std::vector<std::string>& keys);
 
   // IUMBPClient::SetLocalEvictionHooks, on this node's pool.  The drop hooks
   // always apply; `candidates` only where this node chooses its own victims
@@ -280,6 +283,9 @@ class PoolClient {
   enum class PutEntryOutcome { kFailed, kSucceeded, kAlreadyExists };
 
  private:
+  // BatchExists into `answer`; false when the master lookup for the keys this
+  // node does not hold failed, which leaves them false.
+  bool ExistsInPool(const std::vector<std::string>& keys, std::vector<bool>* answer);
   PoolClientConfig config_;
   std::shared_ptr<PoolPlatform> platform_;
   std::atomic<bool> initialized_{false};

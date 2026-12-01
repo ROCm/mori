@@ -146,7 +146,9 @@ class IUMBPClient {
   /// on the next heartbeat, unordered; otherwise copies on other nodes are
   /// unaffected.  Returns the copies moved on this node, a duplicate key
   /// counted each time: 0 where no medium here moves them (DRAM in the
-  /// `master` mode), or from an older server.
+  /// `master` mode), or from an older server.  Not an existence check, and
+  /// asks nobody whether the keys exist: a caller about to read keys calls
+  /// BatchTouchAndCheck.
   virtual size_t BatchTouch(const std::vector<std::string>& /*keys*/) { return 0; }
 
   /// Install (or, with empty functions, remove) the hooks above on this
@@ -154,6 +156,19 @@ class IUMBPClient {
   /// client that forwards to a server.  The functions must stay callable
   /// until they are replaced or the client is closed.
   virtual bool SetLocalEvictionHooks(LocalEvictionHooks /*hooks*/) { return false; }
+
+  /// For keys the caller is about to read, having looked them up: lookups
+  /// (BatchExists*) change nothing, since a caller looks up far more than it
+  /// reads.  Touches the keys as BatchTouch does, in the order given, then
+  /// answers per key whether it exists anywhere in the pool, as BatchExists
+  /// does (this node's media first, the master for the rest).  A key answered
+  /// false is gone since the lookup and must not be read.  The touch is a
+  /// recency hint, not a lease: a key eviction has already picked can still go
+  /// before the read.  Returns an empty vector where unknown (an older server,
+  /// a failed call), and the caller looks the keys up instead.
+  virtual std::vector<bool> BatchTouchAndCheck(const std::vector<std::string>& /*keys*/) {
+    return {};
+  }
 
   // ---- Lifecycle ----
 
