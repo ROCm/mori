@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CCO examples &mdash; MORI development (8e8c3343) documentation</title>
+  <title>CCO examples &mdash; MORI development (a6b9a61b) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=57b2e743"></script>
+      <script src="_static/documentation_options.js?v=8d83a7fd"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -260,7 +260,8 @@ examples.</p></li>
 </ul>
 <p>After <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">.</span></code> you do <strong>not</strong> need <code class="docutils literal notranslate"><span class="pre">PYTHONPATH</span></code> / <code class="docutils literal notranslate"><span class="pre">LD_LIBRARY_PATH</span></code> /
 <code class="docutils literal notranslate"><span class="pre">MORI_CCO_BC</span></code>: the shared libs are co-located in <code class="docutils literal notranslate"><span class="pre">site-packages/mori/</span></code> (RUNPATH
-<code class="docutils literal notranslate"><span class="pre">$ORIGIN</span></code>) and the FlyDSL device bitcode is JIT-compiled on first use.</p>
+<code class="docutils literal notranslate"><span class="pre">$ORIGIN</span></code>) and the device bitcode is built on first use (or ahead of time with
+<code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">-m</span> <span class="pre">mori.cco.device.aot</span></code>).</p>
 <p>The only env var needed at run time is the RDMA interface:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">MORI_SOCKET_IFNAME</span><span class="o">=</span>&lt;iface&gt;<span class="w">     </span><span class="c1"># e.g. enp159s0np0; see `ls /sys/class/net`</span>
 </pre></div>
@@ -395,7 +396,7 @@ node; LSA examples (02, 04, 05) ignore it. Each example prints <code class="docu
 <hr class="docutils" />
 <section id="run-the-triton-example">
 <h2>3. Run the Triton example<a class="headerlink" href="#run-the-triton-example" title="Link to this heading"></a></h2>
-<p>The Triton integration links <code class="docutils literal notranslate"><span class="pre">libmori_cco_device.bc</span></code> with code object version 5
+<p>The Triton integration links <code class="docutils literal notranslate"><span class="pre">libmori_cco_device.bc</span></code> and its NIC parameters
 and passes <code class="docutils literal notranslate"><span class="pre">DevCommHandle.ptr</span></code> / <code class="docutils literal notranslate"><span class="pre">RegisteredWindow.handle</span></code> into the kernel.</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># LSA</span>
 torchrun<span class="w"> </span>--standalone<span class="w"> </span>--nproc_per_node<span class="o">=</span><span class="m">2</span><span class="w"> </span><span class="se">\</span>

@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI JIT v2 &mdash; MORI development (8e8c3343) documentation</title>
+  <title>MORI JIT v2 &mdash; MORI development (a6b9a61b) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=57b2e743"></script>
+      <script src="_static/documentation_options.js?v=8d83a7fd"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -338,7 +338,7 @@ pip-install 时做的一份<strong>实拷贝</strong>，editable 安装下它优
 <p>发布无锁（抄 DeepEP）：编到 <code class="docutils literal notranslate"><span class="pre">tmp/&lt;uuid&gt;/</span></code> → 递归 fsync → 目录级 <code class="docutils literal notranslate"><span class="pre">rename</span></code>。抢输的删自己的、用赢家的
 ——赢家的内容一定字节相同，因为目录名就是内容哈希。</p>
 <p><code class="docutils literal notranslate"><span class="pre">&lt;arch&gt;_&lt;nic&gt;</span></code> 只为人读，正确性不依赖它，两者都已在摘要里。<strong>NIC 必须进 key</strong>：intranode LSA 不链
-NIC 相关的东西，但设备侧 GDA 会——<code class="docutils literal notranslate"><span class="pre">libmori_cco_device.bc</span></code> 本身就按 arch+NIC 现编。NIC 是进程级事实，
+NIC 相关的东西，但设备侧 GDA 会——<code class="docutils literal notranslate"><span class="pre">ccoGda&lt;P&gt;</span></code> 的 provider 由 NIC 宏选定。NIC 是进程级事实，
 读 <code class="docutils literal notranslate"><span class="pre">MORI_DEVICE_NIC</span></code>（与 CMake、<code class="docutils literal notranslate"><span class="pre">python/mori/jit/config.py</span></code> 同一个权威），不在 JIT 层另做探测。</p>
 <blockquote>
 <div><p><strong>纪律：凡是以二进制形式进入编译的东西，哈希它的字节，不是它的路径。</strong>

@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI CCO Guide &mdash; MORI development (8e8c3343) documentation</title>
+  <title>MORI CCO Guide &mdash; MORI development (a6b9a61b) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=57b2e743"></script>
+      <script src="_static/documentation_options.js?v=8d83a7fd"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -90,7 +90,8 @@
 <li class="toctree-l3"><a class="reference internal" href="#cco-ir-flydsl-and-triton">CCO IR (FlyDSL and Triton)</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="#layers">Layers</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#three-transports-three-models">Three transports, three models</a></li>
-<li class="toctree-l4"><a class="reference internal" href="#locate-the-bitcode">Locate the bitcode</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#the-bitcode-and-its-nic-parameters">The bitcode and its NIC parameters</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#build-the-bitcode-ahead-of-time">Build the bitcode ahead of time</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#host-setup">Host setup</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#triton">Triton</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#flydsl">FlyDSL</a></li>
@@ -407,11 +408,9 @@ Immediate <code class="docutils literal notranslate"><span class="pre">ccoGda&lt
 <h4>Layers<a class="headerlink" href="#layers" title="Link to this heading"></a></h4>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span>CCO_DEVICE_FUNCTIONS (one scalar ABI table, mori.cco.device)
   ├─ FlyDSL: mori.cco.device.flydsl   (DevComm / Window / Gda / Sdma handles)
-  │    └─ bitcode, code object v6
   └─ Triton: mori.ir.triton.cco       (DevComm / Window / Gda / Sdma namespaces)
-       └─ bitcode, code object v5
-            └─ libmori_cco_device.bc  (src/cco/device/cco_device_wrapper.cpp)
-                 └─ ccoGda&lt;P, Mode&gt;::put&lt;...&gt;() / ccoSdma::put&lt;...&gt;() / LSA pointers
+       └─ libmori_cco_device.bc + nic_&lt;name&gt;.ll  (src/cco/device/cco_device_wrapper.cpp)
+            └─ ccoGda&lt;P, Mode&gt;::put&lt;...&gt;() / ccoSdma::put&lt;...&gt;() / LSA pointers
 </pre></div>
 </div>
 <table class="docutils align-default">
@@ -422,19 +421,22 @@ Immediate <code class="docutils literal notranslate"><span class="pre">ccoGda&lt
 </thead>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">libmori_cco_device.bc</span></code></p></td>
-<td><p>LLVM bitcode with the <code class="docutils literal notranslate"><span class="pre">extern</span> <span class="pre">&quot;C&quot;</span></code> CCO device wrappers. Built per GPU arch, NIC and code object version</p></td>
+<td><p>LLVM bitcode with the <code class="docutils literal notranslate"><span class="pre">extern</span> <span class="pre">&quot;C&quot;</span></code> CCO device wrappers. One per GPU arch, for every NIC and both code object versions</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mori.cco.device.find_cco_bitcode(cov)</span></code></p></td>
-<td><p>Locate the bitcode (see below)</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">nic_&lt;mlx5|bnxt|ionic|ionic_ccqe&gt;.ll</span></code></p></td>
+<td><p>The NIC parameters of the bitcode, linked right after it (see below)</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mori.cco.device.CCO_DEVICE_FUNCTIONS</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mori.cco.device.find_cco_link_libs()</span></code></p></td>
+<td><p>Locate both, in link order (see below)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mori.cco.device.CCO_DEVICE_FUNCTIONS</span></code></p></td>
 <td><p>ABI metadata for the wrappers, shared by both frameworks</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mori.cco.device.flydsl</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mori.cco.device.flydsl</span></code></p></td>
 <td><p>FlyDSL bindings</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mori.ir.triton.cco</span></code></p></td>
-<td><p>Triton bindings. <code class="docutils literal notranslate"><span class="pre">get_extern_libs()</span></code> returns the <code class="docutils literal notranslate"><span class="pre">extern_libs</span></code> dict</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mori.ir.triton.cco</span></code></p></td>
+<td><p>Triton bindings. <code class="docutils literal notranslate"><span class="pre">get_extern_libs()</span></code> returns the <code class="docutils literal notranslate"><span class="pre">extern_libs</span></code> dict; <code class="docutils literal notranslate"><span class="pre">get_extern_libs(arch)</span></code> for a kernel Triton compiles for another arch than this machine’s GPU</p></td>
 </tr>
 </tbody>
 </table>
@@ -461,15 +463,40 @@ Immediate <code class="docutils literal notranslate"><span class="pre">ccoGda&lt
 </tbody>
 </table>
 </section>
-<section id="locate-the-bitcode">
-<h4>Locate the bitcode<a class="headerlink" href="#locate-the-bitcode" title="Link to this heading"></a></h4>
-<p><code class="docutils literal notranslate"><span class="pre">find_cco_bitcode()</span></code> resolves in this order:</p>
+<section id="the-bitcode-and-its-nic-parameters">
+<h4>The bitcode and its NIC parameters<a class="headerlink" href="#the-bitcode-and-its-nic-parameters" title="Link to this heading"></a></h4>
+<p>The NIC provider and ionic CCQE are not compiled into the bitcode. They are two constants it leaves undefined, and a small text module defines them. A kernel links both, the bitcode first:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">libmori_cco_device</span><span class="o">.</span><span class="n">bc</span>   <span class="n">nic_</span><span class="o">&lt;</span><span class="n">mlx5</span><span class="o">|</span><span class="n">bnxt</span><span class="o">|</span><span class="n">ionic</span><span class="o">|</span><span class="n">ionic_ccqe</span><span class="o">&gt;.</span><span class="n">ll</span>
+</pre></div>
+</div>
+<p>The kernel compiler then folds the wrappers down to the one provider, so the kernel is the same as with a bitcode built for that NIC. <code class="docutils literal notranslate"><span class="pre">find_cco_link_libs()</span></code> returns both paths. Only the GDA wrappers read the parameters, so the FlyDSL and Triton bindings link the second file only for a kernel that calls one. A kernel of the LSA and SDMA wrappers links the bitcode alone and is the same for every NIC; a kernel that links <code class="docutils literal notranslate"><span class="pre">nic_&lt;name&gt;.ll</span></code> is that NIC’s. A kernel cache keyed on what the kernel links therefore needs nothing else. Leaving the parameters out of a GDA kernel is a link error (<code class="docutils literal notranslate"><span class="pre">undefined</span> <span class="pre">symbol:</span> <span class="pre">__mori_cco_gda_provider</span></code>), never a kernel for the wrong NIC.</p>
+<p>The parameter module is chosen when the kernel is compiled. By default it is the one this machine’s host side uses. To compile kernels that run on another machine, name it:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">MORI_CCO_NIC</span><span class="o">=</span>ionic_ccqe<span class="w">    </span><span class="c1"># or mlx5, bnxt, ionic</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">MORI_CCO_NIC</span></code> selects only this file. It does not change what the host side or any other kernel detects, so a kernel compiled with a value that does not match the machine it runs on hangs.</p>
+<p>The bitcode is that of the arch the kernel is compiled for. The FlyDSL binding takes it from FlyDSL (<code class="docutils literal notranslate"><span class="pre">ARCH</span></code>, else <code class="docutils literal notranslate"><span class="pre">FLYDSL_GPU_ARCH</span></code>, else this machine’s GPU), so kernels compiled for several archs in one process each link their own. Other callers name it: <code class="docutils literal notranslate"><span class="pre">find_cco_link_libs(arch)</span></code>. With <code class="docutils literal notranslate"><span class="pre">build=False</span></code> the lookup never compiles and raises if no build exists.</p>
+</section>
+<section id="build-the-bitcode-ahead-of-time">
+<h4>Build the bitcode ahead of time<a class="headerlink" href="#build-the-bitcode-ahead-of-time" title="Link to this heading"></a></h4>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>mori.cco.device.aot<span class="w"> </span>--arch<span class="w"> </span>gfx942<span class="w"> </span>gfx950<span class="w"> </span>gfx1250
+</pre></div>
+</div>
+<p>This needs hipcc and no GPU or NIC, so it runs where an image is built. It writes into the installed package; with <code class="docutils literal notranslate"><span class="pre">--out</span> <span class="pre">DIR</span></code>, set <code class="docutils literal notranslate"><span class="pre">MORI_CCO_AOT_DIR=DIR</span></code> at run time. One bitcode is about 2.8 MB. <code class="docutils literal notranslate"><span class="pre">bash</span> <span class="pre">tools/build_cco_bitcode.sh</span></code> takes the same arguments and runs from a checkout, before mori is installed.</p>
+<p>The bitcode always holds the SDMA wrappers. Whether they can run depends on the host library: one built with <code class="docutils literal notranslate"><span class="pre">BUILD_CCO_SDMA=OFF</span></code> reports no SDMA queues.</p>
+<p>To ship it in a wheel, name the archs when the wheel is built:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">MORI_CCO_AOT_ARCHS</span><span class="o">=</span><span class="s1">'gfx942;gfx950;gfx1250'</span><span class="w"> </span>pip<span class="w"> </span>wheel<span class="w"> </span>--no-deps<span class="w"> </span>.
+</pre></div>
+</div>
+<p>A bitcode can be read only by an LLVM at least as new as the one that wrote it, and FlyDSL and Triton each bundle their own. So build it with the oldest ROCm in use: <code class="docutils literal notranslate"><span class="pre">MORI_CCO_AOT_ROCM_PATH</span></code> (or <code class="docutils literal notranslate"><span class="pre">--rocm-path</span></code>) names the ROCm whose hipcc compiles it, by default the one building the wheel. Each build records its toolchain in <code class="docutils literal notranslate"><span class="pre">toolchain.txt</span></code>, written last: a named toolchain keeps an existing build only if it made it, and a build missing a file is made again.</p>
+<p>A build already in <code class="docutils literal notranslate"><span class="pre">python/mori/cco/device/aot</span></code> for the same sources is kept, so the bitcode can also be made once with that ROCm and dropped into each wheel build. The wheel ships that directory as it is: a build of other sources or archs found there fails the wheel build. A wheel built without <code class="docutils literal notranslate"><span class="pre">MORI_CCO_AOT_ARCHS</span></code> ships none.</p>
+<p>It is the build that otherwise runs on first use. Both write <code class="docutils literal notranslate"><span class="pre">&lt;root&gt;/&lt;arch&gt;/&lt;key&gt;/</span></code>, where the key covers the sources the wrapper includes and the compile flags. <code class="docutils literal notranslate"><span class="pre">find_cco_link_libs()</span></code> resolves in this order:</p>
 <ol class="arabic simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">MORI_CCO_BC</span></code>: an explicit path</p></li>
-<li><p>JIT compile for the current GPU and NIC (cached in <code class="docutils literal notranslate"><span class="pre">~/.mori/jit</span></code>), unless <code class="docutils literal notranslate"><span class="pre">MORI_DISABLE_JIT</span></code> is set</p></li>
-<li><p>A prebuilt file next to the package, in <code class="docutils literal notranslate"><span class="pre">&lt;repo&gt;/lib</span></code> or in <code class="docutils literal notranslate"><span class="pre">&lt;repo&gt;/build*/lib</span></code>. To build one, run <code class="docutils literal notranslate"><span class="pre">bash</span> <span class="pre">tools/build_cco_bitcode.sh</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">MORI_CCO_BC</span></code>: an explicit bitcode. Its <code class="docutils literal notranslate"><span class="pre">nic_*.ll</span></code> are looked up next to it; a bitcode built for one NIC is linked alone</p></li>
+<li><p>A build made ahead of time: <code class="docutils literal notranslate"><span class="pre">MORI_CCO_AOT_DIR</span></code>, then the <code class="docutils literal notranslate"><span class="pre">aot</span></code> directory of the package. This needs no compiler</p></li>
+<li><p>The JIT cache (<code class="docutils literal notranslate"><span class="pre">~/.mori/jit</span></code>), building there on a miss unless <code class="docutils literal notranslate"><span class="pre">MORI_DISABLE_JIT</span></code> is set</p></li>
 </ol>
-<p>FlyDSL uses code object version 6. Triton uses version 5. The bindings pick the right one.</p>
+<p>Steps 2 and 3 take only a build whose key matches the installed sources. There is no unkeyed fallback: a bitcode of other sources does not fail to link, it corrupts memory.</p>
 </section>
 <section id="host-setup">
 <h4>Host setup<a class="headerlink" href="#host-setup" title="Link to this heading"></a></h4>

@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CCO device API → FlyDSL and Triton integration &mdash; MORI development (8e8c3343) documentation</title>
+  <title>CCO device API → FlyDSL and Triton integration &mdash; MORI development (a6b9a61b) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=57b2e743"></script>
+      <script src="_static/documentation_options.js?v=8d83a7fd"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -156,9 +156,9 @@ device implementation (<code class="docutils literal notranslate"><span class="p
 <h2>The layers (top → bottom)<a class="headerlink" href="#the-layers-top-bottom" title="Link to this heading"></a></h2>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span>CCO_DEVICE_FUNCTIONS (one scalar ABI table)
   ├─ FlyDSL: cco.DevComm(h).gda(0).put(...)
-  │    └─ link_extern(ffi(...), cov6 bitcode)
+  │    └─ link_extern(ffi(...), bitcode) + NIC parameters
   └─ Triton: mori.ir.triton.cco.gda_put_iw_inc(...)
-       └─ core.extern_elementwise(..., cov5 bitcode)
+       └─ core.extern_elementwise(..., bitcode) + NIC parameters
             └─ llvm.call @cco_gda_put__iw__inc
                  └─ ccoGda&lt;P, Mode&gt;::put&lt;...&gt;() / ccoSdma::put&lt;...&gt;()
 </pre></div>
@@ -200,14 +200,14 @@ device implementation (<code class="docutils literal notranslate"><span class="p
 <tr class="row-even"><td><p>u32 signal-slot accessors (peer flags, rank-private epochs)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">flydsl/signals.py</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>How the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> is located at runtime</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">python/mori/cco/device/bitcode.py</span></code> (<code class="docutils literal notranslate"><span class="pre">find_cco_bitcode</span></code>)</p></td>
+<tr class="row-odd"><td><p>How the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> and its NIC parameters are located</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">python/mori/cco/device/bitcode.py</span></code> (<code class="docutils literal notranslate"><span class="pre">find_cco_link_libs</span></code>)</p></td>
 </tr>
-<tr class="row-even"><td><p>How the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> is built (JIT, per arch+NIC+cov)</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">bitcode.py::_jit_compile</span></code> (reuses <code class="docutils literal notranslate"><span class="pre">mori.jit</span></code>)</p></td>
+<tr class="row-even"><td><p>How the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> is built (one per arch)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">bitcode.py::build_cco_bitcode</span></code>, on first use or ahead of time</p></td>
 </tr>
-<tr class="row-odd"><td><p>How to prebuild the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> manually</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">tools/build_cco_bitcode.sh</span></code></p></td>
+<tr class="row-odd"><td><p>How to build the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> ahead of time</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">-m</span> <span class="pre">mori.cco.device.aot</span> <span class="pre">--arch</span> <span class="pre">...</span></code> (from a checkout: <code class="docutils literal notranslate"><span class="pre">tools/build_cco_bitcode.sh</span></code>)</p></td>
 </tr>
 <tr class="row-even"><td><p>Runnable examples</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">examples/cco/python/03..06_flydsl_*</span></code></p></td>
@@ -238,8 +238,11 @@ lanes itself — enforced in both the wrapper and <code class="docutils literal 
 <li><p><strong>Concrete status returns.</strong> Side-effect wrappers return <code class="docutils literal notranslate"><span class="pre">int32</span></code> status 0.
 FlyDSL ignores it; Triton needs a concrete element return type for
 <code class="docutils literal notranslate"><span class="pre">extern_elementwise</span></code>, especially when an argument is a block value.</p></li>
-<li><p><strong>Provider fixed at build time</strong> via <code class="docutils literal notranslate"><span class="pre">CCO_GDA_BUILD_PROVIDER</span></code> (NIC macro) — one
-<code class="docutils literal notranslate"><span class="pre">ccoGda&lt;P,</span> <span class="pre">Mode&gt;</span></code> per NIC, same as the C++ kernels / shmem bitcode.</p></li>
+<li><p><strong>Provider and CCQE are link-time parameters.</strong> The bitcode builds
+<code class="docutils literal notranslate"><span class="pre">ccoGda&lt;P,</span> <span class="pre">Mode&gt;</span></code> for every provider and leaves two constants undefined
+(<code class="docutils literal notranslate"><span class="pre">__mori_cco_gda_provider</span></code>, <code class="docutils literal notranslate"><span class="pre">__mori_ionic_ccqe</span></code>). A <code class="docutils literal notranslate"><span class="pre">nic_&lt;name&gt;.ll</span></code> linked
+after the bitcode defines them, and the kernel compiler folds the wrappers to
+that provider. One bitcode per GPU arch therefore serves every NIC.</p></li>
 <li><p><strong>OO handles</strong> (<code class="docutils literal notranslate"><span class="pre">DevComm/Window/Gda</span></code>) are method-carrying <code class="docutils literal notranslate"><span class="pre">fx.struct</span></code>s
 (<code class="docutils literal notranslate"><span class="pre">cco_struct</span></code>): build once, reuse across control flow. <code class="docutils literal notranslate"><span class="pre">Gda.ctx</span></code> and
 <code class="docutils literal notranslate"><span class="pre">Gda.doorbell</span></code> are <code class="docutils literal notranslate"><span class="pre">Constexpr</span></code> so the handle carries a single IR value; an op
@@ -301,8 +304,8 @@ pip<span class="w"> </span>install<span class="w"> </span>mpi4py<span class="w">
 </div>
 <p>After <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">.</span></code> no <code class="docutils literal notranslate"><span class="pre">PYTHONPATH</span></code> / <code class="docutils literal notranslate"><span class="pre">LD_LIBRARY_PATH</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_CCO_BC</span></code> is
 needed — the libs are co-located in <code class="docutils literal notranslate"><span class="pre">site-packages/mori/</span></code> (RUNPATH <code class="docutils literal notranslate"><span class="pre">$ORIGIN</span></code>) and
-the device bitcode is JIT-compiled on first use (cached in <code class="docutils literal notranslate"><span class="pre">~/.mori/jit</span></code>, per
-arch+NIC+cov). The only run-time env var is the RDMA interface:</p>
+the device bitcode is built on first use (cached in <code class="docutils literal notranslate"><span class="pre">~/.mori/jit</span></code>, per arch)
+unless it was built ahead of time. The only run-time env var is the RDMA interface:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">MORI_SOCKET_IFNAME</span><span class="o">=</span>&lt;iface&gt;<span class="w">      </span><span class="c1"># e.g. enp159s0np0</span>
 <span class="nb">export</span><span class="w"> </span><span class="nv">MORI_CCO_GDA_CONN</span><span class="o">=</span>full<span class="w">          </span><span class="c1"># required for GDA on a single node</span>
 mpirun<span class="w"> </span>-n<span class="w"> </span><span class="m">2</span><span class="w"> </span>python<span class="w"> </span>examples/cco/python/03_flydsl_put/main.py
@@ -310,9 +313,9 @@ mpirun<span class="w"> </span>-n<span class="w"> </span><span class="m">2</span>
 </div>
 <p>See <a class="reference external" href="https://github.com/ROCm/mori/blob/main/examples/cco/README.md"><code class="docutils literal notranslate"><span class="pre">examples/cco/README.md</span></code></a> for the full
 run guide (Python + C++), including the two-node (<code class="docutils literal notranslate"><span class="pre">crossnode</span></code>) setup. To skip
-JIT, override with <code class="docutils literal notranslate"><span class="pre">MORI_CCO_BC=/path/to/libmori_cco_device.bc</span></code> or prebuild via
-<code class="docutils literal notranslate"><span class="pre">tools/build_cco_bitcode.sh</span></code>.</p>
-<p>Triton uses code object version 5 and passes CCO state explicitly:</p>
+the build on first use, run <code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">-m</span> <span class="pre">mori.cco.device.aot</span> <span class="pre">--arch</span> <span class="pre">&lt;gfx...&gt;</span></code> once
+(no GPU needed), or override with <code class="docutils literal notranslate"><span class="pre">MORI_CCO_BC=/path/to/libmori_cco_device.bc</span></code>.</p>
+<p>Triton passes CCO state explicitly:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">mori.ir.triton</span><span class="w"> </span><span class="kn">import</span> <span class="n">cco</span>
 
 <span class="n">kernel</span><span class="p">[(</span><span class="mi">1</span><span class="p">,)](</span>
@@ -343,13 +346,14 @@ mode (<code class="docutils literal notranslate"><span class="pre">__deferred</s
 GDA ops that take a peer). The wrapper is inlined, so a
 compile-time constant <code class="docutils literal notranslate"><span class="pre">flags</span></code> folds to one instantiation; the Python
 handles always pass one. Prefer this for an axis with many combinations.
-SDMA wrappers go inside <code class="docutils literal notranslate"><span class="pre">#if</span> <span class="pre">BUILD_CCO_SDMA</span></code>. JIT re-compiles automatically —
-the cache key includes the wrapper source and the cco headers.</p></li>
+SDMA wrappers go inside <code class="docutils literal notranslate"><span class="pre">#if</span> <span class="pre">BUILD_CCO_SDMA</span></code>; the bitcode is always built
+with it on. JIT re-compiles automatically — the cache key includes the
+wrapper source and the cco headers.</p></li>
 </ul>
 </li>
 <li><p>Add the scalar signature once to <code class="docutils literal notranslate"><span class="pre">CCO_DEVICE_FUNCTIONS</span></code> in <code class="docutils literal notranslate"><span class="pre">ops.py</span></code>. Give an
-SDMA op a <code class="docutils literal notranslate"><span class="pre">family</span></code> starting with <code class="docutils literal notranslate"><span class="pre">sdma_</span></code>: the bitcode tests use it to skip
-the op when BUILD_CCO_SDMA is off (the <code class="docutils literal notranslate"><span class="pre">#if</span></code> above is what drops the symbol).
+SDMA op a <code class="docutils literal notranslate"><span class="pre">family</span></code> starting with <code class="docutils literal notranslate"><span class="pre">sdma_</span></code>: tests that run a kernel use it to
+skip the op when the host library was built without SDMA queues.
 Triton exports the entry and FlyDSL binds it (<code class="docutils literal notranslate"><span class="pre">_bindings.ALL</span></code>) automatically.</p></li>
 <li><p>Expose it as a method in both <code class="docutils literal notranslate"><span class="pre">flydsl/handles.py</span></code> and
 <code class="docutils literal notranslate"><span class="pre">mori/ir/triton/cco/handles.py</span></code>, with the keywords of the C++ template
