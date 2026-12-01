@@ -453,7 +453,7 @@ def test_cco_bitcode_is_shared_and_the_nic_picks_the_parameters(monkeypatch, tmp
     libs = []
     for nic in ("ionic_ccqe", "ionic", "bnxt"):
         monkeypatch.setenv("MORI_CCO_NIC", nic)
-        monkeypatch.setattr(bitcode, "_cached_libs", None)
+        monkeypatch.setattr(bitcode, "_cached_libs", {})
         libs.append(bitcode.find_cco_link_libs())
     assert {pair[0] for pair in libs} == {str(bc)}
     assert [Path(pair[1]).name for pair in libs] == [

@@ -49,7 +49,6 @@ except ImportError as e:  # optional dependency
 
 from mori.cco.device.bitcode import find_cco_link_libs
 
-
 # ── FFI factory ──
 
 
@@ -67,31 +66,38 @@ def _load_flydsl():
 
 
 class _LazyExtern:
-    """Builds the linked extern on first call (defers bitcode lookup)."""
+    """Builds the linked extern on first call (defers bitcode lookup), per arch."""
 
     def __init__(self, symbol, args, ret, pure=False):
         self._symbol, self._args, self._ret, self._pure = symbol, list(args), ret, pure
-        self._fn = None
-        self._params = []
+        self._by_arch = {}
 
     def __call__(self, *args):
-        if self._fn is None:
+        try:
+            from flydsl.runtime.device import get_rocm_arch
+
+            arch = get_rocm_arch()
+        except (ImportError, RuntimeError):
+            arch = None
+        if arch not in self._by_arch:
             ffi, link_extern = _load_flydsl()
-            bitcode, *self._params = find_cco_link_libs()
-            self._fn = link_extern(
+            bitcode, *params = find_cco_link_libs(arch)
+            fn = link_extern(
                 ffi(self._symbol, self._args, self._ret, is_pure=self._pure),
                 bitcode_path=bitcode,
                 module_init_fn=None,
             )
-        out = self._fn(*args)  # registers the bitcode with the kernel being traced
+            self._by_arch[arch] = (fn, params)
+        fn, params = self._by_arch[arch]
+        out = fn(*args)  # registers the bitcode with the kernel being traced
         # The NIC parameters go after it: a library is linked only for symbols
         # already referenced, and it is the bitcode that references them.
-        if self._params:
+        if params:
             from flydsl.compiler.kernel_function import CompilationContext
 
             ctx = CompilationContext.get_current()
             if ctx is not None:
-                for path in self._params:
+                for path in params:
                     ctx.add_link_lib(path)
         return out
 

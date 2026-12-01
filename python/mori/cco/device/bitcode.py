@@ -92,7 +92,7 @@ _NIC_PARAMS = {
     "ionic_ccqe": (3, 1),
 }
 
-_cached_libs: "list[str] | None" = None
+_cached_libs: "dict[str | None, list[str]]" = {}
 
 
 def _sdma_enabled() -> bool:
@@ -409,29 +409,32 @@ def _find_built(arch: str) -> "Path | None":
     return None
 
 
-def _locate() -> Path:
+def _locate(arch: "str | None", build: bool = True) -> Path:
     env = os.environ.get("MORI_CCO_BC")
     if env:
         if not os.path.isfile(env):
             raise FileNotFoundError(f"MORI_CCO_BC={env} is not a file")
         return Path(env)
 
-    from mori.jit.config import detect_gpu_arch
+    if arch is None:
+        from mori.jit.config import detect_gpu_arch
 
-    try:
-        arch = detect_gpu_arch(os.environ.get("ROCM_PATH", "/opt/rocm"))
-    except RuntimeError as e:
-        raise FileNotFoundError(f"{_BC_FILENAME}: {e}") from e
+        try:
+            arch = detect_gpu_arch(os.environ.get("ROCM_PATH", "/opt/rocm"))
+        except RuntimeError as e:
+            raise FileNotFoundError(f"{_BC_FILENAME}: {e}") from e
     built = _find_built(arch)
     if built is not None:
         return built
 
     where = f"{[str(r) for r in _aot_roots()]} and the JIT cache"
     how = f"`python -m mori.cco.device.aot --arch {arch}`"
-    if os.environ.get("MORI_DISABLE_JIT", "").lower() in ("1", "true", "on"):
+    jit_off = os.environ.get("MORI_DISABLE_JIT", "").lower() in ("1", "true", "on")
+    if not build or jit_off:
+        why = "MORI_DISABLE_JIT is set" if jit_off else "build=False"
         raise FileNotFoundError(
             f"No {_BC_FILENAME} for {arch} of these sources in {where}, and "
-            f"MORI_DISABLE_JIT is set. Build it with {how}."
+            f"{why}. Build it with {how}."
         )
     try:
         return build_cco_bitcode(arch, _jit_root())
@@ -443,16 +446,19 @@ def _locate() -> Path:
         ) from e
 
 
-def find_cco_link_libs() -> "list[str]":
+def find_cco_link_libs(arch: "str | None" = None, *, build: bool = True) -> "list[str]":
     """What a kernel links, in order: the bitcode, then its NIC parameter module.
 
     The order matters: both frameworks link a library only for symbols already
     referenced, and the parameters are referenced by the bitcode. A bitcode built
     for one NIC (before the parameters existed) is linked alone.
+
+    *arch* defaults to this machine's GPU. With ``build=False`` only a prebuilt
+    bitcode is taken.
     """
-    global _cached_libs
-    if _cached_libs is None:
-        bc = _locate()
+    libs = _cached_libs.get(arch)
+    if libs is None:
+        bc = _locate(arch, build)
         libs = [str(bc)]
         params = bc.with_name(f"nic_{nic_config()}.ll")
         if params.is_file():
@@ -462,17 +468,17 @@ def find_cco_link_libs() -> "list[str]":
                 f"{bc} takes its NIC as a link-time parameter, but {params.name} is "
                 "not next to it: copy the whole build directory, not the bitcode alone"
             )
-        _cached_libs = libs
-    return list(_cached_libs)
+        _cached_libs[arch] = libs
+    return list(libs)
 
 
-def find_cco_bitcode(cov: "int | None" = None) -> str:
+def find_cco_bitcode(cov: "int | None" = None, *, arch: "str | None" = None) -> str:
     """Return the absolute path to ``libmori_cco_device.bc``.
 
     *cov* is accepted for older callers and ignored: one bitcode serves both code
     object versions. Link it together with its parameters: ``find_cco_link_libs()``.
     """
-    return find_cco_link_libs()[0]
+    return find_cco_link_libs(arch)[0]
 
 
 def get_bitcode_path(cov: "int | None" = None) -> str:

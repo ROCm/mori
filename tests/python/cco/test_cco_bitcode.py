@@ -69,7 +69,7 @@ _ENV = (
 @pytest.fixture
 def fresh(monkeypatch):
     """No cached lookup and none of the settings a lookup reads."""
-    monkeypatch.setattr(bitcode, "_cached_libs", None)
+    monkeypatch.setattr(bitcode, "_cached_libs", {})
     for name in _ENV:
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
@@ -227,14 +227,14 @@ def test_explicit_bitcode_links_alone_only_if_it_was_built_for_one_nic(fresh, tm
     fresh.setenv("MORI_CCO_NIC", "bnxt")
     assert bitcode.find_cco_link_libs() == [str(bc)]  # carries its own NIC
 
-    fresh.setattr(bitcode, "_cached_libs", None)
+    fresh.setattr(bitcode, "_cached_libs", {})
     bc.write_bytes(b"BC cco_gda_put__it__none __mori_cco_gda_provider")
     with pytest.raises(FileNotFoundError, match="nic_bnxt.ll"):
         bitcode.find_cco_link_libs()  # copied without its parameter modules
     (tmp_path / "nic_bnxt.ll").write_text("")
     assert bitcode.find_cco_link_libs() == [str(bc), str(tmp_path / "nic_bnxt.ll")]
 
-    fresh.setattr(bitcode, "_cached_libs", None)
+    fresh.setattr(bitcode, "_cached_libs", {})
     fresh.setenv("MORI_CCO_BC", str(tmp_path / "missing.bc"))
     with pytest.raises(FileNotFoundError, match="MORI_CCO_BC"):
         bitcode.find_cco_link_libs()
