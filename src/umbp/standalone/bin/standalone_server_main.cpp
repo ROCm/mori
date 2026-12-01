@@ -291,6 +291,14 @@ bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
 }  // namespace
 
 int main(int argc, char** argv) {
+  // The SDMA batch copy (UMBP_HBM_COPY_HSA) needs ROCr's linear back-to-back
+  // mode, which ROCr reads once when it initialises: this has to run before the
+  // process makes its first HIP call.
+  if (const char* hsa_copy = std::getenv("UMBP_HBM_COPY_HSA");
+      hsa_copy != nullptr && std::strcmp(hsa_copy, "0") != 0) {
+    ::setenv("HSA_SDMA_LINEAR_B2B", "1", /*overwrite=*/0);
+  }
+
   // Backend and GPU initialization create threads. They must inherit the mask
   // so SIGTERM reaches the waiter and shutdown can withdraw Indexer residency.
   sigset_t signal_set;
