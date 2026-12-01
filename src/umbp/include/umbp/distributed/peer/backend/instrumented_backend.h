@@ -132,6 +132,8 @@ class InstrumentedBackend final : public MediumBackend {
   // ---- slot lifecycle: measured, then forwarded ----
   std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>& reqs) override;
   std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& reqs) override;
+  bool BeginOwnerPull(uint64_t slot_id) override { return inner_->BeginOwnerPull(slot_id); }
+  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) override;
   std::vector<bool> BatchAbort(const std::vector<uint64_t>& slot_ids) override;
   std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,

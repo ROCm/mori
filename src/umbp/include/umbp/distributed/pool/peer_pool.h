@@ -298,7 +298,7 @@ class PeerPool {
   // operation_mutex_. False when anything was refused or failed; nothing of
   // the object is then published.
   bool PullIntoSlot(uint32_t backend_id, const PullSlot& slot,
-                    const std::vector<FabricDirectRange>& ranges);
+                    const std::vector<FabricDirectRange>& ranges, bool* settled);
   // Makes the other node's mori-io engine known to this one, under a name of
   // its own so it never collides with that node's entry as a storage peer.
   bool KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) const;

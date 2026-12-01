@@ -763,7 +763,7 @@ TransferRef LocalBytes(const TransferRef& buffer) {
 
 // Plans, posts and waits. Tags that were rejected or failed are marked.
 void RunDirectCopies(TransferEngine* engine, const std::vector<TransferItem>& items,
-                     std::vector<char>* failed) {
+                     std::vector<char>* failed, bool* settled = nullptr) {
   if (items.empty()) return;
   auto planned = engine->Plan(items);
   for (size_t tag : planned.rejected_tags) (*failed)[tag] = 1;
@@ -783,9 +783,16 @@ void RunDirectCopies(TransferEngine* engine, const std::vector<TransferItem>& it
   }
   std::vector<TransferFailure> failures;
   handle->Wait(&failures);
-  for (const auto& failure : failures)
+  for (const auto& failure : failures) {
+    // FABRIC reports both submission and synchronization failures with this
+    // code. Conservatively retain owner-pull destinations when GPU completion
+    // cannot be distinguished from a completed failure.
+    if (settled != nullptr &&
+        failure.code == static_cast<uint32_t>(mori::io::StatusCode::ERR_GPU_OP))
+      *settled = false;
     for (size_t tag : failure.tags)
       if (tag < failed->size()) (*failed)[tag] = 1;
+  }
 }
 
 }  // namespace
@@ -799,7 +806,7 @@ bool PeerPool::KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) c
 }
 
 bool PeerPool::PullIntoSlot(uint32_t backend_id, const PullSlot& slot,
-                            const std::vector<FabricDirectRange>& wanted) {
+                            const std::vector<FabricDirectRange>& wanted, bool* settled) {
   auto* backend = backends_ == nullptr ? nullptr : backends_->Get(backend_id);
   if (backend == nullptr) return false;
   // The ranges must account for every byte the commit will publish.
@@ -835,7 +842,7 @@ bool PeerPool::PullIntoSlot(uint32_t backend_id, const PullSlot& slot,
     if (!walked) return false;
   }
   std::vector<char> failed(1, 0);
-  RunDirectCopies(transfer_engine_, items, &failed);
+  RunDirectCopies(transfer_engine_, items, &failed, settled);
   return failed[0] == 0;
 }
 
@@ -962,16 +969,10 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
     // Claimed: a second commit of this slot finds nothing, and the key stays
     // reserved so racing puts see it in flight. No expiry: a hung commit pins it.
     if (pending->second.pull != nullptr) {
-      // The backend reaps an uncommitted slot at its own deadline, whatever
-      // this pool has claimed. Start the copy only with that deadline far
-      // enough away that the reaper cannot hand these pages to someone else
-      // underneath it; a writer commits an owner-pull slot at once, so a slot
-      // this close to expiry is one whose writer stalled.
-      const auto budget =
-          std::chrono::seconds(5) + std::chrono::milliseconds(pending->second.pull->size >> 20);
-      if (pending->second.expires_at != std::chrono::steady_clock::time_point::max() &&
-          pending->second.expires_at - std::chrono::steady_clock::now() < budget) {
-        auto* backend = backends_->Get(requests[i].slot.backend_id);
+      // Claim the actual allocation under the backend lock: the reaper can
+      // run independently of this pool and no time budget bounds a GPU copy.
+      auto* backend = backends_->Get(requests[i].slot.backend_id);
+      if (backend == nullptr || !backend->BeginOwnerPull(requests[i].slot.local_slot_id)) {
         if (backend != nullptr) backend->BatchAbort({requests[i].slot.local_slot_id});
         release_pending(requests[i].slot);
         fabric_direct_failures_.fetch_add(1, std::memory_order_relaxed);
@@ -989,13 +990,18 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
   // needs this lock.
   operation_lock.unlock();
   // Fill the owner-pull slots first: the backend commit below publishes the
-  // key, and until this copy has finished its pages hold nothing.
+  // key, and until this copy has finished its pages hold nothing. An exception
+  // leaves the backend hold intact: completion has not been confirmed.
   std::set<size_t> unfilled;
+  std::set<size_t> unconfirmed;
   if (!to_pull.empty()) {
     const bool writer_known = writer != nullptr && KnowsFabricPeer("pull:", *writer);
     for (const auto& [index, slot] : to_pull) {
-      if (writer_known &&
-          PullIntoSlot(requests[index].slot.backend_id, *slot, requests[index].pull)) {
+      bool settled = true;
+      const bool copied = writer_known && PullIntoSlot(requests[index].slot.backend_id, *slot,
+                                                       requests[index].pull, &settled);
+      if (!settled) unconfirmed.insert(index);
+      if (copied && settled) {
         pulled_writes_.fetch_add(1, std::memory_order_relaxed);
         pulled_bytes_.fetch_add(slot->size, std::memory_order_relaxed);
         continue;
@@ -1009,22 +1015,23 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
     auto* backend = backends_->Get(backend_id);
     if (backend == nullptr) continue;
     std::vector<CommitRequest> backend_requests;
-    std::vector<uint64_t> abandoned;
     std::vector<CommitResult> backend_results(indices.size());
     std::vector<size_t> committed;
     backend_requests.reserve(indices.size());
     for (size_t i = 0; i < indices.size(); ++i) {
       const size_t index = indices[i];
-      if (unfilled.count(index) != 0) {
-        // Never published: the pages go back, and the commit reports failure.
-        abandoned.push_back(requests[index].slot.local_slot_id);
+      if (unconfirmed.count(index) != 0) continue;
+      if (to_pull.count(index) != 0) {
+        // Wait returned: finish and publish/abort atomically, without a gap in
+        // which the expired pending slot could be reaped under this commit.
+        backend_results[i] = backend->FinishOwnerPull(
+            requests[index].slot.local_slot_id, requests[index].key, unfilled.count(index) == 0);
         continue;
       }
       committed.push_back(i);
       backend_requests.push_back(
           CommitRequest{requests[index].slot.local_slot_id, requests[index].key});
     }
-    if (!abandoned.empty()) backend->BatchAbort(abandoned);
     auto done = backend->BatchCommit(backend_requests);
     for (size_t k = 0; k < committed.size() && k < done.size(); ++k)
       backend_results[committed[k]] = done[k];
@@ -1045,7 +1052,8 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
         }
       }
       auto pending = pending_keys_.find(request.key);
-      if (pending != pending_keys_.end() && pending->second.backend_id == backend_id &&
+      if (unconfirmed.count(indices[i]) == 0 && pending != pending_keys_.end() &&
+          pending->second.backend_id == backend_id &&
           pending->second.local_slot_id == request.slot.local_slot_id) {
         pending_keys_.erase(pending);
       }

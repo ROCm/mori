@@ -64,10 +64,11 @@ constexpr auto kNoExpiry = std::chrono::milliseconds(30000);
 // A page backend the tier tests can move real bytes through.
 void RegisterPageBackend(BackendRegistry* registry, TransferEngine* engine, const std::string& name,
                          TierType tier, uint64_t page_size, uint64_t pages,
-                         std::chrono::milliseconds read_lease_ttl = kNoExpiry) {
+                         std::chrono::milliseconds read_lease_ttl = kNoExpiry,
+                         std::chrono::milliseconds pending_ttl = kNoExpiry) {
   PageBackend::OwnershipConfig ownership;
   ownership.buffer_sizes = {pages * page_size};
-  auto backend = MakePageBackend(tier, page_size, ownership, kNoExpiry, read_lease_ttl);
+  auto backend = MakePageBackend(tier, page_size, ownership, pending_ttl, read_lease_ttl);
   backend = MakeInstrumentedBackend(std::move(backend));
   ASSERT_TRUE(backend->Init(engine));
   ASSERT_TRUE(registry->Register(name, std::move(backend)));
@@ -2041,7 +2042,7 @@ class FabricShapedEngine final : public TransferEngine {
     ref.mem.deviceId = device;
     return ref;
   }
-  void Deregister(const TransferRef&) override {}
+  void Deregister(const TransferRef&) override { ++deregistrations; }
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
     return src.HasHostPtr() && dst.HasHostPtr();
   }
@@ -2061,6 +2062,7 @@ class FabricShapedEngine final : public TransferEngine {
         if (owner_->before_copy) owner_->before_copy();
         if (owner_->fail) {
           TransferFailure failure;
+          failure.code = owner_->failure_code;
           for (const auto& plan : plans_)
             failure.tags.insert(failure.tags.end(), plan.tags.begin(), plan.tags.end());
           failures->push_back(std::move(failure));
@@ -2081,8 +2083,10 @@ class FabricShapedEngine final : public TransferEngine {
     return std::make_unique<Handle>(std::move(plans), this);
   }
   bool fail = false;
+  uint32_t failure_code = 0;
   std::function<void()> before_copy;
   std::atomic<int> copies{0};
+  std::atomic<int> deregistrations{0};
 };
 
 // Every remote node is reachable: these tests are about what the pool does.
@@ -2109,9 +2113,11 @@ class KnownPeers final : public PeerDirectory {
 // A node whose only tier is host memory, with a GPU that can copy for it, and
 // another tray's exportable HBM as that GPU sees it.
 struct FabricDirectNode {
-  explicit FabricDirectNode(uint64_t tier_pages = 4, size_t remote_bytes = 256)
+  explicit FabricDirectNode(uint64_t tier_pages = 4, size_t remote_bytes = 256,
+                            std::chrono::milliseconds pending_ttl = kNoExpiry)
       : remote_bytes_(remote_bytes) {
-    RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kPage, tier_pages);
+    RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kPage, tier_pages, kNoExpiry,
+                        pending_ttl);
     pool = std::make_unique<PeerPool>(&registry, MakeSingleBackendPolicy(), &engine);
     pool->EnableFabricDirect(&peers);
     total_bytes = registry.Get("dram")->Capacity().total_bytes;
@@ -2133,6 +2139,10 @@ struct FabricDirectNode {
   static PoolCommitRequest Commit(const PoolAllocateResult& allocation, const std::string& key,
                                   std::vector<FabricDirectRange> pull) {
     return {{allocation.backend_id, allocation.allocation.slot_id}, key, std::move(pull)};
+  }
+  PageBackend* Backend() {
+    return static_cast<PageBackend*>(
+        static_cast<InstrumentedBackend*>(registry.Get("dram"))->Inner());
   }
   // The key's bytes as stored in the tier, read through its own pages.
   std::vector<char> Stored(const std::string& key) {
@@ -2298,6 +2308,80 @@ TEST(PeerPoolFabricDirect, AbortAndRepeatedCommitWaitForTheCopyInFlight) {
   EXPECT_FALSE(repeating.get());
   EXPECT_EQ(node.Stored("kv").front(), node.remote_bytes_[0]);
   EXPECT_EQ(node.engine.copies, 1);
+}
+
+TEST(PeerPoolFabricDirect, OwnerPullHoldsPagesPastTtlUntilTheCopySettles) {
+  for (const bool fail : {false, true}) {
+    SCOPED_TRACE(fail);
+    FabricDirectNode node(1, 64, std::chrono::milliseconds(100));
+    auto* backend = node.Backend();
+    const auto allocation = node.pool->BatchAllocate({node.Write("kv", 64)}).front();
+    ASSERT_TRUE(allocation.owner_pull);
+    const auto slot = allocation.allocation.slot_id;
+    node.engine.fail = fail;
+    node.engine.before_copy = [&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      backend->RunReaperOnceForTest();
+      EXPECT_EQ(backend->Capacity().available_bytes, node.total_bytes - FabricDirectNode::kPage);
+      EXPECT_FALSE(backend->BatchAbort({slot}).front());
+      EXPECT_FALSE(backend->BatchCommit({{slot, "kv"}}).front().success);
+      auto competing = PutRequest("new", "dram");
+      competing.size = node.total_bytes;
+      EXPECT_EQ(node.pool->BatchAllocate({competing}).front().allocation.outcome,
+                AllocateOutcome::kFailedNoSpace);
+    };
+    const auto committed = node.pool->BatchCommit(
+        {FabricDirectNode::Commit(allocation, "kv", {node.Range(0, 64, 0)})}, &node.other);
+    EXPECT_EQ(committed.front().commit.success, !fail);
+    if (!fail) EXPECT_EQ(node.Stored("kv"), node.remote_bytes_);
+    // A completed failure returns the page immediately; a completed success
+    // can be cleared normally. Neither leaves a destination hold behind.
+    if (fail) EXPECT_EQ(backend->Capacity().available_bytes, node.total_bytes);
+    node.pool->ClearLocal();
+    backend->ClearFullSyncAcked();
+    EXPECT_EQ(backend->Capacity().available_bytes, node.total_bytes);
+  }
+}
+
+TEST(PeerPoolFabricDirect, UnconfirmedOwnerPullKeepsPagesAcrossAbortClearAndShutdown) {
+  for (const bool throws : {false, true}) {
+    SCOPED_TRACE(throws);
+    FabricDirectNode node(1, 64, std::chrono::milliseconds(100));
+    auto* backend = node.Backend();
+    const auto allocation = node.pool->BatchAllocate({node.Write("kv", 64)}).front();
+    ASSERT_TRUE(allocation.owner_pull);
+    const auto slot = allocation.allocation.slot_id;
+    node.engine.fail = !throws;
+    node.engine.failure_code = static_cast<uint32_t>(mori::io::StatusCode::ERR_GPU_OP);
+    if (throws) node.engine.before_copy = [] { throw std::runtime_error("completion unknown"); };
+    const auto commit = [&] {
+      return node.pool->BatchCommit(
+          {FabricDirectNode::Commit(allocation, "kv", {node.Range(0, 64, 0)})}, &node.other);
+    };
+    if (throws)
+      EXPECT_THROW(commit(), std::runtime_error);
+    else
+      EXPECT_FALSE(commit().front().commit.success);
+    EXPECT_FALSE(node.pool->BatchAbort({{allocation.backend_id, slot}}).front());
+    node.pool->ClearLocal();
+    backend->ClearFullSyncAcked();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    backend->RunReaperOnceForTest();
+    EXPECT_EQ(backend->Capacity().available_bytes, node.total_bytes - FabricDirectNode::kPage);
+    auto competing = PutRequest("new", "dram");
+    competing.size = node.total_bytes;
+    EXPECT_EQ(node.pool->BatchAllocate({competing}).front().allocation.outcome,
+              AllocateOutcome::kFailedNoSpace);
+    backend->Shutdown();
+    EXPECT_EQ(node.engine.deregistrations, 0);
+    // Simulate a later confirmed completion. Clear invalidated this generation,
+    // so even a successful late copy cannot publish the old key.
+    EXPECT_FALSE(backend->FinishOwnerPull(slot, "kv", true).success);
+    EXPECT_EQ(backend->Capacity().available_bytes, node.total_bytes);
+    EXPECT_FALSE(backend->Contains("kv"));
+    backend->Shutdown();
+    EXPECT_EQ(node.engine.deregistrations, 1);
+  }
 }
 
 TEST(PeerPoolFabricDirect, OwnerPushWritesAHostTierStraightIntoTheReadersHbm) {
