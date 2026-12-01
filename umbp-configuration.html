@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (bac59d59) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (6a685c24) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=4ab286d8"></script>
+      <script src="_static/documentation_options.js?v=3b895cf5"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -778,11 +778,15 @@ dropped, not written.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code>: an eviction never waits for the store; a last copy the store was not given beforehand is lost and counted (<code class="docutils literal notranslate"><span class="pre">lost_slots</span></code>).</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_THREADS</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_STORE_EVICT_HELD</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
+<td><p>The store evicts on its own, at its watermarks, and tells the pools what it drops: a key dropped while a pool still holds it is written again before its last L1 copy goes (or counted in <code class="docutils literal notranslate"><span class="pre">lost_slots</span></code>), never believed stored. With <code class="docutils literal notranslate"><span class="pre">1</span></code>, a store that has to evict (no master, or <code class="docutils literal notranslate"><span class="pre">UMBP_EVICTION_MODE=local</span></code>) is also named the keys the pools still hold, the most recently used first, and drops those before its own coldest: the pools’ memory then adds to the store’s instead of holding a second copy of the same blocks. Naming a key changes nothing: it counts as stored until the store reports its drop. Never named: the coldest slots of a pool (twice <code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_AHEAD</span></code> of it), which are what L1 evicts next. <code class="docutils literal notranslate"><span class="pre">0</span></code>: the store’s own order only; the reports stay. Per-pool stats: <code class="docutils literal notranslate"><span class="pre">store_released_slots</span></code> (keys named, dropped or not), <code class="docutils literal notranslate"><span class="pre">store_dropped_held_slots</span></code> (dropped while a pool held them: nothing lost), <code class="docutils literal notranslate"><span class="pre">store_dropped_keys</span></code> (every key the store dropped, a count of the group; minus the held ones over all pools, the keys really gone).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_DRAM_THREADS</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">4</span></code></p></td>
 <td><p>Store calls one burst of evictions, or one load, is split over.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_KEEP_COPIES</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_L1_KEEP_COPIES</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 <td><p>Copies of a key eviction keeps in L1: a pool gives up a copy that this many other pools hold a newer copy of before it gives up its coldest slot. <code class="docutils literal notranslate"><span class="pre">0</span></code>: least recently released.</p></td>
 </tr>
