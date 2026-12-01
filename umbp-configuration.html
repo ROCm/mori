@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (797896f9) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (9102b07f) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=860f6611"></script>
+      <script src="_static/documentation_options.js?v=287a5c7f"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -103,6 +103,7 @@
 </li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-ualink-fabric.html">UALink fabric</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
@@ -381,6 +382,26 @@ that has loaded <code class="docutils literal notranslate"><span class="pre">lib
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
 <td><p>seed</p></td>
 <td><p>Payload seed stored in the trace header for deterministic replay.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_TRANSFER_MODE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">rdma</span></code></p></td>
+<td><p>enum</p></td>
+<td><p>Which mori-io backends move bytes between nodes. <code class="docutils literal notranslate"><span class="pre">rdma</span></code> is RDMA only and unchanged. <code class="docutils literal notranslate"><span class="pre">auto</span></code> adds the UALink fabric and uses it for every pair it can carry in one hop, RDMA for the rest. <code class="docutils literal notranslate"><span class="pre">fabric_strict</span></code> uses the fabric alone, needs no RDMA device, and refuses a pair with no direct link. See <code class="docutils literal notranslate"><span class="pre">doc/ualink-fabric.md</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_FABRIC_KERNEL_PATH</span></code></p></td>
+<td><p>empty</p></td>
+<td><p>path</p></td>
+<td><p>The compiled <code class="docutils literal notranslate"><span class="pre">src/io/kernels/fabric_copy.hip</span></code> (<code class="docutils literal notranslate"><span class="pre">hipcc</span> <span class="pre">--genco</span></code>). Required by <code class="docutils literal notranslate"><span class="pre">fabric_strict</span></code>; without it <code class="docutils literal notranslate"><span class="pre">auto</span></code> stays on RDMA.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_FABRIC_HOST_ENDPOINTS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
+<td><p>bool</p></td>
+<td><p>With the fabric enabled, let registered host memory (DRAM tier buffers, scratch arenas, registered caller buffers) be the local end of a fabric copy through the address a local GPU sees it at.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_FABRIC_HOST_DEVICE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>GPU ordinal</p></td>
+<td><p>The GPU whose copy kernel serves host memory.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_PEER_MIN_POLLERS</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">8</span></code></p></td>

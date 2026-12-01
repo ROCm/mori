@@ -1,0 +1,365 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UMBP over a UALink fabric &mdash; MORI development (9102b07f) documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=287a5c7f"></script>
+      <script src="_static/doctools.js?v=9bcbadda"></script>
+      <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="UMBP → SGLang KV Indexer" href="umbp-kv-indexer-export.html" />
+    <link rel="prev" title="NUMA placement for a DRAM tier" href="umbp-numa-tier-placement.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search"  style="background: #C00000" >
+
+          
+          
+          <a href="index.html" class="icon icon-home">
+            MORI
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Install MORI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="quickstart.html">Quickstart</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-EP</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-EP-GUIDE.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ep_backends.html">Choosing an API and backend</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-EP-BENCHMARK.html">Benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="EPv2_PERF.html">V1 vs V2 inter-node performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="rdma_bandwidth_utilization.html">RDMA bandwidth in the kernels</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-FUSED</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-ar.html">GEMM + all-reduce</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-rs.html">GEMM + reduce-scatter</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-a2a.html">GEMM + all-to-all</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-ag.html">GEMM + all-gather</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-ag-gemm.html">All-gather + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-a2a-gemm.html">All-to-all + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-SHMEM-GUIDE.html">SHMEM guide</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-CCO</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-CCO-GUIDE.html">CCO guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-device-api.html">Device API for FlyDSL and Triton</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-benchmarks.html">Benchmarks</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-IO</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-IO-GUIDE.html">IO guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-IO-BENCHMARK.html">Benchmark</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-UMBP</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="umbp-overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-configuration.html">Configuration and environment variables</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">UALink fabric</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#which-pairs-are-one-hop">Which pairs are one hop</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#enabling-it">Enabling it</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#how-each-path-works">How each path works</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#what-is-not-covered">What is not covered</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#validation">Validation</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-simulation.html">Simulation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-calibration.html">Calibration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 sharing across trays</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Tools</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="PROFILER.html">MORI-VIZ kernel profiler</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="api/communication.html">Communication APIs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/profiler.html">Profiler API</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/umbp.html">UMBP master client</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developer Guides</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI_JIT_ARCHITECTURE.html">JIT compilation framework</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI_JIT_V2_DESIGN.html">JIT v2 (in Chinese)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-SINGLE-NODE-GUIDE.html">UMBP single-node smoke test</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu"  style="background: #C00000" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">MORI</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">UMBP over a UALink fabric</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="_sources/umbp-ualink-fabric.md.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <!-- Rendered from src/umbp/doc/ualink-fabric.md. Edit that file, not this one. -->
+<section id="umbp-over-a-ualink-fabric">
+<h1>UMBP over a UALink fabric<a class="headerlink" href="#umbp-over-a-ualink-fabric" title="Link to this heading"></a></h1>
+<p>On a UALink scale-up fabric a GPU can read and write HBM on another tray
+directly. UMBP uses that link for every DRAM/HBM pair it can reach in one
+copy, through mori-io’s existing FABRIC backend.</p>
+<section id="which-pairs-are-one-hop">
+<h2>Which pairs are one hop<a class="headerlink" href="#which-pairs-are-one-hop" title="Link to this heading"></a></h2>
+<p>Only GPU memory created fabric-exportable can be named across trays; host
+memory cannot be exported. A copy is one hop when <strong>at least one end is
+exportable HBM</strong>: the GPU on the other end’s tray runs the copy, reaching its
+own local memory directly and the exportable end over the fabric.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>One end</p></th>
+<th class="head"><p>Other end, on another tray</p></th>
+<th class="head"><p>Hops</p></th>
+<th class="head"><p>Who copies</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>HBM tier</p></td>
+<td><p>GPU memory</p></td>
+<td><p>1</p></td>
+<td><p>the GPU next to the caller’s memory</p></td>
+</tr>
+<tr class="row-odd"><td><p>HBM tier</p></td>
+<td><p>registered host memory</p></td>
+<td><p>1</p></td>
+<td><p>a GPU on the caller’s tray</p></td>
+</tr>
+<tr class="row-even"><td><p>DRAM tier</p></td>
+<td><p>exportable GPU memory</p></td>
+<td><p>1</p></td>
+<td><p>a GPU on the DRAM’s tray</p></td>
+</tr>
+<tr class="row-odd"><td><p>DRAM tier</p></td>
+<td><p>plain GPU memory, or host memory</p></td>
+<td><p>none</p></td>
+<td><p>no direct link: needs RDMA</p></td>
+</tr>
+</tbody>
+</table>
+<p>The HBM tier is always exportable when the fabric is enabled. “Exportable GPU
+memory” on the caller’s side means allocated through mori-io’s fabric
+allocator (<code class="docutils literal notranslate"><span class="pre">fabric_alloc</span></code>, or the fabric torch allocator) and registered.</p>
+</section>
+<section id="enabling-it">
+<h2>Enabling it<a class="headerlink" href="#enabling-it" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Environment variable</p></th>
+<th class="head"><p>Values</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_TRANSFER_MODE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">rdma</span></code> (default), <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">fabric_strict</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code> adds the fabric to RDMA and uses it for every pair it can carry. <code class="docutils literal notranslate"><span class="pre">fabric_strict</span></code> uses the fabric alone and needs no RDMA device.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_FABRIC_KERNEL_PATH</span></code></p></td>
+<td><p>path</p></td>
+<td><p>The compiled <code class="docutils literal notranslate"><span class="pre">src/io/kernels/fabric_copy.hip</span></code>. Required by <code class="docutils literal notranslate"><span class="pre">fabric_strict</span></code>; without it <code class="docutils literal notranslate"><span class="pre">auto</span></code> stays on RDMA.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_FABRIC_HOST_ENDPOINTS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> (default), <code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>Let registered host memory be the local end of a fabric copy.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_FABRIC_HOST_DEVICE</span></code></p></td>
+<td><p>GPU ordinal, default <code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>The GPU whose copy kernel serves host memory.</p></td>
+</tr>
+</tbody>
+</table>
+<p>Compile the kernel once per GPU architecture:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>hipcc<span class="w"> </span>--genco<span class="w"> </span>--offload-arch<span class="o">=</span>&lt;arch&gt;<span class="w"> </span>-O3<span class="w"> </span>src/io/kernels/fabric_copy.hip<span class="w"> </span>-o<span class="w"> </span>fabric_copy.hsaco
+</pre></div>
+</div>
+<p>Both trays must be in the same vPOD. In <code class="docutils literal notranslate"><span class="pre">rdma</span></code> mode nothing changes.</p>
+</section>
+<section id="how-each-path-works">
+<h2>How each path works<a class="headerlink" href="#how-each-path-works" title="Link to this heading"></a></h2>
+<p><strong>HBM tier.</strong> The pool is allocated exportable and its descriptor carries the
+fabric handle, so a reader or writer on another tray plans an ordinary
+transfer and mori-io picks the fabric for it.</p>
+<p><strong>Host memory on the caller’s side.</strong> A GPU reaches registered host memory
+through the address <code class="docutils literal notranslate"><span class="pre">hipHostRegister</span></code> gives it. <code class="docutils literal notranslate"><span class="pre">MoriIoEngine</span></code> registers that
+address with mori-io once per registered piece and its planner substitutes it
+for a local host endpoint whenever the other end is exportable HBM in the
+same vPOD. DRAM tier buffers, the ranged scratch arenas and caller buffers
+registered with <code class="docutils literal notranslate"><span class="pre">RegisterMemory(ptr,</span> <span class="pre">size,</span> <span class="pre">CPU)</span></code> all qualify. A buffer above
+2 GiB is registered piece by piece in the background; in <code class="docutils literal notranslate"><span class="pre">fabric_strict</span></code> a
+transfer touching a piece that is not registered yet fails rather than waits.</p>
+<p><strong>Writing into another tray’s DRAM (owner pull).</strong> The writer marks its
+allocation <code class="docutils literal notranslate"><span class="pre">offer_owner_pull</span></code> when everything it sends is exportable HBM. An
+owner whose slot is in host memory then publishes no pages; the writer sends
+nothing and names its source ranges in <code class="docutils literal notranslate"><span class="pre">BatchCommitSlots</span></code>, and the owner’s
+GPU reads them straight into the tier before the key is published. The
+ranges must tile the object.</p>
+<p><strong>Reading another tray’s DRAM (owner push).</strong> When every destination range is
+exportable HBM, the reader sends them in <code class="docutils literal notranslate"><span class="pre">BatchPushKeys</span></code> and the owner’s GPU
+copies its tier straight into them.</p>
+<p>In both cases the caller’s memory must stay untouched until the RPC replies;
+neither call has a deadline. On the owner, an abort or a repeated commit of
+a slot waits for the copy in flight before answering.</p>
+<p><strong>Ranged I/O.</strong> In <code class="docutils literal notranslate"><span class="pre">fabric_strict</span></code> a ranged read or write routed to another
+node goes straight between the caller’s registered ranges and the owner, with
+no scratch arena. In <code class="docutils literal notranslate"><span class="pre">auto</span></code> ranged calls keep the arena, whose remote leg
+rides the fabric through the host-memory path above.</p>
+</section>
+<section id="what-is-not-covered">
+<h2>What is not covered<a class="headerlink" href="#what-is-not-covered" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>DRAM on one tray against host memory or plain (<code class="docutils literal notranslate"><span class="pre">hipMalloc</span></code>) GPU memory on
+another has no direct link. <code class="docutils literal notranslate"><span class="pre">auto</span></code> carries it over RDMA; <code class="docutils literal notranslate"><span class="pre">fabric_strict</span></code>
+refuses it per key.</p></li>
+<li><p>SSD tiers are not reached over the fabric.</p></li>
+<li><p>A slot held for owner pull is reaped at the tier’s pending-slot deadline
+like any other. A commit that arrives with less than five seconds, plus one
+millisecond per MiB, of that deadline left is refused rather than started.</p></li>
+</ul>
+</section>
+<section id="validation">
+<h2>Validation<a class="headerlink" href="#validation" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">umbp_ualink_direct_driver</span></code> (built with the tests, not registered with CTest)
+runs a master, an owner and a reader or writer as separate processes:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>umbp_ualink_direct_driver<span class="w"> </span>--role<span class="w"> </span>master<span class="w"> </span>--master<span class="w"> </span>TRAY_A:50091
+umbp_ualink_direct_driver<span class="w"> </span>--role<span class="w"> </span>owner<span class="w">  </span>--master<span class="w"> </span>TRAY_A:50091<span class="w"> </span>--advertise<span class="w"> </span>TRAY_A<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--node-id<span class="w"> </span>a<span class="w"> </span>--run-id<span class="w"> </span>t1<span class="w"> </span>--kernel<span class="w"> </span>fabric_copy.hsaco<span class="w"> </span>--medium<span class="w"> </span>dram
+umbp_ualink_direct_driver<span class="w"> </span>--role<span class="w"> </span>reader<span class="w"> </span>--master<span class="w"> </span>TRAY_A:50091<span class="w"> </span>--advertise<span class="w"> </span>TRAY_B<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--node-id<span class="w"> </span>b<span class="w"> </span>--owner<span class="w"> </span>a<span class="w"> </span>--run-id<span class="w"> </span>t1<span class="w"> </span>--kernel<span class="w"> </span>fabric_copy.hsaco<span class="w"> </span>--medium<span class="w"> </span>dram<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--memory<span class="w"> </span>fabric-hbm<span class="w"> </span>--expect-owner-push<span class="w"> </span><span class="m">1</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">--role</span> <span class="pre">writer</span></code> stores objects on the owner (started with <code class="docutils literal notranslate"><span class="pre">--prefill</span> <span class="pre">0</span></code>) and
+reads them back; <code class="docutils literal notranslate"><span class="pre">--memory</span> <span class="pre">hbm|fabric-hbm|host</span></code> picks the caller’s memory.
+Every run compares every byte.</p>
+<p>Measured on two MI455X trays in one vPOD, <code class="docutils literal notranslate"><span class="pre">fabric_strict</span></code>, 1 GiB per call,
+end to end including the control RPCs:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Operation</p></th>
+<th class="head"><p>Path</p></th>
+<th class="head"><p>p50 per call</p></th>
+<th class="head"><p>GB/s</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Read</p></td>
+<td><p>HBM tier to GPU memory</p></td>
+<td><p>10.9 ms</p></td>
+<td><p>97</p></td>
+</tr>
+<tr class="row-odd"><td><p>Read</p></td>
+<td><p>HBM tier to host memory</p></td>
+<td><p>28.2 ms</p></td>
+<td><p>38</p></td>
+</tr>
+<tr class="row-even"><td><p>Read</p></td>
+<td><p>DRAM tier to exportable GPU memory (owner push)</p></td>
+<td><p>20.6 ms</p></td>
+<td><p>52</p></td>
+</tr>
+<tr class="row-odd"><td><p>Write</p></td>
+<td><p>GPU memory to HBM tier</p></td>
+<td><p>10.6 ms</p></td>
+<td><p>100</p></td>
+</tr>
+<tr class="row-even"><td><p>Write</p></td>
+<td><p>host memory to HBM tier</p></td>
+<td><p>22.3 ms</p></td>
+<td><p>48</p></td>
+</tr>
+<tr class="row-odd"><td><p>Write</p></td>
+<td><p>exportable GPU memory to DRAM tier (owner pull)</p></td>
+<td><p>22.2 ms</p></td>
+<td><p>48</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="umbp-numa-tier-placement.html" class="btn btn-neutral float-left" title="NUMA placement for a DRAM tier" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="umbp-kv-indexer-export.html" class="btn btn-neutral float-right" title="UMBP → SGLang KV Indexer" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, AMD.
+      <span class="lastupdated">Last updated on 2026-12-01.
+      </span></p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
