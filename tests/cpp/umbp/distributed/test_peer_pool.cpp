@@ -982,6 +982,28 @@ TEST(PeerPool, DiscardDeletesInsteadOfDemoting) {
   EXPECT_EQ(pool.PlacementCount(), 0u);
 }
 
+// BatchRemove's contract: a discard frees what nobody reads and leaves a copy
+// under a read lease to eviction.
+TEST(PeerPool, DiscardLeavesALeasedCopy) {
+  constexpr uint64_t kPageSize = 64;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kPageSize, 4);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  CommitKey(&pool, "free");
+  CommitKey(&pool, "leased");
+  // The read holds its copy for kNoExpiry.
+  ASSERT_TRUE(registry.Get("dram")->BatchResolve({"leased"}, false).front().found);
+
+  auto results = pool.Evict({"free", "leased", "missing"}, PoolEvictMode::kDiscard);
+  ASSERT_EQ(results.size(), 3u);
+  EXPECT_EQ(results[0].outcome, PoolEvictOutcome::kFreed);
+  EXPECT_EQ(results[1].outcome, PoolEvictOutcome::kNone);
+  EXPECT_EQ(results[2].outcome, PoolEvictOutcome::kNone);
+  EXPECT_FALSE(registry.Get("dram")->Contains("free"));
+  EXPECT_TRUE(registry.Get("dram")->Contains("leased"));
+}
+
 // Copy-promotes `key`: both media hold it, the placement is the hot copy, and
 // the read's lease on the hot copy has lapsed.
 void PromoteByCopy(PeerPool* pool, BackendRegistry* registry, const std::string& key) {
