@@ -149,6 +149,24 @@ the payload pass walks the token map, the warps left without a token then send a
 of the metadata, so the token warps go straight to the payload. Geometries with at
 most 8 warps per block, such as EP4's tuned 64 × 8, keep the plain map.
 
+## Fault tolerance
+
+`peer_wait_timeout_ms` (flydsl backend, intranode; default 0 waits forever)
+bounds the three waits on a peer: the dispatch count signal in both directions
+and the combine cross-device barrier. A wait that runs out marks the peer in the
+op's fault mask, and that step's outputs are invalid. A masked peer is not waited
+on again and gets no more tokens.
+
+- `query_mask_buffer(mask)` copies the mask (int32, `world_size` long, 1 =
+  masked); `update_mask_buffer(rank, masked)` and `clean_mask_buffer()` edit it.
+- `recover()` is `reset()` without its barrier, which a dead rank would never
+  join: every live rank calls it with no dispatch or combine in flight, before
+  any of them resumes. It keeps the mask.
+
+The hip backend refuses a config with `peer_wait_timeout_ms` set. The deadline
+counts the device's steady counter at 100 MHz, which holds on gfx942/gfx950 and
+has not been checked on gfx125x.
+
 ## Low latency
 
 `low_latency` (config field, default `None`) asks for the low-latency kernels,

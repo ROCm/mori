@@ -249,3 +249,87 @@ def spin_until_eq_i32(addr_i64, val):
 def spin_until_gt_i32(addr_i64, val):
     """Spin until *addr > val (signed); return the value seen."""
     return _spin(addr_i64, lambda cur: cur <= fx.Int32(val))
+
+
+def steady_counter():
+    """The device's steady counter as an i64 (``llvm.readsteadycounter``):
+    100 MHz on gfx942/gfx950, the clock HIP's wall_clock64() reads."""
+    return _llvm_d.call_intrinsic(_I64(), "llvm.readsteadycounter", [], [], [])
+
+
+def _spin_bounded(i_ty, load, wrap, addr_i64, keep_waiting, ticks, masked):
+    """_spin with a deadline: stop once keep_waiting(cur) is false or `ticks`
+    of the steady counter have passed; a `masked` peer is read once and not
+    waited on. Returns (last value read, fx-bool "gave up")."""
+    zero = _llvm_d.ConstantOp(_I64(), ir.IntegerAttr.get(_I64(), 0)).result
+    limit = _llvm_d.ConstantOp(_I64(), ir.IntegerAttr.get(_I64(), int(ticks))).result
+    limit = arith.unwrap(arith.select(masked, fx.Int64(zero), fx.Int64(limit)))
+    start = steady_counter()
+    first = load(addr_i64)
+    loop = scf.WhileOp([i_ty], [_unwrap(first)])
+    cond = ir.Block.create_at_start(loop.before, [i_ty])
+    body = ir.Block.create_at_start(loop.after, [i_ty])
+    with ir.InsertionPoint(cond):
+        waiting = keep_waiting(wrap(cond.arguments[0]))
+        elapsed = _llvm_d.SubOp(steady_counter(), start, _NUW()).result
+        in_time = fx.Int64(elapsed) < fx.Int64(limit)
+        # waiting AND in_time
+        scf.ConditionOp(
+            _unwrap(arith.select(waiting, in_time, waiting)), [cond.arguments[0]]
+        )
+    with ir.InsertionPoint(body):
+        scf.YieldOp([_unwrap(load(addr_i64))])
+    last = wrap(loop.results[0])
+    return last, keep_waiting(last)
+
+
+def wait_eq_i32(addr_i64, val, ticks, masked):
+    """Bounded spin_until_eq_i32: (value, gave_up)."""
+    return _spin_bounded(
+        T.i32,
+        load_i32_acquire,
+        fx.Int32,
+        addr_i64,
+        lambda cur: cur != fx.Int32(val),
+        ticks,
+        masked,
+    )
+
+
+def wait_gt_i32(addr_i64, val, ticks, masked):
+    """Bounded spin_until_gt_i32: (value, gave_up)."""
+    return _spin_bounded(
+        T.i32,
+        load_i32_acquire,
+        fx.Int32,
+        addr_i64,
+        lambda cur: cur <= fx.Int32(val),
+        ticks,
+        masked,
+    )
+
+
+def wait_eq_i64(addr_i64, val, ticks, masked):
+    """Bounded spin_until_eq_i64: (value, gave_up)."""
+    return _spin_bounded(
+        T.i64,
+        load_i64_acquire,
+        fx.Int64,
+        addr_i64,
+        lambda cur: cur != fx.Int64(val),
+        ticks,
+        masked,
+    )
+
+
+def wait_ge_i64(addr_i64, val, ticks, masked):
+    """Bounded spin_until_ge_i64: (value, gave_up)."""
+    return _spin_bounded(
+        T.i64,
+        load_i64_acquire,
+        fx.Int64,
+        addr_i64,
+        lambda cur: cur < fx.Int64(val),
+        ticks,
+        masked,
+    )

@@ -153,6 +153,8 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
         ]
         if self._enable_scales:
             regions.append(("out_scales", recv_cap * self._scale_num_i32 * 4))
+        if cfg.peer_wait_timeout_ms:
+            regions.append(("fault_mask", cfg.world_size * 4))
         # scatter combine needs its own staging regions
         if cfg.is_scatter:
             wire_elem_size = cfg.wire_elem_size
@@ -222,6 +224,17 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
         )
 
         arena = self.arena
+        # Peer-wait deadline in steady-counter ticks (100 MHz), and the mask the
+        # kernels keep in the arena; both absent when the waits are unbounded.
+        fault_kwargs = {}
+        if cfg.peer_wait_timeout_ms:
+            self.peer_fault_mask = from_gpu_ptr(
+                arena.local_ptr("fault_mask"), (cfg.world_size,), torch.int32
+            )
+            fault_kwargs = dict(
+                peer_wait_ticks=int(cfg.peer_wait_timeout_ms) * 100_000,
+                off_fault_mask=arena.offset("fault_mask"),
+            )
         # Distinct (block, warp) variants to precompile. With a per-token schedule
         # the op picks the best (block, warp) at runtime from cur_rank_num_token;
         # otherwise it is single-shot. Scatter combine is not schedule-tuned.
@@ -248,6 +261,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             scale_dim=cfg.scale_dim,
             scale_type_size=cfg.scale_type_size,
             fp4=is_fp4,
+            **fault_kwargs,
         )
         # (block, warp) -> compiled dispatch / combine kernel.
         self._dispatch_variants = {
@@ -280,6 +294,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
                     ),
                     fp8_blockwise=cfg.fp8_blockwise,
                     quant_group=cfg.quant_group,
+                    **fault_kwargs,
                 )
                 for (b, w) in combine_specs
             }
@@ -299,6 +314,7 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
                     off_xdb_mem=arena.offset("cross_device_barrier"),
                     off_out_wts=arena.offset("out_wts"),
                     fp4=(cfg.combine_dtype == torch.float4_e2m1fn_x2),
+                    **fault_kwargs,
                 )
                 for (b, w) in combine_specs
             }

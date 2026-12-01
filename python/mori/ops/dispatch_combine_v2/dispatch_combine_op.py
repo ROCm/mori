@@ -239,6 +239,12 @@ class EpDispatchCombineConfig:
     # default. Only consulted when constructing the BASE class; naming a
     # subclass directly wins.
     kernel_backend: str = None
+    # Bound every wait on a peer rank, in milliseconds (flydsl backend,
+    # intranode). A wait that runs out marks the peer in the op's fault mask and
+    # the step's outputs are invalid; a masked peer is not waited on again and
+    # gets no more tokens. See query_mask_buffer / update_mask_buffer /
+    # clean_mask_buffer / recover. 0 waits forever.
+    peer_wait_timeout_ms: int = 0
     # Opt in to the AsyncLL kernel family (hip backend only). It is not a member
     # of internode_kernel because it is not an internode-only choice: AsyncLL runs
     # on one node too, which is where it is validated, and hanging it off a field
@@ -1853,6 +1859,39 @@ class EpDispatchCombineOp:
                 want_weights=want_weights,
             )
 
+    # -- fault tolerance (cfg.peer_wait_timeout_ms > 0) --
+
+    def _fault_mask(self):
+        mask = getattr(self, "peer_fault_mask", None)
+        if mask is None:
+            raise RuntimeError(
+                "this op has no fault mask: build it with "
+                "peer_wait_timeout_ms > 0 on the flydsl backend"
+            )
+        return mask
+
+    def query_mask_buffer(self, mask):
+        """Copy the fault mask into ``mask``: int32, ``world_size`` long, on
+        this device. ``1`` marks a masked rank."""
+        mask.copy_(self._fault_mask())
+
+    def update_mask_buffer(self, rank, masked=True):
+        self._fault_mask()[int(rank)] = int(bool(masked))
+
+    def clean_mask_buffer(self):
+        self._fault_mask().zero_()
+
+    def recover(self):
+        """Reset this rank's dispatch/combine handshake state after a fault.
+
+        reset() without its barrier, which a dead rank would never join: every
+        live rank must call this with no dispatch or combine in flight, before
+        any of them resumes. The fault mask is left as it is."""
+        mask = self._fault_mask().clone()
+        self._reset_local()
+        self._fault_mask().copy_(mask)
+        torch.cuda.synchronize()
+
     def reset(self):
         """Zero the arena staging + per-rank counters (mori LaunchReset). The
         kernels self-reset their counters already; this forces a clean slate.
@@ -1860,6 +1899,15 @@ class EpDispatchCombineOp:
         Collective, like every other call here: cross_device_flag is the local
         half of the cross-device barrier and arena.zero() has just wiped the peer
         half, so one rank resetting alone would leave the two disagreeing."""
+        self._reset_local()
+        # A peer's next call writes into the state zeroed above, so, as when the op
+        # is built, every rank finishes its zeroes before any rank goes on.
+        torch.cuda.synchronize()
+        comm = getattr(self, "comm", None)
+        if comm is not None:
+            comm.barrier()
+
+    def _reset_local(self):
         # This is the one way out of a half-finished exchange, and it is what the
         # call-order error tells a caller to use: the counts and the epoch it
         # zeroes below are exactly the state that order was protecting.
@@ -1886,12 +1934,6 @@ class EpDispatchCombineOp:
             counter = getattr(self, name, None)
             if counter is not None:
                 counter.zero_()
-        # A peer's next call writes into the state zeroed above, so, as when the op
-        # is built, every rank finishes its zeroes before any rank goes on.
-        torch.cuda.synchronize()
-        comm = getattr(self, "comm", None)
-        if comm is not None:
-            comm.barrier()
 
     def __repr__(self):
         return (
