@@ -1785,8 +1785,8 @@ enum ccoSdmaOptFlags : uint32_t {
 // Every run holds at least two packets. On MI355X the engine stops for good when doorbells from
 // different waves each cover a single packet, which is what single-lane signal-less puts from two
 // workgroups produce. A lone COPY or 2D COPY is therefore posted as two halves (a second copy costs
-// little, while a NOP behind a copy makes the engine drain it, ~2 us); a lone POLL or broadcast gets
-// one trailing NOP dword.
+// little, while a NOP behind a copy makes the engine drain it, ~2 us); a lone POLL or broadcast
+// gets one trailing NOP dword.
 constexpr uint64_t CCO_SDMA_COPY_BYTES = sizeof(CCO_SDMA_PKT_COPY_LINEAR);
 constexpr uint64_t CCO_SDMA_NOP_BYTES = sizeof(uint32_t);
 // SDMA 7.1 (gfx12.5) can complete back-to-back copies out of order, so a small COPY posted after a
@@ -1895,7 +1895,6 @@ inline __device__ void ccoSdmaWriteCopyHalves(uint32_t* queueBuf, uint64_t at, v
   ccoSdmaWriteCopyTail(queueBuf, at + 2 * CCO_SDMA_COPY_BYTES);
 }
 
-
 inline __device__ void ccoSdmaWriteAtomic(uint32_t* queueBuf, uint64_t at, HSAuint64* target) {
   ccoSdmaWritePacket(queueBuf, at, ccoCreateAtomicIncPacket(target));
 }
@@ -1934,9 +1933,9 @@ inline __device__ bool ccoSdmaSplit2D(const ccoSdmaRect& r, ccoSdmaRect (&out)[2
 }
 
 inline __device__ void ccoSdmaWriteCopy2D(uint32_t* queueBuf, uint64_t at, const ccoSdmaRect& r) {
-  ccoSdmaWritePacket(queueBuf, at,
-                     ccoCreateCopy2DPacket(r.src, r.srcPitch, r.dst, r.dstPitch, r.widthBytes,
-                                           r.height));
+  ccoSdmaWritePacket(
+      queueBuf, at,
+      ccoCreateCopy2DPacket(r.src, r.srcPitch, r.dst, r.dstPitch, r.widthBytes, r.height));
 }
 
 #if defined(CCO_GFX125X)

@@ -32,20 +32,20 @@ static const size_t BUF = 4ULL << 20;
 using namespace mori::cco;
 
 enum Case : int {
-  kPut,         // one lane, no signal
-  kPutTiny,     // one lane, no signal, one byte
-  kPutSignal,   // one lane, remote signal
-  kPutAgg,      // one lane, Aggregate, then commit
-  kPut2D,       // one rectangle of several rows
-  kPut2DRow,    // one rectangle of one row
-  kPut2DTiny,   // one rectangle too small to split
-  kWait,        // engine-side wait alone (the flag is already set)
-  kBroadcast,   // broadcast without signals
+  kPut,        // one lane, no signal
+  kPutTiny,    // one lane, no signal, one byte
+  kPutSignal,  // one lane, remote signal
+  kPutAgg,     // one lane, Aggregate, then commit
+  kPut2D,      // one rectangle of several rows
+  kPut2DRow,   // one rectangle of one row
+  kPut2DTiny,  // one rectangle too small to split
+  kWait,       // engine-side wait alone (the flag is already set)
+  kBroadcast,  // broadcast without signals
   kNumCases
 };
-static const char* kNames[kNumCases] = {"put",      "put-1B",       "put+signal",
-                                        "put-agg",  "put2d",        "put2d-row",
-                                        "put2d-4B", "postWaitMem",  "putBroadcast"};
+static const char* kNames[kNumCases] = {"put",      "put-1B",      "put+signal",
+                                        "put-agg",  "put2d",       "put2d-row",
+                                        "put2d-4B", "postWaitMem", "putBroadcast"};
 
 __device__ __forceinline__ uint64_t Committed(const ccoDevComm& dc) {
   ccoSdmaQueueDeviceHandle* sh = *impl::global(dc.sdma.deviceHandles + 1 * dc.sdma.sdmaNumQueue);
@@ -65,7 +65,8 @@ __device__ uint32_t PacketBytes(uint32_t h) {
   if (op == CCO_SDMA_OP_COPY && sub == 0) {
     CCO_SDMA_PKT_COPY_BROADCAST b;
     b.HEADER_UNION.DW_0_DATA = h;
-    return b.HEADER_UNION.broadcast ? sizeof(CCO_SDMA_PKT_COPY_BROADCAST) : sizeof(CCO_SDMA_PKT_COPY_LINEAR);
+    return b.HEADER_UNION.broadcast ? sizeof(CCO_SDMA_PKT_COPY_BROADCAST)
+                                    : sizeof(CCO_SDMA_PKT_COPY_LINEAR);
   }
   return 0;
 }
@@ -77,17 +78,32 @@ __global__ void RunCase(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t flag, cc
   ccoSdma sdma{dc};
   const uint64_t before = Committed(dc);
   switch (c) {
-    case kPut: sdma.put(1, recv, 0, send, 0, 64 * 1024, 0); break;
-    case kPutTiny: sdma.put(1, recv, 0, send, 0, 1, 0); break;
-    case kPutSignal: sdma.put<ccoCoopThread, false, true>(1, recv, 0, send, 0, 64 * 1024, 0); break;
+    case kPut:
+      sdma.put(1, recv, 0, send, 0, 64 * 1024, 0);
+      break;
+    case kPutTiny:
+      sdma.put(1, recv, 0, send, 0, 1, 0);
+      break;
+    case kPutSignal:
+      sdma.put<ccoCoopThread, false, true>(1, recv, 0, send, 0, 64 * 1024, 0);
+      break;
     case kPutAgg:
-      sdma.put<ccoCoopThread, false, false, ccoSdmaOptFlagsAggregate>(1, recv, 0, send, 0, 64 * 1024, 0);
+      sdma.put<ccoCoopThread, false, false, ccoSdmaOptFlagsAggregate>(1, recv, 0, send, 0,
+                                                                      64 * 1024, 0);
       sdma.commit<ccoCoopThread>(1, 0);
       break;
-    case kPut2D: sdma.put2d(1, recv, 0, 2048, send, 0, 2048, 1024, 16, 0); break;
-    case kPut2DRow: sdma.put2d(1, recv, 0, 8192, send, 0, 8192, 4096, 1, 0); break;
-    case kPut2DTiny: sdma.put2d(1, recv, 0, 64, send, 0, 64, 4, 1, 0); break;
-    case kWait: sdma.postWaitMem(1, 0, flag, 0, 1u); break;
+    case kPut2D:
+      sdma.put2d(1, recv, 0, 2048, send, 0, 2048, 1024, 16, 0);
+      break;
+    case kPut2DRow:
+      sdma.put2d(1, recv, 0, 8192, send, 0, 8192, 4096, 1, 0);
+      break;
+    case kPut2DTiny:
+      sdma.put2d(1, recv, 0, 64, send, 0, 64, 4, 1, 0);
+      break;
+    case kWait:
+      sdma.postWaitMem(1, 0, flag, 0, 1u);
+      break;
     case kBroadcast:
       sdma.putBroadcast(1, recv, 0, 1, recv, 1 << 20, send, 0, 64 * 1024, 0);
       break;
@@ -161,8 +177,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
       HIP_CHECK(hipMemcpy(o, out, sizeof(o), hipMemcpyDeviceToHost));
       const bool ok = o[3] == 0 && o[1] == o[2] && o[0] >= 2;
       fails += !ok;
-      printf("[rank 0] %-13s packets=%lu run=%luB %s%s\n", kNames[c], o[0], o[2], ok ? "PASS" : "FAIL",
-             o[3] ? " (unknown header)" : "");
+      printf("[rank 0] %-13s packets=%lu run=%luB %s%s\n", kNames[c], o[0], o[2],
+             ok ? "PASS" : "FAIL", o[3] ? " (unknown header)" : "");
       fflush(stdout);
     }
   }
