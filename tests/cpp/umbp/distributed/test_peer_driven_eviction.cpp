@@ -233,7 +233,7 @@ TEST_F(PeerDrivenEvictionTest, EvictsLocallyUnlessTheModeIsMaster) {
 
 TEST_F(PeerDrivenEvictionTest, BatchRemoveDropsTheCopiesAndTellsTheMaster) {
   // A node drops its own copies in every mode, as its local eviction does, and
-  // the drops reach the master's index on the heartbeat.
+  // the drops reach the master's index before BatchRemove returns.
   const std::vector<std::string> removed = {Key(0), Key(1)};
   for (const auto mode :
        {PeerEvictionMode::kLocal, PeerEvictionMode::kMasterRanked, PeerEvictionMode::kMaster}) {
@@ -257,6 +257,20 @@ TEST_F(PeerDrivenEvictionTest, BatchRemoveDropsTheCopiesAndTellsTheMaster) {
     std::vector<bool> kept;
     ASSERT_TRUE(node->Master().BatchLookup({Key(2)}, &kept).ok());
     EXPECT_EQ(kept, std::vector<bool>{true});
+
+    // Put back at once, with no heartbeat in between: a stale index would
+    // answer "already exists" and the put would write nothing.
+    PutKeys(0, 1);
+    EXPECT_TRUE(Dram()->Contains(Key(0))) << "the put after a removal wrote nothing";
+    EXPECT_TRUE(WaitFor(
+        [&] {
+          node->Master().FlushHeartbeat();
+          std::vector<bool> found;
+          return node->Master().BatchLookup({Key(0)}, &found).ok() &&
+                 found == std::vector<bool>{true};
+        },
+        std::chrono::seconds(5)))
+        << "the master does not name the key put back";
     Stop();
   }
 }
