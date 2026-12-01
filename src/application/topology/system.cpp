@@ -27,6 +27,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -54,38 +55,32 @@ void TopoSystem::Load() {
 
 namespace {
 
-// The KFD sysfs node of every GPU on the host, keyed by PCI bus id. HIP numbers
-// the GPUs it can see in this order, and sysfs lists all of them regardless of
-// HIP_VISIBLE_DEVICES or of which GPUs a container exposes.
-std::unordered_map<uint64_t, long> KfdNodeByBusId() {
+// The DRM render minor of every AMD GPU on the host, keyed by PCI bus id. amdgpu
+// assigns render minors and KFD nodes in the same probe order, which is the order
+// HIP numbers GPUs in when all are visible. PCI sysfs lists every GPU regardless of
+// HIP_VISIBLE_DEVICES or of which GPUs a container exposes, unlike amd_smi and
+// unlike KFD sysfs, which refuses to read the nodes of GPUs a container was not given.
+std::unordered_map<uint64_t, long> RenderMinorByBusId() {
   namespace fs = std::filesystem;
-  std::unordered_map<uint64_t, long> nodes;
+  std::unordered_map<uint64_t, long> minors;
   std::error_code ec;
-  for (const auto& entry : fs::directory_iterator("/sys/class/kfd/kfd/topology/nodes", ec)) {
-    long node = std::strtol(entry.path().filename().c_str(), nullptr, 10);
-    std::ifstream gpuId(entry.path() / "gpu_id");
-    uint64_t id = 0;
-    if (!(gpuId >> id) || id == 0) continue;
-
-    std::ifstream props(entry.path() / "properties");
-    std::string key;
-    uint64_t value = 0, location = 0, domain = 0;
-    bool hasLocation = false;
-    while (props >> key >> value) {
-      if (key == "location_id") {
-        location = value;
-        hasLocation = true;
-      } else if (key == "domain") {
-        domain = value;
-      }
+  for (const auto& entry : fs::directory_iterator("/sys/bus/pci/devices", ec)) {
+    std::string vendor;
+    std::getline(std::ifstream(entry.path() / "vendor"), vendor);
+    if (vendor != "0x1002") continue;
+    long minor = -1;
+    std::error_code drmEc;
+    for (const auto& drm : fs::directory_iterator(entry.path() / "drm", drmEc)) {
+      std::string name = drm.path().filename().string();
+      if (name.rfind("renderD", 0) != 0) continue;
+      long m = std::strtol(name.c_str() + 7, nullptr, 10);
+      if (minor < 0 || m < minor) minor = m;
     }
-    if (!hasLocation) continue;
-    PciBusId bus(static_cast<uint16_t>(domain), static_cast<uint8_t>(location >> 8),
-                 static_cast<uint8_t>((location >> 3) & 0x1f),
-                 static_cast<uint8_t>(location & 0x7));
-    nodes[bus.packed] = node;
+    if (minor < 0) continue;
+    PciBusId bus(entry.path().filename().string());
+    if (bus.packed != 0) minors[bus.packed] = minor;
   }
-  return nodes;
+  return minors;
 }
 
 }  // namespace
@@ -96,7 +91,7 @@ struct Candidate {
   TopoNodeNic* nic{nullptr};
 };
 
-std::vector<Candidate> SortCandidates(TopoSystem* sys, TopoNodeGpu* dev) {
+std::vector<Candidate> SortCandidates(TopoSystem* sys, TopoNodeGpu* dev, bool allNics) {
   assert(sys != nullptr && dev != nullptr);
 
   TopoSystemPci* pci = sys->GetTopoSystemPci();
@@ -107,7 +102,7 @@ std::vector<Candidate> SortCandidates(TopoSystem* sys, TopoNodeGpu* dev) {
   NumaNodeId gpuNumaNodeId = devPci->NumaNode();
 
   // Collect nic candidates
-  auto nics = net->GetNics();
+  auto nics = allNics ? net->GetAllNics() : net->GetNics();
   std::vector<Candidate> candidates;
   for (auto* nic : nics) {
     TopoNodePci* nicPci = pci->Node(nic->busId);
@@ -150,7 +145,7 @@ std::vector<Candidate> CollectAndSortCandidates(TopoSystem* sys, int id) {
                   dev->busId.String());
     return {};
   }
-  return SortCandidates(sys, dev);
+  return SortCandidates(sys, dev, /*allNics=*/false);
 }
 
 std::string TopoSystem::MatchGpuAndNic(int id) {
@@ -167,7 +162,15 @@ std::vector<std::string> TopoSystem::MatchGpuAndNics(int id, int k) {
   matches.reserve(std::min<int>(k, candidates.size()));
 
   std::unordered_set<std::string> seen;
+  // The NIC MatchGpuAndNic gives this GPU comes first, so that every GPU of a NUMA node
+  // does not start from the same NIC on a flat PCIe tree.
+  std::vector<std::string> all = MatchAllGpusAndNics();
+  if (id >= 0 && id < static_cast<int>(all.size()) && !all[id].empty()) {
+    seen.insert(all[id]);
+    matches.push_back(all[id]);
+  }
   for (const auto& candidate : candidates) {
+    if (static_cast<int>(matches.size()) >= k) break;
     if (candidate.nic == nullptr) continue;
     const std::string& name = candidate.nic->name;
     if (!seen.insert(name).second) continue;
@@ -225,22 +228,40 @@ std::vector<std::string> TopoSystem::MatchCpuNics(int numaNode, int k) {
 // process limited by HIP_VISIBLE_DEVICES to one GPU always gets the first NIC of
 // that GPU's NUMA node, so several such processes share one NIC while the NICs of
 // their own GPUs sit idle.
+//
+// The hand-out also counts the NICs MORI_RDMA_DEVICES filters out, so that a GPU keeps
+// the NIC it has on the full host. A visible GPU whose own NIC is filtered out then
+// takes a NIC that no other GPU of the host is paired with, if there is one.
 std::vector<std::string> TopoSystem::MatchAllGpusAndNics() {
+  // Every GPU of the host. amd_smi lists only the GPUs a container exposes, so the
+  // ones it does not list are added from PCI sysfs.
+  std::unordered_map<uint64_t, long> renderMinor = RenderMinorByBusId();
   std::vector<TopoNodeGpu*> hostGpus = gpu->GetGpus();
-  std::unordered_map<uint64_t, long> kfdNode = KfdNodeByBusId();
-  auto order = [&kfdNode](TopoNodeGpu* g) {
-    auto it = kfdNode.find(g->busId.packed);
-    return std::make_pair(it == kfdNode.end() ? std::numeric_limits<long>::max() : it->second,
+  std::vector<std::unique_ptr<TopoNodeGpu>> unlistedGpus;
+  {
+    std::unordered_set<uint64_t> listed;
+    for (auto* g : hostGpus) listed.insert(g->busId.packed);
+    for (const auto& entry : renderMinor) {
+      if (listed.count(entry.first)) continue;
+      auto g = std::make_unique<TopoNodeGpu>();
+      g->busId = PciBusId(entry.first);
+      hostGpus.push_back(g.get());
+      unlistedGpus.push_back(std::move(g));
+    }
+  }
+  auto order = [&renderMinor](TopoNodeGpu* g) {
+    auto it = renderMinor.find(g->busId.packed);
+    return std::make_pair(it == renderMinor.end() ? std::numeric_limits<long>::max() : it->second,
                           g->busId.packed);
   };
   std::sort(hostGpus.begin(), hostGpus.end(),
             [&order](TopoNodeGpu* a, TopoNodeGpu* b) { return order(a) < order(b); });
 
+  // Each GPU takes the best NIC that no earlier GPU took, over all NICs of the host.
   std::unordered_map<uint64_t, std::string> nicByBusId;
   std::unordered_set<std::string> matched;
-
   for (size_t i = 0; i < hostGpus.size(); i++) {
-    std::vector<Candidate> candidates = SortCandidates(this, hostGpus[i]);
+    std::vector<Candidate> candidates = SortCandidates(this, hostGpus[i], /*allNics=*/true);
     if (candidates.empty()) continue;
 
     std::string& nic = nicByBusId[hostGpus[i]->busId.packed];
@@ -253,19 +274,45 @@ std::vector<std::string> TopoSystem::MatchAllGpusAndNics() {
     if (nic.empty()) nic = candidates[i % candidates.size()].nic->name;
   }
 
+  std::unordered_set<std::string> enabled;
+  for (auto* nic : net->GetNics()) enabled.insert(nic->name);
+  // Enabled NICs that some GPU of the host is paired with.
+  std::unordered_set<std::string> taken;
+  for (const auto& entry : nicByBusId)
+    if (enabled.count(entry.second)) taken.insert(entry.second);
+
   int count;
   HIP_RUNTIME_CHECK(hipGetDeviceCount(&count));
 
-  std::vector<std::string> matches;
+  std::vector<std::string> matches(count);
+  std::vector<int> unpaired;  // visible GPUs whose own NIC is filtered out
   for (int i = 0; i < count; i++) {
     TopoNodeGpu* dev = gpu->GetGpuByLogicalId(i);
     auto it = (dev == nullptr) ? nicByBusId.end() : nicByBusId.find(dev->busId.packed);
-    if (it == nicByBusId.end()) {
+    if (it != nicByBusId.end() && enabled.count(it->second)) {
+      matches[i] = it->second;
+    } else {
+      unpaired.push_back(i);
+    }
+  }
+
+  for (size_t k = 0; k < unpaired.size(); k++) {
+    int i = unpaired[k];
+    TopoNodeGpu* dev = gpu->GetGpuByLogicalId(i);
+    std::vector<Candidate> candidates;
+    if (dev != nullptr) candidates = SortCandidates(this, dev, /*allNics=*/false);
+    if (candidates.empty()) {
       MORI_APP_WARN("Topology: GPU logical id {} has no NIC candidates", i);
-      matches.push_back("");
       continue;
     }
-    matches.push_back(it->second);
+    std::string nic;
+    for (auto& cand : candidates) {
+      if (taken.insert(cand.nic->name).second) {
+        nic = cand.nic->name;
+        break;
+      }
+    }
+    matches[i] = nic.empty() ? candidates[k % candidates.size()].nic->name : nic;
   }
 
   return matches;

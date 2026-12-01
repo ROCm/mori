@@ -21,7 +21,10 @@
 // SOFTWARE.
 #include "mori/application/topology/net.hpp"
 
+#include <algorithm>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <regex>
 #include <string>
 #include <utility>
@@ -48,6 +51,25 @@ PciBusId ParseBusIdFromSysfs(std::filesystem::path path) {
   return PciBusId(0);
 }
 
+namespace {
+
+// Active speed of an ibverbs device read from sysfs, so that no device has to be opened.
+double SysfsTotalActiveGbps(const std::string& name) {
+  namespace fs = std::filesystem;
+  double total = 0;
+  std::error_code ec;
+  for (const auto& port : fs::directory_iterator(fs::path("/sys/class/infiniband") / name / "ports", ec)) {
+    std::string state, rate;
+    std::getline(std::ifstream(port.path() / "state"), state);
+    std::getline(std::ifstream(port.path() / "rate"), rate);
+    if (state.rfind("4:", 0) != 0) continue;  // not ACTIVE
+    total += std::strtod(rate.c_str(), nullptr);
+  }
+  return total;
+}
+
+}  // namespace
+
 void TopoSystemNet::Load() {
   // Verbs (ibverbs) NICs. Non-verbs fabrics (e.g. HPE Slingshot/CXI) are
   // discovered by their transport backend and injected via AddNic().
@@ -69,6 +91,32 @@ void TopoSystemNet::Load() {
     MORI_APP_WARN("TopoSystemNet: ibverbs enumeration failed ({}); continuing without verbs NICs",
                   e.what());
   }
+  // Only when MORI_RDMA_DEVICES is set: otherwise a device RdmaContext skipped (an
+  // unsupported vendor, say) would wrongly take part in the pairing.
+  if (std::getenv("MORI_RDMA_DEVICES") != nullptr) LoadFilteredOutNics();
+}
+
+void TopoSystemNet::LoadFilteredOutNics() {
+  // NICs MORI_RDMA_DEVICES hides are listed without being opened (one may be excluded
+  // because it is broken), from the ibverbs device list and sysfs.
+  int num = 0;
+  ibv_device** list = ibv_get_device_list(&num);
+  if (list == nullptr) return;
+  for (int i = 0; list[i] != nullptr; i++) {
+    std::string name = list[i]->name;
+    bool known = std::any_of(nics.begin(), nics.end(), [&](const auto& n) { return n->name == name; });
+    if (known) continue;
+    std::error_code ec;
+    auto rPath = std::filesystem::canonical(list[i]->ibdev_path, ec);
+    if (ec) continue;
+    auto nic = std::make_unique<TopoNodeNic>();
+    nic->name = name;
+    nic->busId = ParseBusIdFromSysfs(rPath);
+    nic->totalGbps = SysfsTotalActiveGbps(name);
+    nic->enabled = false;
+    nics.emplace_back(std::move(nic));
+  }
+  ibv_free_device_list(list);
 }
 
 void TopoSystemNet::AddNic(std::string name, PciBusId busId, double totalGbps) {
@@ -79,7 +127,16 @@ void TopoSystemNet::AddNic(std::string name, PciBusId busId, double totalGbps) {
   nics.emplace_back(std::move(nic));
 }
 
+int TopoSystemNet::NumNics() const { return GetNics().size(); }
+
 std::vector<TopoNodeNic*> TopoSystemNet::GetNics() const {
+  std::vector<TopoNodeNic*> v;
+  for (const auto& nic : nics)
+    if (nic->enabled) v.push_back(nic.get());
+  return v;
+}
+
+std::vector<TopoNodeNic*> TopoSystemNet::GetAllNics() const {
   std::vector<TopoNodeNic*> v(nics.size());
   for (int i = 0; i < nics.size(); i++) v[i] = nics[i].get();
   return v;

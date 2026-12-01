@@ -70,6 +70,40 @@ int TestMatchIgnoresVisibleDevices(mori::application::TopoSystem& sys,
   return failures == 0 ? 0 : 1;
 }
 
+// With MORI_RDMA_DEVICES limited to the NICs of GPUs 1 and 2, a process that sees only
+// one of them must still get that GPU's own NIC.
+int TestMatchWithFilteredNics(mori::application::TopoSystem& sys,
+                              const std::vector<std::string>& matches) {
+  if (std::getenv("MORI_RDMA_DEVICES") || std::getenv("HIP_VISIBLE_DEVICES") ||
+      std::getenv("CUDA_VISIBLE_DEVICES") || std::getenv("ROCR_VISIBLE_DEVICES")) {
+    printf("skip filtered-NIC check: run without MORI_RDMA_DEVICES and with every GPU visible\n");
+    return 0;
+  }
+  if (matches.size() < 3 || matches[1].empty() || matches[2].empty() || matches[1] == matches[2]) {
+    printf("skip filtered-NIC check: needs GPUs 1 and 2 with distinct NICs\n");
+    return 0;
+  }
+  char self[4096] = {};
+  if (readlink("/proc/self/exe", self, sizeof(self) - 1) <= 0) return 1;
+
+  int failures = 0;
+  for (int i : {1, 2}) {
+    std::string cmd = "MORI_RDMA_DEVICES=" + matches[1] + "," + matches[2] +
+                      " HIP_VISIBLE_DEVICES=" + std::to_string(i) + " " + self + " --first-gpu";
+    FILE* child = popen(cmd.c_str(), "r");
+    if (child == nullptr) return 1;
+    char bdf[64] = {}, nic[256] = {};
+    char line[512] = {};
+    while (fgets(line, sizeof(line), child)) sscanf(line, "%63s %255s", bdf, nic);
+    int rc = pclose(child);
+    bool ok = rc == 0 && matches[i] == nic;
+    printf("gpu %d with MORI_RDMA_DEVICES=%s,%s matches %s, want %s: %s\n", i, matches[1].c_str(),
+           matches[2].c_str(), nic, matches[i].c_str(), ok ? "ok" : "MISMATCH");
+    failures += !ok;
+  }
+  return failures == 0 ? 0 : 1;
+}
+
 int TestTopoNodeGpu() {
   mori::application::TopoSystem sys{};
   auto* gpuSys = sys.GetTopoSystemGpu();
@@ -103,7 +137,8 @@ int TestTopoNodeGpu() {
     printf("gpu %d (%s) matches %s\n", i, gpu->busId.String().c_str(), matches[i].c_str());
   }
 
-  return TestMatchIgnoresVisibleDevices(sys, matches);
+  int rc = TestMatchIgnoresVisibleDevices(sys, matches);
+  return TestMatchWithFilteredNics(sys, matches) || rc;
 }
 
 int main(int argc, char** argv) {
