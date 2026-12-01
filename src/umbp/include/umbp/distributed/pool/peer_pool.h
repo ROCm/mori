@@ -193,7 +193,26 @@ class PeerPool {
   // unavailable.  The master's GetEvictionCandidates in peer-driven mode.
   using EvictionCandidateSource = std::function<std::optional<std::vector<EvictionOffer>>(
       TierType tier, const std::string& logical_tier, uint64_t bytes)>;
-  void SetEvictionCandidateSource(EvictionCandidateSource source);
+  // `in_process`: the source answers from this process's own memory, in
+  // bounded time (the L1 pools). It is then asked on the eviction thread and
+  // its answer used at once, each time one runs out, so the medium's own order
+  // only covers what the source has nothing for; an empty answer is not asked
+  // for again for kRankedCandidatesMinInterval.
+  void SetEvictionCandidateSource(EvictionCandidateSource source, bool in_process = false);
+
+  // Told what this pool drops of its own accord, with no pool lock held: the
+  // drops of Evict() (before each batch, then what became of it), a demotion
+  // that could not be carried out (after), and ClearLocal.  For an owner of a
+  // faster cache above this pool that remembers which keys it has put here.
+  // A key that is only demoted to a lower tier is not reported: it can still
+  // be read.  gone[i]: no backend of this pool holds keys[i] any more.
+  struct DropObserver {
+    std::function<void(const std::vector<std::string>& keys)> will_drop;
+    std::function<void(const std::vector<std::string>& keys, const std::vector<bool>& gone)>
+        dropped;
+    std::function<void()> cleared;
+  };
+  void SetDropObserver(DropObserver observer);
 
  private:
   // See the definition: the source GPU's HBM backend first, among equals.
@@ -359,11 +378,16 @@ class PeerPool {
   std::atomic<uint64_t> local_evict_no_candidate_{0};
   std::atomic<uint64_t> local_evict_stalled_{0};
   std::atomic<uint64_t> local_evict_master_keys_{0};
-  EvictionCandidateSource candidate_source_;  // guarded by local_evict_mutex_
+  EvictionCandidateSource candidate_source_;           // guarded by local_evict_mutex_
+  bool candidate_source_in_process_ = false;           // guarded by local_evict_mutex_
+  std::shared_ptr<const DropObserver> drop_observer_;  // guarded by local_evict_mutex_
+  std::shared_ptr<const DropObserver> DropObserverNow() const;
   // At most one source query in flight per backend; pass thread only.  Last
   // member, so a pending query is joined before anything else goes away.
   struct RankedQuery {
     std::chrono::steady_clock::time_point started{};
+    // In-process source: it had nothing to name; not asked again before this.
+    std::chrono::steady_clock::time_point empty_until{};
     std::future<std::optional<std::vector<EvictionOffer>>> answer;
   };
   std::map<uint32_t, RankedQuery> ranked_queries_;

@@ -361,6 +361,13 @@ size_t DistributedClient::BatchTouch(const std::vector<std::string>& keys) {
   return pool_client_->BatchTouch(keys);
 }
 
+bool DistributedClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
+  if (closing_) return false;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return false;
+  return pool_client_->SetLocalEvictionHooks(std::move(hooks));
+}
+
 // ---------------------------------------------------------------------------
 // RegisterMemory / DeregisterMemory
 // ---------------------------------------------------------------------------
