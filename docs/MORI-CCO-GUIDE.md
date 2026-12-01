@@ -433,6 +433,7 @@ ccoCommDestroy(comm);
 | `MORI_IGNORE_CPU_AFFINITY` | `1` skips the CPU bind done at communicator creation, leaving placement to an outer `numactl`/`torchrun` |
 | `MORI_CPU_AFFINITY_NO_SPLIT` | `1` binds to the whole NUMA node instead of this rank's own slice of it |
 | `MORI_CCO_DISABLE_PROXY`, `MORI_CCO_PROXY_CPUS` | ccoProxy; see [§10](#10-ccoproxy-host-proxy-rdma) |
+| `MORI_FLUSH_L2_ON_UNCACHED_FREE` | `1` writes back and invalidates the owning GPU's L2 before uncached window memory is released, on gfx942/gfx950. There an uncached window is cached in L2 on its own GPU, and nothing else cleans the L2 when memory is freed, so a stale line can later be written over whatever reuses the memory. Adds about 0.13 ms to each release. Off by default |
 
 Communicator creation (`ccoCommCreate`) pins the calling thread to the CPUs
 local to its current HIP device before the bootstrap and any worker thread, so

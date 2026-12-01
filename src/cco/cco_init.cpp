@@ -39,6 +39,7 @@
 #include "mori/application/application.hpp"  // Context, BootstrapNetwork
 #include "mori/application/bootstrap/local_bootstrap.hpp"
 #include "mori/application/bootstrap/socket_bootstrap.hpp"
+#include "mori/application/memory/l2_flush.hpp"
 #include "mori/application/memory/va_manager.hpp"  // HeapVAManager
 #include "mori/application/transport/rdma/rdma.hpp"
 #include "mori/application/utils/check.hpp"
@@ -824,6 +825,11 @@ int ccoCommDestroy(ccoComm* comm) {
   // Safety net for callers that allocated symmetric memory but never freed it:
   // unmap + release each straggler (same as ccoMemFree) so no mappings remain
   // in the flat VA. hipMemAddressFree fails if any sub-range is still mapped.
+  {
+    std::vector<hipMemGenericAllocationHandle_t> handles;
+    for (auto& [ptr, meta] : comm->allocTable) handles.push_back(meta.physHandle);
+    mori::application::FlushL2BeforeRelease(handles);
+  }
   for (auto& [ptr, meta] : comm->allocTable) {
     vmmProcessLock vmmLock;
     (void)hipMemUnmap(static_cast<char*>(ptr) - meta.dataOffset, meta.size);
@@ -1189,6 +1195,7 @@ int ccoMemFree(ccoComm* comm, void* ptr) {
 
   MORI_SHMEM_TRACE("ccoMemFree: rank={} ptr={} size={}", comm->rank, ptr, alignedSize);
 
+  mori::application::FlushL2BeforeRelease(meta.physHandle);
   {
     vmmProcessLock vmmLock;
     hipError_t err = hipMemUnmap(mapBase, alignedSize);

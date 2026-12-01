@@ -36,6 +36,7 @@
 #include "hip/hip_runtime_api.h"
 #include "mori/application/application.hpp"
 #include "mori/application/bootstrap/socket_bootstrap.hpp"
+#include "mori/application/memory/l2_flush.hpp"
 #include "mori/application/utils/cpu_affinity.hpp"
 #include "mori/core/transport/rdma/proxy/proxy_thread.hpp"
 #include "mori/core/utils/utils.hpp"
@@ -871,6 +872,11 @@ static void FinalizeStaticHeap(ShmemStates* states) {
   HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapObj.gpu));
 
   // Free the actual heap memory
+  if (states->memoryStates->heapType == application::HeapType::Uncached) {
+    int device = -1;
+    HIP_RUNTIME_CHECK(hipGetDevice(&device));
+    application::FlushL2BeforeFree(device);
+  }
   HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapBasePtr));
 }
 

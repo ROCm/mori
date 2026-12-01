@@ -31,6 +31,7 @@
 
 #include "hip/hip_runtime_api.h"
 #include "mori/application/bootstrap/local_bootstrap.hpp"
+#include "mori/application/memory/l2_flush.hpp"
 #include "mori/application/transport/rdma/rdma.hpp"
 #include "mori/application/transport/sdma/anvil.hpp"
 #include "mori/application/utils/check.hpp"
@@ -917,6 +918,13 @@ void SymmMemManager::FinalizeVMMHeap() {
   }
 
   // Step 2: Free all allocated chunks in local PE's virtual address space
+  {
+    std::vector<hipMemGenericAllocationHandle_t> handles;
+    for (size_t i = 0; i < vmmMaxChunks; ++i) {
+      if (vmmChunks[i].isAllocated) handles.push_back(vmmChunks[i].handle);
+    }
+    FlushL2BeforeRelease(handles);
+  }
   for (size_t i = 0; i < vmmMaxChunks; ++i) {
     if (vmmChunks[i].isAllocated) {
       void* chunkPtr =
@@ -1687,6 +1695,16 @@ void SymmMemManager::VMMFreeChunk(void* localPtr) {
   }
 
   // Step 2: Free chunks from local PE's virtual address space
+  {
+    std::vector<hipMemGenericAllocationHandle_t> handles;
+    for (size_t i = 0; i < chunksToFree; ++i) {
+      size_t idx = chunkIdx + i;
+      if (idx < vmmMaxChunks && vmmChunks[idx].isAllocated && vmmChunks[idx].refCount == 1) {
+        handles.push_back(vmmChunks[idx].handle);
+      }
+    }
+    FlushL2BeforeRelease(handles);
+  }
   RdmaDeviceContext* rdmaDeviceContext = context.GetRdmaDeviceContext();
   for (size_t i = 0; i < chunksToFree; ++i) {
     size_t idx = chunkIdx + i;

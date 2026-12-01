@@ -80,6 +80,43 @@ list(
   topology/system.cpp
   transport/rdma/proxy/proxy_thread.cpp)
 
+# Code objects whose load makes ROCr write back the whole L2 (memory/l2_flush.cpp). Only
+# gfx942/gfx950 need one: there uncached VMM memory is L2-cached (MTYPE CC) on its own GPU.
+set(_MORI_L2_FLUSH_OBJECTS "")
+set(_MORI_L2_FLUSH_DEPS "")
+if(USE_ROCM)
+  find_program(_MORI_L2_FLUSH_HIPCC NAMES hipcc HINTS "${ROCM_PATH}/bin" REQUIRED)
+  set(_MORI_L2_FLUSH_ARCHES "")
+  foreach(_target IN LISTS GPU_TARGETS)
+    string(REGEX REPLACE ":.*" "" _arch "${_target}")
+    if(_arch MATCHES "^gfx9(42|50)$")
+      list(APPEND _MORI_L2_FLUSH_ARCHES ${_arch})
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES _MORI_L2_FLUSH_ARCHES)
+  foreach(_arch IN LISTS _MORI_L2_FLUSH_ARCHES)
+    set(_object "${CMAKE_CURRENT_BINARY_DIR}/l2_flush.${_arch}.hsaco")
+    add_custom_command(
+      OUTPUT "${_object}"
+      COMMAND ${_MORI_L2_FLUSH_HIPCC} --genco --no-gpu-bundle-output "--offload-arch=${_arch}"
+              -O2 ${CMAKE_CURRENT_SOURCE_DIR}/memory/l2_flush_kernel.hip -o "${_object}"
+      DEPENDS memory/l2_flush_kernel.hip
+      COMMENT "Compiling the L2 flush code object for ${_arch}"
+      VERBATIM)
+    list(APPEND _MORI_L2_FLUSH_OBJECTS "${_arch}=${_object}")
+    list(APPEND _MORI_L2_FLUSH_DEPS "${_object}")
+  endforeach()
+endif()
+set(_MORI_L2_FLUSH_TABLE "${CMAKE_CURRENT_BINARY_DIR}/l2_flush_code_objects.cpp")
+add_custom_command(
+  OUTPUT "${_MORI_L2_FLUSH_TABLE}"
+  COMMAND ${CMAKE_COMMAND} "-DOBJECTS=${_MORI_L2_FLUSH_OBJECTS}" "-DOUT=${_MORI_L2_FLUSH_TABLE}"
+          -P ${CMAKE_SOURCE_DIR}/cmake/EmbedCodeObjects.cmake
+  DEPENDS ${_MORI_L2_FLUSH_DEPS} ${CMAKE_SOURCE_DIR}/cmake/EmbedCodeObjects.cmake
+  COMMENT "Embedding the L2 flush code objects"
+  VERBATIM)
+list(APPEND MORI_APP_SOURCES memory/l2_flush.cpp "${_MORI_L2_FLUSH_TABLE}")
+
 # libibverbs is loaded at runtime via dlopen (see ibv_shim.cpp), not linked. The
 # shim is built as an object library with hidden visibility so every mori shared
 # object that touches the verbs API embeds its own private copy and never
