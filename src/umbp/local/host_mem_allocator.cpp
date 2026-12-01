@@ -28,14 +28,29 @@
 #ifdef __linux__
 #include <linux/mempolicy.h>
 #include <sched.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
+
+// Newer than some build images' headers; the kernel rejects what it lacks.
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -45,6 +60,7 @@
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/env_time.h"
 #include "umbp/common/parallel_for.h"
 
 namespace mori::umbp {
@@ -128,19 +144,20 @@ std::string ReadHugepageMeminfoSummary() {
   return total + " " + free + " " + size;
 }
 
-void LogHugepageFallbackOnce(size_t size, size_t hugepage_size, int err) {
+// `fallback` names what the buffer gets instead.
+void LogHugepageFallbackOnce(size_t size, size_t hugepage_size, int err, const char* fallback) {
   static std::once_flag once;
-  std::call_once(once, [size, hugepage_size, err] {
+  std::call_once(once, [size, hugepage_size, err, fallback] {
     const std::string meminfo = ReadHugepageMeminfoSummary();
     MORI_UMBP_ERROR(
         "HostMemAllocator: MAP_HUGETLB allocation failed for size={} "
-        "hugepage_size={} ({} pages; {}: {}); falling back to anonymous 4 KiB pages. "
+        "hugepage_size={} ({} pages; {}: {}); falling back to {}. "
         "If this buffer is registered with a GPU, kernel compaction can migrate those "
         "pages, and every migration stops this process's GPU queues until the driver "
         "re-validates the registration. Reserve enough hugepages (vm.nr_hugepages) "
         "before starting. {}",
         size, hugepage_size, hugepage_size ? (size + hugepage_size - 1) / hugepage_size : 0, err,
-        std::strerror(err), meminfo);
+        std::strerror(err), fallback, meminfo);
   });
 }
 
@@ -228,10 +245,13 @@ const std::vector<int>& NodesWithCpus() {
   return nodes;
 }
 
-void PrefaultPages(void* ptr, size_t mapped_size, size_t stride, const HostBufferOptions& opts) {
-  // Avoid creating threads for small pools. Chunk boundaries respect hugetlb
-  // alignment as well as base pages, so MADV_POPULATE_WRITE can serve both.
-  const size_t pages = mapped_size / stride;
+// Workers split the mapping on `chunk` boundaries (the hugepage size for a
+// hugetlb or THP mapping, so no two fault into one hugepage) and touch it
+// every `stride` bytes if MADV_POPULATE_WRITE is unavailable.
+void PrefaultPages(void* ptr, size_t mapped_size, size_t stride, size_t chunk,
+                   const HostBufferOptions& opts) {
+  // Avoid creating threads for small pools.
+  const size_t pages = mapped_size / chunk;
   size_t workers = std::min<size_t>(std::clamp(opts.prefault_threads, 1, 16),
                                     std::max<size_t>(1, mapped_size / (64ULL << 20)));
   const auto& nodes = NodesWithCpus();
@@ -244,8 +264,8 @@ void PrefaultPages(void* ptr, size_t mapped_size, size_t stride, const HostBuffe
   }
   ParallelFor(workers, workers, [&](size_t i) {
     ScopedNumaAffinity affinity(spread ? nodes[i % nodes.size()] : opts.numa_node);
-    const size_t begin = (pages / workers * i + std::min(i, pages % workers)) * stride;
-    const size_t count = (pages / workers + (i < pages % workers)) * stride;
+    const size_t begin = (pages / workers * i + std::min(i, pages % workers)) * chunk;
+    const size_t count = (pages / workers + (i < pages % workers)) * chunk;
     PrefaultRange(static_cast<char*>(ptr) + begin, count, stride);
   });
 }
@@ -308,7 +328,7 @@ void ApplyPostMappingPolicies(HostBufferHandle& handle, const HostBufferOptions&
     const bool is_hugetlb = handle.actual_backing == HostBufferBacking::kAnonymousHugetlb ||
                             handle.actual_backing == HostBufferBacking::kAnonymousShmHugetlb;
     const size_t stride = is_hugetlb ? handle.actual_alignment : GetPageSize();
-    PrefaultPages(handle.ptr, handle.mapped_size, stride, opts);
+    PrefaultPages(handle.ptr, handle.mapped_size, stride, stride, opts);
   }
 }
 
@@ -329,51 +349,129 @@ bool TryBuildHugepageFlags(size_t hugepage_size, int* out_flags) {
 // memory (#679 reverted in #687).
 constexpr size_t kThpSize = 2ULL * 1024 * 1024;
 
-bool ThpRequested() {
-  const char* v = std::getenv("UMBP_HOST_USE_THP");
-  if (v == nullptr) return false;
-  const std::string s(v);
-  return s == "1" || s == "true" || s == "TRUE" || s == "yes" || s == "on";
+// Only a buffer of at least one hugepage that is prefaulted here: coverage is
+// verified and MADV_NOHUGEPAGE applied before anything registers it, and a
+// lazy buffer (e.g. the per-Get re-cache copy) would otherwise compact on its
+// hot path for no registration benefit.
+bool ThpWanted(size_t size, const HostBufferOptions& opts) {
+  return size >= kThpSize && opts.prefault && GetEnvBool("UMBP_HOST_USE_THP", false);
 }
 
-// Bytes of [ptr, ptr + size) backed by THP, from /proc/self/smaps.  Adjacent
-// anonymous mappings can merge into one VMA, so a partly huge VMA is only
-// credited with the huge bytes that cannot lie outside our range, a lower
-// bound (under-reporting falls back to 4 KiB pages).  nullopt when smaps is
-// unreadable.
-std::optional<size_t> ThpBackedBytes(void* ptr, size_t size) {
-  std::ifstream smaps("/proc/self/smaps");
-  if (!smaps.is_open()) return std::nullopt;
+// What a hugetlb request that fell back to kAnonymous gets.
+const char* AnonymousFallbackName(size_t size, const HostBufferOptions& opts) {
+  return ThpWanted(size, opts)
+             ? "anonymous pages with transparent hugepages (UMBP_HOST_USE_THP; coverage is logged "
+               "per buffer)"
+             : "anonymous 4 KiB pages";
+}
+
+// Why this process cannot get THP, or empty when it can.
+std::string ThpUnavailableReason() {
+  static const std::string mode = [] {
+    std::ifstream input("/sys/kernel/mm/transparent_hugepage/enabled");
+    std::string line;
+    std::getline(input, line);
+    return line;
+  }();
+  if (mode.empty()) return "this kernel has no transparent hugepages";
+  if (mode.find("[never]") != std::string::npos) {
+    return "/sys/kernel/mm/transparent_hugepage/enabled is never";
+  }
+#if defined(__linux__) && defined(PR_GET_THP_DISABLE)
+  if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) == 1) {
+    return "THP is disabled for this process (PR_SET_THP_DISABLE)";
+  }
+#endif
+  return {};
+}
+
+void LogThpUnavailableOnce(const std::string& reason) {
+  static std::once_flag once;
+  std::call_once(once, [&reason] {
+    MORI_UMBP_WARN("HostMemAllocator: UMBP_HOST_USE_THP is set but {}; using 4 KiB pages", reason);
+  });
+}
+
+#ifdef __linux__
+// PAGEMAP_SCAN (Linux 6.7), declared here for older kernel headers.
+struct PageRegion {
+  uint64_t start, end, categories;
+};
+struct PmScanArg {
+  uint64_t size, flags, start, end, walk_end, vec, vec_len, max_pages;
+  uint64_t category_inverted, category_mask, category_anyof_mask, return_mask;
+};
+constexpr unsigned long kPagemapScan = _IOWR('f', 16, PmScanArg);
+constexpr uint64_t kPageIsHuge = 1ULL << 6;  // PMD-mapped THP or hugetlb
+
+// Huge-mapped bytes of [begin, end), from this range's page tables only.
+// nullopt on a kernel without PAGEMAP_SCAN.
+std::optional<size_t> PagemapScanHugeBytes(uintptr_t begin, uintptr_t end) {
+  const int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return std::nullopt;
+  PageRegion regions[64];
+  size_t huge = 0;
+  for (uintptr_t cursor = begin; cursor < end;) {
+    PmScanArg arg{};
+    arg.size = sizeof(arg);
+    arg.start = cursor;
+    arg.end = end;
+    arg.vec = reinterpret_cast<uintptr_t>(regions);
+    arg.vec_len = std::size(regions);
+    arg.category_mask = kPageIsHuge;
+    arg.return_mask = kPageIsHuge;
+    const long found = ioctl(fd, kPagemapScan, &arg);
+    if (found < 0) {
+      close(fd);
+      return std::nullopt;
+    }
+    for (long i = 0; i < found; ++i) huge += regions[i].end - regions[i].start;
+    if (arg.walk_end <= cursor) break;
+    cursor = arg.walk_end;
+  }
+  close(fd);
+  return huge;
+}
+#endif
+
+std::optional<size_t> HugeBackedBytesImpl(const void* ptr, size_t size) {
   const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
   const uintptr_t end = begin + size;
-  size_t backed = 0;
-  bool in_range = false;
-  uintptr_t vma_begin = 0, vma_end = 0;
-  std::string line;
-  while (std::getline(smaps, line)) {
-    // VMA headers ("lo-hi perms ...") are the only lines whose first token
-    // does not end in ':'.
-    const std::string first = line.substr(0, line.find(' '));
-    if (!first.empty() && first.back() != ':') {
-      const size_t dash = first.find('-');
-      if (dash == std::string::npos) continue;
-      // strtoull, not stoull: the allocator must not throw.
-      vma_begin = std::strtoull(first.c_str(), nullptr, 16);
-      vma_end = std::strtoull(first.c_str() + dash + 1, nullptr, 16);
-      in_range = vma_begin < end && vma_end > begin;
-      continue;
-    }
-    if (!in_range || line.rfind("AnonHugePages:", 0) != 0) continue;
-    std::istringstream field(line.substr(sizeof("AnonHugePages:") - 1));
-    size_t kib = 0;
-    field >> kib;
-    const size_t vma_huge = kib * 1024;
-    const size_t overlap =
-        std::min<uintptr_t>(end, vma_end) - std::max<uintptr_t>(begin, vma_begin);
-    const size_t outside = (vma_end - vma_begin) - overlap;
-    if (vma_huge > outside) backed += std::min<size_t>(vma_huge - outside, overlap);
-  }
-  return backed;
+#ifdef __linux__
+  if (auto huge = PagemapScanHugeBytes(begin, end)) return huge;
+#endif
+  std::ifstream smaps("/proc/self/smaps");
+  if (!smaps.is_open()) return std::nullopt;
+  return detail::SmapsHugeBytes(smaps, begin, end);
+}
+
+// One hugepage-sized chunk per prefault worker unit, so two workers never
+// fault into the same PMD.
+void PrefaultThp(HostBufferHandle& handle, const HostBufferOptions& opts) {
+  HostBufferOptions no_prefault = opts;
+  no_prefault.prefault = false;
+  ApplyPostMappingPolicies(handle, no_prefault);
+  if (!handle.valid()) return;
+  PrefaultPages(handle.ptr, handle.mapped_size, GetPageSize(), kThpSize, opts);
+}
+
+HostBufferHandle AllocAnonymousBasePages(size_t size, const HostBufferOptions& opts) {
+  HostBufferHandle handle;
+  const size_t page_size = GetPageSize();
+  const std::optional<size_t> mapped_size = AlignUpChecked(size, page_size);
+  if (!mapped_size.has_value()) return handle;
+
+  void* ptr =
+      mmap(nullptr, *mapped_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  if (ptr == MAP_FAILED) return handle;
+
+  handle.ptr = ptr;
+  handle.requested_size = size;
+  handle.mapped_size = *mapped_size;
+  handle.actual_backing = HostBufferBacking::kAnonymous;
+  handle.actual_alignment = page_size;
+  ApplyPostMappingPolicies(handle, opts);
+  return handle;
 }
 
 HostBufferHandle AllocAnonymousThp(size_t size, const HostBufferOptions& opts) {
@@ -396,11 +494,23 @@ HostBufferHandle AllocAnonymousThp(size_t size, const HostBufferOptions& opts) {
   if (tail > 0) munmap(reinterpret_cast<void*>(aligned + *mapped_size), tail);
   void* ptr = reinterpret_cast<void*>(aligned);
 
+#if defined(__linux__) && defined(PR_SET_VMA_ANON_NAME)
+  // A name of its own keeps the kernel from merging this mapping with a
+  // neighbour (another buffer mid-prefault, or a foreign MADV_HUGEPAGE
+  // mapping), which would blur its smaps coverage.  Best effort: needs
+  // CONFIG_ANON_VMA_NAME, and PAGEMAP_SCAN does not depend on it.
+  static std::atomic<uint64_t> next_name{0};
+  const std::string name = "umbp_thp_" + std::to_string(next_name.fetch_add(1));
+  (void)prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, ptr, *mapped_size, name.c_str());
+#endif
+
   // Must precede the first fault (mbind does not fault; prefault does).
   if (madvise(ptr, *mapped_size, MADV_HUGEPAGE) != 0) {
     const int err = errno;
-    MORI_UMBP_WARN("HostMemAllocator: madvise(MADV_HUGEPAGE) failed ({}: {}); using 4 KiB pages",
-                   err, std::strerror(err));
+    munmap(ptr, *mapped_size);
+    LogThpUnavailableOnce(std::string("madvise(MADV_HUGEPAGE) failed (") + std::to_string(err) +
+                          ": " + std::strerror(err) + ")");
+    return AllocAnonymousBasePages(size, opts);
   }
 
   handle.ptr = ptr;
@@ -408,10 +518,20 @@ HostBufferHandle AllocAnonymousThp(size_t size, const HostBufferOptions& opts) {
   handle.mapped_size = *mapped_size;
   handle.actual_backing = HostBufferBacking::kAnonymous;
   handle.actual_alignment = GetPageSize();
-  ApplyPostMappingPolicies(handle, opts);
+  PrefaultThp(handle, opts);
   if (!handle.valid()) return handle;
 
-  const std::optional<size_t> backed = ThpBackedBytes(handle.ptr, handle.mapped_size);
+  std::optional<size_t> backed = HugeBackedBytesImpl(handle.ptr, handle.mapped_size);
+  if (backed.has_value() && *backed < handle.mapped_size) {
+    // Fill the shortfall synchronously before giving up on 2 MiB pages
+    // (Linux 6.1+; older kernels reject it and keep the shortfall).
+    if (madvise(handle.ptr, handle.mapped_size, MADV_COLLAPSE) == 0 || errno != EINVAL) {
+      const size_t before = *backed;
+      backed = HugeBackedBytesImpl(handle.ptr, handle.mapped_size);
+      MORI_UMBP_INFO("HostMemAllocator: MADV_COLLAPSE raised THP coverage of size={} from {} to {}",
+                     handle.mapped_size, before, backed.value_or(0));
+    }
+  }
   if (backed.has_value() && *backed >= handle.mapped_size) {
     // Every PMD is huge: registration may treat the buffer as 2 MiB pages.
     handle.actual_alignment = kThpSize;
@@ -427,37 +547,23 @@ HostBufferHandle AllocAnonymousThp(size_t size, const HostBufferOptions& opts) {
         backed.has_value() ? 100.0 * static_cast<double>(*backed) / handle.mapped_size : 0.0);
   }
   // Everything is faulted in; stop khugepaged from collapsing the 4 KiB
-  // remainder later, which would remap pages under a live GPU/NIC
-  // registration.  Existing huge mappings are kept.
+  // remainder later.  Coverage is not re-checked after registration: mori-io
+  // pins lazily, on the first transfer, and a long-term pin migrates only
+  // ZONE_MOVABLE/CMA pages, which ordinary anonymous memory is not.
   (void)madvise(handle.ptr, handle.mapped_size, MADV_NOHUGEPAGE);
   return handle;
 }
 
 HostBufferHandle AllocAnonymous(size_t size, const HostBufferOptions& opts) {
-  HostBufferHandle handle;
-  if (size == 0) return handle;
+  if (size == 0) return {};
   // A buffer under one hugepage cannot hold one; keep it at base pages
-  // rather than round it up to 2 MiB.  THP also needs prefault: only then is
-  // coverage verified and MADV_NOHUGEPAGE applied before registration, and a
-  // lazy buffer (e.g. the per-Get re-cache copy) would otherwise compact on
-  // its hot path for no registration benefit.
-  if (size >= kThpSize && opts.prefault && ThpRequested()) return AllocAnonymousThp(size, opts);
-
-  const size_t page_size = GetPageSize();
-  const std::optional<size_t> mapped_size = AlignUpChecked(size, page_size);
-  if (!mapped_size.has_value()) return handle;
-
-  void* ptr =
-      mmap(nullptr, *mapped_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-  if (ptr == MAP_FAILED) return handle;
-
-  handle.ptr = ptr;
-  handle.requested_size = size;
-  handle.mapped_size = *mapped_size;
-  handle.actual_backing = HostBufferBacking::kAnonymous;
-  handle.actual_alignment = page_size;
-  ApplyPostMappingPolicies(handle, opts);
-  return handle;
+  // rather than round it up to 2 MiB.
+  if (ThpWanted(size, opts)) {
+    const std::string reason = ThpUnavailableReason();
+    if (reason.empty()) return AllocAnonymousThp(size, opts);
+    LogThpUnavailableOnce(reason);
+  }
+  return AllocAnonymousBasePages(size, opts);
 }
 
 HostBufferHandle AllocAnonymousShm(size_t size, const HostBufferOptions& opts) {
@@ -531,7 +637,7 @@ HostBufferHandle AllocAnonymousShmHugetlb(size_t size, const HostBufferOptions& 
   if (!mapped_size.has_value()) return handle;
 
 #if !defined(MFD_HUGETLB) || !defined(MAP_HUGETLB)
-  LogHugepageFallbackOnce(size, opts.hugepage_size, ENOTSUP);
+  LogHugepageFallbackOnce(size, opts.hugepage_size, ENOTSUP, "anonymous shared 4 KiB pages");
   HostBufferOptions fallback = opts;
   fallback.backing = HostBufferBacking::kAnonymousShm;
   return AllocAnonymousShm(size, fallback);
@@ -550,7 +656,7 @@ HostBufferHandle AllocAnonymousShmHugetlb(size_t size, const HostBufferOptions& 
   const int fd =
       MemfdCreate("umbp_host_buffer_hugetlb", MFD_CLOEXEC | MFD_HUGETLB | hugepage_flags);
   if (fd < 0) {
-    LogHugepageFallbackOnce(size, opts.hugepage_size, errno);
+    LogHugepageFallbackOnce(size, opts.hugepage_size, errno, "anonymous shared 4 KiB pages");
     HostBufferOptions fallback = opts;
     fallback.backing = HostBufferBacking::kAnonymousShm;
     return AllocAnonymousShm(size, fallback);
@@ -568,7 +674,7 @@ HostBufferHandle AllocAnonymousShmHugetlb(size_t size, const HostBufferOptions& 
 
   void* ptr = mmap(nullptr, *mapped_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_HUGETLB, fd, 0);
   if (ptr == MAP_FAILED) {
-    LogHugepageFallbackOnce(size, opts.hugepage_size, errno);
+    LogHugepageFallbackOnce(size, opts.hugepage_size, errno, "anonymous shared 4 KiB pages");
     close(fd);
     HostBufferOptions fallback = opts;
     fallback.backing = HostBufferBacking::kAnonymousShm;
@@ -610,7 +716,7 @@ HostBufferHandle AllocAnonymousHugetlb(size_t size, const HostBufferOptions& opt
   if (!mapped_size.has_value()) return handle;
 
 #ifndef MAP_HUGETLB
-  LogHugepageFallbackOnce(size, opts.hugepage_size, ENOTSUP);
+  LogHugepageFallbackOnce(size, opts.hugepage_size, ENOTSUP, AnonymousFallbackName(size, opts));
   HostBufferOptions fallback = opts;
   fallback.backing = HostBufferBacking::kAnonymous;
   return AllocAnonymous(size, fallback);
@@ -629,7 +735,8 @@ HostBufferHandle AllocAnonymousHugetlb(size_t size, const HostBufferOptions& opt
   const int flags = MAP_ANONYMOUS | MAP_PRIVATE | MAP_HUGETLB | hugepage_flags;
   void* ptr = mmap(nullptr, *mapped_size, PROT_READ | PROT_WRITE, flags, -1, 0);
   if (ptr == MAP_FAILED) {
-    LogHugepageFallbackOnce(size, opts.hugepage_size, errno);
+    const int err = errno;  // before AnonymousFallbackName, which may log
+    LogHugepageFallbackOnce(size, opts.hugepage_size, err, AnonymousFallbackName(size, opts));
     HostBufferOptions fallback = opts;
     fallback.backing = HostBufferBacking::kAnonymous;
     return AllocAnonymous(size, fallback);
@@ -646,6 +753,59 @@ HostBufferHandle AllocAnonymousHugetlb(size_t size, const HostBufferOptions& opt
 }
 
 }  // namespace
+
+namespace detail {
+// VMAs come in ascending address order, so the scan stops past `end`.  A VMA
+// can be wider than the range (adjacent anonymous mappings merge), so it is
+// credited only with the huge bytes that cannot lie outside the range, a
+// lower bound; under-reporting falls back to 4 KiB pages.
+std::optional<size_t> SmapsHugeBytes(std::istream& smaps, uintptr_t begin, uintptr_t end) {
+  size_t backed = 0;
+  size_t vma_huge = 0;
+  bool in_range = false;
+  uintptr_t vma_begin = 0, vma_end = 0;
+  auto credit = [&] {
+    if (!in_range) return;
+    const size_t overlap =
+        std::min<uintptr_t>(end, vma_end) - std::max<uintptr_t>(begin, vma_begin);
+    const size_t outside = (vma_end - vma_begin) - overlap;
+    if (vma_huge > outside) backed += std::min<size_t>(vma_huge - outside, overlap);
+  };
+  std::string line;
+  while (std::getline(smaps, line)) {
+    // VMA headers ("lo-hi perms ...") are the only lines whose first token
+    // does not end in ':'.
+    const std::string first = line.substr(0, line.find(' '));
+    if (!first.empty() && first.back() != ':') {
+      const size_t dash = first.find('-');
+      if (dash == std::string::npos) continue;
+      credit();
+      // strtoull, not stoull: the allocator must not throw.
+      vma_begin = std::strtoull(first.c_str(), nullptr, 16);
+      vma_end = std::strtoull(first.c_str() + dash + 1, nullptr, 16);
+      if (vma_begin >= end) return backed;
+      in_range = vma_end > begin && vma_end > vma_begin;
+      vma_huge = 0;
+      continue;
+    }
+    if (!in_range) continue;
+    for (const char* key : {"AnonHugePages:", "Shared_Hugetlb:", "Private_Hugetlb:"}) {
+      const size_t key_len = std::strlen(key);
+      if (line.compare(0, key_len, key) == 0) {
+        vma_huge += std::strtoull(line.c_str() + key_len, nullptr, 10) * 1024;
+        break;
+      }
+    }
+  }
+  credit();
+  return backed;
+}
+}  // namespace detail
+
+std::optional<size_t> HostMemAllocator::HugeBackedBytes(const void* ptr, size_t size) {
+  if (ptr == nullptr || size == 0) return std::nullopt;
+  return HugeBackedBytesImpl(ptr, size);
+}
 
 HostBufferHandle HostMemAllocator::Alloc(size_t size, const HostBufferOptions& opts) {
   switch (opts.backing) {
