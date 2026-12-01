@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "umbp/common/numa_config.h"
@@ -49,6 +51,7 @@ enum class UMBPRole : int {
 
 enum class UMBPSsdLayoutMode : int {
   SegmentedLog = 1,
+  OffsetAllocator = 2,
 };
 
 enum class UMBPIoBackend : int {
@@ -170,8 +173,20 @@ struct UMBPSsdConfig {
   // peer evicts its oldest keys down to low_watermark.  Mirrors the DRAM tier's
   // env-tunable convention (UMBP_DRAM_HIGH_WM / LOW_WM); NOT the master-side
   // EvictionConfig (whose watermarks are intentionally not env-tunable).
-  double high_watermark = 0.9;
-  double low_watermark = 0.7;
+  // Unset: the layout's band, see EffectiveWatermarks().
+  std::optional<double> high_watermark;
+  std::optional<double> low_watermark;
+
+  // The SSD watermarks in force.  A watermark that is not set takes the
+  // layout's default.  The segment log frees disk a whole segment at a time and
+  // needs the wide 0.9/0.7 band.  The offset_allocator layout (file backend
+  // only, the SPDK backends ignore layout_mode) frees each key's allocation at
+  // once and runs at 0.99/0.97.  Validate() rejects a band with low >= high.
+  std::pair<double, double> EffectiveWatermarks() const {
+    const bool per_key = layout_mode == UMBPSsdLayoutMode::OffsetAllocator && ssd_backend == "file";
+    return {high_watermark.value_or(per_key ? 0.99 : 0.9),
+            low_watermark.value_or(per_key ? 0.97 : 0.7)};
+  }
 
   // SSD backend selection. "file" uses the segmented-log SSDTier; "spdk" /
   // "spdk_proxy" use the SPDK NVMe path (direct SpdkSsdTier for one process, or
@@ -228,10 +243,14 @@ struct UMBPSsdConfig {
     }
     // Watermarks must satisfy 0 < low < high <= 1.  Fail fast on a misconfigured
     // value rather than silently clamping (a clamp would hide the config error).
-    if (!(high_watermark > 0.0 && high_watermark <= 1.0 && low_watermark > 0.0 &&
-          low_watermark < high_watermark)) {
+    const auto [high, low] = EffectiveWatermarks();
+    if (!(high > 0.0 && high <= 1.0 && low > 0.0 && low < high)) {
       if (error_message)
-        *error_message = "ssd watermarks must satisfy 0 < low_watermark < high_watermark <= 1";
+        *error_message =
+            "ssd watermarks must satisfy 0 < low_watermark < high_watermark <= 1, got high=" +
+            std::to_string(high) + " low=" + std::to_string(low) +
+            ".  A watermark that is not set takes the layout default: 0.99/0.97 for "
+            "offset_allocator, else 0.9/0.7.";
       return false;
     }
     return true;
@@ -781,6 +800,19 @@ struct UMBPConfig {
     cfg.ssd.storage_dir = getenv_str("UMBP_SSD_DIR", cfg.ssd.storage_dir);
     cfg.ssd.capacity_bytes = getenv_size("UMBP_SSD_CAPACITY", cfg.ssd.capacity_bytes);
     cfg.ssd.segment_size_bytes = getenv_size("UMBP_SSD_SEGMENT_SIZE", cfg.ssd.segment_size_bytes);
+    {
+      // Empty keeps the configured layout.  Any other value is an error, so a
+      // typo cannot run the wrong layout.
+      const std::string layout = getenv_str("UMBP_SSD_LAYOUT", "");
+      if (layout == "segmented_log" || layout == "SEGMENTED_LOG") {
+        cfg.ssd.layout_mode = UMBPSsdLayoutMode::SegmentedLog;
+      } else if (layout == "offset_allocator" || layout == "OFFSET_ALLOCATOR") {
+        cfg.ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+      } else if (!layout.empty()) {
+        throw std::invalid_argument("UMBP_SSD_LAYOUT=" + layout +
+                                    ": use 'segmented_log' or 'offset_allocator'");
+      }
+    }
     cfg.ssd.shard_io_threads = getenv_int("UMBP_SSD_SHARD_IO_THREADS", cfg.ssd.shard_io_threads);
     cfg.ssd.tier_io_threads = getenv_int("UMBP_SSD_TIER_IO_THREADS", cfg.ssd.tier_io_threads);
     cfg.ssd.io.read_rings = getenv_size("UMBP_SSD_READ_RINGS", cfg.ssd.io.read_rings);
@@ -809,8 +841,9 @@ struct UMBPConfig {
     cfg.eviction.policy = getenv_str("UMBP_EVICTION_POLICY", cfg.eviction.policy);
     cfg.dram.high_watermark = getenv_double("UMBP_DRAM_HIGH_WM", cfg.dram.high_watermark);
     cfg.dram.low_watermark = getenv_double("UMBP_DRAM_LOW_WM", cfg.dram.low_watermark);
-    cfg.ssd.high_watermark = getenv_double("UMBP_SSD_HIGH_WM", cfg.ssd.high_watermark);
-    cfg.ssd.low_watermark = getenv_double("UMBP_SSD_LOW_WM", cfg.ssd.low_watermark);
+    // Unset, the band follows ssd.layout_mode (UMBPSsdConfig::EffectiveWatermarks).
+    if (const char* v = std::getenv("UMBP_SSD_HIGH_WM")) cfg.ssd.high_watermark = std::atof(v);
+    if (const char* v = std::getenv("UMBP_SSD_LOW_WM")) cfg.ssd.low_watermark = std::atof(v);
     cfg.dram.use_hugepages =
         getenv_int("UMBP_DRAM_USE_HUGEPAGES", cfg.dram.use_hugepages ? 1 : 0) != 0;
     cfg.dram.hugepage_size = getenv_size("UMBP_DRAM_HUGEPAGE_SIZE", cfg.dram.hugepage_size);

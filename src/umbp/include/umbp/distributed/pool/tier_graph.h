@@ -56,8 +56,10 @@ class LogicalTierGraph {
     std::vector<LogicalTierBackendConfig> members;
     std::vector<TierIndex> offload_to;
     PoolOffloadTrigger trigger = PoolOffloadTrigger::kOnEvict;
-    double high_watermark = 0.9;
-    double low_watermark = 0.7;
+    double high_watermark = kDefaultTierHighWatermark;
+    double low_watermark = kDefaultTierLowWatermark;
+    // True if the policy set high_watermark or low_watermark for this tier.
+    bool watermarks_set = false;
     PoolPromoteTrigger promote_trigger = PoolPromoteTrigger::kNever;
     uint32_t promote_hits = 0;
     PoolTransitionMode promote_mode = PoolTransitionMode::kCopy;

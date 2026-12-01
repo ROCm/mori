@@ -71,6 +71,10 @@ struct TierCapacity {
   // Largest single value the tier can currently admit. Zero means
   // available_bytes for backward-compatible single-backend reports.
   uint64_t max_allocatable_bytes = 0;
+  // The backend refused a write of this size and needs a free range this large.
+  // PeerPool runs one eviction pass for it, also under the high watermark.
+  // 0 means no need.  This value stays on the peer.  The master does not get it.
+  uint64_t contiguous_need_bytes = 0;
 };
 
 // Slots to reserve in a per-key index over a paged tier.  A key takes at least a

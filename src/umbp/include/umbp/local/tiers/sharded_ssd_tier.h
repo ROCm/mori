@@ -85,6 +85,10 @@ class ShardedSsdTier : public TierBackend {
   void SetRetiredFileHook(std::function<void(int fd)> on_close,
                           std::chrono::milliseconds grace) override;
   TierSpaceStats SpaceStats() const override;
+  // The largest need of a shard, or 0 when a shard has a free range for it.
+  // Placement then puts a record of that size on that shard (PickShardLocked),
+  // so no eviction is necessary.
+  uint64_t ContiguousNeedBytes() const override;
   std::optional<RecordLocation> LocateRecord(const std::string& key) override;
   std::optional<RecordReservation> ReserveRecord(const std::string& key, size_t size) override;
   bool CommitRecord(const std::string& key, const RecordReservation& r) override;
@@ -121,7 +125,12 @@ class ShardedSsdTier : public TierBackend {
   // Shard for a new key of @p size: the one with the most projected free space
   // that can still fit it, or -1 when none can.  Caller holds map_mu_ exclusively
   // and passes the projected reservation through free_hint_ (see ReserveLocked).
-  int PickShardLocked(size_t size) const;
+  // @p key_len sizes the record for the offset_allocator fallback.
+  int PickShardLocked(size_t size, size_t key_len) const;
+  // Adds or removes a write of @p record bytes to unwritten_bytes_.  Caller
+  // holds map_mu_ exclusively.
+  void StartWriteLocked(int shard, uint64_t record) { unwritten_bytes_[shard] += record; }
+  void EndWriteLocked(int shard, uint64_t record) { unwritten_bytes_[shard] -= record; }
 
   // Resolve an existing key's shard; -1 when the key is unknown here.  Caller
   // holds at least a shared lock on map_mu_.
@@ -153,6 +162,10 @@ class ShardedSsdTier : public TierBackend {
   mutable std::shared_mutex map_mu_;
   std::unordered_map<std::string, KeyLoc> key_shard_;
   std::vector<size_t> used_hint_;  // guarded by map_mu_
+  // Per shard, the record bytes of the writes that have a shard but have not
+  // ended.  The shard's largest free range does not show them yet.  Guarded by
+  // map_mu_.
+  std::vector<uint64_t> unwritten_bytes_;
 };
 
 }  // namespace mori::umbp
