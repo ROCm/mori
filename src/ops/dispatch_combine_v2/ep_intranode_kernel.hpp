@@ -185,8 +185,9 @@ struct EpMultiWarpIter {
 //     barrier it is exposed.
 //   * the warp that waits is whichever block got here first, not block 0, which
 //     may arrive early and then spin for the whole of everyone else's work.
+// Returns true in the warps that wrote statistics (the first arriver's and the last's warp 0).
 template <EpCfg kCfg>
-__device__ __forceinline__ void EpDispatchNotify(EpArgs args) {
+__device__ __forceinline__ bool EpDispatchNotify(EpArgs args) {
   constexpr int kNpes = kCfg.worldSize;
   constexpr unsigned kNoTicket = ~0u;
   const int myPe = args.rank;
@@ -273,6 +274,8 @@ __device__ __forceinline__ void EpDispatchNotify(EpArgs args) {
       EpLocal<int>(win, args.offTokOff)[0] = 0;
     }
   }
+  return isFirstArriver ||
+         ((warpId == 0) && (arriveTicket == kHighestTicket || drainTicket == kHighestTicket));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -443,15 +446,18 @@ __device__ __forceinline__ void EpDispatchRoute(const EpArgs& args, int tokenId,
 // Statistics: the last block to finish is not block 0 here, and the first arriver reads the
 // inbound counts possibly before block 0 has decided whether this dispatch counts. So every
 // block reports in once it is done, and warp 0 of block 0 waits for all of them, counts what
-// the first arriver read, and then (EpStatsLaunch's destructor) takes the end time.
+// the first arriver read, and then (EpStatsLaunch's destructor) takes the end time. Only the
+// warps that wrote statistics release before reporting in: a fence in every block cost
+// 27 us a dispatch on MI300X (EP8, 128 tokens).
 template <EpCfg kCfg>
-__device__ __forceinline__ void EpStatsDispatchLeave(const EpArgs& args, int warpId, int laneId) {
+__device__ __forceinline__ void EpStatsDispatchLeave(const EpArgs& args, int warpId, int laneId,
+                                                     bool wroteStats) {
   constexpr int kNpes = kCfg.worldSize;
   uint64_t* stats = reinterpret_cast<uint64_t*>(args.trafficStats);
   if (stats == nullptr) return;
   uint64_t* arrived = stats + ::mori::moe::EpStatsArrivedOffset(kNpes);
-  __threadfence();
-  __syncthreads();
+  // Thread 0 is in warp 0, the only warp that can have written them.
+  if (wroteStats) __threadfence();
   if (threadIdx.x == 0) {
     __hip_atomic_fetch_add(arrived, static_cast<uint64_t>(1), __ATOMIC_RELAXED,
                            __HIP_MEMORY_SCOPE_AGENT);
@@ -651,8 +657,8 @@ __device__ void EpDispatchBody(EpArgs args) {
     }
   }
 
-  EpDispatchNotify<kCfg>(args);
-  EpStatsDispatchLeave<kCfg>(args, warpId, laneId);
+  const bool wroteStats = EpDispatchNotify<kCfg>(args);
+  EpStatsDispatchLeave<kCfg>(args, warpId, laneId, wroteStats);
 }
 
 /* ------------------------------------------------------------------------- */

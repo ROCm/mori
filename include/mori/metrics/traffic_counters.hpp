@@ -420,7 +420,7 @@ MORI_COUNTER_DEVICE_FN void RdmaTrafficCount(uint64_t*, int, int, int, uint64_t)
 //    mirror         1       host-set: address of the host-mapped copy of the counters
 //    arrived        1       blocks of the running launch that are done (EpStatsSpan)
 //    seqStart       1       when a dispatch or combine of several launches started
-//    period         1       host-set: one dispatch in so many counts
+//    period         1       one dispatch in so many counts: the mirror's, as last read
 //    weight         1       what the dispatch in progress and its combine count for; 0 = skipped
 //    seq            1       dispatches so far, counted or not
 //    mark           1       1 in a skipped dispatch right before one that counts
@@ -443,7 +443,9 @@ MORI_COUNTER_DEVICE_FN void RdmaTrafficCount(uint64_t*, int, int, int, uint64_t)
 //  the metrics thread would invalidate a graph capture.
 //
 //  Sampling. The host writes `period` into host-mapped memory (the mirror's
-//  slot). One thread per dispatch turns it into `weight` (EpStatsDecide) before
+//  slot); the device re-reads it at the first dispatch of each row of `period`
+//  (every kEpStatsPeriodRefresh while 0), so a change takes up to that many
+//  dispatches. One thread per dispatch turns it into `weight` (EpStatsDecide) before
 //  any counting site runs; the combine goes by its dispatch's weight. Which
 //  dispatch of every N counts is a hash of its number, the same on every rank.
 //  A skipped dispatch right before one that counts (`mark`) records its end.
@@ -478,6 +480,9 @@ constexpr size_t EpStatsSeqOffset(int n) { return EpStatsCounterSlots(n) + 7; }
 constexpr size_t EpStatsMarkOffset(int n) { return EpStatsCounterSlots(n) + 8; }
 constexpr size_t EpStatsPendingOffset(int n) { return EpStatsCounterSlots(n) + 9; }
 constexpr size_t EpStatsSlots(int n) { return EpStatsCounterSlots(n) + 9 + static_cast<size_t>(n); }
+
+// Dispatches between two reads of the host's period while it is 0 (paused).
+inline constexpr uint64_t kEpStatsPeriodRefresh = 64;
 
 // Place (0 .. period - 1) of the dispatch that counts within row `row` of `period`
 // dispatches. The same on every rank; the FlyDSL kernels compute it too (20-bit steps).
@@ -521,11 +526,15 @@ MORI_COUNTER_DEVICE_FN bool EpStatsActive(uint64_t* stats, int n) {
 // counting site of the dispatch runs.
 MORI_COUNTER_DEVICE_FN void EpStatsDecide(uint64_t* stats, int n) {
   if (stats == nullptr) return;
-  // The host writes the period into the mirror.
-  uint64_t* mirror = reinterpret_cast<uint64_t*>(stats[EpStatsMirrorOffset(n)]);
-  const uint64_t period = mirror[EpStatsPeriodOffset(n)];
   const uint64_t seq = stats[EpStatsSeqOffset(n)];
   stats[EpStatsSeqOffset(n)] = seq + 1;
+  uint64_t period = stats[EpStatsPeriodOffset(n)];
+  // The host writes the period into the mirror, a PCIe read away: re-read once a row.
+  if (seq % (period == 0 ? kEpStatsPeriodRefresh : period) == 0) {
+    uint64_t* mirror = reinterpret_cast<uint64_t*>(stats[EpStatsMirrorOffset(n)]);
+    period = mirror[EpStatsPeriodOffset(n)];
+    stats[EpStatsPeriodOffset(n)] = period;
+  }
   uint64_t weight = period;  // 0: nothing counts; 1: everything does
   uint64_t mark = 0;
   if (period > 1 && seq % period != EpStatsSamplePlace(seq / period, period)) {

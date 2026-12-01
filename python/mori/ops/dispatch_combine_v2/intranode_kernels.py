@@ -117,11 +117,31 @@ def _stats_place(row, period):
     return (h * period) >> fx.Int64(20)
 
 
-def _stats_decide(addr_stats, npes):
-    """Settles whether this dispatch and its combine count; ONE thread, first."""
+# kEpStatsPeriodRefresh of traffic_counters.hpp.
+_STATS_PERIOD_REFRESH = 64
+
+
+def _stats_period_due(addr_stats, npes):
+    """Whether this dispatch re-reads the host's period from the mirror (a PCIe read)."""
+    state = 6 * npes + 4
+    period = fx.Int64(P.load_i64_acquire(_stats_slot(addr_stats, state, 5)))
+    seq = fx.Int64(P.load_i64_acquire(_stats_slot(addr_stats, state, 7)))
+    every = arith.select(period == 0, fx.Int64(_STATS_PERIOD_REFRESH), period)
+    return (seq % every) == 0
+
+
+def _stats_period_refresh(addr_stats, npes):
     state = 6 * npes + 4
     mirror = fx.Int64(P.load_i64_acquire(_stats_slot(addr_stats, state, 2)))
     period = fx.Int64(P.load_i64_acquire(_stats_slot(mirror, state, 5)))
+    P.store_i64_system(_stats_slot(addr_stats, state, 5), arith.constant(0), period)
+
+
+def _stats_decide(addr_stats, npes):
+    """Settles whether this dispatch and its combine count; ONE thread, first, after
+    _stats_period_refresh when _stats_period_due."""
+    state = 6 * npes + 4
+    period = fx.Int64(P.load_i64_acquire(_stats_slot(addr_stats, state, 5)))
     seq = fx.Int64(P.load_i64_acquire(_stats_slot(addr_stats, state, 7)))
     following = seq + fx.Int64(1)
     P.store_i64_system(_stats_slot(addr_stats, state, 7), arith.constant(0), following)
@@ -260,6 +280,8 @@ def make_dispatch(
             stats_start = P.realtime()
             if global_warp_id == 0:
                 if lane == 0:
+                    if _stats_period_due(addr_stats, npes):
+                        _stats_period_refresh(addr_stats, npes)
                     _stats_decide(addr_stats, npes)
         work_limit = inp_cur_tok * experts_per_token
 

@@ -107,6 +107,9 @@ def _run_intranode(rank, world_size):
 
 # Sampling changed while the op runs: (one dispatch in this many counts, rounds).
 SAMPLING_PHASES = ((1, 3), (0, 6), (4, 320), (1, 3))
+# kEpStatsPeriodRefresh of traffic_counters.hpp: the device re-reads the period
+# once a row of `period` dispatches, every this many while it is 0.
+PERIOD_REFRESH = 64
 
 
 def _run_intranode_sampling(rank, world_size):
@@ -136,6 +139,7 @@ def _run_intranode_sampling(rank, world_size):
         }
 
     phases = []
+    previous = 1
     try:
         for period, rounds in SAMPLING_PHASES:
             now = mori.metrics.set_sampling(ep=period)
@@ -147,6 +151,10 @@ def _run_intranode_sampling(rank, world_size):
                 and s["labels"]["module"] == "ep"
             ]
             assert published == [period], published
+            # Until the device has re-read the period, the previous one holds.
+            for _ in range(previous - 1 if previous > 0 else PERIOD_REFRESH - 1):
+                case.run_test_once(op, data, check_results=False)
+            previous = period
             before = read()
             for i in range(rounds):
                 case.run_test_once(op, data, check_results=i < 3)
