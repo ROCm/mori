@@ -52,6 +52,10 @@ std::chrono::milliseconds EvictDemotionRetryBudget() {
 // Pause before a lone retry, so waiting out pressure does not spin the worker.
 constexpr std::chrono::milliseconds kEvictRetryIdlePause{20};
 
+// A lookup lease past this would only keep keys from eviction for nothing (and
+// overflow the deadline arithmetic for absurd values).
+constexpr std::chrono::milliseconds kMaxLookupLeaseTtl{std::chrono::minutes(10)};
+
 // One tier over one backend that never offloads or promotes (pure SSD): no
 // transition to plan, so a resolve can take the policy-free direct path.
 bool TrivialTierGraph(const LogicalTierGraph& graph) {
@@ -98,8 +102,10 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
       transition_executor_(backends, transfer_engine),
       // How long a lookup keeps the keys it finds from eviction, so the load
       // that follows it still finds them; 0 takes no lease.
-      lookup_lease_ttl_(GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", std::chrono::milliseconds(5000),
-                                           /*min_allowed=*/0)) {
+      lookup_lease_ttl_(
+          std::min(GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", std::chrono::milliseconds(5000),
+                                      /*min_allowed=*/0),
+                   kMaxLookupLeaseTtl)) {
   if (backends_ != nullptr) {
     uint64_t keys = 0;
     for (uint32_t id = 0; id < BackendRegistry::kMaxBackends; ++id) {
@@ -1091,7 +1097,15 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
   return out;
 }
 
-std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys, bool lease) {
+std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys) {
+  return FindKeys(keys, /*lease=*/false);
+}
+
+std::vector<bool> PeerPool::Lookup(const std::vector<std::string>& keys) {
+  return FindKeys(keys, /*lease=*/true);
+}
+
+std::vector<bool> PeerPool::FindKeys(const std::vector<std::string>& keys, bool lease) {
   std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   std::vector<bool> out(keys.size(), false);
   if (keys.empty()) return out;

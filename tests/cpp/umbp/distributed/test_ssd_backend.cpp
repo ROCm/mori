@@ -922,7 +922,7 @@ TEST_F(SsdBackendTest, PoolLookupRenewsTheKeysEvictionOrder) {
   ASSERT_TRUE(registry.Register("ssd", std::move(backend_)));
   PeerPool pool(&registry, MakeSingleBackendPolicy());
 
-  ASSERT_TRUE(pool.BatchContains({"a"})[0]);
+  ASSERT_TRUE(pool.Lookup({"a"})[0]);
   const auto offers = ssd->EvictionCandidates(10);
   ASSERT_EQ(offers.size(), 2u);
   EXPECT_EQ(offers[0].key, "b");
@@ -939,7 +939,7 @@ TEST_F(SsdBackendTest, PoolLookupLeavesTheOrderAloneWithTheLeaseOff) {
   PeerPool pool(&registry, MakeSingleBackendPolicy());
   unsetenv("UMBP_LOOKUP_LEASE_MS");
 
-  ASSERT_TRUE(pool.BatchContains({"a"})[0]);
+  ASSERT_TRUE(pool.Lookup({"a"})[0]);
   const auto offers = ssd->EvictionCandidates(10);
   ASSERT_EQ(offers.size(), 2u);
   EXPECT_EQ(offers[0].key, "a");

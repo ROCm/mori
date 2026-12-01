@@ -1723,7 +1723,7 @@ TEST(PeerPoolLocalEviction, LookupDoesNotReportAnObjectLostBeforeItsLease) {
   PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
   CommitKey(&pool, "raced");
   ASSERT_TRUE(dram->Contains("raced"));
-  EXPECT_EQ(pool.BatchContains({"raced", "missing"}), (std::vector<bool>{false, false}));
+  EXPECT_EQ(pool.Lookup({"raced", "missing"}), (std::vector<bool>{false, false}));
   ASSERT_FALSE(dram->evicted.empty());
   EXPECT_GT(dram->evicted.front().bytes_freed, 0u);
   EXPECT_FALSE(dram->Contains("raced"));
@@ -1738,7 +1738,7 @@ TEST(PeerPoolLocalEviction, ALookupFencesTheKeysItFindsUntilTheLoad) {
   ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
 
   for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
-  EXPECT_EQ(pool.BatchContains({"k0", "missing"}), (std::vector<bool>{true, false}));
+  EXPECT_EQ(pool.Lookup({"k0", "missing"}), (std::vector<bool>{true, false}));
   CommitKey(&pool, "k8");
 
   auto* dram = registry.Get("dram");
@@ -1762,7 +1762,7 @@ TEST(PeerPoolLocalEviction, ALookupFencesNothingWithTheLeaseOff) {
   ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
 
   for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
-  EXPECT_EQ(pool.BatchContains({"k0", "missing"}), (std::vector<bool>{true, false}));
+  EXPECT_EQ(pool.Lookup({"k0", "missing"}), (std::vector<bool>{true, false}));
   CommitKey(&pool, "k8");
 
   auto* dram = registry.Get("dram");
@@ -1783,8 +1783,7 @@ TEST(PeerPoolLocalEviction, ACheckWithoutTheLeaseFencesNothing) {
   ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
 
   for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
-  EXPECT_EQ(pool.BatchContains({"k0", "missing"}, /*lease=*/false),
-            (std::vector<bool>{true, false}));
+  EXPECT_EQ(pool.BatchContains({"k0", "missing"}), (std::vector<bool>{true, false}));
   CommitKey(&pool, "k8");
 
   auto* dram = registry.Get("dram");

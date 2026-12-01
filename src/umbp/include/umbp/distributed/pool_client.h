@@ -288,6 +288,8 @@ class PoolClient {
  private:
   // BatchExists, or with `lease` false BatchContains.
   std::vector<bool> ExistsInPool(const std::vector<std::string>& keys, bool lease);
+  // Whether this node's lookups lease what they find: not in the master mode.
+  bool LookupsLease() const;
   PoolClientConfig config_;
   std::shared_ptr<PoolPlatform> platform_;
   std::atomic<bool> initialized_{false};

@@ -341,8 +341,9 @@ class MediumBackend : public MetricSource {
   // keys picked by recency alone can leave every segment partly live.
   virtual bool OwnsEvictionOrder() const { return false; }
 
-  // Renew these keys' recency without reading them: a client looked them up to
-  // load next, or used them from a faster cache of its own.  Recency is the
+  // Renew these keys' recency without reading them: a client used them from a
+  // faster cache of its own, or (on a medium without Lease) looked them up to
+  // read next.  Recency is the
   // only thing that moves: no lease, no read.  Keys move in the order given, so
   // the last is the most recent.  Returns how many are held here, a duplicate
   // counted each time; a medium that keeps no order returns 0.
