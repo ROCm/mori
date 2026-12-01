@@ -47,7 +47,7 @@ except ImportError as e:  # optional dependency
         "cco FlyDSL bindings require FlyDSL. Install it with: pip install flydsl"
     ) from e
 
-from mori.cco.device.bitcode import find_cco_link_libs
+from mori.cco.device.bitcode import find_cco_link_libs, needs_nic_params
 
 # ── FFI factory ──
 
@@ -73,12 +73,14 @@ class _LazyExtern:
         self._by_arch = {}
 
     def __call__(self, *args):
+        # The arch FlyDSL compiles this kernel for: ARCH, else FLYDSL_GPU_ARCH,
+        # else this machine's GPU. get_rocm_arch() alone would miss ARCH.
         try:
-            from flydsl.runtime.device import get_rocm_arch
+            from flydsl.compiler.backends import get_backend
 
-            arch = get_rocm_arch()
-        except (ImportError, RuntimeError):
-            arch = None
+            arch = get_backend().target.arch
+        except (ImportError, RuntimeError):  # older FlyDSL, or no target named
+            arch = None  # this machine's, as find_cco_link_libs() detects it
         if arch not in self._by_arch:
             ffi, link_extern = _load_flydsl()
             bitcode, *params = find_cco_link_libs(arch)
@@ -91,8 +93,10 @@ class _LazyExtern:
         fn, params = self._by_arch[arch]
         out = fn(*args)  # registers the bitcode with the kernel being traced
         # The NIC parameters go after it: a library is linked only for symbols
-        # already referenced, and it is the bitcode that references them.
-        if params:
+        # already referenced, and it is the bitcode that references them. Only
+        # for a wrapper that reads them, so the kernel's link libraries say
+        # whether it is one NIC's.
+        if params and needs_nic_params(self._symbol):
             from flydsl.compiler.kernel_function import CompilationContext
 
             ctx = CompilationContext.get_current()

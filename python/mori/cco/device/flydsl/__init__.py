@@ -46,6 +46,7 @@ from mori.cco.device.bitcode import (
     find_cco_bitcode,
     find_cco_link_libs,
     get_bitcode_path,
+    needs_nic_params,
 )
 from mori.cco.device.ops import (
     GdaDoorbell,
@@ -83,6 +84,7 @@ __all__ = [
     "SdmaCmp",
     "find_cco_bitcode",
     "find_cco_link_libs",
+    "needs_nic_params",
     "get_bitcode_path",
     "_bindings",
     "Sdma",

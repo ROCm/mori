@@ -21,14 +21,15 @@
 # SOFTWARE.
 """Runtime helpers for linking CCO device bitcode into Triton kernels."""
 
-from mori.cco.device.bitcode import find_cco_link_libs
+from mori.cco.device.bitcode import NIC_PARAMS_USERS, find_cco_link_libs
 
 # Triton's AMD backend links an extern library only when this key prefixes an
 # unresolved symbol.  CCO wrapper symbols are named ``cco_*``.
 _LIB_KEY = "cco"
 # Triton links an extern lib only if a called function's name contains its key,
-# and in dict order. "cco_" is in every wrapper name, and comes after the bitcode.
-_PARAMS_KEY = "cco_"
+# and in dict order: the NIC parameters after the bitcode, and only for a kernel
+# that calls a wrapper reading them.
+_PARAMS_KEY = NIC_PARAMS_USERS
 
 
 def get_extern_libs() -> dict[str, str]:
@@ -42,9 +43,7 @@ def get_extern_libs() -> dict[str, str]:
     bitcode, *params = find_cco_link_libs()
     libs = {_LIB_KEY: bitcode}
     if params:
-        libs[_PARAMS_KEY] = params[
-            0
-        ]  # the NIC parameter module, linked after the bitcode
+        libs[_PARAMS_KEY] = params[0]
     return libs
 
 

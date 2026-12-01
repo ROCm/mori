@@ -456,6 +456,9 @@ def test_cco_bitcode_is_shared_and_the_nic_picks_the_parameters(monkeypatch, tmp
         monkeypatch.setattr(bitcode, "_cached_libs", {})
         libs.append(bitcode.find_cco_link_libs())
     assert {pair[0] for pair in libs} == {str(bc)}
+    # Triton links a library only for a called function whose name contains the
+    # key: the parameters only for a kernel that calls a GDA wrapper.
+    assert list(cco.get_extern_libs()) == ["cco", "cco_gda_"]
     assert [Path(pair[1]).name for pair in libs] == [
         "nic_ionic_ccqe.ll",
         "nic_ionic.ll",

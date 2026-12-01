@@ -240,6 +240,89 @@ def test_explicit_bitcode_links_alone_only_if_it_was_built_for_one_nic(fresh, tm
         bitcode.find_cco_link_libs()
 
 
+def test_a_named_arch_gets_its_own_build_and_build_false_never_compiles(
+    fresh, tmp_path
+):
+    if get_mori_source_root() is None:
+        pytest.skip("mori sources not available")
+    out = {arch: _fake_build(tmp_path, arch) for arch in ("gfx942", "gfx950")}
+    fresh.setenv("MORI_CCO_AOT_DIR", str(tmp_path))
+    fresh.setenv("MORI_JIT_CACHE_DIR", str(tmp_path / "jit"))
+    fresh.setenv("MORI_GPU_ARCHS", "gfx942")  # this machine's
+    fresh.setenv("MORI_CCO_NIC", "mlx5")
+    fresh.setattr(bitcode, "build_cco_bitcode", _no_compiler)
+    # One process compiling for several archs: each its own, whatever came first.
+    assert bitcode.find_cco_link_libs() == bitcode.find_cco_link_libs("gfx942")
+    for arch in ("gfx950", "gfx942"):
+        assert bitcode.find_cco_link_libs(arch) == [
+            str(out[arch] / bitcode._BC_FILENAME),
+            str(out[arch] / "nic_mlx5.ll"),
+        ]
+    assert bitcode.find_cco_bitcode(arch="gfx950") == str(
+        out["gfx950"] / bitcode._BC_FILENAME
+    )
+    with pytest.raises(FileNotFoundError, match="build=False"):
+        bitcode.find_cco_link_libs("gfx1250", build=False)
+
+
+def test_flydsl_binding_links_the_bitcode_of_the_arch_flydsl_compiles_for(monkeypatch):
+    pytest.importorskip("flydsl")
+    from mori.cco.device.flydsl import _internal
+
+    asked, linked = [], []
+
+    def find(arch=None, **_kwargs):
+        asked.append(arch)
+        return [f"/{arch}/libmori_cco_device.bc"]
+
+    def link_extern(proto, bitcode_path, module_init_fn):
+        return lambda *args: linked.append(bitcode_path)
+
+    monkeypatch.setattr(_internal, "find_cco_link_libs", find)
+    monkeypatch.setattr(
+        _internal, "_load_flydsl", lambda: (lambda *a, **k: None, link_extern)
+    )
+    extern = _internal._ffi("cco_lsa_ptr", ["uint64"], "uint64")
+    monkeypatch.delenv("ARCH", raising=False)
+    for arch in ("gfx950", "gfx1250", "gfx950"):
+        monkeypatch.setenv("FLYDSL_GPU_ARCH", arch)
+        extern(1)
+    # ARCH is FlyDSL's compile target when set, whatever FLYDSL_GPU_ARCH says.
+    monkeypatch.setenv("ARCH", "gfx942")
+    extern(1)
+    assert asked == ["gfx950", "gfx1250", "gfx942"]  # looked up once per arch
+    assert linked == [
+        f"/{a}/libmori_cco_device.bc" for a in ("gfx950", "gfx1250", "gfx950", "gfx942")
+    ]
+
+
+def test_flydsl_binding_links_the_nic_parameters_only_for_wrappers_that_read_them(
+    monkeypatch,
+):
+    pytest.importorskip("flydsl")
+    from flydsl.compiler.kernel_function import CompilationContext
+
+    from mori.cco.device.flydsl import _internal
+
+    linked = []
+    ctx = type("Ctx", (), {"add_link_lib": lambda self, path: linked.append(path)})()
+    monkeypatch.setattr(CompilationContext, "get_current", classmethod(lambda cls: ctx))
+    monkeypatch.setattr(
+        _internal, "find_cco_link_libs", lambda arch=None: ["/bc", "/nic_mlx5.ll"]
+    )
+    monkeypatch.setattr(
+        _internal,
+        "_load_flydsl",
+        lambda: (lambda *a, **k: None, lambda *a, **k: (lambda *args: None)),
+    )
+    # LSA, SDMA and DevComm wrappers are the same for every NIC: the bitcode alone.
+    for symbol in ("cco_lsa_ptr", "cco_sdma_quiet_queue", "cco_devcomm_rank"):
+        _internal._ffi(symbol, ["uint64"], "uint64")(1)
+    assert linked == []
+    _internal._ffi("cco_gda_wait_signal__thread", ["uint64"], "int32")(1)
+    assert linked == ["/nic_mlx5.ll"]
+
+
 def test_build_key_must_cover_every_mori_file_the_wrapper_includes(tmp_path):
     inc = tmp_path / "include" / "mori"
     (inc / "cco").mkdir(parents=True)
@@ -322,6 +405,32 @@ def test_build_leaves_nic_and_ccqe_as_link_time_parameters(tmp_path):
         [dis, "-o", "-", str(bc)], check=True, capture_output=True, text=True
     ).stdout
     assert "amdhsa_code_object_version" not in text and "__oclc_ABI_version" not in text
+
+    # needs_nic_params() against the bitcode: a wrapper reads the parameters,
+    # itself or through what it calls, exactly when the rule says so.
+    bodies = dict(
+        re.findall(
+            r'^define [^@\n]*@"?([-\w.$]+)"?\([^\n]*\{\n(.*?)^\}', text, re.M | re.S
+        )
+    )
+    reads = {}
+
+    def reads_params(name, seen=()):
+        if name not in reads:
+            refs = set(re.findall(r'@"?([-\w.$]+)"?', bodies[name]))
+            reads[name] = bool(
+                refs & {"__mori_cco_gda_provider", "__mori_ionic_ccqe"}
+            ) or any(
+                reads_params(r, (*seen, name))
+                for r in refs
+                if r in bodies and r not in seen and r != name
+            )
+        return reads[name]
+
+    wrappers = [name for name in bodies if name.startswith("cco_")]
+    assert len(wrappers) > 100
+    wrong = [w for w in wrappers if reads_params(w) != bitcode.needs_nic_params(w)]
+    assert wrong == []
 
     for params in bc.parent.glob("nic_*.ll"):
         linked = tmp_path / f"{params.stem}.bc"

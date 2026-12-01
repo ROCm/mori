@@ -250,7 +250,7 @@ The NIC provider and ionic CCQE are not compiled into the bitcode. They are two 
 libmori_cco_device.bc   nic_<mlx5|bnxt|ionic|ionic_ccqe>.ll
 ```
 
-The kernel compiler then folds the wrappers down to the one provider, so the kernel is the same as with a bitcode built for that NIC. `find_cco_link_libs()` returns both paths and the FlyDSL and Triton bindings pass them on. Leaving the parameters out is a link error (`undefined symbol: __mori_cco_gda_provider`), never a kernel for the wrong NIC.
+The kernel compiler then folds the wrappers down to the one provider, so the kernel is the same as with a bitcode built for that NIC. `find_cco_link_libs()` returns both paths. Only the GDA wrappers read the parameters, so the FlyDSL and Triton bindings link the second file only for a kernel that calls one. A kernel of the LSA and SDMA wrappers links the bitcode alone and is the same for every NIC; a kernel that links `nic_<name>.ll` is that NIC's. A kernel cache keyed on what the kernel links therefore needs nothing else. Leaving the parameters out of a GDA kernel is a link error (`undefined symbol: __mori_cco_gda_provider`), never a kernel for the wrong NIC.
 
 The parameter module is chosen when the kernel is compiled. By default it is the one this machine's host side uses. To compile kernels that run on another machine, name it:
 
@@ -259,6 +259,8 @@ MORI_CCO_NIC=ionic_ccqe    # or mlx5, bnxt, ionic
 ```
 
 `MORI_CCO_NIC` selects only this file. It does not change what the host side or any other kernel detects, so a kernel compiled with a value that does not match the machine it runs on hangs.
+
+The bitcode is that of the arch the kernel is compiled for. The FlyDSL binding takes it from FlyDSL (`ARCH`, else `FLYDSL_GPU_ARCH`, else this machine's GPU), so kernels compiled for several archs in one process each link their own. Other callers name it: `find_cco_link_libs(arch)`. With `build=False` the lookup never compiles and raises if no build exists.
 
 #### Build the bitcode ahead of time
 

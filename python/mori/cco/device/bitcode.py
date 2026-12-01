@@ -37,7 +37,9 @@ provider. So a kernel links two files, in this order::
 
     libmori_cco_device.bc   nic_<mlx5|bnxt|ionic|ionic_ccqe>.ll
 
-``find_cco_link_libs()`` returns both; the FlyDSL and Triton bindings pass them on.
+``find_cco_link_libs()`` returns both. Only the GDA wrappers read the parameters,
+and the FlyDSL and Triton bindings link the second file only for a kernel that
+calls one: a kernel of the LSA and SDMA wrappers links the bitcode alone.
 
 Building ahead of time and building on first use are the same function. Each
 build goes to ``<root>/<arch>/<key>/``, where the key hashes the sources the
@@ -92,6 +94,9 @@ _NIC_PARAMS = {
     "ionic_ccqe": (3, 1),
 }
 
+# The wrappers that read the parameters: every GDA one, and no other.
+NIC_PARAMS_USERS = "cco_gda_"
+
 _cached_libs: "dict[str | None, list[str]]" = {}
 
 
@@ -107,6 +112,17 @@ def _sdma_enabled() -> bool:
         return env.strip().upper() in {"1", "ON", "TRUE", "YES"}
     flags = Path(__file__).with_name("_build_flags.py")
     return flags.is_file() and "BUILD_CCO_SDMA = True" in flags.read_text()
+
+
+def needs_nic_params(symbol: str) -> bool:
+    """Whether the wrapper *symbol* reads the NIC parameters.
+
+    A kernel that calls none of these is the same for every NIC and links the
+    bitcode alone. The bindings link the parameter module only for these, so a
+    kernel's link libraries are exactly what it depends on (what a kernel cache
+    keys on). A wrapper wrongly left out fails to link; it is never miscompiled.
+    """
+    return symbol.startswith(NIC_PARAMS_USERS)
 
 
 def nic_config() -> str:
