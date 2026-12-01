@@ -1789,6 +1789,15 @@ enum ccoSdmaOptFlags : uint32_t {
 // one trailing NOP dword.
 constexpr uint64_t CCO_SDMA_COPY_BYTES = sizeof(CCO_SDMA_PKT_COPY_LINEAR);
 constexpr uint64_t CCO_SDMA_NOP_BYTES = sizeof(uint32_t);
+// SDMA 7.1 (gfx12.5) can complete back-to-back copies out of order, so a small COPY posted after a
+// payload (a ready word) may land first. There every put's copies end with one NOP dword, which
+// drains them before the next packet, as the padding of earlier releases did; ATOMIC signals are
+// ordered behind copies without it. gfx9 completes copies in order and keeps them back to back.
+#if defined(CCO_GFX125X)
+constexpr uint64_t CCO_SDMA_COPY_TAIL = CCO_SDMA_NOP_BYTES;
+#else
+constexpr uint64_t CCO_SDMA_COPY_TAIL = 0;
+#endif
 constexpr uint64_t CCO_SDMA_ATOMIC_BYTES = sizeof(CCO_SDMA_PKT_ATOMIC);
 constexpr uint64_t CCO_SDMA_POLL_BYTES = sizeof(CCO_SDMA_PKT_POLL_REGMEM);
 constexpr uint64_t CCO_SDMA_BCAST_BYTES = sizeof(CCO_SDMA_PKT_COPY_BROADCAST);
@@ -1818,17 +1827,19 @@ inline constexpr uint64_t ccoSdmaSignalBytes() {
 // Bytes one lane's slot occupies, and how far apart consecutive lanes sit.
 template <bool localSignal, bool remoteSignal, bool signalPerCopy>
 inline constexpr uint64_t ccoSdmaStrideBytes() {
-  return CCO_SDMA_COPY_BYTES + (signalPerCopy ? ccoSdmaSignalBytes<localSignal, remoteSignal>() : 0);
+  return CCO_SDMA_COPY_BYTES + CCO_SDMA_COPY_TAIL +
+         (signalPerCopy ? ccoSdmaSignalBytes<localSignal, remoteSignal>() : 0);
 }
 
 // Bytes a group of `n` lanes must reserve; a lone COPY is two halves.
 template <bool localSignal, bool remoteSignal, bool signalPerCopy>
 inline __device__ uint64_t ccoSdmaGroupBytes(unsigned n) {
   if constexpr (!localSignal && !remoteSignal) {
-    if (n == 1) return 2 * CCO_SDMA_COPY_BYTES;
+    if (n == 1) return 2 * CCO_SDMA_COPY_BYTES + CCO_SDMA_COPY_TAIL;
   }
   return signalPerCopy ? ccoSdmaStrideBytes<localSignal, remoteSignal, true>() * n
-                       : CCO_SDMA_COPY_BYTES * n + ccoSdmaSignalBytes<localSignal, remoteSignal>();
+                       : (CCO_SDMA_COPY_BYTES + CCO_SDMA_COPY_TAIL) * n +
+                             ccoSdmaSignalBytes<localSignal, remoteSignal>();
 }
 
 // Write `n` packet dwords starting at monotonic byte offset `at`, wrapping at
@@ -1855,8 +1866,19 @@ inline __device__ void ccoSdmaWriteCopy(uint32_t* queueBuf, uint64_t at, void* s
   ccoSdmaWritePacket(queueBuf, at, ccoCreateCopyPacket(srcPtr, dstPtr, size));
 }
 
-// A lone COPY as two (2 * CCO_SDMA_COPY_BYTES), split at a 256 B boundary when it is that long. A
-// one-byte copy cannot split: NOP dwords fill the second slot.
+// One NOP dword: the second packet of a run that has only one, or a copy's tail.
+inline __device__ void ccoSdmaWriteNop(uint32_t* queueBuf, uint64_t at) {
+  constexpr uint32_t kNop = 0;
+  ccoSdmaWriteDwords(queueBuf, at, &kNop, 1);
+}
+
+// The drain behind a put's copies on gfx12.5 (CCO_SDMA_COPY_TAIL bytes at `at`); nothing on gfx9.
+inline __device__ void ccoSdmaWriteCopyTail(uint32_t* queueBuf, uint64_t at) {
+  if constexpr (CCO_SDMA_COPY_TAIL != 0) ccoSdmaWriteNop(queueBuf, at);
+}
+
+// A lone COPY as two (2 * CCO_SDMA_COPY_BYTES + CCO_SDMA_COPY_TAIL), split at a 256 B boundary when
+// it is that long. A one-byte copy cannot split: NOP dwords fill the second slot.
 inline __device__ void ccoSdmaWriteCopyHalves(uint32_t* queueBuf, uint64_t at, void* srcPtr,
                                               void* dstPtr, size_t size) {
   const size_t half = size >= 512 ? (size / 2) & ~size_t{255} : size / 2;
@@ -1865,18 +1887,14 @@ inline __device__ void ccoSdmaWriteCopyHalves(uint32_t* queueBuf, uint64_t at, v
     ccoSdmaWriteCopy(queueBuf, at, srcPtr, dstPtr, size);
     ccoSdmaWriteDwords(queueBuf, at + CCO_SDMA_COPY_BYTES, kNops,
                        CCO_SDMA_COPY_BYTES / sizeof(uint32_t));
-    return;
+  } else {
+    ccoSdmaWriteCopy(queueBuf, at, srcPtr, dstPtr, half);
+    ccoSdmaWriteCopy(queueBuf, at + CCO_SDMA_COPY_BYTES, static_cast<char*>(srcPtr) + half,
+                     static_cast<char*>(dstPtr) + half, size - half);
   }
-  ccoSdmaWriteCopy(queueBuf, at, srcPtr, dstPtr, half);
-  ccoSdmaWriteCopy(queueBuf, at + CCO_SDMA_COPY_BYTES, static_cast<char*>(srcPtr) + half,
-                   static_cast<char*>(dstPtr) + half, size - half);
+  ccoSdmaWriteCopyTail(queueBuf, at + 2 * CCO_SDMA_COPY_BYTES);
 }
 
-// The second packet of a run that has only one.
-inline __device__ void ccoSdmaWriteNop(uint32_t* queueBuf, uint64_t at) {
-  constexpr uint32_t kNop = 0;
-  ccoSdmaWriteDwords(queueBuf, at, &kNop, 1);
-}
 
 inline __device__ void ccoSdmaWriteAtomic(uint32_t* queueBuf, uint64_t at, HSAuint64* target) {
   ccoSdmaWritePacket(queueBuf, at, ccoCreateAtomicIncPacket(target));
@@ -2001,9 +2019,10 @@ inline __device__ void ccoSdmaFillLane(uint32_t* queueBuf, uint64_t slot, HSAuin
                                        HSAuint64* remoteTarget, void* srcPtr, void* dstPtr,
                                        size_t size) {
   ccoSdmaWriteCopy(queueBuf, slot, srcPtr, dstPtr, size);
+  ccoSdmaWriteCopyTail(queueBuf, slot + CCO_SDMA_COPY_BYTES);
   if constexpr (signalPerCopy) {
-    ccoSdmaWriteSignals<localSignal, remoteSignal>(queueBuf, slot + CCO_SDMA_COPY_BYTES,
-                                                   localTarget, remoteTarget);
+    ccoSdmaWriteSignals<localSignal, remoteSignal>(
+        queueBuf, slot + CCO_SDMA_COPY_BYTES + CCO_SDMA_COPY_TAIL, localTarget, remoteTarget);
   }
 }
 
@@ -2100,7 +2119,8 @@ inline __device__ void ccoSdmaPutGrouped(ccoSdmaQueueDeviceHandle* shared, void*
       if constexpr (!signalPerCopy) {
         if (myIdx == cnt - 1)
           ccoSdmaWriteSignals<localSignal, remoteSignal>(
-              handle.queueBuf, base + cnt * CCO_SDMA_COPY_BYTES, localTarget, remoteTarget);
+              handle.queueBuf, base + cnt * (CCO_SDMA_COPY_BYTES + CCO_SDMA_COPY_TAIL), localTarget,
+              remoteTarget);
       }
       // s_waitcnt is per-lane, so the leader's cannot publish anyone else's slot.
       ccoSdmaPublishStores();
@@ -2205,8 +2225,10 @@ inline __device__ void ccoSdmaPutThread(void* srcBuf, void* dstBuf, size_t copy_
       ccoSdmaWriteCopyHalves(handle.queueBuf, base, srcBuf, dstBuf, copy_size);
     } else {
       ccoSdmaWriteCopy(handle.queueBuf, base, srcBuf, dstBuf, copy_size);
-      ccoSdmaWriteSignals<localSignal, remoteSignal>(handle.queueBuf, base + CCO_SDMA_COPY_BYTES,
-                                                     localTarget, remoteTarget);
+      ccoSdmaWriteCopyTail(handle.queueBuf, base + CCO_SDMA_COPY_BYTES);
+      ccoSdmaWriteSignals<localSignal, remoteSignal>(
+          handle.queueBuf, base + CCO_SDMA_COPY_BYTES + CCO_SDMA_COPY_TAIL, localTarget,
+          remoteTarget);
     }
     if constexpr (kRing) {
       handle.submitPacket(base, base + bytes);
@@ -2246,7 +2268,8 @@ inline __device__ void ccoSdmaPutThread(void* srcBuf, void* dstBuf, size_t copy_
     if constexpr (!kPerCopy) {
       if (myIdx == nActive - 1)
         ccoSdmaWriteSignals<localSignal, remoteSignal>(
-            handle.queueBuf, base + nActive * CCO_SDMA_COPY_BYTES, localTarget, remoteTarget);
+            handle.queueBuf, base + nActive * (CCO_SDMA_COPY_BYTES + CCO_SDMA_COPY_TAIL),
+            localTarget, remoteTarget);
     }
     ccoSdmaPublishStores();  // per-lane: the leader cannot publish for us
     __builtin_amdgcn_wave_barrier();
@@ -2267,8 +2290,10 @@ inline __device__ void ccoSdmaPutThread(void* srcBuf, void* dstBuf, size_t copy_
       ccoSdmaWriteCopyHalves(handle.queueBuf, base, srcBuf, dstBuf, copy_size);
     } else {
       ccoSdmaWriteCopy(handle.queueBuf, base, srcBuf, dstBuf, copy_size);
-      ccoSdmaWriteSignals<localSignal, remoteSignal>(handle.queueBuf, base + CCO_SDMA_COPY_BYTES,
-                                                     localTarget, remoteTarget);
+      ccoSdmaWriteCopyTail(handle.queueBuf, base + CCO_SDMA_COPY_BYTES);
+      ccoSdmaWriteSignals<localSignal, remoteSignal>(
+          handle.queueBuf, base + CCO_SDMA_COPY_BYTES + CCO_SDMA_COPY_TAIL, localTarget,
+          remoteTarget);
     }
     if constexpr (!kRing) {
       // Aggregate: nobody rings here, so publish the packet dwords now (same
@@ -2351,24 +2376,32 @@ inline __device__ void ccoSdmaPut2DThread(const ccoSdmaRect& rect,
       ccoSdmaQueueDeviceHandle handle = *impl::global(shared);
       // A lone rectangle goes out as two halves (a NOP behind a 2D COPY drains it, ~2 us); only one
       // too small to split gets the NOP.
+      // Each rectangle's slot carries the gfx12.5 copy tail; an unsplit lone one gets a NOP there
+      // even on gfx9.
+      constexpr uint64_t kSlot = CCO_SDMA_2D_BYTES + CCO_SDMA_COPY_TAIL;
       const bool lone = kSigBytes == 0 && cnt == 1;
       ccoSdmaRect halves[2] = {rect, rect};
       const bool split = lone && ccoSdmaSplit2D(rect, halves);
-      const uint64_t runBytes = cnt * CCO_SDMA_2D_BYTES + kSigBytes +
-                                (split ? CCO_SDMA_2D_BYTES : lone ? CCO_SDMA_NOP_BYTES : 0);
+      const uint64_t runBytes = split  ? 2 * CCO_SDMA_2D_BYTES + CCO_SDMA_COPY_TAIL
+                                : lone ? CCO_SDMA_2D_BYTES + CCO_SDMA_NOP_BYTES
+                                       : cnt * kSlot + kSigBytes;
       uint64_t base = (myIdx == 0) ? handle.ReserveSlot(runBytes, shared) : 0;
       base = impl::waveBcastLane(base, probe);  // the leader is the probe lane
 
       if (split) {
         ccoSdmaWriteCopy2D(handle.queueBuf, base, halves[0]);
         ccoSdmaWriteCopy2D(handle.queueBuf, base + CCO_SDMA_2D_BYTES, halves[1]);
+        ccoSdmaWriteCopyTail(handle.queueBuf, base + 2 * CCO_SDMA_2D_BYTES);
+      } else if (lone) {
+        ccoSdmaWriteCopy2D(handle.queueBuf, base, rect);
+        ccoSdmaWriteNop(handle.queueBuf, base + CCO_SDMA_2D_BYTES);
       } else {
-        ccoSdmaWriteCopy2D(handle.queueBuf, base + myIdx * CCO_SDMA_2D_BYTES, rect);
-        if (lone) ccoSdmaWriteNop(handle.queueBuf, base + CCO_SDMA_2D_BYTES);
+        ccoSdmaWriteCopy2D(handle.queueBuf, base + myIdx * kSlot, rect);
+        ccoSdmaWriteCopyTail(handle.queueBuf, base + myIdx * kSlot + CCO_SDMA_2D_BYTES);
       }
-      if (myIdx == cnt - 1)
-        ccoSdmaWriteSignals<localSignal, remoteSignal>(
-            handle.queueBuf, base + cnt * CCO_SDMA_2D_BYTES, localTarget, remoteTarget);
+      if (!lone && myIdx == cnt - 1)
+        ccoSdmaWriteSignals<localSignal, remoteSignal>(handle.queueBuf, base + cnt * kSlot,
+                                                       localTarget, remoteTarget);
       ccoSdmaPublishStores();  // per-lane: the leader cannot publish for us
       __builtin_amdgcn_wave_barrier();
       // Ring before the next group reserves, so the wave never holds two
@@ -2630,7 +2663,8 @@ __device__ inline void ccoSdmaDispatchWait(const ccoSdmaContext& s, int peer, in
   });
 }
 
-// One broadcast packet plus its signals: [BCAST][signals], or [BCAST][NOP] with none.
+// One broadcast packet plus its signals: [BCAST][signals], [BCAST][NOP] with none, and on gfx12.5
+// always [BCAST][NOP][signals].
 template <bool kRing>
 __device__ inline void ccoSdmaPostBroadcast(ccoSdmaQueueDeviceHandle* shared, void* src, void* dst1,
                                             void* dst2, size_t bytes,
@@ -2638,19 +2672,24 @@ __device__ inline void ccoSdmaPostBroadcast(ccoSdmaQueueDeviceHandle* shared, vo
   uint32_t nSignals = 0;
   for (int i = 0; i < 3; i++) nSignals += signals[i] != nullptr;
   ccoSdmaQueueDeviceHandle handle = *impl::global(shared);
-  const uint64_t runBytes = CCO_SDMA_BCAST_BYTES + CCO_SDMA_ATOMIC_BYTES * nSignals +
-                            (nSignals == 0 ? CCO_SDMA_NOP_BYTES : 0);
+  // A NOP right behind the broadcast: the gfx12.5 copy tail, or the second packet of a run with no
+  // signals.
+  const uint64_t pad = (CCO_SDMA_COPY_TAIL != 0 || nSignals == 0) ? CCO_SDMA_NOP_BYTES : 0;
+  const uint64_t runBytes = CCO_SDMA_BCAST_BYTES + pad + CCO_SDMA_ATOMIC_BYTES * nSignals;
   const uint64_t base = handle.ReserveSlot(runBytes, shared);
 
   uint64_t at = base;
   ccoSdmaWriteBroadcast(handle.queueBuf, at, src, dst1, dst2, bytes);
   at += CCO_SDMA_BCAST_BYTES;
+  if (pad) {
+    ccoSdmaWriteNop(handle.queueBuf, at);
+    at += pad;
+  }
   for (int i = 0; i < 3; i++) {
     if (signals[i] == nullptr) continue;
     ccoSdmaWriteAtomic(handle.queueBuf, at, signals[i]);
     at += CCO_SDMA_ATOMIC_BYTES;
   }
-  if (nSignals == 0) ccoSdmaWriteNop(handle.queueBuf, at);
 
   if constexpr (kRing) {
     handle.submitPacket(base, base + runBytes);
@@ -2714,7 +2753,7 @@ __device__ inline void ccoSdmaWaitPutThread(const ccoSdmaContext& s, int peer, i
     if (bytes == 0) return;  // nothing to gate: do not park the queue for nothing
   }
   constexpr bool kRing = !(optFlags & ccoSdmaOptFlagsAggregate);
-  const uint64_t copyBytes = bytes != 0 ? CCO_SDMA_COPY_BYTES : 0;
+  const uint64_t copyBytes = bytes != 0 ? CCO_SDMA_COPY_BYTES + CCO_SDMA_COPY_TAIL : 0;
   const uint64_t runBytes =
       CCO_SDMA_POLL_BYTES + copyBytes + ccoSdmaSignalBytes<localSignal, remoteSignal>();
   if (__builtin_expect(bytes > CCO_SDMA_MAX_COPY_BYTES, 0)) {
@@ -2741,6 +2780,7 @@ __device__ inline void ccoSdmaWaitPutThread(const ccoSdmaContext& s, int peer, i
     ccoSdmaWritePoll(handle.queueBuf, base, flag, value, mask, func);
     if (bytes != 0) {
       ccoSdmaWriteCopy(handle.queueBuf, base + CCO_SDMA_POLL_BYTES, src, dst, bytes);
+      ccoSdmaWriteCopyTail(handle.queueBuf, base + CCO_SDMA_POLL_BYTES + CCO_SDMA_COPY_BYTES);
     }
     ccoSdmaWriteSignals<localSignal, remoteSignal>(
         handle.queueBuf, base + CCO_SDMA_POLL_BYTES + copyBytes, localTarget, remoteTarget);
