@@ -47,7 +47,7 @@
 //            [base, base+n); size is then split over n ranks        [0:npes]
 //   --tuple  all_gather / collective_permute: issue <n> calls (separate
 //            buffers) inside one GroupStart/GroupEnd, so they are batched
-//            into tuples of at most kCopyMaxTuple per launch            [1]
+//            into tuples of at most Size per launch            [1]
 //   --mix    with --sub: run the collective on the sub-communicator, then
 //            on the full communicator, so the two interleave on the
 //            sub-communicator's PEs (regression test for per-communicator
@@ -617,11 +617,11 @@ static int RunCollective(const Config& cfg, CollectivesFacade* facade, ccoComm* 
           [&] {
             toggle();
             if (T == 1) return facade->RunAllGather(ins[0], outs[0], chunkBytes, stream);
-            facade->GroupStart();
+            (void)facade->GroupStart();
             for (int t = 0; t < T; t++) {
               const hipError_t err = facade->RunAllGather(ins[t], outs[t], chunkBytes, stream);
               if (err != hipSuccess) {
-                facade->GroupEnd(/*discard=*/true);
+                (void)facade->GroupEnd(/*discard=*/true);
                 return err;
               }
             }
@@ -690,12 +690,12 @@ static int RunCollective(const Config& cfg, CollectivesFacade* facade, ccoComm* 
               return facade->RunCollectivePermute(sends[0], recvs[0], numBytes, srcPe, {dstPe},
                                                   stream);
             }
-            facade->GroupStart();
+            (void)facade->GroupStart();
             for (int t = 0; t < T; t++) {
               const hipError_t err = facade->RunCollectivePermute(sends[t], recvs[t], numBytes,
                                                                   srcPe, {dstPe}, stream);
               if (err != hipSuccess) {
-                facade->GroupEnd(/*discard=*/true);
+                (void)facade->GroupEnd(/*discard=*/true);
                 return err;
               }
             }

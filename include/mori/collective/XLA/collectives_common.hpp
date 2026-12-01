@@ -38,31 +38,8 @@
 namespace mori {
 namespace ccl {
 
-// Fused 64B packet: [NOP][COPY_LINEAR][ATOMIC SWAP64].
-static constexpr size_t kSDMACopySignalPkt = 64;
-static constexpr int kSDMAPollInterval = 4;
-static_assert(sizeof(uint32_t) + sizeof(SDMA_PKT_COPY_LINEAR) + sizeof(SDMA_PKT_ATOMIC) ==
-                      kSDMACopySignalPkt,
-              "Packet size mismatch: copy+atomic must be 64B");
-// COPY_LINEAR count is 30 bits (bytes - 1), so one packet moves at most 1 GiB.
-static constexpr size_t kSdmaMaxCopyBytes = size_t{1} << 30;
-// Bounds a peer's packets ([POLL] + updates) well inside the 256KB ring.
-static constexpr int kRaggedMaxUpdates = 1024;
-
-#if defined(__HIPCC__) || defined(__HIP__)
-static_assert(cco::CCO_SDMA_QUEUE_SIZE % kSDMACopySignalPkt == 0,
-              "SDMA ring must be a multiple of the 64B fused packet");
-static_assert((kRaggedMaxUpdates + 1) * kSDMACopySignalPkt < cco::CCO_SDMA_QUEUE_SIZE,
-              "Ragged all-to-all updates must fit into the SDMA ring");
-#endif
-
-static constexpr int kCCLMaxPeers = 16;
-static constexpr int kPushMaxSlices = 8;
-
 // Push-kernel phase timing (debug, see push_timing.hpp). 
-#ifndef MORI_PUSH_TIMING
 #define MORI_PUSH_TIMING 0
-#endif
 #if MORI_PUSH_TIMING
 #define MORI_PT(...) __VA_ARGS__
 #define MORI_PT_IF(...) if (threadIdx.x == 0) { __VA_ARGS__ }
@@ -72,6 +49,42 @@ static constexpr int kPushMaxSlices = 8;
 #define MORI_PT_IF(...)
 #define MORI_PT_ARGS(...)
 #endif
+
+
+// Ring slots: 64B for [NOP][COPY_LINEAR][ATOMIC SWAP64] and for two copies,
+// 32B for a POLL_REGMEM or a lone ATOMIC SWAP64. Slots are only 32B-aligned
+// in the ring, so a 64B slot may wrap between its two 32B halves.
+static constexpr size_t kSDMACopySignalPkt = 64;
+static constexpr size_t kSDMAPollPkt = 32;
+static constexpr size_t kSDMASignalPkt = 32;
+static constexpr size_t kSDMASlotAlign = 32;
+static constexpr int kSDMAPollInterval = 4;
+static_assert(sizeof(uint32_t) + sizeof(SDMA_PKT_COPY_LINEAR) + sizeof(SDMA_PKT_ATOMIC) ==
+                      kSDMACopySignalPkt,
+              "Packet size mismatch: copy+atomic must be 64B");
+static_assert(sizeof(SDMA_PKT_ATOMIC) == kSDMASignalPkt, "ATOMIC must fill a 32B slot");
+static_assert(sizeof(SDMA_PKT_POLL_REGMEM) + 2 * sizeof(uint32_t) == kSDMAPollPkt,
+              "POLL_REGMEM plus two NOP dwords must fill a 32B slot");
+// COPY_LINEAR count is 30 bits (bytes - 1), so one packet moves at most 1 GiB.
+static constexpr size_t kSdmaMaxCopyBytes = size_t{1} << 30;
+// Bounds a peer's packets ([POLL] + updates) well inside the 256KB ring.
+static constexpr int kRaggedMaxUpdates = 1024;
+
+#if defined(__HIPCC__) || defined(__HIP__)
+static_assert(cco::CCO_SDMA_QUEUE_SIZE % kSDMASlotAlign == 0,
+              "SDMA ring must be a multiple of the 32B slot alignment");
+static_assert((kRaggedMaxUpdates + 1) * kSDMACopySignalPkt < cco::CCO_SDMA_QUEUE_SIZE,
+              "Ragged all-to-all updates must fit into the SDMA ring");
+#endif
+
+static constexpr int kCCLMaxPeers = 16, 
+                     kPushMaxSlices = 8;
+
+// SDMA ATOMIC `operation` takes TC atomic opcodes (SDMA_ATOMIC_ADD64 = 47 is
+// TC_OP_ATOMIC_ADD_RTN_64); this is TC_OP_ATOMIC_SWAP_RTN_64. A swap stores the
+// generation like a FENCE would, but a FENCE costs the engine ~2-4us more.
+// TC_OP_WRITE (0x20) is no substitute: it stores only the low dword.
+static constexpr uint32_t kSdmaAtomicSwap64 = 0x27;
 
 // Phases a push-collective launch runs: kAsyncStart issues the SDMA copies and
 // returns, kAsyncDone waits for them and advances the generation; kSync is both.
@@ -105,9 +118,9 @@ static_assert(kBcastArrived + 2 <= kArrivedStride, "arrived row too small");
 // every rank finds the same slot without a collective allocation. Communicators
 // over the same range share a slot, so their members must issue them in the
 // same order.
-static constexpr size_t kCommCtlWords = kCCLMaxPeers + kCCLMaxPeers * kArrivedStride;
-static constexpr size_t kCommCtlSlots = kCCLMaxPeers * kCCLMaxPeers;
-static constexpr size_t kCommCtlBytes = kCommCtlSlots * kCommCtlWords * sizeof(uint64_t);
+static constexpr size_t kCommCtlWords = kCCLMaxPeers + kCCLMaxPeers * kArrivedStride,
+                        kCommCtlSlots = kCCLMaxPeers * kCCLMaxPeers,
+                        kCommCtlBytes = kCommCtlSlots * kCommCtlWords * sizeof(uint64_t);
 
 // groupCtr layout (local uint32 buffer, 8B-aligned base): [0, 2) all-reduce's
 // two broadcast release counters, read together as one uint64; then the
@@ -139,35 +152,27 @@ enum PermuteFlagIdx {
   kPermuteFlagSlots,
 };
 
-// Maximal number of buffers one tupled push launch (collective-permute,
-// all-gather) moves. A longer group is split into several launches.
-static constexpr int kCopyMaxTuple = 8;
-
 // Buffers of one tupled push launch, entry i copying bytes[i] from send[i] into
 // recv[i] (collective-permute: the destination's recv[i]; all-gather: every
 // peer's recv[i] + myPe*bytes[i]). Passed BY VALUE as a kernel argument, like
 // AddressPairs.
 struct CopyTuple {
-  const void* send[kCopyMaxTuple];
-  void* recv[kCopyMaxTuple];
-  size_t bytes[kCopyMaxTuple];
+  static constexpr int Size = 8;
+  const void* send[Size];
+  void* recv[Size];
+  size_t bytes[Size];
   int n;
-};
-
-// Per-peer all-to-all endpoints: chunk sent from `source` to peer p / received
-// into `dest` from peer p.
-struct AddressPair {
-  const void* source;
-  void* dest;
 };
 
 // All endpoints of one all-to-all launch, passed BY VALUE as a kernel argument
 // so every queued or graph-captured launch keeps its own pointers (a shared
 // host table would be read at run/replay time, after later calls rewrote it).
 struct AddressPairs {
-  AddressPair p[kCCLMaxPeers];
+  struct {
+    const void* source;
+    void* dest;
+  } p[kCCLMaxPeers];
 };
-static_assert(sizeof(AddressPairs) == kCCLMaxPeers * sizeof(AddressPair));
 
 #if defined(__HIPCC__) || defined(__HIP__)
 
@@ -283,11 +288,14 @@ __device__ __forceinline__ std::pair<A*, B*> PeerPtrs(A* a, B* b,
                         reinterpret_cast<B*>(reinterpret_cast<uintptr_t>(b) + ofs));
 }
 
-// SDMA ATOMIC `operation` takes TC atomic opcodes (SDMA_ATOMIC_ADD64 = 47 is
-// TC_OP_ATOMIC_ADD_RTN_64); this is TC_OP_ATOMIC_SWAP_RTN_64. A swap stores the
-// generation like a FENCE would, but a FENCE costs the engine ~2-4us more.
-// TC_OP_WRITE (0x20) is no substitute: it stores only the low dword.
-static constexpr uint32_t kSdmaAtomicSwap64 = 0x27;
+// Stores lane's b128 of the slot at ring byte position `pos`. Each 16B chunk
+// wraps on its own: slots are only 32B-aligned, so a 64B slot may span the
+// ring end, but no 16B chunk (nor any single packet) does.
+__device__ __forceinline__ void StoreSlotLane(uint32_t* queueBuf, uint64_t pos, int lane,
+                                              const cco::ccoUint4& v) {
+  const uint64_t at = (pos + lane * 16) % cco::CCO_SDMA_QUEUE_SIZE;
+  StreamStore<EAgentScope, 16>(queueBuf + at / sizeof(uint32_t), v);
+}
 
 // Fused 64B packet: [NOP][COPY_LINEAR src->dst][ATOMIC SWAP64 *slot = value].
 // The atomic is ordered after the copy's writes, so a receiver observing
@@ -297,7 +305,7 @@ static constexpr uint32_t kSdmaAtomicSwap64 = 0x27;
 // then compare data and loop (0).
 __device__ __forceinline__ void WriteFusedPacket(int lane, 
      const void* srcBuf, const void* dstBuf, size_t packetSize, const uint64_t* slot,
-     uint64_t value, uint32_t* outBasePtr) {
+     uint64_t value, uint32_t* queueBuf, uint64_t pos) {
   
   uint32_t dw[4];
   // if (lane == 0) {
@@ -347,16 +355,18 @@ __device__ __forceinline__ void WriteFusedPacket(int lane,
     dw[3] = (uint32_t)((uintptr_t)dstBuf >> 32) & mask;
   }
   const cco::ccoUint4 v = {dw[0], dw[1], dw[2], dw[3]};
-  StreamStore<EAgentScope, 16>(outBasePtr + lane * 4, v);
+  StoreSlotLane(queueBuf, pos, lane, v);
 } 
 
-// The atomic half of WriteFusedPacket alone: seven single-dword NOPs (zero
-// dwords) then ATOMIC SWAP64 *slot = value, for a signal with no copy ahead of
-// it (COPY_LINEAR cannot encode 0 bytes). Same lane layout as WriteFusedPacket.
+// The atomic half of WriteFusedPacket alone, as a 32B slot: ATOMIC SWAP64
+// *slot = value, for a signal with no copy ahead of it (COPY_LINEAR cannot
+// encode 0 bytes). Lane 0 writes header/address/data lo, lane 1 data hi then
+// compare data and loop (0); lanes 2 and 3 store nothing.
 __device__ __forceinline__ void WriteSignalPacket(int lane, const uint64_t* slot, uint64_t value,
-                                                  uint32_t* outBasePtr) {
+                                                  uint32_t* queueBuf, uint64_t pos) {
+  if (lane >= 2) return;
   uint32_t dw[4] = {0, 0, 0, 0};
-  if (lane == 2) {
+  if (lane == 0) {
     decltype(SDMA_PKT_ATOMIC::HEADER_UNION) swp;
     swp.DW_0_DATA = 0;
     swp.op = SDMA_OP_ATOMIC;
@@ -365,11 +375,11 @@ __device__ __forceinline__ void WriteSignalPacket(int lane, const uint64_t* slot
     dw[1] = (uint32_t)((uintptr_t)slot);
     dw[2] = (uint32_t)((uintptr_t)slot >> 32);
     dw[3] = static_cast<uint32_t>(value);
-  } else if (lane == 3) {
+  } else {
     dw[0] = static_cast<uint32_t>(value >> 32);
   }
   const cco::ccoUint4 v = {dw[0], dw[1], dw[2], dw[3]};
-  StreamStore<EAgentScope, 16>(outBasePtr + lane * 4, v);
+  StoreSlotLane(queueBuf, pos, lane, v);
 }
 
 // Two copies in one 64B slot: [NOP][COPY_LINEAR 0][NOP][COPY_LINEAR 1], no
@@ -378,7 +388,8 @@ __device__ __forceinline__ void WriteSignalPacket(int lane, const uint64_t* slot
 __device__ __forceinline__ void WriteTwoCopyPackets(int lane, const void* srcBuf0,
                                                     const void* dstBuf0, size_t packetSize0,
                                                     const void* srcBuf1, const void* dstBuf1,
-                                                    size_t packetSize1, uint32_t* outBasePtr) {
+                                                    size_t packetSize1, uint32_t* queueBuf,
+                                                    uint64_t pos) {
   const bool second = lane >= 2;
   const uintptr_t src = reinterpret_cast<uintptr_t>(second ? srcBuf1 : srcBuf0);
   const uintptr_t dst = reinterpret_cast<uintptr_t>(second ? dstBuf1 : dstBuf0);
@@ -399,19 +410,16 @@ __device__ __forceinline__ void WriteTwoCopyPackets(int lane, const void* srcBuf
     dw[3] = static_cast<uint32_t>(dst >> 32);
   }
   const cco::ccoUint4 v = {dw[0], dw[1], dw[2], dw[3]};
-  StreamStore<EAgentScope, 16>(outBasePtr + lane * 4, v);
+  StoreSlotLane(queueBuf, pos, lane, v);
 }
 
 // SDMA re-reads the flag every `interval` clocks while parked on a POLL_REGMEM.
-static_assert(sizeof(SDMA_PKT_POLL_REGMEM) == 6 * sizeof(uint32_t),
-              "POLL_REGMEM must be 6 DW so the 64B slot pads with 10 NOPs");
-
-// One POLL_REGMEM (6 DW) padded with single-DW NOPs (zero dwords) to a full
-// 64B ring slot, so every ring reservation stays kSDMACopySignalPkt. The
-// engine stalls this queue until *flag == value; retry_count 0xfff = forever.
-// Four consecutive lanes each write one b128, like WriteFusedPacket.
+// One POLL_REGMEM (6 DW) padded with two single-DW NOPs (zero dwords) to a 32B
+// slot. The engine stalls this queue until *flag == value; retry_count 0xfff =
+// forever. Lanes 0 and 1 each write one b128; lanes 2 and 3 store nothing.
 __device__ __forceinline__ void WritePollPacket(int lane, const uint32_t* flag, uint32_t value,
-                                                uint32_t* outBasePtr) {
+                                                uint32_t* queueBuf, uint64_t pos) {
+  if (lane >= 2) return;
   uint32_t dw[4] = {0, 0, 0, 0};
   if (lane == 0) {
     decltype(SDMA_PKT_POLL_REGMEM::HEADER_UNION) hdr;
@@ -423,7 +431,7 @@ __device__ __forceinline__ void WritePollPacket(int lane, const uint32_t* flag, 
     dw[1] = (uint32_t)((uintptr_t)flag);
     dw[2] = (uint32_t)((uintptr_t)flag >> 32);
     dw[3] = value;
-  } else if (lane == 1) {
+  } else {
     decltype(SDMA_PKT_POLL_REGMEM::DW5_UNION) d5;
     d5.DW_5_DATA = 0;
     d5.interval = kSDMAPollInterval;
@@ -432,7 +440,7 @@ __device__ __forceinline__ void WritePollPacket(int lane, const uint32_t* flag, 
     dw[1] = d5.DW_5_DATA;
   }
   const cco::ccoUint4 v = {dw[0], dw[1], dw[2], dw[3]};
-  StreamStore<EAgentScope, 16>(outBasePtr + lane * 4, v);
+  StoreSlotLane(queueBuf, pos, lane, v);
 }
 
 // Broadcast `v` from lane 4k to lanes 4k..4k+3 (DPP quad_perm [0,0,0,0]: a VALU
@@ -494,9 +502,9 @@ struct SdmaCollectiveHandle : cco::ccoSdmaQueueDeviceHandle {
   // lane per distinct queue). Claim-then-wait like cco ReserveSlot: fetch_add
   // first, then poll rptr if occupancy exceeds the ring.
   //
-  // Reservations are multiples of kSDMACopySignalPkt and the ring is a
-  // multiple of that, so a multi-packet reservation may span the wrap but no
-  // single 64B packet straddles it: wrap each packet's offset separately.
+  // Reservations are multiples of kSDMASlotAlign and the ring is a multiple
+  // of that, so a reservation (or a 64B slot) may span the wrap but no packet
+  // straddles it: the writers wrap each 16B chunk separately (StoreSlotLane).
   //
   // cachedHwReadIndex is by-value. The caller snapshots the handle once and
   // reuses it across packets so a refreshed rptr stays in the local copy;
@@ -530,11 +538,11 @@ inline __device__ SdmaCollectiveHandle *GetSharedHandle(cco::ccoSdmaQueueDeviceH
 // all-gather). Four consecutive lanes write one fused 64B copy+signal via
 // WriteFusedPacket (one b128 store each). nWork = npes*4; a peer never straddles
 // a warp (warpSize % 4 == 0). sub==0 snapshots the queue handle once and
-// reserves every packet of the peer at once ([POLL] + S slices, 64B each), then
-// rings two doorbells: the first covers [POLL] + slice 0 so the engine starts as
-// early as possible, the second slices 1..S-1 (none at S==1). Every packet is
-// 64B and the ring a 64B multiple, so the reservation may span the ring end but
-// no packet straddles it: each packet wraps its own offset. Same-lane sequential
+// reserves every packet of the peer at once ([POLL] 32B + S slices, 64B each),
+// then rings two doorbells: the first covers [POLL] + slice 0 so the engine
+// starts as early as possible, the second slices 1..S-1 (none at S==1). The
+// reservation may span the ring end; each 16B chunk wraps on its own, so no
+// packet straddles it. Same-lane sequential
 // doorbells; distinct peers are distinct queues, so several sub==0 lanes in one
 // warp do not share a commit chain. No LDS / syncthreads. Occupancy (rptr)
 // stays; the local cachedHwReadIndex is written back once if it moved.
@@ -591,9 +599,9 @@ __device__ __forceinline__ void StartSdmaScatter(cco::ccoSdmaContext sdma, int n
             lastBytes = (chunkElems - (sliceLen << logS) + sliceLen) * ElemBytes;
 
     // One reservation for [POLL][slice 0 .. S-1]; a gated peer's segment starts
-    // with its 64B POLL, so slice s sits at pollBytes + s*64.
+    // with its 32B POLL, so slice s sits at pollBytes + s*64.
     const uint32_t pollBytes =
-        (AlwaysGated || p.gate != nullptr) ? kSDMACopySignalPkt : 0;
+        (AlwaysGated || p.gate != nullptr) ? kSDMAPollPkt : 0;
     const uint64_t headBytes = pollBytes + kSDMACopySignalPkt,
                    totalBytes = pollBytes + S * kSDMACopySignalPkt;
 
@@ -614,13 +622,11 @@ __device__ __forceinline__ void StartSdmaScatter(cco::ccoSdmaContext sdma, int n
     // parks on the poll) while the remaining slices are still being written.
     if (active) {
       if (pollBytes) {
-        WritePollPacket(sub, p.gate, p.gateValue,
-            queueBuf + h.WrapIntoRing(pktBase) / sizeof(uint32_t));
+        WritePollPacket(sub, p.gate, p.gateValue, queueBuf, pktBase);
       }
       const uint64_t pos = pktBase + pollBytes;
       const size_t sz = S == 1 ? lastBytes : sliceBytes;
-      WriteFusedPacket(sub, p.src, p.dst, sz, p.sigBase, value,
-        queueBuf + h.WrapIntoRing(pos) / sizeof(uint32_t));
+      WriteFusedPacket(sub, p.src, p.dst, sz, p.sigBase, value, queueBuf, pos);
     }
     cco::ccoSdmaPublishStores();
     __builtin_amdgcn_wave_barrier();
@@ -637,8 +643,7 @@ __device__ __forceinline__ void StartSdmaScatter(cco::ccoSdmaContext sdma, int n
         for (int s = 1; s < S; s++, psrc += sliceBytes, pdst += sliceBytes) {
           const uint64_t pos = pktBase + pollBytes + s * kSDMACopySignalPkt;
           const size_t sz = (s == S - 1) ? lastBytes : sliceBytes;
-          WriteFusedPacket(sub, psrc, pdst, sz, p.sigBase + s, value,
-            queueBuf + h.WrapIntoRing(pos) / sizeof(uint32_t));
+          WriteFusedPacket(sub, psrc, pdst, sz, p.sigBase + s, value, queueBuf, pos);
         }
       }
       cco::ccoSdmaPublishStores();
@@ -661,10 +666,12 @@ template <class PeerFn>
 __device__ __forceinline__ void StartSdmaGatedCopies(cco::ccoSdmaContext sdma, int npes,
           uint64_t value, int S, size_t mid, size_t total, const uint32_t* gatePtr,
           const uint32_t* gateValues, PeerFn peerOf) {
-  constexpr uint64_t kPartBytes = 2 * kSDMACopySignalPkt;
+  constexpr uint64_t kPartBytes = kSDMAPollPkt + kSDMACopySignalPkt;
   const int tid = static_cast<int>(threadIdx.x), B = static_cast<int>(blockDim.x);
   const int nWork = npes << 2;
-  const uint64_t queuedBytes = kPartBytes + (S - 1) * kPartBytes;
+  // Exactly the parts written below: every reserved byte must be rewritten,
+  // or the engine replays the previous lap's packets there.
+  const uint64_t queuedBytes = (S > 1 ? 2 : 1) * kPartBytes;
 
   for (int i = tid; i < nWork; i += B) {
     const int peer = i >> 2, sub = i & 3;
@@ -686,16 +693,14 @@ __device__ __forceinline__ void StartSdmaGatedCopies(cco::ccoSdmaContext sdma, i
     if (p.active) {
       uint64_t pos = pktBase;
       if (S > 1) {
-        WritePollPacket(sub, gatePtr, gateValues[0],
-           queueBuf + h.WrapIntoRing(pos) / sizeof(uint32_t));
-        WriteFusedPacket(sub, p.src, p.dst, mid, p.sigBase, value,
-           queueBuf + h.WrapIntoRing(pos + kSDMACopySignalPkt) / sizeof(uint32_t));
+        WritePollPacket(sub, gatePtr, gateValues[0], queueBuf, pos);
+        WriteFusedPacket(sub, p.src, p.dst, mid, p.sigBase, value, queueBuf,
+                         pos + kSDMAPollPkt);
         pos += kPartBytes;
       }
-      WritePollPacket(sub, gatePtr + 1, gateValues[1],
-          queueBuf + h.WrapIntoRing(pos) / sizeof(uint32_t));
+      WritePollPacket(sub, gatePtr + 1, gateValues[1], queueBuf, pos);
       WriteFusedPacket(sub, p.src + mid, p.dst + mid, total - mid, p.sigBase + 1, value,
-          queueBuf + h.WrapIntoRing(pos + kSDMACopySignalPkt) / sizeof(uint32_t));
+                       queueBuf, pos + kSDMAPollPkt);
     }
 
     cco::ccoSdmaPublishStores();
@@ -717,14 +722,15 @@ __device__ __forceinline__ uint32_t NumCopyPackets(size_t bytes) {
 // Ring bytes a sequence of nPkts copies plus its trailing signal occupies when
 // written by SdmaCopyPacker (nPkts == 0: the signal alone).
 __device__ __forceinline__ uint64_t PackedCopyBytes(uint32_t nPkts) {
-  return static_cast<uint64_t>(nPkts / 2 + 1) * kSDMACopySignalPkt;
+  return static_cast<uint64_t>(nPkts / 2) * kSDMACopySignalPkt +
+         ((nPkts & 1) ? kSDMACopySignalPkt : kSDMASignalPkt);
 }
 
 // Writes one peer's copies into consecutive 64B ring slots, two per slot
 // (WriteTwoCopyPackets), followed by one swap of `value` into `sig`. The queue
 // is in-order, so that single swap signals every copy: the last copy is fused
-// with it when the copy count is odd, else a signal-only slot follows the last
-// pair. Buffers are split into copies of at most kSdmaMaxCopyBytes; nPkts must
+// with it when the copy count is odd, else a 32B signal-only slot follows the
+// last pair. Buffers are split into copies of at most kSdmaMaxCopyBytes; nPkts must
 // be the total NumCopyPackets over every buffer passed to copy(), and the ring
 // space reserved PackedCopyBytes(nPkts). Run by the peer's 4 lanes in lockstep.
 struct SdmaCopyPacker {
@@ -739,10 +745,11 @@ struct SdmaCopyPacker {
   uint8_t* heldDst = nullptr;
   size_t heldBytes = 0;
 
-  __device__ __forceinline__ uint32_t* slot() {
-    uint32_t* const p = queueBuf + SdmaCollectiveHandle::WrapIntoRing(pos) / sizeof(uint32_t);
-    pos += kSDMACopySignalPkt;
-    return p;
+  // Ring byte position of the next slot, which occupies `bytes`.
+  __device__ __forceinline__ uint64_t take(uint64_t bytes) {
+    const uint64_t at = pos;
+    pos += bytes;
+    return at;
   }
 
   __device__ __forceinline__ void copy(int sub, const uint8_t* src, uint8_t* dst, size_t bytes) {
@@ -750,11 +757,12 @@ struct SdmaCopyPacker {
       const size_t sz = bytes < kSdmaMaxCopyBytes ? bytes : kSdmaMaxCopyBytes;
       const bool last = ++k == nPkts;
       if (heldBytes != 0) {
-        WriteTwoCopyPackets(sub, heldSrc, heldDst, heldBytes, src, dst, sz, slot());
+        WriteTwoCopyPackets(sub, heldSrc, heldDst, heldBytes, src, dst, sz, queueBuf,
+                            take(kSDMACopySignalPkt));
         heldBytes = 0;
-        if (last) WriteSignalPacket(sub, sig, value, slot());
+        if (last) WriteSignalPacket(sub, sig, value, queueBuf, take(kSDMASignalPkt));
       } else if (last) {
-        WriteFusedPacket(sub, src, dst, sz, sig, value, slot());
+        WriteFusedPacket(sub, src, dst, sz, sig, value, queueBuf, take(kSDMACopySignalPkt));
       } else {
         heldSrc = src;
         heldDst = dst;
@@ -768,7 +776,7 @@ struct SdmaCopyPacker {
 
   // The signal alone, for a peer with no bytes to copy (nPkts == 0).
   __device__ __forceinline__ void signalOnly(int sub) {
-    WriteSignalPacket(sub, sig, value, slot());
+    WriteSignalPacket(sub, sig, value, queueBuf, take(kSDMASignalPkt));
   }
 };
 
@@ -783,7 +791,7 @@ __device__ __forceinline__ void SubmitPackedCopies(cco::ccoSdmaContext sdma, int
                                                    uint32_t nPkts, const uint64_t* sig,
                                                    uint64_t value, const uint32_t* gate,
                                                    uint32_t gateValue, CopyFn copyAll) {
-  const uint32_t pollBytes = gate != nullptr ? kSDMACopySignalPkt : 0;
+  const uint32_t pollBytes = gate != nullptr ? kSDMAPollPkt : 0;
   const uint64_t totalBytes = pollBytes + PackedCopyBytes(nPkts);
 
   SdmaCollectiveHandle h, *shared = nullptr;
@@ -800,7 +808,7 @@ __device__ __forceinline__ void SubmitPackedCopies(cco::ccoSdmaContext sdma, int
   pktBase = BroadcastQuad(pktBase);
 
   if (pollBytes) {
-    WritePollPacket(sub, gate, gateValue, queueBuf + h.WrapIntoRing(pktBase) / sizeof(uint32_t));
+    WritePollPacket(sub, gate, gateValue, queueBuf, pktBase);
   }
   SdmaCopyPacker packer{queueBuf, pktBase + pollBytes, nPkts, sig, value};
   if (nPkts == 0) {
@@ -868,7 +876,7 @@ __device__ __forceinline__ void StartSdmaRaggedScatter(cco::ccoSdmaContext sdma,
   }
 }
 
-static_assert((kCopyMaxTuple + 1) * kSDMACopySignalPkt < cco::CCO_SDMA_QUEUE_SIZE,
+static_assert((CopyTuple::Size + 1) * kSDMACopySignalPkt < cco::CCO_SDMA_QUEUE_SIZE,
               "A tupled push must fit into the SDMA ring");
 
 __device__ __forceinline__ uint32_t TupleCopyPackets(const CopyTuple& tuple) {
@@ -941,51 +949,39 @@ __device__ __forceinline__ void StartSdmaTupleScatter(cco::ccoSdmaContext sdma, 
 }
 
 // ---------------------------------------------------------------------------
-// Generation barrier shared by every push and pull collective of a communicator.
+// Generation barrier, shared by every push and pull collective of a communicator.
 //
-// The array is a symmetric-heap uint64[npes] (barrierCtr, the communicator's
-// control slot, see kCommCtlWords; zeroed once at facade creation, never reset).
-// Slot p of every PE's copy is written only by PE p, so my own slot doubles as
-// the launch generation: between launches it is always even, and gen = slot & ~1.
-// Every launch advances it by exactly 2 whatever the collective -- push kernels
-// post gen+1 at entry (PostArrival: no GPU wait, the peers' SDMA engines poll
-// for it) and store gen+2 into their own slot at the tail, pull kernels post
-// gen+1 at entry and gen+2 at exit -- so as long as every PE issues the same
-// sequence of collectives on this communicator, every PE posts the same value in
-// every round. This is why the array must not be shared with a communicator
-// over a different PE range.
+// `barrierCtr` is a symmetric-heap uint64[npes] (the communicator's control
+// slot, see kCommCtlWords; zeroed once at facade creation, never reset). Slot p
+// is written only by PE p, so my own slot doubles as the launch generation: it
+// is even between launches, gen = slot & ~1. Every launch advances it by 2 --
+// push kernels post gen+1 at entry (PostArrival: no GPU wait, peers' SDMA engines
+// poll for it) and store gen+2 at the tail; pull kernels post gen+1 at entry and
+// gen+2 at exit. So as long as every PE issues the same collective sequence, every
+// PE posts the same value each round -- hence the array must not be shared across
+// a different PE range.
 //
-// Arriving posts the value into slot myPe of every PE's copy (plain one-way
-// stores, no remote RMW), then waits on local loads only, until every slot of my
-// copy has reached it. Lane p posts to and polls for PE p, so one load + wave
-// vote checks every slot. `>=` tolerates a fast peer that already posted a
-// later round.
-//
-// A peer that has arrived has entered this launch, so its previous kernel on its
-// stream has retired: it no longer reads the staging / recv slots we are about
-// to overwrite. (Completion slots need no such ordering: they only grow, see
-// kArrivedStride.)
+// A peer that has arrived has entered this launch, so its previous kernel has
+// retired and no longer reads the staging/recv slots we are about to overwrite.
+// (Completion slots need no such ordering: they only grow, see kArrivedStride.)
 // ---------------------------------------------------------------------------
 
-// One barrier round on a symmetric uint64[npes] `arrived` array: post `value`
-// into slot myPe of every PE's copy, then wait (local loads only) until every
-// slot of my copy has reached it. Called by the WHOLE block (no external warp
-// guard). Higher wavefronts return immediately; within warp 0 the post/wait is
-// gated to `threadIdx.x < npes`, so only lanes 0..npes-1 participate (npes <=
-// warpSize, 1D blocks => threadIdx.x == lane id there). The system-scope fences
-// run on warp 0 only. There is no __syncthreads() here, so the early-returning
-// threads cannot hang.
-// With LeaderOnly, only block 0 posts and every calling block just waits, so a
-// whole grid can gate on one arrival per PE.
-// `value` must be identical on every PE for a given round and strictly increase
-// across rounds on the same array; `>=` then tolerates a fast peer that already
-// posted a later round.
+// GenBarrier: one barrier round on `arrived` (a symmetric uint64[npes]). Posts
+// `value` into slot myPe of every PE's copy (plain one-way stores, no remote
+// RMW), then waits on local loads only until every slot of my copy has reached
+// it -- lane p posts to and polls for PE p, so one load + wave vote checks every
+// slot. `value` must be identical across PEs in a round and strictly increase
+// across rounds; `>=` then tolerates a fast peer already in a later round.
+//
+// Called by the WHOLE block (no external warp guard). Higher wavefronts return
+// immediately; warp 0 gates post/wait to `threadIdx.x < npes` (npes <= warpSize,
+// 1D blocks => threadIdx.x == lane id) and runs the system-scope fences. There is
+// no __syncthreads() here, so the early-returning threads cannot hang. With
+// LeaderOnly, only block 0 posts and every calling block just waits, so a whole
+// grid can gate on one arrival per PE.
 template <bool LeaderOnly = false>
 __device__ __forceinline__ void GenBarrier(uint64_t* arrived, uint64_t value, int myPe,
                                            int npes, int32_t stride4G) {
-  // Called by the whole block, but only warp 0 does the barrier: higher
-  // wavefronts return at once so they issue none of the system-scope fences
-  // below (npes <= warpSize, so every participant lives in warp 0).
   if (threadIdx.x >= warpSize) return;
   const int peer = threadIdx.x;
   const bool active = peer < npes;
@@ -1005,23 +1001,6 @@ __device__ __forceinline__ void GenBarrier(uint64_t* arrived, uint64_t value, in
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 }
 
-// Waits until completion slot `slot` of every sender row in my local copy of
-// `arrived` has reached `gen` (rows q >= npes, and row myPe with skipSelf, count
-// as done). Executed by ONE full wave (npes <= warpSize): lane q polls row q,
-// one load + wave vote per round. No fence: the caller syncs its block and
-// issues the acquire before reading the copied bytes.
-__device__ __forceinline__ void WaitArrived(const uint64_t* arrived, int slot, uint64_t gen,
-                                            int myPe, int npes, bool skipSelf) {
-  const int lane = __lane_id();
-  const bool active = lane < npes && !(skipSelf && lane == myPe);
-  const uint64_t* addr = arrived + lane * kArrivedStride + slot;
-  while (active) {
-    const uint64_t v = AtomicLoad<ESystemScope>(addr);
-    if (v >= gen) break;
-    __builtin_amdgcn_s_sleep(1);
-  }
-}
-
 // Post half of GenBarrier, for the push kernels: post `value` into slot myPe of
 // every PE's copy and return without waiting. Each peer's SDMA engine waits for
 // it instead, through the POLL_REGMEM gate ahead of its copies to me (see
@@ -1029,10 +1008,10 @@ __device__ __forceinline__ void WaitArrived(const uint64_t* arrived, int slot, u
 // block; only warp 0 posts.
 __device__ __forceinline__ void PostArrival(uint64_t* barrierCtr, uint64_t value, int myPe,
                                             int npes, uint32_t stride4G) {
-  if (threadIdx.x >= warpSize) return;
+  const int peer = threadIdx.x;
+  if (peer >= warpSize) return;
   // Orders the caller's prior stores ahead of every arrival.
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
-  const int peer = threadIdx.x;
   if (peer < npes) {
     AtomicStore<ESystemScope>(PeerPtr(&barrierCtr[myPe], peer, myPe, stride4G), value);
   }
@@ -1045,47 +1024,12 @@ __device__ __forceinline__ const uint32_t* BarrierGate(const uint64_t* barrierCt
   return reinterpret_cast<const uint32_t*>(&barrierCtr[peer]);
 }
 
-// Sender-side completion: waits until completion slot `slot` of MY row in every
-// active peer's copy of `arrived` has reached `gen` (remote loads over XGMI).
-// The swap that writes it trails my copy on the same in-order queue, so this
-// proves the copy landed and the engine is done reading my source. Polling a
-// queue's last signal covers every earlier packet on it. Executed by ONE full
-// wave: lane q polls peer q.
-template <class ActiveFn>
-__device__ __forceinline__ void WaitDelivered(const uint64_t* arrived, int slot, uint64_t gen,
-                                              int myPe, int npes, uint32_t stride4G,
-                                              ActiveFn active) {
-  const int lane = __lane_id();
-  if (lane >= npes || !active(lane)) return;
-  const uint64_t* addr = PeerPtr(arrived + myPe * kArrivedStride + slot, lane, myPe, stride4G);
-  while (AtomicLoad<ESystemScope>(addr) < gen) {
-    __builtin_amdgcn_s_sleep(1);
-  }
-}
-
-// WaitArrived (every row, self included) and WaitDelivered (every peer but
-// self, whose arrival is the same signal) in one loop, for the kernels whose
-// single block does both: lane q polls q's signal in my copy and mine in q's.
-__device__ __forceinline__ void WaitArrivedAndDelivered(const uint64_t* arrived, int slot,
-                                                        uint64_t gen, int myPe, int npes,
-                                                        uint32_t stride4G) {
-  const int lane = __lane_id();
-  bool in = lane < npes, out = in && lane != myPe;
-  const uint64_t* inAddr = arrived + lane * kArrivedStride + slot;
-  const uint64_t* outAddr = PeerPtr(arrived + myPe * kArrivedStride + slot, lane, myPe, stride4G);
-  while (in || out) {
-    if (in) in = AtomicLoad<ESystemScope>(inAddr) < gen;
-    if (out) out = AtomicLoad<ESystemScope>(outAddr) < gen;
-    if (in || out) __builtin_amdgcn_s_sleep(1);
-  }
-}
-
+// For timed variants: lane q also stores wall_clock64() into seen[q] in the poll 
+// round that saw its slot land. The loops exit wave-uniformly so that store stays 
+// in the loop body: on a per-lane exit edge the compiler sinks it past the 
+// reconvergence point and every lane records the slowest lane's time. 
+// Null arrays record nothing.
 #if MORI_PUSH_TIMING
-// Timed variants of the three waits above (MORI_PT_ARGS call sites): lane q
-// also stores wall_clock64() into seen[q] in the poll round that saw its slot
-// land. The loops exit wave-uniformly so that store stays in the loop body: on
-// a per-lane exit edge the compiler sinks it past the reconvergence point and
-// every lane records the slowest lane's time. Null arrays record nothing.
 __device__ __forceinline__ void WaitPollTimed(const uint64_t* addr, bool active, uint64_t gen,
                                               uint64_t* seen) {
   const int lane = __lane_id();
@@ -1099,33 +1043,67 @@ __device__ __forceinline__ void WaitPollTimed(const uint64_t* addr, bool active,
     __builtin_amdgcn_s_sleep(1);
   }
 }
+#endif  // MORI_PUSH_TIMING
 
+// Waits until completion slot `slot` of every sender row in my local copy of
+// `arrived` has reached `gen` (rows q >= npes, and row myPe with skipSelf, count
+// as done). Executed by ONE full wave (npes <= warpSize): lane q polls row q,
+// one load + wave vote per round. No fence: the caller syncs its block and
+// issues the acquire before reading the copied bytes.
 __device__ __forceinline__ void WaitArrived(const uint64_t* arrived, int slot, uint64_t gen,
-                                            int myPe, int npes, bool skipSelf, uint64_t* seen) {
+           int myPe, int npes, bool skipSelf MORI_PT_ARGS(uint64_t* seen)) {
   const int lane = __lane_id();
   const bool active = lane < npes && !(skipSelf && lane == myPe);
-  WaitPollTimed(arrived + lane * kArrivedStride + slot, active, gen, seen);
+  const uint64_t* addr = arrived + lane * kArrivedStride + slot;
+#if MORI_PUSH_TIMING
+  WaitPollTimed(addr, active, gen, seen);
+#else
+  while (active) {
+    const uint64_t v = AtomicLoad<ESystemScope>(addr);
+    if (v >= gen) break;
+    __builtin_amdgcn_s_sleep(1);
+  }
+#endif  // MORI_PUSH_TIMING
 }
 
+// Sender-side completion: waits until completion slot `slot` of MY row in every
+// active peer's copy of `arrived` has reached `gen` (remote loads over XGMI).
+// The swap that writes it trails my copy on the same in-order queue, so this
+// proves the copy landed and the engine is done reading my source. Polling a
+// queue's last signal covers every earlier packet on it. Executed by ONE full
+// wave: lane q polls peer q.
 template <class ActiveFn>
 __device__ __forceinline__ void WaitDelivered(const uint64_t* arrived, int slot, uint64_t gen,
-                                              int myPe, int npes, uint32_t stride4G,
-                                              ActiveFn active, uint64_t* seen) {
+                                   int myPe, int npes, uint32_t stride4G, ActiveFn active
+                                   MORI_PT_ARGS(uint64_t* seen)) {
   const int lane = __lane_id();
   const bool on = lane < npes && active(lane);
-  WaitPollTimed(PeerPtr(arrived + myPe * kArrivedStride + slot, lane, myPe, stride4G), on, gen,
-                seen);
+  const auto* addr = PeerPtr(arrived + myPe * kArrivedStride + slot, lane, myPe, stride4G);
+#if MORI_PUSH_TIMING
+  WaitPollTimed(addr, on, gen, seen);
+#else
+  if (on) while (AtomicLoad<ESystemScope>(addr) < gen) {
+    __builtin_amdgcn_s_sleep(1);
+  }
+#endif  // MORI_PUSH_TIMING
 }
 
+// WaitArrived (every row, self included) and WaitDelivered (every peer but
+// self, whose arrival is the same signal) in one loop, for the kernels whose
+// single block does both: lane q polls q's signal in my copy and mine in q's.
+// Called by the WHOLE block; only warp 0 polls (higher wavefronts return at
+// once, and the lane-q loads/seen stores run on that one wave). No
+// __syncthreads() here, so the early-returning threads cannot hang.
 __device__ __forceinline__ void WaitArrivedAndDelivered(const uint64_t* arrived, int slot,
-                                                        uint64_t gen, int myPe, int npes,
-                                                        uint32_t stride4G, uint64_t* inSeen,
-                                                        uint64_t* outSeen) {
-  const int lane = __lane_id();
+                            uint64_t gen, int myPe, int npes, uint32_t stride4G
+                            MORI_PT_ARGS(uint64_t* inSeen, uint64_t* outSeen)) {
+  if (threadIdx.x >= warpSize) return;
+  const int lane = threadIdx.x;
   bool in = lane < npes, out = in && lane != myPe;
-  const uint64_t* inAddr = arrived + lane * kArrivedStride + slot;
-  const uint64_t* outAddr = PeerPtr(arrived + myPe * kArrivedStride + slot, lane, myPe, stride4G);
+  const auto* inAddr = arrived + lane * kArrivedStride + slot,
+            *outAddr = PeerPtr(arrived + myPe * kArrivedStride + slot, lane, myPe, stride4G);
   while (in || out) {
+#if MORI_PUSH_TIMING
     if (in && AtomicLoad<ESystemScope>(inAddr) >= gen) {
       in = false;
       if (inSeen != nullptr) inSeen[lane] = wall_clock64();
@@ -1135,9 +1113,13 @@ __device__ __forceinline__ void WaitArrivedAndDelivered(const uint64_t* arrived,
       if (outSeen != nullptr) outSeen[lane] = wall_clock64();
     }
     if (in || out) __builtin_amdgcn_s_sleep(1);
-  }
-}
+#else
+    if (in) in = AtomicLoad<ESystemScope>(inAddr) < gen;
+    if (out) out = AtomicLoad<ESystemScope>(outAddr) < gen;
+    if (in || out) __builtin_amdgcn_s_sleep(1);
 #endif  // MORI_PUSH_TIMING
+  } // while
+}
 
 // Push-collective launch generation, derived from the gen-barrier flags like the
 // pull kernels' gen: a push launch enters with gen+1 (odd, posted by block 0)

@@ -114,7 +114,7 @@ __device__ __forceinline__ void PullCopyInterleaved(size_t bytes, SrcDstFn srcDs
 
 } // namespace detail
 
-// Single-block, compute-free all-gather of a tuple of up to kCopyMaxTuple
+// Single-block, compute-free all-gather of a tuple of up to CopyTuple::Size
 // buffers. Entry i:
 //   tuple.send[i]  : raw symmetric-heap pointer, my shard of tuple.bytes[i] bytes
 //   tuple.recv[i]  : raw symmetric-heap pointer, npes*tuple.bytes[i] bytes (all shards)
@@ -176,10 +176,8 @@ __global__ void AllGatherPushKernel(int myPe, int npes, CopyTuple tuple,
 
   // === Wait until all npes senders (self-copy included) signalled, ===
   // and until my shard landed at every peer, so input is reusable on return.
-  if (threadIdx.x < warpSize) {
-    WaitArrivedAndDelivered(arrived, /*slot=*/0, pushGen, myPe, npes, stride4G
-                            MORI_PT_ARGS(PT().arr[0], PT().dlv));
-  }
+  WaitArrivedAndDelivered(arrived, /*slot=*/0, pushGen, myPe, npes, stride4G
+                          MORI_PT_ARGS(PT().arr[0], PT().dlv));
   __syncthreads();
   // System-scope ACQUIRE: output was written by peers' SDMA over XGMI, so
   // invalidate against another device's writes before any reader trusts output.

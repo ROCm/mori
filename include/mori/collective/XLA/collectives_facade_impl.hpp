@@ -384,7 +384,7 @@ hipError_t CollectivesFacade::RunAllGather(const void* input, void* output, size
                   g.isAsync, isAsync);
     return hipErrorInvalidValue;
   }
-  if (g.tuple.n == 0 || g.tuple.n == kCopyMaxTuple) {
+  if (g.tuple.n == 0 || g.tuple.n == CopyTuple::Size) {
     hipError_t err = deferAsync([this](bool a) {
       const AllGatherGroup tuple = std::exchange(agGroup_, AllGatherGroup{});
       return launchAllGather(tuple, a && tuple.isAsync);
@@ -632,7 +632,7 @@ hipError_t CollectivesFacade::RunCollectivePermute(const void* sendBuf, void* re
                   isAsync);
     return hipErrorInvalidValue;
   }
-  if (g.tuple.n == 0 || g.tuple.n == kCopyMaxTuple) {
+  if (g.tuple.n == 0 || g.tuple.n == CopyTuple::Size) {
     hipError_t err = deferAsync([this](bool a) {
       const PermuteGroup tuple = std::exchange(permGroup_, PermuteGroup{});
       return launchPermute(tuple, a && tuple.isAsync);
