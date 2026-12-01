@@ -158,9 +158,11 @@ enum PermuteFlagIdx {
 // AddressPairs.
 struct CopyTuple {
   static constexpr int Size = 8;
-  const void* send[Size];
-  void* recv[Size];
-  size_t bytes[Size];
+  struct {
+    const void* send;
+    void* recv;
+    size_t bytes;
+  } p[Size];
   int n;
 };
 
@@ -857,20 +859,18 @@ __device__ __forceinline__ void StartSdmaRaggedScatter(cco::ccoSdmaContext sdma,
   for (int i = tid; i < nWork; i += B) {
     const int peer = i >> 2, sub = i & 3;
     const RaggedPeer p = peerOf(peer);
-    const int64_t* sizes = sendSizes + static_cast<size_t>(peer) * U;
-    const int64_t* ins = inOffs + static_cast<size_t>(peer) * U;
-    const int64_t* outs = outOffs + static_cast<size_t>(peer) * U;
-
+    const int64_t* sizes = sendSizes + peer * U, 
+                 *ins = inOffs + peer * U, 
+                 *outs = outOffs + peer * U;
     uint32_t nPkts = 0;
     for (int u = 0; u < U; u++) {
-      nPkts += NumCopyPackets(static_cast<size_t>(sizes[u]) * rowBytes);
+      nPkts += NumCopyPackets(sizes[u] * rowBytes);
     }
     SubmitPackedCopies(sdma, peer, sub, nPkts, p.sig, value, p.gate, p.gateValue,
                        [&](SdmaCopyPacker& packer) {
       for (int u = 0; u < U; u++) {
-        packer.copy(sub, p.src + static_cast<size_t>(ins[u]) * rowBytes,
-                    p.dst + static_cast<size_t>(outs[u]) * rowBytes,
-                    static_cast<size_t>(sizes[u]) * rowBytes);
+        packer.copy(sub, p.src + ins[u] * rowBytes, p.dst + outs[u] * rowBytes, 
+                         sizes[u] * rowBytes);
       }
     });
   }
@@ -882,48 +882,25 @@ static_assert((CopyTuple::Size + 1) * kSDMACopySignalPkt < cco::CCO_SDMA_QUEUE_S
 __device__ __forceinline__ uint32_t TupleCopyPackets(const CopyTuple& tuple) {
   uint32_t nPkts = 0;
   for (int i = 0; i < tuple.n; i++) {
-    nPkts += NumCopyPackets(tuple.bytes[i]);
+    nPkts += NumCopyPackets(tuple.p[i].bytes);
   }
   return nPkts;
-}
-
-// Tupled push copy to one peer, executed by lanes 0..3 of the calling block
-// (lane 0 is the queue's only producer). Entry i of `tuple` goes from
-// tuple.send[i] to dst(i), split into copies of at most kSdmaMaxCopyBytes;
-// empty entries are skipped. One reservation and one doorbell cover [POLL] +
-// every slot. Copies are packed two per slot; the queue is in-order, so one
-// swap of `value` into `sig` after the last copy signals the whole tuple: fused
-// with the last copy when the copy count is odd, else a signal-only slot (also
-// used when the tuple has no bytes at all). `gate`/`gateValue` as in ScatterPeer.
-template <class DstFn>
-__device__ __forceinline__ void StartSdmaTupleCopy(cco::ccoSdmaContext sdma, int peer,
-                                                   const CopyTuple& tuple, DstFn dstOf,
-                                                   uint64_t* sig, const uint32_t* gate,
-                                                   uint32_t gateValue, uint64_t value) {
-  const int sub = static_cast<int>(threadIdx.x);
-  if (sub >= 4) return;
-  SubmitPackedCopies(sdma, peer, sub, TupleCopyPackets(tuple), sig, value, gate, gateValue,
-                     [&](SdmaCopyPacker& packer) {
-    for (int i = 0; i < tuple.n; i++) {
-      packer.copy(sub, static_cast<const uint8_t*>(tuple.send[i]), dstOf(i), tuple.bytes[i]);
-    }
-  });
 }
 
 // One peer of a tupled push scatter (see StartSdmaTupleScatter).
 struct TuplePeer {
   int dstPe;             // peer whose recv buffers entry i lands in (PeerPtr rank)
-  size_t dstOffset;      // entry i lands at PeerPtr(recv[i]) + dstOffset * bytes[i]
+  size_t dstOffset;      // entry i lands at PeerPtr(p[i].recv) + dstOffset * p[i].bytes
   uint64_t* sig;         // peer's copy of my completion slot
   const uint32_t* gate = nullptr;  // as ScatterPeer::gate
   uint32_t gateValue = 0;
 };
 
-// Tupled push to every peer: StartSdmaTupleCopy for all npes peers at once, with
-// StartSdmaScatter's lane mapping (4 lanes per peer, sub==0 the queue's only
+// Tupled push to every peer: the same per-peer tupled copy for all npes peers at
+// once, with StartSdmaScatter's lane mapping (4 lanes per peer, sub==0 the queue's only
 // producer). Peer p's queue gets [POLL] + every entry of the tuple, entry i
-// copying tuple.bytes[i] from tuple.send[i] to peer p's
-// tuple.recv[i] + dstOffset*bytes[i], then one swap of `value` into p's `sig`
+// copying tuple.p[i].bytes from tuple.p[i].send to peer p's
+// tuple.p[i].recv + dstOffset*p[i].bytes, then one swap of `value` into p's `sig`
 // that signals the whole tuple -- so the completion protocol is exactly
 // StartSdmaScatter's at logS = 0.
 template <class PeerFn>
@@ -940,9 +917,10 @@ __device__ __forceinline__ void StartSdmaTupleScatter(cco::ccoSdmaContext sdma, 
     SubmitPackedCopies(sdma, peer, sub, nPkts, p.sig, value, p.gate, p.gateValue,
                        [&](SdmaCopyPacker& packer) {
       for (int e = 0; e < tuple.n; e++) {
-        auto* dst = static_cast<uint8_t*>(tuple.recv[e]) + p.dstOffset * tuple.bytes[e];
-        packer.copy(sub, static_cast<const uint8_t*>(tuple.send[e]),
-                    PeerPtr(dst, p.dstPe, myPe, stride4G), tuple.bytes[e]);
+        const auto& entry = tuple.p[e];
+        auto* dst = static_cast<uint8_t*>(entry.recv) + p.dstOffset * entry.bytes;
+        packer.copy(sub, static_cast<const uint8_t*>(entry.send),
+                    PeerPtr(dst, p.dstPe, myPe, stride4G), entry.bytes);
       }
     });
   }

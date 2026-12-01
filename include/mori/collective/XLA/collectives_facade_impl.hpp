@@ -367,9 +367,7 @@ hipError_t CollectivesFacade::RunAllGather(const void* input, void* output, size
   isAsync = isAsync && !AsyncDisabled();
   if (groupDepth_ == 0) {
     AllGatherGroup g;
-    g.tuple.send[0] = input;
-    g.tuple.recv[0] = output;
-    g.tuple.bytes[0] = chunkBytes;
+    g.tuple.p[0] = {.send = input, .recv = output, .bytes = chunkBytes};
     g.tuple.n = 1;
     g.stream = stream;
     return launchAllGather(g, isAsync);
@@ -393,10 +391,7 @@ hipError_t CollectivesFacade::RunAllGather(const void* input, void* output, size
     g.stream = stream;
     g.isAsync = isAsync;
   }
-  g.tuple.send[g.tuple.n] = input;
-  g.tuple.recv[g.tuple.n] = output;
-  g.tuple.bytes[g.tuple.n] = chunkBytes;
-  g.tuple.n++;
+  g.tuple.p[g.tuple.n++] = {.send = input, .recv = output, .bytes = chunkBytes};
   return hipSuccess;
 }
 
@@ -413,9 +408,9 @@ hipError_t CollectivesFacade::launchAllGather(const AllGatherGroup& g, bool isAs
     return err;
   }
   // A tuple always pushes.
-  const void* input = tuple.send[0];
-  void* output = tuple.recv[0];
-  const size_t chunkBytes = tuple.bytes[0];
+  const void* input = tuple.p[0].send;
+  void* output = tuple.p[0].recv;
+  const size_t chunkBytes = tuple.p[0].bytes;
   const size_t totalBytes = chunkBytes * nPes_;
   // Pull needs every peer slot (output + peer*chunkBytes) 16B-aligned, i.e.
   // chunkBytes and both bases 16B-aligned; otherwise fall through to push.
@@ -611,9 +606,7 @@ hipError_t CollectivesFacade::RunCollectivePermute(const void* sendBuf, void* re
 
   if (groupDepth_ == 0) {
     PermuteGroup g;
-    g.tuple.send[0] = sendBuf;
-    g.tuple.recv[0] = recvBuf;
-    g.tuple.bytes[0] = numBytes;
+    g.tuple.p[0] = {.send = sendBuf, .recv = recvBuf, .bytes = numBytes};
     g.tuple.n = 1;
     g.srcPe = srcPe;
     g.dstPe = dstPe;
@@ -643,10 +636,7 @@ hipError_t CollectivesFacade::RunCollectivePermute(const void* sendBuf, void* re
     g.stream = stream;
     g.isAsync = isAsync;
   }
-  g.tuple.send[g.tuple.n] = sendBuf;
-  g.tuple.recv[g.tuple.n] = recvBuf;
-  g.tuple.bytes[g.tuple.n] = numBytes;
-  g.tuple.n++;
+  g.tuple.p[g.tuple.n++] = {.send = sendBuf, .recv = recvBuf, .bytes = numBytes};
   return hipSuccess;
 }
 
@@ -672,17 +662,17 @@ hipError_t CollectivesFacade::launchPermute(const PermuteGroup& g, bool isAsync)
   // kernel's byte tail covers a non-16B numBytes, so the size is not part of
   // the gate. Else fall to push.
   const uintptr_t bits =
-      reinterpret_cast<uintptr_t>(tuple.send[0]) | reinterpret_cast<uintptr_t>(tuple.recv[0]);
-  if (resolveCopyMode(tuple.bytes[0], kAutoPullMaxBytesPermute) == RsMode::kPull &&
+      reinterpret_cast<uintptr_t>(tuple.p[0].send) | reinterpret_cast<uintptr_t>(tuple.p[0].recv);
+  if (resolveCopyMode(tuple.p[0].bytes, kAutoPullMaxBytesPermute) == RsMode::kPull &&
       PullCopy16Aligned(bits) && tuple.n == 1) {
     constexpr int kPullThreads = 256;
     // A send-only rank copies nothing: one block runs the handshake.
     const int blocks =
         srcPe < 0 ? 1
-                  : PullCopyBlocks(tuple.bytes[0], kPullThreads, state_.MP_count,
+                  : PullCopyBlocks(tuple.p[0].bytes, kPullThreads, state_.MP_count,
                                    state_.maxNBlocks);
     CollectivePermutePullKernel<kPullCopyVecs><<<blocks, kPullThreads, 0, stream>>>(
-        npes, dstPe, srcPe, state_.heapWin, tuple.send[0], tuple.recv[0], tuple.bytes[0],
+        npes, dstPe, srcPe, state_.heapWin, tuple.p[0].send, tuple.p[0].recv, tuple.p[0].bytes,
         state_.permuteCtr, state_.permuteNum, state_.groupCtr);
     return hipGetLastError();
   }

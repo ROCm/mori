@@ -29,8 +29,8 @@
 // no incoming). The push kernel moves a tuple of up to CopyTuple::Size such
 // buffers in one launch.
 //
-// Compute-free: one block, reusing StartSdmaTupleCopy from
-// collectives_common.hpp. sendBuf and recvBuf must be symmetric-heap pointers
+// Compute-free: one block issues the SDMA tuple copy directly (SubmitPackedCopies
+// from collectives_common.hpp). sendBuf and recvBuf must be symmetric-heap pointers
 // so the address-based SDMA put can translate local->peer (offset from
 // heapBaseAddr).
 // ===========================================================================
@@ -44,8 +44,8 @@ namespace ccl {
 
 // Single-block, compute-free collective-permute (one destination) of a tuple of
 // up to CopyTuple::Size buffers.
-//   tuple    : entry i sends tuple.bytes[i] from tuple.send[i] into the
-//              destination's tuple.recv[i] (raw symmetric-heap pointers)
+//   tuple    : entry i sends tuple.p[i].bytes from tuple.p[i].send into the
+//              destination's tuple.p[i].recv (raw symmetric-heap pointers)
 //   dstPe    : peer that receives our sendBuf (may be myPe), or -1 if nobody does
 //   srcPe    : peer that sends into our recvBuf, or -1 if nobody does
 //
@@ -124,14 +124,11 @@ __global__ void CollectivePermutePushKernel(int npes, int dstPe, int srcPe,
         const uint64_t k = ++permuteNum[kCCLMaxPeers + srcPe];
         recvK = k;
         if (srcPe != myLsa) {
-          AtomicStore<ESystemScope>(
-              PeerPtr(permSlot(kReadyFlag, myLsa), srcPe, myLsa, stride4G),
-              k);
+          auto *addr = PeerPtr(permSlot(kReadyFlag, myLsa), srcPe, myLsa, stride4G);
+          AtomicStore<ESystemScope>(addr, k);
         }
       }
-      if (dstPe >= 0) {
-        sendK = ++permuteNum[dstPe];
-      }
+      if (dstPe >= 0) sendK = ++permuteNum[dstPe];
     } else {
       // kAsyncDone alone: the start already counted this permute, so just read it.
       if (srcPe >= 0) recvK = permuteNum[kCCLMaxPeers + srcPe];
@@ -139,7 +136,6 @@ __global__ void CollectivePermutePushKernel(int npes, int dstPe, int srcPe,
     }
   }
   __syncthreads();
-  const bool sendsRemote = dstPe >= 0 && dstPe != myLsa;
 
   // A recv buffer's byte offset within the heap window is identical on every
   // rank (symmetric layout), so my local pointer maps to peer p's copy by the
@@ -147,16 +143,26 @@ __global__ void CollectivePermutePushKernel(int npes, int dstPe, int srcPe,
   // addressing the reduce-scatter/all-reduce push kernels use. winBase cancels
   // out, so this needs no ccoGetLocalPtr/ccoGetLsaPeerPtr round trip.
   if constexpr (Flags & kAsyncStart) {
-    if (dstPe >= 0) {
-      StartSdmaTupleCopy(
-          devComm.sdma, dstPe, tuple,
-          [&](int i) {
-            return PeerPtr(static_cast<uint8_t*>(tuple.recv[i]), dstPe, myLsa, stride4G);
-          },
-          PeerPtr(permSlot(kArrivedFlag, myLsa), dstPe, myLsa, stride4G),
-          sendsRemote ? reinterpret_cast<const uint32_t*>(permSlot(kReadyFlag, dstPe))
-                      : nullptr,
-          static_cast<uint32_t>(sendK), sendK);
+    // Push the tuple to dstPe, executed by lanes 0..3 (lane 0 is the queue's only
+    // producer). One SDMA reservation + doorbell covers [POLL gate] + every entry
+    // of the tuple (entry i: tuple.p[i].bytes from tuple.p[i].send into dstPe's
+    // copy of tuple.p[i].recv), packed two copies per slot; the queue is in-order,
+    // so one atomic swap of sendK into dstPe's kArrivedFlag[myLsa] trailing the
+    // last copy signals the whole tuple. The gate (kReadyFlag) holds the copies
+    // back until dstPe has entered this launch; a self-send needs none.
+    const int sub = static_cast<int>(threadIdx.x);
+    if (dstPe >= 0 && sub < 4) {
+      uint64_t* sig = PeerPtr(permSlot(kArrivedFlag, myLsa), dstPe, myLsa, stride4G);
+      const uint32_t* gate =
+          dstPe != myLsa ? reinterpret_cast<const uint32_t*>(permSlot(kReadyFlag, dstPe)) : nullptr;
+      SubmitPackedCopies(devComm.sdma, dstPe, sub, TupleCopyPackets(tuple), sig, sendK, gate,
+                         static_cast<uint32_t>(sendK), [&](SdmaCopyPacker& packer) {
+        for (int i = 0; i < tuple.n; i++) {
+          const auto& entry = tuple.p[i];
+          auto* dst = PeerPtr(static_cast<uint8_t*>(entry.recv), dstPe, myLsa, stride4G);
+          packer.copy(sub, static_cast<const uint8_t*>(entry.send), dst, entry.bytes);
+        }
+      });
     }
   }
   if constexpr ((Flags & kAsyncDone) == 0) return;
@@ -176,7 +182,7 @@ __global__ void CollectivePermutePushKernel(int npes, int dstPe, int srcPe,
   // Sender-side completion, also when nothing is received: my swap into dstPe's
   // kArrivedFlag[myLsa] trails the copy, so seeing sendK there means the engine
   // is done reading sendBuf. A self-send is covered by the receive wait above.
-  if (sendsRemote && threadIdx.x == 0) {
+  if (dstPe >= 0 && dstPe != myLsa && threadIdx.x == 0) {
     const uint64_t* addr = PeerPtr(permSlot(kArrivedFlag, myLsa), dstPe, myLsa, stride4G);
     while (AtomicLoad<ESystemScope>(addr) < sendK) {
       __builtin_amdgcn_s_sleep(1);
