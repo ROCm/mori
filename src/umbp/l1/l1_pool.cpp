@@ -2180,7 +2180,7 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
   StoreCall store_call = StoreCallLocked(pool);
   std::vector<char> in_store;
   uint64_t lookup_micros = 0;
-  const auto look_in_store = [&](bool local_counts) {
+  const auto look_in_store = [&](bool local_counts, bool probe) {
     std::vector<std::string> ask;
     std::vector<size_t> ask_index;
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -2194,7 +2194,9 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
     std::vector<bool> found;
     {
       Flight flight(this, "store lookup", pool_id, ask.size(), 0);
-      found = store_call.store->Contains(store_call.space, ask);
+      // A probe reads later and may want the keys kept; a fetch reads now.
+      found = probe ? store_call.store->Lookup(store_call.space, ask)
+                    : store_call.store->Contains(store_call.space, ask);
     }
     lock.lock();
     lookup_micros = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2220,7 +2222,7 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
 
   if (options.probe_only) {
     if (store_call.store != nullptr) {
-      look_in_store(/*local_counts=*/true);
+      look_in_store(/*local_counts=*/true, /*probe=*/true);
       if (!after_lookup()) {
         result.status = Status::Error("pool " + pool_id + " was detached");
         return result;
@@ -2265,7 +2267,7 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
   }
 
   if (store_call.store != nullptr) {
-    look_in_store(/*local_counts=*/!into);
+    look_in_store(/*local_counts=*/!into, /*probe=*/false);
     if (!after_lookup()) {
       result.status = Status::Error("pool " + pool_id + " was detached");
       return result;

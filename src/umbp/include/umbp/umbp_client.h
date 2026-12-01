@@ -126,7 +126,18 @@ class IUMBPClient {
                                            const std::vector<std::vector<size_t>>& sizes,
                                            const std::vector<std::vector<size_t>>& dst_offsets) = 0;
 
+  /// A lookup, for keys the caller means to read: whether each exists anywhere
+  /// in the pool.  This node leases the keys it holds for UMBP_LOOKUP_LEASE_MS
+  /// so the read that follows still finds them (see runtime-env-vars.md).
   virtual std::vector<bool> BatchExists(const std::vector<std::string>& keys) const = 0;
+
+  /// The same answer as BatchExists, but changes nothing: no lease, no
+  /// recency.  For callers that check existence without reading next, or that
+  /// read at once in the same call, such as an L1 pool asking its backing
+  /// store.  A client that forwards to a server answers with BatchExists.
+  virtual std::vector<bool> BatchContains(const std::vector<std::string>& keys) const {
+    return BatchExists(keys);
+  }
 
   /// Returns the number of keys that exist consecutively from index 0.
   /// Stops at the first key that does not exist (early-stop).

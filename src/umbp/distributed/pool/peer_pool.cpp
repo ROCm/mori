@@ -52,6 +52,10 @@ std::chrono::milliseconds EvictDemotionRetryBudget() {
 // Pause before a lone retry, so waiting out pressure does not spin the worker.
 constexpr std::chrono::milliseconds kEvictRetryIdlePause{20};
 
+// A lookup lease past this would only keep keys from eviction for nothing (and
+// overflow the deadline arithmetic for absurd values).
+constexpr std::chrono::milliseconds kMaxLookupLeaseTtl{std::chrono::minutes(10)};
+
 // One tier over one backend that never offloads or promotes (pure SSD): no
 // transition to plan, so a resolve can take the policy-free direct path.
 bool TrivialTierGraph(const LogicalTierGraph& graph) {
@@ -95,7 +99,13 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
       policy_(std::move(policy)),
       transfer_engine_(transfer_engine),
       tier_graph_(policy_ == nullptr ? nullptr : policy_->TierGraph()),
-      transition_executor_(backends, transfer_engine) {
+      transition_executor_(backends, transfer_engine),
+      // How long a lookup keeps the keys it finds from eviction, so the load
+      // that follows it still finds them; 0 takes no lease.
+      lookup_lease_ttl_(
+          std::min(GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", std::chrono::milliseconds(5000),
+                                      /*min_allowed=*/0),
+                   kMaxLookupLeaseTtl)) {
   if (backends_ != nullptr) {
     uint64_t keys = 0;
     for (uint32_t id = 0; id < BackendRegistry::kMaxBackends; ++id) {
@@ -1088,6 +1098,14 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
 }
 
 std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys) {
+  return FindKeys(keys, /*lease=*/false);
+}
+
+std::vector<bool> PeerPool::Lookup(const std::vector<std::string>& keys) {
+  return FindKeys(keys, /*lease=*/true);
+}
+
+std::vector<bool> PeerPool::FindKeys(const std::vector<std::string>& keys, bool lease) {
   std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   std::vector<bool> out(keys.size(), false);
   if (keys.empty()) return out;
@@ -1106,7 +1124,6 @@ std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys) 
   std::vector<size_t> pending(keys.size());
   std::iota(pending.begin(), pending.end(), 0);
   std::vector<std::string> batch;
-  std::vector<std::string> found;
   std::vector<size_t> still_missing;
   for (uint32_t backend_id : read_order) {
     if (pending.empty()) break;
@@ -1116,25 +1133,19 @@ std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys) 
     batch.reserve(pending.size());
     for (size_t i : pending) batch.push_back(keys[i]);
 
-    const auto hits = backend->BatchContains(batch);
+    // With the lease off a lookup changes nothing, on any medium.
+    const auto hits = lease && lookup_lease_ttl_.count() > 0
+                          ? backend->Lease(batch, lookup_lease_ttl_)
+                          : backend->BatchContains(batch);
     still_missing.clear();
-    found.clear();
     for (size_t j = 0; j < pending.size(); ++j) {
       if (j < hits.size() && hits[j]) {
         out[pending[j]] = true;
-        found.push_back(std::move(batch[j]));
       } else {
         still_missing.push_back(pending[j]);
       }
     }
-    if (!found.empty()) backend->Touch(found);
     pending.swap(still_missing);
-  }
-  if (track_access_order_) {
-    std::lock_guard<std::mutex> operation_lock(operation_mutex_);
-    for (size_t i = 0; i < keys.size(); ++i) {
-      if (out[i]) TouchLocked(keys[i]);
-    }
   }
   return out;
 }

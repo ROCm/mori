@@ -27,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -1695,6 +1696,101 @@ TEST(PeerPoolLocalEviction, TouchedKeysOutliveColderOnesInTheOrderGiven) {
   for (int i = 4; i <= 7; ++i) EXPECT_FALSE(dram->Contains("k" + std::to_string(i))) << i;
   for (int i : {0, 1, 2, 3, 8}) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
   EXPECT_EQ(pool.LocalEvictionStats().keys, 4u);
+}
+
+// Force the legal interleaving between containment and lease acquisition.
+class EvictBeforeLookupLease final : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  std::vector<bool> Lease(const std::vector<std::string>& keys,
+                          std::chrono::milliseconds ttl) override {
+    evicted = Evict(keys);
+    return PageBackend::Lease(keys, ttl);
+  }
+  std::vector<EvictResult> evicted;
+};
+
+TEST(PeerPoolLocalEviction, LookupDoesNotReportAnObjectLostBeforeItsLease) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  PageBackend::OwnershipConfig ownership;
+  ownership.buffer_sizes = {10 * kHostPage};
+  auto backend = std::make_unique<EvictBeforeLookupLease>(TierType::DRAM, kHostPage, ownership,
+                                                          kNoExpiry, std::chrono::milliseconds(1));
+  auto* dram = backend.get();
+  ASSERT_TRUE(backend->Init(&engine));
+  ASSERT_TRUE(registry.Register("dram", std::move(backend)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  CommitKey(&pool, "raced");
+  ASSERT_TRUE(dram->Contains("raced"));
+  EXPECT_EQ(pool.Lookup({"raced", "missing"}), (std::vector<bool>{false, false}));
+  ASSERT_FALSE(dram->evicted.empty());
+  EXPECT_GT(dram->evicted.front().bytes_freed, 0u);
+  EXPECT_FALSE(dram->Contains("raced"));
+}
+
+TEST(PeerPoolLocalEviction, ALookupFencesTheKeysItFindsUntilTheLoad) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+
+  for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  EXPECT_EQ(pool.Lookup({"k0", "missing"}), (std::vector<bool>{true, false}));
+  CommitKey(&pool, "k8");
+
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_TRUE(dram->Contains("k0")) << "a looked-up key was evicted before its load";
+  for (int i = 1; i <= 4; ++i) EXPECT_FALSE(dram->Contains("k" + std::to_string(i))) << i;
+  for (int i = 5; i <= 8; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
+}
+
+// UMBP_LOOKUP_LEASE_MS=0, for clients that protect what they read themselves:
+// a lookup fences nothing, and a looked-up key goes in its turn.
+TEST(PeerPoolLocalEviction, ALookupFencesNothingWithTheLeaseOff) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  setenv("UMBP_LOOKUP_LEASE_MS", "0", 1);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);  // reads it once
+  unsetenv("UMBP_LOOKUP_LEASE_MS");
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+
+  for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  EXPECT_EQ(pool.Lookup({"k0", "missing"}), (std::vector<bool>{true, false}));
+  CommitKey(&pool, "k8");
+
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  for (int i = 0; i <= 3; ++i) EXPECT_FALSE(dram->Contains("k" + std::to_string(i))) << i;
+  for (int i = 4; i <= 8; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
+}
+
+// A check that is not a lookup (an L1 pool asking its backing store) leases
+// nothing even with the lease on, and a checked key goes in its turn.
+TEST(PeerPoolLocalEviction, ACheckWithoutTheLeaseFencesNothing) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+
+  for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  EXPECT_EQ(pool.BatchContains({"k0", "missing"}), (std::vector<bool>{true, false}));
+  CommitKey(&pool, "k8");
+
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  for (int i = 0; i <= 3; ++i) EXPECT_FALSE(dram->Contains("k" + std::to_string(i))) << i;
+  for (int i = 4; i <= 8; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
 }
 
 TEST(PeerPool, ATouchReachesEveryCopyInAMediumThatKeepsAnOrder) {

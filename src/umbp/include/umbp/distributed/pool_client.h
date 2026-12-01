@@ -206,10 +206,12 @@ class PoolClient {
                                    const std::vector<std::vector<size_t>>& sizes,
                                    const std::vector<std::vector<size_t>>& dst_offsets);
 
-  // Cluster-wide existence check — issues a RouteGet and reports
-  // whether master surfaced any replica.  No RDMA, no lease bump.
+  // Cluster-wide existence check: this node's media first, the master for the
+  // rest.  No RDMA.  BatchExists is a lookup and leases what this node holds
+  // (IUMBPClient::BatchExists); BatchContains changes nothing.
   bool Exists(const std::string& key);
   std::vector<bool> BatchExists(const std::vector<std::string>& keys);
+  std::vector<bool> BatchContains(const std::vector<std::string>& keys);
   // Ahead of a read: local SSD keys are copied into DRAM (PeerPool::Prefetch),
   // and keys on peers are pulled into this node's medium in the background.
   size_t BatchPrefetch(const std::vector<std::string>& keys);
@@ -284,6 +286,10 @@ class PoolClient {
   enum class PutEntryOutcome { kFailed, kSucceeded, kAlreadyExists };
 
  private:
+  // BatchExists, or with `lease` false BatchContains.
+  std::vector<bool> ExistsInPool(const std::vector<std::string>& keys, bool lease);
+  // Whether this node's lookups lease what they find: not in the master mode.
+  bool LookupsLease() const;
   PoolClientConfig config_;
   std::shared_ptr<PoolPlatform> platform_;
   std::atomic<bool> initialized_{false};
