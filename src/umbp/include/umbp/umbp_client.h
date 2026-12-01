@@ -118,6 +118,16 @@ class IUMBPClient {
                                            const std::vector<std::vector<size_t>>& sizes,
                                            const std::vector<std::vector<size_t>>& src_offsets) = 0;
 
+  // Read each local DRAM range once into destination_count equal GPU destinations.
+  // destinations[i] packs addresses in range order: [range0 destinations, range1 destinations,
+  // ...].
+  virtual std::vector<bool> BatchGetRangesToMany(
+      const std::vector<std::string>& keys, const std::vector<std::vector<uintptr_t>>& destinations,
+      size_t destination_count, const std::vector<std::vector<size_t>>& sizes,
+      const std::vector<std::vector<size_t>>& offsets) {
+    throw std::logic_error("multi-destination range reads require an in-process client");
+  }
+
   /// Atomically publish objects assembled from scattered buffers. The ranges
   /// for each key must exactly tile [0, object_sizes[i]).
   virtual std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,

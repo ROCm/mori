@@ -229,6 +229,21 @@ If direct-path stream synchronization fails, the failed stream is discarded and 
 process-wide failure latch used by the existing gather kernel is set. Subsequent
 restores skip both gather kernels and use the existing copy fallback.
 
+### Multi-destination restores
+
+The in-process `batch_get_ranges_to_many(keys, destinations, destination_count,
+sizes, src_offsets)` API reads each local DRAM range once and writes each value
+directly to all of its equal GPU destinations. Each object's address list is
+packed in range order: `[range0 destinations, range1 destinations, ...]`.
+All ranges in a call have `destination_count` destinations; use separate calls
+for different counts. MoRI does not exchange peer handles or know about TP.
+It uses the paged kernel and the configured helper scheduler; no intermediate
+KV payload buffer or subsequent all-gather is used. All destinations must be
+registered and retained until the synchronous call returns. Required GPU peer
+access is enabled automatically; unavailable links are rejected before launch.
+Unsupported or failed multi-destination reads report failure rather than taking
+a single-destination fallback. Existing single-destination and standalone APIs
+are unchanged.
 
 ## Testing
 

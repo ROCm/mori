@@ -375,36 +375,6 @@ std::atomic<bool>& GatherDisabled() {
   return disabled;
 }
 
-// Whether a kernel on `kernel_device` may dereference memory that lives on
-// `other`. Peer access makes it so, for ordinary and VMM allocations alike and
-// for a buffer another process shared over IPC. It is enabled once per ordered
-// pair, the first time a copy between the two GPUs comes up, and the answer is
-// kept; a pair without it keeps hipMemcpy.
-bool PeerAccessReady(int kernel_device, int other) {
-  static std::mutex* mutex = new std::mutex();
-  static auto* ready = new std::map<std::pair<int, int>, bool>();
-  std::lock_guard<std::mutex> lock(*mutex);
-  const auto key = std::make_pair(kernel_device, other);
-  auto found = ready->find(key);
-  if (found != ready->end()) return found->second;
-  bool ok = false;
-  int previous = -1;
-  (void)hipGetDevice(&previous);
-  if (hipSetDevice(kernel_device) == hipSuccess) {
-    int can = 0;
-    if (hipDeviceCanAccessPeer(&can, kernel_device, other) == hipSuccess && can != 0) {
-      const hipError_t status = hipDeviceEnablePeerAccess(other, 0);
-      ok = status == hipSuccess || status == hipErrorPeerAccessAlreadyEnabled;
-    }
-  }
-  (void)hipGetLastError();
-  if (previous >= 0) (void)hipSetDevice(previous);
-  MORI_UMBP_INFO("[HbmCopyEngine] gather across GPUs {} -> {}: {}", other, kernel_device,
-                 ok ? "enabled" : "unavailable, keeping hipMemcpy");
-  (*ready)[key] = ok;
-  return ok;
-}
-
 // Which device a plan's copies should run on.  A D2D pair between two devices
 // needs a current device with peer access to both; we pick the destination's,
 // which is the one hipMemcpy attributes the copy to.
@@ -487,7 +457,7 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
                                                    const std::vector<std::vector<void*>>& dsts,
                                                    const std::vector<std::vector<size_t>>& sizes,
                                                    const std::vector<std::vector<size_t>>& offsets,
-                                                   int device) {
+                                                   int device, size_t destination_count) {
   if (GatherDisabled().load(std::memory_order_relaxed) || !DeviceGatherEnabled() || device < 0)
     return std::nullopt;
   const bool striped = StripedRestoreEnabled();
@@ -532,8 +502,10 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
     object_page_offsets.push_back(first_page);
     for (size_t j = 0; j < sizes[i].size(); ++j) {
       if (sizes[i][j] != 0)
-        ranges.push_back(
-            {dsts[i][j], object_index, offsets[i][j] - page_begin * page_size, sizes[i][j]});
+        ranges.push_back({dsts[i][j * destination_count], object_index,
+                          offsets[i][j] - page_begin * page_size, sizes[i][j],
+                          destination_count > 1 ? dsts[i].data() + j * destination_count : nullptr,
+                          destination_count});
     }
   }
   candidates.resize(copied_count);

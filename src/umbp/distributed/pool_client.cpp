@@ -3502,7 +3502,8 @@ std::optional<bool> PoolClient::TryPagedGather(std::vector<size_t>& candidates,
                                                const std::vector<ResolvedEntry>& resolved,
                                                const std::vector<std::vector<void*>>& dsts,
                                                const std::vector<std::vector<size_t>>& sizes,
-                                               const std::vector<std::vector<size_t>>& offsets) {
+                                               const std::vector<std::vector<size_t>>& offsets,
+                                               size_t destination_count) {
   auto* backend = holders[candidates.front()];
   if (!backend || backend->Tier() != TierType::DRAM) return std::nullopt;
   // ResolvedEntry::hold pins source pages. As on the normal transfer path,
@@ -3515,25 +3516,36 @@ std::optional<bool> PoolClient::TryPagedGather(std::vector<size_t>& candidates,
     return std::nullopt;
 
   int device = -1;
+  std::unordered_set<int> peers;
   for (size_t i : candidates) {
     for (size_t j = 0; j < sizes[i].size(); ++j) {
       if (sizes[i][j] == 0) continue;
-      const int destination_device = SourceDeviceFor(dsts[i][j], sizes[i][j]);
-      if (destination_device < 0) return std::nullopt;
-      if (device < 0) device = destination_device;
-      if (device != destination_device) return std::nullopt;
+      for (size_t d = 0; d < destination_count; ++d) {
+        const int destination_device =
+            SourceDeviceFor(dsts[i][j * destination_count + d], sizes[i][j]);
+        if (destination_device < 0) return std::nullopt;
+        if (device < 0) device = destination_device;
+        if (destination_count == 1 && device != destination_device) return std::nullopt;
+        if (destination_device != device && peers.insert(destination_device).second &&
+            !PeerAccessReady(device, destination_device))
+          return std::nullopt;
+      }
     }
   }
-  return platform_->CopyPagedRanges(*backend, candidates, resolved, dsts, sizes, offsets, device);
+  return platform_->CopyPagedRanges(*backend, candidates, resolved, dsts, sizes, offsets, device,
+                                    destination_count);
 }
 
 std::vector<bool> PoolClient::BatchGetRanges(const std::vector<std::string>& keys,
                                              const std::vector<std::vector<void*>>& dsts,
                                              const std::vector<std::vector<size_t>>& sizes,
-                                             const std::vector<std::vector<size_t>>& src_offsets) {
+                                             const std::vector<std::vector<size_t>>& src_offsets,
+                                             size_t destination_count) {
   RangedFollowers followers;
   std::vector<bool> results = BatchGetRangesImpl(
-      keys, dsts, sizes, src_offsets, config_.remote_single_flight ? &followers : nullptr);
+      keys, dsts, sizes, src_offsets,
+      destination_count == 1 && config_.remote_single_flight ? &followers : nullptr,
+      destination_count);
   // After the call above has returned: its arena lease is released and its own
   // episodes are finished, so waiting here cannot hold up the call we wait on.
   if (!followers.indices.empty()) {
@@ -3545,10 +3557,12 @@ std::vector<bool> PoolClient::BatchGetRanges(const std::vector<std::string>& key
 std::vector<bool> PoolClient::BatchGetRangesImpl(
     const std::vector<std::string>& keys, const std::vector<std::vector<void*>>& dsts,
     const std::vector<std::vector<size_t>>& sizes,
-    const std::vector<std::vector<size_t>>& src_offsets, RangedFollowers* followers) {
+    const std::vector<std::vector<size_t>>& src_offsets, RangedFollowers* followers,
+    size_t destination_count) {
   const size_t n = keys.size();
   std::vector<bool> results(n, false);
-  if (!initialized_ || n == 0 || !RangeBatchShapeValid(n, dsts, sizes, src_offsets)) {
+  if (!initialized_ || n == 0 ||
+      !RangeBatchShapeValid(n, dsts, sizes, src_offsets, destination_count)) {
     return results;
   }
 
@@ -3641,7 +3655,8 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
             // from a file ref, so require all of them.
             const std::vector<void*>& key_dsts = dsts[i];
             for (size_t r = 0; r < key_dsts.size(); ++r) {
-              if (LocalUserBytes(key_dsts[r], sizes[i][r]).loc != mori::io::MemoryLocationType::GPU)
+              if (LocalUserBytes(key_dsts[r], sizes[i][r / destination_count]).loc !=
+                  mori::io::MemoryLocationType::GPU)
                 return false;
             }
             return !key_dsts.empty();
@@ -3650,11 +3665,11 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
     }
 
     static const bool fused_paged_gather = RangedDebugEnvFlag("UMBP_FUSED_PAGED_GATHER", false);
-    auto gathered = fused_paged_gather && later.empty() ? candidates : std::vector<size_t>{};
-    const auto copied =
-        fused_paged_gather && later.empty()
-            ? TryPagedGather(gathered, holders, resolutions, dsts, sizes, src_offsets)
-            : std::nullopt;
+    const bool try_paged = (destination_count > 1 || fused_paged_gather) && later.empty();
+    auto gathered = try_paged ? candidates : std::vector<size_t>{};
+    const auto copied = try_paged ? TryPagedGather(gathered, holders, resolutions, dsts, sizes,
+                                                   src_offsets, destination_count)
+                                  : std::nullopt;
     // No value means fallback; a failed copy leaves these candidates false.
     if (copied.has_value()) {
       if (!*copied) return results;
@@ -3665,6 +3680,8 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
       if (dbg != nullptr) dbg->local_keys += gathered.size();
       if (gathered.size() == candidates.size()) return results;
     }
+    // A single-destination fallback cannot complete a multi-destination read.
+    if (destination_count > 1) return results;
     std::vector<char> is_later(later.empty() ? 0 : n, 0);
     for (size_t i : later) is_later[i] = 1;
 

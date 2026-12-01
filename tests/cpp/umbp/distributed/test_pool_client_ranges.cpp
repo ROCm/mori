@@ -805,6 +805,86 @@ TEST_F(PoolClientRangesTest, GpuPagedRangesPreserveBytesAndFailures) {
   target_->DeregisterMemory(gpu);
 }
 
+TEST_F(PoolClientRangesTest, GpuMultiDestinationRangesPreserveBytesAndFailures) {
+  if (!DeviceGatherEnabled() || !GatherPathAvailable()) GTEST_SKIP() << "gather unavailable";
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  constexpr size_t kCopyBytes = 32, kBufferBytes = 4 * kCopyBytes;
+  const std::vector<std::string> keys{"multi-destination"};
+  std::vector<char> source(kCopyBytes);
+  for (size_t i = 0; i < source.size(); ++i) source[i] = static_cast<char>(i * 43);
+  ASSERT_EQ(target_->BatchPut(keys, {source.data()}, {source.size()}), std::vector<bool>({true}));
+
+  void* gpu = nullptr;
+  ASSERT_EQ(hipMalloc(&gpu, kBufferBytes), hipSuccess);
+  std::unique_ptr<void, decltype(&hipFree)> allocation(gpu, hipFree);
+  ASSERT_TRUE(target_->RegisterMemory(gpu, kBufferBytes, mori::io::MemoryLocationType::GPU, 0,
+                                      MemoryRegistration::kLocalCopyOnly));
+  ASSERT_EQ(hipMemset(gpu, 0x5a, kBufferBytes), hipSuccess);
+  auto* dst = static_cast<char*>(gpu);
+  const std::vector<std::vector<void*>> destinations{{dst, dst + kBufferBytes / 2}};
+  auto restore = [&](const std::vector<std::vector<void*>>& pointers, size_t count) {
+    return target_->BatchGetRanges(keys, pointers, {{kCopyBytes}}, {{0}}, count);
+  };
+  const auto launches = DeviceGatherLaunchCount();
+  EXPECT_EQ(restore({}, 2), std::vector<bool>({false}));
+  EXPECT_EQ(restore({{}}, 2), std::vector<bool>({false}));
+  EXPECT_EQ(restore({{dst}}, 2), std::vector<bool>({false}));
+  EXPECT_EQ(restore(destinations, 0), std::vector<bool>({false}));
+  EXPECT_EQ(DeviceGatherLaunchCount(), launches);
+  std::vector<char> actual(kBufferBytes), expected(kBufferBytes, 0x5a);
+  ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(actual, expected);
+
+  ASSERT_EQ(restore(destinations, 2), std::vector<bool>({true}));
+  EXPECT_EQ(DeviceGatherLaunchCount(), launches + 1);
+  std::memcpy(expected.data(), source.data(), kCopyBytes);
+  std::memcpy(expected.data() + kBufferBytes / 2, source.data(), kCopyBytes);
+  ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(actual, expected);
+  target_->DeregisterMemory(gpu);
+}
+
+TEST_F(PoolClientRangesTest, MultiGpuRangesEnablePeerAccessWithoutHelpers) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices < 2) GTEST_SKIP() << "needs two GPUs";
+  if (!DeviceGatherEnabled() || !GatherPathAvailable()) GTEST_SKIP() << "gather unavailable";
+  int accessible = 0;
+  ASSERT_EQ(hipDeviceCanAccessPeer(&accessible, 0, 1), hipSuccess);
+  if (!accessible) GTEST_SKIP() << "needs peer access from GPU 0 to GPU 1";
+  constexpr size_t kBytes = 128;
+  std::vector<char> source(kBytes);
+  for (size_t i = 0; i < kBytes; ++i) source[i] = static_cast<char>(i * 43);
+  const std::vector<std::string> keys{"multi-gpu-direct"};
+  ASSERT_EQ(target_->BatchPut(keys, {source.data()}, {kBytes}), std::vector<bool>({true}));
+  std::unique_ptr<void, decltype(&hipFree)> destinations[] = {{nullptr, hipFree},
+                                                              {nullptr, hipFree}};
+  for (int device = 0; device < 2; ++device) {
+    ASSERT_EQ(hipSetDevice(device), hipSuccess);
+    void* ptr = nullptr;
+    ASSERT_EQ(hipMalloc(&ptr, kBytes), hipSuccess);
+    destinations[device].reset(ptr);
+    ASSERT_TRUE(target_->RegisterMemory(ptr, kBytes, mori::io::MemoryLocationType::GPU, device,
+                                        MemoryRegistration::kLocalCopyOnly));
+    ASSERT_EQ(hipMemset(ptr, 0x5a, kBytes), hipSuccess);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+  }
+  const auto launches = DeviceGatherLaunchCount();
+  ASSERT_EQ(target_->BatchGetRanges(keys, {{destinations[0].get(), destinations[1].get()}},
+                                    {{kBytes}}, {{0}}, 2),
+            std::vector<bool>({true}));
+  EXPECT_EQ(DeviceGatherLaunchCount(), launches + 1);
+  int current = -1;
+  ASSERT_EQ(hipGetDevice(&current), hipSuccess);
+  EXPECT_EQ(current, 1);
+  for (const auto& destination : destinations) {
+    std::vector<char> actual(kBytes);
+    ASSERT_EQ(hipMemcpy(actual.data(), destination.get(), kBytes, hipMemcpyDeviceToHost),
+              hipSuccess);
+    EXPECT_EQ(actual, source);
+    target_->DeregisterMemory(destination.get());
+  }
+}
+
 TEST_F(PoolClientRangesTest, GpuRangesUseGatherKernel) {
   struct HipAllocation {
     void* ptr = nullptr;

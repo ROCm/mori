@@ -190,6 +190,58 @@ TEST(RestoreScheduler, PagedRestorePreservesShuffledPagesAndGaps) {
       1000));
 }
 
+TEST(RestoreScheduler, PagedRestoreWritesAllDestinations) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices < 4) GTEST_SKIP() << "needs four GPUs";
+  if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  constexpr size_t kPage = 64 << 10, kBytes = 4 * kPage, kDestinationOffset = 16;
+  constexpr size_t kChunkBytes = kPage / 4 + kDestinationOffset;
+  AlignedBuffer host(kBytes);
+  for (size_t i = 0; i < kBytes; ++i)
+    host.data()[i] = static_cast<char>((i * 37 + i / kPage) % 251);
+  HostTierRegistration registration(host.data(), host.size());
+  std::unique_ptr<void, decltype(&hipFree)> destinations[] = {
+      {nullptr, hipFree}, {nullptr, hipFree}, {nullptr, hipFree}, {nullptr, hipFree}};
+  for (int device = 0; device < 4; ++device) {
+    ASSERT_EQ(hipSetDevice(device), hipSuccess);
+    void* ptr = nullptr;
+    ASSERT_EQ(hipMalloc(&ptr, kBytes), hipSuccess);
+    destinations[device].reset(ptr);
+  }
+  const std::vector<const void*> pages{host.data(), host.data() + kPage, host.data() + 2 * kPage,
+                                       host.data() + 3 * kPage};
+  auto map_host = [&](const void* ptr, size_t bytes, int device) {
+    return registration.DeviceAddress(ptr, bytes, device);
+  };
+  for (bool unaligned_peer : {false, true}) {
+    SCOPED_TRACE(unaligned_peer ? "only last destination unaligned" : "all destinations aligned");
+    std::vector<void*> pointers, next_pointers;
+    for (int device = 0; device < 4; ++device) {
+      ASSERT_EQ(hipSetDevice(device), hipSuccess);
+      ASSERT_EQ(hipMemset(destinations[device].get(), 0x5a, kBytes), hipSuccess);
+      ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+      const size_t offset = kDestinationOffset + (device == 3 && unaligned_peer ? 1 : 0);
+      pointers.push_back(static_cast<char*>(destinations[device].get()) + offset);
+      next_pointers.push_back(static_cast<char*>(destinations[device].get()) + offset + kPage);
+    }
+    const std::vector<DeviceGatherRange> ranges{
+        {pointers[0], 0, kPage / 2, kPage, pointers.data(), pointers.size()},
+        {next_pointers[0], 1, kPage / 2, kPage, next_pointers.data(), next_pointers.size()}};
+    // A non-divisor chunk size crosses both pages and the boundary between objects.
+    ASSERT_TRUE(TryStripedRestore({0, 2}, kPage, pages, ranges, 0, map_host, kChunkBytes));
+    for (int device = 0; device < 4; ++device) {
+      std::vector<char> actual(kBytes), expected(kBytes, 0x5a);
+      const size_t offset = kDestinationOffset + (device == 3 && unaligned_peer ? 1 : 0);
+      std::memcpy(expected.data() + offset, host.data() + kPage / 2, kPage);
+      std::memcpy(expected.data() + offset + kPage, host.data() + 2 * kPage + kPage / 2, kPage);
+      ASSERT_EQ(hipMemcpy(actual.data(), destinations[device].get(), kBytes, hipMemcpyDeviceToHost),
+                hipSuccess);
+      EXPECT_EQ(actual, expected) << "destination " << device;
+    }
+  }
+}
+
 TEST(RestoreScheduler, ConcurrentRestoresReachTheirOwnDestinations) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices < 2) GTEST_SKIP() << "needs two GPUs";

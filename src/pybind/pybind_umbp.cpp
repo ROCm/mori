@@ -371,6 +371,9 @@ void RegisterMoriUmbp(py::module_& m) {
       .def("batch_put_ranges_from_ptr", &IUMBPClient::BatchPutRanges, py::arg("keys"),
            py::arg("object_sizes"), py::arg("ptrs"), py::arg("sizes"), py::arg("dst_offsets"),
            py::call_guard<py::gil_scoped_release>())
+      .def("batch_get_ranges_to_many", &IUMBPClient::BatchGetRangesToMany, py::arg("keys"),
+           py::arg("destinations"), py::arg("destination_count"), py::arg("sizes"),
+           py::arg("src_offsets"), py::call_guard<py::gil_scoped_release>())
       .def("batch_exists", &IUMBPClient::BatchExists, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())
       .def("batch_exists_consecutive", &IUMBPClient::BatchExistsConsecutive, py::arg("keys"),

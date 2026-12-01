@@ -24,6 +24,10 @@
 // MIT License
 #include "umbp/common/device_copy.h"
 
+#include <map>
+#include <mutex>
+#include <utility>
+
 #include "mori/utils/mori_log.hpp"
 
 namespace mori::umbp {
@@ -82,6 +86,31 @@ ScopedHipDevice::ScopedHipDevice(int device_id) {
 ScopedHipDevice::~ScopedHipDevice() {
   if (!changed_) return;
   if (hipSetDevice(previous_device_) != hipSuccess) (void)hipGetLastError();
+}
+
+bool PeerAccessReady(int kernel_device, int other) {
+  if (kernel_device < 0 || other < 0) return false;
+  if (kernel_device == other) return true;
+  static auto* mutex = new std::mutex();
+  static auto* ready = new std::map<std::pair<int, int>, bool>();
+  std::lock_guard<std::mutex> lock(*mutex);
+  const auto key = std::make_pair(kernel_device, other);
+  auto found = ready->find(key);
+  if (found != ready->end()) return found->second;
+  bool ok = false;
+  ScopedHipDevice device(kernel_device);
+  if (device.IsValid()) {
+    int can = 0;
+    if (hipDeviceCanAccessPeer(&can, kernel_device, other) == hipSuccess && can != 0) {
+      const hipError_t status = hipDeviceEnablePeerAccess(other, 0);
+      ok = status == hipSuccess || status == hipErrorPeerAccessAlreadyEnabled;
+    }
+  }
+  (void)hipGetLastError();
+  MORI_UMBP_INFO("[DeviceCopy] peer access {} -> {}: {}", kernel_device, other,
+                 ok ? "enabled" : "unavailable");
+  (*ready)[key] = ok;
+  return ok;
 }
 
 bool DeviceCopy(void* dst, const void* src, size_t size, hipMemcpyKind kind, int device_id) {

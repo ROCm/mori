@@ -58,7 +58,8 @@ class PoolPlatform {
                                               const std::vector<ResolvedEntry>&,
                                               const std::vector<std::vector<void*>>&,
                                               const std::vector<std::vector<size_t>>&,
-                                              const std::vector<std::vector<size_t>>&, int) {
+                                              const std::vector<std::vector<size_t>>&, int,
+                                              size_t) {
     return std::nullopt;
   }
 };

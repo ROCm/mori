@@ -300,6 +300,21 @@ std::vector<bool> DistributedClient::BatchGetRanges(
   return call.Result(pool_client_->BatchGetRanges(keys, dst_ptrs, sizes, src_offsets));
 }
 
+std::vector<bool> DistributedClient::BatchGetRangesToMany(
+    const std::vector<std::string>& keys, const std::vector<std::vector<uintptr_t>>& destinations,
+    size_t destination_count, const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& offsets) {
+  if (closing_) return std::vector<bool>(keys.size(), false);
+  std::shared_lock lk(op_mutex_);
+  if (closed_ || !pool_client_) return std::vector<bool>(keys.size(), false);
+  std::vector<std::vector<void*>> pointers(destinations.size());
+  for (size_t i = 0; i < destinations.size(); ++i) {
+    pointers[i].reserve(destinations[i].size());
+    for (uintptr_t ptr : destinations[i]) pointers[i].push_back(reinterpret_cast<void*>(ptr));
+  }
+  return pool_client_->BatchGetRanges(keys, pointers, sizes, offsets, destination_count);
+}
+
 std::vector<bool> DistributedClient::BatchPutRanges(
     const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
     const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,

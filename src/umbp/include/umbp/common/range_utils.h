@@ -35,12 +35,15 @@ inline bool IsObjectRangeOverflow(size_t offset, size_t size, size_t limit) {
 template <typename Ptr>
 inline bool RangeBatchShapeValid(size_t entry_count, const std::vector<std::vector<Ptr>>& ptrs,
                                  const std::vector<std::vector<size_t>>& sizes,
-                                 const std::vector<std::vector<size_t>>& offsets) {
-  if (ptrs.size() != entry_count || sizes.size() != entry_count || offsets.size() != entry_count) {
+                                 const std::vector<std::vector<size_t>>& offsets,
+                                 size_t pointer_count = 1) {
+  if (pointer_count == 0 || ptrs.size() != entry_count || sizes.size() != entry_count ||
+      offsets.size() != entry_count) {
     return false;
   }
   for (size_t i = 0; i < entry_count; ++i) {
-    if (ptrs[i].size() != sizes[i].size() || ptrs[i].size() != offsets[i].size()) {
+    if (sizes[i].size() != offsets[i].size() || ptrs[i].size() % pointer_count != 0 ||
+        ptrs[i].size() / pointer_count != sizes[i].size()) {
       return false;
     }
   }

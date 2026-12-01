@@ -73,6 +73,11 @@ class DistributedClient : public IUMBPClient {
                                    const std::vector<std::vector<uintptr_t>>& dsts,
                                    const std::vector<std::vector<size_t>>& sizes,
                                    const std::vector<std::vector<size_t>>& src_offsets) override;
+  std::vector<bool> BatchGetRangesToMany(const std::vector<std::string>& keys,
+                                         const std::vector<std::vector<uintptr_t>>& destinations,
+                                         size_t destination_count,
+                                         const std::vector<std::vector<size_t>>& sizes,
+                                         const std::vector<std::vector<size_t>>& offsets) override;
   std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
                                    const std::vector<size_t>& object_sizes,
                                    const std::vector<std::vector<uintptr_t>>& srcs,

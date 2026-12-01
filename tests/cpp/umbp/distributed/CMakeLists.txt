@@ -342,6 +342,14 @@ set_tests_properties(umbp_pool_client_ranges_fused PROPERTIES
                      ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1;UMBP_HBM_RESTORE_SCHEDULER=off"
                      LABELS "integration")
 
+# Fresh process: no earlier scheduler or D2D test may have enabled peer access.
+add_test(NAME umbp_pool_client_ranges_multi_gpu_direct
+         COMMAND test_umbp_pool_client_ranges
+                 --gtest_filter=PoolClientRangesTest.MultiGpuRangesEnablePeerAccessWithoutHelpers)
+set_tests_properties(umbp_pool_client_ranges_multi_gpu_direct PROPERTIES
+                     ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1;UMBP_HBM_RESTORE_SCHEDULER=off"
+                     LABELS "integration")
+
 # test_umbp_ssd_ranged_io — ranged multi-buffer I/O on an SSD-medium node
 # (doc/design-ssd-ranged-io.md, D0): the capability flag now turning on the
 # arena alone, plus local and remote ranged put/get against an SSD-only peer.

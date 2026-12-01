@@ -41,6 +41,10 @@ struct PointerLocation {
 // GPU registration target because its backing pages may migrate.
 PointerLocation DetectPointerLocation(const void* ptr);
 
+// Enable access from kernel_device to other, cached per ordered GPU pair.
+// Preserves the caller's current device.
+bool PeerAccessReady(int kernel_device, int other);
+
 class ScopedHipDevice {
  public:
   explicit ScopedHipDevice(int device_id);

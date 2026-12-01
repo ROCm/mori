@@ -112,7 +112,8 @@ class HbmCopyEngine final : public TransferEngine {
                                       const std::vector<ResolvedEntry>& resolved,
                                       const std::vector<std::vector<void*>>& dsts,
                                       const std::vector<std::vector<size_t>>& sizes,
-                                      const std::vector<std::vector<size_t>>& offsets, int device);
+                                      const std::vector<std::vector<size_t>>& offsets, int device,
+                                      size_t destination_count = 1);
 
   // Both endpoints addressable in this process, at least one of them GPU.
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override;

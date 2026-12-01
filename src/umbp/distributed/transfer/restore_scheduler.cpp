@@ -43,6 +43,7 @@
 #include <utility>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/device_copy.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
 
@@ -93,39 +94,23 @@ struct RestoreWorker {
 class RestoreScheduler {
  public:
   explicit RestoreScheduler(size_t chunk_bytes) : chunk_bytes_(chunk_bytes) {
-    auto check = [](hipError_t status, const std::string& operation) {
-      if (status != hipSuccess)
-        throw std::runtime_error(operation + ": " + hipGetErrorString(status));
-    };
     int count = 0;
-    check(hipGetDeviceCount(&count), "hipGetDeviceCount");
+    const auto status = hipGetDeviceCount(&count);
+    if (status != hipSuccess)
+      throw std::runtime_error(std::string("hipGetDeviceCount: ") + hipGetErrorString(status));
     if (count == 0) throw std::runtime_error("Striped restores require at least one GPU");
     workers_.resize(count);
-    int previous_device = -1;
-    check(hipGetDevice(&previous_device), "hipGetDevice");
     // Require full peer connectivity before starting the scheduler thread.
     // Initialization errors are thrown to TryStripedRestore, with no background
     // thread to join.
-    try {
-      for (int device = 0; device < count; ++device) {
-        workers_[device].device = device;
-        check(hipSetDevice(device), "hipSetDevice");
-        for (int destination = 0; destination < count; ++destination) {
-          if (device == destination) continue;
-          const auto status = hipDeviceEnablePeerAccess(destination, 0);
-          if (status == hipErrorPeerAccessAlreadyEnabled) {
-            (void)hipGetLastError();
-          } else {
-            check(status, "hipDeviceEnablePeerAccess(" + std::to_string(device) + " -> " +
-                              std::to_string(destination) + ")");
-          }
-        }
+    for (int device = 0; device < count; ++device) {
+      workers_[device].device = device;
+      for (int destination = 0; destination < count; ++destination) {
+        if (!PeerAccessReady(device, destination))
+          throw std::runtime_error("Peer access unavailable: " + std::to_string(device) + " -> " +
+                                   std::to_string(destination));
       }
-    } catch (...) {
-      (void)hipSetDevice(previous_device);
-      throw;
     }
-    check(hipSetDevice(previous_device), "hipSetDevice");
     thread_ = std::thread([this] { Run(); });
   }
 
@@ -227,7 +212,9 @@ class RestoreScheduler {
       const auto bytes = std::min(remaining, range.bytes - request.range_offset);
       const size_t offset = range.offset + request.range_offset;
       auto* dst = static_cast<char*>(range.dst) + request.range_offset;
-      worker.ranges.push_back({dst, range.object, offset, bytes});
+      worker.ranges.push_back({dst, range.object, offset, bytes, range.destinations,
+                               range.destination_count,
+                               range.destination_offset + request.range_offset});
       remaining -= bytes;
       request.range_offset += bytes;
       if (request.range_offset == range.bytes) {

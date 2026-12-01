@@ -199,7 +199,8 @@ class PoolClient {
   std::vector<bool> BatchGetRanges(const std::vector<std::string>& keys,
                                    const std::vector<std::vector<void*>>& dsts,
                                    const std::vector<std::vector<size_t>>& sizes,
-                                   const std::vector<std::vector<size_t>>& src_offsets);
+                                   const std::vector<std::vector<size_t>>& src_offsets,
+                                   size_t destination_count = 1);
   std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
                                    const std::vector<size_t>& object_sizes,
                                    const std::vector<std::vector<const void*>>& srcs,
@@ -279,7 +280,8 @@ class PoolClient {
                                      const std::vector<ResolvedEntry>& resolved,
                                      const std::vector<std::vector<void*>>& dsts,
                                      const std::vector<std::vector<size_t>>& sizes,
-                                     const std::vector<std::vector<size_t>>& offsets);
+                                     const std::vector<std::vector<size_t>>& offsets,
+                                     size_t destination_count);
   PoolClientConfig config_;
   std::shared_ptr<PoolPlatform> platform_;
   std::atomic<bool> initialized_{false};
@@ -1090,7 +1092,7 @@ class PoolClient {
                                        const std::vector<std::vector<void*>>& dsts,
                                        const std::vector<std::vector<size_t>>& sizes,
                                        const std::vector<std::vector<size_t>>& src_offsets,
-                                       RangedFollowers* followers);
+                                       RangedFollowers* followers, size_t destination_count = 1);
   // Splits whole-object units into leaders (kept, episode registered in `led`)
   // and keys another call is pulling or that are already local (moved to
   // `followers` and out of `units` / `unit_ok`).
