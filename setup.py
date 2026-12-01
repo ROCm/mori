@@ -384,8 +384,9 @@ def _copy_jit_sources(root_dir: Path) -> None:
         symm_dst.mkdir(parents=True, exist_ok=True)
         shutil.copy2(symm_src, symm_dst / "symm_backend.cpp")
 
-    # cco device-API wrapper — JIT-compiled to libmori_cco_device.bc on first use
-    # (mori.cco.device.bitcode). Headers come from the include/ copy above.
+    # cco device-API wrapper — built into libmori_cco_device.bc ahead of time
+    # (python -m mori.cco.device.aot) or on first use (mori.cco.device.bitcode).
+    # Headers come from the include/ copy above.
     cco_dev_src = root_dir / "src" / "cco" / "device" / "cco_device_wrapper.cpp"
     if cco_dev_src.is_file():
         cco_dst = jit_dir / "src" / "cco" / "device"
@@ -402,12 +403,73 @@ def _copy_jit_sources(root_dir: Path) -> None:
         _copytree(profiler_tools_src, jit_dir / "tools" / "profiler")
 
 
-def _write_cco_build_flags(root_dir: Path, *, sdma: bool) -> None:
-    """Bake the SDMA build flag into the package so the runtime JIT matches it.
+def _build_cco_bitcode(root_dir: Path) -> None:
+    """MORI_CCO_AOT_ARCHS: build the cco device bitcode into the package.
 
-    Writes python/mori/cco/device/_build_flags.py; mori.cco.device.bitcode reads
-    it so `BUILD_CCO_SDMA=ON pip install .` JITs a matching device wrapper by
-    default (env still overrides).
+    For a wheel that should carry it. Built from _jit-sources, the tree the wheel
+    ships, so the installed package finds it under the same key. A build for that
+    key already in python/mori/cco/device/aot is kept, so the bitcode can be made
+    beforehand with another toolchain and dropped in; anything else found there
+    is an error, never silently rebuilt, deleted or shipped. hipcc comes from
+    MORI_CCO_AOT_ROCM_PATH, else ROCM_PATH: readers need an LLVM at least as new
+    as the one that writes the bitcode. A failure fails the build.
+    """
+    archs = [
+        a for a in re.split(r"[;,\s]+", os.environ.get("MORI_CCO_AOT_ARCHS", "")) if a
+    ]
+    if not archs:
+        return
+    import importlib.util
+
+    # Loaded by path: importing mori.cco would need the extension being built.
+    python_dir = str(root_dir / "python")
+    sys.path.insert(0, python_dir)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_mori_cco_bitcode",
+            root_dir / "python" / "mori" / "cco" / "device" / "bitcode.py",
+        )
+        bitcode = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bitcode)
+        out = root_dir / "python" / "mori" / "cco" / "device" / "aot"
+        sources = root_dir / "python" / "mori" / "_jit-sources"
+        rocm = os.environ.get("MORI_CCO_AOT_ROCM_PATH") or None
+        wanted = {bitcode.build_dir(out, arch, sources): arch for arch in archs}
+        other = sorted(
+            str(d.relative_to(out))
+            for d in out.glob("*/*")
+            if d.is_dir() and d not in wanted
+        )
+        if other:
+            raise RuntimeError(
+                f"{out} holds builds of other sources or archs: {other}. "
+                "The wheel ships this directory as it is: remove them, or rebuild "
+                "them from these sources."
+            )
+        for target, arch in wanted.items():
+            bc = target / bitcode._BC_FILENAME
+            before = bc.stat().st_mtime_ns if bc.is_file() else None
+            path = bitcode.build_cco_bitcode(
+                arch, out, mori_root=sources, rocm_path=rocm
+            )
+            made_by = (bitcode.toolchain_of(path).splitlines() or ["unknown"])[-1]
+            if before is None:
+                how = "built"
+            elif before == path.stat().st_mtime_ns:
+                how = "kept the one already there"
+            else:
+                how = "rebuilt (it was incomplete, or another toolchain's)"
+            print(f"[mori] cco device bitcode for {arch}: {how}, made by {made_by}")
+    finally:
+        sys.path.remove(python_dir)
+
+
+def _write_cco_build_flags(root_dir: Path, *, sdma: bool) -> None:
+    """Record in the package whether the host library was built with SDMA.
+
+    Writes python/mori/cco/device/_build_flags.py. The device bitcode carries the
+    SDMA wrappers either way; tests read this (env overrides) to skip the cases
+    that need SDMA queues.
     """
     flags_path = root_dir / "python" / "mori" / "cco" / "device" / "_build_flags.py"
     flags_path.parent.mkdir(parents=True, exist_ok=True)
@@ -994,12 +1056,11 @@ class CMakeBuild(build_ext):
 
         _copy_jit_sources(root_dir)
 
-        # Persist the SDMA compile flag into the package so the runtime JIT
-        # (mori.cco.device.bitcode) defaults to the SAME value the host lib was
-        # built with — without this, a `BUILD_CCO_SDMA=ON pip install .` build
-        # would still JIT an OFF device wrapper unless the user re-set the env at
-        # runtime. The env var still overrides this baked-in default.
+        # Record whether the host lib was built with SDMA. The device bitcode
+        # always has the SDMA wrappers; this tells the tests and the ops whether
+        # the library behind them has queues.
         _write_cco_build_flags(root_dir, sdma=BUILD_CCO_SDMA.upper() == "ON")
+        _build_cco_bitcode(root_dir)
         _write_rocm_build_info(root_dir)
 
         if os.environ.get("MORI_SKIP_PRECOMPILE", "").lower() not in (
@@ -1237,18 +1298,25 @@ mori_package_data = [
 if _env_flag("BUILD_UMBP_SPDK", "OFF"):
     mori_package_data.append("spdk_proxy")
 
+# The cco device bitcode ships only in a build that asks for it (_build_cco_bitcode).
+_SHIP_CCO_BITCODE = bool(os.environ.get("MORI_CCO_AOT_ARCHS", "").strip())
+_CCO_BITCODE_FILES = ["aot/*/*/*.bc", "aot/*/*/*.ll", "aot/*/*/*.txt"]
+
 setup(
     packages=find_packages(where="python"),
     package_dir={"": "python"},
     package_data={
         "mori": mori_package_data,
         "mori.cco": ["*.pxd"],
-        "mori.cco.device": ["*.bc"],
+        "mori.cco.device": _CCO_BITCODE_FILES if _SHIP_CCO_BITCODE else [],
         "mori.ir": ["*.bc"],
         "mori.tools": ["*.sh"],
     },
     exclude_package_data={
         "mori": ["*.a"],
+        # A build left in the tree by `python -m mori.cco.device.aot` ships only
+        # when asked (MANIFEST.in prunes it from the sdist as well).
+        "mori.cco.device": [] if _SHIP_CCO_BITCODE else ["*.bc", *_CCO_BITCODE_FILES],
     },
     cmdclass={
         "build_ext": CMakeBuild,

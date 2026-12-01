@@ -291,6 +291,13 @@ jobs:
               tests/python/cco/test_rocm_bootstrap.py \
               tests/python/cco/test_rocm_import_order.py"
 
+      - name: Run CCO device bitcode tests
+        if: contains(fromJSON(inputs.groups), 'cco')
+        run: |
+          $CT exec $CONTAINER bash -c "\
+            cd $GITHUB_WORKSPACE && \
+            timeout 300 pytest -v tests/python/cco/test_cco_bitcode.py"
+
       - name: Run CCO Triton bindings, LSA, and SDMA tests
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |
