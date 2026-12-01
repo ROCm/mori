@@ -179,6 +179,56 @@ class NoSpaceBackend final : public MockBackend {
   }
 };
 
+// An HBM backend on one GPU. Its buffer is never dereferenced: placement reads
+// only where it lives.
+class GpuBackend : public MockBackend {
+ public:
+  GpuBackend(int device, bool full = false)
+      : MockBackend(TierType::HBM), device_(device), full_(full) {}
+
+  size_t BufferCount() const override { return 1; }
+  TransferRef BufferRef(uint32_t /*buffer_index*/) const override {
+    return TransferRef::HostBytes(const_cast<char*>(&anchor_), 1, mori::io::MemoryLocationType::GPU,
+                                  device_);
+  }
+  std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>& entries) override {
+    if (!full_) return MockBackend::BatchAllocate(entries);
+    std::vector<AllocateResult> results(entries.size());
+    for (auto& result : results) result.outcome = AllocateOutcome::kFailedNoSpace;
+    return results;
+  }
+
+ private:
+  int device_;
+  bool full_;
+  char anchor_ = 0;
+};
+
+// A policy that returns the same backends, in the order given, for every key.
+class FixedOrderPolicy final : public PoolPolicy {
+ public:
+  explicit FixedOrderPolicy(std::vector<std::string> names) : names_(std::move(names)) {}
+  std::vector<uint32_t> PutOrder(const BackendRegistry& backends,
+                                 const PoolPlacementRequest&) const override {
+    std::vector<uint32_t> order;
+    for (const auto& name : names_) order.push_back(backends.BackendId(backends.Get(name)));
+    return order;
+  }
+  std::vector<uint32_t> ReadOrder(const BackendRegistry& backends) const override {
+    return AllBackendIds(backends);
+  }
+
+ private:
+  std::vector<std::string> names_;
+};
+
+PoolPlacementRequest HbmPutFromGpu(std::string key, int device) {
+  PoolPlacementRequest request = PutRequest(std::move(key));
+  request.tier = TierType::HBM;
+  request.preferred_device = device;
+  return request;
+}
+
 // LocalCopyEngine whose next `failures` copies fail.
 class FailingEngine final : public TransferEngine {
  public:
@@ -464,6 +514,81 @@ TEST(PeerPool, ClearDropsPhysicalAndLogicalState) {
   EXPECT_EQ(registry.Get("dram")->OwnedKeyCount(), 0u);
 }
 
+// Answers BatchStillHolds by generation parity and records what it was asked.
+class ParityStillHoldsBackend final : public MockBackend {
+ public:
+  explicit ParityStillHoldsBackend(TierType tier) : MockBackend(tier) {}
+
+  std::vector<bool> BatchStillHolds(const std::vector<std::string>& keys,
+                                    const std::vector<uint64_t>& generations) const override {
+    ++calls;
+    asked.insert(asked.end(), keys.begin(), keys.end());
+    std::vector<bool> out(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) out[i] = generations[i] % 2 == 0;
+    return out;
+  }
+
+  // Same answers, and a record that the readers said they were done.
+  std::vector<bool> BatchFinishReads(const std::vector<std::string>& keys,
+                                     const std::vector<uint64_t>& generations) override {
+    finished.insert(finished.end(), keys.begin(), keys.end());
+    return BatchStillHolds(keys, generations);
+  }
+
+  mutable int calls = 0;
+  mutable std::vector<std::string> asked;
+  std::vector<std::string> finished;
+};
+
+TEST(PeerPool, ValidateResolvedAsksEachNamedBackendOnce) {
+  BackendRegistry registry;
+  auto a = std::make_unique<ParityStillHoldsBackend>(TierType::DRAM);
+  auto b = std::make_unique<ParityStillHoldsBackend>(TierType::DRAM);
+  auto* pa = a.get();
+  auto* pb = b.get();
+  ASSERT_TRUE(registry.Register("dram_a", std::move(a)));
+  ASSERT_TRUE(registry.Register("dram_b", std::move(b)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+  const uint32_t ida = registry.BackendId(pa);
+  const uint32_t idb = registry.BackendId(pb);
+
+  // Answered by the backend the reader read from, not by whichever holds the
+  // key now; a backend this peer does not have cannot vouch for anything.
+  const auto valid = pool.ValidateResolved({ida, idb, ida, BackendRegistry::kMaxBackends, idb},
+                                           {"a1", "b1", "a2", "x", "b2"}, {2, 2, 3, 2, 5});
+  EXPECT_EQ(valid, (std::vector<bool>{true, true, false, false, false}));
+  EXPECT_EQ(pa->calls, 1);
+  EXPECT_EQ(pb->calls, 1);
+  EXPECT_EQ(pa->asked, (std::vector<std::string>{"a1", "a2"}));
+  EXPECT_EQ(pb->asked, (std::vector<std::string>{"b1", "b2"}));
+
+  // Parallel vectors that disagree are a malformed request: nothing is vouched for.
+  EXPECT_EQ(pool.ValidateResolved({ida}, {"a1", "a2"}, {2, 2}), (std::vector<bool>{false, false}));
+  EXPECT_TRUE(pa->finished.empty()) << "a plain check must not end anyone's lease";
+  EXPECT_TRUE(pb->finished.empty());
+}
+
+// With `release` the same call also tells each backend its reader is done,
+// stale answers included: a reader is finished with a copy it has to drop too.
+TEST(PeerPool, ValidateResolvedWithReleaseFinishesTheReadsOnEachBackend) {
+  BackendRegistry registry;
+  auto a = std::make_unique<ParityStillHoldsBackend>(TierType::DRAM);
+  auto b = std::make_unique<ParityStillHoldsBackend>(TierType::DRAM);
+  auto* pa = a.get();
+  auto* pb = b.get();
+  ASSERT_TRUE(registry.Register("dram_a", std::move(a)));
+  ASSERT_TRUE(registry.Register("dram_b", std::move(b)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+  const uint32_t ida = registry.BackendId(pa);
+  const uint32_t idb = registry.BackendId(pb);
+
+  const auto valid = pool.ValidateResolved({ida, idb, ida}, {"a1", "b1", "a2"}, {2, 2, 3},
+                                           /*release=*/true);
+  EXPECT_EQ(valid, (std::vector<bool>{true, true, false}));
+  EXPECT_EQ(pa->finished, (std::vector<std::string>{"a1", "a2"}));
+  EXPECT_EQ(pb->finished, (std::vector<std::string>{"b1"}));
+}
+
 TEST(PeerPool, BatchResultsRemainPositionalAcrossBackends) {
   BackendRegistry registry;
   ASSERT_TRUE(registry.Register("dram_a", std::make_unique<MockBackend>(TierType::DRAM)));
@@ -604,6 +729,62 @@ TEST(PeerPool, WeightedPolicyPlacesNewKeysOnMultipleBackends) {
   EXPECT_GT(on_a, 0u);
   EXPECT_GT(on_b, 0u);
   pool.BatchAbort(slots);
+}
+
+// One node with an HBM pool on each GPU: a key whose data is on GPU 2 goes to
+// the pool on GPU 2, whatever its hash would have picked.
+TEST(PeerPool, HbmPutGoesToThePoolOnTheSourceGpu) {
+  BackendRegistry registry;
+  for (int device = 0; device < 4; ++device) {
+    ASSERT_TRUE(
+        registry.Register("hbm@" + std::to_string(device), std::make_unique<GpuBackend>(device)));
+  }
+  PeerPool pool(&registry, MakeWeightedPlacementPolicy(
+                               {{"hbm@0", 1}, {"hbm@1", 1}, {"hbm@2", 1}, {"hbm@3", 1}}));
+
+  std::vector<PoolPlacementRequest> from_gpu2, no_preference;
+  for (size_t i = 0; i < 64; ++i) {
+    from_gpu2.push_back(HbmPutFromGpu("on-source-" + std::to_string(i), 2));
+    no_preference.push_back(HbmPutFromGpu("by-hash-" + std::to_string(i), -1));
+  }
+  const uint32_t on_gpu2 = registry.BackendId(registry.Get("hbm@2"));
+  for (const auto& result : pool.BatchAllocate(from_gpu2)) {
+    ASSERT_EQ(result.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+    EXPECT_EQ(result.backend_id, on_gpu2);
+  }
+  // Without a source GPU the keys still spread by hash.
+  size_t elsewhere = 0;
+  for (const auto& result : pool.BatchAllocate(no_preference)) {
+    ASSERT_EQ(result.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+    if (result.backend_id != on_gpu2) ++elsewhere;
+  }
+  EXPECT_GT(elsewhere, 0u);
+}
+
+// The pool on the source GPU is a preference, not a requirement.
+TEST(PeerPool, HbmPutFallsBackWhenThePoolOnTheSourceGpuIsFull) {
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("hbm@0", std::make_unique<GpuBackend>(0)));
+  ASSERT_TRUE(registry.Register("hbm@1", std::make_unique<GpuBackend>(1, /*full=*/true)));
+  PeerPool pool(&registry, MakeWeightedPlacementPolicy({{"hbm@0", 1}, {"hbm@1", 1}}));
+
+  auto result = pool.BatchAllocate({HbmPutFromGpu("spills", 1)}).front();
+  EXPECT_EQ(result.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+  EXPECT_EQ(result.backend_id, registry.BackendId(registry.Get("hbm@0")));
+}
+
+// It reorders equals only: a pool the policy put behind another medium stays
+// behind it.
+TEST(PeerPool, SourceGpuDoesNotLiftAPoolOverAnEarlierMedium) {
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("dram", std::make_unique<MockBackend>(TierType::DRAM)));
+  ASSERT_TRUE(registry.Register("hbm@1", std::make_unique<GpuBackend>(1)));
+  PeerPool pool(&registry,
+                std::make_unique<FixedOrderPolicy>(std::vector<std::string>{"dram", "hbm@1"}));
+
+  auto result = pool.BatchAllocate({HbmPutFromGpu("stays", 1)}).front();
+  EXPECT_EQ(result.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+  EXPECT_EQ(result.backend_id, registry.BackendId(registry.Get("dram")));
 }
 
 TEST(PeerPool, WeightedPolicyFallsBackWhenPrimaryHasNoSpace) {
@@ -801,6 +982,28 @@ TEST(PeerPool, DiscardDeletesInsteadOfDemoting) {
   EXPECT_FALSE(registry.Get("hot")->Contains("gone"));
   EXPECT_FALSE(registry.Get("cold")->Contains("gone"));
   EXPECT_EQ(pool.PlacementCount(), 0u);
+}
+
+// BatchRemove's contract: a discard frees what nobody reads and leaves a copy
+// under a read lease to eviction.
+TEST(PeerPool, DiscardLeavesALeasedCopy) {
+  constexpr uint64_t kPageSize = 64;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kPageSize, 4);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  CommitKey(&pool, "free");
+  CommitKey(&pool, "leased");
+  // The read holds its copy for kNoExpiry.
+  ASSERT_TRUE(registry.Get("dram")->BatchResolve({"leased"}, false).front().found);
+
+  auto results = pool.Evict({"free", "leased", "missing"}, PoolEvictMode::kDiscard);
+  ASSERT_EQ(results.size(), 3u);
+  EXPECT_EQ(results[0].outcome, PoolEvictOutcome::kFreed);
+  EXPECT_EQ(results[1].outcome, PoolEvictOutcome::kNone);
+  EXPECT_EQ(results[2].outcome, PoolEvictOutcome::kNone);
+  EXPECT_FALSE(registry.Get("dram")->Contains("free"));
+  EXPECT_TRUE(registry.Get("dram")->Contains("leased"));
 }
 
 // Copy-promotes `key`: both media hold it, the placement is the hot copy, and
@@ -1583,6 +1786,113 @@ TEST(PeerPoolLocalEviction, RankedCandidatesGoFirstAndTheMediumCoversTheRest) {
   ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
   EXPECT_FALSE(answered.load()) << "the pass waited on the source";
   EXPECT_EQ(pool.LocalEvictionStats().master_keys, 2u);
+}
+
+TEST(PeerPoolLocalEviction, AnInProcessSourceIsAskedOnThePassAndUsedUntilItHasNothingLeft) {
+  // The L1 pools: the keys they still hold go before the medium's coldest,
+  // answer after answer, and the medium's order covers only the rest.
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  std::vector<std::string> held = {"k8", "k7", "k6"};  // most recently used first
+  std::atomic<int> queries{0};
+  pool.SetEvictionCandidateSource(
+      [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+        ++queries;
+        // One key an answer, slowly: the pass has nothing better to do than wait.
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        if (held.empty()) return std::nullopt;
+        std::vector<EvictionOffer> one = {{held.front(), 64}};
+        held.erase(held.begin());
+        return one;
+      },
+      /*in_process=*/true);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+
+  for (int i = 0; i < 9; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(dram->OwnedKeyCount(), 5u);
+  // Three from the source, in three answers; the fourth key is the medium's coldest.
+  for (const char* gone : {"k8", "k7", "k6", "k0"}) EXPECT_FALSE(dram->Contains(gone)) << gone;
+  for (int i = 1; i <= 5; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
+  EXPECT_EQ(queries.load(), 4)
+      << "asked again each time an answer ran out, once after the empty one";
+  EXPECT_EQ(pool.LocalEvictionStats().master_keys, 3u);
+}
+
+TEST(PeerPoolLocalEviction, AnObserverHearsOfEveryDropBeforeAndAfterAndOfAClear) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto* dram = registry.Get("dram");
+  std::mutex mutex;
+  std::vector<std::string> events;
+  PeerPool::DropObserver observer;
+  observer.will_drop = [&](const std::vector<std::string>& keys) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const std::string& key : keys) {
+      // Told before the key goes: it can still be read.
+      events.push_back("will " + key + (dram->Contains(key) ? " here" : " gone"));
+    }
+  };
+  observer.dropped = [&](const std::vector<std::string>& keys, const std::vector<bool>& gone) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      events.push_back("did " + keys[i] + (gone[i] ? " gone" : " kept") +
+                       (dram->Contains(keys[i]) ? " here" : ""));
+    }
+  };
+  observer.cleared = [&] {
+    std::lock_guard<std::mutex> lock(mutex);
+    events.push_back("cleared");
+  };
+  pool.SetDropObserver(observer);
+  const auto seen = [&] {
+    std::lock_guard<std::mutex> lock(mutex);
+    return events;
+  };
+
+  for (int i = 0; i < 4; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));  // the write's lease lapses
+  // An explicit eviction, of one key held and one that is not there.
+  pool.Evict(std::vector<std::string>{"k1", "missing"}, PoolEvictMode::kReclaim);
+  EXPECT_EQ(seen(), (std::vector<std::string>{"will k1 here", "did k1 gone"}));
+
+  // A key a reader holds is named, and reported kept.
+  {
+    const auto reading = pool.BatchResolve({"k2"}, false);
+    ASSERT_TRUE(reading.front().resolved.found);
+    pool.Evict(std::vector<std::string>{"k2"}, PoolEvictMode::kReclaim);
+    EXPECT_EQ(seen().back(), "did k2 kept here");
+  }
+
+  // The watermark worker's drops are reported the same way.
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.9, 0.5));
+  for (int i = 4; i < 10; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  ASSERT_TRUE(WaitUntil([&] {
+    const auto now = seen();
+    return std::count(now.begin(), now.end(), "did k0 gone") == 1;
+  }));
+
+  // Removed: nothing more is said.
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));  // the worker's pass is over
+  pool.SetDropObserver(PeerPool::DropObserver{});
+  const size_t said = seen().size();
+  ASSERT_TRUE(dram->Contains("k9"));
+  pool.Evict(std::vector<std::string>{"k9"}, PoolEvictMode::kReclaim);
+  EXPECT_FALSE(dram->Contains("k9"));
+  EXPECT_EQ(seen().size(), said);
+
+  pool.SetDropObserver(observer);
+  pool.ClearLocal();
+  EXPECT_EQ(seen().back(), "cleared");
 }
 
 TEST(PeerPoolLocalEviction, KeysUnderAReadLeaseAreNeverOffered) {

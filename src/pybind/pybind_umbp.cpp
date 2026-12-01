@@ -272,6 +272,9 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("peer_service_port", &UMBPDistributedConfig::peer_service_port)
       .def_readwrite("cache_remote_fetches", &UMBPDistributedConfig::cache_remote_fetches)
       .def_readwrite("ranged_locality_prefetch", &UMBPDistributedConfig::ranged_locality_prefetch)
+      .def_readwrite("remote_single_flight", &UMBPDistributedConfig::remote_single_flight)
+      .def_readwrite("remote_single_flight_wait_ms",
+                     &UMBPDistributedConfig::remote_single_flight_wait_ms)
       .def_readwrite("local_first", &UMBPDistributedConfig::local_first)
       .def_readwrite("cache_remote_admission", &UMBPDistributedConfig::cache_remote_admission)
       .def_readwrite("admission_max_block_bytes", &UMBPDistributedConfig::admission_max_block_bytes)
@@ -375,6 +378,8 @@ void RegisterMoriUmbp(py::module_& m) {
       .def("batch_prefetch", &IUMBPClient::BatchPrefetch, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())
       .def("batch_touch", &IUMBPClient::BatchTouch, py::arg("keys"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("batch_remove", &IUMBPClient::BatchRemove, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())
       .def("clear", &IUMBPClient::Clear, py::call_guard<py::gil_scoped_release>())
       .def("flush", &IUMBPClient::Flush, py::call_guard<py::gil_scoped_release>())

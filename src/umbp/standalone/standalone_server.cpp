@@ -63,9 +63,12 @@
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/metrics/prometheus_metric_sink.h"
 #include "umbp/distributed/tier_proto.h"
+#include "umbp/distributed/transfer/hbm_copy_engine.h"
+#include "umbp/l1/l1_service.h"
 #include "umbp/sim/sim.h"
 #include "umbp/standalone/external_kv_identity_client.h"
 #include "umbp/standalone/ipc.h"
+#include "umbp/standalone/l1_backing_store.h"
 #include "umbp/umbp_client.h"
 #include "umbp_standalone.grpc.pb.h"
 
@@ -461,6 +464,105 @@ class KeyHandleStats {
   uint64_t events_ = 0;
 };
 
+// The L1 pools' memory operations, with a fetch's copies issued through the
+// HBM copy engine: the fragments one source device supplies go out as one
+// plan, so the engine's gather kernel carries them in a single launch instead
+// of one hipMemcpyAsync per fragment. On unless UMBP_L1_GATHER_COPY=0: the
+// other path (`HipMemoryApi::CopyBatch`) keeps the copies off the GPUs'
+// compute units, which the engine that owns the pools is running its model
+// on, but takes far longer per fetch. Kept as a switch so the two can be
+// measured against each other end to end.
+class EngineL1MemoryApi final : public l1::MemoryApi {
+ public:
+  explicit EngineL1MemoryApi(std::shared_ptr<l1::MemoryApi> inner) : inner_(std::move(inner)) {}
+
+  bool Allocate(int device, uint64_t bytes, void** base, l1::ExportedMemory* exported,
+                std::string* error) override {
+    return inner_->Allocate(device, bytes, base, exported, error);
+  }
+  void Free(int device, void* base, uint64_t bytes) override { inner_->Free(device, base, bytes); }
+  bool Import(int device, const std::string& handle, uint64_t offset, void** base, void** mapped,
+              std::string* error) override {
+    return inner_->Import(device, handle, offset, base, mapped, error);
+  }
+  void Unimport(int device, void* mapped) override { inner_->Unimport(device, mapped); }
+  bool Copy(int dst_device, void* dst, int src_device, const void* src, uint64_t bytes,
+            std::string* error) override {
+    return inner_->Copy(dst_device, dst, src_device, src, bytes, error);
+  }
+  bool Synchronize(int device, std::string* error) override {
+    return inner_->Synchronize(device, error);
+  }
+  bool CopyBatch(int dst_device, const std::vector<Fragment>& fragments,
+                 std::string* error) override {
+    if (fragments.size() < 2) return inner_->CopyBatch(dst_device, fragments, error);
+    // One plan per source device, over the span its fragments cover at each end.
+    std::map<int, std::vector<size_t>> by_source;
+    for (size_t i = 0; i < fragments.size(); ++i) by_source[fragments[i].src_device].push_back(i);
+    std::vector<TransferPlan> plans;
+    for (const auto& [src_device, indices] : by_source) {
+      uintptr_t src_lo = UINTPTR_MAX, src_hi = 0, dst_lo = UINTPTR_MAX, dst_hi = 0;
+      for (size_t i : indices) {
+        const uintptr_t src = reinterpret_cast<uintptr_t>(fragments[i].src);
+        const uintptr_t dst = reinterpret_cast<uintptr_t>(fragments[i].dst);
+        src_lo = std::min(src_lo, src);
+        src_hi = std::max(src_hi, src + fragments[i].bytes);
+        dst_lo = std::min(dst_lo, dst);
+        dst_hi = std::max(dst_hi, dst + fragments[i].bytes);
+      }
+      TransferPlan plan;
+      plan.src = TransferRef::HostBytes(reinterpret_cast<void*>(src_lo), src_hi - src_lo,
+                                        mori::io::MemoryLocationType::GPU, src_device);
+      plan.dst = TransferRef::HostBytes(reinterpret_cast<void*>(dst_lo), dst_hi - dst_lo,
+                                        mori::io::MemoryLocationType::GPU, dst_device);
+      plan.dir = TransferDirection::kLocal;
+      for (size_t i : indices) {
+        plan.src_offsets.push_back(reinterpret_cast<uintptr_t>(fragments[i].src) - src_lo);
+        plan.dst_offsets.push_back(reinterpret_cast<uintptr_t>(fragments[i].dst) - dst_lo);
+        plan.sizes.push_back(fragments[i].bytes);
+        plan.tags.push_back(i);
+      }
+      plans.push_back(std::move(plan));
+    }
+    std::vector<TransferFailure> failures;
+    if (auto handle = engine_.Submit(std::move(plans))) handle->Wait(&failures);
+    // A plan the gather kernel declines (128 KiB a fragment or more) is copied
+    // with hipMemcpy. Between two devices that returns once the bytes have
+    // landed; within one device it returns as soon as the copy is queued, so
+    // those need the device synchronized before anything is handed on -- also
+    // when another plan failed, since the caller then gives the slots up.
+    std::string sync_error;
+    const bool landed =
+        by_source.count(dst_device) == 0 || inner_->Synchronize(dst_device, &sync_error);
+    if (!failures.empty()) {
+      *error = failures.front().message;
+      return false;
+    }
+    if (!landed) {
+      *error = sync_error;
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  std::shared_ptr<l1::MemoryApi> inner_;
+  HbmCopyEngine engine_;
+};
+
+std::shared_ptr<l1::MemoryApi> MakeL1MemoryApi() {
+  std::shared_ptr<l1::MemoryApi> api = l1::MakeHipMemoryApi();
+  const char* raw = std::getenv("UMBP_L1_GATHER_COPY");
+  if (raw != nullptr && std::strcmp(raw, "0") == 0) return api;
+  MORI_UMBP_INFO("[StandaloneServer] L1 fetch copies go through the HBM copy engine (gather)");
+  return std::make_shared<EngineL1MemoryApi>(std::move(api));
+}
+
+bool EnvSwitchOn(const char* name) {
+  const char* raw = std::getenv(name);
+  return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
+}
+
 }  // namespace
 
 class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
@@ -525,7 +627,15 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       memory_importer_ = std::make_unique<RealMemoryImporter>();
   }
 
-  ~Impl() override { Shutdown(); }
+  ~Impl() override {
+    Shutdown();
+    // In this order, and here rather than as members go: the gRPC server
+    // first, since its handlers call the L1 pools; then the pools, which give
+    // their memory back to the store through client_mu_ while it still exists.
+    server_.reset();
+    l1_service_.reset();
+    l1_manager_.reset();
+  }
 
   bool Start() {
     std::string error;
@@ -552,6 +662,12 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     int selected_port = 0;
     builder.AddListeningPort(address_, grpc::InsecureServerCredentials(), &selected_port);
     builder.RegisterService(this);
+    // L1 block pools ride the same socket. Registering costs nothing: no GPU
+    // context or memory exists until an engine attaches a pool.
+    l1_manager_ = std::make_shared<l1::PoolManager>(MakeL1MemoryApi());
+    PutStoreUnderL1Pools();
+    l1_service_ = l1::MakeL1PoolService(l1_manager_);
+    builder.RegisterService(l1_service_.get());
     mode_t old_umask = umask(0077);
     server_ = builder.BuildAndStart();
     umask(old_umask);
@@ -594,6 +710,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       server_->Shutdown(std::chrono::system_clock::now() + ShutdownDeadline());
     }
     UnregisterAllExternalIdentities();
+    // The pools stop writing evicted content to the store before it closes.
+    if (l1_manager_) l1_manager_->StopBackingStore();
+    if (l1_manager_ && client_) client_->SetLocalEvictionHooks(LocalEvictionHooks{});
     {
       std::unique_lock<std::shared_mutex> lock(client_mu_);
       client_->Flush();
@@ -962,6 +1081,19 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return grpc::Status::OK;
   }
 
+  // Frees bytes, so it locks as the writers do.
+  grpc::Status BatchRemove(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,
+                           ::umbp::CountResponse* response) override {
+    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    DataPathLock lock(client_mu_, WriteLocking());
+    if (shutdown_.load()) {
+      response->set_count(0);
+      return grpc::Status::OK;
+    }
+    response->set_count(client_->BatchRemove(keys));
+    return grpc::Status::OK;
+  }
+
   grpc::Status Clear(grpc::ServerContext*, const ::umbp::Empty*,
                      ::umbp::BoolResponse* response) override {
     std::unique_lock<std::shared_mutex> lock(client_mu_);
@@ -1126,6 +1258,156 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     void* base = nullptr;
     size_t refcount = 0;
   };
+
+  // The store this server hosts, as the L1 pools' backing store: every call
+  // is made as the server's own data-path handlers make theirs, under
+  // client_mu_ in the mode the deployment asks for, and refused once the
+  // server is shutting down. What it calls is `MakeL1BackingStore`.
+  class L1Store final : public l1::BackingStore {
+   public:
+    explicit L1Store(Impl* server)
+        : server_(server), inner_(MakeL1BackingStore(server->client_.get())) {}
+
+    bool AddMemory(void* base, uint64_t bytes, int device, std::string* error) override {
+      Stage stage(this, kRegister);
+      std::unique_lock<std::shared_mutex> lock(server_->client_mu_);
+      stage.Entered();
+      if (server_->shutdown_.load()) {
+        *error = "the server is shutting down";
+        return false;
+      }
+      return inner_->AddMemory(base, bytes, device, error);
+    }
+    void RemoveMemory(void* base) override {
+      Stage stage(this, kRegister);
+      std::unique_lock<std::shared_mutex> lock(server_->client_mu_);
+      stage.Entered();
+      inner_->RemoveMemory(base);
+    }
+    std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks) override {
+      Stage stage(this, kWrite);
+      DataPathLock lock(server_->client_mu_, server_->WriteLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) return std::vector<bool>(blocks.size(), false);
+      return inner_->Write(space, blocks);
+    }
+    std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
+      Stage stage(this, kRead);
+      DataPathLock lock(server_->client_mu_, server_->ReadLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) return std::vector<bool>(blocks.size(), false);
+      return inner_->Read(space, blocks);
+    }
+    std::vector<bool> Contains(const std::string& space,
+                               const std::vector<std::string>& keys) override {
+      Stage stage(this, kLookup);
+      DataPathLock lock(server_->client_mu_, server_->LookupLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
+      return inner_->Contains(space, keys);
+    }
+
+    // For the pool manager's report of a call that does not come back: where
+    // this wrapper's calls are. One waiting for client_mu_ is behind a
+    // registration or the shutdown, which take it alone; one inside the store
+    // is behind something of the store's or of the device runtime's.
+    std::string Describe() override {
+      static const char* const kNames[kKinds] = {"write", "read", "lookup", "register"};
+      std::string waiting;
+      std::string inside;
+      for (int kind = 0; kind < kKinds; ++kind) {
+        const int at_lock = waiting_[kind].load(std::memory_order_relaxed);
+        const int in_store = inside_[kind].load(std::memory_order_relaxed);
+        if (at_lock != 0) {
+          waiting += (waiting.empty() ? "" : ", ") + std::to_string(at_lock) + " " + kNames[kind];
+        }
+        if (in_store != 0) {
+          inside += (inside.empty() ? "" : ", ") + std::to_string(in_store) + " " + kNames[kind];
+        }
+      }
+      return "waiting for client_mu_: " + (waiting.empty() ? std::string("none") : waiting) +
+             "; inside the store: " + (inside.empty() ? std::string("none") : inside);
+    }
+
+   private:
+    enum Kind { kWrite, kRead, kLookup, kRegister, kKinds };
+
+    // Counts a call as waiting for client_mu_ until `Entered`, then as inside
+    // the store, and says so when the wait was a long one.
+    class Stage {
+     public:
+      Stage(L1Store* store, Kind kind)
+          : store_(store), kind_(kind), started_(std::chrono::steady_clock::now()) {
+        store_->waiting_[kind_].fetch_add(1, std::memory_order_relaxed);
+      }
+      void Entered() {
+        store_->waiting_[kind_].fetch_sub(1, std::memory_order_relaxed);
+        store_->inside_[kind_].fetch_add(1, std::memory_order_relaxed);
+        entered_ = true;
+        const double waited =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
+        if (waited >= 1.0) {
+          static const char* const kNames[kKinds] = {"write", "read", "lookup", "register"};
+          MORI_UMBP_WARN("[StandaloneServer] an L1 store {} waited {:.3f} s for client_mu_",
+                         kNames[kind_], waited);
+        }
+      }
+      ~Stage() {
+        (entered_ ? store_->inside_ : store_->waiting_)[kind_].fetch_sub(1,
+                                                                         std::memory_order_relaxed);
+      }
+      Stage(const Stage&) = delete;
+      Stage& operator=(const Stage&) = delete;
+
+     private:
+      L1Store* const store_;
+      const Kind kind_;
+      const std::chrono::steady_clock::time_point started_;
+      bool entered_ = false;
+    };
+
+    Impl* const server_;
+    const std::shared_ptr<l1::BackingStore> inner_;
+    std::atomic<int> waiting_[kKinds] = {};
+    std::atomic<int> inside_[kKinds] = {};
+  };
+
+  // UMBP_L1_DRAM_STORE=1: what the L1 pools evict goes to this server's store,
+  // and comes back from it. Off by default; how much the store holds, and
+  // where, is the store's own configuration (UMBP_DRAM_CAPACITY and the rest).
+  void PutStoreUnderL1Pools() {
+    if (!EnvSwitchOn("UMBP_L1_DRAM_STORE")) return;
+    if (!BackendIsDistributed() || backend_config_.sim.enabled) {
+      MORI_UMBP_ERROR(
+          "[StandaloneServer] UMBP_L1_DRAM_STORE needs a real store in this server; the L1 "
+          "pools keep no evicted content");
+      return;
+    }
+    if (BackendMedium(backend_config_) != UMBPMedium::DRAM) {
+      MORI_UMBP_ERROR(
+          "[StandaloneServer] UMBP_L1_DRAM_STORE needs this server's store on the DRAM medium "
+          "(it is on {}); the L1 pools keep no evicted content",
+          TierTypeName(ToTierType(BackendMedium(backend_config_))));
+      return;
+    }
+    const bool has_master = backend_config_.distributed.has_value() &&
+                            !backend_config_.distributed->master_config.master_address.empty();
+    if (has_master && !client_->SupportsRangedIO()) {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] UMBP_L1_DRAM_STORE with a master and no ranged scratch arena: an "
+          "evicted L1 slot the master routes to another node cannot be sent and is lost");
+    }
+    l1_manager_->SetBackingStore(std::make_shared<L1Store>(this), l1::BackingStoreOptionsFromEnv());
+    // The store evicts on its own: the pools hear what it drops, and name the
+    // keys they still hold for it to drop first.
+    const bool told = ConnectL1StoreEviction(client_.get(), l1_manager_);
+    MORI_UMBP_INFO("[StandaloneServer] this server's store {} the L1 pools what it evicts",
+                   told ? "tells" : "cannot tell");
+    MORI_UMBP_INFO(
+        "[StandaloneServer] L1 pools write their evicted last copies to this server's store "
+        "({})",
+        has_master ? "placed by the master" : "this node's DRAM");
+  }
 
   bool BackendIsDistributed() const {
     return client_ && client_->GetDeploymentMode() == UMBPDeploymentMode::Distributed;
@@ -1776,6 +2058,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   const bool concurrent_backend_;
   std::string address_;
   std::string fd_socket_path_;
+  // Declared before server_ so they outlive it: handlers may still be running
+  // until the server is destroyed.
+  std::shared_ptr<l1::PoolManager> l1_manager_;
+  std::unique_ptr<grpc::Service> l1_service_;
   std::unique_ptr<grpc::Server> server_;
   std::atomic<bool> shutdown_{false};
 

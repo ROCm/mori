@@ -437,7 +437,8 @@ int MaybeAddRelaxedOrderingFlag(int accessFlag) {
 /* ---------------------------------------------------------------------------------------------- */
 /*                                        RdmaDeviceContext                                       */
 /* ---------------------------------------------------------------------------------------------- */
-RdmaDeviceContext::RdmaDeviceContext(RdmaDevice* device, ibv_pd* inPd) : device(device), pd(inPd) {
+RdmaDeviceContext::RdmaDeviceContext(RdmaDevice* device, ibv_pd* inPd, bool ownsPd)
+    : pd(inPd), device(device), ownsPd(ownsPd) {
   InitializeUdpSportConfiguration();
   preferDmabufReg = env::IsEnvVarEnabled("MORI_ENABLE_DMABUF_REG");
 }
@@ -449,7 +450,7 @@ RdmaDeviceContext::~RdmaDeviceContext() {
   mrPool.clear();
 
   if (srq != nullptr) ibv_destroy_srq(srq);
-  ibv_dealloc_pd(pd);
+  if (ownsPd) ibv_dealloc_pd(pd);
 }
 
 RdmaDevice* RdmaDeviceContext::GetRdmaDevice() { return device; }
@@ -700,6 +701,17 @@ bool RdmaDeviceContext::DestroyRdmaEndpointNoThrow(const RdmaEndpoint& ep) noexc
         "DestroyRdmaEndpointNoThrow is unsupported for provider vendorId={} qpn={} cq={}; "
         "leaving endpoint for normal context teardown",
         static_cast<uint32_t>(ep.vendorId), ep.handle.qpn, static_cast<void*>(ep.ibvHandle.cq));
+  } catch (...) {
+  }
+  return false;
+}
+
+bool RdmaDeviceContext::ModifyEndpointToErrorNoThrow(const RdmaEndpoint& ep) noexcept {
+  try {
+    MORI_APP_WARN(
+        "ModifyEndpointToErrorNoThrow is unsupported for provider vendorId={} qpn={}; "
+        "the peer cannot be fenced through this endpoint",
+        static_cast<uint32_t>(ep.vendorId), ep.handle.qpn);
   } catch (...) {
   }
   return false;
