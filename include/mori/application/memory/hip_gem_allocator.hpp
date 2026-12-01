@@ -52,6 +52,11 @@
 // 7.2.4 on amdgpu 31.40 keeps imported memory mapped until then, on 30.x and with
 // ROCm 10.0 it comes back on free. Allocate long-lived buffers (a KV pool) with it.
 //
+// Each buffer is mapped with HIP VMM, with access for its own GPU only. ROCr builds
+// without ROCm/rocm-systems#11449 and #13990 crash on queries and copies of imported VMM
+// memory. libmori_cco.so carries its own copy of this registry, which never sees these
+// buffers, so they must not be registered through cco (known-issues Issue 4).
+//
 // The C functions below are a torch.cuda.memory.CUDAPluggableAllocator backend
 // (mori.io.HipGemAllocator). MORI_HIP_GEM_PIN_DEVICE names the RDMA device used
 // for the one-page pin; by default it is the first of the devices MORI_RDMA_DEVICES

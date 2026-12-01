@@ -553,6 +553,24 @@ throughput and GSM8K accuracy. Whether a freed buffer's VRAM comes back before t
 exits depends on HIP and the driver (ROCm 7.2.4 on 31.40 keeps it), so use the allocator
 for long-lived buffers.
 
+Limits of `HipGemAllocator` beyond the NIC requirement:
+
+- **ROCr.** Buffers are imported and mapped with HIP VMM on their own GPU (#1067). ROCr
+  builds without ROCm/rocm-systems#11449 and #13990 crash on pointer queries and copies of
+  imported VMM memory; this was seen with an older bundled ROCr 1.21.
+  `tests/python/io/test_hip_gem_allocator.py` passes on the stock
+  `lmsysorg/sglang-rocm:v0.5.23` ROCm 7.2.4 and 10.0 images; run it on any other runtime
+  before relying on the allocator.
+- **One GPU per buffer.** The mapping grants access to the buffer's own GPU only. A kernel
+  or copy on another GPU in the same process cannot reach it; one rank per GPU, as SGLang
+  and vLLM run, is unaffected.
+- **MoRI-IO only, not cco.** `libmori_cco.so` absorbs its own copy of `mori_application`
+  (`mori_application_static`, symbols hidden), so its allocator registry is a separate,
+  empty one. It cannot recognize a GEM buffer, and registering one through cco (for
+  example `Communicator.register_window`) takes the path for ordinary memory: the dma-buf
+  export fails and aborts, or `ibv_reg_mr` oopses the kernel. Hand GEM buffers to MoRI-IO
+  (and the UMBP standalone server) only.
+
 `tests/cpp/application/test_kfd_vram_accounting` measures both registration paths and the
 GEM allocator on one GPU and prints which row of the table above a host is in
 (`MORI_KFD_EXPECT=30x|31x|fixed` turns that into an assertion).
