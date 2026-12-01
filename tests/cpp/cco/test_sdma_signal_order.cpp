@@ -50,7 +50,8 @@ __global__ void Sender(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t word, cco
         sdma.put(1, recv, 0, send, 0, BYTES, 0);
         sdma.put(1, word, 0, word, 0, sizeof(uint64_t), 0);
       }
-      while (__hip_atomic_load(ackBuf, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != (uint32_t)r) {
+      while (__hip_atomic_load(ackBuf, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) !=
+             (uint32_t)r) {
       }
     }
     __syncthreads();
@@ -68,10 +69,12 @@ __global__ void Receiver(ccoWindow_t ack, ccoDevComm dc, const uint32_t* recvBuf
     if (mode == 0) {
       sdma.waitSignal(0, 0, (uint64_t)r);
     } else {
-      while (__hip_atomic_load(wordBuf, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != (uint64_t)r) {
+      while (__hip_atomic_load(wordBuf, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) !=
+             (uint64_t)r) {
       }
     }
-    const uint32_t last = __hip_atomic_load(recvBuf + n - 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint32_t last =
+        __hip_atomic_load(recvBuf + n - 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     const uint32_t first = __hip_atomic_load(recvBuf, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     if (last != (uint32_t)r || first != (uint32_t)r) atomicAdd(stale, 1ull);
     __hip_atomic_store(peerAck, (uint32_t)r, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -86,8 +89,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   ccoComm* comm = nullptr;
   if (ccoCommCreate(uid, nranks, rank, PER_RANK_VMM_SIZE, &comm) != 0) return 1;
   void *s = nullptr, *d = nullptr, *w = nullptr, *a = nullptr;
-  if (ccoMemAlloc(comm, BYTES, &s) || ccoMemAlloc(comm, BYTES, &d) || ccoMemAlloc(comm, BYTES, &w) ||
-      ccoMemAlloc(comm, BYTES, &a))
+  if (ccoMemAlloc(comm, BYTES, &s) || ccoMemAlloc(comm, BYTES, &d) ||
+      ccoMemAlloc(comm, BYTES, &w) || ccoMemAlloc(comm, BYTES, &a))
     return 1;
   HIP_CHECK(hipMemset(s, 0, BYTES));
   HIP_CHECK(hipMemset(d, 0, BYTES));
@@ -107,7 +110,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   ccoDevComm dc{};
   if (ccoDevCommCreate(comm, &reqs, &dc) != 0) return 1;
   int fails = 0;
-  if (dc.sdma.sdmaNumQueue == 0) printf("[rank %d] SKIP: no SDMA queues (set MORI_ENABLE_SDMA=1)\n", rank);
+  if (dc.sdma.sdmaNumQueue == 0)
+    printf("[rank %d] SKIP: no SDMA queues (set MORI_ENABLE_SDMA=1)\n", rank);
   const int rounds = getenv("ORDER_ROUNDS") ? atoi(getenv("ORDER_ROUNDS")) : 2000;
   unsigned long long* stale = nullptr;
   HIP_CHECK(hipMalloc(&stale, 8));
@@ -120,7 +124,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     ccoBarrierAll(comm);
     if (rank == 0)
       Sender<<<1, 256>>>(sw, rw, ww, aw, dc, static_cast<uint32_t*>(s), static_cast<uint64_t*>(w),
-                          static_cast<uint32_t*>(a), rounds, mode);
+                         static_cast<uint32_t*>(a), rounds, mode);
     else if (rank == 1)
       Receiver<<<1, 64>>>(aw, dc, static_cast<const uint32_t*>(d), static_cast<const uint64_t*>(w),
                           rounds, mode, stale);
