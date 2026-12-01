@@ -294,6 +294,9 @@ PD in vLLM with MoRIIO's READ mode (each decode node reads every new request's K
    export MORI_IO_QP_MAX_SEND_WR=2      # in flight per transfer: QPs x SQ depth x chunk = 2 MiB
    ```
 
+   - The batch rows in the tables above were split by the application (one 2 MiB or 4 MiB batch posted at a time).
+     These settings make MORI-IO keep the same bytes in flight out of one large transfer; that path itself was only
+     run in the PD READ setup (last table, and 1 MiB chunks with depth 4 and one QP there without errors).
    - The bound is per transfer, summed over its QPs. Raising the QPs per transfer needs a smaller SQ depth: 4 QPs
      with depth 4 and 1 MiB chunks keep 16 MiB in flight, which did not help (last table).
    - The default `MORI_IO_MAX_CHUNKS=64` turns a 1 GiB transfer into 64 chunks of 16 MiB.
