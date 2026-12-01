@@ -88,6 +88,13 @@ class ClientL1BackingStore final : public l1::BackingStore {
     return client_->BatchExists(store_keys);
   }
 
+  void Drop(const std::string& space, const std::vector<std::string>& keys) override {
+    std::vector<std::string> store_keys;
+    store_keys.reserve(keys.size());
+    for (const std::string& key : keys) store_keys.push_back(L1StoreKey(space, key));
+    client_->BatchRemove(store_keys);
+  }
+
  private:
   // The blocks as the store's ranged calls take them: each block one object,
   // its fragments the object's ranges, end to end from offset 0.

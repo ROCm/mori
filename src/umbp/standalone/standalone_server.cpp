@@ -1081,6 +1081,19 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return grpc::Status::OK;
   }
 
+  // Frees bytes, so it locks as the writers do.
+  grpc::Status BatchRemove(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,
+                           ::umbp::CountResponse* response) override {
+    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    DataPathLock lock(client_mu_, WriteLocking());
+    if (shutdown_.load()) {
+      response->set_count(0);
+      return grpc::Status::OK;
+    }
+    response->set_count(client_->BatchRemove(keys));
+    return grpc::Status::OK;
+  }
+
   grpc::Status Clear(grpc::ServerContext*, const ::umbp::Empty*,
                      ::umbp::BoolResponse* response) override {
     std::unique_lock<std::shared_mutex> lock(client_mu_);
@@ -1293,13 +1306,20 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
       return inner_->Contains(space, keys);
     }
+    void Drop(const std::string& space, const std::vector<std::string>& keys) override {
+      Stage stage(this, kDrop);
+      DataPathLock lock(server_->client_mu_, server_->WriteLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) return;
+      inner_->Drop(space, keys);
+    }
 
     // For the pool manager's report of a call that does not come back: where
     // this wrapper's calls are. One waiting for client_mu_ is behind a
     // registration or the shutdown, which take it alone; one inside the store
     // is behind something of the store's or of the device runtime's.
     std::string Describe() override {
-      static const char* const kNames[kKinds] = {"write", "read", "lookup", "register"};
+      static const char* const kNames[kKinds] = {"write", "read", "lookup", "register", "drop"};
       std::string waiting;
       std::string inside;
       for (int kind = 0; kind < kKinds; ++kind) {
@@ -1317,7 +1337,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
 
    private:
-    enum Kind { kWrite, kRead, kLookup, kRegister, kKinds };
+    enum Kind { kWrite, kRead, kLookup, kRegister, kDrop, kKinds };
 
     // Counts a call as waiting for client_mu_ until `Entered`, then as inside
     // the store, and says so when the wait was a long one.
@@ -1334,7 +1354,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         const double waited =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
         if (waited >= 1.0) {
-          static const char* const kNames[kKinds] = {"write", "read", "lookup", "register"};
+          static const char* const kNames[kKinds] = {"write", "read", "lookup", "register", "drop"};
           MORI_UMBP_WARN("[StandaloneServer] an L1 store {} waited {:.3f} s for client_mu_",
                          kNames[kind_], waited);
         }
