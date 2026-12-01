@@ -20,7 +20,7 @@ EP". This is the procedure. Do not assume a cluster's QoS; read it.
 1. **Traffic classes of the QPs.** Run with `MORI_APP_LOG_LEVEL=info` and `grep "attr.ah_attr.sl" <logs>`:
    `ibverbs ...` lines are QPs on the ibverbs path (MORI-IO, and EP / shmem / CCO over it), `ionic ...` lines EP on
    ionic's IBGDA path. Cross-check the environment of each process (`MORI_RDMA_TC` / `MORI_RDMA_SL`,
-   `MORI_IO_TC` / `MORI_IO_SL`); TC = DSCP x 4.
+   `MORI_IO_TC` / `MORI_IO_SL`); TC = DSCP × 4.
 2. **The cluster's QoS**, NIC and switch: `sudo nicctl show qos` (ionic) or `mlnx_qos -i <netdev>` (mlx5) for the
    DSCP to priority map, the PFC no-drop priorities and the weights; ask for the switch's when unsure. Do not run
    `mori setup` to find out: it reconfigures the NICs.
@@ -66,13 +66,13 @@ done
 
 What gets missed most:
 
-- **A**: set it on the initiating side. The bound is per peer, QPs per transfer x SQ depth x WR size, and adds up
+- **A**: set it on the initiating side. The bound is per peer, QPs per transfer × SQ depth × WR size, and adds up
   over concurrent peers. The depth counts WRs, not bytes: a WR is one chunk only where a segment is larger than the
   chunk, smaller segments stay as they are, so size the depth from the real WR size. On ionic, the warning about one
   QP per transfer is expected.
-- **B**: set `MORI_IO_TC` to DSCP x 4 of a DSCP that the NICs and the switches map to another priority than EP's,
-  and `MORI_IO_SL` to that priority, in the MORI-IO processes on both sides (a READ's data comes from the side being
-  read). If that priority is lossy, expect retransmissions under incast (reads wait for the ACK timeout per loss);
+- **B**: pick a DSCP that the NICs and the switches map to another priority than EP's, and set `MORI_IO_TC` to that
+  DSCP × 4 and `MORI_IO_SL` to that priority, in the MORI-IO processes on both sides (a READ's data comes from the
+  side being read). If that priority is lossy, expect retransmissions under incast (reads wait for the ACK timeout per loss);
   add A.
 
 ## 4. Verify
