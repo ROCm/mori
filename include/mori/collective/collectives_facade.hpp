@@ -390,7 +390,7 @@ class CollectivesFacade {
   // must stay untouched and output unread until AsyncDone, and no other
   // collective may run on this communicator in between.
   // Inside a group, consecutive calls are collected into tuples of at most
-  // kCopyMaxTuple (all with the same stream and isAsync, else
+  // CopyTuple::Size (all with the same stream and isAsync, else
   // hipErrorInvalidValue) and issued when the group flushes them: a single call
   // as above, two or more as one SDMA push launch. A call that finds the tuple
   // full flushes it (synchronously) and starts the next one.
@@ -443,7 +443,7 @@ class CollectivesFacade {
   // isAsync: as for RunAllGather (sendBuf untouched, recvBuf unread until
   // AsyncDone).
   // Inside a group, consecutive calls are collected into tuples of at most
-  // kCopyMaxTuple (all with the same srcPe, dstPes, stream and isAsync, else
+  // CopyTuple::Size (all with the same srcPe, dstPes, stream and isAsync, else
   // hipErrorInvalidValue) and issued when the group flushes them: a single call
   // as above, two or more as one SDMA push launch. A call that finds the tuple
   // full flushes it (synchronously) and starts the next one.

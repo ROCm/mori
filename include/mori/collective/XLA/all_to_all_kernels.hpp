@@ -81,7 +81,7 @@ __global__ void AllToAllPushKernel(int myPe, int npes, const AddressPairs pairs,
     // needs no ccoGetLocalPtr/ccoGetLsaPeerPtr round trip. The source is an
     // arbitrary per-peer local pointer (SDMA reads local VA directly). The lambda
     // captures a pointer into the kernel arguments, not a per-thread copy of them.
-    const AddressPair* const pp = pairs.p;
+    const auto* const pp = pairs.p;
     uint8_t* const localDst = reinterpret_cast<uint8_t*>(pp[myPe].dest);
     StartSdmaScatter(
         devComm.sdma, npes, /*logS=*/0, pushGen,
@@ -101,10 +101,8 @@ __global__ void AllToAllPushKernel(int myPe, int npes, const AddressPairs pairs,
 
   // === Wait until all npes senders (self-copy included) signalled, ===
   // and until my chunks landed at every peer, so the sources are reusable on return.
-  if (threadIdx.x < warpSize) {
-    WaitArrivedAndDelivered(arrived, /*slot=*/0, pushGen, myPe, npes, stride4G
-                            MORI_PT_ARGS(PT().arr[0], PT().dlv));
-  }
+  WaitArrivedAndDelivered(arrived, /*slot=*/0, pushGen, myPe, npes, stride4G
+                          MORI_PT_ARGS(PT().arr[0], PT().dlv));
   __syncthreads();
   // System-scope ACQUIRE: recv slots were written by peers' SDMA over XGMI.
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
@@ -135,11 +133,18 @@ __global__ void RaggedAllToAllPushKernel(int myPe, int npes, const void* input, 
                                          uint64_t* __restrict__ barrierCtr,
                                          uint64_t* __restrict__ arrived) {
   const uint32_t stride4G = heapWin->stride4G;
+  MORI_PT(const uint64_t tEntry = wall_clock64();)
   const uint64_t pushGen = LoadPushGen(barrierCtr, myPe);
 
   if constexpr (Flags & kAsyncStart) {
+    // No single per-peer size in the ragged case; report rowBytes (per-row stride).
+    MORI_PT_IF(
+      PtShape(PushTimingKind::kAllToAll, npes, 1, rowBytes, Flags == kAsyncStart);
+      if constexpr (Flags == kAsyncStart) PT().tStart = tEntry;
+    )
     PostArrival(barrierCtr, pushGen - 1, myPe, npes, stride4G);
     __syncthreads();
+    MORI_PT_IF(PT().tPost = wall_clock64();)
 
     auto* const localDst = static_cast<uint8_t*>(output);
     auto* const src = static_cast<const uint8_t*>(input);
@@ -152,14 +157,16 @@ __global__ void RaggedAllToAllPushKernel(int myPe, int npes, const void* input, 
                             peer != myPe ? BarrierGate(barrierCtr, peer) : nullptr,
                             static_cast<uint32_t>(pushGen - 1)};
         });
+    MORI_PT_IF(PT().tIssue = wall_clock64();)
   }
   if constexpr ((Flags & kAsyncDone) == 0) return;
+  MORI_PT_IF(PT().t0[0] = tEntry;)
 
-  if (threadIdx.x < warpSize) {
-    WaitArrivedAndDelivered(arrived, /*slot=*/0, pushGen, myPe, npes, stride4G);
-  }
+  WaitArrivedAndDelivered(arrived, /*slot=*/0, pushGen, myPe, npes, stride4G
+                          MORI_PT_ARGS(PT().arr[0], PT().dlv));
   __syncthreads();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+  MORI_PT_IF(PT().tEnd = wall_clock64();)
   if (threadIdx.x == 0) {
     AtomicStore<ESystemScope>(&barrierCtr[myPe], pushGen);
   }

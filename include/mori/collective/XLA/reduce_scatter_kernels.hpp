@@ -362,17 +362,6 @@ ReduceScatterPushKernel(int myPe, int npes, int logS, T* __restrict__ output,
                                     const T* __restrict__ input, T* __restrict__ staging,
                                     uint64_t* __restrict__ barrierCtr,
                                     uint64_t* __restrict__ arrived, bool doScatter) {
-// Original gen counter idea:
-// gen = gen_ptr[0];
-// __syncthreads();
-// if (threadIdx.x == 0) {
-//   cnt = 1 + atomicAdd(counter, 1);
-//   if (cnt == gridDim.x) {
-//     *counter = 0;
-//     gen_ptr[0] = gen + 1;
-//   }
-// }
-
   // An async start recorded the shape with its own 1-block grid.
   MORI_PT(if (PtTimedBlock() && threadIdx.x == 0) {
     PT().t0[blockIdx.x] = wall_clock64();
@@ -431,7 +420,7 @@ ReduceScatterPushKernel(int myPe, int npes, int logS, T* __restrict__ output,
   // Block 0 issued the copies: it returns only once its last slice has landed
   // at every peer, so "kernel done" means input is reusable.
   if (blockIdx.x == 0 && threadIdx.x < warpSize) {
-    WaitDelivered(arrived, static_cast<int>(S - 1), pushGen, myPe, npes, stride4G,
+    WaitDelivered(arrived, S - 1, pushGen, myPe, npes, stride4G,
                   [=](int peer) { return peer != myPe; } MORI_PT_ARGS(PT().dlv));
     MORI_PT_IF(PT().tDlv = wall_clock64();)
   }
