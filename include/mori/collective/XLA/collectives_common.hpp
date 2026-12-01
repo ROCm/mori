@@ -661,62 +661,6 @@ __device__ __forceinline__ void StartSdmaScatter(cco::ccoSdmaContext sdma, int n
   }
 }
 
-// Uses the same lane-to-peer mapping as StartSdmaScatter, so when called right
-// after it by the same block, each queue keeps a single producing lane and these
-// packets land behind that peer's scatter packets.
-template <class PeerFn>
-__device__ __forceinline__ void StartSdmaGatedCopies(cco::ccoSdmaContext sdma, int npes,
-          uint64_t value, int S, size_t mid, size_t total, const uint32_t* gatePtr,
-          const uint32_t* gateValues, PeerFn peerOf) {
-  constexpr uint64_t kPartBytes = kSDMAPollPkt + kSDMACopySignalPkt;
-  const int tid = static_cast<int>(threadIdx.x), B = static_cast<int>(blockDim.x);
-  const int nWork = npes << 2;
-  // Exactly the parts written below: every reserved byte must be rewritten,
-  // or the engine replays the previous lap's packets there.
-  const uint64_t queuedBytes = (S > 1 ? 2 : 1) * kPartBytes;
-
-  for (int i = tid; i < nWork; i += B) {
-    const int peer = i >> 2, sub = i & 3;
-    const ScatterPeer p = peerOf(peer);
-
-    SdmaCollectiveHandle h, *shared = nullptr;
-    uint32_t* queueBuf = nullptr;
-    uint64_t hint0 = 0, pktBase = 0;
-    if (p.active && sub == 0) {
-      shared = GetSharedHandle(sdma.deviceHandles + peer/* *sdma.sdmaNumQueue*/);
-      h = *cco::impl::global(shared);
-      hint0 = h.cachedHwReadIndex;
-      queueBuf = h.queueBuf;
-      pktBase = h.ReserveSingleProducer(queuedBytes);
-    }
-    queueBuf = BroadcastQuad(queueBuf);
-    pktBase = BroadcastQuad(pktBase);
-
-    if (p.active) {
-      uint64_t pos = pktBase;
-      if (S > 1) {
-        WritePollPacket(sub, gatePtr, gateValues[0], queueBuf, pos);
-        WriteFusedPacket(sub, p.src, p.dst, mid, p.sigBase, value, queueBuf,
-                         pos + kSDMAPollPkt);
-        pos += kPartBytes;
-      }
-      WritePollPacket(sub, gatePtr + 1, gateValues[1], queueBuf, pos);
-      WriteFusedPacket(sub, p.src + mid, p.dst + mid, total - mid, p.sigBase + 1, value,
-                       queueBuf, pos + kSDMAPollPkt);
-    }
-
-    cco::ccoSdmaPublishStores();
-    __builtin_amdgcn_wave_barrier();
-
-    if (p.active && sub == 0) {
-      h.submitPacket(pktBase, pktBase + queuedBytes);
-      if (h.cachedHwReadIndex != hint0) {
-        AtomicStore<EAgentScope>(&shared->cachedHwReadIndex, h.cachedHwReadIndex);
-      }
-    }
-  }
-}
-
 __device__ __forceinline__ uint32_t NumCopyPackets(size_t bytes) {
   return static_cast<uint32_t>((bytes + kSdmaMaxCopyBytes - 1) / kSdmaMaxCopyBytes);
 }
@@ -824,6 +768,68 @@ __device__ __forceinline__ void SubmitPackedCopies(cco::ccoSdmaContext sdma, int
     h.submitPacket(pktBase, pktBase + totalBytes);
     if (h.cachedHwReadIndex != hint0) {
       AtomicStore<EAgentScope>(&shared->cachedHwReadIndex, h.cachedHwReadIndex);
+    }
+  }
+}
+
+// Two gated copies per peer: piece 0 is bytes [0, mid) of p.src -> p.dst (only
+// at S > 1), piece 1 bytes [mid, total). Piece b is held back by a POLL_REGMEM
+// until gatePtr[b] == gateValues[b], split into packets of at most
+// kSdmaMaxCopyBytes (SdmaCopyPacker), and trailed by one swap of `value` into
+// p.sigBase[b]. One reservation and one doorbell per peer.
+// Uses the same lane-to-peer mapping as StartSdmaScatter, so when called right
+// after it by the same block, each queue keeps a single producing lane and these
+// packets land behind that peer's scatter packets.
+template <class PeerFn>
+__device__ __forceinline__ void StartSdmaGatedCopies(cco::ccoSdmaContext sdma, int npes,
+          uint64_t value, int S, size_t mid, size_t total, const uint32_t* gatePtr,
+          const uint32_t* gateValues, PeerFn peerOf) {
+  const int tid = static_cast<int>(threadIdx.x), B = static_cast<int>(blockDim.x);
+  const int nWork = npes << 2;
+  const uint32_t nPkts0 = S > 1 ? NumCopyPackets(mid) : 0,
+                 nPkts1 = NumCopyPackets(total - mid);
+  const uint64_t part0Bytes = S > 1 ? kSDMAPollPkt + PackedCopyBytes(nPkts0) : 0;
+  // Exactly the parts written below: every reserved byte must be rewritten,
+  // or the engine replays the previous lap's packets there.
+  const uint64_t queuedBytes = part0Bytes + kSDMAPollPkt + PackedCopyBytes(nPkts1);
+
+  for (int i = tid; i < nWork; i += B) {
+    const int peer = i >> 2, sub = i & 3;
+    const ScatterPeer p = peerOf(peer);
+
+    SdmaCollectiveHandle h, *shared = nullptr;
+    uint32_t* queueBuf = nullptr;
+    uint64_t hint0 = 0, pktBase = 0;
+    if (p.active && sub == 0) {
+      shared = GetSharedHandle(sdma.deviceHandles + peer/* *sdma.sdmaNumQueue*/);
+      h = *cco::impl::global(shared);
+      hint0 = h.cachedHwReadIndex;
+      queueBuf = h.queueBuf;
+      pktBase = h.ReserveSingleProducer(queuedBytes);
+    }
+    queueBuf = BroadcastQuad(queueBuf);
+    pktBase = BroadcastQuad(pktBase);
+
+    if (p.active) {
+      if (S > 1) {
+        WritePollPacket(sub, gatePtr, gateValues[0], queueBuf, pktBase);
+        SdmaCopyPacker packer{queueBuf, pktBase + kSDMAPollPkt, nPkts0, p.sigBase, value};
+        packer.copy(sub, p.src, p.dst, mid);
+      }
+      const uint64_t pos = pktBase + part0Bytes;
+      WritePollPacket(sub, gatePtr + 1, gateValues[1], queueBuf, pos);
+      SdmaCopyPacker packer{queueBuf, pos + kSDMAPollPkt, nPkts1, p.sigBase + 1, value};
+      packer.copy(sub, p.src + mid, p.dst + mid, total - mid);
+    }
+
+    cco::ccoSdmaPublishStores();
+    __builtin_amdgcn_wave_barrier();
+
+    if (p.active && sub == 0) {
+      h.submitPacket(pktBase, pktBase + queuedBytes);
+      if (h.cachedHwReadIndex != hint0) {
+        AtomicStore<EAgentScope>(&shared->cachedHwReadIndex, h.cachedHwReadIndex);
+      }
     }
   }
 }

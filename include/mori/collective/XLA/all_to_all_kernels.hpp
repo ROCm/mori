@@ -29,9 +29,10 @@
 // all-gather. Compute-free: SDMA writes every peer's recv slot directly and the
 // kernel only waits for completion.
 //
-// Reuses the shared fused SDMA routine StartSdmaScatter (collectives_common.hpp)
-// via call-site lambdas: active=true (self included), per-peer source is an
-// arbitrary pointer srcPtrs[peer], and the destination offset is constant
+// Issues the copies with SubmitPackedCopies (collectives_common.hpp), which
+// splits each chunk into packets of at most kSdmaMaxCopyBytes: self included,
+// per-peer source is an arbitrary pointer srcPtrs[peer], and the destination
+// offset is constant
 // (dstPtrs[myPe] - heapBase; every receiver stores our chunk at its own
 // dstPtrs[myPe]-equivalent symmetric-heap offset).
 // ===========================================================================
@@ -79,21 +80,24 @@ __global__ void AllToAllPushKernel(int myPe, int npes, const AddressPairs pairs,
     // (pe - myPe)*stride4G<<32 -- the same inline LSA addressing the
     // reduce-scatter/all-reduce push kernels use. winBase cancels out, so this
     // needs no ccoGetLocalPtr/ccoGetLsaPeerPtr round trip. The source is an
-    // arbitrary per-peer local pointer (SDMA reads local VA directly). The lambda
-    // captures a pointer into the kernel arguments, not a per-thread copy of them.
-    const auto* const pp = pairs.p;
-    uint8_t* const localDst = reinterpret_cast<uint8_t*>(pp[myPe].dest);
-    StartSdmaScatter(
-        devComm.sdma, npes, /*logS=*/0, pushGen,
-        [=](int peer) {
-          auto [dstP, sigP] = PeerPtrs(localDst, arrived + myPe * kArrivedStride,
-                                       peer, myPe, stride4G);
-          return ScatterPeer{true, chunkBytes,
-                             reinterpret_cast<const uint8_t*>(pp[peer].source),
-                             dstP, sigP,
-                             peer != myPe ? BarrierGate(barrierCtr, peer) : nullptr,
-                             static_cast<uint32_t>(pushGen - 1)};
-        });
+    // arbitrary per-peer local pointer (SDMA reads local VA directly).
+    // Four lanes per peer, sub==0 the queue's only producer; the chunk is split
+    // into packets of at most kSdmaMaxCopyBytes, trailed by one swap into slot 0
+    // of my row of the peer's `arrived`.
+    uint8_t* const localDst = reinterpret_cast<uint8_t*>(pairs.p[myPe].dest);
+    const uint32_t nPkts = NumCopyPackets(chunkBytes);
+    for (int i = threadIdx.x; i < (npes << 2); i += blockDim.x) {
+      const int peer = i >> 2, sub = i & 3;
+      uint8_t* const dstP = PeerPtr(localDst, peer, myPe, stride4G);
+      uint64_t* const sigP = PeerPtr(arrived + myPe * kArrivedStride, peer, myPe, stride4G);
+      const auto* src = reinterpret_cast<const uint8_t*>(pairs.p[peer].source);
+      SubmitPackedCopies(devComm.sdma, peer, sub, nPkts, sigP, pushGen,
+                         peer != myPe ? BarrierGate(barrierCtr, peer) : nullptr,
+                         static_cast<uint32_t>(pushGen - 1),
+                         [&](SdmaCopyPacker& packer) {
+        packer.copy(sub, src, dstP, chunkBytes);
+      });
+    }
     MORI_PT_IF(PT().tIssue = wall_clock64();)
   }
   if constexpr ((Flags & kAsyncDone) == 0) return;
