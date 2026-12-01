@@ -165,6 +165,34 @@ static_assert(sizeof(CclTdmAll2allArgs) == 160, "collective.py packs 160 bytes")
 
 namespace detail {
 
+// CclTdmIssueLoad at system scope (bits 3-4 of the builtin's last operand, as on the stores): the
+// load sees what another GPU stored. Every load of this file is one, the landing memory being
+// what most of them read; it costs nothing over the plain load.
+__device__ __forceinline__ void CclTdmIssueLoadSys(uint32_t* ldsTile, const uint32_t* src,
+                                                   const gfx1250_TDM_GROUP1& g1) {
+  typedef int _v4i __attribute__((ext_vector_type(4)));
+  typedef int _v8i __attribute__((ext_vector_type(8)));
+  gfx1250_TDM_GROUP0 g0;
+  g0.ldsAddr(reinterpret_cast<uintptr_t>(ldsTile));
+  g0.globalAddr(reinterpret_cast<uintptr_t>(src));
+  _v4i z4{0, 0, 0, 0};
+  _v8i z8{0, 0, 0, 0, 0, 0, 0, 0};
+  __builtin_amdgcn_tensor_load_to_lds(g0.m_bitfield, g1.m_bitfield, z4, z4, z8, 0x18);
+}
+
+// Whether the lanes, and not the engine alone, read any of what the peers stored in a call of
+// chunk4 elements a chunk into `out`, the regions of the landing memory `region` elements apart
+// (0 where the chunks land one after the other). The lanes take what TDM does not: the rest of a
+// chunk that is not whole pairs of rows, everything when an address is off 128 bytes, and the
+// pieces of a reduce once there are more ranks than a tile has pairs of rows. Their loads need
+// an acquire at system scope first, which is not cheap; the engine's loads carry the scope.
+__device__ __forceinline__ bool CclTdmA2aLanesRead(size_t chunk4, const uint32_t* out,
+                                                   size_t region, size_t np) {
+  return chunk4 % (2 * MORI_CCL_TDM_A2A_TILE_W) != 0 ||
+         (reinterpret_cast<uintptr_t>(out) & 127) != 0 || ((region * 4) & 127) != 0 ||
+         np > MORI_CCL_TDM_A2A_TILE_H / 2;
+}
+
 // One warp copies n <= MORI_CCL_TDM_A2A_TILE_ELEMS four-byte elements from src to dst through its
 // LDS tile. TDM takes whole rows, at least two of them (the EP planner in
 // src/ops/dispatch_combine_v2/tdm_align.hpp never issues a one-row shape either), and only when
@@ -176,7 +204,7 @@ __device__ __forceinline__ void CclTdmA2aWarpCopy(uint32_t* dst, const uint32_t*
   const int rows = static_cast<int>(n / MORI_CCL_TDM_A2A_TILE_W);
   if ((addrBits & 127) == 0 && rows >= 2) {
     const gfx1250_TDM_GROUP1 g1 = CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, rows);
-    CclTdmIssueLoad(ldsTile, src, g1);
+    CclTdmIssueLoadSys(ldsTile, src, g1);
     __builtin_amdgcn_s_wait_tensorcnt(0);
     CclTdmIssueStore(dst, ldsTile, g1);
     __builtin_amdgcn_s_wait_tensorcnt(0);
@@ -197,7 +225,7 @@ __device__ __forceinline__ bool CclTdmA2aWarpCopySys(uint32_t* dst, const uint32
   const int rows = static_cast<int>(n / MORI_CCL_TDM_A2A_TILE_W);
   if ((addrBits & 127) == 0 && rows >= 2) {
     const gfx1250_TDM_GROUP1 g1 = CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, rows);
-    CclTdmIssueLoad(ldsTile, src, g1);
+    CclTdmIssueLoadSys(ldsTile, src, g1);
     __builtin_amdgcn_s_wait_tensorcnt(0);
     gfx1250_TDM_GROUP0 g0;
     g0.ldsAddr(reinterpret_cast<uintptr_t>(ldsTile));
@@ -465,8 +493,9 @@ __device__ __forceinline__ void CclTdmA2aCopyOverlapped(
       CclTdmA2aWaitPeer(words + (srcPe * tileStride + tile) * kCclTdmA2aWordGap, call, myPe,
                         static_cast<int>(srcPe));
     }
-    // Another GPU wrote the tile, which an agent-scope acquire does not cover.
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    if (CclTdmA2aLanesRead(chunk4, out4, 0, np)) {
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    }
     const size_t at = srcPe * chunk4 + off;
     CclTdmA2aWarpCopy(out4 + at, from + at, n, ldsTile, laneId, waveSize);
   }
@@ -704,8 +733,9 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
                       call, myPe, laneId);
   }
   __syncthreads();
-  // Other GPUs wrote the tiles, which an agent-scope acquire does not cover.
-  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+  if (CclTdmA2aLanesRead(chunk4, res4, 0, np)) {
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+  }
 
   if (from == nullptr) return;
   // Every peer wrote straight into the output: nothing landed in the transit half, and walking
@@ -809,9 +839,9 @@ __device__ __forceinline__ uint32_t* CclTdmArSumPiece(const uint32_t* own, const
   const bool tdm = ((reinterpret_cast<uintptr_t>(land + off) | (region * 4)) & 127) == 0 &&
                    width <= slot && np >= 2;
   if (tdm) {
-    CclTdmIssueLoad(ldsTile, land + off,
-                    CclTdmShapeRows(static_cast<int>(width), static_cast<int>(np),
-                                    static_cast<uint32_t>(region)));
+    CclTdmIssueLoadSys(ldsTile, land + off,
+                       CclTdmShapeRows(static_cast<int>(width), static_cast<int>(np),
+                                       static_cast<uint32_t>(region)));
   }
   uint32_t* const res = tdm ? ldsTile + me * width : ldsTile;
   // A piece of whole batches of kRows rows of 16 bytes a lane (8 rows with 4 ranks on wave32):
@@ -972,8 +1002,9 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
           myPe, laneId);
     }
     __syncthreads();
-    // Other GPUs wrote the tiles, which an agent-scope acquire does not cover.
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    }
   }
 
   while (true) {
@@ -994,8 +1025,9 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
             words + (static_cast<size_t>(laneId) * tileStride + tile) * kCclTdmA2aWordGap, call,
             myPe, laneId);
       }
-      // Other GPUs wrote the tile, which an agent-scope acquire does not cover.
-      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      }
     }
     const size_t m = p + slot <= n ? slot : n - p;
     uint32_t* const sum = CclTdmArSumPiece(own, land, region, me, np, off + p, m, slot, ldsTile,
@@ -1011,7 +1043,7 @@ __device__ __forceinline__ void CclTdmWideLoad(uint32_t* lds, const uint32_t* sr
   size_t done = 0;
   const int rows = static_cast<int>(n / MORI_CCL_TDM_A2A_TILE_W);
   if ((reinterpret_cast<uintptr_t>(src) & 127) == 0 && rows >= 2) {
-    CclTdmIssueLoad(lds, src, CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, rows));
+    CclTdmIssueLoadSys(lds, src, CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, rows));
     done = static_cast<size_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
   }
   for (size_t i = done + laneId; i < n; i += waveSize) lds[i] = src[i];
@@ -1157,8 +1189,9 @@ __device__ __forceinline__ void CclTdmWide(
       size_t i = tile * np;
       while ((rotate ? (i + i / grid) % np : i % np) != me) ++i;
       if (laneId == 0) landed(s, i);
-      // Another GPU wrote the tile, which an agent-scope acquire does not cover.
-      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      }
       CclTdmA2aWarpCopy(res4 + s * chunk4 + off, land + s * region + off, n, ldsTile, laneId,
                         waveSize);
     }
@@ -1229,8 +1262,9 @@ __device__ __forceinline__ void CclTdmWide(
         size_t i = u * span / pieces * np;
         while ((rotate ? (i + i / grid) % np : i % np) != me) ++i;
         if (peerLane) landed(static_cast<size_t>(laneId), i);
-        // Other GPUs wrote the tile, which an agent-scope acquire does not cover.
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+        if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
+          __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+        }
         for (size_t q = 0; q < span; ++q) {
           size_t at = 0;
           const size_t m = piece(u * span + q, at);
@@ -1268,8 +1302,9 @@ __device__ __forceinline__ void CclTdmWide(
             words + static_cast<size_t>(laneId) * tileStride * kCclTdmA2aWordGap + slotWord, call,
             myPe, laneId);
       }
-      // Other GPUs wrote the pieces, which an agent-scope acquire does not cover.
-      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      }
       for (size_t j = 0; !direct && j < take; ++j) {
         size_t at = 0;
         const size_t n = unit((r * batch + j) * stride + mineFirst, at);
@@ -1309,8 +1344,9 @@ __device__ __forceinline__ void CclTdmWide(
     size_t i = tile * np;
     while ((rotate ? (i + i / grid) % np : i % np) != me) ++i;
     if (peerLane) landed(static_cast<size_t>(laneId), i);
-    // Other GPUs wrote the tile, which an agent-scope acquire does not cover.
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    }
     const size_t m = p + slot <= n ? slot : n - p;
     uint32_t* const sum = CclTdmArSumPiece(own, land, region, me, np, off + p, m, slot, ldsTile,
                                            kind, laneId, waveSize);
