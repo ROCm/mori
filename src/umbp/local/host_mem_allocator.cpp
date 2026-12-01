@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -321,9 +322,126 @@ bool TryBuildHugepageFlags(size_t hugepage_size, int* out_flags) {
   return true;
 }
 
+// UMBP_HOST_USE_THP=1: back plain anonymous buffers with transparent
+// hugepages (madvise(MADV_HUGEPAGE) on a 2 MiB-aligned mapping), so
+// registration sees 2 MiB pages without a vm.nr_hugepages reservation.
+// Opt-in: THP by default regressed fill speed on hosts with fragmented
+// memory (#679 reverted in #687).
+constexpr size_t kThpSize = 2ULL * 1024 * 1024;
+
+bool ThpRequested() {
+  const char* v = std::getenv("UMBP_HOST_USE_THP");
+  if (v == nullptr) return false;
+  const std::string s(v);
+  return s == "1" || s == "true" || s == "TRUE" || s == "yes" || s == "on";
+}
+
+// Bytes of [ptr, ptr + size) backed by THP, from /proc/self/smaps.  Adjacent
+// anonymous mappings can merge into one VMA, so a partly huge VMA is only
+// credited with the huge bytes that cannot lie outside our range, a lower
+// bound (under-reporting falls back to 4 KiB pages).  nullopt when smaps is
+// unreadable.
+std::optional<size_t> ThpBackedBytes(void* ptr, size_t size) {
+  std::ifstream smaps("/proc/self/smaps");
+  if (!smaps.is_open()) return std::nullopt;
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
+  const uintptr_t end = begin + size;
+  size_t backed = 0;
+  bool in_range = false;
+  uintptr_t vma_begin = 0, vma_end = 0;
+  std::string line;
+  while (std::getline(smaps, line)) {
+    // VMA headers ("lo-hi perms ...") are the only lines whose first token
+    // does not end in ':'.
+    const std::string first = line.substr(0, line.find(' '));
+    if (!first.empty() && first.back() != ':') {
+      const size_t dash = first.find('-');
+      if (dash == std::string::npos) continue;
+      // strtoull, not stoull: the allocator must not throw.
+      vma_begin = std::strtoull(first.c_str(), nullptr, 16);
+      vma_end = std::strtoull(first.c_str() + dash + 1, nullptr, 16);
+      in_range = vma_begin < end && vma_end > begin;
+      continue;
+    }
+    if (!in_range || line.rfind("AnonHugePages:", 0) != 0) continue;
+    std::istringstream field(line.substr(sizeof("AnonHugePages:") - 1));
+    size_t kib = 0;
+    field >> kib;
+    const size_t vma_huge = kib * 1024;
+    const size_t overlap =
+        std::min<uintptr_t>(end, vma_end) - std::max<uintptr_t>(begin, vma_begin);
+    const size_t outside = (vma_end - vma_begin) - overlap;
+    if (vma_huge > outside) backed += std::min<size_t>(vma_huge - outside, overlap);
+  }
+  return backed;
+}
+
+HostBufferHandle AllocAnonymousThp(size_t size, const HostBufferOptions& opts) {
+  HostBufferHandle handle;
+  const std::optional<size_t> mapped_size = AlignUpChecked(size, kThpSize);
+  if (!mapped_size.has_value() || *mapped_size > std::numeric_limits<size_t>::max() - kThpSize) {
+    return handle;
+  }
+
+  // mmap only guarantees base-page alignment: over-map by one hugepage and
+  // trim, so every 2 MiB of the buffer can be a single PMD mapping.
+  const size_t reserve = *mapped_size + kThpSize;
+  void* raw = mmap(nullptr, reserve, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  if (raw == MAP_FAILED) return handle;
+  const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
+  const uintptr_t aligned = (raw_addr + kThpSize - 1) & ~(kThpSize - 1);
+  const size_t head = aligned - raw_addr;
+  const size_t tail = reserve - head - *mapped_size;
+  if (head > 0) munmap(raw, head);
+  if (tail > 0) munmap(reinterpret_cast<void*>(aligned + *mapped_size), tail);
+  void* ptr = reinterpret_cast<void*>(aligned);
+
+  // Must precede the first fault (mbind does not fault; prefault does).
+  if (madvise(ptr, *mapped_size, MADV_HUGEPAGE) != 0) {
+    const int err = errno;
+    MORI_UMBP_WARN("HostMemAllocator: madvise(MADV_HUGEPAGE) failed ({}: {}); using 4 KiB pages",
+                   err, std::strerror(err));
+  }
+
+  handle.ptr = ptr;
+  handle.requested_size = size;
+  handle.mapped_size = *mapped_size;
+  handle.actual_backing = HostBufferBacking::kAnonymous;
+  handle.actual_alignment = GetPageSize();
+  ApplyPostMappingPolicies(handle, opts);
+  if (!handle.valid()) return handle;
+
+  const std::optional<size_t> backed = ThpBackedBytes(handle.ptr, handle.mapped_size);
+  if (backed.has_value() && *backed >= handle.mapped_size) {
+    // Every PMD is huge: registration may treat the buffer as 2 MiB pages.
+    handle.actual_alignment = kThpSize;
+    MORI_UMBP_INFO("HostMemAllocator: THP buffer size={} fully backed by 2 MiB pages",
+                   handle.mapped_size);
+  } else {
+    MORI_UMBP_WARN(
+        "HostMemAllocator: THP buffer size={} only {} bytes ({:.1f}%) backed by 2 MiB pages; "
+        "reporting 4 KiB pages. Free memory is fragmented (page cache or long uptime): drop "
+        "caches / compact memory before starting, or reserve hugetlb pages "
+        "(UMBP_DRAM_USE_HUGEPAGES=1)",
+        handle.mapped_size, backed.value_or(0),
+        backed.has_value() ? 100.0 * static_cast<double>(*backed) / handle.mapped_size : 0.0);
+  }
+  // Everything is faulted in; stop khugepaged from collapsing the 4 KiB
+  // remainder later, which would remap pages under a live GPU/NIC
+  // registration.  Existing huge mappings are kept.
+  (void)madvise(handle.ptr, handle.mapped_size, MADV_NOHUGEPAGE);
+  return handle;
+}
+
 HostBufferHandle AllocAnonymous(size_t size, const HostBufferOptions& opts) {
   HostBufferHandle handle;
   if (size == 0) return handle;
+  // A buffer under one hugepage cannot hold one; keep it at base pages
+  // rather than round it up to 2 MiB.  THP also needs prefault: only then is
+  // coverage verified and MADV_NOHUGEPAGE applied before registration, and a
+  // lazy buffer (e.g. the per-Get re-cache copy) would otherwise compact on
+  // its hot path for no registration benefit.
+  if (size >= kThpSize && opts.prefault && ThpRequested()) return AllocAnonymousThp(size, opts);
 
   const size_t page_size = GetPageSize();
   const std::optional<size_t> mapped_size = AlignUpChecked(size, page_size);

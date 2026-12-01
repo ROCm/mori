@@ -27,7 +27,9 @@
 #include <dirent.h>
 #include <linux/mempolicy.h>
 #include <sched.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #endif
 
 // The checks below are plain asserts; keep them live in Release test builds.
@@ -36,6 +38,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -127,6 +130,88 @@ void TestAnonymousAllocFreeRoundTrip() {
   assert(handle.actual_backing == HostBufferBacking::kAnonymous);
   assert(handle.actual_alignment == GetPageSize());
   std::printf("    PASS\n");
+}
+
+void TestAnonymousThpWhenEnabled() {
+  std::printf("  AnonymousThpWhenEnabled...\n");
+  setenv("UMBP_HOST_USE_THP", "1", 1);
+  HostMemAllocator allocator;
+  HostBufferOptions opts;
+  opts.backing = HostBufferBacking::kAnonymous;
+
+  // Not a hugepage multiple: the mapping still rounds to whole 2 MiB pages.
+  constexpr size_t bytes = (64ULL << 20) + 12345;
+  auto handle = allocator.Alloc(bytes, opts);
+  assert(handle.valid());
+  assert(handle.requested_size == bytes);
+  assert(handle.actual_backing == HostBufferBacking::kAnonymous);
+  assert(handle.mapped_size == AlignUp(bytes, kHugepage2Mb));
+  assert(reinterpret_cast<uintptr_t>(handle.ptr) % kHugepage2Mb == 0);
+  // 2 MiB is reported only when smaps showed every PMD huge.
+  assert(handle.actual_alignment == kHugepage2Mb || handle.actual_alignment == GetPageSize());
+  TouchRange(handle);
+  const bool full = handle.actual_alignment == kHugepage2Mb;
+  allocator.Free(handle);
+  assert(!handle.valid());
+
+  // A lazy buffer (e.g. the per-Get re-cache copy) stays on base pages.
+  opts.prefault = false;
+  constexpr size_t lazy_bytes = 4 * kHugepage2Mb + 12345;
+  auto lazy = allocator.Alloc(lazy_bytes, opts);
+  assert(lazy.valid());
+  assert(lazy.mapped_size == AlignUp(lazy_bytes, GetPageSize()));
+  assert(lazy.actual_alignment == GetPageSize());
+  TouchRange(lazy);
+  allocator.Free(lazy);
+  opts.prefault = true;
+
+  // Accepted spellings match the other UMBP bool env vars.
+  setenv("UMBP_HOST_USE_THP", "true", 1);
+  auto spelled = allocator.Alloc(bytes, opts);
+  assert(spelled.valid());
+  assert(spelled.mapped_size == AlignUp(bytes, kHugepage2Mb));
+  allocator.Free(spelled);
+
+  unsetenv("UMBP_HOST_USE_THP");
+  auto plain = allocator.Alloc(bytes, opts);
+  assert(plain.valid());
+  assert(plain.actual_alignment == GetPageSize());
+  assert(plain.mapped_size == AlignUp(bytes, GetPageSize()));
+  allocator.Free(plain);
+  std::printf("    PASS (%s)\n", full ? "fully THP-backed" : "partial THP coverage on this host");
+}
+
+void TestThpShortfallReportsBasePages() {
+  std::printf("  ThpShortfallReportsBasePages...\n");
+#if defined(__linux__) && defined(PR_SET_THP_DISABLE)
+  // THP off for one process stands in for a host with no free 2 MiB blocks:
+  // the buffer must still come back, on base pages and reported as such.
+  const pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) _exit(77);
+    setenv("UMBP_HOST_USE_THP", "1", 1);
+    HostMemAllocator allocator;
+    auto handle = allocator.Alloc(8 * kHugepage2Mb, HostBufferOptions{});
+    const bool ok = handle.valid() && handle.actual_alignment == GetPageSize() &&
+                    handle.mapped_size == 8 * kHugepage2Mb &&
+                    reinterpret_cast<uintptr_t>(handle.ptr) % kHugepage2Mb == 0;
+    if (handle.valid()) TouchRange(handle);
+    allocator.Free(handle);
+    _exit(ok ? 0 : 1);
+  }
+  int status = 0;
+  assert(waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    std::printf("    SKIPPED (PR_SET_THP_DISABLE unavailable)\n");
+    return;
+  }
+  assert(WEXITSTATUS(status) == 0);
+  std::printf("    PASS\n");
+#else
+  std::printf("    SKIPPED (no PR_SET_THP_DISABLE)\n");
+#endif
 }
 
 void TestAnonymousHugetlbWhenAvailable() {
@@ -477,6 +562,8 @@ void TestNumaFailureAndParallelPrefault() {
 int main() {
   std::printf("=== test_host_mem_allocator ===\n");
   TestAnonymousAllocFreeRoundTrip();
+  TestAnonymousThpWhenEnabled();
+  TestThpShortfallReportsBasePages();
   TestAnonymousHugetlbWhenAvailable();
   TestHugetlbFallsBackToAnonymous();
   TestNumaBindingActuallyBinds();
