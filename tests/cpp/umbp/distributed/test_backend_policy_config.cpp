@@ -158,8 +158,11 @@ TEST(BackendPolicyConfig, ParsesAndLowersShippedExample) {
   EXPECT_EQ(output.logical_tiers[1].members[1].backend_name, "ssd_a");
   EXPECT_EQ(output.logical_tiers[1].members[1].weight, 30u);
   EXPECT_EQ(output.logical_tiers[1].trigger, PoolOffloadTrigger::kWatermark);
-  EXPECT_DOUBLE_EQ(output.logical_tiers[1].high_watermark, 0.9);
-  EXPECT_DOUBLE_EQ(output.logical_tiers[1].low_watermark, 0.7);
+  EXPECT_EQ(output.logical_tiers[1].high_watermark, std::optional<double>(0.9));
+  EXPECT_EQ(output.logical_tiers[1].low_watermark, std::optional<double>(0.7));
+  // "cold" sets no band, so its SSD keeps the band of its layout.
+  EXPECT_FALSE(output.logical_tiers[2].high_watermark.has_value());
+  EXPECT_FALSE(output.logical_tiers[2].low_watermark.has_value());
 
   EXPECT_EQ(output.logical_tiers[2].promote_trigger, PoolPromoteTrigger::kOnRead);
   EXPECT_EQ(output.logical_tiers[2].promote_mode, PoolTransitionMode::kCopy);

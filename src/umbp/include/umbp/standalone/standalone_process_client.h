@@ -40,6 +40,10 @@
 
 namespace mori::umbp::standalone {
 
+// Sets the environment of the server process that the client starts.  The
+// child calls it after fork().  It is public only for tests.
+void ExportServerEnv(const UMBPConfig& config, const std::string& address);
+
 class StandaloneProcessClient : public IUMBPClient {
  public:
   explicit StandaloneProcessClient(const UMBPConfig& config);

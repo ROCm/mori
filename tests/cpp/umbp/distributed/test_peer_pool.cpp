@@ -795,6 +795,28 @@ TEST(TieredPlacementPolicy, AdvertisesLowestMinObjectSizePerTier) {
   EXPECT_EQ(ssd_only.graph->CapacitySnapshot().begin()->second.min_object_bytes, 64u << 10);
 }
 
+TEST(TieredPlacementPolicy, RecordsWhetherThePolicySetTheBand) {
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("ssd", std::make_unique<MockBackend>(TierType::SSD)));
+  LogicalTierConfig unset{{{"ssd", 1}}};
+  LogicalTierConfig set = unset;
+  set.low_watermark = 0.5;
+  auto plain = LogicalTierGraph::Compile({unset}, registry);
+  auto banded = LogicalTierGraph::Compile({set}, registry);
+  ASSERT_TRUE(plain.ok() && banded.ok());
+  // No band: the default band for offload, and PoolClient leaves an SSD
+  // member on its own band.
+  const auto& a = plain.graph->NodeAt(0);
+  EXPECT_FALSE(a.watermarks_set);
+  EXPECT_DOUBLE_EQ(a.high_watermark, 0.9);
+  EXPECT_DOUBLE_EQ(a.low_watermark, 0.7);
+  // One value set: the tier's band, with the default for the other value.
+  const auto& b = banded.graph->NodeAt(0);
+  EXPECT_TRUE(b.watermarks_set);
+  EXPECT_DOUBLE_EQ(b.high_watermark, 0.9);
+  EXPECT_DOUBLE_EQ(b.low_watermark, 0.5);
+}
+
 TEST(TieredPlacementPolicy, RejectsTierGraphWithoutTransferEngine) {
   BackendRegistry registry;
   ASSERT_TRUE(registry.Register("only", std::make_unique<MockBackend>(TierType::DRAM)));
@@ -2055,6 +2077,60 @@ TEST(PeerPoolLocalEviction, NeverDeletesWhatAWatermarkOffloadWouldMove) {
     EXPECT_TRUE(registry.Get("hot")->Contains(key) || registry.Get("cold")->Contains(key))
         << key << " was deleted although the cold tier had room for it";
   }
+}
+
+// A medium far under its high watermark that reports a contiguous need, as
+// an offset_allocator SSD does after a refused write.  An eviction clears the
+// need, as it does in SSDTier.
+class ContiguousNeedBackend final : public MockBackend {
+ public:
+  ContiguousNeedBackend() : MockBackend(TierType::DRAM) {}
+  TierCapacity Capacity() const override {
+    TierCapacity cap;
+    cap.total_bytes = 1000;
+    cap.available_bytes = 900;  // 10% used
+    cap.contiguous_need_bytes = need.load();
+    return cap;
+  }
+  std::vector<EvictionOffer> EvictionCandidates(size_t /*max_count*/) override {
+    std::vector<EvictionOffer> offers;
+    for (const char* key : {"k0", "k1", "k2", "k3"}) {
+      if (Contains(key)) offers.push_back({key, 300});
+    }
+    return offers;
+  }
+  std::vector<EvictResult> Evict(const std::vector<std::string>& keys) override {
+    need = 0;
+    return MockBackend::Evict(keys);
+  }
+  std::atomic<uint64_t> need{0};
+};
+
+TEST(PeerPoolLocalEviction, AContiguousNeedGetsOnePassUnderTheHighWatermark) {
+  BackendRegistry registry;
+  auto owned = std::make_unique<ContiguousNeedBackend>();
+  auto* backend = owned.get();
+  ASSERT_TRUE(registry.Register("dram", std::move(owned)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+  for (int i = 0; i < 4; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(backend), 0.9, 0.5));
+
+  // No need, 10% used: no pass.
+  for (int pass = 0; pass < 3; ++pass) pool.RunLocalEvictionOnceForTest();
+  EXPECT_EQ(pool.LocalEvictionStats().rounds, 0u);
+  EXPECT_EQ(backend->OwnedKeyCount(), 4u);
+
+  // A need: one pass, one batch.  The batch covers the band from full to the
+  // low watermark (500 B): two keys of 300 B.  The need is then clear, so
+  // later passes do nothing.
+  backend->need = 64;
+  for (int pass = 0; pass < 3; ++pass) pool.RunLocalEvictionOnceForTest();
+  EXPECT_EQ(pool.LocalEvictionStats().rounds, 1u);
+  EXPECT_EQ(pool.LocalEvictionStats().keys, 2u);
+  EXPECT_FALSE(backend->Contains("k0"));
+  EXPECT_FALSE(backend->Contains("k1"));
+  EXPECT_TRUE(backend->Contains("k2"));
+  EXPECT_TRUE(backend->Contains("k3"));
 }
 
 TEST(PeerPoolLocalEviction, RejectsBadConfigAndLeavesAnUnorderedMediumAlone) {

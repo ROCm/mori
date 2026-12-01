@@ -71,12 +71,12 @@ void Writer::BuildPrefix(const std::string& key, size_t size, PreparedRecord* ou
 }
 
 bool Writer::Reserve(const std::string& key, size_t size, Meta* segment_meta, Index& index,
-                     PreparedRecord* out) const {
+                     PreparedRecord* out, std::optional<uint64_t> at) const {
   if (!segment_meta || !out) return false;
   if (out->record.size() < sizeof(RecordHeader)) return false;  // Build() not run
 
   if (!index.PrepareWrite(key, size, key.size(), out->crc32, segment_meta, &out->reservation,
-                          out->crc_valid))
+                          out->crc_valid, at))
     return false;
 
   // Patch the one header field the reservation produces, in place, instead of

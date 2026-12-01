@@ -73,12 +73,19 @@ struct LogicalTierBackendConfig {
   uint64_t min_object_bytes = 0;
 };
 
+// A tier band that the policy does not set.
+inline constexpr double kDefaultTierHighWatermark = 0.9;
+inline constexpr double kDefaultTierLowWatermark = 0.7;
+
 struct LogicalTierConfig {
   std::vector<LogicalTierBackendConfig> members;
   std::vector<std::string> offload_to;
   PoolOffloadTrigger trigger = PoolOffloadTrigger::kOnEvict;
-  double high_watermark = 0.9;
-  double low_watermark = 0.7;
+  // Unset: kDefaultTierHighWatermark / kDefaultTierLowWatermark.  If the
+  // policy sets neither, an SSD member evicts at its own band
+  // (UMBPSsdConfig::EffectiveWatermarks), which follows its layout.
+  std::optional<double> high_watermark;
+  std::optional<double> low_watermark;
   std::string name;
   bool entry = false;
   PoolPromoteTrigger promote_trigger = PoolPromoteTrigger::kNever;

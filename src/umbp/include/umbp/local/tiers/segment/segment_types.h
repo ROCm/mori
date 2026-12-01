@@ -75,6 +75,7 @@ struct WriteReservation {
   KeyMeta previous_meta;
   uint64_t record_offset = 0;
   uint64_t previous_write_offset = 0;
+  bool placed = false;  // at a caller-allocated offset, not appended
 };
 
 }  // namespace mori::umbp::segment
