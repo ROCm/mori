@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-IO Introduction &mdash; MORI development (a6b9a61b) documentation</title>
+  <title>MORI-IO Introduction &mdash; MORI development (76c57570) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=8d83a7fd"></script>
+      <script src="_static/documentation_options.js?v=beb02d88"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -87,6 +87,13 @@
 <li class="toctree-l2"><a class="reference internal" href="#python-api-quick-reference">Python API Quick Reference</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#example-basic-read-write">Example: Basic Read/Write</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#environment-configuration">Environment &amp; Configuration</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#sharing-nics-with-mori-ep">Sharing NICs with MoRI EP</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#check-first">Check first</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#settings">Settings</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#measured">Measured</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#counters">Counters</a></li>
+</ul>
+</li>
 <li class="toctree-l2"><a class="reference internal" href="#known-issues">Known Issues</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="#ainic-firmware-retransmitted-rdma-reads-lose-data-or-fail-the-qp">AINIC firmware: retransmitted RDMA READs lose data or fail the QP</a></li>
 </ul>
@@ -167,6 +174,7 @@
 <li><p><a class="reference internal" href="#python-api-quick-reference">Python API Quick Reference</a></p></li>
 <li><p><a class="reference internal" href="#example-basic-read-write">Example: Basic Read/Write</a></p></li>
 <li><p><a class="reference internal" href="#environment-configuration">Environment &amp; Configuration</a></p></li>
+<li><p><a class="reference internal" href="#sharing-nics-with-mori-ep">Sharing NICs with MoRI EP</a></p></li>
 <li><p><a class="reference internal" href="#known-issues">Known Issues</a></p></li>
 <li><p><a class="reference internal" href="#simulation-mode">Simulation Mode</a></p></li>
 <li><p><a class="reference internal" href="#profiling-mori-io-with-roctx-markers">Profiling MORI-IO with ROCTX Markers</a></p></li>
@@ -443,13 +451,13 @@ in logs; when another backend is selected, an INFO log gives the Fabric reason a
 <td><p>WRs per <code class="docutils literal notranslate"><span class="pre">ibv_post_send</span></code> chain (default <code class="docutils literal notranslate"><span class="pre">-1</span></code> = auto). Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_POST_BATCH_SIZE</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.num_worker_threads</span></code></p></td>
-<td><p>Worker threads for batch posting (default <code class="docutils literal notranslate"><span class="pre">1</span></code>; ignored when chunking / multi-NIC forces inline posting). Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_NUM_WORKER_THREADS</span></code></p></td>
+<td><p>Worker threads for batch posting (default <code class="docutils literal notranslate"><span class="pre">1</span></code>; ignored when multi-NIC forces inline posting, and for chunked transfers from host memory). Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_NUM_WORKER_THREADS</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.enable_notification</span></code></p></td>
 <td><p>Enable target-side completion notifications (default <code class="docutils literal notranslate"><span class="pre">True</span></code>). Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_ENABLE_NOTIFICATION</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.enable_transfer_chunking</span></code></p></td>
-<td><p>Split a large single transfer into <code class="docutils literal notranslate"><span class="pre">chunk_bytes</span></code> chunks pipelined across QPs (default <code class="docutils literal notranslate"><span class="pre">False</span></code>). Lifts single-transfer bandwidth from single-outstanding (~28 GB/s) to NIC line rate. Forces single-thread inline posting (ignores <code class="docutils literal notranslate"><span class="pre">num_worker_threads</span></code>). Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_ENABLE_CHUNKING</span></code></p></td>
+<td><p>Split a large single transfer into <code class="docutils literal notranslate"><span class="pre">chunk_bytes</span></code> chunks pipelined across QPs (default <code class="docutils literal notranslate"><span class="pre">False</span></code>). Lifts single-transfer bandwidth from single-outstanding (~28 GB/s) to NIC line rate. With <code class="docutils literal notranslate"><span class="pre">num_worker_threads</span></code> &gt; 1 and GPU memory on the initiator, the worker threads post the chunks and segments are not merged; otherwise posting is inline. Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_ENABLE_CHUNKING</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.chunk_bytes</span></code></p></td>
 <td><p>Chunk size when chunking is on (default <code class="docutils literal notranslate"><span class="pre">65536</span></code> = 64 KB). Messages ≤ this are unchanged. Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_CHUNK_BYTES</span></code></p></td>
@@ -459,6 +467,12 @@ in logs; when another backend is selected, an INFO log gives the Fabric reason a
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig.num_nics_per_transfer</span></code></p></td>
 <td><p>Stripe a transfer across this many NICs (default <code class="docutils literal notranslate"><span class="pre">1</span></code>). Adaptive by memory type: GPU memory stays single-NIC (PCIe-bound); host memory stripes across NUMA-local NICs. Env: <code class="docutils literal notranslate"><span class="pre">MORI_IO_NUM_NICS_PER_TRANSFER</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_TC</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_IO_SL</span></code></p></td>
+<td><p>Traffic class (the IP TOS byte, DSCP × 4) and service level of the QPs on MORI’s ibverbs path: MORI-IO’s, and EP / shmem / CCO’s when they run over it. Each falls back to <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_TC</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_SL</span></code> (EP’s) when unset, so by default IO shares EP’s class; with neither set, the device default class and SL <code class="docutils literal notranslate"><span class="pre">0</span></code>. Each side sends with its own QPs’ values: set them in the processes on both sides. Invalid values are ignored without a warning. <code class="docutils literal notranslate"><span class="pre">MORI_IO_TC_DISABLE=1</span></code> leaves the traffic class to the device default. See <a class="reference internal" href="#sharing-nics-with-mori-ep">Sharing NICs with MoRI EP</a>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_MAX_SEND_WR</span></code></p></td>
+<td><p>SQ depth of each IO QP in WRs (default <code class="docutils literal notranslate"><span class="pre">8192</span></code>, capped by the device; 32767 on ionic). A QP keeps at most this many WRs posted, and the transfers to one peer share its QPs: a post that finds the SQ full waits for completions, up to <code class="docutils literal notranslate"><span class="pre">MORI_IO_SQ_BACKOFF_TIMEOUT_US</span></code> (default 5 s), then fails the transfer. The post batch (<code class="docutils literal notranslate"><span class="pre">post_batch_size</span></code>) is clamped to it. It bounds the bytes in flight per peer: QPs per transfer × depth × WR size.</p></td>
 </tr>
 <tr class="row-even"><td><p>RC retry budget</p></td>
 <td><p>The RC QP retry attributes applied at RTS, bounded so an out-of-range value is ignored rather than failing QP setup. <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_TIMEOUT</span></code> (0–31, default <code class="docutils literal notranslate"><span class="pre">14</span></code>; local ACK timeout = <code class="docutils literal notranslate"><span class="pre">4.096us</span> <span class="pre">*</span> <span class="pre">2^timeout</span></code>; <code class="docutils literal notranslate"><span class="pre">0</span></code> disables it and lets an unresponsive peer stall indefinitely), <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_RETRY_CNT</span></code> (0–7, default <code class="docutils literal notranslate"><span class="pre">7</span></code>), <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_RNR_RETRY</span></code> (0–7, default <code class="docutils literal notranslate"><span class="pre">7</span></code>; <code class="docutils literal notranslate"><span class="pre">7</span></code> = retry RNR NAKs forever), <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_MIN_RNR_TIMER</span></code> (0–31, default <code class="docutils literal notranslate"><span class="pre">12</span></code>; IB-spec RNR NAK backoff). Each also honors a transport-wide <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_QP_*</span></code> fallback (e.g. <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_QP_TIMEOUT</span></code>) that tunes the shmem/CCO QPs sharing this path. The <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_*</span></code> name wins whenever it is set, including when its value is out of range — an invalid IO-specific value falls back to the built-in default, never to the <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_QP_*</span></code> value.</p></td>
@@ -486,6 +500,253 @@ in logs; when another backend is selected, an INFO log gives the Fabric reason a
 <p>UMBP (the upper-layer cache pool) exposes a separate set of runtime-tunable
 env vars for distributed master / pool client / SPDK proxy timing. Those are
 out of scope for MORI-IO; see <a class="reference external" href="https://github.com/ROCm/mori/blob/main/src/umbp/doc/runtime-env-vars.md"><code class="docutils literal notranslate"><span class="pre">src/umbp/doc/runtime-env-vars.md</span></code></a>.</p>
+</section>
+<section id="sharing-nics-with-mori-ep">
+<h2>Sharing NICs with MoRI EP<a class="headerlink" href="#sharing-nics-with-mori-ep" title="Link to this heading"></a></h2>
+<p>When MORI-IO moves KV cache over the NICs that MoRI EP uses (prefill to decode in PD disaggregation, a KV store
+feeding the decode nodes), EP can slow down although the NICs are far from busy on average. A transfer leaves at
+line rate; when it sits in EP’s queue on the switch port toward the receiving node, the EP packets behind it wait,
+and so does every decode step it overlaps. What decides this is how many bytes are in flight, not the average
+bandwidth.</p>
+<section id="check-first">
+<h3>Check first<a class="headerlink" href="#check-first" title="Link to this heading"></a></h3>
+<ol class="arabic simple">
+<li><p><strong>The traffic class of each QP.</strong> EP over IBGDA (the default) uses <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_TC</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_SL</span></code>. MORI-IO uses
+<code class="docutils literal notranslate"><span class="pre">MORI_IO_TC</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_IO_SL</span></code>, each falling back to its <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_*</span></code> counterpart, so by default KV is in EP’s class.
+EP, shmem and CCO read <code class="docutils literal notranslate"><span class="pre">MORI_IO_TC</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_IO_SL</span></code> too when they run over the ibverbs path
+(<code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_HOST_PROXY=1</span></code>, <code class="docutils literal notranslate"><span class="pre">ccoProxy</span></code>, the KIWI dispatch / combine). A process with none of these set sends with
+the device default class. TC values are the IP TOS byte, DSCP × 4; an invalid value is ignored without a warning.
+With <code class="docutils literal notranslate"><span class="pre">MORI_APP_LOG_LEVEL=info</span></code> QPs log what they got: <code class="docutils literal notranslate"><span class="pre">ibverbs</span> <span class="pre">attr.ah_attr.sl:...</span> <span class="pre">traffic_class:...</span></code> on the
+ibverbs path, <code class="docutils literal notranslate"><span class="pre">ionic</span> <span class="pre">attr...</span></code> on ionic’s IBGDA path.</p></li>
+<li><p><strong>What the classes are on this cluster.</strong> The DSCP to priority map, the PFC no-drop (lossless) priorities and the
+scheduling weights, on the NICs (<code class="docutils literal notranslate"><span class="pre">nicctl</span> <span class="pre">show</span> <span class="pre">qos</span></code> on ionic, <code class="docutils literal notranslate"><span class="pre">mlnx_qos</span> <span class="pre">-i</span> <span class="pre">&lt;netdev&gt;</span></code> on mlx5) and on the switches,
+which must agree. It differs between clusters. On ionic, <code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">setup</span></code> maps every DSCP to priority 0 (lossy), then
+DSCP 26 to priority 3, the one lossless class, and DSCP 48 to priority 6 for CNPs; on mlx5 it sets only DSCP 26 and
+keeps the other mappings. Running <code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">setup</span></code>, also as <code class="docutils literal notranslate"><span class="pre">source</span> <span class="pre">$(mori</span> <span class="pre">setup</span> <span class="pre">--path)</span></code>, reconfigures the NICs with
+sudo; on a configured cluster take <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_TC</span></code> (the lossless DSCP × 4) and <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_SL</span></code> (its priority) from
+the QoS shown instead.</p></li>
+<li><p><strong>Whether KV delays EP.</strong> While KV runs, the receiving node’s ECN-marked packets rise (<code class="docutils literal notranslate"><span class="pre">rx_rdma_ecn_pkts</span></code>, counted
+per port over all queues), so do the CNPs at the nodes sending to it (<code class="docutils literal notranslate"><span class="pre">rx_rdma_cnp_pkts</span></code>), and the decode steps,
+or the dispatch / combine kernels, that a KV burst overlaps take longer. Compare per step: with a quarter of the KV
+of the first table below, the average rose by 0.3% while the 4 of 19 steps a burst overlapped took 6% to 18%
+longer. NIC byte counters do not show it, since EP sends the same bytes over longer steps.</p></li>
+</ol>
+</section>
+<section id="settings">
+<h3>Settings<a class="headerlink" href="#settings" title="Link to this heading"></a></h3>
+<ul>
+<li><p><strong>Nothing</strong>, while transfers stay below line rate per NIC. vLLM’s MoRIIO READ with its defaults (1 QP per
+transfer) peaked at about 230 Gb/s per 400G NIC and did not slow EP. Check again after raising <code class="docutils literal notranslate"><span class="pre">qp_per_transfer</span></code>
+or enabling chunking for more KV bandwidth.</p></li>
+<li><p><strong>A. Bound the bytes in flight</strong>, KV staying in EP’s class. On the side that calls <code class="docutils literal notranslate"><span class="pre">read</span></code> / <code class="docutils literal notranslate"><span class="pre">write</span></code>:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">MORI_IO_ENABLE_CHUNKING</span><span class="o">=</span><span class="m">1</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">MORI_IO_CHUNK_BYTES</span><span class="o">=</span><span class="m">1048576</span><span class="w">   </span><span class="c1"># split segments larger than 1 MiB into 1 MiB WRs</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">MORI_IO_MAX_CHUNKS</span><span class="o">=</span><span class="m">4096</span><span class="w">       </span><span class="c1"># &gt;= the largest transfer / chunk size; the default 64 enlarges the chunks</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">MORI_IO_QP_PER_TRANSFER</span><span class="o">=</span><span class="m">1</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">MORI_IO_QP_MAX_SEND_WR</span><span class="o">=</span><span class="m">2</span><span class="w">      </span><span class="c1"># WRs in flight per QP</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p>The SQ depth counts WRs per QP, and all transfers to one peer share its QPs, so per peer at most QPs per transfer
+× depth × WR size are in flight (2 MiB above); concurrent peers add up. 2 to 4 MiB per peer worked on the
+measured cluster; 4 QPs with depth 4 and 1 MiB chunks (16 MiB) did not help.</p></li>
+<li><p>The depth bounds WRs, not bytes. Chunking splits a WR only where one of its segments is larger than the chunk;
+segments up to the chunk size are posted as they are (inline, adjacent ones merge into WRs of up to 2 segments on
+ionic, 4 elsewhere; through the worker threads, from GPU memory, each segment is its own WR). Work out the WR
+size from the transfer’s segments and set the depth from it: small WRs with a small depth cost throughput.</p></li>
+<li><p>On ionic MORI-IO warns that one QP per transfer is prone to SQ full; that is the intent here. 4 QPs with depth 1
+are the alternative (4 MiB with 1 MiB chunks).</p></li>
+<li><p>A full SQ makes the post wait, up to <code class="docutils literal notranslate"><span class="pre">MORI_IO_SQ_BACKOFF_TIMEOUT_US</span></code>. Builds without the post-batch clamp fail a
+post batch above the depth with <code class="docutils literal notranslate"><span class="pre">SQ</span> <span class="pre">request</span> <span class="pre">exceeds</span> <span class="pre">capacity</span></code>; there, also set <code class="docutils literal notranslate"><span class="pre">MORI_IO_POST_BATCH_SIZE</span></code> and the
+framework’s post batch (vLLM: <code class="docutils literal notranslate"><span class="pre">VLLM_MORIIO_POST_BATCH_SIZE</span></code>) to at most the depth.</p></li>
+<li><p>The cost is the peak rate of one transfer: 28 GB/s per NIC with 2 MiB in flight, 45 GB/s unbounded in a class
+of its own.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_*</span></code> variables override the <code class="docutils literal notranslate"><span class="pre">RdmaBackendConfig</span></code> a framework passes. <code class="docutils literal notranslate"><span class="pre">MORI_IO_LOG_LEVEL=info</span></code> logs the
+resulting config (<code class="docutils literal notranslate"><span class="pre">RdmaBackend</span> <span class="pre">created</span> <span class="pre">with</span> <span class="pre">config</span></code>); its <code class="docutils literal notranslate"><span class="pre">maxSendWr</span></code> is the value passed in, not
+<code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_MAX_SEND_WR</span></code>, so check the depth by its effect.</p></li>
+</ul>
+</li>
+<li><p><strong>B. Give KV its own queue.</strong> Pick a DSCP that the NICs and switches map to another priority than EP’s, and set
+<code class="docutils literal notranslate"><span class="pre">MORI_IO_TC</span></code> to that DSCP × 4 and <code class="docutils literal notranslate"><span class="pre">MORI_IO_SL</span></code> to that priority in the MORI-IO processes on both sides (a READ’s
+data is sent by the side being read). EP over the ibverbs path in the same process would move along with it; use A
+there.
+If the priority is lossy, as DSCP 0 is under <code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">setup</span></code> on ionic:</p>
+<ul class="simple">
+<li><p>Several sources writing one NIC at once (incast) lose packets. Writes recover through NAKs; reads through the
+local ACK timeout, <code class="docutils literal notranslate"><span class="pre">4.096</span> <span class="pre">us</span> <span class="pre">*</span> <span class="pre">2^MORI_IO_QP_TIMEOUT</span></code> per loss (67 ms at the default 14), see the incast table. A
+transfer fails only after <code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_RETRY_CNT</span></code> retries of one packet; none did here.</p></li>
+<li><p>Host-memory receive buffers on the NUMA node away from the NIC lose packets too; in EP’s lossless class they
+trigger PFC and slow EP instead. Keep them on the NIC’s NUMA node.</p></li>
+</ul>
+</li>
+<li><p><strong>A and B together</strong> when several sources write one NIC: no retransmissions, EP +0.7% under 2:1 incast.</p></li>
+<li><p><strong>Not effective.</strong> Pacing that keeps large batches. DCQCN, unless the QPs sit on a DCQCN-enabled profile
+(<code class="docutils literal notranslate"><span class="pre">nicctl</span> <span class="pre">show</span> <span class="pre">dcqcn</span></code>); on the measured cluster they did not, so CNPs flowed and no QP slowed down. Sending KV only
+between decode steps removes the slowdown, but delays every transfer by about one step and fits about 10 GB/s per
+node.</p></li>
+</ul>
+</section>
+<section id="measured">
+<h3>Measured<a class="headerlink" href="#measured" title="Link to this heading"></a></h3>
+<p>MI355X nodes with 8 AMD Pollara 400 NICs each, rail-only RoCE. NIC QoS from <code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">setup</span></code> on ionic: DSCP 26
+lossless with 90% of the DWRR weight, DSCP 0 lossy with 10%, SL 0 throughout (the NICs classify by DSCP); the
+switches marked ECN in DSCP 26’s queue and never in DSCP 0’s. EP: the EP16 MoE decode of vLLM over two nodes, 64
+sequences per rank, steps of about 185 ms of which 56 ms are dispatch and combine, over IBGDA in DSCP 26. Columns:
+the decode step against the stretch before the KV, ECN-marked packets the decode node received, the time of one
+transfer.</p>
+<p>KV written by MORI-IO from a third node into one decode node, 1 GiB on each of 3 NICs per transfer, 6.7 transfers
+per second, 4 QPs per transfer:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>KV posted as</p></th>
+<th class="head"><p>DSCP</p></th>
+<th class="head"><p>Decode step</p></th>
+<th class="head"><p>ECN marks/s</p></th>
+<th class="head"><p>1 GiB transfer p50</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>16 MiB batches, 2 in flight</p></td>
+<td><p>26, EP’s</p></td>
+<td><p>+12.2%</p></td>
+<td><p>64,178</p></td>
+<td><p>32.4 ms</p></td>
+</tr>
+<tr class="row-odd"><td><p>the same</p></td>
+<td><p>0</p></td>
+<td><p>+0.1%</p></td>
+<td><p>0</p></td>
+<td><p>23.8 ms</p></td>
+</tr>
+<tr class="row-even"><td><p>2 MiB batches, 1 in flight</p></td>
+<td><p>26</p></td>
+<td><p>+0.3%</p></td>
+<td><p>11</p></td>
+<td><p>38.2 ms</p></td>
+</tr>
+<tr class="row-odd"><td><p>4 MiB batches, 1 in flight</p></td>
+<td><p>26</p></td>
+<td><p>+0.8%</p></td>
+<td><p>8,119</p></td>
+<td><p>31.6 ms</p></td>
+</tr>
+<tr class="row-even"><td><p>16 MiB batches paced to 25 GB/s per NIC</p></td>
+<td><p>26</p></td>
+<td><p>+10.9%</p></td>
+<td><p>49,722</p></td>
+<td><p>42.6 ms</p></td>
+</tr>
+</tbody>
+</table>
+<p>The same KV from two sources at once into one node (2:1 incast), written by the sources or read by the decode node:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>KV</p></th>
+<th class="head"><p>DSCP</p></th>
+<th class="head"><p>Decode step</p></th>
+<th class="head"><p>Retransmitted packets/s</p></th>
+<th class="head"><p>Transfer p50 / p99</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>written, 16 MiB batches, 2 in flight</p></td>
+<td><p>26</p></td>
+<td><p>+9.1%</p></td>
+<td><p>0</p></td>
+<td><p>29.7 / 50.3 ms</p></td>
+</tr>
+<tr class="row-odd"><td><p>the same</p></td>
+<td><p>0</p></td>
+<td><p>+0.4%</p></td>
+<td><p>about 100,000</p></td>
+<td><p>23.9 / 68.5 ms</p></td>
+</tr>
+<tr class="row-even"><td><p>written, 2 MiB batches, 1 in flight</p></td>
+<td><p>26</p></td>
+<td><p>+0.5%</p></td>
+<td><p>0</p></td>
+<td><p>38.6 / 57.3 ms</p></td>
+</tr>
+<tr class="row-odd"><td><p>the same</p></td>
+<td><p>0</p></td>
+<td><p>+0.7%</p></td>
+<td><p>0</p></td>
+<td><p>38.9 / 57.3 ms</p></td>
+</tr>
+<tr class="row-even"><td><p>read, 16 MiB batches, 2 in flight</p></td>
+<td><p>26</p></td>
+<td><p>+7.7%</p></td>
+<td><p>0</p></td>
+<td><p>27.1 / 51.2 ms</p></td>
+</tr>
+<tr class="row-odd"><td><p>the same</p></td>
+<td><p>0</p></td>
+<td><p>+0.3%</p></td>
+<td><p>118</p></td>
+<td><p>23.8 / 118.4 ms</p></td>
+</tr>
+</tbody>
+</table>
+<p>These batches were split by the application. Settings A keep the same bytes in flight out of one large transfer;
+they ran in the PD setup below (the last row, and with 1 QP per transfer) without errors.</p>
+<p>PD in vLLM, one prefill node and the decode above, MoRIIO’s READ mode (each decode node reads the KV of its new
+requests, about 19 GB/s per node):</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>MORI-IO settings</p></th>
+<th class="head"><p>DSCP</p></th>
+<th class="head"><p>Decode step</p></th>
+<th class="head"><p>KV burst p99 per NIC</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>defaults (1 QP per transfer)</p></td>
+<td><p>26 / 0</p></td>
+<td><p>215.0 / 215.0 ms</p></td>
+<td><p>226 Gb/s</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IO_QP_PER_TRANSFER=4</span></code></p></td>
+<td><p>26 / 0</p></td>
+<td><p>215.0 / 212.2 ms</p></td>
+<td><p>354 Gb/s</p></td>
+</tr>
+<tr class="row-even"><td><p>4 QPs, 1 MiB chunks, depth 4 (16 MiB in flight)</p></td>
+<td><p>26</p></td>
+<td><p>215.0 ms</p></td>
+<td><p>322 Gb/s</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="counters">
+<h3>Counters<a class="headerlink" href="#counters" title="Link to this heading"></a></h3>
+<p>Under <code class="docutils literal notranslate"><span class="pre">/sys/class/infiniband/&lt;dev&gt;/ports/1/hw_counters/</span></code> (ionic names; other NICs name them differently):</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Counter</p></th>
+<th class="head"><p>What it tells</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">rx_rdma_ecn_pkts</span></code></p></td>
+<td><p>ECN-marked packets received: a switch queue toward this node is filling</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">rx_rdma_cnp_pkts</span></code></p></td>
+<td><p>CNPs received: this node’s packets were marked further on</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">tx_rdma_retx_pkts</span></code>, <code class="docutils literal notranslate"><span class="pre">tx_rdma_ack_timeout</span></code></p></td>
+<td><p>Retransmitted packets, local ACK timeouts</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">resp_rx_outouf_seq</span></code>, <code class="docutils literal notranslate"><span class="pre">req_rx_pkt_seq_err</span></code></p></td>
+<td><p>Out-of-sequence packets as responder, sequence-error NAKs as requester: about one per loss recovered by NAK</p></td>
+</tr>
+</tbody>
+</table>
+<p>PFC pause time per priority: <code class="docutils literal notranslate"><span class="pre">ethtool</span> <span class="pre">-S</span> <span class="pre">&lt;netdev&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">tx_pripause_&lt;p&gt;_1us_count</span></code> and <code class="docutils literal notranslate"><span class="pre">rx_pripause_&lt;p&gt;_1us_count</span></code>.
+<a class="reference external" href="https://github.com/ROCm/mori/blob/main/tools/netmon/README.md"><code class="docutils literal notranslate"><span class="pre">ainic-netmon</span></code></a> samples the RDMA counters every 2 ms
+(dashboards: <a class="reference external" href="https://github.com/ROCm/mori/blob/main/examples/monitoring/netmon/README.md"><code class="docutils literal notranslate"><span class="pre">examples/monitoring/netmon</span></code></a>);
+to see the effect, put the decode’s per-step time on the same time axis as one node’s receive rate and ECN marks.</p>
+</section>
 </section>
 <section id="known-issues">
 <h2>Known Issues<a class="headerlink" href="#known-issues" title="Link to this heading"></a></h2>

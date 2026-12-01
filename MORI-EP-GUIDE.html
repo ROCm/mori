@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-EP User Guide &mdash; MORI development (a6b9a61b) documentation</title>
+  <title>MORI-EP User Guide &mdash; MORI development (76c57570) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=8d83a7fd"></script>
+      <script src="_static/documentation_options.js?v=beb02d88"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -1080,23 +1080,27 @@ size where there are some, and otherwise falls back by kernel type:</p>
 <td><p>all available</p></td>
 <td><p>RDMA NIC selection. Include: <code class="docutils literal notranslate"><span class="pre">mlx5_0,mlx5_1</span></code>. Exclude: <code class="docutils literal notranslate"><span class="pre">^mlx5_2,mlx5_3</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_EP_LAUNCH_CONFIG_MODE</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_RDMA_TC</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_RDMA_SL</span></code></p></td>
+<td><p>device default / <code class="docutils literal notranslate"><span class="pre">0</span></code> (<code class="docutils literal notranslate"><span class="pre">1</span></code> on bnxt)</p></td>
+<td><p>Traffic class (the IP TOS byte, DSCP × 4) and service level of EP’s RDMA QPs. <code class="docutils literal notranslate"><span class="pre">mori</span> <span class="pre">setup</span></code> configures the NICs’ QoS and, when sourced, exports its lossless class. MORI-IO, and EP / shmem / CCO over the ibverbs path, use them too unless <code class="docutils literal notranslate"><span class="pre">MORI_IO_TC</span></code> / <code class="docutils literal notranslate"><span class="pre">MORI_IO_SL</span></code> are set. When KV transfers share the NICs, see <a class="reference internal" href="MORI-IO-GUIDE.html#sharing-nics-with-mori-ep"><span class="std std-ref">Sharing NICs with MoRI EP</span></a>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_EP_LAUNCH_CONFIG_MODE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;MANUAL&quot;</span></code></p></td>
 <td><p>Launch config mode: <code class="docutils literal notranslate"><span class="pre">&quot;MANUAL&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;AUTO&quot;</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ENABLE_PROFILER</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ENABLE_PROFILER</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;&quot;</span></code> (disabled)</p></td>
 <td><p>Enable kernel profiler for JIT-compiled kernels. Set to <code class="docutils literal notranslate"><span class="pre">ON</span></code>, <code class="docutils literal notranslate"><span class="pre">1</span></code>, <code class="docutils literal notranslate"><span class="pre">true</span></code>, or <code class="docutils literal notranslate"><span class="pre">yes</span></code> to enable. Must also build with <code class="docutils literal notranslate"><span class="pre">ENABLE_PROFILER=ON</span></code>.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">GLOO_SOCKET_IFNAME</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">GLOO_SOCKET_IFNAME</span></code></p></td>
 <td><p>—</p></td>
 <td><p>TCP interface for torch distributed (e.g., <code class="docutils literal notranslate"><span class="pre">enp81s0f1</span></code>)</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MASTER_ADDR</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MASTER_ADDR</span></code></p></td>
 <td><p>—</p></td>
 <td><p>Torch distributed master address</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MASTER_PORT</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MASTER_PORT</span></code></p></td>
 <td><p>—</p></td>
 <td><p>Torch distributed master port</p></td>
 </tr>
