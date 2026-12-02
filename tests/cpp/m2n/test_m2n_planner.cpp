@@ -27,8 +27,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -615,4 +617,67 @@ TEST(M2nPlanCache, SharesOneGeometryAcrossCalls) {
   LogicalReshardPlan plan;
   ASSERT_TRUE(AssignOwners(hit, {}, nullptr, &plan).ok());
   EXPECT_TRUE(VerifyPlan(plan, "cached geometry"));
+}
+
+// A process's local ranks share one cache from their own threads. Four slots
+// for sixteen keys keep entries being evicted while other threads still hold
+// them, which ASan checks; TSan checks the locking.
+TEST(M2nPlanCache, ThreadsFindInsertAndClear) {
+  PlanCache<std::vector<int>> cache(4);
+  constexpr int kThreads = 8, kOps = 20000, kKeys = 16;
+  std::atomic<uint64_t> finds{0}, wrong{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      uint64_t x = t + 1;
+      for (int i = 0; i < kOps; ++i) {
+        x = x * 6364136223846793005ull + 1442695040888963407ull;
+        const int k = static_cast<int>((x >> 33) % kKeys);
+        const std::string key = "key" + std::to_string(k);
+        ++finds;
+        if (auto v = cache.Find(key)) {
+          if (v->size() != 64 || (*v)[63] != k) ++wrong;
+        } else {
+          cache.Insert(key, std::make_shared<const std::vector<int>>(64, k));
+        }
+        if (i % 4096 == 4095) cache.Clear();
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  EXPECT_EQ(wrong.load(), 0u);
+  EXPECT_EQ(cache.hits() + cache.misses(), finds.load());
+  EXPECT_LE(cache.size(), 4u);
+}
+
+// Local ranks assign owners from one shared geometry at the same time. Each
+// must get the same plan, and nothing may write the geometry, which TSan checks.
+TEST(M2nPlanner, ThreadsShareOneGeometry) {
+  std::vector<ReshardEntry> set;
+  for (uint64_t rows : {4096ull, 1024ull, 512ull, 3072ull}) {
+    set.push_back({Layout({rows / 4, 256}, 2, {2, 4}, 0, {R, 0}),
+                   Layout({rows / 2, 256}, 2, {4, 2}, 8, {R, 0})});
+  }
+  std::shared_ptr<const SetGeometry> geometry;
+  ASSERT_TRUE(BuildGeometry(set, 16, &geometry).ok());
+  LogicalReshardPlan reference;
+  ASSERT_TRUE(AssignOwners(geometry, {}, nullptr, &reference).ok());
+
+  constexpr int kThreads = 8;
+  std::vector<std::vector<int>> owners(kThreads);
+  std::vector<size_t> sends(kThreads);
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      LogicalReshardPlan plan;
+      if (!AssignOwners(geometry, {}, nullptr, &plan).ok()) return;
+      sends[t] = BuildRankView(plan, t).sends.size();
+      owners[t] = std::move(plan.owner);
+    });
+  }
+  for (auto& th : threads) th.join();
+  for (int t = 0; t < kThreads; ++t) {
+    EXPECT_EQ(owners[t], reference.owner) << "thread " << t;
+    EXPECT_EQ(sends[t], BuildRankView(reference, t).sends.size()) << "thread " << t;
+  }
 }
