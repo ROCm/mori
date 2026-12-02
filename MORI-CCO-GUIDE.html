@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI CCO Guide &mdash; MORI development (bc8fd569) documentation</title>
+  <title>MORI CCO Guide &mdash; MORI development (5fa885e8) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=e5567200"></script>
+      <script src="_static/documentation_options.js?v=8191fe12"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -704,6 +704,9 @@ include <code class="docutils literal notranslate"><span class="pre">cco.hpp</sp
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_CCO_DISABLE_PROXY</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_CCO_PROXY_CPUS</span></code></p></td>
 <td><p>ccoProxy; see <a class="reference internal" href="#ccoproxy-host-proxy-rdma">§10</a></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_FLUSH_L2_ON_UNCACHED_FREE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> writes back and invalidates the owning GPU’s L2 before uncached window memory is released, on gfx942/gfx950. There an uncached window is cached in L2 on its own GPU, and nothing else cleans the L2 when memory is freed, so a stale line can later be written over whatever reuses the memory. Each release takes about 0.13 ms and keeps a code object (2 MB of VRAM) loaded; past 8 of them, each release also unloads the oldest (about 1.5 ms). Also flushes before a communicator frees its GPU-side RDMA rings. Partition modes where several GPUs share a memory partition are not covered. Off by default. See known issue 6 in <code class="docutils literal notranslate"><span class="pre">.claude/skills/known-issues</span></code></p></td>
 </tr>
 </tbody>
 </table>
