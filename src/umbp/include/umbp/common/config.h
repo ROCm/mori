@@ -207,10 +207,8 @@ struct UMBPSsdConfig {
     // when the tier is actually enabled (mirrors UMBPConfig::Validate's
     // `if (ssd.enabled)` gate).
     if (!enabled) return true;
-    if (ssd_backend != "file" && ssd_backend != "spdk" && ssd_backend != "spdk_proxy" &&
-        ssd_backend != "dummy_storage") {
-      if (error_message)
-        *error_message = "ssd.ssd_backend must be one of: file, spdk, spdk_proxy, dummy_storage";
+    if (ssd_backend != "file" && ssd_backend != "spdk" && ssd_backend != "spdk_proxy") {
+      if (error_message) *error_message = "ssd.ssd_backend must be one of: file, spdk, spdk_proxy";
       return false;
     }
     if (capacity_bytes == 0) {
