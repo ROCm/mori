@@ -78,6 +78,7 @@ that has loaded `libmori_umbp_pybinds.so`, i.e. imported `mori.umbp`).
 | Env var | Default | Unit | Description |
 |---|---|---|---|
 | `UMBP_EVICTION_MODE` | `local` | enum | How a node with a master evicts. `local`: every medium at this node's own watermarks (a tiered policy's per-tier pair, else the SSD / DRAM config pair), by its own LRU, without asking the master; the master leaves it out of its `EvictKey` rounds. `master_ranked`: the same, with victims ranked by the master (`GetEvictionCandidates`), falling back to local LRU. `master`: DRAM/HBM wait for the master's rounds (SSD still evicts locally). In both master modes the node reports the keys it reads locally, and the keys callers pass to `BatchTouch`, on its heartbeats (deduplicated; the master counts a heartbeat's keys as used at once), since the master's recency otherwise sees only `RouteGet`. A node without a master always evicts locally, and every mode still serves `EvictKey`. |
+| `UMBP_LOOKUP_LEASE_MS` | `5000` | ms | How long a lookup -- `batch_exists`, `batch_exists_consecutive`, `batch_prefetch`, and an L1 pool's probe of its backing store -- keeps the keys this node holds on a DRAM or HBM backend from eviction (local eviction and the master's `EvictKey` both skip them), so the read that follows still finds them. Leaves recency alone: a lookup asks about more than the client reads. Media that take no lookup lease (SSD) renew the keys' recency instead. `IUMBPClient::BatchContains`, and an L1 pool's fetch, which reads at once, lease nothing. Not in the `master` eviction mode, where the master picks DRAM victims without knowing of leases. The lease shares the read lease's deadline, so a leased key's pages also outlive a `clear` until it ends, and `batch_remove` leaves a leased copy to eviction. `0` turns lookup leases off: a lookup then changes nothing on any medium, for clients that protect what they read themselves. Read once per pool; at most 600000 (10 minutes).
 | `UMBP_DRAM_READ_LEASE_MS` | `500` | ms | Read lease of a DRAM or HBM backend: how long a key's pages stay protected from local eviction while a peer reads them over RDMA. Only needs to exceed one DRAM RDMA round trip (sub-ms), so 500 ms is ~100x margin. Read once per process; `min_allowed=1`. |
 | `UMBP_SSD_READ_LEASE_MS` | `3000` | ms | Read lease of an SSD backend. It has to cover an SSD read plus the RDMA, not just the RDMA, and it is also how long a staging page stays claimed, so it sets the backend's read concurrency against its fixed staging arena: shortening it frees pages sooner and costs read coalescing. It is an upper bound for a remote reader that reports back (`UMBP_REMOTE_READ_VALIDATE`): its staging is released when it reports, and the full lease is spent only on a reader that never does (an older build, a reader that died, validation switched off). Read once per process; `min_allowed=1`. |
 | `UMBP_RESOLVE_BUSY_TIMEOUT_MS` | `30000` | ms | Overall deadline for retrying a peer-local or remote batch resolve that returned `BUSY` because SSD staging was temporarily full. Retries discard the whole response and use exponential backoff capped at 50 ms. A batch whose own working set exceeds the arena returns a permanent failure immediately and is not retried. Values above 300000 ms are clamped. |
@@ -91,6 +92,10 @@ that has loaded `libmori_umbp_pybinds.so`, i.e. imported `mori.umbp`).
 | `UMBP_WORKLOAD_TRACE_PATH` | empty | path | Records successful production PUT/GET calls in the benchmark trace format. Empty disables recording. |
 | `UMBP_WORKLOAD_TRACE_CLIENT_ID` | `0` | id | Logical client stream written into production trace events. |
 | `UMBP_WORKLOAD_TRACE_SEED` | `0` | seed | Payload seed stored in the trace header for deterministic replay. |
+| `UMBP_TRANSFER_MODE` | `rdma` | enum | Which mori-io backends move bytes between nodes. `rdma` is RDMA only and unchanged. `auto` adds the UALink fabric and uses it for every pair it can carry in one hop, RDMA for the rest. `fabric_strict` uses the fabric alone, needs no RDMA device, and refuses a pair with no direct link. See `doc/ualink-fabric.md`. |
+| `UMBP_FABRIC_KERNEL_PATH` | empty | path | The compiled `src/io/kernels/fabric_copy.hip` (`hipcc --genco`). Required by `fabric_strict`; without it `auto` stays on RDMA. |
+| `UMBP_FABRIC_HOST_ENDPOINTS` | `1` | bool | With the fabric enabled, let registered host memory (DRAM tier buffers, scratch arenas, registered caller buffers) be the local end of a fabric copy through the address a local GPU sees it at. |
+| `UMBP_FABRIC_HOST_DEVICE` | `0` | GPU ordinal | The GPU whose copy kernel serves host memory. |
 | `UMBP_PEER_MIN_POLLERS` | `8` | count | Minimum gRPC sync poller threads on the peer service. The default pool is small, and every peer RPC that stages SSD bytes holds one of those threads for the whole device read — on a loopback read the pool, not the drive, is the binding constraint. Same head-of-line-blocking fix as `UMBP_MASTER_MIN_POLLERS`. |
 | `UMBP_PEER_MAX_POLLERS` | `64` | count | Maximum gRPC sync poller threads on the peer service. Clamped up to `UMBP_PEER_MIN_POLLERS` if set lower. |
 | `UMBP_DISTRIBUTED_SSD_STAGING_USE_HUGEPAGES` | `0` | bool | Back the SSD staging arena with hugetlbfs pages. Every byte the SSD backend moves crosses that arena twice (device <-> arena, arena <-> wire), so its TLB behaviour is on the critical path in a way an ordinary buffer's is not. Falls back to 4 KiB pages when no hugetlb pages are free — a node must still come up. Standalone server binary only; the SGLang path uses the pybind `ssd_staging_use_hugepages` field. |
@@ -188,6 +193,68 @@ operators can find them in one place.
 | `UMBP_IO_ENGINE_PORT` / `UMBP_IO_ENGINE_PORTS` | IO engine port (single port, or comma-separated list for multi-engine deployments). |
 | `UMBP_PEER_SERVICE_PORT` | Port `PeerServiceServer` should bind. |
 | `UMBP_CACHE_REMOTE_FETCHES` | `true`/`false`: locally re-cache blocks fetched from a remote peer. Set to `false` for clean throughput benchmarks where you want to measure raw remote-fetch cost. |
+
+---
+
+## Host memory registered for GPU access
+
+Read by any process that hosts a DRAM medium (`umbp_standalone_server`, an
+embedded client). The store's DRAM buffers, and the ranged scratch arenas, are
+registered with the GPU runtime (`hipHostRegister`) so that copies between
+them and GPU memory take the pinned path and the gather kernel. A piece that
+is not registered is still used: a copy touching it takes the pageable path,
+and the gather kernel is never pointed at it.
+
+| Env var | Default | Description |
+|---|---|---|
+| `UMBP_DRAM_HOST_REGISTER` | on | `0` / `off` / `false`: register nothing. |
+| `UMBP_DRAM_HOST_REGISTER_CHUNK_MB` | `1024` | Size of the pieces a region is registered in (a power of two of at least 2 MiB; `0`: each region whole). Pieces are cut at absolute multiples of it. |
+| `UMBP_DRAM_HOST_REGISTER_MAX_MB` | unset: no limit | The most host memory the process registers, over every region. Regions take their share in the order they are declared -- the medium's buffers in index order, then the scratch arenas -- each from its lowest address up in whole pieces: the first regions are registered whole, one region up to the last piece that fits, and the rest not at all. For a store larger than the host can register next to an engine that registers host memory of its own. The page allocator fills the lowest buffer that has room first, so the registered part is what the store uses first and reuses first; the unregistered tail takes what does not fit there. Each region still logs its `host memory registered for GPU access` line, with `N MiB left unregistered (UMBP_DRAM_HOST_REGISTER_MAX_MB)` when the limit cut it short. `0` is no limit. |
+
+---
+
+## L1 pools over the store
+
+Read by `umbp_standalone_server`. The L1 pool manager manages HBM only. With
+`UMBP_L1_DRAM_STORE=1` what the pools evict goes to **this server's store**
+and is read back from it when no pool holds the key: one store object per
+slot, placed, moved and evicted by the store as any other object is. The
+pools have no DRAM of their own: how much is kept, and on which node, is the
+store's configuration (`UMBP_DRAM_CAPACITY`, the master's routing), and what
+the store evicts is gone for the pools too.
+
+A block is written to the store at one of three moments: **at its eviction**
+(the eviction waits for the write), **ahead of its eviction** by a background
+writer, or, with write-through, **once its publish has landed**. The first
+two write only a key's last L1 copy -- a copy another pool also holds is
+dropped, not written.
+
+| Env var | Default | Description |
+|---|---|---|
+| `UMBP_L1_DRAM_STORE` | `0` | `1`: put the store under the L1 pools. Needs the server's store on the DRAM medium. With a master, also needs the ranged scratch arenas (`UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES`, a shard at least one slot large): a slot the master routes to another node is assembled there before it is sent, and one read from another node is staged there or in this node's DRAM. |
+| `UMBP_L1_DRAM_WRITE` | `ahead` | `publish`: write-through. Every published block is offered to the store as soon as its owner's writes have landed, the newest first, whether or not it is cold, held or a last copy; the first holder whose copy has landed writes it, once. For a store other ranks and nodes read what a rank has just computed from, and one that must already hold a block when an eviction that does not wait takes it. `UMBP_L1_DRAM_AHEAD` and the write at eviction stay as the fallback for a block the store refused. |
+| `UMBP_L1_DRAM_AHEAD` | `0` | Fraction of each pool's slots (`0`..`1`) whose content -- the cached last copies an eviction takes next -- a background thread keeps already written, so the eviction does not wait for the write. |
+| `UMBP_L1_DRAM_WRITE_AT_EVICTION` | `1` | `0`: an eviction never waits for the store; a last copy the store was not given beforehand is lost and counted (`lost_slots`). |
+| `UMBP_L1_STORE_EVICT_HELD` | `1` | The store evicts on its own, at its watermarks, and tells the pools what it drops: a key dropped while a pool still holds it is written again before its last L1 copy goes (or counted in `lost_slots`), never believed stored. With `1`, a store that has to evict (no master, or `UMBP_EVICTION_MODE=local`) is also named the keys the pools still hold, the most recently used first, and drops those before its own coldest: the pools' memory then adds to the store's instead of holding a second copy of the same blocks. Naming a key changes nothing: it counts as stored until the store reports its drop. Never named: the coldest slots of a pool (twice `UMBP_L1_DRAM_AHEAD` of it), which are what L1 evicts next. `0`: the store's own order only; the reports stay. Per-pool stats: `store_released_slots` (keys named, dropped or not), `store_dropped_held_slots` (dropped while a pool held them: nothing lost), `store_dropped_keys` (every key the store dropped, a count of the group; minus the held ones over all pools, the keys really gone). |
+| `UMBP_L1_DRAM_THREADS` | `4` | Store calls one burst of evictions, or one load, is split over. |
+| `UMBP_L1_KEEP_COPIES` | `1` | Copies of a key eviction keeps in L1: a pool gives up a copy that this many other pools hold a newer copy of before it gives up its coldest slot. `0`: least recently released. |
+
+The L1 stats (`Stats` RPC, `L1Client.stats()`) say what the store was given:
+`written_back_slots` (at eviction), `written_ahead_slots` (before it,
+write-through included), `loaded_slots`, `lost_slots`, and `published_slots`,
+`offered_slots` and `unstored_slots` -- the last is the number of a pool's
+slots whose key the store has not been given by any pool, which under
+write-through is the writer's backlog.
+
+A store call or a copy between pools that takes more than a second is logged
+at WARN when it returns, and one still out after ten seconds is logged once
+with what else is in flight.
+
+### A diagnostic switch
+
+| Env var | Default | Description |
+|---|---|---|
+| `UMBP_L1_PEER_SOURCE` | `1` | `0`: the pools of a group are not each other's fetch sources and share only the store. A fetch or a probe finds a key its pool does not hold in the store or not at all; every copy is written to the store as a last copy is, once; eviction is least recently released whatever `UMBP_L1_KEEP_COPIES` says. For measuring, on one binary and one server, what the HBM-to-HBM exchange adds over the shared store: run it with `UMBP_L1_DRAM_WRITE=publish`, since a key another pool computed is reachable only once it is in the store. Not a mode to serve in. |
 
 ---
 

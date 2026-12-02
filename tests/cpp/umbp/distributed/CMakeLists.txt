@@ -14,6 +14,16 @@
 # --------------------------------------------------------------------------
 
 find_library(_TEST_PROTOBUF_LIB NAMES protobuf libprotobuf REQUIRED)
+# Manual two-tray UALink validation: every DRAM/HBM combination with the fabric
+# as the only transport. Needs fabric-ready GPUs on two trays of one vPOD, so
+# it is built but not registered with add_test.
+add_executable(umbp_ualink_direct_driver ualink_direct_driver.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(umbp_ualink_direct_driver PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(umbp_ualink_direct_driver PRIVATE umbp_core umbp_common
+                      ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB})
+
 add_executable(test_kv_indexer_reporter test_kv_indexer_reporter.cpp)
 target_link_libraries(test_kv_indexer_reporter PRIVATE umbp_common GTest::gtest_main)
 target_compile_features(test_kv_indexer_reporter PRIVATE cxx_std_17)
@@ -482,6 +492,18 @@ target_link_libraries(test_l1_pool PRIVATE umbp_l1 GTest::gtest_main)
 target_compile_features(test_l1_pool PRIVATE cxx_std_17)
 add_test(NAME umbp_l1_pool COMMAND test_l1_pool)
 
+# The L1 pools over the UMBP store: what they evict becomes objects of an
+# embedded client's DRAM medium and is read back out of it. Host memory
+# throughout, so it needs no GPU and no fabric.
+add_executable(test_l1_backing_store test_l1_backing_store.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_l1_backing_store PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_l1_backing_store PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                                ${_TEST_GRPCPP_LIB} gtest_main)
+add_test(NAME umbp_l1_backing_store COMMAND test_l1_backing_store)
+
 # HipMemoryApi::CopyBatch when the runtime fails under it, on real devices
 # (skipped with fewer than two GPUs). The two HIP calls are wrapped at link
 # time so the test can make one of them fail.
@@ -493,6 +515,16 @@ target_link_options(
   -Wl,--wrap=hipStreamCreateWithFlags)
 target_compile_features(test_l1_hip_copy PRIVATE cxx_std_17)
 add_test(NAME test_l1_hip_copy COMMAND test_l1_hip_copy)
+
+add_executable(test_l1_peer test_l1_peer.cpp)
+target_link_libraries(test_l1_peer PRIVATE umbp_l1 GTest::gtest_main)
+target_compile_features(test_l1_peer PRIVATE cxx_std_17)
+add_test(NAME test_l1_peer COMMAND test_l1_peer)
+
+add_executable(test_l1_peer_rpc test_l1_peer_rpc.cpp)
+target_link_libraries(test_l1_peer_rpc PRIVATE umbp_l1 GTest::gtest_main)
+target_compile_features(test_l1_peer_rpc PRIVATE cxx_std_17)
+add_test(NAME test_l1_peer_rpc COMMAND test_l1_peer_rpc)
 
 add_executable(test_page_backend test_page_backend.cpp)
 target_link_libraries(test_page_backend PRIVATE umbp_common

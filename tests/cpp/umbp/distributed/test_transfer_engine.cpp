@@ -27,9 +27,11 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <hip/hip_runtime_api.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <numeric>
@@ -376,6 +378,170 @@ TEST(HbmCopyEngine, CopyRunsStopAtHostRegistrationPieces) {
 // Gathers submitted from a succession of short-lived threads, the way the
 // standalone server's gRPC pool retires and spawns threads under load, share a
 // pooled stream.  A stream per thread grew until HIP could not create another.
+// UMBP_DRAM_HOST_REGISTER_MAX_MB: unset, empty or 0 is no limit at all.
+TEST(HostRegistrationLimit, UnsetOrZeroIsNoLimit) {
+  EXPECT_EQ(ParseHostRegistrationMaxMb(nullptr), SIZE_MAX);
+  EXPECT_EQ(ParseHostRegistrationMaxMb(""), SIZE_MAX);
+  EXPECT_EQ(ParseHostRegistrationMaxMb("0"), SIZE_MAX);
+  EXPECT_EQ(ParseHostRegistrationMaxMb("lots"), SIZE_MAX);
+  EXPECT_EQ(ParseHostRegistrationMaxMb("12x"), SIZE_MAX);
+  EXPECT_EQ(ParseHostRegistrationMaxMb("1048576"), size_t{1} << 40);
+
+  HostRegistrationBudget unlimited(SIZE_MAX);
+  EXPECT_FALSE(unlimited.limited());
+  size_t bytes = 0;
+  EXPECT_EQ(unlimited.Reserve({size_t{512} << 30, size_t{512} << 30, size_t{276} << 30}, &bytes),
+            3u);
+  EXPECT_EQ(bytes, size_t{1300} << 30);
+}
+
+// The limit is the process's, spent over the regions in the order they are
+// declared: whole pieces from each region's start, none after the first that
+// does not fit, and a region that goes gives its share back.
+TEST(HostRegistrationLimit, IsSpentOverTheRegionsInTheOrderTheyAreDeclared) {
+  constexpr size_t kPiece = size_t{1} << 30;
+  HostRegistrationBudget budget(5 * kPiece);
+  EXPECT_TRUE(budget.limited());
+  size_t first = 0;
+  EXPECT_EQ(budget.Reserve({kPiece, kPiece, kPiece}, &first), 3u);
+  EXPECT_EQ(first, 3 * kPiece);
+  // A region that starts inside a piece: its first piece is short. Two GiB
+  // are left: the short piece and one whole one fit, the next does not, and
+  // the smaller one behind it is not taken out of turn.
+  size_t second = 0;
+  EXPECT_EQ(budget.Reserve({kPiece / 2, kPiece, kPiece, kPiece / 4}, &second), 2u);
+  EXPECT_EQ(second, kPiece + kPiece / 2);
+  size_t third = 0;
+  EXPECT_EQ(budget.Reserve({kPiece, kPiece}, &third), 0u);
+  EXPECT_EQ(third, 0u);
+  EXPECT_EQ(budget.reserved(), 4 * kPiece + kPiece / 2);
+  budget.Release(first);
+  size_t fourth = 0;
+  EXPECT_EQ(budget.Reserve({kPiece, kPiece, kPiece, kPiece}, &fourth), 3u);
+  EXPECT_EQ(fourth, 3 * kPiece);
+
+  // A 1,300 GiB store in three buffers under a 1,024 GiB limit, in 1 GiB
+  // pieces: the first two buffers whole, the third not at all.
+  HostRegistrationBudget store(size_t{1024} << 30);
+  size_t bytes = 0;
+  EXPECT_EQ(store.Reserve(std::vector<size_t>(512, kPiece), &bytes), 512u);
+  EXPECT_EQ(store.Reserve(std::vector<size_t>(512, kPiece), &bytes), 512u);
+  EXPECT_EQ(store.Reserve(std::vector<size_t>(276, kPiece), &bytes), 0u);
+  EXPECT_EQ(bytes, 0u);
+}
+
+// A region past the limit is not registered at all, and says so: no device
+// address, so no gather kernel is ever pointed at it.
+TEST(HostRegistrationLimit, ARegionPastTheLimitIsNotRegistered) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
+  constexpr size_t kBytes = 1 << 20;
+  AlignedBuffer first(kBytes);
+  AlignedBuffer second(kBytes);
+  HostRegistrationBudget budget(kBytes);
+  HostTierRegistration within(first.data(), kBytes, &budget);
+  HostTierRegistration past(second.data(), kBytes, &budget);
+  if (within.RegisteredBytes() == 0) GTEST_SKIP() << "host memory cannot be registered here";
+  EXPECT_EQ(within.RegisteredBytes(), kBytes);
+  EXPECT_EQ(within.BytesOverLimit(), 0u);
+  EXPECT_EQ(past.RegisteredBytes(), 0u);
+  EXPECT_EQ(past.BytesOverLimit(), kBytes);
+  EXPECT_FALSE(past.GatherableOn(0));
+  EXPECT_EQ(past.DeviceAddress(second.data(), 4096, 0), nullptr);
+  if (within.GatherableOn(0)) {
+    EXPECT_NE(within.DeviceAddress(first.data(), 4096, 0), nullptr);
+  }
+}
+
+// A region registered in part: bytes copied to a GPU and back are right
+// whether they sit in the registered piece, in the unregistered one, or in
+// both, and only a plan that lies wholly in the registered piece is gathered.
+TEST(HostRegistrationLimit, ARegionRegisteredInPartIsCopiedRightOnBothSidesOfTheLimit) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
+  // Two pieces need a region that crosses a multiple of the piece size: map
+  // twice a piece of address space, untouched, and use the 4 MiB around the
+  // multiple inside it.
+  const size_t piece = HostRegistrationChunkBytes();
+  if (piece > (size_t{1} << 32)) GTEST_SKIP() << "pieces too large to straddle one";
+  constexpr size_t kHalf = size_t{2} << 20;
+  constexpr size_t kFragment = 4096;
+  void* const mapping = mmap(nullptr, 2 * piece, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  ASSERT_NE(mapping, MAP_FAILED);
+  const uintptr_t boundary = (reinterpret_cast<uintptr_t>(mapping) / piece + 1) * piece;
+  char* const host = reinterpret_cast<char*>(boundary - kHalf);
+  for (size_t i = 0; i < 2 * kHalf; ++i) host[i] = static_cast<char>(i * 131 + 7);
+
+  HostRegistrationBudget budget(kHalf);  // the first piece, and not the second
+  {
+    HbmCopyEngine engine;
+    engine.AddHostGatherRegion(host, 2 * kHalf, &budget);
+    EXPECT_EQ(budget.reserved(), kHalf);
+    void* device = nullptr;
+    ASSERT_EQ(hipMalloc(&device, 2 * kHalf), hipSuccess);
+    ASSERT_EQ(hipMemset(device, 0, 2 * kHalf), hipSuccess);
+    const auto host_ref = TransferRef::HostBytes(host, 2 * kHalf);
+    const auto device_ref =
+        TransferRef::HostBytes(device, 2 * kHalf, mori::io::MemoryLocationType::GPU, 0);
+    const auto copy = [&](const TransferRef& src, const TransferRef& dst,
+                          const std::vector<uint64_t>& offsets) {
+      std::vector<TransferItem> items;
+      for (size_t i = 0; i < offsets.size(); ++i) {
+        items.push_back(MakeItem(src, offsets[i], dst, offsets[i], kFragment, i + 1));
+      }
+      auto planned = engine.Plan(items);
+      EXPECT_TRUE(planned.rejected_tags.empty());
+      std::vector<TransferFailure> failures;
+      if (auto handle = engine.Submit(std::move(planned.plans))) handle->Wait(&failures);
+      EXPECT_TRUE(failures.empty());
+    };
+    // Fragments far apart, so they stay fragments; the last one of the mixed
+    // set lies across the limit itself.
+    const std::vector<uint64_t> registered = {0, 64 * kFragment, 128 * kFragment};
+    const std::vector<uint64_t> unregistered = {kHalf + 8 * kFragment, kHalf + 72 * kFragment};
+    const std::vector<uint64_t> mixed = {16 * kFragment, kHalf + 200 * kFragment,
+                                         kHalf - kFragment / 2};
+    const bool gather = DeviceGatherEnabled();
+    uint64_t launches = DeviceGatherLaunchCount();
+    copy(host_ref, device_ref, registered);
+    const bool gathered = DeviceGatherLaunchCount() != launches;
+    launches = DeviceGatherLaunchCount();
+    copy(host_ref, device_ref, unregistered);
+    copy(host_ref, device_ref, mixed);
+    EXPECT_EQ(DeviceGatherLaunchCount(), launches)
+        << "a gather kernel was pointed at memory that is not registered";
+    if (gather && !gathered) {
+      std::printf(
+          "the registered piece was not gathered here either: only the bytes are checked\n");
+    }
+
+    std::vector<char> on_device(2 * kHalf);
+    ASSERT_EQ(hipMemcpy(on_device.data(), device, 2 * kHalf, hipMemcpyDeviceToHost), hipSuccess);
+    std::vector<uint64_t> all = registered;
+    all.insert(all.end(), unregistered.begin(), unregistered.end());
+    all.insert(all.end(), mixed.begin(), mixed.end());
+    for (const uint64_t offset : all) {
+      EXPECT_EQ(std::memcmp(on_device.data() + offset, host + offset, kFragment), 0)
+          << "to the device, offset " << offset;
+    }
+    // And back: the device's bytes into the host region, both sides of the limit.
+    std::vector<char> expected(host, host + 2 * kHalf);
+    std::memset(host, 0, 2 * kHalf);
+    launches = DeviceGatherLaunchCount();
+    copy(device_ref, host_ref, registered);
+    copy(device_ref, host_ref, unregistered);
+    copy(device_ref, host_ref, mixed);
+    for (const uint64_t offset : all) {
+      EXPECT_EQ(std::memcmp(host + offset, expected.data() + offset, kFragment), 0)
+          << "from the device, offset " << offset;
+    }
+    (void)hipFree(device);
+  }
+  EXPECT_EQ(budget.reserved(), 0u) << "the region gave its share of the limit back";
+  ASSERT_EQ(munmap(mapping, 2 * piece), 0);
+}
+
 TEST(HbmCopyEngine, GatherStreamsOutliveTheirThreads) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
@@ -656,6 +822,180 @@ TransferRef LocalRegistered(void* base, uint64_t size, mori::io::MemoryUniqueId 
   ref.mem.size = size;
   ref.mem.loc = mori::io::MemoryLocationType::CPU;
   return ref;
+}
+
+// Exportable HBM on another tray, in UALink vPOD `vpod`.
+TransferRef ExportableRef(const std::string& engine_key, mori::io::MemoryUniqueId id, uint64_t size,
+                          int vpod) {
+  TransferRef ref = RemoteRef(engine_key, id, size);
+  ref.loc = ref.mem.loc = mori::io::MemoryLocationType::GPU;
+  ref.mem.fabricHandle[0] = 1;
+  ref.mem.vpodId = vpod;
+  return ref;
+}
+
+// Host memory in 4 KiB "registered pieces", each seen by a GPU in vPOD 1 at its
+// own address, so a test can tell which piece and which offset a segment names.
+struct FakeHostViews {
+  static constexpr size_t kPiece = 4096;
+  FakeHostViews(char* base, size_t pieces, bool required) {
+    for (size_t i = 0; i < pieces; ++i) {
+      auto view = std::make_shared<HostFabricView>();
+      view->host_base = reinterpret_cast<uintptr_t>(base) + i * kPiece;
+      view->bytes = kPiece;
+      view->ref =
+          TransferRef::HostBytes(reinterpret_cast<void*>(0x7000000000ull + i * (1ull << 30)),
+                                 kPiece, mori::io::MemoryLocationType::GPU, 0);
+      view->ref.mem.engineKey = "local";
+      view->ref.mem.id = 100 + i;
+      view->ref.mem.size = kPiece;
+      view->ref.mem.loc = mori::io::MemoryLocationType::GPU;
+      view->ref.mem.vpodId = 1;
+      views.push_back(std::move(view));
+    }
+    api.find = [this](uintptr_t address) -> std::shared_ptr<const HostFabricView> {
+      ++lookups;
+      for (const auto& view : views)
+        if (address >= view->host_base && address - view->host_base < view->bytes) return view;
+      return nullptr;
+    };
+    api.required = required;
+  }
+  std::vector<std::shared_ptr<const HostFabricView>> views;
+  size_t lookups = 0;
+  HostFabricViews api;
+};
+
+TEST(MoriIoEngine, FabricReachesExportableHbmInTheSameVpodOnly) {
+  mori::io::MemoryDesc local;
+  local.loc = mori::io::MemoryLocationType::GPU;
+  local.vpodId = 1;
+  const auto remote = ExportableRef("peer", 2, 4096, 1).mem;
+  EXPECT_TRUE(FabricReaches(local, remote));
+  // Another vPOD, memory that was not allocated exportable, host memory on
+  // either side, and a GPU that sits in no vPOD: none is a fabric pair.
+  EXPECT_FALSE(FabricReaches(local, ExportableRef("peer", 2, 4096, 2).mem));
+  auto plain = remote;
+  plain.fabricHandle = {};
+  EXPECT_FALSE(FabricReaches(local, plain));
+  auto host = remote;
+  host.loc = mori::io::MemoryLocationType::CPU;
+  EXPECT_FALSE(FabricReaches(local, host));
+  EXPECT_FALSE(FabricReaches(host, remote));
+  auto nowhere = local;
+  nowhere.vpodId = -1;
+  EXPECT_FALSE(FabricReaches(nowhere, remote));
+  // A vPOD named by UUID rather than id still has to match.
+  local.vpodPpodId = "pod-a";
+  auto named = remote;
+  named.vpodPpodId = "pod-a";
+  EXPECT_TRUE(FabricReaches(local, named));
+  named.vpodPpodId = "pod-b";
+  EXPECT_FALSE(FabricReaches(local, named));
+}
+
+TEST(MoriIoEngine, FabricPlannerCarriesHostEndpointsThroughDeviceViews) {
+  std::vector<char> host(3 * FakeHostViews::kPiece);
+  FakeHostViews views(host.data(), 3, /*required=*/true);
+  const std::string key = "local";  // borrowed by every builder below
+  const TransferRef none;
+  const auto local = TransferRef::HostBytes(host.data(), host.size());
+  const auto peer = ExportableRef("peer", 2, 1 << 20, 1);
+
+  // A pull that starts inside piece 0 and ends inside piece 2: one segment per
+  // piece, each at its offset inside that piece's device view.
+  auto pull = MakeFabricPlanBuilder(key, 0, none, /*fabric_strict=*/true, &views.api);
+  pull->Add(MakeItem(peer, 500, local, 4000, 5000, 7));
+  const auto pulled = pull->Finish();
+  EXPECT_TRUE(pulled.rejected_tags.empty());
+  ASSERT_EQ(pulled.plans.size(), 3u);
+  const uint64_t want_dst[] = {4000, 0, 0}, want_src[] = {500, 596, 4692},
+                 want_size[] = {96, 4096, 808};
+  for (size_t i = 0; i < 3; ++i) {
+    const auto& plan = pulled.plans[i];
+    EXPECT_EQ(plan.dir, TransferDirection::kPull);
+    EXPECT_EQ(plan.dst.mem.id, views.views[i]->ref.mem.id);
+    EXPECT_EQ(plan.dst.loc, mori::io::MemoryLocationType::GPU);
+    EXPECT_FALSE(plan.uses_bounce);
+    ASSERT_EQ(plan.sizes.size(), 1u);
+    EXPECT_EQ(plan.dst_offsets[0], want_dst[i]);
+    EXPECT_EQ(plan.src_offsets[0], want_src[i]);
+    EXPECT_EQ(plan.sizes[0], want_size[i]);
+    EXPECT_EQ(plan.tags, (std::vector<size_t>{7}));
+  }
+
+  // A push from host memory names the view as the source; adjacent ranges in
+  // one piece still merge into one segment.
+  auto push = MakeFabricPlanBuilder(key, 0, none, true, &views.api);
+  push->Add(MakeItem(local, 4096, peer, 0, 1000, 1));
+  push->Add(MakeItem(local, 5096, peer, 1000, 1000, 1));
+  const auto pushed = push->Finish();
+  ASSERT_EQ(pushed.plans.size(), 1u);
+  EXPECT_EQ(pushed.plans[0].dir, TransferDirection::kPush);
+  EXPECT_EQ(pushed.plans[0].src.mem.id, views.views[1]->ref.mem.id);
+  EXPECT_EQ(pushed.plans[0].src_offsets, (std::vector<size_t>{0}));
+  EXPECT_EQ(pushed.plans[0].sizes, (std::vector<size_t>{2000}));
+
+  // Consecutive items in one piece ask the engine once.
+  views.lookups = 0;
+  auto many = MakeFabricPlanBuilder(key, 0, none, true, &views.api);
+  for (size_t i = 0; i < 8; ++i) many->Add(MakeItem(peer, i * 64, local, i * 100, 64, i));
+  EXPECT_EQ(many->Finish().rejected_tags.size(), 0u);
+  EXPECT_EQ(views.lookups, 1u);
+}
+
+TEST(MoriIoEngine, FabricPlannerRejectsOrFallsBackWhenTheFabricCannotCarryAPair) {
+  std::vector<char> host(3 * FakeHostViews::kPiece);
+  const std::string key = "local";  // borrowed by every builder below
+  const TransferRef none;
+  const auto peer = ExportableRef("peer", 2, 1 << 20, 1);
+  const auto elsewhere = ExportableRef("peer", 3, 1 << 20, 2);  // another vPOD
+  const auto local = TransferRef::HostBytes(host.data(), host.size());
+
+  // Strict: the last piece is not registered, so an item reaching into it is
+  // rejected whole and leaves nothing behind for the pieces it did resolve.
+  FakeHostViews strict(host.data(), 2, /*required=*/true);
+  auto builder = MakeFabricPlanBuilder(key, 0, none, true, &strict.api);
+  builder->Add(MakeItem(peer, 0, local, 4096, 8192, 3));
+  builder->Add(MakeItem(peer, 0, local, 0, 4096, 4));
+  auto out = builder->Finish();
+  EXPECT_EQ(out.rejected_tags, (std::vector<size_t>{3}));
+  ASSERT_EQ(out.plans.size(), 1u);
+  EXPECT_EQ(out.plans[0].tags, (std::vector<size_t>{4}));
+
+  // Strict: memory the fabric cannot reach has no other way across, whether
+  // the local end is host memory or a registered GPU buffer.
+  builder = MakeFabricPlanBuilder(key, 0, none, true, &strict.api);
+  builder->Add(MakeItem(local, 0, elsewhere, 0, 4096, 5));
+  TransferRef gpu = LocalRegistered(host.data(), host.size(), 9);
+  gpu.loc = gpu.mem.loc = mori::io::MemoryLocationType::GPU;
+  gpu.mem.vpodId = 1;
+  builder->Add(MakeItem(gpu, 0, elsewhere, 0, 4096, 6));
+  builder->Add(MakeItem(gpu, 0, RemoteRef("peer", 4, 1 << 20), 0, 4096, 7));  // a peer's DRAM
+  builder->Add(MakeItem(gpu, 0, peer, 0, 4096, 8));
+  out = builder->Finish();
+  EXPECT_EQ(out.rejected_tags, (std::vector<size_t>{5, 6, 7}));
+  ASSERT_EQ(out.plans.size(), 1u);
+  EXPECT_EQ(out.plans[0].tags, (std::vector<size_t>{8}));
+
+  // With RDMA beside the fabric the same host endpoint keeps its registered
+  // path to a peer the fabric cannot reach...
+  FakeHostViews mixed(host.data(), 3, /*required=*/false);
+  const auto registered = LocalRegistered(host.data(), host.size(), 1);
+  builder = MakeFabricPlanBuilder(key, 0, none, /*fabric_strict=*/false, &mixed.api);
+  builder->Add(MakeItem(registered, 0, elsewhere, 0, 4096, 6));
+  out = builder->Finish();
+  EXPECT_TRUE(out.rejected_tags.empty());
+  ASSERT_EQ(out.plans.size(), 1u);
+  EXPECT_EQ(out.plans[0].src.mem.id, 1u);
+  EXPECT_EQ(out.plans[0].src.loc, mori::io::MemoryLocationType::CPU);
+
+  // ...and takes the fabric to one it can.
+  builder = MakeFabricPlanBuilder(key, 0, none, false, &mixed.api);
+  builder->Add(MakeItem(registered, 0, peer, 0, 4096, 6));
+  out = builder->Finish();
+  ASSERT_EQ(out.plans.size(), 1u);
+  EXPECT_EQ(out.plans[0].src.mem.id, mixed.views[0]->ref.mem.id);
 }
 
 TEST(MoriIoEngine, GroupsZeroCopyByEndpointsAndCapsSegments) {
