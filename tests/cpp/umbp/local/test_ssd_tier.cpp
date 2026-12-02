@@ -377,6 +377,53 @@ void test_io_uring_eagain_is_retried() {
   std::cout << "PASSED" << std::endl;
 }
 
+// ReadvEach scatters each op over its iovecs, keeps every op's result to
+// itself (a read past EOF fails only that op), and gives the same answers
+// through io_uring and the synchronous default.
+void test_readv_each() {
+  std::cout << "test_readv_each... ";
+  const std::string path = "/tmp/umbp_test_readv_each";
+  int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  assert(fd >= 0);
+  const size_t kOps = 40, kPiece = 4096, kPieces = 4, kOp = kPiece * kPieces;
+  std::vector<char> data(kOps * kOp);
+  for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>(i * 131 + i / 4096 + 3);
+  assert(::pwrite(fd, data.data(), data.size(), 0) == static_cast<ssize_t>(data.size()));
+
+  for (const bool uring : {true, false}) {
+    auto driver = CreateStorageIoDriver(uring ? UMBPIoBackend::IoUring : UMBPIoBackend::Posix, 8);
+    if (uring && !driver->Capabilities().native_async) continue;
+    std::vector<char> out(data.size() + kOp, 0);
+    std::vector<IoReadvOp> ops(kOps + 1);
+    for (size_t k = 0; k < kOps; ++k) {
+      ops[k].fd = fd;
+      ops[k].offset = k * kOp;
+      // Pieces land in reverse order in memory, so a reader that ignored the
+      // iovec list would put them in the wrong place.
+      for (size_t p = 0; p < kPieces; ++p) {
+        ops[k].iov.push_back(iovec{out.data() + k * kOp + (kPieces - 1 - p) * kPiece, kPiece});
+      }
+    }
+    ops[kOps].fd = fd;
+    ops[kOps].offset = data.size();  // past EOF: comes back short
+    ops[kOps].iov.push_back(iovec{out.data() + kOps * kOp, kOp});
+    std::vector<bool> ok;
+    driver->ReadvEach(ops, 5, &ok);
+    assert(ok.size() == ops.size());
+    for (size_t k = 0; k < kOps; ++k) {
+      assert(ok[k]);
+      for (size_t p = 0; p < kPieces; ++p) {
+        assert(std::memcmp(out.data() + k * kOp + (kPieces - 1 - p) * kPiece,
+                           data.data() + k * kOp + p * kPiece, kPiece) == 0);
+      }
+    }
+    assert(!ok[kOps]);
+  }
+  ::close(fd);
+  ::unlink(path.c_str());
+  std::cout << "PASSED" << std::endl;
+}
+
 // A reserved record is invisible until committed; an aborted one mid-log is
 // skipped on reopen without hiding the records after it.
 void test_reserved_records() {
@@ -424,6 +471,7 @@ int main() {
   test_ssd_batch_read_io_uring();
   test_io_uring_error_fails_only_its_call();
   test_io_uring_eagain_is_retried();
+  test_readv_each();
   std::cout << "All Segmented SSD Tier tests passed!" << std::endl;
   return 0;
 }

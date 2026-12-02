@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -368,6 +369,140 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
       *cq_head_ = cq_h;
     }
     return IoStatus::Ok();
+  }
+
+  // One SQE per op, so an op keeps its own result: a read that fails or comes
+  // back short fails only that op.  Up to `max_inflight` ops ride the ring at
+  // once; a completion frees a slot for the next op straight away, so the queue
+  // stays that deep until the tail of the list.
+  void ReadvEach(const std::vector<IoReadvOp>& ops, size_t max_inflight,
+                 std::vector<bool>* ok) override {
+    ok->assign(ops.size(), false);
+    if (ops.empty()) return;
+    if (!ready_) {
+      StorageIoDriver::ReadvEach(ops, max_inflight, ok);
+      return;
+    }
+    const uint32_t ring_cap = *sq_ring_entries_ptr_;
+    size_t cap = ring_cap > 1 ? ring_cap - 1 : 1;
+    if (max_inflight != 0) cap = std::min(cap, max_inflight);
+
+    std::vector<size_t> expected(ops.size(), 0);
+    std::vector<size_t> unqueueable;  // no iovec, or more than one SQE takes
+    std::vector<size_t> order;
+    order.reserve(ops.size());
+    for (size_t i = 0; i < ops.size(); ++i) {
+      for (const auto& v : ops[i].iov) expected[i] += v.iov_len;
+      if (ops[i].iov.empty() || ops[i].iov.size() > IOV_MAX || expected[i] == 0) {
+        unqueueable.push_back(i);
+      } else {
+        order.push_back(i);
+      }
+    }
+
+    size_t next = 0;  // into order
+    size_t settled = 0;
+    size_t inflight = 0;
+    std::vector<size_t> resubmit;
+    std::vector<uint8_t> eagain_retries(ops.size(), 0);
+    bool broken = false;
+    while (settled < order.size()) {
+      uint32_t tail = *sq_tail_;
+      const uint32_t free_sqes = ring_cap - (tail - *sq_head_);
+      size_t room = std::min<size_t>(free_sqes, cap - inflight);
+      uint32_t queued = 0;
+      while (room > 0 && (!resubmit.empty() || next < order.size())) {
+        size_t op;
+        if (!resubmit.empty()) {
+          op = resubmit.back();
+          resubmit.pop_back();
+        } else {
+          op = order[next++];
+        }
+        const uint32_t idx = tail & *sq_ring_mask_;
+        struct io_uring_sqe* sqe = &sqes_[idx];
+        std::memset(sqe, 0, sizeof(*sqe));
+        sqe->opcode = IORING_OP_READV;
+        sqe->fd = ops[op].fd;
+        sqe->off = ops[op].offset;
+        sqe->addr = reinterpret_cast<uint64_t>(ops[op].iov.data());
+        sqe->len = static_cast<uint32_t>(ops[op].iov.size());
+        sqe->user_data = static_cast<uint64_t>(op + 1);
+        sq_array_[idx] = idx;
+        ++tail;
+        ++queued;
+        --room;
+      }
+      if (queued > 0) {
+        std::atomic_thread_fence(std::memory_order_release);
+        *sq_tail_ = tail;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        inflight += queued;
+      }
+      // SQEs the kernel has not taken yet go in with the wait, so none is left
+      // behind in the ring.
+      int ret;
+      do {
+        ret = static_cast<int>(syscall(__NR_io_uring_enter, ring_fd_, *sq_tail_ - *sq_head_, 1,
+                                       IORING_ENTER_GETEVENTS, nullptr, sizeof(sigset_t)));
+      } while (ret < 0 && errno == EINTR);
+      if (ret < 0) {
+        broken = true;
+        break;
+      }
+      uint32_t cq_h = *cq_head_;
+      const uint32_t cq_t = *cq_tail_;
+      while (cq_h != cq_t) {
+        const struct io_uring_cqe* cqe = &cqes_[cq_h & *cq_ring_mask_];
+        ++cq_h;
+        --inflight;
+        if (cqe->user_data == 0 || cqe->user_data > ops.size()) continue;
+        const size_t op = static_cast<size_t>(cqe->user_data - 1);
+        const int res = CompletionResult(cqe);
+        if (res == -EAGAIN && eagain_retries[op] < kMaxEagainRetries) {
+          ++eagain_retries[op];
+          resubmit.push_back(op);
+          continue;
+        }
+        (*ok)[op] = res >= 0 && static_cast<size_t>(res) == expected[op];
+        ++settled;
+      }
+      *cq_head_ = cq_h;
+    }
+    if (broken) {
+      // The ring refused us: let what it holds finish (it still points into
+      // ops), and read the rest synchronously below.
+      for (size_t i = next; i < order.size(); ++i) unqueueable.push_back(order[i]);
+      for (size_t op : resubmit) unqueueable.push_back(op);
+      while (inflight > 0) {
+        const int ret =
+            static_cast<int>(syscall(__NR_io_uring_enter, ring_fd_, *sq_tail_ - *sq_head_, 1,
+                                     IORING_ENTER_GETEVENTS, nullptr, sizeof(sigset_t)));
+        if (ret < 0 && errno != EINTR) break;
+        uint32_t cq_h = *cq_head_;
+        const uint32_t cq_t = *cq_tail_;
+        while (cq_h != cq_t) {
+          const struct io_uring_cqe* cqe = &cqes_[cq_h & *cq_ring_mask_];
+          ++cq_h;
+          --inflight;
+          if (cqe->user_data == 0 || cqe->user_data > ops.size()) continue;
+          const size_t op = static_cast<size_t>(cqe->user_data - 1);
+          if (cqe->res >= 0 && static_cast<size_t>(cqe->res) == expected[op]) {
+            (*ok)[op] = true;
+          } else {
+            unqueueable.push_back(op);
+          }
+        }
+        *cq_head_ = cq_h;
+      }
+    }
+    if (unqueueable.empty()) return;
+    std::vector<IoReadvOp> rest;
+    rest.reserve(unqueueable.size());
+    for (size_t op : unqueueable) rest.push_back(ops[op]);
+    std::vector<bool> rest_ok;
+    StorageIoDriver::ReadvEach(rest, 1, &rest_ok);
+    for (size_t k = 0; k < unqueueable.size(); ++k) (*ok)[unqueueable[k]] = rest_ok[k];
   }
 
   IoCapabilities Capabilities() const override {

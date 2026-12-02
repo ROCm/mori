@@ -101,6 +101,15 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
     }
   }
   writer_ = std::make_unique<segment::Writer>(*io_driver_, ssd_config_.verify_crc);
+  if (!io_driver_->Capabilities().thread_safe && ssd_config_.io.write_rings > 1) {
+    for (size_t i = 0; i < ssd_config_.io.write_rings; ++i) {
+      auto ring = std::make_unique<WriteRing>();
+      ring->driver = CreateStorageIoDriver(ssd_config_.io.backend,
+                                           static_cast<uint32_t>(ssd_config_.io.queue_depth));
+      ring->writer = std::make_unique<segment::Writer>(*ring->driver, ssd_config_.verify_crc);
+      write_rings_.push_back(std::move(ring));
+    }
+  }
   fs::create_directories(dir_);
 
   segment_size_ = ssd_config_.segment_size_bytes;
@@ -473,15 +482,10 @@ bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
   DisposeSegments(&doomed);
   if (pinned.empty()) return false;
 
-  // Phase 2: perform I/O outside mu_ (io_mu_ serializes non-thread-safe backends)
-  const bool needs_io_lock = !io_driver_->Capabilities().thread_safe;
-  IoStatus status;
-  if (needs_io_lock) {
-    std::lock_guard<std::mutex> io_lock(io_mu_);
-    status = writer_->WriteRecord(write_fd, pr, ShouldSyncOnWrite());
-  } else {
-    status = writer_->WriteRecord(write_fd, pr, ShouldSyncOnWrite());
-  }
+  // Phase 2: perform I/O outside mu_ (on a write ring; see WithWriter)
+  const IoStatus status = WithWriter([&](const segment::Writer& writer) {
+    return writer.WriteRecord(write_fd, pr, ShouldSyncOnWrite());
+  });
 
   const bool ok = status.ok();
   {
@@ -571,15 +575,10 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
   if (prepared.empty()) return results;
 
   // Phase 2: perform I/O outside mu_
-  const bool needs_io_lock = !io_driver_->Capabilities().thread_safe;
   const auto t_io = ssdperf::Now();
-  IoStatus status;
-  if (needs_io_lock) {
-    std::lock_guard<std::mutex> io_lock(io_mu_);
-    status = writer_->WriteRecords(write_fd, prepared, ShouldSyncOnWrite(), &sync_ms);
-  } else {
-    status = writer_->WriteRecords(write_fd, prepared, ShouldSyncOnWrite(), &sync_ms);
-  }
+  const IoStatus status = WithWriter([&](const segment::Writer& writer) {
+    return writer.WriteRecords(write_fd, prepared, ShouldSyncOnWrite(), &sync_ms);
+  });
   io_ms = ssdperf::MsSince(t_io) - sync_ms;
 
   if (ssdperf::Enabled()) {
@@ -1355,10 +1354,27 @@ IoStatus SSDTier::BatchRead(const std::function<IoStatus(StorageIoDriver&)>& rea
   return read(*ring.driver);
 }
 
+IoStatus SSDTier::WithWriter(const std::function<IoStatus(const segment::Writer&)>& write) const {
+  if (write_rings_.empty()) {
+    if (io_driver_->Capabilities().thread_safe) return write(*writer_);
+    std::lock_guard<std::mutex> io_lock(io_mu_);
+    return write(*writer_);
+  }
+  // A free ring if any, else queue on the round-robin pick (as BatchRead).
+  const size_t first = next_write_ring_.fetch_add(1, std::memory_order_relaxed);
+  for (size_t k = 0; k < write_rings_.size(); ++k) {
+    WriteRing& ring = *write_rings_[(first + k) % write_rings_.size()];
+    std::unique_lock<std::mutex> lock(ring.mu, std::try_to_lock);
+    if (lock.owns_lock()) return write(*ring.writer);
+  }
+  WriteRing& ring = *write_rings_[first % write_rings_.size()];
+  std::lock_guard<std::mutex> lock(ring.mu);
+  return write(*ring.writer);
+}
+
 IoStatus SSDTier::WritePrepared(int fd, const segment::PreparedRecord& pr, bool sync) const {
-  if (io_driver_->Capabilities().thread_safe) return writer_->WriteRecord(fd, pr, sync);
-  std::lock_guard<std::mutex> io_lock(io_mu_);
-  return writer_->WriteRecord(fd, pr, sync);
+  return WithWriter(
+      [&](const segment::Writer& writer) { return writer.WriteRecord(fd, pr, sync); });
 }
 
 std::optional<RecordReservation> SSDTier::ReserveRecord(const std::string& key, size_t size) {

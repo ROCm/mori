@@ -188,6 +188,9 @@ class SSDTier : public TierBackend {
   // Runs a batch read on a free read ring (io_driver_ under io_mu_ without
   // read rings); adds the time spent waiting for one to *wait_ms.
   IoStatus BatchRead(const std::function<IoStatus(StorageIoDriver&)>& read, double* wait_ms) const;
+  // Runs a record write with a free write ring's writer (writer_ under io_mu_
+  // without write rings).
+  IoStatus WithWriter(const std::function<IoStatus(const segment::Writer&)>& write) const;
   bool ShouldVerifyCrc(bool crc_valid) const { return ssd_config_.verify_crc && crc_valid; }
   int TierThreads() const;
 
@@ -221,6 +224,13 @@ class SSDTier : public TierBackend {
   };
   std::vector<std::unique_ptr<ReadRing>> read_rings_;  // empty = reads use io_driver_
   mutable std::atomic<size_t> next_read_ring_{0};
+  struct WriteRing {
+    std::mutex mu;
+    std::unique_ptr<StorageIoDriver> driver;
+    std::unique_ptr<segment::Writer> writer;
+  };
+  std::vector<std::unique_ptr<WriteRing>> write_rings_;  // empty = writes use writer_
+  mutable std::atomic<size_t> next_write_ring_{0};
   segment::Index index_;
   segment::Scanner scanner_;
   std::unique_ptr<segment::Writer> writer_;
