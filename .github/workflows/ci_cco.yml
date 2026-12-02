@@ -175,7 +175,9 @@ jobs:
               out=\$(timeout 240 ./build/tests/cpp/cco/\$t 8 2>&1) || { echo \"\$out\"; exit 1; }; \
               echo \"\$out\"; \
               case \"\$out\" in *SKIP*) echo \"\$t SKIPped: SDMA is not active\"; exit 1;; esac; \
-            done"
+            done && \
+            echo \"=== test_m2n_substrate --transport sdma ===\" && \
+            timeout 240 ./build/tests/cpp/cco/test_m2n_substrate 8 --transport sdma --channels 2"
 
       - name: Run CCO SDMA benchmarks (2 ranks, smoke)
         if: contains(fromJSON(inputs.groups), 'cco')
