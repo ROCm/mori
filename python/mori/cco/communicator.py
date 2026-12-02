@@ -347,6 +347,13 @@ class DevCommHandle(CCOResource):
         self._check_valid()
         return self._dev_comm.sdma_num_queue
 
+    @property
+    def sdma_paired_engines(self) -> bool:
+        """True when, on every rank, each peer's queues q and q ^ 1 (q even) sit on
+        different SDMA engines (the communicator agrees on it when it creates them)."""
+        self._check_valid()
+        return self._dev_comm.sdma_paired_engines
+
     def __repr__(self) -> str:
         if not self.is_valid:
             return "<DevCommHandle: closed>"

@@ -232,7 +232,7 @@ uint32_t hsakmtNodeForKfdNode(int node) {
 
 }  // namespace
 
-SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) {
+SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) : engineId_(engineId) {
   // Allocate SDMA queue buffer on device side, requires ExecuteAccess
   HsaMemFlags memFlags = {};
   memFlags.ui32.NonPaged = 1;

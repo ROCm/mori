@@ -53,7 +53,11 @@ class SdmaQueue {
 
   SdmaQueueDeviceHandle* deviceHandle() const;
 
+  // The SDMA engine the queue was created on.
+  uint32_t engineId() const { return engineId_; }
+
  private:
+  uint32_t engineId_;
   uint64_t* cachedWptr_;
   uint64_t* committedWptr_;
   void* queueBuffer_;
