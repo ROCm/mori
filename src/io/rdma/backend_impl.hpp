@@ -196,6 +196,9 @@ class RdmaManager {
 
  private:
   application::RdmaDeviceContext* GetOrCreateDeviceContext(int devId);
+  // Held across destroying QPs and CQs; see RdmaAsyncEventMonitor::HoldEvents. Empty
+  // when the monitor is off. Taken before mu, never under it.
+  std::unique_lock<std::mutex> HoldAsyncEvents();
 
  private:
   RdmaBackendConfig config;

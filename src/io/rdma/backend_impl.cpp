@@ -634,9 +634,15 @@ application::RdmaEndpoint RdmaManager::CreateEndpoint(int devId) {
   return rdmaEp;
 }
 
+std::unique_lock<std::mutex> RdmaManager::HoldAsyncEvents() {
+  if (!asyncEventMonitor_) return {};
+  return asyncEventMonitor_->HoldEvents();
+}
+
 bool RdmaManager::DestroyEndpointNoThrow(int devId, const application::RdmaEndpoint& ep,
                                          bool releaseFailures) noexcept {
   try {
+    std::unique_lock<std::mutex> events = HoldAsyncEvents();
     std::unique_lock<std::shared_mutex> lock(mu);
     if (devId < 0 || devId >= static_cast<int>(deviceCtxs.size()) || deviceCtxs[devId] == nullptr) {
       MORI_IO_WARN("DestroyEndpointNoThrow: invalid devId={} for qpn={}", devId, ep.handle.qpn);
@@ -717,6 +723,8 @@ std::string RdmaManager::DeviceName(int devId) const {
 }
 
 size_t RdmaManager::DropPeerFailures(const EngineKey& remote) {
+  // An async event the monitor already took is reported before the purge, not behind it.
+  std::unique_lock<std::mutex> events = HoldAsyncEvents();
   return peerFailures_.DropPending(remote);
 }
 
