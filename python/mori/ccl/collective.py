@@ -569,16 +569,17 @@ class All2allSdma:
             ctypes.c_uint64.from_buffer(
                 self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 40
             ).value = (ll_half // 4)
-            # A reduce handle: what the peers send to be summed lands in ordinary
-            # memory of the handle, registered like an output, because the symmetric
-            # heap is uncached. It holds two halves, which consecutive calls alternate
+            # A reduce handle, and one that copies what lands into the caller's output:
+            # what the peers send lands in ordinary memory of the handle, registered
+            # like an output, because the symmetric heap is uncached and a kernel that
+            # reads it back while the peers still write is slower for it. It holds two halves, which consecutive calls alternate
             # between. The ranks tell each other once, here, whether their scratch is
             # reached (a call of the kernel that only exchanges start tokens); unless
             # every rank's is, every rank lands the data in the transit buffers
             # instead.
             self._tdm_scratch = None
             self._tdm_scratch_ok = False
-            if self._reduce:
+            if self._reduce or self._copy_out:
                 # A tile of slack: the load of a last piece is rounded up to whole rows.
                 # A third half takes the sums the peers send back (_fused).
                 halves = 3 if self._fused else 2
@@ -769,6 +770,9 @@ class All2allSdma:
             word |= self._reduce << 60
             if self._tdm_scratch_ok:
                 word |= 1 << 59
+        elif wide and not lines and self._tdm_scratch_ok:
+            # Bit 59 without a reduce: the tiles land in the scratch.
+            word |= 1 << 59
         if self._scatter:
             word |= 1 << 57
         if self._gather:

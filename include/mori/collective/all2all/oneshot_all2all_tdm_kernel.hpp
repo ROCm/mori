@@ -1614,11 +1614,12 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
 // neither waits for the other. A warp owns a tile of tileElems elements in LDS.
 //   Transfer blocks (the first `grid` blocks) push as the all-to-all does: item i is tile
 // i / npes for rank d(i), and a tile for rank r lands at myPe * region of the half of r's
-// landing memory the call number selects. Warp 0 of a block does not push: the other warps
-// count their items in `done` (LDS) as they go out, and warp 0 tells every peer the least of
-// those counts whenever it grows, in word 5 of slot (myPe, block) among the tile words of the
-// peer's output transit buffer, under the call number. A word to three peers costs a warp about
-// as much as half a tile, which is why the pushing warps do not raise it themselves.
+// landing memory the call number selects. The warps of a block take its items, blk + grid * j,
+// in order from a counter in `done` (LDS) and leave there the item they work on. Warp 0 tells
+// every peer how many items of the block are out, the least of those, in word 5 of slot (myPe,
+// block) among the tile words of the peer's output transit buffer, under the call number. A
+// word to three peers costs a warp about as long as a tile takes to be through, so it tells
+// while its own tile is on its way, and when the block is through.
 //   The other sumGrid blocks, by what the call is:
 //   kind 0        an all-to-all (srcStride chunk4) or an all-gather (srcStride 0) into res4,
 //                 npes chunks. They take the tiles of every rank's chunk in order, wait for
@@ -1653,7 +1654,6 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
 // blocks then start after them. That is this rank's business alone; its peers run as ever.
 //   The landing memory is the output transit buffer, or the scratch the handle registered
 // (landMemObj); the words are always in the output transit buffer.
-constexpr unsigned kCclTdmWideDone = 0xFFFFFFFFU;
 constexpr uint32_t kCclTdmWideBatch = 16;
 __device__ __forceinline__ void CclTdmWide(
     int myPe, int npes, const uint32_t* src4, uint32_t* res4, uint32_t* localTransit,
@@ -1672,18 +1672,20 @@ __device__ __forceinline__ void CclTdmWide(
   const uint32_t region = halfElems / np;
   const uint32_t tileStride =
       (region + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
-  const uint32_t pushWarps = grid * (warpsPerBlock - 1);
   const bool peerLane = laneId < npes && laneId != myPe;
 
-  if (!sums && warpId == 0) {
+  if (!sums) {
+    // The items of this block, blk + grid * j, in the order the warps take them.
+    const uint32_t mine = blk < items ? (items - 1 - blk) / grid + 1 : 0;
     unsigned told = 0;
-    while (told != kCclTdmWideDone) {
-      unsigned least = kCclTdmWideDone;
-      for (uint32_t w = 1; w < warpsPerBlock; ++w) {
+    // Warp 0: every item below the least a warp works on is out.
+    auto tell = [&]() {
+      unsigned least = mine;
+      for (uint32_t w = 0; w < warpsPerBlock; ++w) {
         const unsigned d = __atomic_load_n(done + w, __ATOMIC_RELAXED);
         if (d < least) least = d;
       }
-      if (least == told) continue;
+      if (least == told) return;
       told = least;
       if (peerLane) {
         uint64_t* const word =
@@ -1693,29 +1695,53 @@ __device__ __forceinline__ void CclTdmWide(
             (me * tileStride + blk) * kCclTdmA2aWordGap + 5;
         __scoped_atomic_store_n(word, (call << 32) | told, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       }
-    }
-    return;
-  }
-  if (!sums) {
-    unsigned out = 0;
-    for (uint32_t i = static_cast<uint32_t>(warpId - 1) * grid + blk; i < items; i += pushWarps) {
+    };
+    for (;;) {
+      unsigned j32 = 0;
+      if (laneId == 0) {
+        j32 = atomicAdd(done + warpsPerBlock, 1u);
+        if (j32 > mine) j32 = mine;
+        __atomic_store_n(done + warpId, j32, __ATOMIC_RELAXED);
+      }
+      const uint32_t j = __shfl(j32, 0);
+      if (j >= mine) break;
+      const uint32_t i = blk + grid * j;
       const uint32_t tile = i / np;
       const uint32_t destPe = rotate ? (i + i / grid) % np : i % np;
+      uint32_t sent = 0;
+      uint32_t n = 0;
+      uint32_t* dst = nullptr;
+      const uint32_t* src = nullptr;
       if (destPe != me) {
         const uint32_t off = tile * tileElems;
-        const uint32_t n = (off + tileElems <= chunk4) ? tileElems : chunk4 - off;
-        uint32_t* const dst =
-            reinterpret_cast<uint32_t*>(landMemObj->GetAs<uint8_t*>(static_cast<int>(destPe))) +
-            half + me * region + off;
-        if (CclTdmA2aWarpCopySys(dst, src4 + destPe * srcStride + off, n, ldsTile, laneId,
-                                 waveSize)) {
-          __threadfence_system();
+        n = (off + tileElems <= chunk4) ? tileElems : chunk4 - off;
+        dst = reinterpret_cast<uint32_t*>(landMemObj->GetAs<uint8_t*>(static_cast<int>(destPe))) +
+              half + me * region + off;
+        src = src4 + destPe * srcStride + off;
+        const int rows = static_cast<int>(n / MORI_CCL_TDM_A2A_TILE_W);
+        const uintptr_t addrBits =
+            reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+        if ((addrBits & 127) == 0 && rows >= 2) {
+          const gfx1250_TDM_GROUP1 g1 = CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, rows);
+          CclTdmIssueLoadSys(ldsTile, src, g1);
+          __builtin_amdgcn_s_wait_tensorcnt(0);
+          CclTdmIssueStoreSys(dst, ldsTile, g1);
+          sent = static_cast<uint32_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
         }
       }
-      ++out;
-      if (laneId == 0) __atomic_store_n(done + warpId, out, __ATOMIC_RELAXED);
+      // The word goes out while the tile does: the warp waits as long for either to be through.
+      if (warpId == 0) tell();
+      if (sent != 0) __builtin_amdgcn_s_wait_tensorcnt(0);
+      if (sent < n) {
+        for (uint32_t e = sent + laneId; e < n; e += waveSize) {
+          __scoped_atomic_store_n(dst + e, src[e], __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+        }
+        __threadfence_system();
+      }
     }
-    if (laneId == 0) __atomic_store_n(done + warpId, kCclTdmWideDone, __ATOMIC_RELAXED);
+    if (warpId == 0) {
+      while (told != mine) tell();
+    }
     return;
   }
 
@@ -1731,8 +1757,8 @@ __device__ __forceinline__ void CclTdmWide(
   const uint64_t* const words = reinterpret_cast<const uint64_t*>(localTransit + wordsElems);
   // Waits until rank s has the tile out whose item, for this rank, is i on every rank.
   auto landed = [&](uint32_t s, uint32_t i) {
-    CclTdmA2aWaitPeer(words + (s * tileStride + i % pushWarps % grid) * kCclTdmA2aWordGap + 5,
-                      (call << 32) | (i / pushWarps + 1), myPe, static_cast<int>(s));
+    CclTdmA2aWaitPeer(words + (s * tileStride + i % grid) * kCclTdmA2aWordGap + 5,
+                      (call << 32) | (i / grid + 1), myPe, static_cast<int>(s));
   };
 
   if (kind == 0) {
