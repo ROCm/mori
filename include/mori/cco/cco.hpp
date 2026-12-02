@@ -1709,6 +1709,32 @@ inline __device__ void ccoSdmaWriteAtomic(uint32_t* queueBuf, uint64_t at, HSAui
   ccoSdmaWritePacket(queueBuf, at, ccoCreateAtomicIncPacket(target));
 }
 
+// Back-to-back packing makes a put without signals a doorbelled run of exactly one COPY packet.
+// On MI355X such runs can wedge the copy engine when the next run on the same queue is rung within
+// a few microseconds: gemm_a2a fused-sdma at 8 chunks per destination stalled in 16 runs of 16, the
+// engine's read pointer stopping short of the committed write pointer, and a re-rung doorbell does
+// not move it. Any second packet in the run prevents it. A NOP or a POLL costs about 1.3 us of
+// engine time and a second COPY about 0.2 us, so such a copy goes out as two COPY packets of half
+// the bytes each, or, too small to split, with a trailing NOP.
+inline __device__ uint64_t ccoSdmaLoneCopyBytes(size_t size) {
+  return size >= 2 * sizeof(uint32_t) ? 2 * CCO_SDMA_COPY_BYTES
+                                      : CCO_SDMA_COPY_BYTES + sizeof(uint32_t);
+}
+
+inline __device__ void ccoSdmaWriteLoneCopy(uint32_t* queueBuf, uint64_t at, void* srcPtr,
+                                            void* dstPtr, size_t size) {
+  if (size >= 2 * sizeof(uint32_t)) {
+    const size_t half = (size / 2) & ~(sizeof(uint32_t) - 1);
+    ccoSdmaWriteCopy(queueBuf, at, srcPtr, dstPtr, half);
+    ccoSdmaWriteCopy(queueBuf, at + CCO_SDMA_COPY_BYTES, static_cast<char*>(srcPtr) + half,
+                     static_cast<char*>(dstPtr) + half, size - half);
+  } else {
+    ccoSdmaWriteCopy(queueBuf, at, srcPtr, dstPtr, size);
+    const uint32_t nop = 0;
+    ccoSdmaWriteDwords(queueBuf, at + CCO_SDMA_COPY_BYTES, &nop, 1);
+  }
+}
+
 // One rectangle: `height` rows of `widthBytes`, rows `srcPitch` / `dstPitch`
 // bytes apart. src and dst point at the rectangle's first byte.
 struct ccoSdmaRect {
@@ -1889,15 +1915,23 @@ inline __device__ void ccoSdmaPutGrouped(ccoSdmaQueueDeviceHandle* shared, void*
       const int leaderLane = probe;  // lowest lane of the group by construction
 
       constexpr uint64_t kStride = ccoSdmaStrideBytes<localSignal, remoteSignal, signalPerCopy>();
-      const uint64_t runBytes = ccoSdmaGroupBytes<localSignal, remoteSignal, signalPerCopy>(cnt);
+      // A group of one without signals would be a lone COPY (see ccoSdmaWriteLoneCopy).
+      const bool lone = !localSignal && !remoteSignal && cnt == 1;
+      const uint64_t runBytes =
+          lone ? ccoSdmaLoneCopyBytes(copy_size)
+               : ccoSdmaGroupBytes<localSignal, remoteSignal, signalPerCopy>(cnt);
 
       ccoSdmaQueueDeviceHandle handle = *impl::global(shared);
       uint64_t base = (myIdx == 0) ? handle.ReserveSlot(runBytes, shared) : 0;
       base = impl::waveBcastLane(base, leaderLane);
 
-      ccoSdmaFillLane<localSignal, remoteSignal, signalPerCopy>(
-          handle.queueBuf, base + myIdx * kStride, localTarget, remoteTarget, srcBuf, dstBuf,
-          copy_size);
+      if (lone) {
+        ccoSdmaWriteLoneCopy(handle.queueBuf, base, srcBuf, dstBuf, copy_size);
+      } else {
+        ccoSdmaFillLane<localSignal, remoteSignal, signalPerCopy>(
+            handle.queueBuf, base + myIdx * kStride, localTarget, remoteTarget, srcBuf, dstBuf,
+            copy_size);
+      }
       // One signal for the group, after every copy in it.
       if constexpr (!signalPerCopy) {
         if (myIdx == cnt - 1)
@@ -2001,11 +2035,18 @@ inline __device__ void ccoSdmaPutThread(void* srcBuf, void* dstBuf, size_t copy_
   // Post alone: one reservation, one doorbell, nothing to coordinate.
   auto postSolo = [&]() {
     ccoSdmaQueueDeviceHandle handle = *impl::global(shared);
-    const uint64_t bytes = ccoSdmaGroupBytes<localSignal, remoteSignal, kPerCopy>(1);
+    // Without signals the run would be a lone COPY (see ccoSdmaWriteLoneCopy).
+    constexpr bool kLone = !localSignal && !remoteSignal;
+    const uint64_t bytes = kLone ? ccoSdmaLoneCopyBytes(copy_size)
+                                 : ccoSdmaGroupBytes<localSignal, remoteSignal, kPerCopy>(1);
     const uint64_t base = handle.ReserveSlot(bytes, shared);
-    ccoSdmaWriteCopy(handle.queueBuf, base, srcBuf, dstBuf, copy_size);
-    ccoSdmaWriteSignals<localSignal, remoteSignal>(handle.queueBuf, base + CCO_SDMA_COPY_BYTES,
-                                                   localTarget, remoteTarget);
+    if constexpr (kLone) {
+      ccoSdmaWriteLoneCopy(handle.queueBuf, base, srcBuf, dstBuf, copy_size);
+    } else {
+      ccoSdmaWriteCopy(handle.queueBuf, base, srcBuf, dstBuf, copy_size);
+      ccoSdmaWriteSignals<localSignal, remoteSignal>(handle.queueBuf, base + CCO_SDMA_COPY_BYTES,
+                                                     localTarget, remoteTarget);
+    }
     if constexpr (kRing) {
       handle.submitPacket(base, base + bytes);
     } else {
@@ -2059,11 +2100,18 @@ inline __device__ void ccoSdmaPutThread(void* srcBuf, void* dstBuf, size_t copy_
     // Every lane on its own queue: reserve and fill in parallel, then publish
     // in chain order (see ccoSdmaPublishInChainOrder for why not submitPacket).
     ccoSdmaQueueDeviceHandle handle = *impl::global(shared);
-    const uint64_t bytes = ccoSdmaGroupBytes<localSignal, remoteSignal, kPerCopy>(1);
+    // Without signals the run would be a lone COPY (see ccoSdmaWriteLoneCopy).
+    constexpr bool kLone = !localSignal && !remoteSignal;
+    const uint64_t bytes = kLone ? ccoSdmaLoneCopyBytes(copy_size)
+                                 : ccoSdmaGroupBytes<localSignal, remoteSignal, kPerCopy>(1);
     const uint64_t base = handle.ReserveSlot(bytes, shared);
-    ccoSdmaWriteCopy(handle.queueBuf, base, srcBuf, dstBuf, copy_size);
-    ccoSdmaWriteSignals<localSignal, remoteSignal>(handle.queueBuf, base + CCO_SDMA_COPY_BYTES,
-                                                   localTarget, remoteTarget);
+    if constexpr (kLone) {
+      ccoSdmaWriteLoneCopy(handle.queueBuf, base, srcBuf, dstBuf, copy_size);
+    } else {
+      ccoSdmaWriteCopy(handle.queueBuf, base, srcBuf, dstBuf, copy_size);
+      ccoSdmaWriteSignals<localSignal, remoteSignal>(handle.queueBuf, base + CCO_SDMA_COPY_BYTES,
+                                                     localTarget, remoteTarget);
+    }
     if constexpr (!kRing) {
       // Aggregate: nobody rings here, so publish the packet dwords now (same
       // reason as postSolo's aggregate branch).
