@@ -221,6 +221,8 @@ _TDM_A2A_WORD_GAP_BYTES = 256
 # must use the same value. Receivers poll the lines, which has been verified
 # only on GPUs whose local memory the driver maps MTYPE_RW.
 _TDM_A2A_LL128_MAX_BYTES = 512 * 1024
+# The largest output transit buffer of a handle.
+_TDM_A2A_MAX_TRANSIT_BYTES = 8 << 30
 # Must equal kCclLlUnitBytes and kCclLlUnitPayload in the kernel header.
 _TDM_A2A_LL128_UNIT_BYTES = 512
 _TDM_A2A_LL128_UNIT_PAYLOAD = 480
@@ -492,6 +494,14 @@ class All2allSdma:
             self._handle = handle_class(my_pe, npes, 512 * 1024 * 1024, handle_copy)
         self._output_transit_bytes = self._handle.get_output_transit_buffer()[1] - extra
         if self._backend == "tdm":
+            # The kernels index 4-byte elements with 32 bits, and the scratch of a
+            # reduce is one and a half times the output transit buffer.
+            if self._output_transit_bytes + extra > _TDM_A2A_MAX_TRANSIT_BYTES:
+                raise ValueError(
+                    f"the TDM all2all takes an output transit buffer of at most "
+                    f"{_TDM_A2A_MAX_TRANSIT_BYTES} bytes, got "
+                    f"{self._output_transit_bytes + extra}"
+                )
             if npes > _TDM_WAVE_SIZE:
                 raise ValueError(
                     f"the TDM all2all signals its peers from one wave32 and takes at "

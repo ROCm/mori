@@ -165,6 +165,11 @@ static_assert(sizeof(CclTdmAll2allArgs) == 160, "collective.py packs 160 bytes")
 
 namespace detail {
 
+// Counts and offsets of 4-byte elements are 32-bit in the kernels below. The target has no
+// 64-bit division: one is a few hundred instructions, a tenth of a microsecond, and a warp
+// takes dozens to find its tiles. collective.py keeps every buffer a kernel indexes below 2^32
+// elements.
+
 // CclTdmIssueLoad at system scope (bits 3-4 of the builtin's last operand, as on the stores): the
 // load sees what another GPU stored. Every load of this file is one, the landing memory being
 // what most of them read; it costs nothing over the plain load.
@@ -186,8 +191,8 @@ __device__ __forceinline__ void CclTdmIssueLoadSys(uint32_t* ldsTile, const uint
 // chunk that is not whole pairs of rows, everything when an address is off 128 bytes, and the
 // pieces of a reduce once there are more ranks than a tile has pairs of rows. Their loads need
 // an acquire at system scope first, which is not cheap; the engine's loads carry the scope.
-__device__ __forceinline__ bool CclTdmA2aLanesRead(size_t chunk4, const uint32_t* out,
-                                                   size_t region, size_t np) {
+__device__ __forceinline__ bool CclTdmA2aLanesRead(uint32_t chunk4, const uint32_t* out,
+                                                   uint32_t region, uint32_t np) {
   return chunk4 % (2 * MORI_CCL_TDM_A2A_TILE_W) != 0 ||
          (reinterpret_cast<uintptr_t>(out) & 127) != 0 || ((region * 4) & 127) != 0 ||
          np > MORI_CCL_TDM_A2A_TILE_H / 2;
@@ -197,9 +202,9 @@ __device__ __forceinline__ bool CclTdmA2aLanesRead(size_t chunk4, const uint32_t
 // LDS tile. TDM takes whole rows, at least two of them (the EP planner in
 // src/ops/dispatch_combine_v2/tdm_align.hpp never issues a one-row shape either), and only when
 // both addresses sit on a 128 B boundary. The lanes copy the rest.
-__device__ __forceinline__ void CclTdmA2aWarpCopy(uint32_t* dst, const uint32_t* src, size_t n,
+__device__ __forceinline__ void CclTdmA2aWarpCopy(uint32_t* dst, const uint32_t* src, uint32_t n,
                                                   uint32_t* ldsTile, int laneId, int waveSize) {
-  size_t done = 0;
+  uint32_t done = 0;
   const uintptr_t addrBits = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
   const int rows = static_cast<int>(n / MORI_CCL_TDM_A2A_TILE_W);
   if ((addrBits & 127) == 0 && rows >= 2) {
@@ -208,19 +213,19 @@ __device__ __forceinline__ void CclTdmA2aWarpCopy(uint32_t* dst, const uint32_t*
     __builtin_amdgcn_s_wait_tensorcnt(0);
     CclTdmIssueStore(dst, ldsTile, g1);
     __builtin_amdgcn_s_wait_tensorcnt(0);
-    done = static_cast<size_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
+    done = static_cast<uint32_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
   }
-  for (size_t i = done + laneId; i < n; i += waveSize) dst[i] = src[i];
+  for (uint32_t i = done + laneId; i < n; i += waveSize) dst[i] = src[i];
 }
 
 // CclTdmA2aWarpCopy with system scope on every store; on the TDM store that is bits 3-4 of the
 // builtin's last operand. Returns whether the lanes stored any of it.
-__device__ __forceinline__ bool CclTdmA2aWarpCopySys(uint32_t* dst, const uint32_t* src, size_t n,
+__device__ __forceinline__ bool CclTdmA2aWarpCopySys(uint32_t* dst, const uint32_t* src, uint32_t n,
                                                      uint32_t* ldsTile, int laneId, int waveSize) {
   typedef int _v4i __attribute__((ext_vector_type(4)));
   typedef int _v8i __attribute__((ext_vector_type(8)));
   constexpr int kCpolScopeSys = 0x18;
-  size_t done = 0;
+  uint32_t done = 0;
   const uintptr_t addrBits = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
   const int rows = static_cast<int>(n / MORI_CCL_TDM_A2A_TILE_W);
   if ((addrBits & 127) == 0 && rows >= 2) {
@@ -234,9 +239,9 @@ __device__ __forceinline__ bool CclTdmA2aWarpCopySys(uint32_t* dst, const uint32
     _v8i z8{0, 0, 0, 0, 0, 0, 0, 0};
     __builtin_amdgcn_tensor_store_from_lds(g0.m_bitfield, g1.m_bitfield, z4, z4, z8, kCpolScopeSys);
     __builtin_amdgcn_s_wait_tensorcnt(0);
-    done = static_cast<size_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
+    done = static_cast<uint32_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
   }
-  for (size_t i = done + laneId; i < n; i += waveSize) {
+  for (uint32_t i = done + laneId; i < n; i += waveSize) {
     __scoped_atomic_store_n(dst + i, src[i], __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
   }
   return done < n;
@@ -276,14 +281,14 @@ __device__ __forceinline__ void CclTdmA2aWaitLocal(const uint64_t* word, uint64_
 // lane fills a 512-byte unit of 4 lines and 480 payload bytes: lane l writes slot l % 8 of line
 // l / 8, and slot 7 carries 8 payload bytes and the call number. This relies on a peer seeing a
 // line that one store wrote either whole or not at all.
-constexpr size_t kCclLlUnitBytes = 512;
-constexpr size_t kCclLlLinePayload = 120;
-constexpr size_t kCclLlUnitPayload = 480;
+constexpr uint32_t kCclLlUnitBytes = 512;
+constexpr uint32_t kCclLlLinePayload = 120;
+constexpr uint32_t kCclLlUnitPayload = 480;
 typedef int CclLlV4i __attribute__((ext_vector_type(4)));
 
 // Eight bytes at byte h (a multiple of 8) of a chunk of `limit` bytes (a multiple of 4), zeros past
 // its end. al8: the chunk starts on an 8-byte boundary.
-__device__ __forceinline__ uint2 CclLlLoad8(const char* src, size_t h, size_t limit, bool al8) {
+__device__ __forceinline__ uint2 CclLlLoad8(const char* src, uint32_t h, uint32_t limit, bool al8) {
   if (h + 8 <= limit) {
     if (al8) return *reinterpret_cast<const uint2*>(src + h);
     const uint32_t* p = reinterpret_cast<const uint32_t*>(src + h);
@@ -293,7 +298,8 @@ __device__ __forceinline__ uint2 CclLlLoad8(const char* src, size_t h, size_t li
   return make_uint2(0u, 0u);
 }
 
-__device__ __forceinline__ void CclLlStore8(char* dst, size_t h, uint2 v, size_t limit, bool al8) {
+__device__ __forceinline__ void CclLlStore8(char* dst, uint32_t h, uint2 v, uint32_t limit,
+                                            bool al8) {
   if (h + 8 <= limit) {
     if (al8) {
       *reinterpret_cast<uint2*>(dst + h) = v;
@@ -318,62 +324,62 @@ __device__ __forceinline__ void CclLlStore8(char* dst, size_t h, uint2 v, size_t
 // and of the chunk from rank myPe - 1 - k.
 __device__ __forceinline__ void CclTdmA2aLl128(
     int myPe, int npes, const void* input, void* result,
-    const application::SymmMemObjPtr& outputTransitMemObj, size_t chunkBytes, uint64_t call,
-    size_t llOffBytes, size_t warp, size_t totalWarps, int laneId, int waveSize,
-    size_t srcStrideBytes) {
-  const size_t units = (chunkBytes + kCclLlUnitPayload - 1) / kCclLlUnitPayload;
-  const size_t np = static_cast<size_t>(npes);
-  const size_t me = static_cast<size_t>(myPe);
-  const size_t pairs = (np - 1) * units;
+    const application::SymmMemObjPtr& outputTransitMemObj, uint32_t chunkBytes, uint64_t call,
+    uint32_t llOffBytes, uint32_t warp, uint32_t totalWarps, int laneId, int waveSize,
+    uint32_t srcStrideBytes) {
+  const uint32_t units = (chunkBytes + kCclLlUnitPayload - 1) / kCclLlUnitPayload;
+  const uint32_t np = static_cast<uint32_t>(npes);
+  const uint32_t me = static_cast<uint32_t>(myPe);
+  const uint32_t pairs = (np - 1) * units;
   const int lp = laneId & 7;
-  const size_t laneOff =
-      static_cast<size_t>(laneId >> 3) * kCclLlLinePayload + static_cast<size_t>(lp) * 16;
+  const uint32_t laneOff =
+      static_cast<uint32_t>(laneId >> 3) * kCclLlLinePayload + static_cast<uint32_t>(lp) * 16;
   const char* const in8 = static_cast<const char*>(input);
   char* const out8 = static_cast<char*>(result);
   const bool inAl8 = ((reinterpret_cast<uintptr_t>(input) | chunkBytes) & 7) == 0;
   const bool outAl8 = ((reinterpret_cast<uintptr_t>(result) | chunkBytes) & 7) == 0;
 
-  for (size_t i = warp; i < pairs; i += totalWarps) {
-    const size_t k = i / units;
-    const size_t u = i - k * units;
-    const size_t dest = (me + 1 + k) % np;
+  for (uint32_t i = warp; i < pairs; i += totalWarps) {
+    const uint32_t k = i / units;
+    const uint32_t u = i - k * units;
+    const uint32_t dest = (me + 1 + k) % np;
     const char* const src = in8 + dest * srcStrideBytes;
-    const size_t h = u * kCclLlUnitPayload + laneOff;
+    const uint32_t h = u * kCclLlUnitPayload + laneOff;
     const uint2 a = CclLlLoad8(src, h, chunkBytes, inAl8);
     const uint2 b = lp == 7
                         ? make_uint2(static_cast<uint32_t>(call), static_cast<uint32_t>(call >> 32))
                         : CclLlLoad8(src, h + 8, chunkBytes, inAl8);
     char* const dst =
         reinterpret_cast<char*>(outputTransitMemObj->GetAs<uint8_t*>(static_cast<int>(dest))) +
-        llOffBytes + (me * units + u) * kCclLlUnitBytes + static_cast<size_t>(laneId) * 16;
+        llOffBytes + (me * units + u) * kCclLlUnitBytes + static_cast<uint32_t>(laneId) * 16;
     *reinterpret_cast<uint4*>(dst) = make_uint4(a.x, a.y, b.x, b.y);
   }
 
   {
-    const size_t chunk4 = chunkBytes / 4;
+    const uint32_t chunk4 = chunkBytes / 4;
     const uint32_t* const s4 = reinterpret_cast<const uint32_t*>(in8 + me * srcStrideBytes);
     uint32_t* const d4 = reinterpret_cast<uint32_t*>(out8 + me * chunkBytes);
     const bool al16 =
         ((reinterpret_cast<uintptr_t>(s4) | reinterpret_cast<uintptr_t>(d4)) & 15) == 0;
-    const size_t per = static_cast<size_t>(waveSize) * 4;
-    for (size_t j = warp * per; j < chunk4; j += totalWarps * per) {
-      const size_t e = j + static_cast<size_t>(laneId) * 4;
+    const uint32_t per = static_cast<uint32_t>(waveSize) * 4;
+    for (uint32_t j = warp * per; j < chunk4; j += totalWarps * per) {
+      const uint32_t e = j + static_cast<uint32_t>(laneId) * 4;
       if (al16 && e + 4 <= chunk4) {
         *reinterpret_cast<uint4*>(d4 + e) = *reinterpret_cast<const uint4*>(s4 + e);
       } else {
-        for (size_t q = e; q < e + 4 && q < chunk4; ++q) d4[q] = s4[q];
+        for (uint32_t q = e; q < e + 4 && q < chunk4; ++q) d4[q] = s4[q];
       }
     }
   }
 
   const char* const land =
       reinterpret_cast<const char*>(outputTransitMemObj->localPtr) + llOffBytes;
-  for (size_t i = warp; i < pairs; i += totalWarps) {
-    const size_t k = i / units;
-    const size_t u = i - k * units;
-    const size_t srcPe = (me + np - 1 - k) % np;
+  for (uint32_t i = warp; i < pairs; i += totalWarps) {
+    const uint32_t k = i / units;
+    const uint32_t u = i - k * units;
+    const uint32_t srcPe = (me + np - 1 - k) % np;
     const CclLlV4i* const p = reinterpret_cast<const CclLlV4i*>(
-        land + (srcPe * units + u) * kCclLlUnitBytes + static_cast<size_t>(laneId) * 16);
+        land + (srcPe * units + u) * kCclLlUnitBytes + static_cast<uint32_t>(laneId) * 16);
     CclLlV4i x;
     int spin = 0;
     bool warned = false;
@@ -392,7 +398,7 @@ __device__ __forceinline__ void CclTdmA2aLl128(
       }
     }
     char* const dst = out8 + srcPe * chunkBytes;
-    const size_t h = u * kCclLlUnitPayload + laneOff;
+    const uint32_t h = u * kCclLlUnitPayload + laneOff;
     CclLlStore8(dst, h, make_uint2(static_cast<uint32_t>(x.x), static_cast<uint32_t>(x.y)),
                 chunkBytes, outAl8);
     if (lp != 7) {
@@ -405,7 +411,7 @@ __device__ __forceinline__ void CclTdmA2aLl128(
 // With output set, consecutive words of a peer sit this many u64 apart, so no two share a 128-byte
 // line. MUST AGREE WITH _TDM_A2A_WORD_GAP_BYTES in python/mori/ccl/collective.py, which reserves
 // the words.
-constexpr size_t kCclTdmA2aWordGap = 32;
+constexpr uint32_t kCclTdmA2aWordGap = 32;
 
 // CclTdmIssueStore at system scope.
 __device__ __forceinline__ void CclTdmIssueStoreSys(uint32_t* dst, uint32_t* ldsTile,
@@ -434,13 +440,13 @@ __device__ __forceinline__ void CclTdmIssueStoreSys(uint32_t* dst, uint32_t* lds
 // behind its whole rows goes by the lanes.
 // The engine takes a row at a time and a line is a row, eight times as many as a tile has
 // otherwise: from this many bytes a rank on they cost more than the round trip they save.
-constexpr size_t kCclTdmA2aLinesMaxBytes = 8ULL << 20;
-constexpr size_t kCclLineData = 30;
-constexpr size_t kCclLineElems = 32;
-constexpr size_t kCclLineTile = MORI_CCL_TDM_A2A_TILE_ELEMS / kCclLineElems;
+constexpr uint32_t kCclTdmA2aLinesMaxBytes = 8ULL << 20;
+constexpr uint32_t kCclLineData = 30;
+constexpr uint32_t kCclLineElems = 32;
+constexpr uint32_t kCclLineTile = MORI_CCL_TDM_A2A_TILE_ELEMS / kCclLineElems;
 // The last line of a tile holds two elements only, the ones the stamp of the line before
 // replaced: the engine then takes every row of a whole tile, on both sides.
-constexpr size_t kCclLineTileData = (kCclLineTile - 1) * kCclLineData + 2;
+constexpr uint32_t kCclLineTileData = (kCclLineTile - 1) * kCclLineData + 2;
 
 __device__ __forceinline__ uint64_t CclTdmA2aStamp(uint64_t call) {
   return (call * 0x9E3779B97F4A7C15ULL) ^ 0xC3A5C85C97CB3127ULL;
@@ -461,8 +467,8 @@ __device__ __forceinline__ gfx1250_TDM_GROUP1 CclTdmShapeLines(int rows) {
 
 // So many lines one after the other, in memory and in LDS: rows of a tile where they fill
 // whole ones, which the engine moves faster than as many rows of a line.
-__device__ __forceinline__ gfx1250_TDM_GROUP1 CclTdmShapeLanded(size_t lines) {
-  const size_t perRow = MORI_CCL_TDM_A2A_TILE_W / kCclLineElems;
+__device__ __forceinline__ gfx1250_TDM_GROUP1 CclTdmShapeLanded(uint32_t lines) {
+  const uint32_t perRow = MORI_CCL_TDM_A2A_TILE_W / kCclLineElems;
   if (lines % perRow == 0 && lines >= 2 * perRow) {
     return CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, static_cast<int>(lines / perRow));
   }
@@ -470,16 +476,17 @@ __device__ __forceinline__ gfx1250_TDM_GROUP1 CclTdmShapeLanded(size_t lines) {
 }
 
 // Packs n elements at src as lines into lds and returns how many lines they are.
-__device__ __forceinline__ size_t CclTdmA2aPackLines(const uint32_t* src, size_t n, uint64_t stamp,
-                                                     uint32_t* lds, int laneId, int waveSize) {
-  const size_t lines = (n + kCclLineData - 1) / kCclLineData;
+__device__ __forceinline__ uint32_t CclTdmA2aPackLines(const uint32_t* src, uint32_t n,
+                                                       uint64_t stamp, uint32_t* lds, int laneId,
+                                                       int waveSize) {
+  const uint32_t lines = (n + kCclLineData - 1) / kCclLineData;
   // A row the engine loads reads two elements past its own: not the last of the data.
-  size_t rows = n >= 2 ? (n - 2) / kCclLineData : 0;
+  uint32_t rows = n >= 2 ? (n - 2) / kCclLineData : 0;
   if (rows < 2) rows = 0;
   if (rows != 0) CclTdmIssueLoadSys(lds, src, CclTdmShapeLines(static_cast<int>(rows)));
   // The two elements behind the last of those rows are the first of the next line; what is
   // left after them the lanes read.
-  for (size_t e = rows * kCclLineData + (rows != 0 ? 2 : 0) + laneId; e < n; e += waveSize) {
+  for (uint32_t e = rows * kCclLineData + (rows != 0 ? 2 : 0) + laneId; e < n; e += waveSize) {
     lds[e / kCclLineData * kCclLineElems + e % kCclLineData] = src[e];
   }
   if (rows != 0) __builtin_amdgcn_s_wait_tensorcnt(0);
@@ -488,7 +495,8 @@ __device__ __forceinline__ size_t CclTdmA2aPackLines(const uint32_t* src, size_t
         *reinterpret_cast<const uint64_t*>(lds + (rows - 1) * kCclLineElems + kCclLineData);
   }
   asm volatile("s_wait_dscnt 0x0" ::: "memory");
-  for (size_t r = static_cast<size_t>(laneId); r < lines; r += static_cast<size_t>(waveSize)) {
+  for (uint32_t r = static_cast<uint32_t>(laneId); r < lines;
+       r += static_cast<uint32_t>(waveSize)) {
     *reinterpret_cast<uint64_t*>(lds + r * kCclLineElems + kCclLineData) = stamp;
   }
   asm volatile("s_wait_dscnt 0x0" ::: "memory");
@@ -497,20 +505,20 @@ __device__ __forceinline__ size_t CclTdmA2aPackLines(const uint32_t* src, size_t
 
 // Stores the lines in lds to dst, which sits on 128 bytes. The caller waits for the engine
 // before it uses lds again.
-__device__ __forceinline__ void CclTdmA2aStoreLines(uint32_t* dst, uint32_t* lds, size_t lines,
+__device__ __forceinline__ void CclTdmA2aStoreLines(uint32_t* dst, uint32_t* lds, uint32_t lines,
                                                     int laneId, int waveSize) {
   if (lines >= 2) {
     CclTdmIssueStoreSys(dst, lds, CclTdmShapeLanded(lines));
   } else {
-    for (size_t i = static_cast<size_t>(laneId); i < kCclLineElems;
-         i += static_cast<size_t>(waveSize)) {
+    for (uint32_t i = static_cast<uint32_t>(laneId); i < kCclLineElems;
+         i += static_cast<uint32_t>(waveSize)) {
       __scoped_atomic_store_n(dst + i, lds[i], __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
     }
   }
 }
 
 // Sends n elements at src as lines to dst.
-__device__ __forceinline__ void CclTdmA2aSendLines(uint32_t* dst, const uint32_t* src, size_t n,
+__device__ __forceinline__ void CclTdmA2aSendLines(uint32_t* dst, const uint32_t* src, uint32_t n,
                                                    uint64_t stamp, uint32_t* lds, int laneId,
                                                    int waveSize) {
   CclTdmA2aStoreLines(dst, lds, CclTdmA2aPackLines(src, n, stamp, lds, laneId, waveSize), laneId,
@@ -520,10 +528,10 @@ __device__ __forceinline__ void CclTdmA2aSendLines(uint32_t* dst, const uint32_t
 // Takes the n elements a peer sent as lines to `land` into dst, once every line has the stamp.
 // `early`: the caller is here long before the lines, so the tile is not loaded before its
 // last line shows the stamp.
-__device__ __forceinline__ void CclTdmA2aTakeLines(uint32_t* dst, const uint32_t* land, size_t n,
+__device__ __forceinline__ void CclTdmA2aTakeLines(uint32_t* dst, const uint32_t* land, uint32_t n,
                                                    uint64_t stamp, uint32_t* lds, int laneId,
                                                    int waveSize, int myPe, int peer, bool early) {
-  const size_t lines = (n + kCclLineData - 1) / kCclLineData;
+  const uint32_t lines = (n + kCclLineData - 1) / kCclLineData;
   if (early && laneId == 0) {
     const uint64_t* const last =
         reinterpret_cast<const uint64_t*>(land + (lines - 1) * kCclLineElems + kCclLineData);
@@ -536,15 +544,16 @@ __device__ __forceinline__ void CclTdmA2aTakeLines(uint32_t* dst, const uint32_t
       __builtin_amdgcn_s_wait_tensorcnt(0);
     } else {
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-      for (size_t i = static_cast<size_t>(laneId); i < kCclLineElems;
-           i += static_cast<size_t>(waveSize)) {
+      for (uint32_t i = static_cast<uint32_t>(laneId); i < kCclLineElems;
+           i += static_cast<uint32_t>(waveSize)) {
         lds[i] = land[i];
       }
       asm volatile("s_wait_dscnt 0x0" ::: "memory");
     }
     // The first of this lane's lines without the stamp, if any.
     unsigned missing = 0xFFFFFFFFU;
-    for (size_t r = static_cast<size_t>(laneId); r < lines; r += static_cast<size_t>(waveSize)) {
+    for (uint32_t r = static_cast<uint32_t>(laneId); r < lines;
+         r += static_cast<uint32_t>(waveSize)) {
       if (missing == 0xFFFFFFFFU &&
           *reinterpret_cast<const uint64_t*>(lds + r * kCclLineElems + kCclLineData) != stamp) {
         missing = static_cast<unsigned>(r);
@@ -555,7 +564,7 @@ __device__ __forceinline__ void CclTdmA2aTakeLines(uint32_t* dst, const uint32_t
     // Not all there yet. Loading the tile again and again would keep the engine from the
     // peers' stores, so a lane waits for one of the lines that are missing, with loads of its
     // own, before the tile is loaded again.
-    const size_t wanted = __shfl(missing, __builtin_ctzll(lanes));
+    const uint32_t wanted = __shfl(missing, __builtin_ctzll(lanes));
     if (laneId == 0) {
       const uint64_t* const last =
           reinterpret_cast<const uint64_t*>(land + wanted * kCclLineElems + kCclLineData);
@@ -570,7 +579,8 @@ __device__ __forceinline__ void CclTdmA2aTakeLines(uint32_t* dst, const uint32_t
     }
   }
   // Behind each row the two elements the next one starts with, which the stamp had replaced.
-  for (size_t r = static_cast<size_t>(laneId); r + 1 < lines; r += static_cast<size_t>(waveSize)) {
+  for (uint32_t r = static_cast<uint32_t>(laneId); r + 1 < lines;
+       r += static_cast<uint32_t>(waveSize)) {
     *reinterpret_cast<uint64_t*>(lds + r * kCclLineElems + kCclLineData) =
         *reinterpret_cast<const uint64_t*>(lds + (r + 1) * kCclLineElems);
   }
@@ -578,13 +588,13 @@ __device__ __forceinline__ void CclTdmA2aTakeLines(uint32_t* dst, const uint32_t
   // The rows whose two elements behind them are data too go through the engine, 30 apart:
   // all but the last, or but the last two if the last holds a single element. Fewer than
   // two such rows: the lanes.
-  size_t done = 0;
-  const size_t whole = n >= (lines - 1) * kCclLineData + 2 ? lines - 1 : lines - 2;
+  uint32_t done = 0;
+  const uint32_t whole = n >= (lines - 1) * kCclLineData + 2 ? lines - 1 : lines - 2;
   if (lines >= 3 && whole >= 2) {
     CclTdmIssueStore(dst, lds, CclTdmShapeLines(static_cast<int>(whole)));
     done = whole * kCclLineData + 2;
   }
-  for (size_t e = done + laneId; e < n; e += waveSize) {
+  for (uint32_t e = done + laneId; e < n; e += waveSize) {
     dst[e] = lds[e / kCclLineData * kCclLineElems + e % kCclLineData];
   }
   __builtin_amdgcn_s_wait_tensorcnt(0);
@@ -595,34 +605,35 @@ __device__ __forceinline__ void CclTdmA2aTakeLines(uint32_t* dst, const uint32_t
 // the caller has checked that the half holds npes of them.
 __device__ __forceinline__ void CclTdmA2aLinesOverlapped(
     int myPe, int npes, const uint32_t* src4, uint32_t* out4, uint32_t* localTransit,
-    const application::SymmMemObjPtr& outputTransitMemObj, size_t chunk4, uint64_t call,
-    size_t halfElems, size_t lineRegion, size_t grid, size_t blk, int warpId, size_t totalWarps,
-    unsigned* next, uint32_t* ldsTile, int laneId, int waveSize, size_t srcStride) {
-  const size_t np = static_cast<size_t>(npes);
-  const size_t me = static_cast<size_t>(myPe);
-  const size_t tiles = (chunk4 + kCclLineTileData - 1) / kCclLineTileData;
-  const size_t items = tiles * np;
+    const application::SymmMemObjPtr& outputTransitMemObj, uint32_t chunk4, uint64_t call,
+    uint32_t halfElems, uint32_t lineRegion, uint32_t grid, uint32_t blk, int warpId,
+    uint32_t totalWarps, unsigned* next, uint32_t* ldsTile, int laneId, int waveSize,
+    uint32_t srcStride) {
+  const uint32_t np = static_cast<uint32_t>(npes);
+  const uint32_t me = static_cast<uint32_t>(myPe);
+  const uint32_t tiles = (chunk4 + kCclLineTileData - 1) / kCclLineTileData;
+  const uint32_t items = tiles * np;
   const bool rotate = grid % np == 0;
-  const size_t half = static_cast<size_t>(call & 1ULL) * halfElems;
+  const uint32_t half = static_cast<uint32_t>(call & 1ULL) * halfElems;
   const uint64_t stamp = CclTdmA2aStamp(call);
 
-  for (size_t i = static_cast<size_t>(warpId) * grid + blk; i < items; i += totalWarps) {
-    const size_t tile = i / np;
-    const size_t destPe = rotate ? (i + i / grid) % np : i % np;
-    const size_t off = tile * kCclLineTileData;
-    const size_t n = (off + kCclLineTileData <= chunk4) ? kCclLineTileData : chunk4 - off;
+  for (uint32_t i = static_cast<uint32_t>(warpId) * grid + blk; i < items; i += totalWarps) {
+    const uint32_t tile = i / np;
+    const uint32_t destPe = rotate ? (i + i / grid) % np : i % np;
+    const uint32_t off = tile * kCclLineTileData;
+    const uint32_t n = (off + kCclLineTileData <= chunk4) ? kCclLineTileData : chunk4 - off;
     const uint32_t* const src = src4 + destPe * srcStride + off;
     if (destPe == me) {
       // This rank's own chunk: the same rows, loaded and stored 30 apart.
       uint32_t* const own = out4 + me * chunk4 + off;
-      size_t rows = n >= 2 ? (n - 2) / kCclLineData : 0;
+      uint32_t rows = n >= 2 ? (n - 2) / kCclLineData : 0;
       if (rows < 2) rows = 0;
       if (rows != 0) {
         CclTdmIssueLoadSys(ldsTile, src, CclTdmShapeLines(static_cast<int>(rows)));
         __builtin_amdgcn_s_wait_tensorcnt(0);
         CclTdmIssueStore(own, ldsTile, CclTdmShapeLines(static_cast<int>(rows)));
       }
-      for (size_t e = rows * kCclLineData + (rows != 0 ? 2 : 0) + laneId; e < n; e += waveSize) {
+      for (uint32_t e = rows * kCclLineData + (rows != 0 ? 2 : 0) + laneId; e < n; e += waveSize) {
         own[e] = src[e];
       }
       __builtin_amdgcn_s_wait_tensorcnt(0);
@@ -636,33 +647,33 @@ __device__ __forceinline__ void CclTdmA2aLinesOverlapped(
   }
 
   // As in CclTdmA2aCopyOverlapped: the items of this block that are bound here.
-  size_t j0 = np;
-  for (size_t j = 0; j < np && j0 == np; ++j) {
-    const size_t i = blk + grid * j;
+  uint32_t j0 = np;
+  for (uint32_t j = 0; j < np && j0 == np; ++j) {
+    const uint32_t i = blk + grid * j;
     if ((rotate ? (i + i / grid) % np : i % np) == me) j0 = j;
   }
   if (j0 == np) return;
-  size_t period = np;
-  for (size_t j = j0 + 1; j < j0 + np && period == np; ++j) {
-    const size_t i = blk + grid * j;
+  uint32_t period = np;
+  for (uint32_t j = j0 + 1; j < j0 + np && period == np; ++j) {
+    const uint32_t i = blk + grid * j;
     if ((rotate ? (i + i / grid) % np : i % np) == me) period = j - j0;
   }
-  const size_t first = blk + grid * j0;
-  const size_t stride = grid * period;
-  const size_t landing = first < items ? (items - 1 - first) / stride + 1 : 0;
-  const size_t peers = np - 1;
-  const size_t pairs = landing * peers;
+  const uint32_t first = blk + grid * j0;
+  const uint32_t stride = grid * period;
+  const uint32_t landing = first < items ? (items - 1 - first) / stride + 1 : 0;
+  const uint32_t peers = np - 1;
+  const uint32_t pairs = landing * peers;
   const uint32_t* const from = localTransit + half;
   while (true) {
     unsigned q32 = 0;
     if (laneId == 0) q32 = atomicAdd(next, 1u);
-    const size_t q = __shfl(q32, 0);
+    const uint32_t q = __shfl(q32, 0);
     if (q >= pairs) break;
-    const size_t tile = (first + stride * (q / peers)) / np;
-    const size_t k = q % peers;
-    const size_t srcPe = k < me ? k : k + 1;
-    const size_t off = tile * kCclLineTileData;
-    const size_t n = (off + kCclLineTileData <= chunk4) ? kCclLineTileData : chunk4 - off;
+    const uint32_t tile = (first + stride * (q / peers)) / np;
+    const uint32_t k = q % peers;
+    const uint32_t srcPe = k < me ? k : k + 1;
+    const uint32_t off = tile * kCclLineTileData;
+    const uint32_t n = (off + kCclLineTileData <= chunk4) ? kCclLineTileData : chunk4 - off;
     CclTdmA2aTakeLines(out4 + srcPe * chunk4 + off,
                        from + srcPe * lineRegion + tile * MORI_CCL_TDM_A2A_TILE_ELEMS, n, stamp,
                        ldsTile, laneId, waveSize, myPe, static_cast<int>(srcPe), false);
@@ -678,25 +689,26 @@ __device__ __forceinline__ void CclTdmA2aLinesOverlapped(
 // first are copied while later ones are still being pushed.
 __device__ __forceinline__ void CclTdmA2aCopyOverlapped(
     int myPe, int npes, const uint32_t* src4, uint32_t* out4, uint32_t* localTransit,
-    const application::SymmMemObjPtr& outputTransitMemObj, size_t chunk4, uint64_t call,
-    size_t halfElems, size_t wordsElems, size_t grid, size_t blk, int warpId, size_t totalWarps,
-    unsigned* next, uint32_t* ldsTile, int laneId, int waveSize, size_t srcStride) {
-  const size_t np = static_cast<size_t>(npes);
-  const size_t me = static_cast<size_t>(myPe);
-  const size_t items =
+    const application::SymmMemObjPtr& outputTransitMemObj, uint32_t chunk4, uint64_t call,
+    uint32_t halfElems, uint32_t wordsElems, uint32_t grid, uint32_t blk, int warpId,
+    uint32_t totalWarps, unsigned* next, uint32_t* ldsTile, int laneId, int waveSize,
+    uint32_t srcStride) {
+  const uint32_t np = static_cast<uint32_t>(npes);
+  const uint32_t me = static_cast<uint32_t>(myPe);
+  const uint32_t items =
       (chunk4 + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS * np;
   const bool rotate = grid % np == 0;
-  const size_t half = static_cast<size_t>(call & 1ULL) * halfElems;
-  const size_t tileStride =
+  const uint32_t half = static_cast<uint32_t>(call & 1ULL) * halfElems;
+  const uint32_t tileStride =
       (halfElems / np + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
 
-  for (size_t i = static_cast<size_t>(warpId) * grid + blk; i < items; i += totalWarps) {
-    const size_t tile = i / np;
-    const size_t destPe = rotate ? (i + i / grid) % np : i % np;
-    const size_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
-    const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
-                         ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
-                         : chunk4 - off;
+  for (uint32_t i = static_cast<uint32_t>(warpId) * grid + blk; i < items; i += totalWarps) {
+    const uint32_t tile = i / np;
+    const uint32_t destPe = rotate ? (i + i / grid) % np : i % np;
+    const uint32_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
+    const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                           ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                           : chunk4 - off;
     const uint32_t* const src = src4 + destPe * srcStride + off;
     if (destPe == me) {
       CclTdmA2aWarpCopy(out4 + me * chunk4 + off, src, n, ldsTile, laneId, waveSize);
@@ -721,36 +733,36 @@ __device__ __forceinline__ void CclTdmA2aCopyOverlapped(
 
   // This block pushes items blk + grid * j on every rank, and the ones bound here, which are the
   // ones it receives, are those with j = j0, j0 + period, ...
-  size_t j0 = np;
-  for (size_t j = 0; j < np && j0 == np; ++j) {
-    const size_t i = blk + grid * j;
+  uint32_t j0 = np;
+  for (uint32_t j = 0; j < np && j0 == np; ++j) {
+    const uint32_t i = blk + grid * j;
     if ((rotate ? (i + i / grid) % np : i % np) == me) j0 = j;
   }
   if (j0 == np) return;
-  size_t period = np;
-  for (size_t j = j0 + 1; j < j0 + np && period == np; ++j) {
-    const size_t i = blk + grid * j;
+  uint32_t period = np;
+  for (uint32_t j = j0 + 1; j < j0 + np && period == np; ++j) {
+    const uint32_t i = blk + grid * j;
     if ((rotate ? (i + i / grid) % np : i % np) == me) period = j - j0;
   }
-  const size_t first = blk + grid * j0;
-  const size_t stride = grid * period;
-  const size_t landing = first < items ? (items - 1 - first) / stride + 1 : 0;
-  const size_t peers = np - 1;
-  const size_t pairs = landing * peers;
+  const uint32_t first = blk + grid * j0;
+  const uint32_t stride = grid * period;
+  const uint32_t landing = first < items ? (items - 1 - first) / stride + 1 : 0;
+  const uint32_t peers = np - 1;
+  const uint32_t pairs = landing * peers;
   const uint32_t* const from = localTransit + half;
   const uint64_t* const words = reinterpret_cast<const uint64_t*>(localTransit + wordsElems);
   while (true) {
     unsigned q32 = 0;
     if (laneId == 0) q32 = atomicAdd(next, 1u);
-    const size_t q = __shfl(q32, 0);
+    const uint32_t q = __shfl(q32, 0);
     if (q >= pairs) break;
-    const size_t tile = (first + stride * (q / peers)) / np;
-    const size_t k = q % peers;
-    const size_t srcPe = k < me ? k : k + 1;
-    const size_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
-    const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
-                         ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
-                         : chunk4 - off;
+    const uint32_t tile = (first + stride * (q / peers)) / np;
+    const uint32_t k = q % peers;
+    const uint32_t srcPe = k < me ? k : k + 1;
+    const uint32_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
+    const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                           ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                           : chunk4 - off;
     if (laneId == 0) {
       CclTdmA2aWaitPeer(words + (srcPe * tileStride + tile) * kCclTdmA2aWordGap, call, myPe,
                         static_cast<int>(srcPe));
@@ -758,7 +770,7 @@ __device__ __forceinline__ void CclTdmA2aCopyOverlapped(
     if (CclTdmA2aLanesRead(chunk4, out4, 0, np)) {
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     }
-    const size_t at = srcPe * chunk4 + off;
+    const uint32_t at = srcPe * chunk4 + off;
     CclTdmA2aWarpCopy(out4 + at, from + at, n, ldsTile, laneId, waveSize);
   }
 }
@@ -776,47 +788,47 @@ __device__ __forceinline__ uint32_t CclArAdd(uint32_t x, uint32_t y, int kind) {
 // sums every totalWarps-th unit.
 __device__ __forceinline__ void CclTdmArLl128(int myPe, int npes, const void* input, void* result,
                                               const application::SymmMemObjPtr& outputTransitMemObj,
-                                              size_t bytes, uint64_t call, size_t llOffBytes,
-                                              size_t warp, size_t totalWarps, int laneId, int kind,
-                                              size_t srcStrideBytes) {
-  const size_t units = (bytes + kCclLlUnitPayload - 1) / kCclLlUnitPayload;
-  const size_t np = static_cast<size_t>(npes);
-  const size_t me = static_cast<size_t>(myPe);
-  const size_t pairs = (np - 1) * units;
+                                              uint32_t bytes, uint64_t call, uint32_t llOffBytes,
+                                              uint32_t warp, uint32_t totalWarps, int laneId,
+                                              int kind, uint32_t srcStrideBytes) {
+  const uint32_t units = (bytes + kCclLlUnitPayload - 1) / kCclLlUnitPayload;
+  const uint32_t np = static_cast<uint32_t>(npes);
+  const uint32_t me = static_cast<uint32_t>(myPe);
+  const uint32_t pairs = (np - 1) * units;
   const int lp = laneId & 7;
-  const size_t laneOff =
-      static_cast<size_t>(laneId >> 3) * kCclLlLinePayload + static_cast<size_t>(lp) * 16;
+  const uint32_t laneOff =
+      static_cast<uint32_t>(laneId >> 3) * kCclLlLinePayload + static_cast<uint32_t>(lp) * 16;
   const char* const in8 = static_cast<const char*>(input);
   char* const out8 = static_cast<char*>(result);
   const bool inAl8 = ((reinterpret_cast<uintptr_t>(input) | bytes | srcStrideBytes) & 7) == 0;
   const bool outAl8 = ((reinterpret_cast<uintptr_t>(result) | bytes) & 7) == 0;
 
-  for (size_t i = warp; i < pairs; i += totalWarps) {
-    const size_t k = i / units;
-    const size_t u = i - k * units;
-    const size_t dest = (me + 1 + k) % np;
-    const size_t h = u * kCclLlUnitPayload + laneOff;
+  for (uint32_t i = warp; i < pairs; i += totalWarps) {
+    const uint32_t k = i / units;
+    const uint32_t u = i - k * units;
+    const uint32_t dest = (me + 1 + k) % np;
+    const uint32_t h = u * kCclLlUnitPayload + laneOff;
     const uint2 a = CclLlLoad8(in8 + dest * srcStrideBytes, h, bytes, inAl8);
     const uint2 b = lp == 7
                         ? make_uint2(static_cast<uint32_t>(call), static_cast<uint32_t>(call >> 32))
                         : CclLlLoad8(in8 + dest * srcStrideBytes, h + 8, bytes, inAl8);
     char* const dst =
         reinterpret_cast<char*>(outputTransitMemObj->GetAs<uint8_t*>(static_cast<int>(dest))) +
-        llOffBytes + (me * units + u) * kCclLlUnitBytes + static_cast<size_t>(laneId) * 16;
+        llOffBytes + (me * units + u) * kCclLlUnitBytes + static_cast<uint32_t>(laneId) * 16;
     *reinterpret_cast<uint4*>(dst) = make_uint4(a.x, a.y, b.x, b.y);
   }
 
   const char* const land =
       reinterpret_cast<const char*>(outputTransitMemObj->localPtr) + llOffBytes;
-  for (size_t u = warp; u < units; u += totalWarps) {
-    const size_t h = u * kCclLlUnitPayload + laneOff;
+  for (uint32_t u = warp; u < units; u += totalWarps) {
+    const uint32_t h = u * kCclLlUnitPayload + laneOff;
     uint2 a = CclLlLoad8(in8 + me * srcStrideBytes, h, bytes, inAl8);
     uint2 b =
         lp == 7 ? make_uint2(0u, 0u) : CclLlLoad8(in8 + me * srcStrideBytes, h + 8, bytes, inAl8);
-    for (size_t k = 0; k + 1 < np; ++k) {
-      const size_t srcPe = (me + np - 1 - k) % np;
+    for (uint32_t k = 0; k + 1 < np; ++k) {
+      const uint32_t srcPe = (me + np - 1 - k) % np;
       const CclLlV4i* const p = reinterpret_cast<const CclLlV4i*>(
-          land + (srcPe * units + u) * kCclLlUnitBytes + static_cast<size_t>(laneId) * 16);
+          land + (srcPe * units + u) * kCclLlUnitBytes + static_cast<uint32_t>(laneId) * 16);
       CclLlV4i x;
       int spin = 0;
       bool warned = false;
@@ -850,7 +862,7 @@ __device__ __forceinline__ void CclTdmArLl128(int myPe, int npes, const void* in
 // CclTdmA2aCopyAfterPush instead of CclTdmA2aCopyOverlapped. MUST AGREE WITH
 // _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES in python/mori/ccl/collective.py, which only documents and
 // tests the boundary.
-constexpr size_t kCclTdmA2aCopyAfterPushMinBytes = 64ULL << 20;
+constexpr uint32_t kCclTdmA2aCopyAfterPushMinBytes = 64ULL << 20;
 
 // The whole TDM call with output set, for large calls: every warp pushes its tiles, then the block
 // raises one word on every peer, and then the same warps copy what landed into output. Inside a
@@ -877,20 +889,20 @@ constexpr size_t kCclTdmA2aCopyAfterPushMinBytes = 64ULL << 20;
 // rank's registered output, reached through outputMemObj, instead of its transit buffer, and a
 // tile from a rank whose bit is set in recvDirect is already in res4 and is not copied. The words
 // always live in the output transit buffer.
-constexpr size_t kCclTdmA2aPushFirstMinBytes = 32ULL << 20;
+constexpr uint32_t kCclTdmA2aPushFirstMinBytes = 32ULL << 20;
 __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
     int myPe, int npes, const uint32_t* src4, uint32_t* res4, const uint32_t* from,
     uint32_t* localTransit, const application::SymmMemObjPtr& outputMemObj, uint64_t sendDirect,
-    uint64_t recvDirect, const application::SymmMemObjPtr& outputTransitMemObj, size_t chunk4,
-    uint64_t call, size_t peerOff, size_t wordsElems, size_t wordStride, size_t wordGap,
-    size_t grid, size_t blk, int warpId, size_t totalWarps, uint32_t* ldsTile, int laneId,
-    int waveSize, size_t copyBlocks, uint64_t* cursor, size_t srcStride) {
-  const size_t np = static_cast<size_t>(npes);
-  const size_t me = static_cast<size_t>(myPe);
-  const size_t peers = np - 1;
-  const size_t tiles = (chunk4 + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
-  const size_t items = tiles * peers;
-  const size_t first = static_cast<size_t>(warpId) * grid + blk;
+    uint64_t recvDirect, const application::SymmMemObjPtr& outputTransitMemObj, uint32_t chunk4,
+    uint64_t call, uint32_t peerOff, uint32_t wordsElems, uint32_t wordStride, uint32_t wordGap,
+    uint32_t grid, uint32_t blk, int warpId, uint32_t totalWarps, uint32_t* ldsTile, int laneId,
+    int waveSize, uint32_t copyBlocks, uint64_t* cursor, uint32_t srcStride) {
+  const uint32_t np = static_cast<uint32_t>(npes);
+  const uint32_t me = static_cast<uint32_t>(myPe);
+  const uint32_t peers = np - 1;
+  const uint32_t tiles = (chunk4 + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
+  const uint32_t items = tiles * peers;
+  const uint32_t first = static_cast<uint32_t>(warpId) * grid + blk;
   // copyBlocks of the grid's blocks copy the chunk this rank keeps while the others push; 0
   // leaves every block doing both, one after the other. A block cannot do the two at once, and
   // the push is bound more by the links than by the number of blocks, so a few blocks taken
@@ -899,37 +911,38 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
   // An all-gather out of this rank's own chunk of the output keeps that chunk where it is:
   // nothing to copy, and every block pushes.
   const bool keptInPlace = res4 + me * chunk4 == src4 + me * srcStride;
-  const size_t cb = copyBlocks < grid && !keptInPlace ? copyBlocks : 0;
-  const size_t pushBlocks = grid - cb;
-  const size_t warps = totalWarps / grid;
-  const size_t pushFirst = static_cast<size_t>(warpId) * pushBlocks + blk;
-  const size_t pushStride = pushBlocks * warps;
-  const size_t ownFirst = cb == 0 ? first : static_cast<size_t>(warpId) * cb + (blk - pushBlocks);
-  const size_t ownStride = cb == 0 ? totalWarps : cb * warps;
+  const uint32_t cb = copyBlocks < grid && !keptInPlace ? copyBlocks : 0;
+  const uint32_t pushBlocks = grid - cb;
+  const uint32_t warps = totalWarps / grid;
+  const uint32_t pushFirst = static_cast<uint32_t>(warpId) * pushBlocks + blk;
+  const uint32_t pushStride = pushBlocks * warps;
+  const uint32_t ownFirst =
+      cb == 0 ? first : static_cast<uint32_t>(warpId) * cb + (blk - pushBlocks);
+  const uint32_t ownStride = cb == 0 ? totalWarps : cb * warps;
   // The last eighth of the push is not dealt beforehand: a warp that is through with its own
   // share, of the push or of the copy, takes those items one at a time from the counter. The
   // push blocks then end together instead of waiting for the slowest of them, and the copy
   // blocks push for as long as they have left. Taking an item costs a store to a word every
   // warp writes, which is why only a share of the push is taken that way.
-  const size_t tailItems = (copyBlocks != 0 && cursor != nullptr) ? items / 8 : 0;
-  const size_t headItems = items - tailItems;
+  const uint32_t tailItems = (copyBlocks != 0 && cursor != nullptr) ? items / 8 : 0;
+  const uint32_t headItems = items - tailItems;
   if (blk >= pushBlocks) {
-    for (size_t t = ownFirst; t < tiles; t += ownStride) {
-      const size_t off = t * MORI_CCL_TDM_A2A_TILE_ELEMS;
-      const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
-                           ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
-                           : chunk4 - off;
-      const size_t at = me * chunk4 + off;
+    for (uint32_t t = ownFirst; t < tiles; t += ownStride) {
+      const uint32_t off = t * MORI_CCL_TDM_A2A_TILE_ELEMS;
+      const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                             ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                             : chunk4 - off;
+      const uint32_t at = me * chunk4 + off;
       CclTdmA2aWarpCopy(res4 + at, src4 + me * srcStride + off, n, ldsTile, laneId, waveSize);
     }
   }
 
-  for (size_t i = blk < pushBlocks ? pushFirst : headItems; i < headItems; i += pushStride) {
-    const size_t destPe = (me + 1 + i % peers) % np;
-    const size_t off = i / peers * MORI_CCL_TDM_A2A_TILE_ELEMS;
-    const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
-                         ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
-                         : chunk4 - off;
+  for (uint32_t i = blk < pushBlocks ? pushFirst : headItems; i < headItems; i += pushStride) {
+    const uint32_t destPe = (me + 1 + i % peers) % np;
+    const uint32_t off = i / peers * MORI_CCL_TDM_A2A_TILE_ELEMS;
+    const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                           ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                           : chunk4 - off;
     uint32_t* peer;
     if (((sendDirect >> destPe) & 1ULL) != 0) {
       peer = reinterpret_cast<uint32_t*>(outputMemObj->GetAs<uint8_t*>(static_cast<int>(destPe)));
@@ -948,13 +961,13 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
       q32 = static_cast<unsigned>(
           __scoped_atomic_fetch_add(cursor, 1ULL, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE));
     }
-    const size_t i = headItems + __shfl(q32, 0);
+    const uint32_t i = headItems + __shfl(q32, 0);
     if (i >= items) break;
-    const size_t destPe = (me + 1 + i % peers) % np;
-    const size_t off = i / peers * MORI_CCL_TDM_A2A_TILE_ELEMS;
-    const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
-                         ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
-                         : chunk4 - off;
+    const uint32_t destPe = (me + 1 + i % peers) % np;
+    const uint32_t off = i / peers * MORI_CCL_TDM_A2A_TILE_ELEMS;
+    const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                           ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                           : chunk4 - off;
     // Only with every peer delivering directly: copyBlocks is 0 otherwise.
     uint32_t* const peer =
         reinterpret_cast<uint32_t*>(outputMemObj->GetAs<uint8_t*>(static_cast<int>(destPe)));
@@ -980,18 +993,18 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
   }
 
   // The chunk this rank keeps, while the peers' words are on their way.
-  for (size_t t = cb == 0 && !keptInPlace ? first : tiles; t < tiles; t += totalWarps) {
-    const size_t off = t * MORI_CCL_TDM_A2A_TILE_ELEMS;
-    const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
-                         ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
-                         : chunk4 - off;
-    const size_t at = me * chunk4 + off;
+  for (uint32_t t = cb == 0 && !keptInPlace ? first : tiles; t < tiles; t += totalWarps) {
+    const uint32_t off = t * MORI_CCL_TDM_A2A_TILE_ELEMS;
+    const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                           ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                           : chunk4 - off;
+    const uint32_t at = me * chunk4 + off;
     CclTdmA2aWarpCopy(res4 + at, src4 + me * srcStride + off, n, ldsTile, laneId, waveSize);
   }
 
   if (peerLane) {
     CclTdmA2aWaitPeer(reinterpret_cast<const uint64_t*>(localTransit + wordsElems) +
-                          (static_cast<size_t>(laneId) * wordStride + blk) * wordGap,
+                          (static_cast<uint32_t>(laneId) * wordStride + blk) * wordGap,
                       call, myPe, laneId);
   }
   __syncthreads();
@@ -1004,14 +1017,14 @@ __device__ __forceinline__ void CclTdmA2aCopyAfterPush(
   // the tiles only to skip each of them is not free (two 64-bit divisions a tile).
   const uint64_t allPeers = ((1ULL << np) - 1ULL) & ~(1ULL << me);
   if ((recvDirect & allPeers) == allPeers) return;
-  for (size_t i = first; i < items; i += totalWarps) {
-    const size_t srcPe = (me + np - 1 - i % peers) % np;
+  for (uint32_t i = first; i < items; i += totalWarps) {
+    const uint32_t srcPe = (me + np - 1 - i % peers) % np;
     if (((recvDirect >> srcPe) & 1ULL) != 0) continue;
-    const size_t off = i / peers * MORI_CCL_TDM_A2A_TILE_ELEMS;
-    const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
-                         ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
-                         : chunk4 - off;
-    const size_t at = srcPe * chunk4 + off;
+    const uint32_t off = i / peers * MORI_CCL_TDM_A2A_TILE_ELEMS;
+    const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                           ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                           : chunk4 - off;
+    const uint32_t at = srcPe * chunk4 + off;
     CclTdmA2aWarpCopy(res4 + at, from + at, n, ldsTile, laneId, waveSize);
   }
 }
@@ -1025,11 +1038,11 @@ __device__ __forceinline__ uint4 CclArAdd4(uint4 a, uint4 b, int kind) {
 // Sends the n elements a warp holds in its LDS tile to dst: a TDM store that is issued and not
 // waited for when dst sits on 128 bytes and there are two rows or more, the lanes for the rest.
 // The caller waits for the engine once it has issued every store out of the tile.
-__device__ __forceinline__ void CclTdmArStoreTile(uint32_t* dst, uint32_t* ldsTile, size_t n,
+__device__ __forceinline__ void CclTdmArStoreTile(uint32_t* dst, uint32_t* ldsTile, uint32_t n,
                                                   bool sys, int laneId, int waveSize) {
   typedef int _v4i __attribute__((ext_vector_type(4)));
   typedef int _v8i __attribute__((ext_vector_type(8)));
-  size_t done = 0;
+  uint32_t done = 0;
   const int rows = static_cast<int>(n / MORI_CCL_TDM_A2A_TILE_W);
   if ((reinterpret_cast<uintptr_t>(dst) & 127) == 0 && rows >= 2) {
     const gfx1250_TDM_GROUP1 g1 = CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, rows);
@@ -1043,9 +1056,9 @@ __device__ __forceinline__ void CclTdmArStoreTile(uint32_t* dst, uint32_t* ldsTi
     } else {
       __builtin_amdgcn_tensor_store_from_lds(g0.m_bitfield, g1.m_bitfield, z4, z4, z8, 0);
     }
-    done = static_cast<size_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
+    done = static_cast<uint32_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
   }
-  for (size_t i = done + laneId; i < n; i += waveSize) {
+  for (uint32_t i = done + laneId; i < n; i += waveSize) {
     if (sys) {
       __scoped_atomic_store_n(dst + i, ldsTile[i], __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
     } else {
@@ -1070,7 +1083,7 @@ __device__ __forceinline__ gfx1250_TDM_GROUP1 CclTdmShapeRows(int rowElems, int 
 }
 
 // Four elements of own at e, of which the first m - e exist when fewer than four do.
-__device__ __forceinline__ uint4 CclArLoad4(const uint32_t* own, size_t e, size_t m) {
+__device__ __forceinline__ uint4 CclArLoad4(const uint32_t* own, uint32_t e, uint32_t m) {
   uint4 v = make_uint4(0, 0, 0, 0);
   if (e + 4 <= m) {
     __builtin_memcpy(&v, own + e, 16);
@@ -1090,12 +1103,12 @@ __device__ __forceinline__ uint4 CclArLoad4(const uint32_t* own, size_t e, size_
 // ordinary memory. The load is rounded up to whole 1024-byte rows, at least two: what it reads
 // past m is inside the regions and is not used.
 __device__ __forceinline__ uint32_t* CclTdmArSumPiece(const uint32_t* own, const uint32_t* land,
-                                                      size_t region, size_t me, size_t np,
-                                                      size_t off, size_t m, size_t slot,
+                                                      uint32_t region, uint32_t me, uint32_t np,
+                                                      uint32_t off, uint32_t m, uint32_t slot,
                                                       uint32_t* ldsTile, int kind, int laneId,
                                                       int waveSize) {
-  const size_t rowE = static_cast<size_t>(waveSize) * 4;
-  size_t width =
+  const uint32_t rowE = static_cast<uint32_t>(waveSize) * 4;
+  uint32_t width =
       (m + MORI_CCL_TDM_A2A_TILE_W - 1) / MORI_CCL_TDM_A2A_TILE_W * MORI_CCL_TDM_A2A_TILE_W;
   if (width < 2 * MORI_CCL_TDM_A2A_TILE_W) width = 2 * MORI_CCL_TDM_A2A_TILE_W;
   const bool tdm = ((reinterpret_cast<uintptr_t>(land + off) | (region * 4)) & 127) == 0 &&
@@ -1109,20 +1122,20 @@ __device__ __forceinline__ uint32_t* CclTdmArSumPiece(const uint32_t* own, const
   // A piece of whole batches of kRows rows of 16 bytes a lane (8 rows with 4 ranks on wave32):
   // the loads of a batch of this rank's elements go out together, the first batch while the
   // engine works. Any other piece goes a row at a time.
-  constexpr size_t kRows = 8;
+  constexpr uint32_t kRows = 8;
   const bool whole = tdm && m == width && width % (kRows * rowE) == 0;
-  size_t e = static_cast<size_t>(laneId) * 4;
+  uint32_t e = static_cast<uint32_t>(laneId) * 4;
   uint4 o[kRows];
   if (whole) {
-    for (size_t u = 0; u < kRows; ++u) __builtin_memcpy(&o[u], own + off + e + u * rowE, 16);
+    for (uint32_t u = 0; u < kRows; ++u) __builtin_memcpy(&o[u], own + off + e + u * rowE, 16);
   }
   if (tdm) {
     __builtin_amdgcn_s_wait_tensorcnt(0);
     while (whole) {
-      for (size_t u = 0; u < kRows; ++u) {
-        const size_t at = e + u * rowE;
+      for (uint32_t u = 0; u < kRows; ++u) {
+        const uint32_t at = e + u * rowE;
         uint4 v = o[u];
-        for (size_t s = 0; s < np; ++s) {
+        for (uint32_t s = 0; s < np; ++s) {
           if (s == me) continue;
           v = CclArAdd4(v, *reinterpret_cast<const uint4*>(ldsTile + s * width + at), kind);
         }
@@ -1130,20 +1143,20 @@ __device__ __forceinline__ uint32_t* CclTdmArSumPiece(const uint32_t* own, const
       }
       e += kRows * rowE;
       if (e >= width) break;
-      for (size_t u = 0; u < kRows; ++u) __builtin_memcpy(&o[u], own + off + e + u * rowE, 16);
+      for (uint32_t u = 0; u < kRows; ++u) __builtin_memcpy(&o[u], own + off + e + u * rowE, 16);
     }
     for (; !whole && e < width; e += rowE) {
       uint4 v = CclArLoad4(own + off, e, m);
-      for (size_t s = 0; s < np; ++s) {
+      for (uint32_t s = 0; s < np; ++s) {
         if (s == me) continue;
         v = CclArAdd4(v, *reinterpret_cast<const uint4*>(ldsTile + s * width + e), kind);
       }
       *reinterpret_cast<uint4*>(res + e) = v;
     }
   } else {
-    for (size_t q = static_cast<size_t>(laneId); q < m; q += static_cast<size_t>(waveSize)) {
+    for (uint32_t q = static_cast<uint32_t>(laneId); q < m; q += static_cast<uint32_t>(waveSize)) {
       uint32_t v = own[off + q];
-      for (size_t s = 0; s < np; ++s) {
+      for (uint32_t s = 0; s < np; ++s) {
         if (s != me) v = CclArAdd(v, land[s * region + off + q], kind);
       }
       ldsTile[q] = v;
@@ -1156,17 +1169,18 @@ __device__ __forceinline__ uint32_t* CclTdmArSumPiece(const uint32_t* own, const
 
 // Of the items block blk takes (blk mod grid, on every rank), those for rank r: item numbers
 // first + stride * q, q < count.
-__device__ __forceinline__ void CclTdmA2aBlockItems(size_t blk, size_t grid, size_t np, bool rotate,
-                                                    size_t r, size_t items, size_t* first,
-                                                    size_t* stride, size_t* count) {
-  size_t j0 = np;
-  for (size_t j = 0; j < np && j0 == np; ++j) {
-    const size_t i = blk + grid * j;
+__device__ __forceinline__ void CclTdmA2aBlockItems(uint32_t blk, uint32_t grid, uint32_t np,
+                                                    bool rotate, uint32_t r, uint32_t items,
+                                                    uint32_t* first, uint32_t* stride,
+                                                    uint32_t* count) {
+  uint32_t j0 = np;
+  for (uint32_t j = 0; j < np && j0 == np; ++j) {
+    const uint32_t i = blk + grid * j;
     if ((rotate ? (i + i / grid) % np : i % np) == r) j0 = j;
   }
-  size_t period = np;
-  for (size_t j = j0 + 1; j < j0 + np && period == np; ++j) {
-    const size_t i = blk + grid * j;
+  uint32_t period = np;
+  for (uint32_t j = j0 + 1; j < j0 + np && period == np; ++j) {
+    const uint32_t i = blk + grid * j;
     if ((rotate ? (i + i / grid) % np : i % np) == r) period = j - j0;
   }
   *first = blk + grid * j0;
@@ -1175,7 +1189,7 @@ __device__ __forceinline__ void CclTdmA2aBlockItems(size_t blk, size_t grid, siz
 }
 
 // Calls of at least this many bytes a rank (count * npes * 4) raise a word a block.
-constexpr size_t kCclTdmArBlockWordsMinBytes = 64ULL << 20;
+constexpr uint32_t kCclTdmArBlockWordsMinBytes = 64ULL << 20;
 
 // An all-reduce in one transfer (srcStride 0: every rank sends its chunk4 elements whole and
 // keeps the sum of all of them) or a reduce-scatter (srcStride chunk4: every rank sends chunk j
@@ -1194,43 +1208,44 @@ constexpr size_t kCclTdmArBlockWordsMinBytes = 64ULL << 20;
 __device__ __forceinline__ void CclTdmArOneOverlapped(
     int myPe, int npes, const uint32_t* src4, uint32_t* res4, uint32_t* localTransit,
     const application::SymmMemObjPtr& landMemObj,
-    const application::SymmMemObjPtr& outputTransitMemObj, size_t chunk4, uint64_t call,
-    size_t halfElems, size_t wordsElems, size_t grid, size_t blk, int warpId, size_t totalWarps,
-    unsigned* next, uint32_t* ldsTile, int laneId, int waveSize, int kind, size_t srcStride) {
-  const size_t np = static_cast<size_t>(npes);
-  const size_t me = static_cast<size_t>(myPe);
-  const size_t tiles = (chunk4 + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
-  const size_t items = tiles * np;
+    const application::SymmMemObjPtr& outputTransitMemObj, uint32_t chunk4, uint64_t call,
+    uint32_t halfElems, uint32_t wordsElems, uint32_t grid, uint32_t blk, int warpId,
+    uint32_t totalWarps, unsigned* next, uint32_t* ldsTile, int laneId, int waveSize, int kind,
+    uint32_t srcStride) {
+  const uint32_t np = static_cast<uint32_t>(npes);
+  const uint32_t me = static_cast<uint32_t>(myPe);
+  const uint32_t tiles = (chunk4 + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
+  const uint32_t items = tiles * np;
   const bool rotate = grid % np == 0;
-  const size_t half = static_cast<size_t>(call & 1ULL) * halfElems;
-  const size_t region = halfElems / np;
-  const size_t tileStride =
+  const uint32_t half = static_cast<uint32_t>(call & 1ULL) * halfElems;
+  const uint32_t region = halfElems / np;
+  const uint32_t tileStride =
       (region + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
   // Large calls raise one word a block once its tiles are out, the word after the tile word of
   // (rank, block), instead of one a tile.
   const bool blockWords = tileStride >= grid && chunk4 * 4 * np >= kCclTdmArBlockWordsMinBytes;
 
   // The tiles the warps of this block sum: those the same block of every peer pushes here.
-  size_t first, stride, landing;
+  uint32_t first, stride, landing;
   CclTdmA2aBlockItems(blk, grid, np, rotate, me, items, &first, &stride, &landing);
   const uint32_t* const own = src4 + me * srcStride;
   const uint32_t* const land = reinterpret_cast<const uint32_t*>(landMemObj->localPtr) + half;
   const uint64_t* const words = reinterpret_cast<const uint64_t*>(localTransit + wordsElems);
   // More ranks than the tile has pairs of rows: a row at a time, all of it by the lanes.
-  const size_t slotRows = np <= MORI_CCL_TDM_A2A_TILE_H / 2 ? MORI_CCL_TDM_A2A_TILE_H / np : 0;
-  const size_t slot = slotRows != 0 ? slotRows * MORI_CCL_TDM_A2A_TILE_W
-                                    : static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_W);
-  const size_t pieces = (MORI_CCL_TDM_A2A_TILE_ELEMS + slot - 1) / slot;
-  const size_t total = landing * pieces;
+  const uint32_t slotRows = np <= MORI_CCL_TDM_A2A_TILE_H / 2 ? MORI_CCL_TDM_A2A_TILE_H / np : 0;
+  const uint32_t slot = slotRows != 0 ? slotRows * MORI_CCL_TDM_A2A_TILE_W
+                                      : static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_W);
+  const uint32_t pieces = (MORI_CCL_TDM_A2A_TILE_ELEMS + slot - 1) / slot;
+  const uint32_t total = landing * pieces;
 
-  for (size_t i = static_cast<size_t>(warpId) * grid + blk; i < items; i += totalWarps) {
-    const size_t tile = i / np;
-    const size_t destPe = rotate ? (i + i / grid) % np : i % np;
+  for (uint32_t i = static_cast<uint32_t>(warpId) * grid + blk; i < items; i += totalWarps) {
+    const uint32_t tile = i / np;
+    const uint32_t destPe = rotate ? (i + i / grid) % np : i % np;
     if (destPe == me) continue;
-    const size_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
-    const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
-                         ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
-                         : chunk4 - off;
+    const uint32_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
+    const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                           ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                           : chunk4 - off;
     const uint32_t* const src = src4 + destPe * srcStride + off;
     uint32_t* const dst =
         reinterpret_cast<uint32_t*>(landMemObj->GetAs<uint8_t*>(static_cast<int>(destPe))) + half +
@@ -1260,7 +1275,7 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
           (me * tileStride + blk) * kCclTdmA2aWordGap + 1;
       __scoped_atomic_store_n(word, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
       CclTdmA2aWaitPeer(
-          words + (static_cast<size_t>(laneId) * tileStride + blk) * kCclTdmA2aWordGap + 1, call,
+          words + (static_cast<uint32_t>(laneId) * tileStride + blk) * kCclTdmA2aWordGap + 1, call,
           myPe, laneId);
     }
     __syncthreads();
@@ -1272,26 +1287,26 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
   while (true) {
     unsigned q32 = 0;
     if (laneId == 0) q32 = atomicAdd(next, 1u);
-    const size_t q = __shfl(q32, 0);
+    const uint32_t q = __shfl(q32, 0);
     if (q >= total) break;
-    const size_t tile = (first + stride * (q / pieces)) / np;
-    const size_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
-    const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
-                         ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
-                         : chunk4 - off;
-    const size_t p = q % pieces * slot;
+    const uint32_t tile = (first + stride * (q / pieces)) / np;
+    const uint32_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
+    const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                           ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                           : chunk4 - off;
+    const uint32_t p = q % pieces * slot;
     if (p >= n) continue;
     if (!blockWords) {
       if (laneId < npes && laneId != myPe) {
         CclTdmA2aWaitPeer(
-            words + (static_cast<size_t>(laneId) * tileStride + tile) * kCclTdmA2aWordGap, call,
+            words + (static_cast<uint32_t>(laneId) * tileStride + tile) * kCclTdmA2aWordGap, call,
             myPe, laneId);
       }
       if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
       }
     }
-    const size_t m = p + slot <= n ? slot : n - p;
+    const uint32_t m = p + slot <= n ? slot : n - p;
     uint32_t* const sum = CclTdmArSumPiece(own, land, region, me, np, off + p, m, slot, ldsTile,
                                            kind, laneId, waveSize);
     CclTdmArStoreTile(res4 + off + p, sum, m, false, laneId, waveSize);
@@ -1300,15 +1315,15 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
 }
 
 // Issues the load of n elements at src into lds: whole rows through TDM, the rest by the lanes.
-__device__ __forceinline__ void CclTdmWideLoad(uint32_t* lds, const uint32_t* src, size_t n,
+__device__ __forceinline__ void CclTdmWideLoad(uint32_t* lds, const uint32_t* src, uint32_t n,
                                                int laneId, int waveSize) {
-  size_t done = 0;
+  uint32_t done = 0;
   const int rows = static_cast<int>(n / MORI_CCL_TDM_A2A_TILE_W);
   if ((reinterpret_cast<uintptr_t>(src) & 127) == 0 && rows >= 2) {
     CclTdmIssueLoadSys(lds, src, CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, rows));
-    done = static_cast<size_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
+    done = static_cast<uint32_t>(rows) * MORI_CCL_TDM_A2A_TILE_W;
   }
-  for (size_t i = done + laneId; i < n; i += waveSize) lds[i] = src[i];
+  for (uint32_t i = done + laneId; i < n; i += waveSize) lds[i] = src[i];
 }
 
 // An all-gather as lines in the kernel with extra blocks. Every peer gets the same chunk, so a
@@ -1321,26 +1336,26 @@ __device__ __forceinline__ void CclTdmWideLoad(uint32_t* lds, const uint32_t* sr
 // holds the lines of every rank, lineRegion elements each. ownDone as in CclTdmWide.
 __device__ __forceinline__ void CclTdmWideGatherLines(
     int myPe, int npes, const uint32_t* src4, uint32_t* res4, uint32_t* localTransit,
-    const application::SymmMemObjPtr& outputTransitMemObj, size_t chunk4, uint64_t call,
-    size_t halfElems, size_t tileLines, size_t lineRegion, size_t grid, size_t sumGrid, size_t blk,
-    bool sums, int warpId, size_t warpsPerBlock, uint32_t* ldsTile, int laneId, int waveSize,
-    const uint64_t* ownDone) {
-  const size_t np = static_cast<size_t>(npes);
-  const size_t me = static_cast<size_t>(myPe);
-  const size_t half = static_cast<size_t>(call & 1ULL) * halfElems;
+    const application::SymmMemObjPtr& outputTransitMemObj, uint32_t chunk4, uint64_t call,
+    uint32_t halfElems, uint32_t tileLines, uint32_t lineRegion, uint32_t grid, uint32_t sumGrid,
+    uint32_t blk, bool sums, int warpId, uint32_t warpsPerBlock, uint32_t* ldsTile, int laneId,
+    int waveSize, const uint64_t* ownDone) {
+  const uint32_t np = static_cast<uint32_t>(npes);
+  const uint32_t me = static_cast<uint32_t>(myPe);
+  const uint32_t half = static_cast<uint32_t>(call & 1ULL) * halfElems;
   const uint64_t stamp = CclTdmA2aStamp(call);
-  const size_t tileData = (tileLines - 1) * kCclLineData + 2;
-  const size_t tileLand = tileLines * kCclLineElems;
-  const size_t tiles = (chunk4 + tileData - 1) / tileData;
+  const uint32_t tileData = (tileLines - 1) * kCclLineData + 2;
+  const uint32_t tileLand = tileLines * kCclLineElems;
+  const uint32_t tiles = (chunk4 + tileData - 1) / tileData;
 
   if (!sums) {
-    const size_t pushWarps = grid * warpsPerBlock;
-    const size_t first = static_cast<size_t>(warpId) * grid + blk;
-    for (size_t t = first; t < tiles; t += pushWarps) {
-      const size_t off = t * tileData;
-      const size_t n = (off + tileData <= chunk4) ? tileData : chunk4 - off;
-      const size_t lines = CclTdmA2aPackLines(src4 + off, n, stamp, ldsTile, laneId, waveSize);
-      for (size_t k = 1; k < np; ++k) {
+    const uint32_t pushWarps = grid * warpsPerBlock;
+    const uint32_t first = static_cast<uint32_t>(warpId) * grid + blk;
+    for (uint32_t t = first; t < tiles; t += pushWarps) {
+      const uint32_t off = t * tileData;
+      const uint32_t n = (off + tileData <= chunk4) ? tileData : chunk4 - off;
+      const uint32_t lines = CclTdmA2aPackLines(src4 + off, n, stamp, ldsTile, laneId, waveSize);
+      for (uint32_t k = 1; k < np; ++k) {
         uint32_t* const peer = reinterpret_cast<uint32_t*>(
             outputTransitMemObj->GetAs<uint8_t*>(static_cast<int>((me + k) % np)));
         CclTdmA2aStoreLines(peer + half + me * lineRegion + t * tileLand, ldsTile, lines, laneId,
@@ -1352,34 +1367,34 @@ __device__ __forceinline__ void CclTdmWideGatherLines(
   }
 
   if (ownDone != nullptr && laneId == 0) {
-    for (size_t b = 0; b < grid; ++b) {
+    for (uint32_t b = 0; b < grid; ++b) {
       CclTdmA2aWaitLocal(ownDone + b, call, myPe, "this rank's transfer blocks");
     }
   }
-  const size_t stride = sumGrid * warpsPerBlock;
-  const size_t mine = static_cast<size_t>(warpId) * sumGrid + (blk - grid);
+  const uint32_t stride = sumGrid * warpsPerBlock;
+  const uint32_t mine = static_cast<uint32_t>(warpId) * sumGrid + (blk - grid);
   // This rank's own chunk first, unless the output holds it already: the lines are a while.
   uint32_t* const own = res4 + me * chunk4;
   if (own != src4) {
-    const size_t ownTiles =
+    const uint32_t ownTiles =
         (chunk4 + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
-    for (size_t t = mine; t < ownTiles; t += stride) {
-      const size_t off = t * MORI_CCL_TDM_A2A_TILE_ELEMS;
-      const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
-                           ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
-                           : chunk4 - off;
+    for (uint32_t t = mine; t < ownTiles; t += stride) {
+      const uint32_t off = t * MORI_CCL_TDM_A2A_TILE_ELEMS;
+      const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                             ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                             : chunk4 - off;
       CclTdmA2aWarpCopy(own + off, src4 + off, n, ldsTile, laneId, waveSize);
     }
   }
-  const size_t peers = np - 1;
-  const size_t units = tiles * peers;
+  const uint32_t peers = np - 1;
+  const uint32_t units = tiles * peers;
   const uint32_t* const from = localTransit + half;
-  for (size_t u = mine; u < units; u += stride) {
-    const size_t tile = u / peers;
-    const size_t k = u % peers;
-    const size_t s = k < me ? k : k + 1;
-    const size_t off = tile * tileData;
-    const size_t n = (off + tileData <= chunk4) ? tileData : chunk4 - off;
+  for (uint32_t u = mine; u < units; u += stride) {
+    const uint32_t tile = u / peers;
+    const uint32_t k = u % peers;
+    const uint32_t s = k < me ? k : k + 1;
+    const uint32_t off = tile * tileData;
+    const uint32_t n = (off + tileData <= chunk4) ? tileData : chunk4 - off;
     CclTdmA2aTakeLines(res4 + s * chunk4 + off, from + s * lineRegion + tile * tileLand, n, stamp,
                        ldsTile, laneId, waveSize, myPe, static_cast<int>(s), true);
   }
@@ -1406,37 +1421,37 @@ __device__ __forceinline__ void CclTdmWideGatherLines(
 // of lineRegion elements and that the areas hold a line more than a row.
 __device__ __forceinline__ void CclTdmWideReduceLines(
     int myPe, int npes, const uint32_t* src4, uint32_t* res4,
-    const application::SymmMemObjPtr& landMemObj, size_t chunk4, uint64_t call, size_t halfElems,
-    size_t lineRegion, size_t grid, size_t sumGrid, size_t blk, bool sums, int warpId,
-    size_t warpsPerBlock, uint32_t* ldsTile, size_t ldsWarp, int laneId, int waveSize, int kind,
-    const uint64_t* ownDone, bool gather, size_t srcStride) {
-  const size_t np = static_cast<size_t>(npes);
-  const size_t me = static_cast<size_t>(myPe);
-  const size_t peers = np - 1;
-  const size_t half = static_cast<size_t>(call & 1ULL) * halfElems;
+    const application::SymmMemObjPtr& landMemObj, uint32_t chunk4, uint64_t call,
+    uint32_t halfElems, uint32_t lineRegion, uint32_t grid, uint32_t sumGrid, uint32_t blk,
+    bool sums, int warpId, uint32_t warpsPerBlock, uint32_t* ldsTile, uint32_t ldsWarp, int laneId,
+    int waveSize, int kind, const uint64_t* ownDone, bool gather, uint32_t srcStride) {
+  const uint32_t np = static_cast<uint32_t>(npes);
+  const uint32_t me = static_cast<uint32_t>(myPe);
+  const uint32_t peers = np - 1;
+  const uint32_t half = static_cast<uint32_t>(call & 1ULL) * halfElems;
   const uint64_t stamp = CclTdmA2aStamp(call);
-  const size_t perRow = MORI_CCL_TDM_A2A_TILE_W / kCclLineElems;
-  const size_t chunkLines = (chunk4 + kCclLineData - 1) / kCclLineData;
+  const uint32_t perRow = MORI_CCL_TDM_A2A_TILE_W / kCclLineElems;
+  const uint32_t chunkLines = (chunk4 + kCclLineData - 1) / kCclLineData;
 
   if (!sums) {
-    const size_t tileLines = ldsWarp / kCclLineElems - perRow;
-    const size_t tileData = tileLines * kCclLineData;
-    const size_t tiles = (chunk4 + tileData - 1) / tileData;
-    const size_t items = tiles * peers;
-    const size_t pushWarps = grid * warpsPerBlock;
-    for (size_t i = static_cast<size_t>(warpId) * grid + blk; i < items; i += pushWarps) {
-      const size_t tile = i / peers;
-      const size_t k = i % peers;
-      const size_t dest = k < me ? k : k + 1;
-      const size_t off = tile * tileData;
+    const uint32_t tileLines = ldsWarp / kCclLineElems - perRow;
+    const uint32_t tileData = tileLines * kCclLineData;
+    const uint32_t tiles = (chunk4 + tileData - 1) / tileData;
+    const uint32_t items = tiles * peers;
+    const uint32_t pushWarps = grid * warpsPerBlock;
+    for (uint32_t i = static_cast<uint32_t>(warpId) * grid + blk; i < items; i += pushWarps) {
+      const uint32_t tile = i / peers;
+      const uint32_t k = i % peers;
+      const uint32_t dest = k < me ? k : k + 1;
+      const uint32_t off = tile * tileData;
       const uint32_t* const src = src4 + dest * srcStride + off;
-      size_t lines = tileLines;
+      uint32_t lines = tileLines;
       if (off + tileData + 2 <= chunk4) {
         // Whole lines, and the two elements the engine reads past the last are the chunk's.
         CclTdmIssueLoadSys(ldsTile, src, CclTdmShapeLines(static_cast<int>(tileLines)));
         __builtin_amdgcn_s_wait_tensorcnt(0);
-        for (size_t r = static_cast<size_t>(laneId); r < tileLines;
-             r += static_cast<size_t>(waveSize)) {
+        for (uint32_t r = static_cast<uint32_t>(laneId); r < tileLines;
+             r += static_cast<uint32_t>(waveSize)) {
           *reinterpret_cast<uint64_t*>(ldsTile + r * kCclLineElems + kCclLineData) = stamp;
         }
         asm volatile("s_wait_dscnt 0x0" ::: "memory");
@@ -1453,7 +1468,7 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
   }
 
   if (ownDone != nullptr && laneId == 0) {
-    for (size_t b = 0; b < grid; ++b) {
+    for (uint32_t b = 0; b < grid; ++b) {
       CclTdmA2aWaitLocal(ownDone + b, call, myPe, "this rank's transfer blocks");
     }
   }
@@ -1461,17 +1476,17 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
   // measures fastest: small pieces, but no more of them than warps. No fewer than one row, two
   // for an all-reduce, whose pieces cross the link twice; no more than two rows, or what the
   // areas of an all-reduce hold: one a rank and one for the sum it both sends and keeps.
-  const size_t sumWarps = sumGrid * warpsPerBlock;
-  const size_t minLines = gather ? 2 * perRow : perRow;
-  const size_t maxLines =
+  const uint32_t sumWarps = sumGrid * warpsPerBlock;
+  const uint32_t minLines = gather ? 2 * perRow : perRow;
+  const uint32_t maxLines =
       gather ? ldsWarp / kCclLineElems / (np + 1) / perRow * perRow : 2 * perRow;
-  size_t areaLines = ((chunkLines + sumWarps - 1) / sumWarps + perRow - 1) / perRow * perRow;
+  uint32_t areaLines = ((chunkLines + sumWarps - 1) / sumWarps + perRow - 1) / perRow * perRow;
   if (areaLines < minLines) areaLines = minLines;
   if (areaLines > maxLines) areaLines = maxLines;
-  const size_t area = areaLines * kCclLineElems;
-  const size_t step = areaLines;
-  const size_t pieces = (chunkLines + step - 1) / step;
-  const size_t stride = sumGrid * warpsPerBlock;
+  const uint32_t area = areaLines * kCclLineElems;
+  const uint32_t step = areaLines;
+  const uint32_t pieces = (chunkLines + step - 1) / step;
+  const uint32_t stride = sumGrid * warpsPerBlock;
   const uint32_t* const own = src4 + me * srcStride;
   uint32_t* const mine = gather ? res4 + me * chunk4 : res4;
   const uint32_t* const scratch = reinterpret_cast<const uint32_t*>(landMemObj->localPtr);
@@ -1480,28 +1495,28 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
   uint32_t* const sent = ldsTile + me * area;
   uint32_t* const kept = gather ? ldsTile + np * area : sent;
   const bool peerLane = laneId < npes && laneId != myPe;
-  const size_t rowE = static_cast<size_t>(waveSize) * 4;
+  const uint32_t rowE = static_cast<uint32_t>(waveSize) * 4;
 
   // Loads `lines` lines a peer left at base + s * lineRegion + line0 into area s for every peer,
   // again until every line of every peer has the stamp.
-  auto landed = [&](const uint32_t* base, size_t line0, size_t lines) {
+  auto landed = [&](const uint32_t* base, uint32_t line0, uint32_t lines) {
     if (peerLane) {
       const uint64_t* const last =
-          reinterpret_cast<const uint64_t*>(base + static_cast<size_t>(laneId) * lineRegion +
+          reinterpret_cast<const uint64_t*>(base + static_cast<uint32_t>(laneId) * lineRegion +
                                             (line0 + lines - 1) * kCclLineElems + kCclLineData);
       while (LoadControlFlag(last) != stamp) {
       }
     }
     for (;;) {
       if (lines < 2) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-      for (size_t s = 0; s < np; ++s) {
+      for (uint32_t s = 0; s < np; ++s) {
         if (s == me) continue;
         const uint32_t* const at = base + s * lineRegion + line0 * kCclLineElems;
         if (lines >= 2) {
           CclTdmIssueLoadSys(ldsTile + s * area, at, CclTdmShapeLanded(lines));
         } else {
-          for (size_t i = static_cast<size_t>(laneId); i < kCclLineElems;
-               i += static_cast<size_t>(waveSize)) {
+          for (uint32_t i = static_cast<uint32_t>(laneId); i < kCclLineElems;
+               i += static_cast<uint32_t>(waveSize)) {
             ldsTile[s * area + i] = at[i];
           }
         }
@@ -1509,10 +1524,10 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
       __builtin_amdgcn_s_wait_tensorcnt(0);
       asm volatile("s_wait_dscnt 0x0" ::: "memory");
       bool stale = false;
-      for (size_t s = 0; s < np; ++s) {
+      for (uint32_t s = 0; s < np; ++s) {
         if (s == me) continue;
-        for (size_t r = static_cast<size_t>(laneId); r < lines;
-             r += static_cast<size_t>(waveSize)) {
+        for (uint32_t r = static_cast<uint32_t>(laneId); r < lines;
+             r += static_cast<uint32_t>(waveSize)) {
           stale = stale || *reinterpret_cast<const uint64_t*>(
                                ldsTile + s * area + r * kCclLineElems + kCclLineData) != stamp;
         }
@@ -1521,30 +1536,31 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
     }
   };
   // Stores the n elements of the lines at lds to dst, the two elements behind each row put back.
-  auto unpack = [&](uint32_t* dst, uint32_t* lds, size_t n) {
-    const size_t lines = (n + kCclLineData - 1) / kCclLineData;
-    for (size_t r = static_cast<size_t>(laneId); r + 1 < lines;
-         r += static_cast<size_t>(waveSize)) {
+  auto unpack = [&](uint32_t* dst, uint32_t* lds, uint32_t n) {
+    const uint32_t lines = (n + kCclLineData - 1) / kCclLineData;
+    for (uint32_t r = static_cast<uint32_t>(laneId); r + 1 < lines;
+         r += static_cast<uint32_t>(waveSize)) {
       *reinterpret_cast<uint64_t*>(lds + r * kCclLineElems + kCclLineData) =
           *reinterpret_cast<const uint64_t*>(lds + (r + 1) * kCclLineElems);
     }
     asm volatile("s_wait_dscnt 0x0" ::: "memory");
-    size_t done = 0;
-    const size_t whole = n >= (lines - 1) * kCclLineData + 2 ? lines - 1 : lines - 2;
+    uint32_t done = 0;
+    const uint32_t whole = n >= (lines - 1) * kCclLineData + 2 ? lines - 1 : lines - 2;
     if (lines >= 3 && whole >= 2) {
       CclTdmIssueStore(dst, lds, CclTdmShapeLines(static_cast<int>(whole)));
       done = whole * kCclLineData + 2;
     }
-    for (size_t e = done + laneId; e < n; e += waveSize) {
+    for (uint32_t e = done + laneId; e < n; e += waveSize) {
       dst[e] = lds[e / kCclLineData * kCclLineElems + e % kCclLineData];
     }
   };
 
-  for (size_t q = static_cast<size_t>(warpId) * sumGrid + (blk - grid); q < pieces; q += stride) {
-    const size_t line0 = q * step;
-    const size_t lines = chunkLines - line0 < areaLines ? chunkLines - line0 : areaLines;
-    const size_t off = line0 * kCclLineData;
-    const size_t n = chunk4 - off < lines * kCclLineData ? chunk4 - off : lines * kCclLineData;
+  for (uint32_t q = static_cast<uint32_t>(warpId) * sumGrid + (blk - grid); q < pieces;
+       q += stride) {
+    const uint32_t line0 = q * step;
+    const uint32_t lines = chunkLines - line0 < areaLines ? chunkLines - line0 : areaLines;
+    const uint32_t off = line0 * kCclLineData;
+    const uint32_t n = chunk4 - off < lines * kCclLineData ? chunk4 - off : lines * kCclLineData;
 
     landed(land, line0, lines);
     // This rank's own lines. The two elements the engine reads past the last may be another
@@ -1555,9 +1571,9 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
     } else {
       CclTdmA2aPackLines(own + off, n, stamp, sent, laneId, waveSize);
     }
-    for (size_t e = static_cast<size_t>(laneId) * 4; e < lines * kCclLineElems; e += rowE) {
+    for (uint32_t e = static_cast<uint32_t>(laneId) * 4; e < lines * kCclLineElems; e += rowE) {
       uint4 v = *reinterpret_cast<const uint4*>(sent + e);
-      for (size_t s = 0; s < np; ++s) {
+      for (uint32_t s = 0; s < np; ++s) {
         if (s == me) continue;
         v = CclArAdd4(v, *reinterpret_cast<const uint4*>(ldsTile + s * area + e), kind);
       }
@@ -1570,11 +1586,12 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
       __builtin_amdgcn_s_wait_tensorcnt(0);
       continue;
     }
-    for (size_t r = static_cast<size_t>(laneId); r < lines; r += static_cast<size_t>(waveSize)) {
+    for (uint32_t r = static_cast<uint32_t>(laneId); r < lines;
+         r += static_cast<uint32_t>(waveSize)) {
       *reinterpret_cast<uint64_t*>(sent + r * kCclLineElems + kCclLineData) = stamp;
     }
     asm volatile("s_wait_dscnt 0x0" ::: "memory");
-    for (size_t k = 1; k < np; ++k) {
+    for (uint32_t k = 1; k < np; ++k) {
       uint32_t* const out = reinterpret_cast<uint32_t*>(
                                 landMemObj->GetAs<uint8_t*>(static_cast<int>((me + k) % np))) +
                             2 * halfElems + me * lineRegion + line0 * kCclLineElems;
@@ -1584,7 +1601,7 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
 
     // The peers' sums land in the areas their data was in, which nothing reads any more.
     landed(got, line0, lines);
-    for (size_t s = 0; s < np; ++s) {
+    for (uint32_t s = 0; s < np; ++s) {
       if (s == me) continue;
       unpack(res4 + s * chunk4 + off, ldsTile + s * area, n);
     }
@@ -1637,32 +1654,32 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
 //   The landing memory is the output transit buffer, or the scratch the handle registered
 // (landMemObj); the words are always in the output transit buffer.
 constexpr unsigned kCclTdmWideDone = 0xFFFFFFFFU;
-constexpr size_t kCclTdmWideBatch = 16;
+constexpr uint32_t kCclTdmWideBatch = 16;
 __device__ __forceinline__ void CclTdmWide(
     int myPe, int npes, const uint32_t* src4, uint32_t* res4, uint32_t* localTransit,
     const application::SymmMemObjPtr& landMemObj,
-    const application::SymmMemObjPtr& outputTransitMemObj, size_t chunk4, uint64_t call,
-    size_t halfElems, size_t wordsElems, size_t grid, size_t sumGrid, size_t blk, bool sums,
-    int warpId, size_t warpsPerBlock, unsigned* done, uint32_t* ldsTile, int laneId, int waveSize,
-    int kind, size_t srcStride, const uint64_t* ownDone, size_t tileElems, size_t gatherOff,
-    const application::SymmMemObjPtr& outputMemObj, bool direct) {
-  const size_t np = static_cast<size_t>(npes);
-  const size_t me = static_cast<size_t>(myPe);
-  const size_t tiles = (chunk4 + tileElems - 1) / tileElems;
-  const size_t items = tiles * np;
+    const application::SymmMemObjPtr& outputTransitMemObj, uint32_t chunk4, uint64_t call,
+    uint32_t halfElems, uint32_t wordsElems, uint32_t grid, uint32_t sumGrid, uint32_t blk,
+    bool sums, int warpId, uint32_t warpsPerBlock, unsigned* done, uint32_t* ldsTile, int laneId,
+    int waveSize, int kind, uint32_t srcStride, const uint64_t* ownDone, uint32_t tileElems,
+    uint32_t gatherOff, const application::SymmMemObjPtr& outputMemObj, bool direct) {
+  const uint32_t np = static_cast<uint32_t>(npes);
+  const uint32_t me = static_cast<uint32_t>(myPe);
+  const uint32_t tiles = (chunk4 + tileElems - 1) / tileElems;
+  const uint32_t items = tiles * np;
   const bool rotate = grid % np == 0;
-  const size_t half = static_cast<size_t>(call & 1ULL) * halfElems;
-  const size_t region = halfElems / np;
-  const size_t tileStride =
+  const uint32_t half = static_cast<uint32_t>(call & 1ULL) * halfElems;
+  const uint32_t region = halfElems / np;
+  const uint32_t tileStride =
       (region + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
-  const size_t pushWarps = grid * (warpsPerBlock - 1);
+  const uint32_t pushWarps = grid * (warpsPerBlock - 1);
   const bool peerLane = laneId < npes && laneId != myPe;
 
   if (!sums && warpId == 0) {
     unsigned told = 0;
     while (told != kCclTdmWideDone) {
       unsigned least = kCclTdmWideDone;
-      for (size_t w = 1; w < warpsPerBlock; ++w) {
+      for (uint32_t w = 1; w < warpsPerBlock; ++w) {
         const unsigned d = __atomic_load_n(done + w, __ATOMIC_RELAXED);
         if (d < least) least = d;
       }
@@ -1681,12 +1698,12 @@ __device__ __forceinline__ void CclTdmWide(
   }
   if (!sums) {
     unsigned out = 0;
-    for (size_t i = static_cast<size_t>(warpId - 1) * grid + blk; i < items; i += pushWarps) {
-      const size_t tile = i / np;
-      const size_t destPe = rotate ? (i + i / grid) % np : i % np;
+    for (uint32_t i = static_cast<uint32_t>(warpId - 1) * grid + blk; i < items; i += pushWarps) {
+      const uint32_t tile = i / np;
+      const uint32_t destPe = rotate ? (i + i / grid) % np : i % np;
       if (destPe != me) {
-        const size_t off = tile * tileElems;
-        const size_t n = (off + tileElems <= chunk4) ? tileElems : chunk4 - off;
+        const uint32_t off = tile * tileElems;
+        const uint32_t n = (off + tileElems <= chunk4) ? tileElems : chunk4 - off;
         uint32_t* const dst =
             reinterpret_cast<uint32_t*>(landMemObj->GetAs<uint8_t*>(static_cast<int>(destPe))) +
             half + me * region + off;
@@ -1703,34 +1720,34 @@ __device__ __forceinline__ void CclTdmWide(
   }
 
   if (ownDone != nullptr && laneId == 0) {
-    for (size_t b = 0; b < grid; ++b) {
+    for (uint32_t b = 0; b < grid; ++b) {
       CclTdmA2aWaitLocal(ownDone + b, call, myPe, "this rank's transfer blocks");
     }
   }
-  const size_t sumWarp = static_cast<size_t>(warpId) * sumGrid + (blk - grid);
-  const size_t totalSumWarps = sumGrid * warpsPerBlock;
+  const uint32_t sumWarp = static_cast<uint32_t>(warpId) * sumGrid + (blk - grid);
+  const uint32_t totalSumWarps = sumGrid * warpsPerBlock;
   const uint32_t* const own = src4 + me * srcStride;
   const uint32_t* const land = reinterpret_cast<const uint32_t*>(landMemObj->localPtr) + half;
   const uint64_t* const words = reinterpret_cast<const uint64_t*>(localTransit + wordsElems);
   // Waits until rank s has the tile out whose item, for this rank, is i on every rank.
-  auto landed = [&](size_t s, size_t i) {
+  auto landed = [&](uint32_t s, uint32_t i) {
     CclTdmA2aWaitPeer(words + (s * tileStride + i % pushWarps % grid) * kCclTdmA2aWordGap + 5,
                       (call << 32) | (i / pushWarps + 1), myPe, static_cast<int>(s));
   };
 
   if (kind == 0) {
-    for (size_t u = sumWarp; u < items; u += totalSumWarps) {
-      const size_t tile = u / np;
-      const size_t s = u % np;
-      const size_t off = tile * tileElems;
-      const size_t n = (off + tileElems <= chunk4) ? tileElems : chunk4 - off;
+    for (uint32_t u = sumWarp; u < items; u += totalSumWarps) {
+      const uint32_t tile = u / np;
+      const uint32_t s = u % np;
+      const uint32_t off = tile * tileElems;
+      const uint32_t n = (off + tileElems <= chunk4) ? tileElems : chunk4 - off;
       if (s == me) {
         if (res4 + me * chunk4 != own) {
           CclTdmA2aWarpCopy(res4 + me * chunk4 + off, own + off, n, ldsTile, laneId, waveSize);
         }
         continue;
       }
-      size_t i = tile * np;
+      uint32_t i = tile * np;
       while ((rotate ? (i + i / grid) % np : i % np) != me) ++i;
       if (laneId == 0) landed(s, i);
       if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
@@ -1743,47 +1760,47 @@ __device__ __forceinline__ void CclTdmWide(
   }
 
   // More ranks than the tile has pairs of rows: a row at a time, all of it by the lanes.
-  const size_t tileRows = tileElems / MORI_CCL_TDM_A2A_TILE_W;
-  const size_t slotRows = np <= tileRows / 2 ? tileRows / np : 0;
-  const size_t slot = slotRows != 0 ? slotRows * MORI_CCL_TDM_A2A_TILE_W
-                                    : static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_W);
+  const uint32_t tileRows = tileElems / MORI_CCL_TDM_A2A_TILE_W;
+  const uint32_t slotRows = np <= tileRows / 2 ? tileRows / np : 0;
+  const uint32_t slot = slotRows != 0 ? slotRows * MORI_CCL_TDM_A2A_TILE_W
+                                      : static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_W);
   if (gatherOff != 0) {
     uint32_t* const mine = res4 + me * chunk4;
     const uint32_t* const got = reinterpret_cast<const uint32_t*>(landMemObj->localPtr) + gatherOff;
-    const size_t pieces = (tileElems + slot - 1) / slot;
-    const size_t span = 2 * tiles >= sumGrid * warpsPerBlock ? pieces : 1;
-    const size_t units = tiles * pieces / span;
-    size_t group = (units + sumGrid - 1) / sumGrid;
+    const uint32_t pieces = (tileElems + slot - 1) / slot;
+    const uint32_t span = 2 * tiles >= sumGrid * warpsPerBlock ? pieces : 1;
+    const uint32_t units = tiles * pieces / span;
+    uint32_t group = (units + sumGrid - 1) / sumGrid;
     if (group > warpsPerBlock) group = warpsPerBlock;
-    const size_t stride = sumGrid * group;
-    size_t batch = (units + stride - 1) / stride;
-    const size_t most = kCclTdmWideBatch > span ? kCclTdmWideBatch / span : 1;
+    const uint32_t stride = sumGrid * group;
+    uint32_t batch = (units + stride - 1) / stride;
+    const uint32_t most = kCclTdmWideBatch > span ? kCclTdmWideBatch / span : 1;
     if (batch > most) batch = most;
-    const size_t mineFirst = static_cast<size_t>(warpId) * sumGrid + (blk - grid);
-    const size_t take = static_cast<size_t>(warpId) < group ? batch : 0;
+    const uint32_t mineFirst = static_cast<uint32_t>(warpId) * sumGrid + (blk - grid);
+    const uint32_t take = static_cast<uint32_t>(warpId) < group ? batch : 0;
     // The elements of piece q of this rank's chunk, 0 past the end, and where they start.
-    auto piece = [&](size_t q, size_t& at) {
-      const size_t off = q / pieces * tileElems;
-      const size_t p = q % pieces * slot;
+    auto piece = [&](uint32_t q, uint32_t& at) {
+      const uint32_t off = q / pieces * tileElems;
+      const uint32_t p = q % pieces * slot;
       at = off + p;
-      if (off >= chunk4) return static_cast<size_t>(0);
-      const size_t n = (off + tileElems <= chunk4) ? tileElems : chunk4 - off;
-      if (p >= n) return static_cast<size_t>(0);
+      if (off >= chunk4) return static_cast<uint32_t>(0);
+      const uint32_t n = (off + tileElems <= chunk4) ? tileElems : chunk4 - off;
+      if (p >= n) return static_cast<uint32_t>(0);
       return p + slot <= n ? slot : n - p;
     };
     // The same of unit u, `span` pieces.
-    auto unit = [&](size_t u, size_t& at) {
-      size_t n = piece(u * span, at);
-      for (size_t q = 1; q < span; ++q) {
-        size_t next = 0;
+    auto unit = [&](uint32_t u, uint32_t& at) {
+      uint32_t n = piece(u * span, at);
+      for (uint32_t q = 1; q < span; ++q) {
+        uint32_t next = 0;
         n += piece(u * span + q, next);
       }
       return n;
     };
     // Sends n elements of the sum in LDS to every peer; whether the lanes stored any.
-    auto send = [&](uint32_t* lds, size_t at, size_t n) {
+    auto send = [&](uint32_t* lds, uint32_t at, uint32_t n) {
       bool lanes = false;
-      for (size_t k = 1; k < np; ++k) {
+      for (uint32_t k = 1; k < np; ++k) {
         const int peer = static_cast<int>((me + k) % np);
         uint32_t* const out =
             direct ? reinterpret_cast<uint32_t*>(outputMemObj->GetAs<uint8_t*>(peer)) +
@@ -1796,22 +1813,22 @@ __device__ __forceinline__ void CclTdmWide(
       }
       return lanes;
     };
-    for (size_t r = 0; take != 0 && r * batch * stride < units; ++r) {
+    for (uint32_t r = 0; take != 0 && r * batch * stride < units; ++r) {
       bool lanesStored = false;
-      for (size_t j = 0; j < take; ++j) {
-        const size_t u = (r * batch + j) * stride + mineFirst;
-        size_t at0 = 0;
-        const size_t n = unit(u, at0);
+      for (uint32_t j = 0; j < take; ++j) {
+        const uint32_t u = (r * batch + j) * stride + mineFirst;
+        uint32_t at0 = 0;
+        const uint32_t n = unit(u, at0);
         if (n == 0) continue;
-        size_t i = u * span / pieces * np;
+        uint32_t i = u * span / pieces * np;
         while ((rotate ? (i + i / grid) % np : i % np) != me) ++i;
-        if (peerLane) landed(static_cast<size_t>(laneId), i);
+        if (peerLane) landed(static_cast<uint32_t>(laneId), i);
         if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
           __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
         }
-        for (size_t q = 0; q < span; ++q) {
-          size_t at = 0;
-          const size_t m = piece(u * span + q, at);
+        for (uint32_t q = 0; q < span; ++q) {
+          uint32_t at = 0;
+          const uint32_t m = piece(u * span + q, at);
           if (m == 0) continue;
           uint32_t* const sum = CclTdmArSumPiece(own, land, region, me, np, at, m, slot, ldsTile,
                                                  kind, laneId, waveSize);
@@ -1832,10 +1849,10 @@ __device__ __forceinline__ void CclTdmWide(
       if (lanesStored) __threadfence_system();
       __atomic_signal_fence(__ATOMIC_SEQ_CST);
       if (peerLane) {
-        const size_t round = r * stride + mineFirst;
+        const uint32_t round = r * stride + mineFirst;
         // Whole tiles are few enough for two words a slot, a 128-byte line each.
-        const size_t slotWord = span != 1 ? round / 2 * kCclTdmA2aWordGap + 8 + round % 2 * 16
-                                          : round / 8 * kCclTdmA2aWordGap + 8 + round % 8;
+        const uint32_t slotWord = span != 1 ? round / 2 * kCclTdmA2aWordGap + 8 + round % 2 * 16
+                                            : round / 8 * kCclTdmA2aWordGap + 8 + round % 8;
         uint64_t* const word =
             reinterpret_cast<uint64_t*>(
                 reinterpret_cast<uint32_t*>(outputTransitMemObj->GetAs<uint8_t*>(laneId)) +
@@ -1843,32 +1860,32 @@ __device__ __forceinline__ void CclTdmWide(
             me * tileStride * kCclTdmA2aWordGap + slotWord;
         __scoped_atomic_store_n(word, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
         CclTdmA2aWaitPeer(
-            words + static_cast<size_t>(laneId) * tileStride * kCclTdmA2aWordGap + slotWord, call,
+            words + static_cast<uint32_t>(laneId) * tileStride * kCclTdmA2aWordGap + slotWord, call,
             myPe, laneId);
       }
       if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
       }
-      for (size_t j = 0; !direct && j < take; ++j) {
-        size_t at = 0;
-        const size_t n = unit((r * batch + j) * stride + mineFirst, at);
+      for (uint32_t j = 0; !direct && j < take; ++j) {
+        uint32_t at = 0;
+        const uint32_t n = unit((r * batch + j) * stride + mineFirst, at);
         if (n == 0) continue;
         if (span != 1) {
-          for (size_t k = 1; k < np; ++k) {
-            const size_t s = (me + k) % np;
+          for (uint32_t k = 1; k < np; ++k) {
+            const uint32_t s = (me + k) % np;
             CclTdmA2aWarpCopy(res4 + s * chunk4 + at, got + s * region + at, n, ldsTile, laneId,
                               waveSize);
           }
           continue;
         }
         // The pieces of all the peers fit the tile, which holds a piece of every rank.
-        for (size_t k = 1; k < np; ++k) {
+        for (uint32_t k = 1; k < np; ++k) {
           CclTdmWideLoad(ldsTile + (k - 1) * slot, got + (me + k) % np * region + at, n, laneId,
                          waveSize);
         }
         __builtin_amdgcn_s_wait_tensorcnt(0);
         asm volatile("s_wait_dscnt 0x0" ::: "memory");
-        for (size_t k = 1; k < np; ++k) {
+        for (uint32_t k = 1; k < np; ++k) {
           CclTdmArStoreTile(res4 + (me + k) % np * chunk4 + at, ldsTile + (k - 1) * slot, n, false,
                             laneId, waveSize);
         }
@@ -1878,20 +1895,20 @@ __device__ __forceinline__ void CclTdmWide(
     return;
   }
 
-  const size_t pieces = (tileElems + slot - 1) / slot;
-  for (size_t u = sumWarp; u < tiles * pieces; u += totalSumWarps) {
-    const size_t tile = u / pieces;
-    const size_t off = tile * tileElems;
-    const size_t n = (off + tileElems <= chunk4) ? tileElems : chunk4 - off;
-    const size_t p = u % pieces * slot;
+  const uint32_t pieces = (tileElems + slot - 1) / slot;
+  for (uint32_t u = sumWarp; u < tiles * pieces; u += totalSumWarps) {
+    const uint32_t tile = u / pieces;
+    const uint32_t off = tile * tileElems;
+    const uint32_t n = (off + tileElems <= chunk4) ? tileElems : chunk4 - off;
+    const uint32_t p = u % pieces * slot;
     if (p >= n) continue;
-    size_t i = tile * np;
+    uint32_t i = tile * np;
     while ((rotate ? (i + i / grid) % np : i % np) != me) ++i;
-    if (peerLane) landed(static_cast<size_t>(laneId), i);
+    if (peerLane) landed(static_cast<uint32_t>(laneId), i);
     if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
     }
-    const size_t m = p + slot <= n ? slot : n - p;
+    const uint32_t m = p + slot <= n ? slot : n - p;
     uint32_t* const sum = CclTdmArSumPiece(own, land, region, me, np, off + p, m, slot, ldsTile,
                                            kind, laneId, waveSize);
     CclTdmArStoreTile(res4 + off + p, sum, m, false, laneId, waveSize);
@@ -1915,9 +1932,10 @@ __device__ __forceinline__ void CclTdmWide(
 // flags.
 __device__ __forceinline__ void CclTdmA2aStart(
     int myPe, int npes, const application::SymmMemObjPtr& flagsMemObj, uint64_t* go, uint64_t call,
-    uint64_t token, uint64_t atLeast, size_t blk, int warpId, int laneId, uint64_t* masks = nullptr,
-    uint32_t myReg = 0, uint64_t* sameMask = nullptr, uint64_t* reachMask = nullptr,
-    uint64_t* scratchWord = nullptr, uint64_t* scratchMask = nullptr) {
+    uint64_t token, uint64_t atLeast, uint32_t blk, int warpId, int laneId,
+    uint64_t* masks = nullptr, uint32_t myReg = 0, uint64_t* sameMask = nullptr,
+    uint64_t* reachMask = nullptr, uint64_t* scratchWord = nullptr,
+    uint64_t* scratchMask = nullptr) {
   if (blk == 0) {
     const bool peerLane = warpId == 0 && laneId < npes && laneId != myPe;
     const uint64_t* const flag = reinterpret_cast<const uint64_t*>(flagsMemObj->localPtr) + laneId;
@@ -1982,14 +2000,14 @@ template <typename T>
 __device__ __forceinline__ void TdmAll2allKernel_body(
     int myPe, int npes, T* input, const application::SymmMemObjPtr inputTransitMemObj,
     const application::SymmMemObjPtr outputTransitMemObj,
-    const application::SymmMemObjPtr flagsMemObj, size_t elementCount, uint64_t* sync, T* output,
-    size_t halfElems, size_t wordsElems, size_t llElems, size_t llHalfElems,
+    const application::SymmMemObjPtr flagsMemObj, uint32_t elementCount, uint64_t* sync, T* output,
+    uint32_t halfElems, uint32_t wordsElems, uint32_t llElems, uint32_t llHalfElems,
     const application::SymmMemObjPtr outputMemObj, uint64_t outputReg,
     const application::SymmMemObjPtr scratchMemObj) {
   static_assert(sizeof(T) % 4 == 0, "TdmAll2allKernel moves 4-byte words");
   if (elementCount == 0 || npes <= 0) return;
 
-  const size_t chunk4 = elementCount * (sizeof(T) / 4);
+  const uint32_t chunk4 = elementCount * (sizeof(T) / 4);
   const int waveSize = warpSize;
   const int warpId = static_cast<int>(threadIdx.x) / waveSize;
   const int laneId = static_cast<int>(threadIdx.x) % waveSize;
@@ -1997,13 +2015,13 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
 
   extern __shared__ char _cclTdmSmem[];
   uint32_t* ldsTile = reinterpret_cast<uint32_t*>(_cclTdmSmem) +
-                      static_cast<size_t>(warpId) * MORI_CCL_TDM_A2A_TILE_ELEMS;
+                      static_cast<uint32_t>(warpId) * MORI_CCL_TDM_A2A_TILE_ELEMS;
 
   uint32_t* const out4 = reinterpret_cast<uint32_t*>(output);
   uint32_t* const localTransit = reinterpret_cast<uint32_t*>(outputTransitMemObj->localPtr);
   const uint64_t grid = gridDim.x;
-  const size_t blk = blockIdx.x;
-  const size_t totalWarps = grid * static_cast<size_t>(warpsPerBlock);
+  const uint32_t blk = blockIdx.x;
+  const uint32_t totalWarps = grid * static_cast<uint32_t>(warpsPerBlock);
 
   __shared__ uint64_t s_call;
   __shared__ uint64_t s_sameMask;
@@ -2018,15 +2036,15 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
   const uint64_t call = s_call;
   // Bit 63 of outputReg: an all-gather. Every rank gets the same chunk4 elements, the first of
   // input, instead of the chunk input holds for it; everything else is the all-to-all.
-  const size_t srcStride = (outputReg >> 63) != 0 ? 0 : chunk4;
+  const uint32_t srcStride = (outputReg >> 63) != 0 ? 0 : chunk4;
 
   if (llElems != 0) {
     // Bits 60-61 of outputReg: an all-reduce of the kind they name (CclArAdd).
     const int reduceKind = static_cast<int>((outputReg >> 60) & 3ULL);
     if (reduceKind != 0) {
       detail::CclTdmArLl128(myPe, npes, input, out4, outputTransitMemObj, chunk4 * 4, call,
-                            (llElems + static_cast<size_t>(call & 1ULL) * llHalfElems) * 4,
-                            static_cast<size_t>(warpId) * grid + blk, totalWarps, laneId,
+                            (llElems + static_cast<uint32_t>(call & 1ULL) * llHalfElems) * 4,
+                            static_cast<uint32_t>(warpId) * grid + blk, totalWarps, laneId,
                             reduceKind, srcStride * 4);
       if (threadIdx.x == 0) {
         __scoped_atomic_store_n(sync + blk, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
@@ -2035,8 +2053,8 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
     }
     detail::CclTdmA2aLl128(
         myPe, npes, input, out4 != nullptr ? out4 : localTransit, outputTransitMemObj, chunk4 * 4,
-        call, (llElems + static_cast<size_t>(call & 1ULL) * llHalfElems) * 4,
-        static_cast<size_t>(warpId) * grid + blk, totalWarps, laneId, waveSize, srcStride * 4);
+        call, (llElems + static_cast<uint32_t>(call & 1ULL) * llHalfElems) * 4,
+        static_cast<uint32_t>(warpId) * grid + blk, totalWarps, laneId, waveSize, srcStride * 4);
     if (threadIdx.x == 0) {
       __scoped_atomic_store_n(sync + blk, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     }
@@ -2045,12 +2063,12 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
 
   if (out4 != nullptr) {
     // The same on every rank: it depends on the call's size and the handle's half only.
-    const size_t tileStride =
-        (halfElems / static_cast<size_t>(npes) + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) /
+    const uint32_t tileStride =
+        (halfElems / static_cast<uint32_t>(npes) + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) /
         MORI_CCL_TDM_A2A_TILE_ELEMS;
     const bool afterPush =
         npes >= 2 &&
-        chunk4 * 4 * static_cast<size_t>(npes) >= detail::kCclTdmA2aCopyAfterPushMinBytes &&
+        chunk4 * 4 * static_cast<uint32_t>(npes) >= detail::kCclTdmA2aCopyAfterPushMinBytes &&
         tileStride >= grid;
     if (afterPush) {
       // Ranks whose registered output this rank writes straight into, and ranks that write
@@ -2075,10 +2093,10 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
       }
       // With every peer delivering directly in both directions, some blocks only copy the
       // kept chunk (see CclTdmA2aCopyAfterPush). The kept chunk is 1 / npes of the data.
-      const size_t copyBlocks = (sendDirect & recvDirect & allPeers) == allPeers
-                                    ? grid / (3 * static_cast<size_t>(npes))
-                                    : 0;
-      const size_t half = static_cast<size_t>(call & 1ULL) * halfElems;
+      const uint32_t copyBlocks = (sendDirect & recvDirect & allPeers) == allPeers
+                                      ? grid / (3 * static_cast<uint32_t>(npes))
+                                      : 0;
+      const uint32_t half = static_cast<uint32_t>(call & 1ULL) * halfElems;
       detail::CclTdmA2aCopyAfterPush(
           myPe, npes, reinterpret_cast<const uint32_t*>(input), out4, localTransit + half,
           localTransit, outputMemObj, sendDirect, recvDirect, outputTransitMemObj, chunk4, call,
@@ -2087,10 +2105,10 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
     } else {
       // Lines for a small call, if a half holds every rank's: a chunk as lines is 32 / 30 of
       // its size.
-      const size_t lineRegion = (chunk4 + detail::kCclLineTileData - 1) / detail::kCclLineTileData *
-                                MORI_CCL_TDM_A2A_TILE_ELEMS;
-      if (chunk4 * 4 * static_cast<size_t>(npes) < detail::kCclTdmA2aLinesMaxBytes &&
-          lineRegion * static_cast<size_t>(npes) <= halfElems) {
+      const uint32_t lineRegion = (chunk4 + detail::kCclLineTileData - 1) /
+                                  detail::kCclLineTileData * MORI_CCL_TDM_A2A_TILE_ELEMS;
+      if (chunk4 * 4 * static_cast<uint32_t>(npes) < detail::kCclTdmA2aLinesMaxBytes &&
+          lineRegion * static_cast<uint32_t>(npes) <= halfElems) {
         detail::CclTdmA2aLinesOverlapped(myPe, npes, reinterpret_cast<const uint32_t*>(input), out4,
                                          localTransit, outputTransitMemObj, chunk4, call, halfElems,
                                          lineRegion, grid, blk, warpId, totalWarps, &s_nextPair,
@@ -2108,9 +2126,9 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
     return;
   }
 
-  const size_t tilesPerChunk =
+  const uint32_t tilesPerChunk =
       (chunk4 + MORI_CCL_TDM_A2A_TILE_ELEMS - 1) / MORI_CCL_TDM_A2A_TILE_ELEMS;
-  const size_t items = tilesPerChunk * static_cast<size_t>(npes);
+  const uint32_t items = tilesPerChunk * static_cast<uint32_t>(npes);
   const bool rotate = (grid % static_cast<uint64_t>(npes)) == 0;
   // One lane per peer, all in warp 0. Lanes of one warp run the publish together and then spin
   // together, so a lane that is still waiting never holds back another lane's publish.
@@ -2122,9 +2140,9 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
     peerWord = reinterpret_cast<uint64_t*>(
                    reinterpret_cast<uint32_t*>(outputTransitMemObj->GetAs<uint8_t*>(laneId)) +
                    wordsElems) +
-               static_cast<size_t>(myPe) * grid + blk;
+               static_cast<uint32_t>(myPe) * grid + blk;
     myWord = reinterpret_cast<const uint64_t*>(localTransit + wordsElems) +
-             static_cast<size_t>(laneId) * grid + blk;
+             static_cast<uint32_t>(laneId) * grid + blk;
   }
 
   detail::CclTdmA2aStart(myPe, npes, flagsMemObj, sync + MORI_CCL_TDM_A2A_SYNC_GO, call, call, call,
@@ -2132,7 +2150,8 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
 
   // Large calls: push, one word per (peer, block), and nothing to copy. The words are the same
   // ones the loop below raises, word (rank, block) at u64 rank * grid + block.
-  if (npes >= 2 && chunk4 * 4 * static_cast<size_t>(npes) >= detail::kCclTdmA2aPushFirstMinBytes) {
+  if (npes >= 2 &&
+      chunk4 * 4 * static_cast<uint32_t>(npes) >= detail::kCclTdmA2aPushFirstMinBytes) {
     detail::CclTdmA2aCopyAfterPush(
         myPe, npes, reinterpret_cast<const uint32_t*>(input), localTransit, nullptr, localTransit,
         outputTransitMemObj, 0, 0, outputTransitMemObj, chunk4, call, 0, wordsElems, grid, 1, grid,
@@ -2150,20 +2169,20 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
   // over the npes items of a tile.
   {
     const uint32_t* src4 = reinterpret_cast<const uint32_t*>(input);
-    for (size_t i = static_cast<size_t>(warpId) * grid + blk; i < items; i += totalWarps) {
-      const size_t tile = i / npes;
+    for (uint32_t i = static_cast<uint32_t>(warpId) * grid + blk; i < items; i += totalWarps) {
+      const uint32_t tile = i / npes;
       const int destPe = static_cast<int>(rotate ? (i + i / grid) % npes : i % npes);
-      const size_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
-      const size_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
-                           ? static_cast<size_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
-                           : chunk4 - off;
+      const uint32_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
+      const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
+                             ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
+                             : chunk4 - off;
       // localPtr for the self chunk, so this does not depend on p2pPeerPtrs[myPe] being populated.
       uint32_t* dstRoot =
           destPe == myPe
               ? localTransit
               : reinterpret_cast<uint32_t*>(outputTransitMemObj->GetAs<uint8_t*>(destPe));
-      detail::CclTdmA2aWarpCopy(dstRoot + static_cast<size_t>(myPe) * chunk4 + off,
-                                src4 + static_cast<size_t>(destPe) * srcStride + off, n, ldsTile,
+      detail::CclTdmA2aWarpCopy(dstRoot + static_cast<uint32_t>(myPe) * chunk4 + off,
+                                src4 + static_cast<uint32_t>(destPe) * srcStride + off, n, ldsTile,
                                 laneId, waveSize);
     }
   }
@@ -2171,7 +2190,7 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
   // This block owns items blk, blk + grid, ... on every rank; those bound for this rank are the
   // tiles it waits for.
   bool landsHere = false;
-  for (size_t i = blk; i < items && !landsHere; i += grid) {
+  for (uint32_t i = blk; i < items && !landsHere; i += grid) {
     landsHere = static_cast<int>(rotate ? (i + i / grid) % npes : i % npes) == myPe;
   }
 
@@ -2211,7 +2230,7 @@ __device__ __forceinline__ void TdmReduceTokensKernel_body(
   const int waveSize = warpSize;
   const int warpId = static_cast<int>(threadIdx.x) / waveSize;
   const int laneId = static_cast<int>(threadIdx.x) % waveSize;
-  const size_t blk = blockIdx.x;
+  const uint32_t blk = blockIdx.x;
 
   __shared__ uint64_t s_call;
   __shared__ uint64_t s_sameMask;
@@ -2244,12 +2263,12 @@ __device__ __forceinline__ void TdmReduceTokensKernel_body(
 template <typename T>
 __device__ __forceinline__ void TdmReduceOneKernel_body(
     int myPe, int npes, const T* input, const application::SymmMemObjPtr outputTransitMemObj,
-    size_t elementCount, uint64_t* sync, T* output, size_t halfElems, size_t wordsElems,
+    uint32_t elementCount, uint64_t* sync, T* output, uint32_t halfElems, uint32_t wordsElems,
     uint64_t outputReg, const application::SymmMemObjPtr scratchMemObj) {
   static_assert(sizeof(T) % 4 == 0, "TdmReduceOneKernel moves 4-byte words");
   if (elementCount == 0 || npes < 2 || output == nullptr) return;
 
-  const size_t chunk4 = elementCount * (sizeof(T) / 4);
+  const uint32_t chunk4 = elementCount * (sizeof(T) / 4);
   const int waveSize = warpSize;
   const int warpId = static_cast<int>(threadIdx.x) / waveSize;
   const int laneId = static_cast<int>(threadIdx.x) % waveSize;
@@ -2257,9 +2276,9 @@ __device__ __forceinline__ void TdmReduceOneKernel_body(
 
   extern __shared__ char _cclTdmSmem[];
   uint32_t* ldsTile = reinterpret_cast<uint32_t*>(_cclTdmSmem) +
-                      static_cast<size_t>(warpId) * MORI_CCL_TDM_A2A_TILE_ELEMS;
+                      static_cast<uint32_t>(warpId) * MORI_CCL_TDM_A2A_TILE_ELEMS;
   const uint64_t grid = gridDim.x;
-  const size_t blk = blockIdx.x;
+  const uint32_t blk = blockIdx.x;
 
   // The calls of a handle are numbered across its kernels, in the block's word of sync.
   __shared__ uint64_t s_call;
@@ -2276,7 +2295,7 @@ __device__ __forceinline__ void TdmReduceOneKernel_body(
       myPe, npes, reinterpret_cast<const uint32_t*>(input), reinterpret_cast<uint32_t*>(output),
       reinterpret_cast<uint32_t*>(outputTransitMemObj->localPtr),
       inScratch ? scratchMemObj : outputTransitMemObj, outputTransitMemObj, chunk4, call, halfElems,
-      wordsElems, grid, blk, warpId, grid * static_cast<size_t>(warpsPerBlock), &s_next, ldsTile,
+      wordsElems, grid, blk, warpId, grid * static_cast<uint32_t>(warpsPerBlock), &s_next, ldsTile,
       laneId, waveSize, static_cast<int>((outputReg >> 60) & 3ULL),
       (outputReg >> 63) != 0 ? 0 : chunk4);
   if (threadIdx.x == 0) {
@@ -2299,25 +2318,25 @@ __device__ __forceinline__ void TdmReduceOneKernel_body(
 template <typename T>
 __device__ __forceinline__ void TdmWideKernel_body(
     int myPe, int npes, const T* input, const application::SymmMemObjPtr outputTransitMemObj,
-    size_t elementCount, uint64_t* sync, T* output, size_t halfElems, size_t wordsElems,
+    uint32_t elementCount, uint64_t* sync, T* output, uint32_t halfElems, uint32_t wordsElems,
     uint64_t outputReg, const application::SymmMemObjPtr scratchMemObj,
     const application::SymmMemObjPtr outputMemObj) {
   static_assert(sizeof(T) % 4 == 0, "TdmWideKernel moves 4-byte words");
   if (elementCount == 0 || npes < 2 || output == nullptr) return;
 
-  const size_t chunk4 = elementCount * (sizeof(T) / 4);
+  const uint32_t chunk4 = elementCount * (sizeof(T) / 4);
   const int waveSize = warpSize;
   const int warpId = static_cast<int>(threadIdx.x) / waveSize;
   const int laneId = static_cast<int>(threadIdx.x) % waveSize;
   const int warpsPerBlock = (static_cast<int>(blockDim.x) + waveSize - 1) / waveSize;
 
   extern __shared__ char _cclTdmSmem[];
-  const size_t tileElems = ((outputReg >> 32) & 63ULL) * MORI_CCL_TDM_A2A_TILE_W;
+  const uint32_t tileElems = ((outputReg >> 32) & 63ULL) * MORI_CCL_TDM_A2A_TILE_W;
   uint32_t* ldsTile =
-      reinterpret_cast<uint32_t*>(_cclTdmSmem) + static_cast<size_t>(warpId) * tileElems;
+      reinterpret_cast<uint32_t*>(_cclTdmSmem) + static_cast<uint32_t>(warpId) * tileElems;
 
-  const size_t grid = (outputReg >> 40) & 0xFFULL;
-  const size_t blk = blockIdx.x;
+  const uint32_t grid = (outputReg >> 40) & 0xFFULL;
+  const uint32_t blk = blockIdx.x;
   const bool sums = blk >= grid;
   uint64_t* const number = sync + MORI_CCL_TDM_A2A_SYNC_WIDE + (sums ? (blk - grid) % grid : blk);
   uint64_t* const mine =
@@ -2343,22 +2362,22 @@ __device__ __forceinline__ void TdmWideKernel_body(
   // Bit 48: an all-gather as lines, if a half holds every rank's. A tile has as many lines,
   // in whole rows, as give every transfer warp one and every other warp one to take at most.
   if (((outputReg >> 48) & 1ULL) != 0) {
-    const size_t sumGrid = static_cast<size_t>(gridDim.x) - grid;
-    const size_t warps = static_cast<size_t>(warpsPerBlock);
-    size_t most = grid * warps;
-    if (sumGrid * warps / static_cast<size_t>(npes - 1) < most) {
-      most = sumGrid * warps / static_cast<size_t>(npes - 1);
+    const uint32_t sumGrid = static_cast<uint32_t>(gridDim.x) - grid;
+    const uint32_t warps = static_cast<uint32_t>(warpsPerBlock);
+    uint32_t most = grid * warps;
+    if (sumGrid * warps / static_cast<uint32_t>(npes - 1) < most) {
+      most = sumGrid * warps / static_cast<uint32_t>(npes - 1);
     }
-    const size_t perRow = MORI_CCL_TDM_A2A_TILE_W / detail::kCclLineElems;
-    const size_t all = (chunk4 + detail::kCclLineData - 1) / detail::kCclLineData;
-    size_t tileLines = ((all + most - 1) / most + perRow - 1) / perRow * perRow;
+    const uint32_t perRow = MORI_CCL_TDM_A2A_TILE_W / detail::kCclLineElems;
+    const uint32_t all = (chunk4 + detail::kCclLineData - 1) / detail::kCclLineData;
+    uint32_t tileLines = ((all + most - 1) / most + perRow - 1) / perRow * perRow;
     if (tileLines > tileElems / detail::kCclLineElems) {
       tileLines = tileElems / detail::kCclLineElems;
     }
-    const size_t tileData = (tileLines - 1) * detail::kCclLineData + 2;
-    const size_t lineRegion =
+    const uint32_t tileData = (tileLines - 1) * detail::kCclLineData + 2;
+    const uint32_t lineRegion =
         (chunk4 + tileData - 1) / tileData * tileLines * detail::kCclLineElems;
-    if (lineRegion * static_cast<size_t>(npes) <= halfElems) {
+    if (lineRegion * static_cast<uint32_t>(npes) <= halfElems) {
       detail::CclTdmWideGatherLines(
           myPe, npes, reinterpret_cast<const uint32_t*>(input), reinterpret_cast<uint32_t*>(output),
           reinterpret_cast<uint32_t*>(outputTransitMemObj->localPtr), outputTransitMemObj, chunk4,
@@ -2375,20 +2394,20 @@ __device__ __forceinline__ void TdmWideKernel_body(
   // it a reduce-scatter or, with bit 63, the all-reduce in one transfer, if the areas of a warp
   // hold two rows of lines and a half holds every rank's lines.
   if (((outputReg >> 49) & 1ULL) != 0 && ((outputReg >> 59) & 1ULL) != 0) {
-    const size_t perRow = MORI_CCL_TDM_A2A_TILE_W / detail::kCclLineElems;
-    const size_t areaLines =
-        tileElems / detail::kCclLineElems / (static_cast<size_t>(npes) + 1) / perRow * perRow;
-    const size_t lineRegion =
+    const uint32_t perRow = MORI_CCL_TDM_A2A_TILE_W / detail::kCclLineElems;
+    const uint32_t areaLines =
+        tileElems / detail::kCclLineElems / (static_cast<uint32_t>(npes) + 1) / perRow * perRow;
+    const uint32_t lineRegion =
         ((chunk4 + detail::kCclLineData - 1) / detail::kCclLineData * detail::kCclLineElems +
          MORI_CCL_TDM_A2A_TILE_ELEMS - 1) /
         MORI_CCL_TDM_A2A_TILE_ELEMS * MORI_CCL_TDM_A2A_TILE_ELEMS;
-    if (areaLines >= 2 * perRow && lineRegion * static_cast<size_t>(npes) <= halfElems) {
+    if (areaLines >= 2 * perRow && lineRegion * static_cast<uint32_t>(npes) <= halfElems) {
       detail::CclTdmWideReduceLines(
           myPe, npes, reinterpret_cast<const uint32_t*>(input), reinterpret_cast<uint32_t*>(output),
           scratchMemObj, chunk4, call, halfElems, lineRegion, grid,
-          static_cast<size_t>(gridDim.x) - grid, blk, sums, warpId,
-          static_cast<size_t>(warpsPerBlock),
-          reinterpret_cast<uint32_t*>(_cclTdmSmem) + static_cast<size_t>(warpId) * tileElems,
+          static_cast<uint32_t>(gridDim.x) - grid, blk, sums, warpId,
+          static_cast<uint32_t>(warpsPerBlock),
+          reinterpret_cast<uint32_t*>(_cclTdmSmem) + static_cast<uint32_t>(warpId) * tileElems,
           tileElems, laneId, waveSize, static_cast<int>((outputReg >> 60) & 3ULL),
           ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr, ((outputReg >> 58) & 1ULL) != 0,
           ((outputReg >> 63) & 1ULL) != 0 && ((outputReg >> 58) & 1ULL) == 0 ? 0 : chunk4);
@@ -2406,8 +2425,8 @@ __device__ __forceinline__ void TdmWideKernel_body(
       myPe, npes, reinterpret_cast<const uint32_t*>(input), reinterpret_cast<uint32_t*>(output),
       reinterpret_cast<uint32_t*>(outputTransitMemObj->localPtr),
       inScratch ? scratchMemObj : outputTransitMemObj, outputTransitMemObj, chunk4, call, halfElems,
-      wordsElems, grid, static_cast<size_t>(gridDim.x) - grid, blk, sums, warpId,
-      static_cast<size_t>(warpsPerBlock), s_done, ldsTile, laneId, waveSize,
+      wordsElems, grid, static_cast<uint32_t>(gridDim.x) - grid, blk, sums, warpId,
+      static_cast<uint32_t>(warpsPerBlock), s_done, ldsTile, laneId, waveSize,
       static_cast<int>((outputReg >> 60) & 3ULL), (outputReg >> 63) != 0 ? 0 : chunk4,
       ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr, tileElems,
       ((outputReg >> 58) & 1ULL) != 0 ? 2 * halfElems : 0, outputMemObj,
