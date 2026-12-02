@@ -44,12 +44,23 @@ namespace io {
 /* ---------------------------------------------------------------------------------------------- */
 class XgmiBackend;
 
+// One registration of a remote engine, shared by the sessions to it. Deregistering the
+// engine marks it, and its sessions then refuse transfers: the IPC mappings of its memory
+// they point at are closed.
+struct XgmiPeerState {
+  // Shared by a session while it issues a transfer or is being created, exclusive to the
+  // deregistration, which so waits them out.
+  std::shared_mutex mu;
+  bool deregistered{false};
+};
+
 class XgmiBackendSession : public BackendSession {
  public:
   XgmiBackendSession() = default;
   XgmiBackendSession(const XgmiBackendConfig& config, void* localAddr, void* remoteAddr,
                      int localDevice, int remoteDevice, bool isIpcSession, XgmiBackend* backend,
-                     StreamPool* streamPool, EventPool* eventPool);
+                     StreamPool* streamPool, EventPool* eventPool,
+                     std::shared_ptr<XgmiPeerState> peer = nullptr);
   ~XgmiBackendSession() = default;
 
   void ReadWrite(size_t localOffset, size_t remoteOffset, size_t size, TransferStatus* status,
@@ -71,6 +82,8 @@ class XgmiBackendSession : public BackendSession {
   XgmiBackend* backend{nullptr};
   StreamPool* streamPool{nullptr};
   EventPool* eventPool{nullptr};
+  // Null for a session within this engine, which is never deregistered.
+  std::shared_ptr<XgmiPeerState> peer;
 };
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -136,8 +149,12 @@ class XgmiBackend : public Backend {
       return seed;
     }
   };
-  XgmiBackendSession* GetOrCreateSessionCached(const MemoryDesc& local, const MemoryDesc& remote);
+  // Shared: a transfer may still be running on a session the cache has dropped.
+  std::shared_ptr<XgmiBackendSession> GetOrCreateSessionCached(const MemoryDesc& local,
+                                                               const MemoryDesc& remote);
   void InvalidateSessionsForMemory(MemoryUniqueId id);
+  // The state of the engine's current registration, made on first use. Null for this engine.
+  std::shared_ptr<XgmiPeerState> PeerStateFor(const EngineKey& engineKey);
 
  private:
   EngineKey myEngKey;
@@ -184,12 +201,16 @@ class XgmiBackend : public Backend {
   std::unordered_map<MemoryUniqueId, hipIpcMemHandle_t> localIpcHandles;
   std::unordered_map<IpcCacheKey, IpcHandleEntry, IpcCacheKeyHash> remoteIpcHandles;
 
-  std::unordered_map<SessionCacheKey, std::unique_ptr<XgmiBackendSession>, SessionCacheKeyHash>
+  std::unordered_map<SessionCacheKey, std::shared_ptr<XgmiBackendSession>, SessionCacheKeyHash>
       sessionCache;
   std::mutex sessionCacheMu;
 
   std::unordered_map<EngineKey, EngineDesc> remoteEngines;
+  std::unordered_map<EngineKey, std::shared_ptr<XgmiPeerState>> peerStates_;  // remoteEnginesMu
   mutable std::mutex remoteEnginesMu;
+  // Held through a deregistration, and to make a peer state: no session to the engine is
+  // made, and no mapping of its memory opened, while the old ones are being closed.
+  std::mutex peerLifecycleMu_;
   // For FenceRemoteEngine, which must not forget: whether this engine ever registered GPU
   // memory (exported over IPC, or reachable by a peer in this process through a direct
   // pointer), and whether each peer it ever registered sat on this node. Deregistering a
