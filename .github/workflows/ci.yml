@@ -111,6 +111,18 @@ jobs:
             timeout 60 ./build_host/tests/cpp/test_sdma_doorbell
           "
 
+      # Host-only, no GPU: the M2N resharding planner. BUILD_M2N is OFF by default,
+      # so nothing else builds it.
+      - name: M2N planner test
+        run: |
+          $CT exec $CONTAINER bash -c "
+            set -e
+            cd $GITHUB_WORKSPACE
+            cmake -B build_host -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_M2N=ON
+            cmake --build build_host -j --target test_m2n_planner
+            timeout 120 ./build_host/tests/cpp/m2n/test_m2n_planner
+          "
+
       # BUILD_CCO_SDMA is ON by default, so without this nothing builds the
       # compiled-out path any more: the `#else` in ccoSdmaSetupCommQueues, the
       # `#ifndef BUILD_CCO_SDMA` fallback in cco.hpp, and the skip rule in

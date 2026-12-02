@@ -216,6 +216,10 @@ if(BUILD_UMBP)
   add_subdirectory(umbp)
 endif()
 
+if(BUILD_M2N)
+  add_subdirectory(m2n)
+endif()
+
 if(BUILD_METRICS)
   add_subdirectory(metrics)
 endif()
