@@ -916,15 +916,17 @@ jobs:
           # never reach. One per family, because v2 and v2_ll each run the
           # shared barrier from their own combine kernel code. Every case
           # allocates the op's default 8 QPs, so no table's count is clamped.
-          # The dropped cases mix in -1 and out-of-range expert ids; fp8 takes
-          # v2_ll's per-token receive, bf16 at this hidden its per-expert one.
+          # The dropped cases mix in -1 and out-of-range expert ids. An fp8
+          # dispatch takes v2_ll's per-token receive, bf16 at this hidden its
+          # per-expert one; it combines in bf16, since a GPU compiles a combine
+          # only in its own fp8 format (gfx942 fnuz, gfx950 e4m3).
           for CASE in "v2 128 --num-qp 8" "v2 4096 --num-qp 8" "v2_ll 128 --num-qp 8" \
                       "auto 128 --num-qp 8" \
                       "v2 4096 --num-qp 8 -- --active-qp-counts 1,2,4,8" \
                       "v2_ll 128 --num-qp 8 -- --active-qp-counts 1,2,4,8" \
                       "v2 128 --num-qp 8 -- --routing dropped" \
                       "v2_ll 128 --num-qp 8 -- --routing dropped" \
-                      "v2_ll 128 --num-qp 8 --dtype fp8_e4m3 -- --routing dropped"; do
+                      "v2_ll 128 --num-qp 8 --dtype fp8_e4m3 --combine-dtype bf16 -- --routing dropped"; do
             set -- $CASE; KERNEL=$1; TOKENS=$2; shift 2; EXTRA="$*"
             echo "=== cco test kernel=$KERNEL max-tokens=$TOKENS $EXTRA port=$PORT ==="
             NODE2_CMD=(
