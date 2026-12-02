@@ -60,7 +60,11 @@ namespace {
 // HIP numbers GPUs in when all are visible. PCI sysfs lists every GPU regardless of
 // HIP_VISIBLE_DEVICES or of which GPUs a container exposes, unlike amd_smi and
 // unlike KFD sysfs, which refuses to read the nodes of GPUs a container was not given.
-std::unordered_map<uint64_t, long> RenderMinorByBusId() {
+// Only devices with one of `deviceIds` (the PCI device ids of the GPUs this process can use) count,
+// so that an AMD display card or an integrated GPU with a render node is not taken for a
+// compute GPU.
+std::unordered_map<uint64_t, long> RenderMinorByBusId(
+    const std::unordered_set<std::string>& deviceIds) {
   namespace fs = std::filesystem;
   std::unordered_map<uint64_t, long> minors;
   std::error_code ec;
@@ -68,6 +72,9 @@ std::unordered_map<uint64_t, long> RenderMinorByBusId() {
     std::string vendor;
     std::getline(std::ifstream(entry.path() / "vendor"), vendor);
     if (vendor != "0x1002") continue;
+    std::string deviceId;
+    std::getline(std::ifstream(entry.path() / "device"), deviceId);
+    if (!deviceIds.count(deviceId)) continue;
     long minor = -1;
     std::error_code drmEc;
     for (const auto& drm : fs::directory_iterator(entry.path() / "drm", drmEc)) {
@@ -235,8 +242,24 @@ std::vector<std::string> TopoSystem::MatchCpuNics(int numaNode, int k) {
 std::vector<std::string> TopoSystem::MatchAllGpusAndNics() {
   // Every GPU of the host. amd_smi lists only the GPUs a container exposes, so the
   // ones it does not list are added from PCI sysfs.
-  std::unordered_map<uint64_t, long> renderMinor = RenderMinorByBusId();
   std::vector<TopoNodeGpu*> hostGpus = gpu->GetGpus();
+  int count;
+  HIP_RUNTIME_CHECK(hipGetDeviceCount(&count));
+  // PCI device ids of the GPUs this process can use: those amd_smi lists and those HIP
+  // sees, so that the list does not depend on amd_smi alone.
+  std::unordered_set<std::string> deviceIds;
+  auto addDeviceId = [&deviceIds](const std::string& bdf) {
+    std::string id;
+    std::getline(std::ifstream("/sys/bus/pci/devices/" + bdf + "/device"), id);
+    if (!id.empty()) deviceIds.insert(id);
+  };
+  for (auto* g : hostGpus) addDeviceId(g->busId.String());
+  for (int i = 0; i < count; i++) {
+    std::string bdf(13, '\0');
+    if (hipDeviceGetPCIBusId(bdf.data(), static_cast<int>(bdf.size()), i) == hipSuccess)
+      addDeviceId(bdf.c_str());
+  }
+  std::unordered_map<uint64_t, long> renderMinor = RenderMinorByBusId(deviceIds);
   std::vector<std::unique_ptr<TopoNodeGpu>> unlistedGpus;
   {
     std::unordered_set<uint64_t> listed;
@@ -280,9 +303,6 @@ std::vector<std::string> TopoSystem::MatchAllGpusAndNics() {
   std::unordered_set<std::string> taken;
   for (const auto& entry : nicByBusId)
     if (enabled.count(entry.second)) taken.insert(entry.second);
-
-  int count;
-  HIP_RUNTIME_CHECK(hipGetDeviceCount(&count));
 
   std::vector<std::string> matches(count);
   std::vector<int> unpaired;  // visible GPUs whose own NIC is filtered out

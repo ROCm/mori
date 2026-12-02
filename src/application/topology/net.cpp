@@ -26,6 +26,8 @@
 #include <filesystem>
 #include <fstream>
 #include <regex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -58,7 +60,8 @@ double SysfsTotalActiveGbps(const std::string& name) {
   namespace fs = std::filesystem;
   double total = 0;
   std::error_code ec;
-  for (const auto& port : fs::directory_iterator(fs::path("/sys/class/infiniband") / name / "ports", ec)) {
+  for (const auto& port :
+       fs::directory_iterator(fs::path("/sys/class/infiniband") / name / "ports", ec)) {
     std::string state, rate;
     std::getline(std::ifstream(port.path() / "state"), state);
     std::getline(std::ifstream(port.path() / "rate"), rate);
@@ -66,6 +69,24 @@ double SysfsTotalActiveGbps(const std::string& name) {
     total += std::strtod(rate.c_str(), nullptr);
   }
   return total;
+}
+
+// Whether MORI_RDMA_DEVICES, in the same syntax RdmaContext reads, leaves `name` out.
+bool ExcludedByRdmaDevicesEnv(const std::string& name) {
+  const char* env = std::getenv("MORI_RDMA_DEVICES");
+  if (env == nullptr) return false;
+  std::string str(env);
+  bool exclude = !str.empty() && str[0] == '^';
+  if (exclude) str = str.substr(1);
+  std::set<std::string> listed;
+  std::stringstream ss(str);
+  for (std::string dev; std::getline(ss, dev, ',');) {
+    dev.erase(0, dev.find_first_not_of(" \t"));
+    dev.erase(dev.find_last_not_of(" \t") + 1);
+    if (!dev.empty()) listed.insert(dev);
+  }
+  if (listed.empty()) return false;
+  return exclude ? listed.count(name) > 0 : listed.count(name) == 0;
 }
 
 }  // namespace
@@ -91,8 +112,9 @@ void TopoSystemNet::Load() {
     MORI_APP_WARN("TopoSystemNet: ibverbs enumeration failed ({}); continuing without verbs NICs",
                   e.what());
   }
-  // Only when MORI_RDMA_DEVICES is set: otherwise a device RdmaContext skipped (an
-  // unsupported vendor, say) would wrongly take part in the pairing.
+  // Only when MORI_RDMA_DEVICES is set, and only the devices it excludes: a device
+  // RdmaContext skipped for another reason (an unsupported vendor, say) must not take part
+  // in the pairing.
   if (std::getenv("MORI_RDMA_DEVICES") != nullptr) LoadFilteredOutNics();
 }
 
@@ -104,8 +126,9 @@ void TopoSystemNet::LoadFilteredOutNics() {
   if (list == nullptr) return;
   for (int i = 0; list[i] != nullptr; i++) {
     std::string name = list[i]->name;
-    bool known = std::any_of(nics.begin(), nics.end(), [&](const auto& n) { return n->name == name; });
-    if (known) continue;
+    bool known =
+        std::any_of(nics.begin(), nics.end(), [&](const auto& n) { return n->name == name; });
+    if (known || !ExcludedByRdmaDevicesEnv(name)) continue;
     std::error_code ec;
     auto rPath = std::filesystem::canonical(list[i]->ibdev_path, ec);
     if (ec) continue;
