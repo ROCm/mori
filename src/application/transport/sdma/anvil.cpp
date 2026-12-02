@@ -632,9 +632,10 @@ std::unique_ptr<SdmaQueue> AnvilLib::createKernelRingableQueue(int srcNode, uint
   switch (outcome) {
     case TakeOutcome::kTaken:
       if (parkedNow > 0) {
-        MORI_APP_INFO("SDMA: node {} engine {} parks {} queue(s) a kernel cannot ring until the "
-                      "link is up",
-                      srcNode, engineId, parkedNow);
+        MORI_APP_INFO(
+            "SDMA: node {} engine {} parks {} queue(s) a kernel cannot ring until the "
+            "link is up",
+            srcNode, engineId, parkedNow);
       }
       break;
     case TakeOutcome::kNoSlot:
