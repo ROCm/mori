@@ -224,12 +224,52 @@ def reference_gemm(a, b, sa, sb, quant: str) -> torch.Tensor:
 #: launch, which also charges it the host's submit gap. ``b2b`` (--b2b):
 #: ``iters`` launches back to back under one event pair, five repeats, median
 #: of the per-launch mean -- how aiter's sp_qkv standalone times its epochs.
-#: ``stream``: launches back to back with an event between each, kept going
-#: for at least ``MIN_SECONDS``; median of the per-launch gaps. The GPU never
-#: waits on the host, which is what keeps a long sweep from looking idle.
+#: ``stream``: launches back to back with an event between each, for about
+#: ``MIN_SECONDS`` (a batch count every rank agrees on: ``_stream_batches``);
+#: median of the per-launch gaps. The GPU never waits on the host, which is
+#: what keeps a long sweep from looking idle.
 B2B = False
 TIMING = "sync"
 MIN_SECONDS = 3.0
+
+
+def _stream_batches(first_s: float, iters: int, min_seconds: float) -> int:
+    """Batches of 50 launches a stream loop runs, agreed by every rank.
+
+    Each fused call ends in a cross-rank barrier, so every rank has to launch
+    the same number of calls. A loop that stops on each rank's own clock
+    ("until MIN_SECONDS have passed") can stop one batch apart on two ranks
+    when MIN_SECONDS falls between their clocks at a batch's end; the rank with
+    the extra batch then waits in its barrier for peers that are waiting for it
+    in comm.barrier(), for ever. So the count comes from the first batch's time
+    and is the max over ranks.
+    """
+    n = max(-(-min_seconds // max(first_s, 1e-6)), -(-iters // 50), 1)
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        t = torch.tensor([int(n)], dtype=torch.int64)  # a CPU tensor: gloo
+        dist.all_reduce(t, op=dist.ReduceOp.MAX)
+        n = int(t.item())
+    return int(n)
+
+
+def _stream_median_us(fn, iters: int, min_seconds: float) -> float:
+    """Launches back to back with an event between each, ``_stream_batches``
+    batches of 50; the median launch gap."""
+
+    def batch():
+        ev = [torch.cuda.Event(enable_timing=True) for _ in range(51)]
+        ev[0].record()
+        for i in range(50):
+            fn()
+            ev[i + 1].record()
+        ev[-1].synchronize()
+        return [ev[i].elapsed_time(ev[i + 1]) * 1000.0 for i in range(50)]
+
+    t0 = time.monotonic()
+    gaps = batch()
+    for _ in range(_stream_batches(time.monotonic() - t0, iters, min_seconds) - 1):
+        gaps += batch()
+    return statistics.median(gaps)
 
 
 def _median_us(fn, warmup: int, iters: int, *, graph: bool = True) -> float:
@@ -251,16 +291,7 @@ def _median_us(fn, warmup: int, iters: int, *, graph: bool = True) -> float:
         fn()
     torch.cuda.synchronize()
     if TIMING == "stream":
-        gaps, t0 = [], time.monotonic()
-        while time.monotonic() - t0 < MIN_SECONDS or len(gaps) < iters:
-            ev = [torch.cuda.Event(enable_timing=True) for _ in range(51)]
-            ev[0].record()
-            for i in range(50):
-                fn()
-                ev[i + 1].record()
-            ev[-1].synchronize()
-            gaps += [ev[i].elapsed_time(ev[i + 1]) * 1000.0 for i in range(50)]
-        return statistics.median(gaps)
+        return _stream_median_us(fn, iters, MIN_SECONDS)
     if B2B or TIMING == "b2b":
         means = []
         for _ in range(5):

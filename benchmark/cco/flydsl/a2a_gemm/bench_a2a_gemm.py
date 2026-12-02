@@ -145,15 +145,27 @@ def _median_us(fn, warmup, iters, min_seconds):
     for _ in range(warmup):
         g.replay()
     torch.cuda.synchronize()
-    gaps, t0 = [], time.monotonic()
-    while time.monotonic() - t0 < min_seconds or len(gaps) < iters:
+    # Every rank runs the same number of batches: each call ends in a cross-rank
+    # barrier, and a loop stopping on each rank's own clock can stop one batch
+    # apart on two ranks and deadlock (gemm_a2a's bench_gemm_a2a._stream_batches).
+    def batch():
         ev = [torch.cuda.Event(enable_timing=True) for _ in range(51)]
         ev[0].record()
         for i in range(50):
             g.replay()
             ev[i + 1].record()
         ev[-1].synchronize()
-        gaps += [ev[i].elapsed_time(ev[i + 1]) * 1000.0 for i in range(50)]
+        return [ev[i].elapsed_time(ev[i + 1]) * 1000.0 for i in range(50)]
+
+    t0 = time.monotonic()
+    gaps = batch()
+    n = max(-(-min_seconds // max(time.monotonic() - t0, 1e-6)), -(-iters // 50), 1)
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        t = torch.tensor([int(n)], dtype=torch.int64)  # a CPU tensor: gloo
+        dist.all_reduce(t, op=dist.ReduceOp.MAX)
+        n = int(t.item())
+    for _ in range(int(n) - 1):
+        gaps += batch()
     return statistics.median(gaps)
 
 

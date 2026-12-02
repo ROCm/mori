@@ -319,9 +319,11 @@ M=2048 and 4096 and M3 dense M=2048.
 
 With the fix, one launch of the P=4 sweep stopped making progress in
 `M3 dense M=4096 c8` with the relaxed counter and was ended by its timeout after
-70 minutes; the cause was not diagnosed. That arm then completed in four fresh
-launches of 20 s each, as did `c8 acq_rel` (four) and the wave rule (two), and
-the resumed sweep finished.
+70 minutes. That arm then completed in four fresh launches of 20 s each, as did
+`c8 acq_rel` (four) and the wave rule (two), and the resumed sweep finished. The
+cause was found later in the bench, not the operator: its stream timing stopped
+on each rank's own clock, and once in a while one rank ran one batch more than
+its peers and waited in a barrier for them ("The bench's stream timing", below).
 
 ## A tile rule for link-bound calls, and the boundary schedule
 
@@ -420,8 +422,40 @@ Conditions: 8x MI355X, `crsuse2-m2m-v3-088`, 2026-12-02, with the image and timi
 of the previous section; mori-op `xiangch/gemm-ar-gfx950` 61526919a plus this
 change. One launch of the fitting sweep at P=8 stopped making progress in
 `8B M=4096 256x256`, under one chunk per wave and the kernel's order, and was
-ended by its timeout; the cause was not diagnosed. The resumed sweep ran that
-arm first and finished, and the confirmation sweeps finished in one launch each.
+ended by its timeout. The resumed sweep ran that arm first and finished, and the
+confirmation sweeps finished in one launch each. This stall had the same cause
+as the previous section's (next section).
+
+## The bench's stream timing
+
+`--timing stream` (`sweep_inproc.py`'s mode) replays a case's graph in batches
+of 50 launches, for about `MIN_SECONDS`. Until 2026-12-02 each rank stopped on
+its own clock, after the first batch to end past `MIN_SECONDS`. That was wrong:
+- every fused call ends in a cross-rank barrier, so every rank has to launch the
+  same number of calls;
+- when `MIN_SECONDS` fell between two ranks' elapsed times at a batch's end, one
+  rank launched one batch more;
+- that batch waited in its barrier for peers that had left the loop and were
+  waiting for it in `comm.barrier()`, so the sweep stalled for good.
+
+Both stalls above were this. The ranks' clocks agree to a few us at a batch's
+end, with occasional jitter of a few hundred us, against batches of 6-250 ms. So
+it took a few hundred to a few thousand cases to hit, most likely at the
+shortest batches.
+
+How the cause was confirmed, on 8x MI355X:
+- **Forced.** One rank's `MIN_SECONDS` was raised by 0.5 s, on 70B M=2048. The
+  sweep stalled every time:
+  - that rank sat in its 316th batch's `synchronize`;
+  - the other seven had run 315 batches and sat in `comm.barrier()`;
+  - every SDMA queue was idle.
+- **Ruled out.** Soaks of about 1700 cases, each pass compiling every kernel
+  fresh, showed nothing else stalling.
+
+`_stream_batches` now times the first batch and runs the maximum over the ranks
+of the batch count each asks for (a gloo all_reduce), on every rank;
+`a2a_gemm`'s bench does the same. With the same 0.5 s skew the case completes, and
+a confirmation sweep on the fixed bench matched the earlier one (median +0.21%).
 
 ## Reading the tables
 
