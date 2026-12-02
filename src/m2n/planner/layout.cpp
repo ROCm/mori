@@ -32,13 +32,177 @@ bool CheckedMul(uint64_t a, uint64_t b, uint64_t limit, uint64_t* out) {
   return !__builtin_mul_overflow(a, b, out) && *out <= limit;
 }
 
-std::string ShapeString(const uint64_t* shape, int ndims) {
+std::string ShapeString(const uint64_t* shape, size_t ndims) {
   std::string s = "[";
-  for (int d = 0; d < ndims; ++d) {
+  for (size_t d = 0; d < ndims; ++d) {
     if (d) s += ", ";
     s += std::to_string(shape[d]);
   }
   return s + "]";
+}
+
+// What any descriptor must satisfy, before canonicalization. Writes the global shape.
+Status ValidateRaw(const TensorLayout& t, int commSize, std::vector<uint64_t>* global) {
+  const size_t ndims = t.localShape.size();
+  if (ndims < 1) return Status::Invalid("the tensor has no dimensions");
+  const size_t axes = t.mesh.dims.size();
+  if (axes < 1) return Status::Invalid("the mesh has no axes");
+  if (t.placements.size() != axes) {
+    return Status::Invalid("mesh has " + std::to_string(axes) + " axes but " +
+                           std::to_string(t.placements.size()) + " placements");
+  }
+  const uint32_t eb = t.elementBytes;
+  if (eb != 1 && eb != 2 && eb != 4 && eb != 8) {
+    return Status::Invalid("element width " + std::to_string(eb) + " is not 1, 2, 4 or 8 bytes");
+  }
+  if (commSize < 1) return Status::Invalid("communicator size must be positive");
+  if (t.mesh.startRank < 0) return Status::Invalid("mesh start rank is negative");
+
+  uint64_t meshSize = 1;
+  std::vector<uint64_t> tiles(ndims, 1);
+  for (size_t a = 0; a < axes; ++a) {
+    const int dim = t.mesh.dims[a];
+    if (dim < 1) {
+      return Status::Invalid("mesh axis " + std::to_string(a) + " has size " + std::to_string(dim));
+    }
+    if (!CheckedMul(meshSize, static_cast<uint64_t>(dim), INT_MAX, &meshSize)) {
+      return Status::Invalid("mesh size overflows int");
+    }
+    const int p = t.placements[a];
+    if (p == kReplicate) continue;
+    if (p < 0 || static_cast<size_t>(p) >= ndims) {
+      return Status::Invalid("mesh axis " + std::to_string(a) + " shards dimension " +
+                             std::to_string(p) + " of a rank-" + std::to_string(ndims) + " tensor");
+    }
+    tiles[p] *= static_cast<uint64_t>(dim);  // at most the mesh size
+  }
+  if (static_cast<uint64_t>(t.mesh.startRank) + meshSize > static_cast<uint64_t>(commSize)) {
+    return Status::Invalid("mesh ranks [" + std::to_string(t.mesh.startRank) + ", " +
+                           std::to_string(t.mesh.startRank + meshSize) +
+                           ") exceed the communicator size " + std::to_string(commSize));
+  }
+
+  global->assign(ndims, 0);
+  uint64_t localElems = 1, globalElems = 1, bytes = 0;
+  for (size_t d = 0; d < ndims; ++d) {
+    if (t.localShape[d] == 0) {
+      return Status::Invalid("local extent of dimension " + std::to_string(d) + " is zero");
+    }
+    if (!CheckedMul(t.localShape[d], tiles[d], kMaxTensorBytes, &(*global)[d]) ||
+        !CheckedMul(localElems, t.localShape[d], kMaxTensorBytes, &localElems) ||
+        !CheckedMul(globalElems, (*global)[d], kMaxTensorBytes, &globalElems)) {
+      return Status::Invalid("tensor size overflows: local shape " +
+                             ShapeString(t.localShape.data(), ndims));
+    }
+  }
+  if (!CheckedMul(globalElems, eb, kMaxTensorBytes, &bytes)) {
+    return Status::Invalid("tensor byte count overflows: global shape " +
+                           ShapeString(global->data(), ndims));
+  }
+  return Status::Ok();
+}
+
+// Drops size-1 axes and merges adjacent axes with the same placement. Every
+// rank keeps its tile: a size-1 axis adds nothing to a rank's coordinates, and
+// adjacent axes sharding one dimension multiply in axis order exactly as one
+// axis of their combined size does.
+TensorLayout CanonicalMesh(const TensorLayout& t) {
+  TensorLayout c = t;
+  c.mesh.dims.clear();
+  c.placements.clear();
+  for (size_t a = 0; a < t.mesh.dims.size(); ++a) {
+    if (t.mesh.dims[a] == 1) continue;
+    if (!c.placements.empty() && c.placements.back() == t.placements[a]) {
+      c.mesh.dims.back() *= t.mesh.dims[a];
+    } else {
+      c.mesh.dims.push_back(t.mesh.dims[a]);
+      c.placements.push_back(t.placements[a]);
+    }
+  }
+  if (c.mesh.dims.empty()) {
+    c.mesh.dims.push_back(1);
+    c.placements.push_back(kReplicate);
+  }
+  return c;
+}
+
+// Folds every dimension that neither side shards into its outer neighbour.
+// Tiles are row-major, so this changes no byte and no byte's position.
+void FoldUnsharded(TensorLayout* a, TensorLayout* b) {
+  const size_t ndims = a->localShape.size();
+  std::vector<bool> sharded(ndims, false);
+  for (const TensorLayout* t : {a, b}) {
+    for (int p : t->placements) {
+      if (p != kReplicate) sharded[p] = true;
+    }
+  }
+  std::vector<int> folded(ndims);
+  int kept = -1;
+  for (size_t d = 0; d < ndims; ++d) {
+    if (d == 0 || sharded[d]) ++kept;
+    folded[d] = kept;
+  }
+  for (TensorLayout* t : {a, b}) {
+    std::vector<uint64_t> local(kept + 1, 1);
+    for (size_t d = 0; d < ndims; ++d) local[folded[d]] *= t->localShape[d];
+    t->localShape = std::move(local);
+    for (int& p : t->placements) {
+      if (p != kReplicate) p = folded[p];
+    }
+  }
+}
+
+// Resolves a layout that passed ValidateRaw and is in canonical form.
+// Canonicalizing and folding keep every product ValidateRaw checked.
+Status ResolveCanonical(const TensorLayout& t, ResolvedLayout* out) {
+  ResolvedLayout r;
+  if (t.mesh.dims.size() > static_cast<size_t>(kMaxMeshDims)) {
+    return Status::Unsupported("the mesh has " + std::to_string(t.mesh.dims.size()) +
+                               " axes after dropping size-1 axes and merging adjacent axes "
+                               "with the same placement; the planner handles up to " +
+                               std::to_string(kMaxMeshDims));
+  }
+  if (t.localShape.size() > static_cast<size_t>(kMaxTensorDims)) {
+    return Status::Unsupported("the tensor has " + std::to_string(t.localShape.size()) +
+                               " dimensions; one layout resolves up to " +
+                               std::to_string(kMaxTensorDims) +
+                               ", and only a pair folds unsharded dimensions");
+  }
+  r.ndims = static_cast<int>(t.localShape.size());
+  r.meshDims = static_cast<int>(t.mesh.dims.size());
+  r.elementBytes = t.elementBytes;
+  r.startRank = t.mesh.startRank;
+  r.meshSize = 1;
+  for (int a = 0; a < r.meshDims; ++a) {
+    r.meshShape[a] = t.mesh.dims[a];
+    r.placements[a] = t.placements[a];
+    r.meshSize *= r.meshShape[a];
+  }
+  r.meshStride[r.meshDims - 1] = 1;
+  for (int a = r.meshDims - 2; a >= 0; --a) {
+    r.meshStride[a] = r.meshStride[a + 1] * r.meshShape[a + 1];
+  }
+  for (int d = 0; d < r.ndims; ++d) r.tiles[d] = 1;
+  r.numReplicas = 1;
+  for (int a = 0; a < r.meshDims; ++a) {
+    if (r.placements[a] == kReplicate) {
+      r.numReplicas *= r.meshShape[a];
+    } else {
+      r.tiles[r.placements[a]] *= r.meshShape[a];
+    }
+  }
+  r.numTiles = r.meshSize / r.numReplicas;
+  r.localBytes = r.globalBytes = r.elementBytes;
+  for (int d = 0; d < r.ndims; ++d) {
+    r.local[d] = t.localShape[d];
+    r.global[d] = r.local[d] * r.tiles[d];
+    r.localBytes *= r.local[d];
+    r.globalBytes *= r.global[d];
+  }
+  r.byteStride[r.ndims - 1] = r.elementBytes;
+  for (int d = r.ndims - 2; d >= 0; --d) r.byteStride[d] = r.byteStride[d + 1] * r.local[d + 1];
+  *out = r;
+  return Status::Ok();
 }
 
 }  // namespace
@@ -91,126 +255,58 @@ void ResolvedLayout::ReplicasOf(uint64_t tileLinear, int* ranks) const {
 }
 
 Status Resolve(const TensorLayout& layout, int commSize, ResolvedLayout* out) {
-  ResolvedLayout r;
-  const size_t ndims = layout.localShape.size();
-  if (ndims < 1 || ndims > kMaxTensorDims) {
-    return Status::Invalid("tensor rank " + std::to_string(ndims) + " is outside [1, 3]");
-  }
-  const size_t meshDims = layout.mesh.dims.size();
-  if (meshDims < 1 || meshDims > kMaxMeshDims) {
-    return Status::Invalid("mesh rank " + std::to_string(meshDims) + " is outside [1, 2]");
-  }
-  if (layout.placements.size() != meshDims) {
-    return Status::Invalid("mesh has " + std::to_string(meshDims) + " axes but " +
-                           std::to_string(layout.placements.size()) + " placements");
-  }
-  const uint32_t eb = layout.elementBytes;
-  if (eb != 1 && eb != 2 && eb != 4 && eb != 8) {
-    return Status::Invalid("element width " + std::to_string(eb) + " is not 1, 2, 4 or 8 bytes");
-  }
-  if (commSize < 1) return Status::Invalid("communicator size must be positive");
-  if (layout.mesh.startRank < 0) return Status::Invalid("mesh start rank is negative");
-
-  r.ndims = static_cast<int>(ndims);
-  r.meshDims = static_cast<int>(meshDims);
-  r.elementBytes = eb;
-  r.startRank = layout.mesh.startRank;
-
-  uint64_t meshSize = 1;
-  for (size_t a = 0; a < meshDims; ++a) {
-    const int dim = layout.mesh.dims[a];
-    if (dim < 1)
-      return Status::Invalid("mesh axis " + std::to_string(a) + " has size " + std::to_string(dim));
-    if (!CheckedMul(meshSize, static_cast<uint64_t>(dim), INT_MAX, &meshSize)) {
-      return Status::Invalid("mesh size overflows int");
-    }
-    r.meshShape[a] = dim;
-  }
-  if (static_cast<uint64_t>(r.startRank) + meshSize > static_cast<uint64_t>(commSize)) {
-    return Status::Invalid("mesh ranks [" + std::to_string(r.startRank) + ", " +
-                           std::to_string(r.startRank + meshSize) +
-                           ") exceed the communicator size " + std::to_string(commSize));
-  }
-  r.meshSize = static_cast<int>(meshSize);
-  r.meshStride[r.meshDims - 1] = 1;
-  for (int a = r.meshDims - 2; a >= 0; --a) {
-    r.meshStride[a] = r.meshStride[a + 1] * r.meshShape[a + 1];
-  }
-
-  for (int d = 0; d < r.ndims; ++d) r.tiles[d] = 1;
-  uint64_t replicas = 1;
-  for (int a = 0; a < r.meshDims; ++a) {
-    const int p = layout.placements[a];
-    r.placements[a] = p;
-    if (p == kReplicate) {
-      replicas *= r.meshShape[a];
-    } else if (p < 0 || p >= r.ndims) {
-      return Status::Invalid("mesh axis " + std::to_string(a) + " shards dimension " +
-                             std::to_string(p) + " of a rank-" + std::to_string(r.ndims) +
-                             " tensor");
-    } else {
-      r.tiles[p] *= r.meshShape[a];
-    }
-  }
-  r.numReplicas = replicas;
-  r.numTiles = meshSize / replicas;
-
-  uint64_t localElems = 1;
-  uint64_t globalElems = 1;
-  for (int d = 0; d < r.ndims; ++d) {
-    r.local[d] = layout.localShape[d];
-    if (r.local[d] == 0) {
-      return Status::Invalid("local extent of dimension " + std::to_string(d) + " is zero");
-    }
-    if (!CheckedMul(r.local[d], r.tiles[d], kMaxTensorBytes, &r.global[d]) ||
-        !CheckedMul(localElems, r.local[d], kMaxTensorBytes, &localElems) ||
-        !CheckedMul(globalElems, r.global[d], kMaxTensorBytes, &globalElems)) {
-      return Status::Invalid("tensor size overflows: local shape " +
-                             ShapeString(layout.localShape.data(), r.ndims));
-    }
-  }
-  if (!CheckedMul(localElems, eb, kMaxTensorBytes, &r.localBytes) ||
-      !CheckedMul(globalElems, eb, kMaxTensorBytes, &r.globalBytes)) {
-    return Status::Invalid("tensor byte count overflows: global shape " +
-                           ShapeString(r.global, r.ndims));
-  }
-  r.byteStride[r.ndims - 1] = eb;
-  for (int d = r.ndims - 2; d >= 0; --d) r.byteStride[d] = r.byteStride[d + 1] * r.local[d + 1];
-
-  *out = r;
-  return Status::Ok();
+  std::vector<uint64_t> global;
+  Status s = ValidateRaw(layout, commSize, &global);
+  if (!s.ok()) return s;
+  return ResolveCanonical(CanonicalMesh(layout), out);
 }
 
 Status ResolvePair(const TensorLayout& src, const TensorLayout& dst, int commSize,
                    ResolvedLayout* srcOut, ResolvedLayout* dstOut) {
-  Status s = Resolve(src, commSize, srcOut);
+  std::vector<uint64_t> srcGlobal, dstGlobal;
+  Status s = ValidateRaw(src, commSize, &srcGlobal);
   if (!s.ok()) return Status{s.code, "source: " + s.message};
-  s = Resolve(dst, commSize, dstOut);
+  s = ValidateRaw(dst, commSize, &dstGlobal);
   if (!s.ok()) return Status{s.code, "destination: " + s.message};
 
-  const ResolvedLayout& a = *srcOut;
-  const ResolvedLayout& b = *dstOut;
-  if (a.ndims != b.ndims) {
-    return Status::Invalid("tensor rank differs: source " + std::to_string(a.ndims) +
-                           ", destination " + std::to_string(b.ndims));
+  // Compare the shapes as described: folding could make different shapes agree.
+  if (srcGlobal.size() != dstGlobal.size()) {
+    return Status::Invalid("tensor rank differs: source " + std::to_string(srcGlobal.size()) +
+                           ", destination " + std::to_string(dstGlobal.size()));
   }
-  if (a.elementBytes != b.elementBytes) {
-    return Status::Invalid("element width differs: source " + std::to_string(a.elementBytes) +
-                           ", destination " + std::to_string(b.elementBytes));
+  if (src.elementBytes != dst.elementBytes) {
+    return Status::Invalid("element width differs: source " + std::to_string(src.elementBytes) +
+                           ", destination " + std::to_string(dst.elementBytes));
   }
-  for (int d = 0; d < a.ndims; ++d) {
-    if (a.global[d] != b.global[d]) {
-      return Status::Invalid("global shape differs: source " + ShapeString(a.global, a.ndims) +
-                             ", destination " + ShapeString(b.global, b.ndims));
-    }
+  if (srcGlobal != dstGlobal) {
+    return Status::Invalid("global shape differs: source " +
+                           ShapeString(srcGlobal.data(), srcGlobal.size()) + ", destination " +
+                           ShapeString(dstGlobal.data(), dstGlobal.size()));
   }
+
+  TensorLayout a = CanonicalMesh(src);
+  TensorLayout b = CanonicalMesh(dst);
+  FoldUnsharded(&a, &b);
+  if (a.localShape.size() > static_cast<size_t>(kMaxTensorDims)) {
+    return Status::Unsupported(std::to_string(a.localShape.size()) +
+                               " dimensions remain after folding the ones neither side shards; "
+                               "the planner handles up to " +
+                               std::to_string(kMaxTensorDims));
+  }
+  s = ResolveCanonical(a, srcOut);
+  if (!s.ok()) return Status{s.code, "source: " + s.message};
+  s = ResolveCanonical(b, dstOut);
+  if (!s.ok()) return Status{s.code, "destination: " + s.message};
+
+  const ResolvedLayout& x = *srcOut;
+  const ResolvedLayout& y = *dstOut;
   const bool overlap =
-      a.startRank < b.startRank + b.meshSize && b.startRank < a.startRank + a.meshSize;
+      x.startRank < y.startRank + y.meshSize && y.startRank < x.startRank + x.meshSize;
   if (overlap && commSize > 1) {
-    return Status::Unsupported("source ranks [" + std::to_string(a.startRank) + ", " +
-                               std::to_string(a.startRank + a.meshSize) +
-                               ") overlap destination ranks [" + std::to_string(b.startRank) +
-                               ", " + std::to_string(b.startRank + b.meshSize) + ")");
+    return Status::Unsupported("source ranks [" + std::to_string(x.startRank) + ", " +
+                               std::to_string(x.startRank + x.meshSize) +
+                               ") overlap destination ranks [" + std::to_string(y.startRank) +
+                               ", " + std::to_string(y.startRank + y.meshSize) + ")");
   }
   return Status::Ok();
 }

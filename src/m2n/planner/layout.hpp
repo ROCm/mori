@@ -28,8 +28,12 @@
 
 namespace mori::m2n::planner {
 
+// Limits on a layout's canonical form, not on its descriptor. Resolve drops
+// size-1 mesh axes and merges adjacent axes with the same placement, and
+// ResolvePair also folds every tensor dimension that neither side shards into
+// its outer neighbour. Both leave every byte and its order unchanged.
 inline constexpr int kMaxTensorDims = 3;
-inline constexpr int kMaxMeshDims = 2;
+inline constexpr int kMaxMeshDims = 4;
 // Placement of a mesh axis: kReplicate, or the tensor dimension the axis shards.
 inline constexpr int kReplicate = -1;
 // Upper bound on any tensor's byte count, so byte offsets also fit in int64_t.
@@ -50,7 +54,7 @@ struct TensorLayout {
   std::vector<int> placements;  // one per mesh axis
 };
 
-// A validated TensorLayout and the geometry derived from it.
+// The canonical form of a validated TensorLayout and the geometry derived from it.
 //
 // Several axes sharding one tensor dimension multiply in axis order, the first
 // axis outermost: with placements [Shard(0), Shard(0)] on a [2, 4] mesh, the
@@ -81,14 +85,19 @@ struct ResolvedLayout {
   void ReplicasOf(uint64_t tileLinear, int* ranks) const;
 };
 
-// Checks a layout against a communicator of commSize ranks: 1 to 3 tensor
-// dimensions, 1 or 2 mesh axes, positive extents, element width 1, 2, 4 or 8,
-// the mesh inside the communicator, and every count within kMaxTensorBytes.
+// Checks a layout against a communicator of commSize ranks, then resolves its
+// canonical mesh. kInvalidArgument: no dimensions or no mesh axes, a zero extent
+// or axis size, an element width other than 1, 2, 4 or 8, a mesh outside the
+// communicator, or a count above kMaxTensorBytes. kUnsupported: a canonical mesh
+// above kMaxMeshDims axes, or more than kMaxTensorDims dimensions, since only
+// ResolvePair can fold dimensions.
 Status Resolve(const TensorLayout& layout, int commSize, ResolvedLayout* out);
 
 // Resolves both sides of one reshard. They must agree on tensor rank, element
-// width and global shape. Overlapping meshes are colocated layouts, unsupported
-// unless the communicator has a single rank.
+// width and global shape as described, before any folding. Overlapping meshes
+// are colocated layouts, unsupported unless the communicator has a single rank.
+// The resolved layouts are folded, so they may have fewer dimensions than the
+// descriptors.
 Status ResolvePair(const TensorLayout& src, const TensorLayout& dst, int commSize,
                    ResolvedLayout* srcOut, ResolvedLayout* dstOut);
 
