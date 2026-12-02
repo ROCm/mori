@@ -544,6 +544,8 @@ application::RdmaEndpointConfig RdmaManager::GetRdmaEndpointConfig(int devId) {
   }
 
   epConfig.enableSrq = false;
+  // The atomic buffer serves shmem's proxied atomics; MORI-IO never posts an atomic.
+  epConfig.atomicIbufSlots = 0;
   epConfig.alignment = PAGESIZE;
   epConfig.withCompChannel = (config.pollCqMode == PollCqMode::EVENT);
 
