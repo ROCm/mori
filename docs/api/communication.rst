@@ -180,14 +180,21 @@ different values can hang. Without it the op picks them from
 ``max_num_inp_token_per_rank``.
 
 The op posts to the process's SDMA queues through their commit chain. It shares
-them with the process's other SDMA users, including ops on other streams. Ops built
-with ``v2_sdma_own_queue=True`` take different queues from each other (even
-offsets with at least 4 queues per peer), so one does not wait behind another's
-copies. From a ``max_num_inp_token_across_ranks`` of 512, each peer's rows split
-over the link's queues ``q`` and ``q ^ 1`` when the device communicator reports
-them on two engines on every rank (``DevCommHandle.sdma_paired_engines``); otherwise
-each peer's rows stay on one queue, since two queues on one engine only slow each
-other down.
+them with the process's other SDMA users, including ops on other streams. It asks
+its communicator for two SDMA queues per peer (``q`` and ``q ^ 1``), four with
+``v2_sdma_own_queue=True``, so that two such ops take a pair each and one does not
+wait behind the other's copies. The first device communicator on a communicator
+that asks for queues fixes their count: build an own-queue op first, or give it its
+own communicator; ``MORI_SDMA_NUM_CHANNELS`` overrides the count. Other SDMA
+operators that need more queues on the same communicator must also be built first,
+or set ``MORI_SDMA_NUM_CHANNELS``. On MI308X (at most three queues per peer) the
+queues are not paired.
+
+From a ``max_num_inp_token_across_ranks`` of 512, each peer's rows split over the
+link's queues ``q`` and ``q ^ 1`` when the device communicator reports them on two
+engines on every rank (``DevCommHandle.sdma_paired_engines``); otherwise each
+peer's rows stay on one queue, since two queues on one engine only slow each other
+down.
 
 .. list-table::
    :header-rows: 1

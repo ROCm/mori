@@ -170,16 +170,17 @@ __device__ __forceinline__ int SrcTokenIndex(const EpInterNodeDeviceCfg& config,
   return pe * config.MaxNumTokensToSendPerRank() + srcTokId;
 }
 
-// The queue for traffic to `destPe`: the even channel of (destPe + offset) % n from 4 queues, so
+// The queue for traffic to `destPe`: the even channel of (destPe + offset) % n (n even), so
 // single-queue traffic stays on the link's first engine and q ^ 1 is the second queue (on another
 // engine when ccoSdmaContext.sdmaPairedEngines says so).
-// `offset` (args.sdmaQueueOffset) is per op; ops that ask for their own queues get even offsets.
+// `offset` (args.sdmaQueueOffset) is per op; ops that ask for their own queues get even offsets
+// when n is even.
 __device__ __forceinline__ int QueueForPe(const ::mori::cco::ccoDevComm& comm, int destPe,
                                           int offset) {
   const uint32_t n = comm.sdma.sdmaNumQueue;
   if (n == 0) return 0;
   const uint32_t q = (static_cast<uint32_t>(destPe) + static_cast<uint32_t>(offset)) % n;
-  return static_cast<int>(n % 2 == 0 && n >= 4 ? q & ~1u : q);
+  return static_cast<int>(n % 2 == 0 ? q & ~1u : q);
 }
 
 // A region's address in LSA rank `peer`'s memory as mapped here, and in this rank's.

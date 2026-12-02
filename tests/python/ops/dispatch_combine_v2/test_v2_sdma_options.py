@@ -1416,11 +1416,21 @@ class V2SdmaQueueOffsetTest(unittest.TestCase):
         dev = self._DEV + 9
         self.assertEqual([take(dev, 4) for _ in range(5)], [0, 1, 2, 3, 0])
 
+    def test_queue_count_is_what_the_kernels_use(self):
+        count = hip_backend._v2sdma_sdma_queues
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(count(None, False), 2)  # q and q ^ 1
+            self.assertEqual(count(None, True), 4)  # a pair per own-queue op
+            self.assertEqual(count("mi308x", True), 3)  # the part's cap
+        for env, want in (("6", 6), ("12", 8), ("0", 2), ("x", 2)):
+            with patch.dict(os.environ, {"MORI_SDMA_NUM_CHANNELS": env}, clear=True):
+                self.assertEqual(count(None, False), want, env)
+
     def test_even_offsets_keep_pairs_apart(self):
         def queue(n, dest, offset):
-            # QueueForPe: the even channel of (dest + offset) % n from 4 queues.
+            # QueueForPe: the even channel of (dest + offset) % n, n even.
             q = (dest + offset) % n
-            return q & ~1 if n % 2 == 0 and n >= 4 else q
+            return q & ~1 if n % 2 == 0 else q
 
         take = hip_backend._take_sdma_queue_offset
         offsets = [take(self._DEV, 8, step=2) for _ in range(4)]
@@ -1441,7 +1451,7 @@ class V2SdmaQueueOffsetTest(unittest.TestCase):
             (
                 (False, 8, [0, 0], False),
                 (True, 1, [0, 0], False),
-                (True, 2, [0, 1, 0], True),
+                (True, 2, [0, 0, 0], True),
                 (True, 3, [0, 1, 2], True),
                 (True, 6, [0, 2, 4, 0], True),
                 (True, 8, [0, 2, 4, 6], True),
