@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI CCO Guide &mdash; MORI development (5fa885e8) documentation</title>
+  <title>MORI CCO Guide &mdash; MORI development (e366971d) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=8191fe12"></script>
+      <script src="_static/documentation_options.js?v=c3720657"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -346,7 +346,7 @@ every rank calls it, in the same order. Common fields:</p>
 <td><p># of intra-node (LSA) barriers</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">sdma_queue_count</span></code></p></td>
-<td><p># of SDMA queues per peer. 0 (the default) creates none; SDMA also needs <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_SDMA=1</span></code>. The first device communicator on a communicator that asks for queues fixes the count</p></td>
+<td><p># of SDMA queues per peer. 0 (the default) creates none; SDMA also needs <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_SDMA=1</span></code>. The first device communicator on a communicator that asks for queues fixes the count. On gfx942/gfx950, with 2 or more queues the second queue of a peer link goes to the link’s odd SDMA engine, see <a class="reference internal" href="#environment-variables">§9</a></p></td>
 </tr>
 </tbody>
 </table>
@@ -708,8 +708,19 @@ include <code class="docutils literal notranslate"><span class="pre">cco.hpp</sp
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_FLUSH_L2_ON_UNCACHED_FREE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> writes back and invalidates the owning GPU’s L2 before uncached window memory is released, on gfx942/gfx950. There an uncached window is cached in L2 on its own GPU, and nothing else cleans the L2 when memory is freed, so a stale line can later be written over whatever reuses the memory. Each release takes about 0.13 ms and keeps a code object (2 MB of VRAM) loaded; past 8 of them, each release also unloads the oldest (about 1.5 ms). Also flushes before a communicator frees its GPU-side RDMA rings. Partition modes where several GPUs share a memory partition are not covered. Off by default. See known issue 6 in <code class="docutils literal notranslate"><span class="pre">.claude/skills/known-issues</span></code></p></td>
 </tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_SDMA_ALIGN_DEVICE_DOORBELL</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> lets a peer link use the odd SDMA engine on an amdgpu driver without <code class="docutils literal notranslate"><span class="pre">ee1379e6d7da</span></code>, on gfx942/gfx950. There a kernel cannot ring the first four queues of an odd engine; with <code class="docutils literal notranslate"><span class="pre">1</span></code>, MORI holds those queues while the link is built so the link gets one that works. Unset, the link stays on the even engine. A driver with the fix needs no variable. See the SDMA note below</p></td>
+</tr>
 </tbody>
 </table>
+<p><strong>SDMA and the odd engines (gfx942/gfx950).</strong> On a bare-metal 8-GPU node a peer link has one
+even SDMA engine, and with <code class="docutils literal notranslate"><span class="pre">sdma_queue_count</span> <span class="pre">&gt;=</span> <span class="pre">2</span></code> its second queue goes to the odd sibling engine, so small packets
+move up to 1.85x faster (about 1.1x from 7 KB up, where the xGMI link is the limit). A GPU
+kernel can ring a queue only if its doorbell write reaches the queue’s own engine. A driver
+with amdkfd commit <code class="docutils literal notranslate"><span class="pre">ee1379e6d7da</span></code> guarantees that for every queue. Without it, the first four
+queues of an odd engine are not ringable from a kernel, and MORI keeps the channel on the
+even engine unless <code class="docutils literal notranslate"><span class="pre">MORI_SDMA_ALIGN_DEVICE_DOORBELL=1</span></code>. With a count of 1 the odd engine is
+never used. <code class="docutils literal notranslate"><span class="pre">build/examples/sdma_odd_engine</span></code> checks each queue of a node.</p>
 <p>Communicator creation (<code class="docutils literal notranslate"><span class="pre">ccoCommCreate</span></code>) pins the calling thread to the CPUs
 local to its current HIP device before the bootstrap and any worker thread, so
 new threads inherit the affinity. The GPU-local CPU list (sysfs

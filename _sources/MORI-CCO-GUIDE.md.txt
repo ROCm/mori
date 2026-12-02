@@ -149,7 +149,7 @@ every rank calls it, in the same order. Common fields:
 | `gda_signal_count` | # of GDA signal slots (completion signalling) |
 | `gda_counter_count` | # of GDA counter slots |
 | `lsa_barrier_count` | # of intra-node (LSA) barriers |
-| `sdma_queue_count` | # of SDMA queues per peer. 0 (the default) creates none; SDMA also needs `MORI_ENABLE_SDMA=1`. The first device communicator on a communicator that asks for queues fixes the count |
+| `sdma_queue_count` | # of SDMA queues per peer. 0 (the default) creates none; SDMA also needs `MORI_ENABLE_SDMA=1`. The first device communicator on a communicator that asks for queues fixes the count. On gfx942/gfx950, with 2 or more queues the second queue of a peer link goes to the link's odd SDMA engine, see [§9](#9-environment-variables) |
 
 The NICs are opened only when a peer needs RDMA. That happens at communicator
 creation when some peers are outside the LSA team, or at the first device
@@ -434,6 +434,16 @@ ccoCommDestroy(comm);
 | `MORI_CPU_AFFINITY_NO_SPLIT` | `1` binds to the whole NUMA node instead of this rank's own slice of it |
 | `MORI_CCO_DISABLE_PROXY`, `MORI_CCO_PROXY_CPUS` | ccoProxy; see [§10](#10-ccoproxy-host-proxy-rdma) |
 | `MORI_FLUSH_L2_ON_UNCACHED_FREE` | `1` writes back and invalidates the owning GPU's L2 before uncached window memory is released, on gfx942/gfx950. There an uncached window is cached in L2 on its own GPU, and nothing else cleans the L2 when memory is freed, so a stale line can later be written over whatever reuses the memory. Each release takes about 0.13 ms and keeps a code object (2 MB of VRAM) loaded; past 8 of them, each release also unloads the oldest (about 1.5 ms). Also flushes before a communicator frees its GPU-side RDMA rings. Partition modes where several GPUs share a memory partition are not covered. Off by default. See known issue 6 in `.claude/skills/known-issues` |
+| `MORI_SDMA_ALIGN_DEVICE_DOORBELL` | `1` lets a peer link use the odd SDMA engine on an amdgpu driver without `ee1379e6d7da`, on gfx942/gfx950. There a kernel cannot ring the first four queues of an odd engine; with `1`, MORI holds those queues while the link is built so the link gets one that works. Unset, the link stays on the even engine. A driver with the fix needs no variable. See the SDMA note below |
+
+**SDMA and the odd engines (gfx942/gfx950).** On a bare-metal 8-GPU node a peer link has one
+even SDMA engine, and with `sdma_queue_count >= 2` its second queue goes to the odd sibling engine, so small packets
+move up to 1.85x faster (about 1.1x from 7 KB up, where the xGMI link is the limit). A GPU
+kernel can ring a queue only if its doorbell write reaches the queue's own engine. A driver
+with amdkfd commit `ee1379e6d7da` guarantees that for every queue. Without it, the first four
+queues of an odd engine are not ringable from a kernel, and MORI keeps the channel on the
+even engine unless `MORI_SDMA_ALIGN_DEVICE_DOORBELL=1`. With a count of 1 the odd engine is
+never used. `build/examples/sdma_odd_engine` checks each queue of a node.
 
 Communicator creation (`ccoCommCreate`) pins the calling thread to the CPUs
 local to its current HIP device before the bootstrap and any worker thread, so
