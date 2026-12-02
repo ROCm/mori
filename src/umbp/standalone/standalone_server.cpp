@@ -1364,7 +1364,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     if (msg.version == kProcessWatchVersion) {
       status = RegisterProcessWatch(fd, msg.client_id) ? 0 : -1;
     } else if ((msg.version == kWatchedFdRegistrationVersion ||
-                msg.version == kWatchedGpuFdRegistrationVersion) && !ProcessIsAlive(msg.client_id)) {
+                msg.version == kWatchedGpuFdRegistrationVersion) &&
+               !ProcessIsAlive(msg.client_id)) {
       close(fd);
     } else {
       status = RegisterFd(fd, msg) ? 0 : -1;
@@ -1438,8 +1439,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   }
 
   bool RegisterRealFd(int fd, const FdRegistrationMessage& msg) {
-    if (msg.version == kGpuFdRegistrationVersion ||
-        msg.version == kWatchedGpuFdRegistrationVersion) return RegisterGpuDmaBuf(fd, msg);
+    if (msg.version == kGpuFdRegistrationVersion || msg.version == kWatchedGpuFdRegistrationVersion)
+      return RegisterGpuDmaBuf(fd, msg);
     void* mapped =
         mmap(nullptr, static_cast<size_t>(msg.size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);

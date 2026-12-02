@@ -196,8 +196,8 @@ int SendFdRegistration(const std::string& socket_path, int fd, const std::string
   msg.worker_base = static_cast<uint64_t>(worker_base);
   msg.size = static_cast<uint64_t>(size);
   if (device_id >= 0) {
-    msg.version = version == kWatchedFdRegistrationVersion
-                      ? kWatchedGpuFdRegistrationVersion : kGpuFdRegistrationVersion;
+    msg.version = version == kWatchedFdRegistrationVersion ? kWatchedGpuFdRegistrationVersion
+                                                           : kGpuFdRegistrationVersion;
     msg.device_id = device_id;
   }
   const size_t wire_size = device_id >= 0 ? sizeof(msg) : kFdRegistrationV1Bytes;
