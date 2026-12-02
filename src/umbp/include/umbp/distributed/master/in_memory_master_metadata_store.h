@@ -20,11 +20,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// In-process implementation of IMasterMetadataStore.
+// In-process implementation of IMasterMetadataStore, and the only one.
 //
-// This is the single-master / unit-test backend: it folds the four former
-// state holders (GlobalBlockIndex, ClientRegistry, ExternalKvBlockIndex,
-// ExternalKvHitIndex) into one class. The logic is a near-verbatim lift of
+// It folds the four former state holders (GlobalBlockIndex, ClientRegistry,
+// ExternalKvBlockIndex, ExternalKvHitIndex) into one class. The logic is a
+// near-verbatim lift of
 // those classes; what changes is the locking and that every timestamp crossing
 // the interface boundary is now caller-supplied system_clock — see the hazards
 // in master_metadata_store.h.
@@ -45,8 +45,7 @@
 // contract in master_metadata_store.h.
 //
 // Per-hash hit counts live in process memory and are lost on restart, exactly
-// as the old ExternalKvHitIndex did; crash-durability is a Redis-backend
-// concern only.
+// as the old ExternalKvHitIndex did.
 #pragma once
 
 #include <atomic>
