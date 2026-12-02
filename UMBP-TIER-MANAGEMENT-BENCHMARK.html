@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Distributed Tier-Management Benchmark &mdash; MORI development (30759d2f) documentation</title>
+  <title>UMBP Distributed Tier-Management Benchmark &mdash; MORI development (26f81f05) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=3789aef1"></script>
+      <script src="_static/documentation_options.js?v=7877e86a"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -263,7 +263,7 @@ value’s actual bytes. <code class="docutils literal notranslate"><span class="
 <p>The workload controls are profile, seed, operation and key counts, minimum and
 maximum value size, value-size distribution, read ratio, client count, batch
 size, and QPS. Cluster controls select DRAM, HBM, or SSD; backend count,
-capacity, and page size; single or weighted placement; and Master put strategy,
+capacity, and page size; a single backend or a topology file; and Master put strategy,
 affinity, and get strategy.</p>
 <p><code class="docutils literal notranslate"><span class="pre">run</span></code> defaults to max-throughput scheduling. <code class="docutils literal notranslate"><span class="pre">replay</span></code> defaults to open-loop
 scheduling using trace timestamps. <code class="docutils literal notranslate"><span class="pre">--time-scale</span></code> scales those timestamps, and
