@@ -918,13 +918,7 @@ void SymmMemManager::FinalizeVMMHeap() {
   }
 
   // Step 2: Free all allocated chunks in local PE's virtual address space
-  {
-    std::vector<hipMemGenericAllocationHandle_t> handles;
-    for (size_t i = 0; i < vmmMaxChunks; ++i) {
-      if (vmmChunks[i].isAllocated) handles.push_back(vmmChunks[i].handle);
-    }
-    FlushL2BeforeRelease(handles);
-  }
+  std::vector<hipMemGenericAllocationHandle_t> toRelease;
   for (size_t i = 0; i < vmmMaxChunks; ++i) {
     if (vmmChunks[i].isAllocated) {
       void* chunkPtr =
@@ -948,10 +942,13 @@ void SymmMemManager::FinalizeVMMHeap() {
 
       // All chunks use granularity size (vmmChunkSize)
       HIP_RUNTIME_CHECK(hipMemUnmap(chunkPtr, vmmChunkSize));
-      HIP_RUNTIME_CHECK(hipMemRelease(vmmChunks[i].handle));
+      toRelease.push_back(vmmChunks[i].handle);
       vmmChunks[i].isAllocated = false;
     }
   }
+  // The unmaps waited for every device with access; write back the L2 while the pages are ours.
+  FlushL2BeforeRelease(toRelease);
+  for (auto handle : toRelease) HIP_RUNTIME_CHECK(hipMemRelease(handle));
 
   // Step 3: Synchronize GPU to ensure all operations are complete
   hipError_t syncResult = hipDeviceSynchronize();
@@ -1695,17 +1692,8 @@ void SymmMemManager::VMMFreeChunk(void* localPtr) {
   }
 
   // Step 2: Free chunks from local PE's virtual address space
-  {
-    std::vector<hipMemGenericAllocationHandle_t> handles;
-    for (size_t i = 0; i < chunksToFree; ++i) {
-      size_t idx = chunkIdx + i;
-      if (idx < vmmMaxChunks && vmmChunks[idx].isAllocated && vmmChunks[idx].refCount == 1) {
-        handles.push_back(vmmChunks[idx].handle);
-      }
-    }
-    FlushL2BeforeRelease(handles);
-  }
   RdmaDeviceContext* rdmaDeviceContext = context.GetRdmaDeviceContext();
+  std::vector<hipMemGenericAllocationHandle_t> toRelease;
   for (size_t i = 0; i < chunksToFree; ++i) {
     size_t idx = chunkIdx + i;
     if (idx < vmmMaxChunks && vmmChunks[idx].isAllocated) {
@@ -1744,7 +1732,7 @@ void SymmMemManager::VMMFreeChunk(void* localPtr) {
         }
 
         HIP_RUNTIME_CHECK(hipMemUnmap(chunkPtr, vmmChunkSize));
-        HIP_RUNTIME_CHECK(hipMemRelease(vmmChunks[idx].handle));
+        toRelease.push_back(vmmChunks[idx].handle);
         vmmChunks[idx].isAllocated = false;
         vmmChunks[idx].size = 0;
         vmmChunks[idx].shareableHandle = -1;
@@ -1761,6 +1749,9 @@ void SymmMemManager::VMMFreeChunk(void* localPtr) {
       }
     }
   }
+  // The unmaps waited for every device with access; write back the L2 while the pages are ours.
+  FlushL2BeforeRelease(toRelease);
+  for (auto handle : toRelease) HIP_RUNTIME_CHECK(hipMemRelease(handle));
 
   // Step 3: Synchronize cleared VMMChunkKey to GPU for fully freed chunks (refCount == 0)
   for (size_t i = 0; i < chunksToFree; ++i) {

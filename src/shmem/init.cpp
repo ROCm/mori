@@ -872,11 +872,6 @@ static void FinalizeStaticHeap(ShmemStates* states) {
   HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapObj.gpu));
 
   // Free the actual heap memory
-  if (states->memoryStates->heapType == application::HeapType::Uncached) {
-    int device = -1;
-    HIP_RUNTIME_CHECK(hipGetDevice(&device));
-    application::FlushL2BeforeFree(device);
-  }
   HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapBasePtr));
 }
 
@@ -930,6 +925,10 @@ int ShmemFinalize() {
   FinalizeInternalSync(states);
   FinalizeGpuStates(states);
 
+  // The static heap and the GPU-side RDMA rings freed below are uncached memory.
+  int device = -1;
+  HIP_RUNTIME_CHECK(hipGetDevice(&device));
+  application::FlushL2BeforeFree(device);
   FinalizeHeap(states);
   FinalizeAllStates(states);
 

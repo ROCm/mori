@@ -21,7 +21,10 @@ description: >-
   (5) AMD Pollara (AINIC) 1.117.5 firmware after a-45 can mishandle retransmitted
   RDMA READs, so MORI-IO / UMBP transfers fail with flush errors and no root cause, or
   report success with data missing or landing late. Use when MORI-IO or UMBP reads fail
-  or return wrong data on AINIC.
+  or return wrong data on AINIC. (6) On gfx942/gfx950 the L2 is not cleaned when uncached
+  memory (cco windows, the shmem heap) is freed, so a later kernel-module load writes stale
+  256 B runs over the next allocation, e.g. test_asyncll back_to_back "recv hidden mismatch
+  in N rows from rank X"; workaround MORI_FLUSH_L2_ON_UNCACHED_FREE=1.
 ---
 
 # MORI Known Issues
@@ -616,3 +619,62 @@ over such firmware.
 
 **Workaround:** `MORI_IO_QP_MAX_RD_ATOMIC=1` (one READ in flight per QP). Effect and cost:
 [Known Issues in the MORI-IO guide](../../../docs/MORI-IO-GUIDE.md#known-issues).
+
+---
+
+## Issue 6 — Freed uncached memory: a stale L2 write-back corrupts the next allocation
+
+**Affects:** gfx942/gfx950 (MI300X, MI308X, MI325X, MI355X) on ROCm 7.14 or later, with
+any amdgpu. Before 7.14, VMM uncached allocations were cached anyway (Issue 3). It hits the
+memory mori allocates uncached: cco windows (the default), the shmem heap (the default
+`MORI_SHMEM_HEAP_TYPE`), and the GPU-side RDMA rings. It shows up when a process destroys a
+communicator, op or shmem heap and keeps running. Seen on every run on an SR-IOV VF, and in
+about 1 run in 30 on bare metal. The driver and runtime never clean the L2 when this memory
+is freed; MORI does not cause it.
+
+**Symptoms:**
+
+- `test_asyncll.py` back_to_back: `recv hidden mismatch in N rows from rank X` on every
+  receiver, all from one sender. Only hidden is wrong; indices and weights are fine.
+- In general, a tensor allocated after a communicator, op or heap was destroyed gets runs of
+  256 B of old data when a kernel module is next loaded on that GPU (`hipModuleLoad`, e.g.
+  the first launch of a JIT kernel), although it was written correctly before.
+- `CCO_UNCACHED_WINDOW=0` makes it go away, and so does destroying nothing earlier in the
+  process. Changing unrelated allocation sizes moves it or makes it disappear.
+
+**Root cause:**
+
+- `hipMemCreate(hipMemAllocationTypeUncached)` and `hipExtMallocWithFlags(hipDeviceMallocUncached)`
+  come from ROCr's extended fine-grained pool, so KFD gets `COHERENT | EXT_COHERENT`.
+  amdgpu maps such VRAM `MTYPE_CC` (cached in L2) on its own GPU and `MTYPE_UC` on peers
+  (`gmc_v9_0_get_coherence_flags`).
+- Nothing cleans that L2 when the memory is released:
+  - clr only synchronizes streams;
+  - the VMM unmap is a DRM `GEM_VA` unmap, which flushes the TLB only;
+  - KFD removes the eviction fence before freeing, so no queue is preempted, and preempting a
+    queue is when the CP writes the L2 back;
+  - the wipe on release runs on SDMA, which does not go through the GC L2.
+- Lines of the freed memory stay dirty in the owner's L2 and are written back the next time
+  the whole L2 is flushed. ROCr does that on every code-object load (`InvalidateCodeCaches`:
+  `ACQUIRE_MEM` with `TC_ACTION | TC_WB`), by which time the pages may belong to another
+  allocation. `hipDeviceSynchronize` and a `__threadfence_system()` kernel do not clean them.
+- Which access leaves the lines dirty is not identified. `MTYPE_CC` is documented as
+  write-through, and single-GPU probes with stores, atomics or peer writes do not reproduce it.
+
+**Workaround:**
+
+- `MORI_FLUSH_L2_ON_UNCACHED_FREE=1`. Before MORI releases uncached memory, it loads a tiny
+  code object on the owning GPU, which makes ROCr write back and invalidate the whole L2.
+  - Covers cco windows, the shmem heaps and the GPU-side RDMA rings.
+  - Not covered: `SymmMemManager::Free`, and partition modes where several GPUs share a
+    memory partition.
+  - Cost: about 0.13 ms per release, and each code object stays loaded (2 MB of VRAM). Past
+    8 of them, each release also unloads the oldest, about 1.5 ms. Memory is released when
+    ops and communicators are closed, so this is off the data path.
+- Or `CCO_UNCACHED_WINDOW=0` (pinned window, `MTYPE_RW` on its own GPU). No stale lines, but
+  cco then needs L2 write-backs on its data paths, so some of them are slower.
+- Uncached memory that the application itself allocates and frees is covered by neither. Load
+  and unload any code object on that GPU before freeing it.
+
+**Fix:** belongs in the driver or runtime: write back the L2 when VRAM changes owner. No ROCm
+release does this yet.

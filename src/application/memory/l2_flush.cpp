@@ -37,13 +37,14 @@ namespace {
 
 // hipMemAllocationTypeUncached; the symbol is missing from some HIP headers.
 constexpr int kUncachedType = 0x40000000;
-// Unloading a module costs ~1.5 ms, loading one ~0.13 ms: keep the modules, up to this many.
-constexpr size_t kMaxKeptModules = 64;
+// Loading costs ~0.13 ms and holds 2 MB of VRAM until unloaded; unloading costs ~1.5 ms.
+constexpr size_t kMaxKeptModules = 8;
 
 std::mutex gMutex;
 std::unordered_map<int, const L2FlushCodeObject*> gCodeObjectByDevice;
 std::vector<hipModule_t> gKept;
 bool gLogged = false;
+bool gWarnedMissing = false;
 
 // The code object for dev's arch, or null if dev does not need the flush. Holds gMutex.
 const L2FlushCodeObject* CodeObjectFor(int dev) {
@@ -56,6 +57,11 @@ const L2FlushCodeObject* CodeObjectFor(int dev) {
     arch = arch.substr(0, arch.find(':'));
     for (const L2FlushCodeObject* o = kL2FlushCodeObjects; o->arch != nullptr; ++o) {
       if (arch == o->arch) found = o;
+    }
+    if (found == nullptr && (arch == "gfx942" || arch == "gfx950") && !gWarnedMissing) {
+      gWarnedMissing = true;
+      MORI_APP_WARN("MORI_FLUSH_L2_ON_UNCACHED_FREE: this build has no L2 flush code object for {}",
+                    arch);
     }
   }
   gCodeObjectByDevice[dev] = found;
@@ -75,7 +81,7 @@ int UncachedOwner(hipMemGenericAllocationHandle_t handle) {
   return prop.location.id;
 }
 
-bool FlushDevice(int dev) {
+bool FlushDevice(int dev, bool waitForDevice) {
   std::lock_guard<std::mutex> lock(gMutex);
   const L2FlushCodeObject* obj = CodeObjectFor(dev);
   if (obj == nullptr) return false;
@@ -84,7 +90,7 @@ bool FlushDevice(int dev) {
   (void)hipGetDevice(&prev);
   if (prev != dev) (void)hipSetDevice(dev);
   // The write-back must come after the last access; loading does not wait for running kernels.
-  hipError_t err = hipDeviceSynchronize();
+  hipError_t err = waitForDevice ? hipDeviceSynchronize() : hipSuccess;
   hipModule_t module = nullptr;
   if (err == hipSuccess) err = hipModuleLoadData(&module, obj->data);
   if (prev != dev) (void)hipSetDevice(prev);
@@ -113,11 +119,11 @@ bool FlushDevice(int dev) {
 bool FlushL2BeforeRelease(hipMemGenericAllocationHandle_t handle) {
   if (!env::IsEnvVarEnabled("MORI_FLUSH_L2_ON_UNCACHED_FREE")) return false;
   const int dev = UncachedOwner(handle);
-  return dev >= 0 && FlushDevice(dev);
+  return dev >= 0 && FlushDevice(dev, false);
 }
 
 bool FlushL2BeforeFree(int device) {
-  return env::IsEnvVarEnabled("MORI_FLUSH_L2_ON_UNCACHED_FREE") && FlushDevice(device);
+  return env::IsEnvVarEnabled("MORI_FLUSH_L2_ON_UNCACHED_FREE") && FlushDevice(device, true);
 }
 
 bool FlushL2BeforeRelease(const std::vector<hipMemGenericAllocationHandle_t>& handles) {
@@ -128,7 +134,7 @@ bool FlushL2BeforeRelease(const std::vector<hipMemGenericAllocationHandle_t>& ha
     if (dev >= 0) devices.insert(dev);
   }
   bool flushed = false;
-  for (int dev : devices) flushed |= FlushDevice(dev);
+  for (int dev : devices) flushed |= FlushDevice(dev, false);
   return flushed;
 }
 

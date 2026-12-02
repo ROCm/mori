@@ -29,23 +29,29 @@ namespace mori {
 namespace application {
 
 // MORI_FLUSH_L2_ON_UNCACHED_FREE=1: write back and invalidate the owner GPU's L2 before
-// uncached VMM memory is released.
+// uncached memory is released.
 //
 // On gfx942/gfx950 an uncached allocation is EXT_COHERENT in KFD, which maps it MTYPE CC
 // (L2-cached) on its own GPU. Neither the driver nor the runtime cleans the L2 when VRAM is
 // freed, so a stale line can later be written back over whatever reuses the pages. Loading
-// a code object makes ROCr write back and invalidate the whole L2, so that is what this does.
+// a code object makes ROCr write back and invalidate the whole L2, so that is what this does:
+// about 0.13 ms, and the code object (2 MB of VRAM) stays loaded; past 8 of them each call
+// also unloads the oldest (about 1.5 ms).
 //
-// Waits for the owner device first: every access to the memory must have finished. A
-// handle that is not uncached, not on a gfx942/gfx950 device, or a disabled variable makes
-// it a no-op. Returns true if it flushed.
+// Not covered: partition modes where several GPUs share a memory partition, since a sibling
+// partition that imports the memory caches it too, and its import reads back as pinned.
+
+// Call between hipMemUnmap and hipMemRelease: the unmap has waited for every device with
+// access, and the pages stay allocated until the release. A handle that is not uncached,
+// not on a gfx942/gfx950 device, or a disabled variable makes it a no-op. Returns true if
+// it flushed.
 bool FlushL2BeforeRelease(hipMemGenericAllocationHandle_t handle);
 
 // Same for several handles; each owner device is flushed at most once.
 bool FlushL2BeforeRelease(const std::vector<hipMemGenericAllocationHandle_t>& handles);
 
-// For uncached memory that is not VMM (hipDeviceMallocUncached), which the caller knows is
-// uncached and owned by `device`: flushes that device the same way.
+// For uncached memory that is not VMM (hipDeviceMallocUncached) owned by `device`, before it
+// is freed: waits for the device, then flushes it the same way.
 bool FlushL2BeforeFree(int device);
 
 }  // namespace application

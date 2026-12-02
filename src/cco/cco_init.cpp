@@ -826,15 +826,18 @@ int ccoCommDestroy(ccoComm* comm) {
   // unmap + release each straggler (same as ccoMemFree) so no mappings remain
   // in the flat VA. hipMemAddressFree fails if any sub-range is still mapped.
   {
-    std::vector<hipMemGenericAllocationHandle_t> handles;
-    for (auto& [ptr, meta] : comm->allocTable) handles.push_back(meta.physHandle);
-    mori::application::FlushL2BeforeRelease(handles);
-  }
-  for (auto& [ptr, meta] : comm->allocTable) {
     vmmProcessLock vmmLock;
-    (void)hipMemUnmap(static_cast<char*>(ptr) - meta.dataOffset, meta.size);
-    (void)hipMemRelease(meta.physHandle);
-    if (!meta.isFabric && meta.shareFd >= 0) close(meta.shareFd);
+    std::vector<hipMemGenericAllocationHandle_t> handles;
+    for (auto& [ptr, meta] : comm->allocTable) {
+      (void)hipMemUnmap(static_cast<char*>(ptr) - meta.dataOffset, meta.size);
+      handles.push_back(meta.physHandle);
+    }
+    // The unmaps waited for every device with access; write back the L2 while the pages are ours.
+    mori::application::FlushL2BeforeRelease(handles);
+    for (auto& [ptr, meta] : comm->allocTable) {
+      (void)hipMemRelease(meta.physHandle);
+      if (!meta.isFabric && meta.shareFd >= 0) close(meta.shareFd);
+    }
   }
   comm->allocTable.clear();
 
@@ -847,6 +850,8 @@ int ccoCommDestroy(ccoComm* comm) {
     HIP_RUNTIME_CHECK(hipMemAddressFree(comm->flatBase, totalVaSize));
   }
 
+  // The context frees the GPU-side RDMA rings, which are uncached memory too.
+  mori::application::FlushL2BeforeFree(comm->hipDev);
   delete comm->ctx;
   comm->bootNet->Finalize();
   delete comm->bootNet;
@@ -1195,7 +1200,6 @@ int ccoMemFree(ccoComm* comm, void* ptr) {
 
   MORI_SHMEM_TRACE("ccoMemFree: rank={} ptr={} size={}", comm->rank, ptr, alignedSize);
 
-  mori::application::FlushL2BeforeRelease(meta.physHandle);
   {
     vmmProcessLock vmmLock;
     hipError_t err = hipMemUnmap(mapBase, alignedSize);
@@ -1203,6 +1207,8 @@ int ccoMemFree(ccoComm* comm, void* ptr) {
       MORI_SHMEM_WARN("ccoMemFree: local hipMemUnmap failed: {} ({})", static_cast<int>(err),
                       hipGetErrorString(err));
     }
+    // The unmap waited for every device with access; write back the L2 while the pages are ours.
+    mori::application::FlushL2BeforeRelease(meta.physHandle);
     err = hipMemRelease(meta.physHandle);
     if (err != hipSuccess) {
       MORI_SHMEM_WARN("ccoMemFree: hipMemRelease failed: {} ({})", static_cast<int>(err),
@@ -2503,6 +2509,8 @@ int ccoDevCommDestroy(ccoComm* comm, ccoDevComm* devComm) {
       }
     }
     if (!eps.empty() && comm && comm->ctx) {
+      // The endpoints' GPU-side rings are uncached memory too.
+      mori::application::FlushL2BeforeFree(comm->hipDev);
       comm->ctx->DestroyAdditionalEndpoints(eps, ibgda.numQpPerPe);
     }
     HIP_RUNTIME_CHECK(hipFree(ibgda.endpoints));
