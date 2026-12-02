@@ -112,6 +112,10 @@ that has loaded `libmori_umbp_pybinds.so`, i.e. imported `mori.umbp`).
 | `UMBP_PROMOTE_THREADS` | `8` | count | Synchronous reads in flight for a promotion on read (and for `batch_prefetch`) that copies key by key. Read once per process. |
 | `UMBP_PROMOTE_MAKE_ROOM` | `1` | bool | A promotion on read that finds the upper tier full drops that tier's coldest copies the tier below still holds and retries once. `0`: it fails and the read is served from the lower tier. Read once per process. |
 | `UMBP_PROMOTE_IO_DEPTH` | `64` | count | Reads in flight for one promotion batch. Each key whose source is an `O_DIRECT` SSD file is one vectored read on an io_uring the batch takes from a small pool; other keys use `UMBP_PROMOTE_THREADS`. `0` reads every key on `UMBP_PROMOTE_THREADS`. Read once per process. |
+| `UMBP_PREFETCH_ASYNC` | `1` | bool | `batch_prefetch` queues the copies of local SSD-held keys and returns at once; background workers copy them into free DRAM. A read takes a key still queued off the queue and consumes a prefetched copy. Copies not yet read hold at most the prefetch budget (`prefetch_budget_bytes`); past it the workers wait for reads. `0` copies before returning, as before. Read once per process. |
+| `UMBP_PREFETCH_WORKERS` | `2` | count | Workers copying queued prefetch keys, each a batch of up to 256 keys at a time. Read once per process. |
+| `UMBP_PREFETCH_IO_DEPTH` | `64` | count | `UMBP_PROMOTE_IO_DEPTH` for prefetch batches. Read once per process. |
+| `UMBP_PREFETCH_TTL_MS` | `30000` | ms | A prefetched copy nobody has read for this long is dropped (its SSD original stays). Read once per process. |
 
 ## SPDK proxy
 

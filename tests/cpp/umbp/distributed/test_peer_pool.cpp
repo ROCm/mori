@@ -1635,6 +1635,137 @@ TEST(PeerPool, PrefetchPrefersDramInTheKeysOwnTier) {
   EXPECT_TRUE((a == near && b == hot) || (a == hot && b == near));
 }
 
+// ---- PrefetchAsync ----
+
+bool PollFor(const std::function<bool()>& done,
+             std::chrono::milliseconds budget = std::chrono::seconds(5)) {
+  const auto deadline = std::chrono::steady_clock::now() + budget;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (done()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return done();
+}
+
+TEST(PeerPool, PrefetchAsyncCopiesInTheBackgroundAndAReadConsumesTheCopy) {
+  constexpr uint64_t kPageSize = 64;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kPageSize, 4);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kPageSize, 4);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  const auto hot = registry.BackendId(registry.Get("hot"));
+  CommitKey(&pool, "a", "cold");
+  CommitKey(&pool, "b", "cold");
+
+  EXPECT_EQ(pool.PrefetchAsync({"a", "b", "a"}, 4 * kPageSize), 2u);
+  ASSERT_TRUE(PollFor([&] { return pool.PrefetchStats().copied == 2; }));
+  EXPECT_EQ(pool.PlacementBackend("a"), hot);
+  EXPECT_EQ(pool.PlacementBackend("b"), hot);
+  EXPECT_TRUE(registry.Get("cold")->Contains("a"));  // a copy: the original stays
+  EXPECT_EQ(pool.PrefetchStats().unread_bytes, 2 * kPageSize);
+  // Already prefetched and unread: not queued again.
+  EXPECT_EQ(pool.PrefetchAsync({"a"}, 4 * kPageSize), 0u);
+
+  ASSERT_TRUE(pool.BatchResolve({"a"}, false).front().resolved.found);
+  auto stats = pool.PrefetchStats();
+  EXPECT_EQ(stats.hit, 1u);
+  EXPECT_EQ(stats.unread_bytes, kPageSize);
+  // A second read of the same key is an ordinary DRAM read.
+  ASSERT_TRUE(pool.BatchResolve({"a"}, false).front().resolved.found);
+  EXPECT_EQ(pool.PrefetchStats().hit, 1u);
+}
+
+TEST(PeerPool, PrefetchAsyncWaitsForReadsPastItsBudgetAndAReadTakesAQueuedKey) {
+  constexpr uint64_t kPageSize = 64;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kPageSize, 4);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kPageSize, 4);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  const auto hot = registry.BackendId(registry.Get("hot"));
+  const auto cold = registry.BackendId(registry.Get("cold"));
+  for (const char* key : {"a", "b", "c"}) CommitKey(&pool, key, "cold");
+
+  // One page of budget: a is copied, then the workers wait for a to be read.
+  ASSERT_EQ(pool.PrefetchAsync({"a"}, kPageSize), 1u);
+  ASSERT_TRUE(PollFor([&] { return pool.PrefetchStats().copied == 1; }));
+  ASSERT_EQ(pool.PrefetchAsync({"b", "c"}, kPageSize), 2u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(pool.PrefetchStats().copied, 1u);
+  EXPECT_EQ(pool.PrefetchStats().queue_len, 2u);
+  EXPECT_EQ(pool.PlacementBackend("a"), hot) << "a copy about to be read was dropped";
+
+  // A read of queued b takes it off the queue: it is served from SSD.
+  ASSERT_TRUE(pool.BatchResolve({"b"}, false).front().resolved.found);
+  EXPECT_EQ(pool.PrefetchStats().cancelled, 1u);
+  EXPECT_EQ(pool.PlacementBackend("b"), cold);
+
+  // Reading a gives its budget back, and c is copied.
+  ASSERT_TRUE(pool.BatchResolve({"a"}, false).front().resolved.found);
+  ASSERT_TRUE(PollFor([&] { return pool.PrefetchStats().copied == 2; }));
+  EXPECT_EQ(pool.PlacementBackend("c"), hot);
+  EXPECT_EQ(pool.PlacementBackend("b"), cold);
+  const auto stats = pool.PrefetchStats();
+  EXPECT_EQ(stats.hit, 1u);
+  EXPECT_EQ(stats.queue_len, 0u);
+  EXPECT_EQ(stats.failed, 0u);
+}
+
+TEST(PeerPool, PrefetchAsyncDoesNotEvictAnUnreadCopyToMakeRoom) {
+  // A system page, so 'hot' really has one page (smaller buffers round up).
+  constexpr uint64_t kPageSize = 4096;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kPageSize, 1);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kPageSize, 4);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  const auto hot = registry.BackendId(registry.Get("hot"));
+  const auto cold = registry.BackendId(registry.Get("cold"));
+  CommitKey(&pool, "a", "cold");
+  CommitKey(&pool, "b", "cold");
+
+  ASSERT_EQ(pool.PrefetchAsync({"a"}, 4 * kPageSize), 1u);
+  ASSERT_TRUE(PollFor([&] { return pool.PrefetchStats().copied == 1; }));
+  // DRAM is full with a's unread copy: b's copy fails instead of dropping it.
+  ASSERT_EQ(pool.PrefetchAsync({"b"}, 4 * kPageSize), 1u);
+  ASSERT_TRUE(PollFor([&] {
+    const auto st = pool.PrefetchStats();
+    return st.failed + st.copied + st.skipped >= 2;
+  }));
+  {
+    const auto st = pool.PrefetchStats();
+    EXPECT_EQ(st.failed, 1u) << "copied=" << st.copied << " skipped=" << st.skipped;
+  }
+  EXPECT_EQ(pool.PlacementBackend("a"), hot);
+  EXPECT_EQ(pool.PlacementBackend("b"), cold);
+  ASSERT_TRUE(pool.BatchResolve({"a"}, false).front().resolved.found);
+  EXPECT_EQ(pool.PrefetchStats().hit, 1u);
+  EXPECT_EQ(pool.PrefetchStats().lost, 0u);
+}
+
+TEST(PeerPool, PrefetchAsyncSkipsKeysAlreadyInDram) {
+  constexpr uint64_t kPageSize = 64;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kPageSize, 4);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kPageSize, 4);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  CommitKey(&pool, "a", "hot");
+  ASSERT_EQ(pool.PrefetchAsync({"a", "missing"}, 4 * kPageSize), 2u);
+  ASSERT_TRUE(PollFor([&] { return pool.PrefetchStats().skipped == 2; }));
+  EXPECT_EQ(pool.PrefetchStats().copied, 0u);
+  EXPECT_EQ(pool.PrefetchStats().unread_bytes, 0u);
+}
+
 // ---- Local watermark eviction (frees through Evict(), as above) ----
 
 bool WaitUntil(const std::function<bool()>& done,
