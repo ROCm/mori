@@ -351,8 +351,8 @@ this restriction.
    backend is closed, so the Master's `ClientRegistry` doesn't briefly
    carry stale `ALIVE` entries for a process that is already exiting.
 3. **(local-backend)** Flush `CopyPipeline` (best-effort persist
-   DRAM-tier dirty pages to SSD, if the SSD tier is enabled and
-   `force_ssd_copy_on_write` is set) — `CopyPipeline::Drain(timeout)`
+   DRAM-tier dirty pages to SSD, if the SSD tier is enabled) —
+   `CopyPipeline::Drain(timeout)`
    blocks until the async copy queue is empty or the timeout elapses;
    both the shutdown path and the `Flush` RPC call it.
    **(distributed-backend)** Close the `DistributedClient` backend

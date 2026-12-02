@@ -894,9 +894,9 @@ fields:
 | `ssd` | `spdk_*` | — | SPDK/proxy tuning (BDF, reactor mask, channels, shm name, ...), all under `ssd.*`. |
 | `ssd.io` | `backend` | `IoUring` | `Posix` or `IoUring`. |
 | `ssd.durability` | `mode` | `Strict` | `Strict` or `Relaxed`. |
-| `eviction` | `policy` | `lru` | |
-| `copy_pipeline` | `worker_threads` | 2 | Async DRAM→SSD copy-on-commit workers. |
-| top-level | `role` | `Standalone` | `Standalone` / `SharedSSDLeader` / `SharedSSDFollower`. |
+| `eviction` | `policy` | `lru` | Accepted and ignored; nothing reads it. |
+| `copy_pipeline` | `worker_threads` | 2 | Accepted and ignored; the copy pipeline is gone. |
+| top-level | `role` | `Standalone` | `Standalone` / `SharedSSDLeader` / `SharedSSDFollower`. Accepted and ignored; not read from the environment. |
 | top-level | `distributed` | `nullopt` | Set to enable master-led mode. |
 
 `UMBPDistributedConfig`:
