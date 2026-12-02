@@ -269,6 +269,22 @@ def _asyncll_sdma_queues(model, gpu_per_node: int) -> int:
     return min(want, cap) if cap else want
 
 
+def _v2sdma_sdma_queues(model, own_queue: bool) -> int:
+    """SDMA queues per peer for intranode_kernel="v2_sdma": the pair q and q ^ 1 its
+    kernels use, two pairs with v2_sdma_own_queue (two such ops get one each).
+    MORI_SDMA_NUM_CHANNELS wins, clamped to 1..8; parts in _ASYNCLL_SDMA_QUEUE_CAP keep
+    their cap. Idle queues still cost: each KFD sdma_<gpu_id> read scans them."""
+    try:
+        env = int(os.environ.get("MORI_SDMA_NUM_CHANNELS", "0"))
+    except ValueError:
+        env = 0
+    if env >= 1:
+        return min(env, 8)
+    want = 4 if own_queue else 2
+    cap = _ASYNCLL_SDMA_QUEUE_CAP.get(model)
+    return min(want, cap) if cap else want
+
+
 def _raw_stream(device_index: int) -> int:
     """The current stream on `device_index`, as a raw pointer.
 
@@ -2437,8 +2453,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         requirements = _cco.DevCommRequirements()
         requirements.gda_connection_type = _cco.GDA_CONNECTION_RAIL
         requirements.gda_context_count = max(1, cfg.num_qp_per_pe)
-        requirements.sdma_queue_count = _asyncll_sdma_queues(
-            _gpu.detect_model(), cfg.gpu_per_node
+        # The first device communicator on a communicator fixes its queue count.
+        requirements.sdma_queue_count = _v2sdma_sdma_queues(
+            _gpu.detect_model(), cfg.v2_sdma_own_queue
         )
         handle = DevCommHandle(comm, requirements=requirements)
         try:
@@ -2574,8 +2591,16 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         self._sdma_queue_offset = 0
         self._holds_sdma_queue_offset = False
         n = self._dev_comm.sdma_num_queue
+        step = 2 if n % 2 == 0 else 1
+        if cfg.v2_sdma_own_queue and n // step < 2 and cfg.rank == 0:
+            logger.warning(
+                "v2_sdma_own_queue: this communicator has %d SDMA queue(s) per peer "
+                "(fixed by its first device communicator that asked for queues), so the "
+                "op shares its queues with the communicator's other ops. Build it "
+                "first, give it its own communicator, or set MORI_SDMA_NUM_CHANNELS.",
+                n,
+            )
         if cfg.v2_sdma_own_queue and n > 1:
-            step = 2 if n % 2 == 0 and n >= 4 else 1
             self._sdma_queue_offset = _take_sdma_queue_offset(
                 self._device_index, n, step=step
             )

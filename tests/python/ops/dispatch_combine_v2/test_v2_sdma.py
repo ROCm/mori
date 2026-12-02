@@ -637,9 +637,9 @@ def run_two_ops_interleaved(d, comm_a, comm_b, layers):
         ops = (op_a, op_b)
         num_queues = op_a._dev_comm.sdma_num_queue
         offsets = [op._sdma_queue_offset for op in ops]
-        # The kernels pair q with q ^ 1 from four queues on: offsets step by 2.
-        step = 2 if num_queues % 2 == 0 and num_queues >= 4 else 1
-        if num_queues > 1:
+        # The kernels pair q with q ^ 1 (even queue counts): offsets step by 2.
+        step = 2 if num_queues % 2 == 0 else 1
+        if num_queues // step > 1:
             ok = (
                 offsets[0] != offsets[1]
                 and offsets[1] == gone_offset
