@@ -29,6 +29,14 @@ target_link_libraries(mori_io mori_application hip::host mori_logging
 # With BUILD_RAS=OFF, include/mori/ras/ras.hpp compiles every RAS call in engine.cpp away.
 if(BUILD_RAS)
   target_link_libraries(mori_io mori_ras)
+  if(MORI_RAS_SANITIZE)
+    set_property(SOURCE engine.cpp APPEND PROPERTY COMPILE_OPTIONS
+                 -fsanitize=${MORI_RAS_SANITIZE} -fno-omit-frame-pointer)
+    if(MORI_RAS_SANITIZE STREQUAL "address,undefined")
+      set_property(SOURCE engine.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-sanitize-recover=undefined
+                   -mllvm -asan-globals=0)
+    endif()
+  endif()
 endif()
 target_compile_definitions(mori_io PUBLIC MSGPACK_NO_BOOST)
 if(ENABLE_IO_FAULT_INJECTION)

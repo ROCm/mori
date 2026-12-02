@@ -295,7 +295,6 @@ jobs:
         run: |
           $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash -ec '
             cmake -S . -B build_ras_asan \
-              -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
               -DBUILD_RAS=ON -DBUILD_TESTS=ON -DMORI_RAS_FUZZ=ON \
               -DBUILD_IO=OFF -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF \
               -DBUILD_SHMEM=OFF -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF -DBUILD_METRICS=OFF
@@ -305,6 +304,14 @@ jobs:
             ./write_ras_fuzz_corpus corpus
             timeout 90 ./fuzz_ras_protocol -max_total_time=30 corpus
           '
+
+      - name: MORI-RAS ASan and UBSan
+        if: matrix.platform == 'MI355X_AINIC' && matrix.python == '3.12'
+        run: $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash tests/cpp/ras/run_sanitizer.sh address,undefined --repeat until-fail:3
+
+      - name: MORI-RAS TSan
+        if: matrix.platform == 'MI355X_AINIC' && matrix.python == '3.12'
+        run: $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash tests/cpp/ras/run_sanitizer.sh thread --repeat until-fail:3
 
       - name: Install wheel (from artifact)
         run: |

@@ -338,6 +338,14 @@ jobs:
             cd build_ras && timeout 300 ctest -R '^ras_' --output-on-failure
           "
 
+      - name: MORI-RAS ASan and UBSan
+        if: needs.scope.outputs.ras_changed == 'true' && matrix.platform == 'MI355X_AINIC'
+        run: $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash tests/cpp/ras/run_sanitizer.sh address,undefined
+
+      - name: MORI-RAS TSan
+        if: needs.scope.outputs.ras_changed == 'true' && matrix.platform == 'MI355X_AINIC'
+        run: $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash tests/cpp/ras/run_sanitizer.sh thread
+
       - name: MORI-IO fault catalog (ibverbs)
         id: fault_ibverbs
         # The catalog's known_bug expectations were measured on ionic; other NICs
