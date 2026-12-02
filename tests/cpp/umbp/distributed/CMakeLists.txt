@@ -1,7 +1,7 @@
 # --------------------------------------------------------------------------
 # Tests in this directory compile against the current MasterClient /
 # MasterServer / PoolClient / PeerDramAllocator surface (Route* / Batch* /
-# event-driven index). They are split into three groups:
+# event-driven index). They are split into two groups:
 #
 # * unit        - pure-logic tests (no gRPC / RDMA); always registered as CTest
 #   cases.
@@ -9,8 +9,6 @@
 #   + RDMA data path; registered as CTest cases under the "integration" label so
 #   environments without the required transport can skip them via `ctest -LE
 #   integration`.
-# * bench       - manual micro-benchmarks; built but NOT registered with
-#   add_test (never run under a plain `ctest`).
 # --------------------------------------------------------------------------
 
 find_library(_TEST_PROTOBUF_LIB NAMES protobuf libprotobuf REQUIRED)
@@ -378,84 +376,6 @@ set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
                        ENVIRONMENT
                          "MORI_IO_QP_MAX_SEND_WR=1024;MORI_IO_QP_MAX_CQE=4096")
 
-# --------------------------------------------------------------------------
-# Benchmarks (manual; built but NOT registered with add_test).
-# --------------------------------------------------------------------------
-
-# PoolClient::BatchPut micro-bench (standalone executable, not a CTest target).
-# Reports wall_ms / GiB/s; useful for integration regression tracking and NIC
-# tuning.
-add_executable(bench_umbp_pool_client_batch_put bench_pool_client_batch_put.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_pool_client_batch_put PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_pool_client_batch_put
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# PoolClient::BatchGet micro-bench (mirror of bench_pool_client_batch_put.cpp).
-# Single implementation path; for ablation against an older revision, git
-# checkout the previous release commit and re-run the binary built from that
-# revision.
-add_executable(bench_umbp_pool_client_batch_get bench_pool_client_batch_get.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_pool_client_batch_get PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_pool_client_batch_get
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# Layer-wise ranged-restore bench: drives BatchGetRanges the way the sglang
-# tree connector does (N ranks walking layer groups over the same keys) and
-# reports TTFL, wire bytes and repeat-remote alongside latency.  Standalone
-# executable, not a CTest target.
-add_executable(bench_umbp_pool_client_ranges bench_pool_client_ranges.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_pool_client_ranges PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_pool_client_ranges
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# Standalone-process ranged wire bench: what a layer-wise restore costs over
-# the unix socket, isolated from the GPU end-to-end harness that can only show
-# it diluted.  Host only -- no GPU, RDMA or hugepages -- so it runs anywhere.
-# Standalone executable; not a CTest target.
-add_executable(bench_umbp_standalone_ranged_wire bench_standalone_ranged_wire.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_standalone_ranged_wire PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_standalone_ranged_wire
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# RoutePut strategy bench: compares batch put / put-then-get performance and
-# placement distribution across UMBP_ROUTE_PUT_SELECT_ALGO x
-# UMBP_ROUTE_PUT_NODE_AFFINITY under roomy/tight capacity regimes.  Standalone
-# executable; not a CTest target.
-add_executable(bench_umbp_route_put_strategy bench_route_put_strategy.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_route_put_strategy PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_route_put_strategy
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# RouteGet strategy bench: per-key Select() loop vs the batched BatchSelect()
-# the router now calls once per BatchRouteGet. Pure logic (umbp_common only);
-# standalone executable, not a CTest target.
-add_executable(bench_umbp_route_strategy bench_route_strategy.cpp)
-target_link_libraries(bench_umbp_route_strategy PRIVATE umbp_common)
-
 # ===========================================================================
 # Metadata-store / external-KV / SSD-tier suite (migrated from src/umbp/tests).
 # These link umbp_common (pure logic). Each binary is registered as a single
@@ -714,42 +634,6 @@ target_link_libraries(
                                    GTest::gtest_main)
 target_compile_features(test_batch_resolve_codec PRIVATE cxx_std_17)
 add_test(NAME test_batch_resolve_codec COMMAND test_batch_resolve_codec)
-# Multi-client agent KV-event pressure bench: in-process master + N PoolClients
-# driving a put -> LLM-gap -> get schedule (--pattern broadcast|rotate),
-# comparing baseline / compressed-heartbeat / flush kv-event propagation under
-# varying QPS. Reads master per-RPC latency back from the master's own
-# Prometheus endpoint (--metrics-port).  Standalone executable; not a CTest
-# target.  Heartbeat interval is env-driven (UMBP_HEARTBEAT_TTL_SEC /
-# UMBP_HEARTBEAT_INTERVAL_DIVISOR); launch one process per scenario.
-add_executable(bench_umbp_kvevent_master_pressure
-               bench_kvevent_master_pressure.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_kvevent_master_pressure PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_kvevent_master_pressure
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# bench_master_metadata_store — store-level microbench isolating the hot-path
-# IMasterMetadataStore methods (RouteGet / Exists / Heartbeat) across backends
-# (UMBP_METADATA_BACKEND). No gRPC / RDMA; links umbp_common only. Standalone
-# executable, not a CTest target.
-add_executable(bench_umbp_master_metadata_store bench_master_metadata_store.cpp)
-target_link_libraries(bench_umbp_master_metadata_store PRIVATE umbp_common)
-target_compile_features(bench_umbp_master_metadata_store PRIVATE cxx_std_17)
-
-# bench_master_metadata_store_extkv — sibling microbench isolating the
-# EXTERNAL-KV hot-path IMasterMetadataStore methods (MatchExternalKv /
-# RegisterExternalKvIfAlive / UnregisterExternalKv / GetExternalKvHitCounts)
-# across backends (UMBP_METADATA_BACKEND). No gRPC / RDMA; links umbp_common
-# only. Standalone executable, not a CTest target.
-add_executable(bench_umbp_master_metadata_store_extkv
-               bench_master_metadata_store_extkv.cpp)
-target_link_libraries(bench_umbp_master_metadata_store_extkv PRIVATE umbp_common)
-target_compile_features(bench_umbp_master_metadata_store_extkv PRIVATE cxx_std_17)
-
 # test_redis_master_metadata_store — Phase 1 targeted tests for the RESP/Redis
 # backend. Built only when the Redis backend is compiled in; the test itself
 # skips at runtime when no RESP store is reachable at UMBP_REDIS_URI.
@@ -770,17 +654,6 @@ if(USE_REDIS_BACKEND)
   target_compile_features(test_sharded_read PRIVATE cxx_std_17)
   add_test(NAME test_sharded_read COMMAND test_sharded_read)
 endif()
-
-# GDS-vs-staging A/B for SSD reads into device memory.  Run twice, once with
-# UMBP_ENABLE_GDS=1, and diff the CSV.  Standalone executable; not a CTest
-# target, because it needs a real block-backed --dir to measure anything.
-add_executable(bench_umbp_gds_ssd_get bench_gds_ssd_get.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_gds_ssd_get PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_gds_ssd_get
-  PRIVATE umbp_core umbp_common hip::host ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB})
 
 # Virtual storage and modeled transfers through the production control plane; no GPU needed.
 add_executable(test_umbp_sim test_sim.cpp)

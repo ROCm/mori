@@ -40,38 +40,11 @@ add_executable(test_dummy_ssd_tier test_dummy_ssd_tier.cpp)
 target_link_libraries(test_dummy_ssd_tier PRIVATE umbp_core)
 add_test(NAME test_dummy_ssd_tier COMMAND test_dummy_ssd_tier)
 
-# ---------------------------------------------------------------------------
-# Helper: symlink spdk_proxy next to a target so SpawnProxyDaemon() finds it
-# ---------------------------------------------------------------------------
-function(umbp_symlink_spdk_proxy target)
-  add_dependencies(${target} spdk_proxy)
-  add_custom_command(
-    TARGET ${target}
-    POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE:spdk_proxy>
-            $<TARGET_FILE_DIR:${target}>/spdk_proxy
-    COMMENT "Symlink spdk_proxy next to ${target}")
-endfunction()
-
-# When spdk_proxy is available, symlink it next to targets that need it
+# SPDK test targets (require SPDK libraries at link time)
 if(TARGET spdk_proxy)
-  # SPDK test/benchmark targets (require SPDK libraries at link time)
   add_executable(test_spdk_env test_spdk_env.cpp)
   target_link_libraries(test_spdk_env PRIVATE umbp_core)
 
   add_executable(test_spdk_ssd_tier test_spdk_ssd_tier.cpp)
   target_link_libraries(test_spdk_ssd_tier PRIVATE umbp_core)
-
-  add_executable(bench_spdk_raw bench_spdk_raw.cpp)
-  target_link_libraries(bench_spdk_raw PRIVATE umbp_core)
-endif()
-
-# Unix-only targets (SHM IPC / fork-based, no SPDK dependency)
-if(UNIX)
-  add_executable(bench_proxy_ipc bench_proxy_ipc.cpp)
-  target_link_libraries(bench_proxy_ipc PRIVATE umbp_core)
-
-  if(TARGET spdk_proxy)
-    umbp_symlink_spdk_proxy(bench_proxy_ipc)
-  endif()
 endif()
