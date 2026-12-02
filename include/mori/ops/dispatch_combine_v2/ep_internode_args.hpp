@@ -239,6 +239,12 @@ __device__ inline bool DroppedExpert(const EpInterNodeDeviceCfg& config, int exp
          static_cast<unsigned>(config.worldSize) * static_cast<unsigned>(config.numExpertPerRank);
 }
 
+// The PE of a lane's expert, in [0, worldSize). A dropped lane gets a negative PE of
+// its own, so dedup never matches it and `pe < 0` rejects it.
+__device__ inline int LanePe(const EpInterNodeDeviceCfg& config, int expert, int laneId) {
+  return DroppedExpert(config, expert) ? (-1 - laneId) : (expert / config.numExpertPerRank);
+}
+
 // ---------------------------------------------------------------------------
 // The by-value kernel argument.
 //

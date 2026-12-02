@@ -540,9 +540,7 @@ inline __device__ void DispatchIntraNode(EpDispatchCombineArgs& args) {
     int lanePe = -1;
     if (laneId < numExpertPerToken) {
       index_t laneExpert = args.tokenIndices[tokenId * numExpertPerToken + laneId];
-      // Dropped lanes get a unique impossible destPe so dedup cannot false-match.
-      lanePe = DroppedExpert(config, laneExpert) ? (-1 - static_cast<int>(laneId))
-                                                 : (laneExpert / config.numExpertPerRank);
+      lanePe = LanePe(config, laneExpert, static_cast<int>(laneId));
     }
 
     // Deduplicate
@@ -793,13 +791,9 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs& args) {
          j += numRecvBlock * warpNum) {
       int tokIdx = SendBufSlotOffset(config, node, j);
       index_t* indices = reinterpret_cast<index_t*>(stagingPtr + tokIdx * xferBytes + hiddenBytes);
-      // Dropped lanes get a unique impossible destPe to avoid false dup-matches.
       int lanePe = -1;
-      if (laneId < config.numExpertPerToken) {
-        index_t laneExpert = indices[laneId];
-        lanePe = DroppedExpert(config, laneExpert) ? (-1 - static_cast<int>(laneId))
-                                                   : (laneExpert / config.numExpertPerRank);
-      }
+      if (laneId < config.numExpertPerToken)
+        lanePe = LanePe(config, indices[laneId], static_cast<int>(laneId));
       index_t srcTokId = reinterpret_cast<index_t*>(stagingPtr + tokIdx * xferBytes + hiddenBytes +
                                                     indexBytes + weightBytes + scaleBytes)[0];
 
@@ -807,9 +801,8 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs& args) {
       // Payload copies remain sequential per peer.
       bool laneValid = false;
       if (laneId < config.numExpertPerToken) {
-        // Validate the peer before GetAs/atomicAdd, including Release builds.
-        bool oob = (lanePe < 0) || (lanePe >= config.worldSize);
-        laneValid = !oob && (lanePe / config.gpuPerNode == myNode);
+        // A dropped lane (negative PE) must not reach GetAs/atomicAdd.
+        laneValid = (lanePe >= 0) && (lanePe / config.gpuPerNode == myNode);
       }
       for (int e = 0; e < config.numExpertPerToken; e++) {
         int peOfE = __shfl(lanePe, e);
@@ -948,13 +941,9 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
     int globalTokenId = SendBufSlotOffset(config, node, tokenId);
     index_t* indices =
         reinterpret_cast<index_t*>(stagingPtr + globalTokenId * xferBytes + hiddenBytes);
-    // Dropped lanes get a unique impossible destPe, as in DispatchInterNodeRecv.
     int lanePe = -1;
-    if (laneId < config.numExpertPerToken) {
-      index_t laneExpert = indices[laneId];
-      lanePe = DroppedExpert(config, laneExpert) ? (-1 - static_cast<int>(laneId))
-                                                 : (laneExpert / config.numExpertPerRank);
-    }
+    if (laneId < config.numExpertPerToken)
+      lanePe = LanePe(config, indices[laneId], static_cast<int>(laneId));
     index_t srcTokId =
         reinterpret_cast<index_t*>(stagingPtr + globalTokenId * xferBytes + hiddenBytes +
                                    indexBytes + weightBytes + scaleBytes)[0];
@@ -962,9 +951,8 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
     int destPe = __shfl(lanePe, expertId);
     int destNode = destPe / config.gpuPerNode;
     // A dropped lane's destPe is negative; skip it rather than write OOB.
-    bool peOutOfRange = (destPe < 0) || (destPe >= config.worldSize);
     bool shouldSkip =
-        peOutOfRange || (destNode != myNode) || __any((laneId < expertId) && (destPe == lanePe));
+        (destPe < 0) || (destNode != myNode) || __any((laneId < expertId) && (destPe == lanePe));
     if (shouldSkip) {
       if (laneId == 0)
         args.interNodeDispDestTokIdMap[globalTokenId * config.numExpertPerToken + expertId] =
@@ -1045,17 +1033,13 @@ inline __device__ void DispatchInterNodeLLRecvTok(EpDispatchCombineArgs& args) {
     Forward fwd;
     fwd.Load(slot);
 
-    // Lane e < topk is expert e. A representative lane is the first expert of a local PE;
-    // dropped experts get a unique impossible PE, as in DispatchInterNodeLLRecv.
+    // Lane e < topk is expert e. A representative lane is the first expert of a local PE.
     int lanePe = -1;
-    if (laneId < kTopk) {
-      index_t laneExpert = reinterpret_cast<const index_t*>(slot + kH)[laneId];
-      lanePe = DroppedExpert(config, laneExpert) ? (-1 - static_cast<int>(laneId))
-                                                 : (laneExpert / config.numExpertPerRank);
-    }
+    if (laneId < kTopk)
+      lanePe = LanePe(config, reinterpret_cast<const index_t*>(slot + kH)[laneId],
+                      static_cast<int>(laneId));
     const index_t srcTokId = reinterpret_cast<const index_t*>(slot + kH + kI + kW + kS)[0];
-    bool isRep = (laneId < kTopk) && (lanePe >= 0) && (lanePe < config.worldSize) &&
-                 (lanePe / config.gpuPerNode == myNode);
+    bool isRep = (laneId < kTopk) && (lanePe >= 0) && (lanePe / config.gpuPerNode == myNode);
 #pragma unroll
     for (int j = 0; j < kTopk; j++) {
       const int pj = __shfl(lanePe, j);
