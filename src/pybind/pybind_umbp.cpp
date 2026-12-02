@@ -142,8 +142,6 @@ void RegisterMoriUmbp(py::module_& m) {
   py::class_<UMBPDramConfig>(m, "UMBPDramConfig")
       .def(py::init<>())
       .def_readwrite("capacity_bytes", &UMBPDramConfig::capacity_bytes)
-      .def_readwrite("use_shared_memory", &UMBPDramConfig::use_shared_memory)
-      .def_readwrite("shm_name", &UMBPDramConfig::shm_name)
       .def_readwrite("high_watermark", &UMBPDramConfig::high_watermark)
       .def_readwrite("low_watermark", &UMBPDramConfig::low_watermark)
       .def_readwrite("use_hugepages", &UMBPDramConfig::use_hugepages)
@@ -172,8 +170,7 @@ void RegisterMoriUmbp(py::module_& m) {
 
   py::class_<UMBPDurabilityConfig>(m, "UMBPDurabilityConfig")
       .def(py::init<>())
-      .def_readwrite("mode", &UMBPDurabilityConfig::mode)
-      .def_readwrite("enable_background_gc", &UMBPDurabilityConfig::enable_background_gc);
+      .def_readwrite("mode", &UMBPDurabilityConfig::mode);
 
   py::class_<UMBPSsdConfig>(m, "UMBPSsdConfig")
       .def(py::init<>())
@@ -339,8 +336,6 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("copy_pipeline", &UMBPConfig::copy_pipeline)
       .def_readwrite("kv_indexer", &UMBPConfig::kv_indexer)
       .def_readwrite("role", &UMBPConfig::role)
-      .def_readwrite("follower_mode", &UMBPConfig::follower_mode)
-      .def_readwrite("force_ssd_copy_on_write", &UMBPConfig::force_ssd_copy_on_write)
       .def_readwrite("distributed", &UMBPConfig::distributed)
       .def_readwrite("standalone_process", &UMBPConfig::standalone_process)
       .def_readwrite("backend_policy_path", &UMBPConfig::backend_policy_path)

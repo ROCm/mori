@@ -320,7 +320,6 @@ Membership ledger + heartbeat ingestion.
 | `heartbeat_ttl` | 10 s |
 | `reaper_interval` | 5 s |
 | `max_missed_heartbeats` | 3 |
-| `default_dram_page_size` | 2 MiB |
 
 ### 4.2 GlobalBlockIndex  (`include/umbp/distributed/master/global_block_index.h`)
 
@@ -914,7 +913,7 @@ fields:
 | `ssd_staging_buffer_slots` | 0 | SSD staging arena in pages; 0 = 4 GiB capped at the SSD tier. |
 | `peer_service_port` | 0 | `0` = OS-assigned. |
 | `cache_remote_fetches` | true | Locally re-cache blocks fetched from a remote peer. |
-| `dram_page_size` | 0 | `0` ⇒ use master's `default_dram_page_size` (2 MiB). |
+| `dram_page_size` | 0 | `0` ⇒ 2 MiB, substituted by `PoolClient`. |
 
 `UMBPConfig::FromEnvironment()` overlays `UMBP_*` env vars on top of
 the defaults; see `runtime-env-vars.md` for the full list.

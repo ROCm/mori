@@ -263,7 +263,7 @@ The server's own DRAM cache tier (local-backend shape) does not need
 to be visible to any other process — no worker ever `mmap`s it
 directly — so it defaults to the same private
 `kAnonymous`/`kAnonymousHugetlb` backing `StandaloneClient` already
-uses today, not a named `use_shared_memory=true` POSIX shm segment.
+uses today, not a named POSIX shm segment.
 
 Net effect: the hot path becomes the same shape as UMBP's existing
 RDMA-registered `distributed/` path (register once, then
@@ -312,9 +312,9 @@ self-exit**, with idle-self-exit available as an explicit opt-in.
 ### 5.2 Convenience path: auto-start (opt-in, local-backend only)
 
 When `cfg.standalone_process.auto_start` is `true`: the first worker
-process on a host to reach `CreateUMBPClient` (leader election reuses
-the existing `UMBP_ROLE`/`LOCAL_RANK`/`OMPI_COMM_WORLD_LOCAL_RANK`
-rank-0 logic in `UMBPConfig::FromEnvironment` — no new election
+process on a host to reach `CreateUMBPClient` (leader election is the
+`LOCAL_RANK`/`OMPI_COMM_WORLD_LOCAL_RANK` rank-0 check in
+`IsLocalRankZero`, `standalone_process_client.cpp` — no new election
 protocol) probes the UDS; if absent, it forks+execs the server binary
 using the same `fork()` + `setsid()` + `execlp()` sequence
 `LocalStorageManager::SpawnProxyDaemon` already uses, and waits for
@@ -402,11 +402,8 @@ there is a single backend instance (one `client_`, one
 over IPC, and all data-path RPCs are serialized on the server's
 `client_mu_` (`standalone_server.cpp`). There is therefore a single
 writer to the backing storage, so the multi-writer-to-shared-storage
-coordination the Leader/Follower model exists for does not arise. The
-server accordingly constructs its backend with `role =
-UMBPRole::Standalone` (`follower_mode = false`,
-`standalone_server_main.cpp`); the Leader/Follower code path is not
-exercised in this mode.
+coordination the Leader/Follower model existed for does not arise, and
+the server sets no role.
 
 Duplicate writes of the same key from different workers are collapsed
 by the backend's existing content-addressed index:
