@@ -27,11 +27,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -45,6 +47,10 @@
 #include "mori/utils/host_utils.hpp"
 #include "src/io/rdma/backend_impl.hpp"
 #include "src/io/rdma/common.hpp"
+#ifdef MORI_IO_FAULT_INJECTION
+#include "src/io/rdma/async_event_monitor.hpp"
+#include "src/io/rdma/fault_injector.hpp"
+#endif
 
 using namespace mori::io;
 
@@ -1855,6 +1861,75 @@ void CaseRdmaDeregisterThenReplacedEngineGetsTheData() {
   a.backend->DeregisterMemory(srcDesc);
 }
 
+// A verbs async event already acknowledged when the QP and CQ it is about are released is
+// reported before they are destroyed. Reported after, it could match a new QP or CQ that took
+// the old one's number or address, and fail transfers the NIC is running. Driven through the
+// fence and unfence, which release QPs as a deregistration does, but without the
+// deregistration's purge of queued failures, which waits for the event on its own.
+void CaseRdmaReleaseWaitsOutAnAsyncEvent() {
+#ifndef MORI_IO_FAULT_INJECTION
+  throw TestSkip("requires a build with ENABLE_IO_FAULT_INJECTION");
+#else
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  if (!RdmaBackend::HasActiveDevices()) throw TestSkip("requires at least one active RDMA device");
+  ScopedEnvVar qps("MORI_IO_QP_PER_TRANSFER", "1");
+  ScopedEnvVar delay("MORI_IO_FENCE_RELEASE_DELAY_MS", "50");
+  constexpr size_t kSize = 64 * 1024;
+  constexpr auto kHold = std::chrono::milliseconds(300);
+  // Destroyed after the backends, so their monitor threads are gone when the hook goes.
+  struct ClearOnExit {
+    ~ClearOnExit() {
+      RdmaAsyncEventMonitor::testEventAcked = nullptr;
+      FaultInjector::Instance().Disarm();
+    }
+  } clearOnExit;
+
+  DirectRdmaBackend a = MakeDirectRdmaBackend("async_initiator");
+  DirectRdmaBackend b = MakeDirectRdmaBackend("async_target");
+  a.backend->RegisterRemoteEngine(b.desc);
+  RegisteredGpuMem src = AllocGpu(kSize, 0xA7);
+  RegisteredGpuMem dst = AllocGpu(kSize, 0x00);
+  MemoryDesc srcDesc = RegisterOnBackend(a, src, kSize);
+  MemoryDesc dstDesc = RegisterOnBackend(b, dst, kSize);
+  std::unique_ptr<BackendSession> sess(a.backend->CreateSession(srcDesc, dstDesc));
+
+  // The initiator's monitor holds the event between acknowledging and reporting it.
+  std::promise<void> acked;
+  std::atomic<bool> fired{false}, reported{false};
+  RdmaAsyncEventMonitor::testEventAcked = [&] {
+    if (fired.exchange(true)) return;
+    acked.set_value();
+    std::this_thread::sleep_for(kHold);
+    reported.store(true);
+  };
+  FaultInjector::Instance().Arm(ParseFaultRule("async_event:value=cq_err:op=write:count=1"));
+  TransferStatus status;
+  sess->Write(0, 0, kSize, &status, 1);
+  const bool held =
+      acked.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  FaultInjector::Instance().Disarm();
+  if (!held) WaitOrAbort(&status, 10000, "the write the async event was injected on");
+  Require(held, "the injected async event never reached the monitor");
+  sess.reset();
+  Require(a.backend->FenceRemoteEngine(b.desc.key).Ok(), "the fence must succeed");
+  Require(a.backend->UnfenceRemoteEngine(b.desc.key), "the peer must have been fenced");
+  WaitOrAbort(&status, 10000, "the write the async event was injected on");
+  Require(WaitForQps(a, 0), std::to_string(a.backend->NumQps()) + " QP(s) left");
+  Require(reported.load(),
+          "the QP and CQ were destroyed before the async event about them was reported");
+
+  HIP_RUNTIME_CHECK(hipMemset(dst.ptr, 0x00, kSize));
+  HIP_RUNTIME_CHECK(hipDeviceSynchronize());
+  sess.reset(a.backend->CreateSession(srcDesc, dstDesc));
+  WriteAndWait(sess.get(), kSize, 2, "write after the release");
+  Require(GpuBufferIs(dst, kSize, 0xA7), "the write after the release did not land");
+  sess.reset();
+  a.backend->DeregisterRemoteEngine(b.desc);
+  b.backend->DeregisterMemory(dstDesc);
+  a.backend->DeregisterMemory(srcDesc);
+#endif
+}
+
 // A deregistered peer that is still up is told which of its connections were cut, so its
 // next write rebuilds them instead of going out on a QP whose other end is gone and failing
 // after the transport's retries.
@@ -2677,6 +2752,7 @@ int main(int argc, char* argv[]) {
       {"rdma_deregister_then_replaced_engine_gets_the_data",
        CaseRdmaDeregisterThenReplacedEngineGetsTheData},
       {"rdma_deregistered_live_peer_rebuilds_at_once", CaseRdmaDeregisteredLivePeerRebuildsAtOnce},
+      {"rdma_release_waits_out_an_async_event", CaseRdmaReleaseWaitsOutAnAsyncEvent},
       {"rdma_dmabuf_interior_range_transfer", CaseRdmaDmabufInteriorRangeTransfer},
       {"rdma_dmabuf_vmm_interior_range_transfer", CaseRdmaDmabufVmmInteriorRangeTransfer},
       {"rdma_notification_disabled_behavior", CaseRdmaNotificationDisabledBehavior},
