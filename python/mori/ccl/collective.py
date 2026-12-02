@@ -170,8 +170,11 @@ _TDM_WIDE_COPY_MIN_BYTES = 32 * 1024 * 1024
 # An all-gather takes it from this many bytes a rank on, as lines (CclTdmWideGatherLines),
 # up to the size from which registered outputs are written directly.
 _TDM_WIDE_GATHER_LINES_MIN_BYTES = 8 * 1024 * 1024
-# A reduce-scatter takes it as lines from this many bytes a rank on (CclTdmWideReduceLines).
-_TDM_WIDE_SCATTER_LINES_MIN_BYTES = 1 * 1024 * 1024
+# A reduce-scatter and the all-reduce in one transfer take it as lines above this many
+# bytes a rank, the most that go as LL128 lines, up to _TDM_WIDE_SCATTER_LINES_MAX_BYTES
+# (CclTdmWideReduceLines).
+_TDM_WIDE_SCATTER_LINES_MIN_BYTES = 512 * 1024
+_TDM_WIDE_SCATTER_LINES_MAX_BYTES = 64 * 1024 * 1024
 # The blocks of that kernel have 8 warps with a tile of 32 KiB each instead of the
 # 16 warps and 16 KiB of the all-to-all kernel: a block has 8 channels into the
 # TDM engine, and two warps on one take turns.
@@ -180,7 +183,7 @@ _TDM_WIDE_TILE_ROWS = 32
 # The all-reduce in two transfers takes that kernel from this many bytes a rank on,
 # which is every call above the one-transfer limit of _AllreduceTdm; below
 # _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES it goes as lines (CclTdmWideReduceLines).
-_TDM_WIDE_FUSE_MIN_BYTES = 1024 * 1024
+_TDM_WIDE_FUSE_MIN_BYTES = 2 * 1024 * 1024
 # Blocks of that kernel that only sum or copy, at most 2 * _TDM_A2A_MAX_BLOCKS.
 # With 64 blocks transferring, fewer leave work to finish after the transfer
 # and more get in each other's way.
@@ -696,12 +699,11 @@ class All2allSdma:
         scatter_lines = (
             not ll
             and self._reduce
-            and self._scatter
             and not self._fused
             and self._tdm_scratch_ok
             and _TDM_WIDE_SCATTER_LINES_MIN_BYTES
-            <= nbytes
-            < _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
+            < nbytes
+            <= _TDM_WIDE_SCATTER_LINES_MAX_BYTES
             and -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
             >= self._tdm_blocks
         )
@@ -1882,8 +1884,7 @@ class _AllreduceTdm:
     copies in memory of the handle.
     """
 
-    # One transfer below 1 MiB; from there on two as lines are faster.
-    _ONESHOT_MAX_BYTES = (1 << 20) - 4
+    _ONESHOT_MAX_BYTES = 2 << 20
     # Buffers of at most this many bytes go as LL128 lines, the sum taken while
     # the lines are read (32-bit integers and float32).
     _LL_MAX_BYTES = 128 * 1024
@@ -1925,12 +1926,16 @@ class _AllreduceTdm:
         if kind:
             self._ll_bytes = min(one, max(self._LL_MAX_BYTES, 0)) // 4096 * 4096
             # One transfer: the scratch (the input transit buffer) and a half of the
-            # output transit buffer each hold the whole buffer of every rank.
+            # output transit buffer each hold the whole buffer of every rank, as the
+            # lines of 120 bytes in 128 it is sent in, in whole tiles.
+            landed = (
+                -(-(-(-one // 120) * 128) // _TDM_A2A_TILE_BYTES) * _TDM_A2A_TILE_BYTES
+            )
             self._one_sum = All2allSdma(
                 my_pe,
                 npes,
                 input_buffer_size=npes * one,
-                output_buffer_size=2 * npes * one,
+                output_buffer_size=2 * npes * landed,
                 copy_output_to_user=True,
                 _gather=True,
                 _reduce=kind,

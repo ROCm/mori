@@ -1385,11 +1385,12 @@ __device__ __forceinline__ void CclTdmWideGatherLines(
   }
 }
 
-// A reduce with lines: the all-reduce in two transfers (`gather`), lines both ways, or a
-// reduce-scatter, which is its first transfer and the sums, into res4. No rank waits for a store to
-// be through before it says so, nor says so: two round trips to the other GPUs less than with
-// words. A line holds 30 elements and the stamp; line g of a chunk holds its elements from 30 * g,
-// so that whoever reads lines needs not know the tiles they came in.
+// A reduce with lines: the all-reduce in two transfers (`gather`), lines both ways, or its first
+// transfer and the sums, into res4: a reduce-scatter, or with srcStride 0 the all-reduce in one
+// transfer, in which every rank sends the same chunk4 elements to all the others. No rank waits for
+// a store to be through before it says so, nor says so: two round trips to the other GPUs less than
+// with words. A line holds 30 elements and the stamp; line g of a chunk holds its elements from 30
+// * g, so that whoever reads lines needs not know the tiles they came in.
 //   Transfer blocks: a warp packs a tile of whole lines of the chunk for a rank and stores it at
 // myPe * lineRegion of the half of that rank's scratch the call number selects.
 //   The other blocks: a warp takes a piece of this rank's chunk, as many lines as an area
@@ -1408,7 +1409,7 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
     const application::SymmMemObjPtr& landMemObj, size_t chunk4, uint64_t call, size_t halfElems,
     size_t lineRegion, size_t grid, size_t sumGrid, size_t blk, bool sums, int warpId,
     size_t warpsPerBlock, uint32_t* ldsTile, size_t ldsWarp, int laneId, int waveSize, int kind,
-    const uint64_t* ownDone, bool gather) {
+    const uint64_t* ownDone, bool gather, size_t srcStride) {
   const size_t np = static_cast<size_t>(npes);
   const size_t me = static_cast<size_t>(myPe);
   const size_t peers = np - 1;
@@ -1428,7 +1429,7 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
       const size_t k = i % peers;
       const size_t dest = k < me ? k : k + 1;
       const size_t off = tile * tileData;
-      const uint32_t* const src = src4 + dest * chunk4 + off;
+      const uint32_t* const src = src4 + dest * srcStride + off;
       size_t lines = tileLines;
       if (off + tileData + 2 <= chunk4) {
         // Whole lines, and the two elements the engine reads past the last are the chunk's.
@@ -1471,7 +1472,7 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
   const size_t step = areaLines;
   const size_t pieces = (chunkLines + step - 1) / step;
   const size_t stride = sumGrid * warpsPerBlock;
-  const uint32_t* const own = src4 + me * chunk4;
+  const uint32_t* const own = src4 + me * srcStride;
   uint32_t* const mine = gather ? res4 + me * chunk4 : res4;
   const uint32_t* const scratch = reinterpret_cast<const uint32_t*>(landMemObj->localPtr);
   const uint32_t* const land = scratch + half;
@@ -2370,9 +2371,9 @@ __device__ __forceinline__ void TdmWideKernel_body(
       return;
     }
   }
-  // Bit 49, with bit 59: a reduce as lines, the all-reduce in two transfers with bit 58 and a
-  // reduce-scatter without, if the areas of a warp hold two rows of lines and a half holds
-  // every rank's lines.
+  // Bit 49, with bit 59: a reduce as lines, the all-reduce in two transfers with bit 58, without
+  // it a reduce-scatter or, with bit 63, the all-reduce in one transfer, if the areas of a warp
+  // hold two rows of lines and a half holds every rank's lines.
   if (((outputReg >> 49) & 1ULL) != 0 && ((outputReg >> 59) & 1ULL) != 0) {
     const size_t perRow = MORI_CCL_TDM_A2A_TILE_W / detail::kCclLineElems;
     const size_t areaLines =
@@ -2389,7 +2390,8 @@ __device__ __forceinline__ void TdmWideKernel_body(
           static_cast<size_t>(warpsPerBlock),
           reinterpret_cast<uint32_t*>(_cclTdmSmem) + static_cast<size_t>(warpId) * tileElems,
           tileElems, laneId, waveSize, static_cast<int>((outputReg >> 60) & 3ULL),
-          ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr, ((outputReg >> 58) & 1ULL) != 0);
+          ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr, ((outputReg >> 58) & 1ULL) != 0,
+          ((outputReg >> 63) & 1ULL) != 0 && ((outputReg >> 58) & 1ULL) == 0 ? 0 : chunk4);
       __syncthreads();
       if (threadIdx.x == 0) {
         __scoped_atomic_store_n(mine, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
