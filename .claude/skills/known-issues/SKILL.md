@@ -24,7 +24,13 @@ description: >-
   or return wrong data on AINIC. (6) On gfx942/gfx950 the L2 is not cleaned when uncached
   memory (cco windows, the shmem heap) is freed, so a later kernel-module load writes stale
   256 B runs over the next allocation, e.g. test_asyncll back_to_back "recv hidden mismatch
-  in N rows from rank X"; workaround MORI_FLUSH_L2_ON_UNCACHED_FREE=1.
+  in N rows from rank X"; workaround MORI_FLUSH_L2_ON_UNCACHED_FREE=1. (7) On gfx942/gfx950
+  with an amdgpu driver that lacks drm/amdkfd ee1379e6d7da, a GPU kernel cannot start a copy
+  on the first four queues of an odd SDMA engine (the doorbell write rings the previous
+  engine), so a second SDMA queue per peer is slower or stalls; MORI uses the odd engines
+  only where a kernel can ring them. Use when an SDMA put, an SDMA allgather or AsyncLL with
+  2 or more queues per peer is slow or stalls on one driver and not on another, or when
+  asked about MORI_SDMA_ALIGN_DEVICE_DOORBELL.
 ---
 
 # MORI Known Issues
@@ -678,3 +684,72 @@ is freed; MORI does not cause it.
 
 **Fix:** belongs in the driver or runtime: write back the L2 when VRAM changes owner. No ROCm
 release does this yet.
+
+---
+
+## Issue 7 — Odd SDMA engines: a kernel cannot ring the first four queues
+
+**Affects:** gfx942/gfx950 (MI300X, MI325X, MI355X; not MI308X, whose odd engines are fused
+off) on an amdgpu whose amdkfd lacks `ee1379e6d7da` *"drm/amdkfd: align SDMA doorbell base
+for shader doorbell writes"*. amdgpu-dkms 6.16.x builds lack it. Which ROCm or amdgpu-dkms
+release first carries it is not confirmed. It only hits queues that a GPU kernel posts to
+(cco SDMA puts, the SDMA allgather, AsyncLL); a host ring always works.
+
+**Symptoms:**
+
+- With 2 or more SDMA queues per peer, a copy posted by a kernel on an odd engine never
+  starts, and completes at once when the host rings the same doorbell. It is intermittent:
+  the same slot gives anything from 0/5 to 5/5 runs, so it looks like an occasional stall.
+- "Two queues per peer is slower than one": in the probe, an even+odd pair took 23628 us for
+  a 4 KB copy, against 90 us with two even engines, because the odd half never ran.
+
+**Root cause:**
+
+- A doorbell written by a kernel is routed at 32 B granularity, to the engine that owns that
+  32 B block. KFD gives the engines doorbell bases 10 indices apart, so an odd engine's base
+  sits 16 B into a block of the previous engine.
+- The first four queues of an odd engine (`qid` 0-3) land in that shared block, so a kernel
+  rings the previous engine. Queues from the engine's first 32 B boundary on (`qid` 4-7)
+  work. The fix moves the base to a block boundary.
+- Every doorbell of engine `g` lies in the 0x50-byte range that starts at page offset
+  `0x800 + 0x50 * g`, so whether a kernel can ring a queue follows from its doorbell address
+  (`KernelCanRingSdmaDoorbell`, `sdma_doorbell.hpp`).
+
+**What MORI does (gfx942/gfx950):**
+
+- For a peer link with 2 or more channels, `connect()` adds the link's odd sibling engine.
+  Channel 0 stays on the even engine; the next channel goes to the odd one.
+- A channel keeps its queue on the odd engine only if the rule accepts it. On a driver with
+  the fix that is every queue, so the odd engine is used with no env var. On a driver
+  without it the channel stays on the even engine, as before.
+- A doorbell outside the SDMA ranges, or in the range of an engine of the other parity, is
+  not trusted: the channel stays on the even engine and MORI warns once.
+- Odd engines that KFD itself lists for a link (an SR-IOV VF, a hive that is not 8 GPUs, a
+  partition mode) go through the same check, so they are also kept off or parked.
+- Callers that ask for one queue per peer (the default of `sdma_queue_count`) never reach the
+  odd engine. AsyncLL asks for 8.
+
+**Workaround on a driver without the fix:**
+
+- `MORI_SDMA_ALIGN_DEVICE_DOORBELL=1`. A rejected queue is parked and the next one is
+  requested, until KFD gives one a kernel can ring. The parked queues are held while
+  `connect()` builds the link and freed when it is done, so the cost is up to 4 of the odd
+  engine's 8 slots during `connect()`. A link that grows later parks again.
+- Or one SDMA queue per peer.
+
+**Detection:**
+
+- `build/examples/sdma_odd_engine` (build with `BUILD_EXAMPLES=ON`) posts a copy on each queue
+  from a kernel and prints the rule's verdict next to whether it ran. Run it with and
+  without the env var. It exits non-zero if a queue the rule accepts does not run.
+- `MORI_APP_INFO` lines: "parks N queue(s) ... until the link is up" (the env var is
+  working); "this driver gives odd engines queues a kernel cannot ring" (it is off and the
+  driver lacks the fix). A DEBUG line "channel N moves from engine X to engine Y" marks a
+  channel that fell back to the even engine.
+
+**Measured (8x MI355X, amdgpu 6.16.13):** two engines against one for device-posted copies:
+1.85x at 512 B-2 KB, 1.44x at 4 KB, about 1.1x from 7 KB (the per-peer xGMI link, about
+60 GB/s, is the limit). AsyncLL with the odd siblings on and off differs by -0.7% to +0.3%,
+which is run-to-run noise. Not yet measured on a driver with the fix.
+
+**Fix:** the driver: `ee1379e6d7da`.
