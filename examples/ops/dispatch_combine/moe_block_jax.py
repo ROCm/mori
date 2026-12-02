@@ -362,9 +362,10 @@ def run_moe_block(
         if g_bad != 0:
             grad_failures.append((name, g_max, g_bad))
 
-    assert not grad_failures, (
-        f"rank {rank}: MORI EP MoE gradients differ from reference: "
-        + ", ".join(f"{n} (max_abs_diff={m:.4e}, {b} bad)" for n, m, b in grad_failures)
+    assert (
+        not grad_failures
+    ), f"rank {rank}: MORI EP MoE gradients differ from reference: " + ", ".join(
+        f"{n} (max_abs_diff={m:.4e}, {b} bad)" for n, m, b in grad_failures
     )
     print(f"rank {rank}: MoE gradients match reference OK", flush=True)
 
