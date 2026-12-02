@@ -211,6 +211,115 @@ indexer M=4096): 128x256 wins at every M (the tile rule was fitted at P=8), and
 at M=2048 four chunks beat the eight that `default_chunks` picks. A
 world-size-aware rule is left for a follow-up.
 
+## One chunk per wave, and a relaxed chunk counter
+
+The tables above ran the fused path with even chunks (`default_chunks`) and an
+`acq_rel` chunk counter. Its defaults are now `chunk_rule="waves"` and
+`ctr_order="monotonic"`. The earlier ones stay selectable:
+`chunk_rule="even"` and `ctr_order="acq_rel"`. An explicit `chunks=` still
+means that many even chunks.
+
+**One chunk per wave.** The fused GEMM runs one block per CU, so its tiles start
+`num_cus` at a time and, all running the same K loop, finish about together:
+tiles complete in waves. The tile order is M-major (a row tile's `N/256` tiles,
+every destination's, are consecutive), so when wave `w` ends, the first
+`(w + 1) * num_cus // (N/256)` row tiles are complete for every destination. A
+chunk is posted by its last tile to finish. An even split posts a chunk that
+straddles a wave boundary one wave later, together with rows that were complete
+a wave earlier. `layout.waves_chunk_plan` cuts the chunks where the waves end:
+each chunk is the rows one wave completes, posted when that wave ends. Above 16
+waves it merges the adjacent pair with the fewest rows, never the first chunk
+(it sets when the first put leaves) or the last (its transfer is the tail the
+GEMM cannot hide).
+
+For example, 70B at M=2048 has 16 row tiles of 40 tiles each, so 640 tiles make
+2.5 waves on 256 CUs:
+
+| | wave 0 ends | wave 1 ends | wave 2 ends (the GEMM ends) |
+|---|---|---|---|
+| complete row tiles | 0-5 (6 straddles) | 0-11 | 0-15 |
+| `default_chunks` (c4) posts | 0-3 | 4-11 (4-5 waited a wave) | 12-15 |
+| the wave rule posts | 0-5 | 6-11 | 12-15 |
+
+The chunk count is the wave count: fewer chunks than `default_chunks` at small
+M (3-5 against 4-8), more at large M (9-16 against 8; the table's "chunks"
+column). With one chunk per wave, no two chunks of one destination are elected
+at the same moment.
+
+**A relaxed chunk counter.** Each block's thread 0 issues the system fence
+(`cco_system_fence(1)`, after `wait_barrier(0)`) and then increments its chunk's
+counter, so the fence is the release for the increment, in program order. The
+thread that brings a counter to its target reads none of the tiles it counted:
+the copy engine reads them, after the doorbell that thread rings once its
+increment has returned. `acq_rel` wrapped the increment in its own
+`buffer_wbl2` / `buffer_inv` on every block, a second L2 writeback after the
+fence's.
+
+**Measured.** `sweep_inproc.py --arms ab` ran these arms, all at the op's tile:
+- `default_chunks`' count with the `acq_rel` counter (before);
+- the same count with the relaxed counter;
+- the wave rule with the relaxed counter (after, the op's default).
+
+Times are in us. Each is the median of three interleaved rounds, and every
+sample was validated (relL2 1.66e-3).
+
+| P | shape | M | tile | gemm-only | before | relaxed | after (chunks) | relaxed vs before | after vs relaxed | after vs before |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 70B | 2048 | 128 | 151.5 | 196.4 `c4` | 189.3 | 187.4 (3) | -3.6% | -1.0% | **-4.5%** |
+| 8 | 70B | 4096 | 256 | 254.7 | 314.5 `c8` | 308.1 | 310.2 (3) | -2.0% | +0.7% | **-1.3%** |
+| 8 | 70B | 8192 | 256 | 463.0 | 581.5 `c8` | 561.1 | 555.8 (5) | -3.5% | -0.9% | **-4.4%** |
+| 8 | 70B | 16384 | 256 | 941.9 | 1117.2 `c8` | 1076.7 | 1071.6 (10) | -3.6% | -0.5% | **-4.1%** |
+| 8 | 405B | 2048 | 256 | 503.7 | 563.8 `c8` | 554.6 | 552.1 (3) | -1.6% | -0.4% | **-2.1%** |
+| 8 | 405B | 4096 | 256 | 918.9 | 996.4 `c8` | 981.6 | 978.9 (5) | -1.5% | -0.3% | **-1.8%** |
+| 8 | 405B | 8192 | 256 | 1743.1 | 1875.1 `c8` | 1856.5 | 1851.7 (9) | -1.0% | -0.3% | **-1.2%** |
+| 8 | 405B | 16384 | 256 | 3460.6 | 3718.0 `c8` | 3679.2 | 3624.7 (16) | -1.0% | -1.5% | **-2.5%** |
+| 4 | M3 dense | 2048 | 128 | 115.8 | 221.5 `c8` | 218.0 | 218.4 (3) | -1.6% | +0.1% | **-1.4%** |
+| 4 | M3 dense | 4096 | 256 | 193.4 | 410.4 `c8` | 407.0 | 407.8 (3) | -0.8% | +0.2% | **-0.6%** |
+| 4 | M3 dense | 8192 | 256 | 337.2 | 730.3 `c8` | 727.7 | 727.4 (5) | -0.4% | 0.0% | **-0.4%** |
+| 4 | M3 indexer | 2048 | 128 | 117.7 | 238.7 `c8` | 235.2 | 235.6 (3) | -1.5% | +0.2% | **-1.3%** |
+| 4 | M3 indexer | 4096 | 256 | 196.7 | 446.6 `c8` | 443.8 | 444.0 (3) | -0.6% | 0.0% | **-0.6%** |
+| 4 | M3 indexer | 8192 | 256 | 351.2 | 804.4 `c8` | 802.1 | 801.9 (5) | -0.3% | 0.0% | **-0.3%** |
+
+- **The relaxed counter is most of the gain.** It is faster in every cell: by
+  2.0-3.6% at 70B and 1.0-1.6% at 405B, whose blocks run twice as long
+  (K=16384) per epilogue, and by 0.3-1.6% at P=4.
+- **The wave rule adds up to 1.5%, and loses 0.7% at 70B M=4096.** There it
+  posts the same rows at the same wave ends as `c8`, but in three puts instead
+  of eight. The last, partial wave is one chunk of four row tiles, where `c8`
+  posts two. The blocks of a wave start in dispatch order, so they finish a
+  little apart, and `c8`'s first half of that wave leaves a few us earlier.
+  The rule's model, a wave's blocks ending together, does not see this. The
+  difference is the same in all three rounds (2.1-2.3us).
+- **The largest wave gain is 405B M=16384 (-1.5%).** There the even split's
+  last chunk is eight row tiles and the wave rule's is four, so the tail the
+  GEMM cannot hide halves.
+- **At P=4 the wave rule is level (within 0.2%).** The link is the bottleneck
+  from the first wave on, and both rules post the first wave's rows when it
+  ends; once the link is busy, when later rows become ready does not matter.
+
+Conditions: 8x MI355X, `crsuse2-m2m-v3-094`, 2026-12-01, image
+`rocm/mori-dev:sglang-0.5.24-rocm10-mi35x-k31pro-de0f491-umbp-v4-moripd-opt4r2-20261114`
+(ROCm 10.0.0, torch 2.11.0+rocm10.0.0, FlyDSL 0.4.2). Timing is as in
+Conditions above, three rounds of at least 3 s per arm; P=4 ran on GPUs 0-3.
+
+The mori under the measurement had one more change, applied to the build only:
+the lone-COPY fix for ROCm/mori#1083's back-to-back SDMA packets (cco.hpp posts
+a put without signals as two COPY packets instead of one). Without it, a run of
+one COPY packet that is rung within microseconds of the next run on the same
+queue can wedge the copy engine. Even chunks do this whenever two chunks of one
+destination are elected together; on #1083 without the fix, 70B M=2048 with
+`--chunks 8` hung in 2 of 2 launches. The `before` and `relaxed` arms run even
+chunks, so the measurement applied the fix. The wave rule elects one chunk per
+destination per wave; without the fix it ran without a hang: 10 s per cell at
+70B (P=8) and M3 dense (P=4), M=2048-8192, and two launches of 60 s each at 70B
+M=2048 and 4096 and M3 dense M=2048.
+
+With the fix, one launch of the P=4 sweep stopped making progress in
+`M3 dense M=4096 c8` with the relaxed counter and was ended by its timeout after
+70 minutes; the cause was not diagnosed. That arm then completed in four fresh
+launches of 20 s each, as did `c8 acq_rel` (four) and the wave rule (two), and
+the resumed sweep finished.
+
 ## Reading the tables
 
 **Fusing wins in all eight cells, and the margin grows with sequence length
@@ -233,7 +342,8 @@ the fused kernel alone (`--phase-split` compute) is 3.5% above `gemm-only` at
 70B is within 1% between `c4` and `c8` at M=8192 and prefers `c4` at M=2048.
 Each chunk is a run of row tiles, so at 256x256 `c8` at M=2048 is one row tile
 per chunk; going further cannot start the first PUT earlier, because a chunk
-cannot complete before the GEMM wave that computes it does.
+cannot complete before the GEMM wave that computes it does. The op now cuts one
+chunk per wave instead (above).
 
 **RCCL is last in every cell**, 23–41% behind the best fused path and 6–29%
 behind `split-sdma`. That comparison is clean: `split-rccl` and `split-sdma`
@@ -321,6 +431,14 @@ HIP_VISIBLE_DEVICES=0,1,2,3 MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
 
 # the mode/chunk sweep at one shape
 python benchmark/cco/flydsl/gemm_a2a/sweep_a2a.py --out sweep.jsonl
+
+# the wave rule and the relaxed counter against the earlier defaults
+MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
+  python -m torch.distributed.run --standalone --nproc_per_node=8 \
+  benchmark/cco/flydsl/gemm_a2a/sweep_inproc.py --suite models --arms ab --out ab8.jsonl
+HIP_VISIBLE_DEVICES=0,1,2,3 MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
+  python -m torch.distributed.run --standalone --nproc_per_node=4 \
+  benchmark/cco/flydsl/gemm_a2a/sweep_inproc.py --suite minimax --arms ab --out ab4.jsonl
 ```
 
 `sweep_inproc.py` skips the rows its `--out` already holds, so a sweep that was

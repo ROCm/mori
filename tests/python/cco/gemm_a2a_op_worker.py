@@ -136,6 +136,9 @@ def case_correct(op, rank, world, n, k, quant):
     return {
         "checks": out,
         "counters_left": left,
+        # The chunks each M ran with: the wave rule's plan, or [] for even ones.
+        "plans": {str(m): list(op.chunk_plan_for(m)) for m in op._shape_slot},
+        "chunks": {str(m): op.chunks_for(m) for m in op._shape_slot},
         "ok": all(w < TOL for *_, w in out) and left == 0,
     }
 
@@ -221,28 +224,47 @@ def main() -> int:
     m_max = 2048
     # "all": every case but reject, an op each, keyed case/mode[/quant|/no-credit].
     # reject stays a launch of its own: it needs the communicator's first dev-comm.
+    # The op's defaults run the wave rule's chunks and the relaxed counter;
+    # correct/fused/ptpc/even runs the earlier even chunks and acq_rel counter.
     if args.case == "all":
-        runs = [("self_test", "fused", "ptpc", False, "self_test")]
+        runs = [("self_test", "fused", "ptpc", False, "self_test", {})]
         runs += [
-            ("correct", mode, quant, False, f"correct/{mode}/{quant}")
+            ("correct", mode, quant, False, f"correct/{mode}/{quant}", {})
             for mode in ("fused", "split")
             for quant in ("ptpc", "mxfp8")
         ]
         runs += [
-            ("race", mode, "ptpc", nc, f"race/{mode}" + ("/no-credit" if nc else ""))
+            (
+                "correct",
+                "fused",
+                "ptpc",
+                False,
+                "correct/fused/ptpc/even",
+                {"chunk_rule": "even", "ctr_order": "acq_rel"},
+            )
+        ]
+        runs += [
+            (
+                "race",
+                mode,
+                "ptpc",
+                nc,
+                f"race/{mode}" + ("/no-credit" if nc else ""),
+                {},
+            )
             for mode in ("fused", "split")
             for nc in (False, True)
         ]
     else:
-        runs = [(args.case, args.mode, args.quant, args.no_credit, args.case)]
+        runs = [(args.case, args.mode, args.quant, args.no_credit, args.case, {})]
     wb = max(
         GemmA2AOp.window_bytes_for(world, n=args.n, m_max=m_max, quant=quant)
-        for _, _, quant, _, _ in runs
+        for _, _, quant, _, _, _ in runs
     )
     vmm = (len(runs) + 1) * wb + (256 << 20)
     results = []
     with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
-        for case, mode, quant, no_credit, key in runs:
+        for case, mode, quant, no_credit, key, kw in runs:
             if case == "reject":
                 results.append((key, case_reject(comm, args.n, args.k)))
                 continue
@@ -254,6 +276,7 @@ def main() -> int:
                 quant=quant,
                 mode=mode,
                 war_credit=not no_credit,
+                **kw,
             ) as op:
                 if case == "self_test":
                     op.self_test()

@@ -270,12 +270,17 @@ def compile_fused_gemm_a2a(
     emit_put: bool = True,
     stamp_off: int = 0,
     war_credit: bool = True,
+    ctr_order: str = "monotonic",
 ):
     """The GEMM with its C staged per destination and pushed by the copy engines.
 
     ``fuse=True`` posts each chunk's put from the epilogue once its last tile is
     stored; ``fuse=False`` is the same staging GEMM without the puts, which the
     split path follows with the scatter kernel.
+
+    ``ctr_order`` is the memory ordering of the chunk counter's increment (fused
+    path; see the epilogue). ``acq_rel`` was the ordering before ``monotonic``
+    and is kept for comparison.
 
     ``war_credit`` (fused SDMA path) posts this rank's credit to every peer at
     kernel entry and has each put wait for its destination's credit, so a push
@@ -314,6 +319,8 @@ def compile_fused_gemm_a2a(
         raise ValueError(f"staging_store must be buffer or copy, got {staging_store!r}")
     if quant not in ("ptpc", "blockscale", "mxfp8"):
         raise ValueError(f"quant must be ptpc, blockscale or mxfp8, got {quant!r}")
+    if ctr_order not in ("monotonic", "acq_rel"):
+        raise ValueError(f"ctr_order must be monotonic or acq_rel, got {ctr_order!r}")
     if (BLOCK_M, BLOCK_N) != (cfg.block_m, cfg.block_n):
         raise ValueError(
             f"tile ({BLOCK_M}, {BLOCK_N}) disagrees with the config's "
@@ -405,7 +412,8 @@ def compile_fused_gemm_a2a(
         f"c{chunks}{'p' + '_'.join(map(str, chunk_sizes)) if uneven else ''}"
         f"q{sdma_queues}{'S' if self_to_recv else 'A'}"
         f"{'p' if emit_put else 'x'}"
-        f"{'_ts' if stamp_off else ''}{'' if credit or not fuse else '_nc'}_r{rank}"
+        f"{'_ts' if stamp_off else ''}{'' if credit or not fuse else '_nc'}"
+        f"{'_ar' if fuse and ctr_order == 'acq_rel' else ''}_r{rank}"
     )
 
     @fx.struct
@@ -924,10 +932,17 @@ def compile_fused_gemm_a2a(
                 c_bytes = fx.Int64(chunk_bytes)
             slot = dest * fx.Int32(chunks) + chunk
             ctr = signal_ptr(ctr_base + fx.Int64(slot) * fx.Int64(4))
-            # acq_rel, matching gemm_ar's default rather than
-            # _compat's "monotonic": the election has to order
-            # against the stores the fence above published.
-            seq = fx.Int32(atomic_add_u32(ctr, 1, ordering="acq_rel")) + fx.Int32(1)
+            # Relaxed (`monotonic`) by default. The release is the system
+            # fence above: thread 0 issued it after `wait_barrier(0)` and is
+            # the thread incrementing here, so the whole block's stores are
+            # written back before its increment, in program order. The
+            # elected thread reads none of the counted tiles -- the copy
+            # engine does, after the doorbell this thread rings once its
+            # increment has returned -- so it needs no acquire either.
+            # `acq_rel` wraps the RMW in its own `buffer_wbl2` / `buffer_inv`
+            # on every block, a second writeback after the fence's; it cost
+            # 1.0-3.6% at P=8 and 0.3-1.6% at P=4 (README).
+            seq = fx.Int32(atomic_add_u32(ctr, 1, ordering=ctr_order)) + fx.Int32(1)
             # The c_tiles-th arrival is the chunk's last tile this call. It
             # puts the counter back to zero for the next call -- every one of
             # this call's increments has already landed, and the next call's

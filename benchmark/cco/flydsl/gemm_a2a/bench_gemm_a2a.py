@@ -77,7 +77,7 @@ from mori.ops.gemm_a2a import (
     preshuffle_b,
 )
 from mori.ops.gemm_a2a import timeline
-from mori.ops.gemm_a2a.layout import default_block_m
+from mori.ops.gemm_a2a.layout import default_block_m, waves_chunk_plan
 from mori.ops.gemm_a2a.kernels_fused import (
     compile_fused_gemm_a2a,
     compile_gemm_local,
@@ -345,6 +345,14 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     if needs_sdma and args.chunk_plan:
         plan = tuple(int(t) for t in args.chunk_plan.split(","))
         chunks = len(plan)
+    elif args.mode == "fused-sdma" and args.chunk_rule == "waves":
+        # GemmA2AOp's default: one chunk per GEMM wave.
+        plan = waves_chunk_plan(
+            args.m // args.block_m,
+            args.n // args.block_n,
+            torch.cuda.get_device_properties(local_rank).multi_processor_count,
+        )
+        chunks = len(plan)
     cfg = a2a_config(
         world_size=world_size,
         m=args.m,
@@ -456,6 +464,7 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             stamp_off=stamp_off,
             war_credit=not args.no_war_credit,
             emit_put=not args.no_put,
+            ctr_order=args.ctr_order,
         )
     else:
         gemm = compile_gemm_local(
@@ -690,6 +699,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "block_m": args.block_m,
             "chunks": chunks,
             "chunk_plan": list(cfg.chunk_tiles) if needs_sdma else [],
+            "chunk_rule": args.chunk_rule,
+            "ctr_order": args.ctr_order,
             "us": max(g["us"] for g in gathered),
             "rel_l2": rel_l2,
             "validated": all(g["ok"] for g in gathered),
@@ -751,6 +762,20 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="row tiles per chunk, comma-separated, e.g. 1,3,8,3,1; must sum to "
         "m/block_m and overrides --chunks",
+    )
+    p.add_argument(
+        "--chunk-rule",
+        choices=("", "waves"),
+        default="",
+        help="waves: one chunk per GEMM wave (layout.waves_chunk_plan), "
+        "GemmA2AOp's default; fused-sdma only, overrides --chunks but not "
+        "--chunk-plan",
+    )
+    p.add_argument(
+        "--ctr-order",
+        choices=("monotonic", "acq_rel"),
+        default="monotonic",
+        help="the chunk counter's ordering; acq_rel is the earlier default",
     )
     p.add_argument("--staging-store", choices=("buffer", "copy"), default="buffer")
     p.add_argument("--sdma-queues", type=int, default=1)
