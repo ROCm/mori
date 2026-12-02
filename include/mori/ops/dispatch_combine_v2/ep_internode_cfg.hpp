@@ -189,6 +189,9 @@ struct EpInterNodeKernelCfg {
   // Cross-node flags and barriers as RDMA WRITEs instead of atomics (MORI_EP_DISABLE_RDMA_ATOMICS),
   // for NICs whose atomics cannot target GPU memory. Op-wide.
   bool noRdmaAtomics{false};
+  // Cross-node ops through ccoProxy (host proxy threads post the WRs) instead of ccoGda
+  // (MORI_EP_V2_PROXY). The DevComm must carry at least numQpToDrain MPSC proxy queues. Op-wide.
+  bool useProxy{false};
   // The cco window is uncached (ccoWindowUncached), so stores to it bypass L2 and a combine relay
   // only waits for its staging stores before counting them, instead of writing back L2. Combine
   // passes only.
@@ -236,13 +239,14 @@ inline void VisitFields(Self& cfg, const EpInterNodeKernelCfg& defaults, Visit&&
   MORI_FIELD(quantType);
   MORI_FIELD(combineLoadFirst);
   MORI_FIELD(noRdmaAtomics);
+  MORI_FIELD(useProxy);
   MORI_FIELD(windowUncached);
   MORI_FIELD(combineQGroup);
 #undef MORI_FIELD
 }
 
 MORI_JIT_ASSERT_FIELD_COUNT(
-    EpInterNodeKernelCfg, 17,
+    EpInterNodeKernelCfg, 18,
     "added an EpInterNodeKernelCfg field -- update VisitFields(EpInterNodeKernelCfg) "
     "too, or the kernel silently compiles against its default");
 

@@ -172,12 +172,31 @@ __device__ __forceinline__ ::mori::cco::ccoGda_WindowSignalAdd EpInterNodeFlagAd
                                              EpInterNodeOffset(flag, flagOffset), value};
 }
 
+// ── the proxy transport (kConfig.useProxy) ──────────────────────────────────
+//
+// Every shim below takes UseProxy. With it set, the same op goes to
+// ccoProxy<ccoProxyMpsc> instead of ccoGda: the kernel pushes a descriptor and a
+// host proxy thread posts the WR. qpId picks the MPSC queue, and each queue owns
+// one RC QP per peer, so ops on one qpId still reach a peer in issue order -- the
+// data-before-flag guarantee the chunk protocol relies on. MPSC, not SPSC, because
+// every call site is thread-scope under divergence (ccoCoopThread). The proxy has
+// no defaults for the action or the Coop, so both are always spelled out.
+using EpInterNodeProxy = ::mori::cco::ccoProxy<::mori::cco::ccoProxyMpsc>;
+
+// AsyncLL calls AtomicAdd, Put and Quiet without UseProxy and stays on GDA.
+template <bool UseProxy = false>
 __device__ __forceinline__ void EpInterNodeAtomicAdd(const ::mori::cco::ccoDevComm& comm,
                                                      const EpInterNodeRegion dst, size_t dstOffset,
                                                      uint64_t value, int pe, int qpId = 0) {
-  ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
-  gda.template signal<::mori::cco::CCO_TEAM_WORLD>(pe, EpInterNodeFlagAdd(dst, dstOffset, value),
-                                                   ::mori::cco::ccoCoopThread{});
+  if constexpr (UseProxy) {
+    EpInterNodeProxy proxy{comm, qpId};
+    proxy.template signal<::mori::cco::CCO_TEAM_WORLD>(
+        pe, EpInterNodeFlagAdd(dst, dstOffset, value), ::mori::cco::ccoCoopThread{});
+  } else {
+    ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
+    gda.template signal<::mori::cco::CCO_TEAM_WORLD>(pe, EpInterNodeFlagAdd(dst, dstOffset, value),
+                                                     ::mori::cco::ccoCoopThread{});
+  }
 }
 
 // RDMA write with the flag atomic fused into the same reservation. The ordering
@@ -201,19 +220,29 @@ __device__ __forceinline__ void EpInterNodeAtomicAdd(const ::mori::cco::ccoDevCo
 // from the leader lane either way -- the shape the deduplication call site
 // depends on, since its active lanes carry the same flag slot and the same
 // value.
+template <bool UseProxy>
 __device__ __forceinline__ void EpInterNodePutSignal(const ::mori::cco::ccoDevComm& comm,
                                                      const EpInterNodeRegion dst, size_t dstOffset,
                                                      const EpInterNodeRegion src, size_t srcOffset,
                                                      size_t bytes, const EpInterNodeRegion signal,
                                                      size_t signalOffset, uint64_t signalValue,
                                                      int pe, int qpId) {
-  ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
-  gda.template put<::mori::cco::CCO_TEAM_WORLD, ::mori::cco::ccoGdaThreadAggregate>(
-      pe, EpInterNodeWindow(dst), EpInterNodeOffset(dst, dstOffset), EpInterNodeWindow(src),
-      EpInterNodeOffset(src, srcOffset), bytes,
-      EpInterNodeFlagAdd(signal, signalOffset, signalValue), ::mori::cco::ccoCoopThread{});
+  if constexpr (UseProxy) {
+    EpInterNodeProxy proxy{comm, qpId};
+    proxy.template put<::mori::cco::CCO_TEAM_WORLD, ::mori::cco::ccoGdaThreadAggregate>(
+        pe, EpInterNodeWindow(dst), EpInterNodeOffset(dst, dstOffset), EpInterNodeWindow(src),
+        EpInterNodeOffset(src, srcOffset), bytes,
+        EpInterNodeFlagAdd(signal, signalOffset, signalValue), ::mori::cco::ccoCoopThread{});
+  } else {
+    ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
+    gda.template put<::mori::cco::CCO_TEAM_WORLD, ::mori::cco::ccoGdaThreadAggregate>(
+        pe, EpInterNodeWindow(dst), EpInterNodeOffset(dst, dstOffset), EpInterNodeWindow(src),
+        EpInterNodeOffset(src, srcOffset), bytes,
+        EpInterNodeFlagAdd(signal, signalOffset, signalValue), ::mori::cco::ccoCoopThread{});
+  }
 }
 
+template <bool UseProxy = false>
 __device__ __forceinline__ void EpInterNodePut(const ::mori::cco::ccoDevComm& comm,
                                                const EpInterNodeRegion dst, size_t dstOffset,
                                                const EpInterNodeRegion src, size_t srcOffset,
@@ -221,11 +250,19 @@ __device__ __forceinline__ void EpInterNodePut(const ::mori::cco::ccoDevComm& co
   // Nothing to send; mlx5 also reads a zero byte_count as 2^31 and errors the QP.
   if (bytes == 0) return;
   if ((threadIdx.x & (warpSize - 1)) != 0) return;
-  ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
-  gda.template put<::mori::cco::CCO_TEAM_WORLD, ::mori::cco::ccoGdaThreadIndependent>(
-      pe, EpInterNodeWindow(dst), EpInterNodeOffset(dst, dstOffset), EpInterNodeWindow(src),
-      EpInterNodeOffset(src, srcOffset), bytes, ::mori::cco::ccoGda_NoSignal{},
-      ::mori::cco::ccoCoopThread{});
+  if constexpr (UseProxy) {
+    EpInterNodeProxy proxy{comm, qpId};
+    proxy.template put<::mori::cco::CCO_TEAM_WORLD, ::mori::cco::ccoGdaThreadIndependent>(
+        pe, EpInterNodeWindow(dst), EpInterNodeOffset(dst, dstOffset), EpInterNodeWindow(src),
+        EpInterNodeOffset(src, srcOffset), bytes, ::mori::cco::ccoGda_NoSignal{},
+        ::mori::cco::ccoCoopThread{});
+  } else {
+    ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
+    gda.template put<::mori::cco::CCO_TEAM_WORLD, ::mori::cco::ccoGdaThreadIndependent>(
+        pe, EpInterNodeWindow(dst), EpInterNodeOffset(dst, dstOffset), EpInterNodeWindow(src),
+        EpInterNodeOffset(src, srcOffset), bytes, ::mori::cco::ccoGda_NoSignal{},
+        ::mori::cco::ccoCoopThread{});
+  }
 }
 
 // Atomic-free counterparts (kConfig.noRdmaAtomics), for NICs whose RDMA atomics cannot target GPU
@@ -233,33 +270,50 @@ __device__ __forceinline__ void EpInterNodePut(const ::mori::cco::ccoDevComm& co
 // and its owner zeroes it before the next round, so the add always lands on zero. The flag
 // goes on the same QP after the data: RC executes them in order, so it lands last as long as the
 // NIC's writes reach GPU memory in that order (this mode refuses relaxed ordering).
+template <bool UseProxy>
 __device__ __forceinline__ void EpInterNodeWriteValue(const ::mori::cco::ccoDevComm& comm,
                                                       const EpInterNodeRegion dst, size_t dstOffset,
                                                       uint64_t value, int pe, int qpId = 0) {
-  ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
-  gda.template putValue<::mori::cco::CCO_TEAM_WORLD>(pe, EpInterNodeWindow(dst),
-                                                     EpInterNodeOffset(dst, dstOffset), value);
+  if constexpr (UseProxy) {
+    EpInterNodeProxy proxy{comm, qpId};
+    proxy.template putValue<::mori::cco::CCO_TEAM_WORLD>(
+        pe, EpInterNodeWindow(dst), EpInterNodeOffset(dst, dstOffset), value,
+        ::mori::cco::ccoGda_NoSignal{}, ::mori::cco::ccoCoopThread{});
+  } else {
+    ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
+    gda.template putValue<::mori::cco::CCO_TEAM_WORLD>(pe, EpInterNodeWindow(dst),
+                                                       EpInterNodeOffset(dst, dstOffset), value);
+  }
 }
 
 // Same reservation shape as EpInterNodePutSignal for the data; the group leader then posts the
 // flag in a second reservation, so it lands behind every lane's write on this QP.
+template <bool UseProxy>
 __device__ __forceinline__ void EpInterNodePutThenWrite(
     const ::mori::cco::ccoDevComm& comm, const EpInterNodeRegion dst, size_t dstOffset,
     const EpInterNodeRegion src, size_t srcOffset, size_t bytes, const EpInterNodeRegion signal,
     size_t signalOffset, uint64_t signalValue, int pe, int qpId) {
-  ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
-  gda.template put<::mori::cco::CCO_TEAM_WORLD, ::mori::cco::ccoGdaThreadAggregate>(
-      pe, EpInterNodeWindow(dst), EpInterNodeOffset(dst, dstOffset), EpInterNodeWindow(src),
-      EpInterNodeOffset(src, srcOffset), bytes, ::mori::cco::ccoGda_NoSignal{},
-      ::mori::cco::ccoCoopThread{});
+  if constexpr (UseProxy) {
+    EpInterNodeProxy proxy{comm, qpId};
+    proxy.template put<::mori::cco::CCO_TEAM_WORLD, ::mori::cco::ccoGdaThreadAggregate>(
+        pe, EpInterNodeWindow(dst), EpInterNodeOffset(dst, dstOffset), EpInterNodeWindow(src),
+        EpInterNodeOffset(src, srcOffset), bytes, ::mori::cco::ccoGda_NoSignal{},
+        ::mori::cco::ccoCoopThread{});
+  } else {
+    ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
+    gda.template put<::mori::cco::CCO_TEAM_WORLD, ::mori::cco::ccoGdaThreadAggregate>(
+        pe, EpInterNodeWindow(dst), EpInterNodeOffset(dst, dstOffset), EpInterNodeWindow(src),
+        EpInterNodeOffset(src, srcOffset), bytes, ::mori::cco::ccoGda_NoSignal{},
+        ::mori::cco::ccoCoopThread{});
+  }
   const uint64_t active = __ballot(1);
   if (static_cast<int>(threadIdx.x & (warpSize - 1)) ==
       __ffsll(static_cast<unsigned long long>(active)) - 1) {
-    EpInterNodeWriteValue(comm, signal, signalOffset, signalValue, pe, qpId);
+    EpInterNodeWriteValue<UseProxy>(comm, signal, signalOffset, signalValue, pe, qpId);
   }
 }
 
-template <bool NoRdmaAtomics>
+template <bool NoRdmaAtomics, bool UseProxy>
 __device__ __forceinline__ void EpInterNodeChunkPut(const ::mori::cco::ccoDevComm& comm,
                                                     const EpInterNodeRegion dst, size_t dstOffset,
                                                     const EpInterNodeRegion src, size_t srcOffset,
@@ -267,22 +321,22 @@ __device__ __forceinline__ void EpInterNodeChunkPut(const ::mori::cco::ccoDevCom
                                                     size_t signalOffset, uint64_t signalValue,
                                                     int pe, int qpId) {
   if constexpr (NoRdmaAtomics) {
-    EpInterNodePutThenWrite(comm, dst, dstOffset, src, srcOffset, bytes, signal, signalOffset,
-                            signalValue, pe, qpId);
+    EpInterNodePutThenWrite<UseProxy>(comm, dst, dstOffset, src, srcOffset, bytes, signal,
+                                      signalOffset, signalValue, pe, qpId);
   } else {
-    EpInterNodePutSignal(comm, dst, dstOffset, src, srcOffset, bytes, signal, signalOffset,
-                         signalValue, pe, qpId);
+    EpInterNodePutSignal<UseProxy>(comm, dst, dstOffset, src, srcOffset, bytes, signal,
+                                   signalOffset, signalValue, pe, qpId);
   }
 }
 
-template <bool NoRdmaAtomics>
+template <bool NoRdmaAtomics, bool UseProxy>
 __device__ __forceinline__ void EpInterNodeCountSignal(const ::mori::cco::ccoDevComm& comm,
                                                        const EpInterNodeRegion dst,
                                                        size_t dstOffset, uint64_t value, int pe) {
   if constexpr (NoRdmaAtomics) {
-    EpInterNodeWriteValue(comm, dst, dstOffset, value, pe);
+    EpInterNodeWriteValue<UseProxy>(comm, dst, dstOffset, value, pe);
   } else {
-    EpInterNodeAtomicAdd(comm, dst, dstOffset, value, pe);
+    EpInterNodeAtomicAdd<UseProxy>(comm, dst, dstOffset, value, pe);
   }
 }
 
@@ -297,10 +351,27 @@ __device__ __forceinline__ constexpr int EpInterNodeOpQps() {
 
 // Drains one stripe: flush(peer) only polls the QP belonging to its own
 // context, so each QP a peer was sent on has to be flushed separately.
+// On the proxy, flush(peer) waits for every peer of the queue, a superset of what GDA drains.
+template <bool UseProxy = false>
 __device__ __forceinline__ void EpInterNodeQuiet(const ::mori::cco::ccoDevComm& comm, int pe,
                                                  int qpId) {
-  ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
-  gda.template flush<::mori::cco::CCO_TEAM_WORLD>(pe, ::mori::cco::ccoCoopWarp{});
+  if constexpr (UseProxy) {
+    EpInterNodeProxy proxy{comm, qpId};
+    proxy.template flush<::mori::cco::CCO_TEAM_WORLD>(pe, ::mori::cco::ccoCoopWarp{});
+  } else {
+    ::mori::cco::ccoGda<kEpInterNodeProvider> gda{comm, qpId};
+    gda.template flush<::mori::cco::CCO_TEAM_WORLD>(pe, ::mori::cco::ccoCoopWarp{});
+  }
+}
+
+// The QP sets (GDA contexts) or MPSC queues the op was allocated.
+template <bool UseProxy>
+__device__ __forceinline__ int EpInterNodeAllocatedQps(const ::mori::cco::ccoDevComm& comm) {
+  if constexpr (UseProxy) {
+    return comm.proxy.numMpscQueues;
+  } else {
+    return comm.ibgda.numQpPerPe;
+  }
 }
 
 // Spin on a local symmetric slot until a peer publishes a positive value. No
@@ -631,7 +702,7 @@ inline __device__ void DispatchInterNodeSend(EpDispatchCombineArgs& args,
         if (count > 0) {
           size_t stagingTokOffset = tokenId * xferBytes;
           int qpId = (tokenId / warpSize) % config.numQpPerPe;
-          EpInterNodeChunkPut<kConfig.noRdmaAtomics>(
+          EpInterNodeChunkPut<kConfig.noRdmaAtomics, kConfig.useProxy>(
               comm, args.reg(args.offDispatchInp), remoteIdx * xferBytes,
               args.reg(args.offDispatchStaging), stagingTokOffset, count * xferBytes,
               args.reg(args.offChunkFlag), (myNode * maxChunkNum + flagSlotId) * sizeof(uint64_t),
@@ -660,7 +731,7 @@ inline __device__ void DispatchInterNodeSend(EpDispatchCombineArgs& args,
       int proxyPe = laneId * config.gpuPerNode + (myPe % config.gpuPerNode);
       index_t numTokenSignal =
           core::AtomicLoadRelaxed(args.blockFlagCounter + laneId) * warpSize + 1;
-      EpInterNodeCountSignal<kConfig.noRdmaAtomics>(comm, args.reg(args.offNodeRecvTokenNum),
+      EpInterNodeCountSignal<kConfig.noRdmaAtomics, kConfig.useProxy>(comm, args.reg(args.offNodeRecvTokenNum),
                                                     myNode * sizeof(uint64_t), numTokenSignal,
                                                     proxyPe);
     }
@@ -698,7 +769,7 @@ inline __device__ void DispatchInterNodeLLSend(EpDispatchCombineArgs& args,
         const size_t stagingOffset = tokenId * xferBytes;
         const int pieceTokens = DispatchPieceTokens<kConfig>(tokenNum);
         // Piece 0, the whole chunk with RDMA atomics, carries the chunk flag.
-        EpInterNodeChunkPut<kConfig.noRdmaAtomics>(
+        EpInterNodeChunkPut<kConfig.noRdmaAtomics, kConfig.useProxy>(
             comm, args.reg(args.offDispatchInp), remoteOffset, args.reg(args.offDispatchStaging),
             stagingOffset, std::min(pieceTokens, tokenNum) * xferBytes, args.reg(args.offChunkFlag),
             (myNode * maxChunkNum + chunk) * sizeof(uint64_t), tokenNum + 1, proxyPe,
@@ -707,7 +778,7 @@ inline __device__ void DispatchInterNodeLLSend(EpDispatchCombineArgs& args,
           const uint64_t tag = DispatchPieceTag(args.crossDeviceBarrierFlag);
           for (int first = pieceTokens, piece = 1; first < tokenNum;
                first += pieceTokens, piece++) {
-            EpInterNodePutThenWrite(
+            EpInterNodePutThenWrite<kConfig.useProxy>(
                 comm, args.reg(args.offDispatchInp), remoteOffset + first * xferBytes,
                 args.reg(args.offDispatchStaging), stagingOffset + first * xferBytes,
                 std::min(pieceTokens, tokenNum - first) * xferBytes, args.reg(args.offChunkFlag),
@@ -719,7 +790,7 @@ inline __device__ void DispatchInterNodeLLSend(EpDispatchCombineArgs& args,
         // chunk sends its token count, so no barrier over every RDMA warp is needed.
         const int posted = atomicAdd(args.blockFlagCounter + i, 1) + 1;
         if (posted == totalChunkNum) {
-          EpInterNodeCountSignal<kConfig.noRdmaAtomics>(
+          EpInterNodeCountSignal<kConfig.noRdmaAtomics, kConfig.useProxy>(
               comm, args.reg(args.offNodeRecvTokenNum), myNode * sizeof(uint64_t),
               static_cast<uint64_t>(posted) * warpSize + 1, proxyPe);
         }
@@ -741,7 +812,7 @@ inline __device__ void DispatchInterNodeLLSend(EpDispatchCombineArgs& args,
   // Nothing to post: the count (zero chunks) still has to reach every remote node.
   if (totalChunkNum == 0 && globalWarpId == 0 && laneId < nNodes && laneId != myNode) {
     int proxyPe = laneId * config.gpuPerNode + (myPe % config.gpuPerNode);
-    EpInterNodeCountSignal<kConfig.noRdmaAtomics>(comm, args.reg(args.offNodeRecvTokenNum),
+    EpInterNodeCountSignal<kConfig.noRdmaAtomics, kConfig.useProxy>(comm, args.reg(args.offNodeRecvTokenNum),
                                                   myNode * sizeof(uint64_t), 1, proxyPe);
   }
 }
@@ -1149,11 +1220,12 @@ inline __device__ void DispatchSync(EpDispatchCombineArgs& args,
   // Drain every QP any kernel of this op may send on (a combine may have used more
   // than this dispatch), capped by the allocation; one (remote node, QP) per warp.
   // Skip the local node: under RAIL its endpoint is null and flush() would fault.
-  const int drainQps = min(EpInterNodeOpQps<kConfig>(), comm.ibgda.numQpPerPe);
+  const int drainQps =
+      min(EpInterNodeOpQps<kConfig>(), EpInterNodeAllocatedQps<kConfig.useProxy>(comm));
   for (int pair = globalWarpId; pair < (nNodes - 1) * drainQps; pair += globalWarpNum) {
     int node = (myNode + 1 + pair / drainQps) % nNodes;
     int proxyPe = node * config.gpuPerNode + (myPe % config.gpuPerNode);
-    EpInterNodeQuiet(comm, proxyPe, pair % drainQps);
+    EpInterNodeQuiet<kConfig.useProxy>(comm, proxyPe, pair % drainQps);
   }
 }
 
@@ -1381,12 +1453,14 @@ inline __device__ void CombineInterNodeBarrier(EpDispatchCombineArgs& args,
   // its own wait on a third node, so post-then-wait per pair deadlocks around the ring.
   for (int p = globalWarpId; p < pairs; p += stride) {
     if constexpr (kConfig.noRdmaAtomics) {
-      EpInterNodeWriteValue(comm, args.reg(args.offCrossDeviceBarrier),
-                            CombineBarrierQpSlot<kConfig>(args.rank, p % kQps) * sizeof(uint64_t),
-                            barrierFlag, proxyPeOf(p), p % kQps);
+      EpInterNodeWriteValue<kConfig.useProxy>(
+          comm, args.reg(args.offCrossDeviceBarrier),
+          CombineBarrierQpSlot<kConfig>(args.rank, p % kQps) * sizeof(uint64_t), barrierFlag,
+          proxyPeOf(p), p % kQps);
     } else {
-      EpInterNodeAtomicAdd(comm, args.reg(args.offCrossDeviceBarrier), args.rank * sizeof(uint64_t),
-                           CombineBarrierMarker(p % kQps, kQps), proxyPeOf(p), p % kQps);
+      EpInterNodeAtomicAdd<kConfig.useProxy>(
+          comm, args.reg(args.offCrossDeviceBarrier), args.rank * sizeof(uint64_t),
+          CombineBarrierMarker(p % kQps, kQps), proxyPeOf(p), p % kQps);
     }
   }
   uint64_t* localBarrierPtr = args.reg(args.offCrossDeviceBarrier)->template GetAs<uint64_t*>();
@@ -1765,7 +1839,7 @@ __forceinline__ __device__ void CombineInterNodeTyped(EpDispatchCombineArgs& arg
               }
               int proxyPe = node * config.gpuPerNode + (myPe % config.gpuPerNode);
               int qpId = k % config.numQpPerPe;
-              EpInterNodePut(
+              EpInterNodePut<kConfig.useProxy>(
                   comm, args.reg(args.offStaging),
                   SendBufSlotOffset(config, myNode + nNodes, startTokenIdx) * tokCombXferBytes,
                   args.reg(args.offStaging),
@@ -1898,11 +1972,11 @@ __forceinline__ __device__ void CombineInterNodeLLTyped(EpDispatchCombineArgs& a
         if (laneId == 0) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         int proxyPe = node * config.gpuPerNode + (myPe % config.gpuPerNode);
         int qpId = (k + piece) % config.numQpPerPe;
-        EpInterNodePut(comm, args.reg(args.offStaging),
-                       SendBufSlotOffset(config, myNode + nNodes, pieceStart) * tokCombXferBytes,
-                       args.reg(args.offStaging),
-                       SendBufSlotOffset(config, node, pieceStart) * tokCombXferBytes,
-                       pieceCount * tokCombXferBytes, proxyPe, qpId);
+        EpInterNodePut<kConfig.useProxy>(
+            comm, args.reg(args.offStaging),
+            SendBufSlotOffset(config, myNode + nNodes, pieceStart) * tokCombXferBytes,
+            args.reg(args.offStaging), SendBufSlotOffset(config, node, pieceStart) * tokCombXferBytes,
+            pieceCount * tokCombXferBytes, proxyPe, qpId);
         if (laneId == 0) core::AtomicStoreRelaxedSystem(pieceDone, index_t{0});
       }
     }

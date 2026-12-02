@@ -490,6 +490,74 @@ def _rdma_atomics_disabled():
     return value.lower() not in ("", "0", "false", "off", "no")
 
 
+def _proxy_enabled():
+    """MORI_EP_V2_PROXY: cross-node ops through ccoProxy instead of ccoGda (kConfig.useProxy)."""
+    value = os.environ.get("MORI_EP_V2_PROXY", "")
+    return value.lower() not in ("", "0", "false", "off", "no")
+
+
+def _env_int(name, default):
+    value = os.environ.get(name, "")
+    return int(value) if value else default
+
+
+def _physical_cores(cpus):
+    """One CPU per physical core of `cpus`, highest first, without CPU 0's core."""
+    by_core = {}
+    for cpu in cpus:
+        topo = f"/sys/devices/system/cpu/cpu{cpu}/topology"
+        try:
+            with open(f"{topo}/physical_package_id") as f:
+                pkg = int(f.read())
+            with open(f"{topo}/core_id") as f:
+                core = int(f.read())
+        except OSError:
+            pkg, core = 0, cpu
+        by_core.setdefault((pkg, core), []).append(cpu)
+    firsts = [min(group) for group in by_core.values() if 0 not in group]
+    return sorted(firsts, reverse=True)
+
+
+def _device_numa_node(dev):
+    props = torch.cuda.get_device_properties(dev)
+    bdf = (
+        f"{getattr(props, 'pci_domain_id', 0):04x}:{props.pci_bus_id:02x}:"
+        f"{props.pci_device_id:02x}.0"
+    )
+    try:
+        with open(f"/sys/bus/pci/devices/{bdf}/numa_node") as f:
+            return int(f.read())
+    except OSError:
+        return -1
+
+
+def _proxy_cpus(threads):
+    """MORI_CCO_PROXY_CPUS for this rank: `threads` GPU-local physical cores, disjoint from
+    the other local ranks'. cco's own default starts every rank at the same core."""
+    dev = torch.cuda.current_device()
+    numa = _device_numa_node(dev)
+    allowed = os.sched_getaffinity(0)
+    cpus = allowed
+    if numa >= 0:
+        try:
+            with open(f"/sys/devices/system/node/node{numa}/cpulist") as f:
+                cpulist = f.read().strip()
+            node_cpus = set()
+            for part in cpulist.split(","):
+                lo, _, hi = part.partition("-")
+                node_cpus.update(range(int(lo), int(hi or lo) + 1))
+            cpus = node_cpus & allowed
+        except OSError:
+            pass
+    cores = _physical_cores(cpus)
+    if not cores:
+        return None
+    # This rank's index among the local GPUs on its NUMA node.
+    slot = sum(1 for d in range(dev) if numa < 0 or _device_numa_node(d) == numa)
+    picked = [cores[(slot * threads + t) % len(cores)] for t in range(threads)]
+    return ",".join(str(c) for c in picked)
+
+
 def _relaxed_ordering_enabled():
     """MORI_IB_ENABLE_RELAXED_ORDERING as rdma.cpp reads it: exactly the value 1."""
     try:
@@ -533,6 +601,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         ).multi_processor_count
         # Compiled into the v2 / v2_ll plans (kConfig.noRdmaAtomics).
         self._no_rdma_atomics = _rdma_atomics_disabled()
+        # Compiled into the v2 / v2_ll plans (kConfig.useProxy); _make_dev_comm reads the same env.
+        self._use_proxy = _proxy_enabled()
         # Whether cco allocated its windows uncached, so a combine relay's staging stores bypass
         # L2 (kConfig.windowUncached); the kernel also requires gfx942/gfx950 for that.
         from mori.cco import cco as _cco
@@ -824,6 +894,20 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             requirements.sdma_queue_count = _asyncll_sdma_queues(
                 _gpu.detect_model(), cfg.gpu_per_node
             )
+        if _proxy_enabled() and cfg.nodes > 1 and not cfg.async_ll:
+            # One MPSC queue per GDA context: a kernel's qpId picks the queue, so the
+            # allocation stride and the drain loop stay the same. The proxy QPs follow
+            # the RAIL connection set; the GDA QPs stay allocated but carry nothing.
+            queues = max(1, cfg.num_qp_per_pe)
+            threads = min(_env_int("MORI_EP_V2_PROXY_THREADS", queues), queues)
+            requirements.proxy_mpsc_queue_count = queues
+            requirements.proxy_thread_count = threads
+            requirements.proxy_qps_per_peer = _env_int("MORI_EP_V2_PROXY_QPS_PER_PEER", 0)
+            requirements.proxy_queue_capacity = _env_int("MORI_EP_V2_PROXY_QUEUE_CAPACITY", 0)
+            if "MORI_CCO_PROXY_CPUS" not in os.environ:
+                cpus = _proxy_cpus(threads)
+                if cpus:
+                    os.environ["MORI_CCO_PROXY_CPUS"] = cpus
         handle = DevCommHandle(comm, requirements=requirements)
 
         # A rejected handle still owns its QPs, so every exit below its
@@ -1511,6 +1595,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             numQpPerPe=active_qps,
             numQpToDrain=num_qp_to_drain,
             noRdmaAtomics=getattr(self, "_no_rdma_atomics", False),
+            useProxy=getattr(self, "_use_proxy", False),
             windowUncached=getattr(self, "_window_uncached", False),
             quantType=(
                 cfg.quant_type.replace("_", "").lower()
@@ -1741,6 +1826,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         request["mpCount"] = self._multi_processor_count
         # AsyncLL has no write-signalling variant; cross-node ones are refused in the gate.
         request["noRdmaAtomics"] = False
+        request["useProxy"] = False
         request["asyncLlMode"] = self._asyncll_mode
         request["asyncLlFusedRecvCtas"] = self._asyncll_fused_ctas
         return request
@@ -2068,8 +2154,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             ]
             + list(self._selectable_active_qps)
         )
-        shared = {"no_rdma_atomics": bool(getattr(self, "_no_rdma_atomics", False))}
-        if shared["no_rdma_atomics"]:
+        shared = {
+            "no_rdma_atomics": bool(getattr(self, "_no_rdma_atomics", False)),
+            "use_proxy": bool(getattr(self, "_use_proxy", False)),
+        }
+        if shared["no_rdma_atomics"] or shared["use_proxy"]:
             shared["num_qp_to_drain"] = num_qp_to_drain
         _check_ranks_agree(cfg, **shared)
         plans = {}

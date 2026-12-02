@@ -96,6 +96,12 @@ cdef extern from "mori/cco/cco.hpp" namespace "mori::cco":
         int railGdaBarrierCount
         int sdmaQueueCount
         int barrierCount
+        int proxySpscQueueCount
+        int proxyMpscQueueCount
+        int proxyThreadCount
+        int proxyQueueCapacity
+        int proxyQpsPerPeer
+        int proxyConnectionType
 
     cdef struct ccoDevComm:
         int rank

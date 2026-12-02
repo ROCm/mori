@@ -29,6 +29,8 @@ GDA_CONNECTION_NONE      = CCO_GDA_CONNECTION_NONE
 GDA_CONNECTION_FULL      = CCO_GDA_CONNECTION_FULL
 GDA_CONNECTION_CROSSNODE = CCO_GDA_CONNECTION_CROSSNODE
 GDA_CONNECTION_RAIL      = CCO_GDA_CONNECTION_RAIL
+# proxy_connection_type: follow gda_connection_type (CCO_PROXY_CONNECTION_FOLLOW_GDA).
+PROXY_CONNECTION_FOLLOW_GDA = -1
 
 
 ###############################################################################
@@ -112,6 +114,12 @@ cdef class DevCommRequirements:
         self._reqs.railGdaBarrierCount = 0
         self._reqs.sdmaQueueCount = 0
         self._reqs.barrierCount = 0
+        self._reqs.proxySpscQueueCount = 0
+        self._reqs.proxyMpscQueueCount = 0
+        self._reqs.proxyThreadCount = 0
+        self._reqs.proxyQueueCapacity = 0
+        self._reqs.proxyQpsPerPeer = 0
+        self._reqs.proxyConnectionType = PROXY_CONNECTION_FOLLOW_GDA
 
     @property
     def gda_connection_type(self):
@@ -192,6 +200,55 @@ cdef class DevCommRequirements:
     @barrier_count.setter
     def barrier_count(self, int val):
         self._reqs.barrierCount = val
+
+    # ccoProxy (MORI-CCO-GUIDE.md section 10). Every rank must pass the same values.
+    @property
+    def proxy_spsc_queue_count(self):
+        return self._reqs.proxySpscQueueCount
+
+    @proxy_spsc_queue_count.setter
+    def proxy_spsc_queue_count(self, int val):
+        self._reqs.proxySpscQueueCount = val
+
+    @property
+    def proxy_mpsc_queue_count(self):
+        return self._reqs.proxyMpscQueueCount
+
+    @proxy_mpsc_queue_count.setter
+    def proxy_mpsc_queue_count(self, int val):
+        self._reqs.proxyMpscQueueCount = val
+
+    @property
+    def proxy_thread_count(self):
+        return self._reqs.proxyThreadCount
+
+    @proxy_thread_count.setter
+    def proxy_thread_count(self, int val):
+        self._reqs.proxyThreadCount = val
+
+    @property
+    def proxy_queue_capacity(self):
+        return self._reqs.proxyQueueCapacity
+
+    @proxy_queue_capacity.setter
+    def proxy_queue_capacity(self, int val):
+        self._reqs.proxyQueueCapacity = val
+
+    @property
+    def proxy_qps_per_peer(self):
+        return self._reqs.proxyQpsPerPeer
+
+    @proxy_qps_per_peer.setter
+    def proxy_qps_per_peer(self, int val):
+        self._reqs.proxyQpsPerPeer = val
+
+    @property
+    def proxy_connection_type(self):
+        return self._reqs.proxyConnectionType
+
+    @proxy_connection_type.setter
+    def proxy_connection_type(self, int val):
+        self._reqs.proxyConnectionType = val
 
 
 ###############################################################################
