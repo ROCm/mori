@@ -164,9 +164,13 @@ class AnvilLib {
   bool hasShaderDoorbellBlockRouting(int node);
 
   // A queue on `engineId` whose doorbell a kernel can ring, or null if the engine
-  // cannot give one. Assumes channels_mutex_ is held.
+  // cannot give one. With MORI_SDMA_ALIGN_DEVICE_DOORBELL=1 it moves the queues a
+  // kernel cannot ring into `parked`, which the caller frees once the link has all its
+  // channels (a freed one would hand its slot to the next queue on the engine).
+  // Assumes channels_mutex_ is held.
+  using SdmaQueueVector = std::vector<std::unique_ptr<SdmaQueue>>;
   std::unique_ptr<SdmaQueue> createKernelRingableQueue(int srcNode, uint32_t hsakmtNode,
-                                                       uint32_t engineId);
+                                                       uint32_t engineId, SdmaQueueVector& parked);
 
   // True for MI308X (PCI device_id 0x74A2), a 4-XCD harvest of the 8-XCD MI300X
   // whose odd-numbered SDMA engine ids are fused off. connect() folds selected
@@ -183,7 +187,6 @@ class AnvilLib {
       return std::hash<int>()(p.first) ^ (std::hash<int>()(p.second) << 16);
     }
   };
-  using SdmaQueueVector = std::vector<std::unique_ptr<SdmaQueue>>;
 
   std::once_flag init_flag;
   std::mutex channels_mutex_;
@@ -197,10 +200,6 @@ class AnvilLib {
   };
   std::unordered_map<int, Mi308xEngineUse> mi308x_engine_use_;
   std::unordered_map<std::pair<int, int>, uint32_t, PairHash> mi308x_link_engine_;
-  // Per (node, engine), the queues createKernelRingableQueue() parked to get past the
-  // doorbells a kernel cannot ring. Kept for the process: a freed one would hand its
-  // slot to the next queue on the engine. Guarded by channels_mutex_.
-  std::unordered_map<std::pair<int, int>, SdmaQueueVector, PairHash> doorbell_placeholders_;
 };
 
 extern AnvilLib& anvil;

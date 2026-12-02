@@ -25,6 +25,9 @@
 // unit-tested on the host (tests/cpp/application/test_sdma_doorbell.cpp).
 
 #include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
 
 namespace anvil {
 
@@ -64,6 +67,61 @@ inline bool KernelCanRingSdmaDoorbell(uintptr_t doorbell, uint32_t engineId) {
   if (engine < 0 || static_cast<uint32_t>(engine % 2) != engineId % 2) return false;
   const uint32_t off = static_cast<uint32_t>(doorbell & 0xfff);
   return (off - kSdmaDoorbellFirst) % kSdmaDoorbellStride >= (off & 31);
+}
+
+enum class DoorbellVerdict {
+  kKernelCanRing,
+  kKernelCannotRing,
+  kUnknownLayout,  // outside the layout, or an engine of the other parity
+};
+
+inline DoorbellVerdict ClassifySdmaDoorbell(uintptr_t doorbell, uint32_t engineId) {
+  const int engine = SdmaDoorbellEngine(doorbell);
+  if (engine < 0 || static_cast<uint32_t>(engine % 2) != engineId % 2) {
+    return DoorbellVerdict::kUnknownLayout;
+  }
+  return KernelCanRingSdmaDoorbell(doorbell, engineId) ? DoorbellVerdict::kKernelCanRing
+                                                       : DoorbellVerdict::kKernelCannotRing;
+}
+
+enum class TakeOutcome {
+  kTaken,          // a queue a kernel can ring
+  kRejected,       // a queue a kernel cannot ring, and `park` is off
+  kNoSlot,         // the engine has no slot left
+  kUnknownLayout,  // do not trust any queue of this engine
+};
+
+// Asks `create` (null when the engine has no slot) for queues on `engineId` until one
+// has a doorbell a kernel can ring. With `park` the ones that fail go to `parked`, which
+// the caller keeps until the link has all its channels: a destroyed queue hands its slot
+// straight back, and the next create would land on it again. Without `park`, or on a
+// layout the rule does not know, the first bad queue is destroyed and null returned.
+// `Queue` needs doorbellAddress(). Host-testable: no hsakmt here.
+template <typename Queue, typename Create>
+std::unique_ptr<Queue> TakeKernelRingableQueue(Create&& create, uint32_t engineId, bool park,
+                                               std::vector<std::unique_ptr<Queue>>& parked,
+                                               TakeOutcome* outcome) {
+  for (;;) {
+    std::unique_ptr<Queue> q = create();
+    if (!q) {
+      *outcome = TakeOutcome::kNoSlot;
+      return nullptr;
+    }
+    switch (ClassifySdmaDoorbell(q->doorbellAddress(), engineId)) {
+      case DoorbellVerdict::kKernelCanRing:
+        *outcome = TakeOutcome::kTaken;
+        return q;
+      case DoorbellVerdict::kUnknownLayout:
+        *outcome = TakeOutcome::kUnknownLayout;
+        return nullptr;
+      case DoorbellVerdict::kKernelCannotRing:
+        if (!park) {
+          *outcome = TakeOutcome::kRejected;
+          return nullptr;
+        }
+        parked.push_back(std::move(q));
+    }
+  }
 }
 
 }  // namespace anvil

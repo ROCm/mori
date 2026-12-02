@@ -50,8 +50,8 @@ namespace {
 
 // MORI_SDMA_ALIGN_DEVICE_DOORBELL=1: on a driver without ee1379e6d7da, park the
 // queues of an odd engine whose doorbell a kernel cannot ring (see
-// KernelCanRingSdmaDoorbell) until KFD hands out one it can. It costs up to four of
-// the engine's slots for the life of the process, so it is opt-in.
+// KernelCanRingSdmaDoorbell) until KFD hands out one it can. It holds up to four of
+// the engine's slots while connect() builds the link, so it is opt-in.
 bool alignDeviceDoorbell() {
   static const bool on = mori::env::IsEnvVarEnabled("MORI_SDMA_ALIGN_DEVICE_DOORBELL");
   return on;
@@ -508,12 +508,15 @@ bool AnvilLib::connect(int srcNode, int dstNode, int numChannels) {
     // peers, so its peer links are balanced over the xGMI engines instead.
     const bool balance = mi308x && srcNode != dstNode;
     if (balance) mi308xLinkEngine(srcNode, dstNode, engines);
+    // Queues parked past the doorbells a kernel cannot ring. They are freed when the
+    // link has all its channels; an already created queue keeps its doorbell.
+    SdmaQueueVector parked;
     for (int c = static_cast<int>(channels.size()); c < numChannels; ++c) {
       const uint32_t engineId =
           balance ? mi308xQueueEngine(srcNode, dstNode) : engines[c % numEngines];
       std::unique_ptr<SdmaQueue> queue;
       if (blockRouted) {
-        queue = createKernelRingableQueue(srcNode, hsakmtNode, engineId);
+        queue = createKernelRingableQueue(srcNode, hsakmtNode, engineId, parked);
         if (!queue) {
           // A kernel can ring every queue of an even engine on these GPUs.
           MORI_APP_DEBUG("SDMA: node {} -> {} channel {} moves from engine {} to engine {}",
@@ -612,21 +615,36 @@ bool AnvilLib::hasShaderDoorbellBlockRouting(int node) {
 }
 
 std::unique_ptr<SdmaQueue> AnvilLib::createKernelRingableQueue(int srcNode, uint32_t hsakmtNode,
-                                                               uint32_t engineId) {
-  SdmaQueueVector parked;
-  for (;;) {
-    HSAKMT_STATUS status;
-    auto q = SdmaQueue::tryCreate(hsakmtNode, engineId, &status);
-    if (!q) {
-      if (!parked.empty()) {
+                                                               uint32_t engineId,
+                                                               SdmaQueueVector& parked) {
+  const size_t parkedBefore = parked.size();
+  HSAKMT_STATUS status = HSAKMT_STATUS_SUCCESS;
+  uintptr_t lastDoorbell = 0;
+  TakeOutcome outcome;
+  auto q = TakeKernelRingableQueue<SdmaQueue>(
+      [&] {
+        auto created = SdmaQueue::tryCreate(hsakmtNode, engineId, &status);
+        if (created) lastDoorbell = created->doorbellAddress();
+        return created;
+      },
+      engineId, alignDeviceDoorbell(), parked, &outcome);
+  const size_t parkedNow = parked.size() - parkedBefore;
+  switch (outcome) {
+    case TakeOutcome::kTaken:
+      if (parkedNow > 0) {
+        MORI_APP_INFO("SDMA: node {} engine {} parks {} queue(s) a kernel cannot ring until the "
+                      "link is up",
+                      srcNode, engineId, parkedNow);
+      }
+      break;
+    case TakeOutcome::kNoSlot:
+      if (parkedNow > 0) {
         MORI_APP_WARN(
             "SDMA: node {} engine {} has no queue slot left that a kernel can ring (status {})",
             srcNode, engineId, static_cast<int>(status));
       }
-      return nullptr;  // frees what this call parked
-    }
-    const int layoutEngine = SdmaDoorbellEngine(q->doorbellAddress());
-    if (layoutEngine < 0 || static_cast<uint32_t>(layoutEngine % 2) != engineId % 2) {
+      break;
+    case TakeOutcome::kUnknownLayout: {
       // Not the layout the rule knows: trust no queue of this engine, and park nothing.
       static bool warned = false;  // under channels_mutex_
       if (!warned) {
@@ -634,20 +652,11 @@ std::unique_ptr<SdmaQueue> AnvilLib::createKernelRingableQueue(int srcNode, uint
         MORI_APP_WARN(
             "SDMA: node {} engine {} has doorbell page offset {:#x}, outside the expected "
             "layout; using even engines only",
-            srcNode, engineId, q->doorbellAddress() & 0xfff);
+            srcNode, engineId, lastDoorbell & 0xfff);
       }
-      return nullptr;
+      break;
     }
-    if (KernelCanRingSdmaDoorbell(q->doorbellAddress(), engineId)) {
-      if (!parked.empty()) {
-        MORI_APP_INFO("SDMA: node {} engine {} parks {} queue(s) a kernel cannot ring", srcNode,
-                      engineId, parked.size());
-        auto& keep = doorbell_placeholders_[std::make_pair(srcNode, static_cast<int>(engineId))];
-        for (auto& p : parked) keep.push_back(std::move(p));
-      }
-      return q;
-    }
-    if (!alignDeviceDoorbell()) {
+    case TakeOutcome::kRejected: {
       static bool logged = false;  // under channels_mutex_
       if (!logged) {
         logged = true;
@@ -655,10 +664,10 @@ std::unique_ptr<SdmaQueue> AnvilLib::createKernelRingableQueue(int srcNode, uint
             "SDMA: this driver gives odd engines queues a kernel cannot ring (no ee1379e6d7da); "
             "using even engines. MORI_SDMA_ALIGN_DEVICE_DOORBELL=1 enables the odd ones.");
       }
-      return nullptr;
+      break;
     }
-    parked.push_back(std::move(q));
   }
+  return q;
 }
 
 // MI308X (PCI device_id 0x74A2) is a 4-XCD harvest of the 8-XCD MI300X. Both are
