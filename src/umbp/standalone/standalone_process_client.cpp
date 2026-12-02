@@ -1072,12 +1072,13 @@ bool StandaloneProcessClient::RegisterGpuDmaBufMemory(uintptr_t ptr, size_t size
   const std::string client_id = ClientId();
   std::string error;
   const int status =
-      handed_off ? 0
-                 : SendFdRegistration(fd_socket_path_, allocation.dmabufFd, client_id, base,
-                                      allocation.size, standalone_config_.startup_timeout_ms,
-                                      &error, supports_process_watch_ ? kWatchedFdRegistrationVersion
-                                                                      : kFdRegistrationVersion,
-                                      device_id);
+      handed_off
+          ? 0
+          : SendFdRegistration(
+                fd_socket_path_, allocation.dmabufFd, client_id, base, allocation.size,
+                standalone_config_.startup_timeout_ms, &error,
+                supports_process_watch_ ? kWatchedFdRegistrationVersion : kFdRegistrationVersion,
+                device_id);
   close(allocation.dmabufFd);
   if (status != 0) {
     MORI_UMBP_ERROR("[StandaloneProcessClient] GPU dma-buf handoff failed: {}", error);

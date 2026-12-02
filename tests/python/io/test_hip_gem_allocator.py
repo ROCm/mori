@@ -77,7 +77,8 @@ DEVICE = torch.device("cuda", 0)
 @pytest.mark.parametrize("device", range(torch.cuda.device_count()))
 def test_cold_worker_pointer_device(device):
     """HIP, not just MoRI's registry, must identify a cold worker's device."""
-    code = textwrap.dedent("""
+    code = textwrap.dedent(
+        """
         import ctypes
         import sys
         import torch
@@ -106,7 +107,8 @@ def test_cold_worker_pointer_device(device):
         graph.replay()
         torch.cuda.synchronize()
         assert bool((output == 18).all())
-        """)
+        """
+    )
     result = subprocess.run(
         [sys.executable, "-c", code, str(device)],
         capture_output=True,

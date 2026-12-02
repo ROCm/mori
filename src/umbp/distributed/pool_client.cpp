@@ -4992,8 +4992,8 @@ bool PoolClient::PrepareRemoteGetEntries(const std::vector<BatchGetItem>& items,
         ++resolve_not_found;
         constexpr size_t kMaxMissingPeerSamples = 8;
         if (resolve_not_found <= kMaxMissingPeerSamples) {
-          MORI_UMBP_WARN("[PoolClient] BatchGet peer missing: peer={} key='{}'",
-                        peer.node_id, *item.key);
+          MORI_UMBP_WARN("[PoolClient] BatchGet peer missing: peer={} key='{}'", peer.node_id,
+                         *item.key);
         }
       }
       (*results)[item.index] = false;

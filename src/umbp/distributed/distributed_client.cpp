@@ -462,10 +462,8 @@ void DistributedClient::AllocateRangedScratch(const UMBPDistributedConfig& dc) {
   }
   // Hugepages fall back to 4 KiB silently, so log what was actually mapped.
   const HostBufferHandle& first = ranged_scratch_handles_.front();
-  MORI_UMBP_INFO(
-      "[DistributedClient] ranged scratch: 2 arenas x {} MiB, {} KiB pages ({})",
-      first.mapped_size >> 20, first.actual_alignment >> 10,
-      first.actual_backing == HostBufferBacking::kAnonymousHugetlb ? "hugetlb" : "anonymous");
+  MORI_UMBP_INFO("[DistributedClient] ranged scratch: 2 arenas x {} MiB, {} KiB pages ({})",
+                 first.mapped_size >> 20, first.actual_alignment >> 10, HostBackingName(first));
 }
 
 bool DistributedClient::LayOutRangedScratchByNuma(size_t bytes, const HostBufferOptions& base) {
@@ -519,8 +517,7 @@ bool DistributedClient::LayOutRangedScratchByNuma(size_t bytes, const HostBuffer
   const HostBufferHandle& first = ranged_scratch_handles_.front();
   MORI_UMBP_INFO(
       "[DistributedClient] ranged scratch: 2 arenas x {} KiB by NUMA node ({}), {} KiB pages ({})",
-      (part * nodes.size()) >> 10, layout, first.actual_alignment >> 10,
-      first.actual_backing == HostBufferBacking::kAnonymousHugetlb ? "hugetlb" : "anonymous");
+      (part * nodes.size()) >> 10, layout, first.actual_alignment >> 10, HostBackingName(first));
   return true;
 }
 
