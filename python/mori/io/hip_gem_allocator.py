@@ -40,7 +40,9 @@ Scope it to the buffers that get registered, e.g. a KV pool::
 
 Needs RDMA NICs that accept dma-buf MRs (each buffer is pinned with a one-page
 dma-buf MR when it is allocated; ``MORI_HIP_GEM_PIN_DEVICE`` picks the NIC).
-HIP has no IPC handle for these buffers, so they can only move through RDMA.
+HIP has no IPC handle for these buffers, so mori's XGMI backend leaves them to RDMA. The
+UMBP standalone server maps them through their dma-buf, which the worker hands it over
+its fd socket.
 """
 
 from __future__ import annotations
