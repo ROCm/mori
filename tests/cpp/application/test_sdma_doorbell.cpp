@@ -27,6 +27,7 @@
 
 using anvil::HasShaderDoorbellBlockRouting;
 using anvil::KernelCanRingSdmaDoorbell;
+using anvil::SdmaDoorbellEngine;
 
 namespace {
 
@@ -59,7 +60,7 @@ TEST(SdmaDoorbell, DriverWithoutFix) {
     for (int qid = 0; qid < 8; ++qid) {
       // Odd engines lose qid 0-3, whose block starts in the previous engine's range.
       const bool expected = g % 2 == 0 || qid >= 4;
-      EXPECT_EQ(KernelCanRingSdmaDoorbell(Doorbell(g, qid, false)), expected)
+      EXPECT_EQ(KernelCanRingSdmaDoorbell(Doorbell(g, qid, false), g), expected)
           << "engine " << g << " qid " << qid;
     }
   }
@@ -68,7 +69,34 @@ TEST(SdmaDoorbell, DriverWithoutFix) {
 TEST(SdmaDoorbell, DriverWithFix) {
   for (int g = 0; g < 16; ++g) {
     for (int qid = 0; qid < 8; ++qid) {
-      EXPECT_TRUE(KernelCanRingSdmaDoorbell(Doorbell(g, qid, true)))
+      EXPECT_TRUE(KernelCanRingSdmaDoorbell(Doorbell(g, qid, true), g))
+          << "engine " << g << " qid " << qid;
+    }
+  }
+}
+
+TEST(SdmaDoorbell, EngineFromAddress) {
+  for (int g = 0; g < 16; ++g) {
+    for (int qid = 0; qid < 8; ++qid) {
+      EXPECT_EQ(SdmaDoorbellEngine(Doorbell(g, qid, false)), g) << "engine " << g << " qid " << qid;
+      EXPECT_EQ(SdmaDoorbellEngine(Doorbell(g, qid, true)), g) << "engine " << g << " qid " << qid;
+    }
+  }
+  EXPECT_EQ(SdmaDoorbellEngine(kPage + 0x7f8), -1);
+  EXPECT_EQ(SdmaDoorbellEngine(kPage + 0xd00), -1);
+}
+
+// A layout the rule does not know is never trusted.
+TEST(SdmaDoorbell, FailsClosed) {
+  EXPECT_FALSE(KernelCanRingSdmaDoorbell(kPage + 0x000, 0));
+  EXPECT_FALSE(KernelCanRingSdmaDoorbell(kPage + 0x7f8, 1));
+  EXPECT_FALSE(KernelCanRingSdmaDoorbell(kPage + 0xd00, 2));
+  for (int g = 0; g < 15; ++g) {
+    for (int qid = 0; qid < 8; ++qid) {
+      // Ranges shifted by one engine: every queue lands in a range of the other parity.
+      EXPECT_FALSE(KernelCanRingSdmaDoorbell(Doorbell(g + 1, qid, false), g))
+          << "engine " << g << " qid " << qid;
+      EXPECT_FALSE(KernelCanRingSdmaDoorbell(Doorbell(g + 1, qid, true), g))
           << "engine " << g << " qid " << qid;
     }
   }
@@ -78,19 +106,21 @@ TEST(SdmaDoorbell, DriverWithFix) {
 TEST(SdmaDoorbell, MeasuredGfx950) {
   struct {
     uintptr_t doorbell;
+    uint32_t engine;
     bool ran;
   } const measured[] = {
-      {0x7fffe8202800, true},  {0x7fffe8202850, false}, {0x7fffe8202860, true},
-      {0x7fffe82028a0, true},  {0x7fffe82028a8, true},  {0x7fffe82028b0, true},
-      {0x7fffe82028b8, true},  {0x7fffe82028f0, false}, {0x7fffe82028f8, false},
-      {0x7fffe8202900, true},  {0x7fffe8202908, true},  {0x7fffe8202a30, false},
-      {0x7fffe8202a40, true},  {0x7fffe8202ad0, false}, {0x7fffe8202ae0, true},
-      {0x7fffe8202cb0, false}, {0x7fffe8202cc0, true},  {0x7fffe82038a0, true},
-      {0x7fffe82038a8, true},  {0x7fffe82038b0, true},  {0x7fffe82038b8, true},
-      {0x7fffe82038f0, false}, {0x7fffe82038f8, false}, {0x7fffe8203900, true},
-      {0x7fffe8203908, true},
+      {0x7fffe8202800, 0u, true},   {0x7fffe8202850, 1u, false}, {0x7fffe8202860, 1u, true},
+      {0x7fffe8202cb0, 15u, false}, {0x7fffe8202cc0, 15u, true}, {0x7fffe82028a0, 2u, true},
+      {0x7fffe82028a8, 2u, true},   {0x7fffe82028b0, 2u, true},  {0x7fffe82028b8, 2u, true},
+      {0x7fffe82038a0, 2u, true},   {0x7fffe82038a8, 2u, true},  {0x7fffe82038b0, 2u, true},
+      {0x7fffe82038b8, 2u, true},   {0x7fffe82028f0, 3u, false}, {0x7fffe82028f8, 3u, false},
+      {0x7fffe8202900, 3u, true},   {0x7fffe8202908, 3u, true},  {0x7fffe82038f0, 3u, false},
+      {0x7fffe82038f8, 3u, false},  {0x7fffe8203900, 3u, true},  {0x7fffe8203908, 3u, true},
+      {0x7fffe8202a30, 7u, false},  {0x7fffe8202a40, 7u, true},  {0x7fffe8202ad0, 9u, false},
+      {0x7fffe8202ae0, 9u, true},
   };
   for (const auto& m : measured) {
-    EXPECT_EQ(KernelCanRingSdmaDoorbell(m.doorbell), m.ran) << std::hex << m.doorbell;
+    EXPECT_EQ(SdmaDoorbellEngine(m.doorbell), static_cast<int>(m.engine)) << std::hex << m.doorbell;
+    EXPECT_EQ(KernelCanRingSdmaDoorbell(m.doorbell, m.engine), m.ran) << std::hex << m.doorbell;
   }
 }

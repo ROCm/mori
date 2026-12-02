@@ -41,13 +41,29 @@ inline bool HasShaderDoorbellBlockRouting(uint64_t gfxTargetVersion) {
 // odd engines from the next block on since ee1379e6d7da; older drivers give the first
 // four queues (qid 0-3) the shared block, and a kernel's write to them rings the
 // previous engine. A host write is not affected.
-//
-// Every doorbell of an engine lies in its 0x50-byte range, so the engine follows from
-// the address. The page offset is the same on the mirror page (+0x1000).
-inline bool KernelCanRingSdmaDoorbell(uintptr_t doorbell) {
-  constexpr uint32_t kFirst = 0x800, kStride = 0x50;
+constexpr uint32_t kSdmaDoorbellFirst = 0x800;
+constexpr uint32_t kSdmaDoorbellStride = 0x50;
+constexpr uint32_t kSdmaDoorbellEngines = 16;
+
+// The engine whose doorbell range holds this doorbell on that layout, or -1 if the page
+// offset is outside every range. The offset is the same on the mirror page (+0x1000).
+inline int SdmaDoorbellEngine(uintptr_t doorbell) {
   const uint32_t off = static_cast<uint32_t>(doorbell & 0xfff);
-  return off < kFirst || (off - kFirst) % kStride >= (off & 31);
+  if (off < kSdmaDoorbellFirst ||
+      off >= kSdmaDoorbellFirst + kSdmaDoorbellStride * kSdmaDoorbellEngines) {
+    return -1;
+  }
+  return static_cast<int>((off - kSdmaDoorbellFirst) / kSdmaDoorbellStride);
+}
+
+// Whether a kernel can ring this doorbell of a queue on `engineId`. Fails closed: a
+// doorbell outside the layout, or in the range of an engine of the other parity (KFD
+// offsets partitions by an even number of engines), is not trusted.
+inline bool KernelCanRingSdmaDoorbell(uintptr_t doorbell, uint32_t engineId) {
+  const int engine = SdmaDoorbellEngine(doorbell);
+  if (engine < 0 || static_cast<uint32_t>(engine % 2) != engineId % 2) return false;
+  const uint32_t off = static_cast<uint32_t>(doorbell & 0xfff);
+  return (off - kSdmaDoorbellFirst) % kSdmaDoorbellStride >= (off & 31);
 }
 
 }  // namespace anvil

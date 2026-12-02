@@ -277,6 +277,7 @@ SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) {
   HSAKMT_STATUS status;
   queueBuffer_ = createQueue(hsakmtNodeId, engineId, &queue_, &status);
   CHECK_HSAKMT_SUCCESS(status, "Failed");
+  engineId_ = engineId;
   initDeviceHandle();
 }
 
@@ -288,6 +289,7 @@ std::unique_ptr<SdmaQueue> SdmaQueue::tryCreate(uint32_t hsakmtNodeId, uint32_t 
   std::unique_ptr<SdmaQueue> q(new SdmaQueue());
   q->queueBuffer_ = buffer;
   q->queue_ = queue;
+  q->engineId_ = engineId;
   q->initDeviceHandle();
   return q;
 }
@@ -623,7 +625,20 @@ std::unique_ptr<SdmaQueue> AnvilLib::createKernelRingableQueue(int srcNode, uint
       }
       return nullptr;  // frees what this call parked
     }
-    if (KernelCanRingSdmaDoorbell(q->doorbellAddress())) {
+    const int layoutEngine = SdmaDoorbellEngine(q->doorbellAddress());
+    if (layoutEngine < 0 || static_cast<uint32_t>(layoutEngine % 2) != engineId % 2) {
+      // Not the layout the rule knows: trust no queue of this engine, and park nothing.
+      static bool warned = false;  // under channels_mutex_
+      if (!warned) {
+        warned = true;
+        MORI_APP_WARN(
+            "SDMA: node {} engine {} has doorbell page offset {:#x}, outside the expected "
+            "layout; using even engines only",
+            srcNode, engineId, q->doorbellAddress() & 0xfff);
+      }
+      return nullptr;
+    }
+    if (KernelCanRingSdmaDoorbell(q->doorbellAddress(), engineId)) {
       if (!parked.empty()) {
         MORI_APP_INFO("SDMA: node {} engine {} parks {} queue(s) a kernel cannot ring", srcNode,
                       engineId, parked.size());

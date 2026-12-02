@@ -57,6 +57,8 @@ class SdmaQueue {
 
   SdmaQueueDeviceHandle* deviceHandle() const;
 
+  uint32_t engineId() const { return engineId_; }
+
   // Host address of the queue's doorbell (see KernelCanRingSdmaDoorbell).
   uintptr_t doorbellAddress() const {
     return reinterpret_cast<uintptr_t>(queue_.Queue_DoorBell_aql);
@@ -69,6 +71,7 @@ class SdmaQueue {
   uint64_t* cachedWptr_ = nullptr;
   uint64_t* committedWptr_ = nullptr;
   void* queueBuffer_ = nullptr;
+  uint32_t engineId_ = 0;
   HsaQueueResource queue_{};
   SdmaQueueDeviceHandle* deviceHandle_ = nullptr;
 };

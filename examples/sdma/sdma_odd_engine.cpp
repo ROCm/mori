@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
     CHECK_HIP_ERROR(
         hipMemcpy(&handle, queue.deviceHandle(), sizeof(handle), hipMemcpyDeviceToHost));
     const uintptr_t db = reinterpret_cast<uintptr_t>(handle.doorbell);
-    const bool ringable = anvil::KernelCanRingSdmaDoorbell(db);
+    const bool ringable = anvil::KernelCanRingSdmaDoorbell(db, queue.engineId());
 
     CHECK_HIP_ERROR(hipMemsetD8(reinterpret_cast<hipDeviceptr_t>(dstBuf), 0, kCopyBytes));
     ++value;
@@ -201,7 +201,7 @@ int main(int argc, char** argv) {
         ++failures;
         continue;
       }
-      if (!anvil::KernelCanRingSdmaDoorbell(q->doorbellAddress())) ++failures;
+      if (!anvil::KernelCanRingSdmaDoorbell(q->doorbellAddress(), q->engineId())) ++failures;
       testQueue(("ch" + std::to_string(c)).c_str(), *q, peerDst);
     }
   }

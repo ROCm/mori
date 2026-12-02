@@ -100,6 +100,17 @@ jobs:
       - name: Build and install mori
         run: $CT exec $CONTAINER pip install .
 
+      # Host-only, no GPU: the SDMA doorbell rule anvil uses to pick odd engines.
+      - name: SDMA doorbell rule test
+        run: |
+          $CT exec $CONTAINER bash -c "
+            set -e
+            cd $GITHUB_WORKSPACE
+            cmake -B build_host -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF
+            cmake --build build_host -j --target test_sdma_doorbell
+            timeout 60 ./build_host/tests/cpp/test_sdma_doorbell
+          "
+
       # BUILD_CCO_SDMA is ON by default, so without this nothing builds the
       # compiled-out path any more: the `#else` in ccoSdmaSetupCommQueues, the
       # `#ifndef BUILD_CCO_SDMA` fallback in cco.hpp, and the skip rule in
@@ -355,9 +366,8 @@ jobs:
             set -e
             cd $GITHUB_WORKSPACE
             cmake -B build_fault -DBUILD_IO=ON -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF -DBUILD_SHMEM=OFF -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF -DBUILD_METRICS=OFF -DENABLE_IO_FAULT_INJECTION=ON
-            cmake --build build_fault -j --target test_fault_injection test_fault_injector test_flat_yaml test_sdma_doorbell
+            cmake --build build_fault -j --target test_fault_injection test_fault_injector test_flat_yaml
             timeout 60 ./build_fault/tests/cpp/test_flat_yaml
-            timeout 60 ./build_fault/tests/cpp/test_sdma_doorbell
             MORI_IO_LOG_LEVEL=error ./build_fault/tests/cpp/test_fault_injection --check-catalog
             MORI_IO_LOG_LEVEL=error MORI_IO_FAULT_CATALOG=async_events.yaml ./build_fault/tests/cpp/test_fault_injection --check-catalog
             MORI_IO_LOG_LEVEL=error ./build_fault/tests/cpp/test_fault_injection --check-async-sources
