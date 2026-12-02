@@ -592,10 +592,6 @@ struct UMBPConfig {
   // client plays over a shared directory.  Nothing reads them any more; they
   // stay so existing Python and C++ callers still compile and so
   // FromEnvironment keeps accepting UMBP_ROLE.
-  //
-  // The one place the distinction survives is where it always belonged: an
-  // SSDTier opened with SSDAccessMode::ReadOnlyShared reads a segment log
-  // another process writes.
   UMBPRole role = UMBPRole::Standalone;
   bool follower_mode = false;
   bool force_ssd_copy_on_write = false;
