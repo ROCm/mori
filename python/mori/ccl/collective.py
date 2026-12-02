@@ -170,6 +170,8 @@ _TDM_WIDE_COPY_MIN_BYTES = 32 * 1024 * 1024
 # An all-gather takes it from this many bytes a rank on, as lines (CclTdmWideGatherLines),
 # up to the size from which registered outputs are written directly.
 _TDM_WIDE_GATHER_LINES_MIN_BYTES = 8 * 1024 * 1024
+# A reduce-scatter takes it as lines from this many bytes a rank on (CclTdmWideReduceLines).
+_TDM_WIDE_SCATTER_LINES_MIN_BYTES = 1 * 1024 * 1024
 # The blocks of that kernel have 8 warps with a tile of 32 KiB each instead of the
 # 16 warps and 16 KiB of the all-to-all kernel: a block has 8 channels into the
 # TDM engine, and two warps on one take turns.
@@ -691,7 +693,19 @@ class All2allSdma:
             and -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
             >= self._tdm_blocks
         )
-        wide = not ll and (fused or lines or self._tdm_wide(count))
+        scatter_lines = (
+            not ll
+            and self._reduce
+            and self._scatter
+            and not self._fused
+            and self._tdm_scratch_ok
+            and _TDM_WIDE_SCATTER_LINES_MIN_BYTES
+            <= nbytes
+            < _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
+            and -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
+            >= self._tdm_blocks
+        )
+        wide = not ll and (fused or lines or scatter_lines or self._tdm_wide(count))
         if wide and not self._reduce and not lines:
             # An all-to-all: the extra blocks copy what lands into the output, unless
             # the call is large enough for registered outputs to be written directly
@@ -724,6 +738,9 @@ class All2allSdma:
             if overlap:
                 # Bit 39: the extra blocks start after this rank's transfer.
                 word |= 1 << 39
+            if scatter_lines:
+                # Bit 49: a reduce as lines.
+                word |= 1 << 49
             if lines:
                 # Bit 48: an all-gather as lines.
                 word |= 1 << 48
