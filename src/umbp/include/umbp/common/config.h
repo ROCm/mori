@@ -69,6 +69,12 @@ inline constexpr uint64_t kDefaultDramMaxMrBytes = 512ULL << 30;
 
 struct UMBPDramConfig {
   size_t capacity_bytes = 4ULL * 1024 * 1024 * 1024;
+  // Accepted and ignored: nothing reads these two.  They stay only because
+  // vLLM's embedded UMBP connector assigns them from Python when its
+  // dram_use_shared_memory / dram_shm_name options are set.  Delete them,
+  // with their bindings, once it stops.
+  bool use_shared_memory = false;
+  std::string shm_name = "/umbp_dram";
   double high_watermark = 0.95;
   double low_watermark = 0.9;
 
@@ -585,10 +591,10 @@ struct UMBPConfig {
   // Accepted and ignored.  `role` selected the shared-SSD leader/follower
   // behaviour of the local storage manager, and `eviction` / `copy_pipeline`
   // tuned its eviction and its asynchronous DRAM->SSD copy; that manager is
-  // gone and nothing reads the three any more.  They stay only because the
-  // SGLang connector still assigns them from Python, and nothing fills them
-  // from the environment.  Delete them, with their types and bindings, once
-  // it stops.
+  // gone and nothing acts on the three any more (Validate still range-checks
+  // copy_pipeline).  They stay only because the SGLang connector still
+  // assigns them from Python, and nothing fills them from the environment.
+  // Delete them, with their types and bindings, once it stops.
   UMBPEvictionConfig eviction;
   UMBPCopyPipelineConfig copy_pipeline;
   UMBPRole role = UMBPRole::Standalone;

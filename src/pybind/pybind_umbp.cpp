@@ -142,6 +142,8 @@ void RegisterMoriUmbp(py::module_& m) {
   py::class_<UMBPDramConfig>(m, "UMBPDramConfig")
       .def(py::init<>())
       .def_readwrite("capacity_bytes", &UMBPDramConfig::capacity_bytes)
+      .def_readwrite("use_shared_memory", &UMBPDramConfig::use_shared_memory)
+      .def_readwrite("shm_name", &UMBPDramConfig::shm_name)
       .def_readwrite("high_watermark", &UMBPDramConfig::high_watermark)
       .def_readwrite("low_watermark", &UMBPDramConfig::low_watermark)
       .def_readwrite("use_hugepages", &UMBPDramConfig::use_hugepages)
