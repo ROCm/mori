@@ -407,6 +407,247 @@ __device__ __forceinline__ void CclTdmA2aLl128(
 // the words.
 constexpr size_t kCclTdmA2aWordGap = 32;
 
+// CclTdmIssueStore at system scope.
+__device__ __forceinline__ void CclTdmIssueStoreSys(uint32_t* dst, uint32_t* ldsTile,
+                                                    const gfx1250_TDM_GROUP1& g1) {
+  typedef int _v4i __attribute__((ext_vector_type(4)));
+  typedef int _v8i __attribute__((ext_vector_type(8)));
+  gfx1250_TDM_GROUP0 g0;
+  g0.ldsAddr(reinterpret_cast<uintptr_t>(ldsTile));
+  g0.globalAddr(reinterpret_cast<uintptr_t>(dst));
+  _v4i z4{0, 0, 0, 0};
+  _v8i z8{0, 0, 0, 0, 0, 0, 0, 0};
+  __builtin_amdgcn_tensor_store_from_lds(g0.m_bitfield, g1.m_bitfield, z4, z4, z8, 0x18);
+}
+
+// Lines: a tile goes to a peer as 128-byte lines of 120 bytes of data and, in the last 8, the
+// stamp of the call, as the LL128 lines do. A line is written whole, so a receiver that finds
+// the stamp in every line of a tile has the tile, and nobody has to tell it: the sender neither
+// waits for its store to be through before it says so nor says so, which is a round trip to the
+// other GPU less, a third of a small call. The stamp is a 64-bit mix of the call number: what
+// lies in the landing memory from other calls, lines or not, is not it.
+//   The engine does the packing. Rows of 32 elements that start 30 apart in memory land one
+// after the other in LDS, each with two elements of the next row behind its 30; the lanes put the
+// stamp there. The receiver loads the lines, checks the stamps in LDS, puts the two elements of
+// the next row back behind each row and stores the rows 30 apart again, so that where two rows
+// overlap they write the same. The rows need not start on 128 bytes. What is left of a chunk
+// behind its whole rows goes by the lanes.
+// The engine takes a row at a time and a line is a row, eight times as many as a tile has
+// otherwise: from this many bytes a rank on they cost more than the round trip they save.
+constexpr size_t kCclTdmA2aLinesMaxBytes = 8ULL << 20;
+constexpr size_t kCclLineData = 30;
+constexpr size_t kCclLineElems = 32;
+constexpr size_t kCclLineTile = MORI_CCL_TDM_A2A_TILE_ELEMS / kCclLineElems;
+// The last line of a tile holds two elements only, the ones the stamp of the line before
+// replaced: the engine then takes every row of a whole tile, on both sides.
+constexpr size_t kCclLineTileData = (kCclLineTile - 1) * kCclLineData + 2;
+
+__device__ __forceinline__ uint64_t CclTdmA2aStamp(uint64_t call) {
+  return (call * 0x9E3779B97F4A7C15ULL) ^ 0xC3A5C85C97CB3127ULL;
+}
+
+// Rows of kCclLineElems elements that start kCclLineData apart in memory.
+__device__ __forceinline__ gfx1250_TDM_GROUP1 CclTdmShapeLines(int rows) {
+  gfx1250_TDM_GROUP1 g1;
+  g1.dataSize(2);
+  g1.tensorDim0(static_cast<int>(kCclLineElems));
+  g1.tensorDim1(rows);
+  g1.tensorDim0Stride(static_cast<uint32_t>(kCclLineData));
+  g1.tensorDim1Stride(rows);
+  g1.tileDim0(static_cast<int>(kCclLineElems));
+  g1.tileDim1(rows);
+  return g1;
+}
+
+// So many lines one after the other, in memory and in LDS: rows of a tile where they fill
+// whole ones, which the engine moves faster than as many rows of a line.
+__device__ __forceinline__ gfx1250_TDM_GROUP1 CclTdmShapeLanded(size_t lines) {
+  const size_t perRow = MORI_CCL_TDM_A2A_TILE_W / kCclLineElems;
+  if (lines % perRow == 0 && lines >= 2 * perRow) {
+    return CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W, static_cast<int>(lines / perRow));
+  }
+  return CclTdmShape2D(static_cast<int>(kCclLineElems), static_cast<int>(lines));
+}
+
+// Sends n <= kCclLineTileData elements at src as lines to dst, which sits on 128 bytes. The
+// caller waits for the engine before it uses lds again.
+__device__ __forceinline__ void CclTdmA2aSendLines(uint32_t* dst, const uint32_t* src, size_t n,
+                                                   uint64_t stamp, uint32_t* lds, int laneId,
+                                                   int waveSize) {
+  const size_t lines = (n + kCclLineData - 1) / kCclLineData;
+  // A row the engine loads reads two elements past its own: not the last of the data.
+  size_t rows = n >= 2 ? (n - 2) / kCclLineData : 0;
+  if (rows < 2) rows = 0;
+  if (rows != 0) CclTdmIssueLoadSys(lds, src, CclTdmShapeLines(static_cast<int>(rows)));
+  // The two elements behind the last of those rows are the first of the next line; what is
+  // left after them the lanes read.
+  for (size_t e = rows * kCclLineData + (rows != 0 ? 2 : 0) + laneId; e < n; e += waveSize) {
+    lds[e / kCclLineData * kCclLineElems + e % kCclLineData] = src[e];
+  }
+  if (rows != 0) __builtin_amdgcn_s_wait_tensorcnt(0);
+  if (rows != 0 && laneId == 0) {
+    *reinterpret_cast<uint64_t*>(lds + rows * kCclLineElems) =
+        *reinterpret_cast<const uint64_t*>(lds + (rows - 1) * kCclLineElems + kCclLineData);
+  }
+  asm volatile("s_wait_dscnt 0x0" ::: "memory");
+  for (size_t r = static_cast<size_t>(laneId); r < lines; r += static_cast<size_t>(waveSize)) {
+    *reinterpret_cast<uint64_t*>(lds + r * kCclLineElems + kCclLineData) = stamp;
+  }
+  asm volatile("s_wait_dscnt 0x0" ::: "memory");
+  if (lines >= 2) {
+    CclTdmIssueStoreSys(dst, lds, CclTdmShapeLanded(lines));
+  } else {
+    for (size_t i = static_cast<size_t>(laneId); i < kCclLineElems;
+         i += static_cast<size_t>(waveSize)) {
+      __scoped_atomic_store_n(dst + i, lds[i], __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    }
+  }
+}
+
+// Takes the n elements a peer sent as lines to `land` into dst, once every line has the stamp.
+__device__ __forceinline__ void CclTdmA2aTakeLines(uint32_t* dst, const uint32_t* land, size_t n,
+                                                   uint64_t stamp, uint32_t* lds, int laneId,
+                                                   int waveSize, int myPe, int peer) {
+  const size_t lines = (n + kCclLineData - 1) / kCclLineData;
+  for (;;) {
+    if (lines >= 2) {
+      CclTdmIssueLoadSys(lds, land, CclTdmShapeLanded(lines));
+      __builtin_amdgcn_s_wait_tensorcnt(0);
+    } else {
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      for (size_t i = static_cast<size_t>(laneId); i < kCclLineElems;
+           i += static_cast<size_t>(waveSize)) {
+        lds[i] = land[i];
+      }
+      asm volatile("s_wait_dscnt 0x0" ::: "memory");
+    }
+    // The first of this lane's lines without the stamp, if any.
+    unsigned missing = 0xFFFFFFFFU;
+    for (size_t r = static_cast<size_t>(laneId); r < lines; r += static_cast<size_t>(waveSize)) {
+      if (missing == 0xFFFFFFFFU &&
+          *reinterpret_cast<const uint64_t*>(lds + r * kCclLineElems + kCclLineData) != stamp) {
+        missing = static_cast<unsigned>(r);
+      }
+    }
+    const uint64_t lanes = __ballot(missing != 0xFFFFFFFFU);
+    if (lanes == 0ull) break;
+    // Not all there yet. Loading the tile again and again would keep the engine from the
+    // peers' stores, so a lane waits for one of the lines that are missing, with loads of its
+    // own, before the tile is loaded again.
+    const size_t wanted = __shfl(missing, __builtin_ctzll(lanes));
+    if (laneId == 0) {
+      const uint64_t* const last =
+          reinterpret_cast<const uint64_t*>(land + wanted * kCclLineElems + kCclLineData);
+      int spin = 0;
+      bool warned = false;
+      while (LoadControlFlag(last) != stamp) {
+        if (++spin > 100000000 && !warned) {
+          printf("PE %d: TdmAll2all timeout waiting for lines of peer %d%c", myPe, peer, 10);
+          warned = true;
+        }
+      }
+    }
+  }
+  // Behind each row the two elements the next one starts with, which the stamp had replaced.
+  for (size_t r = static_cast<size_t>(laneId); r + 1 < lines; r += static_cast<size_t>(waveSize)) {
+    *reinterpret_cast<uint64_t*>(lds + r * kCclLineElems + kCclLineData) =
+        *reinterpret_cast<const uint64_t*>(lds + (r + 1) * kCclLineElems);
+  }
+  asm volatile("s_wait_dscnt 0x0" ::: "memory");
+  // The rows whose two elements behind them are data too go through the engine, 30 apart:
+  // all but the last, or but the last two if the last holds a single element. Fewer than
+  // two such rows: the lanes.
+  size_t done = 0;
+  const size_t whole = n >= (lines - 1) * kCclLineData + 2 ? lines - 1 : lines - 2;
+  if (lines >= 3 && whole >= 2) {
+    CclTdmIssueStore(dst, lds, CclTdmShapeLines(static_cast<int>(whole)));
+    done = whole * kCclLineData + 2;
+  }
+  for (size_t e = done + laneId; e < n; e += waveSize) {
+    dst[e] = lds[e / kCclLineData * kCclLineElems + e % kCclLineData];
+  }
+  __builtin_amdgcn_s_wait_tensorcnt(0);
+}
+
+// CclTdmA2aCopyOverlapped with lines instead of tiles and their words. Rank s's lines for this
+// rank land at s * lineRegion of the half, lineRegion being the lines of a chunk in whole tiles;
+// the caller has checked that the half holds npes of them.
+__device__ __forceinline__ void CclTdmA2aLinesOverlapped(
+    int myPe, int npes, const uint32_t* src4, uint32_t* out4, uint32_t* localTransit,
+    const application::SymmMemObjPtr& outputTransitMemObj, size_t chunk4, uint64_t call,
+    size_t halfElems, size_t lineRegion, size_t grid, size_t blk, int warpId, size_t totalWarps,
+    unsigned* next, uint32_t* ldsTile, int laneId, int waveSize, size_t srcStride) {
+  const size_t np = static_cast<size_t>(npes);
+  const size_t me = static_cast<size_t>(myPe);
+  const size_t tiles = (chunk4 + kCclLineTileData - 1) / kCclLineTileData;
+  const size_t items = tiles * np;
+  const bool rotate = grid % np == 0;
+  const size_t half = static_cast<size_t>(call & 1ULL) * halfElems;
+  const uint64_t stamp = CclTdmA2aStamp(call);
+
+  for (size_t i = static_cast<size_t>(warpId) * grid + blk; i < items; i += totalWarps) {
+    const size_t tile = i / np;
+    const size_t destPe = rotate ? (i + i / grid) % np : i % np;
+    const size_t off = tile * kCclLineTileData;
+    const size_t n = (off + kCclLineTileData <= chunk4) ? kCclLineTileData : chunk4 - off;
+    const uint32_t* const src = src4 + destPe * srcStride + off;
+    if (destPe == me) {
+      // This rank's own chunk: the same rows, loaded and stored 30 apart.
+      uint32_t* const own = out4 + me * chunk4 + off;
+      size_t rows = n >= 2 ? (n - 2) / kCclLineData : 0;
+      if (rows < 2) rows = 0;
+      if (rows != 0) {
+        CclTdmIssueLoadSys(ldsTile, src, CclTdmShapeLines(static_cast<int>(rows)));
+        __builtin_amdgcn_s_wait_tensorcnt(0);
+        CclTdmIssueStore(own, ldsTile, CclTdmShapeLines(static_cast<int>(rows)));
+      }
+      for (size_t e = rows * kCclLineData + (rows != 0 ? 2 : 0) + laneId; e < n; e += waveSize) {
+        own[e] = src[e];
+      }
+      __builtin_amdgcn_s_wait_tensorcnt(0);
+      continue;
+    }
+    uint32_t* const peer =
+        reinterpret_cast<uint32_t*>(outputTransitMemObj->GetAs<uint8_t*>(static_cast<int>(destPe)));
+    CclTdmA2aSendLines(peer + half + me * lineRegion + tile * MORI_CCL_TDM_A2A_TILE_ELEMS, src, n,
+                       stamp, ldsTile, laneId, waveSize);
+    __builtin_amdgcn_s_wait_tensorcnt(0);
+  }
+
+  // As in CclTdmA2aCopyOverlapped: the items of this block that are bound here.
+  size_t j0 = np;
+  for (size_t j = 0; j < np && j0 == np; ++j) {
+    const size_t i = blk + grid * j;
+    if ((rotate ? (i + i / grid) % np : i % np) == me) j0 = j;
+  }
+  if (j0 == np) return;
+  size_t period = np;
+  for (size_t j = j0 + 1; j < j0 + np && period == np; ++j) {
+    const size_t i = blk + grid * j;
+    if ((rotate ? (i + i / grid) % np : i % np) == me) period = j - j0;
+  }
+  const size_t first = blk + grid * j0;
+  const size_t stride = grid * period;
+  const size_t landing = first < items ? (items - 1 - first) / stride + 1 : 0;
+  const size_t peers = np - 1;
+  const size_t pairs = landing * peers;
+  const uint32_t* const from = localTransit + half;
+  while (true) {
+    unsigned q32 = 0;
+    if (laneId == 0) q32 = atomicAdd(next, 1u);
+    const size_t q = __shfl(q32, 0);
+    if (q >= pairs) break;
+    const size_t tile = (first + stride * (q / peers)) / np;
+    const size_t k = q % peers;
+    const size_t srcPe = k < me ? k : k + 1;
+    const size_t off = tile * kCclLineTileData;
+    const size_t n = (off + kCclLineTileData <= chunk4) ? kCclLineTileData : chunk4 - off;
+    CclTdmA2aTakeLines(out4 + srcPe * chunk4 + off,
+                       from + srcPe * lineRegion + tile * MORI_CCL_TDM_A2A_TILE_ELEMS, n, stamp,
+                       ldsTile, laneId, waveSize, myPe, static_cast<int>(srcPe));
+  }
+}
+
 // The whole TDM call with output set. Items are dealt as in the zero-copy path of
 // TdmAll2allKernel_body. After each tile for a peer, the warp raises that tile's word on the peer.
 // tileStride comes from the half, not the call, so a peer that is already in the next call, with
@@ -1541,10 +1782,22 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
           half, wordsElems, tileStride, detail::kCclTdmA2aWordGap, grid, blk, warpId, totalWarps,
           ldsTile, laneId, waveSize, copyBlocks, sync + MORI_CCL_TDM_A2A_SYNC_CURSOR, srcStride);
     } else {
-      detail::CclTdmA2aCopyOverlapped(myPe, npes, reinterpret_cast<const uint32_t*>(input), out4,
-                                      localTransit, outputTransitMemObj, chunk4, call, halfElems,
-                                      wordsElems, grid, blk, warpId, totalWarps, &s_nextPair,
-                                      ldsTile, laneId, waveSize, srcStride);
+      // Lines for a small call, if a half holds every rank's: a chunk as lines is 32 / 30 of
+      // its size.
+      const size_t lineRegion = (chunk4 + detail::kCclLineTileData - 1) / detail::kCclLineTileData *
+                                MORI_CCL_TDM_A2A_TILE_ELEMS;
+      if (chunk4 * 4 * static_cast<size_t>(npes) < detail::kCclTdmA2aLinesMaxBytes &&
+          lineRegion * static_cast<size_t>(npes) <= halfElems) {
+        detail::CclTdmA2aLinesOverlapped(myPe, npes, reinterpret_cast<const uint32_t*>(input), out4,
+                                         localTransit, outputTransitMemObj, chunk4, call, halfElems,
+                                         lineRegion, grid, blk, warpId, totalWarps, &s_nextPair,
+                                         ldsTile, laneId, waveSize, srcStride);
+      } else {
+        detail::CclTdmA2aCopyOverlapped(myPe, npes, reinterpret_cast<const uint32_t*>(input), out4,
+                                        localTransit, outputTransitMemObj, chunk4, call, halfElems,
+                                        wordsElems, grid, blk, warpId, totalWarps, &s_nextPair,
+                                        ldsTile, laneId, waveSize, srcStride);
+      }
     }
     if (threadIdx.x == 0) {
       __scoped_atomic_store_n(sync + blk, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
