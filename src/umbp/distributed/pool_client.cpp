@@ -809,24 +809,11 @@ std::vector<BackendInstanceConfig> EffectiveBackendConfigs(const PoolClientConfi
 }
 
 std::unique_ptr<PoolPolicy> MakeConfiguredPoolPolicy(
-    const PoolClientConfig& config, const std::vector<BackendInstanceConfig>& backends,
-    const BackendRegistry& registry, std::shared_ptr<const LogicalTierGraph>* tier_graph) {
+    const PoolClientConfig& config, const BackendRegistry& registry,
+    std::shared_ptr<const LogicalTierGraph>* tier_graph) {
   switch (config.placement_policy) {
     case PoolPlacementPolicy::SINGLE_BACKEND:
       return MakeSingleBackendPolicy();
-    case PoolPlacementPolicy::WEIGHTED: {
-      std::vector<BackendPlacementWeight> weights;
-      weights.reserve(backends.size());
-      for (const auto& backend : backends) {
-        if (backend.placement_weight == 0) {
-          MORI_UMBP_ERROR("[PoolClient] weighted backend '{}' has zero placement weight",
-                          backend.name);
-          return nullptr;
-        }
-        weights.push_back(BackendPlacementWeight{backend.name, backend.placement_weight});
-      }
-      return MakeWeightedPlacementPolicy(std::move(weights));
-    }
     case PoolPlacementPolicy::TIERED:
       if (config.logical_tiers.empty()) {
         MORI_UMBP_ERROR("[PoolClient] tiered placement has no logical tiers");
@@ -977,8 +964,7 @@ bool PoolClient::Init() {
   }
 
   std::shared_ptr<const LogicalTierGraph> tier_graph;
-  auto placement_policy =
-      MakeConfiguredPoolPolicy(config_, backend_configs, registry_, &tier_graph);
+  auto placement_policy = MakeConfiguredPoolPolicy(config_, registry_, &tier_graph);
   if (placement_policy == nullptr) {
     MORI_UMBP_ERROR("[PoolClient] invalid placement policy configuration");
     Shutdown();
@@ -1029,10 +1015,9 @@ bool PoolClient::Init() {
     }
   }
 
-  const bool weighted_placement = config_.placement_policy == PoolPlacementPolicy::WEIGHTED ||
-                                  config_.placement_policy == PoolPlacementPolicy::TIERED;
+  const bool tiered_placement = config_.placement_policy == PoolPlacementPolicy::TIERED;
   if (master_client_) {
-    master_client_->SetAggregateBackendCapacities(weighted_placement);
+    master_client_->SetAggregateBackendCapacities(tiered_placement);
     master_client_->SetBackendRegistry(&registry_);
     master_client_->SetPeerPool(default_pool_.get());
   }
@@ -1191,9 +1176,9 @@ bool PoolClient::Init() {
     MORI_UMBP_INFO("[PoolClient] eviction mode: {}",
                    kModeNames[static_cast<int>(config_.eviction_mode)]);
     if (config_.master_config.auto_heartbeat) master_client_->StartHeartbeat();
-    if (weighted_placement && !master_client_->SupportsMaxAllocatableCapacity()) {
+    if (tiered_placement && !master_client_->SupportsMaxAllocatableCapacity()) {
       MORI_UMBP_WARN(
-          "[PoolClient] Master lacks max_allocatable_bytes support; weighted placement remains "
+          "[PoolClient] Master lacks max_allocatable_bytes support; tiered placement remains "
           "enabled but capacity advertisement is limited to the first instance per tier");
     }
   }
