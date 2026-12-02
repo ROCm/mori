@@ -396,7 +396,8 @@ def ras_changed(files):
     """RAS code, its test infrastructure, or a file containing a MORI-IO hook."""
     return any(
         path.startswith(("src/ras/", "include/mori/ras/", "tests/cpp/ras/"))
-        or path in {"src/io/engine.cpp", "include/mori/io/common.hpp", "src/io/CMakeLists.txt"}
+        or path
+        in {"src/io/engine.cpp", "include/mori/io/common.hpp", "src/io/CMakeLists.txt"}
         for path in files
     )
 
