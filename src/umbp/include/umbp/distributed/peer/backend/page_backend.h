@@ -265,6 +265,8 @@ class PageBackend : public MediumBackend {
 
   std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>& entries) override;
   std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& entries) override;
+  bool BeginOwnerPull(uint64_t slot_id) override;
+  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) override;
   std::vector<bool> BatchAbort(const std::vector<uint64_t>& slot_ids) override;
   std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
@@ -348,6 +350,7 @@ class PageBackend : public MediumBackend {
     // Snapshot of allocator_generation_ at Allocate().  Commit() rejects
     // slots whose generation no longer matches the current.
     uint64_t generation = 0;
+    bool owner_pull = false;  // Held until copy completion is confirmed, never by TTL.
   };
 
   struct OwnedSlot {

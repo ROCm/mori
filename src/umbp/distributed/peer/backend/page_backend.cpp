@@ -163,6 +163,9 @@ PageBackend::PageBackend(TierType tier, uint64_t page_size,
 PageBackend::~PageBackend() {
   StopReaper();
   Shutdown();
+  // Shutdown cannot release a pool with an unconfirmed owner-pull copy.
+  // Keep its backing allocation alive until process exit in that case.
+  if (owns_memory_) (void)source_.release();
 }
 
 void PageBackend::InstallTierConfig(TierConfig cfg) {
@@ -316,6 +319,12 @@ bool PageBackend::Init(MemoryRegistrar* registrar) {
 
 void PageBackend::Shutdown() {
   if (!owns_memory_) return;
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  if (std::any_of(pending_.begin(), pending_.end(),
+                  [](const auto& entry) { return entry.second.owner_pull; })) {
+    MORI_UMBP_ERROR("[PageBackend] retaining pool: owner-pull completion is unconfirmed");
+    return;
+  }
   if (registrar_ != nullptr) {
     for (const auto& ref : owned_refs_) registrar_->Deregister(ref);
   }
@@ -528,6 +537,7 @@ bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key,
     MORI_UMBP_WARN("[PageBackend] Commit reason=SLOT_GONE key='{}' slot_id={}", key, slot_id);
     return false;
   }
+  if (it->second.owner_pull) return false;
 
   // Pre-clear pending slot: free pages, report Put failure, no ADD.
   if (it->second.generation != allocator_generation_) {
@@ -574,6 +584,30 @@ std::vector<CommitResult> PageBackend::BatchCommit(const std::vector<CommitReque
   return out;
 }
 
+bool PageBackend::BeginOwnerPull(uint64_t slot_id) {
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  auto it = pending_.find(slot_id);
+  if (it == pending_.end() || it->second.owner_pull ||
+      it->second.generation != allocator_generation_ ||
+      it->second.deadline <= std::chrono::steady_clock::now())
+    return false;
+  it->second.owner_pull = true;
+  return true;
+}
+
+CommitResult PageBackend::FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) {
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  auto it = pending_.find(slot_id);
+  if (it == pending_.end() || !it->second.owner_pull) return {};
+  it->second.owner_pull = false;
+  CommitResult result;
+  if (copied)
+    result.success = CommitLocked(slot_id, key, result.bytes_committed);
+  else
+    AbortLocked(slot_id);
+  return result;
+}
+
 bool PageBackend::Abort(uint64_t slot_id) {
   std::unique_lock<std::shared_mutex> lock(mutex_);
   return AbortLocked(slot_id);
@@ -582,6 +616,7 @@ bool PageBackend::Abort(uint64_t slot_id) {
 bool PageBackend::AbortLocked(uint64_t slot_id) {
   auto it = pending_.find(slot_id);
   if (it == pending_.end()) return true;  // already reaped / aborted — idempotent
+  if (it->second.owner_pull) return false;
   if (allocator_) allocator_->Deallocate(it->second.pages);
   pending_.erase(it);
   return true;
@@ -1094,7 +1129,7 @@ void PageBackend::ReaperSweep() {
   // Expire pending slots whose deadline has passed.  No event is emitted:
   // the slot was never owned, master never indexed it.
   for (auto it = pending_.begin(); it != pending_.end();) {
-    if (it->second.deadline <= now) {
+    if (!it->second.owner_pull && it->second.deadline <= now) {
       if (allocator_) allocator_->Deallocate(it->second.pages);
       MORI_UMBP_DEBUG("[PageBackend] reaped pending slot {} ({} bytes)", it->first,
                       it->second.size);

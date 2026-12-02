@@ -45,7 +45,8 @@
 // These buffers must be registered through the BO's own dma-buf (mori does so
 // for every buffer HipGemLookup finds) and never through ibv_reg_mr: the amdgpu
 // peer-memory client dereferences the NULL kfd_bo of a GEM BO. HIP has no IPC
-// handle for them, so they cannot go through XGMI or IPC transports either.
+// handle for them, so they cannot go through XGMI or hipIpc-based transports;
+// another process can map one through its dma-buf instead (HipGemImport).
 //
 // Freeing a buffer unpins it, so KFD's counts drop right away. Whether the VRAM
 // itself comes back before the process exits depends on HIP and the driver: ROCm
@@ -76,6 +77,16 @@ struct HipGemBuffer {
 // True when addr lies in a buffer of the HIP GEM allocator. With wantFd, out->dmabufFd
 // receives a new descriptor of the buffer's dma-buf.
 bool HipGemLookup(const void* addr, HipGemBuffer* out, bool wantFd);
+
+// Maps a HIP GEM allocator buffer of another process through its dma-buf (a descriptor
+// from HipGemLookup, passed over a Unix socket) in place of the IPC handle it lacks, and
+// records it like a buffer of this process: HipGemLookup finds it and RDMA registration
+// takes its dma-buf. size is the whole buffer's. Takes ownership of dmabufFd; returns the
+// mapping, or nullptr. The import neither charges KFD nor pins: the owner's allocation did
+// both, and the BO stays alive while any process maps it.
+void* HipGemImport(int dmabufFd, size_t size, int device);
+// Unmaps a buffer HipGemImport returned; false if ptr is not one.
+bool HipGemRelease(void* ptr);
 
 }  // namespace application
 }  // namespace mori

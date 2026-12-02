@@ -539,7 +539,7 @@ archived mails are whitespace-damaged, so take the commits.
 | Run amdgpu-dkms 30.x (downgrade from 31.10 – 31.60, or instead of in-tree amdgpu) and register through peer memory | — | Works | Same conditions as the row above |
 | A page-sized peer-memory "anchor" MR per allocation: Mooncake `MC_HIP_KFD_PIN_FIX` (kvcache-ai/Mooncake#4657, merged), mori `MORI_KFD_PIN_FIX=1` (ROCm/mori#869, not merged) | Fixes the dma-buf path; #869 also stops the over-report | Fixes only what `hipMemGetInfo` reports; allocations still fail | Needs peer memory and non-VMM memory |
 | Leave headroom: non-KV usage + 2 × registered size ≤ VRAM | Works | Works | Costs about half of the KV capacity |
-| Allocate the KV cache outside KFD, as an amdgpu GEM BO imported into HIP: `mori.io.HipGemAllocator` (SGLang: `SGLANG_MORI_CUSTOM_MEM_POOL=AMD_GEM`, isytwu/sglang `feat/mori-hip-gem-mem-pool`); Mooncake `HipGemAllocator` (kvcache-ai/Mooncake#5584) | Works | Works | Needs a NIC whose dma-buf MRs pin memory (ionic, bnxt_re; not mlx5). The buffers have no HIP IPC handle, so they only move over RDMA |
+| Allocate the KV cache outside KFD, as an amdgpu GEM BO imported into HIP: `mori.io.HipGemAllocator` (SGLang: `SGLANG_MORI_CUSTOM_MEM_POOL=AMD_GEM`, isytwu/sglang `feat/mori-hip-gem-mem-pool`); Mooncake `HipGemAllocator` (kvcache-ai/Mooncake#5584) | Works | Works | Needs a NIC whose dma-buf MRs pin memory (ionic, bnxt_re; not mlx5). The buffers have no HIP IPC handle, so XGMI leaves them to RDMA; the UMBP standalone server maps them through their dma-buf (fd handoff) instead |
 
 `mori.io.HipGemAllocator` is a torch pluggable allocator (`make_hip_gem_mem_pool(device)`
 for a `MemPool` serving that device). Each buffer is pinned at allocation through a
