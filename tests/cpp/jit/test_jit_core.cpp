@@ -36,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -47,6 +48,7 @@
 #include "mori/ops/dispatch_combine_v2/ep_asyncll_spec.hpp"
 #include "mori/ops/dispatch_combine_v2/ep_cfg.hpp"
 #include "mori/ops/dispatch_combine_v2/ep_spec.hpp"
+#include "mori/ops/dispatch_combine_v2/ep_v2sdma_spec.hpp"
 
 namespace fs = std::filesystem;
 using namespace mori::jit::v2;
@@ -821,6 +823,116 @@ TEST(AsyncLLMode, HostCfgAndRequestFieldCountsMatchTheirVisitors) {
   EXPECT_EQ(FieldCount<EpInterNodeRequest>(), requestFields);
 }
 #endif
+
+// --------------------------------------------------------------------------
+// intranode_kernel="v2_sdma": the internode Request and Cfg, its own kernels.
+// --------------------------------------------------------------------------
+
+namespace {
+EpInterNodeCfg V2SdmaCfg(int blockNum = 0, int warpPerBlock = 0) {
+  EpInterNodeRequest request;
+  request.worldSize = 8;
+  request.gpuPerNode = 8;
+  request.mpCount = 256;
+  request.blockNum = blockNum;
+  request.warpPerBlock = warpPerBlock;
+  return MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch,
+                            EpInterNodeFamily::V2Sdma);
+}
+}  // namespace
+
+TEST(V2SdmaSpec, DispatchAndSendAreOneBlockPerPeer) {
+  const auto cfg = V2SdmaCfg(4);  // blockNum never reaches them
+  const auto dispatch = EpV2SdmaGeometry(cfg, EpV2SdmaKernel::Dispatch);
+  EXPECT_EQ(dispatch.gridX, 8u);
+  EXPECT_EQ(dispatch.blockX, 256u);
+  for (const auto kind : {EpV2SdmaKernel::CombineSend, EpV2SdmaKernel::CombineSendFold}) {
+    const auto send = EpV2SdmaGeometry(cfg, kind);
+    EXPECT_EQ(send.gridX, 8u);
+    EXPECT_EQ(send.blockX, 64u);
+    EXPECT_EQ(send.sharedBytes, 0u);
+  }
+}
+
+TEST(V2SdmaSpec, ReceiveAndStreamGridsAreBlockNumAlignedToTheWorld) {
+  for (const auto& [blocks, grid] : std::vector<std::pair<int, unsigned>>{
+           {16, 16u}, {20, 16u}, {64, 64u}, {4, 8u}, {512, 256u}}) {
+    const auto cfg = V2SdmaCfg(blocks, 16);
+    const auto recv = EpV2SdmaGeometry(cfg, EpV2SdmaKernel::CombineRecv);
+    EXPECT_EQ(recv.gridX, grid) << blocks;
+    EXPECT_EQ(recv.blockX, 1024u);
+    EXPECT_EQ(recv.sharedBytes, 0u);
+    EXPECT_EQ(EpV2SdmaGeometry(cfg, EpV2SdmaKernel::CombineRecvFold).gridX, grid);
+    const auto stream = EpV2SdmaGeometry(cfg, EpV2SdmaKernel::CombineStream);
+    EXPECT_EQ(stream.gridX, grid) << blocks;
+    EXPECT_EQ(stream.blockX, 1024u);
+    EXPECT_EQ(EpV2SdmaGeometry(cfg, EpV2SdmaKernel::CombineStreamFold).gridX, grid);
+  }
+  // The receive width follows warpPerBlock; the stream is always 16 waves.
+  const auto narrow = V2SdmaCfg(32, 4);
+  EXPECT_EQ(EpV2SdmaGeometry(narrow, EpV2SdmaKernel::CombineRecv).blockX, 256u);
+  EXPECT_EQ(EpV2SdmaGeometry(narrow, EpV2SdmaKernel::CombineStream).blockX, 1024u);
+}
+
+TEST(V2SdmaSpec, EntryNamesBodiesAndTheFoldDefine) {
+  const auto cfg = V2SdmaCfg(16, 16);
+  for (const auto& [kind, tag, body, fold] :
+       std::vector<std::tuple<EpV2SdmaKernel, std::string, std::string, bool>>{
+           {EpV2SdmaKernel::Dispatch, "dispatch", "EpV2SdmaDispatch_body", false},
+           {EpV2SdmaKernel::CombineSend, "combine_send", "EpV2SdmaCombineSend_body", false},
+           {EpV2SdmaKernel::CombineSendFold, "combine_send_fold", "EpV2SdmaCombineSend_body", true},
+           {EpV2SdmaKernel::CombineRecv, "combine_recv", "EpV2SdmaCombineRecv_body", false},
+           {EpV2SdmaKernel::CombineRecvFold, "combine_recv_fold", "EpV2SdmaCombineRecv_body", true},
+           {EpV2SdmaKernel::CombineStream, "combine_stream", "EpV2SdmaCombineStream_body", false},
+           {EpV2SdmaKernel::CombineStreamFold, "combine_stream_fold", "EpV2SdmaCombineStream_body",
+            true}}) {
+    const std::string entry = EpV2SdmaEntryName(cfg, kind);
+    EXPECT_EQ(entry, "mori_ep_v2sdma_" + tag + "_bf16");
+    const std::string source = EpV2SdmaRenderSource(cfg, kind);
+    EXPECT_NE(source.find("#define MORI_V2SDMA_FOLD " + std::string(fold ? "1" : "0") + "\n"),
+              std::string::npos)
+        << tag;
+    EXPECT_NE(source.find("src/ops/dispatch_combine_v2/ep_v2sdma_kernel.hpp"), std::string::npos);
+    EXPECT_EQ(source.find("ep_asyncll_kernel.hpp"), std::string::npos);
+    EXPECT_NE(source.find("MORI_EP_INTERNODE_CCO_ENTRY(" + entry + ", " + body + ")"),
+              std::string::npos)
+        << tag;
+  }
+  // Geometry is not rendered: two receive grids share one module.
+  EXPECT_EQ(EpV2SdmaRenderSource(V2SdmaCfg(16, 16), EpV2SdmaKernel::CombineRecv),
+            EpV2SdmaRenderSource(V2SdmaCfg(64, 16), EpV2SdmaKernel::CombineRecv));
+}
+
+TEST(V2SdmaSpec, OneNodeOnlyAndNoAsyncLLMode) {
+  EpInterNodeRequest request;
+  request.worldSize = 16;
+  request.gpuPerNode = 8;
+  EXPECT_THROW(
+      MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch, EpInterNodeFamily::V2Sdma),
+      std::runtime_error);
+  request.worldSize = 8;
+  request.noRdmaAtomics = true;
+  EXPECT_THROW(
+      MakeEpInterNodeCfg("gfx950", request, EpInterNodeKernel::Dispatch, EpInterNodeFamily::V2Sdma),
+      std::runtime_error);
+  // A receive grid at or below rdmaBlockNum is fine: there is no RDMA leg.
+  EXPECT_NO_THROW(V2SdmaCfg(8, 16));
+  auto cfg = V2SdmaCfg(16, 16);
+  cfg.asyncLlMode = 2;
+  EXPECT_THROW(EpV2SdmaRenderSource(cfg, EpV2SdmaKernel::Dispatch), std::runtime_error);
+  cfg = V2SdmaCfg(16, 16);
+  cfg.kernelCfg.gpuPerNode = 4;
+  EXPECT_THROW(EpV2SdmaRenderSource(cfg, EpV2SdmaKernel::Dispatch), std::runtime_error);
+}
+
+TEST(V2SdmaSpec, PlansAreRegistered) {
+  for (const char* name :
+       {"ep_v2sdma_dispatch", "ep_v2sdma_combine_send", "ep_v2sdma_combine_send_fold",
+        "ep_v2sdma_combine_recv", "ep_v2sdma_combine_recv_fold", "ep_v2sdma_combine_stream",
+        "ep_v2sdma_combine_stream_fold"}) {
+    EXPECT_NE(mori::jit::v2::FindPlan(name), nullptr) << name;
+  }
+}
 
 // --------------------------------------------------------------------------
 // describe: a plan's info for a request, without compiling it.
