@@ -71,6 +71,23 @@ hipStream_t StreamPool::GetNextStream(int deviceId) {
   return stream;
 }
 
+void StreamPool::SynchronizeAll() {
+  std::vector<hipStream_t> all;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [deviceId, deviceStreams] : streams_) {
+      all.insert(all.end(), deviceStreams.begin(), deviceStreams.end());
+    }
+  }
+  for (hipStream_t stream : all) {
+    if (stream == nullptr) continue;
+    hipError_t err = hipStreamSynchronize(stream);
+    if (err != hipSuccess) {
+      MORI_IO_WARN("StreamPool: Failed to synchronize a stream: {}", hipGetErrorString(err));
+    }
+  }
+}
+
 bool StreamPool::InitializeStreamsForDevice(int deviceId) {
   hipError_t err = hipSetDevice(deviceId);
   if (err != hipSuccess) {

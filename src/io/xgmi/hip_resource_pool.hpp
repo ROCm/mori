@@ -42,6 +42,8 @@ class StreamPool {
   StreamPool& operator=(StreamPool&&) = delete;
 
   hipStream_t GetNextStream(int deviceId);
+  // Waits until everything issued on the pool's streams so far has run.
+  void SynchronizeAll();
 
  private:
   bool InitializeStreamsForDevice(int deviceId);
