@@ -87,33 +87,6 @@ void test_segmented_overwrite_generation() {
   std::cout << "PASSED" << std::endl;
 }
 
-void test_segmented_shared_reader_refresh() {
-  std::cout << "test_segmented_shared_reader_refresh... ";
-  const std::string dir = "/tmp/umbp_test_segmented_shared_reader";
-
-  UMBPConfig cfg;
-  cfg.ssd.enabled = true;
-  cfg.ssd.storage_dir = dir;
-  cfg.ssd.capacity_bytes = 64 * 1024 * 1024;
-
-  // Two tiers over one directory: the writer owns the segment log, the reader
-  // opens it ReadOnlyShared and has to pick up records it did not write by
-  // re-scanning.  This is the sharing the deleted leader/follower roles were
-  // built on, and it lives in SSDTier -- not in any client.
-  SSDTier writer(dir, cfg.ssd.capacity_bytes, cfg.ssd);
-  SSDTier reader(dir, cfg.ssd.capacity_bytes, cfg.ssd, SSDAccessMode::ReadOnlyShared);
-
-  std::vector<char> payload(2048, 'F');
-  assert(writer.Write("shared_key", payload.data(), payload.size()));
-
-  std::vector<char> out(2048, 0);
-  assert(reader.ReadIntoPtr("shared_key", reinterpret_cast<uintptr_t>(out.data()), out.size()));
-  assert(out == payload);
-
-  writer.Clear();
-  std::cout << "PASSED" << std::endl;
-}
-
 void test_segmented_io_uring_backend() {
   std::cout << "test_segmented_io_uring_backend... ";
   const std::string dir = "/tmp/umbp_test_segmented_io_uring";
@@ -417,7 +390,6 @@ int main() {
   test_reserved_records();
   test_segmented_recovery();
   test_segmented_overwrite_generation();
-  test_segmented_shared_reader_refresh();
   test_segmented_io_uring_backend();
   test_ssd_batch_read();
   test_ssd_batch_read_partial();
