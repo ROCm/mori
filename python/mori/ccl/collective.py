@@ -222,7 +222,7 @@ _TDM_A2A_WORD_GAP_BYTES = 256
 # only on GPUs whose local memory the driver maps MTYPE_RW.
 _TDM_A2A_LL128_MAX_BYTES = 512 * 1024
 # The largest output transit buffer of a handle.
-_TDM_A2A_MAX_TRANSIT_BYTES = 8 << 30
+_TDM_A2A_MAX_TRANSIT_BYTES = 4 << 30
 # Must equal kCclLlUnitBytes and kCclLlUnitPayload in the kernel header.
 _TDM_A2A_LL128_UNIT_BYTES = 512
 _TDM_A2A_LL128_UNIT_PAYLOAD = 480
@@ -494,8 +494,9 @@ class All2allSdma:
             self._handle = handle_class(my_pe, npes, 512 * 1024 * 1024, handle_copy)
         self._output_transit_bytes = self._handle.get_output_transit_buffer()[1] - extra
         if self._backend == "tdm":
-            # The kernels index 4-byte elements with 32 bits, and the scratch of a
-            # reduce is one and a half times the output transit buffer.
+            # The kernels index 4-byte elements with 32 bits, the scratch of a reduce is
+            # one and a half times the output transit buffer, and the offset of the
+            # LL128 area behind the halves is 32 bits of bytes.
             if self._output_transit_bytes + extra > _TDM_A2A_MAX_TRANSIT_BYTES:
                 raise ValueError(
                     f"the TDM all2all takes an output transit buffer of at most "
@@ -579,16 +580,25 @@ class All2allSdma:
             # instead.
             self._tdm_scratch = None
             self._tdm_scratch_ok = False
+            self._tdm_ll_scratch = False
             if self._reduce or self._copy_out:
                 # A tile of slack: the load of a last piece is rounded up to whole rows.
                 # A third half takes the sums the peers send back (_fused).
                 halves = 3 if self._fused else 2
                 scratch_bytes = halves * self._tdm_half_bytes + _TDM_A2A_TILE_BYTES
+                # Behind that the two halves of the LL128 area, if their offsets fit
+                # the 32 bits the kernel has for them; zeroed, as a line of no call is.
+                ll_scratch_at = _align_up(scratch_bytes, _TDM_A2A_LL128_ALIGN)
+                ll_in_scratch = bool(ll_half) and ll_scratch_at + 2 * ll_half <= 1 << 32
+                if ll_in_scratch:
+                    scratch_bytes = ll_scratch_at + 2 * ll_half
                 self._tdm_scratch = torch.empty(
                     scratch_bytes // 4,
                     dtype=torch.int32,
                     device=self._tdm_sync.device,
                 )
+                if ll_in_scratch:
+                    self._tdm_scratch[ll_scratch_at // 4 :].zero_()
                 cpu, gpu, _number, direct = self._handle.register_output_buffer(
                     self._tdm_scratch.data_ptr(), scratch_bytes
                 )
@@ -600,6 +610,9 @@ class All2allSdma:
                     self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 80
                 ).value = gpu
                 self._tdm_scratch_ok = self._tdm_all_ranks(direct)
+                if self._tdm_scratch_ok and ll_in_scratch:
+                    self._tdm_ll_scratch = True
+                    self._tdm_ll_elems = ll_scratch_at // 4
             if own_result:
                 self._tdm_result = torch.empty(
                     result_bytes // 4, dtype=torch.int32, device=self._tdm_sync.device
@@ -770,9 +783,12 @@ class All2allSdma:
             word |= self._reduce << 60
             if self._tdm_scratch_ok:
                 word |= 1 << 59
-        elif wide and not lines and self._tdm_scratch_ok:
-            # Bit 59 without a reduce: the tiles land in the scratch.
+        elif self._tdm_scratch_ok:
+            # Bit 59 without a reduce: the tiles, or the lines, land in the scratch.
             word |= 1 << 59
+        if ll and self._tdm_ll_scratch:
+            # Bit 51: the LL128 area is the one in the scratch.
+            word |= 1 << 51
         if self._scatter:
             word |= 1 << 57
         if self._gather:

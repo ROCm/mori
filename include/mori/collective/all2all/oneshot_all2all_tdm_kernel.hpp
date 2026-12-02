@@ -689,7 +689,8 @@ __device__ __forceinline__ void CclTdmA2aLinesOverlapped(
 // first are copied while later ones are still being pushed.
 __device__ __forceinline__ void CclTdmA2aCopyOverlapped(
     int myPe, int npes, const uint32_t* src4, uint32_t* out4, uint32_t* localTransit,
-    const application::SymmMemObjPtr& outputTransitMemObj, uint32_t chunk4, uint64_t call,
+    const application::SymmMemObjPtr& outputTransitMemObj,
+    const application::SymmMemObjPtr& landMemObj, uint32_t chunk4, uint64_t call,
     uint32_t halfElems, uint32_t wordsElems, uint32_t grid, uint32_t blk, int warpId,
     uint32_t totalWarps, unsigned* next, uint32_t* ldsTile, int laneId, int waveSize,
     uint32_t srcStride) {
@@ -716,11 +717,14 @@ __device__ __forceinline__ void CclTdmA2aCopyOverlapped(
     }
     uint32_t* const peer =
         reinterpret_cast<uint32_t*>(outputTransitMemObj->GetAs<uint8_t*>(static_cast<int>(destPe)));
+    uint32_t* const peerLand =
+        reinterpret_cast<uint32_t*>(landMemObj->GetAs<uint8_t*>(static_cast<int>(destPe)));
     // With system scope on the TDM store the tile is not left in this GPU's cache, so the word
     // follows s_wait_tensorcnt(0) without the system fence of the zero-copy path, whose global_wb
     // writes this GPU's dirty lines back. Lanes' stores are not counted by tensorcnt, so a tile
     // that has any takes the fence.
-    if (CclTdmA2aWarpCopySys(peer + half + me * chunk4 + off, src, n, ldsTile, laneId, waveSize)) {
+    if (CclTdmA2aWarpCopySys(peerLand + half + me * chunk4 + off, src, n, ldsTile, laneId,
+                             waveSize)) {
       __threadfence_system();
     }
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -749,7 +753,7 @@ __device__ __forceinline__ void CclTdmA2aCopyOverlapped(
   const uint32_t landing = first < items ? (items - 1 - first) / stride + 1 : 0;
   const uint32_t peers = np - 1;
   const uint32_t pairs = landing * peers;
-  const uint32_t* const from = localTransit + half;
+  const uint32_t* const from = reinterpret_cast<const uint32_t*>(landMemObj->localPtr) + half;
   const uint64_t* const words = reinterpret_cast<const uint64_t*>(localTransit + wordsElems);
   while (true) {
     unsigned q32 = 0;
@@ -2065,10 +2069,14 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
   const uint32_t srcStride = (outputReg >> 63) != 0 ? 0 : chunk4;
 
   if (llElems != 0) {
+    // Bit 51 of outputReg: the LL128 area is in the scratch, ordinary memory, instead of the
+    // output transit buffer, which is uncached and slow for the lanes that read the lines.
+    const application::SymmMemObjPtr& llIn =
+        ((outputReg >> 51) & 1ULL) != 0 ? scratchMemObj : outputTransitMemObj;
     // Bits 60-61 of outputReg: an all-reduce of the kind they name (CclArAdd).
     const int reduceKind = static_cast<int>((outputReg >> 60) & 3ULL);
     if (reduceKind != 0) {
-      detail::CclTdmArLl128(myPe, npes, input, out4, outputTransitMemObj, chunk4 * 4, call,
+      detail::CclTdmArLl128(myPe, npes, input, out4, llIn, chunk4 * 4, call,
                             (llElems + static_cast<uint32_t>(call & 1ULL) * llHalfElems) * 4,
                             static_cast<uint32_t>(warpId) * grid + blk, totalWarps, laneId,
                             reduceKind, srcStride * 4);
@@ -2078,8 +2086,8 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
       return;
     }
     detail::CclTdmA2aLl128(
-        myPe, npes, input, out4 != nullptr ? out4 : localTransit, outputTransitMemObj, chunk4 * 4,
-        call, (llElems + static_cast<uint32_t>(call & 1ULL) * llHalfElems) * 4,
+        myPe, npes, input, out4 != nullptr ? out4 : localTransit, llIn, chunk4 * 4, call,
+        (llElems + static_cast<uint32_t>(call & 1ULL) * llHalfElems) * 4,
         static_cast<uint32_t>(warpId) * grid + blk, totalWarps, laneId, waveSize, srcStride * 4);
     if (threadIdx.x == 0) {
       __scoped_atomic_store_n(sync + blk, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
@@ -2129,6 +2137,10 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
           half, wordsElems, tileStride, detail::kCclTdmA2aWordGap, grid, blk, warpId, totalWarps,
           ldsTile, laneId, waveSize, copyBlocks, sync + MORI_CCL_TDM_A2A_SYNC_CURSOR, srcStride);
     } else {
+      // Bit 59: the handle has a scratch every rank reaches, and what the peers send lands
+      // there instead of in the output transit buffer, which is uncached memory.
+      const application::SymmMemObjPtr& landsIn =
+          ((outputReg >> 59) & 1ULL) != 0 ? scratchMemObj : outputTransitMemObj;
       // Lines for a small call, if a half holds every rank's: a chunk as lines is 32 / 30 of
       // its size.
       const uint32_t lineRegion = (chunk4 + detail::kCclLineTileData - 1) /
@@ -2136,14 +2148,15 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
       if (chunk4 * 4 * static_cast<uint32_t>(npes) < detail::kCclTdmA2aLinesMaxBytes &&
           lineRegion * static_cast<uint32_t>(npes) <= halfElems) {
         detail::CclTdmA2aLinesOverlapped(myPe, npes, reinterpret_cast<const uint32_t*>(input), out4,
-                                         localTransit, outputTransitMemObj, chunk4, call, halfElems,
-                                         lineRegion, grid, blk, warpId, totalWarps, &s_nextPair,
-                                         ldsTile, laneId, waveSize, srcStride);
+                                         reinterpret_cast<uint32_t*>(landsIn->localPtr), landsIn,
+                                         chunk4, call, halfElems, lineRegion, grid, blk, warpId,
+                                         totalWarps, &s_nextPair, ldsTile, laneId, waveSize,
+                                         srcStride);
       } else {
         detail::CclTdmA2aCopyOverlapped(myPe, npes, reinterpret_cast<const uint32_t*>(input), out4,
-                                        localTransit, outputTransitMemObj, chunk4, call, halfElems,
-                                        wordsElems, grid, blk, warpId, totalWarps, &s_nextPair,
-                                        ldsTile, laneId, waveSize, srcStride);
+                                        localTransit, outputTransitMemObj, landsIn, chunk4, call,
+                                        halfElems, wordsElems, grid, blk, warpId, totalWarps,
+                                        &s_nextPair, ldsTile, laneId, waveSize, srcStride);
       }
     }
     if (threadIdx.x == 0) {
@@ -2404,11 +2417,14 @@ __device__ __forceinline__ void TdmWideKernel_body(
     const uint32_t lineRegion =
         (chunk4 + tileData - 1) / tileData * tileLines * detail::kCclLineElems;
     if (lineRegion * static_cast<uint32_t>(npes) <= halfElems) {
+      // Bit 59: the lines land in the scratch, as the tiles below do.
+      const application::SymmMemObjPtr& landsIn =
+          ((outputReg >> 59) & 1ULL) != 0 ? scratchMemObj : outputTransitMemObj;
       detail::CclTdmWideGatherLines(
           myPe, npes, reinterpret_cast<const uint32_t*>(input), reinterpret_cast<uint32_t*>(output),
-          reinterpret_cast<uint32_t*>(outputTransitMemObj->localPtr), outputTransitMemObj, chunk4,
-          call, halfElems, tileLines, lineRegion, grid, sumGrid, blk, sums, warpId, warps, ldsTile,
-          laneId, waveSize, ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr);
+          reinterpret_cast<uint32_t*>(landsIn->localPtr), landsIn, chunk4, call, halfElems,
+          tileLines, lineRegion, grid, sumGrid, blk, sums, warpId, warps, ldsTile, laneId, waveSize,
+          ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr);
       __syncthreads();
       if (threadIdx.x == 0) {
         __scoped_atomic_store_n(mine, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
