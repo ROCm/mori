@@ -39,10 +39,9 @@ namespace fs = std::filesystem;
 
 namespace mori::umbp::segment {
 
-bool Scanner::RefreshFromDisk(const std::string& dir, StorageIoDriver& io_driver, Index& index,
-                              bool read_only_shared, bool force_full_rescan,
-                              std::string* error_message, int extra_open_flags) const {
-  if (force_full_rescan) index.ResetMetadata();
+bool Scanner::ScanDisk(const std::string& dir, StorageIoDriver& io_driver, Index& index,
+                       std::string* error_message, int extra_open_flags) const {
+  index.ResetMetadata();
 
   std::vector<uint64_t> ids;
   if (fs::exists(dir)) {
@@ -62,12 +61,10 @@ bool Scanner::RefreshFromDisk(const std::string& dir, StorageIoDriver& io_driver
   std::sort(ids.begin(), ids.end());
 
   for (uint64_t sid : ids) {
-    if (index.HasKnownSegment(sid)) continue;
     Meta seg;
     seg.id = sid;
     seg.path = dir + "/" + BuildFileName(sid);
-    seg.fd = open(seg.path.c_str(),
-                  (read_only_shared ? O_RDONLY : (O_RDWR | O_CREAT)) | extra_open_flags, 0644);
+    seg.fd = open(seg.path.c_str(), O_RDWR | O_CREAT | extra_open_flags, 0644);
     if (seg.fd < 0) {
       if (error_message) *error_message = "failed to open segment " + seg.path;
       return false;
@@ -81,7 +78,6 @@ bool Scanner::RefreshFromDisk(const std::string& dir, StorageIoDriver& io_driver
     }
     seg.write_offset = static_cast<uint64_t>(st.st_size);
     index.MutableSegments()[sid] = seg;
-    index.MarkKnownSegment(sid);
     index.AdvanceNextSegmentId(sid + 1);
   }
 
@@ -89,11 +85,11 @@ bool Scanner::RefreshFromDisk(const std::string& dir, StorageIoDriver& io_driver
     auto& seg = kv.second;
     struct stat st;
     if (fstat(seg.fd, &st) != 0) {
-      if (error_message) *error_message = "failed to stat segment during refresh";
+      if (error_message) *error_message = "failed to stat segment during scan";
       return false;
     }
     uint64_t file_size = static_cast<uint64_t>(st.st_size);
-    uint64_t offset = force_full_rescan ? 0 : seg.scanned_offset;
+    uint64_t offset = 0;
 
     // Header and key live in the record's aligned prefix, so one kRecordAlign
     // block covers both for any key short enough to fit — always true for the

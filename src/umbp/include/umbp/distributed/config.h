@@ -79,8 +79,8 @@ struct ClientRegistryConfig {
     return cfg;
   }
 
-  // Current Masters advertise this so weighted peers may heartbeat aggregate
-  // same-tier capacity together with max_allocatable_bytes. A pre-weighted
+  // Current Masters advertise this so peers with a tiered policy may heartbeat
+  // aggregate same-tier capacity together with max_allocatable_bytes. An older
   // Master leaves it false (proto3 default); peers then keep heartbeats at the
   // first instance per tier so rolling upgrades cannot over-admit a value no
   // single backend can hold. Tests set this false to emulate that Master.
@@ -208,8 +208,7 @@ struct PeerSsdConfig {
 
 enum class PoolPlacementPolicy {
   SINGLE_BACKEND = 0,
-  WEIGHTED = 1,
-  TIERED = 2,
+  TIERED = 1,
 };
 
 // One named backend instance on a peer. Only the ownership block selected by
@@ -223,10 +222,6 @@ struct BackendInstanceConfig {
   PeerSsdConfig ssd;
   // SSD staging arena in pages; 0 = the preset (SsdStagingPages).
   int ssd_staging_buffer_slots = 0;
-  // Relative admission share within this tier when WEIGHTED placement is
-  // enabled. Must be positive; legacy and SINGLE_BACKEND paths ignore it.
-  // Appended to preserve existing positional aggregate initializers.
-  uint32_t placement_weight = 1;
 };
 
 // Staging pages for an SSD backend: `slots` when set, else 4 GiB capped at the
@@ -342,9 +337,9 @@ struct PoolClientConfig {
   // locally.  In every mode it still serves the master's EvictKey.
   PeerEvictionMode eviction_mode = PeerEvictionMode::kLocal;
 
-  // Compatibility is the default. WEIGHTED distributes new keys among all
-  // configured same-tier instances according to placement_weight. Appended to
-  // preserve existing positional aggregate initializers.
+  // Compatibility is the default. TIERED places by the logical tiers below,
+  // weighted among the members of a tier. Appended to preserve existing
+  // positional aggregate initializers.
   PoolPlacementPolicy placement_policy = PoolPlacementPolicy::SINGLE_BACKEND;
 
   // Opt-in ephemeral peer service for test/benchmark harnesses. When true,
@@ -355,7 +350,7 @@ struct PoolClientConfig {
   // Optional declarative policy. policy_config_path is loaded at Init and
   // lowered into named backends plus logical_tiers. Callers that load JSON
   // themselves may populate logical_tiers directly. Empty fields preserve the
-  // legacy SINGLE_BACKEND/WEIGHTED behavior. Appended for aggregate-init
+  // legacy SINGLE_BACKEND behavior. Appended for aggregate-init
   // compatibility.
   std::string policy_config_path;
   std::vector<LogicalTierConfig> logical_tiers;

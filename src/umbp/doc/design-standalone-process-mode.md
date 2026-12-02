@@ -385,15 +385,14 @@ per-caller — per-tenant DRAM quota is not implemented (§8, item 2).
 
 ### 5.5 Duplicate writes from sibling workers
 
-`local/` mode provides a Shared-SSD Leader/Follower model
+`local/` mode used to provide a Shared-SSD Leader/Follower model
 (`UMBPRole::SharedSSDLeader`/`SharedSSDFollower`, `common/config.h`)
-for the case where N sibling worker processes each own their own
-`LocalStorageManager` but point at one shared on-disk SSD directory:
-only the leader writes to SSD, followers open it read-only
-(`standalone_client.cpp`, `local_storage_manager.cpp`,
-`ssd_tier.cpp`), so sibling ranks do not issue duplicate or concurrent
-writes to the shared segmented-log. Role assignment uses rank-0-elects-
-leader logic in `UMBPConfig::FromEnvironment()`.
+for the case where N sibling worker processes each owned their own
+`LocalStorageManager` but pointed at one shared on-disk SSD directory:
+only the leader wrote to SSD and followers opened it read-only, so
+sibling ranks did not issue duplicate or concurrent writes to the shared
+segmented-log. That model is gone: `LocalStorageManager` was removed, and
+`SSDTier` no longer has a read-only way to open another process's log.
 
 Standalone-process mode addresses the same concern by construction
 rather than by role coordination, because its topology is different:
