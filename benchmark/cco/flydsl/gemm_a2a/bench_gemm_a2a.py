@@ -77,7 +77,13 @@ from mori.ops.gemm_a2a import (
     preshuffle_b,
 )
 from mori.ops.gemm_a2a import timeline
-from mori.ops.gemm_a2a.layout import default_block_m, waves_chunk_plan
+from mori.ops.gemm_a2a.layout import (
+    boundary_schedule,
+    default_block_m,
+    default_schedule,
+    order_chunk_plan,
+    waves_chunk_plan,
+)
 from mori.ops.gemm_a2a.kernels_fused import (
     compile_fused_gemm_a2a,
     compile_gemm_local,
@@ -319,14 +325,18 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     """Everything one case needs before any window exists."""
     # All three want the [dst][M][shard_n] slab; only two of them push it
     # with the copy engine.
+    num_cus = torch.cuda.get_device_properties(local_rank).multi_processor_count
     if args.block_m == 0:
-        # mxfp8's 256 is a property of the packed A scale; ptpc's is the larger
-        # tile whenever there are at least two waves of it.
+        # mxfp8's 256 is a property of the packed A scale; ptpc's is 128 when
+        # the call is link-bound, else the larger tile whenever there are at
+        # least two waves of it -- GemmA2AOp's rule.
         args.block_m = default_block_m(
             args.m,
             args.n,
             args.quant,
-            num_cus=torch.cuda.get_device_properties(local_rank).multi_processor_count,
+            num_cus=num_cus,
+            world_size=world_size,
+            k=args.k,
         )
     needs_staging = args.mode in (
         "split-sdma",
@@ -341,17 +351,39 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     # An explicit plan is a requirement, not a preference: it is validated
     # rather than rounded, because a silently different plan is a different
     # experiment.
+    # --schedule boundary: a host-built tile order where it applies (else the
+    # kernel's own), written into the window by _run_case.
+    order = None
+    schedule = args.schedule
+    if schedule == "auto":
+        schedule = default_schedule(
+            args.m // args.block_m, args.n // args.block_n, world_size, args.k, num_cus
+        )
+    if args.mode == "fused-sdma" and schedule == "boundary":
+        order = boundary_schedule(
+            args.m // args.block_m,
+            args.n // world_size // args.block_n,
+            world_size,
+            rank,
+            num_cus,
+        )
     plan = ()
     if needs_sdma and args.chunk_plan:
         plan = tuple(int(t) for t in args.chunk_plan.split(","))
         chunks = len(plan)
     elif args.mode == "fused-sdma" and args.chunk_rule == "waves":
-        # GemmA2AOp's default: one chunk per GEMM wave.
-        plan = waves_chunk_plan(
-            args.m // args.block_m,
-            args.n // args.block_n,
-            torch.cuda.get_device_properties(local_rank).multi_processor_count,
-        )
+        # GemmA2AOp's default: one chunk per GEMM wave, of the order it runs.
+        if order is not None:
+            plan = order_chunk_plan(
+                order,
+                args.m // args.block_m,
+                args.n // world_size // args.block_n,
+                world_size,
+                rank,
+                num_cus,
+            )
+        else:
+            plan = waves_chunk_plan(args.m // args.block_m, args.n // args.block_n, num_cus)
         chunks = len(plan)
     cfg = a2a_config(
         world_size=world_size,
@@ -362,7 +394,13 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         staged=needs_staging,
         counter_chunks=chunks,
         chunk_plan=plan,
+        sched_capacity=len(order) if order is not None else 0,
     )
+    sched_codes = None
+    if order is not None:
+        sched_codes = torch.tensor(
+            [bm * cfg.n_blocks + bn for bm, bn in order], dtype=torch.int32
+        )
     a, b, sa, sb = make_operands(rank, args.m, args.n, args.k, args.quant)
     b_shuf = preshuffle_b(b)
 
@@ -394,6 +432,7 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         stamp_drain=stamp_drain,
         stamp_grid=stamp_grid if args.timeline else 0,
         n_stamps=n_stamps if args.timeline else 0,
+        sched_codes=sched_codes,
     )
 
 
@@ -413,6 +452,10 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
     # case: the election counters, flags and credits are read before they are
     # written, and a previous case's residue would elect on the wrong count.
     from_gpu_ptr(mem.ptr, (alloc_bytes,), torch.uint8).zero_()
+    if P.sched_codes is not None:
+        from_gpu_ptr(
+            mem.ptr + cfg.sched_off, (P.sched_codes.numel(),), torch.int32
+        ).copy_(P.sched_codes)
     recv = from_gpu_ptr(
         mem.ptr + cfg.recv_off,
         (world_size * args.m, cfg.shard_n),
@@ -465,6 +508,7 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             war_credit=not args.no_war_credit,
             emit_put=not args.no_put,
             ctr_order=args.ctr_order,
+            sched_off=cfg.sched_off if P.sched_codes is not None else 0,
         )
     else:
         gemm = compile_gemm_local(
@@ -701,6 +745,7 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "chunk_plan": list(cfg.chunk_tiles) if needs_sdma else [],
             "chunk_rule": args.chunk_rule,
             "ctr_order": args.ctr_order,
+            "schedule": "boundary" if P.sched_codes is not None else "rotated",
             "us": max(g["us"] for g in gathered),
             "rel_l2": rel_l2,
             "validated": all(g["ok"] for g in gathered),
@@ -770,6 +815,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="waves: one chunk per GEMM wave (layout.waves_chunk_plan), "
         "GemmA2AOp's default; fused-sdma only, overrides --chunks but not "
         "--chunk-plan",
+    )
+    p.add_argument(
+        "--schedule",
+        choices=("rotated", "boundary", "auto"),
+        default="rotated",
+        help="fused-sdma's tile order: the kernel's own, layout.boundary_schedule "
+        "where it applies, or auto (layout.default_schedule, GemmA2AOp's default); "
+        "the result row says which ran",
     )
     p.add_argument(
         "--ctr-order",

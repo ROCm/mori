@@ -138,6 +138,7 @@ def case_correct(op, rank, world, n, k, quant):
         "counters_left": left,
         # The chunks each M ran with: the wave rule's plan, or [] for even ones.
         "plans": {str(m): list(op.chunk_plan_for(m)) for m in op._shape_slot},
+        "scheduled": {str(m): op.order_for(m) is not None for m in op._shape_slot},
         "chunks": {str(m): op.chunks_for(m) for m in op._shape_slot},
         "ok": all(w < TOL for *_, w in out) and left == 0,
     }
@@ -241,7 +242,15 @@ def main() -> int:
                 False,
                 "correct/fused/ptpc/even",
                 {"chunk_rule": "even", "ctr_order": "acq_rel"},
-            )
+            ),
+            (
+                "correct",
+                "fused",
+                "ptpc",
+                False,
+                "correct/fused/ptpc/boundary",
+                {"schedule": "boundary"},
+            ),
         ]
         runs += [
             (

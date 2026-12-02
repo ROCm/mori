@@ -81,8 +81,15 @@ def test_recv_region_is_the_whole_output_and_staging_is_opt_in():
 
 
 def test_every_region_is_disjoint_and_inside_the_window():
-    for staged in (False, True):
-        c = layout.a2a_config(**MODEL, staged=staged, counter_chunks=4)
+    for staged, sched in ((False, 0), (True, 0), (True, 16 * 72)):
+        c = layout.a2a_config(
+            **MODEL,
+            staged=staged,
+            counter_chunks=4,
+            counter_shape_slots=2,
+            counter_shape_index=1,
+            sched_capacity=sched,
+        )
         regions = [
             ("start", c.start_off, c.end_off),
             ("end", c.end_off, c.end_off),
@@ -90,13 +97,14 @@ def test_every_region_is_disjoint_and_inside_the_window():
             ("counters", c.counter_region_off, c.counter_bytes),
             ("locks", c.lock_off, c.lock_bytes),
             ("credits", c.credit_off, c.credit_bytes),
+            ("schedules", c.sched_region_off, c.sched_bytes),
             ("staging", c.staging_off, c.staging_bytes),
             ("recv", c.recv_off, c.recv_bytes),
         ]
         regions = [r for r in regions if r[2] > 0]
         regions.sort(key=lambda r: r[1])
         for (an, ao, asz), (bn, bo, _) in zip(regions, regions[1:]):
-            assert ao + asz <= bo, f"staged={staged}: {an} overruns {bn}"
+            assert ao + asz <= bo, f"staged={staged} sched={sched}: {an} overruns {bn}"
         last_n, last_o, last_sz = regions[-1]
         assert last_o + last_sz <= c.window_bytes, f"{last_n} past the window"
 
@@ -368,6 +376,125 @@ def test_waves_chunk_plan_merges_neither_end():
 def test_waves_chunk_plan_rejects(args, match):
     with pytest.raises(ValueError, match=match):
         layout.waves_chunk_plan(*args)
+
+
+@pytest.mark.parametrize(
+    "world_size, n, k, link, picks",
+    [
+        # MiniMax-M3 dense QKV at P=4: link-bound, 128 up to 8 waves of 256x256
+        # (M=16384 is 9).
+        (4, 9216, 6144, True, (128, 128, 128, 256)),
+        # Llama-70B at P=4 (4*8192 = 32768): link-bound; M=16384 is 10 waves.
+        (4, 10240, 8192, True, (128, 128, 128, 256)),
+        # Llama-405B at P=4 and 70B at P=8: the P=8 rule, unchanged.
+        (4, 18432, 16384, False, (256, 256, 256, 256)),
+        (8, 10240, 8192, False, (128, 256, 256, 256)),
+        # Llama-8B at P=8 (8*4096): link-bound; M=16384 is 6 waves.
+        (8, 6144, 4096, True, (128, 128, 128, 128)),
+    ],
+)
+def test_the_tile_rule_takes_128_where_the_link_bounds_the_call(world_size, n, k, link, picks):
+    assert layout.link_bound(world_size, k) is link
+    got = tuple(
+        layout.default_block_m(m, n, num_cus=256, world_size=world_size, k=k)
+        for m in (2048, 4096, 8192, 16384)
+    )
+    assert got == picks
+    # Without the world size and K the rule is the P=8 one.
+    assert layout.default_block_m(8192, n, num_cus=256) == 256
+
+
+@pytest.mark.parametrize(
+    "m_tiles, n_blocks, world_size, k, want",
+    [
+        # 70B at P=8, 256x256: M=8192 is 5 waves, M=4096 2.5.
+        (32, 40, 8, 8192, "boundary"),
+        (16, 40, 8, 8192, "rotated"),
+        # 405B at P=4 (65536), M=8192: 9 waves.
+        (32, 72, 4, 16384, "boundary"),
+        # Qwen3-32B at P=8 (40960) and the link-bound shapes: never.
+        (64, 40, 8, 5120, "rotated"),
+        (128, 36, 4, 6144, "rotated"),
+    ],
+)
+def test_default_schedule_is_boundary_only_where_it_measured_faster(
+    m_tiles, n_blocks, world_size, k, want
+):
+    assert layout.default_schedule(m_tiles, n_blocks, world_size, k, 256) == want
+
+
+def test_rotated_order_is_the_kernels_destination_rotated_walk():
+    order = layout.rotated_order(4, 5, 8, rank=3)
+    assert sorted(order) == [(bm, bn) for bm in range(4) for bn in range(40)]
+    # Position p = (block_m * npp + n_in) * world + dseq; dest = (dseq + rank) % world.
+    for p, (bm, bn) in enumerate(order):
+        rest, dseq = divmod(p, 8)
+        assert bm == rest // 5 and bn == ((dseq + 3) % 8) * 5 + rest % 5
+
+
+@pytest.mark.parametrize(
+    "m_tiles, npp, world",
+    [(16, 5, 8), (32, 5, 8), (64, 5, 8), (16, 9, 8), (64, 9, 8), (32, 9, 4), (16, 10, 4), (8, 5, 8)],
+)
+def test_boundary_schedule_leaves_whole_rows_in_the_last_wave(m_tiles, npp, world):
+    """A permutation of the kernel's tiles in which the last wave of the XCDs
+    serving a remote destination slot (``x % world``; one XCD at P=8, two at
+    P=4, which split each row's tiles) holds whole row tiles of that
+    destination, the rest of the wave own-destination tiles, and fewer of them
+    than the kernel's order leaves there."""
+    cus = 256
+    wave = cus // layout.XCDS
+    for rank in range(world):
+        order = layout.boundary_schedule(m_tiles, npp, world, rank, cus)
+        base = layout.rotated_order(m_tiles, npp, world, rank)
+        assert order is not None and sorted(order) == sorted(base)
+        per = len(order) // layout.XCDS
+        last = per % wave or wave
+
+        def last_wave_remote(o, slot):
+            tiles = [
+                o[layout.XCDS * i + x]
+                for x in range(slot, layout.XCDS, world)
+                for i in range(per - last, per)
+            ]
+            return [(bm, bn) for bm, bn in tiles if bn // npp != rank]
+
+        for slot in range(1, world):
+            remote = last_wave_remote(order, slot)
+            rows = {}
+            for bm, bn in remote:
+                rows.setdefault((bn // npp, bm), set()).add(bn % npp)
+            assert all(len(c) == npp for c in rows.values()), (slot, rows)
+            assert 0 < len(remote) < len(last_wave_remote(base, slot))
+
+
+@pytest.mark.parametrize(
+    "m_tiles, npp, world",
+    [(8, 9, 8), (16, 9, 4), (16, 18, 4)],
+)
+def test_boundary_schedule_is_none_where_it_does_not_apply(m_tiles, npp, world):
+    """One wave per XCD, or more moved tiles than the own XCDs' wave can take."""
+    assert all(
+        layout.boundary_schedule(m_tiles, npp, world, r, 256) is None for r in range(world)
+    )
+
+
+@pytest.mark.parametrize("m_tiles, npp, world", [(16, 5, 8), (32, 9, 4), (64, 9, 8), (128, 9, 4)])
+def test_order_chunk_plan_on_the_kernels_order_is_the_wave_plan(m_tiles, npp, world):
+    for rank in (0, world - 1):
+        order = layout.rotated_order(m_tiles, npp, world, rank)
+        assert layout.order_chunk_plan(
+            order, m_tiles, npp, world, rank, 256
+        ) == layout.waves_chunk_plan(m_tiles, npp * world, 256)
+
+
+def test_order_chunk_plan_under_the_boundary_schedule():
+    """70B at M=8192 (256x256): the last chunk is the 4 row tiles the schedule
+    leaves in the last wave, where the kernel's order leaves 7."""
+    order = layout.boundary_schedule(32, 5, 8, 0, 256)
+    plan = layout.order_chunk_plan(order, 32, 5, 8, 0, 256)
+    assert plan == (6, 6, 7, 9, 4)
+    assert layout.waves_chunk_plan(32, 40, 256)[-1] == 7
 
 
 # --------------------------------------------------------------------------
