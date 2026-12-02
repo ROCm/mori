@@ -180,7 +180,7 @@ _TDM_WIDE_TILE_ROWS = 32
 # The all-reduce in two transfers takes that kernel from this many bytes a rank on,
 # which is every call above the one-transfer limit of _AllreduceTdm; below
 # _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES it goes as lines (CclTdmWideReduceLines).
-_TDM_WIDE_FUSE_MIN_BYTES = 2 * 1024 * 1024
+_TDM_WIDE_FUSE_MIN_BYTES = 1024 * 1024
 # Blocks of that kernel that only sum or copy, at most 2 * _TDM_A2A_MAX_BLOCKS.
 # With 64 blocks transferring, fewer leave work to finish after the transfer
 # and more get in each other's way.
@@ -1882,7 +1882,8 @@ class _AllreduceTdm:
     copies in memory of the handle.
     """
 
-    _ONESHOT_MAX_BYTES = 2 << 20
+    # One transfer below 1 MiB; from there on two as lines are faster.
+    _ONESHOT_MAX_BYTES = (1 << 20) - 4
     # Buffers of at most this many bytes go as LL128 lines, the sum taken while
     # the lines are read (32-bit integers and float32).
     _LL_MAX_BYTES = 128 * 1024

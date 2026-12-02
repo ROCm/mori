@@ -53,10 +53,10 @@ _CHECK_COUNTS = (
     (1 << 15) - 4,
     1 << 15,  # 128 KiB of int32: the largest call that goes as LL128 lines
     (1 << 15) + 4,
-    (1 << 19) - 4,
-    1 << 19,  # 2 MiB of int32: the largest one-shot call
-    (1 << 19) + 4,  # the smallest two-shot call, which goes as lines
-    (1 << 19) + 7,  # not a multiple of the ranks
+    (1 << 18) - 4,  # just below 1 MiB of int32: the largest one-shot call
+    1 << 18,  # the smallest two-shot call, which goes as lines
+    (1 << 18) + 4,
+    (1 << 18) + 7,  # not a multiple of the ranks
     (1 << 20) - 4,
     1 << 20,
     (1 << 20) + 4,

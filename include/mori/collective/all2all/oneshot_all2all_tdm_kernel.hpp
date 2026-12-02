@@ -1456,8 +1456,17 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
       CclTdmA2aWaitLocal(ownDone + b, call, myPe, "this rank's transfer blocks");
     }
   }
-  // Areas of whole rows: one a rank and one more.
-  const size_t areaLines = ldsWarp / kCclLineElems / (np + 1) / perRow * perRow;
+  // A piece is as many lines, in whole rows, as give every warp of these blocks one piece, which
+  // measures fastest: small pieces, but no more of them than warps. No fewer than one row, two
+  // for an all-reduce, whose pieces cross the link twice; no more than two rows, or what the
+  // areas of an all-reduce hold: one a rank and one for the sum it both sends and keeps.
+  const size_t sumWarps = sumGrid * warpsPerBlock;
+  const size_t minLines = gather ? 2 * perRow : perRow;
+  const size_t maxLines =
+      gather ? ldsWarp / kCclLineElems / (np + 1) / perRow * perRow : 2 * perRow;
+  size_t areaLines = ((chunkLines + sumWarps - 1) / sumWarps + perRow - 1) / perRow * perRow;
+  if (areaLines < minLines) areaLines = minLines;
+  if (areaLines > maxLines) areaLines = maxLines;
   const size_t area = areaLines * kCclLineElems;
   const size_t step = areaLines;
   const size_t pieces = (chunkLines + step - 1) / step;
@@ -1468,7 +1477,7 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
   const uint32_t* const land = scratch + half;
   const uint32_t* const got = scratch + 2 * halfElems;
   uint32_t* const sent = ldsTile + me * area;
-  uint32_t* const kept = ldsTile + np * area;
+  uint32_t* const kept = gather ? ldsTile + np * area : sent;
   const bool peerLane = laneId < npes && laneId != myPe;
   const size_t rowE = static_cast<size_t>(waveSize) * 4;
 
@@ -1552,7 +1561,7 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
         v = CclArAdd4(v, *reinterpret_cast<const uint4*>(ldsTile + s * area + e), kind);
       }
       *reinterpret_cast<uint4*>(sent + e) = v;
-      *reinterpret_cast<uint4*>(kept + e) = v;
+      if (gather) *reinterpret_cast<uint4*>(kept + e) = v;
     }
     if (!gather) {
       // A reduce-scatter: the sum of this rank's chunk is all there is.
