@@ -175,8 +175,10 @@ _TDM_WIDE_GATHER_LINES_MIN_BYTES = 8 * 1024 * 1024
 # TDM engine, and two warps on one take turns.
 _TDM_WIDE_THREADS = 8 * _TDM_WAVE_SIZE
 _TDM_WIDE_TILE_ROWS = 32
-# The all-reduce in two transfers takes that kernel from this many bytes a rank on.
-_TDM_WIDE_FUSE_MIN_BYTES = 16 * 1024 * 1024
+# The all-reduce in two transfers takes that kernel from this many bytes a rank on,
+# which is every call above the one-transfer limit of _AllreduceTdm; below
+# _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES it goes as lines (CclTdmWideReduceLines).
+_TDM_WIDE_FUSE_MIN_BYTES = 2 * 1024 * 1024
 # Blocks of that kernel that only sum or copy, at most 2 * _TDM_A2A_MAX_BLOCKS.
 # With 64 blocks transferring, fewer leave work to finish after the transfer
 # and more get in each other's way.
@@ -728,6 +730,9 @@ class All2allSdma:
             if fused:
                 # Bit 58: the all-reduce in two transfers.
                 word |= 1 << 58
+                if nbytes < _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES:
+                    # Bit 49: as lines.
+                    word |= 1 << 49
                 if reg and reg[5]:
                     # Bit 38: the sums go straight into the registered outputs.
                     word |= 1 << 38
@@ -859,8 +864,6 @@ class All2allSdma:
             )
         size = tensor.numel() * tensor.element_size()
         least = _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
-        if self._fused:
-            least = _TDM_WIDE_FUSE_MIN_BYTES
         if size < least:
             # No call into it could be large enough to land directly.
             return False
@@ -1862,7 +1865,7 @@ class _AllreduceTdm:
     copies in memory of the handle.
     """
 
-    _ONESHOT_MAX_BYTES = 4 << 20
+    _ONESHOT_MAX_BYTES = 2 << 20
     # Buffers of at most this many bytes go as LL128 lines, the sum taken while
     # the lines are read (32-bit integers and float32).
     _LL_MAX_BYTES = 128 * 1024

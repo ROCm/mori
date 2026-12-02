@@ -1385,6 +1385,197 @@ __device__ __forceinline__ void CclTdmWideGatherLines(
   }
 }
 
+// The all-reduce in two transfers with lines both ways, so that no rank waits for a store to be
+// through before it says so, nor says so: two round trips to the other GPUs less than with words.
+// A line holds 30 elements and the stamp; line g of a chunk holds its elements from 30 * g, so
+// that whoever reads lines needs not know the tiles they came in.
+//   Transfer blocks: a warp packs a tile of whole lines of the chunk for a rank and stores it at
+// myPe * lineRegion of the half of that rank's scratch the call number selects.
+//   The other blocks: a warp takes a piece of this rank's chunk, as many lines as an area
+// holds. Its LDS is five areas of lines. It loads the
+// piece of every peer as it landed, lines and all, and packs this rank's own into the same
+// form; the lanes add area to area, stamp slots included, which costs nothing and keeps the
+// loop the plain one. The sum is written twice: once to be stamped and sent to every peer as it
+// is, at the third half of their scratch, and once to have the two elements put back behind
+// each row and be stored into this rank's chunk of res4. The peers' sums of the same piece then
+// land in the three areas the peers' data was in, are checked and stored into res4 the same way.
+//   In place is safe as in CclTdmWide: a piece of a chunk is written only once every rank has
+// sent its lines of it. ownDone as there. The caller has checked that a half holds npes regions
+// of lineRegion elements and that the areas hold a line more than a row.
+__device__ __forceinline__ void CclTdmWideReduceLines(
+    int myPe, int npes, const uint32_t* src4, uint32_t* res4,
+    const application::SymmMemObjPtr& landMemObj, size_t chunk4, uint64_t call, size_t halfElems,
+    size_t lineRegion, size_t grid, size_t sumGrid, size_t blk, bool sums, int warpId,
+    size_t warpsPerBlock, uint32_t* ldsTile, size_t ldsWarp, int laneId, int waveSize, int kind,
+    const uint64_t* ownDone) {
+  const size_t np = static_cast<size_t>(npes);
+  const size_t me = static_cast<size_t>(myPe);
+  const size_t peers = np - 1;
+  const size_t half = static_cast<size_t>(call & 1ULL) * halfElems;
+  const uint64_t stamp = CclTdmA2aStamp(call);
+  const size_t perRow = MORI_CCL_TDM_A2A_TILE_W / kCclLineElems;
+  const size_t chunkLines = (chunk4 + kCclLineData - 1) / kCclLineData;
+
+  if (!sums) {
+    const size_t tileLines = ldsWarp / kCclLineElems - perRow;
+    const size_t tileData = tileLines * kCclLineData;
+    const size_t tiles = (chunk4 + tileData - 1) / tileData;
+    const size_t items = tiles * peers;
+    const size_t pushWarps = grid * warpsPerBlock;
+    for (size_t i = static_cast<size_t>(warpId) * grid + blk; i < items; i += pushWarps) {
+      const size_t tile = i / peers;
+      const size_t k = i % peers;
+      const size_t dest = k < me ? k : k + 1;
+      const size_t off = tile * tileData;
+      const uint32_t* const src = src4 + dest * chunk4 + off;
+      size_t lines = tileLines;
+      if (off + tileData + 2 <= chunk4) {
+        // Whole lines, and the two elements the engine reads past the last are the chunk's.
+        CclTdmIssueLoadSys(ldsTile, src, CclTdmShapeLines(static_cast<int>(tileLines)));
+        __builtin_amdgcn_s_wait_tensorcnt(0);
+        for (size_t r = static_cast<size_t>(laneId); r < tileLines;
+             r += static_cast<size_t>(waveSize)) {
+          *reinterpret_cast<uint64_t*>(ldsTile + r * kCclLineElems + kCclLineData) = stamp;
+        }
+        asm volatile("s_wait_dscnt 0x0" ::: "memory");
+      } else {
+        lines = CclTdmA2aPackLines(src, chunk4 - off, stamp, ldsTile, laneId, waveSize);
+      }
+      uint32_t* const dst =
+          reinterpret_cast<uint32_t*>(landMemObj->GetAs<uint8_t*>(static_cast<int>(dest))) + half +
+          me * lineRegion + tile * tileLines * kCclLineElems;
+      CclTdmA2aStoreLines(dst, ldsTile, lines, laneId, waveSize);
+      __builtin_amdgcn_s_wait_tensorcnt(0);
+    }
+    return;
+  }
+
+  if (ownDone != nullptr && laneId == 0) {
+    for (size_t b = 0; b < grid; ++b) {
+      CclTdmA2aWaitLocal(ownDone + b, call, myPe, "this rank's transfer blocks");
+    }
+  }
+  // Areas of whole rows: one a rank and one more.
+  const size_t areaLines = ldsWarp / kCclLineElems / (np + 1) / perRow * perRow;
+  const size_t area = areaLines * kCclLineElems;
+  const size_t step = areaLines;
+  const size_t pieces = (chunkLines + step - 1) / step;
+  const size_t stride = sumGrid * warpsPerBlock;
+  const uint32_t* const own = src4 + me * chunk4;
+  uint32_t* const mine = res4 + me * chunk4;
+  const uint32_t* const scratch = reinterpret_cast<const uint32_t*>(landMemObj->localPtr);
+  const uint32_t* const land = scratch + half;
+  const uint32_t* const got = scratch + 2 * halfElems;
+  uint32_t* const sent = ldsTile + me * area;
+  uint32_t* const kept = ldsTile + np * area;
+  const bool peerLane = laneId < npes && laneId != myPe;
+  const size_t rowE = static_cast<size_t>(waveSize) * 4;
+
+  // Loads `lines` lines a peer left at base + s * lineRegion + line0 into area s for every peer,
+  // again until every line of every peer has the stamp.
+  auto landed = [&](const uint32_t* base, size_t line0, size_t lines) {
+    if (peerLane) {
+      const uint64_t* const last =
+          reinterpret_cast<const uint64_t*>(base + static_cast<size_t>(laneId) * lineRegion +
+                                            (line0 + lines - 1) * kCclLineElems + kCclLineData);
+      while (LoadControlFlag(last) != stamp) {
+      }
+    }
+    for (;;) {
+      if (lines < 2) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      for (size_t s = 0; s < np; ++s) {
+        if (s == me) continue;
+        const uint32_t* const at = base + s * lineRegion + line0 * kCclLineElems;
+        if (lines >= 2) {
+          CclTdmIssueLoadSys(ldsTile + s * area, at, CclTdmShapeLanded(lines));
+        } else {
+          for (size_t i = static_cast<size_t>(laneId); i < kCclLineElems;
+               i += static_cast<size_t>(waveSize)) {
+            ldsTile[s * area + i] = at[i];
+          }
+        }
+      }
+      __builtin_amdgcn_s_wait_tensorcnt(0);
+      asm volatile("s_wait_dscnt 0x0" ::: "memory");
+      bool stale = false;
+      for (size_t s = 0; s < np; ++s) {
+        if (s == me) continue;
+        for (size_t r = static_cast<size_t>(laneId); r < lines;
+             r += static_cast<size_t>(waveSize)) {
+          stale = stale || *reinterpret_cast<const uint64_t*>(
+                               ldsTile + s * area + r * kCclLineElems + kCclLineData) != stamp;
+        }
+      }
+      if (__ballot(stale) == 0ull) break;
+    }
+  };
+  // Stores the n elements of the lines at lds to dst, the two elements behind each row put back.
+  auto unpack = [&](uint32_t* dst, uint32_t* lds, size_t n) {
+    const size_t lines = (n + kCclLineData - 1) / kCclLineData;
+    for (size_t r = static_cast<size_t>(laneId); r + 1 < lines;
+         r += static_cast<size_t>(waveSize)) {
+      *reinterpret_cast<uint64_t*>(lds + r * kCclLineElems + kCclLineData) =
+          *reinterpret_cast<const uint64_t*>(lds + (r + 1) * kCclLineElems);
+    }
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+    size_t done = 0;
+    const size_t whole = n >= (lines - 1) * kCclLineData + 2 ? lines - 1 : lines - 2;
+    if (lines >= 3 && whole >= 2) {
+      CclTdmIssueStore(dst, lds, CclTdmShapeLines(static_cast<int>(whole)));
+      done = whole * kCclLineData + 2;
+    }
+    for (size_t e = done + laneId; e < n; e += waveSize) {
+      dst[e] = lds[e / kCclLineData * kCclLineElems + e % kCclLineData];
+    }
+  };
+
+  for (size_t q = static_cast<size_t>(warpId) * sumGrid + (blk - grid); q < pieces; q += stride) {
+    const size_t line0 = q * step;
+    const size_t lines = chunkLines - line0 < areaLines ? chunkLines - line0 : areaLines;
+    const size_t off = line0 * kCclLineData;
+    const size_t n = chunk4 - off < lines * kCclLineData ? chunk4 - off : lines * kCclLineData;
+
+    landed(land, line0, lines);
+    // This rank's own lines. The two elements the engine reads past the last may be another
+    // piece's sum already, in place: they end up in a stamp slot nothing reads.
+    if (off + lines * kCclLineData + 2 <= chunk4) {
+      CclTdmIssueLoadSys(sent, own + off, CclTdmShapeLines(static_cast<int>(lines)));
+      __builtin_amdgcn_s_wait_tensorcnt(0);
+    } else {
+      CclTdmA2aPackLines(own + off, n, stamp, sent, laneId, waveSize);
+    }
+    for (size_t e = static_cast<size_t>(laneId) * 4; e < lines * kCclLineElems; e += rowE) {
+      uint4 v = *reinterpret_cast<const uint4*>(sent + e);
+      for (size_t s = 0; s < np; ++s) {
+        if (s == me) continue;
+        v = CclArAdd4(v, *reinterpret_cast<const uint4*>(ldsTile + s * area + e), kind);
+      }
+      *reinterpret_cast<uint4*>(sent + e) = v;
+      *reinterpret_cast<uint4*>(kept + e) = v;
+    }
+    for (size_t r = static_cast<size_t>(laneId); r < lines; r += static_cast<size_t>(waveSize)) {
+      *reinterpret_cast<uint64_t*>(sent + r * kCclLineElems + kCclLineData) = stamp;
+    }
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+    for (size_t k = 1; k < np; ++k) {
+      uint32_t* const out = reinterpret_cast<uint32_t*>(
+                                landMemObj->GetAs<uint8_t*>(static_cast<int>((me + k) % np))) +
+                            2 * halfElems + me * lineRegion + line0 * kCclLineElems;
+      CclTdmA2aStoreLines(out, sent, lines, laneId, waveSize);
+    }
+    unpack(mine + off, kept, n);
+
+    // The peers' sums land in the areas their data was in, which nothing reads any more.
+    landed(got, line0, lines);
+    for (size_t s = 0; s < np; ++s) {
+      if (s == me) continue;
+      unpack(res4 + s * chunk4 + off, ldsTile + s * area, n);
+    }
+    // The next piece packs into the areas these stores read.
+    __builtin_amdgcn_s_wait_tensorcnt(0);
+  }
+}
+
 // A call in which some blocks transfer and the others take what lands meanwhile, so that
 // neither waits for the other. A warp owns a tile of tileElems elements in LDS.
 //   Transfer blocks (the first `grid` blocks) push as the all-to-all does: item i is tile
@@ -2156,6 +2347,33 @@ __device__ __forceinline__ void TdmWideKernel_body(
           reinterpret_cast<uint32_t*>(outputTransitMemObj->localPtr), outputTransitMemObj, chunk4,
           call, halfElems, tileLines, lineRegion, grid, sumGrid, blk, sums, warpId, warps, ldsTile,
           laneId, waveSize, ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr);
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        __scoped_atomic_store_n(mine, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+      }
+      return;
+    }
+  }
+  // Bit 49, with bits 58 and 59: the all-reduce in two transfers as lines, if the areas of a
+  // warp hold two rows of lines and a half holds every rank's lines.
+  if (((outputReg >> 49) & 1ULL) != 0 && ((outputReg >> 58) & 1ULL) != 0 &&
+      ((outputReg >> 59) & 1ULL) != 0) {
+    const size_t perRow = MORI_CCL_TDM_A2A_TILE_W / detail::kCclLineElems;
+    const size_t areaLines =
+        tileElems / detail::kCclLineElems / (static_cast<size_t>(npes) + 1) / perRow * perRow;
+    const size_t lineRegion =
+        ((chunk4 + detail::kCclLineData - 1) / detail::kCclLineData * detail::kCclLineElems +
+         MORI_CCL_TDM_A2A_TILE_ELEMS - 1) /
+        MORI_CCL_TDM_A2A_TILE_ELEMS * MORI_CCL_TDM_A2A_TILE_ELEMS;
+    if (areaLines >= 2 * perRow && lineRegion * static_cast<size_t>(npes) <= halfElems) {
+      detail::CclTdmWideReduceLines(
+          myPe, npes, reinterpret_cast<const uint32_t*>(input), reinterpret_cast<uint32_t*>(output),
+          scratchMemObj, chunk4, call, halfElems, lineRegion, grid,
+          static_cast<size_t>(gridDim.x) - grid, blk, sums, warpId,
+          static_cast<size_t>(warpsPerBlock),
+          reinterpret_cast<uint32_t*>(_cclTdmSmem) + static_cast<size_t>(warpId) * tileElems,
+          tileElems, laneId, waveSize, static_cast<int>((outputReg >> 60) & 3ULL),
+          ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr);
       __syncthreads();
       if (threadIdx.x == 0) {
         __scoped_atomic_store_n(mine, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);

@@ -53,14 +53,18 @@ _CHECK_COUNTS = (
     (1 << 15) - 4,
     1 << 15,  # 128 KiB of int32: the largest call that goes as LL128 lines
     (1 << 15) + 4,
+    (1 << 19) - 4,
+    1 << 19,  # 2 MiB of int32: the largest one-shot call
+    (1 << 19) + 4,  # the smallest two-shot call, which goes as lines
+    (1 << 19) + 7,  # not a multiple of the ranks
     (1 << 20) - 4,
-    1 << 20,  # 4 MiB of int32: the largest one-shot call
-    (1 << 20) + 4,  # the smallest two-shot call
-    (1 << 20) + 7,  # not a multiple of the ranks
+    1 << 20,
+    (1 << 20) + 4,
+    (1 << 20) + 7,
     3 * (1 << 20) + 12,
-    1 << 22,  # 16 MiB: the smallest call in one kernel, into a registered output too
+    1 << 22,
     (1 << 22) + 5004,
-    1 << 24,  # 64 MiB: single pieces
+    1 << 24,  # 64 MiB: the smallest call that is not lines; single pieces
     1 << 25,  # 128 MiB: whole tiles
     (1 << 25) + 5004,
 )
