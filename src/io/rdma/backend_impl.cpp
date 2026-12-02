@@ -2207,6 +2207,8 @@ void RdmaBackend::DeregisterRemoteEngine(const EngineDesc& rdesc) {
       if (key.remoteEngineKey == ekey) buildLocks.push_back(buildLock);
     }
   }
+  // In one order for every caller: two deregistrations of the engine may list them differently.
+  std::sort(buildLocks.begin(), buildLocks.end());
   std::vector<std::unique_lock<std::mutex>> buildGuards;
   for (const auto& buildLock : buildLocks) buildGuards.emplace_back(*buildLock);
   {
@@ -2220,7 +2222,13 @@ void RdmaBackend::DeregisterRemoteEngine(const EngineDesc& rdesc) {
     // fenced, holding what its fence cut, until the application unfences it.
     std::lock_guard<std::mutex> fenceGuard(fenceMu_);
     if (!rdma->IsPeerFenced(ekey)) {
-      FenceLocked(ekey);
+      const FenceResult cut = FenceLocked(ekey);
+      if (cut.endpointsFailed > 0) {
+        MORI_IO_WARN(
+            "Deregistering engine {}: {} connection(s) could not be cut and stay up; the engine "
+            "can still write through them",
+            ekey, cut.endpointsFailed);
+      }
       UnfenceLocked(ekey, &rdesc);
     }
   }
