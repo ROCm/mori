@@ -753,6 +753,36 @@ TEST(TieredPlacementPolicy, SmallObjectsSkipMembersWithMinObjectSize) {
   }
 }
 
+// The members of a tier share new keys by weight, and a key always hashes to
+// the same member, so a retry lands where the first attempt did.
+TEST(TieredPlacementPolicy, SharesKeysByWeightAndKeepsAKeyOnOneMember) {
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("dram_a", std::make_unique<MockBackend>(TierType::DRAM)));
+  ASSERT_TRUE(registry.Register("dram_b", std::make_unique<MockBackend>(TierType::DRAM)));
+  auto policy = OneTierPolicy(registry, {{"dram_a", 3}, {"dram_b", 7}});
+
+  const uint32_t dram_a = registry.BackendId(registry.Get("dram_a"));
+  const uint32_t dram_b = registry.BackendId(registry.Get("dram_b"));
+  size_t on_a = 0;
+  size_t on_b = 0;
+  for (size_t i = 0; i < 10000; ++i) {
+    auto request = PutRequest("weighted-" + std::to_string(i * 2654435761ULL));
+    auto order = policy->PutOrder(registry, request);
+    ASSERT_FALSE(order.empty());
+    if (order.front() == dram_a) ++on_a;
+    if (order.front() == dram_b) ++on_b;
+  }
+
+  EXPECT_EQ(on_a + on_b, 10000u);
+  EXPECT_NEAR(static_cast<double>(on_a) / 10000.0, 0.3, 0.03);
+
+  auto repeated = PutRequest("stable-key");
+  auto first = policy->PutOrder(registry, repeated);
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(policy->PutOrder(registry, repeated), first);
+  }
+}
+
 TEST(TieredPlacementPolicy, AdvertisesLowestMinObjectSizePerTier) {
   BackendRegistry registry;
   ASSERT_TRUE(registry.Register("dram", std::make_unique<MockBackend>(TierType::DRAM)));
