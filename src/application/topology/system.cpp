@@ -237,8 +237,8 @@ std::vector<std::string> TopoSystem::MatchCpuNics(int numaNode, int k) {
 // their own GPUs sit idle.
 //
 // The hand-out also counts the NICs MORI_RDMA_DEVICES filters out, so that a GPU keeps
-// the NIC it has on the full host. A visible GPU whose own NIC is filtered out then
-// takes a NIC that no other GPU of the host is paired with, if there is one.
+// the NIC it has on the full host. A GPU whose own NIC is filtered out then takes the
+// least-loaded enabled NIC, over every GPU of the host.
 std::vector<std::string> TopoSystem::MatchAllGpusAndNics() {
   // Every GPU of the host. amd_smi lists only the GPUs a container exposes, so the
   // ones it does not list are added from PCI sysfs.
@@ -299,40 +299,40 @@ std::vector<std::string> TopoSystem::MatchAllGpusAndNics() {
 
   std::unordered_set<std::string> enabled;
   for (auto* nic : net->GetNics()) enabled.insert(nic->name);
-  // Enabled NICs that some GPU of the host is paired with.
-  std::unordered_set<std::string> taken;
+
+  // Enabled NICs by the number of host GPUs paired with them.
+  std::unordered_map<std::string, int> load;
   for (const auto& entry : nicByBusId)
-    if (enabled.count(entry.second)) taken.insert(entry.second);
+    if (enabled.count(entry.second)) load[entry.second]++;
+
+  // A GPU whose NIC is filtered out takes the least-loaded enabled NIC, in its candidate
+  // order. This runs over every GPU of the host, in host order, so the result does not
+  // depend on which GPUs this process sees.
+  for (auto* g : hostGpus) {
+    auto it = nicByBusId.find(g->busId.packed);
+    if (it == nicByBusId.end() || enabled.count(it->second)) continue;
+    std::vector<Candidate> candidates = SortCandidates(this, g, /*allNics=*/false);
+    if (candidates.empty()) {
+      nicByBusId.erase(it);
+      continue;
+    }
+    auto best = std::min_element(candidates.begin(), candidates.end(),
+                                 [&load](const Candidate& a, const Candidate& b) {
+                                   return load[a.nic->name] < load[b.nic->name];
+                                 });
+    it->second = best->nic->name;
+    load[it->second]++;
+  }
 
   std::vector<std::string> matches(count);
-  std::vector<int> unpaired;  // visible GPUs whose own NIC is filtered out
   for (int i = 0; i < count; i++) {
     TopoNodeGpu* dev = gpu->GetGpuByLogicalId(i);
     auto it = (dev == nullptr) ? nicByBusId.end() : nicByBusId.find(dev->busId.packed);
-    if (it != nicByBusId.end() && enabled.count(it->second)) {
-      matches[i] = it->second;
-    } else {
-      unpaired.push_back(i);
-    }
-  }
-
-  for (size_t k = 0; k < unpaired.size(); k++) {
-    int i = unpaired[k];
-    TopoNodeGpu* dev = gpu->GetGpuByLogicalId(i);
-    std::vector<Candidate> candidates;
-    if (dev != nullptr) candidates = SortCandidates(this, dev, /*allNics=*/false);
-    if (candidates.empty()) {
+    if (it == nicByBusId.end()) {
       MORI_APP_WARN("Topology: GPU logical id {} has no NIC candidates", i);
       continue;
     }
-    std::string nic;
-    for (auto& cand : candidates) {
-      if (taken.insert(cand.nic->name).second) {
-        nic = cand.nic->name;
-        break;
-      }
-    }
-    matches[i] = nic.empty() ? candidates[k % candidates.size()].nic->name : nic;
+    matches[i] = it->second;
   }
 
   return matches;
