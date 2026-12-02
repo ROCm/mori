@@ -99,6 +99,25 @@ uint32_t PromoteIoDepth() {
   return depth;
 }
 
+// PrefetchAsync: workers copying queued keys (UMBP_PREFETCH_WORKERS, default 2),
+// each a batch of kPrefetchBatchKeys at a time with UMBP_PREFETCH_IO_DEPTH
+// (default 64) reads in flight; a copy nobody read for UMBP_PREFETCH_TTL_MS
+// (default 30000) gives its budget back.
+constexpr size_t kPrefetchBatchKeys = 256;
+constexpr size_t kPrefetchQueueKeys = 131072;
+int PrefetchWorkers() {
+  static const int workers = static_cast<int>(GetEnvUint32("UMBP_PREFETCH_WORKERS", 2, 1));
+  return workers;
+}
+uint32_t PrefetchIoDepth() {
+  static const uint32_t depth = GetEnvUint32("UMBP_PREFETCH_IO_DEPTH", 64);
+  return depth;
+}
+std::chrono::milliseconds PrefetchTtl() {
+  static const auto ttl = std::chrono::milliseconds(GetEnvUint32("UMBP_PREFETCH_TTL_MS", 30000, 1));
+  return ttl;
+}
+
 // UMBP_PROMOTE_MAKE_ROOM=0: a promotion that finds the upper tier full fails
 // (the read is served in place) instead of dropping that tier's coldest clean
 // copies to make room.
@@ -174,7 +193,8 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
 }
 
 PeerPool::~PeerPool() {
-  StopLocalEviction();  // first: a pass may still be using the transition worker
+  StopPrefetchWorkers();  // a batch evicts and transitions through the rest
+  StopLocalEviction();    // a pass may still be using the transition workers
   StopTransitionWorker();
 }
 
@@ -505,30 +525,52 @@ size_t PeerPool::Prefetch(const std::vector<std::string>& keys, uint64_t budget_
     });
 
     std::lock_guard<std::mutex> lock(operation_mutex_);
+    const auto now = std::chrono::steady_clock::now();
     for (size_t j = 0; j < jobs.size(); ++j) {
       FinishTransitionLocked(jobs[j], results[j]);
       if (!results[j].success) continue;
       ++copied;
+      auto old = prefetched_index_.find(jobs[j].key);
+      if (old != prefetched_index_.end()) {
+        prefetched_bytes_ -= std::min(prefetched_bytes_, old->second->bytes);
+        prefetched_.erase(old->second);
+        prefetched_index_.erase(old);
+      }
       prefetched_.push_back(PrefetchedCopy{jobs[j].key, results[j].target_backend_id,
-                                           jobs[j].source_backend_id, results[j].bytes_moved});
+                                           jobs[j].source_backend_id, results[j].bytes_moved, now});
+      prefetched_index_[jobs[j].key] = std::prev(prefetched_.end());
       prefetched_bytes_ += results[j].bytes_moved;
     }
-    while (prefetched_bytes_ > budget_bytes && !prefetched_.empty()) {
-      PrefetchedCopy oldest = std::move(prefetched_.front());
-      prefetched_.pop_front();
-      prefetched_bytes_ -= std::min(prefetched_bytes_, oldest.bytes);
-      // Never the key's last copy.
-      auto* source = backends_->Get(oldest.source_id);
-      if (source == nullptr || !source->Contains(oldest.key)) continue;
-      // Back on the source, so a tier with offload_to drops the copy instead of demoting it.
-      auto placement = placements_.find(oldest.key);
-      if (placement != placements_.end() && placement->second == oldest.copy_id) {
-        placement->second = oldest.source_id;
-      }
-      victims.push_back(std::move(oldest));
-    }
+    victims = PopPrefetchedLocked(
+        [&](const PrefetchedCopy&) { return prefetched_bytes_ > budget_bytes; });
   }
-  if (victims.empty()) return copied;
+  EvictPrefetchedCopies(std::move(victims));
+  return copied;
+}
+
+std::vector<PeerPool::PrefetchedCopy> PeerPool::PopPrefetchedLocked(
+    const std::function<bool(const PrefetchedCopy&)>& drop) {
+  std::vector<PrefetchedCopy> victims;
+  while (!prefetched_.empty() && drop(prefetched_.front())) {
+    PrefetchedCopy oldest = std::move(prefetched_.front());
+    prefetched_index_.erase(oldest.key);
+    prefetched_.pop_front();
+    prefetched_bytes_ -= std::min(prefetched_bytes_, oldest.bytes);
+    // Never the key's last copy.
+    auto* source = backends_ == nullptr ? nullptr : backends_->Get(oldest.source_id);
+    if (source == nullptr || !source->Contains(oldest.key)) continue;
+    // Back on the source, so a tier with offload_to drops the copy instead of demoting it.
+    auto placement = placements_.find(oldest.key);
+    if (placement != placements_.end() && placement->second == oldest.copy_id) {
+      placement->second = oldest.source_id;
+    }
+    victims.push_back(std::move(oldest));
+  }
+  return victims;
+}
+
+void PeerPool::EvictPrefetchedCopies(std::vector<PrefetchedCopy> victims) {
+  if (victims.empty()) return;
   // Evict takes the lifecycle lock itself.
   std::vector<PoolEvictRequest> requests;
   requests.reserve(victims.size());
@@ -546,10 +588,251 @@ size_t PeerPool::Prefetch(const std::vector<std::string>& keys, uint64_t budget_
     if (placement != placements_.end() && placement->second == victims[i].source_id) {
       placement->second = victims[i].copy_id;
     }
+    if (prefetched_index_.count(victims[i].key) != 0) continue;  // prefetched again meanwhile
     prefetched_bytes_ += victims[i].bytes;
     prefetched_.push_front(std::move(victims[i]));
+    prefetched_index_[prefetched_.front().key] = prefetched_.begin();
   }
-  return copied;
+}
+
+// ---- PrefetchAsync ----
+
+size_t PeerPool::PrefetchAsync(const std::vector<std::string>& keys, uint64_t budget_bytes) {
+  if (budget_bytes == 0 || keys.empty() || tier_graph_ == nullptr) return 0;
+  size_t queued = 0;
+  {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
+    if (stop_prefetch_) return 0;
+    prefetch_budget_bytes_ = budget_bytes;
+    if (prefetch_workers_.empty()) {
+      for (int w = 0; w < PrefetchWorkers(); ++w) {
+        prefetch_workers_.emplace_back(&PeerPool::PrefetchWorkerLoop, this);
+      }
+    }
+    for (const auto& key : keys) {
+      if (prefetch_queued_.size() >= kPrefetchQueueKeys) break;
+      if (prefetch_queued_.count(key) != 0 || prefetch_copying_.count(key) != 0 ||
+          prefetched_index_.count(key) != 0) {
+        continue;
+      }
+      prefetch_queued_.insert(key);
+      prefetch_queue_.push_back(key);
+      ++queued;
+    }
+  }
+  if (queued != 0) prefetch_cv_.notify_all();
+  prefetch_tally_.queued.fetch_add(queued, std::memory_order_relaxed);
+  return queued;
+}
+
+void PeerPool::StopPrefetchWorkers() {
+  {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
+    stop_prefetch_ = true;
+    prefetch_queue_.clear();
+    prefetch_queued_.clear();
+  }
+  prefetch_cv_.notify_all();
+  for (auto& worker : prefetch_workers_) {
+    if (worker.joinable()) worker.join();
+  }
+  prefetch_workers_.clear();
+}
+
+void PeerPool::PrefetchWorkerLoop() {
+  while (true) {
+    std::vector<std::string> batch;
+    std::vector<PrefetchedCopy> expired;
+    {
+      std::unique_lock<std::mutex> lock(operation_mutex_);
+      while (true) {
+        if (stop_prefetch_) return;
+        const auto now = std::chrono::steady_clock::now();
+        // A copy nobody read within the TTL will not be: its request was served
+        // otherwise or went away.  It gives its budget back first.
+        expired = PopPrefetchedLocked(
+            [&](const PrefetchedCopy& copy) { return now - copy.made > PrefetchTtl(); });
+        if (!expired.empty()) break;
+        if (prefetch_queued_.empty()) {
+          prefetch_cv_.wait_for(lock, std::chrono::seconds(1));
+          continue;
+        }
+        // Over budget the oldest copies are the ones about to be read: wait for
+        // reads to consume them rather than drop them.
+        if (prefetched_bytes_ >= prefetch_budget_bytes_) {
+          prefetch_cv_.wait_for(lock, std::chrono::milliseconds(20));
+          continue;
+        }
+        while (batch.size() < kPrefetchBatchKeys && !prefetch_queue_.empty()) {
+          std::string key = std::move(prefetch_queue_.front());
+          prefetch_queue_.pop_front();
+          if (prefetch_queued_.erase(key) == 0) continue;  // a read took it
+          prefetch_copying_.emplace(key, false);
+          batch.push_back(std::move(key));
+        }
+        if (!batch.empty()) break;
+      }
+    }
+    if (!expired.empty()) {
+      EvictPrefetchedCopies(std::move(expired));
+    } else {
+      RunPrefetchBatch(batch);
+    }
+  }
+}
+
+void PeerPool::RunPrefetchBatch(const std::vector<std::string>& keys) {
+  std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
+  std::vector<TransitionJob> jobs;
+  std::vector<TransitionPlan> plans;
+  uint64_t skipped = 0;
+  {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
+    for (const auto& key : keys) {
+      // As Prefetch: an SSD-held key, into DRAM of its own tier first, then above.
+      std::vector<uint32_t> dram;
+      std::optional<LogicalTierGraph::TierIndex> tier;
+      uint32_t source_id = BackendRegistry::kMaxBackends;
+      const auto placement = placements_.find(key);
+      if (tier_graph_ != nullptr && backends_ != nullptr && placement != placements_.end()) {
+        source_id = placement->second;
+        auto* source = backends_->Get(source_id);
+        tier = tier_graph_->TierIndexForBackendId(source_id);
+        if (source != nullptr && source->Tier() == TierType::SSD && tier.has_value()) {
+          auto order = tier_graph_->WeightedMemberOrder(*tier, key);
+          const auto upper = tier_graph_->PromoteTargetOrder(*tier, key);
+          order.insert(order.end(), upper.begin(), upper.end());
+          for (uint32_t id : order) {
+            auto* member = backends_->Get(id);
+            if (member != nullptr && member->Tier() == TierType::DRAM) dram.push_back(id);
+          }
+        }
+      }
+      if (dram.empty() || !migrating_keys_.insert(key).second) {
+        ++skipped;
+        prefetch_copying_.erase(key);
+        continue;
+      }
+      ++transition_metrics_.attempted;
+      jobs.push_back(TransitionJob{TierTransitionKind::kPromotion, key, source_id, *tier});
+      TransitionPlan plan;
+      plan.valid = true;
+      plan.targets = std::move(dram);
+      plans.push_back(std::move(plan));
+    }
+  }
+  prefetch_tally_.skipped.fetch_add(skipped, std::memory_order_relaxed);
+  if (jobs.empty()) return;
+
+  // Into free DRAM only (no make_room): the coldest clean copies there are
+  // mostly other prefetched copies not yet read.
+  std::vector<TierTransitionResult> results(jobs.size());
+  std::map<std::pair<uint32_t, uint32_t>, std::vector<size_t>> batches;
+  std::vector<size_t> singles;
+  for (size_t j = 0; j < jobs.size(); ++j) {
+    if (plans[j].targets.size() == 1) {
+      batches[{jobs[j].source_backend_id, plans[j].targets.front()}].push_back(j);
+    } else {
+      singles.push_back(j);
+    }
+  }
+  for (const auto& [shape, members] : batches) {
+    std::vector<std::string> batch_keys;
+    batch_keys.reserve(members.size());
+    for (size_t j : members) batch_keys.push_back(jobs[j].key);
+    auto batch_results = transition_executor_.ExecuteBatch(
+        batch_keys, shape.first, shape.second, /*remove_source=*/false, /*make_room=*/{},
+        PromoteThreads(), PrefetchIoDepth());
+    for (size_t k = 0; k < members.size(); ++k) results[members[k]] = std::move(batch_results[k]);
+  }
+  ParallelFor(singles.size(), PromoteThreads(), [&](size_t k) {
+    const size_t j = singles[k];
+    results[j] = transition_executor_.Execute(jobs[j].key, jobs[j].source_backend_id,
+                                              plans[j].targets, /*remove_source=*/false);
+  });
+
+  uint64_t copied = 0, failed = 0;
+  {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    for (size_t j = 0; j < jobs.size(); ++j) {
+      FinishTransitionLocked(jobs[j], results[j]);
+      const auto copying = prefetch_copying_.find(jobs[j].key);
+      const bool raced = copying != prefetch_copying_.end() && copying->second;
+      if (copying != prefetch_copying_.end()) prefetch_copying_.erase(copying);
+      if (!results[j].success) {
+        ++failed;
+        continue;
+      }
+      ++copied;
+      // A read that came while the copy ran took the bytes from the source;
+      // the copy is an ordinary resident now, holding no budget.
+      if (raced || prefetched_index_.count(jobs[j].key) != 0) continue;
+      prefetched_.push_back(PrefetchedCopy{jobs[j].key, results[j].target_backend_id,
+                                           jobs[j].source_backend_id, results[j].bytes_moved, now});
+      prefetched_index_[jobs[j].key] = std::prev(prefetched_.end());
+      prefetched_bytes_ += results[j].bytes_moved;
+    }
+  }
+  prefetch_tally_.copied.fetch_add(copied, std::memory_order_relaxed);
+  prefetch_tally_.failed.fetch_add(failed, std::memory_order_relaxed);
+  if (copied == 0 && failed != 0) {
+    // No free DRAM (write-back has not drained it): give it a moment.
+    lifecycle_lock.unlock();
+    std::unique_lock<std::mutex> lock(operation_mutex_);
+    prefetch_cv_.wait_for(lock, std::chrono::milliseconds(20), [&] { return stop_prefetch_; });
+  }
+}
+
+void PeerPool::NotePrefetchReadsLocked(const std::vector<std::string>& keys,
+                                       const std::vector<std::optional<uint32_t>>& preferred) {
+  uint64_t cancelled = 0, hit = 0, lost = 0;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const auto& key = keys[i];
+    if (!prefetch_queued_.empty() && prefetch_queued_.erase(key) != 0) {
+      ++cancelled;  // read in place now; its queue entry is skipped
+      continue;
+    }
+    if (!prefetch_copying_.empty()) {
+      auto copying = prefetch_copying_.find(key);
+      if (copying != prefetch_copying_.end()) {
+        copying->second = true;
+        continue;
+      }
+    }
+    if (prefetched_index_.empty()) continue;
+    auto it = prefetched_index_.find(key);
+    if (it == prefetched_index_.end()) continue;
+    const PrefetchedCopy& copy = *it->second;
+    if (preferred[i].has_value() && *preferred[i] == copy.copy_id) {
+      ++hit;
+    } else {
+      ++lost;
+    }
+    prefetched_bytes_ -= std::min(prefetched_bytes_, copy.bytes);
+    prefetched_.erase(it->second);
+    prefetched_index_.erase(it);
+  }
+  if (hit + lost != 0) prefetch_cv_.notify_all();  // budget given back
+  if (cancelled) prefetch_tally_.cancelled.fetch_add(cancelled, std::memory_order_relaxed);
+  if (hit) prefetch_tally_.hit.fetch_add(hit, std::memory_order_relaxed);
+  if (lost) prefetch_tally_.lost.fetch_add(lost, std::memory_order_relaxed);
+}
+
+PeerPool::PrefetchCounters PeerPool::PrefetchStats() const {
+  PrefetchCounters out;
+  const auto& t = prefetch_tally_;
+  out.queued = t.queued.load();
+  out.copied = t.copied.load();
+  out.skipped = t.skipped.load();
+  out.failed = t.failed.load();
+  out.hit = t.hit.load();
+  out.lost = t.lost.load();
+  out.cancelled = t.cancelled.load();
+  std::lock_guard<std::mutex> lock(operation_mutex_);
+  out.unread_bytes = prefetched_bytes_;
+  out.queue_len = prefetch_queued_.size();
+  return out;
 }
 
 TierTransitionResult PeerPool::RunTransition(std::unique_lock<std::mutex>& lock,
@@ -1285,6 +1568,9 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
       if (it != placements_.end()) preferred[i] = it->second;
     }
     read_order = policy_->ReadOrder(*backends_);
+    if (!prefetch_queued_.empty() || !prefetch_copying_.empty() || !prefetched_index_.empty()) {
+      NotePrefetchReadsLocked(keys, preferred);
+    }
   }
   PromoteForRead(keys, &preferred);
 
@@ -2112,7 +2398,10 @@ void PeerPool::ClearLocal() {
   access_order_.clear();
   promote_hit_counts_.clear();
   prefetched_.clear();
+  prefetched_index_.clear();
   prefetched_bytes_ = 0;
+  prefetch_queue_.clear();
+  prefetch_queued_.clear();
   ++clear_epoch_;
   operation_lock.unlock();
   lifecycle_lock.unlock();

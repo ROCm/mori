@@ -206,6 +206,26 @@ class PeerPool {
   // the coming read is served from DRAM. The SSD copy stays, and the oldest
   // prefetched copies are dropped past `budget_bytes`. Returns the keys copied.
   size_t Prefetch(const std::vector<std::string>& keys, uint64_t budget_bytes);
+  // Prefetch without waiting: queues the keys (skipping ones already queued,
+  // being copied, or prefetched and not yet read) and returns the number
+  // queued.  Background workers copy them a batch at a time, into free DRAM
+  // only.  A read that reaches a key still queued takes it off the queue; one
+  // that reaches a prefetched copy consumes it.  Copies not yet read hold at
+  // most `budget_bytes`: past it the workers wait for reads, and a copy unread
+  // for UMBP_PREFETCH_TTL_MS is dropped.
+  size_t PrefetchAsync(const std::vector<std::string>& keys, uint64_t budget_bytes);
+  struct PrefetchCounters {
+    uint64_t queued = 0;     // keys accepted by PrefetchAsync
+    uint64_t copied = 0;     // copies made
+    uint64_t skipped = 0;    // not on SSD (already in DRAM, or gone), or busy
+    uint64_t failed = 0;     // copy failed (no free DRAM, read error)
+    uint64_t hit = 0;        // a read found the copy
+    uint64_t lost = 0;       // a read found the copy evicted
+    uint64_t cancelled = 0;  // a read reached the key while still queued
+    uint64_t unread_bytes = 0;
+    uint64_t queue_len = 0;
+  };
+  PrefetchCounters PrefetchStats() const;
 
   // A caller's recency hint (IUMBPClient::BatchTouch), passed to every medium
   // that holds the keys: their eviction order is the only thing that changes.
@@ -369,6 +389,21 @@ class PeerPool {
   // each promoted copy so the read is served from there.
   void PromoteForRead(const std::vector<std::string>& keys,
                       std::vector<std::optional<uint32_t>>* preferred);
+  void PrefetchWorkerLoop();
+  void StopPrefetchWorkers();
+  // Copies one batch popped off the queue; lifecycle_mutex_ not held.
+  void RunPrefetchBatch(const std::vector<std::string>& keys);
+  // A read of `keys` (placements in `preferred`): takes queued keys off the
+  // queue and consumes prefetched copies.
+  void NotePrefetchReadsLocked(const std::vector<std::string>& keys,
+                               const std::vector<std::optional<uint32_t>>& preferred);
+  struct PrefetchedCopy;
+  // Pops prefetched copies (oldest first) while `drop(copy)` says so, pointing
+  // each placement back at its source; the caller evicts the returned copies.
+  std::vector<PrefetchedCopy> PopPrefetchedLocked(
+      const std::function<bool(const PrefetchedCopy&)>& drop);
+  // Evicts popped copies; one still being read is put back at the front.
+  void EvictPrefetchedCopies(std::vector<PrefetchedCopy> victims);
   // Evict with lifecycle_mutex_ already held (shared) by the caller.
   // `clean_only`: free only copies the tier below also holds; leave the rest.
   std::vector<PoolEvictResult> EvictHeld(const std::vector<PoolEvictRequest>& requests,
@@ -439,10 +474,28 @@ class PeerPool {
     uint32_t copy_id = BackendRegistry::kMaxBackends;    // DRAM copy
     uint32_t source_id = BackendRegistry::kMaxBackends;  // SSD original
     uint64_t bytes = 0;
+    std::chrono::steady_clock::time_point made{};
   };
-  // Oldest first. Approximate: a copy another path dropped still counts until popped.
-  std::deque<PrefetchedCopy> prefetched_;
+  // Prefetched copies nobody has read yet, oldest first.  Approximate: a copy
+  // another path dropped still counts until popped.
+  std::list<PrefetchedCopy> prefetched_;
+  std::unordered_map<std::string, std::list<PrefetchedCopy>::iterator> prefetched_index_;
   uint64_t prefetched_bytes_ = 0;
+  // PrefetchAsync state, under operation_mutex_.  The deque may hold keys a
+  // read has since taken off (no longer in prefetch_queued_); workers skip them.
+  std::deque<std::string> prefetch_queue_;
+  std::unordered_set<std::string> prefetch_queued_;
+  // Keys a worker is copying -> whether a read reached them meanwhile.
+  std::unordered_map<std::string, bool> prefetch_copying_;
+  uint64_t prefetch_budget_bytes_ = 0;
+  bool stop_prefetch_ = false;
+  std::condition_variable prefetch_cv_;
+  std::vector<std::thread> prefetch_workers_;
+  struct PrefetchTally {
+    std::atomic<uint64_t> queued{0}, copied{0}, skipped{0}, failed{0}, hit{0}, lost{0},
+        cancelled{0};
+  };
+  PrefetchTally prefetch_tally_;
   std::unordered_map<std::string, PendingPlacement> pending_keys_;
   std::map<std::pair<uint32_t, uint64_t>, std::string> pending_slots_;
   std::unordered_map<std::string, std::list<std::string>::iterator> last_access_;
