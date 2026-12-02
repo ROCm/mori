@@ -49,16 +49,31 @@ class SdmaQueue {
  public:
   // hsakmtNodeId is libhsakmt's node id, not the sysfs one (see connect()).
   SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId);
+  // Like the constructor, but null with `*status` set when KFD refuses the queue
+  // (e.g. the engine has no free slot) instead of exiting.
+  static std::unique_ptr<SdmaQueue> tryCreate(uint32_t hsakmtNodeId, uint32_t engineId,
+                                              HSAKMT_STATUS* status);
   ~SdmaQueue();
 
   SdmaQueueDeviceHandle* deviceHandle() const;
 
+  uint32_t engineId() const { return engineId_; }
+
+  // Host address of the queue's doorbell (see KernelCanRingSdmaDoorbell).
+  uintptr_t doorbellAddress() const {
+    return reinterpret_cast<uintptr_t>(queue_.Queue_DoorBell_aql);
+  }
+
  private:
-  uint64_t* cachedWptr_;
-  uint64_t* committedWptr_;
-  void* queueBuffer_;
-  HsaQueueResource queue_;
-  SdmaQueueDeviceHandle* deviceHandle_;
+  SdmaQueue() = default;
+  void initDeviceHandle();
+
+  uint64_t* cachedWptr_ = nullptr;
+  uint64_t* committedWptr_ = nullptr;
+  void* queueBuffer_ = nullptr;
+  uint32_t engineId_ = 0;
+  HsaQueueResource queue_{};
+  SdmaQueueDeviceHandle* deviceHandle_ = nullptr;
 };
 
 class AnvilLib {
@@ -95,6 +110,10 @@ class AnvilLib {
   // /sys/class/kfd/kfd/topology/nodes) of the given HIP device WITHOUT initializing
   // HSA. It can differ from HSA_AGENT_INFO_NODE when this process cannot open every GPU.
   static int kfdNodeIdForHipDevice(int hipDev);
+
+  // Map a HIP device ordinal to the libhsakmt node id SdmaQueue takes, for the
+  // callers that pin a queue to one engine instead of going through connect().
+  static uint32_t hsakmtNodeForHipDevice(int hipDev);
 
  private:
   /*
@@ -140,6 +159,19 @@ class AnvilLib {
   // True for gfx1250 (gfx12.5), the only arch that spreads loopback channels.
   bool isGfx1250(int node);
 
+  // True for gfx942/gfx950, where a kernel can ring only some queues of an odd SDMA
+  // engine on drivers without ee1379e6d7da (see sdma_doorbell.hpp).
+  bool hasShaderDoorbellBlockRouting(int node);
+
+  // A queue on `engineId` whose doorbell a kernel can ring, or null if the engine
+  // cannot give one. With MORI_SDMA_ALIGN_DEVICE_DOORBELL=1 it moves the queues a
+  // kernel cannot ring into `parked`, which the caller frees once the link has all its
+  // channels (a freed one would hand its slot to the next queue on the engine).
+  // Assumes channels_mutex_ is held.
+  using SdmaQueueVector = std::vector<std::unique_ptr<SdmaQueue>>;
+  std::unique_ptr<SdmaQueue> createKernelRingableQueue(int srcNode, uint32_t hsakmtNode,
+                                                       uint32_t engineId, SdmaQueueVector& parked);
+
   // True for MI308X (PCI device_id 0x74A2), a 4-XCD harvest of the 8-XCD MI300X
   // whose odd-numbered SDMA engine ids are fused off. connect() folds selected
   // engine ids down to the backing even engine on this part and balances its
@@ -155,7 +187,6 @@ class AnvilLib {
       return std::hash<int>()(p.first) ^ (std::hash<int>()(p.second) << 16);
     }
   };
-  using SdmaQueueVector = std::vector<std::unique_ptr<SdmaQueue>>;
 
   std::once_flag init_flag;
   std::mutex channels_mutex_;
