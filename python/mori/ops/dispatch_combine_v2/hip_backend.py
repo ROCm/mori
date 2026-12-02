@@ -37,8 +37,9 @@ gpu_per_node; there is no kernel_type enum on the v2 side):
   local_expert_count and bf16 StdMoE.
 * internode -- a sequence of separately compiled passes over the
   ``internode_regions`` arena and a device communicator: copystaging +
-  dispatch for a round of dispatch, combinesync + combinesyncbarrier + combine
-  + combineall for a round of combine. Gather only, bf16/fp32/fp8 on either
+  dispatch for a round of dispatch, combinesync + combine + combineall for a
+  round of combine (combinesync is skipped when the input already is
+  ``combine_in_view()`` and no weights are folded). Gather only, bf16/fp32/fp8 on either
   leg, plus packed fp4 dispatch with bf16/fp32 combine. FP4 combine is not
   supported. "v2" and "v2_ll" are two distinct kernel families rather than
   a runtime branch: ``cfg.internode_kernel`` (auto | v2 | v2_ll) says which are
@@ -71,6 +72,7 @@ from . import hip_tuning_configs as tuning
 from .dispatch_combine_op import _PUSH_QUANT_TYPES, EpDispatchCombineOp, KernelSet
 from .quant_types import is_gfx125x_arch, resolve_quant_type
 from .internode_regions import (
+    CHUNK_TOKENS,
     asyncll_regions,
     asyncll_seg_layout,
     asyncll_seg_words,
@@ -79,6 +81,35 @@ from .internode_regions import (
 from .symm_arena import SymmArena
 
 logger = logging.getLogger(__name__)
+
+
+def _check_ranks_agree(cfg, **settings):
+    """Raise when ranks disagree on op-wide settings their kernels must share.
+
+    Every rank must agree on MORI_EP_DISABLE_RDMA_ATOMICS, and atomic-free ops
+    also on the drained QP count, which their dispatch pieces and combine
+    barrier slots follow; a rank that differs reads a piece before it lands or
+    waits on the wrong slot. Checked through torch.distributed when its default
+    group is exactly this op's ranks; skipped otherwise.
+    """
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+    if dist.get_world_size() != cfg.world_size:
+        return
+    mine = tuple(sorted(settings.items()))
+    gathered = [None] * cfg.world_size
+    dist.all_gather_object(gathered, mine)
+    differ = {rank: dict(g) for rank, g in enumerate(gathered) if g != mine}
+    if differ:
+        raise ValueError(
+            f"mori ep v2: ranks disagree on {dict(mine)} (this rank "
+            f"{dist.get_rank()}); differing ranks: {differ}. Set "
+            "MORI_EP_DISABLE_RDMA_ATOMICS, the tuning table, active_qp_counts and "
+            "MORI_EP_*_GEOM the same on every rank."
+        )
+
 
 # segment_error_flags() bits.
 SEGMENT_ERR_OVERFLOW = 1
@@ -215,17 +246,22 @@ def _hsa_cu_mask_cus(device_index: int, mp_count: int):
 
 
 def _asyncll_sdma_queues(model, gpu_per_node: int) -> int:
-    """How many SDMA queues per pair to ask cco for, 0 to leave the env default.
+    """How many SDMA queues per pair to ask cco for (at least 1).
 
     `model` is detect_model()'s answer, None when the part is not one it knows.
 
     An explicit MORI_SDMA_NUM_CHANNELS is the operator saying what this machine
-    can take, so it wins: returning 0 lets cco fall through to it. Without that
-    deference this request silently beat the env knob, and the only way out of
-    the MI308X abort was to edit the source.
+    can take, so it wins. It is read here, clamped to 1..8 as anvil does: cco
+    creates queues only for an explicit count, so a 0 here would mean none.
+    Without that deference this request silently beat the env knob, and the
+    only way out of the MI308X abort was to edit the source.
     """
-    if os.environ.get("MORI_SDMA_NUM_CHANNELS"):
-        return 0
+    try:
+        env = int(os.environ.get("MORI_SDMA_NUM_CHANNELS", "0"))
+    except ValueError:
+        env = 0
+    if env >= 1:
+        return min(env, 8)
     want = min(8, max(1, gpu_per_node))
     cap = _ASYNCLL_SDMA_QUEUE_CAP.get(model)
     return min(want, cap) if cap else want
@@ -358,6 +394,8 @@ _CARD_QUANT_TYPES = ("fp8_blockwise_1x32", "fp4_blockwise_1x32")
 # The gfx942/gfx950 scatter combine's wires (combine_scatter_q_group); e2m1 needs gfx950.
 _SCATTER_QUANT_TYPES = ("fp8_blockwise_1x32", "fp8_blockwise_1x128")
 _SCATTER_FP4_QUANT_TYPES = ("fp4_blockwise_1x32", "fp4_blockwise_1x128")
+# The AsyncLL combine's fp8 wires: elements per scale (EpInterNodeKernelCfg.combineQGroup).
+_ASYNCLL_QUANT_GROUPS = {"fp8_blockwise_1x32": 32, "fp8_blockwise_1x128": 128}
 
 
 def _card_layout(cfg):
@@ -445,6 +483,21 @@ class TokOffExt:
         pass
 
 
+def _rdma_atomics_disabled():
+    """MORI_EP_DISABLE_RDMA_ATOMICS as the C++ IsEnvVarEnabled reads it: set, and
+    not 0/false/off/no."""
+    value = os.environ.get("MORI_EP_DISABLE_RDMA_ATOMICS", "")
+    return value.lower() not in ("", "0", "false", "off", "no")
+
+
+def _relaxed_ordering_enabled():
+    """MORI_IB_ENABLE_RELAXED_ORDERING as rdma.cpp reads it: exactly the value 1."""
+    try:
+        return int(os.environ.get("MORI_IB_ENABLE_RELAXED_ORDERING", "")) == 1
+    except ValueError:
+        return False
+
+
 class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     """C++/JIT-kernel EP op: gather combine, the quantized combine, and on
     gfx942/gfx950 the unquantized scatter combine, the recv cap, routing replay,
@@ -478,6 +531,13 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         self._multi_processor_count = torch.cuda.get_device_properties(
             dev
         ).multi_processor_count
+        # Compiled into the v2 / v2_ll plans (kConfig.noRdmaAtomics).
+        self._no_rdma_atomics = _rdma_atomics_disabled()
+        # Whether cco allocated its windows uncached, so a combine relay's staging stores bypass
+        # L2 (kConfig.windowUncached); the kernel also requires gfx942/gfx950 for that.
+        from mori.cco import cco as _cco
+
+        self._window_uncached = _cco.window_uncached()
         lay = (
             ll128_layout(cfg) if self._is1250 and cfg.low_latency is not False else None
         )
@@ -702,7 +762,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
     # -- internode -------------------------------------------------------
     #
-    # Multi-node configs run a sequence of passes (2 for dispatch, 4 for
+    # Multi-node configs run a sequence of passes (2 for dispatch, 2-3 for
     # combine) over the internode arena (16 regions, 17 with scales) with a
     # device communicator, instead
     # of two kernels over nine regions. Everything else -- the arena, the plan
@@ -859,10 +919,16 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # Counts completions. NOT the local half of the symmetric chunk-flag
         # region despite the name: that one is written by dispatch and read+
         # cleared by combine, which enumerates its work from dispatch's leftovers.
+        # The v2_ll combine counts one piece per QP of each chunk (one warp's tokens).
         self.inter_chunk_flag_combine = torch.zeros(
-            n_nodes * max_tokens_per_rank * 2, **i32
+            n_nodes
+            * max(
+                max_tokens_per_rank * 2,
+                -(-max_tokens_per_rank // CHUNK_TOKENS) * cfg.num_qp_per_pe,
+            ),
+            **i32,
         )
-        self.dest_pe_counter = torch.zeros(world_size, **i32)
+        self.dest_pe_counter = torch.zeros(world_size, **i32) if cfg.async_ll else None
         self.block_flag_counter = torch.zeros(n_nodes, **i32)
         # AsyncLL only: recv slot -> the send-buffer slot it arrived in, written by
         # dispatch's RecvCopy and read by combine's SendCopy. One entry per slot
@@ -928,6 +994,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             )
         if cfg.is_scatter:
             bad.append("combine_mode='scatter' (the internode kernels gather)")
+        if getattr(self, "_no_rdma_atomics", False) and _relaxed_ordering_enabled():
+            bad.append(
+                "MORI_EP_DISABLE_RDMA_ATOMICS with MORI_IB_ENABLE_RELAXED_ORDERING=1 "
+                "(with relaxed ordering a WRITE signal may become visible before its data)"
+            )
         if cfg.enable_std_moe:
             bad.append("enable_std_moe (not implemented on the internode path)")
         if cfg.quant_type != "none":
@@ -985,6 +1056,18 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             return self._scale_row_bytes()
         return self._disp_infos[0]["scaleStride"]
 
+    def _dispatch_warps(self, cfg, spec):
+        """The warp count a dispatch plan of this schedule row is built with. The
+        dispatch's warps are its role split, so unless the caller pinned one the Cfg
+        derives it from the payload (0 asks for that) instead of taking the table's.
+
+        Pinned means the CALLER set it: _resolve_geometry has already filled the field
+        from the tuning table by the time a backend sees the config, so the field being
+        non-None says nothing. _pinned_geometry is the record of what was passed in."""
+        if not self._is1250 and "warp_num_per_block" not in cfg._pinned_geometry:
+            return 0
+        return spec.warp_per_block
+
     def _describe(self, cfg):
         """(dispatch infos, combine infos): every intranode variant, asked of
         describe(), which compiles nothing. Empty on the internode and AsyncLL
@@ -997,7 +1080,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 cb.EpDispatchPlan.describe(
                     **self._variant_request(disp, blocks),
                     block_num=spec.block_num,
-                    warp_per_block=spec.warp_per_block,
+                    warp_per_block=self._dispatch_warps(cfg, spec),
                     call_tok_max=cap,
                 )
                 for spec in self._dispatch_specs
@@ -1121,12 +1204,15 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         if cfg.enable_std_moe:
             bad.append("enable_std_moe (not implemented on the AsyncLL path)")
         if cfg.quant_type != "none":
-            bad.append(
-                f"quant_type={cfg.quant_type!r} (AsyncLL transports unquantized)"
-            )
+            bad.extend(self._asyncll_quant_unsupported(cfg))
         if cfg.async_ll_transport not in ("sdma", "lsa"):
             bad.append(
                 f"async_ll_transport={cfg.async_ll_transport!r} (have 'sdma', 'lsa')"
+            )
+        if cfg.nodes > 1 and getattr(self, "_no_rdma_atomics", False):
+            bad.append(
+                "MORI_EP_DISABLE_RDMA_ATOMICS (cross-node AsyncLL signals with RDMA "
+                "atomics; use v2 / v2_ll)"
             )
         if cfg.nodes > 1 and cfg.async_ll_transport == "lsa":
             bad.append(
@@ -1233,8 +1319,40 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             ),
         )
 
+    def _asyncll_quant_unsupported(self, cfg) -> list[str]:
+        """The quantized AsyncLL combine: the scatter's fp8 wire codec in the
+        compact SDMA combine's SendCopy / RecvCopy, on one wave64 node."""
+        q = cfg.quant_type
+        if q not in _ASYNCLL_QUANT_GROUPS or not self._arch.startswith(
+            ("gfx942", "gfx950")
+        ):
+            return [
+                f"quant_type={q!r} on {self._arch} (AsyncLL serves "
+                f"{', '.join(_ASYNCLL_QUANT_GROUPS)} on gfx942/gfx950)"
+            ]
+        bad = []
+        if cfg.async_ll_transport != "sdma" or cfg.nodes > 1:
+            bad.append(
+                f"quant_type={q!r} needs async_ll_transport='sdma' on one node: only "
+                "that combine quantizes"
+            )
+        if cfg.combine_dtype != torch.bfloat16:
+            bad.append(
+                f"quant_type={q!r} with combine dtype {cfg.combine_dtype} (bf16 only)"
+            )
+        if cfg.hidden_dim % 128:
+            bad.append(
+                f"quant_type={q!r} needs hidden_dim % 128 == 0, got {cfg.hidden_dim}"
+            )
+        return bad
+
     def _asyncll_segmented_unsupported(self, cfg) -> list[str]:
         bad = []
+        if cfg.quant_type != "none":
+            bad.append(
+                "async_ll_recv_layout='segmented' with a quant_type: the segmented "
+                "combine sends the expert output in place, with no pass to quantize it"
+            )
         if cfg.async_ll_transport != "sdma" or cfg.nodes > 1:
             bad.append(
                 "async_ll_recv_layout='segmented' needs async_ll_transport='sdma' on one node: its "
@@ -1362,18 +1480,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     _INTERNODE_SEQ = {
         ("dispatch", "v2"): ("copystaging", "dispatch"),
         ("dispatch", "v2_ll"): ("copystaging", "dispatch_ll"),
-        ("combine", "v2"): (
-            "combinesync",
-            "combinesyncbarrier",
-            "combine",
-            "combineall",
-        ),
-        ("combine", "v2_ll"): (
-            "combinesync",
-            "combinesyncbarrier",
-            "combine_ll",
-            "combineall",
-        ),
+        ("combine", "v2"): ("combinesync", "combine", "combineall"),
+        ("combine", "v2_ll"): ("combinesync", "combine_ll", "combineall"),
     }
 
     def _internode_request(
@@ -1402,6 +1510,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             # The kernel's ACTIVE count; the allocation lives in the DevComm.
             numQpPerPe=active_qps,
             numQpToDrain=num_qp_to_drain,
+            noRdmaAtomics=getattr(self, "_no_rdma_atomics", False),
+            windowUncached=getattr(self, "_window_uncached", False),
             quantType=(
                 cfg.quant_type.replace("_", "").lower()
                 if cfg.quant_type != "none"
@@ -1629,6 +1739,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # has to reach them. The internode request never carries it because its
         # geometry table supplies grids directly.
         request["mpCount"] = self._multi_processor_count
+        # AsyncLL has no write-signalling variant; cross-node ones are refused in the gate.
+        request["noRdmaAtomics"] = False
         request["asyncLlMode"] = self._asyncll_mode
         request["asyncLlFusedRecvCtas"] = self._asyncll_fused_ctas
         return request
@@ -1658,9 +1770,18 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             for name in names:
                 if name in plans_by_pass:
                     continue
+                leg = self._asyncll_leg(group)
                 request = self._asyncll_request(
-                    cfg, leg_dtype[self._asyncll_leg(group)], block_num, warp_per_block
+                    cfg, leg_dtype[leg], block_num, warp_per_block
                 )
+                # AsyncLL's kernels never read quantType; a quantized op tells
+                # only its combine passes the wire's group size, so the dispatch
+                # passes keep their modules.
+                request["quantType"] = "none"
+                if leg == "combine":
+                    request["combineQGroup"] = _ASYNCLL_QUANT_GROUPS.get(
+                        cfg.quant_type, 0
+                    )
                 plan = cb.asyncll_plan(name)(**request)
                 # Neither varies for AsyncLL: there is one geometry per op, and
                 # this backend has no replay path. Bound rather than passed so the
@@ -1947,6 +2068,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             ]
             + list(self._selectable_active_qps)
         )
+        shared = {"no_rdma_atomics": bool(getattr(self, "_no_rdma_atomics", False))}
+        if shared["no_rdma_atomics"]:
+            shared["num_qp_to_drain"] = num_qp_to_drain
+        _check_ranks_agree(cfg, **shared)
         plans = {}
         kernels = {"dispatch": {}, "combine": {}}
         for phase, dtype in (
@@ -1954,6 +2079,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             ("combine", cfg.combine_dtype),
         ):
             for spec in specs_by_phase[phase]:
+                seq = self._INTERNODE_SEQ[phase, spec.family]
                 request = self._internode_request(
                     cfg,
                     self._INTERNODE_DTYPE[dtype],
@@ -1964,7 +2090,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                     num_qp_to_drain,
                 )
                 group_plans = []
-                for pass_name in self._INTERNODE_SEQ[phase, spec.family]:
+                for pass_name in seq:
                     # Common passes share a plan across families at one geometry.
                     # Only the ordinary combine pass compiles the load-first
                     # gather, so only its key and request carry the flag.
@@ -1986,7 +2112,20 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                         plans[key] = plan
                     group_plans.append(plans[key])
                 group = plan_api.make_launch_group(group_plans)
-                kernels[phase][spec] = self._wrap_internode(phase, group)
+                # CombineSync only stages the input and the weights; a zero-copy combine
+                # (input already in combine_in_view(), no weight fold) skips it.
+                zero_copy = (
+                    plan_api.make_launch_group(
+                        [
+                            plan
+                            for name, plan in zip(seq, group_plans)
+                            if name != "combinesync"
+                        ]
+                    )
+                    if phase == "combine"
+                    else None
+                )
+                kernels[phase][spec] = self._wrap_internode(phase, group, zero_copy)
 
         return KernelSet(
             dispatch=kernels["dispatch"],
@@ -2050,7 +2189,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             return self.cfg.internode_auto_ll_max_tokens
         return None
 
-    def _wrap_internode(self, phase, group):
+    def _wrap_internode(self, phase, group, zero_copy=None):
         """One ABI crossing for the whole pass sequence.
 
         Every pass shares the schema and the same filled struct, so the arguments
@@ -2120,7 +2259,14 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                     else 0
                 ),
             )
-            group.launch(_raw_stream(self._device_index), **args)
+            if (
+                zero_copy is not None
+                and weights_ptr == 0
+                and input.data_ptr() == self._combine_inp_ptr()
+            ):
+                zero_copy.launch(_raw_stream(self._device_index), **args)
+            else:
+                group.launch(_raw_stream(self._device_index), **args)
 
         return run
 
@@ -2147,7 +2293,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                     **self._variant_request(disp_req, blocks),
                     **bound,
                     block_num=spec.block_num,
-                    warp_per_block=spec.warp_per_block,
+                    warp_per_block=self._dispatch_warps(cfg, spec),
                     call_tok_max=cap,
                 )
                 plan.bind(rank=cfg.rank)
@@ -2161,7 +2307,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                         **disp_req,
                         **bound,
                         block_num=spec.block_num,
-                        warp_per_block=spec.warp_per_block,
+                        warp_per_block=self._dispatch_warps(cfg, spec),
                         call_tok_max=cap,
                         replay=True,
                     )
@@ -2419,6 +2565,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         self._views[key] = view
         return view
 
+    def _combine_inp_ptr(self):
+        ptr = getattr(self, "_combine_inp_addr", None)
+        if ptr is None:
+            ptr = self._combine_inp_addr = self.arena.local_ptr(self._region("out_tok"))
+        return ptr
+
     def combine_in_view(self):
         if self._seg_stride:
             cols, dtype = self.cfg.hidden_dim, self.cfg.combine_dtype
@@ -2518,8 +2670,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         the ones compiled for every bucket geometry. Rank-local: ranks, and the
         dispatch and combine of one pair, may use different counts, because a
         combine's barrier contribution does not depend on it (see
-        kCombineBarrierMarkerTotal). A captured graph keeps the plans it was
-        captured with.
+        kCombineBarrierMarkerTotal). An atomic-free op also needs every rank to
+        agree on its drained count -- the largest count any reachable bucket or
+        active_qp_counts names -- which its dispatch pieces and barrier slots
+        follow; that is fixed when the op is built. A captured graph keeps the
+        plans it was captured with.
         """
         if not self.cfg.is_internode:
             raise ValueError("active_qps requires the internode HIP backend")

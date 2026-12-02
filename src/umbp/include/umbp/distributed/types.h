@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -233,6 +234,30 @@ struct EvictionOffer {
   bool operator==(const EvictionOffer& other) const {
     return key == other.key && bytes == other.bytes;
   }
+};
+
+/// What a process that keeps a faster cache of its own above this node's store
+/// (the L1 GPU pools of the standalone server) asks of the store's eviction on
+/// this node.  The store stays the one that decides when it evicts and does
+/// the evicting; these only let it choose better victims and say what it took.
+/// Every hook is called from the store's eviction threads with none of the
+/// store's locks held, and may be called from several threads at once.
+struct LocalEvictionHooks {
+  /// Keys the store should evict first when it has to free `bytes`: objects
+  /// the caller still holds in its own cache, so nothing is lost with them.
+  /// The hottest first; fewer than asked for, or none, is fine -- the store's
+  /// own order covers the rest.  Empty function: the store's own order only.
+  /// Asked on the store's eviction thread, each time the last answer runs out:
+  /// it must answer from memory, in bounded time.
+  std::function<std::vector<EvictionOffer>(uint64_t bytes)> candidates;
+  /// The store is about to drop `keys` from this node (they may still be
+  /// readable until `dropped` comes).
+  std::function<void(const std::vector<std::string>& keys)> will_drop;
+  /// What became of the keys last named to `will_drop`, and of keys a failed
+  /// demotion dropped: gone[i] says no copy of keys[i] is left on this node.
+  std::function<void(const std::vector<std::string>& keys, const std::vector<bool>& gone)> dropped;
+  /// Everything stored on this node was removed (`Clear`).
+  std::function<void()> cleared;
 };
 
 // Ordering hint for IMasterMetadataStore::EnumerateEvictionCandidates.  This is

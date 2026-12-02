@@ -14,6 +14,16 @@
 # --------------------------------------------------------------------------
 
 find_library(_TEST_PROTOBUF_LIB NAMES protobuf libprotobuf REQUIRED)
+# Manual two-tray UALink validation: every DRAM/HBM combination with the fabric
+# as the only transport. Needs fabric-ready GPUs on two trays of one vPOD, so
+# it is built but not registered with add_test.
+add_executable(umbp_ualink_direct_driver ualink_direct_driver.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(umbp_ualink_direct_driver PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(umbp_ualink_direct_driver PRIVATE umbp_core umbp_common
+                      ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB})
+
 add_executable(test_kv_indexer_reporter test_kv_indexer_reporter.cpp)
 target_link_libraries(test_kv_indexer_reporter PRIVATE umbp_common GTest::gtest_main)
 target_compile_features(test_kv_indexer_reporter PRIVATE cxx_std_17)
@@ -488,6 +498,40 @@ target_link_libraries(test_l1_pool PRIVATE umbp_l1 GTest::gtest_main)
 target_compile_features(test_l1_pool PRIVATE cxx_std_17)
 add_test(NAME umbp_l1_pool COMMAND test_l1_pool)
 
+# The L1 pools over the UMBP store: what they evict becomes objects of an
+# embedded client's DRAM medium and is read back out of it. Host memory
+# throughout, so it needs no GPU and no fabric.
+add_executable(test_l1_backing_store test_l1_backing_store.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_l1_backing_store PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_l1_backing_store PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                                ${_TEST_GRPCPP_LIB} gtest_main)
+add_test(NAME umbp_l1_backing_store COMMAND test_l1_backing_store)
+
+# HipMemoryApi::CopyBatch when the runtime fails under it, on real devices
+# (skipped with fewer than two GPUs). The two HIP calls are wrapped at link
+# time so the test can make one of them fail.
+add_executable(test_l1_hip_copy test_l1_hip_copy.cpp)
+target_link_libraries(test_l1_hip_copy PRIVATE umbp_l1 hip::host
+                                               GTest::gtest_main)
+target_link_options(
+  test_l1_hip_copy PRIVATE -Wl,--wrap=hipMemcpyAsync
+  -Wl,--wrap=hipStreamCreateWithFlags)
+target_compile_features(test_l1_hip_copy PRIVATE cxx_std_17)
+add_test(NAME test_l1_hip_copy COMMAND test_l1_hip_copy)
+
+add_executable(test_l1_peer test_l1_peer.cpp)
+target_link_libraries(test_l1_peer PRIVATE umbp_l1 GTest::gtest_main)
+target_compile_features(test_l1_peer PRIVATE cxx_std_17)
+add_test(NAME test_l1_peer COMMAND test_l1_peer)
+
+add_executable(test_l1_peer_rpc test_l1_peer_rpc.cpp)
+target_link_libraries(test_l1_peer_rpc PRIVATE umbp_l1 GTest::gtest_main)
+target_compile_features(test_l1_peer_rpc PRIVATE cxx_std_17)
+add_test(NAME test_l1_peer_rpc COMMAND test_l1_peer_rpc)
+
 add_executable(test_page_backend test_page_backend.cpp)
 target_link_libraries(test_page_backend PRIVATE umbp_common
                                                 GTest::gtest_main)
@@ -516,6 +560,14 @@ add_executable(test_transfer_engine test_transfer_engine.cpp)
 target_link_libraries(test_transfer_engine PRIVATE umbp_common GTest::gtest_main)
 target_compile_features(test_transfer_engine PRIVATE cxx_std_17)
 add_test(NAME test_transfer_engine COMMAND test_transfer_engine)
+
+# test_local_rdma_copy — UMBP_LOCAL_RDMA_COPY end to end: a registered host buffer and
+# a registered GPU buffer copied through the NIC loopback, both ways, bytes checked.
+# Needs a GPU and an RDMA NIC; skips without them.
+add_executable(test_local_rdma_copy test_local_rdma_copy.cpp)
+target_link_libraries(test_local_rdma_copy PRIVATE umbp_common GTest::gtest_main)
+target_compile_features(test_local_rdma_copy PRIVATE cxx_std_17)
+add_test(NAME test_local_rdma_copy COMMAND test_local_rdma_copy)
 
 # test_component_metrics — the observability seam: MetricPublisher's delta /
 # gauge / baseline rules, InstrumentedBackend deriving the generic backend
@@ -632,6 +684,28 @@ target_link_libraries(test_standalone_shm_ipc PRIVATE umbp_common
                                                       GTest::gtest_main)
 target_compile_features(test_standalone_shm_ipc PRIVATE cxx_std_17)
 add_test(NAME test_standalone_shm_ipc COMMAND test_standalone_shm_ipc)
+
+# test_standalone_gem_dmabuf — HIP GEM allocator buffers registered with a real
+# umbp_standalone_server through their dma-buf (they have no IPC handle). Skips
+# without a GPU and an RDMA NIC whose dma-buf MRs pin memory.
+add_executable(test_standalone_gem_dmabuf test_standalone_gem_dmabuf.cpp)
+target_link_libraries(test_standalone_gem_dmabuf PRIVATE umbp_common
+                                                         GTest::gtest_main)
+target_compile_features(test_standalone_gem_dmabuf PRIVATE cxx_std_17)
+add_test(NAME test_standalone_gem_dmabuf COMMAND test_standalone_gem_dmabuf)
+# The server's RPATH is $ORIGIN (right once installed next to its libraries); in the
+# build tree they sit in their own directories, so the test hands it their paths.
+set(_GEM_DMABUF_LIBS
+    "$<TARGET_FILE_DIR:mori_io>:$<TARGET_FILE_DIR:mori_application>:$<TARGET_FILE_DIR:mori_metrics>")
+if(DEFINED ENV{LD_LIBRARY_PATH} AND NOT "$ENV{LD_LIBRARY_PATH}" STREQUAL "")
+  string(APPEND _GEM_DMABUF_LIBS ":$ENV{LD_LIBRARY_PATH}")
+endif()
+set_tests_properties(
+  test_standalone_gem_dmabuf
+  PROPERTIES
+    ENVIRONMENT
+    "UMBP_STANDALONE_BIN=$<TARGET_FILE:umbp_standalone_server>;LD_LIBRARY_PATH=${_GEM_DMABUF_LIBS}"
+)
 
 # test_batch_resolve_codec — struct-of-arrays BatchResolveKeysResponse wire
 # codec (batch_resolve_codec.h): encode/decode round-trip, page flattening, desc

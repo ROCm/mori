@@ -37,15 +37,30 @@ service UMBPL1Pool {
   // Release the pool and its memory.
   rpc Detach(PoolRequest) returns (StatusResponse);
   rpc Stats(StatsRequest) returns (StatsResponse);
+
+  // Native L1 peer control. These RPCs carry metadata only: payload bytes
+  // move directly between the exported HBM allocation and destination HBM.
+  rpc PeerProbe(PeerProbeRequest) returns (PeerProbeResponse);
+  // Atomically pin the longest readable prefix before exporting its regions.
+  // A retry with the same operation id and request is idempotent.
+  rpc AcquireRead(AcquireReadRequest) returns (AcquireReadResponse);
+  // Explicit release after every submitted device read has drained. Reads
+  // are never freed by a lease timeout; an unreachable reader retains pins.
+  rpc ReleaseRead(ReleaseReadRequest) returns (StatusResponse);
 }
 
 message StatusResponse {
   bool ok = 1;
   string error = 2;
+  // ReleaseRead replies identify the owner even when rejecting a stale request.
+  string owner_incarnation = 3;
 }
 
 message PoolRequest {
   string pool_id = 1;
+  // Detach: reject a replacement service incarnation. An empty successor
+  // pool table is not proof that reads from the previous owner have drained.
+  string expected_incarnation = 2;
 }
 
 message AttachRequest {
@@ -60,6 +75,14 @@ message AttachRequest {
   // neither zeroed nor freed by the server; detaching only unmaps it.
   bytes external_handle = 5;
   uint64 external_offset = 6;
+  // A pool over several allocations (an engine rank whose KV is sharded over
+  // its devices): this call brings part `part` of `num_parts`. The parts share
+  // one slot table; each has its own memory, layout and commit. 0 parts = 1.
+  uint32 part = 7;
+  uint32 num_parts = 8;
+  // Empty preserves the original HIP IPC import. "hip_fabric" adopts a
+  // fabric-exportable allocation for direct cross-tray reads.
+  string external_kind = 9;
 }
 
 message AttachResponse {
@@ -71,6 +94,8 @@ message AttachResponse {
   uint64 bytes = 5;
   // False when an existing pool with the same shape was returned.
   bool created = 6;
+  // Required for adopting hip_fabric memory. Echoed by a safe Detach.
+  string owner_incarnation = 7;
 }
 
 // Slot i of a region occupies [offset + i * unit_bytes, offset + (i+1) * unit_bytes).
@@ -83,6 +108,8 @@ message BindLayoutRequest {
   string pool_id = 1;
   uint32 num_slots = 2;
   repeated Region regions = 3;
+  // The part this layout is of. Every part declares the same `num_slots`.
+  uint32 part = 4;
 }
 
 message OpenRequest {
@@ -93,6 +120,10 @@ message OpenResponse {
   bool ok = 1;
   string error = 2;
   uint32 num_slots = 3;
+  // Explicit metadata for a scheduler client that did not Attach this pool.
+  // Empty from an older server means unknown, not IPC.
+  string memory_kind = 4;
+  string owner_incarnation = 5;
 }
 
 message AllocateRequest {
@@ -102,6 +133,11 @@ message AllocateRequest {
   // Slots the caller cannot do without: cached content is evicted only to
   // reach this many. A caller that asks ahead of need sets it below `count`,
   // so asking ahead never destroys content early.
+  //
+  // A vacant slot the owner released since its last Commit is granted only
+  // within `min_count`, and only when no settled slot is vacant and nothing
+  // can be evicted: a fetch into such a slot has to wait for the owner's
+  // device, and holds up everything fetched with it.
   uint32 min_count = 3;
 }
 
@@ -137,6 +173,8 @@ message CommitRequest {
   string pool_id = 1;
   // Every device write issued before this instant has landed.
   uint64 committed = 2;
+  // The part whose device that is. A slot has settled once every part's has.
+  uint32 part = 3;
 }
 
 message FetchRequest {
@@ -164,6 +202,67 @@ message FetchResponse {
   uint64 copy_micros = 7;
   // probe_only: the leading keys some pool of the group could supply.
   uint32 available = 8;
+  // A copy may still be writing the caller's dst_slots. The owner must keep
+  // every supplied destination held and must not publish, reuse, or free it.
+  // RPC failure on a non-probe Fetch has the same semantics client-side.
+  bool completion_unknown = 9;
+}
+
+message PeerProbeRequest {
+  string group = 1;
+  repeated bytes keys = 2;
+  // Shape of one slot, in region order; offsets/slot counts may differ.
+  repeated uint64 unit_bytes = 3 [packed = true];
+}
+
+message PeerProbeResponse {
+  bool ok = 1;
+  string error = 2;
+  // Changes on every owner process start; AcquireRead must echo it.
+  string incarnation = 3;
+  uint32 available = 4;
+  // operation_id must start with "<read_epoch>:". An old epoch cannot be
+  // renewed on the same operation. Expiration never releases an active grant.
+  uint64 read_epoch = 5;
+}
+
+message AcquireReadRequest {
+  // Immutable owner-issued epoch prefix followed by a consumer-unique suffix.
+  string operation_id = 1;
+  string expected_incarnation = 2;
+  string group = 3;
+  repeated bytes keys = 4;
+  repeated uint64 unit_bytes = 5 [packed = true];
+  reserved 6;
+  reserved "compact_handles";
+}
+
+message PeerReadRegion {
+  reserved 1;
+  reserved "handle";
+  uint64 offset = 2;
+  uint64 bytes = 3;
+  // 1-based index into AcquireReadResponse.handles; 0 is invalid.
+  uint32 handle_index = 4;
+}
+
+message AcquireReadResponse {
+  bool ok = 1;
+  string error = 2;
+  string incarnation = 3;
+  uint32 available = 4;
+  // Key-major, then region-major; exactly available * unit_bytes.size().
+  repeated PeerReadRegion regions = 5;
+  // Full opaque FABRIC descriptors, deduplicated within this response only.
+  repeated bytes handles = 6;
+}
+
+message ReleaseReadRequest {
+  string operation_id = 1;
+  string expected_incarnation = 2;
+  // True only after completion is known, or when no device copy was issued.
+  // False must never release pins. Repeated successful releases are safe.
+  bool drained = 3;
 }
 
 message StatsRequest {}
@@ -182,6 +281,32 @@ message PoolStats {
   uint64 fetched_in_bytes = 11;
   uint64 served_out_slots = 12;
   uint64 copy_micros = 13;
+  uint32 parts = 14;
+  // The store under the pools (write-back): slots written to it at eviction
+  // and ahead of it, slots filled from it, last copies evicted that it did not
+  // get, and the time this pool's calls spent in it. What the store holds and
+  // has room for is in the store's own metrics.
+  uint64 written_back_slots = 15;
+  uint64 written_ahead_slots = 16;
+  uint64 loaded_slots = 17;
+  uint64 lost_slots = 18;
+  uint64 tier_micros = 19;
+  // Used by a draft of this message and never released.
+  reserved 20, 21;
+  // Blocks this pool's owner published; blocks of this pool offered to the
+  // store, taken or refused; and, now, slots of this pool whose key the store
+  // has not been given by any pool: with write-through, the writer's backlog.
+  uint64 published_slots = 22;
+  uint64 offered_slots = 23;
+  uint64 unstored_slots = 24;
+  // The store's own eviction: keys this pool held that it named to a store
+  // that had to evict (named, not necessarily dropped; a key named in two
+  // walks counts twice); keys the store dropped while this pool held the newest
+  // L1 copy (nothing lost); and every key of the pool's key space the store
+  // said it dropped -- a count of the group, the same in each of its pools.
+  uint64 store_released_slots = 25;
+  uint64 store_dropped_held_slots = 26;
+  uint64 store_dropped_keys = 27;
 }
 
 message StatsResponse {

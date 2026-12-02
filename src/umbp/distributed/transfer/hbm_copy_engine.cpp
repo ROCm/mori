@@ -451,6 +451,21 @@ bool HbmCopyEngine::CanHandle(const TransferRef& src, const TransferRef& dst) co
   return IsGpu(src) || IsGpu(dst);
 }
 
+bool HbmCopyEngine::CanHandleSized(const TransferRef& src, const TransferRef& dst,
+                                   uint64_t item_bytes) const {
+  if (!CanHandle(src, dst)) return false;
+  // Opt-in: a large item between a registered host buffer and a registered GPU
+  // buffer belongs to MoriIoEngine's local loopback, which sits behind this
+  // engine in the composite.  An empty item is never yielded: the RDMA planner
+  // drops a zero-size item instead of carrying it, and with a floor of 0 that
+  // would turn today's no-op copy into a tag that never completes.
+  if (yield_registered_host_gpu_pairs_ && item_bytes > 0 && item_bytes >= yield_min_item_bytes_ &&
+      IsGpu(src) != IsGpu(dst) && src.HasMemoryDesc() && dst.HasMemoryDesc()) {
+    return false;
+  }
+  return true;
+}
+
 std::unique_ptr<TransferPlanBuilder> HbmCopyEngine::CreatePlanBuilder(
     size_t /*expected_items*/) const {
   const size_t piece = HostRegistrationChunkBytes();
@@ -465,9 +480,39 @@ void HbmCopyEngine::AddHostGatherRegion(void* base, size_t bytes) {
   host_regions_.push_back(std::make_unique<HostTierRegistration>(base, bytes));
 }
 
+void HbmCopyEngine::AddHostGatherRegion(void* base, size_t bytes, HostRegistrationBudget* budget) {
+  if (base == nullptr || bytes == 0) return;
+  std::lock_guard<std::mutex> lock(host_regions_mutex_);
+  host_regions_.push_back(std::make_unique<HostTierRegistration>(base, bytes, budget));
+}
+
 void HbmCopyEngine::ClearHostGatherRegions() {
   std::lock_guard<std::mutex> lock(host_regions_mutex_);
   host_regions_.clear();
+}
+
+void HbmCopyEngine::RemoveHostGatherRegion(const void* base) {
+  if (base == nullptr) return;
+  std::unique_ptr<HostTierRegistration> removed;
+  {
+    std::lock_guard<std::mutex> lock(host_regions_mutex_);
+    for (auto it = host_regions_.begin(); it != host_regions_.end(); ++it) {
+      if (*it == nullptr || (*it)->Base() != base) continue;
+      removed = std::move(*it);
+      host_regions_.erase(it);
+      break;
+    }
+  }
+  // Unregistered outside the lock: it joins the registration worker.
+}
+
+bool HbmCopyEngine::HostRegionDevicePiece(const void* ptr, int device_id,
+                                          HostDevicePiece* out) const {
+  std::lock_guard<std::mutex> lock(host_regions_mutex_);
+  for (const auto& region : host_regions_) {
+    if (region != nullptr && region->DevicePiece(ptr, device_id, out)) return true;
+  }
+  return false;
 }
 
 void* HbmCopyEngine::HostRegionDeviceAddress(const void* ptr, size_t size, int device_id) const {

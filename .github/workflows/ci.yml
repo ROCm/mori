@@ -513,7 +513,8 @@ jobs:
   intranode-test-mi300x:
     name: mori intranode test (${{ matrix.platform }})
     needs: scope
-    if: needs.scope.outputs.mi300x == 'true'
+    # Not cco: the lane carries it for the internode job's ccoProxy step only.
+    if: needs.scope.outputs.mi300x == 'true' && (contains(fromJSON(needs.scope.outputs.groups), 'ep') || contains(fromJSON(needs.scope.outputs.groups), 'kiwi') || contains(fromJSON(needs.scope.outputs.groups), 'ccl') || contains(fromJSON(needs.scope.outputs.groups), 'io') || contains(fromJSON(needs.scope.outputs.groups), 'ras') || contains(fromJSON(needs.scope.outputs.groups), 'shmem'))
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -717,6 +718,14 @@ jobs:
             timeout 300 pytest tests/python/ops/test_dispatch_combine_jax.py -s -v
           "
 
+      - name: MORI-EP JAX MoE example
+        run: |
+          $CT exec ${CONTAINER}_jax bash -c "
+            cd $GITHUB_WORKSPACE
+            MORI_KERNEL_DIR=\$(ls -d $GITHUB_WORKSPACE/build/lib/gfx* | head -1) \
+            timeout 300 python3 examples/ops/dispatch_combine/moe_block_jax.py
+          "
+
       - name: Cleanup
         if: always()
         run: |
@@ -766,7 +775,8 @@ jobs:
       - name: Start container
         run: |
           $CT rm -f $CONTAINER 2>/dev/null || true
-          CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
+          # io_uring on: the SSD tier's io_uring storage driver is tested here.
+          MORI_CI_ALLOW_IO_URING=1 CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
             -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE \
             -w $GITHUB_WORKSPACE \
             $IMAGE sleep infinity
@@ -785,13 +795,32 @@ jobs:
             timeout 60 pytest tests/python/umbp/ -v
           "
 
+      # Every test registered under tests/cpp/umbp, selected by directory and
+      # not by name.  A name filter ('^umbp_') silently skipped each test whose
+      # add_test() name lacked the prefix: they were built here and never run.
       - name: UMBP C++ unit tests (local + distributed)
         run: |
           $CT exec -e MORI_UMBP_LOG_LEVEL=warn $CONTAINER bash -c "
-            cd $GITHUB_WORKSPACE/build
-            timeout 300 ctest --output-on-failure \
-              -R '^(umbp_|test_dummy_ssd_tier|test_ssd_tier)'
+            cd $GITHUB_WORKSPACE/build/tests/cpp/umbp &&
+            timeout 300 ctest --output-on-failure --no-tests=error
           "
+
+      # A test that asks for the io_uring backend still passes when the
+      # container cannot create a ring: the SSD tier falls back to the POSIX
+      # driver with a warning, and the driver-level cases print SKIPPED.  Fail
+      # here instead, so the io_uring driver cannot drop out of CI unnoticed.
+      - name: UMBP io_uring tests ran on io_uring
+        run: |
+          $CT exec $CONTAINER bash -c '
+            cd '"$GITHUB_WORKSPACE"'/build/tests/cpp/umbp &&
+            log=Testing/Temporary/LastTest.log &&
+            test -f "$log" || exit 1
+            grep -E "io_uring.*\.\.\. " "$log" || true
+            if grep -n -E "io_uring unavailable|falling back to POSIX backend" "$log"; then
+              echo "::error::io_uring is not usable in the test container; the io_uring tests ran on POSIX or skipped"
+              exit 1
+            fi
+          '
 
       # Five client primitives -- put / get / exists / put_ranges / get_ranges
       # -- swept over 1, 2, 4 and 8 concurrent client processes, against a
@@ -1436,6 +1465,13 @@ jobs:
             PORT=$((PORT + 1))
           done
 
+      - name: ccoProxy across nodes (1+1)
+        # MI355X runs this in ci_cco.yml's CCO internode job. Runs even if an
+        # earlier step failed.
+        if: ${{ !cancelled() && matrix.cco_proxy_cases != '' && contains(fromJSON(needs.scope.outputs.groups), 'cco') }}
+        timeout-minutes: 20
+        run: bash tools/run_cco_proxy_internode.sh --cases ${{ matrix.cco_proxy_cases }}
+
       - name: Cleanup node1
         if: always()
         run: |
@@ -1461,7 +1497,7 @@ jobs:
   internode-test-mi300x:
     name: mori internode test (${{ matrix.platform }})
     needs: scope
-    if: needs.scope.outputs.mi300x == 'true' && (contains(fromJSON(needs.scope.outputs.groups), 'ep') || contains(fromJSON(needs.scope.outputs.groups), 'kiwi') || contains(fromJSON(needs.scope.outputs.groups), 'ccl') || contains(fromJSON(needs.scope.outputs.groups), 'io'))
+    if: needs.scope.outputs.mi300x == 'true' && (contains(fromJSON(needs.scope.outputs.groups), 'ep') || contains(fromJSON(needs.scope.outputs.groups), 'kiwi') || contains(fromJSON(needs.scope.outputs.groups), 'ccl') || contains(fromJSON(needs.scope.outputs.groups), 'io') || contains(fromJSON(needs.scope.outputs.groups), 'cco'))
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -1485,6 +1521,8 @@ jobs:
             ct: docker
             timeout_minutes: 90
             build_ops_kiwi: "ON"
+            # Every case: CX7 takes RDMA atomics into GPU memory.
+            cco_proxy_cases: all
     env: *internode-env
     timeout-minutes: ${{ matrix.timeout_minutes }}
     steps: *internode-steps

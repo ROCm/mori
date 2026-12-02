@@ -330,6 +330,13 @@ std::vector<bool> DistributedClient::BatchExists(const std::vector<std::string>&
   return call.Result(pool_client_->BatchExists(keys));
 }
 
+std::vector<bool> DistributedClient::BatchContains(const std::vector<std::string>& keys) const {
+  if (closing_) return std::vector<bool>(keys.size(), false);
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return std::vector<bool>(keys.size(), false);
+  return pool_client_->BatchContains(keys);
+}
+
 size_t DistributedClient::BatchPrefetch(const std::vector<std::string>& keys) {
   if (closing_) return 0;
   std::shared_lock lk(op_mutex_);
@@ -359,6 +366,20 @@ size_t DistributedClient::BatchTouch(const std::vector<std::string>& keys) {
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
   return pool_client_->BatchTouch(keys);
+}
+
+size_t DistributedClient::BatchRemove(const std::vector<std::string>& keys) {
+  if (closing_ || keys.empty()) return 0;
+  std::shared_lock lk(op_mutex_);
+  if (closed_ || !pool_client_) return 0;
+  return pool_client_->BatchRemove(keys);
+}
+
+bool DistributedClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
+  if (closing_) return false;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return false;
+  return pool_client_->SetLocalEvictionHooks(std::move(hooks));
 }
 
 // ---------------------------------------------------------------------------

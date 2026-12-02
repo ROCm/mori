@@ -32,6 +32,7 @@ python/mori/benchmarks/*
 python/mori/cco/cco.cpp
 python/mori/cco/device/*
 !python/mori/cco/device/ops.py
+!python/mori/cco/device/aot.py
 
 
 # local cco experiments (not for commit)

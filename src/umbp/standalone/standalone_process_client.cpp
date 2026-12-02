@@ -41,6 +41,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/grpc_limits.h"
@@ -873,6 +874,19 @@ size_t StandaloneProcessClient::BatchTouch(const std::vector<std::string>& keys)
   return status.ok() ? static_cast<size_t>(resp.count()) : 0;
 }
 
+size_t StandaloneProcessClient::BatchRemove(const std::vector<std::string>& keys) {
+  if (closing_ || keys.empty()) return 0;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return 0;
+  grpc::ClientContext ctx;
+  ::umbp::BatchKeysRequest req;
+  for (const auto& key : keys) req.add_keys(key);
+  ::umbp::CountResponse resp;
+  // A server built before BatchRemove answers UNIMPLEMENTED: nothing removed.
+  grpc::Status status = stub_->BatchRemove(&ctx, req, &resp);
+  return status.ok() ? static_cast<size_t>(resp.count()) : 0;
+}
+
 bool StandaloneProcessClient::Clear() {
   SimCall call(sim_trace_.get(), "clear", 0, 0);
   if (closing_) return call.Result(true);
@@ -927,6 +941,13 @@ bool StandaloneProcessClient::RegisterMemory(uintptr_t ptr, size_t size,
 
 bool StandaloneProcessClient::RegisterDeviceMemory(uintptr_t ptr, size_t size, int device_id) {
   if (ptr == 0 || size == 0) return false;
+  // A HIP GEM allocator buffer (mori.io.HipGemAllocator) has no IPC handle; the server
+  // maps it through its dma-buf instead, on the device the allocator recorded for it.
+  mori::application::HipGemBuffer gem;
+  if (mori::application::HipGemLookup(reinterpret_cast<void*>(ptr), &gem, /*wantFd=*/true)) {
+    return RegisterGemDeviceMemory(ptr, size, reinterpret_cast<uintptr_t>(gem.base), gem.size,
+                                   gem.device, gem.dmabufFd);
+  }
   ScopedHipDevice device_guard(device_id);
   if (!device_guard.IsValid()) {
     MORI_UMBP_ERROR("[StandaloneProcessClient] failed to select GPU device {}", device_id);
@@ -987,6 +1008,69 @@ bool StandaloneProcessClient::RegisterDeviceMemory(uintptr_t ptr, size_t size, i
     return false;
   }
 
+  std::lock_guard<std::mutex> lock(registration_mu_);
+  auto existing = std::find_if(regions_.begin(), regions_.end(), [&](const RegisteredRegion& r) {
+    return r.base == ptr && r.kind == RegionKind::kGpuIpc;
+  });
+  if (existing != regions_.end()) {
+    existing->size = size;
+  } else {
+    regions_.push_back({ptr, size, RegionKind::kGpuIpc});
+  }
+  return true;
+}
+
+bool StandaloneProcessClient::RegisterGemDeviceMemory(uintptr_t ptr, size_t size,
+                                                      uintptr_t alloc_base, size_t alloc_size,
+                                                      int device_id, int dmabuf_fd) {
+  const uint64_t offset = static_cast<uint64_t>(ptr - alloc_base);
+  if (ptr < alloc_base || offset > alloc_size || size > alloc_size - offset) {
+    close(dmabuf_fd);
+    MORI_UMBP_ERROR(
+        "[StandaloneProcessClient] GPU registration range exceeds its HIP GEM buffer: "
+        "ptr=0x{:x} size={} alloc_base=0x{:x} alloc_size={}",
+        ptr, size, alloc_base, alloc_size);
+    return false;
+  }
+
+  // The dma-buf goes over the fd socket first; the server maps it (once per buffer) and
+  // holds it until the RegisterMemory below claims it.
+  const std::string client_id = ClientId();
+  FdRegistrationGpu gpu;
+  gpu.device_id = device_id;
+  gpu.alloc_base = alloc_base;
+  std::string error;
+  const int status = SendFdRegistration(fd_socket_path_, dmabuf_fd, client_id, ptr, alloc_size,
+                                        standalone_config_.startup_timeout_ms, &error, &gpu);
+  close(dmabuf_fd);  // SCM_RIGHTS gave the server its own descriptor
+  if (status != 0) {
+    MORI_UMBP_ERROR("[StandaloneProcessClient] dma-buf handoff for ptr=0x{:x} failed: {}", ptr,
+                    error.empty() ? "the server could not map it" : error);
+    return false;
+  }
+
+  ::umbp::RegisterMemoryRequest req;
+  req.set_client_id(client_id);
+  req.set_worker_base(ptr);
+  req.set_size(size);
+  req.set_worker_node_id(standalone_config_.worker_node_id);
+  req.set_worker_node_address(standalone_config_.worker_node_address);
+  for (const auto& tag : standalone_config_.tags) req.add_tags(tag);
+  req.set_kind(::umbp::MEMORY_KIND_GPU_DMABUF);
+  req.set_device_id(device_id);
+  req.set_ipc_offset(offset);
+  req.set_alloc_base(alloc_base);
+
+  grpc::ClientContext ctx;
+  ::umbp::BoolResponse resp;
+  const grpc::Status rpc_status = stub_->RegisterMemory(&ctx, req, &resp);
+  if (!rpc_status.ok() || !resp.ok()) {
+    MORI_UMBP_ERROR("[StandaloneProcessClient] GPU dma-buf RegisterMemory failed: {}",
+                    rpc_status.ok() ? resp.error() : rpc_status.error_message());
+    return false;
+  }
+
+  // Bookkept like an IPC region: the server tears both down with the client.
   std::lock_guard<std::mutex> lock(registration_mu_);
   auto existing = std::find_if(regions_.begin(), regions_.end(), [&](const RegisteredRegion& r) {
     return r.base == ptr && r.kind == RegionKind::kGpuIpc;
