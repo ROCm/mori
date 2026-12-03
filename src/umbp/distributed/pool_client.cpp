@@ -1671,7 +1671,8 @@ bool PoolClient::BuildLocalPageTransfers(MediumBackend* backend,
 
 PoolClient::PutAttemptOutcome PoolClient::ExecuteLocalPut(const std::string& key, const void* src,
                                                           size_t size, TierType tier,
-                                                          const std::string& logical_tier) {
+                                                          const std::string& logical_tier,
+                                                          bool copy) {
   if (default_pool_ == nullptr || registry_.Empty()) {
     MORI_UMBP_ERROR("[PoolClient] Local Put requested but no default pool is initialized");
     return PutAttemptOutcome::kFatal;
@@ -1718,6 +1719,7 @@ PoolClient::PutAttemptOutcome PoolClient::ExecuteLocalPut(const std::string& key
   PoolCommitRequest commit;
   commit.slot = PoolSlotRef{pool_alloc.backend_id, alloc_res.slot_id};
   commit.key = key;
+  commit.copy = copy;
   if (!default_pool_->BatchCommit({commit}).front().commit.success) {
     default_pool_->BatchAbort({commit.slot});
     return PutAttemptOutcome::kFatal;
@@ -2275,7 +2277,8 @@ bool PoolClient::MaybeInstallCompleteArenaObject(const std::string& key, const v
   // object beats a second RDMA of the same bytes.  This is also exactly what
   // the pre-ranged code did on every remote ranged read -- the difference is
   // that it now only happens when the object really is complete here.
-  const auto installed = ExecuteLocalPut(key, arena_slice, object_size, medium_);
+  const auto installed = ExecuteLocalPut(key, arena_slice, object_size, medium_,
+                                         /*logical_tier=*/{}, /*copy=*/true);
   if (installed != PutAttemptOutcome::kSuccess &&
       installed != PutAttemptOutcome::kSuccessAlreadyExists) {
     NoteRangedInstallFailure();
@@ -2285,15 +2288,17 @@ bool PoolClient::MaybeInstallCompleteArenaObject(const std::string& key, const v
 
 bool PoolClient::MaybePrefetchWholeObject(const std::string& key, size_t object_size,
                                           const RouteGetResult& route) {
-  return LocalityPrefetchAdmits(object_size) && QueueWholeObjectPull(key, object_size, route);
+  return LocalityPrefetchAdmits(object_size) &&
+         QueueWholeObjectPull(key, object_size, route, /*copy=*/true);
 }
 
 bool PoolClient::QueueWholeObjectPull(const std::string& key, size_t object_size,
-                                      const RouteGetResult& route) {
+                                      const RouteGetResult& route, bool copy) {
   ReCacheJob job;
   job.key = key;
   job.size = object_size;
   job.route = route;  // bytes stays null: the worker pulls them itself
+  job.copy = copy;
 
   {
     std::lock_guard<std::mutex> lk(recache_mutex_);
@@ -2416,7 +2421,8 @@ void PoolClient::FetchWholeObjectsIntoMedium(std::vector<ReCacheJob>& jobs) {
       ++not_installed;
       continue;
     }
-    commits.push_back(CommitRequest{alloc.slot_id, jobs[wanted[planned[i]]].key});
+    const ReCacheJob& job = jobs[wanted[planned[i]]];
+    commits.push_back(CommitRequest{alloc.slot_id, job.key, job.copy});
   }
   if (!commits.empty()) {
     const auto results = backend->BatchCommit(commits);
@@ -2487,7 +2493,8 @@ void PoolClient::ReCacheWorkerLoop() {
     // the master via heartbeat — mirroring the local Put publish path.
     // kSuccessAlreadyExists makes this idempotent for a repeat remote read of
     // the same key.
-    switch (ExecuteLocalPut(job.key, job.bytes.get(), job.size, medium_)) {
+    switch (ExecuteLocalPut(job.key, job.bytes.get(), job.size, medium_, /*logical_tier=*/{},
+                            /*copy=*/true)) {
       case PutAttemptOutcome::kSuccess:
         recache_stats_.installed.fetch_add(1, std::memory_order_relaxed);
         break;
@@ -5060,7 +5067,7 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
     // Commit (or share) either way: the slot holds the object whether or not
     // the caller's copy-out worked, and the next reader can still use it.
     if (keep) {
-      commits.push_back(CommitRequest{alloc.slot_id, keys[unit.original]});
+      commits.push_back(CommitRequest{alloc.slot_id, keys[unit.original], /*copy=*/true});
       continue;
     }
     // The reaper frees a pending slot at its TTL whatever still reads it, so
@@ -5845,7 +5852,7 @@ size_t PoolClient::BatchPrefetch(const std::vector<std::string>& keys) {
     if (route.has_value() &&
         ShouldAdmitReCache(/*cache_remote_fetches=*/true, config_.cache_remote_admission,
                            config_.admission_max_block_bytes, route->size) &&
-        QueueWholeObjectPull(keys[i], route->size, *route)) {
+        QueueWholeObjectPull(keys[i], route->size, *route, /*copy=*/false)) {
       ++started;
     }
   }

@@ -498,8 +498,10 @@ class PoolClient {
   // by the caller (Partition / Allocate).
   enum class PutAttemptOutcome { kSuccess, kSuccessAlreadyExists, kRetry, kFatal };
 
+  // `copy`: see CommitRequest::copy.
   PutAttemptOutcome ExecuteLocalPut(const std::string& key, const void* src, size_t size,
-                                    TierType tier, const std::string& logical_tier = {});
+                                    TierType tier, const std::string& logical_tier = {},
+                                    bool copy = false);
 
   // Resolve `keys` through the PeerPool. On return holders[i] is the
   // backend that owns keys[i] (nullptr when nothing here does) and, when it is
@@ -680,9 +682,10 @@ class PoolClient {
   // blocks, the read that scheduled it.  True if a pull was queued.
   bool MaybePrefetchWholeObject(const std::string& key, size_t object_size,
                                 const RouteGetResult& route);
-  // Queues the pull with no admission check; false if not queued.
-  bool QueueWholeObjectPull(const std::string& key, size_t object_size,
-                            const RouteGetResult& route);
+  // Queues the pull with no admission check; false if not queued.  `copy`
+  // commits what lands as a copy (CommitRequest::copy).
+  bool QueueWholeObjectPull(const std::string& key, size_t object_size, const RouteGetResult& route,
+                            bool copy);
   // The other half of the same decision: the arena slice already holds the
   // whole object (the caller's ranges tiled it in order), so locality costs one
   // local copy instead of a second trip to the peer.  Synchronous because the
@@ -729,6 +732,7 @@ class PoolClient {
     std::unique_ptr<char[], BufferDeleter> bytes{nullptr, BufferDeleter{}};
     size_t size = 0;
     std::optional<RouteGetResult> route;
+    bool copy = false;  // see CommitRequest::copy
   };
   // Pull whole objects from their peers straight into freshly allocated local
   // slots and commit them.  Peer pages and medium pages are both registered

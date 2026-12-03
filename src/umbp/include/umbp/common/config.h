@@ -333,7 +333,9 @@ inline bool ShouldAdmitReCache(bool cache_remote_fetches, CacheRemoteAdmission p
 
 // What a remote RANGED read may spend on leaving a local copy behind, so the
 // next read of the key is served by this node instead of the peer.  A copy
-// always costs local capacity; the modes differ in what else they pay.
+// holds local capacity only until the node needs it back -- a DRAM or HBM
+// medium evicts copies before anything else -- so the modes differ in what
+// else they pay.
 //
 //   kOff       keep nothing.  Concurrent whole-object reads of one key are still
 //              pulled once per node (remote_single_flight): the others copy

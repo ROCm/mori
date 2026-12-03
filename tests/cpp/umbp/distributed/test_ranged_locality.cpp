@@ -100,7 +100,8 @@ class RangedLocalityTest : public ::testing::Test {
   // Owned by the fixture, so every client outlives the case that made it.
   PoolClient* MakeNode(const std::string& node_id, size_t capacity, RangedLocality locality,
                        bool locality_prefetch = true, bool single_flight = true,
-                       uint32_t single_flight_wait_ms = 30000) {
+                       uint32_t single_flight_wait_ms = 30000, double evict_high = 0.95,
+                       double evict_low = 0.9) {
     nodes_.push_back(std::make_unique<Node>());
     Node* node = nodes_.back().get();
     PoolClientConfig cfg;
@@ -120,6 +121,8 @@ class RangedLocalityTest : public ::testing::Test {
     cfg.ranged_locality_prefetch = locality_prefetch;
     cfg.remote_single_flight = single_flight;
     cfg.remote_single_flight_wait_ms = single_flight_wait_ms;
+    cfg.local_evict_high_watermark = evict_high;
+    cfg.local_evict_low_watermark = evict_low;
     node->client = std::make_unique<PoolClient>(std::move(cfg));
     EXPECT_TRUE(node->client->Init());
     EXPECT_TRUE(node->client->RegisterMemory(node->get_scratch.data(), node->get_scratch.size()));
@@ -136,7 +139,12 @@ class RangedLocalityTest : public ::testing::Test {
 
   // Writes the target's medium directly, so the only copy is on the target.
   void PutOnTarget(const std::string& key, const std::vector<char>& object) {
-    auto* backend = target_->Backends().Get(TierType::DRAM);
+    PutOn(target_, key, object);
+  }
+
+  // An object `node` holds for itself, written straight into its medium.
+  void PutOn(PoolClient* node, const std::string& key, const std::vector<char>& object) {
+    auto* backend = node->Backends().Get(TierType::DRAM);
     ASSERT_NE(backend, nullptr);
     auto allocated = backend->BatchAllocate({AllocateRequest{key, object.size()}}).front();
     ASSERT_EQ(allocated.outcome, AllocateOutcome::kSuccessAllocated);
@@ -408,6 +416,44 @@ TEST_F(RangedLocalityTest, OffFollowerThatStopsWaitingStillGetsItsBytes) {
   EXPECT_EQ(sf.served_shared + sf.served_local + sf.refetched, sf.joined + sf.already_local);
   for (const auto& key : keys) EXPECT_FALSE(LocallyResident(reader, key));
   EXPECT_EQ(AvailableBytes(reader), available);
+}
+
+// The capacity cost #1068 was about: copies of remote reads crowding out what
+// a node holds for itself.  On a full node they go first, so keeping them
+// costs no object its place.  By recency alone the node's own objects, written
+// earlier, would be the ones to go.
+TEST_F(RangedLocalityTest, LocalEvictionDropsCopiesBeforeObjects) {
+  PoolClient* reader =
+      MakeNode("locality-evicting", kReaderCapacity, RangedLocality::kFreeOnly,
+               /*locality_prefetch=*/true, /*single_flight=*/true,
+               /*single_flight_wait_ms=*/30000, /*evict_high=*/0.9, /*evict_low=*/0.5);
+  // 16 pages and two per object: four of the reader's own, then four copies.
+  std::vector<std::string> own, remote;
+  for (unsigned k = 0; k < 4; ++k) {
+    own.push_back("own-" + std::to_string(k));
+    PutOn(reader, own.back(), MakeObject(50 + k));
+    remote.push_back("remote-" + std::to_string(k));
+    PutOnTarget(remote.back(), MakeObject(60 + k));
+  }
+  Publish(reader, remote);
+  std::vector<char> out;
+  for (const auto& key : remote) ASSERT_TRUE(Read(reader, key, /*whole=*/true, &out));
+
+  // Full: local eviction takes it down to half, which is the four copies.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  // Asked without resolving: a resolve leases the key, and a leased key is
+  // exactly what eviction must skip.
+  auto* medium = reader->Backends().Get(reader->Medium());
+  const auto resident = [&](const std::vector<std::string>& keys) {
+    size_t n = 0;
+    for (bool held : medium->BatchContains(keys)) n += held ? 1 : 0;
+    return n;
+  };
+  while (resident(own) + resident(remote) > 4 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_EQ(resident(remote), 0u) << "copies outlived the node's own objects";
+  EXPECT_EQ(resident(own), 4u);
 }
 
 }  // namespace

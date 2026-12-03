@@ -153,6 +153,9 @@ struct AllocateResult {
 struct CommitRequest {
   uint64_t slot_id = 0;
   std::string key;
+  // A copy of an object another node holds, kept only so reads here are local.
+  // A medium that orders eviction offers copies before everything else.
+  bool copy = false;
 };
 
 struct CommitResult {

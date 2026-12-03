@@ -1039,8 +1039,8 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
         continue;
       }
       committed.push_back(i);
-      backend_requests.push_back(
-          CommitRequest{requests[index].slot.local_slot_id, requests[index].key});
+      backend_requests.push_back(CommitRequest{requests[index].slot.local_slot_id,
+                                               requests[index].key, requests[index].copy});
     }
     auto done = backend->BatchCommit(backend_requests);
     for (size_t k = 0; k < committed.size() && k < done.size(); ++k)
