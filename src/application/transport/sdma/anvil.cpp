@@ -72,14 +72,27 @@ bool alignDeviceDoorbell() {
 // hsaKmtAllocMemory leaked the first block, hsaKmtFreeMemory double-freed,
 // hsaKmtCreateQueueExt asked for a second queue, and the code printed was the
 // RETRY's, which need not equal the one that actually failed.
-#define CHECK_HSAKMT_SUCCESS(call, msg)                                                   \
-  do {                                                                                    \
-    const HSAKMT_STATUS _st = (call);                                                     \
-    if (_st != HSAKMT_STATUS_SUCCESS) {                                                   \
-      std::cout << "ERROR code: " << std::dec << _st << " " << msg << " (File: " __FILE__ \
-                << ", Line: " << __LINE__ << ")" << std::endl;                            \
-      exit(EXIT_FAILURE);                                                                 \
-    }                                                                                     \
+// Throws, so a caller such as cco's devCommCreate can return the error.
+#define CHECK_HSAKMT_SUCCESS(call, msg)                                                           \
+  do {                                                                                            \
+    const HSAKMT_STATUS _st = (call);                                                             \
+    if (_st != HSAKMT_STATUS_SUCCESS) {                                                           \
+      throw std::runtime_error("SDMA: " #call " failed with code " + std::to_string(_st) + ": " + \
+                               (msg));                                                            \
+    }                                                                                             \
+  } while (0)
+
+#define CHECK_HIP_OR_THROW(cmd)                                                                 \
+  do {                                                                                          \
+    if (const hipError_t _e = (cmd); _e != hipSuccess) {                                        \
+      throw std::runtime_error(std::string("SDMA: " #cmd " failed: ") + hipGetErrorString(_e)); \
+    }                                                                                           \
+  } while (0)
+
+// For teardown, which must not throw: logs and goes on.
+#define WARN_IF_FAILED(ok, what)                                \
+  do {                                                          \
+    if (!(ok)) MORI_APP_WARN("SDMA teardown: {} failed", what); \
   } while (0)
 
 // MI308X xGMI SDMA engines; 0 is the general engine and keeps loopback and host
@@ -137,7 +150,7 @@ uint32_t getBusId(int deviceId, uint32_t* pdomain = nullptr) {
   // format. Still need to allocate proper space in case PCI domain goes
   // higher.
   char busId[] = "00000000:00:00.0";
-  CHECK_HIP_ERROR(hipDeviceGetPCIBusId(busId, sizeof(busId), deviceId));
+  CHECK_HIP_OR_THROW(hipDeviceGetPCIBusId(busId, sizeof(busId), deviceId));
   uint32_t domain = 0, bus = 0, dev = 0, func = 0;
   if (std::sscanf(busId, "%x:%x:%x.%x", &domain, &bus, &dev, &func) != 4) {
     MORI_APP_ERROR("Failed to parse PCI bus ID for device {}", deviceId);
@@ -235,14 +248,12 @@ uint32_t hsakmtNodeForKfdNode(int node) {
         return n;
     }
   }
-  // Exit like a failed hsaKmt call in SdmaQueue: shmem would catch an exception
-  // and blame the network, and cco cannot propagate one into Python.
-  MORI_APP_ERROR("SDMA: no libhsakmt node has the gpu_id of KFD node {}", node);
-  exit(EXIT_FAILURE);
+  throw std::runtime_error("SDMA: no libhsakmt node has the gpu_id of KFD node " +
+                           std::to_string(node));
 }
 
-// Allocates the ring and asks KFD for a queue on `engineId`. On failure the ring is
-// freed again and null returned; `*status` says why.
+// Allocates the ring and asks KFD for a queue on `engineId`. If KFD refuses the queue the
+// ring is freed again and null returned; `*status` says why. Other failures throw.
 void* createQueue(uint32_t hsakmtNodeId, uint32_t engineId, HsaQueueResource* queue,
                   HSAKMT_STATUS* status) {
   // Allocate SDMA queue buffer on device side, requires ExecuteAccess
@@ -256,16 +267,24 @@ void* createQueue(uint32_t hsakmtNodeId, uint32_t engineId, HsaQueueResource* qu
 
   void* buffer = nullptr;
   CHECK_HSAKMT_SUCCESS(hsaKmtAllocMemory(hsakmtNodeId, SDMA_QUEUE_SIZE, memFlags, &buffer),
-                       "Failed");
-  CHECK_HSAKMT_SUCCESS(hsaKmtMapMemoryToGPU(buffer, SDMA_QUEUE_SIZE, NULL), "Failed");
+                       "queue buffer");
+  if (const HSAKMT_STATUS st = hsaKmtMapMemoryToGPU(buffer, SDMA_QUEUE_SIZE, NULL);
+      st != HSAKMT_STATUS_SUCCESS) {
+    WARN_IF_FAILED(hsaKmtFreeMemory(buffer, SDMA_QUEUE_SIZE) == HSAKMT_STATUS_SUCCESS,
+                   "freeing the queue buffer");
+    throw std::runtime_error("SDMA: mapping the queue buffer failed with code " +
+                             std::to_string(st));
+  }
 
   memset(queue, 0, sizeof(HsaQueueResource));
   *status =
       hsaKmtCreateQueueExt(hsakmtNodeId, HSA_QUEUE_SDMA_BY_ENG_ID, 100, HSA_QUEUE_PRIORITY_MAXIMUM,
                            engineId, buffer, SDMA_QUEUE_SIZE, nullptr, queue);
   if (*status != HSAKMT_STATUS_SUCCESS) {
-    CHECK_HSAKMT_SUCCESS(hsaKmtUnmapMemoryToGPU(buffer), "Failed");
-    CHECK_HSAKMT_SUCCESS(hsaKmtFreeMemory(buffer, SDMA_QUEUE_SIZE), "Failed");
+    WARN_IF_FAILED(hsaKmtUnmapMemoryToGPU(buffer) == HSAKMT_STATUS_SUCCESS,
+                   "unmapping the queue buffer");
+    WARN_IF_FAILED(hsaKmtFreeMemory(buffer, SDMA_QUEUE_SIZE) == HSAKMT_STATUS_SUCCESS,
+                   "freeing the queue buffer");
     return nullptr;
   }
   return buffer;
@@ -276,9 +295,15 @@ void* createQueue(uint32_t hsakmtNodeId, uint32_t engineId, HsaQueueResource* qu
 SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) {
   HSAKMT_STATUS status;
   queueBuffer_ = createQueue(hsakmtNodeId, engineId, &queue_, &status);
-  CHECK_HSAKMT_SUCCESS(status, "Failed");
+  // KFD refuses a queue when the engine's slots are taken.
+  CHECK_HSAKMT_SUCCESS(status, "SDMA engine " + std::to_string(engineId));
   engineId_ = engineId;
-  initDeviceHandle();
+  try {
+    initDeviceHandle();
+  } catch (...) {
+    release();  // no destructor runs for a constructor that throws
+    throw;
+  }
 }
 
 std::unique_ptr<SdmaQueue> SdmaQueue::tryCreate(uint32_t hsakmtNodeId, uint32_t engineId,
@@ -297,10 +322,10 @@ std::unique_ptr<SdmaQueue> SdmaQueue::tryCreate(uint32_t hsakmtNodeId, uint32_t 
 void SdmaQueue::initDeviceHandle() {
   // Populate Device Handle
   // TODO uncached
-  CHECK_HIP_ERROR(hipMalloc(&deviceHandle_, sizeof(SdmaQueueDeviceHandle)));
-  CHECK_HIP_ERROR(
+  CHECK_HIP_OR_THROW(hipMalloc(&deviceHandle_, sizeof(SdmaQueueDeviceHandle)));
+  CHECK_HIP_OR_THROW(
       hipExtMallocWithFlags((void**)&cachedWptr_, sizeof(uint64_t), hipDeviceMallocUncached));
-  CHECK_HIP_ERROR(
+  CHECK_HIP_OR_THROW(
       hipExtMallocWithFlags((void**)&committedWptr_, sizeof(uint64_t), hipDeviceMallocUncached));
 
   uint64_t cachedWptr = (uint64_t)*(queue_.Queue_write_ptr_aql);
@@ -315,21 +340,30 @@ void SdmaQueue::initDeviceHandle() {
       .cachedHwReadIndex = (uint64_t)*(queue_.Queue_read_ptr_aql),
   };
 
-  CHECK_HIP_ERROR(
+  CHECK_HIP_OR_THROW(
       hipMemcpy(deviceHandle_, &handle, sizeof(SdmaQueueDeviceHandle), hipMemcpyHostToDevice));
-  CHECK_HIP_ERROR(hipMemcpy(cachedWptr_, &cachedWptr, sizeof(uint64_t), hipMemcpyHostToDevice));
-  CHECK_HIP_ERROR(
+  CHECK_HIP_OR_THROW(hipMemcpy(cachedWptr_, &cachedWptr, sizeof(uint64_t), hipMemcpyHostToDevice));
+  CHECK_HIP_OR_THROW(
       hipMemcpy(committedWptr_, &committedWptr, sizeof(uint64_t), hipMemcpyHostToDevice));
 }
 
-SdmaQueue::~SdmaQueue() {
-  CHECK_HSAKMT_SUCCESS(hsaKmtDestroyQueue(queue_.QueueId), "Failed to destroy queue.");
-  CHECK_HIP_ERROR(hipFree(deviceHandle_));
-  CHECK_HIP_ERROR(hipFree(cachedWptr_));
-  CHECK_HIP_ERROR(hipFree(committedWptr_));
-  CHECK_HSAKMT_SUCCESS(hsaKmtUnmapMemoryToGPU(queueBuffer_), "Failed");
-  CHECK_HSAKMT_SUCCESS(hsaKmtFreeMemory(queueBuffer_, SDMA_QUEUE_SIZE), "Failed");
+void SdmaQueue::release() {
+  WARN_IF_FAILED(hsaKmtDestroyQueue(queue_.QueueId) == HSAKMT_STATUS_SUCCESS,
+                 "destroying the queue");
+  WARN_IF_FAILED(hipFree(deviceHandle_) == hipSuccess, "freeing the device handle");
+  WARN_IF_FAILED(hipFree(cachedWptr_) == hipSuccess, "freeing cachedWptr");
+  WARN_IF_FAILED(hipFree(committedWptr_) == hipSuccess, "freeing committedWptr");
+  WARN_IF_FAILED(hsaKmtUnmapMemoryToGPU(queueBuffer_) == HSAKMT_STATUS_SUCCESS,
+                 "unmapping the queue buffer");
+  WARN_IF_FAILED(hsaKmtFreeMemory(queueBuffer_, SDMA_QUEUE_SIZE) == HSAKMT_STATUS_SUCCESS,
+                 "freeing the queue buffer");
+  deviceHandle_ = nullptr;
+  cachedWptr_ = committedWptr_ = nullptr;
+  queueBuffer_ = nullptr;
+  (void)hipGetLastError();
 }
+
+SdmaQueue::~SdmaQueue() { release(); }
 
 SdmaQueueDeviceHandle* SdmaQueue::deviceHandle() const { return deviceHandle_; }
 
@@ -559,7 +593,7 @@ uint32_t AnvilLib::mi308xLinkEngine(int srcNode, int dstNode,
 
 // The engine of one more queue on a MI308X peer link: the link's engine, or the
 // xGMI engine with the fewest queues once that one is full. KFD rejects the
-// ninth queue on an engine, and SdmaQueue's constructor would then exit().
+// ninth queue on an engine, and SdmaQueue's constructor would then throw.
 uint32_t AnvilLib::mi308xQueueEngine(int srcNode, int dstNode) {
   auto& use = mi308x_engine_use_[srcNode];
   uint32_t e = mi308x_link_engine_.at(std::make_pair(srcNode, dstNode));
