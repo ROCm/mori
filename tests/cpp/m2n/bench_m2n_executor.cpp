@@ -33,6 +33,7 @@
 #include <hip/hip_runtime.h>
 
 #include <chrono>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -165,14 +166,16 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   }
   hipStream_t stream;
   HIP_CHECK(hipStreamCreate(&stream));
-  // (chunk bytes, slots, channels); M2N_BENCH_CONFIGS="1M/4/4,256K/4/8" overrides (K and M
-  // suffixes, or plain bytes). A malformed entry stops the bench.
+  // (chunk bytes, slots, channels[, transport]); M2N_BENCH_CONFIGS="1M/4/4,256K/4/8/sdma"
+  // overrides (K and M suffixes, or plain bytes; lsa unless /sdma). A malformed entry stops
+  // the bench.
   std::vector<Config> configs;
-  auto add = [&](uint64_t chunk, int slots, int ch) {
+  auto add = [&](uint64_t chunk, int slots, int ch, bool sdma = false) {
     Config c;
     c.chunkBytes = chunk;
     c.slots = slots;
     c.channels = ch;
+    if (sdma) c.transport = mori::m2n::executor::kTransportSdma;
     configs.push_back(c);
   };
   if (const char* env = getenv("M2N_BENCH_CONFIGS")) {
@@ -181,7 +184,15 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     while (pos < s.size()) {
       size_t end = s.find(',', pos);
       if (end == std::string::npos) end = s.size();
-      const std::string item = s.substr(pos, end - pos);
+      std::string item = s.substr(pos, end - pos);
+      bool sdma = false;
+      for (const char* t : {"/sdma", "/lsa"}) {
+        const size_t n = strlen(t);
+        if (item.size() > n && item.compare(item.size() - n, n, t) == 0) {
+          sdma = t[1] == 's';
+          item.resize(item.size() - n);
+        }
+      }
       unsigned long long chunk = 0;
       char unit[2] = {0, 0};
       int slots = 0, ch = 0, used = 0;
@@ -195,7 +206,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
         fflush(stderr);
         _exit(1);
       }
-      add(chunk, slots, ch);
+      add(chunk, slots, ch, sdma);
       pos = end + 1;
     }
   } else {
@@ -204,9 +215,15 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     add(1 << 20, 2, 2);
     add(1 << 20, 2, 4);
     add(1 << 20, 4, 8);
-    add(512 << 10, 2, 8);
-    add(256 << 10, 4, 8);
     add(4 << 20, 2, 8);
+    // SDMA: few channels, large chunks. The first SDMA attach fixes the communicator's
+    // queues per peer, so the config with the most channels goes first.
+    add(2 << 20, 2, 4, true);
+    add(2 << 20, 2, 2, true);
+    add(4 << 20, 2, 2, true);
+    add(2 << 20, 4, 1, true);
+    add(4 << 20, 4, 1, true);
+    add(1 << 20, 4, 2, true);
   }
   for (const Config& config : configs) {
     std::unique_ptr<Communicator> m;
@@ -215,8 +232,10 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
       fflush(stderr);
       _exit(1);
     }
-    const std::string cfg = std::to_string(config.chunkBytes >> 10) + "K/" +
-                            std::to_string(config.slots) + "/" + std::to_string(config.channels);
+    const std::string cfg =
+        std::to_string(config.chunkBytes >> 10) + "K/" + std::to_string(config.slots) + "/" +
+        std::to_string(config.channels) +
+        (config.transport == mori::m2n::executor::kTransportSdma ? "/sdma" : "");
     for (const Case& c : Cases()) Run(*m, comm, c, cfg, rank, stream);
     if (m->Detach() != Result::kSuccess) {
       fprintf(stderr, "[rank %d] detach: %s\n", rank, LastError());
@@ -233,5 +252,6 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
 }
 
 int main(int argc, char** argv) {
+  setenv("MORI_ENABLE_SDMA", "1", /*overwrite=*/0);  // for the SDMA configurations
   return ccoTestMain(argc, argv, "M2N executor bench", "/tmp/m2n_bench_uid", 0);
 }

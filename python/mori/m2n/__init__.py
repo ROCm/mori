@@ -50,6 +50,7 @@ between ranks of one node only.
 from __future__ import annotations
 
 import contextlib
+import functools
 import importlib.util
 import math
 import os
@@ -117,24 +118,32 @@ class Mesh:
     def __init__(self, dims: Sequence[int], start_rank: int = 0):
         object.__setattr__(self, "dims", tuple(int(d) for d in dims))
         object.__setattr__(self, "start_rank", int(start_rank))
+        # Not a field: kept out of equality and hashing, computed once for __contains__.
+        object.__setattr__(self, "_end", self.start_rank + math.prod(self.dims))
 
     @property
     def size(self) -> int:
         return math.prod(self.dims)
 
     def __contains__(self, rank: int) -> bool:
-        return self.start_rank <= rank < self.start_rank + self.size
+        return self.start_rank <= rank < self._end
 
 
 @dataclass
 class Config:
     """Staging per (peer, direction): ``channels`` chunk streams of ``slots`` slots of
-    ``chunk_bytes`` each. Every rank attaches with the same values."""
+    ``chunk_bytes`` each. Every rank attaches with the same values.
+
+    ``transport``: "lsa" (the GPU's cores store into the peer's memory) or "sdma" (they
+    pack locally and an SDMA engine copies; needs MORI_ENABLE_SDMA=1 when the
+    communicator is created, one SDMA queue per channel and at most 4 channels, and
+    suits larger chunks, e.g. ``Config(chunk_bytes=2 << 20, channels=2, transport="sdma")``)."""
 
     chunk_bytes: int = 1 << 20
     slots: int = 2
     channels: int = 8
     timeout_ms: int = 30000
+    transport: str = "lsa"
 
     def _native(self) -> Any:
         c = _C.Config()
@@ -142,6 +151,10 @@ class Config:
         c.slots = self.slots
         c.channels = self.channels
         c.timeout_ms = self.timeout_ms
+        transports = {"lsa": _C.Transport.LSA, "sdma": _C.Transport.SDMA}
+        if self.transport not in transports:
+            raise ValueError(f"transport is 'lsa' or 'sdma', not {self.transport!r}")
+        c.transport = transports[self.transport]
         return c
 
 
@@ -172,6 +185,14 @@ def layout(
         start_rank=mesh.start_rank,
         placements=_placement_codes(placements),
     )
+
+
+@functools.lru_cache(maxsize=4096)
+def _layout_of(
+    local_shape: Tuple[int, ...], element_bytes: int, mesh: Mesh, placements: Tuple[Placement, ...]
+) -> TensorLayout:
+    # reshard() builds the same few layouts call after call; the native side only reads them.
+    return layout(local_shape, element_bytes, mesh, placements)
 
 
 def check_layout(src: TensorLayout, dst: TensorLayout, comm_size: int) -> dict:
@@ -274,7 +295,7 @@ class Communicator:
                 raise ValueError(f"{name} is {t.dtype}, but the reshard moves {dt}")
         if dt is None:
             raise ValueError(f"rank {rank} holds neither side: pass dtype=")
-        element_bytes = torch.empty((), dtype=dt).element_size()
+        element_bytes = dt.itemsize
 
         def side(name, t, shape, mesh, placements):
             if (rank in mesh) != (t is not None):
@@ -285,25 +306,26 @@ class Communicator:
             if t is None:
                 if shape is None:
                     raise ValueError(f"rank {rank} holds no {name}: pass {name}_local_shape=")
-                return layout(shape, element_bytes, mesh, placements), 0
+                return _layout_of(tuple(int(x) for x in shape), element_bytes, mesh, tuple(placements)), 0
             if not t.is_cuda:
                 raise ValueError(f"{name} must be a GPU tensor")
-            if self._device is not None and t.device.index != self._device:
-                raise ValueError(f"{name} is on cuda:{t.device.index}, the communicator on cuda:{self._device}")
+            if self._device is not None and t.get_device() != self._device:
+                raise ValueError(f"{name} is on cuda:{t.get_device()}, the communicator on cuda:{self._device}")
             if not t.is_contiguous():
                 raise ValueError(f"{name} must be contiguous")
             if shape is not None and tuple(int(x) for x in shape) != tuple(t.shape):
                 raise ValueError(f"{name}_local_shape {tuple(shape)} != {name}.shape {tuple(t.shape)}")
-            return layout(tuple(t.shape), element_bytes, mesh, placements), t.data_ptr()
+            return _layout_of(tuple(t.shape), element_bytes, mesh, tuple(placements)), t.data_ptr()
 
         src_layout, src_ptr = side("src", src, src_local_shape, src_mesh, src_placements)
         dst_layout, dst_ptr = side("dst", dst, dst_local_shape, dst_mesh, dst_placements)
-        current = torch.cuda.current_stream()
-        s = current if stream is None else stream
-        handle = s.cuda_stream if hasattr(s, "cuda_stream") else int(s)
+        if stream is None:
+            handle = torch.cuda.current_stream().cuda_stream
+        else:
+            handle = stream.cuda_stream if hasattr(stream, "cuda_stream") else int(stream)
         self._native.reshard(src_layout, src_ptr, dst_layout, dst_ptr, handle)
         # The caching allocator must not hand these blocks out while another stream uses them.
-        if stream is not None and hasattr(stream, "cuda_stream") and stream != current:
+        if stream is not None and hasattr(stream, "cuda_stream") and stream != torch.cuda.current_stream():
             for t in (src, dst):
                 if t is not None:
                     t.record_stream(stream)

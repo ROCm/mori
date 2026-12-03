@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -113,6 +114,21 @@ std::vector<Case> Cases() {
     }
   }
   c.push_back(g);
+  // Grouped sets back to back, on new tiles every call: a set's later calls reuse its
+  // plan, first as the previous group's set, then (after another set) from the cache.
+  Case small{"group of 4, back to back x3 (tables in the kernel arguments)", {}, 3, true, false, true};
+  for (int i = 0; i < 4; ++i) {
+    small.set.push_back({Layout({16ull << i, 64}, 2, {4}, 0, {0}),
+                         Layout({64ull << i, 16}, 2, {4}, 4, {1})});
+  }
+  c.push_back(small);
+  Case big = g;
+  big.name = "group of 48 model-like tensors, back to back x3";
+  big.repeats = 3;
+  big.burst = true;
+  c.push_back(big);
+  small.name = "group of 4 again, back to back x3 (its plan found by key)";
+  c.push_back(small);
   c.push_back({"repeated x6 (counters carry across calls)",
                {{Layout({64, 256}, 2, {4}, 0, {0}), Layout({256, 64}, 2, {4}, 4, {1})}},
                6});
@@ -401,7 +417,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   hipStream_t stream;
   HIP_CHECK(hipStreamCreate(&stream));
 
-  std::vector<std::pair<std::string, Config>> configs(4);
+  std::vector<std::pair<std::string, Config>> configs(5);
   configs[0].first = "1 MiB chunks, 2 slots, 8 channels (defaults)";
   configs[1].first = "4 KiB chunks, 2 slots, 2 channels";
   configs[1].second.chunkBytes = 4096;
@@ -415,15 +431,19 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   configs[3].second.chunkBytes = 256 << 10;
   configs[3].second.slots = 4;
   configs[3].second.channels = 4;
+  configs[4].first = "2 MiB chunks, 2 slots, 2 channels over SDMA";
+  configs[4].second.chunkBytes = 2 << 20;
+  configs[4].second.channels = 2;
+  configs[4].second.transport = mori::m2n::executor::kTransportSdma;
 
   // M2N_TEST_CONFIGS picks configurations and their order, e.g. "2" or "2,1";
-  // 'a'..'d' attach configuration 1..4 and detach it without running a case.
-  std::vector<int> order = {0, 1, 2, 3};
+  // 'a'..'e' attach configuration 1..5 and detach it without running a case.
+  std::vector<int> order = {0, 1, 2, 3, 4};
   if (const char* env = getenv("M2N_TEST_CONFIGS")) {
     order.clear();
     for (const char* q = env; *q; ++q) {
-      if (*q >= '1' && *q <= '4') order.push_back(*q - '1');
-      if (*q >= 'a' && *q <= 'd') order.push_back(100 + (*q - 'a'));
+      if (*q >= '1' && *q <= '5') order.push_back(*q - '1');
+      if (*q >= 'a' && *q <= 'e') order.push_back(100 + (*q - 'a'));
     }
   }
   int failed = 0, passed = 0;
@@ -464,6 +484,40 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     }
     if (failed) break;
   }
+  // The first SDMA attach fixed the communicator's queues at 2 per peer: an SDMA attach that
+  // needs more is refused on every rank alike, without leaving a rank behind in the setup it
+  // undoes, and the communicator stays usable.
+  const bool sdmaRan = std::find(order.begin(), order.end(), 4) != order.end() ||
+                       std::find(order.begin(), order.end(), 104) != order.end();
+  if (!failed && sdmaRan) {
+    Config more = configs[4].second;
+    more.channels = 4;
+    std::unique_ptr<Communicator> m2n;
+    const Result r = Communicator::Attach(comm, rank, nranks, more, &m2n);
+    if (r != Result::kUnsupported || !strstr(LastError(), "SDMA queues per peer")) {
+      printf("[rank %d] SDMA attach beyond the queues: %s (%s), expected kUnsupported\n", rank,
+             Name(r), LastError());
+      ++failed;
+    } else {
+      std::unique_ptr<Communicator> again;
+      if (Communicator::Attach(comm, rank, nranks, configs[0].second, &again) != Result::kSuccess) {
+        fprintf(stderr, "[rank %d] Attach after a refused one: %s\n", rank, LastError());
+        fflush(stderr);
+        _exit(1);
+      }
+      const bool ok = RunCase(*again, Cases()[0], rank, stream, seed);
+      ok ? ++passed : ++failed;
+      if (again->Detach() != Result::kSuccess) {
+        fprintf(stderr, "[rank %d] Detach: %s\n", rank, LastError());
+        fflush(stderr);
+        _exit(1);
+      }
+      if (rank == 0 || !ok) {
+        printf("[rank %d] SDMA attach beyond the queues refused; then %s: %s\n", rank,
+               Cases()[0].name.c_str(), ok ? "ok" : "FAILED");
+      }
+    }
+  }
   HIP_CHECK(hipStreamDestroy(stream));
   ccoCommDestroy(comm);
   printf("[rank %d] %d cases passed, %d failed -> %s\n", rank, passed, failed,
@@ -473,5 +527,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
 }
 
 int main(int argc, char** argv) {
+  // The SDMA configuration needs the queues, which a communicator only builds when this
+  // is set as it is created.
+  setenv("MORI_ENABLE_SDMA", "1", /*overwrite=*/0);
   return ccoTestMain(argc, argv, "M2N executor", "/tmp/m2n_executor_uid", 0);
 }

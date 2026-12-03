@@ -148,12 +148,17 @@ PYBIND11_MODULE(libmori_m2n_pybinds, m) {
       "bytes and the canonical global shape; raises ValueError for malformed or mismatched "
       "layouts and NotImplementedError beyond the planner's limits.");
 
+  py::enum_<mori::m2n::executor::Transport>(m, "Transport")
+      .value("LSA", mori::m2n::executor::kTransportLsa)
+      .value("SDMA", mori::m2n::executor::kTransportSdma);
+
   py::class_<Config>(m, "Config")
       .def(py::init<>())
       .def_readwrite("chunk_bytes", &Config::chunkBytes)
       .def_readwrite("slots", &Config::slots)
       .def_readwrite("channels", &Config::channels)
-      .def_readwrite("timeout_ms", &Config::timeoutMs);
+      .def_readwrite("timeout_ms", &Config::timeoutMs)
+      .def_readwrite("transport", &Config::transport);
 
   py::class_<Communicator, std::unique_ptr<Communicator>>(m, "Communicator")
       .def_static(

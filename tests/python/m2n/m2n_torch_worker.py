@@ -130,8 +130,9 @@ def run_case(m, rank, name, entries, *, grouped=False, stream=None, repeats=1, t
             dist.barrier()
             t0 = time.perf_counter()
             for _ in range(iters):
-                for srct, dstt, c in zip(srcs, dsts, calls):
-                    m.reshard(srct, dstt, stream, **c)
+                with m2n.group() if grouped else contextlib.nullcontext():
+                    for srct, dstt, c in zip(srcs, dsts, calls):
+                        m.reshard(srct, dstt, stream, **c)
             torch.cuda.synchronize()
             dist.barrier()
             dt = (time.perf_counter() - t0) / iters
@@ -186,14 +187,19 @@ def main():
     cases.append((f"group of {len(mixed)} tensors, mixed dtypes", mixed, {"grouped": True}))
     cases.append(("large [8192,8192] bf16 S0/4 -> S1/4", [((8192, 8192), bf, lo, [Shard(0)], hi, [Shard(1)])],
                   {"timed": True}))
+    # Many small tensors in one group: the front end's and the host's cost per tensor.
+    cases.append(("group of 256 [512,128] bf16 S0/4 -> S1/4",
+                  [((512, 128), bf, lo, [Shard(0)], hi, [Shard(1)])] * 256, {"grouped": True, "timed": True}))
     cases.append(("large [16384,4096] bf16 S0/4 -> S0/4", [((16384, 4096), bf, lo, [Shard(0)], hi, [Shard(0)])],
                   {"timed": True}))
 
     passed = failed = 0
-    for config in (m2n.Config(), m2n.Config(chunk_bytes=4096, slots=2, channels=2)):
+    for config in (m2n.Config(), m2n.Config(chunk_bytes=4096, slots=2, channels=2),
+                   m2n.Config(chunk_bytes=2 << 20, channels=2, transport="sdma")):
         with m2n.attach(comm, config) as m:
             if rank == 0:
-                print(f"=== chunk {config.chunk_bytes} B, {config.slots} slots, {config.channels} channels: "
+                print(f"=== chunk {config.chunk_bytes} B, {config.slots} slots, {config.channels} channels, "
+                      f"{config.transport}: "
                       f"window {m.window_bytes / 2**20:.1f} MiB ===", flush=True)
             # Layout errors every rank detects alike, before any traffic.
             check = m2n.check_layout(m2n.layout((64, 256), 2, lo, [Shard(0)]),

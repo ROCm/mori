@@ -21,6 +21,7 @@
 // SOFTWARE.
 #include "src/m2n/executor/schedule.hpp"
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <utility>
@@ -36,61 +37,118 @@ uint32_t CopyUnit(const SegDesc& s) {
   return unit;
 }
 
-planner::Status BuildSchedule(const planner::LogicalReshardPlan& plan, int rank,
-                              const LocalTiles& tiles, std::vector<PairSchedule>* out) {
+planner::Status BuildScheduleTemplate(const planner::LogicalReshardPlan& plan, int rank,
+                                      ScheduleTemplate* out) {
   using planner::Status;
   if (!plan.geometry || plan.owner.size() != plan.geometry->fragments.size()) {
     return Status::Invalid("no complete plan to schedule");
   }
   const planner::SetGeometry& g = *plan.geometry;
-  if (tiles.src.size() != g.src.size() || tiles.dst.size() != g.dst.size()) {
-    return Status::Invalid("tiles for " + std::to_string(tiles.src.size()) + " entries, the plan has " +
-                           std::to_string(g.src.size()));
-  }
-  std::map<int, PairSchedule> sends, recvs;
+  // Per pair, the segments and their entries; sends and receives keyed by peer.
+  struct Building {
+    PairSchedule pair;
+    std::vector<uint32_t> entries;
+  };
+  std::map<int, Building> sends, recvs;
+  std::vector<uint32_t> srcNeeded, dstNeeded;
   for (size_t i = 0; i < g.fragments.size(); ++i) {
     const planner::Fragment& f = g.fragments[i];
     const int owner = plan.owner[i];
     const bool send = owner == rank;
     const bool recv = f.dstRank == rank;
     if (!send && !recv) continue;
-    const std::string where = "entry " + std::to_string(f.entry) + ": rank " + std::to_string(rank);
-    if (send && recv) return Status::Unsupported(where + " would send to itself");
+    if (send && recv) {
+      return Status::Unsupported("entry " + std::to_string(f.entry) + ": rank " +
+                                 std::to_string(rank) + " would send to itself");
+    }
     const planner::Region& r = f.region;
     SegDesc s{};
     s.inner = r.innerBytes;
     s.count0 = r.count[0];
     s.count1 = r.count[1];
-    PairSchedule* ps = nullptr;
+    Building* b = nullptr;
     if (send) {
-      const void* tile = tiles.src[f.entry];
-      if (!tile) return Status::Invalid(where + " sends a fragment but has no source tile");
-      s.addr = reinterpret_cast<uint64_t>(tile) + r.srcOffset;
+      s.addr = r.srcOffset;
       s.stride0 = r.srcStride[0];
       s.stride1 = r.srcStride[1];
-      ps = &sends[f.dstRank];
-      ps->peer = f.dstRank;
-      ps->role = kRoleSend;
+      b = &sends[f.dstRank];
+      b->pair.peer = f.dstRank;
+      b->pair.role = kRoleSend;
+      srcNeeded.push_back(f.entry);
     } else {
-      void* tile = tiles.dst[f.entry];
-      if (!tile) return Status::Invalid(where + " receives a fragment but has no destination tile");
-      s.addr = reinterpret_cast<uint64_t>(tile) + r.dstOffset;
+      s.addr = r.dstOffset;
       s.stride0 = r.dstStride[0];
       s.stride1 = r.dstStride[1];
-      ps = &recvs[owner];
-      ps->peer = owner;
-      ps->role = kRoleRecv;
+      b = &recvs[owner];
+      b->pair.peer = owner;
+      b->pair.role = kRoleRecv;
+      dstNeeded.push_back(f.entry);
     }
-    s.streamOffset = ps->bytes;
+    s.streamOffset = b->pair.bytes;
     s.bytes = r.Bytes();
-    s.unit = CopyUnit(s);
-    ps->bytes += s.bytes;
-    ps->segments.push_back(s);
+    b->pair.bytes += s.bytes;
+    b->pair.segments.push_back(s);
+    b->entries.push_back(f.entry);
   }
+  ScheduleTemplate t;
+  t.rank = rank;
+  t.pairs.reserve(sends.size() + recvs.size());
+  for (auto* side : {&sends, &recvs}) {
+    for (auto& kv : *side) {
+      t.numSegments += kv.second.pair.segments.size();
+      t.entries.insert(t.entries.end(), kv.second.entries.begin(), kv.second.entries.end());
+      t.pairs.push_back(std::move(kv.second.pair));
+    }
+  }
+  for (auto* v : {&srcNeeded, &dstNeeded}) {
+    std::sort(v->begin(), v->end());
+    v->erase(std::unique(v->begin(), v->end()), v->end());
+  }
+  t.srcNeeded = std::move(srcNeeded);
+  t.dstNeeded = std::move(dstNeeded);
+  *out = std::move(t);
+  return Status::Ok();
+}
+
+planner::Status CheckTiles(const ScheduleTemplate& t, const LocalTiles& tiles) {
+  using planner::Status;
+  const auto missing = [&](uint32_t e, const char* what) {
+    return Status::Invalid("entry " + std::to_string(e) + ": rank " + std::to_string(t.rank) + " " +
+                           what);
+  };
+  for (uint32_t e : t.srcNeeded) {
+    if (e >= tiles.src.size() || !tiles.src[e]) {
+      return missing(e, "sends a fragment but has no source tile");
+    }
+  }
+  for (uint32_t e : t.dstNeeded) {
+    if (e >= tiles.dst.size() || !tiles.dst[e]) {
+      return missing(e, "receives a fragment but has no destination tile");
+    }
+  }
+  return Status::Ok();
+}
+
+planner::Status BuildSchedule(const planner::LogicalReshardPlan& plan, int rank,
+                              const LocalTiles& tiles, std::vector<PairSchedule>* out) {
+  using planner::Status;
+  if (plan.geometry && (tiles.src.size() != plan.geometry->src.size() ||
+                        tiles.dst.size() != plan.geometry->dst.size())) {
+    return Status::Invalid("tiles for " + std::to_string(tiles.src.size()) + " entries, the plan has " +
+                           std::to_string(plan.geometry->src.size()));
+  }
+  ScheduleTemplate t;
+  Status s = BuildScheduleTemplate(plan, rank, &t);
+  if (!s.ok()) return s;
+  s = CheckTiles(t, tiles);
+  if (!s.ok()) return s;
   out->clear();
-  out->reserve(sends.size() + recvs.size());
-  for (auto& kv : sends) out->push_back(std::move(kv.second));
-  for (auto& kv : recvs) out->push_back(std::move(kv.second));
+  out->reserve(t.pairs.size());
+  size_t k = 0;
+  for (PairSchedule& p : t.pairs) {
+    for (SegDesc& seg : p.segments) seg = PlaceSegment(t, tiles, p.role, k++, seg);
+    out->push_back(std::move(p));
+  }
   return Status::Ok();
 }
 

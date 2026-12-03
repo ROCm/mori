@@ -36,6 +36,7 @@
 
 #include "mori/cco/cco.hpp"
 #include "src/m2n/executor/device_types.hpp"
+#include "src/m2n/executor/schedule.hpp"
 #include "src/m2n/planner/layout.hpp"
 #include "src/m2n/planner/plan_cache.hpp"
 #include "src/m2n/planner/planner.hpp"
@@ -57,6 +58,12 @@ struct Config {
   int slots = 2;                  // slots per (peer, channel)
   int channels = 8;               // chunk streams per (peer, direction), up to kMaxChannels
   int timeoutMs = 30000;          // bound on every wait in the kernels
+  // kTransportSdma needs the communicator created with MORI_ENABLE_SDMA=1 and one SDMA
+  // queue per channel (Attach asks for them; a communicator that already has fewer
+  // fails the attach), and at most kMaxSdmaChannels channels; larger chunks suit it
+  // (the engine's rate grows with the bytes per copy). Its window holds a send area as
+  // large as the receive slots.
+  executor::Transport transport = executor::kTransportLsa;
 };
 
 // One side of a reshard: the layout every rank describes, and this rank's tile,
@@ -96,7 +103,7 @@ class Communicator {
     DistTensor src;
     DistTensor dst;
   };
-  Result Submit(const std::vector<Entry>& entries, hipStream_t stream, bool grouped);
+  Result Submit(std::vector<Entry> entries, hipStream_t stream, bool grouped);
 
  private:
   Communicator() = default;
@@ -110,6 +117,7 @@ class Communicator {
   mori::cco::ccoWindow_t win_ = nullptr;
   void* local_ = nullptr;
   mori::cco::ccoDevComm dc_{};
+  mori::cco::ccoDevComm* dcDev_ = nullptr;  // SDMA: dc_ in device memory, for the kernels
   bool attached_ = false;
   int numCus_ = 0;
   uint64_t ticksPerMs_ = 100000;
@@ -125,6 +133,11 @@ class Communicator {
   planner::PlanCache<planner::SetGeometry> geometries_{64};
   planner::PlanOptions options_;
   planner::BalanceState balance_;  // ungrouped calls balance as a sequence
+  // Grouped calls: this rank's streams per set (by geometry key), and the last set.
+  planner::PlanCache<executor::ScheduleTemplate> templates_{64};
+  std::vector<planner::ReshardEntry> lastGroupSet_;
+  std::shared_ptr<const executor::ScheduleTemplate> lastGroup_;
+  bool checksum_ = false;  // MORI_M2N_CHECKSUM=1
   // Chunks carried so far per (peer, channel), by direction.
   std::map<int, std::vector<uint64_t>> sendSeq_, recvSeq_;
 

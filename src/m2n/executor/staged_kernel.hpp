@@ -20,17 +20,22 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// The staged direct copy over LSA (same-node peers through xGMI), one block per
-// (pair, channel). Per chunk, the protocol #1153's substrate test validated:
-//   sender    waits until credit[dst][ch][slot] reaches the slot's round, packs
-//             the chunk from its source tiles straight into the receiver's slot,
-//             writes the header (tag = seq + 1, length), drains its stores,
-//             releases at system scope and adds 1 to the receiver's ready counter;
-//   receiver  waits until ready[src][ch][slot] reaches round + 1, acquires at
-//             system scope, checks the header before touching its tiles, unpacks
-//             into the destination tiles, then adds 1 to the sender's credit.
-// Counters are monotonic since attach. Every wait is bounded and raises the
-// rank's abort flag; the first failure lands in DeviceStatus.
+// The staged copy to same-node peers, one block per (pair, channel). Per chunk, the
+// protocol #1153's substrate test validated:
+//   sender    waits until credit[dst][ch][slot] reaches the slot's round, packs the
+//             chunk from its source tiles and writes the header (tag = seq + 1,
+//             length), drains its stores and releases at system scope;
+//             LSA:  packs straight into the receiver's slot over xGMI and adds 1 to
+//                   the receiver's ready counter;
+//             SDMA: packs into its own send slot and posts the engine's copy into
+//                   the receiver's slot, with a trailing signal on queue ch;
+//   receiver  waits until ready[src][ch][slot] reaches round + 1 (LSA) or the SDMA
+//             signal of (src, ch) reaches seq + 1, acquires at system scope, checks
+//             the header before touching its tiles, unpacks into the destination
+//             tiles, then adds 1 to the sender's credit (which, on SDMA, also proves
+//             the engine is done reading the send slot).
+// Counters are monotonic since attach. Every wait is bounded and raises the rank's
+// abort flag; the first failure lands in DeviceStatus.
 #pragma once
 
 #include <hip/hip_runtime.h>
@@ -43,23 +48,44 @@ namespace mori::m2n::executor {
 
 inline constexpr int kBlockThreads = 512;
 
+// A call's tables, when they are this small, travel in the kernel's arguments
+// (StagedInlineKernel) instead of a device buffer that each call uploads to.
+inline constexpr size_t kInlineTableBytes = 3072;
+struct alignas(64) InlineTable {
+  unsigned char bytes[kInlineTableBytes];
+};
+
 struct KernelArgs {
   mori::cco::ccoWindow_t win;
   char* local;  // this rank's window
   int rank;
   WindowLayout lay;
-  const PairDesc* pairs;
+  const PairDesc* pairs;  // StagedKernel's tables; the inline kernel's are in its arguments
   const SegDesc* segs;
+  uint32_t segOffset;  // where the SegDesc array starts in an InlineTable
+  const mori::cco::ccoDevComm* dc;  // SDMA: the device communicator, in device memory
   uint64_t timeoutTicks;  // wall_clock64 ticks
   int* abortFlag;
   DeviceStatus* status;
   // Debug (MORI_M2N_DEBUG=1): per block {role|peer|channel|reason, planned, done, value}.
   uint64_t* trace;
-  // Per-chunk checksum in the header (word 2), checked before the credit goes back.
-  int checksum;
 };
 
 namespace detail {
+
+// The fields of a PairDesc a block uses, as scalars. A local copy of the whole
+// PairDesc indexed by channel (seqBase[ch]) would live in scratch memory.
+struct PairView {
+  int32_t peer;
+  int32_t peerLsa;
+  int32_t role;
+  uint32_t segBegin;
+  uint32_t segEnd;
+  uint64_t bytes;
+  uint64_t chunkBytes;
+  uint64_t chunks;
+  uint64_t seq0;  // the sequence number of this channel's first chunk in the call
+};
 
 // Waits until this wave's stores have completed, as CCO's waitStoresComplete
 // does: gfx12 has no s_waitcnt and waits on its store counter instead.
@@ -71,7 +97,7 @@ __device__ inline void WaitStoresComplete() {
 #endif
 }
 
-__device__ inline void Fail(const KernelArgs& a, int32_t error, const PairDesc& p, int ch,
+__device__ inline void Fail(const KernelArgs& a, int32_t error, const PairView& p, int ch,
                             uint64_t seq, uint64_t got) {
   if (atomicCAS(&a.status->error, 0, error) == 0) {
     a.status->peer = p.peer;
@@ -86,7 +112,7 @@ __device__ inline void Fail(const KernelArgs& a, int32_t error, const PairDesc& 
 // Why a block stopped, for the debug trace.
 enum StopReason : uint64_t { kDone = 0, kAborted = 1, kTimedOut = 2, kBadHeader = 3 };
 
-__device__ inline void Trace(const KernelArgs& a, const PairDesc& p, int ch, uint64_t reason,
+__device__ inline void Trace(const KernelArgs& a, const PairView& p, int ch, uint64_t reason,
                              uint64_t planned, uint64_t done, uint64_t value) {
   if (!a.trace || threadIdx.x != 0) return;
   uint64_t* t = a.trace + 4 * blockIdx.x;
@@ -101,7 +127,7 @@ __device__ inline void Trace(const KernelArgs& a, const PairDesc& p, int ch, uin
 // another block raised the abort flag, or kTimedOut (recorded as the rank's
 // failure). *last gets the counter, or the abort flag's value when aborted.
 __device__ inline uint64_t WaitAtLeast(const uint64_t* counter, uint64_t target,
-                                       const KernelArgs& a, const PairDesc& p, int ch,
+                                       const KernelArgs& a, const PairView& p, int ch,
                                        uint64_t seq, uint64_t* last) {
   const uint64_t t0 = wall_clock64();
   while (true) {
@@ -121,7 +147,15 @@ __device__ inline uint64_t WaitAtLeast(const uint64_t* counter, uint64_t target,
   }
 }
 
-__device__ inline void Send(const KernelArgs& a, const PairDesc& p, int ch) {
+// kChecksum (MORI_M2N_CHECKSUM=1): a per-chunk checksum in the header (word 2), which
+// the receiver checks before the credit goes back. A kernel of its own, so the normal
+// one carries none of its code or registers.
+// kSdma: the chunk is packed into this rank's send slot for the peer, and an SDMA
+// engine copies header and payload into the peer's slot with a trailing signal (the
+// peer's ready); the copy follows the release below, and the signal follows the copy
+// on the same queue. Queue ch carries channel ch.
+template <bool kChecksum, bool kSdma>
+__device__ inline void Send(const KernelArgs& a, const PairView& p, const SegDesc* segs, int ch) {
   __shared__ uint64_t sStop;
   __shared__ uint64_t sLast;
   __shared__ unsigned long long sSum;
@@ -129,7 +163,7 @@ __device__ inline void Send(const KernelArgs& a, const PairDesc& p, int ch) {
   const uint64_t n = ChannelChunks(p.chunks, L.channels, ch);
   for (uint64_t i = 0; i < n; ++i) {
     const uint64_t j = static_cast<uint64_t>(ch) + i * static_cast<uint64_t>(L.channels);
-    const uint64_t seq = p.seqBase[ch] + i;
+    const uint64_t seq = p.seq0 + i;
     const int slot = static_cast<int>(seq % static_cast<uint64_t>(L.slots));
     const uint64_t round = seq / static_cast<uint64_t>(L.slots);
     if (threadIdx.x == 0) {
@@ -144,18 +178,19 @@ __device__ inline void Send(const KernelArgs& a, const PairDesc& p, int ch) {
       Trace(a, p, ch, sStop, n, i, sLast);
       return;
     }
-    const uint64_t lo = j * L.chunkBytes;
-    const uint64_t hi = lo + L.chunkBytes < p.bytes ? lo + L.chunkBytes : p.bytes;
-    char* slotPtr = static_cast<char*>(
-        mori::cco::ccoGetLsaPeerPtr(a.win, p.peerLsa, L.SlotOffset(a.rank, ch, slot)));
-    if (a.checksum) {
+    const uint64_t lo = j * p.chunkBytes;
+    const uint64_t hi = lo + p.chunkBytes < p.bytes ? lo + p.chunkBytes : p.bytes;
+    char* slotPtr = kSdma ? a.local + L.SendSlotOffset(p.peer, ch, slot)
+                          : static_cast<char*>(mori::cco::ccoGetLsaPeerPtr(
+                                a.win, p.peerLsa, L.SlotOffset(a.rank, ch, slot)));
+    if constexpr (kChecksum) {
       if (threadIdx.x == 0) sSum = 0;
       __syncthreads();
     }
     uint64_t sum = 0;
-    CopyStreamRange(a.segs, p.segBegin, p.segEnd, lo, hi, lo, slotPtr + kSlotHeaderBytes,
-                    /*pack=*/true, threadIdx.x, blockDim.x, a.checksum ? &sum : nullptr);
-    if (a.checksum) {
+    CopyStreamRange<kChecksum>(segs, p.segBegin, p.segEnd, lo, hi, lo, slotPtr + kSlotHeaderBytes,
+                               /*pack=*/true, threadIdx.x, blockDim.x, &sum);
+    if constexpr (kChecksum) {
       atomicXor(&sSum, static_cast<unsigned long long>(sum));
       __syncthreads();
     }
@@ -163,22 +198,33 @@ __device__ inline void Send(const KernelArgs& a, const PairDesc& p, int ch) {
       uint64_t* header = reinterpret_cast<uint64_t*>(slotPtr);
       header[0] = seq + 1;
       header[1] = hi - lo;
-      if (a.checksum) header[2] = sSum;
+      if constexpr (kChecksum) header[2] = sSum;
     }
     // Every wave's stores must have completed before the release below.
     WaitStoresComplete();
     __syncthreads();
     if (threadIdx.x == 0) {
       __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-      uint64_t* ready = static_cast<uint64_t*>(
-          mori::cco::ccoGetLsaPeerPtr(a.win, p.peerLsa, L.ReadyOffset(a.rank, ch, slot)));
-      __hip_atomic_fetch_add(ready, uint64_t{1}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      if constexpr (kSdma) {
+        void* dst = mori::cco::ccoGetLsaPeerPtr(a.win, p.peerLsa, L.SlotOffset(a.rank, ch, slot));
+        mori::cco::ccoSdma{*a.dc}.putPtr<mori::cco::ccoCoopThread, /*localSignal=*/false,
+                                          /*remoteSignal=*/true>(
+            p.peerLsa, dst, slotPtr, kSlotHeaderBytes + (hi - lo), ch);
+      } else {
+        uint64_t* ready = static_cast<uint64_t*>(
+            mori::cco::ccoGetLsaPeerPtr(a.win, p.peerLsa, L.ReadyOffset(a.rank, ch, slot)));
+        __hip_atomic_fetch_add(ready, uint64_t{1}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      }
     }
   }
   Trace(a, p, ch, kDone, n, n, 0);
 }
 
-__device__ inline void Recv(const KernelArgs& a, const PairDesc& p, int ch) {
+// kSdma: the ready count is the engine's signal for (peer, queue ch), which counts the
+// peer's chunks on that channel since attach: the signal pool belongs to this attach's
+// device communicator and starts at zero.
+template <bool kChecksum, bool kSdma>
+__device__ inline void Recv(const KernelArgs& a, const PairView& p, const SegDesc* segs, int ch) {
   __shared__ uint64_t sStop;
   __shared__ uint64_t sLast;
   __shared__ unsigned long long sSum;
@@ -186,17 +232,18 @@ __device__ inline void Recv(const KernelArgs& a, const PairDesc& p, int ch) {
   const uint64_t n = ChannelChunks(p.chunks, L.channels, ch);
   for (uint64_t i = 0; i < n; ++i) {
     const uint64_t j = static_cast<uint64_t>(ch) + i * static_cast<uint64_t>(L.channels);
-    const uint64_t seq = p.seqBase[ch] + i;
+    const uint64_t seq = p.seq0 + i;
     const int slot = static_cast<int>(seq % static_cast<uint64_t>(L.slots));
     const uint64_t round = seq / static_cast<uint64_t>(L.slots);
-    const uint64_t lo = j * L.chunkBytes;
-    const uint64_t hi = lo + L.chunkBytes < p.bytes ? lo + L.chunkBytes : p.bytes;
+    const uint64_t lo = j * p.chunkBytes;
+    const uint64_t hi = lo + p.chunkBytes < p.bytes ? lo + p.chunkBytes : p.bytes;
     char* slotPtr = a.local + L.SlotOffset(p.peer, ch, slot);
     if (threadIdx.x == 0) {
       const uint64_t* ready =
-          reinterpret_cast<const uint64_t*>(a.local + L.ReadyOffset(p.peer, ch, slot));
+          kSdma ? mori::cco::ccoSdma{*a.dc}.signalSlot(p.peerLsa, ch)
+                : reinterpret_cast<const uint64_t*>(a.local + L.ReadyOffset(p.peer, ch, slot));
       uint64_t last = 0;
-      sStop = WaitAtLeast(ready, round + 1, a, p, ch, seq, &last);
+      sStop = WaitAtLeast(ready, kSdma ? seq + 1 : round + 1, a, p, ch, seq, &last);
       sLast = last;
       if (sStop == kDone) {
         __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
@@ -218,18 +265,18 @@ __device__ inline void Recv(const KernelArgs& a, const PairDesc& p, int ch) {
       return;
     }
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
-    if (a.checksum) {
+    if constexpr (kChecksum) {
       if (threadIdx.x == 0) sSum = 0;
       __syncthreads();
     }
     uint64_t sum = 0;
-    CopyStreamRange(a.segs, p.segBegin, p.segEnd, lo, hi, lo, slotPtr + kSlotHeaderBytes,
-                    /*pack=*/false, threadIdx.x, blockDim.x, a.checksum ? &sum : nullptr);
-    if (a.checksum) atomicXor(&sSum, static_cast<unsigned long long>(sum));
+    CopyStreamRange<kChecksum>(segs, p.segBegin, p.segEnd, lo, hi, lo, slotPtr + kSlotHeaderBytes,
+                               /*pack=*/false, threadIdx.x, blockDim.x, &sum);
+    if constexpr (kChecksum) atomicXor(&sSum, static_cast<unsigned long long>(sum));
     // Every read of the slot is done once the block passes here (the stores need
     // the loaded values); then the sender may reuse the slot.
     __syncthreads();
-    if (a.checksum && threadIdx.x == 0) {
+    if (kChecksum && threadIdx.x == 0) {
       const uint64_t want = __hip_atomic_load(reinterpret_cast<const uint64_t*>(slotPtr) + 2,
                                               __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
       if (want != sSum) {
@@ -247,7 +294,7 @@ __device__ inline void Recv(const KernelArgs& a, const PairDesc& p, int ch) {
         sLast = zero;
       }
     }
-    if (a.checksum) {
+    if constexpr (kChecksum) {
       __syncthreads();
       if (sStop != kDone) {
         Trace(a, p, ch, sStop, n, i, sLast);
@@ -263,18 +310,33 @@ __device__ inline void Recv(const KernelArgs& a, const PairDesc& p, int ch) {
   Trace(a, p, ch, kDone, n, n, 0);
 }
 
+template <bool kChecksum, bool kSdma>
+__device__ inline void RunBlock(const KernelArgs& a, const PairDesc* pairs, const SegDesc* segs) {
+  const int ch = static_cast<int>(blockIdx.x % static_cast<uint32_t>(a.lay.channels));
+  const PairDesc& d = pairs[blockIdx.x / static_cast<uint32_t>(a.lay.channels)];
+  const PairView p{d.peer,   d.peerLsa,    d.role,   d.segBegin,
+                   d.segEnd, d.bytes,      d.chunkBytes, d.chunks, d.seqBase[ch]};
+  if (p.role == kRoleSend) {
+    Send<kChecksum, kSdma>(a, p, segs, ch);
+  } else {
+    Recv<kChecksum, kSdma>(a, p, segs, ch);
+  }
+}
+
 }  // namespace detail
 
 // One block per (pair, channel); every block must be resident, since blocks wait
 // on peers' blocks.
-__global__ void __launch_bounds__(kBlockThreads) StagedLsaKernel(KernelArgs a) {
-  const int ch = static_cast<int>(blockIdx.x % static_cast<uint32_t>(a.lay.channels));
-  const PairDesc p = a.pairs[blockIdx.x / static_cast<uint32_t>(a.lay.channels)];
-  if (p.role == kRoleSend) {
-    detail::Send(a, p, ch);
-  } else {
-    detail::Recv(a, p, ch);
-  }
+template <bool kChecksum, bool kSdma>
+__global__ void __launch_bounds__(kBlockThreads) StagedKernel(KernelArgs a) {
+  detail::RunBlock<kChecksum, kSdma>(a, a.pairs, a.segs);
+}
+
+// The same, with the tables in the arguments: PairDesc[] at 0, SegDesc[] at segOffset.
+template <bool kChecksum, bool kSdma>
+__global__ void __launch_bounds__(kBlockThreads) StagedInlineKernel(KernelArgs a, InlineTable t) {
+  detail::RunBlock<kChecksum, kSdma>(a, reinterpret_cast<const PairDesc*>(t.bytes),
+                                     reinterpret_cast<const SegDesc*>(t.bytes + a.segOffset));
 }
 
 }  // namespace mori::m2n::executor

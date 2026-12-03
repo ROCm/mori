@@ -90,6 +90,25 @@ class DeviceGuard {
 
 uint64_t RoundUp(uint64_t x, uint64_t to) { return (x + to - 1) / to * to; }
 
+bool SameLayout(const planner::TensorLayout& a, const planner::TensorLayout& b) {
+  return a.elementBytes == b.elementBytes && a.mesh.startRank == b.mesh.startRank &&
+         a.localShape == b.localShape && a.mesh.dims == b.mesh.dims &&
+         a.placements == b.placements;
+}
+
+// Whether a call's entries describe `set`, entry by entry.
+bool SameSet(const std::vector<Communicator::Entry>& entries,
+             const std::vector<planner::ReshardEntry>& set) {
+  if (entries.size() != set.size()) return false;
+  for (size_t i = 0; i < set.size(); ++i) {
+    if (!SameLayout(entries[i].src.layout, set[i].src) ||
+        !SameLayout(entries[i].dst.layout, set[i].dst)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 __global__ void PeerPtrsKernel(mori::cco::ccoWindow_t win, int n, uint64_t* out) {
   for (int i = 0; i < n; ++i) out[i] = reinterpret_cast<uint64_t>(mori::cco::ccoGetLsaPeerPtr(win, i, 0));
 }
@@ -117,6 +136,16 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
                 "channels must be in [1, " + std::to_string(kMaxChannels) + "]");
   }
   if (config.timeoutMs < 1) return Fail(Result::kInvalidArgument, "timeoutMs must be positive");
+  if (config.transport != kTransportLsa && config.transport != kTransportSdma) {
+    return Fail(Result::kInvalidArgument, "transport must be kTransportLsa or kTransportSdma");
+  }
+  const bool sdma = config.transport == kTransportSdma;
+  if (sdma && config.channels > kMaxSdmaChannels) {
+    return Fail(Result::kInvalidArgument,
+                "the SDMA transport takes at most " + std::to_string(kMaxSdmaChannels) +
+                    " channels (one SDMA queue per channel and peer, and an engine has few "
+                    "queue slots); a peer's chunks cross one link, so 1 or 2 fill it");
+  }
   if (tGroupDepth > 0) return Fail(Result::kInvalidUsage, "Attach inside a group");
 
   std::unique_ptr<Communicator> c(new Communicator());
@@ -135,9 +164,15 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
   const uint64_t counters =
       static_cast<uint64_t>(worldSize) * static_cast<uint64_t>(config.channels) *
       static_cast<uint64_t>(config.slots);
+  L.transport = config.transport;
   L.readyBase = counters * L.slotStride;
   L.creditBase = L.readyBase + counters * sizeof(uint64_t);
-  L.totalBytes = RoundUp(L.creditBase + counters * sizeof(uint64_t), 2ull << 20);
+  uint64_t end = L.creditBase + counters * sizeof(uint64_t);
+  if (sdma) {
+    L.sendBase = RoundUp(end, 64);
+    end = L.sendBase + counters * L.slotStride;
+  }
+  L.totalBytes = RoundUp(end, 2ull << 20);
 
   if (mori::cco::ccoWindowRegister(comm, L.totalBytes, &c->win_, &c->local_) != 0) {
     return Fail(Result::kSystemError,
@@ -148,8 +183,31 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
 
   mori::cco::ccoDevCommRequirements reqs = CCO_DEV_COMM_REQUIREMENTS_INITIALIZER;
   reqs.gdaConnectionType = mori::cco::CCO_GDA_CONNECTION_NONE;  // same-node pairs only for now
+  reqs.sdmaQueueCount = sdma ? config.channels : 0;  // one queue per channel
   if (mori::cco::ccoDevCommCreate(comm, &reqs, &c->dc_) != 0) {
     return Fail(Result::kSystemError, "ccoDevCommCreate failed");
+  }
+  if (sdma && c->dc_.sdma.sdmaNumQueue < static_cast<uint32_t>(config.channels)) {
+    // The same on every rank (the queue count is the communicator's), so every rank
+    // undoes its collective setup alike, once no peer is still inside ccoDevCommCreate
+    // (opening this rank's signal pool, say): a rank that tore down at once left slower
+    // ones hanging.
+    const uint32_t have = c->dc_.sdma.sdmaNumQueue;
+    (void)mori::cco::ccoBarrierAll(comm);
+    mori::cco::ccoDevCommDestroy(comm, &c->dc_);
+    mori::cco::ccoWindowDeregister(comm, c->win_);
+    mori::cco::ccoMemFree(comm, c->local_);
+    c->win_ = nullptr;
+    c->local_ = nullptr;
+    return Fail(Result::kUnsupported,
+                "the SDMA transport needs " + std::to_string(config.channels) +
+                    " SDMA queues per peer (one per channel), and this communicator has " +
+                    std::to_string(have) +
+                    ": create it with MORI_ENABLE_SDMA=1 set, or attach with fewer channels");
+  }
+  if (sdma) {
+    M2N_HIP(hipMalloc(&c->dcDev_, sizeof(mori::cco::ccoDevComm)));
+    M2N_HIP(hipMemcpy(c->dcDev_, &c->dc_, sizeof(mori::cco::ccoDevComm), hipMemcpyHostToDevice));
   }
   if (c->dc_.rank != rank || c->dc_.worldSize != worldSize) {
     return Fail(Result::kInvalidArgument,
@@ -167,6 +225,7 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
   M2N_HIP(hipMemset(c->abortFlag_, 0, sizeof(int)));
   M2N_HIP(hipMalloc(&c->status_, sizeof(DeviceStatus)));
   M2N_HIP(hipMemset(c->status_, 0, sizeof(DeviceStatus)));
+  if (const char* cs = getenv("MORI_M2N_CHECKSUM"); cs && *cs == '1') c->checksum_ = true;
   if (const char* dbg = getenv("MORI_M2N_DEBUG"); dbg && *dbg == '1') {
     c->debug_ = true;
     M2N_HIP(hipMalloc(&c->trace_, sizeof(uint64_t) * 4 * static_cast<size_t>(c->numCus_)));
@@ -217,6 +276,8 @@ Result Communicator::Detach() {
     mori::application::FlushL2Now(device_);
   }
   mori::cco::ccoDevCommDestroy(comm_, &dc_);
+  if (dcDev_) (void)hipFree(dcDev_);
+  dcDev_ = nullptr;
   mori::cco::ccoWindowDeregister(comm_, win_);
   mori::cco::ccoMemFree(comm_, local_);
   win_ = nullptr;
@@ -239,6 +300,7 @@ Communicator::~Communicator() {
   if (status_) (void)hipFree(status_);
   if (trace_) (void)hipFree(trace_);
   if (tableDev_) (void)hipFree(tableDev_);
+  if (dcDev_) (void)hipFree(dcDev_);
   if (lastDone_) (void)hipEventDestroy(lastDone_);
 }
 
@@ -251,7 +313,7 @@ Result Communicator::Reshard(const DistTensor& src, const DistTensor& dst, hipSt
   return Submit({{src, dst}}, stream, /*grouped=*/false);
 }
 
-Result Communicator::Submit(const std::vector<Entry>& entries, hipStream_t stream, bool grouped) {
+Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool grouped) {
   using namespace executor;
   if (!attached_) return Fail(Result::kInvalidUsage, "submit on a communicator that is not attached");
   DeviceGuard guard(device_);
@@ -261,32 +323,52 @@ Result Communicator::Submit(const std::vector<Entry>& entries, hipStream_t strea
     return Fail(Result::kUnsupported, "M2N calls cannot be captured into a HIP graph");
   }
 
-  std::vector<planner::ReshardEntry> set;
   LocalTiles tiles;
-  set.reserve(entries.size());
+  tiles.src.reserve(entries.size());
+  tiles.dst.reserve(entries.size());
   for (const Entry& e : entries) {
-    set.push_back({e.src.layout, e.dst.layout});
     tiles.src.push_back(e.src.data);
     tiles.dst.push_back(e.dst.data);
   }
 
-  // The geometry is cached; owners are assigned on every call, since ungrouped
-  // calls balance through balance_ (planner.hpp's cache contract).
-  const std::string key = planner::GeometryKey(set, worldSize_);
-  std::shared_ptr<const planner::SetGeometry> geometry = geometries_.Find(key);
-  if (!geometry) {
-    planner::Status s = planner::BuildGeometry(set, worldSize_, &geometry);
-    if (!s.ok()) return FromStatus(s);
-    geometries_.Insert(key, geometry);
+  // This rank's streams. A grouped set is planned without balance state, so its
+  // streams depend on the set alone: they are cached by its geometry key, and a call
+  // on the same set as the previous grouped call skips even the key. Ungrouped calls
+  // balance through balance_ (planner.hpp's cache contract): only their geometry is
+  // cached, and owners are assigned on every call.
+  std::shared_ptr<const ScheduleTemplate> tmpl;
+  if (grouped && lastGroup_ && SameSet(entries, lastGroupSet_)) {
+    tmpl = lastGroup_;
+  } else {
+    std::vector<planner::ReshardEntry> set;
+    set.reserve(entries.size());
+    for (Entry& e : entries) set.push_back({std::move(e.src.layout), std::move(e.dst.layout)});
+    const std::string key = planner::GeometryKey(set, worldSize_);
+    if (grouped) tmpl = templates_.Find(key);
+    if (!tmpl) {
+      std::shared_ptr<const planner::SetGeometry> geometry = geometries_.Find(key);
+      if (!geometry) {
+        planner::Status s = planner::BuildGeometry(set, worldSize_, &geometry);
+        if (!s.ok()) return FromStatus(s);
+        geometries_.Insert(key, geometry);
+      }
+      planner::LogicalReshardPlan plan;
+      planner::Status s =
+          planner::AssignOwners(geometry, options_, grouped ? nullptr : &balance_, &plan);
+      if (!s.ok()) return FromStatus(s);
+      auto built = std::make_shared<ScheduleTemplate>();
+      s = BuildScheduleTemplate(plan, rank_, built.get());
+      if (!s.ok()) return FromStatus(s);
+      tmpl = std::move(built);
+      if (grouped) templates_.Insert(key, tmpl);
+    }
+    if (grouped) {
+      lastGroupSet_ = std::move(set);
+      lastGroup_ = tmpl;
+    }
   }
-  planner::LogicalReshardPlan plan;
-  planner::Status s =
-      planner::AssignOwners(geometry, options_, grouped ? nullptr : &balance_, &plan);
-  if (!s.ok()) return FromStatus(s);
-
-  std::vector<PairSchedule> pairs;
-  s = BuildSchedule(plan, rank_, tiles, &pairs);
-  if (!s.ok()) return FromStatus(s);
+  if (planner::Status s = CheckTiles(*tmpl, tiles); !s.ok()) return FromStatus(s);
+  const std::vector<PairSchedule>& pairs = tmpl->pairs;
   if (pairs.empty()) return Result::kSuccess;  // nothing moves through this rank
 
   for (const PairSchedule& ps : pairs) {
@@ -307,12 +389,88 @@ Result Communicator::Submit(const std::vector<Entry>& entries, hipStream_t strea
                     " CUs; attach with fewer channels");
   }
 
-  // The tables: PairDesc[pairs], then SegDesc[segments], in one upload.
-  size_t numSegs = 0;
-  for (const PairSchedule& ps : pairs) numSegs += ps.segments.size();
+  // The tables: PairDesc[pairs], then SegDesc[segments], placed on this call's tiles.
+  const size_t numSegs = tmpl->numSegments;
   if (numSegs > UINT32_MAX) return Fail(Result::kUnsupported, "too many segments in one call");
   const size_t pairBytes = RoundUp(pairs.size() * sizeof(PairDesc), 64);
   const size_t tableBytes = pairBytes + numSegs * sizeof(SegDesc);
+  const auto fill = [&](char* table) {
+    PairDesc* hp = reinterpret_cast<PairDesc*>(table);
+    SegDesc* hs = reinterpret_cast<SegDesc*>(table + pairBytes);
+    uint32_t seg = 0;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      const PairSchedule& ps = pairs[i];
+      PairDesc d{};
+      d.peer = ps.peer;
+      d.peerLsa = ps.peer - dc_.myNodeStart;
+      d.role = ps.role;
+      d.segBegin = seg;
+      for (const SegDesc& sd : ps.segments) {
+        hs[seg] = PlaceSegment(*tmpl, tiles, ps.role, seg, sd);
+        ++seg;
+      }
+      d.segEnd = seg;
+      d.bytes = ps.bytes;
+      d.chunkBytes = PairChunkBytes(ps.bytes, lay_.chunkBytes, channels);
+      d.chunks = (ps.bytes + d.chunkBytes - 1) / d.chunkBytes;
+      // Both ends count the same chunks per (pair, channel), so their sequence
+      // numbers agree without exchanging anything.
+      std::vector<uint64_t>& seqs = (ps.role == kRoleSend ? sendSeq_ : recvSeq_)[ps.peer];
+      if (seqs.empty()) seqs.assign(kMaxChannels, 0);
+      for (int ch = 0; ch < channels; ++ch) {
+        d.seqBase[ch] = seqs[ch];
+        seqs[ch] += ChannelChunks(d.chunks, channels, ch);
+      }
+      hp[i] = d;
+    }
+    if (debug_) {
+      for (size_t i = 0; i < pairs.size(); ++i) {
+        const PairDesc& d = hp[i];
+        fprintf(stderr,
+                "[m2n rank %d] %s peer %d (lsa %d): %llu B, %llu chunks, segs [%u, %u), seq0 %llu%s\n",
+                rank_, d.role == kRoleSend ? "send" : "recv", d.peer, d.peerLsa,
+                (unsigned long long)d.bytes, (unsigned long long)d.chunks, d.segBegin, d.segEnd,
+                (unsigned long long)d.seqBase[0], tableBytes <= kInlineTableBytes ? ", inline" : "");
+      }
+    }
+  };
+
+  KernelArgs a{};
+  a.win = win_;
+  a.local = static_cast<char*>(local_);
+  a.rank = rank_;
+  a.lay = lay_;
+  a.segOffset = static_cast<uint32_t>(pairBytes);
+  a.timeoutTicks = static_cast<uint64_t>(config_.timeoutMs) * ticksPerMs_;
+  a.abortFlag = abortFlag_;
+  a.status = status_;
+  a.dc = dcDev_;
+  a.trace = nullptr;
+  const bool sdma = lay_.transport == kTransportSdma;
+  if (debug_) {
+    // 0xFF..: a block that never wrote its record shows as all ones.
+    M2N_HIP(hipMemsetAsync(trace_, 0xFF, sizeof(uint64_t) * 4 * blocks, stream));
+    a.trace = trace_;
+    lastBlocks_ = static_cast<uint32_t>(blocks);
+  }
+
+  // A small table travels in the kernel's arguments: no upload, no events.
+  if (tableBytes <= kInlineTableBytes) {
+    InlineTable t;
+    fill(reinterpret_cast<char*>(t.bytes));
+    if (debug_) {
+      lastTable_ = 0;
+      lastTableBytes_ = tableBytes;
+    }
+    void (*kernel)(KernelArgs, InlineTable) =
+        checksum_ ? (sdma ? StagedInlineKernel<true, true> : StagedInlineKernel<true, false>)
+                  : (sdma ? StagedInlineKernel<false, true> : StagedInlineKernel<false, false>);
+    hipLaunchKernelGGL(kernel, dim3(static_cast<uint32_t>(blocks)), dim3(kBlockThreads), 0, stream,
+                       a, t);
+    M2N_HIP(hipGetLastError());
+    return Result::kSuccess;
+  }
+
   // The next host slot, once the upload that last read it has passed.
   HostSlot& slot = hostSlots_[nextHostSlot_];
   nextHostSlot_ = (nextHostSlot_ + 1) % kHostSlots;
@@ -331,44 +489,10 @@ Result Communicator::Submit(const std::vector<Entry>& entries, hipStream_t strea
     slot.cap = cap;
   }
   if (!slot.uploaded) M2N_HIP(hipEventCreateWithFlags(&slot.uploaded, hipEventDisableTiming));
-  void* host = slot.host;
-  PairDesc* hp = static_cast<PairDesc*>(host);
-  SegDesc* hs = reinterpret_cast<SegDesc*>(static_cast<char*>(host) + pairBytes);
-  uint32_t seg = 0;
-  for (size_t i = 0; i < pairs.size(); ++i) {
-    const PairSchedule& ps = pairs[i];
-    PairDesc d{};
-    d.peer = ps.peer;
-    d.peerLsa = ps.peer - dc_.myNodeStart;
-    d.role = ps.role;
-    d.segBegin = seg;
-    for (const SegDesc& sd : ps.segments) hs[seg++] = sd;
-    d.segEnd = seg;
-    d.bytes = ps.bytes;
-    d.chunks = (ps.bytes + lay_.chunkBytes - 1) / lay_.chunkBytes;
-    // Both ends count the same chunks per (pair, channel), so their sequence
-    // numbers agree without exchanging anything.
-    std::vector<uint64_t>& seqs = (ps.role == kRoleSend ? sendSeq_ : recvSeq_)[ps.peer];
-    if (seqs.empty()) seqs.assign(kMaxChannels, 0);
-    for (int ch = 0; ch < channels; ++ch) {
-      d.seqBase[ch] = seqs[ch];
-      seqs[ch] += ChannelChunks(d.chunks, channels, ch);
-    }
-    hp[i] = d;
-  }
+  fill(static_cast<char*>(slot.host));
 
-  if (const char* dbg = getenv("MORI_M2N_DEBUG"); dbg && *dbg == '1') {
-    for (size_t i = 0; i < pairs.size(); ++i) {
-      const PairDesc& d = hp[i];
-      fprintf(stderr, "[m2n rank %d] %s peer %d (lsa %d): %llu B, %llu chunks, segs [%u, %u), seq0 %llu\n",
-              rank_, d.role == kRoleSend ? "send" : "recv", d.peer, d.peerLsa,
-              (unsigned long long)d.bytes, (unsigned long long)d.chunks, d.segBegin, d.segEnd,
-              (unsigned long long)d.seqBase[0]);
-    }
-  }
-
-  // The table buffer is reused: the upload waits for the previous call's kernel,
-  // which may be on another stream. Growing it waits for the device.
+  // The device table is reused: the upload waits for the previous call's kernel that
+  // read it, which may be on another stream. Growing it waits for the device.
   if (lastDone_) M2N_HIP(hipStreamWaitEvent(stream, lastDone_, 0));
   if (tableBytes > tableCap_) {
     const size_t cap = std::max({RoundUp(tableBytes, 4096), 2 * tableCap_, size_t{64} << 10});
@@ -380,35 +504,23 @@ Result Communicator::Submit(const std::vector<Entry>& entries, hipStream_t strea
     tableCap_ = cap;
   }
   void* dev = tableDev_;
-  hipError_t up = hipMemcpyAsync(dev, host, tableBytes, hipMemcpyHostToDevice, stream);
+  hipError_t up = hipMemcpyAsync(dev, slot.host, tableBytes, hipMemcpyHostToDevice, stream);
   if (up == hipSuccess) up = hipEventRecord(slot.uploaded, stream);
   if (up != hipSuccess) {
     (void)hipDeviceSynchronize();  // nothing may still read the slot when it is refilled
     return Fail(Result::kSystemError, std::string("table upload: ") + hipGetErrorString(up));
   }
   slot.pending = true;
-  KernelArgs a{};
-  a.win = win_;
-  a.local = static_cast<char*>(local_);
-  a.rank = rank_;
-  a.lay = lay_;
   a.pairs = static_cast<const PairDesc*>(dev);
   a.segs = reinterpret_cast<const SegDesc*>(static_cast<char*>(dev) + pairBytes);
-  a.timeoutTicks = static_cast<uint64_t>(config_.timeoutMs) * ticksPerMs_;
-  a.abortFlag = abortFlag_;
-  a.status = status_;
-  a.trace = nullptr;
-  if (const char* cs = getenv("MORI_M2N_CHECKSUM"); cs && *cs == '1') a.checksum = 1;
   if (debug_) {
-    // 0xFF..: a block that never wrote its record shows as all ones.
-    M2N_HIP(hipMemsetAsync(trace_, 0xFF, sizeof(uint64_t) * 4 * blocks, stream));
-    a.trace = trace_;
-    lastBlocks_ = static_cast<uint32_t>(blocks);
     lastTable_ = reinterpret_cast<uintptr_t>(dev);
     lastTableBytes_ = tableBytes;
   }
-  hipLaunchKernelGGL(StagedLsaKernel, dim3(static_cast<uint32_t>(blocks)), dim3(kBlockThreads), 0,
-                     stream, a);
+  void (*kernel)(KernelArgs) =
+      checksum_ ? (sdma ? StagedKernel<true, true> : StagedKernel<true, false>)
+                : (sdma ? StagedKernel<false, true> : StagedKernel<false, false>);
+  hipLaunchKernelGGL(kernel, dim3(static_cast<uint32_t>(blocks)), dim3(kBlockThreads), 0, stream, a);
   M2N_HIP(hipGetLastError());
   if (!lastDone_) M2N_HIP(hipEventCreateWithFlags(&lastDone_, hipEventDisableTiming));
   M2N_HIP(hipEventRecord(lastDone_, stream));
@@ -480,20 +592,21 @@ Result GroupEnd() {
   for (const Pending& p : pending) {
     if (std::find(order.begin(), order.end(), p.comm) == order.end()) order.push_back(p.comm);
   }
+  // Each pending entry goes to exactly one Submit, so it is moved, not copied.
   // One set per communicator, in the order of their first call.
   for (Communicator* c : order) {
     std::vector<Communicator::Entry> entries;
     hipStream_t stream = nullptr;
-    for (const Pending& p : pending) {
+    for (Pending& p : pending) {
       if (p.comm != c) continue;
       if (entries.empty()) {
         stream = p.stream;
       } else if (p.stream != stream) {
         return Fail(Result::kUnsupported, "a group's calls on one communicator must share a stream");
       }
-      entries.push_back(p.entry);
+      entries.push_back(std::move(p.entry));
     }
-    Result r = c->Submit(entries, stream, /*grouped=*/true);
+    Result r = c->Submit(std::move(entries), stream, /*grouped=*/true);
     if (r != Result::kSuccess) return r;
   }
   return Result::kSuccess;

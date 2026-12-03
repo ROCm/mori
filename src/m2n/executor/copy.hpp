@@ -32,15 +32,11 @@
 
 namespace mori::m2n::executor {
 
-struct alignas(16) Bytes16 {
-  uint64_t lo;
-  uint64_t hi;
-};
+// A 16-byte unit. A vector, not a struct: copying a struct is a memcpy, and the
+// compiler kept some of those copies in LDS or scratch instead of registers.
+typedef uint64_t Bytes16 __attribute__((vector_size(16)));
 
-// Copies stream bytes [lo, hi) of segment `s` between its tile and a chunk
-// payload that starts at stream byte chunkLo, in units of T. Lane `lane` of
-// `lanes` takes every lanes-th unit.
-M2N_HD inline uint64_t Rotl(uint64_t x, uint32_t r) {
+M2N_HD M2N_ALWAYS_INLINE uint64_t Rotl(uint64_t x, uint32_t r) {
   r &= 63;
   return r ? (x << r) | (x >> (64 - r)) : x;
 }
@@ -49,29 +45,28 @@ M2N_HD inline uint64_t Rotl(uint64_t x, uint32_t r) {
 // whole unit), each rotated by its stream position, so a word in the wrong place
 // or a missing word changes the result. Independent of which lane moved it.
 template <typename T>
-M2N_HD inline uint64_t FoldUnit(const T& v, uint64_t p) {
-  uint64_t h = 0;
-  if constexpr (sizeof(T) >= 8) {
-    const uint64_t* w = reinterpret_cast<const uint64_t*>(&v);
-    for (size_t i = 0; i < sizeof(T) / 8; ++i) h ^= Rotl(w[i] ^ (p + 8 * i), uint32_t((p / 8 + i) * 7));
+M2N_HD M2N_ALWAYS_INLINE uint64_t FoldUnit(const T& v, uint64_t p) {
+  if constexpr (sizeof(T) == 16) {
+    return Rotl(v[0] ^ p, uint32_t((p / 8) * 7)) ^ Rotl(v[1] ^ (p + 8), uint32_t((p / 8 + 1) * 7));
+  } else if constexpr (sizeof(T) == 8) {
+    return Rotl(static_cast<uint64_t>(v) ^ p, uint32_t((p / 8) * 7));
   } else {
-    h = Rotl(static_cast<uint64_t>(v) ^ p, uint32_t(p * 7));
+    return Rotl(static_cast<uint64_t>(v) ^ p, uint32_t(p * 7));
   }
-  return h;
 }
 
 // How TileOffset maps a segment: one run, or runs whose divisions fit in 32 bits (a
 // 64-bit division costs a GPU several times as much), or the general case.
 enum class TileMap { kFlat, kNarrow, kWide };
 
-M2N_HD inline TileMap MapOf(const SegDesc& s) {
+M2N_HD M2N_ALWAYS_INLINE TileMap MapOf(const SegDesc& s) {
   if (s.count0 == 1 && s.count1 == 1) return TileMap::kFlat;
   return ((s.bytes | s.inner | s.count1) >> 32) == 0 ? TileMap::kNarrow : TileMap::kWide;
 }
 
 // Where stream byte `local` of segment `s` (counted from the segment's start) sits
 // in its tile: the outer level first, then the inner level, then the byte in the run.
-M2N_HD inline uint64_t TileOffset(const SegDesc& s, uint64_t local, TileMap map) {
+M2N_HD M2N_ALWAYS_INLINE uint64_t TileOffset(const SegDesc& s, uint64_t local, TileMap map) {
   if (map == TileMap::kFlat) return local;
   uint64_t run, outer;
   if (map == TileMap::kNarrow) {  // local < s.bytes < 2^32
@@ -87,47 +82,65 @@ M2N_HD inline uint64_t TileOffset(const SegDesc& s, uint64_t local, TileMap map)
 
 // Copies stream bytes [lo, hi) of segment `s` between its tile and a chunk payload
 // that starts at stream byte chunkLo, in units of T. Lane `lane` of `lanes` takes
-// units lane, lane + lanes, ...; each pass loads kUnroll units before storing any,
-// so a wave keeps several loads in flight instead of waiting out each one.
-template <typename T>
-M2N_HD inline void CopyUnits(const SegDesc& s, uint64_t lo, uint64_t hi, uint64_t chunkLo,
+// units lane, lane + lanes, ...: four per pass, all loaded before any is stored, so a
+// wave keeps four loads in flight instead of waiting out each one; the last units go
+// one at a time. The four are separate variables, not arrays: an array the compiler
+// cannot keep in registers goes to scratch memory. kChecksum folds every moved unit
+// into *checksum (MORI_M2N_CHECKSUM), in a kernel of its own.
+template <typename T, bool kChecksum = false>
+M2N_HD M2N_ALWAYS_INLINE void CopyUnits(const SegDesc& s, uint64_t lo, uint64_t hi, uint64_t chunkLo,
                              char* payload, bool pack, uint32_t lane, uint32_t lanes,
                              uint64_t* checksum = nullptr) {
-  constexpr int kUnroll = 4;
   const uint64_t n = (hi - lo) / sizeof(T);
   const TileMap map = MapOf(s);
   char* const tileBase = reinterpret_cast<char*>(s.addr);
-  for (uint64_t u0 = lane; u0 < n; u0 += static_cast<uint64_t>(kUnroll) * lanes) {
-    T v[kUnroll];
-    T* to[kUnroll];
-#pragma unroll
-    for (int k = 0; k < kUnroll; ++k) {
-      const uint64_t u = u0 + static_cast<uint64_t>(k) * lanes;
-      to[k] = nullptr;
-      if (u < n) {
-        const uint64_t p = lo + u * sizeof(T);
-        T* slot = reinterpret_cast<T*>(payload + (p - chunkLo));
-        T* tile = reinterpret_cast<T*>(tileBase + TileOffset(s, p - s.streamOffset, map));
-        v[k] = pack ? *tile : *slot;
-        to[k] = pack ? slot : tile;
-      }
+  const uint64_t step = lanes;
+  // Where unit u is read from and written to. Returned by value: nothing here takes
+  // the address of a local, which would keep it in scratch memory.
+  struct Ends {
+    T* from;
+    T* to;
+  };
+  const auto ends = [&](uint64_t u) -> Ends {
+    const uint64_t p = lo + u * sizeof(T);
+    T* slot = reinterpret_cast<T*>(payload + (p - chunkLo));
+    T* tile = reinterpret_cast<T*>(tileBase + TileOffset(s, p - s.streamOffset, map));
+    return pack ? Ends{tile, slot} : Ends{slot, tile};
+  };
+  uint64_t u = lane;
+  for (; u + 3 * step < n; u += 4 * step) {
+    const Ends e0 = ends(u);
+    const Ends e1 = ends(u + step);
+    const Ends e2 = ends(u + 2 * step);
+    const Ends e3 = ends(u + 3 * step);
+    const T v0 = *e0.from;
+    const T v1 = *e1.from;
+    const T v2 = *e2.from;
+    const T v3 = *e3.from;
+    *e0.to = v0;
+    *e1.to = v1;
+    *e2.to = v2;
+    *e3.to = v3;
+    if constexpr (kChecksum) {
+      *checksum ^= FoldUnit(v0, lo + u * sizeof(T) - chunkLo) ^
+                   FoldUnit(v1, lo + (u + step) * sizeof(T) - chunkLo) ^
+                   FoldUnit(v2, lo + (u + 2 * step) * sizeof(T) - chunkLo) ^
+                   FoldUnit(v3, lo + (u + 3 * step) * sizeof(T) - chunkLo);
     }
-#pragma unroll
-    for (int k = 0; k < kUnroll; ++k) {
-      if (to[k] == nullptr) continue;
-      *to[k] = v[k];
-      if (checksum) {
-        const uint64_t p = lo + (u0 + static_cast<uint64_t>(k) * lanes) * sizeof(T);
-        *checksum ^= FoldUnit(v[k], p - chunkLo);
-      }
-    }
+  }
+  for (; u < n; u += step) {
+    const Ends e = ends(u);
+    const T v = *e.from;
+    *e.to = v;
+    if constexpr (kChecksum) *checksum ^= FoldUnit(v, lo + u * sizeof(T) - chunkLo);
   }
 }
 
 // Copies stream bytes [lo, hi) of one pair's stream, whose segments are
 // segs[segBegin, segEnd) in stream order, between the tiles and a payload that
 // starts at stream byte chunkLo. pack: tiles to payload; else payload to tiles.
-M2N_HD inline void CopyStreamRange(const SegDesc* segs, uint32_t segBegin, uint32_t segEnd,
+template <bool kChecksum = false>
+M2N_HD M2N_ALWAYS_INLINE void CopyStreamRange(const SegDesc* segs, uint32_t segBegin, uint32_t segEnd,
                                    uint64_t lo, uint64_t hi, uint64_t chunkLo, char* payload,
                                    bool pack, uint32_t lane, uint32_t lanes,
                                    uint64_t* checksum = nullptr) {
@@ -151,19 +164,19 @@ M2N_HD inline void CopyStreamRange(const SegDesc* segs, uint32_t segBegin, uint3
     if (x >= y) continue;
     switch (s.unit) {
       case 16:
-        CopyUnits<Bytes16>(s, x, y, chunkLo, payload, pack, lane, lanes, checksum);
+        CopyUnits<Bytes16, kChecksum>(s, x, y, chunkLo, payload, pack, lane, lanes, checksum);
         break;
       case 8:
-        CopyUnits<uint64_t>(s, x, y, chunkLo, payload, pack, lane, lanes, checksum);
+        CopyUnits<uint64_t, kChecksum>(s, x, y, chunkLo, payload, pack, lane, lanes, checksum);
         break;
       case 4:
-        CopyUnits<uint32_t>(s, x, y, chunkLo, payload, pack, lane, lanes, checksum);
+        CopyUnits<uint32_t, kChecksum>(s, x, y, chunkLo, payload, pack, lane, lanes, checksum);
         break;
       case 2:
-        CopyUnits<uint16_t>(s, x, y, chunkLo, payload, pack, lane, lanes, checksum);
+        CopyUnits<uint16_t, kChecksum>(s, x, y, chunkLo, payload, pack, lane, lanes, checksum);
         break;
       default:
-        CopyUnits<uint8_t>(s, x, y, chunkLo, payload, pack, lane, lanes, checksum);
+        CopyUnits<uint8_t, kChecksum>(s, x, y, chunkLo, payload, pack, lane, lanes, checksum);
         break;
     }
   }

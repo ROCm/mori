@@ -32,6 +32,9 @@
 #else
 #define M2N_HD
 #endif
+// For the copy loop's functions: a call the inliner leaves in place costs a GPU the
+// calling convention's saved registers and a scratch stack frame in the hot loop.
+#define M2N_ALWAYS_INLINE __attribute__((always_inline)) inline
 
 namespace mori::m2n::executor {
 
@@ -68,8 +71,9 @@ struct PairDesc {
   uint32_t segBegin;
   uint32_t segEnd;
   uint32_t reserved;
-  uint64_t bytes;   // the stream's length
-  uint64_t chunks;  // ceil(bytes / chunk bytes)
+  uint64_t bytes;       // the stream's length
+  uint64_t chunkBytes;  // this stream's chunk size, at most the slots' (PairChunkBytes)
+  uint64_t chunks;      // ceil(bytes / chunkBytes)
   // Chunk j of the stream travels on channel j % channels. Per channel, the
   // sequence number of its first chunk in this call: sequence numbers count every
   // chunk a (peer, direction, channel) has carried since attach, so the slot
@@ -78,6 +82,17 @@ struct PairDesc {
 };
 
 // Chunks of a `chunks`-chunk stream that channel `ch` of `channels` carries.
+// The chunk size of a stream of `bytes`: the slots' size, or less for a stream too
+// short to give every channel a chunk of that size, down to kMinChunkBytes. Both ends
+// compute it from the same length, so they cut the stream alike.
+inline constexpr uint64_t kMinChunkBytes = 64 << 10;
+M2N_HD inline uint64_t PairChunkBytes(uint64_t bytes, uint64_t slotBytes, int channels) {
+  uint64_t per = (bytes + static_cast<uint64_t>(channels) - 1) / static_cast<uint64_t>(channels);
+  per = (per + 4095) / 4096 * 4096;
+  if (per < kMinChunkBytes) per = kMinChunkBytes;
+  return per < slotBytes ? per : slotBytes;
+}
+
 M2N_HD inline uint64_t ChannelChunks(uint64_t chunks, int channels, int ch) {
   return chunks > static_cast<uint64_t>(ch)
              ? (chunks - static_cast<uint64_t>(ch) + static_cast<uint64_t>(channels) - 1) /
@@ -85,20 +100,38 @@ M2N_HD inline uint64_t ChannelChunks(uint64_t chunks, int channels, int ch) {
              : 0;
 }
 
+// SDMA channels per peer, at most: each channel takes one SDMA queue toward each peer,
+// and on gfx950 an engine has 8 queue slots, which the HIP runtime's own copy queues
+// share; with one engine per peer link (as on SR-IOV parts), 8 channels fail as soon as
+// the runtime holds a slot there (and the queue setup ends the process). A peer's
+// chunks cross one xGMI link, so a few channels already fill it.
+inline constexpr int kMaxSdmaChannels = 4;
+
+// How chunks cross to a same-node peer.
+enum Transport : int32_t {
+  // The sender's CUs store each chunk into the receiver's slot over xGMI.
+  kTransportLsa = 0,
+  // The sender's CUs pack each chunk into its own send slot; an SDMA engine copies it
+  // into the receiver's slot, and the engine's signal tells the receiver.
+  kTransportSdma = 1,
+};
+
 // The staging window, the same layout on every rank:
 //   slot[srcRank][channel][slot]    header + payload, written by srcRank
-//   ready[srcRank][channel][slot]   chunks landed in that slot (written by srcRank)
+//   ready[srcRank][channel][slot]   chunks landed in that slot (written by srcRank; LSA)
 //   credit[dstRank][channel][slot]  times dstRank has freed that slot of its window
+//   send[dstRank][channel][slot]    SDMA only: header + payload packed for dstRank
 struct WindowLayout {
   uint64_t chunkBytes;
   uint64_t slotStride;  // kSlotHeaderBytes + chunkBytes
   uint64_t readyBase;
   uint64_t creditBase;
+  uint64_t sendBase;  // SDMA only
   uint64_t totalBytes;
   int32_t slots;
   int32_t channels;
   int32_t worldSize;
-  int32_t reserved;
+  int32_t transport;
 
   M2N_HD uint64_t Index(int peer, int ch, int slot) const {
     return (static_cast<uint64_t>(peer) * static_cast<uint64_t>(channels) +
@@ -114,6 +147,9 @@ struct WindowLayout {
   }
   M2N_HD uint64_t CreditOffset(int peer, int ch, int slot) const {
     return creditBase + sizeof(uint64_t) * Index(peer, ch, slot);
+  }
+  M2N_HD uint64_t SendSlotOffset(int peer, int ch, int slot) const {
+    return sendBase + Index(peer, ch, slot) * slotStride;
   }
 };
 

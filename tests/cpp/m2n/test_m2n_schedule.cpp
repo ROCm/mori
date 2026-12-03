@@ -172,6 +172,34 @@ TEST(M2nSchedule, MissingTilesAreErrors) {
   EXPECT_TRUE(out.empty());
 }
 
+// A template holds offsets into the tiles: placed on two sets of tiles, every segment
+// moves by its tile's base address, and its copy unit follows that base's alignment.
+TEST(M2nSchedule, TemplateServesAnyTiles) {
+  const Set set = {{Layout({64, 256}, 2, {4}, 0, {0}), Layout({256, 64}, 2, {4}, 4, {1})}};
+  planner::LogicalReshardPlan plan;
+  ASSERT_TRUE(planner::PlanSet(set, 8, {}, nullptr, &plan).ok());
+  ScheduleTemplate t;
+  ASSERT_TRUE(BuildScheduleTemplate(plan, 0, &t).ok());
+  ASSERT_EQ(t.pairs.size(), 4u);
+  const LocalTiles a{{reinterpret_cast<const void*>(uintptr_t{0x100000})}, {nullptr}};
+  const LocalTiles b{{reinterpret_cast<const void*>(uintptr_t{0x200008})}, {nullptr}};
+  ASSERT_TRUE(CheckTiles(t, a).ok());
+  size_t k = 0;
+  for (const PairSchedule& p : t.pairs) {
+    EXPECT_EQ(p.role, kRoleSend);
+    for (const SegDesc& seg : p.segments) {
+      const SegDesc sa = PlaceSegment(t, a, p.role, k, seg);
+      const SegDesc sb = PlaceSegment(t, b, p.role, k, seg);
+      EXPECT_EQ(sa.addr, 0x100000 + seg.addr);
+      EXPECT_EQ(sb.addr, 0x200008 + seg.addr);
+      EXPECT_EQ(sa.unit, 16u);  // 128-byte runs in 512-byte rows
+      EXPECT_EQ(sb.unit, 8u);
+      ++k;
+    }
+  }
+  EXPECT_EQ(k, t.numSegments);
+}
+
 // The RFC example: [8, 8] BF16 from Shard(0) over four ranks to Shard(1) over two.
 TEST(M2nSchedule, RfcExample) {
   SimulateAll({{Layout({2, 8}, 2, {4}, 0, {0}), Layout({8, 4}, 2, {2}, 4, {1})}}, 6, "rfc");
