@@ -75,9 +75,11 @@ namespace core {
 struct RdmaEndpointDevice;  // ccoIbgdaContext::endpoints (pointer)
 }  // namespace core
 }  // namespace mori
-// Opaque HIP typedef, replicated so ccoComm can name it without the ROCm header.
+// Opaque HIP typedefs, replicated so ccoComm can name them without the ROCm header.
 struct ihipMemGenericAllocationHandle;
 typedef struct ihipMemGenericAllocationHandle* hipMemGenericAllocationHandle_t;
+struct ihipStream_t;
+typedef struct ihipStream_t* hipStream_t;
 // Fabric handle — 64-byte opaque token for cross-process sharing.
 // Intentionally a separate type from hipMemFabricHandle_compat_t (hip_compat.hpp)
 // so this header stays self-contained; the two are layout-compatible and
@@ -1120,6 +1122,11 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* win);
 // WindowRegister(ptr)); *localPtr returns the flat-VA alias.
 int ccoWindowRegister(ccoComm* comm, void* externalPtr, size_t size, ccoWindow_t* win,
                       void** localPtr);
+// B and C with the window's device-side setup (a few small uploads) issued on `stream` and
+// waited for there. The overloads without a stream use the null stream.
+int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, hipStream_t stream, ccoWindow_t* win);
+int ccoWindowRegister(ccoComm* comm, void* externalPtr, size_t size, hipStream_t stream,
+                      ccoWindow_t* win, void** localPtr);
 // Teardown order: WindowDeregister → MemFree (if using separate alloc)
 int ccoWindowDeregister(ccoComm* comm, ccoWindow_t win);
 
