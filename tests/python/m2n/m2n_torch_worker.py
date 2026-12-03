@@ -119,12 +119,13 @@ def run_case(m, rank, name, entries, *, grouped=False, stream=None, repeats=1, t
                 print(f"[rank {rank}] {name} (repeat {rep}) entry {i}: {bad} bytes differ", flush=True)
                 ok = False
         if timed and ok:
-            # The same calls again, five times, from a barrier to a barrier, so every rank
-            # starts together and the time covers the slowest one.
+            # The same calls again, 20 times, from a barrier to a barrier, so every rank
+            # starts together and the time covers the slowest one (and the barriers'
+            # own cost spreads thin).
             srcs = [tile(make_global(e[0], e[1], torch.Generator().manual_seed(7)), e[2], e[3], rank).cuda()
                     if rank in e[2] else None for e in entries]
             dsts = [d for d, _ in checks]
-            iters = 5
+            iters = 20
             torch.cuda.synchronize()
             dist.barrier()
             t0 = time.perf_counter()

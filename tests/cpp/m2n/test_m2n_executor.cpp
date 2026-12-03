@@ -339,8 +339,13 @@ bool RunCase(Communicator& m2n, const Case& c, int rank, hipStream_t stream, uin
       ok = false;
     }
 
-    // Large cases: timed again, five calls after the verified one.
+    // Large cases: timed again, five calls after the verified one, after one untimed call.
+    // Only receiving ranks print: their calls end once every sender has delivered, so the
+    // untimed call lines them up; a sender's call can end before its receivers have even
+    // finished their host-side checks, so its time would include their lag.
     if (ok && c.large) {
+      ok = Submit(m2n, c, srcs, dsts, stream, rank);
+      HIP_CHECK(hipStreamSynchronize(stream));
       hipEvent_t t0, t1;
       HIP_CHECK(hipEventCreate(&t0));
       HIP_CHECK(hipEventCreate(&t1));
@@ -351,13 +356,14 @@ bool RunCase(Communicator& m2n, const Case& c, int rank, hipStream_t stream, uin
       HIP_CHECK(hipStreamSynchronize(stream));
       float ms = 0;
       HIP_CHECK(hipEventElapsedTime(&ms, t0, t1));
-      uint64_t moved = 0;  // this rank's own tile bytes per call
+      uint64_t moved = 0;  // bytes into this rank per call
       for (size_t ent = 0; ent < c.set.size(); ++ent) {
         if (dsts[ent]) moved += TileBytes(c.set[ent].dst);
-        if (srcs[ent]) moved += TileBytes(c.set[ent].src);
       }
-      printf("[rank %d]   %s: %.3f ms per call, %.1f GB/s of its own tile\n", rank,
-             c.name.c_str(), ms / kIters, moved * kIters / (ms * 1e6));
+      if (ok && moved) {
+        printf("[rank %d]   %s: %.3f ms per call, %.1f GB/s into this rank\n", rank,
+               c.name.c_str(), ms / kIters, moved * kIters / (ms * 1e6));
+      }
       HIP_CHECK(hipEventDestroy(t0));
       HIP_CHECK(hipEventDestroy(t1));
       if (m2n.Check() != Result::kSuccess) {

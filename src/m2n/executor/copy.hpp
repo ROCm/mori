@@ -25,6 +25,7 @@
 // segment search are checked without a GPU.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "src/m2n/executor/device_types.hpp"
@@ -59,12 +60,28 @@ M2N_HD inline uint64_t FoldUnit(const T& v, uint64_t p) {
   return h;
 }
 
+// How TileOffset maps a segment: one run, or runs whose divisions fit in 32 bits (a
+// 64-bit division costs a GPU several times as much), or the general case.
+enum class TileMap { kFlat, kNarrow, kWide };
+
+M2N_HD inline TileMap MapOf(const SegDesc& s) {
+  if (s.count0 == 1 && s.count1 == 1) return TileMap::kFlat;
+  return ((s.bytes | s.inner | s.count1) >> 32) == 0 ? TileMap::kNarrow : TileMap::kWide;
+}
+
 // Where stream byte `local` of segment `s` (counted from the segment's start) sits
 // in its tile: the outer level first, then the inner level, then the byte in the run.
-M2N_HD inline uint64_t TileOffset(const SegDesc& s, uint64_t local, bool flat) {
-  if (flat) return local;
-  const uint64_t run = local / s.inner;
-  const uint64_t outer = run / s.count1;
+M2N_HD inline uint64_t TileOffset(const SegDesc& s, uint64_t local, TileMap map) {
+  if (map == TileMap::kFlat) return local;
+  uint64_t run, outer;
+  if (map == TileMap::kNarrow) {  // local < s.bytes < 2^32
+    const uint32_t r = static_cast<uint32_t>(local) / static_cast<uint32_t>(s.inner);
+    run = r;
+    outer = r / static_cast<uint32_t>(s.count1);
+  } else {
+    run = local / s.inner;
+    outer = run / s.count1;
+  }
   return outer * s.stride0 + (run - outer * s.count1) * s.stride1 + (local - run * s.inner);
 }
 
@@ -78,7 +95,7 @@ M2N_HD inline void CopyUnits(const SegDesc& s, uint64_t lo, uint64_t hi, uint64_
                              uint64_t* checksum = nullptr) {
   constexpr int kUnroll = 4;
   const uint64_t n = (hi - lo) / sizeof(T);
-  const bool flat = s.count0 == 1 && s.count1 == 1;
+  const TileMap map = MapOf(s);
   char* const tileBase = reinterpret_cast<char*>(s.addr);
   for (uint64_t u0 = lane; u0 < n; u0 += static_cast<uint64_t>(kUnroll) * lanes) {
     T v[kUnroll];
@@ -90,7 +107,7 @@ M2N_HD inline void CopyUnits(const SegDesc& s, uint64_t lo, uint64_t hi, uint64_
       if (u < n) {
         const uint64_t p = lo + u * sizeof(T);
         T* slot = reinterpret_cast<T*>(payload + (p - chunkLo));
-        T* tile = reinterpret_cast<T*>(tileBase + TileOffset(s, p - s.streamOffset, flat));
+        T* tile = reinterpret_cast<T*>(tileBase + TileOffset(s, p - s.streamOffset, map));
         v[k] = pack ? *tile : *slot;
         to[k] = pack ? slot : tile;
       }
