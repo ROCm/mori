@@ -18,6 +18,11 @@ set_source_files_properties(executor/executor.cpp PROPERTIES LANGUAGE HIP)
 add_library(mori_m2n SHARED executor/executor.cpp)
 target_include_directories(mori_m2n PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(mori_m2n PUBLIC mori_m2n_schedule mori_cco hip::host hip::device)
+# The L2 flush on detach (mori/application/memory/l2_flush.hpp): libmori_cco.so keeps its own
+# copy of the application layer local, so take the objects we need from the static archive
+# and keep them local too, as mori_cco does.
+target_link_libraries(mori_m2n PRIVATE mori_application_static)
+target_link_options(mori_m2n PRIVATE LINKER:--exclude-libs,ALL)
 if(DEFINED GPU_TARGETS)
   set_target_properties(mori_m2n PROPERTIES HIP_ARCHITECTURES "${GPU_TARGETS}")
 endif()

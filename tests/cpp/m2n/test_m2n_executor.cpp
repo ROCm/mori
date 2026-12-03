@@ -49,6 +49,30 @@ namespace {
 
 using Set = std::vector<planner::ReshardEntry>;
 
+__global__ void GpuViewKernel(const uint8_t* src, uint8_t* host, size_t n) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    host[i] = src[i];
+  }
+}
+
+// The bytes as a kernel on this GPU reads them (through its caches), as opposed to
+// hipMemcpy's copy engine, which reads memory.
+std::vector<uint8_t> GpuView(const void* dev, size_t n) {
+  uint8_t* host = nullptr;
+  HIP_CHECK(hipHostMalloc(&host, n, hipHostMallocMapped | hipHostMallocCoherent));
+  hipLaunchKernelGGL(GpuViewKernel, dim3(256), dim3(256), 0, 0, static_cast<const uint8_t*>(dev), host, n);
+  HIP_CHECK(hipDeviceSynchronize());
+  std::vector<uint8_t> out(host, host + n);
+  HIP_CHECK(hipHostFree(host));
+  return out;
+}
+
+size_t CountDiff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+  size_t n = 0;
+  for (size_t i = 0; i < a.size() && i < b.size(); ++i) n += a[i] != b[i];
+  return n;
+}
+
 struct Case {
   std::string name;
   Set set;
@@ -166,8 +190,90 @@ bool RunCase(Communicator& m2n, const Case& c, int rank, hipStream_t stream, uin
       const std::vector<uint8_t> want = RawTile(uint32_t(ent), c.set[ent].dst, rank, seed);
       std::vector<uint8_t> got(want.size());
       HIP_CHECK(hipMemcpy(got.data(), dsts[ent], got.size(), hipMemcpyDeviceToHost));
-      for (size_t i = 0; i < got.size(); ++i) bad += got[i] != want[i];
+      uint64_t badHere = 0;
+      for (size_t i = 0; i < got.size(); ++i) badHere += got[i] != want[i];
+      if (badHere) {
+        // Per 4 KiB block: '.' all right, 'p' never written (still 0xCD), 'x' written wrong.
+        std::string map;
+        for (size_t b = 0; b < got.size() && map.size() < 128; b += 4096) {
+          bool right = true, poison = true;
+          for (size_t i = b; i < std::min(got.size(), b + 4096); ++i) {
+            right = right && got[i] == want[i];
+            poison = poison && got[i] == 0xCD;
+          }
+          map += right ? '.' : (poison ? 'p' : 'x');
+        }
+        printf("[rank %d]   entry %zu: %llu bad bytes; 4 KiB blocks: %s\n", rank, ent,
+               (unsigned long long)badHere, map.c_str());
+        printf("[rank %d]   entry %zu: destination as a kernel reads it: %zu bad bytes (copy engine: %llu)\n",
+               rank, ent, CountDiff(GpuView(dsts[ent], got.size()), want), (unsigned long long)badHere);
+        // The first changed runs, and where their bytes belong: another entry's
+        // expected tile on this rank (misrouted data), or nowhere found.
+        int runs = 0;
+        for (size_t i = 0; i < got.size() && runs < 3;) {
+          if (got[i] == want[i]) { ++i; continue; }
+          size_t j = i;
+          while (j < got.size() && (got[j] != want[j] || (j + 1 < got.size() && got[j + 1] != want[j + 1]))) ++j;
+          std::string hexGot, hexWant;
+          for (size_t k = i; k < std::min(j, i + 16); ++k) {
+            char b[4];
+            snprintf(b, sizeof(b), "%02x", got[k]);
+            hexGot += b;
+            snprintf(b, sizeof(b), "%02x", want[k]);
+            hexWant += b;
+          }
+          std::string from = "not found in this rank's expected tiles";
+          if (j - i >= 16) {
+            for (size_t e2 = 0; e2 < c.set.size() && from[0] == 'n'; ++e2) {
+              if (!InMesh(c.set[e2].dst, rank)) continue;
+              const std::vector<uint8_t> w2 = RawTile(uint32_t(e2), c.set[e2].dst, rank, seed);
+              for (size_t k = 0; k + 16 <= w2.size(); ++k) {
+                if (std::equal(got.begin() + i, got.begin() + i + 16, w2.begin() + k)) {
+                  from = "= entry " + std::to_string(e2) + " byte " + std::to_string(k);
+                  break;
+                }
+              }
+            }
+          }
+          printf("[rank %d]     bytes [%zu, %zu) (%zu B): got %s.. want %s.. %s\n", rank, i, j, j - i,
+                 hexGot.c_str(), hexWant.c_str(), from.c_str());
+          i = j;
+          ++runs;
+        }
+      }
+      bad += badHere;
       checked += got.size();
+    }
+    // Each source as this GPU's kernels see it (through its caches).
+    for (size_t ent = 0; ent < c.set.size(); ++ent) {
+      if (!srcs[ent] || c.large) continue;
+      const std::vector<uint8_t> want = RawTile(uint32_t(ent), c.set[ent].src, rank, seed);
+      const size_t diff = CountDiff(GpuView(srcs[ent], want.size()), want);
+      if (diff) {
+        printf("[rank %d]   %s: SOURCE entry %zu as a kernel reads it: %zu bytes differ from what was copied in\n",
+               rank, c.name.c_str(), ent, diff);
+        ok = false;
+      }
+    }
+    // The sources must come through untouched: a reshard only reads them.
+    for (size_t ent = 0; ent < c.set.size(); ++ent) {
+      if (!srcs[ent]) continue;
+      const std::vector<uint8_t> want = RawTile(uint32_t(ent), c.set[ent].src, rank, seed);
+      std::vector<uint8_t> got(want.size());
+      HIP_CHECK(hipMemcpy(got.data(), srcs[ent], got.size(), hipMemcpyDeviceToHost));
+      size_t changed = 0, first = got.size(), last = 0;
+      for (size_t i = 0; i < got.size(); ++i) {
+        if (got[i] != want[i]) {
+          ++changed;
+          first = std::min(first, i);
+          last = i;
+        }
+      }
+      if (changed) {
+        printf("[rank %d]   %s: SOURCE entry %zu changed: %zu bytes in [%zu, %zu], first got %02x want %02x\n",
+               rank, c.name.c_str(), ent, changed, first, last + 1, got[first], want[first]);
+        ok = false;
+      }
     }
     if (bad) {
       printf("[rank %d]   %s (repeat %d): %llu of %llu destination bytes differ\n", rank,
@@ -242,9 +348,23 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   configs[2].second.slots = 1;
   configs[2].second.channels = 1;
 
+  // M2N_TEST_CONFIGS picks configurations and their order, e.g. "2" or "2,1";
+  // 'a'..'c' attach configuration 1..3 and detach it without running a case.
+  std::vector<int> order = {0, 1, 2};
+  if (const char* env = getenv("M2N_TEST_CONFIGS")) {
+    order.clear();
+    for (const char* q = env; *q; ++q) {
+      if (*q >= '1' && *q <= '3') order.push_back(*q - '1');
+      if (*q >= 'a' && *q <= 'c') order.push_back(100 + (*q - 'a'));
+    }
+  }
   int failed = 0, passed = 0;
   uint64_t seed = 1;
-  for (const auto& [label, config] : configs) {
+  for (int code : order) {
+    const bool empty = code >= 100;
+    const int which = empty ? code - 100 : code;
+    const std::string& label = configs[which].first;
+    const Config& config = configs[which].second;
     std::unique_ptr<Communicator> m2n;
     const Result r = Communicator::Attach(comm, rank, nranks, config, &m2n);
     if (r != Result::kSuccess) {
@@ -258,6 +378,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
       fflush(stdout);
     }
     for (const Case& c : Cases()) {
+      if (empty) break;
       if (c.large && config.chunkBytes < (1u << 20)) continue;
       const bool ok = RunCase(*m2n, c, rank, stream, seed);
       seed += 100;

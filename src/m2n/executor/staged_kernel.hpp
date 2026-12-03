@@ -53,6 +53,10 @@ struct KernelArgs {
   uint64_t timeoutTicks;  // wall_clock64 ticks
   int* abortFlag;
   DeviceStatus* status;
+  // Debug (MORI_M2N_DEBUG=1): per block {role|peer|channel|reason, planned, done, value}.
+  uint64_t* trace;
+  // Per-chunk checksum in the header (word 2), checked before the credit goes back.
+  int checksum;
 };
 
 namespace detail {
@@ -79,25 +83,48 @@ __device__ inline void Fail(const KernelArgs& a, int32_t error, const PairDesc& 
   __hip_atomic_store(a.abortFlag, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
 
-// Polls a monotonic counter until it reaches `target`. False when the wait
-// expires (recorded as the rank's failure) or another block raised the abort flag.
-__device__ inline bool WaitAtLeast(const uint64_t* counter, uint64_t target, const KernelArgs& a,
-                                   const PairDesc& p, int ch, uint64_t seq) {
+// Why a block stopped, for the debug trace.
+enum StopReason : uint64_t { kDone = 0, kAborted = 1, kTimedOut = 2, kBadHeader = 3 };
+
+__device__ inline void Trace(const KernelArgs& a, const PairDesc& p, int ch, uint64_t reason,
+                             uint64_t planned, uint64_t done, uint64_t value) {
+  if (!a.trace || threadIdx.x != 0) return;
+  uint64_t* t = a.trace + 4 * blockIdx.x;
+  t[0] = (uint64_t(uint32_t(p.role)) << 56) | (uint64_t(uint32_t(p.peer) & 0xffffff) << 32) |
+         (uint64_t(uint32_t(ch)) << 16) | reason;
+  t[1] = planned;
+  t[2] = done;
+  t[3] = value;
+}
+
+// Polls a monotonic counter until it reaches `target`. kDone, or kAborted when
+// another block raised the abort flag, or kTimedOut (recorded as the rank's
+// failure). *last gets the counter, or the abort flag's value when aborted.
+__device__ inline uint64_t WaitAtLeast(const uint64_t* counter, uint64_t target,
+                                       const KernelArgs& a, const PairDesc& p, int ch,
+                                       uint64_t seq, uint64_t* last) {
   const uint64_t t0 = wall_clock64();
   while (true) {
     const uint64_t v = __hip_atomic_load(counter, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    if (v >= target) return true;
-    if (__hip_atomic_load(a.abortFlag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) return false;
+    *last = v;
+    if (v >= target) return kDone;
+    const int flag = __hip_atomic_load(a.abortFlag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (flag) {
+      *last = static_cast<uint32_t>(flag);
+      return kAborted;
+    }
     if (wall_clock64() - t0 > a.timeoutTicks) {
       Fail(a, kDevTimeout, p, ch, seq, v);
-      return false;
+      return kTimedOut;
     }
     __builtin_amdgcn_s_sleep(1);
   }
 }
 
 __device__ inline void Send(const KernelArgs& a, const PairDesc& p, int ch) {
-  __shared__ int sStop;
+  __shared__ uint64_t sStop;
+  __shared__ uint64_t sLast;
+  __shared__ unsigned long long sSum;
   const WindowLayout& L = a.lay;
   const uint64_t n = ChannelChunks(p.chunks, L.channels, ch);
   for (uint64_t i = 0; i < n; ++i) {
@@ -108,20 +135,35 @@ __device__ inline void Send(const KernelArgs& a, const PairDesc& p, int ch) {
     if (threadIdx.x == 0) {
       const uint64_t* credit =
           reinterpret_cast<const uint64_t*>(a.local + L.CreditOffset(p.peer, ch, slot));
-      sStop = !WaitAtLeast(credit, round, a, p, ch, seq);
+      uint64_t last = 0;
+      sStop = WaitAtLeast(credit, round, a, p, ch, seq, &last);
+      sLast = last;
     }
     __syncthreads();
-    if (sStop) return;
+    if (sStop != kDone) {
+      Trace(a, p, ch, sStop, n, i, sLast);
+      return;
+    }
     const uint64_t lo = j * L.chunkBytes;
     const uint64_t hi = lo + L.chunkBytes < p.bytes ? lo + L.chunkBytes : p.bytes;
     char* slotPtr = static_cast<char*>(
         mori::cco::ccoGetLsaPeerPtr(a.win, p.peerLsa, L.SlotOffset(a.rank, ch, slot)));
+    if (a.checksum) {
+      if (threadIdx.x == 0) sSum = 0;
+      __syncthreads();
+    }
+    uint64_t sum = 0;
     CopyStreamRange(a.segs, p.segBegin, p.segEnd, lo, hi, lo, slotPtr + kSlotHeaderBytes,
-                    /*pack=*/true, threadIdx.x, blockDim.x);
+                    /*pack=*/true, threadIdx.x, blockDim.x, a.checksum ? &sum : nullptr);
+    if (a.checksum) {
+      atomicXor(&sSum, static_cast<unsigned long long>(sum));
+      __syncthreads();
+    }
     if (threadIdx.x == 0) {
       uint64_t* header = reinterpret_cast<uint64_t*>(slotPtr);
       header[0] = seq + 1;
       header[1] = hi - lo;
+      if (a.checksum) header[2] = sSum;
     }
     // Every wave's stores must have completed before the release below.
     WaitStoresComplete();
@@ -133,11 +175,13 @@ __device__ inline void Send(const KernelArgs& a, const PairDesc& p, int ch) {
       __hip_atomic_fetch_add(ready, uint64_t{1}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     }
   }
+  Trace(a, p, ch, kDone, n, n, 0);
 }
 
 __device__ inline void Recv(const KernelArgs& a, const PairDesc& p, int ch) {
-  __shared__ int sStop;
-  __shared__ int sBad;
+  __shared__ uint64_t sStop;
+  __shared__ uint64_t sLast;
+  __shared__ unsigned long long sSum;
   const WindowLayout& L = a.lay;
   const uint64_t n = ChannelChunks(p.chunks, L.channels, ch);
   for (uint64_t i = 0; i < n; ++i) {
@@ -151,9 +195,10 @@ __device__ inline void Recv(const KernelArgs& a, const PairDesc& p, int ch) {
     if (threadIdx.x == 0) {
       const uint64_t* ready =
           reinterpret_cast<const uint64_t*>(a.local + L.ReadyOffset(p.peer, ch, slot));
-      sStop = !WaitAtLeast(ready, round + 1, a, p, ch, seq);
-      sBad = 0;
-      if (!sStop) {
+      uint64_t last = 0;
+      sStop = WaitAtLeast(ready, round + 1, a, p, ch, seq, &last);
+      sLast = last;
+      if (sStop == kDone) {
         __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
         // The header gates the tiles: a stale or short chunk never reaches them.
         const uint64_t* header = reinterpret_cast<const uint64_t*>(slotPtr);
@@ -161,25 +206,61 @@ __device__ inline void Recv(const KernelArgs& a, const PairDesc& p, int ch) {
         const uint64_t len =
             __hip_atomic_load(header + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         if (tag != seq + 1 || len != hi - lo) {
-          sBad = 1;
+          sStop = kBadHeader;
+          sLast = tag;
           Fail(a, kDevBadHeader, p, ch, seq, tag);
         }
       }
     }
     __syncthreads();
-    if (sStop || sBad) return;
+    if (sStop != kDone) {
+      Trace(a, p, ch, sStop, n, i, sLast);
+      return;
+    }
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    if (a.checksum) {
+      if (threadIdx.x == 0) sSum = 0;
+      __syncthreads();
+    }
+    uint64_t sum = 0;
     CopyStreamRange(a.segs, p.segBegin, p.segEnd, lo, hi, lo, slotPtr + kSlotHeaderBytes,
-                    /*pack=*/false, threadIdx.x, blockDim.x);
+                    /*pack=*/false, threadIdx.x, blockDim.x, a.checksum ? &sum : nullptr);
+    if (a.checksum) atomicXor(&sSum, static_cast<unsigned long long>(sum));
     // Every read of the slot is done once the block passes here (the stores need
     // the loaded values); then the sender may reuse the slot.
     __syncthreads();
+    if (a.checksum && threadIdx.x == 0) {
+      const uint64_t want = __hip_atomic_load(reinterpret_cast<const uint64_t*>(slotPtr) + 2,
+                                              __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      if (want != sSum) {
+        // Find the first 16-byte unit of the payload that reads as zero, for the trace.
+        const uint64_t* w = reinterpret_cast<const uint64_t*>(slotPtr + kSlotHeaderBytes);
+        uint64_t zero = ~0ull;
+        for (uint64_t q = 0; q + 1 < (hi - lo) / 8 && zero == ~0ull; q += 2) {
+          if (__hip_atomic_load(w + q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == 0 &&
+              __hip_atomic_load(w + q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == 0) {
+            zero = 8 * q;
+          }
+        }
+        Fail(a, kDevBadPayload, p, ch, seq, zero);
+        sStop = kBadHeader;
+        sLast = zero;
+      }
+    }
+    if (a.checksum) {
+      __syncthreads();
+      if (sStop != kDone) {
+        Trace(a, p, ch, sStop, n, i, sLast);
+        return;
+      }
+    }
     if (threadIdx.x == 0) {
       uint64_t* credit = static_cast<uint64_t*>(
           mori::cco::ccoGetLsaPeerPtr(a.win, p.peerLsa, L.CreditOffset(a.rank, ch, slot)));
       __hip_atomic_fetch_add(credit, uint64_t{1}, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
   }
+  Trace(a, p, ch, kDone, n, n, 0);
 }
 
 }  // namespace detail

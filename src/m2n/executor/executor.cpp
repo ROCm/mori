@@ -21,7 +21,11 @@
 // SOFTWARE.
 #include "src/m2n/executor/executor.hpp"
 
+#include "mori/application/memory/l2_flush.hpp"
+
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "src/m2n/executor/schedule.hpp"
@@ -85,6 +89,10 @@ class DeviceGuard {
 };
 
 uint64_t RoundUp(uint64_t x, uint64_t to) { return (x + to - 1) / to * to; }
+
+__global__ void PeerPtrsKernel(mori::cco::ccoWindow_t win, int n, uint64_t* out) {
+  for (int i = 0; i < n; ++i) out[i] = reinterpret_cast<uint64_t>(mori::cco::ccoGetLsaPeerPtr(win, i, 0));
+}
 
 }  // namespace
 
@@ -159,6 +167,26 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
   M2N_HIP(hipMemset(c->abortFlag_, 0, sizeof(int)));
   M2N_HIP(hipMalloc(&c->status_, sizeof(DeviceStatus)));
   M2N_HIP(hipMemset(c->status_, 0, sizeof(DeviceStatus)));
+  if (const char* dbg = getenv("MORI_M2N_DEBUG"); dbg && *dbg == '1') {
+    c->debug_ = true;
+    M2N_HIP(hipMalloc(&c->trace_, sizeof(uint64_t) * 4 * static_cast<size_t>(c->numCus_)));
+    {
+      uint64_t* d = nullptr;
+      std::vector<uint64_t> h(static_cast<size_t>(c->dc_.lsaSize));
+      M2N_HIP(hipMalloc(&d, sizeof(uint64_t) * h.size()));
+      hipLaunchKernelGGL(PeerPtrsKernel, dim3(1), dim3(1), 0, 0, c->win_, c->dc_.lsaSize, d);
+      M2N_HIP(hipMemcpy(h.data(), d, sizeof(uint64_t) * h.size(), hipMemcpyDeviceToHost));
+      M2N_HIP(hipFree(d));
+      std::string s;
+      for (uint64_t v : h) s += " " + std::to_string(v >> 20);
+      fprintf(stderr, "[m2n rank %d] attach: win %p, peer windows (MiB):%s\n", rank,
+              static_cast<void*>(c->win_), s.c_str());
+    }
+    fprintf(stderr, "[m2n rank %d] attach: abort %p status %p trace %p window %p..%p\n", rank,
+            static_cast<void*>(c->abortFlag_), static_cast<void*>(c->status_),
+            static_cast<void*>(c->trace_), c->local_,
+            static_cast<void*>(static_cast<char*>(c->local_) + L.totalBytes));
+  }
   M2N_HIP(hipDeviceSynchronize());
   // Every rank has zeroed its counters before any peer may write into them.
   if (mori::cco::ccoBarrierAll(comm) != 0) {
@@ -179,6 +207,13 @@ Result Communicator::Detach() {
   if (mori::cco::ccoBarrierAll(comm_) != 0) {
     return Fail(Result::kSystemError, "ccoBarrierAll failed");
   }
+  // Known issue 6: the window and the DevComm's resources are uncached memory, which
+  // gfx942/gfx950 cache in this GPU's L2 and which nothing cleans when it is freed; a stale
+  // line would later be written over whatever reuses the pages (a re-attach's tensors, in our
+  // tests). Nothing touches them after the barrier, so write back and invalidate the L2 now.
+  if (const char* no = getenv("MORI_M2N_NO_L2_FLUSH"); !(no && *no == '1')) {
+    mori::application::FlushL2Now(device_);
+  }
   mori::cco::ccoDevCommDestroy(comm_, &dc_);
   mori::cco::ccoWindowDeregister(comm_, win_);
   mori::cco::ccoMemFree(comm_, local_);
@@ -194,6 +229,9 @@ Communicator::~Communicator() {
   Reclaim(/*wait=*/true);
   if (abortFlag_) (void)hipFree(abortFlag_);
   if (status_) (void)hipFree(status_);
+  if (trace_) (void)hipFree(trace_);
+  if (tableDev_) (void)hipFree(tableDev_);
+  if (lastDone_) (void)hipEventDestroy(lastDone_);
 }
 
 void Communicator::Reclaim(bool wait) {
@@ -315,8 +353,28 @@ Result Communicator::Submit(const std::vector<Entry>& entries, hipStream_t strea
     hp[i] = d;
   }
 
-  void* dev = nullptr;
-  M2N_HIP(hipMallocAsync(&dev, tableBytes, stream));
+  if (const char* dbg = getenv("MORI_M2N_DEBUG"); dbg && *dbg == '1') {
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      const PairDesc& d = hp[i];
+      fprintf(stderr, "[m2n rank %d] %s peer %d (lsa %d): %llu B, %llu chunks, segs [%u, %u), seq0 %llu\n",
+              rank_, d.role == kRoleSend ? "send" : "recv", d.peer, d.peerLsa,
+              (unsigned long long)d.bytes, (unsigned long long)d.chunks, d.segBegin, d.segEnd,
+              (unsigned long long)d.seqBase[0]);
+    }
+  }
+
+  // The table buffer is reused: the upload waits for the previous call's kernel,
+  // which may be on another stream. Growing it waits for the device.
+  if (lastDone_) M2N_HIP(hipStreamWaitEvent(stream, lastDone_, 0));
+  if (tableBytes > tableCap_) {
+    M2N_HIP(hipDeviceSynchronize());
+    if (tableDev_) M2N_HIP(hipFree(tableDev_));
+    tableDev_ = nullptr;
+    tableCap_ = 0;
+    M2N_HIP(hipMalloc(&tableDev_, std::max<size_t>(tableBytes, 64 << 10)));
+    tableCap_ = std::max<size_t>(tableBytes, 64 << 10);
+  }
+  void* dev = tableDev_;
   M2N_HIP(hipMemcpyAsync(dev, host, tableBytes, hipMemcpyHostToDevice, stream));
   KernelArgs a{};
   a.win = win_;
@@ -328,14 +386,25 @@ Result Communicator::Submit(const std::vector<Entry>& entries, hipStream_t strea
   a.timeoutTicks = static_cast<uint64_t>(config_.timeoutMs) * ticksPerMs_;
   a.abortFlag = abortFlag_;
   a.status = status_;
+  a.trace = nullptr;
+  if (const char* cs = getenv("MORI_M2N_CHECKSUM"); cs && *cs == '1') a.checksum = 1;
+  if (debug_) {
+    // 0xFF..: a block that never wrote its record shows as all ones.
+    M2N_HIP(hipMemsetAsync(trace_, 0xFF, sizeof(uint64_t) * 4 * blocks, stream));
+    a.trace = trace_;
+    lastBlocks_ = static_cast<uint32_t>(blocks);
+    lastTable_ = reinterpret_cast<uintptr_t>(dev);
+    lastTableBytes_ = tableBytes;
+  }
   hipLaunchKernelGGL(StagedLsaKernel, dim3(static_cast<uint32_t>(blocks)), dim3(kBlockThreads), 0,
                      stream, a);
   M2N_HIP(hipGetLastError());
-  M2N_HIP(hipFreeAsync(dev, stream));
   hipEvent_t done = nullptr;
   M2N_HIP(hipEventCreateWithFlags(&done, hipEventDisableTiming));
   M2N_HIP(hipEventRecord(done, stream));
   inFlight_.back().done = done;
+  if (!lastDone_) M2N_HIP(hipEventCreateWithFlags(&lastDone_, hipEventDisableTiming));
+  M2N_HIP(hipEventRecord(lastDone_, stream));
   return Result::kSuccess;
 }
 
@@ -344,6 +413,35 @@ Result Communicator::Check() {
   DeviceGuard guard(device_);
   DeviceStatus st{};
   M2N_HIP(hipMemcpy(&st, status_, sizeof(st), hipMemcpyDeviceToHost));
+  if (debug_ && lastBlocks_) {
+    int abort = 0;
+    M2N_HIP(hipMemcpy(&abort, abortFlag_, sizeof(abort), hipMemcpyDeviceToHost));
+    std::vector<uint64_t> t(4 * static_cast<size_t>(lastBlocks_));
+    M2N_HIP(hipMemcpy(t.data(), trace_, sizeof(uint64_t) * t.size(), hipMemcpyDeviceToHost));
+    int shown = 0;
+    for (uint32_t b = 0; b < lastBlocks_; ++b) {
+      const uint64_t* r = &t[4 * b];
+      const bool unwritten = r[0] == ~0ull;
+      if (!unwritten && (r[0] & 0xffff) == 0 && r[1] == r[2]) continue;
+      if (shown++ == 0) {
+        fprintf(stderr, "[m2n rank %d] check: abort flag %d, status error %d; last table %p+%zu\n",
+                rank_, abort, st.error, reinterpret_cast<void*>(lastTable_), lastTableBytes_);
+      }
+      if (unwritten) {
+        fprintf(stderr, "[m2n rank %d]   block %u: no trace record\n", rank_, b);
+      } else {
+        fprintf(stderr,
+                "[m2n rank %d]   block %u: %s peer %llu ch %llu stopped (reason %llu) after %llu of %llu chunks, value %llu\n",
+                rank_, b, (r[0] >> 56) == kRoleSend ? "send" : "recv",
+                (unsigned long long)((r[0] >> 32) & 0xffffff), (unsigned long long)((r[0] >> 16) & 0xffff),
+                (unsigned long long)(r[0] & 0xffff), (unsigned long long)r[2],
+                (unsigned long long)r[1], (unsigned long long)r[3]);
+      }
+    }
+    if (abort && st.error == kDevOk) {
+      fprintf(stderr, "[m2n rank %d] check: ABORT FLAG SET WITH NO RECORDED FAILURE\n", rank_);
+    }
+  }
   if (st.error == kDevOk) return Result::kSuccess;
   const bool sending = st.role == kRoleSend;
   std::string what = "rank " + std::to_string(rank_) + (sending ? " sending to" : " receiving from") +
@@ -352,6 +450,9 @@ Result Communicator::Check() {
   if (st.error == kDevTimeout) {
     what += std::string("timed out waiting for the ") + (sending ? "credit" : "chunk") +
             " (counter at " + std::to_string(st.got) + ")";
+  } else if (st.error == kDevBadPayload) {
+    what += "payload checksum mismatch (first zero 16-byte unit at payload byte " +
+            (st.got == ~0ull ? std::string("none") : std::to_string(st.got)) + ")";
   } else {
     what += "stale or short chunk (tag " + std::to_string(st.got) + ")";
   }

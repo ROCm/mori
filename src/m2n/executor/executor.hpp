@@ -117,6 +117,12 @@ class Communicator {
   uint64_t ticksPerMs_ = 100000;
   int* abortFlag_ = nullptr;
   executor::DeviceStatus* status_ = nullptr;
+  // MORI_M2N_DEBUG=1: the per-block exit trace of the last launch.
+  bool debug_ = false;
+  uint64_t* trace_ = nullptr;
+  uint32_t lastBlocks_ = 0;
+  uintptr_t lastTable_ = 0;
+  size_t lastTableBytes_ = 0;
 
   planner::PlanCache<planner::SetGeometry> geometries_{64};
   planner::PlanOptions options_;
@@ -124,6 +130,11 @@ class Communicator {
   // Chunks carried so far per (peer, channel), by direction.
   std::map<int, std::vector<uint64_t>> sendSeq_, recvSeq_;
 
+  // The per-call tables on the device: one buffer, grown when a call needs more.
+  // A call's upload is ordered after the previous call's kernel (lastDone_).
+  void* tableDev_ = nullptr;
+  size_t tableCap_ = 0;
+  hipEvent_t lastDone_ = nullptr;
   // Host copies of the per-call tables, freed once their upload has finished.
   struct InFlight {
     void* host = nullptr;

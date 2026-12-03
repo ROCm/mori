@@ -118,14 +118,14 @@ struct WindowLayout {
 };
 
 // The first failure a kernel saw, for the host to read after the stream synced.
-enum DeviceError : int32_t { kDevOk = 0, kDevTimeout = 1, kDevBadHeader = 2 };
+enum DeviceError : int32_t { kDevOk = 0, kDevTimeout = 1, kDevBadHeader = 2, kDevBadPayload = 3 };
 struct DeviceStatus {
   int32_t error;
   int32_t peer;
   int32_t role;
   int32_t channel;
   uint64_t seq;
-  uint64_t got;  // the counter value at a timeout, or the tag of a bad header
+  uint64_t got;  // the counter at a timeout, the tag of a bad header, or a bad payload's first zero unit
 };
 
 }  // namespace mori::m2n::executor
