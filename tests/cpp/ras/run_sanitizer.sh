@@ -10,11 +10,7 @@ cmake -S . -B "$build" \
   -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF -DBUILD_SHMEM=OFF \
   -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF -DBUILD_METRICS=OFF
 cmake --build "$build" -j "${CMAKE_BUILD_PARALLEL_LEVEL:-8}" --target ras_tests
-runner=()
 if [[ "$mode" == thread ]]; then
   export TSAN_OPTIONS=die_after_fork=0
-  if (( $(cat /proc/sys/vm/mmap_rnd_bits) > 28 )); then
-    runner=(setarch "$(uname -m)" -R)
-  fi
 fi
-"${runner[@]}" ctest --test-dir "$build" -R '^ras_' --no-tests=error --output-on-failure "$@"
+ctest --test-dir "$build" -R '^ras_' --no-tests=error --output-on-failure "$@"
