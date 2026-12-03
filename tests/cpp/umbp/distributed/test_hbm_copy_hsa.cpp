@@ -92,11 +92,11 @@ void FillPattern(char* p, size_t bytes, unsigned seed) {
 
 // Every fragment equals `expected`; every byte between fragments equals `gap`.
 void ExpectFragments(const char* actual, const char* expected, char gap, const char* what,
-                     int count = kFragments) {
+                     int count = kFragments, size_t fragment = kFragment, size_t stride = kStride) {
   for (int i = 0; i < count; ++i) {
-    const size_t at = i * kStride;
-    ASSERT_EQ(std::memcmp(actual + at, expected + at, kFragment), 0) << what << " fragment " << i;
-    for (size_t j = kFragment; j < kStride; j += 997) {
+    const size_t at = i * stride;
+    ASSERT_EQ(std::memcmp(actual + at, expected + at, fragment), 0) << what << " fragment " << i;
+    for (size_t j = fragment; j < stride; j += 997) {
       ASSERT_EQ(actual[at + j], gap) << what << " gap after fragment " << i;
     }
   }
@@ -198,6 +198,17 @@ class RestoreEnv {
   std::string saved_;
 };
 
+// At least two fragments averaging 8 KiB, and no upper bound.
+TEST(HsaBatchCopy, SizeRuleIsAFloorOfEightKiBAndNoCap) {
+  EXPECT_FALSE(HsaShapeEligible(0, 0));
+  EXPECT_FALSE(HsaShapeEligible(1, size_t{1} << 20));  // one fragment is hipMemcpy's case
+  EXPECT_FALSE(HsaShapeEligible(6000, 6000 * 2048));   // the kernel is faster
+  EXPECT_FALSE(HsaShapeEligible(2, 2 * kHsaMinMeanFragmentBytes - 2));
+  EXPECT_TRUE(HsaShapeEligible(2, 2 * kHsaMinMeanFragmentBytes));
+  EXPECT_TRUE(HsaShapeEligible(793, 793 * 8448));  // an indexer row of the KV pool
+  EXPECT_TRUE(HsaShapeEligible(72, 72 * 786432));  // over the gather kernel's 128 KiB cap
+}
+
 // The standalone server decides by this test whether to put
 // HSA_SDMA_LINEAR_B2B in the environment, and the engine decides by it whether
 // to use the copy: a value that turns the copy off must not leave ROCr in
@@ -221,13 +232,14 @@ TEST(HsaBatchCopy, RequestedIgnoresEmptyZeroOffAndFalse) {
   EXPECT_FALSE(requested("false"));
 }
 
-TransferItem Item(const TransferRef& src, const TransferRef& dst, uint64_t offset, size_t tag) {
+TransferItem Item(const TransferRef& src, const TransferRef& dst, uint64_t offset, size_t tag,
+                  size_t size = kFragment) {
   TransferItem item;
   item.src = src;
   item.src_offset = offset;
   item.dst = dst;
   item.dst_offset = offset;
-  item.size = kFragment;
+  item.size = size;
   item.tag = tag;
   return item;
 }
@@ -310,6 +322,93 @@ TEST(HbmCopyEngineHsa, UnregisteredHostAndSingleFragmentStayOnHipMemcpy) {
     EXPECT_EQ(std::memcmp(on_device.data() + i * kStride, host.data() + i * kStride, kFragment), 0)
         << "fragment " << i;
   }
+  (void)hipFree(device);
+}
+
+// Fragments under the floor stay with the gather kernel: a copy engine batch of
+// them is slower, so the batch copy is not used even when it is on.
+TEST(HbmCopyEngineHsa, SmallFragmentsStayWithTheGatherKernel) {
+  SKIP_UNLESS_READY()
+  constexpr size_t kSmall = 2048;
+  constexpr int kCount = 200;
+  const size_t span = 2 * kSmall * kCount;
+  HostBuffer host(span);
+  ASSERT_NE(host.data(), nullptr);
+  FillPattern(host.data(), span, 9);
+  const std::vector<char> original(host.data(), host.data() + span);
+
+  HbmCopyEngine engine;
+  engine.AddHostGatherRegion(host.data(), span);
+  void* device = nullptr;
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  ASSERT_EQ(hipMalloc(&device, span), hipSuccess);
+  ASSERT_EQ(hipMemset(device, 0, span), hipSuccess);
+  const auto host_ref = TransferRef::HostBytes(host.data(), span);
+  const auto gpu_ref = TransferRef::HostBytes(device, span, mori::io::MemoryLocationType::GPU, 0);
+  std::vector<TransferItem> items;
+  for (int i = 0; i < kCount; ++i) {
+    items.push_back(Item(host_ref, gpu_ref, i * 2 * kSmall, i, kSmall));
+  }
+  auto planned = engine.Plan(items);
+  EXPECT_TRUE(planned.rejected_tags.empty());
+
+  const uint64_t before = HsaBatchCopyCount();
+  SubmitAll(engine, std::move(planned.plans));
+  EXPECT_EQ(HsaBatchCopyCount(), before) << "2 KiB fragments are the kernel's";
+  std::vector<char> on_device(span);
+  ASSERT_EQ(hipMemcpy(on_device.data(), device, span, hipMemcpyDeviceToHost), hipSuccess);
+  ExpectFragments(on_device.data(), original.data(), 0, "to the device", kCount, kSmall,
+                  2 * kSmall);
+  (void)hipFree(device);
+}
+
+// Over the gather kernel's 128 KiB cap the copy engine is the better way, in both
+// directions: one batch, where hipMemcpy would be one call each.
+TEST(HbmCopyEngineHsa, FragmentsAboveTheGatherCapTakeTheBatchCopy) {
+  SKIP_UNLESS_READY()
+  constexpr size_t kLarge = size_t{256} << 10;
+  constexpr int kCount = 8;
+  const size_t span = 2 * kLarge * kCount;
+  HostBuffer host(span);
+  ASSERT_NE(host.data(), nullptr);
+  FillPattern(host.data(), span, 10);
+  const std::vector<char> original(host.data(), host.data() + span);
+
+  HbmCopyEngine engine;
+  engine.AddHostGatherRegion(host.data(), span);
+  void* device = nullptr;
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  ASSERT_EQ(hipMalloc(&device, span), hipSuccess);
+  ASSERT_EQ(hipMemset(device, 0, span), hipSuccess);
+  const auto host_ref = TransferRef::HostBytes(host.data(), span);
+  const auto gpu_ref = TransferRef::HostBytes(device, span, mori::io::MemoryLocationType::GPU, 0);
+
+  std::vector<TransferItem> up, down;
+  for (int i = 0; i < kCount; ++i) {
+    up.push_back(Item(host_ref, gpu_ref, i * 2 * kLarge, i, kLarge));
+    down.push_back(Item(gpu_ref, host_ref, i * 2 * kLarge, i, kLarge));
+  }
+  auto planned = engine.Plan(up);
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  uint64_t before = HsaBatchCopyCount();
+  SubmitAll(engine, std::move(planned.plans));
+  if (HsaBatchCopyCount() == before) {
+    (void)hipFree(device);
+    GTEST_SKIP() << "host region not registered on this device";
+  }
+  EXPECT_EQ(HsaBatchCopyCount(), before + 1);
+  std::vector<char> on_device(span);
+  ASSERT_EQ(hipMemcpy(on_device.data(), device, span, hipMemcpyDeviceToHost), hipSuccess);
+  ExpectFragments(on_device.data(), original.data(), 0, "to the device", kCount, kLarge,
+                  2 * kLarge);
+
+  std::memset(host.data(), 0, span);
+  planned = engine.Plan(down);
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  before = HsaBatchCopyCount();
+  SubmitAll(engine, std::move(planned.plans));
+  EXPECT_EQ(HsaBatchCopyCount(), before + 1);
+  ExpectFragments(host.data(), original.data(), 0, "from the device", kCount, kLarge, 2 * kLarge);
   (void)hipFree(device);
 }
 
