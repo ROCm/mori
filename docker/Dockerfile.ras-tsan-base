@@ -1,0 +1,11 @@
+# ROCm 7.2.4 is also tested by nightly.yml. The development image provides
+# the host compiler without the framework stack used by the GPU test jobs.
+FROM rocm/dev-ubuntu-24.04:7.2.4
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends python3-venv && \
+    rm -rf /var/lib/apt/lists/* && \
+    python3 -m venv /opt/mori-ci-python
+
+# Dockerfile.dev installs Python test tools; use a venv on Ubuntu 24.04.
+ENV PATH="/opt/mori-ci-python/bin:${PATH}"

@@ -14,6 +14,12 @@ env:
   CONTAINER: mori_nightly_${{ github.run_id }}
 
 jobs:
+  ras-tsan:
+    name: RAS TSan
+    uses: ./.github/workflows/ras-tsan.yml
+    with:
+      repeat: 3
+
   # ── Stage 1: Build wheels ──────────────────────────────────────────────────
   build-wheel:
     name: wheel (py${{ matrix.python }})
@@ -308,10 +314,6 @@ jobs:
       - name: MORI-RAS ASan and UBSan
         if: matrix.platform == 'MI355X_AINIC' && matrix.python == '3.12'
         run: $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash tests/cpp/ras/run_sanitizer.sh address,undefined --repeat until-fail:3
-
-      - name: MORI-RAS TSan
-        if: matrix.platform == 'MI355X_AINIC' && matrix.python == '3.12'
-        run: $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash tests/cpp/ras/run_sanitizer.sh thread --repeat until-fail:3
 
       - name: MORI-RAS MSan
         if: matrix.platform == 'MI355X_AINIC' && matrix.python == '3.12'
@@ -1038,7 +1040,7 @@ jobs:
   # ── Stage 3: Test PyPI wheel (install + import verification) ────────────────
   test-pypi-wheel:
     name: test pypi wheel (py${{ matrix.python }})
-    needs: [test-wheel, test-wheel-internode]
+    needs: [test-wheel, test-wheel-internode, ras-tsan]
     if: github.event_name != 'pull_request'
     runs-on: [self-hosted, MI355X-AINIC-PIT-G17]
     strategy:

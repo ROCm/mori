@@ -397,7 +397,13 @@ def ras_changed(files):
     return any(
         path.startswith(("src/ras/", "include/mori/ras/", "tests/cpp/ras/"))
         or path
-        in {"src/io/engine.cpp", "include/mori/io/common.hpp", "src/io/CMakeLists.txt"}
+        in {
+            "src/io/engine.cpp",
+            "include/mori/io/common.hpp",
+            "src/io/CMakeLists.txt",
+            ".github/workflows/ras-tsan.yml",
+            "docker/Dockerfile.ras-tsan-base",
+        }
         for path in files
     )
 
@@ -583,6 +589,7 @@ MAIN_STATUS = "MoRI CI (main)"
 JOBS = {
     "mori": (
         ("MI355X intranode", LANE_GROUPS["mori"]),
+        ("RAS TSan (hosted Ubuntu)", {"ras"}),
         ("MI355X ROCm 7.14", {"ep"}),
         ("MI355X JAX", {"ep"}),
         ("MI355X internode", {"ep", "ccl", "io"}),

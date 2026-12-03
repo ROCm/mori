@@ -1,0 +1,63 @@
+name: RAS TSan
+
+on:
+  workflow_call:
+    inputs:
+      repeat:
+        description: Number of consecutive successful runs required per test
+        type: number
+        default: 1
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: RAS TSan (hosted Ubuntu)
+    # Reuse the hosted Ubuntu runner type used by netmon.yml, retaining its
+    # standard host memory layout and container security settings.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      IMAGE: mori-ras-tsan:${{ github.run_id }}
+      CONTAINER: mori_ras_tsan_${{ github.run_id }}
+      CMAKE_BUILD_PARALLEL_LEVEL: 2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Report host memory configuration
+        run: |
+          uname -sr
+          printf 'vm.mmap_rnd_bits='
+          if [ -r /proc/sys/vm/mmap_rnd_bits ]; then
+            cat /proc/sys/vm/mmap_rnd_bits
+          else
+            echo 'unavailable to the runner user'
+          fi
+
+      - name: Build MORI CI image
+        # Reuse MORI's ROCm 7.2.4 compatibility toolchain without the large
+        # PyTorch layer; Dockerfile.dev supplies the normal build dependencies.
+        run: |
+          docker build -t "$IMAGE-base" -f docker/Dockerfile.ras-tsan-base docker
+          docker build --build-arg BASE_IMAGE="$IMAGE-base" \
+            -t "$IMAGE" -f docker/Dockerfile.dev docker
+
+      - name: MORI-RAS TSan
+        # These tests need no GPU/NIC device access. The default Docker security
+        # settings apply, and using the runner's UID keeps build files writable.
+        run: |
+          docker run --rm --name "$CONTAINER" \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -e CMAKE_BUILD_PARALLEL_LEVEL \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            "$IMAGE" bash tests/cpp/ras/run_sanitizer.sh thread \
+              --repeat until-fail:${{ inputs.repeat }}
+
+      - name: Cleanup
+        if: always()
+        run: docker rm -f "$CONTAINER" 2>/dev/null || true
