@@ -102,6 +102,7 @@ struct SingleFlightActivity {
   uint64_t joined = 0;         // keys that waited on another call's pull instead
   uint64_t already_local = 0;  // keys committed locally between the local check and the pull
   uint64_t served_local = 0;   // waiting keys found local once the pull finished
+  uint64_t served_shared = 0;  // waiting keys copied from the leader's uncommitted slot
   uint64_t refetched = 0;      // waiting keys the pull did not leave local; read again
   uint64_t timed_out = 0;      // waiting keys whose pull outlived the wait
 };

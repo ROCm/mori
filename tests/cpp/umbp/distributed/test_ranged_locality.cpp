@@ -99,7 +99,8 @@ class RangedLocalityTest : public ::testing::Test {
 
   // Owned by the fixture, so every client outlives the case that made it.
   PoolClient* MakeNode(const std::string& node_id, size_t capacity, RangedLocality locality,
-                       bool locality_prefetch = true, bool single_flight = true) {
+                       bool locality_prefetch = true, bool single_flight = true,
+                       uint32_t single_flight_wait_ms = 30000) {
     nodes_.push_back(std::make_unique<Node>());
     Node* node = nodes_.back().get();
     PoolClientConfig cfg;
@@ -118,6 +119,7 @@ class RangedLocalityTest : public ::testing::Test {
     cfg.ranged_locality = locality;
     cfg.ranged_locality_prefetch = locality_prefetch;
     cfg.remote_single_flight = single_flight;
+    cfg.remote_single_flight_wait_ms = single_flight_wait_ms;
     node->client = std::make_unique<PoolClient>(std::move(cfg));
     EXPECT_TRUE(node->client->Init());
     EXPECT_TRUE(node->client->RegisterMemory(node->get_scratch.data(), node->get_scratch.size()));
@@ -126,8 +128,10 @@ class RangedLocalityTest : public ::testing::Test {
   }
 
   PoolClient* MakeReader(const std::string& node_id, RangedLocality locality,
-                         bool locality_prefetch = true, bool single_flight = true) {
-    return MakeNode(node_id, kReaderCapacity, locality, locality_prefetch, single_flight);
+                         bool locality_prefetch = true, bool single_flight = true,
+                         uint32_t single_flight_wait_ms = 30000) {
+    return MakeNode(node_id, kReaderCapacity, locality, locality_prefetch, single_flight,
+                    single_flight_wait_ms);
   }
 
   // Writes the target's medium directly, so the only copy is on the target.
@@ -159,6 +163,24 @@ class RangedLocalityTest : public ::testing::Test {
       }
       ASSERT_TRUE(reader->Exists(key)) << key;
     }
+  }
+
+  static uint64_t AvailableBytes(PoolClient* client) {
+    return client->Backends().Get(client->Medium())->Capacity().available_bytes;
+  }
+
+  // Reads every key whole, in one call.
+  static std::vector<bool> ReadWhole(PoolClient* client, const std::vector<std::string>& keys,
+                                     std::vector<std::vector<char>>* out) {
+    out->assign(keys.size(), std::vector<char>(kObjectSize, 0));
+    std::vector<std::vector<void*>> ptrs;
+    std::vector<std::vector<size_t>> sizes, offsets;
+    for (auto& buffer : *out) {
+      ptrs.push_back({buffer.data()});
+      sizes.push_back({kObjectSize});
+      offsets.push_back({0});
+    }
+    return client->BatchGetRanges(keys, ptrs, sizes, offsets);
   }
 
   static bool LocallyResident(PoolClient* client, const std::string& key) {
@@ -276,6 +298,116 @@ TEST_F(RangedLocalityTest, OffKeepsNoCopyUnderConcurrentReaders) {
   const RangedReadActivity stats = reader->RangedReadStats();
   EXPECT_EQ(stats.copied_from_slot + stats.copied_from_arena, 0u);
   EXPECT_EQ(stats.prefetch_queued, 0u);
+}
+
+// Under off the second reader of a key copies from the first one's slot
+// instead of pulling it again, and the slot is gone afterwards: never
+// committed, so never resident, and released, so its pages are free again.
+TEST_F(RangedLocalityTest, OffSharesOnePullWithinACall) {
+  PoolClient* reader = MakeReader("locality-off-twice", RangedLocality::kOff);
+  const std::string key = "off-twice";
+  const std::vector<char> object = MakeObject(21);
+  PutOnTarget(key, object);
+  Publish(reader, {key});
+  const uint64_t available = AvailableBytes(reader);
+
+  std::vector<std::vector<char>> out;
+  const std::vector<bool> got = ReadWhole(reader, {key, key}, &out);
+  ASSERT_EQ(got, (std::vector<bool>{true, true}));
+  EXPECT_EQ(out[0], object);
+  EXPECT_EQ(out[1], object);
+
+  const SingleFlightActivity sf = reader->RemoteSingleFlightStats();
+  EXPECT_EQ(sf.lead, 1u);
+  EXPECT_EQ(sf.joined, 1u);
+  EXPECT_EQ(sf.served_shared, 1u);
+  EXPECT_EQ(sf.served_local, 0u);
+  EXPECT_EQ(sf.refetched, 0u);
+  EXPECT_EQ(reader->RangedReadStats().remote_whole, 1u) << "one pull for both entries";
+  EXPECT_FALSE(LocallyResident(reader, key));
+  EXPECT_EQ(AvailableBytes(reader), available) << "the shared slot was not released";
+}
+
+// The TP shape: several ranks read the same keys at once.  Each read either
+// led a pull or copied from one; none pulled a key it had waited for, and no
+// copy outlived the readers.
+TEST_F(RangedLocalityTest, OffSharesPullsAcrossConcurrentReaders) {
+  constexpr size_t kKeys = 4;
+  constexpr size_t kReaders = 8;
+  PoolClient* reader = MakeReader("locality-off-tp", RangedLocality::kOff);
+  std::vector<std::string> keys;
+  std::vector<std::vector<char>> objects;
+  for (size_t k = 0; k < kKeys; ++k) {
+    keys.push_back("off-tp-" + std::to_string(k));
+    objects.push_back(MakeObject(30 + static_cast<unsigned>(k)));
+    PutOnTarget(keys.back(), objects.back());
+  }
+  Publish(reader, keys);
+  const uint64_t available = AvailableBytes(reader);
+
+  std::atomic<size_t> ready{0}, bad{0};
+  std::vector<std::thread> threads;
+  for (size_t r = 0; r < kReaders; ++r) {
+    threads.emplace_back([&] {
+      std::vector<std::vector<char>> out;
+      ready.fetch_add(1);
+      while (ready.load() < kReaders) std::this_thread::yield();
+      const std::vector<bool> got = ReadWhole(reader, keys, &out);
+      for (size_t k = 0; k < kKeys; ++k) {
+        if (!got[k] || out[k] != objects[k]) bad.fetch_add(1);
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+
+  EXPECT_EQ(bad.load(), 0u);
+  const SingleFlightActivity sf = reader->RemoteSingleFlightStats();
+  EXPECT_EQ(sf.lead + sf.joined, kKeys * kReaders) << "every read either led or joined";
+  EXPECT_EQ(sf.served_shared, sf.joined);
+  EXPECT_EQ(sf.refetched, 0u);
+  EXPECT_EQ(sf.timed_out, 0u);
+  EXPECT_GT(sf.joined, 0u) << "eight readers released together never overlapped";
+  EXPECT_EQ(reader->RangedReadStats().remote_whole, sf.lead) << "one pull per lead";
+  for (const auto& key : keys) EXPECT_FALSE(LocallyResident(reader, key));
+  EXPECT_EQ(AvailableBytes(reader), available);
+}
+
+// A follower that stops waiting reads the key itself, and the slot it gave up
+// on is still released once the leader is done with it.
+TEST_F(RangedLocalityTest, OffFollowerThatStopsWaitingStillGetsItsBytes) {
+  PoolClient* reader = MakeReader("locality-off-impatient", RangedLocality::kOff,
+                                  /*locality_prefetch=*/true, /*single_flight=*/true,
+                                  /*single_flight_wait_ms=*/0);
+  std::vector<std::string> keys;
+  std::vector<std::vector<char>> objects;
+  for (size_t k = 0; k < 4; ++k) {
+    keys.push_back("off-impatient-" + std::to_string(k));
+    objects.push_back(MakeObject(40 + static_cast<unsigned>(k)));
+    PutOnTarget(keys.back(), objects.back());
+  }
+  Publish(reader, keys);
+  const uint64_t available = AvailableBytes(reader);
+
+  std::atomic<size_t> ready{0}, bad{0};
+  std::vector<std::thread> threads;
+  for (size_t r = 0; r < 8; ++r) {
+    threads.emplace_back([&] {
+      std::vector<std::vector<char>> out;
+      ready.fetch_add(1);
+      while (ready.load() < 8) std::this_thread::yield();
+      const std::vector<bool> got = ReadWhole(reader, keys, &out);
+      for (size_t k = 0; k < keys.size(); ++k) {
+        if (!got[k] || out[k] != objects[k]) bad.fetch_add(1);
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+
+  EXPECT_EQ(bad.load(), 0u);
+  const SingleFlightActivity sf = reader->RemoteSingleFlightStats();
+  EXPECT_EQ(sf.served_shared + sf.served_local + sf.refetched, sf.joined + sf.already_local);
+  for (const auto& key : keys) EXPECT_FALSE(LocallyResident(reader, key));
+  EXPECT_EQ(AvailableBytes(reader), available);
 }
 
 }  // namespace

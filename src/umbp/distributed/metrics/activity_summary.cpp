@@ -166,6 +166,7 @@ std::vector<std::string> ActivitySummary::Render(const ActivitySnapshot& now,
   const uint64_t sf_joined = Delta(sf_now.joined, sf_old.joined);
   const uint64_t sf_already = Delta(sf_now.already_local, sf_old.already_local);
   const uint64_t sf_local = Delta(sf_now.served_local, sf_old.served_local);
+  const uint64_t sf_shared = Delta(sf_now.served_shared, sf_old.served_shared);
   const uint64_t sf_refetched = Delta(sf_now.refetched, sf_old.refetched);
   const uint64_t sf_timed_out = Delta(sf_now.timed_out, sf_old.timed_out);
 
@@ -285,14 +286,15 @@ std::vector<std::string> ActivitySummary::Render(const ActivitySnapshot& now,
   // ---- remote single-flight ----------------------------------------------
   // joined - served_local is what concurrent readers still pulled themselves.
   if (sf_lead != 0 || sf_joined != 0 || sf_already != 0) {
-    std::array<char, 256> buf{};
+    std::array<char, 320> buf{};
     std::snprintf(
         buf.data(), buf.size(),
         "[UMBP]   remote single-flight: %llu led, %llu joined, %llu already local; "
-        "after the wait %llu local, %llu refetched (%llu timed out)",
+        "after the wait %llu local, %llu from the leader's slot, %llu refetched "
+        "(%llu timed out)",
         static_cast<unsigned long long>(sf_lead), static_cast<unsigned long long>(sf_joined),
         static_cast<unsigned long long>(sf_already), static_cast<unsigned long long>(sf_local),
-        static_cast<unsigned long long>(sf_refetched),
+        static_cast<unsigned long long>(sf_shared), static_cast<unsigned long long>(sf_refetched),
         static_cast<unsigned long long>(sf_timed_out));
     lines.emplace_back(buf.data());
   }
