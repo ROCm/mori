@@ -317,7 +317,12 @@ def window_handle(tensor, signal_pad: bool = False, group=None) -> int:
     return _ext().window_handle(tensor.untyped_storage().data_ptr(), signal_pad, name)
 
 
-def dev_comm(group_name: str, key: str = "default", lsa_barrier_count: int = 1) -> int:
+def dev_comm(
+    group_name: str,
+    key: str = "default",
+    lsa_barrier_count: int = 1,
+    sdma_queue_count: int = 0,
+) -> int:
     """Device ``ccoDevComm`` pointer for a group, as a kernel argument.
 
     Created on first use and cached per ``(group_name, key)``. The key exists because a
@@ -328,8 +333,13 @@ def dev_comm(group_name: str, key: str = "default", lsa_barrier_count: int = 1) 
 
     Rendezvous a tensor with the group first: that is what creates the communicator this
     hangs off. Intra-node only today -- the connection type is fixed to NONE.
+
+    ``sdma_queue_count`` is the SDMA queues per LSA peer that ``ccoSdma`` calls on this
+    DevComm use; 0, the default, creates none. Queues also need ``MORI_ENABLE_SDMA=1``
+    before the group's first rendezvous, and the group's first DevComm that asks for
+    queues fixes their number for every later one.
     """
-    return _ext().dev_comm(group_name, key, lsa_barrier_count)
+    return _ext().dev_comm(group_name, key, lsa_barrier_count, sdma_queue_count)
 
 
 def _register_on_import() -> None:

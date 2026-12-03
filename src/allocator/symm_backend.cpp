@@ -385,6 +385,7 @@ struct CcoGroup {
     mori::cco::ccoDevComm host{};
     mori::cco::ccoDevComm* device = nullptr;  // kernel-argument copy
     int lsa_barrier_count = 0;                // what it was built with
+    int sdma_queue_count = 0;
   };
   // Serialises everything this process does with `comm`. cco's own allocMutex is
   // documented as covering allocTable/windows/windowTableEntries against concurrent
@@ -866,8 +867,10 @@ class MoriSymmAllocator : public SymmetricMemoryAllocator {
   // A device communicator for this group, created on first use and cached under `key`.
   // Deliberately not built during rendezvous: rendezvous knows a buffer and a group, and
   // nothing about how many signals or QPs the kernel that follows will want.
-  uint64_t DevCommPtr(const std::string& group_name, const std::string& key,
-                      int lsa_barrier_count) {
+  uint64_t DevCommPtr(const std::string& group_name, const std::string& key, int lsa_barrier_count,
+                      int sdma_queue_count) {
+    TORCH_CHECK(lsa_barrier_count >= 0 && sdma_queue_count >= 0,
+                "mori symm backend: dev_comm counts must not be negative");
     int dev = -1;
     MORI_HIP_CHECK(hipGetDevice(&dev));
     SweepDeadGroups();
@@ -882,12 +885,12 @@ class MoriSymmAllocator : public SymmetricMemoryAllocator {
       // The key is supposed to encode the parameterisation, so a mismatch means two
       // callers disagree about what this key means. Returning the first one's DevComm
       // would hand the second a barrier array smaller than the ids its kernel uses.
-      TORCH_CHECK(it->second.lsa_barrier_count == lsa_barrier_count,
+      TORCH_CHECK(it->second.lsa_barrier_count == lsa_barrier_count &&
+                      it->second.sdma_queue_count == sdma_queue_count,
                   "mori symm backend: dev_comm key '", key,
-                  "' already exists with "
-                  "lsa_barrier_count=",
-                  it->second.lsa_barrier_count, ", cannot serve ", lsa_barrier_count,
-                  "; use a different key");
+                  "' already exists with lsa_barrier_count=", it->second.lsa_barrier_count,
+                  " sdma_queue_count=", it->second.sdma_queue_count, ", cannot serve ",
+                  lsa_barrier_count, "/", sdma_queue_count, "; use a different key");
     }
     if (it == group->dev_comms.end()) {
       CcoGroup::DevCommEntry e{};
@@ -896,6 +899,8 @@ class MoriSymmAllocator : public SymmetricMemoryAllocator {
       // where the caller will need to choose these, which is the reason for the key.
       reqs.gdaConnectionType = mori::cco::CCO_GDA_CONNECTION_NONE;
       reqs.lsaBarrierCount = lsa_barrier_count;
+      // 0 creates no SDMA queues; cco keeps the first nonzero count it gets per comm.
+      reqs.sdmaQueueCount = sdma_queue_count;
       MORI_CCO_CHECK(mori::cco::ccoDevCommCreate(group->comm, &reqs, &e.host));
       e.device = mori::cco::ccoDevCommCopyToDevice(&e.host);
       if (e.device == nullptr) {
@@ -903,9 +908,22 @@ class MoriSymmAllocator : public SymmetricMemoryAllocator {
         TORCH_CHECK(false, "mori symm backend: ccoDevCommCopyToDevice failed");
       }
       e.lsa_barrier_count = lsa_barrier_count;
+      e.sdma_queue_count = sdma_queue_count;
       it = group->dev_comms.emplace(key, e).first;
     }
     return reinterpret_cast<uint64_t>(it->second.device);
+  }
+
+  // SDMA queues per peer that a cached DevComm got (diagnostics).
+  int DevCommSdmaQueues(const std::string& group_name, const std::string& key) {
+    int dev = -1;
+    MORI_HIP_CHECK(hipGetDevice(&dev));
+    auto group = LookupGroup(group_name, dev);
+    TORCH_CHECK(group != nullptr, "mori symm backend: no communicator for group ", group_name);
+    std::lock_guard<std::mutex> lock(group->mu);
+    auto it = group->dev_comms.find(key);
+    TORCH_CHECK(it != group->dev_comms.end(), "mori symm backend: no dev_comm '", key, "'");
+    return static_cast<int>(it->second.host.sdma.sdmaNumQueue);
   }
 
   // The backend-specific escape hatch, keyed by the tensor pointer because torch's
@@ -1193,8 +1211,13 @@ uint64_t WindowHandle(uint64_t data_ptr, bool signal_pad, const std::string& gro
                                             group_name);
 }
 
-uint64_t DevCommPtr(const std::string& group_name, const std::string& key, int lsa_barrier_count) {
-  return AllocatorSingleton()->DevCommPtr(group_name, key, lsa_barrier_count);
+uint64_t DevCommPtr(const std::string& group_name, const std::string& key, int lsa_barrier_count,
+                    int sdma_queue_count) {
+  return AllocatorSingleton()->DevCommPtr(group_name, key, lsa_barrier_count, sdma_queue_count);
+}
+
+int DevCommSdmaQueues(const std::string& group_name, const std::string& key) {
+  return AllocatorSingleton()->DevCommSdmaQueues(group_name, key);
 }
 
 std::vector<int> RankToGlobalRank(uint64_t data_ptr, const std::string& group_name) {
@@ -1234,8 +1257,10 @@ PYBIND11_MODULE(mori_torch_symm, m) {
         "cco window handle for a rendezvous'd tensor (backend-specific; torch's "
         "SymmetricMemory has no slot for it)");
   m.def("dev_comm", &mori::allocator::DevCommPtr, py::arg("group_name"), py::arg("key") = "default",
-        py::arg("lsa_barrier_count") = 1,
+        py::arg("lsa_barrier_count") = 1, py::arg("sdma_queue_count") = 0,
         "device ccoDevComm pointer for a group, cached per (group, key)");
+  m.def("_dev_comm_sdma_queues", &mori::allocator::DevCommSdmaQueues, py::arg("group_name"),
+        py::arg("key"), "SDMA queues per peer a cached dev_comm got (diagnostics)");
   m.def(
       "_live_comms", [] { return mori::allocator::g_live_comms.load(); },
       "communicators currently alive (diagnostics)");

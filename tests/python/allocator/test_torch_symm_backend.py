@@ -115,9 +115,39 @@ def _run(rank, world_size, port):
         # back the smaller one.
         with pytest.raises(RuntimeError, match="already exists"):
             dev_comm(group_name, key="all2all", lsa_barrier_count=8)
+        with pytest.raises(RuntimeError, match="already exists"):
+            dev_comm(group_name, key="all2all", sdma_queue_count=1)
         with pytest.raises(RuntimeError, match="rendezvous"):
             dev_comm("no-such-group")
+        # No SDMA queue unless a DevComm asks for one.
+        assert mori_allocator._ext()._dev_comm_sdma_queues(group_name, "all2all") == 0
 
+        dist.barrier()
+
+
+def _run_dev_comm_sdma(rank, world_size, port):
+    """dev_comm(sdma_queue_count=n) creates n SDMA queues; the group's first such request
+    fixes n, and a DevComm that asks for none first gets none."""
+    # Read when the group's communicator is created.
+    os.environ["MORI_ENABLE_SDMA"] = "1"
+    with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
+        torch.cuda.set_device(rank)
+        group_name = dist.group.WORLD.group_name
+        symm_mem.set_backend("MORI")
+        t = symm_mem.empty(4096, dtype=torch.uint8, device="cuda")
+        symm_mem.rendezvous(t, group_name)
+        from mori.allocator import dev_comm
+
+        queues = mori_allocator._ext()._dev_comm_sdma_queues
+        assert dev_comm(group_name, key="none") != 0
+        assert queues(group_name, "none") == 0
+        assert dev_comm(group_name, key="sdma2", sdma_queue_count=2) != 0
+        assert queues(group_name, "sdma2") == 2
+        assert dev_comm(group_name, key="sdma1", sdma_queue_count=1) != 0
+        assert queues(group_name, "sdma1") == 2, "the first request fixes the count"
+        with pytest.raises(RuntimeError, match="negative"):
+            dev_comm(group_name, key="bad", sdma_queue_count=-1)
+        torch.cuda.synchronize()
         dist.barrier()
 
 
@@ -541,6 +571,11 @@ def _spawn(fn, world_size, *args):
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs at least 2 GPUs")
 def test_symm_backend():
     _spawn(_run, 2)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs at least 2 GPUs")
+def test_dev_comm_sdma_queues():
+    _spawn(_run_dev_comm_sdma, 2)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs at least 4 GPUs")
