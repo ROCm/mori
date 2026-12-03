@@ -52,7 +52,11 @@ enum class HsaCopyStatus {
 // enables this path.  The check can only see the variable, not whether ROCr
 // already read it.
 //
-// A host side must be page-locked (hipHostRegister), as for the gather kernel.
+// A host side must be page-locked (hipHostRegister) and given as the GPU's own
+// address of it (hipHostGetDevicePointer), as for the gather kernel.  That is
+// the host address only when ROCr registers host memory as SVM; with
+// HSA_USE_SVM=0, or a driver without SVM, the host address faults the GPU and
+// ends the process.
 // The copy has the gather kernel's ordering contract: it does not wait for work
 // in any stream, and the caller makes the source ready beforehand.
 bool HsaBatchCopyEnabled();

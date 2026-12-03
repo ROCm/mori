@@ -620,6 +620,12 @@ add_executable(test_hbm_copy_hsa test_hbm_copy_hsa.cpp)
 target_link_libraries(test_hbm_copy_hsa PRIVATE umbp_common hip::host GTest::gtest)
 target_compile_features(test_hbm_copy_hsa PRIVATE cxx_std_17)
 add_test(NAME test_hbm_copy_hsa COMMAND test_hbm_copy_hsa)
+# And with ROCr registering host memory as userptr and not as SVM (HSA_USE_SVM=0,
+# which some hosts need and others get from their driver).  The GPU's address of
+# a registered host range is then not the host address, and the copy faults the
+# GPU if it is given the host one; the host's own setting would hide that.
+add_test(NAME test_hbm_copy_hsa_userptr COMMAND test_hbm_copy_hsa)
+set_tests_properties(test_hbm_copy_hsa_userptr PROPERTIES ENVIRONMENT "HSA_USE_SVM=0")
 
 # The two engine test binaries above again, with the SDMA batch copy on, so that
 # every copy HbmCopyEngine makes between GPUs or to registered host memory goes

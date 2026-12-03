@@ -496,6 +496,11 @@ std::vector<TransferPlan> TakeHsaPlans(
     const char* src = static_cast<const char*>(plan.src.host_ptr);
     char* dst = static_cast<char*>(plan.dst.host_ptr);
 
+    // The fragments as the copy engine will take them.  A host side is the GPU's
+    // own address of the registered range, as for the gather kernel.  It is the
+    // host address only when ROCr registers host memory as SVM; with
+    // HSA_USE_SVM=0, or a driver without SVM, the host address faults the GPU.
+    std::vector<HsaCopyFragment> fragments;
     bool eligible = kind != hipMemcpyHostToHost && HsaShapeEligible(plan.sizes.size(), bytes);
     if (eligible && kind == hipMemcpyDeviceToDevice) {
       // The source's copy engine writes into the destination, and ROCr asks that
@@ -503,21 +508,27 @@ std::vector<TransferPlan> TakeHsaPlans(
       // gather kernel runs on the destination and needs only dst -> src.)
       eligible = src_device >= 0 && dst_device >= 0 && src_device != dst_device &&
                  PeerAccessReady(src_device, dst_device) && PeerAccessReady(dst_device, src_device);
+      for (size_t i = 0; eligible && i < plan.sizes.size(); ++i) {
+        fragments.push_back({src + plan.src_offsets[i], dst + plan.dst_offsets[i], plan.sizes[i]});
+      }
     } else if (eligible) {
       const bool host_is_src = kind == hipMemcpyHostToDevice;
       const int device_id = DeviceFor(plan);
       for (size_t i = 0; eligible && i < plan.sizes.size(); ++i) {
         const void* host_side = host_is_src ? src + plan.src_offsets[i] : dst + plan.dst_offsets[i];
-        eligible = device_id >= 0 && map_host(host_side, plan.sizes[i], device_id) != nullptr;
+        void* const gpu_side =
+            device_id >= 0 ? map_host(host_side, plan.sizes[i], device_id) : nullptr;
+        eligible = gpu_side != nullptr;
+        if (!eligible) break;
+        fragments.push_back(
+            host_is_src ? HsaCopyFragment{gpu_side, dst + plan.dst_offsets[i], plan.sizes[i]}
+                        : HsaCopyFragment{src + plan.src_offsets[i], gpu_side, plan.sizes[i]});
       }
     }
     if (!eligible) continue;
 
     Batch& batch = batches[std::make_pair(src_device, dst_device)];
-    for (size_t i = 0; i < plan.sizes.size(); ++i) {
-      batch.fragments.push_back(
-          {src + plan.src_offsets[i], dst + plan.dst_offsets[i], plan.sizes[i]});
-    }
+    batch.fragments.insert(batch.fragments.end(), fragments.begin(), fragments.end());
     batch.plan_indices.push_back(p);
     batch.bytes += bytes;
   }
