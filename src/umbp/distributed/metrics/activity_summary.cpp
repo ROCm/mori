@@ -166,8 +166,28 @@ std::vector<std::string> ActivitySummary::Render(const ActivitySnapshot& now,
   const uint64_t sf_joined = Delta(sf_now.joined, sf_old.joined);
   const uint64_t sf_already = Delta(sf_now.already_local, sf_old.already_local);
   const uint64_t sf_local = Delta(sf_now.served_local, sf_old.served_local);
+  const uint64_t sf_shared = Delta(sf_now.served_shared, sf_old.served_shared);
   const uint64_t sf_refetched = Delta(sf_now.refetched, sf_old.refetched);
   const uint64_t sf_timed_out = Delta(sf_now.timed_out, sf_old.timed_out);
+
+  const RangedReadActivity& rr_now = now.ranged;
+  const RangedReadActivity& rr_old = before.ranged;
+  const uint64_t rr_local_whole = Delta(rr_now.local_whole, rr_old.local_whole);
+  const uint64_t rr_local_partial = Delta(rr_now.local_partial, rr_old.local_partial);
+  const uint64_t rr_remote_whole = Delta(rr_now.remote_whole, rr_old.remote_whole);
+  const uint64_t rr_remote_partial = Delta(rr_now.remote_partial, rr_old.remote_partial);
+  const uint64_t rr_remote_whole_bytes =
+      Delta(rr_now.remote_whole_bytes, rr_old.remote_whole_bytes);
+  const uint64_t rr_remote_partial_bytes =
+      Delta(rr_now.remote_partial_bytes, rr_old.remote_partial_bytes);
+  const uint64_t rr_from_slot = Delta(rr_now.copied_from_slot, rr_old.copied_from_slot);
+  const uint64_t rr_from_arena = Delta(rr_now.copied_from_arena, rr_old.copied_from_arena);
+  const uint64_t rr_prefetch = Delta(rr_now.prefetch_queued, rr_old.prefetch_queued);
+  const uint64_t rr_pulled = Delta(rr_now.prefetch_pulled, rr_old.prefetch_pulled);
+  const uint64_t rr_pulled_bytes =
+      Delta(rr_now.prefetch_pulled_bytes, rr_old.prefetch_pulled_bytes);
+  const bool rr_moved = rr_local_whole != 0 || rr_local_partial != 0 || rr_remote_whole != 0 ||
+                        rr_remote_partial != 0 || rr_pulled != 0;
 
   // Adopt the new baseline only now that every delta above has been reduced to
   // a value: `before` aliases previous_, so assigning earlier would leave the
@@ -181,7 +201,8 @@ std::vector<std::string> ActivitySummary::Render(const ActivitySnapshot& now,
   const bool anything = Moved(total) || promoted != 0 || demoted != 0 || moves_failed != 0 ||
                         moves_retried != 0 || moves_dropped != 0 || rc_admitted != 0 ||
                         rc_dropped != 0 || rc_prefetched != 0 || rc_fragmented != 0 ||
-                        rc_already != 0 || sf_lead != 0 || sf_joined != 0 || sf_already != 0;
+                        rc_already != 0 || sf_lead != 0 || sf_joined != 0 || sf_already != 0 ||
+                        rr_moved;
 
   std::vector<std::string> lines;
 
@@ -265,15 +286,38 @@ std::vector<std::string> ActivitySummary::Render(const ActivitySnapshot& now,
   // ---- remote single-flight ----------------------------------------------
   // joined - served_local is what concurrent readers still pulled themselves.
   if (sf_lead != 0 || sf_joined != 0 || sf_already != 0) {
-    std::array<char, 256> buf{};
+    std::array<char, 320> buf{};
     std::snprintf(
         buf.data(), buf.size(),
         "[UMBP]   remote single-flight: %llu led, %llu joined, %llu already local; "
-        "after the wait %llu local, %llu refetched (%llu timed out)",
+        "after the wait %llu local, %llu from the leader's slot, %llu refetched "
+        "(%llu timed out)",
         static_cast<unsigned long long>(sf_lead), static_cast<unsigned long long>(sf_joined),
         static_cast<unsigned long long>(sf_already), static_cast<unsigned long long>(sf_local),
-        static_cast<unsigned long long>(sf_refetched),
+        static_cast<unsigned long long>(sf_shared), static_cast<unsigned long long>(sf_refetched),
         static_cast<unsigned long long>(sf_timed_out));
+    lines.emplace_back(buf.data());
+  }
+
+  // ---- ranged reads by shape ---------------------------------------------
+  // Which local-copy path a deployment exercises follows from this line alone:
+  // whole remote fetches can be kept for free, partial ones only by prefetch.
+  if (rr_moved) {
+    std::array<char, 512> buf{};
+    std::snprintf(buf.data(), buf.size(),
+                  "[UMBP]   ranged reads: local %llu whole / %llu partial; remote %llu whole "
+                  "(%s) / %llu partial (%s); local copies %llu from slot, %llu from arena; "
+                  "prefetch queued %llu, pulled %llu (%s)",
+                  static_cast<unsigned long long>(rr_local_whole),
+                  static_cast<unsigned long long>(rr_local_partial),
+                  static_cast<unsigned long long>(rr_remote_whole),
+                  FormatBytes(rr_remote_whole_bytes).c_str(),
+                  static_cast<unsigned long long>(rr_remote_partial),
+                  FormatBytes(rr_remote_partial_bytes).c_str(),
+                  static_cast<unsigned long long>(rr_from_slot),
+                  static_cast<unsigned long long>(rr_from_arena),
+                  static_cast<unsigned long long>(rr_prefetch),
+                  static_cast<unsigned long long>(rr_pulled), FormatBytes(rr_pulled_bytes).c_str());
     lines.emplace_back(buf.data());
   }
 

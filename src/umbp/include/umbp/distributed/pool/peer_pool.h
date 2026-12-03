@@ -86,6 +86,8 @@ struct PoolCommitRequest {
   std::string key;
   // Owner-pull slots only: ranges of the writer's HBM that tile the object.
   std::vector<FabricDirectRange> pull;
+  // See CommitRequest::copy.
+  bool copy = false;
 };
 
 struct PoolCommitResult {

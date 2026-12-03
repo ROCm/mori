@@ -72,5 +72,37 @@ TEST(CacheRemoteAdmission, SizePolicyZeroCapIsUnlimited) {
   EXPECT_TRUE(ShouldAdmitReCache(true, CacheRemoteAdmission::SIZE, 0, 1ull << 40));
 }
 
+// The names are the env var's values, so they must parse back in any case and
+// nothing else may: a typo has to fail startup, not pick a mode.
+TEST(RangedLocality, ParsesItsOwnNamesOnly) {
+  for (RangedLocality mode :
+       {RangedLocality::kOff, RangedLocality::kFreeOnly, RangedLocality::kFull}) {
+    RangedLocality parsed =
+        mode == RangedLocality::kOff ? RangedLocality::kFull : RangedLocality::kOff;
+    ASSERT_TRUE(ParseRangedLocality(RangedLocalityName(mode), &parsed));
+    EXPECT_EQ(parsed, mode);
+  }
+  RangedLocality parsed = RangedLocality::kFull;
+  EXPECT_TRUE(ParseRangedLocality("FREE_ONLY", &parsed));
+  EXPECT_EQ(parsed, RangedLocality::kFreeOnly);
+  for (const char* bad : {"", "on", "0", "1", "free-only", "freeonly", "none"}) {
+    RangedLocality untouched = RangedLocality::kFull;
+    EXPECT_FALSE(ParseRangedLocality(bad, &untouched)) << bad;
+    EXPECT_EQ(untouched, RangedLocality::kFull) << bad;
+  }
+}
+
+// The deprecated switch only ever turned off the background pull, so it lowers
+// full to free_only and leaves the other two modes alone.
+TEST(RangedLocality, DeprecatedPrefetchSwitchOnlyLowersFull) {
+  EXPECT_EQ(EffectiveRangedLocality(RangedLocality::kFull, false), RangedLocality::kFreeOnly);
+  EXPECT_EQ(EffectiveRangedLocality(RangedLocality::kFreeOnly, false), RangedLocality::kFreeOnly);
+  EXPECT_EQ(EffectiveRangedLocality(RangedLocality::kOff, false), RangedLocality::kOff);
+  for (RangedLocality mode :
+       {RangedLocality::kOff, RangedLocality::kFreeOnly, RangedLocality::kFull}) {
+    EXPECT_EQ(EffectiveRangedLocality(mode, true), mode);
+  }
+}
+
 }  // namespace
 }  // namespace mori::umbp

@@ -254,6 +254,38 @@ bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
                     error)) {
     return false;
   }
+  const auto locality = EnvString("UMBP_DISTRIBUTED_RANGED_LOCALITY");
+  if (locality.has_value() && !mori::umbp::ParseRangedLocality(*locality, &dist.ranged_locality)) {
+    *error = "UMBP_DISTRIBUTED_RANGED_LOCALITY must be one of: off, free_only, full";
+    return false;
+  }
+  // Recipes written for builds that had a separate switch for whole-object
+  // copies set this to 0 to keep no copy at all; it still means exactly that.
+  bool whole_object_copies = true;
+  if (!ParseBoolEnv("UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE", &whole_object_copies, error)) {
+    return false;
+  }
+  const bool legacy_set = EnvString("UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE").has_value() ||
+                          EnvString("UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH").has_value();
+  if (locality.has_value()) {
+    // The new name decides alone, so a recipe can keep the deprecated ones
+    // for older builds, which do not read it.
+    dist.ranged_locality_prefetch = true;
+    if (legacy_set) {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] UMBP_DISTRIBUTED_RANGED_LOCALITY={} is set, so the deprecated "
+          "UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH and "
+          "UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE are ignored",
+          *locality);
+    }
+  } else {
+    if (EnvString("UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE").has_value()) {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE is deprecated; set "
+          "UMBP_DISTRIBUTED_RANGED_LOCALITY=off (or free_only/full) instead");
+    }
+    if (!whole_object_copies) dist.ranged_locality = mori::umbp::RangedLocality::kOff;
+  }
   if (!ParseBoolEnv("UMBP_DISTRIBUTED_LOCAL_FIRST", &dist.local_first, error)) {
     return false;
   }

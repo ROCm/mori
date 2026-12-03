@@ -529,8 +529,8 @@ bool PageBackend::Commit(uint64_t slot_id, const std::string& key, uint64_t& byt
   return CommitLocked(slot_id, key, bytes_committed);
 }
 
-bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key,
-                               uint64_t& bytes_committed) {
+bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed,
+                               bool copy) {
   bytes_committed = 0;
   auto it = pending_.find(slot_id);
   if (it == pending_.end()) {
@@ -558,6 +558,15 @@ bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key,
     if (allocator_) allocator_->Deallocate(it->second.pages);
     bytes_committed = existing->second.size;
     pending_.erase(it);
+    // A writer that means the object to live here outranks a copy kept only
+    // for locality.
+    if (existing->second.copy && !copy) {
+      std::lock_guard<std::mutex> lru_lock(lru_mutex_);
+      const bool tracked = existing->second.in_lru;
+      RemoveFromLruLocked(existing->second);
+      existing->second.copy = false;
+      if (tracked) TouchLruLocked(existing->first, existing->second);
+    }
     return true;
   }
 
@@ -566,6 +575,7 @@ bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key,
   owned.size = it->second.size;
   owned.hold = std::make_shared<char>();
   owned.generation = NextCopyGeneration();
+  owned.copy = copy;
   QueueEventLocked(KvEvent{KvEvent::Kind::ADD, key, tier_, owned.size});
   owned_[key] = std::move(owned);
   TouchLru(key, owned_[key]);
@@ -579,7 +589,8 @@ std::vector<CommitResult> PageBackend::BatchCommit(const std::vector<CommitReque
   if (entries.empty()) return out;
   std::unique_lock<std::shared_mutex> lock(mutex_);
   for (size_t i = 0; i < entries.size(); ++i) {
-    out[i].success = CommitLocked(entries[i].slot_id, entries[i].key, out[i].bytes_committed);
+    out[i].success =
+        CommitLocked(entries[i].slot_id, entries[i].key, out[i].bytes_committed, entries[i].copy);
   }
   return out;
 }
@@ -841,6 +852,7 @@ void PageBackend::ClearLocal() {
   {
     std::lock_guard<std::mutex> lru_lock(lru_mutex_);
     lru_.clear();
+    copy_lru_.clear();
   }
 
   // Deadlines that mattered are already in deferred_frees_; the rest went
@@ -916,15 +928,19 @@ std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
   if (!track_eviction_order_) return out;
   const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lru_lock(lru_mutex_);
-  for (auto it = lru_.rbegin(); it != lru_.rend() && out.size() < max_count; ++it) {
-    auto owned_it = owned_.find(*it);
-    if (owned_it == owned_.end()) continue;  // defensive; lru_/owned_ stay in sync
-    // Skip what Evict() refuses for good (a read lease); a pinned key is
-    // offered so the caller can count it as in flight.
-    if (HasActiveReadLeaseLocked(owned_it->second, now)) continue;
-    // Whole pages, as Capacity() counts them.
-    out.push_back(
-        EvictionOffer{*it, static_cast<uint64_t>(owned_it->second.pages.size()) * page_size_});
+  // Copies first: each is also held elsewhere, so dropping one costs a remote
+  // read at worst, where anything else may cost recomputing it.
+  for (const auto* order : {&copy_lru_, &lru_}) {
+    for (auto it = order->rbegin(); it != order->rend() && out.size() < max_count; ++it) {
+      auto owned_it = owned_.find(*it);
+      if (owned_it == owned_.end()) continue;  // defensive; lists/owned_ stay in sync
+      // Skip what Evict() refuses for good (a read lease); a pinned key is
+      // offered so the caller can count it as in flight.
+      if (HasActiveReadLeaseLocked(owned_it->second, now)) continue;
+      // Whole pages, as Capacity() counts them.
+      out.push_back(
+          EvictionOffer{*it, static_cast<uint64_t>(owned_it->second.pages.size()) * page_size_});
+    }
   }
   return out;
 }
@@ -966,18 +982,19 @@ std::vector<bool> PageBackend::Lease(const std::vector<std::string>& keys,
 
 void PageBackend::TouchLruLocked(const std::string& key, OwnedSlot& slot) {
   if (!track_eviction_order_) return;
+  auto& order = slot.copy ? copy_lru_ : lru_;
   if (slot.in_lru) {
-    lru_.splice(lru_.begin(), lru_, slot.lru_it);
+    order.splice(order.begin(), order, slot.lru_it);
     return;
   }
-  lru_.push_front(key);
-  slot.lru_it = lru_.begin();
+  order.push_front(key);
+  slot.lru_it = order.begin();
   slot.in_lru = true;
 }
 
 void PageBackend::RemoveFromLruLocked(OwnedSlot& slot) {
   if (!slot.in_lru) return;
-  lru_.erase(slot.lru_it);
+  (slot.copy ? copy_lru_ : lru_).erase(slot.lru_it);
   slot.in_lru = false;
 }
 

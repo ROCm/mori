@@ -246,6 +246,11 @@ void RegisterMoriUmbp(py::module_& m) {
       .value("NEVER", CacheRemoteAdmission::NEVER)
       .value("ALWAYS", CacheRemoteAdmission::ALWAYS);
 
+  py::enum_<RangedLocality>(m, "UMBPRangedLocality")
+      .value("OFF", RangedLocality::kOff)
+      .value("FREE_ONLY", RangedLocality::kFreeOnly)
+      .value("FULL", RangedLocality::kFull);
+
   py::enum_<UMBPMedium>(m, "UMBPMedium")
       .value("DRAM", UMBPMedium::DRAM)
       .value("HBM", UMBPMedium::HBM)
@@ -271,6 +276,7 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("ssd_staging_hugepage_size", &UMBPDistributedConfig::ssd_staging_hugepage_size)
       .def_readwrite("peer_service_port", &UMBPDistributedConfig::peer_service_port)
       .def_readwrite("cache_remote_fetches", &UMBPDistributedConfig::cache_remote_fetches)
+      .def_readwrite("ranged_locality", &UMBPDistributedConfig::ranged_locality)
       .def_readwrite("ranged_locality_prefetch", &UMBPDistributedConfig::ranged_locality_prefetch)
       .def_readwrite("remote_single_flight", &UMBPDistributedConfig::remote_single_flight)
       .def_readwrite("remote_single_flight_wait_ms",

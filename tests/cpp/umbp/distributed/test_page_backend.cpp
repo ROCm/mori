@@ -1329,6 +1329,60 @@ TEST(PageBackendTouch, MovesRecencyWithoutALease) {
   EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"b", "c", "a"}));
 }
 
+namespace {
+
+void PutCopy(PageBackend& backend, const std::string& key) {
+  auto slot = AllocateOk(backend, key, kPageSize);
+  ASSERT_TRUE(slot.has_value()) << key;
+  ASSERT_TRUE(
+      backend.BatchCommit({CommitRequest{slot->slot_id, key, /*copy=*/true}}).front().success)
+      << key;
+}
+
+}  // namespace
+
+// A copy is held elsewhere too, so dropping it costs a remote read at worst:
+// it goes before every other key however recently it was used.
+TEST(PageBackendCopies, AreOfferedBeforeEverythingElse) {
+  auto backend = MakeOrderedBackend();
+  PutKey(*backend, "a");
+  PutCopy(*backend, "copy");
+  PutKey(*backend, "b");
+  EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"copy", "a", "b"}));
+  EXPECT_EQ(backend->Touch({"copy", "a"}), 2u);
+  EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"copy", "b", "a"}));
+}
+
+TEST(PageBackendCopies, KeepTheirOwnRecencyAmongThemselves) {
+  auto backend = MakeOrderedBackend();
+  PutCopy(*backend, "x");
+  PutCopy(*backend, "y");
+  PutKey(*backend, "a");
+  EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"x", "y", "a"}));
+  EXPECT_EQ(backend->Touch({"x"}), 1u);
+  EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"y", "x", "a"}));
+  backend->Evict({"y"});
+  EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"x", "a"}));
+}
+
+// Two writers raced past Allocate; the first committed a copy, the second
+// means the object to live here.  The first slot's bytes stay, as for any
+// duplicate commit, but the key is no longer offered as a copy.
+TEST(PageBackendCopies, AnOrdinaryCommitOfTheSameKeyEndsTheCopy) {
+  auto backend = MakeOrderedBackend();
+  PutKey(*backend, "a");
+  auto first = AllocateOk(*backend, "k", kPageSize);
+  auto second = AllocateOk(*backend, "k", kPageSize);
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(second.has_value());
+  ASSERT_TRUE(
+      backend->BatchCommit({CommitRequest{first->slot_id, "k", /*copy=*/true}}).front().success);
+  EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"k", "a"}));
+  uint64_t bytes = 0;
+  ASSERT_TRUE(backend->Commit(second->slot_id, "k", bytes));
+  EXPECT_EQ(OfferedOrder(*backend), (std::vector<std::string>{"a", "k"}));
+}
+
 TEST(PageBackendTouch, MovesKeysInTheOrderGiven) {
   auto backend = MakeOrderedBackend();
   PutKey(*backend, "a");

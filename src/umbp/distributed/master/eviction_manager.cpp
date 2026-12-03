@@ -76,14 +76,16 @@ std::vector<EvictionCandidate> SelectPeerEvictionCandidates(
   const NodeTierKey bucket{node_id, tier};
   // A logical-tier filter drops rows after the store returns them, so it
   // cannot cap.
-  auto by_bucket = store.EnumerateEvictionCandidates(
-      {bucket}, EvictionOrder::kLeastRecentlyAccessed, logical_tier.empty() ? max_keys : 0, now);
+  auto by_bucket = store.EnumerateEvictionCandidates({bucket},
+                                                     store.SupportsSpareFirst()
+                                                         ? EvictionOrder::kSpareFirst
+                                                         : EvictionOrder::kLeastRecentlyAccessed,
+                                                     logical_tier.empty() ? max_keys : 0, now);
   auto it = by_bucket.find(bucket);
   if (it == by_bucket.end()) return {};
   auto& rows = it->second;
   // The order is only a hint to the store.
-  std::sort(rows.begin(), rows.end(),
-            [](const auto& a, const auto& b) { return a.last_accessed_at < b.last_accessed_at; });
+  std::sort(rows.begin(), rows.end(), EvictsBefore);
   std::vector<EvictionCandidate> out;
   uint64_t covered = 0;
   for (auto& row : rows) {
@@ -188,9 +190,11 @@ void EvictionManager::RunOnce() {
   buckets.reserve(bytes_to_free.size());
   for (const auto& [ntk, _bytes] : bytes_to_free) buckets.push_back(ntk);
 
-  auto candidates_by_bucket =
-      store_.EnumerateEvictionCandidates(buckets, EvictionOrder::kLeastRecentlyAccessed,
-                                         /*max_per_bucket=*/0, std::chrono::system_clock::now());
+  auto candidates_by_bucket = store_.EnumerateEvictionCandidates(
+      buckets,
+      store_.SupportsSpareFirst() ? EvictionOrder::kSpareFirst
+                                  : EvictionOrder::kLeastRecentlyAccessed,
+      /*max_per_bucket=*/0, std::chrono::system_clock::now());
   if (candidates_by_bucket.empty()) {
     MORI_UMBP_DEBUG("[EvictionManager] No eviction candidates found");
     return;

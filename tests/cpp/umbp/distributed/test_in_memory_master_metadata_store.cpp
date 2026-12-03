@@ -459,6 +459,47 @@ TEST(InMemoryStore, EvictionLruOrderAndCap) {
   EXPECT_EQ(bucket[1].key, "k_mid");
 }
 
+// A key two nodes hold is spare on the node that registered it second: that
+// node dropping it loses no object, so it goes before even an older key the
+// node holds alone -- and the cap keeps it.  On the first node it is not spare.
+TEST(InMemoryStore, EvictionRanksSpareCopiesFirst) {
+  InMemoryMasterMetadataStore store;
+  ASSERT_TRUE(store.SupportsSpareFirst());
+  RegisterAlive(store, "n1");
+  RegisterAlive(store, "n2");
+  ASSERT_EQ(Beat(store, "n2", 1, {Add("k_alone_old", TierType::DRAM, 100)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k_shared", TierType::DRAM, 100)}, kT0 + 1s).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(Beat(store, "n2", 2, {Add("k_shared", TierType::DRAM, 100)}, kT0 + 2s).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(Beat(store, "n2", 3, {Add("k_alone_new", TierType::DRAM, 100)}, kT0 + 3s).status,
+            HeartbeatResult::APPLIED);
+
+  auto n2 =
+      store.EnumerateEvictionCandidates(Buckets("n2", TierType::DRAM), EvictionOrder::kSpareFirst,
+                                        /*max_per_bucket=*/2, kT0 + 10s);
+  const auto& second = n2.at(NodeTierKey{"n2", TierType::DRAM});
+  ASSERT_EQ(second.size(), 2u);
+  EXPECT_EQ(second[0].key, "k_shared");
+  EXPECT_TRUE(second[0].spare);
+  EXPECT_EQ(second[1].key, "k_alone_old");
+  EXPECT_FALSE(second[1].spare);
+
+  auto n1 = store.EnumerateEvictionCandidates(Buckets("n1", TierType::DRAM),
+                                              EvictionOrder::kSpareFirst, 0, kT0 + 10s);
+  const auto& first = n1.at(NodeTierKey{"n1", TierType::DRAM});
+  ASSERT_EQ(first.size(), 1u);
+  EXPECT_FALSE(first[0].spare);
+
+  // Plain LRU order is unchanged by it.
+  auto lru = store.EnumerateEvictionCandidates(Buckets("n2", TierType::DRAM),
+                                               EvictionOrder::kLeastRecentlyAccessed, 0, kT0 + 10s);
+  const auto& by_age = lru.at(NodeTierKey{"n2", TierType::DRAM});
+  ASSERT_EQ(by_age.size(), 3u);
+  EXPECT_EQ(by_age[0].key, "k_alone_old");
+}
+
 TEST(InMemoryStore, EvictionSkipsLeased) {
   InMemoryMasterMetadataStore store;
   RegisterAlive(store, "n1");

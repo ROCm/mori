@@ -346,6 +346,17 @@ target_link_libraries(
           gtest_main)
 add_test(NAME umbp_pool_client_ranges COMMAND test_umbp_pool_client_ranges)
 
+# test_umbp_ranged_locality — what each ranged_locality mode leaves on the
+# reading node after a remote ranged read, for whole and partial reads.
+add_executable(test_umbp_ranged_locality test_ranged_locality.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_umbp_ranged_locality PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_umbp_ranged_locality PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                                    ${_TEST_GRPCPP_LIB} gtest_main)
+add_test(NAME umbp_ranged_locality COMMAND test_umbp_ranged_locality)
+
 # test_umbp_ssd_ranged_io — ranged multi-buffer I/O on an SSD-medium node
 # (doc/design-ssd-ranged-io.md, D0): the capability flag now turning on the
 # arena alone, plus local and remote ranged put/get against an SSD-only peer.
@@ -422,6 +433,18 @@ target_link_libraries(
   bench_umbp_pool_client_ranges
   PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
           gtest_main)
+
+# What local copies of remote ranged reads cost and buy under each
+# ranged_locality mode: distinct keys two full pools keep, and pulls or bytes
+# per key when several readers want the same remote key.  Standalone
+# executable, not a CTest target.
+add_executable(bench_umbp_ranged_locality bench_ranged_locality.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(bench_umbp_ranged_locality PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  bench_umbp_ranged_locality PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                                     ${_TEST_GRPCPP_LIB})
 
 # Standalone-process ranged wire bench: what a layer-wise restore costs over
 # the unix socket, isolated from the GPU end-to-end harness that can only show

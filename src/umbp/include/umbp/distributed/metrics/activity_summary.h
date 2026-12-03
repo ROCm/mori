@@ -102,8 +102,31 @@ struct SingleFlightActivity {
   uint64_t joined = 0;         // keys that waited on another call's pull instead
   uint64_t already_local = 0;  // keys committed locally between the local check and the pull
   uint64_t served_local = 0;   // waiting keys found local once the pull finished
+  uint64_t served_shared = 0;  // waiting keys copied from the leader's uncommitted slot
   uint64_t refetched = 0;      // waiting keys the pull did not leave local; read again
   uint64_t timed_out = 0;      // waiting keys whose pull outlived the wait
+};
+
+// The shape of ranged reads, and what became of the remote ones.  "Whole" means
+// the ranges tile the object in order from byte 0: only such a fetch can leave a
+// local copy without a second trip to the peer, and only such a fetch is shared
+// by remote single-flight.  Anything else is "partial" and can only become local
+// through a background prefetch.  Remote counts are per fetch unit (a key wider
+// than a scratch shard is several).
+struct RangedReadActivity {
+  uint64_t local_whole = 0;     // keys served whole from this node's medium
+  uint64_t local_partial = 0;   // keys served in part from this node's medium
+  uint64_t remote_whole = 0;    // whole objects fetched from another node
+  uint64_t remote_partial = 0;  // partial fetches from another node
+  uint64_t remote_whole_bytes = 0;
+  uint64_t remote_partial_bytes = 0;
+  uint64_t copied_from_slot = 0;   // whole fetches committed in the slot they landed in
+  uint64_t copied_from_arena = 0;  // whole fetches installed from the scratch arena
+  uint64_t prefetch_queued = 0;    // partial fetches that queued a whole-object pull
+  // Whole objects the background pull brought over the wire: locality
+  // prefetch and BatchPrefetch.
+  uint64_t prefetch_pulled = 0;
+  uint64_t prefetch_pulled_bytes = 0;
 };
 
 // Everything one window needs, all cumulative since process start.
@@ -112,6 +135,7 @@ struct ActivitySnapshot {
   TierTransitionMetrics transitions;          // intra-pool promote / demote
   ReCacheActivity recache;
   SingleFlightActivity single_flight;
+  RangedReadActivity ranged;
 };
 
 class ActivitySummary {

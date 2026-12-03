@@ -187,6 +187,44 @@ TEST(ActivitySummary, QuietReCachePathPrintsNoReCacheLine) {
   EXPECT_EQ(all.find("recache"), std::string::npos) << all;
 }
 
+TEST(ActivitySummary, RangedReadLineTellsWholeFromPartial) {
+  ActivitySummary summary;
+  ActivitySnapshot snap = WithDram(0, 0, 0, 0, 0, 0);
+  snap.ranged.local_whole = 7;
+  snap.ranged.remote_whole = 3;
+  snap.ranged.remote_whole_bytes = 3ULL * 1024 * 1024;
+  snap.ranged.remote_partial = 2;
+  snap.ranged.remote_partial_bytes = 2048;
+  snap.ranged.copied_from_slot = 3;
+  snap.ranged.prefetch_queued = 1;
+  snap.ranged.prefetch_pulled = 1;
+  snap.ranged.prefetch_pulled_bytes = 1024 * 1024;
+  const std::string all = Joined(summary.Render(snap, 60.0));
+  EXPECT_NE(all.find("ranged reads: local 7 whole / 0 partial; remote 3 whole (3.00 MiB) / "
+                     "2 partial (2.00 KiB); local copies 3 from slot, 0 from arena; "
+                     "prefetch queued 1, pulled 1 (1.00 MiB)"),
+            std::string::npos)
+      << all;
+
+  // The next window reports only what changed, and nothing changed.
+  const std::string quiet = Joined(summary.Render(snap, 60.0));
+  EXPECT_EQ(quiet.find("ranged reads"), std::string::npos) << quiet;
+}
+
+TEST(ActivitySummary, SingleFlightLineSaysHowWaitersWereServed) {
+  ActivitySummary summary;
+  ActivitySnapshot snap = WithDram(0, 0, 0, 0, 0, 0);
+  snap.single_flight.lead = 2;
+  snap.single_flight.joined = 6;
+  snap.single_flight.served_shared = 5;
+  snap.single_flight.refetched = 1;
+  const std::string all = Joined(summary.Render(snap, 60.0));
+  EXPECT_NE(all.find("remote single-flight: 2 led, 6 joined, 0 already local; after the wait "
+                     "0 local, 5 from the leader's slot, 1 refetched (0 timed out)"),
+            std::string::npos)
+      << all;
+}
+
 TEST(ActivitySummary, BreaksDownByTierOnlyWhenThereIsMoreThanOne) {
   ActivitySummary summary;
 

@@ -381,6 +381,9 @@ class PageBackend : public MediumBackend {
     // while holding only a shared lock on mutex_.
     std::list<std::string>::iterator lru_it{};
     bool in_lru = false;
+    // Committed as a copy (CommitRequest::copy): its LRU is copy_lru_.  Also
+    // guarded by lru_mutex_ once the slot is in owned_.
+    bool copy = false;
 
     // std::atomic is neither copyable nor movable, but OwnedSlot is stored by
     // value in owned_ and moved into place on commit, so the moves are spelled
@@ -393,7 +396,8 @@ class PageBackend : public MediumBackend {
           hold(std::move(other.hold)),
           generation(other.generation),
           lru_it(other.lru_it),
-          in_lru(other.in_lru) {}
+          in_lru(other.in_lru),
+          copy(other.copy) {}
     OwnedSlot& operator=(OwnedSlot&& other) noexcept {
       if (this == &other) return *this;
       pages = std::move(other.pages);
@@ -404,6 +408,7 @@ class PageBackend : public MediumBackend {
       generation = other.generation;
       lru_it = other.lru_it;
       in_lru = other.in_lru;
+      copy = other.copy;
       return *this;
     }
     OwnedSlot(const OwnedSlot&) = delete;
@@ -426,7 +431,8 @@ class PageBackend : public MediumBackend {
 
   AllocateResult AllocateLocked(const std::string& key, uint64_t size,
                                 int preferred_numa_node = -1);
-  bool CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed);
+  bool CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed,
+                    bool copy = false);
   bool AbortLocked(uint64_t slot_id);
 
   // Single entry point for appending to the event outbox; when the outbox
@@ -467,8 +473,9 @@ class PageBackend : public MediumBackend {
 
   // ---- eviction order (see TrackEvictionOrder) ----
 
-  // Caller MUST hold `lru_mutex_`.  Move `key` to the MRU end, inserting it if
-  // it is not yet tracked.  No-op until the order is tracked.
+  // Caller MUST hold `lru_mutex_`.  Move `key` to the MRU end of its list
+  // (copy_lru_ for a copy, else lru_), inserting it if it is not yet tracked.
+  // No-op until the order is tracked.
   void TouchLruLocked(const std::string& key, OwnedSlot& slot);
 
   // Caller MUST hold `lru_mutex_`.  Drop `key` from the LRU if tracked.
@@ -539,6 +546,8 @@ class PageBackend : public MediumBackend {
   // Front = most recently committed, resolved or touched; back = eviction candidate.
   // Empty and unmaintained until track_eviction_order_.
   std::list<std::string> lru_;
+  // The same, for copies; every one of them is offered before anything in lru_.
+  std::list<std::string> copy_lru_;
   // Guards lru_ and the per-slot lru_it/in_lru fields.  Separate from mutex_
   // so a resolve can record an access while holding only a shared lock; the
   // critical section is a list splice, not a hash lookup plus a page-vector

@@ -246,6 +246,8 @@ class PoolClient {
   LocalEvictionMetrics LocalEvictionStats() const;
   // Cumulative remote single-flight outcomes (config remote_single_flight).
   SingleFlightActivity RemoteSingleFlightStats() const;
+  // Cumulative ranged reads by shape, and the local copies remote ones left.
+  RangedReadActivity RangedReadStats() const;
   std::map<std::string, uint64_t> TierReadHits() const;
   std::string LogicalTierForBackend(uint32_t backend_id) const;
 
@@ -496,8 +498,10 @@ class PoolClient {
   // by the caller (Partition / Allocate).
   enum class PutAttemptOutcome { kSuccess, kSuccessAlreadyExists, kRetry, kFatal };
 
+  // `copy`: see CommitRequest::copy.
   PutAttemptOutcome ExecuteLocalPut(const std::string& key, const void* src, size_t size,
-                                    TierType tier, const std::string& logical_tier = {});
+                                    TierType tier, const std::string& logical_tier = {},
+                                    bool copy = false);
 
   // Resolve `keys` through the PeerPool. On return holders[i] is the
   // backend that owns keys[i] (nullptr when nothing here does) and, when it is
@@ -672,35 +676,36 @@ class PoolClient {
   // object_size`): the whole-object reader would otherwise pull every object
   // twice, once for itself and once for a cache it just filled.
   //
-  // Best-effort in every direction: gated by ranged_locality_prefetch and the
+  // Best-effort in every direction: gated by ranged_locality = full and the
   // re-cache admission policy, deduplicated against both the queue and this
   // node's medium, bounded, and silent on failure.  It never runs on, and never
-  // blocks, the read that scheduled it.
-  void MaybePrefetchWholeObject(const std::string& key, size_t object_size,
+  // blocks, the read that scheduled it.  True if a pull was queued.
+  bool MaybePrefetchWholeObject(const std::string& key, size_t object_size,
                                 const RouteGetResult& route);
-  // Queues the pull with no admission check; false if not queued.
-  bool QueueWholeObjectPull(const std::string& key, size_t object_size,
-                            const RouteGetResult& route);
+  // Queues the pull with no admission check; false if not queued.  `copy`
+  // commits what lands as a copy (CommitRequest::copy).
+  bool QueueWholeObjectPull(const std::string& key, size_t object_size, const RouteGetResult& route,
+                            bool copy);
   // The other half of the same decision: the arena slice already holds the
   // whole object (the caller's ranges tiled it in order), so locality costs one
   // local copy instead of a second trip to the peer.  Synchronous because the
   // slice is live only until the next sub-batch reuses it.  Mutually exclusive
-  // with MaybePrefetchWholeObject — exactly one runs per fetched key.
-  void MaybeInstallCompleteArenaObject(const std::string& key, const void* arena_slice,
+  // with MaybePrefetchWholeObject — exactly one runs per fetched key.  True if
+  // this call committed the object.
+  bool MaybeInstallCompleteArenaObject(const std::string& key, const void* arena_slice,
                                        size_t object_size);
+  // The mode this node runs with; see RangedLocality.
+  RangedLocality RangedLocalityMode() const;
   // The two locality paths are gated separately, because they do not cost the
   // same thing.
   //
   // Landing the object in this node's medium when it is ALREADY IN HAND -- the
   // arena slice is the whole object, or the peer can write straight into a slot
-  // -- costs nothing on the wire. The pre-ranged code did it on every remote
-  // ranged read, unconditionally, so gating it would be a silent regression
-  // against a switch whose documented job is something else. The only question
-  // worth asking is whether there is a medium to install into.
+  // -- costs nothing on the wire, only capacity.  Every mode but off keeps it.
   bool CanInstallLocally() const;
   // Fetching the object a SECOND time in the background costs up to one extra
-  // copy of it on the wire. That is what ranged_locality_prefetch switches off,
-  // and what the re-cache admission policy sizes.
+  // copy of it on the wire.  Only full does that, sized by the re-cache
+  // admission policy.
   bool LocalityPrefetchAdmits(size_t object_size) const;
   // Background worker that drains recache_queue_ and performs the DRAM install
   // via ExecuteLocalPut. Started in Init (when cache_remote_fetches), stopped in
@@ -727,6 +732,7 @@ class PoolClient {
     std::unique_ptr<char[], BufferDeleter> bytes{nullptr, BufferDeleter{}};
     size_t size = 0;
     std::optional<RouteGetResult> route;
+    bool copy = false;  // see CommitRequest::copy
   };
   // Pull whole objects from their peers straight into freshly allocated local
   // slots and commit them.  Peer pages and medium pages are both registered
@@ -894,11 +900,26 @@ class PoolClient {
   // (so it never holds an arena lease or an unfinished episode of its own while
   // waiting), and then reads the key again, locally if the leader's commit
   // landed.
+  //
+  // Under ranged_locality = off the leader commits nothing.  Its slot is left
+  // pending instead -- unpublished, and out of eviction's reach -- and the
+  // joiners copy from it.  Whoever drops the last reference aborts it: the
+  // leader holds one until it finishes the episode, each joiner one until it
+  // has copied or given up.
   struct RemoteFetchEpisode {
     std::mutex mutex;
     std::condition_variable cv;
     bool done = false;
+    int refs = 1;
+    bool shared = false;  // the fields below hold the object for the joiners
+    MediumBackend* backend = nullptr;
+    TransferRef slot_ref;
+    uint64_t slot_offset = 0;
+    uint64_t slot_id = 0;
+    size_t object_size = 0;
   };
+  // Drops one reference to `episode`, aborting its shared slot if it was the last.
+  void ReleaseEpisodeRef(RemoteFetchEpisode& episode);
   using LedEpisodes = std::vector<std::pair<std::string, std::shared_ptr<RemoteFetchEpisode>>>;
   // Caller key indices a BatchGetRanges call left for ServeRangedFollowers,
   // with the episode each waits on (null: already local, nothing to wait for).
@@ -911,12 +932,29 @@ class PoolClient {
     std::atomic<uint64_t> joined{0};
     std::atomic<uint64_t> already_local{0};
     std::atomic<uint64_t> served_local{0};
+    std::atomic<uint64_t> served_shared{0};
     std::atomic<uint64_t> refetched{0};
     std::atomic<uint64_t> timed_out{0};
   };
   std::mutex remote_inflight_mutex_;
   std::unordered_map<std::string, std::shared_ptr<RemoteFetchEpisode>> remote_inflight_;
   SingleFlightCounters single_flight_stats_;
+
+  // See RangedReadActivity.  Accumulated per call and added once.
+  struct RangedReadCounters {
+    std::atomic<uint64_t> local_whole{0};
+    std::atomic<uint64_t> local_partial{0};
+    std::atomic<uint64_t> remote_whole{0};
+    std::atomic<uint64_t> remote_partial{0};
+    std::atomic<uint64_t> remote_whole_bytes{0};
+    std::atomic<uint64_t> remote_partial_bytes{0};
+    std::atomic<uint64_t> copied_from_slot{0};
+    std::atomic<uint64_t> copied_from_arena{0};
+    std::atomic<uint64_t> prefetch_queued{0};
+    std::atomic<uint64_t> prefetch_pulled{0};
+    std::atomic<uint64_t> prefetch_pulled_bytes{0};
+  };
+  RangedReadCounters ranged_read_stats_;
 
   struct BatchPutItem {
     size_t index;
@@ -1124,9 +1162,12 @@ class PoolClient {
   // are all slot-served never reaches that loop -- and that is exactly the
   // shape this path exists to make fast, so leaving it out would blank the
   // bandwidth metric precisely where it matters.
+  //
+  // Under ranged_locality = off only the units this call leads (`led`) take a
+  // slot, and the slot is handed to their episode instead of being committed.
   std::vector<RangeFetchUnit> ServeWholeObjectUnitsFromMedium(
       const std::vector<std::string>& keys, std::vector<RangeFetchUnit> units,
-      std::unordered_map<size_t, bool>* unit_ok, double* remote_bytes);
+      const LedEpisodes& led, std::unordered_map<size_t, bool>* unit_ok, double* remote_bytes);
 
   // `followers` null disables single-flight for the call (the follower re-read).
   std::vector<bool> BatchGetRangesImpl(const std::vector<std::string>& keys,

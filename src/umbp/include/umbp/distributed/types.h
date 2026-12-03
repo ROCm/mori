@@ -199,7 +199,17 @@ struct EvictionCandidate {
   Location location;
   std::chrono::system_clock::time_point last_accessed_at;
   uint64_t size;
+  // Another node holds the key too, and that copy is the one kept: dropping
+  // this one loses no object.  Set only by stores that rank kSpareFirst.
+  bool spare = false;
 };
+
+// The order victims are taken in: spare copies before anything else, then
+// least recently accessed first.
+inline bool EvictsBefore(const EvictionCandidate& a, const EvictionCandidate& b) {
+  if (a.spare != b.spare) return a.spare;
+  return a.last_accessed_at < b.last_accessed_at;
+}
 
 // One master eviction decision: free `key`'s copy on the `tier` medium.
 struct EvictionVictim {
@@ -253,6 +263,7 @@ struct LocalEvictionHooks {
 enum class EvictionOrder : int {
   kNone = 0,                   // no ordering guarantee; store returns in any order
   kLeastRecentlyAccessed = 1,  // oldest last_accessed_at first
+  kSpareFirst = 2,             // EvictsBefore: spare rows, then oldest first
 };
 
 // What a RegisterMemory call is asking for.
