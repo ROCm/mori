@@ -1,0 +1,81 @@
+name: RAS MSan
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: RAS MSan (hosted Ubuntu)
+    # Reuse the hosted OS verified for the RAS TSan suite.
+    # Retain the runner's standard memory and container security settings.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: mori-ras-msan:${{ github.run_id }}
+      CONTAINER: mori_ras_msan_${{ github.run_id }}
+      CMAKE_BUILD_PARALLEL_LEVEL: 2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Report host memory configuration
+        run: |
+          uname -sr
+          cat /etc/os-release
+          # Some kernels restrict these reads to root. sudo is read-only here;
+          # do not write sysctl values or change the process personality.
+          for key in vm.mmap_rnd_bits vm.mmap_rnd_compat_bits kernel.randomize_va_space; do
+            if value=$(sysctl -n "$key" 2>/dev/null); then
+              printf '%s=%s\n' "$key" "$value"
+            elif value=$(sudo -n sysctl -n "$key" 2>/dev/null); then
+              printf '%s=%s (read as root)\n' "$key" "$value"
+            else
+              printf '%s=unavailable (read-only queries denied)\n' "$key"
+            fi
+          done
+          grep -E '^(NoNewPrivs|Seccomp|Seccomp_filters|CapEff):' /proc/self/status || true
+
+      - name: Build MORI CI image
+        # Use Dockerfile.dev's ROCm defaults, matching MORI's primary CI.
+        # Keep the same compiler/runtime; omit frameworks and GPU math libraries.
+        run: |
+          docker build -t "$IMAGE-base" -f docker/Dockerfile.ras-sanitizer-base docker
+          docker build --build-arg BASE_IMAGE="$IMAGE-base" \
+            --build-arg ROCM_APT_HOST_ONLY=1 \
+            -t "$IMAGE" -f docker/Dockerfile.dev docker
+
+      - name: Report container memory configuration
+        # Use the same user and default security settings as the MSan container.
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            "$IMAGE" bash -c '
+              uname -sr
+              cat /etc/os-release
+              for key in vm.mmap_rnd_bits vm.mmap_rnd_compat_bits kernel.randomize_va_space; do
+                printf "%s=" "$key"
+                sysctl -n "$key" 2>/dev/null || echo "unavailable to the container user"
+              done
+              grep -E "^(NoNewPrivs|Seccomp|Seccomp_filters|CapEff):" /proc/self/status || true
+              printf "personality="
+              cat /proc/self/personality || true
+            '
+
+      - name: MORI-RAS MSan
+        # These tests need no GPU/NIC device access. The default Docker security
+        # settings apply, and using the runner's UID keeps build files writable.
+        run: |
+          docker run --rm --name "$CONTAINER" \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -e CMAKE_BUILD_PARALLEL_LEVEL \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            "$IMAGE" bash tests/cpp/ras/run_msan.sh
+
+      - name: Cleanup
+        if: always()
+        run: docker rm -f "$CONTAINER" 2>/dev/null || true

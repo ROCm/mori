@@ -47,11 +47,12 @@ jobs:
           grep -E '^(NoNewPrivs|Seccomp|Seccomp_filters|CapEff):' /proc/self/status || true
 
       - name: Build MORI CI image
-        # Reuse MORI's ROCm 7.2.4 compatibility toolchain without the large
-        # PyTorch layer; Dockerfile.dev supplies the normal build dependencies.
+        # Use Dockerfile.dev's ROCm defaults, matching MORI's primary CI.
+        # Keep the same compiler/runtime; omit frameworks and GPU math libraries.
         run: |
-          docker build -t "$IMAGE-base" -f docker/Dockerfile.ras-tsan-base docker
+          docker build -t "$IMAGE-base" -f docker/Dockerfile.ras-sanitizer-base docker
           docker build --build-arg BASE_IMAGE="$IMAGE-base" \
+            --build-arg ROCM_APT_HOST_ONLY=1 \
             -t "$IMAGE" -f docker/Dockerfile.dev docker
 
       - name: Report container memory configuration

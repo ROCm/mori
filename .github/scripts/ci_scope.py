@@ -402,7 +402,7 @@ def ras_changed(files):
             "include/mori/io/common.hpp",
             "src/io/CMakeLists.txt",
             ".github/workflows/ras-tsan.yml",
-            "docker/Dockerfile.ras-tsan-base",
+            "docker/Dockerfile.ras-sanitizer-base",
         }
         for path in files
     )
