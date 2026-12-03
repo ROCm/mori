@@ -79,6 +79,14 @@ class HostBuffer {
   }
   char* data() { return ptr_; }
   size_t size() const { return bytes_; }
+  // The address the GPU uses for this memory once it is registered.  It is the
+  // host address when ROCr registers host memory as SVM, and another one when it
+  // does not (HSA_USE_SVM=0, or a driver without SVM).
+  char* GpuAddress() const {
+    void* address = nullptr;
+    return hipHostGetDevicePointer(&address, ptr_, 0) == hipSuccess ? static_cast<char*>(address)
+                                                                    : nullptr;
+  }
 
  private:
   char* ptr_ = nullptr;
@@ -116,6 +124,8 @@ TEST(HsaBatchCopy, HostToGpuAndBackAcrossSeveralOps) {
   HostBuffer host(span);
   ASSERT_NE(host.data(), nullptr);
   ASSERT_TRUE(host.Register());
+  char* const host_gpu = host.GpuAddress();
+  ASSERT_NE(host_gpu, nullptr);
   FillPattern(host.data(), span, 1);
   const std::vector<char> original(host.data(), host.data() + span);
 
@@ -123,9 +133,10 @@ TEST(HsaBatchCopy, HostToGpuAndBackAcrossSeveralOps) {
   ASSERT_EQ(hipSetDevice(0), hipSuccess);
   ASSERT_EQ(hipMalloc(&device, span), hipSuccess);
   ASSERT_EQ(hipMemset(device, 0, span), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
 
   std::string error;
-  auto fragments = Fragments(host.data(), static_cast<char*>(device));
+  auto fragments = Fragments(host_gpu, static_cast<char*>(device));
   ASSERT_EQ(HsaBatchCopy(-1, 0, fragments.data(), fragments.size(), &error), HsaCopyStatus::kDone)
       << error;
   std::vector<char> on_device(span);
@@ -134,7 +145,7 @@ TEST(HsaBatchCopy, HostToGpuAndBackAcrossSeveralOps) {
 
   // And back, into a host region that was zeroed.
   std::memset(host.data(), 0, span);
-  auto back = Fragments(static_cast<char*>(device), host.data());
+  auto back = Fragments(static_cast<char*>(device), host_gpu);
   ASSERT_EQ(HsaBatchCopy(0, -1, back.data(), back.size(), &error), HsaCopyStatus::kDone) << error;
   ExpectFragments(host.data(), original.data(), 0, "from the device");
   (void)hipFree(device);
