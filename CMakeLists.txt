@@ -63,6 +63,7 @@ option(BUILD_COLLECTIVE "Whether to build mori collective library" ON)
 option(BUILD_PYBINDS "Whether to build mori python bindings" ON)
 option(BUILD_XLA_FFI_OPS "Whether to build mori xla ffi python bindings" OFF)
 option(BUILD_UMBP "Whether to build UMBP (Unified Memory/Bandwidth Pool)" OFF)
+option(BUILD_M2N "Build MORI M2N mesh-to-mesh resharding (experimental)" OFF)
 option(BUILD_METRICS "Whether to build the Prometheus metrics server module" ON)
 option(BUILD_NETMON "Build ainic-netmon, the AINIC counter collector (tools/netmon)" ON)
 option(BUILD_XGMI_NETMON "Build xgmi-netmon, the XGMI bandwidth recorder (tools/xgmi_netmon)" ON)
@@ -390,6 +391,10 @@ endif()
 
 if(BUILD_UMBP)
   add_subdirectory(src/umbp)
+endif()
+
+if(BUILD_M2N)
+  add_subdirectory(src/m2n)
 endif()
 
 if(BUILD_METRICS)
