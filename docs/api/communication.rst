@@ -212,6 +212,11 @@ down.
      - ``2048``.
    * - ``MORI_V2_SDMA_STREAM_BLOCKS``
      - ``64``. The streamed combine's grid (0 means 24 blocks).
+   * - ``MORI_V2_SDMA_SMALL_MAX``
+     - ``16``. Rounds with a ``max_num_inp_token_across_ranks`` up to this value
+       run the small dispatch: when a rank has at most 8 rows for a peer, it sends
+       the rows, their index, weight and scale rows and the count in one post
+       instead of two. 0 turns it off. Every rank must use the same value.
    * - ``MORI_V2_SDMA_RECV_BLOCKS``
      - ``16:16,32:32,128:64,0:0``. The pair combine's receive grid by this rank's
        token count, as ``tokens:blocks`` pairs: the first bound at or above the
