@@ -517,13 +517,15 @@ class V2SdmaBuildTest(unittest.TestCase):
     def test_pair_builds_send_and_recv(self):
         op, _, _ = _build({"MORI_V2_SDMA_COMBINE": "pair"})
         self.assertEqual(
-            set(op._v2sdma_groups), {"dispatch", "replay", "send", "send_fold"}
+            set(op._v2sdma_groups),
+            {"dispatch", "dispatch_small", "replay", "send", "send_fold"},
         )
         self.assertEqual(set(op._v2sdma_recv_buckets), {"recv", "recv_fold"})
         self.assertEqual(
             _passes(op),
             {
                 "dispatch": 2,
+                "dispatch_small": 1,
                 "combine_send": 1,
                 "combine_send_fold": 1,
                 "combine_recv": 4,
@@ -537,12 +539,18 @@ class V2SdmaBuildTest(unittest.TestCase):
     def test_stream_builds_stream(self):
         op, _, _ = _build({"MORI_V2_SDMA_COMBINE": "stream"})
         self.assertEqual(
-            set(op._v2sdma_groups), {"dispatch", "replay", "stream", "stream_fold"}
+            set(op._v2sdma_groups),
+            {"dispatch", "dispatch_small", "replay", "stream", "stream_fold"},
         )
         self.assertEqual(op._v2sdma_recv_buckets, {})
         self.assertEqual(
             _passes(op),
-            {"dispatch": 2, "combine_stream": 1, "combine_stream_fold": 1},
+            {
+                "dispatch": 2,
+                "dispatch_small": 1,
+                "combine_stream": 1,
+                "combine_stream_fold": 1,
+            },
         )
         self.assertEqual(op._v2sdma_groups["stream"].grid, 64)
 
@@ -550,7 +558,15 @@ class V2SdmaBuildTest(unittest.TestCase):
         op, _, _ = _build()
         self.assertEqual(
             set(op._v2sdma_groups),
-            {"dispatch", "replay", "send", "send_fold", "stream", "stream_fold"},
+            {
+                "dispatch",
+                "dispatch_small",
+                "replay",
+                "send",
+                "send_fold",
+                "stream",
+                "stream_fold",
+            },
         )
         self.assertEqual(set(_passes(op)), set(V2SDMA_PASSES))
         self.assertEqual(_passes(op)["combine_recv"], 4)
@@ -632,7 +648,7 @@ class V2SdmaBuildTest(unittest.TestCase):
             with self.subTest(name=name, grid=req["blockNum"]):
                 self.assertEqual({k: req[k] for k in common}, common)
                 self.assertEqual(
-                    req["dtype"], "fp8_ocp" if name == "dispatch" else "bf16"
+                    req["dtype"], "fp8_ocp" if name.startswith("dispatch") else "bf16"
                 )
                 if name.startswith("combine_recv"):
                     # The pinned width; the grid the schedule picked.
@@ -798,7 +814,9 @@ class V2SdmaLaunchTest(unittest.TestCase):
                 self.assertEqual(op._v2sdma_hint, hint)
                 x = self.dispatch(op, ks, indices=idx)
                 [(name, grid, stream, args)] = log
-                self.assertEqual((name, grid, stream), ("dispatch", 0, _STREAM))
+                # Up to MORI_V2_SDMA_SMALL_MAX (16) the small dispatch takes the round.
+                want = "dispatch_small" if hint <= 16 else "dispatch"
+                self.assertEqual((name, grid, stream), (want, 0, _STREAM))
                 self.assertEqual(
                     args,
                     dict(
@@ -836,6 +854,34 @@ class V2SdmaLaunchTest(unittest.TestCase):
         self.assertIsNone(op._v2sdma_indices)
         self.dispatch(op, ks)
         self.assertIs(op._v2sdma_has_weights, False)
+
+    def test_small_dispatch_takes_rounds_up_to_its_hint(self):
+        for env, small_max in (({}, 16), ({"MORI_V2_SDMA_SMALL_MAX": "64"}, 64)):
+            with self.subTest(env=env):
+                op, ks, log = _ready(env)
+                self.assertEqual(op._v2sdma_small_max, small_max)
+                for hint, want in (
+                    (1, "dispatch_small"),
+                    (small_max, "dispatch_small"),
+                    (small_max + 1, "dispatch"),
+                ):
+                    log.clear()
+                    op._v2sdma_hint = hint
+                    self.dispatch(op, ks)
+                    self.assertEqual(_names(log), [(want, 0)])
+                # A replay keeps the full dispatch: its rounds never go as one post.
+                op._v2sdma_hint = 1
+                log.clear()
+                self.dispatch(op, ks, replay=True)
+                self.assertEqual(_names(log), [("dispatch/replay", 0)])
+        op, ks, log = _ready({"MORI_V2_SDMA_SMALL_MAX": "0"})
+        self.assertNotIn("dispatch_small", op._v2sdma_groups)
+        self.assertNotIn("dispatch_small", _passes(op))
+        op._v2sdma_hint = 1
+        self.dispatch(op, ks)
+        self.assertEqual(_names(log), [("dispatch", 0)])
+        with self.assertRaisesRegex(ValueError, "MORI_V2_SDMA_SMALL_MAX"):
+            _build({"MORI_V2_SDMA_SMALL_MAX": "-1"})
 
     def test_replay_takes_only_the_last_fresh_routing(self):
         op, ks, log = _ready()

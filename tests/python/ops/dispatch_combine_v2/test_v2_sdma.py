@@ -124,6 +124,7 @@ _DEFAULT_SHAPES = [
     (4096, 6, 48, 128),  # 64 % 6 == 4: trailing lanes alias the next warp's token
     (4096, 9, 32, 96),  # 64 % 9 == 1
     (2048, 12, 16, 64),  # 64 % 12 == 4
+    (7168, 6, 48, 16),  # hint <= MORI_V2_SDMA_SMALL_MAX: the small dispatch
 ]
 
 

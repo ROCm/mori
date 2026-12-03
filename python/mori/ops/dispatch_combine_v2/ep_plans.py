@@ -304,6 +304,7 @@ def asyncll_plan(name):
 # schema, its own kernels. Made on first use, like the segmented passes.
 V2SDMA_PASSES = (
     "dispatch",
+    "dispatch_small",
     "combine_send",
     "combine_send_fold",
     "combine_recv",

@@ -843,9 +843,11 @@ EpInterNodeCfg V2SdmaCfg(int blockNum = 0, int warpPerBlock = 0) {
 
 TEST(V2SdmaSpec, DispatchAndSendAreOneBlockPerPeer) {
   const auto cfg = V2SdmaCfg(4);  // blockNum never reaches them
-  const auto dispatch = EpV2SdmaGeometry(cfg, EpV2SdmaKernel::Dispatch);
-  EXPECT_EQ(dispatch.gridX, 8u);
-  EXPECT_EQ(dispatch.blockX, 256u);
+  for (const auto kind : {EpV2SdmaKernel::Dispatch, EpV2SdmaKernel::DispatchSmall}) {
+    const auto dispatch = EpV2SdmaGeometry(cfg, kind);
+    EXPECT_EQ(dispatch.gridX, 8u);
+    EXPECT_EQ(dispatch.blockX, 256u);
+  }
   for (const auto kind : {EpV2SdmaKernel::CombineSend, EpV2SdmaKernel::CombineSendFold}) {
     const auto send = EpV2SdmaGeometry(cfg, kind);
     EXPECT_EQ(send.gridX, 8u);
@@ -879,6 +881,7 @@ TEST(V2SdmaSpec, EntryNamesBodiesAndTheFoldDefine) {
   for (const auto& [kind, tag, body, fold] :
        std::vector<std::tuple<EpV2SdmaKernel, std::string, std::string, bool>>{
            {EpV2SdmaKernel::Dispatch, "dispatch", "EpV2SdmaDispatch_body", false},
+           {EpV2SdmaKernel::DispatchSmall, "dispatch_small", "EpV2SdmaDispatch_body", false},
            {EpV2SdmaKernel::CombineSend, "combine_send", "EpV2SdmaCombineSend_body", false},
            {EpV2SdmaKernel::CombineSendFold, "combine_send_fold", "EpV2SdmaCombineSend_body", true},
            {EpV2SdmaKernel::CombineRecv, "combine_recv", "EpV2SdmaCombineRecv_body", false},
@@ -896,6 +899,10 @@ TEST(V2SdmaSpec, EntryNamesBodiesAndTheFoldDefine) {
     EXPECT_EQ(source.find("ep_asyncll_kernel.hpp"), std::string::npos);
     EXPECT_NE(source.find("MORI_EP_INTERNODE_CCO_ENTRY(" + entry + ", " + body + ")"),
               std::string::npos)
+        << tag;
+    // Only the small dispatch is built with the one-post path.
+    EXPECT_EQ(source.find("#define MORI_V2SDMA_SMALL 1\n") != std::string::npos,
+              kind == EpV2SdmaKernel::DispatchSmall)
         << tag;
   }
   // Geometry is not rendered: two receive grids share one module.
@@ -927,9 +934,9 @@ TEST(V2SdmaSpec, OneNodeOnlyAndNoAsyncLLMode) {
 
 TEST(V2SdmaSpec, PlansAreRegistered) {
   for (const char* name :
-       {"ep_v2sdma_dispatch", "ep_v2sdma_combine_send", "ep_v2sdma_combine_send_fold",
-        "ep_v2sdma_combine_recv", "ep_v2sdma_combine_recv_fold", "ep_v2sdma_combine_stream",
-        "ep_v2sdma_combine_stream_fold"}) {
+       {"ep_v2sdma_dispatch", "ep_v2sdma_dispatch_small", "ep_v2sdma_combine_send",
+        "ep_v2sdma_combine_send_fold", "ep_v2sdma_combine_recv", "ep_v2sdma_combine_recv_fold",
+        "ep_v2sdma_combine_stream", "ep_v2sdma_combine_stream_fold"}) {
     EXPECT_NE(mori::jit::v2::FindPlan(name), nullptr) << name;
   }
 }

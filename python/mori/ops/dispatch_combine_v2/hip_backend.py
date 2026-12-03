@@ -2531,6 +2531,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             "dispatch": group(plan("dispatch", "dispatch")),
             "replay": group(plan("dispatch", "dispatch", replay=1)),
         }
+        # Rounds up to this hint take the small dispatch (few rows to a peer go as one post).
+        self._v2sdma_small_max = self._v2sdma_env_int("MORI_V2_SDMA_SMALL_MAX", 16)
+        if self._v2sdma_small_max:
+            groups["dispatch_small"] = group(plan("dispatch_small", "dispatch"))
         self._v2sdma_recv_buckets = {}
         desc = []
         for fold in ("", "_fold"):
@@ -2573,7 +2577,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                     "v2_sdma ignores the AsyncLL variables %s", ", ".join(stale)
                 )
 
-        dispatch = self._v2sdma_dispatch_fn(groups["dispatch"], replay=False)
+        dispatch = self._v2sdma_dispatch_fn(
+            groups["dispatch"], replay=False, small=groups.get("dispatch_small")
+        )
         replay = self._v2sdma_dispatch_fn(groups["replay"], replay=True)
         comb = self._v2sdma_combine_fn()
         return KernelSet(
@@ -2667,7 +2673,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         for plan in self._plans:
             plan.bind(**static)
 
-    def _v2sdma_dispatch_fn(self, launch, replay):
+    def _v2sdma_dispatch_fn(self, launch, replay, small=None):
         def run(*, input, num_tokens, dest_map, **kwargs):
             # A replay reuses the bases the last fresh round staged and reads that
             # round's routing from the dest map it wrote: the handle it returned.
@@ -2684,7 +2690,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 # No tokens here (an empty tensor): still not the no-weights round.
                 weights_ptr = self.recv_weights().data_ptr()
             scales = kwargs.get("scales")
-            launch.launch(
+            # The hint is the same on every rank, so all of them take the same kernel.
+            use_small = (
+                small is not None and self._v2sdma_hint <= self._v2sdma_small_max
+            )
+            (small if use_small else launch).launch(
                 _raw_stream(self._device_index),
                 curRankNumToken=num_tokens,
                 dispDestTokIdMap=dest_map.data_ptr(),

@@ -46,6 +46,7 @@ namespace v2 {
 // (MORI_V2SDMA_FOLD=1), so the plain ones keep their registers.
 enum class EpV2SdmaKernel {
   Dispatch,         // one launch: count, reserve, rows, fields, count trigger
+  DispatchSmall,    // Dispatch for small rounds (MORI_V2SDMA_SMALL): few rows to a peer, one post
   CombineSend,      // the pair combine's send
   CombineSendFold,  //
   CombineRecv,      // the pair combine's receive
@@ -73,6 +74,7 @@ mori::jit::v2::LaunchGeometry EpV2SdmaGeometry(const EpInterNodeCfg& cfg, EpV2Sd
   }
 
 MORI_EP_V2SDMA_DECLARE_SPEC(EpV2SdmaDispatchSpec, "ep_v2sdma_dispatch");
+MORI_EP_V2SDMA_DECLARE_SPEC(EpV2SdmaDispatchSmallSpec, "ep_v2sdma_dispatch_small");
 MORI_EP_V2SDMA_DECLARE_SPEC(EpV2SdmaCombineSendSpec, "ep_v2sdma_combine_send");
 MORI_EP_V2SDMA_DECLARE_SPEC(EpV2SdmaCombineSendFoldSpec, "ep_v2sdma_combine_send_fold");
 MORI_EP_V2SDMA_DECLARE_SPEC(EpV2SdmaCombineRecvSpec, "ep_v2sdma_combine_recv");
