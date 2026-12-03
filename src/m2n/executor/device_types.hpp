@@ -70,7 +70,7 @@ struct PairDesc {
   int32_t role;     // kRoleSend or kRoleRecv
   uint32_t segBegin;
   uint32_t segEnd;
-  uint32_t reserved;
+  uint32_t gda;         // 1: through the NIC (a peer on another node, or kTransportGda)
   uint64_t bytes;       // the stream's length
   uint64_t chunkBytes;  // this stream's chunk size, at most the slots' (PairChunkBytes)
   uint64_t chunks;      // ceil(bytes / chunkBytes)
@@ -114,19 +114,22 @@ enum Transport : int32_t {
   // The sender's CUs pack each chunk into its own send slot; an SDMA engine copies it
   // into the receiver's slot, and the engine's signal tells the receiver.
   kTransportSdma = 1,
+  // Every peer through the NIC (GDA), same-node ones too, over the NIC's loopback: a
+  // check of the cross-node path on one node. Cross-node peers take GDA in any case.
+  kTransportGda = 2,
 };
 
 // The staging window, the same layout on every rank:
 //   slot[srcRank][channel][slot]    header + payload, written by srcRank
 //   ready[srcRank][channel][slot]   chunks landed in that slot (written by srcRank; LSA)
 //   credit[dstRank][channel][slot]  times dstRank has freed that slot of its window
-//   send[dstRank][channel][slot]    SDMA only: header + payload packed for dstRank
+//   send[dstRank][channel][slot]    SDMA or GDA: header + payload packed for dstRank
 struct WindowLayout {
   uint64_t chunkBytes;
   uint64_t slotStride;  // kSlotHeaderBytes + chunkBytes
   uint64_t readyBase;
   uint64_t creditBase;
-  uint64_t sendBase;  // SDMA only
+  uint64_t sendBase;  // SDMA or GDA (a cross-node world): the send area
   uint64_t totalBytes;
   int32_t slots;
   int32_t channels;

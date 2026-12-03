@@ -194,8 +194,12 @@ def main():
                   {"timed": True}))
 
     passed = failed = 0
-    for config in (m2n.Config(), m2n.Config(chunk_bytes=4096, slots=2, channels=2),
-                   m2n.Config(chunk_bytes=2 << 20, channels=2, transport="sdma")):
+    configs = [m2n.Config(), m2n.Config(chunk_bytes=4096, slots=2, channels=2),
+               m2n.Config(chunk_bytes=2 << 20, channels=2, transport="sdma")]
+    # M2N_TORCH_GDA=1: also with every peer through the NIC, on a node whose NICs GDA can drive.
+    if os.environ.get("M2N_TORCH_GDA") == "1":
+        configs.append(m2n.Config(channels=4, transport="gda"))
+    for config in configs:
         with m2n.attach(comm, config) as m:
             if rank == 0:
                 print(f"=== chunk {config.chunk_bytes} B, {config.slots} slots, {config.channels} channels, "

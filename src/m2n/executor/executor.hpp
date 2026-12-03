@@ -58,6 +58,8 @@ struct Config {
   int slots = 2;                  // slots per (peer, channel)
   int channels = 8;               // chunk streams per (peer, direction), up to kMaxChannels
   int timeoutMs = 30000;          // bound on every wait in the kernels
+  // Peers on other nodes always go through the NIC (GDA), from a send area in the window.
+  // kTransportGda sends to every peer that way, a check of that path on one node.
   // kTransportSdma needs the communicator created with MORI_ENABLE_SDMA=1 and one SDMA
   // queue per channel (Attach asks for them; a communicator that already has fewer
   // fails the attach), and at most kMaxSdmaChannels channels; larger chunks suit it
@@ -117,7 +119,8 @@ class Communicator {
   mori::cco::ccoWindow_t win_ = nullptr;
   void* local_ = nullptr;
   mori::cco::ccoDevComm dc_{};
-  mori::cco::ccoDevComm* dcDev_ = nullptr;  // SDMA: dc_ in device memory, for the kernels
+  mori::cco::ccoDevComm* dcDev_ = nullptr;  // dc_ in device memory, for SDMA and GDA
+  bool gdaReady_ = false;                   // the DevComm has GDA QPs
   bool attached_ = false;
   int numCus_ = 0;
   uint64_t ticksPerMs_ = 100000;

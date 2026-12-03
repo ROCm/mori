@@ -144,6 +144,57 @@ std::vector<Case> Cases() {
   return c;
 }
 
+// Two nodes of 8 ranks: ranks 0-7 on one, 8-15 on the other. Pairs across them go
+// through the NIC (GDA); pairs within a node keep the configuration's transport.
+std::vector<Case> Cases16() {
+  std::vector<Case> c;
+  c.push_back({"across nodes: S0/8 on 0-7 -> S1/8 on 8-15 [512,512] bf16",
+               {{Layout({64, 512}, 2, {8}, 0, {0}), Layout({512, 64}, 2, {8}, 8, {1})}}});
+  c.push_back({"across nodes, reverse: S1/8 on 8-15 -> S0/8 on 0-7",
+               {{Layout({512, 64}, 2, {8}, 8, {1}), Layout({64, 512}, 2, {8}, 0, {0})}}});
+  c.push_back({"across nodes, one peer each: S0/8 on 0-7 -> S0/8 on 8-15 fp32",
+               {{Layout({64, 256}, 4, {8}, 0, {0}), Layout({64, 256}, 4, {8}, 8, {0})}}});
+  c.push_back({"both kinds in one call: S0/6 on 0-5 -> S1/10 on 6-15 [240,320] bf16",
+               {{Layout({40, 320}, 2, {6}, 0, {0}), Layout({240, 32}, 2, {10}, 6, {1})}}});
+  c.push_back({"replicas across nodes: [DP2,TP4] (R, S1) on 8-15 -> S0/8 on 0-7 fp32",
+               {{Layout({256, 64}, 4, {2, 4}, 8, {R, 1}), Layout({32, 256}, 4, {8}, 0, {0})}}});
+  c.push_back({"3-D across nodes, two outer levels",
+               {{Layout({4, 6, 8}, 2, {2, 2}, 0, {0, 2}), Layout({8, 3, 16}, 2, {2}, 12, {1})}}});
+  Case g{"group of 16 across nodes, both directions, two widths", {}, 1, true};
+  for (uint32_t eb : {2u, 4u}) {
+    for (uint64_t rows : {1024ull, 64ull, 8ull, 512ull}) {
+      g.set.push_back(
+          {Layout({rows / 8, 128}, eb, {8}, 0, {0}), Layout({rows, 16}, eb, {8}, 8, {1})});
+      g.set.push_back(
+          {Layout({rows, 16}, eb, {8}, 8, {1}), Layout({rows / 8, 128}, eb, {8}, 0, {0})});
+    }
+  }
+  c.push_back(g);
+  c.push_back({"across nodes, back to back x12",
+               {{Layout({64, 512}, 2, {8}, 0, {0}), Layout({512, 64}, 2, {8}, 8, {1})}},
+               12,
+               false,
+               false,
+               true});
+  Case small{"group of 4 across nodes, back to back x3", {}, 3, true, false, true};
+  for (int k = 0; k < 4; ++k) {
+    small.set.push_back(
+        {Layout({8ull << k, 64}, 2, {8}, 0, {0}), Layout({64ull << k, 8}, 2, {8}, 8, {1})});
+  }
+  c.push_back(small);
+  c.push_back({"large across nodes: [8192,8192] bf16 S0/8 on 0-7 -> S1/8 on 8-15",
+               {{Layout({1024, 8192}, 2, {8}, 0, {0}), Layout({8192, 1024}, 2, {8}, 8, {1})}},
+               1,
+               false,
+               true});
+  c.push_back({"large across nodes: [16384,4096] bf16 S0/8 -> S0/8 (one 16 MiB run per pair)",
+               {{Layout({2048, 4096}, 2, {8}, 0, {0}), Layout({2048, 4096}, 2, {8}, 8, {0})}},
+               1,
+               false,
+               true});
+  return c;
+}
+
 const char* Name(Result r) {
   switch (r) {
     case Result::kSuccess: return "success";
@@ -233,7 +284,8 @@ bool RunBurst(Communicator& m2n, const Case& c, int rank, hipStream_t stream, ui
   return ok;
 }
 
-bool RunCase(Communicator& m2n, const Case& c, int rank, hipStream_t stream, uint64_t seedBase) {
+bool RunCase(Communicator& m2n, ccoComm* comm, const Case& c, int rank, hipStream_t stream,
+             uint64_t seedBase) {
   if (c.burst) return RunBurst(m2n, c, rank, stream, seedBase);
   bool ok = true;
   for (int rep = 0; rep < c.repeats && ok; ++rep) {
@@ -355,13 +407,17 @@ bool RunCase(Communicator& m2n, const Case& c, int rank, hipStream_t stream, uin
       ok = false;
     }
 
-    // Large cases: timed again, five calls after the verified one, after one untimed call.
-    // Only receiving ranks print: their calls end once every sender has delivered, so the
-    // untimed call lines them up; a sender's call can end before its receivers have even
-    // finished their host-side checks, so its time would include their lag.
+    // Large cases: timed again, five calls after the verified one and one untimed call,
+    // from a barrier: without it, across nodes, a receiver's time included its senders'
+    // host-side lag, or missed the chunks they had sent ahead into free slots. Every rank
+    // takes the barrier, failed or not, so none waits there alone. Only receiving ranks
+    // print: their calls end once every sender has delivered.
     if (ok && c.large) {
       ok = Submit(m2n, c, srcs, dsts, stream, rank);
       HIP_CHECK(hipStreamSynchronize(stream));
+    }
+    if (c.large) ccoBarrierAll(comm);
+    if (ok && c.large) {
       hipEvent_t t0, t1;
       HIP_CHECK(hipEventCreate(&t0));
       HIP_CHECK(hipEventCreate(&t1));
@@ -404,10 +460,12 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   int numDevices = 0;
   HIP_CHECK(hipGetDeviceCount(&numDevices));
   HIP_CHECK(hipSetDevice(rank % numDevices));
-  if (nranks != 8) {
-    printf("[rank %d] the cases are written for 8 ranks, not %d: SKIP\n", rank, nranks);
+  if (nranks != 8 && nranks != 16) {
+    printf("[rank %d] the cases are written for 8 ranks (one node) or 16 (two), not %d: SKIP\n",
+           rank, nranks);
     return 0;
   }
+  const std::vector<Case> cases = nranks == 16 ? Cases16() : Cases();
   ccoComm* comm = nullptr;
   if (ccoCommCreate(uid, nranks, rank, 0, &comm) != 0) {
     fprintf(stderr, "[rank %d] ccoCommCreate failed\n", rank);
@@ -417,7 +475,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   hipStream_t stream;
   HIP_CHECK(hipStreamCreate(&stream));
 
-  std::vector<std::pair<std::string, Config>> configs(5);
+  std::vector<std::pair<std::string, Config>> configs(6);
   configs[0].first = "1 MiB chunks, 2 slots, 8 channels (defaults)";
   configs[1].first = "4 KiB chunks, 2 slots, 2 channels";
   configs[1].second.chunkBytes = 4096;
@@ -435,15 +493,19 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   configs[4].second.chunkBytes = 2 << 20;
   configs[4].second.channels = 2;
   configs[4].second.transport = mori::m2n::executor::kTransportSdma;
+  // Not in the default order: needs NICs that GDA can drive (not every VM's can).
+  configs[5].first = "1 MiB chunks, 2 slots, 4 channels, every peer through the NIC";
+  configs[5].second.channels = 4;
+  configs[5].second.transport = mori::m2n::executor::kTransportGda;
 
   // M2N_TEST_CONFIGS picks configurations and their order, e.g. "2" or "2,1";
-  // 'a'..'e' attach configuration 1..5 and detach it without running a case.
+  // 'a'..'f' attach configuration 1..6 and detach it without running a case.
   std::vector<int> order = {0, 1, 2, 3, 4};
   if (const char* env = getenv("M2N_TEST_CONFIGS")) {
     order.clear();
     for (const char* q = env; *q; ++q) {
-      if (*q >= '1' && *q <= '5') order.push_back(*q - '1');
-      if (*q >= 'a' && *q <= 'e') order.push_back(100 + (*q - 'a'));
+      if (*q >= '1' && *q <= '6') order.push_back(*q - '1');
+      if (*q >= 'a' && *q <= 'f') order.push_back(100 + (*q - 'a'));
     }
   }
   int failed = 0, passed = 0;
@@ -465,10 +527,10 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
              m2n->layout().totalBytes / 1048576.0);
       fflush(stdout);
     }
-    for (const Case& c : Cases()) {
+    for (const Case& c : cases) {
       if (empty) break;
       if (c.large && config.chunkBytes < (1u << 20)) continue;
-      const bool ok = RunCase(*m2n, c, rank, stream, seed);
+      const bool ok = RunCase(*m2n, comm, c, rank, stream, seed);
       seed += 100;
       ok ? ++passed : ++failed;
       if (rank == 0 || !ok) {
@@ -505,7 +567,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
         fflush(stderr);
         _exit(1);
       }
-      const bool ok = RunCase(*again, Cases()[0], rank, stream, seed);
+      const bool ok = RunCase(*again, comm, cases[0], rank, stream, seed);
       ok ? ++passed : ++failed;
       if (again->Detach() != Result::kSuccess) {
         fprintf(stderr, "[rank %d] Detach: %s\n", rank, LastError());
@@ -514,7 +576,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
       }
       if (rank == 0 || !ok) {
         printf("[rank %d] SDMA attach beyond the queues refused; then %s: %s\n", rank,
-               Cases()[0].name.c_str(), ok ? "ok" : "FAILED");
+               cases[0].name.c_str(), ok ? "ok" : "FAILED");
       }
     }
   }

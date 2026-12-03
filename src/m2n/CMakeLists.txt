@@ -13,15 +13,23 @@ add_library(mori_m2n_schedule STATIC executor/schedule.cpp)
 set_target_properties(mori_m2n_schedule PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(mori_m2n_schedule PUBLIC mori_m2n_planner)
 
-# The executor: staged copies over CCO. Same-node (LSA) pairs in this version.
+# The executor: staged copies over CCO; same-node pairs over LSA or SDMA, pairs across
+# nodes through the NIC (GDA).
 set_source_files_properties(executor/executor.cpp PROPERTIES LANGUAGE HIP)
+# Plain C++: it reads ccoComm, which HIP translation units cannot see, and hip::device
+# would compile every source of mori_m2n as HIP.
+add_library(mori_m2n_host STATIC executor/comm_layout.cpp)
+set_target_properties(mori_m2n_host PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(mori_m2n_host PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(mori_m2n_host PRIVATE hip::host)
+
 add_library(mori_m2n SHARED executor/executor.cpp)
 target_include_directories(mori_m2n PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(mori_m2n PUBLIC mori_m2n_schedule mori_cco hip::host hip::device)
 # The L2 flush on detach (mori/application/memory/l2_flush.hpp): libmori_cco.so keeps its own
 # copy of the application layer local, so take the objects we need from the static archive
 # and keep them local too, as mori_cco does.
-target_link_libraries(mori_m2n PRIVATE mori_application_static)
+target_link_libraries(mori_m2n PRIVATE mori_application_static mori_m2n_host)
 target_link_options(mori_m2n PRIVATE LINKER:--exclude-libs,ALL)
 if(DEFINED GPU_TARGETS)
   set_target_properties(mori_m2n PROPERTIES HIP_ARCHITECTURES "${GPU_TARGETS}")

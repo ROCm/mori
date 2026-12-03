@@ -90,6 +90,15 @@ class DeviceGuard {
 
 uint64_t RoundUp(uint64_t x, uint64_t to) { return (x + to - 1) / to * to; }
 
+}  // namespace
+
+namespace executor {
+// In comm_layout.cpp, plain C++: ccoComm is an incomplete type in HIP translation units.
+void CommNodeLayout(const mori::cco::ccoComm* comm, int* lsaSize, int* nodeStart);
+}  // namespace executor
+
+namespace {
+
 bool SameLayout(const planner::TensorLayout& a, const planner::TensorLayout& b) {
   return a.elementBytes == b.elementBytes && a.mesh.startRank == b.mesh.startRank &&
          a.localShape == b.localShape && a.mesh.dims == b.mesh.dims &&
@@ -136,10 +145,13 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
                 "channels must be in [1, " + std::to_string(kMaxChannels) + "]");
   }
   if (config.timeoutMs < 1) return Fail(Result::kInvalidArgument, "timeoutMs must be positive");
-  if (config.transport != kTransportLsa && config.transport != kTransportSdma) {
-    return Fail(Result::kInvalidArgument, "transport must be kTransportLsa or kTransportSdma");
+  if (config.transport != kTransportLsa && config.transport != kTransportSdma &&
+      config.transport != kTransportGda) {
+    return Fail(Result::kInvalidArgument,
+                "transport must be kTransportLsa, kTransportSdma or kTransportGda");
   }
   const bool sdma = config.transport == kTransportSdma;
+  const bool gdaAll = config.transport == kTransportGda;
   if (sdma && config.channels > kMaxSdmaChannels) {
     return Fail(Result::kInvalidArgument,
                 "the SDMA transport takes at most " + std::to_string(kMaxSdmaChannels) +
@@ -155,6 +167,11 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
   c->config_ = config;
   M2N_HIP(hipGetDevice(&c->device_));
 
+  // Peers on other nodes are reached through the NIC (GDA), from a send slot.
+  int lsaSize = 1, nodeStart = 0;
+  CommNodeLayout(comm, &lsaSize, &nodeStart);
+  const bool crossNode = lsaSize < worldSize;
+
   WindowLayout& L = c->lay_;
   L.chunkBytes = config.chunkBytes;
   L.slotStride = kSlotHeaderBytes + config.chunkBytes;
@@ -168,7 +185,7 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
   L.readyBase = counters * L.slotStride;
   L.creditBase = L.readyBase + counters * sizeof(uint64_t);
   uint64_t end = L.creditBase + counters * sizeof(uint64_t);
-  if (sdma) {
+  if (sdma || gdaAll || crossNode) {
     L.sendBase = RoundUp(end, 64);
     end = L.sendBase + counters * L.slotStride;
   }
@@ -182,33 +199,42 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
   M2N_HIP(hipDeviceSynchronize());
 
   mori::cco::ccoDevCommRequirements reqs = CCO_DEV_COMM_REQUIREMENTS_INITIALIZER;
-  reqs.gdaConnectionType = mori::cco::CCO_GDA_CONNECTION_NONE;  // same-node pairs only for now
+  // QPs to the peers on other nodes (none on a one-node world), or to every peer under
+  // kTransportGda: one QP set per channel, so no two blocks post to or poll the same QP.
+  reqs.gdaConnectionType =
+      gdaAll ? mori::cco::CCO_GDA_CONNECTION_FULL : mori::cco::CCO_GDA_CONNECTION_CROSSNODE;
+  reqs.gdaContextCount = config.channels;
   reqs.sdmaQueueCount = sdma ? config.channels : 0;  // one queue per channel
   if (mori::cco::ccoDevCommCreate(comm, &reqs, &c->dc_) != 0) {
     return Fail(Result::kSystemError, "ccoDevCommCreate failed");
   }
-  if (sdma && c->dc_.sdma.sdmaNumQueue < static_cast<uint32_t>(config.channels)) {
-    // The same on every rank (the queue count is the communicator's), so every rank
-    // undoes its collective setup alike, once no peer is still inside ccoDevCommCreate
-    // (opening this rank's signal pool, say): a rank that tore down at once left slower
-    // ones hanging.
-    const uint32_t have = c->dc_.sdma.sdmaNumQueue;
+  c->gdaReady_ =
+      c->dc_.gdaConnType != mori::cco::CCO_GDA_CONNECTION_NONE && c->dc_.ibgda.numQpPerPe > 0;
+  // A refusal below is the same on every rank (queue counts and connections are the
+  // communicator's), so every rank undoes its collective setup alike, once no peer is
+  // still inside ccoDevCommCreate (opening this rank's signal pool, say): a rank that
+  // tore down at once left slower ones hanging.
+  const auto undo = [&](const std::string& why) {
     (void)mori::cco::ccoBarrierAll(comm);
     mori::cco::ccoDevCommDestroy(comm, &c->dc_);
     mori::cco::ccoWindowDeregister(comm, c->win_);
     mori::cco::ccoMemFree(comm, c->local_);
     c->win_ = nullptr;
     c->local_ = nullptr;
-    return Fail(Result::kUnsupported,
-                "the SDMA transport needs " + std::to_string(config.channels) +
-                    " SDMA queues per peer (one per channel), and this communicator has " +
-                    std::to_string(have) +
-                    ": create it with MORI_ENABLE_SDMA=1 set, or attach with fewer channels");
+    return Fail(Result::kUnsupported, why);
+  };
+  if (sdma && c->dc_.sdma.sdmaNumQueue < static_cast<uint32_t>(config.channels)) {
+    return undo("the SDMA transport needs " + std::to_string(config.channels) +
+                " SDMA queues per peer (one per channel), and this communicator has " +
+                std::to_string(c->dc_.sdma.sdmaNumQueue) +
+                ": create it with MORI_ENABLE_SDMA=1 set, or attach with fewer channels");
   }
-  if (sdma) {
-    M2N_HIP(hipMalloc(&c->dcDev_, sizeof(mori::cco::ccoDevComm)));
-    M2N_HIP(hipMemcpy(c->dcDev_, &c->dc_, sizeof(mori::cco::ccoDevComm), hipMemcpyHostToDevice));
+  if (gdaAll && !c->gdaReady_) {
+    return undo(
+        "kTransportGda needs GDA connections, and this communicator has none (no RDMA NIC?)");
   }
+  M2N_HIP(hipMalloc(&c->dcDev_, sizeof(mori::cco::ccoDevComm)));
+  M2N_HIP(hipMemcpy(c->dcDev_, &c->dc_, sizeof(mori::cco::ccoDevComm), hipMemcpyHostToDevice));
   if (c->dc_.rank != rank || c->dc_.worldSize != worldSize) {
     return Fail(Result::kInvalidArgument,
                 "the communicator is rank " + std::to_string(c->dc_.rank) + " of " +
@@ -371,13 +397,20 @@ Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool
   const std::vector<PairSchedule>& pairs = tmpl->pairs;
   if (pairs.empty()) return Result::kSuccess;  // nothing moves through this rank
 
+  // Peers on other nodes go through the NIC (GDA), and so does every peer under
+  // kTransportGda.
+  const bool gdaAll = lay_.transport == kTransportGda;
+  bool anyGda = false;
   for (const PairSchedule& ps : pairs) {
     const int lsa = ps.peer - dc_.myNodeStart;
-    if (lsa < 0 || lsa >= dc_.lsaSize) {
+    const bool remote = lsa < 0 || lsa >= dc_.lsaSize;
+    if ((remote || gdaAll) && !gdaReady_) {
       return Fail(Result::kUnsupported,
                   "rank " + std::to_string(rank_) + " and rank " + std::to_string(ps.peer) +
-                      " are on different nodes; this version moves bytes within a node only");
+                      " are on different nodes, and this communicator has no GDA "
+                      "connection (no RDMA NIC?)");
     }
+    anyGda = anyGda || remote || gdaAll;
   }
   const int channels = config_.channels;
   const uint64_t blocks = static_cast<uint64_t>(pairs.size()) * static_cast<uint64_t>(channels);
@@ -403,6 +436,9 @@ Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool
       PairDesc d{};
       d.peer = ps.peer;
       d.peerLsa = ps.peer - dc_.myNodeStart;
+      const bool remote = d.peerLsa < 0 || d.peerLsa >= dc_.lsaSize;
+      if (remote) d.peerLsa = -1;
+      d.gda = (remote || gdaAll) ? 1 : 0;
       d.role = ps.role;
       d.segBegin = seg;
       for (const SegDesc& sd : ps.segments) {
@@ -462,9 +498,12 @@ Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool
       lastTable_ = 0;
       lastTableBytes_ = tableBytes;
     }
-    void (*kernel)(KernelArgs, InlineTable) =
-        checksum_ ? (sdma ? StagedInlineKernel<true, true> : StagedInlineKernel<true, false>)
-                  : (sdma ? StagedInlineKernel<false, true> : StagedInlineKernel<false, false>);
+    void (*const kernels[2][2][2])(KernelArgs, InlineTable) = {
+        {{StagedInlineKernel<false, false, false>, StagedInlineKernel<false, false, true>},
+         {StagedInlineKernel<false, true, false>, StagedInlineKernel<false, true, true>}},
+        {{StagedInlineKernel<true, false, false>, StagedInlineKernel<true, false, true>},
+         {StagedInlineKernel<true, true, false>, StagedInlineKernel<true, true, true>}}};
+    void (*kernel)(KernelArgs, InlineTable) = kernels[checksum_][sdma][anyGda];
     hipLaunchKernelGGL(kernel, dim3(static_cast<uint32_t>(blocks)), dim3(kBlockThreads), 0, stream,
                        a, t);
     M2N_HIP(hipGetLastError());
@@ -517,9 +556,12 @@ Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool
     lastTable_ = reinterpret_cast<uintptr_t>(dev);
     lastTableBytes_ = tableBytes;
   }
-  void (*kernel)(KernelArgs) =
-      checksum_ ? (sdma ? StagedKernel<true, true> : StagedKernel<true, false>)
-                : (sdma ? StagedKernel<false, true> : StagedKernel<false, false>);
+  void (*const kernels[2][2][2])(KernelArgs) = {
+      {{StagedKernel<false, false, false>, StagedKernel<false, false, true>},
+       {StagedKernel<false, true, false>, StagedKernel<false, true, true>}},
+      {{StagedKernel<true, false, false>, StagedKernel<true, false, true>},
+       {StagedKernel<true, true, false>, StagedKernel<true, true, true>}}};
+  void (*kernel)(KernelArgs) = kernels[checksum_][sdma][anyGda];
   hipLaunchKernelGGL(kernel, dim3(static_cast<uint32_t>(blocks)), dim3(kBlockThreads), 0, stream, a);
   M2N_HIP(hipGetLastError());
   if (!lastDone_) M2N_HIP(hipEventCreateWithFlags(&lastDone_, hipEventDisableTiming));

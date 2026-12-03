@@ -150,7 +150,8 @@ PYBIND11_MODULE(libmori_m2n_pybinds, m) {
 
   py::enum_<mori::m2n::executor::Transport>(m, "Transport")
       .value("LSA", mori::m2n::executor::kTransportLsa)
-      .value("SDMA", mori::m2n::executor::kTransportSdma);
+      .value("SDMA", mori::m2n::executor::kTransportSdma)
+      .value("GDA", mori::m2n::executor::kTransportGda);
 
   py::class_<Config>(m, "Config")
       .def(py::init<>())

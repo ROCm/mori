@@ -20,11 +20,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// M2N executor benchmark on one node's GPUs, one process per GPU (the CCO test
-// harness). Sources on ranks [0, 4), destinations on [4, 8). For every staging
-// configuration and case: warm up, align the ranks with a barrier, then time
-// `iters` calls: the host time to submit them, and the GPU time on the stream
-// (hipEvents), from which the rate into or out of this rank's own tile follows.
+// M2N executor benchmark, one process per GPU (the CCO test harness). With 8 ranks (one
+// node): sources on ranks [0, 4), destinations on [4, 8). With 16 (two nodes of 8): the
+// cases cross the nodes, sources on [0, 8) and destinations on [8, 16), and one case moves
+// both ways at once. For every staging configuration and case: warm up, align the ranks
+// with a barrier, then time `iters` calls: the host time to submit them, and the GPU time
+// on the stream (hipEvents), from which the rate into or out of this rank's own tiles
+// follows.
 //   bench_m2n_executor [nranks]
 // One line per rank and case:
 //   BENCH cfg=<chunk>/<slots>/<channels> case=<name> rank=<r> role=<src|dst|idle>
@@ -77,6 +79,32 @@ std::vector<Case> Cases() {
     u.set.push_back({Layout({256, 512}, 2, {4}, 0, {0}), Layout({1024, 128}, 2, {4}, 4, {1})});
   }
   c.push_back(u);
+  return c;
+}
+
+// Two nodes of 8 ranks. Pairs across the nodes go through the NIC (GDA).
+std::vector<Case> Cases16() {
+  std::vector<Case> c;
+  // Every source to every destination on the other node: 2 MiB per pair, 2 KiB runs.
+  c.push_back({"x_strided_S0toS1_8192x8192_bf16",
+               {{Layout({1024, 8192}, 2, {8}, 0, {0}), Layout({8192, 1024}, 2, {8}, 8, {1})}},
+               false,
+               20});
+  // The same with 8 MiB per pair.
+  c.push_back({"x_strided_S0toS1_16384x16384_bf16",
+               {{Layout({2048, 16384}, 2, {8}, 0, {0}), Layout({16384, 2048}, 2, {8}, 8, {1})}},
+               false,
+               10});
+  // Rank r to rank r + 8 only: one 16 MiB run per pair.
+  c.push_back({"x_contig_S0toS0_16384x4096_bf16",
+               {{Layout({2048, 4096}, 2, {8}, 0, {0}), Layout({2048, 4096}, 2, {8}, 8, {0})}},
+               false,
+               20});
+  // Both directions at once, one group: each NIC sends and receives 16 MiB per call.
+  Case b{"x_bidir_group_8192x8192_bf16", {}, true, 20};
+  b.set.push_back({Layout({1024, 8192}, 2, {8}, 0, {0}), Layout({8192, 1024}, 2, {8}, 8, {1})});
+  b.set.push_back({Layout({1024, 8192}, 2, {8}, 8, {0}), Layout({8192, 1024}, 2, {8}, 0, {1})});
+  c.push_back(b);
   return c;
 }
 
@@ -154,8 +182,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   int numDevices = 0;
   HIP_CHECK(hipGetDeviceCount(&numDevices));
   HIP_CHECK(hipSetDevice(rank % numDevices));
-  if (nranks != 8) {
-    printf("[rank %d] written for 8 ranks: SKIP\n", rank);
+  if (nranks != 8 && nranks != 16) {
+    printf("[rank %d] written for 8 ranks (one node) or 16 (two): SKIP\n", rank);
     return 0;
   }
   ccoComm* comm = nullptr;
@@ -167,15 +195,17 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   hipStream_t stream;
   HIP_CHECK(hipStreamCreate(&stream));
   // (chunk bytes, slots, channels[, transport]); M2N_BENCH_CONFIGS="1M/4/4,256K/4/8/sdma"
-  // overrides (K and M suffixes, or plain bytes; lsa unless /sdma). A malformed entry stops
-  // the bench.
+  // overrides (K and M suffixes, or plain bytes; lsa unless /sdma or /gda). A malformed
+  // entry stops the bench.
   std::vector<Config> configs;
-  auto add = [&](uint64_t chunk, int slots, int ch, bool sdma = false) {
+  using mori::m2n::executor::Transport;
+  auto add = [&](uint64_t chunk, int slots, int ch,
+                 Transport transport = mori::m2n::executor::kTransportLsa) {
     Config c;
     c.chunkBytes = chunk;
     c.slots = slots;
     c.channels = ch;
-    if (sdma) c.transport = mori::m2n::executor::kTransportSdma;
+    c.transport = transport;
     configs.push_back(c);
   };
   if (const char* env = getenv("M2N_BENCH_CONFIGS")) {
@@ -185,11 +215,13 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
       size_t end = s.find(',', pos);
       if (end == std::string::npos) end = s.size();
       std::string item = s.substr(pos, end - pos);
-      bool sdma = false;
-      for (const char* t : {"/sdma", "/lsa"}) {
+      Transport transport = mori::m2n::executor::kTransportLsa;
+      for (const char* t : {"/sdma", "/gda", "/lsa"}) {
         const size_t n = strlen(t);
         if (item.size() > n && item.compare(item.size() - n, n, t) == 0) {
-          sdma = t[1] == 's';
+          transport = t[1] == 's'   ? mori::m2n::executor::kTransportSdma
+                      : t[1] == 'g' ? mori::m2n::executor::kTransportGda
+                                    : mori::m2n::executor::kTransportLsa;
           item.resize(item.size() - n);
         }
       }
@@ -206,7 +238,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
         fflush(stderr);
         _exit(1);
       }
-      add(chunk, slots, ch, sdma);
+      add(chunk, slots, ch, transport);
       pos = end + 1;
     }
   } else {
@@ -218,12 +250,12 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     add(4 << 20, 2, 8);
     // SDMA: few channels, large chunks. The first SDMA attach fixes the communicator's
     // queues per peer, so the config with the most channels goes first.
-    add(2 << 20, 2, 4, true);
-    add(2 << 20, 2, 2, true);
-    add(4 << 20, 2, 2, true);
-    add(2 << 20, 4, 1, true);
-    add(4 << 20, 4, 1, true);
-    add(1 << 20, 4, 2, true);
+    add(2 << 20, 2, 4, mori::m2n::executor::kTransportSdma);
+    add(2 << 20, 2, 2, mori::m2n::executor::kTransportSdma);
+    add(4 << 20, 2, 2, mori::m2n::executor::kTransportSdma);
+    add(2 << 20, 4, 1, mori::m2n::executor::kTransportSdma);
+    add(4 << 20, 4, 1, mori::m2n::executor::kTransportSdma);
+    add(1 << 20, 4, 2, mori::m2n::executor::kTransportSdma);
   }
   for (const Config& config : configs) {
     std::unique_ptr<Communicator> m;
@@ -232,11 +264,12 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
       fflush(stderr);
       _exit(1);
     }
-    const std::string cfg =
-        std::to_string(config.chunkBytes >> 10) + "K/" + std::to_string(config.slots) + "/" +
-        std::to_string(config.channels) +
-        (config.transport == mori::m2n::executor::kTransportSdma ? "/sdma" : "");
-    for (const Case& c : Cases()) Run(*m, comm, c, cfg, rank, stream);
+    const std::string cfg = std::to_string(config.chunkBytes >> 10) + "K/" +
+                            std::to_string(config.slots) + "/" + std::to_string(config.channels) +
+                            (config.transport == mori::m2n::executor::kTransportSdma  ? "/sdma"
+                             : config.transport == mori::m2n::executor::kTransportGda ? "/gda"
+                                                                                      : "");
+    for (const Case& c : nranks == 16 ? Cases16() : Cases()) Run(*m, comm, c, cfg, rank, stream);
     if (m->Detach() != Result::kSuccess) {
       fprintf(stderr, "[rank %d] detach: %s\n", rank, LastError());
       fflush(stderr);

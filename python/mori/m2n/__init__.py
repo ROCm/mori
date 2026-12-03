@@ -134,10 +134,13 @@ class Config:
     """Staging per (peer, direction): ``channels`` chunk streams of ``slots`` slots of
     ``chunk_bytes`` each. Every rank attaches with the same values.
 
-    ``transport``: "lsa" (the GPU's cores store into the peer's memory) or "sdma" (they
-    pack locally and an SDMA engine copies; needs MORI_ENABLE_SDMA=1 when the
-    communicator is created, one SDMA queue per channel and at most 4 channels, and
-    suits larger chunks, e.g. ``Config(chunk_bytes=2 << 20, channels=2, transport="sdma")``)."""
+    ``transport`` picks the path to same-node peers: "lsa" (the GPU's cores store into
+    the peer's memory) or "sdma" (they pack locally and an SDMA engine copies; needs
+    MORI_ENABLE_SDMA=1 when the communicator is created, one SDMA queue per channel and at
+    most 4 channels, and suits larger chunks, e.g.
+    ``Config(chunk_bytes=2 << 20, channels=2, transport="sdma")``). Peers on other nodes
+    always go through the NIC (GDA); "gda" sends to every peer that way, a check of that
+    path on one node."""
 
     chunk_bytes: int = 1 << 20
     slots: int = 2
@@ -151,9 +154,9 @@ class Config:
         c.slots = self.slots
         c.channels = self.channels
         c.timeout_ms = self.timeout_ms
-        transports = {"lsa": _C.Transport.LSA, "sdma": _C.Transport.SDMA}
+        transports = {"lsa": _C.Transport.LSA, "sdma": _C.Transport.SDMA, "gda": _C.Transport.GDA}
         if self.transport not in transports:
-            raise ValueError(f"transport is 'lsa' or 'sdma', not {self.transport!r}")
+            raise ValueError(f"transport is 'lsa', 'sdma' or 'gda', not {self.transport!r}")
         c.transport = transports[self.transport]
         return c
 
