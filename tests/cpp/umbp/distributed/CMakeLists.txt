@@ -434,6 +434,18 @@ target_link_libraries(
   PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
           gtest_main)
 
+# What local copies of remote ranged reads cost and buy under each
+# ranged_locality mode: distinct keys two full pools keep, and pulls or bytes
+# per key when several readers want the same remote key.  Standalone
+# executable, not a CTest target.
+add_executable(bench_umbp_ranged_locality bench_ranged_locality.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(bench_umbp_ranged_locality PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  bench_umbp_ranged_locality PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                                     ${_TEST_GRPCPP_LIB})
+
 # Standalone-process ranged wire bench: what a layer-wise restore costs over
 # the unix socket, isolated from the GPU end-to-end harness that can only show
 # it diluted.  Host only -- no GPU, RDMA or hugepages -- so it runs anywhere.
