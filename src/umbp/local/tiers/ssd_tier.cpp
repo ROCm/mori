@@ -1250,6 +1250,10 @@ std::pair<size_t, size_t> SSDTier::Capacity() const {
   return index_.Capacity();
 }
 
+std::optional<uint64_t> SSDTier::WriteFootprint(size_t key_len, size_t value_size) const {
+  return segment::RecordBytes(key_len, value_size);
+}
+
 TierSpaceStats SSDTier::SpaceStats() const {
   TierSpaceStats out;
   {

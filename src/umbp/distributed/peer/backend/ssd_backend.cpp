@@ -29,7 +29,6 @@
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp/distributed/master/master_metrics.h"
-#include "umbp/local/tiers/segment/segment_format.h"
 
 namespace mori::umbp {
 
@@ -414,7 +413,10 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
   // what cannot land on the disk as it is now: kFailedNoSpace keeps a demotion
   // retryable while the reclaim catches up, and a put tries elsewhere.  Only a
   // first filter (concurrent allocations are not counted); commit admission
-  // stays the rule.
+  // stays the rule.  The footprint comes from the tier: a tier that does not
+  // report one (SPDK allocates aligned value bytes, not file records) is left
+  // to commit admission.  An entry is charged to the batch only once it holds
+  // its staging, so one refused for staging takes no disk budget.
   const uint64_t disk_now = static_cast<uint64_t>(disk_used);
   uint64_t admitted = 0;
 
@@ -450,9 +452,11 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
       out.outcome = AllocateOutcome::kSuccessAlreadyExists;
       continue;
     }
-    const uint64_t on_disk =
-        records[i] ? 0 : segment::RecordBytes(req.key.size(), static_cast<size_t>(req.size));
-    if (!records[i] && disk_now + admitted + on_disk > ssd_capacity) {
+    const std::optional<uint64_t> footprint =
+        records[i] ? std::nullopt
+                   : ssd_->WriteFootprint(req.key.size(), static_cast<size_t>(req.size));
+    const uint64_t on_disk = footprint.value_or(0);
+    if (footprint && disk_now + admitted + on_disk > ssd_capacity) {
       const uint64_t n = disk_full_rejects_.fetch_add(1, std::memory_order_relaxed) + 1;
       if (n <= 16 || n % 10000 == 0) {
         MORI_UMBP_WARN(
@@ -463,7 +467,6 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
       out.outcome = AllocateOutcome::kFailedNoSpace;
       continue;
     }
-    admitted += on_disk;
     if (records[i]) {
       const RecordLocation& loc = records[i]->location;
       const uint64_t slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
@@ -494,6 +497,7 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
       out.outcome = AllocateOutcome::kFailedNoSpace;
       continue;
     }
+    admitted += on_disk;
 
     const uint64_t slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
     pending_.emplace(slot_id,

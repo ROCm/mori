@@ -109,6 +109,7 @@ class SSDTier : public TierBackend {
                           std::chrono::milliseconds grace) override;
 
   TierSpaceStats SpaceStats() const override;
+  std::optional<uint64_t> WriteFootprint(size_t key_len, size_t value_size) const override;
   // Segment size in effect: ssd.segment_size_bytes, capped for a small tier.
   uint64_t segment_size() const { return segment_size_; }
   std::optional<RecordLocation> LocateRecord(const std::string& key) override;

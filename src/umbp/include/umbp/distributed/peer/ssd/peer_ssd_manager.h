@@ -146,6 +146,10 @@ class PeerSsdManager {
   // Forwards to the tier: see TierBackend::SetRetiredFileHook.
   void SetRetiredFileHook(std::function<void(int fd)> on_close, std::chrono::milliseconds grace);
   TierSpaceStats SpaceStats() const { return backend_ ? backend_->SpaceStats() : TierSpaceStats{}; }
+  // The backend's on-device bytes for one write; nullopt when it does not say.
+  std::optional<uint64_t> WriteFootprint(size_t key_len, size_t value_size) const {
+    return backend_ ? backend_->WriteFootprint(key_len, value_size) : std::nullopt;
+  }
 
   // Distributed Clear: drop the logical owned-location map + undrained events,
   // then delete the physical SSD bytes (a user Clear means the cache is no
