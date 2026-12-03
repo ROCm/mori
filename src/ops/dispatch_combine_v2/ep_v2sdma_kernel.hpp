@@ -56,9 +56,15 @@
 #define MORI_V2SDMA_FOLD 0
 #endif
 // Two queues per peer link, q and q ^ 1, used only when they sit on different engines on every
-// rank (ccoSdmaContext.sdmaPairedEngines), from a round hint:
+// rank (ccoSdmaContext.sdmaPairedEngines), from a round hint. Not on gfx942: one engine fills a
+// link there, and the second queue's posts and trigger only cost (MI300X: +1..6% at 512-3072).
+#if defined(__gfx942__)
+#define MORI_V2SDMA_TWO_ENGINES 0
+#else
+#define MORI_V2SDMA_TWO_ENGINES 1
+#endif
 #ifndef MORI_V2SDMA_DUAL
-#define MORI_V2SDMA_DUAL 1  // dispatch: runs r with r % 16 < DUAL_B on q ^ 1
+#define MORI_V2SDMA_DUAL MORI_V2SDMA_TWO_ENGINES  // dispatch: runs r % 16 < DUAL_B on q ^ 1
 #endif
 #ifndef MORI_V2SDMA_DUAL_MIN
 #define MORI_V2SDMA_DUAL_MIN 512
@@ -67,13 +73,13 @@
 #define MORI_V2SDMA_DUAL_B 6
 #endif
 #ifndef MORI_V2SDMA_FIELDQ
-#define MORI_V2SDMA_FIELDQ 1  // dispatch: field rows + count on q ^ 1, ahead of the runs
+#define MORI_V2SDMA_FIELDQ MORI_V2SDMA_TWO_ENGINES  // dispatch: fields + count on q ^ 1
 #endif
 #ifndef MORI_V2SDMA_FIELDQ_MIN
 #define MORI_V2SDMA_FIELDQ_MIN 512
 #endif
 #ifndef MORI_V2SDMA_CDUAL
-#define MORI_V2SDMA_CDUAL 1  // combine: each peer's rows split over q and q ^ 1
+#define MORI_V2SDMA_CDUAL MORI_V2SDMA_TWO_ENGINES  // combine: rows split over q and q ^ 1
 #endif
 #ifndef MORI_V2SDMA_CDUAL_MIN
 #define MORI_V2SDMA_CDUAL_MIN 512
