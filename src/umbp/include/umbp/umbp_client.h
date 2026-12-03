@@ -161,8 +161,9 @@ class IUMBPClient {
   virtual size_t BatchTouch(const std::vector<std::string>& /*keys*/) { return 0; }
 
   /// Drop objects the caller knows it will never read again, so they stop
-  /// taking capacity from ones it will: every copy on this node's media, and
-  /// only without a master, whose index would still name them.  Best effort:
+  /// taking capacity from ones it will: every copy on this node's media.
+  /// With a master, in every eviction mode, the drops reach its index before
+  /// this returns, so the key can be put again at once.  Best effort:
   /// a copy under a read lease or pin, or moving between tiers right now, is
   /// kept and left to eviction.  Returns the keys that had a copy freed, for
   /// monitoring: 0 where unsupported, or from an older server.
