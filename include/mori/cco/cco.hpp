@@ -35,6 +35,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "mori/utils/spin_diag.hpp"
+
 // HIP/host compatibility shim — keeps this header self-contained (no
 // <hip/hip_runtime.h>). Device/kernel TUs use clang AMDGCN builtins directly;
 // __device__/__host__ are #ifndef-guarded attribute macros so the header
@@ -1496,6 +1498,80 @@ static_assert(sizeof(CCO_SDMA_PKT_COPY_BROADCAST) == 9 * sizeof(uint32_t),
 constexpr uint32_t CCO_SDMA_QUEUE_SIZE = 256 * 1024;  // 256KB
 // Top bit of committedWptr: a commit owns the doorbell while it is set.
 constexpr uint64_t CCO_SDMA_RINGING = 1ull << 63;
+
+// The engine stops for good at a WRITE_LINEAR header that sits just below a 2^32 multiple of the
+// 64-bit ring pointer once the doorbell has moved past that multiple (MI355X: WRITE32/WRITE64 at
+// 2^32 - 4 .. -156, doorbell at 2^32 + 8 .. +256; ringing again never woke it; COPY packets there
+// were fine). AsyncLL's count, epoch and mode words are such WRITEs, always in small reservations.
+// So a reservation of 1..CCO_SDMA_ZONE_MOVE_MAX bytes that would reach into the last
+// CCO_SDMA_WRITE_ZONE bytes below a 2^32 multiple starts at the multiple instead, behind one NOP
+// packet. Larger reservations (COPY rows) stay where they are, so the pad plus the move always fits
+// the ring: WRITE packets belong in reservations of at most CCO_SDMA_ZONE_MOVE_MAX bytes, and an
+// Aggregate batch must leave CCO_SDMA_WRITE_ZONE + CCO_SDMA_ZONE_MOVE_MAX bytes of the ring free.
+// Once per 4 GiB a queue moves. gfx12.5 posts no WRITEs and keeps it off; 0 turns it off.
+#ifndef CCO_SDMA_WRITE_ZONE
+#if defined(CCO_GFX125X)
+#define CCO_SDMA_WRITE_ZONE 0
+#else
+#define CCO_SDMA_WRITE_ZONE 1024
+#endif
+#endif
+#ifndef CCO_SDMA_ZONE_MOVE_MAX
+#define CCO_SDMA_ZONE_MOVE_MAX (32 * 1024)
+#endif
+static_assert(CCO_SDMA_WRITE_ZONE % 4 == 0 && CCO_SDMA_ZONE_MOVE_MAX % 4 == 0 &&
+                  CCO_SDMA_WRITE_ZONE + CCO_SDMA_ZONE_MOVE_MAX <= 65536,
+              "the zone and the move are dword aligned, and a pad is one NOP packet");
+
+// Where a reservation of `bytes` made at `cur` goes: `base`, and `padStart` (0 = none) when it is
+// moved to the next 2^32 multiple behind a pad over [padStart, base).
+struct ccoSdmaZonePlacement {
+  uint64_t base;
+  uint64_t padStart;
+};
+__host__ __device__ constexpr ccoSdmaZonePlacement ccoSdmaZonePlace(uint64_t cur, uint64_t bytes) {
+  if (CCO_SDMA_WRITE_ZONE == 0 || bytes == 0 || bytes > CCO_SDMA_ZONE_MOVE_MAX) return {cur, 0};
+  const uint64_t next = (cur | 0xffffffffull) + 1;  // the 2^32 multiple above cur
+  if (cur + bytes > next - CCO_SDMA_WRITE_ZONE) return {next, cur};
+  return {cur, 0};
+}
+// The commit-chain position a reservation at `base` waits for: a moved one (the only kind that
+// starts on a 2^32 multiple) follows its pad, recorded in `padWord`; anything else follows `base`.
+__host__ __device__ constexpr uint64_t ccoSdmaChainStart(uint64_t base, uint64_t padWord) {
+  if (CCO_SDMA_WRITE_ZONE != 0 && base != 0 && (base & 0xffffffffull) == 0 && padWord < base &&
+      base - padWord <= CCO_SDMA_WRITE_ZONE + CCO_SDMA_ZONE_MOVE_MAX)
+    return padWord;
+  return base;
+}
+// Header of a NOP packet `dwords` long: its COUNT skips the dwords behind the header.
+__host__ __device__ constexpr uint32_t ccoSdmaNopHeader(uint64_t dwords) {
+  return static_cast<uint32_t>(dwords - 1) << 16;  // SDMA_OP_NOP (0), sub_op 0, COUNT
+}
+#if CCO_SDMA_WRITE_ZONE == 1024 && CCO_SDMA_ZONE_MOVE_MAX == 32 * 1024
+namespace ccoSdmaZoneChecks {  // the placement rules, checked at every compile
+constexpr uint64_t M = 1ull << 32;
+// The zone's edge: ending at M - 1024 stays, 4 bytes further moves, and the pad covers the gap.
+static_assert(ccoSdmaZonePlace(M - 1024 - 60, 60).padStart == 0);
+static_assert(ccoSdmaZonePlace(M - 1024 - 56, 60).base == M &&
+              ccoSdmaZonePlace(M - 1024 - 56, 60).padStart == M - 1024 - 56);
+// Inside the zone, and right on the multiple (a reservation there is the moved one's successor).
+static_assert(ccoSdmaZonePlace(M - 4, 36).base == M && ccoSdmaZonePlace(M, 36).padStart == 0);
+// Only 1..CCO_SDMA_ZONE_MOVE_MAX bytes move; larger (COPY rows) and empty reservations stay.
+static_assert(ccoSdmaZonePlace(M - 32 * 1024, 32 * 1024).base == M);
+static_assert(ccoSdmaZonePlace(M - 32 * 1024 - 4, 32 * 1024 + 4).padStart == 0);
+static_assert(ccoSdmaZonePlace(M - 100, 0).padStart == 0);
+// Every multiple, not just the first.
+static_assert(ccoSdmaZonePlace(2 * M - 100, 60).base == 2 * M &&
+              ccoSdmaZonePlace(3 * M - 100, 60).base == 3 * M);
+// The chain resumes at a fresh pad; a stale or empty record, or a base off a multiple, follows base.
+static_assert(ccoSdmaChainStart(M, M - 600) == M - 600);
+static_assert(ccoSdmaChainStart(2 * M, M - 600) == 2 * M && ccoSdmaChainStart(M, 0) == M);
+static_assert(ccoSdmaChainStart(M + 64, M - 600) == M + 64);
+// The largest pad is one NOP packet.
+static_assert(ccoSdmaNopHeader((1024 + 32 * 1024) / 4) == ((1024 + 32 * 1024) / 4 - 1) << 16 &&
+              (1024 + 32 * 1024) / 4 - 1 <= 0x3fff);
+}  // namespace ccoSdmaZoneChecks
+#endif
 constexpr int CCO_SDMA_MAX_RETRIES = 1 << 30;
 // Bound the spin loops and trap on a suspected deadlock. Off by default
 // (including under JIT, which does not define NDEBUG) to keep SGPRs down.
@@ -1660,22 +1736,88 @@ struct ccoSdmaQueueDeviceHandle {
     if constexpr (CCO_SDMA_BREAK_ON_RETRIES) {
       if (slotBytes >= CCO_SDMA_QUEUE_SIZE) __builtin_trap();  // can never fit
     }
-    uint64_t base = __hip_atomic_fetch_add(impl::global(cachedWptr), slotBytes, __ATOMIC_RELAXED,
-                                           __HIP_MEMORY_SCOPE_AGENT);
-    if (!CanWriteUpto(base + slotBytes, cachedHwReadIndex)) {
+    uint64_t base;
+    uint64_t end;
+    uint64_t padStart = 0;  // nonzero: [padStart, base) is a NOP pad over a write zone
+    if constexpr (CCO_SDMA_WRITE_ZONE == 0) {
+      base = __hip_atomic_fetch_add(impl::global(cachedWptr), slotBytes, __ATOMIC_RELAXED,
+                                    __HIP_MEMORY_SCOPE_AGENT);
+      end = base + slotBytes;
+    } else {
+      // Far below the next 2^32 multiple no reservation can reach its zone: one fetch_add. Near
+      // it, a CAS places the reservation (ccoSdmaZonePlace). The slack dwarfs what concurrent
+      // reservations can add between the load and the fetch_add.
+      constexpr uint64_t kZoneSlack = 16ull << 20;
+      const uint64_t seen = __hip_atomic_load(impl::global(cachedWptr), __ATOMIC_RELAXED,
+                                              __HIP_MEMORY_SCOPE_AGENT);
+      if ((seen & 0xffffffffull) < (1ull << 32) - kZoneSlack) {
+        base = __hip_atomic_fetch_add(impl::global(cachedWptr), slotBytes, __ATOMIC_RELAXED,
+                                      __HIP_MEMORY_SCOPE_AGENT);
+        end = base + slotBytes;
+        if constexpr (CCO_SDMA_BREAK_ON_RETRIES) {
+          if (ccoSdmaZonePlace(base, slotBytes).padStart != 0) __builtin_trap();  // slack overrun
+        }
+      } else {
+        uint64_t cur = seen;
+        for (;;) {
+          const ccoSdmaZonePlacement at = ccoSdmaZonePlace(cur, slotBytes);
+          end = at.base + slotBytes;
+          if (__hip_atomic_compare_exchange_weak(impl::global(cachedWptr), &cur, end,
+                                                 __ATOMIC_RELAXED, __ATOMIC_RELAXED,
+                                                 __HIP_MEMORY_SCOPE_AGENT)) {
+            base = at.base;
+            padStart = at.padStart;
+            break;
+          }
+        }
+      }
+    }
+    if (!CanWriteUpto(end, cachedHwReadIndex)) {
       [[maybe_unused]] int retries = 0;
+      MORI_SPIN_DIAG_DECL(spinDiag);
       do {
         cachedHwReadIndex =
             __hip_atomic_load(impl::global(rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        MORI_SPIN_DIAG_TICK(spinDiag, "sdma-ring-full q=%p want=%llu rptr=%llu", (void*)queueBuf,
+                            (unsigned long long)end, (unsigned long long)cachedHwReadIndex);
         if constexpr (CCO_SDMA_BREAK_ON_RETRIES) {
           if (retries++ == CCO_SDMA_MAX_RETRIES) {
             __builtin_trap();
             break;
           }
         }
-      } while (!CanWriteUpto(base + slotBytes, cachedHwReadIndex));
+      } while (!CanWriteUpto(end, cachedHwReadIndex));
       __hip_atomic_store(impl::global(&shared->cachedHwReadIndex), cachedHwReadIndex,
                          __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    if (padStart) {
+      // One NOP packet over [padStart, base), its body zeroed (stale packets of an earlier lap
+      // otherwise), then where the commit chain resumes (ChainStart), all published here.
+      auto ring = impl::global(queueBuf);
+      constexpr uint64_t kRingDwords = CCO_SDMA_QUEUE_SIZE / sizeof(uint32_t);
+      const uint64_t d0 = padStart / sizeof(uint32_t);
+      const uint64_t dwords = (base - padStart) / sizeof(uint32_t);
+      for (uint64_t d = 1; d < dwords; ++d) ring[(d0 + d) & (kRingDwords - 1)] = 0u;
+      ring[d0 & (kRingDwords - 1)] = ccoSdmaNopHeader(dwords);
+      __hip_atomic_store(impl::global(cachedWptr) + 1, padStart, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_AGENT);
+      ccoSdmaPublishStores();
+#if MORI_SPIN_DIAG && defined(__HIP_DEVICE_COMPILE__)
+      printf("[mori-spin] sdma-pad-2^32 q=%p pad=%lld base=%llu\n", (void*)queueBuf,
+             (long long)padStart - (long long)base, (unsigned long long)base);
+#endif
+    }
+    return base;
+  }
+
+  // The commit-chain position a submit of a reservation at `base` waits for (ccoSdmaChainStart):
+  // the pad's start for one ReserveSlot moved to a 2^32 multiple, else `base`.
+  __device__ __forceinline__ uint64_t ChainStart(uint64_t base) const {
+    if constexpr (CCO_SDMA_WRITE_ZONE != 0) {
+      if (base != 0 && (base & 0xffffffffull) == 0)
+        return ccoSdmaChainStart(base, __hip_atomic_load(impl::global(cachedWptr) + 1,
+                                                         __ATOMIC_RELAXED,
+                                                         __HIP_MEMORY_SCOPE_AGENT));
     }
     return base;
   }
@@ -1685,9 +1827,18 @@ struct ccoSdmaQueueDeviceHandle {
     // s_waitcnt(0) publishes the packet dwords before the doorbell; the three
     // stores below rely on landing in order, unlike upstream anvil_device.hpp.
     [[maybe_unused]] int retries = 0;
+    // A moved reservation follows its NOP pad, and this doorbell covers both.
+    const uint64_t prev = ChainStart(base);
+    MORI_SPIN_DIAG_DECL(spinDiag);
     while (__hip_atomic_load(impl::global(committedWptr), __ATOMIC_RELAXED,
-                             __HIP_MEMORY_SCOPE_AGENT) != base) {
+                             __HIP_MEMORY_SCOPE_AGENT) != prev) {
       __builtin_amdgcn_s_sleep(1);
+      MORI_SPIN_DIAG_TICK(spinDiag,
+                          "sdma-chain q=%p base=%llu prev=%llu committed=%llu cached=%llu rptr=%llu",
+                          (void*)queueBuf, (unsigned long long)base, (unsigned long long)prev,
+                          (unsigned long long)*impl::global(committedWptr),
+                          (unsigned long long)*impl::global(cachedWptr),
+                          (unsigned long long)*impl::global(rptr));
       if constexpr (CCO_SDMA_BREAK_ON_RETRIES) {
         if (retries++ == CCO_SDMA_MAX_RETRIES) {
           __builtin_trap();  // submitPacket: retry limit exceeded
@@ -2152,13 +2303,16 @@ inline __device__ void ccoSdmaPutGrouped(ccoSdmaQueueDeviceHandle* shared, void*
 __device__ inline void ccoSdmaPublishInChainOrder(const ccoSdmaQueueDeviceHandle& handle,
                                                   uint64_t base, uint64_t pendingWptr) {
   const unsigned myLane = impl::waveLaneId();
+  // A moved reservation follows its NOP pad (ChainStart), as in submitPacket.
+  const uint64_t prev = handle.ChainStart(base);
   // Uniform loop: `left` is a ballot result, identical in every lane.
   uint64_t left = impl::waveBallot(true);
   [[maybe_unused]] int retries = 0;
+  MORI_SPIN_DIAG_DECL(spinDiag);
   while (left) {
     const bool ready = ((left >> myLane) & 1ull) &&
                        __hip_atomic_load(impl::global(handle.committedWptr), __ATOMIC_RELAXED,
-                                         __HIP_MEMORY_SCOPE_AGENT) == base;
+                                         __HIP_MEMORY_SCOPE_AGENT) == prev;
     const uint64_t go = impl::waveBallot(ready);
     if (ready) {
       // Same publish order as submitPacket: packet dwords, then wptr and the
@@ -2176,6 +2330,11 @@ __device__ inline void ccoSdmaPublishInChainOrder(const ccoSdmaQueueDeviceHandle
     left &= ~go;
     if (left) {
       __builtin_amdgcn_s_sleep(1);
+      if ((left >> myLane) & 1ull)
+        MORI_SPIN_DIAG_TICK(spinDiag, "sdma-chain-mq q=%p base=%llu prev=%llu committed=%llu",
+                            (void*)handle.queueBuf, (unsigned long long)base,
+                            (unsigned long long)prev,
+                            (unsigned long long)*impl::global(handle.committedWptr));
       if constexpr (CCO_SDMA_BREAK_ON_RETRIES) {
         if (retries++ == CCO_SDMA_MAX_RETRIES) {
           __builtin_trap();  // multi-queue publish: retry limit exceeded
@@ -2457,9 +2616,37 @@ inline __device__ void ccoSdmaDrainQueue(ccoSdmaQueueDeviceHandle& handle) {
       __builtin_trap();  // un-committed Aggregate puts: call commit() first
     }
   }
+  MORI_SPIN_DIAG_DECL(spinDiag);
+#if MORI_SPIN_DIAG && defined(__HIP_DEVICE_COMPILE__)
+  bool ringDumped = false;
+#endif
   while (__hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) <
          target) {
     __builtin_amdgcn_s_sleep(1);
+#if MORI_SPIN_DIAG && defined(__HIP_DEVICE_COMPILE__)
+    if (!ringDumped && spinDiag.t0 && wall_clock64() - spinDiag.t0 > 150000000ull) {
+      ringDumped = true;
+      // The packets around the stop: 48 dwords from rptr - 64 bytes, 8 per line.
+      const uint64_t r = *impl::global(handle.rptr);
+      auto ring = impl::global(handle.queueBuf);
+      const uint64_t d0 = r / sizeof(uint32_t) - 16;
+      for (int line = 0; line < 6; ++line) {
+        const uint64_t d = d0 + line * 8;
+        auto w = [&](int i) { return ring[(d + i) & (CCO_SDMA_RING_DWORDS - 1)]; };
+        printf("[mori-spin] sdma-ring q=%p at=%lld %08x %08x %08x %08x %08x %08x %08x %08x\n",
+               (void*)handle.queueBuf,
+               (long long)(d * 4) - (long long)((d * 4 + (1ull << 31)) & ~0xffffffffull), w(0), w(1),
+               w(2), w(3), w(4), w(5), w(6), w(7));
+      }
+    }
+#endif
+    MORI_SPIN_DIAG_TICK(spinDiag,
+                        "sdma-drain q=%p target=%llu rptr=%llu wptr=%llu committed=%llu cached=%llu",
+                        (void*)handle.queueBuf, (unsigned long long)target,
+                        (unsigned long long)*impl::global(handle.rptr),
+                        (unsigned long long)*impl::global(handle.wptr),
+                        (unsigned long long)*impl::global(handle.committedWptr),
+                        (unsigned long long)*impl::global(handle.cachedWptr));
   }
 }
 

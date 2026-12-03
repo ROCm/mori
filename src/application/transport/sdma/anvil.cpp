@@ -30,6 +30,7 @@
 #include "mori/application/transport/sdma/anvil.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -232,6 +233,48 @@ uint32_t hsakmtNodeForKfdNode(int node) {
 
 }  // namespace
 
+// Test hook, MORI_SDMA_TEST_START=<bytes>: before the device handle is built, run the engine
+// through NOP packets from the host until the queue's 64-bit read and write pointers reach
+// <bytes>, so device traffic reaches the next 2^32 multiple within seconds (cco.hpp's write zone).
+// The host rings the doorbell with one 64-bit store per lap, as ROCr does. Any failure exits.
+static void fastForwardForTest(HsaQueueResource& q, void* ring) {
+  const char* env = std::getenv("MORI_SDMA_TEST_START");
+  if (env == nullptr || *env == '\0') return;
+  char* endp = nullptr;
+  errno = 0;
+  const uint64_t target = std::strtoull(env, &endp, 0) & ~3ull;
+  if (errno != 0 || endp == env || *endp != '\0') {
+    MORI_APP_ERROR("MORI_SDMA_TEST_START={} is not a byte count", env);
+    std::exit(EXIT_FAILURE);
+  }
+  volatile uint64_t* wptr = reinterpret_cast<volatile uint64_t*>(q.Queue_write_ptr_aql);
+  volatile uint64_t* rptr = reinterpret_cast<volatile uint64_t*>(q.Queue_read_ptr_aql);
+  volatile uint64_t* doorbell = reinterpret_cast<volatile uint64_t*>(q.Queue_DoorBell_aql);
+  // One NOP packet per lap of at most 64 KiB: a header at the lap's start whose COUNT skips the
+  // rest of the lap (as amdgpu pads), so any target works and a lap is a single packet.
+  constexpr uint64_t kLap = 65536;
+  constexpr uint64_t kRingDwords = SDMA_QUEUE_SIZE / sizeof(uint32_t);
+  uint64_t at = *wptr;
+  while (at < target) {
+    const uint64_t next = std::min(target, at + kLap - (at % kLap));
+    static_assert(kLap / 4 - 1 <= 0x3fff && SDMA_QUEUE_SIZE % kLap == 0, "a lap is one NOP packet");
+    static_cast<uint32_t*>(ring)[(at / 4) % kRingDwords] =
+        static_cast<uint32_t>((next - at) / 4 - 1) << 16;  // SDMA_OP_NOP, COUNT
+    *wptr = next;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *doorbell = next;
+    for (uint64_t spin = 0; *rptr < next; ++spin) {
+      if (spin == (1ull << 30)) {
+        MORI_APP_ERROR("SDMA test fast-forward stuck: rptr {} wptr {}", (uint64_t)*rptr, next);
+        std::exit(EXIT_FAILURE);
+      }
+    }
+    at = next;
+  }
+  MORI_APP_WARN("SDMA test fast-forward: queue {} at rptr {} wptr {}", q.QueueId, (uint64_t)*rptr,
+                (uint64_t)*wptr);
+}
+
 SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) {
   // Allocate SDMA queue buffer on device side, requires ExecuteAccess
   HsaMemFlags memFlags = {};
@@ -258,11 +301,13 @@ SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) {
                            engineId, queueBuffer_, SDMA_QUEUE_SIZE, nullptr, &queue_),
       "Failed");
 
+  fastForwardForTest(queue_, queueBuffer_);
   // Populate Device Handle
   // TODO uncached
   CHECK_HIP_ERROR(hipMalloc(&deviceHandle_, sizeof(SdmaQueueDeviceHandle)));
+  // cachedWptr_[1]: where the last NOP pad over a write zone starts (cco.hpp, ReserveSlot).
   CHECK_HIP_ERROR(
-      hipExtMallocWithFlags((void**)&cachedWptr_, sizeof(uint64_t), hipDeviceMallocUncached));
+      hipExtMallocWithFlags((void**)&cachedWptr_, 2 * sizeof(uint64_t), hipDeviceMallocUncached));
   CHECK_HIP_ERROR(
       hipExtMallocWithFlags((void**)&committedWptr_, sizeof(uint64_t), hipDeviceMallocUncached));
 
@@ -280,7 +325,8 @@ SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) {
 
   CHECK_HIP_ERROR(
       hipMemcpy(deviceHandle_, &handle, sizeof(SdmaQueueDeviceHandle), hipMemcpyHostToDevice));
-  CHECK_HIP_ERROR(hipMemcpy(cachedWptr_, &cachedWptr, sizeof(uint64_t), hipMemcpyHostToDevice));
+  const uint64_t cachedWords[2] = {cachedWptr, 0};
+  CHECK_HIP_ERROR(hipMemcpy(cachedWptr_, cachedWords, sizeof(cachedWords), hipMemcpyHostToDevice));
   CHECK_HIP_ERROR(
       hipMemcpy(committedWptr_, &committedWptr, sizeof(uint64_t), hipMemcpyHostToDevice));
 }
