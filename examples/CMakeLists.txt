@@ -115,6 +115,28 @@ add_executable(sdma_self_copy_test sdma/sdma_self_copy_test.cpp)
 target_link_libraries(sdma_self_copy_test mori_collective mori_shmem hip::host
                       hip::device)
 
+# Unified runtime-configurable benchmark for all XLA collectives (reduce_scatter,
+# all_reduce, all_gather, all_to_all, collective_permute). Links the CCO-backed
+# facade (no shmem dependency). Selects collective/dtype/op/mode/logS at runtime.
+add_executable(collectives_benchmark collective/XLA/collectives_benchmark.cpp)
+# The facade header now sub-allocates via mori::application::HeapVAManager, which
+# this TU references directly. libmori_cco.so absorbs mori_application_static with
+# hidden visibility, so link the static archive here to resolve those symbols in
+# the executable (mirrors how XLA's Bazel target compiles mori_application in).
+target_link_libraries(collectives_benchmark mori_application_static mori_cco hip::host hip::device)
+# Print per-kernel resource usage (VGPRs / SGPRs / LDS / spills / occupancy) as
+# compiler remarks during the normal build of this TU.
+target_compile_options(collectives_benchmark PRIVATE -Rpass-analysis=kernel-resource-usage)
+
+# Same benchmark with the push-kernel phase timing compiled in (MORI_PUSH_TIMING,
+# see XLA/push_timing.hpp). Opt-in through the configure environment, since
+# setup.py does not forward arbitrary -D options.
+if(DEFINED ENV{MORI_PUSH_TIMING_BENCH})
+  add_executable(collectives_benchmark_timing collective/XLA/collectives_benchmark.cpp)
+  target_link_libraries(collectives_benchmark_timing mori_cco hip::host hip::device)
+  target_compile_definitions(collectives_benchmark_timing PRIVATE MORI_PUSH_TIMING=1)
+endif()
+
 # Find MPI package (required by intra-node examples)
 find_package(MPI REQUIRED)
 
