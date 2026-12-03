@@ -1392,9 +1392,10 @@ int ccoMemFree(ccoComm* comm, void* ptr) {
 /*                         ccoWindowRegister (ptr)                         */
 /* ========================================================================== */
 
-// Collective: register wh's RDMA MR, Allgather rkeys, publish lkey/rkeys into its device struct.
+// Collective: register wh's RDMA MR, Allgather rkeys, publish lkey/rkeys into its device struct
+// with copies on `stream` (null: the null stream), and wait for them.
 static int CcoWindowRegisterMr(ccoComm* comm, ccoWindowHost* wh, bool isFabric, int shareFd,
-                               size_t dataOffset) {
+                               size_t dataOffset, hipStream_t stream) {
   uint32_t lkey = 0;
   uint32_t localRkey = 0;
   uint32_t iovaBias = 0;
@@ -1436,11 +1437,13 @@ static int CcoWindowRegisterMr(ccoComm* comm, ccoWindowHost* wh, bool isFabric, 
   peerRkeys[comm->rank] = localRkey;
   comm->bootNet->Allgather(&localRkey, peerRkeys.data(), sizeof(uint32_t));
 
-  CCO_HIP_TRY(hipMemcpy(wh->peerRkeys_gpu, peerRkeys.data(), sizeof(uint32_t) * comm->worldSize,
-                        hipMemcpyHostToDevice));
-  CCO_HIP_TRY(hipMemcpy(&wh->devPtr->ibgdaWin.lkey, &lkey, sizeof(lkey), hipMemcpyHostToDevice));
-  CCO_HIP_TRY(hipMemcpy(&wh->devPtr->ibgdaWin.iovaBias, &iovaBias, sizeof(iovaBias),
-                        hipMemcpyHostToDevice));
+  CCO_HIP_TRY(hipMemcpyAsync(wh->peerRkeys_gpu, peerRkeys.data(),
+                             sizeof(uint32_t) * comm->worldSize, hipMemcpyHostToDevice, stream));
+  CCO_HIP_TRY(hipMemcpyAsync(&wh->devPtr->ibgdaWin.lkey, &lkey, sizeof(lkey), hipMemcpyHostToDevice,
+                             stream));
+  CCO_HIP_TRY(hipMemcpyAsync(&wh->devPtr->ibgdaWin.iovaBias, &iovaBias, sizeof(iovaBias),
+                             hipMemcpyHostToDevice, stream));
+  CCO_HIP_TRY(hipStreamSynchronize(stream));
 
   MORI_SHMEM_INFO("ccoWindowRegister: rank={} win={} lkey={}", comm->rank, (void*)wh->devPtr, lkey);
   for (int pe = 0; pe < comm->worldSize; pe++) {
@@ -1450,6 +1453,11 @@ static int CcoWindowRegisterMr(ccoComm* comm, ccoWindowHost* wh, bool isFabric, 
 }
 
 int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin) {
+  return ccoWindowRegister(comm, ptr, size, /*stream=*/nullptr, outWin);
+}
+
+int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, hipStream_t stream,
+                      ccoWindow_t* outWin) {
   // Names this register's socket rendezvous; slot offsets differ across ranks once frees diverge.
   const uint64_t windowSeq = comm->windowSeq++;
   auto it = comm->allocTable.find(ptr);
@@ -1736,8 +1744,9 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
   };
 
   // lkey/rkeys stay 0 until CcoWindowRegisterMr fills them in.
+  // The window's device structs are set up on `stream`, so a caller's stream order holds.
   if (!CCO_HIP_OK(hipMalloc(&peerRkeys_gpu, sizeof(uint32_t) * worldSize)) ||
-      !CCO_HIP_OK(hipMemset(peerRkeys_gpu, 0, sizeof(uint32_t) * worldSize)))
+      !CCO_HIP_OK(hipMemsetAsync(peerRkeys_gpu, 0, sizeof(uint32_t) * worldSize, stream)))
     return fail();
 
   ccoWindowDevice hostShadow = {};
@@ -1747,7 +1756,9 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
   hostShadow.ibgdaWin.peerRkeys = peerRkeys_gpu;
 
   if (!CCO_HIP_OK(hipMalloc(&devPtr, sizeof(ccoWindowDevice))) ||
-      !CCO_HIP_OK(hipMemcpy(devPtr, &hostShadow, sizeof(ccoWindowDevice), hipMemcpyHostToDevice)))
+      !CCO_HIP_OK(hipMemcpyAsync(devPtr, &hostShadow, sizeof(ccoWindowDevice),
+                                 hipMemcpyHostToDevice, stream)) ||
+      !CCO_HIP_OK(hipStreamSynchronize(stream)))
     return fail();
 
   auto wh = std::make_unique<ccoWindowHost>();
@@ -1757,7 +1768,7 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
   wh->peerRkeys_gpu = peerRkeys_gpu;
 
   if (comm->windowMrsEnabled &&
-      CcoWindowRegisterMr(comm, wh.get(), useFabric, meta.shareFd, dataOffset) != 0) {
+      CcoWindowRegisterMr(comm, wh.get(), useFabric, meta.shareFd, dataOffset, stream) != 0) {
     application::RdmaDeviceContext* rdmaDevCtx = comm->ctx->GetRdmaDeviceContext();
     if (rdmaDevCtx) rdmaDevCtx->DeregisterRdmaMemoryRegion(localPtr);
     return fail();
@@ -1810,11 +1821,16 @@ int ccoWindowRegister(ccoComm* comm, size_t size, ccoWindow_t* outWin, void** lo
 // the same as Overload A: WindowDeregister → MemFree(localPtr).
 int ccoWindowRegister(ccoComm* comm, void* externalPtr, size_t size, ccoWindow_t* outWin,
                       void** localPtr) {
+  return ccoWindowRegister(comm, externalPtr, size, /*stream=*/nullptr, outWin, localPtr);
+}
+
+int ccoWindowRegister(ccoComm* comm, void* externalPtr, size_t size, hipStream_t stream,
+                      ccoWindow_t* outWin, void** localPtr) {
   void* ptr = nullptr;
   int ret = ccoMemImport(comm, externalPtr, size, &ptr);
   if (ret != 0) return ret;
 
-  ret = ccoWindowRegister(comm, ptr, size, outWin);
+  ret = ccoWindowRegister(comm, ptr, size, stream, outWin);
   if (ret != 0) {
     ccoMemFree(comm, ptr);
     return ret;
@@ -2224,7 +2240,8 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
         shareFd = meta.shareFd;
         dataOffset = meta.dataOffset;
       }
-      if (CcoWindowRegisterMr(comm, wh, isFabric, shareFd, dataOffset) != 0) return -1;
+      if (CcoWindowRegisterMr(comm, wh, isFabric, shareFd, dataOffset, /*stream=*/nullptr) != 0)
+        return -1;
     }
   }
 
