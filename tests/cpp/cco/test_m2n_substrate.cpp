@@ -43,8 +43,11 @@
 // The window counters are monotonic and sit in its control area, where
 // readSignal and waitSignal never look. A credit follows the receiver's check
 // of the slot's last chunk, so on SDMA it also proves the engine is done
-// reading that source slot. Every wait is bounded by --timeout-ms and raises
-// the rank's abort flag when it expires.
+// reading that source slot. Every counter wait is bounded by --timeout-ms and
+// raises the rank's abort flag when it expires. CCO has no timed form of
+// ccoGda::wait, ccoGda::flush or ccoSdma::quietQueue: a block that stopped
+// skips the final drains, but a NIC that never completes a put can still hang
+// the in-loop ccoGda::wait.
 //
 // Launch modes (MORI_SOCKET_IFNAME selects the rendezvous interface):
 //   one node, one process per GPU:  test_m2n_substrate [nranks] [flags]
@@ -77,6 +80,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <unistd.h>
 
 #include "cco_test_harness.hpp"
 #include "mori/cco/cco_scale_out.hpp"
@@ -253,11 +258,14 @@ __global__ void __launch_bounds__(kBlockThreads) SenderKernel(Args a) {
       for (uint64_t i = tid; i < a.chunkBytes / sizeof(uint4); i += blockDim.x) d[i] = s[i];
     }
     // Every warp's stores must reach its L2 before the release below writes that
-    // L2 back; __syncthreads() alone does not wait for them.
-    __builtin_amdgcn_s_waitcnt(0);
+    // L2 back; __syncthreads() alone does not wait for them. (gfx12 has no
+    // s_waitcnt; the helper waits on its store counter there.)
+    impl::waitStoresComplete();
     __syncthreads();
     if (tid == 0) {
-      __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+      // __scoped_atomic_* take clang's __MEMORY_SCOPE_* values, not HIP's:
+      // __HIP_MEMORY_SCOPE_SYSTEM is 5, which newer clang reads as cluster scope.
+      __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
       if (path == kPathLsa) {
         uint64_t* ready = reinterpret_cast<uint64_t*>(ccoGetLsaPeerPtr(a.win, dstLsa, readyOff));
         __hip_atomic_fetch_add(ready, uint64_t{1}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -274,10 +282,14 @@ __global__ void __launch_bounds__(kBlockThreads) SenderKernel(Args a) {
       r.chunks = it + 1;
     }
   }
-  if (path == kPathGda && tid < warpSize) gda.flush(dst, ccoCoopWarp{});
+  // The drains have no timeout, so a block that stopped skips them: it has
+  // already failed, and a dead peer or engine would hang it here.
+  if (!sStop) {
+    if (path == kPathGda && tid < warpSize) gda.flush(dst, ccoCoopWarp{});
 #if BUILD_CCO_SDMA
-  if (path == kPathSdma && tid == 0) sdma.quietQueue(dstLsa, ch);
+    if (path == kPathSdma && tid == 0) sdma.quietQueue(dstLsa, ch);
 #endif
+  }
   if (tid == 0) r.endTick = wall_clock64();
 }
 
@@ -314,7 +326,7 @@ __global__ void __launch_bounds__(kBlockThreads) ReceiverKernel(Args a) {
     }
     __syncthreads();
     if (sStop) break;
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 
     uint64_t* chunk =
         reinterpret_cast<uint64_t*>(a.local + ChunkIndex(a, src, ch, k) * a.chunkBytes);
@@ -378,11 +390,21 @@ __global__ void __launch_bounds__(kBlockThreads) ReceiverKernel(Args a) {
       r.chunks = it + 1;
     }
   }
-  if (path == kPathGda && tid < warpSize) gda.flush(src, ccoCoopWarp{});
+  if (path == kPathGda && tid < warpSize && !sStop) gda.flush(src, ccoCoopWarp{});
   if (tid == 0) r.endTick = wall_clock64();
 }
 
 uint64_t RoundUp(uint64_t x, uint64_t to) { return (x + to - 1) / to * to; }
+
+// A rank that fails a collective setup step leaves its peers blocked in the next
+// collective, which has no timeout; in --threads mode they share this process,
+// and under mpirun the job would never end. End the process instead of returning.
+[[noreturn]] void SetupFailed(int rank, const char* what) {
+  fprintf(stderr, "[rank %d] %s failed\n", rank, what);
+  fflush(stdout);
+  fflush(stderr);
+  _exit(1);
+}
 
 }  // namespace
 
@@ -401,6 +423,11 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
             c.pairOnly ? " (--pattern pair needs equal sides)" : "");
     return 1;
   }
+  if (c.missingRank >= nranks || c.lateRank >= nranks) {
+    fprintf(stderr, "[rank %d] --missing-rank / --late-rank must name a rank below %d\n", rank,
+            nranks);
+    return 1;
+  }
   const bool isSender = rank < senders;
   const int peers = c.pairOnly ? 1 : (isSender ? receivers : senders);
   const int blocks = peers * c.channels;
@@ -408,18 +435,19 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   HIP_CHECK(hipDeviceGetAttribute(&numCus, hipDeviceAttributeMultiprocessorCount, dev));
   HIP_CHECK(hipDeviceGetAttribute(&clockKhz, hipDeviceAttributeWallClockRate, dev));
   if (clockKhz <= 0) clockKhz = 100000;
-  // Every block spins on remote progress, so all of them must be resident.
-  if (blocks > numCus) {
-    fprintf(stderr, "[rank %d] %d blocks exceed %d CUs; use fewer channels\n", rank, blocks,
+  // Every block spins on remote progress, so all of them must be resident. The
+  // check uses the larger side on every rank: the checks above run before the
+  // collective ccoCommCreate, and a rank that alone gave up there would leave
+  // the others waiting in the bootstrap until it times out.
+  const int maxBlocks = (c.pairOnly ? 1 : std::max(senders, receivers)) * c.channels;
+  if (maxBlocks > numCus) {
+    fprintf(stderr, "[rank %d] %d blocks exceed %d CUs; use fewer channels\n", rank, maxBlocks,
             numCus);
     return 1;
   }
 
   ccoComm* comm = nullptr;
-  if (ccoCommCreate(uid, nranks, rank, 0, &comm) != 0) {
-    fprintf(stderr, "[rank %d] ccoCommCreate failed\n", rank);
-    return 1;
-  }
+  if (ccoCommCreate(uid, nranks, rank, 0, &comm) != 0) SetupFailed(rank, "ccoCommCreate");
 
   Args a{};
   a.rank = rank;
@@ -443,9 +471,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
 
   void* local = nullptr;
   if (ccoWindowRegister(comm, winBytes, &a.win, &local) != 0) {
-    fprintf(stderr, "[rank %d] ccoWindowRegister(%llu) failed\n", rank,
-            (unsigned long long)winBytes);
-    return 1;
+    fprintf(stderr, "[rank %d] window of %llu B\n", rank, (unsigned long long)winBytes);
+    SetupFailed(rank, "ccoWindowRegister");
   }
   a.local = static_cast<char*>(local);
   HIP_CHECK(hipMemset(local, 0, winBytes));
@@ -457,10 +484,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
                                                  : CCO_GDA_CONNECTION_CROSSNODE;
   reqs.gdaContextCount = std::min(c.channels, 4);
   reqs.sdmaQueueCount = c.transport == kSdma ? c.channels : 0;  // one queue per channel
-  if (ccoDevCommCreate(comm, &reqs, &a.devComm) != 0) {
-    fprintf(stderr, "[rank %d] ccoDevCommCreate failed\n", rank);
-    return 1;
-  }
+  if (ccoDevCommCreate(comm, &reqs, &a.devComm) != 0) SetupFailed(rank, "ccoDevCommCreate");
   const ccoDevComm& dc = a.devComm;
 
   // CCO's rank-layout contract: each node's ranks are contiguous, and every node
@@ -563,8 +587,25 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
         isSender ? !missingIsSender && (!c.pairOnly || c.missingRank == senders + rank)
                  : missingIsSender && (!c.pairOnly || c.missingRank == rank - senders);
     const bool stopped = timeouts + aborts > 0;
-    pass = mismatches == 0 && (directPeer ? stopped : (complete || stopped));
-    verdict = stopped ? "stopped by bounded wait" : (complete ? "complete" : "INCOMPLETE");
+    // A block facing the missing rank must stop exactly where the protocol says:
+    // a sender once its slots are full (no credit ever comes back), a receiver
+    // before its first chunk. Anything earlier or later is a protocol bug.
+    bool stoppedRight = true;
+    for (int b = 0; directPeer && b < blocks; ++b) {
+      const int peer = isSender ? senders + (c.pairOnly ? rank : b / c.channels)
+                                : (c.pairOnly ? rank - senders : b / c.channels);
+      if (peer != c.missingRank) continue;
+      const unsigned long long expect = isSender ? (unsigned long long)c.slots : 0ull;
+      if (!(results[b].timedOut || results[b].aborted) || results[b].stuckIter != expect) {
+        stoppedRight = false;
+      }
+    }
+    // Pairs that do not involve the missing rank are independent and must finish;
+    // with --pattern all, the abort flag may stop the rest of a rank too.
+    pass = mismatches == 0 && (directPeer ? stopped && stoppedRight
+                                          : (c.pairOnly ? complete : (complete || stopped)));
+    verdict = stopped ? (stoppedRight ? "stopped by bounded wait" : "STOPPED AT THE WRONG CHUNK")
+                      : (complete ? "complete" : "INCOMPLETE");
   } else if (staleTarget) {
     // Block 0 receives from sender 0 on channel 0: exactly the stale chunk fails.
     const auto& r = results[0];
@@ -611,8 +652,9 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
 namespace {
 
 bool ParseInt(const char* s, long long lo, long long hi, long long* out) {
+  if (!s || !*s) return false;  // an empty value is not 0
   char* end = nullptr;
-  const long long v = strtoll(s, &end, 0);
+  const long long v = strtoll(s, &end, 10);  // base 10: "0100" is not octal 64
   if (!end || *end || v < lo || v > hi) return false;
   *out = v;
   return true;
@@ -659,8 +701,10 @@ bool ParseFlags(int argc, char** argv, std::vector<char*>* rest) {
       if (!value(1, kMaxSlots, &v)) return false;
       c.slots = int(v);
     } else if (f == "--chunk-bytes") {
-      if (!value(16, 1ll << 32, &v) || v % 16) {
-        fprintf(stderr, "--chunk-bytes must be a multiple of 16\n");
+      // A GDA chunk is one RDMA WRITE: WQE lengths are 32-bit and mori's mlx5 QPs
+      // allow at most 1 GiB per message, and ccoGda::put does not split.
+      if (!value(16, 1ll << 30, &v) || v % 16) {
+        fprintf(stderr, "--chunk-bytes must be a multiple of 16, at most 1 GiB\n");
         return false;
       }
       c.chunkBytes = uint64_t(v);
@@ -698,6 +742,12 @@ bool ParseFlags(int argc, char** argv, std::vector<char*>* rest) {
     } else if (f == "--threads") {
       if (!value(1, 1024, &v)) return false;
       c.threads = int(v);
+    } else if (f.rfind("--", 0) == 0 && f != "--rank" && f != "--world" && f != "--uid-file" &&
+               f != "--gpu-offset" && f != "--gen-uid") {
+      // Anything else that looks like a flag is a typo or a --flag=value form;
+      // passing it on would silently run the defaults and still pass.
+      fprintf(stderr, "unknown flag %s\n", f.c_str());
+      return false;
     } else {
       rest->push_back(argv[i]);
     }
@@ -777,8 +827,11 @@ int main(int argc, char** argv) {
   std::vector<char*> rest;
   if (!ParseFlags(argc, argv, &rest)) return 2;
   if (g_cfg.threads > 0) {
-    if (ccoTestUnderMpi()) {
-      fprintf(stderr, "--threads starts its own ranks; launch it without mpirun\n");
+    // ccoTestUnderMpi() is also true for a plain srun (SLURM_PROCID, PMI_*). With
+    // --uid-file the ranks rendezvous without MPI, so only refuse without one.
+    if (ccoTestUnderMpi() && !FindArg(rest, "--uid-file")) {
+      fprintf(stderr,
+              "--threads starts its own ranks; launch it without mpirun, or pass --uid-file\n");
       return 2;
     }
     return ThreadMode(g_cfg.threads, rest);
