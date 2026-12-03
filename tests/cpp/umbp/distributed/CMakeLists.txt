@@ -621,6 +621,18 @@ target_link_libraries(test_hbm_copy_hsa PRIVATE umbp_common hip::host GTest::gte
 target_compile_features(test_hbm_copy_hsa PRIVATE cxx_std_17)
 add_test(NAME test_hbm_copy_hsa COMMAND test_hbm_copy_hsa)
 
+# The two engine test binaries above again, with the SDMA batch copy on, so that
+# every copy HbmCopyEngine makes between GPUs or to registered host memory goes
+# through it where it can.  A run with it off covers the gather path.  The two
+# variables are set here and not by the tests because ROCr reads
+# HSA_SDMA_LINEAR_B2B once, before the first HIP call.  The cases that count
+# gather launches skip themselves when the batch copy takes their plans.
+add_test(NAME test_transfer_engine_hsa COMMAND test_transfer_engine)
+add_test(NAME test_hbm_backend_hsa COMMAND test_hbm_backend)
+set_tests_properties(
+  test_transfer_engine_hsa test_hbm_backend_hsa
+  PROPERTIES ENVIRONMENT "UMBP_HBM_COPY_HSA=1;HSA_SDMA_LINEAR_B2B=1")
+
 # test_ssd_backend — SSD as a MediumBackend, staged through registered host
 # DRAM: Put spills to the tier, Get stages back under a read lease, and the
 # staging arena's exhaustion / reaping / eviction interactions.

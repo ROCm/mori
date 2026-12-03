@@ -57,6 +57,13 @@ enum class HsaCopyStatus {
 // in any stream, and the caller makes the source ready beforehand.
 bool HsaBatchCopyEnabled();
 
+// Whether UMBP_HBM_COPY_HSA asks for the batch copy: set, and not "", "0", "off"
+// or "false".  False when the installed ROCr headers have no batch copy.  Reads
+// the environment and nothing else, so a program can call it before its first
+// HIP call, to decide whether to put HSA_SDMA_LINEAR_B2B in the environment.
+// HsaBatchCopyEnabled() uses the same test.
+bool HsaBatchCopyRequested();
+
 // Blocks until every fragment has landed.  `src_device` / `dst_device` are HIP
 // device ordinals, or -1 for host memory.  Fragments must not overlap.
 HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,

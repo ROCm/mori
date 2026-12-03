@@ -41,6 +41,7 @@ namespace mori::umbp {
 
 // The installed ROCr headers predate hsa_amd_memory_async_batch_copy.
 bool HsaBatchCopyEnabled() { return false; }
+bool HsaBatchCopyRequested() { return false; }
 HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyFragment*, size_t, std::string* error) {
   *error = "ROCr headers have no hsa_amd_memory_async_batch_copy";
   return HsaCopyStatus::kNotTaken;
@@ -58,13 +59,6 @@ constexpr size_t kEntriesPerOp = 1024;
 
 // A batch not finished by then is given up on.
 constexpr uint64_t kGiveUpSeconds = 30;
-
-bool EnvOn(const char* name) {
-  const char* value = std::getenv(name);
-  if (value == nullptr) return false;
-  const std::string text(value);
-  return !text.empty() && text != "0" && text != "off" && text != "false";
-}
 
 // HIP device ordinal -> HSA agent, and the host's agent.
 struct Agents {
@@ -88,7 +82,9 @@ Agents BuildAgents() {
     return agents;
   }
 
+  // A bus address alone repeats across PCI segments, so the domain is matched too.
   std::vector<uint32_t> bdf(devices, UINT32_MAX);
+  std::vector<uint32_t> domains(devices, UINT32_MAX);
   for (int device = 0; device < devices; ++device) {
     char bus[64];
     unsigned domain = 0, b = 0, d = 0, f = 0;
@@ -98,13 +94,15 @@ Agents BuildAgents() {
       continue;
     }
     bdf[device] = (b << 8) | (d << 3) | f;
+    domains[device] = domain;
   }
 
   agents.gpu.assign(devices, hsa_agent_t{});
   struct Walk {
     Agents* agents;
     const std::vector<uint32_t>* bdf;
-  } walk{&agents, &bdf};
+    const std::vector<uint32_t>* domains;
+  } walk{&agents, &bdf, &domains};
   hsa_iterate_agents(
       [](hsa_agent_t agent, void* data) {
         auto* w = static_cast<Walk*>(data);
@@ -112,10 +110,14 @@ Agents BuildAgents() {
         hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &type);
         if (type == HSA_DEVICE_TYPE_CPU && w->agents->cpu.handle == 0) w->agents->cpu = agent;
         if (type != HSA_DEVICE_TYPE_GPU) return HSA_STATUS_SUCCESS;
-        uint32_t id = 0;
+        uint32_t id = 0, domain = 0;
         hsa_agent_get_info(agent, static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_BDFID), &id);
+        hsa_agent_get_info(agent, static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_DOMAIN),
+                           &domain);
         for (size_t device = 0; device < w->bdf->size(); ++device) {
-          if ((*w->bdf)[device] == id) w->agents->gpu[device] = agent;
+          if ((*w->bdf)[device] == id && (*w->domains)[device] == domain) {
+            w->agents->gpu[device] = agent;
+          }
         }
         return HSA_STATUS_SUCCESS;
       },
@@ -196,9 +198,16 @@ int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz) {
 
 }  // namespace
 
+bool HsaBatchCopyRequested() {
+  const char* value = std::getenv("UMBP_HBM_COPY_HSA");
+  if (value == nullptr) return false;
+  const std::string text(value);
+  return !text.empty() && text != "0" && text != "off" && text != "false";
+}
+
 bool HsaBatchCopyEnabled() {
   static const bool enabled = [] {
-    if (!EnvOn("UMBP_HBM_COPY_HSA")) return false;
+    if (!HsaBatchCopyRequested()) return false;
     const char* b2b = std::getenv("HSA_SDMA_LINEAR_B2B");
     if (b2b == nullptr || std::strcmp(b2b, "1") != 0) {
       MORI_UMBP_WARN(

@@ -31,6 +31,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "umbp/common/hsa_batch_copy.h"
@@ -90,8 +91,9 @@ void FillPattern(char* p, size_t bytes, unsigned seed) {
 }
 
 // Every fragment equals `expected`; every byte between fragments equals `gap`.
-void ExpectFragments(const char* actual, const char* expected, char gap, const char* what) {
-  for (int i = 0; i < kFragments; ++i) {
+void ExpectFragments(const char* actual, const char* expected, char gap, const char* what,
+                     int count = kFragments) {
+  for (int i = 0; i < count; ++i) {
     const size_t at = i * kStride;
     ASSERT_EQ(std::memcmp(actual + at, expected + at, kFragment), 0) << what << " fragment " << i;
     for (size_t j = kFragment; j < kStride; j += 997) {
@@ -173,6 +175,50 @@ TEST(HsaBatchCopy, UnknownDeviceIsNotTaken) {
   std::string error;
   EXPECT_EQ(HsaBatchCopy(-1, 9999, &fragment, 1, &error), HsaCopyStatus::kNotTaken);
   EXPECT_FALSE(error.empty());
+}
+
+// Puts UMBP_HBM_COPY_HSA back as it was.
+class RestoreEnv {
+ public:
+  RestoreEnv() {
+    const char* value = std::getenv("UMBP_HBM_COPY_HSA");
+    had_ = value != nullptr;
+    if (had_) saved_ = value;
+  }
+  ~RestoreEnv() {
+    if (had_) {
+      ::setenv("UMBP_HBM_COPY_HSA", saved_.c_str(), 1);
+    } else {
+      ::unsetenv("UMBP_HBM_COPY_HSA");
+    }
+  }
+
+ private:
+  bool had_ = false;
+  std::string saved_;
+};
+
+// The standalone server decides by this test whether to put
+// HSA_SDMA_LINEAR_B2B in the environment, and the engine decides by it whether
+// to use the copy: a value that turns the copy off must not leave ROCr in
+// back-to-back mode.
+TEST(HsaBatchCopy, RequestedIgnoresEmptyZeroOffAndFalse) {
+  RestoreEnv restore;
+  const auto requested = [](const char* value) {
+    if (value == nullptr) {
+      ::unsetenv("UMBP_HBM_COPY_HSA");
+    } else {
+      ::setenv("UMBP_HBM_COPY_HSA", value, 1);
+    }
+    return HsaBatchCopyRequested();
+  };
+  if (!requested("1")) GTEST_SKIP() << "no ROCr batch copy in this build";
+  EXPECT_TRUE(requested("on"));
+  EXPECT_FALSE(requested(nullptr));
+  EXPECT_FALSE(requested(""));
+  EXPECT_FALSE(requested("0"));
+  EXPECT_FALSE(requested("off"));
+  EXPECT_FALSE(requested("false"));
 }
 
 TransferItem Item(const TransferRef& src, const TransferRef& dst, uint64_t offset, size_t tag) {
@@ -265,6 +311,155 @@ TEST(HbmCopyEngineHsa, UnregisteredHostAndSingleFragmentStayOnHipMemcpy) {
         << "fragment " << i;
   }
   (void)hipFree(device);
+}
+
+// A Submit has one plan for each pair of buffers it touches, a load from several
+// pool regions for one.  The plans of one (source, destination) pair of devices
+// are one batch, so the counter moves once for all of them.  1200 fragments are
+// more than the 1024 an op carries.
+TEST(HbmCopyEngineHsa, PlansOfOnePairShareOneBatchCopy) {
+  SKIP_UNLESS_READY()
+  constexpr int kPlans = 4;
+  constexpr int kPerPlan = 300;
+  const size_t span = kStride * kPerPlan;
+  HostBuffer host(span);
+  ASSERT_NE(host.data(), nullptr);
+  FillPattern(host.data(), span, 5);
+  const std::vector<char> original(host.data(), host.data() + span);
+
+  HbmCopyEngine engine;
+  engine.AddHostGatherRegion(host.data(), span);
+  const auto host_ref = TransferRef::HostBytes(host.data(), span);
+  void* device[kPlans] = {};
+  std::vector<TransferItem> items;
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  for (int plan = 0; plan < kPlans; ++plan) {
+    ASSERT_EQ(hipMalloc(&device[plan], span), hipSuccess);
+    ASSERT_EQ(hipMemset(device[plan], 0, span), hipSuccess);
+    const auto gpu_ref =
+        TransferRef::HostBytes(device[plan], span, mori::io::MemoryLocationType::GPU, 0);
+    for (int i = 0; i < kPerPlan; ++i) {
+      items.push_back(Item(host_ref, gpu_ref, i * kStride, plan * kPerPlan + i));
+    }
+  }
+  auto planned = engine.Plan(items);
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  ASSERT_EQ(planned.plans.size(), static_cast<size_t>(kPlans));
+
+  const uint64_t before = HsaBatchCopyCount();
+  SubmitAll(engine, std::move(planned.plans));
+  const uint64_t batches = HsaBatchCopyCount() - before;
+  std::vector<char> on_device(span);
+  for (int plan = 0; plan < kPlans; ++plan) {
+    if (batches != 0) {
+      ASSERT_EQ(hipMemcpy(on_device.data(), device[plan], span, hipMemcpyDeviceToHost), hipSuccess);
+      ExpectFragments(on_device.data(), original.data(), 0, "to the device", kPerPlan);
+    }
+    (void)hipFree(device[plan]);
+  }
+  if (batches == 0) GTEST_SKIP() << "host region not registered on this device";
+  EXPECT_EQ(batches, 1u) << "the plans of one pair of devices should go out as one batch";
+}
+
+// Plans of different pairs stay apart: host to GPU and GPU to host are two
+// batches, each with its own data.
+TEST(HbmCopyEngineHsa, PlansOfDifferentPairsAreSeparateBatches) {
+  SKIP_UNLESS_READY()
+  constexpr int kPerPlan = 300;
+  const size_t span = kStride * kPerPlan;
+  HostBuffer up(span), down(span);
+  ASSERT_NE(up.data(), nullptr);
+  ASSERT_NE(down.data(), nullptr);
+  FillPattern(up.data(), span, 6);
+  const std::vector<char> uploaded(up.data(), up.data() + span);
+  std::vector<char> downloaded(span);
+  FillPattern(downloaded.data(), span, 7);
+
+  HbmCopyEngine engine;
+  engine.AddHostGatherRegion(up.data(), span);
+  engine.AddHostGatherRegion(down.data(), span);
+  void *to_device = nullptr, *from_device = nullptr;
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  ASSERT_EQ(hipMalloc(&to_device, span), hipSuccess);
+  ASSERT_EQ(hipMemset(to_device, 0, span), hipSuccess);
+  ASSERT_EQ(hipMalloc(&from_device, span), hipSuccess);
+  ASSERT_EQ(hipMemcpy(from_device, downloaded.data(), span, hipMemcpyHostToDevice), hipSuccess);
+
+  const auto up_ref = TransferRef::HostBytes(up.data(), span);
+  const auto down_ref = TransferRef::HostBytes(down.data(), span);
+  const auto to_ref = TransferRef::HostBytes(to_device, span, mori::io::MemoryLocationType::GPU, 0);
+  const auto from_ref =
+      TransferRef::HostBytes(from_device, span, mori::io::MemoryLocationType::GPU, 0);
+  std::vector<TransferItem> items;
+  for (int i = 0; i < kPerPlan; ++i) {
+    items.push_back(Item(up_ref, to_ref, i * kStride, i));
+    items.push_back(Item(from_ref, down_ref, i * kStride, kPerPlan + i));
+  }
+  auto planned = engine.Plan(items);
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  ASSERT_EQ(planned.plans.size(), 2u);
+
+  const uint64_t before = HsaBatchCopyCount();
+  SubmitAll(engine, std::move(planned.plans));
+  const uint64_t batches = HsaBatchCopyCount() - before;
+  std::vector<char> on_device(span);
+  if (batches != 0) {
+    ASSERT_EQ(hipMemcpy(on_device.data(), to_device, span, hipMemcpyDeviceToHost), hipSuccess);
+    ExpectFragments(on_device.data(), uploaded.data(), 0, "to the device", kPerPlan);
+    ExpectFragments(down.data(), downloaded.data(), 0, "from the device", kPerPlan);
+  }
+  (void)hipFree(to_device);
+  (void)hipFree(from_device);
+  if (batches == 0) GTEST_SKIP() << "host regions not registered on this device";
+  EXPECT_EQ(batches, 2u) << "host to GPU and GPU to host are two pairs of devices";
+}
+
+// The same between two GPUs: two plans, one batch.
+TEST(HbmCopyEngineHsa, GpuToGpuPlansShareOneBatchCopy) {
+  SKIP_UNLESS_READY(2)
+  constexpr int kPlans = 2;
+  constexpr int kPerPlan = 300;
+  const size_t span = kStride * kPerPlan;
+  std::vector<char> pattern(span);
+  FillPattern(pattern.data(), span, 8);
+
+  void *from[kPlans] = {}, *to[kPlans] = {};
+  std::vector<TransferItem> items;
+  for (int plan = 0; plan < kPlans; ++plan) {
+    ASSERT_EQ(hipSetDevice(0), hipSuccess);
+    ASSERT_EQ(hipMalloc(&from[plan], span), hipSuccess);
+    ASSERT_EQ(hipMemcpy(from[plan], pattern.data(), span, hipMemcpyHostToDevice), hipSuccess);
+    ASSERT_EQ(hipSetDevice(1), hipSuccess);
+    ASSERT_EQ(hipMalloc(&to[plan], span), hipSuccess);
+    ASSERT_EQ(hipMemset(to[plan], 0, span), hipSuccess);
+    const auto src_ref =
+        TransferRef::HostBytes(from[plan], span, mori::io::MemoryLocationType::GPU, 0);
+    const auto dst_ref =
+        TransferRef::HostBytes(to[plan], span, mori::io::MemoryLocationType::GPU, 1);
+    for (int i = 0; i < kPerPlan; ++i) {
+      items.push_back(Item(src_ref, dst_ref, i * kStride, plan * kPerPlan + i));
+    }
+  }
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+
+  HbmCopyEngine engine;
+  auto planned = engine.Plan(items);
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  ASSERT_EQ(planned.plans.size(), static_cast<size_t>(kPlans));
+  const uint64_t before = HsaBatchCopyCount();
+  SubmitAll(engine, std::move(planned.plans));
+  const uint64_t batches = HsaBatchCopyCount() - before;
+  std::vector<char> landed(span);
+  for (int plan = 0; plan < kPlans; ++plan) {
+    if (batches != 0) {
+      ASSERT_EQ(hipMemcpy(landed.data(), to[plan], span, hipMemcpyDeviceToHost), hipSuccess);
+      ExpectFragments(landed.data(), pattern.data(), 0, "gpu to gpu", kPerPlan);
+    }
+    (void)hipFree(from[plan]);
+    (void)hipFree(to[plan]);
+  }
+  if (batches == 0) GTEST_SKIP() << "no peer access between GPU 0 and GPU 1";
+  EXPECT_EQ(batches, 1u) << "the plans of one pair of GPUs should go out as one batch";
 }
 
 }  // namespace
