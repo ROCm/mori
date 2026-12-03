@@ -106,7 +106,8 @@ namespace v2sdma {
 //   tag[W]        the rows d accepted this round, kept for a replay
 //   counter       u32, alone on a 256 B line: the counter peers reserve this rank's rows from
 //   then u32 words, one per source: progress (streamed combine), trigger2 (dispatch, q ^ 1),
-//   progress2 (streamed combine, q ^ 1)
+//   progress2 (streamed combine, q ^ 1), mark (dispatch: the engine has read p's round); then
+//   marktag (u32: the round's mark value, the mark COPYs' source)
 // Must match v2sdma_words() in python/mori/ops/dispatch_combine_v2/v2_sdma_regions.py.
 // ---------------------------------------------------------------------------------------------
 __device__ __forceinline__ size_t RowsSlot(const EpInterNodeDeviceCfg& config, int srcPe) {
@@ -145,6 +146,14 @@ __device__ __forceinline__ size_t SyncTrigger2Slot(const EpInterNodeDeviceCfg& c
 // SyncProgress2[srcPe]: the streamed combine's q ^ 1 progress (CDUAL).
 __device__ __forceinline__ size_t SyncProgress2Slot(const EpInterNodeDeviceCfg& config, int srcPe) {
   return SyncWordsSlot(config, 2, srcPe);
+}
+// Mark[p] (u32): where block p's engine copies MarkTag (u32, the round's epoch + 1) behind every
+// read of p's round on q, ahead of its trigger.
+__device__ __forceinline__ size_t MarkSlot(const EpInterNodeDeviceCfg& config, int destPe) {
+  return SyncWordsSlot(config, 3, destPe);
+}
+__device__ __forceinline__ size_t MarkTagSlot(const EpInterNodeDeviceCfg& config) {
+  return SyncWordsSlot(config, 4, 0);
 }
 // Each source's count trigger, in the offRecvTokenNum region.
 __device__ __forceinline__ size_t RecvCountSlot(int srcPe) {
@@ -315,7 +324,8 @@ __device__ __forceinline__ void PostFields(const ::mori::cco::ccoDevComm& comm, 
                                            size_t dstOffset, size_t srcOffset, size_t bytes,
                                            void* countDst, uint32_t count, Poster* sp,
                                            ::mori::cco::ccoSdmaQueueDeviceHandle* qh,
-                                           uint32_t* ring) {
+                                           uint32_t* ring, uint8_t* peerBase, uint8_t* localBase,
+                                           void* markDst = nullptr, void* markSrc = nullptr) {
   ::mori::cco::ccoSdma sdma{comm};
   const int lane = threadIdx.x & (warpSize - 1);
   const bool big = __ballot(bytes > ::mori::cco::CCO_SDMA_MAX_COPY_BYTES) != 0;
@@ -327,18 +337,21 @@ __device__ __forceinline__ void PostFields(const ::mori::cco::ccoDevComm& comm, 
       if (n != 0) sdma.put<::mori::cco::ccoCoopWarp>(peer, win, dst, win, src, n, queueId);
     }
   }
-  const unsigned long long copies = big ? 0ull : __ballot(lane < kFields && bytes != 0);
+  // markDst: one more COPY (local, 4 bytes), the last before the FENCE.
+  const unsigned long long copies = (big ? 0ull : __ballot(lane < kFields && bytes != 0)) |
+                                    (markDst != nullptr ? (1ull << kFields) : 0ull);
   const uint64_t copyBytes = static_cast<uint64_t>(__popcll(copies)) * kCopyBytes;
   const uint64_t nopBytes = copies == 0 ? kNopBytes : 0;
   const uint64_t total = copyBytes + kFenceBytes + nopBytes;
   uint64_t base = 0;
   if (lane == 0) base = sp->reserve(total, qh);
   base = __shfl(static_cast<unsigned long long>(base), 0);
-  if ((copies >> lane) & 1ull)
-    ::mori::cco::ccoSdma::placeCopy(
-        ring, base + static_cast<uint64_t>(__popcll(copies & ((1ull << lane) - 1ull))) * kCopyBytes,
-        ::mori::cco::ccoGetLsaPeerPtr(win, peer, dstOffset),
-        ::mori::cco::ccoGetLocalPtr(win, srcOffset), bytes);
+  const uint64_t at =
+      base + static_cast<uint64_t>(__popcll(copies & ((1ull << lane) - 1ull))) * kCopyBytes;
+  if (lane < kFields && ((copies >> lane) & 1ull))
+    ::mori::cco::ccoSdma::placeCopy(ring, at, peerBase + dstOffset, localBase + srcOffset, bytes);
+  if (lane == kFields && markDst != nullptr)
+    ::mori::cco::ccoSdma::placeCopy(ring, at, markDst, markSrc, sizeof(uint32_t));
   if (lane == 0) {
     ::mori::cco::ccoSdma::placeFence(ring, base + copyBytes, countDst, count);
     if (nopBytes != 0) ::mori::cco::ccoSdma::placeNop(ring, base + copyBytes + kFenceBytes);
@@ -650,27 +663,18 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   const uint8_t* input = static_cast<const uint8_t*>(args.inpTokenBuf);
   uint8_t* rows =
       static_cast<uint8_t*>(v2sdma::RegionPeerPtr(args.reg(args.offDispatchOut), peer, 0));
-  // Small: the one post's addresses, read here. Past the first store they would be vector loads,
-  // each waiting for every earlier store's ack.
   constexpr bool kSmall = MORI_V2SDMA_SMALL != 0;
-  uint8_t* wordsLocal = nullptr;
-  uint8_t* stageLocal = nullptr;
-  void* peerTrigger = nullptr;
-  uint8_t* peerOut[v2sdma::kFields] = {};  // p's base slot for this rank, then its field rows
-  if constexpr (kSmall) {
-    wordsLocal = wordRegion->template GetAs<uint8_t*>();
-    stageLocal = args.reg(args.offStaging)->template GetAs<uint8_t*>();
-    peerTrigger = v2sdma::RegionPeerPtr(counts, peer, v2sdma::RecvCountSlot(myPe));
-    peerOut[0] = static_cast<uint8_t*>(
-        v2sdma::RegionPeerPtr(wordRegion, peer, v2sdma::ReserveBaseSlot(config, myPe)));
-    peerOut[1] =
-        static_cast<uint8_t*>(v2sdma::RegionPeerPtr(args.reg(args.offOutIndices), peer, 0));
-    peerOut[2] =
-        static_cast<uint8_t*>(v2sdma::RegionPeerPtr(args.reg(args.offDispatchOutWeights), peer, 0));
-    peerOut[3] = static_cast<uint8_t*>(v2sdma::RegionPeerPtr(args.reg(args.offOutScales), peer, 0));
-    peerOut[4] = static_cast<uint8_t*>(
-        v2sdma::RegionPeerPtr(args.reg(args.offDispTokIdToSrcTokId), peer, 0));
-  }
+  // The window's bases, read here: past the first store a load waits for every earlier store's ack,
+  // so the posts' and the receive's addresses are these plus offsets.
+  uint8_t* const winPeer =
+      static_cast<uint8_t*>(::mori::cco::ccoGetLsaPeerPtr(EpInterNodeWindow(wordRegion), peer, 0));
+  uint8_t* const winLocal =
+      static_cast<uint8_t*>(::mori::cco::ccoGetLocalPtr(EpInterNodeWindow(wordRegion), 0));
+  uint8_t* const wordsLocal = winLocal + EpInterNodeOffset(wordRegion, 0);
+  // Addresses in p's window (computed where used: held across the kernel they would spill).
+  auto peerAt = [&](uint64_t region, size_t offset) {
+    return winPeer + EpInterNodeOffset(args.reg(region), offset);
+  };
   ::mori::cco::ccoSdma sdma{comm};
   ::mori::cco::ccoSdmaQueueDeviceHandle* const qh = v2sdma::WaveUniform(sdma.queueHandle(peer, q));
   uint32_t* const ring = v2sdma::WaveUniform(::mori::cco::ccoSdma::ring(qh));
@@ -889,7 +893,8 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
     }
     if (onePost && thdId >= warpSize) {  // wave 0 waits for the base meanwhile
       index_t* tDst =
-          reinterpret_cast<index_t*>(stageLocal + v2sdma::StagingLayoutOf(config).srcTok) +
+          reinterpret_cast<index_t*>(winLocal + EpInterNodeOffset(args.reg(args.offStaging), 0) +
+                                     v2sdma::StagingLayoutOf(config).srcTok) +
           SendBufSlotOffset(config, p, 0);
       for (int r = thdId - warpSize; r < total; r += thdNum - warpSize)
         tDst[r] = static_cast<index_t>(v2sdma::SrcTokenIndex(config, myPe, passTok[r]));
@@ -899,23 +904,27 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
       constexpr int kB = MORI_V2SDMA_DUAL_B;
       auto runsOnB = [](int r) { return (r >> 4) * kB + min(r & 15, kB); };
       const int runsB = dq ? runsOnB(runs) : 0, runsA = runs - runsB;
-      // One post: runsA COPYs, nf field COPYs per run, the base and source-token COPYs, the FENCE.
+      // One post: runsA COPYs, nf field COPYs per run, the base, source-token and mark COPYs, the
+      // FENCE.
       const int tailAt = runsA * (1 + nf);
       if (thdId == 0) {
         // The queue reservations first, so their round trips overlap the row reservation's. A
         // queue with no runs this pass takes no chain position; a lone run goes as two halves.
         if (runsA > 0)
           passBase =
-              sq.reserve(onePost ? static_cast<uint64_t>(tailAt + 2) * kPkt + v2sdma::kFenceBytes
+              sq.reserve(onePost ? static_cast<uint64_t>(tailAt + 3) * kPkt + v2sdma::kFenceBytes
                                  : static_cast<uint64_t>(max(runsA, 2)) * kPkt,
                          qh);
         if (dq && runsB > 0)
           passBase2 = sq2.reserve(static_cast<uint64_t>(max(runsB, 2)) * kPkt, qh2);
         if (!kCapped && !replay && carry == 0) rowBase = pending;  // the first pass with rows
 
-        // One post: the base COPY's source.
-        if (onePost)
+        // One post: the base COPY's source, and the mark's.
+        if (onePost) {
           *reinterpret_cast<uint64_t*>(wordsLocal + v2sdma::ReservePlaceSlot(config, p)) = rowBase;
+          *reinterpret_cast<uint32_t*>(wordsLocal + v2sdma::MarkTagSlot(config)) =
+              static_cast<uint32_t>(epochFlag + 1);
+        }
       }
       __syncthreads();
       if ((heads >> laneId) & 1ull) {
@@ -936,40 +945,48 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
           const size_t at0 = static_cast<size_t>(rowBase) + slot;
           const size_t len = static_cast<size_t>(end - laneId);
           uint64_t af = passBase + static_cast<uint64_t>(runsA + idx * nf) * kPkt;
-          ::mori::cco::ccoSdma::placeCopy(ring, af, peerOut[1] + at0 * indexBytes,
+          ::mori::cco::ccoSdma::placeCopy(ring, af, peerAt(args.offOutIndices, at0 * indexBytes),
                                           args.tokenIndices + static_cast<size_t>(tok) * numEpt,
                                           len * indexBytes);
           if (args.weightsBuf != nullptr) {
             af += kPkt;
-            ::mori::cco::ccoSdma::placeCopy(ring, af, peerOut[2] + at0 * weightBytes,
-                                            args.weightsBuf + static_cast<size_t>(tok) * numEpt,
-                                            len * weightBytes);
+            ::mori::cco::ccoSdma::placeCopy(
+                ring, af, peerAt(args.offDispatchOutWeights, at0 * weightBytes),
+                args.weightsBuf + static_cast<size_t>(tok) * numEpt, len * weightBytes);
           }
           if (args.scalesBuf != nullptr && scaleBytes > 0) {
             af += kPkt;
             ::mori::cco::ccoSdma::placeCopy(
-                ring, af, peerOut[3] + at0 * scaleBytes,
+                ring, af, peerAt(args.offOutScales, at0 * scaleBytes),
                 reinterpret_cast<uint8_t*>(args.scalesBuf) + static_cast<size_t>(tok) * scaleBytes,
                 len * scaleBytes);
           }
         }
       }
       if (onePost && warpId == 0) {
-        // Behind the runs: lane 0 the base, lane 1 the source-token rows, then the trigger.
+        // Behind the runs: lane 0 the base, lane 1 the source-token rows, lane 2 the mark, then the
+        // trigger.
         const uint64_t at = passBase + static_cast<uint64_t>(tailAt + laneId) * kPkt;
         if (laneId == 0)
-          ::mori::cco::ccoSdma::placeCopy(ring, at, peerOut[0],
-                                          wordsLocal + v2sdma::ReservePlaceSlot(config, p),
-                                          sizeof(uint64_t));
+          ::mori::cco::ccoSdma::placeCopy(
+              ring, at, peerAt(args.offSendCount, v2sdma::ReserveBaseSlot(config, myPe)),
+              wordsLocal + v2sdma::ReservePlaceSlot(config, p), sizeof(uint64_t));
         if (laneId == 1)
           ::mori::cco::ccoSdma::placeCopy(
-              ring, at, peerOut[4] + static_cast<size_t>(rowBase) * srcTokenIdBytes,
-              stageLocal + v2sdma::StagingLayoutOf(config).srcTok +
+              ring, at,
+              peerAt(args.offDispTokIdToSrcTokId, static_cast<size_t>(rowBase) * srcTokenIdBytes),
+              winLocal + EpInterNodeOffset(args.reg(args.offStaging), 0) +
+                  v2sdma::StagingLayoutOf(config).srcTok +
                   static_cast<size_t>(SendBufSlotOffset(config, p, 0)) * srcTokenIdBytes,
               static_cast<size_t>(total) * srcTokenIdBytes);
+        if (laneId == 2)
+          ::mori::cco::ccoSdma::placeCopy(ring, at, wordsLocal + v2sdma::MarkSlot(config, p),
+                                          wordsLocal + v2sdma::MarkTagSlot(config),
+                                          sizeof(uint32_t));
         if (laneId == 0)
           ::mori::cco::ccoSdma::placeFence(
-              ring, passBase + static_cast<uint64_t>(tailAt + 2) * kPkt, peerTrigger,
+              ring, passBase + static_cast<uint64_t>(tailAt + 3) * kPkt,
+              peerAt(args.offRecvTokenNum, v2sdma::RecvCountSlot(myPe)),
               v2sdma::SyncTrigger(epochFlag, hint, total));
       }
       if (onePost)
@@ -1042,7 +1059,9 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   const uint64_t flag = epochFlag;
   const int sent = min(carry, accepted());  // a replay's want is only a bound
   const uint32_t first = rowBase;
-  uint8_t* words = wordRegion->template GetAs<uint8_t*>();
+  uint8_t* const words = wordsLocal;
+  // One queue: the round ends with a local mark behind its reads, which wave 1 waits for.
+  const bool marked = !dq && !fq;
   if (warpId == 0) {
     // The base: staged for p's COPY, or own rows' stored where combine reads it; with the rows
     // accepted, both kept for a replay of this round.
@@ -1051,6 +1070,8 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
                                                  : v2sdma::ReservePlaceSlot(config, p))) = first;
       *reinterpret_cast<uint64_t*>(words + v2sdma::ReserveTagSlot(config, p)) =
           static_cast<uint64_t>(sent);
+      *reinterpret_cast<uint32_t*>(words + v2sdma::MarkTagSlot(config)) =
+          static_cast<uint32_t>(flag + 1);
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");  // the staged field rows and base past L2
     size_t dst = 0, src = 0, bytes = 0;
@@ -1082,40 +1103,45 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
       bytes = noWeights ? 0 : static_cast<size_t>(sent) * fieldBytes;
     }
     const ::mori::cco::ccoWindow_t win = EpInterNodeWindow(wordRegion);
+    uint8_t* const peerTrigger = peerAt(args.offRecvTokenNum, v2sdma::RecvCountSlot(myPe));
+    uint8_t* const peerTrigger2 = peerAt(args.offSendCount, v2sdma::SyncTrigger2Slot(config, myPe));
     // A small round's one post already carried all of it.
     if (!posted) {
       if (fq) {  // fields + base + count on q2 first, then q's runs-landed FENCE
-        v2sdma::PostFields(
-            comm, peer, q2, win, dst, src, bytes,
-            v2sdma::RegionPeerPtr(wordRegion, peer, v2sdma::SyncTrigger2Slot(config, myPe)),
-            v2sdma::SyncTrigger(flag, hint, sent), &sq2, qh2, ring2);
+        v2sdma::PostFields(comm, peer, q2, win, dst, src, bytes, peerTrigger2,
+                           v2sdma::SyncTrigger(flag, hint, sent), &sq2, qh2, ring2, winPeer,
+                           winLocal);
         bytes = 0;
       }
-      v2sdma::PostFields(comm, peer, q, win, dst, src, bytes,
-                         v2sdma::RegionPeerPtr(counts, peer, v2sdma::RecvCountSlot(myPe)),
-                         v2sdma::SyncTrigger(flag, hint, sent), &sq, qh, ring);
+      v2sdma::PostFields(comm, peer, q, win, dst, src, bytes, peerTrigger,
+                         v2sdma::SyncTrigger(flag, hint, sent), &sq, qh, ring, winPeer, winLocal,
+                         marked ? words + v2sdma::MarkSlot(config, p) : nullptr,
+                         words + v2sdma::MarkTagSlot(config));
       if (laneId == 0 && dq && !fq)  // q2's own trigger, behind its runs (FIELDQ: its fields)
-        v2sdma::PostFence(
-            sq2, qh2, ring2,
-            v2sdma::RegionPeerPtr(wordRegion, peer, v2sdma::SyncTrigger2Slot(config, myPe)),
-            v2sdma::SyncTrigger(flag, hint, sent));
+        v2sdma::PostFence(sq2, qh2, ring2, peerTrigger2, v2sdma::SyncTrigger(flag, hint, sent));
     }
     ::mori::cco::ccoSdmaPublishStores();  // committedWptr stored before wave 1 reads it
   }
   __syncthreads();
 
-  // Wave 1 drains p's queues (the input is free on return); wave 0 waits for p.
+  // Wave 1 waits until the engine has read everything this round sent to p (the input is free on
+  // return): the mark on one queue, the drain of both on two. Wave 0 waits for p.
   const int wave = __builtin_amdgcn_readfirstlane(warpId);
   if (wave == 1) {
-    if (laneId == 0) {
+    if (laneId == 0 && marked) {
+      const uint32_t* mark = reinterpret_cast<const uint32_t*>(words + v2sdma::MarkSlot(config, p));
+      const uint32_t want = static_cast<uint32_t>(flag + 1);
+      while (__hip_atomic_load(mark, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != want)
+        __builtin_amdgcn_s_sleep(1);
+    } else if (laneId == 0) {
       sdma.quietQueue<::mori::cco::ccoCoopThread>(peer, q);
-      if (dq || fq) sdma.quietQueue<::mori::cco::ccoCoopThread>(peer, q2);
+      sdma.quietQueue<::mori::cco::ccoCoopThread>(peer, q2);
     }
     return;
   }
   if (wave != 0 || laneId != 0) return;
-  uint32_t* trigger =
-      reinterpret_cast<uint32_t*>(counts->template GetAs<uint8_t*>() + v2sdma::RecvCountSlot(p));
+  uint32_t* trigger = reinterpret_cast<uint32_t*>(winLocal + EpInterNodeOffset(counts, 0) +
+                                                  v2sdma::RecvCountSlot(p));
   uint32_t* const fields = reinterpret_cast<uint32_t*>(words + v2sdma::SyncTrigger2Slot(config, p));
   const uint32_t tag = static_cast<uint32_t>(flag + 1) & 0xffu;
   // p's count: FIELDQ's on q2 with the fields, else q's behind the runs. Own rows: known here.

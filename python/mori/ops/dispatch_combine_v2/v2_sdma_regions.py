@@ -69,8 +69,9 @@ def v2sdma_words(world_size):
     whose round hint differed), ``base`` (where each source's rows start here),
     ``place`` / ``tag`` (this rank's base at each peer and the rows it accepted,
     kept for a replay), ``counter`` (alone on a 256 B line; peers reserve from
-    it), then three u32 arrays of one word per source: ``progress``, ``trigger2``,
-    ``progress2``. ``words`` is the region's length."""
+    it), then four u32 arrays of one word per source: ``progress``, ``trigger2``,
+    ``progress2``, ``mark``, then ``marktag`` (one u32 in a u64 word). ``words`` is
+    the region's length."""
     w = world_size
     counter = _align(4 * w + 2, 32)
     half = (w + 1) // 2
@@ -84,7 +85,9 @@ def v2sdma_words(world_size):
         "progress": counter + 32,
         "trigger2": counter + 32 + half,
         "progress2": counter + 32 + 2 * half,
-        "words": counter + 32 + 3 * half,
+        "mark": counter + 32 + 3 * half,
+        "marktag": counter + 32 + 4 * half,
+        "words": counter + 32 + 4 * half + 1,
     }
 
 
