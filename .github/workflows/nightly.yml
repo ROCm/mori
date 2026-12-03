@@ -886,7 +886,9 @@ jobs:
           PORT=29240
           for CASE in "v2 128" "v2 4096" "v2_ll 128" "auto 128" \
                       "v2 4096 -- --active-qp-counts 1,2,4,8" \
-                      "v2_ll 128 -- --active-qp-counts 1,2,4,8"; do
+                      "v2_ll 128 -- --active-qp-counts 1,2,4,8" \
+                      "v2 128 -- --routing dropped" "v2_ll 128 -- --routing dropped" \
+                      "v2_ll 128 --dtype fp8_e4m3 --combine-dtype bf16 -- --routing dropped"; do
             set -- $CASE; KERNEL=$1; TOKENS=$2; shift 2; EXTRA="$*"
             echo "=== cco test kernel=$KERNEL max-tokens=$TOKENS $EXTRA port=$PORT ==="
             NODE2_CMD=(
