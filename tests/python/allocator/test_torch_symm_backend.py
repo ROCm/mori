@@ -125,6 +125,39 @@ def _run(rank, world_size, port):
         dist.barrier()
 
 
+def _run_setup_on_current_stream(rank, world_size, port):
+    """alloc and rendezvous put no work on the null stream and do not wait for it.
+
+    Also once the process has rendezvoused before, as when torch's
+    test_alloc_rendezvous_on_current_stream runs after other tests in one process.
+    cco's window setup used to fill and copy there."""
+    with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
+        torch.cuda.set_device(rank)
+        group_name = dist.group.WORLD.group_name
+        symm_mem.set_backend("MORI")
+        earlier = symm_mem.empty(1024, device="cuda")
+        symm_mem.rendezvous(earlier, group_name).barrier()
+        torch.cuda.synchronize()
+        dist.barrier()
+
+        # Keep the null stream busy for about two seconds; rendezvous takes milliseconds.
+        null = torch.cuda.default_stream()
+        with torch.cuda.stream(null):
+            torch.cuda._sleep(int(4e9))
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            t = symm_mem.empty(1024, device="cuda")
+            hdl = symm_mem.rendezvous(t, group_name)
+        null_still_busy = not null.query()
+        torch.cuda.synchronize()
+        assert null_still_busy, "alloc or rendezvous waited for work on the null stream"
+        with torch.cuda.stream(stream):
+            hdl.barrier()
+        torch.cuda.synchronize()
+        del earlier
+        dist.barrier()
+
+
 def _run_dev_comm_sdma(rank, world_size, port):
     """dev_comm(sdma_queue_count=n) creates n SDMA queues; the group's first such request
     fixes n, and a DevComm that asks for none first gets none."""
@@ -571,6 +604,11 @@ def _spawn(fn, world_size, *args):
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs at least 2 GPUs")
 def test_symm_backend():
     _spawn(_run, 2)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs at least 2 GPUs")
+def test_setup_on_current_stream():
+    _spawn(_run_setup_on_current_stream, 2)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs at least 2 GPUs")

@@ -1140,7 +1140,8 @@ class MoriSymmAllocator : public SymmetricMemoryAllocator {
     std::unique_lock<std::mutex> cco_lock(group->mu);
     // Overload C: retain the tensor's VMM handle, alias it into the flat LSA slot,
     // and register the window. No copy, and no second peer exchange of our own.
-    MORI_CCO_CHECK(mori::cco::ccoWindowRegister(group->comm, block.ptr, block.alloc_size,
+    // cco's own uploads for each window go on the caller's stream too, not the null stream.
+    MORI_CCO_CHECK(mori::cco::ccoWindowRegister(group->comm, block.ptr, block.alloc_size, stream,
                                                 &peer->win, &peer->alias));
 
     // torch's signal pad, as its own allocation and window rather than a tail on the
@@ -1150,8 +1151,8 @@ class MoriSymmAllocator : public SymmetricMemoryAllocator {
     // Zero before the collective register below lets a peer write to it. cco picks the
     // pad's handle type itself, so it is zeroed the way that works for fabric too.
     ZeroAndSync(peer->pad_ptr, peer->pad_size, /*fabric=*/true, stream);
-    MORI_CCO_CHECK(
-        mori::cco::ccoWindowRegister(group->comm, peer->pad_ptr, peer->pad_size, &peer->pad_win));
+    MORI_CCO_CHECK(mori::cco::ccoWindowRegister(group->comm, peer->pad_ptr, peer->pad_size, stream,
+                                                &peer->pad_win));
 
     // Peers come from the flat LSA span, so they agree with the device-side lsa_ptr. A
     // peer outside the LSA team comes back null, and that is left as null on purpose --
