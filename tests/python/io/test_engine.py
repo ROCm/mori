@@ -523,6 +523,42 @@ def test_notification_disabled():
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
+def test_event_mode_engines_idle_and_shut_down():
+    threads_before = set(os.listdir("/proc/self/task"))
+    with temporary_env("MORI_IO_POLL_CQ_MODE", "EVENT"):
+        initiator, target = create_connected_engine_pair(
+            "event_idle", qp_per_transfer=2, post_batch_size=-1, num_worker_threads=1
+        )
+    engine_threads = set(os.listdir("/proc/self/task")) - threads_before
+
+    initiator_tensor, target_tensor, initiator_mem, target_mem = alloc_and_register_mem(
+        (initiator, target), [1, 64]
+    )
+    transfer_uid = initiator.allocate_transfer_uid()
+    transfer_status = initiator.write(initiator_mem, 0, target_mem, 0, 64, transfer_uid)
+    wait_status(transfer_status)
+    assert transfer_status.Succeeded()
+
+    def cpu_seconds():
+        ticks = 0
+        for tid in engine_threads:
+            try:
+                with open(f"/proc/self/task/{tid}/stat") as f:
+                    ticks += sum(map(int, f.read().rsplit(")", 1)[1].split()[11:13]))
+            except FileNotFoundError:
+                pass
+        return ticks / os.sysconf("SC_CLK_TCK")
+
+    start = cpu_seconds()
+    time.sleep(0.2)
+    assert cpu_seconds() - start < 0.1
+
+    del initiator, target
+    gc.collect()
+    os.fstat(0)  # destroying an EVENT-mode engine used to close fd 0
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
 def test_multithread_batch_error_path_is_recoverable():
     """Regression for callback meta ownership on error paths.
 
