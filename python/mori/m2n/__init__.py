@@ -132,8 +132,8 @@ class Config:
     ``chunk_bytes`` each. Every rank attaches with the same values."""
 
     chunk_bytes: int = 1 << 20
-    slots: int = 4
-    channels: int = 4
+    slots: int = 2
+    channels: int = 8
     timeout_ms: int = 30000
 
     def _native(self) -> Any:

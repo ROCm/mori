@@ -59,30 +59,51 @@ M2N_HD inline uint64_t FoldUnit(const T& v, uint64_t p) {
   return h;
 }
 
+// Where stream byte `local` of segment `s` (counted from the segment's start) sits
+// in its tile: the outer level first, then the inner level, then the byte in the run.
+M2N_HD inline uint64_t TileOffset(const SegDesc& s, uint64_t local, bool flat) {
+  if (flat) return local;
+  const uint64_t run = local / s.inner;
+  const uint64_t outer = run / s.count1;
+  return outer * s.stride0 + (run - outer * s.count1) * s.stride1 + (local - run * s.inner);
+}
+
+// Copies stream bytes [lo, hi) of segment `s` between its tile and a chunk payload
+// that starts at stream byte chunkLo, in units of T. Lane `lane` of `lanes` takes
+// units lane, lane + lanes, ...; each pass loads kUnroll units before storing any,
+// so a wave keeps several loads in flight instead of waiting out each one.
 template <typename T>
 M2N_HD inline void CopyUnits(const SegDesc& s, uint64_t lo, uint64_t hi, uint64_t chunkLo,
                              char* payload, bool pack, uint32_t lane, uint32_t lanes,
                              uint64_t* checksum = nullptr) {
+  constexpr int kUnroll = 4;
   const uint64_t n = (hi - lo) / sizeof(T);
   const bool flat = s.count0 == 1 && s.count1 == 1;
-  for (uint64_t u = lane; u < n; u += lanes) {
-    const uint64_t p = lo + u * sizeof(T);
-    const uint64_t local = p - s.streamOffset;
-    uint64_t off = local;
-    if (!flat) {
-      const uint64_t run = local / s.inner;
-      const uint64_t outer = run / s.count1;
-      off = outer * s.stride0 + (run - outer * s.count1) * s.stride1 + (local - run * s.inner);
+  char* const tileBase = reinterpret_cast<char*>(s.addr);
+  for (uint64_t u0 = lane; u0 < n; u0 += static_cast<uint64_t>(kUnroll) * lanes) {
+    T v[kUnroll];
+    T* to[kUnroll];
+#pragma unroll
+    for (int k = 0; k < kUnroll; ++k) {
+      const uint64_t u = u0 + static_cast<uint64_t>(k) * lanes;
+      to[k] = nullptr;
+      if (u < n) {
+        const uint64_t p = lo + u * sizeof(T);
+        T* slot = reinterpret_cast<T*>(payload + (p - chunkLo));
+        T* tile = reinterpret_cast<T*>(tileBase + TileOffset(s, p - s.streamOffset, flat));
+        v[k] = pack ? *tile : *slot;
+        to[k] = pack ? slot : tile;
+      }
     }
-    T* slot = reinterpret_cast<T*>(payload + (p - chunkLo));
-    T* tile = reinterpret_cast<T*>(reinterpret_cast<char*>(s.addr) + off);
-    const T v = pack ? *tile : *slot;
-    if (pack) {
-      *slot = v;
-    } else {
-      *tile = v;
+#pragma unroll
+    for (int k = 0; k < kUnroll; ++k) {
+      if (to[k] == nullptr) continue;
+      *to[k] = v[k];
+      if (checksum) {
+        const uint64_t p = lo + (u0 + static_cast<uint64_t>(k) * lanes) * sizeof(T);
+        *checksum ^= FoldUnit(v[k], p - chunkLo);
+      }
     }
-    if (checksum) *checksum ^= FoldUnit(v, p - chunkLo);
   }
 }
 

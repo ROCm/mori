@@ -29,7 +29,6 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <memory>
 #include <utility>
@@ -55,8 +54,8 @@ enum class Result : int {
 
 struct Config {
   uint64_t chunkBytes = 1 << 20;  // staging chunk payload; a multiple of 64, at most 1 GiB
-  int slots = 4;                  // slots per (peer, channel)
-  int channels = 4;               // chunk streams per (peer, direction), up to kMaxChannels
+  int slots = 2;                  // slots per (peer, channel)
+  int channels = 8;               // chunk streams per (peer, direction), up to kMaxChannels
   int timeoutMs = 30000;          // bound on every wait in the kernels
 };
 
@@ -101,7 +100,6 @@ class Communicator {
 
  private:
   Communicator() = default;
-  void Reclaim(bool wait);
 
   mori::cco::ccoComm* comm_ = nullptr;
   int rank_ = -1;
@@ -135,12 +133,19 @@ class Communicator {
   void* tableDev_ = nullptr;
   size_t tableCap_ = 0;
   hipEvent_t lastDone_ = nullptr;
-  // Host copies of the per-call tables, freed once their upload has finished.
-  struct InFlight {
+  // Pinned host copies of the per-call tables, used in turn. A slot is refilled once the
+  // upload that last read it has passed, so the host runs at most kHostSlots calls ahead
+  // of the device; nothing is allocated or freed per call (hipHostFree waits for the device).
+  struct HostSlot {
     void* host = nullptr;
-    hipEvent_t done = nullptr;
+    size_t cap = 0;
+    hipEvent_t uploaded = nullptr;  // recorded after the upload that read the slot
+    bool pending = false;           // `uploaded` is recorded and may not have passed yet
   };
-  std::deque<InFlight> inFlight_;
+  static constexpr int kHostSlots = 8;
+  HostSlot hostSlots_[kHostSlots];
+  int nextHostSlot_ = 0;
+  std::vector<void*> retiredHost_;  // outgrown slot buffers, freed when the device is idle
 };
 
 Result GroupStart();

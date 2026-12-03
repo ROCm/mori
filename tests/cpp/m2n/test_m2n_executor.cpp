@@ -79,6 +79,7 @@ struct Case {
   int repeats = 1;
   bool grouped = false;
   bool large = false;  // only under 1 MiB chunks; timed
+  bool burst = false;  // the repeats go back to back, each on its own tiles, checked at the end
 };
 
 std::vector<Case> Cases() {
@@ -115,6 +116,9 @@ std::vector<Case> Cases() {
   c.push_back({"repeated x6 (counters carry across calls)",
                {{Layout({64, 256}, 2, {4}, 0, {0}), Layout({256, 64}, 2, {4}, 4, {1})}},
                6});
+  c.push_back({"back to back x20 (table slots reused while uploads may be pending)",
+               {{Layout({64, 256}, 2, {4}, 0, {0}), Layout({256, 64}, 2, {4}, 4, {1})}},
+               20, false, false, true});
   c.push_back({"large: [8192,8192] bf16 S0/4 -> S1/4 (4 KiB runs)",
                {{Layout({2048, 8192}, 2, {4}, 0, {0}), Layout({8192, 2048}, 2, {4}, 4, {1})}},
                1, false, true});
@@ -160,7 +164,61 @@ bool Submit(Communicator& m2n, const Case& c, const std::vector<void*>& srcs,
   return true;
 }
 
+// The repeats submitted back to back, each on its own tiles, with one synchronization at the
+// end: the host runs ahead of the device and refills its table slots as soon as their uploads
+// have passed.
+bool RunBurst(Communicator& m2n, const Case& c, int rank, hipStream_t stream, uint64_t seedBase) {
+  const size_t n = c.set.size();
+  std::vector<std::vector<void*>> srcs(c.repeats, std::vector<void*>(n, nullptr));
+  std::vector<std::vector<void*>> dsts(c.repeats, std::vector<void*>(n, nullptr));
+  for (int rep = 0; rep < c.repeats; ++rep) {
+    for (size_t ent = 0; ent < n; ++ent) {
+      if (InMesh(c.set[ent].src, rank)) {
+        const std::vector<uint8_t> tile = RawTile(uint32_t(ent), c.set[ent].src, rank, seedBase + rep);
+        HIP_CHECK(hipMalloc(&srcs[rep][ent], tile.size()));
+        HIP_CHECK(hipMemcpy(srcs[rep][ent], tile.data(), tile.size(), hipMemcpyHostToDevice));
+      }
+      if (InMesh(c.set[ent].dst, rank)) {
+        HIP_CHECK(hipMalloc(&dsts[rep][ent], TileBytes(c.set[ent].dst)));
+        HIP_CHECK(hipMemset(dsts[rep][ent], 0xCD, TileBytes(c.set[ent].dst)));
+      }
+    }
+  }
+  HIP_CHECK(hipDeviceSynchronize());
+  bool ok = true;
+  for (int rep = 0; rep < c.repeats && ok; ++rep) ok = Submit(m2n, c, srcs[rep], dsts[rep], stream, rank);
+  HIP_CHECK(hipStreamSynchronize(stream));
+  if (m2n.Check() != Result::kSuccess) {
+    printf("[rank %d]   %s: %s\n", rank, c.name.c_str(), LastError());
+    ok = false;
+  }
+  for (int rep = 0; rep < c.repeats; ++rep) {
+    for (size_t ent = 0; ent < n; ++ent) {
+      if (!dsts[rep][ent]) continue;
+      const std::vector<uint8_t> want = RawTile(uint32_t(ent), c.set[ent].dst, rank, seedBase + rep);
+      std::vector<uint8_t> got(want.size());
+      HIP_CHECK(hipMemcpy(got.data(), dsts[rep][ent], got.size(), hipMemcpyDeviceToHost));
+      const size_t bad = CountDiff(got, want);
+      if (bad) {
+        printf("[rank %d]   %s: call %d entry %zu: %zu of %zu destination bytes differ\n", rank,
+               c.name.c_str(), rep, ent, bad, got.size());
+        ok = false;
+      }
+    }
+  }
+  for (int rep = 0; rep < c.repeats; ++rep) {
+    for (void* p : srcs[rep]) {
+      if (p) HIP_CHECK(hipFree(p));
+    }
+    for (void* p : dsts[rep]) {
+      if (p) HIP_CHECK(hipFree(p));
+    }
+  }
+  return ok;
+}
+
 bool RunCase(Communicator& m2n, const Case& c, int rank, hipStream_t stream, uint64_t seedBase) {
+  if (c.burst) return RunBurst(m2n, c, rank, stream, seedBase);
   bool ok = true;
   for (int rep = 0; rep < c.repeats && ok; ++rep) {
     const uint64_t seed = seedBase + rep;
@@ -337,8 +395,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   hipStream_t stream;
   HIP_CHECK(hipStreamCreate(&stream));
 
-  std::vector<std::pair<std::string, Config>> configs(3);
-  configs[0].first = "1 MiB chunks, 4 slots, 4 channels";
+  std::vector<std::pair<std::string, Config>> configs(4);
+  configs[0].first = "1 MiB chunks, 2 slots, 8 channels (defaults)";
   configs[1].first = "4 KiB chunks, 2 slots, 2 channels";
   configs[1].second.chunkBytes = 4096;
   configs[1].second.slots = 2;
@@ -347,15 +405,19 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   configs[2].second.chunkBytes = 64;
   configs[2].second.slots = 1;
   configs[2].second.channels = 1;
+  configs[3].first = "256 KiB chunks, 4 slots, 4 channels";
+  configs[3].second.chunkBytes = 256 << 10;
+  configs[3].second.slots = 4;
+  configs[3].second.channels = 4;
 
   // M2N_TEST_CONFIGS picks configurations and their order, e.g. "2" or "2,1";
-  // 'a'..'c' attach configuration 1..3 and detach it without running a case.
-  std::vector<int> order = {0, 1, 2};
+  // 'a'..'d' attach configuration 1..4 and detach it without running a case.
+  std::vector<int> order = {0, 1, 2, 3};
   if (const char* env = getenv("M2N_TEST_CONFIGS")) {
     order.clear();
     for (const char* q = env; *q; ++q) {
-      if (*q >= '1' && *q <= '3') order.push_back(*q - '1');
-      if (*q >= 'a' && *q <= 'c') order.push_back(100 + (*q - 'a'));
+      if (*q >= '1' && *q <= '4') order.push_back(*q - '1');
+      if (*q >= 'a' && *q <= 'd') order.push_back(100 + (*q - 'a'));
     }
   }
   int failed = 0, passed = 0;

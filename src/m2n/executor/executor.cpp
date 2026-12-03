@@ -202,7 +202,9 @@ Result Communicator::Detach() {
   if (tGroupDepth > 0) return Fail(Result::kInvalidUsage, "Detach inside a group");
   DeviceGuard guard(device_);
   M2N_HIP(hipDeviceSynchronize());
-  Reclaim(/*wait=*/true);
+  for (HostSlot& h : hostSlots_) h.pending = false;  // every upload has passed
+  for (void* p : retiredHost_) (void)hipHostFree(p);
+  retiredHost_.clear();
   // No peer may still write into this window, nor read the ones released below.
   if (mori::cco::ccoBarrierAll(comm_) != 0) {
     return Fail(Result::kSystemError, "ccoBarrierAll failed");
@@ -226,31 +228,18 @@ Result Communicator::Detach() {
 Communicator::~Communicator() {
   if (device_ < 0) return;
   DeviceGuard guard(device_);
-  Reclaim(/*wait=*/true);
+  for (HostSlot& h : hostSlots_) {
+    if (h.pending) (void)hipEventSynchronize(h.uploaded);
+    if (h.uploaded) (void)hipEventDestroy(h.uploaded);
+    if (h.host) (void)hipHostFree(h.host);
+  }
+  if (!retiredHost_.empty()) (void)hipDeviceSynchronize();
+  for (void* p : retiredHost_) (void)hipHostFree(p);
   if (abortFlag_) (void)hipFree(abortFlag_);
   if (status_) (void)hipFree(status_);
   if (trace_) (void)hipFree(trace_);
   if (tableDev_) (void)hipFree(tableDev_);
   if (lastDone_) (void)hipEventDestroy(lastDone_);
-}
-
-void Communicator::Reclaim(bool wait) {
-  while (!inFlight_.empty()) {
-    InFlight& f = inFlight_.front();
-    if (!f.done) {
-      // A submission that failed before recording its event: its upload may have
-      // been enqueued, so the buffer goes only once the device is idle.
-      if (!wait) break;
-      (void)hipDeviceSynchronize();
-    } else if (wait) {
-      (void)hipEventSynchronize(f.done);
-    } else if (hipEventQuery(f.done) != hipSuccess) {
-      break;
-    }
-    if (f.done) (void)hipEventDestroy(f.done);
-    (void)hipHostFree(f.host);
-    inFlight_.pop_front();
-  }
 }
 
 Result Communicator::Reshard(const DistTensor& src, const DistTensor& dst, hipStream_t stream) {
@@ -271,7 +260,6 @@ Result Communicator::Submit(const std::vector<Entry>& entries, hipStream_t strea
   if (capture != hipStreamCaptureStatusNone) {
     return Fail(Result::kUnsupported, "M2N calls cannot be captured into a HIP graph");
   }
-  Reclaim(/*wait=*/false);
 
   std::vector<planner::ReshardEntry> set;
   LocalTiles tiles;
@@ -325,9 +313,25 @@ Result Communicator::Submit(const std::vector<Entry>& entries, hipStream_t strea
   if (numSegs > UINT32_MAX) return Fail(Result::kUnsupported, "too many segments in one call");
   const size_t pairBytes = RoundUp(pairs.size() * sizeof(PairDesc), 64);
   const size_t tableBytes = pairBytes + numSegs * sizeof(SegDesc);
-  void* host = nullptr;
-  M2N_HIP(hipHostMalloc(&host, tableBytes, hipHostMallocDefault));
-  inFlight_.push_back({host, nullptr});  // freed once the event below has passed
+  // The next host slot, once the upload that last read it has passed.
+  HostSlot& slot = hostSlots_[nextHostSlot_];
+  nextHostSlot_ = (nextHostSlot_ + 1) % kHostSlots;
+  if (slot.pending) {
+    M2N_HIP(hipEventSynchronize(slot.uploaded));
+    slot.pending = false;
+  }
+  if (tableBytes > slot.cap) {
+    // hipHostFree waits for the device (milliseconds), so the old buffer retires and goes
+    // where the device is idle anyway: Detach or the destructor.
+    const size_t cap = std::max({RoundUp(tableBytes, 4096), 2 * slot.cap, size_t{64} << 10});
+    void* grown = nullptr;
+    M2N_HIP(hipHostMalloc(&grown, cap, hipHostMallocDefault));
+    if (slot.host) retiredHost_.push_back(slot.host);
+    slot.host = grown;
+    slot.cap = cap;
+  }
+  if (!slot.uploaded) M2N_HIP(hipEventCreateWithFlags(&slot.uploaded, hipEventDisableTiming));
+  void* host = slot.host;
   PairDesc* hp = static_cast<PairDesc*>(host);
   SegDesc* hs = reinterpret_cast<SegDesc*>(static_cast<char*>(host) + pairBytes);
   uint32_t seg = 0;
@@ -367,15 +371,22 @@ Result Communicator::Submit(const std::vector<Entry>& entries, hipStream_t strea
   // which may be on another stream. Growing it waits for the device.
   if (lastDone_) M2N_HIP(hipStreamWaitEvent(stream, lastDone_, 0));
   if (tableBytes > tableCap_) {
+    const size_t cap = std::max({RoundUp(tableBytes, 4096), 2 * tableCap_, size_t{64} << 10});
     M2N_HIP(hipDeviceSynchronize());
     if (tableDev_) M2N_HIP(hipFree(tableDev_));
     tableDev_ = nullptr;
     tableCap_ = 0;
-    M2N_HIP(hipMalloc(&tableDev_, std::max<size_t>(tableBytes, 64 << 10)));
-    tableCap_ = std::max<size_t>(tableBytes, 64 << 10);
+    M2N_HIP(hipMalloc(&tableDev_, cap));
+    tableCap_ = cap;
   }
   void* dev = tableDev_;
-  M2N_HIP(hipMemcpyAsync(dev, host, tableBytes, hipMemcpyHostToDevice, stream));
+  hipError_t up = hipMemcpyAsync(dev, host, tableBytes, hipMemcpyHostToDevice, stream);
+  if (up == hipSuccess) up = hipEventRecord(slot.uploaded, stream);
+  if (up != hipSuccess) {
+    (void)hipDeviceSynchronize();  // nothing may still read the slot when it is refilled
+    return Fail(Result::kSystemError, std::string("table upload: ") + hipGetErrorString(up));
+  }
+  slot.pending = true;
   KernelArgs a{};
   a.win = win_;
   a.local = static_cast<char*>(local_);
@@ -399,10 +410,6 @@ Result Communicator::Submit(const std::vector<Entry>& entries, hipStream_t strea
   hipLaunchKernelGGL(StagedLsaKernel, dim3(static_cast<uint32_t>(blocks)), dim3(kBlockThreads), 0,
                      stream, a);
   M2N_HIP(hipGetLastError());
-  hipEvent_t done = nullptr;
-  M2N_HIP(hipEventCreateWithFlags(&done, hipEventDisableTiming));
-  M2N_HIP(hipEventRecord(done, stream));
-  inFlight_.back().done = done;
   if (!lastDone_) M2N_HIP(hipEventCreateWithFlags(&lastDone_, hipEventDisableTiming));
   M2N_HIP(hipEventRecord(lastDone_, stream));
   return Result::kSuccess;
