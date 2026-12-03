@@ -50,8 +50,8 @@ _STREAM = 0x5EED
 # Above any user-space address, so no CPU tensor overlaps the fake arena.
 _ARENA_BASE = 1 << 60
 # The default receive schedule's grids on 256 CUs (cap 128), world_size 8.
-_DEFAULT_BUCKETS = [(16, 16), (32, 32), (128, 64), (None, 128)]
-_PAIR = [("combine_send", 0), ("combine_recv", 16)]
+_DEFAULT_BUCKETS = [(8, 8), (16, 16), (32, 32), (128, 64), (None, 128)]
+_PAIR = [("combine_send", 0), ("combine_recv", 8)]
 _STREAM64 = [("combine_stream", 64)]
 
 
@@ -444,7 +444,9 @@ class V2SdmaOptionsTest(unittest.TestCase):
             return EpDispatchCombineOpHip._v2sdma_options()
 
     def test_default_schedule(self):
-        self.assertEqual(self.schedule(), ((16, 16), (32, 32), (128, 64), (0, 0)))
+        self.assertEqual(
+            self.schedule(), ((8, 8), (16, 16), (32, 32), (128, 64), (0, 0))
+        )
 
     def test_parse_and_order(self):
         for value, want in (
@@ -476,7 +478,7 @@ class V2SdmaOptionsTest(unittest.TestCase):
                 self.schedule(value)
 
     def test_options(self):
-        default = ((16, 16), (32, 32), (128, 64), (0, 0))
+        default = ((8, 8), (16, 16), (32, 32), (128, 64), (0, 0))
         self.assertEqual(self.options({}), ("auto", 2048, 64, default))
         env = {
             "MORI_V2_SDMA_COMBINE": "pair",
@@ -528,8 +530,8 @@ class V2SdmaBuildTest(unittest.TestCase):
                 "dispatch_small": 1,
                 "combine_send": 1,
                 "combine_send_fold": 1,
-                "combine_recv": 4,
-                "combine_recv_fold": 4,
+                "combine_recv": 5,
+                "combine_recv_fold": 5,
             },
         )
         self.assertEqual(
@@ -569,7 +571,7 @@ class V2SdmaBuildTest(unittest.TestCase):
             },
         )
         self.assertEqual(set(_passes(op)), set(V2SDMA_PASSES))
-        self.assertEqual(_passes(op)["combine_recv"], 4)
+        self.assertEqual(_passes(op)["combine_recv"], 5)
         self.assertEqual((op._v2sdma_combine, op._v2sdma_stream_min), ("auto", 2048))
         op, _, _ = _build({"MORI_V2_SDMA_STREAM_MIN": "100"})
         self.assertEqual(op._v2sdma_stream_min, 100)
@@ -594,7 +596,7 @@ class V2SdmaBuildTest(unittest.TestCase):
     def test_grids_are_aligned_and_capped(self):
         mask = "HSA_CU_MASK"
         for env, overrides, mp, recv, stream in (
-            ({}, dict(world_size=6), 256, [12, 30, 60, 126], 60),
+            ({}, dict(world_size=6), 256, [6, 12, 30, 60, 126], 60),
             (
                 {"MORI_V2_SDMA_RECV_BLOCKS": "1:1,2:12,3:500,0:0"},
                 {},
@@ -602,12 +604,18 @@ class V2SdmaBuildTest(unittest.TestCase):
                 [8, 8, 128, 128],
                 64,
             ),
-            ({}, {}, 100, [16, 32, 48, 48], 48),
-            ({"MORI_V2_SDMA_STREAM_BLOCKS": "0"}, {}, 256, [16, 32, 64, 128], 24),
-            ({"MORI_V2_SDMA_STREAM_BLOCKS": "100"}, {}, 256, [16, 32, 64, 128], 96),
-            ({"MORI_V2_SDMA_STREAM_BLOCKS": "1000"}, {}, 256, [16, 32, 64, 128], 128),
-            ({mask: "0:0-63"}, {}, 256, [16, 32, 32, 32], 32),
-            ({mask: "1:0-63"}, {}, 256, [16, 32, 64, 128], 64),
+            ({}, {}, 100, [8, 16, 32, 48, 48], 48),
+            ({"MORI_V2_SDMA_STREAM_BLOCKS": "0"}, {}, 256, [8, 16, 32, 64, 128], 24),
+            ({"MORI_V2_SDMA_STREAM_BLOCKS": "100"}, {}, 256, [8, 16, 32, 64, 128], 96),
+            (
+                {"MORI_V2_SDMA_STREAM_BLOCKS": "1000"},
+                {},
+                256,
+                [8, 16, 32, 64, 128],
+                128,
+            ),
+            ({mask: "0:0-63"}, {}, 256, [8, 16, 32, 32, 32], 32),
+            ({mask: "1:0-63"}, {}, 256, [8, 16, 32, 64, 128], 64),
         ):
             with self.subTest(env=env, overrides=overrides, mp=mp):
                 op, _, _ = _build(env, mp=mp, **overrides)
@@ -653,7 +661,7 @@ class V2SdmaBuildTest(unittest.TestCase):
                 if name.startswith("combine_recv"):
                     # The pinned width; the grid the schedule picked.
                     self.assertEqual(req["warpPerBlock"], 8)
-                    self.assertIn(req["blockNum"], (16, 32, 64, 128))
+                    self.assertIn(req["blockNum"], (8, 16, 32, 64, 128))
                 elif name.startswith("combine_stream"):
                     self.assertEqual((req["blockNum"], req["warpPerBlock"]), (64, 0))
                 else:
@@ -701,8 +709,8 @@ class V2SdmaBuildTest(unittest.TestCase):
             op, _, _ = _build(env)
         text = "\n".join(cm.output)
         self.assertIn(
-            "v2_sdma: combine=auto (streamed from hint 2048), receive grid T<=16:16, "
-            "T<=32:32, T<=128:64, T<=any:128, stream grid 64",
+            "v2_sdma: combine=auto (streamed from hint 2048), receive grid T<=8:8, "
+            "T<=16:16, T<=32:32, T<=128:64, T<=any:128, stream grid 64",
             text,
         )
         self.assertIn(
@@ -946,8 +954,10 @@ class V2SdmaLaunchTest(unittest.TestCase):
         env = {"MORI_V2_SDMA_COMBINE": "pair", "MORI_V2_SDMA_STREAM_MIN": "1"}
         op, ks, log = _ready(env, max_num_inp_token_per_rank=256, hidden_dim=256)
         for n, grid in (
-            (0, 16),
-            (1, 16),
+            (0, 8),
+            (1, 8),
+            (8, 8),
+            (9, 16),
             (16, 16),
             (17, 32),
             (32, 32),
@@ -999,9 +1009,9 @@ class V2SdmaLaunchTest(unittest.TestCase):
 
     def test_weight_fold_runs_the_fold_plans(self):
         for combine, want in (
-            ("pair", [("combine_send_fold", 0), ("combine_recv_fold", 16)]),
+            ("pair", [("combine_send_fold", 0), ("combine_recv_fold", 8)]),
             ("stream", [("combine_stream_fold", 64)]),
-            ("auto", [("combine_send_fold", 0), ("combine_recv_fold", 16)]),
+            ("auto", [("combine_send_fold", 0), ("combine_recv_fold", 8)]),
         ):
             with self.subTest(combine=combine):
                 op, ks, log = _ready({"MORI_V2_SDMA_COMBINE": combine})

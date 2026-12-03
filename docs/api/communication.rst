@@ -218,7 +218,7 @@ down.
        the rows, their index, weight and scale rows and the count in one post
        instead of two. 0 turns it off. Every rank must use the same value.
    * - ``MORI_V2_SDMA_RECV_BLOCKS``
-     - ``16:16,32:32,128:64,0:0``. The pair combine's receive grid by this rank's
+     - ``8:8,16:16,32:32,128:64,0:0``. The pair combine's receive grid by this rank's
        token count, as ``tokens:blocks`` pairs: the first bound at or above the
        count wins, bound 0 matches any count, and blocks 0 is the receive cap.
 

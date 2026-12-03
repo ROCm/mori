@@ -420,7 +420,7 @@ _ASYNCLL_QUANT_GROUPS = {"fp8_blockwise_1x32": 32, "fp8_blockwise_1x128": 128}
 # blocks that keep its time; 0 = the receive cap).
 _V2SDMA_MAX_ROWS = 65534
 _V2SDMA_COMBINES = ("pair", "stream", "auto")
-_V2SDMA_RECV_SCHEDULE = ((16, 16), (32, 32), (128, 64), (0, 0))
+_V2SDMA_RECV_SCHEDULE = ((8, 8), (16, 16), (32, 32), (128, 64), (0, 0))
 
 
 def _card_layout(cfg):
