@@ -460,12 +460,12 @@ void WarnNotTakenOnce(int src_device, int dst_device, const std::string& error) 
 }
 
 // With UMBP_HBM_COPY_HSA on, carries the plans the SDMA batch copy can take and
-// hands back the rest for the gather kernel and hipMemcpy.  A plan is taken
-// where the gather kernel would be: two or more fragments of under 128 KiB on
-// average, a host side inside a registered region, and for GPU <-> GPU two
-// different devices with peer access both ways (within one GPU a kernel is
-// several times faster than the copy engine).  Unlike the kernel, this takes no
-// compute units.
+// hands back the rest for the gather kernel and hipMemcpy.  A plan is taken when
+// it has two or more fragments averaging at least 8 KiB (HsaShapeEligible: below
+// that the kernel is faster; there is no upper bound), a host side inside a
+// registered region, and for GPU <-> GPU two different devices with peer access
+// both ways (within one GPU a kernel is several times faster than the copy
+// engine).  Unlike the kernel, this takes no compute units.
 //
 // The plans taken go out per (source device, destination device), all the plans
 // of a pair as one batch, the way the gather pass makes one launch of all its
@@ -496,7 +496,7 @@ std::vector<TransferPlan> TakeHsaPlans(
     const char* src = static_cast<const char*>(plan.src.host_ptr);
     char* dst = static_cast<char*>(plan.dst.host_ptr);
 
-    bool eligible = kind != hipMemcpyHostToHost && GatherShapeEligible(plan.sizes.size(), bytes);
+    bool eligible = kind != hipMemcpyHostToHost && HsaShapeEligible(plan.sizes.size(), bytes);
     if (eligible && kind == hipMemcpyDeviceToDevice) {
       // The source's copy engine writes into the destination, and ROCr asks that
       // the agents of a copy reach both buffers: peer access both ways.  (The

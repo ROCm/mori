@@ -625,8 +625,9 @@ add_test(NAME test_hbm_copy_hsa COMMAND test_hbm_copy_hsa)
 # every copy HbmCopyEngine makes between GPUs or to registered host memory goes
 # through it where it can.  A run with it off covers the gather path.  The two
 # variables are set here and not by the tests because ROCr reads
-# HSA_SDMA_LINEAR_B2B once, before the first HIP call.  The cases that count
-# gather launches skip themselves when the batch copy takes their plans.
+# HSA_SDMA_LINEAR_B2B once, before the first HIP call.  Fragments under 8 KiB on
+# average stay with the gather kernel, so the gather cases still run; the cases
+# for the batch copy itself are in test_hbm_copy_hsa and, between two GPUs, here.
 add_test(NAME test_transfer_engine_hsa COMMAND test_transfer_engine)
 add_test(NAME test_hbm_backend_hsa COMMAND test_hbm_backend)
 set_tests_properties(

@@ -64,6 +64,21 @@ bool HsaBatchCopyEnabled();
 // HsaBatchCopyEnabled() uses the same test.
 bool HsaBatchCopyRequested();
 
+// Which plans the batch copy is worth using for.  The copy engine pays a fixed
+// cost per fragment, about 150 ns to the GPU and 100 ns from it, whatever the
+// fragment size, while the gather kernel copies the fragments in parallel.
+// Measured on MI355X with 6000 fragments in a call, copy engine against kernel:
+// 2 KiB is 3.5x slower to the GPU and 2.3x from it, 4 KiB 2.0x and 1.4x, 8 KiB
+// 1.2x and 1.0x, 16 KiB 0.95x.  Below the floor the kernel is the faster path; at
+// it and above, the copy engine is level or ahead and takes no compute units.
+// There is no upper bound, unlike the kernel's: a large fragment is the copy
+// engine's best case, and its other way is one hipMemcpy each.  One fragment is
+// hipMemcpy's best case, and 0 is nothing to copy.
+inline constexpr size_t kHsaMinMeanFragmentBytes = 8ULL << 10;
+inline bool HsaShapeEligible(size_t fragments, size_t bytes) {
+  return fragments >= 2 && bytes / fragments >= kHsaMinMeanFragmentBytes;
+}
+
 // Blocks until every fragment has landed.  `src_device` / `dst_device` are HIP
 // device ordinals, or -1 for host memory.  Fragments must not overlap.
 HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,
