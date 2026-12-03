@@ -1929,6 +1929,17 @@ int ccoWindowDeregister(ccoComm* comm, ccoWindow_t win) {
 /*                            ccoDevCommCreate                             */
 /* ========================================================================== */
 
+// Opens this comm's NICs for a DevComm; a failure (e.g. rail flags that differ) is an error.
+static int CcoOpenNics(ccoComm* comm) {
+  try {
+    comm->ctx->EnsureRdmaTransport();
+  } catch (const std::exception& e) {
+    MORI_SHMEM_ERROR("ccoDevCommCreate: opening the NICs failed: {}", e.what());
+    return -1;
+  }
+  return 0;
+}
+
 // Resolves a GDA / proxy connection type to the type it gives and its peer mask
 // (empty for NONE). No RDMA, CROSSNODE on a single node, an unknown type or no
 // matching peer resolve to NONE.
@@ -2170,7 +2181,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
   }
 
   // FULL reaches LSA peers by NIC loopback; keyed on the requested type so all ranks open theirs.
-  if (reqs->gdaConnectionType == CCO_GDA_CONNECTION_FULL) comm->ctx->EnsureRdmaTransport();
+  if (reqs->gdaConnectionType == CCO_GDA_CONNECTION_FULL && CcoOpenNics(comm) != 0) return -1;
   // GDA QPs go to gdaPeerMask, proxy QPs to proxyPeerMask (ccoProxy queues only).
   std::vector<bool> gdaPeerMask;
   ccoGdaConnectionType connType = CcoResolveConnection(comm, reqs->gdaConnectionType, &gdaPeerMask);
@@ -2205,8 +2216,8 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
       proxyReq.connType >= CCO_GDA_CONNECTION_NONE && proxyReq.connType <= CCO_GDA_CONNECTION_RAIL;
   // As for GDA: a FULL proxy connection reaches LSA peers by NIC loopback. On an
   // lsaOnly comm it resolves to NONE, which the agreement below reports.
-  if (proxyReq.connType == CCO_GDA_CONNECTION_FULL && !comm->lsaOnly)
-    comm->ctx->EnsureRdmaTransport();
+  if (proxyReq.connType == CCO_GDA_CONNECTION_FULL && !comm->lsaOnly && CcoOpenNics(comm) != 0)
+    return -1;
   std::vector<bool> proxyPeerMask;
   const ccoGdaConnectionType proxyConnType = CcoResolveConnection(
       comm, proxyConnValid ? proxyReq.connType : CCO_GDA_CONNECTION_NONE, &proxyPeerMask);

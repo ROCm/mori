@@ -120,6 +120,7 @@ class Context {
   bool RdmaTransportEnabled() const { return GetRdmaDeviceContext() != nullptr; }
 
   // Open the NICs, select this GPU's and set canRDMA. Idempotent and local (no collective).
+  // Rail flags (MORI_ENABLE_RAIL_ONLY) are checked and planned here; throws if they differ.
   void EnsureRdmaTransport();
   RdmaDeviceContext* GetRailContext(int peerRank) const {
     const int nCtx = static_cast<int>(allRdmaDeviceContexts.size());
@@ -224,6 +225,9 @@ class Context {
   bool p2pDisabled{false};
   bool proxyEnabled{false};
   bool railOnly{false};
+  // MORI_ENABLE_RAIL(_ONLY) on this rank, and the first rank that differs (-1: none).
+  bool railRequested{false};
+  int railMismatchRank{-1};
   std::string myHostname;
   std::vector<PeerInfo> peerInfos;
   std::vector<PeerCapabilities> peerCaps;

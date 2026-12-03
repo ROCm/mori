@@ -33,8 +33,9 @@
 //   4. A config from an older caller (size ends before lsaOnly) keeps the lsaOnly
 //      default even when the bytes past `size` say otherwise: over the same two
 //      teams its comm opens the NICs. Needs an even nranks, as 3 does.
-//   5. MORI_ENABLE_RAIL_ONLY set on rank 0 only: ccoCommCreate fails on every rank
-//      instead of ending the process.
+//   5. MORI_ENABLE_RAIL_ONLY set on rank 0 only. Rails only place RDMA traffic: an
+//      lsaOnly comm is created; a comm over two LSA teams, which opens the NICs, fails
+//      on every rank instead of ending the process.
 
 #include <sched.h>
 #include <stdlib.h>
@@ -53,7 +54,7 @@ using namespace mori::cco;
 static const size_t PER_RANK_VMM_SIZE = 256ULL * 1024 * 1024;
 static const size_t WINDOW_SIZE = 4096;
 // Rank 0 hands out the ids for comms 3 to 5 through its window in comm 2.
-static const size_t kUidSlots = 3;
+static const size_t kUidSlots = 4;
 static const size_t kPatternOffset = kUidSlots * sizeof(ccoUniqueId);
 
 #define FAIL(...)                                \
@@ -211,8 +212,18 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     if (rank == 0) setenv("MORI_ENABLE_RAIL_ONLY", "1", 1);
     ccoComm* comm3 = nullptr;
     int rc = ccoCommCreate(ids[2], nranks, rank, PER_RANK_VMM_SIZE, &config, &comm3);
+    if (rc != 0) FAIL("an lsaOnly comm refused rail flags set on rank 0 only");
+    ccoCommDestroy(comm3);
+    if (nranks % 2 == 0) {
+      setenv("MORI_VPOD_ID", rank < nranks / 2 ? "0" : "1", 1);
+      ccoComm* comm4 = nullptr;
+      ccoCommConfig rdma = CCO_COMM_CONFIG_INITIALIZER;  // lsaOnly off
+      rdma.cpuAffinity = 0;
+      rc = ccoCommCreate(ids[3], nranks, rank, PER_RANK_VMM_SIZE, &rdma, &comm4);
+      unsetenv("MORI_VPOD_ID");
+      if (rc == 0 || comm4 != nullptr) FAIL("a comm that opens the NICs accepted the rail flags");
+    }
     unsetenv("MORI_ENABLE_RAIL_ONLY");
-    if (rc == 0 || comm3 != nullptr) FAIL("rail flags set on rank 0 only were accepted");
   }
 
   printf("[rank %d] PASS\n", rank);

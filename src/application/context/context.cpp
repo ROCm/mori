@@ -60,11 +60,7 @@ Context::Context(BootstrapNetwork& bootNet, bool deferRdma) : bootNet(bootNet) {
   p2pDisabled = env::IsEnvVarEnabled("MORI_DISABLE_P2P");
   proxyEnabled = env::IsEnvVarEnabled("MORI_ENABLE_HOST_PROXY");
   CollectHostNames();
-  if (env::IsEnvVarEnabled("MORI_ENABLE_RAIL_ONLY") || env::IsEnvVarEnabled("MORI_ENABLE_RAIL")) {
-    railOnly = RailOnlyEligible();
-    if (!railOnly)
-      MORI_APP_ERROR("MORI_ENABLE_RAIL_ONLY requested but not eligible; using full mesh");
-  }
+  // Rails place RDMA traffic, so EnsureRdmaTransport checks and plans them.
   // Lightweight: peer capabilities, plus NIC selection unless deferRdma. No QP
   // creation, no AllToAll. Modules that need the initial RDMA endpoint set must
   // explicitly call BuildInitialEndpoints() afterwards.
@@ -234,7 +230,7 @@ void Context::CollectHostNames() {
 
   peerInfos.resize(WorldSize());
   std::map<std::string, int> seenPerNode;
-  bool anyRailMismatch = false;
+  railRequested = my.railFlag;
   for (int i = 0; i < WorldSize(); i++) {
     const Pack& other = global[i];
     std::string peerNodeId(other.nodeId);
@@ -242,23 +238,12 @@ void Context::CollectHostNames() {
     peerInfos[i].sameProcess = peerInfos[i].sameHost && (other.pid == my.pid);
     peerInfos[i].rankInNode = seenPerNode[peerNodeId]++;
     peerInfos[i].kfdNodeId = other.kfdNodeId;
-    if (other.railFlag != my.railFlag) {
-      MORI_APP_ERROR("MORI_ENABLE_RAIL_ONLY mismatch: rank {} has {}={}, this rank ({}) has {}", i,
-                     other.railFlag ? "on" : "off", other.railFlag, LocalRank(),
-                     my.railFlag ? "on" : "off");
-      anyRailMismatch = true;
-    }
+    if (other.railFlag != my.railFlag && railMismatchRank < 0) railMismatchRank = i;
     if (LocalRank() == 0) {
       MORI_APP_TRACE("rank {} nodeId={} pid={} rankInNode={} kfdNode={} sameHost={} sameProcess={}",
                      i, peerNodeId, other.pid, peerInfos[i].rankInNode, other.kfdNodeId,
                      peerInfos[i].sameHost, peerInfos[i].sameProcess);
     }
-  }
-  // Every rank sees a mismatch, so all of them throw (ccoCommCreate turns it into an error).
-  if (anyRailMismatch) {
-    throw std::runtime_error(
-        "MORI_ENABLE_RAIL_ONLY must be set identically on all ranks; mismatched ranks would hang "
-        "at ConnectEndpoint");
   }
 }
 
@@ -335,6 +320,20 @@ void Context::InitializeTopologyAndTransports(bool deferRdma) {
 
 void Context::EnsureRdmaTransport() {
   if (rdmaInitDone) return;
+  // Every rank sees a mismatch, so all of them throw (ccoCommCreate turns it into an error).
+  if (railMismatchRank >= 0) {
+    MORI_APP_ERROR("MORI_ENABLE_RAIL_ONLY mismatch: rank {} has it {}, this rank ({}) {}",
+                   railMismatchRank, railRequested ? "off" : "on", LocalRank(),
+                   railRequested ? "on" : "off");
+    throw std::runtime_error(
+        "MORI_ENABLE_RAIL_ONLY must be set identically on all ranks; mismatched ranks would hang "
+        "at ConnectEndpoint");
+  }
+  if (railRequested) {
+    railOnly = RailOnlyEligible();
+    if (!railOnly)
+      MORI_APP_ERROR("MORI_ENABLE_RAIL_ONLY requested but not eligible; using full mesh");
+  }
   int rankInNode = peerInfos[LocalRank()].rankInNode;
   // A retry after a throw: free the contexts built on the old devices before the devices.
   allRdmaDeviceContexts.clear();

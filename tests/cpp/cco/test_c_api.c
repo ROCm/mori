@@ -531,7 +531,10 @@ static int run_rank(int rank, int nranks, const moriCcoUniqueId_t* uid) {
   cfg.flags = MORI_CCO_COMM_LSA_ONLY | MORI_CCO_COMM_NO_CPU_AFFINITY;
   cfg.perRankVaBytes = (size_t)8 << 30;
   moriCcoComm_t comm = NULL;
+  // Rails place RDMA traffic only, so an LSA-only comm takes rail flags that differ.
+  if (rank == 0) setenv("MORI_ENABLE_RAIL_ONLY", "1", 1);
   OK(api.commCreate(uid, nranks, rank, &cfg, &comm));
+  unsetenv("MORI_ENABLE_RAIL_ONLY");
   if (comm == NULL) FAIL("NULL comm");
   if (hipPeekAtLastError() != hipSuccess) FAIL("commCreate left a sticky HIP error");
   if (sched_getaffinity(0, sizeof(cpusAfter), &cpusAfter) != 0) FAIL("sched_getaffinity");
