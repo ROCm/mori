@@ -14,9 +14,9 @@ permissions:
 jobs:
   test:
     name: RAS TSan (hosted Ubuntu)
-    # Reuse the hosted Ubuntu runner type used by netmon.yml, retaining its
-    # standard host memory layout and container security settings.
-    runs-on: ubuntu-latest
+    # Pin the host OS while investigating sanitizer startup failures on 26.04.
+    # Retain the runner's standard memory and container security settings.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       IMAGE: mori-ras-tsan:${{ github.run_id }}
@@ -32,12 +32,19 @@ jobs:
       - name: Report host memory configuration
         run: |
           uname -sr
-          printf 'vm.mmap_rnd_bits='
-          if [ -r /proc/sys/vm/mmap_rnd_bits ]; then
-            cat /proc/sys/vm/mmap_rnd_bits
-          else
-            echo 'unavailable to the runner user'
-          fi
+          cat /etc/os-release
+          # Some kernels restrict these reads to root. sudo is read-only here;
+          # do not write sysctl values or change the process personality.
+          for key in vm.mmap_rnd_bits vm.mmap_rnd_compat_bits kernel.randomize_va_space; do
+            if value=$(sysctl -n "$key" 2>/dev/null); then
+              printf '%s=%s\n' "$key" "$value"
+            elif value=$(sudo -n sysctl -n "$key" 2>/dev/null); then
+              printf '%s=%s (read as root)\n' "$key" "$value"
+            else
+              printf '%s=unavailable (read-only queries denied)\n' "$key"
+            fi
+          done
+          grep -E '^(NoNewPrivs|Seccomp|Seccomp_filters|CapEff):' /proc/self/status || true
 
       - name: Build MORI CI image
         # Reuse MORI's ROCm 7.2.4 compatibility toolchain without the large
@@ -46,6 +53,22 @@ jobs:
           docker build -t "$IMAGE-base" -f docker/Dockerfile.ras-tsan-base docker
           docker build --build-arg BASE_IMAGE="$IMAGE-base" \
             -t "$IMAGE" -f docker/Dockerfile.dev docker
+
+      - name: Report container memory configuration
+        # Use the same user and default security settings as the TSan container.
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            "$IMAGE" bash -c '
+              uname -sr
+              cat /etc/os-release
+              for key in vm.mmap_rnd_bits vm.mmap_rnd_compat_bits kernel.randomize_va_space; do
+                printf "%s=" "$key"
+                sysctl -n "$key" 2>/dev/null || echo "unavailable to the container user"
+              done
+              grep -E "^(NoNewPrivs|Seccomp|Seccomp_filters|CapEff):" /proc/self/status || true
+              printf "personality="
+              cat /proc/self/personality || true
+            '
 
       - name: MORI-RAS TSan
         # These tests need no GPU/NIC device access. The default Docker security
