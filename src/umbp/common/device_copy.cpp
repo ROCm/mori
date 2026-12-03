@@ -24,6 +24,9 @@
 // MIT License
 #include "umbp/common/device_copy.h"
 
+#include <atomic>
+#include <cstdint>
+
 #include "mori/utils/mori_log.hpp"
 
 namespace mori::umbp {
@@ -41,10 +44,56 @@ void EnsureHipInitialized() {
   (void)initialized;
 }
 
+// NoteHostRegion's table: a slot is live while its end is nonzero.  Readers
+// only load; a region is noted before its memory is used and forgotten before
+// it is freed, so a racing reader at worst asks HIP.
+constexpr size_t kHostRegions = 64;
+struct HostRegion {
+  std::atomic<uintptr_t> base{0};
+  std::atomic<uintptr_t> end{0};
+};
+HostRegion g_host_regions[kHostRegions];
+
+bool InNotedHostRegion(const void* ptr) {
+  const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
+  for (const auto& region : g_host_regions) {
+    const uintptr_t end = region.end.load(std::memory_order_acquire);
+    if (end == 0) continue;
+    if (address >= region.base.load(std::memory_order_relaxed) && address < end) return true;
+  }
+  return false;
+}
+
 }  // namespace
+
+void NoteHostRegion(const void* base, size_t bytes) {
+  if (base == nullptr || bytes == 0) return;
+  const uintptr_t start = reinterpret_cast<uintptr_t>(base);
+  for (auto& region : g_host_regions) {
+    uintptr_t expected = 0;
+    if (region.base.compare_exchange_strong(expected, start, std::memory_order_relaxed)) {
+      region.end.store(start + bytes, std::memory_order_release);
+      return;
+    }
+  }
+}
+
+void ForgetHostRegion(const void* base) {
+  const uintptr_t start = reinterpret_cast<uintptr_t>(base);
+  for (auto& region : g_host_regions) {
+    if (region.base.load(std::memory_order_relaxed) != start ||
+        region.end.load(std::memory_order_relaxed) == 0) {
+      continue;
+    }
+    region.end.store(0, std::memory_order_release);
+    region.base.store(0, std::memory_order_release);
+    return;
+  }
+}
 
 PointerLocation DetectPointerLocation(const void* ptr) {
   if (ptr == nullptr) return {};
+  if (InNotedHostRegion(ptr)) return {};
   EnsureHipInitialized();
 
   hipPointerAttribute_t attributes{};

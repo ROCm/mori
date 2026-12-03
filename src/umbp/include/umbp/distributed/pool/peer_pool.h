@@ -369,6 +369,15 @@ class PeerPool {
   // each promoted copy so the read is served from there.
   void PromoteForRead(const std::vector<std::string>& keys,
                       std::vector<std::optional<uint32_t>>* preferred);
+  // Evict with lifecycle_mutex_ already held (shared) by the caller.
+  // `clean_only`: free only copies the tier below also holds; leave the rest.
+  std::vector<PoolEvictResult> EvictHeld(const std::vector<PoolEvictRequest>& requests,
+                                         PoolEvictMode mode, bool clean_only = false);
+  // For a promotion that found `backend_id` full: drops about `bytes` of its
+  // coldest copies that the tier below also holds.  lifecycle_mutex_ held.
+  bool MakeRoomHeld(uint32_t backend_id, uint64_t bytes);
+  // The backend below `tier_index` already holding `key`, or kMaxBackends.
+  uint32_t CopyBelowLocked(const std::string& key, LogicalTierGraph::TierIndex tier_index) const;
   // Backend that currently holds the key, or kMaxBackends. The placement index
   // is process-local and can be stale or empty (after a restart, or once
   // another path evicted the key), so the backends are the authority.
@@ -462,7 +471,8 @@ class PeerPool {
   // no rescan, which is what keeps repeated commits off the placement map.
   std::vector<size_t> queued_by_tier_;
   bool stop_transition_worker_ = false;
-  std::thread transition_worker_;
+  std::vector<std::thread> transition_workers_;
+  std::mutex watermark_offload_mutex_;                            // see TransitionWorkerLoop
   std::chrono::milliseconds evict_demotion_retry_budget_{30000};  // transition worker only
 
   // Local watermark eviction.  local_evict_mutex_ guards local_evict_,
