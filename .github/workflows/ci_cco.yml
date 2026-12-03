@@ -1059,8 +1059,9 @@ jobs:
           - torch: "2.15"
             index: https://download.pytorch.org/whl/rocm7.14
             spec: torch==2.15.0
+          # Nightlies follow the newest ROCm; rocm10.0 stopped at 2.16 (2026-11-19).
           - torch: nightly
-            index: https://download.pytorch.org/whl/nightly/rocm10.0
+            index: https://download.pytorch.org/whl/nightly/rocm10.1
             spec: --pre torch
     env:
       CT: docker
@@ -1094,6 +1095,13 @@ jobs:
               python -m venv --without-pip /tmp/torch-venv && \
               $PIP install --index-url ${{ matrix.index }} ${{ matrix.spec }} && \
               $PIP install numpy"
+            # A torch on pip ROCm needs its devel package, expanded, for the backend's JIT
+            # to compile HIP (else: cannot find ROCm device library).
+            $CT exec $CONTAINER bash -c "\
+              v=\$($PY -c 'import importlib.metadata as m; print(m.version(\"rocm\"))' 2>/dev/null) && \
+              [ -n \"\$v\" ] || exit 0; \
+              $PIP install --index-url ${{ matrix.index }} \"rocm[devel]==\$v\" && \
+              /tmp/torch-venv/bin/rocm-sdk init"
           fi
           $CT exec $CONTAINER bash -c "\
             $PIP install pytest pytest-timeout expecttest /tmp/mori-dist/amd_mori-*.whl && \
