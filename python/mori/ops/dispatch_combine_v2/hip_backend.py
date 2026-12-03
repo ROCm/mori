@@ -2791,7 +2791,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     def v2sdma_word_view(self, name):
         """intranode_kernel='v2_sdma' (tests, diagnostics): device view of one array
         of the words (v2sdma_words): int64 for rows/errors/base/place/tag/counter,
-        int32 for progress/trigger2/progress2. world_size entries (errors: 2)."""
+        int32 for progress/trigger2/progress2/mark and marktag. world_size entries
+        (errors: 2, counter and marktag: 1)."""
         if not self._v2sdma:
             raise ValueError("v2sdma_word_view needs intranode_kernel='v2_sdma'")
         words = v2sdma_words(self.cfg.world_size)
@@ -2800,8 +2801,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         if view is None:
             w = self.cfg.world_size
             ptr = self.arena.local_ptr("send_count") + words[name] * 8
-            if name in ("progress", "trigger2", "progress2"):
+            if name in ("progress", "trigger2", "progress2", "mark"):
                 view = from_gpu_ptr(ptr, (w,), torch.int32)
+            elif name == "marktag":
+                view = from_gpu_ptr(ptr, (1,), torch.int32)
             else:
                 n = {"errors": 2, "counter": 1}.get(name, w)
                 view = from_gpu_ptr(ptr, (n,), torch.int64)

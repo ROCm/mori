@@ -1307,7 +1307,9 @@ class V2SdmaArenaTest(unittest.TestCase):
                 "progress": 96,
                 "trigger2": 100,
                 "progress2": 104,
-                "words": 108,
+                "mark": 108,
+                "marktag": 112,
+                "words": 113,
             },
         )
         for w in (1, 2, 3, 4, 7, 8, 16, 64):
@@ -1325,11 +1327,14 @@ class V2SdmaArenaTest(unittest.TestCase):
                 self.assertEqual(counter % 256, 0)
                 self.assertGreaterEqual(counter, (4 * w + 2) * 8)
                 # SyncWordsSlot(which, src): counter + 256 B + which * half u64 + src u32.
-                for which, name in enumerate(("progress", "trigger2", "progress2")):
+                names = ("progress", "trigger2", "progress2", "mark")
+                for which, name in enumerate(names):
                     start = counter + 256 + which * half * 8
                     self.assertEqual(words[name] * 8, start)
                     self.assertLessEqual(start + 4 * w, (words[name] + half) * 8)
-                self.assertEqual(words["words"], words["progress2"] + half)
+                # MarkTagSlot: SyncWordsSlot(4, 0).
+                self.assertEqual(words["marktag"] * 8, counter + 256 + 4 * half * 8)
+                self.assertEqual(words["words"], words["marktag"] + 1)
 
     def test_staging_layout_mirrors_the_kernel(self):
         for overrides in (
