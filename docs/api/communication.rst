@@ -194,7 +194,8 @@ From a ``max_num_inp_token_across_ranks`` of 512, each peer's rows split over th
 link's queues ``q`` and ``q ^ 1`` when the device communicator reports them on two
 engines on every rank (``DevCommHandle.sdma_paired_engines``); otherwise each
 peer's rows stay on one queue, since two queues on one engine only slow each other
-down.
+down. On gfx942 (MI300X) a peer's rows always stay on one queue: one engine already
+fills a link there, and a second only adds its posts and trigger.
 
 .. list-table::
    :header-rows: 1
