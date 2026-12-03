@@ -89,16 +89,20 @@ struct PlanOptions {
   // makes kNodeAware behave as kUniform.
   int ranksPerNode = 0;
   // The NIC each rank sends through, when ranks share NICs. Empty means one NIC
-  // per rank.
+  // per rank. Ids are global across the communicator and dense, in
+  // [0, commSize): NIC 0 of two nodes are two ids.
   std::vector<int> nicOfRank;
 };
 
 // Bytes assigned so far to each source rank and NIC. A communicator keeps one
 // across its ungrouped calls so they balance as a sequence. Every rank must
 // apply the same calls in the same order for the copies to stay identical.
+// It records the NIC map it was counted under, and AssignOwners refuses it under
+// another map: reset it (assign {}) when the map changes.
 struct BalanceState {
   std::vector<uint64_t> rankBytes;
   std::vector<uint64_t> nicBytes;
+  std::vector<int> nicOfRank;
 };
 
 struct LogicalReshardPlan {
@@ -117,6 +121,7 @@ Status PlanSet(const std::vector<ReshardEntry>& set, int commSize, const PlanOpt
                BalanceState* state, LogicalReshardPlan* out);
 
 // What one rank sends and receives, as indices into the geometry's fragments.
+// Empty for a plan that a failed call left default-constructed.
 struct RankView {
   std::vector<uint32_t> sends;
   std::vector<uint32_t> recvs;
@@ -128,6 +133,13 @@ std::vector<uint64_t> SendBytesPerRank(const LogicalReshardPlan& plan);
 // Cache keys. GeometryKey covers everything BuildGeometry reads. PlanKey adds the
 // options and a caller tag standing for the communicator's identity and epoch
 // and the route, topology and capability versions.
+//
+// PlanKey keys only plans built with state == nullptr (a group, from zero load).
+// Owners chosen under a BalanceState depend on every earlier call, which no key
+// covers: a cache hit would return stale owners and leave the state behind, and
+// two processes whose caches hit differently would pick different senders for
+// one fragment. Ungrouped calls cache the SetGeometry by GeometryKey and call
+// AssignOwners on every call.
 std::string GeometryKey(const std::vector<ReshardEntry>& set, int commSize);
 std::string PlanKey(const std::vector<ReshardEntry>& set, int commSize, const PlanOptions& options,
                     uint64_t contextTag);

@@ -61,7 +61,14 @@ class PlanCache {
       return;
     }
     lru_.emplace_front(key, std::move(value));
-    index_[key] = lru_.begin();
+    try {
+      index_[key] = lru_.begin();
+    } catch (...) {
+      // A node without an index entry would hold a slot until eviction, and its
+      // eviction would erase the live entry of the same key.
+      lru_.pop_front();
+      throw;
+    }
     if (lru_.size() > capacity_) {
       index_.erase(lru_.back().first);
       lru_.pop_back();

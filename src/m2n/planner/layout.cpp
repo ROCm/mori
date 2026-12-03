@@ -126,8 +126,10 @@ TensorLayout CanonicalMesh(const TensorLayout& t) {
   return c;
 }
 
-// Folds every dimension that neither side shards into its outer neighbour.
-// Tiles are row-major, so this changes no byte and no byte's position.
+// Folds every dimension that neither side shards into its outer neighbour, and
+// drops the ones of extent 1, wherever they are: a leading [1, ...] has no
+// outer neighbour, but holds no layout either. Tiles are row-major, so this
+// changes no byte and no byte's position.
 void FoldUnsharded(TensorLayout* a, TensorLayout* b) {
   const size_t ndims = a->localShape.size();
   std::vector<bool> sharded(ndims, false);
@@ -136,15 +138,23 @@ void FoldUnsharded(TensorLayout* a, TensorLayout* b) {
       if (p != kReplicate) sharded[p] = true;
     }
   }
-  std::vector<int> folded(ndims);
+  std::vector<int> folded(ndims, -1);  // -1: dropped
   int kept = -1;
   for (size_t d = 0; d < ndims; ++d) {
-    if (d == 0 || sharded[d]) ++kept;
+    // Unsharded, so both sides have the global extent here.
+    if (!sharded[d] && a->localShape[d] == 1) continue;
+    if (kept < 0 || sharded[d]) ++kept;
     folded[d] = kept;
+  }
+  if (kept < 0) {  // every dimension had extent 1: keep one
+    kept = 0;
+    folded[0] = 0;
   }
   for (TensorLayout* t : {a, b}) {
     std::vector<uint64_t> local(kept + 1, 1);
-    for (size_t d = 0; d < ndims; ++d) local[folded[d]] *= t->localShape[d];
+    for (size_t d = 0; d < ndims; ++d) {
+      if (folded[d] >= 0) local[folded[d]] *= t->localShape[d];
+    }
     t->localShape = std::move(local);
     for (int& p : t->placements) {
       if (p != kReplicate) p = folded[p];

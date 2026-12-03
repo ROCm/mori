@@ -22,7 +22,9 @@
 #include "src/m2n/planner/planner.hpp"
 
 #include <algorithm>
+#include <new>
 #include <numeric>
+#include <string>
 #include <tuple>
 #include <utility>
 
@@ -32,8 +34,15 @@ namespace {
 
 // RankView indexes fragments with uint32_t.
 constexpr uint64_t kMaxFragments = UINT32_MAX;
+// Host memory one set's geometry may take: the fragment count alone is an
+// indexing limit, and at 4 Gi fragments it would admit hundreds of GB.
+constexpr uint64_t kMaxGeometryBytes = uint64_t{4} << 30;
 // The fragment bound is loose for unaligned tiles; don't reserve past this.
 constexpr uint64_t kMaxReserve = uint64_t{1} << 20;
+
+// AppendFragments walks exactly three dimensions and Region holds two outer
+// levels; raising kMaxTensorDims needs both made generic first.
+static_assert(kMaxTensorDims == 3, "AppendFragments and Region assume 3 tensor dimensions");
 
 void AppendFragments(uint32_t entry, const ResolvedLayout& src, const ResolvedLayout& dst,
                      std::vector<Fragment>* out) {
@@ -94,6 +103,10 @@ void PutLayout(std::string* key, const TensorLayout& t) {
 
 Status BuildGeometry(const std::vector<ReshardEntry>& set, int commSize,
                      std::shared_ptr<const SetGeometry>* out) {
+  if (commSize < 1) {
+    return Status::Invalid("the communicator size must be positive, not " +
+                           std::to_string(commSize));
+  }
   if (set.size() > UINT32_MAX) return Status::Unsupported("too many tensors in one set");
   auto g = std::make_shared<SetGeometry>();
   g->commSize = commSize;
@@ -102,10 +115,11 @@ Status BuildGeometry(const std::vector<ReshardEntry>& set, int commSize,
   g->dst.resize(numEntries);
   g->replicaBase.resize(numEntries);
 
-  uint64_t numFragments = 0;
+  uint64_t numFragments = 0, geometryBytes = 0;
   for (uint32_t e = 0; e < numEntries; ++e) {
+    const std::string where = "entry " + std::to_string(e) + ": ";
     Status s = ResolvePair(set[e].src, set[e].dst, commSize, &g->src[e], &g->dst[e]);
-    if (!s.ok()) return Status{s.code, "entry " + std::to_string(e) + ": " + s.message};
+    if (!s.ok()) return Status{s.code, where + s.message};
     // Bound the fragment count before allocating: per destination rank, the
     // product over dimensions of the source tiles its tile spans.
     const ResolvedLayout& src = g->src[e];
@@ -117,27 +131,40 @@ Status BuildGeometry(const std::vector<ReshardEntry>& set, int commSize,
       if (perRank > kMaxFragments) break;
     }
     if (perRank > kMaxFragments || perRank * dst.meshSize > kMaxFragments - numFragments) {
-      return Status::Unsupported("entry " + std::to_string(e) + ": the plan exceeds " +
-                                 std::to_string(kMaxFragments) + " fragments");
+      return Status::Unsupported(where + "the plan exceeds " + std::to_string(kMaxFragments) +
+                                 " fragments");
     }
     numFragments += perRank * dst.meshSize;
+    // ...and the host memory they take, fragments plus the replica lists.
+    geometryBytes += perRank * dst.meshSize * sizeof(Fragment) + src.meshSize * sizeof(int);
+    if (geometryBytes > kMaxGeometryBytes) {
+      return Status::Unsupported(where + "the set's plan would take more than " +
+                                 std::to_string(kMaxGeometryBytes >> 30) +
+                                 " GiB of host memory; split the set");
+    }
+    // Every destination tile is covered exactly once, so the entry moves its
+    // destination mesh's bytes; check the total here, where the entry is known.
+    uint64_t entryBytes = 0;
+    if (__builtin_mul_overflow(static_cast<uint64_t>(dst.meshSize), dst.localBytes, &entryBytes) ||
+        __builtin_add_overflow(g->totalBytes, entryBytes, &g->totalBytes)) {
+      return Status::Invalid(where + "the set's total byte count overflows");
+    }
   }
 
-  g->fragments.reserve(std::min(numFragments, kMaxReserve));
-  for (uint32_t e = 0; e < numEntries; ++e) {
-    const ResolvedLayout& src = g->src[e];
-    g->replicaBase[e] = g->replicas.size();
-    g->replicas.resize(g->replicas.size() + src.numTiles * src.numReplicas);
-    for (uint64_t t = 0; t < src.numTiles; ++t) {
-      src.ReplicasOf(t, g->replicas.data() + g->replicaBase[e] + t * src.numReplicas);
+  try {
+    g->fragments.reserve(std::min(numFragments, kMaxReserve));
+    for (uint32_t e = 0; e < numEntries; ++e) {
+      const ResolvedLayout& src = g->src[e];
+      g->replicaBase[e] = g->replicas.size();
+      g->replicas.resize(g->replicas.size() + src.numTiles * src.numReplicas);
+      for (uint64_t t = 0; t < src.numTiles; ++t) {
+        src.ReplicasOf(t, g->replicas.data() + g->replicaBase[e] + t * src.numReplicas);
+      }
+      AppendFragments(e, src, g->dst[e], &g->fragments);
     }
-    AppendFragments(e, src, g->dst[e], &g->fragments);
-  }
-
-  for (const Fragment& f : g->fragments) {
-    if (__builtin_add_overflow(g->totalBytes, f.region.Bytes(), &g->totalBytes)) {
-      return Status::Invalid("the set's total byte count overflows");
-    }
+  } catch (const std::bad_alloc&) {
+    return Status::Unsupported("out of host memory building the plan for " +
+                               std::to_string(numFragments) + " fragments");
   }
   *out = std::move(g);
   return Status::Ok();
@@ -148,6 +175,10 @@ Status AssignOwners(std::shared_ptr<const SetGeometry> geometry, const PlanOptio
   if (!geometry) return Status::Invalid("no geometry to assign owners on");
   const SetGeometry& g = *geometry;
   const int commSize = g.commSize;
+  if (commSize < 1) {
+    return Status::Invalid("the communicator size must be positive, not " +
+                           std::to_string(commSize));
+  }
   const int perNode = options.ranksPerNode;
   if (perNode < 0 || (perNode > 0 && commSize % perNode != 0)) {
     return Status::Invalid("ranks per node (" + std::to_string(perNode) +
@@ -161,7 +192,12 @@ Status AssignOwners(std::shared_ptr<const SetGeometry> geometry, const PlanOptio
     }
     numNics = 0;
     for (int nic : options.nicOfRank) {
-      if (nic < 0) return Status::Invalid("negative NIC index in the NIC map");
+      // Global ids: a communicator cannot have more NICs than ranks, and a sparse
+      // or per-node id would size the NIC table by the id, not by the NICs.
+      if (nic < 0 || nic >= commSize) {
+        return Status::Invalid("NIC index " + std::to_string(nic) + " outside [0, " +
+                               std::to_string(commSize) + "); NIC ids are global and dense");
+      }
       numNics = std::max(numNics, static_cast<size_t>(nic) + 1);
     }
   }
@@ -171,9 +207,16 @@ Status AssignOwners(std::shared_ptr<const SetGeometry> geometry, const PlanOptio
   if (st.rankBytes.empty() && st.nicBytes.empty()) {
     st.rankBytes.assign(commSize, 0);
     st.nicBytes.assign(numNics, 0);
+    st.nicOfRank = options.nicOfRank;
   }
-  if (st.rankBytes.size() != static_cast<size_t>(commSize) || st.nicBytes.size() != numNics) {
-    return Status::Invalid("the balance state belongs to a different communicator or NIC map");
+  if (st.rankBytes.size() != static_cast<size_t>(commSize)) {
+    return Status::Invalid("the balance state belongs to a communicator of " +
+                           std::to_string(st.rankBytes.size()) + " ranks, not " +
+                           std::to_string(commSize));
+  }
+  if (st.nicOfRank != options.nicOfRank || st.nicBytes.size() != numNics) {
+    return Status::Invalid(
+        "the balance state was counted under a different NIC map; reset it when the map changes");
   }
 
   const size_t numFragments = g.fragments.size();
@@ -210,7 +253,10 @@ Status AssignOwners(std::shared_ptr<const SetGeometry> geometry, const PlanOptio
     }
     plan.owner[i] = best;
     st.rankBytes[best] += f.region.Bytes();
-    st.nicBytes[nicOf(best)] += f.region.Bytes();
+    // Under kNodeAware an owner on the destination's node sends over xGMI, not its
+    // NIC; charging the NIC would steer later off-node fragments away from it.
+    const bool onNode = nodeAware && best / perNode == f.dstRank / perNode;
+    if (!onNode) st.nicBytes[nicOf(best)] += f.region.Bytes();
   }
   *out = std::move(plan);
   return Status::Ok();
@@ -224,8 +270,16 @@ Status PlanSet(const std::vector<ReshardEntry>& set, int commSize, const PlanOpt
   return AssignOwners(std::move(geometry), options, state, out);
 }
 
+namespace {
+// A plan from a failed PlanSet/AssignOwners is default-constructed.
+bool Complete(const LogicalReshardPlan& plan) {
+  return plan.geometry && plan.owner.size() == plan.geometry->fragments.size();
+}
+}  // namespace
+
 RankView BuildRankView(const LogicalReshardPlan& plan, int rank) {
   RankView view;
+  if (!Complete(plan)) return view;
   const auto& fragments = plan.geometry->fragments;
   for (uint32_t i = 0; i < fragments.size(); ++i) {
     if (plan.owner[i] == rank) view.sends.push_back(i);
@@ -235,6 +289,7 @@ RankView BuildRankView(const LogicalReshardPlan& plan, int rank) {
 }
 
 std::vector<uint64_t> SendBytesPerRank(const LogicalReshardPlan& plan) {
+  if (!Complete(plan)) return {};
   std::vector<uint64_t> bytes(plan.geometry->commSize, 0);
   const auto& fragments = plan.geometry->fragments;
   for (size_t i = 0; i < fragments.size(); ++i) bytes[plan.owner[i]] += fragments[i].region.Bytes();

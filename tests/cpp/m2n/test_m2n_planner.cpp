@@ -130,6 +130,10 @@ std::vector<uint8_t> RawTile(uint32_t entry, const TensorLayout& t, int rank) {
 // sweeps stop early.
 bool VerifyPlan(const LogicalReshardPlan& plan, const std::vector<ReshardEntry>& set,
                 const std::string& what) {
+  if (!plan.geometry || plan.owner.size() != plan.geometry->fragments.size()) {
+    ADD_FAILURE() << what << ": no complete plan to verify";
+    return false;
+  }
   const SetGeometry& g = *plan.geometry;
   std::map<std::pair<uint32_t, int>, std::vector<uint8_t>> src, dst, want;
   std::map<std::pair<uint32_t, int>, std::vector<uint8_t>> written;
@@ -170,7 +174,13 @@ bool VerifyPlan(const LogicalReshardPlan& plan, const std::vector<ReshardEntry>&
       ADD_FAILURE() << what << ": fragment " << i << " region out of bounds";
       return false;
     }
-    auto& w = written[{f.entry, f.dstRank}];
+    auto wit = written.find({f.entry, f.dstRank});
+    if (wit == written.end()) {
+      ADD_FAILURE() << what << ": fragment " << i << " goes to rank " << f.dstRank
+                    << ", outside the destination mesh";
+      return false;
+    }
+    auto& w = wit->second;
     for (uint64_t a = 0; a < f.region.count[0]; ++a) {
       for (uint64_t b = 0; b < f.region.count[1]; ++b) {
         const uint64_t off =
@@ -223,6 +233,16 @@ LogicalReshardPlan MustPlan(const std::vector<ReshardEntry>& set, int commSize,
     plan = {std::move(empty), {}};
   }
   return plan;
+}
+
+// The owner of a one-fragment plan, or -1 when planning failed (MustPlan has
+// recorded the failure), so a regression fails the test instead of crashing it.
+int OnlyOwner(const LogicalReshardPlan& plan) {
+  if (plan.owner.size() != 1) {
+    ADD_FAILURE() << "expected one fragment, got " << plan.owner.size();
+    return -1;
+  }
+  return plan.owner[0];
 }
 
 Status ResolveOne(const TensorLayout& t, int commSize) {
@@ -422,6 +442,7 @@ TEST(M2nPlanner, FoldsUnshardedDimensions) {
   for (const auto& [what, entry] : cases) {
     const int commSize = 16;
     LogicalReshardPlan plan = MustPlan({entry}, commSize);
+    ASSERT_EQ(plan.geometry->src.size(), 1u) << what;
     EXPECT_LE(plan.geometry->src[0].ndims, 2) << what;
     EXPECT_TRUE(VerifyPlan(plan, {entry}, what));
   }
@@ -557,9 +578,11 @@ TEST(M2nPlanner, ExhaustiveMultiAxisLayouts) {
     return out;
   };
   int checked = 0;
-  auto check = [&checked](TensorLayout src, TensorLayout dst) {
+  // dstFirst puts the destination mesh at rank 0 and the source after it. The
+  // caller picks it per pair so that the multi-axis layout sits at rank 0 in
+  // half the pairs and after the other mesh in the rest, in both directions.
+  auto check = [&checked](TensorLayout src, TensorLayout dst, bool dstFirst) {
     const int srcSize = MeshSize(src), dstSize = MeshSize(dst);
-    const bool dstFirst = checked % 2;
     src.mesh.startRank = dstFirst ? dstSize : 0;
     dst.mesh.startRank = dstFirst ? 0 : srcSize;
     const std::vector<ReshardEntry> set = {{src, dst}};
@@ -573,16 +596,18 @@ TEST(M2nPlanner, ExhaustiveMultiAxisLayouts) {
     if (global.size() < 3) meshes.push_back({2, 2, 2, 2});
     const auto many = layoutsFor(global, meshes);
     const auto one = layoutsFor(global, {{1}, {2}, {3}, {4}});
-    for (const auto& m : many) {
-      for (const auto& o : one) {
-        if (!check(m, o) || !check(o, m)) return;
+    for (size_t i = 0; i < many.size(); ++i) {
+      for (size_t j = 0; j < one.size(); ++j) {
+        // flip: the multi-axis mesh m after the other one in both calls.
+        const bool flip = (i + j) % 2;
+        if (!check(many[i], one[j], flip) || !check(one[j], many[i], !flip)) return;
       }
     }
     if (global.size() == 2) {
       const auto cube = layoutsFor(global, {{2, 2, 2}});
-      for (const auto& a : cube) {
-        for (const auto& b : cube) {
-          if (!check(a, b)) return;
+      for (size_t i = 0; i < cube.size(); ++i) {
+        for (size_t j = 0; j < cube.size(); ++j) {
+          if (!check(cube[i], cube[j], (i + j) % 2)) return;
         }
       }
     }
@@ -635,8 +660,8 @@ TEST(M2nPlanner, UngroupedCallsBalanceThroughState) {
   BalanceState state;
   std::vector<int> owners, fresh;
   for (int call = 0; call < 4; ++call) {
-    owners.push_back(MustPlan(one, 3, {}, &state).owner[0]);
-    fresh.push_back(MustPlan(one, 3).owner[0]);
+    owners.push_back(OnlyOwner(MustPlan(one, 3, {}, &state)));
+    fresh.push_back(OnlyOwner(MustPlan(one, 3)));
   }
   EXPECT_EQ(owners, (std::vector<int>{0, 1, 0, 1}));
   EXPECT_EQ(fresh, (std::vector<int>{0, 0, 0, 0}));
@@ -693,8 +718,8 @@ TEST(M2nPlanner, NodeAwareBreaksTiesOnTheRail) {
   options.ranksPerNode = 4;
   options.loadBalance = LoadBalance::kNodeAware;
   BalanceState state;
-  EXPECT_EQ(MustPlan(one, 8, options, &state).owner[0], 3);
-  EXPECT_EQ(MustPlan(one, 8, options, &state).owner[0], 2);
+  EXPECT_EQ(OnlyOwner(MustPlan(one, 8, options, &state)), 3);
+  EXPECT_EQ(OnlyOwner(MustPlan(one, 8, options, &state)), 2);
 }
 
 TEST(M2nPlanner, PlansAreDeterministic) {
@@ -777,12 +802,41 @@ TEST(M2nPlanner, KeysCoverEveryInput) {
   changed[0].src.elementBytes = 4;
   changed[0].dst.elementBytes = 4;
   EXPECT_NE(key, GeometryKey(changed, 6));
+  // Each side on its own, and the mesh's shape at the same rank count: a source
+  // replicated over [4] and over [2, 2] are different layouts.
+  changed = base;
+  changed[0].src.localShape = {4, 8};
+  EXPECT_NE(key, GeometryKey(changed, 6));
+  changed = base;
+  changed[0].src.mesh.dims = {2, 2};
+  changed[0].src.placements = {0, R};
+  EXPECT_NE(key, GeometryKey(changed, 6));
+  changed = base;
+  changed[0].src.placements = {R};
+  EXPECT_NE(key, GeometryKey(changed, 6));
+  // The set's size and order.
+  const ReshardEntry other = {Layout({8, 8}, 2, {1}, 0, {R}), Layout({8, 2}, 2, {4}, 1, {1})};
+  changed = base;
+  changed.push_back(other);
+  const std::string two = GeometryKey(changed, 6);
+  EXPECT_NE(key, two);
+  std::swap(changed[0], changed[1]);
+  EXPECT_NE(two, GeometryKey(changed, 6));
 
   PlanOptions options;
   const std::string plan = PlanKey(base, 6, options, 1);
   EXPECT_NE(plan, PlanKey(base, 6, options, 2));
   options.loadBalance = LoadBalance::kNodeAware;
   EXPECT_NE(plan, PlanKey(base, 6, options, 1));
+  options = {};
+  options.ranksPerNode = 2;
+  EXPECT_NE(plan, PlanKey(base, 6, options, 1));
+  options = {};
+  options.nicOfRank = {0, 0, 1, 1, 2, 2};
+  const std::string nics = PlanKey(base, 6, options, 1);
+  EXPECT_NE(plan, nics);
+  options.nicOfRank = {0, 1, 0, 1, 2, 2};
+  EXPECT_NE(nics, PlanKey(base, 6, options, 1));
 }
 
 TEST(M2nPlanCache, LruEvictionAndCounters) {
@@ -879,4 +933,130 @@ TEST(M2nPlanner, ThreadsShareOneGeometry) {
     EXPECT_EQ(owners[t], reference.owner) << "thread " << t;
     EXPECT_EQ(sends[t], BuildRankView(reference, t).sends.size()) << "thread " << t;
   }
+}
+
+// An unsharded dimension of extent 1 folds away wherever it is. A leading one
+// used to stay and count toward the three-dimension limit.
+TEST(M2nPlanner, DropsUnitDimensionsAnywhere) {
+  const std::vector<std::pair<std::string, ReshardEntry>> cases = {
+      {"leading 1: [1, 8, 8, 8], [S1, S2] on [2, 2] to S3 on [2]",
+       {Layout({1, 4, 4, 8}, 2, {2, 2}, 0, {1, 2}), Layout({1, 8, 8, 4}, 2, {2}, 4, {3})}},
+      {"two leading 1s: [1, 1, 8, 8, 8]",
+       {Layout({1, 1, 4, 4, 8}, 2, {2, 2}, 0, {2, 3}), Layout({1, 1, 8, 8, 4}, 2, {2}, 4, {4})}},
+      {"all extents 1: [1, 1] replicated to two ranks",
+       {Layout({1, 1}, 4, {1}, 0, {R}), Layout({1, 1}, 4, {2}, 1, {R})}},
+      {"a sharded extent-1 tile stays: [4, 2] S0 over 4 to S1 over 2",
+       {Layout({1, 2}, 2, {4}, 0, {0}), Layout({4, 1}, 2, {2}, 4, {1})}},
+  };
+  for (const auto& [what, entry] : cases) {
+    LogicalReshardPlan plan = MustPlan({entry}, 6);
+    ASSERT_EQ(plan.geometry->src.size(), 1u) << what;
+    EXPECT_LE(plan.geometry->src[0].ndims, kMaxTensorDims) << what;
+    EXPECT_TRUE(VerifyPlan(plan, {entry}, what));
+  }
+}
+
+TEST(M2nPlanner, NicIdsAreGlobalAndDense) {
+  const std::vector<ReshardEntry> one = {
+      {Layout({64}, 2, {2}, 0, {R}), Layout({64}, 2, {1}, 2, {R})}};
+  LogicalReshardPlan plan;
+  PlanOptions options;
+  for (int big : {3, 100000000, INT32_MAX}) {
+    options.nicOfRank = {0, 1, big};
+    EXPECT_EQ(PlanSet(one, 3, options, nullptr, &plan).code, StatusCode::kInvalidArgument) << big;
+  }
+  options.nicOfRank = {0, 1, 2};
+  EXPECT_TRUE(PlanSet(one, 3, options, nullptr, &plan).ok());
+}
+
+TEST(M2nPlanner, CommunicatorSizeMustBePositive) {
+  LogicalReshardPlan plan;
+  for (int commSize : {0, -1}) {
+    EXPECT_EQ(PlanSet({}, commSize, {}, nullptr, &plan).code, StatusCode::kInvalidArgument);
+    std::shared_ptr<const SetGeometry> geometry;
+    EXPECT_EQ(BuildGeometry({}, commSize, &geometry).code, StatusCode::kInvalidArgument);
+  }
+  EXPECT_TRUE(PlanSet({}, 1, {}, nullptr, &plan).ok());
+}
+
+// A plan that a failed call left default-constructed has no fragments to view.
+TEST(M2nPlanner, FailedPlansGiveEmptyViews) {
+  const LogicalReshardPlan none;
+  EXPECT_TRUE(BuildRankView(none, 0).sends.empty());
+  EXPECT_TRUE(BuildRankView(none, 0).recvs.empty());
+  EXPECT_TRUE(SendBytesPerRank(none).empty());
+  // Owners that do not match the geometry are not a plan either.
+  const std::vector<ReshardEntry> set = {
+      {Layout({2, 8}, 2, {4}, 0, {0}), Layout({8, 4}, 2, {2}, 4, {1})}};
+  LogicalReshardPlan partial = MustPlan(set, 6);
+  ASSERT_GT(partial.owner.size(), 1u);
+  partial.owner.resize(1);
+  EXPECT_TRUE(SendBytesPerRank(partial).empty());
+}
+
+// A balance state counted under one NIC map is refused under another, and works
+// again once reset.
+TEST(M2nPlanner, BalanceStateRefusesAnotherNicMap) {
+  const std::vector<ReshardEntry> set = {
+      {Layout({64}, 2, {4}, 0, {R}), Layout({32}, 2, {2}, 4, {0})}};
+  PlanOptions options;
+  options.nicOfRank = {0, 0, 1, 1, 2, 2};
+  BalanceState state;
+  LogicalReshardPlan plan;
+  ASSERT_TRUE(PlanSet(set, 6, options, &state, &plan).ok());
+  options.nicOfRank = {0, 1, 0, 1, 2, 2};
+  EXPECT_EQ(PlanSet(set, 6, options, &state, &plan).code, StatusCode::kInvalidArgument);
+  state = {};
+  EXPECT_TRUE(PlanSet(set, 6, options, &state, &plan).ok());
+  EXPECT_EQ(state.nicOfRank, options.nicOfRank);
+}
+
+// Under kNodeAware, an owner on the destination's node sends over xGMI, so its
+// NIC stays free for off-node fragments. Ranks per node 4; the source is
+// [DP 2, TP 2] on ranks 2-5 (tile 0 on {2, 4}, tile 1 on {3, 5}). Entry 0 goes
+// to ranks 0-1, on node 0 with ranks 2 and 3; entry 1's four quarter tiles go to
+// ranks 8-11 on node 2. Charging entry 0 to the NICs of ranks 2 and 3 put all of
+// entry 1 on ranks 4 and 5; now each of the four NICs sends one quarter.
+TEST(M2nPlanner, NodeAwareChargesOnlyOffNodeBytesToNics) {
+  const std::vector<ReshardEntry> set = {
+      {Layout({1024, 512}, 2, {2, 2}, 2, {R, 0}), Layout({1024, 512}, 2, {2}, 0, {0})},
+      {Layout({512, 512}, 2, {2, 2}, 2, {R, 0}), Layout({256, 512}, 2, {4}, 8, {0})}};
+  PlanOptions options;
+  options.ranksPerNode = 4;
+  options.loadBalance = LoadBalance::kNodeAware;
+  BalanceState state;
+  LogicalReshardPlan plan = MustPlan(set, 12, options, &state);
+  ASSERT_TRUE(VerifyPlan(plan, set, "node-aware NIC accounting"));
+  const uint64_t quarter = 256 * 512 * 2;
+  for (int r = 2; r <= 5; ++r) EXPECT_EQ(state.nicBytes[r], quarter) << "NIC of rank " << r;
+  EXPECT_EQ(state.rankBytes[2], 4 * quarter + quarter);  // entry 0's tile plus a quarter
+  EXPECT_EQ(state.rankBytes[4], quarter);
+}
+
+// The set's total byte count is checked per entry, so the error names it.
+TEST(M2nPlanner, TotalOverflowNamesTheEntry) {
+  const uint64_t huge = uint64_t{1} << 61;  // 2^62 bytes in BF16
+  const std::vector<ReshardEntry> set = {
+      {Layout({8}, 2, {1}, 0, {R}), Layout({8}, 2, {1}, 1, {R})},
+      {Layout({huge}, 2, {1}, 0, {R}), Layout({huge}, 2, {4}, 1, {R})}};
+  LogicalReshardPlan plan;
+  Status s = PlanSet(set, 5, {}, nullptr, &plan);
+  EXPECT_EQ(s.code, StatusCode::kInvalidArgument);
+  EXPECT_EQ(s.message.rfind("entry 1: ", 0), 0u) << s.message;
+}
+
+// A set whose geometry would take more host memory than the limit fails before
+// allocating anything: FSDP Shard(0) over 1024 ranks into [DP 128, TP 8]
+// Shard(1) is a million fragments per tensor.
+TEST(M2nPlanner, GeometryMemoryIsBounded) {
+  const ReshardEntry fsdpToTp = {Layout({8, 4096}, 2, {1024}, 0, {0}),
+                                 Layout({8192, 512}, 2, {128, 8}, 1024, {R, 1})};
+  std::shared_ptr<const SetGeometry> geometry;
+  ASSERT_TRUE(BuildGeometry({fsdpToTp}, 2048, &geometry).ok());
+  EXPECT_EQ(geometry->fragments.size(), 1024u * 1024u);
+  geometry.reset();
+  const std::vector<ReshardEntry> model(64, fsdpToTp);
+  Status s = BuildGeometry(model, 2048, &geometry);
+  EXPECT_EQ(s.code, StatusCode::kUnsupported);
+  EXPECT_NE(s.message.find("GiB of host memory"), std::string::npos) << s.message;
 }
