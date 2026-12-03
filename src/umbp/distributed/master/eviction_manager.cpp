@@ -225,6 +225,10 @@ void EvictionManager::RunOnce() {
   // EvictKey to a node that has dropped out.
   std::unordered_map<std::string, std::string> node_to_peer;
   for (const auto& client : clients) node_to_peer[client.node_id] = client.peer_address;
+  // Victims a peer kept for a lease this master did not know of (a lookup
+  // on that node, a reader's): leased here as long, so the next round skips
+  // them and picks the next keys instead of being refused again.
+  EvictKeyDispatcher::LeasedKeys leased;
 
   for (auto& [node_id, victims] : per_node_victims) {
     auto it = node_to_peer.find(node_id);
@@ -262,12 +266,19 @@ void EvictionManager::RunOnce() {
                                         std::make_move_iterator(victims.begin() + sent + take));
       sent += take;
       ++chunks;
-      dispatcher_->DispatchEvictKey(node_id, it->second, std::move(chunk));
+      auto kept = dispatcher_->DispatchEvictKey(node_id, it->second, std::move(chunk));
+      leased.insert(leased.end(), std::make_move_iterator(kept.begin()),
+                    std::make_move_iterator(kept.end()));
     }
     if (chunks > 1) {
       MORI_UMBP_DEBUG("[EvictionManager] node={} {} keys dispatched in {} chunks", node_id,
                       victims.size(), chunks);
     }
+  }
+  if (lease_feedback_ && !leased.empty()) {
+    MORI_UMBP_DEBUG("[EvictionManager] {} victims kept for a lease; leased here as long",
+                    leased.size());
+    store_.ExtendLeases(leased, std::chrono::system_clock::now());
   }
 }
 

@@ -30,6 +30,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "umbp/distributed/config.h"
@@ -52,10 +53,14 @@ class MasterEvictStrategy;
 // where the gRPC stub plumbing belongs.  Tests can swap in a fake.
 class EvictKeyDispatcher {
  public:
+  // Victims the peer kept for a lease (a reader's, or a lookup's the master
+  // never heard of), each with how long that lease has to run.
+  using LeasedKeys = std::vector<std::pair<std::string, std::chrono::milliseconds>>;
+
   virtual ~EvictKeyDispatcher() = default;
 
-  virtual void DispatchEvictKey(const std::string& node_id, const std::string& peer_address,
-                                std::vector<EvictionVictim> victims) = 0;
+  virtual LeasedKeys DispatchEvictKey(const std::string& node_id, const std::string& peer_address,
+                                      std::vector<EvictionVictim> victims) = 0;
 };
 
 class EvictionManager {
@@ -84,6 +89,11 @@ class EvictionManager {
   void SetPeerDriven(const std::string& node_id, bool peer_driven);
   bool PeerDriven(const std::string& node_id) const;
 
+  // Whether victims a peer kept for a lease are leased here for the time it
+  // reported (on by default).  Off emulates an older master, which picks
+  // them again every round.  Set before Start().
+  void SetLeaseFeedback(bool enabled) { lease_feedback_ = enabled; }
+
   // Test seam: one synchronous round.
   void RunOnceForTest() { RunOnce(); }
 
@@ -103,6 +113,7 @@ class EvictionManager {
   std::atomic<bool> running_{false};
   std::mutex cv_mutex_;
   std::condition_variable cv_;
+  bool lease_feedback_ = true;
   mutable std::mutex peer_driven_mutex_;
   std::unordered_set<std::string> peer_driven_;
 };

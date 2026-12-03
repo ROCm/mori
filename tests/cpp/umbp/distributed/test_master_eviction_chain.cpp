@@ -114,8 +114,8 @@ class PoolDispatcher final : public EvictKeyDispatcher {
  public:
   explicit PoolDispatcher(PeerPool* pool) : pool_(pool) {}
 
-  void DispatchEvictKey(const std::string& node_id, const std::string& /*peer_address*/,
-                        std::vector<EvictionVictim> victims) override {
+  LeasedKeys DispatchEvictKey(const std::string& node_id, const std::string& /*peer_address*/,
+                              std::vector<EvictionVictim> victims) override {
     std::vector<PoolEvictRequest> requests(victims.size());
     for (size_t i = 0; i < victims.size(); ++i) {
       requests[i].key = victims[i].key;
@@ -130,6 +130,14 @@ class PoolDispatcher final : public EvictKeyDispatcher {
       if (i < results.size()) freed_bytes_ += results[i].bytes_freed;
     }
     node_ids_.push_back(node_id);
+    // What the EvictKey handler reports back: keys kept for a lease.
+    LeasedKeys leased;
+    for (const auto& result : results) {
+      if (result.bytes_freed == 0 && result.leased_for.count() > 0) {
+        leased.emplace_back(result.key, result.leased_for);
+      }
+    }
+    return leased;
   }
 
   std::vector<std::string> Dispatched() const {
@@ -547,10 +555,11 @@ TEST(MasterEvictionChain, ParkedMoveSourceIsNamedLastAmongColderKeys) {
 // Records what the manager sends, one entry per EvictKey; executes nothing.
 class RecordingDispatcher final : public EvictKeyDispatcher {
  public:
-  void DispatchEvictKey(const std::string& /*node_id*/, const std::string& /*peer_address*/,
-                        std::vector<EvictionVictim> victims) override {
+  LeasedKeys DispatchEvictKey(const std::string& /*node_id*/, const std::string& /*peer_address*/,
+                              std::vector<EvictionVictim> victims) override {
     std::lock_guard<std::mutex> lock(mutex_);
     calls_.push_back(std::move(victims));
+    return {};
   }
   std::vector<std::vector<EvictionVictim>> Calls() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -621,6 +630,47 @@ TEST(MasterPeerDrivenEviction, RanksANodesKeysAndSkipsItInRounds) {
   manager.SetPeerDriven(kNodeId, false);
   manager.RunOnceForTest();
   EXPECT_FALSE(dispatcher.Calls().empty());
+}
+
+// The master mode with a lease the master did not know of: a lookup on the
+// node leased its oldest key.  The master's round picks it, the node keeps
+// it and says how long its lease runs, and the master leases it as long, so
+// the next round passes it over for the next keys instead of being refused
+// again.
+TEST(MasterEvictionChain, AKeyKeptForALeaseIsPassedOverNextRound) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, /*pages=*/4);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  const std::vector<std::string> keys = {"k0", "k1", "k2", "k3"};
+  for (const auto& key : keys) CommitKey(&pool, key);
+  ASSERT_EQ(pool.Lookup({"k0"}), (std::vector<bool>{true}));  // a lookup lease, 5 s
+
+  // Oldest first, k0 to k3, all of the tier used.
+  InMemoryMasterMetadataStore store;
+  const auto base = Clock::now() - std::chrono::seconds(10);
+  RegisterNode(&store, base);
+  std::map<TierType, TierCapacity> caps;
+  caps[TierType::DRAM] = TierCapacity{4 * kPageSize, 0, kPageSize};
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ReportHeartbeat(&store, /*seq=*/i + 1, base + std::chrono::seconds(i), caps, TierType::DRAM, "",
+                    {keys[i]}, /*full_sync=*/i == 0);
+  }
+
+  PoolDispatcher dispatcher(&pool);
+  EvictionManager manager(store, OneSecondRounds(), &dispatcher);
+  manager.RunOnceForTest();
+  const auto first = dispatcher.Dispatched();
+  ASSERT_FALSE(first.empty());
+  EXPECT_EQ(first.front(), "k0");
+  EXPECT_TRUE(registry.Get("dram")->Contains("k0")) << "a leased key was evicted";
+
+  // The master now holds k0 leased: the next round does not pick it.
+  manager.RunOnceForTest();
+  const auto all = dispatcher.Dispatched();
+  ASSERT_GT(all.size(), first.size());
+  for (size_t i = first.size(); i < all.size(); ++i) EXPECT_NE(all[i], "k0") << i;
+  EXPECT_TRUE(registry.Get("dram")->Contains("k0"));
 }
 
 }  // namespace

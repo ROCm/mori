@@ -766,8 +766,13 @@ std::vector<EvictResult> PageBackend::Evict(const std::vector<std::string>& keys
       out.push_back(std::move(r));
       continue;
     }
-    if (HasActiveReadLeaseLocked(it->second, std::chrono::steady_clock::now())) {
-      // Master will retry next round once the lease expires.  Emit no event.
+    const auto now = std::chrono::steady_clock::now();
+    if (HasActiveReadLeaseLocked(it->second, now)) {
+      // Master will retry once the lease expires; it is told how long that is
+      // (rounded up), so it picks other keys meanwhile.  Emit no event.
+      const int64_t left_ns =
+          it->second.read_lease_ns.load(std::memory_order_relaxed) - SteadyNs(now);
+      if (left_ns > 0) r.leased_for = std::chrono::milliseconds((left_ns + 999999) / 1000000);
       out.push_back(std::move(r));
       continue;
     }
