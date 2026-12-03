@@ -427,7 +427,7 @@ void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& 
 
   // Strided entries go first, on the same stream; if HIP rejects them, their rows join the rest.
   const bool rectsIssued =
-      !rects.empty() && IssueRectCopies(rects, isRead, srcDevice == dstDevice,
+      !rects.empty() && IssueRectCopies(rects, isRead, srcDevice == dstDevice && !hiddenRemote,
                                         static_cast<char*>(localAddr),
                                         static_cast<char*>(remoteAddr), stream);
   if (!rects.empty() && !rectsIssued) {
@@ -1179,8 +1179,10 @@ BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const Memory
 
   MORI_IO_INFO("XGMI: Created hidden-device IPC session (local id={}, remote id={}, device={})",
                local.id, remote.id, localDevice);
-  return new XgmiBackendSession(config, localAddr, remoteAddr, localDevice, localDevice, true, this,
-                                streamPool.get(), eventPool.get());
+  auto* hidden = new XgmiBackendSession(config, localAddr, remoteAddr, localDevice, localDevice,
+                                        true, this, streamPool.get(), eventPool.get());
+  hidden->hiddenRemote = true;
+  return hidden;
 }
 
 XgmiBackendSession* XgmiBackend::GetOrCreateSessionCached(const MemoryDesc& local,
@@ -1225,6 +1227,7 @@ XgmiBackendSession* XgmiBackend::GetOrCreateSessionCached(const MemoryDesc& loca
       std::make_unique<XgmiBackendSession>(config, localAddr, remoteAddr, localDevice, remoteDevice,
                                            ipcSession, this, streamPool.get(), eventPool.get());
 
+  sess->hiddenRemote = !visibleRemote.has_value();
   XgmiBackendSession* rawPtr = sess.get();
   sessionCache[key] = std::move(sess);
 
