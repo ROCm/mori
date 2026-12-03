@@ -458,9 +458,9 @@ int CommGetInfo(moriCcoComm_t handle, moriCcoCommInfo_t* info) {
   });
 }
 
-int WindowImport(moriCcoComm_t handle, void* ptr, size_t bytes, uint64_t flags,
-                 moriCcoWindow_t* window, moriCcoWindowInfo_t* info) {
-  constexpr const char* kEntry = "windowImport";
+int WindowImportImpl(const char* kEntry, moriCcoComm_t handle, void* ptr, size_t bytes,
+                     uint64_t flags, hipStream_t stream, moriCcoWindow_t* window,
+                     moriCcoWindowInfo_t* info) {
   return Guard(kEntry, [&]() -> int {
     // Everything that can fail locally is checked before the collective.
     if (window == nullptr) return Fail(MORI_CCO_ERROR_INVALID_ARGUMENT, kEntry, "window is NULL");
@@ -480,7 +480,7 @@ int WindowImport(moriCcoComm_t handle, void* ptr, size_t bytes, uint64_t flags,
 
     ccoWindow_t win = nullptr;
     void* localPtr = nullptr;
-    if (ccoWindowRegister(c, ptr, bytes, &win, &localPtr) != 0) {
+    if (ccoWindowRegister(c, ptr, bytes, stream, &win, &localPtr) != 0) {
       return CcoFail(kEntry, "ccoWindowRegister");
     }
     auto w = std::make_shared<WindowState>();
@@ -509,6 +509,17 @@ int WindowImport(moriCcoComm_t handle, void* ptr, size_t bytes, uint64_t flags,
     }
     return MORI_CCO_SUCCESS;
   });
+}
+
+int WindowImport(moriCcoComm_t handle, void* ptr, size_t bytes, uint64_t flags,
+                 moriCcoWindow_t* window, moriCcoWindowInfo_t* info) {
+  return WindowImportImpl("windowImport", handle, ptr, bytes, flags, nullptr, window, info);
+}
+
+int WindowImportOnStream(moriCcoComm_t handle, void* ptr, size_t bytes, uint64_t flags,
+                         void* stream, moriCcoWindow_t* window, moriCcoWindowInfo_t* info) {
+  return WindowImportImpl("windowImportOnStream", handle, ptr, bytes, flags,
+                          static_cast<hipStream_t>(stream), window, info);
 }
 
 int WindowRelease(moriCcoWindow_t handle) {
@@ -664,6 +675,7 @@ extern "C" __attribute__((visibility("default"))) int moriCcoGetApi(int abiMajor
     api.devCommCreate = DevCommCreate;
     api.devCommDestroy = DevCommDestroy;
     api.devCommGetInfo = DevCommGetInfo;
+    api.windowImportOnStream = WindowImportOnStream;
     std::memcpy(table, &api, api.size);
     if (tableSize > sizeof(api)) {
       std::memset(reinterpret_cast<char*>(table) + sizeof(api), 0, tableSize - sizeof(api));

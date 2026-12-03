@@ -126,8 +126,17 @@ static int test_table(moriCcoGetApiFn_t get) {
   EXPECT_ERR(MORI_CCO_ERROR_ABI_MISMATCH, get(MORI_CCO_ABI_MAJOR + 1, &bigApi, sizeof(bigApi)));
   EXPECT_ERR(MORI_CCO_ERROR_ABI_MISMATCH, get(0, &bigApi, sizeof(bigApi)));
   EXPECT_ERR(MORI_CCO_ERROR_INVALID_ARGUMENT, get(MORI_CCO_ABI_MAJOR, NULL, sizeof(bigApi)));
-  EXPECT_ERR(MORI_CCO_ERROR_INVALID_ARGUMENT,
-             get(MORI_CCO_ABI_MAJOR, &bigApi, sizeof(moriCcoApi_t) - sizeof(void*)));
+  // An ABI 1.0 caller's table ends at devCommGetInfo: accepted, and nothing past it written.
+  const size_t size10 = offsetof(moriCcoApi_t, windowImportOnStream);
+  unsigned char t10[sizeof(moriCcoApi_t)];
+  memset(t10, 0xab, sizeof(t10));
+  OK(get(MORI_CCO_ABI_MAJOR, (moriCcoApi_t*)t10, size10));
+  moriCcoApi_t api10;
+  memcpy(&api10, t10, sizeof(api10));
+  if (api10.size != size10 || api10.devCommGetInfo == NULL) FAIL("ABI 1.0 table");
+  for (size_t i = size10; i < sizeof(t10); i++)
+    if (t10[i] != 0xab) FAIL("ABI 1.0 table: byte %zu past its size written", i);
+  EXPECT_ERR(MORI_CCO_ERROR_INVALID_ARGUMENT, get(MORI_CCO_ABI_MAJOR, &bigApi, size10 - 1));
   EXPECT_ERR(MORI_CCO_ERROR_INVALID_ARGUMENT, get(MORI_CCO_ABI_MAJOR, &bigApi, sizeof(size_t)));
 
   int major = 0, minor = -1;
@@ -604,6 +613,14 @@ static int run_rank(int rank, int nranks, const moriCcoUniqueId_t* uid) {
     FAIL("windowImport info");
   OK(api.windowImport(comm, (char*)buf + half, half, 0, &win2, NULL));
   if (hipPeekAtLastError() != hipSuccess) FAIL("windowImport left a sticky HIP error");
+  // The same allocation again, its setup on a stream of our own, then on the null stream.
+  hipStream_t stream;
+  HIP(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  moriCcoWindow_t win3 = NULL, win4 = NULL, bad = NULL;
+  OK(api.windowImportOnStream(comm, buf, bytes, 0, stream, &win3, NULL));
+  OK(api.windowImportOnStream(comm, buf, bytes, 0, NULL, &win4, NULL));
+  EXPECT_ERR(MORI_CCO_ERROR_INVALID_ARGUMENT,
+             api.windowImportOnStream(comm, buf, bytes, 1, stream, &bad, NULL));
 
   void* self = NULL;
   OK(api.windowPeerPtr(win, rank, &self));
@@ -621,7 +638,14 @@ static int run_rank(int rank, int nranks, const moriCcoUniqueId_t* uid) {
     void* peer2 = NULL;
     OK(api.windowPeerPtr(win2, p, &peer2));
     if (check(peer2, 0x1000u + (uint32_t)p, half, "read peer, offset window")) return 1;
+    void* peer3 = NULL;
+    OK(api.windowPeerPtr(win3, p, &peer3));
+    if (check(peer3, 0x1000u + (uint32_t)p, bytes, "read peer, window set up on a stream")) return 1;
   }
+  BARRIER();
+  OK(api.windowRelease(win3));
+  OK(api.windowRelease(win4));
+  HIP(hipStreamDestroy(stream));
 
   // Write into the next rank's second half; it checks through its own mapping.
   BARRIER();
@@ -732,6 +756,7 @@ int main(int argc, char** argv) {
 
   if (get(MORI_CCO_ABI_MAJOR, &api, sizeof(api)) != MORI_CCO_SUCCESS) FAIL("moriCcoGetApi");
   if (api.size != sizeof(api) || api.abiMajor != MORI_CCO_ABI_MAJOR) FAIL("table header");
+  if (api.abiMinor < 1 || api.windowImportOnStream == NULL) FAIL("no ABI 1.1 entry");
   if (test_table(get) || test_bad_args() || test_exit_hook()) return 1;
   printf("=== table and argument checks PASSED ===\n");
 
