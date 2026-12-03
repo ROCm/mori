@@ -164,7 +164,8 @@ struct DeviceStatus {
   int32_t role;
   int32_t channel;
   uint64_t seq;
-  uint64_t got;  // the counter at a timeout, the tag of a bad header, or a bad payload's first zero unit
+  uint64_t
+      got;  // the counter at a timeout, the tag of a bad header, or a bad payload's first zero unit
 };
 
 }  // namespace mori::m2n::executor

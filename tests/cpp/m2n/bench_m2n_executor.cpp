@@ -33,16 +33,15 @@
 //         host_us=<submit per call> gpu_ms=<per call> gbps=<own tile bytes / gpu time>
 
 #include <hip/hip_runtime.h>
+#include <unistd.h>
 
 #include <chrono>
-#include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
-
-#include <unistd.h>
 
 #include "cco_test_harness.hpp"
 #include "src/m2n/executor/executor.hpp"
@@ -65,10 +64,12 @@ std::vector<Case> Cases() {
   std::vector<Case> c;
   c.push_back({"strided_S0toS1_8192x8192_bf16",
                {{Layout({2048, 8192}, 2, {4}, 0, {0}), Layout({8192, 2048}, 2, {4}, 4, {1})}},
-               false, 20});
+               false,
+               20});
   c.push_back({"contig_S0toS0_16384x4096_bf16",
                {{Layout({4096, 4096}, 2, {4}, 0, {0}), Layout({4096, 4096}, 2, {4}, 4, {0})}},
-               false, 20});
+               false,
+               20});
   Case g{"group256_512x128_bf16", {}, true, 20};  // 256 tensors of 128 KiB, one launch
   for (int i = 0; i < 256; ++i) {
     g.set.push_back({Layout({128, 128}, 2, {4}, 0, {0}), Layout({512, 32}, 2, {4}, 4, {1})});
@@ -127,7 +128,8 @@ void Run(Communicator& m, ccoComm* comm, const Case& c, const std::string& cfg, 
   auto once = [&] {
     if (c.grouped) GroupStart();
     for (size_t ent = 0; ent < c.set.size(); ++ent) {
-      if (m.Reshard({c.set[ent].src, srcs[ent]}, {c.set[ent].dst, dsts[ent]}, stream) != Result::kSuccess) {
+      if (m.Reshard({c.set[ent].src, srcs[ent]}, {c.set[ent].dst, dsts[ent]}, stream) !=
+          Result::kSuccess) {
         fprintf(stderr, "[rank %d] %s: %s\n", rank, c.name.c_str(), LastError());
         fflush(stderr);
         _exit(1);

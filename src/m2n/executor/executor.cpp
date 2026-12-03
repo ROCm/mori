@@ -21,13 +21,12 @@
 // SOFTWARE.
 #include "src/m2n/executor/executor.hpp"
 
-#include "mori/application/memory/l2_flush.hpp"
-
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
+#include "mori/application/memory/l2_flush.hpp"
 #include "src/m2n/executor/schedule.hpp"
 #include "src/m2n/executor/staged_kernel.hpp"
 
@@ -57,9 +56,9 @@ Result Fail(Result r, std::string message) {
 
 Result FromStatus(const planner::Status& s) {
   if (s.ok()) return Result::kSuccess;
-  return Fail(s.code == planner::StatusCode::kUnsupported ? Result::kUnsupported
-                                                          : Result::kInvalidArgument,
-              s.message);
+  return Fail(
+      s.code == planner::StatusCode::kUnsupported ? Result::kUnsupported : Result::kInvalidArgument,
+      s.message);
 }
 
 #define M2N_HIP(call)                                                                       \
@@ -101,8 +100,7 @@ namespace {
 
 bool SameLayout(const planner::TensorLayout& a, const planner::TensorLayout& b) {
   return a.elementBytes == b.elementBytes && a.mesh.startRank == b.mesh.startRank &&
-         a.localShape == b.localShape && a.mesh.dims == b.mesh.dims &&
-         a.placements == b.placements;
+         a.localShape == b.localShape && a.mesh.dims == b.mesh.dims && a.placements == b.placements;
 }
 
 // Whether a call's entries describe `set`, entry by entry.
@@ -119,15 +117,16 @@ bool SameSet(const std::vector<Communicator::Entry>& entries,
 }
 
 __global__ void PeerPtrsKernel(mori::cco::ccoWindow_t win, int n, uint64_t* out) {
-  for (int i = 0; i < n; ++i) out[i] = reinterpret_cast<uint64_t>(mori::cco::ccoGetLsaPeerPtr(win, i, 0));
+  for (int i = 0; i < n; ++i)
+    out[i] = reinterpret_cast<uint64_t>(mori::cco::ccoGetLsaPeerPtr(win, i, 0));
 }
 
 }  // namespace
 
 const char* LastError() { return tLastError.c_str(); }
 
-Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
-                            const Config& config, std::unique_ptr<Communicator>* out) {
+Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize, const Config& config,
+                            std::unique_ptr<Communicator>* out) {
   using namespace executor;
   if (!comm || !out) return Fail(Result::kInvalidArgument, "Attach: null communicator or output");
   if (worldSize < 1 || rank < 0 || rank >= worldSize) {
@@ -178,9 +177,9 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
   L.slots = config.slots;
   L.channels = config.channels;
   L.worldSize = worldSize;
-  const uint64_t counters =
-      static_cast<uint64_t>(worldSize) * static_cast<uint64_t>(config.channels) *
-      static_cast<uint64_t>(config.slots);
+  const uint64_t counters = static_cast<uint64_t>(worldSize) *
+                            static_cast<uint64_t>(config.channels) *
+                            static_cast<uint64_t>(config.slots);
   L.transport = config.transport;
   L.readyBase = counters * L.slotStride;
   L.creditBase = L.readyBase + counters * sizeof(uint64_t);
@@ -238,8 +237,8 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize,
   if (c->dc_.rank != rank || c->dc_.worldSize != worldSize) {
     return Fail(Result::kInvalidArgument,
                 "the communicator is rank " + std::to_string(c->dc_.rank) + " of " +
-                    std::to_string(c->dc_.worldSize) + ", not " + std::to_string(rank) +
-                    " of " + std::to_string(worldSize));
+                    std::to_string(c->dc_.worldSize) + ", not " + std::to_string(rank) + " of " +
+                    std::to_string(worldSize));
   }
   c->options_.ranksPerNode = c->dc_.lsaSize;
 
@@ -331,7 +330,8 @@ Communicator::~Communicator() {
 }
 
 Result Communicator::Reshard(const DistTensor& src, const DistTensor& dst, hipStream_t stream) {
-  if (!attached_) return Fail(Result::kInvalidUsage, "Reshard on a communicator that is not attached");
+  if (!attached_)
+    return Fail(Result::kInvalidUsage, "Reshard on a communicator that is not attached");
   if (tGroupDepth > 0) {
     tPending.push_back({this, {src, dst}, stream});
     return Result::kSuccess;
@@ -341,7 +341,8 @@ Result Communicator::Reshard(const DistTensor& src, const DistTensor& dst, hipSt
 
 Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool grouped) {
   using namespace executor;
-  if (!attached_) return Fail(Result::kInvalidUsage, "submit on a communicator that is not attached");
+  if (!attached_)
+    return Fail(Result::kInvalidUsage, "submit on a communicator that is not attached");
   DeviceGuard guard(device_);
   hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
   M2N_HIP(hipStreamIsCapturing(stream, &capture));
@@ -462,11 +463,12 @@ Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool
     if (debug_) {
       for (size_t i = 0; i < pairs.size(); ++i) {
         const PairDesc& d = hp[i];
-        fprintf(stderr,
-                "[m2n rank %d] %s peer %d (lsa %d): %llu B, %llu chunks, segs [%u, %u), seq0 %llu%s\n",
-                rank_, d.role == kRoleSend ? "send" : "recv", d.peer, d.peerLsa,
-                (unsigned long long)d.bytes, (unsigned long long)d.chunks, d.segBegin, d.segEnd,
-                (unsigned long long)d.seqBase[0], tableBytes <= kInlineTableBytes ? ", inline" : "");
+        fprintf(
+            stderr,
+            "[m2n rank %d] %s peer %d (lsa %d): %llu B, %llu chunks, segs [%u, %u), seq0 %llu%s\n",
+            rank_, d.role == kRoleSend ? "send" : "recv", d.peer, d.peerLsa,
+            (unsigned long long)d.bytes, (unsigned long long)d.chunks, d.segBegin, d.segEnd,
+            (unsigned long long)d.seqBase[0], tableBytes <= kInlineTableBytes ? ", inline" : "");
       }
     }
   };
@@ -562,7 +564,8 @@ Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool
       {{StagedKernel<true, false, false>, StagedKernel<true, false, true>},
        {StagedKernel<true, true, false>, StagedKernel<true, true, true>}}};
   void (*kernel)(KernelArgs) = kernels[checksum_][sdma][anyGda];
-  hipLaunchKernelGGL(kernel, dim3(static_cast<uint32_t>(blocks)), dim3(kBlockThreads), 0, stream, a);
+  hipLaunchKernelGGL(kernel, dim3(static_cast<uint32_t>(blocks)), dim3(kBlockThreads), 0, stream,
+                     a);
   M2N_HIP(hipGetLastError());
   if (!lastDone_) M2N_HIP(hipEventCreateWithFlags(&lastDone_, hipEventDisableTiming));
   M2N_HIP(hipEventRecord(lastDone_, stream));
@@ -592,11 +595,12 @@ Result Communicator::Check() {
         fprintf(stderr, "[m2n rank %d]   block %u: no trace record\n", rank_, b);
       } else {
         fprintf(stderr,
-                "[m2n rank %d]   block %u: %s peer %llu ch %llu stopped (reason %llu) after %llu of %llu chunks, value %llu\n",
+                "[m2n rank %d]   block %u: %s peer %llu ch %llu stopped (reason %llu) after %llu "
+                "of %llu chunks, value %llu\n",
                 rank_, b, (r[0] >> 56) == kRoleSend ? "send" : "recv",
-                (unsigned long long)((r[0] >> 32) & 0xffffff), (unsigned long long)((r[0] >> 16) & 0xffff),
-                (unsigned long long)(r[0] & 0xffff), (unsigned long long)r[2],
-                (unsigned long long)r[1], (unsigned long long)r[3]);
+                (unsigned long long)((r[0] >> 32) & 0xffffff),
+                (unsigned long long)((r[0] >> 16) & 0xffff), (unsigned long long)(r[0] & 0xffff),
+                (unsigned long long)r[2], (unsigned long long)r[1], (unsigned long long)r[3]);
       }
     }
     if (abort && st.error == kDevOk) {
@@ -605,9 +609,10 @@ Result Communicator::Check() {
   }
   if (st.error == kDevOk) return Result::kSuccess;
   const bool sending = st.role == kRoleSend;
-  std::string what = "rank " + std::to_string(rank_) + (sending ? " sending to" : " receiving from") +
-                     " rank " + std::to_string(st.peer) + ", channel " +
-                     std::to_string(st.channel) + ", chunk " + std::to_string(st.seq) + ": ";
+  std::string what = "rank " + std::to_string(rank_) +
+                     (sending ? " sending to" : " receiving from") + " rank " +
+                     std::to_string(st.peer) + ", channel " + std::to_string(st.channel) +
+                     ", chunk " + std::to_string(st.seq) + ": ";
   if (st.error == kDevTimeout) {
     what += std::string("timed out waiting for the ") + (sending ? "credit" : "chunk") +
             " (counter at " + std::to_string(st.got) + ")";
@@ -644,7 +649,8 @@ Result GroupEnd() {
       if (entries.empty()) {
         stream = p.stream;
       } else if (p.stream != stream) {
-        return Fail(Result::kUnsupported, "a group's calls on one communicator must share a stream");
+        return Fail(Result::kUnsupported,
+                    "a group's calls on one communicator must share a stream");
       }
       entries.push_back(std::move(p.entry));
     }

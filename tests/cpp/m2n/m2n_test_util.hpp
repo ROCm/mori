@@ -69,7 +69,8 @@ inline std::string Describe(const TensorLayout& t) {
     s += (i ? "," : "") + std::to_string(t.localShape[i]);
   }
   s += "] mesh[";
-  for (size_t i = 0; i < t.mesh.dims.size(); ++i) s += (i ? "," : "") + std::to_string(t.mesh.dims[i]);
+  for (size_t i = 0; i < t.mesh.dims.size(); ++i)
+    s += (i ? "," : "") + std::to_string(t.mesh.dims[i]);
   s += "]@" + std::to_string(t.mesh.startRank) + " [";
   for (size_t i = 0; i < t.placements.size(); ++i) {
     s += (i ? "," : "") +
@@ -117,7 +118,8 @@ inline std::vector<uint8_t> RawTile(uint32_t entry, const TensorLayout& t, int r
       global = global * (t.localShape[d] * tiles[d]) + tile[d] * t.localShape[d] + local[d];
     }
     const uint64_t v = Mix(global ^ (uint64_t{entry} << 48) ^ (seed * 0xD1B54A32D192ED03ull));
-    for (uint32_t b = 0; b < t.elementBytes; ++b) bytes[i * t.elementBytes + b] = uint8_t(v >> (8 * b));
+    for (uint32_t b = 0; b < t.elementBytes; ++b)
+      bytes[i * t.elementBytes + b] = uint8_t(v >> (8 * b));
   }
   return bytes;
 }

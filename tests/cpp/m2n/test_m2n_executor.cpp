@@ -28,6 +28,7 @@
 //   test_m2n_executor [nranks]        fork mode on this node (8 ranks)
 
 #include <hip/hip_runtime.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -35,8 +36,6 @@
 #include <memory>
 #include <string>
 #include <vector>
-
-#include <unistd.h>
 
 #include "cco_test_harness.hpp"
 #include "src/m2n/executor/executor.hpp"
@@ -51,7 +50,8 @@ namespace {
 using Set = std::vector<planner::ReshardEntry>;
 
 __global__ void GpuViewKernel(const uint8_t* src, uint8_t* host, size_t n) {
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n;
+       i += size_t(gridDim.x) * blockDim.x) {
     host[i] = src[i];
   }
 }
@@ -61,7 +61,8 @@ __global__ void GpuViewKernel(const uint8_t* src, uint8_t* host, size_t n) {
 std::vector<uint8_t> GpuView(const void* dev, size_t n) {
   uint8_t* host = nullptr;
   HIP_CHECK(hipHostMalloc(&host, n, hipHostMallocMapped | hipHostMallocCoherent));
-  hipLaunchKernelGGL(GpuViewKernel, dim3(256), dim3(256), 0, 0, static_cast<const uint8_t*>(dev), host, n);
+  hipLaunchKernelGGL(GpuViewKernel, dim3(256), dim3(256), 0, 0, static_cast<const uint8_t*>(dev),
+                     host, n);
   HIP_CHECK(hipDeviceSynchronize());
   std::vector<uint8_t> out(host, host + n);
   HIP_CHECK(hipHostFree(host));
@@ -89,13 +90,13 @@ std::vector<Case> Cases() {
                {{Layout({64, 256}, 2, {4}, 0, {0}), Layout({256, 64}, 2, {4}, 4, {1})}}});
   c.push_back({"reverse: S1/4 on 4-7 -> S0/4 on 0-3",
                {{Layout({256, 64}, 2, {4}, 4, {1}), Layout({64, 256}, 2, {4}, 0, {0})}}});
-  c.push_back({"[DP2,TP2] S0 -> [DP2,TP2] S1 (replicas choose owners)",
-               {{Layout({512, 1024}, 2, {2, 2}, 0, {R, 0}),
-                 Layout({1024, 512}, 2, {2, 2}, 4, {R, 1})}}});
+  c.push_back(
+      {"[DP2,TP2] S0 -> [DP2,TP2] S1 (replicas choose owners)",
+       {{Layout({512, 1024}, 2, {2, 2}, 0, {R, 0}), Layout({1024, 512}, 2, {2, 2}, 4, {R, 1})}}});
   c.push_back({"replicated x4 -> S0/4",
                {{Layout({256, 64}, 2, {4}, 0, {R}), Layout({64, 64}, 2, {4}, 4, {0})}}});
-  c.push_back({"2 -> 6 uneven",
-               {{Layout({64, 96}, 2, {2}, 0, {0}), Layout({128, 16}, 2, {6}, 2, {1})}}});
+  c.push_back(
+      {"2 -> 6 uneven", {{Layout({64, 96}, 2, {2}, 0, {0}), Layout({128, 16}, 2, {6}, 2, {1})}}});
   c.push_back({"1-byte elements, 3-byte runs",
                {{Layout({10, 3}, 1, {2}, 0, {1}), Layout({5, 6}, 1, {2}, 4, {0})}}});
   c.push_back({"3-D, two outer levels",
@@ -105,21 +106,22 @@ std::vector<Case> Cases() {
   Case g{"group of 48 model-like tensors", {}, 1, true};
   for (uint32_t eb : {2u, 4u}) {
     for (uint64_t rows : {4096ull, 1024ull, 512ull, 3072ull, 256ull, 2048ull, 8ull, 24ull}) {
-      g.set.push_back({Layout({rows / 2, 64}, eb, {2, 2}, 0, {R, 0}),
-                       Layout({rows, 16}, eb, {4}, 4, {1})});
-      g.set.push_back({Layout({rows, 16}, eb, {4}, 0, {1}),
-                       Layout({rows / 2, 64}, eb, {2, 2}, 4, {R, 0})});
-      g.set.push_back({Layout({rows / 4, 128}, eb, {4}, 0, {0}),
-                       Layout({rows / 4, 128}, eb, {4}, 4, {0})});
+      g.set.push_back(
+          {Layout({rows / 2, 64}, eb, {2, 2}, 0, {R, 0}), Layout({rows, 16}, eb, {4}, 4, {1})});
+      g.set.push_back(
+          {Layout({rows, 16}, eb, {4}, 0, {1}), Layout({rows / 2, 64}, eb, {2, 2}, 4, {R, 0})});
+      g.set.push_back(
+          {Layout({rows / 4, 128}, eb, {4}, 0, {0}), Layout({rows / 4, 128}, eb, {4}, 4, {0})});
     }
   }
   c.push_back(g);
   // Grouped sets back to back, on new tiles every call: a set's later calls reuse its
   // plan, first as the previous group's set, then (after another set) from the cache.
-  Case small{"group of 4, back to back x3 (tables in the kernel arguments)", {}, 3, true, false, true};
+  Case small{
+      "group of 4, back to back x3 (tables in the kernel arguments)", {}, 3, true, false, true};
   for (int i = 0; i < 4; ++i) {
-    small.set.push_back({Layout({16ull << i, 64}, 2, {4}, 0, {0}),
-                         Layout({64ull << i, 16}, 2, {4}, 4, {1})});
+    small.set.push_back(
+        {Layout({16ull << i, 64}, 2, {4}, 0, {0}), Layout({64ull << i, 16}, 2, {4}, 4, {1})});
   }
   c.push_back(small);
   Case big = g;
@@ -134,13 +136,20 @@ std::vector<Case> Cases() {
                6});
   c.push_back({"back to back x20 (table slots reused while uploads may be pending)",
                {{Layout({64, 256}, 2, {4}, 0, {0}), Layout({256, 64}, 2, {4}, 4, {1})}},
-               20, false, false, true});
+               20,
+               false,
+               false,
+               true});
   c.push_back({"large: [8192,8192] bf16 S0/4 -> S1/4 (4 KiB runs)",
                {{Layout({2048, 8192}, 2, {4}, 0, {0}), Layout({8192, 2048}, 2, {4}, 4, {1})}},
-               1, false, true});
+               1,
+               false,
+               true});
   c.push_back({"large: [16384,4096] bf16 S0/4 -> S0/4 (one 32 MiB run per pair)",
                {{Layout({4096, 4096}, 2, {4}, 0, {0}), Layout({4096, 4096}, 2, {4}, 4, {0})}},
-               1, false, true});
+               1,
+               false,
+               true});
   return c;
 }
 
@@ -197,13 +206,20 @@ std::vector<Case> Cases16() {
 
 const char* Name(Result r) {
   switch (r) {
-    case Result::kSuccess: return "success";
-    case Result::kInvalidArgument: return "invalid argument";
-    case Result::kInvalidUsage: return "invalid usage";
-    case Result::kUnsupported: return "unsupported";
-    case Result::kSystemError: return "system error";
-    case Result::kInternalError: return "internal error";
-    case Result::kRemoteError: return "remote error";
+    case Result::kSuccess:
+      return "success";
+    case Result::kInvalidArgument:
+      return "invalid argument";
+    case Result::kInvalidUsage:
+      return "invalid usage";
+    case Result::kUnsupported:
+      return "unsupported";
+    case Result::kSystemError:
+      return "system error";
+    case Result::kInternalError:
+      return "internal error";
+    case Result::kRemoteError:
+      return "remote error";
   }
   return "?";
 }
@@ -241,7 +257,8 @@ bool RunBurst(Communicator& m2n, const Case& c, int rank, hipStream_t stream, ui
   for (int rep = 0; rep < c.repeats; ++rep) {
     for (size_t ent = 0; ent < n; ++ent) {
       if (InMesh(c.set[ent].src, rank)) {
-        const std::vector<uint8_t> tile = RawTile(uint32_t(ent), c.set[ent].src, rank, seedBase + rep);
+        const std::vector<uint8_t> tile =
+            RawTile(uint32_t(ent), c.set[ent].src, rank, seedBase + rep);
         HIP_CHECK(hipMalloc(&srcs[rep][ent], tile.size()));
         HIP_CHECK(hipMemcpy(srcs[rep][ent], tile.data(), tile.size(), hipMemcpyHostToDevice));
       }
@@ -253,7 +270,8 @@ bool RunBurst(Communicator& m2n, const Case& c, int rank, hipStream_t stream, ui
   }
   HIP_CHECK(hipDeviceSynchronize());
   bool ok = true;
-  for (int rep = 0; rep < c.repeats && ok; ++rep) ok = Submit(m2n, c, srcs[rep], dsts[rep], stream, rank);
+  for (int rep = 0; rep < c.repeats && ok; ++rep)
+    ok = Submit(m2n, c, srcs[rep], dsts[rep], stream, rank);
   HIP_CHECK(hipStreamSynchronize(stream));
   if (m2n.Check() != Result::kSuccess) {
     printf("[rank %d]   %s: %s\n", rank, c.name.c_str(), LastError());
@@ -262,7 +280,8 @@ bool RunBurst(Communicator& m2n, const Case& c, int rank, hipStream_t stream, ui
   for (int rep = 0; rep < c.repeats; ++rep) {
     for (size_t ent = 0; ent < n; ++ent) {
       if (!dsts[rep][ent]) continue;
-      const std::vector<uint8_t> want = RawTile(uint32_t(ent), c.set[ent].dst, rank, seedBase + rep);
+      const std::vector<uint8_t> want =
+          RawTile(uint32_t(ent), c.set[ent].dst, rank, seedBase + rep);
       std::vector<uint8_t> got(want.size());
       HIP_CHECK(hipMemcpy(got.data(), dsts[rep][ent], got.size(), hipMemcpyDeviceToHost));
       const size_t bad = CountDiff(got, want);
@@ -331,15 +350,23 @@ bool RunCase(Communicator& m2n, ccoComm* comm, const Case& c, int rank, hipStrea
         }
         printf("[rank %d]   entry %zu: %llu bad bytes; 4 KiB blocks: %s\n", rank, ent,
                (unsigned long long)badHere, map.c_str());
-        printf("[rank %d]   entry %zu: destination as a kernel reads it: %zu bad bytes (copy engine: %llu)\n",
-               rank, ent, CountDiff(GpuView(dsts[ent], got.size()), want), (unsigned long long)badHere);
+        printf(
+            "[rank %d]   entry %zu: destination as a kernel reads it: %zu bad bytes (copy engine: "
+            "%llu)\n",
+            rank, ent, CountDiff(GpuView(dsts[ent], got.size()), want),
+            (unsigned long long)badHere);
         // The first changed runs, and where their bytes belong: another entry's
         // expected tile on this rank (misrouted data), or nowhere found.
         int runs = 0;
         for (size_t i = 0; i < got.size() && runs < 3;) {
-          if (got[i] == want[i]) { ++i; continue; }
+          if (got[i] == want[i]) {
+            ++i;
+            continue;
+          }
           size_t j = i;
-          while (j < got.size() && (got[j] != want[j] || (j + 1 < got.size() && got[j + 1] != want[j + 1]))) ++j;
+          while (j < got.size() &&
+                 (got[j] != want[j] || (j + 1 < got.size() && got[j + 1] != want[j + 1])))
+            ++j;
           std::string hexGot, hexWant;
           for (size_t k = i; k < std::min(j, i + 16); ++k) {
             char b[4];
@@ -361,8 +388,8 @@ bool RunCase(Communicator& m2n, ccoComm* comm, const Case& c, int rank, hipStrea
               }
             }
           }
-          printf("[rank %d]     bytes [%zu, %zu) (%zu B): got %s.. want %s.. %s\n", rank, i, j, j - i,
-                 hexGot.c_str(), hexWant.c_str(), from.c_str());
+          printf("[rank %d]     bytes [%zu, %zu) (%zu B): got %s.. want %s.. %s\n", rank, i, j,
+                 j - i, hexGot.c_str(), hexWant.c_str(), from.c_str());
           i = j;
           ++runs;
         }
@@ -376,8 +403,10 @@ bool RunCase(Communicator& m2n, ccoComm* comm, const Case& c, int rank, hipStrea
       const std::vector<uint8_t> want = RawTile(uint32_t(ent), c.set[ent].src, rank, seed);
       const size_t diff = CountDiff(GpuView(srcs[ent], want.size()), want);
       if (diff) {
-        printf("[rank %d]   %s: SOURCE entry %zu as a kernel reads it: %zu bytes differ from what was copied in\n",
-               rank, c.name.c_str(), ent, diff);
+        printf(
+            "[rank %d]   %s: SOURCE entry %zu as a kernel reads it: %zu bytes differ from what was "
+            "copied in\n",
+            rank, c.name.c_str(), ent, diff);
         ok = false;
       }
     }
@@ -396,8 +425,10 @@ bool RunCase(Communicator& m2n, ccoComm* comm, const Case& c, int rank, hipStrea
         }
       }
       if (changed) {
-        printf("[rank %d]   %s: SOURCE entry %zu changed: %zu bytes in [%zu, %zu], first got %02x want %02x\n",
-               rank, c.name.c_str(), ent, changed, first, last + 1, got[first], want[first]);
+        printf(
+            "[rank %d]   %s: SOURCE entry %zu changed: %zu bytes in [%zu, %zu], first got %02x "
+            "want %02x\n",
+            rank, c.name.c_str(), ent, changed, first, last + 1, got[first], want[first]);
         ok = false;
       }
     }
@@ -433,8 +464,8 @@ bool RunCase(Communicator& m2n, ccoComm* comm, const Case& c, int rank, hipStrea
         if (dsts[ent]) moved += TileBytes(c.set[ent].dst);
       }
       if (ok && moved) {
-        printf("[rank %d]   %s: %.3f ms per call, %.1f GB/s into this rank\n", rank,
-               c.name.c_str(), ms / kIters, moved * kIters / (ms * 1e6));
+        printf("[rank %d]   %s: %.3f ms per call, %.1f GB/s into this rank\n", rank, c.name.c_str(),
+               ms / kIters, moved * kIters / (ms * 1e6));
       }
       HIP_CHECK(hipEventDestroy(t0));
       HIP_CHECK(hipEventDestroy(t1));
@@ -518,7 +549,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     std::unique_ptr<Communicator> m2n;
     const Result r = Communicator::Attach(comm, rank, nranks, config, &m2n);
     if (r != Result::kSuccess) {
-      fprintf(stderr, "[rank %d] Attach(%s) -> %s: %s\n", rank, label.c_str(), Name(r), LastError());
+      fprintf(stderr, "[rank %d] Attach(%s) -> %s: %s\n", rank, label.c_str(), Name(r),
+              LastError());
       fflush(stderr);
       _exit(1);
     }
@@ -534,7 +566,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
       seed += 100;
       ok ? ++passed : ++failed;
       if (rank == 0 || !ok) {
-        printf("[rank %d] %s | %s: %s\n", rank, label.c_str(), c.name.c_str(), ok ? "ok" : "FAILED");
+        printf("[rank %d] %s | %s: %s\n", rank, label.c_str(), c.name.c_str(),
+               ok ? "ok" : "FAILED");
         fflush(stdout);
       }
       if (!ok) break;  // a failed call is fail-stop for the communicator

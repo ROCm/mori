@@ -66,9 +66,9 @@ struct KernelArgs {
   WindowLayout lay;
   const PairDesc* pairs;  // StagedKernel's tables; the inline kernel's are in its arguments
   const SegDesc* segs;
-  uint32_t segOffset;  // where the SegDesc array starts in an InlineTable
+  uint32_t segOffset;               // where the SegDesc array starts in an InlineTable
   const mori::cco::ccoDevComm* dc;  // SDMA: the device communicator, in device memory
-  uint64_t timeoutTicks;  // wall_clock64 ticks
+  uint64_t timeoutTicks;            // wall_clock64 ticks
   int* abortFlag;
   DeviceStatus* status;
   // Debug (MORI_M2N_DEBUG=1): per block {role|peer|channel|reason, planned, done, value}.
@@ -132,8 +132,8 @@ __device__ inline void Trace(const KernelArgs& a, const PairView& p, int ch, uin
 // another block raised the abort flag, or kTimedOut (recorded as the rank's
 // failure). *last gets the counter, or the abort flag's value when aborted.
 __device__ inline uint64_t WaitAtLeast(const uint64_t* counter, uint64_t target,
-                                       const KernelArgs& a, const PairView& p, int ch,
-                                       uint64_t seq, uint64_t* last) {
+                                       const KernelArgs& a, const PairView& p, int ch, uint64_t seq,
+                                       uint64_t* last) {
   const uint64_t t0 = wall_clock64();
   while (true) {
     const uint64_t v = __hip_atomic_load(counter, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -240,9 +240,10 @@ __device__ inline void Send(const KernelArgs& a, const PairView& p, const SegDes
         }
       } else if constexpr (kSdma) {
         void* dst = mori::cco::ccoGetLsaPeerPtr(a.win, p.peerLsa, L.SlotOffset(a.rank, ch, slot));
-        mori::cco::ccoSdma{*a.dc}.putPtr<mori::cco::ccoCoopThread, /*localSignal=*/false,
-                                          /*remoteSignal=*/true>(
-            p.peerLsa, dst, slotPtr, kSlotHeaderBytes + (hi - lo), ch);
+        mori::cco::ccoSdma{*a.dc}
+            .putPtr<mori::cco::ccoCoopThread, /*localSignal=*/false,
+                    /*remoteSignal=*/true>(p.peerLsa, dst, slotPtr, kSlotHeaderBytes + (hi - lo),
+                                           ch);
       } else {
         uint64_t* ready = static_cast<uint64_t*>(
             mori::cco::ccoGetLsaPeerPtr(a.win, p.peerLsa, L.ReadyOffset(a.rank, ch, slot)));

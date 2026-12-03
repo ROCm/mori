@@ -154,9 +154,15 @@ class Config:
         c.slots = self.slots
         c.channels = self.channels
         c.timeout_ms = self.timeout_ms
-        transports = {"lsa": _C.Transport.LSA, "sdma": _C.Transport.SDMA, "gda": _C.Transport.GDA}
+        transports = {
+            "lsa": _C.Transport.LSA,
+            "sdma": _C.Transport.SDMA,
+            "gda": _C.Transport.GDA,
+        }
         if self.transport not in transports:
-            raise ValueError(f"transport is 'lsa', 'sdma' or 'gda', not {self.transport!r}")
+            raise ValueError(
+                f"transport is 'lsa', 'sdma' or 'gda', not {self.transport!r}"
+            )
         c.transport = transports[self.transport]
         return c
 
@@ -174,7 +180,10 @@ def _placement_codes(placements: Sequence[Placement]) -> list:
 
 
 def layout(
-    local_shape: Sequence[int], element_bytes: int, mesh: Mesh, placements: Sequence[Placement]
+    local_shape: Sequence[int],
+    element_bytes: int,
+    mesh: Mesh,
+    placements: Sequence[Placement],
 ) -> TensorLayout:
     """One side of a reshard, as the planner and the executor take it."""
     if len(placements) != len(mesh.dims):
@@ -192,7 +201,10 @@ def layout(
 
 @functools.lru_cache(maxsize=4096)
 def _layout_of(
-    local_shape: Tuple[int, ...], element_bytes: int, mesh: Mesh, placements: Tuple[Placement, ...]
+    local_shape: Tuple[int, ...],
+    element_bytes: int,
+    mesh: Mesh,
+    placements: Tuple[Placement, ...],
 ) -> TensorLayout:
     # reshard() builds the same few layouts call after call; the native side only reads them.
     return layout(local_shape, element_bytes, mesh, placements)
@@ -229,13 +241,17 @@ def group():
     group_end()
 
 
-def local_shape(global_shape: Sequence[int], mesh: Mesh, placements: Sequence[Placement]) -> Tuple[int, ...]:
+def local_shape(
+    global_shape: Sequence[int], mesh: Mesh, placements: Sequence[Placement]
+) -> Tuple[int, ...]:
     """The tile shape every rank of ``mesh`` holds of a tensor of ``global_shape``."""
     shape = [int(x) for x in global_shape]
     for axis, p in zip(mesh.dims, placements):
         if isinstance(p, Shard):
             if shape[p.dim] % axis:
-                raise ValueError(f"dimension {p.dim} ({shape[p.dim]}) does not split over {axis}")
+                raise ValueError(
+                    f"dimension {p.dim} ({shape[p.dim]}) does not split over {axis}"
+                )
             shape[p.dim] //= axis
     return tuple(shape)
 
@@ -260,7 +276,12 @@ class Communicator:
         return self._native.window_bytes
 
     def reshard_raw(
-        self, src: TensorLayout, src_ptr: int, dst: TensorLayout, dst_ptr: int, stream: int
+        self,
+        src: TensorLayout,
+        src_ptr: int,
+        dst: TensorLayout,
+        dst_ptr: int,
+        stream: int,
     ) -> None:
         """The torch-free form: layouts, device pointers (0 for a side not held) and a
         hipStream_t value."""
@@ -308,27 +329,54 @@ class Communicator:
                 )
             if t is None:
                 if shape is None:
-                    raise ValueError(f"rank {rank} holds no {name}: pass {name}_local_shape=")
-                return _layout_of(tuple(int(x) for x in shape), element_bytes, mesh, tuple(placements)), 0
+                    raise ValueError(
+                        f"rank {rank} holds no {name}: pass {name}_local_shape="
+                    )
+                return (
+                    _layout_of(
+                        tuple(int(x) for x in shape),
+                        element_bytes,
+                        mesh,
+                        tuple(placements),
+                    ),
+                    0,
+                )
             if not t.is_cuda:
                 raise ValueError(f"{name} must be a GPU tensor")
             if self._device is not None and t.get_device() != self._device:
-                raise ValueError(f"{name} is on cuda:{t.get_device()}, the communicator on cuda:{self._device}")
+                raise ValueError(
+                    f"{name} is on cuda:{t.get_device()}, the communicator on cuda:{self._device}"
+                )
             if not t.is_contiguous():
                 raise ValueError(f"{name} must be contiguous")
             if shape is not None and tuple(int(x) for x in shape) != tuple(t.shape):
-                raise ValueError(f"{name}_local_shape {tuple(shape)} != {name}.shape {tuple(t.shape)}")
-            return _layout_of(tuple(t.shape), element_bytes, mesh, tuple(placements)), t.data_ptr()
+                raise ValueError(
+                    f"{name}_local_shape {tuple(shape)} != {name}.shape {tuple(t.shape)}"
+                )
+            return (
+                _layout_of(tuple(t.shape), element_bytes, mesh, tuple(placements)),
+                t.data_ptr(),
+            )
 
-        src_layout, src_ptr = side("src", src, src_local_shape, src_mesh, src_placements)
-        dst_layout, dst_ptr = side("dst", dst, dst_local_shape, dst_mesh, dst_placements)
+        src_layout, src_ptr = side(
+            "src", src, src_local_shape, src_mesh, src_placements
+        )
+        dst_layout, dst_ptr = side(
+            "dst", dst, dst_local_shape, dst_mesh, dst_placements
+        )
         if stream is None:
             handle = torch.cuda.current_stream().cuda_stream
         else:
-            handle = stream.cuda_stream if hasattr(stream, "cuda_stream") else int(stream)
+            handle = (
+                stream.cuda_stream if hasattr(stream, "cuda_stream") else int(stream)
+            )
         self._native.reshard(src_layout, src_ptr, dst_layout, dst_ptr, handle)
         # The caching allocator must not hand these blocks out while another stream uses them.
-        if stream is not None and hasattr(stream, "cuda_stream") and stream != torch.cuda.current_stream():
+        if (
+            stream is not None
+            and hasattr(stream, "cuda_stream")
+            and stream != torch.cuda.current_stream()
+        ):
             for t in (src, dst):
                 if t is not None:
                     t.record_stream(stream)
@@ -374,5 +422,7 @@ def attach(
         device = torch.cuda.current_device()
     except Exception:
         pass
-    native = _C.Communicator.attach(int(ptr), int(rank), int(world_size), (config or Config())._native())
+    native = _C.Communicator.attach(
+        int(ptr), int(rank), int(world_size), (config or Config())._native()
+    )
     return Communicator(native, device)

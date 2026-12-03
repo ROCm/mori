@@ -82,8 +82,8 @@ planner::Status BuildScheduleTemplate(const planner::LogicalReshardPlan& plan, i
 planner::Status CheckTiles(const ScheduleTemplate& t, const LocalTiles& tiles);
 
 // Segment `k` of the template on these tiles: its address and copy unit.
-inline SegDesc PlaceSegment(const ScheduleTemplate& t, const LocalTiles& tiles, Role role,
-                            size_t k, const SegDesc& seg) {
+inline SegDesc PlaceSegment(const ScheduleTemplate& t, const LocalTiles& tiles, Role role, size_t k,
+                            const SegDesc& seg) {
   SegDesc s = seg;
   const uint32_t e = t.entries[k];
   s.addr += role == kRoleSend ? reinterpret_cast<uint64_t>(tiles.src[e])
@@ -91,6 +91,5 @@ inline SegDesc PlaceSegment(const ScheduleTemplate& t, const LocalTiles& tiles, 
   s.unit = CopyUnit(s);
   return s;
 }
-
 
 }  // namespace mori::m2n::executor

@@ -94,17 +94,19 @@ PYBIND11_MODULE(libmori_m2n_pybinds, m) {
   m.attr("MAX_TENSOR_DIMS") = planner::kMaxTensorDims;
   m.attr("MAX_MESH_DIMS") = planner::kMaxMeshDims;
 
-  py::class_<planner::TensorLayout>(m, "TensorLayout",
-                                    "One side of a reshard: this rank's tile shape, the element "
-                                    "width, the mesh (ranks [start_rank, start_rank + prod(mesh_dims)) "
-                                    "row-major) and one placement per mesh axis (REPLICATE or the "
-                                    "tensor dimension it shards).")
+  py::class_<planner::TensorLayout>(
+      m, "TensorLayout",
+      "One side of a reshard: this rank's tile shape, the element "
+      "width, the mesh (ranks [start_rank, start_rank + prod(mesh_dims)) "
+      "row-major) and one placement per mesh axis (REPLICATE or the "
+      "tensor dimension it shards).")
       .def(py::init(&MakeLayout), py::kw_only(), py::arg("local_shape"), py::arg("element_bytes"),
            py::arg("mesh_dims"), py::arg("start_rank"), py::arg("placements"))
       .def_readonly("local_shape", &planner::TensorLayout::localShape)
       .def_readonly("element_bytes", &planner::TensorLayout::elementBytes)
       .def_readonly("placements", &planner::TensorLayout::placements)
-      .def_property_readonly("mesh_dims", [](const planner::TensorLayout& t) { return t.mesh.dims; })
+      .def_property_readonly("mesh_dims",
+                             [](const planner::TensorLayout& t) { return t.mesh.dims; })
       .def_property_readonly("start_rank",
                              [](const planner::TensorLayout& t) { return t.mesh.startRank; })
       .def("__repr__", [](const planner::TensorLayout& t) {
@@ -170,8 +172,8 @@ PYBIND11_MODULE(libmori_m2n_pybinds, m) {
             {
               // Collective: every rank's thread must be able to run while this one waits.
               py::gil_scoped_release release;
-              r = Communicator::Attach(reinterpret_cast<mori::cco::ccoComm*>(comm), rank,
-                                       worldSize, config, &c);
+              r = Communicator::Attach(reinterpret_cast<mori::cco::ccoComm*>(comm), rank, worldSize,
+                                       config, &c);
             }
             Raise(r);
             return c;

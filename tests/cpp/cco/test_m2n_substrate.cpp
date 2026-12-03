@@ -69,6 +69,7 @@
 // gda reaches every peer through the NIC, the node's own over loopback.
 
 #include <hip/hip_runtime.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -80,8 +81,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-#include <unistd.h>
 
 #include "cco_test_harness.hpp"
 #include "mori/cco/cco_scale_out.hpp"
@@ -115,7 +114,7 @@ struct Config {
   int missingRank = -1;
   int staleIter = -1;
   int threads = 0;
-  int rounds = 1;  // window register/run/free cycles on one communicator
+  int rounds = 1;   // window register/run/free cycles on one communicator
   int churnMb = 0;  // after each round, this much new memory, checked for stray writes
 };
 // Parsed in main before any rank starts; read-only afterwards.
@@ -251,7 +250,8 @@ __global__ void __launch_bounds__(kBlockThreads) SenderKernel(Args a) {
     uint64_t* chunk = reinterpret_cast<uint64_t*>(a.local + srcOff);
     const bool stale = it == a.staleIter && a.rank == 0 && blockIdx.x == 0;
     if (!stale) {
-      for (uint64_t w = tid; w < words; w += blockDim.x) chunk[w] = Pattern(a.rank, dst, ch, it + a.round * a.iters, w);
+      for (uint64_t w = tid; w < words; w += blockDim.x)
+        chunk[w] = Pattern(a.rank, dst, ch, it + a.round * a.iters, w);
     }
 
     if (path == kPathLsa) {
@@ -544,8 +544,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
       r.stuckIter = kNone;
     }
     HIP_CHECK(hipMalloc(&a.results, blocks * sizeof(ChannelResult)));
-    HIP_CHECK(
-        hipMemcpy(a.results, results.data(), blocks * sizeof(ChannelResult), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(a.results, results.data(), blocks * sizeof(ChannelResult),
+                        hipMemcpyHostToDevice));
     HIP_CHECK(hipMalloc(&a.abortFlag, sizeof(int)));
     HIP_CHECK(hipMemset(a.abortFlag, 0, sizeof(int)));
     hipStream_t stream;
@@ -565,8 +565,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
       HIP_CHECK(hipGetLastError());
       HIP_CHECK(hipStreamSynchronize(stream));
     }
-    HIP_CHECK(
-        hipMemcpy(results.data(), a.results, blocks * sizeof(ChannelResult), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(results.data(), a.results, blocks * sizeof(ChannelResult),
+                        hipMemcpyDeviceToHost));
 
     // Outcome. No incomplete transfer may count as a success.
     unsigned long long minChunks = kNone, mismatches = 0, timeouts = 0, aborts = 0, waitTicks = 0;
@@ -677,8 +677,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
         first = std::min(first, k);
       }
     }
-    printf("[rank %d] churn buffer %zu (after round %zu): %zu bytes changed%s\n", rank, i, i,
-           bad, bad ? " -> STRAY WRITES" : "");
+    printf("[rank %d] churn buffer %zu (after round %zu): %zu bytes changed%s\n", rank, i, i, bad,
+           bad ? " -> STRAY WRITES" : "");
     if (bad) {
       printf("[rank %d]   first changed byte at %zu (%zu MiB in)\n", rank, first, first >> 20);
       allPass = false;

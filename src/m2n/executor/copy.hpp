@@ -88,9 +88,9 @@ M2N_HD M2N_ALWAYS_INLINE uint64_t TileOffset(const SegDesc& s, uint64_t local, T
 // cannot keep in registers goes to scratch memory. kChecksum folds every moved unit
 // into *checksum (MORI_M2N_CHECKSUM), in a kernel of its own.
 template <typename T, bool kChecksum = false>
-M2N_HD M2N_ALWAYS_INLINE void CopyUnits(const SegDesc& s, uint64_t lo, uint64_t hi, uint64_t chunkLo,
-                             char* payload, bool pack, uint32_t lane, uint32_t lanes,
-                             uint64_t* checksum = nullptr) {
+M2N_HD M2N_ALWAYS_INLINE void CopyUnits(const SegDesc& s, uint64_t lo, uint64_t hi,
+                                        uint64_t chunkLo, char* payload, bool pack, uint32_t lane,
+                                        uint32_t lanes, uint64_t* checksum = nullptr) {
   const uint64_t n = (hi - lo) / sizeof(T);
   const TileMap map = MapOf(s);
   char* const tileBase = reinterpret_cast<char*>(s.addr);
@@ -140,10 +140,11 @@ M2N_HD M2N_ALWAYS_INLINE void CopyUnits(const SegDesc& s, uint64_t lo, uint64_t 
 // segs[segBegin, segEnd) in stream order, between the tiles and a payload that
 // starts at stream byte chunkLo. pack: tiles to payload; else payload to tiles.
 template <bool kChecksum = false>
-M2N_HD M2N_ALWAYS_INLINE void CopyStreamRange(const SegDesc* segs, uint32_t segBegin, uint32_t segEnd,
-                                   uint64_t lo, uint64_t hi, uint64_t chunkLo, char* payload,
-                                   bool pack, uint32_t lane, uint32_t lanes,
-                                   uint64_t* checksum = nullptr) {
+M2N_HD M2N_ALWAYS_INLINE void CopyStreamRange(const SegDesc* segs, uint32_t segBegin,
+                                              uint32_t segEnd, uint64_t lo, uint64_t hi,
+                                              uint64_t chunkLo, char* payload, bool pack,
+                                              uint32_t lane, uint32_t lanes,
+                                              uint64_t* checksum = nullptr) {
   if (segBegin >= segEnd || lo >= hi) return;
   // The last segment starting at or before lo; the first one starts at 0.
   uint32_t b = segBegin, e = segEnd;

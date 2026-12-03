@@ -115,7 +115,8 @@ bool Simulate(const Set& set, int commSize, uint64_t chunkBytes, uint32_t lanes,
     }
   }
   if (sendStreams != recvStreams) {
-    ADD_FAILURE() << what << ": " << sendStreams << " send streams, " << recvStreams << " receive streams";
+    ADD_FAILURE() << what << ": " << sendStreams << " send streams, " << recvStreams
+                  << " receive streams";
     return false;
   }
   for (const auto& [key, bytes] : dst) {
@@ -225,9 +226,9 @@ TEST(M2nSchedule, ShapesAndDirections) {
               "replicated to Shard(0)");
   SimulateAll({{Layout({64, 96}, 2, {2}, 6, {0}), Layout({128, 16}, 2, {6}, 0, {1})}}, 8,
               "2 -> 6, destination first");
-  SimulateAll({{Layout({1024, 1024}, 2, {2, 4}, 0, {R, 0}),
-                Layout({2048, 1024}, 2, {4, 2}, 8, {R, 0})}},
-              17, "GRPO dense [DP2,TP4] -> [DP4,TP2], idle rank 16");
+  SimulateAll(
+      {{Layout({1024, 1024}, 2, {2, 4}, 0, {R, 0}), Layout({2048, 1024}, 2, {4, 2}, 8, {R, 0})}},
+      17, "GRPO dense [DP2,TP4] -> [DP4,TP2], idle rank 16");
 }
 
 // A model-like set: streams cross entry boundaries inside one chunk.
@@ -236,8 +237,8 @@ TEST(M2nSchedule, ManyEntriesShareStreams) {
   for (uint64_t rows : {4096ull, 1024ull, 512ull, 3072ull, 256ull, 2048ull, 8ull, 24ull}) {
     set.push_back({Layout({rows / 4, 64}, 2, {2, 4}, 0, {R, 0}),
                    Layout({rows / 2, 64}, 2, {4, 2}, 8, {R, 0})});
-    set.push_back({Layout({rows, 16}, 2, {2, 4}, 0, {R, 1}),
-                   Layout({rows / 8, 64}, 2, {8}, 8, {0})});
+    set.push_back(
+        {Layout({rows, 16}, 2, {2, 4}, 0, {R, 1}), Layout({rows / 8, 64}, 2, {8}, 8, {0})});
   }
   SimulateAll(set, 16, "16 entries");
 }

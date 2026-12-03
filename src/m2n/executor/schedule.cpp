@@ -134,8 +134,8 @@ planner::Status BuildSchedule(const planner::LogicalReshardPlan& plan, int rank,
   using planner::Status;
   if (plan.geometry && (tiles.src.size() != plan.geometry->src.size() ||
                         tiles.dst.size() != plan.geometry->dst.size())) {
-    return Status::Invalid("tiles for " + std::to_string(tiles.src.size()) + " entries, the plan has " +
-                           std::to_string(plan.geometry->src.size()));
+    return Status::Invalid("tiles for " + std::to_string(tiles.src.size()) +
+                           " entries, the plan has " + std::to_string(plan.geometry->src.size()));
   }
   ScheduleTemplate t;
   Status s = BuildScheduleTemplate(plan, rank, &t);
