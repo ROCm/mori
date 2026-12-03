@@ -622,8 +622,12 @@ InMemoryMasterMetadataStore::EnumerateEvictionCandidates(
     auto& sh = shard_at(si);
     std::shared_lock lock(sh.mutex);
     for (const auto& [key, entry] : sh.entries) {
-      if (entry.IsLeased(now)) continue;
+      if (entry.IsLeased(now) || entry.locations.empty()) continue;
       const auto last_accessed = entry.GetLastAccessed();
+      // The first location registered is the copy kept; one on another node
+      // is spare.  Copies on the kept node's other tiers are not: that node
+      // holding the key twice does not make either copy expendable.
+      const Location& kept = entry.locations.front();
       for (const auto& loc : entry.locations) {
         NodeTierKey ntk{loc.node_id, loc.tier};
         if (wanted.find(ntk) == wanted.end()) continue;
@@ -632,6 +636,7 @@ InMemoryMasterMetadataStore::EnumerateEvictionCandidates(
         c.location = loc;
         c.last_accessed_at = last_accessed;
         c.size = loc.size;
+        c.spare = loc.node_id != kept.node_id;
         result[ntk].push_back(std::move(c));
       }
     }
@@ -645,13 +650,17 @@ InMemoryMasterMetadataStore::EnumerateEvictionCandidates(
   };
   for (auto& [ntk, candidates] : result) {
     const bool cap = max_per_bucket > 0 && candidates.size() > max_per_bucket;
-    if (order == EvictionOrder::kLeastRecentlyAccessed) {
+    if (order == EvictionOrder::kLeastRecentlyAccessed || order == EvictionOrder::kSpareFirst) {
+      const auto before = [order, &older_first](const EvictionCandidate& a,
+                                                const EvictionCandidate& b) {
+        return order == EvictionOrder::kSpareFirst ? EvictsBefore(a, b) : older_first(a, b);
+      };
       if (cap) {
         std::partial_sort(candidates.begin(), candidates.begin() + max_per_bucket, candidates.end(),
-                          older_first);
+                          before);
         candidates.resize(max_per_bucket);
       } else {
-        std::sort(candidates.begin(), candidates.end(), older_first);
+        std::sort(candidates.begin(), candidates.end(), before);
       }
     } else if (cap) {
       candidates.resize(max_per_bucket);

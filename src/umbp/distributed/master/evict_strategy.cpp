@@ -29,11 +29,9 @@ namespace mori::umbp {
 std::unordered_map<std::string, std::vector<EvictionVictim>> LruMasterEvictStrategy::SelectVictims(
     std::vector<EvictionCandidate> candidates,
     std::unordered_map<std::string, std::map<TierType, int64_t>> bytes_to_free) {
-  // Oldest-access first (LRU); no tiebreak (peers don't ship depth in KvEvent).
-  std::sort(candidates.begin(), candidates.end(),
-            [](const EvictionCandidate& a, const EvictionCandidate& b) {
-              return a.last_accessed_at < b.last_accessed_at;
-            });
+  // Spare copies first, then oldest access first (LRU); no tiebreak (peers
+  // don't ship depth in KvEvent).
+  std::sort(candidates.begin(), candidates.end(), EvictsBefore);
 
   // Walk oldest-first, taking a candidate while its (node, tier) has budget
   // left.  Group by node so each peer gets a single EvictKey.  The victim keeps

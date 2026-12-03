@@ -118,6 +118,7 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   std::map<NodeTierKey, std::vector<EvictionCandidate>> EnumerateEvictionCandidates(
       const std::vector<NodeTierKey>& buckets, EvictionOrder order, size_t max_per_bucket,
       std::chrono::system_clock::time_point now) const override;
+  bool SupportsSpareFirst() const override { return true; }
 
   // --- Client reads ---
   std::optional<ClientRecord> GetClient(const std::string& node_id) const override;

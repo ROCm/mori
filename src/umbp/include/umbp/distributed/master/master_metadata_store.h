@@ -461,6 +461,11 @@ class IMasterMetadataStore {
       const std::vector<NodeTierKey>& buckets, EvictionOrder order, size_t max_per_bucket,
       std::chrono::system_clock::time_point now) const = 0;
 
+  // Whether EnumerateEvictionCandidates marks spare rows and honors
+  // EvictionOrder::kSpareFirst.  A store that does not is asked for
+  // kLeastRecentlyAccessed instead.
+  virtual bool SupportsSpareFirst() const { return false; }
+
   // --- Client records ---
 
   // Returns the record regardless of status (ALIVE or EXPIRED). Caller

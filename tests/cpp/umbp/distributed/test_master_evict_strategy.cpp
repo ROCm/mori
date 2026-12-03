@@ -72,6 +72,25 @@ TEST(LruMasterEvictStrategy, PicksOldestFirstUntilBudgetMet) {
   EXPECT_EQ(victims["n1"][1].key, "b");
 }
 
+// A spare copy costs nothing to drop, so it goes before an older key the node
+// holds alone.
+TEST(LruMasterEvictStrategy, TakesSpareCopiesBeforeOlderKeys) {
+  LruMasterEvictStrategy strategy;
+  auto now = Clock::now();
+  auto spare = MakeCandidate("spare", "n1", TierType::DRAM, 100, now);
+  spare.spare = true;
+  std::vector<EvictionCandidate> candidates = {
+      MakeCandidate("old", "n1", TierType::DRAM, 100, now - std::chrono::seconds(5)),
+      spare,
+  };
+  std::unordered_map<std::string, std::map<TierType, int64_t>> budget;
+  budget["n1"][TierType::DRAM] = 100;
+
+  auto victims = strategy.SelectVictims(candidates, budget);
+  ASSERT_EQ(victims["n1"].size(), 1u);
+  EXPECT_EQ(victims["n1"][0].key, "spare");
+}
+
 TEST(LruMasterEvictStrategy, KeyOverBudgetInTwoTiersIsOneVictimPerTier) {
   // A key in DRAM and SSD, both over budget: one victim per (key, tier), each
   // carrying the tier its copy was charged to.
