@@ -63,7 +63,7 @@
 //   --consumer-load plain|system, --timeout-ms T, --producer-delay-us U,
 //   --receiver-delay-us U, --late-rank R --late-ms M, --missing-rank R,
 //   --stale-iter I (sender 0 skips producing chunk I to receiver S, which must
-//   report it).
+//   report it), --rounds R (R window register/run/free cycles on one communicator).
 // Transports: auto is LSA on the node and GDA across nodes; sdma is SDMA on
 // the node and GDA across nodes, and sets MORI_ENABLE_SDMA=1 unless it is set;
 // gda reaches every peer through the NIC, the node's own over loopback.
@@ -115,6 +115,8 @@ struct Config {
   int missingRank = -1;
   int staleIter = -1;
   int threads = 0;
+  int rounds = 1;  // window register/run/free cycles on one communicator
+  int churnMb = 0;  // after each round, this much new memory, checked for stray writes
 };
 // Parsed in main before any rank starts; read-only afterwards.
 Config g_cfg;
@@ -154,6 +156,7 @@ struct Args {
   uint64_t receiverDelayTicks;
   ChannelResult* results;
   int* abortFlag;
+  uint64_t round;  // folded into every pattern, so a stale round never verifies
 };
 
 // Chunk (peer, channel, slot) of a window area, indexed by world rank so every
@@ -248,7 +251,7 @@ __global__ void __launch_bounds__(kBlockThreads) SenderKernel(Args a) {
     uint64_t* chunk = reinterpret_cast<uint64_t*>(a.local + srcOff);
     const bool stale = it == a.staleIter && a.rank == 0 && blockIdx.x == 0;
     if (!stale) {
-      for (uint64_t w = tid; w < words; w += blockDim.x) chunk[w] = Pattern(a.rank, dst, ch, it, w);
+      for (uint64_t w = tid; w < words; w += blockDim.x) chunk[w] = Pattern(a.rank, dst, ch, it + a.round * a.iters, w);
     }
 
     if (path == kPathLsa) {
@@ -358,7 +361,7 @@ __global__ void __launch_bounds__(kBlockThreads) ReceiverKernel(Args a) {
         if (p >= pairs) break;
         for (int h = 0; h < 2; ++h) {
           const uint64_t w = 2 * p + h;
-          if (v[j][h] != Pattern(src, a.rank, ch, it, w)) {
+          if (v[j][h] != Pattern(src, a.rank, ch, it + a.round * a.iters, w)) {
             ++bad;
             first = first < w ? first : w;
           }
@@ -449,204 +452,241 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   ccoComm* comm = nullptr;
   if (ccoCommCreate(uid, nranks, rank, 0, &comm) != 0) SetupFailed(rank, "ccoCommCreate");
 
-  Args a{};
-  a.rank = rank;
-  a.senders = senders;
-  a.channels = c.channels;
-  a.slots = c.slots;
-  a.iters = c.iters;
-  a.transport = c.transport;
-  a.pairOnly = c.pairOnly;
-  a.consumerLoad = c.consumerLoad;
-  a.staleIter = c.staleIter;
-  a.chunkBytes = c.chunkBytes;
-  const uint64_t numChunks = static_cast<uint64_t>(nranks) * c.channels * c.slots;
-  a.sendBase = numChunks * c.chunkBytes;
-  a.readyBase = 2 * a.sendBase;
-  a.creditBase = a.readyBase + numChunks * sizeof(uint64_t);
-  const uint64_t winBytes = RoundUp(a.creditBase + numChunks * sizeof(uint64_t), 2ull << 20);
-  a.timeoutTicks = static_cast<uint64_t>(c.timeoutMs) * clockKhz;
-  a.producerDelayTicks = static_cast<uint64_t>(c.producerDelayUs) * clockKhz / 1000;
-  a.receiverDelayTicks = static_cast<uint64_t>(c.receiverDelayUs) * clockKhz / 1000;
+  // Every round registers a fresh window, runs the protocol and frees the window
+  // again; with --rounds > 1 the later windows reuse the first one's VA.
+  bool allPass = true;
+  std::vector<void*> churn;
+  for (int round = 0; round < c.rounds; ++round) {
+    if (c.rounds > 1) printf("[rank %d] round %d\n", rank, round);
+    Args a{};
+    a.rank = rank;
+    a.round = static_cast<uint64_t>(round);
+    a.senders = senders;
+    a.channels = c.channels;
+    a.slots = c.slots;
+    a.iters = c.iters;
+    a.transport = c.transport;
+    a.pairOnly = c.pairOnly;
+    a.consumerLoad = c.consumerLoad;
+    a.staleIter = c.staleIter;
+    a.chunkBytes = c.chunkBytes;
+    const uint64_t numChunks = static_cast<uint64_t>(nranks) * c.channels * c.slots;
+    a.sendBase = numChunks * c.chunkBytes;
+    a.readyBase = 2 * a.sendBase;
+    a.creditBase = a.readyBase + numChunks * sizeof(uint64_t);
+    const uint64_t winBytes = RoundUp(a.creditBase + numChunks * sizeof(uint64_t), 2ull << 20);
+    a.timeoutTicks = static_cast<uint64_t>(c.timeoutMs) * clockKhz;
+    a.producerDelayTicks = static_cast<uint64_t>(c.producerDelayUs) * clockKhz / 1000;
+    a.receiverDelayTicks = static_cast<uint64_t>(c.receiverDelayUs) * clockKhz / 1000;
 
-  void* local = nullptr;
-  if (ccoWindowRegister(comm, winBytes, &a.win, &local) != 0) {
-    fprintf(stderr, "[rank %d] window of %llu B\n", rank, (unsigned long long)winBytes);
-    SetupFailed(rank, "ccoWindowRegister");
-  }
-  a.local = static_cast<char*>(local);
-  HIP_CHECK(hipMemset(local, 0, winBytes));
-  HIP_CHECK(hipDeviceSynchronize());
-
-  ccoDevCommRequirements reqs = CCO_DEV_COMM_REQUIREMENTS_INITIALIZER;
-  reqs.gdaConnectionType = c.transport == kGda   ? CCO_GDA_CONNECTION_FULL
-                           : c.transport == kLsa ? CCO_GDA_CONNECTION_NONE
-                                                 : CCO_GDA_CONNECTION_CROSSNODE;
-  reqs.gdaContextCount = std::min(c.channels, 4);
-  reqs.sdmaQueueCount = c.transport == kSdma ? c.channels : 0;  // one queue per channel
-  if (ccoDevCommCreate(comm, &reqs, &a.devComm) != 0) SetupFailed(rank, "ccoDevCommCreate");
-  const ccoDevComm& dc = a.devComm;
-
-  // CCO's rank-layout contract: each node's ranks are contiguous, and every node
-  // has the same count. LSA peer pointers rely on it.
-  const bool layoutOk = dc.lsaSize > 0 && dc.myNodeStart == rank - dc.lsaRank &&
-                        nranks % dc.lsaSize == 0 && dc.myNodeStart % dc.lsaSize == 0;
-  int pathPeers[3] = {};
-  for (int p = 0; p < peers; ++p) {
-    const int peer =
-        isSender ? senders + (c.pairOnly ? rank : p) : (c.pairOnly ? rank - senders : p);
-    ++pathPeers[PathTo(c.transport, dc, peer)];
-  }
-  printf(
-      "[rank %d] GPU %d %s of %d peer(s) x %d channel(s): lsaSize %d lsaRank %d nodeStart %d, "
-      "%d over LSA, %d over SDMA (%u queues/peer), %d over GDA (conn %d, %d QP/peer), "
-      "window %.1f MiB %s, %llu counters, layout contract %s\n",
-      rank, dev, isSender ? "sender" : "receiver", peers, c.channels, dc.lsaSize, dc.lsaRank,
-      dc.myNodeStart, pathPeers[kPathLsa], pathPeers[kPathSdma], dc.sdma.sdmaNumQueue,
-      pathPeers[kPathGda], (int)dc.gdaConnType, dc.ibgda.numQpPerPe, winBytes / 1048576.0,
-      ccoWindowUncached() ? "uncached" : "cached", (unsigned long long)(2 * numChunks),
-      layoutOk ? "ok" : "VIOLATED");
-  fflush(stdout);
-  bool setupOk = layoutOk;
-  if (c.transport == kLsa && pathPeers[kPathGda] > 0) {
-    fprintf(stderr, "[rank %d] --transport lsa needs every peer on this node\n", rank);
-    setupOk = false;
-  }
-  if (pathPeers[kPathGda] > 0 && dc.gdaConnType == CCO_GDA_CONNECTION_NONE) {
-    fprintf(stderr, "[rank %d] %d peer(s) need GDA but the DevComm has no QPs (no RDMA NIC?)\n",
-            rank, pathPeers[kPathGda]);
-    setupOk = false;
-  }
-  if (pathPeers[kPathSdma] > 0 &&
-      (!BUILD_CCO_SDMA || dc.sdma.sdmaNumQueue < uint32_t(c.channels))) {
-    fprintf(stderr,
-            "[rank %d] SDMA needs %d queue(s) per peer but has %u (MORI_ENABLE_SDMA=0, or a "
-            "build with BUILD_CCO_SDMA=OFF?)\n",
-            rank, c.channels, dc.sdma.sdmaNumQueue);
-    setupOk = false;
-  }
-
-  std::vector<ChannelResult> results(blocks);
-  for (auto& r : results) {
-    r = {};
-    r.firstBadIter = kNone;
-    r.firstBadWord = kNone;
-    r.stuckIter = kNone;
-  }
-  HIP_CHECK(hipMalloc(&a.results, blocks * sizeof(ChannelResult)));
-  HIP_CHECK(
-      hipMemcpy(a.results, results.data(), blocks * sizeof(ChannelResult), hipMemcpyHostToDevice));
-  HIP_CHECK(hipMalloc(&a.abortFlag, sizeof(int)));
-  HIP_CHECK(hipMemset(a.abortFlag, 0, sizeof(int)));
-  hipStream_t stream;
-  HIP_CHECK(hipStreamCreate(&stream));
-
-  ccoBarrierAll(comm);
-  const bool withheld = rank == c.missingRank;
-  if (withheld) {
-    printf("[rank %d] withholding its kernel (--missing-rank)\n", rank);
-  } else if (setupOk) {
-    if (rank == c.lateRank) std::this_thread::sleep_for(std::chrono::milliseconds(c.lateMs));
-    if (isSender) {
-      CCO_GDA_DISPATCH(SenderKernel<P><<<blocks, kBlockThreads, 0, stream>>>(a));
-    } else {
-      CCO_GDA_DISPATCH(ReceiverKernel<P><<<blocks, kBlockThreads, 0, stream>>>(a));
+    void* local = nullptr;
+    if (ccoWindowRegister(comm, winBytes, &a.win, &local) != 0) {
+      fprintf(stderr, "[rank %d] window of %llu B\n", rank, (unsigned long long)winBytes);
+      SetupFailed(rank, "ccoWindowRegister");
     }
-    HIP_CHECK(hipGetLastError());
-    HIP_CHECK(hipStreamSynchronize(stream));
-  }
-  HIP_CHECK(
-      hipMemcpy(results.data(), a.results, blocks * sizeof(ChannelResult), hipMemcpyDeviceToHost));
+    a.local = static_cast<char*>(local);
+    HIP_CHECK(hipMemset(local, 0, winBytes));
+    HIP_CHECK(hipDeviceSynchronize());
 
-  // Outcome. No incomplete transfer may count as a success.
-  unsigned long long minChunks = kNone, mismatches = 0, timeouts = 0, aborts = 0, waitTicks = 0;
-  unsigned long long t0 = kNone, t1 = 0;
-  for (const auto& r : results) {
-    minChunks = std::min(minChunks, r.chunks);
-    mismatches += r.mismatches;
-    timeouts += r.timedOut;
-    aborts += r.aborted;
-    waitTicks += r.waitTicks;
-    t0 = std::min(t0, r.startTick);
-    t1 = std::max(t1, r.endTick);
-  }
-  const bool complete = !withheld && setupOk && minChunks == (unsigned long long)c.iters &&
-                        timeouts == 0 && aborts == 0;
-  const double ms = t1 > t0 ? double(t1 - t0) / clockKhz : 0.0;
-  const double bytes = double(blocks) * double(minChunks == kNone ? 0 : minChunks) * c.chunkBytes;
+    ccoDevCommRequirements reqs = CCO_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    reqs.gdaConnectionType = c.transport == kGda   ? CCO_GDA_CONNECTION_FULL
+                             : c.transport == kLsa ? CCO_GDA_CONNECTION_NONE
+                                                   : CCO_GDA_CONNECTION_CROSSNODE;
+    reqs.gdaContextCount = std::min(c.channels, 4);
+    reqs.sdmaQueueCount = c.transport == kSdma ? c.channels : 0;  // one queue per channel
+    if (ccoDevCommCreate(comm, &reqs, &a.devComm) != 0) SetupFailed(rank, "ccoDevCommCreate");
+    const ccoDevComm& dc = a.devComm;
 
-  bool pass;
-  std::string verdict;
-  const bool staleTarget = c.staleIter >= 0 && rank == senders;
-  if (withheld) {
-    pass = true;
-    verdict = "withheld";
-  } else if (c.missingRank >= 0) {
-    const bool missingIsSender = c.missingRank < senders;
-    const bool directPeer =
-        isSender ? !missingIsSender && (!c.pairOnly || c.missingRank == senders + rank)
-                 : missingIsSender && (!c.pairOnly || c.missingRank == rank - senders);
-    const bool stopped = timeouts + aborts > 0;
-    // A block facing the missing rank must stop exactly where the protocol says:
-    // a sender once its slots are full (no credit ever comes back), a receiver
-    // before its first chunk. Anything earlier or later is a protocol bug.
-    bool stoppedRight = true;
-    for (int b = 0; directPeer && b < blocks; ++b) {
-      const int peer = isSender ? senders + (c.pairOnly ? rank : b / c.channels)
-                                : (c.pairOnly ? rank - senders : b / c.channels);
-      if (peer != c.missingRank) continue;
-      const unsigned long long expect = isSender ? (unsigned long long)c.slots : 0ull;
-      if (!(results[b].timedOut || results[b].aborted) || results[b].stuckIter != expect) {
-        stoppedRight = false;
+    // CCO's rank-layout contract: each node's ranks are contiguous, and every node
+    // has the same count. LSA peer pointers rely on it.
+    const bool layoutOk = dc.lsaSize > 0 && dc.myNodeStart == rank - dc.lsaRank &&
+                          nranks % dc.lsaSize == 0 && dc.myNodeStart % dc.lsaSize == 0;
+    int pathPeers[3] = {};
+    for (int p = 0; p < peers; ++p) {
+      const int peer =
+          isSender ? senders + (c.pairOnly ? rank : p) : (c.pairOnly ? rank - senders : p);
+      ++pathPeers[PathTo(c.transport, dc, peer)];
+    }
+    printf(
+        "[rank %d] GPU %d %s of %d peer(s) x %d channel(s): lsaSize %d lsaRank %d nodeStart %d, "
+        "%d over LSA, %d over SDMA (%u queues/peer), %d over GDA (conn %d, %d QP/peer), "
+        "window %.1f MiB %s, %llu counters, layout contract %s\n",
+        rank, dev, isSender ? "sender" : "receiver", peers, c.channels, dc.lsaSize, dc.lsaRank,
+        dc.myNodeStart, pathPeers[kPathLsa], pathPeers[kPathSdma], dc.sdma.sdmaNumQueue,
+        pathPeers[kPathGda], (int)dc.gdaConnType, dc.ibgda.numQpPerPe, winBytes / 1048576.0,
+        ccoWindowUncached() ? "uncached" : "cached", (unsigned long long)(2 * numChunks),
+        layoutOk ? "ok" : "VIOLATED");
+    fflush(stdout);
+    bool setupOk = layoutOk;
+    if (c.transport == kLsa && pathPeers[kPathGda] > 0) {
+      fprintf(stderr, "[rank %d] --transport lsa needs every peer on this node\n", rank);
+      setupOk = false;
+    }
+    if (pathPeers[kPathGda] > 0 && dc.gdaConnType == CCO_GDA_CONNECTION_NONE) {
+      fprintf(stderr, "[rank %d] %d peer(s) need GDA but the DevComm has no QPs (no RDMA NIC?)\n",
+              rank, pathPeers[kPathGda]);
+      setupOk = false;
+    }
+    if (pathPeers[kPathSdma] > 0 &&
+        (!BUILD_CCO_SDMA || dc.sdma.sdmaNumQueue < uint32_t(c.channels))) {
+      fprintf(stderr,
+              "[rank %d] SDMA needs %d queue(s) per peer but has %u (MORI_ENABLE_SDMA=0, or a "
+              "build with BUILD_CCO_SDMA=OFF?)\n",
+              rank, c.channels, dc.sdma.sdmaNumQueue);
+      setupOk = false;
+    }
+
+    std::vector<ChannelResult> results(blocks);
+    for (auto& r : results) {
+      r = {};
+      r.firstBadIter = kNone;
+      r.firstBadWord = kNone;
+      r.stuckIter = kNone;
+    }
+    HIP_CHECK(hipMalloc(&a.results, blocks * sizeof(ChannelResult)));
+    HIP_CHECK(
+        hipMemcpy(a.results, results.data(), blocks * sizeof(ChannelResult), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMalloc(&a.abortFlag, sizeof(int)));
+    HIP_CHECK(hipMemset(a.abortFlag, 0, sizeof(int)));
+    hipStream_t stream;
+    HIP_CHECK(hipStreamCreate(&stream));
+
+    ccoBarrierAll(comm);
+    const bool withheld = rank == c.missingRank;
+    if (withheld) {
+      printf("[rank %d] withholding its kernel (--missing-rank)\n", rank);
+    } else if (setupOk) {
+      if (rank == c.lateRank) std::this_thread::sleep_for(std::chrono::milliseconds(c.lateMs));
+      if (isSender) {
+        CCO_GDA_DISPATCH(SenderKernel<P><<<blocks, kBlockThreads, 0, stream>>>(a));
+      } else {
+        CCO_GDA_DISPATCH(ReceiverKernel<P><<<blocks, kBlockThreads, 0, stream>>>(a));
+      }
+      HIP_CHECK(hipGetLastError());
+      HIP_CHECK(hipStreamSynchronize(stream));
+    }
+    HIP_CHECK(
+        hipMemcpy(results.data(), a.results, blocks * sizeof(ChannelResult), hipMemcpyDeviceToHost));
+
+    // Outcome. No incomplete transfer may count as a success.
+    unsigned long long minChunks = kNone, mismatches = 0, timeouts = 0, aborts = 0, waitTicks = 0;
+    unsigned long long t0 = kNone, t1 = 0;
+    for (const auto& r : results) {
+      minChunks = std::min(minChunks, r.chunks);
+      mismatches += r.mismatches;
+      timeouts += r.timedOut;
+      aborts += r.aborted;
+      waitTicks += r.waitTicks;
+      t0 = std::min(t0, r.startTick);
+      t1 = std::max(t1, r.endTick);
+    }
+    const bool complete = !withheld && setupOk && minChunks == (unsigned long long)c.iters &&
+                          timeouts == 0 && aborts == 0;
+    const double ms = t1 > t0 ? double(t1 - t0) / clockKhz : 0.0;
+    const double bytes = double(blocks) * double(minChunks == kNone ? 0 : minChunks) * c.chunkBytes;
+
+    bool pass;
+    std::string verdict;
+    const bool staleTarget = c.staleIter >= 0 && rank == senders;
+    if (withheld) {
+      pass = true;
+      verdict = "withheld";
+    } else if (c.missingRank >= 0) {
+      const bool missingIsSender = c.missingRank < senders;
+      const bool directPeer =
+          isSender ? !missingIsSender && (!c.pairOnly || c.missingRank == senders + rank)
+                   : missingIsSender && (!c.pairOnly || c.missingRank == rank - senders);
+      const bool stopped = timeouts + aborts > 0;
+      // A block facing the missing rank must stop exactly where the protocol says:
+      // a sender once its slots are full (no credit ever comes back), a receiver
+      // before its first chunk. Anything earlier or later is a protocol bug.
+      bool stoppedRight = true;
+      for (int b = 0; directPeer && b < blocks; ++b) {
+        const int peer = isSender ? senders + (c.pairOnly ? rank : b / c.channels)
+                                  : (c.pairOnly ? rank - senders : b / c.channels);
+        if (peer != c.missingRank) continue;
+        const unsigned long long expect = isSender ? (unsigned long long)c.slots : 0ull;
+        if (!(results[b].timedOut || results[b].aborted) || results[b].stuckIter != expect) {
+          stoppedRight = false;
+        }
+      }
+      // Pairs that do not involve the missing rank are independent and must finish;
+      // with --pattern all, the abort flag may stop the rest of a rank too.
+      pass = mismatches == 0 && (directPeer ? stopped && stoppedRight
+                                            : (c.pairOnly ? complete : (complete || stopped)));
+      verdict = stopped ? (stoppedRight ? "stopped by bounded wait" : "STOPPED AT THE WRONG CHUNK")
+                        : (complete ? "complete" : "INCOMPLETE");
+    } else if (staleTarget) {
+      // Block 0 receives from sender 0 on channel 0: exactly the stale chunk fails.
+      const auto& r = results[0];
+      unsigned long long others = mismatches - r.mismatches;
+      pass = complete && r.firstBadIter == (unsigned long long)c.staleIter &&
+             r.mismatches == c.chunkBytes / sizeof(uint64_t) && others == 0;
+      verdict = pass ? "stale chunk caught" : "STALE CHUNK MISSED";
+    } else {
+      pass = complete && mismatches == 0;
+      verdict = pass ? "verified" : (complete ? "CORRUPT" : "INCOMPLETE");
+    }
+    printf(
+        "[rank %d] %s: %llu/%d chunks per channel of %llu B, %.3f ms, %.2f GB/s, "
+        "%.2f us/chunk, wait %.0f%%, mismatches %llu, timeouts %llu, aborts %llu -> %s\n",
+        rank, isSender ? "sender" : "receiver", minChunks == kNone ? 0ull : minChunks, c.iters,
+        (unsigned long long)c.chunkBytes, ms, ms > 0 ? bytes / (ms * 1e6) : 0.0,
+        ms > 0 && c.iters ? ms * 1000.0 / c.iters : 0.0,
+        ms > 0 ? 100.0 * waitTicks / clockKhz / blocks / ms : 0.0, mismatches, timeouts, aborts,
+        verdict.c_str());
+    for (int b = 0; b < blocks; ++b) {
+      const auto& r = results[b];
+      if (r.mismatches) {
+        printf("[rank %d]   block %d: %llu bad words, the first at chunk %llu word %llu\n", rank, b,
+               r.mismatches, r.firstBadIter, r.firstBadWord);
+      }
+      if (r.timedOut || r.aborted) {
+        printf("[rank %d]   block %d: %s waiting at chunk %llu\n", rank, b,
+               r.timedOut ? "timed out" : "aborted", r.stuckIter);
       }
     }
-    // Pairs that do not involve the missing rank are independent and must finish;
-    // with --pattern all, the abort flag may stop the rest of a rank too.
-    pass = mismatches == 0 && (directPeer ? stopped && stoppedRight
-                                          : (c.pairOnly ? complete : (complete || stopped)));
-    verdict = stopped ? (stoppedRight ? "stopped by bounded wait" : "STOPPED AT THE WRONG CHUNK")
-                      : (complete ? "complete" : "INCOMPLETE");
-  } else if (staleTarget) {
-    // Block 0 receives from sender 0 on channel 0: exactly the stale chunk fails.
-    const auto& r = results[0];
-    unsigned long long others = mismatches - r.mismatches;
-    pass = complete && r.firstBadIter == (unsigned long long)c.staleIter &&
-           r.mismatches == c.chunkBytes / sizeof(uint64_t) && others == 0;
-    verdict = pass ? "stale chunk caught" : "STALE CHUNK MISSED";
-  } else {
-    pass = complete && mismatches == 0;
-    verdict = pass ? "verified" : (complete ? "CORRUPT" : "INCOMPLETE");
-  }
-  printf(
-      "[rank %d] %s: %llu/%d chunks per channel of %llu B, %.3f ms, %.2f GB/s, "
-      "%.2f us/chunk, wait %.0f%%, mismatches %llu, timeouts %llu, aborts %llu -> %s\n",
-      rank, isSender ? "sender" : "receiver", minChunks == kNone ? 0ull : minChunks, c.iters,
-      (unsigned long long)c.chunkBytes, ms, ms > 0 ? bytes / (ms * 1e6) : 0.0,
-      ms > 0 && c.iters ? ms * 1000.0 / c.iters : 0.0,
-      ms > 0 ? 100.0 * waitTicks / clockKhz / blocks / ms : 0.0, mismatches, timeouts, aborts,
-      verdict.c_str());
-  for (int b = 0; b < blocks; ++b) {
-    const auto& r = results[b];
-    if (r.mismatches) {
-      printf("[rank %d]   block %d: %llu bad words, the first at chunk %llu word %llu\n", rank, b,
-             r.mismatches, r.firstBadIter, r.firstBadWord);
-    }
-    if (r.timedOut || r.aborted) {
-      printf("[rank %d]   block %d: %s waiting at chunk %llu\n", rank, b,
-             r.timedOut ? "timed out" : "aborted", r.stuckIter);
-    }
-  }
-  fflush(stdout);
+    fflush(stdout);
 
-  ccoBarrierAll(comm);
-  HIP_CHECK(hipStreamDestroy(stream));
-  HIP_CHECK(hipFree(a.results));
-  HIP_CHECK(hipFree(a.abortFlag));
-  ccoDevCommDestroy(comm, &a.devComm);
-  ccoWindowDeregister(comm, a.win);
-  ccoMemFree(comm, local);
+    ccoBarrierAll(comm);
+    HIP_CHECK(hipStreamDestroy(stream));
+    HIP_CHECK(hipFree(a.results));
+    HIP_CHECK(hipFree(a.abortFlag));
+    ccoDevCommDestroy(comm, &a.devComm);
+    ccoWindowDeregister(comm, a.win);
+    ccoMemFree(comm, local);
+    allPass = allPass && pass;
+    // The freed window's pages likely back this allocation now. Nothing may write
+    // into it: a write through a stale mapping of the old window would.
+    if (c.churnMb > 0 && round + 1 < c.rounds) {
+      void* buf = nullptr;
+      HIP_CHECK(hipMalloc(&buf, size_t(c.churnMb) << 20));
+      HIP_CHECK(hipMemset(buf, 0xAB, size_t(c.churnMb) << 20));
+      HIP_CHECK(hipDeviceSynchronize());
+      churn.push_back(buf);
+    }
+  }
+  // Stray writes into memory allocated after a window was freed.
+  for (size_t i = 0; i < churn.size(); ++i) {
+    std::vector<unsigned char> h(size_t(c.churnMb) << 20);
+    HIP_CHECK(hipMemcpy(h.data(), churn[i], h.size(), hipMemcpyDeviceToHost));
+    size_t bad = 0, first = h.size();
+    for (size_t k = 0; k < h.size(); ++k) {
+      if (h[k] != 0xAB) {
+        ++bad;
+        first = std::min(first, k);
+      }
+    }
+    printf("[rank %d] churn buffer %zu (after round %zu): %zu bytes changed%s\n", rank, i, i,
+           bad, bad ? " -> STRAY WRITES" : "");
+    if (bad) {
+      printf("[rank %d]   first changed byte at %zu (%zu MiB in)\n", rank, first, first >> 20);
+      allPass = false;
+    }
+    HIP_CHECK(hipFree(churn[i]));
+  }
   ccoCommDestroy(comm);
-  return pass ? 0 : 1;
+  return allPass ? 0 : 1;
 }
 
 namespace {
@@ -739,6 +779,12 @@ bool ParseFlags(int argc, char** argv, std::vector<char*>* rest) {
     } else if (f == "--stale-iter") {
       if (!value(0, 1 << 30, &v)) return false;
       c.staleIter = int(v);
+    } else if (f == "--rounds") {
+      if (!value(1, 1000, &v)) return false;
+      c.rounds = int(v);
+    } else if (f == "--churn-mb") {
+      if (!value(0, 65536, &v)) return false;
+      c.churnMb = int(v);
     } else if (f == "--threads") {
       if (!value(1, 1024, &v)) return false;
       c.threads = int(v);
