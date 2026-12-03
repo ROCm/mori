@@ -1070,11 +1070,22 @@ bool PoolClient::Init() {
   // that silently ran a different one is the failure mode that still produces
   // plausible numbers, and local_first in particular changes whether the master
   // is consulted at all -- it is worth 30% of a fully-local call.
+  //
+  // ranged_locality_prefetch and ranged_whole_object_cache are what the two
+  // switches ranged_locality replaced were called, printed as the mode implies
+  // them: deployment scripts grep for that pair to confirm their configuration.
+  const RangedLocality locality = RangedLocalityMode();
   MORI_UMBP_INFO(
       "[PoolClient] routing: local_first={} cache_remote_fetches={} ranged_locality_prefetch={} "
-      "remote_single_flight={} (wait {} ms)",
-      config_.local_first, config_.cache_remote_fetches, config_.ranged_locality_prefetch,
-      config_.remote_single_flight, config_.remote_single_flight_wait_ms);
+      "ranged_whole_object_cache={} ranged_locality={} remote_single_flight={} (wait {} ms)",
+      config_.local_first, config_.cache_remote_fetches, locality == RangedLocality::kFull,
+      locality != RangedLocality::kOff, RangedLocalityName(locality), config_.remote_single_flight,
+      config_.remote_single_flight_wait_ms);
+  if (!config_.ranged_locality_prefetch && config_.ranged_locality == RangedLocality::kFull) {
+    MORI_UMBP_WARN(
+        "[PoolClient] ranged_locality_prefetch=false is deprecated; it lowers ranged_locality "
+        "from full to free_only. Set ranged_locality (UMBP_DISTRIBUTED_RANGED_LOCALITY) instead.");
+  }
 
   if (master_client_) master_client_->SetBackendRegistry(&registry_);
 
@@ -1186,8 +1197,8 @@ bool PoolClient::Init() {
   // Start the async re-cache worker only when something can feed it and this
   // node has an exportable local medium to install into.  Three independent
   // producers share it: cache_remote_fetches (whole-object BatchGet),
-  // ranged_locality_prefetch (remote ranged reads) and BatchPrefetch.
-  if ((config_.cache_remote_fetches || config_.ranged_locality_prefetch ||
+  // ranged_locality = full (partial remote ranged reads) and BatchPrefetch.
+  if ((config_.cache_remote_fetches || RangedLocalityMode() == RangedLocality::kFull ||
        config_.prefetch_budget_bytes > 0) &&
       registry_.Get(medium_) != nullptr) {
     {
@@ -2237,24 +2248,28 @@ void PoolClient::MaybeReCacheAfterRemote(const std::string& key, const void* src
 // bounded when objects are multi-MiB.
 constexpr size_t kPrefetchBatchMax = 256;
 
+RangedLocality PoolClient::RangedLocalityMode() const {
+  return EffectiveRangedLocality(config_.ranged_locality, config_.ranged_locality_prefetch);
+}
+
 bool PoolClient::CanInstallLocally() const {
   auto* local = registry_.Get(medium_);
   return local != nullptr && local->BufferCount() != 0;
 }
 
 bool PoolClient::LocalityPrefetchAdmits(size_t object_size) const {
-  if (!config_.ranged_locality_prefetch) return false;
+  if (RangedLocalityMode() != RangedLocality::kFull) return false;
   if (!CanInstallLocally()) return false;
   // Same admission policy as the non-ranged re-cache, minus its enable flag:
-  // ranged_locality_prefetch is this path's switch and was checked above, so
-  // the predicate is asked only about the policy and the block size.
+  // ranged_locality is this path's switch and was checked above, so the
+  // predicate is asked only about the policy and the block size.
   return ShouldAdmitReCache(/*cache_remote_fetches=*/true, config_.cache_remote_admission,
                             config_.admission_max_block_bytes, object_size);
 }
 
 bool PoolClient::MaybeInstallCompleteArenaObject(const std::string& key, const void* arena_slice,
                                                  size_t object_size) {
-  if (!CanInstallLocally()) return false;
+  if (RangedLocalityMode() == RangedLocality::kOff || !CanInstallLocally()) return false;
   // Synchronous on purpose, and cheap relative to the alternative: the slice is
   // live only until the next sub-batch reuses it, and a local copy of the
   // object beats a second RDMA of the same bytes.  This is also exactly what
@@ -4102,7 +4117,7 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
   // its slots are committed, and on every exit after this point.
   LedEpisodes led;
   ScopeExit finish_led{[this, &led] { FinishRemoteEpisodes(&led); }};
-  if (followers != nullptr && CanInstallLocally()) {
+  if (followers != nullptr && RangedLocalityMode() != RangedLocality::kOff && CanInstallLocally()) {
     ClaimRemoteFetches(keys, &units, &unit_ok, &led, followers);
   }
 
@@ -4838,11 +4853,11 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
   std::vector<RangeFetchUnit> leftover;
   leftover.reserve(units.size());
 
-  // Only a unit that is the whole object can go straight into a slot.  No
-  // switch and no size cap: the bytes are crossing the wire either way, so
-  // landing them in a slot instead of the arena costs nothing extra and is what
-  // the pre-ranged code did on every remote ranged read.
-  const bool can_install = CanInstallLocally();
+  // Only a unit that is the whole object can go straight into a slot.  No size
+  // cap: the bytes are crossing the wire either way, so landing them in a slot
+  // instead of the arena costs nothing extra on the wire -- only the capacity
+  // that ranged_locality = off declines to spend.
+  const bool can_install = RangedLocalityMode() != RangedLocality::kOff && CanInstallLocally();
   std::vector<size_t> candidates;
   for (size_t i = 0; i < units.size(); ++i) {
     if (can_install && units[i].holds_whole_object) {

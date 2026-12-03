@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -330,6 +331,63 @@ inline bool ShouldAdmitReCache(bool cache_remote_fetches, CacheRemoteAdmission p
   return true;  // ALWAYS, or SIZE within cap
 }
 
+// What a remote RANGED read may spend on leaving a local copy behind, so the
+// next read of the key is served by this node instead of the peer.  A copy
+// always costs local capacity; the modes differ in what else they pay.
+//
+//   kOff       keep nothing.
+//   kFreeOnly  keep a copy only when the read itself brought the whole object,
+//              i.e. its ranges tile the object in order from byte 0.  The bytes
+//              are already here, so nothing more crosses the wire.
+//   kFull      also pull the whole object in the background after a read that
+//              took only part of it -- up to one more copy of it on the wire --
+//              gated by cache_remote_admission / admission_max_block_bytes.
+//
+// Which reads are whole is a property of the caller: vLLM's connector reads a
+// block's every layer at once, sglang's layer-wise reader one layer group at a
+// time.  So for vLLM free_only and full coincide, and for sglang free_only and
+// off do.
+enum class RangedLocality : int {
+  kOff = 0,
+  kFreeOnly = 1,
+  kFull = 2,
+};
+
+inline const char* RangedLocalityName(RangedLocality mode) {
+  switch (mode) {
+    case RangedLocality::kOff:
+      return "off";
+    case RangedLocality::kFreeOnly:
+      return "free_only";
+    case RangedLocality::kFull:
+      return "full";
+  }
+  return "unknown";
+}
+
+// Accepts the names RangedLocalityName returns, in any case.
+inline bool ParseRangedLocality(std::string value, RangedLocality* out) {
+  for (char& ch : value) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  for (RangedLocality mode :
+       {RangedLocality::kOff, RangedLocality::kFreeOnly, RangedLocality::kFull}) {
+    if (value == RangedLocalityName(mode)) {
+      *out = mode;
+      return true;
+    }
+  }
+  return false;
+}
+
+// The mode a node runs with: `ranged_locality`, lowered to kFreeOnly by the
+// deprecated `ranged_locality_prefetch = false` that predates it.
+inline RangedLocality EffectiveRangedLocality(RangedLocality ranged_locality,
+                                              bool ranged_locality_prefetch) {
+  if (!ranged_locality_prefetch && ranged_locality == RangedLocality::kFull) {
+    return RangedLocality::kFreeOnly;
+  }
+  return ranged_locality;
+}
+
 // User-facing HBM-tier knobs for distributed mode. Unlike dram/ssd, HBM has
 // no local (non-distributed) mode, so it lives only here rather than on the
 // top-level UMBPConfig. Mirrors HbmOwnershipConfig's shape (device +
@@ -418,22 +476,18 @@ struct UMBPDistributedConfig {
   // one. See PoolClientConfig::auto_peer_service_port.
   bool auto_peer_service_port = false;
 
-  bool cache_remote_fetches = true;  // cache remotely-fetched blocks locally
+  // Re-cache what a remote NON-ranged BatchGet fetched, by copying it out of the
+  // caller's destination buffer.  Ranged reads never use this path; their
+  // local copies are ranged_locality's.
+  bool cache_remote_fetches = true;
 
-  // After a remote RANGED read, pull the whole object into this node's medium
-  // in the background so the next read of the key is a local hit.
-  //
-  // Separate from cache_remote_fetches on purpose.  That flag gates a re-cache
-  // that copies out of the caller's destination buffer, which a GPU-destination
-  // deployment cannot use and therefore has to turn off; this one never touches
-  // the caller's buffer — it reads the peer straight into a freshly allocated
-  // local slot — so the same deployment can keep locality.
-  //
-  // The traffic is duplicate: the layer-wise reader will pull the same object a
-  // slice at a time regardless, so this costs up to one extra copy of the
-  // object on the wire, in exchange for the object being local for the NEXT
-  // request. Best-effort throughout — bounded queue, drop on full, admission
-  // gated by cache_remote_admission / admission_max_block_bytes.
+  // Local copies of remote ranged reads; see RangedLocality.  The default keeps
+  // every copy the ranged path has always kept.
+  RangedLocality ranged_locality = RangedLocality::kFull;
+
+  // Deprecated: false lowers ranged_locality from full to free_only, which is
+  // all it ever switched off (the background pull after a partial read).  Kept
+  // so a config written before ranged_locality keeps its meaning.
   bool ranged_locality_prefetch = true;
 
   // One remote pull per key per node at a time.  Concurrent whole-object ranged
@@ -442,7 +496,8 @@ struct UMBPDistributedConfig {
   // over RDMA and each commit it, and all but the first commit are thrown away.
   // With this on, the first read pulls and commits; the others wait for that
   // commit (up to remote_single_flight_wait_ms) and read the local copy, or
-  // pull it themselves if it did not land.
+  // pull it themselves if it did not land.  Under ranged_locality = off nothing
+  // is committed, so there is nothing to wait for and every read pulls.
   bool remote_single_flight = true;
   uint32_t remote_single_flight_wait_ms = 30000;
 

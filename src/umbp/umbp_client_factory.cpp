@@ -185,7 +185,7 @@ UMBPConfig WithEmbeddedDefaults(const UMBPConfig& config) {
     // cannot happen.
     dist.ranged_scratch_size = 0;
     dist.cache_remote_fetches = false;
-    dist.ranged_locality_prefetch = false;
+    dist.ranged_locality = RangedLocality::kOff;
     dist.local_first = true;
   }
 
