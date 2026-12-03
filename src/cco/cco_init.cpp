@@ -506,6 +506,29 @@ static hipError_t CcoZeroWindowMem(void* ptr, size_t bytes) {
   return hipSuccess;
 }
 
+// Exports h as a POSIX fd. ROCm 7.14 returns one fd per allocation and closes it at the last
+// release (an early close strands the memory); ROCm 10 returns a new caller-owned fd per export.
+// A second export of h tells them apart. If that fails the fd is treated as the runtime's: a
+// leaked fd is safer than closing a number the runtime closes again.
+static hipError_t CcoExportShareFd(hipMemGenericAllocationHandle_t h, int* fd, bool* owns) {
+  *fd = -1;
+  *owns = false;
+  const hipError_t err =
+      hipMemExportToShareableHandle(fd, h, hipMemHandleTypePosixFileDescriptor, 0);
+  if (err != hipSuccess) return err;
+  int again = -1;
+  if (hipMemExportToShareableHandle(&again, h, hipMemHandleTypePosixFileDescriptor, 0) !=
+          hipSuccess ||
+      again < 0) {
+    (void)hipGetLastError();
+    MORI_SHMEM_WARN("cco: second fd export failed; leaving fd {} to the runtime", *fd);
+  } else if (again != *fd) {
+    close(again);
+    *owns = true;
+  }
+  return hipSuccess;
+}
+
 // Warn when the kernel lacks CONFIG_PCI_P2PDMA: a peer window import is then pinned in
 // system memory instead of mapped peer-to-peer, and KFD may keep every rank's queues
 // evicted. p2pdma.c is built only with that option, so its symbol in
@@ -881,7 +904,7 @@ int ccoCommDestroy(ccoComm* comm) {
     mori::application::FlushL2BeforeRelease(handles);
     for (auto& [ptr, meta] : comm->allocTable) {
       (void)hipMemRelease(meta.physHandle);
-      if (!meta.isFabric && meta.shareFd >= 0) close(meta.shareFd);
+      if (!meta.isFabric && meta.shareFd >= 0 && meta.ownsShareFd) close(meta.shareFd);
     }
   }
   comm->allocTable.clear();
@@ -1035,9 +1058,7 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
     err = hipMemExportToShareableHandle(&meta.fabricHandle, physHandle,
                                         hipMemHandleTypeFabricCompat, 0);
   } else {
-    meta.shareFd = -1;
-    err = hipMemExportToShareableHandle(reinterpret_cast<void*>(&meta.shareFd), physHandle,
-                                        hipMemHandleTypePosixFileDescriptor, 0);
+    err = CcoExportShareFd(physHandle, &meta.shareFd, &meta.ownsShareFd);
   }
   if (err != hipSuccess) {
     MORI_SHMEM_ERROR("ccoMemAlloc: hipMemExportToShareableHandle failed: {} ({})",
@@ -1187,9 +1208,7 @@ int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** outPtr) {
     err = hipMemExportToShareableHandle(&meta.fabricHandle, physHandle,
                                         hipMemHandleTypeFabricCompat, 0);
   } else {
-    meta.shareFd = -1;
-    err = hipMemExportToShareableHandle(reinterpret_cast<void*>(&meta.shareFd), physHandle,
-                                        hipMemHandleTypePosixFileDescriptor, 0);
+    err = CcoExportShareFd(physHandle, &meta.shareFd, &meta.ownsShareFd);
   }
   if (err != hipSuccess) {
     MORI_SHMEM_ERROR(
@@ -1261,7 +1280,7 @@ int ccoMemFree(ccoComm* comm, void* ptr) {
     }
   }
 
-  if (!meta.isFabric && meta.shareFd >= 0) close(meta.shareFd);
+  if (!meta.isFabric && meta.shareFd >= 0 && meta.ownsShareFd) close(meta.shareFd);
 
   return 0;
 }
