@@ -213,8 +213,9 @@ class PoolClient {
                                    const std::vector<std::vector<size_t>>& dst_offsets);
 
   // Cluster-wide existence check: this node's media first, the master for the
-  // rest.  No RDMA.  BatchExists is a lookup and leases what this node holds
-  // (IUMBPClient::BatchExists); BatchContains changes nothing.
+  // rest.  No RDMA.  BatchExists is a lookup and leases what it finds, here,
+  // at the master and on the owners (IUMBPClient::BatchExists);
+  // BatchContains changes nothing anywhere.
   bool Exists(const std::string& key);
   std::vector<bool> BatchExists(const std::vector<std::string>& keys);
   std::vector<bool> BatchContains(const std::vector<std::string>& keys);
@@ -244,6 +245,8 @@ class PoolClient {
   BackendRegistry& Backends();
   TierTransitionMetrics TransitionMetrics() const;
   LocalEvictionMetrics LocalEvictionStats() const;
+  // Keys this node leased because another node looked them up (LeaseKeys).
+  uint64_t KeysLeasedForPeers() const;
   // Cumulative remote single-flight outcomes (config remote_single_flight).
   SingleFlightActivity RemoteSingleFlightStats() const;
   std::map<std::string, uint64_t> TierReadHits() const;
@@ -297,8 +300,11 @@ class PoolClient {
  private:
   // BatchExists, or with `lease` false BatchContains.
   std::vector<bool> ExistsInPool(const std::vector<std::string>& keys, bool lease);
-  // Whether this node's lookups lease what they find: not in the master mode.
-  bool LookupsLease() const;
+  // How long a lookup leases what it finds on this node, and what it asks
+  // the master to lease for the misses; zero for none.  See LocalLookupLease
+  // for the master mode under a master without lookup leases.
+  std::chrono::milliseconds LocalLookupLease() const;
+  std::chrono::milliseconds MasterLookupLease() const;
   PoolClientConfig config_;
   std::shared_ptr<PoolPlatform> platform_;
   std::atomic<bool> initialized_{false};

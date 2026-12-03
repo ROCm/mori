@@ -1394,6 +1394,10 @@ LocalEvictionMetrics PoolClient::LocalEvictionStats() const {
   return default_pool_ == nullptr ? LocalEvictionMetrics{} : default_pool_->LocalEvictionStats();
 }
 
+uint64_t PoolClient::KeysLeasedForPeers() const {
+  return default_pool_ == nullptr ? 0 : default_pool_->KeysLeasedForPeers();
+}
+
 // ---------------------------------------------------------------------------
 //  Memory registration
 // ---------------------------------------------------------------------------
@@ -5601,9 +5605,12 @@ bool PoolClient::Exists(const std::string& key) {
 
 size_t PoolClient::BatchPrefetch(const std::vector<std::string>& keys) {
   if (!initialized_ || default_pool_ == nullptr || config_.prefetch_budget_bytes == 0) return 0;
-  // Keys about to be read: leased as a lookup's are.
-  const auto here =
-      LookupsLease() ? default_pool_->Lookup(keys) : default_pool_->BatchContains(keys);
+  // Keys about to be read: leased here as a lookup's are (LocalLookupLease).
+  // The keys elsewhere get no lease on their owners: they are pulled here in
+  // the background after a RouteGet, and an owner that evicts by its own
+  // order may drop one before its pull, as before lookup leases.
+  const auto here = LocalLookupLease().count() > 0 ? default_pool_->Lookup(keys)
+                                                   : default_pool_->BatchContains(keys);
   std::vector<std::string> local;
   std::vector<size_t> elsewhere;
   for (size_t i = 0; i < keys.size(); ++i) {
@@ -5631,12 +5638,26 @@ size_t PoolClient::BatchPrefetch(const std::vector<std::string>& keys) {
   return started;
 }
 
-bool PoolClient::LookupsLease() const {
-  // In the master mode the master picks DRAM's victims without knowing of
-  // leases: a key a lookup keeps leasing would be picked, refused and picked
-  // again, and eviction would stall.  There a lookup leases nothing, as
-  // before leases.
-  return !(master_client_ != nullptr && config_.eviction_mode == PeerEvictionMode::kMaster);
+std::chrono::milliseconds PoolClient::LocalLookupLease() const {
+  if (default_pool_ == nullptr) return std::chrono::milliseconds(0);
+  // In the master mode the master picks DRAM's victims and does not hear of
+  // a lease taken here until it picks the key: the refusal tells it how long
+  // the lease runs, and it leases the key as long and picks others.  An
+  // older master ignores that and would pick the key again every round, so
+  // under it (no supports_lookup_lease) a lookup leases nothing here.
+  if (master_client_ != nullptr && config_.eviction_mode == PeerEvictionMode::kMaster &&
+      !master_client_->SupportsLookupLease()) {
+    return std::chrono::milliseconds(0);
+  }
+  return default_pool_->LookupLeaseTtl();
+}
+
+std::chrono::milliseconds PoolClient::MasterLookupLease() const {
+  if (master_client_ == nullptr || default_pool_ == nullptr ||
+      !master_client_->SupportsLookupLease()) {
+    return std::chrono::milliseconds(0);
+  }
+  return default_pool_->LookupLeaseTtl();
 }
 
 std::vector<bool> PoolClient::BatchExists(const std::vector<std::string>& keys) {
@@ -5654,6 +5675,13 @@ std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys,
   // hold, so a batch that is entirely local needs no master round trip at all.
   // The misses are NOT conclusive -- a peer may hold them -- so they still go to
   // the master, and only they do.
+  // A lookup leases what it finds for as long as this node's pool says
+  // (UMBP_LOOKUP_LEASE_MS), here and through the master; BatchContains, or a
+  // lookup with leases off, leases nothing anywhere.
+  const std::chrono::milliseconds local_lease =
+      lease ? LocalLookupLease() : std::chrono::milliseconds(0);
+  const std::chrono::milliseconds master_lease =
+      lease ? MasterLookupLease() : std::chrono::milliseconds(0);
   std::vector<bool> out(keys.size(), false);
   std::vector<std::string> unknown;
   std::vector<size_t> unknown_indices;
@@ -5663,7 +5691,7 @@ std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys,
     // and every byte of that is discarded one line below.  A lookup leases
     // what it finds (PeerPool::Lookup); BatchContains changes nothing.
     if (default_pool_ != nullptr) {
-      const auto local = lease && LookupsLease() ? default_pool_->Lookup(keys)
+      const auto local = local_lease.count() > 0 ? default_pool_->Lookup(keys)
                                                  : default_pool_->BatchContains(keys);
       for (size_t i = 0; i < keys.size() && i < local.size(); ++i) out[i] = local[i];
     }
@@ -5684,8 +5712,10 @@ std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys,
   // does not exist.  `out` already carries that answer.
   if (!HasMaster()) return out;
 
+  // The master leases what it finds for the same time, on itself and on
+  // the owners.
   std::vector<bool> remote;
-  auto status = master_client_->BatchLookup(unknown, &remote);
+  auto status = master_client_->BatchLookup(unknown, &remote, master_lease);
   // A lookup failure must not downgrade a local hit to a miss: the local half of
   // the answer did not depend on the RPC.  Only the keys we could not answer
   // ourselves fall back to false.

@@ -97,6 +97,10 @@ struct ClientRegistryConfig {
   // Serve GetEvictionCandidates and stop EvictKey rounds for peers that evict
   // for themselves.  False emulates an older Master.
   bool advertise_peer_driven_eviction = true;
+  // Honour BatchLookup's lease_ms and EvictKey's lease feedback, and say so
+  // on registration; only on a metadata store that keeps lookup leases (the
+  // in-memory one).  False emulates an older Master, which does neither.
+  bool advertise_lookup_lease = true;
 };
 
 struct EvictionConfig {
