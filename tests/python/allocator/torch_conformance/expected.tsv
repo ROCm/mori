@@ -11,6 +11,7 @@ SKIP	*	*	*	rocSHMEM	rocshmem-only	tests of torch's rocSHMEM backend
 SKIP	*	*	*	native caching allocator	not-native-allocator	counts blocks of torch's native caching allocator
 SKIP	*	*	*	world sizes 2, 4 and 8	world-size	reduce_scatter_out supports world sizes 2, 4 and 8
 SKIP	*	*	*	async_mm|async mm	rocm-no-async-mm	this torch build has no ROCm async matmul
+SKIP	*	*	*	MXFP8 async-TP requires NVIDIA	cuda-arch-only	MXFP8 async-TP needs an NVIDIA SM100+ GPU
 #
 # ROCm skips a view keeps on purpose (README "Views"): the first in views A and B, the rest in A.
 SKIP	*	AB	*	^Test skipped for ROCm$	kept-by-view	skip_if_rocm_multiprocess, run in view C
