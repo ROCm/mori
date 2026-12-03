@@ -14,7 +14,11 @@ SKIP	*	*	*	async_mm|async mm	rocm-no-async-mm	this torch build has no ROCm async
 #
 # ROCm skips a view keeps on purpose (README "Views"): the first in views A and B, the rest in A.
 SKIP	*	AB	*	^Test skipped for ROCm$	kept-by-view	skip_if_rocm_multiprocess, run in view C
-SKIP	*	A	*	skip_if_rocm_ver_lessthan_multiprocess: ROCm .* required|skip_if_rocm_arch_multiprocess: test skipped on|symmetric memory hangs on MI350 CI runners before ROCm 10\.1	kept-by-view	ROCm version and MI350 gates, run in views B and C
+SKIP	*	A	*	skip_if_rocm_ver_lessthan_multiprocess: ROCm .* required|skip_if_rocm_ver_atleast_multiprocess: known failure on ROCm|skip_if_rocm_arch_multiprocess: test skipped on|symmetric memory hangs on MI350 CI runners before ROCm 10\.1	kept-by-view	ROCm version and MI350 gates, run in views B and C
+#
+# Plain skips in torch 2.14's file that no view lifts.
+SKIP	2.14.*	*	SymmMemPoolTest::*	pytorch/issues/180464	torch-rocm-skip	torch 2.14 skips the MemPool tests on ROCm with a plain skipIf
+SKIP	2.14.*	*	LoweringTest::test_lowering_one_shot_all_reduce	not found in AOT graph	torch-skip	skipped unconditionally in torch 2.14 (Inductor lowering TODO)
 #
 # Tests torch gates on the name of its own backend. --as-cuda runs the generic ones on MORI.
 SKIP	*	*	*	applies to the CUDA( and XPU)? symm mem backend|implemented in the CUDA backend	gated-on-backend-name	run with --as-cuda (stream serialization, slot layout, capture guard, current-stream alloc)
@@ -24,5 +28,5 @@ SKIP	*	*	*	Gloo and Linux descriptor inventory required	gated-on-fd-inventory	ne
 # Failures that need a change outside MORI.
 FAIL	*	*	SymmetricMemoryTest::test_get	unsupported backend: MORI	torch-name-dispatch	symm_mem.get picks its implementation by backend name and rejects any other
 FAIL	*	*	SymmetricMemoryTest::test_cuda_nvlink_connectivity_detection	.	cuda-only-api	tests torch's DMA connectivity detector, which exists for CUDA over NVLink only
-FAIL	2.15.*	*	AsyncTPTest::test_fused_all_gather_matmul_native_*	async_input_mm is not currently supported	torch-build	the 2.15 ROCm wheel has no async_input_mm
+FAIL	2.1[45].*	*	AsyncTPTest::test_fused_all_gather_matmul_native_*	async_input_mm is not currently supported	torch-build	the 2.14 and 2.15 ROCm builds have no async_input_mm
 FAIL	*	*	SymmMemCleanupTestCUDA::test_cuda_peer_pointer_tables_cleanup_*	.	cuda-backend-internal	counts the caching-allocator blocks torch's CUDA backend keeps its peer tables in

@@ -55,6 +55,9 @@ def _lift_skips(view):
 
     cd.skip_if_rocm_ver_lessthan_multiprocess = keep
     cd.skip_if_rocm_arch_multiprocess = keep
+    # torch 2.14's form of the version gate: a known failure of its own backend from ROCm 7.14.
+    if hasattr(cd, "skip_if_rocm_ver_atleast_multiprocess"):
+        cd.skip_if_rocm_ver_atleast_multiprocess = keep
     if hasattr(cu, "lazy_skip_if"):
         orig_lazy_skip_if = cu.lazy_skip_if
 
@@ -68,10 +71,7 @@ def _lift_skips(view):
         return
     lifted = os.environ.get("MORI_CONFORMANCE_LIFTED")
 
-    def skip_if_rocm_multiprocess(func):
-        if not lifted:
-            return func
-
+    def mark(func):
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             with open(lifted, "a") as f:
@@ -79,6 +79,18 @@ def _lift_skips(view):
             return func(*args, **kwargs)
 
         return wrapper
+
+    def skip_if_rocm_multiprocess(obj):
+        if not lifted:
+            return obj
+        # On a class (AsyncTPTest in torch 2.14) mark each test and keep the class, which
+        # pytest has to find by name.
+        if isinstance(obj, type):
+            for name, attr in list(vars(obj).items()):
+                if name.startswith("test") and callable(attr):
+                    setattr(obj, name, mark(attr))
+            return obj
+        return mark(obj)
 
     cd.skip_if_rocm_multiprocess = skip_if_rocm_multiprocess
 

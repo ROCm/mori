@@ -33,7 +33,7 @@ torch skips most of this file on ROCm. The view decides which of those skips are
 | view | lifted | why |
 |---|---|---|
 | A | none | what torch's own ROCm CI runs |
-| B | `skip_if_rocm_ver_lessthan_multiprocess` (ROCm < 10.1 gates), `skip_if_rocm_arch_multiprocess` (MI350 / gfx950) and the `lazy_skip_if` gates whose reason names MI350 or ROCm 10.1 | these gate torch's own backend on CI runner problems, not on a missing feature |
+| B | `skip_if_rocm_ver_lessthan_multiprocess` (ROCm < 10.1 gates), `skip_if_rocm_ver_atleast_multiprocess` (torch 2.14's ROCm >= 7.14 known-failure gates), `skip_if_rocm_arch_multiprocess` (MI350 / gfx950) and the `lazy_skip_if` gates whose reason names MI350 or ROCm 10.1 | these gate torch's own backend on CI runner problems, not on a missing feature |
 | C | B, plus every `skip_if_rocm_multiprocess` | the full contract a backend can be held to on ROCm |
 
 Platform skips stay in every view: no multicast on ROCm, NCCL symmetric memory and
