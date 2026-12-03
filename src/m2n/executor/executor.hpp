@@ -1,0 +1,141 @@
+// Copyright © Advanced Micro Devices, Inc. All rights reserved.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+// The M2N executor's C++ entry: a CCO communicator borrowed from the caller,
+// attached once (collective), then stream-ordered reshards, alone or grouped.
+// This first version moves bytes between ranks of one node (LSA through xGMI);
+// pairs across nodes return kUnsupported until the GDA path lands.
+#pragma once
+
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "mori/cco/cco.hpp"
+#include "src/m2n/executor/device_types.hpp"
+#include "src/m2n/planner/layout.hpp"
+#include "src/m2n/planner/plan_cache.hpp"
+#include "src/m2n/planner/planner.hpp"
+
+namespace mori::m2n {
+
+enum class Result : int {
+  kSuccess = 0,
+  kInvalidArgument,
+  kInvalidUsage,
+  kUnsupported,
+  kSystemError,
+  kInternalError,
+  kRemoteError,  // a peer or the transport failed: fail-stop for the communicator
+};
+
+struct Config {
+  uint64_t chunkBytes = 1 << 20;  // staging chunk payload; a multiple of 64, at most 1 GiB
+  int slots = 4;                  // slots per (peer, channel)
+  int channels = 4;               // chunk streams per (peer, direction), up to kMaxChannels
+  int timeoutMs = 30000;          // bound on every wait in the kernels
+};
+
+// One side of a reshard: the layout every rank describes, and this rank's tile,
+// or nullptr when the rank is not in that side's mesh.
+struct DistTensor {
+  planner::TensorLayout layout;
+  void* data = nullptr;
+};
+
+class Communicator {
+ public:
+  // Collective over `comm`, every rank in the same order, one thread per GPU:
+  // registers the staging window and creates the DevComm. The caller keeps `comm`
+  // alive until Detach. The calling thread's current device becomes this
+  // communicator's device.
+  static Result Attach(mori::cco::ccoComm* comm, int rank, int worldSize, const Config& config,
+                       std::unique_ptr<Communicator>* out);
+  // Collective: waits for this device's work, then releases the window and DevComm.
+  Result Detach();
+  ~Communicator();
+
+  // Stream-ordered: returns once the work is enqueued. Every rank of the
+  // communicator calls it in the same order with both descriptions, including
+  // ranks in neither mesh. Between GroupStart and GroupEnd it is recorded, and the
+  // group is planned and submitted as one set at GroupEnd.
+  Result Reshard(const DistTensor& src, const DistTensor& dst, hipStream_t stream);
+
+  // After the streams this communicator used have synchronized: kSuccess, or
+  // kRemoteError with LastError() naming the peer, the direction and the chunk.
+  Result Check();
+
+  int rank() const { return rank_; }
+  int worldSize() const { return worldSize_; }
+  const executor::WindowLayout& layout() const { return lay_; }
+
+  struct Entry {
+    DistTensor src;
+    DistTensor dst;
+  };
+  Result Submit(const std::vector<Entry>& entries, hipStream_t stream, bool grouped);
+
+ private:
+  Communicator() = default;
+  void Reclaim(bool wait);
+
+  mori::cco::ccoComm* comm_ = nullptr;
+  int rank_ = -1;
+  int worldSize_ = 0;
+  int device_ = -1;
+  Config config_;
+  executor::WindowLayout lay_{};
+  mori::cco::ccoWindow_t win_ = nullptr;
+  void* local_ = nullptr;
+  mori::cco::ccoDevComm dc_{};
+  bool attached_ = false;
+  int numCus_ = 0;
+  uint64_t ticksPerMs_ = 100000;
+  int* abortFlag_ = nullptr;
+  executor::DeviceStatus* status_ = nullptr;
+
+  planner::PlanCache<planner::SetGeometry> geometries_{64};
+  planner::PlanOptions options_;
+  planner::BalanceState balance_;  // ungrouped calls balance as a sequence
+  // Chunks carried so far per (peer, channel), by direction.
+  std::map<int, std::vector<uint64_t>> sendSeq_, recvSeq_;
+
+  // Host copies of the per-call tables, freed once their upload has finished.
+  struct InFlight {
+    void* host = nullptr;
+    hipEvent_t done = nullptr;
+  };
+  std::deque<InFlight> inFlight_;
+};
+
+Result GroupStart();
+Result GroupEnd();
+Result GroupAbort();
+// The calling thread's last error, best effort.
+const char* LastError();
+
+}  // namespace mori::m2n

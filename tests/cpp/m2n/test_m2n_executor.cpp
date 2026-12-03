@@ -1,0 +1,288 @@
+// Copyright © Advanced Micro Devices, Inc. All rights reserved.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+// The M2N executor on one node's GPUs, one process per GPU (the CCO test
+// harness): sources on ranks [0, 4) and destinations on [4, 8) unless a case says
+// otherwise. Every case fills the source tiles from the descriptors, reshards,
+// and compares every destination byte with the tile its descriptor defines, under
+// three chunk/slot/channel configurations. The large cases also report rates.
+//   test_m2n_executor [nranks]        fork mode on this node (8 ranks)
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+#include "cco_test_harness.hpp"
+#include "src/m2n/executor/executor.hpp"
+#include "tests/cpp/m2n/m2n_test_util.hpp"
+
+using namespace mori::cco;
+using namespace mori::m2n;
+using namespace m2n_test;
+
+namespace {
+
+using Set = std::vector<planner::ReshardEntry>;
+
+struct Case {
+  std::string name;
+  Set set;
+  int repeats = 1;
+  bool grouped = false;
+  bool large = false;  // only under 1 MiB chunks; timed
+};
+
+std::vector<Case> Cases() {
+  std::vector<Case> c;
+  c.push_back({"S0/4 -> S1/4 [256,256] bf16",
+               {{Layout({64, 256}, 2, {4}, 0, {0}), Layout({256, 64}, 2, {4}, 4, {1})}}});
+  c.push_back({"reverse: S1/4 on 4-7 -> S0/4 on 0-3",
+               {{Layout({256, 64}, 2, {4}, 4, {1}), Layout({64, 256}, 2, {4}, 0, {0})}}});
+  c.push_back({"[DP2,TP2] S0 -> [DP2,TP2] S1 (replicas choose owners)",
+               {{Layout({512, 1024}, 2, {2, 2}, 0, {R, 0}),
+                 Layout({1024, 512}, 2, {2, 2}, 4, {R, 1})}}});
+  c.push_back({"replicated x4 -> S0/4",
+               {{Layout({256, 64}, 2, {4}, 0, {R}), Layout({64, 64}, 2, {4}, 4, {0})}}});
+  c.push_back({"2 -> 6 uneven",
+               {{Layout({64, 96}, 2, {2}, 0, {0}), Layout({128, 16}, 2, {6}, 2, {1})}}});
+  c.push_back({"1-byte elements, 3-byte runs",
+               {{Layout({10, 3}, 1, {2}, 0, {1}), Layout({5, 6}, 1, {2}, 4, {0})}}});
+  c.push_back({"3-D, two outer levels",
+               {{Layout({4, 6, 8}, 2, {2, 2}, 0, {0, 2}), Layout({8, 3, 16}, 2, {2}, 4, {1})}}});
+  c.push_back({"S0/4 -> S0/2, ranks 6-7 idle",
+               {{Layout({256, 512}, 2, {4}, 0, {0}), Layout({512, 512}, 2, {2}, 4, {0})}}});
+  Case g{"group of 48 model-like tensors", {}, 1, true};
+  for (uint32_t eb : {2u, 4u}) {
+    for (uint64_t rows : {4096ull, 1024ull, 512ull, 3072ull, 256ull, 2048ull, 8ull, 24ull}) {
+      g.set.push_back({Layout({rows / 2, 64}, eb, {2, 2}, 0, {R, 0}),
+                       Layout({rows, 16}, eb, {4}, 4, {1})});
+      g.set.push_back({Layout({rows, 16}, eb, {4}, 0, {1}),
+                       Layout({rows / 2, 64}, eb, {2, 2}, 4, {R, 0})});
+      g.set.push_back({Layout({rows / 4, 128}, eb, {4}, 0, {0}),
+                       Layout({rows / 4, 128}, eb, {4}, 4, {0})});
+    }
+  }
+  c.push_back(g);
+  c.push_back({"repeated x6 (counters carry across calls)",
+               {{Layout({64, 256}, 2, {4}, 0, {0}), Layout({256, 64}, 2, {4}, 4, {1})}},
+               6});
+  c.push_back({"large: [8192,8192] bf16 S0/4 -> S1/4 (4 KiB runs)",
+               {{Layout({2048, 8192}, 2, {4}, 0, {0}), Layout({8192, 2048}, 2, {4}, 4, {1})}},
+               1, false, true});
+  c.push_back({"large: [16384,4096] bf16 S0/4 -> S0/4 (one 32 MiB run per pair)",
+               {{Layout({4096, 4096}, 2, {4}, 0, {0}), Layout({4096, 4096}, 2, {4}, 4, {0})}},
+               1, false, true});
+  return c;
+}
+
+const char* Name(Result r) {
+  switch (r) {
+    case Result::kSuccess: return "success";
+    case Result::kInvalidArgument: return "invalid argument";
+    case Result::kInvalidUsage: return "invalid usage";
+    case Result::kUnsupported: return "unsupported";
+    case Result::kSystemError: return "system error";
+    case Result::kInternalError: return "internal error";
+    case Result::kRemoteError: return "remote error";
+  }
+  return "?";
+}
+
+// One reshard of every entry (grouped or one call each) on `stream`.
+bool Submit(Communicator& m2n, const Case& c, const std::vector<void*>& srcs,
+            const std::vector<void*>& dsts, hipStream_t stream, int rank) {
+  if (c.grouped) GroupStart();
+  for (size_t e = 0; e < c.set.size(); ++e) {
+    Result r = m2n.Reshard({c.set[e].src, srcs[e]}, {c.set[e].dst, dsts[e]}, stream);
+    if (r != Result::kSuccess) {
+      printf("[rank %d]   %s: Reshard(entry %zu) -> %s: %s\n", rank, c.name.c_str(), e, Name(r),
+             LastError());
+      if (c.grouped) GroupAbort();
+      return false;
+    }
+  }
+  if (c.grouped) {
+    Result r = GroupEnd();
+    if (r != Result::kSuccess) {
+      printf("[rank %d]   %s: GroupEnd -> %s: %s\n", rank, c.name.c_str(), Name(r), LastError());
+      return false;
+    }
+  }
+  return true;
+}
+
+bool RunCase(Communicator& m2n, const Case& c, int rank, hipStream_t stream, uint64_t seedBase) {
+  bool ok = true;
+  for (int rep = 0; rep < c.repeats && ok; ++rep) {
+    const uint64_t seed = seedBase + rep;
+    std::vector<void*> srcs(c.set.size(), nullptr), dsts(c.set.size(), nullptr);
+    for (size_t ent = 0; ent < c.set.size(); ++ent) {
+      if (InMesh(c.set[ent].src, rank)) {
+        const std::vector<uint8_t> tile = RawTile(uint32_t(ent), c.set[ent].src, rank, seed);
+        HIP_CHECK(hipMalloc(&srcs[ent], tile.size()));
+        HIP_CHECK(hipMemcpy(srcs[ent], tile.data(), tile.size(), hipMemcpyHostToDevice));
+      }
+      if (InMesh(c.set[ent].dst, rank)) {
+        HIP_CHECK(hipMalloc(&dsts[ent], TileBytes(c.set[ent].dst)));
+        HIP_CHECK(hipMemset(dsts[ent], 0xCD, TileBytes(c.set[ent].dst)));
+      }
+    }
+    HIP_CHECK(hipDeviceSynchronize());
+    ok = Submit(m2n, c, srcs, dsts, stream, rank);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    const Result chk = m2n.Check();
+    if (chk != Result::kSuccess) {
+      printf("[rank %d]   %s: %s: %s\n", rank, c.name.c_str(), Name(chk), LastError());
+      ok = false;
+    }
+    uint64_t bad = 0, checked = 0;
+    for (size_t ent = 0; ent < c.set.size(); ++ent) {
+      if (!dsts[ent]) continue;
+      const std::vector<uint8_t> want = RawTile(uint32_t(ent), c.set[ent].dst, rank, seed);
+      std::vector<uint8_t> got(want.size());
+      HIP_CHECK(hipMemcpy(got.data(), dsts[ent], got.size(), hipMemcpyDeviceToHost));
+      for (size_t i = 0; i < got.size(); ++i) bad += got[i] != want[i];
+      checked += got.size();
+    }
+    if (bad) {
+      printf("[rank %d]   %s (repeat %d): %llu of %llu destination bytes differ\n", rank,
+             c.name.c_str(), rep, (unsigned long long)bad, (unsigned long long)checked);
+      ok = false;
+    }
+
+    // Large cases: timed again, five calls after the verified one.
+    if (ok && c.large) {
+      hipEvent_t t0, t1;
+      HIP_CHECK(hipEventCreate(&t0));
+      HIP_CHECK(hipEventCreate(&t1));
+      constexpr int kIters = 5;
+      HIP_CHECK(hipEventRecord(t0, stream));
+      for (int i = 0; i < kIters && ok; ++i) ok = Submit(m2n, c, srcs, dsts, stream, rank);
+      HIP_CHECK(hipEventRecord(t1, stream));
+      HIP_CHECK(hipStreamSynchronize(stream));
+      float ms = 0;
+      HIP_CHECK(hipEventElapsedTime(&ms, t0, t1));
+      uint64_t moved = 0;  // this rank's own tile bytes per call
+      for (size_t ent = 0; ent < c.set.size(); ++ent) {
+        if (dsts[ent]) moved += TileBytes(c.set[ent].dst);
+        if (srcs[ent]) moved += TileBytes(c.set[ent].src);
+      }
+      printf("[rank %d]   %s: %.3f ms per call, %.1f GB/s of its own tile\n", rank,
+             c.name.c_str(), ms / kIters, moved * kIters / (ms * 1e6));
+      HIP_CHECK(hipEventDestroy(t0));
+      HIP_CHECK(hipEventDestroy(t1));
+      if (m2n.Check() != Result::kSuccess) {
+        printf("[rank %d]   %s timed: %s\n", rank, c.name.c_str(), LastError());
+        ok = false;
+      }
+    }
+    for (void* p : srcs) {
+      if (p) HIP_CHECK(hipFree(p));
+    }
+    for (void* p : dsts) {
+      if (p) HIP_CHECK(hipFree(p));
+    }
+  }
+  return ok;
+}
+
+}  // namespace
+
+int run_test(int rank, int nranks, const ccoUniqueId& uid) {
+  g_rank = rank;
+  int numDevices = 0;
+  HIP_CHECK(hipGetDeviceCount(&numDevices));
+  HIP_CHECK(hipSetDevice(rank % numDevices));
+  if (nranks != 8) {
+    printf("[rank %d] the cases are written for 8 ranks, not %d: SKIP\n", rank, nranks);
+    return 0;
+  }
+  ccoComm* comm = nullptr;
+  if (ccoCommCreate(uid, nranks, rank, 0, &comm) != 0) {
+    fprintf(stderr, "[rank %d] ccoCommCreate failed\n", rank);
+    fflush(stderr);
+    _exit(1);
+  }
+  hipStream_t stream;
+  HIP_CHECK(hipStreamCreate(&stream));
+
+  std::vector<std::pair<std::string, Config>> configs(3);
+  configs[0].first = "1 MiB chunks, 4 slots, 4 channels";
+  configs[1].first = "4 KiB chunks, 2 slots, 2 channels";
+  configs[1].second.chunkBytes = 4096;
+  configs[1].second.slots = 2;
+  configs[1].second.channels = 2;
+  configs[2].first = "64 B chunks, 1 slot, 1 channel";
+  configs[2].second.chunkBytes = 64;
+  configs[2].second.slots = 1;
+  configs[2].second.channels = 1;
+
+  int failed = 0, passed = 0;
+  uint64_t seed = 1;
+  for (const auto& [label, config] : configs) {
+    std::unique_ptr<Communicator> m2n;
+    const Result r = Communicator::Attach(comm, rank, nranks, config, &m2n);
+    if (r != Result::kSuccess) {
+      fprintf(stderr, "[rank %d] Attach(%s) -> %s: %s\n", rank, label.c_str(), Name(r), LastError());
+      fflush(stderr);
+      _exit(1);
+    }
+    if (rank == 0) {
+      printf("=== %s: window %.1f MiB per rank ===\n", label.c_str(),
+             m2n->layout().totalBytes / 1048576.0);
+      fflush(stdout);
+    }
+    for (const Case& c : Cases()) {
+      if (c.large && config.chunkBytes < (1u << 20)) continue;
+      const bool ok = RunCase(*m2n, c, rank, stream, seed);
+      seed += 100;
+      ok ? ++passed : ++failed;
+      if (rank == 0 || !ok) {
+        printf("[rank %d] %s | %s: %s\n", rank, label.c_str(), c.name.c_str(), ok ? "ok" : "FAILED");
+        fflush(stdout);
+      }
+      if (!ok) break;  // a failed call is fail-stop for the communicator
+    }
+    if (m2n->Detach() != Result::kSuccess) {
+      fprintf(stderr, "[rank %d] Detach: %s\n", rank, LastError());
+      fflush(stderr);
+      _exit(1);
+    }
+    if (failed) break;
+  }
+  HIP_CHECK(hipStreamDestroy(stream));
+  ccoCommDestroy(comm);
+  printf("[rank %d] %d cases passed, %d failed -> %s\n", rank, passed, failed,
+         failed ? "FAILED" : "PASSED");
+  fflush(stdout);
+  return failed ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+  return ccoTestMain(argc, argv, "M2N executor", "/tmp/m2n_executor_uid", 0);
+}

@@ -6,3 +6,18 @@ add_library(
   planner/reference_executor.cpp)
 set_target_properties(mori_m2n_planner PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mori_m2n_planner PUBLIC ${CMAKE_SOURCE_DIR})
+
+# The executor's host-only part: each rank's byte streams and the chunk copy loop
+# (copy.hpp), which the host tests run as the kernels do.
+add_library(mori_m2n_schedule STATIC executor/schedule.cpp)
+set_target_properties(mori_m2n_schedule PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(mori_m2n_schedule PUBLIC mori_m2n_planner)
+
+# The executor: staged copies over CCO. Same-node (LSA) pairs in this version.
+set_source_files_properties(executor/executor.cpp PROPERTIES LANGUAGE HIP)
+add_library(mori_m2n SHARED executor/executor.cpp)
+target_include_directories(mori_m2n PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(mori_m2n PUBLIC mori_m2n_schedule mori_cco hip::host hip::device)
+if(DEFINED GPU_TARGETS)
+  set_target_properties(mori_m2n PROPERTIES HIP_ARCHITECTURES "${GPU_TARGETS}")
+endif()
