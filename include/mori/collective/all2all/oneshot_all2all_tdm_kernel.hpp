@@ -1438,11 +1438,20 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
   const uint32_t chunkLines = (chunk4 + kCclLineData - 1) / kCclLineData;
 
   if (!sums) {
-    const uint32_t tileLines = ldsWarp / kCclLineElems - perRow;
+    // A tile is as many lines, in whole rows, as give every warp of these blocks one tile, or
+    // two: a warp with a tile more than the others is what the peers wait for. With more tiles
+    // a warp the links are the bound, and the fewer tiles the better.
+    const uint32_t pushWarps = grid * warpsPerBlock;
+    const uint32_t most = ldsWarp / kCclLineElems - perRow;
+    const uint32_t all = chunkLines * peers;
+    const uint32_t rounds = (all + pushWarps * most - 1) / (pushWarps * most);
+    uint32_t tileLines =
+        ((all + pushWarps * rounds - 1) / (pushWarps * rounds) + perRow - 1) / perRow * perRow;
+    if (tileLines < 2 * perRow) tileLines = 2 * perRow;
+    if (tileLines > most || rounds > 2) tileLines = most;
     const uint32_t tileData = tileLines * kCclLineData;
     const uint32_t tiles = (chunk4 + tileData - 1) / tileData;
     const uint32_t items = tiles * peers;
-    const uint32_t pushWarps = grid * warpsPerBlock;
     for (uint32_t i = static_cast<uint32_t>(warpId) * grid + blk; i < items; i += pushWarps) {
       const uint32_t tile = i / peers;
       const uint32_t k = i % peers;
