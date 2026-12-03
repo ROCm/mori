@@ -35,6 +35,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -253,11 +254,11 @@ void Context::CollectHostNames() {
                      peerInfos[i].sameHost, peerInfos[i].sameProcess);
     }
   }
+  // Every rank sees a mismatch, so all of them throw (ccoCommCreate turns it into an error).
   if (anyRailMismatch) {
-    MORI_APP_ERROR(
-        "MORI_ENABLE_RAIL_ONLY must be set identically on all ranks; "
-        "mismatched ranks will hang at ConnectEndpoint. Aborting.");
-    abort();
+    throw std::runtime_error(
+        "MORI_ENABLE_RAIL_ONLY must be set identically on all ranks; mismatched ranks would hang "
+        "at ConnectEndpoint");
   }
 }
 
