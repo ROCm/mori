@@ -43,6 +43,7 @@
 #include "umbp/common/aligned_buffer.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
+#include "umbp/common/hsa_batch_copy.h"
 #include "umbp/distributed/transfer/composite_transfer_engine.h"
 #include "umbp/distributed/transfer/hbm_copy_engine.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
@@ -546,6 +547,9 @@ TEST(HbmCopyEngine, GatherStreamsOutliveTheirThreads) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
   if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
+  // With UMBP_HBM_COPY_HSA on, the SDMA batch copy takes these plans before the
+  // kernel does; a run without it covers the gather path.
+  if (HsaBatchCopyEnabled()) GTEST_SKIP() << "the SDMA batch copy takes these plans";
 
   constexpr size_t kBytes = 1 << 20;
   constexpr size_t kFragment = 4096;
@@ -596,6 +600,7 @@ TEST(HbmCopyEngine, GathersRunOnPrewarmedStreams) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
   if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
+  if (HsaBatchCopyEnabled()) GTEST_SKIP() << "the SDMA batch copy takes these plans";
 
   constexpr size_t kBytes = 1 << 20;
   constexpr size_t kFragment = 4096;
@@ -754,22 +759,33 @@ TEST(HbmCopyEngine, SameGpuPlansShareOneGatherLaunch) {
 
 // Between two GPUs the destination's kernel reads the source's memory through
 // peer access, so the batch is still one launch. Either direction.
+//
+// With UMBP_HBM_COPY_HSA on, the source's copy engine writes into the
+// destination instead, and the batch is one SDMA batch copy and no launch.  This
+// test touches no peer access itself, so that run is the one that catches the
+// engine enabling too few directions: the copy faults the GPU and ends the
+// process.
 TEST(HbmCopyEngine, FragmentsBetweenTwoGpusTakeOneGatherLaunch) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices < 2) GTEST_SKIP() << "needs two GPUs";
   if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
 
+  const bool sdma = HsaBatchCopyEnabled();
   for (const auto& [src_device, dst_device] : {std::pair{0, 1}, std::pair{1, 0}}) {
     DevicePair pair(src_device, dst_device);
     HbmCopyEngine engine;
     const auto items = ScatteredItems(pair.Src(), pair.Dst());
     const uint64_t launches_before = DeviceGatherLaunchCount();
+    const uint64_t batches_before = HsaBatchCopyCount();
     EXPECT_TRUE(SubmitAndWait(engine, items).empty());
     pair.ExpectCopied(items);
-    if (DeviceGatherLaunchCount() == launches_before) {
+    const uint64_t launched = DeviceGatherLaunchCount() - launches_before;
+    const uint64_t batched = HsaBatchCopyCount() - batches_before;
+    if (launched + batched == 0) {
       GTEST_SKIP() << "no peer access between GPU " << src_device << " and " << dst_device;
     }
-    EXPECT_EQ(DeviceGatherLaunchCount(), launches_before + 1);
+    EXPECT_EQ(launched, sdma ? 0u : 1u);
+    EXPECT_EQ(batched, sdma ? 1u : 0u);
   }
 }
 
