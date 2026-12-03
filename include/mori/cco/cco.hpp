@@ -415,6 +415,10 @@ struct ccoProxyContext {
   uint64_t engineId;  // host-only: comm->proxyEngines key, 0 = none
 };
 
+// Bump on any change to ccoDevComm or a struct it embeds. The C ABI reports it,
+// so device code built apart from the host library can check that both agree.
+static constexpr uint32_t CCO_DEV_COMM_LAYOUT_VERSION = 1;
+
 struct ccoDevComm {
   // World / topology
   int rank;
