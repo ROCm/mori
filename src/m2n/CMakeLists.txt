@@ -26,3 +26,9 @@ target_link_options(mori_m2n PRIVATE LINKER:--exclude-libs,ALL)
 if(DEFINED GPU_TARGETS)
   set_target_properties(mori_m2n PROPERTIES HIP_ARCHITECTURES "${GPU_TARGETS}")
 endif()
+# Packaged beside libmori_cco.so in the wheel, as the other mori libraries are.
+set_target_properties(
+  mori_m2n
+  PROPERTIES BUILD_RPATH "$ORIGIN;${ROCM_PATH}/lib"
+             INSTALL_RPATH "$ORIGIN;${ROCM_PATH}/lib"
+             BUILD_WITH_INSTALL_RPATH TRUE)
