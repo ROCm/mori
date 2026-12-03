@@ -382,7 +382,7 @@ struct ccoGdaBarrierHandle {
   int nBarriers;     // 0 == disabled
 };
 
-// SDMA context: per-DevComm signal pool + IPC-mapped peer pointers.
+// SDMA context: per-DevComm signal pool in the resource window + its LSA peer addresses.
 // Empty when SDMA is not used by this DevComm.
 struct ccoSdmaContext {
   uint32_t sdmaNumQueue;                     // 0 when SDMA disabled
@@ -392,7 +392,7 @@ struct ccoSdmaContext {
   // peer's pool via peerSignalPtrs). Polled by waitSignal. Not used by quiet
   // (quiet drains via rptr/wptr).
   uint64_t* signalBuf;        // [lsaSize * sdmaNumQueue], local
-  uint64_t** peerSignalPtrs;  // [lsaSize], peer signalBuf base via IPC
+  uint64_t** peerSignalPtrs;  // [lsaSize], each peer's signalBuf in the flat VA
 };
 
 // ccoProxy device context (cco_scale_out.hpp section 6). Each pool's KIWI
@@ -978,6 +978,7 @@ struct ccoComm {
   ccoProviderType providerType{CCO_PROVIDER_UNKNOWN};
 
   // SDMA queue handles (per-comm, sized lsaSize * sdmaNumQueue, indexed by lsaRank).
+  // A peer on another host of the LSA team shares this GPU's loopback queues.
   ccoSdmaQueueDeviceHandle** sdmaDevHandles{nullptr};
   int sdmaNumQueue{0};
 
@@ -1154,8 +1155,8 @@ int ccoBarrierAll(ccoComm* comm);
 }  // namespace cco
 }  // namespace mori
 
-// SDMA (intra-node copy-engine) session: non-blocking put/get, peers by LSA
-// rank, completion awaited by quiet. Device-only; the struct layout above is
+// SDMA (copy-engine) session: non-blocking put/get, peers by LSA rank,
+// completion awaited by quiet. Device-only; the struct layout above is
 // unaffected when this is compiled out.
 #if (defined(__HIPCC__) || defined(__CUDACC__)) && BUILD_CCO_SDMA
 
@@ -2937,7 +2938,8 @@ struct ccoSdma {
   // the pair. Caveats: the queue is blocked until the condition holds, so
   // anything else posted to it waits too, and a flag that never arrives parks it
   // for good. A full ring spins the poster until the wait clears. Thread scope
-  // posts one active lane at a time.
+  // posts one active lane at a time. A peer on another host of the LSA team uses
+  // this GPU's loopback queue, so a wait posted for it also parks loopback work.
   template <typename Coop = ccoCoopThread, uint32_t optFlags = ccoSdmaOptFlagsDefault>
   __device__ inline void postWaitMem(int peer, int queueId, ccoWindow_t win, size_t offset,
                                      uint32_t value, ccoSdmaCmp cmp = ccoSdmaCmpEq,
