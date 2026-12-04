@@ -161,6 +161,13 @@ def _test_dispatch_combine(
 # gpu_per_node=8: 1 node × 8 GPUs (exercises intranode paths within the kernels)
 # gpu_per_node=4: 2 nodes × 4 GPUs (exercises actual internode/RDMA paths)
 @pytest.mark.parametrize("gpu_per_node", (8,))
+# Zero-copy writes the expert output straight into the registered combine buffer. Without combine
+# weights EpCombineSync is not launched at all; with weights it only stages the weights.
+@pytest.mark.parametrize(
+    "zero_copy, weightless",
+    ((False, False), (True, False), (True, True)),
+    ids=("copy", "zero_copy", "zero_copy_weightless"),
+)
 def test_dispatch_combine(
     torch_dist_process_manager,
     world_size,
@@ -173,6 +180,8 @@ def test_dispatch_combine(
     num_experts_per_rank,
     num_experts_per_token,
     gpu_per_node,
+    zero_copy,
+    weightless,
 ):
     for _ in range(world_size):
         torch_dist_process_manager.task_queue.put(
@@ -192,48 +201,8 @@ def test_dispatch_combine(
                     0,  # max_total_recv_tokens
                     None,  # routing
                     True,  # use_max_token_num
-                ],
-            )
-        )
-
-    assert_worker_results(torch_dist_process_manager, world_size)
-
-
-# Zero-copy combine: the expert output goes straight into the registered combine buffer. Without
-# combine weights EpCombineSync is not launched at all; with weights it only stages the weights.
-@pytest.mark.parametrize("world_size", (8,))
-@pytest.mark.parametrize("kernel_type", ("internode_v1", "internode_v1_ll"))
-@pytest.mark.parametrize("weightless", (True, False))
-@pytest.mark.parametrize("max_num_inp_token_per_rank", (1, 128))
-@pytest.mark.parametrize("gpu_per_node", (8,))
-def test_dispatch_combine_zero_copy(
-    torch_dist_process_manager,
-    world_size,
-    kernel_type,
-    weightless,
-    max_num_inp_token_per_rank,
-    gpu_per_node,
-):
-    for _ in range(world_size):
-        torch_dist_process_manager.task_queue.put(
-            (
-                _test_dispatch_combine,
-                [
-                    world_size,
-                    kernel_type,
-                    torch.bfloat16,
-                    7168,  # hidden_dim
-                    max_num_inp_token_per_rank,
-                    32,  # num_experts_per_rank
-                    8,  # num_experts_per_token
-                    gpu_per_node,
-                    0,  # scale_dim
-                    1,  # scale_type_size
-                    0,  # max_total_recv_tokens
-                    None,  # routing
-                    True,  # use_max_token_num
                     True,  # check_results
-                    False,  # use_external_inp_buf
+                    not zero_copy,  # use_external_inp_buf
                     weightless,
                 ],
             )
