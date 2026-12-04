@@ -1634,8 +1634,8 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
 
 // ---- Local watermark eviction: picks when and what, then calls Evict(). ----
 
-bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark,
-                                   double low_watermark) {
+bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark, double low_watermark,
+                                   bool soft_retention) {
   if (!(high_watermark > 0.0 && high_watermark <= 1.0 && low_watermark > 0.0 &&
         low_watermark < high_watermark)) {
     MORI_UMBP_WARN(
@@ -1651,6 +1651,9 @@ bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark,
 
   std::lock_guard<std::mutex> lock(local_evict_mutex_);
   if (stop_local_evict_) return false;
+  // The single-backend owner sets this before its eviction worker starts.
+  if (soft_retention && !local_evict_worker_.joinable())
+    retention_ = std::make_unique<ContextRegistry>();
   local_evict_[backend_id] = LocalEvictionWatermarks{high_watermark, low_watermark};
   if (!local_evict_worker_.joinable()) {
     local_evict_worker_ = std::thread(&PeerPool::LocalEvictionLoop, this);
@@ -1818,8 +1821,19 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       master_keys += evicted_keys - before;
       continue;
     }
-    auto offers = backend->EvictionCandidates(window);
-    const bool exhausted = offers.size() < window;
+    const auto referenced =
+        retention_ ? retention_->ReferencedKeys() : std::unordered_set<std::string>{};
+    // At most referenced.size() distinct eligible keys can be deferred.
+    // Looking beyond that many preserves cold order across batch boundaries.
+    const size_t fetch = window + referenced.size();
+    auto offers = backend->EvictionCandidates(fetch);
+    const bool exhausted = offers.size() < fetch;
+    if (!referenced.empty()) {
+      const auto first_referenced = std::stable_partition(
+          offers.begin(), offers.end(),
+          [&](const EvictionOffer& offer) { return referenced.count(offer.key) == 0; });
+      if (!exhausted) offers.erase(first_referenced, offers.end());
+    }
     offers.erase(std::remove_if(offers.begin(), offers.end(),
                                 [&](const EvictionOffer& o) { return settled.count(o.key) != 0; }),
                  offers.end());
@@ -1939,6 +1953,7 @@ std::shared_ptr<const PeerPool::DropObserver> PeerPool::DropObserverNow() const 
 }
 
 void PeerPool::ClearLocal() {
+  if (retention_) retention_->Reset();
   std::unique_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   std::unique_lock<std::mutex> operation_lock(operation_mutex_);
   {

@@ -1,0 +1,130 @@
+// Copyright © Advanced Micro Devices, Inc. All rights reserved.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+#include <gtest/gtest.h>
+
+#include <thread>
+
+#include "umbp/distributed/pool/context_registry.h"
+
+namespace mori::umbp {
+namespace {
+
+class ContextRetentionTest : public ::testing::Test {
+ protected:
+  using Keys = std::unordered_set<std::string>;
+  using R = ContextResult;
+  ContextRegistry::Clock::time_point now{};
+  ContextRegistry registry{[this] { return now; }};
+  LifetimeCapabilities caps = registry.Capabilities();
+  ContextRevision a{caps.owner_epoch, "engine", "parent", 1};
+  ContextRevision b{caps.owner_epoch, "engine", "child", 1};
+};
+
+TEST_F(ContextRetentionTest, SharedKeysAndReplacementAreBranchScoped) {
+  EXPECT_EQ(registry.Replace(a, {"shared", "old"}, 80), R::kApplied);
+  EXPECT_EQ(registry.Replace(b, {"shared", "child"}, 100), R::kApplied);
+  ++a.revision;
+  EXPECT_EQ(registry.Replace(a, {"new", "shared"}, 80), R::kApplied);
+  EXPECT_EQ(registry.ReferencedKeys(), (Keys{"new", "child", "shared"}));
+  ++a.revision;
+  EXPECT_EQ(registry.End(a), R::kApplied);
+  EXPECT_EQ(registry.End(a), R::kDuplicate);
+  EXPECT_EQ(registry.ReferencedKeys(), (Keys{"child", "shared"}));
+}
+
+TEST_F(ContextRetentionTest, RetryDoesNotRenewAndConflictPreservesTheOriginal) {
+  EXPECT_EQ(registry.Replace(a, {"a", "b"}, 10), R::kApplied);
+  now += std::chrono::milliseconds(9);
+  EXPECT_EQ(registry.Replace(a, {"b", "a", "a"}, 10), R::kDuplicate);
+  EXPECT_EQ(registry.Replace(a, {"a", "b"}, 11), R::kConflict);
+  EXPECT_EQ(registry.Replace(a, {"c"}, 10), R::kConflict);
+  EXPECT_EQ(registry.ReferencedKeys(), (Keys{"a", "b"}));
+  now += std::chrono::milliseconds(1);
+  EXPECT_TRUE(registry.ReferencedKeys().empty());
+  ++a.revision;
+  EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kApplied);
+  ++a.revision;
+  EXPECT_EQ(registry.Replace(a, {}, 10), R::kApplied);
+  EXPECT_TRUE(registry.ReferencedKeys().empty());
+}
+
+TEST_F(ContextRetentionTest, EndBeforeReplaceFencesLateMessages) {
+  a.revision = 2;
+  EXPECT_EQ(registry.End(a), R::kApplied);
+  --a.revision;
+  EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kStaleRevision);
+  a.revision = 3;
+  EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kEnded);
+  a.adapter_epoch = "restarted";
+  EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kApplied);
+}
+
+TEST_F(ContextRetentionTest, InvalidOrOversizedReplacementLeavesOldRevisionIntact) {
+  EXPECT_EQ(registry.Replace(a, {"first"}, 60), R::kApplied);
+  ++a.revision;
+  EXPECT_EQ(registry.Replace(a, {""}, 10), R::kInvalid);
+  EXPECT_EQ(registry.Replace(a, {"next"}, 0), R::kInvalid);
+  EXPECT_EQ(registry.Replace(a, {"next"}, caps.max_lease_ms + 1), R::kLimit);
+  EXPECT_EQ(registry.Replace(a, {std::string(caps.max_bytes + 1, 'x')}, 10), R::kLimit);
+  EXPECT_EQ(registry.Replace(a, std::vector<std::string>(caps.max_keys + 1, "k"), 10), R::kLimit);
+  EXPECT_EQ(registry.ReferencedKeys(), Keys{"first"});
+  EXPECT_EQ(registry.Replace(a, {"next"}, 10), R::kApplied);
+}
+
+TEST_F(ContextRetentionTest, EpochRotationKeepsLiveBranchesAndBoundsReplayState) {
+  EXPECT_EQ(registry.Replace(a, {"live"}, caps.max_lease_ms), R::kApplied);
+  for (uint32_t i = 1; i < caps.max_branches; ++i) {
+    b.branch = std::to_string(i);
+    ASSERT_EQ(registry.End(b), R::kApplied);
+  }
+  ContextRevision first_end = b;
+  b.branch = "extra";
+  EXPECT_EQ(registry.End(b), R::kLimit);
+  now += std::chrono::minutes(2);
+  b.owner_epoch = registry.Capabilities().owner_epoch;
+  EXPECT_NE(b.owner_epoch, a.owner_epoch);
+  EXPECT_EQ(registry.End(b), R::kApplied);
+  ++first_end.revision;
+  EXPECT_EQ(registry.Replace(first_end, {"resurrect"}, 10), R::kStaleEpoch);
+  ++a.revision;
+  EXPECT_EQ(registry.Replace(a, {"renewed"}, 100), R::kApplied);
+}
+
+TEST_F(ContextRetentionTest, ClearInvalidatesOldEpochAndConcurrentUpdatesKeepHighestRevision) {
+  auto update = [&](uint64_t rev) {
+    auto id = a;
+    id.revision = rev;
+    registry.Replace(id, {std::to_string(rev)}, 100);
+  };
+  std::thread older(update, 1);
+  std::thread newer(update, 2);
+  older.join();
+  newer.join();
+  EXPECT_EQ(registry.ReferencedKeys(), Keys{"2"});
+  registry.Reset();
+  EXPECT_TRUE(registry.ReferencedKeys().empty());
+  EXPECT_EQ(registry.Replace(a, {"stale"}, 100), R::kStaleEpoch);
+  a.owner_epoch = registry.Capabilities().owner_epoch;
+  EXPECT_EQ(registry.Replace(a, {"new"}, 100), R::kApplied);
+}
+}  // namespace
+}  // namespace mori::umbp

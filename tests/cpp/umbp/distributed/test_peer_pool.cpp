@@ -1629,6 +1629,26 @@ TEST(PeerPoolLocalEviction, DrainsAFullBackendColdestFirstToItsLowWatermark) {
   EXPECT_EQ(pool.LocalEvictionStats().keys, 4u);
 }
 
+TEST(PeerPoolLocalEviction, SoftRetentionSelectsAcrossBatchesAndReclaimsReferencedKeys) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 100);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.90, 0.80, true));
+  auto* contexts = pool.Retention();
+  ASSERT_NE(contexts, nullptr);
+  ContextRevision id{contexts->Capabilities().owner_epoch, "adapter", "branch", 1};
+  std::vector<std::string> protected_keys;
+  for (int i = 0; i < 85; ++i) protected_keys.push_back(std::to_string(i));
+  ASSERT_EQ(contexts->Replace(id, protected_keys, 60000), ContextResult::kApplied);
+  for (int i = 0; i < 90; ++i) CommitKey(&pool, std::to_string(i));
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() == 80; }));
+  // The five unreferenced keys are beyond the first 64 LRU candidates.
+  // Recover another five pages from the oldest soft references to reach low water.
+  for (int i = 0; i < 90; ++i) EXPECT_EQ(dram->Contains(std::to_string(i)), i >= 5 && i < 85) << i;
+}
+
 TEST(PeerPoolLocalEviction, TouchedKeysOutliveColderOnesInTheOrderGiven) {
   LocalCopyEngine engine;
   BackendRegistry registry;

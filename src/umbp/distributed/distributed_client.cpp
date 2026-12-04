@@ -361,6 +361,29 @@ size_t DistributedClient::BatchExistsConsecutive(const std::vector<std::string>&
   return call.Result(keys.size());
 }
 
+LifetimeCapabilities DistributedClient::GetLifetimeCapabilities() {
+  if (closing_) return {};
+  std::shared_lock lock(op_mutex_);
+  if (closed_ || !pool_client_) return {};
+  return pool_client_->GetLifetimeCapabilities();
+}
+
+ContextResult DistributedClient::ReplaceContext(const ContextRevision& id,
+                                                const std::vector<std::string>& keys,
+                                                uint32_t lease_ms) {
+  if (closing_) return ContextResult::kUnavailable;
+  std::shared_lock lock(op_mutex_);
+  if (closed_ || !pool_client_) return ContextResult::kUnavailable;
+  return pool_client_->ReplaceContext(id, keys, lease_ms);
+}
+
+ContextResult DistributedClient::EndContext(const ContextRevision& id) {
+  if (closing_) return ContextResult::kUnavailable;
+  std::shared_lock lock(op_mutex_);
+  if (closed_ || !pool_client_) return ContextResult::kUnavailable;
+  return pool_client_->EndContext(id);
+}
+
 size_t DistributedClient::BatchTouch(const std::vector<std::string>& keys) {
   if (closing_ || keys.empty()) return 0;
   std::shared_lock lk(op_mutex_);

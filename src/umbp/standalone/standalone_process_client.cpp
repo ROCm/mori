@@ -853,6 +853,63 @@ size_t StandaloneProcessClient::BatchPrefetch(const std::vector<std::string>& ke
   return status.ok() ? static_cast<size_t>(resp.count()) : 0;
 }
 
+namespace {
+void EncodeRevision(const ContextRevision& id, ::umbp::BranchRevision* request) {
+  request->set_owner_epoch(id.owner_epoch);
+  request->set_adapter_epoch(id.adapter_epoch);
+  request->set_branch(id.branch);
+  request->set_revision(id.revision);
+}
+
+ContextResult DecodeResult(const grpc::Status& status,
+                           const ::umbp::ContextUpdateResponse& response) {
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) return ContextResult::kUnsupported;
+  if (!status.ok() || !::umbp::ContextUpdateResult_IsValid(response.result()))
+    return ContextResult::kUnavailable;
+  return static_cast<ContextResult>(response.result());
+}
+}  // namespace
+
+LifetimeCapabilities StandaloneProcessClient::GetLifetimeCapabilities() {
+  std::shared_lock lock(op_mutex_);
+  if (closed_ || closing_) return {};
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+  ::umbp::Empty request;
+  ::umbp::LifetimeCapabilitiesResponse response;
+  if (!stub_->GetLifetimeCapabilities(&context, request, &response).ok()) return {};
+  return {response.version(),   response.owner_epoch(),  response.max_keys(),
+          response.max_bytes(), response.max_lease_ms(), response.max_branches()};
+}
+
+ContextResult StandaloneProcessClient::ReplaceContext(const ContextRevision& id,
+                                                      const std::vector<std::string>& keys,
+                                                      uint32_t lease_ms) {
+  std::shared_lock lock(op_mutex_);
+  if (closed_ || closing_) return ContextResult::kUnavailable;
+  ::umbp::ReplaceContextRequest request;
+  EncodeRevision(id, request.mutable_id());
+  for (const auto& key : keys) request.add_keys(key);
+  request.set_lease_ms(lease_ms);
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+  ::umbp::ContextUpdateResponse response;
+  const auto status = stub_->ReplaceContext(&context, request, &response);
+  return DecodeResult(status, response);
+}
+
+ContextResult StandaloneProcessClient::EndContext(const ContextRevision& id) {
+  std::shared_lock lock(op_mutex_);
+  if (closed_ || closing_) return ContextResult::kUnavailable;
+  ::umbp::BranchRevision request;
+  EncodeRevision(id, &request);
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+  ::umbp::ContextUpdateResponse response;
+  const auto status = stub_->EndContext(&context, request, &response);
+  return DecodeResult(status, response);
+}
+
 size_t StandaloneProcessClient::BatchTouch(const std::vector<std::string>& keys) {
   if (closing_ || keys.empty()) return 0;
   std::shared_lock lk(op_mutex_);

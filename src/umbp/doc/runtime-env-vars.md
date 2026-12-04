@@ -77,6 +77,7 @@ that has loaded `libmori_umbp_pybinds.so`, i.e. imported `mori.umbp`).
 
 | Env var | Default | Unit | Description |
 |---|---|---|---|
+| `UMBP_SOFT_RETENTION` | `0` | bool | Set to `1` on a single-owner, single DRAM page pool with local watermark eviction to enable versioned branch soft references. Both embedded and standalone clients can discover support. Master, simulated, tiered, and L1 backing-store pools report version zero. |
 | `UMBP_EVICTION_MODE` | `local` | enum | How a node with a master evicts. `local`: every medium at this node's own watermarks (a tiered policy's per-tier pair, else the SSD / DRAM config pair), by its own LRU, without asking the master; the master leaves it out of its `EvictKey` rounds. `master_ranked`: the same, with victims ranked by the master (`GetEvictionCandidates`), falling back to local LRU. `master`: DRAM/HBM wait for the master's rounds (SSD still evicts locally). In both master modes the node reports the keys it reads locally, and the keys callers pass to `BatchTouch`, on its heartbeats (deduplicated; the master counts a heartbeat's keys as used at once), since the master's recency otherwise sees only `RouteGet`. A node without a master always evicts locally, and every mode still serves `EvictKey`. |
 | `UMBP_LOOKUP_LEASE_MS` | `5000` | ms | How long a lookup -- `batch_exists`, `batch_exists_consecutive`, `batch_prefetch`, and an L1 pool's probe of its backing store -- keeps the keys this node holds on a DRAM or HBM backend from eviction (local eviction and the master's `EvictKey` both skip them), so the read that follows still finds them. Leaves recency alone: a lookup asks about more than the client reads. Media that take no lookup lease (SSD) renew the keys' recency instead. `IUMBPClient::BatchContains`, and an L1 pool's fetch, which reads at once, lease nothing. Not in the `master` eviction mode, where the master picks DRAM victims without knowing of leases. The lease shares the read lease's deadline, so a leased key's pages also outlive a `clear` until it ends, and `batch_remove` leaves a leased copy to eviction. `0` turns lookup leases off: a lookup then changes nothing on any medium, for clients that protect what they read themselves. Read once per pool; at most 600000 (10 minutes).
 | `UMBP_DRAM_READ_LEASE_MS` | `500` | ms | Read lease of a DRAM or HBM backend: how long a key's pages stay protected from local eviction while a peer reads them over RDMA. Only needs to exceed one DRAM RDMA round trip (sub-ms), so 500 ms is ~100x margin. Read once per process; `min_allowed=1`. |
@@ -282,3 +283,38 @@ owned by MORI-IO (`src/io/rdma/common.cpp`).
   variables before running UMBP test targets, otherwise the first test
   to touch a given name will freeze the CI-injected value for the
   entire process.
+
+
+### Branch soft retention
+
+With `UMBP_SOFT_RETENTION=1`, an adapter calls `get_lifetime_capabilities()` on its storage client.
+Version 1 supports full aligned keys on the owner’s default DRAM pool. Query when opening a
+branch, then keep its `owner_epoch` across renewals and reconnects. Use a fresh adapter epoch
+after an adapter restart and a fresh branch identity after an explicit end.
+
+```python
+from mori.umbp import ContextRevision, ContextResult
+
+caps = client.get_lifetime_capabilities()
+if caps.version == 1:
+    snapshot = ContextRevision(caps.owner_epoch, adapter_epoch, branch_id, 1)
+    result = client.replace_context(snapshot, complete_keys, lease_ms=30_000)
+    if result in (ContextResult.APPLIED, ContextResult.DUPLICATE):
+        # When the orchestrator reports the end of this branch:
+        end = ContextRevision(caps.owner_epoch, adapter_epoch, branch_id, 2)
+        client.end_context(end)
+```
+
+Equal revisions with the same key set and lease are idempotent. A higher revision atomically
+replaces the set or renews it. On a transport error retry the original revision. End is
+terminal, including when it arrives first. An oversized update leaves the prior snapshot
+and deadline intact. Expiry withdraws the preference; it does not remove stored bytes.
+A reference can precede a write and can still lose its copy under pressure.
+
+Discovery returns the per-snapshot key/byte limits, maximum lease, and the pool-wide branch
+limit (including replay records). Branch and adapter names are at most 256 bytes each.
+New branch admissions use a rotating epoch with a one-minute admission window. If the first
+event receives STALE_EPOCH, obtain fresh capabilities and start a new identity only if the
+orchestrator confirms it is current. Live branches can renew across windows. Replay records
+are retained for at least one minute after end or lease expiry. When all slots are occupied
+new admissions return LIMIT. Clear and owner restart invalidate prior epochs immediately.

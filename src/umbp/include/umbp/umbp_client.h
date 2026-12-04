@@ -33,6 +33,7 @@
 
 #include "mori/io/enum.hpp"
 #include "umbp/common/config.h"
+#include "umbp/context_retention.h"
 #include "umbp/distributed/types.h"
 
 namespace mori::umbp {
@@ -279,6 +280,18 @@ class IUMBPClient {
   virtual std::vector<ExternalKvHitCountEntry> GetExternalKvHitCounts(
       const std::vector<std::string>& /*hashes*/) {
     return {};
+  }
+
+  /// Version zero means that this pool does not support branch soft retention.
+  /// Bind the discovered epoch to a fresh branch instance. Replace sends the
+  /// entire set. Retrying identical revisions keeps their original deadline.
+  virtual LifetimeCapabilities GetLifetimeCapabilities() { return {}; }
+  virtual ContextResult ReplaceContext(const ContextRevision& id,
+                                       const std::vector<std::string>& keys, uint32_t lease_ms) {
+    return ContextResult::kUnsupported;
+  }
+  virtual ContextResult EndContext(const ContextRevision& id) {
+    return ContextResult::kUnsupported;
   }
 
  protected:

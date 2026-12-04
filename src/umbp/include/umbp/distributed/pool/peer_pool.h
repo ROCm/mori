@@ -43,6 +43,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "umbp/distributed/pool/context_registry.h"
 #include "umbp/distributed/pool/pool_policy.h"
 #include "umbp/distributed/pool/tier_transition.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
@@ -246,7 +247,9 @@ class PeerPool {
   // Background watermark eviction for one backend: at `high` usage, Evict()
   // its coldest keys down to `low`.  Puts only wake the worker.  False for an
   // unknown backend or watermarks outside 0 < low < high <= 1.
-  bool EnableLocalEviction(uint32_t backend_id, double high_watermark, double low_watermark);
+  bool EnableLocalEviction(uint32_t backend_id, double high_watermark, double low_watermark,
+                           bool soft_retention = false);
+  ContextRegistry* Retention() { return retention_.get(); }
   LocalEvictionMetrics LocalEvictionStats() const;
   // Test seam: one synchronous pass.  Returns keys dropped or queued.
   size_t RunLocalEvictionOnceForTest() { return LocalEvictionPass(); }
@@ -347,6 +350,7 @@ class PeerPool {
   void StopTransitionWorker();
   void DropEvictedCopyLocked(const TransitionJob& job);
 
+  std::unique_ptr<ContextRegistry> retention_;
   struct LocalEvictionWatermarks {
     double high = 0.0;
     double low = 0.0;

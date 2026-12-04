@@ -102,6 +102,33 @@ def test_put_from_ptr_get_into_ptr_round_trip():
     assert client.clear()
 
 
+def test_soft_retention_is_opt_in(monkeypatch):
+    monkeypatch.delenv("UMBP_SOFT_RETENTION", raising=False)
+    client = _make_client()
+    assert client.get_lifetime_capabilities().version == 0
+    rev = umbp.ContextRevision("unused", "engine", "branch", 1)
+    assert client.replace_context(rev, ["key"], 1000) == umbp.ContextResult.UNSUPPORTED
+    assert client.end_context(rev) == umbp.ContextResult.UNSUPPORTED
+
+
+def test_soft_retention_client_contract(monkeypatch):
+    monkeypatch.setenv("UMBP_SOFT_RETENTION", "1")
+    monkeypatch.delenv("UMBP_L1_DRAM_STORE", raising=False)
+    client = _make_client()
+    caps = client.get_lifetime_capabilities()
+    assert caps.version == 1
+    rev = umbp.ContextRevision(caps.owner_epoch, "engine", "branch", 1)
+    assert client.replace_context(rev, ["key"], 1000) == umbp.ContextResult.APPLIED
+    assert client.replace_context(rev, ["key"], 1000) == umbp.ContextResult.DUPLICATE
+    assert not client.exists("key")
+    end = umbp.ContextRevision(caps.owner_epoch, "engine", "branch", 2)
+    assert client.end_context(end) == umbp.ContextResult.APPLIED
+    assert client.replace_context(rev, ["key"], 1000) == umbp.ContextResult.STALE_REVISION
+    assert client.clear()
+    assert client.get_lifetime_capabilities().owner_epoch != caps.owner_epoch
+    assert client.end_context(end) == umbp.ContextResult.STALE_EPOCH
+
+
 def test_indexer_callback_preserves_write_apis():
     parent, calls = 42, []
 
