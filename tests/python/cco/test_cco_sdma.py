@@ -41,6 +41,11 @@ KERNELS = {
     "cco_sdma_ag_post_and_wait_kernel",
     "cco_sdma_ag_copy_and_release_kernel",
     "cco_sdma_init_kernel",
+    "cco_sdma_onehop_init_kernel",
+    "cco_sdma_onehop_post_kernel",
+    "cco_sdma_onehop_self_copy_kernel",
+    "cco_sdma_onehop_wait_kernel",
+    "cco_sdma_onehop_release_credit_kernel",
     "cco_sdma_rs_post_and_wait_kernel",
     "cco_sdma_rs_reduce_and_release_bf16",
     "cco_sdma_rs_reduce_and_release_fp16",
@@ -58,10 +63,15 @@ def test_layout_and_exports():
         "API_VERSION",
         "MAX_WORLD",
         "MAX_SHARD_BYTES",
+        "ONEHOP_CTRL_BYTES",
         "RS_DTYPES",
         "CcoSdmaAllGather",
         "CcoSdmaInbox",
         "CcoSdmaReduceScatter",
+        "CcoSdmaOneHopAllGather",
+        "CcoSdmaCollectives",
+        "create_collectives",
+        "per_rank_vmm",
     }
     assert (cco_sdma.API_VERSION, cco_sdma.MAX_WORLD) == (1, 8)
     assert cco_sdma.layout.STATE_BYTES == 256
@@ -114,7 +124,17 @@ def cases(request):
 
 
 @pytest.mark.parametrize(
-    "case", ["setup_fault", "validation", "eager", "graph", "interleaved"]
+    "case",
+    [
+        "setup_fault",
+        "create",
+        "validation",
+        "eager",
+        "graph",
+        "interleaved",
+        "onehop",
+        "three_ops_interleaved",
+    ],
 )
 def test_worker_case_passes_on_every_rank(cases, case):
     world, records = cases

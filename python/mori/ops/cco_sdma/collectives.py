@@ -29,7 +29,7 @@ from typing import Any
 
 import torch
 
-from .layout import PACK_BYTES, RS_DTYPES, per_rank_vmm, window_bytes
+from .layout import PACK_BYTES, RS_DTYPES, inbox_per_rank_vmm, window_bytes
 
 _THREADS = 256
 _RS_KERNELS = dict(zip(RS_DTYPES, ("bf16", "fp16", "fp32")))
@@ -91,7 +91,7 @@ class CcoSdmaInbox:
     coordinate setup success across ranks before using the inbox.
     """
 
-    per_rank_vmm = staticmethod(per_rank_vmm)
+    per_rank_vmm = staticmethod(inbox_per_rank_vmm)
 
     def __init__(
         self,
