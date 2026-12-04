@@ -1,0 +1,103 @@
+// Copyright © Advanced Micro Devices, Inc. All rights reserved.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace mori::umbp {
+
+struct HsaCopyFragment {
+  const void* src;
+  void* dst;
+  size_t bytes;
+};
+
+enum class HsaCopyStatus {
+  kDone,      // every fragment landed
+  kNotTaken,  // no copy is still in flight, so the caller may copy the fragments another way
+  kFailed,    // a copy may still be in flight: its destination must not be touched or rewritten
+};
+
+// Scatter-gather copies on the SDMA copy engine, through ROCr's batch copy
+// (hsa_amd_memory_async_batch_copy): no kernel, no compute units, and the
+// fragments of one batch go to the engine back to back instead of one runtime
+// submission each.  Host <-> GPU, or GPU -> GPU between two devices.
+//
+// Off unless UMBP_HBM_COPY_HSA is set, and it also needs ROCr's linear
+// back-to-back mode, HSA_SDMA_LINEAR_B2B=1.  ROCr reads that once, when it
+// initialises, so it has to be in the environment before the process makes its
+// first HIP call; setting it later changes nothing.  Without it a batch is
+// slower than a hipMemcpy per fragment, so a process that did not set it never
+// enables this path.  The check can only see the variable, not whether ROCr
+// already read it.
+//
+// A host side must be page-locked (hipHostRegister) and given as the GPU's own
+// address of it (hipHostGetDevicePointer), as for the gather kernel.  That is
+// the host address only when ROCr registers host memory as SVM; with
+// HSA_USE_SVM=0, or a driver without SVM, the host address faults the GPU and
+// ends the process.
+// The copy has the gather kernel's ordering contract: it does not wait for work
+// in any stream, and the caller makes the source ready beforehand.
+bool HsaBatchCopyEnabled();
+
+// Whether UMBP_HBM_COPY_HSA asks for the batch copy: set, and not "", "0", "off"
+// or "false".  False when the installed ROCr headers have no batch copy.  Reads
+// the environment and nothing else, so a program can call it before its first
+// HIP call, to decide whether to put HSA_SDMA_LINEAR_B2B in the environment.
+// HsaBatchCopyEnabled() uses the same test.
+bool HsaBatchCopyRequested();
+
+// Which plans the batch copy is worth using for.  The copy engine pays a fixed
+// cost per fragment, about 150 ns to the GPU and 100 ns from it, whatever the
+// fragment size, while the gather kernel copies the fragments in parallel.
+// Measured on MI355X with 6000 fragments in a call, copy engine against kernel:
+// 2 KiB is 3.5x slower to the GPU and 2.3x from it, 4 KiB 2.0x and 1.4x, 8 KiB
+// 1.2x and 1.0x, 16 KiB 0.95x.  Below the floor the kernel is the faster path; at
+// it and above, the copy engine is level or ahead and takes no compute units.
+// There is no upper bound, unlike the kernel's: a large fragment is the copy
+// engine's best case, and its other way is one hipMemcpy each.  One fragment is
+// hipMemcpy's best case, and 0 is nothing to copy.
+inline constexpr size_t kHsaMinMeanFragmentBytes = 8ULL << 10;
+inline bool HsaShapeEligible(size_t fragments, size_t bytes) {
+  return fragments >= 2 && bytes / fragments >= kHsaMinMeanFragmentBytes;
+}
+
+// UMBP_HBM_COPY_HSA_FORCE (set, and not "", "0", "off" or "false") drops the
+// size rule: every plan with a GPU side goes to the batch copy whatever its
+// shape, also fragments under the floor and a single fragment.  For a process
+// that copies between pools an engine is computing on, where a gather kernel
+// takes compute units from that engine and the copy time matters less.  The
+// other conditions stay: a registered host side, and between two GPUs two
+// devices with peer access both ways.  Reads the environment and nothing else.
+bool HsaBatchCopyAnyShape();
+
+// Blocks until every fragment has landed.  `src_device` / `dst_device` are HIP
+// device ordinals, or -1 for host memory.  Fragments must not overlap.
+HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,
+                           size_t count, std::string* error);
+
+// Batches completed so far; for tests.
+uint64_t HsaBatchCopyCount();
+
+}  // namespace mori::umbp
