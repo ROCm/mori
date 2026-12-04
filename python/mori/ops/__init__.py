@@ -34,10 +34,11 @@ from .local_expert_count import (
 # sdma_allgather (FlyDSL) require the optional `flydsl` dependency, and
 # dispatch_combine_kiwi requires a BUILD_OPS_KIWI build, so they are imported
 # lazily: `import mori.ops` stays usable without them, and each submodule
-# resolves on first access.
+# resolves on first access. cco_sdma needs torch and is lazy for the same reason.
 _LAZY_SUBMODULES = {
     "a2a_gemm",
     "ag_gemm",
+    "cco_sdma",
     "dispatch_combine_kiwi",
     "dispatch_combine_v2",
     "gemm_a2a",
