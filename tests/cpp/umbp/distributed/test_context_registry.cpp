@@ -45,10 +45,20 @@ TEST_F(ContextRetentionTest, SharedKeysAndReplacementAreBranchScoped) {
   ++a.revision;
   EXPECT_EQ(registry.Replace(a, {"new", "shared"}, 80), R::kApplied);
   EXPECT_EQ(registry.ReferencedKeys(), (Keys{"new", "child", "shared"}));
+  const auto last_snapshot = a;
   ++a.revision;
   EXPECT_EQ(registry.End(a), R::kApplied);
+  const Keys child_refs{"child", "shared"};
+  EXPECT_EQ(registry.ReferencedKeys(), child_refs);
   EXPECT_EQ(registry.End(a), R::kDuplicate);
-  EXPECT_EQ(registry.ReferencedKeys(), (Keys{"child", "shared"}));
+  EXPECT_EQ(registry.ReferencedKeys(), child_refs);
+  EXPECT_EQ(registry.Replace(last_snapshot, {"new", "shared"}, 80), R::kStaleRevision);
+  ++a.revision;
+  EXPECT_EQ(registry.Replace(a, {"new", "shared"}, 80), R::kEnded);
+  EXPECT_EQ(registry.ReferencedKeys(), child_refs);
+  ++b.revision;
+  EXPECT_EQ(registry.End(b), R::kApplied);
+  EXPECT_TRUE(registry.ReferencedKeys().empty());
 }
 
 TEST_F(ContextRetentionTest, RetryDoesNotRenewAndConflictPreservesTheOriginal) {
@@ -70,12 +80,30 @@ TEST_F(ContextRetentionTest, RetryDoesNotRenewAndConflictPreservesTheOriginal) {
 TEST_F(ContextRetentionTest, EndBeforeReplaceFencesLateMessages) {
   a.revision = 2;
   EXPECT_EQ(registry.End(a), R::kApplied);
+  EXPECT_EQ(registry.End(a), R::kDuplicate);
+  EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kConflict);
   --a.revision;
   EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kStaleRevision);
   a.revision = 3;
   EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kEnded);
+  EXPECT_TRUE(registry.ReferencedKeys().empty());
+  auto reopened = a;
+  reopened.branch = "parent-2";
+  reopened.revision = 1;
+  EXPECT_EQ(registry.Replace(reopened, {"new"}, 10), R::kApplied);
   a.adapter_epoch = "restarted";
   EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kApplied);
+}
+
+TEST_F(ContextRetentionTest, NewerFullSnapshotRenewsPastTheOriginalDeadline) {
+  ASSERT_EQ(registry.Replace(a, {"shared", "old"}, 10), R::kApplied);
+  now += std::chrono::milliseconds(9);
+  ++a.revision;
+  ASSERT_EQ(registry.Replace(a, {"shared", "new"}, 10), R::kApplied);
+  now += std::chrono::milliseconds(1);
+  EXPECT_EQ(registry.ReferencedKeys(), (Keys{"shared", "new"}));
+  now += std::chrono::milliseconds(9);
+  EXPECT_TRUE(registry.ReferencedKeys().empty());
 }
 
 TEST_F(ContextRetentionTest, InvalidOrOversizedReplacementLeavesOldRevisionIntact) {
@@ -96,15 +124,17 @@ TEST_F(ContextRetentionTest, EpochRotationKeepsLiveBranchesAndBoundsReplayState)
     b.branch = std::to_string(i);
     ASSERT_EQ(registry.End(b), R::kApplied);
   }
-  ContextRevision first_end = b;
+  ContextRevision reclaimed = b;
   b.branch = "extra";
   EXPECT_EQ(registry.End(b), R::kLimit);
   now += std::chrono::minutes(2);
   b.owner_epoch = registry.Capabilities().owner_epoch;
   EXPECT_NE(b.owner_epoch, a.owner_epoch);
   EXPECT_EQ(registry.End(b), R::kApplied);
-  ++first_end.revision;
-  EXPECT_EQ(registry.Replace(first_end, {"resurrect"}, 10), R::kStaleEpoch);
+  EXPECT_EQ(registry.End(reclaimed), R::kStaleEpoch);
+  ++reclaimed.revision;
+  EXPECT_EQ(registry.Replace(reclaimed, {"resurrect"}, 10), R::kStaleEpoch);
+  EXPECT_EQ(registry.ReferencedKeys(), Keys{"live"});
   ++a.revision;
   EXPECT_EQ(registry.Replace(a, {"renewed"}, 100), R::kApplied);
 }

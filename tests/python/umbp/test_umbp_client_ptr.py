@@ -21,6 +21,7 @@
 # SOFTWARE.
 import ctypes
 import gc
+import time
 import weakref
 
 import pytest
@@ -129,6 +130,27 @@ def test_soft_retention_client_contract(monkeypatch):
     assert client.clear()
     assert client.get_lifetime_capabilities().owner_epoch != caps.owner_epoch
     assert client.end_context(end) == umbp.ContextResult.STALE_EPOCH
+
+
+@pytest.mark.parametrize("explicit_end", [True, False], ids=["end", "expiry"])
+def test_resident_bytes_readable_after_soft_retention(monkeypatch, explicit_end):
+    monkeypatch.setenv("UMBP_SOFT_RETENTION", "1")
+    monkeypatch.delenv("UMBP_L1_DRAM_STORE", raising=False)
+    client = _make_client()
+    epoch = client.get_lifetime_capabilities().owner_epoch
+    data = ctypes.create_string_buffer(b"resident KV")
+    assert client.put_from_ptr("key", ctypes.addressof(data), len(data))
+    rev = umbp.ContextRevision(epoch, "engine", "branch", 1)
+    lease_ms = 60000 if explicit_end else 1
+    assert client.replace_context(rev, ["key"], lease_ms) == umbp.ContextResult.APPLIED
+    if explicit_end:
+        end = umbp.ContextRevision(epoch, "engine", "branch", 2)
+        assert client.end_context(end) == umbp.ContextResult.APPLIED
+    else:
+        time.sleep(lease_ms / 1000)
+    out = ctypes.create_string_buffer(len(data))
+    assert client.get_into_ptr("key", ctypes.addressof(out), len(out))
+    assert out.raw == data.raw
 
 
 def test_indexer_callback_preserves_write_apis():

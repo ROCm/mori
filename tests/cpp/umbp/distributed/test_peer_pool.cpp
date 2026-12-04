@@ -1641,6 +1641,11 @@ TEST(PeerPoolLocalEviction, SoftRetentionSelectsAcrossBatchesAndReclaimsReferenc
   std::vector<std::string> protected_keys;
   for (int i = 0; i < 85; ++i) protected_keys.push_back(std::to_string(i));
   ASSERT_EQ(contexts->Replace(id, protected_keys, 60000), ContextResult::kApplied);
+  ContextRevision sibling{id.owner_epoch, id.adapter_epoch, "sibling", 1};
+  ASSERT_EQ(contexts->Replace(sibling, {"84", "85", "86", "87", "88", "89"}, 60000),
+            ContextResult::kApplied);
+  ++sibling.revision;
+  ASSERT_EQ(contexts->End(sibling), ContextResult::kApplied);
   for (int i = 0; i < 90; ++i) CommitKey(&pool, std::to_string(i));
   auto* dram = registry.Get("dram");
   ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() == 80; }));
