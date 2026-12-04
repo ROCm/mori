@@ -179,6 +179,60 @@ TEST(HsaBatchCopy, BetweenTwoGpus) {
   (void)hipFree(to);
 }
 
+// One fragment far over an op's usual entries, at an odd offset: host -> GPU 0
+// -> GPU 1 -> GPU 0 -> host.  What UMBP_HBM_COPY_HSA_FORCE and the size rule's
+// missing upper bound both send here (a pool-to-pool copy of a run of blocks is
+// a few MiB a fragment).
+TEST(HsaBatchCopy, OneLargeFragmentAcrossHostAndTwoGpus) {
+  SKIP_UNLESS_READY(2)
+  const size_t big = (24ULL << 20) + 12345;
+  const size_t lead = 4096 + 96;
+  const size_t span = lead + big + 8192;
+  HostBuffer host(span);
+  ASSERT_NE(host.data(), nullptr);
+  ASSERT_TRUE(host.Register());
+  char* const host_gpu = host.GpuAddress();
+  ASSERT_NE(host_gpu, nullptr);
+  FillPattern(host.data(), span, 5);
+  const std::vector<char> original(host.data(), host.data() + span);
+
+  void *a = nullptr, *back = nullptr, *b = nullptr;
+  ASSERT_EQ(hipSetDevice(1), hipSuccess);
+  ASSERT_EQ(hipMalloc(&b, span), hipSuccess);
+  ASSERT_EQ(hipMemset(b, 0, span), hipSuccess);
+  (void)hipDeviceEnablePeerAccess(0, 0);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  ASSERT_EQ(hipMalloc(&a, span), hipSuccess);
+  ASSERT_EQ(hipMalloc(&back, span), hipSuccess);
+  ASSERT_EQ(hipMemset(a, 0, span), hipSuccess);
+  ASSERT_EQ(hipMemset(back, 0, span), hipSuccess);
+  (void)hipDeviceEnablePeerAccess(1, 0);
+  (void)hipGetLastError();
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+
+  std::string error;
+  auto one = [&](const char* src, void* dst) {
+    return HsaCopyFragment{src + lead, static_cast<char*>(dst) + lead, big};
+  };
+  HsaCopyFragment step = one(host_gpu, a);
+  ASSERT_EQ(HsaBatchCopy(-1, 0, &step, 1, &error), HsaCopyStatus::kDone) << error;
+  step = one(static_cast<char*>(a), b);
+  ASSERT_EQ(HsaBatchCopy(0, 1, &step, 1, &error), HsaCopyStatus::kDone) << error;
+  step = one(static_cast<char*>(b), back);
+  ASSERT_EQ(HsaBatchCopy(1, 0, &step, 1, &error), HsaCopyStatus::kDone) << error;
+  std::memset(host.data(), 0, span);
+  step = one(static_cast<char*>(back), host_gpu);
+  ASSERT_EQ(HsaBatchCopy(0, -1, &step, 1, &error), HsaCopyStatus::kDone) << error;
+
+  EXPECT_EQ(std::memcmp(host.data() + lead, original.data() + lead, big), 0);
+  for (size_t i = 0; i < lead; ++i) ASSERT_EQ(host.data()[i], 0) << "before the fragment, " << i;
+  for (size_t i = lead + big; i < span; ++i) ASSERT_EQ(host.data()[i], 0) << "after the fragment";
+  (void)hipFree(a);
+  (void)hipFree(back);
+  (void)hipFree(b);
+}
+
 TEST(HsaBatchCopy, UnknownDeviceIsNotTaken) {
   SKIP_UNLESS_READY()
   char byte = 0;
@@ -370,6 +424,68 @@ TEST(HbmCopyEngineHsa, SmallFragmentsStayWithTheGatherKernel) {
   ASSERT_EQ(hipMemcpy(on_device.data(), device, span, hipMemcpyDeviceToHost), hipSuccess);
   ExpectFragments(on_device.data(), original.data(), 0, "to the device", kCount, kSmall,
                   2 * kSmall);
+  (void)hipFree(device);
+}
+
+// UMBP_HBM_COPY_HSA_FORCE drops the size rule: the same 2 KiB fragments, and a
+// single fragment, take the batch copy; without it they do not.
+TEST(HbmCopyEngineHsa, ForceTakesSmallFragmentsAndASingleOne) {
+  SKIP_UNLESS_READY()
+  constexpr size_t kSmall = 2048;
+  constexpr int kCount = 200;
+  const size_t span = 2 * kSmall * kCount;
+  HostBuffer host(span);
+  ASSERT_NE(host.data(), nullptr);
+  FillPattern(host.data(), span, 10);
+  const std::vector<char> original(host.data(), host.data() + span);
+
+  HbmCopyEngine engine;
+  engine.AddHostGatherRegion(host.data(), span);
+  void* device = nullptr;
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  ASSERT_EQ(hipMalloc(&device, span), hipSuccess);
+  ASSERT_EQ(hipMemset(device, 0, span), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
+  const auto host_ref = TransferRef::HostBytes(host.data(), span);
+  const auto gpu_ref = TransferRef::HostBytes(device, span, mori::io::MemoryLocationType::GPU, 0);
+  auto small_plans = [&](const TransferRef& src, const TransferRef& dst, int count) {
+    std::vector<TransferItem> items;
+    for (int i = 0; i < count; ++i) items.push_back(Item(src, dst, i * 2 * kSmall, i, kSmall));
+    auto planned = engine.Plan(items);
+    EXPECT_TRUE(planned.rejected_tags.empty());
+    return std::move(planned.plans);
+  };
+
+  EXPECT_FALSE(HsaBatchCopyAnyShape());
+  ::setenv("UMBP_HBM_COPY_HSA_FORCE", "1", 1);
+  EXPECT_TRUE(HsaBatchCopyAnyShape());
+  uint64_t before = HsaBatchCopyCount();
+  SubmitAll(engine, small_plans(host_ref, gpu_ref, kCount));
+  if (HsaBatchCopyCount() == before) {
+    ::unsetenv("UMBP_HBM_COPY_HSA_FORCE");
+    (void)hipFree(device);
+    GTEST_SKIP() << "host region not registered on this device";
+  }
+  EXPECT_EQ(HsaBatchCopyCount(), before + 1) << "2 KiB fragments, forced";
+  std::vector<char> on_device(span);
+  ASSERT_EQ(hipMemcpy(on_device.data(), device, span, hipMemcpyDeviceToHost), hipSuccess);
+  ExpectFragments(on_device.data(), original.data(), 0, "to the device", kCount, kSmall,
+                  2 * kSmall);
+
+  // A single fragment, back to the host.
+  std::memset(host.data(), 0, span);
+  before = HsaBatchCopyCount();
+  SubmitAll(engine, small_plans(gpu_ref, host_ref, 1));
+  EXPECT_EQ(HsaBatchCopyCount(), before + 1) << "one fragment, forced";
+  EXPECT_EQ(std::memcmp(host.data(), original.data(), kSmall), 0);
+  EXPECT_EQ(host.data()[kSmall], 0);
+
+  ::setenv("UMBP_HBM_COPY_HSA_FORCE", "0", 1);
+  EXPECT_FALSE(HsaBatchCopyAnyShape());
+  ::unsetenv("UMBP_HBM_COPY_HSA_FORCE");
+  before = HsaBatchCopyCount();
+  SubmitAll(engine, small_plans(host_ref, gpu_ref, kCount));
+  EXPECT_EQ(HsaBatchCopyCount(), before) << "without the switch they are the kernel's again";
   (void)hipFree(device);
 }
 

@@ -42,6 +42,7 @@ namespace mori::umbp {
 // The installed ROCr headers predate hsa_amd_memory_async_batch_copy.
 bool HsaBatchCopyEnabled() { return false; }
 bool HsaBatchCopyRequested() { return false; }
+bool HsaBatchCopyAnyShape() { return false; }
 HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyFragment*, size_t, std::string* error) {
   *error = "ROCr headers have no hsa_amd_memory_async_batch_copy";
   return HsaCopyStatus::kNotTaken;
@@ -198,12 +199,21 @@ int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz) {
 
 }  // namespace
 
-bool HsaBatchCopyRequested() {
-  const char* value = std::getenv("UMBP_HBM_COPY_HSA");
+namespace {
+
+// Set, and not "", "0", "off" or "false".
+bool EnvAsks(const char* name) {
+  const char* value = std::getenv(name);
   if (value == nullptr) return false;
   const std::string text(value);
   return !text.empty() && text != "0" && text != "off" && text != "false";
 }
+
+}  // namespace
+
+bool HsaBatchCopyRequested() { return EnvAsks("UMBP_HBM_COPY_HSA"); }
+
+bool HsaBatchCopyAnyShape() { return EnvAsks("UMBP_HBM_COPY_HSA_FORCE"); }
 
 bool HsaBatchCopyEnabled() {
   static const bool enabled = [] {

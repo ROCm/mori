@@ -466,6 +466,8 @@ void WarnNotTakenOnce(int src_device, int dst_device, const std::string& error) 
 // registered region, and for GPU <-> GPU two different devices with peer access
 // both ways (within one GPU a kernel is several times faster than the copy
 // engine).  Unlike the kernel, this takes no compute units.
+// UMBP_HBM_COPY_HSA_FORCE drops the size rule and nothing else: a plan of any
+// shape is taken, also small fragments and a single one.
 //
 // The plans taken go out per (source device, destination device), all the plans
 // of a pair as one batch, the way the gather pass makes one launch of all its
@@ -485,6 +487,7 @@ std::vector<TransferPlan> TakeHsaPlans(
     size_t bytes = 0;
   };
   std::map<std::pair<int, int>, Batch> batches;
+  const bool any_shape = HsaBatchCopyAnyShape();
 
   for (size_t p = 0; p < plans.size(); ++p) {
     const TransferPlan& plan = plans[p];
@@ -501,7 +504,8 @@ std::vector<TransferPlan> TakeHsaPlans(
     // host address only when ROCr registers host memory as SVM; with
     // HSA_USE_SVM=0, or a driver without SVM, the host address faults the GPU.
     std::vector<HsaCopyFragment> fragments;
-    bool eligible = kind != hipMemcpyHostToHost && HsaShapeEligible(plan.sizes.size(), bytes);
+    bool eligible = kind != hipMemcpyHostToHost &&
+                    (any_shape ? bytes > 0 : HsaShapeEligible(plan.sizes.size(), bytes));
     if (eligible && kind == hipMemcpyDeviceToDevice) {
       // The source's copy engine writes into the destination, and ROCr asks that
       // the agents of a copy reach both buffers: peer access both ways.  (The
