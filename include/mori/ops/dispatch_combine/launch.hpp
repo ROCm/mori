@@ -91,9 +91,8 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
 void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, void* indices,
                    int64_t num_tokens, hipDataType dtype, int block_num = -1,
                    int rdma_block_num = -1, int warp_per_block = -1, int use_external_inp_buf = -1,
-                   hipStream_t stream = 0, int hidden_dim = -1,
-                   index_t* routing_dest_map = nullptr, index_t* total_recv = nullptr,
-                   index_t* routing_src_map = nullptr);
+                   hipStream_t stream = 0, int hidden_dim = -1, index_t* routing_dest_map = nullptr,
+                   index_t* total_recv = nullptr, index_t* routing_src_map = nullptr);
 
 // Async split: dispatch recv phase
 void LaunchDispatchRecv(EpDispatchCombineHandle& handle, int block_num = -1,

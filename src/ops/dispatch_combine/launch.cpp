@@ -528,9 +528,9 @@ void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, 
     // combine as routing-driven, which skips the end-of-combine reset of totalRecvTokenNum.
     args.dispDestTokIdMap = routing_dest_map;
     if (total_recv != nullptr) args.totalRecvTokenNum = total_recv;
-    args.dispTokIdToSrcTokIdLocal = (routing_src_map != nullptr)
-            ? routing_src_map
-            : handle.dispTokIdToSrcTokIdMemObj->template GetAs<index_t*>();
+    args.dispTokIdToSrcTokIdLocal =
+        (routing_src_map != nullptr) ? routing_src_map
+                                     : handle.dispTokIdToSrcTokIdMemObj->template GetAs<index_t*>();
   }
   if (hidden_dim > 0) {
     args.config.hiddenDim = hidden_dim;

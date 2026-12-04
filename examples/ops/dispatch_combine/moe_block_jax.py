@@ -255,11 +255,12 @@ def run_moe_block(
             x, topk_w, None, topk_idx, return_routing=True
         )
         dest_map, src_map = routing
+
         # Linearize the expert stage wrt its differentiable inputs (disp_idx/num_recv
         # are integer routing constants).
-        experts = lambda do, dw, wg, wu, wd: _expert_stage(
-            do, dw, disp_idx, num_recv, wg, wu, wd
-        )
+        def experts(do, dw, wg, wu, wd):
+            return _expert_stage(do, dw, disp_idx, num_recv, wg, wu, wd)
+
         y, experts_vjp = jax.vjp(experts, disp_out, disp_w, w_gate, w_up, w_down)
         out, _ = op.combine(y, None, topk_idx)
         return out, (experts_vjp, dest_map, src_map, num_recv)
@@ -274,8 +275,12 @@ def run_moe_block(
         g_disp_out, g_disp_w, g_w_gate, g_w_up, g_w_down = experts_vjp(g_y)
         # VJP(dispatch) == combine (hidden -> g_x, weight -> g_topk_w), in routing mode.
         g_x, g_topk_w = op_bwd.combine(
-            g_disp_out, g_disp_w, topk_idx,
-            routing=dest_map, total_recv=num_recv, src_map=src_map,
+            g_disp_out,
+            g_disp_w,
+            topk_idx,
+            routing=dest_map,
+            total_recv=num_recv,
+            src_map=src_map,
         )
         return (g_x, g_topk_w, g_w_gate, g_w_up, g_w_down)
 
@@ -404,7 +409,13 @@ def run_moe_block(
         f"(expert-weight grads checked on the driver)",
         flush=True,
     )
-    return {"rank": rank, "lo": lo, "hi": hi, "ref_proj": ref_proj, "mori_proj": mori_proj}
+    return {
+        "rank": rank,
+        "lo": lo,
+        "hi": hi,
+        "ref_proj": ref_proj,
+        "mori_proj": mori_proj,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -534,9 +545,7 @@ def main():
         for k, name in enumerate(names):
             ref_s = np.asarray(global_ref[k][lo:hi], np.float32)
             mori_s = np.asarray(pl["mori_proj"][k], np.float32)
-            rel = float(
-                np.linalg.norm(mori_s - ref_s) / (np.linalg.norm(ref_s) + 1e-6)
-            )
+            rel = float(np.linalg.norm(mori_s - ref_s) / (np.linalg.norm(ref_s) + 1e-6))
             ok = rel < 5e-2
             print(
                 f"rank {pl['rank']}: {name:<12} rel_l2_err={rel:.4e} "
