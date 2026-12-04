@@ -20,17 +20,17 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// The M2N executor's C++ entry: a CCO communicator borrowed from the caller,
-// attached once (collective), then stream-ordered reshards, alone or grouped.
-// This first version moves bytes between ranks of one node (LSA through xGMI);
-// pairs across nodes return kUnsupported until the GDA path lands.
+// The M2N executor's C++ entry: a CCO communicator borrowed from the caller, attached
+// once (collective), then stream-ordered reshards, alone or grouped, or a set prepared
+// once from its layouts, bound once to its tiles and executed as often as needed. Pairs
+// within a node move over LSA (or SDMA), pairs across nodes through the NIC (GDA).
 #pragma once
 
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
-#include <map>
 #include <memory>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -42,6 +42,12 @@
 #include "src/m2n/planner/planner.hpp"
 
 namespace mori::m2n {
+
+namespace executor {
+// staged_kernel.hpp, for the HIP translation unit only.
+struct KernelArgs;
+struct InlineTable;
+}  // namespace executor
 
 enum class Result : int {
   kSuccess = 0,
@@ -75,6 +81,42 @@ struct DistTensor {
   void* data = nullptr;
 };
 
+class Communicator;
+
+// A set of reshards planned once, from the layouts alone (Communicator::Prepare): the
+// owner of every fragment and this rank's byte stream to and from each peer, without
+// addresses. Every rank of the communicator prepares the same set, the same entries in
+// the same order, including ranks in neither mesh. One plan serves any number of
+// bindings, on that communicator only.
+class Plan {
+ public:
+  size_t size() const { return set_.size(); }
+  const std::vector<planner::ReshardEntry>& entries() const { return set_; }
+  // Bytes this rank sends and receives per execution.
+  uint64_t sendBytes() const { return sendBytes_; }
+  uint64_t recvBytes() const { return recvBytes_; }
+
+ private:
+  friend class Communicator;
+  const Communicator* comm_ = nullptr;
+  uint64_t commSerial_ = 0;  // the attach it belongs to (a later one may reuse the address)
+  std::vector<planner::ReshardEntry> set_;
+  std::shared_ptr<const executor::ScheduleTemplate> tmpl_;
+  uint64_t sendBytes_ = 0;
+  uint64_t recvBytes_ = 0;
+  uint32_t blocks_ = 0;  // pairs x channels; 0 when nothing moves through this rank
+  bool anyGda_ = false;  // a pair goes through the NIC
+};
+
+// A plan on fixed tiles (Communicator::Bind): its tables, built and uploaded once, so an
+// execution is a single launch. The communicator owns it until Unbind or Detach.
+struct Binding {
+  std::shared_ptr<const Plan> plan;
+  void* table = nullptr;  // PairDesc[pairs], then SegDesc[segments] at pairBytes; device memory
+  size_t tableBytes = 0;
+  uint32_t pairBytes = 0;
+};
+
 class Communicator {
  public:
   // Collective over `comm`, every rank in the same order, one thread per GPU:
@@ -93,6 +135,21 @@ class Communicator {
   // group is planned and submitted as one set at GroupEnd.
   Result Reshard(const DistTensor& src, const DistTensor& dst, hipStream_t stream);
 
+  // Prepare, bind, execute: the set planned once from its layouts (no tensors needed),
+  // its tables built once for fixed tiles, and then every execution a single launch.
+  // Prepare and Bind are local: no traffic, no other rank involved. Owners are chosen
+  // within the set alone, as for a group. Execute is stream-ordered like Reshard: every
+  // rank executes its bindings of the same plans in the same order, interleaved alike
+  // with its other calls, and outside groups.
+  Result Prepare(std::vector<planner::ReshardEntry> set, std::shared_ptr<const Plan>* out);
+  // This rank's tile of each entry, or nullptr where it holds none. The tiles must stay
+  // allocated until Unbind, or Detach, which releases every binding.
+  Result Bind(std::shared_ptr<const Plan> plan, const std::vector<const void*>& srcs,
+              const std::vector<void*>& dsts, Binding** out);
+  Result Execute(Binding* binding, hipStream_t stream);
+  // Waits until the binding's executions have passed, then releases its tables.
+  Result Unbind(Binding* binding);
+
   // After the streams this communicator used have synchronized: kSuccess, or
   // kRemoteError with LastError() naming the peer, the direction and the chunk.
   Result Check();
@@ -110,7 +167,26 @@ class Communicator {
  private:
   Communicator() = default;
 
+  // Whether this rank's streams can run here, and the launch they need.
+  Result CheckPairs(const executor::ScheduleTemplate& t, uint32_t* blocks, bool* anyGda) const;
+  // The tables of `t` on `tiles`: PairDesc[pairs] at `table`, SegDesc[segments] after
+  // pairBytes.
+  void FillTable(const executor::ScheduleTemplate& t, const executor::LocalTiles& tiles,
+                 char* table, size_t pairBytes) const;
+  executor::KernelArgs BaseArgs() const;
+  // Calls run one after another, whatever their streams: each waits for the previous
+  // call's kernel (the counters in seqDev_ and the shared table need it done). On the
+  // previous call's stream, stream order already does it; on another, the stream waits
+  // until every block launched so far has counted itself in doneDev_.
+  Result OrderAfterPrevious(hipStream_t stream);
+  // Blocks the calling thread until every kernel launched so far has finished.
+  Result WaitLaunched();
+  // The staged kernel, its tables in device memory at a.pairs, or in its arguments.
+  Result Launch(executor::KernelArgs a, const executor::InlineTable* inlineTable, uint32_t blocks,
+                bool anyGda, hipStream_t stream);
+
   mori::cco::ccoComm* comm_ = nullptr;
+  uint64_t serial_ = 0;  // this attach's number in the process
   int rank_ = -1;
   int worldSize_ = 0;
   int device_ = -1;
@@ -136,19 +212,27 @@ class Communicator {
   planner::PlanCache<planner::SetGeometry> geometries_{64};
   planner::PlanOptions options_;
   planner::BalanceState balance_;  // ungrouped calls balance as a sequence
-  // Grouped calls: this rank's streams per set (by geometry key), and the last set.
+  // Grouped calls and prepared plans: this rank's streams per set (by geometry key), and
+  // the last grouped set.
   planner::PlanCache<executor::ScheduleTemplate> templates_{64};
   std::vector<planner::ReshardEntry> lastGroupSet_;
   std::shared_ptr<const executor::ScheduleTemplate> lastGroup_;
   bool checksum_ = false;  // MORI_M2N_CHECKSUM=1
-  // Chunks carried so far per (peer, channel), by direction.
-  std::map<int, std::vector<uint64_t>> sendSeq_, recvSeq_;
+  // Per (role, peer, channel): the chunks carried since attach (executor::SeqIndex).
+  uint64_t* seqDev_ = nullptr;
+  // The blocks of this communicator's kernels that have finished (counted by the kernels),
+  // the blocks launched so far, and the last call's stream (OrderAfterPrevious). No event
+  // per call: recording one costs every call ~2.5 us of GPU time.
+  uint64_t* doneDev_ = nullptr;
+  uint64_t launched_ = 0;
+  hipStream_t lastStream_ = nullptr;
 
   // The per-call tables on the device: one buffer, grown when a call needs more.
-  // A call's upload is ordered after the previous call's kernel (lastDone_).
   void* tableDev_ = nullptr;
   size_t tableCap_ = 0;
-  hipEvent_t lastDone_ = nullptr;
+  std::unordered_map<const Binding*, std::unique_ptr<Binding>> bindings_;
+  // Bind's uploads and WaitLaunched: non-blocking, waits for no other stream.
+  hipStream_t bindStream_ = nullptr;
   // Pinned host copies of the per-call tables, used in turn. A slot is refilled once the
   // upload that last read it has passed, so the host runs at most kHostSlots calls ahead
   // of the device; nothing is allocated or freed per call (hipHostFree waits for the device).

@@ -21,8 +21,9 @@
 // SOFTWARE.
 
 // Python bindings of MORI M2N (RFC #952): the planner's layout check and the executor
-// (attach, reshard, groups, check, detach). Torch-free: tensors arrive as raw device
-// pointers and streams as hipStream_t values; mori.m2n wraps them for torch tensors.
+// (attach, reshard, groups, prepare/bind/execute, check, detach). Torch-free: tensors
+// arrive as raw device pointers and streams as hipStream_t values; mori.m2n wraps them
+// for torch tensors.
 
 #include <hip/hip_runtime.h>
 #include <pybind11/pybind11.h>
@@ -38,12 +39,19 @@
 #include "src/m2n/planner/planner.hpp"
 
 namespace py = pybind11;
+using mori::m2n::Binding;
 using mori::m2n::Communicator;
 using mori::m2n::Config;
+using mori::m2n::Plan;
 using mori::m2n::Result;
 namespace planner = mori::m2n::planner;
 
 namespace {
+
+// A prepared plan is immutable and shared (the executor's bindings hold it too).
+struct PyPlan {
+  std::shared_ptr<const Plan> plan;
+};
 
 // Raises the Python exception for a result: ValueError for invalid arguments,
 // NotImplementedError for unsupported cases, RuntimeError for the rest.
@@ -163,6 +171,13 @@ PYBIND11_MODULE(libmori_m2n_pybinds, m) {
       .def_readwrite("timeout_ms", &Config::timeoutMs)
       .def_readwrite("transport", &Config::transport);
 
+  py::class_<PyPlan>(m, "Plan",
+                     "A set of reshards prepared once from its layouts (Communicator.prepare); "
+                     "bind it to tiles, then execute the binding.")
+      .def("__len__", [](const PyPlan& p) { return p.plan->size(); })
+      .def_property_readonly("send_bytes", [](const PyPlan& p) { return p.plan->sendBytes(); })
+      .def_property_readonly("recv_bytes", [](const PyPlan& p) { return p.plan->recvBytes(); });
+
   py::class_<Communicator, std::unique_ptr<Communicator>>(m, "Communicator")
       .def_static(
           "attach",
@@ -195,6 +210,70 @@ PYBIND11_MODULE(libmori_m2n_pybinds, m) {
           },
           py::arg("src"), py::arg("src_ptr"), py::arg("dst"), py::arg("dst_ptr"), py::arg("stream"),
           "Stream-ordered reshard of one tensor; recorded instead inside a group.")
+      .def(
+          "prepare",
+          [](Communicator& c,
+             const std::vector<std::pair<planner::TensorLayout, planner::TensorLayout>>& entries) {
+            std::vector<planner::ReshardEntry> set;
+            set.reserve(entries.size());
+            for (const auto& e : entries) set.push_back({e.first, e.second});
+            std::shared_ptr<const Plan> plan;
+            Result r;
+            {
+              py::gil_scoped_release release;
+              r = c.Prepare(std::move(set), &plan);
+            }
+            Raise(r);
+            return PyPlan{std::move(plan)};
+          },
+          py::arg("entries"),
+          "Plans a set of (src, dst) layouts once, without tensors. Local: no traffic. Every "
+          "rank prepares the same set.")
+      .def(
+          "bind",
+          [](Communicator& c, const PyPlan& plan, const std::vector<uintptr_t>& srcPtrs,
+             const std::vector<uintptr_t>& dstPtrs) {
+            std::vector<const void*> srcs(srcPtrs.size());
+            std::vector<void*> dsts(dstPtrs.size());
+            for (size_t i = 0; i < srcs.size(); ++i)
+              srcs[i] = reinterpret_cast<const void*>(srcPtrs[i]);
+            for (size_t i = 0; i < dsts.size(); ++i) dsts[i] = reinterpret_cast<void*>(dstPtrs[i]);
+            Binding* b = nullptr;
+            Result r;
+            {
+              py::gil_scoped_release release;
+              r = c.Bind(plan.plan, srcs, dsts, &b);
+            }
+            Raise(r);
+            return reinterpret_cast<uintptr_t>(b);
+          },
+          py::arg("plan"), py::arg("src_ptrs"), py::arg("dst_ptrs"),
+          "Builds and uploads the plan's tables for these tiles (device pointers, 0 where this "
+          "rank holds none); returns the binding's handle.")
+      .def(
+          "execute",
+          [](Communicator& c, uintptr_t binding, uintptr_t stream) {
+            Result r;
+            {
+              py::gil_scoped_release release;
+              r = c.Execute(reinterpret_cast<Binding*>(binding),
+                            reinterpret_cast<hipStream_t>(stream));
+            }
+            Raise(r);
+          },
+          py::arg("binding"), py::arg("stream"),
+          "Stream-ordered: one launch of a bound plan. Not inside a group.")
+      .def(
+          "unbind",
+          [](Communicator& c, uintptr_t binding) {
+            Result r;
+            {
+              py::gil_scoped_release release;
+              r = c.Unbind(reinterpret_cast<Binding*>(binding));
+            }
+            Raise(r);
+          },
+          py::arg("binding"), "Waits for the binding's executions, then releases its tables.")
       .def(
           "check",
           [](Communicator& c) {

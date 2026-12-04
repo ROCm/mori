@@ -71,14 +71,16 @@ struct KernelArgs {
   uint64_t timeoutTicks;            // wall_clock64 ticks
   int* abortFlag;
   DeviceStatus* status;
+  uint64_t* seq;   // per (role, peer, channel): the chunks carried since attach (SeqIndex)
+  uint64_t* done;  // blocks of this communicator's kernels that have finished, since attach
   // Debug (MORI_M2N_DEBUG=1): per block {role|peer|channel|reason, planned, done, value}.
   uint64_t* trace;
 };
 
 namespace detail {
 
-// The fields of a PairDesc a block uses, as scalars. A local copy of the whole
-// PairDesc indexed by channel (seqBase[ch]) would live in scratch memory.
+// The fields of a PairDesc a block uses, as scalars, and its channel's first sequence
+// number.
 struct PairView {
   int32_t peer;
   int32_t peerLsa;
@@ -163,7 +165,7 @@ __device__ inline uint64_t WaitAtLeast(const uint64_t* counter, uint64_t target,
 // its send slot and puts it with the GDA QP of context `ch`. Thread 0 keeps, per slot, the
 // request of the put that last read it, and waits on it before the slot is packed again.
 template <bool kChecksum, bool kSdma, bool kGda>
-__device__ inline void Send(const KernelArgs& a, const PairView& p, const SegDesc* segs, int ch) {
+__device__ inline bool Send(const KernelArgs& a, const PairView& p, const SegDesc* segs, int ch) {
   __shared__ uint64_t sStop;
   __shared__ uint64_t sLast;
   __shared__ unsigned long long sSum;
@@ -198,7 +200,7 @@ __device__ inline void Send(const KernelArgs& a, const PairView& p, const SegDes
     __syncthreads();
     if (sStop != kDone) {
       Trace(a, p, ch, sStop, n, i, sLast);
-      return;
+      return false;
     }
     const uint64_t lo = j * p.chunkBytes;
     const uint64_t hi = lo + p.chunkBytes < p.bytes ? lo + p.chunkBytes : p.bytes;
@@ -260,6 +262,7 @@ __device__ inline void Send(const KernelArgs& a, const PairView& p, const SegDes
     }
   }
   Trace(a, p, ch, kDone, n, n, 0);
+  return true;
 }
 
 // kSdma: the ready count is the engine's signal for (peer, queue ch), which counts the
@@ -268,7 +271,7 @@ __device__ inline void Send(const KernelArgs& a, const PairView& p, const SegDes
 // kGda: a block whose pair has p.gda set waits on the ready counter the sender's put adds
 // to, and returns the credit with a signal through the NIC.
 template <bool kChecksum, bool kSdma, bool kGda>
-__device__ inline void Recv(const KernelArgs& a, const PairView& p, const SegDesc* segs, int ch) {
+__device__ inline bool Recv(const KernelArgs& a, const PairView& p, const SegDesc* segs, int ch) {
   __shared__ uint64_t sStop;
   __shared__ uint64_t sLast;
   __shared__ unsigned long long sSum;
@@ -307,7 +310,7 @@ __device__ inline void Recv(const KernelArgs& a, const PairView& p, const SegDes
     __syncthreads();
     if (sStop != kDone) {
       Trace(a, p, ch, sStop, n, i, sLast);
-      return;
+      return false;
     }
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     if constexpr (kChecksum) {
@@ -343,7 +346,7 @@ __device__ inline void Recv(const KernelArgs& a, const PairView& p, const SegDes
       __syncthreads();
       if (sStop != kDone) {
         Trace(a, p, ch, sStop, n, i, sLast);
-        return;
+        return false;
       }
     }
     if (threadIdx.x == 0) {
@@ -369,18 +372,35 @@ __device__ inline void Recv(const KernelArgs& a, const PairView& p, const SegDes
     }
   }
   Trace(a, p, ch, kDone, n, n, 0);
+  return true;
 }
 
 template <bool kChecksum, bool kSdma, bool kGda>
 __device__ inline void RunBlock(const KernelArgs& a, const PairDesc* pairs, const SegDesc* segs) {
   const int ch = static_cast<int>(blockIdx.x % static_cast<uint32_t>(a.lay.channels));
   const PairDesc& d = pairs[blockIdx.x / static_cast<uint32_t>(a.lay.channels)];
-  const PairView p{d.peer,  d.peerLsa,    d.role,   d.segBegin,    d.segEnd,
-                   d.bytes, d.chunkBytes, d.chunks, d.seqBase[ch], d.gda};
-  if (p.role == kRoleSend) {
-    Send<kChecksum, kSdma, kGda>(a, p, segs, ch);
-  } else {
-    Recv<kChecksum, kSdma, kGda>(a, p, segs, ch);
+  // The counters are read and written at device scope: the previous call may have run on
+  // another stream, its blocks on other XCDs.
+  uint64_t* seq = a.seq + SeqIndex(d.role, d.peer, ch, a.lay.worldSize);
+  const uint64_t seq0 = __hip_atomic_load(seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  const PairView p{d.peer,  d.peerLsa,    d.role,   d.segBegin, d.segEnd,
+                   d.bytes, d.chunkBytes, d.chunks, seq0,       d.gda};
+  const bool done = p.role == kRoleSend ? Send<kChecksum, kSdma, kGda>(a, p, segs, ch)
+                                        : Recv<kChecksum, kSdma, kGda>(a, p, segs, ch);
+  // The next call's block on this (role, peer, channel) starts where this one ended. Every
+  // thread read the counter above, before the first chunk's barrier. A block that stopped
+  // leaves it: a failure is fail-stop for the communicator.
+  if (done && threadIdx.x == 0) {
+    __hip_atomic_store(seq, p.seq0 + ChannelChunks(p.chunks, a.lay.channels, ch), __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_AGENT);
+  }
+  // Through with the call (its tables, counters and queues), stopped or not: counted, for a
+  // later call on another stream to wait for (Communicator::OrderAfterPrevious). Every
+  // wave's stores have completed, and the count releases them at device scope.
+  WaitStoresComplete();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __hip_atomic_fetch_add(a.done, uint64_t{1}, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
   }
 }
 

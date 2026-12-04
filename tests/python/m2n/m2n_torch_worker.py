@@ -25,7 +25,9 @@
 
 Every case builds the same global tensor on every rank from one seed, hands each rank
 its source tile, reshards, and compares every destination tile with the slice of the
-global tensor its layout names. Exits non-zero if any rank fails a case.
+global tensor its layout names. The prepared cases prepare the set once, bind it to
+fixed tensors once, and execute the binding on refilled sources. Exits non-zero if any
+rank fails a case.
 """
 
 import contextlib
@@ -195,6 +197,75 @@ def run_case(
     return ok
 
 
+def run_prepared(
+    m, rank, name, entries, *, stream=None, repeats=1, timed=False, seed=0
+):
+    """The entries as one prepared set, bound once to fixed tensors and executed
+    `repeats` times, the sources refilled before each execution and every one checked.
+    """
+    plan = m.prepare([m2n.Entry(*e) for e in entries])
+    srcs, dsts = [], []
+    for shape, dtype, sm, sp, dm, dpl in entries:
+        srcs.append(
+            torch.empty(m2n.local_shape(shape, sm, sp), dtype=dtype, device="cuda")
+            if rank in sm
+            else None
+        )
+        dsts.append(
+            torch.empty(m2n.local_shape(shape, dm, dpl), dtype=dtype, device="cuda")
+            if rank in dm
+            else None
+        )
+    ok = True
+    s = stream or torch.cuda.current_stream()
+    with plan.bind(srcs, dsts) as b:
+        for rep in range(repeats):
+            gen = torch.Generator().manual_seed(1000 * seed + rep)
+            wants = []
+            for (shape, dtype, sm, sp, dm, dpl), src, dst in zip(entries, srcs, dsts):
+                g = make_global(shape, dtype, gen)
+                if src is not None:
+                    src.copy_(tile(g, sm, sp, rank))
+                if dst is not None:
+                    dst.view(torch.uint8).fill_(0xCD)
+                wants.append(tile(g, dm, dpl, rank) if dst is not None else None)
+            torch.cuda.synchronize()
+            b.execute(stream)
+            s.synchronize()
+            m.check()
+            for i, (dst, want) in enumerate(zip(dsts, wants)):
+                if dst is not None and not same(dst.cpu(), want):
+                    bad = (
+                        (dst.cpu().view(torch.uint8) != want.view(torch.uint8))
+                        .sum()
+                        .item()
+                    )
+                    print(
+                        f"[rank {rank}] {name} (execution {rep}) entry {i}: {bad} bytes differ",
+                        flush=True,
+                    )
+                    ok = False
+        if timed and ok:
+            iters = 20
+            torch.cuda.synchronize()
+            dist.barrier()
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                b.execute(stream)
+            torch.cuda.synchronize()
+            dist.barrier()
+            dt = (time.perf_counter() - t0) / iters
+            moved = sum(d.numel() * d.element_size() for d in dsts if d is not None)
+            if moved:
+                print(
+                    f"[rank {rank}] {name}: {dt * 1e3:.3f} ms per execution (barrier to "
+                    f"barrier), {moved / dt / 1e9:.1f} GB/s into this rank",
+                    flush=True,
+                )
+            m.check()
+    return ok
+
+
 def expect(rank, name, exc, fn):
     try:
         fn()
@@ -340,6 +411,44 @@ def main():
             {"timed": True},
         )
     )
+    # Prepared: the set planned and bound once, each execution one launch.
+    cases.append(
+        (
+            f"prepared: group of {len(mixed)} tensors, mixed dtypes, executed x3",
+            mixed,
+            {"prepared": True, "repeats": 3},
+        )
+    )
+    cases.append(
+        (
+            "prepared: [DP2,TP2] S0 -> [DP2,TP2] S1 on a side stream x2",
+            [
+                (
+                    (1024, 1024),
+                    bf,
+                    Mesh([2, 2], 0),
+                    [Replicate(), Shard(0)],
+                    Mesh([2, 2], 4),
+                    [Replicate(), Shard(1)],
+                )
+            ],
+            {"prepared": True, "repeats": 2, "stream": "side"},
+        )
+    )
+    cases.append(
+        (
+            "prepared: group of 256 [512,128] bf16 S0/4 -> S1/4",
+            [((512, 128), bf, lo, [Shard(0)], hi, [Shard(1)])] * 256,
+            {"prepared": True, "timed": True},
+        )
+    )
+    cases.append(
+        (
+            "prepared large [8192,8192] bf16 S0/4 -> S1/4",
+            [((8192, 8192), bf, lo, [Shard(0)], hi, [Shard(1)])],
+            {"prepared": True, "timed": True},
+        )
+    )
 
     passed = failed = 0
     configs = [
@@ -350,6 +459,11 @@ def main():
     # M2N_TORCH_GDA=1: also with every peer through the NIC, on a node whose NICs GDA can drive.
     if os.environ.get("M2N_TORCH_GDA") == "1":
         configs.append(m2n.Config(channels=4, transport="gda"))
+    # M2N_TORCH_CONFIGS="1,3": only those configurations (1-based, in that order).
+    if os.environ.get("M2N_TORCH_CONFIGS"):
+        configs = [
+            configs[int(i) - 1] for i in os.environ["M2N_TORCH_CONFIGS"].split(",")
+        ]
     for config in configs:
         with m2n.attach(comm, config) as m:
             if rank == 0:
@@ -411,6 +525,55 @@ def main():
                     dst_local_shape=(128, 64),
                 ),
             )
+            # Prepared-set misuse every rank detects alike, before any traffic.
+            one = [((256, 256), bf, lo, [Shard(0)], hi, [Shard(1)])]
+            plan = m.prepare([m2n.Entry(*e) for e in one])
+            src = (
+                torch.zeros((64, 256), dtype=bf, device="cuda") if rank in lo else None
+            )
+            dst = (
+                torch.zeros((256, 64), dtype=bf, device="cuda") if rank in hi else None
+            )
+            ok &= expect(
+                rank,
+                "bind: a tile of the wrong shape",
+                ValueError,
+                lambda: plan.bind(
+                    [
+                        (
+                            torch.zeros((32, 256), dtype=bf, device="cuda")
+                            if src is not None
+                            else None
+                        )
+                    ],
+                    [
+                        (
+                            torch.zeros((128, 64), dtype=bf, device="cuda")
+                            if dst is not None
+                            else None
+                        )
+                    ],
+                ),
+            )
+            ok &= expect(
+                rank,
+                "bind: a tile of the wrong dtype",
+                ValueError,
+                lambda: plan.bind(
+                    [src.half() if src is not None else None],
+                    [dst.half() if dst is not None else None],
+                ),
+            )
+            with plan.bind([src], [dst]) as b:
+
+                def execute_in_group():
+                    with m2n.group():
+                        b.execute()
+
+                ok &= expect(
+                    rank, "execute inside a group", RuntimeError, execute_in_group
+                )
+            ok &= expect(rank, "execute a closed binding", RuntimeError, b.execute)
             passed, failed = (passed + 1, failed) if ok else (passed, failed + 1)
             for name, entries, opts in cases:
                 if config.chunk_bytes < (1 << 20) and opts.get("timed"):
@@ -418,7 +581,8 @@ def main():
                 kw = dict(opts)
                 if kw.get("stream") == "side":
                     kw["stream"] = torch.cuda.Stream()
-                ok = run_case(m, rank, name, entries, seed=passed + failed, **kw)
+                run = run_prepared if kw.pop("prepared", False) else run_case
+                ok = run(m, rank, name, entries, seed=passed + failed, **kw)
                 passed, failed = (passed + 1, failed) if ok else (passed, failed + 1)
                 if rank == 0 or not ok:
                     print(

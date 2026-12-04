@@ -63,7 +63,8 @@ struct SegDesc {
   uint32_t reserved;
 };
 
-// One direction with one peer in one call.
+// One direction with one peer in one call. Chunk j of the stream travels on channel
+// j % channels.
 struct PairDesc {
   int32_t peer;     // world rank
   int32_t peerLsa;  // its index in this node's LSA team
@@ -74,12 +75,20 @@ struct PairDesc {
   uint64_t bytes;       // the stream's length
   uint64_t chunkBytes;  // this stream's chunk size, at most the slots' (PairChunkBytes)
   uint64_t chunks;      // ceil(bytes / chunkBytes)
-  // Chunk j of the stream travels on channel j % channels. Per channel, the
-  // sequence number of its first chunk in this call: sequence numbers count every
-  // chunk a (peer, direction, channel) has carried since attach, so the slot
-  // counters are monotonic and never reset between calls.
-  uint64_t seqBase[kMaxChannels];
 };
+
+// Sequence numbers count every chunk a (direction, peer, channel) has carried since
+// attach, so the slot counters are monotonic and never reset between calls. They live
+// in device memory, one counter per (role, peer, channel) at this index: the block that
+// carries a pair's channel takes its first sequence number from there and advances it
+// once its chunks are through. Nothing in a call's tables changes from call to call, so
+// a bound plan uploads them once.
+M2N_HD inline uint64_t SeqIndex(int role, int peer, int ch, int worldSize) {
+  return (static_cast<uint64_t>(role) * static_cast<uint64_t>(worldSize) +
+          static_cast<uint64_t>(peer)) *
+             static_cast<uint64_t>(kMaxChannels) +
+         static_cast<uint64_t>(ch);
+}
 
 // Chunks of a `chunks`-chunk stream that channel `ch` of `channels` carries.
 // The chunk size of a stream of `bytes`: the slots' size, or less for a stream too

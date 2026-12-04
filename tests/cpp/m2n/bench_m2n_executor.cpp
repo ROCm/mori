@@ -26,7 +26,7 @@
 // both ways at once. For every staging configuration and case: warm up, align the ranks
 // with a barrier, then time `iters` calls: the host time to submit them, and the GPU time
 // on the stream (hipEvents), from which the rate into or out of this rank's own tiles
-// follows.
+// follows. A case named *_prepared prepares and binds its set once and times Execute.
 //   bench_m2n_executor [nranks]
 // One line per rank and case:
 //   BENCH cfg=<chunk>/<slots>/<channels> case=<name> rank=<r> role=<src|dst|idle>
@@ -58,7 +58,15 @@ struct Case {
   std::vector<planner::ReshardEntry> set;
   bool grouped;
   int iters;
+  bool prepared = false;  // Prepare and Bind once, then Execute
 };
+
+// The same set through Prepare, Bind and Execute.
+Case Prepared(Case c) {
+  c.name += "_prepared";
+  c.prepared = true;
+  return c;
+}
 
 std::vector<Case> Cases() {
   std::vector<Case> c;
@@ -75,6 +83,8 @@ std::vector<Case> Cases() {
     g.set.push_back({Layout({128, 128}, 2, {4}, 0, {0}), Layout({512, 32}, 2, {4}, 4, {1})});
   }
   c.push_back(g);
+  c.push_back(Prepared(g));
+  c.push_back(Prepared(c[0]));
   Case u{"ungrouped64_1024x512_bf16", {}, false, 5};  // 64 calls of 1 MiB tensors
   for (int i = 0; i < 64; ++i) {
     u.set.push_back({Layout({256, 512}, 2, {4}, 0, {0}), Layout({1024, 128}, 2, {4}, 4, {1})});
@@ -106,6 +116,7 @@ std::vector<Case> Cases16() {
   b.set.push_back({Layout({1024, 8192}, 2, {8}, 0, {0}), Layout({8192, 1024}, 2, {8}, 8, {1})});
   b.set.push_back({Layout({1024, 8192}, 2, {8}, 8, {0}), Layout({8192, 1024}, 2, {8}, 0, {1})});
   c.push_back(b);
+  c.push_back(Prepared(b));
   return c;
 }
 
@@ -125,7 +136,26 @@ void Run(Communicator& m, ccoComm* comm, const Case& c, const std::string& cfg, 
     }
   }
   HIP_CHECK(hipDeviceSynchronize());
+  std::shared_ptr<const Plan> plan;
+  Binding* bound = nullptr;
+  if (c.prepared) {
+    const std::vector<const void*> csrcs(srcs.begin(), srcs.end());
+    if (m.Prepare(c.set, &plan) != Result::kSuccess ||
+        m.Bind(plan, csrcs, dsts, &bound) != Result::kSuccess) {
+      fprintf(stderr, "[rank %d] %s: %s\n", rank, c.name.c_str(), LastError());
+      fflush(stderr);
+      _exit(1);
+    }
+  }
   auto once = [&] {
+    if (c.prepared) {
+      if (m.Execute(bound, stream) != Result::kSuccess) {
+        fprintf(stderr, "[rank %d] %s: %s\n", rank, c.name.c_str(), LastError());
+        fflush(stderr);
+        _exit(1);
+      }
+      return;
+    }
     if (c.grouped) GroupStart();
     for (size_t ent = 0; ent < c.set.size(); ++ent) {
       if (m.Reshard({c.set[ent].src, srcs[ent]}, {c.set[ent].dst, dsts[ent]}, stream) !=
@@ -168,6 +198,11 @@ void Run(Communicator& m, ccoComm* comm, const Case& c, const std::string& cfg, 
   fflush(stdout);
   HIP_CHECK(hipEventDestroy(t0));
   HIP_CHECK(hipEventDestroy(t1));
+  if (bound && m.Unbind(bound) != Result::kSuccess) {
+    fprintf(stderr, "[rank %d] %s: unbind: %s\n", rank, c.name.c_str(), LastError());
+    fflush(stderr);
+    _exit(1);
+  }
   for (void* p : srcs) {
     if (p) HIP_CHECK(hipFree(p));
   }

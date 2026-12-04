@@ -22,6 +22,7 @@
 #include "src/m2n/executor/executor.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -40,6 +41,7 @@ using executor::PairDesc;
 using executor::PairSchedule;
 using executor::SegDesc;
 
+std::atomic<uint64_t> gAttachSerial{0};
 thread_local std::string tLastError;
 thread_local int tGroupDepth = 0;
 struct Pending {
@@ -161,6 +163,7 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize, c
 
   std::unique_ptr<Communicator> c(new Communicator());
   c->comm_ = comm;
+  c->serial_ = ++gAttachSerial;
   c->rank_ = rank;
   c->worldSize_ = worldSize;
   c->config_ = config;
@@ -250,6 +253,11 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize, c
   M2N_HIP(hipMemset(c->abortFlag_, 0, sizeof(int)));
   M2N_HIP(hipMalloc(&c->status_, sizeof(DeviceStatus)));
   M2N_HIP(hipMemset(c->status_, 0, sizeof(DeviceStatus)));
+  const size_t seqBytes = sizeof(uint64_t) * 2 * static_cast<size_t>(worldSize) * kMaxChannels;
+  M2N_HIP(hipMalloc(&c->seqDev_, seqBytes));
+  M2N_HIP(hipMemset(c->seqDev_, 0, seqBytes));
+  M2N_HIP(hipMalloc(&c->doneDev_, sizeof(uint64_t)));
+  M2N_HIP(hipMemset(c->doneDev_, 0, sizeof(uint64_t)));
   if (const char* cs = getenv("MORI_M2N_CHECKSUM"); cs && *cs == '1') c->checksum_ = true;
   if (const char* dbg = getenv("MORI_M2N_DEBUG"); dbg && *dbg == '1') {
     c->debug_ = true;
@@ -287,6 +295,10 @@ Result Communicator::Detach() {
   DeviceGuard guard(device_);
   M2N_HIP(hipDeviceSynchronize());
   for (HostSlot& h : hostSlots_) h.pending = false;  // every upload has passed
+  for (auto& kv : bindings_) {
+    if (kv.second->table) (void)hipFree(kv.second->table);
+  }
+  bindings_.clear();
   for (void* p : retiredHost_) (void)hipHostFree(p);
   retiredHost_.clear();
   // No peer may still write into this window, nor read the ones released below.
@@ -319,14 +331,19 @@ Communicator::~Communicator() {
     if (h.uploaded) (void)hipEventDestroy(h.uploaded);
     if (h.host) (void)hipHostFree(h.host);
   }
-  if (!retiredHost_.empty()) (void)hipDeviceSynchronize();
+  if (!retiredHost_.empty() || !bindings_.empty()) (void)hipDeviceSynchronize();
   for (void* p : retiredHost_) (void)hipHostFree(p);
+  for (auto& kv : bindings_) {
+    if (kv.second->table) (void)hipFree(kv.second->table);
+  }
+  if (seqDev_) (void)hipFree(seqDev_);
+  if (bindStream_) (void)hipStreamDestroy(bindStream_);
   if (abortFlag_) (void)hipFree(abortFlag_);
   if (status_) (void)hipFree(status_);
   if (trace_) (void)hipFree(trace_);
   if (tableDev_) (void)hipFree(tableDev_);
   if (dcDev_) (void)hipFree(dcDev_);
-  if (lastDone_) (void)hipEventDestroy(lastDone_);
+  if (doneDev_) (void)hipFree(doneDev_);
 }
 
 Result Communicator::Reshard(const DistTensor& src, const DistTensor& dst, hipStream_t stream) {
@@ -337,6 +354,145 @@ Result Communicator::Reshard(const DistTensor& src, const DistTensor& dst, hipSt
     return Result::kSuccess;
   }
   return Submit({{src, dst}}, stream, /*grouped=*/false);
+}
+
+Result Communicator::CheckPairs(const executor::ScheduleTemplate& t, uint32_t* blocks,
+                                bool* anyGda) const {
+  using namespace executor;
+  // Peers on other nodes go through the NIC (GDA), and so does every peer under
+  // kTransportGda.
+  const bool gdaAll = lay_.transport == kTransportGda;
+  bool gda = false;
+  for (const PairSchedule& ps : t.pairs) {
+    const int lsa = ps.peer - dc_.myNodeStart;
+    const bool remote = lsa < 0 || lsa >= dc_.lsaSize;
+    if ((remote || gdaAll) && !gdaReady_) {
+      return Fail(Result::kUnsupported,
+                  "rank " + std::to_string(rank_) + " and rank " + std::to_string(ps.peer) +
+                      " are on different nodes, and this communicator has no GDA "
+                      "connection (no RDMA NIC?)");
+    }
+    gda = gda || remote || gdaAll;
+  }
+  const uint64_t n =
+      static_cast<uint64_t>(t.pairs.size()) * static_cast<uint64_t>(config_.channels);
+  if (n > static_cast<uint64_t>(numCus_)) {
+    return Fail(Result::kUnsupported,
+                std::to_string(t.pairs.size()) + " pair streams x " +
+                    std::to_string(config_.channels) + " channels need " + std::to_string(n) +
+                    " resident blocks, more than this GPU's " + std::to_string(numCus_) +
+                    " CUs; attach with fewer channels");
+  }
+  if (t.numSegments > UINT32_MAX) {
+    return Fail(Result::kUnsupported, "too many segments in one call");
+  }
+  *blocks = static_cast<uint32_t>(n);
+  *anyGda = gda;
+  return Result::kSuccess;
+}
+
+void Communicator::FillTable(const executor::ScheduleTemplate& t, const executor::LocalTiles& tiles,
+                             char* table, size_t pairBytes) const {
+  using namespace executor;
+  const bool gdaAll = lay_.transport == kTransportGda;
+  PairDesc* hp = reinterpret_cast<PairDesc*>(table);
+  SegDesc* hs = reinterpret_cast<SegDesc*>(table + pairBytes);
+  uint32_t seg = 0;
+  for (size_t i = 0; i < t.pairs.size(); ++i) {
+    const PairSchedule& ps = t.pairs[i];
+    PairDesc d{};
+    d.peer = ps.peer;
+    d.peerLsa = ps.peer - dc_.myNodeStart;
+    const bool remote = d.peerLsa < 0 || d.peerLsa >= dc_.lsaSize;
+    if (remote) d.peerLsa = -1;
+    d.gda = (remote || gdaAll) ? 1 : 0;
+    d.role = ps.role;
+    d.segBegin = seg;
+    for (const SegDesc& sd : ps.segments) {
+      hs[seg] = PlaceSegment(t, tiles, ps.role, seg, sd);
+      ++seg;
+    }
+    d.segEnd = seg;
+    d.bytes = ps.bytes;
+    d.chunkBytes = PairChunkBytes(ps.bytes, lay_.chunkBytes, config_.channels);
+    d.chunks = (ps.bytes + d.chunkBytes - 1) / d.chunkBytes;
+    hp[i] = d;
+  }
+  if (debug_) {
+    for (size_t i = 0; i < t.pairs.size(); ++i) {
+      const PairDesc& d = hp[i];
+      fprintf(stderr, "[m2n rank %d] %s peer %d (lsa %d): %llu B, %llu chunks, segs [%u, %u)\n",
+              rank_, d.role == kRoleSend ? "send" : "recv", d.peer, d.peerLsa,
+              (unsigned long long)d.bytes, (unsigned long long)d.chunks, d.segBegin, d.segEnd);
+    }
+  }
+}
+
+executor::KernelArgs Communicator::BaseArgs() const {
+  executor::KernelArgs a{};
+  a.win = win_;
+  a.local = static_cast<char*>(local_);
+  a.rank = rank_;
+  a.lay = lay_;
+  a.timeoutTicks = static_cast<uint64_t>(config_.timeoutMs) * ticksPerMs_;
+  a.abortFlag = abortFlag_;
+  a.status = status_;
+  a.dc = dcDev_;
+  a.seq = seqDev_;
+  a.done = doneDev_;
+  a.trace = nullptr;
+  return a;
+}
+
+Result Communicator::OrderAfterPrevious(hipStream_t stream) {
+  // Nothing touches the previous call's stream, which the caller may have destroyed since.
+  if (launched_ > 0 && stream != lastStream_) {
+    M2N_HIP(hipStreamWaitValue64(stream, doneDev_, launched_, hipStreamWaitValueGte, ~uint64_t{0}));
+  }
+  return Result::kSuccess;
+}
+
+Result Communicator::WaitLaunched() {
+  if (launched_ == 0) return Result::kSuccess;
+  if (!bindStream_) M2N_HIP(hipStreamCreateWithFlags(&bindStream_, hipStreamNonBlocking));
+  M2N_HIP(
+      hipStreamWaitValue64(bindStream_, doneDev_, launched_, hipStreamWaitValueGte, ~uint64_t{0}));
+  M2N_HIP(hipStreamSynchronize(bindStream_));
+  return Result::kSuccess;
+}
+
+Result Communicator::Launch(executor::KernelArgs a, const executor::InlineTable* inlineTable,
+                            uint32_t blocks, bool anyGda, hipStream_t stream) {
+  using namespace executor;
+  if (debug_) {
+    // 0xFF..: a block that never wrote its record shows as all ones.
+    M2N_HIP(hipMemsetAsync(trace_, 0xFF, sizeof(uint64_t) * 4 * blocks, stream));
+    a.trace = trace_;
+    lastBlocks_ = blocks;
+    lastTable_ = inlineTable ? 0 : reinterpret_cast<uintptr_t>(a.pairs);
+  }
+  const bool sdma = lay_.transport == kTransportSdma;
+  if (inlineTable) {
+    void (*const kernels[2][2][2])(KernelArgs, InlineTable) = {
+        {{StagedInlineKernel<false, false, false>, StagedInlineKernel<false, false, true>},
+         {StagedInlineKernel<false, true, false>, StagedInlineKernel<false, true, true>}},
+        {{StagedInlineKernel<true, false, false>, StagedInlineKernel<true, false, true>},
+         {StagedInlineKernel<true, true, false>, StagedInlineKernel<true, true, true>}}};
+    hipLaunchKernelGGL(kernels[checksum_][sdma][anyGda], dim3(blocks), dim3(kBlockThreads), 0,
+                       stream, a, *inlineTable);
+  } else {
+    void (*const kernels[2][2][2])(KernelArgs) = {
+        {{StagedKernel<false, false, false>, StagedKernel<false, false, true>},
+         {StagedKernel<false, true, false>, StagedKernel<false, true, true>}},
+        {{StagedKernel<true, false, false>, StagedKernel<true, false, true>},
+         {StagedKernel<true, true, false>, StagedKernel<true, true, true>}}};
+    hipLaunchKernelGGL(kernels[checksum_][sdma][anyGda], dim3(blocks), dim3(kBlockThreads), 0,
+                       stream, a);
+  }
+  M2N_HIP(hipGetLastError());
+  launched_ += blocks;
+  lastStream_ = stream;
+  return Result::kSuccess;
 }
 
 Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool grouped) {
@@ -395,121 +551,25 @@ Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool
     }
   }
   if (planner::Status s = CheckTiles(*tmpl, tiles); !s.ok()) return FromStatus(s);
-  const std::vector<PairSchedule>& pairs = tmpl->pairs;
-  if (pairs.empty()) return Result::kSuccess;  // nothing moves through this rank
-
-  // Peers on other nodes go through the NIC (GDA), and so does every peer under
-  // kTransportGda.
-  const bool gdaAll = lay_.transport == kTransportGda;
+  const ScheduleTemplate& t = *tmpl;
+  if (t.pairs.empty()) return Result::kSuccess;  // nothing moves through this rank
+  uint32_t blocks = 0;
   bool anyGda = false;
-  for (const PairSchedule& ps : pairs) {
-    const int lsa = ps.peer - dc_.myNodeStart;
-    const bool remote = lsa < 0 || lsa >= dc_.lsaSize;
-    if ((remote || gdaAll) && !gdaReady_) {
-      return Fail(Result::kUnsupported,
-                  "rank " + std::to_string(rank_) + " and rank " + std::to_string(ps.peer) +
-                      " are on different nodes, and this communicator has no GDA "
-                      "connection (no RDMA NIC?)");
-    }
-    anyGda = anyGda || remote || gdaAll;
-  }
-  const int channels = config_.channels;
-  const uint64_t blocks = static_cast<uint64_t>(pairs.size()) * static_cast<uint64_t>(channels);
-  if (blocks > static_cast<uint64_t>(numCus_)) {
-    return Fail(Result::kUnsupported,
-                std::to_string(pairs.size()) + " pair streams x " + std::to_string(channels) +
-                    " channels need " + std::to_string(blocks) +
-                    " resident blocks, more than this GPU's " + std::to_string(numCus_) +
-                    " CUs; attach with fewer channels");
-  }
+  if (Result r = CheckPairs(t, &blocks, &anyGda); r != Result::kSuccess) return r;
 
   // The tables: PairDesc[pairs], then SegDesc[segments], placed on this call's tiles.
-  const size_t numSegs = tmpl->numSegments;
-  if (numSegs > UINT32_MAX) return Fail(Result::kUnsupported, "too many segments in one call");
-  const size_t pairBytes = RoundUp(pairs.size() * sizeof(PairDesc), 64);
-  const size_t tableBytes = pairBytes + numSegs * sizeof(SegDesc);
-  const auto fill = [&](char* table) {
-    PairDesc* hp = reinterpret_cast<PairDesc*>(table);
-    SegDesc* hs = reinterpret_cast<SegDesc*>(table + pairBytes);
-    uint32_t seg = 0;
-    for (size_t i = 0; i < pairs.size(); ++i) {
-      const PairSchedule& ps = pairs[i];
-      PairDesc d{};
-      d.peer = ps.peer;
-      d.peerLsa = ps.peer - dc_.myNodeStart;
-      const bool remote = d.peerLsa < 0 || d.peerLsa >= dc_.lsaSize;
-      if (remote) d.peerLsa = -1;
-      d.gda = (remote || gdaAll) ? 1 : 0;
-      d.role = ps.role;
-      d.segBegin = seg;
-      for (const SegDesc& sd : ps.segments) {
-        hs[seg] = PlaceSegment(*tmpl, tiles, ps.role, seg, sd);
-        ++seg;
-      }
-      d.segEnd = seg;
-      d.bytes = ps.bytes;
-      d.chunkBytes = PairChunkBytes(ps.bytes, lay_.chunkBytes, channels);
-      d.chunks = (ps.bytes + d.chunkBytes - 1) / d.chunkBytes;
-      // Both ends count the same chunks per (pair, channel), so their sequence
-      // numbers agree without exchanging anything.
-      std::vector<uint64_t>& seqs = (ps.role == kRoleSend ? sendSeq_ : recvSeq_)[ps.peer];
-      if (seqs.empty()) seqs.assign(kMaxChannels, 0);
-      for (int ch = 0; ch < channels; ++ch) {
-        d.seqBase[ch] = seqs[ch];
-        seqs[ch] += ChannelChunks(d.chunks, channels, ch);
-      }
-      hp[i] = d;
-    }
-    if (debug_) {
-      for (size_t i = 0; i < pairs.size(); ++i) {
-        const PairDesc& d = hp[i];
-        fprintf(
-            stderr,
-            "[m2n rank %d] %s peer %d (lsa %d): %llu B, %llu chunks, segs [%u, %u), seq0 %llu%s\n",
-            rank_, d.role == kRoleSend ? "send" : "recv", d.peer, d.peerLsa,
-            (unsigned long long)d.bytes, (unsigned long long)d.chunks, d.segBegin, d.segEnd,
-            (unsigned long long)d.seqBase[0], tableBytes <= kInlineTableBytes ? ", inline" : "");
-      }
-    }
-  };
-
-  KernelArgs a{};
-  a.win = win_;
-  a.local = static_cast<char*>(local_);
-  a.rank = rank_;
-  a.lay = lay_;
+  const size_t pairBytes = RoundUp(t.pairs.size() * sizeof(PairDesc), 64);
+  const size_t tableBytes = pairBytes + t.numSegments * sizeof(SegDesc);
+  if (Result r = OrderAfterPrevious(stream); r != Result::kSuccess) return r;
+  KernelArgs a = BaseArgs();
   a.segOffset = static_cast<uint32_t>(pairBytes);
-  a.timeoutTicks = static_cast<uint64_t>(config_.timeoutMs) * ticksPerMs_;
-  a.abortFlag = abortFlag_;
-  a.status = status_;
-  a.dc = dcDev_;
-  a.trace = nullptr;
-  const bool sdma = lay_.transport == kTransportSdma;
-  if (debug_) {
-    // 0xFF..: a block that never wrote its record shows as all ones.
-    M2N_HIP(hipMemsetAsync(trace_, 0xFF, sizeof(uint64_t) * 4 * blocks, stream));
-    a.trace = trace_;
-    lastBlocks_ = static_cast<uint32_t>(blocks);
-  }
+  if (debug_) lastTableBytes_ = tableBytes;
 
   // A small table travels in the kernel's arguments: no upload, no events.
   if (tableBytes <= kInlineTableBytes) {
-    InlineTable t;
-    fill(reinterpret_cast<char*>(t.bytes));
-    if (debug_) {
-      lastTable_ = 0;
-      lastTableBytes_ = tableBytes;
-    }
-    void (*const kernels[2][2][2])(KernelArgs, InlineTable) = {
-        {{StagedInlineKernel<false, false, false>, StagedInlineKernel<false, false, true>},
-         {StagedInlineKernel<false, true, false>, StagedInlineKernel<false, true, true>}},
-        {{StagedInlineKernel<true, false, false>, StagedInlineKernel<true, false, true>},
-         {StagedInlineKernel<true, true, false>, StagedInlineKernel<true, true, true>}}};
-    void (*kernel)(KernelArgs, InlineTable) = kernels[checksum_][sdma][anyGda];
-    hipLaunchKernelGGL(kernel, dim3(static_cast<uint32_t>(blocks)), dim3(kBlockThreads), 0, stream,
-                       a, t);
-    M2N_HIP(hipGetLastError());
-    return Result::kSuccess;
+    InlineTable it;
+    FillTable(t, tiles, reinterpret_cast<char*>(it.bytes), pairBytes);
+    return Launch(a, &it, blocks, anyGda, stream);
   }
 
   // The next host slot, once the upload that last read it has passed.
@@ -530,11 +590,10 @@ Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool
     slot.cap = cap;
   }
   if (!slot.uploaded) M2N_HIP(hipEventCreateWithFlags(&slot.uploaded, hipEventDisableTiming));
-  fill(static_cast<char*>(slot.host));
+  FillTable(t, tiles, static_cast<char*>(slot.host), pairBytes);
 
-  // The device table is reused: the upload waits for the previous call's kernel that
-  // read it, which may be on another stream. Growing it waits for the device.
-  if (lastDone_) M2N_HIP(hipStreamWaitEvent(stream, lastDone_, 0));
+  // The device table is reused: the upload comes after the previous call's kernel, which
+  // read it (OrderAfterPrevious). Growing it waits for the device.
   if (tableBytes > tableCap_) {
     const size_t cap = std::max({RoundUp(tableBytes, 4096), 2 * tableCap_, size_t{64} << 10});
     M2N_HIP(hipDeviceSynchronize());
@@ -554,21 +613,143 @@ Result Communicator::Submit(std::vector<Entry> entries, hipStream_t stream, bool
   slot.pending = true;
   a.pairs = static_cast<const PairDesc*>(dev);
   a.segs = reinterpret_cast<const SegDesc*>(static_cast<char*>(dev) + pairBytes);
-  if (debug_) {
-    lastTable_ = reinterpret_cast<uintptr_t>(dev);
-    lastTableBytes_ = tableBytes;
+  return Launch(a, nullptr, blocks, anyGda, stream);
+}
+
+Result Communicator::Prepare(std::vector<planner::ReshardEntry> set,
+                             std::shared_ptr<const Plan>* out) {
+  using namespace executor;
+  if (!attached_) {
+    return Fail(Result::kInvalidUsage, "Prepare on a communicator that is not attached");
   }
-  void (*const kernels[2][2][2])(KernelArgs) = {
-      {{StagedKernel<false, false, false>, StagedKernel<false, false, true>},
-       {StagedKernel<false, true, false>, StagedKernel<false, true, true>}},
-      {{StagedKernel<true, false, false>, StagedKernel<true, false, true>},
-       {StagedKernel<true, true, false>, StagedKernel<true, true, true>}}};
-  void (*kernel)(KernelArgs) = kernels[checksum_][sdma][anyGda];
-  hipLaunchKernelGGL(kernel, dim3(static_cast<uint32_t>(blocks)), dim3(kBlockThreads), 0, stream,
-                     a);
-  M2N_HIP(hipGetLastError());
-  if (!lastDone_) M2N_HIP(hipEventCreateWithFlags(&lastDone_, hipEventDisableTiming));
-  M2N_HIP(hipEventRecord(lastDone_, stream));
+  if (!out) return Fail(Result::kInvalidArgument, "Prepare: null output");
+  if (set.empty()) return Fail(Result::kInvalidArgument, "Prepare: an empty set");
+  // As for a group: owners are chosen within the set alone, so the plan depends on the
+  // set only, and a grouped call on the same set shares its streams.
+  const std::string key = planner::GeometryKey(set, worldSize_);
+  std::shared_ptr<const ScheduleTemplate> tmpl = templates_.Find(key);
+  if (!tmpl) {
+    std::shared_ptr<const planner::SetGeometry> geometry = geometries_.Find(key);
+    if (!geometry) {
+      planner::Status s = planner::BuildGeometry(set, worldSize_, &geometry);
+      if (!s.ok()) return FromStatus(s);
+      geometries_.Insert(key, geometry);
+    }
+    planner::LogicalReshardPlan plan;
+    planner::Status s = planner::AssignOwners(geometry, options_, nullptr, &plan);
+    if (!s.ok()) return FromStatus(s);
+    auto built = std::make_shared<ScheduleTemplate>();
+    s = BuildScheduleTemplate(plan, rank_, built.get());
+    if (!s.ok()) return FromStatus(s);
+    tmpl = std::move(built);
+    templates_.Insert(key, tmpl);
+  }
+  auto p = std::make_shared<Plan>();
+  if (!tmpl->pairs.empty()) {
+    if (Result r = CheckPairs(*tmpl, &p->blocks_, &p->anyGda_); r != Result::kSuccess) return r;
+  }
+  for (const PairSchedule& ps : tmpl->pairs) {
+    (ps.role == kRoleSend ? p->sendBytes_ : p->recvBytes_) += ps.bytes;
+  }
+  p->comm_ = this;
+  p->commSerial_ = serial_;
+  p->set_ = std::move(set);
+  p->tmpl_ = std::move(tmpl);
+  *out = std::move(p);
+  return Result::kSuccess;
+}
+
+Result Communicator::Bind(std::shared_ptr<const Plan> plan, const std::vector<const void*>& srcs,
+                          const std::vector<void*>& dsts, Binding** out) {
+  using namespace executor;
+  if (!attached_) return Fail(Result::kInvalidUsage, "Bind on a communicator that is not attached");
+  if (!plan || !out) return Fail(Result::kInvalidArgument, "Bind: null plan or output");
+  if (plan->comm_ != this || plan->commSerial_ != serial_) {
+    return Fail(Result::kInvalidArgument, "Bind: the plan was prepared on another communicator");
+  }
+  if (srcs.size() != plan->size() || dsts.size() != plan->size()) {
+    return Fail(Result::kInvalidArgument, "Bind: tiles for " + std::to_string(srcs.size()) +
+                                              " sources and " + std::to_string(dsts.size()) +
+                                              " destinations, the plan has " +
+                                              std::to_string(plan->size()) + " entries");
+  }
+  const ScheduleTemplate& t = *plan->tmpl_;
+  LocalTiles tiles;
+  tiles.src = srcs;
+  tiles.dst = dsts;
+  if (planner::Status s = CheckTiles(t, tiles); !s.ok()) return FromStatus(s);
+  auto b = std::make_unique<Binding>();
+  b->plan = plan;
+  if (!t.pairs.empty()) {
+    const size_t pairBytes = RoundUp(t.pairs.size() * sizeof(PairDesc), 64);
+    const size_t tableBytes = pairBytes + t.numSegments * sizeof(SegDesc);
+    std::vector<uint64_t> host((tableBytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+    FillTable(t, tiles, reinterpret_cast<char*>(host.data()), pairBytes);
+    DeviceGuard guard(device_);
+    // On a stream of its own that waits for no other: the table is new memory that no
+    // kernel reads yet, and a copy on the null stream would wait for this rank's work in
+    // flight, which may be waiting for its peers.
+    if (!bindStream_) M2N_HIP(hipStreamCreateWithFlags(&bindStream_, hipStreamNonBlocking));
+    M2N_HIP(hipMalloc(&b->table, tableBytes));
+    hipError_t e =
+        hipMemcpyAsync(b->table, host.data(), tableBytes, hipMemcpyHostToDevice, bindStream_);
+    if (e == hipSuccess) e = hipStreamSynchronize(bindStream_);
+    if (e != hipSuccess) {
+      (void)hipFree(b->table);
+      return Fail(Result::kSystemError, std::string("binding upload: ") + hipGetErrorString(e));
+    }
+    b->tableBytes = tableBytes;
+    b->pairBytes = static_cast<uint32_t>(pairBytes);
+  }
+  Binding* raw = b.get();
+  bindings_.emplace(raw, std::move(b));
+  *out = raw;
+  return Result::kSuccess;
+}
+
+Result Communicator::Execute(Binding* binding, hipStream_t stream) {
+  using namespace executor;
+  if (!attached_) {
+    return Fail(Result::kInvalidUsage, "Execute on a communicator that is not attached");
+  }
+  if (tGroupDepth > 0) {
+    return Fail(Result::kInvalidUsage,
+                "Execute inside a group: a bound plan is one set already; execute it outside");
+  }
+  const auto it = bindings_.find(binding);
+  if (it == bindings_.end()) {
+    return Fail(Result::kInvalidArgument, "Execute: not a live binding of this communicator");
+  }
+  const Binding& b = *it->second;
+  const Plan& p = *b.plan;
+  if (p.blocks_ == 0) return Result::kSuccess;  // nothing moves through this rank
+  DeviceGuard guard(device_);
+  hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+  M2N_HIP(hipStreamIsCapturing(stream, &capture));
+  if (capture != hipStreamCaptureStatusNone) {
+    return Fail(Result::kUnsupported, "M2N calls cannot be captured into a HIP graph");
+  }
+  if (Result r = OrderAfterPrevious(stream); r != Result::kSuccess) return r;
+  KernelArgs a = BaseArgs();
+  a.pairs = static_cast<const PairDesc*>(b.table);
+  a.segs = reinterpret_cast<const SegDesc*>(static_cast<const char*>(b.table) + b.pairBytes);
+  a.segOffset = b.pairBytes;
+  if (debug_) lastTableBytes_ = b.tableBytes;
+  return Launch(a, nullptr, p.blocks_, p.anyGda_, stream);
+}
+
+Result Communicator::Unbind(Binding* binding) {
+  const auto it = bindings_.find(binding);
+  if (it == bindings_.end()) {
+    if (!attached_) return Result::kSuccess;  // Detach released every binding
+    return Fail(Result::kInvalidArgument, "Unbind: not a live binding of this communicator");
+  }
+  DeviceGuard guard(device_);
+  // Calls run one after another (OrderAfterPrevious), so the end of every kernel launched
+  // so far covers every execution of this binding.
+  if (Result r = WaitLaunched(); r != Result::kSuccess) return r;
+  if (it->second->table) M2N_HIP(hipFree(it->second->table));
+  bindings_.erase(it);
   return Result::kSuccess;
 }
 

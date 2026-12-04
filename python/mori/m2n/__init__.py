@@ -43,8 +43,19 @@ side's local shape (and the dtype, if it holds neither side).
 
 Calls are stream-ordered: they return once the work is enqueued, and the tensors
 must stay alive until the stream has passed it. Calls inside ``with m2n.group():``
-are planned and launched as one set when the block ends. This version moves bytes
-between ranks of one node only.
+are planned and launched as one set when the block ends. Pairs within a node move over
+xGMI (or SDMA), pairs across nodes through the NIC (GDA).
+
+A set moved again and again between the same tensors (weights at every update) can be
+prepared once from its layouts, bound once to its tensors, and then executed: each
+execution is one launch, whatever the number of tensors.
+
+    plan = m.prepare([m2n.Entry((4096, 4096), torch.bfloat16,
+                                src_mesh=m2n.Mesh([4], 0), src_placements=[m2n.Shard(0)],
+                                dst_mesh=m2n.Mesh([4], 4), dst_placements=[m2n.Shard(1)])])
+    with plan.bind([src], [dst]) as b:  # None for a side this rank does not hold
+        for step in range(steps):
+            b.execute()
 """
 
 from __future__ import annotations
@@ -83,8 +94,12 @@ __all__ = [
     "Config",
     "Communicator",
     "TensorLayout",
+    "Entry",
+    "Plan",
+    "Binding",
     "attach",
     "layout",
+    "local_shape",
     "check_layout",
     "group",
     "group_start",
@@ -256,6 +271,187 @@ def local_shape(
     return tuple(shape)
 
 
+@dataclass(frozen=True)
+class Entry:
+    """One tensor of a prepared set, described without the tensor: its global shape, its
+    dtype (a torch dtype, or the element width in bytes), and both sides' meshes and
+    placements. Each side's tile shape follows (``local_shape``)."""
+
+    global_shape: Tuple[int, ...]
+    dtype: Any
+    src_mesh: Mesh
+    src_placements: Tuple[Placement, ...]
+    dst_mesh: Mesh
+    dst_placements: Tuple[Placement, ...]
+
+    def __post_init__(self):
+        object.__setattr__(
+            self, "global_shape", tuple(int(x) for x in self.global_shape)
+        )
+        object.__setattr__(self, "src_placements", tuple(self.src_placements))
+        object.__setattr__(self, "dst_placements", tuple(self.dst_placements))
+
+    @property
+    def element_bytes(self) -> int:
+        return self.dtype if isinstance(self.dtype, int) else self.dtype.itemsize
+
+    def layouts(self) -> Tuple[TensorLayout, TensorLayout]:
+        """The (src, dst) layouts the planner takes."""
+        eb = self.element_bytes
+        return (
+            _layout_of(
+                local_shape(self.global_shape, self.src_mesh, self.src_placements),
+                eb,
+                self.src_mesh,
+                self.src_placements,
+            ),
+            _layout_of(
+                local_shape(self.global_shape, self.dst_mesh, self.dst_placements),
+                eb,
+                self.dst_mesh,
+                self.dst_placements,
+            ),
+        )
+
+
+def _in_layout_mesh(t: TensorLayout, rank: int) -> bool:
+    return t.start_rank <= rank < t.start_rank + math.prod(t.mesh_dims)
+
+
+class Plan:
+    """A set of reshards prepared once from its layouts (``Communicator.prepare``): the
+    owner of every fragment and this rank's streams, without addresses. Bind it to this
+    rank's tiles, then execute the binding as often as needed."""
+
+    def __init__(self, comm: "Communicator", native: Any, layouts: list, dtypes: list):
+        self._comm = comm
+        self._native = native
+        self._layouts = layouts  # (src, dst) TensorLayouts per entry
+        self._dtypes = dtypes  # per entry: a torch dtype, or None when given in bytes
+
+    def __len__(self) -> int:
+        return len(self._layouts)
+
+    @property
+    def send_bytes(self) -> int:
+        """Bytes this rank sends per execution."""
+        return self._native.send_bytes
+
+    @property
+    def recv_bytes(self) -> int:
+        """Bytes this rank receives per execution."""
+        return self._native.recv_bytes
+
+    def bind_raw(self, src_ptrs: Sequence[int], dst_ptrs: Sequence[int]) -> "Binding":
+        """The torch-free form: one device pointer per entry and side, 0 where this rank
+        holds no tile. The tiles must stay allocated until the binding is closed."""
+        handle = self._comm._native.bind(
+            self._native, [int(p) for p in src_ptrs], [int(p) for p in dst_ptrs]
+        )
+        return Binding(self._comm, handle, ())
+
+    def bind(self, srcs: Sequence[Any], dsts: Sequence[Any]) -> "Binding":
+        """Binds this rank's tile of every entry, in the plan's order: contiguous tensors
+        on the communicator's GPU with the entry's tile shape, or None for a side this
+        rank does not hold. The binding keeps the tensors alive until it is closed."""
+        n = len(self._layouts)
+        if len(srcs) != n or len(dsts) != n:
+            raise ValueError(
+                f"{len(srcs)} sources and {len(dsts)} destinations for a plan of {n} entries"
+            )
+        rank = self._comm.rank
+        device = self._comm._device
+        ptrs = ([], [])
+        kept = []
+        for i, ((src_l, dst_l), dt) in enumerate(zip(self._layouts, self._dtypes)):
+            for side, (name, t, lay) in enumerate(
+                (("src", srcs[i], src_l), ("dst", dsts[i], dst_l))
+            ):
+                held = _in_layout_mesh(lay, rank)
+                if held != (t is not None):
+                    raise ValueError(
+                        f"entry {i}: rank {rank} is {'' if held else 'not '}in the {name} "
+                        f"mesh, but passed {'no' if t is None else 'a'} {name} tensor"
+                    )
+                if t is None:
+                    ptrs[side].append(0)
+                    continue
+                if not t.is_cuda:
+                    raise ValueError(f"entry {i}: {name} must be a GPU tensor")
+                if device is not None and t.get_device() != device:
+                    raise ValueError(
+                        f"entry {i}: {name} is on cuda:{t.get_device()}, "
+                        f"the communicator on cuda:{device}"
+                    )
+                if not t.is_contiguous():
+                    raise ValueError(f"entry {i}: {name} must be contiguous")
+                if tuple(t.shape) != tuple(lay.local_shape):
+                    raise ValueError(
+                        f"entry {i}: {name} has shape {tuple(t.shape)}, "
+                        f"the plan's tile is {tuple(lay.local_shape)}"
+                    )
+                if dt is not None and t.dtype != dt:
+                    raise ValueError(f"entry {i}: {name} is {t.dtype}, the plan's {dt}")
+                if t.element_size() != lay.element_bytes:
+                    raise ValueError(
+                        f"entry {i}: {name} has {t.element_size()}-byte elements, "
+                        f"the plan {lay.element_bytes}"
+                    )
+                ptrs[side].append(t.data_ptr())
+                kept.append(t)
+        handle = self._comm._native.bind(self._native, ptrs[0], ptrs[1])
+        return Binding(self._comm, handle, tuple(kept))
+
+
+class Binding:
+    """A plan bound to fixed tiles (``Plan.bind``): its tables are built and uploaded
+    once, so each ``execute`` is a single launch."""
+
+    def __init__(self, comm: "Communicator", handle: int, tensors: tuple):
+        self._comm = comm
+        self._handle = handle
+        self._tensors = tensors
+
+    def execute(self, stream=None) -> None:
+        """Stream-ordered, like ``reshard``: every rank executes its bindings of the same
+        plans in the same order, interleaved alike with its other calls, and outside
+        groups. ``stream``: a torch stream or a hipStream_t value; the current stream
+        when None."""
+        if self._handle is None:
+            raise RuntimeError("the binding is closed")
+        if stream is None:
+            import torch
+
+            handle = torch.cuda.current_stream().cuda_stream
+        else:
+            handle = (
+                stream.cuda_stream if hasattr(stream, "cuda_stream") else int(stream)
+            )
+        self._comm._native.execute(self._handle, handle)
+
+    def close(self) -> None:
+        """Waits until the binding's executions have passed, then releases its tables and
+        the tensors it kept alive."""
+        if self._handle is not None:
+            handle, self._handle = self._handle, None
+            self._comm._native.unbind(handle)
+        self._tensors = ()
+
+    def __enter__(self) -> "Binding":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except (
+            Exception
+        ):  # noqa: BLE001 - interpreter teardown, or a failed communicator
+            pass
+
+
 class Communicator:
     """An M2N communicator attached to a CCO communicator. Use ``attach`` to make one."""
 
@@ -380,6 +576,22 @@ class Communicator:
             for t in (src, dst):
                 if t is not None:
                     t.record_stream(stream)
+
+    def prepare(self, entries: Sequence[Any]) -> Plan:
+        """Plans a set of reshards once, from its layouts alone: ``Entry`` values, or
+        (src, dst) ``TensorLayout`` pairs. Local, no traffic; every rank prepares the same
+        set (the same entries in the same order), including ranks in neither mesh.
+        Owners are chosen within the set, as for a group."""
+        layouts, dtypes = [], []
+        for e in entries:
+            if isinstance(e, Entry):
+                layouts.append(e.layouts())
+                dtypes.append(None if isinstance(e.dtype, int) else e.dtype)
+            else:
+                src, dst = e
+                layouts.append((src, dst))
+                dtypes.append(None)
+        return Plan(self, self._native.prepare(layouts), layouts, dtypes)
 
     def check(self) -> None:
         """After the streams synchronized: raises RuntimeError if a transfer failed

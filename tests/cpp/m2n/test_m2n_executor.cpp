@@ -24,7 +24,10 @@
 // harness): sources on ranks [0, 4) and destinations on [4, 8) unless a case says
 // otherwise. Every case fills the source tiles from the descriptors, reshards,
 // and compares every destination byte with the tile its descriptor defines, under
-// three chunk/slot/channel configurations. The large cases also report rates.
+// several chunk/slot/channel configurations. The large cases also report rates.
+// The prepared cases go through Prepare, Bind and Execute instead of Reshard: one
+// binding executed again on refilled sources, executions interleaved with Reshard
+// calls, two bindings alternating on two streams, several bindings back to back.
 //   test_m2n_executor [nranks]        fork mode on this node (8 ranks)
 
 #include <hip/hip_runtime.h>
@@ -75,6 +78,15 @@ size_t CountDiff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
   return n;
 }
 
+// How a prepared case runs (RunPrepared).
+enum Prepared {
+  kNotPrepared = 0,
+  kExecuteRepeat,  // one binding executed `repeats` times, its sources refilled in between
+  kInterleaved,    // each repeat: the binding executed, then a Reshard of the set on other tiles
+  kTwoStreams,     // two bindings alternating on two streams, `repeats` executions each
+  kBindingsBurst,  // `repeats` bindings on their own tiles, executed back to back
+};
+
 struct Case {
   std::string name;
   Set set;
@@ -82,7 +94,15 @@ struct Case {
   bool grouped = false;
   bool large = false;  // only under 1 MiB chunks; timed
   bool burst = false;  // the repeats go back to back, each on its own tiles, checked at the end
+  int prepared = kNotPrepared;
 };
+
+Case PreparedCase(std::string name, Set set, int repeats, int mode, bool grouped = true,
+                  bool large = false) {
+  Case c{std::move(name), std::move(set), repeats, grouped, large};
+  c.prepared = mode;
+  return c;
+}
 
 std::vector<Case> Cases() {
   std::vector<Case> c;
@@ -150,6 +170,25 @@ std::vector<Case> Cases() {
                1,
                false,
                true});
+  const Set one = {{Layout({64, 256}, 2, {4}, 0, {0}), Layout({256, 64}, 2, {4}, 4, {1})}};
+  c.push_back(PreparedCase("prepared: group of 48, one binding executed x3 (sources refilled)",
+                           g.set, 3, kExecuteRepeat));
+  c.push_back(PreparedCase(
+      "prepared: [DP2,TP2] S0 -> [DP2,TP2] S1 executed x2",
+      {{Layout({512, 1024}, 2, {2, 2}, 0, {R, 0}), Layout({1024, 512}, 2, {2, 2}, 4, {R, 1})}}, 2,
+      kExecuteRepeat, false));
+  c.push_back(PreparedCase("prepared: S0/4 -> S1/4, interleaved with ungrouped Reshard x3", one, 3,
+                           kInterleaved, false));
+  c.push_back(PreparedCase("prepared: group of 48, interleaved with the same set grouped x2", g.set,
+                           2, kInterleaved));
+  c.push_back(PreparedCase("prepared: group of 4, two bindings alternating on two streams x6",
+                           small.set, 6, kTwoStreams));
+  c.push_back(
+      PreparedCase("prepared: group of 48, 3 bindings back to back", g.set, 3, kBindingsBurst));
+  c.push_back(
+      PreparedCase("prepared large: [8192,8192] bf16 S0/4 -> S1/4 executed x2",
+                   {{Layout({2048, 8192}, 2, {4}, 0, {0}), Layout({8192, 2048}, 2, {4}, 4, {1})}},
+                   2, kExecuteRepeat, false, true));
   return c;
 }
 
@@ -201,6 +240,13 @@ std::vector<Case> Cases16() {
                1,
                false,
                true});
+  c.push_back(PreparedCase("prepared across nodes: group of 16, one binding executed x3", g.set, 3,
+                           kExecuteRepeat));
+  c.push_back(PreparedCase("prepared across nodes, interleaved with ungrouped Reshard x3",
+                           {{Layout({64, 512}, 2, {8}, 0, {0}), Layout({512, 64}, 2, {8}, 8, {1})}},
+                           3, kInterleaved, false));
+  c.push_back(PreparedCase("prepared across nodes: group of 4, two bindings on two streams x4",
+                           small.set, 4, kTwoStreams));
   return c;
 }
 
@@ -303,8 +349,238 @@ bool RunBurst(Communicator& m2n, const Case& c, int rank, hipStream_t stream, ui
   return ok;
 }
 
+// This rank's tiles of every entry: sources filled for `seed`, destinations poisoned.
+struct Tiles {
+  std::vector<void*> src, dst;
+};
+
+void FillTiles(const Set& set, int rank, uint64_t seed, Tiles* t) {
+  for (size_t ent = 0; ent < set.size(); ++ent) {
+    if (t->src[ent]) {
+      const std::vector<uint8_t> tile = RawTile(uint32_t(ent), set[ent].src, rank, seed);
+      HIP_CHECK(hipMemcpy(t->src[ent], tile.data(), tile.size(), hipMemcpyHostToDevice));
+    }
+    if (t->dst[ent]) HIP_CHECK(hipMemset(t->dst[ent], 0xCD, TileBytes(set[ent].dst)));
+  }
+  HIP_CHECK(hipDeviceSynchronize());
+}
+
+Tiles MakeTiles(const Set& set, int rank, uint64_t seed) {
+  Tiles t{std::vector<void*>(set.size(), nullptr), std::vector<void*>(set.size(), nullptr)};
+  for (size_t ent = 0; ent < set.size(); ++ent) {
+    if (InMesh(set[ent].src, rank)) HIP_CHECK(hipMalloc(&t.src[ent], TileBytes(set[ent].src)));
+    if (InMesh(set[ent].dst, rank)) HIP_CHECK(hipMalloc(&t.dst[ent], TileBytes(set[ent].dst)));
+  }
+  FillTiles(set, rank, seed, &t);
+  return t;
+}
+
+void FreeTiles(Tiles* t) {
+  for (auto* v : {&t->src, &t->dst}) {
+    for (void*& p : *v) {
+      if (p) HIP_CHECK(hipFree(p));
+      p = nullptr;
+    }
+  }
+}
+
+// Every destination tile against the one its descriptor defines for `seed`.
+bool VerifyTiles(const Case& c, const Tiles& t, int rank, uint64_t seed, const std::string& what) {
+  bool ok = true;
+  for (size_t ent = 0; ent < c.set.size(); ++ent) {
+    if (!t.dst[ent]) continue;
+    const std::vector<uint8_t> want = RawTile(uint32_t(ent), c.set[ent].dst, rank, seed);
+    std::vector<uint8_t> got(want.size());
+    HIP_CHECK(hipMemcpy(got.data(), t.dst[ent], got.size(), hipMemcpyDeviceToHost));
+    const size_t bad = CountDiff(got, want);
+    if (bad) {
+      printf("[rank %d]   %s: %s: entry %zu: %zu of %zu destination bytes differ\n", rank,
+             c.name.c_str(), what.c_str(), ent, bad, got.size());
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+bool Checked(Communicator& m2n, const Case& c, int rank) {
+  const Result r = m2n.Check();
+  if (r == Result::kSuccess) return true;
+  printf("[rank %d]   %s: %s: %s\n", rank, c.name.c_str(), Name(r), LastError());
+  return false;
+}
+
+bool Bound(Communicator& m2n, const std::shared_ptr<const Plan>& plan, const Tiles& t, Binding** b,
+           const Case& c, int rank) {
+  const std::vector<const void*> srcs(t.src.begin(), t.src.end());
+  const Result r = m2n.Bind(plan, srcs, t.dst, b);
+  if (r == Result::kSuccess) return true;
+  printf("[rank %d]   %s: Bind -> %s: %s\n", rank, c.name.c_str(), Name(r), LastError());
+  return false;
+}
+
+bool Executed(Communicator& m2n, Binding* b, hipStream_t stream, const Case& c, int rank) {
+  const Result r = m2n.Execute(b, stream);
+  if (r == Result::kSuccess) return true;
+  printf("[rank %d]   %s: Execute -> %s: %s\n", rank, c.name.c_str(), Name(r), LastError());
+  return false;
+}
+
+bool Submit(Communicator& m2n, const Case& c, const std::vector<void*>& srcs,
+            const std::vector<void*>& dsts, hipStream_t stream, int rank);
+
+// The prepared modes (enum Prepared). Every rank takes the same path, failed or not, as
+// far as its calls go: a failed call is fail-stop for the communicator anyway.
+bool RunPrepared(Communicator& m2n, ccoComm* comm, const Case& c, int rank, hipStream_t stream,
+                 hipStream_t stream2, uint64_t seedBase) {
+  std::shared_ptr<const Plan> plan;
+  if (const Result r = m2n.Prepare(c.set, &plan); r != Result::kSuccess) {
+    printf("[rank %d]   %s: Prepare -> %s: %s\n", rank, c.name.c_str(), Name(r), LastError());
+    return false;
+  }
+  bool ok = true;
+  std::vector<Tiles> tiles;
+  std::vector<Binding*> bound;
+  const int bindings =
+      c.prepared == kBindingsBurst ? c.repeats : (c.prepared == kTwoStreams ? 2 : 1);
+  for (int k = 0; k < bindings && ok; ++k) {
+    tiles.push_back(MakeTiles(c.set, rank, seedBase + k));
+    bound.push_back(nullptr);
+    ok = Bound(m2n, plan, tiles.back(), &bound.back(), c, rank);
+  }
+  if (ok && c.prepared == kExecuteRepeat) {
+    for (int rep = 0; rep < c.repeats && ok; ++rep) {
+      if (rep) FillTiles(c.set, rank, seedBase + rep, &tiles[0]);
+      ok = Executed(m2n, bound[0], stream, c, rank);
+      HIP_CHECK(hipStreamSynchronize(stream));
+      ok = Checked(m2n, c, rank) && ok;
+      ok = ok && VerifyTiles(c, tiles[0], rank, seedBase + rep, "execution " + std::to_string(rep));
+    }
+    // Large: five executions timed from a barrier, as RunCase times Reshard.
+    if (c.large) ccoBarrierAll(comm);
+    if (ok && c.large) {
+      hipEvent_t t0, t1;
+      HIP_CHECK(hipEventCreate(&t0));
+      HIP_CHECK(hipEventCreate(&t1));
+      constexpr int kIters = 5;
+      HIP_CHECK(hipEventRecord(t0, stream));
+      for (int i = 0; i < kIters && ok; ++i) ok = Executed(m2n, bound[0], stream, c, rank);
+      HIP_CHECK(hipEventRecord(t1, stream));
+      HIP_CHECK(hipStreamSynchronize(stream));
+      float ms = 0;
+      HIP_CHECK(hipEventElapsedTime(&ms, t0, t1));
+      uint64_t moved = 0;
+      for (size_t ent = 0; ent < c.set.size(); ++ent) {
+        if (tiles[0].dst[ent]) moved += TileBytes(c.set[ent].dst);
+      }
+      if (ok && moved) {
+        printf("[rank %d]   %s: %.3f ms per execution, %.1f GB/s into this rank\n", rank,
+               c.name.c_str(), ms / kIters, moved * kIters / (ms * 1e6));
+      }
+      HIP_CHECK(hipEventDestroy(t0));
+      HIP_CHECK(hipEventDestroy(t1));
+      ok = Checked(m2n, c, rank) && ok;
+    }
+  } else if (ok && c.prepared == kInterleaved) {
+    // The same set by Reshard, on other tiles: both paths advance the same counters.
+    Tiles other = MakeTiles(c.set, rank, seedBase + 500);
+    for (int rep = 0; rep < c.repeats && ok; ++rep) {
+      if (rep) {
+        FillTiles(c.set, rank, seedBase + rep, &tiles[0]);
+        FillTiles(c.set, rank, seedBase + 500 + rep, &other);
+      }
+      ok = Executed(m2n, bound[0], stream, c, rank);
+      ok = ok && Submit(m2n, c, other.src, other.dst, stream, rank);
+      HIP_CHECK(hipStreamSynchronize(stream));
+      ok = Checked(m2n, c, rank) && ok;
+      ok = ok && VerifyTiles(c, tiles[0], rank, seedBase + rep, "execution " + std::to_string(rep));
+      ok =
+          ok && VerifyTiles(c, other, rank, seedBase + 500 + rep, "Reshard " + std::to_string(rep));
+    }
+    FreeTiles(&other);
+  } else if (ok && c.prepared == kTwoStreams) {
+    // No host synchronization between the executions: each waits for the previous one,
+    // which ran on the other stream.
+    for (int rep = 0; rep < c.repeats && ok; ++rep) {
+      ok = Executed(m2n, bound[0], rep % 2 ? stream2 : stream, c, rank);
+      ok = ok && Executed(m2n, bound[1], rep % 2 ? stream : stream2, c, rank);
+    }
+    // The previous call's stream destroyed before the next call, on another stream.
+    hipStream_t gone;
+    HIP_CHECK(hipStreamCreate(&gone));
+    ok = ok && Executed(m2n, bound[0], gone, c, rank);
+    HIP_CHECK(hipStreamDestroy(gone));
+    ok = ok && Executed(m2n, bound[1], stream, c, rank);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    HIP_CHECK(hipStreamSynchronize(stream2));
+    ok = Checked(m2n, c, rank) && ok;
+    ok = ok && VerifyTiles(c, tiles[0], rank, seedBase, "binding 0");
+    ok = ok && VerifyTiles(c, tiles[1], rank, seedBase + 1, "binding 1");
+  } else if (ok && c.prepared == kBindingsBurst) {
+    for (int k = 0; k < bindings && ok; ++k) ok = Executed(m2n, bound[k], stream, c, rank);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    ok = Checked(m2n, c, rank) && ok;
+    for (int k = 0; k < bindings && ok; ++k) {
+      ok = VerifyTiles(c, tiles[k], rank, seedBase + k, "binding " + std::to_string(k));
+    }
+  }
+  for (Binding* b : bound) {
+    if (b && m2n.Unbind(b) != Result::kSuccess) {
+      printf("[rank %d]   %s: Unbind: %s\n", rank, c.name.c_str(), LastError());
+      ok = false;
+    }
+  }
+  for (Tiles& t : tiles) FreeTiles(&t);
+  return ok;
+}
+
+// Misuse that every rank detects locally, before any traffic. `stale` carries a plan
+// from the previous attach, which this communicator must refuse.
+bool PreparedErrors(Communicator& m2n, int rank, hipStream_t stream,
+                    std::shared_ptr<const Plan>* stale) {
+  bool ok = true;
+  const auto expect = [&](const char* what, Result got, Result want) {
+    if (got == want) return;
+    printf("[rank %d]   prepared misuse: %s -> %s (%s), expected %s\n", rank, what, Name(got),
+           LastError(), Name(want));
+    ok = false;
+  };
+  const Set set = {{Layout({64, 256}, 2, {4}, 0, {0}), Layout({256, 64}, 2, {4}, 4, {1})}};
+  const bool holds = rank < 8;  // ranks 0-3 send, 4-7 receive; 8-15 (two nodes) are idle
+  std::shared_ptr<const Plan> plan;
+  expect("Prepare of an empty set", m2n.Prepare({}, &plan), Result::kInvalidArgument);
+  expect("Prepare", m2n.Prepare(set, &plan), Result::kSuccess);
+  if (!plan) return false;
+  Binding* b = nullptr;
+  const Result none = m2n.Bind(plan, {nullptr}, {nullptr}, &b);
+  expect("Bind without this rank's tiles", none,
+         holds ? Result::kInvalidArgument : Result::kSuccess);
+  if (none == Result::kSuccess) expect("Unbind", m2n.Unbind(b), Result::kSuccess);
+  expect("Bind with tiles for 2 entries",
+         m2n.Bind(plan, {nullptr, nullptr}, {nullptr, nullptr}, &b), Result::kInvalidArgument);
+  int notBinding = 0;
+  expect("Execute of a pointer that is no binding",
+         m2n.Execute(reinterpret_cast<Binding*>(&notBinding), stream), Result::kInvalidArgument);
+  Tiles t = MakeTiles(set, rank, 7);
+  Binding* live = nullptr;
+  expect("Bind", m2n.Bind(plan, std::vector<const void*>(t.src.begin(), t.src.end()), t.dst, &live),
+         Result::kSuccess);
+  GroupStart();
+  expect("Execute inside a group", m2n.Execute(live, stream), Result::kInvalidUsage);
+  expect("GroupEnd of an empty group", GroupEnd(), Result::kSuccess);
+  expect("Unbind", m2n.Unbind(live), Result::kSuccess);
+  expect("Unbind again", m2n.Unbind(live), Result::kInvalidArgument);
+  FreeTiles(&t);
+  if (*stale) {
+    expect("Bind of a plan from an earlier attach", m2n.Bind(*stale, {nullptr}, {nullptr}, &b),
+           Result::kInvalidArgument);
+  }
+  *stale = plan;
+  return ok;
+}
+
 bool RunCase(Communicator& m2n, ccoComm* comm, const Case& c, int rank, hipStream_t stream,
-             uint64_t seedBase) {
+             hipStream_t stream2, uint64_t seedBase) {
+  if (c.prepared != kNotPrepared) return RunPrepared(m2n, comm, c, rank, stream, stream2, seedBase);
   if (c.burst) return RunBurst(m2n, c, rank, stream, seedBase);
   bool ok = true;
   for (int rep = 0; rep < c.repeats && ok; ++rep) {
@@ -503,8 +779,9 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     fflush(stderr);
     _exit(1);
   }
-  hipStream_t stream;
+  hipStream_t stream, stream2;
   HIP_CHECK(hipStreamCreate(&stream));
+  HIP_CHECK(hipStreamCreate(&stream2));
 
   std::vector<std::pair<std::string, Config>> configs(6);
   configs[0].first = "1 MiB chunks, 2 slots, 8 channels (defaults)";
@@ -541,6 +818,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   }
   int failed = 0, passed = 0;
   uint64_t seed = 1;
+  std::shared_ptr<const Plan> stale;  // a plan from the previous attach
   for (int code : order) {
     const bool empty = code >= 100;
     const int which = empty ? code - 100 : code;
@@ -559,10 +837,19 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
              m2n->layout().totalBytes / 1048576.0);
       fflush(stdout);
     }
+    if (!empty) {
+      const bool ok = PreparedErrors(*m2n, rank, stream, &stale);
+      ok ? ++passed : ++failed;
+      if (rank == 0 || !ok) {
+        printf("[rank %d] %s | prepared misuse refused: %s\n", rank, label.c_str(),
+               ok ? "ok" : "FAILED");
+        fflush(stdout);
+      }
+    }
     for (const Case& c : cases) {
       if (empty) break;
       if (c.large && config.chunkBytes < (1u << 20)) continue;
-      const bool ok = RunCase(*m2n, comm, c, rank, stream, seed);
+      const bool ok = RunCase(*m2n, comm, c, rank, stream, stream2, seed);
       seed += 100;
       ok ? ++passed : ++failed;
       if (rank == 0 || !ok) {
@@ -600,7 +887,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
         fflush(stderr);
         _exit(1);
       }
-      const bool ok = RunCase(*again, comm, cases[0], rank, stream, seed);
+      const bool ok = RunCase(*again, comm, cases[0], rank, stream, stream2, seed);
       ok ? ++passed : ++failed;
       if (again->Detach() != Result::kSuccess) {
         fprintf(stderr, "[rank %d] Detach: %s\n", rank, LastError());
@@ -614,6 +901,7 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     }
   }
   HIP_CHECK(hipStreamDestroy(stream));
+  HIP_CHECK(hipStreamDestroy(stream2));
   ccoCommDestroy(comm);
   printf("[rank %d] %d cases passed, %d failed -> %s\n", rank, passed, failed,
          failed ? "FAILED" : "PASSED");
