@@ -207,10 +207,8 @@ struct UMBPSsdConfig {
     // when the tier is actually enabled (mirrors UMBPConfig::Validate's
     // `if (ssd.enabled)` gate).
     if (!enabled) return true;
-    if (ssd_backend != "file" && ssd_backend != "spdk" && ssd_backend != "spdk_proxy" &&
-        ssd_backend != "dummy_storage") {
-      if (error_message)
-        *error_message = "ssd.ssd_backend must be one of: file, spdk, spdk_proxy, dummy_storage";
+    if (ssd_backend != "file" && ssd_backend != "spdk" && ssd_backend != "spdk_proxy") {
+      if (error_message) *error_message = "ssd.ssd_backend must be one of: file, spdk, spdk_proxy";
       return false;
     }
     if (capacity_bytes == 0) {
@@ -594,10 +592,6 @@ struct UMBPConfig {
   // client plays over a shared directory.  Nothing reads them any more; they
   // stay so existing Python and C++ callers still compile and so
   // FromEnvironment keeps accepting UMBP_ROLE.
-  //
-  // The one place the distinction survives is where it always belonged: an
-  // SSDTier opened with SSDAccessMode::ReadOnlyShared reads a segment log
-  // another process writes.
   UMBPRole role = UMBPRole::Standalone;
   bool follower_mode = false;
   bool force_ssd_copy_on_write = false;

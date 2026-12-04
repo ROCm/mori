@@ -8,7 +8,8 @@ on:
   pull_request:
     branches: [main]
     # ready_for_review: drafts run nothing. The ci:full and ci:mi300x labels
-    # act through ci-rerun.yml, which re-runs this workflow when one is added.
+    # act through ci-rerun.yml, which merges main into the branch when it lags
+    # (a new run of this workflow) or else re-runs it.
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 permissions:
@@ -74,9 +75,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: true
-          # A re-run (run_attempt > 1) checks out the PR merged with the current
-          # main; otherwise it would reuse the merge commit of the first attempt.
-          ref: ${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          # No ref: every attempt, approved or re-run, tests this run's own merge
+          # commit, the one its workflow files came from (see ci-rerun.yml).
 
       - name: Build CI image
         run: $CT build --network=host --build-arg BASE_IMAGE=$BASE_IMAGE -t $IMAGE -f docker/Dockerfile.dev .
@@ -99,6 +99,17 @@ jobs:
 
       - name: Build and install mori
         run: $CT exec $CONTAINER pip install .
+
+      # Host-only, no GPU: the SDMA doorbell rule anvil uses to pick odd engines.
+      - name: SDMA doorbell rule test
+        run: |
+          $CT exec $CONTAINER bash -c "
+            set -e
+            cd $GITHUB_WORKSPACE
+            cmake -B build_host -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF
+            cmake --build build_host -j --target test_sdma_doorbell
+            timeout 60 ./build_host/tests/cpp/test_sdma_doorbell
+          "
 
       # BUILD_CCO_SDMA is ON by default, so without this nothing builds the
       # compiled-out path any more: the `#else` in ccoSdmaSetupCommQueues, the
@@ -176,9 +187,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: true
-          # A re-run (run_attempt > 1) checks out the PR merged with the current
-          # main; otherwise it would reuse the merge commit of the first attempt.
-          ref: ${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          # No ref: every attempt, approved or re-run, tests this run's own merge
+          # commit, the one its workflow files came from (see ci-rerun.yml).
 
       - name: Build CI image
         run: $CT build --network=host --build-arg BASE_IMAGE=$BASE_IMAGE -t $IMAGE -f docker/Dockerfile.dev .
@@ -570,9 +580,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: true
-          # A re-run (run_attempt > 1) checks out the PR merged with the current
-          # main; otherwise it would reuse the merge commit of the first attempt.
-          ref: ${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          # No ref: every attempt, approved or re-run, tests this run's own merge
+          # commit, the one its workflow files came from (see ci-rerun.yml).
 
       # ROCm 7.14 ships in a different apt repo than 10.x, hence the ROCM_APT_* args.
       - name: Build CI image
@@ -669,9 +678,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: true
-          # A re-run (run_attempt > 1) checks out the PR merged with the current
-          # main; otherwise it would reuse the merge commit of the first attempt.
-          ref: ${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          # No ref: every attempt, approved or re-run, tests this run's own merge
+          # commit, the one its workflow files came from (see ci-rerun.yml).
 
       # The JAX image has no ROCm dev stack either, so it takes the same
       # Dockerfile as the torch images.
@@ -765,9 +773,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: true
-          # A re-run (run_attempt > 1) checks out the PR merged with the current
-          # main; otherwise it would reuse the merge commit of the first attempt.
-          ref: ${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          # No ref: every attempt, approved or re-run, tests this run's own merge
+          # commit, the one its workflow files came from (see ci-rerun.yml).
 
       - name: Build CI image
         run: $CT build --network=host --build-arg BASE_IMAGE=$BASE_IMAGE -t $IMAGE -f docker/Dockerfile.dev .
@@ -937,9 +944,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: true
-          # A re-run (run_attempt > 1) checks out the PR merged with the current
-          # main; otherwise it would reuse the merge commit of the first attempt.
-          ref: ${{ github.event_name == 'pull_request' && github.run_attempt > 1 && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          # No ref: every attempt, approved or re-run, tests this run's own merge
+          # commit, the one its workflow files came from (see ci-rerun.yml).
 
       - name: Recover podman if needed
         run: |
