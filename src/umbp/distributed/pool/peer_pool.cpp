@@ -1835,7 +1835,11 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
                                   }),
                    offers.end());
       size_t next = 0;
-      if (!offers.empty()) evict_some(offers, &next);
+      // A read lease can reject an offer after selection. Try the rest of this
+      // unreferenced window before advancing the cursor or falling back to LRU.
+      while (next < offers.size() && covered < budget && !drained() && !stopping()) {
+        evict_some(offers, &next);
+      }
       if (!to_scan && cursor) break;  // concurrent changes extended the walk; retry next pass
       continue;
     }
