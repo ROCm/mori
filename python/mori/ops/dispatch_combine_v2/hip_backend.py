@@ -1394,6 +1394,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
     def _unsupported(self, cfg) -> tuple[str, ...]:
         """Everything this backend cannot do, checked before anything is built."""
+        if cfg.peer_wait_timeout_ms:
+            return (
+                f"peer_wait_timeout_ms={cfg.peer_wait_timeout_ms}: only the flydsl "
+                "backend bounds its peer waits",
+            )
         if cfg.async_ll:
             return self._asyncll_unsupported(cfg)
         if cfg.is_internode:

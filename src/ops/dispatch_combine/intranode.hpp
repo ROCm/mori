@@ -73,9 +73,13 @@ inline __device__ void CrossDeviceBarrierIntraNodeKernel(EpDispatchCombineArgs<T
 
   uint64_t* localBarrierPtr = args.crossDeviceBarrierMemObj->template GetAs<uint64_t*>();
   if (thdId < args.config.worldSize) {
-    while (core::AtomicLoadRelaxedSystem(localBarrierPtr + thdId) != crossDeviceBarrierFlag) {
+    WaitForPeer(args, thdId, [&]() {
+      if (core::AtomicLoadRelaxedSystem(localBarrierPtr + thdId) == crossDeviceBarrierFlag) {
+        return true;
+      }
       __builtin_amdgcn_s_sleep(1);
-    }
+      return false;
+    });
     // Acquire here, inside the wait, instead of after a block-wide rendezvous. worldSize <=
     // warpSize, so these threads are all in wave 0 and the wave does not leave the loop above until
     // every one of its active lanes has seen its own flag -- which is exactly the condition the
@@ -128,7 +132,7 @@ __device__ void EpDispatchIntraNodeKernel_body(EpDispatchCombineArgs<T> args) {
         continue;
       }
       index_t destPe = destExpert / config.numExpertPerRank;
-      if (destPe < 0 || destPe >= config.worldSize) {
+      if (destPe < 0 || destPe >= config.worldSize || PeerMasked(args, destPe)) {
         if (laneId == 0) args.dispDestTokIdMap[i] = FlatTokenIndex(config, config.worldSize, 0);
         continue;
       }
@@ -272,7 +276,7 @@ __device__ void EpDispatchIntraNodeKernel_body(EpDispatchCombineArgs<T> args) {
   if (globalWarpId == 0) {
     for (int destPe = laneId; destPe < npes; destPe += warpSize) {
       index_t* signal = args.recvTokenNumMemObj->template GetAs<index_t*>(destPe) + myPe;
-      shmem::ShmemInt32WaitUntilEquals(signal, 0);
+      WaitForPeer(args, destPe, [&]() { return core::AtomicLoadRelaxedSystem(signal) == 0; });
       shmem::ShmemUint32WaitUntilEquals(args.dispatchGridBarrier, gridDim.x);
       __hip_atomic_store(args.dispatchGridBarrier, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       index_t numTokenSignal = core::AtomicLoadRelaxed(args.destPeTokenCounter + destPe) + 1;
@@ -283,7 +287,12 @@ __device__ void EpDispatchIntraNodeKernel_body(EpDispatchCombineArgs<T> args) {
   if (globalWarpId == 0) {
     for (int destPe = laneId; destPe < npes; destPe += warpSize) {
       index_t* signal = recvTokenNums + destPe;
-      index_t recvTokenNum = shmem::ShmemInt32WaitUntilGreaterThan(signal, 0) - 1;
+      index_t recvSignal = 0;
+      const bool received = WaitForPeer(args, destPe, [&]() {
+        recvSignal = core::AtomicLoadRelaxedSystem(signal);
+        return recvSignal > 0;
+      });
+      index_t recvTokenNum = received ? recvSignal - 1 : 0;
       __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
       core::AtomicStoreRelaxedSystem(signal, 0);
       atomicAdd(args.totalRecvTokenNum, recvTokenNum);
