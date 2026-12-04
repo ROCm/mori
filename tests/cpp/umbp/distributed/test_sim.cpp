@@ -904,7 +904,10 @@ TEST_F(SimTest, ModelCountsBytesOnceAndUsesCoalescedCopyCosts) {
 TEST_F(SimTest, GatherModelRequiresRegisteredHostAndEligibleDeviceBatch) {
   Profile(R"({"cpu_gpu":{"channel":"link","latency_ns":30000000,"bandwidth_bytes_per_second":1e12,
     "interleave_copies":true},
-    "cpu_gpu_gather":{"channel":"link","latency_ns":5000000,"bandwidth_bytes_per_second":1e12}})");
+    "cpu_gpu_gather":{"channel":"link","latency_ns":5000000,"bandwidth_bytes_per_second":1e12},
+    "gpu_cpu":{"channel":"link","latency_ns":30000000,"bandwidth_bytes_per_second":1e12,
+    "interleave_copies":true},
+    "gpu_cpu_gather":{"channel":"link","latency_ns":5000000,"bandwidth_bytes_per_second":1e12}})");
   SimTransferEngine engine(Config().sim.profile_path);
   constexpr size_t bytes = 256 << 10;
   const auto host = Buffer(2 * bytes), gpu = Buffer(2 * bytes);
@@ -925,12 +928,27 @@ TEST_F(SimTest, GatherModelRequiresRegisteredHostAndEligibleDeviceBatch) {
     else
       EXPECT_GE(Clock::now() - start, 30ms);
   };
+  const bool gather = DeviceGatherEnabled() && HostRegistrationEnabled();
   run({item(0, kPage), item(kPage, kPage)}, false);
   engine.AddHostGatherRegion(reinterpret_cast<void*>(host), 2 * bytes);
-  run({item(0, kPage), item(kPage, kPage)}, DeviceGatherEnabled() && HostRegistrationEnabled());
-  run({item(0, kPage)}, false);                         // One fragment takes memcpy.
-  run({item(0, kPage), item(kPage, kPage, 1)}, false);  // One fragment per device.
-  run({item(0, 128 << 10), item(128 << 10, 128 << 10)}, false);
+  run({item(0, kPage), item(kPage, kPage)}, gather);
+  run({item(0, kPage)}, false);                                  // One fragment takes memcpy.
+  run({item(0, kPage), item(kPage, kPage, 1)}, false);           // One fragment per device.
+  run({item(0, 128 << 10), item(128 << 10, 128 << 10)}, false);  // At the cutoff.
+  // Stores take the kernel the same way, in a launch of their own: a restore and
+  // a store are one fragment each, which is memcpy's case.
+  auto store = [&](size_t offset, size_t size) {
+    return TransferItem{
+        TransferRef::HostBytes(reinterpret_cast<void*>(gpu + offset), size, MemLoc::GPU, 0),
+        0,
+        TransferRef::HostBytes(reinterpret_cast<void*>(host + offset), size),
+        0,
+        size,
+        offset};
+  };
+  run({store(0, kPage), store(kPage, kPage)}, gather);
+  run({item(0, kPage), store(kPage, kPage)}, false);
+  run({store(0, 128 << 10), store(128 << 10, 128 << 10)}, false);
   engine.ClearHostGatherRegions();
   run({item(0, kPage), item(kPage, kPage)}, false);
 }

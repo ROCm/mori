@@ -421,6 +421,14 @@ inline int DeviceFor(const TransferPlan& plan) {
   return -1;
 }
 
+// Whether all of [ptr, ptr + bytes) lies inside `piece`; never for an empty one.
+inline bool SegmentInPiece(const HostDevicePiece& piece, const char* ptr, size_t bytes) {
+  const char* base = static_cast<const char*>(piece.host_base);
+  if (base == nullptr || ptr < base) return false;
+  const size_t offset = static_cast<size_t>(ptr - base);
+  return offset <= piece.bytes && bytes <= piece.bytes - offset;
+}
+
 // Every plan this engine produces is executed before Submit returns, so the
 // handle only has to replay the outcome.  (Same shape as LocalCopyEngine's;
 // kept file-local in both because it is an implementation detail of "this
@@ -739,12 +747,11 @@ void HbmCopyEngine::Prewarm(size_t gather_streams_per_device) {
 // is one (src base, dst base) pair, so a caller reading three ranges into three
 // separate GPU allocations produces three single-segment plans — nothing to
 // gather within any of them, while together they are exactly the scattered
-// small-fragment batch the kernel wins on.  Direction does not partition the
-// buckets either: once the host side is registered both endpoints are
-// dereferenceable from the device, so one kernel can carry H2D and D2H
-// fragments at once.  D2D joins the same bucket with nothing to register: both
-// of its endpoints are device addresses already, and between two GPUs peer
-// access lets the destination's kernel read the source's.
+// small-fragment batch the kernel wins on.  The kind of copy partitions the
+// buckets too: restores, stores and copies between GPU buffers each take a
+// launch of their own, so a store never rides in a restore's launch.  D2D needs
+// nothing registered: both of its endpoints are device addresses already, and
+// between two GPUs peer access lets the destination's kernel read the source's.
 //
 // Never reports a plan it did not fully complete.  Anything declined or failed
 // is left for the hipMemcpy loop, which reaches the same result whether or not
@@ -803,16 +810,12 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     std::vector<DeviceGatherFragment> fragments;
     std::vector<size_t> plan_indices;
     size_t total_bytes = 0;
-    // Debug-only shape.  A bucket may legitimately mix directions: every
-    // endpoint in it is device-dereferenceable, so one kernel can carry H2D,
-    // D2H and D2D fragments at once.
+    // Debug-only shape.
     size_t min_fragment = std::numeric_limits<size_t>::max();
     size_t max_fragment = 0;
-    size_t h2d_fragments = 0;
-    size_t d2h_fragments = 0;
-    size_t d2d_fragments = 0;
   };
-  std::map<int, Bucket> buckets;
+  // Restores sort first, so within one Submit they launch ahead of stores.
+  std::map<std::pair<int, GatherClass>, Bucket> buckets;
 
   for (size_t p = 0; p < plans.size(); ++p) {
     const auto& plan = plans[p];
@@ -857,6 +860,10 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     fragments.reserve(plan.sizes.size());
     size_t plan_bytes = 0;
     bool eligible = true;
+    // The registered piece the previous segment's host side lay in. The builder
+    // never lets a segment cross a piece, so a plan's segments share a few
+    // pieces at most, and a lookup takes the regions' lock to scan them.
+    HostDevicePiece piece;
     for (size_t i = 0; i < plan.sizes.size() && eligible; ++i) {
       const void* fragment_src = src + plan.src_offsets[i];
       void* fragment_dst = dst + plan.dst_offsets[i];
@@ -865,15 +872,18 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
         plan_bytes += plan.sizes[i];
         continue;
       }
-      const void* host_side = host_is_src ? fragment_src : fragment_dst;
+      const char* host_side = static_cast<const char*>(host_is_src ? fragment_src : fragment_dst);
       // A kernel cannot dereference plain mmap memory — it faults the GPU — so
       // an uncovered host side disqualifies the whole plan. Nor can it use the
       // host address: only the host side is replaced by its per-device alias.
-      void* const host_alias = HostRegionDeviceAddress(host_side, plan.sizes[i], device_id);
-      if (host_alias == nullptr) {
+      if (!SegmentInPiece(piece, host_side, plan.sizes[i]) &&
+          !(HostRegionDevicePiece(host_side, device_id, &piece) &&
+            SegmentInPiece(piece, host_side, plan.sizes[i]))) {
         eligible = false;
         break;
       }
+      void* const host_alias = static_cast<char*>(piece.device_base) +
+                               (host_side - static_cast<const char*>(piece.host_base));
       if (host_is_src) {
         fragments.push_back({host_alias, fragment_dst, plan.sizes[i]});
       } else {
@@ -890,30 +900,29 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
       continue;
     }
 
-    auto& bucket = buckets[device_id];
+    const GatherClass gather_class = device_to_device ? GatherClass::kDeviceCopy
+                                     : host_is_src    ? GatherClass::kRestore
+                                                      : GatherClass::kStore;
+    auto& bucket = buckets[{device_id, gather_class}];
     for (const auto& fragment : fragments) {
       bucket.min_fragment = std::min(bucket.min_fragment, fragment.bytes);
       bucket.max_fragment = std::max(bucket.max_fragment, fragment.bytes);
     }
-    (device_to_device ? bucket.d2d_fragments
-     : host_is_src    ? bucket.h2d_fragments
-                      : bucket.d2h_fragments) += fragments.size();
     bucket.fragments.insert(bucket.fragments.end(), fragments.begin(), fragments.end());
     bucket.plan_indices.push_back(p);
     bucket.total_bytes += plan_bytes;
   }
 
   const bool debug = DebugEnabled();
-  for (auto& [device_id, bucket] : buckets) {
+  for (auto& [key, bucket] : buckets) {
+    const int device_id = key.first;
+    const GatherClass gather_class = key.second;
     // Bound to a plain reference first: capturing the structured binding
     // `bucket` directly is a C++20 extension and warns under this build.
     auto& bucket_plans = bucket.plan_indices;
     auto note_bucket = [&bucket_plans, &note](GatherSkip reason) {
       for (size_t p : bucket_plans) note(p, reason);
     };
-    // One fragment is a plain hipMemcpy's best case; above the threshold the
-    // copy engine wins because a single large async copy amortizes its own
-    // submission.
     if (bucket.fragments.size() < 2) {
       note_bucket(GatherSkip::kTooFewFragments);
       continue;
@@ -964,12 +973,15 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     Stats().Record(CopyPath::kGather, bucket.fragments.size(), bytes, seconds);
     note_bucket(GatherSkip::kTaken);
     if (!DebugSampleThisCall()) continue;
+    const size_t segs = bucket.fragments.size();
     MORI_UMBP_INFO(
         "[HbmCopyEngine][dbg] path=gather dev={} plans={} segs={} h2d={} d2h={} d2d={} bytes={} "
         "seg_min={} seg_mean={} seg_max={} seconds={:.6f} GiBps={:.3f}",
-        device_id, bucket.plan_indices.size(), bucket.fragments.size(), bucket.h2d_fragments,
-        bucket.d2h_fragments, bucket.d2d_fragments, bucket.total_bytes, bucket.min_fragment,
-        bucket.total_bytes / bucket.fragments.size(), bucket.max_fragment, seconds,
+        device_id, bucket.plan_indices.size(), segs,
+        gather_class == GatherClass::kRestore ? segs : 0,
+        gather_class == GatherClass::kStore ? segs : 0,
+        gather_class == GatherClass::kDeviceCopy ? segs : 0, bucket.total_bytes,
+        bucket.min_fragment, bucket.total_bytes / segs, bucket.max_fragment, seconds,
         GiBps(bytes, seconds));
     for (size_t p : bucket.plan_indices) LogPlanGeometry("gather", p, plans[p], device_id);
   }
