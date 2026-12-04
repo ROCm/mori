@@ -75,9 +75,11 @@ namespace core {
 struct RdmaEndpointDevice;  // ccoIbgdaContext::endpoints (pointer)
 }  // namespace core
 }  // namespace mori
-// Opaque HIP typedef, replicated so ccoComm can name it without the ROCm header.
+// Opaque HIP typedefs, replicated so ccoComm can name them without the ROCm header.
 struct ihipMemGenericAllocationHandle;
 typedef struct ihipMemGenericAllocationHandle* hipMemGenericAllocationHandle_t;
+struct ihipStream_t;
+typedef struct ihipStream_t* hipStream_t;
 // Fabric handle — 64-byte opaque token for cross-process sharing.
 // Intentionally a separate type from hipMemFabricHandle_compat_t (hip_compat.hpp)
 // so this header stays self-contained; the two are layout-compatible and
@@ -414,6 +416,10 @@ struct ccoProxyContext {
   int32_t connType;
   uint64_t engineId;  // host-only: comm->proxyEngines key, 0 = none
 };
+
+// Bump on any change to ccoDevComm or a struct it embeds. The C ABI reports it,
+// so device code built apart from the host library can check that both agree.
+static constexpr uint32_t CCO_DEV_COMM_LAYOUT_VERSION = 1;
 
 struct ccoDevComm {
   // World / topology
@@ -929,9 +935,10 @@ struct ccoComm {
   application::BootstrapNetwork* bootNet{nullptr};
   application::Context* ctx{nullptr};
 
-  // rank 0's pid, gathered via Allgather. Disambiguates LocalBootstrap socket
-  // paths across independent comm groups in the same process tree.
+  // rank 0's (pid, per-process comm count): unique per comm, names LocalBootstrap sockets.
   int64_t groupId{0};
+  // Count of ccoWindowRegister calls. Collective, so equal on every rank, unlike slot offsets.
+  uint64_t windowSeq{0};
 
   // Local HIP device this comm is bound to. Cached at CommCreate so we
   // don't call hipGetDevice() on the hot path (per-MemAlloc / per-Window).
@@ -990,6 +997,8 @@ struct ccoComm {
       ccoFabricHandle_t fabricHandle;
     };
     bool isFabric{false};
+    // False when the runtime closes shareFd itself at the last hipMemRelease.
+    bool ownsShareFd{true};
     size_t slotOffset{0};
     size_t size{0};
     // Key pointer minus the mapping start: nonzero only for an import from inside an allocation.
@@ -1117,6 +1126,11 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* win);
 // WindowRegister(ptr)); *localPtr returns the flat-VA alias.
 int ccoWindowRegister(ccoComm* comm, void* externalPtr, size_t size, ccoWindow_t* win,
                       void** localPtr);
+// B and C with the window's device-side setup (a few small uploads) issued on `stream` and
+// waited for there. The overloads without a stream use the null stream.
+int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, hipStream_t stream, ccoWindow_t* win);
+int ccoWindowRegister(ccoComm* comm, void* externalPtr, size_t size, hipStream_t stream,
+                      ccoWindow_t* win, void** localPtr);
 // Teardown order: WindowDeregister → MemFree (if using separate alloc)
 int ccoWindowDeregister(ccoComm* comm, ccoWindow_t win);
 

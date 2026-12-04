@@ -49,8 +49,8 @@ class SdmaQueue {
  public:
   // hsakmtNodeId is libhsakmt's node id, not the sysfs one (see connect()).
   SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId);
-  // Like the constructor, but null with `*status` set when KFD refuses the queue
-  // (e.g. the engine has no free slot) instead of exiting.
+  // Throws when the queue cannot be set up. tryCreate returns null with `*status`
+  // set when KFD refuses the queue (e.g. the engine has no free slot) instead.
   static std::unique_ptr<SdmaQueue> tryCreate(uint32_t hsakmtNodeId, uint32_t engineId,
                                               HSAKMT_STATUS* status);
   ~SdmaQueue();
@@ -67,6 +67,8 @@ class SdmaQueue {
  private:
   SdmaQueue() = default;
   void initDeviceHandle();
+  // Frees whatever the queue holds; logs failures instead of throwing.
+  void release();
 
   uint64_t* cachedWptr_ = nullptr;
   uint64_t* committedWptr_ = nullptr;

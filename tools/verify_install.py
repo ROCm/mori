@@ -59,6 +59,8 @@ _REQUIRED_EXTENSIONS = ("mori/cco/cco",)
 # storage backends, none of which a plain ROCm host has. Every other mori .so backs
 # mori.ops/io/shmem/cco, which must import without them.
 _UMBP_PYBINDS = "libmori_umbp_pybinds.so"
+# A shared library by name: lib.so, or a versioned lib.so.1.
+_SHARED_LIB = re.compile(r"\.so(\.[0-9]+)*$")
 _UMBP_ONLY_DEPS = (
     "libgrpc",
     "libgpr",
@@ -118,6 +120,9 @@ def _check_no_umbp_deps(where: str, libs: dict) -> None:
     for lib, data in sorted(libs.items()):
         if os.path.basename(lib) == _UMBP_PYBINDS:
             continue
+        # libmori_cco.so is a linker script naming libmori_cco.so.1, which is checked itself.
+        if not data.startswith(b"\x7fELF") and data.lstrip().startswith(b"INPUT("):
+            continue
         try:
             needed = _elf_needed(data)
         except (struct.error, ValueError, IndexError):
@@ -140,7 +145,7 @@ def check_wheel(path: str) -> None:
         libs = {
             m: zf.read(m)
             for m in members
-            if m.startswith("mori/") and m.endswith(".so")
+            if m.startswith("mori/") and _SHARED_LIB.search(m)
         }
         texts = {
             m: zf.read(m).decode()
@@ -385,7 +390,7 @@ def check_install() -> None:
     libs = {}
     for root, _, files in os.walk(pkg):
         for f in files:
-            if f.endswith(".so"):
+            if _SHARED_LIB.search(f):
                 with open(os.path.join(root, f), "rb") as fh:
                     libs[os.path.relpath(os.path.join(root, f), pkg)] = fh.read()
     _check_no_umbp_deps(pkg, libs)
