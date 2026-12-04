@@ -23,6 +23,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -617,6 +618,16 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
       std::vector<std::string> keys(request->keys().begin(), request->keys().end());
       auto found = store_.BatchExistsBlock(keys);
       for (bool b : found) response->add_found(b);
+      if (metrics_ != nullptr) {
+        metrics_->addCounter(MORI_UMBP_METRIC_BATCH_LOOKUP_TOTAL,
+                             MORI_UMBP_METRIC_BATCH_LOOKUP_TOTAL_HELP);
+        metrics_->addCounter(MORI_UMBP_METRIC_BATCH_LOOKUP_KEYS_TOTAL,
+                             MORI_UMBP_METRIC_BATCH_LOOKUP_KEYS_TOTAL_HELP,
+                             static_cast<double>(keys.size()));
+        metrics_->addCounter(MORI_UMBP_METRIC_BATCH_LOOKUP_FOUND_TOTAL,
+                             MORI_UMBP_METRIC_BATCH_LOOKUP_FOUND_TOTAL_HELP,
+                             static_cast<double>(std::count(found.begin(), found.end(), true)));
+      }
       return grpc::Status::OK;
     });
   }

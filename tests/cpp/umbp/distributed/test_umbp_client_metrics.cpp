@@ -361,6 +361,103 @@ static double ParseMetricValue(const std::string& body, const std::string& name,
   return -1.0;
 }
 
+// BatchLookup only needs registration and heartbeat metadata: no PoolClient,
+// GPU buffers, or data-plane transport is needed to exercise the real handler.
+class BatchLookupMetricsTest : public ::testing::TestWithParam<bool> {
+ protected:
+  void SetUp() override {
+    metrics_port_ = GetParam() ? AllocPort() : 0;
+    MasterServerConfig config;
+    config.listen_address = "127.0.0.1:0";
+    config.metrics_port = metrics_port_;
+    master_ = std::make_unique<MasterServer>(std::move(config));
+    server_thread_ = std::thread([this] {
+      try {
+        master_->Run();
+      } catch (...) {
+        run_failed_.store(true);
+      }
+    });
+    for (int i = 0; i < 500 && master_->GetBoundPort() == 0 && !run_failed_.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_FALSE(run_failed_.load());
+    ASSERT_NE(master_->GetBoundPort(), 0);
+    stub_ = ::umbp::UMBPMaster::NewStub(
+        grpc::CreateChannel("127.0.0.1:" + std::to_string(master_->GetBoundPort()),
+                            grpc::InsecureChannelCredentials()));
+
+    ::umbp::RegisterClientRequest registration;
+    registration.set_node_id("lookup-metrics");
+    registration.set_node_address("127.0.0.1");
+    ::umbp::RegisterClientResponse registered;
+    grpc::ClientContext register_context;
+    register_context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    ASSERT_TRUE(stub_->RegisterClient(&register_context, registration, &registered).ok());
+
+    // Publish the index entries through the authoritative full-sync heartbeat.
+    ::umbp::HeartbeatRequest heartbeat;
+    heartbeat.set_node_id("lookup-metrics");
+    heartbeat.set_is_full_sync(true);
+    auto* bundle = heartbeat.add_bundles();
+    for (const auto& key : {"present-a", "present-b"}) {
+      auto* event = bundle->add_events();
+      event->set_kind(::umbp::KvEvent::ADD);
+      event->set_key(key);
+      event->set_tier(::umbp::TIER_DRAM);
+      event->set_size(4096);
+    }
+    ::umbp::HeartbeatResponse heartbeated;
+    grpc::ClientContext heartbeat_context;
+    heartbeat_context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    ASSERT_TRUE(stub_->Heartbeat(&heartbeat_context, heartbeat, &heartbeated).ok());
+    ASSERT_EQ(heartbeated.status(), ::umbp::CLIENT_STATUS_ALIVE);
+  }
+
+  void TearDown() override {
+    if (master_) master_->Shutdown();
+    if (server_thread_.joinable()) server_thread_.join();
+  }
+
+  uint16_t metrics_port_ = 0;
+  std::unique_ptr<MasterServer> master_;
+  std::thread server_thread_;
+  std::atomic<bool> run_failed_{false};
+  std::unique_ptr<::umbp::UMBPMaster::Stub> stub_;
+};
+
+TEST_P(BatchLookupMetricsTest, CountsSuccessfulCallsKeysAndFoundEntries) {
+  const std::vector<std::vector<std::string>> queries = {{},
+                                                         {"present-a", "present-b"},
+                                                         {"present-a", "missing"},
+                                                         {"missing-a", "missing-b"},
+                                                         {"present-a", "present-a", "missing"}};
+  const std::vector<std::vector<bool>> expected = {
+      {}, {true, true}, {true, false}, {false, false}, {true, true, false}};
+  const std::vector<double> key_totals = {0, 2, 4, 6, 9};
+  const std::vector<double> found_totals = {0, 2, 3, 3, 5};
+  for (size_t i = 0; i < queries.size(); ++i) {
+    SCOPED_TRACE(i);
+    ::umbp::BatchLookupRequest request;
+    request.set_node_id("lookup-metrics");
+    for (const auto& key : queries[i]) request.add_keys(key);
+    ::umbp::BatchLookupResponse response;
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    const auto status = stub_->BatchLookup(&context, request, &response);
+    ASSERT_TRUE(status.ok()) << status.error_message();  // Misses are not RPC errors.
+    EXPECT_EQ(std::vector<bool>(response.found().begin(), response.found().end()), expected[i]);
+    if (GetParam()) {
+      const auto body = FetchPrometheusMetrics(metrics_port_);
+      EXPECT_EQ(ParseMetricValue(body, "mori_umbp_batch_lookup_total", ""), i + 1);
+      EXPECT_EQ(ParseMetricValue(body, "mori_umbp_batch_lookup_keys_total", ""), key_totals[i]);
+      EXPECT_EQ(ParseMetricValue(body, "mori_umbp_batch_lookup_found_total", ""), found_totals[i]);
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(MetricsEnabledAndDisabled, BatchLookupMetricsTest, ::testing::Bool());
+
 constexpr size_t kLocalPageSize = 4096;
 constexpr size_t kLocalBufSize = 8 << 20;
 

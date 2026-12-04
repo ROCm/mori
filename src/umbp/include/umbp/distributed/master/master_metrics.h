@@ -261,6 +261,20 @@
 #define MORI_UMBP_METRIC_CLIENT_REMOTE_GET_DROPPED_TOTAL_HELP \
   "Remote reads returned as misses because the copy could not be confirmed after the read"
 
+// --- Master BatchLookup counters ------------------------------------------
+// Counts query entries, including duplicates. Misses are successful lookups.
+
+#define MORI_UMBP_METRIC_BATCH_LOOKUP_TOTAL "mori_umbp_batch_lookup_total"
+#define MORI_UMBP_METRIC_BATCH_LOOKUP_TOTAL_HELP "Successfully completed BatchLookup RPC calls"
+
+#define MORI_UMBP_METRIC_BATCH_LOOKUP_KEYS_TOTAL "mori_umbp_batch_lookup_keys_total"
+#define MORI_UMBP_METRIC_BATCH_LOOKUP_KEYS_TOTAL_HELP \
+  "Key entries queried by successfully completed BatchLookup RPC calls"
+
+#define MORI_UMBP_METRIC_BATCH_LOOKUP_FOUND_TOTAL "mori_umbp_batch_lookup_found_total"
+#define MORI_UMBP_METRIC_BATCH_LOOKUP_FOUND_TOTAL_HELP \
+  "Key entries found by successfully completed BatchLookup RPC calls"
+
 // --- Heartbeat / event-shipping counters (master-as-advisor) ----------------
 
 #define MORI_UMBP_METRIC_HEARTBEAT_EVENTS_APPLIED_TOTAL "mori_umbp_heartbeat_events_applied_total"
