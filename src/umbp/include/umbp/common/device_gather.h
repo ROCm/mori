@@ -47,8 +47,9 @@ struct DeviceGatherFragment {
 // A kernel is insensitive to both: measured ~0.57 us per fragment, and flat
 // across fragment sizes from 8 KiB to 221 KiB.
 //
-// Only worth it below roughly 128 KiB per fragment. Above that the copy engine
-// wins, because one large hipMemcpyAsync already amortizes its submission.
+// Its waves take compute units from whatever else the GPU runs, which a copy
+// engine never does; which plans take it is HbmCopyEngine's route table
+// (ChooseCopyRoute in plan_builder.h).
 //
 // A host side must be inside a HostTierRegistration-covered range: a kernel
 // cannot dereference plain mmap memory at all, it faults. Fragments are copied

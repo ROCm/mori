@@ -44,6 +44,7 @@
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/env_time.h"
 #include "umbp/common/fd_limit.h"
+#include "umbp/common/hsa_batch_copy.h"
 #include "umbp/distributed/transfer/hbm_copy_engine.h"
 #include "umbp/standalone/ipc.h"
 #include "umbp/standalone/standalone_server.h"
@@ -291,6 +292,14 @@ bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
 }  // namespace
 
 int main(int argc, char** argv) {
+  // The SDMA batch copy (UMBP_HBM_COPY_HSA) needs ROCr's linear back-to-back
+  // mode, which ROCr reads once when it initialises: this has to run before the
+  // process makes its first HIP call.  The engine decides by the same test, so
+  // ROCr is not left in that mode when the batch copy is off.
+  if (mori::umbp::HsaBatchCopyRequested()) {
+    ::setenv("HSA_SDMA_LINEAR_B2B", "1", /*overwrite=*/0);
+  }
+
   // Backend and GPU initialization create threads. They must inherit the mask
   // so SIGTERM reaches the waiter and shutdown can withdraw Indexer residency.
   sigset_t signal_set;

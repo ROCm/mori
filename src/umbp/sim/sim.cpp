@@ -452,16 +452,18 @@ std::optional<SimTransferEngine::Reservation> SimTransferEngine::Reserve(
       gather[device].copies[path] += plan_copies;
     }
   }
-  // Real HBM gathers eligible plans per device, including both H2D and D2H.
+  // Real HBM gathers the plans its route table sends to the kernel per device
+  // and kind: restores (H2D) and stores (D2H) each take a launch of their own.
+  // The simulator models no batch copies.
   bool eligible_gather = false;
   for (const auto& [device, bucket] : gather) {
-    const auto total_bytes = bucket.bytes[1] + bucket.bytes[2];
-    const size_t total_copies = bucket.copies[1] + bucket.copies[2];
-    if (total_bytes > std::numeric_limits<size_t>::max() ||
-        !GatherShapeEligible(total_copies, static_cast<size_t>(total_bytes)))
-      continue;
-    eligible_gather = true;
     for (size_t path : {1, 2}) {
+      if (bucket.bytes[path] > std::numeric_limits<size_t>::max() || bucket.copies[path] < 2 ||
+          ChooseCopyRoute(path == 1 ? CopyKind::kRestore : CopyKind::kStore, bucket.copies[path],
+                          static_cast<size_t>(bucket.bytes[path]),
+                          CopyBatches{}) != CopyRoute::kGatherKernel)
+        continue;
+      eligible_gather = true;
       const size_t variant = path + 7;
       if (!paths_[variant]) continue;  // Old profiles retain their original curve.
       bytes[path] -= bucket.bytes[path];
