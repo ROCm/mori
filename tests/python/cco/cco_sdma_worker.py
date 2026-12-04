@@ -1,0 +1,210 @@
+# Copyright © Advanced Micro Devices, Inc. All rights reserved.
+#
+# MIT License
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""Ranks for ``test_cco_sdma.py``: rank 0 prints one ``RESULT_JSON`` line per case."""
+
+import json
+import os
+from unittest import mock
+
+import torch
+import torch.distributed as dist
+from mori.cco import Communicator, UniqueId
+from mori.ops.cco_sdma import (
+    RS_DTYPES,
+    CcoSdmaInbox,
+    CcoSdmaReduceScatter,
+)
+
+CAPACITY = 4 << 20
+SHARD_BYTES = (16, (64 << 10) + 16, CAPACITY)
+GRAPH_EPOCHS = 10
+
+
+def _rs_input(rank, world, n, dtype, salt):
+    """Small integers, so the sum over ranks is exact in every dtype."""
+    idx = torch.arange(world * n, device="cuda").view(world, n)
+    return ((idx * 7 + rank * 3 + salt) % 13 - 6).to(dtype)
+
+
+def _rs_want(rank, world, n, dtype, salt):
+    total = sum(_rs_input(r, world, n, torch.float32, salt)[rank] for r in range(world))
+    return total.view(1, n).to(dtype)
+
+
+def case_setup_fault(comm, stream, agree):
+    """Fail after all ranks have opened their peer IPC handles and voted."""
+    baseline = len(comm._resources)
+    last = comm.rank == comm.nranks - 1
+    expected = "injected" if last else "CCO SDMA setup failed on another rank"
+
+    def fail(self, queues):
+        raise RuntimeError("injected")
+
+    with mock.patch.object(CcoSdmaInbox, "_init", fail if last else CcoSdmaInbox._init):
+        try:
+            with CcoSdmaInbox(comm, CAPACITY, agree=agree, stream=stream):
+                raise AssertionError("setup unexpectedly succeeded")
+        except RuntimeError as exc:
+            assert str(exc) == expected, str(exc)
+    assert len(comm._resources) == baseline
+    assert comm.is_valid
+    return {"ok": True}
+
+
+def case_validation(rs, stream):
+    """Bad buffers raise before a launch: the cases after this one still pair up."""
+    world, rank = rs.inbox.world_size, rs.inbox.rank
+    good = torch.zeros(world, 4, device="cuda")
+    bad = [
+        lambda: rs.reduce_scatter(torch.zeros(2, 4, device="cuda"), good),
+        lambda: rs.reduce_scatter(good[rank].view(1, 4).int(), good.int()),
+        lambda: rs.reduce_scatter(torch.zeros(1, 4), good),
+        lambda: rs.reduce_scatter(good[rank].view(1, 4), good, torch.cuda.Stream()),
+    ]
+    raised = 0
+    for call in bad:
+        try:
+            call()
+        except ValueError:
+            raised += 1
+    return {"ok": raised == len(bad), "raised": raised}
+
+
+def case_eager(rs, stream):
+    """Every dtype at one pack, an uneven size and the full capacity."""
+    world, rank = rs.inbox.world_size, rs.inbox.rank
+    bad = []
+    salt = 0
+    for nbytes in SHARD_BYTES:
+        for dtype in RS_DTYPES:
+            salt += 1
+            n = nbytes // dtype.itemsize
+            src = _rs_input(rank, world, n, dtype, salt)
+            out = torch.empty(1, n, dtype=dtype, device="cuda")
+            rs.reduce_scatter(out, src, stream)
+            stream.synchronize()
+            if not torch.equal(out, _rs_want(rank, world, n, dtype, salt)):
+                bad.append(("rs", nbytes, str(dtype)))
+    if world >= 4:
+        # Narrow BF16 accumulation rounds 256 + 1 back to 256 before cancellation.
+        value = (256.0, 1.0, -256.0)[rank] if rank < 3 else 0.0
+        src = torch.full((world, 8), value, dtype=torch.bfloat16, device="cuda")
+        out = torch.empty_like(src[:1])
+        rs.reduce_scatter(out, src, stream)
+        stream.synchronize()
+        if not torch.equal(out, torch.ones_like(out)):
+            bad.append(("rs", "BF16 FP32 accumulation"))
+    # In place: the output is the local input shard.
+    n = 4096
+    src = _rs_input(rank, world, n, torch.float32, 99)
+    rs.reduce_scatter(src[rank].view(1, n), src)
+    stream.synchronize()
+    if not torch.equal(src[rank].view(1, n), _rs_want(rank, world, n, src.dtype, 99)):
+        bad.append(("rs", "in place"))
+    return {"ok": not bad, "bad": bad}
+
+
+def case_graph(rs, stream):
+    """Capture reduce-scatter once: replayed on new data, then back to back."""
+    world, rank = rs.inbox.world_size, rs.inbox.rank
+    n = 64 << 10
+    rs_in = torch.zeros(world, n, dtype=torch.bfloat16, device="cuda")
+    rs_out = torch.zeros(1, n, dtype=torch.bfloat16, device="cuda")
+    rs_acc = torch.zeros(1, n, dtype=torch.float32, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    stream.synchronize()
+    with torch.cuda.graph(graph, stream=stream):
+        rs.reduce_scatter(rs_out, rs_in)
+        rs_acc.add_(rs_out)
+    stream.synchronize()
+
+    fresh = True
+    for salt in range(GRAPH_EPOCHS):
+        rs_in.copy_(_rs_input(rank, world, n, rs_in.dtype, salt))
+        graph.replay()
+        stream.synchronize()
+        fresh &= torch.equal(rs_out, _rs_want(rank, world, n, rs_out.dtype, salt))
+
+    # No host sync between replays: only the device credits pace the slots.
+    salt = GRAPH_EPOCHS - 1
+    rs_acc.zero_()
+    for _ in range(GRAPH_EPOCHS):
+        graph.replay()
+    stream.synchronize()
+    rs_want = _rs_want(rank, world, n, torch.float32, salt) * GRAPH_EPOCHS
+    queued = torch.equal(rs_acc, rs_want)
+    return {"ok": fresh and queued, "fresh": fresh, "queued": queued}
+
+
+def print_case(name, result):
+    per_rank = [None] * dist.get_world_size()
+    dist.all_gather_object(per_rank, result)
+    if dist.get_rank() == 0:
+        print(
+            "RESULT_JSON " + json.dumps({"case": name, "ranks": per_rank}), flush=True
+        )
+
+
+def main():
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    dist.init_process_group(backend="cpu:gloo")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    uid = [bytes(Communicator.get_unique_id()) if rank == 0 else None]
+    dist.broadcast_object_list(uid, src=0)
+    comm = Communicator.init(
+        world,
+        rank,
+        UniqueId.from_bytes(uid[0]),
+        per_rank_vmm=CcoSdmaInbox.per_rank_vmm(CAPACITY, world),
+    )
+
+    def agree(ok):
+        flag = torch.tensor([int(ok)])
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        return bool(flag.item())
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        print_case("setup_fault", case_setup_fault(comm, stream, agree))
+        inbox = CcoSdmaInbox(comm, CAPACITY, agree=agree, stream=stream)
+        rs = CcoSdmaReduceScatter(comm, inbox=inbox)
+        for name, case in [
+            ("validation", case_validation),
+            ("eager", case_eager),
+            ("graph", case_graph),
+        ]:
+            print_case(name, case(rs, stream))
+            # Every rank drains before any rank frees what the case's graphs captured.
+            stream.synchronize()
+            dist.barrier()
+        rs.close()
+        inbox.close()
+        closed_ok = comm.is_valid
+    dist.barrier()
+    comm.destroy()
+    dist.destroy_process_group()
+    if not closed_ok:
+        raise SystemExit("closing an op destroyed the communicator")
+
+
+if __name__ == "__main__":
+    main()

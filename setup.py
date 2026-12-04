@@ -349,6 +349,9 @@ def _copy_jit_sources(root_dir: Path) -> None:
 
     _copytree(root_dir / "src" / "ops" / "kernels", jit_dir / "src" / "ops" / "kernels")
     _copytree(
+        root_dir / "src" / "ops" / "cco_sdma", jit_dir / "src" / "ops" / "cco_sdma"
+    )
+    _copytree(
         root_dir / "src" / "ops" / "dispatch_combine",
         jit_dir / "src" / "ops" / "dispatch_combine",
     )
