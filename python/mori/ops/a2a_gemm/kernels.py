@@ -73,6 +73,7 @@ from flydsl.expr.typing import Int64
 
 import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
+from mori.cco.device.fusion import Segment, segment_args
 
 from mori.cco.device.flydsl.signals import (
     i32_type,
@@ -131,14 +132,6 @@ _DIAG_WAIT = "none"
 #: window is uncached -- cco's default (``CCO_UNCACHED_WINDOW``), where A's
 #: loads never hit a cached line to begin with.
 ACQUIRE_MODES = ("inv", "none")
-
-
-def _acquire(mode):
-    """``cco_system_fence`` would be a full ``__threadfence_system``, whose
-    release half writes back L2 -- dirty with this kernel's own C stores --
-    which a reader of copy-engine data has no use for."""
-    if const_expr(mode == "inv"):
-        _llvm_d.fence(_llvm_d.AtomicOrdering.acquire)
 
 
 def _post_slab(sdma, win, rank, cfg, peer, queue, *, quiet=True):
@@ -200,14 +193,6 @@ def _snapshot(sdma, base, stride, rank, cfg, src, qid):
     local_store_u32(signal_ptr(slot), now)
 
 
-def _band_target(base, stride, rank, cfg, src, chunk):
-    """The count of ``src``'s signal counter that means ``chunk`` has landed:
-    ``sig_base`` was taken by the previous call's ``barrier1`` (or ``arm``), when
-    every band of that call had landed and none of this call's could have."""
-    sig_base = signal_ptr(_lsa(base, stride, rank, cfg.sig_base_slot_off(src)))
-    return fx.Int32(local_load_u32(sig_base)) + chunk + fx.Int32(1)
-
-
 def _realtime():
     """``s_memrealtime``: a 64-bit 100 MHz clock, constant across DVFS."""
     i64 = ir.IntegerType.get_signless(64)
@@ -232,12 +217,6 @@ def _observe_bands(sdma, base, stride, rank, cfg, peer, qid, stamps):
     for c in range_constexpr(cfg.chunks):
         _spin_reach(slot, first + fx.Int32(c + 1))
         _stamp(stamps, fx.Int32(3) + peer * fx.Int32(MAX_CHUNKS) + fx.Int32(c))
-
-
-def _wait_band(sdma, base, stride, rank, cfg, src, chunk, qid):
-    """Spin until ``src``'s band ``chunk`` of this call has landed here."""
-    target = _band_target(base, stride, rank, cfg, src, chunk)
-    _spin_reach(signal_ptr(sdma.signal_slot(fx.Int32(src), qid)), target)
 
 
 def compile_a2a_gemm(
@@ -276,6 +255,10 @@ def compile_a2a_gemm(
         )
     if _timeline and not (fuse and cfg.timeline):
         raise ValueError("_timeline needs fuse=True and a cfg with timeline=True")
+    # The fused path's protocol -- the poster, the tile walk, the gates and the
+    # deferred quiet -- is the cco device bitcode's (cco_fusion_a2ag_*). The
+    # diagnostics (_timeline's stamps and band observations, _post=False,
+    # wait="none", _grid) are this kernel's own code around the hook calls.
     ws = cfg.world_size
     K = cfg.k
     KS = cfg.k_steps_per_shard
@@ -320,6 +303,18 @@ def compile_a2a_gemm(
     def waits_before(j):
         return fuse and wait == "segment" and j % KS == 0 and _src(j) != rank
 
+    # The poster's payload: send[p] into p's recv[rank], one band per put. The
+    # trailing remote signal rides on the band's last segment.
+    post_segments = segment_args(
+        Segment(
+            src=cfg.send_off,
+            src_peer=cfg.slab_bytes,
+            dst=cfg.recv_slot_off(rank),
+            chunk=cfg.chunk_bytes,
+            width=cfg.chunk_bytes,
+        )
+    )
+
     _kname = (
         f"mori_a2a_gemm_{'fused' if fuse else 'plain'}"
         f"{'' if self_from_send else '_rv'}_8w_{BLOCK_M}x{BLOCK_N}x{BLOCK_K}"
@@ -355,77 +350,82 @@ def compile_a2a_gemm(
         wbase, wstride = w_pre.base, w_pre.stride
 
         if const_expr(fuse):
-            # Built outside the branch: a runtime `if` captures its free values,
-            # and those have to be single MLIR values.
-            sdma = cco.DevComm(dev_comm).sdma()
-
-            # Every source pushes to this rank on its queue rank % sdma_queues.
+            # The protocol from the bitcode: the poster (block 0, puts with a
+            # trailing remote signal per band), then the walk with block 0 on
+            # the last tile. The gate is wait_segment's, the drain at the end.
             qid = fx.Int32(rank % sdma_queues)
-            stamps = _lsa(wbase, wstride, rank, cfg.stamp_off)
             if const_expr(_timeline):
+                # Diagnostic stamps, as the pinned copy below takes them.
+                sdma = cco.DevComm(dev_comm).sdma()
+                stamps = _lsa(wbase, wstride, rank, cfg.stamp_off)
                 if t == fx.Int32(0):
                     if tid == fx.Int32(0):
                         _stamp(stamps, 0)
-
-            # ---- the poster: block 0, one lane per peer ----
-            # (_post=False is diagnostic: no block index matches -1.)
-            if t == fx.Int32(0 if _post else -1):
-                if tid < ws:
-                    if tid != rank:
-                        # The caller wrote send with an ordinary kernel; make it
-                        # visible to the copy engine before the first put of it.
-                        raw_cco.cco_system_fence(fx.Int32(0))
-                        _post_slab(
-                            sdma,
-                            win,
-                            rank,
-                            cfg,
-                            tid,
-                            tid % fx.Int32(sdma_queues),
-                            quiet=False,
-                        )
-                        if const_expr(_timeline):
-                            if tid == fx.Int32((rank + 1) % ws):
-                                _stamp(stamps, 1)
-                            _observe_bands(
-                                sdma, wbase, wstride, rank, cfg, tid, qid, stamps
-                            )
-            # Block 0 takes the last tile, which waits for the last band
-            # regardless. Its quiet waits until after that tile: draining first
-            # put the whole transfer *and then* a full tile on the critical path
-            # (+51us at P=8, K=N=8192, whatever M).
-            tile = (t + fx.Int32(tiles - 1)) % fx.Int32(tiles)
-            block_m, block_n = split_row_major_2d(tile, nb)
+            if const_expr(_post):
+                raw_cco.cco_fusion_a2ag_post(
+                    fx.Int64(dev_comm),
+                    fx.Int64(win),
+                    fx.Int32(rank),
+                    fx.Int32(ws),
+                    fx.Int32(cfg.chunks),
+                    fx.Int32(sdma_queues),
+                    *[fx.Int64(v) for v in post_segments],
+                )
+                if const_expr(_timeline):
+                    # The poster lanes, their puts issued: stamp, then watch
+                    # this peer's bands land.
+                    if t == fx.Int32(0):
+                        if tid < ws:
+                            if tid != rank:
+                                if tid == fx.Int32((rank + 1) % ws):
+                                    _stamp(stamps, 1)
+                                _observe_bands(
+                                    sdma, wbase, wstride, rank, cfg, tid, qid, stamps
+                                )
+            t32 = fx.Int32(t)
+            block_m = fx.Int32(
+                raw_cco.cco_fusion_a2ag_tile_m(t32, fx.Int32(tiles), fx.Int32(nb))
+            )
+            block_n = fx.Int32(
+                raw_cco.cco_fusion_a2ag_tile_n(t32, fx.Int32(tiles), fx.Int32(nb))
+            )
             chunk = block_m // fx.Int32(mtpc)
-            tile_slot = fx.Int32(cfg.STAMP_FIXED) + tile * fx.Int32(2)
             if const_expr(_timeline):
+                tile_slot = fx.Int32(cfg.STAMP_FIXED) + (
+                    block_m * fx.Int32(nb) + block_n
+                ) * fx.Int32(2)
                 if tid == fx.Int32(0):
                     _stamp(stamps, tile_slot)
             if const_expr(wait == "tile"):
-                if tid == fx.Int32(0):
-                    for j in range_constexpr(1, ws):
-                        _wait_band(
-                            sdma,
-                            wbase,
-                            wstride,
-                            rank,
-                            cfg,
-                            (rank + j) % ws,
-                            chunk,
-                            qid,
-                        )
-                    _acquire(acquire)
-                fgpu.barrier()
+                # The gate per tile, before the mainloop: every peer's band for
+                # this tile's rows (block-cooperative).
+                raw_cco.cco_fusion_a2ag_wait_tile(
+                    fx.Int64(dev_comm),
+                    fx.Int64(win),
+                    fx.Int32(rank),
+                    fx.Int32(ws),
+                    chunk,
+                    qid,
+                    fx.Int64(cfg.sig_base_off),
+                    fx.Int32(1 if acquire == "inv" else 0),
+                )
         else:
             block_m, block_n = split_row_major_2d(t, nb)
 
         def wait_segment(j):
             """Every wave, before its first A load of step ``j``'s segment."""
             if const_expr(waits_before(j)):
-                _wait_band(sdma, wbase, wstride, rank, cfg, _src(j), chunk, qid)
-                # Acquire: the bytes were written by a peer's copy engine, and
-                # this CU may still hold the previous call's lines.
-                _acquire(acquire)
+                # Wave-level: every wave runs it, no barrier inside.
+                raw_cco.cco_fusion_a2ag_wait_band(
+                    fx.Int64(dev_comm),
+                    fx.Int64(win),
+                    fx.Int32(rank),
+                    fx.Int32(_src(j)),
+                    chunk,
+                    qid,
+                    fx.Int64(cfg.sig_base_off),
+                    fx.Int32(1 if acquire == "inv" else 0),
+                )
 
         # ---- the 8-wave fp8 GEMM, as in gemm_ar/kernels_fused.py (ptpc) ----
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
@@ -584,13 +584,19 @@ def compile_a2a_gemm(
             if const_expr(_timeline):
                 if tid == fx.Int32(0):
                     _stamp(stamps, tile_slot + fx.Int32(1))
-            if t == fx.Int32(0 if _post else -1):
-                if tid < ws:
-                    if tid != rank:
-                        sdma.quiet_queue(tid, tid % fx.Int32(sdma_queues))
-                        if const_expr(_timeline):
-                            if tid == fx.Int32((rank + 1) % ws):
-                                _stamp(stamps, 2)
+            if const_expr(_post):
+                raw_cco.cco_fusion_a2ag_drain(
+                    fx.Int64(dev_comm),
+                    fx.Int32(rank),
+                    fx.Int32(ws),
+                    fx.Int32(sdma_queues),
+                )
+                if const_expr(_timeline):
+                    if t == fx.Int32(0):
+                        if tid < ws:
+                            if tid != rank:
+                                if tid == fx.Int32((rank + 1) % ws):
+                                    _stamp(stamps, 2)
 
     @flyc.jit
     def launch(

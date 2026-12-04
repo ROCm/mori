@@ -36,6 +36,7 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    GEMM + all-gather <fused-gemm-ag>
    All-gather + GEMM <fused-ag-gemm>
    All-to-all + GEMM <fused-a2a-gemm>
+   Attaching your own GEMM <fused-hooks>
    Tests and benchmarks <fused-tests-and-benchmarks>
 
 .. toctree::

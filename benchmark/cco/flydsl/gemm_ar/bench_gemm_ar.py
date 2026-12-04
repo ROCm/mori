@@ -355,6 +355,32 @@ def run(args) -> int:
     # kernel already runs at ~254 with zero spill, so the tile has to halve.
     if not args.block_m:
         args.block_m = 128 if args.quant == "blockscale" else 256
+    # The Triton GEMMs: kernels_triton_bf16 for --quant bf16, kernels_triton_fp8
+    # (one per fp8 --quant, BF16 C through the SDMA scatter, the FlyDSL kernel's
+    # tail options) for the rest.
+    use_triton = args.gemm_impl == "triton"
+    triton_fp8 = use_triton and args.quant != "bf16"
+    if args.triton_order != "hook" and not triton_fp8:
+        raise SystemExit("--triton-order is for --gemm-impl triton with an fp8 --quant")
+    if use_triton and (args.mode == "fused-lsa" or args.scatter_dtype == "fp8"):
+        raise SystemExit(
+            "the Triton GEMMs store BF16 C for the SDMA scatter: no fused-lsa, "
+            "no fp8 scatter wire"
+        )
+    triton_cfg = None
+    if use_triton:
+        # The Triton GEMM runs its tuned tile for the shape; the chunk count below
+        # is in units of its BLOCK_SIZE_M, so take that before computing it.
+        if triton_fp8:
+            from mori.ops.gemm_ar.kernels_triton_fp8 import fp8_config
+
+            triton_cfg = fp8_config(args.quant, args.m, args.n, args.k)
+        else:
+            from mori.ops.gemm_ar.kernels_triton_bf16 import bf16_config
+
+            triton_cfg = bf16_config(args.m, args.n, args.k)
+        args.block_m = triton_cfg["BLOCK_SIZE_M"]
+        args.block_n = triton_cfg["BLOCK_SIZE_N"]
     if args.quant == "bf16" and args.mode == "fused-lsa":
         raise ValueError(
             "--quant bf16 supports gemm-only, split-sdma, fused-sdma, split-lsa"
@@ -417,8 +443,9 @@ def run(args) -> int:
     cfg.validate()
 
     a, b, sa, sb = make_operands(rank, args.m, args.n, args.k, args.quant)
-    # The BF16 GEMM reads a plain row-major [N, K] B; only fp8's is preshuffled.
-    b_shuf = b if args.quant == "bf16" else preshuffle_b(b)
+    # The BF16 GEMM and the Triton ones read a plain row-major [N, K] B; only the
+    # FlyDSL fp8 kernel's is preshuffled.
+    b_shuf = b if args.quant == "bf16" or use_triton else preshuffle_b(b)
 
     vmm = max(4 * cfg.window_bytes + VMM_SLACK, VMM_SLACK)
     result = None
@@ -459,7 +486,45 @@ def run(args) -> int:
             reqs.sdma_queue_count = args.sdma_queues
         dc = comm.create_dev_comm(reqs)
 
-        if args.quant == "bf16":
+        if triton_fp8:
+            # The Triton fp8 GEMM for this --quant, on the hooks; the FlyDSL
+            # kernel's tail options.
+            from mori.ops.gemm_ar.kernels_triton_fp8 import (
+                compile_triton_gemm_scatter_fp8,
+            )
+
+            gemm = compile_triton_gemm_scatter_fp8(
+                cfg,
+                rank,
+                K=args.k,
+                quant=args.quant,
+                sdma_queues=args.sdma_queues,
+                fuse=fused,
+                emit_put=not args.no_put,
+                config=triton_cfg,
+                order=args.triton_order,
+                chunk_bands=args.chunk_bands,
+                relaxed_rows=args.relaxed_rows,
+                pipe_groups=args.pipe_groups,
+                atomic_order=args.atomic,
+            )
+        elif use_triton:
+            # The Triton BF16 GEMM, on the hooks: the tile walk and the tail from
+            # the same bitcode as the FlyDSL kernel's.
+            from mori.ops.gemm_ar.kernels_triton_bf16 import (
+                compile_triton_gemm_scatter_bf16,
+            )
+
+            gemm = compile_triton_gemm_scatter_bf16(
+                cfg,
+                rank,
+                K=args.k,
+                sdma_queues=args.sdma_queues,
+                fuse=fused,
+                emit_put=not args.no_put,
+                config=triton_cfg,
+            )
+        elif args.quant == "bf16":
             gemm = compile_fused_gemm_scatter_bf16(
                 cfg,
                 rank,
@@ -508,7 +573,7 @@ def run(args) -> int:
                 relaxed_rows=args.relaxed_rows,
                 pipe_groups=args.pipe_groups,
             )
-        if not args.raw_jit:
+        if not args.raw_jit and not use_triton:
             gemm = _PinnedLaunch(gemm)
         # The BF16 kernel takes int16 views (an int8 one would describe twice
         # as many bf16 elements as exist); fp8 takes int8.
@@ -523,7 +588,11 @@ def run(args) -> int:
         # consumes), so its physical order is sa.t(); passing the 2-D
         # non-contiguous view through DLPack would give the kernel the wrong
         # strides.
-        if args.quant == "bf16":
+        if triton_fp8:
+            # The Triton kernels read the scales through their strides, in the
+            # shapes make_operands built.
+            sa_arg, sb_arg = sa, sb
+        elif args.quant == "bf16":
             # Accepted and unread by the BF16 kernel; it keeps the fp8 signature.
             sa_arg = sb_arg = torch.zeros(1, dtype=torch.int32, device="cuda")
         elif args.quant == "blockscale":
@@ -682,6 +751,17 @@ def run(args) -> int:
                 print(f"[rank {rank}] VALIDATION FAILED relL2={rel_l2:.3e}", flush=True)
             del acc
 
+        if args.print_hash:
+            import hashlib
+
+            # One run's bytes per rank, for a bit-exact A/B between GEMM
+            # implementations of the same arithmetic (--gemm-impl).
+            digest = hashlib.sha256(
+                result_t.contiguous().view(torch.uint8).cpu().numpy().tobytes()
+            ).hexdigest()
+            tag = f"{args.mode}-{args.gemm_impl}-m{args.m}"
+            print(f"OUTHASH {tag} rank={rank} {digest}", flush=True)
+
         comm.barrier()
         elapsed_us = _median_us(once, args.warmup, args.iters, graph=not args.eager)
         comm.barrier()
@@ -705,6 +785,9 @@ def run(args) -> int:
                 "n": args.n,
                 "k": args.k,
                 "quant": args.quant,
+                "gemm_impl": args.gemm_impl,
+                "triton_order": args.triton_order if triton_fp8 else None,
+                "triton_config": triton_cfg,
                 "block_m": args.block_m,
                 "block_n": args.block_n,
                 "chunks": chunks if fused else None,
@@ -960,6 +1043,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--iters", type=int, default=51)
     p.add_argument("--eager", action="store_true")
     p.add_argument("--skip-validation", action="store_true")
+    p.add_argument(
+        "--gemm-impl",
+        choices=("flydsl", "triton"),
+        default="flydsl",
+        help="the GEMM's language; both fuse through the cco fusion hooks. flydsl: "
+        "the FlyDSL kernel (any --quant; on the fp8 wire, C and its scales go as "
+        "two segments). triton: the Triton GEMM for the --quant (bf16: "
+        "_gemm_a16_w16; ptpc: _gemm_a8w8; blockscale: _gemm_a8w8_blockscale; "
+        "mxfp8 / mxfp8_raw: _gemm_afp8wfp8 with 1x32 / 32x32 groups) and its tuned "
+        "launch configuration (--block-m/--block-n are its; unfused modes run the "
+        "kernel unchanged). The fp8 ones take --chunk-bands, --relaxed-rows (with "
+        "--triton-order own), --pipe-groups and --atomic; not the fp8 wire.",
+    )
+    p.add_argument(
+        "--triton-order",
+        choices=("hook", "own"),
+        default="hook",
+        help="--gemm-impl triton, fp8 --quant, fused: the hook's tile walk "
+        "(destination-rotated, chunk-major) or the kernel's own order (its XCD "
+        "remap and grouped walk; the tail is keyed by the tile)",
+    )
+    p.add_argument(
+        "--print-hash",
+        action="store_true",
+        help="print OUTHASH <mode>-<impl>-m<M> rank=<r> <sha256> of the result",
+    )
     p.add_argument("--json-out")
     return p
 

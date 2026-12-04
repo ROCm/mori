@@ -133,6 +133,23 @@ def _median_us(fn, warmup, iters, *, graph=True):
     return statistics.median(samples)
 
 
+def _outhash(t):
+    """sha256 of a tensor's bytes, for a bit-exact A/B of two builds."""
+    import hashlib
+
+    return hashlib.sha256(
+        t.contiguous().view(-1).view(torch.uint8).cpu().numpy().tobytes()
+    ).hexdigest()
+
+
+def _impl_tag(args):
+    """The OUTHASH tag's GEMM part: "" for the FlyDSL kernel, or the Triton one's."""
+    if args.gemm_impl == "triton":
+        own = "-own" if args.triton_order == "own" else ""
+        return f"-triton{own}{'-nogate' if args.no_gate else ''}"
+    return ""
+
+
 def run(args) -> int:
     local_rank, rank, world, uid = _setup_distributed()
     cfg = AgGemmConfig(
@@ -145,9 +162,15 @@ def run(args) -> int:
     cfg.validate()
     fused = args.mode == "fused-sdma"
     sdma = args.mode in ("split-sdma", "fused-sdma", "gemm-only")
+    use_triton = args.gemm_impl == "triton"
+    if args.no_gate and not (use_triton and fused):
+        raise SystemExit("--no-gate is the Triton fused kernel's negative control")
+    if args.triton_order != "hook" and not use_triton:
+        raise SystemExit("--triton-order is the Triton kernel's")
 
     b, sb = weight(rank, args.n, args.k)
-    b_i8 = preshuffle_b(b).contiguous().view(torch.int8).view(-1)
+    # Triton reads the weight as stored; the FlyDSL kernel through preshuffle_b.
+    b_i8 = (b if use_triton else preshuffle_b(b)).contiguous().view(torch.int8).view(-1)
     c = torch.empty(cfg.m, args.n, device="cuda", dtype=torch.bfloat16)
     c_flat = c.view(-1)
 
@@ -173,9 +196,26 @@ def run(args) -> int:
             reqs.sdma_queue_count = 1
         dc = comm.create_dev_comm(reqs)
 
-        gemm = compile_ag_gemm(
-            cfg, rank, N=args.n, fuse=fused, waves_per_eu=args.waves_per_eu
-        )
+        if use_triton:
+            # The Triton fp8 GEMM, on the hooks.
+            from mori.ops.ag_gemm.kernels_triton import compile_triton_ag_gemm
+
+            gemm = compile_triton_ag_gemm(
+                cfg,
+                rank,
+                N=args.n,
+                fuse=fused,
+                gate=not args.no_gate,
+                order=args.triton_order,
+            )
+        else:
+            gemm = compile_ag_gemm(
+                cfg,
+                rank,
+                N=args.n,
+                fuse=fused,
+                waves_per_eu=args.waves_per_eu,
+            )
         phases = build_phases(cfg, rank) if sdma else None
         # RCCL gathers out of a tensor of its own; fp8 travels as bytes.
         local_a = torch.empty(args.m, args.k, device="cuda", dtype=torch.uint8)
@@ -224,6 +264,9 @@ def run(args) -> int:
             once()
             torch.cuda.synchronize()
             comm.barrier()
+            if args.print_hash:
+                tag = f"{args.mode}{_impl_tag(args)}-m{args.m}-s{salt}"
+                print(f"OUTHASH {tag} rank={rank} {_outhash(c)}", flush=True)
             if not args.skip_validation:
                 ref = reference(world, args.m, args.k, b, sb, salt)
                 got = c.float()
@@ -277,6 +320,10 @@ def run(args) -> int:
                         flush=True,
                     )
                 del ref
+            if args.print_hash:
+                tag = f"{args.mode}{_impl_tag(args)}-m{args.m}"
+                allout = torch.cat([o.reshape(-1) for o in outs])
+                print(f"OUTHASH {tag} rank={rank} {_outhash(allout)}", flush=True)
             del outs, stage
         rel_l2 = max(rel) if rel else float("nan")
         validated = (not rel) or rel_l2 < args.tolerance
@@ -290,6 +337,9 @@ def run(args) -> int:
         if rank == 0:
             result = {
                 "mode": args.mode,
+                "gemm_impl": args.gemm_impl,
+                "gemm_config": getattr(gemm, "config", None),
+                "triton_order": args.triton_order if use_triton else None,
                 "world_size": world,
                 "m_local": args.m,
                 "n": args.n,
@@ -331,6 +381,33 @@ def build_parser():
     p.add_argument("--iters", type=int, default=51)
     p.add_argument("--eager", action="store_true")
     p.add_argument("--skip-validation", action="store_true")
+    p.add_argument(
+        "--gemm-impl",
+        choices=("flydsl", "triton"),
+        default="flydsl",
+        help="the GEMM's language; both fuse through the cco fusion hooks. flydsl: "
+        "this package's 8-wave kernel; triton: the Triton fp8 GEMM (_gemm_a8w8) "
+        "and its tuned launch configuration (unfused modes: the kernel unchanged)",
+    )
+    p.add_argument(
+        "--triton-order",
+        choices=("hook", "own"),
+        default="hook",
+        help="--gemm-impl triton, fused: walk the hook's tile order (own rows "
+        "first), or keep the kernel's own order (XCD remap, grouped); either way "
+        "each tile is gated by its row tile (cco_fusion_agg_wait_tile)",
+    )
+    p.add_argument(
+        "--no-gate",
+        action="store_true",
+        help="negative control (--gemm-impl triton, fused-sdma): drop the wait "
+        "before a remote tile; validation must fail",
+    )
+    p.add_argument(
+        "--print-hash",
+        action="store_true",
+        help="print OUTHASH <tag> rank=<r> <sha256> of the validated output",
+    )
     p.add_argument(
         "--back-to-back",
         type=int,

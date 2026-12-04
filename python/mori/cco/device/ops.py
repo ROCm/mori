@@ -280,6 +280,70 @@ _add(
     _I32,
     family="sync",
 )
+# Compute-communication fusion hooks (SDMA builds only): each fused GEMM +
+# collective op's protocol, which a GEMM in any kernel language attaches to.
+# *_tile_m / *_tile_n are tile walks (pure); the tails, posters and gates are
+# block-cooperative (every thread calls them, the tails after the C stores, the
+# gates before the first A load), except the wave-level a2ag_wait_band. A
+# payload is up to two segments of seven uint64 each (src, src_peer, dst, chunk,
+# width, height, pitch; mori.cco.device.fusion.segment_args). See the device
+# wrapper for each contract.
+_SEGS = [_U64] * 14
+for _name, _args, _pure in (
+    # GEMM + all-reduce / reduce-scatter (gemm_ar).
+    ("ar_tile_m", [_I32] * 5, True),
+    ("ar_tile_n", [_I32] * 2, True),
+    (
+        "ar_tile_done",
+        [_U64, _U64] + [_I32] * 8 + [_U64] * 2 + [_I32] * 4 + [_U64] * 2 + _SEGS,
+        False,
+    ),
+    # GEMM + all-gather (gemm_ag); credit_begin is gemm_a2a's too.
+    ("rowmajor_tile_m", [_I32, _I32], True),
+    ("rowmajor_tile_n", [_I32, _I32], True),
+    ("credit_begin", [_U64, _I32, _I32, _U64, _U64], False),
+    (
+        "ag_tile_done",
+        [_U64, _U64] + [_I32] * 5 + [_U64] * 4 + [_I32] * 7 + [_U64],
+        False,
+    ),
+    # GEMM + all-to-all (gemm_a2a): the rotated walk or a host-built order, and
+    # the tail over a chunk plan (four words of u16 sizes; chunk_plan_args).
+    ("a2a_tile_m", [_I32] * 5, True),
+    ("a2a_tile_n", [_I32] * 5, True),
+    ("sched_code", [_U64, _I32, _U64, _I32], False),
+    (
+        "a2a_tile_done",
+        [_U64, _U64]
+        + [_I32] * 5
+        + [_U64] * 4
+        + [_U64] * 8
+        + [_I32] * 4
+        + [_U64, _I32, _I32],
+        False,
+    ),
+    # All-gather + GEMM (ag_gemm).
+    ("agg_epoch", [_U64, _I32, _U64], False),
+    ("agg_post", [_U64, _U64] + [_I32] * 4 + [_U64, _I32, _I32] + _SEGS, False),
+    ("agg_tile_m", [_I32] * 7, True),
+    ("agg_tile_n", [_I32] * 3, True),
+    ("agg_wait_tile", [_U64] + [_I32] * 5 + [_U64, _I32], False),
+    # All-to-all + GEMM (a2a_gemm).
+    ("a2ag_post", [_U64, _U64] + [_I32] * 4 + _SEGS, False),
+    ("a2ag_tile_m", [_I32] * 3, True),
+    ("a2ag_tile_n", [_I32] * 3, True),
+    ("a2ag_wait_band", [_U64, _U64] + [_I32] * 4 + [_U64, _I32], False),
+    ("a2ag_wait_tile", [_U64, _U64] + [_I32] * 4 + [_U64, _I32], False),
+    ("a2ag_drain", [_U64] + [_I32] * 3, False),
+):
+    _add(
+        f"fusion_{_name}",
+        f"cco_fusion_{_name}",
+        _args,
+        _I32,
+        pure=_pure,
+        family="sdma_fusion",
+    )
 for _field in ("rank", "world_size", "lsa_rank", "lsa_size"):
     _add(
         f"devcomm_{_field}",
