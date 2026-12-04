@@ -1179,7 +1179,8 @@ class SimClusterTest : public SimTest {
     config.sim.trace_path = dir_ + "/" + id + ".jsonl";
     return config;
   }
-  std::unique_ptr<PoolClient> Pool(const std::string& id, bool recache) {
+  std::unique_ptr<PoolClient> Pool(const std::string& id, bool recache,
+                                   std::shared_ptr<PoolPlatform> platform = nullptr) {
     const auto config = Node(id);
     PoolClientConfig pc;
     pc.sim = config.sim;
@@ -1188,7 +1189,8 @@ class SimClusterTest : public SimTest {
     pc.dram.buffer_sizes = {32 * kPage};
     pc.dram_page_size = kPage;
     pc.cache_remote_fetches = recache;
-    auto client = std::make_unique<PoolClient>(pc);
+    pc.ranged_get_scratch = {{reinterpret_cast<void*>(ptr_), 32 * kPage}};
+    auto client = std::make_unique<PoolClient>(pc, std::move(platform));
     EXPECT_TRUE(client->Init());
     EXPECT_TRUE(client->RegisterMemory(reinterpret_cast<void*>(ptr_), 64 * kPage));
     return client;
@@ -1200,6 +1202,86 @@ class SimClusterTest : public SimTest {
 
 class SimClusterApiTest : public SimClusterTest, public ::testing::WithParamInterface<bool> {};
 INSTANTIATE_TEST_SUITE_P(EmbeddedAndStandalone, SimClusterApiTest, ::testing::Bool());
+
+class RetryPageBackend : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  std::vector<ResolvedEntry> BatchResolve(const std::vector<std::string>& keys, bool descriptors,
+                                          bool files, ResolveReader reader,
+                                          const std::vector<ObjectExtent>* extents) override {
+    auto results = PageBackend::BatchResolve(keys, descriptors, files, reader, extents);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i] != "retry" || extents == nullptr || !retry_once_) continue;
+      retry_once_ = false;
+      results[i] = {};
+      results[i].outcome = ResolveOutcome::kBusy;
+    }
+    return results;
+  }
+
+ private:
+  bool retry_once_ = true;
+};
+
+// Keep the existing simulator; script only one BUSY resolve and the GPU result.
+class FusedRetryPlatform : public PoolPlatform {
+ public:
+  explicit FusedRetryPlatform(const UMBPSimConfig& sim) : inner_(MakePoolPlatform(sim)) {}
+  Engines CreateTransferEngine(const PoolClientConfig& config,
+                               const std::vector<BackendInstanceConfig>& backends) override {
+    return inner_->CreateTransferEngine(config, backends);
+  }
+  std::unique_ptr<MediumBackend> CreateBackend(const BackendInstanceConfig& config,
+                                               uint64_t page_size,
+                                               const PoolClientConfig&) override {
+    return std::make_unique<RetryPageBackend>(
+        TierType::DRAM, page_size, std::make_unique<SimPageMemorySource>(MemLoc::CPU, -1),
+        config.dram.buffer_sizes, 30s);
+  }
+  TransferRef LocalUserBytes(void* ptr, size_t size, const TransferRef& registered) const override {
+    return inner_->LocalUserBytes(ptr, size, registered);
+  }
+  HostBufferHandle AllocateHost(size_t size, const HostBufferOptions& options) override {
+    return inner_->AllocateHost(size, options);
+  }
+  void FreeHost(HostBufferHandle& buffer) override { inner_->FreeHost(buffer); }
+  std::optional<bool> CopyPagedRanges(const MediumBackend&, std::vector<size_t>& candidates,
+                                      const std::vector<ResolvedEntry>&,
+                                      const std::vector<std::vector<void*>>&,
+                                      const std::vector<std::vector<size_t>>&,
+                                      const std::vector<std::vector<size_t>>&, int) override {
+    EXPECT_EQ(candidates, std::vector<size_t>{2});  // Only the retried key remains.
+    ++gather_calls;
+    return true;
+  }
+  size_t gather_calls = 0;
+
+ private:
+  std::shared_ptr<PoolPlatform> inner_;
+};
+
+TEST_F(SimClusterTest, FusedRetryStillFetchesEarlierRemoteMiss) {
+  auto platform = std::make_shared<FusedRetryPlatform>(Node("reader").sim);
+  auto reader = Pool("reader", false, platform);
+  auto* source = reinterpret_cast<void*>(ptr_);
+  auto* destination = reinterpret_cast<void*>(Buffer(kPage));
+  ASSERT_TRUE(reader->RegisterMemory(destination, kPage, MemLoc::GPU, 0));
+  ASSERT_TRUE(reader->Put("local", source, kPage));
+  ASSERT_TRUE(reader->Put("retry", source, kPage));
+  auto owner = Client(Node("owner"), false);
+  ASSERT_TRUE(owner->RegisterMemory(ptr_, 64 * kPage));
+  ASSERT_TRUE(owner->Put("remote", ptr_, kPage));
+  ASSERT_TRUE(owner->Flush());
+  ASSERT_TRUE(Await([&] { return reader->BatchExists({"remote"}) == std::vector<bool>{true}; }));
+  ASSERT_FALSE(reader->Backends().All().front()->Contains("remote"));
+  EXPECT_EQ(reader->BatchGetRanges({"remote", "local", "retry"},
+                                   {{destination}, {destination}, {destination}},
+                                   {{kPage}, {kPage}, {kPage}}, {{0}, {0}, {0}}),
+            (std::vector<bool>{true, true, true}));
+  const char* fused = std::getenv("UMBP_FUSED_PAGED_GATHER");
+  const bool fused_enabled = fused != nullptr && std::string(fused) == "1";
+  EXPECT_EQ(platform->gather_calls, fused_enabled ? 1u : 0u);
+}
 
 TEST_P(SimClusterApiTest, PublicShareAndRangedOffloadRunRealControlRpcs) {
   auto owner = Client(Node("owner", 64), GetParam());

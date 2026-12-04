@@ -3812,18 +3812,22 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
         fused_paged_gather && later.empty()
             ? TryPagedGather(gathered, holders, resolutions, dsts, sizes, src_offsets)
             : std::nullopt;
-    // No value means fallback; a failed copy leaves these candidates false.
+    // No value means fallback; an attempted copy settles only its gathered keys.
     if (copied.has_value()) {
-      if (!*copied) return results;
-      for (size_t i : gathered) {
-        results[i] = true;
-        record_local_get(i);
+      if (*copied) {
+        for (size_t i : gathered) {
+          results[i] = true;
+          record_local_get(i);
+        }
+        if (dbg != nullptr) dbg->local_keys += gathered.size();
       }
-      if (dbg != nullptr) dbg->local_keys += gathered.size();
-      if (gathered.size() == candidates.size()) return results;
+      if (gathered.size() == candidates.size()) break;
     }
-    std::vector<char> is_later(later.empty() ? 0 : n, 0);
-    for (size_t i : later) is_later[i] = 1;
+    std::vector<char> skip(later.empty() && !copied.has_value() ? 0 : n, 0);
+    for (size_t i : later) skip[i] = 1;
+    if (copied.has_value()) {
+      for (size_t i : gathered) skip[i] = 1;
+    }
 
     // The range count is a reservation hint for buffered engines; HBM builds
     // plans directly and ignores it.
@@ -3834,7 +3838,7 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
     local_keys.clear();
     for (size_t i : candidates) {
       if (results[i]) continue;
-      if (!later.empty() && is_later[i]) continue;
+      if (!skip.empty() && skip[i]) continue;
 
       MediumBackend* const holder = holders[i];
       const ResolvedEntry& resolved = resolutions[i];

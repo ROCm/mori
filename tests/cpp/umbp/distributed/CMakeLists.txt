@@ -344,7 +344,12 @@ target_link_libraries(
   test_umbp_pool_client_ranges
   PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
           gtest_main)
-add_test(NAME umbp_pool_client_ranges COMMAND test_umbp_pool_client_ranges)
+add_test(NAME umbp_pool_client_ranges COMMAND test_umbp_pool_client_ranges
+         --gtest_filter=-PoolClientRangesUnit.*)
+add_test(NAME umbp_pool_client_ranges_unit COMMAND test_umbp_pool_client_ranges
+         --gtest_filter=PoolClientRangesUnit.*)
+set_tests_properties(umbp_pool_client_ranges_unit PROPERTIES
+                     ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1")
 add_test(NAME umbp_pool_client_ranges_fused
          COMMAND test_umbp_pool_client_ranges
                  --gtest_filter=PoolClientRangesTest.GpuPagedRangesPreserveBytesAndFailures)
@@ -796,3 +801,6 @@ endif()
 target_link_libraries(test_umbp_sim PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
                                            ${_TEST_GRPCPP_LIB} GTest::gtest_main)
 add_test(NAME umbp_sim COMMAND test_umbp_sim)
+set_tests_properties(umbp_sim PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=0")
+add_test(NAME umbp_sim_fused COMMAND test_umbp_sim)
+set_tests_properties(umbp_sim_fused PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1")

@@ -45,9 +45,93 @@
 #include "umbp/distributed/master/master_server.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/pool_client.h"
+#include "umbp/distributed/transfer/local_copy_engine.h"
+#include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/umbp_client.h"
 
 namespace mori::umbp {
+
+namespace {
+
+// GPU-labelled test buffers are ordinary host memory; copies need no GPU runtime.
+class HostTestEngine : public TransferEngine {
+ public:
+  const char* Name() const override { return "HostTestEngine"; }
+  TransferRef RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocationType loc,
+                             int device) override {
+    return TransferRef::HostBytes(ptr, size, loc, device);
+  }
+  void Deregister(const TransferRef&) override {}
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return src.HasHostPtr() && dst.HasHostPtr();
+  }
+  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t) const override {
+    return MakePairPlanBuilder(*this, [](TransferPlan* plan, const TransferItem& item) {
+      AppendSegment(plan, item.src_offset, item.dst_offset, item.size, item.tag);
+    });
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    return copies_.Submit(std::move(plans));
+  }
+
+ private:
+  LocalCopyEngine copies_;
+};
+
+class GatherTestPlatform : public PoolPlatform {
+ public:
+  explicit GatherTestPlatform(bool copied) : copied_(copied), inner_(MakePoolPlatform({})) {}
+  Engines CreateTransferEngine(const PoolClientConfig&,
+                               const std::vector<BackendInstanceConfig>&) override {
+    return {std::make_unique<HostTestEngine>(), nullptr};
+  }
+  std::unique_ptr<MediumBackend> CreateBackend(const BackendInstanceConfig& config,
+                                               uint64_t page_size,
+                                               const PoolClientConfig& pool) override {
+    return inner_->CreateBackend(config, page_size, pool);
+  }
+  TransferRef LocalUserBytes(void* ptr, size_t size, const TransferRef& registered) const override {
+    return TransferRef::HostBytes(ptr, size, registered.loc, registered.device);
+  }
+  HostBufferHandle AllocateHost(size_t size, const HostBufferOptions& options) override {
+    return inner_->AllocateHost(size, options);
+  }
+  void FreeHost(HostBufferHandle& buffer) override { inner_->FreeHost(buffer); }
+  std::optional<bool> CopyPagedRanges(const MediumBackend&, std::vector<size_t>& candidates,
+                                      const std::vector<ResolvedEntry>&,
+                                      const std::vector<std::vector<void*>>&,
+                                      const std::vector<std::vector<size_t>>&,
+                                      const std::vector<std::vector<size_t>>&, int) override {
+    candidates.resize(1);  // Only the first key is attempted by fused gather.
+    return copied_;
+  }
+
+ private:
+  bool copied_;
+  std::shared_ptr<PoolPlatform> inner_;
+};
+
+TEST(PoolClientRangesUnit, FusedCopyDoesNotSkipUnattemptedKey) {
+  for (bool copied : {false, true}) {
+    PoolClientConfig config;
+    config.dram_page_size = 4096;
+    config.dram.buffer_sizes = {4 * config.dram_page_size};
+    PoolClient client(config, std::make_shared<GatherTestPlatform>(copied));
+    ASSERT_TRUE(client.Init());
+    std::vector<char> source(32, 0x2b), fused(32, 0), fallback(32, 0);
+    ASSERT_TRUE(client.Put("fused", source.data(), source.size()));
+    ASSERT_TRUE(client.Put("fallback", source.data(), source.size()));
+    for (auto* output : {&fused, &fallback})
+      ASSERT_TRUE(client.RegisterMemory(output->data(), output->size(),
+                                        mori::io::MemoryLocationType::GPU, 0));
+    EXPECT_EQ(client.BatchGetRanges({"fused", "fallback"}, {{fused.data()}, {fallback.data()}},
+                                    {{32}, {32}}, {{0}, {0}}),
+              (std::vector<bool>{copied, true}));
+    EXPECT_EQ(fallback, source);
+  }
+}
+
+}  // namespace
 
 TEST(PoolClientNuma, RegisteredGpuWritesSteerAndCrossBufferReadsPreserveBytes) {
   int count = 0;
