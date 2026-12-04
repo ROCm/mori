@@ -341,6 +341,14 @@ target_link_options(
   -Wl,--wrap=hipStreamCreateWithFlags)
 add_test(NAME test_l1_hip_copy COMMAND test_l1_hip_copy)
 
+# The direct L1 path: fragmented SDMA batches and the NoCU fallbacks. Its own
+# main sets ROCr's B2B mode before HIP initialization.
+add_executable(test_l1_hsa_copy test_l1_hsa_copy.cpp)
+target_link_libraries(test_l1_hsa_copy PRIVATE umbp_l1 hip::host GTest::gtest)
+target_link_options(test_l1_hsa_copy PRIVATE -Wl,--wrap=hipMemcpyAsync)
+target_compile_features(test_l1_hsa_copy PRIVATE cxx_std_17)
+add_test(NAME test_l1_hsa_copy COMMAND test_l1_hsa_copy)
+
 umbp_add_gtest_binary(test_l1_peer umbp_l1)
 add_test(NAME test_l1_peer COMMAND test_l1_peer)
 
