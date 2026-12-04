@@ -63,38 +63,104 @@ def _test_fault_recovery(rank, world_size, kernel_type_name):
         torch.cuda.synchronize()
         return mask.tolist()
 
-    # Every rank draws the same data each round, including the one sitting out.
-    test_case.run_test_once(op, test_case.gen_test_data(use_max_token_num=True))
-    assert query_mask() == [0] * world_size
-    dist.barrier()
-
-    def run_alone():
-        # run_test_once() syncs with a collective barrier, which the rank that
+    def step(return_routing=False):
+        # Without run_test_once()'s collective barrier, which the rank that
         # sits out never joins.
-        _, indices, inputs, weights, scales = test_case.gen_test_data(
-            use_max_token_num=True
-        )
+        data = test_case.gen_test_data(use_max_token_num=True)
+        _, indices, inputs, weights, scales = data
         start = time.monotonic()
-        dispatch_output, dispatch_weights, _, _, recv_num_token = op.dispatch(
-            inputs[rank], weights[rank], scales[rank], indices[rank]
+        dispatch_output, dispatch_weights, _, _, recv_num_token, *handle = op.dispatch(
+            inputs[rank],
+            weights[rank],
+            scales[rank],
+            indices[rank],
+            return_routing=return_routing,
         )
         torch.cuda.synchronize()
         combine_input = test_case._get_combine_input(
             op, dispatch_output, num_token=recv_num_token[0].item()
         )
-        op.combine(combine_input, dispatch_weights, indices[rank], call_reset=False)
+        out, out_weights = op.combine(
+            combine_input,
+            dispatch_weights,
+            indices[rank],
+            call_reset=False,
+            routing=handle[0] if handle else None,
+        )
         torch.cuda.synchronize()
-        return time.monotonic() - start
+        return time.monotonic() - start, data, out, out_weights, handle
+
+    # Every rank draws the same data each round, including the one sitting out.
+    test_case.run_test_once(op, test_case.gen_test_data(use_max_token_num=True))
+    assert query_mask() == [0] * world_size
+    assert not op.any_peer_masked()
+    dist.barrier()
+
+    # A routing handle from before the fault (IntraNode only has them).
+    has_routing = kernel_type_name == "IntraNode"
+    _, _, _, _, handle = step(return_routing=has_routing)
+    dist.barrier()
+
+    # reset() keeps the mask.
+    op.update_mask_buffer((rank + 1) % world_size)
+    op.reset()
+    assert query_mask() == [
+        int(r == (rank + 1) % world_size) for r in range(world_size)
+    ]
+    op.clean_mask_buffer()
+    dist.barrier()
 
     # The faulty rank skips two steps: its peers must time out and mask it,
     # then run on with no wait left to time out.
     if rank != faulty:
-        assert run_alone() >= TIMEOUT_MS / 1000
+        assert step()[0] >= TIMEOUT_MS / 1000
         assert query_mask() == [int(r == faulty) for r in range(world_size)]
-        assert run_alone() < TIMEOUT_MS / 1000
+        assert op.any_peer_masked()
+        elapsed, data, out, out_weights, masked_handle = step(has_routing)
+        assert elapsed < TIMEOUT_MS / 1000
+        # The masked step returns the answer without the masked rank.
+        _, indices, inputs, weights, scales = data
+        kept = [i.clone() for i in indices]
+        kept[rank][kept[rank] // config.num_experts_per_rank == faulty] = -1
+        masked_data = (data[0], kept, *data[2:])
+        test_case.check_combine_result(op, masked_data, out, out_weights)
+        if has_routing:
+
+            def replay(routing):
+                return op.dispatch(
+                    inputs[rank],
+                    weights[rank],
+                    scales[rank],
+                    indices[rank],
+                    routing=routing,
+                )
+
+            # A handle from before the fault would still route to the masked
+            # rank; one made under the mask replays.
+            with pytest.raises(RuntimeError, match="replay dispatch refused"):
+                replay(handle[0])
+            dispatch_output, dispatch_weights, _, _, recv_num_token = replay(
+                masked_handle[0]
+            )
+            torch.cuda.synchronize()
+            combine_input = test_case._get_combine_input(
+                op, dispatch_output, num_token=recv_num_token[0].item()
+            )
+            out, out_weights = op.combine(
+                combine_input,
+                dispatch_weights,
+                indices[rank],
+                call_reset=False,
+                routing=masked_handle[0],
+            )
+            test_case.check_combine_result(op, masked_data, out, out_weights)
+            assert query_mask() == [int(r == faulty) for r in range(world_size)]
     else:
         for _ in range(2):
             test_case.gen_test_data(use_max_token_num=True)
+        # The ones inside its peers' check_combine_result().
+        for _ in range(2 if has_routing else 1):
+            dist.barrier()
     dist.barrier()
 
     op.recover()

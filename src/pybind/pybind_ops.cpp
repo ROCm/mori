@@ -363,6 +363,7 @@ void DeclareEpDispatchCombineHandle(pybind11::module& m) {
 #endif
 
   m.def("launch_reset", &LaunchReset);
+  m.def("wall_clock_rate_khz", &mori::moe::WallClockRateKhz);
   m.def("set_peer_wait_timeout_ms", &SetPeerWaitTimeoutMs);
   m.def("launch_query_peer_fault_mask", &LaunchQueryPeerFaultMask);
   m.def("launch_update_peer_fault_mask", &LaunchUpdatePeerFaultMask);
