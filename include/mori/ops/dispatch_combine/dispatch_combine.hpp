@@ -610,6 +610,9 @@ static_assert(sizeof(EpDispatchCombineArgsRaw) == sizeof(EpDispatchCombineArgs<h
 EpDispatchCombineArgsRaw GetEpDispatchCombineArgsRaw(const EpDispatchCombineHandle& handle,
                                                      int rdmaBlockNum);
 
+// Ticks per millisecond of wall_clock64() on the current device (its wall clock rate in kHz).
+uint64_t WallClockRateKhz();
+
 // Routing-handle overload: routing pointers come from caller-owned tensors;
 // `replayMode` selects cache vs replay routing dispatch (combine always passes false).
 EpDispatchCombineArgsRaw GetEpDispatchCombineArgsRaw(const EpDispatchCombineHandle& handle,

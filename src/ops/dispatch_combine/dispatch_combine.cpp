@@ -555,10 +555,18 @@ static void RequireIntraNodeFaultTolerance(const EpDispatchCombineConfig& config
   }
 }
 
+uint64_t WallClockRateKhz() {
+  int device = 0;
+  int rateKhz = 0;
+  HIP_RUNTIME_CHECK(hipGetDevice(&device));
+  HIP_RUNTIME_CHECK(hipDeviceGetAttribute(&rateKhz, hipDeviceAttributeWallClockRate, device));
+  if (rateKhz <= 0) throw std::runtime_error("device reports no wall clock rate");
+  return static_cast<uint64_t>(rateKhz);
+}
+
 void EpDispatchCombineHandle::SetPeerWaitTimeoutMs(uint64_t timeoutMs) {
   RequireIntraNodeFaultTolerance(config);
-  // wall_clock64() ticks at 100 MHz.
-  peerWaitTimeoutTicks = timeoutMs * 100000ull;
+  peerWaitTimeoutTicks = timeoutMs == 0 ? 0 : timeoutMs * WallClockRateKhz();
 }
 
 void EpDispatchCombineHandle::LaunchQueryPeerFaultMask(uint32_t* dst, hipStream_t stream) {

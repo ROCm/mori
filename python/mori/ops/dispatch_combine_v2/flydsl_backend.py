@@ -224,15 +224,19 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
         )
 
         arena = self.arena
-        # Peer-wait deadline in steady-counter ticks (100 MHz), and the mask the
-        # kernels keep in the arena; both absent when the waits are unbounded.
+        # Peer-wait deadline in steady-counter ticks (the device's wall clock
+        # rate in kHz is ticks per ms), and the mask the kernels keep in the
+        # arena; both absent when the waits are unbounded.
         fault_kwargs = {}
         if cfg.peer_wait_timeout_ms:
+            from mori import cpp as mori_cpp
+
             self.peer_fault_mask = from_gpu_ptr(
                 arena.local_ptr("fault_mask"), (cfg.world_size,), torch.int32
             )
             fault_kwargs = dict(
-                peer_wait_ticks=int(cfg.peer_wait_timeout_ms) * 100_000,
+                peer_wait_ticks=int(cfg.peer_wait_timeout_ms)
+                * mori_cpp.wall_clock_rate_khz(),
                 off_fault_mask=arena.offset("fault_mask"),
             )
         # Distinct (block, warp) variants to precompile. With a per-token schedule
@@ -271,6 +275,18 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             for (b, w) in dispatch_specs
         }
         self._dispatch_replay_variants_raw = {}  # lazily compiled per (block, warp)
+        if cfg.peer_wait_timeout_ms:
+            # Not lazily under a deadline: a rank compiling inside its first
+            # replay is late to its peers, who would time out and mask it.
+            self._dispatch_replay_variants_raw = {
+                (b, w): make_dispatch(
+                    replay=True,
+                    block_num=b,
+                    warp_num_per_block=w,
+                    **self._dispatch_kwargs,
+                )
+                for (b, w) in dispatch_specs
+            }
         if cfg.is_scatter:
             self._combine_variants = {
                 (b, w): make_combine_scatter(

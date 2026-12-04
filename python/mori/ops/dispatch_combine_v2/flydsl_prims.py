@@ -252,8 +252,9 @@ def spin_until_gt_i32(addr_i64, val):
 
 
 def steady_counter():
-    """The device's steady counter as an i64 (``llvm.readsteadycounter``):
-    100 MHz on gfx942/gfx950, the clock HIP's wall_clock64() reads."""
+    """The device's steady counter as an i64 (``llvm.readsteadycounter``), the
+    clock HIP's wall_clock64() reads; hipDeviceAttributeWallClockRate is its
+    rate."""
     return _llvm_d.call_intrinsic(_I64(), "llvm.readsteadycounter", [], [], [])
 
 

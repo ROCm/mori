@@ -66,6 +66,10 @@ def _worker():
     idx = idx.to(torch.int32).to(dev)
     # Identity experts: combine sums a token's _TOPK copies.
     expected = (_TOPK * inp.float()).cpu()
+    faulty = world - 1
+    # With the faulty rank masked, its copy is left out.
+    kept = (pes != faulty).sum(dim=1, keepdim=True)
+    expected_masked = (kept * inp.float().cpu()).float()
 
     cfg = EpDispatchCombineConfig(
         rank=rank,
@@ -79,25 +83,26 @@ def _worker():
         kernel_backend="flydsl",
         peer_wait_timeout_ms=_TIMEOUT_MS,
     )
-    faulty = world - 1
     mask = torch.zeros(world, dtype=torch.int32, device=dev)
 
-    def step():
+    def step(snapshot=False):
         start = time.monotonic()
         recv_x, _, _, _, _, routing = op.dispatch(
-            inp, wts, None, idx, return_routing=True
+            inp, wts, None, idx, return_routing=True, snapshot=snapshot
         )
         torch.cuda.synchronize()
         out, _ = op.combine(recv_x, wts, routing=routing)
         torch.cuda.synchronize()
-        return out.float().cpu(), time.monotonic() - start
+        return out.float().cpu(), time.monotonic() - start, routing
 
-    def checked_step():
+    def matches(out, want):
+        return torch.allclose(out.view(_TOKENS, _HIDDEN), want, atol=5e-2, rtol=5e-2)
+
+    def checked_step(snapshot=False):
         dist.barrier()
-        out, _ = step()
-        assert torch.allclose(
-            out.view(_TOKENS, _HIDDEN), expected, atol=5e-2, rtol=5e-2
-        )
+        out, _, routing = step(snapshot)
+        assert matches(out, expected)
+        return routing
 
     def query_mask():
         op.query_mask_buffer(mask)
@@ -106,14 +111,38 @@ def _worker():
     with Communicator.init(world, rank, uid[0], per_rank_vmm=4 << 30) as comm:
         with EpDispatchCombineOp(cfg, comm) as op:
             comm.barrier()
-            checked_step()
+            # A routing handle from before the fault (scatter has no snapshot).
+            handle = checked_step(snapshot=os.environ["COMBINE"] == "gather")
             assert query_mask() == [0] * world
+            assert not op.any_peer_masked()
+            dist.barrier()
+
+            # reset() keeps the mask.
+            neighbour = (rank + 1) % world
+            op.update_mask_buffer(neighbour)
+            op.reset()
+            assert query_mask() == [int(r == neighbour) for r in range(world)]
+            op.clean_mask_buffer()
             dist.barrier()
 
             if rank != faulty:
                 assert step()[1] >= _TIMEOUT_MS / 1000
                 assert query_mask() == [int(r == faulty) for r in range(world)]
-                assert step()[1] < _TIMEOUT_MS / 1000
+                assert op.any_peer_masked()
+                # The masked step returns the answer without the masked rank.
+                out, elapsed, masked_handle = step()
+                assert elapsed < _TIMEOUT_MS / 1000
+                assert matches(out, expected_masked)
+                # A handle from before the fault would still route to the
+                # masked rank; one made under the mask replays.
+                with pytest.raises(RuntimeError, match="routing replay refused"):
+                    op.dispatch(inp, wts, None, idx, routing=handle)
+                recv_x = op.dispatch(inp, wts, None, idx, routing=masked_handle)[0]
+                torch.cuda.synchronize()
+                out, _ = op.combine(recv_x, wts, routing=masked_handle)
+                torch.cuda.synchronize()
+                assert matches(out.float().cpu(), expected_masked)
+                assert query_mask() == [int(r == faulty) for r in range(world)]
             dist.barrier()
 
             op.recover()
