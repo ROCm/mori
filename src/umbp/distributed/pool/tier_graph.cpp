@@ -124,8 +124,9 @@ LogicalTierGraph::CompileResult LogicalTierGraph::Compile(
     node.members = tiers[i].members;
     node.offload_to = index.offload_to[i];
     node.trigger = tiers[i].trigger;
-    node.high_watermark = tiers[i].high_watermark;
-    node.low_watermark = tiers[i].low_watermark;
+    node.high_watermark = tiers[i].high_watermark.value_or(kDefaultTierHighWatermark);
+    node.low_watermark = tiers[i].low_watermark.value_or(kDefaultTierLowWatermark);
+    node.watermarks_set = tiers[i].high_watermark || tiers[i].low_watermark;
     node.promote_trigger = tiers[i].promote_trigger;
     node.promote_hits = tiers[i].promote_hits;
     node.promote_mode = tiers[i].promote_mode;

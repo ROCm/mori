@@ -22,11 +22,15 @@
 // SPDX-License-Identifier: MIT
 
 #include <gtest/gtest.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 #include "umbp/common/config.h"
+#include "umbp/standalone/standalone_process_client.h"
 
 namespace mori::umbp {
 namespace {
@@ -73,6 +77,35 @@ TEST(StandaloneConfig, RejectsZeroPageSizeForServerPolicy) {
   std::string error;
   EXPECT_FALSE(config.Validate(&error));
   EXPECT_EQ(error, "page_size must be > 0 when supplied");
+}
+
+// The server reads its SSD band from the environment.  The client unsets
+// both watermarks, but it inherited UMBP_SSD_HIGH_WM=0.95.  The server must get
+// the band of the client (0.99 / 0.97), not 0.95 / 0.97.
+TEST(StandaloneConfig, ServerGetsTheWatermarksOfTheClient) {
+  ASSERT_EQ(setenv("UMBP_SSD_HIGH_WM", "0.95", 1), 0);
+  UMBPConfig config;
+  config.ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+  config.ssd.high_watermark.reset();
+  config.ssd.low_watermark.reset();
+  const std::pair<double, double> band{0.99, 0.97};
+  ASSERT_EQ(config.ssd.EffectiveWatermarks(), band);
+  // ExportServerEnv changes the environment.  Thus a child process calls it, as
+  // the client does.
+  const pid_t pid = fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    standalone::ExportServerEnv(config, "unix:///tmp/umbp-config-test.sock");
+    const UMBPConfig server;  // The server reads its config from the environment.
+    const bool same = std::getenv("UMBP_SSD_HIGH_WM") == nullptr &&
+                      std::getenv("UMBP_SSD_LOW_WM") == nullptr &&
+                      server.ssd.EffectiveWatermarks() == band;
+    _exit(same ? 0 : 1);
+  }
+  unsetenv("UMBP_SSD_HIGH_WM");
+  int status = 0;
+  ASSERT_EQ(waitpid(pid, &status, 0), pid);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "status " << status;
 }
 
 TEST(StorageConfig, RejectsConflictingDistributedPolicy) {
