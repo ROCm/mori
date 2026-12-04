@@ -128,6 +128,8 @@ AREAS = [
         ALL,
         r"^\.github/workflows/(ci|ci-scope)\.yml$|^\.github/scripts/ci_scope\.py$",
     ),
+    # The hosted TSan job consumes tests built by the RAS GPU-lane job.
+    ("ras_ci", {"ras"}, r"^\.github/workflows/ras-tsan\.yml$"),
     # Other workflows (nightly, docs, pre-commit, ...) do not run in PR CI.
     ("other_ci", (), r"^\.github/"),
     # Examples PR CI neither builds nor runs.
@@ -402,7 +404,7 @@ def ras_changed(files):
             "include/mori/io/common.hpp",
             "src/io/CMakeLists.txt",
             ".github/workflows/ras-tsan.yml",
-            "docker/Dockerfile.ras-sanitizer-base",
+            "docker/Dockerfile.dev",
         }
         for path in files
     )

@@ -44,8 +44,9 @@ jobs:
 
   ras-tsan:
     name: RAS TSan
-    needs: scope
-    if: needs.scope.outputs.ras_changed == 'true' || (github.event_name != 'pull_request' && contains(fromJSON(needs.scope.outputs.groups), 'ras'))
+    needs: [scope, intranode-test]
+    # Artifacts may be ready even if an unrelated GPU test subsequently fails.
+    if: always() && !cancelled() && needs.scope.result == 'success' && (needs.scope.outputs.ras_changed == 'true' || (github.event_name != 'pull_request' && contains(fromJSON(needs.scope.outputs.groups), 'ras')))
     uses: ./.github/workflows/ras-tsan.yml
 
   # A compile check that runs next to the tests rather than gating them: each test
@@ -204,6 +205,26 @@ jobs:
             $IMAGE sleep infinity
           $CT exec $CONTAINER \
             git config --global --add safe.directory $GITHUB_WORKSPACE
+
+      - name: Build MORI-RAS TSan for hosted execution
+        if: matrix.platform == 'MI355X_AINIC' && (needs.scope.outputs.ras_changed == 'true' || (github.event_name != 'pull_request' && contains(fromJSON(needs.scope.outputs.groups), 'ras')))
+        run: |
+          $CT exec -e MORI_RAS_BUILD_ONLY=1 -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            bash tests/cpp/ras/run_sanitizer.sh thread
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            python3 tests/cpp/ras/package_sanitizer.py build_ras_thread _ras_host/tsan
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            tar -C _ras_host/tsan -czf _ras_host_tsan.tar.gz .
+
+      - name: Upload MORI-RAS TSan host tests
+        if: matrix.platform == 'MI355X_AINIC' && (needs.scope.outputs.ras_changed == 'true' || (github.event_name != 'pull_request' && contains(fromJSON(needs.scope.outputs.groups), 'ras')))
+        uses: actions/upload-artifact@v4
+        with:
+          name: ras-tsan-host
+          path: _ras_host_tsan.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
 
       - name: Install mori
         run: |

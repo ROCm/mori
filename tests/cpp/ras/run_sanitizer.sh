@@ -10,6 +10,11 @@ cmake -S . -B "$build" \
   -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF -DBUILD_SHMEM=OFF \
   -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF -DBUILD_METRICS=OFF
 cmake --build "$build" -j "${CMAKE_BUILD_PARALLEL_LEVEL:-8}" --target ras_tests
+# CI can build here, then run the same tests on a hosted Ubuntu worker.
+if [[ "${MORI_RAS_BUILD_ONLY:-0}" == 1 ]]; then
+  exit 0
+fi
+
 if [[ "$mode" == thread ]]; then
   export TSAN_OPTIONS=die_after_fork=0
 fi
