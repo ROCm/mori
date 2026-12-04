@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/hsa_batch_copy.h"
 #include "umbp/l1/l1_fabric.h"
 
 namespace mori::umbp::l1 {
@@ -183,36 +184,90 @@ class HipMemoryApi final : public MemoryApi {
   // up).
   bool CopyBatch(int dst_device, const std::vector<Fragment>& fragments,
                  std::string* error) override {
-    if (fragments.empty()) return true;
+    const CopyOutcome result = CopyBatchTracked(dst_device, fragments);
+    if (!result.ok) *error = result.error;
+    // A legacy bool caller must not mistake raw HSA work for HIP-stream work
+    // that hipDeviceSynchronize can prove drained.
+    if (!result.drained) throw std::runtime_error(result.error);
+    return result.ok;
+  }
+
+  CopyOutcome CopyBatchTracked(int dst_device, const std::vector<Fragment>& fragments) override {
+    if (fragments.empty()) return {true, true, {}};
     std::shared_lock<std::shared_mutex> shared(hip_mutex_);
     std::lock_guard<std::mutex> device_lock(DeviceMutex(dst_device));
     ScopedDevice scope(dst_device);
     if (!scope.ok()) {
-      *error = "hipSetDevice(" + std::to_string(dst_device) + ") failed";
-      return false;
+      return {false, true, "hipSetDevice(" + std::to_string(dst_device) + ") failed"};
     }
     hipStream_t stream = StreamFor(dst_device);
     if (stream == nullptr) {
-      *error = "no copy stream on device " + std::to_string(dst_device);
-      return false;
+      return {false, true, "no copy stream on device " + std::to_string(dst_device)};
     }
-    for (const Fragment& f : fragments) {
+
+    std::vector<Fragment> fallback;
+    const auto started = std::chrono::steady_clock::now();
+    size_t hsa_fragments = 0, hsa_batches = 0;
+    if (mori::umbp::L1HsaBatchCopyRequested() && mori::umbp::HsaBatchCopyAvailable()) {
+      std::map<int, std::vector<mori::umbp::HsaCopyFragment>> groups;
+      for (const Fragment& f : fragments) {
+        if (f.bytes) groups[f.src_device].push_back({f.src, f.dst, static_cast<size_t>(f.bytes)});
+      }
+      for (const auto& [src_device, batch] : groups) {
+        size_t bytes = 0;
+        for (const auto& f : batch) bytes += f.bytes;
+        bool taken = false;
+        if (src_device >= 0 && src_device != dst_device &&
+            mori::umbp::HsaShapeEligible(batch.size(), bytes) &&
+            PeerAccess(src_device, dst_device) && PeerAccess(dst_device, src_device)) {
+          std::string error;
+          const auto status =
+              mori::umbp::HsaBatchCopy(src_device, dst_device, batch.data(), batch.size(), &error);
+          if (status == mori::umbp::HsaCopyStatus::kFailed) {
+            // PoolManager retains source pins/destination writers and quarantines
+            // the pool when drained=false. Never turn this into a HIP fallback.
+            return {false, false, "L1 HSA completion unknown: " + error};
+          }
+          taken = status == mori::umbp::HsaCopyStatus::kDone;
+          if (taken) {
+            hsa_fragments += batch.size();
+            ++hsa_batches;
+          } else {
+            MORI_UMBP_WARN("[L1HsaBatch] {} -> {} not taken: {}; using NoCU", src_device,
+                           dst_device, error);
+          }
+        }
+        if (!taken) {
+          for (const auto& f : batch) fallback.push_back({f.dst, f.src, f.bytes, src_device});
+        }
+      }
+    } else {
+      fallback = fragments;
+    }
+
+    for (const Fragment& f : fallback) {
       const hipError_t err = hipMemcpyAsync(f.dst, f.src, static_cast<size_t>(f.bytes),
-                                            hipMemcpyDeviceToDevice, stream);
+                                            hipMemcpyDeviceToDeviceNoCU, stream);
       if (err != hipSuccess) {
-        *error = HipError("hipMemcpyAsync", err);
-        // The fragments already queued are still copying. The caller gives up
-        // their sources and destinations as soon as this returns.
-        (void)hipStreamSynchronize(stream);
-        return false;
+        const hipError_t drain = hipStreamSynchronize(stream);
+        return {false, drain == hipSuccess, HipError("hipMemcpyAsync NoCU", err)};
       }
     }
-    const hipError_t err = hipStreamSynchronize(stream);
-    if (err != hipSuccess) {
-      *error = HipError("hipStreamSynchronize", err);
-      return false;
+    if (!fallback.empty()) {
+      const hipError_t err = hipStreamSynchronize(stream);
+      if (err != hipSuccess) return {false, false, HipError("hipStreamSynchronize", err)};
     }
-    return true;
+    const char* trace = std::getenv("UMBP_L1_HSA_TRACE");
+    if (trace != nullptr && std::strcmp(trace, "1") == 0) {
+      const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - started)
+                              .count();
+      MORI_UMBP_INFO(
+          "[L1HsaBatch] dst={} fragments={} hsa_fragments={} source_batches={} "
+          "nocu_fragments={} micros={}",
+          dst_device, fragments.size(), hsa_fragments, hsa_batches, fallback.size(), micros);
+    }
+    return {true, true, {}};
   }
 
   // A device-to-device copy is not guaranteed to have landed when hipMemcpy
@@ -234,6 +289,26 @@ class HipMemoryApi final : public MemoryApi {
     return device_mutex_[device];
   }
 
+  bool PeerAccess(int source, int target) {
+    std::lock_guard<std::mutex> guard(peer_mutex_);
+    const auto key = std::make_pair(source, target);
+    const auto cached = peer_access_.find(key);
+    if (cached != peer_access_.end()) return cached->second;
+    int capable = 0;
+    bool ready = hipDeviceCanAccessPeer(&capable, source, target) == hipSuccess && capable;
+    if (ready) {
+      ScopedDevice source_scope(source);
+      ready = source_scope.ok();
+      if (ready) {
+        const hipError_t result = hipDeviceEnablePeerAccess(target, 0);
+        ready = result == hipSuccess || result == hipErrorPeerAccessAlreadyEnabled;
+        if (result != hipSuccess) (void)hipGetLastError();
+      }
+    }
+    peer_access_[key] = ready;
+    return ready;
+  }
+
   // The device is current. Created once and kept: a pool's copies all go here.
   // A failed creation is not remembered, so the next copy tries again.
   hipStream_t StreamFor(int device) {
@@ -248,6 +323,8 @@ class HipMemoryApi final : public MemoryApi {
 
   std::shared_mutex hip_mutex_;
   std::mutex table_mutex_;
+  std::mutex peer_mutex_;
+  std::map<std::pair<int, int>, bool> peer_access_;
   std::map<int, std::mutex> device_mutex_;
   std::map<int, hipStream_t> streams_;
 };

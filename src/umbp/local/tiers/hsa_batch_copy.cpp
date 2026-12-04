@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -41,6 +42,8 @@ namespace mori::umbp {
 
 // The installed ROCr headers predate hsa_amd_memory_async_batch_copy.
 bool HsaBatchCopyEnabled() { return false; }
+bool HsaBatchCopyAvailable() { return false; }
+bool L1HsaBatchCopyRequested() { return false; }
 bool HsaBatchCopyRequested() { return false; }
 bool HsaBatchCopyAnyShape() { return false; }
 HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyFragment*, size_t, std::string* error) {
@@ -185,10 +188,14 @@ struct Op {
 };
 
 // 0 = finished with the copy done, -1 = finished with an error, 1 = not finished.
-int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz) {
-  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(kGiveUpSeconds);
+int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz,
+            std::chrono::steady_clock::time_point give_up) {
   const uint64_t slice = timestamp_hz / 10;  // wake up now and then to look at the clock
   for (;;) {
+    const auto ready = hsa_signal_load_scacquire(signal);
+    if (ready < 0) return -1;
+    if (ready < 1) return 0;
+    if (std::chrono::steady_clock::now() >= give_up) return 1;
     const hsa_signal_value_t value =
         hsa_signal_wait_scacquire(signal, HSA_SIGNAL_CONDITION_LT, 1, slice, HSA_WAIT_STATE_ACTIVE);
     if (value < 0) return -1;
@@ -212,16 +219,18 @@ bool EnvAsks(const char* name) {
 }  // namespace
 
 bool HsaBatchCopyRequested() { return EnvAsks("UMBP_HBM_COPY_HSA"); }
+bool L1HsaBatchCopyRequested() { return EnvAsks("UMBP_L1_HSA_BATCH"); }
 
 bool HsaBatchCopyAnyShape() { return EnvAsks("UMBP_HBM_COPY_HSA_FORCE"); }
 
-bool HsaBatchCopyEnabled() {
+bool HsaBatchCopyEnabled() { return HsaBatchCopyRequested() && HsaBatchCopyAvailable(); }
+
+bool HsaBatchCopyAvailable() {
   static const bool enabled = [] {
-    if (!HsaBatchCopyRequested()) return false;
     const char* b2b = std::getenv("HSA_SDMA_LINEAR_B2B");
     if (b2b == nullptr || std::strcmp(b2b, "1") != 0) {
       MORI_UMBP_WARN(
-          "[HsaBatchCopy] UMBP_HBM_COPY_HSA is set but HSA_SDMA_LINEAR_B2B=1 is not in the "
+          "[HsaBatchCopy] a caller requested HSA copies but HSA_SDMA_LINEAR_B2B=1 is not in the "
           "environment: ROCr's batch copy is slower than hipMemcpy without it, keeping hipMemcpy");
       return false;
     }
@@ -257,7 +266,16 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
     return HsaCopyStatus::kNotTaken;
   }
 
-  std::vector<Op> ops;
+  // Unknown completion must retain descriptor arrays, as well as the caller's
+  // source/destination ownership, until the process is recovered.
+  struct PendingOps {
+    std::unique_ptr<std::vector<Op> > storage = std::make_unique<std::vector<Op> >();
+    bool may_be_in_flight = false;
+    ~PendingOps() {
+      if (may_be_in_flight) (void)storage.release();
+    }
+  } pending;
+  auto& ops = *pending.storage;
   for (size_t i = 0; i < count; ++i) {
     if (fragments[i].bytes == 0) continue;
     if (ops.empty() || ops.back().bytes.size() == kEntriesPerOp) ops.emplace_back();
@@ -269,6 +287,7 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
   }
 
   std::string failure;
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(kGiveUpSeconds);
   for (Op& op : ops) {
     if (!Signals().Acquire(&op.signal)) {
       failure = "hsa_signal_create failed";
@@ -292,6 +311,7 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
       break;
     }
     op.submitted = true;
+    pending.may_be_in_flight = true;
   }
 
   // Every op that went out is waited for, whatever happened to the others: a
@@ -299,7 +319,7 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
   bool timed_out = false;
   for (Op& op : ops) {
     if (!op.submitted) continue;
-    const int outcome = WaitFor(op.signal, agents.timestamp_hz);
+    const int outcome = WaitFor(op.signal, agents.timestamp_hz, give_up);
     if (outcome == 1) {
       timed_out = true;  // the signal is leaked on purpose: the copy may still write to it
     } else {
@@ -314,6 +334,7 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
     MORI_UMBP_ERROR("[HsaBatchCopy] {}, disabling the HSA copy path", *error);
     return HsaCopyStatus::kFailed;
   }
+  pending.may_be_in_flight = false;
   if (!failure.empty()) {
     *error = failure;
     return HsaCopyStatus::kNotTaken;
