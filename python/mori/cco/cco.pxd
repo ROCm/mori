@@ -120,6 +120,7 @@ cdef extern from "mori/cco/cco.hpp" namespace "mori::cco":
     int ccoCommCreate(const ccoUniqueId& uniqueId, int nRanks, int rank,
                       size_t perRankVmmSize, ccoComm** outComm) nogil
     int ccoCommDestroy(ccoComm* comm) nogil
+    int ccoCommLsaSize(const ccoComm* comm) nogil
     int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) nogil
     int ccoWindowUncached() nogil
     int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** outPtr) nogil
