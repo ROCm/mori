@@ -352,7 +352,7 @@ set_tests_properties(umbp_pool_client_ranges_unit PROPERTIES
                      ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1")
 add_test(NAME umbp_pool_client_ranges_fused
          COMMAND test_umbp_pool_client_ranges
-                 --gtest_filter=PoolClientRangesTest.GpuPagedRangesPreserveBytesAndFailures)
+                 --gtest_filter=PoolClientRangesTest.GpuPagedRangesPreserveBytesAndFailures:PoolClientRangesTest.GpuSingleRangeUsesPagedGather)
 set_tests_properties(umbp_pool_client_ranges_fused PROPERTIES
                      ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1;UMBP_HBM_RESTORE_SCHEDULER=off"
                      LABELS "integration")

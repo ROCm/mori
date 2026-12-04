@@ -532,7 +532,7 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
                                                    const std::vector<std::vector<void*>>& dsts,
                                                    const std::vector<std::vector<size_t>>& sizes,
                                                    const std::vector<std::vector<size_t>>& offsets,
-                                                   int device) {
+                                                   int device, double* copy_seconds) {
   // TODO(Badr): Allow striped restores to use the PagedGather kernel!!
   if (GatherDisabled().load(std::memory_order_relaxed) || !DeviceGatherEnabled() ||
       StripedRestoreEnabled() || device < 0)
@@ -588,10 +588,13 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
   if (!device_guard.IsValid()) return std::nullopt;
   hipStream_t stream = GatherStreamPool::Instance().Acquire(device);
   if (!stream) return std::nullopt;
+  const auto started =
+      copy_seconds ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const bool launched = LaunchDevicePagedGather(
       object_page_offsets.data(), object_page_offsets.size(), page_size, page_addresses.data(),
       page_addresses.size(), ranges.data(), ranges.size(), device, stream);
   const auto status = hipStreamSynchronize(stream);
+  if (copy_seconds) *copy_seconds += Seconds(started, std::chrono::steady_clock::now());
   if (status == hipSuccess) {
     GatherStreamPool::Instance().Release(device, stream);
   } else {

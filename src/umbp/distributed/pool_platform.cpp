@@ -198,11 +198,11 @@ class RealPoolPlatform final : public PoolPlatform {
                                       const std::vector<ResolvedEntry>& resolved,
                                       const std::vector<std::vector<void*>>& dsts,
                                       const std::vector<std::vector<size_t>>& sizes,
-                                      const std::vector<std::vector<size_t>>& offsets,
-                                      int device) override {
+                                      const std::vector<std::vector<size_t>>& offsets, int device,
+                                      double* copy_seconds) override {
     if (!hbm_engine_) return std::nullopt;
-    return hbm_engine_->CopyPagedRanges(backend, candidates, resolved, dsts, sizes, offsets,
-                                        device);
+    return hbm_engine_->CopyPagedRanges(backend, candidates, resolved, dsts, sizes, offsets, device,
+                                        copy_seconds);
   }
   void ClearHostGatherRegions() override {
     if (io_engine_) io_engine_->DropHostViews();

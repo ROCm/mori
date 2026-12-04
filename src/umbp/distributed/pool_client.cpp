@@ -3659,7 +3659,8 @@ std::optional<bool> PoolClient::TryPagedGather(std::vector<size_t>& candidates,
                                                const std::vector<ResolvedEntry>& resolved,
                                                const std::vector<std::vector<void*>>& dsts,
                                                const std::vector<std::vector<size_t>>& sizes,
-                                               const std::vector<std::vector<size_t>>& offsets) {
+                                               const std::vector<std::vector<size_t>>& offsets,
+                                               double* copy_seconds) {
   auto* backend = holders[candidates.front()];
   if (!backend || backend->Tier() != TierType::DRAM) return std::nullopt;
   // ResolvedEntry::hold pins source pages. As on the normal transfer path,
@@ -3681,7 +3682,8 @@ std::optional<bool> PoolClient::TryPagedGather(std::vector<size_t>& candidates,
       if (device != destination_device) return std::nullopt;
     }
   }
-  return platform_->CopyPagedRanges(*backend, candidates, resolved, dsts, sizes, offsets, device);
+  return platform_->CopyPagedRanges(*backend, candidates, resolved, dsts, sizes, offsets, device,
+                                    copy_seconds);
 }
 
 std::vector<bool> PoolClient::BatchGetRanges(const std::vector<std::string>& keys,
@@ -3808,10 +3810,17 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
 
     static const bool fused_paged_gather = RangedDebugEnvFlag("UMBP_FUSED_PAGED_GATHER", false);
     auto gathered = fused_paged_gather && later.empty() ? candidates : std::vector<size_t>{};
-    const auto copied =
-        fused_paged_gather && later.empty()
-            ? TryPagedGather(gathered, holders, resolutions, dsts, sizes, src_offsets)
-            : std::nullopt;
+    std::optional<bool> copied;
+    if (fused_paged_gather && later.empty()) {
+      PhaseTimer build_timer(dbg ? &dbg->build : nullptr);
+      double copy_seconds = 0.0;
+      copied = TryPagedGather(gathered, holders, resolutions, dsts, sizes, src_offsets,
+                              dbg ? &copy_seconds : nullptr);
+      if (dbg != nullptr) {
+        dbg->build -= copy_seconds;
+        dbg->xfer += copy_seconds;
+      }
+    }
     // No value means fallback; an attempted copy settles only its gathered keys.
     if (copied.has_value()) {
       if (*copied) {

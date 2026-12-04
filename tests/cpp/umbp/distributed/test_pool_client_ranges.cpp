@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -101,7 +102,8 @@ class GatherTestPlatform : public PoolPlatform {
                                       const std::vector<ResolvedEntry>&,
                                       const std::vector<std::vector<void*>>&,
                                       const std::vector<std::vector<size_t>>&,
-                                      const std::vector<std::vector<size_t>>&, int) override {
+                                      const std::vector<std::vector<size_t>>&, int,
+                                      double*) override {
     candidates.resize(1);  // Only the first key is attempted by fused gather.
     return copied_;
   }
@@ -886,6 +888,33 @@ TEST_F(PoolClientRangesTest, GpuPagedRangesPreserveBytesAndFailures) {
   EXPECT_EQ(actual, std::vector<char>(512, 0x5a));
   EXPECT_TRUE(target_->BatchGetRanges({}, {}, {}, {}).empty());
   EXPECT_EQ(target_->BatchGetRanges({keys[0]}, {{dst}}, {{}}, {{0}}), std::vector<bool>({false}));
+  target_->DeregisterMemory(gpu);
+}
+
+TEST_F(PoolClientRangesTest, GpuSingleRangeUsesPagedGather) {
+  if (!DeviceGatherEnabled() || !GatherPathAvailable()) GTEST_SKIP() << "gather unavailable";
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  std::vector<char> source(64);
+  for (size_t i = 0; i < source.size(); ++i) source[i] = static_cast<char>(i * 43);
+  ASSERT_TRUE(target_->Put("single-range", source.data(), source.size()));
+  void* gpu = nullptr;
+  ASSERT_EQ(hipMalloc(&gpu, 128), hipSuccess);
+  std::unique_ptr<void, decltype(&hipFree)> allocation(gpu, hipFree);
+  ASSERT_TRUE(target_->RegisterMemory(gpu, 128, mori::io::MemoryLocationType::GPU, 0,
+                                      MemoryRegistration::kLocalCopyOnly));
+  ASSERT_EQ(hipMemset(gpu, 0x5a, 128), hipSuccess);
+  const auto before = DeviceGatherLaunchCount();
+  ASSERT_EQ(target_->BatchGetRanges({"single-range"}, {{static_cast<char*>(gpu) + 16}},
+                                    {{source.size()}}, {{0}}),
+            std::vector<bool>{true});
+  // Regular gather needs multiple fragments; only paged gather can launch here.
+  const char* flag = std::getenv("UMBP_FUSED_PAGED_GATHER");
+  const bool fused = flag != nullptr && std::string(flag) == "1";
+  EXPECT_EQ(DeviceGatherLaunchCount(), before + (fused ? 1 : 0));
+  std::vector<char> actual(128), expected(128, 0x5a);
+  std::memcpy(expected.data() + 16, source.data(), source.size());
+  ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(actual, expected);
   target_->DeregisterMemory(gpu);
 }
 

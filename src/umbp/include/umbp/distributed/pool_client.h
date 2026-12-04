@@ -304,7 +304,8 @@ class PoolClient {
                                      const std::vector<ResolvedEntry>& resolved,
                                      const std::vector<std::vector<void*>>& dsts,
                                      const std::vector<std::vector<size_t>>& sizes,
-                                     const std::vector<std::vector<size_t>>& offsets);
+                                     const std::vector<std::vector<size_t>>& offsets,
+                                     double* copy_seconds = nullptr);
   PoolClientConfig config_;
   std::shared_ptr<PoolPlatform> platform_;
   std::atomic<bool> initialized_{false};
