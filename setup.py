@@ -853,10 +853,6 @@ class CMakeBuild(build_ext):
                 build_dir / "src/io/libmori_io.so",
                 root_dir / "python/mori/libmori_io.so",
             ),
-            (
-                build_dir / "src/metrics/libmori_metrics.so",
-                root_dir / "python/mori/libmori_metrics.so",
-            ),
             # JIT v2. plan_api looks for these next to the mori package first, so
             # this is where they have to land; without them a wheel raises
             # "libmori_ops_v2.so not found" on the hip backend, which a dev tree
@@ -875,6 +871,15 @@ class CMakeBuild(build_ext):
             files_to_copy.append(
                 (collective_so, root_dir / "python/mori/libmori_collective.so")
             )
+        # Not built with BUILD_METRICS=OFF. Keyed on the flag, not the file: a reused build dir
+        # keeps a stale one.
+        metrics_dst = root_dir / "python/mori/libmori_metrics.so"
+        if _env_flag("BUILD_METRICS", "ON"):
+            files_to_copy.append(
+                (build_dir / "src/metrics/libmori_metrics.so", metrics_dst)
+            )
+        elif metrics_dst.exists():
+            metrics_dst.unlink()
         # libmori_io.so needs it beside it unless BUILD_RAS=OFF built RAS out.
         ras_so = build_dir / "src/ras/libmori_ras.so"
         if build_ras == "ON":
@@ -1208,7 +1213,7 @@ mori_package_data = [
     "libmori_ops.so",
     "libmori_io.so",
     "libmori_application.so",
-    "libmori_metrics.so",
+    "libmori_metrics.so",  # optional: absent when BUILD_METRICS=OFF
     "libmori_collective.so",  # optional: only present when BUILD_COLLECTIVE=ON
     "libmori_ras.so",  # optional: absent when BUILD_RAS=OFF
     "libmori_jit.so",  # JIT v2 C ABI + plan registry
