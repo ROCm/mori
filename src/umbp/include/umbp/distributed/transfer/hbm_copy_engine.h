@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "umbp/common/host_registration.h"
+#include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
 
 namespace mori::umbp {
@@ -139,16 +140,12 @@ class HbmCopyEngine final : public TransferEngine {
   // launch cost); a segment never crosses a host registration piece.
   std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t expected_items = 0) const override;
 
-  // Performs the copies inline; the returned handle is already settled.
-  //
-  // Synchronous hipMemcpy, deliberately, matching LocalCopyEngine's contract
-  // that a local transfer costs no round trip.  An async/stream variant would
-  // overlap the segments within one plan, but the parallelism that actually
-  // matters here is ACROSS keys and already exists above this engine, in
-  // PoolClient's UMBP_DRAM_{READ,WRITE}_THREADS executors.  A shared stream
-  // would also need its own synchronization, since Submit is called from those
-  // worker threads concurrently — cost with no matching win at KV-block sizes,
-  // where a multi-MiB copy dwarfs the per-call launch overhead.
+  // Performs the copies inline; the returned handle is already settled,
+  // matching LocalCopyEngine's contract that a local transfer costs no round
+  // trip.  Each plan takes the route ChooseCopyRoute gives its kind of copy and
+  // mean fragment size: the gather kernel, a batch on the copy engine, or one
+  // copy per segment.  The parallelism across keys exists above this engine, in
+  // PoolClient's UMBP_DRAM_{READ,WRITE}_THREADS executors.
   std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override;
 
   // Gather streams created since process start, across all engines.  They are
@@ -156,6 +153,14 @@ class HbmCopyEngine final : public TransferEngine {
   // tracks the peak number of gathers in flight at once, not the number of
   // threads that have called Submit.  Lets a test assert the reuse.
   static uint64_t GatherStreamsCreated();
+
+  // Whether copies may go to the copy engine as hipMemcpyBatchAsync batches:
+  // built against HIP 7.12 or later, on a runtime that completes them
+  // (hipDriverGetVersion() >= 71826461) or with UMBP_HBM_COPY_BATCH=1, not
+  // turned off by UMBP_HBM_COPY_BATCH=0 or a failed batch.
+  static bool CopyBatchesEnabled();
+  // Such batches completed since process start, across all engines.
+  static uint64_t CopyBatchCount();
 
   // Creates `gather_streams_per_device` gather streams on every GPU, runs an
   // empty gather on each and a hipMemcpy each way on the null stream, so that
@@ -178,18 +183,18 @@ class HbmCopyEngine final : public TransferEngine {
   // number looks wrong.
   enum class GatherSkip : uint8_t {
     kTaken = 0,
-    kUnrecorded,                  // debug mode off, or a plan the pass never classified
-    kDisabled,                    // UMBP_DRAM_GATHER_KERNEL=0, or latched off by a failure
-    kHostToHost,                  // no GPU endpoint; never reaches this engine
-    kAcrossDevices,               // D2D between two GPUs without peer access, or an
-                                  // endpoint without a device
-    kEndpointsOverlap,            // D2D whose source and destination buffers overlap
-    kNoDevice,                    // neither endpoint named a device
-    kHostNotGatherable,           // host side outside every HostTierRegistration, or
-                                  // registered but unreachable from this device
-    kNoFragments,                 // plan contributed no segments
-    kTooFewFragments,             // < 2 in the bucket; one segment is hipMemcpy's best case
-    kFragmentAtOrAboveThreshold,  // mean segment >= kGatherFragmentThreshold
+    kUnrecorded,         // debug mode off, or a plan the pass never classified
+    kDisabled,           // UMBP_DRAM_GATHER_KERNEL=0, or latched off by a failure
+    kHostToHost,         // no GPU endpoint; never reaches this engine
+    kAcrossDevices,      // D2D between two GPUs without peer access, or an
+                         // endpoint without a device
+    kEndpointsOverlap,   // D2D whose source and destination buffers overlap
+    kNoDevice,           // neither endpoint named a device
+    kHostNotGatherable,  // host side outside every HostTierRegistration, or
+                         // registered but unreachable from this device
+    kNoFragments,        // plan contributed no segments
+    kTooFewFragments,    // < 2 in the bucket; one segment is hipMemcpy's best case
+    kOtherRoute,         // ChooseCopyRoute sent the plan another way
     kSetDeviceFailed,
     kNoStream,
     kLaunchFailed,
@@ -197,16 +202,24 @@ class HbmCopyEngine final : public TransferEngine {
   };
   static const char* GatherSkipName(GatherSkip reason);
 
-  // Run the gather kernel over the batch's eligible segments, bucketed by
-  // device.  Returns a per-plan flag: 1 means fully copied by the kernel, 0
-  // means "not taken" and never "failed" — Submit then runs its hipMemcpy loop
-  // for it, which reaches the same result whether or not fragments landed.
-  // May leave the current HIP device changed.
+  // Run the gather kernel over the segments of the plans routed to it and not
+  // `settled`, bucketed by device and kind of copy.  Returns a per-plan flag: 1
+  // means fully copied by the kernel, 0 means "not taken" and never "failed" —
+  // Submit then copies it segment by segment, which reaches the same result
+  // whether or not fragments landed.  May leave the current HIP device changed.
   //
   // `skip_reasons`, when non-null, is resized to plans.size() and filled with
   // the per-plan verdict.  Submit passes it only in debug mode.
   std::vector<char> GatherEligiblePlans(const std::vector<TransferPlan>& plans,
+                                        const std::vector<CopyRoute>& routes,
+                                        const std::vector<char>& settled,
                                         std::vector<GatherSkip>* skip_reasons);
+
+  // Copies the plans routed to hipMemcpyBatchAsync and marks them `done`; a
+  // plan it does not take gets the route it has without batches.  May leave the
+  // current HIP device changed.
+  void HipBatchPlans(const std::vector<TransferPlan>& plans, CopyBatches batches,
+                     std::vector<CopyRoute>* routes, std::vector<char>* done);
 
   // The address `device_id` must use to reach `ptr`, or null when no registered
   // region covers it or that device cannot gather from the one that does.

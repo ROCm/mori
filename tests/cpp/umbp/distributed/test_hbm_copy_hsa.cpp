@@ -263,17 +263,6 @@ class RestoreEnv {
   std::string saved_;
 };
 
-// At least two fragments averaging 8 KiB, and no upper bound.
-TEST(HsaBatchCopy, SizeRuleIsAFloorOfEightKiBAndNoCap) {
-  EXPECT_FALSE(HsaShapeEligible(0, 0));
-  EXPECT_FALSE(HsaShapeEligible(1, size_t{1} << 20));  // one fragment is hipMemcpy's case
-  EXPECT_FALSE(HsaShapeEligible(6000, 6000 * 2048));   // the kernel is faster
-  EXPECT_FALSE(HsaShapeEligible(2, 2 * kHsaMinMeanFragmentBytes - 2));
-  EXPECT_TRUE(HsaShapeEligible(2, 2 * kHsaMinMeanFragmentBytes));
-  EXPECT_TRUE(HsaShapeEligible(793, 793 * 8448));  // an indexer row of the KV pool
-  EXPECT_TRUE(HsaShapeEligible(72, 72 * 786432));  // over the gather kernel's 128 KiB cap
-}
-
 // The standalone server decides by this test whether to put
 // HSA_SDMA_LINEAR_B2B in the environment, and the engine decides by it whether
 // to use the copy: a value that turns the copy off must not leave ROCr in
@@ -390,8 +379,8 @@ TEST(HbmCopyEngineHsa, UnregisteredHostAndSingleFragmentStayOnHipMemcpy) {
   (void)hipFree(device);
 }
 
-// Fragments under the floor stay with the gather kernel: a copy engine batch of
-// them is slower, so the batch copy is not used even when it is on.
+// 2 KiB fragments stay with the gather kernel: the batch copy's cost per
+// fragment makes it slower there, so it is not used even when it is on.
 TEST(HbmCopyEngineHsa, SmallFragmentsStayWithTheGatherKernel) {
   SKIP_UNLESS_READY()
   constexpr size_t kSmall = 2048;
@@ -427,8 +416,8 @@ TEST(HbmCopyEngineHsa, SmallFragmentsStayWithTheGatherKernel) {
   (void)hipFree(device);
 }
 
-// UMBP_HBM_COPY_HSA_FORCE drops the size rule: the same 2 KiB fragments, and a
-// single fragment, take the batch copy; without it they do not.
+// UMBP_HBM_COPY_HSA_FORCE overrides the route table: the same 2 KiB fragments,
+// and a single fragment, take the batch copy; without it they do not.
 TEST(HbmCopyEngineHsa, ForceTakesSmallFragmentsAndASingleOne) {
   SKIP_UNLESS_READY()
   constexpr size_t kSmall = 2048;
@@ -489,9 +478,9 @@ TEST(HbmCopyEngineHsa, ForceTakesSmallFragmentsAndASingleOne) {
   (void)hipFree(device);
 }
 
-// Over the gather kernel's 128 KiB cap the copy engine is the better way, in both
-// directions: one batch, where hipMemcpy would be one call each.
-TEST(HbmCopyEngineHsa, FragmentsAboveTheGatherCapTakeTheBatchCopy) {
+// 256 KiB fragments take the batch copy in both directions: one batch, where
+// the alternative is one hipMemcpy each.
+TEST(HbmCopyEngineHsa, LargeFragmentsTakeTheBatchCopy) {
   SKIP_UNLESS_READY()
   constexpr size_t kLarge = size_t{256} << 10;
   constexpr int kCount = 8;
