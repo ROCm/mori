@@ -76,5 +76,10 @@ cmake -S . -B "$build" "${cmake_args[@]}" \
   -DMORI_RAS_MSAN_LIBCXX_ROOT="$libcxx_prefix"
 cmake --build "$build" --target ras_tests -j "${CMAKE_BUILD_PARALLEL_LEVEL:-8}"
 
+# CI can build here, then run the same tests on a hosted Ubuntu worker.
+if [[ "${MORI_RAS_BUILD_ONLY:-0}" == 1 ]]; then
+  exit 0
+fi
+
 export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=1:exit_code=86}"
 ctest --test-dir "$build" -R '^ras_' --no-tests=error --output-on-failure "$@"

@@ -392,16 +392,6 @@ def area_of(path):
     return "core", set(ALL)
 
 
-def ras_changed(files):
-    """RAS code, its test infrastructure, or a file containing a MORI-IO hook."""
-    return any(
-        path.startswith(("src/ras/", "include/mori/ras/", "tests/cpp/ras/"))
-        or path
-        in {"src/io/engine.cpp", "include/mori/io/common.hpp", "src/io/CMakeLists.txt"}
-        for path in files
-    )
-
-
 def lanes_for_files(files, labels):
     """(lanes, groups, reason) for a PR's files and labels."""
     found = [area_of(f) for f in files]
@@ -565,13 +555,11 @@ def decide(env):
         )
     if precommit not in (None, "success"):
         raise SystemExit(f"pre-commit is '{precommit}'; fix it to run GPU CI")
-    files = changed_files(env["REPO"], env["PR_NUMBER"])
     if full:
-        lanes = dict.fromkeys(LANES, True)
-        lanes["ras_changed"] = ras_changed(files)
-        return lanes, set(ALL), "ci:full label", full
-    lanes, groups, reason = lanes_for_files(files, labels)
-    lanes["ras_changed"] = ras_changed(files)
+        return dict.fromkeys(LANES, True), set(ALL), "ci:full label", full
+    lanes, groups, reason = lanes_for_files(
+        changed_files(env["REPO"], env["PR_NUMBER"]), labels
+    )
     return lanes, groups, reason, full
 
 
@@ -723,7 +711,6 @@ def main():
             json.dumps(
                 {
                     **lanes,
-                    "ras_changed": ras_changed(files),
                     "groups": [g for g in GROUPS if g in groups],
                     "reason": reason,
                 }
@@ -757,7 +744,6 @@ def main():
     with open(env["GITHUB_OUTPUT"], "a") as out:
         for lane in LANES:
             out.write(f"{lane}={str(lanes[lane]).lower()}\n")
-        out.write(f"ras_changed={str(lanes.get('ras_changed', False)).lower()}\n")
         out.write(f"groups={json.dumps(names)}\n")
         out.write(f"full={str(full).lower()}\n")
         out.write(f"reason={reason}\n")
