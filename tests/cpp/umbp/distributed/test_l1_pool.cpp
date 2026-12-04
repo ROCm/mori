@@ -94,6 +94,10 @@ class RecordingApi final : public MemoryApi {
   bool Synchronize(int device, std::string* error) override {
     ++synchronizes;
     if (on_synchronize) on_synchronize(device);
+    if (device == fail_drain_device) {
+      *error = "injected unknown completion";
+      return false;
+    }
     return host_->Synchronize(device, error);
   }
 
@@ -106,6 +110,7 @@ class RecordingApi final : public MemoryApi {
   int allocations = 0;
   int foreign_frees = 0;  // Free of memory Allocate never returned
   bool fail_copies = false;
+  int fail_drain_device = -1;
   std::function<void(int)> on_synchronize;
 
  private:
@@ -556,6 +561,20 @@ TEST_F(L1PoolTest, FetchIntoDefersUntilPreviousOwnersWritesComplete) {
   EXPECT_EQ(StatsOf("p1").held, 1u);
 }
 
+TEST_F(L1PoolTest, IpcFetchIntoPreservesIndexedAndRepeatedDestinations) {
+  Cache(0, {"new"}, 10);
+  const uint32_t dst = manager->Allocate("p1", 1).slots.at(0);
+  Fill(1, dst, 77);
+  ASSERT_TRUE(manager->Apply("p1", {{OpKind::kPublish, dst, "old"}}).ok);
+  FetchOptions options;
+  options.dst_slots = {dst, dst};
+  FetchResult result = manager->Fetch("p1", {"new", "new"}, options);
+  EXPECT_TRUE(result.status.ok);
+  EXPECT_EQ(result.copied_slots, 2u);
+  EXPECT_EQ(result.slots, options.dst_slots);
+  EXPECT_TRUE(Holds(1, dst, 10));
+}
+
 TEST_F(L1PoolTest, FetchIntoWaitsForTheOwnersCommitThenCopiesEverything) {
   Cache(0, {"a", "b"}, 10);
   const auto dst = manager->Allocate("p1", 2).slots;
@@ -978,6 +997,24 @@ TEST_F(L1PartsTest, APartThatFailsToCopyLeavesNothingBehind) {
   EXPECT_EQ(StatsOf("r1").vacant, kSlots);
   api->fail_copies = false;
   EXPECT_EQ(manager->Fetch("r1", {"k"}).slots.size(), 1u);
+}
+
+TEST_F(L1PartsTest, UnknownCompletionOfOnePartRetainsAllPartsAndSourcePins) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(([&] {
+                Bring(0);
+                Bring(1);
+                CacheOne(0, "k", 7);
+                api->fail_drain_device = Device(1, 1);
+                const auto failed = manager->Fetch("r1", {"k"});
+                const auto available = manager->Allocate("r0", kSlots, 0);
+                const bool retained =
+                    !failed.status.ok && failed.completion_unknown && failed.slots.empty() &&
+                    failed.copied_bytes == 0 && available.slots.size() == kSlots - 1 &&
+                    !manager->Detach("r1").ok && !manager->Allocate("r1", 1).status.ok;
+                _exit(retained ? 0 : 1);
+              }()),
+              ::testing::ExitedWithCode(0), "");
 }
 
 TEST_F(L1PartsTest, PoolsWithADifferentNumberOfPartsDoNotExchangeSlots) {

@@ -745,9 +745,8 @@ __device__ void EpCombineBody(EpArgs args) {
 
     T* outPtr = reinterpret_cast<T*>(args.outTokenBuf) + tokenId * kHidden + hiddenOffset;
 
-    // WarpAccum stops at the first null, so dedup/drop holes have to be
-    // compacted to the front first. Only worth the ballot at small worldSize,
-    // where holes are common (v1 uses the same <= 4 cutoff).
+    // WarpAccum skips nulls; compacting the holes only shortens its loop, which
+    // pays at small worldSize (v1 uses the same <= 4 cutoff).
     int validAccumCount = kTopk;
     if constexpr (kNpes <= 4) {
       int isValid = 0;
