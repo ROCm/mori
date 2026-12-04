@@ -68,7 +68,6 @@ _UMBP_ONLY_DEPS = (
     "libre2",
     "libcares",
     "libaddress_sorting",
-    "libhiredis",
     "libaio",
     "libisal",
     "liburing",

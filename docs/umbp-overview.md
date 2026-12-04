@@ -15,9 +15,8 @@ including in prefill-decode disaggregated serving.
   their batch forms.
 - **The master**, `umbp_master <address> [metrics_port]`, tracks which node
   holds which block, routes puts to nodes, and answers external-KV queries. It
-  keeps that metadata in memory, or in Redis when MORI is built with
-  `USE_REDIS_BACKEND=ON` and the master runs with `UMBP_METADATA_BACKEND=redis`
-  (see the [Redis metadata store design](https://github.com/ROCm/mori/blob/main/src/umbp/doc/design-redis-metadata-store.md)).
+  keeps that metadata in memory, so a restarted master starts empty and learns
+  it again from the peers' heartbeats.
 - **Peers** are each node's storage backends (DRAM, HBM, SSD) and the transfer
   engines that move data to and from them: MORI-IO for RDMA between nodes, local
   and HBM copy engines within a node, and POSIX or GDS for SSD.
