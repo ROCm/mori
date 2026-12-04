@@ -81,6 +81,17 @@ if(BUILD_UMBP)
   target_compile_definitions(mori_umbp_pybinds PRIVATE MORI_BUILD_UMBP)
 endif()
 
+# M2N (RFC #952) is its own module: experimental, and torch-free like libmori_m2n.
+if(BUILD_M2N)
+  add_library(mori_m2n_pybinds SHARED pybind_m2n.cpp)
+  set_source_files_properties(pybind_m2n.cpp PROPERTIES LANGUAGE HIP)
+  mori_pybind_module(mori_m2n_pybinds)
+  target_link_libraries(mori_m2n_pybinds mori_m2n)
+  if(DEFINED GPU_TARGETS)
+    set_target_properties(mori_m2n_pybinds PROPERTIES HIP_ARCHITECTURES "${GPU_TARGETS}")
+  endif()
+endif()
+
 if(BUILD_XLA_FFI_OPS)
   target_sources(mori_pybinds PRIVATE pybind_xla_ffi_ops.cpp)
 
