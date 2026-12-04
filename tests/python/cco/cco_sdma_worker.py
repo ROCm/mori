@@ -19,7 +19,11 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Ranks for ``test_cco_sdma.py``: rank 0 prints one ``RESULT_JSON`` line per case."""
+"""Ranks for ``test_cco_sdma.py``: rank 0 prints one ``RESULT_JSON`` line per case.
+
+Every op shares one inbox, so the cases also check that reduce-scatter and all-gather
+advance one epoch and credit timeline: each case starts where the previous one stopped.
+"""
 
 import json
 import os
@@ -30,12 +34,14 @@ import torch.distributed as dist
 from mori.cco import Communicator, UniqueId
 from mori.ops.cco_sdma import (
     RS_DTYPES,
+    CcoSdmaAllGather,
     CcoSdmaInbox,
     CcoSdmaReduceScatter,
 )
 
 CAPACITY = 4 << 20
 SHARD_BYTES = (16, (64 << 10) + 16, CAPACITY)
+AG_DTYPES = (torch.int32, torch.float16, torch.uint8)
 GRAPH_EPOCHS = 10
 
 
@@ -48,6 +54,14 @@ def _rs_input(rank, world, n, dtype, salt):
 def _rs_want(rank, world, n, dtype, salt):
     total = sum(_rs_input(r, world, n, torch.float32, salt)[rank] for r in range(world))
     return total.view(1, n).to(dtype)
+
+
+def _ag_input(rank, n, dtype, salt):
+    return ((torch.arange(n, device="cuda") + rank * n + salt) % 251).to(dtype)
+
+
+def _ag_want(world, n, dtype, salt):
+    return ((torch.arange(world * n, device="cuda") + salt) % 251).to(dtype)
 
 
 def case_setup_fault(comm, stream, agree):
@@ -70,7 +84,7 @@ def case_setup_fault(comm, stream, agree):
     return {"ok": True}
 
 
-def case_validation(rs, stream):
+def case_validation(rs, ag, stream):
     """Bad buffers raise before a launch: the cases after this one still pair up."""
     world, rank = rs.inbox.world_size, rs.inbox.rank
     good = torch.zeros(world, 4, device="cuda")
@@ -79,6 +93,13 @@ def case_validation(rs, stream):
         lambda: rs.reduce_scatter(good[rank].view(1, 4).int(), good.int()),
         lambda: rs.reduce_scatter(torch.zeros(1, 4), good),
         lambda: rs.reduce_scatter(good[rank].view(1, 4), good, torch.cuda.Stream()),
+        lambda: ag.all_gather(good, torch.zeros(2, 4, device="cuda")),
+        lambda: ag.all_gather(good, good[(rank + 1) % world].view(1, 4)),
+        lambda: ag.all_gather(
+            torch.zeros(world, CAPACITY // 4 + 4, device="cuda"),
+            torch.zeros(1, CAPACITY // 4 + 4, device="cuda"),
+        ),
+        lambda: ag.all_gather(good, good[rank].view(1, 4), torch.cuda.Stream()),
     ]
     raised = 0
     for call in bad:
@@ -96,7 +117,7 @@ def case_validation(rs, stream):
     return {"ok": raised == len(bad) and unforked_ok, "raised": raised}
 
 
-def case_eager(rs, stream):
+def case_eager(rs, ag, stream):
     """Every dtype at one pack, an uneven size and the full capacity."""
     world, rank = rs.inbox.world_size, rs.inbox.rank
     bad = []
@@ -111,6 +132,15 @@ def case_eager(rs, stream):
             stream.synchronize()
             if not torch.equal(out, _rs_want(rank, world, n, dtype, salt)):
                 bad.append(("rs", nbytes, str(dtype)))
+        for dtype in AG_DTYPES:
+            salt += 1
+            n = nbytes // dtype.itemsize
+            src = _ag_input(rank, n, dtype, salt)
+            out = torch.empty(world * n, dtype=dtype, device="cuda")
+            ag.all_gather(out, src, stream)
+            stream.synchronize()
+            if not torch.equal(out, _ag_want(world, n, dtype, salt)):
+                bad.append(("ag", nbytes, str(dtype)))
     if world >= 4:
         # Narrow BF16 accumulation rounds 256 + 1 back to 256 before cancellation.
         value = (256.0, 1.0, -256.0)[rank] if rank < 3 else 0.0
@@ -120,46 +150,85 @@ def case_eager(rs, stream):
         stream.synchronize()
         if not torch.equal(out, torch.ones_like(out)):
             bad.append(("rs", "BF16 FP32 accumulation"))
-    # In place: the output is the local input shard.
+    # In place: the output is the local input shard / the input is the local slice.
     n = 4096
     src = _rs_input(rank, world, n, torch.float32, 99)
     rs.reduce_scatter(src[rank].view(1, n), src)
+    out = torch.empty(world, n, dtype=torch.int32, device="cuda")
+    out[rank].copy_(_ag_input(rank, n, torch.int32, 99))
+    ag.all_gather(out.view(-1), out[rank])
     stream.synchronize()
     if not torch.equal(src[rank].view(1, n), _rs_want(rank, world, n, src.dtype, 99)):
         bad.append(("rs", "in place"))
+    if not torch.equal(out.view(-1), _ag_want(world, n, torch.int32, 99)):
+        bad.append(("ag", "in place"))
     return {"ok": not bad, "bad": bad}
 
 
-def case_graph(rs, stream):
-    """Capture reduce-scatter once: replayed on new data, then back to back."""
+def case_graph(rs, ag, stream):
+    """Both collectives captured once: replayed on new data, then back to back."""
     world, rank = rs.inbox.world_size, rs.inbox.rank
     n = 64 << 10
     rs_in = torch.zeros(world, n, dtype=torch.bfloat16, device="cuda")
     rs_out = torch.zeros(1, n, dtype=torch.bfloat16, device="cuda")
+    ag_in = torch.zeros(n, dtype=torch.int32, device="cuda")
+    ag_out = torch.zeros(world * n, dtype=torch.int32, device="cuda")
     rs_acc = torch.zeros(1, n, dtype=torch.float32, device="cuda")
+    ag_acc = torch.zeros(world * n, dtype=torch.int64, device="cuda")
     graph = torch.cuda.CUDAGraph()
     stream.synchronize()
     with torch.cuda.graph(graph, stream=stream):
         rs.reduce_scatter(rs_out, rs_in)
+        ag.all_gather(ag_out, ag_in)
         rs_acc.add_(rs_out)
+        ag_acc.add_(ag_out)
     stream.synchronize()
 
     fresh = True
     for salt in range(GRAPH_EPOCHS):
         rs_in.copy_(_rs_input(rank, world, n, rs_in.dtype, salt))
+        ag_in.copy_(_ag_input(rank, n, ag_in.dtype, salt))
         graph.replay()
         stream.synchronize()
         fresh &= torch.equal(rs_out, _rs_want(rank, world, n, rs_out.dtype, salt))
+        fresh &= torch.equal(ag_out, _ag_want(world, n, ag_out.dtype, salt))
 
     # No host sync between replays: only the device credits pace the slots.
     salt = GRAPH_EPOCHS - 1
     rs_acc.zero_()
+    ag_acc.zero_()
     for _ in range(GRAPH_EPOCHS):
         graph.replay()
     stream.synchronize()
     rs_want = _rs_want(rank, world, n, torch.float32, salt) * GRAPH_EPOCHS
-    queued = torch.equal(rs_acc, rs_want)
+    ag_want = _ag_want(world, n, torch.int64, salt) * GRAPH_EPOCHS
+    queued = torch.equal(rs_acc, rs_want) and torch.equal(ag_acc, ag_want)
     return {"ok": fresh and queued, "fresh": fresh, "queued": queued}
+
+
+def case_interleaved(rs, ag, stream):
+    """Eager reduce-scatter and all-gather alternate with no host sync between."""
+    world, rank = rs.inbox.world_size, rs.inbox.rank
+    held = []
+    for salt in range(12):
+        n = 1024 * (1 + salt % 3)
+        if salt % 3 == 2:  # two of a kind in a row, too
+            src = _ag_input(rank, n, torch.int32, salt)
+            out = torch.empty(world * n, dtype=torch.int32, device="cuda")
+            ag.all_gather(out, src)
+            held.append((out, src, _ag_want(world, n, torch.int32, salt)))
+        dtype = RS_DTYPES[salt % 3]
+        src = _rs_input(rank, world, n, dtype, salt)
+        out = torch.empty(1, n, dtype=dtype, device="cuda")
+        rs.reduce_scatter(out, src)
+        held.append((out, src, _rs_want(rank, world, n, dtype, salt)))
+        src = _ag_input(rank, n, torch.uint8, salt)
+        out = torch.empty(world * n, dtype=torch.uint8, device="cuda")
+        ag.all_gather(out, src)
+        held.append((out, src, _ag_want(world, n, torch.uint8, salt)))
+    stream.synchronize()
+    bad = [i for i, (out, _, want) in enumerate(held) if not torch.equal(out, want)]
+    return {"ok": not bad, "bad": bad}
 
 
 def print_case(name, result):
@@ -194,16 +263,19 @@ def main():
         print_case("setup_fault", case_setup_fault(comm, stream, agree))
         inbox = CcoSdmaInbox(comm, CAPACITY, agree=agree, stream=stream)
         rs = CcoSdmaReduceScatter(comm, inbox=inbox)
+        ag = CcoSdmaAllGather(comm, inbox=inbox, record_streams=False)
         for name, case in [
             ("validation", case_validation),
             ("eager", case_eager),
             ("graph", case_graph),
+            ("interleaved", case_interleaved),
         ]:
-            print_case(name, case(rs, stream))
+            print_case(name, case(rs, ag, stream))
             # Every rank drains before any rank frees what the case's graphs captured.
             stream.synchronize()
             dist.barrier()
         rs.close()
+        ag.close()
         inbox.close()
         closed_ok = comm.is_valid
     dist.barrier()

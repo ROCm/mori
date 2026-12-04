@@ -449,3 +449,45 @@ class CcoSdmaReduceScatter(_Collective):
             packs,
             packs,
         )
+
+
+class CcoSdmaAllGather(_Collective):
+    """Gather along dim 0 via a peer inbox followed by a vectorized copy-out.
+
+    Pass an existing ``inbox`` to share its stream/epochs; other setup options
+    apply only when this op constructs its own inbox. With ``record_streams=False``
+    the caller is responsible for retaining both buffers until the stream is done.
+    """
+
+    def __init__(self, comm, max_shard_bytes=None, *, agree=None, **kwargs):
+        super().__init__(comm, max_shard_bytes, agree=agree, **kwargs)
+        self._load_kernels(
+            "ag_post_and_wait_kernel", "ag_copy_and_release_kernel", agree=agree
+        )
+
+    def all_gather(self, output, input, stream=None):
+        """Enqueue a gather; output is ready in inbox stream order."""
+        self._check_stream(stream)
+        _check_tensor(input, self.inbox.stream.device)
+        _check_tensor(output, self.inbox.stream.device)
+        ranks = self.inbox.world_size
+        shard_bytes = input.nbytes
+        self._check_shard(shard_bytes)
+        if (
+            output.shape != (ranks * input.shape[0], *input.shape[1:])
+            or output.dtype != input.dtype
+        ):
+            raise ValueError("output must match all input shards in shape and dtype")
+        src, dst = input.data_ptr(), output.data_ptr()
+        local = dst + self.inbox.rank * shard_bytes
+        if src != local and src < dst + ranks * shard_bytes and dst < src + shard_bytes:
+            raise ValueError("input may overlap output only as the exact local shard")
+        self._enqueue(
+            "ag_post_and_wait_kernel",
+            "ag_copy_and_release_kernel",
+            output,
+            input,
+            shard_bytes,
+            ranks * (shard_bytes // PACK_BYTES),
+            shard_bytes,
+        )
