@@ -72,17 +72,27 @@ class KernelRegistry {
 // Requires BUILD_OPS_DEVICE=ON at CMake build time.
 // -----------------------------------------------------------------------
 
-// Full dispatch: prepare input + launch kernel
+// Full dispatch: prepare input + launch kernel.
+// replay_mode=true reuses a cached dest-slot map instead of recomputing the atomic slot
+// assignment, so recv order is reproducible (the backward pass relies on this).
+// replay_dest_map (IntraNode only): if non-null, replay from this caller-owned map
+// instead of the handle's dispDestTokIdMap.
 void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights, void* scales,
                     void* indices, int64_t num_tokens, hipDataType dtype, int block_num = -1,
                     int rdma_block_num = -1, int warp_per_block = -1, hipStream_t stream = 0,
-                    int hidden_dim = -1);
+                    int hidden_dim = -1, bool replay_mode = false,
+                    index_t* replay_dest_map = nullptr);
 
-// Full combine: prepare input + launch kernel
+// Full combine: prepare input + launch kernel.
+// routing-handle mode (training backward): if routing_dest_map/routing_src_map/total_recv are
+// non-null, combine gathers using those caller-owned maps and count instead of the handle's cached
+// state, and skips the end-of-combine totalRecvTokenNum reset (which would otherwise race a sibling
+// backward dispatch repopulating that counter).
 void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, void* indices,
                    int64_t num_tokens, hipDataType dtype, int block_num = -1,
                    int rdma_block_num = -1, int warp_per_block = -1, int use_external_inp_buf = -1,
-                   hipStream_t stream = 0, int hidden_dim = -1);
+                   hipStream_t stream = 0, int hidden_dim = -1, index_t* routing_dest_map = nullptr,
+                   index_t* total_recv = nullptr, index_t* routing_src_map = nullptr);
 
 // Async split: dispatch recv phase
 void LaunchDispatchRecv(EpDispatchCombineHandle& handle, int block_num = -1,
