@@ -25,12 +25,16 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "umbp/common/host_registration.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
 
 namespace mori::umbp {
+
+class MediumBackend;
+struct ResolvedEntry;
 
 // The one-endpoint-is-GPU implementation of TransferEngine.
 //
@@ -112,6 +116,15 @@ class HbmCopyEngine final : public TransferEngine {
   // host memory (UMBP_DRAM_HOST_REGISTER_MAX_MB); for tests.
   void AddHostGatherRegion(void* base, size_t bytes, HostRegistrationBudget* budget);
   void ClearHostGatherRegions();
+
+  // nullopt: no copy; false: failed; true: candidates contains the copied objects.
+  // copy_seconds optionally accumulates metadata upload, kernel launch, and wait time.
+  std::optional<bool> CopyPagedRanges(const MediumBackend& backend, std::vector<size_t>& candidates,
+                                      const std::vector<ResolvedEntry>& resolved,
+                                      const std::vector<std::vector<void*>>& dsts,
+                                      const std::vector<std::vector<size_t>>& sizes,
+                                      const std::vector<std::vector<size_t>>& offsets, int device,
+                                      double* copy_seconds = nullptr);
 
   // Both endpoints addressable in this process, at least one of them GPU.
   //
