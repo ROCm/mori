@@ -136,10 +136,16 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
   HIP_RUNTIME_CHECK(
       hipMemset(comm->sdmaDevHandles, 0, numSlots * sizeof(ccoSdmaQueueDeviceHandle*)));
 
+  bool paired = comm->sdmaNumQueue > 1 && comm->sdmaNumQueue % 2 == 0;
   for (int lsa = 0; lsa < comm->lsaSize; lsa++) {
     int pe = comm->myNodeStart + lsa;
     if (!comm->ctx->GetPeerCapabilities(pe).canSDMA) continue;
     int dstNode = comm->ctx->KfdNodeId(pe);
+    for (int q = 0; q + 1 < comm->sdmaNumQueue && pe != comm->rank; q += 2) {
+      auto* a = anvil::anvil.getSdmaQueue(srcNode, dstNode, q);
+      auto* b = anvil::anvil.getSdmaQueue(srcNode, dstNode, q + 1);
+      paired = paired && a != nullptr && b != nullptr && a->engineId() != b->engineId();
+    }
     for (int q = 0; q < comm->sdmaNumQueue; q++) {
       // anvil returns its own SdmaQueueDeviceHandle*; cco stores it as an opaque
       // ccoSdmaQueueDeviceHandle* (layout-compatible, byte-copied by sizeof).
@@ -156,6 +162,7 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
                                   sizeof(handle), hipMemcpyHostToDevice));
     }
   }
+  comm->sdmaPairedLocal = paired;
 #else
   ccoSdmaReportNoQueues(requestedChannels > 0, requestedChannels,
                         "this mori was built BUILD_CCO_SDMA=OFF");
@@ -2305,6 +2312,16 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     uint64_t* myRawVa = sdma.signalBuf;
     std::vector<uint64_t*> rawVas(comm->worldSize, nullptr);
     comm->bootNet->Allgather(&myRawVa, rawVas.data(), sizeof(uint64_t*));
+
+    // Paired engines only if every rank has them: kernels pick their queues by it on both ends.
+    int myPaired = comm->sdmaPairedLocal ? 1 : 0;
+    std::vector<int> allPaired(comm->worldSize, 0);
+    comm->bootNet->Allgather(&myPaired, allPaired.data(), sizeof(int));
+    sdma.sdmaPairedEngines = 1;
+    for (int v : allPaired) sdma.sdmaPairedEngines &= static_cast<uint32_t>(v);
+    MORI_SHMEM_INFO(
+        "ccoDevCommCreate: SDMA queues q and q ^ 1 on different engines: {} (this rank {})",
+        sdma.sdmaPairedEngines ? "every rank" : "not on every rank", myPaired);
 
     std::vector<uint64_t*> peerPtrs_host(comm->lsaSize, nullptr);
     peerPtrs_host[comm->lsaRank] = sdma.signalBuf;

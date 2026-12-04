@@ -57,6 +57,7 @@ class SdmaQueue {
 
   SdmaQueueDeviceHandle* deviceHandle() const;
 
+  // The SDMA engine the queue was created on.
   uint32_t engineId() const { return engineId_; }
 
   // Host address of the queue's doorbell (see KernelCanRingSdmaDoorbell).

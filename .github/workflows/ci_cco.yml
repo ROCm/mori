@@ -138,8 +138,8 @@ jobs:
         run: |
           # No GPU needed: arch-string matching, the ASIC-revision table keys and their
           # CU fit, the per-target macro guard, the FlyDSL schedules' bounds, the AsyncLL
-          # defaults per arch, the peak / capped tuning profiles, and the combine quant
-          # type names. The tables load from the installed package, so a build that
+          # defaults per arch, the v2_sdma config and launch selection, the peak / capped
+          # tuning profiles, and the combine quant type names. The tables load from the installed package, so a build that
           # ships no tables, or a table that fails to parse, fails here.
           $CT exec $CONTAINER bash -c "\
             cd $GITHUB_WORKSPACE && \
@@ -148,6 +148,7 @@ jobs:
               tests/python/ops/dispatch_combine_v2/test_v2_tuning_tables.py \
               tests/python/ops/dispatch_combine_v2/test_tuning_configs.py \
               tests/python/ops/dispatch_combine_v2/test_asyncll_options.py \
+              tests/python/ops/dispatch_combine_v2/test_v2_sdma_options.py \
               tests/python/ops/dispatch_combine_v2/test_tuning_profile.py \
               tests/python/ops/dispatch_combine_v2/test_quant_types.py"
 
@@ -169,7 +170,8 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             for t in test_sdma_put test_sdma_get test_sdma_put_mt test_sdma_block test_sdma_edge \
                      test_sdma_signal test_sdma_warp_issue test_sdma_put2d \
-                     test_sdma_put2d_shapes test_sdma_wait_broadcast; do \
+                     test_sdma_put2d_shapes test_sdma_wait_broadcast test_sdma_run_packets \
+                     test_sdma_signal_order test_sdma_place; do \
               echo \"=== \$t ===\" && \
               out=\$(timeout 240 ./build/tests/cpp/cco/\$t 8 2>&1) || { echo \"\$out\"; exit 1; }; \
               echo \"\$out\"; \

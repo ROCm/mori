@@ -298,3 +298,29 @@ def asyncll_plan(name):
         plan = make_plan(f"ep_asyncll_{name}", enums=_INTERNODE_ENUMS)
         _asyncll_seg_plans[name] = plan
     return plan
+
+
+# intranode_kernel="v2_sdma" (ep_v2sdma_spec.cpp): the internode Request and Args
+# schema, its own kernels. Made on first use, like the segmented passes.
+V2SDMA_PASSES = (
+    "dispatch",
+    "dispatch_small",
+    "combine_send",
+    "combine_send_fold",
+    "combine_recv",
+    "combine_recv_fold",
+    "combine_stream",
+    "combine_stream_fold",
+)
+_v2sdma_plans = {}
+
+
+def v2sdma_plan(name):
+    """The Plan class of v2_sdma pass `name` (V2SDMA_PASSES)."""
+    if name not in V2SDMA_PASSES:
+        raise KeyError(f"unknown v2_sdma pass {name!r}; have {V2SDMA_PASSES}")
+    plan = _v2sdma_plans.get(name)
+    if plan is None:
+        plan = make_plan(f"ep_v2sdma_{name}", enums=_INTERNODE_ENUMS)
+        _v2sdma_plans[name] = plan
+    return plan
