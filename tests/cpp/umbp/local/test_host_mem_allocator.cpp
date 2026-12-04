@@ -27,7 +27,10 @@
 #include <dirent.h>
 #include <linux/mempolicy.h>
 #include <sched.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #endif
 
 // The checks below are plain asserts; keep them live in Release test builds.
@@ -36,12 +39,14 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace mori::umbp;
@@ -126,6 +131,233 @@ void TestAnonymousAllocFreeRoundTrip() {
   assert(handle.mapped_size == 0);
   assert(handle.actual_backing == HostBufferBacking::kAnonymous);
   assert(handle.actual_alignment == GetPageSize());
+  std::printf("    PASS\n");
+}
+
+bool HostThpEnabled() {
+  std::ifstream enabled("/sys/kernel/mm/transparent_hugepage/enabled");
+  std::string mode;
+  return enabled.is_open() && std::getline(enabled, mode) &&
+         mode.find("[never]") == std::string::npos;
+}
+
+// A THP request either takes the THP path (2 MiB-aligned, 2 MiB-rounded) and
+// reports 2 MiB exactly when every PMD is huge, or, with THP unavailable,
+// takes the plain path.  Returns whether the buffer is fully THP-backed.
+bool CheckThpHandle(const HostBufferHandle& handle, size_t bytes) {
+  assert(handle.valid());
+  assert(handle.requested_size == bytes);
+  assert(handle.actual_backing == HostBufferBacking::kAnonymous);
+  if (!HostThpEnabled()) {
+    assert(handle.mapped_size == AlignUp(bytes, GetPageSize()));
+    assert(handle.actual_alignment == GetPageSize());
+    return false;
+  }
+  assert(handle.mapped_size == AlignUp(bytes, kHugepage2Mb));
+  assert(reinterpret_cast<uintptr_t>(handle.ptr) % kHugepage2Mb == 0);
+  const auto backed = HostMemAllocator::HugeBackedBytes(handle.ptr, handle.mapped_size);
+  const bool full = backed.has_value() && *backed >= handle.mapped_size;
+  assert(handle.actual_alignment == (full ? kHugepage2Mb : GetPageSize()));
+  return full;
+}
+
+void TestAnonymousThpWhenEnabled() {
+  std::printf("  AnonymousThpWhenEnabled...\n");
+  setenv("UMBP_HOST_USE_THP", "1", 1);
+  HostMemAllocator allocator;
+  HostBufferOptions opts;
+  opts.backing = HostBufferBacking::kAnonymous;
+
+  // Not a hugepage multiple: the mapping still rounds to whole 2 MiB pages.
+  constexpr size_t bytes = (64ULL << 20) + 12345;
+  auto handle = allocator.Alloc(bytes, opts);
+  const bool full = CheckThpHandle(handle, bytes);
+  TouchRange(handle);
+  allocator.Free(handle);
+  assert(!handle.valid());
+
+  // A lazy buffer (e.g. the per-Get re-cache copy) stays on base pages.
+  opts.prefault = false;
+  constexpr size_t lazy_bytes = 4 * kHugepage2Mb + 12345;
+  auto lazy = allocator.Alloc(lazy_bytes, opts);
+  assert(lazy.valid());
+  assert(lazy.mapped_size == AlignUp(lazy_bytes, GetPageSize()));
+  assert(lazy.actual_alignment == GetPageSize());
+  TouchRange(lazy);
+  allocator.Free(lazy);
+  opts.prefault = true;
+
+  // Accepted spellings match GetEnvBool: case-insensitive, whitespace-trimmed.
+  setenv("UMBP_HOST_USE_THP", " True ", 1);
+  auto spelled = allocator.Alloc(bytes, opts);
+  CheckThpHandle(spelled, bytes);
+  allocator.Free(spelled);
+
+  for (const char* off : {"0", "off", "garbage"}) {
+    setenv("UMBP_HOST_USE_THP", off, 1);
+    auto plain = allocator.Alloc(bytes, opts);
+    assert(plain.valid());
+    assert(plain.actual_alignment == GetPageSize());
+    assert(plain.mapped_size == AlignUp(bytes, GetPageSize()));
+    allocator.Free(plain);
+  }
+  unsetenv("UMBP_HOST_USE_THP");
+  auto plain = allocator.Alloc(bytes, opts);
+  assert(plain.valid());
+  assert(plain.actual_alignment == GetPageSize());
+  assert(plain.mapped_size == AlignUp(bytes, GetPageSize()));
+  allocator.Free(plain);
+  std::printf("    PASS (%s)\n", full ? "fully THP-backed" : "partial THP coverage on this host");
+}
+
+void TestThpSplitIsDetected() {
+  std::printf("  ThpSplitIsDetected...\n");
+  setenv("UMBP_HOST_USE_THP", "1", 1);
+  HostMemAllocator allocator;
+  constexpr size_t bytes = 8 * kHugepage2Mb;
+  auto handle = allocator.Alloc(bytes, HostBufferOptions{});
+  unsetenv("UMBP_HOST_USE_THP");
+  if (!CheckThpHandle(handle, bytes)) {
+    allocator.Free(handle);
+    std::printf("    SKIPPED (buffer not fully THP-backed on this host)\n");
+    return;
+  }
+  // Changing the protection of one base page splits the PMD around it:
+  // that 2 MiB is now 4 KiB-mapped, and coverage must drop by exactly it.
+  auto* split = static_cast<char*>(handle.ptr) + 3 * kHugepage2Mb + GetPageSize();
+  assert(mprotect(split, GetPageSize(), PROT_READ) == 0);
+  const auto backed = HostMemAllocator::HugeBackedBytes(handle.ptr, handle.mapped_size);
+  assert(backed.has_value());
+  assert(*backed == handle.mapped_size - kHugepage2Mb);
+  // The split hugepage alone has no hugepage coverage (both measurements).
+  const auto split_backed = HostMemAllocator::HugeBackedBytes(
+      static_cast<char*>(handle.ptr) + 3 * kHugepage2Mb, kHugepage2Mb);
+  assert(split_backed.has_value() && *split_backed == 0);
+  allocator.Free(handle);
+  std::printf("    PASS\n");
+}
+
+void TestConcurrentThpAllocsReportConsistently() {
+  std::printf("  ConcurrentThpAllocsReportConsistently...\n");
+  setenv("UMBP_HOST_USE_THP", "1", 1);
+  // Unbound buffers prefaulted side by side used to merge into one VMA, so
+  // per-VMA smaps coverage of one counted the other's hugepages.
+  constexpr int kThreads = 4;
+  constexpr size_t bytes = 32 * kHugepage2Mb;
+  HostMemAllocator allocator;
+  std::vector<HostBufferHandle> handles(kThreads);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < kThreads; ++i) {
+    threads.emplace_back([&, i] {
+      HostBufferOptions opts;
+      opts.prefault_threads = 2;
+      handles[i] = allocator.Alloc(bytes, opts);
+    });
+  }
+  for (auto& t : threads) t.join();
+  unsetenv("UMBP_HOST_USE_THP");
+  int full = 0;
+  for (auto& handle : handles) {
+    full += CheckThpHandle(handle, bytes) ? 1 : 0;
+    allocator.Free(handle);
+  }
+  std::printf("    PASS (%d/%d fully THP-backed)\n", full, kThreads);
+}
+
+void TestThpDisabledUsesBasePages() {
+  std::printf("  ThpDisabledUsesBasePages...\n");
+#if defined(__linux__) && defined(PR_SET_THP_DISABLE)
+  // With THP off for the process, madvise(MADV_HUGEPAGE) would still succeed
+  // yet never yield a hugepage: skip the 2 MiB over-map and use the plain path.
+  const pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) _exit(77);
+    setenv("UMBP_HOST_USE_THP", "1", 1);
+    HostMemAllocator allocator;
+    constexpr size_t bytes = 8 * kHugepage2Mb + 12345;
+    auto handle = allocator.Alloc(bytes, HostBufferOptions{});
+    const bool ok = handle.valid() && handle.actual_alignment == GetPageSize() &&
+                    handle.mapped_size == AlignUp(bytes, GetPageSize());
+    if (handle.valid()) TouchRange(handle);
+    allocator.Free(handle);
+    _exit(ok ? 0 : 1);
+  }
+  int status = 0;
+  assert(waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    std::printf("    SKIPPED (PR_SET_THP_DISABLE unavailable)\n");
+    return;
+  }
+  assert(WEXITSTATUS(status) == 0);
+  std::printf("    PASS\n");
+#else
+  std::printf("    SKIPPED (no PR_SET_THP_DISABLE)\n");
+#endif
+}
+
+std::string SmapsVma(uintptr_t begin, uintptr_t end, size_t anon_huge_kb, size_t shared_hugetlb_kb,
+                     size_t private_hugetlb_kb) {
+  char header[128];
+  std::snprintf(header, sizeof(header), "%lx-%lx rw-p 00000000 00:00 0 [anon:umbp_thp_0]\n",
+                static_cast<unsigned long>(begin), static_cast<unsigned long>(end));
+  std::ostringstream vma;
+  vma << header << "Size:           " << (end - begin) / 1024 << " kB\n"
+      << "Rss:            " << (end - begin) / 1024 << " kB\n"
+      << "AnonHugePages:  " << anon_huge_kb << " kB\n"
+      << "Shared_Hugetlb: " << shared_hugetlb_kb << " kB\n"
+      << "Private_Hugetlb: " << private_hugetlb_kb << " kB\n"
+      << "VmFlags: rd wr mr mw me ac hg\n";
+  return vma.str();
+}
+
+void TestSmapsHugeBytesIsALowerBound() {
+  std::printf("  SmapsHugeBytesIsALowerBound...\n");
+  using mori::umbp::detail::SmapsHugeBytes;
+  constexpr uintptr_t kBase = 0x7f0000000000ULL;
+  constexpr size_t kMiB = 1ULL << 20;
+  constexpr size_t kKiBPerMiB = 1024;
+  auto scan = [](const std::string& text, uintptr_t begin, uintptr_t end) {
+    std::istringstream in(text);
+    const auto bytes = SmapsHugeBytes(in, begin, end);
+    assert(bytes.has_value());
+    return *bytes;
+  };
+
+  // Exactly the buffer's VMA.
+  const std::string exact = SmapsVma(kBase, kBase + 32 * kMiB, 30 * kKiBPerMiB, 0, 0);
+  assert(scan(exact, kBase, kBase + 32 * kMiB) == 30 * kMiB);
+
+  // Merged with a 32 MiB neighbour: 40 MiB huge in a 64 MiB VMA proves only
+  // 40 - 32 = 8 MiB of it lies in the buffer.
+  const std::string merged = SmapsVma(kBase, kBase + 64 * kMiB, 40 * kKiBPerMiB, 0, 0);
+  assert(scan(merged, kBase, kBase + 32 * kMiB) == 8 * kMiB);
+  assert(scan(merged, kBase + 32 * kMiB, kBase + 64 * kMiB) == 8 * kMiB);
+  // A neighbour huge enough to cover itself proves nothing about the buffer.
+  const std::string mostly = SmapsVma(kBase, kBase + 64 * kMiB, 32 * kKiBPerMiB, 0, 0);
+  assert(scan(mostly, kBase, kBase + 32 * kMiB) == 0);
+  // A fully huge merged VMA fully covers the buffer.
+  const std::string all = SmapsVma(kBase, kBase + 64 * kMiB, 64 * kKiBPerMiB, 0, 0);
+  assert(scan(all, kBase, kBase + 32 * kMiB) == 32 * kMiB);
+
+  // A buffer spanning two VMAs (e.g. split by mprotect), plus VMAs before
+  // and after it that must not count.
+  const std::string spanning =
+      SmapsVma(kBase - 4 * kMiB, kBase, 4 * kKiBPerMiB, 0, 0) +
+      SmapsVma(kBase, kBase + 16 * kMiB, 16 * kKiBPerMiB, 0, 0) +
+      SmapsVma(kBase + 16 * kMiB, kBase + 32 * kMiB, 14 * kKiBPerMiB, 0, 0) +
+      SmapsVma(kBase + 32 * kMiB, kBase + 64 * kMiB, 32 * kKiBPerMiB, 0, 0);
+  assert(scan(spanning, kBase, kBase + 32 * kMiB) == 30 * kMiB);
+
+  // hugetlb mappings report under the Hugetlb fields, not AnonHugePages.
+  const std::string hugetlb =
+      SmapsVma(kBase, kBase + 32 * kMiB, 0, 8 * kKiBPerMiB, 24 * kKiBPerMiB);
+  assert(scan(hugetlb, kBase, kBase + 32 * kMiB) == 32 * kMiB);
+
+  // No VMA overlaps the range.
+  assert(scan(exact, kBase + 64 * kMiB, kBase + 96 * kMiB) == 0);
+  assert(scan("", kBase, kBase + 32 * kMiB) == 0);
   std::printf("    PASS\n");
 }
 
@@ -477,6 +709,11 @@ void TestNumaFailureAndParallelPrefault() {
 int main() {
   std::printf("=== test_host_mem_allocator ===\n");
   TestAnonymousAllocFreeRoundTrip();
+  TestAnonymousThpWhenEnabled();
+  TestThpSplitIsDetected();
+  TestConcurrentThpAllocsReportConsistently();
+  TestThpDisabledUsesBasePages();
+  TestSmapsHugeBytesIsALowerBound();
   TestAnonymousHugetlbWhenAvailable();
   TestHugetlbFallsBackToAnonymous();
   TestNumaBindingActuallyBinds();
