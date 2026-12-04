@@ -1634,8 +1634,8 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
 
 // ---- Local watermark eviction: picks when and what, then calls Evict(). ----
 
-bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark,
-                                   double low_watermark) {
+bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark, double low_watermark,
+                                   bool soft_retention) {
   if (!(high_watermark > 0.0 && high_watermark <= 1.0 && low_watermark > 0.0 &&
         low_watermark < high_watermark)) {
     MORI_UMBP_WARN(
@@ -1651,6 +1651,9 @@ bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark,
 
   std::lock_guard<std::mutex> lock(local_evict_mutex_);
   if (stop_local_evict_) return false;
+  // The single-backend owner sets this before its eviction worker starts.
+  if (soft_retention && !local_evict_worker_.joinable())
+    retention_ = std::make_unique<ContextRegistry>();
   local_evict_[backend_id] = LocalEvictionWatermarks{high_watermark, low_watermark};
   if (!local_evict_worker_.joinable()) {
     local_evict_worker_ = std::thread(&PeerPool::LocalEvictionLoop, this);
@@ -1806,6 +1809,10 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   size_t ranked_next = 0;
   size_t master_keys = 0;
   size_t window = kLocalEvictBatch;
+  // Sweep the resident LRU once for unreferenced keys. Only then fall back to
+  // its coldest remaining eligible keys. Bound the sweep even under churn.
+  size_t to_scan = retention_ ? backend->OwnedKeyCount() : 0;
+  std::optional<std::string> cursor;
   while (covered < budget && !drained()) {
     if (stopping()) break;
     if (!ranked.has_value() || ranked_next >= ranked->size()) {
@@ -1816,6 +1823,24 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       const size_t before = evicted_keys;
       evict_some(*ranked, &ranked_next);  // stale entries just yield kNone
       master_keys += evicted_keys - before;
+      continue;
+    }
+    if (to_scan) {
+      const auto count = std::min(to_scan, kLocalEvictBatch);
+      auto offers = backend->EvictionCandidates(count, &cursor);
+      to_scan = cursor ? to_scan - count : 0;
+      offers.erase(std::remove_if(offers.begin(), offers.end(),
+                                  [&](const EvictionOffer& offer) {
+                                    return retention_->IsReferenced(offer.key);
+                                  }),
+                   offers.end());
+      size_t next = 0;
+      // A read lease can reject an offer after selection. Try the rest of this
+      // unreferenced window before advancing the cursor or falling back to LRU.
+      while (next < offers.size() && covered < budget && !drained() && !stopping()) {
+        evict_some(offers, &next);
+      }
+      if (!to_scan && cursor) break;  // concurrent changes extended the walk; retry next pass
       continue;
     }
     auto offers = backend->EvictionCandidates(window);
@@ -1939,6 +1964,7 @@ std::shared_ptr<const PeerPool::DropObserver> PeerPool::DropObserverNow() const 
 }
 
 void PeerPool::ClearLocal() {
+  if (retention_) retention_->Reset();
   std::unique_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   std::unique_lock<std::mutex> operation_lock(operation_mutex_);
   {

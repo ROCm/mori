@@ -98,6 +98,9 @@ _load_umbp()
 
 from mori.cpp import (  # noqa: E402
     CacheRemoteAdmission,
+    ContextResult,
+    ContextRevision,
+    LifetimeCapabilities,
     KvBlockMetadata,
     KvIndexerConfig,
     UMBPClient,
@@ -127,6 +130,9 @@ from mori.cpp import (  # noqa: E402
 
 __all__ = [
     "CacheRemoteAdmission",
+    "ContextResult",
+    "ContextRevision",
+    "LifetimeCapabilities",
     "KvBlockMetadata",
     "KvIndexerConfig",
     "UMBPClient",

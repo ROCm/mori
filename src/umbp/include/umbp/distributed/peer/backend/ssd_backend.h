@@ -139,7 +139,8 @@ class SsdBackend : public MediumBackend {
   std::vector<EvictResult> Evict(const std::vector<std::string>& keys) override;
   // The manager's order (the file tier's segment order, or its LRU) minus keys
   // a staged or migration read holds.
-  std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override;
+  std::vector<EvictionOffer> EvictionCandidates(
+      size_t max_count, std::optional<std::string>* next = nullptr) override;
   bool OwnsEvictionOrder() const override;
   size_t Touch(const std::vector<std::string>& keys) override;
 

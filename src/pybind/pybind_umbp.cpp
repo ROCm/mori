@@ -346,6 +346,32 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("backend_policy_path", &UMBPConfig::backend_policy_path)
       .def_readwrite("page_size", &UMBPConfig::page_size);
 
+  py::class_<ContextRevision>(m, "ContextRevision")
+      .def(py::init<std::string, std::string, std::string, uint64_t>(), py::arg("owner_epoch"),
+           py::arg("adapter_epoch"), py::arg("branch"), py::arg("revision"))
+      .def_readonly("owner_epoch", &ContextRevision::owner_epoch)
+      .def_readonly("adapter_epoch", &ContextRevision::adapter_epoch)
+      .def_readonly("branch", &ContextRevision::branch)
+      .def_readonly("revision", &ContextRevision::revision);
+  py::class_<LifetimeCapabilities>(m, "LifetimeCapabilities")
+      .def_readonly("version", &LifetimeCapabilities::version)
+      .def_readonly("owner_epoch", &LifetimeCapabilities::owner_epoch)
+      .def_readonly("max_keys", &LifetimeCapabilities::max_keys)
+      .def_readonly("max_bytes", &LifetimeCapabilities::max_bytes)
+      .def_readonly("max_lease_ms", &LifetimeCapabilities::max_lease_ms)
+      .def_readonly("max_branches", &LifetimeCapabilities::max_branches);
+  py::enum_<ContextResult>(m, "ContextResult")
+      .value("UNSUPPORTED", ContextResult::kUnsupported)
+      .value("APPLIED", ContextResult::kApplied)
+      .value("DUPLICATE", ContextResult::kDuplicate)
+      .value("STALE_REVISION", ContextResult::kStaleRevision)
+      .value("CONFLICT", ContextResult::kConflict)
+      .value("ENDED", ContextResult::kEnded)
+      .value("INVALID", ContextResult::kInvalid)
+      .value("LIMIT", ContextResult::kLimit)
+      .value("STALE_EPOCH", ContextResult::kStaleEpoch)
+      .value("UNAVAILABLE", ContextResult::kUnavailable);
+
   py::class_<IUMBPClient, std::unique_ptr<IUMBPClient>>(m, "UMBPClient")
       // Not `py::arg("config") = UMBPConfig{}`: that default would snapshot the
       // environment once, at import time.
@@ -376,6 +402,12 @@ void RegisterMoriUmbp(py::module_& m) {
       .def("batch_exists_consecutive", &IUMBPClient::BatchExistsConsecutive, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())
       .def("batch_prefetch", &IUMBPClient::BatchPrefetch, py::arg("keys"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("get_lifetime_capabilities", &IUMBPClient::GetLifetimeCapabilities,
+           py::call_guard<py::gil_scoped_release>())
+      .def("replace_context", &IUMBPClient::ReplaceContext, py::arg("id"), py::arg("keys"),
+           py::arg("lease_ms"), py::call_guard<py::gil_scoped_release>())
+      .def("end_context", &IUMBPClient::EndContext, py::arg("id"),
            py::call_guard<py::gil_scoped_release>())
       .def("batch_touch", &IUMBPClient::BatchTouch, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())

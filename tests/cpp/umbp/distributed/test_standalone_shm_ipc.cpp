@@ -32,9 +32,12 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1188,6 +1191,82 @@ TEST(StandaloneShmIpcTest, BatchTouchCountsTheKeysTheServerHolds) {
   server_thread.join();
   unlink(grpc_path.c_str());
   unlink(fd_path.c_str());
+}
+
+TEST(StandaloneShmIpcTest, BranchRetentionRoundTripsOverStandaloneRpc) {
+  const std::string address = "unix:///tmp/umbp_context_" + std::to_string(getpid()) + ".sock";
+  const std::string grpc_path = standalone::UnixPathFromGrpcAddress(address);
+  const std::string fd_path = standalone::DeriveFdSocketPath(address);
+  unlink(grpc_path.c_str());
+  unlink(fd_path.c_str());
+
+  UMBPConfig config;
+  config.dram.capacity_bytes = 1 << 20;
+  config.ssd.enabled = false;
+  UMBPStandaloneProcessConfig process;
+  process.address = address;
+  process.startup_timeout_ms = 5000;
+  config.standalone_process = process;
+  const char* previous = std::getenv("UMBP_SOFT_RETENTION");
+  const std::optional<std::string> saved =
+      previous ? std::optional<std::string>{previous} : std::nullopt;
+  setenv("UMBP_SOFT_RETENTION", "1", 1);
+  standalone::StandaloneServer server(config, address);
+  const bool started = server.Start();
+  if (saved)
+    setenv("UMBP_SOFT_RETENTION", saved->c_str(), 1);
+  else
+    unsetenv("UMBP_SOFT_RETENTION");
+  ASSERT_TRUE(started);
+  std::thread worker([&] { server.Run(); });
+  auto client = CreateUMBPClient(config);
+  auto caps = client->GetLifetimeCapabilities();
+  EXPECT_EQ(caps.version, 1u);
+  ContextRevision id{caps.owner_epoch, "engine", "branch", 1};
+  EXPECT_EQ(client->ReplaceContext(id, {"shared"}, 1000), ContextResult::kApplied);
+  EXPECT_EQ(client->ReplaceContext(id, {std::string(caps.max_bytes + 1, 'x')}, 1000),
+            ContextResult::kLimit);
+  EXPECT_EQ(client->ReplaceContext(id, {"shared"}, 1000), ContextResult::kDuplicate);
+  EXPECT_FALSE(client->Exists("shared"));
+  ++id.revision;
+  EXPECT_EQ(client->EndContext(id), ContextResult::kApplied);
+  ++id.revision;
+  EXPECT_EQ(client->ReplaceContext(id, {"late"}, 1000), ContextResult::kEnded);
+  EXPECT_TRUE(client->Clear());
+  EXPECT_EQ(client->EndContext(id), ContextResult::kStaleEpoch);
+  client->Close();
+  server.Shutdown();
+  worker.join();
+  unlink(grpc_path.c_str());
+  unlink(fd_path.c_str());
+}
+
+TEST(StandaloneShmIpcTest, DiscoveryDistinguishesOlderServerFromDisconnectedOwner) {
+  class PingOnlyService final : public ::umbp::UMBPStandalone::Service {
+    grpc::Status Ping(grpc::ServerContext*, const ::umbp::Empty*,
+                      ::umbp::PingResponse* response) override {
+      response->set_ready(true);
+      return grpc::Status::OK;
+    }
+  } service;
+  const std::string address = "unix:///tmp/umbp_old_owner_" + std::to_string(getpid()) + ".sock";
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort(address, grpc::InsecureServerCredentials());
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+
+  UMBPConfig config;
+  config.standalone_process.emplace();
+  config.standalone_process->address = address;
+  auto client = CreateUMBPClient(config);
+  EXPECT_EQ(client->GetLifetimeCapabilities().version, 0u);
+  server->Shutdown();
+  EXPECT_THROW(client->GetLifetimeCapabilities(), std::runtime_error);
+  // Local preflight still identifies an oversized envelope with no reachable owner.
+  ContextRevision id{std::string(32, 'a'), "engine", "branch", 1};
+  EXPECT_EQ(client->ReplaceContext(id, {std::string(LifetimeCapabilities::kMaxBytes + 1, 'x')}, 1),
+            ContextResult::kLimit);
 }
 
 // The removal crosses the process boundary and drops the server's copy, so

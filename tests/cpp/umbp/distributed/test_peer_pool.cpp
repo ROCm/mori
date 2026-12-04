@@ -1629,6 +1629,75 @@ TEST(PeerPoolLocalEviction, DrainsAFullBackendColdestFirstToItsLowWatermark) {
   EXPECT_EQ(pool.LocalEvictionStats().keys, 4u);
 }
 
+TEST(PeerPoolLocalEviction, SoftRetentionSelectsAcrossBatchesAndReclaimsReferencedKeys) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 100);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.90, 0.80, true));
+  auto* contexts = pool.Retention();
+  ASSERT_NE(contexts, nullptr);
+  ContextRevision id{contexts->Capabilities().owner_epoch, "adapter", "branch", 1};
+  std::vector<std::string> protected_keys;
+  for (int i = 0; i < 85; ++i) protected_keys.push_back(std::to_string(i));
+  ASSERT_EQ(contexts->Replace(id, protected_keys, 60000), ContextResult::kApplied);
+  ContextRevision sibling{id.owner_epoch, id.adapter_epoch, "sibling", 1};
+  ASSERT_EQ(contexts->Replace(sibling, {"84", "85", "86", "87", "88", "89"}, 60000),
+            ContextResult::kApplied);
+  ++sibling.revision;
+  ASSERT_EQ(contexts->End(sibling), ContextResult::kApplied);
+  for (int i = 0; i < 90; ++i) CommitKey(&pool, std::to_string(i));
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() == 80; }));
+  // The five unreferenced keys are beyond the first 64 LRU candidates.
+  // Recover another five pages from the oldest soft references to reach low water.
+  for (int i = 0; i < 90; ++i) EXPECT_EQ(dram->Contains(std::to_string(i)), i >= 5 && i < 85) << i;
+}
+
+TEST(PeerPoolLocalEviction, ReadLeaseRaceStillPrefersUnreferencedPages) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10);
+  auto* dram = registry.Get("dram");
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.9, 0.8, true));
+  auto* contexts = pool.Retention();
+  ASSERT_NE(contexts, nullptr);
+  ContextRevision id{contexts->Capabilities().owner_epoch, "adapter", "branch", 1};
+  ASSERT_EQ(contexts->Replace(id, {"k0"}, 60000), ContextResult::kApplied);
+
+  // A reader leases the first unreferenced candidate between selection and eviction.
+  PeerPool::DropObserver observer;
+  observer.will_drop = [dram](const std::vector<std::string>& keys) {
+    if (std::find(keys.begin(), keys.end(), "k1") != keys.end()) dram->Lease({"k1"}, kNoExpiry);
+  };
+  pool.SetDropObserver(std::move(observer));
+  for (int i = 0; i < 9; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() == 8; }));
+  EXPECT_TRUE(dram->Contains("k0"));
+  EXPECT_TRUE(dram->Contains("k1"));
+  EXPECT_FALSE(dram->Contains("k2"));
+}
+
+TEST(PeerPoolLocalEviction, LruWindowResumesAfterAWindowOfLeasedPages) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 4);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto* dram = registry.Get("dram");
+  dram->TrackEvictionOrder();
+  for (const auto* key : {"a", "b", "c", "d"}) CommitKey(&pool, key);
+  ASSERT_EQ(dram->Lease({"a", "b"}, kNoExpiry), (std::vector<bool>{true, true}));
+  std::optional<std::string> cursor;
+  EXPECT_TRUE(dram->EvictionCandidates(2, &cursor).empty());
+  ASSERT_EQ(cursor, std::optional<std::string>("c"));
+  const auto offers = dram->EvictionCandidates(2, &cursor);
+  ASSERT_EQ(offers.size(), 2u);
+  EXPECT_EQ(offers[0].key, "c");
+  EXPECT_EQ(offers[1].key, "d");
+  EXPECT_FALSE(cursor.has_value());
+}
+
 TEST(PeerPoolLocalEviction, TouchedKeysOutliveColderOnesInTheOrderGiven) {
   LocalCopyEngine engine;
   BackendRegistry registry;
@@ -1996,9 +2065,10 @@ TEST(PeerPoolLocalEviction, ATierWithADownstreamDemotesJustTheOverage) {
 class CountingPageBackend final : public PageBackend {
  public:
   using PageBackend::PageBackend;
-  std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override {
+  std::vector<EvictionOffer> EvictionCandidates(
+      size_t max_count, std::optional<std::string>* next = nullptr) override {
     ++calls;
-    return PageBackend::EvictionCandidates(max_count);
+    return PageBackend::EvictionCandidates(max_count, next);
   }
   std::atomic<int> calls{0};
 };
