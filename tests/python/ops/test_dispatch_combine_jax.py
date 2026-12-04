@@ -615,9 +615,7 @@ def test_ep_dispatch_combine(jax_dist_manager):
 # has an occasional hang unresponsive to SIGTERM, independent of these bindings.
 # The torch suite only runs V1LL at gpu_per_node=8 for the same reason.
 # TODO: re-enable InterNodeV1LL here once the kernel hang is fixed.
-@pytest.mark.parametrize(
-    "kernel_type_name", ("InterNodeV1", "AsyncLL")
-)
+@pytest.mark.parametrize("kernel_type_name", ("InterNodeV1", "AsyncLL"))
 def test_ep_dispatch_combine_internode(jax_dist_manager, kernel_type_name):
     """Run EP dispatch + combine through the inter-node kernel types.
 
