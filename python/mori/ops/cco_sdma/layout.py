@@ -30,6 +30,8 @@ MAX_SHARD_BYTES = 0x3FFFFFE0
 RS_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 STATE_BYTES = 256
 PACK_BYTES = 16
+ONEHOP_CTRL_BYTES = 4096  # onehop.hpp: one page holds OneHopState
+OPS = ("rs", "ag", "ag_1hop")
 
 
 def window_bytes(world_size: int, capacity: int) -> int:
@@ -47,9 +49,38 @@ def window_bytes(world_size: int, capacity: int) -> int:
     return STATE_BYTES + 2 * world_size * capacity
 
 
-def per_rank_vmm(max_shard_bytes: int, world_size: int) -> int:
-    """VMM reservation for one inbox; add space for other communicator users."""
+def check_ops(ops) -> tuple:
+    """Validate a selection of collectives; every rank must pass the same one."""
+    if isinstance(ops, str):
+        raise ValueError(f"ops must be a sequence drawn from {OPS}")
+    ops = tuple(ops)
+    if not ops or len(set(ops)) != len(ops) or not set(ops) <= set(OPS):
+        raise ValueError(f"ops must be a nonempty, distinct selection of {OPS}")
+    return ops
+
+
+def onehop_data_bytes(world_size: int, capacity: int) -> int:
+    """Bytes for the one-hop data window: two dense slots of one shard per rank."""
+    return window_bytes(world_size, capacity) - STATE_BYTES
+
+
+def inbox_per_rank_vmm(max_shard_bytes: int, world_size: int) -> int:
+    """VMM reservation for just the shared inbox."""
+    return per_rank_vmm(max_shard_bytes, world_size, ("rs",))
+
+
+def per_rank_vmm(max_shard_bytes: int, world_size: int, ops=OPS) -> int:
+    """VMM reservation for ``ops``; add space for other communicator users.
+
+    ``rs`` and ``ag`` share one inbox. ``ag_1hop`` adds its control and data windows.
+    """
+    ops = check_ops(ops)
+    need = 0
+    if "rs" in ops or "ag" in ops:
+        need += window_bytes(world_size, max_shard_bytes)
+    if "ag_1hop" in ops:
+        need += ONEHOP_CTRL_BYTES + onehop_data_bytes(world_size, max_shard_bytes)
     # Allow for CCO overhead and align to the flat-VA rank stride.
-    need = window_bytes(world_size, max_shard_bytes) + (64 << 20)
+    need += 64 << 20
     stride = 4 << 30
     return -(-need // stride) * stride

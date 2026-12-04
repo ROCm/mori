@@ -21,8 +21,10 @@
 # SOFTWARE.
 """Ranks for ``test_cco_sdma.py``: rank 0 prints one ``RESULT_JSON`` line per case.
 
-Every op shares one inbox, so the cases also check that reduce-scatter and all-gather
-advance one epoch and credit timeline: each case starts where the previous one stopped.
+``create_collectives`` puts every op on one communicator and stream. Reduce-scatter
+and all-gather share one inbox, so the cases also check that they advance one epoch and
+credit timeline: each case starts where the previous one stopped. The one-hop
+all-gather keeps its own.
 """
 
 import json
@@ -34,9 +36,9 @@ import torch.distributed as dist
 from mori.cco import Communicator, UniqueId
 from mori.ops.cco_sdma import (
     RS_DTYPES,
-    CcoSdmaAllGather,
     CcoSdmaInbox,
-    CcoSdmaReduceScatter,
+    create_collectives,
+    per_rank_vmm,
 )
 
 CAPACITY = 4 << 20
@@ -231,6 +233,151 @@ def case_interleaved(rs, ag, stream):
     return {"ok": not bad, "bad": bad}
 
 
+def case_onehop(one, stream):
+    """Borrowed views at every size, then back to back with only credits pacing."""
+    world, rank = one.world_size, one.rank
+    bad = []
+    salt = 200
+    for nbytes in SHARD_BYTES:
+        for dtype in AG_DTYPES:
+            salt += 1
+            n = nbytes // dtype.itemsize
+            src = _ag_input(rank, n, dtype, salt)
+            view = one.post_sdma(src, stream)
+            stream.synchronize()
+            if view.shape != (world * n,) or view.dtype != dtype:
+                bad.append(("view", nbytes, str(dtype)))
+            elif not torch.equal(view, _ag_want(world, n, dtype, salt)):
+                bad.append(("data", nbytes, str(dtype)))
+            one.release_credit(stream)
+    # A 2-D shard: the view stacks the ranks along dim 0.
+    src = _ag_input(rank, 6 * 64, torch.int32, 250).view(6, 64)
+    view = one.post_sdma(src)
+    stream.synchronize()
+    if not torch.equal(view, _ag_want(world, 6 * 64, torch.int32, 250).view(-1, 64)):
+        bad.append(("2-D",))
+    one.release_credit()
+    # No host sync: a slot is reused only once every rank has returned its credit.
+    held = []
+    for salt in range(GRAPH_EPOCHS):
+        n = 4096 * (1 + salt % 3)
+        src = _ag_input(rank, n, torch.int32, salt)
+        out = one.post_sdma(src).clone()
+        one.release_credit()
+        held.append((out, src, _ag_want(world, n, torch.int32, salt)))
+    # Negative controls: eager-only capture, pending/release state, aliasing, bad factory args.
+    neg_bad = []
+    probe = _ag_input(rank, 4, torch.int32, 260)
+    try:
+        one.release_credit()
+        neg_bad.append("release_without_post")
+    except RuntimeError:
+        pass
+    try:
+        one.post_sdma(probe, torch.cuda.Stream())
+        neg_bad.append("wrong_stream")
+    except ValueError:
+        pass
+    try:
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            one.post_sdma(probe)
+        neg_bad.append("capture_post")
+    except RuntimeError:
+        pass
+    v = one.post_sdma(probe)
+    try:
+        one.post_sdma(probe)
+        neg_bad.append("double_post")
+    except RuntimeError:
+        pass
+    try:
+        one.close()
+        neg_bad.append("close_pending")
+    except RuntimeError:
+        pass
+    one.release_credit()
+    try:
+        one.post_sdma(v[:4])
+        neg_bad.append("alias_data_window")
+    except ValueError:
+        pass
+    for label, exc_cls, fn in (
+        (
+            "bad_agree",
+            TypeError,
+            lambda: create_collectives(
+                one.comm, max_shard_bytes=CAPACITY, stream=stream, agree=None
+            ),
+        ),
+        (
+            "bad_ops_str",
+            ValueError,
+            lambda: create_collectives(
+                one.comm,
+                max_shard_bytes=CAPACITY,
+                stream=stream,
+                agree=lambda x: x,
+                ops="rs",
+            ),
+        ),
+        (
+            "bad_ops_name",
+            ValueError,
+            lambda: create_collectives(
+                one.comm,
+                max_shard_bytes=CAPACITY,
+                stream=stream,
+                agree=lambda x: x,
+                ops=("bogus",),
+            ),
+        ),
+    ):
+        try:
+            fn()
+            neg_bad.append(label)
+        except exc_cls:
+            pass
+    stream.synchronize()
+    queued = [i for i, (out, _, want) in enumerate(held) if not torch.equal(out, want)]
+    return {
+        "ok": not bad and not queued and not neg_bad,
+        "bad": bad,
+        "queued": queued,
+        "neg_bad": neg_bad,
+    }
+
+
+def case_three_ops_interleaved(rs, ag, one, stream):
+    """All three collectives alternate on one communicator with no host sync."""
+    world, rank = one.world_size, one.rank
+    held = []
+    for salt in range(12):
+        n = 1024 * (1 + salt % 3)
+        dtype = RS_DTYPES[salt % 3]
+        src = _rs_input(rank, world, n, dtype, salt)
+        out = torch.empty(1, n, dtype=dtype, device="cuda")
+        rs.reduce_scatter(out, src)
+        held.append((out, src, _rs_want(rank, world, n, dtype, salt)))
+        # The inbox gather runs while the one-hop view is still borrowed.
+        src = _ag_input(rank, n, torch.int32, salt)
+        view = one.post_sdma(src)
+        hop = view.clone()
+        out = torch.empty(world * n, dtype=torch.int32, device="cuda")
+        ag.all_gather(out, src)
+        both = view.clone()
+        one.release_credit()
+        want = _ag_want(world, n, torch.int32, salt)
+        held += [(hop, src, want), (out, src, want), (both, src, want)]
+        if salt % 4 == 3:  # two one-hop gathers in a row, too
+            src = _ag_input(rank, 2 * n, torch.uint8, salt)
+            hop = one.post_sdma(src).clone()
+            one.release_credit()
+            held.append((hop, src, _ag_want(world, 2 * n, torch.uint8, salt)))
+    stream.synchronize()
+    bad = [i for i, (out, _, want) in enumerate(held) if not torch.equal(out, want)]
+    return {"ok": not bad, "bad": bad}
+
+
 def print_case(name, result):
     per_rank = [None] * dist.get_world_size()
     dist.all_gather_object(per_rank, result)
@@ -250,7 +397,7 @@ def main():
         world,
         rank,
         UniqueId.from_bytes(uid[0]),
-        per_rank_vmm=CcoSdmaInbox.per_rank_vmm(CAPACITY, world),
+        per_rank_vmm=per_rank_vmm(CAPACITY, world),
     )
 
     def agree(ok):
@@ -261,28 +408,36 @@ def main():
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         print_case("setup_fault", case_setup_fault(comm, stream, agree))
-        inbox = CcoSdmaInbox(comm, CAPACITY, agree=agree, stream=stream)
-        rs = CcoSdmaReduceScatter(comm, inbox=inbox)
-        ag = CcoSdmaAllGather(comm, inbox=inbox, record_streams=False)
+        col = create_collectives(
+            comm, max_shard_bytes=CAPACITY, stream=stream, agree=agree
+        )
+        rs, ag, one = col.rs, col.ag, col.ag_1hop
+        created = None not in (rs, ag, one) and rs.inbox is ag.inbox is col.inbox
+        print_case("create", {"ok": created})
+        if not created:
+            raise SystemExit("create_collectives left a collective unavailable")
         for name, case in [
-            ("validation", case_validation),
-            ("eager", case_eager),
-            ("graph", case_graph),
-            ("interleaved", case_interleaved),
+            ("validation", lambda: case_validation(rs, ag, stream)),
+            ("eager", lambda: case_eager(rs, ag, stream)),
+            ("graph", lambda: case_graph(rs, ag, stream)),
+            ("interleaved", lambda: case_interleaved(rs, ag, stream)),
+            ("onehop", lambda: case_onehop(one, stream)),
+            (
+                "three_ops_interleaved",
+                lambda: case_three_ops_interleaved(rs, ag, one, stream),
+            ),
         ]:
-            print_case(name, case(rs, ag, stream))
+            print_case(name, case())
             # Every rank drains before any rank frees what the case's graphs captured.
             stream.synchronize()
             dist.barrier()
-        rs.close()
-        ag.close()
-        inbox.close()
+        col.close()
         closed_ok = comm.is_valid
     dist.barrier()
     comm.destroy()
     dist.destroy_process_group()
     if not closed_ok:
-        raise SystemExit("closing an op destroyed the communicator")
+        raise SystemExit("closing the collectives destroyed the communicator")
 
 
 if __name__ == "__main__":

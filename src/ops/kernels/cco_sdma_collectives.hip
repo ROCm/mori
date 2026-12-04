@@ -28,6 +28,7 @@
 
 #include "ops/cco_sdma/all_gather.hpp"
 #include "ops/cco_sdma/inbox.hpp"
+#include "ops/cco_sdma/onehop.hpp"
 #include "ops/cco_sdma/reduce_scatter.hpp"
 
 using mori::cco::ccoDevComm;
@@ -64,4 +65,32 @@ extern "C" __global__ void cco_sdma_ag_copy_and_release_kernel(ccoWindow_t win,
                                                                const char* input, char* output,
                                                                size_t capacity, size_t bytes) {
   sdma::ag_copy_and_release_kernel(win, comm, input, output, capacity, bytes);
+}
+
+extern "C" __global__ void cco_sdma_onehop_init_kernel(ccoWindow_t ctrl_win, const ccoDevComm* comm,
+                                                       int32_t* ok_flag) {
+  sdma::onehop_init_kernel(ctrl_win, comm, ok_flag);
+}
+
+extern "C" __global__ __launch_bounds__(64) void cco_sdma_onehop_post_kernel(
+    ccoWindow_t ctrl_win, ccoWindow_t data_win, const ccoDevComm* comm, const char* input,
+    size_t capacity, size_t bytes) {
+  sdma::onehop_post_kernel(ctrl_win, data_win, comm, input, capacity, bytes);
+}
+
+extern "C" __global__ void cco_sdma_onehop_self_copy_kernel(ccoWindow_t ctrl_win,
+                                                            ccoWindow_t data_win, int rank,
+                                                            int ranks, const char* input,
+                                                            size_t capacity, size_t bytes) {
+  sdma::onehop_self_copy_kernel(ctrl_win, data_win, rank, ranks, input, capacity, bytes);
+}
+
+extern "C" __global__ __launch_bounds__(64) void cco_sdma_onehop_wait_kernel(
+    ccoWindow_t ctrl_win, const ccoDevComm* comm) {
+  sdma::onehop_wait_kernel(ctrl_win, comm);
+}
+
+extern "C" __global__ __launch_bounds__(64) void cco_sdma_onehop_release_credit_kernel(
+    ccoWindow_t ctrl_win, const ccoDevComm* comm) {
+  sdma::onehop_release_credit_kernel(ctrl_win, comm);
 }
