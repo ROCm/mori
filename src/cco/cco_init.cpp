@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 #include <cstdio>
@@ -505,6 +506,29 @@ static hipError_t CcoZeroWindowMem(void* ptr, size_t bytes) {
   return hipSuccess;
 }
 
+// Exports h as a POSIX fd. ROCm 7.14 returns one fd per allocation and closes it at the last
+// release (an early close strands the memory); ROCm 10 returns a new caller-owned fd per export.
+// A second export of h tells them apart. If that fails the fd is treated as the runtime's: a
+// leaked fd is safer than closing a number the runtime closes again.
+static hipError_t CcoExportShareFd(hipMemGenericAllocationHandle_t h, int* fd, bool* owns) {
+  *fd = -1;
+  *owns = false;
+  const hipError_t err =
+      hipMemExportToShareableHandle(fd, h, hipMemHandleTypePosixFileDescriptor, 0);
+  if (err != hipSuccess) return err;
+  int again = -1;
+  if (hipMemExportToShareableHandle(&again, h, hipMemHandleTypePosixFileDescriptor, 0) !=
+          hipSuccess ||
+      again < 0) {
+    (void)hipGetLastError();
+    MORI_SHMEM_WARN("cco: second fd export failed; leaving fd {} to the runtime", *fd);
+  } else if (again != *fd) {
+    close(again);
+    *owns = true;
+  }
+  return hipSuccess;
+}
+
 // Warn when the kernel lacks CONFIG_PCI_P2PDMA: a peer window import is then pinned in
 // system memory instead of mapped peer-to-peer, and KFD may keep every rank's queues
 // evicted. p2pdma.c is built only with that option, so its symbol in
@@ -558,11 +582,13 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
   comm->rank = comm->bootNet->GetLocalRank();
   comm->worldSize = comm->bootNet->GetWorldSize();
 
-  // Derive a shared group ID (rank 0's pid) for unique LocalBootstrap socket paths
-  int64_t myPid = static_cast<int64_t>(getpid());
-  std::vector<int64_t> allPids(comm->worldSize);
-  comm->bootNet->Allgather(&myPid, allPids.data(), sizeof(int64_t));
-  comm->groupId = allPids[0];
+  // Socket-path group ID: rank 0's pid plus a per-process comm count, unique per comm.
+  static std::atomic<uint32_t> commSeq{0};
+  int64_t myId = (static_cast<int64_t>(getpid()) << 24) |
+                 static_cast<int64_t>(commSeq.fetch_add(1) & 0xFFFFFFu);
+  std::vector<int64_t> allIds(comm->worldSize);
+  comm->bootNet->Allgather(&myId, allIds.data(), sizeof(int64_t));
+  comm->groupId = allIds[0];
 
   MORI_SHMEM_TRACE("ccoCommCreate: rank={} worldSize={} groupId={}", comm->rank, comm->worldSize,
                    comm->groupId);
@@ -878,7 +904,7 @@ int ccoCommDestroy(ccoComm* comm) {
     mori::application::FlushL2BeforeRelease(handles);
     for (auto& [ptr, meta] : comm->allocTable) {
       (void)hipMemRelease(meta.physHandle);
-      if (!meta.isFabric && meta.shareFd >= 0) close(meta.shareFd);
+      if (!meta.isFabric && meta.shareFd >= 0 && meta.ownsShareFd) close(meta.shareFd);
     }
   }
   comm->allocTable.clear();
@@ -1032,9 +1058,7 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
     err = hipMemExportToShareableHandle(&meta.fabricHandle, physHandle,
                                         hipMemHandleTypeFabricCompat, 0);
   } else {
-    meta.shareFd = -1;
-    err = hipMemExportToShareableHandle(reinterpret_cast<void*>(&meta.shareFd), physHandle,
-                                        hipMemHandleTypePosixFileDescriptor, 0);
+    err = CcoExportShareFd(physHandle, &meta.shareFd, &meta.ownsShareFd);
   }
   if (err != hipSuccess) {
     MORI_SHMEM_ERROR("ccoMemAlloc: hipMemExportToShareableHandle failed: {} ({})",
@@ -1184,9 +1208,7 @@ int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** outPtr) {
     err = hipMemExportToShareableHandle(&meta.fabricHandle, physHandle,
                                         hipMemHandleTypeFabricCompat, 0);
   } else {
-    meta.shareFd = -1;
-    err = hipMemExportToShareableHandle(reinterpret_cast<void*>(&meta.shareFd), physHandle,
-                                        hipMemHandleTypePosixFileDescriptor, 0);
+    err = CcoExportShareFd(physHandle, &meta.shareFd, &meta.ownsShareFd);
   }
   if (err != hipSuccess) {
     MORI_SHMEM_ERROR(
@@ -1258,7 +1280,7 @@ int ccoMemFree(ccoComm* comm, void* ptr) {
     }
   }
 
-  if (!meta.isFabric && meta.shareFd >= 0) close(meta.shareFd);
+  if (!meta.isFabric && meta.shareFd >= 0 && meta.ownsShareFd) close(meta.shareFd);
 
   return 0;
 }
@@ -1267,9 +1289,10 @@ int ccoMemFree(ccoComm* comm, void* ptr) {
 /*                         ccoWindowRegister (ptr)                         */
 /* ========================================================================== */
 
-// Collective: register wh's RDMA MR, Allgather rkeys, publish lkey/rkeys into its device struct.
+// Collective: register wh's RDMA MR, Allgather rkeys, publish lkey/rkeys into its device struct
+// with copies on `stream` (null: the null stream), and wait for them.
 static void CcoWindowRegisterMr(ccoComm* comm, ccoWindowHost* wh, bool isFabric, int shareFd,
-                                size_t dataOffset) {
+                                size_t dataOffset, hipStream_t stream) {
   uint32_t lkey = 0;
   uint32_t localRkey = 0;
   uint32_t iovaBias = 0;
@@ -1311,12 +1334,14 @@ static void CcoWindowRegisterMr(ccoComm* comm, ccoWindowHost* wh, bool isFabric,
   peerRkeys[comm->rank] = localRkey;
   comm->bootNet->Allgather(&localRkey, peerRkeys.data(), sizeof(uint32_t));
 
-  HIP_RUNTIME_CHECK(hipMemcpy(wh->peerRkeys_gpu, peerRkeys.data(),
-                              sizeof(uint32_t) * comm->worldSize, hipMemcpyHostToDevice));
-  HIP_RUNTIME_CHECK(
-      hipMemcpy(&wh->devPtr->ibgdaWin.lkey, &lkey, sizeof(lkey), hipMemcpyHostToDevice));
-  HIP_RUNTIME_CHECK(hipMemcpy(&wh->devPtr->ibgdaWin.iovaBias, &iovaBias, sizeof(iovaBias),
-                              hipMemcpyHostToDevice));
+  HIP_RUNTIME_CHECK(hipMemcpyAsync(wh->peerRkeys_gpu, peerRkeys.data(),
+                                   sizeof(uint32_t) * comm->worldSize, hipMemcpyHostToDevice,
+                                   stream));
+  HIP_RUNTIME_CHECK(hipMemcpyAsync(&wh->devPtr->ibgdaWin.lkey, &lkey, sizeof(lkey),
+                                   hipMemcpyHostToDevice, stream));
+  HIP_RUNTIME_CHECK(hipMemcpyAsync(&wh->devPtr->ibgdaWin.iovaBias, &iovaBias, sizeof(iovaBias),
+                                   hipMemcpyHostToDevice, stream));
+  HIP_RUNTIME_CHECK(hipStreamSynchronize(stream));
 
   MORI_SHMEM_INFO("ccoWindowRegister: rank={} win={} lkey={}", comm->rank, (void*)wh->devPtr, lkey);
   for (int pe = 0; pe < comm->worldSize; pe++) {
@@ -1325,6 +1350,13 @@ static void CcoWindowRegisterMr(ccoComm* comm, ccoWindowHost* wh, bool isFabric,
 }
 
 int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin) {
+  return ccoWindowRegister(comm, ptr, size, /*stream=*/nullptr, outWin);
+}
+
+int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, hipStream_t stream,
+                      ccoWindow_t* outWin) {
+  // Names this register's socket rendezvous; slot offsets differ across ranks once frees diverge.
+  const uint64_t windowSeq = comm->windowSeq++;
   auto it = comm->allocTable.find(ptr);
   if (it == comm->allocTable.end()) {
     MORI_SHMEM_ERROR("ccoWindowRegister: ptr {} not in allocTable", ptr);
@@ -1512,7 +1544,7 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
       int p2pWorldSize = static_cast<int>(sortedGroup.size());
 
       std::string socketPath = "/tmp/mori_cco_" + std::to_string(comm->groupId) + "_" +
-                               std::to_string(slotOffset) + "_g" + std::to_string(sortedGroup[0]) +
+                               std::to_string(windowSeq) + "_g" + std::to_string(sortedGroup[0]) +
                                "_";
 
       application::LocalBootstrapNetwork localBoot(myPeerRank, p2pWorldSize, socketPath);
@@ -1593,9 +1625,10 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
   // look up signals via devComm->sdma.
 
   // lkey/rkeys stay 0 until CcoWindowRegisterMr fills them in.
+  // The window's device structs are set up on `stream`, so a caller's stream order holds.
   uint32_t* peerRkeys_gpu = nullptr;
   HIP_RUNTIME_CHECK(hipMalloc(&peerRkeys_gpu, sizeof(uint32_t) * worldSize));
-  HIP_RUNTIME_CHECK(hipMemset(peerRkeys_gpu, 0, sizeof(uint32_t) * worldSize));
+  HIP_RUNTIME_CHECK(hipMemsetAsync(peerRkeys_gpu, 0, sizeof(uint32_t) * worldSize, stream));
 
   ccoWindowDevice hostShadow = {};
   hostShadow.winBase = static_cast<char*>(comm->flatBase) + slotOffset + dataOffset;
@@ -1605,7 +1638,9 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
 
   ccoWindowDevice* devPtr = nullptr;
   HIP_RUNTIME_CHECK(hipMalloc(&devPtr, sizeof(ccoWindowDevice)));
-  HIP_RUNTIME_CHECK(hipMemcpy(devPtr, &hostShadow, sizeof(ccoWindowDevice), hipMemcpyHostToDevice));
+  HIP_RUNTIME_CHECK(
+      hipMemcpyAsync(devPtr, &hostShadow, sizeof(ccoWindowDevice), hipMemcpyHostToDevice, stream));
+  HIP_RUNTIME_CHECK(hipStreamSynchronize(stream));
 
   auto* wh = new ccoWindowHost();
   wh->localPtr = localPtr;
@@ -1614,7 +1649,8 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
   wh->peerRkeys_gpu = peerRkeys_gpu;
   wh->peerImportedHandles = std::move(p2pImportedHandles);
 
-  if (comm->windowMrsEnabled) CcoWindowRegisterMr(comm, wh, useFabric, meta.shareFd, dataOffset);
+  if (comm->windowMrsEnabled)
+    CcoWindowRegisterMr(comm, wh, useFabric, meta.shareFd, dataOffset, stream);
 
   // Publish into the per-comm window table (drives findWindow lookups).
   ccoComm::WindowTableEntry tableEntry;
@@ -1662,11 +1698,16 @@ int ccoWindowRegister(ccoComm* comm, size_t size, ccoWindow_t* outWin, void** lo
 // the same as Overload A: WindowDeregister → MemFree(localPtr).
 int ccoWindowRegister(ccoComm* comm, void* externalPtr, size_t size, ccoWindow_t* outWin,
                       void** localPtr) {
+  return ccoWindowRegister(comm, externalPtr, size, /*stream=*/nullptr, outWin, localPtr);
+}
+
+int ccoWindowRegister(ccoComm* comm, void* externalPtr, size_t size, hipStream_t stream,
+                      ccoWindow_t* outWin, void** localPtr) {
   void* ptr = nullptr;
   int ret = ccoMemImport(comm, externalPtr, size, &ptr);
   if (ret != 0) return ret;
 
-  ret = ccoWindowRegister(comm, ptr, size, outWin);
+  ret = ccoWindowRegister(comm, ptr, size, stream, outWin);
   if (ret != 0) {
     ccoMemFree(comm, ptr);
     return ret;
@@ -2068,7 +2109,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
         shareFd = meta.shareFd;
         dataOffset = meta.dataOffset;
       }
-      CcoWindowRegisterMr(comm, wh, isFabric, shareFd, dataOffset);
+      CcoWindowRegisterMr(comm, wh, isFabric, shareFd, dataOffset, /*stream=*/nullptr);
     }
   }
 
