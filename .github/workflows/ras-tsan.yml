@@ -1,0 +1,48 @@
+name: RAS TSan
+
+on:
+  workflow_call:
+    inputs:
+      repeat:
+        description: Number of consecutive successful runs required per test
+        type: number
+        default: 1
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: RAS TSan (hosted Ubuntu)
+    # Follow MORI's netmon host-side test pattern with the verified Ubuntu OS.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Report host memory configuration
+        run: |
+          uname -sr
+          cat /etc/os-release
+          # Some kernels restrict these reads to root. sudo is read-only here;
+          # do not write sysctl values or change the process personality.
+          for key in vm.mmap_rnd_bits vm.mmap_rnd_compat_bits kernel.randomize_va_space; do
+            if value=$(sysctl -n "$key" 2>/dev/null); then
+              printf '%s=%s\n' "$key" "$value"
+            elif value=$(sudo -n sysctl -n "$key" 2>/dev/null); then
+              printf '%s=%s (read as root)\n' "$key" "$value"
+            else
+              printf '%s=unavailable (read-only queries denied)\n' "$key"
+            fi
+          done
+          grep -E '^(NoNewPrivs|Seccomp|Seccomp_filters|CapEff):' /proc/self/status || true
+
+      - name: Download tests built by MORI CI
+        uses: actions/download-artifact@v4
+        with:
+          name: ras-tsan-host
+          path: _ras_host
+
+      - name: Run MORI-RAS TSan directly on the host
+        run: |
+          mkdir -p _ras_host/tsan
+          tar -xzf _ras_host/_ras_host_tsan.tar.gz -C _ras_host/tsan
+          bash _ras_host/tsan/run.sh --repeat until-fail:${{ inputs.repeat }}
