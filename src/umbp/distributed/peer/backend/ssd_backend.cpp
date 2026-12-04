@@ -1071,7 +1071,9 @@ size_t SsdBackend::Touch(const std::vector<std::string>& keys) {
   return ssd_ == nullptr ? 0 : ssd_->Touch(keys);
 }
 
-std::vector<EvictionOffer> SsdBackend::EvictionCandidates(size_t max_count) {
+std::vector<EvictionOffer> SsdBackend::EvictionCandidates(size_t max_count,
+                                                          std::optional<std::string>* next) {
+  if (next) next->reset();  // Segment order is supplied as a single prefix.
   if (ssd_ == nullptr || max_count == 0) return {};
   auto candidates = ssd_->EvictionCandidates(max_count);
   std::lock_guard<std::mutex> lock(mutex_);

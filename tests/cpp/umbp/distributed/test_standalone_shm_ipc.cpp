@@ -37,6 +37,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1223,6 +1224,8 @@ TEST(StandaloneShmIpcTest, BranchRetentionRoundTripsOverStandaloneRpc) {
   EXPECT_EQ(caps.version, 1u);
   ContextRevision id{caps.owner_epoch, "engine", "branch", 1};
   EXPECT_EQ(client->ReplaceContext(id, {"shared"}, 1000), ContextResult::kApplied);
+  EXPECT_EQ(client->ReplaceContext(id, {std::string(caps.max_bytes + 1, 'x')}, 1000),
+            ContextResult::kLimit);
   EXPECT_EQ(client->ReplaceContext(id, {"shared"}, 1000), ContextResult::kDuplicate);
   EXPECT_FALSE(client->Exists("shared"));
   ++id.revision;
@@ -1236,6 +1239,34 @@ TEST(StandaloneShmIpcTest, BranchRetentionRoundTripsOverStandaloneRpc) {
   worker.join();
   unlink(grpc_path.c_str());
   unlink(fd_path.c_str());
+}
+
+TEST(StandaloneShmIpcTest, DiscoveryDistinguishesOlderServerFromDisconnectedOwner) {
+  class PingOnlyService final : public ::umbp::UMBPStandalone::Service {
+    grpc::Status Ping(grpc::ServerContext*, const ::umbp::Empty*,
+                      ::umbp::PingResponse* response) override {
+      response->set_ready(true);
+      return grpc::Status::OK;
+    }
+  } service;
+  const std::string address = "unix:///tmp/umbp_old_owner_" + std::to_string(getpid()) + ".sock";
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort(address, grpc::InsecureServerCredentials());
+  builder.RegisterService(&service);
+  auto server = builder.BuildAndStart();
+  ASSERT_NE(server, nullptr);
+
+  UMBPConfig config;
+  config.standalone_process.emplace();
+  config.standalone_process->address = address;
+  auto client = CreateUMBPClient(config);
+  EXPECT_EQ(client->GetLifetimeCapabilities().version, 0u);
+  server->Shutdown();
+  EXPECT_THROW(client->GetLifetimeCapabilities(), std::runtime_error);
+  // Local preflight still identifies an oversized envelope with no reachable owner.
+  ContextRevision id{std::string(32, 'a'), "engine", "branch", 1};
+  EXPECT_EQ(client->ReplaceContext(id, {std::string(LifetimeCapabilities::kMaxBytes + 1, 'x')}, 1),
+            ContextResult::kLimit);
 }
 
 // The removal crosses the process boundary and drops the server's copy, so

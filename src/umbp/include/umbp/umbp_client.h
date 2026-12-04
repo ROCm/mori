@@ -283,6 +283,7 @@ class IUMBPClient {
   }
 
   /// Version zero means that this pool does not support branch soft retention.
+  /// Failed discovery (e.g. an unavailable standalone owner) throws.
   /// Bind the discovered epoch to a fresh branch instance. Replace sends the
   /// entire set. Retrying identical revisions keeps their original deadline.
   virtual LifetimeCapabilities GetLifetimeCapabilities() { return {}; }

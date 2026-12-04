@@ -26,6 +26,7 @@
 #include <cerrno>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <msgpack.hpp>
@@ -909,14 +910,25 @@ void PageBackend::TrackEvictionOrder() {
   for (auto& [key, slot] : owned_) TouchLruLocked(key, slot);
 }
 
-std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
+std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count,
+                                                           std::optional<std::string>* next) {
   std::vector<EvictionOffer> out;
-  if (max_count == 0) return out;
   std::shared_lock<std::shared_mutex> lock(mutex_);
-  if (!track_eviction_order_) return out;
+  if (max_count == 0 || !track_eviction_order_) {
+    if (next) next->reset();
+    return out;
+  }
   const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lru_lock(lru_mutex_);
-  for (auto it = lru_.rbegin(); it != lru_.rend() && out.size() < max_count; ++it) {
+  auto it = lru_.rbegin();
+  if (next && next->has_value()) {
+    const auto slot = owned_.find(**next);
+    if (slot != owned_.end() && slot->second.in_lru)
+      it = std::make_reverse_iterator(std::next(slot->second.lru_it));
+    next->reset();
+  }
+  size_t visited = 0;
+  for (; it != lru_.rend() && (next ? visited : out.size()) < max_count; ++it, ++visited) {
     auto owned_it = owned_.find(*it);
     if (owned_it == owned_.end()) continue;  // defensive; lru_/owned_ stay in sync
     // Skip what Evict() refuses for good (a read lease); a pinned key is
@@ -926,6 +938,7 @@ std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
     out.push_back(
         EvictionOffer{*it, static_cast<uint64_t>(owned_it->second.pages.size()) * page_size_});
   }
+  if (next && it != lru_.rend()) *next = *it;
   return out;
 }
 

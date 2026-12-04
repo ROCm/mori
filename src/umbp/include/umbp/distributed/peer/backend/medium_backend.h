@@ -333,7 +333,13 @@ class MediumBackend : public MetricSource {
 
   // Up to `max_count` unprotected keys, coldest first, with the bytes each
   // frees.  Frees nothing; Evict() re-checks.  Empty if no order is kept.
-  virtual std::vector<EvictionOffer> EvictionCandidates(size_t /*max_count*/) { return {}; }
+  // With a cursor, visit at most max_count LRU entries (including leased
+  // entries) and return the next key to visit. An empty cursor ends the walk.
+  virtual std::vector<EvictionOffer> EvictionCandidates(
+      size_t /*max_count*/, std::optional<std::string>* next = nullptr) {
+    if (next) next->reset();
+    return {};
+  }
 
   // True when EvictionCandidates() is the only order that frees this medium's
   // space, so local eviction must not substitute the master's ranking.  The

@@ -21,6 +21,7 @@
 // SOFTWARE.
 #include <gtest/gtest.h>
 
+#include <initializer_list>
 #include <thread>
 
 #include "umbp/distributed/pool/context_registry.h"
@@ -30,13 +31,18 @@ namespace {
 
 class ContextRetentionTest : public ::testing::Test {
  protected:
-  using Keys = std::unordered_set<std::string>;
   using R = ContextResult;
   ContextRegistry::Clock::time_point now{};
   ContextRegistry registry{[this] { return now; }};
   LifetimeCapabilities caps = registry.Capabilities();
   ContextRevision a{caps.owner_epoch, "engine", "parent", 1};
   ContextRevision b{caps.owner_epoch, "engine", "child", 1};
+
+  void ExpectReferences(std::initializer_list<const char*> active,
+                        std::initializer_list<const char*> inactive) {
+    for (auto key : active) EXPECT_TRUE(registry.IsReferenced(key)) << key;
+    for (auto key : inactive) EXPECT_FALSE(registry.IsReferenced(key)) << key;
+  }
 };
 
 TEST_F(ContextRetentionTest, SharedKeysAndReplacementAreBranchScoped) {
@@ -44,21 +50,20 @@ TEST_F(ContextRetentionTest, SharedKeysAndReplacementAreBranchScoped) {
   EXPECT_EQ(registry.Replace(b, {"shared", "child"}, 100), R::kApplied);
   ++a.revision;
   EXPECT_EQ(registry.Replace(a, {"new", "shared"}, 80), R::kApplied);
-  EXPECT_EQ(registry.ReferencedKeys(), (Keys{"new", "child", "shared"}));
+  ExpectReferences({"new", "child", "shared"}, {"old"});
   const auto last_snapshot = a;
   ++a.revision;
   EXPECT_EQ(registry.End(a), R::kApplied);
-  const Keys child_refs{"child", "shared"};
-  EXPECT_EQ(registry.ReferencedKeys(), child_refs);
+  ExpectReferences({"child", "shared"}, {"old", "new"});
   EXPECT_EQ(registry.End(a), R::kDuplicate);
-  EXPECT_EQ(registry.ReferencedKeys(), child_refs);
+  ExpectReferences({"child", "shared"}, {"old", "new"});
   EXPECT_EQ(registry.Replace(last_snapshot, {"new", "shared"}, 80), R::kStaleRevision);
   ++a.revision;
   EXPECT_EQ(registry.Replace(a, {"new", "shared"}, 80), R::kEnded);
-  EXPECT_EQ(registry.ReferencedKeys(), child_refs);
+  ExpectReferences({"child", "shared"}, {"old", "new"});
   ++b.revision;
   EXPECT_EQ(registry.End(b), R::kApplied);
-  EXPECT_TRUE(registry.ReferencedKeys().empty());
+  ExpectReferences({}, {"old", "new", "child", "shared"});
 }
 
 TEST_F(ContextRetentionTest, RetryDoesNotRenewAndConflictPreservesTheOriginal) {
@@ -67,14 +72,14 @@ TEST_F(ContextRetentionTest, RetryDoesNotRenewAndConflictPreservesTheOriginal) {
   EXPECT_EQ(registry.Replace(a, {"b", "a", "a"}, 10), R::kDuplicate);
   EXPECT_EQ(registry.Replace(a, {"a", "b"}, 11), R::kConflict);
   EXPECT_EQ(registry.Replace(a, {"c"}, 10), R::kConflict);
-  EXPECT_EQ(registry.ReferencedKeys(), (Keys{"a", "b"}));
+  ExpectReferences({"a", "b"}, {"c"});
   now += std::chrono::milliseconds(1);
-  EXPECT_TRUE(registry.ReferencedKeys().empty());
+  ExpectReferences({}, {"a", "b", "c"});
   ++a.revision;
   EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kApplied);
   ++a.revision;
   EXPECT_EQ(registry.Replace(a, {}, 10), R::kApplied);
-  EXPECT_TRUE(registry.ReferencedKeys().empty());
+  ExpectReferences({}, {"a", "b"});
 }
 
 TEST_F(ContextRetentionTest, EndBeforeReplaceFencesLateMessages) {
@@ -86,7 +91,7 @@ TEST_F(ContextRetentionTest, EndBeforeReplaceFencesLateMessages) {
   EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kStaleRevision);
   a.revision = 3;
   EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kEnded);
-  EXPECT_TRUE(registry.ReferencedKeys().empty());
+  ExpectReferences({}, {"a"});
   auto reopened = a;
   reopened.branch = "parent-2";
   reopened.revision = 1;
@@ -95,15 +100,31 @@ TEST_F(ContextRetentionTest, EndBeforeReplaceFencesLateMessages) {
   EXPECT_EQ(registry.Replace(a, {"a"}, 10), R::kApplied);
 }
 
+TEST_F(ContextRetentionTest, SharedDeadlinesSurviveReplacementExpiryAndEnd) {
+  ASSERT_EQ(registry.Replace(a, {"shared"}, 20), R::kApplied);
+  ASSERT_EQ(registry.Replace(b, {"shared"}, 20), R::kApplied);
+  ++a.revision;
+  ASSERT_EQ(registry.Replace(a, {"a"}, 30), R::kApplied);
+  now += std::chrono::milliseconds(19);
+  ExpectReferences({"a", "shared"}, {});
+  ++b.revision;
+  ASSERT_EQ(registry.Replace(b, {"a", "shared"}, 5), R::kApplied);
+  now += std::chrono::milliseconds(5);
+  ExpectReferences({"a"}, {"shared"});
+  ++b.revision;
+  EXPECT_EQ(registry.End(b), R::kApplied);
+  ExpectReferences({"a"}, {"shared"});
+}
+
 TEST_F(ContextRetentionTest, NewerFullSnapshotRenewsPastTheOriginalDeadline) {
   ASSERT_EQ(registry.Replace(a, {"shared", "old"}, 10), R::kApplied);
   now += std::chrono::milliseconds(9);
   ++a.revision;
   ASSERT_EQ(registry.Replace(a, {"shared", "new"}, 10), R::kApplied);
   now += std::chrono::milliseconds(1);
-  EXPECT_EQ(registry.ReferencedKeys(), (Keys{"shared", "new"}));
+  ExpectReferences({"shared", "new"}, {"old"});
   now += std::chrono::milliseconds(9);
-  EXPECT_TRUE(registry.ReferencedKeys().empty());
+  ExpectReferences({}, {"old", "shared", "new"});
 }
 
 TEST_F(ContextRetentionTest, InvalidOrOversizedReplacementLeavesOldRevisionIntact) {
@@ -114,7 +135,7 @@ TEST_F(ContextRetentionTest, InvalidOrOversizedReplacementLeavesOldRevisionIntac
   EXPECT_EQ(registry.Replace(a, {"next"}, caps.max_lease_ms + 1), R::kLimit);
   EXPECT_EQ(registry.Replace(a, {std::string(caps.max_bytes + 1, 'x')}, 10), R::kLimit);
   EXPECT_EQ(registry.Replace(a, std::vector<std::string>(caps.max_keys + 1, "k"), 10), R::kLimit);
-  EXPECT_EQ(registry.ReferencedKeys(), Keys{"first"});
+  ExpectReferences({"first"}, {"next", "k"});
   EXPECT_EQ(registry.Replace(a, {"next"}, 10), R::kApplied);
 }
 
@@ -134,7 +155,7 @@ TEST_F(ContextRetentionTest, EpochRotationKeepsLiveBranchesAndBoundsReplayState)
   EXPECT_EQ(registry.End(reclaimed), R::kStaleEpoch);
   ++reclaimed.revision;
   EXPECT_EQ(registry.Replace(reclaimed, {"resurrect"}, 10), R::kStaleEpoch);
-  EXPECT_EQ(registry.ReferencedKeys(), Keys{"live"});
+  ExpectReferences({"live"}, {"resurrect"});
   ++a.revision;
   EXPECT_EQ(registry.Replace(a, {"renewed"}, 100), R::kApplied);
 }
@@ -149,9 +170,9 @@ TEST_F(ContextRetentionTest, ClearInvalidatesOldEpochAndConcurrentUpdatesKeepHig
   std::thread newer(update, 2);
   older.join();
   newer.join();
-  EXPECT_EQ(registry.ReferencedKeys(), Keys{"2"});
+  ExpectReferences({"2"}, {"1"});
   registry.Reset();
-  EXPECT_TRUE(registry.ReferencedKeys().empty());
+  ExpectReferences({}, {"1", "2"});
   EXPECT_EQ(registry.Replace(a, {"stale"}, 100), R::kStaleEpoch);
   a.owner_epoch = registry.Capabilities().owner_epoch;
   EXPECT_EQ(registry.Replace(a, {"new"}, 100), R::kApplied);

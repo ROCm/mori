@@ -297,12 +297,20 @@ from mori.umbp import ContextRevision, ContextResult
 
 caps = client.get_lifetime_capabilities()
 if caps.version == 1:
-    snapshot = ContextRevision(caps.owner_epoch, adapter_epoch, branch_id, 1)
+    # Save this identity and owner connection before sending the first snapshot.
+    identity = (caps.owner_epoch, adapter_epoch, branch_id)
+    snapshot = ContextRevision(*identity, 1)
     result = client.replace_context(snapshot, complete_keys, lease_ms=30_000)
+
+# An independent orchestrator event, including when the Replace reply was lost.
+def on_branch_end(owner_client, identity, end_revision):
+    end = ContextRevision(*identity, end_revision)
+    result = owner_client.end_context(end)
     if result in (ContextResult.APPLIED, ContextResult.DUPLICATE):
-        # When the orchestrator reports the end of this branch:
-        end = ContextRevision(caps.owner_epoch, adapter_epoch, branch_id, 2)
-        client.end_context(end)
+        return True
+    if result == ContextResult.UNAVAILABLE:
+        return False  # Keep the event queued for retry with this exact identity and revision.
+    raise RuntimeError(f"EndContext needs reconciliation: {result}")
 ```
 
 Equal revisions with the same key set and lease are idempotent. A higher revision atomically
@@ -310,6 +318,10 @@ replaces the set or renews it. On a transport error retry the original revision.
 terminal, including when it arrives first. An oversized update leaves the prior snapshot
 and deadline intact. Expiry withdraws the preference; it does not remove stored bytes.
 A reference can precede a write and can still lose its copy under pressure.
+
+Allocate the End revision above every revision issued for the branch, including unacknowledged
+updates. Retry a failed discovery on the original owner connection. A transport failure raises
+`RuntimeError`; version zero identifies a disabled pool or an older server.
 
 Discovery returns the per-snapshot key/byte limits, maximum lease, and the pool-wide branch
 limit (including replay records). Branch and adapter names are at most 256 bytes each.

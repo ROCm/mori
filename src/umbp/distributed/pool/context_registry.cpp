@@ -27,13 +27,9 @@
 
 namespace mori::umbp {
 namespace {
-constexpr uint32_t kMaxKeys = 4096;
-constexpr uint32_t kMaxBytes = 128 * 1024;
-constexpr uint32_t kMaxLeaseMs = 3600000;
 constexpr uint32_t kMaxBranches = 1024;
 constexpr auto kAdmissionWindow = std::chrono::minutes(1);
 constexpr auto kReplayWindow = std::chrono::minutes(1);
-constexpr size_t kMaxIdentityBytes = 256;
 
 std::string NewEpoch() {
   std::random_device random;
@@ -61,19 +57,17 @@ void ContextRegistry::RotateIfNeeded(Clock::time_point now) {
 LifetimeCapabilities ContextRegistry::Capabilities() {
   std::lock_guard lock(mutex_);
   RotateIfNeeded(now_());
-  return {1, epoch_, kMaxKeys, kMaxBytes, kMaxLeaseMs, kMaxBranches};
+  return {1,
+          epoch_,
+          LifetimeCapabilities::kMaxKeys,
+          LifetimeCapabilities::kMaxBytes,
+          LifetimeCapabilities::kMaxLeaseMs,
+          kMaxBranches};
 }
 
 ContextResult ContextRegistry::Replace(const ContextRevision& id,
                                        const std::vector<std::string>& keys, uint32_t lease_ms) {
-  if (!lease_ms) return ContextResult::kInvalid;
-  if (lease_ms > kMaxLeaseMs || keys.size() > kMaxKeys) return ContextResult::kLimit;
-  size_t bytes = 0;
-  for (const auto& key : keys) {
-    if (key.empty()) return ContextResult::kInvalid;
-    if (key.size() > kMaxBytes - bytes) return ContextResult::kLimit;
-    bytes += key.size();
-  }
+  if (auto error = ValidateContextSnapshot(keys, lease_ms)) return *error;
   auto sorted = keys;
   std::sort(sorted.begin(), sorted.end());
   sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
@@ -84,10 +78,7 @@ ContextResult ContextRegistry::End(const ContextRevision& id) { return Apply(id,
 
 ContextResult ContextRegistry::Apply(const ContextRevision& id, std::vector<std::string> keys,
                                      uint32_t lease_ms) {
-  if (id.owner_epoch.size() != 32 || !id.revision || id.adapter_epoch.empty() ||
-      id.branch.empty() || id.branch.size() > kMaxIdentityBytes ||
-      id.adapter_epoch.size() > kMaxIdentityBytes)
-    return ContextResult::kInvalid;
+  if (!id.Valid()) return ContextResult::kInvalid;
   std::lock_guard lock(mutex_);
   const auto now = now_();
   RotateIfNeeded(now);
@@ -96,9 +87,12 @@ ContextResult ContextRegistry::Apply(const ContextRevision& id, std::vector<std:
   if (it != snapshots_.end()) {
     const auto& old = it->second;
     if (id.revision < old.revision) return ContextResult::kStaleRevision;
-    if (id.revision == old.revision)
-      return old.lease_ms == lease_ms && old.keys == keys ? ContextResult::kDuplicate
-                                                          : ContextResult::kConflict;
+    if (id.revision == old.revision) {
+      const bool same = old.lease_ms == lease_ms &&
+                        std::equal(keys.begin(), keys.end(), old.keys.begin(), old.keys.end(),
+                                   [](const auto& key, auto ref) { return key == ref->first; });
+      return same ? ContextResult::kDuplicate : ContextResult::kConflict;
+    }
     if (!old.lease_ms) return ContextResult::kEnded;
     if (id.owner_epoch != epoch_ && now >= old.deadline + kReplayWindow)
       return ContextResult::kStaleEpoch;
@@ -106,33 +100,49 @@ ContextResult ContextRegistry::Apply(const ContextRevision& id, std::vector<std:
     if (id.owner_epoch != epoch_) return ContextResult::kStaleEpoch;
     if (snapshots_.size() == kMaxBranches) {
       for (auto entry = snapshots_.begin(); entry != snapshots_.end();) {
-        if (std::get<0>(entry->first) != epoch_ && now >= entry->second.deadline + kReplayWindow)
+        if (std::get<0>(entry->first) != epoch_ && now >= entry->second.deadline + kReplayWindow) {
+          RemoveReferences(entry->second);
           entry = snapshots_.erase(entry);
-        else
+        } else {
           ++entry;
+        }
       }
       if (snapshots_.size() == kMaxBranches) return ContextResult::kLimit;
     }
   }
-  snapshots_.insert_or_assign(
-      std::move(identity),
-      Snapshot{id.revision, std::move(keys), lease_ms, now + std::chrono::milliseconds(lease_ms)});
+  const auto deadline = now + std::chrono::milliseconds(lease_ms);
+  Snapshot next{id.revision, {}, lease_ms, deadline};
+  next.keys.reserve(keys.size());
+  try {
+    for (auto& key : keys) next.keys.push_back(deadlines_.emplace(std::move(key), deadline));
+    if (it == snapshots_.end()) {
+      snapshots_.emplace(std::move(identity), std::move(next));
+    } else {
+      RemoveReferences(it->second);
+      it->second = std::move(next);
+    }
+  } catch (...) {
+    RemoveReferences(next);
+    throw;
+  }
   return ContextResult::kApplied;
 }
 
-std::unordered_set<std::string> ContextRegistry::ReferencedKeys() {
+void ContextRegistry::RemoveReferences(const Snapshot& snapshot) {
+  for (auto ref : snapshot.keys) deadlines_.erase(ref);
+}
+
+bool ContextRegistry::IsReferenced(const std::string& key) {
   std::lock_guard lock(mutex_);
+  const auto [first, last] = deadlines_.equal_range(key);
   const auto now = now_();
-  std::unordered_set<std::string> keys;
-  for (const auto& [id, branch] : snapshots_) {
-    if (now < branch.deadline) keys.insert(branch.keys.begin(), branch.keys.end());
-  }
-  return keys;
+  return std::any_of(first, last, [&](const auto& ref) { return now < ref.second; });
 }
 
 void ContextRegistry::Reset() {
   std::lock_guard lock(mutex_);
   snapshots_.clear();
+  deadlines_.clear();
   epoch_.clear();
 }
 

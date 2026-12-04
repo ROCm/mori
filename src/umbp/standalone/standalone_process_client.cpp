@@ -872,12 +872,14 @@ ContextResult DecodeResult(const grpc::Status& status,
 
 LifetimeCapabilities StandaloneProcessClient::GetLifetimeCapabilities() {
   std::shared_lock lock(op_mutex_);
-  if (closed_ || closing_) return {};
+  if (closed_ || closing_) throw std::logic_error("client is closed");
   grpc::ClientContext context;
   context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
   ::umbp::Empty request;
   ::umbp::LifetimeCapabilitiesResponse response;
-  if (!stub_->GetLifetimeCapabilities(&context, request, &response).ok()) return {};
+  const auto status = stub_->GetLifetimeCapabilities(&context, request, &response);
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) return {};
+  if (!status.ok()) throw std::runtime_error("GetLifetimeCapabilities: " + status.error_message());
   return {response.version(),   response.owner_epoch(),  response.max_keys(),
           response.max_bytes(), response.max_lease_ms(), response.max_branches()};
 }
@@ -887,6 +889,8 @@ ContextResult StandaloneProcessClient::ReplaceContext(const ContextRevision& id,
                                                       uint32_t lease_ms) {
   std::shared_lock lock(op_mutex_);
   if (closed_ || closing_) return ContextResult::kUnavailable;
+  if (auto error = ValidateContextSnapshot(keys, lease_ms)) return *error;
+  if (!id.Valid()) return ContextResult::kInvalid;
   ::umbp::ReplaceContextRequest request;
   EncodeRevision(id, request.mutable_id());
   for (const auto& key : keys) request.add_keys(key);
@@ -901,6 +905,7 @@ ContextResult StandaloneProcessClient::ReplaceContext(const ContextRevision& id,
 ContextResult StandaloneProcessClient::EndContext(const ContextRevision& id) {
   std::shared_lock lock(op_mutex_);
   if (closed_ || closing_) return ContextResult::kUnavailable;
+  if (!id.Valid()) return ContextResult::kInvalid;
   ::umbp::BranchRevision request;
   EncodeRevision(id, &request);
   grpc::ClientContext context;

@@ -223,13 +223,13 @@ class PoolClient {
   // and keys on peers are pulled into this node's medium in the background.
   size_t BatchPrefetch(const std::vector<std::string>& keys);
 
-  // Recency hint (IUMBPClient::BatchTouch); returns the copies touched on this
-  // node's media.  In the master eviction modes the keys also join the local
-  // reads reported to the master.  Never contacts another peer.
   LifetimeCapabilities GetLifetimeCapabilities();
   ContextResult ReplaceContext(const ContextRevision& id, const std::vector<std::string>& keys,
                                uint32_t lease_ms);
   ContextResult EndContext(const ContextRevision& id);
+  // Recency hint (IUMBPClient::BatchTouch); returns the copies touched on this
+  // node's media.  In the master eviction modes the keys also join the local
+  // reads reported to the master.  Never contacts another peer.
   size_t BatchTouch(const std::vector<std::string>& keys);
   // Drops every copy of keys the caller will never read again, best effort;
   // this node only, and only without a master, whose index would still name

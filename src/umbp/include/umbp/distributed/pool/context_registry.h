@@ -26,7 +26,6 @@
 #include <map>
 #include <mutex>
 #include <tuple>
-#include <unordered_set>
 #include <vector>
 
 #include "umbp/context_retention.h"
@@ -44,22 +43,26 @@ class ContextRegistry {
   ContextResult Replace(const ContextRevision& id, const std::vector<std::string>& keys,
                         uint32_t lease_ms);
   ContextResult End(const ContextRevision& id);
-  std::unordered_set<std::string> ReferencedKeys();
+  bool IsReferenced(const std::string& key);
   void Reset();
 
  private:
   using Identity = std::tuple<std::string, std::string, std::string>;
+  using References = std::multimap<std::string, Clock::time_point>;
   struct Snapshot {
     uint64_t revision;
-    std::vector<std::string> keys;
+    // In key order for idempotency checks. The index owns each key once per branch.
+    std::vector<References::iterator> keys;
     uint32_t lease_ms;  // zero for an explicit End
     Clock::time_point deadline;
   };
   ContextResult Apply(const ContextRevision& id, std::vector<std::string> keys, uint32_t lease_ms);
   void RotateIfNeeded(Clock::time_point now);
+  void RemoveReferences(const Snapshot& snapshot);
   std::function<Clock::time_point()> now_;
   std::mutex mutex_;
   std::map<Identity, Snapshot> snapshots_;
+  References deadlines_;
   std::string epoch_;
   Clock::time_point rotate_at_{};
 };

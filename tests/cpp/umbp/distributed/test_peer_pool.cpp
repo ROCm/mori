@@ -1654,6 +1654,25 @@ TEST(PeerPoolLocalEviction, SoftRetentionSelectsAcrossBatchesAndReclaimsReferenc
   for (int i = 0; i < 90; ++i) EXPECT_EQ(dram->Contains(std::to_string(i)), i >= 5 && i < 85) << i;
 }
 
+TEST(PeerPoolLocalEviction, LruWindowResumesAfterAWindowOfLeasedPages) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 4);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto* dram = registry.Get("dram");
+  dram->TrackEvictionOrder();
+  for (const auto* key : {"a", "b", "c", "d"}) CommitKey(&pool, key);
+  ASSERT_EQ(dram->Lease({"a", "b"}, kNoExpiry), (std::vector<bool>{true, true}));
+  std::optional<std::string> cursor;
+  EXPECT_TRUE(dram->EvictionCandidates(2, &cursor).empty());
+  ASSERT_EQ(cursor, std::optional<std::string>("c"));
+  const auto offers = dram->EvictionCandidates(2, &cursor);
+  ASSERT_EQ(offers.size(), 2u);
+  EXPECT_EQ(offers[0].key, "c");
+  EXPECT_EQ(offers[1].key, "d");
+  EXPECT_FALSE(cursor.has_value());
+}
+
 TEST(PeerPoolLocalEviction, TouchedKeysOutliveColderOnesInTheOrderGiven) {
   LocalCopyEngine engine;
   BackendRegistry registry;
@@ -2021,9 +2040,10 @@ TEST(PeerPoolLocalEviction, ATierWithADownstreamDemotesJustTheOverage) {
 class CountingPageBackend final : public PageBackend {
  public:
   using PageBackend::PageBackend;
-  std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override {
+  std::vector<EvictionOffer> EvictionCandidates(
+      size_t max_count, std::optional<std::string>* next = nullptr) override {
     ++calls;
-    return PageBackend::EvictionCandidates(max_count);
+    return PageBackend::EvictionCandidates(max_count, next);
   }
   std::atomic<int> calls{0};
 };

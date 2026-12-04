@@ -362,9 +362,8 @@ size_t DistributedClient::BatchExistsConsecutive(const std::vector<std::string>&
 }
 
 LifetimeCapabilities DistributedClient::GetLifetimeCapabilities() {
-  if (closing_) return {};
   std::shared_lock lock(op_mutex_);
-  if (closed_ || !pool_client_) return {};
+  if (closing_ || closed_ || !pool_client_) throw std::logic_error("client is closed");
   return pool_client_->GetLifetimeCapabilities();
 }
 

@@ -1080,7 +1080,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   grpc::Status GetLifetimeCapabilities(grpc::ServerContext*, const ::umbp::Empty*,
                                        ::umbp::LifetimeCapabilitiesResponse* response) override {
-    DataPathLock lock(client_mu_, LookupLocking());
+    std::shared_lock lock(client_mu_);
     if (shutdown_.load())
       return grpc::Status(grpc::StatusCode::UNAVAILABLE, "server shutting down");
     const auto caps = client_->GetLifetimeCapabilities();
@@ -1098,18 +1098,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     DataPathLock lock(client_mu_, LookupLocking());
     if (shutdown_.load())
       return grpc::Status(grpc::StatusCode::UNAVAILABLE, "server shutting down");
-    const auto caps = client_->GetLifetimeCapabilities();
-    if (caps.version == 0 || static_cast<uint32_t>(request->keys_size()) > caps.max_keys) {
-      response->set_result(caps.version ? ::umbp::CONTEXT_LIMIT : ::umbp::CONTEXT_UNSUPPORTED);
+    if (auto error = ValidateContextSnapshot(request->keys(), request->lease_ms())) {
+      response->set_result(static_cast<::umbp::ContextUpdateResult>(*error));
       return grpc::Status::OK;
-    }
-    size_t bytes = 0;
-    for (const auto& key : request->keys()) {
-      if (key.size() > caps.max_bytes - bytes) {
-        response->set_result(::umbp::CONTEXT_LIMIT);
-        return grpc::Status::OK;
-      }
-      bytes += key.size();
     }
     const std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     const auto result =

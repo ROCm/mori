@@ -21,7 +21,9 @@
 // SOFTWARE.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace mori::umbp {
@@ -33,6 +35,13 @@ struct ContextRevision {
   std::string adapter_epoch;
   std::string branch;
   uint64_t revision = 0;
+
+  bool Valid() const {
+    constexpr std::size_t max_name_bytes = 256;
+    return owner_epoch.size() == 32 && revision != 0 && !branch.empty() &&
+           branch.size() <= max_name_bytes && !adapter_epoch.empty() &&
+           adapter_epoch.size() <= max_name_bytes;
+  }
 };
 
 // Stable values from umbp_standalone.proto.
@@ -50,6 +59,10 @@ enum class ContextResult {
 };
 
 struct LifetimeCapabilities {
+  static constexpr uint32_t kMaxKeys = 4096;
+  static constexpr uint32_t kMaxBytes = 128 * 1024;
+  static constexpr uint32_t kMaxLeaseMs = 3600000;
+
   uint32_t version = 0;  // 0: unsupported; 1: ReplaceContext and EndContext
   std::string owner_epoch;
   uint32_t max_keys = 0;
@@ -57,5 +70,22 @@ struct LifetimeCapabilities {
   uint32_t max_lease_ms = 0;
   uint32_t max_branches = 0;
 };
+
+// Check the v1 envelope before copying keys into a snapshot or an RPC message.
+// Accept both vector<string> and protobuf's repeated bytes field.
+template <typename Keys>
+std::optional<ContextResult> ValidateContextSnapshot(const Keys& keys, uint32_t lease_ms) {
+  if (!lease_ms) return ContextResult::kInvalid;
+  if (lease_ms > LifetimeCapabilities::kMaxLeaseMs ||
+      static_cast<std::size_t>(keys.size()) > LifetimeCapabilities::kMaxKeys)
+    return ContextResult::kLimit;
+  std::size_t bytes = 0;
+  for (const auto& key : keys) {
+    if (key.empty()) return ContextResult::kInvalid;
+    if (key.size() > LifetimeCapabilities::kMaxBytes - bytes) return ContextResult::kLimit;
+    bytes += key.size();
+  }
+  return std::nullopt;
+}
 
 }  // namespace mori::umbp

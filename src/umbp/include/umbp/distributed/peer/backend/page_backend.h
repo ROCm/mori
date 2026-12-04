@@ -323,7 +323,8 @@ class PageBackend : public MediumBackend {
   // An LRU of owned keys (Commit inserts, Resolve and Touch renew), kept only after
   // TrackEvictionOrder().  Candidates skip what Evict() would refuse.
   void TrackEvictionOrder() override;
-  std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override;
+  std::vector<EvictionOffer> EvictionCandidates(
+      size_t max_count, std::optional<std::string>* next = nullptr) override;
 
   // Moves held keys to the recent end of the order, as a read would, without
   // the read's lease.  0 until TrackEvictionOrder().

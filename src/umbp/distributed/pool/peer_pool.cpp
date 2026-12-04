@@ -1809,6 +1809,10 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   size_t ranked_next = 0;
   size_t master_keys = 0;
   size_t window = kLocalEvictBatch;
+  // Sweep the resident LRU once for unreferenced keys. Only then fall back to
+  // its coldest remaining eligible keys. Bound the sweep even under churn.
+  size_t to_scan = retention_ ? backend->OwnedKeyCount() : 0;
+  std::optional<std::string> cursor;
   while (covered < budget && !drained()) {
     if (stopping()) break;
     if (!ranked.has_value() || ranked_next >= ranked->size()) {
@@ -1821,19 +1825,22 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       master_keys += evicted_keys - before;
       continue;
     }
-    const auto referenced =
-        retention_ ? retention_->ReferencedKeys() : std::unordered_set<std::string>{};
-    // At most referenced.size() distinct eligible keys can be deferred.
-    // Looking beyond that many preserves cold order across batch boundaries.
-    const size_t fetch = window + referenced.size();
-    auto offers = backend->EvictionCandidates(fetch);
-    const bool exhausted = offers.size() < fetch;
-    if (!referenced.empty()) {
-      const auto first_referenced = std::stable_partition(
-          offers.begin(), offers.end(),
-          [&](const EvictionOffer& offer) { return referenced.count(offer.key) == 0; });
-      if (!exhausted) offers.erase(first_referenced, offers.end());
+    if (to_scan) {
+      const auto count = std::min(to_scan, kLocalEvictBatch);
+      auto offers = backend->EvictionCandidates(count, &cursor);
+      to_scan = cursor ? to_scan - count : 0;
+      offers.erase(std::remove_if(offers.begin(), offers.end(),
+                                  [&](const EvictionOffer& offer) {
+                                    return retention_->IsReferenced(offer.key);
+                                  }),
+                   offers.end());
+      size_t next = 0;
+      if (!offers.empty()) evict_some(offers, &next);
+      if (!to_scan && cursor) break;  // concurrent changes extended the walk; retry next pass
+      continue;
     }
+    auto offers = backend->EvictionCandidates(window);
+    const bool exhausted = offers.size() < window;
     offers.erase(std::remove_if(offers.begin(), offers.end(),
                                 [&](const EvictionOffer& o) { return settled.count(o.key) != 0; }),
                  offers.end());
