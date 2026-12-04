@@ -38,6 +38,8 @@ KERNEL_SOURCE = (
     Path(__file__).resolve().parents[3] / "src/ops/kernels/cco_sdma_collectives.hip"
 )
 KERNELS = {
+    "cco_sdma_ag_post_and_wait_kernel",
+    "cco_sdma_ag_copy_and_release_kernel",
     "cco_sdma_init_kernel",
     "cco_sdma_rs_post_and_wait_kernel",
     "cco_sdma_rs_reduce_and_release_bf16",
@@ -57,6 +59,7 @@ def test_layout_and_exports():
         "MAX_WORLD",
         "MAX_SHARD_BYTES",
         "RS_DTYPES",
+        "CcoSdmaAllGather",
         "CcoSdmaInbox",
         "CcoSdmaReduceScatter",
     }
@@ -110,7 +113,9 @@ def cases(request):
     return world, _spawn(world)
 
 
-@pytest.mark.parametrize("case", ["setup_fault", "validation", "eager", "graph"])
+@pytest.mark.parametrize(
+    "case", ["setup_fault", "validation", "eager", "graph", "interleaved"]
+)
 def test_worker_case_passes_on_every_rank(cases, case):
     world, records = cases
     ranks = records[case]

@@ -26,6 +26,7 @@
 #define BUILD_CCO_SDMA 1
 #endif
 
+#include "ops/cco_sdma/all_gather.hpp"
 #include "ops/cco_sdma/inbox.hpp"
 #include "ops/cco_sdma/reduce_scatter.hpp"
 
@@ -52,3 +53,15 @@ CCO_SDMA_REDUCE(cco_sdma_rs_reduce_and_release_bf16, hip_bfloat16)
 CCO_SDMA_REDUCE(cco_sdma_rs_reduce_and_release_fp16, __half)
 CCO_SDMA_REDUCE(cco_sdma_rs_reduce_and_release_fp32, float)
 #undef CCO_SDMA_REDUCE
+
+extern "C" __global__ __launch_bounds__(64) void cco_sdma_ag_post_and_wait_kernel(
+    ccoWindow_t win, const ccoDevComm* comm, const uint8_t* input, size_t capacity, size_t bytes) {
+  sdma::post_and_wait(win, comm, input, capacity, bytes, 0);
+}
+
+extern "C" __global__ void cco_sdma_ag_copy_and_release_kernel(ccoWindow_t win,
+                                                               const ccoDevComm* comm,
+                                                               const char* input, char* output,
+                                                               size_t capacity, size_t bytes) {
+  sdma::ag_copy_and_release_kernel(win, comm, input, output, capacity, bytes);
+}
