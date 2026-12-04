@@ -57,6 +57,7 @@
 // Host-only STL for the host control-plane structs (ccoComm / ccoWindowHost).
 #include <memory>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -970,6 +971,9 @@ struct ccoComm {
   // lsaSize/myNodeStart still describe the contiguous team; this only selects
   // the cross-node mapping path in ccoWindowRegister.
   bool fabricCrossNodeLsa{false};
+  // This rank's UALink fabric key ("ppod <id>... vpod <n>") when fabric grouping applies; for
+  // errors.
+  std::string lsaFabricKey;
   std::vector<int> peerHipDevs;
 
   // GDA backend provider of this comm's NICs; resolved at the first
@@ -1050,6 +1054,10 @@ int ccoCommCreate(const ccoUniqueId& uniqueId, int nRanks, int rank, size_t perR
 // stay allocated until ccoDevCommDestroy(nullptr, &devComm), the only valid
 // call on it after this.
 int ccoCommDestroy(ccoComm* comm);
+
+// Size of this rank's LSA team: the ranks whose windows it reaches through the flat VA.
+// Not collective. -1 for a null comm.
+int ccoCommLsaSize(const ccoComm* comm);
 
 // ── Phase 1.5 (optional): VMM allocation + P2P flat-space mapping ──
 int ccoMemAlloc(ccoComm* comm, size_t size, void** ptr);

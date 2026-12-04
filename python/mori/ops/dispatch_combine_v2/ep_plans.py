@@ -76,6 +76,7 @@ class EpDispatchPlan(_EpDispatchJitPlan):
     def __init__(self, **kwargs):
         self._staging = None
         super().__init__(**kwargs)
+        _check_lsa_covers_world(self, kwargs.get("arena"))
         self._fallback_staging = None
         info = self.info
         # Only the gfx125x body stages; EpDispatchSpec::LaunchRaw tests the same.
@@ -205,7 +206,44 @@ def _caller_stacklevel() -> int:
     return level
 
 
-EpCombinePlan = make_plan("ep_combine")
+_EpCombineJitPlan = make_plan("ep_combine")
+
+
+class EpCombinePlan(_EpCombineJitPlan):
+    __doc__ = _EpCombineJitPlan.__doc__
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        _check_lsa_covers_world(self, kwargs.get("arena"))
+
+
+def _check_lsa_covers_world(plan, arena) -> None:
+    """Refuse a cco window that does not map every rank of the plan.
+
+    These kernels reach each rank through the window's flat VA, which maps only
+    the ranks of this rank's LSA team; one outside it would hang or fault the
+    first launch instead of failing here.
+    """
+    handle = int(getattr(arena, "handle", 0) or 0)
+    if not handle:
+        return
+    try:
+        from mori.cco.communicator import communicator_of_window
+    except ImportError:  # a mori without cco has no cco window to check
+        return
+    comm = communicator_of_window(handle)
+    if comm is None:
+        return
+    world, lsa = int(plan.info["worldSize"]), comm.lsa_size
+    if lsa < world:
+        plan.close()
+        raise ValueError(
+            f"{plan._kernel}: the plan reaches all {world} ranks through the window's "
+            f"flat VA, but only {lsa} are in this rank's LSA team, so the rest are not "
+            "mapped. Ranks on different hosts share one only on a working UALink vPOD "
+            "(not with MORI_CCO_FABRIC_DISABLE=1); otherwise use the internode path."
+        )
+
 
 # The local kernels (local_expert_count, the StdMoE converts), made on first use so
 # a library built without them still serves dispatch and combine.

@@ -422,6 +422,13 @@ class Communicator:
         return self._nranks  # type: ignore[return-value]
 
     @property
+    def lsa_size(self) -> int:
+        """Ranks whose windows this rank reaches through the flat VA (its LSA team):
+        the ranks on its host, or its UALink vPOD when that spans hosts."""
+        self._check_valid("get lsa_size")
+        return _cco.comm_lsa_size(self._raw)
+
+    @property
     def ptr(self) -> int:
         self._check_valid("get ptr")
         return self._raw.ptr  # type: ignore[union-attr]
