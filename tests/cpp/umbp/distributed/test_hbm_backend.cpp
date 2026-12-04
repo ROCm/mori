@@ -351,9 +351,9 @@ class HostPages {
   size_t size_ = 0;
 };
 
-// Under the SDMA batch copy's 8 KiB floor, so with UMBP_HBM_COPY_HSA on the
-// kernel still takes these.
-constexpr size_t kRestoreSegment = 4096;
+// Fragments ChooseCopyRoute gives the gather kernel whatever batch copies the
+// process has, so these tests run the kernel in every configuration.
+constexpr size_t kRestoreSegment = 2048;
 
 // Host offset of segment i of a permuted, gapped layout: nothing coalesces.
 size_t ScatteredOffset(size_t i, size_t segments, size_t stride) {
@@ -475,8 +475,10 @@ TEST(HbmCopyEngine, ConcurrentGatherBatchesStayIndependent) {
 
 // Copies `segments` fragments of `bytes` each between a registered host
 // region and a device buffer, in the direction given, and reports how many
-// gather kernels the transfer launched.  Fails the test on wrong bytes.
-uint64_t GatherLaunchesFor(size_t segments, size_t bytes, bool to_device) {
+// gather kernels the transfer launched, and in `*batches` how many
+// hipMemcpyBatchAsync batches.  Fails the test on wrong bytes.
+uint64_t GatherLaunchesFor(size_t segments, size_t bytes, bool to_device,
+                           uint64_t* batches = nullptr) {
   HostPages host(segments * bytes * 2);
   EXPECT_NE(host.get(), nullptr);
   if (host.get() == nullptr) return 0;
@@ -507,9 +509,11 @@ uint64_t GatherLaunchesFor(size_t segments, size_t bytes, bool to_device) {
   }
 
   const uint64_t before = DeviceGatherLaunchCount();
+  const uint64_t batches_before = HbmCopyEngine::CopyBatchCount();
   std::vector<size_t> failed;
   EXPECT_TRUE(engine.Transfer(items, &failed));
   const uint64_t launches = DeviceGatherLaunchCount() - before;
+  if (batches != nullptr) *batches = HbmCopyEngine::CopyBatchCount() - batches_before;
 
   std::vector<char> seen(pattern.size());
   if (to_device) {
@@ -561,20 +565,43 @@ TEST(HbmCopyEngine, GatherResolvesSegmentsWhenTheEndpointOutgrowsItsRegistration
   }
 }
 
-// Restores and stores alike leave the kernel at 128 KiB a fragment.
-TEST(HbmCopyEngine, FragmentsLeaveTheGatherKernelAtTheirCutoff) {
+// Restores and stores take the route ChooseCopyRoute gives their fragment size
+// with the batch copies this process has: the kernel when it says so, one
+// hipMemcpyBatchAsync batch when it says so, and otherwise neither.
+TEST(HbmCopyEngine, FragmentsTakeTheRouteOfTheirSize) {
   if (!HaveGpu()) GTEST_SKIP() << "no GPU visible";
   if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
-  if (HsaBatchCopyEnabled()) GTEST_SKIP() << "the SDMA batch copy takes these sizes";
+  const CopyBatches batches{HsaBatchCopyEnabled(), HbmCopyEngine::CopyBatchesEnabled()};
   for (const bool to_device : {true, false}) {
-    EXPECT_EQ(GatherLaunchesFor(4, 32 << 10, to_device), 1u) << to_device;
-    EXPECT_EQ(GatherLaunchesFor(4, 64 << 10, to_device), 1u) << to_device;
-    EXPECT_EQ(GatherLaunchesFor(4, 1 << 20, to_device), 0u) << to_device;
+    const CopyKind kind = to_device ? CopyKind::kRestore : CopyKind::kStore;
+    for (const size_t bytes :
+         {size_t{2} << 10, size_t{32} << 10, size_t{384} << 10, size_t{1} << 20, size_t{4} << 20}) {
+      const CopyRoute route = ChooseCopyRoute(kind, 4, 4 * bytes, batches);
+      uint64_t hip_batches = 0;
+      EXPECT_EQ(GatherLaunchesFor(4, bytes, to_device, &hip_batches),
+                route == CopyRoute::kGatherKernel ? 1u : 0u)
+          << (to_device ? "restore" : "store") << " of " << bytes << " B fragments";
+      EXPECT_EQ(hip_batches, route == CopyRoute::kHipBatch ? 1u : 0u)
+          << (to_device ? "restore" : "store") << " of " << bytes << " B fragments";
+    }
+  }
+}
+
+// Where the runtime completes hipMemcpyBatchAsync batches, large fragments go
+// in one batch, in either direction.
+TEST(HbmCopyEngine, LargeFragmentsTakeOneCopyEngineBatch) {
+  if (!HaveGpu()) GTEST_SKIP() << "no GPU visible";
+  if (!HbmCopyEngine::CopyBatchesEnabled()) GTEST_SKIP() << "copy-engine batches off here";
+  if (HsaBatchCopyEnabled()) GTEST_SKIP() << "the SDMA batch copy takes these";
+  for (const bool to_device : {false, true}) {
+    uint64_t batches = 0;
+    EXPECT_EQ(GatherLaunchesFor(3, 4 << 20, to_device, &batches), 0u);
+    EXPECT_EQ(batches, 1u) << (to_device ? "restore" : "store");
   }
 }
 
 // Restores and stores to one GPU in the same batch go to the kernel in two
-// launches, each on a stream of its own class, never in one shared launch.
+// launches, never in one shared launch.
 TEST(HbmCopyEngine, RestoresAndStoresTakeLaunchesOfTheirOwn) {
   if (!HaveGpu()) GTEST_SKIP() << "no GPU visible";
   if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";

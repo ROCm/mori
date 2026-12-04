@@ -68,28 +68,16 @@ bool HsaBatchCopyEnabled();
 // HsaBatchCopyEnabled() uses the same test.
 bool HsaBatchCopyRequested();
 
-// Which plans the batch copy is worth using for.  The copy engine pays a fixed
-// cost per fragment, about 150 ns to the GPU and 100 ns from it, whatever the
-// fragment size, while the gather kernel copies the fragments in parallel.
-// Measured on MI355X with 6000 fragments in a call, copy engine against kernel:
-// 2 KiB is 3.5x slower to the GPU and 2.3x from it, 4 KiB 2.0x and 1.4x, 8 KiB
-// 1.2x and 1.0x, 16 KiB 0.95x.  Below the floor the kernel is the faster path; at
-// it and above, the copy engine is level or ahead and takes no compute units.
-// There is no upper bound, unlike the kernel's: a large fragment is the copy
-// engine's best case, and its other way is one hipMemcpy each.  One fragment is
-// hipMemcpy's best case, and 0 is nothing to copy.
-inline constexpr size_t kHsaMinMeanFragmentBytes = 8ULL << 10;
-inline bool HsaShapeEligible(size_t fragments, size_t bytes) {
-  return fragments >= 2 && bytes / fragments >= kHsaMinMeanFragmentBytes;
-}
-
-// UMBP_HBM_COPY_HSA_FORCE (set, and not "", "0", "off" or "false") drops the
-// size rule: every plan with a GPU side goes to the batch copy whatever its
-// shape, also fragments under the floor and a single fragment.  For a process
-// that copies between pools an engine is computing on, where a gather kernel
-// takes compute units from that engine and the copy time matters less.  The
-// other conditions stay: a registered host side, and between two GPUs two
-// devices with peer access both ways.  Reads the environment and nothing else.
+// Which plans take it is HbmCopyEngine's route table (ChooseCopyRoute in
+// plan_builder.h), measured with compute running on the GPUs that copy.
+//
+// UMBP_HBM_COPY_HSA_FORCE (set, and not "", "0", "off" or "false") sends every
+// plan with a GPU side to the batch copy whatever its shape: also fragments the
+// table gives the gather kernel, and a single fragment.  For a process that
+// copies between pools an engine is computing on, where a gather kernel takes
+// compute units from that engine and the copy time matters less.  The other
+// conditions stay: a registered host side, and between two GPUs two devices
+// with peer access both ways.  Reads the environment and nothing else.
 bool HsaBatchCopyAnyShape();
 
 // Blocks until every fragment has landed.  `src_device` / `dst_device` are HIP

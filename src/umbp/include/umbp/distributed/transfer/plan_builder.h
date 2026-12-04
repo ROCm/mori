@@ -134,14 +134,105 @@ std::unique_ptr<TransferPlanBuilder> MakeFilePlanBuilder(const Engine& engine,
   return std::make_unique<FilePlanBuilder<Engine>>(engine, expected_items);
 }
 
-// What one gather launch carries: copies from host memory into a GPU (restores),
-// from a GPU out to host memory (stores), or between two GPU buffers. Each kind
-// goes to the kernel in a launch of its own.
-enum class GatherClass : uint8_t { kRestore, kStore, kDeviceCopy };
+// The kinds of GPU copy HbmCopyEngine tells apart. Each goes to the gather
+// kernel in launches of its own and has its own route (ChooseCopyRoute).
+enum class CopyKind : uint8_t {
+  kRestore,        // host memory into a GPU
+  kStore,          // a GPU out to host memory
+  kAcrossDevices,  // one GPU's buffer into another GPU's
+  kWithinDevice,   // between two buffers of one GPU
+};
 
-// Real and simulated GPU copies share the registration boundaries and gather cutoff.
-inline bool GatherShapeEligible(size_t fragments, size_t bytes) {
-  return fragments >= 2 && bytes / fragments < (128ULL << 10);
+// How HbmCopyEngine copies a plan's fragments.
+enum class CopyRoute : uint8_t {
+  kGatherKernel,    // one kernel launch for a device's plans of one kind
+  kSdmaBatch,       // the SDMA batch copy (UMBP_HBM_COPY_HSA), one per pair of devices
+  kHipBatch,        // one hipMemcpyBatchAsync for a device's plans of one kind
+  kQueuedCopies,    // a hipMemcpyAsync per segment on a pooled stream, waited for once
+  kBlockingCopies,  // a hipMemcpy per segment, each waited for in turn
+};
+
+// The batch copies a process has.
+struct CopyBatches {
+  bool sdma = false;  // HsaBatchCopyEnabled()
+  bool hip = false;   // HbmCopyEngine::CopyBatchesEnabled()
+};
+
+// Fragments of at most `upto` bytes on average take `route`.
+struct CopyRouteStep {
+  size_t upto;
+  CopyRoute route;
+};
+
+// For each kind of copy and mean fragment size, the route with the least copy
+// time plus compute time it takes from the GPU, measured on MI355X with a
+// compute-bound kernel on every GPU that copies, one GPU copying and eight at
+// once (fragments of 1 KiB to 19 MiB):
+// - Host <-> GPU and between two GPUs, the gather kernel copies 30-52 GB/s a GPU
+//   beside the compute from 4 KiB on, and leaves it 58-93% of its throughput. A
+//   hipMemcpy per segment leaves all of it but pays about 10 us a segment, and
+//   between two GPUs up to 1 MiB the runtime copies with kernels that the
+//   compute starves (13 GB/s): so without batches the kernel keeps restores up
+//   to 512 KiB, stores up to 256 KiB and copies between two GPUs up to 1 MiB.
+// - Within one GPU the kernel takes up to 13% of the compute and copies 190-300
+//   GB/s from 4 KiB to 2 MiB. Above, the runtime's blocking copy is faster
+//   (276-603 GB/s), 1.7-1.9x hipMemcpyAsync on a stream.
+// - hipMemcpyBatchAsync takes no compute units host <-> GPU above 16 KiB
+//   (45-56 GB/s), nor between two GPUs above 1 MiB (59 GB/s). Up to those sizes
+//   the runtime copies with kernels of its own: host <-> GPU slower than the
+//   gather kernel, between two GPUs level with it up to 16 KiB and ahead above.
+//   Within one GPU it copies 260-310 GB/s from 512 KiB to 3.125 MiB and takes
+//   at most 5% of the compute.
+// - The SDMA batch copy takes no compute units and from 4 KiB on is the fastest
+//   copy beside the compute host <-> GPU and between two GPUs (31-35 GB/s at
+//   4 KiB, 47-59 GB/s from 8 KiB). Its cost per fragment makes it slower than
+//   the kernel at 2 KiB (15-18 GB/s against 24-30). It does not copy within one
+//   GPU.
+// Real and simulated GPU copies share the routes.
+inline constexpr size_t kAnySize = std::numeric_limits<size_t>::max();
+inline constexpr CopyRouteStep kRestoreRoutes[] = {{512ULL << 10, CopyRoute::kGatherKernel},
+                                                   {kAnySize, CopyRoute::kQueuedCopies}};
+inline constexpr CopyRouteStep kStoreRoutes[] = {{256ULL << 10, CopyRoute::kGatherKernel},
+                                                 {kAnySize, CopyRoute::kQueuedCopies}};
+inline constexpr CopyRouteStep kAcrossDevicesRoutes[] = {{1ULL << 20, CopyRoute::kGatherKernel},
+                                                         {kAnySize, CopyRoute::kQueuedCopies}};
+inline constexpr CopyRouteStep kWithinDeviceRoutes[] = {{2ULL << 20, CopyRoute::kGatherKernel},
+                                                        {kAnySize, CopyRoute::kBlockingCopies}};
+// Restores, stores and copies between two GPUs, with hipMemcpyBatchAsync.
+inline constexpr CopyRouteStep kHipBatchRoutes[] = {{16ULL << 10, CopyRoute::kGatherKernel},
+                                                    {kAnySize, CopyRoute::kHipBatch}};
+inline constexpr CopyRouteStep kWithinDeviceHipBatchRoutes[] = {
+    {512ULL << 10, CopyRoute::kGatherKernel},
+    {3200ULL << 10, CopyRoute::kHipBatch},
+    {kAnySize, CopyRoute::kBlockingCopies}};
+// Restores, stores and copies between two GPUs, with the SDMA batch copy.
+inline constexpr CopyRouteStep kSdmaBatchRoutes[] = {{2ULL << 10, CopyRoute::kGatherKernel},
+                                                     {kAnySize, CopyRoute::kSdmaBatch}};
+
+// `steps` ends in a step of kAnySize.
+inline CopyRoute RouteFor(const CopyRouteStep* steps, size_t mean) {
+  while (mean > steps->upto) ++steps;
+  return steps->route;
+}
+
+// A plan of no fragments has nothing to copy, and copies one at a time.
+inline CopyRoute ChooseCopyRoute(CopyKind kind, size_t fragments, size_t bytes,
+                                 CopyBatches batches) {
+  if (fragments == 0) return CopyRoute::kBlockingCopies;
+  const size_t mean = bytes / fragments;
+  if (kind == CopyKind::kWithinDevice) {
+    return RouteFor(batches.hip ? kWithinDeviceHipBatchRoutes : kWithinDeviceRoutes, mean);
+  }
+  if (batches.sdma) return RouteFor(kSdmaBatchRoutes, mean);
+  if (batches.hip) return RouteFor(kHipBatchRoutes, mean);
+  switch (kind) {
+    case CopyKind::kRestore:
+      return RouteFor(kRestoreRoutes, mean);
+    case CopyKind::kStore:
+      return RouteFor(kStoreRoutes, mean);
+    default:
+      return RouteFor(kAcrossDevicesRoutes, mean);
+  }
 }
 
 // Merges adjacent ranges, but a segment never crosses a host registration piece.
