@@ -63,21 +63,35 @@ class EpDispatchCombineOp:
     def __init__(self, config: cpp.EpDispatchCombineConfig):
         self.config = config
 
+    def clone(self, **overrides):
+        cfg = cpp.EpDispatchCombineConfig(self.config)
+        for key, value in overrides.items():
+            setattr(cfg, key, value)
+        return EpDispatchCombineOp(cfg)
+
     # output tuple (weights and scales could be None):
     # (out, out_indices, total_recv_token_num, out_weights (optional), out_scales (optional))
+    # has_side_effect: set to True to prevent DCE optimization of the op.
     def dispatch(
         self,
         input,
         weights,
         scales,
         indices,
-        block_num: int = -1,
-        rdma_block_num: int = -1,
-        warp_per_block: int = -1,
+        has_side_effect: bool = False,
+        return_routing: bool = False,
+        routing=None,
     ):
         n_tokens = self.config.max_num_tokens_to_recv()
         has_scales = scales is not None and self.config.scale_dim > 0
         has_weights = weights is not None
+        has_routing = routing is not None
+        # Routing snapshot lengths (see the C++ FFI): the dest map has one entry per
+        # (src token, top-k slot); the src map spans this rank's send/recv-slot capacity.
+        dest_map_len = int(input.shape[0]) * self.config.num_experts_per_token
+        src_map_len = (
+            self.config.max_num_tokens_to_send() * self.config.num_experts_per_rank
+        )
 
         outputs = [
             # out
@@ -99,46 +113,70 @@ class EpDispatchCombineOp:
             outputs.append(
                 jax.ShapeDtypeStruct((n_tokens, self.config.scale_dim), scales.dtype),
             )
+        if return_routing:
+            # routing snapshots (dest map, then src map) -- always the LAST outputs.
+            outputs.append(jax.ShapeDtypeStruct((dest_map_len,), jnp.int32))
+            outputs.append(jax.ShapeDtypeStruct((src_map_len,), jnp.int32))
         args = [input, indices]
         if has_weights:
             args.append(weights)
         if has_scales:
             args.append(scales)
+        if has_routing:
+            # routing replay (dest-slot) map -- always the LAST input.
+            args.append(routing)
 
-        output = jax.ffi.ffi_call("mori_ep", outputs)(
+        output = jax.ffi.ffi_call("mori_ep", outputs, has_side_effect=has_side_effect)(
             *args,
             ep_config=np.asarray(self.config.to_packed_array(), dtype=np.int32),
             dispatch_op=True,
             has_scales=np.int32(has_scales),
-            block_num=np.int32(block_num),
-            rdma_block_num=np.int32(rdma_block_num),
-            warp_per_block=np.int32(warp_per_block),
+            has_weights=np.int32(has_weights),
+            has_routing=np.int32(has_routing),
+            return_routing=np.int32(return_routing),
         )
-        # Normalize output to always be:
+        # Peel the optional routing snapshots (dest map, src map) off the end first.
+        routing_out = None
+        if return_routing:
+            *output, dest_map_out, src_map_out = output
+            routing_out = (dest_map_out, src_map_out)
+
+        # Normalize the core outputs to:
         # [out, out_indices, total_recv_token_num, out_weights, out_scales]
-        if has_weights:
-            if not has_scales:
-                return (*output, None)
-            return output
-        if has_scales:
+        if has_weights and has_scales:
+            core = tuple(output)
+        elif has_weights:
+            core = (*output, None)
+        elif has_scales:
             out, out_indices, total, out_scales = output
-            return (out, out_indices, total, None, out_scales)
-        return (*output, None, None)
+            core = (out, out_indices, total, None, out_scales)
+        else:
+            core = (*output, None, None)
+
+        if return_routing:
+            return (*core, routing_out)
+        return core
 
     # output order:
     # out, out_weights (optional)
+    # has_side_effect: set to True to prevent DCE optimization of the op.
     def combine(
         self,
         input,
         weights,
         indices,
-        block_num: int = -1,
-        rdma_block_num: int = -1,
-        warp_per_block: int = -1,
         call_reset: bool = False,
+        has_side_effect: bool = False,
+        routing=None,
+        total_recv=None,
+        src_map=None,
     ):
         n_tokens = self.config.max_num_inp_token_per_rank
         has_weights = weights is not None
+        # Routing-handle mode: gather from a caller-owned dest map (and token count) instead of the
+        # op handle, which also skips combine's reset of the shared recv-count. Used by the training
+        # backward pass so the forward combine does not race a sibling backward dispatch.
+        has_routing = routing is not None
         outputs = [
             jax.ShapeDtypeStruct((n_tokens, self.config.hidden_dim), input.dtype)
         ]
@@ -152,14 +190,19 @@ class EpDispatchCombineOp:
         args = [input, indices]
         if has_weights:
             args.append(weights)
+        if has_routing:
+            # routing dest map, matching total-recv scalar, then src map -- always last.
+            assert src_map is not None, "combine routing mode requires src_map"
+            args.append(routing)
+            args.append(total_recv)
+            args.append(src_map)
 
-        output = jax.ffi.ffi_call("mori_ep", outputs)(
+        output = jax.ffi.ffi_call("mori_ep", outputs, has_side_effect=has_side_effect)(
             *args,
             ep_config=np.asarray(self.config.to_packed_array(), dtype=np.int32),
             combine_op=True,
-            block_num=np.int32(block_num),
-            rdma_block_num=np.int32(rdma_block_num),
-            warp_per_block=np.int32(warp_per_block),
+            has_weights=np.int32(has_weights),
+            has_routing=np.int32(has_routing),
         )
         if call_reset:
             jax.ffi.ffi_call("mori_ep", (), has_side_effect=True)(

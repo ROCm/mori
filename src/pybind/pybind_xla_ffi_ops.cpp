@@ -196,10 +196,17 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
   auto out_indices = GetRet<BufferR2<S32>>(rets, 1);
   auto total_recv_token_num = GetRet<BufferR0<S32>>(rets, 2);
 
-  auto block_num = GetAttr<int32_t>(attrs, "block_num");
-  auto rdma_block_num = GetAttr<int32_t>(attrs, "rdma_block_num");
-  auto warp_per_block = GetAttr<int32_t>(attrs, "warp_per_block");
+  // Launch geometry: -1 (the default) means "use the config value" in LaunchDispatch.
+  auto block_num = GetAttrOr<int32_t>(attrs, "block_num", -1);
+  auto rdma_block_num = GetAttrOr<int32_t>(attrs, "rdma_block_num", -1);
+  auto warp_per_block = GetAttrOr<int32_t>(attrs, "warp_per_block", -1);
   auto has_scales = GetAttr<int32_t>(attrs, "has_scales");
+  auto has_weights = GetAttrOr<int32_t>(attrs, "has_weights", 0);
+  // Caller-owned routing (dest-slot map) tensor is the last input; the
+  // kernel replays from it instead of recomputing the atomic slot assignment.
+  auto has_routing = GetAttrOr<int32_t>(attrs, "has_routing", 0);
+  // Append a routing snapshot of the handle's dest-slot map as the last return value.
+  auto return_routing = GetAttrOr<int32_t>(attrs, "return_routing", 0);
 
   if (XLA_FFI_PREDICT_FALSE(input.dimensions().size() != 2)) {
     return Error::InvalidArgument("input must be a 2D tensor");
@@ -210,25 +217,32 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
   assert(ByteWidth(topk_ids.element_type()) == sizeof(index_t) &&
          ByteWidth(out_indices->element_type()) == sizeof(index_t));
 
+  // Trailing inputs (after input, topk_ids) in order: [weights?] [scales?] [routing?].
+  size_t argIdx = 2;
   float* weightsPtr = nullptr;
-  if ((!has_scales && args.size() >= 3) || (has_scales && args.size() >= 4)) {
-    auto weights = GetArg<BufferR2<F32>>(args, 2);
+  if (has_weights) {
+    auto weights = GetArg<BufferR2<F32>>(args, argIdx++);
     weightsPtr = weights.typed_data();
   }
 
   uint8_t* scalesPtr = nullptr;
   if (has_scales && h->config.scaleDim > 0) {
-    auto scales = GetArg<AnyBuffer>(args, weightsPtr ? 3 : 2);
+    auto scales = GetArg<AnyBuffer>(args, argIdx++);
     assert(/*scales->is_contiguous() &&*/
            ByteWidth(scales.element_type()) == h->config.scaleTypeSize);
     scalesPtr = static_cast<uint8_t*>(scales.untyped_data());
   }
-  // XPUT("MoriDispatch h: %p, input=%d hiddenDim=%d weights=%p scales=%p",
-  //   h, (int)input.size_bytes(), hiddenDim, weightsPtr, scalesPtr);
+
+  index_t* replayDestMap = nullptr;
+  if (has_routing) {
+    auto routing_in = GetArg<BufferR1<S32>>(args, argIdx++);
+    replayDestMap = routing_in.typed_data();
+  }
 
   mori::moe::LaunchDispatch(*h, input.untyped_data(), weightsPtr, scalesPtr, topk_ids.typed_data(),
                             input.dimensions()[0], FFIType2HipType(input.element_type()), block_num,
-                            rdma_block_num, warp_per_block, stream, hiddenDim);
+                            rdma_block_num, warp_per_block, stream, hiddenDim,
+                            /*replay_mode=*/has_routing != 0, replayDestMap);
 
   GpuCopy(out->untyped_data(), h->GetShmemDispatchOutTokMemObj()->Get(), out->size_bytes(), stream);
 
@@ -247,6 +261,20 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
           stream);
 
   GpuCopy(total_recv_token_num->untyped_data(), h->totalRecvTokenNum, sizeof(index_t), stream);
+
+  if (return_routing) {
+    // Snapshot the full routing this (cache-routing) dispatch just wrote so a later replay
+    // dispatch + routing-handle combine (the training backward pass, which may run on a different
+    // op handle) can be driven entirely from data:
+    //   dest map (dispDestTokIdMap): flat (src_tok,k)->dest slot, read by replay and by combine.
+    //   src map  (dispTokIdToSrcTokId): recv-slot->source token, read by combine's scatter-back.
+    int idx = 3 + (weightsPtr ? 1 : 0) + (scalesPtr ? 1 : 0);
+    auto dest_map_out = GetRet<BufferR1<S32>>(rets, idx);
+    GpuCopy(dest_map_out->untyped_data(), h->dispDestTokIdMap, dest_map_out->size_bytes(), stream);
+    auto src_map_out = GetRet<BufferR1<S32>>(rets, idx + 1);
+    GpuCopy(src_map_out->untyped_data(), h->dispTokIdToSrcTokIdMemObj->Get(),
+            src_map_out->size_bytes(), stream);
+  }
   return Error::Success();
 }
 
@@ -256,9 +284,14 @@ Error MoriCombineImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionary
   auto topk_ids = GetArg<BufferR2<S32>>(args, 1);
   auto out = GetRet<AnyBuffer>(rets, 0);
 
-  auto block_num = GetAttr<int32_t>(attrs, "block_num");
-  auto rdma_block_num = GetAttr<int32_t>(attrs, "rdma_block_num");
-  auto warp_per_block = GetAttr<int32_t>(attrs, "warp_per_block");
+  // Launch geometry: -1 (the default) means "use the config value" in LaunchCombine.
+  auto block_num = GetAttrOr<int32_t>(attrs, "block_num", -1);
+  auto rdma_block_num = GetAttrOr<int32_t>(attrs, "rdma_block_num", -1);
+  auto warp_per_block = GetAttrOr<int32_t>(attrs, "warp_per_block", -1);
+  // Optional routing-handle inputs (training backward pass): a dest-slot map and the matching
+  // received-token count, both snapshots from the forward dispatch. See LaunchCombine.
+  auto has_weights = GetAttrOr<int32_t>(attrs, "has_weights", 0);
+  auto has_routing = GetAttrOr<int32_t>(attrs, "has_routing", 0);
   if (XLA_FFI_PREDICT_FALSE(input.dimensions().size() != 2)) {
     return Error::InvalidArgument("input must be a 2D tensor");
   }
@@ -266,10 +299,24 @@ Error MoriCombineImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionary
   assert(hiddenDim > 0 && hiddenDim <= h->config.hiddenDim);
   assert(ByteWidth(topk_ids.element_type()) == sizeof(index_t));
 
+  // Trailing inputs (after input, topk_ids) in order: [weights?] [routing, total_recv?].
+  size_t argIdx = 2;
   float* weightsPtr = nullptr;
-  if (args.size() > 2) {
-    auto weights = GetArg<BufferR2<F32>>(args, 2);
+  if (has_weights) {
+    auto weights = GetArg<BufferR2<F32>>(args, argIdx++);
     weightsPtr = weights.typed_data();
+  }
+
+  index_t* routingDestMap = nullptr;
+  index_t* totalRecv = nullptr;
+  index_t* routingSrcMap = nullptr;
+  if (has_routing) {
+    auto dest_map_in = GetArg<BufferR1<S32>>(args, argIdx++);
+    routingDestMap = dest_map_in.typed_data();
+    auto total_recv_in = GetArg<BufferR0<S32>>(args, argIdx++);
+    totalRecv = total_recv_in.typed_data();
+    auto src_map_in = GetArg<BufferR1<S32>>(args, argIdx++);
+    routingSrcMap = src_map_in.typed_data();
   }
   // XPUT("MoriCombine h: %p, input=%d topk_ids=%d hiddenDim: %d weights=%p
   // useExternalInpBuffer=%d",
@@ -289,7 +336,7 @@ Error MoriCombineImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionary
                            topk_ids.typed_data(),  // input.dimensions()[0],
                            h->curRankNumToken, FFIType2HipType(input.element_type()), block_num,
                            rdma_block_num, warp_per_block, h->config.useExternalInpBuffer ? 1 : 0,
-                           stream, hiddenDim);
+                           stream, hiddenDim, routingDestMap, totalRecv, routingSrcMap);
 
   GpuCopy(out->untyped_data(), h->GetShmemCombineOutTokMemObj()->Get(), out->size_bytes(), stream);
   // {handle.config.maxNumInpTokenPerRank, handle.config.hiddenDim},
