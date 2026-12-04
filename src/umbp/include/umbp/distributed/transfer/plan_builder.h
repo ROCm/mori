@@ -134,6 +134,11 @@ std::unique_ptr<TransferPlanBuilder> MakeFilePlanBuilder(const Engine& engine,
   return std::make_unique<FilePlanBuilder<Engine>>(engine, expected_items);
 }
 
+// What one gather launch carries: copies from host memory into a GPU (restores),
+// from a GPU out to host memory (stores), or between two GPU buffers. Each kind
+// goes to the kernel in a launch of its own.
+enum class GatherClass : uint8_t { kRestore, kStore, kDeviceCopy };
+
 // Real and simulated GPU copies share the registration boundaries and gather cutoff.
 inline bool GatherShapeEligible(size_t fragments, size_t bytes) {
   return fragments >= 2 && bytes / fragments < (128ULL << 10);
