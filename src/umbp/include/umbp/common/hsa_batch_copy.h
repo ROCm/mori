@@ -84,6 +84,10 @@ enum class HsaCopyStatus {
 // The copy has the gather kernel's ordering contract: it does not wait for work
 // in any stream, and the caller makes the source ready beforehand.
 bool HsaBatchCopyEnabled();
+// Runtime availability independent of the HbmCopyEngine policy switch. L1 has
+// its own opt-in so enabling peer batches need not change DRAM transfers.
+bool HsaBatchCopyAvailable();
+bool L1HsaBatchCopyRequested();
 
 // Whether UMBP_HBM_COPY_HSA asks for the batch copy: set, and not "", "0", "off"
 // or "false".  False when the installed ROCr headers have no batch copy.  Reads
@@ -180,6 +184,12 @@ bool HsaBatchCopyAnyShape();
 // host side, for the same device, for a batch below the minimum, with relays off, or
 // with the batch copy not enabled.
 std::vector<int> HsaBatchRelayCandidates(int src_device, int dst_device, size_t bytes);
+
+// The same for L1 peer copies (UMBP_L1_HSA_BATCH), with their own pair of variables in the
+// same format: UMBP_L1_HSA_RELAY and UMBP_L1_HSA_RELAY_MIN_BYTES (default 1 MiB), so that
+// relaying L1 fetches leaves HbmCopyEngine's copies as they are.  Empty unless
+// UMBP_L1_HSA_BATCH asks for the batch copy and it is available.
+std::vector<int> L1HsaBatchRelayCandidates(int src_device, int dst_device, size_t bytes);
 
 // Blocks until every fragment has landed.  `src_device` / `dst_device` are HIP
 // device ordinals, or -1 for host memory.  Fragments must not overlap.

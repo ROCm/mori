@@ -90,9 +90,12 @@ size_t HsaBatchCopyEntriesPerOp() { return 4096; }
 
 // The installed ROCr headers predate hsa_amd_memory_async_batch_copy.
 bool HsaBatchCopyEnabled() { return false; }
+bool HsaBatchCopyAvailable() { return false; }
+bool L1HsaBatchCopyRequested() { return false; }
 bool HsaBatchCopyRequested() { return false; }
 bool HsaBatchCopyAnyShape() { return false; }
 std::vector<int> HsaBatchRelayCandidates(int, int, size_t) { return {}; }
+std::vector<int> L1HsaBatchRelayCandidates(int, int, size_t) { return {}; }
 HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyList&, std::string* error,
                            const std::vector<int>&) {
   *error = "ROCr headers have no hsa_amd_memory_async_batch_copy";
@@ -261,10 +264,14 @@ struct PathOps {
 };
 
 // 0 = finished with the copy done, -1 = finished with an error, 1 = not finished.
-int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz) {
-  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(kGiveUpSeconds);
+int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz,
+            std::chrono::steady_clock::time_point give_up) {
   const uint64_t slice = timestamp_hz / 10;  // wake up now and then to look at the clock
   for (;;) {
+    const auto ready = hsa_signal_load_scacquire(signal);
+    if (ready < 0) return -1;
+    if (ready < 1) return 0;
+    if (std::chrono::steady_clock::now() >= give_up) return 1;
     const hsa_signal_value_t value =
         hsa_signal_wait_scacquire(signal, HSA_SIGNAL_CONDITION_LT, 1, slice, HSA_WAIT_STATE_ACTIVE);
     if (value < 0) return -1;
@@ -422,12 +429,14 @@ bool EnvAsks(const char* name) {
 }  // namespace
 
 bool HsaBatchCopyRequested() { return EnvAsks("UMBP_HBM_COPY_HSA"); }
+bool L1HsaBatchCopyRequested() { return EnvAsks("UMBP_L1_HSA_BATCH"); }
 
 bool HsaBatchCopyAnyShape() { return EnvAsks("UMBP_HBM_COPY_HSA_FORCE"); }
 
-bool HsaBatchCopyEnabled() {
+bool HsaBatchCopyEnabled() { return HsaBatchCopyRequested() && HsaBatchCopyAvailable(); }
+
+bool HsaBatchCopyAvailable() {
   static const bool enabled = [] {
-    if (!HsaBatchCopyRequested()) return false;
     // gfx9 needs ROCr's back-to-back mode (HSA_SDMA_LINEAR_B2B=1).  On gfx1250 the mode that
     // fans the fragments out over the engines, HSA_SDMA_LINEAR_B2B=0, is about twice as fast
     // for fragments of 2 to 8 KiB, and back-to-back still works, only slower.
@@ -438,9 +447,9 @@ bool HsaBatchCopyEnabled() {
                                                (fan_out_host && std::strcmp(b2b, "1") == 0));
     if (!acceptable) {
       MORI_UMBP_WARN(
-          "[HsaBatchCopy] UMBP_HBM_COPY_HSA is set but HSA_SDMA_LINEAR_B2B={} is not in the "
-          "environment: ROCr's other modes are slower than hipMemcpy or hang on this GPU, "
-          "keeping hipMemcpy",
+          "[HsaBatchCopy] a caller asked for the batch copy but HSA_SDMA_LINEAR_B2B={} is not "
+          "in the environment: ROCr's other modes are slower than hipMemcpy or hang on this "
+          "GPU, keeping hipMemcpy",
           want);
       return false;
     }
@@ -465,7 +474,8 @@ uint64_t HsaBatchRelayCount() { return Relayed().load(std::memory_order_relaxed)
 
 namespace {
 
-// UMBP_HBM_COPY_HSA_RELAY and UMBP_HBM_COPY_HSA_RELAY_MIN_BYTES, read once.
+// UMBP_HBM_COPY_HSA_RELAY and UMBP_HBM_COPY_HSA_RELAY_MIN_BYTES, or the L1 pair
+// UMBP_L1_HSA_RELAY and UMBP_L1_HSA_RELAY_MIN_BYTES, read once.
 struct RelayConfig {
   bool on = false;
   bool all = false;
@@ -474,10 +484,10 @@ struct RelayConfig {
   size_t min_bytes = 1ULL << 20;
 };
 
-RelayConfig ParseRelayConfig() {
+RelayConfig ParseRelayConfig(const char* name, const char* min_name) {
   RelayConfig config;
-  if (!EnvAsks("UMBP_HBM_COPY_HSA_RELAY")) return config;
-  const std::string text(std::getenv("UMBP_HBM_COPY_HSA_RELAY"));
+  if (!EnvAsks(name)) return config;
+  const std::string text(std::getenv(name));
   size_t start = 0;
   while (start <= text.size()) {
     const size_t comma = text.find(',', start);
@@ -492,16 +502,14 @@ RelayConfig ParseRelayConfig() {
     } else if (!token.empty() && end != nullptr && *end == '\0' && device >= 0) {
       config.devices.push_back(static_cast<int>(device));
     } else {
-      MORI_UMBP_WARN(
-          "[HsaBatchCopy] UMBP_HBM_COPY_HSA_RELAY: '{}' is not 'all', 'pull' or a device "
-          "ordinal, ignored",
-          token);
+      MORI_UMBP_WARN("[HsaBatchCopy] {}: '{}' is not 'all', 'pull' or a device ordinal, ignored",
+                     name, token);
     }
     if (comma == std::string::npos) break;
     start = comma + 1;
   }
   config.on = config.all || config.pull || !config.devices.empty();
-  if (const char* min = std::getenv("UMBP_HBM_COPY_HSA_RELAY_MIN_BYTES")) {
+  if (const char* min = std::getenv(min_name)) {
     char* end = nullptr;
     const unsigned long long value = std::strtoull(min, &end, 10);
     if (end != min && *end == '\0') config.min_bytes = static_cast<size_t>(value);
@@ -510,17 +518,22 @@ RelayConfig ParseRelayConfig() {
 }
 
 const RelayConfig& Relays() {
-  static const RelayConfig config = ParseRelayConfig();
+  static const RelayConfig config =
+      ParseRelayConfig("UMBP_HBM_COPY_HSA_RELAY", "UMBP_HBM_COPY_HSA_RELAY_MIN_BYTES");
   return config;
 }
 
-}  // namespace
+const RelayConfig& L1Relays() {
+  static const RelayConfig config =
+      ParseRelayConfig("UMBP_L1_HSA_RELAY", "UMBP_L1_HSA_RELAY_MIN_BYTES");
+  return config;
+}
 
-std::vector<int> HsaBatchRelayCandidates(int src_device, int dst_device, size_t bytes) {
+std::vector<int> RelayCandidates(const RelayConfig& config, bool enabled, int src_device,
+                                 int dst_device, size_t bytes) {
   std::vector<int> candidates;
   if (src_device < 0 || dst_device < 0 || src_device == dst_device) return candidates;
-  const RelayConfig& config = Relays();
-  if (!config.on || bytes < config.min_bytes || !HsaBatchCopyEnabled()) return candidates;
+  if (!config.on || bytes < config.min_bytes || !enabled) return candidates;
   const Agents& agents = GetAgents();
   const auto has_agent = [&](int device) {
     return device >= 0 && static_cast<size_t>(device) < agents.gpu.size() &&
@@ -538,6 +551,17 @@ std::vector<int> HsaBatchRelayCandidates(int src_device, int dst_device, size_t 
   }
   for (const int device : config.devices) add(device);
   return candidates;
+}
+
+}  // namespace
+
+std::vector<int> HsaBatchRelayCandidates(int src_device, int dst_device, size_t bytes) {
+  return RelayCandidates(Relays(), HsaBatchCopyEnabled(), src_device, dst_device, bytes);
+}
+
+std::vector<int> L1HsaBatchRelayCandidates(int src_device, int dst_device, size_t bytes) {
+  return RelayCandidates(L1Relays(), L1HsaBatchCopyRequested() && HsaBatchCopyAvailable(),
+                         src_device, dst_device, bytes);
 }
 
 HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyList& fragments,
@@ -583,6 +607,7 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyList& fr
   // Fragments are dealt out in order, evenly, one run to a path.  Path 0 is submitted by
   // this thread, every other path by a helper thread of this thread, all at once.  The
   // helpers and this thread's ops are made on first use and live as long as this thread.
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(kGiveUpSeconds);
   thread_local PathOps own;
   thread_local std::vector<std::unique_ptr<SubmitHelper> > helpers;
   while (helpers.size() + 1 < paths) helpers.push_back(std::make_unique<SubmitHelper>());
@@ -606,7 +631,7 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyList& fr
     for (size_t o = 0; o < path.used; ++o) {
       Op& op = path.ops[o];
       if (!op.submitted) continue;
-      const int outcome = WaitFor(op.signal, agents.timestamp_hz);
+      const int outcome = WaitFor(op.signal, agents.timestamp_hz, give_up);
       if (outcome == 1) {
         timed_out = true;
         op.signal = hsa_signal_t{};  // leaked on purpose: the copy may still write to it

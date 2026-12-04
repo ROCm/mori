@@ -102,7 +102,6 @@ set(UMBP_CORE_SRCS
     local/tiers/tier_backend.cpp
     local/tiers/host_registration.cpp
     local/tiers/device_gather.hip
-    local/tiers/hsa_batch_copy.cpp
     local/host_mem_allocator.cpp
     local/tiers/ssd_tier.cpp
     local/tiers/sharded_ssd_tier.cpp
@@ -129,7 +128,12 @@ target_link_libraries(umbp_core PRIVATE pthread)
 target_link_libraries(umbp_core PUBLIC hip::host)
 # hsa_batch_copy.cpp drives ROCr's batch copy directly.
 find_package(hsa-runtime64 REQUIRED)
-target_link_libraries(umbp_core PUBLIC hsa-runtime64::hsa-runtime64)
+add_library(umbp_hsa_batch STATIC local/tiers/hsa_batch_copy.cpp)
+set_target_properties(umbp_hsa_batch PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(umbp_hsa_batch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(umbp_hsa_batch PUBLIC cxx_std_17)
+target_link_libraries(umbp_hsa_batch PUBLIC hip::host hsa-runtime64::hsa-runtime64 mori_logging)
+target_link_libraries(umbp_core PUBLIC umbp_hsa_batch)
 if(UNIX)
   target_link_libraries(umbp_core PRIVATE rt)
 endif()
@@ -493,7 +497,7 @@ target_include_directories(
   umbp_l1 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${UMBP_PROTO_GEN_DIR}
                  ${_PROTOBUF_INCLUDE_DIR})
 target_include_directories(umbp_l1 BEFORE PUBLIC "${_PROTOBUF_COMPAT_DIR}")
-target_link_libraries(umbp_l1 PUBLIC mori_logging hip::host mori_fabric_helpers ${_PROTOBUF_LIBS}
+target_link_libraries(umbp_l1 PUBLIC mori_logging hip::host umbp_hsa_batch mori_fabric_helpers ${_PROTOBUF_LIBS}
                                      ${_GRPCPP_LIB})
 target_compile_features(umbp_l1 PUBLIC cxx_std_17)
 target_link_libraries(umbp_common PUBLIC umbp_l1)

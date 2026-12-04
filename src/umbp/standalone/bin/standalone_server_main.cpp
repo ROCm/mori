@@ -330,11 +330,12 @@ bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
 }  // namespace
 
 int main(int argc, char** argv) {
-  // The SDMA batch copy (UMBP_HBM_COPY_HSA) needs the ROCr mode for this GPU (back-to-back
-  // on gfx9, fan-out over the engines on gfx1250), which ROCr reads once when it
-  // initialises: this has to run before the process makes its first HIP call.  The engine
-  // decides by the same test, so ROCr is not left in that mode when the batch copy is off.
-  if (mori::umbp::HsaBatchCopyRequested()) {
+  // The SDMA batch copy (UMBP_HBM_COPY_HSA, UMBP_L1_HSA_BATCH) needs the ROCr mode for this
+  // GPU (back-to-back on gfx9, fan-out over the engines on gfx1250), which ROCr reads once
+  // when it initialises: this has to run before the process makes its first HIP call.  The
+  // engine decides by the same test, so ROCr is not left in that mode when the batch copy is
+  // off.
+  if (mori::umbp::HsaBatchCopyRequested() || mori::umbp::L1HsaBatchCopyRequested()) {
     ::setenv("HSA_SDMA_LINEAR_B2B", mori::umbp::HsaSdmaLinearB2bValue(), /*overwrite=*/0);
   }
 

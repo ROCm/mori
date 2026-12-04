@@ -527,6 +527,21 @@ target_link_options(
 target_compile_features(test_l1_hip_copy PRIVATE cxx_std_17)
 add_test(NAME test_l1_hip_copy COMMAND test_l1_hip_copy)
 
+# The direct L1 path: fragmented SDMA batches and the NoCU fallbacks. Its own
+# main sets ROCr's B2B mode before HIP initialization.
+add_executable(test_l1_hsa_copy test_l1_hsa_copy.cpp)
+target_link_libraries(test_l1_hsa_copy PRIVATE umbp_l1 hip::host GTest::gtest)
+target_link_options(test_l1_hsa_copy PRIVATE -Wl,--wrap=hipMemcpyAsync)
+target_compile_features(test_l1_hsa_copy PRIVATE cxx_std_17)
+add_test(NAME test_l1_hsa_copy COMMAND test_l1_hsa_copy)
+# Again with the static relay (UMBP_L1_HSA_RELAY): a fetch between two GPUs is shared
+# out over the other GPUs' copy engines ("all", skips with fewer than three GPUs) or
+# over the destination's own engine as well ("pull").
+add_test(NAME test_l1_hsa_copy_relay COMMAND test_l1_hsa_copy)
+set_tests_properties(test_l1_hsa_copy_relay PROPERTIES ENVIRONMENT "UMBP_L1_HSA_RELAY=all")
+add_test(NAME test_l1_hsa_copy_pull COMMAND test_l1_hsa_copy)
+set_tests_properties(test_l1_hsa_copy_pull PROPERTIES ENVIRONMENT "UMBP_L1_HSA_RELAY=pull")
+
 add_executable(test_l1_peer test_l1_peer.cpp)
 target_link_libraries(test_l1_peer PRIVATE umbp_l1 GTest::gtest_main)
 target_compile_features(test_l1_peer PRIVATE cxx_std_17)
