@@ -14,6 +14,20 @@ env:
   CONTAINER: mori_nightly_${{ github.run_id }}
 
 jobs:
+  ras-tsan:
+    name: RAS TSan
+    needs: test-wheel
+    if: always() && !cancelled()
+    uses: ./.github/workflows/ras-tsan.yml
+    with:
+      repeat: 3
+
+  ras-msan:
+    name: RAS MSan
+    needs: test-wheel
+    if: always() && !cancelled()
+    uses: ./.github/workflows/ras-msan.yml
+
   # ── Stage 1: Build wheels ──────────────────────────────────────────────────
   build-wheel:
     name: wheel (py${{ matrix.python }})
@@ -316,6 +330,65 @@ jobs:
             $IMAGE sleep infinity
           $CT exec $CONTAINER \
             git config --global --add safe.directory $GITHUB_WORKSPACE
+
+      - name: Build MORI-RAS TSan for hosted execution
+        if: matrix.platform == 'MI355X_AINIC' && matrix.python == '3.12'
+        run: |
+          $CT exec -e MORI_RAS_BUILD_ONLY=1 -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            bash tests/cpp/ras/run_sanitizer.sh thread
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            python3 tests/cpp/ras/package_sanitizer.py build_ras_thread _ras_host/tsan
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            tar -C _ras_host/tsan -czf _ras_host_tsan.tar.gz .
+
+      - name: Upload MORI-RAS TSan host tests
+        if: matrix.platform == 'MI355X_AINIC' && matrix.python == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ras-tsan-host
+          path: _ras_host_tsan.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+      - name: Build MORI-RAS MSan for hosted execution
+        if: matrix.platform == 'MI355X_AINIC' && matrix.python == '3.12'
+        run: |
+          $CT exec -e MORI_RAS_BUILD_ONLY=1 -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            bash tests/cpp/ras/run_msan.sh
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            python3 tests/cpp/ras/package_sanitizer.py build_ras_msan _ras_host/msan
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" \
+            tar -C _ras_host/msan -czf _ras_host_msan.tar.gz .
+
+      - name: Upload MORI-RAS MSan host tests
+        if: matrix.platform == 'MI355X_AINIC' && matrix.python == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ras-msan-host
+          path: _ras_host_msan.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+      - name: MORI-RAS protocol ASan
+        if: matrix.platform == 'MI355X_AINIC' && matrix.python == '3.12'
+        run: |
+          $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash -ec '
+            cmake -S . -B build_ras_asan \
+              -DBUILD_RAS=ON -DBUILD_TESTS=ON -DMORI_RAS_FUZZ=ON \
+              -DBUILD_IO=OFF -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF \
+              -DBUILD_SHMEM=OFF -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF -DBUILD_METRICS=OFF
+            cmake --build build_ras_asan -j --target fuzz_ras_protocol write_ras_fuzz_corpus
+            cd build_ras_asan/tests/cpp/ras
+            mkdir -p corpus
+            ./write_ras_fuzz_corpus corpus
+            timeout 90 ./fuzz_ras_protocol -max_total_time=30 corpus
+          '
+
+      - name: MORI-RAS ASan and UBSan
+        if: matrix.platform == 'MI355X_AINIC' && matrix.python == '3.12'
+        run: $CT exec -w "$GITHUB_WORKSPACE" "$CONTAINER" bash tests/cpp/ras/run_sanitizer.sh address,undefined --repeat until-fail:3
 
       - name: Install wheel (from artifact)
         run: |
@@ -1040,7 +1113,7 @@ jobs:
   # ── Stage 3: Test PyPI wheel (install + import verification) ────────────────
   test-pypi-wheel:
     name: test pypi wheel (py${{ matrix.python }})
-    needs: [test-wheel, test-wheel-internode]
+    needs: [test-wheel, test-wheel-internode, ras-tsan, ras-msan]
     if: github.event_name != 'pull_request'
     runs-on: [self-hosted, MI355X-AINIC-PIT-G17]
     strategy:

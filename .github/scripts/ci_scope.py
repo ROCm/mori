@@ -130,6 +130,8 @@ AREAS = [
         ALL,
         r"^\.github/workflows/(ci|ci-scope)\.yml$|^\.github/scripts/ci_scope\.py$",
     ),
+    # The hosted TSan job consumes tests built by the RAS GPU-lane job.
+    ("ras_ci", {"ras"}, r"^\.github/workflows/ras-tsan\.yml$"),
     # Other workflows (nightly, docs, pre-commit, ...) do not run in PR CI.
     ("other_ci", (), r"^\.github/"),
     # Examples PR CI neither builds nor runs.
@@ -397,6 +399,22 @@ def area_of(path):
     return "core", set(ALL)
 
 
+def ras_changed(files):
+    """RAS code, its test infrastructure, or a file containing a MORI-IO hook."""
+    return any(
+        path.startswith(("src/ras/", "include/mori/ras/", "tests/cpp/ras/"))
+        or path
+        in {
+            "src/io/engine.cpp",
+            "include/mori/io/common.hpp",
+            "src/io/CMakeLists.txt",
+            ".github/workflows/ras-tsan.yml",
+            "docker/Dockerfile.dev",
+        }
+        for path in files
+    )
+
+
 def lanes_for_files(files, labels):
     """(lanes, groups, reason) for a PR's files and labels."""
     found = [area_of(f) for f in files]
@@ -560,11 +578,13 @@ def decide(env):
         )
     if precommit not in (None, "success"):
         raise SystemExit(f"pre-commit is '{precommit}'; fix it to run GPU CI")
+    files = changed_files(env["REPO"], env["PR_NUMBER"])
     if full:
-        return dict.fromkeys(LANES, True), set(ALL), "ci:full label", full
-    lanes, groups, reason = lanes_for_files(
-        changed_files(env["REPO"], env["PR_NUMBER"]), labels
-    )
+        lanes = dict.fromkeys(LANES, True)
+        lanes["ras_changed"] = ras_changed(files)
+        return lanes, set(ALL), "ci:full label", full
+    lanes, groups, reason = lanes_for_files(files, labels)
+    lanes["ras_changed"] = ras_changed(files)
     return lanes, groups, reason, full
 
 
@@ -576,6 +596,7 @@ MAIN_STATUS = "MoRI CI (main)"
 JOBS = {
     "mori": (
         ("MI355X intranode", LANE_GROUPS["mori"]),
+        ("RAS TSan (hosted Ubuntu)", {"ras"}),
         ("MI355X ROCm 7.14", {"ep"}),
         ("MI355X JAX", {"ep"}),
         ("MI355X internode", {"ep", "ccl", "io"}),
@@ -716,6 +737,7 @@ def main():
             json.dumps(
                 {
                     **lanes,
+                    "ras_changed": ras_changed(files),
                     "groups": [g for g in GROUPS if g in groups],
                     "reason": reason,
                 }
@@ -749,6 +771,7 @@ def main():
     with open(env["GITHUB_OUTPUT"], "a") as out:
         for lane in LANES:
             out.write(f"{lane}={str(lanes[lane]).lower()}\n")
+        out.write(f"ras_changed={str(lanes.get('ras_changed', False)).lower()}\n")
         out.write(f"groups={json.dumps(names)}\n")
         out.write(f"full={str(full).lower()}\n")
         out.write(f"reason={reason}\n")

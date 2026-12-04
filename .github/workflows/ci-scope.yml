@@ -27,6 +27,9 @@ on:
       build:
         description: The MI355X build job (compile check)
         value: ${{ jobs.detect.outputs.build }}
+      ras_changed:
+        description: PR changes RAS sources, tests, or IO integration hooks
+        value: ${{ jobs.detect.outputs.ras_changed }}
       groups:
         description: JSON list of the test groups whose steps run
         value: ${{ jobs.detect.outputs.groups }}
@@ -53,6 +56,7 @@ jobs:
       cco: ${{ steps.scope.outputs.cco }}
       fused: ${{ steps.scope.outputs.fused }}
       build: ${{ steps.scope.outputs.build }}
+      ras_changed: ${{ steps.scope.outputs.ras_changed }}
       groups: ${{ steps.scope.outputs.groups }}
       full: ${{ steps.scope.outputs.full }}
       reason: ${{ steps.scope.outputs.reason }}
