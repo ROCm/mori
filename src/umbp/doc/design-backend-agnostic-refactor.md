@@ -469,9 +469,9 @@ one-element batches.
 already tier-tagged on the wire, so once the SSD special case is gone they become
 generic with no further work.
 
-*Gate:* `bench_pool_client_batch_get` throughput unchanged. The submit/wait
-overlap is a throughput property that no assertion catches — it must be measured,
-not asserted.
+*Gate:* `BatchGet` throughput unchanged. The submit/wait overlap is a
+throughput property that no assertion catches — it must be measured, not
+asserted.
 
 ### Phase 4 — routing plane *(done)*
 
@@ -694,8 +694,7 @@ Rule C is a type now, but "no file under `backend/` may name a transfer type
 other than `MemoryRegistrar`/`TransferRef`" is a one-line grep against a
 directory, and so is Rule B's `local/tiers/*` exemption.
 
-*Gate:* `bench_pool_client_batch_get` / `bench_pool_client_batch_put` unchanged;
-see §9.
+*Gate:* `BatchGet` / `BatchPut` throughput unchanged; see §9.
 
 Only after this phase does Phase 2 option (a), real HBM, become a clean
 1-file change.
