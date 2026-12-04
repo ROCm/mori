@@ -83,6 +83,15 @@ inline bool HsaShapeEligible(size_t fragments, size_t bytes) {
   return fragments >= 2 && bytes / fragments >= kHsaMinMeanFragmentBytes;
 }
 
+// UMBP_HBM_COPY_HSA_FORCE (set, and not "", "0", "off" or "false") drops the
+// size rule: every plan with a GPU side goes to the batch copy whatever its
+// shape, also fragments under the floor and a single fragment.  For a process
+// that copies between pools an engine is computing on, where a gather kernel
+// takes compute units from that engine and the copy time matters less.  The
+// other conditions stay: a registered host side, and between two GPUs two
+// devices with peer access both ways.  Reads the environment and nothing else.
+bool HsaBatchCopyAnyShape();
+
 // Blocks until every fragment has landed.  `src_device` / `dst_device` are HIP
 // device ordinals, or -1 for host memory.  Fragments must not overlap.
 HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,
