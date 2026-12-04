@@ -1,7 +1,7 @@
 {
   "uid": "mori-traffic-overview",
   "title": "MORI traffic overview: IO and EP",
-  "description": "IO and EP traffic together, on the same links and the same time axis: what each puts on XGMI and on RDMA over time (do they take turns or overlap, how close to what the links carry). Details per GPU, per NIC and GPU to GPU are in the IO and the EP dashboard.",
+  "description": "IO and EP traffic together, on the same links and the same time axis: what each puts on XGMI and on RDMA over time (do they take turns or overlap, how close to what the links carry). Below: per GPU, NIC send wait, the GPU-to-GPU and NIC-to-NIC mesh tables, and bytes / time per EP call and per IO transfer.",
   "tags": [
     "mori",
     "io",
@@ -26,26 +26,7 @@
       "5m"
     ]
   },
-  "links": [
-    {
-      "type": "link",
-      "title": "MORI IO traffic",
-      "url": "/d/mori-io-traffic",
-      "icon": "dashboard",
-      "keepTime": true,
-      "includeVars": false,
-      "targetBlank": false
-    },
-    {
-      "type": "link",
-      "title": "MORI EP traffic",
-      "url": "/d/mori-ep-traffic",
-      "icon": "dashboard",
-      "keepTime": true,
-      "includeVars": false,
-      "targetBlank": false
-    }
-  ],
+  "links": [],
   "templating": {
     "list": [
       {
@@ -56,6 +37,26 @@
         "regex": "/^mori-traffic/",
         "current": {},
         "hide": 0
+      },
+      {
+        "name": "hidepfx",
+        "label": "Hide host-name prefix",
+        "type": "textbox",
+        "query": "banff-ccs-aus-",
+        "description": "Regex removed from the start of host names in legends and tables.",
+        "current": {
+          "selected": false,
+          "text": "banff-ccs-aus-",
+          "value": "banff-ccs-aus-"
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "banff-ccs-aus-",
+            "value": "banff-ccs-aus-"
+          }
+        ],
+        "hide": 2
       },
       {
         "name": "host",
@@ -227,7 +228,7 @@
       },
       {
         "name": "xhost",
-        "label": "Host with XGMI traffic",
+        "label": "XGMI table: host",
         "type": "query",
         "datasource": {
           "type": "prometheus",
@@ -240,50 +241,28 @@
         "definition": "query_result(count by (h) (label_replace(last_over_time(mori_ep_xgmi_bytes_total{host=~\"$host\"}[$__range]), \"h\", \"$1\", \"host\", \"(.+)\") or label_replace(last_over_time(mori_io_submitted_bytes_total{backend=\"xgmi\",src_host=~\"$host\"}[$__range]), \"h\", \"$1\", \"src_host\", \"(.+)\")))",
         "refresh": 2,
         "sort": 1,
-        "multi": true,
-        "includeAll": true,
-        "hide": 2,
-        "regex": "/h=\"([^\"]+)\"/",
-        "allValue": ".*",
-        "current": {
-          "selected": true,
-          "text": [
-            "All"
-          ],
-          "value": [
-            "$__all"
-          ]
-        }
+        "multi": false,
+        "includeAll": false,
+        "regex": "/h=\"(?<value>(?:banff-ccs-aus-)?(?<text>[^\".]+)[^\"]*)\"/"
       },
       {
         "name": "rpair",
-        "label": "Hosts with RDMA between them",
+        "label": "RDMA table: hosts",
         "type": "query",
         "datasource": {
           "type": "prometheus",
           "uid": "${datasource}"
         },
         "query": {
-          "query": "query_result(count by (pair) (label_join(label_replace(label_replace(label_replace(label_replace((last_over_time(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__range]) or last_over_time(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__range])) unless on (src_host, dst_host) label_replace((last_over_time(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__range]) or last_over_time(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__range])), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"dnode\", \"$1\", \"dst_host\", \"(.*)\"), \"dnode\", \"$1\", \"dst_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"pair\", \" → \", \"snode\", \"dnode\")))",
+          "query": "query_result(count by (pair) (label_join(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((last_over_time(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__range]) or last_over_time(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__range])) unless on (src_host, dst_host) label_replace(count by (src_host) ((last_over_time(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__range]) or last_over_time(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__range]))), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"snode\", \"$1\", \"snode\", \"${hidepfx:raw}(.+)\"), \"dnode\", \"$1\", \"dst_host\", \"(.*)\"), \"dnode\", \"$1\", \"dst_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"dnode\", \"$1\", \"dnode\", \"${hidepfx:raw}(.+)\"), \"pair\", \" → \", \"snode\", \"dnode\")))",
           "refId": "A"
         },
-        "definition": "query_result(count by (pair) (label_join(label_replace(label_replace(label_replace(label_replace((last_over_time(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__range]) or last_over_time(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__range])) unless on (src_host, dst_host) label_replace((last_over_time(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__range]) or last_over_time(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__range])), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"dnode\", \"$1\", \"dst_host\", \"(.*)\"), \"dnode\", \"$1\", \"dst_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"pair\", \" → \", \"snode\", \"dnode\")))",
+        "definition": "query_result(count by (pair) (label_join(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((last_over_time(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__range]) or last_over_time(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__range])) unless on (src_host, dst_host) label_replace(count by (src_host) ((last_over_time(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__range]) or last_over_time(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__range]))), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"snode\", \"$1\", \"snode\", \"${hidepfx:raw}(.+)\"), \"dnode\", \"$1\", \"dst_host\", \"(.*)\"), \"dnode\", \"$1\", \"dst_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"dnode\", \"$1\", \"dnode\", \"${hidepfx:raw}(.+)\"), \"pair\", \" → \", \"snode\", \"dnode\")))",
         "refresh": 2,
         "sort": 1,
-        "multi": true,
-        "includeAll": true,
-        "hide": 2,
-        "regex": "/pair=\"([^\"]+)\"/",
-        "allValue": ".*",
-        "current": {
-          "selected": true,
-          "text": [
-            "All"
-          ],
-          "value": [
-            "$__all"
-          ]
-        }
+        "multi": false,
+        "includeAll": false,
+        "regex": "/pair=\"([^\"]+)\"/"
       },
       {
         "name": "xgmi_limit",
@@ -2255,7 +2234,7 @@
       "id": 8,
       "type": "timeseries",
       "title": "XGMI per GPU: IO",
-      "description": "Bytes per second each selected GPU sends over XGMI for the IO engines, to all its peers together. Dashed: what one GPU can send over XGMI to all its peers together (the XGMI limit per GPU at the top); IO and EP of a GPU share it.",
+      "description": "Bytes per second each selected GPU sends over XGMI for the IO engines, to all its peers together. Dashed: what one GPU can send over XGMI to all its peers together (the XGMI limit per GPU at the top); IO and EP of a GPU share it. Several hosts selected: one line per host, its GPUs added up (the dashed limit then for all GPUs of a host). One host selected: one line per GPU.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2264,7 +2243,7 @@
         "x": 0,
         "y": 17,
         "w": 6,
-        "h": 11
+        "h": 13
       },
       "targets": [
         {
@@ -2273,7 +2252,16 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "label_replace(label_replace(sum by (src_host, src_gpu) (rate(mori_io_submitted_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"xgmi\"}[$res])), \"node\", \"$1\", \"src_host\", \"(.*)\"), \"node\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\")",
+          "expr": "label_replace(label_replace(label_replace(sum by (src_host) (sum by (src_host, src_gpu) (rate(mori_io_submitted_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"xgmi\"}[$res]))) and on () (count(count by (src_host) (sum by (src_host, src_gpu) (rate(mori_io_submitted_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"xgmi\"}[$res])))) > 1), \"node\", \"$1\", \"src_host\", \"(.*)\"), \"node\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (src_host, src_gpu) (rate(mori_io_submitted_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"xgmi\"}[$res])) and on () (count(count by (src_host) (sum by (src_host, src_gpu) (rate(mori_io_submitted_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"xgmi\"}[$res])))) == 1), \"node\", \"$1\", \"src_host\", \"(.*)\"), \"node\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
           "legendFormat": "GPU {{src_gpu}} · {{node}}"
         },
         {
@@ -2282,7 +2270,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "vector($xgmi_limit * 1e9)",
+          "expr": "vector($xgmi_limit * 1e9) * scalar((max(count by (src_host) (sum by (src_host, src_gpu) (rate(mori_io_submitted_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"xgmi\"}[$res])))) and on () (count(count by (src_host) (sum by (src_host, src_gpu) (rate(mori_io_submitted_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"xgmi\"}[$res])))) > 1) or vector(1)))",
           "legendFormat": "limit"
         }
       ],
@@ -2616,7 +2604,7 @@
       "id": 9,
       "type": "timeseries",
       "title": "XGMI per GPU: EP",
-      "description": "EP payload bytes per second each selected GPU sends over XGMI (dispatch and combine), to all its peers together. Dashed: what one GPU can send over XGMI to all its peers together (the XGMI limit per GPU at the top); IO and EP of a GPU share it.",
+      "description": "EP payload bytes per second each selected GPU sends over XGMI (dispatch and combine), to all its peers together. Dashed: what one GPU can send over XGMI to all its peers together (the XGMI limit per GPU at the top); IO and EP of a GPU share it. Several hosts selected: one line per host, its GPUs added up (the dashed limit then for all GPUs of a host). One host selected: one line per GPU.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2625,7 +2613,7 @@
         "x": 6,
         "y": 17,
         "w": 6,
-        "h": 11
+        "h": 13
       },
       "targets": [
         {
@@ -2634,7 +2622,16 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "label_replace(label_replace(sum by (host, gpu) (rate(mori_ep_xgmi_bytes_total{host=~\"$host\",gpu=~\"$gpu\",direction=\"tx\"}[$res])), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\")",
+          "expr": "label_replace(label_replace(label_replace(sum by (host) (sum by (host, gpu) (rate(mori_ep_xgmi_bytes_total{host=~\"$host\",gpu=~\"$gpu\",direction=\"tx\"}[$res]))) and on () (count(count by (host) (sum by (host, gpu) (rate(mori_ep_xgmi_bytes_total{host=~\"$host\",gpu=~\"$gpu\",direction=\"tx\"}[$res])))) > 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (host, gpu) (rate(mori_ep_xgmi_bytes_total{host=~\"$host\",gpu=~\"$gpu\",direction=\"tx\"}[$res])) and on () (count(count by (host) (sum by (host, gpu) (rate(mori_ep_xgmi_bytes_total{host=~\"$host\",gpu=~\"$gpu\",direction=\"tx\"}[$res])))) == 1), \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
           "legendFormat": "GPU {{gpu}} · {{node}}"
         },
         {
@@ -2643,7 +2640,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "vector($xgmi_limit * 1e9)",
+          "expr": "vector($xgmi_limit * 1e9) * scalar((max(count by (host) (sum by (host, gpu) (rate(mori_ep_xgmi_bytes_total{host=~\"$host\",gpu=~\"$gpu\",direction=\"tx\"}[$res])))) and on () (count(count by (host) (sum by (host, gpu) (rate(mori_ep_xgmi_bytes_total{host=~\"$host\",gpu=~\"$gpu\",direction=\"tx\"}[$res])))) > 1) or vector(1)))",
           "legendFormat": "limit"
         }
       ],
@@ -2977,7 +2974,7 @@
       "id": 10,
       "type": "timeseries",
       "title": "RDMA per GPU: IO",
-      "description": "Bytes per second each selected GPU sends over RDMA for the IO engines, through its NIC (the RDMA backend's completed bytes, by source GPU).",
+      "description": "Bytes per second each selected GPU sends over RDMA for the IO engines, through its NIC (the RDMA backend's completed bytes, by source GPU). Several hosts selected: one line per host, its GPUs added up (the dashed limit then for all GPUs of a host). One host selected: one line per GPU.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2986,7 +2983,7 @@
         "x": 12,
         "y": 17,
         "w": 6,
-        "h": 11
+        "h": 13
       },
       "targets": [
         {
@@ -2995,7 +2992,16 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "label_replace(label_replace(sum by (src_host, src_gpu) (rate(mori_io_completed_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"rdma\"}[$res])), \"node\", \"$1\", \"src_host\", \"(.*)\"), \"node\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\")",
+          "expr": "label_replace(label_replace(label_replace(sum by (src_host) (sum by (src_host, src_gpu) (rate(mori_io_completed_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"rdma\"}[$res]))) and on () (count(count by (src_host) (sum by (src_host, src_gpu) (rate(mori_io_completed_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"rdma\"}[$res])))) > 1), \"node\", \"$1\", \"src_host\", \"(.*)\"), \"node\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (src_host, src_gpu) (rate(mori_io_completed_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"rdma\"}[$res])) and on () (count(count by (src_host) (sum by (src_host, src_gpu) (rate(mori_io_completed_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\",backend=\"rdma\"}[$res])))) == 1), \"node\", \"$1\", \"src_host\", \"(.*)\"), \"node\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
           "legendFormat": "GPU {{src_gpu}} · {{node}}"
         }
       ],
@@ -3296,7 +3302,7 @@
       "id": 11,
       "type": "timeseries",
       "title": "RDMA per GPU: EP",
-      "description": "Bytes per second each selected GPU puts on RDMA itself, through its NIC (EP between nodes: payload, headers and signals).",
+      "description": "Bytes per second each selected GPU puts on RDMA itself, through its NIC (EP between nodes: payload, headers and signals). Several hosts selected: one line per host, its GPUs added up (the dashed limit then for all GPUs of a host). One host selected: one line per GPU.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3305,7 +3311,7 @@
         "x": 18,
         "y": 17,
         "w": 6,
-        "h": 11
+        "h": 13
       },
       "targets": [
         {
@@ -3314,7 +3320,16 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "label_replace(label_replace(sum by (src_host, src_gpu) (rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\"}[$res])), \"node\", \"$1\", \"src_host\", \"(.*)\"), \"node\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\")",
+          "expr": "label_replace(label_replace(label_replace(sum by (src_host) (sum by (src_host, src_gpu) (rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\"}[$res]))) and on () (count(count by (src_host) (sum by (src_host, src_gpu) (rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\"}[$res])))) > 1), \"node\", \"$1\", \"src_host\", \"(.*)\"), \"node\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{node}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_replace(label_replace(sum by (src_host, src_gpu) (rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\"}[$res])) and on () (count(count by (src_host) (sum by (src_host, src_gpu) (rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\",src_gpu=~\"$gpu\"}[$res])))) == 1), \"node\", \"$1\", \"src_host\", \"(.*)\"), \"node\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
           "legendFormat": "GPU {{src_gpu}} · {{node}}"
         }
       ],
@@ -3614,31 +3629,810 @@
     {
       "id": 12,
       "type": "row",
-      "title": "Mesh: IO + EP between each pair, average over $window",
+      "title": "NIC: send wait (InfiniBand port counter)",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 28,
+        "y": 30,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "repeat": "xhost",
-      "repeatDirection": "h",
-      "maxPerRow": 1,
       "id": 13,
-      "type": "table",
-      "title": "$xhost: GPU to GPU over XGMI, IO + EP (sender -> receiver), average over $window",
-      "description": "Bytes per second between the GPUs of this host over XGMI: what the IO engines submitted plus the EP payload (dispatch and combine), added up per pair. \"48.5 GB/s (4 -> 5)\" is what GPU 4 sent to GPU 5; the row is the sender, the column the receiver. Payload, not link bytes: xgmi-netmon counts more on the same link (docs/METRICS_PERF.md). All GPUs of the host, whatever the GPU selection. Stronger blue: 10 GB/s and more; weaker: 1 to 10; faint: less. Averaged over the window at the top (Average over). With the scraped data source (a sample every 5 s) a window under about 10 s holds too few samples; the table then uses the rate interval of that data source (20 s) instead.",
+      "type": "timeseries",
+      "title": "Send wait per NIC",
+      "description": "Share of the time a NIC port had data to send and sent none, because the switch gave it no credits (the port it sends towards is busy): the port's own PortXmitWait counter, read by examples/monitoring/traffic/ib_port_exporter.py. A NIC that waits while it sends well under its link speed is queueing behind other traffic. The percentage is an estimate (the length of a tick is not documented; 4.25e9 ticks per second are taken as 100 %); compare NICs and moments rather than reading it as exact. InfiniBand only; no data without the exporter.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
         "x": 0,
-        "y": 29,
+        "y": 31,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_replace(label_replace(100 * sum by (host, ibdev) (rate(mori_nic_xmit_wait_ticks_total{host=~\"$host\"}[$res])) / 4.25e+09, \"node\", \"$1\", \"host\", \"(.*)\"), \"node\", \"$1\", \"host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"node\", \"$1\", \"node\", \"${hidepfx:raw}(.+)\")",
+          "legendFormat": "{{ibdev}} · {{node}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "axisSoftMin": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D0 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D1 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D2 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D3 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D4 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D5 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D6 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D7 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D8 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D9 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d95926"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D10 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#199e70"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D11 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#c98500"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D12 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d55181"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D13 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#0ca30c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D14 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^.*\\D15 · /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e66767"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "sortBy": "Max",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 14,
+      "type": "row",
+      "title": "Mesh: IO + EP between each pair, average over $window",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 39,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 15,
+      "type": "table",
+      "title": "RDMA host to host, IO + EP, average over $window",
+      "description": "Bytes per second each host sends to each other host over RDMA, all its NICs together: the IO RDMA backend's bytes (mori_io_nic_bytes_total) plus what the GPUs put on RDMA themselves (EP between nodes, mori_gpu_rdma_bytes_total); traffic inside a host (NIC loopback) is left out. Payload: the NIC's own counters are about 1 % higher on InfiniBand (headers). The row is the sender, the column the receiver. Stronger blue: 10 GB/s and more; weaker: 1 to 10; faint: less. Averaged over the window at the top (Average over). With the scraped data source (a sample every 5 s) a window under about 10 s holds too few samples; the table then uses the rate interval of that data source (20 s) instead.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 9,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_join(label_replace(label_replace(label_replace(count_values by (snode, dnode) (\"rate\", round((sum by (snode, dnode) (label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) unless on (src_host, dst_host) label_replace(count by (src_host) ((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0)), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"snode\", \"$1\", \"snode\", \"${hidepfx:raw}(.+)\"), \"dnode\", \"$1\", \"dst_host\", \"(.*)\"), \"dnode\", \"$1\", \"dst_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"dnode\", \"$1\", \"dnode\", \"${hidepfx:raw}(.+)\")) >= 1e9) / 1e8)), \"rate\", \"0.$1\", \"rate\", \"(\\\\d)\"), \"rate\", \"$1.$2\", \"rate\", \"(\\\\d+)(\\\\d)\"), \"unit\", \"GB/s\", \"\", \"\") or label_replace(label_replace(label_replace(count_values by (snode, dnode) (\"rate\", round((sum by (snode, dnode) (label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) unless on (src_host, dst_host) label_replace(count by (src_host) ((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0)), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"snode\", \"$1\", \"snode\", \"${hidepfx:raw}(.+)\"), \"dnode\", \"$1\", \"dst_host\", \"(.*)\"), \"dnode\", \"$1\", \"dst_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"dnode\", \"$1\", \"dnode\", \"${hidepfx:raw}(.+)\")) < 1e9 >= 5e4) / 1e5)), \"rate\", \"0.$1\", \"rate\", \"(\\\\d)\"), \"rate\", \"$1.$2\", \"rate\", \"(\\\\d+)(\\\\d)\"), \"unit\", \"MB/s\", \"\", \"\"), \"tmp\", \"|\", \"rate\", \"unit\"), \"cell\", \"$1 $2\", \"tmp\", \"(.*)\\\\|(.*)\")",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "sortBy",
+          "options": {
+            "fields": {},
+            "sort": [
+              {
+                "field": "dnode"
+              }
+            ]
+          }
+        },
+        {
+          "id": "groupingToMatrix",
+          "options": {
+            "columnField": "dnode",
+            "rowField": "snode",
+            "valueField": "cell",
+            "emptyValue": "empty"
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "fields": {},
+            "sort": [
+              {
+                "field": "snode\\dnode"
+              }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "renameByName": {
+              "snode\\dnode": "from \\ to"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "transparent"
+          },
+          "mappings": [
+            {
+              "type": "regex",
+              "options": {
+                "pattern": "^\\d{2,}(\\.\\d+)? GB/s.*",
+                "result": {
+                  "color": "#1F60C4",
+                  "index": 0
+                }
+              }
+            },
+            {
+              "type": "regex",
+              "options": {
+                "pattern": "^\\d(\\.\\d+)? GB/s.*",
+                "result": {
+                  "color": "#1F60C499",
+                  "index": 1
+                }
+              }
+            },
+            {
+              "type": "regex",
+              "options": {
+                "pattern": ".* MB/s.*",
+                "result": {
+                  "color": "#1F60C440",
+                  "index": 2
+                }
+              }
+            }
+          ],
+          "custom": {
+            "align": "center",
+            "minWidth": 95,
+            "cellOptions": {
+              "type": "color-background",
+              "mode": "basic"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "from \\ to"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": []
+              },
+              {
+                "id": "custom.align",
+                "value": "left"
+              },
+              {
+                "id": "custom.minWidth",
+                "value": 90
+              },
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 16,
+      "type": "table",
+      "title": "RDMA sent per NIC to the other hosts, IO + EP, average over $window",
+      "description": "Bytes per second each NIC sends to other hosts, all receivers together: the IO RDMA backend's bytes (mori_io_nic_bytes_total) plus what the GPUs put on RDMA themselves (EP between nodes, mori_gpu_rdma_bytes_total); traffic inside a host (NIC loopback) is left out. Payload: the NIC's own counters are about 1 % higher on InfiniBand (headers). A row is a host, a column one of its NICs: an uneven row is a rail carrying more than the others. Stronger blue: 10 GB/s and more; weaker: 1 to 10; faint: less. Averaged over the window at the top (Average over). With the scraped data source (a sample every 5 s) a window under about 10 s holds too few samples; the table then uses the rate interval of that data source (20 s) instead.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 9,
+        "y": 40,
+        "w": 15,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_join(label_replace(label_replace(label_replace(count_values by (snode, src_ibdev) (\"rate\", round((sum by (snode, src_ibdev) (label_replace(label_replace(label_replace((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) unless on (src_host, dst_host) label_replace(count by (src_host) ((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0)), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"snode\", \"$1\", \"snode\", \"${hidepfx:raw}(.+)\")) >= 1e9) / 1e8)), \"rate\", \"0.$1\", \"rate\", \"(\\\\d)\"), \"rate\", \"$1.$2\", \"rate\", \"(\\\\d+)(\\\\d)\"), \"unit\", \"GB/s\", \"\", \"\") or label_replace(label_replace(label_replace(count_values by (snode, src_ibdev) (\"rate\", round((sum by (snode, src_ibdev) (label_replace(label_replace(label_replace((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) unless on (src_host, dst_host) label_replace(count by (src_host) ((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0)), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"snode\", \"$1\", \"snode\", \"${hidepfx:raw}(.+)\")) < 1e9 >= 5e4) / 1e5)), \"rate\", \"0.$1\", \"rate\", \"(\\\\d)\"), \"rate\", \"$1.$2\", \"rate\", \"(\\\\d+)(\\\\d)\"), \"unit\", \"MB/s\", \"\", \"\"), \"tmp\", \"|\", \"rate\", \"unit\"), \"cell\", \"$1 $2\", \"tmp\", \"(.*)\\\\|(.*)\")",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "sortBy",
+          "options": {
+            "fields": {},
+            "sort": [
+              {
+                "field": "src_ibdev"
+              }
+            ]
+          }
+        },
+        {
+          "id": "groupingToMatrix",
+          "options": {
+            "columnField": "src_ibdev",
+            "rowField": "snode",
+            "valueField": "cell",
+            "emptyValue": "empty"
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "fields": {},
+            "sort": [
+              {
+                "field": "snode\\src_ibdev"
+              }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "renameByName": {
+              "snode\\src_ibdev": "host \\ NIC"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "transparent"
+          },
+          "mappings": [
+            {
+              "type": "regex",
+              "options": {
+                "pattern": "^\\d{2,}(\\.\\d+)? GB/s.*",
+                "result": {
+                  "color": "#1F60C4",
+                  "index": 0
+                }
+              }
+            },
+            {
+              "type": "regex",
+              "options": {
+                "pattern": "^\\d(\\.\\d+)? GB/s.*",
+                "result": {
+                  "color": "#1F60C499",
+                  "index": 1
+                }
+              }
+            },
+            {
+              "type": "regex",
+              "options": {
+                "pattern": ".* MB/s.*",
+                "result": {
+                  "color": "#1F60C440",
+                  "index": 2
+                }
+              }
+            }
+          ],
+          "custom": {
+            "align": "center",
+            "minWidth": 95,
+            "cellOptions": {
+              "type": "color-background",
+              "mode": "basic"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "host \\ NIC"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": []
+              },
+              {
+                "id": "custom.align",
+                "value": "left"
+              },
+              {
+                "id": "custom.minWidth",
+                "value": 90
+              },
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 17,
+      "type": "table",
+      "title": "$rpair: NIC to NIC over RDMA, IO + EP, average over $window",
+      "description": "Bytes per second the NICs of the first host send to the NICs of the second (pick the two hosts at the top, RDMA table: hosts): the IO RDMA backend's bytes (mori_io_nic_bytes_total) plus what the GPUs put on RDMA themselves (EP between nodes, mori_gpu_rdma_bytes_total); traffic inside a host (NIC loopback) is left out. Payload: the NIC's own counters are about 1 % higher on InfiniBand (headers). The row is the sending NIC, the column the receiving NIC. Stronger blue: 10 GB/s and more; weaker: 1 to 10; faint: less. Averaged over the window at the top (Average over). With the scraped data source (a sample every 5 s) a window under about 10 s holds too few samples; the table then uses the rate interval of that data source (20 s) instead.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 47,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(label_join(label_replace(label_replace(label_replace(count_values by (src_ibdev, dst_ibdev) (\"rate\", round((sum by (src_ibdev, dst_ibdev) (label_join(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) unless on (src_host, dst_host) label_replace(count by (src_host) ((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0)), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"snode\", \"$1\", \"snode\", \"${hidepfx:raw}(.+)\"), \"dnode\", \"$1\", \"dst_host\", \"(.*)\"), \"dnode\", \"$1\", \"dst_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"dnode\", \"$1\", \"dnode\", \"${hidepfx:raw}(.+)\"), \"pair\", \" → \", \"snode\", \"dnode\") and on (pair) label_replace(vector(1), \"pair\", \"${rpair:raw}\", \"\", \"\")) >= 1e9) / 1e8)), \"rate\", \"0.$1\", \"rate\", \"(\\\\d)\"), \"rate\", \"$1.$2\", \"rate\", \"(\\\\d+)(\\\\d)\"), \"unit\", \"GB/s\", \"\", \"\") or label_replace(label_replace(label_replace(count_values by (src_ibdev, dst_ibdev) (\"rate\", round((sum by (src_ibdev, dst_ibdev) (label_join(label_replace(label_replace(label_replace(label_replace(label_replace(label_replace((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) unless on (src_host, dst_host) label_replace(count by (src_host) ((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0)), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"snode\", \"$1\", \"snode\", \"${hidepfx:raw}(.+)\"), \"dnode\", \"$1\", \"dst_host\", \"(.*)\"), \"dnode\", \"$1\", \"dst_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"dnode\", \"$1\", \"dnode\", \"${hidepfx:raw}(.+)\"), \"pair\", \" → \", \"snode\", \"dnode\") and on (pair) label_replace(vector(1), \"pair\", \"${rpair:raw}\", \"\", \"\")) < 1e9 >= 5e4) / 1e5)), \"rate\", \"0.$1\", \"rate\", \"(\\\\d)\"), \"rate\", \"$1.$2\", \"rate\", \"(\\\\d+)(\\\\d)\"), \"unit\", \"MB/s\", \"\", \"\"), \"tmp\", \"|\", \"rate\", \"unit\"), \"cell\", \"$1 $2\", \"tmp\", \"(.*)\\\\|(.*)\")",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "sortBy",
+          "options": {
+            "fields": {},
+            "sort": [
+              {
+                "field": "dst_ibdev"
+              }
+            ]
+          }
+        },
+        {
+          "id": "groupingToMatrix",
+          "options": {
+            "columnField": "dst_ibdev",
+            "rowField": "src_ibdev",
+            "valueField": "cell",
+            "emptyValue": "empty"
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "fields": {},
+            "sort": [
+              {
+                "field": "src_ibdev\\dst_ibdev"
+              }
+            ]
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "renameByName": {
+              "src_ibdev\\dst_ibdev": "from \\ to"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "transparent"
+          },
+          "mappings": [
+            {
+              "type": "regex",
+              "options": {
+                "pattern": "^\\d{2,}(\\.\\d+)? GB/s.*",
+                "result": {
+                  "color": "#1F60C4",
+                  "index": 0
+                }
+              }
+            },
+            {
+              "type": "regex",
+              "options": {
+                "pattern": "^\\d(\\.\\d+)? GB/s.*",
+                "result": {
+                  "color": "#1F60C499",
+                  "index": 1
+                }
+              }
+            },
+            {
+              "type": "regex",
+              "options": {
+                "pattern": ".* MB/s.*",
+                "result": {
+                  "color": "#1F60C440",
+                  "index": 2
+                }
+              }
+            }
+          ],
+          "custom": {
+            "align": "center",
+            "minWidth": 150,
+            "cellOptions": {
+              "type": "color-background",
+              "mode": "basic"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "from \\ to"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": []
+              },
+              {
+                "id": "custom.align",
+                "value": "left"
+              },
+              {
+                "id": "custom.minWidth",
+                "value": 90
+              },
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 18,
+      "type": "table",
+      "title": "${xhost:text}: GPU to GPU over XGMI, IO + EP (sender -> receiver), average over $window",
+      "description": "Bytes per second between the GPUs of one host (pick it at the top, XGMI table: host) over XGMI: what the IO engines submitted plus the EP payload (dispatch and combine), added up per pair. \"48.5 GB/s (4 -> 5)\" is what GPU 4 sent to GPU 5; the row is the sender, the column the receiver. Payload, not link bytes: xgmi-netmon counts more on the same link (docs/METRICS_PERF.md). All GPUs of the host, whatever the GPU selection. Stronger blue: 10 GB/s and more; weaker: 1 to 10; faint: less. Averaged over the window at the top (Average over). With the scraped data source (a sample every 5 s) a window under about 10 s holds too few samples; the table then uses the rate interval of that data source (20 s) instead.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 57,
         "w": 24,
         "h": 10
       },
@@ -3783,188 +4577,30 @@
       }
     },
     {
-      "repeat": "rpair",
-      "repeatDirection": "h",
-      "maxPerRow": 1,
-      "id": 14,
-      "type": "table",
-      "title": "$rpair: NIC to NIC over RDMA, IO + EP, average over $window",
-      "description": "Bytes per second the NICs of the first host send to the NICs of the second: the IO RDMA backend's bytes (mori_io_nic_bytes_total) plus what the GPUs put on RDMA themselves (EP between nodes, mori_gpu_rdma_bytes_total), added up per NIC pair. The row is the sending NIC, the column the receiving NIC. One table for each direction between two hosts; traffic inside a host (NIC loopback) is left out. Payload: the NIC's own counters are about 1 % higher on InfiniBand (headers). Stronger blue: 10 GB/s and more; weaker: 1 to 10; faint: less. Averaged over the window at the top (Average over). With the scraped data source (a sample every 5 s) a window under about 10 s holds too few samples; the table then uses the rate interval of that data source (20 s) instead.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "x": 0,
-        "y": 39,
-        "w": 24,
-        "h": 10
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "label_replace(label_join(label_replace(label_replace(label_replace(count_values by (src_ibdev, dst_ibdev) (\"rate\", round((sum by (src_ibdev, dst_ibdev) (label_join(label_replace(label_replace(label_replace(label_replace((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) unless on (src_host, dst_host) label_replace((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"dnode\", \"$1\", \"dst_host\", \"(.*)\"), \"dnode\", \"$1\", \"dst_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"pair\", \" → \", \"snode\", \"dnode\") and on (pair) label_replace(vector(1), \"pair\", \"${rpair:raw}\", \"\", \"\")) >= 1e9) / 1e8)), \"rate\", \"0.$1\", \"rate\", \"(\\\\d)\"), \"rate\", \"$1.$2\", \"rate\", \"(\\\\d+)(\\\\d)\"), \"unit\", \"GB/s\", \"\", \"\") or label_replace(label_replace(label_replace(count_values by (src_ibdev, dst_ibdev) (\"rate\", round((sum by (src_ibdev, dst_ibdev) (label_join(label_replace(label_replace(label_replace(label_replace((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) unless on (src_host, dst_host) label_replace((sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0) + (sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_gpu_rdma_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) or sum by (src_host, src_ibdev, dst_host, dst_ibdev) ((rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$window]) or rate(mori_io_nic_bytes_total{src_host=~\"$host\"}[$__rate_interval]))) * 0), \"dst_host\", \"$1\", \"src_host\", \"(.+)\"), \"snode\", \"$1\", \"src_host\", \"(.*)\"), \"snode\", \"$1\", \"src_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"dnode\", \"$1\", \"dst_host\", \"(.*)\"), \"dnode\", \"$1\", \"dst_host\", \"([^.]*[^.0-9][^.]*)\\\\..*\"), \"pair\", \" → \", \"snode\", \"dnode\") and on (pair) label_replace(vector(1), \"pair\", \"${rpair:raw}\", \"\", \"\")) < 1e9 >= 5e4) / 1e5)), \"rate\", \"0.$1\", \"rate\", \"(\\\\d)\"), \"rate\", \"$1.$2\", \"rate\", \"(\\\\d+)(\\\\d)\"), \"unit\", \"MB/s\", \"\", \"\"), \"tmp\", \"|\", \"rate\", \"unit\"), \"cell\", \"$1 $2\", \"tmp\", \"(.*)\\\\|(.*)\")",
-          "instant": true,
-          "range": false,
-          "format": "table"
-        }
-      ],
-      "transformations": [
-        {
-          "id": "sortBy",
-          "options": {
-            "fields": {},
-            "sort": [
-              {
-                "field": "dst_ibdev"
-              }
-            ]
-          }
-        },
-        {
-          "id": "groupingToMatrix",
-          "options": {
-            "columnField": "dst_ibdev",
-            "rowField": "src_ibdev",
-            "valueField": "cell",
-            "emptyValue": "empty"
-          }
-        },
-        {
-          "id": "sortBy",
-          "options": {
-            "fields": {},
-            "sort": [
-              {
-                "field": "src_ibdev\\dst_ibdev"
-              }
-            ]
-          }
-        },
-        {
-          "id": "organize",
-          "options": {
-            "renameByName": {
-              "src_ibdev\\dst_ibdev": "from \\ to"
-            }
-          }
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "noValue": "",
-          "color": {
-            "mode": "fixed",
-            "fixedColor": "transparent"
-          },
-          "mappings": [
-            {
-              "type": "regex",
-              "options": {
-                "pattern": "^\\d{2,}(\\.\\d+)? GB/s.*",
-                "result": {
-                  "color": "#1F60C4",
-                  "index": 0
-                }
-              }
-            },
-            {
-              "type": "regex",
-              "options": {
-                "pattern": "^\\d(\\.\\d+)? GB/s.*",
-                "result": {
-                  "color": "#1F60C499",
-                  "index": 1
-                }
-              }
-            },
-            {
-              "type": "regex",
-              "options": {
-                "pattern": ".* MB/s.*",
-                "result": {
-                  "color": "#1F60C440",
-                  "index": 2
-                }
-              }
-            }
-          ],
-          "custom": {
-            "align": "center",
-            "minWidth": 150,
-            "cellOptions": {
-              "type": "color-background",
-              "mode": "basic"
-            }
-          }
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "from \\ to"
-            },
-            "properties": [
-              {
-                "id": "custom.cellOptions",
-                "value": {
-                  "type": "auto"
-                }
-              },
-              {
-                "id": "mappings",
-                "value": []
-              },
-              {
-                "id": "custom.align",
-                "value": "left"
-              },
-              {
-                "id": "custom.minWidth",
-                "value": 90
-              },
-              {
-                "id": "custom.width",
-                "value": 90
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "showHeader": true,
-        "cellHeight": "sm"
-      }
-    },
-    {
-      "id": 15,
+      "id": 19,
       "type": "row",
       "title": "EP kernels: how much data a dispatch / combine moves, and how long it takes",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 49,
+        "y": 67,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 16,
+      "id": 20,
       "type": "timeseries",
       "title": "EP bytes per call",
-      "description": "How much data one dispatch and one combine of a rank moves: the bytes of the tokens a dispatch delivers to the rank's experts, and of the tokens a combine gives back, tokens that stay on the GPU included (what an EP benchmark reports as bytes), divided by the calls; averaged over the selected GPUs. Divided by the kernel time per call on the right it is the kernel bandwidth (EP dashboard).",
+      "description": "How much data one dispatch and one combine of a rank moves: the bytes of the tokens a dispatch delivers to the rank's experts, and of the tokens a combine gives back, tokens that stay on the GPU included (what an EP benchmark reports as bytes), divided by the calls; averaged over the selected GPUs. Divided by the kernel time per call on the right it is the kernel bandwidth an EP benchmark reports.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
         "x": 0,
-        "y": 50,
+        "y": 68,
         "w": 12,
         "h": 8
       },
@@ -4048,7 +4684,7 @@
       }
     },
     {
-      "id": 17,
+      "id": 21,
       "type": "timeseries",
       "title": "EP kernel time per call",
       "description": "Time one dispatch and one combine take, measured on the device from the start of the kernel to its end (an inter-node dispatch or combine: its whole sequence of launches): kernel seconds / calls, averaged over the selected GPUs.",
@@ -4058,7 +4694,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 50,
+        "y": 68,
         "w": 12,
         "h": 8
       },
@@ -4142,20 +4778,20 @@
       }
     },
     {
-      "id": 18,
+      "id": 22,
       "type": "row",
       "title": "IO transfers: how much a put / get carries, and how long it takes",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 58,
+        "y": 76,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 19,
+      "id": 23,
       "type": "timeseries",
       "title": "IO bytes per transfer",
       "description": "How much data one put (write) and one get (read) carries: bytes submitted / transfers submitted, for the transfers the selected GPUs issue, by backend. Dashed: get.",
@@ -4165,7 +4801,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 59,
+        "y": 77,
         "w": 12,
         "h": 8
       },
@@ -4276,7 +4912,7 @@
       }
     },
     {
-      "id": 20,
+      "id": 24,
       "type": "timeseries",
       "title": "IO time per transfer",
       "description": "How long one put (write) and one get (read) takes, from its submission to its completion: the time the transfers took / the transfers that completed, for the transfers the selected GPUs issue, by backend. Dashed: get. RDMA: until the completion was processed. XGMI: until the caller looked at the transfer's status, so this is the time the caller saw.",
@@ -4286,7 +4922,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 59,
+        "y": 77,
         "w": 12,
         "h": 8
       },

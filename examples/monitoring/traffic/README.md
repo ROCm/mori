@@ -1,13 +1,11 @@
-# MORI traffic dashboards: IO and EP in Grafana
+# MORI traffic dashboard: IO and EP in Grafana
 
-Grafana dashboards for the traffic metrics every MORI process exports (`mori_io_*`,
-`mori_ep_*`, `mori_gpu_rdma_*`), and a Prometheus + VictoriaMetrics + Grafana stack to run them.
+A Grafana dashboard for the traffic metrics every MORI process exports (`mori_io_*`,
+`mori_ep_*`, `mori_gpu_rdma_*`), and a Prometheus + VictoriaMetrics + Grafana stack to run it.
 
-| Dashboard | Shows |
-| --- | --- |
-| **MORI traffic overview: IO and EP** | IO and EP on the same links and time axis (do they take turns or overlap), per-GPU rates, GPU-to-GPU (XGMI) and NIC-to-NIC (RDMA) mesh tables, EP bytes / time per call, IO bytes / time per transfer |
-| **MORI EP traffic** | dispatch / combine kernel bandwidth, GPU-to-GPU matrix, per-GPU XGMI and per-NIC RDMA |
-| **MORI IO traffic** | throughput, latency, failures, GPU-to-GPU matrix, per-GPU and per-NIC traffic by backend |
+**MORI traffic overview: IO and EP** shows IO and EP on the same links and time axis (do they
+take turns or overlap), per-GPU rates, NIC send wait, GPU-to-GPU (XGMI) and NIC-to-NIC (RDMA)
+mesh tables, EP bytes / time per call and IO bytes / time per transfer.
 
 ## Start
 
@@ -18,7 +16,7 @@ Grafana dashboards for the traffic metrics every MORI process exports (`mori_io_
    export MORI_METRICS_PORT_DIR=/tmp/mori-metrics # each process writes a Prometheus target file here
    ```
 
-2. Start the stack on the host that shows the dashboards:
+2. Start the stack on the host that shows the dashboard:
 
    ```
    ./traffic.sh up                                          # Prometheus :9090, Grafana :3000, data in ./data
@@ -64,7 +62,7 @@ For millisecond data, pick `mori-traffic-ms` and zoom to a few seconds. Points a
 second, so end the time range a couple of seconds back. Pushing costs about 7–11 % of a core
 and 0.5–1 MB/s per process; put VictoriaMetrics close to the jobs.
 
-## Switches on the overview
+## Switches
 
 The first two rows are buttons, not charts. They act on every running process and need the
 gateway `traffic.sh up` starts ([`sampling_gateway.py`](sampling_gateway.py)). The button in
@@ -83,28 +81,50 @@ effect has a ring.
 Open Grafana at the address it knows itself by (`localhost:<port>` by default, or
 `TRAFFIC_GRAFANA_URL`), or the buttons fail. Anyone who can open the dashboard can change them.
 
-## Reading the dashboards
+## Reading the dashboard
 
 - **Payload, not link bytes.** RDMA per NIC matches the NIC's own counter (exact on AINIC, about
   1 % below on InfiniBand: headers). XGMI hardware counters (`xgmi-netmon`) read 1.1–1.6× the
   payload depending on the traffic pattern.
-- **Rate window** (overview): how far back each chart point averages. `auto` = 20 s on
+- **Rate window**: how far back each chart point averages. `auto` = 20 s on
   `mori-traffic`; `1ms`–`500ms` only make sense on `mori-traffic-ms`. A rate needs two samples
-  in its window. **Average over**: the window of the tiles and mesh tables.
-- **EP kernel bandwidth vs. payload over wall time**: kernel bandwidth (bytes / device-measured
-  kernel time) is what an EP benchmark reports and does not move with the call rate; payload
-  over wall time rises and falls with how often EP runs.
+  in its window. **Average over**: the window of the mesh tables.
+- **EP bytes / kernel time per call**: their quotient is the kernel bandwidth an EP benchmark
+  reports; it does not move with the call rate. Payload over wall time (the top charts)
+  rises and falls with how often EP runs.
 - **Mesh tables**: rows send, columns receive. XGMI: one table per host, GPU by GPU. RDMA: one
   table per host pair, NIC by NIC. Each cell is IO + EP.
 - An IO transfer is counted once, by the process that started it, with both ends in its labels.
 - EP inter-node counts a token once per hop (RDMA to the other node, then XGMI).
 - Not counted yet: EP AsyncLL, the gfx125x intra-node kernels, KIWI (only their RDMA bytes).
 
+## NIC send wait (InfiniBand)
+
+"Send wait per NIC" shows the share of the time a NIC port had data to
+send and sent none because the switch gave it no credits: the NIC is queueing, even when its
+average rate is far below the link speed. It is the port's `PortXmitWait` counter, which MORI
+does not read itself; [`ib_port_exporter.py`](ib_port_exporter.py) serves it as one more target:
+
+```
+python3 ib_port_exporter.py --list                      # on each host: its ports, as lines for --ports
+python3 ib_port_exporter.py --addr 0.0.0.0 --ports ports.txt  # on one host with perfquery; port 9390
+TRAFFIC_TARGETS=...,node-a:9390 ./traffic.sh up
+```
+
+- Needs `perfquery` (infiniband-diags) and root or passwordless sudo, on the one host that runs
+  it: ports are read by LID, so that host reads every host of the subnet. Without `--ports` it
+  reads its own ports. A line of `--ports` may also name a switch port (`<name> <label> <lid> <port>`).
+- The `host` label must be the one MORI uses (the hostname, or `MORI_METRICS_HOST_ID`).
+- The percentage is an estimate: the tick length is not documented, the dashboard takes
+  4.25e9 ticks per second as 100 % (inferred on 400G, ConnectX-7 + MQM9700).
+- Who blocks the NIC is not in this counter: read the switch port the traffic leaves through.
+- RoCE NICs have no such counter; nothing is drawn for them.
+
 ## Your own Prometheus / Grafana
 
-Copy the `mori_traffic` job from [`prometheus.yml`](prometheus.yml) and import the JSON files in
-[`grafana/dashboards/`](grafana/dashboards/) (keep the `uid`s: the dashboards link to each
-other). Set the data source's scrape interval to match Prometheus.
+Copy the `mori_traffic` job from [`prometheus.yml`](prometheus.yml) and import
+[`mori_traffic_overview.json`](grafana/dashboards/mori_traffic_overview.json). Set the data
+source's scrape interval to match Prometheus.
 
 ## Known limits
 
