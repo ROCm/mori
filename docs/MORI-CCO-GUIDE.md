@@ -145,22 +145,26 @@ win = comm.register_window(mem.ptr, mem.size)   # RegisteredWindow: .handle, .lo
 
 ### SDMA collectives (`mori.ops.cco_sdma`)
 
-`CcoSdmaInbox` and `CcoSdmaReduceScatter` provide a HIP-graph-capturable
-intra-node reduce-scatter using SDMA engines with a double-buffered inbox
-(up to 8 ranks, 16-byte-aligned shards, `bf16` / `fp16` / `fp32`).
+`CcoSdmaInbox`, `CcoSdmaReduceScatter`, and `CcoSdmaAllGather` provide
+HIP-graph-capturable intra-node collectives using SDMA engines with a
+double-buffered inbox (up to 8 ranks, 16-byte-aligned shards; `bf16` / `fp16` /
+`fp32` for reduce-scatter, any contiguous dtype for all-gather).
 
 ```python
 import torch.distributed as dist
 
-from mori.ops.cco_sdma import CcoSdmaInbox, CcoSdmaReduceScatter
+from mori.ops.cco_sdma import CcoSdmaAllGather, CcoSdmaInbox, CcoSdmaReduceScatter
 
 # Size per_rank_vmm via CcoSdmaInbox.per_rank_vmm(max_shard_bytes, world_size).
 inbox = CcoSdmaInbox(comm, max_shard_bytes, stream=stream, agree=agree)
 rs = CcoSdmaReduceScatter(comm, inbox=inbox)
+ag = CcoSdmaAllGather(comm, inbox=inbox)
 rs.reduce_scatter(out, inp, stream)
+ag.all_gather(ag_out, ag_inp, stream)
 # Retire graphs, drain stream, and rendezvous across ranks before local close():
 stream.synchronize()
 dist.barrier()
+ag.close()
 rs.close()
 inbox.close()
 ```
@@ -170,8 +174,8 @@ inbox.close()
 - `CcoSdmaInbox(..., cached=False)` (default) requires uncached VMM
   (ROCm >= 7.14); `cached=True` opts into L2-cached VMM.
 - `close()` is local (no host barrier); callers must drain and rendezvous
-  across ranks first. `CcoSdmaReduceScatter` requires an explicit `inbox=`;
-  `rs.close()` closes only the op, not the borrowed inbox.
+  across ranks first. Both collectives require an explicit `inbox=`; closing an
+  op does not close the borrowed inbox.
 
 ## 4. Device Communicator
 
