@@ -123,7 +123,9 @@ def test_soft_retention_client_contract(monkeypatch):
     assert not client.exists("key")
     end = umbp.ContextRevision(caps.owner_epoch, "engine", "branch", 2)
     assert client.end_context(end) == umbp.ContextResult.APPLIED
-    assert client.replace_context(rev, ["key"], 1000) == umbp.ContextResult.STALE_REVISION
+    assert (
+        client.replace_context(rev, ["key"], 1000) == umbp.ContextResult.STALE_REVISION
+    )
     assert client.clear()
     assert client.get_lifetime_capabilities().owner_epoch != caps.owner_epoch
     assert client.end_context(end) == umbp.ContextResult.STALE_EPOCH
