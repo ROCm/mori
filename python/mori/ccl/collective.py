@@ -169,12 +169,13 @@ _TDM_WIDE_SCATTER_LINES_MAX_BYTES = 4 * 1024 * 1024
 # one with a warp that sums.
 _TDM_WIDE_THREADS = 16 * _TDM_WAVE_SIZE
 _TDM_WIDE_TILE_ROWS = 16
-# The all-reduce in two transfers takes that kernel from this many bytes a rank on,
-# except between the two of _TDM_WIDE_FUSE_SKIP_BYTES, where a reduce-scatter and an
-# all-gather after it are faster; below _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES it goes as
-# lines (CclTdmWideReduceLines).
+# The all-reduce in two transfers takes that kernel from _TDM_WIDE_FUSE_MIN_BYTES a rank,
+# as lines (CclTdmWideReduceLines), up to _TDM_WIDE_FUSE_LINES_MAX_BYTES, and from
+# _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES a rank once the handle has registered outputs, into
+# which the sums then go straight. Any other call is a reduce-scatter and an all-gather
+# after it, which are faster.
 _TDM_WIDE_FUSE_MIN_BYTES = 4 * 1024 * 1024
-_TDM_WIDE_FUSE_SKIP_BYTES = (32 * 1024 * 1024, 64 * 1024 * 1024)
+_TDM_WIDE_FUSE_LINES_MAX_BYTES = 32 * 1024 * 1024
 # Must equal MORI_CCL_TDM_A2A_SYNC_WORDS: a slot per block, the go word, the
 # two masks of the registered-output handshake, the counter of its push and the
 # ranks whose scratch is reached.
@@ -652,11 +653,16 @@ class All2allSdma:
     def fuses(self, count: int) -> bool:
         """Whether a call of such a handle is large enough to gain by it."""
         nbytes = count * self.npes * 4
-        low, high = _TDM_WIDE_FUSE_SKIP_BYTES
         return (
             self.fuse_ready()
             and nbytes >= _TDM_WIDE_FUSE_MIN_BYTES
-            and not low <= nbytes < high
+            and (
+                nbytes < _TDM_WIDE_FUSE_LINES_MAX_BYTES
+                or (
+                    nbytes >= _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
+                    and self._tdm_reg_count > 0
+                )
+            )
         )
 
     def _launch_tdm(

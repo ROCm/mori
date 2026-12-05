@@ -1226,8 +1226,28 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
   const bool blockWords = tileStride >= grid && chunk4 * 4 * np >= kCclTdmArBlockWordsMinBytes;
 
   // The tiles the warps of this block sum: those the same block of every peer pushes here.
+  // With a word a block the push deals a tile for every peer, item t * (np - 1) + k being tile t
+  // for rank (myPe + 1 + k) % np, so that no warp has an item of its own rank to pass over, and
+  // block b sums the tiles whose first item is one of its own: the peers pushed their copies of
+  // such a tile from the blocks b to b + np - 2.
+  const uint32_t peers = np - 1;
   uint32_t first, stride, landing;
-  CclTdmA2aBlockItems(blk, grid, np, rotate, me, items, &first, &stride, &landing);
+  if (blockWords) {
+    uint32_t gcd = grid, rest = peers % grid;
+    while (rest != 0) {
+      const uint32_t r = gcd % rest;
+      gcd = rest;
+      rest = r;
+    }
+    stride = grid / gcd;
+    first = tiles;
+    for (uint32_t t = 0; t < stride && first == tiles; ++t) {
+      if (t * peers % grid == blk) first = t;
+    }
+    landing = first < tiles ? (tiles - 1 - first) / stride + 1 : 0;
+  } else {
+    CclTdmA2aBlockItems(blk, grid, np, rotate, me, items, &first, &stride, &landing);
+  }
   const uint32_t* const own = src4 + me * srcStride;
   const uint32_t* const land = reinterpret_cast<const uint32_t*>(landMemObj->localPtr) + half;
   const uint64_t* const words = reinterpret_cast<const uint64_t*>(localTransit + wordsElems);
@@ -1238,9 +1258,12 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
   const uint32_t pieces = (MORI_CCL_TDM_A2A_TILE_ELEMS + slot - 1) / slot;
   const uint32_t total = landing * pieces;
 
-  for (uint32_t i = static_cast<uint32_t>(warpId) * grid + blk; i < items; i += totalWarps) {
-    const uint32_t tile = i / np;
-    const uint32_t destPe = rotate ? (i + i / grid) % np : i % np;
+  const uint32_t pushItems = blockWords ? tiles * peers : items;
+  for (uint32_t i = static_cast<uint32_t>(warpId) * grid + blk; i < pushItems; i += totalWarps) {
+    const uint32_t tile = blockWords ? i / peers : i / np;
+    const uint32_t destPe = blockWords ? (me + 1 + i % peers) % np
+                            : rotate   ? (i + i / grid) % np
+                                       : i % np;
     if (destPe == me) continue;
     const uint32_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
     const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
@@ -1274,9 +1297,12 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
               wordsElems) +
           (me * tileStride + blk) * kCclTdmA2aWordGap + 1;
       __scoped_atomic_store_n(word, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-      CclTdmA2aWaitPeer(
-          words + (static_cast<uint32_t>(laneId) * tileStride + blk) * kCclTdmA2aWordGap + 1, call,
-          myPe, laneId);
+      CclTdmA2aWaitPeer(words +
+                            (static_cast<uint32_t>(laneId) * tileStride +
+                             (blk + (me + np - 1 - static_cast<uint32_t>(laneId)) % np) % grid) *
+                                kCclTdmA2aWordGap +
+                            1,
+                        call, myPe, laneId);
     }
     __syncthreads();
     if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
@@ -1289,7 +1315,8 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
     if (laneId == 0) q32 = atomicAdd(next, 1u);
     const uint32_t q = __shfl(q32, 0);
     if (q >= total) break;
-    const uint32_t tile = (first + stride * (q / pieces)) / np;
+    const uint32_t at = first + stride * (q / pieces);
+    const uint32_t tile = blockWords ? at : at / np;
     const uint32_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
     const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
                            ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
