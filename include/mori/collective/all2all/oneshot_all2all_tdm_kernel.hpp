@@ -1888,7 +1888,11 @@ __device__ __forceinline__ void CclTdmWide(
     if (group > warpsPerBlock) group = warpsPerBlock;
     const uint32_t stride = sumGrid * group;
     uint32_t batch = (units + stride - 1) / stride;
-    const uint32_t most = kCclTdmWideBatch > span ? kCclTdmWideBatch / span : 1;
+    // Whole tiles that the peers do not write straight into the results go one a round: a
+    // rank copies the peers' sums of a round only after their word, all of them at once, and
+    // with several tiles a round that copy is what the call ends on.
+    uint32_t most = kCclTdmWideBatch;
+    if (span != 1) most = direct && kCclTdmWideBatch > span ? kCclTdmWideBatch / span : 1;
     if (batch > most) batch = most;
     const uint32_t mineFirst = static_cast<uint32_t>(warpId) * sumGrid + (blk - grid);
     const uint32_t take = static_cast<uint32_t>(warpId) < group ? batch : 0;
