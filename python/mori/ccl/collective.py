@@ -158,41 +158,27 @@ _TDM_A2A_BLOCKS = 64
 # only: 64 is what ships. Must equal MORI_CCL_TDM_A2A_MAX_BLOCKS.
 _TDM_A2A_MAX_BLOCKS = 128
 _TDM_A2A_SHARED_MEM = (_TDM_THREADS // _TDM_WAVE_SIZE) * _TDM_A2A_TILE_BYTES
-# Calls of at least this many bytes a rank take the kernel whose extra blocks sum
-# or copy while the others transfer (TdmWideKernel_u32): a reduce-scatter, and
-# an all-to-all or all-gather into an output no rank writes directly. Below it
-# the blocks that push keep up with both.
-_TDM_WIDE_MIN_BYTES = 64 * 1024 * 1024
-# An all-to-all or all-gather takes that kernel from this many bytes a rank on:
-# from here the warps of the 64 blocks that transfer push more than one tile
-# each, and the extra blocks copy the first ones meanwhile.
-_TDM_WIDE_COPY_MIN_BYTES = 32 * 1024 * 1024
-# An all-gather takes it from this many bytes a rank on, as lines (CclTdmWideGatherLines),
-# up to the size from which registered outputs are written directly.
-_TDM_WIDE_GATHER_LINES_MIN_BYTES = 8 * 1024 * 1024
-# A reduce-scatter and the all-reduce in one transfer take it as lines above this many
+# A reduce-scatter and the all-reduce in one transfer take the kernel in which half the
+# warps of a block transfer and the other half sum (TdmWideKernel_u32), as lines, above this many
 # bytes a rank, the most that go as LL128 lines, up to _TDM_WIDE_SCATTER_LINES_MAX_BYTES
 # (CclTdmWideReduceLines).
 _TDM_WIDE_SCATTER_LINES_MIN_BYTES = 512 * 1024
-_TDM_WIDE_SCATTER_LINES_MAX_BYTES = 64 * 1024 * 1024
-# The blocks of that kernel have 8 warps with a tile of 32 KiB each instead of the
-# 16 warps and 16 KiB of the all-to-all kernel: a block has 8 channels into the
-# TDM engine, and two warps on one take turns.
-_TDM_WIDE_THREADS = 8 * _TDM_WAVE_SIZE
-_TDM_WIDE_TILE_ROWS = 32
+_TDM_WIDE_SCATTER_LINES_MAX_BYTES = 4 * 1024 * 1024
+# The blocks of that kernel have the 16 warps and the tile of 16 KiB of the all-to-all
+# kernel: a block has 8 channels into the TDM engine, and a warp that transfers shares
+# one with a warp that sums.
+_TDM_WIDE_THREADS = 16 * _TDM_WAVE_SIZE
+_TDM_WIDE_TILE_ROWS = 16
 # The all-reduce in two transfers takes that kernel from this many bytes a rank on,
-# which is every call above the one-transfer limit of _AllreduceTdm; below
-# _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES it goes as lines (CclTdmWideReduceLines).
-_TDM_WIDE_FUSE_MIN_BYTES = 2 * 1024 * 1024
-# Blocks of that kernel that only sum or copy, at most 2 * _TDM_A2A_MAX_BLOCKS.
-# With 64 blocks transferring, fewer leave work to finish after the transfer
-# and more get in each other's way.
-_TDM_WIDE_SUM_BLOCKS = 160
+# except between the two of _TDM_WIDE_FUSE_SKIP_BYTES, where a reduce-scatter and an
+# all-gather after it are faster; below _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES it goes as
+# lines (CclTdmWideReduceLines).
+_TDM_WIDE_FUSE_MIN_BYTES = 4 * 1024 * 1024
+_TDM_WIDE_FUSE_SKIP_BYTES = (32 * 1024 * 1024, 64 * 1024 * 1024)
 # Must equal MORI_CCL_TDM_A2A_SYNC_WORDS: a slot per block, the go word, the
 # two masks of the registered-output handshake, the counter of its push and the
-# ranks whose scratch is reached; then, for the reduce with blocks that only sum,
-# a call number a transfer block and the last call of each of those blocks.
-_TDM_A2A_SYNC_WORDS = 4 * _TDM_A2A_MAX_BLOCKS + 5
+# ranks whose scratch is reached.
+_TDM_A2A_SYNC_WORDS = _TDM_A2A_MAX_BLOCKS + 5
 # With copy_output_to_user, calls of at least this many bytes a rank
 # (count * npes * 4) push every tile first, exchange one word a block and then
 # copy (CclTdmA2aCopyAfterPush in the kernel header); smaller ones raise a word
@@ -660,22 +646,17 @@ class All2allSdma:
             self._fused
             and self._tdm_scratch_ok
             and self.npes <= 16
-            and tile_stride >= 2 * _TDM_WIDE_SUM_BLOCKS
+            and tile_stride >= 2 * self._tdm_blocks
         )
 
     def fuses(self, count: int) -> bool:
         """Whether a call of such a handle is large enough to gain by it."""
-        return self.fuse_ready() and count * self.npes * 4 >= _TDM_WIDE_FUSE_MIN_BYTES
-
-    def _tdm_wide(self, count: int) -> bool:
-        # Whether a call is large enough for the kernel with blocks that only sum or
-        # copy, and a rank holds a word a transfer block among the tile words of a
-        # rank.
-        tile_stride = -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
+        nbytes = count * self.npes * 4
+        low, high = _TDM_WIDE_FUSE_SKIP_BYTES
         return (
-            count * self.npes * 4
-            >= (_TDM_WIDE_MIN_BYTES if self._reduce else _TDM_WIDE_COPY_MIN_BYTES)
-            and tile_stride >= self._tdm_blocks
+            self.fuse_ready()
+            and nbytes >= _TDM_WIDE_FUSE_MIN_BYTES
+            and not low <= nbytes < high
         )
 
     def _launch_tdm(
@@ -709,17 +690,6 @@ class All2allSdma:
         ).value = (reg[1] if reg else 0)
         nbytes = count * self.npes * 4
         fused = not ll and self.fuses(count)
-        lines = (
-            not ll
-            and self._gather
-            and not self._reduce
-            and self._copy_out
-            and _TDM_WIDE_GATHER_LINES_MIN_BYTES
-            <= nbytes
-            < _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
-            and -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
-            >= self._tdm_blocks
-        )
         scatter_lines = (
             not ll
             and self._reduce
@@ -731,16 +701,9 @@ class All2allSdma:
             and -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
             >= self._tdm_blocks
         )
-        wide = not ll and (fused or lines or scatter_lines or self._tdm_wide(count))
-        if wide and not self._reduce and not lines:
-            # An all-to-all: the extra blocks copy what lands into the output, unless
-            # the call is large enough for registered outputs to be written directly
-            # and the handle has any. Every rank decides alike.
-            wide = self._copy_out and (
-                not self._tdm_reg_count or nbytes < _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
-            )
-        # Whether the output overlaps what this rank sends, in which case its extra
-        # blocks start once its transfer is through. Not an overlap: the sum of a
+        wide = not ll and (fused or scatter_lines)
+        # Whether the output overlaps what this rank sends, in which case the warps that
+        # sum start once its transfer is through. Not an overlap: the sum of a
         # reduce-scatter in this rank's own chunk of the input, which is not sent,
         # and an all-gather out of this rank's own chunk of the output.
         sent = count * 4 if self._gather else nbytes
@@ -757,19 +720,14 @@ class All2allSdma:
             overlap = False
         word = 2 if self._tdm_reg_count else 0
         if wide:
-            # Bits 40-47: the blocks of the grid that transfer.
-            word |= self._tdm_blocks << 40
             # Bits 32-37: the rows of 1 KiB of a warp's tile.
             word |= _TDM_WIDE_TILE_ROWS << 32
             if overlap:
-                # Bit 39: the extra blocks start after this rank's transfer.
+                # Bit 39: the warps that sum start after this rank's transfer.
                 word |= 1 << 39
             if scatter_lines:
                 # Bit 49: a reduce as lines.
                 word |= 1 << 49
-            if lines:
-                # Bit 48: an all-gather as lines.
-                word |= 1 << 48
             if fused:
                 # Bit 58: the all-reduce in two transfers.
                 word |= 1 << 58
@@ -808,7 +766,6 @@ class All2allSdma:
             name = "TdmReduceOneKernel_u32"
         if wide:
             name = "TdmWideKernel_u32"
-            grid = self._tdm_blocks + _TDM_WIDE_SUM_BLOCKS
             threads = _TDM_WIDE_THREADS
             smem = _TDM_WIDE_THREADS // _TDM_WAVE_SIZE * _TDM_WIDE_TILE_ROWS * 1024
         _get_ccl_func(name).launch_struct(

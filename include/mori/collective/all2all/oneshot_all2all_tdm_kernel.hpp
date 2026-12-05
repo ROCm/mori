@@ -106,11 +106,7 @@ namespace collective {
 // The ranks whose registered scratch this rank writes, one bit a rank, under the call number
 // like the two masks; block 0 leaves it for the other blocks before the go word.
 #define MORI_CCL_TDM_A2A_SYNC_SCRATCH (MORI_CCL_TDM_A2A_MAX_BLOCKS + 4)
-// The kernel with blocks that only sum or copy (TdmWideKernel_body): the call number each
-// transfer block leaves for them, a word a block, and after those the last call of each block
-// that sums, up to twice as many.
-#define MORI_CCL_TDM_A2A_SYNC_WIDE (MORI_CCL_TDM_A2A_MAX_BLOCKS + 5)
-#define MORI_CCL_TDM_A2A_SYNC_WORDS (4 * MORI_CCL_TDM_A2A_MAX_BLOCKS + 5)
+#define MORI_CCL_TDM_A2A_SYNC_WORDS (MORI_CCL_TDM_A2A_MAX_BLOCKS + 5)
 
 // The SDMA kernel's arguments plus what the host class does not own. MUST AGREE WITH _launch_tdm
 // in python/mori/ccl/collective.py, which copies the 72 bytes prepare_sync fills and writes the
@@ -2426,18 +2422,22 @@ __device__ __forceinline__ void TdmReduceOneKernel_body(
   }
 }
 
-// Large calls with blocks that only sum or copy (detail::CclTdmWide): the reduce-scatter,
-// the all-reduce in one transfer, and the all-to-all or all-gather into an output no rank
-// writes directly. The arguments are those of TdmReduceOneKernel_body. Bits 40-47 of
-// outputReg, bits 40-47: how many blocks transfer, the first of the grid. Bits 32-37: the rows
+// Large calls in which half the warps of a block transfer and the other half sum or copy
+// (detail::CclTdmWide): the reduce-scatter, the all-reduce in one transfer, and the all-to-all
+// or all-gather into an output no rank writes directly. The arguments are those of
+// TdmReduceOneKernel_body. Bits 32-37 of outputReg: the rows
 // of a warp's tile. Bit 39: the output overlaps what this rank sends. Bit 58: the all-reduce
 // in two transfers (gatherOff). Bit 38: its sums go straight into the registered outputs
 // (outputMemObj). Bits 60-61: the element type of a reduce, 0 for an
 // all-to-all. Bit 63: every rank sends one chunk to all the others.
-//   A transfer block numbers the call from its word of sync like every kernel of the handle and
-// leaves the number in sync[MORI_CCL_TDM_A2A_SYNC_WIDE + block]. A sum block waits there, for
-// a number above the last one it finished, which it keeps in the word after those of the
-// transfer blocks.
+//   A block has eight channels into the TDM engine and warp w uses channel w % 8: the first
+// eight warps transfer and the other eight sum or copy, one of each on a channel. Two warps that
+// transfer take turns on a channel, a warp that sums gets on between the stores of one that
+// transfers. The functions of detail see the two halves as the blocks of two grids of the same
+// size, the second after the first.
+//   A block numbers the call from its word of sync like every kernel of the handle. The warps
+// that transfer leave the number there as soon as they are through, which is what the others
+// wait for when the output overlaps what this rank sends.
 template <typename T>
 __device__ __forceinline__ void TdmWideKernel_body(
     int myPe, int npes, const T* input, const application::SymmMemObjPtr outputTransitMemObj,
@@ -2449,43 +2449,42 @@ __device__ __forceinline__ void TdmWideKernel_body(
 
   const uint32_t chunk4 = elementCount * (sizeof(T) / 4);
   const int waveSize = warpSize;
-  const int warpId = static_cast<int>(threadIdx.x) / waveSize;
   const int laneId = static_cast<int>(threadIdx.x) % waveSize;
-  const int warpsPerBlock = (static_cast<int>(blockDim.x) + waveSize - 1) / waveSize;
+  const int blockWarp = static_cast<int>(threadIdx.x) / waveSize;
+  const int warpsPerBlock = (static_cast<int>(blockDim.x) + waveSize - 1) / waveSize / 2;
+  const bool sums = blockWarp >= warpsPerBlock;
+  const int warpId = sums ? blockWarp - warpsPerBlock : blockWarp;
 
   extern __shared__ char _cclTdmSmem[];
   const uint32_t tileElems = ((outputReg >> 32) & 63ULL) * MORI_CCL_TDM_A2A_TILE_W;
   uint32_t* ldsTile =
-      reinterpret_cast<uint32_t*>(_cclTdmSmem) + static_cast<uint32_t>(warpId) * tileElems;
+      reinterpret_cast<uint32_t*>(_cclTdmSmem) + static_cast<uint32_t>(blockWarp) * tileElems;
 
-  const uint32_t grid = (outputReg >> 40) & 0xFFULL;
-  const uint32_t blk = blockIdx.x;
-  const bool sums = blk >= grid;
-  uint64_t* const number = sync + MORI_CCL_TDM_A2A_SYNC_WIDE + (sums ? (blk - grid) % grid : blk);
-  uint64_t* const mine =
-      sums ? sync + MORI_CCL_TDM_A2A_SYNC_WIDE + MORI_CCL_TDM_A2A_MAX_BLOCKS + (blk - grid)
-           : sync + blk;
+  const uint32_t grid = gridDim.x;
+  const uint32_t blk = sums ? grid + blockIdx.x : blockIdx.x;
+  uint64_t* const mine = sync + blockIdx.x;
 
   __shared__ uint64_t s_call;
   __shared__ unsigned s_done[32];
+  __shared__ unsigned s_through;
   if (threadIdx.x < 32) s_done[threadIdx.x] = 0;
   if (threadIdx.x == 0) {
-    const uint64_t last = __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-    if (sums) {
-      detail::CclTdmA2aWaitLocal(number, last + 1ULL, myPe, "the transfer block's call number");
-      s_call = __scoped_atomic_load_n(number, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-    } else {
-      s_call = last + 1ULL;
-      __scoped_atomic_store_n(number, s_call, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-    }
+    s_through = 0;
+    s_call = __scoped_atomic_load_n(mine, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) + 1ULL;
   }
   __syncthreads();
   const uint64_t call = s_call;
+  auto through = [&]() {
+    if (!sums && laneId == 0 &&
+        atomicAdd(&s_through, 1u) + 1u == static_cast<unsigned>(warpsPerBlock)) {
+      __scoped_atomic_store_n(mine, call, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    }
+  };
 
   // Bit 48: an all-gather as lines, if a half holds every rank's. A tile has as many lines,
   // in whole rows, as give every transfer warp one and every other warp one to take at most.
   if (((outputReg >> 48) & 1ULL) != 0) {
-    const uint32_t sumGrid = static_cast<uint32_t>(gridDim.x) - grid;
+    const uint32_t sumGrid = grid;
     const uint32_t warps = static_cast<uint32_t>(warpsPerBlock);
     uint32_t most = grid * warps;
     if (sumGrid * warps / static_cast<uint32_t>(npes - 1) < most) {
@@ -2509,10 +2508,7 @@ __device__ __forceinline__ void TdmWideKernel_body(
           reinterpret_cast<uint32_t*>(landsIn->localPtr), landsIn, chunk4, call, halfElems,
           tileLines, lineRegion, grid, sumGrid, blk, sums, warpId, warps, ldsTile, laneId, waveSize,
           ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr);
-      __syncthreads();
-      if (threadIdx.x == 0) {
-        __scoped_atomic_store_n(mine, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-      }
+      through();
       return;
     }
   }
@@ -2530,17 +2526,12 @@ __device__ __forceinline__ void TdmWideKernel_body(
     if (areaLines >= 2 * perRow && lineRegion * static_cast<uint32_t>(npes) <= halfElems) {
       detail::CclTdmWideReduceLines(
           myPe, npes, reinterpret_cast<const uint32_t*>(input), reinterpret_cast<uint32_t*>(output),
-          scratchMemObj, chunk4, call, halfElems, lineRegion, grid,
-          static_cast<uint32_t>(gridDim.x) - grid, blk, sums, warpId,
-          static_cast<uint32_t>(warpsPerBlock),
-          reinterpret_cast<uint32_t*>(_cclTdmSmem) + static_cast<uint32_t>(warpId) * tileElems,
-          tileElems, laneId, waveSize, static_cast<int>((outputReg >> 60) & 3ULL),
+          scratchMemObj, chunk4, call, halfElems, lineRegion, grid, grid, blk, sums, warpId,
+          static_cast<uint32_t>(warpsPerBlock), ldsTile, tileElems, laneId, waveSize,
+          static_cast<int>((outputReg >> 60) & 3ULL),
           ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr, ((outputReg >> 58) & 1ULL) != 0,
           ((outputReg >> 63) & 1ULL) != 0 && ((outputReg >> 58) & 1ULL) == 0 ? 0 : chunk4);
-      __syncthreads();
-      if (threadIdx.x == 0) {
-        __scoped_atomic_store_n(mine, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-      }
+      through();
       return;
     }
   }
@@ -2551,17 +2542,12 @@ __device__ __forceinline__ void TdmWideKernel_body(
       myPe, npes, reinterpret_cast<const uint32_t*>(input), reinterpret_cast<uint32_t*>(output),
       reinterpret_cast<uint32_t*>(outputTransitMemObj->localPtr),
       inScratch ? scratchMemObj : outputTransitMemObj, outputTransitMemObj, chunk4, call, halfElems,
-      wordsElems, grid, static_cast<uint32_t>(gridDim.x) - grid, blk, sums, warpId,
-      static_cast<uint32_t>(warpsPerBlock), s_done, ldsTile, laneId, waveSize,
-      static_cast<int>((outputReg >> 60) & 3ULL), (outputReg >> 63) != 0 ? 0 : chunk4,
-      ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr, tileElems,
-      ((outputReg >> 58) & 1ULL) != 0 ? 2 * halfElems : 0, outputMemObj,
+      wordsElems, grid, grid, blk, sums, warpId, static_cast<uint32_t>(warpsPerBlock), s_done,
+      ldsTile, laneId, waveSize, static_cast<int>((outputReg >> 60) & 3ULL),
+      (outputReg >> 63) != 0 ? 0 : chunk4, ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr,
+      tileElems, ((outputReg >> 58) & 1ULL) != 0 ? 2 * halfElems : 0, outputMemObj,
       ((outputReg >> 38) & 1ULL) != 0, sync);
-  // Warp 0 may be through before the block is.
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    __scoped_atomic_store_n(mine, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-  }
+  through();
 }
 
 }  // namespace collective
