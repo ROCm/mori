@@ -1106,7 +1106,7 @@ __device__ __forceinline__ uint32_t* CclTdmArSumPiece(const uint32_t* own, const
                                                       uint32_t region, uint32_t me, uint32_t np,
                                                       uint32_t off, uint32_t m, uint32_t slot,
                                                       uint32_t* ldsTile, int kind, int laneId,
-                                                      int waveSize) {
+                                                      int waveSize, uint32_t* out = nullptr) {
   const uint32_t rowE = static_cast<uint32_t>(waveSize) * 4;
   uint32_t width =
       (m + MORI_CCL_TDM_A2A_TILE_W - 1) / MORI_CCL_TDM_A2A_TILE_W * MORI_CCL_TDM_A2A_TILE_W;
@@ -1139,7 +1139,11 @@ __device__ __forceinline__ uint32_t* CclTdmArSumPiece(const uint32_t* own, const
           if (s == me) continue;
           v = CclArAdd4(v, *reinterpret_cast<const uint4*>(ldsTile + s * width + at), kind);
         }
-        *reinterpret_cast<uint4*>(res + at) = v;
+        if (out != nullptr) {
+          __builtin_memcpy(out + at, &v, 16);
+        } else {
+          *reinterpret_cast<uint4*>(res + at) = v;
+        }
       }
       e += kRows * rowE;
       if (e >= width) break;
@@ -1162,6 +1166,7 @@ __device__ __forceinline__ uint32_t* CclTdmArSumPiece(const uint32_t* own, const
       ldsTile[q] = v;
     }
   }
+  if (out != nullptr && whole) return nullptr;
   // The lanes of the warp wrote the piece; the engine reads it from here on.
   asm volatile("s_wait_dscnt 0x0" ::: "memory");
   return res;
@@ -1335,8 +1340,8 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
     }
     const uint32_t m = p + slot <= n ? slot : n - p;
     uint32_t* const sum = CclTdmArSumPiece(own, land, region, me, np, off + p, m, slot, ldsTile,
-                                           kind, laneId, waveSize);
-    CclTdmArStoreTile(res4 + off + p, sum, m, false, laneId, waveSize);
+                                           kind, laneId, waveSize, res4 + off + p);
+    if (sum != nullptr) CclTdmArStoreTile(res4 + off + p, sum, m, false, laneId, waveSize);
     __builtin_amdgcn_s_wait_tensorcnt(0);
   }
 }
@@ -2047,8 +2052,8 @@ __device__ __forceinline__ void CclTdmWide(
     }
     const uint32_t m = p + slot <= n ? slot : n - p;
     uint32_t* const sum = CclTdmArSumPiece(own, land, region, me, np, off + p, m, slot, ldsTile,
-                                           kind, laneId, waveSize);
-    CclTdmArStoreTile(res4 + off + p, sum, m, false, laneId, waveSize);
+                                           kind, laneId, waveSize, res4 + off + p);
+    if (sum != nullptr) CclTdmArStoreTile(res4 + off + p, sum, m, false, laneId, waveSize);
     __builtin_amdgcn_s_wait_tensorcnt(0);
   }
 }
