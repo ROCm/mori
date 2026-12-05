@@ -36,6 +36,7 @@
 #include "mori/ops/dispatch_combine/launch.hpp"
 #include "mori/ops/ops.hpp"
 #include "mori/shmem/internal.hpp"
+#include "mori/shmem/shmem_api.hpp"
 #include "mori/utils/hip_helper.hpp"
 #include "mori/utils/limits.hpp"
 #include "src/pybind/mori.hpp"
@@ -207,6 +208,14 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
   auto has_routing = GetAttrOr<int32_t>(attrs, "has_routing", 0);
   // Append a routing snapshot of the handle's dest-slot map as the last return value.
   auto return_routing = GetAttrOr<int32_t>(attrs, "return_routing", 0);
+  auto has_dependency = GetAttrOr<int32_t>(attrs, "has_dependency", 0);
+
+  if (has_routing && return_routing) {
+    return Error::InvalidArgument("pass either replay routing or return_routing, not both");
+  }
+  if ((has_routing || return_routing) && h->config.kernelType != KernelType::IntraNode) {
+    return Error::InvalidArgument("JAX routing snapshot/replay currently supports only IntraNode");
+  }
 
   if (XLA_FFI_PREDICT_FALSE(input.dimensions().size() != 2)) {
     return Error::InvalidArgument("input must be a 2D tensor");
@@ -217,7 +226,8 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
   assert(ByteWidth(topk_ids.element_type()) == sizeof(index_t) &&
          ByteWidth(out_indices->element_type()) == sizeof(index_t));
 
-  // Trailing inputs (after input, topk_ids) in order: [weights?] [scales?] [routing?].
+  // Trailing inputs (after input, topk_ids) in order:
+  // [weights?] [scales?] [routing, total_recv?] [dependency?].
   size_t argIdx = 2;
   float* weightsPtr = nullptr;
   if (has_weights) {
@@ -234,15 +244,22 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
   }
 
   index_t* replayDestMap = nullptr;
+  index_t* replayTotalRecv = nullptr;
   if (has_routing) {
     auto routing_in = GetArg<BufferR1<S32>>(args, argIdx++);
     replayDestMap = routing_in.typed_data();
+    auto total_recv_in = GetArg<BufferR0<S32>>(args, argIdx++);
+    replayTotalRecv = total_recv_in.typed_data();
+  }
+  if (has_dependency) {
+    // Merely accepting the operand creates the XLA barrier -> dispatch edge.
+    (void)GetArg<AnyBuffer>(args, argIdx++);
   }
 
   mori::moe::LaunchDispatch(*h, input.untyped_data(), weightsPtr, scalesPtr, topk_ids.typed_data(),
                             input.dimensions()[0], FFIType2HipType(input.element_type()), block_num,
                             rdma_block_num, warp_per_block, stream, hiddenDim,
-                            /*replay_mode=*/has_routing != 0, replayDestMap);
+                            /*replay_mode=*/has_routing != 0, replayDestMap, replayTotalRecv);
 
   GpuCopy(out->untyped_data(), h->GetShmemDispatchOutTokMemObj()->Get(), out->size_bytes(), stream);
 
@@ -260,12 +277,12 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
   GpuCopy(out_indices->untyped_data(), h->shmemOutIndicesMemObj->Get(), out_indices->size_bytes(),
           stream);
 
-  GpuCopy(total_recv_token_num->untyped_data(), h->totalRecvTokenNum, sizeof(index_t), stream);
+  const index_t* totalRecvSource = replayTotalRecv ? replayTotalRecv : h->totalRecvTokenNum;
+  GpuCopy(total_recv_token_num->untyped_data(), totalRecvSource, sizeof(index_t), stream);
 
   if (return_routing) {
-    // Snapshot the full routing this (cache-routing) dispatch just wrote so a later replay
-    // dispatch + routing-handle combine (the training backward pass, which may run on a different
-    // op handle) can be driven entirely from data:
+    // Snapshot the full routing this cache-routing dispatch wrote so a later
+    // replay dispatch and routing-driven combine can be driven entirely from data:
     //   dest map (dispDestTokIdMap): flat (src_tok,k)->dest slot, read by replay and by combine.
     //   src map  (dispTokIdToSrcTokId): recv-slot->source token, read by combine's scatter-back.
     int idx = 3 + (weightsPtr ? 1 : 0) + (scalesPtr ? 1 : 0);
@@ -292,6 +309,9 @@ Error MoriCombineImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionary
   // received-token count, both snapshots from the forward dispatch. See LaunchCombine.
   auto has_weights = GetAttrOr<int32_t>(attrs, "has_weights", 0);
   auto has_routing = GetAttrOr<int32_t>(attrs, "has_routing", 0);
+  if (has_routing && h->config.kernelType != KernelType::IntraNode) {
+    return Error::InvalidArgument("JAX routing-driven combine currently supports only IntraNode");
+  }
   if (XLA_FFI_PREDICT_FALSE(input.dimensions().size() != 2)) {
     return Error::InvalidArgument("input must be a 2D tensor");
   }
@@ -332,11 +352,11 @@ Error MoriCombineImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionary
     //     out_weights->size_bytes(), // should this be input.size_bytes()?
     //     stream);
   }
-  mori::moe::LaunchCombine(*h, input.untyped_data(), weightsPtr,
-                           topk_ids.typed_data(),  // input.dimensions()[0],
-                           h->curRankNumToken, FFIType2HipType(input.element_type()), block_num,
-                           rdma_block_num, warp_per_block, h->config.useExternalInpBuffer ? 1 : 0,
-                           stream, hiddenDim, routingDestMap, totalRecv, routingSrcMap);
+  mori::moe::LaunchCombine(*h, input.untyped_data(), weightsPtr, topk_ids.typed_data(),
+                           topk_ids.dimensions()[0], FFIType2HipType(input.element_type()),
+                           block_num, rdma_block_num, warp_per_block,
+                           h->config.useExternalInpBuffer ? 1 : 0, stream, hiddenDim,
+                           routingDestMap, totalRecv, routingSrcMap);
 
   GpuCopy(out->untyped_data(), h->GetShmemCombineOutTokMemObj()->Get(), out->size_bytes(), stream);
   // {handle.config.maxNumInpTokenPerRank, handle.config.hiddenDim},
@@ -353,6 +373,17 @@ Error MoriCombineImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionary
 Error MoriResetImpl(hipStream_t stream, EpDispatchCombineHandle* h) {
   // XPUT("MoriResetImpl stream: %p", stream);
   h->LaunchReset(stream);
+  return Error::Success();
+}
+
+Error MoriBarrierImpl(hipStream_t stream, RemainingArgs args, RemainingRets rets) {
+  // The dependency operand orders this barrier after the producer in XLA. The
+  // scalar result, written after the stream-ordered device barrier, orders the
+  // next EP dispatch when passed back as its dependency operand.
+  (void)GetArg<AnyBuffer>(args, 0);
+  auto token = GetRet<BufferR0<S32>>(rets, 0);
+  mori::shmem::ShmemBarrierOnStream(stream);
+  HIP_RUNTIME_CHECK(hipMemsetAsync(token->untyped_data(), 0, sizeof(index_t), stream));
   return Error::Success();
 }
 
@@ -426,6 +457,9 @@ Error EpDispatchCombineImpl(hipStream_t stream, EpDispatchCombineState* state, D
   }
   if (attrs.contains("combine_op")) {
     return MoriCombineImpl(stream, &h, attrs, args, rets);
+  }
+  if (attrs.contains("barrier_op")) {
+    return MoriBarrierImpl(stream, args, rets);
   }
   if (attrs.contains("reset_op")) {
     return MoriResetImpl(stream, &h);

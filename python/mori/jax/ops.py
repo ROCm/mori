@@ -63,11 +63,27 @@ class EpDispatchCombineOp:
     def __init__(self, config: cpp.EpDispatchCombineConfig):
         self.config = config
 
-    def clone(self, **overrides):
-        cfg = cpp.EpDispatchCombineConfig(self.config)
-        for key, value in overrides.items():
-            setattr(cfg, key, value)
-        return EpDispatchCombineOp(cfg)
+    def _require_intranode_routing(self):
+        if (
+            self.config.kernel_type.value
+            != cpp.EpDispatchCombineKernelType.IntraNode.value
+        ):
+            raise NotImplementedError(
+                "JAX routing snapshot/replay currently supports only IntraNode; "
+                "the inter-node kernels require additional routing state"
+            )
+
+    def barrier(self, dependency):
+        """Run an all-PE MORI SHMEM barrier after ``dependency`` is ready."""
+        return jax.ffi.ffi_call(
+            "mori_ep",
+            jax.ShapeDtypeStruct((), jnp.int32),
+            has_side_effect=True,
+        )(
+            dependency,
+            ep_config=np.asarray(self.config.to_packed_array(), dtype=np.int32),
+            barrier_op=True,
+        )
 
     # output tuple (weights and scales could be None):
     # (out, out_indices, total_recv_token_num, out_weights (optional), out_scales (optional))
@@ -81,11 +97,26 @@ class EpDispatchCombineOp:
         has_side_effect: bool = False,
         return_routing: bool = False,
         routing=None,
+        total_recv=None,
+        dependency=None,
     ):
+        if routing is not None and return_routing:
+            raise ValueError(
+                "pass either `routing=` (replay) or `return_routing=True` "
+                "(new layout), not both"
+            )
+        if routing is not None or return_routing:
+            self._require_intranode_routing()
+        if routing is not None and total_recv is None:
+            raise ValueError("replay dispatch requires the matching `total_recv`")
+        if routing is None and total_recv is not None:
+            raise ValueError("`total_recv` is valid only with replay `routing`")
+
         n_tokens = self.config.max_num_tokens_to_recv()
         has_scales = scales is not None and self.config.scale_dim > 0
         has_weights = weights is not None
         has_routing = routing is not None
+        has_dependency = dependency is not None
         # Routing snapshot lengths (see the C++ FFI): the dest map has one entry per
         # (src token, top-k slot); the src map spans this rank's send/recv-slot capacity.
         dest_map_len = int(input.shape[0]) * self.config.num_experts_per_token
@@ -123,8 +154,12 @@ class EpDispatchCombineOp:
         if has_scales:
             args.append(scales)
         if has_routing:
-            # routing replay (dest-slot) map -- always the LAST input.
+            # Routing replay map and its matching receive count.
             args.append(routing)
+            args.append(total_recv)
+        if has_dependency:
+            # The FFI need not read this value; the operand creates the XLA edge.
+            args.append(dependency)
 
         output = jax.ffi.ffi_call("mori_ep", outputs, has_side_effect=has_side_effect)(
             *args,
@@ -134,6 +169,7 @@ class EpDispatchCombineOp:
             has_weights=np.int32(has_weights),
             has_routing=np.int32(has_routing),
             return_routing=np.int32(return_routing),
+            has_dependency=np.int32(has_dependency),
         )
         # Peel the optional routing snapshots (dest map, src map) off the end first.
         routing_out = None
@@ -173,10 +209,19 @@ class EpDispatchCombineOp:
     ):
         n_tokens = self.config.max_num_inp_token_per_rank
         has_weights = weights is not None
-        # Routing-handle mode: gather from a caller-owned dest map (and token count) instead of the
-        # op handle, which also skips combine's reset of the shared recv-count. Used by the training
-        # backward pass so the forward combine does not race a sibling backward dispatch.
+        # Routing mode gathers from caller-owned maps/count rather than handle state
+        # and skips resetting the handle's shared receive count.
         has_routing = routing is not None
+        if has_routing:
+            self._require_intranode_routing()
+            if total_recv is None or src_map is None:
+                raise ValueError(
+                    "combine routing mode requires `total_recv` and `src_map`"
+                )
+        elif total_recv is not None or src_map is not None:
+            raise ValueError(
+                "`total_recv` and `src_map` are valid only with combine `routing`"
+            )
         outputs = [
             jax.ShapeDtypeStruct((n_tokens, self.config.hidden_dim), input.dtype)
         ]
@@ -192,7 +237,6 @@ class EpDispatchCombineOp:
             args.append(weights)
         if has_routing:
             # routing dest map, matching total-recv scalar, then src map -- always last.
-            assert src_map is not None, "combine routing mode requires src_map"
             args.append(routing)
             args.append(total_recv)
             args.append(src_map)

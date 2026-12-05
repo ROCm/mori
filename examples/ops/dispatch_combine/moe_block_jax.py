@@ -63,11 +63,11 @@ replays it (``routing=``/``src_map=``/``total_recv=``) to reproduce the exact
 slots. Passing the routing back as data also makes the backward depend on a
 forward output, so XLA runs the forward first.
 
-The backward dispatch/combine run on a *second* handle (``op_bwd``): the v1
-IntraNode kernel's per-handle signal/barrier buffers are meant for one
-dispatch->combine pair at a time, so a separate handle keeps the forward and
-backward pairs on disjoint buffers and race-free. JAX differentiates the
-per-expert SwiGLU and ``num_recv`` masking in between via ``jax.vjp``.
+The v1 IntraNode kernel's per-handle buffers are meant for one
+dispatch->combine pair at a time. Stream-ordered MORI SHMEM barriers separate
+the forward and backward pairs across all ranks, allowing both to safely reuse
+one handle. JAX differentiates the per-expert SwiGLU and ``num_recv`` masking
+in between via ``jax.vjp``.
 
 MORI bakes the rank into the FFI config as a static attribute, so it needs one
 GPU per process and ``jax.distributed`` + ``mori.jax.shmem_init_attr``. This
@@ -148,12 +148,6 @@ def run_moe_block(
     )
     config = mori.cpp.EpDispatchCombineConfig(**config_kwargs)
     op = mori.jax.EpDispatchCombineOp(config)
-
-    # A SECOND handle used only by the backward (see the module docstring). Identical
-    # config except ``block_num``, which differs purely to key a distinct cached handle
-    # so the forward and backward dispatch/combine pairs use disjoint buffers. The
-    # backward is fully routing-data driven, so it needs no state from the forward handle.
-    op_bwd = op.clone(block_num=79)
 
     # Upper bound on tokens this rank can receive after dispatch. Dispatch
     # outputs are always padded to this fixed size (shape-stable under jit);
@@ -243,16 +237,31 @@ def run_moe_block(
 
     @jax.custom_vjp
     def mori_moe_ep(x, topk_w, w_gate, w_up, w_down):
-        disp_out, disp_idx, num_recv, disp_w, _ = op.dispatch(x, topk_w, None, topk_idx)
+        entry = op.barrier(x)
+        disp_out, disp_idx, num_recv, disp_w, _ = op.dispatch(
+            x,
+            topk_w,
+            None,
+            topk_idx,
+            has_side_effect=True,
+            dependency=entry,
+        )
         y = _expert_stage(disp_out, disp_w, disp_idx, num_recv, w_gate, w_up, w_down)
-        out, _ = op.combine(y, None, topk_idx)
+        out, _ = op.combine(y, None, topk_idx, has_side_effect=True)
         return out
 
     def _mori_moe_ep_fwd(x, topk_w, w_gate, w_up, w_down):
         # Forward dispatch -> experts -> combine on ``op``, capturing the dispatch
         # routing (dest map + src map + recv count) for the backward to replay.
+        entry = op.barrier(x)
         disp_out, disp_idx, num_recv, disp_w, _, routing = op.dispatch(
-            x, topk_w, None, topk_idx, return_routing=True
+            x,
+            topk_w,
+            None,
+            topk_idx,
+            has_side_effect=True,
+            return_routing=True,
+            dependency=entry,
         )
         dest_map, src_map = routing
 
@@ -262,22 +271,31 @@ def run_moe_block(
             return _expert_stage(do, dw, disp_idx, num_recv, wg, wu, wd)
 
         y, experts_vjp = jax.vjp(experts, disp_out, disp_w, w_gate, w_up, w_down)
-        out, _ = op.combine(y, None, topk_idx)
-        return out, (experts_vjp, dest_map, src_map, num_recv)
+        out, _ = op.combine(y, None, topk_idx, has_side_effect=True)
+        backward_ready = op.barrier(out)
+        return out, (experts_vjp, dest_map, src_map, num_recv, backward_ready)
 
     def _mori_moe_ep_bwd(res, g_out):
-        experts_vjp, dest_map, src_map, num_recv = res
-        # Runs on the SEPARATE ``op_bwd`` handle, driven by the captured routing.
+        experts_vjp, dest_map, src_map, num_recv, backward_ready = res
+        # Reuse the forward handle after every rank has completed forward combine.
         # VJP(combine) == dispatch, replaying the forward dest-slot map.
-        g_y, _gi, _gn, _gw, _gs = op_bwd.dispatch(
-            g_out, None, None, topk_idx, routing=dest_map
+        g_y, _gi, _gn, _gw, _gs = op.dispatch(
+            g_out,
+            None,
+            None,
+            topk_idx,
+            has_side_effect=True,
+            routing=dest_map,
+            total_recv=num_recv,
+            dependency=backward_ready,
         )
         g_disp_out, g_disp_w, g_w_gate, g_w_up, g_w_down = experts_vjp(g_y)
         # VJP(dispatch) == combine (hidden -> g_x, weight -> g_topk_w), in routing mode.
-        g_x, g_topk_w = op_bwd.combine(
+        g_x, g_topk_w = op.combine(
             g_disp_out,
             g_disp_w,
             topk_idx,
+            has_side_effect=True,
             routing=dest_map,
             total_recv=num_recv,
             src_map=src_map,
@@ -288,9 +306,17 @@ def run_moe_block(
 
     # -- 3-5. Forward-only variant that also returns num_recv (for reporting) --
     def _mori_moe_impl(x, topk_idx, topk_w, w_gate, w_up, w_down):
-        disp_out, disp_idx, num_recv, disp_w, _ = op.dispatch(x, topk_w, None, topk_idx)
+        entry = op.barrier(x)
+        disp_out, disp_idx, num_recv, disp_w, _ = op.dispatch(
+            x,
+            topk_w,
+            None,
+            topk_idx,
+            has_side_effect=True,
+            dependency=entry,
+        )
         y = _expert_stage(disp_out, disp_w, disp_idx, num_recv, w_gate, w_up, w_down)
-        combine_out, _ = op.combine(y, None, topk_idx)
+        combine_out, _ = op.combine(y, None, topk_idx, has_side_effect=True)
         return combine_out, num_recv
 
     @jax.jit
@@ -316,7 +342,14 @@ def run_moe_block(
     # -- 6. Parity check ---------------------------------------------------
     diff = np.abs(mori_out - ref)
     tol = 2e-2 + 2e-2 * np.abs(ref)
-    n_bad = int(np.sum(diff > tol))
+    n_bad = int(
+        np.sum(
+            ~np.isfinite(mori_out)
+            | ~np.isfinite(ref)
+            | ~np.isfinite(diff)
+            | (diff > tol)
+        )
+    )
     max_abs = float(diff.max())
     print(
         f"rank {rank}: max_abs_diff={max_abs:.4e} mismatched_elems={n_bad}"
@@ -347,9 +380,10 @@ def run_moe_block(
     ref_grads = jax.jit(jax.grad(partial(_loss, reference_moe), argnums=grad_argnums))(
         x, topk_w, w_gate, w_up, w_down
     )
-    mori_grads = jax.jit(jax.grad(partial(_loss, mori_moe), argnums=grad_argnums))(
-        x, topk_w, w_gate, w_up, w_down
-    )
+    mori_grad_fn = jax.jit(jax.grad(partial(_loss, mori_moe), argnums=grad_argnums))
+    mori_grads = mori_grad_fn(x, topk_w, w_gate, w_up, w_down)
+    # A second invocation catches stale receive counts and missing pair boundaries.
+    mori_grads_repeat = mori_grad_fn(x, topk_w, w_gate, w_up, w_down)
 
     # ``x`` and ``topk_w`` are this rank's own tensors and this rank's loss only
     # depends on this rank's output tokens, so their gradients match the local
@@ -357,15 +391,26 @@ def run_moe_block(
     # bf16 backward accumulates more rounding error than the forward, so the
     # gradient check uses a looser absolute floor than the forward parity check.
     grad_failures = []
-    for name, ref_g, mori_g in (
-        ("grad_x", ref_grads[0], mori_grads[0]),
-        ("grad_topk_w", ref_grads[1], mori_grads[1]),
+    for name, ref_g, mori_g, repeat_g in (
+        ("grad_x", ref_grads[0], mori_grads[0], mori_grads_repeat[0]),
+        ("grad_topk_w", ref_grads[1], mori_grads[1], mori_grads_repeat[1]),
     ):
         ref_g = np.asarray(ref_g).astype(np.float32)
         mori_g = np.asarray(mori_g).astype(np.float32)
+        repeat_g = np.asarray(repeat_g).astype(np.float32)
         g_diff = np.abs(mori_g - ref_g)
         g_tol = 2e-1 + 3e-2 * np.abs(ref_g)
-        g_bad = int(np.sum(g_diff > g_tol))
+        repeat_diff = np.abs(repeat_g - mori_g)
+        g_bad = int(
+            np.sum(
+                ~np.isfinite(ref_g)
+                | ~np.isfinite(mori_g)
+                | ~np.isfinite(repeat_g)
+                | ~np.isfinite(g_diff)
+                | (g_diff > g_tol)
+                | (repeat_diff > g_tol)
+            )
+        )
         g_max = float(g_diff.max()) if g_diff.size else 0.0
         print(
             f"rank {rank}: {name:<12} max_abs_diff={g_max:.4e} "

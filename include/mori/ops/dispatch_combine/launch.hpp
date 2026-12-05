@@ -81,13 +81,12 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
                     void* indices, int64_t num_tokens, hipDataType dtype, int block_num = -1,
                     int rdma_block_num = -1, int warp_per_block = -1, hipStream_t stream = 0,
                     int hidden_dim = -1, bool replay_mode = false,
-                    index_t* replay_dest_map = nullptr);
+                    index_t* replay_dest_map = nullptr, index_t* replay_total_recv = nullptr);
 
 // Full combine: prepare input + launch kernel.
 // routing-handle mode (training backward): if routing_dest_map/routing_src_map/total_recv are
 // non-null, combine gathers using those caller-owned maps and count instead of the handle's cached
-// state, and skips the end-of-combine totalRecvTokenNum reset (which would otherwise race a sibling
-// backward dispatch repopulating that counter).
+// state, and skips the end-of-combine totalRecvTokenNum reset.
 void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, void* indices,
                    int64_t num_tokens, hipDataType dtype, int block_num = -1,
                    int rdma_block_num = -1, int warp_per_block = -1, int use_external_inp_buf = -1,

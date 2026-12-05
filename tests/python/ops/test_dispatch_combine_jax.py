@@ -570,6 +570,23 @@ def _run_ep_dispatch_combine(
     # -- main flow ---------------------------------------------------------
 
     op = mori.jax.EpDispatchCombineOp(config)
+    with pytest.raises(ValueError, match="either `routing=`"):
+        op.dispatch(
+            None,
+            None,
+            None,
+            None,
+            routing=object(),
+            return_routing=True,
+        )
+    with pytest.raises(ValueError, match="matching `total_recv`"):
+        op.dispatch(None, None, None, None, routing=object())
+    with pytest.raises(ValueError, match="requires `total_recv` and `src_map`"):
+        op.combine(None, None, None, routing=object())
+    if kernel_type_name != "IntraNode":
+        with pytest.raises(NotImplementedError, match="only IntraNode"):
+            op.dispatch(None, None, None, None, return_routing=True)
+
     random.seed(333 + rank)
     max_tokens = config.max_num_inp_token_per_rank
     num_tokens = int(random.randint(1, max_tokens + 1))

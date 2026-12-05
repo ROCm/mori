@@ -427,7 +427,7 @@ static void ensure_loaded() {
 void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights, void* scales,
                     void* indices, int64_t num_tokens, hipDataType dtype, int block_num,
                     int rdma_block_num, int warp_per_block, hipStream_t stream, int hidden_dim,
-                    bool replay_mode, index_t* replay_dest_map) {
+                    bool replay_mode, index_t* replay_dest_map, index_t* replay_total_recv) {
   ensure_loaded();
 
   handle.PrepareInference(dtype, input, nullptr, reinterpret_cast<float*>(weights),
@@ -446,6 +446,9 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
   // dispatch), replay from it directly instead of the handle's cached copy.
   if (replay_mode && replay_dest_map != nullptr) {
     args.dispDestTokIdMap = replay_dest_map;
+  }
+  if (replay_mode && replay_total_recv != nullptr) {
+    args.totalRecvTokenNum = replay_total_recv;
   }
   if (hidden_dim > 0) {
     args.config.hiddenDim = hidden_dim;

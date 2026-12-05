@@ -386,7 +386,6 @@ void RegisterMoriOps(py::module_& m) {
            py::arg("kernel_type") = mori::moe::KernelType::IntraNode, py::arg("gpu_per_node") = 8,
            py::arg("rdma_block_num") = 0, py::arg("num_qp_per_pe") = 1,
            py::arg("quant_type") = mori::moe::QuantType::None)
-      .def(pybind11::init<const mori::moe::EpDispatchCombineConfig&>(), py::arg("other"))
       .def_readwrite("rank", &mori::moe::EpDispatchCombineConfig::rank)
       .def_readwrite("world_size", &mori::moe::EpDispatchCombineConfig::worldSize)
       .def_readwrite("hidden_dim", &mori::moe::EpDispatchCombineConfig::hiddenDim)
