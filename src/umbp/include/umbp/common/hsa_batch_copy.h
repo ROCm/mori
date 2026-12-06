@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace mori::umbp {
 
@@ -105,10 +106,49 @@ inline bool HsaShapeEligible(size_t fragments, size_t bytes) {
 // devices with peer access both ways.  Reads the environment and nothing else.
 bool HsaBatchCopyAnyShape();
 
+// Relays.  A copy between two GPUs runs on the source's copy engine and is held
+// to the one link between the two devices (about 60 GB/s per direction on MI355X).
+// ROCr runs a batch on the engine of the op's src_agent, and nothing says that
+// agent must hold the memory: the copy engine of a third GPU reads the source and
+// writes the destination through its own links, with no staging buffer.  This
+// rests on how ROCr picks the copy agent (hsa_ext_amd.cpp, for a multi-entry
+// linear op with a GPU source: "D2D or D2H: use src GPU as the copy engine"), not
+// on anything the API documents; test_hbm_copy_hsa checks that it still holds.  Spread
+// over the source's engine and R relay GPUs, one copy goes over R + 1 links, up
+// to R + 1 times as fast (measured on MI355X, 6 relays: 4.6x for 2000 fragments
+// of 8448 B, 5.1x for 8000, 6.2x for 1600 of 41984 B, on an idle node).
+//
+// UMBP_HBM_COPY_HSA_RELAY names the relay GPUs: "all" (every GPU but the two the
+// copy is between), or a comma separated list of HIP device ordinals.  Unset, "",
+// "0", "off" and "false" mean no relays, which is the default.  The copy must be
+// worth it: UMBP_HBM_COPY_HSA_RELAY_MIN_BYTES (default 1 MiB, where it is already
+// about 2x faster; below 0.2 MB it is level with the direct copy) is the smallest
+// batch that is sent through relays.  Both are read once.
+//
+// A relay's engine reads and writes the pool memory through the relay GPU's own
+// page tables.  Without peer access from the relay to both devices, in both
+// directions, the GPU faults and ROCr ends the process: the caller passes only
+// relays it has enabled peer access for (HbmCopyEngine does, with the check it
+// makes for the source and destination).  hipMalloc memory and memory opened with
+// hipIpcOpenMemHandle both work this way once peer access is on (checked on
+// MI355X); other kinds of memory have not been tried.
+//
+// The configured relays for a batch of `bytes` between two GPUs, never `src_device`
+// or `dst_device`: empty for a host side, for the same device, for a batch below
+// the minimum, with relays off, or with the batch copy not enabled.
+std::vector<int> HsaBatchRelayCandidates(int src_device, int dst_device, size_t bytes);
+
 // Blocks until every fragment has landed.  `src_device` / `dst_device` are HIP
 // device ordinals, or -1 for host memory.  Fragments must not overlap.
+// `relay_devices` (GPU -> GPU only): the fragments are shared out evenly, in
+// order, between the source's engine and these GPUs' engines.  See the note on
+// relays above for what each of them must be able to reach.
 HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,
-                           size_t count, std::string* error);
+                           size_t count, std::string* error,
+                           const std::vector<int>& relay_devices = {});
+
+// Batches that went through at least one relay, so far; for tests.
+uint64_t HsaBatchRelayCount();
 
 // Batches completed so far; for tests.
 uint64_t HsaBatchCopyCount();
