@@ -1757,29 +1757,33 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
 //                 in order, wait for the tile from every peer, add the piece of this rank's
 //                 input and of the peers' copies (CclTdmArSumPiece) and store the sum in res4.
 //   gatherOff     with a kind and srcStride chunk4: the all-reduce in two transfers, res4 the
-//                 whole result. A warp takes units of this rank's chunk, a few in a round: it
-//                 sums the pieces of a unit as above into that chunk of res4 and sends the
-//                 sums to every peer's landing memory at gatherOff, the third half. Then it
-//                 raises a word for the round on every peer, one of words 8 to 15 of the slots
-//                 of this rank, waits for the same word from each, whose same warp sent the
-//                 same units of its chunk, and copies those into res4. A unit is a whole tile,
-//                 loaded back and sent at once, when there are tiles enough for every warp; with
-//                 fewer it is a single piece, sent out of LDS, and only so many warps of a block
-//                 work as give every block a unit: a warp alone is slow on a tile, and a block
-//                 no faster with more warps than it has work for. Units next to each other land
-//                 together, so they go to different blocks. In place
-//                 is safe: a piece of a chunk is written only once every rank has sent its copy
-//                 of it. A rank ends a call only after every peer has sent it all its sums, so
-//                 after its own tiles of that call were read: the third half needs no pair.
-//                 With `direct` every rank's res4 is registered and reached through
-//                 outputMemObj: the sums go straight into the peers' results, which then
-//                 copy nothing and only wait for the words.
+//                 whole result. A unit is a whole tile of this rank's chunk when there are
+//                 tiles enough for every warp, else a single piece. The units of a block are
+//                 every sumGrid-th one, on every rank, taken in order by its warps from a
+//                 counter in `done`. A warp sums the pieces of a unit into that chunk of res4
+//                 (CclTdmArSumUnit), loads the tile back and sends it to every peer; a single
+//                 piece goes out of LDS.
+//                   With `direct` every rank's res4 is registered and reached through
+//                 outputMemObj: the sums go straight into the peers' results. A warp that
+//                 transfers leaves its tile of LDS, once it is through, to the warp that sums
+//                 on its channel, which from then on gathers the sums of a unit there and
+//                 sends them from it while it loads the next unit: no store of a piece and no
+//                 load back. The last warp of a block to end tells every peer in word 7 of
+//                 slot (myPe, block), and the call ends on the same word of each.
+//                   Otherwise the sums go to the peers' landing memory at gatherOff, the third
+//                 half; the warps that transfer take units as well once they are through; and
+//                 a warp raises a word for its unit on every peer (words 8 to 15 of the slots
+//                 of this rank, two words a slot for tiles), waits for the same word from each
+//                 and copies their sums of the unit into res4.
+//                   In place is safe: a piece of a chunk is written only once every rank has
+//                 sent its copy of it. A rank ends a call only after every peer has sent it all
+//                 its sums, so after its own tiles of that call were read: the third half needs
+//                 no pair.
 //   res4 may otherwise overlap what this rank sends only with ownDone set, the words of sync in
 // which this rank's transfer blocks leave the call number when they are through: the other
 // blocks then start after them. That is this rank's business alone; its peers run as ever.
 //   The landing memory is the output transit buffer, or the scratch the handle registered
 // (landMemObj); the words are always in the output transit buffer.
-constexpr uint32_t kCclTdmWideBatch = 16;
 // 128 MiB a rank sends every peer: 512 MiB a rank with four ranks.
 constexpr uint32_t kCclTdmWideOnceMinElems = 32U << 20;
 __device__ __forceinline__ void CclTdmWide(
@@ -1936,10 +1940,17 @@ __device__ __forceinline__ void CclTdmWide(
     if (warpId == 0) {
       while (told != mine) tell();
     }
-    return;
+    // Through with its tiles in the all-reduce in two transfers: with `direct` the warp leaves
+    // its tile of LDS to the warp that sums on its channel, and says so in `done`; otherwise
+    // it takes units like the warps that sum, unless those wait for this rank's transfer.
+    if (gatherOff == 0) return;
+    if (direct && laneId == 0) {
+      __atomic_store_n(done + warpsPerBlock + 3 + warpId, 1u, __ATOMIC_RELAXED);
+    }
+    if (direct || ownDone != nullptr) return;
   }
 
-  if (ownDone != nullptr && laneId == 0) {
+  if (sums && ownDone != nullptr && laneId == 0) {
     for (uint32_t b = 0; b < grid; ++b) {
       CclTdmA2aWaitLocal(ownDone + b, call, myPe, "this rank's transfer blocks");
     }
@@ -1996,18 +2007,13 @@ __device__ __forceinline__ void CclTdmWide(
     const uint32_t pieces = (tileElems + slot - 1) / slot;
     const uint32_t span = 2 * tiles >= sumGrid * warpsPerBlock ? pieces : 1;
     const uint32_t units = tiles * pieces / span;
-    uint32_t group = (units + sumGrid - 1) / sumGrid;
-    if (group > warpsPerBlock) group = warpsPerBlock;
-    const uint32_t stride = sumGrid * group;
-    uint32_t batch = (units + stride - 1) / stride;
-    // Whole tiles that the peers do not write straight into the results go one a round: a
-    // rank copies the peers' sums of a round only after their word, all of them at once, and
-    // with several tiles a round that copy is what the call ends on.
-    uint32_t most = kCclTdmWideBatch;
-    if (span != 1) most = direct && kCclTdmWideBatch > span ? kCclTdmWideBatch / span : 1;
-    if (batch > most) batch = most;
-    const uint32_t mineFirst = static_cast<uint32_t>(warpId) * sumGrid + (blk - grid);
-    const uint32_t take = static_cast<uint32_t>(warpId) < group ? batch : 0;
+    // The units of a block are every sumGrid-th one, on every rank, and its warps take them in
+    // order from a counter in `done`: the warps that sum from the start, those that transfer
+    // once they are through, so that neither kind is out of work while the other has some.
+    const uint32_t b = sums ? blk - grid : blk;
+    const uint32_t workers = direct || ownDone != nullptr ? warpsPerBlock : 2 * warpsPerBlock;
+    unsigned* const next = done + warpsPerBlock + 1;
+    unsigned* const out = next + 1;
     // The elements of piece q of this rank's chunk, 0 past the end, and where they start.
     auto piece = [&](uint32_t q, uint32_t& at) {
       const uint32_t off = q / pieces * tileElems;
@@ -2043,17 +2049,43 @@ __device__ __forceinline__ void CclTdmWide(
       }
       return lanes;
     };
-    for (uint32_t r = 0; take != 0 && r * batch * stride < units; ++r) {
-      bool lanesStored = false;
-      for (uint32_t j = 0; j < take; ++j) {
-        const uint32_t u = (r * batch + j) * stride + mineFirst;
-        uint32_t at0 = 0;
-        const uint32_t n = unit(u, at0);
-        if (n == 0) continue;
-        if (peerLane) landed(static_cast<uint32_t>(laneId), u * span / pieces);
-        if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
-          __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    // The tile of the warp that transfers on this warp's channel, this warp's once that one is
+    // through (`wide`).
+    uint32_t* const pair = ldsTile - warpsPerBlock * tileElems;
+    bool wide = false;
+    for (;;) {
+      unsigned j32 = 0;
+      if (laneId == 0) j32 = atomicAdd(next, 1u);
+      const uint32_t u = b + sumGrid * __shfl(j32, 0);
+      if (u >= units) break;
+      uint32_t at0 = 0;
+      const uint32_t n = unit(u, at0);
+      if (n == 0) continue;
+      if (direct && !wide) {
+        unsigned idle32 = 0;
+        if (laneId == 0) {
+          idle32 = __atomic_load_n(done + warpsPerBlock + 3 + warpId, __ATOMIC_RELAXED);
         }
+        wide = __shfl(idle32, 0) != 0;
+      }
+      if (peerLane) landed(static_cast<uint32_t>(laneId), u * span / pieces);
+      if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      }
+      bool lanesStored = false;
+      const bool whole =
+          span != 1 && CclTdmArSumUnitFits(land, region, at0, n, slot, mine + at0, waveSize);
+      if (whole && wide) {
+        CclTdmArSumUnit(own, land, region, me, np, at0, n, slot, ldsTile, kind, laneId, waveSize,
+                        mine + at0, pair);
+        CclTdmArStoreTile(mine + at0, pair, n, false, laneId, waveSize);
+        if (send(pair, at0, n)) __threadfence_system();
+        continue;
+      }
+      if (whole) {
+        CclTdmArSumUnit(own, land, region, me, np, at0, n, slot, ldsTile, kind, laneId, waveSize,
+                        mine + at0, nullptr);
+      } else {
         for (uint32_t q = 0; q < span; ++q) {
           uint32_t at = 0;
           const uint32_t m = piece(u * span + q, at);
@@ -2064,23 +2096,24 @@ __device__ __forceinline__ void CclTdmWide(
           if (span == 1) lanesStored = send(sum, at, m) || lanesStored;
           __builtin_amdgcn_s_wait_tensorcnt(0);
         }
-        if (span != 1) {
-          // A whole tile goes out at once: the lanes' stores of its sums are read back.
-          __threadfence();
-          CclTdmWideLoad(ldsTile, mine + at0, n, laneId, waveSize);
-          __builtin_amdgcn_s_wait_tensorcnt(0);
-          asm volatile("s_wait_dscnt 0x0" ::: "memory");
-          lanesStored = send(ldsTile, at0, n) || lanesStored;
-          __builtin_amdgcn_s_wait_tensorcnt(0);
-        }
+      }
+      if (span != 1) {
+        // A whole tile goes out at once, read back; so are what stores of its sums the lanes made.
+        if (!whole) __threadfence();
+        CclTdmWideLoad(ldsTile, mine + at0, n, laneId, waveSize);
+        __builtin_amdgcn_s_wait_tensorcnt(0);
+        asm volatile("s_wait_dscnt 0x0" ::: "memory");
+        lanesStored = send(ldsTile, at0, n) || lanesStored;
+        __builtin_amdgcn_s_wait_tensorcnt(0);
       }
       if (lanesStored) __threadfence_system();
+      if (direct) continue;
+      // The peers' sums of the unit are copied after their word for it: words 8 to 15 of the
+      // slots of a rank, or two words a slot, a 128-byte line each, for whole tiles.
       __atomic_signal_fence(__ATOMIC_SEQ_CST);
       if (peerLane) {
-        const uint32_t round = r * stride + mineFirst;
-        // Whole tiles are few enough for two words a slot, a 128-byte line each.
-        const uint32_t slotWord = span != 1 ? round / 2 * kCclTdmA2aWordGap + 8 + round % 2 * 16
-                                            : round / 8 * kCclTdmA2aWordGap + 8 + round % 8;
+        const uint32_t slotWord = span != 1 ? u / 2 * kCclTdmA2aWordGap + 8 + u % 2 * 16
+                                            : u / 8 * kCclTdmA2aWordGap + 8 + u % 8;
         uint64_t* const word =
             reinterpret_cast<uint64_t*>(
                 reinterpret_cast<uint32_t*>(outputTransitMemObj->GetAs<uint8_t*>(laneId)) +
@@ -2094,31 +2127,44 @@ __device__ __forceinline__ void CclTdmWide(
       if (CclTdmA2aLanesRead(chunk4, res4, region, np)) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
       }
-      for (uint32_t j = 0; !direct && j < take; ++j) {
-        uint32_t at = 0;
-        const uint32_t n = unit((r * batch + j) * stride + mineFirst, at);
-        if (n == 0) continue;
-        if (span != 1) {
-          for (uint32_t k = 1; k < np; ++k) {
-            const uint32_t s = (me + k) % np;
-            CclTdmA2aWarpCopy(res4 + s * chunk4 + at, got + s * region + at, n, ldsTile, laneId,
-                              waveSize);
-          }
-          continue;
-        }
-        // The pieces of all the peers fit the tile, which holds a piece of every rank.
+      if (span != 1) {
         for (uint32_t k = 1; k < np; ++k) {
-          CclTdmWideLoad(ldsTile + (k - 1) * slot, got + (me + k) % np * region + at, n, laneId,
-                         waveSize);
+          const uint32_t s = (me + k) % np;
+          CclTdmA2aWarpCopy(res4 + s * chunk4 + at0, got + s * region + at0, n, ldsTile, laneId,
+                            waveSize);
         }
-        __builtin_amdgcn_s_wait_tensorcnt(0);
-        asm volatile("s_wait_dscnt 0x0" ::: "memory");
-        for (uint32_t k = 1; k < np; ++k) {
-          CclTdmArStoreTile(res4 + (me + k) % np * chunk4 + at, ldsTile + (k - 1) * slot, n, false,
-                            laneId, waveSize);
-        }
-        __builtin_amdgcn_s_wait_tensorcnt(0);
+        continue;
       }
+      // The pieces of all the peers fit the tile, which holds a piece of every rank.
+      for (uint32_t k = 1; k < np; ++k) {
+        CclTdmWideLoad(ldsTile + (k - 1) * slot, got + (me + k) % np * region + at0, n, laneId,
+                       waveSize);
+      }
+      __builtin_amdgcn_s_wait_tensorcnt(0);
+      asm volatile("s_wait_dscnt 0x0" ::: "memory");
+      for (uint32_t k = 1; k < np; ++k) {
+        CclTdmArStoreTile(res4 + (me + k) % np * chunk4 + at0, ldsTile + (k - 1) * slot, n, false,
+                          laneId, waveSize);
+      }
+      __builtin_amdgcn_s_wait_tensorcnt(0);
+    }
+    __builtin_amdgcn_s_wait_tensorcnt(0);
+    if (!direct) return;
+    // The peers wrote their sums straight into this rank's result: the last warp of a block to
+    // be through tells every peer so in word 7 of slot (myPe, block), and the call ends on the
+    // same word of each peer.
+    unsigned last32 = 0;
+    if (laneId == 0) last32 = atomicAdd(out, 1u) + 1u == workers ? 1u : 0u;
+    if (__shfl(last32, 0) != 0 && peerLane) {
+      uint64_t* const word =
+          reinterpret_cast<uint64_t*>(
+              reinterpret_cast<uint32_t*>(outputTransitMemObj->GetAs<uint8_t*>(laneId)) +
+              wordsElems) +
+          (me * tileStride + b) * kCclTdmA2aWordGap + 7;
+      __scoped_atomic_store_n(word, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+      CclTdmA2aWaitPeer(
+          words + (static_cast<uint32_t>(laneId) * tileStride + b) * kCclTdmA2aWordGap + 7, call,
+          myPe, laneId);
     }
     return;
   }

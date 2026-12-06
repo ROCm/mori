@@ -169,11 +169,11 @@ _TDM_WIDE_SCATTER_LINES_MAX_BYTES = 4 * 1024 * 1024
 # one with a warp that sums.
 _TDM_WIDE_THREADS = 16 * _TDM_WAVE_SIZE
 _TDM_WIDE_TILE_ROWS = 16
-# The all-reduce in two transfers takes that kernel from _TDM_WIDE_FUSE_MIN_BYTES a rank,
-# as lines (CclTdmWideReduceLines), up to _TDM_WIDE_FUSE_LINES_MAX_BYTES, and from
-# _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES a rank once the handle has registered outputs, into
-# which the sums then go straight. Any other call is a reduce-scatter and an all-gather
-# after it, which are faster.
+# The all-reduce in two transfers takes that kernel from _TDM_WIDE_FUSE_MIN_BYTES a rank:
+# as lines (CclTdmWideReduceLines) up to _TDM_WIDE_FUSE_LINES_MAX_BYTES, and as tiles from
+# _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES a rank on, the sums going straight into the outputs
+# the ranks registered. Between the two a reduce-scatter and an all-gather after it are
+# faster.
 _TDM_WIDE_FUSE_MIN_BYTES = 4 * 1024 * 1024
 _TDM_WIDE_FUSE_LINES_MAX_BYTES = 32 * 1024 * 1024
 # Must equal MORI_CCL_TDM_A2A_SYNC_WORDS: a slot per block, the go word, the
@@ -658,10 +658,7 @@ class All2allSdma:
             and nbytes >= _TDM_WIDE_FUSE_MIN_BYTES
             and (
                 nbytes < _TDM_WIDE_FUSE_LINES_MAX_BYTES
-                or (
-                    nbytes >= _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
-                    and self._tdm_reg_count > 0
-                )
+                or nbytes >= _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
             )
         )
 
@@ -1864,9 +1861,12 @@ class _AllreduceTdm:
     that, where a warp adds a tile while the other warps of its block keep
     sending.
 
-    Larger buffers of those types take two kernels: a reduce-scatter that leaves
-    each rank the sum of its own chunk (All2allSdma with _reduce and _scatter) and
-    an all-gather of that chunk.
+    Larger buffers of those types take both transfers and the sums in one kernel
+    (All2allSdma.fuses), the sums straight into the outputs when the ranks have
+    registered them. A handle that cannot (fuse_ready), and the sizes between the
+    lines and the tiles of that kernel, run two kernels: a
+    reduce-scatter that leaves each rank the sum of its own chunk (All2allSdma with
+    _reduce and _scatter) and an all-gather of that chunk.
 
     Other element types, and in-place calls small enough for LL128 lines, run
     the transfers and a sum between them as separate kernels on the caller's
