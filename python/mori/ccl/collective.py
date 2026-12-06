@@ -170,12 +170,9 @@ _TDM_WIDE_SCATTER_LINES_MAX_BYTES = 4 * 1024 * 1024
 _TDM_WIDE_THREADS = 16 * _TDM_WAVE_SIZE
 _TDM_WIDE_TILE_ROWS = 16
 # The all-reduce in two transfers takes that kernel from _TDM_WIDE_FUSE_MIN_BYTES a rank:
-# as lines (CclTdmWideReduceLines) up to _TDM_WIDE_FUSE_LINES_MAX_BYTES, and as tiles from
-# _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES a rank on, the sums going straight into the outputs
-# the ranks registered. Between the two a reduce-scatter and an all-gather after it are
-# faster.
+# as lines (CclTdmWideReduceLines) below _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES a rank, as
+# tiles from there on, the sums going straight into the outputs the ranks registered.
 _TDM_WIDE_FUSE_MIN_BYTES = 4 * 1024 * 1024
-_TDM_WIDE_FUSE_LINES_MAX_BYTES = 32 * 1024 * 1024
 # Must equal MORI_CCL_TDM_A2A_SYNC_WORDS: a slot per block, the go word, the
 # two masks of the registered-output handshake, the counter of its push and the
 # ranks whose scratch is reached.
@@ -653,14 +650,7 @@ class All2allSdma:
     def fuses(self, count: int) -> bool:
         """Whether a call of such a handle is large enough to gain by it."""
         nbytes = count * self.npes * 4
-        return (
-            self.fuse_ready()
-            and nbytes >= _TDM_WIDE_FUSE_MIN_BYTES
-            and (
-                nbytes < _TDM_WIDE_FUSE_LINES_MAX_BYTES
-                or nbytes >= _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES
-            )
-        )
+        return self.fuse_ready() and nbytes >= _TDM_WIDE_FUSE_MIN_BYTES
 
     def _launch_tdm(
         self, args, input_ptr: int, output_ptr: int, count: int, s: int
@@ -1863,8 +1853,7 @@ class _AllreduceTdm:
 
     Larger buffers of those types take both transfers and the sums in one kernel
     (All2allSdma.fuses), the sums straight into the outputs when the ranks have
-    registered them. A handle that cannot (fuse_ready), and the sizes between the
-    lines and the tiles of that kernel, run two kernels: a
+    registered them. A handle that cannot (fuse_ready) runs two kernels: a
     reduce-scatter that leaves each rank the sum of its own chunk (All2allSdma with
     _reduce and _scatter) and an all-gather of that chunk.
 

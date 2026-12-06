@@ -1525,22 +1525,26 @@ __device__ __forceinline__ void CclTdmWideGatherLines(
 //   Transfer blocks: a warp packs a tile of whole lines of the chunk for a rank and stores it at
 // myPe * lineRegion of the half of that rank's scratch the call number selects.
 //   The other blocks: a warp takes a piece of this rank's chunk, as many lines as an area
-// holds. Its LDS is five areas of lines. It loads the
-// piece of every peer as it landed, lines and all, and packs this rank's own into the same
-// form; the lanes add area to area, stamp slots included, which costs nothing and keeps the
-// loop the plain one. The sum is written twice: once to be stamped and sent to every peer as it
-// is, at the third half of their scratch, and once to have the two elements put back behind
-// each row and be stored into this rank's chunk of res4. The peers' sums of the same piece then
+// holds, the pieces of a block in order from the counter `next` in LDS. Its LDS is an area of
+// lines a rank, and with `early` one more. It loads the piece of every peer as it landed, lines
+// and all, and packs this rank's own into the same form; the lanes add area to area, stamp slots
+// included, which costs nothing and keeps the loop the plain one. The sum is stamped and sent to
+// every peer as it is, at the third half of their scratch. For this rank's chunk of res4 it has
+// the two elements put back behind each row: with `early` a second copy of it, in the last area,
+// while the first is on its way; else the same copy, once the peers' sums have landed. Those
 // land in the three areas the peers' data was in, are checked and stored into res4 the same way.
+//   With more pieces than warps that sum, a warp of a transfer block takes pieces as well once
+// its tiles are out, unless ownDone is set: no warp is then idle while pieces wait.
 //   In place is safe as in CclTdmWide: a piece of a chunk is written only once every rank has
 // sent its lines of it. ownDone as there. The caller has checked that a half holds npes regions
 // of lineRegion elements and that the areas hold a line more than a row.
-__device__ __forceinline__ void CclTdmWideReduceLines(
+__device__ __forceinline__ void CclTdmWideReduceLinesAs(
     int myPe, int npes, const uint32_t* src4, uint32_t* res4,
     const application::SymmMemObjPtr& landMemObj, uint32_t chunk4, uint64_t call,
     uint32_t halfElems, uint32_t lineRegion, uint32_t grid, uint32_t sumGrid, uint32_t blk,
     bool sums, int warpId, uint32_t warpsPerBlock, uint32_t* ldsTile, uint32_t ldsWarp, int laneId,
-    int waveSize, int kind, const uint64_t* ownDone, bool gather, uint32_t srcStride) {
+    int waveSize, int kind, const uint64_t* ownDone, bool gather, uint32_t srcStride,
+    unsigned* next, bool early) {
   const uint32_t np = static_cast<uint32_t>(npes);
   const uint32_t me = static_cast<uint32_t>(myPe);
   const uint32_t peers = np - 1;
@@ -1589,10 +1593,12 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
       CclTdmA2aStoreLines(dst, ldsTile, lines, laneId, waveSize);
       __builtin_amdgcn_s_wait_tensorcnt(0);
     }
-    return;
+    // Its tiles out, a warp that transfers takes pieces like the others (below), unless those
+    // wait for this rank's transfer, which ends with this warp.
+    if (ownDone != nullptr) return;
   }
 
-  if (ownDone != nullptr && laneId == 0) {
+  if (sums && ownDone != nullptr && laneId == 0) {
     for (uint32_t b = 0; b < grid; ++b) {
       CclTdmA2aWaitLocal(ownDone + b, call, myPe, "this rank's transfer blocks");
     }
@@ -1600,25 +1606,29 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
   // A piece is as many lines, in whole rows, as give every warp of these blocks one piece, which
   // measures fastest: small pieces, but no more of them than warps. No fewer than one row, two
   // for an all-reduce, whose pieces cross the link twice; no more than two rows, or what the
-  // areas of an all-reduce hold: one a rank and one for the sum it both sends and keeps.
+  // areas of an all-reduce hold: one a rank, and with `early` one for the copy of the sum it keeps.
   const uint32_t sumWarps = sumGrid * warpsPerBlock;
   const uint32_t minLines = gather ? 2 * perRow : perRow;
   const uint32_t maxLines =
-      gather ? ldsWarp / kCclLineElems / (np + 1) / perRow * perRow : 2 * perRow;
+      gather ? ldsWarp / kCclLineElems / (early ? np + 1 : np) / perRow * perRow : 2 * perRow;
   uint32_t areaLines = ((chunkLines + sumWarps - 1) / sumWarps + perRow - 1) / perRow * perRow;
   if (areaLines < minLines) areaLines = minLines;
   if (areaLines > maxLines) areaLines = maxLines;
   const uint32_t area = areaLines * kCclLineElems;
   const uint32_t step = areaLines;
   const uint32_t pieces = (chunkLines + step - 1) / step;
-  const uint32_t stride = sumGrid * warpsPerBlock;
+  // With a piece a warp at most, the warps that sum have one each and the others none.
+  const bool one = pieces <= sumWarps;
+  if (!sums && one) return;
   const uint32_t* const own = src4 + me * srcStride;
   uint32_t* const mine = gather ? res4 + me * chunk4 : res4;
   const uint32_t* const scratch = reinterpret_cast<const uint32_t*>(landMemObj->localPtr);
   const uint32_t* const land = scratch + half;
   const uint32_t* const got = scratch + 2 * halfElems;
   uint32_t* const sent = ldsTile + me * area;
-  uint32_t* const kept = gather ? ldsTile + np * area : sent;
+  // Pieces small enough leave an area for a second copy of the sum, which goes into this rank's
+  // chunk while the first is on its way to the peers; larger ones wait for the peers' areas.
+  uint32_t* const kept = early ? ldsTile + np * area : sent;
   const bool peerLane = laneId < npes && laneId != myPe;
   const uint32_t rowE = static_cast<uint32_t>(waveSize) * 4;
 
@@ -1680,8 +1690,15 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
     }
   };
 
-  for (uint32_t q = static_cast<uint32_t>(warpId) * sumGrid + (blk - grid); q < pieces;
-       q += stride) {
+  // Else the pieces of a block are every sumGrid-th one, taken in order from a counter in LDS.
+  for (uint32_t taken = 0;; ++taken) {
+    uint32_t q = taken == 0 ? static_cast<uint32_t>(warpId) * sumGrid + (blk - grid) : pieces;
+    if (!one) {
+      unsigned j32 = 0;
+      if (laneId == 0) j32 = atomicAdd(next, 1u);
+      q = (sums ? blk - grid : blk) + sumGrid * __shfl(j32, 0);
+    }
+    if (q >= pieces) break;
     const uint32_t line0 = q * step;
     const uint32_t lines = chunkLines - line0 < areaLines ? chunkLines - line0 : areaLines;
     const uint32_t off = line0 * kCclLineData;
@@ -1696,18 +1713,36 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
     } else {
       CclTdmA2aPackLines(own + off, n, stamp, sent, laneId, waveSize);
     }
-    for (uint32_t e = static_cast<uint32_t>(laneId) * 4; e < lines * kCclLineElems; e += rowE) {
-      uint4 v = *reinterpret_cast<const uint4*>(sent + e);
-      for (uint32_t s = 0; s < np; ++s) {
-        if (s == me) continue;
-        v = CclArAdd4(v, *reinterpret_cast<const uint4*>(ldsTile + s * area + e), kind);
+    // Two rows at a time, rank by rank, so that the reads of a rank go out together; the areas
+    // are whole pairs of rows. A loop for each of `early`: a branch in it would hold up the reads.
+    auto add = [&](bool both) {
+      for (uint32_t e = static_cast<uint32_t>(laneId) * 4; e < lines * kCclLineElems;
+           e += 2 * rowE) {
+        uint4 v0 = *reinterpret_cast<const uint4*>(sent + e);
+        uint4 v1 = *reinterpret_cast<const uint4*>(sent + e + rowE);
+        for (uint32_t s = 0; s < np; ++s) {
+          if (s == me) continue;
+          const uint4 t0 = *reinterpret_cast<const uint4*>(ldsTile + s * area + e);
+          const uint4 t1 = *reinterpret_cast<const uint4*>(ldsTile + s * area + e + rowE);
+          v0 = CclArAdd4(v0, t0, kind);
+          v1 = CclArAdd4(v1, t1, kind);
+        }
+        *reinterpret_cast<uint4*>(sent + e) = v0;
+        *reinterpret_cast<uint4*>(sent + e + rowE) = v1;
+        if (both) {
+          *reinterpret_cast<uint4*>(kept + e) = v0;
+          *reinterpret_cast<uint4*>(kept + e + rowE) = v1;
+        }
       }
-      *reinterpret_cast<uint4*>(sent + e) = v;
-      if (gather) *reinterpret_cast<uint4*>(kept + e) = v;
+    };
+    if (early) {
+      add(true);
+    } else {
+      add(false);
     }
     if (!gather) {
       // A reduce-scatter: the sum of this rank's chunk is all there is.
-      unpack(mine + off, kept, n);
+      unpack(mine + off, sent, n);
       __builtin_amdgcn_s_wait_tensorcnt(0);
       continue;
     }
@@ -1722,16 +1757,44 @@ __device__ __forceinline__ void CclTdmWideReduceLines(
                             2 * halfElems + me * lineRegion + line0 * kCclLineElems;
       CclTdmA2aStoreLines(out, sent, lines, laneId, waveSize);
     }
-    unpack(mine + off, kept, n);
+    if (early) unpack(mine + off, kept, n);
 
     // The peers' sums land in the areas their data was in, which nothing reads any more.
     landed(got, line0, lines);
+    if (!early) unpack(mine + off, sent, n);
     for (uint32_t s = 0; s < np; ++s) {
       if (s == me) continue;
       unpack(res4 + s * chunk4 + off, ldsTile + s * area, n);
     }
     // The next piece packs into the areas these stores read.
     __builtin_amdgcn_s_wait_tensorcnt(0);
+  }
+}
+
+// CclTdmWideReduceLinesAs with the areas an all-reduce in two transfers has room for: five when
+// the pieces that give every warp one fit them, else four. One copy of the code for each, so
+// that neither has the other's branches in its loops.
+__device__ __forceinline__ void CclTdmWideReduceLines(
+    int myPe, int npes, const uint32_t* src4, uint32_t* res4,
+    const application::SymmMemObjPtr& landMemObj, uint32_t chunk4, uint64_t call,
+    uint32_t halfElems, uint32_t lineRegion, uint32_t grid, uint32_t sumGrid, uint32_t blk,
+    bool sums, int warpId, uint32_t warpsPerBlock, uint32_t* ldsTile, uint32_t ldsWarp, int laneId,
+    int waveSize, int kind, const uint64_t* ownDone, bool gather, uint32_t srcStride,
+    unsigned* next) {
+  const uint32_t perRow = MORI_CCL_TDM_A2A_TILE_W / kCclLineElems;
+  const uint32_t chunkLines = (chunk4 + kCclLineData - 1) / kCclLineData;
+  const uint32_t sumWarps = sumGrid * warpsPerBlock;
+  const uint32_t each = ((chunkLines + sumWarps - 1) / sumWarps + perRow - 1) / perRow * perRow;
+  const uint32_t five =
+      ldsWarp / kCclLineElems / (static_cast<uint32_t>(npes) + 1) / perRow * perRow;
+  if (gather && each <= five) {
+    CclTdmWideReduceLinesAs(myPe, npes, src4, res4, landMemObj, chunk4, call, halfElems, lineRegion,
+                            grid, sumGrid, blk, sums, warpId, warpsPerBlock, ldsTile, ldsWarp,
+                            laneId, waveSize, kind, ownDone, gather, srcStride, next, true);
+  } else {
+    CclTdmWideReduceLinesAs(myPe, npes, src4, res4, landMemObj, chunk4, call, halfElems, lineRegion,
+                            grid, sumGrid, blk, sums, warpId, warpsPerBlock, ldsTile, ldsWarp,
+                            laneId, waveSize, kind, ownDone, gather, srcStride, next, false);
   }
 }
 
@@ -2692,7 +2755,7 @@ __device__ __forceinline__ void TdmWideKernel_body(
           static_cast<uint32_t>(warpsPerBlock), ldsTile, tileElems, laneId, waveSize,
           static_cast<int>((outputReg >> 60) & 3ULL),
           ((outputReg >> 39) & 1ULL) != 0 ? sync : nullptr, ((outputReg >> 58) & 1ULL) != 0,
-          ((outputReg >> 63) & 1ULL) != 0 && ((outputReg >> 58) & 1ULL) == 0 ? 0 : chunk4);
+          ((outputReg >> 63) & 1ULL) != 0 && ((outputReg >> 58) & 1ULL) == 0 ? 0 : chunk4, s_done);
       through();
       return;
     }
