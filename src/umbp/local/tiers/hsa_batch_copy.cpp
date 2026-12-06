@@ -89,11 +89,14 @@ size_t HsaBatchCopyEntriesPerOp() { return 4096; }
 bool HsaBatchCopyEnabled() { return false; }
 bool HsaBatchCopyRequested() { return false; }
 bool HsaBatchCopyAnyShape() { return false; }
-HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyFragment*, size_t, std::string* error) {
+std::vector<int> HsaBatchRelayCandidates(int, int, size_t) { return {}; }
+HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyFragment*, size_t, std::string* error,
+                           const std::vector<int>&) {
   *error = "ROCr headers have no hsa_amd_memory_async_batch_copy";
   return HsaCopyStatus::kNotTaken;
 }
 uint64_t HsaBatchCopyCount() { return 0; }
+uint64_t HsaBatchRelayCount() { return 0; }
 
 #else
 
@@ -220,11 +223,17 @@ std::atomic<uint64_t>& Completed() {
   return completed;
 }
 
+std::atomic<uint64_t>& Relayed() {
+  static std::atomic<uint64_t> relayed{0};
+  return relayed;
+}
+
 // One op's arrays.  They are sized for a full op once and kept by the thread that made them,
 // so a call fills them by index and allocates nothing once they exist.  Growing four vectors
 // with push_back on every call cost about 14 ns a fragment on the host that was measured,
 // about as much as ROCr spends on the fragment itself.
 struct Op {
+  hsa_agent_t src_agent{};  // the agent whose copy engine runs the op
   std::vector<void*> src;
   std::vector<void*> dst;
   std::vector<size_t> bytes;
@@ -303,8 +312,83 @@ bool HsaBatchCopyEnabled() {
 
 uint64_t HsaBatchCopyCount() { return Completed().load(std::memory_order_relaxed); }
 
+uint64_t HsaBatchRelayCount() { return Relayed().load(std::memory_order_relaxed); }
+
+namespace {
+
+// UMBP_HBM_COPY_HSA_RELAY and UMBP_HBM_COPY_HSA_RELAY_MIN_BYTES, read once.
+struct RelayConfig {
+  bool on = false;
+  bool all = false;
+  std::vector<int> devices;
+  size_t min_bytes = 1ULL << 20;
+};
+
+RelayConfig ParseRelayConfig() {
+  RelayConfig config;
+  if (!EnvAsks("UMBP_HBM_COPY_HSA_RELAY")) return config;
+  const std::string text(std::getenv("UMBP_HBM_COPY_HSA_RELAY"));
+  config.on = true;
+  if (text == "all") {
+    config.all = true;
+  } else {
+    size_t start = 0;
+    while (start <= text.size()) {
+      const size_t comma = text.find(',', start);
+      const std::string token =
+          text.substr(start, comma == std::string::npos ? comma : comma - start);
+      char* end = nullptr;
+      const long device = std::strtol(token.c_str(), &end, 10);
+      if (!token.empty() && end != nullptr && *end == '\0' && device >= 0) {
+        config.devices.push_back(static_cast<int>(device));
+      } else {
+        MORI_UMBP_WARN(
+            "[HsaBatchCopy] UMBP_HBM_COPY_HSA_RELAY: '{}' is not a device ordinal, ignored", token);
+      }
+      if (comma == std::string::npos) break;
+      start = comma + 1;
+    }
+    config.on = !config.devices.empty();
+  }
+  if (const char* min = std::getenv("UMBP_HBM_COPY_HSA_RELAY_MIN_BYTES")) {
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(min, &end, 10);
+    if (end != min && *end == '\0') config.min_bytes = static_cast<size_t>(value);
+  }
+  return config;
+}
+
+const RelayConfig& Relays() {
+  static const RelayConfig config = ParseRelayConfig();
+  return config;
+}
+
+}  // namespace
+
+std::vector<int> HsaBatchRelayCandidates(int src_device, int dst_device, size_t bytes) {
+  std::vector<int> candidates;
+  if (src_device < 0 || dst_device < 0 || src_device == dst_device) return candidates;
+  const RelayConfig& config = Relays();
+  if (!config.on || bytes < config.min_bytes || !HsaBatchCopyEnabled()) return candidates;
+  const Agents& agents = GetAgents();
+  auto add = [&](int device) {
+    if (device >= 0 && static_cast<size_t>(device) < agents.gpu.size() &&
+        agents.gpu[device].handle != 0 && device != src_device && device != dst_device &&
+        std::find(candidates.begin(), candidates.end(), device) == candidates.end()) {
+      candidates.push_back(device);
+    }
+  };
+  if (config.all) {
+    for (size_t device = 0; device < agents.gpu.size(); ++device) add(static_cast<int>(device));
+  } else {
+    for (const int device : config.devices) add(device);
+  }
+  return candidates;
+}
+
 HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,
-                           size_t count, std::string* error) {
+                           size_t count, std::string* error,
+                           const std::vector<int>& relay_devices) {
   const Agents& agents = GetAgents();
   auto agent_of = [&agents](int device, hsa_agent_t* agent) {
     if (device < 0) {
@@ -323,34 +407,62 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
     return HsaCopyStatus::kNotTaken;
   }
 
+  // The paths a batch goes over: the source's own engine, then one per relay
+  // (GPU -> GPU only; never the source or destination, and never a repeat).
+  thread_local std::vector<hsa_agent_t> path_agent;
+  path_agent.assign(1, src_agent);
+  if (src_device >= 0 && dst_device >= 0 && !relay_devices.empty()) {
+    std::vector<int> used{src_device, dst_device};
+    for (const int relay : relay_devices) {
+      hsa_agent_t agent{};
+      if (relay < 0 || std::find(used.begin(), used.end(), relay) != used.end() ||
+          !agent_of(relay, &agent)) {
+        continue;
+      }
+      used.push_back(relay);
+      path_agent.push_back(agent);
+    }
+  }
+  const size_t paths = std::max<size_t>(1, std::min(path_agent.size(), count));
+
   // This thread's ops, kept between calls.  Only the first op_count are used by this call.
+  // Fragments are dealt out in order, evenly, one run to a path; an op holds the
+  // fragments of one path, because one op has one source agent.
   const size_t per_op = HsaBatchCopyEntriesPerOp();
   thread_local std::vector<Op> op_buffers;
   size_t op_count = 0;
-  for (size_t i = 0; i < count; ++i) {
-    if (fragments[i].bytes == 0) continue;
-    if (op_count == 0 || op_buffers[op_count - 1].count == per_op) {
-      if (op_buffers.size() == op_count) op_buffers.emplace_back();
-      Op& fresh = op_buffers[op_count++];
-      fresh.count = 0;
-      fresh.submitted = false;
-      if (fresh.src.size() < per_op) {
-        fresh.src.resize(per_op);
-        fresh.dst.resize(per_op);
-        fresh.bytes.resize(per_op);
-        fresh.dst_agent.resize(per_op);
-        fresh.dst_agent_filled = hsa_agent_t{};  // the new entries are not filled yet
+  size_t begin = 0;
+  for (size_t path = 0; path < paths; ++path) {
+    const size_t end = begin + count / paths + (path < count % paths ? 1 : 0);
+    bool new_path = true;
+    for (size_t i = begin; i < end; ++i) {
+      if (fragments[i].bytes == 0) continue;
+      if (new_path || op_buffers[op_count - 1].count == per_op) {
+        if (op_buffers.size() == op_count) op_buffers.emplace_back();
+        Op& fresh = op_buffers[op_count++];
+        fresh.src_agent = path_agent[path];
+        fresh.count = 0;
+        fresh.submitted = false;
+        if (fresh.src.size() < per_op) {
+          fresh.src.resize(per_op);
+          fresh.dst.resize(per_op);
+          fresh.bytes.resize(per_op);
+          fresh.dst_agent.resize(per_op);
+          fresh.dst_agent_filled = hsa_agent_t{};  // the new entries are not filled yet
+        }
+        if (fresh.dst_agent_filled.handle != dst_agent.handle) {
+          std::fill(fresh.dst_agent.begin(), fresh.dst_agent.end(), dst_agent);
+          fresh.dst_agent_filled = dst_agent;
+        }
+        new_path = false;
       }
-      if (fresh.dst_agent_filled.handle != dst_agent.handle) {
-        std::fill(fresh.dst_agent.begin(), fresh.dst_agent.end(), dst_agent);
-        fresh.dst_agent_filled = dst_agent;
-      }
+      Op& op = op_buffers[op_count - 1];
+      op.src[op.count] = const_cast<void*>(fragments[i].src);
+      op.dst[op.count] = fragments[i].dst;
+      op.bytes[op.count] = fragments[i].bytes;
+      ++op.count;
     }
-    Op& op = op_buffers[op_count - 1];
-    op.src[op.count] = const_cast<void*>(fragments[i].src);
-    op.dst[op.count] = fragments[i].dst;
-    op.bytes[op.count] = fragments[i].bytes;
-    ++op.count;
+    begin = end;
   }
 
   std::string failure;
@@ -367,7 +479,7 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
     copy.num_entries = static_cast<uint16_t>(op.count);
     copy.completion_signal = op.signal;
     copy.src_list = op.src.data();
-    copy.src_agent = src_agent;
+    copy.src_agent = op.src_agent;
     copy.dst_list = op.dst.data();
     copy.dst_agent_list = op.dst_agent.data();
     copy.size_list = op.bytes.data();
@@ -406,6 +518,16 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
     return HsaCopyStatus::kNotTaken;
   }
   Completed().fetch_add(1, std::memory_order_relaxed);
+  if (paths > 1) {
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+      MORI_UMBP_INFO(
+          "[HsaBatchCopy] first batch over relays: GPU {} -> GPU {} on {} copy engines (the "
+          "source's and {} relay GPU(s))",
+          src_device, dst_device, paths, paths - 1);
+    });
+    Relayed().fetch_add(1, std::memory_order_relaxed);
+  }
   return HsaCopyStatus::kDone;
 }
 

@@ -549,8 +549,20 @@ std::vector<TransferPlan> TakeHsaPlans(
     const int dst_device = devices.second;
     const auto started = std::chrono::steady_clock::now();
     std::string error;
+    // Between two GPUs the batch may be shared out over relay GPUs
+    // (UMBP_HBM_COPY_HSA_RELAY).  A relay's copy engine reads the source and
+    // writes the destination through its own page tables, so only a GPU with
+    // peer access to both devices and from both of them is used; without it the
+    // GPU faults and the process ends.
+    std::vector<int> relays;
+    for (const int relay : HsaBatchRelayCandidates(src_device, dst_device, batch.bytes)) {
+      if (PeerAccessReady(relay, src_device) && PeerAccessReady(relay, dst_device) &&
+          PeerAccessReady(src_device, relay) && PeerAccessReady(dst_device, relay)) {
+        relays.push_back(relay);
+      }
+    }
     switch (HsaBatchCopy(src_device, dst_device, batch.fragments.data(), batch.fragments.size(),
-                         &error)) {
+                         &error, relays)) {
       case HsaCopyStatus::kDone:
         for (const size_t p : batch.plan_indices) settled[p] = 1;
         if (debug) {
@@ -563,10 +575,10 @@ std::vector<TransferPlan> TakeHsaPlans(
                                                         : hipMemcpyDeviceToDevice;
             MORI_UMBP_INFO(
                 "[HbmCopyEngine][dbg] path=hsa src_dev={} dst_dev={} kind={} plans={} segs={} "
-                "bytes={} seg_mean={} seconds={:.6f} GiBps={:.3f}",
+                "bytes={} seg_mean={} relays={} seconds={:.6f} GiBps={:.3f}",
                 src_device, dst_device, KindName(kind), batch.plan_indices.size(),
-                batch.fragments.size(), batch.bytes, batch.bytes / batch.fragments.size(), seconds,
-                GiBps(bytes, seconds));
+                batch.fragments.size(), batch.bytes, batch.bytes / batch.fragments.size(),
+                relays.size(), seconds, GiBps(bytes, seconds));
           }
         }
         break;
