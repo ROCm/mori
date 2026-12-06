@@ -337,7 +337,9 @@ inline bool ShouldAdmitReCache(bool cache_remote_fetches, CacheRemoteAdmission p
 //
 //   kOff       keep nothing.  Concurrent whole-object reads of one key are still
 //              pulled once per node (remote_single_flight): the others copy
-//              from the first read's slot, which is never committed.
+//              from the first read's slot, which is never committed.  That
+//              slot is taken only from room under the medium's eviction
+//              watermark; without the room each reader pulls the key itself.
 //   kFreeOnly  keep a copy only when the read itself brought the whole object,
 //              i.e. its ranges tile the object in order from byte 0.  The bytes
 //              are already here, so nothing more crosses the wire.

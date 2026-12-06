@@ -993,6 +993,7 @@ bool PoolClient::Init() {
                                                       : PeerEvictionMode::kLocal;
   }
   const bool self_evicting = !master_client_ || config_.eviction_mode != PeerEvictionMode::kMaster;
+  evict_high_watermark_ = config_.local_evict_high_watermark;
   for (const auto& backend_config : backend_configs) {
     auto* backend = registry_.Get(backend_config.name);
     if (backend == nullptr) continue;
@@ -1007,6 +1008,7 @@ bool PoolClient::Init() {
         low = tier_graph->NodeAt(*index).low_watermark;
       }
     }
+    if (backend == registry_.Get(medium_)) evict_high_watermark_ = high;
     if (!default_pool_->EnableLocalEviction(backend_id, high, low) && ssd) {
       MORI_UMBP_ERROR("[PoolClient] backend '{}': invalid SSD watermarks high={} low={}",
                       backend_config.name, high, low);
@@ -2255,6 +2257,18 @@ RangedLocality PoolClient::RangedLocalityMode() const {
 bool PoolClient::CanInstallLocally() const {
   auto* local = registry_.Get(medium_);
   return local != nullptr && local->BufferCount() != 0;
+}
+
+bool PoolClient::HasRoomToSpare(uint64_t bytes) const {
+  auto* local = registry_.Get(medium_);
+  if (local == nullptr || local->BufferCount() == 0) return false;
+  const TierCapacity capacity = local->Capacity();
+  if (capacity.total_bytes == 0) return false;
+  const uint64_t used = capacity.total_bytes > capacity.available_bytes
+                            ? capacity.total_bytes - capacity.available_bytes
+                            : 0;
+  return static_cast<double>(used + bytes) <
+         evict_high_watermark_ * static_cast<double>(capacity.total_bytes);
 }
 
 bool PoolClient::LocalityPrefetchAdmits(size_t object_size) const {
@@ -4958,10 +4972,21 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
   std::vector<AllocateRequest> requests;
   wanted.reserve(candidates.size());
   requests.reserve(candidates.size());
+  uint64_t slot_bytes = 0;
   for (size_t c = 0; c < candidates.size(); ++c) {
     if (c < present.size() && present[c]) {
       leftover.push_back(std::move(units[candidates[c]]));
       continue;
+    }
+    // A slot held only for joiners is released right after; one that carried
+    // the medium to its eviction watermark would evict a key for it.  The arena
+    // serves the unit instead, and its joiners read the key themselves.
+    if (!keep) {
+      if (!HasRoomToSpare(slot_bytes + units[candidates[c]].object_size)) {
+        leftover.push_back(std::move(units[candidates[c]]));
+        continue;
+      }
+      slot_bytes += units[candidates[c]].object_size;
     }
     wanted.push_back(candidates[c]);
     requests.push_back(AllocateRequest{candidate_keys[c], units[candidates[c]].object_size});
