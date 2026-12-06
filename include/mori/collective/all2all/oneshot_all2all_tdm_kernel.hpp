@@ -1132,17 +1132,20 @@ __device__ __forceinline__ uint32_t* CclTdmArSumPiece(const uint32_t* own, const
   if (tdm) {
     __builtin_amdgcn_s_wait_tensorcnt(0);
     while (whole) {
-      for (uint32_t u = 0; u < kRows; ++u) {
-        const uint32_t at = e + u * rowE;
-        uint4 v = o[u];
-        for (uint32_t s = 0; s < np; ++s) {
-          if (s == me) continue;
-          v = CclArAdd4(v, *reinterpret_cast<const uint4*>(ldsTile + s * width + at), kind);
+      // Rank by rank, so that the reads of a rank's rows go out together.
+      for (uint32_t s = 0; s < np; ++s) {
+        if (s == me) continue;
+        uint4 t[kRows];
+        for (uint32_t u = 0; u < kRows; ++u) {
+          t[u] = *reinterpret_cast<const uint4*>(ldsTile + s * width + e + u * rowE);
         }
+        for (uint32_t u = 0; u < kRows; ++u) o[u] = CclArAdd4(o[u], t[u], kind);
+      }
+      for (uint32_t u = 0; u < kRows; ++u) {
         if (out != nullptr) {
-          __builtin_memcpy(out + at, &v, 16);
+          __builtin_memcpy(out + e + u * rowE, &o[u], 16);
         } else {
-          *reinterpret_cast<uint4*>(res + at) = v;
+          *reinterpret_cast<uint4*>(res + e + u * rowE) = o[u];
         }
       }
       e += kRows * rowE;
@@ -1170,6 +1173,78 @@ __device__ __forceinline__ uint32_t* CclTdmArSumPiece(const uint32_t* own, const
   // The lanes of the warp wrote the piece; the engine reads it from here on.
   asm volatile("s_wait_dscnt 0x0" ::: "memory");
   return res;
+}
+
+// Whether CclTdmArSumUnit takes a unit of n elements at `off`, pieces of `slot`: whole pieces of
+// whole batches of rows of 16 bytes a lane, at least two rows of a tile each, everything on
+// 128 bytes.
+__device__ __forceinline__ bool CclTdmArSumUnitFits(const uint32_t* land, uint32_t region,
+                                                    uint32_t off, uint32_t n, uint32_t slot,
+                                                    const uint32_t* out, int waveSize) {
+  return ((reinterpret_cast<uintptr_t>(land + off) | reinterpret_cast<uintptr_t>(out) |
+           (region * 4)) &
+          127) == 0 &&
+         n != 0 && n % slot == 0 && slot >= 2 * MORI_CCL_TDM_A2A_TILE_W &&
+         slot % (8 * 4 * static_cast<uint32_t>(waveSize)) == 0;
+}
+
+// Adds the n elements at `off` of this rank's input `own` and of the np - 1 copies the peers left
+// at land + s * region into `out`, a piece of `slot` elements at a time as CclTdmArSumPiece does,
+// with the engine kept busy across the pieces: the loads skip this rank's own row of the tile,
+// which holds the sum, so the store of a piece and the loads of the next are issued together and
+// waited for once. Two loads a piece for a rank that is neither the first nor the last.
+// With `tile`, a second tile of LDS, the sums are gathered there instead and nothing is stored:
+// the caller sends them from it, and the first wait of the next unit is the wait for that.
+__device__ __forceinline__ void CclTdmArSumUnit(const uint32_t* own, const uint32_t* land,
+                                                uint32_t region, uint32_t me, uint32_t np,
+                                                uint32_t off, uint32_t n, uint32_t slot,
+                                                uint32_t* ldsTile, int kind, int laneId,
+                                                int waveSize, uint32_t* out, uint32_t* tile) {
+  constexpr uint32_t kRows = 8;
+  const uint32_t rowE = static_cast<uint32_t>(waveSize) * 4;
+  auto rows = [&](uint32_t first, uint32_t count, uint32_t at) {
+    if (count == 0) return;
+    CclTdmIssueLoadSys(
+        ldsTile + first * slot, land + first * region + at,
+        count == 1 ? CclTdmShape2D(MORI_CCL_TDM_A2A_TILE_W,
+                                   static_cast<int>(slot / MORI_CCL_TDM_A2A_TILE_W))
+                   : CclTdmShapeRows(static_cast<int>(slot), static_cast<int>(count), region));
+  };
+  rows(0, me, off);
+  rows(me + 1, np - 1 - me, off);
+  for (uint32_t p = 0; p < n; p += slot) {
+    uint32_t* const res = tile != nullptr ? tile + p : ldsTile + me * slot;
+    uint32_t e = static_cast<uint32_t>(laneId) * 4;
+    uint4 o[kRows];
+    for (uint32_t u = 0; u < kRows; ++u) __builtin_memcpy(&o[u], own + off + p + e + u * rowE, 16);
+    __builtin_amdgcn_s_wait_tensorcnt(0);
+    // The rows of a batch are read rank by rank, so that the reads of a rank go out together.
+    for (;;) {
+      for (uint32_t s = 0; s < np; ++s) {
+        if (s == me) continue;
+        uint4 t[kRows];
+        for (uint32_t u = 0; u < kRows; ++u) {
+          t[u] = *reinterpret_cast<const uint4*>(ldsTile + s * slot + e + u * rowE);
+        }
+        for (uint32_t u = 0; u < kRows; ++u) o[u] = CclArAdd4(o[u], t[u], kind);
+      }
+      for (uint32_t u = 0; u < kRows; ++u) {
+        *reinterpret_cast<uint4*>(res + e + u * rowE) = o[u];
+      }
+      e += kRows * rowE;
+      if (e >= slot) break;
+      for (uint32_t u = 0; u < kRows; ++u) {
+        __builtin_memcpy(&o[u], own + off + p + e + u * rowE, 16);
+      }
+    }
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+    if (tile == nullptr) CclTdmArStoreTile(out + p, res, slot, false, laneId, waveSize);
+    if (p + slot < n) {
+      rows(0, me, off + p + slot);
+      rows(me + 1, np - 1 - me, off + p + slot);
+    }
+  }
+  if (tile == nullptr) __builtin_amdgcn_s_wait_tensorcnt(0);
 }
 
 // Of the items block blk takes (blk mod grid, on every rank), those for rank r: item numbers
@@ -1261,7 +1336,9 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
   const uint32_t slot = slotRows != 0 ? slotRows * MORI_CCL_TDM_A2A_TILE_W
                                       : static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_W);
   const uint32_t pieces = (MORI_CCL_TDM_A2A_TILE_ELEMS + slot - 1) / slot;
-  const uint32_t total = landing * pieces;
+  // With a word a block a warp takes a whole tile, its pieces one after the other.
+  const uint32_t per = blockWords ? pieces : 1;
+  const uint32_t total = landing * pieces / per;
 
   const uint32_t pushItems = blockWords ? tiles * peers : items;
   for (uint32_t i = static_cast<uint32_t>(warpId) * grid + blk; i < pushItems; i += totalWarps) {
@@ -1320,13 +1397,13 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
     if (laneId == 0) q32 = atomicAdd(next, 1u);
     const uint32_t q = __shfl(q32, 0);
     if (q >= total) break;
-    const uint32_t at = first + stride * (q / pieces);
+    const uint32_t at = first + stride * (q * per / pieces);
     const uint32_t tile = blockWords ? at : at / np;
     const uint32_t off = tile * MORI_CCL_TDM_A2A_TILE_ELEMS;
     const uint32_t n = (off + MORI_CCL_TDM_A2A_TILE_ELEMS <= chunk4)
                            ? static_cast<uint32_t>(MORI_CCL_TDM_A2A_TILE_ELEMS)
                            : chunk4 - off;
-    const uint32_t p = q % pieces * slot;
+    const uint32_t p = q * per % pieces * slot;
     if (p >= n) continue;
     if (!blockWords) {
       if (laneId < npes && laneId != myPe) {
@@ -1338,11 +1415,18 @@ __device__ __forceinline__ void CclTdmArOneOverlapped(
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
       }
     }
-    const uint32_t m = p + slot <= n ? slot : n - p;
-    uint32_t* const sum = CclTdmArSumPiece(own, land, region, me, np, off + p, m, slot, ldsTile,
-                                           kind, laneId, waveSize, res4 + off + p);
-    if (sum != nullptr) CclTdmArStoreTile(res4 + off + p, sum, m, false, laneId, waveSize);
-    __builtin_amdgcn_s_wait_tensorcnt(0);
+    if (per != 1 && CclTdmArSumUnitFits(land, region, off, n, slot, res4 + off, waveSize)) {
+      CclTdmArSumUnit(own, land, region, me, np, off, n, slot, ldsTile, kind, laneId, waveSize,
+                      res4 + off, nullptr);
+      continue;
+    }
+    for (uint32_t r = p; r < n && r < p + per * slot; r += slot) {
+      const uint32_t m = r + slot <= n ? slot : n - r;
+      uint32_t* const sum = CclTdmArSumPiece(own, land, region, me, np, off + r, m, slot, ldsTile,
+                                             kind, laneId, waveSize, res4 + off + r);
+      if (sum != nullptr) CclTdmArStoreTile(res4 + off + r, sum, m, false, laneId, waveSize);
+      __builtin_amdgcn_s_wait_tensorcnt(0);
+    }
   }
 }
 
