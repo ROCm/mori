@@ -168,6 +168,7 @@ TEST(HsaBatchCopy, BetweenTwoGpus) {
   ASSERT_EQ(hipMemset(to, 0, span), hipSuccess);
   (void)hipDeviceEnablePeerAccess(0, 0);
   (void)hipGetLastError();
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
 
   std::string error;
   auto fragments = Fragments(static_cast<char*>(from), static_cast<char*>(to));
@@ -350,6 +351,7 @@ TEST(HbmCopyEngineHsa, SubmitTakesRegisteredPlansThroughTheBatchCopy) {
   ASSERT_EQ(hipSetDevice(0), hipSuccess);
   ASSERT_EQ(hipMalloc(&device, span), hipSuccess);
   ASSERT_EQ(hipMemset(device, 0, span), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
   const auto host_ref = TransferRef::HostBytes(host.data(), span);
   const auto gpu_ref = TransferRef::HostBytes(device, span, mori::io::MemoryLocationType::GPU, 0);
 
@@ -384,6 +386,7 @@ TEST(HbmCopyEngineHsa, UnregisteredHostAndSingleFragmentStayOnHipMemcpy) {
   ASSERT_EQ(hipSetDevice(0), hipSuccess);
   ASSERT_EQ(hipMalloc(&device, span), hipSuccess);
   ASSERT_EQ(hipMemset(device, 0, span), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
   const auto host_ref = TransferRef::HostBytes(host.data(), span);
   const auto gpu_ref = TransferRef::HostBytes(device, span, mori::io::MemoryLocationType::GPU, 0);
 
@@ -420,6 +423,7 @@ TEST(HbmCopyEngineHsa, SmallFragmentsStayWithTheGatherKernel) {
   ASSERT_EQ(hipSetDevice(0), hipSuccess);
   ASSERT_EQ(hipMalloc(&device, span), hipSuccess);
   ASSERT_EQ(hipMemset(device, 0, span), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
   const auto host_ref = TransferRef::HostBytes(host.data(), span);
   const auto gpu_ref = TransferRef::HostBytes(device, span, mori::io::MemoryLocationType::GPU, 0);
   std::vector<TransferItem> items;
@@ -519,6 +523,7 @@ TEST(HbmCopyEngineHsa, FragmentsAboveTheGatherCapTakeTheBatchCopy) {
   ASSERT_EQ(hipSetDevice(0), hipSuccess);
   ASSERT_EQ(hipMalloc(&device, span), hipSuccess);
   ASSERT_EQ(hipMemset(device, 0, span), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
   const auto host_ref = TransferRef::HostBytes(host.data(), span);
   const auto gpu_ref = TransferRef::HostBytes(device, span, mori::io::MemoryLocationType::GPU, 0);
 
@@ -574,6 +579,7 @@ TEST(HbmCopyEngineHsa, PlansOfOnePairShareOneBatchCopy) {
   for (int plan = 0; plan < kPlans; ++plan) {
     ASSERT_EQ(hipMalloc(&device[plan], span), hipSuccess);
     ASSERT_EQ(hipMemset(device[plan], 0, span), hipSuccess);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
     const auto gpu_ref =
         TransferRef::HostBytes(device[plan], span, mori::io::MemoryLocationType::GPU, 0);
     for (int i = 0; i < kPerPlan; ++i) {
@@ -670,6 +676,7 @@ TEST(HbmCopyEngineHsa, GpuToGpuPlansShareOneBatchCopy) {
     ASSERT_EQ(hipSetDevice(1), hipSuccess);
     ASSERT_EQ(hipMalloc(&to[plan], span), hipSuccess);
     ASSERT_EQ(hipMemset(to[plan], 0, span), hipSuccess);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);  // the copy waits for no stream
     const auto src_ref =
         TransferRef::HostBytes(from[plan], span, mori::io::MemoryLocationType::GPU, 0);
     const auto dst_ref =
