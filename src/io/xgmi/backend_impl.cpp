@@ -34,9 +34,11 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 
+#include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/io/env.hpp"
 #include "mori/io/logging.hpp"
 #include "mori/utils/host_utils.hpp"
@@ -814,9 +816,29 @@ bool XgmiBackend::IsSameNodeEngine(const EngineKey& engineKey) const {
   return remoteEngine.hostname == myHostname;
 }
 
+FenceResult XgmiBackend::FenceRemoteEngine(const EngineKey& remote) {
+  // Nothing reaches our memory over XGMI unless we exported some, and a peer known to sit on
+  // another node cannot. Any other peer is assumed to be on this node, including one we have
+  // no record of: it may have our memory descriptor from elsewhere, and deregistering it does
+  // not revoke a mapping it holds.
+  if (remote == myEngKey || !exportedMemory_.load(std::memory_order_acquire)) return FenceResult{};
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu);
+    auto it = peerOnThisNodeSeen_.find(remote);
+    if (it != peerOnThisNodeSeen_.end() && !it->second) return FenceResult{};
+  }
+  return UncutPath(remote, "XGMI", "the IPC mapping of our memory it holds cannot be revoked");
+}
+
 void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
   remoteEngines[desc.key] = desc;
+  // Once seen on this node, always: re-registering the key from another node does not
+  // revoke a mapping the earlier incarnation may still hold.
+  bool& onThisNode = peerOnThisNodeSeen_[desc.key];
+  onThisNode =
+      onThisNode || (!myNodeId.empty() && !desc.nodeId.empty() ? desc.nodeId == myNodeId
+                                                               : desc.hostname == myHostname);
   MORI_IO_TRACE("XGMI: Registered remote engine {} hostname {}", desc.key, desc.hostname);
 }
 
@@ -829,6 +851,20 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
 void XgmiBackend::RegisterMemory(MemoryDesc& desc) {
   if (desc.loc != MemoryLocationType::GPU) {
     MORI_IO_TRACE("XGMI: Skipping non-GPU memory registration for id={}", desc.id);
+    return;
+  }
+  // Reachable even if the IPC export below fails: a peer in this process falls back to the
+  // direct P2P pointer (GetRemappedAddress).
+  exportedMemory_.store(true, std::memory_order_release);
+
+  // HIP has no IPC handle for a HIP GEM allocator buffer (imported memory); it is
+  // reachable through RDMA only.
+  if (application::HipGemLookup(reinterpret_cast<void*>(desc.data), nullptr, false)) {
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+      MORI_IO_INFO("XGMI: HIP GEM buffers have no IPC handle, leaving memory id={} to RDMA",
+                   desc.id);
+    });
     return;
   }
 

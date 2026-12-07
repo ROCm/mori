@@ -172,23 +172,28 @@ struct EpInterNodeDeviceCfg {
   // Byte accounting for one transported token. size_t on purpose: these are
   // multiplied by token counts and the int forms overflow at shapes this kernel
   // is expected to run.
-  __host__ __device__ size_t HiddenDimSz() const { return static_cast<size_t>(hiddenDim); }
-  __host__ __device__ size_t HiddenBytes(size_t tokenTypeSize) const {
+  __host__ __device__ constexpr size_t HiddenDimSz() const {
+    return static_cast<size_t>(hiddenDim);
+  }
+  __host__ __device__ constexpr size_t HiddenBytes(size_t tokenTypeSize) const {
     return tokenTypeSize * static_cast<size_t>(hiddenDim);
   }
-  __host__ __device__ size_t IndexBytes() const {
+  __host__ __device__ constexpr size_t IndexBytes() const {
     return static_cast<size_t>(numExpertPerToken) * sizeof(ep_index_t);
   }
-  __host__ __device__ size_t WeightBytes() const {
+  __host__ __device__ constexpr size_t WeightBytes() const {
     return static_cast<size_t>(numExpertPerToken) * sizeof(float);
   }
-  __host__ __device__ size_t SrcTokenIdBytes() const { return sizeof(ep_index_t); }
-  __host__ __device__ size_t ScaleBytes() const {
+  __host__ __device__ constexpr size_t SrcTokenIdBytes() const { return sizeof(ep_index_t); }
+  __host__ __device__ constexpr size_t ScaleBytes() const {
     return static_cast<size_t>(scaleDim) * static_cast<size_t>(scaleTypeSize);
   }
-  __host__ __device__ size_t XferBytesPerToken(size_t tokenTypeSize) const {
-    return HiddenBytes(tokenTypeSize) + IndexBytes() + WeightBytes() + SrcTokenIdBytes() +
-           ScaleBytes();
+  // Padded to 16 B so every slot, and every 16 B vector copy of one, stays aligned
+  // (internode_regions pads its xfer_bytes the same way).
+  __host__ __device__ constexpr size_t XferBytesPerToken(size_t tokenTypeSize) const {
+    return (HiddenBytes(tokenTypeSize) + IndexBytes() + WeightBytes() + SrcTokenIdBytes() +
+            ScaleBytes() + 15) /
+           16 * 16;
   }
 };
 
@@ -226,6 +231,18 @@ __device__ inline int SlotIdFromSendBufSlotOffset(const EpInterNodeDeviceCfg& co
 // reader tests for, so it must use the SAME stride as the encoder above.
 __device__ inline int NullSendBufSlotOffset(const EpInterNodeDeviceCfg& config) {
   return config.worldSize * config.MaxNumTokensToSendPerRank();
+}
+
+// An expert id outside [0, worldSize * numExpertPerRank) drops its slot.
+__device__ inline bool DroppedExpert(const EpInterNodeDeviceCfg& config, int expert) {
+  return static_cast<unsigned>(expert) >=
+         static_cast<unsigned>(config.worldSize) * static_cast<unsigned>(config.numExpertPerRank);
+}
+
+// The PE of a lane's expert, in [0, worldSize). A dropped lane gets a negative PE of
+// its own, so dedup never matches it and `pe < 0` rejects it.
+__device__ inline int LanePe(const EpInterNodeDeviceCfg& config, int expert, int laneId) {
+  return DroppedExpert(config, expert) ? (-1 - laneId) : (expert / config.numExpertPerRank);
 }
 
 // ---------------------------------------------------------------------------
@@ -356,11 +373,11 @@ struct EpInterNodeArgs {
   ep_index_t* interNodeDispDestTokIdMap{nullptr};
   ep_index_t* interNodeDispSendMap{nullptr};
   ep_index_t* interNodeChunkFlagCombine{nullptr};
-  ep_index_t* destPeTokenCounter{nullptr};
+  ep_index_t* destPeTokenCounter{nullptr};  // AsyncLL only
   ep_index_t* blockFlagCounter{nullptr};
   ep_index_t* totalRecvTokenNum{nullptr};
   uint32_t* dispatchGridBarrier{nullptr};
-  uint32_t* interNodeBlocksBarrier{nullptr};
+  uint32_t* interNodeBlocksBarrier{nullptr};  // v2 / v2_ll: [0] arrivals, [1] combine release
   uint64_t* crossDeviceBarrierFlag{nullptr};
   // AsyncLL only: recv slot -> the send-buffer slot offset it arrived in, so
   // combine's send leg can put each result back where dispatch took it from.

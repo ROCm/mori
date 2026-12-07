@@ -72,6 +72,7 @@ class StandaloneProcessClient : public IUMBPClient {
   size_t BatchExistsConsecutive(const std::vector<std::string>& keys) const override;
   size_t BatchPrefetch(const std::vector<std::string>& keys) override;
   size_t BatchTouch(const std::vector<std::string>& keys) override;
+  size_t BatchRemove(const std::vector<std::string>& keys) override;
   size_t BatchSetKeyClass(const std::string& pool, const std::vector<std::string>& keys,
                           const std::vector<uint32_t>& tags) override;
   bool SetPoolRules(const std::string& pool, const std::string& table_json,
@@ -124,6 +125,9 @@ class StandaloneProcessClient : public IUMBPClient {
   std::string ClientId();
   void DeregisterMemoryLocked();
   bool RegisterDeviceMemory(uintptr_t ptr, size_t size, int device_id);
+  // A HIP GEM allocator buffer: hands the server its dma-buf instead of an IPC handle.
+  bool RegisterGemDeviceMemory(uintptr_t ptr, size_t size, uintptr_t alloc_base, size_t alloc_size,
+                               int device_id, int dmabuf_fd);
   bool RegisterHostShmMemory(uintptr_t ptr, size_t size);
 
   class MemoryExporter;

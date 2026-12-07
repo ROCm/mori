@@ -200,7 +200,9 @@ demoted can take `demote: false` to spare the lower tier's writes.
   the call. A key that the master routes to another node is unclassified
   there, and the master's own ranking (`UMBP_EVICTION_MODE=master`,
   `master_ranked`) does not use weights: a medium whose candidates come from
-  the master is evicted in the master's order.
+  the master is evicted in the master's order. The same holds for candidates
+  named by a caller's local eviction hooks (`SetLocalEvictionHooks`): they
+  are evicted first, in the caller's order.
 - **Paged media only for weights.** Weights apply on DRAM and HBM. The file
   SSD tier frees whole segments in its own order and ignores them; `admit`,
   `demote`, `retain_s` and `promote` apply everywhere.

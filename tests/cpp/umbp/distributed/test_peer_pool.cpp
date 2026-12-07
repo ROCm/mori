@@ -26,9 +26,11 @@
 #include <google/protobuf/util/json_util.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -46,6 +48,7 @@
 #include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
+#include "umbp/distributed/transfer/plan_builder.h"
 
 namespace mori::umbp {
 namespace {
@@ -64,10 +67,11 @@ constexpr auto kNoExpiry = std::chrono::milliseconds(30000);
 // A page backend the tier tests can move real bytes through.
 void RegisterPageBackend(BackendRegistry* registry, TransferEngine* engine, const std::string& name,
                          TierType tier, uint64_t page_size, uint64_t pages,
-                         std::chrono::milliseconds read_lease_ttl = kNoExpiry) {
+                         std::chrono::milliseconds read_lease_ttl = kNoExpiry,
+                         std::chrono::milliseconds pending_ttl = kNoExpiry) {
   PageBackend::OwnershipConfig ownership;
   ownership.buffer_sizes = {pages * page_size};
-  auto backend = MakePageBackend(tier, page_size, ownership, kNoExpiry, read_lease_ttl);
+  auto backend = MakePageBackend(tier, page_size, ownership, pending_ttl, read_lease_ttl);
   backend = MakeInstrumentedBackend(std::move(backend));
   ASSERT_TRUE(backend->Init(engine));
   ASSERT_TRUE(registry->Register(name, std::move(backend)));
@@ -76,6 +80,18 @@ void RegisterPageBackend(BackendRegistry* registry, TransferEngine* engine, cons
 // The topology most tier tests need: a 'hot' tier that offloads to a 'cold'
 // one. Watermarks are only consulted for the watermark trigger, so the same
 // pair of values suits both triggers.
+// A tiered policy with one tier holding `members`.
+std::unique_ptr<PoolPolicy> OneTierPolicy(const BackendRegistry& registry,
+                                          std::vector<LogicalTierBackendConfig> members) {
+  LogicalTierConfig tier;
+  tier.name = "tier";
+  tier.entry = true;
+  tier.members = std::move(members);
+  auto compiled = LogicalTierGraph::Compile({tier}, registry);
+  if (!compiled.ok()) ADD_FAILURE() << compiled.error;
+  return MakeTieredPlacementPolicy(compiled.graph);
+}
+
 std::vector<LogicalTierConfig> HotColdTiers(PoolOffloadTrigger trigger) {
   LogicalTierConfig hot;
   hot.name = "hot";
@@ -663,74 +679,6 @@ TEST(PeerPool, StalePlacementDoesNotSuppressNewAllocation) {
   EXPECT_EQ(replacement.backend_id, registry.BackendId(registry.Get("dram_b")));
 }
 
-TEST(WeightedPlacementPolicy, DistributesDeterministicallyWithinRequestedTier) {
-  BackendRegistry registry;
-  ASSERT_TRUE(registry.Register("dram_a", std::make_unique<MockBackend>(TierType::DRAM)));
-  ASSERT_TRUE(registry.Register("dram_b", std::make_unique<MockBackend>(TierType::DRAM)));
-  ASSERT_TRUE(registry.Register("ssd_a", std::make_unique<MockBackend>(TierType::SSD)));
-  auto policy = MakeWeightedPlacementPolicy({{"dram_a", 3}, {"dram_b", 7}, {"ssd_a", 100}});
-
-  const uint32_t dram_a = registry.BackendId(registry.Get("dram_a"));
-  const uint32_t dram_b = registry.BackendId(registry.Get("dram_b"));
-  size_t on_a = 0;
-  size_t on_b = 0;
-  for (size_t i = 0; i < 10000; ++i) {
-    auto request = PutRequest("weighted-" + std::to_string(i * 2654435761ULL));
-    auto order = policy->PutOrder(registry, request);
-    ASSERT_FALSE(order.empty());
-    if (order.front() == dram_a) ++on_a;
-    if (order.front() == dram_b) ++on_b;
-  }
-
-  EXPECT_EQ(on_a + on_b, 10000u);
-  EXPECT_NEAR(static_cast<double>(on_a) / 10000.0, 0.3, 0.03);
-
-  auto repeated = PutRequest("stable-key");
-  auto first = policy->PutOrder(registry, repeated);
-  for (int i = 0; i < 10; ++i) {
-    EXPECT_EQ(policy->PutOrder(registry, repeated), first);
-  }
-}
-
-TEST(WeightedPlacementPolicy, ExplicitBackendNameOverridesWeightedSelection) {
-  BackendRegistry registry;
-  ASSERT_TRUE(registry.Register("dram_a", std::make_unique<MockBackend>(TierType::DRAM)));
-  ASSERT_TRUE(registry.Register("dram_b", std::make_unique<MockBackend>(TierType::DRAM)));
-  auto policy = MakeWeightedPlacementPolicy({{"dram_a", 1}, {"dram_b", 100}});
-
-  auto order = policy->PutOrder(registry, PutRequest("forced", "dram_a"));
-  ASSERT_FALSE(order.empty());
-  EXPECT_EQ(order.front(), registry.BackendId(registry.Get("dram_a")));
-}
-
-TEST(PeerPool, WeightedPolicyPlacesNewKeysOnMultipleBackends) {
-  BackendRegistry registry;
-  ASSERT_TRUE(registry.Register("dram_a", std::make_unique<MockBackend>(TierType::DRAM)));
-  ASSERT_TRUE(registry.Register("dram_b", std::make_unique<MockBackend>(TierType::DRAM)));
-  PeerPool pool(&registry, MakeWeightedPlacementPolicy({{"dram_a", 1}, {"dram_b", 1}}));
-
-  std::vector<PoolPlacementRequest> requests;
-  for (size_t i = 0; i < 128; ++i) {
-    requests.push_back(PutRequest("pool-weighted-" + std::to_string(i)));
-  }
-  auto results = pool.BatchAllocate(requests);
-
-  const uint32_t dram_a = registry.BackendId(registry.Get("dram_a"));
-  const uint32_t dram_b = registry.BackendId(registry.Get("dram_b"));
-  size_t on_a = 0;
-  size_t on_b = 0;
-  std::vector<PoolSlotRef> slots;
-  for (const auto& result : results) {
-    ASSERT_EQ(result.allocation.outcome, AllocateOutcome::kSuccessAllocated);
-    if (result.backend_id == dram_a) ++on_a;
-    if (result.backend_id == dram_b) ++on_b;
-    slots.push_back(PoolSlotRef{result.backend_id, result.allocation.slot_id});
-  }
-  EXPECT_GT(on_a, 0u);
-  EXPECT_GT(on_b, 0u);
-  pool.BatchAbort(slots);
-}
-
 // One node with an HBM pool on each GPU: a key whose data is on GPU 2 goes to
 // the pool on GPU 2, whatever its hash would have picked.
 TEST(PeerPool, HbmPutGoesToThePoolOnTheSourceGpu) {
@@ -739,8 +687,10 @@ TEST(PeerPool, HbmPutGoesToThePoolOnTheSourceGpu) {
     ASSERT_TRUE(
         registry.Register("hbm@" + std::to_string(device), std::make_unique<GpuBackend>(device)));
   }
-  PeerPool pool(&registry, MakeWeightedPlacementPolicy(
-                               {{"hbm@0", 1}, {"hbm@1", 1}, {"hbm@2", 1}, {"hbm@3", 1}}));
+  LocalCopyEngine engine;
+  PeerPool pool(&registry,
+                OneTierPolicy(registry, {{"hbm@0", 1}, {"hbm@1", 1}, {"hbm@2", 1}, {"hbm@3", 1}}),
+                &engine);
 
   std::vector<PoolPlacementRequest> from_gpu2, no_preference;
   for (size_t i = 0; i < 64; ++i) {
@@ -766,7 +716,8 @@ TEST(PeerPool, HbmPutFallsBackWhenThePoolOnTheSourceGpuIsFull) {
   BackendRegistry registry;
   ASSERT_TRUE(registry.Register("hbm@0", std::make_unique<GpuBackend>(0)));
   ASSERT_TRUE(registry.Register("hbm@1", std::make_unique<GpuBackend>(1, /*full=*/true)));
-  PeerPool pool(&registry, MakeWeightedPlacementPolicy({{"hbm@0", 1}, {"hbm@1", 1}}));
+  LocalCopyEngine engine;
+  PeerPool pool(&registry, OneTierPolicy(registry, {{"hbm@0", 1}, {"hbm@1", 1}}), &engine);
 
   auto result = pool.BatchAllocate({HbmPutFromGpu("spills", 1)}).front();
   EXPECT_EQ(result.allocation.outcome, AllocateOutcome::kSuccessAllocated);
@@ -787,32 +738,6 @@ TEST(PeerPool, SourceGpuDoesNotLiftAPoolOverAnEarlierMedium) {
   EXPECT_EQ(result.backend_id, registry.BackendId(registry.Get("dram")));
 }
 
-TEST(PeerPool, WeightedPolicyFallsBackWhenPrimaryHasNoSpace) {
-  BackendRegistry registry;
-  ASSERT_TRUE(registry.Register("dram_a", std::make_unique<NoSpaceBackend>(TierType::DRAM)));
-  ASSERT_TRUE(registry.Register("dram_b", std::make_unique<MockBackend>(TierType::DRAM)));
-  auto policy = MakeWeightedPlacementPolicy({{"dram_a", 1}, {"dram_b", 1}});
-
-  PoolPlacementRequest request;
-  bool found_primary = false;
-  for (size_t i = 0; i < 100; ++i) {
-    request = PutRequest("fallback-" + std::to_string(i));
-    auto order = policy->PutOrder(registry, request);
-    if (!order.empty() && order.front() == registry.BackendId(registry.Get("dram_a"))) {
-      found_primary = true;
-      break;
-    }
-  }
-  ASSERT_TRUE(found_primary);
-  ASSERT_EQ(policy->PutOrder(registry, request).front(),
-            registry.BackendId(registry.Get("dram_a")));
-
-  PeerPool pool(&registry, std::move(policy));
-  auto result = pool.BatchAllocate({request}).front();
-  EXPECT_EQ(result.allocation.outcome, AllocateOutcome::kSuccessAllocated);
-  EXPECT_EQ(result.backend_id, registry.BackendId(registry.Get("dram_b")));
-}
-
 TEST(TieredPlacementPolicy, SmallObjectsSkipMembersWithMinObjectSize) {
   BackendRegistry registry;
   ASSERT_TRUE(registry.Register("dram", std::make_unique<MockBackend>(TierType::DRAM)));
@@ -827,6 +752,36 @@ TEST(TieredPlacementPolicy, SmallObjectsSkipMembersWithMinObjectSize) {
     EXPECT_EQ(compiled.graph->PutOrder(key, 4096), (std::vector<uint32_t>{dram, ssd}));
     // Large and unknown sizes keep the plain weighted order.
     EXPECT_EQ(compiled.graph->PutOrder(key, 1 << 20), compiled.graph->PutOrder(key));
+  }
+}
+
+// The members of a tier share new keys by weight, and a key always hashes to
+// the same member, so a retry lands where the first attempt did.
+TEST(TieredPlacementPolicy, SharesKeysByWeightAndKeepsAKeyOnOneMember) {
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("dram_a", std::make_unique<MockBackend>(TierType::DRAM)));
+  ASSERT_TRUE(registry.Register("dram_b", std::make_unique<MockBackend>(TierType::DRAM)));
+  auto policy = OneTierPolicy(registry, {{"dram_a", 3}, {"dram_b", 7}});
+
+  const uint32_t dram_a = registry.BackendId(registry.Get("dram_a"));
+  const uint32_t dram_b = registry.BackendId(registry.Get("dram_b"));
+  size_t on_a = 0;
+  size_t on_b = 0;
+  for (size_t i = 0; i < 10000; ++i) {
+    auto request = PutRequest("weighted-" + std::to_string(i * 2654435761ULL));
+    auto order = policy->PutOrder(registry, request);
+    ASSERT_FALSE(order.empty());
+    if (order.front() == dram_a) ++on_a;
+    if (order.front() == dram_b) ++on_b;
+  }
+
+  EXPECT_EQ(on_a + on_b, 10000u);
+  EXPECT_NEAR(static_cast<double>(on_a) / 10000.0, 0.3, 0.03);
+
+  auto repeated = PutRequest("stable-key");
+  auto first = policy->PutOrder(registry, repeated);
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(policy->PutOrder(registry, repeated), first);
   }
 }
 
@@ -982,6 +937,28 @@ TEST(PeerPool, DiscardDeletesInsteadOfDemoting) {
   EXPECT_FALSE(registry.Get("hot")->Contains("gone"));
   EXPECT_FALSE(registry.Get("cold")->Contains("gone"));
   EXPECT_EQ(pool.PlacementCount(), 0u);
+}
+
+// BatchRemove's contract: a discard frees what nobody reads and leaves a copy
+// under a read lease to eviction.
+TEST(PeerPool, DiscardLeavesALeasedCopy) {
+  constexpr uint64_t kPageSize = 64;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kPageSize, 4);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  CommitKey(&pool, "free");
+  CommitKey(&pool, "leased");
+  // The read holds its copy for kNoExpiry.
+  ASSERT_TRUE(registry.Get("dram")->BatchResolve({"leased"}, false).front().found);
+
+  auto results = pool.Evict({"free", "leased", "missing"}, PoolEvictMode::kDiscard);
+  ASSERT_EQ(results.size(), 3u);
+  EXPECT_EQ(results[0].outcome, PoolEvictOutcome::kFreed);
+  EXPECT_EQ(results[1].outcome, PoolEvictOutcome::kNone);
+  EXPECT_EQ(results[2].outcome, PoolEvictOutcome::kNone);
+  EXPECT_FALSE(registry.Get("dram")->Contains("free"));
+  EXPECT_TRUE(registry.Get("dram")->Contains("leased"));
 }
 
 // Copy-promotes `key`: both media hold it, the placement is the hot copy, and
@@ -1677,6 +1654,101 @@ TEST(PeerPoolLocalEviction, TouchedKeysOutliveColderOnesInTheOrderGiven) {
   EXPECT_EQ(pool.LocalEvictionStats().keys, 4u);
 }
 
+// Force the legal interleaving between containment and lease acquisition.
+class EvictBeforeLookupLease final : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  std::vector<bool> Lease(const std::vector<std::string>& keys,
+                          std::chrono::milliseconds ttl) override {
+    evicted = Evict(keys);
+    return PageBackend::Lease(keys, ttl);
+  }
+  std::vector<EvictResult> evicted;
+};
+
+TEST(PeerPoolLocalEviction, LookupDoesNotReportAnObjectLostBeforeItsLease) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  PageBackend::OwnershipConfig ownership;
+  ownership.buffer_sizes = {10 * kHostPage};
+  auto backend = std::make_unique<EvictBeforeLookupLease>(TierType::DRAM, kHostPage, ownership,
+                                                          kNoExpiry, std::chrono::milliseconds(1));
+  auto* dram = backend.get();
+  ASSERT_TRUE(backend->Init(&engine));
+  ASSERT_TRUE(registry.Register("dram", std::move(backend)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  CommitKey(&pool, "raced");
+  ASSERT_TRUE(dram->Contains("raced"));
+  EXPECT_EQ(pool.Lookup({"raced", "missing"}), (std::vector<bool>{false, false}));
+  ASSERT_FALSE(dram->evicted.empty());
+  EXPECT_GT(dram->evicted.front().bytes_freed, 0u);
+  EXPECT_FALSE(dram->Contains("raced"));
+}
+
+TEST(PeerPoolLocalEviction, ALookupFencesTheKeysItFindsUntilTheLoad) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+
+  for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  EXPECT_EQ(pool.Lookup({"k0", "missing"}), (std::vector<bool>{true, false}));
+  CommitKey(&pool, "k8");
+
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_TRUE(dram->Contains("k0")) << "a looked-up key was evicted before its load";
+  for (int i = 1; i <= 4; ++i) EXPECT_FALSE(dram->Contains("k" + std::to_string(i))) << i;
+  for (int i = 5; i <= 8; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
+}
+
+// UMBP_LOOKUP_LEASE_MS=0, for clients that protect what they read themselves:
+// a lookup fences nothing, and a looked-up key goes in its turn.
+TEST(PeerPoolLocalEviction, ALookupFencesNothingWithTheLeaseOff) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  setenv("UMBP_LOOKUP_LEASE_MS", "0", 1);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);  // reads it once
+  unsetenv("UMBP_LOOKUP_LEASE_MS");
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+
+  for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  EXPECT_EQ(pool.Lookup({"k0", "missing"}), (std::vector<bool>{true, false}));
+  CommitKey(&pool, "k8");
+
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  for (int i = 0; i <= 3; ++i) EXPECT_FALSE(dram->Contains("k" + std::to_string(i))) << i;
+  for (int i = 4; i <= 8; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
+}
+
+// A check that is not a lookup (an L1 pool asking its backing store) leases
+// nothing even with the lease on, and a checked key goes in its turn.
+TEST(PeerPoolLocalEviction, ACheckWithoutTheLeaseFencesNothing) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+
+  for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  EXPECT_EQ(pool.BatchContains({"k0", "missing"}), (std::vector<bool>{true, false}));
+  CommitKey(&pool, "k8");
+
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  for (int i = 0; i <= 3; ++i) EXPECT_FALSE(dram->Contains("k" + std::to_string(i))) << i;
+  for (int i = 4; i <= 8; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
+}
+
 TEST(PeerPool, ATouchReachesEveryCopyInAMediumThatKeepsAnOrder) {
   LocalCopyEngine engine;
   BackendRegistry registry;
@@ -1764,6 +1836,113 @@ TEST(PeerPoolLocalEviction, RankedCandidatesGoFirstAndTheMediumCoversTheRest) {
   ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
   EXPECT_FALSE(answered.load()) << "the pass waited on the source";
   EXPECT_EQ(pool.LocalEvictionStats().master_keys, 2u);
+}
+
+TEST(PeerPoolLocalEviction, AnInProcessSourceIsAskedOnThePassAndUsedUntilItHasNothingLeft) {
+  // The L1 pools: the keys they still hold go before the medium's coldest,
+  // answer after answer, and the medium's order covers only the rest.
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  std::vector<std::string> held = {"k8", "k7", "k6"};  // most recently used first
+  std::atomic<int> queries{0};
+  pool.SetEvictionCandidateSource(
+      [&](TierType, const std::string&, uint64_t) -> std::optional<std::vector<EvictionOffer>> {
+        ++queries;
+        // One key an answer, slowly: the pass has nothing better to do than wait.
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        if (held.empty()) return std::nullopt;
+        std::vector<EvictionOffer> one = {{held.front(), 64}};
+        held.erase(held.begin());
+        return one;
+      },
+      /*in_process=*/true);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+
+  for (int i = 0; i < 9; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(dram->OwnedKeyCount(), 5u);
+  // Three from the source, in three answers; the fourth key is the medium's coldest.
+  for (const char* gone : {"k8", "k7", "k6", "k0"}) EXPECT_FALSE(dram->Contains(gone)) << gone;
+  for (int i = 1; i <= 5; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
+  EXPECT_EQ(queries.load(), 4)
+      << "asked again each time an answer ran out, once after the empty one";
+  EXPECT_EQ(pool.LocalEvictionStats().master_keys, 3u);
+}
+
+TEST(PeerPoolLocalEviction, AnObserverHearsOfEveryDropBeforeAndAfterAndOfAClear) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto* dram = registry.Get("dram");
+  std::mutex mutex;
+  std::vector<std::string> events;
+  PeerPool::DropObserver observer;
+  observer.will_drop = [&](const std::vector<std::string>& keys) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const std::string& key : keys) {
+      // Told before the key goes: it can still be read.
+      events.push_back("will " + key + (dram->Contains(key) ? " here" : " gone"));
+    }
+  };
+  observer.dropped = [&](const std::vector<std::string>& keys, const std::vector<bool>& gone) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      events.push_back("did " + keys[i] + (gone[i] ? " gone" : " kept") +
+                       (dram->Contains(keys[i]) ? " here" : ""));
+    }
+  };
+  observer.cleared = [&] {
+    std::lock_guard<std::mutex> lock(mutex);
+    events.push_back("cleared");
+  };
+  pool.SetDropObserver(observer);
+  const auto seen = [&] {
+    std::lock_guard<std::mutex> lock(mutex);
+    return events;
+  };
+
+  for (int i = 0; i < 4; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));  // the write's lease lapses
+  // An explicit eviction, of one key held and one that is not there.
+  pool.Evict(std::vector<std::string>{"k1", "missing"}, PoolEvictMode::kReclaim);
+  EXPECT_EQ(seen(), (std::vector<std::string>{"will k1 here", "did k1 gone"}));
+
+  // A key a reader holds is named, and reported kept.
+  {
+    const auto reading = pool.BatchResolve({"k2"}, false);
+    ASSERT_TRUE(reading.front().resolved.found);
+    pool.Evict(std::vector<std::string>{"k2"}, PoolEvictMode::kReclaim);
+    EXPECT_EQ(seen().back(), "did k2 kept here");
+  }
+
+  // The watermark worker's drops are reported the same way.
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.9, 0.5));
+  for (int i = 4; i < 10; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  ASSERT_TRUE(WaitUntil([&] {
+    const auto now = seen();
+    return std::count(now.begin(), now.end(), "did k0 gone") == 1;
+  }));
+
+  // Removed: nothing more is said.
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));  // the worker's pass is over
+  pool.SetDropObserver(PeerPool::DropObserver{});
+  const size_t said = seen().size();
+  ASSERT_TRUE(dram->Contains("k9"));
+  pool.Evict(std::vector<std::string>{"k9"}, PoolEvictMode::kReclaim);
+  EXPECT_FALSE(dram->Contains("k9"));
+  EXPECT_EQ(seen().size(), said);
+
+  pool.SetDropObserver(observer);
+  pool.ClearLocal();
+  EXPECT_EQ(seen().back(), "cleared");
 }
 
 TEST(PeerPoolLocalEviction, KeysUnderAReadLeaseAreNeverOffered) {
@@ -1895,6 +2074,427 @@ TEST(PeerPoolLocalEviction, RejectsBadConfigAndLeavesAnUnorderedMediumAlone) {
   ASSERT_TRUE(pool.EnableLocalEviction(id, 0.9, 0.5));
   pool.RunLocalEvictionOnceForTest();
   EXPECT_TRUE(registry.Get("dram")->Contains("k"));
+}
+
+// The fabric_strict shape of a node: host memory gets no descriptor (nothing
+// can export it), GPU memory does. Copies are memcpy so the bytes are real.
+class FabricShapedEngine final : public TransferEngine {
+ public:
+  const char* Name() const override { return "fabric-direct-test-copy"; }
+  TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
+                             int device) override {
+    auto ref = TransferRef::HostBytes(base, size, loc, device);
+    if (loc != mori::io::MemoryLocationType::GPU && !describe_host) return ref;
+    ref.mem.size = size;
+    ref.mem.data = reinterpret_cast<uintptr_t>(base);
+    ref.mem.loc = loc;
+    ref.mem.deviceId = device;
+    return ref;
+  }
+  void Deregister(const TransferRef&) override { ++deregistrations; }
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return src.HasHostPtr() && dst.HasHostPtr();
+  }
+  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t) const override {
+    return MakePairPlanBuilder(*this, [](TransferPlan* plan, const TransferItem& item) {
+      AppendSegment(plan, item.src_offset, item.dst_offset, item.size, item.tag);
+    });
+  }
+  // The `auto` shape instead: RDMA is there too, so host memory is described.
+  bool describe_host = false;
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    class Handle final : public TransferHandle {
+     public:
+      Handle(std::vector<TransferPlan> plans, FabricShapedEngine* owner)
+          : plans_(std::move(plans)), owner_(owner) {}
+      void Wait(std::vector<TransferFailure>* failures) override {
+        if (owner_->before_copy) owner_->before_copy();
+        if (owner_->fail) {
+          TransferFailure failure;
+          failure.code = owner_->failure_code;
+          for (const auto& plan : plans_)
+            failure.tags.insert(failure.tags.end(), plan.tags.begin(), plan.tags.end());
+          failures->push_back(std::move(failure));
+          return;
+        }
+        for (const auto& plan : plans_)
+          for (size_t i = 0; i < plan.sizes.size(); ++i)
+            std::memcpy(static_cast<char*>(plan.dst.host_ptr) + plan.dst_offsets[i],
+                        static_cast<const char*>(plan.src.host_ptr) + plan.src_offsets[i],
+                        plan.sizes[i]);
+        ++owner_->copies;
+      }
+
+     private:
+      std::vector<TransferPlan> plans_;
+      FabricShapedEngine* owner_;
+    };
+    return std::make_unique<Handle>(std::move(plans), this);
+  }
+  bool fail = false;
+  uint32_t failure_code = 0;
+  std::function<void()> before_copy;
+  std::atomic<int> copies{0};
+  std::atomic<int> deregistrations{0};
+};
+
+// Every remote node is reachable: these tests are about what the pool does.
+class KnownPeers final : public PeerDirectory {
+ public:
+  std::vector<uint8_t> PackedLocalEngineDesc() const override { return {}; }
+  bool EnsureRemoteEngine(const std::string& node, const std::string&) override {
+    if (reachable) ensured.push_back(node);
+    return reachable;
+  }
+  bool HasRemoteEngine(const std::string& node) const override {
+    return std::find(ensured.begin(), ensured.end(), node) != ensured.end();
+  }
+  void ForgetRemote(const std::string&) override {}
+  void CacheRemoteBuffers(const std::string&, const std::vector<BufferMemoryDescBytes>&) override {}
+  bool HasRemoteBuffers(const std::string&) const override { return true; }
+  std::vector<TransferRef> RemoteBufferSnapshot(const std::string&, uint32_t) const override {
+    return {};
+  }
+  bool reachable = true;
+  std::vector<std::string> ensured;
+};
+
+// A node whose only tier is host memory, with a GPU that can copy for it, and
+// another tray's exportable HBM as that GPU sees it.
+struct FabricDirectNode {
+  explicit FabricDirectNode(uint64_t tier_pages = 4, size_t remote_bytes = 256,
+                            std::chrono::milliseconds pending_ttl = kNoExpiry)
+      : remote_bytes_(remote_bytes) {
+    RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kPage, tier_pages, kNoExpiry,
+                        pending_ttl);
+    pool = std::make_unique<PeerPool>(&registry, MakeSingleBackendPolicy(), &engine);
+    pool->EnableFabricDirect(&peers);
+    total_bytes = registry.Get("dram")->Capacity().total_bytes;
+    for (size_t i = 0; i < remote_bytes; ++i) remote_bytes_[i] = static_cast<char>(40 + i);
+    remote = engine.RegisterMemory(remote_bytes_.data(), remote_bytes,
+                                   mori::io::MemoryLocationType::GPU, 0);
+  }
+  PoolPlacementRequest Write(const std::string& key, uint64_t size, bool offer = true) const {
+    auto request = PutRequest(key, "dram");
+    request.size = size;
+    request.remote_writer = true;
+    request.writer_requires_fabric = true;
+    request.writer_offers_pull = offer;
+    return request;
+  }
+  FabricDirectRange Range(uint64_t object_offset, uint64_t size, uint64_t remote_offset) const {
+    return {object_offset, size, remote, remote_offset};
+  }
+  static PoolCommitRequest Commit(const PoolAllocateResult& allocation, const std::string& key,
+                                  std::vector<FabricDirectRange> pull) {
+    return {{allocation.backend_id, allocation.allocation.slot_id}, key, std::move(pull)};
+  }
+  PageBackend* Backend() {
+    return static_cast<PageBackend*>(
+        static_cast<InstrumentedBackend*>(registry.Get("dram"))->Inner());
+  }
+  // The key's bytes as stored in the tier, read through its own pages.
+  std::vector<char> Stored(const std::string& key) {
+    auto* backend = registry.Get("dram");
+    const auto resolved = backend->BatchResolve({key}, false, false, ResolveReader::kLocal).front();
+    std::vector<char> out;
+    if (!resolved.found) return out;
+    for (const auto& page : resolved.pages) {
+      const auto* base = static_cast<const char*>(backend->BufferRef(page.buffer_index).host_ptr);
+      const uint64_t count = std::min<uint64_t>(kPage, resolved.size - out.size());
+      out.insert(out.end(), base + page.page_index * kPage, base + page.page_index * kPage + count);
+    }
+    return out;
+  }
+  static constexpr uint64_t kPage = 64;
+  FabricShapedEngine engine;
+  BackendRegistry registry;
+  KnownPeers peers;
+  std::unique_ptr<PeerPool> pool;
+  uint64_t total_bytes = 0;
+  std::vector<char> remote_bytes_;
+  TransferRef remote;
+  const FabricDirectPeer other{"tray-b", "engine-desc"};
+};
+
+TEST(PeerPoolFabricDirect, OwnerPullReadsTheWritersHbmStraightIntoAHostTier) {
+  FabricDirectNode node;
+  const auto request = node.Write("kv", 100);
+  const auto allocation = node.pool->BatchAllocate({request}).front();
+  ASSERT_EQ(allocation.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+  // No pages are handed out: the writer could not reach them anyway.
+  EXPECT_TRUE(allocation.owner_pull);
+  EXPECT_TRUE(allocation.allocation.pages.empty());
+  EXPECT_TRUE(allocation.allocation.descs.empty());
+
+  // The object is two source ranges, named out of order and cut off a page
+  // boundary: bytes [0,70) live at source offset 30, bytes [70,100) at 0.
+  const auto commit =
+      FabricDirectNode::Commit(allocation, "kv", {node.Range(70, 30, 0), node.Range(0, 70, 30)});
+  EXPECT_TRUE(node.pool->BatchCommit({commit}, &node.other).front().commit.success);
+  EXPECT_EQ(node.peers.ensured, (std::vector<std::string>{"pull:tray-b"}));
+  const auto stored = node.Stored("kv");
+  ASSERT_EQ(stored.size(), 100u);
+  for (size_t i = 0; i < 70; ++i) ASSERT_EQ(stored[i], node.remote_bytes_[30 + i]) << i;
+  for (size_t i = 70; i < 100; ++i) ASSERT_EQ(stored[i], node.remote_bytes_[i - 70]) << i;
+  const auto stats = node.pool->GetFabricDirectStats();
+  EXPECT_EQ(stats.pulled_writes, 1u);
+  EXPECT_EQ(stats.pulled_bytes, 100u);
+  EXPECT_EQ(stats.failures, 0u);
+  EXPECT_EQ(node.engine.copies, 1);
+  // A repeated commit finds the slot gone; the source is not read again.
+  EXPECT_FALSE(node.pool->BatchCommit({commit}, &node.other).front().commit.success);
+  EXPECT_EQ(node.engine.copies, 1);
+}
+
+TEST(PeerPoolFabricDirect, OwnerPullIsOnlyForWritesThatNeedAndOfferIt) {
+  FabricDirectNode node;
+  // No offer: the source is not exportable, so there is nothing to read.
+  const auto plain = node.pool->BatchAllocate({node.Write("plain", 64, /*offer=*/false)}).front();
+  EXPECT_FALSE(plain.owner_pull);
+  EXPECT_FALSE(plain.allocation.pages.empty());
+  // A writer in this process copies into the tier itself.
+  auto local = node.Write("local", 64);
+  local.remote_writer = false;
+  EXPECT_FALSE(node.pool->BatchAllocate({local}).front().owner_pull);
+  // Without the fabric enabled on this node there is no GPU to copy with.
+  node.pool->EnableFabricDirect(nullptr);
+  EXPECT_FALSE(node.pool->BatchAllocate({node.Write("off", 64)}).front().owner_pull);
+
+  // A tier whose pages carry a descriptor is reachable by a writer with
+  // another transport, but not by one that has the fabric alone.
+  FabricShapedEngine registering;
+  registering.describe_host = true;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &registering, "dram", TierType::DRAM, 64, 4);
+  ASSERT_TRUE(registry.Get("dram")->BufferRef(0).HasMemoryDesc());
+  KnownPeers peers;
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &registering);
+  pool.EnableFabricDirect(&peers);
+  auto mixed = node.Write("mixed", 64);
+  mixed.writer_requires_fabric = false;
+  const auto reachable = pool.BatchAllocate({mixed}).front();
+  EXPECT_FALSE(reachable.owner_pull);
+  EXPECT_FALSE(reachable.allocation.pages.empty());
+  EXPECT_TRUE(pool.BatchAllocate({node.Write("strict", 64)}).front().owner_pull);
+}
+
+TEST(PeerPoolFabricDirect, OwnerPullPublishesNothingItDidNotFill) {
+  FabricDirectNode node;
+  // A gap, an overlap, a short tail or no ranges would publish bytes nobody
+  // wrote. Each is refused before any copy is posted and returns the pages.
+  const std::vector<std::vector<FabricDirectRange>> bad{
+      {},
+      {node.Range(0, 60, 0), node.Range(70, 30, 60)},
+      {node.Range(0, 70, 0), node.Range(60, 40, 0)},
+      {node.Range(0, 99, 0)},
+      {node.Range(0, 100, 0), node.Range(100, 1, 0)},
+  };
+  for (size_t attempt = 0; attempt < bad.size(); ++attempt) {
+    SCOPED_TRACE(attempt);
+    const auto allocation = node.pool->BatchAllocate({node.Write("kv", 100)}).front();
+    ASSERT_TRUE(allocation.owner_pull);
+    EXPECT_FALSE(
+        node.pool
+            ->BatchCommit({FabricDirectNode::Commit(allocation, "kv", bad[attempt])}, &node.other)
+            .front()
+            .commit.success);
+    EXPECT_FALSE(node.registry.Get("dram")->Contains("kv"));
+    EXPECT_EQ(node.registry.Get("dram")->Capacity().available_bytes, node.total_bytes);
+  }
+  EXPECT_EQ(node.engine.copies, 0);
+
+  // A copy that fails, or a writer whose engine cannot be registered, also
+  // publishes nothing.
+  for (const bool unreachable : {false, true}) {
+    SCOPED_TRACE(unreachable);
+    node.engine.fail = !unreachable;
+    node.peers.reachable = !unreachable;
+    node.peers.ensured.clear();
+    const auto allocation = node.pool->BatchAllocate({node.Write("kv", 64)}).front();
+    ASSERT_TRUE(allocation.owner_pull);
+    EXPECT_FALSE(
+        node.pool
+            ->BatchCommit({FabricDirectNode::Commit(allocation, "kv", {node.Range(0, 64, 0)})},
+                          &node.other)
+            .front()
+            .commit.success);
+    EXPECT_FALSE(node.registry.Get("dram")->Contains("kv"));
+    EXPECT_EQ(node.registry.Get("dram")->Capacity().available_bytes, node.total_bytes);
+  }
+  EXPECT_EQ(node.pool->GetFabricDirectStats().failures, bad.size() + 2);
+}
+
+TEST(PeerPoolFabricDirect, AbortAndRepeatedCommitWaitForTheCopyInFlight) {
+  FabricDirectNode node;
+  const auto allocation = node.pool->BatchAllocate({node.Write("kv", 64)}).front();
+  ASSERT_TRUE(allocation.owner_pull);
+  const auto commit = FabricDirectNode::Commit(allocation, "kv", {node.Range(0, 64, 0)});
+  // While this node's GPU is reading the writer's memory, neither an abort nor
+  // a repeated commit may answer: the writer takes either as leave to reuse it.
+  std::promise<void> entered, release;
+  auto released = release.get_future().share();
+  node.engine.before_copy = [&] {
+    entered.set_value();
+    released.wait();
+  };
+  auto committing = std::async(std::launch::async, [&] {
+    return node.pool->BatchCommit({commit}, &node.other).front().commit.success;
+  });
+  entered.get_future().wait();
+  node.engine.before_copy = nullptr;
+  auto aborting = std::async(std::launch::async, [&] {
+    return node.pool->BatchAbort({{allocation.backend_id, allocation.allocation.slot_id}});
+  });
+  auto repeating = std::async(std::launch::async, [&] {
+    return node.pool->BatchCommit({commit}, &node.other).front().commit.success;
+  });
+  EXPECT_EQ(aborting.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  EXPECT_EQ(repeating.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  release.set_value();
+  EXPECT_TRUE(committing.get());
+  (void)aborting.get();
+  EXPECT_FALSE(repeating.get());
+  EXPECT_EQ(node.Stored("kv").front(), node.remote_bytes_[0]);
+  EXPECT_EQ(node.engine.copies, 1);
+}
+
+TEST(PeerPoolFabricDirect, OwnerPullHoldsPagesPastTtlUntilTheCopySettles) {
+  for (const bool fail : {false, true}) {
+    SCOPED_TRACE(fail);
+    FabricDirectNode node(1, 64, std::chrono::milliseconds(100));
+    auto* backend = node.Backend();
+    const auto allocation = node.pool->BatchAllocate({node.Write("kv", 64)}).front();
+    ASSERT_TRUE(allocation.owner_pull);
+    const auto slot = allocation.allocation.slot_id;
+    node.engine.fail = fail;
+    node.engine.before_copy = [&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      backend->RunReaperOnceForTest();
+      EXPECT_EQ(backend->Capacity().available_bytes, node.total_bytes - FabricDirectNode::kPage);
+      EXPECT_FALSE(backend->BatchAbort({slot}).front());
+      EXPECT_FALSE(backend->BatchCommit({{slot, "kv"}}).front().success);
+      auto competing = PutRequest("new", "dram");
+      competing.size = node.total_bytes;
+      EXPECT_EQ(node.pool->BatchAllocate({competing}).front().allocation.outcome,
+                AllocateOutcome::kFailedNoSpace);
+    };
+    const auto committed = node.pool->BatchCommit(
+        {FabricDirectNode::Commit(allocation, "kv", {node.Range(0, 64, 0)})}, &node.other);
+    EXPECT_EQ(committed.front().commit.success, !fail);
+    if (!fail) EXPECT_EQ(node.Stored("kv"), node.remote_bytes_);
+    // A completed failure returns the page immediately; a completed success
+    // can be cleared normally. Neither leaves a destination hold behind.
+    if (fail) EXPECT_EQ(backend->Capacity().available_bytes, node.total_bytes);
+    node.pool->ClearLocal();
+    backend->ClearFullSyncAcked();
+    EXPECT_EQ(backend->Capacity().available_bytes, node.total_bytes);
+  }
+}
+
+TEST(PeerPoolFabricDirect, UnconfirmedOwnerPullKeepsPagesAcrossAbortClearAndShutdown) {
+  for (const bool throws : {false, true}) {
+    SCOPED_TRACE(throws);
+    FabricDirectNode node(1, 64, std::chrono::milliseconds(100));
+    auto* backend = node.Backend();
+    const auto allocation = node.pool->BatchAllocate({node.Write("kv", 64)}).front();
+    ASSERT_TRUE(allocation.owner_pull);
+    const auto slot = allocation.allocation.slot_id;
+    node.engine.fail = !throws;
+    node.engine.failure_code = static_cast<uint32_t>(mori::io::StatusCode::ERR_GPU_OP);
+    if (throws) node.engine.before_copy = [] { throw std::runtime_error("completion unknown"); };
+    const auto commit = [&] {
+      return node.pool->BatchCommit(
+          {FabricDirectNode::Commit(allocation, "kv", {node.Range(0, 64, 0)})}, &node.other);
+    };
+    if (throws)
+      EXPECT_THROW(commit(), std::runtime_error);
+    else
+      EXPECT_FALSE(commit().front().commit.success);
+    EXPECT_FALSE(node.pool->BatchAbort({{allocation.backend_id, slot}}).front());
+    node.pool->ClearLocal();
+    backend->ClearFullSyncAcked();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    backend->RunReaperOnceForTest();
+    EXPECT_EQ(backend->Capacity().available_bytes, node.total_bytes - FabricDirectNode::kPage);
+    auto competing = PutRequest("new", "dram");
+    competing.size = node.total_bytes;
+    EXPECT_EQ(node.pool->BatchAllocate({competing}).front().allocation.outcome,
+              AllocateOutcome::kFailedNoSpace);
+    backend->Shutdown();
+    EXPECT_EQ(node.engine.deregistrations, 0);
+    // Simulate a later confirmed completion. Clear invalidated this generation,
+    // so even a successful late copy cannot publish the old key.
+    EXPECT_FALSE(backend->FinishOwnerPull(slot, "kv", true).success);
+    EXPECT_EQ(backend->Capacity().available_bytes, node.total_bytes);
+    EXPECT_FALSE(backend->Contains("kv"));
+    backend->Shutdown();
+    EXPECT_EQ(node.engine.deregistrations, 1);
+  }
+}
+
+TEST(PeerPoolFabricDirect, OwnerPushWritesAHostTierStraightIntoTheReadersHbm) {
+  FabricDirectNode node;
+  // Two keys in the tier, written through their own pages.
+  for (const std::string key : {"a", "b"}) {
+    auto request = PutRequest(key, "dram");
+    request.size = 100;
+    const auto allocation = node.pool->BatchAllocate({request}).front();
+    ASSERT_EQ(allocation.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+    auto* backend = node.registry.Get("dram");
+    for (uint64_t i = 0; i < 100; ++i) {
+      const auto& page = allocation.allocation.pages[i / FabricDirectNode::kPage];
+      static_cast<char*>(
+          backend->BufferRef(page.buffer_index)
+              .host_ptr)[page.page_index * FabricDirectNode::kPage + i % FabricDirectNode::kPage] =
+          static_cast<char>((key == "a" ? 1 : 101) + i);
+    }
+    ASSERT_TRUE(node.pool
+                    ->BatchCommit({PoolCommitRequest{
+                        {allocation.backend_id, allocation.allocation.slot_id}, key}})
+                    .front()
+                    .commit.success);
+  }
+  std::fill(node.remote_bytes_.begin(), node.remote_bytes_.end(), char{0x5A});
+
+  // Ranges that cross a page boundary, land out of order in the reader's
+  // memory, and leave the rest of it untouched. "gone" is not in the tier.
+  const auto pushed = node.pool->PushToReader({"a", "gone", "b"},
+                                              {{node.Range(60, 30, 100), node.Range(0, 10, 0)},
+                                               {node.Range(0, 8, 200)},
+                                               {node.Range(90, 10, 50)}},
+                                              node.other);
+  EXPECT_EQ(pushed, (std::vector<bool>{true, false, true}));
+  EXPECT_EQ(node.peers.ensured, (std::vector<std::string>{"push:tray-b"}));
+  for (size_t i = 0; i < node.remote_bytes_.size(); ++i) {
+    char want = 0x5A;
+    if (i < 10) want = static_cast<char>(1 + i);
+    if (i >= 100 && i < 130) want = static_cast<char>(1 + 60 + (i - 100));
+    if (i >= 50 && i < 60) want = static_cast<char>(101 + 90 + (i - 50));
+    ASSERT_EQ(node.remote_bytes_[i], want) << i;
+  }
+  const auto stats = node.pool->GetFabricDirectStats();
+  EXPECT_EQ(stats.pushed_reads, 2u);
+  EXPECT_EQ(stats.pushed_bytes, 50u);
+
+  // A range past the object, or past the reader's registration, is refused
+  // whole: nothing of that key is written.
+  std::fill(node.remote_bytes_.begin(), node.remote_bytes_.end(), char{0x5A});
+  EXPECT_EQ(node.pool->PushToReader({"a", "b"},
+                                    {{node.Range(0, 10, 0), node.Range(95, 10, 20)},
+                                     {node.Range(0, 10, node.remote_bytes_.size() - 5)}},
+                                    node.other),
+            (std::vector<bool>{false, false}));
+  for (char byte : node.remote_bytes_) ASSERT_EQ(byte, 0x5A);
+  // A failed copy is a failed read, and a reader that cannot be registered
+  // is not written at all.
+  node.engine.fail = true;
+  EXPECT_EQ(node.pool->PushToReader({"a"}, {{node.Range(0, 10, 0)}}, node.other),
+            (std::vector<bool>{false}));
+  node.engine.fail = false;
+  node.peers.reachable = false;
+  EXPECT_EQ(node.pool->PushToReader({"a"}, {{node.Range(0, 10, 0)}}, {"tray-c", "engine-desc"}),
+            (std::vector<bool>{false}));
 }
 
 // ---- Pool rules: the four management decisions follow the key's class ----

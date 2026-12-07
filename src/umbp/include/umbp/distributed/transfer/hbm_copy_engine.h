@@ -101,10 +101,39 @@ class HbmCopyEngine final : public TransferEngine {
   // is the only layer that sees the segment shape a copy actually decomposes
   // into, which is what decides whether a kernel beats the copy engine.
   void AddHostGatherRegion(void* base, size_t bytes);
+  // Releases the region added at `base`; the caller has drained every copy
+  // that could still name it.
+  void RemoveHostGatherRegion(const void* base);
+  // The registered piece holding `ptr` as `device_id` sees it, or false when
+  // no registered region covers it or that device cannot address the one that
+  // does. What a transport needs to treat the piece as an endpoint.
+  bool HostRegionDevicePiece(const void* ptr, int device_id, HostDevicePiece* out) const;
+  // The same against `budget` instead of the process's limit on registered
+  // host memory (UMBP_DRAM_HOST_REGISTER_MAX_MB); for tests.
+  void AddHostGatherRegion(void* base, size_t bytes, HostRegistrationBudget* budget);
   void ClearHostGatherRegions();
 
   // Both endpoints addressable in this process, at least one of them GPU.
+  //
+  // With YieldRegisteredHostGpuPairs(true, min_bytes), an item of at least
+  // `min_bytes` between a host and a GPU buffer that are BOTH registered with
+  // mori-io is declined by CanHandleSized, so the composite hands it to the
+  // engine behind this one: MoriIoEngine with local loopback, which moves it
+  // through the NIC instead of the copy engine or a gather kernel.  Smaller
+  // items, a pair with either side unregistered, and GPU <-> GPU stay here.
+  // CanHandle itself keeps answering true: this engine CAN carry the pair.
+  // Set once, at composition, only when that engine can really take the pair.
   bool CanHandle(const TransferRef& src, const TransferRef& dst) const override;
+  bool CanHandleSized(const TransferRef& src, const TransferRef& dst,
+                      uint64_t item_bytes) const override;
+  // `min_item_bytes` has no default on purpose: 0 yields every item, which is
+  // the most aggressive setting, not a safe one.  Pass the SAME floor the
+  // engine behind this one was given (MoriIoEngine::LocalLoopbackMinBytes), so
+  // that every item one engine declines the other takes.
+  void YieldRegisteredHostGpuPairs(bool yield, uint64_t min_item_bytes) {
+    yield_registered_host_gpu_pairs_ = yield;
+    yield_min_item_bytes_ = min_item_bytes;
+  }
 
   // One plan per buffer pair, contiguous segments merged (each hipMemcpy has a
   // launch cost); a segment never crosses a host registration piece.
@@ -184,6 +213,8 @@ class HbmCopyEngine final : public TransferEngine {
   // Kernels take this, never the host pointer -- see HostTierRegistration.
   void* HostRegionDeviceAddress(const void* ptr, size_t size, int device_id) const;
 
+  bool yield_registered_host_gpu_pairs_ = false;  // set once, at composition
+  uint64_t yield_min_item_bytes_ = 0;
   mutable std::mutex host_regions_mutex_;
   std::vector<std::unique_ptr<HostTierRegistration>> host_regions_;
 };

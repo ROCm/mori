@@ -36,6 +36,7 @@
 
 #include "umbp/common/env_time.h"
 #include "umbp/common/parallel_for.h"
+#include "umbp/distributed/range_map.h"
 
 namespace mori::umbp {
 
@@ -51,6 +52,10 @@ std::chrono::milliseconds EvictDemotionRetryBudget() {
 }
 // Pause before a lone retry, so waiting out pressure does not spin the worker.
 constexpr std::chrono::milliseconds kEvictRetryIdlePause{20};
+
+// A lookup lease past this would only keep keys from eviction for nothing (and
+// overflow the deadline arithmetic for absurd values).
+constexpr std::chrono::milliseconds kMaxLookupLeaseTtl{std::chrono::minutes(10)};
 
 // One tier over one backend that never offloads or promotes (pure SSD): no
 // transition to plan, so a resolve can take the policy-free direct path.
@@ -102,7 +107,13 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
       policy_(std::move(policy)),
       transfer_engine_(transfer_engine),
       tier_graph_(policy_ == nullptr ? nullptr : policy_->TierGraph()),
-      transition_executor_(backends, transfer_engine) {
+      transition_executor_(backends, transfer_engine),
+      // How long a lookup keeps the keys it finds from eviction, so the load
+      // that follows it still finds them; 0 takes no lease.
+      lookup_lease_ttl_(
+          std::min(GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", std::chrono::milliseconds(5000),
+                                      /*min_allowed=*/0),
+                   kMaxLookupLeaseTtl)) {
   if (backends_ != nullptr) {
     uint64_t keys = 0;
     for (uint32_t id = 0; id < BackendRegistry::kMaxBackends; ++id) {
@@ -531,6 +542,8 @@ void PeerPool::TransitionWorkerLoop() {
     }
     bool retry = false;
     bool evict_retry = false;
+    bool dropped_key = false;  // a demotion that could not be carried out dropped the copy
+    bool dropped_key_gone = false;
     {
       std::unique_lock<std::mutex> lock(operation_mutex_);
       if (tier_graph_ != nullptr) {
@@ -547,7 +560,11 @@ void PeerPool::TransitionWorkerLoop() {
               job.evict && !result.success && result.retryable &&
               std::chrono::steady_clock::now() - job.first_attempt < evict_demotion_retry_budget_;
           if (evict_retry) ++transition_metrics_.retried;
-          if (job.evict && !result.success && !evict_retry) DropEvictedCopyLocked(job);
+          if (job.evict && !result.success && !evict_retry) {
+            DropEvictedCopyLocked(job);
+            dropped_key_gone = FindOwnerLocked(job.key) == BackendRegistry::kMaxBackends;
+            dropped_key = true;
+          }
           const bool still_pressured =
               watermark_driven && tier_graph_->AtOrAbove(job.source_tier, tier.low_watermark);
           retry = (still_pressured && !result.success && job.attempts < 3) || evict_retry;
@@ -560,6 +577,12 @@ void PeerPool::TransitionWorkerLoop() {
             EnqueueWatermarkCandidatesLocked(job.source_tier, kWatermarkCandidateBatch);
           }
         }
+      }
+    }
+    if (dropped_key) {
+      const auto observer = DropObserverNow();
+      if (observer != nullptr && observer->dropped) {
+        observer->dropped({job.key}, {dropped_key_gone});
       }
     }
     if (evict_retry) {
@@ -740,7 +763,8 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
             const auto expires_at =
                 ttl_ms == 0 ? std::chrono::steady_clock::time_point::max()
                             : std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);
-            pending_keys_[requests[index].key] = PendingPlacement{backend_id, slot_id, expires_at};
+            pending_keys_[requests[index].key] = PendingPlacement{
+                backend_id, slot_id, expires_at, PlanOwnerPull(requests[index], &out[index])};
             pending_slots_[{backend_id, slot_id}] = requests[index].key;
             break;
           }
@@ -763,13 +787,212 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
   return out;
 }
 
-std::vector<PoolCommitResult> PeerPool::BatchCommit(
-    const std::vector<PoolCommitRequest>& requests) {
+std::shared_ptr<const PeerPool::PullSlot> PeerPool::PlanOwnerPull(
+    const PoolPlacementRequest& request, PoolAllocateResult* result) const {
+  auto& allocation = result->allocation;
+  if (!request.remote_writer || !request.writer_offers_pull || !FabricDirectEnabled() ||
+      allocation.pages.empty() || allocation.file_ref.IsFile())
+    return nullptr;
+  auto* backend = backends_->Get(result->backend_id);
+  if (backend == nullptr) return nullptr;
+  // Pages the writer can name need no help: HBM, or host memory another
+  // transport registered -- unless the fabric is all the writer has.
+  const TransferRef storage = backend->BufferRef(allocation.pages.front().buffer_index);
+  if (storage.loc != mori::io::MemoryLocationType::CPU ||
+      (storage.HasMemoryDesc() && !request.writer_requires_fabric))
+    return nullptr;
+  auto slot = std::make_shared<PullSlot>();
+  slot->pages = std::move(allocation.pages);
+  slot->page_size = allocation.page_size;
+  slot->size = request.size;
+  allocation.pages.clear();
+  allocation.descs.clear();
+  result->owner_pull = true;
+  return slot;
+}
+
+namespace {
+
+// A local buffer as a bare copy endpoint: the planner needs the address, not
+// the registration a remote peer would use to reach it.
+TransferRef LocalBytes(const TransferRef& buffer) {
+  return TransferRef::HostBytes(buffer.host_ptr, buffer.size, buffer.loc, buffer.device);
+}
+
+// Plans, posts and waits. Tags that were rejected or failed are marked.
+void RunDirectCopies(TransferEngine* engine, const std::vector<TransferItem>& items,
+                     std::vector<char>* failed, bool* settled = nullptr) {
+  if (items.empty()) return;
+  auto planned = engine->Plan(items);
+  for (size_t tag : planned.rejected_tags) (*failed)[tag] = 1;
+  // A rejected object posts nothing: drop the plans that carry only it.
+  planned.plans.erase(std::remove_if(planned.plans.begin(), planned.plans.end(),
+                                     [&](const TransferPlan& plan) {
+                                       return std::all_of(
+                                           plan.tags.begin(), plan.tags.end(),
+                                           [&](size_t tag) { return (*failed)[tag] != 0; });
+                                     }),
+                      planned.plans.end());
+  if (planned.plans.empty()) return;
+  auto handle = engine->Submit(std::move(planned.plans));
+  if (handle == nullptr) {
+    std::fill(failed->begin(), failed->end(), 1);
+    return;
+  }
+  std::vector<TransferFailure> failures;
+  handle->Wait(&failures);
+  for (const auto& failure : failures) {
+    // FABRIC reports both submission and synchronization failures with this
+    // code. Conservatively retain owner-pull destinations when GPU completion
+    // cannot be distinguished from a completed failure.
+    if (settled != nullptr &&
+        failure.code == static_cast<uint32_t>(mori::io::StatusCode::ERR_GPU_OP))
+      *settled = false;
+    for (size_t tag : failure.tags)
+      if (tag < failed->size()) (*failed)[tag] = 1;
+  }
+}
+
+}  // namespace
+
+bool PeerPool::KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) const {
+  if (fabric_peers_ == nullptr || peer.node_id.empty()) return false;
+  // Registered once: a repeat would only reset the engine's routing cache.
+  const std::string name = role + peer.node_id;
+  return fabric_peers_->HasRemoteEngine(name) ||
+         fabric_peers_->EnsureRemoteEngine(name, peer.engine_desc);
+}
+
+bool PeerPool::PullIntoSlot(uint32_t backend_id, const PullSlot& slot,
+                            const std::vector<FabricDirectRange>& wanted, bool* settled) {
+  auto* backend = backends_ == nullptr ? nullptr : backends_->Get(backend_id);
+  if (backend == nullptr) return false;
+  // The ranges must account for every byte the commit will publish.
+  auto ranges = wanted;
+  std::sort(ranges.begin(), ranges.end(),
+            [](const auto& a, const auto& b) { return a.object_offset < b.object_offset; });
+  uint64_t covered = 0;
+  for (const auto& range : ranges) {
+    if (range.size == 0 || range.object_offset != covered || range.size > slot.size - covered)
+      return false;
+    covered += range.size;
+  }
+  if (covered != slot.size) return false;
+
+  std::vector<TransferItem> items;
+  for (const auto& range : ranges) {
+    const bool walked = ForEachRangePageFragment(
+        slot.pages, slot.page_size, slot.size, range.object_offset, range.size,
+        [&](size_t page, uint64_t tier_offset, size_t fragment, size_t copied) {
+          TransferItem item;
+          item.tag = 0;
+          item.src = range.remote;
+          item.src_offset = range.remote_offset + copied;
+          item.dst = LocalBytes(backend->BufferRef(slot.pages[page].buffer_index));
+          item.dst_offset = tier_offset;
+          item.size = fragment;
+          if (!item.dst.HasHostPtr() || tier_offset > item.dst.size ||
+              fragment > item.dst.size - tier_offset)
+            return false;
+          items.push_back(std::move(item));
+          return true;
+        });
+    if (!walked) return false;
+  }
+  std::vector<char> failed(1, 0);
+  RunDirectCopies(transfer_engine_, items, &failed, settled);
+  return failed[0] == 0;
+}
+
+std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
+                                         const std::vector<std::vector<FabricDirectRange>>& ranges,
+                                         const FabricDirectPeer& reader) {
+  std::vector<bool> out(keys.size(), false);
+  if (!FabricDirectEnabled() || ranges.size() != keys.size() || !KnowsFabricPeer("push:", reader))
+    return out;
+  // A local resolve: every hit carries a hold that keeps its pages where they
+  // are until this function drops it, which is after the copies finish.
+  auto resolved =
+      BatchResolve(keys, /*include_descs=*/false, /*allow_file_refs=*/false, ResolveReader::kLocal);
+  std::lock_guard<std::mutex> direct_lock(fabric_direct_mutex_);
+  std::vector<TransferItem> items;
+  std::vector<char> failed(keys.size(), 1);
+  std::vector<uint64_t> bytes(keys.size(), 0);
+  for (size_t i = 0; i < keys.size() && i < resolved.size(); ++i) {
+    const auto& entry = resolved[i];
+    const auto& found = entry.resolved;
+    auto* backend = backends_->Get(entry.backend_id);
+    if (!found.found || backend == nullptr || found.pages.empty() || found.page_size == 0 ||
+        found.file_ref.IsFile() || ranges[i].empty())
+      continue;
+    // A staged medium may publish only a window of the object.
+    const uint64_t window_begin = found.covered_size == 0 ? 0 : found.covered_offset;
+    const uint64_t window_bytes = found.covered_size == 0 ? found.size : found.covered_size;
+    const size_t first_item = items.size();
+    bool ok = true;
+    for (const auto& range : ranges[i]) {
+      if (range.size == 0 || range.object_offset < window_begin ||
+          range.object_offset - window_begin > window_bytes ||
+          range.size > window_bytes - (range.object_offset - window_begin) ||
+          range.remote_offset > range.remote.size ||
+          range.size > range.remote.size - range.remote_offset) {
+        ok = false;
+        break;
+      }
+      ok = ForEachRangePageFragment(
+          found.pages, found.page_size, window_bytes, range.object_offset - window_begin,
+          range.size, [&](size_t page, uint64_t tier_offset, size_t fragment, size_t copied) {
+            TransferItem item;
+            item.tag = i;
+            item.src = LocalBytes(backend->BufferRef(found.pages[page].buffer_index));
+            item.src_offset = tier_offset;
+            item.dst = range.remote;
+            item.dst_offset = range.remote_offset + copied;
+            item.size = fragment;
+            if (!item.src.HasHostPtr() || tier_offset > item.src.size ||
+                fragment > item.src.size - tier_offset)
+              return false;
+            items.push_back(std::move(item));
+            return true;
+          });
+      if (!ok) break;
+      bytes[i] += range.size;
+    }
+    if (!ok) {
+      items.resize(first_item);
+      continue;
+    }
+    failed[i] = 0;
+  }
+  RunDirectCopies(transfer_engine_, items, &failed);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    out[i] = failed[i] == 0;
+    if (out[i]) {
+      pushed_reads_.fetch_add(1, std::memory_order_relaxed);
+      pushed_bytes_.fetch_add(bytes[i], std::memory_order_relaxed);
+    } else if (i < resolved.size() && resolved[i].resolved.found) {
+      fabric_direct_failures_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  return out;
+}
+
+std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommitRequest>& requests,
+                                                    const FabricDirectPeer* writer) {
   // Backend commits run without operation_mutex_; this keeps ClearLocal out meanwhile.
   std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
+  // A commit that carries pull ranges has this node's GPU read the writer's
+  // memory. Taken before the slot is claimed, so a repeated commit of the same
+  // slot answers only once the first one's copy has finished.
+  const bool pulling = std::any_of(requests.begin(), requests.end(),
+                                   [](const auto& request) { return !request.pull.empty(); });
+  std::unique_lock<std::mutex> direct_lock(fabric_direct_mutex_, std::defer_lock);
+  if (pulling) direct_lock.lock();
   std::unique_lock<std::mutex> operation_lock(operation_mutex_);
   std::vector<PoolCommitResult> out(requests.size());
   if (backends_ == nullptr) return out;
+  // Owner-pull slots claimed below: request index -> the pages to fill.
+  std::map<size_t, std::shared_ptr<const PullSlot>> to_pull;
 
   const auto release_pending = [&](const PoolSlotRef& slot) {
     auto pending = pending_slots_.find({slot.backend_id, slot.local_slot_id});
@@ -803,6 +1026,18 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(
     }
     // Claimed: a second commit of this slot finds nothing, and the key stays
     // reserved so racing puts see it in flight. No expiry: a hung commit pins it.
+    if (pending->second.pull != nullptr) {
+      // Claim the actual allocation under the backend lock: the reaper can
+      // run independently of this pool and no time budget bounds a GPU copy.
+      auto* backend = backends_->Get(requests[i].slot.backend_id);
+      if (backend == nullptr || !backend->BeginOwnerPull(requests[i].slot.local_slot_id)) {
+        if (backend != nullptr) backend->BatchAbort({requests[i].slot.local_slot_id});
+        release_pending(requests[i].slot);
+        fabric_direct_failures_.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      to_pull.emplace(i, pending->second.pull);
+    }
     accepted_slots.insert(slot_key);
     pending_slots_.erase(slot);
     pending->second.expires_at = std::chrono::steady_clock::time_point::max();
@@ -812,17 +1047,53 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(
   // Unlocked: an SSD commit is the device write, and every lookup and read
   // needs this lock.
   operation_lock.unlock();
+  // Fill the owner-pull slots first: the backend commit below publishes the
+  // key, and until this copy has finished its pages hold nothing. An exception
+  // leaves the backend hold intact: completion has not been confirmed.
+  std::set<size_t> unfilled;
+  std::set<size_t> unconfirmed;
+  if (!to_pull.empty()) {
+    const bool writer_known = writer != nullptr && KnowsFabricPeer("pull:", *writer);
+    for (const auto& [index, slot] : to_pull) {
+      bool settled = true;
+      const bool copied = writer_known && PullIntoSlot(requests[index].slot.backend_id, *slot,
+                                                       requests[index].pull, &settled);
+      if (!settled) unconfirmed.insert(index);
+      if (copied && settled) {
+        pulled_writes_.fetch_add(1, std::memory_order_relaxed);
+        pulled_bytes_.fetch_add(slot->size, std::memory_order_relaxed);
+        continue;
+      }
+      unfilled.insert(index);
+      fabric_direct_failures_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
   std::map<uint32_t, std::vector<CommitResult>> results;
-  for (const auto& [backend_id, indices] : by_backend) {
+  for (auto& [backend_id, indices] : by_backend) {
     auto* backend = backends_->Get(backend_id);
     if (backend == nullptr) continue;
     std::vector<CommitRequest> backend_requests;
+    std::vector<CommitResult> backend_results(indices.size());
+    std::vector<size_t> committed;
     backend_requests.reserve(indices.size());
-    for (size_t index : indices) {
+    for (size_t i = 0; i < indices.size(); ++i) {
+      const size_t index = indices[i];
+      if (unconfirmed.count(index) != 0) continue;
+      if (to_pull.count(index) != 0) {
+        // Wait returned: finish and publish/abort atomically, without a gap in
+        // which the expired pending slot could be reaped under this commit.
+        backend_results[i] = backend->FinishOwnerPull(
+            requests[index].slot.local_slot_id, requests[index].key, unfilled.count(index) == 0);
+        continue;
+      }
+      committed.push_back(i);
       backend_requests.push_back(
           CommitRequest{requests[index].slot.local_slot_id, requests[index].key});
     }
-    results[backend_id] = backend->BatchCommit(backend_requests);
+    auto done = backend->BatchCommit(backend_requests);
+    for (size_t k = 0; k < committed.size() && k < done.size(); ++k)
+      backend_results[committed[k]] = done[k];
+    results[backend_id] = std::move(backend_results);
   }
   operation_lock.lock();
 
@@ -845,7 +1116,8 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(
         }
       }
       auto pending = pending_keys_.find(request.key);
-      if (pending != pending_keys_.end() && pending->second.backend_id == backend_id &&
+      if (unconfirmed.count(indices[i]) == 0 && pending != pending_keys_.end() &&
+          pending->second.backend_id == backend_id &&
           pending->second.local_slot_id == request.slot.local_slot_id) {
         pending_keys_.erase(pending);
       }
@@ -857,6 +1129,11 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(
 }
 
 std::vector<bool> PeerPool::BatchAbort(const std::vector<PoolSlotRef>& slots) {
+  // An abort answers "these pages are free again". Wait out an owner-pull
+  // copy first: it may be the one writing them, and the writer takes this
+  // answer as leave to reuse the memory that copy is reading.
+  std::unique_lock<std::mutex> direct_lock(fabric_direct_mutex_, std::defer_lock);
+  if (FabricDirectEnabled()) direct_lock.lock();
   std::lock_guard<std::mutex> operation_lock(operation_mutex_);
   std::vector<bool> out(slots.size(), true);
   if (backends_ == nullptr) return out;
@@ -1138,6 +1415,14 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
 }
 
 std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys) {
+  return FindKeys(keys, /*lease=*/false);
+}
+
+std::vector<bool> PeerPool::Lookup(const std::vector<std::string>& keys) {
+  return FindKeys(keys, /*lease=*/true);
+}
+
+std::vector<bool> PeerPool::FindKeys(const std::vector<std::string>& keys, bool lease) {
   std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   std::vector<bool> out(keys.size(), false);
   if (keys.empty()) return out;
@@ -1156,7 +1441,6 @@ std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys) 
   std::vector<size_t> pending(keys.size());
   std::iota(pending.begin(), pending.end(), 0);
   std::vector<std::string> batch;
-  std::vector<std::string> found;
   std::vector<size_t> still_missing;
   for (uint32_t backend_id : read_order) {
     if (pending.empty()) break;
@@ -1166,25 +1450,19 @@ std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys) 
     batch.reserve(pending.size());
     for (size_t i : pending) batch.push_back(keys[i]);
 
-    const auto hits = backend->BatchContains(batch);
+    // With the lease off a lookup changes nothing, on any medium.
+    const auto hits = lease && lookup_lease_ttl_.count() > 0
+                          ? backend->Lease(batch, lookup_lease_ttl_)
+                          : backend->BatchContains(batch);
     still_missing.clear();
-    found.clear();
     for (size_t j = 0; j < pending.size(); ++j) {
       if (j < hits.size() && hits[j]) {
         out[pending[j]] = true;
-        found.push_back(std::move(batch[j]));
       } else {
         still_missing.push_back(pending[j]);
       }
     }
-    if (!found.empty()) backend->Touch(found);
     pending.swap(still_missing);
-  }
-  if (track_access_order_) {
-    std::lock_guard<std::mutex> operation_lock(operation_mutex_);
-    for (size_t i = 0; i < keys.size(); ++i) {
-      if (out[i]) TouchLocked(keys[i]);
-    }
   }
   return out;
 }
@@ -1381,6 +1659,17 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
 
   // Unlocked: an SSD delete is device IO.  One Evict call per backend.
   operation_lock.unlock();
+  // An observer hears of the keys before any of them goes, and afterwards
+  // what became of each: between the two it counts none of them as stored.
+  const auto observer = DropObserverNow();
+  std::vector<std::string> observed;
+  if (observer != nullptr) {
+    std::unordered_set<size_t> seen;
+    for (const auto& drop : drops) {
+      if (seen.insert(drop.first).second) observed.push_back(requests[drop.first].key);
+    }
+    if (observer->will_drop) observer->will_drop(observed);
+  }
   std::map<uint32_t, std::vector<size_t>> by_backend;
   for (const auto& [index, backend_id] : drops) by_backend[backend_id].push_back(index);
   for (const auto& [backend_id, indices] : by_backend) {
@@ -1400,6 +1689,14 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
   std::unordered_set<std::string> repaired;
   for (const auto& [index, backend_id] : drops) {
     if (repaired.insert(requests[index].key).second) RepairAfterDropLocked(requests[index].key);
+  }
+  if (observer != nullptr && observer->dropped) {
+    std::vector<bool> gone(observed.size(), false);
+    for (size_t i = 0; i < observed.size(); ++i) {
+      gone[i] = FindOwnerLocked(observed[i]) == BackendRegistry::kMaxBackends;
+    }
+    operation_lock.unlock();
+    observer->dropped(observed, gone);
   }
   return out;
 }
@@ -1633,11 +1930,36 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
 std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
     uint32_t backend_id, TierType tier, uint64_t bytes, std::chrono::milliseconds wait) {
   EvictionCandidateSource source;
+  bool in_process = false;
   {
     std::lock_guard<std::mutex> lock(local_evict_mutex_);
     source = candidate_source_;
+    in_process = candidate_source_in_process_;
   }
   if (!source) return std::nullopt;
+  if (in_process) {
+    // Asked here and used at once: there is no round trip to keep the pass
+    // from waiting on, and every key this names is one the medium's own order
+    // need not take.
+    auto& asked = ranked_queries_[backend_id];
+    const auto now = std::chrono::steady_clock::now();
+    if (now < asked.empty_until) return std::nullopt;
+    const std::string logical =
+        tier_graph_ == nullptr ? "" : tier_graph_->NameForBackend(backend_id);
+    auto offers = source(tier, logical, bytes);
+    if (!offers.has_value() || offers->empty()) {
+      asked.empty_until = now + kRankedCandidatesMinInterval;
+      return std::nullopt;
+    }
+    auto* medium = backends_->Get(backend_id);
+    const uint64_t page_bytes = medium == nullptr ? 0 : medium->PageSize();
+    if (page_bytes > 0) {
+      for (auto& offer : *offers)
+        offer.bytes =
+            std::max<uint64_t>(1, (offer.bytes + page_bytes - 1) / page_bytes) * page_bytes;
+    }
+    return offers;
+  }
   // Only the pass thread touches this (local_evict_pass_mutex_).  The master
   // answers in time proportional to its index, so the pass never waits long
   // (`wait` only on a query it just sent): it evicts by the medium's order
@@ -1670,9 +1992,23 @@ std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
   return offers;
 }
 
-void PeerPool::SetEvictionCandidateSource(EvictionCandidateSource source) {
+void PeerPool::SetEvictionCandidateSource(EvictionCandidateSource source, bool in_process) {
   std::lock_guard<std::mutex> lock(local_evict_mutex_);
   candidate_source_ = std::move(source);
+  candidate_source_in_process_ = in_process;
+}
+
+void PeerPool::SetDropObserver(DropObserver observer) {
+  auto shared = observer.will_drop || observer.dropped || observer.cleared
+                    ? std::make_shared<const DropObserver>(std::move(observer))
+                    : nullptr;
+  std::lock_guard<std::mutex> lock(local_evict_mutex_);
+  drop_observer_ = std::move(shared);
+}
+
+std::shared_ptr<const PeerPool::DropObserver> PeerPool::DropObserverNow() const {
+  std::lock_guard<std::mutex> lock(local_evict_mutex_);
+  return drop_observer_;
 }
 
 void PeerPool::ClearLocal() {
@@ -1702,6 +2038,10 @@ void PeerPool::ClearLocal() {
   prefetched_.clear();
   prefetched_bytes_ = 0;
   ++clear_epoch_;
+  operation_lock.unlock();
+  lifecycle_lock.unlock();
+  const auto observer = DropObserverNow();
+  if (observer != nullptr && observer->cleared) observer->cleared();
 }
 
 std::vector<KvEvent> PeerPool::DrainPendingEvents() {

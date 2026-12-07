@@ -145,7 +145,7 @@ EPv2 (`mori.ops.dispatch_combine_v2`) is built on MORI-CCO. This section lists i
 | Path | Selection | Topology | Scope and restrictions |
 |---|---|---|---|
 | EPv2, FlyDSL | `kernel_backend="flydsl"` | Intra-node only | Gather/scatter combine, quantization, standard-MoE conversion and routing replay, subject to the dtype and architecture restrictions below. |
-| EPv2, HIP | `kernel_backend="hip"` | Intra-node | Gather combine in BF16/FP32. On gfx125x, also a push (scatter) combine with `fp8_blockwise` or FP4 quantization: `combine_mode="scatter"`, a BF16 combine and a `hidden_dim` that is a multiple of 1024. On gfx1250, a BF16 combine without quantization can also push for the shapes in its push table, picked per call (`MORI_EP_BF16_PUSH=0` turns this off). Dispatch can carry already-quantized FP8/FP4 payloads. No standard-MoE conversion. Does not need FlyDSL. |
+| EPv2, HIP | `kernel_backend="hip"` | Intra-node | Gather combine in BF16/FP32. With a `quant_type`, a scatter combine of quantized rows, always with `combine_mode="scatter"` and a BF16 combine: on gfx942 and gfx950, `fp8_blockwise_1x32` and `fp8_blockwise_1x128` (gfx950 adds `fp4_blockwise_1x32` and `fp4_blockwise_1x128`) with a `hidden_dim` that is a multiple of 128; on gfx125x, a push combine with `fp8_blockwise_1x32` or FP4 quantization and a `hidden_dim` that is a multiple of 1024. On gfx942/gfx950, also the `max_total_recv_tokens` cap (token dropping), routing replay, and an unquantized BF16/FP32 scatter combine. On gfx1250, a BF16 combine without quantization can also push for the shapes in its push table, picked per call (`MORI_EP_BF16_PUSH=0` turns this off). Dispatch can carry already-quantized FP8/FP4 payloads. On gfx942/gfx950, `local_expert_count()` and BF16 standard-MoE conversion too. Does not need FlyDSL. |
 | EPv2, HIP internode (preview) | HIP backend with `gpu_per_node < world_size` | Multiple physical nodes over CCO/GDA | BF16/FP32/FP8 dispatch, plus packed FP4 dispatch with a BF16 or FP32 combine (not with `async_ll`). No FP4 combine, quantization, standard-MoE conversion or scatter combine. The node grouping of the communicator must match the config. |
 
 Select the backend with `config.kernel_backend` or `MORI_V2_KERNEL_BACKEND`. The default is the HIP backend on gfx125x and the FlyDSL backend elsewhere. Importing the package does not load a backend. Construction loads the selected one.
@@ -165,7 +165,7 @@ Run the allocated-node checks in the [Quickstart](quickstart.rst) before you mea
 - `tests/python/ops/dispatch_combine_v2/test_ep_backend_parity.py`: compare HIP and FlyDSL on the same inputs.
 - `tests/python/ops/dispatch_combine_v2/test_graph_capture.py`: graph replay.
 - `tests/python/ops/dispatch_combine_v2/test_dispatch_combine_v2_internode.py`: real two-node correctness, benchmark, tuning and stress runs.
-- `tests/python/ops/dispatch_combine_v2/bench_ep.py`: benchmark points with an identity-expert correctness check by default.
+- `tests/python/ops/dispatch_combine_v2/bench_ep.py`: benchmark points with an identity-expert correctness check by default (not for the gfx942/gfx950 scatter combines, which `test_op.py` checks).
 
 Record the MORI and FlyDSL revisions, backend, GPU, NIC, transport, dtype, quantization mode, shape and graph mode with your results. A successful intranode benchmark does not validate an internode configuration.
 
@@ -609,6 +609,7 @@ if __name__ == "__main__":
 |----------|---------|-------------|
 | `MORI_SHMEM_HEAP_SIZE` | — | Symmetric heap size (e.g., `"6G"`, `"2G"`). Must be set before shmem init. |
 | `MORI_RDMA_DEVICES` | all available | RDMA NIC selection. Include: `mlx5_0,mlx5_1`. Exclude: `^mlx5_2,mlx5_3` |
+| `MORI_RDMA_TC` / `MORI_RDMA_SL` | device default / `0` (`1` on bnxt) | Traffic class (the IP TOS byte, DSCP × 4) and service level of EP's RDMA QPs. `mori setup` configures the NICs' QoS and, when sourced, exports its lossless class. MORI-IO, and EP / shmem / CCO over the ibverbs path, use them too unless `MORI_IO_TC` / `MORI_IO_SL` are set. When KV transfers share the NICs, see [Sharing NICs with MoRI EP](MORI-IO-GUIDE.md#sharing-nics-with-mori-ep). |
 | `MORI_EP_LAUNCH_CONFIG_MODE` | `"MANUAL"` | Launch config mode: `"MANUAL"` or `"AUTO"` |
 | `ENABLE_PROFILER` | `""` (disabled) | Enable kernel profiler for JIT-compiled kernels. Set to `ON`, `1`, `true`, or `yes` to enable. Must also build with `ENABLE_PROFILER=ON`. |
 | `GLOO_SOCKET_IFNAME` | — | TCP interface for torch distributed (e.g., `enp81s0f1`) |

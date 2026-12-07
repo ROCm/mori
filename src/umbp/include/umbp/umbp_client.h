@@ -126,7 +126,18 @@ class IUMBPClient {
                                            const std::vector<std::vector<size_t>>& sizes,
                                            const std::vector<std::vector<size_t>>& dst_offsets) = 0;
 
+  /// A lookup, for keys the caller means to read: whether each exists anywhere
+  /// in the pool.  This node leases the keys it holds for UMBP_LOOKUP_LEASE_MS
+  /// so the read that follows still finds them (see runtime-env-vars.md).
   virtual std::vector<bool> BatchExists(const std::vector<std::string>& keys) const = 0;
+
+  /// The same answer as BatchExists, but changes nothing: no lease, no
+  /// recency.  For callers that check existence without reading next, or that
+  /// read at once in the same call, such as an L1 pool asking its backing
+  /// store.  A client that forwards to a server answers with BatchExists.
+  virtual std::vector<bool> BatchContains(const std::vector<std::string>& keys) const {
+    return BatchExists(keys);
+  }
 
   /// Returns the number of keys that exist consecutively from index 0.
   /// Stops at the first key that does not exist (early-stop).
@@ -148,6 +159,20 @@ class IUMBPClient {
   /// counted each time: 0 where no medium here moves them (DRAM in the
   /// `master` mode), or from an older server.
   virtual size_t BatchTouch(const std::vector<std::string>& /*keys*/) { return 0; }
+
+  /// Drop objects the caller knows it will never read again, so they stop
+  /// taking capacity from ones it will: every copy on this node's media, and
+  /// only without a master, whose index would still name them.  Best effort:
+  /// a copy under a read lease or pin, or moving between tiers right now, is
+  /// kept and left to eviction.  Returns the keys that had a copy freed, for
+  /// monitoring: 0 where unsupported, or from an older server.
+  virtual size_t BatchRemove(const std::vector<std::string>& /*keys*/) { return 0; }
+
+  /// Install (or, with empty functions, remove) the hooks above on this
+  /// node's store.  False where there is no store in this process to hook: a
+  /// client that forwards to a server.  The functions must stay callable
+  /// until they are replaced or the client is closed.
+  virtual bool SetLocalEvictionHooks(LocalEvictionHooks /*hooks*/) { return false; }
 
   // ---- Pool rules (doc/pool-rules.md) ----
 
