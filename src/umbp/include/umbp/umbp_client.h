@@ -176,12 +176,46 @@ class IUMBPClient {
 
   // ---- Pool rules (doc/pool-rules.md) ----
 
-  /// Give keys their class: a pool (a name of the caller's choosing) and one
-  /// opaque tag per key, or a single tag for all of them.  UMBP interprets
-  /// neither; it only applies the pool's rule for that tag.  Call it before
-  /// the put so the put decision can use it; a key that is already stored
-  /// changes class at once.  Applies to this node's media only.  Returns the
-  /// number of keys recorded: 0 from a client or server without pool rules.
+  /// The puts above, naming the keys' class: `classes` holds a pool (a name
+  /// of the caller's choosing) and one opaque tag per key, or a single tag for
+  /// all of them.  UMBP interprets neither; the node that stores a key applies
+  /// its rule for that pool and tag.  An object whose rule does not admit it is
+  /// not stored and reports false, like any put that did not store.  A key
+  /// that is already stored keeps the class it has.  Tags that do not fit the
+  /// batch fail it whole.  An empty pool is the plain put; a client or server
+  /// without pool rules stores the keys without a class.
+  virtual bool Put(const std::string& key, uintptr_t src, size_t size,
+                   const KeyClasses& /*classes*/) {
+    return Put(key, src, size);
+  }
+  virtual std::vector<bool> BatchPut(const std::vector<std::string>& keys,
+                                     const std::vector<uintptr_t>& srcs,
+                                     const std::vector<size_t>& sizes,
+                                     const KeyClasses& /*classes*/) {
+    return BatchPut(keys, srcs, sizes);
+  }
+  virtual std::vector<bool> BatchPutWithDepth(const std::vector<std::string>& keys,
+                                              const std::vector<uintptr_t>& srcs,
+                                              const std::vector<size_t>& sizes,
+                                              const std::vector<int>& depths,
+                                              const KeyClasses& /*classes*/) {
+    return BatchPutWithDepth(keys, srcs, sizes, depths);
+  }
+  virtual std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
+                                           const std::vector<size_t>& object_sizes,
+                                           const std::vector<std::vector<uintptr_t>>& srcs,
+                                           const std::vector<std::vector<size_t>>& sizes,
+                                           const std::vector<std::vector<size_t>>& dst_offsets,
+                                           const KeyClasses& /*classes*/) {
+    return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets);
+  }
+
+  /// Change the class of keys that are stored with one, as their role
+  /// changes: they join `pool` under the given tags (one per key, or a single
+  /// tag for all) and keep their recency.  A key that is not stored, or was
+  /// stored without a class, is left as it is.  Applies to this node's media
+  /// only.  Returns the number of keys now in the class: 0 from a client or
+  /// server without pool rules.
   virtual size_t BatchSetKeyClass(const std::string& /*pool*/,
                                   const std::vector<std::string>& /*keys*/,
                                   const std::vector<uint32_t>& /*tags*/) {

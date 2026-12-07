@@ -307,6 +307,8 @@ class PeerPool {
     uint64_t local_slot_id = 0;
     std::chrono::steady_clock::time_point expires_at = std::chrono::steady_clock::time_point::max();
     std::shared_ptr<const PullSlot> pull;
+    // The class the put carried, applied when the slot commits.
+    PoolRules::ClassId cls;
   };
   // Whether a fresh remote allocation should be filled by owner pull, and if
   // so withholds its pages.

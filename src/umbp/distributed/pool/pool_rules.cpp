@@ -288,124 +288,113 @@ bool PoolRules::LoadFile(const std::string& path, std::string* error) {
   return LoadJson(text.str(), error);
 }
 
-size_t PoolRules::SetKeyClass(const std::string& pool, const std::vector<std::string>& keys,
-                              const std::vector<uint32_t>& tags) {
+size_t PoolRules::Retag(const std::string& pool, const std::vector<std::string>& keys,
+                        const std::vector<uint32_t>& tags) {
   if (pool.empty() || keys.empty()) return 0;
   if (tags.size() != keys.size() && tags.size() != 1) return 0;
   std::lock_guard<std::mutex> lock(mutex_);
-  const uint32_t pool_index = PoolIndexLocked(pool);
-  const int64_t now = clock_();
-  size_t recorded = 0;
+  // Named only once a key joins it: a call that matches nothing leaves no pool.
+  uint32_t pool_index = ClassId::kNoPool;
+  size_t retagged = 0;
   for (size_t i = 0; i < keys.size(); ++i) {
     const uint32_t tag = tags.size() == 1 ? tags[0] : tags[i];
-    auto [it, fresh] = keys_.try_emplace(keys[i]);
+    auto it = keys_.find(keys[i]);
+    // Not stored, or stored without a class: the class comes with the put.
+    if (it == keys_.end()) continue;
     Record& record = it->second;
-    if (!fresh && record.pool == pool_index && record.tag == tag) {
-      ++recorded;
-      continue;
+    ++retagged;
+    if (pool_index == ClassId::kNoPool) pool_index = PoolIndexLocked(pool);
+    if (record.pool == pool_index && record.tag == tag) continue;
+    // Change class in place: leave the old class's books, join the new one's
+    // with the recency it already had.
+    Class& old_class = ClassOfLocked(record);
+    auto& live = old_class.stats.live[TierTypeName(record.tier)];
+    if (live.first > 0) --live.first;
+    live.second -= std::min(live.second, record.bytes);
+    old_class.lru.erase(record.lru);
+    record.pool = pool_index;
+    record.tag = tag;
+    Class& new_class = ClassOfLocked(record);
+    // Keep the list ordered by last use: insert before the first older key.
+    // Walk from the recent end, then from the cold end; a list too long to
+    // settle within the bound takes the key at the cold-end walk's stop, which
+    // can only make it look older than it is.
+    const auto older = [this, &record](const std::string& other_key) {
+      auto other = keys_.find(other_key);
+      return other == keys_.end() || other->second.last_ns <= record.last_ns;
+    };
+    auto position = new_class.lru.begin();
+    size_t steps = 0;
+    while (position != new_class.lru.end() && steps < kMaxPlacementWalk && !older(*position)) {
+      ++position;
+      ++steps;
     }
-    if (!fresh && record.stored) {
-      // Change class in place: leave the old class's books, join the new one's
-      // with the recency it already had.
-      Class& old_class = ClassOfLocked(record);
-      auto& live = old_class.stats.live[TierTypeName(record.tier)];
-      if (live.first > 0) --live.first;
-      live.second -= std::min(live.second, record.bytes);
-      old_class.lru.erase(record.lru);
-      record.pool = pool_index;
-      record.tag = tag;
-      Class& new_class = ClassOfLocked(record);
-      // Keep the list ordered by last use: insert before the first older key.
-      // Walk from the recent end, then from the cold end; a list too long to
-      // settle within the bound takes the key at the cold-end walk's stop, which
-      // can only make it look older than it is.
-      const auto older = [this, &record](const std::string& other_key) {
-        auto other = keys_.find(other_key);
-        return other == keys_.end() || other->second.last_ns <= record.last_ns;
-      };
-      auto position = new_class.lru.begin();
-      size_t steps = 0;
-      while (position != new_class.lru.end() && steps < kMaxPlacementWalk && !older(*position)) {
-        ++position;
-        ++steps;
-      }
-      if (position != new_class.lru.end() && !older(*position)) {
-        position = new_class.lru.end();
-        for (steps = 0; steps < kMaxPlacementWalk && position != new_class.lru.begin(); ++steps) {
-          auto previous = std::prev(position);
-          if (!older(*previous)) break;
-          position = previous;
-        }
-      }
-      record.lru = new_class.lru.insert(position, keys[i]);
-      auto& joined = new_class.stats.live[TierTypeName(record.tier)];
-      ++joined.first;
-      joined.second += record.bytes;
-      ++new_class.stats.declared;
-    } else {
-      record.pool = pool_index;
-      record.tag = tag;
-      record.last_ns = now;
-      ++ClassOfLocked(record).stats.declared;
-      if (fresh) {
-        declared_fifo_.push_back(keys[i]);
-        // The queue only has to remember keys still waiting for their put:
-        // drop the ones at its head that were stored or forgotten since, and
-        // past the bound the oldest one still waiting.
-        while (!declared_fifo_.empty()) {
-          auto oldest = keys_.find(declared_fifo_.front());
-          const bool waiting = oldest != keys_.end() && !oldest->second.stored;
-          if (waiting && declared_fifo_.size() <= kMaxDeclared) break;
-          if (waiting) keys_.erase(oldest);
-          declared_fifo_.pop_front();
-        }
+    if (position != new_class.lru.end() && !older(*position)) {
+      position = new_class.lru.end();
+      for (steps = 0; steps < kMaxPlacementWalk && position != new_class.lru.begin(); ++steps) {
+        auto previous = std::prev(position);
+        if (!older(*previous)) break;
+        position = previous;
       }
     }
-    ++recorded;
+    record.lru = new_class.lru.insert(position, keys[i]);
+    auto& joined = new_class.stats.live[TierTypeName(record.tier)];
+    ++joined.first;
+    joined.second += record.bytes;
+    ++new_class.stats.declared;
   }
-  return recorded;
+  return retagged;
 }
 
-bool PoolRules::Admit(const std::string& key, uint64_t bytes) {
+PoolRules::PutDecision PoolRules::OnPut(const std::string& pool, uint32_t tag, uint64_t bytes) {
+  PutDecision decision;
+  if (pool.empty()) return decision;
   std::lock_guard<std::mutex> lock(mutex_);
-  auto it = keys_.find(key);
-  if (it == keys_.end()) return true;
-  const Record& record = it->second;
-  if (RuleOfLocked(record).admit) return true;
-  ClassStats& stats = ClassOfLocked(record).stats;
-  ++stats.declined;
-  stats.declined_bytes += bytes;
-  // The declaration stays: a caller that retries the put without declaring
-  // again must get the same answer, not an unclassified object.
-  return false;
+  decision.cls.pool = PoolIndexLocked(pool);
+  decision.cls.tag = tag;
+  Pool& owner = pools_[decision.cls.pool];
+  const PoolRule& rule = owner.table.For(tag);
+  ClassStats& stats = owner.classes[tag].stats;
+  ++stats.declared;
+  decision.admit = rule.admit;
+  decision.entry_tier_only = !rule.demote;
+  if (!rule.admit) {
+    ++stats.declined;
+    stats.declined_bytes += bytes;
+  }
+  return decision;
 }
 
-bool PoolRules::EntryTierOnly(const std::string& key) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto it = keys_.find(key);
-  return it != keys_.end() && !RuleOfLocked(it->second).demote;
-}
-
-void PoolRules::OnStored(const std::string& key, uint32_t backend_id, TierType tier,
+void PoolRules::OnStored(const std::string& key, ClassId cls, uint32_t backend_id, TierType tier,
                          uint64_t bytes) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = keys_.find(key);
-  if (it == keys_.end()) return;
+  if (it != keys_.end()) {
+    // A record of an earlier object of this name that the pool lost track of.
+    UnstoreLocked(&it->second, &ClassOfLocked(it->second));
+    if (!cls) {
+      keys_.erase(it);
+      return;
+    }
+  } else {
+    if (!cls) return;
+    it = keys_.try_emplace(key).first;
+  }
   Record& record = it->second;
-  Class& cls = ClassOfLocked(record);
-  if (record.stored) UnstoreLocked(&record, &cls);
+  record.pool = cls.pool;
+  record.tag = cls.tag;
+  Class& stored_in = ClassOfLocked(record);
   const int64_t now = clock_();
-  record.stored = true;
   record.backend_id = backend_id;
   record.tier = tier;
   record.bytes = bytes;
   record.last_ns = record.born_ns = now;
   record.reads = 0;
-  cls.lru.push_front(key);
-  record.lru = cls.lru.begin();
-  ++cls.stats.admitted;
-  cls.stats.admitted_bytes += bytes;
-  auto& live = cls.stats.live[TierTypeName(tier)];
+  stored_in.lru.push_front(key);
+  record.lru = stored_in.lru.begin();
+  ++stored_in.stats.admitted;
+  stored_in.stats.admitted_bytes += bytes;
+  auto& live = stored_in.stats.live[TierTypeName(tier)];
   ++live.first;
   live.second += bytes;
 }
@@ -415,13 +404,12 @@ void PoolRules::UnstoreLocked(Record* record, Class* cls) {
   if (live.first > 0) --live.first;
   live.second -= std::min(live.second, record->bytes);
   cls->lru.erase(record->lru);
-  record->stored = false;
 }
 
 void PoolRules::OnAccess(const std::string& key, bool read) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = keys_.find(key);
-  if (it == keys_.end() || !it->second.stored) return;
+  if (it == keys_.end()) return;
   Record& record = it->second;
   Class& cls = ClassOfLocked(record);
   const int64_t now = clock_();
@@ -441,7 +429,7 @@ void PoolRules::OnMoved(const std::string& key, uint32_t backend_id, TierType ti
                         uint64_t bytes) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = keys_.find(key);
-  if (it == keys_.end() || !it->second.stored) return;
+  if (it == keys_.end()) return;
   Record& record = it->second;
   ClassStats& stats = ClassOfLocked(record).stats;
   auto& from = stats.live[TierTypeName(record.tier)];
@@ -465,7 +453,7 @@ void PoolRules::OnMoved(const std::string& key, uint32_t backend_id, TierType ti
 void PoolRules::OnDropped(const std::string& key) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = keys_.find(key);
-  if (it == keys_.end() || !it->second.stored) return;
+  if (it == keys_.end()) return;
   Record& record = it->second;
   Class& cls = ClassOfLocked(record);
   ++cls.stats.dropped;
@@ -515,7 +503,7 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete,
     auto it = keys_.find(offer.key);
     const double weight = it == keys_.end() ? 1.0 : RuleOfLocked(it->second).weight;
     // Fast-ageing classes are collected from their own lists below.
-    if (weight > 1.0 && it->second.stored) continue;
+    if (weight > 1.0) continue;
     const double score = static_cast<double>(offer.idle_ms) * weight;
     if (score >= cut) scored.emplace_back(score, std::move(offer));
   }
@@ -550,7 +538,6 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete,
 void PoolRules::ClearKeys() {
   std::lock_guard<std::mutex> lock(mutex_);
   keys_.clear();
-  declared_fifo_.clear();
   for (auto& pool : pools_) {
     for (auto& [tag, cls] : pool.classes) {
       cls.lru.clear();

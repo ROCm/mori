@@ -245,6 +245,41 @@ TEST_F(CrossNodeSmoke, RemotePutOfAKeyAnotherWriterHoldsCountsAsStored) {
   EXPECT_TRUE(stub->AbortSlot(&abort_ctx, abort_req, &abort_resp).ok());
 }
 
+// The class a put names goes with it to the node the master routes it to: that
+// node's table decides, and the stored object is counted in its class there.
+TEST_F(CrossNodeSmoke, ARoutedPutCarriesItsClassToTheNodeThatStoresIt) {
+  const char* const table = R"({"rules": {"7": {"admit": false}}})";
+  std::string error;
+  ASSERT_TRUE(client_a_->SetPoolRules("state", table, &error)) << error;
+  ASSERT_TRUE(client_b_->SetPoolRules("state", table, &error)) << error;
+
+  auto* src1 = static_cast<char*>(caller_buf_);
+  auto* src2 = src1 + kBlockSize;
+  std::memset(src1, 0x71, kBlockSize);
+  std::memset(src2, 0x72, kBlockSize);
+  const std::vector<std::string> keys = {"declined", "kept"};
+  const KeyClasses classes{"state", {7, 1}};
+  EXPECT_EQ(client_a_->BatchPut(keys, {src1, src2}, {kBlockSize, kBlockSize}, &classes),
+            (std::vector<bool>{false, true}));
+  EXPECT_TRUE(WaitForExists(client_b_.get(), "kept"));
+  EXPECT_FALSE(client_b_->Exists("declined"));
+
+  const auto count = [](const std::string& text, const std::string& what) {
+    size_t found = 0;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
+      ++found;
+    }
+    return found;
+  };
+  const std::string on_a = client_a_->GetPoolRulesState();
+  const std::string on_b = client_b_->GetPoolRulesState();
+  // Each put was decided once, by the node it was routed to, whichever that was.
+  EXPECT_EQ(count(on_a + on_b, "\"declined\":1"), 1u) << on_a << on_b;
+  EXPECT_EQ(count(on_a + on_b, "\"admitted\":1,"), 1u) << on_a << on_b;
+  // node-a has one page, so at least one of the two went over the wire to node-b.
+  EXPECT_GE(count(on_b, "\"declared\":1"), 1u) << on_b;
+}
+
 // ===========================================================================
 // Phase 2 multi-page scatter-gather tests.  These exercise the
 // RemoteDramScatterWrite/Read code path across the PageBitmapAllocator

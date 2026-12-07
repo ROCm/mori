@@ -224,6 +224,21 @@ struct EvictionOffer {
   }
 };
 
+/// The class of the keys in one put (doc/pool-rules.md): a pool, a name of the
+/// caller's choosing, and one opaque tag per key or a single tag for all of
+/// them.  UMBP interprets neither; it applies the pool's rule for the tag.  An
+/// empty pool gives the keys no class: they are stored and managed as they
+/// are without pool rules.
+struct KeyClasses {
+  std::string pool;
+  std::vector<uint32_t> tags;
+
+  bool Any() const { return !pool.empty(); }
+  // Whether the tags fit a put of `keys` keys.
+  bool Fits(size_t keys) const { return pool.empty() || tags.size() == 1 || tags.size() == keys; }
+  uint32_t TagAt(size_t i) const { return tags.size() == 1 ? tags[0] : tags[i]; }
+};
+
 /// What a process that keeps a faster cache of its own above this node's store
 /// (the L1 GPU pools of the standalone server) asks of the store's eviction on
 /// this node.  The store stays the one that decides when it evicts and does

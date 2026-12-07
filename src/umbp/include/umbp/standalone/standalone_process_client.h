@@ -46,16 +46,25 @@ class StandaloneProcessClient : public IUMBPClient {
   ~StandaloneProcessClient() override;
 
   bool Put(const std::string& key, uintptr_t src, size_t size) override;
+  bool Put(const std::string& key, uintptr_t src, size_t size, const KeyClasses& classes) override;
   bool Get(const std::string& key, uintptr_t dst, size_t size) override;
   bool Exists(const std::string& key) const override;
 
   std::vector<bool> BatchPut(const std::vector<std::string>& keys,
                              const std::vector<uintptr_t>& srcs,
                              const std::vector<size_t>& sizes) override;
+  std::vector<bool> BatchPut(const std::vector<std::string>& keys,
+                             const std::vector<uintptr_t>& srcs, const std::vector<size_t>& sizes,
+                             const KeyClasses& classes) override;
   std::vector<bool> BatchPutWithDepth(const std::vector<std::string>& keys,
                                       const std::vector<uintptr_t>& srcs,
                                       const std::vector<size_t>& sizes,
                                       const std::vector<int>& depths) override;
+  std::vector<bool> BatchPutWithDepth(const std::vector<std::string>& keys,
+                                      const std::vector<uintptr_t>& srcs,
+                                      const std::vector<size_t>& sizes,
+                                      const std::vector<int>& depths,
+                                      const KeyClasses& classes) override;
   std::vector<bool> BatchGet(const std::vector<std::string>& keys,
                              const std::vector<uintptr_t>& dsts,
                              const std::vector<size_t>& sizes) override;
@@ -68,6 +77,12 @@ class StandaloneProcessClient : public IUMBPClient {
                                    const std::vector<std::vector<uintptr_t>>& srcs,
                                    const std::vector<std::vector<size_t>>& sizes,
                                    const std::vector<std::vector<size_t>>& dst_offsets) override;
+  std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
+                                   const std::vector<size_t>& object_sizes,
+                                   const std::vector<std::vector<uintptr_t>>& srcs,
+                                   const std::vector<std::vector<size_t>>& sizes,
+                                   const std::vector<std::vector<size_t>>& dst_offsets,
+                                   const KeyClasses& classes) override;
   std::vector<bool> BatchExists(const std::vector<std::string>& keys) const override;
   size_t BatchExistsConsecutive(const std::vector<std::string>& keys) const override;
   size_t BatchPrefetch(const std::vector<std::string>& keys) override;
@@ -110,7 +125,13 @@ class StandaloneProcessClient : public IUMBPClient {
  private:
   std::vector<bool> BatchPutImpl(const std::vector<std::string>& keys,
                                  const std::vector<uintptr_t>& srcs,
-                                 const std::vector<size_t>& sizes);
+                                 const std::vector<size_t>& sizes, const KeyClasses& classes);
+  // Writes `classes` into a put request.  The first put that names a class
+  // also asks the server whether it has pool rules: one built before them
+  // would drop the class without a word, so that is logged once.  Call with
+  // op_mutex_ held.
+  void EncodeClasses(const KeyClasses& classes, ::umbp::PutClasses* out);
+  std::once_flag pool_rules_probe_;
   // Resolves `ptr` against the registered host regions. On success writes the
   // region-relative `offset` and the matched region's worker VA `region_base`.
   bool OffsetFor(uintptr_t ptr, size_t size, uint64_t* offset, uint64_t* region_base) const;

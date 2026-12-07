@@ -433,13 +433,35 @@ bool StandaloneProcessClient::OffsetForLocked(uintptr_t ptr, size_t size, uint64
   return false;
 }
 
+void StandaloneProcessClient::EncodeClasses(const KeyClasses& classes, ::umbp::PutClasses* out) {
+  out->set_pool(classes.pool);
+  for (uint32_t tag : classes.tags) out->add_tags(tag);
+  std::call_once(pool_rules_probe_, [this] {
+    grpc::ClientContext ctx;
+    ::umbp::Empty req;
+    ::umbp::PoolRulesStateResponse resp;
+    if (stub_->GetPoolRulesState(&ctx, req, &resp).error_code() ==
+        grpc::StatusCode::UNIMPLEMENTED) {
+      MORI_UMBP_WARN(
+          "[StandaloneProcessClient] server {} predates pool rules; the classes puts carry are "
+          "ignored",
+          address_);
+    }
+  });
+}
+
 bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t size) {
+  return Put(key, src, size, KeyClasses{});
+}
+
+bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t size,
+                                  const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "put", 1, size);
   if (kv_metadata_provider_) {
-    const auto result = BatchPutImpl({key}, {src}, {size});
+    const auto result = BatchPutImpl({key}, {src}, {size}, classes);
     return call.Result(!result.empty() && result.front());
   }
-  if (closing_) return false;
+  if (closing_ || !classes.Fits(1)) return false;
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
   uint64_t offset = 0;
@@ -452,6 +474,7 @@ bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t 
   req.set_shm_offset(offset);
   req.set_size(size);
   req.set_region_base(region_base);
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   ::umbp::BoolResponse resp;
   grpc::Status status = stub_->Put(&ctx, req, &resp);
   return call.Result(status.ok() && resp.ok());
@@ -495,20 +518,29 @@ bool StandaloneProcessClient::Exists(const std::string& key) const {
 std::vector<bool> StandaloneProcessClient::BatchPut(const std::vector<std::string>& keys,
                                                     const std::vector<uintptr_t>& srcs,
                                                     const std::vector<size_t>& sizes) {
+  return BatchPut(keys, srcs, sizes, KeyClasses{});
+}
+
+std::vector<bool> StandaloneProcessClient::BatchPut(const std::vector<std::string>& keys,
+                                                    const std::vector<uintptr_t>& srcs,
+                                                    const std::vector<size_t>& sizes,
+                                                    const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put", keys.size(), sizes);
-  return call.Result(BatchPutImpl(keys, srcs, sizes));
+  return call.Result(BatchPutImpl(keys, srcs, sizes, classes));
 }
 
 std::vector<bool> StandaloneProcessClient::BatchPutImpl(const std::vector<std::string>& keys,
                                                         const std::vector<uintptr_t>& srcs,
-                                                        const std::vector<size_t>& sizes) {
+                                                        const std::vector<size_t>& sizes,
+                                                        const KeyClasses& classes) {
   if (closing_) return std::vector<bool>(keys.size(), false);
   ::umbp::BatchDataRequest req;
   if (kv_metadata_provider_)
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
   std::shared_lock lk(op_mutex_);
   if ((closed_ || closing_) && req.kv_blocks_size()) throw std::logic_error("client is closed");
-  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size()) {
+  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size() ||
+      !classes.Fits(keys.size())) {
     return std::vector<bool>(keys.size(), false);
   }
   req.set_client_id(ClientId());
@@ -523,6 +555,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutImpl(const std::vector<std::s
     req.add_region_bases(region_base);
     req.add_sizes(sizes[i]);
   }
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   grpc::ClientContext ctx;
   ::umbp::BatchBoolResponse resp;
   grpc::Status status = stub_->BatchPut(&ctx, req, &resp);
@@ -537,6 +570,14 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
                                                              const std::vector<uintptr_t>& srcs,
                                                              const std::vector<size_t>& sizes,
                                                              const std::vector<int>& depths) {
+  return BatchPutWithDepth(keys, srcs, sizes, depths, KeyClasses{});
+}
+
+std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<std::string>& keys,
+                                                             const std::vector<uintptr_t>& srcs,
+                                                             const std::vector<size_t>& sizes,
+                                                             const std::vector<int>& depths,
+                                                             const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_with_depth", keys.size(), sizes);
   if (closing_) return std::vector<bool>(keys.size(), false);
   ::umbp::BatchDataWithDepthRequest req;
@@ -544,7 +585,8 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
   std::shared_lock lk(op_mutex_);
   if ((closed_ || closing_) && req.kv_blocks_size()) throw std::logic_error("client is closed");
-  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size()) {
+  if (closed_ || keys.size() != srcs.size() || keys.size() != sizes.size() ||
+      !classes.Fits(keys.size())) {
     return std::vector<bool>(keys.size(), false);
   }
   req.set_client_id(ClientId());
@@ -560,6 +602,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
     req.add_sizes(sizes[i]);
     req.add_depths(i < depths.size() ? depths[i] : -1);
   }
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   grpc::ClientContext ctx;
   ::umbp::BatchBoolResponse resp;
   grpc::Status status = stub_->BatchPutWithDepth(&ctx, req, &resp);
@@ -745,6 +788,13 @@ std::vector<bool> StandaloneProcessClient::BatchPutRanges(
     const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
     const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
     const std::vector<std::vector<size_t>>& dst_offsets) {
+  return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets, KeyClasses{});
+}
+
+std::vector<bool> StandaloneProcessClient::BatchPutRanges(
+    const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+    const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& dst_offsets, const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_ranges", keys.size(), sizes);
   std::vector<bool> failed(keys.size(), false);
   if (closing_) return failed;
@@ -753,12 +803,13 @@ std::vector<bool> StandaloneProcessClient::BatchPutRanges(
     for (const auto& block : kv_metadata_provider_(keys)) EncodeKvBlock(block, req.add_kv_blocks());
   std::shared_lock lk(op_mutex_);
   if ((closed_ || closing_) && req.kv_blocks_size()) throw std::logic_error("client is closed");
-  if (closed_ || object_sizes.size() != keys.size() ||
+  if (closed_ || object_sizes.size() != keys.size() || !classes.Fits(keys.size()) ||
       !RangeBatchShapeValid(keys.size(), srcs, sizes, dst_offsets)) {
     return failed;
   }
 
   req.set_client_id(ClientId());
+  if (classes.Any()) EncodeClasses(classes, req.mutable_classes());
   {
     std::lock_guard<std::mutex> registration_lock(registration_mu_);
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -897,7 +948,7 @@ size_t StandaloneProcessClient::BatchSetKeyClass(const std::string& pool,
   for (const auto& key : keys) req.add_keys(key);
   for (uint32_t tag : tags) req.add_tags(tag);
   ::umbp::CountResponse resp;
-  // A server built before pool rules answers UNIMPLEMENTED: no key gets a class.
+  // A server built before pool rules answers UNIMPLEMENTED: no key changes class.
   const grpc::Status status = stub_->BatchSetKeyClass(&ctx, req, &resp);
   if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
     static std::once_flag warned;

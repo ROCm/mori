@@ -24,8 +24,8 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -41,6 +41,7 @@ namespace mori::umbp {
 
 // Pool rules: a pool is a name the caller chose for a group of keys, and each
 // key in it carries a tag, an opaque class label.  UMBP never interprets either.
+// A key gets its class from the put that stores it (KeyClasses).
 // Each pool has one table with a rule per tag, and the rule answers the four
 // management decisions for the objects of that class:
 //
@@ -51,8 +52,8 @@ namespace mori::umbp {
 //
 // A table is plain data.  It can be loaded at start-up or replaced at any time
 // while the pool runs (SetTable); stored bytes are untouched and the next
-// decision uses the new table.  Keys that were never given a class behave
-// exactly as before.
+// decision uses the new table.  Keys stored without a class behave exactly as
+// before.
 
 enum class PoolRulePromote {
   kTier,    // follow the logical tier's promote_trigger (the behaviour without rules)
@@ -95,13 +96,28 @@ class PoolRules {
  public:
   // Idle-time buckets of the reuse histogram: < 1 s, 1-2 s, 2-4 s, ... >= 4096 s.
   static constexpr size_t kAgeBuckets = 14;
-  // Classes declared for keys that are not stored yet are remembered up to here.
-  static constexpr size_t kMaxDeclared = size_t{1} << 18;
   // Steps a re-tagged key's new list is walked from either end to find its
   // place by recency; past that the place is approximate.
   static constexpr size_t kMaxPlacementWalk = 1024;
 
   using Clock = std::function<int64_t()>;  // nanoseconds, monotonic
+
+  // A pool and tag as PeerPool keeps them for a put between its allocation
+  // and its commit.  Empty: the put carried no class.
+  struct ClassId {
+    static constexpr uint32_t kNoPool = std::numeric_limits<uint32_t>::max();
+    uint32_t pool = kNoPool;
+    uint32_t tag = 0;
+    explicit operator bool() const { return pool != kNoPool; }
+  };
+  // The put decision for one object.
+  struct PutDecision {
+    ClassId cls;
+    bool admit = true;
+    // The class is not written to a lower tier (`demote: false`): the put is
+    // not placed on one either when its entry tier is full.
+    bool entry_tier_only = false;
+  };
 
   PoolRules();
 
@@ -114,33 +130,35 @@ class PoolRules {
   bool LoadJson(std::string_view json, std::string* error = nullptr);
   bool LoadFile(const std::string& path, std::string* error = nullptr);
 
-  // Give keys their class.  A key that is already stored changes class at once;
-  // otherwise the class is remembered and applied when the key is put.
-  // `tags` is one per key, or a single tag for all of them.  Returns the number
-  // of keys recorded.
-  size_t SetKeyClass(const std::string& pool, const std::vector<std::string>& keys,
-                     const std::vector<uint32_t>& tags);
+  // Change the class of keys that are stored with one; they keep their
+  // recency.  A key that is not stored, or was stored without a class, is left
+  // as it is: the class comes with the put.  `tags` is one per key, or a
+  // single tag for all of them.  Returns the number of keys now in the class.
+  size_t Retag(const std::string& pool, const std::vector<std::string>& keys,
+               const std::vector<uint32_t>& tags);
 
   // Tables and per-class counters as JSON (see doc/pool-rules.md).
   std::string StateJson() const;
 
   // ---- decisions and events (called by PeerPool) ----
 
-  // True once any key class or table exists; lets the hot path skip the lock.
+  // True once any pool was named, by a table or by a put; lets the hot path
+  // skip the lock.
   bool Active() const { return active_.load(std::memory_order_relaxed); }
   // True while some rule in force has a weight other than 1.
   bool Weighted() const { return weighted_.load(std::memory_order_relaxed); }
 
-  bool Admit(const std::string& key, uint64_t bytes);
-  void OnStored(const std::string& key, uint32_t backend_id, TierType tier, uint64_t bytes);
+  // A put of `bytes` arrives carrying this class (`pool` is not empty).
+  PutDecision OnPut(const std::string& pool, uint32_t tag, uint64_t bytes);
+  // The put was stored.  Without a class the key has no record: one left over
+  // from an earlier object of that name is forgotten.
+  void OnStored(const std::string& key, ClassId cls, uint32_t backend_id, TierType tier,
+                uint64_t bytes);
   void OnAccess(const std::string& key, bool read);
   void OnMoved(const std::string& key, uint32_t backend_id, TierType tier, bool promotion,
                uint64_t bytes);
   void OnDropped(const std::string& key);
   bool ShouldDemote(const std::string& key);
-  // True for a key whose rule keeps it off lower tiers (`demote: false`): the
-  // put is then not placed on one either when its entry tier is full.
-  bool EntryTierOnly(const std::string& key);
   PoolRulePromote Promote(const std::string& key);
   double Weight(const std::string& key);
 
@@ -177,10 +195,10 @@ class PoolRules {
     PoolRuleTable table;
     std::map<uint32_t, Class> classes;
   };
+  // One per stored key that has a class.
   struct Record {
     uint32_t pool = 0;
     uint32_t tag = 0;
-    bool stored = false;
     uint32_t backend_id = 0;
     TierType tier = TierType::UNKNOWN;
     uint64_t bytes = 0;
@@ -201,7 +219,6 @@ class PoolRules {
   std::vector<Pool> pools_;
   std::unordered_map<std::string, uint32_t> pool_index_;
   std::unordered_map<std::string, Record> keys_;
-  std::deque<std::string> declared_fifo_;
   std::atomic<bool> active_{false};
   std::atomic<bool> weighted_{false};
   Clock clock_;

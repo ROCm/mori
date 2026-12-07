@@ -8,6 +8,7 @@ without telling UMBP what the bytes mean:
   per component it stores.
 - A **tag** is a number the caller attaches to each key inside a pool. It is an
   opaque class label; UMBP only uses it to look up a rule.
+- The pool and tag are given **on the put** that stores the key.
 - Each pool has a **table** with one **rule** per tag. A rule answers the four
   management decisions for objects of that class.
 
@@ -19,7 +20,7 @@ without telling UMBP what the bytes mean:
 | move | `retain_s` | idle seconds after which it is dropped rather than written to the next tier; `0` = no limit | `0` |
 | get | `promote` | on a read from a lower tier: `"tier"` follows the tier's `promote_trigger`, `"never"` stays, `"on_read"` moves up | `"tier"` |
 
-A key that was never given a class is managed exactly as before. A store that
+A key that is put without a class is managed exactly as before. A store that
 never uses pool rules pays one atomic load per operation.
 
 A table is plain data. It can be loaded at start-up and replaced at any time
@@ -28,20 +29,22 @@ decision uses the new table.
 
 ## Using it
 
-Three calls, on `IUMBPClient` (C++) and `mori.umbp.UMBPClient` (Python). They
-work the same in-process and through `umbp_standalone_server`.
+The puts take the class, and three calls manage it, on `IUMBPClient` (C++) and
+`mori.umbp.UMBPClient` (Python). They work the same in-process and through
+`umbp_standalone_server`.
 
 | C++ | Python | Purpose |
 |---|---|---|
-| `BatchSetKeyClass(pool, keys, tags)` | `batch_set_key_class(pool, keys, tags)` | give keys their pool and tag |
+| `Put` / `BatchPut` / `BatchPutWithDepth` / `BatchPutRanges` `(..., KeyClasses{pool, tags})` | `put_from_ptr(..., pool=, tag=)`, `batch_put_*(..., pool=, tags=)` | store keys with their pool and tag |
 | `SetPoolRules(pool, table_json, &error)` | `set_pool_rules(pool, table_json)` | replace a pool's table at run time |
 | `GetPoolRulesState()` | `get_pool_rules_state()` | tables and per-class counters, as JSON |
+| `BatchSetKeyClass(pool, keys, tags)` | `batch_set_key_class(pool, keys, tags)` | change the class of keys already stored with one |
 
-### 1. Give keys their class
+### 1. Put keys with their class
 
-Call `BatchSetKeyClass` **before** the put, so the put decision can use it.
-`tags` holds one tag per key, or a single tag for all keys. It returns the
-number of keys recorded (0 from a server built without pool rules).
+Every put has a form that takes the class: a pool and `tags`, one tag per
+key or a single tag for all keys of the call. The put without it, or with an
+empty pool, stores the keys without a class.
 
 ```python
 import json
@@ -52,20 +55,30 @@ client = UMBPClient(UMBPConfig())
 KV, STATE = "kv", "state"
 BLOCK, WINDOW = 1, 2                         # tags: any numbers the caller likes
 
-client.batch_set_key_class(KV, kv_keys, [0])                 # one tag for all
-client.batch_set_key_class(STATE, state_keys, state_tags)    # one tag per key
-results = client.batch_put_from_ptr(kv_keys + state_keys, ptrs, sizes)
+client.batch_put_from_ptr(kv_keys, kv_ptrs, kv_sizes, pool=KV, tags=[0])      # one tag for all
+client.batch_put_from_ptr(state_keys, state_ptrs, state_sizes,
+                          pool=STATE, tags=state_tags)                        # one tag per key
+client.batch_put_from_ptr(other_keys, other_ptrs, other_sizes)                # no class
 ```
 
-A put that the rule declines returns `False` for that key, like any put that
-did not store. The key keeps its class, so a caller that retries the put
-without declaring the key again is declined again. A class set for a key that
-is not stored yet is remembered until the put arrives (up to about 260
-thousand pending keys; older ones are forgotten and those keys are then
-unclassified).
+```cpp
+client->BatchPut(keys, srcs, sizes, KeyClasses{"state", tags});
+```
 
-A key that is already stored changes class immediately and keeps its recency,
-so a caller can re-tag objects as their role changes.
+- A put that the rule declines returns `False` for that key, like any put that
+  did not store. A retry carries the class again and is declined again.
+- Tags that are neither one per key nor a single tag fail the whole call.
+- A key that is already stored keeps the class it has: a second put of it
+  changes nothing, as without rules.
+- When a master routes the put to another node, the class goes with it and
+  that node's table for the pool applies.
+- UMBP keeps nothing for a key that is not stored. A class costs memory only
+  while its key is stored.
+
+To change the class of stored keys as their role changes, call
+`BatchSetKeyClass`. The keys keep their recency. It returns the number of
+keys now in the class: a key that is not stored, or that was stored without a
+class, is skipped.
 
 ### 2. Write a table
 
@@ -156,7 +169,7 @@ controller that computes tables from the counters below, or the engine itself.
 
 | Field | Meaning |
 |---|---|
-| `declared` | keys given this class |
+| `declared` | puts that named this class, stored or not, and keys re-tagged into it |
 | `admitted`, `admitted_bytes` | puts stored |
 | `declined`, `declined_bytes` | puts refused by `admit: false` |
 | `reads`, `touches` | reads served and `BatchTouch` hints received |
@@ -178,8 +191,10 @@ demoted can take `demote: false` to spare the lower tier's writes.
 
 ## How the decisions are applied
 
-- **Put.** `PeerPool::BatchAllocate` looks up the key's class. If its rule has
-  `admit: false`, nothing is allocated and the put reports failure.
+- **Put.** `PeerPool::BatchAllocate` takes the class from the put request. If
+  its rule has `admit: false`, nothing is allocated and the put reports
+  failure. Otherwise the class is kept with the slot and recorded for the key
+  when the slot commits.
 - **Evict.** When a tier is over its high watermark, local eviction takes the
   medium's coldest keys and reorders them by idle time × weight. Keys of
   classes with a weight above 1 are also taken from deeper than the medium's
@@ -196,20 +211,24 @@ demoted can take `demote: false` to spare the lower tier's writes.
 
 ## Limits in this version
 
-- **One node.** Classes and tables live in the pool of the node that received
-  the call. A key that the master routes to another node is unclassified
-  there, and the master's own ranking (`UMBP_EVICTION_MODE=master`,
-  `master_ranked`) does not use weights: a medium whose candidates come from
-  the master is evicted in the master's order. The same holds for candidates
+- **Tables are per node.** A class is recorded on the node that stores the
+  key, and that node's tables decide. `SetPoolRules`, `UMBP_POOL_RULES`,
+  `GetPoolRulesState` and `BatchSetKeyClass` act on the node that receives the
+  call, so give every node the tables it should apply.
+- **Outside orders ignore weights.** The master's own ranking
+  (`UMBP_EVICTION_MODE=master`, `master_ranked`) does not use weights: a
+  medium whose candidates come from the master is evicted in the master's
+  order. The same holds for candidates
   named by a caller's local eviction hooks (`SetLocalEvictionHooks`): they
   are evicted first, in the caller's order.
 - **Paged media only for weights.** Weights apply on DRAM and HBM. The file
   SSD tier frees whole segments in its own order and ignores them; `admit`,
   `demote`, `retain_s` and `promote` apply everywhere.
-- **Memory.** Each classified key costs one more map entry in the pool
-  (the key string plus about 100 bytes). Unclassified keys cost nothing.
+- **Memory.** Each stored key with a class costs one more map entry in the
+  pool (the key string plus about 100 bytes). Keys without a class cost
+  nothing.
 - **Not persistent.** Classes and counters are in memory. After a restart,
-  keys recovered from SSD are unclassified until the caller sets their class
-  again; tables come back from `UMBP_POOL_RULES`.
+  keys recovered from SSD have no class; tables come back from
+  `UMBP_POOL_RULES`.
 - **Counters do not decay.** They are totals since start; a consumer that
   wants rates takes differences between two reads.

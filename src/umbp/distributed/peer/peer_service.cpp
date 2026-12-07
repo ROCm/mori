@@ -219,6 +219,8 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     entry.remote_writer = true;
     entry.writer_requires_fabric = request->require_fabric();
     entry.writer_offers_pull = request->offer_owner_pull();
+    entry.rule_pool = request->rule_pool();
+    entry.rule_tag = request->rule_tag();
     auto pool_result = pool_->BatchAllocate({entry}).front();
     auto* backend = Backend(pool_result.backend_id);
     const auto& result = pool_result.allocation;
@@ -341,6 +343,8 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       entry.remote_writer = true;
       entry.writer_requires_fabric = request->entries(i).require_fabric();
       entry.writer_offers_pull = request->entries(i).offer_owner_pull();
+      entry.rule_pool = request->entries(i).rule_pool();
+      entry.rule_tag = request->entries(i).rule_tag();
       entries.push_back(std::move(entry));
     }
     auto results = pool_->BatchAllocate(entries);

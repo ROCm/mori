@@ -350,24 +350,57 @@ void RegisterMoriUmbp(py::module_& m) {
       .def(py::init([](const UMBPConfig& cfg) { return CreateUMBPClient(cfg); }), py::arg("config"))
       // All I/O-path methods release the GIL: they block on RDMA, SSD, or gRPC
       // Python metadata providers reacquire it through pybind11/functional.h.
-      .def("put_from_ptr", &IUMBPClient::Put, py::arg("key"), py::arg("src"), py::arg("size"),
-           py::call_guard<py::gil_scoped_release>())
+      // The puts take the keys' class (doc/pool-rules.md) as `pool` and `tags`:
+      // one tag per key, or a single tag for all.  Left out, the keys have none.
+      .def(
+          "put_from_ptr",
+          [](IUMBPClient& client, const std::string& key, uintptr_t src, size_t size,
+             const std::string& pool,
+             uint32_t tag) { return client.Put(key, src, size, KeyClasses{pool, {tag}}); },
+          py::arg("key"), py::arg("src"), py::arg("size"), py::arg("pool") = std::string(),
+          py::arg("tag") = 0, py::call_guard<py::gil_scoped_release>())
       .def("get_into_ptr", &IUMBPClient::Get, py::arg("key"), py::arg("dst"), py::arg("size"),
            py::call_guard<py::gil_scoped_release>())
       .def("exists", &IUMBPClient::Exists, py::arg("key"), py::call_guard<py::gil_scoped_release>())
-      .def("batch_put_from_ptr", &IUMBPClient::BatchPut, py::arg("keys"), py::arg("ptrs"),
-           py::arg("sizes"), py::call_guard<py::gil_scoped_release>())
-      .def("batch_put_from_ptr_with_depth", &IUMBPClient::BatchPutWithDepth, py::arg("keys"),
-           py::arg("ptrs"), py::arg("sizes"), py::arg("depths"),
-           py::call_guard<py::gil_scoped_release>())
+      .def(
+          "batch_put_from_ptr",
+          [](IUMBPClient& client, const std::vector<std::string>& keys,
+             const std::vector<uintptr_t>& ptrs, const std::vector<size_t>& sizes,
+             const std::string& pool, const std::vector<uint32_t>& tags) {
+            return client.BatchPut(keys, ptrs, sizes, KeyClasses{pool, tags});
+          },
+          py::arg("keys"), py::arg("ptrs"), py::arg("sizes"), py::arg("pool") = std::string(),
+          py::arg("tags") = std::vector<uint32_t>(), py::call_guard<py::gil_scoped_release>())
+      .def(
+          "batch_put_from_ptr_with_depth",
+          [](IUMBPClient& client, const std::vector<std::string>& keys,
+             const std::vector<uintptr_t>& ptrs, const std::vector<size_t>& sizes,
+             const std::vector<int>& depths, const std::string& pool,
+             const std::vector<uint32_t>& tags) {
+            return client.BatchPutWithDepth(keys, ptrs, sizes, depths, KeyClasses{pool, tags});
+          },
+          py::arg("keys"), py::arg("ptrs"), py::arg("sizes"), py::arg("depths"),
+          py::arg("pool") = std::string(), py::arg("tags") = std::vector<uint32_t>(),
+          py::call_guard<py::gil_scoped_release>())
       .def("batch_get_into_ptr", &IUMBPClient::BatchGet, py::arg("keys"), py::arg("ptrs"),
            py::arg("sizes"), py::call_guard<py::gil_scoped_release>())
       .def("batch_get_ranges_into_ptr", &IUMBPClient::BatchGetRanges, py::arg("keys"),
            py::arg("ptrs"), py::arg("sizes"), py::arg("src_offsets"),
            py::call_guard<py::gil_scoped_release>())
-      .def("batch_put_ranges_from_ptr", &IUMBPClient::BatchPutRanges, py::arg("keys"),
-           py::arg("object_sizes"), py::arg("ptrs"), py::arg("sizes"), py::arg("dst_offsets"),
-           py::call_guard<py::gil_scoped_release>())
+      .def(
+          "batch_put_ranges_from_ptr",
+          [](IUMBPClient& client, const std::vector<std::string>& keys,
+             const std::vector<size_t>& object_sizes,
+             const std::vector<std::vector<uintptr_t>>& ptrs,
+             const std::vector<std::vector<size_t>>& sizes,
+             const std::vector<std::vector<size_t>>& dst_offsets, const std::string& pool,
+             const std::vector<uint32_t>& tags) {
+            return client.BatchPutRanges(keys, object_sizes, ptrs, sizes, dst_offsets,
+                                         KeyClasses{pool, tags});
+          },
+          py::arg("keys"), py::arg("object_sizes"), py::arg("ptrs"), py::arg("sizes"),
+          py::arg("dst_offsets"), py::arg("pool") = std::string(),
+          py::arg("tags") = std::vector<uint32_t>(), py::call_guard<py::gil_scoped_release>())
       .def("batch_exists", &IUMBPClient::BatchExists, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())
       .def("batch_exists_consecutive", &IUMBPClient::BatchExistsConsecutive, py::arg("keys"),
@@ -380,8 +413,9 @@ void RegisterMoriUmbp(py::module_& m) {
            py::call_guard<py::gil_scoped_release>())
       .def("batch_set_key_class", &IUMBPClient::BatchSetKeyClass, py::arg("pool"), py::arg("keys"),
            py::arg("tags"), py::call_guard<py::gil_scoped_release>(),
-           "Give keys their pool and tag (one tag per key, or one for all). Call before the "
-           "put. Returns the number of keys recorded; 0 when pool rules are unsupported.")
+           "Change the class of keys stored with one (one tag per key, or one for all); the "
+           "class itself comes with the put. Returns the number of keys now in the class; 0 "
+           "when pool rules are unsupported.")
       .def(
           "set_pool_rules",
           [](IUMBPClient& client, const std::string& pool, const std::string& table_json) {
