@@ -107,7 +107,6 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
                                       config.dram.high_watermark, config.dram.low_watermark);
   pc_config.ranged_get_scratch = ranged_get_scratch_;
   pc_config.ranged_put_scratch = ranged_put_scratch_;
-  pc_config.copy_pipeline = config_.copy_pipeline;
 
   pool_client_ = std::make_unique<PoolClient>(std::move(pc_config), platform_);
   if (!pool_client_->Init()) {

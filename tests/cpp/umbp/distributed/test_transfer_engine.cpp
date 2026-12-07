@@ -44,6 +44,7 @@
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
+#include "umbp/common/hsa_batch_copy.h"
 #include "umbp/distributed/transfer/composite_transfer_engine.h"
 #include "umbp/distributed/transfer/hbm_copy_engine.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
@@ -666,6 +667,8 @@ class DevicePair {
     EXPECT_EQ(hipSetDevice(dst_device), hipSuccess);
     EXPECT_EQ(hipMalloc(&dst_, kBytes), hipSuccess);
     EXPECT_EQ(hipMemset(dst_, 0, kBytes), hipSuccess);
+    // The copies do not wait for work in any stream, so the zeroing must be done.
+    EXPECT_EQ(hipDeviceSynchronize(), hipSuccess);
     EXPECT_EQ(hipSetDevice(0), hipSuccess);
   }
   ~DevicePair() {
@@ -861,6 +864,40 @@ TEST(HbmCopyEngine, FragmentsBetweenTwoGpusTakeOneGatherLaunch) {
       GTEST_SKIP() << "no peer access between GPU " << src_device << " and " << dst_device;
     }
     EXPECT_EQ(DeviceGatherLaunchCount(), launches_before + 1);
+  }
+}
+
+// With UMBP_HBM_COPY_HSA on, fragments of 8 KiB or more between two GPUs go to the
+// SDMA batch copy and not to the kernel: the source's copy engine writes into the
+// destination.  Nothing here enables peer access by hand, so a run with the batch
+// copy on is the one that catches the engine enabling too few directions: the
+// copy faults the GPU and ends the process.
+TEST(HbmCopyEngine, LargeFragmentsBetweenTwoGpusTakeTheBatchCopy) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices < 2) GTEST_SKIP() << "needs two GPUs";
+  if (!HsaBatchCopyEnabled()) GTEST_SKIP() << "the SDMA batch copy is off";
+
+  constexpr size_t kFragment = 16384;
+  constexpr size_t kCount = 24;
+  for (const auto& [src_device, dst_device] : {std::pair{0, 1}, std::pair{1, 0}}) {
+    DevicePair pair(src_device, dst_device);
+    HbmCopyEngine engine;
+    std::vector<TransferItem> items;
+    for (size_t i = 0; i < kCount; ++i) {
+      items.push_back(
+          MakeItem(pair.Src(), i * 2 * kFragment + 512, pair.Dst(), i * kFragment, kFragment, i));
+    }
+    const uint64_t launches_before = DeviceGatherLaunchCount();
+    const uint64_t batches_before = HsaBatchCopyCount();
+    EXPECT_TRUE(SubmitAndWait(engine, items).empty());
+    pair.ExpectCopied(items);
+    const uint64_t batched = HsaBatchCopyCount() - batches_before;
+    if (batched == 0 && DeviceGatherLaunchCount() == launches_before) {
+      GTEST_SKIP() << "no peer access between GPU " << src_device << " and " << dst_device;
+    }
+    EXPECT_EQ(batched, 1u);
+    EXPECT_EQ(DeviceGatherLaunchCount(), launches_before)
+        << "the kernel should not take fragments this large when the batch copy is on";
   }
 }
 

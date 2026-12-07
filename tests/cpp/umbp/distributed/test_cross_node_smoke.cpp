@@ -86,7 +86,7 @@ class CrossNodeSmoke : public ::testing::Test {
 
     // Phase 2: use a tiny page_size so the existing 4KB block size yields
     // exactly one page per Put without needing to size buffers up to the
-    // 2 MiB Master default.  Both nodes must agree on page_size since the
+    // 2 MiB default.  Both nodes must agree on page_size since the
     // Master records it per-node at registration time.
     PoolClientConfig cfg_a;
     cfg_a.master_config.node_id = "node-a";

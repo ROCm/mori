@@ -69,12 +69,16 @@ inline constexpr uint64_t kDefaultDramMaxMrBytes = 512ULL << 30;
 
 struct UMBPDramConfig {
   size_t capacity_bytes = 4ULL * 1024 * 1024 * 1024;
+  // Accepted and ignored: nothing reads these two.  They stay only because
+  // vLLM's embedded UMBP connector assigns them from Python when its
+  // dram_use_shared_memory / dram_shm_name options are set.  Delete them,
+  // with their bindings, once it stops.
   bool use_shared_memory = false;
   std::string shm_name = "/umbp_dram";
   double high_watermark = 0.95;
   double low_watermark = 0.9;
 
-  // Host memory options (ignored when use_shared_memory=true).
+  // Host memory options.
   bool use_hugepages = false;
   size_t hugepage_size = 2ULL * 1024 * 1024;  // 2 MiB
   std::vector<int> numa_nodes;                // Empty = no NUMA binding.
@@ -96,7 +100,6 @@ struct UMBPIoConfig {
 
 struct UMBPDurabilityConfig {
   UMBPDurabilityMode mode = UMBPDurabilityMode::Strict;
-  bool enable_background_gc = true;
 };
 
 struct UMBPSsdConfig {
@@ -207,10 +210,8 @@ struct UMBPSsdConfig {
     // when the tier is actually enabled (mirrors UMBPConfig::Validate's
     // `if (ssd.enabled)` gate).
     if (!enabled) return true;
-    if (ssd_backend != "file" && ssd_backend != "spdk" && ssd_backend != "spdk_proxy" &&
-        ssd_backend != "dummy_storage") {
-      if (error_message)
-        *error_message = "ssd.ssd_backend must be one of: file, spdk, spdk_proxy, dummy_storage";
+    if (ssd_backend != "file" && ssd_backend != "spdk" && ssd_backend != "spdk_proxy") {
+      if (error_message) *error_message = "ssd.ssd_backend must be one of: file, spdk, spdk_proxy";
       return false;
     }
     if (capacity_bytes == 0) {
@@ -490,12 +491,11 @@ struct UMBPDistributedConfig {
   // prefetch off.
   size_t prefetch_budget_bytes = 16ULL << 30;
 
-  // Page size used by Master's PageBitmapAllocator for this node's medium.
-  // Reported via RegisterClient.  Forwarded to PoolClientConfig::dram_page_size
-  // by DistributedClient unmodified.  (Named for DRAM because the wire field
-  // is; it applies to whichever medium this node serves.)
-  // 0 = delegate to Master's ClientRegistryConfig::default_dram_page_size
-  // (2 MiB by default).  Set to an explicit byte count to override.
+  // Page size of this node's paged medium.  Forwarded to
+  // PoolClientConfig::dram_page_size by DistributedClient unmodified.  (Named
+  // for DRAM because the wire field is; it applies to whichever medium this
+  // node serves.)  0 = PoolClient's default, 2 MiB.  Set to an explicit byte
+  // count to override.
   uint64_t dram_page_size = 0;
 
   // Which medium the legacy distributed data plane serves. Ignored when
@@ -583,24 +583,19 @@ struct UMBPConfig {
 
   UMBPDramConfig dram;
   UMBPSsdConfig ssd;
-  UMBPEvictionConfig eviction;
-  UMBPCopyPipelineConfig copy_pipeline;
   // Unset disables Indexer reporting; configure once per storage owner.
   std::optional<KvIndexerConfig> kv_indexer;
 
-  // Compatibility only.  These selected the shared-SSD leader/follower
-  // behaviour of the local storage manager, which is gone: a shared pool is a
-  // deployment now (a master, or a standalone server), not a role a private
-  // client plays over a shared directory.  Nothing reads them any more; they
-  // stay so existing Python and C++ callers still compile and so
-  // FromEnvironment keeps accepting UMBP_ROLE.
-  //
-  // The one place the distinction survives is where it always belonged: an
-  // SSDTier opened with SSDAccessMode::ReadOnlyShared reads a segment log
-  // another process writes.
+  // Accepted and ignored.  `role` selected the shared-SSD leader/follower
+  // behaviour of the local storage manager, and `eviction` / `copy_pipeline`
+  // tuned its eviction and its asynchronous DRAM->SSD copy; that manager is
+  // gone and nothing acts on the three any more (Validate still range-checks
+  // copy_pipeline).  They stay only because the SGLang connector still
+  // assigns them from Python, and nothing fills them from the environment.
+  // Delete them, with their types and bindings, once it stops.
+  UMBPEvictionConfig eviction;
+  UMBPCopyPipelineConfig copy_pipeline;
   UMBPRole role = UMBPRole::Standalone;
-  bool follower_mode = false;
-  bool force_ssd_copy_on_write = false;
 
   // Optional distributed mode. When set, DistributedClient wraps PoolClient
   // that connects to the Master and sends periodic heartbeats.
@@ -812,7 +807,6 @@ struct UMBPConfig {
       // Any other value leaves the configured mode untouched; Validate() does
       // not police this field, so silently keeping the default beats guessing.
     }
-    cfg.eviction.policy = getenv_str("UMBP_EVICTION_POLICY", cfg.eviction.policy);
     cfg.dram.high_watermark = getenv_double("UMBP_DRAM_HIGH_WM", cfg.dram.high_watermark);
     cfg.dram.low_watermark = getenv_double("UMBP_DRAM_LOW_WM", cfg.dram.low_watermark);
     cfg.ssd.high_watermark = getenv_double("UMBP_SSD_HIGH_WM", cfg.ssd.high_watermark);
@@ -874,26 +868,6 @@ struct UMBPConfig {
         getenv_int("UMBP_SPDK_PROXY_ALLOW_BORROW", cfg.ssd.spdk_proxy_allow_borrow ? 1 : 0) != 0;
     cfg.ssd.spdk_proxy_reserved_shared_bytes = getenv_size(
         "UMBP_SPDK_PROXY_RESERVED_SHARED_BYTES", cfg.ssd.spdk_proxy_reserved_shared_bytes);
-
-    std::string role_str = getenv_str("UMBP_ROLE", "");
-    if (role_str == "leader")
-      cfg.role = UMBPRole::SharedSSDLeader;
-    else if (role_str == "follower")
-      cfg.role = UMBPRole::SharedSSDFollower;
-    else if (role_str == "standalone")
-      cfg.role = UMBPRole::Standalone;
-    else if (role_str.empty() && cfg.role == UMBPRole::Standalone) {
-      const char* local_rank = nullptr;
-      for (const char* name :
-           {"LOCAL_RANK", "OMPI_COMM_WORLD_LOCAL_RANK", "SLURM_LOCALID", "MPI_LOCALRANKID"}) {
-        local_rank = std::getenv(name);
-        if (local_rank) break;
-      }
-      if (local_rank) {
-        cfg.role =
-            (std::atoi(local_rank) == 0) ? UMBPRole::SharedSSDLeader : UMBPRole::SharedSSDFollower;
-      }
-    }
   }
 };
 

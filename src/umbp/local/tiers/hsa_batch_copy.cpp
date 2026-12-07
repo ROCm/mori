@@ -1,0 +1,327 @@
+// Copyright © Advanced Micro Devices, Inc. All rights reserved.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+#include "umbp/common/hsa_batch_copy.h"
+
+#include <hip/hip_runtime_api.h>
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+#include "mori/utils/mori_log.hpp"
+
+namespace mori::umbp {
+
+#ifndef HSA_AMD_MEMORY_COPY_OP_VERSION
+
+// The installed ROCr headers predate hsa_amd_memory_async_batch_copy.
+bool HsaBatchCopyEnabled() { return false; }
+bool HsaBatchCopyRequested() { return false; }
+bool HsaBatchCopyAnyShape() { return false; }
+HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyFragment*, size_t, std::string* error) {
+  *error = "ROCr headers have no hsa_amd_memory_async_batch_copy";
+  return HsaCopyStatus::kNotTaken;
+}
+uint64_t HsaBatchCopyCount() { return 0; }
+
+#else
+
+namespace {
+
+// One op carries up to this many fragments.  A call with several ops in it
+// hangs when ROCr is not in back-to-back mode and is slower than separate calls
+// when it is, so every op is its own call.
+constexpr size_t kEntriesPerOp = 1024;
+
+// A batch not finished by then is given up on.
+constexpr uint64_t kGiveUpSeconds = 30;
+
+// HIP device ordinal -> HSA agent, and the host's agent.
+struct Agents {
+  bool ok = false;
+  hsa_agent_t cpu{};
+  std::vector<hsa_agent_t> gpu;
+  uint64_t timestamp_hz = 0;
+};
+
+Agents BuildAgents() {
+  Agents agents;
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices <= 0) {
+    (void)hipGetLastError();
+    return agents;
+  }
+  // hipGetDeviceCount has brought ROCr up; hsa_init only adds a reference.
+  if (hsa_init() != HSA_STATUS_SUCCESS) return agents;
+  if (hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &agents.timestamp_hz) !=
+      HSA_STATUS_SUCCESS) {
+    return agents;
+  }
+
+  // A bus address alone repeats across PCI segments, so the domain is matched too.
+  std::vector<uint32_t> bdf(devices, UINT32_MAX);
+  std::vector<uint32_t> domains(devices, UINT32_MAX);
+  for (int device = 0; device < devices; ++device) {
+    char bus[64];
+    unsigned domain = 0, b = 0, d = 0, f = 0;
+    if (hipDeviceGetPCIBusId(bus, sizeof(bus), device) != hipSuccess ||
+        std::sscanf(bus, "%x:%x:%x.%x", &domain, &b, &d, &f) != 4) {
+      (void)hipGetLastError();
+      continue;
+    }
+    bdf[device] = (b << 8) | (d << 3) | f;
+    domains[device] = domain;
+  }
+
+  agents.gpu.assign(devices, hsa_agent_t{});
+  struct Walk {
+    Agents* agents;
+    const std::vector<uint32_t>* bdf;
+    const std::vector<uint32_t>* domains;
+  } walk{&agents, &bdf, &domains};
+  hsa_iterate_agents(
+      [](hsa_agent_t agent, void* data) {
+        auto* w = static_cast<Walk*>(data);
+        hsa_device_type_t type;
+        hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &type);
+        if (type == HSA_DEVICE_TYPE_CPU && w->agents->cpu.handle == 0) w->agents->cpu = agent;
+        if (type != HSA_DEVICE_TYPE_GPU) return HSA_STATUS_SUCCESS;
+        uint32_t id = 0, domain = 0;
+        hsa_agent_get_info(agent, static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_BDFID), &id);
+        hsa_agent_get_info(agent, static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_DOMAIN),
+                           &domain);
+        for (size_t device = 0; device < w->bdf->size(); ++device) {
+          if ((*w->bdf)[device] == id && (*w->domains)[device] == domain) {
+            w->agents->gpu[device] = agent;
+          }
+        }
+        return HSA_STATUS_SUCCESS;
+      },
+      &walk);
+  agents.ok = agents.cpu.handle != 0;
+  return agents;
+}
+
+const Agents& GetAgents() {
+  static const Agents agents = BuildAgents();
+  return agents;
+}
+
+// Completion signals, reused: creating one costs more than the copies it waits
+// for are worth when a batch is small.  Called from many threads.
+class SignalPool {
+ public:
+  bool Acquire(hsa_signal_t* signal) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!idle_.empty()) {
+        *signal = idle_.back();
+        idle_.pop_back();
+        return true;
+      }
+    }
+    return hsa_signal_create(1, 0, nullptr, signal) == HSA_STATUS_SUCCESS;
+  }
+  void Release(hsa_signal_t signal) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    idle_.push_back(signal);
+  }
+
+ private:
+  std::mutex mutex_;
+  std::vector<hsa_signal_t> idle_;
+};
+
+SignalPool& Signals() {
+  // Never destroyed: worker threads can still be copying during static teardown.
+  static SignalPool* pool = new SignalPool();
+  return *pool;
+}
+
+// Latches on the first batch that could not be accounted for.  Whatever stopped
+// one will stop the next, and the callers still have hipMemcpy.
+std::atomic<bool>& Latched() {
+  static std::atomic<bool> latched{false};
+  return latched;
+}
+
+std::atomic<uint64_t>& Completed() {
+  static std::atomic<uint64_t> completed{0};
+  return completed;
+}
+
+struct Op {
+  std::vector<void*> src;
+  std::vector<void*> dst;
+  std::vector<size_t> bytes;
+  std::vector<hsa_agent_t> dst_agent;
+  hsa_signal_t signal{};
+  bool submitted = false;
+};
+
+// 0 = finished with the copy done, -1 = finished with an error, 1 = not finished.
+int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz) {
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(kGiveUpSeconds);
+  const uint64_t slice = timestamp_hz / 10;  // wake up now and then to look at the clock
+  for (;;) {
+    const hsa_signal_value_t value =
+        hsa_signal_wait_scacquire(signal, HSA_SIGNAL_CONDITION_LT, 1, slice, HSA_WAIT_STATE_ACTIVE);
+    if (value < 0) return -1;
+    if (value < 1) return 0;
+    if (std::chrono::steady_clock::now() >= give_up) return 1;
+  }
+}
+
+}  // namespace
+
+namespace {
+
+// Set, and not "", "0", "off" or "false".
+bool EnvAsks(const char* name) {
+  const char* value = std::getenv(name);
+  if (value == nullptr) return false;
+  const std::string text(value);
+  return !text.empty() && text != "0" && text != "off" && text != "false";
+}
+
+}  // namespace
+
+bool HsaBatchCopyRequested() { return EnvAsks("UMBP_HBM_COPY_HSA"); }
+
+bool HsaBatchCopyAnyShape() { return EnvAsks("UMBP_HBM_COPY_HSA_FORCE"); }
+
+bool HsaBatchCopyEnabled() {
+  static const bool enabled = [] {
+    if (!HsaBatchCopyRequested()) return false;
+    const char* b2b = std::getenv("HSA_SDMA_LINEAR_B2B");
+    if (b2b == nullptr || std::strcmp(b2b, "1") != 0) {
+      MORI_UMBP_WARN(
+          "[HsaBatchCopy] UMBP_HBM_COPY_HSA is set but HSA_SDMA_LINEAR_B2B=1 is not in the "
+          "environment: ROCr's batch copy is slower than hipMemcpy without it, keeping hipMemcpy");
+      return false;
+    }
+    if (!GetAgents().ok) {
+      MORI_UMBP_WARN("[HsaBatchCopy] no HSA agents, keeping hipMemcpy");
+      return false;
+    }
+    MORI_UMBP_INFO("[HsaBatchCopy] SDMA batch copies enabled");
+    return true;
+  }();
+  return enabled && !Latched().load(std::memory_order_relaxed);
+}
+
+uint64_t HsaBatchCopyCount() { return Completed().load(std::memory_order_relaxed); }
+
+HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,
+                           size_t count, std::string* error) {
+  const Agents& agents = GetAgents();
+  auto agent_of = [&agents](int device, hsa_agent_t* agent) {
+    if (device < 0) {
+      *agent = agents.cpu;
+    } else if (static_cast<size_t>(device) < agents.gpu.size() && agents.gpu[device].handle != 0) {
+      *agent = agents.gpu[device];
+    } else {
+      return false;
+    }
+    return true;
+  };
+  hsa_agent_t src_agent{}, dst_agent{};
+  if (!agents.ok || !agent_of(src_device, &src_agent) || !agent_of(dst_device, &dst_agent)) {
+    *error = "no HSA agent for device " + std::to_string(src_device) + " -> " +
+             std::to_string(dst_device);
+    return HsaCopyStatus::kNotTaken;
+  }
+
+  std::vector<Op> ops;
+  for (size_t i = 0; i < count; ++i) {
+    if (fragments[i].bytes == 0) continue;
+    if (ops.empty() || ops.back().bytes.size() == kEntriesPerOp) ops.emplace_back();
+    Op& op = ops.back();
+    op.src.push_back(const_cast<void*>(fragments[i].src));
+    op.dst.push_back(fragments[i].dst);
+    op.bytes.push_back(fragments[i].bytes);
+    op.dst_agent.push_back(dst_agent);
+  }
+
+  std::string failure;
+  for (Op& op : ops) {
+    if (!Signals().Acquire(&op.signal)) {
+      failure = "hsa_signal_create failed";
+      break;
+    }
+    hsa_signal_store_relaxed(op.signal, 1);
+    hsa_amd_memory_copy_op_t copy{};
+    copy.version = HSA_AMD_MEMORY_COPY_OP_VERSION;
+    copy.type = HSA_AMD_MEMORY_COPY_OP_LINEAR;
+    copy.num_entries = static_cast<uint16_t>(op.bytes.size());
+    copy.completion_signal = op.signal;
+    copy.src_list = op.src.data();
+    copy.src_agent = src_agent;
+    copy.dst_list = op.dst.data();
+    copy.dst_agent_list = op.dst_agent.data();
+    copy.size_list = op.bytes.data();
+    const hsa_status_t status = hsa_amd_memory_async_batch_copy(&copy, 1, 0, nullptr);
+    if (status != HSA_STATUS_SUCCESS) {
+      Signals().Release(op.signal);
+      failure = "hsa_amd_memory_async_batch_copy status " + std::to_string(status);
+      break;
+    }
+    op.submitted = true;
+  }
+
+  // Every op that went out is waited for, whatever happened to the others: a
+  // destination is not free to be rewritten until its copy has finished.
+  bool timed_out = false;
+  for (Op& op : ops) {
+    if (!op.submitted) continue;
+    const int outcome = WaitFor(op.signal, agents.timestamp_hz);
+    if (outcome == 1) {
+      timed_out = true;  // the signal is leaked on purpose: the copy may still write to it
+    } else {
+      Signals().Release(op.signal);
+      if (outcome < 0 && failure.empty()) failure = "a copy finished with an error";
+    }
+  }
+
+  if (timed_out) {
+    Latched().store(true, std::memory_order_relaxed);
+    *error = "gave up waiting " + std::to_string(kGiveUpSeconds) + " s for a copy";
+    MORI_UMBP_ERROR("[HsaBatchCopy] {}, disabling the HSA copy path", *error);
+    return HsaCopyStatus::kFailed;
+  }
+  if (!failure.empty()) {
+    *error = failure;
+    return HsaCopyStatus::kNotTaken;
+  }
+  Completed().fetch_add(1, std::memory_order_relaxed);
+  return HsaCopyStatus::kDone;
+}
+
+#endif  // HSA_AMD_MEMORY_COPY_OP_VERSION
+
+}  // namespace mori::umbp
