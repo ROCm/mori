@@ -314,9 +314,6 @@ int main(int argc, char** argv) {
 
   mori::umbp::RaiseOpenFileLimit();
   mori::umbp::UMBPConfig config = mori::umbp::UMBPConfig::FromEnvironment();
-  config.role = mori::umbp::UMBPRole::Standalone;
-  config.follower_mode = false;
-  config.force_ssd_copy_on_write = false;
   config.standalone_process.reset();
 
   bool distributed_requested = false;

@@ -154,8 +154,6 @@ win. Set them before constructing the config — they are read once, there.
 | `UMBP_SSD_DURABILITY` | `strict` | `strict` fdatasync()s every batch write; `relaxed` leaves it to the kernel.  Relaxed is safe for a pure cache — the bytes are re-fetchable and the peer discards leftover segments at startup — so the flush buys nothing there while costing a large share of write time.  Unknown values leave the configured mode untouched. |
 | `UMBP_SSD_TIMING` | unset | Diagnostic.  Prints a stage-by-stage `[SsdPerf/tier]`, `[SsdPerf/shard]` and `[SsdPerf/peer]` breakdown per batch (index lookup / device IO / CRC / fan-out, with implied GB/s), which is what answers "device or CPU?" without a profiler.  Several lines per batch — turn it off again after investigating. |
 | `UMBP_SSD_BACKEND` | `file` | `file` or `spdk`. Implicitly upgraded to `spdk` if `UMBP_SPDK_NVME_PCI` is set. |
-| `UMBP_EVICTION_POLICY` | `lru` | Forwarded to `eviction.policy`. |
-| `UMBP_ROLE` | (empty) | `leader` / `follower` / `standalone`. If unset, falls back to `LOCAL_RANK` / `OMPI_COMM_WORLD_LOCAL_RANK` / `SLURM_LOCALID` / `MPI_LOCALRANKID`: rank 0 → leader, others → follower. |
 | `UMBP_SPDK_BDEV` | (empty) | SPDK bdev name (e.g. `Malloc0`, `NVMe0n1`). |
 | `UMBP_SPDK_REACTOR_MASK` | `0x1` | SPDK reactor CPU mask. |
 | `UMBP_SPDK_MEM_MB` | `256` | DPDK hugepage limit (MB). |
