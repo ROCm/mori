@@ -164,11 +164,19 @@ _TDM_A2A_SHARED_MEM = (_TDM_THREADS // _TDM_WAVE_SIZE) * _TDM_A2A_TILE_BYTES
 # (CclTdmWideReduceLines).
 _TDM_WIDE_SCATTER_LINES_MIN_BYTES = 512 * 1024
 _TDM_WIDE_SCATTER_LINES_MAX_BYTES = 4 * 1024 * 1024
+# From this many bytes a rank a reduce-scatter takes the kernel of the reduces in tiles
+# (TdmWideReduceKernel_u32), in which the warps that sum work while the tiles arrive; below
+# it, the kernel that pushes first and sums after (TdmReduceOneKernel_u32) is faster.
+_TDM_WIDE_SCATTER_TILES_MIN_BYTES = 64 * 1024 * 1024
 # The blocks of that kernel have the 16 warps and the tile of 16 KiB of the all-to-all
 # kernel: a block has 8 channels into the TDM engine, and a warp that transfers shares
 # one with a warp that sums.
 _TDM_WIDE_THREADS = 16 * _TDM_WAVE_SIZE
 _TDM_WIDE_TILE_ROWS = 16
+# A line of a reduce as lines: 128 bytes that hold 30 elements of 4 bytes and the stamp.
+# Must equal kCclLineElems * 4 and kCclLineData in the kernel header.
+_TDM_WIDE_LINE_BYTES = 128
+_TDM_WIDE_LINE_ELEMS = 30
 # The all-reduce in two transfers takes that kernel from _TDM_WIDE_FUSE_MIN_BYTES a rank:
 # as lines (CclTdmWideReduceLines) below _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES a rank, as
 # tiles from there on, the sums going straight into the outputs the ranks registered.
@@ -551,6 +559,7 @@ class All2allSdma:
             ctypes.c_uint64.from_buffer(
                 self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 24
             ).value = (words_at // 4)
+            self._tdm_words_at = words_at // 4
             ctypes.c_uint64.from_buffer(
                 self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 40
             ).value = (ll_half // 4)
@@ -576,11 +585,19 @@ class All2allSdma:
                 ll_in_scratch = bool(ll_half) and ll_scratch_at + 2 * ll_half <= 1 << 32
                 if ll_in_scratch:
                     scratch_bytes = ll_scratch_at + 2 * ll_half
+                # Behind that the words of the kernel of the reduces in tiles, which the
+                # warps that wait for a tile read again and again: in ordinary memory a
+                # read is cheap, in the output transit buffer it is not. Zeroed, as the
+                # words of no call are.
+                words_scratch_at = _align_up(scratch_bytes, _TDM_A2A_WORD_GAP_BYTES)
+                scratch_bytes = words_scratch_at + words_bytes + _TDM_A2A_WORD_GAP_BYTES
+                self._tdm_words_scratch = words_scratch_at // 4
                 self._tdm_scratch = torch.empty(
                     scratch_bytes // 4,
                     dtype=torch.int32,
                     device=self._tdm_sync.device,
                 )
+                self._tdm_scratch[words_scratch_at // 4 :].zero_()
                 if ll_in_scratch:
                     self._tdm_scratch[ll_scratch_at // 4 :].zero_()
                 cpu, gpu, _number, direct = self._handle.register_output_buffer(
@@ -652,6 +669,21 @@ class All2allSdma:
         nbytes = count * self.npes * 4
         return self.fuse_ready() and nbytes >= _TDM_WIDE_FUSE_MIN_BYTES
 
+    def _tdm_lines_fit(self, count: int) -> bool:
+        """Whether a reduce of ``count`` elements a chunk can go as lines: the areas
+        of a warp's tile, one a rank and one more, hold two rows of lines each, and
+        a half of the landing memory holds every rank's lines in whole tiles. The
+        kernel of the lines checks the same; the same on every rank."""
+        row_lines = 1024 // _TDM_WIDE_LINE_BYTES
+        area_lines = (
+            _TDM_WIDE_TILE_ROWS * row_lines // (self.npes + 1) // row_lines * row_lines
+        )
+        lines = -(-count // _TDM_WIDE_LINE_ELEMS)
+        region = _align_up(lines * _TDM_WIDE_LINE_BYTES, _TDM_A2A_TILE_BYTES)
+        return (
+            area_lines >= 2 * row_lines and region * self.npes <= self._tdm_half_bytes
+        )
+
     def _launch_tdm(
         self, args, input_ptr: int, output_ptr: int, count: int, s: int
     ) -> None:
@@ -694,7 +726,28 @@ class All2allSdma:
             and -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
             >= self._tdm_blocks
         )
-        wide = not ll and (fused or scatter_lines)
+        scatter_tiles = (
+            not ll
+            and self._reduce
+            and self._scatter
+            and not self._fused
+            and self._tdm_scratch_ok
+            and nbytes >= _TDM_WIDE_SCATTER_TILES_MIN_BYTES
+            and -(-(self._tdm_half_bytes // self.npes) // _TDM_A2A_TILE_BYTES)
+            >= self._tdm_blocks
+        )
+        wide = not ll and (fused or scatter_lines or scatter_tiles)
+        # As lines, in the kernel of the lines: the reduce-scatter and the all-reduce in
+        # one transfer of the sizes above, and the all-reduce in two transfers below
+        # _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES a rank, when the lines fit. Any other of
+        # these calls is a reduce in tiles, which has a kernel of its own.
+        lines = (
+            wide
+            and (
+                scatter_lines or (fused and nbytes < _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES)
+            )
+            and self._tdm_lines_fit(count)
+        )
         # Whether the output overlaps what this rank sends, in which case the warps that
         # sum start once its transfer is through. Not an overlap: the sum of a
         # reduce-scatter in this rank's own chunk of the input, which is not sent,
@@ -718,15 +771,12 @@ class All2allSdma:
             if overlap:
                 # Bit 39: the warps that sum start after this rank's transfer.
                 word |= 1 << 39
-            if scatter_lines:
+            if lines:
                 # Bit 49: a reduce as lines.
                 word |= 1 << 49
             if fused:
                 # Bit 58: the all-reduce in two transfers.
                 word |= 1 << 58
-                if nbytes < _TDM_A2A_COPY_AFTER_PUSH_MIN_BYTES:
-                    # Bit 49: as lines.
-                    word |= 1 << 49
                 if reg and reg[5]:
                     # Bit 38: the sums go straight into the registered outputs.
                     word |= 1 << 38
@@ -758,9 +808,17 @@ class All2allSdma:
         if self._reduce and not ll:
             name = "TdmReduceOneKernel_u32"
         if wide:
-            name = "TdmWideKernel_u32"
+            name = "TdmWideKernel_u32" if lines else "TdmWideReduceKernel_u32"
             threads = _TDM_WIDE_THREADS
             smem = _TDM_WIDE_THREADS // _TDM_WAVE_SIZE * _TDM_WIDE_TILE_ROWS * 1024
+        ctypes.c_uint64.from_buffer(
+            self._tdm_args, _TDM_A2A_BASE_ARGS_BYTES + 24
+        ).value = (
+            self._tdm_words_scratch
+            if name == "TdmWideReduceKernel_u32"
+            or (name == "TdmReduceOneKernel_u32" and self._tdm_scratch_ok)
+            else self._tdm_words_at
+        )
         _get_ccl_func(name).launch_struct(
             (grid,),
             (threads,),
