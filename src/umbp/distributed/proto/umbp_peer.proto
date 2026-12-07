@@ -91,6 +91,10 @@ message AllocateSlotRequest {
   // host-resident tier may then copy the source itself, in one hop, when the
   // write commits: see AllocateSlotResponse.owner_pull.
   bool offer_owner_pull = 8;
+  // The object's class, as the put gave it (doc/pool-rules.md): this node's
+  // rule for the pool and tag manages it here.  An empty pool: no class.
+  string rule_pool = 9;
+  uint32 rule_tag = 10;
 }
 // AllocateSlot / BatchAllocateSlots per-entry outcome.
 // FAILED_NO_SPACE is split out so the writer can keep retrying with

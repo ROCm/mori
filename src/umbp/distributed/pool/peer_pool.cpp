@@ -635,6 +635,7 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
   if (backends_ == nullptr || policy_ == nullptr) return out;
 
   std::vector<std::vector<uint32_t>> put_orders(requests.size());
+  std::vector<PoolRules::ClassId> classes(requests.size());
   std::vector<size_t> next_candidate(requests.size(), 0);
   std::vector<size_t> active;
   active.reserve(requests.size());
@@ -648,6 +649,7 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
         continue;
       }
       placements_.erase(existing);
+      if (rules_.Active()) rules_.OnDropped(requests[i].key);
     }
     auto pending = pending_keys_.find(requests[i].key);
     if (pending != pending_keys_.end()) {
@@ -678,18 +680,25 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
       continue;
     }
 
-    // Put decision: a key whose pool rule does not admit its class is not stored.
-    if (rules_.Active() && !rules_.Admit(requests[i].key, requests[i].size)) {
-      out[i].allocation.outcome = AllocateOutcome::kFailed;
-      out[i].declined = true;
-      continue;
+    // Put decision: the put names the object's class, and an object whose
+    // pool rule does not admit that class is not stored.  A key that is
+    // already stored was answered above and keeps the class it has.
+    PoolRules::PutDecision decision;
+    if (!requests[i].rule_pool.empty()) {
+      decision = rules_.OnPut(requests[i].rule_pool, requests[i].rule_tag, requests[i].size);
+      if (!decision.admit) {
+        out[i].allocation.outcome = AllocateOutcome::kFailed;
+        out[i].declined = true;
+        continue;
+      }
+      classes[i] = decision.cls;
     }
 
     put_orders[i] = policy_->PutOrder(*backends_, requests[i]);
     PreferSourceDevice(requests[i].preferred_device, &put_orders[i]);
     // A class that is not written to a lower tier is not placed on one when
     // its entry tier is full either: that put fails instead of overflowing.
-    if (rules_.Active() && put_orders[i].size() > 1 && rules_.EntryTierOnly(requests[i].key)) {
+    if (decision.entry_tier_only && put_orders[i].size() > 1) {
       const auto* entry = backends_->Get(put_orders[i].front());
       if (entry != nullptr) {
         const TierType entry_tier = entry->Tier();
@@ -704,8 +713,8 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
     }
     if (!put_orders[i].empty()) {
       const uint32_t selected = put_orders[i].front();
-      pending_keys_[requests[i].key] =
-          PendingPlacement{selected, 0, std::chrono::steady_clock::time_point::max()};
+      pending_keys_[requests[i].key] = PendingPlacement{
+          selected, 0, std::chrono::steady_clock::time_point::max(), nullptr, classes[i]};
       active.push_back(i);
     }
   }
@@ -729,7 +738,7 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
       }
       pending_keys_[requests[index].key] =
           PendingPlacement{put_orders[index][next_candidate[index]], 0,
-                           std::chrono::steady_clock::time_point::max()};
+                           std::chrono::steady_clock::time_point::max(), nullptr, classes[index]};
       retry.push_back(index);
     };
 
@@ -763,8 +772,9 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
             const auto expires_at =
                 ttl_ms == 0 ? std::chrono::steady_clock::time_point::max()
                             : std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);
-            pending_keys_[requests[index].key] = PendingPlacement{
-                backend_id, slot_id, expires_at, PlanOwnerPull(requests[index], &out[index])};
+            pending_keys_[requests[index].key] =
+                PendingPlacement{backend_id, slot_id, expires_at,
+                                 PlanOwnerPull(requests[index], &out[index]), classes[index]};
             pending_slots_[{backend_id, slot_id}] = requests[index].key;
             break;
           }
@@ -1101,26 +1111,27 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
     const auto& backend_results = results[backend_id];
     for (size_t i = 0; i < indices.size(); ++i) {
       const PoolCommitRequest& request = requests[indices[i]];
+      // This commit's reservation; it carries the class the put named.
+      auto pending = pending_keys_.find(request.key);
+      const bool reserved = pending != pending_keys_.end() &&
+                            pending->second.backend_id == backend_id &&
+                            pending->second.local_slot_id == request.slot.local_slot_id;
       if (i < backend_results.size()) {
         out[indices[i]].backend_id = backend_id;
         out[indices[i]].commit = backend_results[i];
         if (backend_results[i].success) {
           placements_[request.key] = backend_id;
           TouchLocked(request.key);
-          if (rules_.Active()) {
+          const PoolRules::ClassId cls = reserved ? pending->second.cls : PoolRules::ClassId{};
+          if (cls || rules_.Active()) {
             auto* stored_on = backends_->Get(backend_id);
-            rules_.OnStored(request.key, backend_id,
+            rules_.OnStored(request.key, cls, backend_id,
                             stored_on == nullptr ? TierType::UNKNOWN : stored_on->Tier(),
                             CapacityBytes(stored_on, backend_results[i].bytes_committed));
           }
         }
       }
-      auto pending = pending_keys_.find(request.key);
-      if (unconfirmed.count(indices[i]) == 0 && pending != pending_keys_.end() &&
-          pending->second.backend_id == backend_id &&
-          pending->second.local_slot_id == request.slot.local_slot_id) {
-        pending_keys_.erase(pending);
-      }
+      if (unconfirmed.count(indices[i]) == 0 && reserved) pending_keys_.erase(pending);
     }
   }
   MaybeEnqueueWatermarkOffloadLocked();

@@ -149,9 +149,12 @@ class PoolClient {
   bool Put(const std::string& key, const void* src, size_t size);
   bool Get(const std::string& key, void* dst, size_t size);
 
+  // `classes` (or null): the keys' pool and tags, applied by the pool that
+  // stores each key -- this node's, or the peer's a put is routed to.  Tags
+  // that do not fit the batch fail it whole.
   std::vector<bool> BatchPut(const std::vector<std::string>& keys,
-                             const std::vector<const void*>& srcs,
-                             const std::vector<size_t>& sizes);
+                             const std::vector<const void*>& srcs, const std::vector<size_t>& sizes,
+                             const KeyClasses* classes = nullptr);
 
   std::vector<bool> BatchGet(const std::vector<std::string>& keys, const std::vector<void*>& dsts,
                              const std::vector<size_t>& sizes);
@@ -210,7 +213,8 @@ class PoolClient {
                                    const std::vector<size_t>& object_sizes,
                                    const std::vector<std::vector<const void*>>& srcs,
                                    const std::vector<std::vector<size_t>>& sizes,
-                                   const std::vector<std::vector<size_t>>& dst_offsets);
+                                   const std::vector<std::vector<size_t>>& dst_offsets,
+                                   const KeyClasses* classes = nullptr);
 
   // Cluster-wide existence check: this node's media first, the master for the
   // rest.  No RDMA.  BatchExists is a lookup and leases what this node holds
@@ -238,6 +242,7 @@ class PoolClient {
   bool SetLocalEvictionHooks(LocalEvictionHooks hooks);
 
   // Pool rules of this node's default pool (IUMBPClient; pool/pool_rules.h).
+  // BatchSetKeyClass re-tags keys stored here with a class.
   size_t BatchSetKeyClass(const std::string& pool, const std::vector<std::string>& keys,
                           const std::vector<uint32_t>& tags);
   bool SetPoolRules(const std::string& pool, const std::string& table_json, std::string* error);
@@ -632,6 +637,9 @@ class PoolClient {
     std::vector<ObjectRange> ranges;
     TierType tier = TierType::UNKNOWN;
     std::string logical_tier;
+    // The key's class, as the put gave it; null pool: none.
+    const std::string* rule_pool = nullptr;
+    uint32_t rule_tag = 0;
   };
 
   // Allocate a slot per request, write the ranges straight into its pages, and
@@ -936,6 +944,9 @@ class PoolClient {
     // Set instead of `src` for a ranged write sent straight from the caller's
     // own ranges, which tile the object: no assembly copy on this node.
     const std::vector<ObjectRange>* ranges = nullptr;
+    // The key's class, as the put gave it; null pool: none.
+    const std::string* rule_pool = nullptr;
+    uint32_t rule_tag = 0;
   };
   // Whether everything this write sends is fabric-exportable HBM.
   bool SourceIsExportable(const BatchPutItem& item) const;
@@ -1005,7 +1016,8 @@ class PoolClient {
                                         const std::vector<size_t>& sizes,
                                         const std::vector<std::optional<RoutePutResult>>& routes,
                                         std::vector<PutEntryOutcome>* results,
-                                        const std::vector<int>* numa_hints = nullptr);
+                                        const std::vector<int>* numa_hints = nullptr,
+                                        const KeyClasses* classes = nullptr);
   // Execute a BatchPutPlan.  Zero-copy submits all peers (not waited), runs the
   // deferred local puts in that window, then waits all + commits; staging runs
   // per peer serially.  Writes per-key outcomes into *results.

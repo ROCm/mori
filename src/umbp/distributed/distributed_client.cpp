@@ -205,12 +205,20 @@ KvMetadataPin DistributedClient::RegisterKvBlock(const KvBlockMetadata& block) {
 }
 
 bool DistributedClient::Put(const std::string& key, uintptr_t src, size_t size) {
+  return Put(key, src, size, KeyClasses{});
+}
+
+bool DistributedClient::Put(const std::string& key, uintptr_t src, size_t size,
+                            const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "put", 1, size);
   if (closing_) return false;
   auto metadata = PrepareKvMetadata({key});
   std::shared_lock lk(op_mutex_);
   if (closed_) return false;
-  return call.Result(pool_client_->Put(key, reinterpret_cast<const void*>(src), size));
+  const auto* ptr = reinterpret_cast<const void*>(src);
+  if (!classes.Any()) return call.Result(pool_client_->Put(key, ptr, size));
+  const auto stored = pool_client_->BatchPut({key}, {ptr}, {size}, &classes);
+  return call.Result(!stored.empty() && stored.front());
 }
 
 bool DistributedClient::Get(const std::string& key, uintptr_t dst, size_t size) {
@@ -236,6 +244,13 @@ bool DistributedClient::Exists(const std::string& key) const {
 std::vector<bool> DistributedClient::BatchPut(const std::vector<std::string>& keys,
                                               const std::vector<uintptr_t>& srcs,
                                               const std::vector<size_t>& sizes) {
+  return BatchPut(keys, srcs, sizes, KeyClasses{});
+}
+
+std::vector<bool> DistributedClient::BatchPut(const std::vector<std::string>& keys,
+                                              const std::vector<uintptr_t>& srcs,
+                                              const std::vector<size_t>& sizes,
+                                              const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put", keys.size(), sizes);
   if (closing_) return std::vector<bool>(keys.size(), false);
   auto metadata = PrepareKvMetadata(keys);
@@ -246,13 +261,21 @@ std::vector<bool> DistributedClient::BatchPut(const std::vector<std::string>& ke
   for (size_t i = 0; i < srcs.size(); ++i) {
     src_ptrs[i] = reinterpret_cast<const void*>(srcs[i]);
   }
-  return call.Result(pool_client_->BatchPut(keys, src_ptrs, sizes));
+  return call.Result(pool_client_->BatchPut(keys, src_ptrs, sizes, &classes));
 }
 
 std::vector<bool> DistributedClient::BatchPutWithDepth(const std::vector<std::string>& keys,
                                                        const std::vector<uintptr_t>& srcs,
                                                        const std::vector<size_t>& sizes,
-                                                       const std::vector<int>& /*depths*/) {
+                                                       const std::vector<int>& depths) {
+  return BatchPutWithDepth(keys, srcs, sizes, depths, KeyClasses{});
+}
+
+std::vector<bool> DistributedClient::BatchPutWithDepth(const std::vector<std::string>& keys,
+                                                       const std::vector<uintptr_t>& srcs,
+                                                       const std::vector<size_t>& sizes,
+                                                       const std::vector<int>& /*depths*/,
+                                                       const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_with_depth", keys.size(), sizes);
   // Depth was a master-side hint for the prior allocator; in the
   // master-as-advisor design master no longer tracks per-key depth.
@@ -265,7 +288,7 @@ std::vector<bool> DistributedClient::BatchPutWithDepth(const std::vector<std::st
   for (size_t i = 0; i < srcs.size(); ++i) {
     src_ptrs[i] = reinterpret_cast<const void*>(srcs[i]);
   }
-  return call.Result(pool_client_->BatchPut(keys, src_ptrs, sizes));
+  return call.Result(pool_client_->BatchPut(keys, src_ptrs, sizes, &classes));
 }
 
 std::vector<bool> DistributedClient::BatchGet(const std::vector<std::string>& keys,
@@ -303,6 +326,13 @@ std::vector<bool> DistributedClient::BatchPutRanges(
     const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
     const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
     const std::vector<std::vector<size_t>>& dst_offsets) {
+  return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets, KeyClasses{});
+}
+
+std::vector<bool> DistributedClient::BatchPutRanges(
+    const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+    const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& dst_offsets, const KeyClasses& classes) {
   SimCall call(sim_trace_.get(), "batch_put_ranges", keys.size(), sizes);
   if (closing_) return std::vector<bool>(keys.size(), false);
   auto metadata = PrepareKvMetadata(keys);
@@ -314,7 +344,7 @@ std::vector<bool> DistributedClient::BatchPutRanges(
     for (uintptr_t ptr : srcs[i]) src_ptrs[i].push_back(reinterpret_cast<const void*>(ptr));
   }
   return call.Result(
-      pool_client_->BatchPutRanges(keys, object_sizes, src_ptrs, sizes, dst_offsets));
+      pool_client_->BatchPutRanges(keys, object_sizes, src_ptrs, sizes, dst_offsets, &classes));
 }
 
 std::vector<bool> DistributedClient::BatchExists(const std::vector<std::string>& keys) const {

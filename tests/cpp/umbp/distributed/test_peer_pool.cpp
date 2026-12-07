@@ -2526,42 +2526,63 @@ double ClassNumber(const std::string& json, const std::string& pool, const std::
   return StateNumber(json, path);
 }
 
+// A put that names its class: the pool and tag travel in the request.
+PoolPlacementRequest ClassedRequest(std::string key, const std::string& rule_pool, uint32_t tag,
+                                    std::string backend_name = {}) {
+  auto request = PutRequest(std::move(key), std::move(backend_name));
+  request.rule_pool = rule_pool;
+  request.rule_tag = tag;
+  return request;
+}
+
+PoolAllocateResult CommitClassed(PeerPool* pool, const std::string& key,
+                                 const std::string& rule_pool, uint32_t tag,
+                                 const std::string& backend_name = {}) {
+  auto allocation =
+      pool->BatchAllocate({ClassedRequest(key, rule_pool, tag, backend_name)}).front();
+  EXPECT_EQ(allocation.allocation.outcome, AllocateOutcome::kSuccessAllocated) << key;
+  EXPECT_TRUE(pool->BatchCommit({PoolCommitRequest{
+                                    {allocation.backend_id, allocation.allocation.slot_id}, key}})
+                  .front()
+                  .commit.success)
+      << key;
+  return allocation;
+}
+
 TEST(PeerPoolRules, ADeclinedClassIsNotStoredUntilItsRuleChanges) {
   LocalCopyEngine engine;
   BackendRegistry registry;
   RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10);
   PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
   ASSERT_TRUE(pool.Rules().SetTableJson("state", R"({"rules": {"7": {"admit": false}}})"));
-  ASSERT_EQ(pool.Rules().SetKeyClass("state", {"declined"}, {7}), 1u);
 
-  auto result = pool.BatchAllocate({PutRequest("declined")}).front();
+  auto result = pool.BatchAllocate({ClassedRequest("declined", "state", 7)}).front();
   EXPECT_TRUE(result.declined);
   EXPECT_FALSE(result.in_flight);
   EXPECT_EQ(result.allocation.outcome, AllocateOutcome::kFailed);
   EXPECT_EQ(registry.Get("dram")->OwnedKeyCount(), 0u);
-  CommitKey(&pool, "unclassified");  // other keys are unaffected
+  CommitKey(&pool, "unclassified");           // a put without a class is unaffected
+  CommitClassed(&pool, "other", "state", 1);  // and so is another class of the pool
 
   // Replace the table while the pool runs: the same class is stored from now on.
   ASSERT_TRUE(pool.Rules().SetTableJson("state", "{}"));
-  ASSERT_EQ(pool.Rules().SetKeyClass("state", {"declined"}, {7}), 1u);
-  CommitKey(&pool, "declined");
+  CommitClassed(&pool, "declined", "state", 7);
   EXPECT_TRUE(pool.BatchResolve({"declined"}, false).front().resolved.found);
   EXPECT_TRUE(pool.BatchResolve({"unclassified"}, false).front().resolved.found);
 }
 
-// Found in a live run: a connector that retries a put that did not store does
-// not declare the key again. The retry must be declined as well, not stored as
-// an unclassified object.
-TEST(PeerPoolRules, ADeclinedKeyStaysDeclinedWhenThePutIsRetried) {
+// Found in a live run: a connector retries a put that did not store.  Each
+// retry carries the class again, so it is declined again, never stored as an
+// object without one.
+TEST(PeerPoolRules, ADeclinedPutStaysDeclinedWhenItIsRetried) {
   LocalCopyEngine engine;
   BackendRegistry registry;
   RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10);
   PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
   ASSERT_TRUE(pool.Rules().SetTableJson("state", R"({"rules": {"7": {"admit": false}}})"));
-  ASSERT_EQ(pool.Rules().SetKeyClass("state", {"declined"}, {7}), 1u);
 
   for (int attempt = 0; attempt < 3; ++attempt) {
-    auto result = pool.BatchAllocate({PutRequest("declined")}).front();
+    auto result = pool.BatchAllocate({ClassedRequest("declined", "state", 7)}).front();
     EXPECT_TRUE(result.declined) << "attempt " << attempt;
     EXPECT_EQ(result.allocation.outcome, AllocateOutcome::kFailed) << "attempt " << attempt;
   }
@@ -2570,10 +2591,78 @@ TEST(PeerPoolRules, ADeclinedKeyStaysDeclinedWhenThePutIsRetried) {
   EXPECT_EQ(ClassNumber(state, "state", "7", {"declined"}), 3) << state;
   EXPECT_EQ(ClassNumber(state, "state", "7", {"admitted"}), 0) << state;
 
-  // The declaration is still there when the rule changes: no second declare needed.
   ASSERT_TRUE(pool.Rules().SetTableJson("state", "{}"));
-  CommitKey(&pool, "declined");
+  CommitClassed(&pool, "declined", "state", 7);
   EXPECT_EQ(ClassNumber(pool.Rules().StateJson(), "state", "7", {"admitted"}), 1);
+}
+
+// The class is the put's: a key stored without one has none afterwards, and a
+// put of a key that is already stored changes nothing.
+TEST(PeerPoolRules, TheClassComesWithThePutThatStoresTheKey) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  EXPECT_FALSE(pool.Rules().Active());
+  CommitKey(&pool, "plain");
+  EXPECT_FALSE(pool.Rules().Active()) << "puts without a class leave the rules off";
+
+  CommitClassed(&pool, "ruled", "kv", 4);
+  EXPECT_TRUE(pool.Rules().Active());
+  // Both keys are stored: the second put of each is answered as existing.
+  for (const char* key : {"plain", "ruled"}) {
+    EXPECT_EQ(pool.BatchAllocate({ClassedRequest(key, "kv", 9)}).front().allocation.outcome,
+              AllocateOutcome::kSuccessAlreadyExists)
+        << key;
+  }
+  std::string state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"live", "DRAM", "keys"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "9", {"admitted"}), -1) << "nothing joined tag 9: " << state;
+
+  // Re-tagging moves a key that has a class and skips the one that has none.
+  EXPECT_EQ(pool.Rules().Retag("kv", {"ruled", "plain", "absent"}, {9}), 1u);
+  state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"live", "DRAM", "keys"}), 0) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "9", {"live", "DRAM", "keys"}), 1) << state;
+}
+
+// The class is kept with the slot from allocation to commit, also when the
+// first candidate has no room and the put moves on to the next.
+TEST(PeerPoolRules, TheClassFollowsThePutToTheTierThatHasRoom) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 2);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 20);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+
+  CommitClassed(&pool, "first", "kv", 4);
+  CommitClassed(&pool, "second", "kv", 4);
+  CommitClassed(&pool, "overflow", "kv", 4);
+  ASSERT_TRUE(registry.Get("cold")->Contains("overflow"));
+  const std::string state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"admitted"}), 3) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"live", "DRAM", "keys"}), 2) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"live", "SSD", "keys"}), 1) << state;
+}
+
+// A put that is aborted stores nothing and leaves no class behind.
+TEST(PeerPoolRules, AnAbortedPutLeavesNoClass) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+
+  auto allocation = pool.BatchAllocate({ClassedRequest("aborted", "kv", 4)}).front();
+  ASSERT_EQ(allocation.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+  ASSERT_TRUE(
+      pool.BatchAbort({PoolSlotRef{allocation.backend_id, allocation.allocation.slot_id}}).front());
+  CommitKey(&pool, "aborted");  // put again, this time without a class
+  const std::string state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"declared"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"admitted"}), 0) << state;
+  EXPECT_EQ(pool.Rules().Retag("kv", {"aborted"}, {4}), 0u);
 }
 
 // Found in the same run: with the entry tier full, a put used to be placed
@@ -2599,8 +2688,7 @@ TEST(PeerPoolRules, AClassWithDemoteOffIsNotPlacedOnTheNextTierWhenItsOwnIsFull)
   EXPECT_TRUE(cold->Contains("plain"));
 
   // A put of the class does not: it fails for lack of space on its own tier.
-  ASSERT_EQ(pool.Rules().SetKeyClass("state", {"kept-off"}, {1}), 1u);
-  auto result = pool.BatchAllocate({PutRequest("kept-off")}).front();
+  auto result = pool.BatchAllocate({ClassedRequest("kept-off", "state", 1)}).front();
   EXPECT_EQ(result.allocation.outcome, AllocateOutcome::kFailedNoSpace);
   EXPECT_FALSE(result.declined);
   EXPECT_FALSE(cold->Contains("kept-off"));
@@ -2620,9 +2708,7 @@ TEST(PeerPoolRules, AFastAgeingClassLeavesBeforeOlderUnclassifiedKeys) {
   for (int i = 0; i < 5; ++i) CommitKey(&pool, "k" + std::to_string(i));
   std::this_thread::sleep_for(std::chrono::milliseconds(60));
   for (int i = 0; i < 3; ++i) {
-    const std::string key = "s" + std::to_string(i);
-    ASSERT_EQ(pool.Rules().SetKeyClass("state", {key}, {1}), 1u);
-    CommitKey(&pool, key);
+    CommitClassed(&pool, "s" + std::to_string(i), "state", 1);
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
   CommitKey(&pool, "k5");  // the ninth page crosses the high watermark
@@ -2646,9 +2732,7 @@ TEST(PeerPoolRules, ASlowAgeingClassOutlivesYoungerUnclassifiedKeys) {
   ASSERT_TRUE(pool.Rules().SetTableJson("kv", R"({"default": {"weight": 0.001}})"));
 
   for (int i = 0; i < 3; ++i) {
-    const std::string key = "p" + std::to_string(i);
-    ASSERT_EQ(pool.Rules().SetKeyClass("kv", {key}, {0}), 1u);
-    CommitKey(&pool, key);
+    CommitClassed(&pool, "p" + std::to_string(i), "kv", 0);
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(60));
   for (int i = 0; i < 6; ++i) {
@@ -2679,9 +2763,7 @@ TEST(PeerPoolRules, AClassWithDemoteOffIsDroppedNotWrittenToTheNextTier) {
   ASSERT_TRUE(pool.Rules().SetTableJson("state", R"({"rules": {"1": {"demote": false}}})"));
 
   for (int i = 0; i < 2; ++i) {
-    const std::string key = "d" + std::to_string(i);
-    ASSERT_EQ(pool.Rules().SetKeyClass("state", {key}, {1}), 1u);
-    CommitKey(&pool, key);
+    CommitClassed(&pool, "d" + std::to_string(i), "state", 1);
     std::this_thread::sleep_for(std::chrono::milliseconds(3));
   }
   for (int i = 0; i < 7; ++i) {
@@ -2723,8 +2805,7 @@ TEST(PeerPoolRules, APromoteRuleOverridesTheTiersTrigger) {
     ASSERT_TRUE(pool.Rules().SetTableJson(
         "state", tier_promotes ? R"({"rules": {"1": {"promote": "never"}}})"
                                : R"({"rules": {"1": {"promote": "on_read"}}})"));
-    ASSERT_EQ(pool.Rules().SetKeyClass("state", {"ruled"}, {1}), 1u);
-    CommitKey(&pool, "ruled", "cold");
+    CommitClassed(&pool, "ruled", "state", 1, "cold");
     CommitKey(&pool, "plain", "cold");
 
     ASSERT_TRUE(pool.BatchResolve({"ruled", "plain"}, false).front().resolved.found);
@@ -2744,9 +2825,8 @@ TEST(PeerPoolRules, CountersSeeStoresReadsAndTouches) {
   BackendRegistry registry;
   RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10);
   PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
-  ASSERT_EQ(pool.Rules().SetKeyClass("kv", {"a", "b"}, {4}), 2u);
-  CommitKey(&pool, "a");
-  CommitKey(&pool, "b");
+  CommitClassed(&pool, "a", "kv", 4);
+  CommitClassed(&pool, "b", "kv", 4);
   ASSERT_TRUE(pool.BatchResolve({"a"}, false).front().resolved.found);
   pool.BatchTouch({"a", "b", "absent"});
   const std::string state = pool.Rules().StateJson();

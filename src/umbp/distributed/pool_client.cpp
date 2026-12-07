@@ -2075,6 +2075,10 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
       asks.push_back(PoolPlacementRequest{*request.key, request.object_size, request.tier,
                                           /*backend_name=*/{}, request.logical_tier, preferred_node,
                                           source_device});
+      if (request.rule_pool != nullptr) {
+        asks.back().rule_pool = *request.rule_pool;
+        asks.back().rule_tag = request.rule_tag;
+      }
     }
     allocations = default_pool_->BatchAllocate(asks);
     allocations.resize(requests.size());
@@ -2497,6 +2501,18 @@ void PoolClient::ReCacheWorkerLoop() {
 //  BatchPut
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// The pool and tag of key `i` of a put, as the internal requests carry them.
+const std::string* RulePoolOf(const KeyClasses* classes) {
+  return classes != nullptr && classes->Any() ? &classes->pool : nullptr;
+}
+uint32_t RuleTagOf(const KeyClasses* classes, size_t i) {
+  return classes != nullptr && classes->Any() ? classes->TagAt(i) : 0;
+}
+
+}  // namespace
+
 bool PoolClient::Put(const std::string& key, const void* src, size_t size) {
   std::vector<std::string> keys{key};
   std::vector<const void*> srcs{src};
@@ -2507,10 +2523,16 @@ bool PoolClient::Put(const std::string& key, const void* src, size_t size) {
 
 std::vector<bool> PoolClient::BatchPut(const std::vector<std::string>& keys,
                                        const std::vector<const void*>& srcs,
-                                       const std::vector<size_t>& sizes) {
+                                       const std::vector<size_t>& sizes,
+                                       const KeyClasses* classes) {
   const auto call_start = std::chrono::steady_clock::now();
   if (keys.size() != srcs.size() || keys.size() != sizes.size()) {
     MORI_UMBP_ERROR("[PoolClient] BatchPut: vector length mismatch");
+    return std::vector<bool>(keys.size(), false);
+  }
+  if (classes != nullptr && !classes->Fits(keys.size())) {
+    MORI_UMBP_ERROR("[PoolClient] BatchPut: {} tags for {} keys of pool '{}'", classes->tags.size(),
+                    keys.size(), classes->pool);
     return std::vector<bool>(keys.size(), false);
   }
   if (!initialized_) {
@@ -2536,7 +2558,8 @@ std::vector<bool> PoolClient::BatchPut(const std::vector<std::string>& keys,
     if (routes.size() < keys.size()) routes.resize(keys.size());
   }
 
-  BatchPutPlan plan = PartitionBatchPutTargets(keys, srcs, sizes, routes, &outcomes);
+  BatchPutPlan plan =
+      PartitionBatchPutTargets(keys, srcs, sizes, routes, &outcomes, nullptr, classes);
   ExecuteBatchPutPlan(plan, &outcomes);
 
   const auto call_end = std::chrono::steady_clock::now();
@@ -2571,9 +2594,11 @@ std::vector<bool> PoolClient::BatchPut(const std::vector<std::string>& keys,
 PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
     const std::vector<std::string>& keys, const std::vector<const void*>& srcs,
     const std::vector<size_t>& sizes, const std::vector<std::optional<RoutePutResult>>& routes,
-    std::vector<PutEntryOutcome>* results, const std::vector<int>* numa_hints) {
+    std::vector<PutEntryOutcome>* results, const std::vector<int>* numa_hints,
+    const KeyClasses* classes) {
   BatchPutPlan plan;
   const size_t count = keys.size();
+  const std::string* const rule_pool = RulePoolOf(classes);
   for (size_t i = 0; i < count; ++i) {
     // Zero-size puts are meaningless: leave the result kFailed, never execute.
     if (sizes[i] == 0) {
@@ -2590,8 +2615,13 @@ PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
     if (route.node_id == config_.master_config.node_id) {
       // Self-target: deferred (with its tier) so ExecuteBatchPutPlan can run the
       // local memcpy inside the remote-DRAM submit..wait window.
-      plan.local_items.push_back(BatchPutItem{
-          .index = i, .key = &keys[i], .src = srcs[i], .size = sizes[i], .route = route});
+      plan.local_items.push_back(BatchPutItem{.index = i,
+                                              .key = &keys[i],
+                                              .src = srcs[i],
+                                              .size = sizes[i],
+                                              .route = route,
+                                              .rule_pool = rule_pool,
+                                              .rule_tag = RuleTagOf(classes, i)});
       continue;
     }
     // No tier filter: every medium a peer advertises publishes registered
@@ -2604,7 +2634,9 @@ PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
         .src = srcs[i],
         .size = sizes[i],
         .route = route,
-        .numa_hint = numa_hints != nullptr && i < numa_hints->size() ? (*numa_hints)[i] : -1});
+        .numa_hint = numa_hints != nullptr && i < numa_hints->size() ? (*numa_hints)[i] : -1,
+        .rule_pool = rule_pool,
+        .rule_tag = RuleTagOf(classes, i)});
   }
   return plan;
 }
@@ -2635,6 +2667,10 @@ void PoolClient::ExecuteBatchPutPlan(const BatchPutPlan& plan,
       asks.push_back(PoolPlacementRequest{
           *item.key, item.size, item.route.tier, /*backend_name=*/{}, item.route.logical_tier,
           PreferredNumaNodeFor(const_cast<void*>(item.src), item.size)});
+      if (item.rule_pool != nullptr) {
+        asks.back().rule_pool = *item.rule_pool;
+        asks.back().rule_tag = item.rule_tag;
+      }
     }
     auto allocations = default_pool_->BatchAllocate(asks);
     allocations.resize(local.size());
@@ -2901,6 +2937,12 @@ bool PoolClient::AllocateRemotePutEntries(const std::vector<BatchPutItem>& items
     // host-resident tier then takes it in one copy, with nothing staged.
     entry->set_offer_owner_pull(config_.io_engine.mode != UMBPTransferMode::kRdma &&
                                 !config_.sim.enabled && SourceIsExportable(item));
+    // The class travels with the write: the node that stores the object is
+    // the one whose rules manage it.
+    if (item.rule_pool != nullptr) {
+      entry->set_rule_pool(*item.rule_pool);
+      entry->set_rule_tag(item.rule_tag);
+    }
   }
 
   ::umbp::BatchAllocateSlotsResponse alloc_resp;
@@ -4263,13 +4305,20 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                                              const std::vector<size_t>& object_sizes,
                                              const std::vector<std::vector<const void*>>& srcs,
                                              const std::vector<std::vector<size_t>>& sizes,
-                                             const std::vector<std::vector<size_t>>& dst_offsets) {
+                                             const std::vector<std::vector<size_t>>& dst_offsets,
+                                             const KeyClasses* classes) {
   const size_t n = keys.size();
   std::vector<bool> results(n, false);
   if (!initialized_ || n == 0 || object_sizes.size() != n ||
       !RangeBatchShapeValid(n, srcs, sizes, dst_offsets)) {
     return results;
   }
+  if (classes != nullptr && !classes->Fits(n)) {
+    MORI_UMBP_ERROR("[PoolClient] BatchPutRanges: {} tags for {} keys of pool '{}'",
+                    classes->tags.size(), n, classes->pool);
+    return results;
+  }
+  const std::string* const rule_pool = RulePoolOf(classes);
 
   // Observed at scope exit for whichever phases ran; see ScopedBatchBandwidth.
   double local_bytes = 0.0;
@@ -4354,7 +4403,8 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     // land where they belong.
     local_writes.push_back({original, &keys[original], object_sizes[original],
                             MakeWriteRanges(srcs[original], sizes[original], dst_offsets[original]),
-                            route.tier, route.logical_tier});
+                            route.tier, route.logical_tier, rule_pool,
+                            RuleTagOf(classes, original)});
   }
   // One transfer for every locally-routed key in the batch, not one per key.
   if (dbg != nullptr) {
@@ -4410,7 +4460,9 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                        .size = object_sizes[original],
                        .route = route,
                        .numa_hint = SourceNumaHint(srcs[original].front(), sizes[original].front()),
-                       .ranges = &direct_ranges[k]});
+                       .ranges = &direct_ranges[k],
+                       .rule_pool = rule_pool,
+                       .rule_tag = RuleTagOf(classes, original)});
     }
     if (!plan.remote_groups.empty()) {
       PhaseTimer remote_timer(dbg ? &dbg->remote : nullptr);
@@ -4505,6 +4557,9 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     // The writer's GPU node per object: its bytes leave from the shared arena, whose
     // node says nothing about where the reader of the object will be.
     std::vector<int> sub_numa;
+    // The staged objects' classes, parallel to sub_keys.
+    KeyClasses sub_classes;
+    if (rule_pool != nullptr) sub_classes.pool = *rule_pool;
     sub_keys.reserve(count);
     sub_srcs.reserve(count);
     sub_sizes.reserve(count);
@@ -4566,12 +4621,13 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                              : SourceNumaHint(srcs[original].front(), sizes[original].front()));
       sub_routes.push_back(routes[route_index]);
       sub_originals.push_back(original);
+      if (rule_pool != nullptr) sub_classes.tags.push_back(RuleTagOf(classes, original));
     }
 
     if (!sub_keys.empty()) {
       std::vector<PutEntryOutcome> outcomes(sub_keys.size(), PutEntryOutcome::kFailed);
-      BatchPutPlan plan =
-          PartitionBatchPutTargets(sub_keys, sub_srcs, sub_sizes, sub_routes, &outcomes, &sub_numa);
+      BatchPutPlan plan = PartitionBatchPutTargets(sub_keys, sub_srcs, sub_sizes, sub_routes,
+                                                   &outcomes, &sub_numa, &sub_classes);
       ExecuteBatchPutPlan(plan, &outcomes);
       for (size_t j = 0; j < outcomes.size(); ++j) {
         results[sub_originals[j]] = outcomes[j] != PutEntryOutcome::kFailed;
@@ -5762,7 +5818,7 @@ bool PoolClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
 size_t PoolClient::BatchSetKeyClass(const std::string& pool, const std::vector<std::string>& keys,
                                     const std::vector<uint32_t>& tags) {
   if (!initialized_ || default_pool_ == nullptr) return 0;
-  return default_pool_->Rules().SetKeyClass(pool, keys, tags);
+  return default_pool_->Rules().Retag(pool, keys, tags);
 }
 
 bool PoolClient::SetPoolRules(const std::string& pool, const std::string& table_json,
