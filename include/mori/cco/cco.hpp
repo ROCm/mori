@@ -2372,6 +2372,62 @@ inline __device__ void ccoSdmaCommitBlock(ccoSdmaQueueDeviceHandle** deviceHandl
 /* ---------------------------------------------------------------------------------------------- */
 /*                                         Completion Queue                                       */
 /* ---------------------------------------------------------------------------------------------- */
+// Re-ring for the drain. A doorbell write can be lost: on MI355X, SDMA queues rung around a KFD
+// runlist update (creating a HIP stream causes one) were left idle one submission short of
+// committedWptr, and only a doorbell rung again with that value moved the engine on. A queue that
+// keeps receiving submissions recovers by itself; a lost doorbell shows when it was the last one
+// before a drain, as a read pointer that stops short of the target for good. So the drain re-rings
+// a queue whose read pointer has not moved for CCO_SDMA_KICK_TICKS.
+//
+// The kick posts one unit of NOPs rather than ringing the last value again: a doorbell must never
+// walk backwards (see ccoSdmaRingQueueDbr), and the value past the NOPs is ahead of every earlier
+// submission. A whole unit keeps every reservation unit-aligned, as the ring layout requires. The
+// kick takes the doorbell first (CCO_SDMA_RINGING on committedWptr: publishers wait for
+// committedWptr to equal their base, ccoSdmaRingQueueDbr backs off), then claims the next unit by a
+// CAS on cachedWptr, which fails whenever a reservation is pending -- that owner rings past us
+// anyway. Neither step waits, so the lanes of a wave that drain one queue kick at most once between
+// them and cannot deadlock on its chain, and a kick never rings a slot its owner has not filled.
+constexpr uint64_t CCO_SDMA_KICK_TICKS = 100000;  // the 100 MHz steady counter: 1 ms
+
+inline __device__ void ccoSdmaKickQueue(const ccoSdmaQueueDeviceHandle& handle,
+                                        uint64_t readIndex) {
+  constexpr uint64_t kNopBytes = CCO_SDMA_UNIT;
+  const uint64_t base = __hip_atomic_load(impl::global(handle.committedWptr), __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+  if ((base & CCO_SDMA_RINGING) ||
+      !ccoSdmaQueueDeviceHandle::CanWriteUpto(base + kNopBytes, readIndex)) {
+    return;
+  }
+  uint64_t seen = base;
+  if (!__hip_atomic_compare_exchange_strong(impl::global(handle.committedWptr), &seen,
+                                            base | CCO_SDMA_RINGING, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) {
+    return;  // a commit got there first, and its doorbell is newer
+  }
+  uint64_t free = base;
+  if (__hip_atomic_compare_exchange_strong(impl::global(handle.cachedWptr), &free, base + kNopBytes,
+                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED,
+                                           __HIP_MEMORY_SCOPE_AGENT)) {
+    ccoSdmaWriteNop(handle.queueBuf, base);
+    ccoSdmaPublishStores();
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    __hip_atomic_store(impl::global(handle.wptr), base + kNopBytes, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(impl::global(handle.doorbell), base + kNopBytes, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    __hip_atomic_store(impl::global(handle.committedWptr), base + kNopBytes, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_AGENT);  // release
+    return;
+  }
+  // A reservation is pending: hand the doorbell back. A publisher that passed its wait before our
+  // CAS may have released committedWptr past base already, so undo only our own bit.
+  seen = base | CCO_SDMA_RINGING;
+  __hip_atomic_compare_exchange_strong(impl::global(handle.committedWptr), &seen, base,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_AGENT);
+}
+
 // Local completion: wait until the engine has consumed everything the CU
 // published on this queue (rptr >= committedWptr). Independent of signals, so it
 // works whatever a put's signal targets (local / peer / none).
@@ -2391,9 +2447,21 @@ inline __device__ void ccoSdmaDrainQueue(ccoSdmaQueueDeviceHandle& handle) {
       __builtin_trap();  // un-committed Aggregate puts: call commit() first
     }
   }
-  while (__hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) <
-         target) {
+  uint64_t seen =
+      __hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  uint64_t since = __builtin_readsteadycounter();
+  while (seen < target) {
     __builtin_amdgcn_s_sleep(1);
+    const uint64_t r =
+        __hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t now = __builtin_readsteadycounter();
+    if (r != seen) {
+      seen = r;
+      since = now;
+    } else if (now - since > CCO_SDMA_KICK_TICKS) {
+      ccoSdmaKickQueue(handle, seen);  // no progress: the last doorbell may be lost
+      since = now;
+    }
   }
 }
 
