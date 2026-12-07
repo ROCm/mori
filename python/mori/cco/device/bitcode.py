@@ -185,7 +185,13 @@ def _key_sources(mori_root: Path) -> "list[Path]":
     include = mori_root / "include" / "mori"
     top_level = sorted(p for p in include.glob("*.h*") if p.is_file())
     counters = include / "metrics" / "traffic_counters.hpp"
-    return [mori_root / _WRAPPER, include / "cco", include / "core", counters, *top_level]
+    return [
+        mori_root / _WRAPPER,
+        include / "cco",
+        include / "core",
+        counters,
+        *top_level,
+    ]
 
 
 def _key_files(mori_root: Path) -> "list[Path]":
