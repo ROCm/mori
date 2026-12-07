@@ -153,6 +153,20 @@ class IUMBPClient {
   /// `master` mode), or from an older server.
   virtual size_t BatchTouch(const std::vector<std::string>& /*keys*/) { return 0; }
 
+  /// Drop objects the caller knows it will never read again, so they stop
+  /// taking capacity from ones it will: every copy on this node's media, and
+  /// only without a master, whose index would still name them.  Best effort:
+  /// a copy under a read lease or pin, or moving between tiers right now, is
+  /// kept and left to eviction.  Returns the keys that had a copy freed, for
+  /// monitoring: 0 where unsupported, or from an older server.
+  virtual size_t BatchRemove(const std::vector<std::string>& /*keys*/) { return 0; }
+
+  /// Install (or, with empty functions, remove) the hooks above on this
+  /// node's store.  False where there is no store in this process to hook: a
+  /// client that forwards to a server.  The functions must stay callable
+  /// until they are replaced or the client is closed.
+  virtual bool SetLocalEvictionHooks(LocalEvictionHooks /*hooks*/) { return false; }
+
   // ---- Lifecycle ----
 
   /// Remove all stored entries.  Returns true when the empty state is

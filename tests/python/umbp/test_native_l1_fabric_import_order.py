@@ -59,7 +59,7 @@ def _child(order):
     if not torch.cuda.is_available():
         print("no visible GPU")
         return 77
-    assert native.NATIVE_L1_FABRIC_VERSION == 2
+    assert native.NATIVE_L1_FABRIC_VERSION == 3
     torch.cuda.set_device(0)
     pool = modules["mori.io"].make_fabric_mem_pool()
     nbytes = 4 << 20

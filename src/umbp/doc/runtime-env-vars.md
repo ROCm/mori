@@ -195,6 +195,23 @@ operators can find them in one place.
 
 ---
 
+## Host memory registered for GPU access
+
+Read by any process that hosts a DRAM medium (`umbp_standalone_server`, an
+embedded client). The store's DRAM buffers, and the ranged scratch arenas, are
+registered with the GPU runtime (`hipHostRegister`) so that copies between
+them and GPU memory take the pinned path and the gather kernel. A piece that
+is not registered is still used: a copy touching it takes the pageable path,
+and the gather kernel is never pointed at it.
+
+| Env var | Default | Description |
+|---|---|---|
+| `UMBP_DRAM_HOST_REGISTER` | on | `0` / `off` / `false`: register nothing. |
+| `UMBP_DRAM_HOST_REGISTER_CHUNK_MB` | `1024` | Size of the pieces a region is registered in (a power of two of at least 2 MiB; `0`: each region whole). Pieces are cut at absolute multiples of it. |
+| `UMBP_DRAM_HOST_REGISTER_MAX_MB` | unset: no limit | The most host memory the process registers, over every region. Regions take their share in the order they are declared -- the medium's buffers in index order, then the scratch arenas -- each from its lowest address up in whole pieces: the first regions are registered whole, one region up to the last piece that fits, and the rest not at all. For a store larger than the host can register next to an engine that registers host memory of its own. The page allocator fills the lowest buffer that has room first, so the registered part is what the store uses first and reuses first; the unregistered tail takes what does not fit there. Each region still logs its `host memory registered for GPU access` line, with `N MiB left unregistered (UMBP_DRAM_HOST_REGISTER_MAX_MB)` when the limit cut it short. `0` is no limit. |
+
+---
+
 ## L1 pools over the store
 
 Read by `umbp_standalone_server`. The L1 pool manager manages HBM only. With
@@ -217,6 +234,7 @@ dropped, not written.
 | `UMBP_L1_DRAM_WRITE` | `ahead` | `publish`: write-through. Every published block is offered to the store as soon as its owner's writes have landed, the newest first, whether or not it is cold, held or a last copy; the first holder whose copy has landed writes it, once. For a store other ranks and nodes read what a rank has just computed from, and one that must already hold a block when an eviction that does not wait takes it. `UMBP_L1_DRAM_AHEAD` and the write at eviction stay as the fallback for a block the store refused. |
 | `UMBP_L1_DRAM_AHEAD` | `0` | Fraction of each pool's slots (`0`..`1`) whose content -- the cached last copies an eviction takes next -- a background thread keeps already written, so the eviction does not wait for the write. |
 | `UMBP_L1_DRAM_WRITE_AT_EVICTION` | `1` | `0`: an eviction never waits for the store; a last copy the store was not given beforehand is lost and counted (`lost_slots`). |
+| `UMBP_L1_STORE_EVICT_HELD` | `1` | The store evicts on its own, at its watermarks, and tells the pools what it drops: a key dropped while a pool still holds it is written again before its last L1 copy goes (or counted in `lost_slots`), never believed stored. With `1`, a store that has to evict (no master, or `UMBP_EVICTION_MODE=local`) is also named the keys the pools still hold, the most recently used first, and drops those before its own coldest: the pools' memory then adds to the store's instead of holding a second copy of the same blocks. Naming a key changes nothing: it counts as stored until the store reports its drop. Never named: the coldest slots of a pool (twice `UMBP_L1_DRAM_AHEAD` of it), which are what L1 evicts next. `0`: the store's own order only; the reports stay. Per-pool stats: `store_released_slots` (keys named, dropped or not), `store_dropped_held_slots` (dropped while a pool held them: nothing lost), `store_dropped_keys` (every key the store dropped, a count of the group; minus the held ones over all pools, the keys really gone). |
 | `UMBP_L1_DRAM_THREADS` | `4` | Store calls one burst of evictions, or one load, is split over. |
 | `UMBP_L1_KEEP_COPIES` | `1` | Copies of a key eviction keeps in L1: a pool gives up a copy that this many other pools hold a newer copy of before it gives up its coldest slot. `0`: least recently released. |
 

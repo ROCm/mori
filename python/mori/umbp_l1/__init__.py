@@ -47,12 +47,12 @@ def require_native_l1_support(module=None):
                 "Native L1 FABRIC needs mori_umbp_l1 on PYTHONPATH, built with "
                 "-DBUILD_UMBP_L1_PYTHON=ON"
             ) from exc
-    if getattr(module, "NATIVE_L1_FABRIC_VERSION", None) != 2 or not callable(
+    if getattr(module, "NATIVE_L1_FABRIC_VERSION", None) != 3 or not callable(
         getattr(module, "export_fabric_memory", None)
     ):
         raise RuntimeError(
             "Native L1 FABRIC needs the matching mori_umbp_l1 extension "
-            "(NATIVE_L1_FABRIC_VERSION=2 with export_fabric_memory)"
+            "(NATIVE_L1_FABRIC_VERSION=3 with export_fabric_memory)"
         )
     return module
 

@@ -68,6 +68,15 @@ namespace mori::umbp::l1 {
 // business; this class only remembers which of the keys it still holds it has
 // already written, so that one is not written twice.
 //
+// The store evicts on its own, and says so (`StoreWillDrop`, `StoreDropped`,
+// `StoreCleared`: the standalone server wires its store's eviction to them).
+// A key the store drops while a pool still holds it is then no longer
+// remembered as written: it is written again before its last L1 copy goes,
+// or counted lost if it cannot be. And a store that must evict may ask which
+// of its keys the pools still hold (`ReleaseToStore`): dropping those first
+// costs nothing, so the pools' memory adds to the store's instead of holding
+// a second copy of what the store also keeps.
+//
 // Nothing here knows what a slot holds. A slot is `sum(region.unit_bytes)`
 // bytes, spread over the pool's regions; a key is opaque bytes.
 //
@@ -251,9 +260,15 @@ struct BackingStoreOptions {
   // Store calls one write-back or load is split over, side by side: the store
   // copies one call's blocks on the calling thread.
   uint32_t threads = 4;
+  // Whether `ReleaseToStore` names anything: a store that has to evict is
+  // offered the keys the pools still hold, to drop before its own coldest.
+  // Off, the store evicts in its own order alone (the pools are still told
+  // what it dropped).
+  bool release_held = true;
 };
-// From UMBP_L1_DRAM_AHEAD, UMBP_L1_DRAM_WRITE_AT_EVICTION, UMBP_L1_DRAM_THREADS
-// and UMBP_L1_DRAM_WRITE (`ahead`, the default, or `publish`).
+// From UMBP_L1_DRAM_AHEAD, UMBP_L1_DRAM_WRITE_AT_EVICTION, UMBP_L1_DRAM_THREADS,
+// UMBP_L1_DRAM_WRITE (`ahead`, the default, or `publish`) and
+// UMBP_L1_STORE_EVICT_HELD (default 1).
 BackingStoreOptions BackingStoreOptionsFromEnv();
 
 struct AttachResult {
@@ -381,6 +396,16 @@ struct PoolStats {
   // what has not settled yet); otherwise it is mostly copies that are not
   // last copies and are not meant to be written.
   uint64_t unstored_slots = 0;
+  // The store's own eviction. Keys this pool held that it named to a store
+  // that had to evict (`ReleaseToStore`): named, not necessarily dropped, and
+  // a key named in two walks is counted twice; keys the store dropped while
+  // this pool held the newest
+  // L1 copy of them (each key once: nothing was lost with these); and every
+  // key of this pool's key space the store said it dropped, held by a pool
+  // or not -- a count of the group, the same in each of its pools.
+  uint64_t store_released_slots = 0;
+  uint64_t store_dropped_held_slots = 0;
+  uint64_t store_dropped_keys = 0;
 };
 
 // What the always-on stall diagnostics have seen (`PoolManager::Diagnostics`).
@@ -470,6 +495,57 @@ class PoolManager {
   // memory is still taken out of it as they go.
   void StopBackingStore();
   bool HasPendingCopies() const;
+
+  // ---- The store's own eviction, as the store reports it. ----
+  // A store key space and keys in it, as the pools name them.
+  struct StoreKeys {
+    std::string space;
+    uint64_t key_bytes = 0;  // of one key's content
+    std::vector<std::string> keys;
+  };
+  // The key spaces the pools write under now: what a store key is matched
+  // against to find the pools' key in it.
+  std::vector<std::string> StoreSpaces() const;
+  // The store is about to drop `keys` of `space`: none of them counts as
+  // stored from here on, and none is offered to the store again before
+  // `StoreDropped` names it. A last L1 copy of one evicted in between is
+  // counted lost. A write or a load of one of them that is in flight does not
+  // mark it stored; one of any other key does.
+  void StoreWillDrop(const std::string& space, const std::vector<std::string>& keys);
+  // What became of keys named to `StoreWillDrop` (or dropped without notice):
+  // gone[i] says the store no longer has keys[i]. A key it kept is offered to
+  // it again when its turn comes, which costs the store a lookup.
+  void StoreDropped(const std::string& space, const std::vector<std::string>& keys,
+                    const std::vector<bool>& gone);
+  // The store dropped everything it held.
+  void StoreCleared();
+  // For a store that has to free `bytes`: keys it was given that a pool still
+  // holds, the most recently used first, at most `max_keys` of them. Naming a
+  // key changes nothing: it counts as stored until the store reports its drop
+  // (`StoreWillDrop`), so a key named and not dropped needs no correction.
+  // Each pool is walked from its most recently used slot on, a slice at a time
+  // and from where the last call stopped, so a key is named once in a walk of
+  // its pool; a call looks at a bounded number of slots however large the
+  // pools are, and gives the lock up between slices and between pools. Never
+  // named: a key inside the share of a pool the writer ahead keeps written
+  // (the next to be evicted from L1), one being written or dropped, one a copy
+  // is reading, and -- where copies are kept in order of use -- a key through
+  // any copy but its newest. Nothing with `release_held` off.
+  std::vector<StoreKeys> ReleaseToStore(uint64_t bytes, size_t max_keys = 65536);
+  // How long a pool whose walk has reached its end is left alone before it is
+  // walked again from its most recently used slot. 5 s; settable for tests.
+  void SetReleaseRest(std::chrono::milliseconds rest);
+  // The slots one hold of the lock looks at, and the holds one call makes
+  // over all pools (eight times as many while it has found no key). 2,048
+  // and 96; settable for tests.
+  void SetReleaseWalkLimits(size_t slice_slots, size_t call_slices);
+  // Slots `ReleaseToStore` has looked at since the manager was made, and the
+  // most it looked at in one hold of the lock. For tests and diagnostics.
+  struct ReleaseWalk {
+    uint64_t slots = 0;
+    uint64_t longest_hold = 0;
+  };
+  ReleaseWalk ReleaseWalked() const;
   // Whether a grant passes over vacant slots their owner's device may still
   // be writing, evicting cold content instead, until nothing else is free.
   // Read from UMBP_L1_GRANT_SETTLED_FIRST at construction (default 1). Set
@@ -540,6 +616,13 @@ class PoolManager {
     bool stored = false;
     // A write of this key's content to the store is in flight.
     bool writing = false;
+    // Drops of this key the store has announced and not yet reported the
+    // outcome of (more than one when two of its evictions overlap): not
+    // offered to the store, and not marked stored, meanwhile.
+    uint8_t dropping = 0;
+    // One of those drops was reported as carried out: the key is gone,
+    // whatever a report still to come says it saw before that.
+    bool drop_gone = false;
 
    private:
     static constexpr size_t kInline = 3;
@@ -659,6 +742,21 @@ class PoolManager {
     uint64_t offered_slots = 0;
     // Slots holding a key the store has not been given (`Holders::stored`).
     uint64_t unstored = 0;
+    uint64_t store_released_slots = 0;
+    uint64_t store_dropped_held_slots = 0;
+    // `ReleaseToStore` leaves a pool whose walk reached its end alone until then.
+    std::chrono::steady_clock::time_point release_not_before{};
+    // Where `ReleaseToStore` has got to in this pool's cached slots, from the
+    // most recently used on: `lru` backwards, then `kept` backwards.
+    struct ReleasePass {
+      bool active = false;        // a walk is under way
+      bool in_kept = false;       // which list `cursor` is in: `lru`, then `kept`
+      uint32_t cursor = kNoSlot;  // the next slot to look at; kNoSlot: the list's end
+      uint32_t last = kNoSlot;    // the slot looked at before it; kNoSlot: none in this list
+      size_t budget = 0;          // slots the walk may still look at before the kept share
+      uint64_t evicted_seen = 0;  // `evicted` when the budget was last brought up to date
+      std::chrono::steady_clock::time_point at{};  // when a slice of it was last walked
+    } release;
     // Write-through: slots published and not yet looked at, in the order they
     // were published -- which is the order they settle in -- and those whose
     // content has landed, waiting for the writer, which takes the newest.
@@ -699,6 +797,10 @@ class PoolManager {
     // Part of the store's key space. A Clear moves the group to a new one:
     // what it wrote before can no longer be found.
     uint64_t generation = 0;
+    // Keys of this group the store said it dropped, and those of them a pool
+    // still held.
+    uint64_t store_dropped_keys = 0;
+    uint64_t store_dropped_held_keys = 0;
   };
 
   struct CopyStep {
@@ -809,7 +911,28 @@ class PoolManager {
   static void HolderGainedLocked(Pool* pool, const Holders& holders);
   static void HolderLostLocked(Pool* pool, const Holders& holders);
   static void MarkStoredLocked(Holders* holders);
+  static void ClearStoredLocked(Holders* holders);
+  // A store write or load of `keys` under `call` starts (takes the lock) /
+  // has ended: what `EndStoreFlightLocked` returns says, per key, whether the
+  // store reported a drop of it in between.
+  void BeginStoreFlight(const StoreCall& call, const std::vector<std::string>& keys);
+  std::vector<bool> EndStoreFlightLocked(const StoreCall& call,
+                                         const std::vector<std::string>& keys);
+  // The store reported a drop of `key` of `space`, or (`key` null) of all.
+  void NoteStoreDropLocked(const std::string& space, const std::string* key);
+  // One slice of `ReleaseToStore`'s walk of `pool`: at most `want` keys are
+  // appended to `keys`. Returns the slots looked at; `*more` says whether the
+  // pool's walk goes on.
+  size_t ReleaseSliceLocked(Pool* pool, size_t want, std::chrono::steady_clock::time_point now,
+                            std::vector<std::string>* keys, bool* more);
   static void ForgetStoredLocked(Group* group);
+  // The group whose pools write under `space` now, or null.
+  Group* GroupOfSpaceLocked(const std::string& space);
+  // Whether the store may be offered `holders`' key: not there already, no
+  // write of it in flight, and not about to be dropped.
+  static bool OfferableLocked(const Holders& holders) {
+    return !holders.stored && !holders.writing && !holders.dropping;
+  }
 
   // A store call or a copy between pools in flight, for the stall reports.
   class Flight;
@@ -874,6 +997,22 @@ class PoolManager {
   uint64_t ahead_last_serial_ = 0;
   std::chrono::steady_clock::time_point ahead_not_before_{};
   uint64_t fresh_last_serial_ = 0;
+  // The keys of the store writes and loads in flight ("space\0key"), and
+  // whether the store reported a drop of that key meanwhile: such a write or
+  // load does not mark its key stored -- the store may have dropped it since
+  // it took or supplied it. A drop of another key changes nothing for it.
+  struct StoreFlight {
+    uint32_t flights = 0;
+    bool dropped = false;
+  };
+  std::unordered_map<std::string, StoreFlight> store_flights_;
+  // Where `ReleaseToStore` left off: the pools take turns.
+  uint64_t release_last_serial_ = 0;
+  std::chrono::milliseconds release_rest_{5000};
+  size_t release_slice_ = 2048;
+  size_t release_call_slices_ = 96;
+  uint64_t release_walked_slots_ = 0;
+  uint64_t release_longest_hold_ = 0;
   // A grant prefers evicting cold content to handing out a slot whose owner's
   // writes have not landed (UMBP_L1_GRANT_SETTLED_FIRST, default on).
   bool settled_first_ = true;

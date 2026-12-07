@@ -78,12 +78,13 @@ message AttachRequest {
   uint64 external_offset = 6;
   // Empty preserves the original HIP IPC import. "hip_fabric" adopts a
   // fabric-exportable allocation for direct cross-tray reads.
-  string external_kind = 7;
+  string external_kind = 10;
   // A pool over several allocations (an engine rank whose KV is sharded over
   // its devices): this call brings part `part` of `num_parts`. The parts share
   // one slot table; each has its own memory, layout and commit. 0 parts = 1.
   uint32 num_parts = 8;
-  uint32 part = 9;
+  uint32 part = 7;
+  reserved 9;
 }
 
 message AttachResponse {
@@ -305,6 +306,14 @@ message PoolStats {
   uint64 published_slots = 22;
   uint64 offered_slots = 23;
   uint64 unstored_slots = 24;
+  // The store's own eviction: keys this pool held that it named to a store
+  // that had to evict (named, not necessarily dropped; a key named in two
+  // walks counts twice); keys the store dropped while this pool held the newest
+  // L1 copy (nothing lost); and every key of the pool's key space the store
+  // said it dropped -- a count of the group, the same in each of its pools.
+  uint64 store_released_slots = 25;
+  uint64 store_dropped_held_slots = 26;
+  uint64 store_dropped_keys = 27;
 }
 
 message StatsResponse {

@@ -506,6 +506,8 @@ void PeerPool::TransitionWorkerLoop() {
     }
     bool retry = false;
     bool evict_retry = false;
+    bool dropped_key = false;  // a demotion that could not be carried out dropped the copy
+    bool dropped_key_gone = false;
     {
       std::unique_lock<std::mutex> lock(operation_mutex_);
       if (tier_graph_ != nullptr) {
@@ -522,7 +524,11 @@ void PeerPool::TransitionWorkerLoop() {
               job.evict && !result.success && result.retryable &&
               std::chrono::steady_clock::now() - job.first_attempt < evict_demotion_retry_budget_;
           if (evict_retry) ++transition_metrics_.retried;
-          if (job.evict && !result.success && !evict_retry) DropEvictedCopyLocked(job);
+          if (job.evict && !result.success && !evict_retry) {
+            DropEvictedCopyLocked(job);
+            dropped_key_gone = FindOwnerLocked(job.key) == BackendRegistry::kMaxBackends;
+            dropped_key = true;
+          }
           const bool still_pressured =
               watermark_driven && tier_graph_->AtOrAbove(job.source_tier, tier.low_watermark);
           retry = (still_pressured && !result.success && job.attempts < 3) || evict_retry;
@@ -535,6 +541,12 @@ void PeerPool::TransitionWorkerLoop() {
             EnqueueWatermarkCandidatesLocked(job.source_tier, kWatermarkCandidateBatch);
           }
         }
+      }
+    }
+    if (dropped_key) {
+      const auto observer = DropObserverNow();
+      if (observer != nullptr && observer->dropped) {
+        observer->dropped({job.key}, {dropped_key_gone});
       }
     }
     if (evict_retry) {
@@ -1567,6 +1579,17 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
 
   // Unlocked: an SSD delete is device IO.  One Evict call per backend.
   operation_lock.unlock();
+  // An observer hears of the keys before any of them goes, and afterwards
+  // what became of each: between the two it counts none of them as stored.
+  const auto observer = DropObserverNow();
+  std::vector<std::string> observed;
+  if (observer != nullptr) {
+    std::unordered_set<size_t> seen;
+    for (const auto& drop : drops) {
+      if (seen.insert(drop.first).second) observed.push_back(requests[drop.first].key);
+    }
+    if (observer->will_drop) observer->will_drop(observed);
+  }
   std::map<uint32_t, std::vector<size_t>> by_backend;
   for (const auto& [index, backend_id] : drops) by_backend[backend_id].push_back(index);
   for (const auto& [backend_id, indices] : by_backend) {
@@ -1586,6 +1609,14 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
   std::unordered_set<std::string> repaired;
   for (const auto& [index, backend_id] : drops) {
     if (repaired.insert(requests[index].key).second) RepairAfterDropLocked(requests[index].key);
+  }
+  if (observer != nullptr && observer->dropped) {
+    std::vector<bool> gone(observed.size(), false);
+    for (size_t i = 0; i < observed.size(); ++i) {
+      gone[i] = FindOwnerLocked(observed[i]) == BackendRegistry::kMaxBackends;
+    }
+    operation_lock.unlock();
+    observer->dropped(observed, gone);
   }
   return out;
 }
@@ -1815,11 +1846,36 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
 std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
     uint32_t backend_id, TierType tier, uint64_t bytes, std::chrono::milliseconds wait) {
   EvictionCandidateSource source;
+  bool in_process = false;
   {
     std::lock_guard<std::mutex> lock(local_evict_mutex_);
     source = candidate_source_;
+    in_process = candidate_source_in_process_;
   }
   if (!source) return std::nullopt;
+  if (in_process) {
+    // Asked here and used at once: there is no round trip to keep the pass
+    // from waiting on, and every key this names is one the medium's own order
+    // need not take.
+    auto& asked = ranked_queries_[backend_id];
+    const auto now = std::chrono::steady_clock::now();
+    if (now < asked.empty_until) return std::nullopt;
+    const std::string logical =
+        tier_graph_ == nullptr ? "" : tier_graph_->NameForBackend(backend_id);
+    auto offers = source(tier, logical, bytes);
+    if (!offers.has_value() || offers->empty()) {
+      asked.empty_until = now + kRankedCandidatesMinInterval;
+      return std::nullopt;
+    }
+    auto* medium = backends_->Get(backend_id);
+    const uint64_t page_bytes = medium == nullptr ? 0 : medium->PageSize();
+    if (page_bytes > 0) {
+      for (auto& offer : *offers)
+        offer.bytes =
+            std::max<uint64_t>(1, (offer.bytes + page_bytes - 1) / page_bytes) * page_bytes;
+    }
+    return offers;
+  }
   // Only the pass thread touches this (local_evict_pass_mutex_).  The master
   // answers in time proportional to its index, so the pass never waits long
   // (`wait` only on a query it just sent): it evicts by the medium's order
@@ -1852,9 +1908,23 @@ std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
   return offers;
 }
 
-void PeerPool::SetEvictionCandidateSource(EvictionCandidateSource source) {
+void PeerPool::SetEvictionCandidateSource(EvictionCandidateSource source, bool in_process) {
   std::lock_guard<std::mutex> lock(local_evict_mutex_);
   candidate_source_ = std::move(source);
+  candidate_source_in_process_ = in_process;
+}
+
+void PeerPool::SetDropObserver(DropObserver observer) {
+  auto shared = observer.will_drop || observer.dropped || observer.cleared
+                    ? std::make_shared<const DropObserver>(std::move(observer))
+                    : nullptr;
+  std::lock_guard<std::mutex> lock(local_evict_mutex_);
+  drop_observer_ = std::move(shared);
+}
+
+std::shared_ptr<const PeerPool::DropObserver> PeerPool::DropObserverNow() const {
+  std::lock_guard<std::mutex> lock(local_evict_mutex_);
+  return drop_observer_;
 }
 
 void PeerPool::ClearLocal() {
@@ -1883,6 +1953,10 @@ void PeerPool::ClearLocal() {
   prefetched_.clear();
   prefetched_bytes_ = 0;
   ++clear_epoch_;
+  operation_lock.unlock();
+  lifecycle_lock.unlock();
+  const auto observer = DropObserverNow();
+  if (observer != nullptr && observer->cleared) observer->cleared();
 }
 
 std::vector<KvEvent> PeerPool::DrainPendingEvents() {

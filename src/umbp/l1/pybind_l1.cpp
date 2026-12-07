@@ -62,7 +62,7 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
   m.attr("OP_HOLD") = static_cast<uint32_t>(OpKind::kHold);
   m.attr("OP_RELEASE") = static_cast<uint32_t>(OpKind::kRelease);
   m.attr("OP_PUBLISH") = static_cast<uint32_t>(OpKind::kPublish);
-  m.attr("NATIVE_L1_FABRIC_VERSION") = 2;
+  m.attr("NATIVE_L1_FABRIC_VERSION") = 3;
   m.attr("NATIVE_L1_NAMED_LAYOUT_VERSION") = 1;
   py::register_exception<FetchInDoubtError>(m, "FetchInDoubtError", PyExc_RuntimeError);
 
@@ -268,6 +268,9 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           d["published_slots"] = stats.published_slots;
           d["offered_slots"] = stats.offered_slots;
           d["unstored_slots"] = stats.unstored_slots;
+          d["store_released_slots"] = stats.store_released_slots;
+          d["store_dropped_held_slots"] = stats.store_dropped_held_slots;
+          d["store_dropped_keys"] = stats.store_dropped_keys;
           out.append(std::move(d));
         }
         return out;

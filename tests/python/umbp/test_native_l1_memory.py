@@ -101,7 +101,7 @@ def runtime(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "mori_umbp_l1",
-        SimpleNamespace(NATIVE_L1_FABRIC_VERSION=2, export_fabric_memory=export),
+        SimpleNamespace(NATIVE_L1_FABRIC_VERSION=3, export_fabric_memory=export),
     )
     return SimpleNamespace(calls=calls, torch=torch)
 
@@ -112,7 +112,7 @@ def unconfirmed(*args, **kwargs):
 
 def test_old_extension_rejected_before_allocation(helper):
     old = SimpleNamespace(NATIVE_L1_FABRIC_VERSION=1, export_fabric_memory=lambda: None)
-    with pytest.raises(RuntimeError, match="NATIVE_L1_FABRIC_VERSION=2"):
+    with pytest.raises(RuntimeError, match="NATIVE_L1_FABRIC_VERSION=3"):
         helper.require_native_l1_support(old)
 
 
