@@ -612,6 +612,34 @@ target_link_libraries(test_hbm_backend PRIVATE umbp_common hip::host
 target_compile_features(test_hbm_backend PRIVATE cxx_std_17)
 add_test(NAME test_hbm_backend COMMAND test_hbm_backend)
 
+# test_hbm_copy_hsa — the SDMA batch copy (UMBP_HBM_COPY_HSA): fragment batches
+# over 1024 entries, host <-> GPU and GPU <-> GPU, and HbmCopyEngine taking plans
+# through it.  Its own main sets the environment ROCr reads at initialisation.
+# Skipped without a GPU or without ROCr's batch copy.
+add_executable(test_hbm_copy_hsa test_hbm_copy_hsa.cpp)
+target_link_libraries(test_hbm_copy_hsa PRIVATE umbp_common hip::host GTest::gtest)
+target_compile_features(test_hbm_copy_hsa PRIVATE cxx_std_17)
+add_test(NAME test_hbm_copy_hsa COMMAND test_hbm_copy_hsa)
+# And with ROCr registering host memory as userptr and not as SVM (HSA_USE_SVM=0,
+# which some hosts need and others get from their driver).  The GPU's address of
+# a registered host range is then not the host address, and the copy faults the
+# GPU if it is given the host one; the host's own setting would hide that.
+add_test(NAME test_hbm_copy_hsa_userptr COMMAND test_hbm_copy_hsa)
+set_tests_properties(test_hbm_copy_hsa_userptr PROPERTIES ENVIRONMENT "HSA_USE_SVM=0")
+
+# The two engine test binaries above again, with the SDMA batch copy on, so that
+# every copy HbmCopyEngine makes between GPUs or to registered host memory goes
+# through it where it can.  A run with it off covers the gather path.  The two
+# variables are set here and not by the tests because ROCr reads
+# HSA_SDMA_LINEAR_B2B once, before the first HIP call.  Fragments under 8 KiB on
+# average stay with the gather kernel, so the gather cases still run; the cases
+# for the batch copy itself are in test_hbm_copy_hsa and, between two GPUs, here.
+add_test(NAME test_transfer_engine_hsa COMMAND test_transfer_engine)
+add_test(NAME test_hbm_backend_hsa COMMAND test_hbm_backend)
+set_tests_properties(
+  test_transfer_engine_hsa test_hbm_backend_hsa
+  PROPERTIES ENVIRONMENT "UMBP_HBM_COPY_HSA=1;HSA_SDMA_LINEAR_B2B=1")
+
 # test_ssd_backend — SSD as a MediumBackend, staged through registered host
 # DRAM: Put spills to the tier, Get stages back under a read lease, and the
 # staging arena's exhaustion / reaping / eviction interactions.
