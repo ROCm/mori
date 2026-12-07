@@ -125,7 +125,8 @@ int ccoSdmaCollectSlots(ccoComm* comm, int requestedChannels,
 void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
 #if BUILD_CCO_SDMA
   // Idempotent: the first DevComm that asks fixes the channel count; later ones,
-  // including those that ask for 0, reuse it.
+  // including those that ask for 0, reuse it. Every rank has queues or none does,
+  // so all ranks return here together.
   if (comm->sdmaDevHandles != nullptr) {
     int want = std::min(requestedChannels, anvil::kMaxSdmaChannelsPerPair);
     if (want > 0 && want != comm->sdmaNumQueue) {
@@ -134,43 +135,50 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
     }
     return;
   }
+#endif  // BUILD_CCO_SDMA
 
   // Only an explicit count creates queues; MORI_ENABLE_SDMA just permits them.
   // Idle queues still cost: each KFD sdma_<gpu_id> read scans their registers.
-  if (requestedChannels <= 0) {
-    comm->sdmaNumQueue = 0;
-    return;
-  }
-
+  const int asked = std::max(requestedChannels, 0);
   std::vector<ccoSdmaQueueDeviceHandle*> slots;
   std::string why;
-  int numQueue = ccoSdmaCollectSlots(comm, requestedChannels, slots, why);
+  int built = 0;
+  if (asked > 0) {
+#if BUILD_CCO_SDMA
+    built = ccoSdmaCollectSlots(comm, asked, slots, why);
+#else
+    why = "this mori was built BUILD_CCO_SDMA=OFF";
+#endif
+  }
 
-  // Every rank must end with the same count: the signal pool sizes the symmetric resource window,
-  // and a missing slot faults the first put to its peer. One rank short leaves every rank none.
-  std::vector<int> counts(comm->worldSize);
-  comm->bootNet->Allgather(&numQueue, counts.data(), sizeof(int));
+  // Gathered before any rank acts on its request, so all ranks run this one collective. They must
+  // end with the same count: the signal pool sizes the symmetric resource window, and a missing
+  // slot faults the first put to its peer. Any disagreement leaves every rank with none.
+  struct Count {
+    int asked, built;
+  } mine{asked, built};
+  std::vector<Count> all(comm->worldSize);
+  comm->bootNet->Allgather(&mine, all.data(), sizeof(Count));
   for (int r = 0; r < comm->worldSize && why.empty(); r++) {
-    if (counts[r] != numQueue) {
-      why = "rank " + std::to_string(r) + " has " + std::to_string(counts[r]) +
-            " queues per peer, this rank " + std::to_string(numQueue);
+    if (all[r].asked != asked) {
+      why = "ranks disagree on sdmaQueueCount: rank " + std::to_string(r) + " asks " +
+            std::to_string(all[r].asked) + ", this rank " + std::to_string(asked);
+    } else if (all[r].built != built) {
+      why = "rank " + std::to_string(r) + " has " + std::to_string(all[r].built) +
+            " queues per peer, this rank " + std::to_string(built);
     }
   }
+  comm->sdmaNumQueue = 0;
   if (!why.empty()) {
     ccoSdmaReportNoQueues(true, requestedChannels, why.c_str());
-    comm->sdmaNumQueue = 0;
     return;
   }
+  if (built == 0) return;  // no rank asked
 
   const size_t bytes = slots.size() * sizeof(slots[0]);
   HIP_RUNTIME_CHECK(hipMalloc(&comm->sdmaDevHandles, bytes));
   HIP_RUNTIME_CHECK(hipMemcpy(comm->sdmaDevHandles, slots.data(), bytes, hipMemcpyHostToDevice));
-  comm->sdmaNumQueue = numQueue;
-#else
-  ccoSdmaReportNoQueues(requestedChannels > 0, requestedChannels,
-                        "this mori was built BUILD_CCO_SDMA=OFF");
-  comm->sdmaNumQueue = 0;
-#endif  // BUILD_CCO_SDMA
+  comm->sdmaNumQueue = built;
 }
 }  // namespace
 
