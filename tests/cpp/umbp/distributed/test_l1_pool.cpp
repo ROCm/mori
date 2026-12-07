@@ -94,6 +94,10 @@ class RecordingApi final : public MemoryApi {
   bool Synchronize(int device, std::string* error) override {
     ++synchronizes;
     if (on_synchronize) on_synchronize(device);
+    if (device == fail_drain_device) {
+      *error = "injected unknown completion";
+      return false;
+    }
     return host_->Synchronize(device, error);
   }
 
@@ -106,6 +110,7 @@ class RecordingApi final : public MemoryApi {
   int allocations = 0;
   int foreign_frees = 0;  // Free of memory Allocate never returned
   bool fail_copies = false;
+  int fail_drain_device = -1;
   std::function<void(int)> on_synchronize;
 
  private:
@@ -556,6 +561,20 @@ TEST_F(L1PoolTest, FetchIntoDefersUntilPreviousOwnersWritesComplete) {
   EXPECT_EQ(StatsOf("p1").held, 1u);
 }
 
+TEST_F(L1PoolTest, IpcFetchIntoPreservesIndexedAndRepeatedDestinations) {
+  Cache(0, {"new"}, 10);
+  const uint32_t dst = manager->Allocate("p1", 1).slots.at(0);
+  Fill(1, dst, 77);
+  ASSERT_TRUE(manager->Apply("p1", {{OpKind::kPublish, dst, "old"}}).ok);
+  FetchOptions options;
+  options.dst_slots = {dst, dst};
+  FetchResult result = manager->Fetch("p1", {"new", "new"}, options);
+  EXPECT_TRUE(result.status.ok);
+  EXPECT_EQ(result.copied_slots, 2u);
+  EXPECT_EQ(result.slots, options.dst_slots);
+  EXPECT_TRUE(Holds(1, dst, 10));
+}
+
 TEST_F(L1PoolTest, FetchIntoWaitsForTheOwnersCommitThenCopiesEverything) {
   Cache(0, {"a", "b"}, 10);
   const auto dst = manager->Allocate("p1", 2).slots;
@@ -980,6 +999,24 @@ TEST_F(L1PartsTest, APartThatFailsToCopyLeavesNothingBehind) {
   EXPECT_EQ(manager->Fetch("r1", {"k"}).slots.size(), 1u);
 }
 
+TEST_F(L1PartsTest, UnknownCompletionOfOnePartRetainsAllPartsAndSourcePins) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(([&] {
+                Bring(0);
+                Bring(1);
+                CacheOne(0, "k", 7);
+                api->fail_drain_device = Device(1, 1);
+                const auto failed = manager->Fetch("r1", {"k"});
+                const auto available = manager->Allocate("r0", kSlots, 0);
+                const bool retained =
+                    !failed.status.ok && failed.completion_unknown && failed.slots.empty() &&
+                    failed.copied_bytes == 0 && available.slots.size() == kSlots - 1 &&
+                    !manager->Detach("r1").ok && !manager->Allocate("r1", 1).status.ok;
+                _exit(retained ? 0 : 1);
+              }()),
+              ::testing::ExitedWithCode(0), "");
+}
+
 TEST_F(L1PartsTest, PoolsWithADifferentNumberOfPartsDoNotExchangeSlots) {
   Bring(0);
   // One part, in the same group and with part 0's layout.
@@ -1122,6 +1159,12 @@ class FakeStore final : public BackingStore {
     return found;
   }
 
+  std::vector<bool> Lookup(const std::string& space,
+                           const std::vector<std::string>& keys) override {
+    ++probe_lookups;
+    return Contains(space, keys);
+  }
+
   // The store evicts `key`, in whichever space it is.
   void Drop(const std::string& key) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1168,6 +1211,8 @@ class FakeStore final : public BackingStore {
   std::atomic<int> write_calls{0};
   std::atomic<int> read_calls{0};
   std::atomic<int> lookups{0};
+  // Of `lookups`, those a probe made, which may keep the keys for a later read.
+  std::atomic<int> probe_lookups{0};
   std::atomic<int> written{0};  // objects copied in; a key already there is not
   std::atomic<int> read{0};
   size_t largest_write = 0;
@@ -1377,6 +1422,7 @@ TEST_F(L1StoreTest, AProbeCountsWhatTheStoreHoldsAndCopiesNothing) {
   probe.probe_only = true;
   EXPECT_EQ(manager->Fetch("p1", {"a", "b", "c", "missing", "a"}, probe).available, 3u);
   EXPECT_EQ(store->lookups, 1) << "one lookup for the keys no pool holds";
+  EXPECT_EQ(store->probe_lookups, 1) << "a probe asks as a lookup: its fetch may come later";
   EXPECT_EQ(store->read_calls, 0);
   // Keys the pools hold are not asked about at all.
   EXPECT_EQ(manager->Fetch("p1", {"c"}, probe).available, 1u);
@@ -1392,6 +1438,7 @@ TEST_F(L1StoreTest, AFetchTakesWhatPoolsHoldFromThemAndTheRestFromTheStore) {
   ASSERT_EQ(fetched.slots.size(), 2u);
   EXPECT_TRUE(Holds(1, fetched.slots[0], 1));
   EXPECT_TRUE(Holds(1, fetched.slots[1], 2));
+  EXPECT_EQ(store->probe_lookups, 0) << "a fetch reads at once and asks without a lookup's hold";
   EXPECT_EQ(fetched.copied_bytes, 2 * kSlotBytes);
   EXPECT_EQ(StatsOf("p1").loaded_slots, 1u);
   EXPECT_EQ(StatsOf("p0").served_out_slots, 1u);

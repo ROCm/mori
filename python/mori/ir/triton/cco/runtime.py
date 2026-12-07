@@ -21,23 +21,34 @@
 # SOFTWARE.
 """Runtime helpers for linking CCO device bitcode into Triton kernels."""
 
-from mori.cco.device.bitcode import find_cco_bitcode
+from mori.cco.device.bitcode import NIC_PARAMS_USERS, find_cco_link_libs
 
 # Triton's AMD backend links an extern library only when this key prefixes an
 # unresolved symbol.  CCO wrapper symbols are named ``cco_*``.
 _LIB_KEY = "cco"
-_TRITON_COV = 5
+# Triton links an extern lib only if a called function's name contains its key,
+# and in dict order: the NIC parameters after the bitcode, and only for a kernel
+# that calls a wrapper reading them.
+_PARAMS_KEY = NIC_PARAMS_USERS
 
 
-def get_extern_libs() -> dict[str, str]:
+def get_extern_libs(arch: "str | None" = None) -> dict[str, str]:
     """Return the CCO bitcode mapping for a Triton kernel launch.
+
+    *arch* is the arch Triton compiles the kernel for. It defaults to the one
+    mori detects for this machine's GPU; name it where Triton is given another
+    target (``TRITON_OVERRIDE_ARCH``, a driver without a GPU).
 
     CCO carries all device state through explicit ``dev_comm`` and window
     handles, so unlike shmem this integration does not install a post-compile
     module initialization hook.
     """
 
-    return {_LIB_KEY: find_cco_bitcode(cov=_TRITON_COV)}
+    bitcode, *params = find_cco_link_libs(arch)
+    libs = {_LIB_KEY: bitcode}
+    if params:
+        libs[_PARAMS_KEY] = params[0]
+    return libs
 
 
 get_cco_extern_libs = get_extern_libs

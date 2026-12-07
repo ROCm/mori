@@ -205,7 +205,6 @@ void Index::ResetAll() {
   ResetMetadata();
   segments_.clear();
   disk_used_ = 0;
-  known_segment_ids_.clear();
   next_segment_id_ = 0;
   active_segment_id_ = 0;
 }
@@ -256,7 +255,6 @@ bool Index::TakeSegment(uint64_t segment_id, Meta* out) {
   *out = std::move(it->second);
   disk_used_ = disk_used_ >= out->write_offset ? disk_used_ - out->write_offset : 0;
   segments_.erase(it);
-  known_segment_ids_.erase(segment_id);
   return true;
 }
 

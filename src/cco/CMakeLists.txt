@@ -7,8 +7,9 @@ target_include_directories(mori_cco PUBLIC ${CMAKE_SOURCE_DIR})
 
 # SDMA compile switch. PUBLIC so anything linking mori_cco and including cco.hpp
 # sees the same BUILD_CCO_SDMA value the library was built with (the header
-# defaults it to 0). The JIT device wrapper (compiled out-of-tree by bitcode.py)
-# must pass a matching -DBUILD_CCO_SDMA to stay ABI-consistent.
+# defaults it to 0). Device code built out of tree (the JIT v2 kernels, the cco
+# device bitcode) always passes 1: the SDMA class changes no struct, and a
+# library built without it reports no queues.
 if(BUILD_CCO_SDMA)
   target_compile_definitions(mori_cco PUBLIC BUILD_CCO_SDMA=1)
 else()

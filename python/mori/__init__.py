@@ -38,6 +38,7 @@ _LAZY_SUBMODULES = {
     "ccl",
     "allocator",
     "metrics",
+    "umbp_l1",
 }
 
 

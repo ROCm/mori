@@ -52,6 +52,13 @@ struct PoolPlacementRequest {
   // choices otherwise, the one on this GPU is tried first: the write is then a
   // copy inside one GPU. Absent: no preference.
   int preferred_device = -1;
+  // The writer is another node: its bytes arrive over the transport, so the
+  // pages it is given must be ones that transport can reach.
+  bool remote_writer = false;
+  // ...and the UALink fabric is the only transport that writer has.
+  bool writer_requires_fabric = false;
+  // ...and its source is exportable HBM this node's GPU can read directly.
+  bool writer_offers_pull = false;
 };
 
 // Decision-only interface. A policy returns backend ids; PeerPool owns slot
@@ -108,52 +115,6 @@ class SingleBackendPolicy final : public PoolPolicy {
 
 inline std::unique_ptr<PoolPolicy> MakeSingleBackendPolicy() {
   return std::make_unique<SingleBackendPolicy>();
-}
-
-struct BackendPlacementWeight {
-  std::string backend_name;
-  uint32_t weight = 1;
-};
-
-// Deterministic weighted placement among configured instances of the requested
-// tier. Hashing the logical key makes retries select the same backend without
-// shared counters and gives stable distribution independent of request order.
-class WeightedPlacementPolicy final : public PoolPolicy {
- public:
-  explicit WeightedPlacementPolicy(std::vector<BackendPlacementWeight> weights)
-      : weights_(std::move(weights)) {}
-
-  std::vector<uint32_t> PutOrder(const BackendRegistry& backends,
-                                 const PoolPlacementRequest& request) const override {
-    if (!request.backend_name.empty()) {
-      auto* backend = backends.Get(request.backend_name);
-      if (backend == nullptr || backend->Tier() != request.tier) return {};
-      const uint32_t id = backends.BackendId(backend);
-      return id < BackendRegistry::kMaxBackends ? std::vector<uint32_t>{id}
-                                                : std::vector<uint32_t>{};
-    }
-
-    std::vector<LogicalTierBackendConfig> candidates;
-    candidates.reserve(weights_.size());
-    for (const auto& configured : weights_) {
-      auto* backend = backends.Get(configured.backend_name);
-      if (backend == nullptr || backend->Tier() != request.tier) continue;
-      candidates.push_back({configured.backend_name, configured.weight});
-    }
-    return WeightedBackendOrder(candidates, backends, request.key);
-  }
-
-  std::vector<uint32_t> ReadOrder(const BackendRegistry& backends) const override {
-    return AllBackendIds(backends);
-  }
-
- private:
-  std::vector<BackendPlacementWeight> weights_;
-};
-
-inline std::unique_ptr<PoolPolicy> MakeWeightedPlacementPolicy(
-    std::vector<BackendPlacementWeight> weights) {
-  return std::make_unique<WeightedPlacementPolicy>(std::move(weights));
 }
 
 class TieredPlacementPolicy final : public PoolPolicy {

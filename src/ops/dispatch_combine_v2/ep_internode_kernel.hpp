@@ -557,7 +557,7 @@ inline __device__ void DispatchIntraNode(EpDispatchCombineArgs& args) {
     index_t tokenId = i / config.numExpertPerToken + startTokenIdx;
     index_t expertOffset = startTokenIdx * config.numExpertPerToken + i;
     index_t destExpert = args.tokenIndices[expertOffset];
-    if (destExpert < 0) {
+    if (DroppedExpert(config, destExpert)) {
       if (!args.replayMode && laneId == 0)
         args.dispDestTokIdMap[expertOffset] = NullFlatTokenIndex(config);
       continue;
@@ -568,9 +568,7 @@ inline __device__ void DispatchIntraNode(EpDispatchCombineArgs& args) {
     int lanePe = -1;
     if (laneId < numExpertPerToken) {
       index_t laneExpert = args.tokenIndices[tokenId * numExpertPerToken + laneId];
-      // Sentinel lanes get a unique impossible destPe so dedup cannot false-match.
-      lanePe = (laneExpert < 0) ? (-1 - static_cast<int>(laneId))
-                                : (laneExpert / config.numExpertPerRank);
+      lanePe = LanePe(config, laneExpert, static_cast<int>(laneId));
     }
 
     // Deduplicate
@@ -608,7 +606,7 @@ inline __device__ void DispatchInterNodeSend(EpDispatchCombineArgs& args,
       bool shouldSend = false;
       for (int e = 0; e < config.numExpertPerToken; e++) {
         index_t laneExpert = args.tokenIndices[tokenId * numExpertPerToken + e];
-        if (laneExpert < 0) continue;
+        if (DroppedExpert(config, laneExpert)) continue;
         int destNode = laneExpert / config.numExpertPerRank / config.gpuPerNode;
         if (destNode == i) {
           shouldSend |= true;
@@ -763,8 +761,9 @@ inline __device__ void DispatchInterNodeLLSend(EpDispatchCombineArgs& args,
 
       bool shouldSend = false;
       for (int e = 0; e < config.numExpertPerToken; e++) {
-        int destNode = args.tokenIndices[tokenId * numExpertPerToken + e] /
-                       config.numExpertPerRank / config.gpuPerNode;
+        const index_t expert = args.tokenIndices[tokenId * numExpertPerToken + e];
+        if (DroppedExpert(config, expert)) continue;
+        int destNode = expert / config.numExpertPerRank / config.gpuPerNode;
         if (destNode == i) {
           shouldSend |= true;
           args.dispDestTokIdMap[tokenId * numExpertPerToken + e] = NullFlatTokenIndex(config);
@@ -836,14 +835,9 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs& args) {
          j += numRecvBlock * warpNum) {
       int tokIdx = SendBufSlotOffset(config, node, j);
       index_t* indices = reinterpret_cast<index_t*>(stagingPtr + tokIdx * xferBytes + hiddenBytes);
-      // Sentinel lanes (-1 expert) get a unique impossible destPe to avoid false dup-matches.
       int lanePe = -1;
-      if (laneId < config.numExpertPerToken) {
-        index_t laneExpert = indices[laneId];
-        lanePe = (laneExpert < 0) ? (-1 - static_cast<int>(laneId))
-                                  : (laneExpert / config.numExpertPerRank);
-        assert((laneExpert < 0) || ((lanePe < config.worldSize) && (lanePe >= 0)));
-      }
+      if (laneId < config.numExpertPerToken)
+        lanePe = LanePe(config, indices[laneId], static_cast<int>(laneId));
       index_t srcTokId = reinterpret_cast<index_t*>(stagingPtr + tokIdx * xferBytes + hiddenBytes +
                                                     indexBytes + weightBytes + scaleBytes)[0];
 
@@ -851,9 +845,8 @@ inline __device__ void DispatchInterNodeRecv(EpDispatchCombineArgs& args) {
       // Payload copies remain sequential per peer.
       bool laneValid = false;
       if (laneId < config.numExpertPerToken) {
-        // Validate the peer before GetAs/atomicAdd, including Release builds.
-        bool oob = (lanePe < 0) || (lanePe >= config.worldSize);
-        laneValid = !oob && (lanePe / config.gpuPerNode == myNode);
+        // A dropped lane (negative PE) must not reach GetAs/atomicAdd.
+        laneValid = (lanePe >= 0) && (lanePe / config.gpuPerNode == myNode);
       }
       for (int e = 0; e < config.numExpertPerToken; e++) {
         int peOfE = __shfl(lanePe, e);
@@ -1001,28 +994,18 @@ inline __device__ void DispatchInterNodeLLRecv(EpDispatchCombineArgs& args) {
     int globalTokenId = SendBufSlotOffset(config, node, tokenId);
     index_t* indices =
         reinterpret_cast<index_t*>(stagingPtr + globalTokenId * xferBytes + hiddenBytes);
-    // Sentinel lanes (-1 expert) get a unique impossible destPe to avoid false
-    // dup-matches, exactly as DispatchInterNodeRecv does. -1 / numExpertPerRank
-    // truncates toward zero, so without this an unfilled slot reads as PE 0.
     int lanePe = -1;
-    if (laneId < config.numExpertPerToken) {
-      index_t laneExpert = indices[laneId];
-      lanePe = (laneExpert < 0) ? (-1 - static_cast<int>(laneId))
-                                : (laneExpert / config.numExpertPerRank);
-      assert((laneExpert < 0) || ((lanePe < config.worldSize) && (lanePe >= 0)));
-    }
+    if (laneId < config.numExpertPerToken)
+      lanePe = LanePe(config, indices[laneId], static_cast<int>(laneId));
     index_t srcTokId =
         reinterpret_cast<index_t*>(stagingPtr + globalTokenId * xferBytes + hiddenBytes +
                                    indexBytes + weightBytes + scaleBytes)[0];
 
     int destPe = __shfl(lanePe, expertId);
     int destNode = destPe / config.gpuPerNode;
-    // HSA-RCA Signature 1 guard, mirroring the DispatchInterNodeRecv site: an
-    // out-of-range destPe (the assert above is stripped under NDEBUG) is dropped
-    // instead of writing OOB.
-    bool peOutOfRange = (destPe < 0) || (destPe >= config.worldSize);
+    // A dropped lane's destPe is negative; skip it rather than write OOB.
     bool shouldSkip =
-        peOutOfRange || (destNode != myNode) || __any((laneId < expertId) && (destPe == lanePe));
+        (destPe < 0) || (destNode != myNode) || __any((laneId < expertId) && (destPe == lanePe));
     if (shouldSkip) {
       if (laneId == 0)
         args.interNodeDispDestTokIdMap[globalTokenId * config.numExpertPerToken + expertId] =
@@ -1112,17 +1095,13 @@ inline __device__ void DispatchInterNodeLLRecvTok(EpDispatchCombineArgs& args) {
     Forward fwd;
     fwd.Load(slot);
 
-    // Lane e < topk is expert e. A representative lane is the first expert of a local PE;
-    // sentinel (-1) experts get a unique impossible PE, as in DispatchInterNodeLLRecv.
+    // Lane e < topk is expert e. A representative lane is the first expert of a local PE.
     int lanePe = -1;
-    if (laneId < kTopk) {
-      index_t laneExpert = reinterpret_cast<const index_t*>(slot + kH)[laneId];
-      lanePe = (laneExpert < 0) ? (-1 - static_cast<int>(laneId))
-                                : (laneExpert / config.numExpertPerRank);
-    }
+    if (laneId < kTopk)
+      lanePe = LanePe(config, reinterpret_cast<const index_t*>(slot + kH)[laneId],
+                      static_cast<int>(laneId));
     const index_t srcTokId = reinterpret_cast<const index_t*>(slot + kH + kI + kW + kS)[0];
-    bool isRep = (laneId < kTopk) && (lanePe >= 0) && (lanePe < config.worldSize) &&
-                 (lanePe / config.gpuPerNode == myNode);
+    bool isRep = (laneId < kTopk) && (lanePe >= 0) && (lanePe / config.gpuPerNode == myNode);
 #pragma unroll
     for (int j = 0; j < kTopk; j++) {
       const int pj = __shfl(lanePe, j);
@@ -2085,7 +2064,7 @@ __forceinline__ __device__ void EpCombineAllGeneric(EpDispatchCombineArgs& args)
     int lanePe = -1, laneNode = -1;
     if (laneId < config.numExpertPerToken) {
       index_t laneExpert = args.tokenIndices[tokenId * numExpertPerToken + laneId];
-      if (laneExpert >= 0) {
+      if (!DroppedExpert(config, laneExpert)) {
         lanePe = laneExpert / config.numExpertPerRank;
         laneNode = lanePe / config.gpuPerNode;
       }

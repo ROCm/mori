@@ -37,8 +37,8 @@ namespace mori::umbp {
 // and swapping it swaps it for both.
 //
 // WHY ONLY HERE.  The SSD side already has its plug-in seam one level up --
-// TierBackend, with five implementations (SSDTier, ShardedSsdTier,
-// SpdkSsdTier, SpdkProxyTier, DummySsdTier) -- and its allocation models do
+// TierBackend, with four implementations (SSDTier, ShardedSsdTier,
+// SpdkSsdTier, SpdkProxyTier) -- and its allocation models do
 // not fit this contract anyway: the SPDK OffsetAllocator hands out
 // variable-size CONTIGUOUS byte extents in a single space, and the segment log
 // is an append cursor whose reclamation is whole-segment GC, not per-record
