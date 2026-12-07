@@ -109,9 +109,15 @@ def run_moe_block(
     num_experts_per_token,
     num_tokens,
     total_gpus,
+    kernel_type="IntraNode",
+    gpu_per_node=None,
 ):
     """Build a MoE layer, run it through both a local reference and the MORI EP
-    dispatch/combine path, and check that the two agree within bf16 tolerance."""
+    dispatch/combine path, and check that the two agree within bf16 tolerance.
+
+    ``kernel_type`` selects the EP kernel by name (``"IntraNode"`` or
+    ``"InterNodeV1"``). For ``"InterNodeV1"`` pass ``gpu_per_node < world_size``
+    to force the single-host multi-node (RDMA) path."""
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -126,7 +132,13 @@ def run_moe_block(
 
     # -- 1. MORI op config -------------------------------------------------
     # Inference flavor: no quantization and no per-token scales
-    # (scale_dim=0, quant_type=None_), intra-node kernels.
+    # (scale_dim=0, quant_type=None_). IntraNode uses one logical node;
+    # InterNodeV1 needs gpu_per_node < world_size (multi-node RDMA path) and a
+    # larger launch geometry (mirrors the AUTO table in docs/MORI-EP-GUIDE.md).
+    kt = getattr(mori.cpp.EpDispatchCombineKernelType, kernel_type)
+    is_inter = kernel_type == "InterNodeV1"
+    gpu_per_node = gpu_per_node or total_gpus
+    block_num, rdma_block_num = (96, 64) if is_inter else (80, 16)
     config_kwargs = dict(
         rank=rank,
         world_size=world_size,
@@ -138,11 +150,11 @@ def run_moe_block(
         num_experts_per_rank=num_experts_per_rank,
         num_experts_per_token=num_experts_per_token,
         warp_num_per_block=8,
-        block_num=80,
+        block_num=block_num,
         use_external_inp_buf=True,
-        kernel_type=mori.cpp.EpDispatchCombineKernelType.IntraNode,
-        gpu_per_node=total_gpus,
-        rdma_block_num=16,
+        kernel_type=kt,
+        gpu_per_node=gpu_per_node,
+        rdma_block_num=rdma_block_num,
         num_qp_per_pe=1,
         quant_type=mori.cpp.EpDispatchCombineQuantType.None_,
     )
@@ -263,7 +275,9 @@ def run_moe_block(
             return_routing=True,
             dependency=entry,
         )
-        dest_map, src_map = routing
+        # routing is (dest, src) for IntraNode, (dest, src, inter_dest, inter_send)
+        # for InterNodeV1. The trailing inter-node maps (if any) are replayed as-is.
+        dest_map, src_map, *inter_maps = routing
 
         # Linearize the expert stage wrt its differentiable inputs (disp_idx/num_recv
         # are integer routing constants).
@@ -273,10 +287,25 @@ def run_moe_block(
         y, experts_vjp = jax.vjp(experts, disp_out, disp_w, w_gate, w_up, w_down)
         out, _ = op.combine(y, None, topk_idx, has_side_effect=True)
         backward_ready = op.barrier(out)
-        return out, (experts_vjp, dest_map, src_map, num_recv, backward_ready)
+        return out, (
+            experts_vjp,
+            dest_map,
+            src_map,
+            num_recv,
+            backward_ready,
+            tuple(inter_maps),
+        )
 
     def _mori_moe_ep_bwd(res, g_out):
-        experts_vjp, dest_map, src_map, num_recv, backward_ready = res
+        experts_vjp, dest_map, src_map, num_recv, backward_ready, inter_maps = res
+        # For InterNodeV1 the two inter-node routing maps are replayed alongside the
+        # dest/src maps; IntraNode leaves these kwargs absent.
+        inter_kwargs = {}
+        if inter_maps:
+            inter_kwargs = dict(
+                inter_node_dest_map=inter_maps[0],
+                inter_node_send_map=inter_maps[1],
+            )
         # Reuse the forward handle after every rank has completed forward combine.
         # VJP(combine) == dispatch, replaying the forward dest-slot map.
         g_y, _gi, _gn, _gw, _gs = op.dispatch(
@@ -288,6 +317,7 @@ def run_moe_block(
             routing=dest_map,
             total_recv=num_recv,
             dependency=backward_ready,
+            **inter_kwargs,
         )
         g_disp_out, g_disp_w, g_w_gate, g_w_up, g_w_down = experts_vjp(g_y)
         # VJP(dispatch) == combine (hidden -> g_x, weight -> g_topk_w), in routing mode.
@@ -299,6 +329,7 @@ def run_moe_block(
             routing=dest_map,
             total_recv=num_recv,
             src_map=src_map,
+            **inter_kwargs,
         )
         return (g_x, g_topk_w, g_w_gate, g_w_up, g_w_down)
 
@@ -526,6 +557,19 @@ def main():
     parser.add_argument("--num_experts_per_token", type=int, default=4)
     parser.add_argument("--num_tokens", type=int, default=256)
     parser.add_argument(
+        "--kernel_type",
+        choices=["IntraNode", "InterNodeV1"],
+        default=os.environ.get("MORI_KERNEL_TYPE", "IntraNode"),
+        help="EP kernel. InterNodeV1 forces the single-host multi-node RDMA path.",
+    )
+    parser.add_argument(
+        "--gpu_per_node",
+        type=int,
+        default=int(os.environ.get("MORI_GPU_PER_NODE", "0")) or None,
+        help="GPUs per logical node; < world_size exercises the inter-node path "
+        "(defaults to total_gpus, i.e. one node).",
+    )
+    parser.add_argument(
         "--timeout", type=int, default=int(os.environ.get("MORI_TEST_TIMEOUT", "300"))
     )
     args = parser.parse_args()
@@ -536,6 +580,8 @@ def main():
         num_experts_per_rank=args.num_experts_per_rank,
         num_experts_per_token=args.num_experts_per_token,
         num_tokens=args.num_tokens,
+        kernel_type=args.kernel_type,
+        gpu_per_node=args.gpu_per_node,
     )
 
     ctx = multiprocessing.get_context("spawn")

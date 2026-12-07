@@ -427,7 +427,8 @@ static void ensure_loaded() {
 void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights, void* scales,
                     void* indices, int64_t num_tokens, hipDataType dtype, int block_num,
                     int rdma_block_num, int warp_per_block, hipStream_t stream, int hidden_dim,
-                    bool replay_mode, index_t* replay_dest_map, index_t* replay_total_recv) {
+                    bool replay_mode, index_t* replay_dest_map, index_t* replay_total_recv,
+                    index_t* replay_inter_node_dest_map, index_t* replay_inter_node_send_map) {
   ensure_loaded();
 
   handle.PrepareInference(dtype, input, nullptr, reinterpret_cast<float*>(weights),
@@ -449,6 +450,14 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
   }
   if (replay_mode && replay_total_recv != nullptr) {
     args.totalRecvTokenNum = replay_total_recv;
+  }
+  // InterNodeV1 routing also lives in these two maps; redirect them to the caller-owned snapshots
+  // when replaying (null for IntraNode, which leaves the handle's buffers in place).
+  if (replay_mode && replay_inter_node_dest_map != nullptr) {
+    args.interNodeDispDestTokIdMap = replay_inter_node_dest_map;
+  }
+  if (replay_mode && replay_inter_node_send_map != nullptr) {
+    args.interNodeDispSendMap = replay_inter_node_send_map;
   }
   if (hidden_dim > 0) {
     args.config.hiddenDim = hidden_dim;
@@ -513,7 +522,8 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
 void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, void* indices,
                    int64_t num_tokens, hipDataType dtype, int block_num, int rdma_block_num,
                    int warp_per_block, int use_external_inp_buf, hipStream_t stream, int hidden_dim,
-                   index_t* routing_dest_map, index_t* total_recv, index_t* routing_src_map) {
+                   index_t* routing_dest_map, index_t* total_recv, index_t* routing_src_map,
+                   index_t* routing_inter_node_dest_map, index_t* routing_inter_node_send_map) {
   ensure_loaded();
 
   handle.PrepareInference(dtype, input, nullptr, reinterpret_cast<float*>(weights),
@@ -534,6 +544,14 @@ void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, 
     args.dispTokIdToSrcTokIdLocal =
         (routing_src_map != nullptr) ? routing_src_map
                                      : handle.dispTokIdToSrcTokIdMemObj->template GetAs<index_t*>();
+    // InterNodeV1 combine also reads these two maps; redirect to the caller-owned snapshots when
+    // provided (null for IntraNode).
+    if (routing_inter_node_dest_map != nullptr) {
+      args.interNodeDispDestTokIdMap = routing_inter_node_dest_map;
+    }
+    if (routing_inter_node_send_map != nullptr) {
+      args.interNodeDispSendMap = routing_inter_node_send_map;
+    }
   }
   if (hidden_dim > 0) {
     args.config.hiddenDim = hidden_dim;

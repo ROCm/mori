@@ -209,10 +209,6 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
   // Append a routing snapshot of the handle's dest-slot map as the last return value.
   auto return_routing = GetAttrOr<int32_t>(attrs, "return_routing", 0);
 
-  if ((has_routing || return_routing) && h->config.kernelType != KernelType::IntraNode) {
-    return Error::InvalidArgument("JAX routing snapshot/replay currently supports only IntraNode");
-  }
-
   if (XLA_FFI_PREDICT_FALSE(input.dimensions().size() != 2)) {
     return Error::InvalidArgument("input must be a 2D tensor");
   }
@@ -223,7 +219,7 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
          ByteWidth(out_indices->element_type()) == sizeof(index_t));
 
   // Trailing inputs (after input, topk_ids) in order:
-  // [weights?] [scales?] [routing, total_recv?] [dependency?].
+  // [weights?] [scales?] [routing(dest), total_recv, inter_dest?, inter_send?] [dependency?].
   size_t argIdx = 2;
   float* weightsPtr = nullptr;
   if (has_weights) {
@@ -239,18 +235,30 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
     scalesPtr = static_cast<uint8_t*>(scales.untyped_data());
   }
 
+  const bool isInterNodeV1 = h->config.kernelType == KernelType::InterNodeV1;
+
   index_t* replayDestMap = nullptr;
   index_t* replayTotalRecv = nullptr;
+  index_t* replayInterNodeDestMap = nullptr;
+  index_t* replayInterNodeSendMap = nullptr;
   if (has_routing) {
     auto routing_in = GetArg<BufferR1<S32>>(args, argIdx++);
     replayDestMap = routing_in.typed_data();
     auto total_recv_in = GetArg<BufferR0<S32>>(args, argIdx++);
     replayTotalRecv = total_recv_in.typed_data();
+    // InterNodeV1 carries two extra routing maps (see ops.py); IntraNode does not.
+    if (isInterNodeV1) {
+      auto inter_dest_in = GetArg<BufferR1<S32>>(args, argIdx++);
+      replayInterNodeDestMap = inter_dest_in.typed_data();
+      auto inter_send_in = GetArg<BufferR1<S32>>(args, argIdx++);
+      replayInterNodeSendMap = inter_send_in.typed_data();
+    }
   }
   mori::moe::LaunchDispatch(*h, input.untyped_data(), weightsPtr, scalesPtr, topk_ids.typed_data(),
                             input.dimensions()[0], FFIType2HipType(input.element_type()), block_num,
                             rdma_block_num, warp_per_block, stream, hiddenDim,
-                            /*replay_mode=*/has_routing != 0, replayDestMap, replayTotalRecv);
+                            /*replay_mode=*/has_routing != 0, replayDestMap, replayTotalRecv,
+                            replayInterNodeDestMap, replayInterNodeSendMap);
 
   GpuCopy(out->untyped_data(), h->GetShmemDispatchOutTokMemObj()->Get(), out->size_bytes(), stream);
 
@@ -282,6 +290,16 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
     auto src_map_out = GetRet<BufferR1<S32>>(rets, idx + 1);
     GpuCopy(src_map_out->untyped_data(), h->dispTokIdToSrcTokIdMemObj->Get(),
             src_map_out->size_bytes(), stream);
+    // InterNodeV1 additionally snapshots the two inter-node routing maps so the backward
+    // dispatch/combine can replay the cross-node routing.
+    if (isInterNodeV1) {
+      auto inter_dest_out = GetRet<BufferR1<S32>>(rets, idx + 2);
+      GpuCopy(inter_dest_out->untyped_data(), h->interNodeDispDestTokIdMap,
+              inter_dest_out->size_bytes(), stream);
+      auto inter_send_out = GetRet<BufferR1<S32>>(rets, idx + 3);
+      GpuCopy(inter_send_out->untyped_data(), h->interNodeDispSendMap, inter_send_out->size_bytes(),
+              stream);
+    }
   }
   return Error::Success();
 }
@@ -300,9 +318,6 @@ Error MoriCombineImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionary
   // received-token count, both snapshots from the forward dispatch. See LaunchCombine.
   auto has_weights = GetAttrOr<int32_t>(attrs, "has_weights", 0);
   auto has_routing = GetAttrOr<int32_t>(attrs, "has_routing", 0);
-  if (has_routing && h->config.kernelType != KernelType::IntraNode) {
-    return Error::InvalidArgument("JAX routing-driven combine currently supports only IntraNode");
-  }
   if (XLA_FFI_PREDICT_FALSE(input.dimensions().size() != 2)) {
     return Error::InvalidArgument("input must be a 2D tensor");
   }
@@ -310,7 +325,8 @@ Error MoriCombineImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionary
   assert(hiddenDim > 0 && hiddenDim <= h->config.hiddenDim);
   assert(ByteWidth(topk_ids.element_type()) == sizeof(index_t));
 
-  // Trailing inputs (after input, topk_ids) in order: [weights?] [routing, total_recv?].
+  // Trailing inputs (after input, topk_ids) in order:
+  // [weights?] [routing(dest), total_recv, src, inter_dest?, inter_send?].
   size_t argIdx = 2;
   float* weightsPtr = nullptr;
   if (has_weights) {
@@ -318,9 +334,13 @@ Error MoriCombineImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionary
     weightsPtr = weights.typed_data();
   }
 
+  const bool isInterNodeV1 = h->config.kernelType == KernelType::InterNodeV1;
+
   index_t* routingDestMap = nullptr;
   index_t* totalRecv = nullptr;
   index_t* routingSrcMap = nullptr;
+  index_t* routingInterNodeDestMap = nullptr;
+  index_t* routingInterNodeSendMap = nullptr;
   if (has_routing) {
     auto dest_map_in = GetArg<BufferR1<S32>>(args, argIdx++);
     routingDestMap = dest_map_in.typed_data();
@@ -328,6 +348,13 @@ Error MoriCombineImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionary
     totalRecv = total_recv_in.typed_data();
     auto src_map_in = GetArg<BufferR1<S32>>(args, argIdx++);
     routingSrcMap = src_map_in.typed_data();
+    // InterNodeV1 combine also reads the two inter-node maps (see ops.py); IntraNode does not.
+    if (isInterNodeV1) {
+      auto inter_dest_in = GetArg<BufferR1<S32>>(args, argIdx++);
+      routingInterNodeDestMap = inter_dest_in.typed_data();
+      auto inter_send_in = GetArg<BufferR1<S32>>(args, argIdx++);
+      routingInterNodeSendMap = inter_send_in.typed_data();
+    }
   }
   // XPUT("MoriCombine h: %p, input=%d topk_ids=%d hiddenDim: %d weights=%p
   // useExternalInpBuffer=%d",
@@ -343,11 +370,11 @@ Error MoriCombineImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionary
     //     out_weights->size_bytes(), // should this be input.size_bytes()?
     //     stream);
   }
-  mori::moe::LaunchCombine(*h, input.untyped_data(), weightsPtr, topk_ids.typed_data(),
-                           topk_ids.dimensions()[0], FFIType2HipType(input.element_type()),
-                           block_num, rdma_block_num, warp_per_block,
-                           h->config.useExternalInpBuffer ? 1 : 0, stream, hiddenDim,
-                           routingDestMap, totalRecv, routingSrcMap);
+  mori::moe::LaunchCombine(
+      *h, input.untyped_data(), weightsPtr, topk_ids.typed_data(), topk_ids.dimensions()[0],
+      FFIType2HipType(input.element_type()), block_num, rdma_block_num, warp_per_block,
+      h->config.useExternalInpBuffer ? 1 : 0, stream, hiddenDim, routingDestMap, totalRecv,
+      routingSrcMap, routingInterNodeDestMap, routingInterNodeSendMap);
 
   GpuCopy(out->untyped_data(), h->GetShmemCombineOutTokMemObj()->Get(), out->size_bytes(), stream);
   // {handle.config.maxNumInpTokenPerRank, handle.config.hiddenDim},

@@ -63,15 +63,31 @@ class EpDispatchCombineOp:
     def __init__(self, config: cpp.EpDispatchCombineConfig):
         self.config = config
 
-    def _require_intranode_routing(self):
-        if (
-            self.config.kernel_type.value
-            != cpp.EpDispatchCombineKernelType.IntraNode.value
+    def _require_routing_supported(self):
+        if self.config.kernel_type.value not in (
+            cpp.EpDispatchCombineKernelType.IntraNode.value,
+            cpp.EpDispatchCombineKernelType.InterNodeV1.value,
         ):
             raise NotImplementedError(
-                "JAX routing snapshot/replay currently supports only IntraNode; "
-                "the inter-node kernels require additional routing state"
+                "JAX routing snapshot/replay currently supports only IntraNode "
+                "and InterNodeV1; the other kernels require additional routing state"
             )
+
+    def _is_internode_v1(self):
+        return (
+            self.config.kernel_type.value
+            == cpp.EpDispatchCombineKernelType.InterNodeV1.value
+        )
+
+    def _inter_node_map_lens(self):
+        """Element counts of the two InterNodeV1 routing snapshots (see the C++ handle
+        allocation in dispatch_combine.cpp): the inter-node dest map has one entry per
+        (send slot, top-k), the inter-node send map one per send slot."""
+        n_nodes = max(1, self.config.world_size // self.config.gpu_per_node)
+        m_send = self.config.max_num_tokens_to_send_per_rank()
+        inter_dest_len = n_nodes * m_send * self.config.num_experts_per_token
+        inter_send_len = n_nodes * m_send
+        return inter_dest_len, inter_send_len
 
     def barrier(self, dependency):
         """Run an all-PE MORI SHMEM barrier after ``dependency`` is ready."""
@@ -98,6 +114,8 @@ class EpDispatchCombineOp:
         return_routing: bool = False,
         routing=None,
         total_recv=None,
+        inter_node_dest_map=None,
+        inter_node_send_map=None,
         dependency=None,
     ):
         if routing is not None and return_routing:
@@ -106,7 +124,7 @@ class EpDispatchCombineOp:
                 "(new layout), not both"
             )
         if routing is not None or return_routing:
-            self._require_intranode_routing()
+            self._require_routing_supported()
         if routing is not None and total_recv is None:
             raise ValueError("replay dispatch requires the matching `total_recv`")
         if routing is None and total_recv is not None:
@@ -117,6 +135,15 @@ class EpDispatchCombineOp:
         has_weights = weights is not None
         has_routing = routing is not None
         has_dependency = dependency is not None
+        # InterNodeV1 carries two extra routing maps through capture and replay.
+        is_inter = self._is_internode_v1()
+        if has_routing and is_inter and (
+            inter_node_dest_map is None or inter_node_send_map is None
+        ):
+            raise ValueError(
+                "InterNodeV1 replay dispatch requires `inter_node_dest_map` and "
+                "`inter_node_send_map` (from the forward `return_routing` snapshot)"
+            )
         # Routing snapshot lengths (see the C++ FFI): the dest map has one entry per
         # (src token, top-k slot); the src map spans this rank's send/recv-slot capacity.
         dest_map_len = int(input.shape[0]) * self.config.num_experts_per_token
@@ -146,17 +173,26 @@ class EpDispatchCombineOp:
             )
         if return_routing:
             # routing snapshots (dest map, then src map) -- always the LAST outputs.
+            # InterNodeV1 appends its two inter-node maps right after (see the C++ FFI).
             outputs.append(jax.ShapeDtypeStruct((dest_map_len,), jnp.int32))
             outputs.append(jax.ShapeDtypeStruct((src_map_len,), jnp.int32))
+            if is_inter:
+                inter_dest_len, inter_send_len = self._inter_node_map_lens()
+                outputs.append(jax.ShapeDtypeStruct((inter_dest_len,), jnp.int32))
+                outputs.append(jax.ShapeDtypeStruct((inter_send_len,), jnp.int32))
         args = [input, indices]
         if has_weights:
             args.append(weights)
         if has_scales:
             args.append(scales)
         if has_routing:
-            # Routing replay map and its matching receive count.
+            # Routing replay map and its matching receive count, then (InterNodeV1) the two
+            # inter-node maps -- order must match the C++ FFI's trailing-input decode.
             args.append(routing)
             args.append(total_recv)
+            if is_inter:
+                args.append(inter_node_dest_map)
+                args.append(inter_node_send_map)
         if has_dependency:
             # The FFI need not read this value; the operand creates the XLA edge.
             args.append(dependency)
@@ -170,11 +206,16 @@ class EpDispatchCombineOp:
             has_routing=np.int32(has_routing),
             return_routing=np.int32(return_routing),
         )
-        # Peel the optional routing snapshots (dest map, src map) off the end first.
+        # Peel the optional routing snapshots off the end first: (dest, src) for IntraNode,
+        # plus (inter_dest, inter_send) for InterNodeV1.
         routing_out = None
         if return_routing:
-            *output, dest_map_out, src_map_out = output
-            routing_out = (dest_map_out, src_map_out)
+            if is_inter:
+                *output, dest_map_out, src_map_out, inter_dest_out, inter_send_out = output
+                routing_out = (dest_map_out, src_map_out, inter_dest_out, inter_send_out)
+            else:
+                *output, dest_map_out, src_map_out = output
+                routing_out = (dest_map_out, src_map_out)
 
         # Normalize the core outputs to:
         # [out, out_indices, total_recv_token_num, out_weights, out_scales]
@@ -205,17 +246,27 @@ class EpDispatchCombineOp:
         routing=None,
         total_recv=None,
         src_map=None,
+        inter_node_dest_map=None,
+        inter_node_send_map=None,
     ):
         n_tokens = self.config.max_num_inp_token_per_rank
         has_weights = weights is not None
         # Routing mode gathers from caller-owned maps/count rather than handle state
         # and skips resetting the handle's shared receive count.
         has_routing = routing is not None
+        is_inter = self._is_internode_v1()
         if has_routing:
-            self._require_intranode_routing()
+            self._require_routing_supported()
             if total_recv is None or src_map is None:
                 raise ValueError(
                     "combine routing mode requires `total_recv` and `src_map`"
+                )
+            if is_inter and (
+                inter_node_dest_map is None or inter_node_send_map is None
+            ):
+                raise ValueError(
+                    "InterNodeV1 combine routing mode requires `inter_node_dest_map` "
+                    "and `inter_node_send_map`"
                 )
         elif total_recv is not None or src_map is not None:
             raise ValueError(
@@ -235,10 +286,14 @@ class EpDispatchCombineOp:
         if has_weights:
             args.append(weights)
         if has_routing:
-            # routing dest map, matching total-recv scalar, then src map -- always last.
+            # routing dest map, matching total-recv scalar, src map, then (InterNodeV1) the two
+            # inter-node maps -- order must match the C++ FFI's trailing-input decode.
             args.append(routing)
             args.append(total_recv)
             args.append(src_map)
+            if is_inter:
+                args.append(inter_node_dest_map)
+                args.append(inter_node_send_map)
 
         output = jax.ffi.ffi_call("mori_ep", outputs, has_side_effect=has_side_effect)(
             *args,
