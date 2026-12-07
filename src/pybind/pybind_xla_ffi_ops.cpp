@@ -208,11 +208,7 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
   auto has_routing = GetAttrOr<int32_t>(attrs, "has_routing", 0);
   // Append a routing snapshot of the handle's dest-slot map as the last return value.
   auto return_routing = GetAttrOr<int32_t>(attrs, "return_routing", 0);
-  auto has_dependency = GetAttrOr<int32_t>(attrs, "has_dependency", 0);
 
-  if (has_routing && return_routing) {
-    return Error::InvalidArgument("pass either replay routing or return_routing, not both");
-  }
   if ((has_routing || return_routing) && h->config.kernelType != KernelType::IntraNode) {
     return Error::InvalidArgument("JAX routing snapshot/replay currently supports only IntraNode");
   }
@@ -251,11 +247,6 @@ Error MoriDispatchImpl(hipStream_t stream, EpDispatchCombineHandle* h, Dictionar
     auto total_recv_in = GetArg<BufferR0<S32>>(args, argIdx++);
     replayTotalRecv = total_recv_in.typed_data();
   }
-  if (has_dependency) {
-    // Merely accepting the operand creates the XLA barrier -> dispatch edge.
-    (void)GetArg<AnyBuffer>(args, argIdx++);
-  }
-
   mori::moe::LaunchDispatch(*h, input.untyped_data(), weightsPtr, scalesPtr, topk_ids.typed_data(),
                             input.dimensions()[0], FFIType2HipType(input.element_type()), block_num,
                             rdma_block_num, warp_per_block, stream, hiddenDim,

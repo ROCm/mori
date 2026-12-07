@@ -169,7 +169,6 @@ class EpDispatchCombineOp:
             has_weights=np.int32(has_weights),
             has_routing=np.int32(has_routing),
             return_routing=np.int32(return_routing),
-            has_dependency=np.int32(has_dependency),
         )
         # Peel the optional routing snapshots (dest map, src map) off the end first.
         routing_out = None
