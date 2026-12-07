@@ -115,9 +115,12 @@ struct TierTransitionMetrics {
 struct LocalEvictionMetrics {
   uint64_t rounds = 0;        // passes that found a backend over its high watermark
   uint64_t keys = 0;          // keys dropped or queued for demotion
-  uint64_t no_candidate = 0;  // passes where every key was leased or pinned
-  uint64_t stalled = 0;       // batches that freed nothing; the next wake retries
-  uint64_t master_keys = 0;   // of `keys`, those the candidate source ranked
+  uint64_t no_candidate = 0;  // passes that found no eviction candidate to attempt
+  // Soft retention counts a pass with attempts but no progress if still above low water
+  // and not stopping. Without soft retention, a fetched window with no progress counts
+  // even if an earlier window made progress. Drops and queued or in-flight moves are progress.
+  uint64_t stalled = 0;
+  uint64_t master_keys = 0;  // of `keys`, those the candidate source ranked
 };
 
 struct ExternalKvHitCountEntry {

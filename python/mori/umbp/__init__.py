@@ -153,3 +153,9 @@ __all__ = [
     "UMBPExternalKvMatch",
     "UMBPExternalKvHitCountEntry",
 ]
+
+# Older native bindings still provide the data path during a rolling upgrade.
+if hasattr(UMBPClient, "get_lifetime_capabilities"):
+    from mori.cpp import ContextResult, ContextRevision, LifetimeCapabilities
+
+    __all__.extend(["ContextResult", "ContextRevision", "LifetimeCapabilities"])

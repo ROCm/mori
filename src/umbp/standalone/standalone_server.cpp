@@ -1074,6 +1074,51 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return grpc::Status::OK;
   }
 
+  static ContextRevision DecodeRevision(const ::umbp::BranchRevision& id) {
+    return {id.owner_epoch(), id.adapter_epoch(), id.branch(), id.revision()};
+  }
+
+  grpc::Status GetLifetimeCapabilities(grpc::ServerContext*, const ::umbp::Empty*,
+                                       ::umbp::LifetimeCapabilitiesResponse* response) override {
+    std::shared_lock lock(client_mu_);
+    if (shutdown_.load())
+      return grpc::Status(grpc::StatusCode::UNAVAILABLE, "server shutting down");
+    const auto caps = client_->GetLifetimeCapabilities();
+    response->set_version(caps.version);
+    response->set_owner_epoch(caps.owner_epoch);
+    response->set_max_keys(caps.max_keys);
+    response->set_max_bytes(caps.max_bytes);
+    response->set_max_lease_ms(caps.max_lease_ms);
+    response->set_max_branches(caps.max_branches);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status ReplaceContext(grpc::ServerContext*, const ::umbp::ReplaceContextRequest* request,
+                              ::umbp::ContextUpdateResponse* response) override {
+    DataPathLock lock(client_mu_, LookupLocking());
+    if (shutdown_.load())
+      return grpc::Status(grpc::StatusCode::UNAVAILABLE, "server shutting down");
+    if (auto error = ValidateContextSnapshot(request->keys(), request->lease_ms())) {
+      response->set_result(static_cast<::umbp::ContextUpdateResult>(*error));
+      return grpc::Status::OK;
+    }
+    const std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const auto result =
+        client_->ReplaceContext(DecodeRevision(request->id()), keys, request->lease_ms());
+    response->set_result(static_cast<::umbp::ContextUpdateResult>(result));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status EndContext(grpc::ServerContext*, const ::umbp::BranchRevision* request,
+                          ::umbp::ContextUpdateResponse* response) override {
+    DataPathLock lock(client_mu_, LookupLocking());
+    if (shutdown_.load())
+      return grpc::Status(grpc::StatusCode::UNAVAILABLE, "server shutting down");
+    const auto result = client_->EndContext(DecodeRevision(*request));
+    response->set_result(static_cast<::umbp::ContextUpdateResult>(result));
+    return grpc::Status::OK;
+  }
+
   // A lookup in all but name: it moves recency, never bytes, and dereferences
   // no caller memory, so it takes the lookup lock.
   grpc::Status BatchTouch(grpc::ServerContext*, const ::umbp::BatchKeysRequest* request,

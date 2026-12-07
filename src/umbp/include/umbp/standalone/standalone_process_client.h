@@ -40,7 +40,7 @@
 
 namespace mori::umbp::standalone {
 
-class StandaloneProcessClient : public IUMBPClient {
+class StandaloneProcessClient : public IContextRetentionClient {
  public:
   explicit StandaloneProcessClient(const UMBPConfig& config);
   ~StandaloneProcessClient() override;
@@ -71,6 +71,10 @@ class StandaloneProcessClient : public IUMBPClient {
   std::vector<bool> BatchExists(const std::vector<std::string>& keys) const override;
   size_t BatchExistsConsecutive(const std::vector<std::string>& keys) const override;
   size_t BatchPrefetch(const std::vector<std::string>& keys) override;
+  LifetimeCapabilities GetLifetimeCapabilities() override;
+  ContextResult ReplaceContext(const ContextRevision& id, const std::vector<std::string>& keys,
+                               uint32_t lease_ms) override;
+  ContextResult EndContext(const ContextRevision& id) override;
   size_t BatchTouch(const std::vector<std::string>& keys) override;
   size_t BatchRemove(const std::vector<std::string>& keys) override;
 

@@ -241,11 +241,16 @@ std::vector<ResolvedEntry> InstrumentedBackend::BatchResolve(
 }
 
 std::vector<EvictResult> InstrumentedBackend::Evict(const std::vector<std::string>& keys) {
+  return EvictCopies(keys, {});
+}
+
+std::vector<EvictResult> InstrumentedBackend::EvictCopies(
+    const std::vector<std::string>& keys, const std::vector<uint64_t>& generations) {
   ops_[kEvict].batches.fetch_add(1, std::memory_order_relaxed);
   std::vector<EvictResult> out;
   {
     ScopedNanos timer(ops_[kEvict].nanos);
-    out = inner_->Evict(keys);
+    out = generations.empty() ? inner_->Evict(keys) : inner_->EvictCopies(keys, generations);
   }
   uint64_t bytes = 0;
   for (const EvictResult& r : out) {

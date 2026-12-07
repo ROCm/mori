@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <set>
@@ -36,6 +37,8 @@
 
 #include "umbp/common/env_time.h"
 #include "umbp/common/parallel_for.h"
+#include "umbp/distributed/peer/backend/instrumented_backend.h"
+#include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/range_map.h"
 
 namespace mori::umbp {
@@ -1511,6 +1514,12 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<std::string>& key
 
 std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>& requests,
                                              PoolEvictMode mode) {
+  return EvictImpl(requests, mode, {});
+}
+
+std::vector<PoolEvictResult> PeerPool::EvictImpl(const std::vector<PoolEvictRequest>& requests,
+                                                 PoolEvictMode mode,
+                                                 const std::vector<uint64_t>& generations) {
   // Drops run without operation_mutex_; this keeps ClearLocal out meanwhile.
   std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   std::vector<PoolEvictResult> out;
@@ -1607,9 +1616,14 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     auto* backend = backends_->Get(backend_id);
     if (backend == nullptr) continue;
     std::vector<std::string> keys;
+    std::vector<uint64_t> copies;
     keys.reserve(indices.size());
-    for (size_t index : indices) keys.push_back(requests[index].key);
-    auto results = backend->Evict(keys);
+    if (!generations.empty()) copies.reserve(indices.size());
+    for (size_t index : indices) {
+      keys.push_back(requests[index].key);
+      if (!generations.empty()) copies.push_back(generations[index]);
+    }
+    auto results = copies.empty() ? backend->Evict(keys) : backend->EvictCopies(keys, copies);
     for (size_t j = 0; j < indices.size() && j < results.size(); ++j) {
       out[indices[j]].bytes_freed += results[j].bytes_freed;
       if (results[j].bytes_freed > 0) out[indices[j]].outcome = PoolEvictOutcome::kFreed;
@@ -1636,6 +1650,11 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
 
 bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark,
                                    double low_watermark) {
+  return EnableLocalEviction(backend_id, high_watermark, low_watermark, false);
+}
+
+bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark, double low_watermark,
+                                   bool soft_retention) {
   if (!(high_watermark > 0.0 && high_watermark <= 1.0 && low_watermark > 0.0 &&
         low_watermark < high_watermark)) {
     MORI_UMBP_WARN(
@@ -1651,7 +1670,28 @@ bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark,
 
   std::lock_guard<std::mutex> lock(local_evict_mutex_);
   if (stop_local_evict_) return false;
-  local_evict_[backend_id] = LocalEvictionWatermarks{high_watermark, low_watermark};
+  PageBackend* retention_pages = nullptr;
+  // The single-backend owner sets this before its eviction worker starts.
+  if (soft_retention && !tier_graph_ && !local_evict_worker_.joinable() &&
+      backend->Tier() == TierType::DRAM) {
+    auto* metrics = dynamic_cast<InstrumentedBackend*>(backend);
+    retention_pages = dynamic_cast<PageBackend*>(metrics ? metrics->Inner() : backend);
+    if (retention_pages) {
+      const auto admission = GetEnvUint32("UMBP_RETENTION_ADMISSION_WINDOW_MS",
+                                          ContextRegistry::kDefaultWindow.count(), 1);
+      const auto replay = GetEnvUint32("UMBP_RETENTION_REPLAY_WINDOW_MS",
+                                       ContextRegistry::kDefaultWindow.count(), 1);
+      auto contexts = std::make_unique<ContextRegistry>(ContextRegistry::Clock::now,
+                                                        std::chrono::milliseconds(admission),
+                                                        std::chrono::milliseconds(replay));
+      retention_pages->TrackRetentionResidents();
+      retention_ = std::move(contexts);
+    }
+  }
+  auto& watermarks = local_evict_[backend_id];
+  if (retention_pages) watermarks.retention_pages = retention_pages;
+  watermarks.high = high_watermark;
+  watermarks.low = low_watermark;
   if (!local_evict_worker_.joinable()) {
     local_evict_worker_ = std::thread(&PeerPool::LocalEvictionLoop, this);
   }
@@ -1757,8 +1797,11 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
 
   // Evicts the coldest of offers[*next...] the budget still needs, at most one
   // batch.  False if none of them freed or moved anything.
-  const auto evict_some = [&](const std::vector<EvictionOffer>& offers, size_t* next) {
+  const auto evict_some = [&](const std::vector<EvictionOffer>& offers, size_t* next,
+                              const std::vector<uint64_t>& generations = {},
+                              bool ordinary_only = false) {
     std::vector<PoolEvictRequest> requests;
+    std::vector<uint64_t> copies;
     std::vector<uint64_t> offered_bytes;
     uint64_t taken = 0;
     for (; *next < offers.size(); ++*next) {
@@ -1766,11 +1809,13 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       if (requests.size() >= kLocalEvictBatch) break;
       if (!requests.empty() && covered + taken >= budget) break;
       if (settled.count(offer.key) != 0) continue;
+      if (ordinary_only && retention_->IsReferenced(offer.key)) continue;
       taken += offer.bytes;
       offered_bytes.push_back(offer.bytes);
+      if (!generations.empty()) copies.push_back(generations[*next]);
       requests.push_back(PoolEvictRequest{offer.key, tier, backend_id});
     }
-    const auto results = Evict(requests, PoolEvictMode::kReclaim);
+    const auto results = EvictImpl(requests, PoolEvictMode::kReclaim, copies);
     bool progressed = false;
     for (size_t i = 0; i < results.size() && i < offered_bytes.size(); ++i) {
       settled.insert(results[i].key);
@@ -1806,6 +1851,13 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   size_t ranked_next = 0;
   size_t master_keys = 0;
   size_t window = kLocalEvictBatch;
+  // Sweep the resident LRU once for unreferenced keys. Only then fall back to
+  // its coldest remaining eligible keys. Bound the sweep even under churn.
+  auto* pages = watermarks.retention_pages;
+  size_t to_scan = pages ? backend->OwnedKeyCount() : 0;
+  std::vector<uint64_t> generations;
+  if (pages) generations.reserve(kLocalEvictBatch);
+  bool more = false;
   while (covered < budget && !drained()) {
     if (stopping()) break;
     if (!ranked.has_value() || ranked_next >= ranked->size()) {
@@ -1817,6 +1869,70 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       evict_some(*ranked, &ranked_next);  // stale entries just yield kNone
       master_keys += evicted_keys - before;
       continue;
+    }
+    if (to_scan) {
+      const auto count = std::min(to_scan, kLocalEvictBatch);
+      auto offers = pages->EvictionWindow(count, &more, &generations);
+      to_scan = more ? to_scan - count : 0;
+      const auto previous = settled.size();
+      size_t next = 0;
+      // A read lease can reject an offer after selection. Try the rest of this
+      // unreferenced window before advancing the cursor or falling back to LRU.
+      while (next < offers.size() && covered < budget && !drained() && !stopping()) {
+        evict_some(offers, &next, generations, true);
+      }
+      if (settled.size() == previous) to_scan = 0;
+      continue;
+    }
+    if (pages) {
+      // Cold references or racing touches can hide ordinary keys beyond the
+      // live LRU cursor. A commit-generation walk has a fixed end even under
+      // churn. Rank outside both backend locks, including when leases hide
+      // every eligible key behind a long LRU prefix.
+      // Keep just two integers per candidate. Materialize the selected keys
+      // one batch at a time, while their original generations still exist.
+      std::vector<PageBackend::ResidentRank> ordinary, referenced;
+      uint64_t before = 0;
+      do {
+        auto batch = pages->ResidentWindow(kLocalEvictBatch, &before);
+        for (const auto& offer : batch) {
+          if (settled.count(offer.key)) continue;
+          auto& group = retention_->IsReferenced(offer.key) ? referenced : ordinary;
+          group.push_back(offer.rank);
+        }
+      } while (before && !stopping());
+      for (auto* group : {&ordinary, &referenced}) {
+        // Once ordinary candidates are exhausted, the live cold end is
+        // already in eviction order. Fall back to the saved ranks only if a
+        // window of leases or settled keys prevents that bounded walk.
+        if (group == &referenced && !group->empty()) {
+          while (covered < budget && !drained() && !stopping()) {
+            bool more_cold = false;
+            auto cold = pages->EvictionWindow(kLocalEvictBatch, &more_cold, &generations);
+            size_t next = 0;
+            if (cold.empty() || !evict_some(cold, &next, generations)) break;
+          }
+        }
+        if (covered >= budget || drained() || stopping()) break;
+        std::sort(group->begin(), group->end(),
+                  [](const auto& a, const auto& b) { return a.recency < b.recency; });
+        for (size_t offset = 0;
+             offset < group->size() && covered < budget && !drained() && !stopping();
+             offset += kLocalEvictBatch) {
+          auto offers =
+              pages->ResolveResidentOffers(*group, offset, kLocalEvictBatch, &generations);
+          size_t next = 0;
+          while (next < offers.size() && covered < budget && !drained() && !stopping()) {
+            evict_some(offers, &next, generations);
+          }
+        }
+      }
+      // Account for the whole pass, including attempts in the first cold window.
+      if (covered == 0 && !drained() && !stopping()) {
+        auto& counter = settled.empty() ? local_evict_no_candidate_ : local_evict_stalled_;
+        counter.fetch_add(1, std::memory_order_relaxed);
+      }
+      break;
     }
     auto offers = backend->EvictionCandidates(window);
     const bool exhausted = offers.size() < window;
@@ -1939,6 +2055,7 @@ std::shared_ptr<const PeerPool::DropObserver> PeerPool::DropObserverNow() const 
 }
 
 void PeerPool::ClearLocal() {
+  if (retention_) retention_->Reset();
   std::unique_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   std::unique_lock<std::mutex> operation_lock(operation_mutex_);
   {

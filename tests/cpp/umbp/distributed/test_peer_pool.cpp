@@ -1629,6 +1629,340 @@ TEST(PeerPoolLocalEviction, DrainsAFullBackendColdestFirstToItsLowWatermark) {
   EXPECT_EQ(pool.LocalEvictionStats().keys, 4u);
 }
 
+TEST(PeerPoolLocalEviction, SoftRetentionSelectsAcrossBatchesAndReclaimsReferencedKeys) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 100);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.90, 0.80, true));
+  auto* contexts = pool.Retention();
+  ASSERT_NE(contexts, nullptr);
+  ContextRevision id{contexts->Capabilities().owner_epoch, "adapter", "branch", 1};
+  std::vector<std::string> protected_keys;
+  for (int i = 0; i < 85; ++i) protected_keys.push_back(std::to_string(i));
+  ASSERT_EQ(contexts->Replace(id, protected_keys, 60000), ContextResult::kApplied);
+  ContextRevision sibling{id.owner_epoch, id.adapter_epoch, "sibling", 1};
+  ASSERT_EQ(contexts->Replace(sibling, {"84", "85", "86", "87", "88", "89"}, 60000),
+            ContextResult::kApplied);
+  ++sibling.revision;
+  ASSERT_EQ(contexts->End(sibling), ContextResult::kApplied);
+  for (int i = 0; i < 90; ++i) CommitKey(&pool, std::to_string(i));
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() == 80; }));
+  // The five unreferenced keys are beyond the first 64 LRU candidates.
+  // Recover another five pages from the oldest soft references to reach low water.
+  for (int i = 0; i < 90; ++i) EXPECT_EQ(dram->Contains(std::to_string(i)), i >= 5 && i < 85) << i;
+}
+
+TEST(PeerPoolLocalEviction, ReadLeaseRaceStillPrefersUnreferencedPages) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10);
+  auto* dram = registry.Get("dram");
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.9, 0.8, true));
+  auto* contexts = pool.Retention();
+  ASSERT_NE(contexts, nullptr);
+  ContextRevision id{contexts->Capabilities().owner_epoch, "adapter", "branch", 1};
+  ASSERT_EQ(contexts->Replace(id, {"k0"}, 60000), ContextResult::kApplied);
+
+  // A reader leases the first unreferenced candidate between selection and eviction.
+  PeerPool::DropObserver observer;
+  observer.will_drop = [dram](const std::vector<std::string>& keys) {
+    if (std::find(keys.begin(), keys.end(), "k1") != keys.end()) dram->Lease({"k1"}, kNoExpiry);
+  };
+  pool.SetDropObserver(std::move(observer));
+  for (int i = 0; i < 9; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() == 8; }));
+  EXPECT_TRUE(dram->Contains("k0"));
+  EXPECT_TRUE(dram->Contains("k1"));
+  EXPECT_FALSE(dram->Contains("k2"));
+}
+
+TEST(PeerPoolLocalEviction, CountsAReadLeaseRaceAcrossTheWholeRetentionPass) {
+  for (bool free_first : {false, true}) {
+    SCOPED_TRACE(free_first);
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10);
+    auto* dram = registry.Get("dram");
+    PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+    const auto backend_id = registry.BackendId(dram);
+    ASSERT_TRUE(pool.EnableLocalEviction(backend_id, 1.0, 0.7, true));
+    if (free_first) {
+      // Free k0 in the ordinary window, then race leases onto the referenced fallback.
+      auto* contexts = pool.Retention();
+      ASSERT_NE(contexts, nullptr);
+      ContextRevision id{contexts->Capabilities().owner_epoch, "engine", "branch", 1};
+      std::vector<std::string> referenced;
+      for (int i = 1; i < 9; ++i) referenced.push_back("k" + std::to_string(i));
+      ASSERT_EQ(contexts->Replace(id, referenced, 60000), ContextResult::kApplied);
+    }
+    PeerPool::DropObserver observer;
+    observer.will_drop = [dram, free_first](const std::vector<std::string>& keys) {
+      for (const auto& key : keys) {
+        if (!free_first || key != "k0") dram->Lease({key}, kNoExpiry);
+      }
+    };
+    pool.SetDropObserver(std::move(observer));
+    for (int i = 0; i < 9; ++i) CommitKey(&pool, "k" + std::to_string(i));
+    // Allocated pages already count towards usage. Arm the 90% trigger only
+    // after all nine are committed and eligible, including for the worker.
+    ASSERT_TRUE(pool.EnableLocalEviction(backend_id, 0.9, 0.7));
+    // These calls serialize with the worker. The first pass races the leases;
+    // later passes either see only leased pages or start below high water.
+    pool.RunLocalEvictionOnceForTest();
+    pool.RunLocalEvictionOnceForTest();
+    const auto stats = pool.LocalEvictionStats();
+    EXPECT_EQ(stats.keys, free_first ? 1u : 0u);
+    EXPECT_EQ(dram->OwnedKeyCount(), free_first ? 8u : 9u);
+    EXPECT_EQ(stats.stalled, free_first ? 0u : 1u);
+    if (free_first) {
+      EXPECT_EQ(stats.no_candidate, 0u);
+    } else {
+      EXPECT_GE(stats.no_candidate, 1u);
+    }
+  }
+}
+
+TEST(PeerPoolLocalEviction, TouchingTheNextWindowStartDoesNotSkipOrdinaryPages) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 100);
+  auto* dram = registry.Get("dram");
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.90, 0.80, true));
+  auto* contexts = pool.Retention();
+  ASSERT_NE(contexts, nullptr);
+  ContextRevision id{contexts->Capabilities().owner_epoch, "adapter", "branch", 1};
+  std::vector<std::string> retained;
+  for (int i = 0; i <= 64; ++i) {
+    if (i != 1) retained.push_back(std::to_string(i));
+  }
+  ASSERT_EQ(contexts->Replace(id, retained, 60000), ContextResult::kApplied);
+  PeerPool::DropObserver observer;
+  observer.will_drop = [dram](const std::vector<std::string>& keys) {
+    if (std::find(keys.begin(), keys.end(), "1") != keys.end()) EXPECT_EQ(dram->Touch({"64"}), 1u);
+  };
+  pool.SetDropObserver(std::move(observer));
+  for (int i = 0; i < 90; ++i) CommitKey(&pool, std::to_string(i));
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() == 80; }));
+  for (int i = 0; i < 90; ++i) {
+    EXPECT_EQ(dram->Contains(std::to_string(i)), i != 1 && (i < 65 || i >= 74)) << i;
+  }
+}
+
+TEST(PeerPoolLocalEviction, TouchingAVisitedPageStillDrainsToLowWater) {
+  for (bool move_ordinary_page : {false, true}) {
+    SCOPED_TRACE(move_ordinary_page);
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 100);
+    auto* dram = registry.Get("dram");
+    PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.90, 0.80, true));
+    auto* contexts = pool.Retention();
+    ASSERT_NE(contexts, nullptr);
+    ContextRevision id{contexts->Capabilities().owner_epoch, "adapter", "branch", 1};
+    std::vector<std::string> retained;
+    for (int i = 0; i < 90; ++i) {
+      if (i != 1 && !(move_ordinary_page && i == 65)) retained.push_back(std::to_string(i));
+    }
+    ASSERT_EQ(contexts->Replace(id, retained, 60000), ContextResult::kApplied);
+    PeerPool::DropObserver observer;
+    observer.will_drop = [dram, move_ordinary_page](const std::vector<std::string>& keys) {
+      if (std::find(keys.begin(), keys.end(), "1") == keys.end()) return;
+      EXPECT_EQ(dram->Touch({"0"}), 1u);  // Already scanned in the first window.
+      if (move_ordinary_page) EXPECT_EQ(dram->Touch({"65"}), 1u);
+    };
+    pool.SetDropObserver(std::move(observer));
+    for (int i = 0; i < 90; ++i) CommitKey(&pool, std::to_string(i));
+    ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() == 80; }));
+    EXPECT_TRUE(dram->Contains("0"));
+    EXPECT_FALSE(dram->Contains("1"));
+    // When the second ordinary page was moved beyond the scan budget, it must
+    // still be dropped before another, colder soft reference.
+    EXPECT_EQ(dram->Contains("65"), !move_ordinary_page);
+    EXPECT_EQ(dram->Contains("10"), move_ordinary_page);
+  }
+}
+
+// Inject a touch at each capacity poll, including the polls between windows.
+// Arm only after all 100 pages and their references are in place.
+class TouchOnCapacityPoll final : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  std::atomic<bool> armed{false};
+  std::function<void()> touch_coldest;
+
+  TierCapacity Capacity() const override {
+    if (!armed.load()) return {};
+    touch_coldest();
+    return PageBackend::Capacity();
+  }
+};
+
+TEST(PeerPoolLocalEviction, ContinuousTouchesCannotPinAFullReferencedPool) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  PageBackend::OwnershipConfig ownership;
+  ownership.buffer_sizes = {100 * kHostPage};
+  auto backend =
+      std::make_unique<TouchOnCapacityPoll>(TierType::DRAM, kHostPage, ownership, kNoExpiry);
+  auto* dram = backend.get();
+  ASSERT_TRUE(backend->Init(&engine));
+  ASSERT_TRUE(registry.Register("dram", std::move(backend)));
+  std::atomic<size_t> touches{0};
+  dram->touch_coldest = [&] {
+    const auto cold = dram->EvictionCandidates(1);
+    if (!cold.empty()) touches += dram->Touch({cold.front().key});
+  };
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.90, 0.80, true));
+  auto* contexts = pool.Retention();
+  ASSERT_NE(contexts, nullptr);
+  ContextRevision id{contexts->Capabilities().owner_epoch, "adapter", "branch", 1};
+  std::vector<std::string> keys;
+  for (int i = 0; i < 100; ++i) keys.push_back(std::to_string(i));
+  ASSERT_EQ(contexts->Replace(id, keys, 60000), ContextResult::kApplied);
+  for (const auto& key : keys) CommitKey(&pool, key);
+  ASSERT_EQ(dram->OwnedKeyCount(), 100u);
+  dram->armed = true;
+  pool.RunLocalEvictionOnceForTest();
+  EXPECT_EQ(dram->OwnedKeyCount(), 80u);
+  EXPECT_GE(touches.load(), 3u);
+  CommitKey(&pool, "after-pressure");
+  EXPECT_TRUE(dram->Contains("after-pressure"));
+}
+
+TEST(PeerPoolLocalEviction, LruWindowResumesAfterAWindowOfLeasedPages) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 4);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto* dram = registry.Get("dram");
+  dram->TrackEvictionOrder();
+  for (const auto* key : {"a", "b", "c", "d"}) CommitKey(&pool, key);
+  ASSERT_EQ(dram->Lease({"a", "b"}, kNoExpiry), (std::vector<bool>{true, true}));
+  auto* metrics = dynamic_cast<InstrumentedBackend*>(dram);
+  auto* pages = dynamic_cast<PageBackend*>(metrics ? metrics->Inner() : dram);
+  ASSERT_NE(pages, nullptr);
+  bool more = false;
+  EXPECT_TRUE(pages->EvictionWindow(2, &more).empty());
+  ASSERT_TRUE(more);
+  const auto offers = pages->EvictionWindow(2, &more);
+  ASSERT_EQ(offers.size(), 2u);
+  EXPECT_EQ(offers[0].key, "c");
+  EXPECT_EQ(offers[1].key, "d");
+  EXPECT_FALSE(more);
+}
+
+TEST(PeerPoolLocalEviction, LeasedColdWindowStillReclaimsEligibleReferences) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 100);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.90, 0.80, true));
+  auto* contexts = pool.Retention();
+  ASSERT_NE(contexts, nullptr);
+  const ContextRevision id{contexts->Capabilities().owner_epoch, "adapter", "branch", 1};
+  std::vector<std::string> keys;
+  for (int i = 0; i < 90; ++i) keys.push_back(std::to_string(i));
+  ASSERT_EQ(contexts->Replace(id, keys, 60000), ContextResult::kApplied);
+  for (size_t i = 0; i < 70; ++i) CommitKey(&pool, keys[i]);
+  const std::vector<std::string> leased(keys.begin(), keys.begin() + 70);
+  ASSERT_EQ(dram->Lease(leased, kNoExpiry), std::vector<bool>(leased.size(), true));
+  for (size_t i = 70; i < keys.size(); ++i) CommitKey(&pool, keys[i]);
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() == 80; }));
+  for (size_t i = 0; i < keys.size(); ++i) {
+    EXPECT_EQ(dram->Contains(keys[i]), i < 70 || i >= 80) << i;
+  }
+}
+
+TEST(PeerPoolLocalEviction, RecommitAfterSelectionSurvivesTheWatermarkDrop) {
+  // Exercise the ordinary cold window, generation-ranked ordinary candidates,
+  // and the all-referenced cold fallback with the same one-page drain.
+  for (int referenced : {0, 64, 90}) {
+    SCOPED_TRACE(referenced);
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 100);
+    auto* dram = registry.Get("dram");
+    const int first = referenced == 64 ? 64 : 0;
+    const std::string victim = "k" + std::to_string(first);
+    std::atomic<bool> replaced{false};
+    PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+    ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.90, 0.89, true));
+    auto* contexts = pool.Retention();
+    std::vector<std::string> refs;
+    for (int i = 0; i < referenced; ++i) refs.push_back("k" + std::to_string(i));
+    ContextRevision id{contexts->Capabilities().owner_epoch, "engine", "branch", 1};
+    ASSERT_EQ(contexts->Replace(id, refs, 60000), ContextResult::kApplied);
+
+    PeerPool::DropObserver observer;
+    observer.will_drop = [&](const std::vector<std::string>& keys) {
+      if (std::find(keys.begin(), keys.end(), victim) == keys.end() || replaced.exchange(true))
+        return;
+      std::thread writer([&] {
+        const auto result = pool.Evict(std::vector<std::string>{victim}, PoolEvictMode::kDiscard);
+        ASSERT_GT(result.at(0).bytes_freed, 0u);
+        CommitKey(&pool, victim);
+      });
+      writer.join();
+    };
+    pool.SetDropObserver(std::move(observer));
+    for (int i = 0; i < 90; ++i) CommitKey(&pool, "k" + std::to_string(i));
+    ASSERT_TRUE(WaitUntil([&] { return pool.LocalEvictionStats().keys >= 1; }));
+    EXPECT_TRUE(replaced.load());
+    EXPECT_TRUE(dram->Contains(victim));
+    EXPECT_FALSE(dram->Contains("k" + std::to_string(first + 1)));
+    EXPECT_EQ(dram->OwnedKeyCount(), 89u);
+  }
+}
+
+TEST(PeerPoolLocalEviction, ResidentWindowsDoNotRevisitTouchesOrRecommits) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  auto* dram = registry.Get("dram");
+  auto* metrics = dynamic_cast<InstrumentedBackend*>(dram);
+  auto* pages = dynamic_cast<PageBackend*>(metrics ? metrics->Inner() : dram);
+  ASSERT_NE(pages, nullptr);
+  pages->TrackEvictionOrder();
+  for (const auto* key : {"a", "b", "c", "d", "e", "f"}) CommitKey(&pool, key);
+  pages->TrackRetentionResidents();
+  uint64_t before = 0;
+  const auto first = pages->ResidentWindow(2, &before);
+  ASSERT_EQ(first.size(), 2u);
+  EXPECT_EQ(first.front().key, "f");
+  ASSERT_NE(before, 0u);
+  ASSERT_EQ(pages->Touch({"a", "f", "a"}), 3u);
+  pool.Evict(std::vector<std::string>{"d", "e"}, PoolEvictMode::kDiscard);
+  CommitKey(&pool, "d");
+  CommitKey(&pool, "e");
+  CommitKey(&pool, "new");
+  ASSERT_EQ(pages->Lease({"b"}, kNoExpiry), std::vector<bool>{true});
+  const auto middle = pages->ResidentWindow(2, &before);
+  ASSERT_EQ(middle.size(), 1u);
+  EXPECT_EQ(middle.front().key, "c");
+  ASSERT_NE(before, 0u);
+  const auto last = pages->ResidentWindow(2, &before);
+  ASSERT_EQ(last.size(), 1u);
+  EXPECT_EQ(last.front().key, "a");
+  EXPECT_GT(last.front().rank.recency, middle.front().rank.recency);
+  EXPECT_EQ(before, 0u);
+  const auto remaining = pages->ResolveResidentOffers({first[0].rank, first[1].rank}, 0, 2);
+  ASSERT_EQ(remaining.size(), 1u);
+  EXPECT_EQ(remaining.front().key, "f");
+  ASSERT_EQ(pages->ResidentWindow(1, &before).size(), 1u);
+  ASSERT_NE(before, 0u);
+  pages->ClearLocal();
+  EXPECT_TRUE(pages->ResidentWindow(2, &before).empty());
+  EXPECT_EQ(before, 0u);
+}
+
 TEST(PeerPoolLocalEviction, TouchedKeysOutliveColderOnesInTheOrderGiven) {
   LocalCopyEngine engine;
   BackendRegistry registry;

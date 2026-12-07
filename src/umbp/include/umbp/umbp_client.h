@@ -33,6 +33,7 @@
 
 #include "mori/io/enum.hpp"
 #include "umbp/common/config.h"
+#include "umbp/context_retention.h"
 #include "umbp/distributed/types.h"
 
 namespace mori::umbp {
@@ -281,6 +282,15 @@ class IUMBPClient {
     return {};
   }
 
+  /// Version zero means that this pool does not support branch soft retention.
+  /// Failed discovery (e.g. an unavailable standalone owner) throws.
+  /// Bind the discovered epoch to a fresh branch instance. Replace sends the
+  /// entire set. Retrying identical revisions keeps their original deadline.
+  LifetimeCapabilities GetLifetimeCapabilities();
+  ContextResult ReplaceContext(const ContextRevision& id, const std::vector<std::string>& keys,
+                               uint32_t lease_ms);
+  ContextResult EndContext(const ContextRevision& id);
+
  protected:
   std::vector<KvMetadataPin> PrepareKvMetadata(const std::vector<std::string>& keys) {
     std::vector<KvMetadataPin> pins;
@@ -290,6 +300,33 @@ class IUMBPClient {
   }
   decltype(KvIndexerConfig::metadata_provider) kv_metadata_provider_;
 };
+
+// Only clients implementing retention extend their vtable. Old client implementations
+// continue to support the original IUMBPClient ABI and discover version zero.
+class IContextRetentionClient : public IUMBPClient {
+ public:
+  virtual LifetimeCapabilities GetLifetimeCapabilities() = 0;
+  virtual ContextResult ReplaceContext(const ContextRevision& id,
+                                       const std::vector<std::string>& keys, uint32_t lease_ms) = 0;
+  virtual ContextResult EndContext(const ContextRevision& id) = 0;
+};
+
+inline LifetimeCapabilities IUMBPClient::GetLifetimeCapabilities() {
+  auto* client = dynamic_cast<IContextRetentionClient*>(this);
+  return client ? client->GetLifetimeCapabilities() : LifetimeCapabilities{};
+}
+
+inline ContextResult IUMBPClient::ReplaceContext(const ContextRevision& id,
+                                                 const std::vector<std::string>& keys,
+                                                 uint32_t lease_ms) {
+  auto* client = dynamic_cast<IContextRetentionClient*>(this);
+  return client ? client->ReplaceContext(id, keys, lease_ms) : ContextResult::kUnsupported;
+}
+
+inline ContextResult IUMBPClient::EndContext(const ContextRevision& id) {
+  auto* client = dynamic_cast<IContextRetentionClient*>(this);
+  return client ? client->EndContext(id) : ContextResult::kUnsupported;
+}
 
 /// Fill in an embedded (in-process, no master, no networking) distributed
 /// block for a config that names no deployment, and return the result.

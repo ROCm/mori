@@ -26,6 +26,7 @@
 #include <cerrno>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <msgpack.hpp>
@@ -561,16 +562,27 @@ bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key,
     return true;
   }
 
-  OwnedSlot owned;
-  owned.pages = std::move(it->second.pages);
-  owned.size = it->second.size;
-  owned.hold = std::make_shared<char>();
+  auto hold = std::make_shared<char>();
+  auto entry = owned_.try_emplace(key).first;
+  auto& owned = entry->second;
   owned.generation = NextCopyGeneration();
-  QueueEventLocked(KvEvent{KvEvent::Kind::ADD, key, tier_, owned.size});
-  owned_[key] = std::move(owned);
-  TouchLru(key, owned_[key]);
+  // Until both indexes are installed the pending slot still owns its pages.
+  try {
+    if (retention_residents_) {
+      retention_residents_->emplace_hint(retention_residents_->end(), owned.generation, &*entry);
+    }
+    TouchLru(entry->first, owned);
+  } catch (...) {
+    if (retention_residents_) retention_residents_->erase(owned.generation);
+    owned_.erase(entry);
+    throw;
+  }
+  owned.size = it->second.size;
+  owned.pages = std::move(it->second.pages);
+  owned.hold = std::move(hold);
   pending_.erase(it);
-  bytes_committed = owned_[key].size;
+  bytes_committed = owned.size;
+  QueueEventLocked(KvEvent{KvEvent::Kind::ADD, key, tier_, owned.size});
   return true;
 }
 
@@ -755,14 +767,21 @@ std::vector<bool> PageBackend::BatchStillHolds(const std::vector<std::string>& k
 // ---------------------------------------------------------------------------
 
 std::vector<EvictResult> PageBackend::Evict(const std::vector<std::string>& keys) {
+  return EvictCopies(keys, {});
+}
+
+std::vector<EvictResult> PageBackend::EvictCopies(const std::vector<std::string>& keys,
+                                                  const std::vector<uint64_t>& generations) {
   std::vector<EvictResult> out;
+  if (!generations.empty() && generations.size() != keys.size()) return out;
   out.reserve(keys.size());
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  for (const auto& key : keys) {
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const auto& key = keys[i];
     EvictResult r;
     r.key = key;
     auto it = owned_.find(key);
-    if (it == owned_.end()) {
+    if (it == owned_.end() || (!generations.empty() && it->second.generation != generations[i])) {
       out.push_back(std::move(r));
       continue;
     }
@@ -781,6 +800,7 @@ std::vector<EvictResult> PageBackend::Evict(const std::vector<std::string>& keys
     r.bytes_freed = it->second.size;
     QueueEventLocked(KvEvent{KvEvent::Kind::REMOVE, key, tier_, 0});
     RemoveFromLru(it->second);
+    if (retention_residents_) retention_residents_->erase(it->second.generation);
     owned_.erase(it);
     out.push_back(std::move(r));
   }
@@ -837,10 +857,12 @@ void PageBackend::ClearLocal() {
     }
     if (allocator_) allocator_->Deallocate(slot.pages);
   }
+  if (retention_residents_) retention_residents_->clear();
   owned_.clear();
   {
     std::lock_guard<std::mutex> lru_lock(lru_mutex_);
     lru_.clear();
+    scan_next_ = lru_.end();
   }
 
   // Deadlines that mattered are already in deferred_frees_; the rest went
@@ -910,13 +932,82 @@ void PageBackend::TrackEvictionOrder() {
 }
 
 std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
-  std::vector<EvictionOffer> out;
-  if (max_count == 0) return out;
+  return EvictionWindow(max_count, nullptr);
+}
+
+void PageBackend::TrackRetentionResidents() {
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  if (retention_residents_) return;
+  ResidentIndex residents;
+  for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
+    auto& entry = *owned_.find(*it);
+    entry.second.recency.store(++recency_, std::memory_order_relaxed);
+    residents.emplace(entry.second.generation, &entry);
+  }
+  retention_residents_.emplace(std::move(residents));
+}
+
+std::vector<PageBackend::ResidentOffer> PageBackend::ResidentWindow(size_t count,
+                                                                    uint64_t* before) const {
+  std::vector<ResidentOffer> out;
+  out.reserve(count);
   std::shared_lock<std::shared_mutex> lock(mutex_);
-  if (!track_eviction_order_) return out;
+  if (!retention_residents_ || !count) {
+    *before = 0;
+    return out;
+  }
+  const auto& residents = *retention_residents_;
+  auto it =
+      *before ? std::make_reverse_iterator(residents.lower_bound(*before)) : residents.rbegin();
+  const auto now = std::chrono::steady_clock::now();
+  for (size_t visited = 0; visited < count && it != residents.rend(); ++visited, ++it) {
+    *before = it->first;
+    const auto& [key, slot] = *it->second;
+    if (HasActiveReadLeaseLocked(slot, now)) continue;
+    out.push_back({key, {slot.recency.load(std::memory_order_relaxed), slot.generation}});
+  }
+  if (it == residents.rend()) *before = 0;
+  return out;
+}
+
+std::vector<EvictionOffer> PageBackend::ResolveResidentOffers(
+    const std::vector<ResidentRank>& ranks, size_t offset, size_t count,
+    std::vector<uint64_t>* generations) const {
+  std::vector<EvictionOffer> out;
+  if (generations) generations->clear();
+  if (offset >= ranks.size()) return out;
+  count = std::min(count, ranks.size() - offset);
+  out.reserve(count);
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  if (!retention_residents_) return out;
+  for (size_t i = 0; i < count; ++i) {
+    auto it = retention_residents_->find(ranks[offset + i].generation);
+    if (it != retention_residents_->end()) {
+      const auto& [key, slot] = *it->second;
+      out.push_back({key, slot.pages.size() * page_size_});
+      if (generations) generations->push_back(slot.generation);
+    }
+  }
+  return out;
+}
+
+std::vector<EvictionOffer> PageBackend::EvictionWindow(size_t max_count, bool* more,
+                                                       std::vector<uint64_t>* generations) {
+  std::vector<EvictionOffer> out;
+  if (generations) generations->clear();
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  if (max_count == 0 || !track_eviction_order_) {
+    if (more) *more = false;
+    return out;
+  }
   const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lru_lock(lru_mutex_);
-  for (auto it = lru_.rbegin(); it != lru_.rend() && out.size() < max_count; ++it) {
+  auto it = lru_.rbegin();
+  if (more && *more) {
+    it = scan_next_ == lru_.end() ? lru_.rend() : std::make_reverse_iterator(std::next(scan_next_));
+  }
+  size_t visited = 0;
+  for (; it != lru_.rend() && (more ? visited : out.size()) < max_count; ++it, ++visited) {
     auto owned_it = owned_.find(*it);
     if (owned_it == owned_.end()) continue;  // defensive; lru_/owned_ stay in sync
     // Skip what Evict() refuses for good (a read lease); a pinned key is
@@ -925,6 +1016,11 @@ std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
     // Whole pages, as Capacity() counts them.
     out.push_back(
         EvictionOffer{*it, static_cast<uint64_t>(owned_it->second.pages.size()) * page_size_});
+    if (generations) generations->push_back(owned_it->second.generation);
+  }
+  if (more) {
+    *more = it != lru_.rend();
+    scan_next_ = *more ? std::prev(it.base()) : lru_.end();
   }
   return out;
 }
@@ -964,19 +1060,29 @@ std::vector<bool> PageBackend::Lease(const std::vector<std::string>& keys,
   return found;
 }
 
+void PageBackend::AdvanceScanPast(const OwnedSlot& slot) {
+  if (scan_next_ == slot.lru_it) {
+    scan_next_ = scan_next_ == lru_.begin() ? lru_.end() : std::prev(scan_next_);
+  }
+}
+
 void PageBackend::TouchLruLocked(const std::string& key, OwnedSlot& slot) {
   if (!track_eviction_order_) return;
   if (slot.in_lru) {
+    if (slot.lru_it == lru_.begin()) return;
+    AdvanceScanPast(slot);
     lru_.splice(lru_.begin(), lru_, slot.lru_it);
-    return;
+  } else {
+    lru_.push_front(key);
+    slot.lru_it = lru_.begin();
+    slot.in_lru = true;
   }
-  lru_.push_front(key);
-  slot.lru_it = lru_.begin();
-  slot.in_lru = true;
+  if (retention_residents_) slot.recency.store(++recency_, std::memory_order_relaxed);
 }
 
 void PageBackend::RemoveFromLruLocked(OwnedSlot& slot) {
   if (!slot.in_lru) return;
+  AdvanceScanPast(slot);
   lru_.erase(slot.lru_it);
   slot.in_lru = false;
 }

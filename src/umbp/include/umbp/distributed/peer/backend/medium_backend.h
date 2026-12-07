@@ -517,6 +517,13 @@ class MediumBackend : public MetricSource {
   // access work with no tier branch in a copy loop.
   virtual TransferRef BufferRef(uint32_t buffer_index) const = 0;
 
+  // Local reclaim can name the physical copies selected under the backend lock.
+  // Backends without atomic compare-and-delete cannot fulfill a guarded request.
+  virtual std::vector<EvictResult> EvictCopies(const std::vector<std::string>& keys,
+                                               const std::vector<uint64_t>& generations) {
+    return generations.empty() ? Evict(keys) : std::vector<EvictResult>{};
+  }
+
  protected:
   MediumBackend() = default;
 };
