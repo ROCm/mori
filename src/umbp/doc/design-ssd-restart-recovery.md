@@ -21,8 +21,10 @@ standalone, with or without a master. The design has five parts:
    on: the server does not start with `verify_crc=0`. So every record on disk carries a CRC-32C.
    Recovery keeps only records with a CRC, and the tier checks each recovered record before it serves
    it.
-3. **Removals that stay removed.** When the tier removes a key, it also clears the record's *committed*
-   bit on disk. So a restart does not bring the key back.
+3. **Removal across a restart is an open question.** Today a removal changes only memory, so with
+   recovery a removed key comes back after a restart. A key that comes back holds correct bytes, because
+   keys never change and its first read checks its CRC. The RFC asks reviewers whether removals need
+   special handling (see Removal across a restart).
 4. **A complete pool before the first request.** The server makes every recovered key visible before it
    accepts connections. With a master, it also registers and sends the recovered keys to the master
    first.
@@ -43,7 +45,7 @@ The sections below explain each part, why we chose it, and what we rejected.
 | No-CRC flag | The header flag `kFlagNoCrc`. The writer sets it when it did not compute a CRC (`segment_format.h:41-45`). |
 | CRC-32C | A 32-bit checksum over the key and the value, stored in the header. |
 | In-place record | A record that the tier reserves, that a file engine fills, and that the tier then commits. Tier migration makes them (`tier_transition.cpp:119-132`). |
-| Decommit | A new operation. It rewrites a record's prefix block with the committed bit cleared, so that no later scan indexes the record. |
+| Decommit | A possible new operation (option B in Removal across a restart). It rewrites a record's prefix block with the committed bit cleared, so that no later scan indexes the record. |
 | Unverified key | A recovered key whose CRC the tier has not yet checked in this process. |
 | Adopt | A new operation. It makes a recovered key visible to lookups, reads and eviction. |
 | Start id | A new random 64-bit value that each server process chooses at startup. |
@@ -122,7 +124,8 @@ Goals:
 
 1. **Never serve a wrong byte.** A torn, partly flushed, stale or foreign record becomes a miss.
 2. **Keep everything after a clean shutdown,** and keep every complete record after a crash.
-3. **A removed key stays removed** after a restart.
+3. **A key that comes back after a restart holds correct bytes.** Whether a removed key may come back is
+   an open question (see Removal across a restart).
 4. **No change when off.** With `ssd.recover=0`, only the lock and a faster discard change.
 5. **Work in every deployment:** embedded and standalone, with or without a master. Need no change to
    the master.
@@ -131,8 +134,8 @@ Non-goals:
 
 - **Restart speed.** A restart already takes the server down. We measure recovery time, but we do not
   optimize it in this RFC.
-- **Other tiers and modes:** DRAM and HBM, `ReadOnlyShared` followers, and worker reconnect after a
-  server-only restart ([#941](https://github.com/ROCm/mori/issues/941), [§8][s8] item 1).
+- **Other tiers and modes:** DRAM and HBM, and worker reconnect after a server-only restart
+  ([#941](https://github.com/ROCm/mori/issues/941), [§8][s8] item 1).
 - **Filesystems that expose stale blocks after a power cut,** such as ext4 with `data=writeback`.
 - **SPDK.** Nothing on the device describes a record: `SpdkSsdTier` writes bare values and keeps the
   index only in memory (`spdk_ssd_tier.cpp:461-464`). Recovery there needs a different design.
@@ -153,7 +156,7 @@ While it serves, the server works as today, with three changes:
 
 - Every write carries a CRC, in-place writes included.
 - The first read of an unverified key checks its CRC and takes the slow, checked path.
-- A removal also decommits the record on disk.
+- With option B of Removal across a restart, a removal also decommits the record on disk.
 
 A clean shutdown stops new writes, waits for transfers in flight, flushes the segments and releases the
 lock. So a clean restart loses nothing.
@@ -172,8 +175,8 @@ numbers point at today's code.
 | Index entry | `KeyMeta`, `segment_types.h:33` | Add one *unverified* flag per entry. A passing CRC check clears it |
 | Read path | `ssd_tier.cpp:652-657`, `LocateRecord` at `:1307-1309`, ranged reads in `ssd_backend.cpp:98` | Return ok, I/O error or corrupt. For an unverified key, `LocateRecord` returns nothing and a ranged read becomes one whole read |
 | In-place commit | `CommitRequest` in `medium_backend.h:153-156` · executor in `tier_transition.cpp:119-132` · `ssd_tier.cpp:1416` | The executor computes the CRC over key and host source. The commit stores it in the header instead of setting the no-CRC flag |
-| Removal | `Evict` at `ssd_tier.cpp:1171-1185` · `TierBackend` | `Evict` queues a decommit. A per-drive thread writes decommits in batches. Add `TierBackend::Remove(keys)` = `Evict` + decommits + `fdatasync` |
-| Segment format | `segment_format.h`, `segment_scanner.cpp:52-53` | No record change. Add the decommit write (the prefix block with the committed bit cleared). The scanner already ignores files that are not segments |
+| Removal (option B only) | `Evict` at `ssd_tier.cpp:1171-1185` · `TierBackend` · `BatchRemove` at `pool_client.cpp:5722` | `Evict` queues a decommit. A per-drive thread writes decommits in batches. Add `TierBackend::Remove(keys)` = `Evict` + decommits + `fdatasync`, and use it in `BatchRemove` |
+| Segment format | `segment_format.h`, `segment_scanner.cpp:52-53` | No record change. With option B, add the decommit write (the prefix block with the committed bit cleared). The scanner already ignores files that are not segments |
 | Startup discard and adoption | `SsdBackend::Init`, `ssd_backend.cpp:149` · `PeerSsdManager`, `peer_ssd_manager.cpp:421-434` | With recovery on, call a new `Adopt` that fills `key_shard_`, `owned_` and `lru_`. With recovery off, discard without a scan |
 | Drive opening | `ssd_backend_factory.cpp:99-105` | Open the drives in parallel |
 | Clean shutdown | `SsdBackend` shutdown, `pending_ttl` at `ssd_backend.h:77` | Stop writes, wait for in-place transfers, abort the rest, then `fdatasync` and unlock |
@@ -279,36 +282,71 @@ bad data (`ssd_tier.cpp:652-657`). The design separates them:
 
 - **ok:** serve the value.
 - **I/O error:** fail this read and change nothing. A transient error must not destroy a good record.
-- **corrupt:** the CRC failed. The tier decommits the record, if the index still names the same segment,
-  offset and generation. It drops the key, and the read misses. The worker recomputes the value, as for
-  a key that recovery did not keep.
+- **corrupt:** the CRC failed. The tier drops the key, and the read misses. The worker recomputes the
+  value, as for a key that recovery did not keep. With option B, the tier also decommits the record, if
+  the index still names the same segment, offset and generation.
 
-## Removal: decommit on disk
+## Removal across a restart (open question)
 
-**Rule.** When a record loses its key, the tier decommits it: it rewrites the record's prefix block with
-the committed bit cleared. No later scan indexes the record (`segment_scanner.cpp:125-128`).
+**The question.** Today a removal changes only memory. `SSDTier::Evict` drops the key from the index and
+writes nothing to disk. It unlinks a segment only when the segment has no live record left
+(`ssd_tier.cpp:1171-1185`). With recovery, the next scan finds every committed record in a segment that
+survives. So a removed key comes back after a restart. Should the tier make removals last across a
+restart, or let removed keys come back?
 
-A record loses its key in three ways: `Evict`, a write that replaces the key, or a duplicate that
-recovery finds. Eviction usually deletes whole segments ([#775]). Then the file is gone, and no decommit
-is needed. A decommit is needed only when a key leaves a segment that survives.
+**Who removes keys.** Every removal reaches `SSDTier::Evict` through `SsdBackend::Evict`:
 
-**How.** A thread per drive collects decommits and writes them in batches, with no flush. A new
-`TierBackend::Remove(keys)` is `Evict`, plus the decommits, plus one `fdatasync`. Use `Remove` where a
-removal must survive a power cut. The open `BatchRemove`
-([#1039](https://github.com/ROCm/mori/issues/1039)) calls it.
+- Watermark eviction frees the coldest keys when the tier is full.
+- In master mode, the master's `EvictKey` frees the keys that the master chose.
+- `BatchRemove` ([#1039](https://github.com/ROCm/mori/pull/1039), `pool_client.cpp:5722`) lets a client
+  drop objects that it will not read again. The upstream vLLM connector does not call it today.
 
-**Why no flush for evictions.** A power cut can lose a decommit that the drive had not stored. The key
-then comes back. Keys are immutable, so the value is still right. The only cost is the capacity it uses
-until eviction runs again. A flush per eviction would cost far more than that.
+`Clear` unlinks every segment, so it needs neither option.
 
-**Cost.** One prefix-block write per key that leaves a surviving segment. Segments stop being strictly
-append-only.
+**Why a key that comes back is safe.** Two parts of this design already cover it:
 
-- *Alternative rejected: a delete log.* A separate log could list removed keys, and recovery could skip
-  them. But the log grows without bound, unless it gets its own compaction. Its entries must name a
-  drive, which breaks when the drive list changes. And a removal of a key that is no longer indexed
-  would write no entry. A decommit lives in the record itself, so it moves with the drive and needs no
-  cleanup.
+- Keys are immutable (see Assumptions). So a key that comes back holds the same value as before.
+- Recovery marks every key unverified, and the first read checks its CRC (see First read of a recovered
+  key). So a torn or corrupt record becomes a miss, as for any other recovered key.
+
+So neither option can serve a wrong byte. The choice is about capacity, repeated work and what
+`BatchRemove` promises.
+
+**Option A: let removed keys come back (proposed).**
+
+- The write path does not change. Segments stay strictly append-only.
+- Only keys in surviving segments come back. Eviction deletes whole segments where it can ([#775]), and
+  those keys stay gone.
+- A pool that comes back above its high watermark evicts down to its low watermark when serving starts.
+- A `BatchRemove` does not last across a restart. The docs say so. The keys come back cold, so eviction
+  frees them first.
+- A record that failed its CRC comes back after each restart. Each restart costs one more read and one
+  more miss, until eviction deletes its segment.
+- For a key on two drives, adoption keeps one copy and drops the other from the index. The other copy
+  comes back at the next restart, and adoption drops it again.
+
+**Option B: decommit on removal.**
+
+- When a key leaves a segment that survives, the tier decommits the record. It rewrites the record's
+  prefix block with the committed bit cleared. No later scan indexes the record
+  (`segment_scanner.cpp:125-128`).
+- A thread per drive writes decommits in batches, with no flush. A new `TierBackend::Remove(keys)` is
+  `Evict`, plus the decommits, plus one `fdatasync`. `BatchRemove` uses it, so an explicit removal lasts
+  across a power cut.
+- The tier also decommits a corrupt record and a duplicate copy, so they do not come back.
+- A power cut can lose a decommit of an eviction that the drive did not store. The key then comes back,
+  as in option A.
+- Cost: one 4 KiB write per key that leaves a surviving segment, a new thread per drive, and more crash
+  sites to test. Segments stop being strictly append-only.
+- *Not proposed for option B: a delete log.* A separate log could list removed keys, and recovery could
+  skip them. But the log grows without bound, unless it gets its own compaction. Its entries must name a
+  drive, which breaks when the drive list changes. A decommit lives in the record itself, so it moves
+  with the drive and needs no cleanup.
+
+**Why we propose option A.** It needs no new code. It relies only on parts that the design has already:
+immutable keys and the first-read check. Option B adds a write path to prevent a cost that is only
+capacity and repeated work. We would choose option B if a caller needs removals to last, for example to
+free space for good or to delete data on request. Reviewers who know such a caller, please say so.
 
 ## Drive identity: lock and manifest
 
@@ -383,8 +421,8 @@ sees every recovered key.
 
 - Adoption goes newest segment first, and puts keys at the cold end of `lru_`. Tier capacity already
   counts every recovered byte (`segment_index.h:105-106`), so admission is right from the start.
-- If a key is on two drives, adoption keeps the first copy and decommits the other. Either copy is
-  valid, because keys are immutable.
+- If a key is on two drives, adoption keeps the first copy and drops the other from the index. Either
+  copy is valid, because keys are immutable. With option B, adoption also decommits the other copy.
 - Eviction starts when serving starts, as on main. A pool recovered above its high watermark evicts down
   to its low watermark.
 
@@ -491,8 +529,8 @@ points at valid bytes, or at a key that the node no longer has. The node answers
 miss. It never leads to wrong bytes.
 
 **Removal.** The node still evicts its own keys. The master only proposes candidates
-(`GetEvictionCandidates`, `umbp.proto:401`). A peer's `EvictKey` uses the same tier `Evict`. So
-decommits work in master mode as in standalone mode.
+(`GetEvictionCandidates`, `umbp.proto:401`). A peer's `EvictKey` uses the same tier `Evict`. So both
+options of Removal across a restart work in master mode as in standalone mode.
 
 **Startup time.** In master mode, startup also includes the registration wait and the republish. After a
 crash, the registration wait alone can reach 30 s. So with a master, set the workers'
@@ -505,8 +543,8 @@ crash, the registration wait alone can reach 30 s. So with a master, set the wor
 | Clean shutdown (SIGTERM) | Every key | The server flushes every committed record before it releases the lock |
 | SIGKILL or OOM kill, idle | Every key | Completed writes are in the page cache or on the drive |
 | SIGKILL during a write | Every key except the records in flight | A torn record fails its CRC on first read, or has no committed bit |
-| Power cut | Every record that reached stable storage | Unflushed or torn records fail their CRC. A lost decommit brings back a valid key |
-| A flipped byte on the media | Every other key | The CRC fails on first read. The tier decommits the record and misses |
+| Power cut | Every record that reached stable storage | Unflushed or torn records fail their CRC. A removed key that comes back holds correct bytes |
+| A flipped byte on the media | Every other key | The CRC fails on first read. The tier drops the key and misses |
 | I/O error during the scan | Every key outside that segment | The segment stays untouched until the next start |
 | Directory from another store, or a changed drive set | Nothing | The manifest check fails, and the server discards |
 | Restart in master mode | As above | The start id rejects old peer calls. Old master rows name valid keys or misses |
@@ -521,7 +559,8 @@ matter only if they are extreme. The first implementation measures and reports t
 - keys and bytes recovered, and keys discarded per reason
 - latency of the first read of an unverified key, against a read of a checked key
 - put and get throughput, latency and CPU with `verify_crc=1`, against `verify_crc=0`
-- bytes and latency that decommits add, and peak memory during recovery
+- with option B, the bytes and latency that decommits add
+- peak memory during recovery
 - the hit rate in the first window after a restart, against a cold start
 
 The one hard limit is the workers' `startup_timeout_ms` (see Adoption and Master mode).
@@ -547,13 +586,13 @@ The one hard limit is the workers' `startup_timeout_ms` (see Adoption and Master
 
 Each step is a separate PR, and each one is useful on its own:
 
-1. **Lock, manifest and a scan-free discard.** These protect a directory from a second process and make
-   startup faster with recovery off. Drives open in parallel.
-2. **Three-way read and scan results, and a CRC for in-place commits.** A corrupt read decommits its
-   record. These improve error handling today, even without recovery.
-3. **Decommit on removal, `TierBackend::Remove` and the clean shutdown.**
-4. **Recovery behind `ssd.recover`:** the `verify_crc` check, the manifest checks, adoption, unverified
-   reads, metrics and docs.
+1. **Lock and a scan-free discard.** The lock protects a directory from a second process. The discard
+   makes startup faster with recovery off.
+2. **Three-way read and scan results, and a CRC for in-place commits.** A corrupt read drops its key.
+   These improve error handling today, even without recovery.
+3. **The clean shutdown.** With option B, also decommit on removal and add `TierBackend::Remove`.
+4. **Recovery behind `ssd.recover`:** the `verify_crc` check, the manifest, parallel drive open,
+   adoption, unverified reads, metrics and docs. Only recovery reads the manifest, so it lands here.
 5. **Master mode:** the start id, the registration retry and the batched republish.
 
 ## Validation and acceptance
@@ -571,7 +610,7 @@ end-to-end runs.
 | Records without a CRC | Dropped at recovery. With recovery on, every new record has a CRC |
 | `ssd.recover=1` with `verify_crc=0` | The server fails to start, and the error names both settings |
 | EIO on a header read. EIO on a value read | Segment untouched, recovered next start. Value read fails, key kept |
-| `Evict` from a surviving segment, or `Remove`, then restart | Key absent |
+| `Evict` from a surviving segment, or `BatchRemove`, then restart | Option A: the key comes back and reads correct bytes. Option B: the key is absent |
 | Manifest check fails. Drive added, missing or foreign. List reordered | Every drive discarded with that reason. A reordered list recovers |
 | `ssd.recover=0`. A second server on the directory | Discarded without a scan. The second server fails to start |
 | Embedded: worker restart, clean and SIGKILL | As in standalone mode, for that worker's keys |
@@ -585,12 +624,14 @@ end-to-end runs.
 | Question | Proposed answer |
 |---|---|
 | When does `ssd.recover` default to on? | Off until the matrix passes on two drive models |
-| Should a CRC failure decommit and unindex every key, not only recovered ones? | Yes. Today such a key stays owned and fails every read (`ssd_tier.cpp:656-657`) |
+| Should a CRC failure drop every key, not only recovered ones? | Yes. Today such a key stays owned and fails every read (`ssd_tier.cpp:656-657`) |
+| Should removals last across a restart (option B), or may removed keys come back (option A)? | Option A, unless a caller needs removals to last. See Removal across a restart |
 | What is the default `store_id`? | Empty, which matches only empty. Set it where a directory can move between deployments |
 
 ## Related work
 
-- [#755](https://github.com/ROCm/mori/issues/755): "A restart resurrects evicted keys".
+- [#755](https://github.com/ROCm/mori/issues/755): the file SSD tier never reclaimed space, and a
+  restart brought back evicted keys. Closed.
 - [#775]: the segment layout. It kept the log and its rescan on purpose.
 - [#540](https://github.com/ROCm/mori/issues/540): removed the option to skip the startup discard,
   because there was "no rebuild path yet".
