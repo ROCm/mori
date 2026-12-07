@@ -197,9 +197,16 @@ class BackingStore {
   // the bytes have landed when this returns. result[i]: block i was filled.
   virtual std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) = 0;
   // result[i]: keys[i] is stored under `space`. A hint: the store may drop a
-  // key before it is read.
+  // key before it is read. Changes nothing in the store: a fetch asks it and
+  // reads at once.
   virtual std::vector<bool> Contains(const std::string& space,
                                      const std::vector<std::string>& keys) = 0;
+  // Contains, for keys a caller may read later (a probe that reports what a
+  // fetch would find): the store may keep them for that read, as a lookup of
+  // its own clients does.
+  virtual std::vector<bool> Lookup(const std::string& space, const std::vector<std::string>& keys) {
+    return Contains(space, keys);
+  }
   // What the store's calls are waiting for right now, in a few words, for the
   // report of a call that does not come back. Must not block.
   virtual std::string Describe() { return {}; }

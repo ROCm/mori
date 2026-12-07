@@ -24,6 +24,13 @@ jobs:
     env:
       IMAGE: rocm/mori:manylinux-rocm${{ matrix.rocm }}
       MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64
+      # docker/Dockerfile.manylinux arguments for ROCm 7.2.4: the py3.10 lane's
+      # image, and the one both lanes build the cco device bitcode in.
+      ROCM_7_2_4_ARGS: >-
+        --build-arg ROCM_VERSION=7.2.4
+        --build-arg ROCM_REPO=https://repo.radeon.com/rocm/rhel8/7.2.4/main
+        --build-arg ROCM_GPG=https://repo.radeon.com/rocm/rocm.gpg.key
+        --build-arg "ROCM_PACKAGES=rocm-hip-runtime-devel rocm-smi-lib"
     strategy:
       fail-fast: false
       matrix:
@@ -35,14 +42,8 @@ jobs:
           # every night, and 10.1, the Dockerfile's default, for py3.12.
           - python: "3.10"
             rocm: "7.2.4"
-            rocm_build_args: >-
-              --build-arg ROCM_VERSION=7.2.4
-              --build-arg ROCM_REPO=https://repo.radeon.com/rocm/rhel8/7.2.4/main
-              --build-arg ROCM_GPG=https://repo.radeon.com/rocm/rocm.gpg.key
-              --build-arg "ROCM_PACKAGES=rocm-hip-runtime-devel rocm-smi-lib"
           - python: "3.12"
             rocm: "10.1"
-            rocm_build_args: ""
     steps:
       # Must precede Checkout: later steps run as root inside the CI container
       # and write build output into the mounted workspace. Cleanup chowns it
@@ -73,7 +74,28 @@ jobs:
             rm -rf /runner_temp/dist /runner_temp/dist-pypi || true
 
       - name: Build manylinux image
-        run: $CT build --network=host ${{ matrix.rocm_build_args }} -t $IMAGE -f docker/Dockerfile.manylinux .
+        run: $CT build --network=host ${{ matrix.rocm == '7.2.4' && env.ROCM_7_2_4_ARGS || '' }} -t $IMAGE -f docker/Dockerfile.manylinux .
+
+      # The wheels carry the cco device bitcode, so a machine without hipcc can
+      # still compile FlyDSL and Triton kernels. A bitcode can be read only by an
+      # LLVM at least as new as the one that wrote it, and both frameworks bundle
+      # their own (LLVM 23 and 24). So both lanes take it from the oldest ROCm,
+      # 7.2.4 (LLVM 22), not from the ROCm they build the wheel against; for the
+      # py3.10 lane this image is the one just built. setup.py keeps a build it
+      # finds in python/mori/cco/device/aot (MORI_CCO_AOT_ARCHS below).
+      - name: Build cco device bitcode (ROCm 7.2.4)
+        env:
+          BITCODE_IMAGE: rocm/mori:manylinux-rocm7.2.4
+        run: |
+          $CT build --network=host ${{ env.ROCM_7_2_4_ARGS }} \
+            -t $BITCODE_IMAGE -f docker/Dockerfile.manylinux .
+          $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE -w $GITHUB_WORKSPACE \
+            $BITCODE_IMAGE bash -c "
+              set -e
+              rm -rf python/mori/cco/device/aot
+              PYTHON=/opt/python/cp310-cp310/bin/python \
+                bash tools/build_cco_bitcode.sh --arch gfx942 gfx950 gfx1250
+            "
 
       - name: Build wheels
         run: |
@@ -98,6 +120,10 @@ jobs:
               # the MI300X_MLX test runners (gfx942). No runner has gfx1250, but the
               # published wheels need its ahead-of-time code (UMBP's gather kernel).
               export MORI_GPU_ARCHS='gfx942;gfx950;gfx1250'
+
+              # Ship the bitcode built above; setup.py fails the build if the
+              # one in the tree is not for these sources.
+              export MORI_CCO_AOT_ARCHS='gfx942;gfx950;gfx1250'
 
               # The script's auditwheel repair tags each wheel manylinux_2_28 and
               # fails the build if it needs a newer glibc or libstdc++.
@@ -126,6 +152,7 @@ jobs:
           $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE \
             -v ${{ runner.temp }}/dist:/tmp/dist \
             -v ${{ runner.temp }}/dist-pypi:/tmp/dist-pypi -w $GITHUB_WORKSPACE \
+            -e MORI_CCO_AOT_ARCHS='gfx942;gfx950;gfx1250' \
             $IMAGE bash -c "
               set -e
               for whl in /tmp/dist/*.whl /tmp/dist-pypi/*.whl; do
@@ -859,7 +886,9 @@ jobs:
           PORT=29240
           for CASE in "v2 128" "v2 4096" "v2_ll 128" "auto 128" \
                       "v2 4096 -- --active-qp-counts 1,2,4,8" \
-                      "v2_ll 128 -- --active-qp-counts 1,2,4,8"; do
+                      "v2_ll 128 -- --active-qp-counts 1,2,4,8" \
+                      "v2 128 -- --routing dropped" "v2_ll 128 -- --routing dropped" \
+                      "v2_ll 128 --dtype fp8_e4m3 --combine-dtype bf16 -- --routing dropped"; do
             set -- $CASE; KERNEL=$1; TOKENS=$2; shift 2; EXTRA="$*"
             echo "=== cco test kernel=$KERNEL max-tokens=$TOKENS $EXTRA port=$PORT ==="
             NODE2_CMD=(

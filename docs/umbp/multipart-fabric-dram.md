@@ -62,7 +62,9 @@ schema; older services cannot silently ignore identities.
 
 Install matching Python, native L1, MORI-IO and kernel artifacts on both sides:
 `NATIVE_L1_FABRIC_VERSION=3` and `NATIVE_L1_NAMED_LAYOUT_VERSION=1`.
-FABRIC v3 uses main's multipart Attach wire tags and is incompatible with v2.
+FABRIC v3 preserves current main's Attach tags (part 7, count 8, kind 9)
+and positional part arguments. Earlier integration snapshots used other
+wire tags; rebuild matching clients and services together.
 Stop admission, drain all copies, and finish owner Commits before Detach and
 allocation release. A failed registration with uncertain cleanup retains the
 owners; it must not discard their ownership records.

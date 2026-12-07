@@ -103,13 +103,25 @@ class ClientL1BackingStore final : public l1::BackingStore {
 
   std::vector<bool> Contains(const std::string& space,
                              const std::vector<std::string>& keys) override {
-    std::vector<std::string> store_keys;
-    store_keys.reserve(keys.size());
-    for (const std::string& key : keys) store_keys.push_back(L1StoreKey(space, key));
-    return client_->BatchExists(store_keys);
+    // A fetch reads at once: nothing to lease for.
+    return client_->BatchContains(StoreKeys(space, keys));
+  }
+
+  std::vector<bool> Lookup(const std::string& space,
+                           const std::vector<std::string>& keys) override {
+    // A probe: the fetch that may follow should still find the keys.
+    return client_->BatchExists(StoreKeys(space, keys));
   }
 
  private:
+  static std::vector<std::string> StoreKeys(const std::string& space,
+                                            const std::vector<std::string>& keys) {
+    std::vector<std::string> store_keys;
+    store_keys.reserve(keys.size());
+    for (const std::string& key : keys) store_keys.push_back(L1StoreKey(space, key));
+    return store_keys;
+  }
+
   // The blocks as the store's ranged calls take them: each block one object,
   // its fragments the object's ranges, end to end from offset 0.
   struct Ranges {

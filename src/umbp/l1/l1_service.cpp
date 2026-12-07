@@ -448,9 +448,9 @@ AttachResult L1Client::Attach(const std::string& pool_id, const std::string& gro
   request.set_bytes(bytes);
   request.set_external_handle(external.handle);
   request.set_external_offset(external.offset);
+  request.set_external_kind(external.kind);
   request.set_part(part.index);
   request.set_num_parts(part.count);
-  request.set_external_kind(external.kind);
   pb::AttachResponse response;
   // A long deadline: the server allocates and zero-fills the whole pool.
   grpc::ClientContext context;
@@ -537,8 +537,8 @@ AllocateResult L1Client::Allocate(const std::string& pool_id, uint32_t count, ui
   return result;
 }
 
-Status L1Client::Commit(const std::string& pool_id, uint64_t committed, uint32_t timeout_ms,
-                        uint32_t part) {
+Status L1Client::Commit(const std::string& pool_id, uint64_t committed, uint32_t part,
+                        uint32_t timeout_ms) {
   if (timeout_ms == 0) return Status::Error("commit timeout_ms must be positive");
   pb::CommitRequest request;
   request.set_pool_id(pool_id);

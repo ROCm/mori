@@ -344,12 +344,29 @@ class MediumBackend : public MetricSource {
   // keys picked by recency alone can leave every segment partly live.
   virtual bool OwnsEvictionOrder() const { return false; }
 
-  // Renew these keys' recency without reading them: a client looked them up to
-  // load next, or used them from a faster cache of its own.  Recency is the
+  // Renew these keys' recency without reading them: a client used them from a
+  // faster cache of its own, or (on a medium without Lease) looked them up to
+  // read next.  Recency is the
   // only thing that moves: no lease, no read.  Keys move in the order given, so
   // the last is the most recent.  Returns how many are held here, a duplicate
   // counted each time; a medium that keeps no order returns 0.
   virtual size_t Touch(const std::vector<std::string>& /*keys*/) { return 0; }
+
+  // Keep these keys from eviction until `ttl` from now, leaving their recency
+  // alone: a client looked them up and loads some of them next.  A medium that
+  // keeps no leases renews their recency instead.
+  // Return the keys actually found, in input order. Leasing backends must
+  // confirm presence and acquire the lease atomically against eviction.
+  virtual std::vector<bool> Lease(const std::vector<std::string>& keys,
+                                  std::chrono::milliseconds /*ttl*/) {
+    auto found = BatchContains(keys);
+    std::vector<std::string> held;
+    for (size_t i = 0; i < keys.size() && i < found.size(); ++i) {
+      if (found[i]) held.push_back(keys[i]);
+    }
+    Touch(held);
+    return found;
+  }
 
   // ---- observability ----
   //
@@ -378,8 +395,18 @@ class MediumBackend : public MetricSource {
   virtual std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>&) = 0;
   virtual std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>&) = 0;
 
-  // Idempotent: a slot already reaped or never seen still reports true.  False
-  // is reserved for a state not currently produced.
+  // Owner-pull copies must hold their destination beyond the pending TTL.
+  // Begin fails if the slot is gone, expired, or already being copied. Only
+  // Finish, called after the transfer has settled, may publish/free its pages.
+  // If completion is unknown, leave the hold in place (including on exception).
+  virtual bool BeginOwnerPull(uint64_t /*slot_id*/) { return false; }
+  virtual CommitResult FinishOwnerPull(uint64_t /*slot_id*/, const std::string& /*key*/,
+                                       bool /*copied*/) {
+    return {};
+  }
+
+  // Idempotent: a slot already reaped or never seen still reports true. False
+  // means an owner-pull copy still holds it; the pages have not been released.
   virtual std::vector<bool> BatchAbort(const std::vector<uint64_t>& slot_ids) = 0;
 
   // Look up keys and protect each hit from concurrent Evict: for the lease

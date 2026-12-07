@@ -64,7 +64,8 @@ pip install mpi4py "flydsl==0.4.0"
 
 After `pip install .` you do **not** need `PYTHONPATH` / `LD_LIBRARY_PATH` /
 `MORI_CCO_BC`: the shared libs are co-located in `site-packages/mori/` (RUNPATH
-`$ORIGIN`) and the FlyDSL device bitcode is JIT-compiled on first use.
+`$ORIGIN`) and the device bitcode is built on first use (or ahead of time with
+`python -m mori.cco.device.aot`).
 
 The only env var needed at run time is the RDMA interface:
 
@@ -168,7 +169,7 @@ node; LSA examples (02, 04, 05) ignore it. Each example prints `SUCCESS` on pass
 
 ## 3. Run the Triton example
 
-The Triton integration links `libmori_cco_device.bc` with code object version 5
+The Triton integration links `libmori_cco_device.bc` and its NIC parameters
 and passes `DevCommHandle.ptr` / `RegisteredWindow.handle` into the kernel.
 
 ```bash

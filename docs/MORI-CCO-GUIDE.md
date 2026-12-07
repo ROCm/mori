@@ -149,7 +149,7 @@ every rank calls it, in the same order. Common fields:
 | `gda_signal_count` | # of GDA signal slots (completion signalling) |
 | `gda_counter_count` | # of GDA counter slots |
 | `lsa_barrier_count` | # of intra-node (LSA) barriers |
-| `sdma_queue_count` | # of SDMA queues per peer. 0 (the default) creates none; SDMA also needs `MORI_ENABLE_SDMA=1`. The first device communicator on a communicator that asks for queues fixes the count |
+| `sdma_queue_count` | # of SDMA queues per peer. 0 (the default) creates none; SDMA also needs `MORI_ENABLE_SDMA=1`. The first device communicator on a communicator that asks for queues fixes the count. On gfx942/gfx950, with 2 or more queues the second queue of a peer link goes to the link's odd SDMA engine, see [§9](#9-environment-variables) |
 
 The NICs are opened only when a peer needs RDMA. That happens at communicator
 creation when some peers are outside the LSA team, or at the first device
@@ -218,20 +218,19 @@ CCO IR lets a FlyDSL or Triton kernel call the CCO device API from inside the ke
 ```
 CCO_DEVICE_FUNCTIONS (one scalar ABI table, mori.cco.device)
   ├─ FlyDSL: mori.cco.device.flydsl   (DevComm / Window / Gda / Sdma handles)
-  │    └─ bitcode, code object v6
   └─ Triton: mori.ir.triton.cco       (DevComm / Window / Gda / Sdma namespaces)
-       └─ bitcode, code object v5
-            └─ libmori_cco_device.bc  (src/cco/device/cco_device_wrapper.cpp)
-                 └─ ccoGda<P, Mode>::put<...>() / ccoSdma::put<...>() / LSA pointers
+       └─ libmori_cco_device.bc + nic_<name>.ll  (src/cco/device/cco_device_wrapper.cpp)
+            └─ ccoGda<P, Mode>::put<...>() / ccoSdma::put<...>() / LSA pointers
 ```
 
 | Component | Role |
 |-----------|------|
-| `libmori_cco_device.bc` | LLVM bitcode with the `extern "C"` CCO device wrappers. Built per GPU arch, NIC and code object version |
-| `mori.cco.device.find_cco_bitcode(cov)` | Locate the bitcode (see below) |
+| `libmori_cco_device.bc` | LLVM bitcode with the `extern "C"` CCO device wrappers. One per GPU arch, for every NIC and both code object versions |
+| `nic_<mlx5\|bnxt\|ionic\|ionic_ccqe>.ll` | The NIC parameters of the bitcode, linked right after it (see below) |
+| `mori.cco.device.find_cco_link_libs()` | Locate both, in link order (see below) |
 | `mori.cco.device.CCO_DEVICE_FUNCTIONS` | ABI metadata for the wrappers, shared by both frameworks |
 | `mori.cco.device.flydsl` | FlyDSL bindings |
-| `mori.ir.triton.cco` | Triton bindings. `get_extern_libs()` returns the `extern_libs` dict |
+| `mori.ir.triton.cco` | Triton bindings. `get_extern_libs()` returns the `extern_libs` dict; `get_extern_libs(arch)` for a kernel Triton compiles for another arch than this machine's GPU |
 
 Each template axis (coop scope, thread mode, signal action, doorbell mode) is a separate `extern "C"` symbol. The framework picks the symbol at trace time, so the kernel makes one direct call and pays no dispatch cost.
 
@@ -243,15 +242,53 @@ Each template axis (coop scope, thread mode, signal action, doorbell mode) is a 
 | **GDA** (RDMA) | Device ops: `put`, `put_value`, `get`, `signal`, `wait_signal`, `flush`, `flush_async` and `wait`. Peers are world ranks, or GDA-team indices with `team=Team.GDA` |
 | **SDMA** (copy engine) | `put` and `get` on windows or resolved pointers, with signals, `wait_signal` and `quiet`. Peers are LSA ranks |
 
-#### Locate the bitcode
+#### The bitcode and its NIC parameters
 
-`find_cco_bitcode()` resolves in this order:
+The NIC provider and ionic CCQE are not compiled into the bitcode. They are two constants it leaves undefined, and a small text module defines them. A kernel links both, the bitcode first:
 
-1. `MORI_CCO_BC`: an explicit path
-2. JIT compile for the current GPU and NIC (cached in `~/.mori/jit`), unless `MORI_DISABLE_JIT` is set
-3. A prebuilt file next to the package, in `<repo>/lib` or in `<repo>/build*/lib`. To build one, run `bash tools/build_cco_bitcode.sh`
+```
+libmori_cco_device.bc   nic_<mlx5|bnxt|ionic|ionic_ccqe>.ll
+```
 
-FlyDSL uses code object version 6. Triton uses version 5. The bindings pick the right one.
+The kernel compiler then folds the wrappers down to the one provider, so the kernel is the same as with a bitcode built for that NIC. `find_cco_link_libs()` returns both paths. Only the GDA wrappers read the parameters, so the FlyDSL and Triton bindings link the second file only for a kernel that calls one. A kernel of the LSA and SDMA wrappers links the bitcode alone and is the same for every NIC; a kernel that links `nic_<name>.ll` is that NIC's. A kernel cache keyed on what the kernel links therefore needs nothing else. Leaving the parameters out of a GDA kernel is a link error (`undefined symbol: __mori_cco_gda_provider`), never a kernel for the wrong NIC.
+
+The parameter module is chosen when the kernel is compiled. By default it is the one this machine's host side uses. To compile kernels that run on another machine, name it:
+
+```bash
+MORI_CCO_NIC=ionic_ccqe    # or mlx5, bnxt, ionic
+```
+
+`MORI_CCO_NIC` selects only this file. It does not change what the host side or any other kernel detects, so a kernel compiled with a value that does not match the machine it runs on hangs.
+
+The bitcode is that of the arch the kernel is compiled for. The FlyDSL binding takes it from FlyDSL (`ARCH`, else `FLYDSL_GPU_ARCH`, else this machine's GPU), so kernels compiled for several archs in one process each link their own. Other callers name it: `find_cco_link_libs(arch)`. With `build=False` the lookup never compiles and raises if no build exists.
+
+#### Build the bitcode ahead of time
+
+```bash
+python -m mori.cco.device.aot --arch gfx942 gfx950 gfx1250
+```
+
+This needs hipcc and no GPU or NIC, so it runs where an image is built. It writes into the installed package; with `--out DIR`, set `MORI_CCO_AOT_DIR=DIR` at run time. One bitcode is about 2.8 MB. `bash tools/build_cco_bitcode.sh` takes the same arguments and runs from a checkout, before mori is installed.
+
+The bitcode always holds the SDMA wrappers. Whether they can run depends on the host library: one built with `BUILD_CCO_SDMA=OFF` reports no SDMA queues.
+
+To ship it in a wheel, name the archs when the wheel is built:
+
+```bash
+MORI_CCO_AOT_ARCHS='gfx942;gfx950;gfx1250' pip wheel --no-deps .
+```
+
+A bitcode can be read only by an LLVM at least as new as the one that wrote it, and FlyDSL and Triton each bundle their own. So build it with the oldest ROCm in use: `MORI_CCO_AOT_ROCM_PATH` (or `--rocm-path`) names the ROCm whose hipcc compiles it, by default the one building the wheel. Each build records its toolchain in `toolchain.txt`, written last: a named toolchain keeps an existing build only if it made it, and a build missing a file is made again.
+
+A build already in `python/mori/cco/device/aot` for the same sources is kept, so the bitcode can also be made once with that ROCm and dropped into each wheel build. The wheel ships that directory as it is: a build of other sources or archs found there fails the wheel build. A wheel built without `MORI_CCO_AOT_ARCHS` ships none.
+
+It is the build that otherwise runs on first use. Both write `<root>/<arch>/<key>/`, where the key covers the sources the wrapper includes and the compile flags. `find_cco_link_libs()` resolves in this order:
+
+1. `MORI_CCO_BC`: an explicit bitcode. Its `nic_*.ll` are looked up next to it; a bitcode built for one NIC is linked alone
+2. A build made ahead of time: `MORI_CCO_AOT_DIR`, then the `aot` directory of the package. This needs no compiler
+3. The JIT cache (`~/.mori/jit`), building there on a miss unless `MORI_DISABLE_JIT` is set
+
+Steps 2 and 3 take only a build whose key matches the installed sources. There is no unkeyed fallback: a bitcode of other sources does not fail to link, it corrupts memory.
 
 #### Host setup
 
@@ -396,6 +433,17 @@ ccoCommDestroy(comm);
 | `MORI_IGNORE_CPU_AFFINITY` | `1` skips the CPU bind done at communicator creation, leaving placement to an outer `numactl`/`torchrun` |
 | `MORI_CPU_AFFINITY_NO_SPLIT` | `1` binds to the whole NUMA node instead of this rank's own slice of it |
 | `MORI_CCO_DISABLE_PROXY`, `MORI_CCO_PROXY_CPUS` | ccoProxy; see [§10](#10-ccoproxy-host-proxy-rdma) |
+| `MORI_FLUSH_L2_ON_UNCACHED_FREE` | `1` writes back and invalidates the owning GPU's L2 before uncached window memory is released, on gfx942/gfx950. There an uncached window is cached in L2 on its own GPU, and nothing else cleans the L2 when memory is freed, so a stale line can later be written over whatever reuses the memory. Each release takes about 0.13 ms and keeps a code object (2 MB of VRAM) loaded; past 8 of them, each release also unloads the oldest (about 1.5 ms). Also flushes before a communicator frees its GPU-side RDMA rings. Partition modes where several GPUs share a memory partition are not covered. Off by default. See known issue 6 in `.claude/skills/known-issues` |
+| `MORI_SDMA_ALIGN_DEVICE_DOORBELL` | `1` lets a peer link use the odd SDMA engine on an amdgpu driver without `ee1379e6d7da`, on gfx942/gfx950. There a kernel cannot ring the first four queues of an odd engine; with `1`, MORI holds those queues while the link is built so the link gets one that works. Unset, the link stays on the even engine. A driver with the fix needs no variable. See the SDMA note below |
+
+**SDMA and the odd engines (gfx942/gfx950).** On a bare-metal 8-GPU node a peer link has one
+even SDMA engine, and with `sdma_queue_count >= 2` its second queue goes to the odd sibling engine, so small packets
+move up to 1.85x faster (about 1.1x from 7 KB up, where the xGMI link is the limit). A GPU
+kernel can ring a queue only if its doorbell write reaches the queue's own engine. A driver
+with amdkfd commit `ee1379e6d7da` guarantees that for every queue. Without it, the first four
+queues of an odd engine are not ringable from a kernel, and MORI keeps the channel on the
+even engine unless `MORI_SDMA_ALIGN_DEVICE_DOORBELL=1`. With a count of 1 the odd engine is
+never used. `build/examples/sdma_odd_engine` checks each queue of a node.
 
 Communicator creation (`ccoCommCreate`) pins the calling thread to the CPUs
 local to its current HIP device before the bootstrap and any worker thread, so

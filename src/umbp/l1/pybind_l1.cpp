@@ -72,7 +72,7 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           "attach",
           [](L1Client& client, const std::string& pool_id, const std::string& group, int device,
              uint64_t bytes, const py::bytes& external_handle, uint64_t external_offset,
-             const std::string& external_kind, uint32_t part, uint32_t num_parts) {
+             uint32_t part, uint32_t num_parts, const std::string& external_kind) {
             ExternalMemory external{std::string(external_handle), external_offset, external_kind};
             const PartSpec spec{part, num_parts};
             AttachResult result;
@@ -86,14 +86,14 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           },
           py::arg("pool_id"), py::arg("group"), py::arg("device"), py::arg("bytes"),
           py::arg("external_handle") = py::bytes(), py::arg("external_offset") = 0,
-          py::arg("external_kind") = "", py::kw_only(), py::arg("part") = 0,
-          py::arg("num_parts") = 1,
+          py::arg("part") = 0, py::arg("num_parts") = 1, py::arg("external_kind") = "",
           "Create or re-attach a pool. Returns (handle_kind, handle, bytes, created). With "
           "`external_handle` (a hip_ipc handle of the caller's allocation; on the host test "
           "server, its 8-byte address) the pool adopts that memory at `external_offset` "
-          "instead of allocating: the server neither zeroes nor frees it. FABRIC callers "
-          "pass external_kind='hip_fabric' and an export_fabric_memory descriptor. With "
-          "`num_parts` > 1 this is part `part` of a pool sharing one slot table.")
+          "instead of allocating: the server neither zeroes nor frees it. With `num_parts` > 1 "
+          "this is part `part` of a pool over several allocations that share one slot table. "
+          "FABRIC callers pass external_kind='hip_fabric' and an "
+          "export_fabric_memory descriptor; multipart FABRIC supports named layouts.")
       .def(
           "bind_layout",
           [](L1Client& client, const std::string& pool_id, uint32_t num_slots,
@@ -177,17 +177,17 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           "Slots published or released stay unsettled until commit(stamp or later).")
       .def(
           "commit",
-          [](L1Client& client, const std::string& pool_id, uint64_t committed, uint32_t timeout_ms,
-             uint32_t part) {
+          [](L1Client& client, const std::string& pool_id, uint64_t committed, uint32_t part,
+             uint32_t timeout_ms) {
             Status status;
             {
               py::gil_scoped_release release;
-              status = client.Commit(pool_id, committed, timeout_ms, part);
+              status = client.Commit(pool_id, committed, part, timeout_ms);
             }
             Check(status);
           },
-          py::arg("pool_id"), py::arg("committed"), py::arg("timeout_ms") = 120000, py::kw_only(),
-          py::arg("part") = 0,
+          py::arg("pool_id"), py::arg("committed"), py::arg("part") = 0,
+          py::arg("timeout_ms") = 120000,
           "The device of part `part` has finished every write before `committed`. "
           "timeout_ms bounds RPC waiting; a timeout does not establish cancellation or drain.")
       .def(

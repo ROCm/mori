@@ -41,9 +41,11 @@ tenants because a descriptor holder controls its own mappings.
 
 GPU ordinals and visibility must match between each worker and its service.
 Install matching MORI Python and native packages on all workers and services
-(`NATIVE_L1_FABRIC_VERSION=3`). Version 3 aligns multipart Attach wire tags
-with main; rebuild both clients and services together. Older v2 runtimes are
-not compatible with this integration.
+(`NATIVE_L1_FABRIC_VERSION=3`, named-layout API v1). Attach preserves main's
+`part` / `num_parts` fields 7 / 8 and `external_kind` field 9; Python Attach
+and Commit preserve main's positional part arguments. Pass `external_kind`
+and `timeout_ms` by keyword. Rebuild both clients and services together for
+multipart/named layouts; the earlier integration snapshots use different tags.
 The worker also requires the MORI-IO allocator and PyTorch MemPool support.
 Only arenas allocated through MORI-IO `FabricMalloc` / `make_fabric_mem_pool`
 are supported: one exportable allocation handle mapped at offset zero.

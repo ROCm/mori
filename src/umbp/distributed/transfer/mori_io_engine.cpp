@@ -183,9 +183,9 @@ bool MoriIoEngine::Init() {
     host_views_api_.required = strict;
   }
   if (strict) {
-    // No RDMA backend and so no bounce pool: an endpoint is fabric or nothing.
-    bounce_size_ = 0;
+    // No RDMA backend and so no loopback or bounce pool.
     local_loopback_ = false;
+    bounce_size_ = 0;
     MORI_UMBP_INFO("[MoriIoEngine] initialized key={} mode=fabric_strict host_view_device={}",
                    local_engine_key_, host_view_device_);
     return true;
@@ -614,9 +614,9 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
       : local_key_(local_key),
         bounce_size_(bounce_size),
         bounce_ref_(bounce_ref),
-        local_loopback_(local_loopback),
         fabric_strict_(fabric_strict),
-        host_views_(host_views) {}
+        host_views_(host_views),
+        local_loopback_(local_loopback) {}
 
   void Add(const TransferItem& item) override {
     if (item.size == 0) return;
@@ -768,10 +768,10 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
   const std::string& local_key_;
   const uint64_t bounce_size_;
   const TransferRef& bounce_ref_;
-  const bool local_loopback_;
   const bool fabric_strict_;
   const HostFabricViews* const host_views_;
   std::shared_ptr<const HostFabricView> last_view_;
+  const bool local_loopback_;
   TransferPlanSet out_;
   std::unordered_map<PairKey, std::vector<size_t>, PairKeyHash> pair_to_plans_;
   std::unordered_map<PairKey, std::vector<size_t>, PairKeyHash> bounce_to_plans_;

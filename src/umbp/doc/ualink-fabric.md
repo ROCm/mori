@@ -102,7 +102,7 @@ umbp_ualink_direct_driver --role reader --master TRAY_A:50091 --advertise TRAY_B
 reads them back; `--memory hbm|fabric-hbm|host` picks the caller's memory.
 Every run compares every byte.
 
-Measured on two trays in one vPOD, `fabric_strict`, 1 GiB per call,
+Measured on two MI455X trays in one vPOD, `fabric_strict`, 1 GiB per call,
 end to end including the control RPCs:
 
 | Operation | Path | p50 per call | GB/s |

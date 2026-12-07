@@ -109,6 +109,7 @@ class RealPoolPlatform final : public PoolPlatform {
         return hbm_observer->HostRegionDevicePiece(ptr, device, out);
       });
       peers = rdma.get();
+      io_engine_ = rdma.get();
       // Only yield the pair if the loopback really came up: Init() clears the
       // flag when the engine cannot register itself.
       hbm_observer->YieldRegisteredHostGpuPairs(rdma->LocalLoopback(),

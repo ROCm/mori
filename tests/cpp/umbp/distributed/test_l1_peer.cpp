@@ -66,6 +66,7 @@ class TestMemory final : public MemoryApi {
   void Free(int, void*, uint64_t) override { ADD_FAILURE() << "externally owned allocation freed"; }
   bool Import(int, const std::string& handle, uint64_t offset, void** base, void** mapped,
               std::string* error) override {
+    if (on_import) on_import();
     if (fail_import || directory_->count(handle) == 0) {
       *error = "injected import failure";
       return false;
@@ -97,6 +98,7 @@ class TestMemory final : public MemoryApi {
   CopyOutcome outcome{true, true, {}};
   std::vector<Fragment> last_fragments;
   std::function<void()> on_copy;
+  std::function<void()> on_import;
   std::function<void(int, void*)> on_unimport;
 
  private:
@@ -144,6 +146,9 @@ class LoopPeer final : public PeerApi {
 class L1PeerTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    // PoolManager now starts a watchdog. Re-exec death tests instead of
+    // inheriting its condition variables from a multithreaded parent.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
     directory = std::make_shared<Directory>();
     source_api = std::make_shared<TestMemory>(directory);
     dest_api = std::make_shared<TestMemory>(directory);
@@ -316,6 +321,38 @@ TEST_F(L1PeerTest, RemoteHbmPrecedesStoreAndStoreFillsTheRemainingPrefix) {
 }
 
 class L1PeerRunTest : public L1PeerTest, public ::testing::WithParamInterface<std::string> {};
+
+TEST_F(L1PeerTest, DisabledPeerSourcesDoNotDiscoverOrGrantRemoteReads) {
+  Publish(*source, "src", {"a"});
+  dest->SetPeerSource(false);
+  EXPECT_EQ(Probe({"a"}).available, 0u);
+  EXPECT_EQ(dest->Fetch("dst", {"a"}, Destinations(1)).copied_slots, 0u);
+  EXPECT_EQ(peer->probes, 0);
+  EXPECT_EQ(peer->acquires, 0);
+  source->SetPeerSource(false);
+  EXPECT_EQ(source->Probe("g", {"a"}, {16, 4}).available, 0u);
+  const auto request = Read();
+  EXPECT_EQ(source->AcquireRead(request).available, 0u);
+  EXPECT_TRUE(source->ReleaseRead(request.operation_id, source->Incarnation(), true).ok);
+}
+
+TEST_F(L1PeerTest, DetachCannotAcknowledgeWhileAnInitialPartIsImporting) {
+  std::promise<void> entered, resume;
+  auto proceed = resume.get_future().share();
+  source_api->on_import = [&] {
+    entered.set_value();
+    proceed.wait();
+  };
+  auto attaching = std::async(std::launch::async, [&] {
+    return source->Attach("pending", "g", 1, arena_bytes, {handles["src"], 0, "hip_fabric"});
+  });
+  entered.get_future().wait();
+  EXPECT_FALSE(source->Detach("pending").ok);
+  resume.set_value();
+  ASSERT_TRUE(attaching.get().status.ok);
+  source_api->on_import = {};
+  EXPECT_TRUE(source->Detach("pending").ok);
+}
 
 TEST_P(L1PeerRunTest, CoalescesOnlyValidatedContiguousRangesInOneDescriptor) {
   const auto& mode = GetParam();
@@ -1002,6 +1039,111 @@ TEST_F(L1PeerTest, MultipartFailureNeverPublishesPartiallyCopiedSlots) {
   EXPECT_TRUE(source->Detach("src").ok);
   EXPECT_TRUE(dest->Detach("dst").ok);
 }
+void RunOnce(std::function<void()>& hook) {
+  auto action = std::move(hook);
+  hook = {};
+  if (action) std::async(std::launch::async, std::move(action)).get();
+}
+
+class CallbackStore final : public BackingStore {
+ public:
+  bool AddMemory(void*, uint64_t, int, std::string*, const ExternalMemory* = nullptr) override {
+    return true;
+  }
+  void RemoveMemory(void*) override {}
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+    for (const auto& block : blocks)
+      for (const auto& fragment : block.fragments) {
+        const auto* bytes = static_cast<const unsigned char*>(fragment.address);
+        written.insert(written.end(), bytes, bytes + fragment.bytes);
+      }
+    RunOnce(on_write);
+    return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), false);
+  }
+  std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
+    RunOnce(on_lookup);
+    return std::vector<bool>(keys.size(), false);
+  }
+  std::function<void()> on_lookup, on_write;
+  std::vector<unsigned char> written;
+};
+
+class L1QuarantineWindowTest : public L1PeerTest,
+                               public ::testing::WithParamInterface<std::string> {};
+
+TEST_P(L1QuarantineWindowTest, RejectsWorkWhenAnotherFetchQuarantinesThePool) {
+  const auto mode = GetParam();
+  // Unknown completion intentionally retains allocations and grants until process exit.
+  EXPECT_EXIT(([&] {
+                const bool lookup = mode == "StoreProbe" || mode == "StoreFetch";
+                const bool writeback = mode == "WriteBack";
+                const bool probe = mode == "StoreProbe" || mode == "PeerProbe";
+                auto store = std::make_shared<CallbackStore>();
+                if (lookup || writeback) {
+                  ASSERT_TRUE(dest->Detach("dst").ok);
+                  dest->SetBackingStore(store);
+                  Attach(*dest, "dst", 2);
+                }
+                Publish(*source, "src", {"remote"});
+                const auto other = Destinations(1);
+                auto options = writeback ? FetchOptions{} : Destinations(2);
+                options.probe_only = probe;
+                if (lookup) {
+                  Attach(*dest, "local", 3);
+                  Publish(*dest, probe ? "dst" : "local", {"local"});
+                }
+                if (writeback) {
+                  std::vector<std::string> keys;
+                  for (uint32_t i = 0; i < kSlots - 1; ++i) keys.push_back(std::to_string(i));
+                  for (auto slot : Publish(*dest, "dst", keys))
+                    ASSERT_TRUE(dest->Apply("dst", {{OpKind::kRelease, slot, ""}}).ok);
+                }
+                int copies_before_quarantine = 0;
+                std::function<void()> quarantine = [&] {
+                  copies_before_quarantine = dest_api->copies;
+                  dest_api->outcome = {false, false, "injected unknown completion"};
+                  EXPECT_TRUE(dest->Fetch("dst", {"remote"}, other).completion_unknown);
+                  EXPECT_FALSE(dest->Allocate("dst", 1).status.ok);
+                  dest_api->outcome = {true, true, {}};
+                };
+                if (lookup)
+                  store->on_lookup = std::move(quarantine);
+                else if (writeback)
+                  store->on_write = std::move(quarantine);
+                else
+                  peer->on_probe = [&] { RunOnce(quarantine); };
+                if (writeback) {
+                  const auto result = dest->Allocate("dst", 1);
+                  EXPECT_FALSE(result.status.ok);
+                  EXPECT_EQ(result.evicted_keys, (std::vector<std::string>{"0"}));
+                  EXPECT_EQ(store->written, (std::vector<unsigned char>(20, 11)));
+                } else {
+                  const auto result =
+                      dest->Fetch("dst",
+                                  lookup ? std::vector<std::string>{"local", "missing"}
+                                         : std::vector<std::string>{"remote"},
+                                  options);
+                  EXPECT_FALSE(result.status.ok);
+                  EXPECT_TRUE(result.slots.empty());
+                  EXPECT_EQ(result.available, 0u);
+                }
+                // HBM prefixes may be copied before the later DRAM lookup.
+                // No call may copy after that lookup quarantines the pool.
+                EXPECT_EQ(dest_api->copies, copies_before_quarantine + 1);
+                EXPECT_EQ(peer->acquires, 1);
+                EXPECT_EQ(peer->releases, 0);  // Its unconfirmed grant must stay pinned.
+                EXPECT_FALSE(dest->Detach("dst").ok);
+                _exit(::testing::Test::HasFailure() ? 1 : 0);
+              }()),
+              ::testing::ExitedWithCode(0), "");
+}
+INSTANTIATE_TEST_SUITE_P(UnlockedCalls, L1QuarantineWindowTest,
+                         ::testing::Values("StoreProbe", "StoreFetch", "PeerProbe", "PeerFetch",
+                                           "WriteBack"),
+                         [](const auto& info) { return info.param; });
 
 }  // namespace
 }  // namespace mori::umbp::l1

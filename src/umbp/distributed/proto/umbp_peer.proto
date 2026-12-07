@@ -24,13 +24,13 @@ service UMBPPeer {
   rpc BatchCommitSlots  (BatchCommitSlotsRequest)   returns (BatchCommitSlotsResponse);
   rpc BatchAbortSlots   (BatchAbortSlotsRequest)    returns (BatchAbortSlotsResponse);
   rpc BatchResolveKeys  (BatchResolveKeysRequest)   returns (BatchResolveKeysResponse);
-  // Check-after-read for remote readers: a reader that copied bytes out of a
-  // resolved key asks whether that copy was still the key's when it finished.
-  rpc ValidateReads     (ValidateReadsRequest)      returns (ValidateReadsResponse);
   // Owner push: this peer's GPU copies the requested ranges straight into the
   // reader's fabric-exportable HBM. The one-hop way to read a host-resident
   // tier over a UALink fabric, which cannot name host memory.
   rpc BatchPushKeys     (BatchPushKeysRequest)      returns (BatchPushKeysResponse);
+  // Check-after-read for remote readers: a reader that copied bytes out of a
+  // resolved key asks whether that copy was still the key's when it finished.
+  rpc ValidateReads     (ValidateReadsRequest)      returns (ValidateReadsResponse);
 }
 
 // ============================================================

@@ -34,6 +34,7 @@
 #include <map>
 #include <random>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -315,7 +316,40 @@ bool MemoryApi::CopyBatch(int dst_device, const std::vector<Fragment>& fragments
 std::shared_ptr<MemoryApi> MakeHipMemoryApi() { return std::make_shared<HipMemoryApi>(); }
 std::shared_ptr<MemoryApi> MakeHostMemoryApi() { return std::make_shared<HostMemoryApi>(); }
 
+CopyOutcome MemoryApi::CopyBatchTracked(int device, const std::vector<Fragment>& fragments) {
+  std::string error;
+  if (CopyBatch(device, fragments, &error)) return {true, true, {}};
+  // CopyBatch can fail after earlier submissions. A successful drain, not the
+  // error itself, is what authorizes the caller to release pins and reuse slots.
+  std::string drain_error;
+  const bool drained = Synchronize(device, &drain_error);
+  if (!drained) error += "; drain failed: " + drain_error;
+  return {false, drained, error};
+}
+
 namespace {
+
+CopyOutcome TryCopyBatch(MemoryApi& api, int device,
+                         const std::vector<MemoryApi::Fragment>& fragments) {
+  try {
+    return api.CopyBatchTracked(device, fragments);
+  } catch (const std::exception& e) {
+    return {false, false, e.what()};
+  } catch (...) {
+    return {false, false, "copy backend threw without a completion proof"};
+  }
+}
+
+Status TryUnimport(MemoryApi& api, int device, void* mapped) {
+  try {
+    api.Unimport(device, mapped);
+    return {};
+  } catch (const std::exception& e) {
+    return Status::Error(e.what());
+  } catch (...) {
+    return Status::Error("unmap failed without a completion acknowledgement");
+  }
+}
 
 uint32_t EnvCount(const char* name, uint32_t fallback) {
   const char* raw = std::getenv(name);
@@ -372,71 +406,6 @@ uint64_t HashUnits(uint64_t hash, uint64_t value) {
   return hash;
 }
 
-}  // namespace
-
-// A store call or a copy between pools, from its start to its return.
-class PoolManager::Flight {
- public:
-  Flight(PoolManager* manager, const char* what, const std::string& pool, size_t slots,
-         uint64_t bytes)
-      : manager_(manager), id_(manager->BeginFlight(what, pool, slots, bytes)) {}
-  ~Flight() { manager_->EndFlight(id_); }
-  Flight(const Flight&) = delete;
-  Flight& operator=(const Flight&) = delete;
-
- private:
-  PoolManager* const manager_;
-  const uint64_t id_;
-};
-
-class PoolManager::CallScope {
- public:
-  CallScope(PoolManager* manager, CallKind kind) : count_(manager->calls_[kind]) {
-    count_.fetch_add(1, std::memory_order_relaxed);
-  }
-  ~CallScope() { count_.fetch_sub(1, std::memory_order_relaxed); }
-  CallScope(const CallScope&) = delete;
-  CallScope& operator=(const CallScope&) = delete;
-
- private:
-  std::atomic<int>& count_;
-};
-
-CopyOutcome MemoryApi::CopyBatchTracked(int device, const std::vector<Fragment>& fragments) {
-  std::string error;
-  if (CopyBatch(device, fragments, &error)) return {true, true, {}};
-  // CopyBatch can fail after earlier submissions. A successful drain, not the
-  // error itself, is what authorizes the caller to release pins and reuse slots.
-  std::string drain_error;
-  const bool drained = Synchronize(device, &drain_error);
-  if (!drained) error += "; drain failed: " + drain_error;
-  return {false, drained, error};
-}
-
-namespace {
-
-CopyOutcome TryCopyBatch(MemoryApi& api, int device,
-                         const std::vector<MemoryApi::Fragment>& fragments) {
-  try {
-    return api.CopyBatchTracked(device, fragments);
-  } catch (const std::exception& e) {
-    return {false, false, e.what()};
-  } catch (...) {
-    return {false, false, "copy backend threw without a completion proof"};
-  }
-}
-
-Status TryUnimport(MemoryApi& api, int device, void* mapped) {
-  try {
-    api.Unimport(device, mapped);
-    return {};
-  } catch (const std::exception& e) {
-    return Status::Error(e.what());
-  } catch (...) {
-    return Status::Error("unmap failed without a completion acknowledgement");
-  }
-}
-
 std::string NewIncarnation() {
   std::random_device random;
   std::string id;
@@ -477,6 +446,34 @@ bool ValidPeerShape(const std::vector<std::string>& keys, const std::vector<uint
 }
 
 }  // namespace
+
+// A store call or a copy between pools, from its start to its return.
+class PoolManager::Flight {
+ public:
+  Flight(PoolManager* manager, const char* what, const std::string& pool, size_t slots,
+         uint64_t bytes)
+      : manager_(manager), id_(manager->BeginFlight(what, pool, slots, bytes)) {}
+  ~Flight() { manager_->EndFlight(id_); }
+  Flight(const Flight&) = delete;
+  Flight& operator=(const Flight&) = delete;
+
+ private:
+  PoolManager* const manager_;
+  const uint64_t id_;
+};
+
+class PoolManager::CallScope {
+ public:
+  CallScope(PoolManager* manager, CallKind kind) : count_(manager->calls_[kind]) {
+    count_.fetch_add(1, std::memory_order_relaxed);
+  }
+  ~CallScope() { count_.fetch_sub(1, std::memory_order_relaxed); }
+  CallScope(const CallScope&) = delete;
+  CallScope& operator=(const CallScope&) = delete;
+
+ private:
+  std::atomic<int>& count_;
+};
 
 PoolManager::PoolManager(std::shared_ptr<MemoryApi> api, std::function<Clock::time_point()> now)
     : api_(std::move(api)),
@@ -1793,6 +1790,7 @@ void PoolManager::UnindexLocked(Pool* pool, uint32_t slot) {
 }
 
 void PoolManager::ResetSlotsLocked(Pool* pool) {
+  pool->probe_hint = {};
   for (uint32_t slot = 0; slot < pool->slots.size(); ++slot) UnindexLocked(pool, slot);
   pool->lru = SlotList{};
   pool->kept = SlotList{};
@@ -1957,7 +1955,7 @@ Status PoolManager::WaitIdleLocked(std::unique_lock<std::mutex>& lock, const std
     return p == nullptr || p->serial != serial || p->quarantined || p->busy == 0;
   };
   bool ready = true;
-  if (original != nullptr && api_->SupportsFabric())
+  if (original != nullptr && original->parts.front().external_kind == "hip_fabric")
     ready = idle_.wait_for(lock, kPinnedWait, idle);
   else
     idle_.wait(lock, idle);  // Preserve the default IPC path's wait-for-idle contract.
@@ -2038,7 +2036,7 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
   // Attach of this id may have replaced the pool, or be allocating it, by the
   // time it returns: look again each time round.
   for (;;) {
-    if (attaching_.count(attach_key) != 0) {
+    if (attaching_.count(attach_key) != 0 || attaching_.count(pool_id) != 0) {
       result.status = Status::Error("pool " + pool_id + " is already being attached");
       return result;
     }
@@ -2063,9 +2061,9 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     }
     // Another shape under this id: the pool goes, every part of it. Its owner
     // restarted, and the other parts' memory went with the old process too.
-    attaching_.insert(attach_key);
+    attaching_.insert(pool_id);
     result.status = DestroyLocked(lock, existing);
-    attaching_.erase(attach_key);
+    attaching_.erase(pool_id);
     if (!result.status.ok) return result;
   }
   // The allocation zero-fills hundreds of GB; do it without the lock so pools
@@ -2168,14 +2166,6 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
   Pool* pool = FindLocked(pool_id);
   if (pool == nullptr) return Status::Error("unknown pool " + pool_id);
   if (pool->quarantined) return Status::Error("pool is quarantined");
-  if (pool->bound) {
-    if (part_index < pool->parts.size() && SameLayout(pool->parts[part_index].layout, layout))
-      return {};
-    Status idle = WaitIdleLocked(lock, pool_id, "bind layout");
-    if (!idle.ok) return idle;
-    pool = FindLocked(pool_id);
-    if (pool == nullptr) return Status::Error("pool was detached");
-  }
   const auto part_of = [&](Pool* p) -> Part* {
     return part_index < p->parts.size() && p->parts[part_index].attached ? &p->parts[part_index]
                                                                          : nullptr;
@@ -2184,6 +2174,14 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
   if (part == nullptr) {
     return Status::Error("pool " + pool_id + " has no part " + std::to_string(part_index) +
                          " attached");
+  }
+  if (part->bound && SameLayout(part->layout, layout)) return Status{};
+  if (pool->bound) {
+    Status idle = WaitIdleLocked(lock, pool_id, "bind layout");
+    if (!idle.ok) return idle;
+    pool = FindLocked(pool_id);
+    part = pool == nullptr ? nullptr : part_of(pool);
+    if (part == nullptr) return Status::Error("pool " + pool_id + " was detached");
   }
   std::vector<uint64_t> units;
   std::vector<std::pair<uint64_t, uint64_t>> spans;
@@ -2415,6 +2413,9 @@ AllocateResult PoolManager::Allocate(const std::string& pool_id, uint32_t count,
   }
   --pool->busy;
   idle_.notify_all();
+  if (pool->quarantined) {
+    result.status = Status::Error("pool " + pool_id + " was quarantined during allocation");
+  }
   return result;
 }
 
@@ -2561,7 +2562,6 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
 FetchResult PoolManager::FetchLocal(const std::string& pool_id,
                                     const std::vector<std::string>& keys,
                                     const FetchOptions& options, bool allow_store) {
-  CallScope in_call(this, kFetch);
   FetchResult result;
   std::unique_lock<std::mutex> lock(mutex_);
   Pool* pool = FindLocked(pool_id);
@@ -2590,9 +2590,9 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     if (holders == nullptr || !peer_source_) return nullptr;
     for (const Holder& h : *holders) {
       // Not this pool, and not a slot its owner may still be writing.
-      if (h.pool != pool && SameShape(*h.pool, *pool) && Readable(*h.pool, h.pool->slots[h.slot])) {
+      if (h.pool != pool && SameShape(*h.pool, *pool) && !h.pool->quarantined &&
+          h.pool->slots[h.slot].writers == 0 && Readable(*h.pool, h.pool->slots[h.slot]))
         return &h;
-      }
     }
     return nullptr;
   };
@@ -2612,7 +2612,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   StoreCall store_call = StoreCallLocked(pool);
   std::vector<char> in_store;
   uint64_t lookup_micros = 0;
-  const auto look_in_store = [&](bool local_counts) {
+  const auto look_in_store = [&](bool local_counts, bool probe) {
     std::vector<std::string> ask;
     std::vector<size_t> ask_index;
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -2626,7 +2626,9 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     std::vector<bool> found;
     {
       Flight flight(this, "store lookup", pool_id, ask.size(), 0);
-      found = store_call.store->Contains(store_call.space, ask);
+      // A probe reads later and may want the keys kept; a fetch reads now.
+      found = probe ? store_call.store->Lookup(store_call.space, ask)
+                    : store_call.store->Contains(store_call.space, ask);
     }
     lock.lock();
     lookup_micros = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2652,9 +2654,9 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
 
   if (options.probe_only) {
     if (allow_store && store_call.store != nullptr) {
-      look_in_store(/*local_counts=*/true);
+      look_in_store(/*local_counts=*/true, /*probe=*/true);
       if (!after_lookup()) {
-        result.status = Status::Error("pool " + pool_id + " was detached");
+        result.status = Status::Error("pool " + pool_id + " was detached or quarantined");
         return result;
       }
     }
@@ -2665,10 +2667,10 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     return result;
   }
   uint64_t settle_micros = 0;  // waiting for the destinations' owner to commit
-  if (into && options.dst_slots.size() < keys.size()) {
-    result.status = Status::Error("fetch into pool " + pool_id + ": fewer slots than keys");
-    return result;
-  }
+  const bool fabric = api_->SupportsFabric();
+  // Retain the allocation and its layout through the settle wait as well as
+  // the unlocked copy, including calls with only local hits or no copy steps.
+  ++pool->busy;
   if (into) {
     // A regranted slot may still have its owner's writes in flight. They land
     // within a forward or two, and the owner's next Commit says so: wait for
@@ -2687,6 +2689,8 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     });
     if (pool == nullptr || !pool->bound || pool->quarantined) {
       result.status = Status::Error("pool " + pool_id + " was detached");
+      if (pool != nullptr) --pool->busy;
+      idle_.notify_all();
       return result;
     }
     content = &pool->content_group->content;
@@ -2697,9 +2701,11 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   }
 
   if (allow_store && store_call.store != nullptr) {
-    look_in_store(/*local_counts=*/!into);
+    look_in_store(/*local_counts=*/!into, /*probe=*/false);
     if (!after_lookup()) {
-      result.status = Status::Error("pool " + pool_id + " was detached");
+      result.status = Status::Error("pool " + pool_id + " was detached or quarantined");
+      if (pool != nullptr) --pool->busy;
+      idle_.notify_all();
       return result;
     }
   }
@@ -2725,9 +2731,10 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     const std::string& key = keys[i];
     if (into) {
       const uint32_t dst = options.dst_slots[i];
-      if (dst >= pool->slots.size() || pool->slots[dst].state != SlotState::kHeld) {
+      if (dst >= pool->slots.size() || pool->slots[dst].state != SlotState::kHeld ||
+          (fabric && pool->slots[dst].content != nullptr)) {
         result.status = Status::Error("fetch into pool " + pool_id + ": slot " +
-                                      std::to_string(dst) + " is not held by its owner");
+                                      std::to_string(dst) + " is not a writable held slot");
         break;
       }
       Slot& target = pool->slots[dst];
@@ -2738,7 +2745,8 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       }
       const Holder* source = source_of(holders_of(key));
       if (source == nullptr && !held_by_store(i)) break;
-      if (!Fillable(*pool, pool->slots[dst])) {
+      if ((fabric && (pool->slots[dst].pins != 0 || pool->slots[dst].writers != 0)) ||
+          !Fillable(*pool, pool->slots[dst])) {
         // Allocate may regrant a slot before its owner's writes complete:
         // owner-local reuse is ordered on that stream, but this copy is not.
         // Stop at the landed prefix; the caller still holds every destination.
@@ -2760,7 +2768,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     }
     const Holders* holders = holders_of(key);
     const uint32_t local = local_of(holders);
-    if (local != kNoSlot) {
+    if (local != kNoSlot && pool->slots[local].writers == 0) {
       result.slots.push_back(local);
       continue;
     }
@@ -2783,16 +2791,16 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     result.slots.push_back(dst);
   }
 
-  // Copy without the lock. Pool pointers stay valid: each step holds `busy`
-  // on both of its pools, which Detach, Open and a re-bind wait to reach zero.
-  // A call with nothing to copy holds no `busy`, so it keeps the lock: without
-  // it this pool could be detached, or re-opened with this call's pins out.
+  // Copy without the lock. The call retains the destination and each step
+  // retains its source, so Detach, Open and re-bind wait for completion.
+  // Keep the lock when there is nothing to copy.
   const bool copying = !steps.empty();
   if (copying) lock.unlock();
   const auto started = std::chrono::steady_clock::now();
   std::vector<bool> copied(steps.size(), false);
+  bool failed = false;
   std::string copy_error;
-  // Part p of the source slots to part p of the destination slots.
+  // Logical fields map to the destination parts, independently of the source partition.
   const size_t num_parts = pool->parts.size();
   std::vector<std::vector<MemoryApi::Fragment>> fragments(num_parts);
   // The slots this call evicted to make room go to the store before it fills
@@ -2824,7 +2832,6 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   size_t store_dropped = 0;             // keys the store held at the lookup and not at the read
   std::vector<std::string> store_keys;  // keys of in-flight store reads
   size_t run_start = 0;
-  bool failed = false;
   while (run_start < steps.size()) {
     const CopyStep& first = steps[run_start];
     if (first.src == nullptr) {
@@ -2948,6 +2955,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       store_key_dropped[store_steps[j]] = dropped[j] ? 1 : 0;
     }
   }
+
   size_t valid_keys = result.slots.size();
   std::vector<std::pair<std::string, uint32_t>> sources;  // runs, for the log
   for (size_t i = 0; i < steps.size(); ++i) {
@@ -3022,6 +3030,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
     }
   }
   for (uint32_t slot : local_pins) --pool->slots[slot].pins;
+  --pool->busy;
   result.slots.resize(valid_keys);
   pool->fetched_in_bytes += result.copied_bytes;
   pool->copy_micros += result.copy_micros;
@@ -3061,6 +3070,7 @@ Status PoolManager::Clear(const std::string& pool_id) {
   if (pool == nullptr || !pool->bound || pool->quarantined) {
     return Status::Error("pool " + pool_id + " is not attached and bound");
   }
+  pool->probe_hint = {};
   for (uint32_t slot = 0; slot < pool->slots.size(); ++slot) {
     Slot& s = pool->slots[slot];
     UnindexLocked(pool, slot);
@@ -3101,8 +3111,16 @@ Status PoolManager::Clear(const std::string& pool_id) {
 Status PoolManager::Detach(const std::string& pool_id) {
   CallScope in_call(this, kDetach);
   std::unique_lock<std::mutex> lock(mutex_);
+  const std::string part_prefix = pool_id + "#";
+  if (attaching_.count(pool_id) != 0 ||
+      std::any_of(attaching_.begin(), attaching_.end(), [&](const std::string& key) {
+        return key.compare(0, part_prefix.size(), part_prefix) == 0;
+      })) {
+    return Status::Error("detach: pool attachment is in progress; retain the allocation");
+  }
   Pool* pool = FindLocked(pool_id);
   if (pool == nullptr) return Status{};
+  if (pool->quarantined) return Status::Error("pool is quarantined; completion is unknown");
   return DestroyLocked(lock, pool);
 }
 
@@ -3148,6 +3166,7 @@ std::vector<PoolStats> PoolManager::Stats() const {
 
 FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std::string>& keys,
                                const FetchOptions& options) {
+  CallScope in_call(this, kFetch);
   if (!options.probe_only && options.dst_slots.empty())
     return FetchLocal(pool_id, keys, options, true);
   Pool* retained = nullptr;
@@ -3197,8 +3216,11 @@ FetchResult PoolManager::Fetch(const std::string& pool_id, const std::vector<std
   FetchResult stored = FetchLocal(pool_id, suffix, tail, true);
   result.status = stored.status;
   result.completion_unknown = stored.completion_unknown;
-  if (stored.completion_unknown) {
+  if (!stored.status.ok || stored.completion_unknown) {
+    // A later store lookup may observe that another call quarantined the pool.
+    // Do not return an earlier HBM prefix from an allocation that is unavailable.
     result.slots.clear();
+    result.available = 0;
     return result;
   }
   result.slots.insert(result.slots.end(), stored.slots.begin(), stored.slots.end());
@@ -3476,10 +3498,23 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       }
     }
     hint = {};
-    if (!chosen) break;
+    lock.lock();
+    // Peer discovery gave up the lock; another fetch may have quarantined
+    // this allocation before this call reserves any remote destinations.
+    if (pool->quarantined) {
+      result.status = Status::Error("native L1 pool was quarantined during peer discovery");
+      result.slots.clear();
+      result.available = 0;
+      --pool->busy;
+      idle_.notify_all();
+      return result;
+    }
+    if (!chosen) {
+      lock.unlock();
+      break;
+    }
     if (options.probe_only) {
       if (leading == local_prefix) {
-        std::lock_guard<std::mutex> save(mutex_);
         pool->probe_hint = {{suffix.begin(), suffix.begin() + best.available},
                             chosen,
                             best.incarnation,
@@ -3487,10 +3522,10 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       }
       result.available += best.available;
       leading += best.available;
+      lock.unlock();
       if (best.available < count) break;
       continue;
     }
-    lock.lock();
     size_t reserved = 0;
     for (; reserved < best.available; ++reserved) {
       const uint32_t id = options.dst_slots[leading + reserved];

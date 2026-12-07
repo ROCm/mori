@@ -216,8 +216,9 @@ class L1BackingStoreTest : public ::testing::Test {
     space = spaces[0];
   }
   // Whether the store holds the object of the pools' `key`.
+  // Asks without a lookup's lease, which would keep the key from eviction.
   bool InStore(const std::string& key) {
-    return client->Exists(standalone::L1StoreKey(space, key));
+    return client->BatchContains({standalone::L1StoreKey(space, key)}).front();
   }
   // Put one-page objects of someone else's into the store, one at a time,
   // until `done`: what pushes it over its watermark.
@@ -519,7 +520,8 @@ TEST_F(L1BackingStoreTest, AKeyTheStoreEvictsWhileAPoolHoldsItIsWrittenAgainAndN
 // order takes over, and what only the store had is evicted as before.
 //
 // The store is not asked whether it holds a key while it is being filled: a
-// lookup counts as a use there, and would keep the key from being its coldest.
+// lookup there leases the key (UMBP_LOOKUP_LEASE_MS) and would keep it from
+// being evicted.
 TEST_F(L1BackingStoreTest, AFullStoreDropsWhatThePoolsStillHoldBeforeItsOwnColdest) {
   BringEvicting(l1::BackingStoreOptions{});
   Cache(0, {"c", "d"}, 3);

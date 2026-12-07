@@ -395,117 +395,117 @@ __device__ inline static void quietUntil(core::RdmaEndpointDevice* ep, uint32_t 
   if constexpr (PrvdType == core::ProviderType::PSD) {
     constexpr uint32_t PENDING_WORK_MASK = 0x800000;
     constexpr uint32_t MSN_MASK = 0xFFFFFF;  // ionic reports a 24-bit MSN
-#ifdef IONIC_CCQE
-    // CCQE: cqeNum==1, NIC overwrites CQE[0] with latest MSN.
-    volatile ionic_v1_cqe* cqe = reinterpret_cast<volatile ionic_v1_cqe*>(cq->cqAddr);
-    while ((wq->doneIdx - targetIdx) & PENDING_WORK_MASK) {
-      uint32_t msn = BE32TOH(*(volatile uint32_t*)(&cqe->send.msg_msn));
-      asm volatile("" ::: "memory");
-      if (!((msn - targetIdx) & PENDING_WORK_MASK)) {
-        // Widen the 24-bit MSN into doneIdx's 32-bit serial space: advance by the
-        // masked forward delta instead of storing msn raw, else doneIdx ends up in
-        // a different modulus than dbTouchIdx and the in-flight count goes bad past
-        // 2^24. Never advance beyond what was doorbelled -- a WQE the NIC was never
-        // told about cannot have completed, and skipping over it recycles live SQ
-        // slots.
-        // doneIdx is read once into `cur` and written once, so concurrent pollers
-        // computing off the same CQE all land on the same value, as they did when
-        // this was a bare `doneIdx = msn`. A read-modify-write here could reload
-        // between the two and apply delta twice, running doneIdx past the NIC.
-        uint32_t dbTouched =
-            __hip_atomic_load(&wq->dbTouchIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        uint32_t cur = wq->doneIdx;
-        uint32_t delta = (msn - cur) & MSN_MASK;
-        if (delta != 0 && static_cast<int32_t>(delta) <= static_cast<int32_t>(dbTouched - cur)) {
-          wq->doneIdx = cur + delta;
+    if (MORI_IONIC_CQ_COLLAPSED) {
+      // CCQE: cqeNum==1, NIC overwrites CQE[0] with latest MSN.
+      volatile ionic_v1_cqe* cqe = reinterpret_cast<volatile ionic_v1_cqe*>(cq->cqAddr);
+      while ((wq->doneIdx - targetIdx) & PENDING_WORK_MASK) {
+        uint32_t msn = BE32TOH(*(volatile uint32_t*)(&cqe->send.msg_msn));
+        asm volatile("" ::: "memory");
+        if (!((msn - targetIdx) & PENDING_WORK_MASK)) {
+          // Widen the 24-bit MSN into doneIdx's 32-bit serial space: advance by the
+          // masked forward delta instead of storing msn raw, else doneIdx ends up in
+          // a different modulus than dbTouchIdx and the in-flight count goes bad past
+          // 2^24. Never advance beyond what was doorbelled -- a WQE the NIC was never
+          // told about cannot have completed, and skipping over it recycles live SQ
+          // slots.
+          // doneIdx is read once into `cur` and written once, so concurrent pollers
+          // computing off the same CQE all land on the same value, as they did when
+          // this was a bare `doneIdx = msn`. A read-modify-write here could reload
+          // between the two and apply delta twice, running doneIdx past the NIC.
+          uint32_t dbTouched =
+              __hip_atomic_load(&wq->dbTouchIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          uint32_t cur = wq->doneIdx;
+          uint32_t delta = (msn - cur) & MSN_MASK;
+          if (delta != 0 && static_cast<int32_t>(delta) <= static_cast<int32_t>(dbTouched - cur)) {
+            wq->doneIdx = cur + delta;
+          }
         }
       }
-    }
-#else
-    // Non-CCQE: warp-parallel poll with color bit alternation.
-    //
-    // The poll below is only correct when every participating lane shares one
-    // CQ: the pollCqLock is acquired by the first active lane and broadcast to
-    // the rest, each lane derives its CQ slot from its index within the active
-    // mask, and a ballot elects a single lane to commit cq_consumer/doneIdx.
-    // Callers can legitimately arrive with lanes on different endpoints (e.g.
-    // flush() fans peers across the cooperative group), so group the active
-    // lanes by CQ and give each distinct CQ its own turn.
-    const int myLaneId = core::WarpLaneId();
-    constexpr uint32_t MAX_GREED = 10;
-    constexpr uint32_t CQ_DOORBELL_GRACE = 100;
-    const unsigned long long myCqKey = reinterpret_cast<unsigned long long>(cq);
+    } else {
+      // Non-CCQE: warp-parallel poll with color bit alternation.
+      //
+      // The poll below is only correct when every participating lane shares one
+      // CQ: the pollCqLock is acquired by the first active lane and broadcast to
+      // the rest, each lane derives its CQ slot from its index within the active
+      // mask, and a ballot elects a single lane to commit cq_consumer/doneIdx.
+      // Callers can legitimately arrive with lanes on different endpoints (e.g.
+      // flush() fans peers across the cooperative group), so group the active
+      // lanes by CQ and give each distinct CQ its own turn.
+      const int myLaneId = core::WarpLaneId();
+      constexpr uint32_t MAX_GREED = 10;
+      constexpr uint32_t CQ_DOORBELL_GRACE = 100;
+      const unsigned long long myCqKey = reinterpret_cast<unsigned long long>(cq);
 
-    bool needTurn = true;
-    for (uint64_t turns = __ballot(needTurn); turns != 0; turns = __ballot(needTurn)) {
-      const int lead = __ffsll(static_cast<unsigned long long>(turns)) - 1;
-      if (myCqKey != __shfl(myCqKey, lead)) continue;
-      needTurn = false;
+      bool needTurn = true;
+      for (uint64_t turns = __ballot(needTurn); turns != 0; turns = __ballot(needTurn)) {
+        const int lead = __ffsll(static_cast<unsigned long long>(turns)) - 1;
+        if (myCqKey != __shfl(myCqKey, lead)) continue;
+        needTurn = false;
 
-      const uint64_t activeMask = core::GetActiveLaneMask();
-      const uint32_t myLogicalLaneId = core::GetActiveLaneNum(activeMask);
-      uint32_t wqeCounter;
+        const uint64_t activeMask = core::GetActiveLaneMask();
+        const uint32_t myLogicalLaneId = core::GetActiveLaneNum(activeMask);
+        uint32_t wqeCounter;
 
-      // The poll needs every group lane until the end, so wait for the group's
-      // furthest target (thread-scope wait passes one per lane).
-      uint32_t target = __shfl(targetIdx, lead);
-      for (uint64_t rest = activeMask; rest != 0; rest &= rest - 1) {
-        uint32_t t = __shfl(targetIdx, __ffsll(static_cast<unsigned long long>(rest)) - 1);
-        if (static_cast<int32_t>(t - target) > 0) target = t;
-      }
+        // The poll needs every group lane until the end, so wait for the group's
+        // furthest target (thread-scope wait passes one per lane).
+        uint32_t target = __shfl(targetIdx, lead);
+        for (uint64_t rest = activeMask; rest != 0; rest &= rest - 1) {
+          uint32_t t = __shfl(targetIdx, __ffsll(static_cast<unsigned long long>(rest)) - 1);
+          if (static_cast<int32_t>(t - target) > 0) target = t;
+        }
 
-      while ((wq->doneIdx - target) & PENDING_WORK_MASK) {
-        if (!core::spin_lock_try_acquire_shared(&cq->pollCqLock, activeMask)) continue;
-        uint32_t greedRemaining = MAX_GREED;
         while ((wq->doneIdx - target) & PENDING_WORK_MASK) {
-          const uint64_t oldDoneIdx = wq->doneIdx;
-          const uint32_t curConsIdx = cq->cq_consumer;
-          uint32_t myCqPos = curConsIdx + myLogicalLaneId;
-          const int opcode =
-              core::PollCq<core::ProviderType::PSD>(cq->cqAddr, cq->cqeNum, &myCqPos, &wqeCounter);
-          if (opcode > 0) {
-            MORI_PRINTF("quietUntil[PSD]: poll err %d\n", opcode);
-            assert(false);
-          }
-          asm volatile("" ::: "memory");
-          const uint64_t successMask = __ballot(opcode == 0);
-          const int highestLane = core::GetLastActiveLaneID(successMask);
-          if (highestLane == -1) continue;
-          if (myLaneId == highestLane) {
-            // Widen the 24-bit MSN into doneIdx's 32-bit serial space; see the CCQE
-            // branch above for why the raw store is wrong and why dbTouchIdx caps it.
-            uint32_t dbTouched =
-                __hip_atomic_load(&wq->dbTouchIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            uint32_t cur = wq->doneIdx;
-            uint32_t delta = (wqeCounter - cur) & MSN_MASK;
+          if (!core::spin_lock_try_acquire_shared(&cq->pollCqLock, activeMask)) continue;
+          uint32_t greedRemaining = MAX_GREED;
+          while ((wq->doneIdx - target) & PENDING_WORK_MASK) {
+            const uint64_t oldDoneIdx = wq->doneIdx;
+            const uint32_t curConsIdx = cq->cq_consumer;
+            uint32_t myCqPos = curConsIdx + myLogicalLaneId;
+            const int opcode = core::PollCq<core::ProviderType::PSD>(cq->cqAddr, cq->cqeNum,
+                                                                     &myCqPos, &wqeCounter);
+            if (opcode > 0) {
+              MORI_PRINTF("quietUntil[PSD]: poll err %d\n", opcode);
+              assert(false);
+            }
+            asm volatile("" ::: "memory");
+            const uint64_t successMask = __ballot(opcode == 0);
+            const int highestLane = core::GetLastActiveLaneID(successMask);
+            if (highestLane == -1) continue;
+            if (myLaneId == highestLane) {
+              // Widen the 24-bit MSN into doneIdx's 32-bit serial space; see the CCQE
+              // branch above for why the raw store is wrong and why dbTouchIdx caps it.
+              uint32_t dbTouched =
+                  __hip_atomic_load(&wq->dbTouchIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+              uint32_t cur = wq->doneIdx;
+              uint32_t delta = (wqeCounter - cur) & MSN_MASK;
 
-            // Decide before consuming: the doorbell is rung before dbTouchIdx is
-            // published (ringAndPublish), so a live MSN can be ahead of the cap, and the
-            // color bit is keyed on cq_consumer -- moving it first would drop that
-            // completion for good. Left in place, a later pass takes it.
-            bool aheadOfDoorbell =
-                delta != 0 && static_cast<int32_t>(delta) > static_cast<int32_t>(dbTouched - cur);
-            if (!aheadOfDoorbell) {
-              if (delta != 0) wq->doneIdx = cur + delta;
+              // Decide before consuming: the doorbell is rung before dbTouchIdx is
+              // published (ringAndPublish), so a live MSN can be ahead of the cap, and the
+              // color bit is keyed on cq_consumer -- moving it first would drop that
+              // completion for good. Left in place, a later pass takes it.
+              bool aheadOfDoorbell =
+                  delta != 0 && static_cast<int32_t>(delta) > static_cast<int32_t>(dbTouched - cur);
+              if (!aheadOfDoorbell) {
+                if (delta != 0) wq->doneIdx = cur + delta;
 
-              cq->cq_consumer = myCqPos + 1;
-              if (((cq->cq_consumer - cq->cq_dbpos) & (cq->cqeNum - 1)) >= CQ_DOORBELL_GRACE) {
-                cq->cq_dbpos = cq->cq_consumer;
-                core::UpdateCqDbrRecord<core::ProviderType::PSD>(*cq, myCqPos + 1);
+                cq->cq_consumer = myCqPos + 1;
+                if (((cq->cq_consumer - cq->cq_dbpos) & (cq->cqeNum - 1)) >= CQ_DOORBELL_GRACE) {
+                  cq->cq_dbpos = cq->cq_consumer;
+                  core::UpdateCqDbrRecord<core::ProviderType::PSD>(*cq, myCqPos + 1);
+                }
               }
             }
+            if (!((wq->doneIdx - target) & PENDING_WORK_MASK)) {
+              if (wq->doneIdx == oldDoneIdx) break;
+              if (greedRemaining == 0) break;
+              --greedRemaining;
+            }
           }
-          if (!((wq->doneIdx - target) & PENDING_WORK_MASK)) {
-            if (wq->doneIdx == oldDoneIdx) break;
-            if (greedRemaining == 0) break;
-            --greedRemaining;
-          }
+          core::spin_lock_release_shared(&cq->pollCqLock, activeMask);
+          break;
         }
-        core::spin_lock_release_shared(&cq->pollCqLock, activeMask);
-        break;
       }
     }
-#endif
   } else if constexpr (PrvdType == core::ProviderType::MLX5) {
     // MLX5: collapsed CQ — read CQE[0] (volatile), reconstruct the 16-bit
     // wqe_counter against doneIdx, advance via max.

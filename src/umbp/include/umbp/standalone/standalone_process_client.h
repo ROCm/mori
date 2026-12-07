@@ -120,6 +120,9 @@ class StandaloneProcessClient : public IUMBPClient {
   std::string ClientId();
   void DeregisterMemoryLocked();
   bool RegisterDeviceMemory(uintptr_t ptr, size_t size, int device_id);
+  // A HIP GEM allocator buffer: hands the server its dma-buf instead of an IPC handle.
+  bool RegisterGemDeviceMemory(uintptr_t ptr, size_t size, uintptr_t alloc_base, size_t alloc_size,
+                               int device_id, int dmabuf_fd);
   bool RegisterHostShmMemory(uintptr_t ptr, size_t size);
 
   class MemoryExporter;

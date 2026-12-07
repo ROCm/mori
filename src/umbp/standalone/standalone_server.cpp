@@ -57,6 +57,7 @@
 #include <utility>
 #include <vector>
 
+#include "mori/application/memory/hip_gem_allocator.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/grpc_limits.h"
@@ -601,21 +602,26 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     virtual ~MemoryImporter() = default;
     virtual void Register(Impl& server, const ::umbp::RegisterMemoryRequest& request,
                           ::umbp::BoolResponse* response) = 0;
-    virtual bool RegisterFd(Impl& server, int fd, const FdRegistrationMessage& msg) = 0;
+    virtual bool RegisterFd(Impl& server, int fd, const FdRegistrationMessage& msg,
+                            const FdRegistrationGpu& gpu) = 0;
   };
 
   class RealMemoryImporter final : public MemoryImporter {
    public:
     void Register(Impl& server, const ::umbp::RegisterMemoryRequest& request,
                   ::umbp::BoolResponse* response) override {
-      if (request.kind() == ::umbp::MEMORY_KIND_GPU_IPC)
+      if (request.kind() == ::umbp::MEMORY_KIND_GPU_IPC ||
+          request.kind() == ::umbp::MEMORY_KIND_GPU_DMABUF)
         server.RegisterGpuIpc(request, response);
       else if (request.kind() == ::umbp::MEMORY_KIND_HOST_SHM)
         server.ConfirmHostRegistration(request, response);
       else
-        SetBool(response, false, "real server requires HOST_SHM or GPU_IPC memory");
+        SetBool(response, false, "real server requires HOST_SHM, GPU_IPC or GPU_DMABUF memory");
     }
-    bool RegisterFd(Impl& server, int fd, const FdRegistrationMessage& msg) override {
+    bool RegisterFd(Impl& server, int fd, const FdRegistrationMessage& msg,
+                    const FdRegistrationGpu& gpu) override {
+      if (msg.version == kFdRegistrationGpuDmabufVersion)
+        return server.StageGpuDmabuf(fd, msg, gpu);
       return server.RegisterRealFd(fd, msg);
     }
   };
@@ -629,7 +635,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       else
         SetBool(response, false, "sim server requires VIRTUAL memory");
     }
-    bool RegisterFd(Impl&, int fd, const FdRegistrationMessage&) override {
+    bool RegisterFd(Impl&, int fd, const FdRegistrationMessage&,
+                    const FdRegistrationGpu&) override {
       close(fd);
       return false;
     }
@@ -1328,6 +1335,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   struct IpcMapping {
     void* base = nullptr;
     size_t refcount = 0;
+    bool gem = false;  // HipGemImport'ed dma-buf, not hipIpcOpenMemHandle'd
   };
 
   // The store this server hosts, as the L1 pools' backing store: every call
@@ -1380,6 +1388,14 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       stage.Entered();
       if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
       return inner_->Contains(space, keys);
+    }
+    std::vector<bool> Lookup(const std::string& space,
+                             const std::vector<std::string>& keys) override {
+      Stage stage(this, kLookup);
+      DataPathLock lock(server_->client_mu_, server_->LookupLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
+      return inner_->Lookup(space, keys);
     }
 
     // For the pool manager's report of a call that does not come back: where
@@ -1663,20 +1679,53 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   void HandleFdConnection(int client_fd) {
     FdRegistrationMessage msg;
+    FdRegistrationGpu gpu;
     std::string error;
-    int fd = RecvFdRegistration(client_fd, &msg, &error);
+    int fd = RecvFdRegistration(client_fd, &msg, &error, &gpu);
     if (fd < 0) {
       MORI_UMBP_WARN("[StandaloneServer] fd registration receive failed: {}", error);
       SendStatus(client_fd, -1);
       return;
     }
 
-    int32_t status = RegisterFd(fd, msg) ? 0 : -1;
+    int32_t status = RegisterFd(fd, msg, gpu) ? 0 : -1;
     SendStatus(client_fd, status);
   }
 
-  bool RegisterFd(int fd, const FdRegistrationMessage& msg) {
-    return memory_importer_->RegisterFd(*this, fd, msg);
+  bool RegisterFd(int fd, const FdRegistrationMessage& msg, const FdRegistrationGpu& gpu) {
+    return memory_importer_->RegisterFd(*this, fd, msg, gpu);
+  }
+
+  // A HIP GEM allocator buffer's dma-buf, in place of the IPC handle it lacks: maps it (once
+  // per buffer) and leaves the mapping unclaimed until RegisterGpuIpc takes it for the
+  // MEMORY_KIND_GPU_DMABUF registration that follows. UnmapClient drops unclaimed ones.
+  bool StageGpuDmabuf(int fd, const FdRegistrationMessage& msg, const FdRegistrationGpu& gpu) {
+    const std::string client_id(msg.client_id);
+    if (client_id.empty() || gpu.device_id < 0 || gpu.alloc_base == 0) {
+      close(fd);
+      MORI_UMBP_WARN("[StandaloneServer] invalid GPU dma-buf registration from client_id={}",
+                     client_id);
+      return false;
+    }
+    const IpcKey key{client_id, gpu.device_id, gpu.alloc_base};
+    std::lock_guard<std::mutex> lock(ipc_mu_);
+    if (ipc_maps_.count(key)) {
+      close(fd);  // another region of a buffer already mapped
+      return true;
+    }
+    void* mapped =
+        mori::application::HipGemImport(fd, static_cast<size_t>(msg.size), gpu.device_id);
+    if (!mapped) {
+      MORI_UMBP_WARN("[StandaloneServer] mapping the dma-buf of client_id={} device={} failed",
+                     client_id, gpu.device_id);
+      return false;
+    }
+    ipc_maps_.emplace(key, IpcMapping{mapped, 0, /*gem=*/true});
+    MORI_UMBP_INFO(
+        "[StandaloneServer] mapped GPU dma-buf client_id={} alloc_base=0x{:x} size={}MB "
+        "device={}",
+        client_id, gpu.alloc_base, msg.size / (1024 * 1024), gpu.device_id);
+    return true;
   }
 
   bool RegisterRealFd(int fd, const FdRegistrationMessage& msg) {
@@ -1801,8 +1850,10 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
               "(run this server on the DRAM medium)");
       return;
     }
+    const bool dmabuf = request.kind() == ::umbp::MEMORY_KIND_GPU_DMABUF;
     if (request.client_id().empty() || request.worker_base() == 0 || request.size() == 0 ||
-        request.alloc_base() == 0 || request.ipc_handle().size() != sizeof(hipIpcMemHandle_t)) {
+        request.alloc_base() == 0 ||
+        request.ipc_handle().size() != (dmabuf ? 0 : sizeof(hipIpcMemHandle_t))) {
       SetBool(response, false, "invalid GPU IPC registration payload");
       return;
     }
@@ -1825,6 +1876,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       if (existing != ipc_maps_.end()) {
         ++existing->second.refcount;
         mapped_base = existing->second.base;
+      } else if (dmabuf) {
+        SetBool(response, false, "no dma-buf was handed over for this GPU buffer (StageGpuDmabuf)");
+        return;
       } else {
         hipIpcMemHandle_t handle{};
         std::memcpy(&handle, request.ipc_handle().data(), sizeof(handle));
@@ -1888,16 +1942,27 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   }
 
   void ReleaseIpcMapping(const IpcKey& key) {
-    void* mapped_base = nullptr;
+    IpcMapping mapping;
     {
       std::lock_guard<std::mutex> lock(ipc_mu_);
       auto it = ipc_maps_.find(key);
       if (it == ipc_maps_.end()) return;
       if (--it->second.refcount != 0) return;
-      mapped_base = it->second.base;
+      mapping = it->second;
       ipc_maps_.erase(it);
     }
+    CloseIpcMapping(key, mapping);
+  }
 
+  void CloseIpcMapping(const IpcKey& key, const IpcMapping& mapping) {
+    if (mapping.gem) {
+      if (!mori::application::HipGemRelease(mapping.base)) {
+        MORI_UMBP_WARN("[StandaloneServer] releasing the dma-buf mapping of client_id={} failed",
+                       key.client_id);
+      }
+      return;
+    }
+    void* mapped_base = mapping.base;
     ScopedHipDevice device_guard(key.device_id);
     if (!device_guard.IsValid()) {
       MORI_UMBP_WARN("[StandaloneServer] failed to select GPU {} while closing IPC mapping",
@@ -1916,7 +1981,26 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return ipc_maps_.size();
   }
 
+  // Drops dma-buf mappings StageGpuDmabuf made that no registration claimed (the client
+  // went away between the handoff and its RegisterMemory); all clients' if client_id is null.
+  void DropUnclaimedMappings(const std::string* client_id) {
+    std::vector<std::pair<IpcKey, IpcMapping>> unclaimed;
+    {
+      std::lock_guard<std::mutex> lock(ipc_mu_);
+      for (auto it = ipc_maps_.begin(); it != ipc_maps_.end();) {
+        if (it->second.refcount == 0 && (!client_id || it->first.client_id == *client_id)) {
+          unclaimed.emplace_back(*it);
+          it = ipc_maps_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (const auto& [key, mapping] : unclaimed) CloseIpcMapping(key, mapping);
+  }
+
   void UnmapClient(const std::string& client_id) {
+    DropUnclaimedMappings(&client_id);
     std::vector<RegisteredMemory> mems;
     {
       std::unique_lock<std::shared_mutex> lock(memory_mu_);
@@ -1945,6 +2029,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       memory_.clear();
     }
     for (const auto& mem : entries) ReleaseRegisteredMemory(mem);
+    DropUnclaimedMappings(nullptr);
   }
 
   // `loc`/`device` describe the mapping this server made, not the worker's
