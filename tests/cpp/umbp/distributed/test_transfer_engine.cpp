@@ -30,6 +30,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1458,6 +1459,108 @@ TEST(CompositeTransferEngine, FailsTagsWhenASubEngineSubmitsNothing) {
   std::vector<size_t> failed;
   EXPECT_FALSE(composite->Transfer({MakeItem(s, 0, remote, 0, 512, 5)}, &failed));
   EXPECT_EQ(std::vector<size_t>({5}), failed);
+}
+
+// ---------------------------------------------------------------------------
+//  mori_umbp_transfer_seconds_total: Submit to settled
+// ---------------------------------------------------------------------------
+
+// A LocalCopyEngine that takes a known time in Submit and in Wait, so the
+// composite's in-flight accounting can be checked against it.  A synchronous
+// engine (HbmCopyEngine, LocalCopyEngine) spends all of it in Submit.
+class TimedHostCopy final : public TransferEngine {
+ public:
+  TimedHostCopy(std::chrono::milliseconds in_submit, std::chrono::milliseconds in_wait)
+      : in_submit_(in_submit), in_wait_(in_wait) {}
+  const char* Name() const override { return "TimedHostCopy"; }
+  TransferRef RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
+                             int device) override {
+    return copy_.RegisterMemory(base, size, loc, device);
+  }
+  void Deregister(const TransferRef& ref) override { copy_.Deregister(ref); }
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return copy_.CanHandle(src, dst);
+  }
+  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t expected_items) const override {
+    return copy_.CreatePlanBuilder(expected_items);
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    std::this_thread::sleep_for(in_submit_);
+    class DelayedHandle final : public TransferHandle {
+     public:
+      DelayedHandle(std::unique_ptr<TransferHandle> inner, std::chrono::milliseconds delay)
+          : inner_(std::move(inner)), delay_(delay) {}
+      void Wait(std::vector<TransferFailure>* failures) override {
+        std::this_thread::sleep_for(delay_);
+        inner_->Wait(failures);
+      }
+
+     private:
+      std::unique_ptr<TransferHandle> inner_;
+      std::chrono::milliseconds delay_;
+    };
+    return std::make_unique<DelayedHandle>(copy_.Submit(std::move(plans)), in_wait_);
+  }
+
+ private:
+  LocalCopyEngine copy_;
+  std::chrono::milliseconds in_submit_;
+  std::chrono::milliseconds in_wait_;
+};
+
+double TransferSecondsTotal(const CompositeTransferEngine& engine) {
+  double seconds = 0;
+  for (const MetricSample& s : engine.SampleMetrics()) {
+    if (std::string(s.name) == MORI_UMBP_METRIC_TRANSFER_SECONDS_TOTAL) {
+      seconds += static_cast<double>(s.value) * s.scale;
+    }
+  }
+  return seconds;
+}
+
+// Copies 4 KiB through a TimedHostCopy and checks the bytes landed and that
+// the charged time covers everything between Submit and the end of Wait.
+void ExpectSubmitToSettledSeconds(std::chrono::milliseconds in_submit,
+                                  std::chrono::milliseconds in_wait) {
+  CompositeTransferEngine composite;
+  composite.AddEngine(std::make_unique<TimedHostCopy>(in_submit, in_wait));
+
+  std::vector<char> src(4096, 'v');
+  std::vector<char> dst(4096, 0);
+  TransferRef s = TransferRef::HostBytes(src.data(), src.size());
+  TransferRef d = TransferRef::HostBytes(dst.data(), dst.size());
+  TransferPlanSet planned = composite.Plan({MakeItem(s, 0, d, 0, src.size(), 1)});
+  ASSERT_EQ(1u, planned.plans.size());
+
+  auto handle = composite.Submit(std::move(planned.plans));
+  ASSERT_NE(nullptr, handle);
+  std::vector<TransferFailure> failures;
+  handle->Wait(&failures);
+
+  EXPECT_TRUE(failures.empty());
+  EXPECT_EQ(src, dst);
+  const double seconds = TransferSecondsTotal(composite);
+  const double floor = std::chrono::duration<double>(in_submit + in_wait).count();
+  EXPECT_GE(seconds, floor) << "in_submit=" << in_submit.count() << "ms in_wait=" << in_wait.count()
+                            << "ms";
+
+  // A drained handle is a no-op: a second Wait must not charge time again.
+  handle->Wait(&failures);
+  EXPECT_EQ(seconds, TransferSecondsTotal(composite));
+}
+
+TEST(CompositeTransferEngine, TransferSecondsCountTimeSpentInSubmit) {
+  // The HbmCopyEngine case: the copy is done before Submit returns.
+  ExpectSubmitToSettledSeconds(std::chrono::milliseconds(20), std::chrono::milliseconds(0));
+}
+
+TEST(CompositeTransferEngine, TransferSecondsCountTimeSpentInWait) {
+  // The MoriIoEngine case: Submit posts, Wait blocks on completion.
+  ExpectSubmitToSettledSeconds(std::chrono::milliseconds(0), std::chrono::milliseconds(20));
+}
+
+TEST(CompositeTransferEngine, TransferSecondsCountSubmitAndWaitTogether) {
+  ExpectSubmitToSettledSeconds(std::chrono::milliseconds(10), std::chrono::milliseconds(10));
 }
 
 // ---------------------------------------------------------------------------
