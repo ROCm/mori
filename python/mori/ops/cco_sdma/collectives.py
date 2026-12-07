@@ -29,7 +29,10 @@ from typing import Any
 
 import torch
 
-from .layout import per_rank_vmm, window_bytes
+from .layout import PACK_BYTES, RS_DTYPES, per_rank_vmm, window_bytes
+
+_THREADS = 256
+_RS_KERNELS = dict(zip(RS_DTYPES, ("bf16", "fp16", "fp32")))
 
 
 _COMPILED_HSACO: str | None = None
@@ -56,6 +59,20 @@ def _load_module(device_index: int):
         if device_index not in _LOADED_MODULES:
             _LOADED_MODULES[device_index] = HipModule(_COMPILED_HSACO)
         return _LOADED_MODULES[device_index]
+
+
+def _check_tensor(tensor, device):
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.device != device
+        or tensor.layout != torch.strided
+        or tensor.ndim == 0
+        or not tensor.is_contiguous()
+        or tensor.is_conj()
+        or tensor.is_neg()
+        or tensor.data_ptr() % PACK_BYTES
+    ):
+        raise ValueError("expected a contiguous 16-byte-aligned HIP tensor")
 
 
 class CcoSdmaInbox:
@@ -286,3 +303,119 @@ class CcoSdmaInbox:
             self._tainted = True
         elif not self._tainted:
             self.close()
+
+
+class _Collective:
+    def __init__(self, comm, *, inbox, record_streams=True):
+        if type(record_streams) is not bool:
+            raise TypeError("record_streams must be a bool")
+        if not isinstance(inbox, CcoSdmaInbox) or inbox.comm is not comm:
+            raise ValueError("inbox must be a CcoSdmaInbox for the communicator")
+        inbox._check_open()
+        if _is_capturing(inbox.stream):
+            raise RuntimeError("create CCO SDMA collective outside graph capture")
+        self.inbox = inbox
+        self._record_streams = record_streams
+        self._closed = False
+
+    def close(self):
+        """Close this op without closing its borrowed inbox."""
+        self._closed = True
+
+    def __enter__(self):
+        self._check_open()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _check_open(self):
+        if self._closed:
+            raise RuntimeError("CCO SDMA collective is closed")
+        self.inbox._check_open()
+
+    def _check_stream(self, stream):
+        self._check_open()
+        expected = self.inbox.stream
+        if (
+            stream is not None and stream != expected
+        ) or torch.cuda.current_device() != expected.device.index:
+            raise ValueError("use the inbox stream and its current HIP device")
+        if (
+            torch.cuda.is_current_stream_capturing()
+            and torch.cuda.current_stream() != expected
+        ):
+            with torch.cuda.stream(expected):
+                if not torch.cuda.is_current_stream_capturing():
+                    raise ValueError(
+                        "fork the inbox stream into the current capture before launch"
+                    )
+
+    def _load_kernels(self, *names):
+        with torch.cuda.device(self.inbox.stream.device):
+            for name in names:
+                self.inbox._get_kernel(name)
+
+    def _check_shard(self, shard_bytes):
+        if not 0 < shard_bytes <= self.inbox.capacity or shard_bytes % PACK_BYTES:
+            raise ValueError("expected nonempty 16-byte-aligned shards within capacity")
+
+    def _enqueue(self, post, consume, output, input, shard_bytes, packs, consume_size):
+        inbox = self.inbox
+        src, dst = input.data_ptr(), output.data_ptr()
+        blocks = min((packs + _THREADS - 1) // _THREADS, 2048)
+        if self._record_streams:
+            input.record_stream(inbox.stream)
+            output.record_stream(inbox.stream)
+        try:
+            inbox._launch(post, 1, 64, src, inbox.capacity, shard_bytes)
+            inbox._launch(
+                consume, blocks, _THREADS, src, dst, inbox.capacity, consume_size
+            )
+        except BaseException:
+            # A launch may have enqueued work before failing. Never reuse this
+            # signal/credit timeline, including through another op sharing it.
+            inbox._tainted = True
+            raise
+
+
+class CcoSdmaReduceScatter(_Collective):
+    """Sum BF16/FP16/FP32 shards with FP32 accumulation, then scatter along dim 0.
+
+    Borrow ``inbox`` and share its stream and epochs. With ``record_streams=False``
+    the caller is responsible for retaining both buffers until the stream is done.
+    """
+
+    def __init__(self, comm, *, inbox, record_streams=True):
+        super().__init__(comm, inbox=inbox, record_streams=record_streams)
+        self._load_kernels(
+            "rs_post_and_wait_kernel",
+            *(f"rs_reduce_and_release_{t}" for t in _RS_KERNELS.values()),
+        )
+
+    def reduce_scatter(self, output, input, stream=None):
+        """Enqueue a reduction and scatter; output is ready in inbox stream order."""
+        self._check_stream(stream)
+        _check_tensor(input, self.inbox.stream.device)
+        _check_tensor(output, self.inbox.stream.device)
+        ranks = self.inbox.world_size
+        if input.dtype not in _RS_KERNELS or input.shape[0] % ranks:
+            raise ValueError("expected BF16/FP16/FP32 input with equal dim-0 shards")
+        rows = input.shape[0] // ranks
+        shard_bytes = input.nbytes // ranks
+        self._check_shard(shard_bytes)
+        if output.shape != (rows, *input.shape[1:]) or output.dtype != input.dtype:
+            raise ValueError("output must match one input shard in shape and dtype")
+        local = input.data_ptr() + self.inbox.rank * shard_bytes
+        if 0 < abs(output.data_ptr() - local) < shard_bytes:
+            raise ValueError("output must not partially overlap the local input shard")
+        packs = shard_bytes // PACK_BYTES
+        self._enqueue(
+            "rs_post_and_wait_kernel",
+            f"rs_reduce_and_release_{_RS_KERNELS[input.dtype]}",
+            output,
+            input,
+            shard_bytes,
+            packs,
+            packs,
+        )

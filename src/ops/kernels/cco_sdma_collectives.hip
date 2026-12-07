@@ -27,6 +27,7 @@
 #endif
 
 #include "ops/cco_sdma/inbox.hpp"
+#include "ops/cco_sdma/reduce_scatter.hpp"
 
 using mori::cco::ccoDevComm;
 using mori::cco::ccoWindow_t;
@@ -36,3 +37,18 @@ extern "C" __global__ void cco_sdma_init_kernel(ccoWindow_t win, const ccoDevCom
                                                 int32_t* ok_flag) {
   sdma::cco_sdma_init_kernel(win, comm, ok_flag);
 }
+
+extern "C" __global__ __launch_bounds__(64) void cco_sdma_rs_post_and_wait_kernel(
+    ccoWindow_t win, const ccoDevComm* comm, const uint8_t* input, size_t capacity, size_t bytes) {
+  sdma::post_and_wait(win, comm, input, capacity, bytes, bytes);
+}
+
+#define CCO_SDMA_REDUCE(symbol, T)                                                              \
+  extern "C" __global__ void symbol(ccoWindow_t win, const ccoDevComm* comm, const char* input, \
+                                    T* output, size_t capacity, size_t packs) {                 \
+    sdma::reduce_and_release_kernel<T>(win, comm, input, output, capacity, packs);              \
+  }
+CCO_SDMA_REDUCE(cco_sdma_rs_reduce_and_release_bf16, hip_bfloat16)
+CCO_SDMA_REDUCE(cco_sdma_rs_reduce_and_release_fp16, __half)
+CCO_SDMA_REDUCE(cco_sdma_rs_reduce_and_release_fp32, float)
+#undef CCO_SDMA_REDUCE

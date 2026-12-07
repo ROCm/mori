@@ -22,9 +22,12 @@
 
 """Host layout of the symmetric ping-pong inbox (see ops/cco_sdma/inbox.hpp)."""
 
+import torch
+
 API_VERSION = 1
 MAX_WORLD = 8
 MAX_SHARD_BYTES = 0x3FFFFFE0
+RS_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 STATE_BYTES = 256
 PACK_BYTES = 16
 

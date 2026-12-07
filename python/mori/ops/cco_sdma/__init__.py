@@ -22,12 +22,14 @@
 
 """Single-host, graph-capturable CCO SDMA collectives."""
 
-from .collectives import CcoSdmaInbox
-from .layout import API_VERSION, MAX_SHARD_BYTES, MAX_WORLD
+from .collectives import CcoSdmaInbox, CcoSdmaReduceScatter
+from .layout import API_VERSION, MAX_SHARD_BYTES, MAX_WORLD, RS_DTYPES
 
 __all__ = [
     "API_VERSION",
     "MAX_WORLD",
     "MAX_SHARD_BYTES",
+    "RS_DTYPES",
     "CcoSdmaInbox",
+    "CcoSdmaReduceScatter",
 ]

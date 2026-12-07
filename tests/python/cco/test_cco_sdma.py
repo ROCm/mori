@@ -37,7 +37,13 @@ WORKER = Path(__file__).with_name("cco_sdma_worker.py")
 KERNEL_SOURCE = (
     Path(__file__).resolve().parents[3] / "src/ops/kernels/cco_sdma_collectives.hip"
 )
-KERNELS = {"cco_sdma_init_kernel"}
+KERNELS = {
+    "cco_sdma_init_kernel",
+    "cco_sdma_rs_post_and_wait_kernel",
+    "cco_sdma_rs_reduce_and_release_bf16",
+    "cco_sdma_rs_reduce_and_release_fp16",
+    "cco_sdma_rs_reduce_and_release_fp32",
+}
 # One retry if KFD has not reclaimed the previous ranks' SDMA queues yet.
 _QUEUE_EXHAUSTED = "anvil.cpp"
 _QUEUE_RETRY_SECONDS = 45
@@ -50,7 +56,9 @@ def test_layout_and_exports():
         "API_VERSION",
         "MAX_WORLD",
         "MAX_SHARD_BYTES",
+        "RS_DTYPES",
         "CcoSdmaInbox",
+        "CcoSdmaReduceScatter",
     }
     assert (cco_sdma.API_VERSION, cco_sdma.MAX_WORLD) == (1, 8)
     assert cco_sdma.layout.STATE_BYTES == 256
@@ -102,7 +110,10 @@ def cases(request):
     return world, _spawn(world)
 
 
-@pytest.mark.parametrize("case", ["setup_fault", "lifecycle"])
+@pytest.mark.parametrize(
+    "case",
+    ["setup_fault", "lifecycle", "validation", "eager", "graph", "lifecycle_cached"],
+)
 def test_worker_case_passes_on_every_rank(cases, case):
     world, records = cases
     ranks = records[case]

@@ -143,6 +143,36 @@ win = comm.register_window(mem.ptr, mem.size)   # RegisteredWindow: .handle, .lo
 - `win.handle` is the device-side window handle to hand to kernels;
   `win.local_ptr` is this rank's local pointer into the window.
 
+### SDMA collectives (`mori.ops.cco_sdma`)
+
+`CcoSdmaInbox` and `CcoSdmaReduceScatter` provide a HIP-graph-capturable
+intra-node reduce-scatter using SDMA engines with a double-buffered inbox
+(up to 8 ranks, 16-byte-aligned shards, `bf16` / `fp16` / `fp32`).
+
+```python
+import torch.distributed as dist
+
+from mori.ops.cco_sdma import CcoSdmaInbox, CcoSdmaReduceScatter
+
+# Size per_rank_vmm via CcoSdmaInbox.per_rank_vmm(max_shard_bytes, world_size).
+inbox = CcoSdmaInbox(comm, max_shard_bytes, stream=stream, agree=agree)
+rs = CcoSdmaReduceScatter(comm, inbox=inbox)
+rs.reduce_scatter(out, inp, stream)
+# Retire graphs, drain stream, and rendezvous across ranks before local close():
+stream.synchronize()
+dist.barrier()
+rs.close()
+inbox.close()
+```
+
+- Requires `BUILD_CCO_SDMA=ON` at build time and `MORI_ENABLE_SDMA=1` before
+  communicator creation.
+- `CcoSdmaInbox(..., cached=False)` (default) requires uncached VMM
+  (ROCm >= 7.14); `cached=True` opts into L2-cached VMM.
+- `close()` is local (no host barrier); callers must drain and rendezvous
+  across ranks first. `CcoSdmaReduceScatter` requires an explicit `inbox=`;
+  `rs.close()` closes only the op, not the borrowed inbox.
+
 ## 4. Device Communicator
 
 `create_dev_comm` allocates the per-session device resources described by a
