@@ -71,27 +71,41 @@ owners; it must not discard their ownership records.
 
 ## Validation
 
-Native tests cover out-of-order Attach, all-part readiness, unequal layouts,
-DRAM restoration of every part, schema rejection and retained mappings
-after failed cleanup. GPU checks compared payload and guard bytes after source
-HBM was released. MiniMax-M3.1 controls separately verified PP4 and DP4 remote
-DRAM reloads after source models exited: six slots / 33,914,880 bytes per
-direction, with Store counters local=0 and remote=6 and staging disabled.
+The final runtime was rebuilt from integration `1c7691ed`, containing main
+`7be264a38b8ebd6caa2fdbbd6fbcea086a40c666`. Six native suites (pool, backing
+store, peer, peer RPC, page backend and peer pool), 24 Python helper tests and
+both Torch/native GPU import orders passed. Formatting and Sphinx with
+warnings treated as errors passed.
 
-The companion [ATOM #4003](https://github.com/ROCm/ATOM/pull/4003) describes the
-full-model validation port and its baseline. Those earlier model checks used positional groups. The new canonical tests
-cover named 1-to-1, 1-to-4, 4-to-1 and 4-to-4 layouts, 380 regions, multiple
-peer windows, and failure/unknown-completion handling. Model validation of
-the canonical path is recorded separately; no performance gain is claimed.
+Dual-tray GPU checks passed HBM 1→4, 4→1 and 4→4, and DRAM 1→4 and 4→1
+with source HBM already detached and freed. Each copied 36 slots across 380
+named regions (191,324,160 payload bytes), with unequal part boundaries and
+reversed destination region order. Payload, untouched suffix and guard bytes
+matched exactly. HBM loaded zero DRAM slots; DRAM loaded 36 remote slots.
+Every owner detached before release. The driver waits for asynchronous master
+metadata visibility before the DRAM read.
 
-Dual-tray GPU checks exercise HBM 1→4, 4→1 and 4→4, and DRAM 1→4 and
-4→1 after the source HBM is released. Each check copies 36 slots across
-380 named regions (191,324,160 payload bytes) with reversed destination
-region order. Payload, untouched suffix slots and guard bytes match exactly;
-HBM checks load zero DRAM slots, and DRAM checks load 36 remote slots. Exporters
-are released only after successful Detach. Store publication to the master is
-asynchronous, so the driver waits for metadata visibility before its read.
+MiniMax-M3.1 model controls with the final MORI runtime used P=PP4/TP1 and
+D=DP4/EP4 with attention TP1, NVFP4 sparse KV, FP4 index, block128, DSpark K7,
+CUDA/PP token graphs, and 8 GiB DRAM per tray. Four fixed five-shot GSM8K
+requests all completed correctly on the source, HBM target and P/D router.
+The PP target fetched 9 slots / 50,872,320 bytes from D HBM, with zero DRAM
+loads. P/D diagnostics compared all 380 PAGE regions from four producer stages.
+After D exited and P plus its Store restarted empty, all four PP requests
+again completed correctly using remote DRAM: 9 slots / 50,872,320 bytes,
+Store GET local=0 and remote=9. Their full messages matched the HBM controls.
+All model/service processes exited 0, pools were empty, and GPUs returned to
+approximately 179 MB VRAM each. These are bounded controls, not a full
+accuracy score or performance comparison.
 
-The deployment disables the local DeviceGather kernel. Broader native transfer
-tests on this host report two gather-launch failures (`invalid kernel file`);
-the strict FABRIC HBM and DRAM checks above use their separate matching kernel.
+The companion [ATOM #4003](https://github.com/ROCm/ATOM/pull/4003) documents
+its model port: deployment commit `016e42cf` on the supplied M3 branch, using
+PP handoff dependencies #3513/#3656. Model execution is not of that PR's exact
+source tree. Earlier full GSM8K and finite C512 results used older positional
+code and do not validate this final canonical runtime.
+
+The deployment disables the local DeviceGather kernel. Broader transfer tests
+on this host report 35 passed, 4 skipped and two gather-launch failures
+(`invalid kernel file`); the strict FABRIC HBM and DRAM checks above use their
+separate matching kernel. Unknown GPU completion still retains ownership;
+a persistent GPU fault may block a positive drain.

@@ -77,7 +77,6 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    Tier-management benchmark <UMBP-TIER-MANAGEMENT-BENCHMARK>
    Simulation <umbp-simulation>
    Calibration <umbp-calibration>
-   Native L1 sharing across trays <umbp/native-l1-cross-tray>
 
 .. toctree::
    :hidden:
