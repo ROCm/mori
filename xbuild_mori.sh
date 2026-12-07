@@ -25,6 +25,7 @@ if [[ ${full} -eq 1 ]]; then
     CMAKE_BUILD_TYPE=Release
     CMAKE_HIP_FLAGS=""
   fi
+  export XLA_FFI_INCLUDE_DIR=/usr/local/lib/python3.12/dist-packages/jaxlib/include
   cmake -DUSE_ROCM=ON -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} \
       -DCMAKE_HIP_FLAGS=${CMAKE_HIP_FLAGS} -DBUILD_COLLECTIVE=ON \
       -DCMAKE_CXX_FLAGS="-DNDEBUG -Wno-deprecated-literal-operator" -DCMAKE_HIP_FLAGS="-DNDEBUG" \

@@ -239,14 +239,14 @@ hipError_t CollectivesFacade::reduceScatterImpl(const void* input_v, void* outpu
   return hipGetLastError();
 }
 
-// MORI_DISABLE_ASYNC=1 forces every async collective to run synchronously, for
-// A/B against the async path. Read once; the env var is not expected to change.
-bool AsyncDisabled() {
-  static const bool disabled = [] {
-    const char* e = std::getenv("MORI_DISABLE_ASYNC");
-    return e != nullptr && e[0] == '1';
+// MORI_ENABLE_ASYNC gates the async collective path: async is on by default and
+// MORI_ENABLE_ASYNC=0 forces every async collective to run synchronously.
+bool AsyncEnabled() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("MORI_ENABLE_ASYNC");
+    return e == nullptr || e[0] != '0';
   }();
-  return disabled;
+  return enabled;
 }
 
 // Enum entry point: dispatch (dt, op) to reduceScatterImpl for F32/BF16/F16/S32/S64/U8
@@ -254,7 +254,7 @@ bool AsyncDisabled() {
 hipError_t CollectivesFacade::RunReduceScatter(const void* input, void* output, size_t count,
                                                DataType dt, ReduceOpKind op, hipStream_t stream,
                                                bool isAsync) {
-  isAsync = isAsync && !AsyncDisabled();
+  isAsync = isAsync && AsyncEnabled();
   if (isAsync && groupDepth_ > 0) {
     return deferAsync([=](bool a) {
       return RunReduceScatter(input, output, count, dt, op, stream, a);
@@ -398,7 +398,7 @@ hipError_t CollectivesFacade::RunAllReduce(const void* input, void* output, size
 
 hipError_t CollectivesFacade::RunAllGather(const void* input, void* output, size_t chunkBytes,
                                            hipStream_t stream, bool isAsync) {
-  isAsync = isAsync && !AsyncDisabled();
+  isAsync = isAsync && AsyncEnabled();
   if (groupDepth_ == 0) {
     AllGatherGroup g;
     g.tuple.p[0] = {.send = input, .recv = output, .bytes = chunkBytes};
@@ -513,7 +513,7 @@ hipError_t CollectivesFacade::AsyncDone(hipStream_t stream) {
 
 hipError_t CollectivesFacade::RunAllToAll(const AddressVector& addrs, size_t chunkBytes,
                                           hipStream_t stream, bool isAsync) {
-  isAsync = isAsync && !AsyncDisabled();
+  isAsync = isAsync && AsyncEnabled();
   if (isAsync && groupDepth_ > 0) {
     return deferAsync([this, addrs, chunkBytes, stream](bool a) {
       return RunAllToAll(addrs, chunkBytes, stream, a);
@@ -576,7 +576,7 @@ hipError_t CollectivesFacade::RunRaggedAllToAll(const void* input, void* output,
   if (numUpdates < 1 || numUpdates > kRaggedMaxUpdates) {
     return hipErrorInvalidValue;
   }
-  isAsync = isAsync && !AsyncDisabled();
+  isAsync = isAsync && AsyncEnabled();
   if (isAsync && groupDepth_ > 0) {
     return deferAsync([=](bool a) {
       return RunRaggedAllToAll(input, output, inOffs, sendSizes, outOffs, numUpdates,
@@ -622,7 +622,7 @@ hipError_t CollectivesFacade::RunCollectivePermute(const void* sendBuf, void* re
                                                    size_t numBytes, int srcPe,
                                                    const std::vector<int>& dstPes,
                                                    hipStream_t stream, bool isAsync) {
-  isAsync = isAsync && !AsyncDisabled();
+  isAsync = isAsync && AsyncEnabled();
   if (dstPes.size() > 1) {
     FACADE_PRINTF("CollectivePermute: unsupported dstPes.size()=%zu", dstPes.size());
     return hipErrorNotSupported;
