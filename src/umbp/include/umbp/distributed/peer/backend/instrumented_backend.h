@@ -117,6 +117,10 @@ class InstrumentedBackend final : public MediumBackend {
   }
   bool OwnsEvictionOrder() const override { return inner_->OwnsEvictionOrder(); }
   size_t Touch(const std::vector<std::string>& keys) override { return inner_->Touch(keys); }
+  std::vector<bool> Lease(const std::vector<std::string>& keys,
+                          std::chrono::milliseconds ttl) override {
+    return inner_->Lease(keys, ttl);
+  }
 
   void SetAutoFlushHook(size_t threshold, std::function<void()> cb) override {
     inner_->SetAutoFlushHook(threshold, std::move(cb));
@@ -137,6 +141,8 @@ class InstrumentedBackend final : public MediumBackend {
   // ---- slot lifecycle: measured, then forwarded ----
   std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>& reqs) override;
   std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& reqs) override;
+  bool BeginOwnerPull(uint64_t slot_id) override { return inner_->BeginOwnerPull(slot_id); }
+  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) override;
   std::vector<bool> BatchAbort(const std::vector<uint64_t>& slot_ids) override;
   std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,

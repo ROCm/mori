@@ -119,9 +119,48 @@ def _hip_default() -> dict:
 
 # Entries are the smallest geometry within ~3% of the best: fewer blocks holds fewer
 # CUs, which matters when this overlaps an expert GEMM. Those ties are policy, not
-# measurement -- a single bench point can be off 20% -- while the bucket EDGES come
-# from 10-40% effects.
+# measurement -- a single bench point can be off 20%.
 _DISPATCH_TABLE: dict = {
+    # EP8 model shapes and dtypes with no IntraNodeV2 rule; a dtype on 64 blocks
+    # throughout has no row. The gfx942/gfx950 dispatch derives its warps, so the warp
+    # column is unused. Dispatch us at 2048 | 16384 tokens a rank, row vs 64 blocks:
+    "mi300x": {
+        # Kimi-K2.6, 384 experts:
+        #   fp8    268.8 vs  275.1 | 1972.3 vs 2030.9
+        (8, 7168, 8, 48): {
+            "fp8": ((128, 64, 16), (None, 96, 16)),
+        },
+        # GLM-4.6, 160 experts:
+        #   fp8    203.6 vs  215.1 | 1527.0 vs 1620.7
+        (8, 5120, 8, 20): {
+            "fp8": ((256, 64, 16), (None, 96, 16)),
+        },
+        # Qwen3-235B-A22B (128 experts) and GLM-5.3-Flash (288 experts):
+        #   Qwen3-235B-A22B fp8    162.7 vs  176.8 | 1169.2 vs 1293.1
+        #   GLM-5.3-Flash   fp8    162.8 vs  177.1 | 1164.6 vs 1286.3
+        (8, 4096, 8, None): {
+            "fp8": ((64, 64, 16), (None, 128, 16)),
+        },
+        # gpt-oss-120b, 128 experts:
+        #   bf16   138.9 vs  144.8 |  987.1 vs 1032.0
+        (8, 2880, 4, 16): {
+            "bf16": ((128, 64, 16), (None, 96, 16)),
+        },
+        # Qwen3.5-35B-A3B, 256 experts:
+        #   bf16   158.5 vs  166.5 | 1121.2 vs 1206.0
+        #   fp8    128.6 vs  145.8 |  883.5 vs 1044.3
+        (8, 2048, 8, 32): {
+            "bf16": ((128, 64, 16), (None, 96, 16)),
+            "fp8": ((128, 64, 16), (None, 96, 16)),
+        },
+        # GLM-4.7-Flash, 64 experts:
+        #   bf16   105.9 vs  118.2 |  724.9 vs  821.9
+        #   fp8     87.2 vs  114.9 |  570.7 vs  818.1
+        (8, 2048, 4, 8): {
+            "bf16": ((256, 64, 16), (None, 128, 16)),
+            "fp8": ((128, 64, 16), (None, 128, 16)),
+        },
+    },
     # MI355X/gfx950 EP8 hidden 7168, 2026-08-11. No TDM here: the portable dispatch
     # reserves no LDS and copies with plain vectors, so bf16/fp8 stay bandwidth-bound
     # and the grid barely registers. Cost of 64x8 against the best of {64x8, 64x16,
@@ -142,6 +181,50 @@ _DISPATCH_TABLE: dict = {
         (8, 7168, 6, None): {
             None: ((None, 64, 8),),
             "fp4": ((None, 128, 8),),
+        },
+        # Model shapes and dtypes with no IntraNodeV2 rule, as under "mi300x".
+        # Kimi-K2.6, 384 experts:
+        #   fp8    234.1 vs  239.9 | 1729.2 vs 1763.6
+        # None / fp4 repeat (8, 7168, 8, None): an exact key hides its wildcard.
+        (8, 7168, 8, 48): {
+            None: ((None, 64, 8),),
+            "fp4": ((None, 128, 8),),
+            "fp8": ((512, 64, 8), (None, 96, 8)),
+        },
+        # GLM-4.6, 160 experts:
+        #   fp8    182.4 vs  192.6 | 1291.0 vs 1391.3
+        (8, 5120, 8, 20): {
+            "fp8": ((512, 64, 16), (None, 96, 16)),
+        },
+        # DeepSeek-V4.1-Flash, 384 experts:
+        #   fp4    129.3 vs  140.8 |  886.7 vs  990.9
+        (8, 5120, 6, 48): {
+            "fp4": ((128, 64, 16), (256, 128, 16), (None, 96, 16)),
+        },
+        # Qwen3-235B-A22B (128 experts) and GLM-5.3-Flash (288 experts):
+        #   Qwen3-235B-A22B fp8    151.6 vs  162.7 | 1063.4 vs 1176.2
+        #   GLM-5.3-Flash   fp8    152.0 vs  161.5 | 1049.3 vs 1152.9
+        (8, 4096, 8, None): {
+            "fp8": ((128, 64, 16), (None, 96, 16)),
+        },
+        # gpt-oss-120b, 128 experts:
+        #   bf16   126.2 vs  130.6 |  888.2 vs  931.2
+        (8, 2880, 4, 16): {
+            "bf16": ((512, 64, 16), (None, 96, 16)),
+        },
+        # Qwen3.5-35B-A3B, 256 experts:
+        #   bf16         same grid | 1060.3 vs 1098.2
+        #   fp8    148.9 vs  154.6 | 1068.4 vs 1092.9
+        (8, 2048, 8, 32): {
+            "bf16": ((4096, 64, 16), (None, 96, 16)),
+            "fp8": ((64, 64, 16), (512, 128, 16), (None, 96, 16)),
+        },
+        # GLM-4.7-Flash, 64 experts:
+        #   bf16   102.0 vs  112.4 |  676.1 vs  780.9
+        #   fp8    100.0 vs  120.2 |  673.7 vs  878.3
+        (8, 2048, 4, 8): {
+            "bf16": ((512, 64, 16), (None, 96, 16)),
+            "fp8": ((128, 64, 16), (512, 128, 16), (None, 96, 16)),
         },
     },
     # 4x gfx1250 at EP4, hidden 7168, 2026-08-11. topk moves the edges (it sets _tpi),
@@ -578,7 +661,7 @@ _CAPPED_COMBINE_TABLE: dict = {
 
 _CAPPED_COMBINE_PUSH_TABLE: dict = {}
 
-# The quantized scatter combine off gfx125x, every format: device -> shape -> buckets.
+# The scatter combine off gfx125x, quantized or not: device -> shape -> buckets.
 _SCATTER_COMBINE_TABLE: dict = {
     # MI300X EP8, 2026-11-16, dispatch 64x16, min of 2 rounds, fp8 1x128 combine us (1x32
     # within 2% at every point):
@@ -589,6 +672,9 @@ _SCATTER_COMBINE_TABLE: dict = {
     #   1024 233.9  223.6  210.5  198.2  201.7  211.6
     #   2048 441.1  417.4  386.9  359.7  360.2  371.9
     #   4096 892.2  836.4  763.4  690.4  684.5  692.0
+    # The unquantized bf16 scatter on the same rows, us at 32 / 128 / 512 / 4096
+    # tokens: 31.6 / 80.2 / 187.2 / 1092.3, against 34.7 / 81.6 / 221.7 / 1510.5 on
+    # the gather rows (64x4).
     "mi300x": {
         (8, 7168, 8, None): ((32, 64, 8), (128, 160, 4), (None, 256, 4)),
     },
@@ -600,6 +686,8 @@ _SCATTER_COMBINE_TABLE: dict = {
     #   512  119.5  102.7   96.7   96.7  103.6  | 112.5   92.5   75.4   76.2   79.8
     #   1024 210.3  172.9  157.4  159.0  157.2  | 200.3  157.1  117.3  121.2  113.8
     #   4096 845.3  653.0  547.8  564.8  502.1  | 800.3  603.5  399.9  426.8  333.2
+    # The unquantized bf16 scatter on the same rows: 26.3 / 63.8 / 139.0 / 773.8,
+    # against 31.1 / 58.0 / 160.7 / 970.3 on the gather rows.
     "mi355x": {
         (8, 7168, 8, None): ((32, 64, 8), (128, 160, 4), (512, 256, 4), (None, 256, 8)),
     },
@@ -796,7 +884,7 @@ def resolve_schedule(
 
     Intra adapts the schedule Config resolved: per phase, the IntraNodeV2 table's
     rules (its dispatch rules unless the op is quantized on gfx125x, its combine
-    rules only for an unquantized combine), else the Python table's; an explicit
+    rules only for an unquantized gather combine), else the Python table's; an explicit
     cfg.schedule is taken as given, and pinned or untuned geometry is one bucket.
     Inter names each bucket of internode_schedule() with its kernel family; tuned
     grids are clamped to ``cu_count``, the backend's own CU count. Loading and
@@ -977,14 +1065,15 @@ def lookup(
     dispatch_dtype=None,
     combine_dtype=None,
     profile=None,
+    scatter=False,
 ) -> dict:
     """HIP geometry for this device/shape/dtype, composed from HIP's own two tables.
 
     ``dtype`` is the dispatch wire ("bf16" / "fp8" / "fp4") and picks the dispatch
     half; ``quant_type`` picks the combine half. Each half is built independently,
     so either can be re-tuned without touching the other: its IntraNodeV2 table
-    rules when it has any (not for a quantized combine half, nor a quantized
-    dispatch half on gfx125x), else the Python table's,
+    rules when it has any (not for a quantized or scatter combine half, nor a
+    quantized dispatch half on gfx125x), else the Python table's,
     else the HIP single-shot default. A shape with neither half tuned gets the
     default and no schedule.
 
@@ -1019,7 +1108,7 @@ def lookup(
             _CAPPED_COMBINE_PUSH_TABLE.get(quant_type, {}), devs, *shape
         )
     gfx125x = bool(devs[0]) and is_gfx125x_arch(devs[0])
-    if comb is None and quant_type != "none" and not gfx125x:
+    if comb is None and (quant_type != "none" or scatter) and not gfx125x:
         comb = _first_bucket(_SCATTER_COMBINE_TABLE, devs, *shape)
     if comb is None:
         comb = _first_bucket(_COMBINE_TABLE, devs, *shape)
@@ -1027,8 +1116,9 @@ def lookup(
             capped_comb = _first_bucket(_CAPPED_COMBINE_TABLE, devs, *shape)
     if dispatch_dtype is None:
         dispatch_dtype, combine_dtype = _wire_dtypes(wire)
-    # The IntraNodeV2 tables time the gather combine, so a quantized combine keeps
-    # their dispatch half only; gfx125x's quantized ops keep the Python tables.
+    # The IntraNodeV2 tables time the gather combine, so a quantized or scatter
+    # combine keeps their dispatch half only; gfx125x's quantized ops keep the
+    # Python tables.
     if dispatch_dtype is not None and (quant_type == "none" or not gfx125x):
         table_disp, table_comb = intranode_buckets(
             world_size,
@@ -1039,7 +1129,7 @@ def lookup(
             experts_per_rank=experts_per_rank,
         )
         disp = table_disp or disp
-        if quant_type == "none":
+        if quant_type == "none" and not scatter:
             comb = table_comb or comb
     if profile == "capped":
         disp = _capped(

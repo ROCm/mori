@@ -161,45 +161,67 @@ def make_dispatch(
         for work_idx in range(global_warp_id, work_limit, global_warp_num):
             src_tok = work_idx // experts_per_token
             k_slot = work_idx % experts_per_token
-            dest_expert = buffer_load(
-                rsrc_inp_idx, work_idx, vec_width=1, dtype=T.i32()
-            )
-            # Dedup: one token routed to several experts on the SAME dest PE must
-            # be sent only once. Each lane l (< k) inspects this token's l-th
-            # expert; if a LOWER lane already targets our dest_pe, this
-            # (src_tok, k_slot) is a duplicate and gets dropped. safe_lane keeps
-            # the probe in-bounds for lanes >= k_slot.
-            safe_lane = arith.select(lane < k_slot, lane, 0)
-            lane_expert = buffer_load(
-                rsrc_inp_idx,
-                src_tok * experts_per_token + safe_lane,
-                vec_width=1,
-                dtype=T.i32(),
-            )
-            dest_pe = dest_expert // experts_per_rank
-            lane_dest_pe = lane_expert // experts_per_rank
-            dup_per_lane = arith.select(
-                lane_dest_pe == dest_pe, arith.select(lane < k_slot, lane, WAVE), WAVE
-            )
-            dup_ballot = ballot(_BALLOT_INT(), dup_per_lane < WAVE)
-            is_dup = dup_ballot != 0
-
             if const_expr(replay):
-                # decode dest_tok_id from cached tok_map (skip atomic alloc; same layout)
+                # Replay takes rank and row from the cached tok_map (no atomic), as HIP
+                # does: the routing is the handle's, whatever ids this call is given.
                 cached = buffer_load(rsrc_tok_map, work_idx, vec_width=1, dtype=T.i32())
-                is_dup_or_overflow = cached >= sentinel_val
-                do_publish = cached < sentinel_val
+                is_dup_or_overflow = arith.cmpi(
+                    arith.CmpIPredicate.uge, cached, arith.constant(sentinel_val)
+                )
+                do_publish = arith.cmpi(
+                    arith.CmpIPredicate.ult, cached, arith.constant(sentinel_val)
+                )
+                dest_pe = arith.select(
+                    do_publish, cached // max_recv, arith.constant(0)
+                )
                 dest_tok_id = cached - dest_pe * max_recv
             else:
+                dest_expert = buffer_load(
+                    rsrc_inp_idx, work_idx, vec_width=1, dtype=T.i32()
+                )
+                # Dedup: one token routed to several experts on the SAME dest PE must
+                # be sent only once. Each lane l (< k) inspects this token's l-th
+                # expert; if a LOWER lane already targets our dest_pe, this
+                # (src_tok, k_slot) is a duplicate and gets dropped. safe_lane keeps
+                # the probe in-bounds for lanes >= k_slot.
+                safe_lane = arith.select(lane < k_slot, lane, 0)
+                lane_expert = buffer_load(
+                    rsrc_inp_idx,
+                    src_tok * experts_per_token + safe_lane,
+                    vec_width=1,
+                    dtype=T.i32(),
+                )
+                # An id outside [0, npes * experts_per_rank) marks a slot not to send (-1
+                # on padding rows), as in the HIP kernel: drop it like a duplicate, never
+                # dedup against it, and clamp its dest_pe to 0. One unsigned compare.
+                n_exp = arith.constant(npes * experts_per_rank)
+                valid = arith.cmpi(arith.CmpIPredicate.ult, dest_expert, n_exp)
+                invalid = arith.cmpi(arith.CmpIPredicate.uge, dest_expert, n_exp)
+                dest_pe = arith.select(
+                    invalid, arith.constant(0), dest_expert // experts_per_rank
+                )
+                lane_dest_pe = lane_expert // experts_per_rank
+                lane_ok = arith.cmpi(arith.CmpIPredicate.ult, lane_expert, n_exp)
+                lane_dups = arith.select(lane_ok, lane_dest_pe == dest_pe, lane_ok)
+                dup_per_lane = arith.select(
+                    lane_dups, arith.select(lane < k_slot, lane, WAVE), WAVE
+                )
+                dup_ballot = ballot(_BALLOT_INT(), dup_per_lane < WAVE)
+                is_dup = arith.select(invalid, invalid, dup_ballot != 0)
                 dest_tok_lane0 = arith.constant(0)
                 if lane == 0:
                     if dup_ballot == 0:
-                        peer_tok_off = fx.Int64(window.lsa_ptr(dest_pe, off_tok_off))
-                        dest_tok_lane0 = P.atomic_add_global(peer_tok_off, fx.Int32(1))
+                        if valid:
+                            peer_tok_off = fx.Int64(
+                                window.lsa_ptr(dest_pe, off_tok_off)
+                            )
+                            dest_tok_lane0 = P.atomic_add_global(
+                                peer_tok_off, fx.Int32(1)
+                            )
                 dest_tok_id = readlane(T.i32(), dest_tok_lane0, 0)
                 overflow = dest_tok_id >= max_recv
                 is_dup_or_overflow = arith.select(is_dup, is_dup, overflow)
-                no_dup = dup_ballot == 0
+                no_dup = arith.select(is_dup, arith.constant(1), arith.constant(0)) == 0
                 in_cap = dest_tok_id < max_recv
                 do_publish = arith.select(no_dup, in_cap, no_dup)
                 tok_map_entry = arith.select(
@@ -326,8 +348,8 @@ def make_dispatch(
             # ── Phase 2: grid barrier + per-peer count signal ──
             # s_barrier only syncs wavefronts; drain memory counters first so the
             # token/count stores above are complete before the grid barrier makes
-            # them visible to peers (unlike HIP __syncthreads, gpu.barrier has no
-            # implicit s_waitcnt).
+            # them visible to peers (neither gpu.barrier nor HIP __syncthreads waits
+            # for vector-memory stores).
             P.waitcnt_all()
             fx.barrier()
             if tid == 0:

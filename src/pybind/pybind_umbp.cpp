@@ -172,8 +172,7 @@ void RegisterMoriUmbp(py::module_& m) {
 
   py::class_<UMBPDurabilityConfig>(m, "UMBPDurabilityConfig")
       .def(py::init<>())
-      .def_readwrite("mode", &UMBPDurabilityConfig::mode)
-      .def_readwrite("enable_background_gc", &UMBPDurabilityConfig::enable_background_gc);
+      .def_readwrite("mode", &UMBPDurabilityConfig::mode);
 
   py::class_<UMBPSsdConfig>(m, "UMBPSsdConfig")
       .def(py::init<>())
@@ -340,8 +339,6 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("copy_pipeline", &UMBPConfig::copy_pipeline)
       .def_readwrite("kv_indexer", &UMBPConfig::kv_indexer)
       .def_readwrite("role", &UMBPConfig::role)
-      .def_readwrite("follower_mode", &UMBPConfig::follower_mode)
-      .def_readwrite("force_ssd_copy_on_write", &UMBPConfig::force_ssd_copy_on_write)
       .def_readwrite("distributed", &UMBPConfig::distributed)
       .def_readwrite("standalone_process", &UMBPConfig::standalone_process)
       .def_readwrite("backend_policy_path", &UMBPConfig::backend_policy_path)
@@ -379,6 +376,8 @@ void RegisterMoriUmbp(py::module_& m) {
       .def("batch_prefetch", &IUMBPClient::BatchPrefetch, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())
       .def("batch_touch", &IUMBPClient::BatchTouch, py::arg("keys"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("batch_remove", &IUMBPClient::BatchRemove, py::arg("keys"),
            py::call_guard<py::gil_scoped_release>())
       .def("clear", &IUMBPClient::Clear, py::call_guard<py::gil_scoped_release>())
       .def("flush", &IUMBPClient::Flush, py::call_guard<py::gil_scoped_release>())
