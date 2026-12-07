@@ -306,11 +306,15 @@ def run_moe_block(
                 inter_node_dest_map=inter_maps[0],
                 inter_node_send_map=inter_maps[1],
             )
+        # The InterNodeV1 dispatch kernel dereferences the weights buffer
+        # unconditionally (unlike IntraNode, which guards it), so hand it a dummy
+        # zeros buffer; the resulting weight grad is discarded below.
+        bwd_weights = jnp.zeros(topk_idx.shape, dtype=jnp.float32) if is_inter else None
         # Reuse the forward handle after every rank has completed forward combine.
         # VJP(combine) == dispatch, replaying the forward dest-slot map.
         g_y, _gi, _gn, _gw, _gs = op.dispatch(
             g_out,
-            None,
+            bwd_weights,
             None,
             topk_idx,
             has_side_effect=True,
