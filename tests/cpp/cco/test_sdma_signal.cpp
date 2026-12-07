@@ -35,6 +35,8 @@
 // Every part also calls quiet() after signals that target the peer — the core
 // requirement that a remote-targeted signal no longer deadlocks the sender.
 
+#include <algorithm>
+
 #include "cco_test_harness.hpp"
 
 static const size_t PER_RANK_VMM_SIZE = 256ULL * 1024 * 1024;
@@ -229,7 +231,8 @@ int run_test(int rank, int nranks, const mori::cco::ccoUniqueId& uid) {
       return true;
     };
 
-    // Every LSA peer has a queue per channel, and its signal pool at the symmetric address.
+    // Every LSA peer has a queue per channel, and its signal pool at the symmetric address. No
+    // two slots share a queue: this team is far smaller than a GPU's queue budget.
     bool okL = true;
     {
       std::vector<void*> handles(static_cast<size_t>(nranks) * nq);
@@ -242,6 +245,9 @@ int run_test(int rank, int nranks, const mori::cco::ccoUniqueId& uid) {
         if (peerSig[l] != mori::cco::ccoGetPeerPtr(comm, devComm.sdma.signalBuf, l)) okL = false;
         for (int q = 0; q < nq; q++) okL = okL && handles[l * nq + q] != nullptr;
       }
+      std::vector<void*> sorted(handles);
+      std::sort(sorted.begin(), sorted.end());
+      okL = okL && std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end();
       if (!okL) fprintf(stderr, "[rank %d] L: bad SDMA queue slots or pool pointers\n", rank);
     }
 

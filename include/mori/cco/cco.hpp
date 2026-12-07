@@ -978,7 +978,8 @@ struct ccoComm {
   ccoProviderType providerType{CCO_PROVIDER_UNKNOWN};
 
   // SDMA queue handles (per-comm, sized lsaSize * sdmaNumQueue, indexed by lsaRank).
-  // A peer on another host of the LSA team shares this GPU's loopback queues.
+  // gfx1250: from this GPU's queue pool, a queue per slot until the pool is full. Elsewhere a
+  // peer on another host of the LSA team shares this GPU's loopback queues.
   ccoSdmaQueueDeviceHandle** sdmaDevHandles{nullptr};
   int sdmaNumQueue{0};
 
@@ -2938,8 +2939,8 @@ struct ccoSdma {
   // the pair. Caveats: the queue is blocked until the condition holds, so
   // anything else posted to it waits too, and a flag that never arrives parks it
   // for good. A full ring spins the poster until the wait clears. Thread scope
-  // posts one active lane at a time. A peer on another host of the LSA team uses
-  // this GPU's loopback queue, so a wait posted for it also parks loopback work.
+  // posts one active lane at a time. Where peers share a queue (see
+  // ccoComm::sdmaDevHandles), a wait posted for one parks the others too.
   template <typename Coop = ccoCoopThread, uint32_t optFlags = ccoSdmaOptFlagsDefault>
   __device__ inline void postWaitMem(int peer, int queueId, ccoWindow_t win, size_t offset,
                                      uint32_t value, ccoSdmaCmp cmp = ccoSdmaCmpEq,

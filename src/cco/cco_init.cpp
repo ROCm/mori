@@ -89,19 +89,42 @@ void ccoSdmaReportNoQueues(bool asked, int requestedChannels, const char* why) {
 #if BUILD_CCO_SDMA
 // This rank's queue slots [lsaSize * n], indexed by lsaRank; returns n, or 0 and sets `why`.
 //
-// SDMA reaches the LSA team: a copy engine addresses the same flat VA as the CUs. A peer on this
-// host takes the queues of this GPU's KFD link to it. A peer on another host of the vPOD has no KFD
-// node here and takes this GPU's own (loopback) queues, which reach it through the flat VA. Queues
-// are keyed on host-global KFD node ids, so sliced HIP_VISIBLE_DEVICES is fine.
+// SDMA reaches the LSA team: a copy engine addresses the same flat VA as the CUs. Queues are keyed
+// on host-global KFD node ids, so sliced HIP_VISIBLE_DEVICES is fine.
+// - gfx1250: every slot comes from this GPU's queue pool, for a peer on this host or across the
+//   fabric alike. Slot (lsa, q) takes pool queue (lsa * n + q) mod the pool size, so each slot has
+//   a queue of its own until the pool is full.
+// - Other GPUs: a peer on this host takes the queues of this GPU's KFD link to it. A peer on
+//   another host has no KFD node here and takes this GPU's own (loopback) queues.
 int ccoSdmaCollectSlots(ccoComm* comm, int requestedChannels,
                         std::vector<ccoSdmaQueueDeviceHandle*>& slots, std::string& why) {
   if (!comm->ctx->IsSdmaEnabled()) {
     why = "MORI_ENABLE_SDMA is not enabled";
     return 0;
   }
+  const int srcNode = comm->ctx->LocalKfdNode();
+  anvil::anvil.init();
+  if (srcNode >= 0 && anvil::anvil.usesQueuePool(srcNode)) {
+    int n = requestedChannels;
+    if (n > anvil::kMaxSdmaChannelsPerPair) {
+      MORI_SHMEM_WARN("sdmaQueueCount {} exceeds the maximum, clamping to {}", n,
+                      anvil::kMaxSdmaChannelsPerPair);
+      n = anvil::kMaxSdmaChannelsPerPair;
+    }
+    const int want = comm->lsaSize * n;
+    const int pool = std::min(anvil::anvil.ensureQueuePool(srcNode, want), want);
+    if (pool == 0) {
+      why = "no SDMA engine of this GPU has a free queue slot";
+      return 0;
+    }
+    for (int i = 0; i < want; i++) {
+      auto* queue = anvil::anvil.getPoolQueue(srcNode, i % pool);
+      slots.push_back(reinterpret_cast<ccoSdmaQueueDeviceHandle*>(queue->deviceHandle()));
+    }
+    return n;
+  }
   comm->ctx->EnsureSdmaTransport(requestedChannels);
   const int numQueue = comm->ctx->SdmaChannels();
-  const int srcNode = comm->ctx->LocalKfdNode();
   for (int lsa = 0; lsa < comm->lsaSize; lsa++) {
     const int pe = comm->myNodeStart + lsa;
     const int dstNode =
