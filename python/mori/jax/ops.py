@@ -137,8 +137,10 @@ class EpDispatchCombineOp:
         has_dependency = dependency is not None
         # InterNodeV1 carries two extra routing maps through capture and replay.
         is_inter = self._is_internode_v1()
-        if has_routing and is_inter and (
-            inter_node_dest_map is None or inter_node_send_map is None
+        if (
+            has_routing
+            and is_inter
+            and (inter_node_dest_map is None or inter_node_send_map is None)
         ):
             raise ValueError(
                 "InterNodeV1 replay dispatch requires `inter_node_dest_map` and "
@@ -211,8 +213,15 @@ class EpDispatchCombineOp:
         routing_out = None
         if return_routing:
             if is_inter:
-                *output, dest_map_out, src_map_out, inter_dest_out, inter_send_out = output
-                routing_out = (dest_map_out, src_map_out, inter_dest_out, inter_send_out)
+                *output, dest_map_out, src_map_out, inter_dest_out, inter_send_out = (
+                    output
+                )
+                routing_out = (
+                    dest_map_out,
+                    src_map_out,
+                    inter_dest_out,
+                    inter_send_out,
+                )
             else:
                 *output, dest_map_out, src_map_out = output
                 routing_out = (dest_map_out, src_map_out)
