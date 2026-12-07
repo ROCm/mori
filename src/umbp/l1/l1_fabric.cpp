@@ -34,8 +34,8 @@
 #include <type_traits>
 #include <utility>
 
-#include "mori/utils/hip_compat.hpp"
 #include "mori/io/common.hpp"
+#include "mori/utils/hip_compat.hpp"
 #include "src/io/fabric/copy_plan.hpp"
 #include "src/io/fabric/vpod_topology.hpp"
 
@@ -485,7 +485,8 @@ bool DescribeFabricMemory(const ExternalMemory& external, uint64_t bytes,
                           mori::io::MemoryDesc* desc, std::string* error) {
   Descriptor decoded;
   if (external.kind != "hip_fabric" || !Decode(external.handle, &decoded, error) ||
-      !ValidateFabricRange(external.handle, external.offset, bytes, error)) return false;
+      !ValidateFabricRange(external.handle, external.offset, bytes, error))
+    return false;
   *desc = {};
   std::copy(decoded.token.begin(), decoded.token.end(), desc->fabricHandle.begin());
   desc->fabricAllocSize = decoded.allocation_bytes;

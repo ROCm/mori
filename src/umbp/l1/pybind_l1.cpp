@@ -171,8 +171,8 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           "Slots published or released stay unsettled until commit(stamp or later).")
       .def(
           "commit",
-          [](L1Client& client, const std::string& pool_id, uint64_t committed,
-             uint32_t timeout_ms, uint32_t part) {
+          [](L1Client& client, const std::string& pool_id, uint64_t committed, uint32_t timeout_ms,
+             uint32_t part) {
             Status status;
             {
               py::gil_scoped_release release;
@@ -180,8 +180,8 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
             }
             Check(status);
           },
-          py::arg("pool_id"), py::arg("committed"), py::arg("timeout_ms") = 120000,
-          py::kw_only(), py::arg("part") = 0,
+          py::arg("pool_id"), py::arg("committed"), py::arg("timeout_ms") = 120000, py::kw_only(),
+          py::arg("part") = 0,
           "The device of part `part` has finished every write before `committed`. "
           "timeout_ms bounds RPC waiting; a timeout does not establish cancellation or drain.")
       .def(

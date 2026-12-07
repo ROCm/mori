@@ -21,10 +21,10 @@
 // SOFTWARE.
 #pragma once
 
-#include <stdexcept>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,7 +41,6 @@ class TransferCompletionUnknown : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
 };
-
 
 // ---------------------------------------------------------------------------
 //  The transfer layer (design doc §4)

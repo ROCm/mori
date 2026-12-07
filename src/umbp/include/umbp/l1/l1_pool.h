@@ -27,11 +27,11 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
-#include <stdexcept>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -552,7 +552,7 @@ class PoolManager {
     SlotState state = SlotState::kVacant;
     // A cached slot stands in `Pool::lru`, or in `Pool::kept` when `kept`.
     bool kept = false;
-    uint32_t pins = 0;  // in-flight copies reading this slot
+    uint32_t pins = 0;     // in-flight copies reading this slot
     uint32_t writers = 0;  // held destinations may not be released or published while writing
     // Its neighbours in that list.
     uint32_t prev = kNoSlot;
@@ -747,7 +747,9 @@ class PoolManager {
                       bool settled_only = false, std::vector<StoreSlot>* victims = nullptr);
   // The pool's store call; `.store` is null when the pool has none.
   StoreCall StoreCallLocked(const Pool* pool) const;
-  bool BackedLocked(const Pool* pool) const { return store_on_ && pool->backed && !pool->quarantined; }
+  bool BackedLocked(const Pool* pool) const {
+    return store_on_ && pool->backed && !pool->quarantined;
+  }
   // Whether `slot`'s content is the last a fetch could reach in L1: no other
   // pool of the group holds its key, or pools are not each other's sources.
   bool LastCopyLocked(const Slot& slot) const;

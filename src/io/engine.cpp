@@ -587,7 +587,8 @@ MemoryDesc IOEngine::RegisterFabricMemory(void* data, size_t size, int device,
   memory.size = size;
   memory.loc = MemoryLocationType::GPU;
   backend->second->RegisterMemory(memory);
-  if (std::all_of(memory.fabricHandle.begin(), memory.fabricHandle.end(), [](auto b) { return b == 0; }))
+  if (std::all_of(memory.fabricHandle.begin(), memory.fabricHandle.end(),
+                  [](auto b) { return b == 0; }))
     throw std::invalid_argument("adopted memory has no FABRIC token");
   memPool.insert({memory.id, memory});
   return memory;

@@ -35,7 +35,9 @@
 #include "umbp/common/config.h"
 #include "umbp/distributed/types.h"
 
-namespace mori::io { struct MemoryDesc; }
+namespace mori::io {
+struct MemoryDesc;
+}
 
 namespace mori::umbp {
 

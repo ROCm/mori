@@ -133,8 +133,8 @@ void CompositeTransferEngine::RecordSettled(size_t engine_index, TransferDirecti
   if (failed_plans > 0) c.failed_plans.fetch_add(failed_plans, std::memory_order_relaxed);
 }
 
-TransferRef CompositeTransferEngine::RegisterFabricMemory(
-    void* base, size_t size, int device, const mori::io::MemoryDesc& exported) {
+TransferRef CompositeTransferEngine::RegisterFabricMemory(void* base, size_t size, int device,
+                                                          const mori::io::MemoryDesc& exported) {
   for (auto& engine : engines_) {
     auto ref = engine->RegisterFabricMemory(base, size, device, exported);
     if (ref.HasMemoryDesc()) return ref;

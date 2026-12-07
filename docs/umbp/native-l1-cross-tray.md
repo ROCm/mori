@@ -22,6 +22,10 @@ Drained ReleaseRead itself can retry in the background as described below.
 Concurrent requests can replace
 the hint, reducing its hit rate without bypassing read validation.
 
+For integrated multipart DRAM pools with HBM peer sources disabled, see
+[multipart FABRIC DRAM pools](multipart-fabric-dram.md). The single-part
+HBM sharing path described here retains its existing restrictions.
+
 ## Deployment
 
 Both trays need HIP FABRIC GPUs in the same active vPOD/fabric domain. Workers,

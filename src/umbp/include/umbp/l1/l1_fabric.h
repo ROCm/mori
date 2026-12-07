@@ -26,7 +26,9 @@
 
 #include "umbp/l1/l1_pool.h"
 
-namespace mori::io { struct MemoryDesc; }
+namespace mori::io {
+struct MemoryDesc;
+}
 
 namespace mori::umbp::l1 {
 

@@ -579,8 +579,8 @@ std::vector<std::shared_ptr<l1::PeerApi>> L1PeersFromEnv() {
     const std::string entry = addresses.substr(start, end - start);
     const size_t first = entry.find_first_not_of(" \t\r\n");
     if (first != std::string::npos) {
-      peers.push_back(l1::MakeL1Peer(entry.substr(first, entry.find_last_not_of(" \t\r\n") -
-                                                          first + 1)));
+      peers.push_back(
+          l1::MakeL1Peer(entry.substr(first, entry.find_last_not_of(" \t\r\n") - first + 1)));
     }
     if (end == std::string::npos) break;
     start = end + 1;
@@ -1323,8 +1323,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     explicit L1Store(Impl* server)
         : server_(server),
           inner_(MakeL1BackingStore(server->client_.get(), mori::io::MemoryLocationType::GPU,
-                                   server->l1_fabric_ ? MemoryRegistration::kPinned
-                                                      : MemoryRegistration::kLocalCopyOnly)) {}
+                                    server->l1_fabric_ ? MemoryRegistration::kPinned
+                                                       : MemoryRegistration::kLocalCopyOnly)) {}
 
     bool AddMemory(void* base, uint64_t bytes, int device, std::string* error,
                    const l1::ExternalMemory* external = nullptr) override {

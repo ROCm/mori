@@ -1,4 +1,25 @@
 // Copyright © Advanced Micro Devices, Inc. All rights reserved.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+// Copyright © Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: MIT
 // CPU-only tests of the production peer state machine. The injected backend
 // uses host bytes; descriptor parsing, slot ownership and peer grants are real.
@@ -68,8 +89,7 @@ class TestMemory final : public MemoryApi {
     last_fragments = fragments;
     if (on_copy) on_copy();
     if (!outcome.ok) return outcome;
-    for (const auto& fragment : fragments)
-      std::memcpy(fragment.dst, fragment.src, fragment.bytes);
+    for (const auto& fragment : fragments) std::memcpy(fragment.dst, fragment.src, fragment.bytes);
     return outcome;
   }
   std::atomic<int> imports{0}, unimports{0}, copies{0};
@@ -145,7 +165,8 @@ class L1PeerTest : public ::testing::Test {
   void Fill(const std::string& id, uint32_t slot, unsigned char value) {
     auto& bytes = directory->at(handles[id]);
     for (const auto& region : layout.regions)
-      std::memset(bytes.data() + region.offset + slot * region.unit_bytes, value, region.unit_bytes);
+      std::memset(bytes.data() + region.offset + slot * region.unit_bytes, value,
+                  region.unit_bytes);
   }
   bool Equals(const std::string& id, uint32_t slot, unsigned char value) {
     const auto& bytes = directory->at(handles[id]);
@@ -191,8 +212,9 @@ class L1PeerTest : public ::testing::Test {
 
 class AlwaysHitStore final : public BackingStore {
  public:
-  bool AddMemory(void*, uint64_t, int, std::string*,
-                 const ExternalMemory* = nullptr) override { return !refuse_memory; }
+  bool AddMemory(void*, uint64_t, int, std::string*, const ExternalMemory* = nullptr) override {
+    return !refuse_memory;
+  }
   void RemoveMemory(void*) override {}
   std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
     return std::vector<bool>(blocks.size(), true);
@@ -262,13 +284,13 @@ TEST_F(L1PeerTest, FailedPartCleanupRetainsOtherOwnersMappings) {
       store->refuse_memory = true;
       dest_api->on_unimport = [](int, void*) { throw std::runtime_error("unmap failed"); };
     }
-    const auto attached = dest->Attach("pp", "pp", part, kBytes,
-                                      {handle, 0, "hip_fabric"}, PartSpec{part, 2});
+    const auto attached =
+        dest->Attach("pp", "pp", part, kBytes, {handle, 0, "hip_fabric"}, PartSpec{part, 2});
     EXPECT_EQ(attached.status.ok, part == 0);
   }
   const auto stats = dest->Stats();
-  const auto pp = std::find_if(stats.begin(), stats.end(),
-                             [](const auto& row) { return row.pool_id == "pp"; });
+  const auto pp =
+      std::find_if(stats.begin(), stats.end(), [](const auto& row) { return row.pool_id == "pp"; });
   ASSERT_NE(pp, stats.end());
   EXPECT_EQ(pp->bytes, 2 * kBytes);
   EXPECT_TRUE(dest->HasPendingCopies());
@@ -350,15 +372,16 @@ TEST_P(L1PeerRunTest, CoalescesOnlyValidatedContiguousRangesInOneDescriptor) {
   EXPECT_EQ(peer->releases, 1);
   EXPECT_EQ(dest_api->imports.load() - dest_api->unimports.load(), 1);  // Own arena remains mapped.
   for (size_t k = 0; k < keys.size(); ++k) {
-    EXPECT_TRUE(source->Apply(owners[k], {{OpKind::kPublish, src_slots[k], keys[k] + "-changed"}}).ok);
+    EXPECT_TRUE(
+        source->Apply(owners[k], {{OpKind::kPublish, src_slots[k], keys[k] + "-changed"}}).ok);
     EXPECT_TRUE(dest->Apply("dst", {{OpKind::kRelease, options.dst_slots[k], ""}}).ok);
   }
 }
 INSTANTIATE_TEST_SUITE_P(Layouts, L1PeerRunTest,
-                        ::testing::Values("Contiguous", "Unaligned", "ReversedDestination",
-                                          "GappedDestination", "ReversedSource", "DifferentHandle",
-                                          "RepeatedSource"),
-                        [](const auto& info) { return info.param; });
+                         ::testing::Values("Contiguous", "Unaligned", "ReversedDestination",
+                                           "GappedDestination", "ReversedSource", "DifferentHandle",
+                                           "RepeatedSource"),
+                         [](const auto& info) { return info.param; });
 
 TEST_F(L1PeerTest, SourceRequiresCommitAndMatchingGroupAndLayout) {
   Publish(*source, "src", {"a"}, 7);
@@ -403,16 +426,15 @@ TEST_F(L1PeerTest, ReadGrantsAreIdempotentAndRejectStaleOwnersOrOperationReuse) 
 TEST_F(L1PeerTest, PeerReadPinsProtectTheUpstreamKeptEvictionList) {
   source->SetEvictionPolicy(1);
   const auto slots = Publish(*source, "src", {"a", "b", "c", "d", "e", "f", "g", "h"});
-  for (uint32_t slot : slots)
-    ASSERT_TRUE(source->Apply("src", {{OpKind::kRelease, slot, ""}}).ok);
+  for (uint32_t slot : slots) ASSERT_TRUE(source->Apply("src", {{OpKind::kRelease, slot, ""}}).ok);
   // With no spare copies, eviction moves the cached slots to `kept` first.
   ASSERT_EQ(source->Allocate("src", 1).slots, (std::vector<uint32_t>{slots[0]}));
   auto request = Read("kept");
   request.keys = {"b"};
   ASSERT_EQ(source->AcquireRead(request).available, 1u);
   const auto granted = source->Allocate("src", kSlots - 1).slots;
-  EXPECT_EQ(granted, (std::vector<uint32_t>{slots[2], slots[3], slots[4], slots[5], slots[6],
-                                         slots[7]}));
+  EXPECT_EQ(granted,
+            (std::vector<uint32_t>{slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]}));
   EXPECT_TRUE(Equals("src", slots[1], 12));
   ASSERT_TRUE(source->ReleaseRead(Read("kept").operation_id, source->Incarnation(), true).ok);
   EXPECT_EQ(source->Allocate("src", 1).slots, (std::vector<uint32_t>{slots[1]}));
@@ -519,7 +541,10 @@ TEST_F(L1PeerTest, DestinationCannotBeReusedWhileCopyIsRunning) {
   auto options = Destinations(1);
   std::promise<void> started, finish;
   auto gate = finish.get_future().share();
-  dest_api->on_copy = [&] { started.set_value(); gate.wait(); };
+  dest_api->on_copy = [&] {
+    started.set_value();
+    gate.wait();
+  };
   auto result = std::async(std::launch::async, [&] { return dest->Fetch("dst", {"a"}, options); });
   started.get_future().wait();
   EXPECT_FALSE(dest->Apply("dst", {{OpKind::kRelease, options.dst_slots[0], ""}}).ok);
@@ -658,7 +683,7 @@ TEST_P(L1PeerHintTest, StaleOwnerRetriesOnlyAfterConfirmedRelease) {
   EXPECT_TRUE(dest->Detach("dst").ok);
 }
 INSTANTIATE_TEST_SUITE_P(Release, L1PeerHintTest,
-                        ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool()));
 
 class L1PeerFetchTest : public L1PeerTest {
  protected:
@@ -715,8 +740,8 @@ TEST_P(L1PeerPrefixTest, FetchAndProbeContinueUntilTheFirstMissingKey) {
   EXPECT_TRUE(dest->Detach("dst").ok);
 }
 INSTANTIATE_TEST_SUITE_P(Prefixes, L1PeerPrefixTest,
-                        ::testing::Values(std::make_tuple(300u, 0u), std::make_tuple(200u, 0u),
-                                          std::make_tuple(300u, 17u)));
+                         ::testing::Values(std::make_tuple(300u, 0u), std::make_tuple(200u, 0u),
+                                           std::make_tuple(300u, 17u)));
 
 class L1PeerFailureTest : public L1PeerFetchTest,
                           public ::testing::WithParamInterface<std::string> {};
@@ -747,14 +772,15 @@ TEST_P(L1PeerFailureTest, LaterWindowFailureReleasesPinsAndWritersForRetry) {
   EXPECT_TRUE(dest->Detach("dst").ok);
 }
 INSTANTIATE_TEST_SUITE_P(Failures, L1PeerFailureTest,
-                        ::testing::Values("Import", "AcquireReply", "DrainedCopy", "WrongUnit",
-                                          "OutOfRange", "HandleIndex", "Descriptor"),
-                        [](const auto& info) { return info.param; });
+                         ::testing::Values("Import", "AcquireReply", "DrainedCopy", "WrongUnit",
+                                           "OutOfRange", "HandleIndex", "Descriptor"),
+                         [](const auto& info) { return info.param; });
 
 TEST_F(L1PeerFetchTest, LostReleaseRetriesAfterReturningCompletedPrefix) {
   ASSERT_EQ(Probe(keys).available, keys.size());
   peer->lose_release = true;
-  peer->throw_release = true;  // The initial attempt deterministically exercises exception handling.
+  peer->throw_release =
+      true;  // The initial attempt deterministically exercises exception handling.
   ExpectPrefix(dest->Fetch("dst", keys, options), 128);
   EXPECT_EQ(peer->acquires, 1);
   EXPECT_GE(peer->releases, 1);
@@ -810,9 +836,8 @@ TEST_F(L1PeerFetchTest, UnknownLaterCompletionRetainsCurrentGrantAndQuarantines)
                   const bool ok =
                       !result.status.ok && result.completion_unknown && result.slots.empty() &&
                       peer->acquires == 2 && peer->releases == 1 &&
-                      dest_api->unimports == (unimport_failure ? 2 : 1) &&
-                      dest_api->imports == 3 && !dest->Detach("dst").ok &&
-                      !dest->Allocate("dst", 1).status.ok &&
+                      dest_api->unimports == (unimport_failure ? 2 : 1) && dest_api->imports == 3 &&
+                      !dest->Detach("dst").ok && !dest->Allocate("dst", 1).status.ok &&
                       !dest->Apply("dst", {{OpKind::kRelease, options.dst_slots[128], ""}}).ok &&
                       source->Apply("src", {{OpKind::kPublish, 0, "released"}}).ok &&
                       !source->Apply("src", {{OpKind::kPublish, 128, "pinned"}}).ok;

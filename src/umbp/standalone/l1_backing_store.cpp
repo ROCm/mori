@@ -20,9 +20,6 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "umbp/standalone/l1_backing_store.h"
-#include "umbp/distributed/transfer/transfer_engine.h"
-#include "umbp/l1/l1_fabric.h"
-
 
 #include <cstdint>
 #include <map>
@@ -30,6 +27,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "umbp/distributed/transfer/transfer_engine.h"
+#include "umbp/l1/l1_fabric.h"
 
 namespace mori::umbp::standalone {
 namespace {
@@ -59,8 +59,8 @@ class ClientL1BackingStore final : public l1::BackingStore {
     if (gpu && external && external->kind == "hip_fabric") {
       mori::io::MemoryDesc exported;
       if (!l1::DescribeFabricMemory(*external, bytes, &exported, error)) return false;
-      registered = client_->RegisterFabricMemory(reinterpret_cast<uintptr_t>(base), bytes,
-                                                 device, exported);
+      registered =
+          client_->RegisterFabricMemory(reinterpret_cast<uintptr_t>(base), bytes, device, exported);
     } else {
       registered = client_->RegisterMemory(reinterpret_cast<uintptr_t>(base), bytes, location_,
                                            gpu ? device : -1, registration_);
@@ -84,8 +84,8 @@ class ClientL1BackingStore final : public l1::BackingStore {
   std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks) override {
     Ranges ranges(space, blocks);
     try {
-      return client_->BatchPutRanges(ranges.keys, ranges.object_sizes, ranges.addresses, ranges.sizes,
-                                    ranges.offsets);
+      return client_->BatchPutRanges(ranges.keys, ranges.object_sizes, ranges.addresses,
+                                     ranges.sizes, ranges.offsets);
     } catch (const TransferCompletionUnknown& error) {
       throw l1::BackingStoreCompletionUnknown(error.what());
     }

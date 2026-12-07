@@ -329,7 +329,8 @@ class L1Peer final : public PeerApi {
     for (const pb::PeerReadRegion& region : response.regions()) {
       const uint32_t index = region.handle_index();
       if (index == 0 || index > static_cast<uint32_t>(indices.size())) {
-        return {Status::Error("native L1 read has an invalid handle reference"), result.incarnation};
+        return {Status::Error("native L1 read has an invalid handle reference"),
+                result.incarnation};
       }
       result.regions.push_back(PeerReadRegion{indices[index - 1], region.offset(), region.bytes()});
     }
@@ -519,7 +520,7 @@ AllocateResult L1Client::Allocate(const std::string& pool_id, uint32_t count, ui
 }
 
 Status L1Client::Commit(const std::string& pool_id, uint64_t committed, uint32_t timeout_ms,
-                       uint32_t part) {
+                        uint32_t part) {
   if (timeout_ms == 0) return Status::Error("commit timeout_ms must be positive");
   pb::CommitRequest request;
   request.set_pool_id(pool_id);

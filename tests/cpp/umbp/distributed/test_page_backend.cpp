@@ -510,8 +510,8 @@ TEST(PageBackend, PendingSlotExpiresAfterTtl) {
 
 TEST(PageBackend, GpuWriterReservationRequiresExplicitSettlement) {
   auto a = MakeAllocator(std::chrono::milliseconds{1});
-  auto slots = a->BatchAllocate({{"commit", kPageSize, -1, false, true},
-                                 {"abort", kPageSize, -1, false, true}});
+  auto slots = a->BatchAllocate(
+      {{"commit", kPageSize, -1, false, true}, {"abort", kPageSize, -1, false, true}});
   ASSERT_EQ(slots.size(), 2u);
   for (const auto& slot : slots) {
     ASSERT_TRUE(HasSlot(slot));

@@ -1414,7 +1414,8 @@ LocalEvictionMetrics PoolClient::LocalEvictionStats() const {
 // ---------------------------------------------------------------------------
 
 bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocationType loc,
-                                int device, MemoryRegistration mode, const mori::io::MemoryDesc* fabric) {
+                                int device, MemoryRegistration mode,
+                                const mori::io::MemoryDesc* fabric) {
   if (!transfer_engine_ && mode == MemoryRegistration::kPinned) {
     MORI_UMBP_ERROR("[PoolClient] RegisterMemory: transfer engine not available");
     return false;
@@ -1434,7 +1435,8 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
     // start rejecting the tail and silently fall back to unregistered bytes.
     if (size <= reg.size &&
         (fabric == nullptr || (reg.ref.mem.fabricHandle == fabric->fabricHandle &&
-                               reg.ref.mem.fabricOffset == fabric->fabricOffset))) return true;
+                               reg.ref.mem.fabricOffset == fabric->fabricOffset)))
+      return true;
     MORI_UMBP_ERROR(
         "[PoolClient] RegisterMemory: ptr={} already registered with smaller size {}<{}", ptr,
         reg.size, size);

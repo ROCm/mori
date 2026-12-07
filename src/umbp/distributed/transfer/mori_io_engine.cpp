@@ -262,8 +262,8 @@ void MoriIoEngine::Shutdown() {
 //  Registration
 // ---------------------------------------------------------------------------
 
-TransferRef MoriIoEngine::RegisterFabricMemory(
-    void* base, size_t size, int device, const mori::io::MemoryDesc& exported) {
+TransferRef MoriIoEngine::RegisterFabricMemory(void* base, size_t size, int device,
+                                               const mori::io::MemoryDesc& exported) {
   if (!io_engine_ || transport_.mode != UMBPTransferMode::kFabricStrict) return {};
   auto ref = TransferRef::HostBytes(base, size, mori::io::MemoryLocationType::GPU, device);
   ref.mem = io_engine_->RegisterFabricMemory(base, size, device, exported);
@@ -782,7 +782,8 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
 
 std::unique_ptr<TransferPlanBuilder> MoriIoEngine::CreatePlanBuilder(
     size_t /*expected_items*/) const {
-  return std::make_unique<MoriIoPlanBuilder>(local_engine_key_, bounce_size_, bounce_ref_, local_loopback_,
+  return std::make_unique<MoriIoPlanBuilder>(local_engine_key_, bounce_size_, bounce_ref_,
+                                             local_loopback_,
                                              transport_.mode == UMBPTransferMode::kFabricStrict,
                                              host_view_device_ >= 0 ? &host_views_api_ : nullptr);
 }
@@ -792,8 +793,8 @@ std::unique_ptr<TransferPlanBuilder> MakeFabricPlanBuilder(const std::string& lo
                                                            const TransferRef& bounce_ref,
                                                            bool fabric_strict,
                                                            const HostFabricViews* host_views) {
-  return std::make_unique<MoriIoPlanBuilder>(local_key, bounce_size, bounce_ref, false, fabric_strict,
-                                             host_views);
+  return std::make_unique<MoriIoPlanBuilder>(local_key, bounce_size, bounce_ref, false,
+                                             fabric_strict, host_views);
 }
 
 std::unique_ptr<TransferPlanBuilder> MakeRdmaPlanBuilder(const std::string& local_key,
