@@ -34,6 +34,12 @@ target_link_options(mori_m2n PRIVATE LINKER:--exclude-libs,ALL)
 if(DEFINED GPU_TARGETS)
   set_target_properties(mori_m2n PROPERTIES HIP_ARCHITECTURES "${GPU_TARGETS}")
 endif()
+# The kernels' GDA provider (CCO_GDA_BUILD_PROVIDER in cco_scale_out.hpp) keys off the
+# auto-detected NIC: without this an ionic or BNXT host builds the mlx5 primitives, and the
+# first put through the NIC faults.
+if(MORI_DEVICE_NIC_DEFINE)
+  target_compile_definitions(mori_m2n PRIVATE ${MORI_DEVICE_NIC_DEFINE})
+endif()
 # Packaged beside libmori_cco.so in the wheel, as the other mori libraries are.
 set_target_properties(
   mori_m2n
