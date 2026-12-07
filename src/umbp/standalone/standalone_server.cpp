@@ -744,6 +744,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     return grpc::Status::OK;
   }
 
+  // The class a put request carries; empty when it carries none.
+  static KeyClasses ClassesOf(const ::umbp::PutClasses& classes) {
+    return KeyClasses{classes.pool(), {classes.tags().begin(), classes.tags().end()}};
+  }
+
   grpc::Status Put(grpc::ServerContext*, const ::umbp::PutRequest* request,
                    ::umbp::BoolResponse* response) override {
     DataPathLock lock(client_mu_, WriteLocking());
@@ -757,7 +762,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       SetBool(response, false, "server is shutting down");
       return grpc::Status::OK;
     }
-    SetBool(response, client_->Put(request->key(), ptr, static_cast<size_t>(request->size())));
+    SetBool(response, client_->Put(request->key(), ptr, static_cast<size_t>(request->size()),
+                                   ClassesOf(request->classes())));
     return grpc::Status::OK;
   }
 
@@ -795,7 +801,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<KvMetadataPin> metadata;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
-    FillResults(client_->BatchPut(keys, ptrs, sizes), response);
+    FillResults(client_->BatchPut(keys, ptrs, sizes, ClassesOf(request->classes())), response);
     return grpc::Status::OK;
   }
 
@@ -846,7 +852,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<KvMetadataPin> metadata;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
-    FillResults(client_->BatchPutRanges(keys, object_sizes, ptrs, sizes, offsets), response);
+    FillResults(client_->BatchPutRanges(keys, object_sizes, ptrs, sizes, offsets,
+                                        ClassesOf(request->classes())),
+                response);
     return grpc::Status::OK;
   }
 
@@ -887,7 +895,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     std::vector<KvMetadataPin> metadata;
     auto metadata_status = PrepareKvMetadata(request->kv_blocks(), metadata);
     if (!metadata_status.ok()) return metadata_status;
-    FillResults(client_->BatchPutWithDepth(keys, ptrs, sizes, depths), response);
+    FillResults(
+        client_->BatchPutWithDepth(keys, ptrs, sizes, depths, ClassesOf(request->classes())),
+        response);
     return grpc::Status::OK;
   }
 

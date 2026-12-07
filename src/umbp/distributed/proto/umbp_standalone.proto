@@ -22,6 +22,8 @@ service UMBPStandalone {
   // IUMBPClient::BatchRemove; a server without it answers UNIMPLEMENTED.
   rpc BatchRemove(BatchKeysRequest) returns (CountResponse);
   // Pool rules (doc/pool-rules.md); a server without them answers UNIMPLEMENTED.
+  // The puts carry their keys' class (PutClasses); BatchSetKeyClass changes
+  // the class of keys that are already stored with one.
   rpc BatchSetKeyClass(KeyClassRequest) returns (CountResponse);
   rpc SetPoolRules(PoolRulesRequest) returns (BoolResponse);
   rpc GetPoolRulesState(Empty) returns (PoolRulesStateResponse);
@@ -93,6 +95,14 @@ message BatchKeysRequest {
 }
 
 // One tag per key, or a single tag for all of them.
+// The class of the keys in a put: the pool, and one tag per key or a single
+// tag for all of them.  Absent, or an empty pool: the keys have no class.  A
+// server built before pool rules ignores it.
+message PutClasses {
+  string pool = 1;
+  repeated uint32 tags = 2;
+}
+
 message KeyClassRequest {
   string pool = 1;
   repeated string keys = 2;
@@ -116,6 +126,7 @@ message PutRequest {
   // Worker VA base of the region shm_offset is relative to (== the worker_base
   // sent at RegisterMemory). 0 means single-region / legacy first-fit.
   uint64 region_base = 5;
+  PutClasses classes = 6;
 }
 
 message GetRequest {
@@ -135,6 +146,7 @@ message BatchDataRequest {
   // region shm_offsets[i] is relative to. Empty means single-region / legacy.
   repeated uint64 region_bases = 5;
   repeated StandaloneKvBlock kv_blocks = 6; // Put only; validated before writing.
+  PutClasses classes = 7;                   // Put only.
 }
 
 message BatchRangeDataRequest {
@@ -163,6 +175,7 @@ message BatchRangeDataRequest {
   uint64 key_handle = 9;
   uint64 key_fingerprint = 10;
   repeated StandaloneKvBlock kv_blocks = 11; // Put only.
+  PutClasses classes = 12;                   // Put only.
 }
 
 message BatchDataWithDepthRequest {
@@ -173,6 +186,7 @@ message BatchDataWithDepthRequest {
   repeated int32 depths = 5;
   repeated uint64 region_bases = 6;
   repeated StandaloneKvBlock kv_blocks = 7;
+  PutClasses classes = 8;
 }
 
 message BatchBoolResponse {

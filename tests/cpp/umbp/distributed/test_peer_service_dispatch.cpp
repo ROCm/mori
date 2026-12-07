@@ -221,6 +221,51 @@ TEST_F(PeerServiceDispatchTest, AllocatePassesTheWritersNumaHintToTheBackend) {
   EXPECT_EQ(Mock(kSecondByTier)->AllocateNumaHints(), (std::vector<int>{1, 0, -1}));
 }
 
+// A put the master routed here names its class in the allocate request: this
+// node's rule for the pool and tag applies, and the object joins that class.
+TEST_F(PeerServiceDispatchTest, AllocateCarriesTheWritersClassToThisNodesRules) {
+  ASSERT_TRUE(pool_->Rules().SetTableJson("state", R"({"rules": {"7": {"admit": false}}})"));
+
+  ::umbp::AllocateSlotRequest one;
+  one.set_key("declined");
+  one.set_size(16);
+  one.set_tier(Proto(kFirstByTier));
+  one.set_rule_pool("state");
+  one.set_rule_tag(7);
+  ::umbp::AllocateSlotResponse one_resp;
+  grpc::ClientContext one_ctx;
+  ASSERT_TRUE(stub_->AllocateSlot(&one_ctx, one, &one_resp).ok());
+  EXPECT_EQ(one_resp.outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_FAILED);
+
+  ::umbp::BatchAllocateSlotsRequest batch;
+  for (const char* key : {"kept", "also-declined", "plain"}) {
+    auto* entry = batch.add_entries();
+    entry->set_key(key);
+    entry->set_size(16);
+    entry->set_tier(Proto(kFirstByTier));
+  }
+  batch.mutable_entries(0)->set_rule_pool("state");
+  batch.mutable_entries(0)->set_rule_tag(1);
+  batch.mutable_entries(1)->set_rule_pool("state");
+  batch.mutable_entries(1)->set_rule_tag(7);
+  ::umbp::BatchAllocateSlotsResponse batch_resp;
+  grpc::ClientContext batch_ctx;
+  ASSERT_TRUE(stub_->BatchAllocateSlots(&batch_ctx, batch, &batch_resp).ok());
+  ASSERT_EQ(batch_resp.entries_size(), 3);
+  EXPECT_EQ(batch_resp.entries(0).outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_SUCCESS_ALLOCATED);
+  EXPECT_EQ(batch_resp.entries(1).outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_FAILED);
+  EXPECT_EQ(batch_resp.entries(2).outcome(), ::umbp::ALLOCATE_SLOT_OUTCOME_SUCCESS_ALLOCATED);
+  ASSERT_TRUE(Commit(batch_resp.entries(0).slot_id(), "kept"));
+  ASSERT_TRUE(Commit(batch_resp.entries(2).slot_id(), "plain"));
+
+  EXPECT_FALSE(Backend(kFirstByTier)->Contains("declined"));
+  EXPECT_FALSE(Backend(kFirstByTier)->Contains("also-declined"));
+  const std::string state = pool_->Rules().StateJson();
+  EXPECT_NE(state.find("\"declined\":2"), std::string::npos) << state;
+  // "kept" is the one stored object with a class; "plain" has none.
+  EXPECT_EQ(pool_->Rules().Retag("state", {"kept", "plain"}, {2}), 1u) << state;
+}
+
 TEST_F(PeerServiceDispatchTest, AllocateForATierWithNoBackendFailsCleanly) {
   // SSD is a valid wire tier with no backend registered here — a normal
   // deployment shape, so it must be a FAILED outcome and not fall through to

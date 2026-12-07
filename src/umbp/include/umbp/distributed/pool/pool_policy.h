@@ -59,6 +59,10 @@ struct PoolPlacementRequest {
   bool writer_requires_fabric = false;
   // ...and its source is exportable HBM this node's GPU can read directly.
   bool writer_offers_pull = false;
+  // The object's class, as the put gave it (KeyClasses): the pool's rule for
+  // the tag decides how it is managed.  An empty pool: no class.
+  std::string rule_pool;
+  uint32_t rule_tag = 0;
 };
 
 // Decision-only interface. A policy returns backend ids; PeerPool owns slot

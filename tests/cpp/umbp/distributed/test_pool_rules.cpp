@@ -72,11 +72,12 @@ struct Fixture {
   Fixture() {
     rules.SetClockForTest([this] { return now; });
   }
+  // A put that names its class, as PeerPool runs it: decide, then store.
   void Store(const std::string& pool, const std::string& key, uint32_t tag, uint32_t backend = 0,
              TierType tier = TierType::DRAM, uint64_t bytes = 100) {
-    ASSERT_EQ(rules.SetKeyClass(pool, {key}, {tag}), 1u);
-    ASSERT_TRUE(rules.Admit(key, bytes));
-    rules.OnStored(key, backend, tier, bytes);
+    const auto decision = rules.OnPut(pool, tag, bytes);
+    ASSERT_TRUE(decision.admit);
+    rules.OnStored(key, decision.cls, backend, tier, bytes);
   }
   int64_t now = 1000 * kSecond;
   PoolRules rules;
@@ -133,14 +134,18 @@ TEST(PoolRuleTable, PrintsEveryFieldOfEveryRule) {
 
 TEST(PoolRules, UnclassifiedKeysAreUntouchedByAnyTable) {
   Fixture f;
-  ASSERT_TRUE(f.rules.SetTableJson("state", R"({"default": {"admit": false, "weight": 9}})"));
-  EXPECT_TRUE(f.rules.Admit("never-declared", 10));
-  EXPECT_TRUE(f.rules.ShouldDemote("never-declared"));
-  EXPECT_EQ(f.rules.Promote("never-declared"), PoolRulePromote::kTier);
-  EXPECT_DOUBLE_EQ(f.rules.Weight("never-declared"), 1.0);
+  ASSERT_TRUE(f.rules.SetTableJson(
+      "state", R"({"default": {"weight": 9, "demote": false, "promote": "never"}})"));
+  // Stored by a put that named no class.
+  f.rules.OnStored("plain", PoolRules::ClassId{}, 0, TierType::DRAM, 10);
+  EXPECT_TRUE(f.rules.ShouldDemote("plain"));
+  EXPECT_EQ(f.rules.Promote("plain"), PoolRulePromote::kTier);
+  EXPECT_DOUBLE_EQ(f.rules.Weight("plain"), 1.0);
+  EXPECT_EQ(f.rules.Retag("state", {"plain"}, {1}), 0u) << "its class would have come with the put";
+  EXPECT_DOUBLE_EQ(f.rules.Weight("plain"), 1.0);
 }
 
-TEST(PoolRules, InactiveUntilAPoolOrKeyClassExists) {
+TEST(PoolRules, InactiveUntilATableOrAPutNamesAPool) {
   PoolRules rules;
   EXPECT_FALSE(rules.Active());
   EXPECT_FALSE(rules.Weighted());
@@ -149,30 +154,50 @@ TEST(PoolRules, InactiveUntilAPoolOrKeyClassExists) {
   EXPECT_TRUE(rules.Weighted());
   ASSERT_TRUE(rules.SetTableJson("p", "{}"));
   EXPECT_FALSE(rules.Weighted()) << "the replaced table had the only weight";
+
+  PoolRules by_put;
+  EXPECT_EQ(by_put.Retag("p", {"not-stored"}, {1}), 0u);
+  EXPECT_FALSE(by_put.Active()) << "a re-tag that matches nothing names no pool";
+  EXPECT_FALSE(by_put.OnPut("", 1, 10).cls) << "an empty pool is no class";
+  EXPECT_FALSE(by_put.Active());
+  EXPECT_TRUE(by_put.OnPut("p", 1, 10).cls);
+  EXPECT_TRUE(by_put.Active());
 }
 
 TEST(PoolRules, PutDecisionFollowsTheTableInForce) {
   Fixture f;
-  ASSERT_TRUE(f.rules.SetTableJson("state", R"({"rules": {"7": {"admit": false}}})"));
-  ASSERT_EQ(f.rules.SetKeyClass("state", {"a", "b"}, {7, 1}), 2u);
-  EXPECT_FALSE(f.rules.Admit("a", 64));
-  EXPECT_TRUE(f.rules.Admit("b", 64));
+  ASSERT_TRUE(f.rules.SetTableJson(
+      "state", R"({"rules": {"7": {"admit": false}, "8": {"demote": false}}})"));
+  EXPECT_FALSE(f.rules.OnPut("state", 7, 64).admit);
+  EXPECT_FALSE(f.rules.OnPut("state", 7, 64).admit) << "a retry carries its class again";
+  EXPECT_TRUE(f.rules.OnPut("state", 1, 64).admit);
+  EXPECT_FALSE(f.rules.OnPut("state", 1, 64).entry_tier_only);
+  EXPECT_TRUE(f.rules.OnPut("state", 8, 64).entry_tier_only) << "demote: false keeps to one tier";
   // Replaced while running: the same class is admitted from the next put on.
   ASSERT_TRUE(f.rules.SetTableJson("state", "{}"));
-  ASSERT_EQ(f.rules.SetKeyClass("state", {"a"}, {7}), 1u);
-  EXPECT_TRUE(f.rules.Admit("a", 64));
+  EXPECT_TRUE(f.rules.OnPut("state", 7, 64).admit);
   const std::string state = f.rules.StateJson();
-  EXPECT_EQ(ClassNumber(state, "state", "7", {"declined"}), 1) << state;
-  EXPECT_EQ(ClassNumber(state, "state", "7", {"declined_bytes"}), 64) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "7", {"declared"}), 3) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "7", {"declined"}), 2) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "7", {"declined_bytes"}), 128) << state;
   EXPECT_EQ(StateNumber(state, {"pools", "state", "table", "version"}), 2) << state;
 }
 
-TEST(PoolRules, OneTagForAllKeysOrOnePerKey) {
+TEST(PoolRules, ReTagTakesOneTagForAllKeysOrOnePerKey) {
   Fixture f;
-  EXPECT_EQ(f.rules.SetKeyClass("p", {"a", "b", "c"}, {5}), 3u);
-  EXPECT_EQ(f.rules.SetKeyClass("p", {"a", "b"}, {1, 2}), 2u);
-  EXPECT_EQ(f.rules.SetKeyClass("p", {"a", "b"}, {1, 2, 3}), 0u) << "tag count matches nothing";
-  EXPECT_EQ(f.rules.SetKeyClass("", {"a"}, {1}), 0u);
+  f.Store("p", "a", 9);
+  f.Store("p", "b", 9);
+  f.Store("p", "c", 9);
+  EXPECT_EQ(f.rules.Retag("p", {"a", "b", "c"}, {5}), 3u);
+  EXPECT_EQ(f.rules.Retag("p", {"a", "b"}, {1, 2}), 2u);
+  EXPECT_EQ(f.rules.Retag("p", {"a", "b"}, {1, 2, 3}), 0u) << "tag count matches nothing";
+  EXPECT_EQ(f.rules.Retag("", {"a"}, {1}), 0u);
+  EXPECT_EQ(f.rules.Retag("p", {"a", "never-put"}, {7}), 1u) << "only stored keys change class";
+  const std::string state = f.rules.StateJson();
+  EXPECT_EQ(ClassNumber(state, "p", "7", {"live", "DRAM", "keys"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "p", "2", {"live", "DRAM", "keys"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "p", "5", {"live", "DRAM", "keys"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "p", "9", {"live", "DRAM", "keys"}), 0) << state;
 }
 
 TEST(PoolRules, MoveDecisionDropsInsteadOfDemoting) {
@@ -281,7 +306,24 @@ TEST(PoolRules, CountersFollowAKeyThroughItsLife) {
   EXPECT_EQ(number({"dropped_unread"}), 0);
   EXPECT_EQ(number({"mean_residency_s"}), 120);
   EXPECT_EQ(number({"live", "SSD", "keys"}), 0);
-  EXPECT_TRUE(f.rules.Admit("k", 1)) << "a dropped key is unclassified again";
+  EXPECT_EQ(f.rules.Retag("state", {"k"}, {9}), 0u) << "a dropped key has no class left";
+}
+
+TEST(PoolRules, APutOverALostObjectReplacesItsRecord) {
+  Fixture f;
+  ASSERT_TRUE(f.rules.SetTableJson("state", R"({"rules": {"1": {"weight": 10}}})"));
+  f.Store("state", "k", 1, /*backend=*/0, TierType::DRAM, 4096);
+  // The pool lost the object without a drop, and the key is put again.
+  f.Store("state", "k", 2, /*backend=*/1, TierType::SSD, 8192);
+  std::string state = f.rules.StateJson();
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "DRAM", "keys"}), 0) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "2", {"live", "SSD", "bytes"}), 8192) << state;
+  EXPECT_DOUBLE_EQ(f.rules.Weight("k"), 1.0);
+  // ...and once more, by a put that names no class: nothing is left of it.
+  f.rules.OnStored("k", PoolRules::ClassId{}, 0, TierType::DRAM, 4096);
+  state = f.rules.StateJson();
+  EXPECT_EQ(ClassNumber(state, "state", "2", {"live", "SSD", "keys"}), 0) << state;
+  EXPECT_EQ(f.rules.Retag("state", {"k"}, {1}), 0u);
 }
 
 TEST(PoolRules, AStoredKeyCanChangeClassAndKeepsItsRecency) {
@@ -292,7 +334,7 @@ TEST(PoolRules, AStoredKeyCanChangeClassAndKeepsItsRecency) {
   f.Store("state", "moved", 1);
   f.now += 10 * kSecond;
   f.Store("state", "newer", 2);
-  ASSERT_EQ(f.rules.SetKeyClass("state", {"moved"}, {2}), 1u);  // joins the fast-ageing class
+  ASSERT_EQ(f.rules.Retag("state", {"moved"}, {2}), 1u);  // joins the fast-ageing class
   f.now += 10 * kSecond;
   std::vector<EvictionOffer> offers = {{"plain", 10, 1}};
   f.rules.ApplyWeights(0, /*complete=*/true, &offers);
@@ -300,17 +342,6 @@ TEST(PoolRules, AStoredKeyCanChangeClassAndKeepsItsRecency) {
   const std::string state = f.rules.StateJson();
   EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "DRAM", "keys"}), 0) << state;
   EXPECT_EQ(ClassNumber(state, "state", "2", {"live", "DRAM", "keys"}), 3) << state;
-}
-
-TEST(PoolRules, PendingClassesAreBoundedAndTheOldestIsForgottenFirst) {
-  Fixture f;
-  ASSERT_TRUE(f.rules.SetTableJson("state", R"({"default": {"admit": false}})"));
-  std::vector<std::string> keys;
-  keys.reserve(PoolRules::kMaxDeclared + 2);
-  for (size_t i = 0; i < PoolRules::kMaxDeclared + 2; ++i) keys.push_back("k" + std::to_string(i));
-  ASSERT_EQ(f.rules.SetKeyClass("state", keys, {1}), keys.size());
-  EXPECT_TRUE(f.rules.Admit(keys.front(), 1)) << "the oldest pending class was forgotten";
-  EXPECT_FALSE(f.rules.Admit(keys.back(), 1)) << "the newest is still remembered";
 }
 
 TEST(PoolRules, AFileIsTakenWholeOrNotAtAll) {
@@ -336,9 +367,8 @@ TEST(PoolRules, ClearForgetsKeysButKeepsTables) {
   ASSERT_TRUE(f.rules.SetTableJson("state", R"({"rules": {"1": {"admit": false}}})"));
   f.Store("state", "k", 2);
   f.rules.ClearKeys();
-  EXPECT_DOUBLE_EQ(f.rules.Weight("k"), 1.0);
-  ASSERT_EQ(f.rules.SetKeyClass("state", {"again"}, {1}), 1u);
-  EXPECT_FALSE(f.rules.Admit("again", 1)) << "the table survived the clear";
+  EXPECT_EQ(f.rules.Retag("state", {"k"}, {2}), 0u);
+  EXPECT_FALSE(f.rules.OnPut("state", 1, 1).admit) << "the table survived the clear";
 }
 
 }  // namespace

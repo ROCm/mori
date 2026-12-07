@@ -22,6 +22,8 @@
 // Copyright © Advanced Micro Devices, Inc. All rights reserved.
 //
 // MIT License
+#include <google/protobuf/struct.pb.h>
+#include <google/protobuf/util/json_util.h>
 #include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <sys/mman.h>
@@ -1277,9 +1279,11 @@ TEST(StandaloneShmIpcTest, PoolRulesReachTheServerThroughTheClient) {
   ASSERT_TRUE(handle.valid());
   auto* bytes = static_cast<unsigned char*>(handle.ptr);
   ASSERT_TRUE(client->RegisterMemory(reinterpret_cast<uintptr_t>(handle.ptr), handle.mapped_size));
-  std::memset(bytes, 0x5a, 96);
-  const auto put = [&](const std::string& key, size_t offset) {
-    return client->Put(key, reinterpret_cast<uintptr_t>(bytes + offset), 32);
+  std::memset(bytes, 0x5a, 512);
+  const auto at = [&](size_t offset) { return reinterpret_cast<uintptr_t>(bytes + offset); };
+  // Every put names its class; `tag` 0 with no pool is the plain put.
+  const auto put = [&](const std::string& key, size_t offset, uint32_t tag) {
+    return client->Put(key, at(offset), 32, KeyClasses{"state", {tag}});
   };
 
   // A malformed table is refused with the reason and changes nothing.
@@ -1290,24 +1294,63 @@ TEST(StandaloneShmIpcTest, PoolRulesReachTheServerThroughTheClient) {
   ASSERT_TRUE(client->SetPoolRules(
       "state", R"({"policy": "test", "rules": {"7": {"admit": false}}})", &error))
       << error;
-  EXPECT_EQ(client->BatchSetKeyClass("state", {"declined", "kept"}, {7, 1}), 2u);
-  EXPECT_FALSE(put("declined", 0)) << "its class is not admitted";
-  EXPECT_TRUE(put("kept", 32));
-  EXPECT_TRUE(put("unclassified", 64));
+  EXPECT_FALSE(put("declined", 0, 7)) << "its class is not admitted";
+  EXPECT_TRUE(put("kept", 32, 1));
+  EXPECT_TRUE(client->Put("unclassified", at(64), 32));
   EXPECT_EQ(client->BatchExists({"declined", "kept", "unclassified"}),
             (std::vector<bool>{false, true, true}));
 
+  // The class crosses the process boundary on each of the batch puts too: one
+  // tag per key, a single tag for all, and a ranged put.
+  EXPECT_EQ(
+      client->BatchPut({"b0", "b1"}, {at(96), at(128)}, {32, 32}, KeyClasses{"state", {7, 2}}),
+      (std::vector<bool>{false, true}));
+  EXPECT_EQ(client->BatchPutWithDepth({"d0", "d1"}, {at(160), at(192)}, {32, 32}, {0, 1},
+                                      KeyClasses{"state", {2}}),
+            (std::vector<bool>{true, true}));
+  EXPECT_EQ(client->BatchPutRanges({"r0", "r1"}, {32, 32}, {{at(224), at(240)}, {at(256)}},
+                                   {{16, 16}, {32}}, {{0, 16}, {0}}, KeyClasses{"state", {7, 3}}),
+            (std::vector<bool>{false, true}));
+  // Tags that do not fit the batch fail it whole; nothing is stored.
+  EXPECT_EQ(
+      client->BatchPut({"m0", "m1"}, {at(288), at(320)}, {32, 32}, KeyClasses{"state", {1, 2, 3}}),
+      (std::vector<bool>{false, false}));
+  EXPECT_EQ(client->BatchExists({"b0", "b1", "d0", "d1", "r0", "r1", "m0", "m1"}),
+            (std::vector<bool>{false, true, true, true, false, true, false, false}));
+
+  const auto class_number = [](const std::string& json, const std::string& tag,
+                               const std::string& field) -> double {
+    google::protobuf::Struct root;
+    if (!google::protobuf::util::JsonStringToMessage(json, &root).ok()) return -1;
+    const google::protobuf::Struct* node = &root;
+    for (const std::string& name :
+         {std::string("pools"), std::string("state"), std::string("classes"), tag}) {
+      auto it = node->fields().find(name);
+      if (it == node->fields().end()) return -1;
+      node = &it->second.struct_value();
+    }
+    auto it = node->fields().find(field);
+    return it == node->fields().end() ? -1 : it->second.number_value();
+  };
   std::string state = client->GetPoolRulesState();
   EXPECT_NE(state.find("\"policy\":\"test\""), std::string::npos) << state;
-  EXPECT_NE(state.find("\"declined\":1"), std::string::npos) << state;
+  EXPECT_EQ(class_number(state, "7", "declined"), 3) << state;
+  EXPECT_EQ(class_number(state, "7", "admitted"), 0) << state;
+  EXPECT_EQ(class_number(state, "1", "admitted"), 1) << state;
+  EXPECT_EQ(class_number(state, "2", "admitted"), 3) << state;
+  EXPECT_EQ(class_number(state, "3", "admitted"), 1) << state;
+
+  // Re-tagging reaches the server: stored keys with a class change it, the
+  // key stored without one and the key that is not stored do not.
+  EXPECT_EQ(client->BatchSetKeyClass("state", {"kept", "unclassified", "declined"}, {3}), 1u);
 
   // Replace the table while the server runs: the class is stored from now on.
   ASSERT_TRUE(client->SetPoolRules("state", "{}", &error)) << error;
-  EXPECT_EQ(client->BatchSetKeyClass("state", {"declined"}, {7}), 1u);
-  EXPECT_TRUE(put("declined", 0));
+  EXPECT_TRUE(put("declined", 0, 7));
   EXPECT_TRUE(client->Exists("kept")) << "a table change must not touch stored keys";
   state = client->GetPoolRulesState();
   EXPECT_NE(state.find("\"version\":2"), std::string::npos) << state;
+  EXPECT_EQ(class_number(state, "7", "admitted"), 1) << state;
 
   client->DeregisterMemory(reinterpret_cast<uintptr_t>(handle.ptr));
   client->Close();
