@@ -213,6 +213,11 @@ _TDM_A2A_WORD_GAP_BYTES = 256
 # must use the same value. Receivers poll the lines, which has been verified
 # only on GPUs whose local memory the driver maps MTYPE_RW.
 _TDM_A2A_LL128_MAX_BYTES = 512 * 1024
+# A call that moves as LL128 lines launches a block for every this many bytes a rank, rounded
+# up to a power of two, and at most the blocks of the handle: one block up to 2 KiB, then
+# 2, 4, 8, 16, 32, and all 64 from 128 KiB on. Every warp still has a unit at most, so the
+# call is no slower for it, and a small call leaves the other CUs alone.
+_TDM_A2A_LL128_BLOCK_BYTES = 2048
 # The largest output transit buffer of a handle.
 _TDM_A2A_MAX_TRANSIT_BYTES = 4 << 30
 # Must equal kCclLlUnitBytes and kCclLlUnitPayload in the kernel header.
@@ -275,6 +280,14 @@ def _resolve_all2all_blocks() -> int:
             f"{_TDM_A2A_MAX_BLOCKS}, got {raw!r}"
         )
     return value
+
+
+def _tdm_ll128_blocks(nbytes: int, most: int) -> int:
+    need = -(-nbytes // _TDM_A2A_LL128_BLOCK_BYTES)
+    blocks = 1
+    while blocks < need and blocks < most:
+        blocks *= 2
+    return min(blocks, most)
 
 
 def _align_up(n: int, a: int) -> int:
@@ -407,6 +420,9 @@ class All2allSdma:
         # each rank adds what the others send to its own input (1 = 32-bit
         # integers, 2 = float32). _ll_max is the LL128 limit of this handle.
         self._reduce = _reduce
+        # The bytes a rank is counted to have in a call, for every element of `count`: the
+        # all-reduce in one transfer sends its whole buffer, the other calls a chunk a rank.
+        self._tdm_count_bytes = 4 if _gather and _reduce else 4 * npes
         # The TDM kernel carries every size itself and never touches an SDMA
         # queue, unlike AllreduceSdma's TDM backend, which keeps small messages
         # on SDMA.
@@ -803,6 +819,8 @@ class All2allSdma:
         # kernels of their own.
         name = "TdmAll2allKernel_u32"
         grid = self._tdm_blocks
+        if ll:
+            grid = _tdm_ll128_blocks(count * self._tdm_count_bytes, grid)
         threads = _TDM_THREADS
         smem = _TDM_A2A_SHARED_MEM
         if self._reduce and not ll:
@@ -1991,6 +2009,8 @@ class _AllreduceTdm:
             copy_output_to_user=False,
             _gather=True,
         )
+        # It moves the whole buffer of a rank, like the all-reduce in one transfer.
+        self._one._tdm_count_bytes = 4
         self._rs = None
         self._rs_sum = None
         self._ag = None

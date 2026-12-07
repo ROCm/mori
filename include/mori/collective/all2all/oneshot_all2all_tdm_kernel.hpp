@@ -2314,6 +2314,24 @@ __device__ __forceinline__ void CclTdmA2aStart(
 
 }  // namespace detail
 
+namespace detail {
+// The end of a call as LL128 lines. The calls of a handle are numbered across its kernels, in
+// the block's word of sync, and such a call launches fewer blocks the smaller it is: block 0
+// leaves the number in the words of the blocks that were not launched as well, so that a
+// later kernel with more blocks finds the same number in all of them.
+__device__ __forceinline__ void CclTdmA2aCallDone(uint64_t* sync, uint64_t call, uint32_t blk,
+                                                  uint32_t grid) {
+  if (threadIdx.x == 0) {
+    __scoped_atomic_store_n(sync + blk, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+  }
+  if (blk == 0) {
+    for (uint32_t b = grid + threadIdx.x; b < MORI_CCL_TDM_A2A_MAX_BLOCKS; b += blockDim.x) {
+      __scoped_atomic_store_n(sync + b, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+    }
+  }
+}
+}  // namespace detail
+
 template <typename T>
 __device__ __forceinline__ void TdmAll2allKernel_body(
     int myPe, int npes, T* input, const application::SymmMemObjPtr inputTransitMemObj,
@@ -2368,18 +2386,14 @@ __device__ __forceinline__ void TdmAll2allKernel_body(
                             (llElems + static_cast<uint32_t>(call & 1ULL) * llHalfElems) * 4,
                             static_cast<uint32_t>(warpId) * grid + blk, totalWarps, laneId,
                             reduceKind, srcStride * 4);
-      if (threadIdx.x == 0) {
-        __scoped_atomic_store_n(sync + blk, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-      }
+      detail::CclTdmA2aCallDone(sync, call, blk, static_cast<uint32_t>(grid));
       return;
     }
     detail::CclTdmA2aLl128(
         myPe, npes, input, out4 != nullptr ? out4 : localTransit, llIn, chunk4 * 4, call,
         (llElems + static_cast<uint32_t>(call & 1ULL) * llHalfElems) * 4,
         static_cast<uint32_t>(warpId) * grid + blk, totalWarps, laneId, waveSize, srcStride * 4);
-    if (threadIdx.x == 0) {
-      __scoped_atomic_store_n(sync + blk, call, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-    }
+    detail::CclTdmA2aCallDone(sync, call, blk, static_cast<uint32_t>(grid));
     return;
   }
 
