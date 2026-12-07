@@ -107,10 +107,10 @@ class LoopPeer final : public PeerApi {
  public:
   explicit LoopPeer(PoolManager* owner) : owner(owner) {}
   PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
-                        const std::vector<uint64_t>& units) override {
+                        const std::vector<uint64_t>& units, const std::string& layout = "") override {
     ++probes;
     if (on_probe) on_probe();
-    auto result = owner->Probe(group, keys, units);
+    auto result = owner->Probe(group, keys, units, layout);
     if (on_probe_result) on_probe_result(result);
     return result;
   }
@@ -233,7 +233,7 @@ class AlwaysHitStore final : public BackingStore {
   bool refuse_memory = false;
 };
 
-TEST_F(L1PeerTest, MultipartFabricIsDramOnlyAndReadsEveryPart) {
+TEST_F(L1PeerTest, MultipartFabricDramOnlyReadsEveryPartWhenPeersDisabled) {
   ASSERT_TRUE(dest->Detach("dst").ok);
   auto store = std::make_shared<AlwaysHitStore>();
   dest->SetBackingStore(store);
@@ -243,7 +243,6 @@ TEST_F(L1PeerTest, MultipartFabricIsDramOnlyAndReadsEveryPart) {
     return dest->Attach("pp", "pp-group", part, kBytes, {handle, 0, "hip_fabric"},
                         PartSpec{part, 2});
   };
-  EXPECT_FALSE(attach(0).status.ok);  // Peer sources default to enabled.
   dest->SetPeerSource(false);
   ASSERT_TRUE(attach(1).status.ok);  // Owners can arrive out of order.
   ASSERT_TRUE(dest->BindLayout("pp", {kSlots, {{8, 7}}}, 1).ok);
@@ -251,7 +250,8 @@ TEST_F(L1PeerTest, MultipartFabricIsDramOnlyAndReadsEveryPart) {
   ASSERT_TRUE(attach(0).status.ok);
   ASSERT_TRUE(dest->BindLayout("pp", kLayout, 0).ok);
   ASSERT_EQ(dest->Open("pp").num_slots, kSlots);
-  EXPECT_THROW(dest->SetPeerSource(true), std::invalid_argument);
+  EXPECT_NO_THROW(dest->SetPeerSource(true));
+  dest->SetPeerSource(false);
   FetchOptions options;
   options.dst_slots = dest->Allocate("pp", 1).slots;
   const auto fetched = dest->Fetch("pp", {"key"}, options);
@@ -845,6 +845,153 @@ TEST_F(L1PeerFetchTest, UnknownLaterCompletionRetainsCurrentGrantAndQuarantines)
                 }()),
                 ::testing::ExitedWithCode(0), "");
   }
+}
+
+TEST(L1MultipartPeer, CanonicalM3ShapeCopiesAcrossPartitionsAndBoundedWindows) {
+  for (uint32_t src_parts : {1u, 4u}) {
+    for (uint32_t dst_parts : {1u, 4u}) {
+      auto directory = std::make_shared<Directory>();
+      auto src_api = std::make_shared<TestMemory>(directory);
+      auto dst_api = std::make_shared<TestMemory>(directory);
+      PoolManager source(src_api), dest(dst_api);
+      auto peer = std::make_shared<LoopPeer>(&source);
+      dest.ConfigurePeers({peer});
+      constexpr uint32_t slots = 40, count = 36;
+      std::vector<Layout> src(src_parts), dst(dst_parts);
+      std::vector<std::string> src_handles(src_parts), dst_handles(dst_parts);
+      const auto bring = [&](PoolManager& manager, const std::string& id,
+                             std::vector<Layout>& layouts, std::vector<std::string>& handles,
+                             int token, bool reverse) {
+        for (uint32_t i = 0; i < 380; ++i) {
+          const uint32_t logical = reverse ? 379 - i : i;
+          const uint32_t part = layouts.size() == 1 ? 0 : std::min(i / 102, 3u);
+          auto& layout = layouts[part];
+          layout.num_slots = slots;
+          const auto offset = layout.regions.empty() ? 8 : layout.regions.back().offset +
+              slots * layout.regions.back().unit_bytes + 8;
+          layout.regions.push_back({offset, 4 * (1 + logical % 3), "field-" + std::to_string(logical)});
+        }
+        for (uint32_t part = layouts.size(); part-- > 0;) {
+          const auto& last = layouts[part].regions.back();
+          const auto bytes = last.offset + slots * last.unit_bytes + 8;
+          handles[part] = Descriptor(token + part, bytes);
+          (*directory)[handles[part]] = std::vector<unsigned char>(bytes, 0xDA);
+          ASSERT_TRUE(manager.Attach(id, "m3", part, bytes, {handles[part], 0, "hip_fabric"},
+                                     {part, static_cast<uint32_t>(layouts.size())}).status.ok);
+          auto bound = manager.BindLayout(id, layouts[part], part);
+          ASSERT_TRUE(bound.ok) << bound.error;
+        }
+        ASSERT_EQ(manager.Open(id).num_slots, slots);
+      };
+      bring(source, "src", src, src_handles, 1, false);
+      bring(dest, "dst", dst, dst_handles, 10, true);
+      const auto held = source.Allocate("src", count).slots;
+      std::vector<std::string> keys;
+      for (uint32_t k = 0; k < count; ++k) {
+        keys.push_back("prefix-" + std::to_string(k));
+        for (uint32_t p = 0; p < src.size(); ++p)
+          for (const auto& r : src[p].regions)
+            std::memset(directory->at(src_handles[p]).data() + r.offset + held[k] * r.unit_bytes,
+                        (std::stoi(r.identity.substr(6)) + k * 17) % 251, r.unit_bytes);
+        ASSERT_TRUE(source.Apply("src", {{OpKind::kPublish, held[k], keys.back()}}, 100).ok);
+      }
+      for (uint32_t p = 0; p + 1 < src.size(); ++p) ASSERT_TRUE(source.Commit("src", 100, p).ok);
+      FetchOptions probe;
+      probe.probe_only = true;
+      EXPECT_EQ(dest.Fetch("dst", keys, probe).available, 0u);
+      ASSERT_TRUE(source.Commit("src", 100, src.size() - 1).ok);
+      EXPECT_EQ(dest.Fetch("dst", keys, probe).available, count);
+      FetchOptions options;
+      options.dst_slots = dest.Allocate("dst", count).slots;
+      peer->on_acquire = [&](PeerReadResult& read) {
+        EXPECT_LE(read.regions.size(), 8192u);
+        EXPECT_FALSE(read.layout.empty());
+        EXPECT_EQ(read.handles.size(), src_parts);
+      };
+      auto got = dest.Fetch("dst", keys, options);
+      ASSERT_TRUE(got.status.ok) << got.status.error;
+      ASSERT_EQ(got.slots, options.dst_slots);
+      EXPECT_EQ(peer->acquires, 2);  // 380 regions: at most 21 keys per grant.
+      EXPECT_EQ(peer->releases, 2);
+      uint64_t payload = 0;
+      for (uint32_t p = 0; p < dst.size(); ++p) {
+        auto expected = std::vector<unsigned char>(directory->at(dst_handles[p]).size(), 0xDA);
+        for (const auto& r : dst[p].regions) {
+          for (uint32_t k = 0; k < count; ++k)
+            std::memset(expected.data() + r.offset + got.slots[k] * r.unit_bytes,
+                        (std::stoi(r.identity.substr(6)) + k * 17) % 251, r.unit_bytes);
+          payload += count * r.unit_bytes;
+        }
+        EXPECT_EQ(directory->at(dst_handles[p]), expected);
+      }
+      EXPECT_EQ(got.copied_bytes, payload);
+      EXPECT_EQ(dst_api->imports - dst_api->unimports, dst_parts);
+      EXPECT_TRUE(source.Detach("src").ok);
+      EXPECT_TRUE(dest.Detach("dst").ok);
+    }
+  }
+}
+
+TEST_F(L1PeerTest, NamedShapeMustBeEchoedAndCannotAliasLegacyEqualSizedFields) {
+  ASSERT_TRUE(source->Detach("src").ok);
+  ASSERT_TRUE(dest->Detach("dst").ok);
+  layout = {8, {{0, 16, "K"}, {128, 4, "V"}}};
+  Attach(*source, "src", 1, "named");
+  Attach(*dest, "dst", 2, "named");
+  Publish(*source, "src", {"a"});
+  EXPECT_FALSE(source->Probe("named", {"a"}, {16, 4}).status.ok);
+  peer->on_probe_result = [](PeerProbeResult& result) { result.layout.clear(); };
+  EXPECT_EQ(Probe({"a"}).available, 0u);  // An older endpoint cannot silently accept this schema.
+  EXPECT_EQ(peer->acquires, 0);
+  peer->on_probe_result = {};
+  peer->on_acquire = [](PeerReadResult& result) { result.layout.clear(); };
+  auto got = dest->Fetch("dst", {"a"}, Destinations(1));
+  EXPECT_TRUE(got.slots.empty());
+  EXPECT_EQ(dest_api->copies, 0);
+  EXPECT_EQ(peer->releases, 1);
+  EXPECT_TRUE(source->Detach("src").ok);
+}
+
+TEST_F(L1PeerTest, MultipartFailureNeverPublishesPartiallyCopiedSlots) {
+  ASSERT_TRUE(source->Detach("src").ok);
+  layout = {8, {{0, 16, "K"}, {128, 4, "V"}}};
+  Attach(*source, "src", 1, "named");
+  ASSERT_TRUE(dest->Detach("dst").ok);
+  for (uint32_t p = 0; p < 2; ++p) {
+    auto handle = Descriptor(4 + p, kBytes);
+    (*directory)[handle] = std::vector<unsigned char>(kBytes, 0xDA);
+    ASSERT_TRUE(dest->Attach("dst", "named", p, kBytes, {handle, 0, "hip_fabric"}, {p, 2}).status.ok);
+    ASSERT_TRUE(dest->BindLayout("dst", {8, {{0, p == 0 ? 16u : 4u, p == 0 ? "K" : "V"}}}, p).ok);
+  }
+  ASSERT_TRUE(dest->Open("dst").status.ok);
+  Publish(*source, "src", {"a"});
+  const auto options = Destinations(1);
+  // A failure on the second GPU retains the first GPU's mapping too until
+  // all submitted writes are known complete. Child teardown is host-only.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_EXIT(([&] {
+    dest_api->on_copy = [&] {
+      if (dest_api->copies == 2) dest_api->outcome = {false, false, "second GPU unknown"};
+    };
+    const auto got = dest->Fetch("dst", {"a"}, options);
+    const bool retained = got.completion_unknown && got.slots.empty() && !got.status.ok &&
+        peer->releases == 0 && dest_api->unimports == 1 &&
+        !dest->Detach("dst").ok &&
+        !source->Apply("src", {{OpKind::kPublish, 0, "changed"}}).ok;
+    _exit(retained ? 0 : 1);
+  }()), ::testing::ExitedWithCode(0), "");
+  dest_api->on_copy = [&] {
+    if (dest_api->copies == 2) dest_api->outcome = {false, true, "second device failed, drained"};
+  };
+  const auto failed = dest->Fetch("dst", {"a"}, options);
+  EXPECT_TRUE(failed.slots.empty());
+  EXPECT_FALSE(failed.completion_unknown);
+  EXPECT_EQ(peer->releases, 1);
+  dest_api->outcome = {true, true, {}};
+  dest_api->on_copy = {};
+  EXPECT_EQ(dest->Fetch("dst", {"a"}, options).slots, options.dst_slots);
+  EXPECT_TRUE(source->Detach("src").ok);
+  EXPECT_TRUE(dest->Detach("dst").ok);
 }
 
 }  // namespace

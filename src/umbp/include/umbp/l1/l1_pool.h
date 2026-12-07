@@ -87,6 +87,10 @@ namespace mori::umbp::l1 {
 struct Region {
   uint64_t offset = 0;
   uint64_t unit_bytes = 0;
+  // Optional stable identity (including semantic format). Named regions are
+  // ordered by identity across all parts, independent of physical partition.
+  // Every region of a pool must be named, or none of them.
+  std::string identity;
 };
 
 struct Layout {
@@ -304,6 +308,7 @@ struct PeerProbeResult {
   std::string incarnation;
   uint32_t available = 0;
   uint64_t read_epoch = 0;  // Owner-issued admission epoch, not a lease on active pins.
+  std::string layout;  // Echo the complete logical schema; empty for legacy single-part pools.
 };
 struct PeerReadRequest {
   std::string operation_id;
@@ -311,6 +316,7 @@ struct PeerReadRequest {
   std::string group;
   std::vector<std::string> keys;
   std::vector<uint64_t> unit_bytes;
+  std::string layout;
 };
 struct PeerReadRegion {
   uint32_t handle_index = 0;  // Zero-based index into PeerReadResult::handles.
@@ -324,6 +330,7 @@ struct PeerReadResult {
   std::vector<PeerReadRegion> regions;
   // Own the descriptors: a returned/replayed result can outlive its read grant.
   std::vector<std::string> handles;
+  std::string layout;
 };
 struct PeerReleaseResult {
   Status status;
@@ -333,7 +340,8 @@ class PeerApi {
  public:
   virtual ~PeerApi() = default;
   virtual PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
-                                const std::vector<uint64_t>& unit_bytes) = 0;
+                                const std::vector<uint64_t>& unit_bytes,
+                                const std::string& layout = "") = 0;
   virtual PeerReadResult AcquireRead(const PeerReadRequest& request) = 0;
   virtual PeerReleaseResult ReleaseRead(const std::string& operation_id,
                                         const std::string& expected_incarnation, bool drained) = 0;
@@ -492,7 +500,7 @@ class PoolManager {
   void ConfigurePeers(std::vector<std::shared_ptr<PeerApi>> peers);
   const std::string& Incarnation() const { return incarnation_; }
   PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
-                        const std::vector<uint64_t>& unit_bytes);
+                        const std::vector<uint64_t>& unit_bytes, const std::string& layout = "");
   PeerReadResult AcquireRead(const PeerReadRequest& request);
   Status ReleaseRead(const std::string& operation_id, const std::string& expected_incarnation,
                      bool drained);
@@ -609,6 +617,11 @@ class PoolManager {
     std::string group;
     Group* content_group = nullptr;  // set once every part is bound
     std::vector<Part> parts;
+    // Logical slot order. Legacy layouts retain part/region order; named
+    // layouts sort by identity, so PP and DP can address the same bytes.
+    std::vector<std::pair<uint32_t, uint32_t>> region_order;
+    std::vector<std::pair<std::string, uint64_t>> schema;
+    std::string peer_layout;
     // Every part attached and bound: the pool has slots and can be opened.
     bool bound = false;
     // Every part is known to the backing store: evicted last copies go there.
@@ -680,6 +693,7 @@ class PoolManager {
     // Per part index, the slot size of each region; empty until a pool of the
     // group binds that part.
     std::vector<std::vector<uint64_t>> unit_bytes;
+    std::vector<std::pair<std::string, uint64_t>> schema;
     Content content;
     uint64_t slots = 0;  // of every pool bound so far: what `content` is sized for
     // Part of the store's key space. A Clear moves the group to a new one:
@@ -716,7 +730,11 @@ class PoolManager {
                          const FetchOptions& options, bool allow_store = false);
   FetchResult FetchPeers(const std::string& pool_id, const std::vector<std::string>& keys,
                          const FetchOptions& options);
-  const Holder* PeerSourceLocked(const std::string& group, const std::string& key);
+  const Holder* PeerSourceLocked(const std::string& group, const std::string& key,
+                                 const std::string& layout);
+  bool PeerShapeLocked(const std::string& group, const std::vector<uint64_t>& units,
+                       const std::string& layout) const;
+  static std::vector<uint64_t> Units(const Pool& pool);
   Pool* FindLocked(const std::string& pool_id);
   static void PushBack(Pool* pool, SlotList* list, uint32_t slot);
   static void PushFront(Pool* pool, SlotList* list, uint32_t slot);

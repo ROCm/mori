@@ -2439,5 +2439,98 @@ TEST(L1ServiceTest, RoundTripsOverAUnixSocket) {
   unlink(path.c_str());
 }
 
+// Canonical slots retain each region's semantic identity across unequal PP/DP
+// partitions. Equal-sized fields deliberately contain different bytes.
+TEST(L1NamedLayout, RepartitionsEveryRegionThroughLocalHbmAndBackingStore) {
+  for (bool dram : {false, true}) {
+    for (uint32_t source_parts : {1u, 4u}) {
+      const uint32_t destination_parts = source_parts == 1 ? 4 : 1;
+      auto api = std::make_shared<RecordingApi>();
+      auto store = std::make_shared<FakeStore>();
+      PoolManager manager(api);
+      manager.SetPeerSource(!dram);
+      if (dram) manager.SetBackingStore(store);
+      std::vector<Layout> src(source_parts), dst(destination_parts);
+      const auto bring = [&](const std::string& id, int device_start,
+                             std::vector<Layout>& layouts, bool reverse) {
+        for (uint32_t i = 0; i < 14; ++i) {
+          const uint32_t logical = reverse ? 13 - i : i;
+          // Unequal 4/4/4/2 split, including a separately named draft field.
+          const uint32_t p = layouts.size() == 1 ? 0 : i / 4;
+          Layout& layout = layouts[p];
+          layout.num_slots = kSlots;
+          const uint64_t offset = layout.regions.empty() ? 16 :
+              layout.regions.back().offset + kSlots * layout.regions.back().unit_bytes + 16;
+          layout.regions.push_back({offset, 4 * (1 + logical % 3), "region-" + std::to_string(logical)});
+        }
+        for (uint32_t p = layouts.size(); p-- > 0;) {
+          ASSERT_TRUE(manager.Attach(id, "canonical", device_start + p, 4096, {},
+                                     {p, static_cast<uint32_t>(layouts.size())}).status.ok);
+          auto status = manager.BindLayout(id, layouts[p], p);
+          ASSERT_TRUE(status.ok) << status.error;
+          std::memset(api->bases[device_start + p], 0xED, 4096);
+        }
+        ASSERT_EQ(manager.Open(id).num_slots, kSlots);
+      };
+      bring("src", 0, src, false);
+      bring("dst", 10, dst, true);
+      const auto slot = manager.Allocate("src", 1).slots.at(0);
+      for (uint32_t p = 0; p < src.size(); ++p)
+        for (const auto& r : src[p].regions)
+          std::memset(api->bases[p] + r.offset + slot * r.unit_bytes,
+                      1 + std::stoi(r.identity.substr(7)), r.unit_bytes);
+      ASSERT_TRUE(manager.Apply("src", {{OpKind::kPublish, slot, "key"}}, 100).ok);
+      for (uint32_t p = 0; p + 1 < src.size(); ++p) ASSERT_TRUE(manager.Commit("src", 100, p).ok);
+      FetchOptions probe;
+      probe.probe_only = true;
+      EXPECT_EQ(manager.Fetch("dst", {"key"}, probe).available, 0u);
+      ASSERT_TRUE(manager.Commit("src", 100, src.size() - 1).ok);
+      if (dram) {
+        ASSERT_TRUE(manager.Apply("src", {{OpKind::kRelease, slot, ""}}).ok);
+        ASSERT_EQ(manager.Allocate("src", kSlots).slots.size(), kSlots);
+        ASSERT_EQ(store->Objects(), 1u);
+        ASSERT_TRUE(manager.Detach("src").ok);  // No source HBM remains.
+      }
+      const auto got = manager.Fetch("dst", {"key", "missing"});
+      ASSERT_TRUE(got.status.ok) << got.status.error;
+      ASSERT_EQ(got.slots.size(), 1u);
+      uint64_t bytes = 0;
+      for (uint32_t p = 0; p < dst.size(); ++p) {
+        std::vector<uint8_t> expected(4096, 0xED);
+        for (const auto& r : dst[p].regions) {
+          std::memset(expected.data() + r.offset + got.slots[0] * r.unit_bytes,
+                      1 + std::stoi(r.identity.substr(7)), r.unit_bytes);
+          bytes += r.unit_bytes;
+        }
+        EXPECT_EQ(std::memcmp(api->bases[10 + p], expected.data(), expected.size()), 0);
+      }
+      EXPECT_EQ(got.copied_bytes, bytes);
+      ASSERT_TRUE(manager.Detach("dst").ok);
+      if (!dram) ASSERT_TRUE(manager.Detach("src").ok);
+      EXPECT_TRUE(manager.Stats().empty());
+    }
+  }
+}
+
+TEST(L1NamedLayout, RejectsMissingDuplicateMixedAndMismatchedFieldsBeforeOpening) {
+  auto api = std::make_shared<RecordingApi>();
+  PoolManager manager(api);
+  ASSERT_TRUE(manager.Attach("dp", "g", 0, 512).status.ok);
+  ASSERT_TRUE(manager.BindLayout("dp", {8, {{0, 4, "K"}, {64, 4, "V"}}}).ok);
+  ASSERT_TRUE(manager.Attach("pp", "g", 1, 512, {}, {0, 2}).status.ok);
+  ASSERT_TRUE(manager.Attach("pp", "g", 2, 512, {}, {1, 2}).status.ok);
+  ASSERT_TRUE(manager.BindLayout("pp", {8, {{0, 4, "K"}}}, 0).ok);
+  EXPECT_FALSE(manager.BindLayout("pp", {8, {{0, 4, "K"}}}, 1).ok);
+  EXPECT_FALSE(manager.BindLayout("pp", {8, {{0, 4, ""}}}, 1).ok);
+  EXPECT_FALSE(manager.BindLayout("pp", {8, {{0, 8, "V"}}}, 1).ok);
+  EXPECT_FALSE(manager.BindLayout("pp", {8, {{0, 4, "other"}}}, 1).ok);
+  EXPECT_FALSE(manager.Open("pp").status.ok);
+  ASSERT_TRUE(manager.BindLayout("pp", {8, {{0, 4, "V"}}}, 1).ok);
+  ASSERT_TRUE(manager.Open("pp").status.ok);
+  // A failed rebind preserves the complete usable schema and slot table.
+  EXPECT_FALSE(manager.BindLayout("pp", {8, {{0, 4, "missing"}}}, 1).ok);
+  EXPECT_TRUE(manager.Open("pp").status.ok);
+}
+
 }  // namespace
 }  // namespace mori::umbp::l1

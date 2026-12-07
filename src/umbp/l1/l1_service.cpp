@@ -78,9 +78,10 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
     layout.num_slots = request->num_slots();
     layout.regions.reserve(request->regions_size());
     for (const pb::Region& region : request->regions()) {
-      layout.regions.push_back(Region{region.offset(), region.unit_bytes()});
+      layout.regions.push_back(Region{region.offset(), region.unit_bytes(), region.identity()});
     }
     SetStatus(manager_->BindLayout(request->pool_id(), layout, request->part()), response);
+    response->set_named_layout_version(1);
     return grpc::Status::OK;
   }
 
@@ -159,11 +160,12 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
                          pb::PeerProbeResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<uint64_t> unit_bytes(request->unit_bytes().begin(), request->unit_bytes().end());
-    PeerProbeResult result = manager_->Probe(request->group(), keys, unit_bytes);
+    PeerProbeResult result = manager_->Probe(request->group(), keys, unit_bytes, request->layout());
     SetStatus(result.status, response);
     response->set_incarnation(result.incarnation);
     response->set_available(result.available);
     response->set_read_epoch(result.read_epoch);
+    response->set_layout(result.layout);
     return grpc::Status::OK;
   }
 
@@ -173,12 +175,14 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
     read.operation_id = request->operation_id();
     read.expected_incarnation = request->expected_incarnation();
     read.group = request->group();
+    read.layout = request->layout();
     read.keys.assign(request->keys().begin(), request->keys().end());
     read.unit_bytes.assign(request->unit_bytes().begin(), request->unit_bytes().end());
     PeerReadResult result = manager_->AcquireRead(read);
     SetStatus(result.status, response);
     response->set_incarnation(result.incarnation);
     response->set_available(result.available);
+    response->set_layout(result.layout);
     for (const std::string& handle : result.handles) response->add_handles(handle);
     response->mutable_regions()->Reserve(result.regions.size());
     for (const PeerReadRegion& region : result.regions) {
@@ -273,9 +277,10 @@ class L1Peer final : public PeerApi {
             grpc::CreateChannel(address, grpc::InsecureChannelCredentials()))) {}
 
   PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
-                        const std::vector<uint64_t>& unit_bytes) override {
+                        const std::vector<uint64_t>& unit_bytes, const std::string& layout) override {
     pb::PeerProbeRequest request;
     request.set_group(group);
+    request.set_layout(layout);
     for (const std::string& key : keys) request.add_keys(key);
     for (uint64_t bytes : unit_bytes) request.add_unit_bytes(bytes);
     pb::PeerProbeResponse response;
@@ -286,6 +291,7 @@ class L1Peer final : public PeerApi {
     result.incarnation = response.incarnation();
     result.available = response.available();
     result.read_epoch = response.read_epoch();
+    result.layout = response.layout();
     if (result.status.ok && result.read_epoch == 0)
       result.status =
           Status::Error("native L1 peer does not support admission epochs; update both services");
@@ -297,6 +303,7 @@ class L1Peer final : public PeerApi {
     request.set_operation_id(read.operation_id);
     request.set_expected_incarnation(read.expected_incarnation);
     request.set_group(read.group);
+    request.set_layout(read.layout);
     for (const std::string& key : read.keys) request.add_keys(key);
     for (uint64_t bytes : read.unit_bytes) request.add_unit_bytes(bytes);
     pb::AcquireReadResponse response;
@@ -308,6 +315,7 @@ class L1Peer final : public PeerApi {
     // Only a received owner reply can prove an incarnation mismatch rejected
     // the request before creating a grant; a failed RPC has unknown effects.
     if (!rpc.ok()) return result;
+    result.layout = response.layout();
     result.incarnation = response.incarnation();
     result.available = response.available();
     if (!result.status.ok) return result;
@@ -472,11 +480,17 @@ Status L1Client::BindLayout(const std::string& pool_id, const Layout& layout, ui
     pb::Region* out = request.add_regions();
     out->set_offset(region.offset);
     out->set_unit_bytes(region.unit_bytes);
+    out->set_identity(region.identity);
   }
   pb::StatusResponse response;
   grpc::ClientContext context;
   Impl::Bound(&context);
-  return FromResponse(impl_->stub_->BindLayout(&context, request, &response), response);
+  Status result = FromResponse(impl_->stub_->BindLayout(&context, request, &response), response);
+  if (result.ok && response.named_layout_version() != 1 &&
+      std::any_of(layout.regions.begin(), layout.regions.end(),
+                  [](const Region& r) { return !r.identity.empty(); }))
+    return Status::Error("L1 service lacks named layout support; update both client and service");
+  return result;
 }
 
 OpenResult L1Client::Open(const std::string& pool_id) {

@@ -293,7 +293,8 @@ bool SameLayout(const Layout& a, const Layout& b) {
   if (a.num_slots != b.num_slots || a.regions.size() != b.regions.size()) return false;
   for (size_t i = 0; i < a.regions.size(); ++i) {
     if (a.regions[i].offset != b.regions[i].offset ||
-        a.regions[i].unit_bytes != b.regions[i].unit_bytes) {
+        a.regions[i].unit_bytes != b.regions[i].unit_bytes ||
+        a.regions[i].identity != b.regions[i].identity) {
       return false;
     }
   }
@@ -440,7 +441,8 @@ std::string NewIncarnation() {
   return id;
 }
 constexpr size_t kPeerKeys = 128;
-constexpr size_t kPeerRegions = 64;
+constexpr size_t kPeerRegions = 4096;
+constexpr size_t kPeerRegionBudget = 8192;
 // Bound concurrent receipts, not the lifetime number of reads. Admission epochs
 // fence late Acquire calls before released tombstones are reclaimed.
 constexpr size_t kPeerReceipts = 65536;
@@ -464,7 +466,7 @@ PeerReleaseResult ReleaseDrained(PeerApi& peer, const std::string& operation,
   }
 }
 bool ValidPeerShape(const std::vector<std::string>& keys, const std::vector<uint64_t>& units) {
-  return keys.size() <= kPeerKeys && !units.empty() && units.size() <= kPeerRegions &&
+  return keys.size() <= kPeerKeys && !units.empty() && units.size() <= kPeerRegions && keys.size() <= kPeerRegionBudget / units.size() &&
          std::all_of(units.begin(), units.end(), [](uint64_t n) { return n != 0; }) &&
          std::all_of(keys.begin(), keys.end(),
                      [](const std::string& k) { return !k.empty() && k.size() <= 1024; });
@@ -695,14 +697,6 @@ void PoolManager::SetGrantSettledFirst(bool on) {
 
 void PoolManager::SetPeerSource(bool on) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (on && api_->SupportsFabric()) {
-    if (!attaching_.empty())
-      throw std::invalid_argument("cannot enable FABRIC peer sources during attachment");
-    for (const auto& entry : pools_) {
-      if (entry.second->parts.size() > 1)
-        throw std::invalid_argument("multipart FABRIC pools require UMBP_L1_PEER_SOURCE=0");
-    }
-  }
   peer_source_ = on;
   MORI_UMBP_INFO(
       "[L1Pool] pools as each other's fetch sources: {}",
@@ -842,12 +836,12 @@ bool PoolManager::NeedsWriteBackLocked(const Pool* pool, const Slot& slot) const
 
 void PoolManager::AppendFragments(const Pool& pool, uint32_t slot,
                                   std::vector<BackingStore::Fragment>* out) {
-  for (const Part& part : pool.parts) {
-    for (const Region& region : part.layout.regions) {
-      out->push_back(BackingStore::Fragment{
-          static_cast<char*>(part.base) + region.offset + uint64_t{slot} * region.unit_bytes,
-          region.unit_bytes});
-    }
+  for (const auto& [p, r] : pool.region_order) {
+    const Part& part = pool.parts[p];
+    const Region& region = part.layout.regions[r];
+    out->push_back(BackingStore::Fragment{
+        static_cast<char*>(part.base) + region.offset + uint64_t{slot} * region.unit_bytes,
+        region.unit_bytes});
   }
 }
 
@@ -1373,6 +1367,7 @@ Status PoolManager::ReleasePart(Part& part) {
 // Pools of one group declare the same slot sizes part by part (`BindLayout`),
 // so two of them differ in shape only by how many parts they have.
 bool PoolManager::SameShape(const Pool& src, const Pool& dst) {
+  if (!src.schema.empty() || !dst.schema.empty()) return src.schema == dst.schema;
   return src.parts.size() == dst.parts.size();
 }
 
@@ -1644,12 +1639,6 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
   // Attach of this id may have replaced the pool, or be allocating it, by the
   // time it returns: look again each time round.
   for (;;) {
-    if (api_->SupportsFabric() && peer_source_ && spec.count != 1) {
-      result.status = Status::Error(
-          "FABRIC L1 sharing requires one part; multipart DRAM pools "
-          "require UMBP_L1_PEER_SOURCE=0");
-      return result;
-    }
     if (attaching_.count(attach_key) != 0) {
       result.status = Status::Error("pool " + pool_id + " is already being attached");
       return result;
@@ -1824,8 +1813,51 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
     }
   }
 
+  // Validate the proposed complete logical layout before changing any part or
+  // resetting slots. A failed final Bind must leave the prior layout intact.
+  const bool named = !layout.regions.front().identity.empty();
+  std::vector<std::pair<uint32_t, uint32_t>> order;
+  std::vector<std::pair<std::string, uint64_t>> schema;
+  bool complete = true;
+  std::unordered_set<std::string> identities;
+  for (uint32_t p = 0; p < pool->parts.size(); ++p) {
+    const Part& candidate = pool->parts[p];
+    if (p != part_index && (!candidate.attached || !candidate.bound)) {
+      complete = false;
+      continue;
+    }
+    const Layout& proposed = p == part_index ? layout : candidate.layout;
+    for (uint32_t r = 0; r < proposed.regions.size(); ++r) {
+      const Region& region = proposed.regions[r];
+      if (named != !region.identity.empty() || region.identity.size() > 1024)
+        return Status::Error("all regions must have bounded identities, or all be unnamed");
+      if (named && !identities.insert(region.identity).second)
+        return Status::Error("duplicate region identity in pool " + pool_id);
+      order.emplace_back(p, r);
+    }
+  }
+  if (named) {
+    const auto region_at = [&](const auto& ref) -> const Region& {
+      return (ref.first == part_index ? layout : pool->parts[ref.first].layout)
+          .regions[ref.second];
+    };
+    std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
+      return region_at(a).identity < region_at(b).identity;
+    });
+    for (const auto& ref : order) {
+      const Region& region = region_at(ref);
+      schema.emplace_back(region.identity, region.unit_bytes);
+    }
+  }
   Group& group = groups_[pool->group];
-  if (part_index < group.unit_bytes.size() && !group.unit_bytes[part_index].empty() &&
+  if (named) {
+    if (!group.unit_bytes.empty() ||
+        (complete && !group.schema.empty() && group.schema != schema))
+      return Status::Error("named slot schema differs from group " + pool->group);
+  } else if (!group.schema.empty()) {
+    return Status::Error("unnamed layout cannot join a named group");
+  }
+  if (!named && part_index < group.unit_bytes.size() && !group.unit_bytes[part_index].empty() &&
       group.unit_bytes[part_index] != units) {
     for (const auto& entry : pools_) {
       const Pool* other = entry.second.get();
@@ -1840,8 +1872,10 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
     ResetSlotsLocked(pool);
   }
   Group& current = groups_[pool->group];
-  if (current.unit_bytes.size() <= part_index) current.unit_bytes.resize(part_index + 1);
-  current.unit_bytes[part_index] = std::move(units);
+  if (!named) {
+    if (current.unit_bytes.size() <= part_index) current.unit_bytes.resize(part_index + 1);
+    current.unit_bytes[part_index] = std::move(units);
+  }
   const bool was_bound = pool->bound;
   part->layout = layout;
   part->bound = true;
@@ -1851,6 +1885,9 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
                  pool->parts.size(), layout.num_slots, layout.regions.size(),
                  pool->bound ? "" : " (waiting for the other parts)");
   if (!pool->bound) return Status{};
+  pool->region_order = std::move(order);
+  pool->schema = std::move(schema);
+  if (named) current.schema = pool->schema;
   // Room for every slot's key now, so the index never rehashes -- a pause of
   // tens of milliseconds at this size -- while engines are being served.
   if (was_bound) current.slots -= pool->num_slots;
@@ -1858,16 +1895,40 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
   current.content.reserve(current.slots);
   pool->content_group = &current;
   pool->num_slots = layout.num_slots;
-  // Pools write and find each other's evicted content in the store only when
-  // their slots are cut the same way, part by part and region by region.
+  // Named layouts serialize one slot in canonical identity order. The same
+  // key therefore describes the same bytes on PP/DP, with no staging buffer.
   uint64_t shape = 14695981039346656037ULL;
-  for (const Part& p : pool->parts) {
-    shape = HashUnits(shape, p.layout.regions.size());
-    for (const Region& region : p.layout.regions) shape = HashUnits(shape, region.unit_bytes);
+  if (named) {
+    for (const auto& [identity, unit] : pool->schema) {
+      shape = HashUnits(shape, identity.size());
+      for (unsigned char c : identity) shape = HashUnits(shape, c);
+      shape = HashUnits(shape, unit);
+    }
+  } else {
+    for (const Part& p : pool->parts) {
+      shape = HashUnits(shape, p.layout.regions.size());
+      for (const Region& region : p.layout.regions) shape = HashUnits(shape, region.unit_bytes);
+    }
   }
   char shape_text[17];
   std::snprintf(shape_text, sizeof(shape_text), "%016llx", static_cast<unsigned long long>(shape));
-  pool->space_prefix = pool->group + "/" + std::to_string(pool->parts.size()) + "x" + shape_text;
+  pool->space_prefix = pool->group + "/" +
+      (named ? "named-v1-" : std::to_string(pool->parts.size()) + "x") + shape_text;
+  pool->peer_layout.clear();
+  if (named) {
+    pool->peer_layout = "named-v1:";
+    for (const auto& [identity, unit] : pool->schema)
+      pool->peer_layout += std::to_string(identity.size()) + ":" + identity + ":" +
+                           std::to_string(unit) + ";";
+  } else if (pool->parts.size() > 1) {
+    pool->peer_layout = "parts-v1:";
+    for (const Part& p : pool->parts) {
+      pool->peer_layout += "[";
+      for (const Region& r : p.layout.regions)
+        pool->peer_layout += std::to_string(r.unit_bytes) + ",";
+      pool->peer_layout += "]";
+    }
+  }
   pool->backed = std::all_of(pool->parts.begin(), pool->parts.end(),
                              [](const Part& p) { return p.registered; });
   pool->slots.assign(layout.num_slots, Slot{});
@@ -2382,19 +2443,19 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       ++run_end;
     }
     const uint64_t run_slots = run_end - run_start;
-    for (size_t p = 0; p < num_parts; ++p) {
-      const Part& dst_part = pool->parts[p];
-      const Part& src_part = first.src->parts[p];
-      for (size_t r = 0; r < dst_part.layout.regions.size(); ++r) {
-        const Region& dst_region = dst_part.layout.regions[r];
-        const Region& src_region = src_part.layout.regions[r];
-        const uint64_t unit = dst_region.unit_bytes;
-        void* dst =
-            static_cast<char*>(dst_part.base) + dst_region.offset + uint64_t{first.dst_slot} * unit;
-        const void* src = static_cast<const char*>(src_part.base) + src_region.offset +
-                          uint64_t{first.src_slot} * unit;
-        fragments[p].push_back(MemoryApi::Fragment{dst, src, run_slots * unit, src_part.device});
-      }
+    for (size_t i = 0; i < pool->region_order.size(); ++i) {
+      const auto [dp, dr] = pool->region_order[i];
+      const auto [sp, sr] = first.src->region_order[i];
+      const Part& dst_part = pool->parts[dp];
+      const Part& src_part = first.src->parts[sp];
+      const Region& dst_region = dst_part.layout.regions[dr];
+      const Region& src_region = src_part.layout.regions[sr];
+      const uint64_t unit = dst_region.unit_bytes;
+      void* dst = static_cast<char*>(dst_part.base) + dst_region.offset +
+                  uint64_t{first.dst_slot} * unit;
+      const void* src = static_cast<const char*>(src_part.base) + src_region.offset +
+                        uint64_t{first.src_slot} * unit;
+      fragments[dp].push_back(MemoryApi::Fragment{dst, src, run_slots * unit, src_part.device});
     }
     run_start = run_end;
   }
@@ -2743,16 +2804,36 @@ void PoolManager::ConfigurePeers(std::vector<std::shared_ptr<PeerApi>> peers) {
   peers_ = std::move(peers);
 }
 
+std::vector<uint64_t> PoolManager::Units(const Pool& pool) {
+  std::vector<uint64_t> units;
+  for (const auto& [p, r] : pool.region_order)
+    units.push_back(pool.parts[p].layout.regions[r].unit_bytes);
+  return units;
+}
+
+bool PoolManager::PeerShapeLocked(const std::string& group,
+                                  const std::vector<uint64_t>& units,
+                                  const std::string& layout) const {
+  if (groups_.count(group) == 0) return true;  // Absent group is a clean miss.
+  for (const auto& [id, pool] : pools_)
+    if (pool->group == group && pool->bound && pool->peer_layout == layout && Units(*pool) == units)
+      return true;
+  return false;
+}
+
 const PoolManager::Holder* PoolManager::PeerSourceLocked(const std::string& group,
-                                                         const std::string& key) {
+                                                         const std::string& key,
+                                                         const std::string& layout) {
   auto g = groups_.find(group);
   if (g == groups_.end()) return nullptr;
   auto found = g->second.content.find(key);
   if (found == g->second.content.end()) return nullptr;
   for (const Holder& h : found->second) {
     const Pool& p = *h.pool;
-    if (p.parts.size() == 1 && p.bound && !p.quarantined &&
-        p.parts[0].external_kind == "hip_fabric" && p.slots[h.slot].writers == 0 &&
+    if (peer_source_ && p.bound && !p.quarantined && p.peer_layout == layout &&
+        std::all_of(p.parts.begin(), p.parts.end(), [](const Part& part) {
+          return part.external_kind == "hip_fabric";
+        }) && p.slots[h.slot].writers == 0 &&
         Readable(p, p.slots[h.slot]))
       return &h;
   }
@@ -2760,23 +2841,24 @@ const PoolManager::Holder* PoolManager::PeerSourceLocked(const std::string& grou
 }
 
 PeerProbeResult PoolManager::Probe(const std::string& group, const std::vector<std::string>& keys,
-                                   const std::vector<uint64_t>& unit_bytes) {
+                                   const std::vector<uint64_t>& unit_bytes, const std::string& layout) {
   PeerProbeResult result;
+  result.layout = layout;
   result.incarnation = incarnation_;
   std::lock_guard<std::mutex> lock(mutex_);
   result.read_epoch = ReadEpochLocked();
-  if (!ValidPeerShape(keys, unit_bytes)) {
+  if (!ValidPeerShape(keys, unit_bytes) || layout.size() > (1 << 20)) {
     result.status = Status::Error("invalid or oversized native L1 peer request");
     return result;
   }
   auto g = groups_.find(group);
   if (g == groups_.end()) return result;
-  if ((g->second.unit_bytes.size() != 1 || g->second.unit_bytes[0] != unit_bytes)) {
+  if (!PeerShapeLocked(group, unit_bytes, layout)) {
     result.status = Status::Error("native L1 peer layout does not match group");
     return result;
   }
   for (const std::string& key : keys) {
-    if (PeerSourceLocked(group, key) == nullptr) break;
+    if (PeerSourceLocked(group, key, layout) == nullptr) break;
     ++result.available;
   }
   return result;
@@ -2785,11 +2867,12 @@ PeerProbeResult PoolManager::Probe(const std::string& group, const std::vector<s
 PeerReadResult PoolManager::AcquireRead(const PeerReadRequest& request) {
   PeerReadResult result;
   result.incarnation = incarnation_;
+  result.layout = request.layout;
   std::lock_guard<std::mutex> lock(mutex_);
   const uint64_t epoch = ReadEpochLocked();
   if (request.expected_incarnation != incarnation_ || request.operation_id.empty() ||
       request.operation_id.size() > 256 || OperationEpoch(request.operation_id) != epoch ||
-      !ValidPeerShape(request.keys, request.unit_bytes)) {
+      !ValidPeerShape(request.keys, request.unit_bytes) || request.layout.size() > (1 << 20)) {
     result.status =
         Status::Error("invalid native L1 read, expired admission epoch or stale owner incarnation");
     return result;
@@ -2802,7 +2885,7 @@ PeerReadResult PoolManager::AcquireRead(const PeerReadRequest& request) {
       return result;
     }
     if (grant.request.group != request.group || grant.request.keys != request.keys ||
-        grant.request.unit_bytes != request.unit_bytes) {
+        grant.request.unit_bytes != request.unit_bytes || grant.request.layout != request.layout) {
       result.status = Status::Error("native L1 operation id reused for a different request");
       return result;
     }
@@ -2817,7 +2900,7 @@ PeerReadResult PoolManager::AcquireRead(const PeerReadRequest& request) {
   grant.request = request;
   auto group = groups_.find(request.group);
   if (group != groups_.end() &&
-      (group->second.unit_bytes.size() != 1 || group->second.unit_bytes[0] != request.unit_bytes)) {
+      !PeerShapeLocked(request.group, request.unit_bytes, request.layout)) {
     result.status = Status::Error("native L1 peer layout does not match group");
     return result;
   }
@@ -2826,16 +2909,16 @@ PeerReadResult PoolManager::AcquireRead(const PeerReadRequest& request) {
   std::unordered_map<std::string, uint32_t> handles;
   result.regions.reserve(request.keys.size() * request.unit_bytes.size());
   for (const std::string& key : request.keys) {
-    const Holder* source = PeerSourceLocked(request.group, key);
+    const Holder* source = PeerSourceLocked(request.group, key, request.layout);
     if (source == nullptr) break;
     const Pool& p = *source->pool;
-    const auto [handle, added] =
-        handles.try_emplace(p.parts[0].external_handle, result.handles.size());
-    if (added) result.handles.push_back(p.parts[0].external_handle);
-    for (const Region& r : p.parts[0].layout.regions) {
+    for (const auto& [part_index, region_index] : p.region_order) {
+      const Part& part = p.parts[part_index];
+      const Region& r = part.layout.regions[region_index];
+      const auto [handle, added] = handles.try_emplace(part.external_handle, result.handles.size());
+      if (added) result.handles.push_back(part.external_handle);
       result.regions.push_back(PeerReadRegion{
-          handle->second,
-          p.parts[0].external_offset + r.offset + uint64_t{source->slot} * r.unit_bytes,
+          handle->second, part.external_offset + r.offset + uint64_t{source->slot} * r.unit_bytes,
           r.unit_bytes});
     }
     ++source->pool->slots[source->slot].pins;
@@ -2927,7 +3010,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     return bad;
   }
   const std::string group = pool->group;
-  const std::vector<uint64_t> units = groups_[group].unit_bytes[0];
+  const std::vector<uint64_t> units = Units(*pool);
   ++pool->busy;  // Protect destination allocation/layout across local work and RPC.
   lock.unlock();
   FetchResult result = FetchLocal(pool_id, keys, options);
@@ -2945,7 +3028,7 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
   // Bound each read, not the whole fetch. Finish and release one window before
   // acquiring the next, stopping at the first incomplete or failed window.
   while (leading < keys.size()) {
-    const size_t count = std::min(kPeerKeys, keys.size() - leading);
+    const size_t count = std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
     std::vector<std::string> suffix(keys.begin() + leading, keys.begin() + leading + count);
     if (!ValidPeerShape(suffix, units)) break;
     // Use one peer per window. Resolve and pin again for each window, preserving
@@ -2963,8 +3046,8 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       best.available = count;
     } else {
       for (const auto& peer : peers) {
-        PeerProbeResult probe = peer->Probe(group, suffix, units);
-        if (probe.status.ok && !probe.incarnation.empty() && probe.available <= count &&
+        PeerProbeResult probe = peer->Probe(group, suffix, units, pool->peer_layout);
+        if (probe.status.ok && probe.layout == pool->peer_layout && !probe.incarnation.empty() && probe.available <= count &&
             probe.available > best.available) {
           chosen = peer;
           best = std::move(probe);
@@ -3008,12 +3091,12 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
       break;  // Never Acquire without room to retain its release obligation.
     }
     suffix.resize(reserved);
-    PeerReadRequest request{operation, best.incarnation, group, suffix, units};
+    PeerReadRequest request{operation, best.incarnation, group, suffix, units, pool->peer_layout};
     PeerReadResult read = chosen->AcquireRead(request);
-    std::vector<void*> mappings;
-    std::vector<MemoryApi::Fragment> fragments;
+    std::vector<std::pair<int, void*>> mappings;
+    std::vector<std::vector<MemoryApi::Fragment>> fragments(pool->parts.size());
     std::string error;
-    bool valid = read.status.ok && read.incarnation == best.incarnation &&
+    bool valid = read.status.ok && read.layout == pool->peer_layout && read.incarnation == best.incarnation &&
                  read.available <= reserved && read.regions.size() == read.available * units.size();
     // A responding new incarnation rejects before creating a grant. Transport
     // failures have no incarnation and still require the conservative release.
@@ -3028,19 +3111,23 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
         void* base = nullptr;
         uint64_t bytes = 0;
       };
-      std::vector<View> views(read.handles.size());
+      std::map<std::pair<int, uint32_t>, View> views;
       // Build runs per layout region before the backend checks and plans copies.
       // Every original range is still validated; never merge descriptor views.
       for (size_t r = 0; valid && r < units.size(); ++r) {
+        const auto [part_index, region_index] = pool->region_order[r];
+        const Part& part = pool->parts[part_index];
+        const Region& layout = part.layout.regions[region_index];
+        auto& batch = fragments[part_index];
         const PeerReadRegion* previous = nullptr;
         uint32_t previous_dst = 0;
         for (size_t k = 0; k < read.available; ++k) {
           const PeerReadRegion& region = read.regions[k * units.size() + r];
-          if (region.handle_index >= views.size() || region.bytes != units[r]) {
+          if (region.handle_index >= read.handles.size() || region.bytes != units[r]) {
             valid = false;
             break;
           }
-          View& view = views[region.handle_index];
+          View& view = views[{part.device, region.handle_index}];
           const std::string& handle = read.handles[region.handle_index];
           // Decode once per descriptor for range checks, not once per region.
           if (view.bytes == 0 && !GetFabricViewBytes(handle, &view.bytes, &error)) {
@@ -3054,24 +3141,23 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
           }
           if (view.base == nullptr) {
             void* mapped = nullptr;
-            if (!api_->Import(pool->parts[0].device, handle, 0, &view.base, &mapped, &error)) {
+            if (!api_->Import(part.device, handle, 0, &view.base, &mapped, &error)) {
               valid = false;
               break;
             }
-            mappings.push_back(mapped);
+            mappings.emplace_back(part.device, mapped);
           }
           const uint32_t dst = options.dst_slots[leading + k];
-          const Region& layout = pool->parts[0].layout.regions[r];
           if (previous && previous->handle_index == region.handle_index &&
               previous->offset + previous->bytes == region.offset &&
               uint64_t{previous_dst} + 1 == dst) {
-            fragments.back().bytes += region.bytes;
+            batch.back().bytes += region.bytes;
           } else {
-            fragments.push_back(
-                MemoryApi::Fragment{static_cast<char*>(pool->parts[0].base) + layout.offset +
+            batch.push_back(
+                MemoryApi::Fragment{static_cast<char*>(part.base) + layout.offset +
                                         uint64_t{dst} * layout.unit_bytes,
                                     static_cast<const char*>(view.base) + region.offset,
-                                    region.bytes, pool->parts[0].device});
+                                    region.bytes, part.device});
           }
           previous = &region;
           previous_dst = dst;
@@ -3084,14 +3170,24 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     const bool retry_probe = hinted && (owner_changed || !valid || read.available < reserved);
     const auto started = std::chrono::steady_clock::now();
     CopyOutcome outcome{false, true, "remote read unavailable: " + error};
-    if (valid && !retry_probe) outcome = TryCopyBatch(*api_, pool->parts[0].device, fragments);
+    if (valid && !retry_probe) {
+      outcome = {true, true, {}};
+      for (size_t p = 0; p < fragments.size(); ++p) {
+        if (fragments[p].empty()) continue;
+        const auto part = TryCopyBatch(*api_, pool->parts[p].device, fragments[p]);
+        outcome.ok = outcome.ok && part.ok;
+        outcome.drained = outcome.drained && part.drained;
+        if (!part.ok) outcome.error += part.error + "; ";
+        if (!part.drained) break;
+      }
+    }
     const auto micros = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                   std::chrono::steady_clock::now() - started)
                                                   .count());
     Status unmapped;
     if (outcome.drained) {
-      for (void* mapped : mappings) {
-        unmapped = TryUnimport(*api_, pool->parts[0].device, mapped);
+      for (const auto& [device, mapped] : mappings) {
+        unmapped = TryUnimport(*api_, device, mapped);
         if (!unmapped.ok) break;
       }
     }

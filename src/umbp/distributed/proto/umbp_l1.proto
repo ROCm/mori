@@ -54,6 +54,7 @@ message StatusResponse {
   string error = 2;
   // ReleaseRead replies identify the owner even when rejecting a stale request.
   string owner_incarnation = 3;
+  uint32 named_layout_version = 4;
 }
 
 message PoolRequest {
@@ -102,6 +103,7 @@ message AttachResponse {
 message Region {
   uint64 offset = 1;
   uint64 unit_bytes = 2;
+  string identity = 3;
 }
 
 message BindLayoutRequest {
@@ -213,6 +215,7 @@ message PeerProbeRequest {
   repeated bytes keys = 2;
   // Shape of one slot, in region order; offsets/slot counts may differ.
   repeated uint64 unit_bytes = 3 [packed = true];
+  string layout = 4;
 }
 
 message PeerProbeResponse {
@@ -224,6 +227,7 @@ message PeerProbeResponse {
   // operation_id must start with "<read_epoch>:". An old epoch cannot be
   // renewed on the same operation. Expiration never releases an active grant.
   uint64 read_epoch = 5;
+  string layout = 6;
 }
 
 message AcquireReadRequest {
@@ -235,6 +239,7 @@ message AcquireReadRequest {
   repeated uint64 unit_bytes = 5 [packed = true];
   reserved 6;
   reserved "compact_handles";
+  string layout = 7;
 }
 
 message PeerReadRegion {
@@ -255,6 +260,7 @@ message AcquireReadResponse {
   repeated PeerReadRegion regions = 5;
   // Full opaque FABRIC descriptors, deduplicated within this response only.
   repeated bytes handles = 6;
+  string layout = 7;
 }
 
 message ReleaseReadRequest {
