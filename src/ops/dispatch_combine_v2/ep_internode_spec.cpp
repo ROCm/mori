@@ -138,6 +138,10 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   if (request.noRdmaAtomics && family == EpInterNodeFamily::AsyncLL) {
     throw std::runtime_error("mori ep v2: AsyncLL has no write-signalling (noRdmaAtomics) variant");
   }
+  if (family == EpInterNodeFamily::V2Sdma &&
+      (request.noRdmaAtomics || cfg.kernelCfg.worldSize != cfg.kernelCfg.gpuPerNode)) {
+    throw std::runtime_error("mori ep v2: v2_sdma plans are single-node and have no RDMA leg");
+  }
   if (cfg.asyncLlMode != 0 && family != EpInterNodeFamily::AsyncLL) {
     throw std::runtime_error("mori ep v2: asyncLlMode is only supported by AsyncLL plans");
   }
@@ -196,7 +200,7 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   // nothing AND makes the dispatch fan-in wait on rdmaBlockNum * warpNum
   // arrivals that can never occur, so every peer spins forever. Strict, because
   // rdmaBlockNum == blockNum is equally broken: it leaves xgmiBlockNum == 0.
-  if (cfg.rdmaBlockNum >= cfg.blockNum) {
+  if (family != EpInterNodeFamily::V2Sdma && cfg.rdmaBlockNum >= cfg.blockNum) {
     throw std::runtime_error("mori ep internode v2: rdmaBlockNum " +
                              std::to_string(cfg.rdmaBlockNum) + " must be < blockNum " +
                              std::to_string(cfg.blockNum) +

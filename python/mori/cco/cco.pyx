@@ -252,6 +252,11 @@ cdef class DevComm:
         """SDMA queues per peer actually connected; 0 when SDMA is unavailable."""
         return self._dc.sdma.sdmaNumQueue
 
+    @property
+    def sdma_paired_engines(self):
+        """True when, on every rank, each peer's queues q and q ^ 1 (q even) sit on different engines."""
+        return bool(self._dc.sdma.sdmaPairedEngines)
+
     def __repr__(self):
         return (f"DevComm(rank={self.rank}, world_size={self.world_size}, "
                 f"lsa_size={self.lsa_size}, lsa_rank={self.lsa_rank})")
