@@ -282,6 +282,13 @@ jobs:
             cd /tmp && \
             timeout 600 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_sdma_allgather_op.py"
 
+      - name: Run CCO SDMA collectives tests (spawn, 2/4/8 GPUs)
+        if: contains(fromJSON(inputs.groups), 'cco')
+        run: |
+          $CT exec -e MORI_ENABLE_SDMA=1 $CONTAINER bash -c "\
+            cd /tmp && \
+            timeout 900 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_cco_sdma.py"
+
       - name: Run CCO FlyDSL buffer cache-policy check
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |
