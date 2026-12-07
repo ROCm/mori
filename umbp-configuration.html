@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (28eafd84) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (7be264a3) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=3f2f4714"></script>
+      <script src="_static/documentation_options.js?v=012e0c70"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -615,14 +615,6 @@ win. Set them before constructing the config — they are read once, there.</p>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_SSD_BACKEND</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">file</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">file</span></code> or <code class="docutils literal notranslate"><span class="pre">spdk</span></code>. Implicitly upgraded to <code class="docutils literal notranslate"><span class="pre">spdk</span></code> if <code class="docutils literal notranslate"><span class="pre">UMBP_SPDK_NVME_PCI</span></code> is set.</p></td>
-</tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_EVICTION_POLICY</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">lru</span></code></p></td>
-<td><p>Forwarded to <code class="docutils literal notranslate"><span class="pre">eviction.policy</span></code>.</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_ROLE</span></code></p></td>
-<td><p>(empty)</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">leader</span></code> / <code class="docutils literal notranslate"><span class="pre">follower</span></code> / <code class="docutils literal notranslate"><span class="pre">standalone</span></code>. If unset, falls back to <code class="docutils literal notranslate"><span class="pre">LOCAL_RANK</span></code> / <code class="docutils literal notranslate"><span class="pre">OMPI_COMM_WORLD_LOCAL_RANK</span></code> / <code class="docutils literal notranslate"><span class="pre">SLURM_LOCALID</span></code> / <code class="docutils literal notranslate"><span class="pre">MPI_LOCALRANKID</span></code>: rank 0 → leader, others → follower.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_SPDK_BDEV</span></code></p></td>
 <td><p>(empty)</p></td>
