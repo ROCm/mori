@@ -10,7 +10,9 @@ window. Peer discovery stops at the first valid full-window hit. Fetch stops at
 an incomplete window, an unrecovered read/copy failure, or an unconfirmed release,
 returning the confirmed prefix unless completion is unknown.
 Probe-only Fetch counts the same windowed prefix without acquiring read pins.
-Limits are eight peers, 64 layout regions, and serialized mapping/copy operations.
+Limits are eight peers, 4,096 layout regions, and 8,192 region entries per
+read window, with serialized mapping/copy operations. A 380-region layout
+therefore uses at most 21 keys per window.
 
 Probe-only Fetch saves one first-remote-window hint per destination pool. Fetch
 consumes it only when its current window fits the proved key prefix; AcquireRead
@@ -22,9 +24,9 @@ Drained ReleaseRead itself can retry in the background as described below.
 Concurrent requests can replace
 the hint, reducing its hit rate without bypassing read validation.
 
-For integrated multipart DRAM pools with HBM peer sources disabled, see
-[multipart FABRIC DRAM pools](multipart-fabric-dram.md). The single-part
-HBM sharing path described here retains its existing restrictions.
+Multipart HBM pools and PP/DP layout reuse use the same peer protocol. See
+[multipart FABRIC pools](multipart-fabric-dram.md) for named PAGE regions,
+all-part Commit, and integrated DRAM fallback.
 
 ## Deployment
 
@@ -39,7 +41,9 @@ tenants because a descriptor holder controls its own mappings.
 
 GPU ordinals and visibility must match between each worker and its service.
 Install matching MORI Python and native packages on all workers and services
-(`NATIVE_L1_FABRIC_VERSION=2`); #1045 alone lacks the FABRIC helper APIs.
+(`NATIVE_L1_FABRIC_VERSION=3`). Version 3 aligns multipart Attach wire tags
+with main; rebuild both clients and services together. Older v2 runtimes are
+not compatible with this integration.
 The worker also requires the MORI-IO allocator and PyTorch MemPool support.
 Only arenas allocated through MORI-IO `FabricMalloc` / `make_fabric_mem_pool`
 are supported: one exportable allocation handle mapped at offset zero.

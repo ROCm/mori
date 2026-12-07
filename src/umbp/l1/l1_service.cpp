@@ -280,7 +280,8 @@ class L1Peer final : public PeerApi {
             grpc::CreateChannel(address, grpc::InsecureChannelCredentials()))) {}
 
   PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
-                        const std::vector<uint64_t>& unit_bytes, const std::string& layout) override {
+                        const std::vector<uint64_t>& unit_bytes,
+                        const std::string& layout) override {
     pb::PeerProbeRequest request;
     request.set_group(group);
     request.set_layout(layout);

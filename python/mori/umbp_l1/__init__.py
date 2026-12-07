@@ -175,12 +175,21 @@ class NativeL1Memory:
 
             if identities is not None:
                 identities = list(identities)
-                if (getattr(self._module, "NATIVE_L1_NAMED_LAYOUT_VERSION", 0) != 1):
+                if getattr(self._module, "NATIVE_L1_NAMED_LAYOUT_VERSION", 0) != 1:
                     raise RuntimeError("native L1 named layout support is required")
-                if (len(identities) != len(layout) or
-                    any(not isinstance(name, str) or not name or len(name.encode()) > 1024
-                        for name in identities) or len(set(identities)) != len(identities)):
-                    raise ValueError("one unique bounded identity is required per region")
+                if (
+                    len(identities) != len(layout)
+                    or any(
+                        not isinstance(name, str)
+                        or not name
+                        or len(name.encode()) > 1024
+                        for name in identities
+                    )
+                    or len(set(identities)) != len(identities)
+                ):
+                    raise ValueError(
+                        "one unique bounded identity is required per region"
+                    )
 
             import torch
 

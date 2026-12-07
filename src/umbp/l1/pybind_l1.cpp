@@ -105,7 +105,7 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
               throw py::value_error("one identity is required for every region");
             for (size_t i = 0; i < regions.size(); ++i) {
               layout.regions.push_back(Region{regions[i].first, regions[i].second,
-                                             identities.empty() ? "" : identities[i]});
+                                              identities.empty() ? "" : identities[i]});
             }
             Status status;
             {

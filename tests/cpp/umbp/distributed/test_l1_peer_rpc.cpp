@@ -420,8 +420,9 @@ TEST(L1ClientPolicyTest, CommitOptionalDeadlineBoundsAnUnresponsiveControlRPC) {
 TEST(L1NamedWire, RoundTripsSchemaAndMultipleHandles) {
   auto owner = std::make_shared<PoolManager>(std::make_shared<RpcMemory>());
   for (uint32_t p : {0u, 1u}) {
-    ASSERT_TRUE(owner->Attach("pp", "named", p, 256,
-                             {RpcDescriptor(256 + p), 0, "hip_fabric"}, {p, 2}).status.ok);
+    ASSERT_TRUE(
+        owner->Attach("pp", "named", p, 256, {RpcDescriptor(256 + p), 0, "hip_fabric"}, {p, 2})
+            .status.ok);
     ASSERT_TRUE(owner->BindLayout("pp", {8, {{0, 16, p == 0 ? "K" : "V"}}}, p).ok);
   }
   ASSERT_EQ(owner->Allocate("pp", 1).slots.size(), 1u);
@@ -433,8 +434,12 @@ TEST(L1NamedWire, RoundTripsSchemaAndMultipleHandles) {
   ASSERT_TRUE(probe.status.ok) << probe.status.error;
   EXPECT_EQ(probe.layout, schema);
   EXPECT_EQ(probe.available, 1u);
-  PeerReadRequest request{std::to_string(probe.read_epoch) + ":named", owner->Incarnation(),
-                          "named", {"key"}, {16, 16}, schema};
+  PeerReadRequest request{std::to_string(probe.read_epoch) + ":named",
+                          owner->Incarnation(),
+                          "named",
+                          {"key"},
+                          {16, 16},
+                          schema};
   auto read = server.peer->AcquireRead(request);
   ASSERT_TRUE(read.status.ok) << read.status.error;
   EXPECT_EQ(read.layout, schema);

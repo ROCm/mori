@@ -1194,7 +1194,7 @@ class FakeStore final : public BackingStore {
   bool unknown_read = false;
   bool refuse_memory = false;
   bool refuse_writes = false;
-  std::function<void()> on_call;       // on entry to Write, Read and Contains
+  std::function<void()> on_call;  // on entry to Write, Read and Contains
   std::function<void()> on_read;
   std::function<void()> after_lookup;  // once Contains has its answer
 
@@ -3006,21 +3006,26 @@ TEST(L1NamedLayout, RepartitionsEveryRegionThroughLocalHbmAndBackingStore) {
       manager.SetPeerSource(!dram);
       if (dram) manager.SetBackingStore(store);
       std::vector<Layout> src(source_parts), dst(destination_parts);
-      const auto bring = [&](const std::string& id, int device_start,
-                             std::vector<Layout>& layouts, bool reverse) {
+      const auto bring = [&](const std::string& id, int device_start, std::vector<Layout>& layouts,
+                             bool reverse) {
         for (uint32_t i = 0; i < 14; ++i) {
           const uint32_t logical = reverse ? 13 - i : i;
           // Unequal 4/4/4/2 split, including a separately named draft field.
           const uint32_t p = layouts.size() == 1 ? 0 : i / 4;
           Layout& layout = layouts[p];
           layout.num_slots = kSlots;
-          const uint64_t offset = layout.regions.empty() ? 16 :
-              layout.regions.back().offset + kSlots * layout.regions.back().unit_bytes + 16;
-          layout.regions.push_back({offset, 4 * (1 + logical % 3), "region-" + std::to_string(logical)});
+          const uint64_t offset =
+              layout.regions.empty()
+                  ? 16
+                  : layout.regions.back().offset + kSlots * layout.regions.back().unit_bytes + 16;
+          layout.regions.push_back(
+              {offset, 4 * (1 + logical % 3), "region-" + std::to_string(logical)});
         }
         for (uint32_t p = layouts.size(); p-- > 0;) {
-          ASSERT_TRUE(manager.Attach(id, "canonical", device_start + p, 4096, {},
-                                     {p, static_cast<uint32_t>(layouts.size())}).status.ok);
+          ASSERT_TRUE(manager
+                          .Attach(id, "canonical", device_start + p, 4096, {},
+                                  {p, static_cast<uint32_t>(layouts.size())})
+                          .status.ok);
           auto status = manager.BindLayout(id, layouts[p], p);
           ASSERT_TRUE(status.ok) << status.error;
           std::memset(api->bases[device_start + p], 0xED, 4096);

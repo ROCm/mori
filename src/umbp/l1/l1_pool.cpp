@@ -469,7 +469,8 @@ PeerReleaseResult ReleaseDrained(PeerApi& peer, const std::string& operation,
   }
 }
 bool ValidPeerShape(const std::vector<std::string>& keys, const std::vector<uint64_t>& units) {
-  return keys.size() <= kPeerKeys && !units.empty() && units.size() <= kPeerRegions && keys.size() <= kPeerRegionBudget / units.size() &&
+  return keys.size() <= kPeerKeys && !units.empty() && units.size() <= kPeerRegions &&
+         keys.size() <= kPeerRegionBudget / units.size() &&
          std::all_of(units.begin(), units.end(), [](uint64_t n) { return n != 0; }) &&
          std::all_of(keys.begin(), keys.end(),
                      [](const std::string& k) { return !k.empty() && k.size() <= 1024; });
@@ -1549,7 +1550,9 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
         break;
       }
       --pass.budget;
-      if (s.pins != 0 || s.writers != 0 || !Readable(*pool, s) || !OfferableLocked(s.content->second)) continue;
+      if (s.pins != 0 || s.writers != 0 || !Readable(*pool, s) ||
+          !OfferableLocked(s.content->second))
+        continue;
       slots.push_back(StoreSlot{slot, s.content->first});
     }
     const auto walked_for = std::chrono::steady_clock::now() - started;
@@ -2208,16 +2211,6 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
                            std::to_string(i) + " " + std::to_string(other.layout.num_slots));
     }
   }
-  if (part->bound && SameLayout(part->layout, layout)) return Status{};
-  // One slot table for every part: slot i is the same slot on each of them.
-  for (size_t i = 0; i < pool->parts.size(); ++i) {
-    const Part& other = pool->parts[i];
-    if (i != part_index && other.bound && other.layout.num_slots != layout.num_slots) {
-      return Status::Error("part " + std::to_string(part_index) + " of pool " + pool_id +
-                           " declares " + std::to_string(layout.num_slots) + " slots, part " +
-                           std::to_string(i) + " " + std::to_string(other.layout.num_slots));
-    }
-  }
 
   // Validate the proposed complete logical layout before changing any part or
   // resetting slots. A failed final Bind must leave the prior layout intact.
@@ -2244,8 +2237,7 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
   }
   if (named) {
     const auto region_at = [&](const auto& ref) -> const Region& {
-      return (ref.first == part_index ? layout : pool->parts[ref.first].layout)
-          .regions[ref.second];
+      return (ref.first == part_index ? layout : pool->parts[ref.first].layout).regions[ref.second];
     };
     std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
       return region_at(a).identity < region_at(b).identity;
@@ -2257,8 +2249,7 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
   }
   Group& group = groups_[pool->group];
   if (named) {
-    if (!group.unit_bytes.empty() ||
-        (complete && !group.schema.empty() && group.schema != schema))
+    if (!group.unit_bytes.empty() || (complete && !group.schema.empty() && group.schema != schema))
       return Status::Error("named slot schema differs from group " + pool->group);
   } else if (!group.schema.empty()) {
     return Status::Error("unnamed layout cannot join a named group");
@@ -2319,13 +2310,14 @@ Status PoolManager::BindLayout(const std::string& pool_id, const Layout& layout,
   char shape_text[17];
   std::snprintf(shape_text, sizeof(shape_text), "%016llx", static_cast<unsigned long long>(shape));
   pool->space_prefix = pool->group + "/" +
-      (named ? "named-v1-" : std::to_string(pool->parts.size()) + "x") + shape_text;
+                       (named ? "named-v1-" : std::to_string(pool->parts.size()) + "x") +
+                       shape_text;
   pool->peer_layout.clear();
   if (named) {
     pool->peer_layout = "named-v1:";
     for (const auto& [identity, unit] : pool->schema)
-      pool->peer_layout += std::to_string(identity.size()) + ":" + identity + ":" +
-                           std::to_string(unit) + ";";
+      pool->peer_layout +=
+          std::to_string(identity.size()) + ":" + identity + ":" + std::to_string(unit) + ";";
   } else if (pool->parts.size() > 1) {
     pool->peer_layout = "parts-v1:";
     for (const Part& p : pool->parts) {
@@ -2829,7 +2821,7 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
   bool completion_unknown = false;
   std::string store_error;
   bool store_unknown = false;
-  size_t store_dropped = 0;  // keys the store held at the lookup and not at the read
+  size_t store_dropped = 0;             // keys the store held at the lookup and not at the read
   std::vector<std::string> store_keys;  // keys of in-flight store reads
   size_t run_start = 0;
   bool failed = false;
@@ -2859,8 +2851,8 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       const Region& dst_region = dst_part.layout.regions[dr];
       const Region& src_region = src_part.layout.regions[sr];
       const uint64_t unit = dst_region.unit_bytes;
-      void* dst = static_cast<char*>(dst_part.base) + dst_region.offset +
-                  uint64_t{first.dst_slot} * unit;
+      void* dst =
+          static_cast<char*>(dst_part.base) + dst_region.offset + uint64_t{first.dst_slot} * unit;
       const void* src = static_cast<const char*>(src_part.base) + src_region.offset +
                         uint64_t{first.src_slot} * unit;
       fragments[dp].push_back(MemoryApi::Fragment{dst, src, run_slots * unit, src_part.device});
@@ -3239,8 +3231,7 @@ std::vector<uint64_t> PoolManager::Units(const Pool& pool) {
   return units;
 }
 
-bool PoolManager::PeerShapeLocked(const std::string& group,
-                                  const std::vector<uint64_t>& units,
+bool PoolManager::PeerShapeLocked(const std::string& group, const std::vector<uint64_t>& units,
                                   const std::string& layout) const {
   if (groups_.count(group) == 0) return true;  // Absent group is a clean miss.
   for (const auto& [id, pool] : pools_)
@@ -3259,17 +3250,17 @@ const PoolManager::Holder* PoolManager::PeerSourceLocked(const std::string& grou
   for (const Holder& h : found->second) {
     const Pool& p = *h.pool;
     if (peer_source_ && p.bound && !p.quarantined && p.peer_layout == layout &&
-        std::all_of(p.parts.begin(), p.parts.end(), [](const Part& part) {
-          return part.external_kind == "hip_fabric";
-        }) && p.slots[h.slot].writers == 0 &&
-        Readable(p, p.slots[h.slot]))
+        std::all_of(p.parts.begin(), p.parts.end(),
+                    [](const Part& part) { return part.external_kind == "hip_fabric"; }) &&
+        p.slots[h.slot].writers == 0 && Readable(p, p.slots[h.slot]))
       return &h;
   }
   return nullptr;
 }
 
 PeerProbeResult PoolManager::Probe(const std::string& group, const std::vector<std::string>& keys,
-                                   const std::vector<uint64_t>& unit_bytes, const std::string& layout) {
+                                   const std::vector<uint64_t>& unit_bytes,
+                                   const std::string& layout) {
   PeerProbeResult result;
   result.layout = layout;
   result.incarnation = incarnation_;
@@ -3456,7 +3447,8 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
   // Bound each read, not the whole fetch. Finish and release one window before
   // acquiring the next, stopping at the first incomplete or failed window.
   while (leading < keys.size()) {
-    const size_t count = std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
+    const size_t count =
+        std::min({kPeerKeys, kPeerRegionBudget / units.size(), keys.size() - leading});
     std::vector<std::string> suffix(keys.begin() + leading, keys.begin() + leading + count);
     if (!ValidPeerShape(suffix, units)) break;
     // Use one peer per window. Resolve and pin again for each window, preserving
@@ -3475,8 +3467,8 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     } else {
       for (const auto& peer : peers) {
         PeerProbeResult probe = peer->Probe(group, suffix, units, pool->peer_layout);
-        if (probe.status.ok && probe.layout == pool->peer_layout && !probe.incarnation.empty() && probe.available <= count &&
-            probe.available > best.available) {
+        if (probe.status.ok && probe.layout == pool->peer_layout && !probe.incarnation.empty() &&
+            probe.available <= count && probe.available > best.available) {
           chosen = peer;
           best = std::move(probe);
           if (best.available == count) break;
@@ -3524,8 +3516,9 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
     std::vector<std::pair<int, void*>> mappings;
     std::vector<std::vector<MemoryApi::Fragment>> fragments(pool->parts.size());
     std::string error;
-    bool valid = read.status.ok && read.layout == pool->peer_layout && read.incarnation == best.incarnation &&
-                 read.available <= reserved && read.regions.size() == read.available * units.size();
+    bool valid = read.status.ok && read.layout == pool->peer_layout &&
+                 read.incarnation == best.incarnation && read.available <= reserved &&
+                 read.regions.size() == read.available * units.size();
     // A responding new incarnation rejects before creating a grant. Transport
     // failures have no incarnation and still require the conservative release.
     const bool owner_changed = hinted && !read.status.ok && !read.incarnation.empty() &&
@@ -3581,11 +3574,9 @@ FetchResult PoolManager::FetchPeers(const std::string& pool_id,
               uint64_t{previous_dst} + 1 == dst) {
             batch.back().bytes += region.bytes;
           } else {
-            batch.push_back(
-                MemoryApi::Fragment{static_cast<char*>(part.base) + layout.offset +
-                                        uint64_t{dst} * layout.unit_bytes,
-                                    static_cast<const char*>(view.base) + region.offset,
-                                    region.bytes, part.device});
+            batch.push_back(MemoryApi::Fragment{
+                static_cast<char*>(part.base) + layout.offset + uint64_t{dst} * layout.unit_bytes,
+                static_cast<const char*>(view.base) + region.offset, region.bytes, part.device});
           }
           previous = &region;
           previous_dst = dst;

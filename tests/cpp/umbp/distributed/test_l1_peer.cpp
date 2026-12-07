@@ -107,7 +107,8 @@ class LoopPeer final : public PeerApi {
  public:
   explicit LoopPeer(PoolManager* owner) : owner(owner) {}
   PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
-                        const std::vector<uint64_t>& units, const std::string& layout = "") override {
+                        const std::vector<uint64_t>& units,
+                        const std::string& layout = "") override {
     ++probes;
     if (on_probe) on_probe();
     auto result = owner->Probe(group, keys, units, layout);
@@ -867,17 +868,22 @@ TEST(L1MultipartPeer, CanonicalM3ShapeCopiesAcrossPartitionsAndBoundedWindows) {
           const uint32_t part = layouts.size() == 1 ? 0 : std::min(i / 102, 3u);
           auto& layout = layouts[part];
           layout.num_slots = slots;
-          const auto offset = layout.regions.empty() ? 8 : layout.regions.back().offset +
-              slots * layout.regions.back().unit_bytes + 8;
-          layout.regions.push_back({offset, 4 * (1 + logical % 3), "field-" + std::to_string(logical)});
+          const auto offset =
+              layout.regions.empty()
+                  ? 8
+                  : layout.regions.back().offset + slots * layout.regions.back().unit_bytes + 8;
+          layout.regions.push_back(
+              {offset, 4 * (1 + logical % 3), "field-" + std::to_string(logical)});
         }
         for (uint32_t part = layouts.size(); part-- > 0;) {
           const auto& last = layouts[part].regions.back();
           const auto bytes = last.offset + slots * last.unit_bytes + 8;
           handles[part] = Descriptor(token + part, bytes);
           (*directory)[handles[part]] = std::vector<unsigned char>(bytes, 0xDA);
-          ASSERT_TRUE(manager.Attach(id, "m3", part, bytes, {handles[part], 0, "hip_fabric"},
-                                     {part, static_cast<uint32_t>(layouts.size())}).status.ok);
+          ASSERT_TRUE(manager
+                          .Attach(id, "m3", part, bytes, {handles[part], 0, "hip_fabric"},
+                                  {part, static_cast<uint32_t>(layouts.size())})
+                          .status.ok);
           auto bound = manager.BindLayout(id, layouts[part], part);
           ASSERT_TRUE(bound.ok) << bound.error;
         }
@@ -960,7 +966,8 @@ TEST_F(L1PeerTest, MultipartFailureNeverPublishesPartiallyCopiedSlots) {
   for (uint32_t p = 0; p < 2; ++p) {
     auto handle = Descriptor(4 + p, kBytes);
     (*directory)[handle] = std::vector<unsigned char>(kBytes, 0xDA);
-    ASSERT_TRUE(dest->Attach("dst", "named", p, kBytes, {handle, 0, "hip_fabric"}, {p, 2}).status.ok);
+    ASSERT_TRUE(
+        dest->Attach("dst", "named", p, kBytes, {handle, 0, "hip_fabric"}, {p, 2}).status.ok);
     ASSERT_TRUE(dest->BindLayout("dst", {8, {{0, p == 0 ? 16u : 4u, p == 0 ? "K" : "V"}}}, p).ok);
   }
   ASSERT_TRUE(dest->Open("dst").status.ok);
@@ -970,16 +977,18 @@ TEST_F(L1PeerTest, MultipartFailureNeverPublishesPartiallyCopiedSlots) {
   // all submitted writes are known complete. Child teardown is host-only.
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_EXIT(([&] {
-    dest_api->on_copy = [&] {
-      if (dest_api->copies == 2) dest_api->outcome = {false, false, "second GPU unknown"};
-    };
-    const auto got = dest->Fetch("dst", {"a"}, options);
-    const bool retained = got.completion_unknown && got.slots.empty() && !got.status.ok &&
-        peer->releases == 0 && dest_api->unimports == 1 &&
-        !dest->Detach("dst").ok &&
-        !source->Apply("src", {{OpKind::kPublish, 0, "changed"}}).ok;
-    _exit(retained ? 0 : 1);
-  }()), ::testing::ExitedWithCode(0), "");
+                dest_api->on_copy = [&] {
+                  if (dest_api->copies == 2)
+                    dest_api->outcome = {false, false, "second GPU unknown"};
+                };
+                const auto got = dest->Fetch("dst", {"a"}, options);
+                const bool retained = got.completion_unknown && got.slots.empty() &&
+                                      !got.status.ok && peer->releases == 0 &&
+                                      dest_api->unimports == 1 && !dest->Detach("dst").ok &&
+                                      !source->Apply("src", {{OpKind::kPublish, 0, "changed"}}).ok;
+                _exit(retained ? 0 : 1);
+              }()),
+              ::testing::ExitedWithCode(0), "");
   dest_api->on_copy = [&] {
     if (dest_api->copies == 2) dest_api->outcome = {false, true, "second device failed, drained"};
   };

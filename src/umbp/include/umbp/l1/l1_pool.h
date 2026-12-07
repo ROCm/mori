@@ -323,7 +323,7 @@ struct PeerProbeResult {
   std::string incarnation;
   uint32_t available = 0;
   uint64_t read_epoch = 0;  // Owner-issued admission epoch, not a lease on active pins.
-  std::string layout;  // Echo the complete logical schema; empty for legacy single-part pools.
+  std::string layout;       // Echo the complete logical schema; empty for legacy single-part pools.
 };
 struct PeerReadRequest {
   std::string operation_id;
