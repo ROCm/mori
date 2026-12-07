@@ -570,6 +570,8 @@ def _run_ep_dispatch_combine(
     # -- main flow ---------------------------------------------------------
 
     op = mori.jax.EpDispatchCombineOp(config)
+    # The routing/return_routing mutual-exclusion check runs before the kernel-support
+    # guard, so it holds for every kernel type.
     with pytest.raises(ValueError, match="either `routing=`"):
         op.dispatch(
             None,
@@ -579,13 +581,18 @@ def _run_ep_dispatch_combine(
             routing=object(),
             return_routing=True,
         )
-    with pytest.raises(ValueError, match="matching `total_recv`"):
-        op.dispatch(None, None, None, None, routing=object())
-    with pytest.raises(ValueError, match="requires `total_recv` and `src_map`"):
-        op.combine(None, None, None, routing=object())
-    if kernel_type_name != "IntraNode":
+    # Routing snapshot/replay is implemented for IntraNode and InterNodeV1; the other
+    # kernels reject it up front (the support guard runs before the arg-shape checks).
+    if kernel_type_name in ("IntraNode", "InterNodeV1"):
+        with pytest.raises(ValueError, match="matching `total_recv`"):
+            op.dispatch(None, None, None, None, routing=object())
+        with pytest.raises(ValueError, match="requires `total_recv` and `src_map`"):
+            op.combine(None, None, None, routing=object())
+    else:
         with pytest.raises(NotImplementedError, match="only IntraNode"):
             op.dispatch(None, None, None, None, return_routing=True)
+        with pytest.raises(NotImplementedError, match="only IntraNode"):
+            op.combine(None, None, None, routing=object())
 
     random.seed(333 + rank)
     max_tokens = config.max_num_inp_token_per_rank
