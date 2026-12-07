@@ -693,6 +693,14 @@ void PoolManager::SetGrantSettledFirst(bool on) {
 
 void PoolManager::SetPeerSource(bool on) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (on && api_->SupportsFabric()) {
+    if (!attaching_.empty())
+      throw std::invalid_argument("cannot enable FABRIC peer sources during attachment");
+    for (const auto& entry : pools_) {
+      if (entry.second->parts.size() > 1)
+        throw std::invalid_argument("multipart FABRIC pools require UMBP_L1_PEER_SOURCE=0");
+    }
+  }
   peer_source_ = on;
   MORI_UMBP_INFO(
       "[L1Pool] pools as each other's fetch sources: {}",
@@ -1614,10 +1622,6 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     result.status = Status::Error("FABRIC L1 only adopts exported native HBM");
     return result;
   }
-  if (api_->SupportsFabric() && (spec.count != 1 || spec.index != 0)) {
-    result.status = Status::Error("FABRIC L1 currently requires one part");
-    return result;
-  }
   if (pool_id.empty() || bytes == 0 || device < 0) {
     result.status = Status::Error("attach needs a pool id, a device and a non-zero size");
     return result;
@@ -1634,6 +1638,11 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
   // Attach of this id may have replaced the pool, or be allocating it, by the
   // time it returns: look again each time round.
   for (;;) {
+    if (api_->SupportsFabric() && peer_source_ && spec.count != 1) {
+      result.status = Status::Error("FABRIC L1 sharing requires one part; multipart DRAM pools "
+                                    "require UMBP_L1_PEER_SOURCE=0");
+      return result;
+    }
     if (attaching_.count(attach_key) != 0) {
       result.status = Status::Error("pool " + pool_id + " is already being attached");
       return result;
@@ -1709,13 +1718,16 @@ AttachResult PoolManager::Attach(const std::string& pool_id, const std::string& 
     lock.lock();
     attaching_.erase(attach_key);
     if (!cleanup.ok) {
-      auto retained = std::make_unique<Pool>();
-      retained->id = pool_id;
-      retained->group = group;
-      retained->serial = next_serial_++;
+      // Retain the failed mapping together with any parts already attached.
+      auto& retained = pools_[pool_id];
+      if (retained == nullptr) {
+        retained = std::make_unique<Pool>();
+        retained->id = pool_id;
+        retained->group = group;
+        retained->serial = next_serial_++;
+      }
       retained->quarantined = true;
       retained->parts.push_back(std::move(part));
-      pools_[pool_id] = std::move(retained);
     }
     result.status = Status::Error("FABRIC backing-store registration failed" +
                                   (cleanup.ok ? std::string{} : "; " + cleanup.error));
@@ -1989,7 +2001,12 @@ Status PoolManager::Apply(const std::string& pool_id, const std::vector<Op>& ops
       // content must go through Allocate, which excludes pinned slots.
       if (slot.writers != 0 || (slot.pins != 0 && op.kind == OpKind::kPublish &&
                                 (slot.content == nullptr || slot.content->first != op.key))) {
-        return Status::Error("apply would reuse a slot with an in-flight copy");
+        return Status::Error("apply would reuse a slot with an in-flight copy: pool=" + pool_id +
+                             " slot=" + std::to_string(op.slot) +
+                             " kind=" + std::to_string(static_cast<int>(op.kind)) +
+                             " pins=" + std::to_string(slot.pins) +
+                             " writers=" + std::to_string(slot.writers) +
+                             " indexed=" + std::to_string(slot.content != nullptr));
       }
     }
   }

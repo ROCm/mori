@@ -66,11 +66,22 @@ class NativeL1Memory:
     neither timeout nor destruction permits freeing an uncertain allocation.
     """
 
-    def __init__(self, client, pool_id: str, group: str):
+    def __init__(
+        self, client, pool_id: str, group: str, *, part: int = 0, num_parts: int = 1
+    ):
         if not isinstance(pool_id, str) or not pool_id:
             raise ValueError("pool_id must be a nonempty string")
         if not isinstance(group, str) or not group:
             raise ValueError("group must be a nonempty string")
+        if (
+            type(part) is not int
+            or type(num_parts) is not int
+            or not 0 <= part < num_parts <= 64
+        ):
+            raise ValueError("part must identify one of num_parts allocations")
+        self._part_args = (
+            {"part": part, "num_parts": num_parts} if num_parts > 1 else {}
+        )
         self._module = require_native_l1_support()
         self._client = client
         self._pool_id = pool_id
@@ -181,8 +192,10 @@ class NativeL1Memory:
                     # The descriptor already includes the suballocation offset.
                     external_offset=0,
                     external_kind="hip_fabric",
+                    **self._part_args,
                 )
-                self._client.bind_layout(self._pool_id, num_slots, layout)
+                part_args = {"part": self._part_args["part"]} if self._part_args else {}
+                self._client.bind_layout(self._pool_id, num_slots, layout, **part_args)
             except Exception as exc:
                 raise L1MemoryInDoubtError(
                     f"Native L1 pool {self._pool_id}: registration was not "

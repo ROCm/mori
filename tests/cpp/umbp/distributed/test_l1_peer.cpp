@@ -192,7 +192,7 @@ class L1PeerTest : public ::testing::Test {
 class AlwaysHitStore final : public BackingStore {
  public:
   bool AddMemory(void*, uint64_t, int, std::string*,
-                 const ExternalMemory* = nullptr) override { return true; }
+                 const ExternalMemory* = nullptr) override { return !refuse_memory; }
   void RemoveMemory(void*) override {}
   std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
     return std::vector<bool>(blocks.size(), true);
@@ -208,7 +208,73 @@ class AlwaysHitStore final : public BackingStore {
     return std::vector<bool>(keys.size(), true);
   }
   int reads = 0;
+  bool refuse_memory = false;
 };
+
+TEST_F(L1PeerTest, MultipartFabricIsDramOnlyAndReadsEveryPart) {
+  ASSERT_TRUE(dest->Detach("dst").ok);
+  auto store = std::make_shared<AlwaysHitStore>();
+  dest->SetBackingStore(store);
+  const auto attach = [&](uint32_t part) {
+    const std::string handle = Descriptor(3 + part, kBytes);
+    (*directory)[handle] = std::vector<unsigned char>(kBytes, 0xDA);
+    return dest->Attach("pp", "pp-group", part, kBytes, {handle, 0, "hip_fabric"},
+                        PartSpec{part, 2});
+  };
+  EXPECT_FALSE(attach(0).status.ok);  // Peer sources default to enabled.
+  dest->SetPeerSource(false);
+  ASSERT_TRUE(attach(1).status.ok);  // Owners can arrive out of order.
+  ASSERT_TRUE(dest->BindLayout("pp", {kSlots, {{8, 7}}}, 1).ok);
+  EXPECT_FALSE(dest->Open("pp").status.ok);
+  ASSERT_TRUE(attach(0).status.ok);
+  ASSERT_TRUE(dest->BindLayout("pp", kLayout, 0).ok);
+  ASSERT_EQ(dest->Open("pp").num_slots, kSlots);
+  EXPECT_THROW(dest->SetPeerSource(true), std::invalid_argument);
+  FetchOptions options;
+  options.dst_slots = dest->Allocate("pp", 1).slots;
+  const auto fetched = dest->Fetch("pp", {"key"}, options);
+  ASSERT_TRUE(fetched.status.ok) << fetched.status.error;
+  ASSERT_EQ(fetched.slots, options.dst_slots);
+  const auto slot = fetched.slots[0];
+  for (uint32_t part : {0u, 1u}) {
+    const auto& bytes = directory->at(Descriptor(3 + part, kBytes));
+    const Layout layout = part == 0 ? kLayout : Layout{kSlots, {{8, 7}}};
+    for (const auto& region : layout.regions)
+      for (uint64_t i = 0; i < region.unit_bytes; ++i)
+        EXPECT_EQ(bytes[region.offset + slot * region.unit_bytes + i], 91);
+  }
+  EXPECT_EQ(peer->probes, 0);
+  EXPECT_EQ(store->reads, 1);
+  const auto unmapped = dest_api->unimports.load();
+  ASSERT_TRUE(dest->Detach("pp").ok);
+  EXPECT_EQ(dest_api->unimports, unmapped + 2);
+  EXPECT_NO_THROW(dest->SetPeerSource(true));
+}
+
+TEST_F(L1PeerTest, FailedPartCleanupRetainsOtherOwnersMappings) {
+  dest->SetPeerSource(false);
+  auto store = std::make_shared<AlwaysHitStore>();
+  dest->SetBackingStore(store);
+  for (uint32_t part : {0u, 1u}) {
+    const auto handle = Descriptor(3 + part, kBytes);
+    (*directory)[handle] = std::vector<unsigned char>(kBytes);
+    if (part == 1) {
+      store->refuse_memory = true;
+      dest_api->on_unimport = [](int, void*) { throw std::runtime_error("unmap failed"); };
+    }
+    const auto attached = dest->Attach("pp", "pp", part, kBytes,
+                                      {handle, 0, "hip_fabric"}, PartSpec{part, 2});
+    EXPECT_EQ(attached.status.ok, part == 0);
+  }
+  const auto stats = dest->Stats();
+  const auto pp = std::find_if(stats.begin(), stats.end(),
+                             [](const auto& row) { return row.pool_id == "pp"; });
+  ASSERT_NE(pp, stats.end());
+  EXPECT_EQ(pp->bytes, 2 * kBytes);
+  EXPECT_TRUE(dest->HasPendingCopies());
+  EXPECT_FALSE(dest->Detach("pp").ok);
+  dest_api->on_unimport = nullptr;
+}
 
 TEST_F(L1PeerTest, RemoteHbmPrecedesStoreAndStoreFillsTheRemainingPrefix) {
   ASSERT_TRUE(dest->Detach("dst").ok);

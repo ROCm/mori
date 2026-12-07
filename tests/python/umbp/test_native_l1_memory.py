@@ -223,3 +223,25 @@ def test_native_ipc_detach_preserves_restart_behavior():
     old_client.detach("owner")
     assert new_client.stats() == []
     new_client.detach("owner")
+
+
+def test_multipart_owner_registers_its_stage_without_changing_slot_layout(
+    helper, runtime
+):
+    from unittest.mock import Mock
+
+    client = Mock()
+    owner = helper.NativeL1Memory(client, "pp", "m31", part=3, num_parts=4)
+    arena = owner.allocate(1024, "cuda")
+    owner.bind_layout(arena, 4, [(0, 32), (160, 17)])
+    assert client.attach.call_args.kwargs["part"] == 3
+    assert client.attach.call_args.kwargs["num_parts"] == 4
+    client.bind_layout.assert_called_once_with("pp", 4, [(0, 32), (160, 17)], part=3)
+    owner.close()
+    client.detach.assert_called_once_with("pp")
+
+
+@pytest.mark.parametrize("part,count", [(-1, 4), (4, 4), (0, 0), (0, 65), (False, 4)])
+def test_invalid_part_rejected_before_native_runtime_import(helper, part, count):
+    with pytest.raises(ValueError, match="part"):
+        helper.NativeL1Memory(None, "pp", "m31", part=part, num_parts=count)
