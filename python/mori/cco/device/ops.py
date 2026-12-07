@@ -242,6 +242,8 @@ def _add(
     pure: bool = False,
     family: str,
     tag: str | None = None,
+    params: list[str] | None = None,
+    defaults: dict | None = None,
 ) -> None:
     CCO_DEVICE_FUNCTIONS[name] = {
         "symbol": symbol,
@@ -251,6 +253,11 @@ def _add(
         "family": family,
         "tag": tag,
     }
+    if params is not None:
+        # Keyword-called functions (the fusion hooks): their parameter names,
+        # in args' order, and the defaults of those a caller may leave out.
+        CCO_DEVICE_FUNCTIONS[name]["params"] = params
+        CCO_DEVICE_FUNCTIONS[name]["defaults"] = defaults or {}
 
 
 # Axis-free LSA and DevComm queries.
@@ -286,63 +293,161 @@ _add(
 # block-cooperative (every thread calls them, the tails after the C stores, the
 # gates before the first A load), except the wave-level a2ag_wait_band. A
 # payload is up to two segments of seven uint64 each (src, src_peer, dst, chunk,
-# width, height, pitch; mori.cco.device.fusion.segment_args). See the device
-# wrapper for each contract.
-_SEGS = [_U64] * 14
-for _name, _args, _pure in (
+# width, height, pitch; mori.cco.device.fusion.Segment). See
+# src/cco/device/cco_fusion_hooks.hpp for each contract.
+#
+# The bindings take a hook's arguments as keywords, so each hook's signature
+# below names its parameters: the C++ names in snake_case, in the C++ order
+# (tests/python/cco/test_fusion_hooks.py checks both against the source). A
+# parameter has a default only where leaving it out turns a feature off: the
+# second segment, the first one's 2D shape, gemm_ar's pipe and compact layout,
+# gemm_a2a's timeline. A parameter added later gets the default that keeps the
+# old behaviour, so existing calls stay valid. A change to a signature, or to
+# what an argument means, bumps FUSION_ABI_VERSION and CCO_FUSION_ABI_VERSION
+# in the C++; the bindings refuse a bitcode of another version.
+FUSION_ABI_VERSION = 1
+
+_FUSION_TYPES = {"i32": _I32, "u64": _U64}
+
+
+def _seg(n):
+    """CCO_FUSION_SEG_PARAMS(n): segment n's seven uint64."""
+    fields = ("src", "src_peer", "dst", "chunk", "width", "height", "pitch")
+    return " ".join(f"s{n}_{f}:u64" for f in fields)
+
+
+# Segment 0 is a plain run unless the caller gives it a shape (Segment's
+# defaults); segment 1 is absent (width 0) unless the caller passes one.
+_SEG_DEFAULTS = {
+    "s0_src_peer": 0,
+    "s0_chunk": 0,
+    "s0_height": 1,
+    "s0_pitch": 0,
+    **{f"s1_{f}": 0 for f in ("src", "src_peer", "dst", "chunk", "width", "pitch")},
+    "s1_height": 1,
+}
+
+for _name, _sig, _pure, _defaults in (
     # GEMM + all-reduce / reduce-scatter (gemm_ar).
-    ("ar_tile_m", [_I32] * 5, True),
-    ("ar_tile_n", [_I32] * 2, True),
+    (
+        "ar_tile_m",
+        "linear:i32 n_blocks:i32 ws:i32 rank:i32 m_tiles_per_peer:i32",
+        True,
+        {},
+    ),
+    ("ar_tile_n", "linear:i32 n_blocks:i32", True, {}),
     (
         "ar_tile_done",
-        [_U64, _U64] + [_I32] * 8 + [_U64] * 2 + [_I32] * 4 + [_U64] * 2 + _SEGS,
+        "dc:u64 win:u64 block_m:i32 rank:i32 m:i32 slice_rows:i32 block_rows:i32"
+        " n_blocks:i32 m_tiles_per_chunk:i32 chunks:i32 counter_off:u64"
+        " lock_off:u64 queues:i32 emit_put:i32 ctr_order:i32"
+        " pipe_group_chunks:i32 posted_off:u64 compact_skip:u64 "
+        + _seg(0)
+        + " "
+        + _seg(1),
         False,
+        {
+            "pipe_group_chunks": 0,
+            "posted_off": 0,
+            "compact_skip": 0,
+            **_SEG_DEFAULTS,
+        },
     ),
     # GEMM + all-gather (gemm_ag); credit_begin is gemm_a2a's too.
-    ("rowmajor_tile_m", [_I32, _I32], True),
-    ("rowmajor_tile_n", [_I32, _I32], True),
-    ("credit_begin", [_U64, _I32, _I32, _U64, _U64], False),
+    ("rowmajor_tile_m", "linear:i32 n_blocks:i32", True, {}),
+    ("rowmajor_tile_n", "linear:i32 n_blocks:i32", True, {}),
+    (
+        "credit_begin",
+        "win:u64 rank:i32 ws:i32 credit_off:u64 flag_off:u64",
+        False,
+        {},
+    ),
     (
         "ag_tile_done",
-        [_U64, _U64] + [_I32] * 5 + [_U64] * 4 + [_I32] * 7 + [_U64],
+        "dc:u64 win:u64 block_m:i32 rank:i32 ws:i32 m_tiles_per_chunk:i32"
+        " tiles_per_chunk:i32 chunk_bytes:u64 recv_off:u64 counter_off:u64"
+        " credit_off:u64 queues:i32 epoch:i32 credit:i32 emit_put:i32 fence:i32"
+        " serial:i32 chunks:i32 lock_off:u64",
         False,
+        {},
     ),
     # GEMM + all-to-all (gemm_a2a): the rotated walk or a host-built order, and
     # the tail over a chunk plan (four words of u16 sizes; chunk_plan_args).
-    ("a2a_tile_m", [_I32] * 5, True),
-    ("a2a_tile_n", [_I32] * 5, True),
-    ("sched_code", [_U64, _I32, _U64, _I32], False),
+    ("a2a_tile_m", "linear:i32 nbp:i32 ws:i32 rank:i32 stripe:i32", True, {}),
+    ("a2a_tile_n", "linear:i32 nbp:i32 ws:i32 rank:i32 stripe:i32", True, {}),
+    ("sched_code", "win:u64 rank:i32 sched_off:u64 linear:i32", False, {}),
     (
         "a2a_tile_done",
-        [_U64, _U64]
-        + [_I32] * 5
-        + [_U64] * 4
-        + [_U64] * 8
-        + [_I32] * 4
-        + [_U64, _I32, _I32],
+        "dc:u64 win:u64 block_m:i32 block_n:i32 rank:i32 nbp:i32 chunks:i32"
+        " plan0:u64 plan1:u64 plan2:u64 plan3:u64 row_tile_bytes:u64"
+        " recv_off:u64 staging_off:u64 cap_slab_bytes:u64 counter_off:u64"
+        " lock_off:u64 credit_off:u64 flag_off:u64 queues:i32 credit:i32"
+        " emit_put:i32 ctr_acq_rel:i32 stamp_off:u64 stamp_grid:i32"
+        " stamp_chunk0:i32",
         False,
+        {"stamp_off": 0, "stamp_grid": 0, "stamp_chunk0": 0},
     ),
     # All-gather + GEMM (ag_gemm).
-    ("agg_epoch", [_U64, _I32, _U64], False),
-    ("agg_post", [_U64, _U64] + [_I32] * 4 + [_U64, _I32, _I32] + _SEGS, False),
-    ("agg_tile_m", [_I32] * 7, True),
-    ("agg_tile_n", [_I32] * 3, True),
-    ("agg_wait_tile", [_U64] + [_I32] * 5 + [_U64, _I32], False),
+    ("agg_epoch", "win:u64 rank:i32 epoch_off:u64", False, {}),
+    (
+        "agg_post",
+        "dc:u64 win:u64 rank:i32 ws:i32 epoch:i32 chunks:i32 flag_off:u64"
+        " max_chunks:i32 queues:i32 " + _seg(0) + " " + _seg(1),
+        False,
+        dict(_SEG_DEFAULTS),
+    ),
+    (
+        "agg_tile_m",
+        "t:i32 local_tiles:i32 nb:i32 mtpc:i32 ws:i32 rank:i32 mt_local:i32",
+        True,
+        {},
+    ),
+    ("agg_tile_n", "t:i32 local_tiles:i32 nb:i32", True, {}),
+    (
+        "agg_wait_tile",
+        "win:u64 rank:i32 epoch:i32 block_m:i32 mt_local:i32 mtpc:i32"
+        " flag_off:u64 max_chunks:i32",
+        False,
+        {},
+    ),
     # All-to-all + GEMM (a2a_gemm).
-    ("a2ag_post", [_U64, _U64] + [_I32] * 4 + _SEGS, False),
-    ("a2ag_tile_m", [_I32] * 3, True),
-    ("a2ag_tile_n", [_I32] * 3, True),
-    ("a2ag_wait_band", [_U64, _U64] + [_I32] * 4 + [_U64, _I32], False),
-    ("a2ag_wait_tile", [_U64, _U64] + [_I32] * 4 + [_U64, _I32], False),
-    ("a2ag_drain", [_U64] + [_I32] * 3, False),
+    (
+        "a2ag_post",
+        "dc:u64 win:u64 rank:i32 ws:i32 chunks:i32 queues:i32 "
+        + _seg(0)
+        + " "
+        + _seg(1),
+        False,
+        dict(_SEG_DEFAULTS),
+    ),
+    ("a2ag_tile_m", "t:i32 tiles:i32 nb:i32", True, {}),
+    ("a2ag_tile_n", "t:i32 tiles:i32 nb:i32", True, {}),
+    (
+        "a2ag_wait_band",
+        "dc:u64 win:u64 rank:i32 src:i32 chunk:i32 qid:i32 sig_base_off:u64"
+        " acquire:i32",
+        False,
+        {},
+    ),
+    (
+        "a2ag_wait_tile",
+        "dc:u64 win:u64 rank:i32 ws:i32 chunk:i32 qid:i32 sig_base_off:u64"
+        " acquire:i32",
+        False,
+        {},
+    ),
+    ("a2ag_drain", "dc:u64 rank:i32 ws:i32 queues:i32", False, {}),
 ):
+    _params = [p.split(":") for p in _sig.split()]
     _add(
         f"fusion_{_name}",
         f"cco_fusion_{_name}",
-        _args,
+        [_FUSION_TYPES[t] for _, t in _params],
         _I32,
         pure=_pure,
         family="sdma_fusion",
+        params=[n for n, _ in _params],
+        defaults=_defaults,
     )
 for _field in ("rank", "world_size", "lsa_rank", "lsa_size"):
     _add(
@@ -644,6 +749,7 @@ CCO_DEVICE_FUNCTIONS_BY_SYMBOL = {
 __all__ = [
     "CCO_DEVICE_FUNCTIONS",
     "CCO_DEVICE_FUNCTIONS_BY_SYMBOL",
+    "FUSION_ABI_VERSION",
     "CoopScope",
     "SignalOp",
     "ThreadMode",

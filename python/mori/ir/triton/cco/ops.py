@@ -31,13 +31,24 @@ The C++ wrapper monomorphizes CCO template axes into symbol names.  For example,
 ``gda_put_iw_inc`` calls ``cco_gda_put__iw__inc`` directly, and
 ``gda_put_iw_inc_deferred`` the ``GdaDoorbell.DEFERRED`` handle's
 ``cco_gda_put__iw__inc__deferred``.
+
+The fusion hooks (``fusion_*``) take keyword arguments only, named as the C++
+parameters in snake_case (:mod:`mori.cco.device.fusion_abi`)::
+
+    cco.fusion_ar_tile_n(linear=pid, n_blocks=num_pid_n)
 """
+
+import types
 
 import triton.language as tl
 from triton.language import core
 
+from mori.cco.device.fusion_abi import HOOKS as _FUSION_HOOKS
+from mori.cco.device.fusion_abi import bind as _bind_fusion
+from mori.cco.device.fusion_abi import check_bitcode as _check_fusion_bitcode
 from mori.cco.device.ops import (
     CCO_DEVICE_FUNCTIONS,
+    FUSION_ABI_VERSION,
     CoopScope,
     GdaDoorbell,
     GdaFlags,
@@ -132,6 +143,72 @@ def _build_all():
 _all_ops = _build_all()
 globals().update(_all_ops)
 
+
+def _make_fusion_extern(spec, *, prefix="", bitcode=None, version=FUSION_ABI_VERSION):
+    """Keyword-only call of fusion hook ``spec``, symbol ``prefix`` +
+    ``cco_fusion_<name>``, defined in ``bitcode`` (a callable returning its
+    path; None: the cco device bitcode).
+
+    Binding the keywords happens while Triton compiles the kernel, so the
+    extern the kernel calls is the positional one, with the same arguments a
+    positional call would pass. The first call checks the bitcode's ABI version.
+    """
+    name = f"fusion_{spec.name}"
+    meta = {
+        "symbol": prefix + spec.symbol,
+        "args": list(spec.types),
+        "ret": spec.ret,
+        "pure": spec.pure,
+    }
+    raw = _make_extern(name, meta)
+    if bitcode is None:
+
+        def bitcode():
+            from mori.cco.device.bitcode import find_cco_bitcode
+
+            from .runtime import _TRITON_COV
+
+            return find_cco_bitcode(cov=_TRITON_COV)
+
+    @core.extern
+    def _fn(*args, _semantic=None, **kwargs):
+        if args:
+            raise TypeError(f"{name} takes keyword arguments only: {spec.describe()}")
+        _check_fusion_bitcode(bitcode(), prefix=prefix, version=version)
+        values = _bind_fusion(spec, kwargs, unwrap=core._unwrap_if_constexpr)
+        return raw(*values, _semantic=_semantic)
+
+    _set_name(_fn, name, meta)
+    _fn.__doc__ = f"Keyword-only Triton call of {spec.describe()}."
+    if hasattr(_fn, "fn"):
+        _fn.fn.__doc__ = _fn.__doc__
+    return _fn
+
+
+def fusion_module(
+    hooks, *, prefix="", bitcode=None, version=FUSION_ABI_VERSION, name=None
+):
+    """A module of ``fusion_<name>`` for every hook in ``hooks`` ({name:
+    HookSpec}), calling ``prefix + cco_fusion_<name>``: what
+    ``mori.cco.device.fusion.compile_hooks`` hands a Triton kernel in place of
+    this module. A module, because a Triton kernel may read a global only if it
+    is a module (or a constexpr, or a JIT function)."""
+    mod = types.ModuleType(name or f"mori_fusion_hooks_{prefix or 'cco'}")
+    for hook, spec in hooks.items():
+        setattr(
+            mod,
+            f"fusion_{hook}",
+            _make_fusion_extern(spec, prefix=prefix, bitcode=bitcode, version=version),
+        )
+    return mod
+
+
+# The installed hooks, keyword-only; they replace the positional fusion_* above.
+_fusion_ops = {
+    f"fusion_{hook}": _make_fusion_extern(spec) for hook, spec in _FUSION_HOOKS.items()
+}
+globals().update(_fusion_ops)
+
 _GDA_FLUSH_FAMILIES = ("gda_flush", "gda_flush_peer", "gda_flush_async")
 
 
@@ -146,6 +223,7 @@ def _with_doorbell(name, doorbell, *args, _semantic=None):
 
 
 __all__ = list(_all_ops) + [
+    "fusion_module",
     "CoopScope",
     "SignalOp",
     "ThreadMode",

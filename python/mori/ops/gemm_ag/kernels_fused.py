@@ -402,12 +402,12 @@ def compile_fused_gemm_ag(
         if const_expr(fuse and not xcd_swizzle):
             block_m = fx.Int32(
                 raw_cco.cco_fusion_rowmajor_tile_m(
-                    fx.Int32(fx.block_idx.x), fx.Int32(n_blocks_total)
+                    linear=fx.block_idx.x, n_blocks=n_blocks_total
                 )
             )
             block_n = fx.Int32(
                 raw_cco.cco_fusion_rowmajor_tile_n(
-                    fx.Int32(fx.block_idx.x), fx.Int32(n_blocks_total)
+                    linear=fx.block_idx.x, n_blocks=n_blocks_total
                 )
             )
         elif const_expr(xcd_swizzle > 0):
@@ -461,11 +461,7 @@ def compile_fused_gemm_ag(
         if const_expr(credit):
             call_e = fx.Int32(
                 raw_cco.cco_fusion_credit_begin(
-                    fx.Int64(win),
-                    fx.Int32(rank),
-                    fx.Int32(ws),
-                    fx.Int64(credit_off),
-                    fx.Int64(flag_off),
+                    win=win, rank=rank, ws=ws, credit_off=credit_off, flag_off=flag_off
                 )
             )
 
@@ -733,25 +729,25 @@ def compile_fused_gemm_ag(
             if const_expr(credit):
                 epoch_arg = call_e
             raw_cco.cco_fusion_ag_tile_done(
-                fx.Int64(dev_comm),
-                fx.Int64(win),
-                fx.Int32(block_m),
-                fx.Int32(rank),
-                fx.Int32(ws),
-                fx.Int32(m_tiles_per_chunk),
-                fx.Int32(tiles_per_chunk),
-                fx.Int64(chunk_bytes),
-                fx.Int64(my_recv_slot),
-                fx.Int64(counter_off),
-                fx.Int64(credit_off),
-                fx.Int32(sdma_queues),
-                epoch_arg,
-                fx.Int32(1 if credit else 0),
-                fx.Int32(1 if emit_put else 0),
-                fx.Int32(PRODUCER_FENCES[fence]),
-                fx.Int32(1 if post == "serial" else 0),
-                fx.Int32(chunks),
-                fx.Int64(lock_off),
+                dc=dev_comm,
+                win=win,
+                block_m=block_m,
+                rank=rank,
+                ws=ws,
+                m_tiles_per_chunk=m_tiles_per_chunk,
+                tiles_per_chunk=tiles_per_chunk,
+                chunk_bytes=chunk_bytes,
+                recv_off=my_recv_slot,
+                counter_off=counter_off,
+                credit_off=credit_off,
+                queues=sdma_queues,
+                epoch=epoch_arg,
+                credit=1 if credit else 0,
+                emit_put=1 if emit_put else 0,
+                fence=PRODUCER_FENCES[fence],
+                serial=1 if post == "serial" else 0,
+                chunks=chunks,
+                lock_off=lock_off,
             )
         else:
             # The GEMM into this rank's window slot: retire its stores and agree

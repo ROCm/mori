@@ -35,9 +35,15 @@ Resolution order:
   1. ``MORI_CCO_BC`` environment variable (explicit override)
   2. JIT compile for the runtime arch+NIC (cached), unless ``MORI_DISABLE_JIT``
   3. Pre-built: alongside this package / ``<repo>/lib`` / ``<repo>/build*/lib``
+
+:func:`build_hooks_bitcode` compiles a modified copy of the fusion hooks
+(``src/cco/device/cco_fusion_hooks.hpp``) into a bitcode of its own, with every
+hook's name prefixed, for kernels that link it next to this one
+(``mori.cco.device.fusion.compile_hooks``).
 """
 
 import os
+import re
 from pathlib import Path
 
 _BC_FILENAME = "libmori_cco_device.bc"
@@ -71,6 +77,66 @@ def _prebuilt_candidates() -> list[Path]:
     return out
 
 
+def _device_dir(mori_root: Path) -> Path:
+    return mori_root / "src" / "cco" / "device"
+
+
+def _key_paths(mori_root: Path) -> list[Path]:
+    """What the device bitcode is built from, for the cache key: the wrapper's
+    directory (the wrapper, the fusion hooks and the header they share) and the
+    cco and core headers."""
+    return [
+        _device_dir(mori_root),
+        mori_root / "include" / "mori" / "cco",
+        mori_root / "include" / "mori" / "core",
+    ]
+
+
+def _build_cached(
+    cfg,
+    cache_dir: Path,
+    filename: str,
+    tu: Path | str,
+    include_dirs,
+    *,
+    cov,
+    defines,
+    check_ir=None,
+) -> str:
+    """Compile ``tu`` (a source path, or the text of one) to
+    ``cache_dir/filename``, once across processes; ``check_ir(text)`` vets the
+    IR before the file is published."""
+    import tempfile
+
+    from mori.jit.core import FileBaton, _hipcc_device_bc, _strip_lifetime_intrinsics
+
+    bc_path = cache_dir / filename
+    if bc_path.is_file():
+        return str(bc_path)
+    lock_path = cache_dir / f".{filename}.flock"
+    with FileBaton(lock_path, wait_for=str(bc_path)) as baton:
+        if baton.skipped or bc_path.is_file():
+            return str(bc_path)
+        with tempfile.TemporaryDirectory() as td:
+            if not isinstance(tu, Path):
+                text, tu = tu, Path(td) / "tu.cpp"
+                tu.write_text(text)
+            raw = Path(td) / "raw.bc"
+            _hipcc_device_bc(cfg, tu, include_dirs, raw, cov=cov, extra_defines=defines)
+            # Waiters take bc_path as soon as it exists, and opt creates its
+            # output before writing it: build aside, then rename into place.
+            tmp_bc = cache_dir / f".{filename}.{os.getpid()}.tmp"
+            try:
+                _strip_lifetime_intrinsics(cfg, raw, tmp_bc)
+                if check_ir is not None:
+                    # _strip_lifetime_intrinsics leaves the stripped IR as text.
+                    check_ir(raw.with_suffix(".ll").read_text())
+                os.replace(tmp_bc, bc_path)
+            finally:
+                tmp_bc.unlink(missing_ok=True)
+    return str(bc_path)
+
+
 def _jit_compile(cov: int) -> str | None:
     """Compile cco_device_wrapper.cpp to bitcode for the runtime arch+NIC (cached).
 
@@ -84,18 +150,12 @@ def _jit_compile(cov: int) -> str | None:
             get_mori_source_root,
         )
         from mori.jit.cache import get_cache_dir
-        from mori.jit.core import (
-            FileBaton,
-            _collect_include_dirs,
-            _hipcc_device_bc,
-            _strip_lifetime_intrinsics,
-            is_ccqe_enabled,
-        )
+        from mori.jit.core import _collect_include_dirs, is_ccqe_enabled
 
         mori_root = get_mori_source_root()
         if mori_root is None:
             return None
-        wrapper = mori_root / "src" / "cco" / "device" / "cco_device_wrapper.cpp"
+        wrapper = _device_dir(mori_root) / "cco_device_wrapper.cpp"
         if not wrapper.is_file():
             return None
 
@@ -105,48 +165,113 @@ def _jit_compile(cov: int) -> str | None:
         # baked-in build flag so it matches the host libmori_cco.so. Folded into
         # the cache dir below so on/off bitcode never aliases.
         sdma_on = _sdma_enabled()
-        source_paths = [
-            wrapper,
-            mori_root / "include" / "mori" / "cco",
-            mori_root / "include" / "mori" / "core",
-        ]
         # _hipcc_device_bc adds -DIONIC_CCQE when the ionic CQs are collapsed, which
         # changes the GDA CQ poll; a bitcode cached under the other mode would
         # misread completions and hang. So the mode is part of the key.
         cache_dir = get_cache_dir(
-            cfg.arch, source_paths, nic, cov=cov, ccqe=is_ccqe_enabled()
+            cfg.arch, _key_paths(mori_root), nic, cov=cov, ccqe=is_ccqe_enabled()
         )
         if sdma_on:
             cache_dir = cache_dir / "sdma"
             cache_dir.mkdir(parents=True, exist_ok=True)
-        bc_path = cache_dir / _BC_FILENAME
-        if bc_path.is_file():
-            return str(bc_path)
-
-        sdma_define = [f"-DBUILD_CCO_SDMA={1 if sdma_on else 0}"]
-        lock_path = cache_dir / f".{_BC_FILENAME}.flock"
-        with FileBaton(lock_path, wait_for=str(bc_path)) as baton:
-            if baton.skipped or bc_path.is_file():
-                return str(bc_path)
-            import tempfile
-
-            include_dirs = _collect_include_dirs(mori_root)
-            with tempfile.TemporaryDirectory() as td:
-                raw = Path(td) / "cco_wrapper.bc"
-                _hipcc_device_bc(
-                    cfg, wrapper, include_dirs, raw, cov=cov, extra_defines=sdma_define
-                )
-                # Waiters take bc_path as soon as it exists, and opt creates its
-                # output before writing it: build aside, then rename into place.
-                tmp_bc = cache_dir / f".{_BC_FILENAME}.{os.getpid()}.tmp"
-                try:
-                    _strip_lifetime_intrinsics(cfg, raw, tmp_bc)
-                    os.replace(tmp_bc, bc_path)
-                finally:
-                    tmp_bc.unlink(missing_ok=True)
-        return str(bc_path)
+        return _build_cached(
+            cfg,
+            cache_dir,
+            _BC_FILENAME,
+            wrapper,
+            _collect_include_dirs(mori_root),
+            cov=cov,
+            defines=[f"-DBUILD_CCO_SDMA={1 if sdma_on else 0}"],
+        )
     except Exception:
         return None
+
+
+def fusion_hooks_source() -> Path:
+    """The installed fusion hooks' source, the one in libmori_cco_device.bc."""
+    from mori.jit.config import get_mori_source_root
+
+    mori_root = get_mori_source_root()
+    if mori_root is None:
+        raise FileNotFoundError("no mori source tree or _jit-sources to read")
+    return _device_dir(mori_root) / "cco_fusion_hooks.hpp"
+
+
+def build_hooks_bitcode(source, *, prefix: str, symbols, cov: int) -> str:
+    """Compile a fusion hooks source alone, every name in ``symbols`` prefixed.
+
+    ``source`` is a copy of ``cco_fusion_hooks.hpp``, changed or not. It is
+    compiled with the flags of the device bitcode and BUILD_CCO_SDMA=1, and its
+    ``#include "cco_device_common.hpp"`` finds a header beside it first, then
+    the installed one. ``symbols`` (the hooks and the ABI marker) are renamed by
+    the preprocessor, ``-D<name>=<prefix><name>``, so the source needs no
+    change. Any other function it defines with external linkage would collide
+    with the device bitcode's, so the build refuses one. Cached by the content
+    of the source, the headers beside it and the installed headers. Raises on
+    a compile error; the compiler's output is on stdout.
+    """
+    from mori.jit.cache import get_cache_dir
+    from mori.jit.config import (
+        detect_build_config,
+        detect_nic_type,
+        get_mori_source_root,
+    )
+    from mori.jit.core import _collect_include_dirs, is_ccqe_enabled
+
+    source = Path(source).resolve()
+    if not prefix.isidentifier():
+        raise ValueError(f"the prefix {prefix!r} is not an identifier")
+    mori_root = get_mori_source_root()
+    if mori_root is None:
+        raise FileNotFoundError("no mori source tree or _jit-sources to build with")
+    cfg = detect_build_config()
+    siblings = sorted(
+        p for p in source.parent.iterdir() if p.suffix in (".hpp", ".h") and p != source
+    )
+    cache_dir = (
+        get_cache_dir(
+            cfg.arch,
+            [source, *siblings, *_key_paths(mori_root)],
+            detect_nic_type(),
+            cov=cov,
+            ccqe=is_ccqe_enabled(),
+        )
+        / f"hooks-{prefix}"
+    )
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    symbols = sorted(set(symbols))
+    defines = ["-DBUILD_CCO_SDMA=1"] + [f"-D{s}={prefix}{s}" for s in symbols]
+
+    def check_ir(text):
+        defined = set(re.findall(r'^define\b[^@\n]*@"?([\w.$]+)"?\(', text, re.M))
+        missing = [s for s in symbols if prefix + s not in defined]
+        if missing:
+            raise RuntimeError(f"{source}: the build defines no {', '.join(missing)}")
+        external = re.findall(
+            r"^define\s+(?!(?:[\w]+\s+)*(?:internal|private|linkonce_odr|linkonce|"
+            r'weak_odr|weak|available_externally)\b)[^@\n]*@"?([\w.$]+)"?\(',
+            text,
+            re.M,
+        )
+        stray = sorted(n for n in external if not n.startswith(prefix))
+        if stray:
+            raise RuntimeError(
+                f"{source} defines {', '.join(stray)} with external linkage. Only "
+                "the cco_fusion_* hooks are renamed, so the name would collide "
+                "with the device bitcode's: make it static or put it in an "
+                "anonymous namespace."
+            )
+
+    return _build_cached(
+        cfg,
+        cache_dir,
+        "hooks.bc",
+        f'#include "{source}"\n',
+        [*_collect_include_dirs(mori_root), _device_dir(mori_root)],
+        cov=cov,
+        defines=defines,
+        check_ir=check_ir,
+    )
 
 
 def find_cco_bitcode(cov: int = _FLYDSL_COV) -> str:

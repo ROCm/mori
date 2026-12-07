@@ -28,9 +28,10 @@ Two pieces:
 
 * :func:`_ffi` — pairs a ``flydsl.expr.extern.ffi`` prototype with the cco device
   bitcode via ``link_extern`` so every binding auto-links
-  ``libmori_cco_device.bc``. Construction is lazy: the bitcode is located only on
-  first call (the ``.bc`` need not exist at import). cco has no global singleton
-  state, so ``module_init_fn`` is always ``None``.
+  ``libmori_cco_device.bc`` (or another bitcode it is given: candidate fusion
+  hooks, ``mori.cco.device.fusion.compile_hooks``). Construction is lazy: the
+  bitcode is located only on first call (the ``.bc`` need not exist at import).
+  cco has no global singleton state, so ``module_init_fn`` is always ``None``.
 
 * :func:`cco_struct` — a method-carrying FlyDSL struct decorator. ``@fx.struct``
   rebuilds a data-only class from the field annotations (dropping methods);
@@ -67,26 +68,42 @@ def _load_flydsl():
 
 
 class _LazyExtern:
-    """Builds the linked extern on first call (defers bitcode lookup)."""
+    """Builds the linked extern on first call (defers bitcode lookup).
 
-    def __init__(self, symbol, args, ret, pure=False):
+    ``bitcode`` is the path (or a callable returning it) of the bitcode that
+    defines ``symbol``; None is the cco device bitcode. FlyDSL links it into
+    each kernel that calls the extern, so kernels in one process can link
+    different bitcodes. ``on_link(path)`` runs once, before the first call.
+    """
+
+    def __init__(self, symbol, args, ret, pure=False, bitcode=None, on_link=None):
         self._symbol, self._args, self._ret, self._pure = symbol, list(args), ret, pure
+        self._bitcode, self._on_link = bitcode, on_link
         self._fn = None
 
     def __call__(self, *args):
         if self._fn is None:
             ffi, link_extern = _load_flydsl()
+            if self._bitcode is None:
+                path = find_cco_bitcode()
+            elif callable(self._bitcode):
+                path = self._bitcode()
+            else:
+                path = self._bitcode
+            if self._on_link is not None:
+                self._on_link(path)
             self._fn = link_extern(
                 ffi(self._symbol, self._args, self._ret, is_pure=self._pure),
-                bitcode_path=find_cco_bitcode(),
+                bitcode_path=path,
                 module_init_fn=None,
             )
         return self._fn(*args)
 
 
-def _ffi(symbol, args, ret, pure=False):
-    """Lazy ``link_extern(ffi(...), bitcode_path=libmori_cco_device.bc)``."""
-    return _LazyExtern(symbol, args, ret, pure=pure)
+def _ffi(symbol, args, ret, pure=False, bitcode=None, on_link=None):
+    """Lazy ``link_extern(ffi(...), bitcode_path=...)``, by default
+    libmori_cco_device.bc."""
+    return _LazyExtern(symbol, args, ret, pure=pure, bitcode=bitcode, on_link=on_link)
 
 
 # ── method-carrying struct decorator ──

@@ -86,7 +86,7 @@ import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
 
 from mori.cco.device.flydsl.buffer import create_buffer_resource_from_addr
-from mori.cco.device.fusion import MAX_PLAN_CHUNKS, chunk_plan_args
+from mori.cco.device.fusion import MAX_PLAN_CHUNKS
 from ..gemm_ar._compat import (
     wave_uniform_i64,
 )
@@ -376,7 +376,6 @@ def compile_fused_gemm_a2a(
             f"a fused chunk plan has at most {MAX_PLAN_CHUNKS} chunks, got "
             f"{len(cfg.chunk_tiles)}"
         )
-    hook_plan = chunk_plan_args(cfg.chunk_tiles) if fuse else ()
     if rotated and n_blocks_per_peer % n_stripe:
         raise ValueError(
             f"n_stripe={n_stripe} must divide the {n_blocks_per_peer} N tiles in a "
@@ -459,30 +458,27 @@ def compile_fused_gemm_a2a(
             # The host-built order through the hook: slot b of the table.
             code = fx.Int32(
                 raw_cco.cco_fusion_sched_code(
-                    fx.Int64(win),
-                    fx.Int32(rank),
-                    fx.Int64(sched_off),
-                    fx.Int32(fx.block_idx.x),
+                    win=win, rank=rank, sched_off=sched_off, linear=fx.block_idx.x
                 )
             )
             block_m, block_n = split_row_major_2d(code, n_blocks)
         elif const_expr(fuse and rotated):
             block_m = fx.Int32(
                 raw_cco.cco_fusion_a2a_tile_m(
-                    fx.Int32(fx.block_idx.x),
-                    fx.Int32(n_blocks_per_peer),
-                    fx.Int32(ws),
-                    fx.Int32(rank),
-                    fx.Int32(n_stripe),
+                    linear=fx.block_idx.x,
+                    nbp=n_blocks_per_peer,
+                    ws=ws,
+                    rank=rank,
+                    stripe=n_stripe,
                 )
             )
             block_n = fx.Int32(
                 raw_cco.cco_fusion_a2a_tile_n(
-                    fx.Int32(fx.block_idx.x),
-                    fx.Int32(n_blocks_per_peer),
-                    fx.Int32(ws),
-                    fx.Int32(rank),
-                    fx.Int32(n_stripe),
+                    linear=fx.block_idx.x,
+                    nbp=n_blocks_per_peer,
+                    ws=ws,
+                    rank=rank,
+                    stripe=n_stripe,
                 )
             )
         elif const_expr(rotated):
@@ -545,11 +541,7 @@ def compile_fused_gemm_a2a(
                 stamp(stamp_base, fx.block_idx.x)
         if const_expr(credit):
             raw_cco.cco_fusion_credit_begin(
-                fx.Int64(win),
-                fx.Int32(rank),
-                fx.Int32(ws),
-                fx.Int64(credit_off),
-                fx.Int64(flag_off),
+                win=win, rank=rank, ws=ws, credit_off=credit_off, flag_off=flag_off
             )
 
         a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
@@ -896,29 +888,29 @@ def compile_fused_gemm_a2a(
         if const_expr(fuse):
             # The tail from the bitcode: block-cooperative, after the C stores.
             raw_cco.cco_fusion_a2a_tile_done(
-                fx.Int64(dev_comm),
-                fx.Int64(win),
-                fx.Int32(block_m),
-                fx.Int32(block_n),
-                fx.Int32(rank),
-                fx.Int32(n_blocks_per_peer),
-                fx.Int32(chunks),
-                *[fx.Int64(v) for v in hook_plan],
-                fx.Int64(row_tile_bytes),
-                fx.Int64(my_recv_slot),
-                fx.Int64(staging_off),
-                fx.Int64(cap_slab_bytes),
-                fx.Int64(counter_off),
-                fx.Int64(lock_off),
-                fx.Int64(credit_off),
-                fx.Int64(flag_off),
-                fx.Int32(sdma_queues),
-                fx.Int32(1 if credit else 0),
-                fx.Int32(1 if emit_put else 0),
-                fx.Int32(1 if ctr_order == "acq_rel" else 0),
-                fx.Int64(stamp_off),
-                fx.Int32(stamp_grid),
-                fx.Int32(stamp_chunk0),
+                dc=dev_comm,
+                win=win,
+                block_m=block_m,
+                block_n=block_n,
+                rank=rank,
+                nbp=n_blocks_per_peer,
+                chunks=chunks,
+                plan=cfg.chunk_tiles,
+                row_tile_bytes=row_tile_bytes,
+                recv_off=my_recv_slot,
+                staging_off=staging_off,
+                cap_slab_bytes=cap_slab_bytes,
+                counter_off=counter_off,
+                lock_off=lock_off,
+                credit_off=credit_off,
+                flag_off=flag_off,
+                queues=sdma_queues,
+                credit=1 if credit else 0,
+                emit_put=1 if emit_put else 0,
+                ctr_acq_rel=1 if ctr_order == "acq_rel" else 0,
+                stamp_off=stamp_off,
+                stamp_grid=stamp_grid,
+                stamp_chunk0=stamp_chunk0,
             )
         else:
             # The staging GEMM: retire this block's stores and agree block-wide

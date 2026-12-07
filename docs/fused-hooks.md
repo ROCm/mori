@@ -34,16 +34,46 @@ slot, so its K loop points A (and B's K columns) at each segment in turn.
 
 | | |
 |---|---|
-| Source | `src/cco/device/cco_device_wrapper.cpp`, the `cco_fusion_*` functions (SDMA builds, `BUILD_CCO_SDMA=ON`) |
-| Registry | `mori.cco.device.ops.CCO_DEVICE_FUNCTIONS`, family `sdma_fusion`: name, argument types, purity |
-| FlyDSL | `from mori.cco.device.flydsl import _bindings as raw_cco`; `raw_cco.cco_fusion_ar_tile_done(...)` |
-| Triton | `from mori.ir.triton import cco`; `cco.fusion_ar_tile_done(...)`, launched with `extern_libs=cco.get_extern_libs()` |
-| Host helpers | `mori.cco.device.fusion`: `Segment`, `segment_args`, `chunk_plan_args`, `PRODUCER_FENCES`, `COUNTER_ORDERS` |
+| Source | `src/cco/device/cco_fusion_hooks.hpp`, the `cco_fusion_*` functions (SDMA builds, `BUILD_CCO_SDMA=ON`), which `cco_device_wrapper.cpp` includes |
+| Registry | `mori.cco.device.ops.CCO_DEVICE_FUNCTIONS`, family `sdma_fusion`: each hook's parameters (names and types), defaults and purity; `FUSION_ABI_VERSION` |
+| FlyDSL | `from mori.cco.device.flydsl import _bindings as raw_cco`; `raw_cco.cco_fusion_ar_tile_done(dc=..., win=..., ...)` |
+| Triton | `from mori.ir.triton import cco`; `cco.fusion_ar_tile_done(dc=..., win=..., ...)`, launched with `extern_libs=cco.get_extern_libs()` |
+| Host helpers | `mori.cco.device.fusion`: `Segment`, `chunk_plan_args`, `PRODUCER_FENCES`, `COUNTER_ORDERS`, `compile_hooks` |
+| Signatures | `mori.cco.device.fusion_abi`: the keyword binding, the C++ signatures, the ABI check |
 
-Every argument is an `int32` or a `uint64` scalar. Pass the operator's layout
-(window offsets, tile counts, chunk sizes) as compile-time constants: after
-the bitcode is inlined they fold, and the hooked kernel compiles to what a
-hand-written copy of the protocol would.
+## Calling a hook
+
+A hook takes int32 and uint64 scalars, up to 32 of them. The bindings take
+them as keywords only, named as the C++ parameters in snake_case
+(`mTilesPerChunk` is `m_tiles_per_chunk`). So a call names everything it
+passes, and two offsets cannot trade places unnoticed. A keyword that is
+wrong or missing fails when the kernel compiles, and the message gives the
+hook's signature.
+
+A parameter has a default only where leaving it out turns a feature off: the
+second payload segment, the first one's 2D shape, gemm_ar's pipe and compact
+layout, gemm_a2a's timeline. Two kinds of keyword stand for several
+parameters:
+
+- `seg0` / `seg1` take a `Segment` for the seven `s0_*` / `s1_*` scalars. A
+  Segment is a Python value, so FlyDSL kernels can pass one, since they run
+  Python while they are traced. A Triton kernel passes the scalars.
+- `plan` takes a chunk plan's sizes for `plan0` .. `plan3`.
+
+Pass the operator's layout (window offsets, tile counts, chunk sizes) as
+compile-time constants. After the bitcode is inlined they fold, and the
+hooked kernel compiles to what a hand-written copy of the protocol would.
+
+The registry and the C++ must agree, and `tests/python/cco/test_fusion_hooks.py`
+checks that they do. A change to a signature, or to what an argument means,
+bumps the ABI version: `CCO_FUSION_ABI_VERSION` in the C++ and
+`FUSION_ABI_VERSION` in `ops.py`. The test records each version's signatures,
+so a signature that changes without a bump fails it. The bitcode carries its
+version in a function name (`cco_fusion_abi_v1`). A binding checks it before
+its first call into that bitcode, so a stale bitcode (`MORI_CCO_BC`, a
+prebuilt one) is refused rather than called with misplaced arguments. A
+parameter added later gets the default that keeps the old behaviour, so the
+existing calls stay valid.
 
 ## The contract
 
@@ -117,14 +147,18 @@ moves `width` bytes x `height` rows, row pitch `pitch`, from window offset
 rows a 2D put.
 
 ```python
-from mori.cco.device.fusion import Segment, segment_args
+from mori.cco.device.fusion import Segment
 
 data = Segment(src=in_off, src_peer=slice_bytes, dst=recv_off,
                chunk=chunk_bytes, width=chunk_bytes)
 scales = Segment(src=scale_off, src_peer=scale_slice, dst=recv_scale_off,
                  chunk=scale_chunk, width=scale_chunk)
-args = segment_args(data, scales)   # fourteen ints, the hooks' last arguments
+raw_cco.cco_fusion_ar_tile_done(..., seg0=data, seg1=scales)  # FlyDSL
 ```
+
+A Triton kernel passes the fourteen scalars instead: `s0_src`, `s0_src_peer`,
+`s0_dst`, `s0_chunk`, `s0_width`, `s0_height`, `s0_pitch`, then the same for
+`s1`. `segment_args(data, scales)` gives them in that order.
 
 The same tail moves bf16 C, fp8 C with its per-row scales, or a blockscale
 band. A K-block-major scale band is one run of `rows * 4` bytes per K block,
@@ -138,16 +172,20 @@ all-reduce in three calls:
 
 ```python
 pid = tl.program_id(0)
-pid_m = cco.fusion_ar_tile_m(pid, num_pid_n, WS, RANK, M_TILES_PER_PEER)   # the walk
-pid_n = cco.fusion_ar_tile_n(pid, num_pid_n)
+pid_m = cco.fusion_ar_tile_m(linear=pid, n_blocks=num_pid_n, ws=WS, rank=RANK,
+                             m_tiles_per_peer=M_TILES_PER_PEER)   # the walk
+pid_n = cco.fusion_ar_tile_n(linear=pid, n_blocks=num_pid_n)
 # ... the GEMM's own mainloop over (pid_m, pid_n) ...
 tl.store(c_ptrs, c)                       # C: this rank's input region of the window
-cco.fusion_ar_tile_done(dev_comm, win, pid_m, RANK,
-                        WS * SLICE_ROWS, SLICE_ROWS, BLOCK_SIZE_M, num_pid_n,  # the rows
-                        M_TILES_PER_CHUNK, CHUNKS, COUNTER_OFF, LOCK_OFF, QUEUES, EMIT_PUT,
-                        3, 0, 0, 0,  # acq_rel counter, no pipe, no compact layout
-                        IN_OFF, SLICE_BYTES, RECV_OFF, CHUNK_BYTES, CHUNK_BYTES, 1, 0,  # C
-                        0, 0, 0, 0, 0, 0, 0)  # no second segment
+cco.fusion_ar_tile_done(
+    dc=dev_comm, win=win, block_m=pid_m, rank=RANK,
+    m=WS * SLICE_ROWS, slice_rows=SLICE_ROWS, block_rows=BLOCK_SIZE_M,  # the rows
+    n_blocks=num_pid_n, m_tiles_per_chunk=M_TILES_PER_CHUNK, chunks=CHUNKS,
+    counter_off=COUNTER_OFF, lock_off=LOCK_OFF, queues=QUEUES, emit_put=EMIT_PUT,
+    ctr_order=3,                          # acq_rel; no pipe, no compact layout
+    s0_src=IN_OFF, s0_src_peer=SLICE_BYTES, s0_dst=RECV_OFF,  # C; no second segment
+    s0_chunk=CHUNK_BYTES, s0_width=CHUNK_BYTES,
+)
 ```
 
 The launch signature and the window are the FlyDSL kernel's, so the phases
@@ -168,6 +206,48 @@ after the GEMM and the operator around it do not change.
   tile once, in the order its operator needs. It checks that every counter's
   target is the number of tiles that count on it, so the last arrival posts.
   With a GPU, it compares the device hooks with the mirrors.
+
+## Trying a changed hook
+
+A protocol change is a change to the hooks' C++. To measure one without
+rebuilding mori, `mori.cco.device.fusion.compile_hooks` builds a changed copy
+of `cco_fusion_hooks.hpp` into a bitcode of its own, with every hook's name
+prefixed. The copy's bindings come from its own signatures. A kernel that
+calls them links that bitcode next to the installed one. FlyDSL and Triton
+link per kernel, so one process can run the operator on the installed hooks
+and a copy of its kernel on the changed ones: a same-process A/B of the
+protocol.
+
+```python
+from mori.cco.device.fusion import compile_hooks
+
+hooks = compile_hooks("cand/cco_fusion_hooks.hpp")  # a copy, changed
+
+# FlyDSL: hooks.flydsl in place of raw_cco
+hooks.flydsl.cco_fusion_ar_tile_done(dc=dev_comm, win=win, ...)
+
+# Triton: the kernel reads the module as a global; the launch links both bitcodes
+H = hooks.triton
+...
+H.fusion_ar_tile_done(dc=dev_comm, win=win, ...)    # in the @triton.jit kernel
+kernel[grid](..., extern_libs=hooks.extern_libs())
+```
+
+- The copy may change any hook's body, add or drop parameters and add hooks.
+  A hook it keeps has the registry's purity and the defaults of the
+  parameters it still has; a new hook is impure and has no defaults.
+- Only the hooks are renamed. The copy may add helpers that are `static`,
+  inline or in an anonymous namespace, but no other function with external
+  linkage: its name would collide with the installed bitcode's, and the build
+  refuses it.
+- The headers stay the installed ones. The exception is a
+  `cco_device_common.hpp` beside the copy, which replaces that one. A change
+  to `cco.hpp` or another header needs a rebuild of mori.
+- The bitcode is cached by the content of the copy, the headers beside it
+  and the installed headers. A compile error raises, with the compiler's
+  output on stdout.
+- An unchanged copy compiles each hook to the same IR as the installed
+  bitcode does, so its kernels match the installed ones.
 
 ## What the hooks do not cover
 

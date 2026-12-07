@@ -63,7 +63,7 @@ from flydsl.expr.typing import Int64
 
 import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
-from mori.cco.device.fusion import Segment, segment_args
+from mori.cco.device.fusion import Segment
 
 from ..gemm_ar._compat import (
     i32_type,
@@ -242,19 +242,17 @@ def compile_ag_gemm(
     # The poster's payload, as segments the hook does not interpret: a band's
     # rows, then its ptpc scales (one fp32 per row, so one run per band too).
     # A blockscale / mxfp8 A scale, K-block major, would be a 2D segment.
-    post_segments = segment_args(
-        Segment(
-            src=cfg.recv_slot_off(rank),
-            dst=cfg.recv_slot_off(rank),
-            chunk=cfg.chunk_bytes,
-            width=cfg.chunk_bytes,
-        ),
-        Segment(
-            src=cfg.scale_slot_off(rank),
-            dst=cfg.scale_slot_off(rank),
-            chunk=cfg.chunk_scale_bytes,
-            width=cfg.chunk_scale_bytes,
-        ),
+    post_seg0 = Segment(
+        src=cfg.recv_slot_off(rank),
+        dst=cfg.recv_slot_off(rank),
+        chunk=cfg.chunk_bytes,
+        width=cfg.chunk_bytes,
+    )
+    post_seg1 = Segment(
+        src=cfg.scale_slot_off(rank),
+        dst=cfg.scale_slot_off(rank),
+        chunk=cfg.chunk_scale_bytes,
+        width=cfg.chunk_scale_bytes,
     )
 
     _kname = (
@@ -291,45 +289,46 @@ def compile_ag_gemm(
             # poster (block 0), tile walk, then the gate before any A load.
             ep = fx.Int32(
                 raw_cco.cco_fusion_agg_epoch(
-                    fx.Int64(win), fx.Int32(rank), fx.Int64(cfg.epoch_off)
+                    win=win, rank=rank, epoch_off=cfg.epoch_off
                 )
             )
             raw_cco.cco_fusion_agg_post(
-                fx.Int64(dev_comm),
-                fx.Int64(win),
-                fx.Int32(rank),
-                fx.Int32(ws),
-                ep,
-                fx.Int32(cfg.chunks),
-                fx.Int64(cfg.flag_off),
-                fx.Int32(MAX_CHUNKS),
-                fx.Int32(sdma_queues),
-                *[fx.Int64(v) for v in post_segments],
+                dc=dev_comm,
+                win=win,
+                rank=rank,
+                ws=ws,
+                epoch=ep,
+                chunks=cfg.chunks,
+                flag_off=cfg.flag_off,
+                max_chunks=MAX_CHUNKS,
+                queues=sdma_queues,
+                seg0=post_seg0,
+                seg1=post_seg1,
             )
             t32 = fx.Int32(t)
             block_m = fx.Int32(
                 raw_cco.cco_fusion_agg_tile_m(
-                    t32,
-                    fx.Int32(local_tiles),
-                    fx.Int32(nb),
-                    fx.Int32(mtpc),
-                    fx.Int32(ws),
-                    fx.Int32(rank),
-                    fx.Int32(mt_local),
+                    t=t32,
+                    local_tiles=local_tiles,
+                    nb=nb,
+                    mtpc=mtpc,
+                    ws=ws,
+                    rank=rank,
+                    mt_local=mt_local,
                 )
             )
             block_n = fx.Int32(
-                raw_cco.cco_fusion_agg_tile_n(t32, fx.Int32(local_tiles), fx.Int32(nb))
+                raw_cco.cco_fusion_agg_tile_n(t=t32, local_tiles=local_tiles, nb=nb)
             )
             raw_cco.cco_fusion_agg_wait_tile(
-                fx.Int64(win),
-                fx.Int32(rank),
-                ep,
-                block_m,
-                fx.Int32(mt_local),
-                fx.Int32(mtpc),
-                fx.Int64(cfg.flag_off),
-                fx.Int32(MAX_CHUNKS),
+                win=win,
+                rank=rank,
+                epoch=ep,
+                block_m=block_m,
+                mt_local=mt_local,
+                mtpc=mtpc,
+                flag_off=cfg.flag_off,
+                max_chunks=MAX_CHUNKS,
             )
         else:
             block_m, block_n = split_row_major_2d(t, nb)

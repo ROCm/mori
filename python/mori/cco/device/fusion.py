@@ -19,7 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Payload segments for the cco fusion hooks, independent of the kernel language.
+"""The cco fusion hooks from the host: payloads, chunk plans, candidate hooks.
 
 A fused op's transfer moves a payload the hooks do not interpret: up to two
 segments per chunk, the data and optionally its scales. Describing the payload
@@ -32,23 +32,32 @@ rows with row pitch ``pitch``, from window offset ``src + p*src_peer +
 c*chunk`` to ``dst + c*chunk``. One row is a plain put, more rows a 2D put.
 
 The hooks that move a payload (``cco_fusion_ar_tile_done``, ``_agg_post``,
-``_a2ag_post``) take two segments as fourteen uint64 scalars;
-:func:`segment_args` flattens them, so a caller passes compile-time constants
-that fold after inlining::
+``_a2ag_post``) take two segments as fourteen uint64 scalars, ``s0_src`` ..
+``s1_pitch``. A FlyDSL kernel passes :class:`Segment` values, a Triton kernel
+the scalars; either way they are compile-time constants that fold after
+inlining::
 
     data = Segment(src=in_off, src_peer=slice_bytes, dst=recv_off,
                    chunk=chunk_bytes, width=chunk_bytes)
     scales = Segment(src=scale_off, src_peer=scale_slice, dst=recv_scale_off,
                      chunk=scale_chunk, width=scale_chunk)
-    hook(..., *segment_args(data, scales))          # Triton: plain ints
-    hook(..., *[fx.Int64(v) for v in segment_args(data, scales)])  # FlyDSL
+    raw_cco.cco_fusion_agg_post(..., seg0=data, seg1=scales)          # FlyDSL
+    cco.fusion_agg_post(..., s0_src=IN_OFF, s0_src_peer=SLICE_BYTES,  # Triton
+                        s0_dst=RECV_OFF, s0_chunk=CHUNK, s0_width=CHUNK)
 
 A blockscale band -- one run of ``rows * 4`` bytes per K block, ``M * 4``
 bytes apart -- is ``Segment(..., width=rows * 4, height=k_blocks,
 pitch=m * 4)``.
+
+:func:`compile_hooks` builds a changed copy of the hooks into a bitcode of its
+own, which kernels link next to the installed one: the installed hooks and the
+changed ones run side by side in one process (docs/fused-hooks.md).
 """
 
+import functools
+import hashlib
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -133,7 +142,106 @@ def chunk_plan_args(sizes) -> tuple:
     return tuple(words)
 
 
+class HookLibrary:
+    """Fusion hooks built from a source other than the installed one.
+
+    The source is a copy of ``src/cco/device/cco_fusion_hooks.hpp``
+    (``mori.cco.device.bitcode.fusion_hooks_source()``), changed or not. Its
+    hooks are compiled into a bitcode of their own, each name prefixed with
+    :attr:`prefix`, and get bindings from their own signatures
+    (:func:`mori.cco.device.fusion_abi.parse_hooks`), so a hook may gain or
+    lose parameters, and a new hook may appear. A kernel that calls them links
+    this bitcode next to the installed one; a kernel that does not is
+    untouched. So in one process, one op can run on the installed hooks and its
+    copy on these, for a same-process A/B of a hook change.
+
+    * FlyDSL: :attr:`flydsl` in place of ``mori.cco.device.flydsl._bindings``,
+      ``hooks.flydsl.cco_fusion_ar_tile_done(...)``.
+    * Triton: :attr:`triton` in place of ``mori.ir.triton.cco``,
+      ``H.fusion_ar_tile_done(...)`` with ``H = hooks.triton`` a global of the
+      kernel's module, and the launch takes ``extern_libs=hooks.extern_libs()``.
+
+    The headers stay the installed ones (a ``cco_device_common.hpp`` beside the
+    source replaces that one), and only the hooks are renamed: the source may
+    not define other functions with external linkage.
+    """
+
+    def __init__(self, source, *, name: str = "hooks"):
+        from .fusion_abi import parse_hooks
+
+        self.source = Path(source).resolve()
+        text = self.source.read_text()
+        self.version, self.hooks = parse_hooks(text)
+        if not name.isidentifier():
+            raise ValueError(f"name {name!r} is not an identifier")
+        #: Every symbol's prefix, from the source's content.
+        self.prefix = f"{name}{hashlib.sha256(text.encode()).hexdigest()[:8]}_"
+        self._paths = {}
+
+    def bitcode(self, cov: int) -> str:
+        """The hooks' bitcode for code object version ``cov``, built once."""
+        if cov not in self._paths:
+            from .bitcode import build_hooks_bitcode
+            from .fusion_abi import check_bitcode
+
+            symbols = [f"cco_fusion_{n}" for n in self.hooks]
+            symbols.append(f"cco_fusion_abi_v{self.version}")
+            path = build_hooks_bitcode(
+                self.source, prefix=self.prefix, symbols=symbols, cov=cov
+            )
+            check_bitcode(path, prefix=self.prefix, version=self.version)
+            self._paths[cov] = path
+        return self._paths[cov]
+
+    @functools.cached_property
+    def flydsl(self):
+        """The hooks as FlyDSL bindings: ``cco_fusion_<name>``, keyword-only."""
+        from .bitcode import _FLYDSL_COV
+        from .flydsl._bindings import fusion_namespace
+
+        return fusion_namespace(
+            self.hooks,
+            prefix=self.prefix,
+            bitcode=lambda: self.bitcode(_FLYDSL_COV),
+            version=self.version,
+        )
+
+    @functools.cached_property
+    def triton(self):
+        """The hooks as a module of Triton externs: ``fusion_<name>``."""
+        from mori.ir.triton.cco.ops import fusion_module
+        from mori.ir.triton.cco.runtime import _TRITON_COV
+
+        return fusion_module(
+            self.hooks,
+            prefix=self.prefix,
+            bitcode=lambda: self.bitcode(_TRITON_COV),
+            version=self.version,
+            name=f"mori_fusion_hooks_{self.prefix[:-1]}",
+        )
+
+    def extern_libs(self) -> dict:
+        """A Triton launch's ``extern_libs``: the cco bitcode and these hooks.
+
+        Triton links a library into a kernel only if its key is in the name of
+        a symbol the kernel calls, so the key is the prefix."""
+        from mori.ir.triton.cco.runtime import _TRITON_COV, get_extern_libs
+
+        return {**get_extern_libs(), self.prefix: self.bitcode(_TRITON_COV)}
+
+    def __repr__(self):
+        return f"HookLibrary({str(self.source)!r}, prefix={self.prefix!r})"
+
+
+def compile_hooks(source, *, name: str = "hooks") -> HookLibrary:
+    """A :class:`HookLibrary` of the hooks in ``source``; the bitcode is built
+    (and cached) when a kernel first calls one of them."""
+    return HookLibrary(source, name=name)
+
+
 __all__ = [
+    "HookLibrary",
+    "compile_hooks",
     "Segment",
     "NO_SEGMENT",
     "segment_args",

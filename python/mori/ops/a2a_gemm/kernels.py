@@ -73,7 +73,7 @@ from flydsl.expr.typing import Int64
 
 import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
-from mori.cco.device.fusion import Segment, segment_args
+from mori.cco.device.fusion import Segment
 
 from mori.cco.device.flydsl.signals import (
     i32_type,
@@ -305,14 +305,12 @@ def compile_a2a_gemm(
 
     # The poster's payload: send[p] into p's recv[rank], one band per put. The
     # trailing remote signal rides on the band's last segment.
-    post_segments = segment_args(
-        Segment(
-            src=cfg.send_off,
-            src_peer=cfg.slab_bytes,
-            dst=cfg.recv_slot_off(rank),
-            chunk=cfg.chunk_bytes,
-            width=cfg.chunk_bytes,
-        )
+    post_seg0 = Segment(
+        src=cfg.send_off,
+        src_peer=cfg.slab_bytes,
+        dst=cfg.recv_slot_off(rank),
+        chunk=cfg.chunk_bytes,
+        width=cfg.chunk_bytes,
     )
 
     _kname = (
@@ -363,13 +361,13 @@ def compile_a2a_gemm(
                         _stamp(stamps, 0)
             if const_expr(_post):
                 raw_cco.cco_fusion_a2ag_post(
-                    fx.Int64(dev_comm),
-                    fx.Int64(win),
-                    fx.Int32(rank),
-                    fx.Int32(ws),
-                    fx.Int32(cfg.chunks),
-                    fx.Int32(sdma_queues),
-                    *[fx.Int64(v) for v in post_segments],
+                    dc=dev_comm,
+                    win=win,
+                    rank=rank,
+                    ws=ws,
+                    chunks=cfg.chunks,
+                    queues=sdma_queues,
+                    seg0=post_seg0,
                 )
                 if const_expr(_timeline):
                     # The poster lanes, their puts issued: stamp, then watch
@@ -384,10 +382,10 @@ def compile_a2a_gemm(
                                 )
             t32 = fx.Int32(t)
             block_m = fx.Int32(
-                raw_cco.cco_fusion_a2ag_tile_m(t32, fx.Int32(tiles), fx.Int32(nb))
+                raw_cco.cco_fusion_a2ag_tile_m(t=t32, tiles=tiles, nb=nb)
             )
             block_n = fx.Int32(
-                raw_cco.cco_fusion_a2ag_tile_n(t32, fx.Int32(tiles), fx.Int32(nb))
+                raw_cco.cco_fusion_a2ag_tile_n(t=t32, tiles=tiles, nb=nb)
             )
             chunk = block_m // fx.Int32(mtpc)
             if const_expr(_timeline):
@@ -400,14 +398,14 @@ def compile_a2a_gemm(
                 # The gate per tile, before the mainloop: every peer's band for
                 # this tile's rows (block-cooperative).
                 raw_cco.cco_fusion_a2ag_wait_tile(
-                    fx.Int64(dev_comm),
-                    fx.Int64(win),
-                    fx.Int32(rank),
-                    fx.Int32(ws),
-                    chunk,
-                    qid,
-                    fx.Int64(cfg.sig_base_off),
-                    fx.Int32(1 if acquire == "inv" else 0),
+                    dc=dev_comm,
+                    win=win,
+                    rank=rank,
+                    ws=ws,
+                    chunk=chunk,
+                    qid=qid,
+                    sig_base_off=cfg.sig_base_off,
+                    acquire=1 if acquire == "inv" else 0,
                 )
         else:
             block_m, block_n = split_row_major_2d(t, nb)
@@ -417,14 +415,14 @@ def compile_a2a_gemm(
             if const_expr(waits_before(j)):
                 # Wave-level: every wave runs it, no barrier inside.
                 raw_cco.cco_fusion_a2ag_wait_band(
-                    fx.Int64(dev_comm),
-                    fx.Int64(win),
-                    fx.Int32(rank),
-                    fx.Int32(_src(j)),
-                    chunk,
-                    qid,
-                    fx.Int64(cfg.sig_base_off),
-                    fx.Int32(1 if acquire == "inv" else 0),
+                    dc=dev_comm,
+                    win=win,
+                    rank=rank,
+                    src=_src(j),
+                    chunk=chunk,
+                    qid=qid,
+                    sig_base_off=cfg.sig_base_off,
+                    acquire=1 if acquire == "inv" else 0,
                 )
 
         # ---- the 8-wave fp8 GEMM, as in gemm_ar/kernels_fused.py (ptpc) ----
@@ -586,10 +584,7 @@ def compile_a2a_gemm(
                     _stamp(stamps, tile_slot + fx.Int32(1))
             if const_expr(_post):
                 raw_cco.cco_fusion_a2ag_drain(
-                    fx.Int64(dev_comm),
-                    fx.Int32(rank),
-                    fx.Int32(ws),
-                    fx.Int32(sdma_queues),
+                    dc=dev_comm, rank=rank, ws=ws, queues=sdma_queues
                 )
                 if const_expr(_timeline):
                     if t == fx.Int32(0):

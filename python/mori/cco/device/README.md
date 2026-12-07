@@ -21,6 +21,7 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
 | Question | File |
 |---|---|
 | What device ops exist / the C++ wrapper | `src/cco/device/cco_device_wrapper.cpp` |
+| The fused ops' protocol, the fusion hooks (keyword-only bindings, ABI version, candidate builds) | `src/cco/device/cco_fusion_hooks.hpp`, `python/mori/cco/device/fusion_abi.py`, `docs/fused-hooks.md` |
 | The shared ABI metadata | `python/mori/cco/device/ops.py` (`CCO_DEVICE_FUNCTIONS`) |
 | FlyDSL FFI objects | `python/mori/cco/device/flydsl/_bindings.py` |
 | Triton extern wrappers | `python/mori/ir/triton/cco/ops.py` |
@@ -165,7 +166,9 @@ torchrun --standalone --nproc_per_node=2 \
      compile-time constant `flags` folds to one instantiation; the Python
      handles always pass one. Prefer this for an axis with many combinations.
    SDMA wrappers go inside `#if BUILD_CCO_SDMA`. JIT re-compiles automatically —
-   the cache key includes the wrapper source and the cco headers.
+   the cache key includes `src/cco/device/` and the cco headers. A fusion hook
+   goes in `cco_fusion_hooks.hpp` instead, and is registered with its
+   parameter names (docs/fused-hooks.md, "Calling a hook").
 2. Add the scalar signature once to `CCO_DEVICE_FUNCTIONS` in `ops.py`. Give an
    SDMA op a `family` starting with `sdma_`: the bitcode tests use it to skip
    the op when BUILD_CCO_SDMA is off (the `#if` above is what drops the symbol).
