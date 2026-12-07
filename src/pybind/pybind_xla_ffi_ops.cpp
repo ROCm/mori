@@ -40,7 +40,25 @@
 #include "mori/utils/limits.hpp"
 #include "src/pybind/mori.hpp"
 #include "xla/ffi/api/c_api.h"
+#include "xla/ffi/api/collectives_api.h"
 #include "xla/ffi/api/ffi.h"
+
+// Some shipped jaxlib distributions include <xla/ffi/api/collectives_api.h> and
+// <xla/ffi/api/collectives_c_api.h> but not the small wrapper header
+// <xla/ffi/api/collectives_ffi.h>, which is the only place the user-facing
+// `Communicator`/`Collectives` structs are defined. Define them here (identical
+// to that header) when it is absent, so we only need collectives_api.h at build
+// time. The guard makes a later include of the real header a no-op.
+#ifndef XLA_FFI_API_COLLECTIVES_FFI_H_
+#define XLA_FFI_API_COLLECTIVES_FFI_H_
+namespace xla::ffi {
+struct Communicator : public internal::CommunicatorContextBase<internal::ErrorPolicy> {
+  using Base = internal::CommunicatorContextBase<internal::ErrorPolicy>;
+  using Base::Base;
+};
+struct Collectives : public internal::CollectivesExtensionBase<Communicator> {};
+}  // namespace xla::ffi
+#endif  // XLA_FFI_API_COLLECTIVES_FFI_H_
 
 namespace py = pybind11;
 
@@ -73,54 +91,19 @@ struct VecI32Hash {
 using HandleCacheMap =
     std::unordered_map<std::vector<int32_t>, std::unique_ptr<EpDispatchCombineHandle>, VecI32Hash>;
 
-struct HandleCacheSlot {
-  std::mutex mu;
-  HandleCacheMap map;
-};
-
+static HandleCacheMap& GetHandleCache() {
+  // instead hash on mori::shmem::ShmemStatesSingleton::GetInstance();
+  // which is already per-device
+  static std::array<HandleCacheMap, mori::kMaxGpusPerNode> metacache;
+  int id = 0;
 #ifdef MORI_MULTITHREAD_SUPPORT
-// SPMT: per-GPU cache slot. Each thread is bound to its own device, so each
-// gets its own (mu, map). This avoids a deadlock that would occur if a single
-// process-global mutex were held while calling the cross-PE Barrier() below —
-// thread A would hold the mutex during Barrier(), thread B would block on the
-// mutex and never reach its own Barrier(). In multi-process mode every process
-// sees its single GPU as device 0, so this collapses to slot[0].
-static std::array<HandleCacheSlot, mori::kMaxGpusPerNode> g_handle_cache_slots;
-
-static HandleCacheSlot& GetHandleCacheSlot() {
-  int id = -1;
   HIP_RUNTIME_CHECK(hipGetDevice(&id));
-  if (id < 0 || id >= mori::kMaxGpusPerNode) {
+  if (XLA_FFI_PREDICT_FALSE(id < 0 || id >= mori::kMaxGpusPerNode)) {
     throw std::runtime_error("EpHandleCache: hipGetDevice() out of range: " + std::to_string(id));
   }
-  return g_handle_cache_slots[static_cast<size_t>(id)];
-}
-
-// RAII helper: temporarily switch the calling thread to `target` and restore
-// the previous device on scope exit. Used in XLA FFI handlers so that
-// hipSetDevice does not leak out into XLA's worker-thread state.
-class ScopedDevice {
- public:
-  explicit ScopedDevice(int target) : saved_(-1), restore_(false) {
-    if (target < 0) return;
-    if (hipGetDevice(&saved_) != hipSuccess) return;
-    if (saved_ == target) return;  // nothing to do
-    if (hipSetDevice(target) == hipSuccess) restore_ = true;
-  }
-  ~ScopedDevice() {
-    if (restore_) (void)hipSetDevice(saved_);
-  }
-  ScopedDevice(const ScopedDevice&) = delete;
-  ScopedDevice& operator=(const ScopedDevice&) = delete;
-
- private:
-  int saved_;
-  bool restore_;
-};
-#else
-static HandleCacheSlot g_handle_cache_singleton;
-static HandleCacheSlot& GetHandleCacheSlot() { return g_handle_cache_singleton; }
 #endif
+  return metacache[id];
+}
 
 struct EpDispatchCombineState {
   static TypeId id;
@@ -335,21 +318,12 @@ ErrorOr<std::unique_ptr<EpDispatchCombineState>> EpDispatchCombineInstantiate(
   // (on cache miss) handle construction.
   auto cfg = EpDispatchCombineConfig::FromPackedI32Array(key.data(), key.size());
 
-#ifdef MORI_MULTITHREAD_SUPPORT
-  // SPMT: XLA FFI handlers run on framework worker threads where
-  // hipGetDevice() does NOT match the rank's device. Look up the device
-  // recorded at ShmemInit time and bind it on this thread (RAII-restored on
-  // exit so XLA's other state isn't disturbed) before any HIP call. This
-  // ensures GetHandleCacheSlot() and ShmemStatesSingleton::GetInstance()
-  // (both keyed by hipGetDevice()) hit the right slot.
-  ScopedDevice _dev_guard(mori::shmem::ShmemStatesSingleton::GetDeviceByRank(cfg.rank));
-#endif
-
-  auto& slot = GetHandleCacheSlot();
-  std::lock_guard<std::mutex> lock(slot.mu);
-  auto& entry = slot.map[key];
+  auto& cache = GetHandleCache();
+  auto& entry = cache[key];
   if (!entry) {
     auto* states = mori::shmem::ShmemStatesSingleton::GetInstance();
+
+    // this is where we crash!!
     states->CheckStatusValid();
     states->bootStates->bootNet->Barrier();
     // XPUT("EpDispatchCombineInstantiate: creating new handle for rank %d "
@@ -364,16 +338,46 @@ ErrorOr<std::unique_ptr<EpDispatchCombineState>> EpDispatchCombineInstantiate(
 XLA_FFI_DEFINE_HANDLER(EpDispatchCombineInstHandler, EpDispatchCombineInstantiate,
                        Ffi::BindInstantiate().Attrs());
 
-Error EpDispatchCombineImpl(hipStream_t stream, EpDispatchCombineState* state, Dictionary attrs,
-                            RemainingArgs args, RemainingRets rets) try {
+// Flattened-id replica group spanning all EP ranks (one group of
+// [0, world_size)). Used to request/get the XLA-owned MORI communicator.
+std::vector<std::vector<int64_t>> EpGroups(int world_size) {
+  std::vector<std::vector<int64_t>> groups(1);
+  groups[0].resize(world_size);
+  for (int i = 0; i < world_size; ++i) {
+    groups[0][i] = i;
+  }
+  return groups;
+}
+
+// Prepare stage: request the XLA-owned collective clique so the communicator
+// handle is available to GetCommunicator() in the execute stage. With
+// --xla_gpu_collectives_implementation=mori this clique is backed by a
+// mori::ccl::CollectivesFacade.
+Error EpDispatchCombinePrepare(EpDispatchCombineState* state, Communicator comm) {
+  return comm.RequestCommunicator(GroupMode::kFlattenedId,
+                                  EpGroups(state->handle->config.worldSize),
+                                  /*communication_id=*/0);
+}
+
+XLA_FFI_DEFINE_HANDLER(
+    EpDispatchCombinePrepareHandler, EpDispatchCombinePrepare,
+    Ffi::BindPrepare().Ctx<State<EpDispatchCombineState>>().Ctx<Extension<Collectives>>());
+
+Error EpDispatchCombineImpl(hipStream_t stream, EpDispatchCombineState* state, Communicator comm,
+                            Dictionary attrs, RemainingArgs args, RemainingRets rets) try {
   auto& h = *state->handle;
+  // Retrieve the XLA-owned communicator forwarded through the collectives FFI
+  // extension. With --xla_gpu_collectives_implementation=mori this handle is a
+  // mori::ccl::CollectivesFacade*; for now we only print the pointer.
+  auto comm_handle = comm.GetCommunicator(GroupMode::kFlattenedId, EpGroups(h.config.worldSize),
+                                          /*communication_id=*/0);
+  if (comm_handle.has_error()) {
+    XPUT("EP: GetCommunicator failed: %s", comm_handle.error().message().c_str());
+  } else {
+    XPUT("EP: MORI communicator (facade) ptr: %p", reinterpret_cast<void*>(*comm_handle));
+  }
   // XPUT("EpDispatchCombineImpl stream=%p rank=%d  attrs: %zu",
   //     stream, h.config.rank, attrs.size());
-#ifdef MORI_MULTITHREAD_SUPPORT
-  // SPMT: bind this thread to the rank's device for the duration of this
-  // FFI call (RAII-restored). See EpDispatchCombineInstantiate for rationale.
-  ScopedDevice _dev_guard(mori::shmem::ShmemStatesSingleton::GetDeviceByRank(h.config.rank));
-#endif
   if (attrs.contains("dispatch_op")) {
     return MoriDispatchImpl(stream, &h, attrs, args, rets);
   }
@@ -395,6 +399,7 @@ XLA_FFI_DEFINE_HANDLER(EpDispatchCombineHandler, EpDispatchCombineImpl,
                        Ffi::Bind()
                            .Ctx<PlatformStream<hipStream_t>>()
                            .Ctx<State<EpDispatchCombineState>>()
+                           .Ctx<Extension<Collectives>>()
                            .Attrs()
                            .RemainingArgs()
                            .RemainingRets());
@@ -426,20 +431,11 @@ void RegisterXLAFFIOps(py::module_& m) {
   m.def("mori_ep_handler", []() {
     py::dict d;
     d["instantiate"] = py::capsule(reinterpret_cast<void*>(EpDispatchCombineInstHandler));
+    d["prepare"] = py::capsule(reinterpret_cast<void*>(EpDispatchCombinePrepareHandler));
     d["execute"] = py::capsule(reinterpret_cast<void*>(EpDispatchCombineHandler));
     return d;
   });
   m.def("preload_kernels", []() { mori::moe::KernelRegistry::Instance().AutoLoad(); });
-  m.def("clear_ep_handle_cache", []() {
-    // Clear only the calling thread's slot. Under SPMT, each thread is
-    // bound to its own GPU and owns one slot; clearing all slots from one
-    // thread would invoke ~EpDispatchCombineHandle on OTHER GPUs' handles
-    // while the calling thread's hipDevice is still set to its own GPU,
-    // and ShmemFree would then look up addresses in the wrong VA manager.
-    auto& slot = GetHandleCacheSlot();
-    std::lock_guard<std::mutex> lock(slot.mu);
-    slot.map.clear();
-  });
+  m.def("clear_ep_handle_cache", []() { GetHandleCache().clear(); });
 }
-
 }  // namespace mori
