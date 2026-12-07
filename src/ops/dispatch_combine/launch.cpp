@@ -443,22 +443,23 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
   // Replay the routing cached in the handle (dispDestTokIdMap / dispTokIdToSrcTokId) by the
   // most recent cache-routing dispatch, scattering to identical recv slots.
   args.replayMode = replay_mode;
-  // When the caller supplies the dest-slot map as data (routing snapshot captured by the forward
-  // dispatch), replay from it directly instead of the handle's cached copy.
-  if (replay_mode && replay_dest_map != nullptr) {
-    args.dispDestTokIdMap = replay_dest_map;
+  // When the caller supplies the dest-slot map as data, replay from it directly
+  // instead of the handle's cached copy.
+  if (replay_mode) {
+    if (replay_dest_map != nullptr) {
+      args.dispDestTokIdMap = replay_dest_map;
+    }
+    if (replay_total_recv != nullptr) {
+      args.totalRecvTokenNum = replay_total_recv;
+    }
+    if (replay_inter_node_dest_map != nullptr) {
+      args.interNodeDispDestTokIdMap = replay_inter_node_dest_map;
+    }
+    if (replay_inter_node_send_map != nullptr) {
+      args.interNodeDispSendMap = replay_inter_node_send_map;
+    }
   }
-  if (replay_mode && replay_total_recv != nullptr) {
-    args.totalRecvTokenNum = replay_total_recv;
-  }
-  // InterNodeV1 routing also lives in these two maps; redirect them to the caller-owned snapshots
-  // when replaying (null for IntraNode, which leaves the handle's buffers in place).
-  if (replay_mode && replay_inter_node_dest_map != nullptr) {
-    args.interNodeDispDestTokIdMap = replay_inter_node_dest_map;
-  }
-  if (replay_mode && replay_inter_node_send_map != nullptr) {
-    args.interNodeDispSendMap = replay_inter_node_send_map;
-  }
+
   if (hidden_dim > 0) {
     args.config.hiddenDim = hidden_dim;
     handle.curHiddenDim = hidden_dim;
@@ -544,8 +545,6 @@ void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, 
     args.dispTokIdToSrcTokIdLocal =
         (routing_src_map != nullptr) ? routing_src_map
                                      : handle.dispTokIdToSrcTokIdMemObj->template GetAs<index_t*>();
-    // InterNodeV1 combine also reads these two maps; redirect to the caller-owned snapshots when
-    // provided (null for IntraNode).
     if (routing_inter_node_dest_map != nullptr) {
       args.interNodeDispDestTokIdMap = routing_inter_node_dest_map;
     }
