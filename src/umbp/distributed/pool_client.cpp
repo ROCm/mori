@@ -4988,8 +4988,15 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
       }
       slot_bytes += units[candidates[c]].object_size;
     }
+    // On the caller's NUMA node, as RangedArenaFor picks the arena: the caller's
+    // buffer is filled from the slot, and the slot's node is where the peer
+    // writes it.
+    const RangeFetchUnit& unit = units[candidates[c]];
+    const int node = unit.packed.empty()
+                         ? -1
+                         : SourceNumaHint(unit.packed.front().user, unit.packed.front().size);
     wanted.push_back(candidates[c]);
-    requests.push_back(AllocateRequest{candidate_keys[c], units[candidates[c]].object_size});
+    requests.push_back(AllocateRequest{candidate_keys[c], unit.object_size, node});
   }
   if (requests.empty()) return leftover;
 

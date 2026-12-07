@@ -29,6 +29,7 @@
 // RDMA device contexts as one process is given on some NICs.
 
 #include <gtest/gtest.h>
+#include <hip/hip_runtime_api.h>
 
 #include <algorithm>
 #include <atomic>
@@ -39,6 +40,7 @@
 #include <thread>
 #include <vector>
 
+#include "mori/application/utils/cpu_affinity.hpp"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/master/master_server.h"
@@ -98,10 +100,11 @@ class RangedLocalityTest : public ::testing::Test {
   }
 
   // Owned by the fixture, so every client outlives the case that made it.
+  // With `numa_nodes`, the medium is one buffer of `capacity` on each.
   PoolClient* MakeNode(const std::string& node_id, size_t capacity, RangedLocality locality,
                        bool locality_prefetch = true, bool single_flight = true,
                        uint32_t single_flight_wait_ms = 30000, double evict_high = 0.95,
-                       double evict_low = 0.9) {
+                       double evict_low = 0.9, const std::vector<int>& numa_nodes = {}) {
     nodes_.push_back(std::make_unique<Node>());
     Node* node = nodes_.back().get();
     PoolClientConfig cfg;
@@ -114,6 +117,10 @@ class RangedLocalityTest : public ::testing::Test {
     cfg.dram_page_size = kPageSize;
     cfg.staging_buffer_size = 1024;
     cfg.dram.buffer_sizes = {capacity};
+    if (!numa_nodes.empty()) {
+      cfg.dram.buffer_sizes.assign(numa_nodes.size(), capacity);
+      cfg.dram.numa_nodes = numa_nodes;
+    }
     cfg.ranged_get_scratch = {{node->get_scratch.data(), node->get_scratch.size()}};
     cfg.ranged_put_scratch = {{node->put_scratch.data(), node->put_scratch.size()}};
     cfg.cache_remote_fetches = false;
@@ -454,6 +461,51 @@ TEST_F(RangedLocalityTest, OffTakesNoSlotWithoutRoom) {
   auto* medium = reader->Backends().Get(reader->Medium());
   EXPECT_FALSE(medium->BatchContains({key}).front());
   for (bool kept : medium->BatchContains(own)) EXPECT_TRUE(kept);
+}
+
+// A whole read's slot is on the caller's NUMA node, as the arena is: read into
+// the last GPU, the copy is in that GPU's node's buffer, though the other
+// node's is as empty.
+TEST_F(RangedLocalityTest, SlotIsOnTheCallersNumaNode) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices < 1) GTEST_SKIP() << "no GPU";
+  int first_node = -1;
+  int last_node = -1;
+  mori::application::detail::GpuLocalCpuList(0, first_node);
+  mori::application::detail::GpuLocalCpuList(devices - 1, last_node);
+  if (first_node < 0 || last_node < 0 || first_node == last_node) {
+    GTEST_SKIP() << "needs GPUs on two NUMA nodes";
+  }
+  PoolClient* reader = MakeNode("locality-numa", kReaderCapacity, RangedLocality::kFreeOnly,
+                                /*locality_prefetch=*/true, /*single_flight=*/true,
+                                /*single_flight_wait_ms=*/30000, /*evict_high=*/0.95,
+                                /*evict_low=*/0.9, {first_node, last_node});
+  const std::string key = "locality-numa-remote";
+  const auto object = MakeObject(61);
+  PutOnTarget(key, object);
+  Publish(reader, {key});
+
+  int previous = 0;
+  ASSERT_EQ(hipGetDevice(&previous), hipSuccess);
+  ASSERT_EQ(hipSetDevice(devices - 1), hipSuccess);
+  void* gpu = nullptr;
+  const hipError_t malloc_rc = hipMalloc(&gpu, kObjectSize);
+  ASSERT_EQ(hipSetDevice(previous), hipSuccess);
+  ASSERT_EQ(malloc_rc, hipSuccess);
+  struct Release {
+    void* ptr;
+    ~Release() { (void)hipFree(ptr); }
+  } release{gpu};
+
+  ASSERT_EQ(reader->BatchGetRanges({key}, {{gpu}}, {{kObjectSize}}, {{0}}),
+            std::vector<bool>({true}));
+  std::vector<char> actual(kObjectSize);
+  ASSERT_EQ(hipMemcpy(actual.data(), gpu, kObjectSize, hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(actual, object);
+  const auto resolved =
+      reader->Backends().Get(reader->Medium())->BatchResolve({key}, false).front();
+  ASSERT_TRUE(resolved.found);
+  for (const auto& page : resolved.pages) EXPECT_EQ(page.buffer_index, 1u);
 }
 
 }  // namespace
