@@ -53,8 +53,8 @@ def communicator_and_backend(monkeypatch):
 @pytest.mark.parametrize(
     ("kwargs", "expected_type", "expected_uncached"),
     [
-        ({}, 0, True),
-        ({"cached": None}, 0, True),
+        ({}, None, True),
+        ({"cached": None}, None, True),
         ({"cached": True}, 1, False),
         ({"cached": False}, 2, True),
         ({"cached": False}, 2, False),
@@ -65,6 +65,7 @@ def test_alloc_mem_dispatch_and_cleanup(
     communicator_and_backend, kwargs, expected_type, expected_uncached, explicit_close
 ):
     communicator, backend = communicator_and_backend
+    backend.mem_alloc = Mock(return_value=0x2000)
     backend.mem_alloc_ex = Mock(return_value=0x2000)
     backend.mem_is_uncached = Mock(return_value=expected_uncached)
     backend.mem_free = Mock()
@@ -75,7 +76,12 @@ def test_alloc_mem_dispatch_and_cleanup(
 
     mem = comm.alloc_mem(size, **kwargs)
 
-    backend.mem_alloc_ex.assert_called_once_with(raw, size, expected_type)
+    if expected_type is None:
+        backend.mem_alloc.assert_called_once_with(raw, size)
+        backend.mem_alloc_ex.assert_not_called()
+    else:
+        backend.mem_alloc.assert_not_called()
+        backend.mem_alloc_ex.assert_called_once_with(raw, size, expected_type)
     assert mem.ptr == 0x2000
     assert mem.size == size
     assert mem.uncached is expected_uncached

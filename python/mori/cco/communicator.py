@@ -156,12 +156,10 @@ class AllocatedMemory(CCOResource):
         super().__init__(comm)
         self._size = size
         if cached is None:
-            mem_type = _cco.MEM_DEFAULT
-        elif cached:
-            mem_type = _cco.MEM_CACHED
+            self._ptr = _cco.mem_alloc(comm._raw, size)
         else:
-            mem_type = _cco.MEM_UNCACHED
-        self._ptr = _cco.mem_alloc_ex(comm._raw, size, mem_type)
+            mem_type = _cco.MEM_CACHED if cached else _cco.MEM_UNCACHED
+            self._ptr = _cco.mem_alloc_ex(comm._raw, size, mem_type)
 
     def _deallocate(self) -> None:
         if self._ptr:

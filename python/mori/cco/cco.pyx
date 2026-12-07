@@ -298,17 +298,23 @@ def comm_destroy(Comm comm):
 
 
 def window_uncached():
-    """True if cco windows are allocated uncached (device stores bypass L2)."""
+    """True if default cco allocations (ccoMemAlloc / CCO_MEM_DEFAULT) are uncached.
+
+    Only describes default allocations; use mem_is_uncached(comm, ptr) or
+    AllocatedMemory.uncached for a specific allocation.
+    """
     return bool(ccoWindowUncached())
 
 
-def mem_alloc(Comm comm, size_t size):
+def mem_alloc(Comm comm not None, size_t size):
     """
     Allocate symmetric GPU memory.  Returns the local pointer as intptr_t.
     The allocation is P2P-accessible by all LSA peers after window_register().
     """
     cdef void* ptr = NULL
     cdef int ret
+    if comm._ptr == NULL:
+        raise RuntimeError("Cannot allocate memory on an uninitialized or destroyed communicator")
     with nogil:
         ret = ccoMemAlloc(comm._ptr, size, &ptr)
     if ret != 0:
