@@ -164,6 +164,34 @@ def main():
         ts.sort()
         return ts[len(ts) // 2]
 
+    def kiwi_style_time(n, iters=50, warmup=10):
+        """bench_kiwi_dispatch_combine.py's method: dispatch and combine captured as separate
+        graphs, replayed back to back every iteration; per-rank medians."""
+        dg, cg = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+        with torch.cuda.graph(dg):
+            launch_dispatch(n)
+        with torch.cuda.graph(cg):
+            launch_combine()
+        torch.cuda.synchronize()
+        for _ in range(warmup):
+            dg.replay()
+            cg.replay()
+        torch.cuda.synchronize()
+        starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+        mids = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+        ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+        dist.barrier()
+        for i in range(iters):
+            starts[i].record()
+            dg.replay()
+            mids[i].record()
+            cg.replay()
+            ends[i].record()
+        torch.cuda.synchronize()
+        d = sorted(s.elapsed_time(m) * 1000.0 for s, m in zip(starts, mids))
+        c = sorted(m.elapsed_time(e) * 1000.0 for m, e in zip(mids, ends))
+        return d[len(d) // 2], c[len(c) // 2]
+
     for n in [int(c) for c in args.num_tokens.split(",")]:
         comb_round.copy_(disp_round)
         torch.cuda.synchronize()
@@ -200,6 +228,17 @@ def main():
         torch.cuda.synchronize()
         dist.barrier()
         t_pair = graph_time(n, True)
+        comb_round.copy_(disp_round)
+        torch.cuda.synchronize()
+        dist.barrier()
+        kd, kc = kiwi_style_time(n)
+        kiwi = [None] * world
+        dist.all_gather_object(kiwi, (kd, kc))
+        if rank == 0:
+            kd_avg = sum(k[0] for k in kiwi) / world
+            kc_avg = sum(k[1] for k in kiwi) / world
+            print(f"flat tokens={n:<3} KIWI-style timing: dispatch {kd_avg:6.2f} us  combine "
+                  f"{kc_avg:6.2f} us  total {kd_avg + kc_avg:6.2f} us", flush=True)
         got = [None] * world
         dist.all_gather_object(got, (t_disp, t_pair))
         if rank == 0:
