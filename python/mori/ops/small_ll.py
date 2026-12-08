@@ -105,6 +105,10 @@ class SmallLLEpOp:
         torch.cuda.synchronize()
         self._small = False
         self._n = 0
+        if rank == 0:
+            print(f"[mori] SmallLLEpOp active: up to {self.T} tokens/rank on the small-token kernels, "
+                  f"{type(fallback).__name__} above (world {world_size}, hidden {hidden_dim}, "
+                  f"{data_type}, scale_dim {scale_dim})", flush=True)
 
     def __getattr__(self, name):
         # Everything else (buffers, config, helpers) comes from the fallback op.
