@@ -54,6 +54,12 @@ target_include_directories(test_topology_pci PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(test_topology_pci PRIVATE mori_application gtest_main)
 add_test(NAME topology_pci COMMAND test_topology_pci)
 
+# The process topology shared by Context, MORI-IO and EP (needs a GPU; skips without).
+add_executable(test_process_topology application/test_process_topology.cpp)
+target_include_directories(test_process_topology PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_process_topology PRIVATE mori_application gtest_main hip::host)
+add_test(NAME process_topology COMMAND test_process_topology)
+
 add_executable(test_transport_tcp application/test_transport_tcp.cpp)
 
 target_include_directories(test_transport_tcp

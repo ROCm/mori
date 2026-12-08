@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "mori/cco/cco.hpp"
+#include "mori/opt/topology/group_view.hpp"
 #include "src/m2n/executor/device_types.hpp"
 #include "src/m2n/executor/schedule.hpp"
 #include "src/m2n/planner/layout.hpp"
@@ -99,11 +100,17 @@ class Plan {
   // Bytes this rank sends and receives per execution.
   uint64_t sendBytes() const { return sendBytes_; }
   uint64_t recvBytes() const { return recvBytes_; }
+  // The group view and topology epoch it was planned under; Bind refuses it once the
+  // communicator's epoch moves on.
+  uint64_t groupFingerprint() const { return groupFingerprint_; }
+  uint64_t topologyEpoch() const { return topologyEpoch_; }
 
  private:
   friend class Communicator;
   const Communicator* comm_ = nullptr;
   uint64_t commSerial_ = 0;  // the attach it belongs to (a later one may reuse the address)
+  uint64_t groupFingerprint_ = 0;
+  uint64_t topologyEpoch_ = 0;
   std::vector<planner::ReshardEntry> set_;
   std::shared_ptr<const executor::ScheduleTemplate> tmpl_;
   executor::ScheduleParams params_;  // how each stream moves (ChooseScheduleParams)
@@ -162,6 +169,8 @@ class Communicator {
   int rank() const { return rank_; }
   int worldSize() const { return worldSize_; }
   const executor::WindowLayout& layout() const { return lay_; }
+  // What every rank agreed on at attach: LSA domains, the NIC map, the planning digest.
+  const opt::GroupView& groupView() const { return view_; }
 
   struct Entry {
     DistTensor src;
@@ -215,8 +224,9 @@ class Communicator {
   uintptr_t lastTable_ = 0;
   size_t lastTableBytes_ = 0;
 
+  opt::GroupView view_;
   planner::PlanCache<planner::SetGeometry> geometries_{64};
-  planner::PlanOptions options_;
+  planner::PlanOptions options_;   // ranks per node and NIC map from view_
   planner::BalanceState balance_;  // ungrouped calls balance as a sequence
   // Grouped calls and prepared plans: this rank's streams per set (by geometry key), and
   // the last grouped set.

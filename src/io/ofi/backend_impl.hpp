@@ -152,6 +152,7 @@ class OfiManager {
   std::vector<OfiNic> nics_;
   std::unordered_map<std::string, uint32_t> domainToNic_;  // domainName → index
   bool hmemEnabled_{false};
+  // Only when this manager injected fabric NICs; otherwise the process topology.
   std::unique_ptr<application::TopoSystem> topo_;
 
   // Single background thread owns all CQ reads; op threads only submit and wait.

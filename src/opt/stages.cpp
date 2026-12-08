@@ -21,6 +21,8 @@
 // SOFTWARE.
 #include "mori/opt/stages.hpp"
 
+#include "mori/opt/hash.hpp"
+
 namespace mori::opt {
 
 const char* StageName(Stage stage) {
@@ -45,35 +47,15 @@ const char* StageName(Stage stage) {
   return "unknown stage";
 }
 
-namespace {
-
-// FNV-1a over each value's eight little-endian bytes, so the tag depends on the
-// values alone, not on struct padding or the host's byte order.
-constexpr uint64_t kFnvOffset = 0xCBF29CE484222325ull;
-constexpr uint64_t kFnvPrime = 0x100000001B3ull;
-
-void Mix(uint64_t* h, uint64_t v) {
-  for (int i = 0; i < 8; ++i) {
-    *h ^= (v >> (8 * i)) & 0xFF;
-    *h *= kFnvPrime;
-  }
-}
-
-}  // namespace
-
 uint64_t ContextTag(const PlanContext& c) {
-  uint64_t h = kFnvOffset;
-  for (const char* p = "mori-opt-plan-context-v1"; *p; ++p) {
-    h ^= static_cast<unsigned char>(*p);
-    h *= kFnvPrime;
-  }
-  Mix(&h, static_cast<uint64_t>(static_cast<int64_t>(c.commSize)));
-  Mix(&h, c.commEpoch);
-  Mix(&h, c.topologyFingerprint);
-  Mix(&h, c.profileVersion);
-  Mix(&h, c.policyVersion);
-  Mix(&h, c.plannerVersion);
-  return h;
+  return Hasher("mori-opt-plan-context-v1")
+      .Add(static_cast<uint64_t>(static_cast<int64_t>(c.commSize)))
+      .Add(c.commEpoch)
+      .Add(c.topologyFingerprint)
+      .Add(c.profileVersion)
+      .Add(c.policyVersion)
+      .Add(c.plannerVersion)
+      .value();
 }
 
 }  // namespace mori::opt

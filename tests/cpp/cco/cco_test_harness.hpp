@@ -109,6 +109,14 @@ static inline int ccoTestForkMode(int nranks, const char* name, const char* uidP
     if (pid == 0) {
       // Line-buffered, so output survives _exit, traps and kills when piped.
       setvbuf(stdout, nullptr, _IOLBF, 0);
+      // CCO_TEST_ONE_VISIBLE_GPU=1: each rank sees only its own GPU, as Ray workers and
+      // per-GPU containers do, so its only HIP ordinal is 0 (tests bind rank % devices).
+      // Set before this process makes any HIP call.
+      if (const char* one = getenv("CCO_TEST_ONE_VISIBLE_GPU"); one && !strcmp(one, "1")) {
+        char visible[16];
+        snprintf(visible, sizeof(visible), "%d", r);
+        setenv("HIP_VISIBLE_DEVICES", visible, /*overwrite=*/1);
+      }
       mori::cco::ccoUniqueId childUid;
       while (!ccoTestReadFile(uidPath, &childUid, sizeof(childUid))) {
         usleep(10000);

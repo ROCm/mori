@@ -241,8 +241,6 @@ class Context {
   bool sdmaSetupDone{false};
   int sdmaChannels_{0};
 
-  std::unique_ptr<TopoSystem> topo{nullptr};
-
   int savedPortId{-1};
   RdmaEndpointConfig savedEpConfig;
 };

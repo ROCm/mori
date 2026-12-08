@@ -27,8 +27,8 @@
 namespace mori::opt {
 
 // The same shape as the M2N planner's Status, so planner mechanisms can move here
-// without changing their callers.
-enum class StatusCode { kOk = 0, kInvalidArgument, kUnsupported };
+// without changing their callers. kUnavailable: a transport failed (agreement).
+enum class StatusCode { kOk = 0, kInvalidArgument, kUnsupported, kUnavailable };
 
 struct Status {
   StatusCode code = StatusCode::kOk;
@@ -42,6 +42,9 @@ struct Status {
   }
   static Status Unsupported(std::string message) {
     return {StatusCode::kUnsupported, std::move(message)};
+  }
+  static Status Unavailable(std::string message) {
+    return {StatusCode::kUnavailable, std::move(message)};
   }
 };
 

@@ -37,6 +37,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "mori/application/topology/process_topology.hpp"
 #include "mori/application/topology/topology.hpp"
 #include "mori/application/transport/tcp/tcp.hpp"
 #include "mori/application/utils/check.hpp"
@@ -220,7 +221,6 @@ class RdmaManager {
   // Per peer, the number of fences so far: see RemoteMemoryEpoch. Guarded by `mu`.
   std::unordered_map<EngineKey, uint64_t> remoteMemoryEpochs_;
 
-  std::unique_ptr<application::TopoSystem> topo{nullptr};
   std::atomic<uint32_t> roundRobinCounter{0};
 
   // Self-synchronizing, so not guarded by `mu`; its writer threads join first.

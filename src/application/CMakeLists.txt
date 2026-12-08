@@ -77,6 +77,7 @@ list(
   topology/net.cpp
   topology/node.cpp
   topology/pci.cpp
+  topology/process_topology.cpp
   topology/system.cpp
   transport/rdma/proxy/proxy_thread.cpp)
 
