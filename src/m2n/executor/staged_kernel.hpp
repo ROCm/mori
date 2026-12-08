@@ -67,6 +67,7 @@ struct KernelArgs {
   const PairDesc* pairs;  // StagedKernel's tables; the inline kernel's are in its arguments
   const SegDesc* segs;
   uint32_t segOffset;               // where the SegDesc array starts in an InlineTable
+  uint32_t gdaAtomicSignals;        // across the NIC: ready and credit as atomic adds (Send)
   const mori::cco::ccoDevComm* dc;  // SDMA: the device communicator, in device memory
   uint64_t timeoutTicks;            // wall_clock64 ticks
   int* abortFlag;
@@ -164,6 +165,13 @@ __device__ inline uint64_t WaitAtLeast(const uint64_t* counter, uint64_t target,
 // kGda: the call has peers through the NIC; a block whose pair has p.gda set packs into
 // its send slot and puts it with the GDA QP of context `ch`. Thread 0 keeps, per slot, the
 // request of the put that last read it, and waits on it before the slot is packed again.
+// The peer's ready count for the slot follows the chunk as an RDMA WRITE of the count, on
+// the same QP (its responder places the two in order), not as an atomic add: each counter
+// has one writer and only grows. An ionic NIC sending at line rate refused the atomic adds
+// aimed at it ("out of buffer" RNR NAKs, whatever the RNR timer) until the requester's
+// retries ran out and the QP failed: every run at 8 channels, some at 4, none with writes.
+// With relaxed ordering (a.gdaAtomicSignals) a write could land before the chunk, so the
+// adds stay.
 template <bool kChecksum, bool kSdma, bool kGda>
 __device__ inline bool Send(const KernelArgs& a, const PairView& p, const SegDesc* segs, int ch) {
   __shared__ uint64_t sStop;
@@ -232,10 +240,18 @@ __device__ inline bool Send(const KernelArgs& a, const PairView& p, const SegDes
       if (gda) {
         if constexpr (kGda) {
           mori::cco::ccoGda<CCO_GDA_BUILD_PROVIDER> nic{*a.dc, ch};
-          nic.template put<mori::cco::CCO_TEAM_WORLD>(
-              p.peer, a.win, L.SlotOffset(a.rank, ch, slot), a.win,
-              L.SendSlotOffset(p.peer, ch, slot), kSlotHeaderBytes + (hi - lo),
-              mori::cco::ccoGda_WindowSignalAdd{a.win, L.ReadyOffset(a.rank, ch, slot), 1});
+          const size_t dst = L.SlotOffset(a.rank, ch, slot);
+          const size_t src = L.SendSlotOffset(p.peer, ch, slot);
+          const size_t ready = L.ReadyOffset(a.rank, ch, slot);
+          if (a.gdaAtomicSignals) {
+            nic.template put<mori::cco::CCO_TEAM_WORLD>(
+                p.peer, a.win, dst, a.win, src, kSlotHeaderBytes + (hi - lo),
+                mori::cco::ccoGda_WindowSignalAdd{a.win, ready, 1});
+          } else {
+            nic.template put<mori::cco::CCO_TEAM_WORLD>(p.peer, a.win, dst, a.win, src,
+                                                        kSlotHeaderBytes + (hi - lo));
+            nic.template putValue<mori::cco::CCO_TEAM_WORLD>(p.peer, a.win, ready, round + 1);
+          }
           nic.template flushAsync<mori::cco::CCO_TEAM_WORLD>(p.peer, &sPut[slot],
                                                              mori::cco::ccoCoopThread{});
           sPutLive[slot] = 1;
@@ -268,8 +284,9 @@ __device__ inline bool Send(const KernelArgs& a, const PairView& p, const SegDes
 // kSdma: the ready count is the engine's signal for (peer, queue ch), which counts the
 // peer's chunks on that channel since attach: the signal pool belongs to this attach's
 // device communicator and starts at zero.
-// kGda: a block whose pair has p.gda set waits on the ready counter the sender's put adds
-// to, and returns the credit with a signal through the NIC.
+// kGda: a block whose pair has p.gda set waits on the ready count the sender writes after
+// the chunk, and returns the credit through the NIC the same way, as a write of its count
+// (atomic adds under relaxed ordering; see Send).
 template <bool kChecksum, bool kSdma, bool kGda>
 __device__ inline bool Recv(const KernelArgs& a, const PairView& p, const SegDesc* segs, int ch) {
   __shared__ uint64_t sStop;
@@ -353,9 +370,14 @@ __device__ inline bool Recv(const KernelArgs& a, const PairView& p, const SegDes
       if (kGda && p.gda) {
         if constexpr (kGda) {
           mori::cco::ccoGda<CCO_GDA_BUILD_PROVIDER> nic{*a.dc, ch};
-          nic.template signal<mori::cco::CCO_TEAM_WORLD>(
-              p.peer, mori::cco::ccoGda_WindowSignalAdd{a.win, L.CreditOffset(a.rank, ch, slot), 1},
-              mori::cco::ccoCoopThread{});
+          const size_t credit = L.CreditOffset(a.rank, ch, slot);
+          if (a.gdaAtomicSignals) {
+            nic.template signal<mori::cco::CCO_TEAM_WORLD>(
+                p.peer, mori::cco::ccoGda_WindowSignalAdd{a.win, credit, 1},
+                mori::cco::ccoCoopThread{});
+          } else {
+            nic.template putValue<mori::cco::CCO_TEAM_WORLD>(p.peer, a.win, credit, round + 1);
+          }
         }
       } else {
         uint64_t* credit = static_cast<uint64_t*>(

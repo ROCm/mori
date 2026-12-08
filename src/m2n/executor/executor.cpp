@@ -96,6 +96,7 @@ uint64_t RoundUp(uint64_t x, uint64_t to) { return (x + to - 1) / to * to; }
 namespace executor {
 // In comm_layout.cpp, plain C++: ccoComm is an incomplete type in HIP translation units.
 void CommNodeLayout(const mori::cco::ccoComm* comm, int* lsaSize, int* nodeStart);
+bool WindowsRelaxedOrdered();
 }  // namespace executor
 
 namespace {
@@ -212,6 +213,9 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize, c
   }
   c->gdaReady_ =
       c->dc_.gdaConnType != mori::cco::CCO_GDA_CONNECTION_NONE && c->dc_.ibgda.numQpPerPe > 0;
+  // Across the NIC the ready and credit counts are RDMA WRITEs of the count (staged_kernel.hpp),
+  // which relaxed ordering could let land before the chunk they follow.
+  c->gdaAtomicSignals_ = executor::WindowsRelaxedOrdered();
   // A refusal below is the same on every rank (queue counts and connections are the
   // communicator's), so every rank undoes its collective setup alike, once no peer is
   // still inside ccoDevCommCreate (opening this rank's signal pool, say): a rank that
@@ -438,6 +442,7 @@ executor::KernelArgs Communicator::BaseArgs() const {
   a.abortFlag = abortFlag_;
   a.status = status_;
   a.dc = dcDev_;
+  a.gdaAtomicSignals = gdaAtomicSignals_ ? 1u : 0u;
   a.seq = seqDev_;
   a.done = doneDev_;
   a.trace = nullptr;

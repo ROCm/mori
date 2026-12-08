@@ -20,9 +20,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// The node layout of a CCO communicator. ccoComm is opaque to HIP translation units such
-// as executor.cpp, so this one is built as plain C++; Attach needs the layout before it
-// registers its window, which comes before the device communicator that also carries it.
+// What Attach needs from headers HIP translation units such as executor.cpp cannot use, so
+// this one is built as plain C++: the node layout of a CCO communicator (ccoComm is opaque
+// there), needed before the window is registered, which comes before the device communicator
+// that also carries it; and whether mori registers windows with relaxed ordering.
+#include "mori/application/transport/rdma/rdma.hpp"
 #include "mori/cco/cco.hpp"
 
 namespace mori::m2n::executor {
@@ -31,5 +33,8 @@ void CommNodeLayout(const mori::cco::ccoComm* comm, int* lsaSize, int* nodeStart
   *lsaSize = comm->lsaSize;
   *nodeStart = comm->myNodeStart;
 }
+
+// The check the window registrations make (MORI_IB_ENABLE_RELAXED_ORDERING=1).
+bool WindowsRelaxedOrdered() { return mori::application::MaybeAddRelaxedOrderingFlag(0) != 0; }
 
 }  // namespace mori::m2n::executor

@@ -197,6 +197,9 @@ class Communicator {
   mori::cco::ccoDevComm dc_{};
   mori::cco::ccoDevComm* dcDev_ = nullptr;  // dc_ in device memory, for SDMA and GDA
   bool gdaReady_ = false;                   // the DevComm has GDA QPs
+  // The window is registered with relaxed ordering (MORI_IB_ENABLE_RELAXED_ORDERING=1): the
+  // ready and credit counts across the NIC are then atomic adds, not writes.
+  bool gdaAtomicSignals_ = false;
   bool attached_ = false;
   int numCus_ = 0;
   uint64_t ticksPerMs_ = 100000;
