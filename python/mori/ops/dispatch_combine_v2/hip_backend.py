@@ -173,11 +173,11 @@ _FP8_TUNING_DTYPES = (torch.float8_e4m3fnuz, torch.float8_e4m3fn)
 #
 # Keyed on the model (mori.ops.utils.detect_model, i.e. the PCI device id), not
 # the arch: MI300X, MI325X and MI308X are all gfx942, and only MI308X is short of
-# engines. Its peer links share three usable xGMI engines {2,4,6} of 8 queues
-# each, and ROCr's own blit queues take part of that, so three is what a pair
-# fits -- asking for eight on 8xMI308X runs out of queue slots and anvil fails
-# the init; with three the AsyncLL suite passes there. Capping all of gfx942
-# would have held MI300X and MI325X, which have the full set, to three as well.
+# engines. Its peer links share the even xGMI engines {2,4,6}, so three is what
+# a pair fits -- asking for eight on 8xMI308X runs out of queue slots and the comm
+# ends up with no SDMA queues; with three the AsyncLL suite passes there. Capping all
+# of gfx942 would have held MI300X and MI325X, which have the full set, to three
+# as well.
 _ASYNCLL_SDMA_QUEUE_CAP = {"mi308x": 3}
 
 # Per device: how many live AsyncLL ops use each SDMA queue offset.
@@ -813,10 +813,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             # The count is a PERFORMANCE knob, not a correctness one, but asking
             # for more than a pair can hold fails the init rather than degrading:
             # once every usable engine is out of KFD queue slots, anvil throws
-            # "SDMA queue exhausted" and ccoDevCommCreate fails on every rank. On
-            # 8xMI308X, 8 queues per pair does not fit -- its peer links share
-            # the even xGMI engines {2,4,6} and ROCr's own blit queues take part
-            # of that, so three is what fits. With <= 3 the whole AsyncLL suite
+            # "SDMA queue exhausted", cco leaves every rank with no SDMA queues,
+            # and the sdma_num_queue check below fails. On 8xMI308X, 8 queues per
+            # pair does not fit -- its peer links share the even xGMI engines
+            # {2,4,6}, so three is what fits. With <= 3 the whole AsyncLL suite
             # passes there, which is why this clamps up front.
             requirements.sdma_queue_count = _asyncll_sdma_queues(
                 _gpu.detect_model(), cfg.gpu_per_node
@@ -871,8 +871,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 raise ValueError(
                     "async_ll_transport='sdma' but this communicator has no SDMA "
                     "queues (mori built with BUILD_CCO_SDMA=OFF, MORI_ENABLE_SDMA "
-                    "unset, or a rank has no queue for an LSA peer -- the log above "
-                    "says which); every transfer would be a no-op and the receiver "
+                    "unset, no SDMA engine with a free queue slot, or a rank with no "
+                    "queue for an LSA peer -- the log above says which); every "
+                    "transfer would be a no-op and the receiver "
                     "would wait forever. Use async_ll_transport='lsa', which needs "
                     "no engine, or fix the SDMA setup"
                 )

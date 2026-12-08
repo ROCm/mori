@@ -21,15 +21,15 @@
 // SOFTWARE.
 
 // Host-only tests of anvil's SDMA engine plan. The oracle is AnvilLib::connect()
-// as it was before the plan: KFD's mask, the OAM table for a 14-engine mask, and
-// the MI308X fold with per-link balancing.
+// as it was before the plan: KFD's mask, the OAM table for a 14-engine mask, a single
+// engine's odd sibling for the odd channels where a kernel can ring it, and the
+// MI308X fold with per-link balancing.
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
 #include <functional>
-#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -49,13 +49,14 @@ using anvil::plan::SourcePlan;
 using Channels = std::map<int, std::vector<uint32_t>>;  // dst -> engine of each channel
 using MaskFn = std::function<uint32_t(int src, int dst)>;
 using OamFn = std::function<std::optional<uint32_t>(int src, int dst)>;
+using CreateFn = std::function<bool(uint32_t engine)>;  // whether a queue is created there
 
-const NodeCaps kMi300x{Arch::Gfx9Xgmi, 2, 14, 8};  // also MI325X, MI355X
-const NodeCaps kMi308x{Arch::Gfx9Xgmi, 2, 6, 8};
-const NodeCaps kDpx{Arch::Gfx9Xgmi, 2, 6, 8};
-const NodeCaps kQpx{Arch::Gfx9Xgmi, 2, 2, 8};
-const NodeCaps kCpx{Arch::Gfx9Xgmi, 2, 0, 8};
-const NodeCaps kGfx1250{Arch::Gfx125x, 16, 0, 6};
+const NodeCaps kMi300x{Arch::Gfx9Xgmi, 2, 14, 8, true};  // also MI325X, MI355X
+const NodeCaps kMi308x{Arch::Gfx9Xgmi, 2, 6, 8, false};
+const NodeCaps kDpx{Arch::Gfx9Xgmi, 2, 6, 8, true};
+const NodeCaps kQpx{Arch::Gfx9Xgmi, 2, 2, 8, true};
+const NodeCaps kCpx{Arch::Gfx9Xgmi, 2, 0, 8, true};
+const NodeCaps kGeneric{Arch::Generic, 0, 0, 0, false};  // e.g. gfx1250
 
 // AnvilLib::mi300xOamMap.
 constexpr int kOam[8][8] = {{0, 7, 6, 1, 2, 4, 5, 3}, {7, 0, 1, 5, 4, 2, 3, 6},
@@ -80,21 +81,25 @@ const std::map<int, std::map<int, uint32_t>> kMi308xMasks = {
 uint32_t Mi308xMask(int s, int d) { return s == d ? 0 : kMi308xMasks.at(s).at(d); }
 uint32_t BareMetalMask(int s, int d) { return s == d ? 0 : 1u << (kOam[s][d] * 2); }
 
-// AnvilLib::connect() over the plan; `create` says whether KFD gives a queue.
+bool AllCreate(uint32_t) { return true; }
+bool NoOddCreate(uint32_t e) { return e % 2 == 0; }  // a driver without ee1379e6d7da
+
+// AnvilLib::connect() over the plan; `create` says whether a queue is created on an
+// engine (KFD has a slot, and for an odd engine one a kernel can ring).
 struct Source {
   explicit Source(NodeCaps caps) : plan(caps) {}
   SourcePlan plan;
   Channels ch;
 
   bool Connect(int src, int dst, int n, uint32_t mask, std::optional<uint32_t> oam,
-               const std::function<bool(uint32_t)>& create = nullptr) {
+               const CreateFn& create = AllCreate) {
     const bool loopback = src == dst;
     if (loopback || !plan.WantsOam(mask)) oam.reset();
     auto& v = ch[dst];
     for (int c = static_cast<int>(v.size()); c < n; ++c) {
       bool ok = false;
-      for (uint32_t e : plan.Candidates(dst, loopback, c, n, mask, oam)) {
-        if (create && !create(e)) {
+      for (uint32_t e : plan.Candidates(dst, loopback, c, mask, oam)) {
+        if (!create(e)) {
           plan.MarkFull(e);
           continue;
         }
@@ -113,6 +118,7 @@ struct Source {
 // have refused a queue (more than `cap` on an engine) and it exit()ed.
 struct MainSource {
   bool mi308x = false;
+  bool oddRingable = true;  // the odd sibling's queues: a kernel can ring them
   int cap = 8;
   std::array<int, 32> created{};
   std::array<int, 32> links{}, queues{};
@@ -137,6 +143,7 @@ struct MainSource {
         if (std::find(even.begin(), even.end(), e & ~1u) == even.end()) even.push_back(e & ~1u);
       engines.swap(even);
     }
+    if (!mi308x && src != dst && engines.size() == 1) engines.push_back(engines[0] ^ 1u);
     auto& v = ch[dst];
     if (static_cast<int>(v.size()) >= n) return true;
     const bool balance = mi308x && src != dst;
@@ -162,6 +169,8 @@ struct MainSource {
           if (queues[e] >= 8) return false;
         }
         queues[e]++;
+      } else if ((e & 1u) && (!oddRingable || created[e] >= cap)) {
+        e &= ~1u;  // no queue a kernel can ring there: the even engine
       }
       if (++created[e] > cap) return false;
       v.push_back(e);
@@ -190,28 +199,38 @@ std::vector<int> Range(int lo, int hi) {
 
 // Each rank connects to every rank of the job in rank order, itself included,
 // once per entry of `counts` (a later, larger count adds channels).
-template <typename S>
-bool ConnectJob(S& s, int src, const std::vector<int>& job, const std::vector<int>& counts,
+bool ConnectJob(Source& s, int src, const std::vector<int>& job, const std::vector<int>& counts,
+                const MaskFn& mask, const OamFn& oam, const CreateFn& create = AllCreate) {
+  for (int n : counts)
+    for (int dst : job)
+      if (!s.Connect(src, dst, n, mask(src, dst), oam(src, dst), create)) return false;
+  return true;
+}
+
+bool ConnectJob(MainSource& m, int src, const std::vector<int>& job, const std::vector<int>& counts,
                 const MaskFn& mask, const OamFn& oam) {
   for (int n : counts)
     for (int dst : job)
-      if (!s.Connect(src, dst, n, mask(src, dst), oam(src, dst))) return false;
+      if (!m.Connect(src, dst, n, mask(src, dst), oam(src, dst))) return false;
   return true;
 }
 
 // Plan and main agree wherever main succeeded; returns the number of cases compared.
 int ExpectSameAsMain(NodeCaps caps, bool mi308x, const std::vector<int>& nodes, const MaskFn& mask,
-                     const OamFn& oam, const std::vector<std::vector<int>>& countsList) {
+                     const OamFn& oam, const std::vector<std::vector<int>>& countsList,
+                     bool oddRingable = true) {
   int compared = 0;
   for (const auto& job : Subsets(nodes)) {
     for (int src : job) {
       for (const auto& counts : countsList) {
         MainSource m;
         m.mi308x = mi308x;
+        m.oddRingable = oddRingable;
         m.cap = caps.cap;
         if (!ConnectJob(m, src, job, counts, mask, oam)) continue;
         Source s(caps);
-        EXPECT_TRUE(ConnectJob(s, src, job, counts, mask, oam));
+        EXPECT_TRUE(
+            ConnectJob(s, src, job, counts, mask, oam, oddRingable ? AllCreate : NoOddCreate));
         EXPECT_EQ(s.ch, m.ch) << "src " << src << ", " << job.size() << " GPUs, " << counts.back()
                               << " channels";
         if (s.ch != m.ch) return compared;
@@ -223,28 +242,39 @@ int ExpectSameAsMain(NodeCaps caps, bool mi308x, const std::vector<int>& nodes, 
 }
 
 const std::vector<std::vector<int>> kCounts1to8 = {{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}};
+const std::vector<std::vector<int>> kGrowth = {{1, 2}, {2, 4}, {1, 8}, {3, 8}};
 
 TEST(SdmaEnginePlan, ClassifiesByGfxVersion) {
   EXPECT_EQ(Classify(90402), Arch::Gfx9Xgmi);  // gfx942
   EXPECT_EQ(Classify(90500), Arch::Gfx9Xgmi);  // gfx950
-  EXPECT_EQ(Classify(120500), Arch::Gfx125x);  // gfx1250
+  EXPECT_EQ(Classify(120500), Arch::Generic);  // gfx1250
   EXPECT_EQ(Classify(90010), Arch::Generic);   // gfx90a
   EXPECT_EQ(Classify(120001), Arch::Generic);  // gfx1201
   EXPECT_EQ(SourcePlan(kCpx).Caps().arch, Arch::Generic);
+  EXPECT_FALSE(SourcePlan(kCpx).Caps().oddSiblings);
   EXPECT_EQ(SourcePlan(kQpx).Caps().arch, Arch::Gfx9Xgmi);
   EXPECT_EQ(SourcePlan(kDpx).Caps().arch, Arch::Gfx9Xgmi);
 }
 
-// One recommended engine per link: unchanged.
+// One recommended engine per link, its odd sibling for the odd channels: unchanged.
 TEST(SdmaEnginePlan, BareMetalHiveIsUnchanged) {
   EXPECT_GT(ExpectSameAsMain(kMi300x, false, Range(0, 8), BareMetalMask, OamEngine, kCounts1to8),
             0);
+  EXPECT_GT(ExpectSameAsMain(kMi300x, false, Range(0, 8), BareMetalMask, OamEngine, kGrowth), 0);
+}
+
+// A driver without ee1379e6d7da: every channel on the recommended engine, as before.
+TEST(SdmaEnginePlan, OddQueuesAKernelCannotRingStayEven) {
+  EXPECT_GT(
+      ExpectSameAsMain(kMi300x, false, Range(0, 8), BareMetalMask, OamEngine, kCounts1to8, false),
+      0);
 }
 
 // A VF lists all 14 xGMI engines; the OAM table picks one per link: unchanged.
 TEST(SdmaEnginePlan, VfWithOamIsUnchanged) {
   auto mask = [](int s, int d) { return s == d ? 0u : 0xfffcu; };
   EXPECT_GT(ExpectSameAsMain(kMi300x, false, Range(0, 8), mask, OamEngine, kCounts1to8), 0);
+  EXPECT_GT(ExpectSameAsMain(kMi300x, false, Range(0, 8), mask, OamEngine, kCounts1to8, false), 0);
 }
 
 TEST(SdmaEnginePlan, Mi308xIsUnchanged) {
@@ -252,10 +282,11 @@ TEST(SdmaEnginePlan, Mi308xIsUnchanged) {
   EXPECT_GT(ExpectSameAsMain(kMi308x, true, Range(2, 10), Mi308xMask, NoOam, counts), 0);
 }
 
-// gfx942/gfx950: peer queues only on even xGMI engines, links balanced, and a
-// link's queues on one engine until it is full.
+// gfx942/gfx950: a link's channels on its even home and, where the part has odd
+// engines, the home's odd sibling; other even xGMI engines only once the pair is
+// full; links balanced over the even engines.
 void ExpectGfx9Placement(NodeCaps caps, const std::vector<int>& nodes, const MaskFn& mask,
-                         const OamFn& oam) {
+                         const OamFn& oam, const CreateFn& create = AllCreate) {
   std::vector<uint32_t> pool;
   for (uint32_t e = caps.nGeneral; e < caps.nGeneral + caps.nXgmi; e += 2) pool.push_back(e);
   for (const auto& job : Subsets(nodes)) {
@@ -263,8 +294,7 @@ void ExpectGfx9Placement(NodeCaps caps, const std::vector<int>& nodes, const Mas
       for (int n = 1; n <= 8; ++n) {
         Source s(caps);
         // Fails only when the job asks for more queues than the even engines hold.
-        const bool ok = ConnectJob(s, src, job, {n}, mask, oam);
-        if (!ok) {
+        if (!ConnectJob(s, src, job, {n}, mask, oam, create)) {
           EXPECT_GT(static_cast<int>(job.size() - 1) * n, static_cast<int>(pool.size()) * caps.cap);
           continue;
         }
@@ -275,12 +305,28 @@ void ExpectGfx9Placement(NodeCaps caps, const std::vector<int>& nodes, const Mas
             continue;
           }
           const uint32_t home = *s.plan.HomeOf(dst);
+          const uint32_t sibling = home | 1u;
           homes[home]++;
-          for (uint32_t e : engines) {
-            EXPECT_EQ(e % 2, 0u) << "odd engine " << e;
+          const bool hasSibling = caps.oddSiblings && create(sibling);
+          for (size_t c = 0; c < engines.size(); ++c) {
+            const uint32_t e = engines[c];
+            if (e % 2) {
+              EXPECT_TRUE(hasSibling) << "odd engine " << e;
+              EXPECT_EQ(e, sibling) << "odd engine " << e << " is not the sibling of " << home;
+              continue;
+            }
             EXPECT_NE(std::find(pool.begin(), pool.end(), e), pool.end());
-            if (e != home) {
+            if (e != home) {  // spilled: the pair was full
               EXPECT_EQ(s.plan.QueuesOn(home), caps.cap);
+              if (hasSibling) EXPECT_EQ(s.plan.QueuesOn(sibling), caps.cap);
+            }
+          }
+          // While the pair has room, even channels on the home, odd ones on the sibling.
+          for (size_t c = 0; c < engines.size(); ++c) {
+            if (hasSibling && c % 2 && s.plan.QueuesOn(sibling) < caps.cap) {
+              EXPECT_EQ(engines[c], sibling) << "channel " << c;
+            } else if ((!hasSibling || c % 2 == 0) && s.plan.QueuesOn(home) < caps.cap) {
+              EXPECT_EQ(engines[c], home) << "channel " << c;
             }
           }
         }
@@ -294,12 +340,13 @@ void ExpectGfx9Placement(NodeCaps caps, const std::vector<int>& nodes, const Mas
   }
 }
 
-TEST(SdmaEnginePlan, VfWithoutOamUsesEvenEngines) {
+TEST(SdmaEnginePlan, VfWithoutOamBalancesLinks) {
   auto mask = [](int s, int d) { return s == d ? 0u : 0xfffcu; };
   ExpectGfx9Placement(kMi300x, Range(0, 8), mask, NoOam);
+  ExpectGfx9Placement(kMi300x, Range(0, 8), mask, NoOam, NoOddCreate);
 }
 
-TEST(SdmaEnginePlan, DpxUsesEvenEngines) {
+TEST(SdmaEnginePlan, DpxBalancesLinks) {
   auto mask = [](int s, int d) { return s == d ? 0u : 0xfcu; };
   ExpectGfx9Placement(kDpx, Range(0, 8), mask, NoOam);
 }
@@ -308,131 +355,39 @@ TEST(SdmaEnginePlan, Mi308xUsesEvenEngines) {
   ExpectGfx9Placement(kMi308x, Range(2, 10), Mi308xMask, NoOam);
 }
 
-// QPX keeps one even xGMI engine, CPX none: KFD's mask folded to even engines.
-TEST(SdmaEnginePlan, PartitionModesUseEvenEngines) {
+// QPX keeps one even xGMI engine, CPX none.
+TEST(SdmaEnginePlan, PartitionModes) {
   for (uint32_t pm : {0x3u, 0xcu, 0x8u}) {
     auto mask = [pm](int s, int d) { return s == d ? 0u : pm; };
     ExpectGfx9Placement(kQpx, Range(0, 4), mask, NoOam);
+    ExpectGfx9Placement(kQpx, Range(0, 4), mask, NoOam, NoOddCreate);
   }
-  // CPX: a general-engine mask folds to engine 0; an xGMI one names no engine there.
-  auto general = [](int s, int d) { return s == d ? 0u : 0x3u; };
-  int checked = 0;
-  for (const auto& job : Subsets(Range(0, 4))) {
-    for (int n = 1; n <= 8; ++n) {
-      Source s(kCpx);
-      if (!ConnectJob(s, job[0], job, {n}, general, NoOam)) {
-        EXPECT_GT(static_cast<int>(job.size()) * n, kCpx.cap);
-        continue;
-      }
-      ++checked;
-      for (const auto& [dst, engines] : s.ch)
-        for (uint32_t e : engines) EXPECT_EQ(e, 0u);
-    }
+  // CPX: KFD's general-engine mask as before; an xGMI one names no engine there.
+  for (uint32_t pm : {0x3u, 0x1u, 0x2u}) {
+    auto mask = [pm](int s, int d) { return s == d ? 0u : pm; };
+    EXPECT_GT(ExpectSameAsMain(kCpx, false, Range(0, 4), mask, NoOam, kCounts1to8), 0);
+    EXPECT_GT(ExpectSameAsMain(kCpx, false, Range(0, 4), mask, NoOam, kCounts1to8, false), 0);
   }
-  EXPECT_GT(checked, 0);
   EXPECT_TRUE(SourcePlan(kCpx).HasEngine(false, 0x3, std::nullopt));
   for (uint32_t pm : {0xcu, 0x8u})
     EXPECT_FALSE(SourcePlan(kCpx).HasEngine(false, pm, std::nullopt));
 }
 
-// gfx1250: a link's queues spread over an aligned block of engines.
-TEST(SdmaEnginePlan, Gfx1250SpreadsLinksOverBlocks) {
-  auto mask = [](int, int) { return 0xffffu; };  // peers; loopback spreads over the host link's
-  for (int w : {2, 4, 8}) {
-    for (int n : {1, 2, 4, 8}) {
-      for (int src = 0; src < w; ++src) {
-        Source s(kGfx1250);
-        ASSERT_TRUE(ConnectJob(s, src, Range(0, w), {n}, mask, NoOam));
-        std::set<uint32_t> used;
-        bool disjoint = true;
-        for (const auto& [dst, engines] : s.ch) {
-          EXPECT_EQ(std::set<uint32_t>(engines.begin(), engines.end()).size(), engines.size());
-          if (dst == src) continue;
-          for (uint32_t e : engines) disjoint &= used.insert(e).second;
-        }
-        // Peers fit side by side: no two share an engine.
-        if ((w - 1) * n <= 16 - n) {
-          EXPECT_TRUE(disjoint) << w << " GPUs, " << n << " channels";
-        }
-        // AsyncLL (n = GPUs per node): peer d at offset o uses queue (d + o) % n, and
-        // peers get distinct engines.
-        for (int o = 0; n >= w && o < n; ++o) {
-          std::set<uint32_t> engines;
-          for (int d = 0; d < w; ++d) {
-            if (d == src) continue;
-            EXPECT_TRUE(engines.insert(s.ch[d][(d + o) % n]).second)
-                << w << " GPUs, " << n << " channels, src " << src << ", offset " << o;
-          }
-        }
-        int most = 0;
-        for (uint32_t e = 0; e < 32; ++e) most = std::max(most, s.plan.QueuesOn(e));
-        EXPECT_LE(most, (w * n + 15) / 16 + 1);
-        EXPECT_LE(most, kGfx1250.cap);
-      }
+// Other archs are not planned: KFD's mask, channel c on engine c % n, for peers and
+// for loopback over the engines anvil passes.
+TEST(SdmaEnginePlan, GenericIsUnchanged) {
+  for (uint32_t m : {0x3u, 0xf0f0u}) {
+    for (int n : {1, 2, 4, 6}) {
+      Source s(kGeneric);
+      for (int dst = 0; dst < 4; ++dst) ASSERT_TRUE(s.Connect(0, dst, n, m, std::nullopt));
+      const auto ring = Bits(m);
+      for (const auto& [dst, engines] : s.ch)
+        for (size_t c = 0; c < engines.size(); ++c) EXPECT_EQ(engines[c], ring[c % ring.size()]);
     }
   }
 }
 
-// gfx1250, a link asking for more queues later: they wrap over its block, so peers
-// with their own block, or a block as large as the final count, keep distinct
-// AsyncLL engines.
-TEST(SdmaEnginePlan, Gfx1250GrowthStaysInBlock) {
-  auto mask = [](int, int) { return 0xffffu; };
-  const std::vector<std::tuple<int, std::vector<int>, bool>> cases = {
-      {4, {1, 4}, true}, {4, {2, 4}, true},  {8, {2, 8}, true},
-      {8, {8, 2}, true}, {8, {1, 8}, false}, {8, {4, 8}, false}};
-  for (const auto& [w, counts, distinct] : cases) {
-    const int n = *std::max_element(counts.begin(), counts.end());
-    for (int src = 0; src < w; ++src) {
-      Source s(kGfx1250);
-      ASSERT_TRUE(ConnectJob(s, src, Range(0, w), counts, mask, NoOam));
-      for (uint32_t e = 0; e < 32; ++e) EXPECT_LE(s.plan.QueuesOn(e), kGfx1250.cap);
-      for (int o = 0; distinct && o < n; ++o) {
-        std::set<uint32_t> engines;
-        for (int d = 0; d < w; ++d) {
-          if (d == src) continue;
-          EXPECT_TRUE(engines.insert(s.ch[d][(d + o) % n]).second)
-              << w << " GPUs, " << counts.front() << " then " << n << ", src " << src;
-        }
-      }
-    }
-  }
-}
-
-// gfx1250, a link mask that is not a multiple of the block (a partial mask): links
-// take whole blocks of it, so two peers share a block or none of it.
-TEST(SdmaEnginePlan, Gfx1250PartialMaskKeepsWholeBlocks) {
-  for (uint32_t m : {0x3fffu, 0xfffcu, 0x0fffu, 0x03ffu}) {
-    auto mask = [m](int, int) { return m; };
-    for (int w : {2, 3, 4}) {
-      for (int n : {4, 8}) {
-        for (int src = 0; src < w; ++src) {
-          Source s(kGfx1250);
-          ASSERT_TRUE(ConnectJob(s, src, Range(0, w), {n}, mask, NoOam));
-          std::vector<std::set<uint32_t>> peers;
-          for (const auto& [dst, engines] : s.ch) {
-            if (dst == src) continue;
-            for (uint32_t e : engines) EXPECT_TRUE(m & (1u << e)) << "engine " << e;
-            peers.emplace_back(engines.begin(), engines.end());
-          }
-          for (size_t a = 0; a < peers.size(); ++a) {
-            for (size_t b = a + 1; b < peers.size(); ++b) {
-              std::vector<uint32_t> both;
-              std::set_intersection(peers[a].begin(), peers[a].end(), peers[b].begin(),
-                                    peers[b].end(), std::back_inserter(both));
-              EXPECT_TRUE(both.empty() || peers[a] == peers[b])
-                  << std::hex << "mask 0x" << m << std::dec << ", " << w << " GPUs, " << n
-                  << " channels, src " << src << ": peers share " << both.size()
-                  << " engines of their blocks";
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-// ROCr or another process holds an engine's slots: the queue goes elsewhere.
+// Other queues hold an engine's slots: the queue goes elsewhere.
 TEST(SdmaEnginePlan, FullEngineIsSkipped) {
   Source s(kMi308x);
   auto no6 = [](uint32_t e) { return e != 6; };
@@ -445,12 +400,25 @@ TEST(SdmaEnginePlan, FullEngineIsSkipped) {
     }
   }
 
-  Source g(kGfx1250);  // ROCr's blit queues fill engines 0 and 1
-  auto from2 = [](uint32_t e) { return e >= 2; };
-  ASSERT_TRUE(g.Connect(0, 0, 8, 0xffff, std::nullopt, from2));
-  for (uint32_t e : g.ch[0]) EXPECT_GE(e, 2u);
-  for (int dst = 1; dst < 8; ++dst) ASSERT_TRUE(g.Connect(0, dst, 8, 0xffff, std::nullopt, from2));
-  for (uint32_t e = 0; e < 32; ++e) EXPECT_LE(g.plan.QueuesOn(e), kGfx1250.cap);
+  // The odd sibling is full: the odd channels stay on the home.
+  Source sib(kMi300x);
+  auto no5 = [](uint32_t e) { return e != 5; };
+  ASSERT_TRUE(sib.Connect(0, 1, 4, 1u << 4, std::nullopt, no5));
+  EXPECT_EQ(sib.ch[1], std::vector<uint32_t>(4, 4));
+
+  // The home is full: its sibling takes the link's channels.
+  Source hf(kMi300x);
+  auto no4 = [](uint32_t e) { return e != 4; };
+  ASSERT_TRUE(hf.Connect(0, 1, 4, 1u << 4, std::nullopt, no4));
+  EXPECT_EQ(hf.ch[1], std::vector<uint32_t>(4, 5));
+
+  // The whole pair is full: the link moves to another even engine and its sibling.
+  Source mv(kMi300x);
+  auto no45 = [](uint32_t e) { return e != 4 && e != 5; };
+  ASSERT_TRUE(mv.Connect(0, 1, 4, 1u << 4, std::nullopt, no45));
+  const uint32_t h = *mv.plan.HomeOf(1);
+  EXPECT_NE(h, 4u);
+  EXPECT_EQ(mv.ch[1], (std::vector<uint32_t>{h, h | 1u, h, h | 1u}));
 
   Source lb(kMi300x);  // engine 0 full: loopback moves to even xGMI engines
   auto no0 = [](uint32_t e) { return e != 0; };

@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -168,7 +169,14 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
   int built = 0;
   if (asked > 0) {
 #if BUILD_CCO_SDMA
-    built = ccoSdmaCollectSlots(comm, asked, slots, why);
+    // anvil throws when no engine can take a queue; that rank then builds none.
+    try {
+      built = ccoSdmaCollectSlots(comm, asked, slots, why);
+    } catch (const std::exception& ex) {
+      built = 0;
+      slots.clear();
+      why = ex.what();
+    }
 #else
     why = "this mori was built BUILD_CCO_SDMA=OFF";
 #endif
