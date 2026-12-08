@@ -49,6 +49,7 @@ import flydsl.expr as fx
 from flydsl.expr import arith, const_expr, range_constexpr
 from .flydsl_compat import (  # flydsl 0.2.x / 0.3.x differences live here
     T,
+    traced_once,
     vector,
     buffer_load,
     buffer_store,
@@ -424,7 +425,7 @@ def make_dispatch(
             stream=stream,
         )
 
-    return run
+    return traced_once(run)
 
 
 # ── combine (gather + scatter/quant) ──────────────────────────────────────
@@ -910,7 +911,7 @@ def make_combine(
             stream=stream,
         )
 
-    return run
+    return traced_once(run)
 
 
 # cvt_pk_fp8_f32 is e4m3fnuz on gfx942 (max 240; above it yields NaN), OCP on gfx950.
@@ -1381,7 +1382,7 @@ def make_combine_scatter(
             stream=stream,
         )
 
-    return run
+    return traced_once(run)
 
 
 # ── StdMoE convert ────────────────────────────────────────────────────────
@@ -1518,7 +1519,7 @@ def make_convert_dispatch_output(
             stream=stream,
         )
 
-    return run
+    return traced_once(run)
 
 
 def make_convert_combine_input(
@@ -1636,7 +1637,7 @@ def make_convert_combine_input(
             stream=stream,
         )
 
-    return run
+    return traced_once(run)
 
 
 # ── local expert count ────────────────────────────────────────────────────
@@ -1682,4 +1683,4 @@ def make_local_expert_count(
             grid=(block_num, 1, 1), block=[block_size, 1, 1], stream=stream
         )
 
-    return run
+    return traced_once(run)

@@ -45,6 +45,7 @@ import inspect
 import logging
 
 import flydsl
+import flydsl.compiler as _flyc
 from flydsl._mlir import ir as _ir
 from flydsl.expr import T as _T
 from flydsl.expr import arith as _arith
@@ -93,6 +94,34 @@ class _DTypeNamespace:
 
 
 T = _DTypeNamespace()
+
+# flydsl >= 0.5 traces a @flyc.jit launcher on every call (it keys its cache on
+# the traced IR); older versions keyed it on the arguments and traced once.
+_compile = getattr(_flyc, "compile", None)
+_HAS_COMPILE_ONLY = (
+    _compile is not None
+    and "compile_only" in inspect.signature(type(_compile).__call__).parameters
+)
+
+
+def traced_once(launcher):
+    """A @flyc.jit launcher that costs one trace however often it is called.
+
+    The first call's arguments fix the specialization; later calls may change
+    only runtime values (addresses, scalars, the stream) and must be positional.
+    """
+    if not _HAS_COMPILE_ONLY:
+        return launcher
+    compiled = None
+
+    def launch(*args):
+        nonlocal compiled
+        if compiled is None:
+            compiled = _compile(launcher, *args, compile_only=True)
+        return compiled(*args)
+
+    return launch
+
 
 try:  # flydsl <= 0.2.x
     from flydsl.expr.buffer_ops import (  # noqa: F401
