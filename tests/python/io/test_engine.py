@@ -1049,6 +1049,77 @@ def test_engine_replaced_under_the_same_key_gets_the_writes():
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
+def test_engine_registered_over_by_its_replacement_gets_the_writes():
+    """As above, but the new engine is registered without deregistering the old one first.
+    Its description differs (another port), so registering it resets the old engine's
+    connections and memory regions, and the writes reach the new engine."""
+    initiator, old_target = create_connected_engine_pair(
+        "rereg_replace", qp_per_transfer=2, post_batch_size=-1, num_worker_threads=1
+    )
+    initiator_tensor, old_tensor, initiator_mem, old_mem = alloc_and_register_mem(
+        (initiator, old_target), (1, 4096)
+    )
+    size = initiator_tensor.numel()
+    held = initiator.create_session(initiator_mem, old_mem)
+    status = held.write(0, 0, size, initiator.allocate_transfer_uid())
+    wait_status(status)
+    assert status.Succeeded(), status.Message()
+
+    old_desc = old_target.get_engine_desc()
+    new_target = IOEngine(
+        key=old_desc.key, config=IOEngineConfig(host="127.0.0.1", port=0)
+    )
+    with temporary_env("MORI_DISABLE_AUTO_XGMI", "1"):
+        new_target.create_backend(
+            BackendType.RDMA, RdmaBackendConfig(qp_per_transfer=2)
+        )
+    new_tensor = torch.zeros_like(old_tensor)
+    new_mem = new_target.register_torch_tensor(new_tensor)
+    assert new_mem.id == old_mem.id
+    assert new_target.get_engine_desc().port != old_desc.port
+
+    initiator.register_remote_engine(new_target.get_engine_desc())
+    assert not held.alive(), "a session to the replaced engine must be dead"
+    old_tensor.zero_()
+    initiator_tensor.random_(1, 256)
+    torch.cuda.synchronize()
+    status = initiator.write(
+        initiator_mem, 0, new_mem, 0, size, initiator.allocate_transfer_uid()
+    )
+    wait_status(status)
+    assert status.Succeeded(), status.Message()
+    assert not old_tensor.any(), "the write landed in the old engine's buffer"
+    assert torch.equal(initiator_tensor.cpu(), new_tensor.cpu())
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
+def test_registering_the_same_engine_again_keeps_its_connections():
+    """Registering an engine again with the description it was registered with is not a
+    replacement: its sessions stay alive and its writes go on."""
+    initiator, target = create_connected_engine_pair(
+        "rereg_same", qp_per_transfer=2, post_batch_size=-1, num_worker_threads=1
+    )
+    initiator_tensor, target_tensor, initiator_mem, target_mem = alloc_and_register_mem(
+        (initiator, target), (1, 4096)
+    )
+    size = initiator_tensor.numel()
+    sess = initiator.create_session(initiator_mem, target_mem)
+    status = sess.write(0, 0, size, initiator.allocate_transfer_uid())
+    wait_status(status)
+    assert status.Succeeded(), status.Message()
+
+    initiator.register_remote_engine(target.get_engine_desc())
+    assert sess.alive()
+    target_tensor.zero_()
+    initiator_tensor.random_(1, 256)
+    torch.cuda.synchronize()
+    status = sess.write(0, 0, size, initiator.allocate_transfer_uid())
+    wait_status(status)
+    assert status.Succeeded(), status.Message()
+    assert torch.equal(initiator_tensor.cpu(), target_tensor.cpu())
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
 def test_successful_writes_always_have_inbound_notification_under_pressure():
     """Regression for notify all-or-none behavior.
 
@@ -1482,48 +1553,50 @@ def test_xgmi_engine_replaced_under_the_same_key_gets_the_writes():
 XGMI_IPC_BUFFER_BYTES = 32 << 20
 
 
-def _xgmi_replaced_target(conn):
-    """Child process of the test below: two engines under one key, one after the other in the
-    parent's eyes, each with a buffer; reports which bytes each buffer ended up with."""
+def _xgmi_target(conn):
+    """Child process of the test below: an engine under the test's key with a buffer; reports
+    which bytes the buffer ended up with."""
     try:
-        buffers = []
-        engines = []
-        for _ in range(2):
-            engine = create_xgmi_engine("xgmi_ipc_replace_target")
-            # Large, so that each is an allocation of its own: an IPC mapping covers the
-            # whole allocation, and a stale one would still reach a buffer that shares it.
-            buf = torch.zeros(XGMI_IPC_BUFFER_BYTES, dtype=torch.uint8, device="cuda:1")
-            mem = engine.register_torch_tensor(buf)
-            conn.send((engine.get_engine_desc().pack(), mem.pack()))
-            engines.append(engine)
-            buffers.append(buf)
+        engine = create_xgmi_engine("xgmi_ipc_replace_target")
+        # Large, so that it is an allocation of its own: an IPC mapping covers the whole
+        # allocation, and a stale one would still reach a buffer that shares it.
+        buf = torch.zeros(XGMI_IPC_BUFFER_BYTES, dtype=torch.uint8, device="cuda:1")
+        mem = engine.register_torch_tensor(buf)
+        conn.send((engine.get_engine_desc().pack(), mem.pack()))
         conn.recv()  # the parent has written
         torch.cuda.synchronize()
-        conn.send([sorted(set(buf[:4096].cpu().tolist())) for buf in buffers])
+        conn.send(sorted(set(buf[:4096].cpu().tolist())))
     except Exception as e:  # the parent fails on what it receives
         conn.send(repr(e))
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
-def test_xgmi_deregister_closes_the_ipc_mapping_of_the_engine():
+@pytest.mark.parametrize("deregister", [True, False], ids=["deregistered", "registered_over"])
+def test_xgmi_replaced_engine_in_another_process_gets_the_writes(deregister):
     """Across processes the initiator maps the target's memory over IPC and keeps the mapping
-    by (engine key, memory id). A second engine under the same key repeats the ids, so
-    deregistering the first must close its mappings, or the write lands in its buffer.
-    """
+    by (engine key, memory id). A target restarted under the same key repeats the ids, so the
+    old process's mappings must be closed, or the write lands in its buffer. Registering the
+    new process over the old one, without deregistering it, closes them too."""
     import torch.multiprocessing as mp
 
     ctx = mp.get_context("spawn")
-    conn, child_conn = ctx.Pipe()
-    child = ctx.Process(target=_xgmi_replaced_target, args=(child_conn,))
-    child.start()
-    child_conn.close()
+    conns, children = [], []
     try:
-        assert conn.poll(120), "the target process did not come up"
-        old_desc, old_mem = conn.recv()
-        new_desc, new_mem = conn.recv()
-        old_desc, new_desc = EngineDesc.unpack(old_desc), EngineDesc.unpack(new_desc)
-        old_mem, new_mem = MemoryDesc.unpack(old_mem), MemoryDesc.unpack(new_mem)
-        assert new_mem.id == old_mem.id
+        targets = []
+        # One process each, as a restart: the second has another pid.
+        for _ in range(2):
+            conn, child_conn = ctx.Pipe()
+            child = ctx.Process(target=_xgmi_target, args=(child_conn,))
+            child.start()
+            child_conn.close()
+            conns.append(conn)
+            children.append(child)
+            assert conn.poll(120), "a target process did not come up"
+            desc, mem = conn.recv()
+            targets.append((EngineDesc.unpack(desc), MemoryDesc.unpack(mem)))
+        (old_desc, old_mem), (new_desc, new_mem) = targets
+        assert new_desc.key == old_desc.key and new_mem.id == old_mem.id
+        assert new_desc.pid != old_desc.pid
 
         initiator = create_xgmi_engine("xgmi_ipc_replace_initiator")
         src = torch.empty(4096, dtype=torch.uint8, device="cuda:0")
@@ -1540,16 +1613,23 @@ def test_xgmi_deregister_closes_the_ipc_mapping_of_the_engine():
 
         initiator.register_remote_engine(old_desc)
         write(0x11, old_mem)
-        initiator.deregister_remote_engine(old_desc)
+        if deregister:
+            initiator.deregister_remote_engine(old_desc)
         initiator.register_remote_engine(new_desc)
         write(0x22, new_mem)
 
-        conn.send("written")
-        assert conn.poll(60), "the target process did not report"
-        assert conn.recv() == [[0x11], [0x22]]
+        for conn in conns:
+            conn.send("written")
+        received = []
+        for conn in conns:
+            assert conn.poll(60), "a target process did not report"
+            received.append(conn.recv())
+        assert received == [[0x11], [0x22]]
     finally:
-        conn.close()  # ends a child still waiting for the parent
-        child.join(timeout=30)
-        if child.is_alive():
-            child.terminate()
-            child.join()
+        for conn in conns:
+            conn.close()  # ends a child still waiting for the parent
+        for child in children:
+            child.join(timeout=30)
+            if child.is_alive():
+                child.terminate()
+                child.join()

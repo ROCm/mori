@@ -85,6 +85,11 @@ class IOEngine {
 
   EngineDesc GetEngineDesc() const { return desc; }
 
+  // Registering a key already registered to another process (its node, address, pid or RAS
+  // endpoint differs) deregisters that one first, as DeregisterRemoteEngine does: a peer
+  // that restarted under its key gets new connections, not the old process's. A restarted
+  // peer whose description is the same in all of these cannot be told from the old one;
+  // deregister it before registering it again.
   void RegisterRemoteEngine(const EngineDesc&);
   void DeregisterRemoteEngine(const EngineDesc&);
 
@@ -192,6 +197,9 @@ class IOEngine {
   std::atomic<uint32_t> nextMemUid{0};
   std::unordered_map<MemoryUniqueId, MemoryDesc> memPool;
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
+  // The engines registered, to tell a key registered again for another process.
+  std::mutex remoteEnginesMu_;
+  std::unordered_map<EngineKey, EngineDesc> remoteEngines_;
   mutable std::shared_mutex routeCacheMu;
   std::unordered_map<RouteCacheKey, BackendType, RouteCacheKeyHash> routeCache;
 };
