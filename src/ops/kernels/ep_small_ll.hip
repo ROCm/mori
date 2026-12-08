@@ -1,0 +1,551 @@
+// Small-token EP prototype (rail-only, no RDMA atomics, ionic): one-kernel dispatch and combine
+// with receiver-pulled tokens, expert-major fixed slots and per-round flags (SmallLLDispatch,
+// SmallLLCombine), a lean ionic put + signal (LeanPutSignal), and the ping-pong kernels used to
+// measure one RDMA / XGMI hop. Driven by examples/ops/dispatch_combine/small_ll/.
+//
+// Ping-pong: one warp per PE; flags[0] carries the ping, flags[1] the pong; the value is the
+// iteration number, so flags only need zeroing between runs. times[i - 1] is the initiator's wall
+// clock when pong i arrived.
+#include "src/ops/kernels/ep_common.hip"
+MORI_DEFINE_GPU_STATES
+
+namespace {
+
+__device__ __forceinline__ void WaitAtLeast(uint64_t* flag, uint64_t v) {
+  while (mori::core::AtomicLoadRelaxedSystem(flag) < v) {
+  }
+}
+
+__device__ __forceinline__ void WarpCopy(uint8_t* dst, const uint8_t* src, int bytes, int lane) {
+  const int vecs = bytes / 16;
+  for (int v = lane; v < vecs; v += warpSize) {
+    reinterpret_cast<uint4*>(dst)[v] = reinterpret_cast<const uint4*>(src)[v];
+  }
+}
+
+// Every lane's stores are released before lane 0 publishes the flag.
+__device__ __forceinline__ void PublishFlag(uint64_t* flag, uint64_t v, int lane) {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+  if (lane == 0) __hip_atomic_store(flag, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+// Lean ionic put + signal on QP 0, issued by one lane that owns the QP. It keeps MORI's ring
+// bookkeeping (postIdx, dbTouchIdx, needConsIdx) so ShmemQuietThread still drains the CQ, but
+// drops the per-WQE system-scope releases and the trailing fences.
+//   prebuilt: the WQE bodies were written by SmallLLPrebuildRing, the signal is an RDMA write of
+//             the local round word; only wqe_idx and flags change per post.
+//   waitOnly: order the WQEs and payload before the doorbell with s_waitcnt (SQ and heap are
+//             uncached) instead of __threadfence_system.
+struct LeanPostArgs {
+  uint8_t* dest;
+  uint8_t* src;
+  int bytes;
+  uint64_t* sigDest;
+  uint64_t* roundWord;
+};
+
+__device__ __forceinline__ uintptr_t RemoteAddr(mori::shmem::GpuStates* gs, const void* p, int pe) {
+  return gs->heapObj->peerPtrs[pe] + (reinterpret_cast<uintptr_t>(p) - gs->heapBaseAddr);
+}
+
+__device__ __forceinline__ ionic_v1_wqe* SqSlot(mori::core::WorkQueueHandle* wq, uint32_t idx) {
+  return reinterpret_cast<ionic_v1_wqe*>(reinterpret_cast<char*>(wq->sqAddr) +
+                                         (idx & (wq->sqWqeNum - 1)) * sizeof(ionic_v1_wqe));
+}
+
+__device__ __forceinline__ uint16_t WqeFlags(mori::core::WorkQueueHandle* wq, uint32_t idx,
+                                             bool sig, bool inl) {
+  uint16_t f = 0;
+  if ((wq->sqWqeNum & idx) == 0) f |= HTOBE16(IONIC_V1_FLAG_COLOR);
+  if (sig) f |= HTOBE16(IONIC_V1_FLAG_SIG);
+  if (inl) f |= HTOBE16(IONIC_V1_FLAG_INL);
+  return f;
+}
+
+__device__ __forceinline__ void WriteWqeBody(ionic_v1_wqe* wqe, uintptr_t laddr, uint32_t lkey,
+                                             uintptr_t raddr, uint32_t rkey, int size) {
+  wqe->base.op = IONIC_V2_OP_RDMA_WRITE;
+  wqe->base.num_sge_key = 1;
+  wqe->base.imm_data_key = HTOBE32(0);
+  wqe->common.rdma.remote_va_high = HTOBE32(uint64_t(raddr) >> 32);
+  wqe->common.rdma.remote_va_low = HTOBE32(uint64_t(raddr));
+  wqe->common.rdma.remote_rkey = HTOBE32(rkey);
+  wqe->common.length = HTOBE32(size);
+  wqe->common.pld.sgl[0].va = HTOBE64(uint64_t(laddr));
+  wqe->common.pld.sgl[0].len = HTOBE32(size);
+  wqe->common.pld.sgl[0].lkey = HTOBE32(lkey);
+}
+
+template <bool Prebuilt, bool WaitOnly>
+__device__ void LeanPutSignal(const LeanPostArgs& a, uint64_t sigVal, int pe) {
+  using namespace mori;
+  shmem::GpuStates* gs = shmem::GetGlobalGpuStatesPtr();
+  const int epIndex = pe * gs->numQpPerPe;
+  core::WorkQueueHandle* wq = &gs->rdmaEndpoints[epIndex].wqHandle;
+  core::CompletionQueueHandle* cq = &gs->rdmaEndpoints[epIndex].cqHandle;
+  const uint32_t idx = wq->postIdx;
+  while (idx + 2 - __hip_atomic_load(&wq->doneIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) >
+         wq->sqWqeNum) {
+    shmem::ShmemQuietThreadKernelImpl<core::ProviderType::PSD>(pe, 0);
+  }
+  wq->postIdx = idx + 2;
+
+  ionic_v1_wqe* w0 = SqSlot(wq, idx);
+  ionic_v1_wqe* w1 = SqSlot(wq, idx + 1);
+  if constexpr (Prebuilt) {
+    __hip_atomic_store(a.roundWord, sigVal, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    w0->base.wqe_idx = idx;
+    w0->base.flags = WqeFlags(wq, idx, false, false);
+    w1->base.wqe_idx = idx + 1;
+    w1->base.flags = WqeFlags(wq, idx + 1, true, false);
+  } else {
+    const uint32_t lkey = gs->heapObj->lkey;
+    const uint32_t rkey = gs->heapObj->peerRkeys[pe];
+    w0->base.wqe_idx = idx;
+    WriteWqeBody(w0, uintptr_t(a.src), lkey, RemoteAddr(gs, a.dest, pe), rkey, a.bytes);
+    w0->base.flags = WqeFlags(wq, idx, false, false);
+    w1->base.wqe_idx = idx + 1;
+    w1->base.op = IONIC_V2_OP_RDMA_WRITE;
+    w1->base.num_sge_key = 0;
+    w1->base.imm_data_key = HTOBE32(0);
+    const uintptr_t sraddr = RemoteAddr(gs, a.sigDest, pe);
+    w1->common.rdma.remote_va_high = HTOBE32(uint64_t(sraddr) >> 32);
+    w1->common.rdma.remote_va_low = HTOBE32(uint64_t(sraddr));
+    w1->common.rdma.remote_rkey = HTOBE32(rkey);
+    w1->common.length = HTOBE32(int(sizeof(uint64_t)));
+    *reinterpret_cast<uint64_t*>(w1->common.pld.data) = sigVal;
+    w1->base.flags = WqeFlags(wq, idx + 1, true, true);
+  }
+  if constexpr (WaitOnly) {
+    __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  } else {
+    __threadfence_system();
+  }
+  __hip_atomic_store(reinterpret_cast<uint64_t*>(wq->dbrAddr),
+                     wq->sq_dbval | ((idx + 2) & (wq->sqWqeNum - 1)), __ATOMIC_RELAXED,
+                     __HIP_MEMORY_SCOPE_SYSTEM);
+  __hip_atomic_fetch_add(&cq->needConsIdx, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  __hip_atomic_store(&wq->dbTouchIdx, idx + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+}  // namespace
+
+// Writes the payload / round-word WQE bodies into every slot of QP 0's SQ toward `peer`, paired
+// from the current postIdx (each put posts exactly two WQEs). Run before SmallLLRdmaPingPong with
+// a prebuilt variant, so the kernel boundary publishes the bodies to the NIC.
+extern "C" __global__ __attribute__((visibility("default"))) void SmallLLPrebuildRing(
+    uint8_t* buf, uint64_t* flags, uint64_t* roundWord, int peer, int bytes, int initiator,
+    int half) {
+  using namespace mori;
+  shmem::GpuStates* gs = shmem::GetGlobalGpuStatesPtr();
+  core::WorkQueueHandle* wq = &gs->rdmaEndpoints[peer * gs->numQpPerPe].wqHandle;
+  const uint32_t start = wq->postIdx;
+  const uint32_t lkey = gs->heapObj->lkey;
+  const uint32_t rkey = gs->heapObj->peerRkeys[peer];
+  uint64_t* sigDest = flags + (initiator ? 0 : 1);
+  for (uint32_t k = threadIdx.x; k < wq->sqWqeNum; k += blockDim.x) {
+    ionic_v1_wqe* w = SqSlot(wq, start + k);
+    if (k % 2 == 0) {
+      WriteWqeBody(w, uintptr_t(buf), lkey, RemoteAddr(gs, buf + half, peer), rkey, bytes);
+    } else {
+      WriteWqeBody(w, uintptr_t(roundWord), lkey, RemoteAddr(gs, sigDest, peer), rkey,
+                   int(sizeof(uint64_t)));
+    }
+  }
+}
+
+__device__ __forceinline__ uint32_t PatternWord(int iter, int j) {
+  return (uint32_t(iter) * 0x9E3779B1u) ^ uint32_t(j);
+}
+
+__device__ __forceinline__ void FillPattern(uint8_t* p, int bytes, int iter, int lane) {
+  uint32_t* w = reinterpret_cast<uint32_t*>(p);
+  for (int j = lane; j < bytes / 4; j += warpSize) w[j] = PatternWord(iter, j);
+}
+
+// Counts words of the landed payload that do not match iteration `iter`.
+__device__ __forceinline__ void CheckPattern(const uint8_t* p, int bytes, int iter, int lane,
+                                             int* errors) {
+  const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
+  int bad = 0;
+  for (int j = lane; j < bytes / 4; j += warpSize) {
+    bad += (__hip_atomic_load(w + j, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) !=
+            PatternWord(iter, j));
+  }
+  if (bad) {
+    atomicAdd(errors, bad);
+    atomicMin(errors + 1, iter);
+  }
+}
+
+// variant 0: MORI ShmemPutMemNbiSignalWarp. 1: lean + fence. 2: lean + s_waitcnt.
+// 3: prebuilt + fence. 4: prebuilt + s_waitcnt.
+// errors != nullptr: each side writes an iteration-specific pattern before posting and verifies
+// the payload it received after seeing the flag; errors[0] counts bad words, errors[1] is the
+// first bad iteration.
+extern "C" __global__ __attribute__((visibility("default"))) void SmallLLRdmaPingPongV(
+    uint8_t* buf, uint64_t* flags, uint64_t* times, int peer, int iters, int bytes, int initiator,
+    int half, int quietEvery, int variant, uint64_t* roundWord, int* errors) {
+  const int lane = threadIdx.x % warpSize;
+  LeanPostArgs a{buf + half, buf, bytes, flags + (initiator ? 0 : 1), roundWord};
+  auto post = [&](uint64_t v) {
+    if (variant == 0) {
+      mori::shmem::ShmemPutMemNbiSignalWarp<true>(a.dest, a.src, a.bytes, a.sigDest, v,
+                                                  mori::core::atomicType::AMO_SET, peer, 0);
+      return;
+    }
+    if (lane != 0) return;
+    switch (variant) {
+      case 1: LeanPutSignal<false, false>(a, v, peer); break;
+      case 2: LeanPutSignal<false, true>(a, v, peer); break;
+      case 3: LeanPutSignal<true, false>(a, v, peer); break;
+      default: LeanPutSignal<true, true>(a, v, peer); break;
+    }
+  };
+  uint64_t* waitFlag = flags + (initiator ? 1 : 0);
+  for (int i = 1; i <= iters; i++) {
+    if (initiator) {
+      if (errors) FillPattern(buf, bytes, i, lane);
+      post(i);
+      if (lane == 0) {
+        WaitAtLeast(waitFlag, i);
+        times[i - 1] = wall_clock64();
+      }
+      if (errors) CheckPattern(buf + half, bytes, i, lane, errors);
+    } else {
+      if (lane == 0) WaitAtLeast(waitFlag, i);
+      if (errors) {
+        CheckPattern(buf + half, bytes, i, lane, errors);
+        FillPattern(buf, bytes, i, lane);
+      }
+      post(i);
+    }
+    if (quietEvery > 0 && i % quietEvery == 0 && lane == 0) mori::shmem::ShmemQuietThread(peer);
+  }
+  if (lane == 0) mori::shmem::ShmemQuietThread(peer);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Small-token dispatch prototype: one kernel, receiver pulls, expert-major fixed slots.
+//
+// Row layout in every token table: [hidden bf16][topk int32 expert ids][topk float weights].
+// Symmetric buffers, double-buffered by round parity p:
+//   sendTab [2][T][row]           this rank's tokens (the caller writes them in: zero-copy)
+//   railRecv[2][nNodes][T][row]   the same-rail source on each remote node lands here
+//   sendFlag[2], railFlag[2][nNodes]: (round << 32) | token count, written after the data
+// Output (local memory): recvX[LE][world][T][hidden], recvCount[LE][world],
+//   recvSrc[LE][world][T] = token | k << 16, recvW[LE][world][T].
+// roundCtr[0] is the last finished round, roundCtr[1] counts finished blocks.
+//
+// Block s pulls source rank s: local sources from their own sendTab, remote ones from the
+// railRecv of the local GPU on their rail. Rounds alternate buffers, so a round can start as soon
+// as the previous one finished on this GPU: a source only reuses a buffer two rounds later, by
+// which time every reader has finished the round in between.
+constexpr int kSmallMaxItems = 256;
+
+extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
+SmallLLDispatch(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
+                uint8_t* recvX, int* recvCount, int* recvSrc, float* recvW, uint32_t* roundCtr,
+                int nTok, int rank, int world, int gpn, int T, int hidden, int topk, int LE) {
+  __shared__ int sIds[kSmallMaxItems];
+  __shared__ int sItems[kSmallMaxItems];
+  __shared__ int sNumItems;
+  __shared__ int sNumTok;
+  const int lane = threadIdx.x % warpSize;
+  const int warp = threadIdx.x / warpSize;
+  const int nWarps = blockDim.x / warpSize;
+  const int nNodes = world / gpn, myNode = rank / gpn, myLocal = rank % gpn;
+  const size_t hb = size_t(hidden) * sizeof(__hip_bfloat16);
+  const size_t row = hb + size_t(topk) * 8;
+  const size_t tabBytes = size_t(T) * row;
+  const uint32_t r = roundCtr[0] + 1;
+  const int p = r & 1;
+
+  if (blockIdx.x == 0 && warp == 0 && lane == 0) {
+    const uint64_t v = (uint64_t(r) << 32) | uint32_t(nTok);
+    __hip_atomic_store(sendFlag + p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    for (int m = 0; m < nNodes; m++) {
+      if (m == myNode) continue;
+      LeanPostArgs a{railRecv + (size_t(p) * nNodes + myNode) * tabBytes, sendTab + p * tabBytes,
+                     int((nTok > 0 ? nTok : 1) * row), railFlag + p * nNodes + myNode, nullptr};
+      LeanPutSignal<false, true>(a, v, m * gpn + myLocal);
+    }
+  }
+
+  const int s = blockIdx.x;
+  uint64_t tabAddr, flagAddr;
+  int holder;
+  if (s / gpn == myNode) {
+    holder = s;
+    tabAddr = uint64_t(sendTab + p * tabBytes);
+    flagAddr = uint64_t(sendFlag + p);
+  } else {
+    holder = myNode * gpn + s % gpn;
+    tabAddr = uint64_t(railRecv + (size_t(p) * nNodes + s / gpn) * tabBytes);
+    flagAddr = uint64_t(railFlag + p * nNodes + s / gpn);
+  }
+  const uint8_t* tab = reinterpret_cast<const uint8_t*>(mori::shmem::ShmemPtrP2p(tabAddr, holder));
+  uint64_t* flag = reinterpret_cast<uint64_t*>(mori::shmem::ShmemPtrP2p(flagAddr, holder));
+
+  if (warp == 0) {
+    uint64_t v = 0;
+    if (lane == 0) {
+      do {
+        v = mori::core::AtomicLoadRelaxedSystem(flag);
+      } while (uint32_t(v >> 32) != r);
+    }
+    v = __shfl(v, 0);
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    const int n = int(uint32_t(v));
+    const int nIds = n * topk;
+    for (int i = lane; i < nIds; i += warpSize) {
+      sIds[i] = reinterpret_cast<const int*>(tab + size_t(i / topk) * row + hb)[i % topk];
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+    // Item (t, k) goes to slot j of (local expert le, source s): j counts the earlier rows of s
+    // routed to le. Items stay ordered by (t, k).
+    int numItems = 0;
+    for (int base = 0; base < nIds; base += warpSize) {
+      const int i = base + lane;
+      int item = -1;
+      if (i < nIds && sIds[i] / LE == rank) {
+        const int le = sIds[i] % LE, t = i / topk;
+        int j = 0;
+        for (int i2 = 0; i2 < t * topk; i2++) j += (sIds[i2] == sIds[i]);
+        item = (le << 20) | (t << 12) | ((i % topk) << 8) | j;
+      }
+      const uint64_t mask = __ballot(item >= 0);
+      if (item >= 0) sItems[numItems + __popcll(mask & ((1ull << lane) - 1))] = item;
+      numItems += __popcll(mask);
+    }
+    for (int le = lane; le < LE; le += warpSize) {
+      int c = 0;
+      for (int i = 0; i < nIds; i++) c += (sIds[i] / LE == rank && sIds[i] % LE == le);
+      recvCount[le * world + s] = c;
+    }
+    if (lane == 0) {
+      sNumItems = numItems;
+      sNumTok = n;
+    }
+  }
+  __syncthreads();
+
+  // Each item's hidden row is split into nWarps chunks; unit u = (item, chunk).
+  const int numItems = sNumItems;
+  const size_t chunk = hb / nWarps;
+  for (int u = warp; u < numItems * nWarps; u += nWarps) {
+    const int item = sItems[u / nWarps], c = u % nWarps;
+    const int le = item >> 20, t = (item >> 12) & 0xff, k = (item >> 8) & 0xf, j = item & 0xff;
+    const size_t slot = (size_t(le) * world + s) * T + j;
+    const uint4* src = reinterpret_cast<const uint4*>(tab + size_t(t) * row + c * chunk);
+    uint4* dst = reinterpret_cast<uint4*>(recvX + slot * hb + c * chunk);
+    for (size_t v = lane; v < chunk / 16; v += warpSize) dst[v] = src[v];
+    if (c == 0 && lane == 0) {
+      recvSrc[slot] = t | (k << 16);
+      recvW[slot] = reinterpret_cast<const float*>(tab + size_t(t) * row + hb + topk * 4)[k];
+    }
+  }
+
+  __syncthreads();
+  if (threadIdx.x == 0 && atomicAdd(roundCtr + 1, 1u) == gridDim.x - 1) {
+    roundCtr[1] = 0;
+    roundCtr[0] = r;
+  }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Small-token combine prototype, the mirror of SmallLLDispatch.
+//
+// combIn[LE][world][T][hidden] (symmetric, zero-copy) holds the expert outputs in the dispatch
+// output layout. Block (m, t) reduces token t of source s = (node m, this rank's rail):
+//   - its topk ids and weights are still in this rank's dispatch buffers of the same round: the
+//     own sendTab for m == myNode, railRecv[p][m] otherwise (this rank is the rail holder);
+//   - the expert rows on this node are pulled over XGMI from the owners' combIn, at the slot the
+//     dispatch rule gives (j = earlier rows of s routed to the same expert), after the owner's
+//     readyFlag shows this round; the weighted sum is accumulated in fp32.
+//   m != myNode: the partial goes to combSend[p][m]; the last block of m sends all n partial rows
+//                to s with one RDMA put + combFlag[p][myNode] = (round << 32) | n.
+//   m == myNode: the block adds the other nodes' partials from combRecv[p][*] once their flags
+//                show this round, and writes out[t].
+// No buffer needs a reset: flags carry the round, and combIn is only rewritten after every source
+// has finished this combine (it starts the next dispatch only then).
+extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
+SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
+               __hip_bfloat16* combIn, uint64_t* readyFlag, float* combSend, float* combRecv,
+               uint64_t* combFlag, __hip_bfloat16* out, uint32_t* sendCnt, uint32_t* roundCtr,
+               int rank, int world, int gpn, int T, int hidden, int topk, int LE) {
+  __shared__ int sIds[kSmallMaxItems];
+  __shared__ const __hip_bfloat16* sSrc[16];
+  __shared__ float sW[16];
+  __shared__ int sNumSrc;
+  const int lane = threadIdx.x % warpSize;
+  const int warp = threadIdx.x / warpSize;
+  const int nWarps = blockDim.x / warpSize;
+  const int nNodes = world / gpn, myNode = rank / gpn, myLocal = rank % gpn;
+  const size_t hb = size_t(hidden) * sizeof(__hip_bfloat16);
+  const size_t row = hb + size_t(topk) * 8;
+  const size_t tabBytes = size_t(T) * row;
+  const uint32_t r = roundCtr[0] + 1;
+  const int p = r & 1;
+  // The dispatch of this round already moved its own round counter, so the parities agree.
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    __hip_atomic_store(readyFlag + p, uint64_t(r), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+
+  const int m = blockIdx.x / T, t = blockIdx.x % T;
+  const int s = m * gpn + myLocal;
+  const uint8_t* tab = (m == myNode) ? sendTab + p * tabBytes
+                                     : railRecv + (size_t(p) * nNodes + m) * tabBytes;
+  const int n = int(uint32_t(m == myNode ? sendFlag[p] : railFlag[p * nNodes + m]));
+  if (t < n) {
+  if (warp == 0) {
+    for (int i = lane; i < (t + 1) * topk; i += warpSize) {
+      sIds[i] = reinterpret_cast<const int*>(tab + size_t(i / topk) * row + hb)[i % topk];
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+    const __hip_bfloat16* src = nullptr;
+    float w = 0.f;
+    int owner = -1;
+    if (lane < topk) {
+      const int e = sIds[t * topk + lane];
+      owner = e / LE;
+      if (owner / gpn == myNode) {
+        const int le = e % LE;
+        int j = 0;
+        for (int i2 = 0; i2 < t * topk; i2++) j += (sIds[i2] == e);
+        const size_t off = ((size_t(le) * world + s) * T + j) * hidden;
+        src = reinterpret_cast<const __hip_bfloat16*>(
+            mori::shmem::ShmemPtrP2p(uint64_t(combIn + off), owner));
+        w = reinterpret_cast<const float*>(tab + size_t(t) * row + hb + topk * 4)[lane];
+        uint64_t* rf =
+            reinterpret_cast<uint64_t*>(mori::shmem::ShmemPtrP2p(uint64_t(readyFlag + p), owner));
+        while (mori::core::AtomicLoadRelaxedSystem(rf) != r) {
+        }
+      }
+    }
+    const uint64_t mask = __ballot(src != nullptr);
+    if (src) {
+      const int pos = __popcll(mask & ((1ull << lane) - 1));
+      sSrc[pos] = src;
+      sW[pos] = w;
+    }
+    if (lane == 0) sNumSrc = __popcll(mask);
+  }
+  __syncthreads();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+
+  // Each warp owns hidden/nWarps elements; each lane 8 of them (one 16-byte load per row).
+  const int per = hidden / nWarps;
+  const int e0 = warp * per + lane * 8;
+  const bool active = lane * 8 < per;
+  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  if (active) {
+    for (int q = 0; q < sNumSrc; q++) {
+      const uint4 v = *reinterpret_cast<const uint4*>(sSrc[q] + e0);
+      const __hip_bfloat16* b = reinterpret_cast<const __hip_bfloat16*>(&v);
+      for (int i = 0; i < 8; i++) acc[i] += sW[q] * float(b[i]);
+    }
+  }
+
+  if (m != myNode) {
+    if (active) {
+      float4* dst = reinterpret_cast<float4*>(combSend + ((size_t(p) * nNodes + m) * T + t) * hidden + e0);
+      dst[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+      dst[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(sendCnt + p * nNodes + m, 1u) == uint32_t(n - 1)) {
+      sendCnt[p * nNodes + m] = 0;
+      const size_t rowBytes = size_t(hidden) * sizeof(float);
+      LeanPostArgs a{reinterpret_cast<uint8_t*>(combRecv + (size_t(p) * nNodes + myNode) * T * hidden),
+                     reinterpret_cast<uint8_t*>(combSend + (size_t(p) * nNodes + m) * T * hidden),
+                     int(n * rowBytes), combFlag + p * nNodes + myNode, nullptr};
+      LeanPutSignal<false, true>(a, (uint64_t(r) << 32) | uint32_t(n), s);
+    }
+  } else {
+    for (int m2 = 0; m2 < nNodes; m2++) {
+      if (m2 == myNode) continue;
+      if (lane == 0) {
+        while (uint32_t(mori::core::AtomicLoadRelaxedSystem(combFlag + p * nNodes + m2) >> 32) != r) {
+        }
+      }
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      if (active) {
+        const float4* src =
+            reinterpret_cast<const float4*>(combRecv + ((size_t(p) * nNodes + m2) * T + t) * hidden + e0);
+        const float4 a0 = src[0], a1 = src[1];
+        acc[0] += a0.x; acc[1] += a0.y; acc[2] += a0.z; acc[3] += a0.w;
+        acc[4] += a1.x; acc[5] += a1.y; acc[6] += a1.z; acc[7] += a1.w;
+      }
+    }
+    if (active) {
+      for (int i = 0; i < 8; i++) out[size_t(t) * hidden + e0 + i] = __float2bfloat16(acc[i]);
+    }
+  }
+  }
+
+  __syncthreads();
+  if (threadIdx.x == 0 && atomicAdd(roundCtr + 1, 1u) == uint32_t(nNodes * T) - 1) {
+    roundCtr[1] = 0;
+    roundCtr[0] = r;
+  }
+}
+
+// buf holds the source at offset 0 and the landing zone at offset half, on both PEs.
+extern "C" __global__ __attribute__((visibility("default"))) void SmallLLRdmaPingPong(
+    uint8_t* buf, uint64_t* flags, uint64_t* times, int peer, int iters, int bytes, int initiator,
+    int half, int quietEvery) {
+  const int lane = threadIdx.x % warpSize;
+  for (int i = 1; i <= iters; i++) {
+    if (initiator) {
+      mori::shmem::ShmemPutMemNbiSignalWarp<true>(buf + half, buf, bytes, flags + 0, uint64_t(i),
+                                                  mori::core::atomicType::AMO_SET, peer, 0);
+      if (lane == 0) {
+        WaitAtLeast(flags + 1, i);
+        times[i - 1] = wall_clock64();
+      }
+    } else {
+      if (lane == 0) WaitAtLeast(flags + 0, i);
+      mori::shmem::ShmemPutMemNbiSignalWarp<true>(buf + half, buf, bytes, flags + 1, uint64_t(i),
+                                                  mori::core::atomicType::AMO_SET, peer, 0);
+    }
+    if (quietEvery > 0 && i % quietEvery == 0 && lane == 0) mori::shmem::ShmemQuietThread(peer);
+  }
+  if (lane == 0) mori::shmem::ShmemQuietThread(peer);
+}
+
+// pull == 0: each side pushes `bytes` into the peer's landing zone, then flags it.
+// pull == 1: the initiator only flags; the responder pulls `bytes` from the initiator's source
+// into its own landing zone, then flags back (the receive path of the new dispatch).
+extern "C" __global__ __attribute__((visibility("default"))) void SmallLLXgmiPingPong(
+    uint8_t* buf, uint64_t* flags, uint64_t* times, int peer, int iters, int bytes, int initiator,
+    int half, int pull) {
+  const int lane = threadIdx.x % warpSize;
+  uint8_t* peerBuf = reinterpret_cast<uint8_t*>(mori::shmem::ShmemPtrP2p(uint64_t(buf), peer));
+  uint64_t* peerFlags =
+      reinterpret_cast<uint64_t*>(mori::shmem::ShmemPtrP2p(uint64_t(flags), peer));
+  for (int i = 1; i <= iters; i++) {
+    if (initiator) {
+      if (!pull) WarpCopy(peerBuf + half, buf, bytes, lane);
+      PublishFlag(peerFlags + 0, i, lane);
+      if (lane == 0) {
+        WaitAtLeast(flags + 1, i);
+        times[i - 1] = wall_clock64();
+      }
+    } else {
+      if (lane == 0) WaitAtLeast(flags + 0, i);
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      if (pull) {
+        WarpCopy(buf + half, peerBuf, bytes, lane);
+      } else {
+        WarpCopy(peerBuf + half, buf, bytes, lane);
+      }
+      PublishFlag(peerFlags + 1, i, lane);
+    }
+  }
+}
