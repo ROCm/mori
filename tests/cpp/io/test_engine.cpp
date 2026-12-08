@@ -47,6 +47,7 @@
 #include "mori/utils/host_utils.hpp"
 #include "src/io/rdma/backend_impl.hpp"
 #include "src/io/rdma/common.hpp"
+#include "src/io/xgmi/backend_impl.hpp"
 #ifdef MORI_IO_FAULT_INJECTION
 #include "src/io/rdma/async_event_monitor.hpp"
 #include "src/io/rdma/fault_injector.hpp"
@@ -1976,6 +1977,154 @@ void CaseRdmaDeregisteredLivePeerRebuildsAtOnce() {
   b.backend->DeregisterMemory(srcDesc);
 }
 
+// A transfer a deregistration fails says the peer was deregistered. Worded as for a fence,
+// it sends whoever debugs a peer restart looking for a fence nobody made.
+void CaseRdmaDeregisterNamesItselfInTheStatus() {
+#ifndef MORI_IO_FAULT_INJECTION
+  throw TestSkip("requires a build with ENABLE_IO_FAULT_INJECTION");
+#else
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  if (!RdmaBackend::HasActiveDevices()) throw TestSkip("requires at least one active RDMA device");
+  ScopedEnvVar qps("MORI_IO_QP_PER_TRANSFER", "1");
+  constexpr size_t kSize = 64 * 1024;
+  struct DisarmOnExit {
+    ~DisarmOnExit() { FaultInjector::Instance().Disarm(); }
+  } disarmOnExit;
+
+  DirectRdmaBackend a = MakeDirectRdmaBackend("dereg_status_initiator");
+  DirectRdmaBackend b = MakeDirectRdmaBackend("dereg_status_target");
+  a.backend->RegisterRemoteEngine(b.desc);
+  RegisteredGpuMem src = AllocGpu(kSize, 0xE1);
+  RegisteredGpuMem dst = AllocGpu(kSize, 0x00);
+  MemoryDesc srcDesc = RegisterOnBackend(a, src, kSize);
+  MemoryDesc dstDesc = RegisterOnBackend(b, dst, kSize);
+  std::unique_ptr<BackendSession> sess(a.backend->CreateSession(srcDesc, dstDesc));
+  WriteAndWait(sess.get(), kSize, 1, "the first write");
+
+  // Its completion never arrives, so the write is still in flight when the peer goes.
+  FaultInjector::Instance().Arm(ParseFaultRule("cqe_drop:op=write:count=1"));
+  TransferStatus status;
+  sess->Write(0, 0, kSize, &status, 2);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  Require(status.InProgress(), "the write should wait for the completion that was dropped");
+  a.backend->DeregisterRemoteEngine(b.desc);
+  WaitOrAbort(&status, 5000, "the write the deregistration fails");
+  Require(status.Failed(), "the deregistration must fail the write in flight");
+  Require(status.Message().find("was deregistered") != std::string::npos &&
+              status.Message().find("fenced") == std::string::npos,
+          "the status must name the deregistration, got: " + status.Message());
+
+  sess.reset();
+  b.backend->DeregisterMemory(dstDesc);
+  a.backend->DeregisterMemory(srcDesc);
+#endif
+}
+
+// Subprocess of CaseXgmiTransferAfterDeregisterIsRefused. Writes 0x5A into the exporter's
+// buffer through an XgmiBackend, deregisters the exporter, then sends 0xA5 through the same
+// backend, as a transfer that chose it before the deregistration would. That one must be
+// refused: made anew for the key, the peer's state would map the old memory again, and cache
+// the mapping for an engine registered next under the key. Exit code 0 when refused.
+int RunXgmiDeregisteredWriter(const char* descPath) {
+  SetLogLevel("info");
+  int fd = open(descPath, O_RDONLY);
+  if (fd < 0) return 10;
+  char buf[4096];
+  ssize_t n = read(fd, buf, sizeof(buf));
+  close(fd);
+  if (n <= 0) return 10;
+  MemoryDesc remote;
+  msgpack::unpack(buf, static_cast<size_t>(n)).get().convert(remote);
+
+  IOEngineConfig engCfg;
+  engCfg.host = "127.0.0.1";
+  engCfg.port = 0;
+  XgmiBackend backend("xgmi_dereg_writer", engCfg, XgmiBackendConfig{});
+  EngineDesc remoteEngine;
+  remoteEngine.key = remote.engineKey;
+  char hostname[HOST_NAME_MAX];
+  gethostname(hostname, HOST_NAME_MAX);
+  remoteEngine.hostname = hostname;
+  remoteEngine.nodeId = mori::ResolveNodeId(remoteEngine.hostname);
+  remoteEngine.host = "127.0.0.1";
+  remoteEngine.port = 0;
+  remoteEngine.pid = static_cast<int>(getppid());
+  backend.RegisterRemoteEngine(remoteEngine);
+
+  void* src = nullptr;
+  HIP_RUNTIME_CHECK(hipSetDevice(0));
+  HIP_RUNTIME_CHECK(hipMalloc(&src, remote.size));
+  MemoryDesc local;
+  local.engineKey = "xgmi_dereg_writer";
+  local.id = 1;
+  local.deviceId = 0;
+  local.data = reinterpret_cast<uintptr_t>(src);
+  local.size = remote.size;
+  local.loc = MemoryLocationType::GPU;
+  auto write = [&](uint8_t value, TransferUniqueId id, TransferStatus* status) {
+    HIP_RUNTIME_CHECK(hipMemset(src, value, remote.size));
+    HIP_RUNTIME_CHECK(hipDeviceSynchronize());
+    backend.ReadWrite(local, 0, remote, 0, remote.size, status, id, /*isRead=*/false);
+    std::string err;
+    return WaitTransferDone(status, 5000, &err);
+  };
+
+  TransferStatus first;
+  if (!write(0x5A, 1, &first) || !first.Succeeded()) {
+    std::fprintf(stderr, "writer: the first write failed: %s\n", first.Message().c_str());
+    return 1;
+  }
+  backend.DeregisterRemoteEngine(remoteEngine);
+  TransferStatus late;
+  if (!write(0xA5, 2, &late) || late.Code() != StatusCode::ERR_BAD_STATE) {
+    std::fprintf(stderr, "writer: the write after the deregistration was not refused: code=%u %s\n",
+                 late.CodeUint32(), late.Message().c_str());
+    return 2;
+  }
+  HIP_RUNTIME_CHECK(hipFree(src));
+  return 0;
+}
+
+void CaseXgmiTransferAfterDeregisterIsRefused() {
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  const std::string descPath = "/dev/shm/mori_test_xgmi_dereg_" + std::to_string(getpid());
+
+  IOEngineConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  IOEngine engine("xgmi_dereg_exporter", cfg);
+  engine.CreateBackend(BackendType::XGMI, XgmiBackendConfig{});
+  constexpr size_t kSize = 1024 * 1024;
+  auto mem = RegisterGpuMemory(&engine, kSize, 0);
+  HIP_RUNTIME_CHECK(hipSetDevice(0));
+  HIP_RUNTIME_CHECK(hipMemset(mem.ptr, 0x00, kSize));
+  HIP_RUNTIME_CHECK(hipDeviceSynchronize());
+
+  msgpack::sbuffer sbuf;
+  msgpack::pack(sbuf, mem.desc);
+  int fd = open(descPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  Require(fd >= 0, "failed to create " + descPath);
+  ssize_t written = write(fd, sbuf.data(), sbuf.size());
+  close(fd);
+  Require(written == static_cast<ssize_t>(sbuf.size()), "failed to write the descriptor");
+
+  char selfExe[PATH_MAX];
+  ssize_t len = readlink("/proc/self/exe", selfExe, sizeof(selfExe) - 1);
+  Require(len > 0, "failed to read /proc/self/exe");
+  selfExe[len] = '\0';
+  const std::string cmd =
+      std::string(selfExe) + " --xgmi-deregistered-writer " + descPath + " 2>&1";
+  int rc = system(cmd.c_str());
+  unlink(descPath.c_str());
+  int exitCode = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+  Require(exitCode == 0, "writer subprocess failed with exit code " + std::to_string(exitCode));
+
+  std::vector<uint8_t> host(kSize);
+  HIP_RUNTIME_CHECK(hipMemcpy(host.data(), mem.ptr, kSize, hipMemcpyDeviceToHost));
+  Require(std::all_of(host.begin(), host.end(), [](uint8_t b) { return b == 0x5A; }),
+          "the buffer must hold the first write and only it");
+}
+
 // Writes kXfer bytes from srcBase + offset to dstBase + offset over the dma-buf
 // registration path and checks the payload landed at dstBase + offset, not at
 // dstBase. Both bases point at allocations of at least allocSize bytes.
@@ -2688,6 +2837,9 @@ int main(int argc, char* argv[]) {
   if (argc >= 3 && std::string(argv[1]) == "--hidden-device-importer") {
     return RunHiddenDeviceImporter(argv[2], argc >= 4 ? std::atoi(argv[3]) : 0);
   }
+  if (argc >= 3 && std::string(argv[1]) == "--xgmi-deregistered-writer") {
+    return RunXgmiDeregisteredWriter(argv[2]);
+  }
 
   SetLogLevel("info");
   std::vector<TestCase> cases = {
@@ -2753,6 +2905,8 @@ int main(int argc, char* argv[]) {
        CaseRdmaDeregisterThenReplacedEngineGetsTheData},
       {"rdma_deregistered_live_peer_rebuilds_at_once", CaseRdmaDeregisteredLivePeerRebuildsAtOnce},
       {"rdma_release_waits_out_an_async_event", CaseRdmaReleaseWaitsOutAnAsyncEvent},
+      {"rdma_deregister_names_itself_in_the_status", CaseRdmaDeregisterNamesItselfInTheStatus},
+      {"xgmi_transfer_after_deregister_is_refused", CaseXgmiTransferAfterDeregisterIsRefused},
       {"rdma_dmabuf_interior_range_transfer", CaseRdmaDmabufInteriorRangeTransfer},
       {"rdma_dmabuf_vmm_interior_range_transfer", CaseRdmaDmabufVmmInteriorRangeTransfer},
       {"rdma_notification_disabled_behavior", CaseRdmaNotificationDisabledBehavior},

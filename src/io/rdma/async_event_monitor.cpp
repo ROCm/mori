@@ -317,9 +317,11 @@ RdmaAsyncEventMonitor::GetResult RdmaAsyncEventMonitor::ProcessOneEvent(Watch& w
 
   EventInfo info{event.event_type, nullptr, 0, 0, -1};
   {
-    // Snapshot the union while the guard keeps the event alive, then ack before
-    // the (slower) query and logging so ibv_destroy_* waits on us as little as
-    // possible. The union members must not be touched once ack returns.
+    // Snapshot the union while the guard keeps the event alive, then ack before the
+    // report, not after it. ibv_destroy_* waits for the ack, and our destroys run under
+    // RdmaManager::mu, which the report takes: acknowledged late, the two would deadlock.
+    // A destroy waits for the report on eventMu_ instead, taken before that lock. The
+    // union members must not be touched once ack returns.
     AsyncEventAckGuard ack(&event);
     switch (DescribeAsyncEvent(event.event_type).category) {
       case Category::kCq:
