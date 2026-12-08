@@ -44,7 +44,7 @@ def main():
     rail_recv = mori_shmem_create_tensor((2, n_nodes, T, row), torch.uint8)
     send_flag = mori_shmem_create_tensor((2,), torch.int64)
     rail_flag = mori_shmem_create_tensor((2 * n_nodes,), torch.int64)
-    pos_map = mori_shmem_create_tensor((world * T,), torch.int32)
+    pos_map = mori_shmem_create_tensor((gpn * world * T,), torch.int32)
     comb_in = mori_shmem_create_tensor((max_recv, H), torch.bfloat16)
     ready_flag = mori_shmem_create_tensor((2,), torch.int64)
     comb_send = mori_shmem_create_tensor((2, n_nodes, T, H), torch.float32)

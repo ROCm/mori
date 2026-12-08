@@ -645,7 +645,8 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
 //
 // Dispatch output: outX[maxRecv][hidden], outIds[maxRecv][topk] (global expert ids),
 // outW[maxRecv][topk], outSrc[maxRecv] = source rank * T + token, totalOut[0] = row count.
-// posMap[world * T] (symmetric) = row of (source, token) on this GPU, read by combine reducers.
+// posPush[gpn][world][T] (symmetric), on the reducer of each (source, token): the row an owner GPU
+// of this node gave it, written by that owner during dispatch.
 // rowCnt[2]: the round's row counter, parity-buffered; a round zeroes the other parity, which the
 // previous round's consumers are done with by then.
 // Block (s, b) of the grid (world * blocksPerSrc) pulls source rank s. Block b == 0 parses the
@@ -655,7 +656,7 @@ constexpr int kSmallMaxTok = 256;
 
 extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
 SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
-                    uint8_t* outX, int* outIds, float* outW, int* outSrc, int* posMap,
+                    uint8_t* outX, int* outIds, float* outW, int* outSrc, int* posPush,
                     uint32_t* rowCnt, int* totalOut, uint32_t* roundCtr, int nTok, int rank,
                     int world, int gpn, int T, int hidden, int topk, int LE, uint64_t* dbgTs,
                     SmallPostDesc* descs, int blocksPerSrc, int* rowList, uint64_t* rowReady) {
@@ -704,6 +705,10 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
   }
   const uint8_t* tab = reinterpret_cast<const uint8_t*>(mori::shmem::ShmemPtrP2p(tabAddr, holder));
   uint64_t* flag = reinterpret_cast<uint64_t*>(mori::shmem::ShmemPtrP2p(flagAddr, holder));
+  // The reducer of every token of s on this node is the GPU on s's rail; resolve its slice of
+  // posPush once, before waiting for the data.
+  int* reducerPos = reinterpret_cast<int*>(mori::shmem::ShmemPtrP2p(
+      uint64_t(posPush + (size_t(myLocal) * world + s) * T), myNode * gpn + s % gpn));
 
   if (bs == 0) {
     if (warp == 0) {
@@ -736,7 +741,8 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
           const int dst = first + k0;
           sRows[numRows + k0] = (dst << 8) | t;
           if (blocksPerSrc > 1) rowList[s * T + numRows + k0] = (dst << 8) | t;
-          posMap[s * T + t] = dst;
+          // Hand the reducer the row now, so its combine reads the position locally.
+          reducerPos[t] = dst;
           outSrc[dst] = s * T + t;
           const int* ids = reinterpret_cast<const int*>(tab + size_t(t) * row + hb);
           const float* w = reinterpret_cast<const float*>(tab + size_t(t) * row + hb + topk * 4);
@@ -781,7 +787,6 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
     uint4* out = reinterpret_cast<uint4*>(outX + size_t(dst) * hb + c * chunk);
     for (size_t q = lane; q < chunk / 16; q += warpSize) out[q] = src[q];
   }
-
   __syncthreads();
   if (threadIdx.x == 0) SMALL_LL_TS(5);
   if (threadIdx.x == 0 && atomicAdd(roundCtr + 1, 1u) == gridDim.x - 1) {
@@ -793,12 +798,12 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
 // Combine for the flat layout. combIn[maxRecv][hidden] (symmetric, zero-copy) holds one row per
 // received token, already summed over this GPU's experts with the topk weights (what fused_moe
 // returns). Block (m, t) reduces token t of source s = (node m, this rank's rail): for every
-// distinct GPU of this node among the token's experts, it reads that GPU's posMap to find the row
-// (after its readyFlag shows this round, so dispatch wrote posMap), pulls the row over XGMI and
-// adds it. Partials then travel exactly as in SmallLLCombine.
+// distinct GPU of this node among the token's experts, it waits for that GPU's readyFlag, reads the
+// row the GPU pushed into posPush during dispatch, pulls the row over XGMI and adds it. Partials
+// then travel exactly as in SmallLLCombine.
 extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
 SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
-                   int* posMap, __hip_bfloat16* combIn, uint64_t* readyFlag, float* combSend,
+                   int* posPush, __hip_bfloat16* combIn, uint64_t* readyFlag, float* combSend,
                    float* combRecv, uint64_t* combFlag, __hip_bfloat16* out, uint32_t* sendCnt,
                    uint32_t* roundCtr, int rank, int world, int gpn, int T, int hidden, int topk,
                    int LE, uint64_t* dbgTs, SmallPostDesc* descs) {
@@ -815,6 +820,8 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
   const int p = r & 1;
   if (threadIdx.x == 0) SMALL_LL_TS(0);
   if (blockIdx.x == 0 && threadIdx.x == 0) {
+    // Publishes this round's dispatch writes, including the positions pushed to the reducers.
+    __threadfence_system();
     __hip_atomic_store(readyFlag + p, uint64_t(r), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
   }
 
@@ -845,8 +852,8 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
       while (mori::core::AtomicLoadRelaxedSystem(rf) != r) {
       }
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-      const int* pm = reinterpret_cast<const int*>(mori::shmem::ShmemPtrP2p(uint64_t(posMap), owner));
-      const int dst = __hip_atomic_load(pm + s * T + t, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      const int dst = __hip_atomic_load(posPush + (size_t(owner % gpn) * world + s) * T + t,
+                                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
       src = reinterpret_cast<const __hip_bfloat16*>(
           mori::shmem::ShmemPtrP2p(uint64_t(combIn + size_t(dst) * hidden), owner));
     }
