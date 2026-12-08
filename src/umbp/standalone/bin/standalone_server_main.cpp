@@ -22,23 +22,29 @@
 // Copyright © Advanced Micro Devices, Inc. All rights reserved.
 //
 // MIT License
+#include <google/protobuf/struct.pb.h>
+#include <google/protobuf/util/json_util.h>
 #include <pthread.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
@@ -129,6 +135,41 @@ bool AnyEnv(const std::vector<const char*>& names) {
     if (EnvString(name).has_value()) return true;
   }
   return false;
+}
+
+// UMBP_STANDALONE_TENANT_DRAM_BUDGETS='{"blue":"8388608","green":"4194304"}'.
+// Unset or an empty object leaves the pool shared and keys unscoped.
+bool ParseTenantDramBudgetsFromEnv(std::map<std::string, uint64_t>* budgets, std::string* error) {
+  constexpr char kEnv[] = "UMBP_STANDALONE_TENANT_DRAM_BUDGETS";
+  const char* raw = std::getenv(kEnv);
+  if (!raw) return true;
+
+  google::protobuf::Struct object;
+  const auto status = google::protobuf::util::JsonStringToMessage(raw, &object);
+  if (!status.ok()) {
+    *error = std::string(kEnv) + ": " + status.ToString();
+    return false;
+  }
+
+  for (const auto& [tenant_id, value] : object.fields()) {
+    if (tenant_id.empty()) {
+      *error = std::string(kEnv) + ": tenant_id must not be empty";
+      return false;
+    }
+    // Limits are decimal strings: a JSON number is a double and cannot hold
+    // every uint64_t.
+    const auto& text = value.string_value();
+    uint64_t bytes;
+    const char* end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, bytes);
+    if (ec != std::errc{} || ptr != end) {
+      *error =
+          std::string(kEnv) + ": expected a uint64 decimal string for tenant '" + tenant_id + "'";
+      return false;
+    }
+    budgets->emplace(tenant_id, bytes);
+  }
+  return true;
 }
 
 bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
@@ -322,7 +363,9 @@ int main(int argc, char** argv) {
     MORI_UMBP_ERROR("[StandaloneServer] {}", config_error);
     return 1;
   }
-  if (!config.Validate(&config_error)) {
+  std::map<std::string, uint64_t> tenant_dram_budgets;
+  if (!config.Validate(&config_error) ||
+      !ParseTenantDramBudgetsFromEnv(&tenant_dram_budgets, &config_error)) {
     MORI_UMBP_ERROR("[StandaloneServer] invalid backend config: {}", config_error);
     return 1;
   }
@@ -347,7 +390,8 @@ int main(int argc, char** argv) {
 
   std::unique_ptr<mori::umbp::standalone::StandaloneServer> server;
   try {
-    server = std::make_unique<mori::umbp::standalone::StandaloneServer>(config, address);
+    server = std::make_unique<mori::umbp::standalone::StandaloneServer>(
+        config, address, std::move(tenant_dram_budgets));
   } catch (const std::exception& exc) {
     MORI_UMBP_ERROR("[StandaloneServer] backend initialization failed: {}", exc.what());
     return 1;

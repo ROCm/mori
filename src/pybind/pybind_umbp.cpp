@@ -293,7 +293,9 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("lookup_timeout_ms", &UMBPStandaloneProcessConfig::lookup_timeout_ms)
       .def_readwrite("worker_node_id", &UMBPStandaloneProcessConfig::worker_node_id)
       .def_readwrite("worker_node_address", &UMBPStandaloneProcessConfig::worker_node_address)
-      .def_readwrite("tags", &UMBPStandaloneProcessConfig::tags);
+      .def_readwrite("tags", &UMBPStandaloneProcessConfig::tags)
+      .def_readwrite("tenant_id", &UMBPStandaloneProcessConfig::tenant_id)
+      .def_readwrite("tenant_dram_budgets", &UMBPStandaloneProcessConfig::tenant_dram_budgets);
 
   py::class_<UMBPSimConfig>(m, "UMBPSimConfig")
       .def(py::init<>())

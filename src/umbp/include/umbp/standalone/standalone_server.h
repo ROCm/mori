@@ -24,6 +24,7 @@
 // MIT License
 #pragma once
 
+#include <map>
 #include <memory>
 #include <string>
 
@@ -52,7 +53,11 @@ int ResolveMetricsPortFromEnv(bool* ok, std::string* error);
 
 class StandaloneServer {
  public:
-  StandaloneServer(UMBPConfig config, std::string address);
+  // `tenant_dram_budgets` maps each deployment's tenant_id to its fixed DRAM
+  // limit in bytes. Empty (the default) leaves the pool shared and keys
+  // unscoped; otherwise every request must name a configured tenant.
+  StandaloneServer(UMBPConfig config, std::string address,
+                   std::map<std::string, uint64_t> tenant_dram_budgets = {});
   ~StandaloneServer();
 
   bool Start();

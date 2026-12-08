@@ -295,6 +295,12 @@ class MediumBackend : public MetricSource {
   // ClearFullSyncAcked().
   virtual void ClearLocal() = 0;
 
+  // Drop every key starting with `prefix` -- one standalone tenant's
+  // namespace -- without the master full-sync or write gate ClearLocal()
+  // starts. Pending writes under the prefix fail at commit; pages still read
+  // stay reserved until released. False when the medium cannot do this.
+  virtual bool ClearKeyPrefix(const std::string& /*prefix*/) { return false; }
+
   // Called by the heartbeat thread once master has acked the first full-sync
   // empty snapshot.  Re-enables allocation.
   virtual void ClearFullSyncAcked() = 0;

@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstddef>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,6 +44,8 @@
 #endif
 
 #include "umbp/distributed/peer/backend/page_backend.h"
+#include "umbp/standalone/tenant_key.h"
+#include "umbp/standalone/tenant_quota_manager.h"
 
 namespace mori::umbp {
 
@@ -81,6 +84,128 @@ std::optional<AllocateResult> AllocateOk(PageBackend& a, const std::string& key,
 }  // namespace
 
 // ---- Allocate / Commit / Resolve happy path ---------------------------------
+
+TEST(PageBackend, ScopedClearReleasesBudgetWhenReservedPagesAreFreed) {
+  constexpr uint64_t page = 4096;
+  auto quotas = std::make_shared<standalone::TenantQuotaManager>(
+      std::map<std::string, uint64_t>{{"a", page}, {"b", page}});
+  PageBackend::OwnershipConfig config;
+  config.buffer_sizes = {2 * page};
+  config.quota = quotas;
+  PageBackend backend(TierType::DRAM, page, config, std::chrono::seconds(30));
+  ASSERT_TRUE(backend.Init(nullptr));
+  const auto a = standalone::TenantKey{"a", "key"}.Encode();
+  const auto b = standalone::TenantKey{"b", "key"}.Encode();
+  const auto prefix = standalone::TenantKey::Prefix("a");
+  auto pending = backend.Allocate(a, 1);
+  auto other = backend.Allocate(b, 1);
+  ASSERT_TRUE(HasSlot(pending));
+  ASSERT_TRUE(HasSlot(other));
+  uint64_t committed = 0;
+  EXPECT_FALSE(backend.Commit(pending.slot_id, b, committed));
+  ASSERT_TRUE(backend.ClearKeyPrefix(prefix));
+  EXPECT_FALSE(HasSlot(backend.Allocate(a, 1)));
+  EXPECT_FALSE(backend.Commit(pending.slot_id, a, committed));
+  EXPECT_TRUE(backend.Commit(other.slot_id, b, committed));
+  pending = backend.Allocate(a, 1);
+  ASSERT_TRUE(HasSlot(pending));
+  ASSERT_TRUE(backend.Abort(pending.slot_id));
+  pending = backend.Allocate(a, 1);
+  ASSERT_TRUE(HasSlot(pending));
+  ASSERT_TRUE(backend.Commit(pending.slot_id, a, committed));
+
+  auto read = backend.BatchResolve({a}, false, false, ResolveReader::kLocal);
+  ASSERT_TRUE(read.front().hold);
+  ASSERT_TRUE(backend.ClearKeyPrefix(prefix));
+  EXPECT_FALSE(backend.Contains(a));
+  EXPECT_TRUE(backend.Contains(b));
+  backend.RunReaperOnceForTest();
+  EXPECT_FALSE(HasSlot(backend.Allocate(a, 1)));
+  EXPECT_EQ(quotas->ChargedBytes("a"), page);
+  read.clear();
+  backend.RunReaperOnceForTest();
+  EXPECT_EQ(quotas->ChargedBytes("a"), 0u);
+  pending = backend.Allocate(a, 1);
+  ASSERT_TRUE(HasSlot(pending));
+  ASSERT_TRUE(backend.Commit(pending.slot_id, a, committed));
+  EXPECT_EQ(backend.Evict({a}).front().bytes_freed, 1u);
+  EXPECT_TRUE(HasSlot(backend.Allocate(a, page)));
+  // An empty prefix is not a namespace; the full clear is ClearLocal().
+  EXPECT_FALSE(backend.ClearKeyPrefix(""));
+  EXPECT_TRUE(backend.Contains(b));
+}
+
+TEST(PageBackend, TenantChargeIsSharedAcrossBackendsAndRefundedOnExpiryOrNoSpace) {
+  constexpr uint64_t page = 4096;
+  auto quotas = std::make_shared<standalone::TenantQuotaManager>(
+      std::map<std::string, uint64_t>{{"tenant", 2 * page}});
+  PageBackend::OwnershipConfig config;
+  config.buffer_sizes = {page};
+  config.quota = quotas;
+  PageBackend first(TierType::DRAM, page, config, std::chrono::milliseconds(0),
+                    std::chrono::milliseconds(0), std::chrono::hours(1));
+  PageBackend second(TierType::DRAM, page, config, std::chrono::seconds(30));
+  ASSERT_TRUE(first.Init(nullptr));
+  ASSERT_TRUE(second.Init(nullptr));
+  const auto key = [](const char* name) { return standalone::TenantKey{"tenant", name}.Encode(); };
+  ASSERT_TRUE(HasSlot(first.Allocate(key("one"), 1)));
+  EXPECT_EQ(first.Allocate(key("two"), 1).outcome, AllocateOutcome::kFailedNoSpace);
+  ASSERT_TRUE(HasSlot(second.Allocate(key("two"), 1)));
+  EXPECT_EQ(first.Allocate(key("three"), 1).outcome, AllocateOutcome::kFailed);
+  first.RunReaperOnceForTest();
+  EXPECT_TRUE(HasSlot(first.Allocate(key("three"), 1)));
+  // A key that names no tenant is never charged, so it is never stored.
+  EXPECT_EQ(second.Allocate("unscoped", 1).outcome, AllocateOutcome::kFailed);
+}
+
+TEST(PageBackend, CommitRejectsAKeyOtherThanTheOneAllocated) {
+  constexpr uint64_t page = 4096;
+  PageBackend::OwnershipConfig config;
+  config.buffer_sizes = {page};
+  PageBackend backend(TierType::DRAM, page, config, std::chrono::seconds(30));
+  ASSERT_TRUE(backend.Init(nullptr));
+  const auto pending = backend.Allocate("mine", 1);
+  ASSERT_TRUE(HasSlot(pending));
+  uint64_t committed = 0;
+  EXPECT_FALSE(backend.Commit(pending.slot_id, "theirs", committed));
+  EXPECT_FALSE(backend.Contains("theirs"));
+  // The slot is untouched: its own key still commits.
+  EXPECT_TRUE(backend.Commit(pending.slot_id, "mine", committed));
+  EXPECT_TRUE(backend.Contains("mine"));
+}
+
+TEST(TenantQuotaManager, BudgetsMustBeWholePagesThatFitThePool) {
+  constexpr uint64_t page = 4096;
+  using Budgets = std::map<std::string, uint64_t>;
+  EXPECT_NO_THROW(standalone::TenantQuotaManager(Budgets{{"a", page}, {"b", 2 * page}})
+                      .ValidateCapacity(3 * page, page));
+  EXPECT_THROW(standalone::TenantQuotaManager(Budgets{{"a", page}, {"b", 2 * page}})
+                   .ValidateCapacity(2 * page, page),
+               std::invalid_argument);
+  EXPECT_THROW(
+      standalone::TenantQuotaManager(Budgets{{"a", page + 1}}).ValidateCapacity(4 * page, page),
+      std::invalid_argument);
+  EXPECT_THROW(standalone::TenantQuotaManager(Budgets{{"", page}}), std::invalid_argument);
+}
+
+TEST(TenantQuotaManager, ReportsBudgetChargeAndRejectionsPerTenant) {
+  constexpr uint64_t page = 4096;
+  standalone::TenantQuotaManager quotas({{"a", page}, {"b", 2 * page}});
+  const auto held = quotas.Reserve(standalone::TenantKey{"a", "k"}.Encode(), page);
+  ASSERT_NE(held, nullptr);
+  EXPECT_EQ(quotas.Reserve(standalone::TenantKey{"a", "k2"}.Encode(), page), nullptr);
+  EXPECT_EQ(quotas.Reserve("not a tenant key", page), nullptr);
+
+  std::map<std::pair<std::string, std::string>, uint64_t> seen;
+  for (const auto& sample : quotas.SampleMetrics()) {
+    ASSERT_EQ(sample.labels.size(), 1u);
+    seen[{sample.name, sample.labels.front().second}] = sample.value;
+  }
+  EXPECT_EQ((seen[{MORI_UMBP_METRIC_TENANT_DRAM_BUDGET_BYTES, "b"}]), 2 * page);
+  EXPECT_EQ((seen[{MORI_UMBP_METRIC_TENANT_DRAM_CHARGED_BYTES, "a"}]), page);
+  EXPECT_EQ((seen[{MORI_UMBP_METRIC_TENANT_DRAM_REJECTIONS_TOTAL, "a"}]), 1u);
+  EXPECT_EQ((seen[{MORI_UMBP_METRIC_TENANT_DRAM_REJECTIONS_TOTAL, "b"}]), 0u);
+}
 
 TEST(PageBackend, NumaBindingAndPreferredAllocationAgree) {
 #if defined(__linux__) && defined(__NR_move_pages)

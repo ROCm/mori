@@ -254,6 +254,18 @@ TEST_P(SimApiTest, PublicApisNeverAccessPayloadAndRecordOutcomes) {
   EXPECT_TRUE(saw_put && saw_partial);
 }
 
+TEST_P(SimApiTest, RepeatedKeysShareCopyFailure) {
+  // The pool can allocate DRAM, but this profile has no CPU-to-CPU copy path.
+  Profile(R"({"cpu_gpu":{"channel":"link","latency_ns":0,"bandwidth_bytes_per_second":1e12}})");
+  auto client = Client(Config(), GetParam());
+  const auto ptr = Buffer(kPage);
+  ASSERT_TRUE(client->RegisterMemory(ptr, kPage));
+  EXPECT_EQ(client->BatchPut({"a", "a"}, {ptr, ptr}, {1, 1}), (std::vector<bool>{false, false}));
+  EXPECT_EQ(client->BatchPutRanges({"b", "b"}, {1, 1}, {{ptr}, {ptr}}, {{1}, {1}}, {{0}, {0}}),
+            (std::vector<bool>{false, false}));
+  EXPECT_EQ(client->BatchExists({"a", "b"}), (std::vector<bool>{false, false}));
+}
+
 TEST_P(SimApiTest, IndexerMetadataPreservesScalarTraceAndFlushFailure) {
   auto config = Config();
   auto client = Client(config, GetParam());

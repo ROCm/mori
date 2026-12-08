@@ -45,8 +45,18 @@ namespace mori::umbp {
 /// which is why there is no separate local implementation.
 class DistributedClient : public IUMBPClient {
  public:
-  explicit DistributedClient(const UMBPConfig& config);
+  // `dram_quota` divides the node's DRAM between owners (standalone tenant
+  // budgets); null leaves the pool shared.
+  explicit DistributedClient(const UMBPConfig& config,
+                             std::shared_ptr<DramQuota> dram_quota = nullptr);
   ~DistributedClient() override;
+
+  struct LocalDramSize {
+    uint64_t usable_bytes = 0;  // Summed over this node's DRAM pools.
+    uint64_t page_bytes = 0;    // 0 when the node has no DRAM pool.
+  };
+  LocalDramSize LocalDram() const;
+
   void ConfigureKvIndexer(const KvIndexerConfig& config) override;
   KvMetadataPin RegisterKvBlock(const KvBlockMetadata& block) override;
 
@@ -87,6 +97,8 @@ class DistributedClient : public IUMBPClient {
   bool SetLocalEvictionHooks(LocalEvictionHooks hooks) override;
 
   bool Clear() override;
+  // Remove one standalone tenant's keys; see PoolClient::ClearKeyPrefix.
+  bool ClearKeyPrefix(const std::string& prefix);
   bool Flush() override;
   void Close() override;
   bool IsDistributed() const override;
@@ -151,5 +163,9 @@ class DistributedClient : public IUMBPClient {
   mutable std::shared_mutex op_mutex_;
   bool closed_ = false;
 };
+
+// Construct the storage client from a resolved deployment and attach its optional indexer.
+std::unique_ptr<DistributedClient> CreateDistributedClient(
+    const UMBPConfig& config, std::shared_ptr<DramQuota> dram_quota = nullptr);
 
 }  // namespace mori::umbp

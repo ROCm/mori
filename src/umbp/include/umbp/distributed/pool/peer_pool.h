@@ -41,6 +41,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "umbp/distributed/pool/pool_policy.h"
@@ -179,7 +180,10 @@ class PeerPool {
             fabric_direct_failures_.load(std::memory_order_relaxed)};
   }
 
-  std::vector<PoolAllocateResult> BatchAllocate(const std::vector<PoolPlacementRequest>& requests);
+  // Local writers use (repeat, first) indices to return one commit outcome for both entries.
+  using BatchDuplicates = std::vector<std::pair<size_t, size_t>>;
+  std::vector<PoolAllocateResult> BatchAllocate(const std::vector<PoolPlacementRequest>& requests,
+                                                BatchDuplicates* duplicates = nullptr);
   // `writer` names the remote node when any request carries pull ranges.
   std::vector<PoolCommitResult> BatchCommit(const std::vector<PoolCommitRequest>& requests,
                                             const FabricDirectPeer* writer = nullptr);
@@ -231,6 +235,9 @@ class PeerPool {
   // Every key unscoped: freed from the medium that currently holds it.
   std::vector<PoolEvictResult> Evict(const std::vector<std::string>& keys, PoolEvictMode mode);
   void ClearLocal();
+  // Drop one standalone tenant's keys (see MediumBackend::ClearKeyPrefix).
+  // False if a backend could not, or the pool holds tier or prefetch copies.
+  bool ClearKeyPrefix(const std::string& prefix);
   std::vector<KvEvent> DrainPendingEvents();
   std::vector<KvEvent> SnapshotOwnedKeysForFullSync();
   std::map<std::string, LogicalTierCapacity> LogicalTierCapacities() const;

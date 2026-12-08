@@ -64,6 +64,19 @@ TEST(StandaloneConfig, RejectsPolicyWhenOnlyAttachingToServer) {
   EXPECT_NE(error.find("standalone storage settings require auto_start"), std::string::npos);
 }
 
+TEST(StandaloneConfig, BudgetsBelongToServerStartup) {
+  auto config = StandaloneConfig();
+  auto& standalone = *config.standalone_process;
+  standalone.tenant_id = "blue";
+  EXPECT_TRUE(config.Validate());
+  standalone.tenant_dram_budgets = {{"blue", 8192}};
+  EXPECT_FALSE(config.Validate());
+  standalone.auto_start = true;
+  EXPECT_TRUE(config.Validate());
+  standalone.tenant_id = "another";
+  EXPECT_FALSE(config.Validate());
+}
+
 TEST(StandaloneConfig, RejectsZeroPageSizeForServerPolicy) {
   auto config = StandaloneConfig();
   auto& standalone = *config.standalone_process;
