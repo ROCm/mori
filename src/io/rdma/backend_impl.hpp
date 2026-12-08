@@ -72,6 +72,9 @@ EpPairVec InterleaveEndpointsByLocalDevice(const EpPairVec& eps,
 
 // Connections a fence cut, as parallel lists of QP numbers: the fencing engine's
 // (`localQpns`) and the fenced peer's (`peerQpns`).
+// Why a peer's connections are cut, for the status of the transfers failed and the logs.
+enum class CutCause { kFence, kDeregistration };
+
 struct CutConnections {
   std::vector<uint32_t> localQpns;
   std::vector<uint32_t> peerQpns;
@@ -159,7 +162,9 @@ class RdmaManager {
   // that notices its connection died would rebuild one and keep writing; whatever
   // it still had queued for the abandoned transfer would then land in memory that
   // may already belong to someone else.
-  FenceResult FenceRemoteEngine(const EngineKey& remoteKey, SnapshotVector* released);
+  // `cause` only words the status of the failed transfers and the logs.
+  FenceResult FenceRemoteEngine(const EngineKey& remoteKey, SnapshotVector* released,
+                                CutCause cause = CutCause::kFence);
 
   // Lets a fenced peer connect again. The caller decides when that is safe, which is
   // once nothing the peer still has queued can reach buffers that were handed out.
@@ -554,7 +559,7 @@ class RdmaBackend : public Backend {
   // FenceRemoteEngine and UnfenceRemoteEngine with fenceMu_ held. An unfence for a
   // deregistration sends its notice to `deregistered`, whose address the control plane
   // has already forgotten.
-  FenceResult FenceLocked(const EngineKey& remote);
+  FenceResult FenceLocked(const EngineKey& remote, CutCause cause = CutCause::kFence);
   bool UnfenceLocked(const EngineKey& remote, const EngineDesc* deregistered);
   RdmaBackendSession* GetOrCreateSessionCached(const MemoryDesc& local, const MemoryDesc& remote);
   void InvalidateSessionsForMemory(MemoryUniqueId id);
@@ -611,6 +616,7 @@ class RdmaBackend : public Backend {
   // side of a cut QP.
   struct FencedRelease {
     std::chrono::steady_clock::time_point at;
+    CutCause cause{CutCause::kFence};
     RdmaManager::SnapshotVector endpoints;
     std::vector<std::unique_ptr<RdmaBackendSession>> sessions;
   };
