@@ -64,6 +64,7 @@ def main():
               comb_recv, comb_flag):
         t.zero_()
     out_x = torch.zeros((max_recv, H), dtype=torch.bfloat16, device="cuda")
+    out_scales = torch.zeros(max_recv * 4, dtype=torch.uint8, device="cuda")  # bf16 rows carry no scales
     out_ids = torch.zeros((max_recv, K), dtype=torch.int32, device="cuda")
     out_w = torch.zeros((max_recv, K), dtype=torch.float32, device="cuda")
     out_src = torch.zeros(max_recv, dtype=torch.int32, device="cuda")
@@ -143,11 +144,11 @@ def main():
             dist.barrier()
             disp_kernel.launch((world * blocks_per_src(n),), (1024,), 0, stream(), send_tab.data_ptr(),
                                rail_recv.data_ptr(), send_flag.data_ptr(), rail_flag.data_ptr(),
-                               out_x.data_ptr(), out_ids.data_ptr(), out_w.data_ptr(),
+                               out_x.data_ptr(), out_scales.data_ptr(), out_ids.data_ptr(), out_w.data_ptr(),
                                out_src.data_ptr(), pos_map.data_ptr(), row_cnt.data_ptr(),
-                               total.data_ptr(), disp_round.data_ptr(), n, rank, world, gpn, T, H,
-                               K, LE, 0, post_descs.data_ptr(), blocks_per_src(n),
-                               row_list.data_ptr(), row_ready.data_ptr())
+                               total.data_ptr(), disp_round.data_ptr(), n, rank, world, gpn, T, H * 2,
+                               0, K, LE, 0, post_descs.data_ptr(), blocks_per_src(n),
+                               row_list.data_ptr(), row_ready.data_ptr(), 0, 0, 0, 0)
             torch.cuda.synchronize()
             st = int(total[0])
             s_rows = (out_x[:st].cpu(), out_ids[:st].cpu(), out_w[:st].cpu())
@@ -159,7 +160,7 @@ def main():
                                pos_map.data_ptr(), comb_in.data_ptr(), ready_flag.data_ptr(),
                                comb_send.data_ptr(), comb_recv.data_ptr(), comb_flag.data_ptr(),
                                out.data_ptr(), send_cnt.data_ptr(), comb_round.data_ptr(), rank,
-                               world, gpn, T, H, K, LE, 0, post_descs.data_ptr())
+                               world, gpn, T, H, K, LE, 0, post_descs.data_ptr(), H * 2, 0, 0, 0, 0)
             torch.cuda.synchronize()
             s_final = out[:n].cpu().clone()
             refresh_descs()

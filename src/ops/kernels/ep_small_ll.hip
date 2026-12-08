@@ -656,22 +656,55 @@ constexpr int kSmallMaxTok = 256;
 
 extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
 SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
-                    uint8_t* outX, int* outIds, float* outW, int* outSrc, int* posPush,
+                    uint8_t* outX, uint8_t* outScales, int* outIds, float* outW, int* outSrc,
+                    int* posPush,
                     uint32_t* rowCnt, int* totalOut, uint32_t* roundCtr, int nTok, int rank,
-                    int world, int gpn, int T, int hidden, int topk, int LE, uint64_t* dbgTs,
-                    SmallPostDesc* descs, int blocksPerSrc, int* rowList, uint64_t* rowReady) {
+                    int world, int gpn, int T, int tokBytes, int scaleBytes, int topk, int LE,
+                    uint64_t* dbgTs,
+                    SmallPostDesc* descs, int blocksPerSrc, int* rowList, uint64_t* rowReady,
+                    const uint8_t* inX, const uint8_t* inScales, const int* inIds,
+                    const float* inW) {
   __shared__ int sRows[kSmallMaxTok];
   __shared__ int sNumRows;
   const int lane = threadIdx.x % warpSize;
   const int warp = threadIdx.x / warpSize;
   const int nWarps = blockDim.x / warpSize;
   const int nNodes = world / gpn, myNode = rank / gpn, myLocal = rank % gpn;
-  const size_t hb = size_t(hidden) * sizeof(__hip_bfloat16);
-  const size_t row = hb + size_t(topk) * 8;
+  const size_t hb = size_t(tokBytes);
+  const size_t meta = hb + size_t(scaleBytes);  // ids and weights follow the scales
+  const size_t row = meta + size_t(topk) * 8;
   const size_t tabBytes = size_t(T) * row;
   const uint32_t r = roundCtr[0] + 1;
   const int p = r & 1;
   if (threadIdx.x == 0) SMALL_LL_TS(0);
+
+  // inX != nullptr: block 0 packs this rank's tokens into the round's send table first (rows
+  // [tokens][scales][ids][weights]), so callers need no staging copy.
+  if (blockIdx.x == 0 && inX != nullptr) {
+    uint8_t* tabOut = sendTab + p * tabBytes;
+    const int tokVecs = int(hb / 16);
+    for (int i = threadIdx.x; i < nTok * tokVecs; i += blockDim.x) {
+      const int tt = i / tokVecs, q = i % tokVecs;
+      reinterpret_cast<uint4*>(tabOut + size_t(tt) * row)[q] =
+          reinterpret_cast<const uint4*>(inX + size_t(tt) * hb)[q];
+    }
+    const int metaWords = int(scaleBytes / 4) + 2 * topk;
+    for (int i = threadIdx.x; i < nTok * metaWords; i += blockDim.x) {
+      const int tt = i / metaWords, q = i % metaWords;
+      uint32_t v;
+      if (q < scaleBytes / 4) {
+        v = reinterpret_cast<const uint32_t*>(inScales + size_t(tt) * scaleBytes)[q];
+      } else if (q < scaleBytes / 4 + topk) {
+        v = uint32_t(inIds[tt * topk + (q - scaleBytes / 4)]);
+      } else {
+        v = __float_as_uint(inW[tt * topk + (q - scaleBytes / 4 - topk)]);
+      }
+      reinterpret_cast<uint32_t*>(tabOut + size_t(tt) * row + hb)[q] = v;
+    }
+    // sendTab is uncached: completed stores are visible to peers and the NIC.
+    __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __syncthreads();
+  }
 
   if (blockIdx.x == 0 && warp == 0 && lane == 0) {
     rowCnt[p ^ 1] = 0;
@@ -728,7 +761,7 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
         const int t = base + lane;
         bool mine = false;
         if (t < n) {
-          const int* ids = reinterpret_cast<const int*>(tab + size_t(t) * row + hb);
+          const int* ids = reinterpret_cast<const int*>(tab + size_t(t) * row + meta);
           for (int k = 0; k < topk; k++) mine |= (ids[k] / LE == rank);
         }
         const uint64_t mask = __ballot(mine);
@@ -744,8 +777,8 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
           // Hand the reducer the row now, so its combine reads the position locally.
           reducerPos[t] = dst;
           outSrc[dst] = s * T + t;
-          const int* ids = reinterpret_cast<const int*>(tab + size_t(t) * row + hb);
-          const float* w = reinterpret_cast<const float*>(tab + size_t(t) * row + hb + topk * 4);
+          const int* ids = reinterpret_cast<const int*>(tab + size_t(t) * row + meta);
+          const float* w = reinterpret_cast<const float*>(tab + size_t(t) * row + meta + topk * 4);
           for (int k = 0; k < topk; k++) {
             outIds[size_t(dst) * topk + k] = ids[k];
             outW[size_t(dst) * topk + k] = w[k];
@@ -786,6 +819,11 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
     const uint4* src = reinterpret_cast<const uint4*>(tab + size_t(t) * row + c * chunk);
     uint4* out = reinterpret_cast<uint4*>(outX + size_t(dst) * hb + c * chunk);
     for (size_t q = lane; q < chunk / 16; q += warpSize) out[q] = src[q];
+    if (c == 0 && scaleBytes > 0) {
+      const uint32_t* ss = reinterpret_cast<const uint32_t*>(tab + size_t(t) * row + hb);
+      uint32_t* so = reinterpret_cast<uint32_t*>(outScales + size_t(dst) * scaleBytes);
+      for (int q = lane; q < scaleBytes / 4; q += warpSize) so[q] = ss[q];
+    }
   }
   __syncthreads();
   if (threadIdx.x == 0) SMALL_LL_TS(5);
@@ -806,23 +844,44 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
                    int* posPush, __hip_bfloat16* combIn, uint64_t* readyFlag, float* combSend,
                    float* combRecv, uint64_t* combFlag, __hip_bfloat16* out, uint32_t* sendCnt,
                    uint32_t* roundCtr, int rank, int world, int gpn, int T, int hidden, int topk,
-                   int LE, uint64_t* dbgTs, SmallPostDesc* descs) {
+                   int LE, uint64_t* dbgTs, SmallPostDesc* descs, int tokBytes, int scaleBytes,
+                   const __hip_bfloat16* inComb, const int* recvRows, uint32_t* stageCnt) {
   __shared__ const __hip_bfloat16* sSrc[kSmallMaxTopk];
   __shared__ int sNumSrc;
   const int lane = threadIdx.x % warpSize;
   const int warp = threadIdx.x / warpSize;
   const int nWarps = blockDim.x / warpSize;
   const int nNodes = world / gpn, myNode = rank / gpn, myLocal = rank % gpn;
-  const size_t hb = size_t(hidden) * sizeof(__hip_bfloat16);
-  const size_t row = hb + size_t(topk) * 8;
+  // Dispatch rows: [tokBytes token][scaleBytes scales][topk ids][topk weights].
+  const size_t meta = size_t(tokBytes) + size_t(scaleBytes);
+  const size_t row = meta + size_t(topk) * 8;
   const size_t tabBytes = size_t(T) * row;
   const uint32_t r = roundCtr[0] + 1;
   const int p = r & 1;
   if (threadIdx.x == 0) SMALL_LL_TS(0);
-  if (blockIdx.x == 0 && threadIdx.x == 0) {
-    // Publishes this round's dispatch writes, including the positions pushed to the reducers.
-    __threadfence_system();
-    __hip_atomic_store(readyFlag + p, uint64_t(r), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  if (inComb == nullptr) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      // Publishes this round's dispatch writes, including the positions pushed to the reducers.
+      __threadfence_system();
+      __hip_atomic_store(readyFlag + p, uint64_t(r), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+  } else {
+    // Stage this rank's expert outputs (recvRows[0] rows) into combIn, every block a share; the
+    // last block to finish publishes them and raises the ready flag.
+    const int rows = recvRows[0];
+    const int vecsPerRow = hidden * int(sizeof(__hip_bfloat16)) / 16;
+    const int total = rows * vecsPerRow;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+      reinterpret_cast<uint4*>(combIn)[i] = reinterpret_cast<const uint4*>(inComb)[i];
+    }
+    // combIn is uncached; one system fence below, in the last block, publishes everything.
+    __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(stageCnt + p, 1u) == gridDim.x - 1) {
+      stageCnt[p] = 0;
+      __threadfence_system();
+      __hip_atomic_store(readyFlag + p, uint64_t(r), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
   }
 
   const int m = blockIdx.x / T, t = blockIdx.x % T;
@@ -836,7 +895,7 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
   if (warp == 0) {
     int owner = -1;
     if (lane < topk) {
-      owner = reinterpret_cast<const int*>(tab + size_t(t) * row + hb)[lane] / LE;
+      owner = reinterpret_cast<const int*>(tab + size_t(t) * row + meta)[lane] / LE;
       if (owner / gpn != myNode) owner = -1;
     }
     // One row per distinct owner GPU: keep the lowest lane of each owner.
