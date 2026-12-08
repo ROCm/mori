@@ -101,6 +101,16 @@ class AnvilLib {
   // Get the SDMA queue for a given src/dst node pair and channel index.
   SdmaQueue* getSdmaQueue(int srcNode, int dstNode, int channelIdx = 0);
 
+  // True where a GPU keeps one pool of queues for every peer instead of queues per peer link.
+  bool usesQueuePool(int node) { return isGfx1250(node); }
+
+  // Grow srcNode's queue pool to `count` queues (see the definition for where they go). Returns
+  // the pool size: at least `count` unless every engine is full, then fewer, possibly 0.
+  int ensureQueuePool(int srcNode, int count);
+
+  // Queue `idx` of srcNode's pool, or null past its end.
+  SdmaQueue* getPoolQueue(int srcNode, int idx);
+
   // Map a HIP device ordinal to its KFD sysfs node id. For single-process callers
   // (e.g. the examples) that only have HIP device ids; multi-process collectives
   // should exchange node ids out-of-band instead (see Context::KfdNodeId).
@@ -200,6 +210,15 @@ class AnvilLib {
   };
   std::unordered_map<int, Mi308xEngineUse> mi308x_engine_use_;
   std::unordered_map<std::pair<int, int>, uint32_t, PairHash> mi308x_link_engine_;
+
+  // Per source node: the queue pool (ensureQueuePool), guarded by channels_mutex_.
+  struct QueuePool {
+    SdmaQueueVector queues;
+    std::array<int, 32> onEngine{};  // pool queues per engine
+    uint32_t full = 0;               // engines KFD refused a queue on
+    int cursor = 0;                  // next position in the engine order
+  };
+  std::unordered_map<int, QueuePool> queue_pools_;
 };
 
 extern AnvilLib& anvil;

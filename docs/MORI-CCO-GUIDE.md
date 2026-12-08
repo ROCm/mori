@@ -155,7 +155,7 @@ every rank calls it, in the same order. Common fields:
 | `gda_signal_count` | # of GDA signal slots (completion signalling) |
 | `gda_counter_count` | # of GDA counter slots |
 | `lsa_barrier_count` | # of intra-node (LSA) barriers |
-| `sdma_queue_count` | # of SDMA queues per peer. 0 (the default) creates none; SDMA also needs `MORI_ENABLE_SDMA=1`. The first device communicator on a communicator that asks for queues fixes the count. On gfx942/gfx950, with 2 or more queues the second queue of a peer link goes to the link's odd SDMA engine, see [§9](#9-environment-variables) |
+| `sdma_queue_count` | # of SDMA queues per peer. 0 (the default) creates none; SDMA also needs `MORI_ENABLE_SDMA=1`. The first device communicator on a communicator that asks for queues fixes the count; every rank must ask for the same count, or no rank gets queues. On gfx1250 the queues come from one pool per GPU that serves every LSA peer, on this host or across the fabric; peers share queues only when a team needs more than the pool holds. On gfx942/gfx950, with 2 or more queues the second queue of a peer link goes to the link's odd SDMA engine, see [§9](#9-environment-variables) |
 
 The NICs are opened only when a peer needs RDMA. That happens at communicator
 creation when some peers are outside the LSA team, or at the first device
