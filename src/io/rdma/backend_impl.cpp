@@ -862,7 +862,8 @@ int RdmaManager::FailInFlightTransfers(const QpErrorEvent& event) {
   return failed;
 }
 
-FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotVector* released) {
+FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotVector* released,
+                                           CutCause cause) {
   // The caller runs one fence or unfence at a time (RdmaBackend::fenceMu_): a concurrent
   // fence would find the route table already emptied by this one and report the peer cut
   // off before these QPs are.
@@ -901,7 +902,10 @@ FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotV
   result.supported = true;
   result.peerKnown = known;
 
-  const std::string message = "peer " + remoteKey + " was fenced; its connection was shut down";
+  const bool deregistering = cause == CutCause::kDeregistration;
+  const std::string message = "peer " + remoteKey +
+                              (deregistering ? " was deregistered" : " was fenced") +
+                              "; its connection was shut down";
   EpPairVec stillUncut;
   CutConnections cut;
   // Cut every QP of the peer first. This is the step the caller relies on, so it must not
@@ -916,8 +920,8 @@ FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotV
     if (!isCut[i]) {
       ++result.endpointsFailed;
       stillUncut.push_back(ep);
-      MORI_IO_ERROR("fence: could not move qpn={} (peer {}) to Error; peer may still write",
-                    ep.local.handle.qpn, remoteKey);
+      MORI_IO_ERROR("{}: could not move qpn={} (peer {}) to Error; peer may still write",
+                    deregistering ? "deregister" : "fence", ep.local.handle.qpn, remoteKey);
       // Keep going: fencing the remaining QPs still narrows what the peer can do,
       // and the caller learns from endpointsFailed that the fence is incomplete.
     } else {
@@ -966,7 +970,7 @@ FenceResult RdmaManager::FenceRemoteEngine(const EngineKey& remoteKey, SnapshotV
   if (result.endpointsFailed > 0) {
     result.message = std::to_string(result.endpointsFailed) + " of " +
                      std::to_string(victims.size()) + " endpoint(s) of peer " + remoteKey +
-                     " could not be fenced";
+                     (deregistering ? " could not be cut" : " could not be fenced");
     EpPairVec& uncut = uncutEndpoints_[remoteKey];
     uncut.insert(uncut.end(), stillUncut.begin(), stillUncut.end());
   }
@@ -2222,7 +2226,7 @@ void RdmaBackend::DeregisterRemoteEngine(const EngineDesc& rdesc) {
     // fenced, holding what its fence cut, until the application unfences it.
     std::lock_guard<std::mutex> fenceGuard(fenceMu_);
     if (!rdma->IsPeerFenced(ekey)) {
-      const FenceResult cut = FenceLocked(ekey);
+      const FenceResult cut = FenceLocked(ekey, CutCause::kDeregistration);
       if (cut.endpointsFailed > 0) {
         MORI_IO_WARN(
             "Deregistering engine {}: {} connection(s) could not be cut and stay up; the engine "
@@ -2478,13 +2482,14 @@ FenceResult RdmaBackend::FenceRemoteEngine(const EngineKey& remote) {
   return FenceLocked(remote);
 }
 
-FenceResult RdmaBackend::FenceLocked(const EngineKey& remote) {
+FenceResult RdmaBackend::FenceLocked(const EngineKey& remote, CutCause cause) {
   // Fence before dropping sessions. The other way round, a CreateSession racing
   // with us could still see the old endpoints, cache a session over them, and leave
   // it pointing at dead QPs once the fence lands.
   // Kept until the peer is unfenced: see FencedRelease.
   FencedRelease& held = heldUntilUnfence_[remote];
-  FenceResult result = rdma->FenceRemoteEngine(remote, &held.endpoints);
+  held.cause = cause;
+  FenceResult result = rdma->FenceRemoteEngine(remote, &held.endpoints, cause);
   result.peerKnown = result.peerKnown || IsRegistered(remote);
   notif->ForgetNotifications(remote);
 
@@ -2531,7 +2536,8 @@ void RdmaBackend::ReleaseLoop() {
         notif->ReleaseEndpoint(*rt);
       }
     }
-    MORI_IO_DEBUG("Released {} endpoint(s) cut by a fence", release.endpoints.size());
+    MORI_IO_DEBUG("Released {} endpoint(s) cut by a {}", release.endpoints.size(),
+                  release.cause == CutCause::kDeregistration ? "deregistration" : "fence");
     lock.lock();
   }
 }
