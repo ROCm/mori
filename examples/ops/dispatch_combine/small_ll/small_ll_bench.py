@@ -21,6 +21,7 @@ def main():
     p.add_argument("--check-rounds", type=int, default=6)
     p.add_argument("--graph-rounds", type=int, default=50)
     p.add_argument("--graph-reps", type=int, default=10)
+    p.add_argument("--timeline", action="store_true", help="per-round in-kernel breakdown")
     args = p.parse_args()
 
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -59,6 +60,8 @@ def main():
     recv_src = torch.zeros((LE, world, T), dtype=torch.int32, device="cuda")
     recv_w = torch.zeros((LE, world, T), dtype=torch.float32, device="cuda")
     round_ctr = torch.zeros(2, dtype=torch.int32, device="cuda")
+    disp_ts = torch.zeros(64 * 64 * 8, dtype=torch.int64, device="cuda")
+    comb_ts = torch.zeros(64 * 64 * 8, dtype=torch.int64, device="cuda")
     torch.cuda.synchronize()
     dist.barrier()
     n_experts = LE * world
@@ -68,7 +71,8 @@ def main():
                       send_tab.data_ptr(),
                       rail_recv.data_ptr(), send_flag.data_ptr(), rail_flag.data_ptr(),
                       recv_x.data_ptr(), recv_count.data_ptr(), recv_src.data_ptr(),
-                      recv_w.data_ptr(), round_ctr.data_ptr(), n, rank, world, gpn, T, H, K, LE)
+                      recv_w.data_ptr(), round_ctr.data_ptr(), n, rank, world, gpn, T, H, K, LE,
+                      disp_ts.data_ptr() if args.timeline else 0)
 
     def launch_combine():
         comb_kernel.launch((n_nodes * T,), (1024,), 0, torch.cuda.current_stream().cuda_stream,
@@ -76,7 +80,7 @@ def main():
                            rail_flag.data_ptr(), comb_in.data_ptr(), ready_flag.data_ptr(),
                            comb_send.data_ptr(), comb_recv.data_ptr(), comb_flag.data_ptr(),
                            out.data_ptr(), send_cnt.data_ptr(), comb_round.data_ptr(), rank, world,
-                           gpn, T, H, K, LE)
+                           gpn, T, H, K, LE, comb_ts.data_ptr() if args.timeline else 0)
 
     def fake_experts():
         comb_in.copy_((recv_x.float() * expert_scale).to(torch.bfloat16))
@@ -127,6 +131,55 @@ def main():
         if not torch.equal(cnt, exp_cnt):
             errors.append(f"counts differ at {(cnt != exp_cnt).nonzero()[:4].tolist()}")
         return errors
+
+    def timeline(n):
+        """Per-round phase offsets (us) from the kernels' wall clocks (100 MHz), per GPU, for the
+        rounds of one graph replay; medians over rounds and ranks."""
+        last = int(round_ctr[0])
+        d = disp_ts.view(64, 64, 8).cpu().double() / 100.0
+        c = comb_ts.view(64, 64, 8).cpu().double() / 100.0
+        my_node = rank // gpn
+        local_src = [b for b in range(world) if b // gpn == my_node]
+        remote_src = [b for b in range(world) if b // gpn != my_node]
+        remote_cb = [m * T + t for m in range(n_nodes) if m != my_node for t in range(n)]
+        local_cb = [my_node * T + t for t in range(n)]
+        rows = {}
+
+        def add(key, v):
+            rows.setdefault(key, []).append(v)
+
+        for r in range(last - args.graph_rounds + 2, last):
+            D, C, Dn = d[r % 64], c[r % 64], d[(r + 1) % 64]
+            t0 = D[:world, 0].min()
+            d_end = D[:world, 5].max()
+            c0 = C[:n_nodes * T, 0].min()
+            c_end = C[:n_nodes * T, 5].max()
+            add("dispatch: last block started", D[:world, 0].max() - t0)
+            add("dispatch: own flag set (local peers can pull)", D[0, 1] - t0)
+            add("dispatch: RDMA put + flag posted", D[0, 2] - t0)
+            add("dispatch: all local sources' flags seen", D[local_src, 3].max() - t0)
+            add("dispatch: all remote sources' flags seen", D[remote_src, 3].max() - t0)
+            add("dispatch: routing parsed (after block sync)", D[:world, 4].max() - t0)
+            add("dispatch: end (rows pulled)", d_end - t0)
+            add("gap: dispatch end -> combine start", c0 - d_end)
+            add("combine: ready flags seen + block sync", C[local_cb + remote_cb, 1].max() - c0)
+            add("combine: rows pulled + summed", C[local_cb + remote_cb, 2].max() - c0)
+            if remote_cb:
+                add("combine: partials staged (remote-source blocks)", C[remote_cb, 3].max() - c0)
+                posted = C[remote_cb, 4]
+                add("combine: partials RDMA posted", posted[posted > 0].max() - c0)
+            add("combine: remote partials seen (own tokens)", C[local_cb, 3].max() - c0)
+            add("combine: end", c_end - c0)
+            add("gap: combine end -> next dispatch start", Dn[:world, 0].min() - c_end)
+            add("round total", Dn[:world, 0].min() - t0)
+        med = {k: sorted(v)[len(v) // 2] for k, v in rows.items()}
+        gathered = [None] * world
+        dist.all_gather_object(gathered, med)
+        if rank == 0:
+            print(f"timeline tokens={n} (us; median over rounds, then median/max over ranks)")
+            for k in med:
+                vals = sorted(float(g[k]) for g in gathered)
+                print(f"  {k:<50}{vals[len(vals) // 2]:8.2f}{vals[-1]:8.2f}")
 
     counts = [int(c) for c in args.num_tokens.split(",")]
     for n in counts:
@@ -182,6 +235,14 @@ def main():
                 torch.cuda.synchronize()
                 ts.append(start.elapsed_time(end) * 1000.0 / args.graph_rounds)
             ts.sort()
+            if with_combine and args.timeline:
+                disp_ts.zero_()
+                comb_ts.zero_()
+                torch.cuda.synchronize()
+                dist.barrier()
+                graph.replay()
+                torch.cuda.synchronize()
+                timeline(n)
             return ts[len(ts) // 2]
 
         # Dispatch-only rounds leave the combine round counter behind; resync it before pairing.

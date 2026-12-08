@@ -243,10 +243,18 @@ extern "C" __global__ __attribute__((visibility("default"))) void SmallLLRdmaPin
 // which time every reader has finished the round in between.
 constexpr int kSmallMaxItems = 256;
 
+// Optional per-round timeline for the breakdown: dbgTs[((round % 64) * 64 + block) * 8 + event].
+#define SMALL_LL_TS(ev)                                                                   \
+  do {                                                                                    \
+    if (dbgTs != nullptr)                                                                 \
+      dbgTs[((size_t(r) % 64) * 64 + blockIdx.x) * 8 + (ev)] = wall_clock64();            \
+  } while (0)
+
 extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
 SmallLLDispatch(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
                 uint8_t* recvX, int* recvCount, int* recvSrc, float* recvW, uint32_t* roundCtr,
-                int nTok, int rank, int world, int gpn, int T, int hidden, int topk, int LE) {
+                int nTok, int rank, int world, int gpn, int T, int hidden, int topk, int LE,
+                uint64_t* dbgTs) {
   __shared__ int sIds[kSmallMaxItems];
   __shared__ int sItems[kSmallMaxItems];
   __shared__ int sNumItems;
@@ -260,16 +268,19 @@ SmallLLDispatch(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_
   const size_t tabBytes = size_t(T) * row;
   const uint32_t r = roundCtr[0] + 1;
   const int p = r & 1;
+  if (threadIdx.x == 0) SMALL_LL_TS(0);
 
   if (blockIdx.x == 0 && warp == 0 && lane == 0) {
     const uint64_t v = (uint64_t(r) << 32) | uint32_t(nTok);
     __hip_atomic_store(sendFlag + p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    SMALL_LL_TS(1);
     for (int m = 0; m < nNodes; m++) {
       if (m == myNode) continue;
       LeanPostArgs a{railRecv + (size_t(p) * nNodes + myNode) * tabBytes, sendTab + p * tabBytes,
                      int((nTok > 0 ? nTok : 1) * row), railFlag + p * nNodes + myNode, nullptr};
       LeanPutSignal<false, true>(a, v, m * gpn + myLocal);
     }
+    SMALL_LL_TS(2);
   }
 
   const int s = blockIdx.x;
@@ -293,6 +304,7 @@ SmallLLDispatch(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_
       do {
         v = mori::core::AtomicLoadRelaxedSystem(flag);
       } while (uint32_t(v >> 32) != r);
+      SMALL_LL_TS(3);
     }
     v = __shfl(v, 0);
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
@@ -331,6 +343,7 @@ SmallLLDispatch(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_
     }
   }
   __syncthreads();
+  if (threadIdx.x == 0) SMALL_LL_TS(4);
 
   // Each item's hidden row is split into nWarps chunks; unit u = (item, chunk).
   const int numItems = sNumItems;
@@ -349,6 +362,7 @@ SmallLLDispatch(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_
   }
 
   __syncthreads();
+  if (threadIdx.x == 0) SMALL_LL_TS(5);
   if (threadIdx.x == 0 && atomicAdd(roundCtr + 1, 1u) == gridDim.x - 1) {
     roundCtr[1] = 0;
     roundCtr[0] = r;
@@ -375,7 +389,8 @@ extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default
 SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
                __hip_bfloat16* combIn, uint64_t* readyFlag, float* combSend, float* combRecv,
                uint64_t* combFlag, __hip_bfloat16* out, uint32_t* sendCnt, uint32_t* roundCtr,
-               int rank, int world, int gpn, int T, int hidden, int topk, int LE) {
+               int rank, int world, int gpn, int T, int hidden, int topk, int LE,
+               uint64_t* dbgTs) {
   __shared__ int sIds[kSmallMaxItems];
   __shared__ const __hip_bfloat16* sSrc[16];
   __shared__ float sW[16];
@@ -389,6 +404,7 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
   const size_t tabBytes = size_t(T) * row;
   const uint32_t r = roundCtr[0] + 1;
   const int p = r & 1;
+  if (threadIdx.x == 0) SMALL_LL_TS(0);
   // The dispatch of this round already moved its own round counter, so the parities agree.
   if (blockIdx.x == 0 && threadIdx.x == 0) {
     __hip_atomic_store(readyFlag + p, uint64_t(r), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -437,6 +453,7 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
   }
   __syncthreads();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+  if (threadIdx.x == 0) SMALL_LL_TS(1);
 
   // Each warp owns hidden/nWarps elements; each lane 8 of them (one 16-byte load per row).
   const int per = hidden / nWarps;
@@ -450,6 +467,7 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
       for (int i = 0; i < 8; i++) acc[i] += sW[q] * float(b[i]);
     }
   }
+  if (threadIdx.x == 0) SMALL_LL_TS(2);
 
   if (m != myNode) {
     if (active) {
@@ -459,6 +477,7 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
     }
     __threadfence();
     __syncthreads();
+    if (threadIdx.x == 0) SMALL_LL_TS(3);
     if (threadIdx.x == 0 && atomicAdd(sendCnt + p * nNodes + m, 1u) == uint32_t(n - 1)) {
       sendCnt[p * nNodes + m] = 0;
       const size_t rowBytes = size_t(hidden) * sizeof(float);
@@ -466,6 +485,7 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
                      reinterpret_cast<uint8_t*>(combSend + (size_t(p) * nNodes + m) * T * hidden),
                      int(n * rowBytes), combFlag + p * nNodes + myNode, nullptr};
       LeanPutSignal<false, true>(a, (uint64_t(r) << 32) | uint32_t(n), s);
+      SMALL_LL_TS(4);
     }
   } else {
     for (int m2 = 0; m2 < nNodes; m2++) {
@@ -483,6 +503,7 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
         acc[4] += a1.x; acc[5] += a1.y; acc[6] += a1.z; acc[7] += a1.w;
       }
     }
+    if (threadIdx.x == 0) SMALL_LL_TS(3);
     if (active) {
       for (int i = 0; i < 8; i++) out[size_t(t) * hidden + e0 + i] = __float2bfloat16(acc[i]);
     }
@@ -490,6 +511,7 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
   }
 
   __syncthreads();
+  if (threadIdx.x == 0) SMALL_LL_TS(5);
   if (threadIdx.x == 0 && atomicAdd(roundCtr + 1, 1u) == uint32_t(nNodes * T) - 1) {
     roundCtr[1] = 0;
     roundCtr[0] = r;
