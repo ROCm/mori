@@ -74,7 +74,7 @@ planner::Status BuildScheduleTemplate(const planner::LogicalReshardPlan& plan, i
       b = &sends[f.dstRank];
       b->pair.peer = f.dstRank;
       b->pair.role = kRoleSend;
-      srcNeeded.push_back(f.entry);
+      srcNeeded.push_back(f.srcEntry);
     } else {
       s.addr = r.dstOffset;
       s.stride0 = r.dstStride[0];
@@ -88,7 +88,7 @@ planner::Status BuildScheduleTemplate(const planner::LogicalReshardPlan& plan, i
     s.bytes = r.Bytes();
     b->pair.bytes += s.bytes;
     b->pair.segments.push_back(s);
-    b->entries.push_back(f.entry);
+    b->entries.push_back(send ? f.srcEntry : f.entry);
   }
   ScheduleTemplate t;
   t.rank = rank;
@@ -129,13 +129,51 @@ planner::Status CheckTiles(const ScheduleTemplate& t, const LocalTiles& tiles) {
   return Status::Ok();
 }
 
+planner::Status ChooseScheduleParams(const ScheduleTemplate& t, const ScheduleInputs& in,
+                                     ScheduleParams* out) {
+  using planner::Status;
+  // Peers on other nodes go through the NIC (GDA), and so does every peer under
+  // kTransportGda.
+  const bool gdaAll = in.transport == kTransportGda;
+  ScheduleParams p;
+  p.channels = in.channels;
+  p.pairs.reserve(t.pairs.size());
+  for (const PairSchedule& ps : t.pairs) {
+    PairParams pp;
+    pp.peerLsa = ps.peer - in.nodeStart;
+    const bool remote = pp.peerLsa < 0 || pp.peerLsa >= in.nodeSize;
+    if ((remote || gdaAll) && !in.gdaReady) {
+      return Status::Unsupported("rank " + std::to_string(t.rank) + " and rank " +
+                                 std::to_string(ps.peer) +
+                                 " are on different nodes, and this communicator has no GDA "
+                                 "connection (no RDMA NIC?)");
+    }
+    if (remote) pp.peerLsa = -1;
+    pp.transport = remote || gdaAll ? kTransportGda : in.transport;
+    pp.chunkBytes = PairChunkBytes(ps.bytes, in.slotBytes, in.channels);
+    pp.chunks = (ps.bytes + pp.chunkBytes - 1) / pp.chunkBytes;
+    p.anyGda = p.anyGda || pp.transport == kTransportGda;
+    p.pairs.push_back(pp);
+  }
+  const uint64_t n = static_cast<uint64_t>(t.pairs.size()) * static_cast<uint64_t>(in.channels);
+  if (n > in.maxBlocks) {
+    return Status::Unsupported(std::to_string(t.pairs.size()) + " pair streams x " +
+                               std::to_string(in.channels) + " channels need " + std::to_string(n) +
+                               " resident blocks, more than this GPU's " +
+                               std::to_string(in.maxBlocks) + " CUs; attach with fewer channels");
+  }
+  p.blocks = static_cast<uint32_t>(n);
+  *out = std::move(p);
+  return Status::Ok();
+}
+
 planner::Status BuildSchedule(const planner::LogicalReshardPlan& plan, int rank,
                               const LocalTiles& tiles, std::vector<PairSchedule>* out) {
   using planner::Status;
-  if (plan.geometry && (tiles.src.size() != plan.geometry->src.size() ||
-                        tiles.dst.size() != plan.geometry->dst.size())) {
+  if (plan.geometry && (tiles.src.size() != plan.geometry->numEntries ||
+                        tiles.dst.size() != plan.geometry->numEntries)) {
     return Status::Invalid("tiles for " + std::to_string(tiles.src.size()) +
-                           " entries, the plan has " + std::to_string(plan.geometry->src.size()));
+                           " entries, the plan has " + std::to_string(plan.geometry->numEntries));
   }
   ScheduleTemplate t;
   Status s = BuildScheduleTemplate(plan, rank, &t);

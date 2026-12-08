@@ -216,6 +216,10 @@ if(BUILD_UMBP)
   add_subdirectory(umbp)
 endif()
 
+if(TARGET mori_opt)
+  add_subdirectory(opt)
+endif()
+
 if(BUILD_M2N)
   add_subdirectory(m2n)
 endif()
