@@ -29,6 +29,7 @@
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/parallel_for.h"
 #include "umbp/common/ssd_perf.h"
+#include "umbp/local/tiers/segment/segment_format.h"
 
 namespace mori::umbp {
 
@@ -116,6 +117,7 @@ ShardedSsdTier::ShardedSsdTier(std::vector<std::unique_ptr<TierBackend>> shards,
   }
   shard_total_.reserve(shards_.size());
   used_hint_.assign(shards_.size(), 0);
+  unwritten_bytes_.assign(shards_.size(), 0);
   for (size_t i = 0; i < shards_.size(); ++i) {
     auto cap = shards_[i]->Capacity();
     used_hint_[i] = cap.first;
@@ -132,7 +134,7 @@ int ShardedSsdTier::LookupLocked(const std::string& key) const {
   return it == key_shard_.end() ? -1 : static_cast<int>(it->second.shard);
 }
 
-int ShardedSsdTier::PickShardLocked(size_t size) const {
+int ShardedSsdTier::PickShardLocked(size_t size, size_t key_len) const {
   int best = -1;
   size_t best_free = 0;
   for (size_t i = 0; i < shards_.size(); ++i) {
@@ -145,6 +147,23 @@ int ShardedSsdTier::PickShardLocked(size_t size) const {
       best_free = free_bytes;
     }
   }
+  if (best >= 0) return best;
+  // Every shard is full or has a need (RefreshHintsLocked).  An offset_allocator
+  // shard with a need can have room left.  The shard whose largest free range
+  // fits still takes the record.  (0 for the segment layout, which is skipped
+  // only when it is full.)  Writes that are not complete can use that range.
+  // Thus subtract their records from it.  The result is the smallest size that
+  // the range can have, and two records do not get the same space.
+  const uint64_t record = segment::RecordBytes(key_len, size);
+  uint64_t best_hole = 0;
+  for (size_t i = 0; i < shards_.size(); ++i) {
+    const uint64_t largest = shards_[i]->SpaceStats().largest_free_bytes;
+    const uint64_t hole = largest > unwritten_bytes_[i] ? largest - unwritten_bytes_[i] : 0;
+    if (hole >= record && hole > best_hole) {
+      best = static_cast<int>(i);
+      best_hole = hole;
+    }
+  }
   return best;
 }
 
@@ -155,7 +174,16 @@ void ShardedSsdTier::ReleaseLocked(int shard, size_t size) {
 }
 
 void ShardedSsdTier::RefreshHintsLocked() {
-  for (size_t i = 0; i < shards_.size(); ++i) used_hint_[i] = shards_[i]->Capacity().first;
+  // An offset_allocator shard counts freed allocations still held for the GDS
+  // read lease as free.  But it cannot place a record on them yet, so place by
+  // what is allocated (0 for the segment layout).  A shard with a need counts
+  // as full, so other shards take new keys first.
+  for (size_t i = 0; i < shards_.size(); ++i) {
+    used_hint_[i] = shards_[i]->ContiguousNeedBytes() != 0
+                        ? shard_total_[i]
+                        : std::max<size_t>(shards_[i]->Capacity().first,
+                                           shards_[i]->SpaceStats().allocated_bytes);
+  }
 }
 
 int ShardedSsdTier::ShardOf(const std::string& key) const {
@@ -171,6 +199,7 @@ std::vector<std::pair<size_t, size_t>> ShardedSsdTier::PerShardCapacity() const 
 }
 
 bool ShardedSsdTier::Write(const std::string& key, const void* data, size_t size) {
+  const uint64_t record = segment::RecordBytes(key.size(), size);
   int shard;
   bool is_new;
   {
@@ -179,7 +208,7 @@ bool ShardedSsdTier::Write(const std::string& key, const void* data, size_t size
     is_new = shard < 0;
     if (is_new) {
       RefreshHintsLocked();
-      shard = PickShardLocked(size);
+      shard = PickShardLocked(size, key.size());
       if (shard < 0) {
         MORI_UMBP_WARN("[ShardedSsdTier] Write key={} size={}: no shard has room", key, size);
         return false;
@@ -189,11 +218,13 @@ bool ShardedSsdTier::Write(const std::string& key, const void* data, size_t size
       key_shard_[key] = KeyLoc{static_cast<uint32_t>(shard), size};
       ReserveLocked(shard, size);
     }
+    StartWriteLocked(shard, record);
   }
 
   const bool ok = shards_[shard]->Write(key, data, size);
+  std::unique_lock<std::shared_mutex> lock(map_mu_);
+  EndWriteLocked(shard, record);
   if (!ok && is_new) {
-    std::unique_lock<std::shared_mutex> lock(map_mu_);
     key_shard_.erase(key);
     ReleaseLocked(shard, size);
   }
@@ -351,8 +382,22 @@ TierSpaceStats ShardedSsdTier::SpaceStats() const {
     sum.files_deleted += one.files_deleted;
     sum.bytes_deleted += one.bytes_deleted;
     sum.no_room += one.no_room;
+    sum.allocated_bytes += one.allocated_bytes;
+    sum.padding_bytes += one.padding_bytes;
+    sum.node_limit_refusals += one.node_limit_refusals;
+    sum.largest_free_bytes = std::max(sum.largest_free_bytes, one.largest_free_bytes);
   }
   return sum;
+}
+
+uint64_t ShardedSsdTier::ContiguousNeedBytes() const {
+  uint64_t need = 0;
+  for (const auto& s : shards_) need = std::max(need, s->ContiguousNeedBytes());
+  if (need == 0) return 0;
+  for (const auto& s : shards_) {
+    if (s->SpaceStats().largest_free_bytes >= need) return 0;
+  }
+  return need;
 }
 
 std::optional<RecordLocation> ShardedSsdTier::LocateRecord(const std::string& key) {
@@ -363,19 +408,25 @@ std::optional<RecordLocation> ShardedSsdTier::LocateRecord(const std::string& ke
 
 std::optional<RecordReservation> ShardedSsdTier::ReserveRecord(const std::string& key,
                                                                size_t size) {
+  const uint64_t record = segment::RecordBytes(key.size(), size);
   int shard;
   {
     std::unique_lock<std::shared_mutex> lock(map_mu_);
     shard = LookupLocked(key);
     if (shard < 0) {
       RefreshHintsLocked();
-      shard = PickShardLocked(size);
+      shard = PickShardLocked(size, key.size());
       if (shard < 0) return std::nullopt;
       key_shard_[key] = KeyLoc{static_cast<uint32_t>(shard), size};
       ReserveLocked(shard, size);
     }
+    StartWriteLocked(shard, record);
   }
   auto r = shards_[shard]->ReserveRecord(key, size);
+  {
+    std::unique_lock<std::shared_mutex> lock(map_mu_);
+    EndWriteLocked(shard, record);
+  }
   if (!r) ForgetIfGone(key, shard);
   return r;
 }
@@ -431,12 +482,13 @@ std::vector<bool> ShardedSsdTier::BatchWrite(const std::vector<std::string>& key
     for (size_t i = 0; i < keys.size(); ++i) {
       int shard = LookupLocked(keys[i]);
       if (shard < 0) {
-        shard = PickShardLocked(sizes[i]);
+        shard = PickShardLocked(sizes[i], keys[i].size());
         if (shard < 0) continue;  // leaves results[i] == false
         key_shard_[keys[i]] = KeyLoc{static_cast<uint32_t>(shard), sizes[i]};
         ReserveLocked(shard, sizes[i]);
         is_new[i] = 1;
       }
+      StartWriteLocked(shard, segment::RecordBytes(keys[i].size(), sizes[i]));
       buckets[shard].push_back(i);
     }
   }
@@ -466,11 +518,14 @@ std::vector<bool> ShardedSsdTier::BatchWrite(const std::vector<std::string>& key
         FormatShardFanout(busy, buckets, sizes, shard_ms, shards_.size()));
   }
 
+  // End the writes in unwritten_bytes_.
   // Roll back the map/hint for newly-assigned keys whose write failed, so a
   // retry is free to pick a different drive.
   std::unique_lock<std::shared_mutex> lock(map_mu_);
-  for (size_t i = 0; i < keys.size(); ++i) {
-    if (!results[i] && is_new[i]) {
+  for (int s : busy) {
+    for (size_t i : buckets[s]) {
+      EndWriteLocked(s, segment::RecordBytes(keys[i].size(), sizes[i]));
+      if (results[i] || !is_new[i]) continue;
       auto it = key_shard_.find(keys[i]);
       if (it != key_shard_.end()) {
         ReleaseLocked(static_cast<int>(it->second.shard), it->second.size);

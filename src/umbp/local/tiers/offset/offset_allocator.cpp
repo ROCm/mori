@@ -24,7 +24,7 @@
 //
 // Migrated to umbp namespace for UMBP SPDK integration.
 
-#include "umbp/storage/spdk/offset_allocator.hpp"
+#include "umbp/local/tiers/offset/offset_allocator.h"
 
 #include <cmath>
 #include <cstdio>
@@ -123,10 +123,11 @@ uint32 findLowestSetBitAfter(uint32 bitMask, uint32 startBitIndex) {
 }
 
 // __Allocator implementation
-__Allocator::__Allocator(uint32 size, uint32 init_capacity, uint32 max_capacity)
+__Allocator::__Allocator(uint32 size, uint32 init_capacity, uint32 max_capacity, bool exact_fit)
     : m_size(size),
       m_current_capacity(init_capacity),
-      m_max_capacity(std::max(init_capacity, max_capacity)) {
+      m_max_capacity(std::max(init_capacity, max_capacity)),
+      m_exact_fit(exact_fit) {
   if (sizeof(NodeIndex) == 2) {
     ASSERT(m_max_capacity <= 65536);
   }
@@ -137,6 +138,7 @@ __Allocator::__Allocator(__Allocator&& other)
     : m_size(other.m_size),
       m_current_capacity(other.m_current_capacity),
       m_max_capacity(other.m_max_capacity),
+      m_exact_fit(other.m_exact_fit),
       m_freeStorage(other.m_freeStorage),
       m_usedBinsTop(other.m_usedBinsTop),
       m_nodes(std::move(other.m_nodes)),
@@ -181,46 +183,39 @@ OffsetAllocation __Allocator::allocate(uint32 size) {
   }
 
   uint32 minBinIndex = SmallFloat::uintToFloatRoundUp(size);
-  uint32 minTopBinIndex = minBinIndex >> TOP_BINS_INDEX_SHIFT;
-  uint32 minLeafBinIndex = minBinIndex & LEAF_BINS_INDEX_MASK;
-  uint32 topBinIndex = minTopBinIndex;
-  uint32 leafBinIndex = OffsetAllocation::NO_SPACE;
-
-  if (m_usedBinsTop & (1 << topBinIndex)) {
-    leafBinIndex = findLowestSetBitAfter(m_usedBins[topBinIndex], minLeafBinIndex);
-  }
-
-  if (leafBinIndex == OffsetAllocation::NO_SPACE) {
-    topBinIndex = findLowestSetBitAfter(m_usedBinsTop, minTopBinIndex + 1);
-    if (topBinIndex == OffsetAllocation::NO_SPACE) {
-      return OffsetAllocation(OffsetAllocation::NO_SPACE, OffsetAllocation::NO_SPACE);
+  uint32 nodeIndex = Node::unused;
+  // Exact fit: a hole the request's own size sits in the bin below its
+  // round-up bin, where the O(1) search never looks.  So try, in this order:
+  //   1. a few nodes in that bin (the first that fits, which keeps larger
+  //      holes whole),
+  //   2. the larger bins,
+  //   3. the whole list.
+  // The request then fails only if no free node can hold it.
+  if (m_exact_fit) nodeIndex = findFitInBin(size, 8);
+  if (nodeIndex == Node::unused) {
+    const uint32 binIndex = findFreeBin(minBinIndex);
+    if (binIndex != OffsetAllocation::NO_SPACE) {
+      nodeIndex = m_binIndices[binIndex];
+    } else if (m_exact_fit) {
+      nodeIndex = findFitInBin(size, OffsetAllocation::NO_SPACE);
     }
-    leafBinIndex = tzcnt_nonzero(m_usedBins[topBinIndex]);
+  }
+  if (nodeIndex == Node::unused) {
+    return OffsetAllocation(OffsetAllocation::NO_SPACE, OffsetAllocation::NO_SPACE);
   }
 
-  uint32 binIndex = (topBinIndex << TOP_BINS_INDEX_SHIFT) | leafBinIndex;
-  uint32 nodeIndex = m_binIndices[binIndex];
   Node& node = m_nodes[nodeIndex];
   uint32 nodeTotalSize = node.dataSize;
 
 #ifdef OFFSET_ALLOCATOR_NOT_ROUND_UP
   uint32 roundupSize = size;
 #else
-  uint32 roundupSize = SmallFloat::floatToUint(minBinIndex);
+  uint32 roundupSize = m_exact_fit ? size : SmallFloat::floatToUint(minBinIndex);
 #endif
 
+  unlinkFromBin(nodeIndex);
   node.dataSize = roundupSize;
   node.used = true;
-  m_binIndices[binIndex] = node.binListNext;
-  if (node.binListNext != Node::unused) m_nodes[node.binListNext].binListPrev = Node::unused;
-  m_freeStorage -= nodeTotalSize;
-
-  if (m_binIndices[binIndex] == Node::unused) {
-    m_usedBins[topBinIndex] &= ~(1 << leafBinIndex);
-    if (m_usedBins[topBinIndex] == 0) {
-      m_usedBinsTop &= ~(1 << topBinIndex);
-    }
-  }
 
   uint32 reminderSize = nodeTotalSize - roundupSize;
   if (reminderSize > 0) {
@@ -279,6 +274,55 @@ void __Allocator::free(OffsetAllocation allocation) {
   }
 }
 
+uint32 __Allocator::findFreeBin(uint32 minBinIndex) const {
+  uint32 minTopBinIndex = minBinIndex >> TOP_BINS_INDEX_SHIFT;
+  uint32 minLeafBinIndex = minBinIndex & LEAF_BINS_INDEX_MASK;
+  uint32 topBinIndex = minTopBinIndex;
+  uint32 leafBinIndex = OffsetAllocation::NO_SPACE;
+
+  if (m_usedBinsTop & (1 << topBinIndex)) {
+    leafBinIndex = findLowestSetBitAfter(m_usedBins[topBinIndex], minLeafBinIndex);
+  }
+
+  if (leafBinIndex == OffsetAllocation::NO_SPACE) {
+    topBinIndex = findLowestSetBitAfter(m_usedBinsTop, minTopBinIndex + 1);
+    if (topBinIndex == OffsetAllocation::NO_SPACE) return OffsetAllocation::NO_SPACE;
+    leafBinIndex = tzcnt_nonzero(m_usedBins[topBinIndex]);
+  }
+  return (topBinIndex << TOP_BINS_INDEX_SHIFT) | leafBinIndex;
+}
+
+// Linear in the bin's list: only the bounded first try runs on every
+// allocation, the full scan only once the larger bins are empty.
+uint32 __Allocator::findFitInBin(uint32 size, uint32 max_nodes) const {
+  uint32 nodeIndex = m_binIndices[SmallFloat::uintToFloatRoundDown(size)];
+  for (uint32 n = 0; nodeIndex != Node::unused && n < max_nodes; ++n) {
+    if (m_nodes[nodeIndex].dataSize >= size) return nodeIndex;
+    nodeIndex = m_nodes[nodeIndex].binListNext;
+  }
+  return Node::unused;
+}
+
+bool __Allocator::canAllocate(uint32 size) const {
+  if (nodeLimitReached()) return false;
+  if (findFreeBin(SmallFloat::uintToFloatRoundUp(size)) != OffsetAllocation::NO_SPACE) return true;
+  return m_exact_fit && findFitInBin(size, OffsetAllocation::NO_SPACE) != Node::unused;
+}
+
+// A bin holds the free nodes whose size rounds down to it.  So the largest
+// node is in the top non-empty bin.  Linear in that bin's list only.
+uint32 __Allocator::largestFreeRange() const {
+  if (nodeLimitReached() || m_usedBinsTop == 0) return 0;
+  const uint32 topBinIndex = 31 - lzcnt_nonzero(m_usedBinsTop);
+  const uint32 leafBinIndex = 31 - lzcnt_nonzero(m_usedBins[topBinIndex]);
+  uint32 largest = 0;
+  for (uint32 nodeIndex = m_binIndices[(topBinIndex << TOP_BINS_INDEX_SHIFT) | leafBinIndex];
+       nodeIndex != Node::unused; nodeIndex = m_nodes[nodeIndex].binListNext) {
+    largest = std::max(largest, m_nodes[nodeIndex].dataSize);
+  }
+  return largest;
+}
+
 uint32 __Allocator::insertNodeIntoBin(uint32 size, uint32 dataOffset) {
   uint32 binIndex = SmallFloat::uintToFloatRoundDown(size);
   uint32 topBinIndex = binIndex >> TOP_BINS_INDEX_SHIFT;
@@ -301,6 +345,11 @@ uint32 __Allocator::insertNodeIntoBin(uint32 size, uint32 dataOffset) {
 }
 
 void __Allocator::removeNodeFromBin(uint32 nodeIndex) {
+  unlinkFromBin(nodeIndex);
+  m_freeNodes[--m_freeOffset] = nodeIndex;
+}
+
+void __Allocator::unlinkFromBin(uint32 nodeIndex) {
   Node& node = m_nodes[nodeIndex];
   if (node.binListPrev != Node::unused) {
     m_nodes[node.binListPrev].binListNext = node.binListNext;
@@ -318,7 +367,6 @@ void __Allocator::removeNodeFromBin(uint32 nodeIndex) {
       }
     }
   }
-  m_freeNodes[--m_freeOffset] = nodeIndex;
   m_freeStorage -= node.dataSize;
 }
 
@@ -336,8 +384,15 @@ OffsetAllocStorageReport __Allocator::storageReport() const {
     if (m_usedBinsTop) {
       uint32 topBinIndex = 31 - lzcnt_nonzero(m_usedBinsTop);
       uint32 leafBinIndex = 31 - lzcnt_nonzero(m_usedBins[topBinIndex]);
-      largestFreeRegion =
-          SmallFloat::floatToUint((topBinIndex << TOP_BINS_INDEX_SHIFT) | leafBinIndex);
+      const uint32 binIndex = (topBinIndex << TOP_BINS_INDEX_SHIFT) | leafBinIndex;
+      largestFreeRegion = SmallFloat::floatToUint(binIndex);
+      // Exact fit keeps nodes at their own size, up to a bin step over the
+      // bin's: examine a few for a tighter figure.
+      uint32 nodeIndex = m_exact_fit ? m_binIndices[binIndex] : Node::unused;
+      for (uint32 n = 0; nodeIndex != Node::unused && n < 64; ++n) {
+        largestFreeRegion = std::max(largestFreeRegion, m_nodes[nodeIndex].dataSize);
+        nodeIndex = m_nodes[nodeIndex].binListNext;
+      }
       ASSERT(freeStorage >= largestFreeRegion);
     }
   }
@@ -434,12 +489,13 @@ OffsetAllocator::OffsetAllocator(uint64_t base, size_t size, uint64_t multiplier
 std::shared_ptr<OffsetAllocator> OffsetAllocator::createAligned(uint64_t base, size_t size,
                                                                 size_t min_alignment,
                                                                 uint32 init_capacity,
-                                                                uint32 max_capacity) {
+                                                                uint32 max_capacity,
+                                                                bool exact_fit) {
   uint64_t min_bits = 0;
   while ((1ULL << min_bits) < min_alignment) min_bits++;
   uint64_t bits = std::max(calculateMultiplier(size), min_bits);
-  auto allocator =
-      std::make_unique<__Allocator>(static_cast<uint32>(size >> bits), init_capacity, max_capacity);
+  auto allocator = std::make_unique<__Allocator>(static_cast<uint32>(size >> bits), init_capacity,
+                                                 max_capacity, exact_fit);
   return std::shared_ptr<OffsetAllocator>(
       new OffsetAllocator(base, size, bits, std::move(allocator)));
 }
@@ -465,6 +521,39 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::allocate(size_t size) {
 
   return OffsetAllocationHandle(shared_from_this(), allocation,
                                 m_base + (allocation.getOffset() << m_multiplier_bits), size);
+}
+
+size_t OffsetAllocator::allocationSize(size_t size) const {
+  if (size == 0) return 0;
+  const uint64_t units = (size + (uint64_t{1} << m_multiplier_bits) - 1) >> m_multiplier_bits;
+  if (units > SmallFloat::MAX_BIN_SIZE) return 0;
+#ifdef OFFSET_ALLOCATOR_NOT_ROUND_UP
+  const uint64_t held = units;
+#else
+  const uint64_t held = m_allocator->exactFit()
+                            ? units
+                            : SmallFloat::floatToUint(SmallFloat::uintToFloatRoundUp(units));
+#endif
+  return static_cast<size_t>(held << m_multiplier_bits);
+}
+
+bool OffsetAllocator::canAllocate(size_t size) const {
+  if (size == 0) return false;
+  std::lock_guard<std::mutex> guard(m_mutex);
+  if (!m_allocator) return false;
+  const uint64_t units = (size + (uint64_t{1} << m_multiplier_bits) - 1) >> m_multiplier_bits;
+  return units <= SmallFloat::MAX_BIN_SIZE && m_allocator->canAllocate(static_cast<uint32>(units));
+}
+
+bool OffsetAllocator::nodeLimitReached() const {
+  std::lock_guard<std::mutex> guard(m_mutex);
+  return m_allocator && m_allocator->nodeLimitReached();
+}
+
+size_t OffsetAllocator::largestFreeRange() const {
+  std::lock_guard<std::mutex> guard(m_mutex);
+  if (!m_allocator) return 0;
+  return static_cast<size_t>(uint64_t{m_allocator->largestFreeRange()} << m_multiplier_bits);
 }
 
 std::vector<std::optional<OffsetAllocationHandle>> OffsetAllocator::batch_allocate(

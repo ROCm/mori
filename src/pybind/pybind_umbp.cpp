@@ -127,6 +127,7 @@ void RegisterMoriUmbp(py::module_& m) {
 
   py::enum_<UMBPSsdLayoutMode>(m, "UMBPSsdLayoutMode")
       .value("SegmentedLog", UMBPSsdLayoutMode::SegmentedLog)
+      .value("OffsetAllocator", UMBPSsdLayoutMode::OffsetAllocator)
       .export_values();
 
   py::enum_<UMBPIoBackend>(m, "UMBPIoBackend")
@@ -190,6 +191,7 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("single_flight_reads", &UMBPSsdConfig::single_flight_reads)
       .def_readwrite("high_watermark", &UMBPSsdConfig::high_watermark)
       .def_readwrite("low_watermark", &UMBPSsdConfig::low_watermark)
+      .def("effective_watermarks", &UMBPSsdConfig::EffectiveWatermarks)
       .def_readwrite("io", &UMBPSsdConfig::io)
       .def_readwrite("durability", &UMBPSsdConfig::durability)
       .def_readwrite("ssd_backend", &UMBPSsdConfig::ssd_backend)
