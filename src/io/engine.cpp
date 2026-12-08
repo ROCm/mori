@@ -486,8 +486,8 @@ namespace {
 // False when the two descriptions of a key cannot be of one process. The backend
 // descriptors are left out: an engine's grow as it creates backends.
 bool SameProcess(const EngineDesc& a, const EngineDesc& b) {
-  return a.nodeId == b.nodeId && a.hostname == b.hostname && a.host == b.host &&
-         a.port == b.port && a.pid == b.pid && a.ras == b.ras;
+  return a.nodeId == b.nodeId && a.hostname == b.hostname && a.host == b.host && a.port == b.port &&
+         a.pid == b.pid && a.ras == b.ras;
 }
 
 }  // namespace
