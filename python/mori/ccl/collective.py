@@ -218,6 +218,9 @@ _TDM_A2A_LL128_MAX_BYTES = 512 * 1024
 # 2, 4, 8, 16, 32, and all 64 from 128 KiB on. Every warp still has a unit at most, so the
 # call is no slower for it, and a small call leaves the other CUs alone.
 _TDM_A2A_LL128_BLOCK_BYTES = 2048
+# From this many ranks on, a block for every twice as many bytes: the calls of a large group
+# are counted like those of the other libraries, which widen their blocks there.
+_TDM_A2A_LL128_MANY_RANKS = 25
 # The largest output transit buffer of a handle.
 _TDM_A2A_MAX_TRANSIT_BYTES = 4 << 30
 # Must equal kCclLlUnitBytes and kCclLlUnitPayload in the kernel header.
@@ -282,8 +285,9 @@ def _resolve_all2all_blocks() -> int:
     return value
 
 
-def _tdm_ll128_blocks(nbytes: int, most: int) -> int:
-    need = -(-nbytes // _TDM_A2A_LL128_BLOCK_BYTES)
+def _tdm_ll128_blocks(nbytes: int, npes: int, most: int) -> int:
+    block = _TDM_A2A_LL128_BLOCK_BYTES * (2 if npes >= _TDM_A2A_LL128_MANY_RANKS else 1)
+    need = -(-nbytes // block)
     blocks = 1
     while blocks < need and blocks < most:
         blocks *= 2
@@ -820,7 +824,7 @@ class All2allSdma:
         name = "TdmAll2allKernel_u32"
         grid = self._tdm_blocks
         if ll:
-            grid = _tdm_ll128_blocks(count * self._tdm_count_bytes, grid)
+            grid = _tdm_ll128_blocks(count * self._tdm_count_bytes, self.npes, grid)
         threads = _TDM_THREADS
         smem = _TDM_A2A_SHARED_MEM
         if self._reduce and not ll:
