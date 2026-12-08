@@ -638,6 +638,267 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
   }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Flat layout (MORI InterNodeV1LL contract, what aiter fused_moe consumes): one row per
+// (source token, destination GPU) with the token's full topk ids and weights, rows compacted per
+// round. Transport, flags and buffer reuse are those of SmallLLDispatch / SmallLLCombine.
+//
+// Dispatch output: outX[maxRecv][hidden], outIds[maxRecv][topk] (global expert ids),
+// outW[maxRecv][topk], outSrc[maxRecv] = source rank * T + token, totalOut[0] = row count.
+// posMap[world * T] (symmetric) = row of (source, token) on this GPU, read by combine reducers.
+// rowCnt[2]: the round's row counter, parity-buffered; a round zeroes the other parity, which the
+// previous round's consumers are done with by then.
+extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
+SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
+                    uint8_t* outX, int* outIds, float* outW, int* outSrc, int* posMap,
+                    uint32_t* rowCnt, int* totalOut, uint32_t* roundCtr, int nTok, int rank,
+                    int world, int gpn, int T, int hidden, int topk, int LE, uint64_t* dbgTs,
+                    SmallPostDesc* descs) {
+  __shared__ int sRows[64];
+  __shared__ int sNumRows;
+  const int lane = threadIdx.x % warpSize;
+  const int warp = threadIdx.x / warpSize;
+  const int nWarps = blockDim.x / warpSize;
+  const int nNodes = world / gpn, myNode = rank / gpn, myLocal = rank % gpn;
+  const size_t hb = size_t(hidden) * sizeof(__hip_bfloat16);
+  const size_t row = hb + size_t(topk) * 8;
+  const size_t tabBytes = size_t(T) * row;
+  const uint32_t r = roundCtr[0] + 1;
+  const int p = r & 1;
+  if (threadIdx.x == 0) SMALL_LL_TS(0);
+
+  if (blockIdx.x == 0 && warp == 0 && lane == 0) {
+    rowCnt[p ^ 1] = 0;
+    const uint64_t v = (uint64_t(r) << 32) | uint32_t(nTok);
+    __hip_atomic_store(sendFlag + p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    SMALL_LL_TS(1);
+    for (int m = 0; m < nNodes; m++) {
+      if (m == myNode) continue;
+      const int pe = m * gpn + myLocal;
+      SmallPostDesc d = descs[pe];
+      SmallPostFire(d, pe, sendTab + p * tabBytes,
+                    railRecv + (size_t(p) * nNodes + myNode) * tabBytes,
+                    int((nTok > 0 ? nTok : 1) * row), railFlag + p * nNodes + myNode, v);
+      descs[pe].postIdx = d.postIdx;
+      descs[pe].doneIdx = d.doneIdx;
+    }
+    SMALL_LL_TS(2);
+  }
+
+  const int s = blockIdx.x;
+  uint64_t tabAddr, flagAddr;
+  int holder;
+  if (s / gpn == myNode) {
+    holder = s;
+    tabAddr = uint64_t(sendTab + p * tabBytes);
+    flagAddr = uint64_t(sendFlag + p);
+  } else {
+    holder = myNode * gpn + s % gpn;
+    tabAddr = uint64_t(railRecv + (size_t(p) * nNodes + s / gpn) * tabBytes);
+    flagAddr = uint64_t(railFlag + p * nNodes + s / gpn);
+  }
+  const uint8_t* tab = reinterpret_cast<const uint8_t*>(mori::shmem::ShmemPtrP2p(tabAddr, holder));
+  uint64_t* flag = reinterpret_cast<uint64_t*>(mori::shmem::ShmemPtrP2p(flagAddr, holder));
+
+  if (warp == 0) {
+    uint64_t v = 0;
+    if (lane == 0) {
+      do {
+        v = mori::core::AtomicLoadRelaxedSystem(flag);
+      } while (uint32_t(v >> 32) != r);
+      SMALL_LL_TS(3);
+    }
+    v = __shfl(v, 0);
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    const int n = int(uint32_t(v));
+    // Lane t owns token t (n <= T <= 64): does any of its experts live on this rank?
+    bool mine = false;
+    if (lane < n) {
+      const int* ids = reinterpret_cast<const int*>(tab + size_t(lane) * row + hb);
+      for (int k = 0; k < topk; k++) mine |= (ids[k] / LE == rank);
+    }
+    const uint64_t mask = __ballot(mine);
+    const int c = __popcll(mask);
+    int base = 0;
+    if (lane == 0 && c > 0) base = int(atomicAdd(rowCnt + p, uint32_t(c)));
+    base = __shfl(base, 0);
+    if (mine) {
+      const int dst = base + __popcll(mask & ((1ull << lane) - 1));
+      sRows[__popcll(mask & ((1ull << lane) - 1))] = (dst << 8) | lane;
+      posMap[s * T + lane] = dst;
+      outSrc[dst] = s * T + lane;
+      const int* ids = reinterpret_cast<const int*>(tab + size_t(lane) * row + hb);
+      const float* w = reinterpret_cast<const float*>(tab + size_t(lane) * row + hb + topk * 4);
+      for (int k = 0; k < topk; k++) {
+        outIds[size_t(dst) * topk + k] = ids[k];
+        outW[size_t(dst) * topk + k] = w[k];
+      }
+    }
+    if (lane == 0) sNumRows = c;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) SMALL_LL_TS(4);
+
+  const int numRows = sNumRows;
+  const size_t chunk = hb / nWarps;
+  for (int u = warp; u < numRows * nWarps; u += nWarps) {
+    const int item = sRows[u / nWarps], c = u % nWarps;
+    const int dst = item >> 8, t = item & 0xff;
+    const uint4* src = reinterpret_cast<const uint4*>(tab + size_t(t) * row + c * chunk);
+    uint4* out = reinterpret_cast<uint4*>(outX + size_t(dst) * hb + c * chunk);
+    for (size_t q = lane; q < chunk / 16; q += warpSize) out[q] = src[q];
+  }
+
+  __syncthreads();
+  if (threadIdx.x == 0) SMALL_LL_TS(5);
+  if (threadIdx.x == 0 && atomicAdd(roundCtr + 1, 1u) == gridDim.x - 1) {
+    roundCtr[1] = 0;
+    roundCtr[0] = r;
+    totalOut[0] = int(rowCnt[p]);
+  }
+}
+
+// Combine for the flat layout. combIn[maxRecv][hidden] (symmetric, zero-copy) holds one row per
+// received token, already summed over this GPU's experts with the topk weights (what fused_moe
+// returns). Block (m, t) reduces token t of source s = (node m, this rank's rail): for every
+// distinct GPU of this node among the token's experts, it reads that GPU's posMap to find the row
+// (after its readyFlag shows this round, so dispatch wrote posMap), pulls the row over XGMI and
+// adds it. Partials then travel exactly as in SmallLLCombine.
+extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
+SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
+                   int* posMap, __hip_bfloat16* combIn, uint64_t* readyFlag, float* combSend,
+                   float* combRecv, uint64_t* combFlag, __hip_bfloat16* out, uint32_t* sendCnt,
+                   uint32_t* roundCtr, int rank, int world, int gpn, int T, int hidden, int topk,
+                   int LE, uint64_t* dbgTs, SmallPostDesc* descs) {
+  __shared__ const __hip_bfloat16* sSrc[kSmallMaxTopk];
+  __shared__ int sNumSrc;
+  const int lane = threadIdx.x % warpSize;
+  const int warp = threadIdx.x / warpSize;
+  const int nWarps = blockDim.x / warpSize;
+  const int nNodes = world / gpn, myNode = rank / gpn, myLocal = rank % gpn;
+  const size_t hb = size_t(hidden) * sizeof(__hip_bfloat16);
+  const size_t row = hb + size_t(topk) * 8;
+  const size_t tabBytes = size_t(T) * row;
+  const uint32_t r = roundCtr[0] + 1;
+  const int p = r & 1;
+  if (threadIdx.x == 0) SMALL_LL_TS(0);
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    __hip_atomic_store(readyFlag + p, uint64_t(r), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+
+  const int m = blockIdx.x / T, t = blockIdx.x % T;
+  const int s = m * gpn + myLocal;
+  const uint8_t* tab = (m == myNode) ? sendTab + p * tabBytes
+                                     : railRecv + (size_t(p) * nNodes + m) * tabBytes;
+  const int n = int(uint32_t(m == myNode ? sendFlag[p] : railFlag[p * nNodes + m]));
+  if (t < n) {
+  SmallPostDesc pd{};
+  if (m != myNode && threadIdx.x == 0) pd = descs[s];
+  if (warp == 0) {
+    int owner = -1;
+    if (lane < topk) {
+      owner = reinterpret_cast<const int*>(tab + size_t(t) * row + hb)[lane] / LE;
+      if (owner / gpn != myNode) owner = -1;
+    }
+    // One row per distinct owner GPU: keep the lowest lane of each owner.
+    bool first = owner >= 0;
+    for (int k = 0; k < topk; k++) {
+      const int o = __shfl(owner, k);
+      if (k < lane && o == owner) first = false;
+    }
+    const __hip_bfloat16* src = nullptr;
+    if (first) {
+      uint64_t* rf =
+          reinterpret_cast<uint64_t*>(mori::shmem::ShmemPtrP2p(uint64_t(readyFlag + p), owner));
+      while (mori::core::AtomicLoadRelaxedSystem(rf) != r) {
+      }
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      const int* pm = reinterpret_cast<const int*>(mori::shmem::ShmemPtrP2p(uint64_t(posMap), owner));
+      const int dst = __hip_atomic_load(pm + s * T + t, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      src = reinterpret_cast<const __hip_bfloat16*>(
+          mori::shmem::ShmemPtrP2p(uint64_t(combIn + size_t(dst) * hidden), owner));
+    }
+    const uint64_t mask = __ballot(src != nullptr);
+    if (src) sSrc[__popcll(mask & ((1ull << lane) - 1))] = src;
+    if (lane == 0) sNumSrc = __popcll(mask);
+  }
+  __syncthreads();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+  if (threadIdx.x == 0) SMALL_LL_TS(1);
+
+  const int per = hidden / nWarps;
+  const int e0 = warp * per + lane * 8;
+  const bool active = lane * 8 < per;
+  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  if (active) {
+    const int numSrc = sNumSrc;
+    uint4 v[kSmallMaxTopk];
+#pragma unroll
+    for (int q = 0; q < kSmallMaxTopk; q++) {
+      if (q < numSrc) v[q] = *reinterpret_cast<const uint4*>(sSrc[q] + e0);
+    }
+#pragma unroll
+    for (int q = 0; q < kSmallMaxTopk; q++) {
+      if (q < numSrc) {
+        const __hip_bfloat16* b = reinterpret_cast<const __hip_bfloat16*>(&v[q]);
+        for (int i = 0; i < 8; i++) acc[i] += float(b[i]);
+      }
+    }
+  }
+  if (threadIdx.x == 0) SMALL_LL_TS(2);
+
+  if (m != myNode) {
+    if (active) {
+      float4* dst = reinterpret_cast<float4*>(combSend + ((size_t(p) * nNodes + m) * T + t) * hidden + e0);
+      dst[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+      dst[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+    }
+    __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __syncthreads();
+    if (threadIdx.x == 0) SMALL_LL_TS(3);
+    if (threadIdx.x == 0 && atomicAdd(sendCnt + p * nNodes + m, 1u) == uint32_t(n - 1)) {
+      sendCnt[p * nNodes + m] = 0;
+      const size_t rowBytes = size_t(hidden) * sizeof(float);
+      SmallPostFire(pd, s,
+                    reinterpret_cast<uint8_t*>(combSend + (size_t(p) * nNodes + m) * T * hidden),
+                    reinterpret_cast<uint8_t*>(combRecv + (size_t(p) * nNodes + myNode) * T * hidden),
+                    int(n * rowBytes), combFlag + p * nNodes + myNode,
+                    (uint64_t(r) << 32) | uint32_t(n));
+      descs[s].postIdx = pd.postIdx;
+      descs[s].doneIdx = pd.doneIdx;
+      SMALL_LL_TS(4);
+    }
+  } else {
+    for (int m2 = 0; m2 < nNodes; m2++) {
+      if (m2 == myNode) continue;
+      if (lane == 0) {
+        while (uint32_t(mori::core::AtomicLoadRelaxedSystem(combFlag + p * nNodes + m2) >> 32) != r) {
+        }
+      }
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      if (active) {
+        const float4* src =
+            reinterpret_cast<const float4*>(combRecv + ((size_t(p) * nNodes + m2) * T + t) * hidden + e0);
+        const float4 a0 = src[0], a1 = src[1];
+        acc[0] += a0.x; acc[1] += a0.y; acc[2] += a0.z; acc[3] += a0.w;
+        acc[4] += a1.x; acc[5] += a1.y; acc[6] += a1.z; acc[7] += a1.w;
+      }
+    }
+    if (threadIdx.x == 0) SMALL_LL_TS(3);
+    if (active) {
+      for (int i = 0; i < 8; i++) out[size_t(t) * hidden + e0 + i] = __float2bfloat16(acc[i]);
+    }
+  }
+  }
+
+  __syncthreads();
+  if (threadIdx.x == 0) SMALL_LL_TS(5);
+  if (threadIdx.x == 0 && atomicAdd(roundCtr + 1, 1u) == uint32_t(nNodes * T) - 1) {
+    roundCtr[1] = 0;
+    roundCtr[0] = r;
+  }
+}
+
 // buf holds the source at offset 0 and the landing zone at offset half, on both PEs.
 extern "C" __global__ __attribute__((visibility("default"))) void SmallLLRdmaPingPong(
     uint8_t* buf, uint64_t* flags, uint64_t* times, int peer, int iters, int bytes, int initiator,
