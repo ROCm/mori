@@ -570,9 +570,8 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
     } else {
       MORI_SHMEM_ERROR(
           "ccoCommCreate: UALink vPOD spans hosts, but only {}/{} ranks are on a ready "
-          "fabric (rank {}: {}); rank 0 lists the others",
-          lsa.fabricCnt, comm->worldSize, comm->rank,
-          CcoLsaRankList(allKeys, std::vector<int>{comm->rank}));
+          "fabric (this is {}); rank 0 lists the others",
+          lsa.fabricCnt, comm->worldSize, CcoLsaRankList(allKeys, std::vector<int>{comm->rank}));
     }
   } else if (lsa.grouping == CcoLsaGrouping::kHost && comm->rank == 0) {
     if (!lsa.notReady.empty() && lsa.spansHosts && lsa.disabledCnt == 0) {
