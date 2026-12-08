@@ -39,6 +39,7 @@
 #include "mori/application/application.hpp"  // Context, BootstrapNetwork
 #include "mori/application/bootstrap/local_bootstrap.hpp"
 #include "mori/application/bootstrap/socket_bootstrap.hpp"
+#include "mori/application/memory/l2_flush.hpp"
 #include "mori/application/memory/va_manager.hpp"  // HeapVAManager
 #include "mori/application/transport/rdma/rdma.hpp"
 #include "mori/application/utils/check.hpp"
@@ -49,8 +50,11 @@
 // SDMA is compiled, so cco.hpp stays self-contained and anvil-free.
 #include "mori/application/transport/sdma/anvil.hpp"
 #endif
+#include "mori/utils/env_utils.hpp"
 #include "mori/utils/hip_compat.hpp"
 #include "mori/utils/mori_log.hpp"
+// ccoProxy host engine, or its stub in builds without it.
+#include "cco_proxy_engine.hpp"
 
 namespace mori {
 namespace cco {
@@ -82,90 +86,122 @@ void ccoSdmaReportNoQueues(bool asked, int requestedChannels, const char* why) {
       why, requestedChannels);
 }
 
-// 0 on success, -1 if anvil could not create the queues (no slot left on any
-// usable engine); the caller then fails the DevComm on every rank.
-int ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
+#if BUILD_CCO_SDMA
+// This rank's queue slots [lsaSize * n], indexed by lsaRank; returns n, or 0 and sets `why`.
+//
+// SDMA reaches the LSA team: a copy engine addresses the same flat VA as the CUs. Queues are keyed
+// on host-global KFD node ids, so sliced HIP_VISIBLE_DEVICES is fine.
+// - gfx1250: every slot comes from this GPU's queue pool, for a peer on this host or across the
+//   fabric alike. Slot (lsa, q) takes pool queue (lsa * n + q) mod the pool size, so each slot has
+//   a queue of its own until the pool is full.
+// - Other GPUs: a peer on this host takes the queues of this GPU's KFD link to it. A peer on
+//   another host has no KFD node here and takes this GPU's own (loopback) queues.
+int ccoSdmaCollectSlots(ccoComm* comm, int requestedChannels,
+                        std::vector<ccoSdmaQueueDeviceHandle*>& slots, std::string& why) {
+  if (!comm->ctx->IsSdmaEnabled()) {
+    why = "MORI_ENABLE_SDMA is not enabled";
+    return 0;
+  }
+  const int srcNode = comm->ctx->LocalKfdNode();
+  anvil::anvil.init();
+  if (srcNode >= 0 && anvil::anvil.usesQueuePool(srcNode)) {
+    int n = requestedChannels;
+    if (n > anvil::kMaxSdmaChannelsPerPair) {
+      MORI_SHMEM_WARN("sdmaQueueCount {} exceeds the maximum, clamping to {}", n,
+                      anvil::kMaxSdmaChannelsPerPair);
+      n = anvil::kMaxSdmaChannelsPerPair;
+    }
+    const int want = comm->lsaSize * n;
+    const int pool = std::min(anvil::anvil.ensureQueuePool(srcNode, want), want);
+    if (pool == 0) {
+      why = "no SDMA engine of this GPU has a free queue slot";
+      return 0;
+    }
+    for (int i = 0; i < want; i++) {
+      auto* queue = anvil::anvil.getPoolQueue(srcNode, i % pool);
+      slots.push_back(reinterpret_cast<ccoSdmaQueueDeviceHandle*>(queue->deviceHandle()));
+    }
+    return n;
+  }
+  comm->ctx->EnsureSdmaTransport(requestedChannels);
+  const int numQueue = comm->ctx->SdmaChannels();
+  for (int lsa = 0; lsa < comm->lsaSize; lsa++) {
+    const int pe = comm->myNodeStart + lsa;
+    const int dstNode =
+        comm->ctx->GetPeerCapabilities(pe).sameHost ? comm->ctx->KfdNodeId(pe) : srcNode;
+    for (int q = 0; q < numQueue; q++) {
+      // Null for a pair anvil never connected (an unresolved KFD node id).
+      auto* queue = anvil::anvil.getSdmaQueue(srcNode, dstNode, q);
+      if (queue == nullptr) {
+        why = "no SDMA queue for LSA peer " + std::to_string(lsa) + " channel " + std::to_string(q);
+        slots.clear();
+        return 0;
+      }
+      // anvil's SdmaQueueDeviceHandle is layout-compatible with ccoSdmaQueueDeviceHandle.
+      slots.push_back(reinterpret_cast<ccoSdmaQueueDeviceHandle*>(queue->deviceHandle()));
+    }
+  }
+  return numQueue;
+}
+#endif  // BUILD_CCO_SDMA
+
+void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
 #if BUILD_CCO_SDMA
   // Idempotent: the first DevComm that asks fixes the channel count; later ones,
-  // including those that ask for 0, reuse it.
+  // including those that ask for 0, reuse it. Every rank has queues or none does,
+  // so all ranks return here together.
   if (comm->sdmaDevHandles != nullptr) {
     int want = std::min(requestedChannels, anvil::kMaxSdmaChannelsPerPair);
     if (want > 0 && want != comm->sdmaNumQueue) {
       MORI_SHMEM_WARN("sdmaQueueCount {} ignored; comm already has {}", requestedChannels,
                       comm->sdmaNumQueue);
     }
-    return 0;
+    return;
   }
+#endif  // BUILD_CCO_SDMA
 
   // Only an explicit count creates queues; MORI_ENABLE_SDMA just permits them.
   // Idle queues still cost: each KFD sdma_<gpu_id> read scans their registers.
-  if (requestedChannels <= 0) {
-    comm->sdmaNumQueue = 0;
-    return 0;
-  }
-
-  bool anySdmaCapable = false;
-  for (int pe = 0; pe < comm->worldSize; pe++) {
-    if (comm->ctx->GetPeerCapabilities(pe).canSDMA) {
-      anySdmaCapable = true;
-      break;
-    }
-  }
-  if (!(comm->ctx->IsSdmaEnabled() && anySdmaCapable)) {
-    bool envOn = comm->ctx->IsSdmaEnabled();
-    ccoSdmaReportNoQueues(
-        true, requestedChannels,
-        !envOn ? "MORI_ENABLE_SDMA is not enabled" : "no peer reports SDMA capability");
-    comm->sdmaNumQueue = 0;
-    return 0;
-  }
-
-  // Adopt the count actually connected so device-side indexing stays in bounds.
-  try {
-    comm->ctx->EnsureSdmaTransport(requestedChannels);
-  } catch (const std::exception& ex) {
-    MORI_SHMEM_ERROR("ccoDevCommCreate: rank {} cannot create its SDMA queues: {}", comm->rank,
-                     ex.what());
-    return -1;
-  }
-  comm->sdmaNumQueue = comm->ctx->SdmaChannels();
-
-  // sdmaDevHandles is lsaSize × sdmaNumQueue, indexed by lsaRank (kernel-facing
-  // logical slot). The anvil queue lookup, however, is keyed on the host-global
-  // KFD node id of each GPU (exchanged in Context), so it stays correct even
-  // under sliced HIP_VISIBLE_DEVICES where HIP ordinals diverge from topology.
-  int srcNode = comm->ctx->LocalKfdNode();
-  size_t numSlots = static_cast<size_t>(comm->lsaSize) * comm->sdmaNumQueue;
-  HIP_RUNTIME_CHECK(hipMalloc(&comm->sdmaDevHandles, numSlots * sizeof(ccoSdmaQueueDeviceHandle*)));
-  HIP_RUNTIME_CHECK(
-      hipMemset(comm->sdmaDevHandles, 0, numSlots * sizeof(ccoSdmaQueueDeviceHandle*)));
-
-  for (int lsa = 0; lsa < comm->lsaSize; lsa++) {
-    int pe = comm->myNodeStart + lsa;
-    if (!comm->ctx->GetPeerCapabilities(pe).canSDMA) continue;
-    int dstNode = comm->ctx->KfdNodeId(pe);
-    for (int q = 0; q < comm->sdmaNumQueue; q++) {
-      // anvil returns its own SdmaQueueDeviceHandle*; cco stores it as an opaque
-      // ccoSdmaQueueDeviceHandle* (layout-compatible, byte-copied by sizeof).
-      // getSdmaQueue returns null for a pair it never connected, or a channel
-      // past what that pair got; slot stays null rather than faulting here.
-      auto* queue = anvil::anvil.getSdmaQueue(srcNode, dstNode, q);
-      if (queue == nullptr) {
-        MORI_SHMEM_ERROR("no SDMA queue for local peer {} channel {}; its puts move no bytes", lsa,
-                         q);
-        continue;
-      }
-      auto* handle = queue->deviceHandle();
-      HIP_RUNTIME_CHECK(hipMemcpy(&comm->sdmaDevHandles[lsa * comm->sdmaNumQueue + q], &handle,
-                                  sizeof(handle), hipMemcpyHostToDevice));
-    }
-  }
+  const int asked = std::max(requestedChannels, 0);
+  std::vector<ccoSdmaQueueDeviceHandle*> slots;
+  std::string why;
+  int built = 0;
+  if (asked > 0) {
+#if BUILD_CCO_SDMA
+    built = ccoSdmaCollectSlots(comm, asked, slots, why);
 #else
-  ccoSdmaReportNoQueues(requestedChannels > 0, requestedChannels,
-                        "this mori was built BUILD_CCO_SDMA=OFF");
+    why = "this mori was built BUILD_CCO_SDMA=OFF";
+#endif
+  }
+
+  // Gathered before any rank acts on its request, so all ranks run this one collective. They must
+  // end with the same count: the signal pool sizes the symmetric resource window, and a missing
+  // slot faults the first put to its peer. Any disagreement leaves every rank with none.
+  struct Count {
+    int asked, built;
+  } mine{asked, built};
+  std::vector<Count> all(comm->worldSize);
+  comm->bootNet->Allgather(&mine, all.data(), sizeof(Count));
+  for (int r = 0; r < comm->worldSize && why.empty(); r++) {
+    if (all[r].asked != asked) {
+      why = "ranks disagree on sdmaQueueCount: rank " + std::to_string(r) + " asks " +
+            std::to_string(all[r].asked) + ", this rank " + std::to_string(asked);
+    } else if (all[r].built != built) {
+      why = "rank " + std::to_string(r) + " has " + std::to_string(all[r].built) +
+            " queues per peer, this rank " + std::to_string(built);
+    }
+  }
   comm->sdmaNumQueue = 0;
-#endif  // BUILD_CCO_SDMA
-  return 0;
+  if (!why.empty()) {
+    ccoSdmaReportNoQueues(true, requestedChannels, why.c_str());
+    return;
+  }
+  if (built == 0) return;  // no rank asked
+
+  const size_t bytes = slots.size() * sizeof(slots[0]);
+  HIP_RUNTIME_CHECK(hipMalloc(&comm->sdmaDevHandles, bytes));
+  HIP_RUNTIME_CHECK(hipMemcpy(comm->sdmaDevHandles, slots.data(), bytes, hipMemcpyHostToDevice));
+  comm->sdmaNumQueue = built;
 }
 }  // namespace
 
@@ -793,6 +829,21 @@ int ccoCommDestroy(ccoComm* comm) {
 
   MORI_SHMEM_TRACE("ccoCommDestroy: rank={}", comm->rank);
 
+  // Stop engines of DevComms never destroyed: their threads post against the
+  // window MRs and the PD (comm->ctx) freed below. ccoDevCommDestroy(nullptr, &dc)
+  // frees the rest.
+  std::vector<std::pair<uint64_t, ccoProxyEngine*>> proxyEngines;
+  {
+    std::lock_guard<std::mutex> lock(comm->allocMutex);
+    proxyEngines.swap(comm->proxyEngines);
+  }
+  for (const auto& entry : proxyEngines) {
+    MORI_SHMEM_WARN(
+        "ccoCommDestroy: a DevComm with ccoProxy queues was not destroyed; "
+        "stopping its proxy engine");
+    ccoProxyEngineDestroy(entry.second);
+  }
+
   // Safety net for callers that didn't pair every WindowRegister with a
   // matching Deregister: walk and properly deregister each straggler so
   // peer-imported handles, peer VA mappings, RDMA MRs, and GPU shadow
@@ -815,11 +866,19 @@ int ccoCommDestroy(ccoComm* comm) {
   // Safety net for callers that allocated symmetric memory but never freed it:
   // unmap + release each straggler (same as ccoMemFree) so no mappings remain
   // in the flat VA. hipMemAddressFree fails if any sub-range is still mapped.
-  for (auto& [ptr, meta] : comm->allocTable) {
+  {
     vmmProcessLock vmmLock;
-    (void)hipMemUnmap(static_cast<char*>(ptr) - meta.dataOffset, meta.size);
-    (void)hipMemRelease(meta.physHandle);
-    if (!meta.isFabric && meta.shareFd >= 0) close(meta.shareFd);
+    std::vector<hipMemGenericAllocationHandle_t> handles;
+    for (auto& [ptr, meta] : comm->allocTable) {
+      (void)hipMemUnmap(static_cast<char*>(ptr) - meta.dataOffset, meta.size);
+      handles.push_back(meta.physHandle);
+    }
+    // The unmaps waited for every device with access; write back the L2 while the pages are ours.
+    mori::application::FlushL2BeforeRelease(handles);
+    for (auto& [ptr, meta] : comm->allocTable) {
+      (void)hipMemRelease(meta.physHandle);
+      if (!meta.isFabric && meta.shareFd >= 0) close(meta.shareFd);
+    }
   }
   comm->allocTable.clear();
 
@@ -832,6 +891,8 @@ int ccoCommDestroy(ccoComm* comm) {
     HIP_RUNTIME_CHECK(hipMemAddressFree(comm->flatBase, totalVaSize));
   }
 
+  // The context frees the GPU-side RDMA rings, which are uncached memory too.
+  mori::application::FlushL2BeforeFree(comm->hipDev);
   delete comm->ctx;
   comm->bootNet->Finalize();
   delete comm->bootNet;
@@ -1187,6 +1248,8 @@ int ccoMemFree(ccoComm* comm, void* ptr) {
       MORI_SHMEM_WARN("ccoMemFree: local hipMemUnmap failed: {} ({})", static_cast<int>(err),
                       hipGetErrorString(err));
     }
+    // The unmap waited for every device with access; write back the L2 while the pages are ours.
+    mori::application::FlushL2BeforeRelease(meta.physHandle);
     err = hipMemRelease(meta.physHandle);
     if (err != hipSuccess) {
       MORI_SHMEM_WARN("ccoMemFree: hipMemRelease failed: {} ({})", static_cast<int>(err),
@@ -1699,6 +1762,215 @@ int ccoWindowDeregister(ccoComm* comm, ccoWindow_t win) {
 /*                            ccoDevCommCreate                             */
 /* ========================================================================== */
 
+// Resolves a GDA / proxy connection type to the type it gives and its peer mask
+// (empty for NONE). No RDMA, CROSSNODE on a single node, an unknown type or no
+// matching peer resolve to NONE.
+//
+// Layout assumption (HARD CONTRACT enforced at CommCreate): ranks are node-major
+// contiguous and lsaSize is uniform across nodes, so each peer's lsaRank is
+// `peer % comm->lsaSize`.
+static ccoGdaConnectionType CcoResolveConnection(ccoComm* comm, int type,
+                                                 std::vector<bool>* peerMask) {
+  peerMask->clear();
+  if (type == CCO_GDA_CONNECTION_NONE || !comm->ctx->RdmaTransportEnabled()) {
+    return CCO_GDA_CONNECTION_NONE;
+  }
+  if (type == CCO_GDA_CONNECTION_CROSSNODE && comm->lsaSize == comm->worldSize) {
+    MORI_SHMEM_TRACE("ccoDevCommCreate: single-node, CROSSNODE -> NONE");
+    return CCO_GDA_CONNECTION_NONE;
+  }
+  std::vector<bool> mask(comm->worldSize, false);
+  for (int peer = 0; peer < comm->worldSize; peer++) {
+    if (peer == comm->rank) continue;
+    const auto& cap = comm->ctx->GetPeerCapabilities(peer);
+    switch (type) {
+      case CCO_GDA_CONNECTION_FULL:
+        mask[peer] = cap.canRDMA;
+        break;
+      case CCO_GDA_CONNECTION_CROSSNODE:
+        mask[peer] = cap.canRDMA && !cap.sameHost;
+        break;
+      case CCO_GDA_CONNECTION_RAIL:
+        mask[peer] = cap.canRDMA && !cap.sameHost && (peer % comm->lsaSize == comm->lsaRank);
+        break;
+      default:
+        break;
+    }
+  }
+  if (std::none_of(mask.begin(), mask.end(), [](bool b) { return b; })) {
+    MORI_SHMEM_TRACE("ccoDevCommCreate: empty peer mask, connType {} -> NONE", type);
+    return CCO_GDA_CONNECTION_NONE;
+  }
+  *peerMask = std::move(mask);
+  return static_cast<ccoGdaConnectionType>(type);
+}
+
+static const char* CcoConnectionName(int type) {
+  switch (type) {
+    case CCO_GDA_CONNECTION_NONE:
+      return "NONE";
+    case CCO_GDA_CONNECTION_FULL:
+      return "FULL";
+    case CCO_GDA_CONNECTION_CROSSNODE:
+      return "CROSSNODE";
+    case CCO_GDA_CONNECTION_RAIL:
+      return "RAIL";
+    default:
+      return "?";
+  }
+}
+
+// ccoProxy defaults for the 0 fields of ccoDevCommRequirements.
+constexpr int kDefaultProxyThreads = 4;
+constexpr int kDefaultProxyQpsPerPeer = 4;
+constexpr int kDefaultProxyQueueCapacity = 4096;  // lines (256 KiB ring per queue)
+
+// The ccoProxy fields of ccoDevCommRequirements, defaults and caps applied.
+struct CcoProxyRequest {
+  bool negative = false;  // a negative count or capacity, or proxyConnectionType < -1
+  int spsc = 0;
+  int mpsc = 0;
+  int64_t queues = 0;  // spsc + mpsc; above INT_MAX fails the agreement
+  int threads = 0;     // 1 .. queues
+  int qpsPerPeer = 0;  // at most the largest queue count of one thread
+  int queueCapacity = 0;
+  int connType = CCO_GDA_CONNECTION_NONE;  // requested; FOLLOW_GDA gives gdaConnectionType
+};
+
+static CcoProxyRequest CcoParseProxyRequest(const ccoDevCommRequirements* reqs) {
+  CcoProxyRequest req;
+  if (reqs->size < sizeof(ccoDevCommRequirements)) return req;  // older callers: no proxy fields
+  req.negative = reqs->proxySpscQueueCount < 0 || reqs->proxyMpscQueueCount < 0 ||
+                 reqs->proxyThreadCount < 0 || reqs->proxyQpsPerPeer < 0 ||
+                 reqs->proxyQueueCapacity < 0 ||
+                 reqs->proxyConnectionType < CCO_PROXY_CONNECTION_FOLLOW_GDA;
+  if (req.negative) return req;
+  req.spsc = reqs->proxySpscQueueCount;
+  req.mpsc = reqs->proxyMpscQueueCount;
+  req.queues = int64_t{req.spsc} + req.mpsc;
+  if (req.queues == 0) return req;
+  // A thread without a queue would only spin, a QP without one would idle.
+  const int64_t threads =
+      reqs->proxyThreadCount > 0 ? reqs->proxyThreadCount : kDefaultProxyThreads;
+  req.threads = static_cast<int>(std::min(threads, req.queues));
+  const int64_t maxQueuesPerThread = (req.queues + req.threads - 1) / req.threads;
+  const int64_t qps = reqs->proxyQpsPerPeer > 0 ? reqs->proxyQpsPerPeer : kDefaultProxyQpsPerPeer;
+  req.qpsPerPeer = static_cast<int>(std::min(qps, maxQueuesPerThread));
+  req.queueCapacity =
+      reqs->proxyQueueCapacity > 0 ? reqs->proxyQueueCapacity : kDefaultProxyQueueCapacity;
+  req.connType = reqs->proxyConnectionType == CCO_PROXY_CONNECTION_FOLLOW_GDA
+                     ? static_cast<int>(reqs->gdaConnectionType)
+                     : reqs->proxyConnectionType;
+  return req;
+}
+
+// Agrees on the ccoProxy request; returns the error every rank reports, or "" to
+// go on. Collective whatever this rank requested, and ahead of the other
+// collectives in ccoDevCommCreate, so ranks that disagree all fail here instead
+// of some waiting in the MR back-fill or the engine's QP exchange.
+// resolvedConn: the resolved proxy connection type, -1 for an invalid request.
+static std::string CcoProxyAgree(ccoComm* comm, const CcoProxyRequest& req, int resolvedConn,
+                                 int signalCount) {
+  struct ProxyReq {
+    int32_t negative, spsc, mpsc, threads, qpsPerPeer, connType, signalCount, builtIn, targetOk,
+        disabled;
+  };
+  // Pushes only run on wave64 gfx942/gfx950; a multi-arch build reaches here on others too.
+  bool targetOk = true;
+  if (req.queues > 0) {
+    hipDeviceProp_t prop;
+    const hipError_t err = hipGetDeviceProperties(&prop, comm->hipDev);
+    if (err != hipSuccess) {
+      MORI_SHMEM_ERROR("ccoDevCommCreate: hipGetDeviceProperties failed: {}",
+                       hipGetErrorString(err));
+      targetOk = false;
+    } else {
+      const std::string arch(prop.gcnArchName, std::strcspn(prop.gcnArchName, ":"));
+      targetOk = arch == "gfx942" || arch == "gfx950";
+      if (!targetOk) MORI_SHMEM_ERROR("ccoDevCommCreate: ccoProxy does not support {}", arch);
+    }
+  }
+  ProxyReq mine{};
+  mine.negative = req.negative;
+  mine.spsc = req.spsc;
+  mine.mpsc = req.mpsc;
+  mine.threads = req.threads;
+  mine.qpsPerPeer = req.qpsPerPeer;
+  mine.connType = resolvedConn;
+  mine.signalCount = signalCount;
+  mine.builtIn = ccoProxyEngineBuiltIn();
+  mine.targetOk = targetOk;
+  mine.disabled = env::IsEnvVarEnabled("MORI_CCO_DISABLE_PROXY");
+  std::vector<ProxyReq> all(comm->worldSize);
+  comm->bootNet->Allgather(&mine, all.data(), sizeof(ProxyReq));
+
+  const ProxyReq& r0 = all[0];
+  for (int r = 0; r < comm->worldSize; r++) {
+    if (all[r].negative) {
+      return "negative ccoProxy count or capacity, or proxyConnectionType < -1, on rank " +
+             std::to_string(r);
+    }
+  }
+  auto describe = [](const ProxyReq& q) {
+    return std::to_string(q.spsc) + " SPSC + " + std::to_string(q.mpsc) + " MPSC queues, " +
+           std::to_string(q.threads) + " threads and " + std::to_string(q.qpsPerPeer) +
+           " QPs per peer";
+  };
+  for (int r = 1; r < comm->worldSize; r++) {
+    const ProxyReq& q = all[r];
+    if (q.spsc != r0.spsc || q.mpsc != r0.mpsc || q.threads != r0.threads ||
+        q.qpsPerPeer != r0.qpsPerPeer) {
+      return "ranks disagree on the ccoProxy requirements (defaults and caps applied): rank 0 "
+             "asks for " +
+             describe(r0) + ", rank " + std::to_string(r) + " for " + describe(q);
+    }
+  }
+  const int64_t queues = int64_t{r0.spsc} + r0.mpsc;
+  if (queues == 0) return "";
+  if (queues > std::numeric_limits<int>::max()) {
+    return "proxySpscQueueCount + proxyMpscQueueCount exceeds INT_MAX";
+  }
+  for (int r = 0; r < comm->worldSize; r++) {
+    const ProxyReq& q = all[r];
+    const std::string rank = std::to_string(r);
+    if (!q.builtIn) {
+      return "ccoProxy queues requested but mori on rank " + rank +
+             " was built without the ccoProxy host engine (BUILD_CCO_PROXY=OFF, or no "
+             "gfx942/gfx950 in GPU_TARGETS)";
+    }
+    if (q.signalCount < 0) {
+      return "gdaSignalCount " + std::to_string(q.signalCount) +
+             " is negative with ccoProxy queues (rank " + rank + ")";
+    }
+    if (q.signalCount != r0.signalCount) {
+      return "ranks disagree on gdaSignalCount with ccoProxy queues: rank 0 has " +
+             std::to_string(r0.signalCount) + ", rank " + rank + " " +
+             std::to_string(q.signalCount);
+    }
+    if (q.connType < 0) {
+      return "invalid proxyConnectionType on rank " + rank + " (-1 or a ccoGdaConnectionType)";
+    }
+    if (q.connType != r0.connType) {
+      return "ranks disagree on the ccoProxy connection type: rank 0 resolves it to " +
+             std::string(CcoConnectionName(r0.connType)) + ", rank " + rank + " to " +
+             CcoConnectionName(q.connType);
+    }
+    if (!q.targetOk) {
+      return "ccoProxy queues need a gfx942/gfx950 GPU on every rank; rank " + rank +
+             " has another (or its device query failed)";
+    }
+    if (q.disabled) {
+      return "ccoProxy queues requested but MORI_CCO_DISABLE_PROXY is set on rank " + rank;
+    }
+    if (q.connType == CCO_GDA_CONNECTION_NONE) {
+      return "ccoProxy queues need RDMA and a proxyConnectionType (or, at -1, gdaConnectionType) "
+             "that resolves to non-NONE on every rank; rank " +
+             rank + " resolves it to NONE";
+    }
+  }
+  return "";
+}
+
 int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevComm* outDevComm) {
   MORI_SHMEM_TRACE("ccoDevCommCreate: rank={}", comm->rank);
 
@@ -1721,51 +1993,14 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
                     reqs->version, CCO_API_VERSION);
   }
 
-  // Comm SDMA queues from reqs.sdmaQueueCount (0 = none), set up before anything
-  // is allocated. When the count asks for queues the ranks then compare what they
-  // got, and all fail here if one could not create its queues, a node's ranks
-  // differ (a retry after such a failure), or nodes disagree on having queues at
-  // all (the signal pool below is exchanged over the whole comm). The gate is the
-  // count, an argument every rank passes alike, not per-process state such as
-  // MORI_ENABLE_SDMA, so every rank enters this Allgather or none does.
-  int sdmaQueues =
-      ccoSdmaSetupCommQueues(comm, reqs->sdmaQueueCount) == 0 ? comm->sdmaNumQueue : -1;
-  if (reqs->sdmaQueueCount > 0) {
-    std::vector<int> sdmaQueuesAll(comm->worldSize, 0);
-    comm->bootNet->Allgather(&sdmaQueues, sdmaQueuesAll.data(), sizeof(int));
-    std::string why;
-    if (sdmaQueues < 0) why = "this rank could not create its SDMA queues";
-    for (int r = 0; why.empty() && r < comm->worldSize; r++) {
-      const int q = sdmaQueuesAll[r];
-      const bool sameNode = r >= comm->myNodeStart && r < comm->myNodeStart + comm->lsaSize;
-      if (q < 0) {
-        why = fmt::format("rank {} could not create its SDMA queues", r);
-      } else if ((q > 0) != (sdmaQueues > 0)) {
-        why = fmt::format(
-            "rank {} has {} SDMA queues per peer and this rank {}; set MORI_ENABLE_SDMA alike on "
-            "every node",
-            r, q, sdmaQueues);
-      } else if (sameNode && q != sdmaQueues) {
-        why = fmt::format("rank {} on this node has {} SDMA queues per peer and this rank {}", r, q,
-                          sdmaQueues);
-      }
-    }
-    if (!why.empty()) {
-      MORI_SHMEM_ERROR("ccoDevCommCreate: rank {}: {}", comm->rank, why);
-      return -1;
-    }
-  }
+  // Comm SDMA queues first: the resource window below holds their signal pool.
+  ccoSdmaSetupCommQueues(comm, reqs->sdmaQueueCount);
 
-  // Resolve connection type. CROSSNODE collapses to NONE on single-node
-  // deployments (no cross-node peers exist). RAIL collapses to NONE if it
-  // ends up with zero peers (single-node, or self-rail only).
-  ccoGdaConnectionType connType = reqs->gdaConnectionType;
-  if (connType == CCO_GDA_CONNECTION_CROSSNODE && comm->lsaSize == comm->worldSize) {
-    MORI_SHMEM_TRACE("ccoDevCommCreate: single-node, CROSSNODE -> NONE");
-    connType = CCO_GDA_CONNECTION_NONE;
-  }
   // FULL reaches LSA peers by NIC loopback; keyed on the requested type so all ranks open theirs.
   if (reqs->gdaConnectionType == CCO_GDA_CONNECTION_FULL) comm->ctx->EnsureRdmaTransport();
+  // GDA QPs go to gdaPeerMask, proxy QPs to proxyPeerMask (ccoProxy queues only).
+  std::vector<bool> gdaPeerMask;
+  ccoGdaConnectionType connType = CcoResolveConnection(comm, reqs->gdaConnectionType, &gdaPeerMask);
 
   ccoDevComm hostShadow = {};
   hostShadow.rank = comm->rank;
@@ -1785,52 +2020,33 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
   size_t numEps = static_cast<size_t>(comm->worldSize) * numQpPerPe;
   core::RdmaEndpointDevice* epsGpu = nullptr;
 
-  // Build the peer mask once based on connType. Context::CreateAdditional /
-  // ConnectAdditional take the same mask. Empty mask if NONE.
-  //
-  // Layout assumption (HARD CONTRACT enforced at CommCreate): ranks are
-  // node-major contiguous and lsaSize is uniform across nodes, so each
-  // peer's lsaRank is `peer % comm->lsaSize`.
-  std::vector<bool> peerMask;
-  if (connType != CCO_GDA_CONNECTION_NONE) {
-    peerMask.assign(comm->worldSize, false);
-    for (int peer = 0; peer < comm->worldSize; peer++) {
-      if (peer == comm->rank) continue;
-      const auto& cap = comm->ctx->GetPeerCapabilities(peer);
-      switch (connType) {
-        case CCO_GDA_CONNECTION_FULL:
-          peerMask[peer] = cap.canRDMA;
-          break;
-        case CCO_GDA_CONNECTION_CROSSNODE:
-          peerMask[peer] = cap.canRDMA && !cap.sameHost;
-          break;
-        case CCO_GDA_CONNECTION_RAIL: {
-          const int myLsaRank = comm->lsaRank;
-          const int peerLsaRank = peer % comm->lsaSize;
-          peerMask[peer] = cap.canRDMA && !cap.sameHost && (peerLsaRank == myLsaRank);
-          break;
-        }
-        default:
-          break;
-      }
+  // ccoProxy: resolve its connection like GDA's, then agree across ranks.
+  const CcoProxyRequest proxyReq = CcoParseProxyRequest(reqs);
+  const bool proxyConnValid =
+      proxyReq.connType >= CCO_GDA_CONNECTION_NONE && proxyReq.connType <= CCO_GDA_CONNECTION_RAIL;
+  // As for GDA: a FULL proxy connection reaches LSA peers by NIC loopback.
+  if (proxyReq.connType == CCO_GDA_CONNECTION_FULL) comm->ctx->EnsureRdmaTransport();
+  std::vector<bool> proxyPeerMask;
+  const ccoGdaConnectionType proxyConnType = CcoResolveConnection(
+      comm, proxyConnValid ? proxyReq.connType : CCO_GDA_CONNECTION_NONE, &proxyPeerMask);
+  {
+    // The engine checks slot signals against the sender's gdaSignalCount.
+    const std::string error =
+        CcoProxyAgree(comm, proxyReq, proxyConnValid ? static_cast<int>(proxyConnType) : -1,
+                      proxyReq.queues > 0 ? reqs->gdaSignalCount : 0);
+    if (!error.empty()) {
+      MORI_SHMEM_ERROR("ccoDevCommCreate: {}", error);
+      return -1;
     }
-    // Collapse to NONE if the resolved mask is empty (e.g. RAIL on single
-    // node, or CROSSNODE that lost all peers).
-    if (std::none_of(peerMask.begin(), peerMask.end(), [](bool b) { return b; })) {
-      MORI_SHMEM_TRACE(
-          "ccoDevCommCreate: resolved peer mask is empty, "
-          "downgrading connType {} -> NONE",
-          static_cast<int>(connType));
-      connType = CCO_GDA_CONNECTION_NONE;
-      peerMask.clear();
-    }
-    hostShadow.gdaConnType = connType;  // may have been collapsed above
   }
 
   // First FULL DevComm on a single-node comm: back-fill MRs for windows registered without one.
-  // Keyed on the requested type, not the per-rank resolved one, so every rank runs the same
-  // collectives (only FULL can resolve to non-NONE when lsaSize == worldSize).
-  if (reqs->gdaConnectionType == CCO_GDA_CONNECTION_FULL && !comm->windowMrsEnabled) {
+  // Keyed on the requested GDA type, not the per-rank resolved one, so every rank runs the same
+  // collectives (only FULL can resolve to non-NONE when lsaSize == worldSize); the proxy type
+  // is already agreed on above.
+  if ((reqs->gdaConnectionType == CCO_GDA_CONNECTION_FULL ||
+       proxyConnType == CCO_GDA_CONNECTION_FULL) &&
+      !comm->windowMrsEnabled) {
     comm->windowMrsEnabled = true;
     for (ccoWindowHost* wh : comm->windows) {
       bool isFabric = false;
@@ -1850,8 +2066,8 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
   std::vector<application::RdmaEndpoint> newEps;
   if (connType != CCO_GDA_CONNECTION_NONE && comm->ctx->RdmaTransportEnabled()) {
     // Collective: every rank must call CreateAdditionalEndpoints together.
-    newEps = comm->ctx->CreateAdditionalEndpoints(numQpPerPe, peerMask);
-    comm->ctx->ConnectAdditionalEndpoints(newEps, numQpPerPe, peerMask);
+    newEps = comm->ctx->CreateAdditionalEndpoints(numQpPerPe, gdaPeerMask);
+    comm->ctx->ConnectAdditionalEndpoints(newEps, numQpPerPe, gdaPeerMask);
 
     // Note: post-Connect RTS verification via ibv_query_qp doesn't work for
     // direct-verbs providers (bnxt, mlx5), which keep QPs in their own
@@ -1909,8 +2125,12 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
   int nNodes = comm->worldSize / comm->lsaSize;
   bool gdaRailUsable = (connType != CCO_GDA_CONNECTION_NONE) && (nNodes > 1);
 
-  int signalCountUser = (connType == CCO_GDA_CONNECTION_NONE) ? 0 : reqs->gdaSignalCount;
-  int counterCount = (connType == CCO_GDA_CONNECTION_NONE) ? 0 : reqs->gdaCounterCount;
+  // User signal slots exist when GDA or ccoProxy connects (ccoProxy signals use
+  // them); GDA counter slots only when GDA connects.
+  const bool anyRdma =
+      connType != CCO_GDA_CONNECTION_NONE || proxyConnType != CCO_GDA_CONNECTION_NONE;
+  int signalCountUser = anyRdma ? reqs->gdaSignalCount : 0;
+  int counterCount = (connType != CCO_GDA_CONNECTION_NONE) ? reqs->gdaCounterCount : 0;
   int lsaBarrierCount = reqs->lsaBarrierCount;
   int railGdaBarrierCount = gdaRailUsable ? reqs->railGdaBarrierCount : 0;
   int hybridBarrierCount = reqs->barrierCount;
@@ -1944,13 +2164,14 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
     size_t lsaBarrierBytes = 0;
     size_t hybridLsaBarrierOffset = 0;
     size_t hybridLsaBarrierBytes = 0;
+    size_t sdmaSignalOffset = 0;
     size_t totalSize = 0;
   } layout;
   if (lsaBarrierCount > 0) layout.lsaBarrierBytes = lsaBarBytes(lsaBarrierCount);
   if (hybridBarrierCount > 0) layout.hybridLsaBarrierBytes = lsaBarBytes(hybridBarrierCount);
 
-  bool needWindow =
-      signalCount > 0 || counterCount > 0 || lsaBarrierCount > 0 || hybridBarrierCount > 0;
+  bool needWindow = signalCount > 0 || counterCount > 0 || lsaBarrierCount > 0 ||
+                    hybridBarrierCount > 0 || comm->sdmaNumQueue > 0;
   if (needWindow) {
     size_t off = 0;
     layout.signalBufOffset = off;  // pinned at 0
@@ -1972,6 +2193,12 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
       off = alignTo(off, 128);
       layout.hybridLsaBarrierOffset = off;
       off += layout.hybridLsaBarrierBytes;
+    }
+    // SDMA signal pool, written by peers' SDMA atomics. Last, so no other offset moves.
+    if (comm->sdmaNumQueue > 0) {
+      off = alignTo(off, 128);
+      layout.sdmaSignalOffset = off;
+      off += static_cast<size_t>(comm->lsaSize) * comm->sdmaNumQueue * sizeof(uint64_t);
     }
     layout.totalSize = off;
   }
@@ -2017,6 +2244,33 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
                                 sizeof(ccoWindowDevice), hipMemcpyDeviceToHost));
   }
   hostShadow.resourceWindow = resourceWindow;
+
+  // ccoProxy engine: agreed on above, so every rank with queues gets here.
+  if (proxyReq.queues > 0) {
+    ccoProxyEngineConfig proxyConfig;
+    proxyConfig.numSpscQueues = proxyReq.spsc;
+    proxyConfig.numMpscQueues = proxyReq.mpsc;
+    proxyConfig.numThreads = proxyReq.threads;
+    proxyConfig.qpsPerPeer = proxyReq.qpsPerPeer;
+    proxyConfig.queueCapacity = static_cast<size_t>(proxyReq.queueCapacity);
+    proxyConfig.signalCount = signalCountUser;
+    proxyConfig.peerMask = proxyPeerMask;
+    ccoProxyEngine* engine =
+        ccoProxyEngineCreate(comm->ctx, comm->bootNet, proxyConfig, &hostShadow.proxy);
+    if (engine == nullptr) {
+      MORI_SHMEM_ERROR("ccoDevCommCreate: ccoProxy engine creation failed");
+      if (resourceWindow) {
+        (void)ccoWindowDeregister(comm, resourceWindow);
+        (void)ccoMemFree(comm, resourceWindowPtr);
+      }
+      releaseEndpoints();
+      return -1;
+    }
+    hostShadow.proxy.connType = proxyConnType;
+    std::lock_guard<std::mutex> lock(comm->allocMutex);
+    hostShadow.proxy.engineId = comm->nextProxyEngineId++;
+    comm->proxyEngines.emplace_back(hostShadow.proxy.engineId, engine);
+  }
   if (epsGpu) {
     std::lock_guard<std::mutex> lock(gDevCommEpsMutex);
     gDevCommEps[epsGpu] = std::move(newEps);
@@ -2073,74 +2327,20 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
   MORI_SHMEM_TRACE("ccoDevCommCreate: windowTable with {} windows in {} nodes", numWindows,
                    numNodes);
 
-  // SDMA signal pool (per-DevComm). Materialized only if comm-level SDMA
-  // queues are up. Pool: [lsaSize × sdmaNumQueue × uint64], shared by all
-  // windows. Kernels index via devComm->sdma.signalBuf[lsaPeer * sdmaNumQueue + qId].
-  //
-  // SPMT-safe peer-pointer exchange: hipIpcOpenMemHandle fails when the
-  // handle was exported by the same process, so for SPMT we Allgather raw
-  // VAs alongside IPC handles and pick per-peer based on SameProcessP2P.
-  // (See shmem's SymmMemManager::Register for the same pattern.)
+  // SDMA signal pool [lsaSize * sdmaNumQueue] u64, indexed by sender: signalBuf[srcLsa * n + q].
+  // It sits in the resource window like every word a peer writes, so each LSA peer, on this host
+  // or across the fabric, reaches it at the symmetric flat-VA address.
   ccoSdmaContext& sdma = hostShadow.sdma;
   sdma.sdmaNumQueue = static_cast<uint32_t>(comm->sdmaNumQueue);
   if (comm->sdmaNumQueue > 0) {
-    size_t poolBytes = static_cast<size_t>(comm->lsaSize) * comm->sdmaNumQueue * sizeof(uint64_t);
-    HIP_RUNTIME_CHECK(hipMalloc(&sdma.signalBuf, poolBytes));
-    HIP_RUNTIME_CHECK(hipMemset(sdma.signalBuf, 0, poolBytes));
-
-    // Use std::vector for host scratch so any exception thrown by
-    // bootNet->Allgather (cross-rank comm) doesn't leak heap.
-    hipIpcMemHandle_t myHandle;
-    HIP_RUNTIME_CHECK(hipIpcGetMemHandle(&myHandle, sdma.signalBuf));
-    std::vector<hipIpcMemHandle_t> handles(comm->worldSize);
-    comm->bootNet->Allgather(&myHandle, handles.data(), sizeof(hipIpcMemHandle_t));
-
-    // Also Allgather raw VAs — used for same-process peers where IPC fails.
-    uint64_t* myRawVa = sdma.signalBuf;
-    std::vector<uint64_t*> rawVas(comm->worldSize, nullptr);
-    comm->bootNet->Allgather(&myRawVa, rawVas.data(), sizeof(uint64_t*));
-
-    std::vector<uint64_t*> peerPtrs_host(comm->lsaSize, nullptr);
-    peerPtrs_host[comm->lsaRank] = sdma.signalBuf;
-    for (int lsa = 0; lsa < comm->lsaSize; lsa++) {
-      if (lsa == comm->lsaRank) continue;
-      int pe = comm->myNodeStart + lsa;
-      if (!comm->ctx->GetPeerCapabilities(pe).canSDMA) continue;
-
-      if (comm->ctx->SameProcessP2P(pe)) {
-        // Same process (SPMT): use peer's raw VA, defensively enable peer
-        // access for its device. hipIpcMemLazyEnablePeerAccess doesn't run
-        // here because we're not opening an IPC handle.
-        peerPtrs_host[lsa] = rawVas[pe];
-        hipPointerAttribute_t attr{};
-        if (hipPointerGetAttributes(&attr, rawVas[pe]) == hipSuccess &&
-            attr.device != hipInvalidDeviceId) {
-          hipError_t peerErr = hipDeviceEnablePeerAccess(attr.device, 0);
-          (void)hipGetLastError();
-          if (peerErr != hipSuccess && peerErr != hipErrorPeerAccessAlreadyEnabled) {
-            MORI_SHMEM_WARN(
-                "ccoDevCommCreate: hipDeviceEnablePeerAccess(peer={}, "
-                "device={}) failed: {}",
-                pe, attr.device, hipGetErrorString(peerErr));
-          }
-        } else {
-          (void)hipGetLastError();
-        }
-      } else {
-        // Cross-process: standard IPC open.
-        void* mapped = nullptr;
-        hipError_t ipcErr =
-            hipIpcOpenMemHandle(&mapped, handles[pe], hipIpcMemLazyEnablePeerAccess);
-        // Lazy peer setup can leave hipErrorPeerAccessAlreadyEnabled as the
-        // sticky last error even when the IPC mapping succeeded.  Torch checks
-        // that state on its next runtime call, so consume it here.
-        (void)hipGetLastError();
-        HIP_RUNTIME_CHECK(ipcErr);
-        peerPtrs_host[lsa] = reinterpret_cast<uint64_t*>(mapped);
-      }
-    }
+    sdma.signalBuf = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(resourceWindowPtr) +
+                                                 layout.sdmaSignalOffset);
+    std::vector<uint64_t*> peerPtrs(comm->lsaSize);
+    for (int lsa = 0; lsa < comm->lsaSize; lsa++)
+      peerPtrs[lsa] =
+          static_cast<uint64_t*>(ccoGetPeerPtr(comm, sdma.signalBuf, comm->myNodeStart + lsa));
     HIP_RUNTIME_CHECK(hipMalloc(&sdma.peerSignalPtrs, sizeof(uint64_t*) * comm->lsaSize));
-    HIP_RUNTIME_CHECK(hipMemcpy(sdma.peerSignalPtrs, peerPtrs_host.data(),
+    HIP_RUNTIME_CHECK(hipMemcpy(sdma.peerSignalPtrs, peerPtrs.data(),
                                 sizeof(uint64_t*) * comm->lsaSize, hipMemcpyHostToDevice));
 
     sdma.deviceHandles = comm->sdmaDevHandles;
@@ -2161,21 +2361,6 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
   // for that transport — useful for verifying gdaConnectionType behavior end-to-end.
   if (const char* env = std::getenv("MORI_CCO_LOG_TRANSPORT")) {
     if (env[0] != '0') {
-      const char* connTypeStr = "?";
-      switch (connType) {
-        case CCO_GDA_CONNECTION_NONE:
-          connTypeStr = "NONE";
-          break;
-        case CCO_GDA_CONNECTION_FULL:
-          connTypeStr = "FULL";
-          break;
-        case CCO_GDA_CONNECTION_CROSSNODE:
-          connTypeStr = "CROSSNODE";
-          break;
-        case CCO_GDA_CONNECTION_RAIL:
-          connTypeStr = "RAIL";
-          break;
-      }
       const bool sdmaPoolActive =
           (hostShadow.sdma.sdmaNumQueue > 0 && hostShadow.sdma.signalBuf != nullptr);
 
@@ -2185,9 +2370,10 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
       buf.reserve(256 + 64 * comm->worldSize);
       char line[192];
       snprintf(line, sizeof(line),
-               "[cco] DevComm rank=%d/%d connType=%s — transport map "
+               "[cco] DevComm rank=%d/%d connType=%s proxyConnType=%s — transport map "
                "(CAP=capability, ACT=materialized by this DevComm%s):\n",
-               comm->rank, comm->worldSize, connTypeStr,
+               comm->rank, comm->worldSize, CcoConnectionName(connType),
+               CcoConnectionName(proxyConnType),
                comm->ctx->GetRdmaContext() ? "" : "; NIC not opened, no peer needs RDMA");
       buf += line;
       buf += "  peer  | cap                | active\n";
@@ -2202,16 +2388,16 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
         const auto& cap = comm->ctx->GetPeerCapabilities(peer);
 
         // Active = "has resources / connectivity right now":
-        //   P2P  — sameHost peer with capability (LSA flat-VA covers
-        //          intra-node; window-level FD exchange happens in WindowRegister).
-        //   SDMA — this DevComm allocated an SDMA signal pool AND peer canSDMA.
-        //   RDMA — this DevComm allocated a QP for peer (depends on connType).
-        const bool actP2P = cap.canP2P && cap.sameHost;
-        const bool actSDMA = sdmaPoolActive && cap.canSDMA;
+        //   P2P  — LSA peer: the flat VA maps it (same host, or across the fabric).
+        //   SDMA — LSA peer, and this DevComm has an SDMA signal pool.
+        //   RDMA — this DevComm allocated a GDA or proxy QP for peer.
+        const bool lsaPeer = CcoCanLsaMapPeer(comm, peer);
+        const bool actP2P = lsaPeer;
+        const bool actSDMA = sdmaPoolActive && lsaPeer;
         bool actRDMA = false;
-        if (connType != CCO_GDA_CONNECTION_NONE && rdmaEnabled &&
-            peer < static_cast<int>(peerMask.size())) {
-          actRDMA = peerMask[peer];
+        if (rdmaEnabled) {
+          actRDMA = (peer < static_cast<int>(gdaPeerMask.size()) && gdaPeerMask[peer]) ||
+                    (peer < static_cast<int>(proxyPeerMask.size()) && proxyPeerMask[peer]);
         }
 
         auto fmt = [](bool p2p, bool sdma, bool rdma, char* out, size_t n) {
@@ -2225,7 +2411,9 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
         fmt(cap.canP2P, cap.canSDMA, cap.canRDMA, capStr, sizeof(capStr));
         fmt(actP2P, actSDMA, actRDMA, actStr, sizeof(actStr));
         snprintf(line, sizeof(line), "  %4d  | %-18s | %-18s%s\n", peer, capStr, actStr,
-                 cap.sameHost ? " (intra-node)" : "");
+                 cap.sameHost ? " (intra-node)"
+                 : lsaPeer    ? " (fabric)"
+                              : "");
         buf += line;
       }
       fwrite(buf.data(), 1, buf.size(), stderr);
@@ -2234,6 +2422,27 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
   }
 
   return 0;
+}
+
+/* ========================================================================== */
+/*                           ccoDevCommGetError                            */
+/* ========================================================================== */
+
+// The live engine with this id, or end(). Ids are never reused, so a destroyed
+// DevComm (or a copy of one) finds nothing. Caller holds comm->allocMutex.
+static auto FindProxyEngine(ccoComm* comm, uint64_t engineId) {
+  return std::find_if(comm->proxyEngines.begin(), comm->proxyEngines.end(),
+                      [engineId](const auto& entry) { return entry.first == engineId; });
+}
+
+int ccoDevCommGetError(ccoComm* comm, const ccoDevComm* devComm, ccoDevCommError* err) {
+  if (comm == nullptr || devComm == nullptr || err == nullptr) return -1;
+  *err = ccoDevCommError{};
+  if (devComm->proxy.engineId == 0) return 0;
+  // The lock keeps a concurrent destroy from freeing the engine.
+  std::lock_guard<std::mutex> lock(comm->allocMutex);
+  auto it = FindProxyEngine(comm, devComm->proxy.engineId);
+  return it == comm->proxyEngines.end() ? 0 : ccoProxyEngineGetError(it->second, err);
 }
 
 /* ========================================================================== */
@@ -2246,6 +2455,22 @@ int ccoDevCommDestroy(ccoComm* comm, ccoDevComm* devComm) {
   // devComm is the caller's host struct (filled by ccoDevCommCreate); read its
   // device-pointer fields directly to release the resources they reference.
   ccoDevComm& hostShadow = *devComm;
+
+  // ccoProxy first, so no proxy thread runs while the rest is torn down. With
+  // comm == nullptr, ccoCommDestroy already stopped it.
+  if (hostShadow.proxy.engineId != 0 && comm != nullptr) {
+    ccoProxyEngine* engine = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(comm->allocMutex);
+      auto it = FindProxyEngine(comm, hostShadow.proxy.engineId);
+      if (it != comm->proxyEngines.end()) {
+        engine = it->second;
+        comm->proxyEngines.erase(it);
+      }
+    }
+    ccoProxyEngineDestroy(engine);  // null: not live on comm
+  }
+  hostShadow.proxy = {};
 
   auto& ibgda = hostShadow.ibgda;
 
@@ -2280,30 +2505,15 @@ int ccoDevCommDestroy(ccoComm* comm, ccoDevComm* devComm) {
       }
     }
     if (!eps.empty() && comm && comm->ctx) {
+      // The endpoints' GPU-side rings are uncached memory too.
+      mori::application::FlushL2BeforeFree(comm->hipDev);
       comm->ctx->DestroyAdditionalEndpoints(eps, ibgda.numQpPerPe);
     }
     HIP_RUNTIME_CHECK(hipFree(ibgda.endpoints));
   }
 
-  // SDMA pool cleanup. peerSignalPtrs is a GPU array of host-mapped peer
-  // pointers — only the cross-process entries came from hipIpcOpenMemHandle
-  // and need a matching close; same-process entries are raw VAs into a peer
-  // thread's signalBuf and must NOT be passed to hipIpcCloseMemHandle.
-  auto& sdma = hostShadow.sdma;
-  if (sdma.peerSignalPtrs) {
-    std::vector<uint64_t*> peerPtrs_host(hostShadow.lsaSize, nullptr);
-    HIP_RUNTIME_CHECK(hipMemcpy(peerPtrs_host.data(), sdma.peerSignalPtrs,
-                                sizeof(uint64_t*) * hostShadow.lsaSize, hipMemcpyDeviceToHost));
-    for (int lsa = 0; lsa < hostShadow.lsaSize; lsa++) {
-      if (lsa == hostShadow.lsaRank) continue;
-      if (!peerPtrs_host[lsa]) continue;
-      int pe = hostShadow.myNodeStart + lsa;
-      if (comm && comm->ctx && comm->ctx->SameProcessP2P(pe)) continue;
-      (void)hipIpcCloseMemHandle(peerPtrs_host[lsa]);
-    }
-    HIP_RUNTIME_CHECK(hipFree(sdma.peerSignalPtrs));
-  }
-  if (sdma.signalBuf) HIP_RUNTIME_CHECK(hipFree(sdma.signalBuf));
+  // SDMA pool: signalBuf lives in the resource window, released above.
+  if (hostShadow.sdma.peerSignalPtrs) HIP_RUNTIME_CHECK(hipFree(hostShadow.sdma.peerSignalPtrs));
 
   ccoWindowTableNode* node = hostShadow.windowTable;
   while (node) {
