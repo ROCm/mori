@@ -861,8 +861,11 @@ FenceResult XgmiBackend::FenceRemoteEngine(const EngineKey& remote) {
 }
 
 void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
+  // Not while the key is being deregistered: its old mappings are closed first.
+  std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
   remoteEngines[desc.key] = desc;
+  deregisteredPeers_.erase(desc.key);
   // Once seen on this node, always: re-registering the key from another node does not
   // revoke a mapping the earlier incarnation may still hold.
   bool& onThisNode = peerOnThisNodeSeen_[desc.key];
@@ -874,17 +877,22 @@ void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
 
 std::shared_ptr<XgmiPeerState> XgmiBackend::PeerStateFor(const EngineKey& engineKey) {
   if (engineKey == myEngKey) return nullptr;
-  {
-    std::lock_guard<std::mutex> lock(remoteEnginesMu);
-    auto it = peerStates_.find(engineKey);
-    if (it != peerStates_.end()) return it->second;
-  }
-  // Not while the engine is being deregistered: see peerLifecycleMu_.
-  std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
+  // Deregistered and not registered again: a transfer that chose this backend before the
+  // deregistration gets a dead state, not a new one that would map the old engine's memory.
+  if (deregisteredPeers_.count(engineKey) != 0) {
+    auto dead = std::make_shared<XgmiPeerState>();
+    dead->deregistered = true;
+    return dead;
+  }
   auto& state = peerStates_[engineKey];
   if (!state) state = std::make_shared<XgmiPeerState>();
   return state;
+}
+
+bool XgmiBackend::IsDeregistered(const EngineKey& engineKey) const {
+  std::lock_guard<std::mutex> lock(remoteEnginesMu);
+  return deregisteredPeers_.count(engineKey) != 0;
 }
 
 void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
@@ -894,6 +902,7 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu);
     remoteEngines.erase(ekey);
+    deregisteredPeers_.insert(ekey);
     auto it = peerStates_.find(ekey);
     if (it != peerStates_.end()) {
       state = std::move(it->second);
@@ -1077,7 +1086,9 @@ void XgmiBackend::ReadWrite(const MemoryDesc& localDest, size_t localOffset,
                             TransferStatus* status, TransferUniqueId id, bool isRead) {
   std::shared_ptr<XgmiBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
   if (sess == nullptr) {
-    status->Update(StatusCode::ERR_BAD_STATE, "XGMI: Failed to create session");
+    status->Update(StatusCode::ERR_BAD_STATE, IsDeregistered(remoteSrc.engineKey)
+                                                  ? kDeregisteredText
+                                                  : "XGMI: Failed to create session");
     return;
   }
 
@@ -1090,7 +1101,9 @@ void XgmiBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& loc
                                  bool isRead) {
   std::shared_ptr<XgmiBackendSession> sess = GetOrCreateSessionCached(localDest, remoteSrc);
   if (sess == nullptr) {
-    status->Update(StatusCode::ERR_BAD_STATE, "XGMI: Failed to create session");
+    status->Update(StatusCode::ERR_BAD_STATE, IsDeregistered(remoteSrc.engineKey)
+                                                  ? kDeregisteredText
+                                                  : "XGMI: Failed to create session");
     return;
   }
 
@@ -1147,7 +1160,6 @@ std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
     const MemoryDesc& local, const MemoryDesc& remote) {
   SessionCacheKey key{remote.engineKey, local.id, remote.id};
 
-  // Before sessionCacheMu: making the state may wait for a deregistration, which takes it.
   std::shared_ptr<XgmiPeerState> peer = PeerStateFor(remote.engineKey);
 
   std::lock_guard<std::mutex> lock(sessionCacheMu);
