@@ -648,13 +648,18 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
 // posMap[world * T] (symmetric) = row of (source, token) on this GPU, read by combine reducers.
 // rowCnt[2]: the round's row counter, parity-buffered; a round zeroes the other parity, which the
 // previous round's consumers are done with by then.
+// Block (s, b) of the grid (world * blocksPerSrc) pulls source rank s. Block b == 0 parses the
+// routing, reserves the rows and, when blocksPerSrc > 1, publishes the row list in rowList[s] with
+// rowReady[s] = (round << 32) | rows; the other blocks of s wait for it and share the copies.
+constexpr int kSmallMaxTok = 256;
+
 extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
 SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
                     uint8_t* outX, int* outIds, float* outW, int* outSrc, int* posMap,
                     uint32_t* rowCnt, int* totalOut, uint32_t* roundCtr, int nTok, int rank,
                     int world, int gpn, int T, int hidden, int topk, int LE, uint64_t* dbgTs,
-                    SmallPostDesc* descs) {
-  __shared__ int sRows[64];
+                    SmallPostDesc* descs, int blocksPerSrc, int* rowList, uint64_t* rowReady) {
+  __shared__ int sRows[kSmallMaxTok];
   __shared__ int sNumRows;
   const int lane = threadIdx.x % warpSize;
   const int warp = threadIdx.x / warpSize;
@@ -685,7 +690,7 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
     SMALL_LL_TS(2);
   }
 
-  const int s = blockIdx.x;
+  const int s = blockIdx.x / blocksPerSrc, bs = blockIdx.x % blocksPerSrc;
   uint64_t tabAddr, flagAddr;
   int holder;
   if (s / gpn == myNode) {
@@ -700,48 +705,76 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
   const uint8_t* tab = reinterpret_cast<const uint8_t*>(mori::shmem::ShmemPtrP2p(tabAddr, holder));
   uint64_t* flag = reinterpret_cast<uint64_t*>(mori::shmem::ShmemPtrP2p(flagAddr, holder));
 
-  if (warp == 0) {
-    uint64_t v = 0;
-    if (lane == 0) {
-      do {
-        v = mori::core::AtomicLoadRelaxedSystem(flag);
-      } while (uint32_t(v >> 32) != r);
-      SMALL_LL_TS(3);
-    }
-    v = __shfl(v, 0);
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-    const int n = int(uint32_t(v));
-    // Lane t owns token t (n <= T <= 64): does any of its experts live on this rank?
-    bool mine = false;
-    if (lane < n) {
-      const int* ids = reinterpret_cast<const int*>(tab + size_t(lane) * row + hb);
-      for (int k = 0; k < topk; k++) mine |= (ids[k] / LE == rank);
-    }
-    const uint64_t mask = __ballot(mine);
-    const int c = __popcll(mask);
-    int base = 0;
-    if (lane == 0 && c > 0) base = int(atomicAdd(rowCnt + p, uint32_t(c)));
-    base = __shfl(base, 0);
-    if (mine) {
-      const int dst = base + __popcll(mask & ((1ull << lane) - 1));
-      sRows[__popcll(mask & ((1ull << lane) - 1))] = (dst << 8) | lane;
-      posMap[s * T + lane] = dst;
-      outSrc[dst] = s * T + lane;
-      const int* ids = reinterpret_cast<const int*>(tab + size_t(lane) * row + hb);
-      const float* w = reinterpret_cast<const float*>(tab + size_t(lane) * row + hb + topk * 4);
-      for (int k = 0; k < topk; k++) {
-        outIds[size_t(dst) * topk + k] = ids[k];
-        outW[size_t(dst) * topk + k] = w[k];
+  if (bs == 0) {
+    if (warp == 0) {
+      uint64_t v = 0;
+      if (lane == 0) {
+        do {
+          v = mori::core::AtomicLoadRelaxedSystem(flag);
+        } while (uint32_t(v >> 32) != r);
+        SMALL_LL_TS(3);
+      }
+      v = __shfl(v, 0);
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      const int n = int(uint32_t(v));
+      int numRows = 0;
+      // Tokens go 64 at a time, one per lane: does any of its experts live on this rank?
+      for (int base = 0; base < n; base += warpSize) {
+        const int t = base + lane;
+        bool mine = false;
+        if (t < n) {
+          const int* ids = reinterpret_cast<const int*>(tab + size_t(t) * row + hb);
+          for (int k = 0; k < topk; k++) mine |= (ids[k] / LE == rank);
+        }
+        const uint64_t mask = __ballot(mine);
+        const int c = __popcll(mask);
+        int first = 0;
+        if (lane == 0 && c > 0) first = int(atomicAdd(rowCnt + p, uint32_t(c)));
+        first = __shfl(first, 0);
+        if (mine) {
+          const int k0 = __popcll(mask & ((1ull << lane) - 1));
+          const int dst = first + k0;
+          sRows[numRows + k0] = (dst << 8) | t;
+          if (blocksPerSrc > 1) rowList[s * T + numRows + k0] = (dst << 8) | t;
+          posMap[s * T + t] = dst;
+          outSrc[dst] = s * T + t;
+          const int* ids = reinterpret_cast<const int*>(tab + size_t(t) * row + hb);
+          const float* w = reinterpret_cast<const float*>(tab + size_t(t) * row + hb + topk * 4);
+          for (int k = 0; k < topk; k++) {
+            outIds[size_t(dst) * topk + k] = ids[k];
+            outW[size_t(dst) * topk + k] = w[k];
+          }
+        }
+        numRows += c;
+      }
+      if (lane == 0) {
+        sNumRows = numRows;
+        if (blocksPerSrc > 1) {
+          __threadfence();
+          __hip_atomic_store(rowReady + s, (uint64_t(r) << 32) | uint32_t(numRows),
+                             __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
       }
     }
-    if (lane == 0) sNumRows = c;
+  } else if (threadIdx.x == 0) {
+    uint64_t v;
+    do {
+      v = __hip_atomic_load(rowReady + s, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    } while (uint32_t(v >> 32) != r);
+    sNumRows = int(uint32_t(v));
   }
   __syncthreads();
+  if (bs != 0) {
+    for (int i = threadIdx.x; i < sNumRows; i += blockDim.x) sRows[i] = rowList[s * T + i];
+    __syncthreads();
+  }
   if (threadIdx.x == 0) SMALL_LL_TS(4);
 
+  // Unit u = (row, chunk); the blocks of this source split the units.
   const int numRows = sNumRows;
   const size_t chunk = hb / nWarps;
-  for (int u = warp; u < numRows * nWarps; u += nWarps) {
+  const int stride = blocksPerSrc * nWarps;
+  for (int u = bs * nWarps + warp; u < numRows * nWarps; u += stride) {
     const int item = sRows[u / nWarps], c = u % nWarps;
     const int dst = item >> 8, t = item & 0xff;
     const uint4* src = reinterpret_cast<const uint4*>(tab + size_t(t) * row + c * chunk);
@@ -757,7 +790,6 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
     totalOut[0] = int(rowCnt[p]);
   }
 }
-
 // Combine for the flat layout. combIn[maxRecv][hidden] (symmetric, zero-copy) holds one row per
 // received token, already summed over this GPU's experts with the topk weights (what fused_moe
 // returns). Block (m, t) reduces token t of source s = (node m, this rank's rail): for every

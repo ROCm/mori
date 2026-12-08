@@ -64,6 +64,12 @@ def main():
     send_cnt = torch.zeros(2 * n_nodes, dtype=torch.int32, device="cuda")
     comb_round = torch.zeros(2, dtype=torch.int32, device="cuda")
     post_descs = torch.zeros(world * 128, dtype=torch.uint8, device="cuda")
+    row_list = torch.zeros(world * T, dtype=torch.int32, device="cuda")
+    row_ready = torch.zeros(world, dtype=torch.int64, device="cuda")
+
+    def blocks_per_src(n):
+        # One block pulls up to 16 rows' worth well; larger batches spread a source over blocks.
+        return 1 if n <= 16 else min(8, n // 16)
     desc_init.launch((1,), (64,), 0, torch.cuda.current_stream().cuda_stream, post_descs.data_ptr(),
                      rank, world, gpn)
     torch.cuda.synchronize()
@@ -71,12 +77,13 @@ def main():
     n_experts = LE * world
 
     def launch_dispatch(n):
-        disp_kernel.launch((world,), (1024,), 0, torch.cuda.current_stream().cuda_stream,
+        disp_kernel.launch((world * blocks_per_src(n),), (1024,), 0, torch.cuda.current_stream().cuda_stream,
                            send_tab.data_ptr(), rail_recv.data_ptr(), send_flag.data_ptr(),
                            rail_flag.data_ptr(), out_x.data_ptr(), out_ids.data_ptr(),
                            out_w.data_ptr(), out_src.data_ptr(), pos_map.data_ptr(),
                            row_cnt.data_ptr(), total.data_ptr(), disp_round.data_ptr(), n, rank,
-                           world, gpn, T, H, K, LE, 0, post_descs.data_ptr())
+                           world, gpn, T, H, K, LE, 0, post_descs.data_ptr(), blocks_per_src(n),
+                           row_list.data_ptr(), row_ready.data_ptr())
 
     def launch_combine():
         comb_kernel.launch((n_nodes * T,), (1024,), 0, torch.cuda.current_stream().cuda_stream,
