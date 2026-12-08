@@ -1571,7 +1571,9 @@ def _xgmi_target(conn):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
-@pytest.mark.parametrize("deregister", [True, False], ids=["deregistered", "registered_over"])
+@pytest.mark.parametrize(
+    "deregister", [True, False], ids=["deregistered", "registered_over"]
+)
 def test_xgmi_replaced_engine_in_another_process_gets_the_writes(deregister):
     """Across processes the initiator maps the target's memory over IPC and keeps the mapping
     by (engine key, memory id). A target restarted under the same key repeats the ids, so the
