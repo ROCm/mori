@@ -25,17 +25,62 @@
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
 
 namespace mori::umbp {
+
+namespace {
+
+// Whether every GPU of this host is a gfx12.5 (gfx1250).  Read from KFD's topology and not
+// from HIP, so that it can be asked before the process makes its first HIP call, which is
+// when ROCr reads HSA_SDMA_LINEAR_B2B.  The same test as AnvilLib::isGfx1250 in
+// mori_application (src/application/transport/sdma/anvil.cpp), which umbp_core does not
+// link and which is private to AnvilLib.
+bool HostGpusAreGfx125() {
+  static const bool result = [] {
+    bool any_gpu = false;
+    for (int node = 0;; ++node) {
+      std::ifstream properties("/sys/class/kfd/kfd/topology/nodes/" + std::to_string(node) +
+                               "/properties");
+      if (!properties) break;  // the nodes are numbered from 0 without gaps
+      // Line by line: some kernels put a text line ("name gfx1250") among the numbers.
+      std::string line;
+      while (std::getline(properties, line)) {
+        std::istringstream fields(line);
+        std::string key;
+        long version = 0;
+        if (!(fields >> key >> version) || key != "gfx_target_version" || version == 0) continue;
+        any_gpu = true;  // version 0 is a CPU node
+        // libhsakmt's EngineId: major = v / 10000 % 100, minor = v / 100 % 100.
+        if (version / 10000 % 100 != 12 || version / 100 % 100 != 5) return false;
+      }
+    }
+    return any_gpu;
+  }();
+  return result;
+}
+
+}  // namespace
+
+const char* HsaSdmaLinearB2bValue() { return HostGpusAreGfx125() ? "0" : "1"; }
+
+// 1024 entries to an op is what the batch copy was built and tested with.  On gfx1250 an op
+// of 4096 is cheaper: every op is a reservation in all of the engines' queues and a
+// completion signal in each, so fewer ops cost less.  Ops of 8192 or of all the fragments are
+// slower again for fragments over 4 KiB, because no engine starts before every fragment has
+// been given to one.  ROCr 1.21 accepted ops of 1024 to 8192 entries there.
+size_t HsaBatchCopyEntriesPerOp() { return HostGpusAreGfx125() ? 4096 : 1024; }
 
 #ifndef HSA_AMD_MEMORY_COPY_OP_VERSION
 
@@ -53,10 +98,9 @@ uint64_t HsaBatchCopyCount() { return 0; }
 
 namespace {
 
-// One op carries up to this many fragments.  A call with several ops in it
-// hangs when ROCr is not in back-to-back mode and is slower than separate calls
-// when it is, so every op is its own call.
-constexpr size_t kEntriesPerOp = 1024;
+// One op carries up to HsaBatchCopyEntriesPerOp() fragments.  A call with several ops in
+// it hangs when ROCr is not in back-to-back mode and is slower than separate calls when
+// it is, so every op is its own call.
 
 // A batch not finished by then is given up on.
 constexpr uint64_t kGiveUpSeconds = 30;
@@ -175,11 +219,18 @@ std::atomic<uint64_t>& Completed() {
   return completed;
 }
 
+// One op's arrays.  They are sized for a full op once and kept by the thread that made them,
+// so a call fills them by index and allocates nothing once they exist.  Growing four vectors
+// with push_back on every call cost about 14 ns a fragment on the host that was measured,
+// about as much as ROCr spends on the fragment itself.
 struct Op {
   std::vector<void*> src;
   std::vector<void*> dst;
   std::vector<size_t> bytes;
   std::vector<hsa_agent_t> dst_agent;
+  // What dst_agent holds, so that it is rewritten only when it changes.
+  hsa_agent_t dst_agent_filled{};
+  size_t count = 0;  // entries in use this call
   hsa_signal_t signal{};
   bool submitted = false;
 };
@@ -218,12 +269,26 @@ bool HsaBatchCopyAnyShape() { return EnvAsks("UMBP_HBM_COPY_HSA_FORCE"); }
 bool HsaBatchCopyEnabled() {
   static const bool enabled = [] {
     if (!HsaBatchCopyRequested()) return false;
+    // gfx9 needs ROCr's back-to-back mode (HSA_SDMA_LINEAR_B2B=1).  On gfx1250 the mode that
+    // fans the fragments out over the engines, HSA_SDMA_LINEAR_B2B=0, is about twice as fast
+    // for fragments of 2 to 8 KiB, and back-to-back still works, only slower.
+    const char* want = HsaSdmaLinearB2bValue();
     const char* b2b = std::getenv("HSA_SDMA_LINEAR_B2B");
-    if (b2b == nullptr || std::strcmp(b2b, "1") != 0) {
+    const bool fan_out_host = std::strcmp(want, "0") == 0;
+    const bool acceptable = b2b != nullptr && (std::strcmp(b2b, want) == 0 ||
+                                               (fan_out_host && std::strcmp(b2b, "1") == 0));
+    if (!acceptable) {
       MORI_UMBP_WARN(
-          "[HsaBatchCopy] UMBP_HBM_COPY_HSA is set but HSA_SDMA_LINEAR_B2B=1 is not in the "
-          "environment: ROCr's batch copy is slower than hipMemcpy without it, keeping hipMemcpy");
+          "[HsaBatchCopy] UMBP_HBM_COPY_HSA is set but HSA_SDMA_LINEAR_B2B={} is not in the "
+          "environment: ROCr's other modes are slower than hipMemcpy or hang on this GPU, "
+          "keeping hipMemcpy",
+          want);
       return false;
+    }
+    if (fan_out_host && std::strcmp(b2b, want) != 0) {
+      MORI_UMBP_WARN(
+          "[HsaBatchCopy] HSA_SDMA_LINEAR_B2B=1 on gfx1250: the batch copy works but is "
+          "about twice as slow as with HSA_SDMA_LINEAR_B2B=0 for fragments of 2 to 8 KiB");
     }
     if (!GetAgents().ok) {
       MORI_UMBP_WARN("[HsaBatchCopy] no HSA agents, keeping hipMemcpy");
@@ -257,19 +322,39 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
     return HsaCopyStatus::kNotTaken;
   }
 
-  std::vector<Op> ops;
+  // This thread's ops, kept between calls.  Only the first op_count are used by this call.
+  const size_t per_op = HsaBatchCopyEntriesPerOp();
+  thread_local std::vector<Op> op_buffers;
+  size_t op_count = 0;
   for (size_t i = 0; i < count; ++i) {
     if (fragments[i].bytes == 0) continue;
-    if (ops.empty() || ops.back().bytes.size() == kEntriesPerOp) ops.emplace_back();
-    Op& op = ops.back();
-    op.src.push_back(const_cast<void*>(fragments[i].src));
-    op.dst.push_back(fragments[i].dst);
-    op.bytes.push_back(fragments[i].bytes);
-    op.dst_agent.push_back(dst_agent);
+    if (op_count == 0 || op_buffers[op_count - 1].count == per_op) {
+      if (op_buffers.size() == op_count) op_buffers.emplace_back();
+      Op& fresh = op_buffers[op_count++];
+      fresh.count = 0;
+      fresh.submitted = false;
+      if (fresh.src.size() < per_op) {
+        fresh.src.resize(per_op);
+        fresh.dst.resize(per_op);
+        fresh.bytes.resize(per_op);
+        fresh.dst_agent.resize(per_op);
+        fresh.dst_agent_filled = hsa_agent_t{};  // the new entries are not filled yet
+      }
+      if (fresh.dst_agent_filled.handle != dst_agent.handle) {
+        std::fill(fresh.dst_agent.begin(), fresh.dst_agent.end(), dst_agent);
+        fresh.dst_agent_filled = dst_agent;
+      }
+    }
+    Op& op = op_buffers[op_count - 1];
+    op.src[op.count] = const_cast<void*>(fragments[i].src);
+    op.dst[op.count] = fragments[i].dst;
+    op.bytes[op.count] = fragments[i].bytes;
+    ++op.count;
   }
 
   std::string failure;
-  for (Op& op : ops) {
+  for (size_t o = 0; o < op_count; ++o) {
+    Op& op = op_buffers[o];
     if (!Signals().Acquire(&op.signal)) {
       failure = "hsa_signal_create failed";
       break;
@@ -278,7 +363,7 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
     hsa_amd_memory_copy_op_t copy{};
     copy.version = HSA_AMD_MEMORY_COPY_OP_VERSION;
     copy.type = HSA_AMD_MEMORY_COPY_OP_LINEAR;
-    copy.num_entries = static_cast<uint16_t>(op.bytes.size());
+    copy.num_entries = static_cast<uint16_t>(op.count);
     copy.completion_signal = op.signal;
     copy.src_list = op.src.data();
     copy.src_agent = src_agent;
@@ -297,7 +382,8 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
   // Every op that went out is waited for, whatever happened to the others: a
   // destination is not free to be rewritten until its copy has finished.
   bool timed_out = false;
-  for (Op& op : ops) {
+  for (size_t o = 0; o < op_count; ++o) {
+    Op& op = op_buffers[o];
     if (!op.submitted) continue;
     const int outcome = WaitFor(op.signal, agents.timestamp_hz);
     if (outcome == 1) {

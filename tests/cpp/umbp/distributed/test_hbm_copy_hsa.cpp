@@ -42,7 +42,8 @@ namespace {
 
 constexpr size_t kFragment = 8448;         // an indexer row of the KV pool
 constexpr size_t kStride = 2 * kFragment;  // gaps keep neighbouring fragments apart
-constexpr int kFragments = 3000;           // three ops: 1024 + 1024 + 952
+// Several ops: 4096 + 904 on gfx1250, four of 1024 and 904 elsewhere.
+constexpr int kFragments = 5000;
 
 // Why these tests cannot run here, or null.
 const char* Unavailable(int devices_needed = 1) {
@@ -231,6 +232,18 @@ TEST(HsaBatchCopy, OneLargeFragmentAcrossHostAndTwoGpus) {
   (void)hipFree(a);
   (void)hipFree(back);
   (void)hipFree(b);
+}
+
+// The ROCr mode and the op size follow the GPU: back-to-back and 1024 entries on gfx9,
+// fan-out and 4096 entries on gfx1250.
+TEST(HsaBatchCopy, B2bModeAndOpSizeFollowTheGpu) {
+  SKIP_UNLESS_READY()
+  hipDeviceProp_t properties{};
+  ASSERT_EQ(hipGetDeviceProperties(&properties, 0), hipSuccess);
+  const bool gfx125 = std::string(properties.gcnArchName).find("gfx125") != std::string::npos;
+  EXPECT_STREQ(HsaSdmaLinearB2bValue(), gfx125 ? "0" : "1") << properties.gcnArchName;
+  EXPECT_EQ(HsaBatchCopyEntriesPerOp(), gfx125 ? size_t{4096} : size_t{1024})
+      << properties.gcnArchName;
 }
 
 TEST(HsaBatchCopy, UnknownDeviceIsNotTaken) {
@@ -693,7 +706,7 @@ TEST(HbmCopyEngineHsa, GpuToGpuPlansShareOneBatchCopy) {
 
 int main(int argc, char** argv) {
   ::setenv("UMBP_HBM_COPY_HSA", "1", 1);
-  ::setenv("HSA_SDMA_LINEAR_B2B", "1", 1);
+  ::setenv("HSA_SDMA_LINEAR_B2B", mori::umbp::HsaSdmaLinearB2bValue(), 1);
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
