@@ -128,7 +128,96 @@ __device__ void LeanPutSignal(const LeanPostArgs& a, uint64_t sigVal, int pe) {
   __hip_atomic_store(&wq->dbTouchIdx, idx + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
 
+// Everything one put + signal to a peer needs, gathered once by SmallLLPostDescInit so a post
+// costs one round of independent loads instead of MORI's pointer chase. postIdx / doneIdx are
+// owned by the single poster of that QP and mirrored into the MORI WorkQueueHandle so
+// ShmemQuietThread keeps working.
+struct SmallPostDesc {
+  ionic_v1_wqe* sq;
+  uint64_t* dbrAddr;
+  uint64_t sqDbval;
+  mori::core::WorkQueueHandle* wq;
+  mori::core::CompletionQueueHandle* cq;
+  uintptr_t localHeapBase;
+  uintptr_t peerHeapBase;
+  uint32_t sqWqeNum;
+  uint32_t lkey;
+  uint32_t rkey;
+  uint32_t postIdx;
+  uint32_t doneIdx;
+  uint32_t pad;
+};
+
+// Payload write + inline signal on the peer's QP 0, then one s_waitcnt (SQ and heap are
+// uncached) and the doorbell. `d` is a register copy; the caller writes postIdx / doneIdx back.
+__device__ __forceinline__ void SmallPostFire(SmallPostDesc& d, int pe, const uint8_t* src,
+                                              uint8_t* dst, int bytes, uint64_t* sigDest,
+                                              uint64_t sigVal) {
+  using namespace mori;
+  const uint32_t idx = d.postIdx;
+  if (idx + 2 - d.doneIdx > d.sqWqeNum) {
+    d.doneIdx = __hip_atomic_load(&d.wq->doneIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    while (idx + 2 - d.doneIdx > d.sqWqeNum) {
+      shmem::ShmemQuietThreadKernelImpl<core::ProviderType::PSD>(pe, 0);
+      d.doneIdx = __hip_atomic_load(&d.wq->doneIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+  }
+  d.postIdx = idx + 2;
+  const uint32_t mask = d.sqWqeNum - 1;
+  ionic_v1_wqe* w0 = d.sq + (idx & mask);
+  ionic_v1_wqe* w1 = d.sq + ((idx + 1) & mask);
+  w0->base.wqe_idx = idx;
+  WriteWqeBody(w0, uintptr_t(src), d.lkey, d.peerHeapBase + (uintptr_t(dst) - d.localHeapBase),
+               d.rkey, bytes);
+  uint16_t f0 = (d.sqWqeNum & idx) == 0 ? HTOBE16(IONIC_V1_FLAG_COLOR) : 0;
+  w0->base.flags = f0;
+  const uintptr_t sraddr = d.peerHeapBase + (uintptr_t(sigDest) - d.localHeapBase);
+  w1->base.wqe_idx = idx + 1;
+  w1->base.op = IONIC_V2_OP_RDMA_WRITE;
+  w1->base.num_sge_key = 0;
+  w1->base.imm_data_key = HTOBE32(0);
+  w1->common.rdma.remote_va_high = HTOBE32(uint64_t(sraddr) >> 32);
+  w1->common.rdma.remote_va_low = HTOBE32(uint64_t(sraddr));
+  w1->common.rdma.remote_rkey = HTOBE32(d.rkey);
+  w1->common.length = HTOBE32(int(sizeof(uint64_t)));
+  *reinterpret_cast<uint64_t*>(w1->common.pld.data) = sigVal;
+  uint16_t f1 = HTOBE16(IONIC_V1_FLAG_SIG) | HTOBE16(IONIC_V1_FLAG_INL);
+  if ((d.sqWqeNum & (idx + 1)) == 0) f1 |= HTOBE16(IONIC_V1_FLAG_COLOR);
+  w1->base.flags = f1;
+  __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
+  __hip_atomic_store(d.dbrAddr, d.sqDbval | ((idx + 2) & mask), __ATOMIC_RELAXED,
+                     __HIP_MEMORY_SCOPE_SYSTEM);
+  d.wq->postIdx = idx + 2;
+  __hip_atomic_fetch_add(&d.cq->needConsIdx, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  __hip_atomic_store(&d.wq->dbTouchIdx, idx + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
 }  // namespace
+
+// Fills descs[pe] for every peer on this rank's rail (the only peers with RDMA QPs here).
+extern "C" __global__ __attribute__((visibility("default"))) void SmallLLPostDescInit(
+    SmallPostDesc* descs, int rank, int world, int gpn) {
+  using namespace mori;
+  shmem::GpuStates* gs = shmem::GetGlobalGpuStatesPtr();
+  for (int pe = threadIdx.x; pe < world; pe += blockDim.x) {
+    if (pe == rank || pe % gpn != rank % gpn) continue;
+    shmem::ShmemRdmaEndpoint& ep = gs->rdmaEndpoints[pe * gs->numQpPerPe];
+    SmallPostDesc d{};
+    d.sq = reinterpret_cast<ionic_v1_wqe*>(ep.wqHandle.sqAddr);
+    d.dbrAddr = reinterpret_cast<uint64_t*>(ep.wqHandle.dbrAddr);
+    d.sqDbval = ep.wqHandle.sq_dbval;
+    d.wq = &ep.wqHandle;
+    d.cq = &ep.cqHandle;
+    d.localHeapBase = gs->heapBaseAddr;
+    d.peerHeapBase = gs->heapObj->peerPtrs[pe];
+    d.sqWqeNum = ep.wqHandle.sqWqeNum;
+    d.lkey = gs->heapObj->lkey;
+    d.rkey = gs->heapObj->peerRkeys[pe];
+    d.postIdx = ep.wqHandle.postIdx;
+    d.doneIdx = ep.wqHandle.doneIdx;
+    descs[pe] = d;
+  }
+}
 
 // Writes the payload / round-word WQE bodies into every slot of QP 0's SQ toward `peer`, paired
 // from the current postIdx (each put posts exactly two WQEs). Run before SmallLLRdmaPingPong with
@@ -185,9 +274,11 @@ __device__ __forceinline__ void CheckPattern(const uint8_t* p, int bytes, int it
 // first bad iteration.
 extern "C" __global__ __attribute__((visibility("default"))) void SmallLLRdmaPingPongV(
     uint8_t* buf, uint64_t* flags, uint64_t* times, int peer, int iters, int bytes, int initiator,
-    int half, int quietEvery, int variant, uint64_t* roundWord, int* errors) {
+    int half, int quietEvery, int variant, uint64_t* roundWord, int* errors, int idleTicks,
+    int iterBase) {
   const int lane = threadIdx.x % warpSize;
   LeanPostArgs a{buf + half, buf, bytes, flags + (initiator ? 0 : 1), roundWord};
+  uint64_t tPost = 0;
   auto post = [&](uint64_t v) {
     if (variant == 0) {
       mori::shmem::ShmemPutMemNbiSignalWarp<true>(a.dest, a.src, a.bytes, a.sigDest, v,
@@ -203,13 +294,21 @@ extern "C" __global__ __attribute__((visibility("default"))) void SmallLLRdmaPin
     }
   };
   uint64_t* waitFlag = flags + (initiator ? 1 : 0);
-  for (int i = 1; i <= iters; i++) {
+  for (int i = iterBase + 1; i <= iterBase + iters; i++) {
     if (initiator) {
       if (errors) FillPattern(buf, bytes, i, lane);
+      // idleTicks >= 0: both QPs sit idle that long before each ping, and times[] holds the
+      // post-to-pong round trip instead of the arrival clock.
+      if (idleTicks >= 0 && lane == 0) {
+        const uint64_t until = wall_clock64() + idleTicks;
+        while (wall_clock64() < until) {
+        }
+        tPost = wall_clock64();
+      }
       post(i);
       if (lane == 0) {
         WaitAtLeast(waitFlag, i);
-        times[i - 1] = wall_clock64();
+        times[i - 1] = idleTicks >= 0 ? wall_clock64() - tPost : wall_clock64();
       }
       if (errors) CheckPattern(buf + half, bytes, i, lane, errors);
     } else {
@@ -222,7 +321,7 @@ extern "C" __global__ __attribute__((visibility("default"))) void SmallLLRdmaPin
     }
     if (quietEvery > 0 && i % quietEvery == 0 && lane == 0) mori::shmem::ShmemQuietThread(peer);
   }
-  if (lane == 0) mori::shmem::ShmemQuietThread(peer);
+  if (iters > 1 && lane == 0) mori::shmem::ShmemQuietThread(peer);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -242,6 +341,7 @@ extern "C" __global__ __attribute__((visibility("default"))) void SmallLLRdmaPin
 // as the previous one finished on this GPU: a source only reuses a buffer two rounds later, by
 // which time every reader has finished the round in between.
 constexpr int kSmallMaxItems = 256;
+constexpr int kSmallMaxTopk = 8;
 
 // Optional per-round timeline for the breakdown: dbgTs[((round % 64) * 64 + block) * 8 + event].
 #define SMALL_LL_TS(ev)                                                                   \
@@ -254,7 +354,7 @@ extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default
 SmallLLDispatch(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
                 uint8_t* recvX, int* recvCount, int* recvSrc, float* recvW, uint32_t* roundCtr,
                 int nTok, int rank, int world, int gpn, int T, int hidden, int topk, int LE,
-                uint64_t* dbgTs) {
+                uint64_t* dbgTs, SmallPostDesc* descs) {
   __shared__ int sIds[kSmallMaxItems];
   __shared__ int sItems[kSmallMaxItems];
   __shared__ int sNumItems;
@@ -276,9 +376,13 @@ SmallLLDispatch(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_
     SMALL_LL_TS(1);
     for (int m = 0; m < nNodes; m++) {
       if (m == myNode) continue;
-      LeanPostArgs a{railRecv + (size_t(p) * nNodes + myNode) * tabBytes, sendTab + p * tabBytes,
-                     int((nTok > 0 ? nTok : 1) * row), railFlag + p * nNodes + myNode, nullptr};
-      LeanPutSignal<false, true>(a, v, m * gpn + myLocal);
+      const int pe = m * gpn + myLocal;
+      SmallPostDesc d = descs[pe];
+      SmallPostFire(d, pe, sendTab + p * tabBytes,
+                    railRecv + (size_t(p) * nNodes + myNode) * tabBytes,
+                    int((nTok > 0 ? nTok : 1) * row), railFlag + p * nNodes + myNode, v);
+      descs[pe].postIdx = d.postIdx;
+      descs[pe].doneIdx = d.doneIdx;
     }
     SMALL_LL_TS(2);
   }
@@ -390,7 +494,7 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
                __hip_bfloat16* combIn, uint64_t* readyFlag, float* combSend, float* combRecv,
                uint64_t* combFlag, __hip_bfloat16* out, uint32_t* sendCnt, uint32_t* roundCtr,
                int rank, int world, int gpn, int T, int hidden, int topk, int LE,
-               uint64_t* dbgTs) {
+               uint64_t* dbgTs, SmallPostDesc* descs) {
   __shared__ int sIds[kSmallMaxItems];
   __shared__ const __hip_bfloat16* sSrc[16];
   __shared__ float sW[16];
@@ -416,6 +520,9 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
                                      : railRecv + (size_t(p) * nNodes + m) * tabBytes;
   const int n = int(uint32_t(m == myNode ? sendFlag[p] : railFlag[p * nNodes + m]));
   if (t < n) {
+  // A remote-source block may end up posting the partials; load the post state while waiting.
+  SmallPostDesc pd{};
+  if (m != myNode && threadIdx.x == 0) pd = descs[s];
   if (warp == 0) {
     for (int i = lane; i < (t + 1) * topk; i += warpSize) {
       sIds[i] = reinterpret_cast<const int*>(tab + size_t(i / topk) * row + hb)[i % topk];
@@ -461,10 +568,19 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
   const bool active = lane * 8 < per;
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   if (active) {
-    for (int q = 0; q < sNumSrc; q++) {
-      const uint4 v = *reinterpret_cast<const uint4*>(sSrc[q] + e0);
-      const __hip_bfloat16* b = reinterpret_cast<const __hip_bfloat16*>(&v);
-      for (int i = 0; i < 8; i++) acc[i] += sW[q] * float(b[i]);
+    // All rows' XGMI loads are issued before any is consumed (topk <= kSmallMaxTopk).
+    const int numSrc = sNumSrc;
+    uint4 v[kSmallMaxTopk];
+#pragma unroll
+    for (int q = 0; q < kSmallMaxTopk; q++) {
+      if (q < numSrc) v[q] = *reinterpret_cast<const uint4*>(sSrc[q] + e0);
+    }
+#pragma unroll
+    for (int q = 0; q < kSmallMaxTopk; q++) {
+      if (q < numSrc) {
+        const __hip_bfloat16* b = reinterpret_cast<const __hip_bfloat16*>(&v[q]);
+        for (int i = 0; i < 8; i++) acc[i] += sW[q] * float(b[i]);
+      }
     }
   }
   if (threadIdx.x == 0) SMALL_LL_TS(2);
@@ -475,16 +591,20 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
       dst[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
       dst[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
     }
-    __threadfence();
+    // combSend is uncached: completed stores are visible to the NIC, no cache writeback needed.
+    __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __syncthreads();
     if (threadIdx.x == 0) SMALL_LL_TS(3);
     if (threadIdx.x == 0 && atomicAdd(sendCnt + p * nNodes + m, 1u) == uint32_t(n - 1)) {
       sendCnt[p * nNodes + m] = 0;
       const size_t rowBytes = size_t(hidden) * sizeof(float);
-      LeanPostArgs a{reinterpret_cast<uint8_t*>(combRecv + (size_t(p) * nNodes + myNode) * T * hidden),
-                     reinterpret_cast<uint8_t*>(combSend + (size_t(p) * nNodes + m) * T * hidden),
-                     int(n * rowBytes), combFlag + p * nNodes + myNode, nullptr};
-      LeanPutSignal<false, true>(a, (uint64_t(r) << 32) | uint32_t(n), s);
+      SmallPostFire(pd, s,
+                    reinterpret_cast<uint8_t*>(combSend + (size_t(p) * nNodes + m) * T * hidden),
+                    reinterpret_cast<uint8_t*>(combRecv + (size_t(p) * nNodes + myNode) * T * hidden),
+                    int(n * rowBytes), combFlag + p * nNodes + myNode,
+                    (uint64_t(r) << 32) | uint32_t(n));
+      descs[s].postIdx = pd.postIdx;
+      descs[s].doneIdx = pd.doneIdx;
       SMALL_LL_TS(4);
     }
   } else {

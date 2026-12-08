@@ -24,6 +24,9 @@ def main():
     p.add_argument("--gpu-per-node", type=int, default=8)
     p.add_argument("--variants", action="store_true", help="compare post variants on rail 0")
     p.add_argument("--check", action="store_true", help="verify every payload word (slower)")
+    p.add_argument("--idle-us", default="", help="idle gaps before each ping, e.g. 0,10,30,60,120")
+    p.add_argument("--per-kernel", type=int, default=0,
+                   help="compare N pings in one kernel vs one kernel launch per ping (CUDA graph)")
     args = p.parse_args()
 
     local_rank = int(os.environ["LOCAL_RANK"])
@@ -76,6 +79,83 @@ def main():
     gpn = args.gpu_per_node
     sizes = [int(s) for s in args.sizes.split(",")]
     results = []
+    if args.per_kernel:
+        rdma_v = mod.get_function("SmallLLRdmaPingPongV")
+        round_word = mori.shmem.shmem_malloc(256)
+        peer = (rank + gpn) % world if rank % gpn == 0 else -1
+        initiator = int(rank < gpn)
+        N = args.per_kernel
+        if rank == 0:
+            print(f"{'variant':<14}{'bytes':>7}  {'mode':<18}{'post->pong/2 p50':>17}{'p10':>8}{'p90':>8}")
+
+        def go(v, nbytes, per_launch):
+            hip.hipMemset(ctypes.c_void_p(flags), ctypes.c_int(0), ctypes.c_size_t(256))
+            times.zero_()
+            torch.cuda.synchronize()
+            dist.barrier()
+            if peer >= 0:
+                if per_launch:
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g):
+                        s = torch.cuda.current_stream().cuda_stream
+                        for i in range(N):
+                            rdma_v.launch((1,), (64,), 0, s, buf, flags, times.data_ptr(), peer, 1,
+                                          nbytes, initiator, half, args.quiet_every, v, round_word,
+                                          0, 0, i)
+                    torch.cuda.synchronize()
+                    hip.hipMemset(ctypes.c_void_p(flags), ctypes.c_int(0), ctypes.c_size_t(256))
+                    torch.cuda.synchronize()
+            dist.barrier()
+            if peer >= 0:
+                if per_launch:
+                    g.replay()
+                else:
+                    rdma_v.launch((1,), (64,), 0, stream, buf, flags, times.data_ptr(), peer, N,
+                                  nbytes, initiator, half, args.quiet_every, v, round_word, 0, 0, 0)
+            torch.cuda.synchronize()
+            dist.barrier()
+            if rank == 0:
+                t = times.cpu().tolist()
+                ow = sorted(t[i] / WALL_CLOCK_MHZ / 2 for i in range(args.warmup, N)
+                            if args.quiet_every <= 0 or i % args.quiet_every not in (0, 1))
+                q = lambda f: ow[min(len(ow) - 1, int(f * len(ow)))]
+                mode = "launch per ping" if per_launch else "one kernel"
+                name = {0: "MORI post", 2: "lean+waitcnt"}[v]
+                print(f"{name:<14}{nbytes:>7}  {mode:<18}{q(0.5):>17.2f}{q(0.1):>8.2f}{q(0.9):>8.2f}",
+                      flush=True)
+
+        for nbytes in sizes:
+            for v in (0, 2):
+                go(v, nbytes, False)
+                go(v, nbytes, True)
+        sizes = []
+    if args.idle_us:
+        rdma_v = mod.get_function("SmallLLRdmaPingPongV")
+        round_word = mori.shmem.shmem_malloc(256)
+        peer = (rank + gpn) % world if rank % gpn == 0 else -1
+        initiator = int(rank < gpn)
+        if rank == 0:
+            print(f"{'variant':<14}{'bytes':>7}{'idle us':>9}{'one-way p50':>13}{'p10':>8}{'p90':>8}")
+        for nbytes in sizes:
+            for v, name in ((0, "MORI post"), (2, "lean+waitcnt")):
+                for idle in [float(x) for x in args.idle_us.split(",")]:
+                    hip.hipMemset(ctypes.c_void_p(flags), ctypes.c_int(0), ctypes.c_size_t(256))
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    if peer >= 0:
+                        rdma_v.launch((1,), (64,), 0, stream, buf, flags, times.data_ptr(), peer,
+                                      args.iters, nbytes, initiator, half, args.quiet_every, v,
+                                      round_word, 0, int(idle * WALL_CLOCK_MHZ), 0)
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    if rank == 0:
+                        t = times.cpu().tolist()
+                        ow = sorted(t[i] / WALL_CLOCK_MHZ / 2 for i in range(args.warmup, len(t))
+                                    if args.quiet_every <= 0 or i % args.quiet_every not in (0, 1))
+                        q = lambda f: ow[min(len(ow) - 1, int(f * len(ow)))]
+                        print(f"{name:<14}{nbytes:>7}{idle:>9.0f}{q(0.5):>13.2f}{q(0.1):>8.2f}"
+                              f"{q(0.9):>8.2f}", flush=True)
+        sizes = []
     if args.variants:
         rdma_v = mod.get_function("SmallLLRdmaPingPongV")
         prebuild = mod.get_function("SmallLLPrebuildRing")
@@ -93,7 +173,7 @@ def main():
                     prebuild.launch((1,), (256,), 0, stream, buf, flags, round_word, peer, nbytes,
                                     initiator, half)
                 r = run("rdma", rdma_v, peer, initiator, nbytes, args.quiet_every,
-                        extra=(v, round_word, errors.data_ptr() if args.check else 0))
+                        extra=(v, round_word, errors.data_ptr() if args.check else 0, -1, 0))
                 errs = [None] * world
                 dist.all_gather_object(errs, errors.cpu().tolist() if peer >= 0 else None)
                 if rank == 0:

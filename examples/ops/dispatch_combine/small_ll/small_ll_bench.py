@@ -34,6 +34,7 @@ def main():
     module = load_hip_module("ep_small_ll", init_shmem=True)
     kernel = module.get_function("SmallLLDispatch")
     comb_kernel = module.get_function("SmallLLCombine")
+    desc_init = module.get_function("SmallLLPostDescInit")
 
     T, H, K, LE, gpn = args.max_tokens, args.hidden, args.topk, args.experts_per_rank, args.gpu_per_node
     n_nodes = world // gpn
@@ -61,6 +62,10 @@ def main():
     recv_w = torch.zeros((LE, world, T), dtype=torch.float32, device="cuda")
     round_ctr = torch.zeros(2, dtype=torch.int32, device="cuda")
     disp_ts = torch.zeros(64 * 64 * 8, dtype=torch.int64, device="cuda")
+    # Per-peer post descriptors (SmallPostDesc, 80 bytes; 128 reserved per peer).
+    post_descs = torch.zeros(world * 128, dtype=torch.uint8, device="cuda")
+    desc_init.launch((1,), (64,), 0, torch.cuda.current_stream().cuda_stream, post_descs.data_ptr(),
+                     rank, world, gpn)
     comb_ts = torch.zeros(64 * 64 * 8, dtype=torch.int64, device="cuda")
     torch.cuda.synchronize()
     dist.barrier()
@@ -72,7 +77,7 @@ def main():
                       rail_recv.data_ptr(), send_flag.data_ptr(), rail_flag.data_ptr(),
                       recv_x.data_ptr(), recv_count.data_ptr(), recv_src.data_ptr(),
                       recv_w.data_ptr(), round_ctr.data_ptr(), n, rank, world, gpn, T, H, K, LE,
-                      disp_ts.data_ptr() if args.timeline else 0)
+                      disp_ts.data_ptr() if args.timeline else 0, post_descs.data_ptr())
 
     def launch_combine():
         comb_kernel.launch((n_nodes * T,), (1024,), 0, torch.cuda.current_stream().cuda_stream,
@@ -80,7 +85,8 @@ def main():
                            rail_flag.data_ptr(), comb_in.data_ptr(), ready_flag.data_ptr(),
                            comb_send.data_ptr(), comb_recv.data_ptr(), comb_flag.data_ptr(),
                            out.data_ptr(), send_cnt.data_ptr(), comb_round.data_ptr(), rank, world,
-                           gpn, T, H, K, LE, comb_ts.data_ptr() if args.timeline else 0)
+                           gpn, T, H, K, LE, comb_ts.data_ptr() if args.timeline else 0,
+                           post_descs.data_ptr())
 
     def fake_experts():
         comb_in.copy_((recv_x.float() * expert_scale).to(torch.bfloat16))
@@ -172,6 +178,28 @@ def main():
             add("combine: end", c_end - c0)
             add("gap: combine end -> next dispatch start", Dn[:world, 0].min() - c_end)
             add("round total", Dn[:world, 0].min() - t0)
+        # Raw rounds for one GPU per node, all offsets from that GPU's own dispatch start.
+        raw = []
+        if rank % gpn == 0:
+            for r in range(last - 8, last - 2):
+                D, C, Dn = d[r % 64], c[r % 64], d[(r + 1) % 64]
+                t0 = D[:world, 0].min()
+                act = remote_cb + local_cb
+                posted = C[remote_cb, 4] if remote_cb else torch.zeros(1)
+                raw.append([D[0, 2] - t0, D[remote_src, 3].max() - t0, D[:world, 5].max() - t0,
+                            C[:n_nodes * T, 0].min() - t0, C[act, 2].max() - t0,
+                            (posted[posted > 0].max() if (posted > 0).any() else 0) - t0,
+                            C[local_cb, 3].max() - t0, C[:n_nodes * T, 5].max() - t0,
+                            Dn[:world, 0].min() - t0])
+        all_raw = [None] * world
+        dist.all_gather_object(all_raw, raw)
+        if rank == 0:
+            print("raw rounds (us from that GPU's dispatch start): d_post d_remote_seen d_end | "
+                  "c_start c_summed c_post c_remote_seen c_end | next_round")
+            for g in range(0, world, gpn):
+                for row in all_raw[g]:
+                    v = [f"{float(x):6.1f}" for x in row]
+                    print(f"  rank {g:<3} " + " ".join(v[:3]) + " | " + " ".join(v[3:8]) + " | " + v[8])
         med = {k: sorted(v)[len(v) // 2] for k, v in rows.items()}
         gathered = [None] * world
         dist.all_gather_object(gathered, med)
@@ -208,6 +236,8 @@ def main():
             dist.barrier()
         total_bad = [None] * world
         dist.all_gather_object(total_bad, bad)
+        if rank == 0:
+            print(f"tokens={n:<3} check rounds done, mismatches {sum(total_bad)}", flush=True)
 
         # Timing: back-to-back dispatches in one graph; the inputs of both parities are filled.
         for par in (0, 1):
