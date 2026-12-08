@@ -481,9 +481,39 @@ void IOEngine::CaptureBackendDesc(BackendType type) {
   }
 }
 
+namespace {
+
+// False when the two descriptions of a key cannot be of one process. The backend
+// descriptors are left out: an engine's grow as it creates backends.
+bool SameProcess(const EngineDesc& a, const EngineDesc& b) {
+  return a.nodeId == b.nodeId && a.hostname == b.hostname && a.host == b.host &&
+         a.port == b.port && a.pid == b.pid && a.ras == b.ras;
+}
+
+}  // namespace
+
 void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
+  std::optional<EngineDesc> replaced;
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    auto it = remoteEngines_.find(remote.key);
+    if (it != remoteEngines_.end() && !SameProcess(it->second, remote)) replaced = it->second;
+  }
+  if (replaced.has_value()) {
+    // The connections, memory regions and mappings kept for the key are the old process's.
+    MORI_IO_WARN(
+        "Remote engine {} is registered again for another process ({}:{} pid {}, was {}:{} pid "
+        "{}) without being deregistered; deregistering the old one first",
+        remote.key, remote.host, remote.port, remote.pid, replaced->host, replaced->port,
+        replaced->pid);
+    DeregisterRemoteEngine(*replaced);
+  }
   for (auto& it : backends) {
     it.second->RegisterRemoteEngine(remote);
+  }
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    remoteEngines_[remote.key] = remote;
   }
   InvalidateRouteCache();
   if (ras::RasRuntime* rt = ras::RasRuntime::Get()) {
@@ -496,6 +526,10 @@ void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
 }
 
 void IOEngine::DeregisterRemoteEngine(const EngineDesc& remote) {
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    remoteEngines_.erase(remote.key);
+  }
   for (auto& it : backends) {
     it.second->DeregisterRemoteEngine(remote);
   }
