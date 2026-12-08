@@ -42,6 +42,7 @@
 #include <string>
 #include <vector>
 
+#include "mori/application/topology/process_topology.hpp"
 #include "mori/application/topology/system.hpp"
 
 namespace mori {
@@ -208,12 +209,12 @@ OfiManager::OfiManager(const OfiBackendConfig& cfg) {
   // A throwing constructor does not run ~OfiManager, so clean up info_ and any
   // NICs already opened on failure.
   try {
-    topo_.reset(new application::TopoSystem());
-
     // NICs exposed via fi_info->nic (e.g. CXI/Slingshot) aren't discovered
     // through ibverbs; inject them so GPU→NIC affinity can rank them (only when
-    // verbs discovered none).
-    if (topo_->GetTopoSystemNet()->NumNics() == 0) {
+    // verbs discovered none). They go into a topology of this manager's own, so
+    // other components matching through the process topology never see them.
+    if (application::ProcessTopology::Get().NumNics() == 0) {
+      topo_.reset(new application::TopoSystem());
       for (const auto& n : DiscoverNicsFromInfo(info_))
         topo_->GetTopoSystemNet()->AddNic(n.name, n.busId, n.gbps);
     }
@@ -413,10 +414,14 @@ uint32_t OfiManager::SelectLocalNic(int deviceId, int numaNode) {
 
   std::vector<std::string> names;
   try {
-    if (deviceId >= 0) {
-      names = topo_->MatchGpuAndNics(deviceId, static_cast<int>(nics_.size()));
+    const int k = static_cast<int>(nics_.size());
+    if (topo_) {
+      names =
+          deviceId >= 0 ? topo_->MatchGpuAndNics(deviceId, k) : topo_->MatchCpuNics(numaNode, k);
+    } else if (deviceId >= 0) {
+      names = application::ProcessTopology::Get().MatchGpuAndNics(deviceId, k);
     } else {
-      names = topo_->MatchCpuNics(numaNode, static_cast<int>(nics_.size()));
+      names = application::ProcessTopology::Get().MatchCpuNics(numaNode, k);
     }
   } catch (const std::exception& e) {
     MORI_IO_WARN("OfiManager: NIC affinity lookup failed ({}); using fallback NIC", e.what());

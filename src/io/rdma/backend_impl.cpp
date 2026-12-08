@@ -270,7 +270,6 @@ RdmaManager::RdmaManager(const RdmaBackendConfig cfg, application::RdmaContext* 
     portRejected_[i].store(0, std::memory_order_relaxed);
   }
   env::Override("MORI_IO_PORT_DOWN_FAIL_FAST", portDownFailFast_, mori::env::detail::ParseBool);
-  topo.reset(new application::TopoSystem());
 
   bool enableAsyncEvents = true;
   env::Override("MORI_IO_ENABLE_ASYNC_EVENTS", enableAsyncEvents, mori::env::detail::ParseBool);
@@ -345,10 +344,10 @@ std::vector<std::pair<int, int>> RdmaManager::Search(TopoKey key, int requestedN
   if (key.loc == MemoryLocationType::GPU) {
     std::vector<std::string> nicNames;
     if (requestedNics == 1) {
-      std::string nicName = topo->MatchGpuAndNic(key.deviceId);
+      std::string nicName = application::ProcessTopology::Get().MatchGpuAndNic(key.deviceId);
       if (!nicName.empty()) nicNames.push_back(std::move(nicName));
     } else {
-      nicNames = topo->MatchGpuAndNics(key.deviceId, requestedNics);
+      nicNames = application::ProcessTopology::Get().MatchGpuAndNics(key.deviceId, requestedNics);
     }
 
     std::vector<std::pair<int, int>> matches;
@@ -383,7 +382,8 @@ std::vector<std::pair<int, int>> RdmaManager::Search(TopoKey key, int requestedN
       return {{idx, 1}};
     }
 
-    std::vector<std::string> nicNames = topo->MatchCpuNics(key.numaNode, requestedNics);
+    std::vector<std::string> nicNames =
+        application::ProcessTopology::Get().MatchCpuNics(key.numaNode, requestedNics);
     std::vector<std::pair<int, int>> matches;
     matches.reserve(nicNames.size());
     for (const auto& nicName : nicNames) {

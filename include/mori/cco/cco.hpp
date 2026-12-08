@@ -971,6 +971,11 @@ struct ccoComm {
   // the cross-node mapping path in ccoWindowRegister.
   bool fabricCrossNodeLsa{false};
   std::vector<int> peerHipDevs;
+  // KFD node id of each rank's GPU, and of each GPU this process sees by HIP ordinal
+  // (-1 where unresolved): one numbering per host, so ccoWindowRegister finds a
+  // same-node peer's GPU by it even when HIP ordinals restart at 0 in every process.
+  std::vector<int> peerKfdNodes;
+  std::vector<int> localKfdNodes;
 
   // GDA backend provider of this comm's NICs; resolved at the first
   // ccoDevCommCreate (CCO_PROVIDER_UNKNOWN until then / when GDA is off).

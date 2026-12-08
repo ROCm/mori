@@ -40,7 +40,8 @@
 #include "mori/application/bootstrap/local_bootstrap.hpp"
 #include "mori/application/bootstrap/socket_bootstrap.hpp"
 #include "mori/application/memory/l2_flush.hpp"
-#include "mori/application/memory/va_manager.hpp"  // HeapVAManager
+#include "mori/application/memory/va_manager.hpp"          // HeapVAManager
+#include "mori/application/topology/process_topology.hpp"  // KfdNodeOfHipDevice
 #include "mori/application/transport/rdma/rdma.hpp"
 #include "mori/application/utils/check.hpp"
 #include "mori/application/utils/cpu_affinity.hpp"
@@ -326,6 +327,20 @@ static bool CcoCanLsaMapPeer(const ccoComm* comm, int pe) {
 
 static int CcoPeToLsaRank(const ccoComm* comm, int pe) { return pe - comm->myNodeStart; }
 
+// The HIP ordinal, in this process, of same-host peer `pe`'s GPU, found by KFD node id:
+// under sliced HIP_VISIBLE_DEVICES every process numbers its GPUs from 0, so a peer's
+// own ordinal names another GPU here, or none. -1 when this process doesn't see that
+// GPU; the imported mapping grants access without peer access then. Without node ids
+// (no KFD sysfs), the peer's ordinal as before.
+static int CcoLocalDeviceOfPeer(const ccoComm* comm, int pe) {
+  const int node = pe < static_cast<int>(comm->peerKfdNodes.size()) ? comm->peerKfdNodes[pe] : -1;
+  if (node < 0) return pe < static_cast<int>(comm->peerHipDevs.size()) ? comm->peerHipDevs[pe] : -1;
+  for (size_t d = 0; d < comm->localKfdNodes.size(); d++) {
+    if (comm->localKfdNodes[d] == node) return static_cast<int>(d);
+  }
+  return -1;
+}
+
 // ── LSA-team (vPOD) topology detection ───────────────────────────────────────
 // A vPOD is a scale-up fabric domain (AMD UALink) that may span multiple hosts;
 // its GPUs are directly flat-VA (P2P) interconnectable. We mirror RCCL's MNNVL
@@ -533,6 +548,15 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
   HIP_RUNTIME_CHECK(hipGetDevice(&comm->hipDev));
   comm->peerHipDevs.assign(comm->worldSize, comm->hipDev);
   comm->bootNet->Allgather(&comm->hipDev, comm->peerHipDevs.data(), sizeof(int));
+  {
+    int visible = 0;
+    HIP_RUNTIME_CHECK(hipGetDeviceCount(&visible));
+    comm->localKfdNodes.resize(visible);
+    for (int d = 0; d < visible; d++) comm->localKfdNodes[d] = application::KfdNodeOfHipDevice(d);
+    int myNode = comm->localKfdNodes[comm->hipDev];
+    comm->peerKfdNodes.assign(comm->worldSize, -1);
+    comm->bootNet->Allgather(&myNode, comm->peerKfdNodes.data(), sizeof(int));
+  }
 
   // Step 2.5: detect LSA (Local Symmetric Access) team topology.
   // Membership is a HARDWARE fact — peers whose memory this rank can load/store
@@ -1361,9 +1385,13 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
           comm->fabricCrossNodeLsa && !comm->ctx->GetPeerCapabilities(pe).sameHost;
       // hipDeviceEnablePeerAccess is intra-node only; cross-node fabric P2P
       // does not use this API (peerDev indices are local and collide across nodes).
-      if (!crossNodePeer && pe < static_cast<int>(comm->peerHipDevs.size())) {
-        int peerDev = comm->peerHipDevs[pe];
-        if (peerDev != comm->hipDev) {
+      if (!crossNodePeer) {
+        const int peerDev = CcoLocalDeviceOfPeer(comm, pe);
+        MORI_SHMEM_TRACE(
+            "ccoWindowRegister: PE {} (KFD node {}) is HIP device {} here", pe,
+            pe < static_cast<int>(comm->peerKfdNodes.size()) ? comm->peerKfdNodes[pe] : -1,
+            peerDev);
+        if (peerDev >= 0 && peerDev != comm->hipDev) {
           hipError_t peerErr = hipDeviceEnablePeerAccess(peerDev, 0);
           // Consume the sticky last-error: hipDeviceEnablePeerAccess leaves the
           // runtime's last-error set (e.g. AlreadyEnabled / NotSupported), which

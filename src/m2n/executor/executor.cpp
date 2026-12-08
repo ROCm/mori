@@ -28,7 +28,10 @@
 #include <string>
 
 #include "mori/application/memory/l2_flush.hpp"
+#include "mori/opt/hash.hpp"
 #include "mori/opt/runtime/telemetry.hpp"
+#include "mori/opt/topology/agreement.hpp"
+#include "src/m2n/executor/comm_layout.hpp"
 #include "src/m2n/executor/schedule.hpp"
 #include "src/m2n/executor/staged_kernel.hpp"
 
@@ -55,6 +58,23 @@ uint64_t StreamBytes(const executor::ScheduleTemplate& t) {
   uint64_t bytes = 0;
   for (const PairSchedule& ps : t.pairs) bytes += ps.bytes;
   return bytes;
+}
+
+// Bump when the window layout, the stream order or the planner change, so ranks of
+// different builds refuse to attach together rather than plan apart.
+constexpr uint64_t kProtocolVersion = 1;
+
+// What every rank must share for their independently built plans and windows to match.
+uint64_t PlanningDigest(const Config& config, const planner::PlanOptions& options, bool checksum) {
+  return opt::Hasher("m2n-planning-v1")
+      .Add(kProtocolVersion)
+      .Add(config.chunkBytes)
+      .Add(static_cast<uint64_t>(config.slots))
+      .Add(static_cast<uint64_t>(config.channels))
+      .Add(static_cast<uint64_t>(config.transport))
+      .Add(static_cast<uint64_t>(options.loadBalance))
+      .Add(static_cast<uint64_t>(checksum))
+      .value();
 }
 
 std::atomic<uint64_t> gAttachSerial{0};
@@ -109,11 +129,6 @@ uint64_t RoundUp(uint64_t x, uint64_t to) { return (x + to - 1) / to * to; }
 
 }  // namespace
 
-namespace executor {
-// In comm_layout.cpp, plain C++: ccoComm is an incomplete type in HIP translation units.
-void CommNodeLayout(const mori::cco::ccoComm* comm, int* lsaSize, int* nodeStart);
-}  // namespace executor
-
 namespace {
 
 bool SameLayout(const planner::TensorLayout& a, const planner::TensorLayout& b) {
@@ -155,6 +170,31 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize, c
     return Fail(Result::kInvalidArgument,
                 "Attach: rank " + std::to_string(rank) + " of " + std::to_string(worldSize));
   }
+  int device = -1;
+  M2N_HIP(hipGetDevice(&device));
+  const char* cs = getenv("MORI_M2N_CHECKSUM");
+  const bool checksum = cs && *cs == '1';
+  const planner::PlanOptions options;  // a communicator's, before its view fills them in
+
+  // Every rank plans on its own, so all of them must plan from the same inputs. They
+  // agree on those, and on the group's view of its topology, before anything else: a
+  // rank that differs, even with a configuration the checks below refuse, fails every
+  // rank alike instead of leaving the others waiting in a collective it never joins.
+  opt::GroupView view;
+  {
+    const uint64_t planning = PlanningDigest(config, options, checksum);
+    std::unique_ptr<opt::AgreementChannel> channel = BootstrapChannel(comm);
+    opt::Status s = opt::AgreeOnGroupView(
+        *channel, LocalRecord(comm, device, planning), &view,
+        "M2N planning inputs (Config chunkBytes, slots, channels and transport, "
+        "MORI_M2N_CHECKSUM, and the MORI build)");
+    if (!s.ok()) {
+      return Fail(
+          s.code == opt::StatusCode::kUnavailable ? Result::kSystemError : Result::kInvalidArgument,
+          "Attach: " + s.message);
+    }
+  }
+
   if (config.chunkBytes < 64 || config.chunkBytes % 64 != 0 || config.chunkBytes > (1ull << 30)) {
     return Fail(Result::kInvalidArgument, "chunkBytes must be a multiple of 64, at most 1 GiB");
   }
@@ -187,7 +227,12 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize, c
   c->rank_ = rank;
   c->worldSize_ = worldSize;
   c->config_ = config;
-  M2N_HIP(hipGetDevice(&c->device_));
+  c->device_ = device;
+  c->checksum_ = checksum;
+  c->view_ = std::move(view);
+  c->options_ = options;
+  c->options_.ranksPerNode = c->view_.ranksPerDomain;
+  c->options_.nicOfRank = c->view_.nicOfRank;
 
   // Peers on other nodes are reached through the NIC (GDA), from a send slot.
   int lsaSize = 1, nodeStart = 0;
@@ -263,7 +308,6 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize, c
                     std::to_string(c->dc_.worldSize) + ", not " + std::to_string(rank) + " of " +
                     std::to_string(worldSize));
   }
-  c->options_.ranksPerNode = c->dc_.lsaSize;
 
   int clockKhz = 0;
   M2N_HIP(hipDeviceGetAttribute(&c->numCus_, hipDeviceAttributeMultiprocessorCount, c->device_));
@@ -285,7 +329,6 @@ Result Communicator::Attach(mori::cco::ccoComm* comm, int rank, int worldSize, c
   M2N_HIP(hipMemset(c->seqDev_, 0, seqBytes));
   M2N_HIP(hipMalloc(&c->doneDev_, sizeof(uint64_t)));
   M2N_HIP(hipMemset(c->doneDev_, 0, sizeof(uint64_t)));
-  if (const char* cs = getenv("MORI_M2N_CHECKSUM"); cs && *cs == '1') c->checksum_ = true;
   if (const char* dbg = getenv("MORI_M2N_DEBUG"); dbg && *dbg == '1') {
     c->debug_ = true;
     M2N_HIP(hipMalloc(&c->trace_, sizeof(uint64_t) * 4 * static_cast<size_t>(c->numCus_)));
@@ -667,6 +710,8 @@ Result Communicator::Prepare(std::vector<planner::ReshardEntry> set,
   trace.SetBytes(p->sendBytes_ + p->recvBytes_);
   p->comm_ = this;
   p->commSerial_ = serial_;
+  p->groupFingerprint_ = view_.fingerprint;
+  p->topologyEpoch_ = view_.topologyEpoch;
   p->set_ = std::move(set);
   p->tmpl_ = std::move(tmpl);
   *out = std::move(p);
@@ -681,6 +726,12 @@ Result Communicator::Bind(std::shared_ptr<const Plan> plan, const std::vector<co
   ScopedTrace trace(CurrentObserver(), TracePoint::kBind, "m2n", rank_);
   if (plan->comm_ != this || plan->commSerial_ != serial_) {
     return Fail(Result::kInvalidArgument, "Bind: the plan was prepared on another communicator");
+  }
+  if (plan->topologyEpoch_ != view_.topologyEpoch) {
+    return Fail(Result::kInvalidArgument,
+                "Bind: the plan was prepared at topology epoch " +
+                    std::to_string(plan->topologyEpoch_) + ", and the communicator is at " +
+                    std::to_string(view_.topologyEpoch) + "; prepare it again");
   }
   if (srcs.size() != plan->size() || dsts.size() != plan->size()) {
     return Fail(Result::kInvalidArgument, "Bind: tiles for " + std::to_string(srcs.size()) +

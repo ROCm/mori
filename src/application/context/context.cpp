@@ -38,6 +38,7 @@
 #include <string>
 #include <vector>
 
+#include "mori/application/topology/process_topology.hpp"
 #include "mori/application/transport/rdma/providers/ibverbs/ibverbs.hpp"
 #include "mori/application/transport/sdma/anvil.hpp"
 #include "mori/application/utils/check.hpp"
@@ -374,8 +375,7 @@ void Context::EnsureRdmaTransport() {
   } else {
     int deviceId = -1;
     HIP_RUNTIME_CHECK(hipGetDevice(&deviceId));
-    topo.reset(new TopoSystem());
-    std::string nicName = topo->MatchGpuAndNic(deviceId);
+    std::string nicName = ProcessTopology::Get().MatchGpuAndNic(deviceId);
     MORI_APP_TRACE("rank {} rankInNode {} matched nic {} for gpu {}", LocalRank(), rankInNode,
                    nicName, deviceId);
     for (int i = 0; i < activeDevicePortList.size(); i++) {

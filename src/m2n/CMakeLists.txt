@@ -23,7 +23,7 @@ set_source_files_properties(executor/executor.cpp PROPERTIES LANGUAGE HIP)
 add_library(mori_m2n_host STATIC executor/comm_layout.cpp)
 set_target_properties(mori_m2n_host PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mori_m2n_host PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(mori_m2n_host PRIVATE hip::host)
+target_link_libraries(mori_m2n_host PUBLIC mori_opt PRIVATE mori_application_static hip::host)
 
 add_library(mori_m2n SHARED executor/executor.cpp)
 target_include_directories(mori_m2n PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)

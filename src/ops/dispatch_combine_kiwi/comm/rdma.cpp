@@ -29,7 +29,7 @@
 #include <cstring>
 #include <stdexcept>
 
-#include "mori/application/topology/system.hpp"
+#include "mori/application/topology/process_topology.hpp"
 
 namespace mori::kiwi::ep::rdma {
 
@@ -48,7 +48,7 @@ std::string resolve_device_name(const std::string& device_name) {
   }
   int hip_device = 0;
   if (hipGetDevice(&hip_device) != hipSuccess) fail("hipGetDevice failed");
-  return application::TopoSystem().MatchGpuAndNic(hip_device);
+  return application::ProcessTopology::Get().MatchGpuAndNic(hip_device);
 }
 
 net_context_t::net_context_t(const std::string& device_name)
