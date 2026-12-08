@@ -75,12 +75,13 @@ bool HostGpusAreGfx125() {
 
 const char* HsaSdmaLinearB2bValue() { return HostGpusAreGfx125() ? "0" : "1"; }
 
-// 1024 entries to an op is what the batch copy was built and tested with.  On gfx1250 an op
-// of 4096 is cheaper: every op is a reservation in all of the engines' queues and a
-// completion signal in each, so fewer ops cost less.  Ops of 8192 or of all the fragments are
-// slower again for fragments over 4 KiB, because no engine starts before every fragment has
-// been given to one.  ROCr 1.21 accepted ops of 1024 to 8192 entries there.
-size_t HsaBatchCopyEntriesPerOp() { return HostGpusAreGfx125() ? 4096 : 1024; }
+// 4096 entries to an op.  Every op is a reservation in the engines' queues and a completion
+// signal, so fewer ops cost less: against ops of 1024, about 15 % on gfx1250 and 2 to 4 % on
+// gfx9 (one engine there) for fragments of 2 to 8 KiB.  Ops of 8192 or of all the fragments
+// are slower again on gfx1250 for fragments over 4 KiB, because no engine starts before every
+// fragment has been given to one.  ROCr 1.21 accepted ops of up to 8192 entries on gfx1250
+// and of up to 8000 on gfx950.
+size_t HsaBatchCopyEntriesPerOp() { return 4096; }
 
 #ifndef HSA_AMD_MEMORY_COPY_OP_VERSION
 

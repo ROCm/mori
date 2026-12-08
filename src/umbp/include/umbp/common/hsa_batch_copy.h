@@ -78,8 +78,7 @@ bool HsaBatchCopyRequested();
 // first HIP call, to put the value in the environment.
 const char* HsaSdmaLinearB2bValue();
 
-// Fragments in one op of the batch copy: 1024, and 4096 on gfx1250.  Exposed for
-// tests.
+// Fragments in one op of the batch copy: 4096.  Exposed for tests.
 size_t HsaBatchCopyEntriesPerOp();
 
 // Which plans the batch copy is worth using for.  The copy engine pays a fixed
