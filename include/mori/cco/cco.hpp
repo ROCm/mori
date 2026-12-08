@@ -971,8 +971,8 @@ struct ccoComm {
   // lsaSize/myNodeStart still describe the contiguous team; this only selects
   // the cross-node mapping path in ccoWindowRegister.
   bool fabricCrossNodeLsa{false};
-  // This rank's UALink fabric key ("ppod <id>... vpod <n>") when fabric grouping applies; for
-  // errors.
+  // This rank's vPOD ("ppod <id>... vpod <n>" or "manual vPOD <n>") when one groups its LSA
+  // team; for errors.
   std::string lsaFabricKey;
   std::vector<int> peerHipDevs;
 

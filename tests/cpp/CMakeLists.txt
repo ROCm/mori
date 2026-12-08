@@ -48,6 +48,12 @@ target_include_directories(test_sdma_doorbell PUBLIC ${CMAKE_SOURCE_DIR}/include
 target_link_libraries(test_sdma_doorbell PRIVATE gtest_main)
 add_test(NAME sdma_doorbell COMMAND test_sdma_doorbell)
 
+# Host-only cco LSA-team grouping rule (src/cco/cco_lsa_grouping.hpp).
+add_executable(test_cco_lsa_grouping cco/lsa_grouping_test.cpp)
+target_include_directories(test_cco_lsa_grouping PUBLIC ${CMAKE_SOURCE_DIR}/src/cco)
+target_link_libraries(test_cco_lsa_grouping PRIVATE gtest_main)
+add_test(NAME cco_lsa_grouping COMMAND test_cco_lsa_grouping)
+
 # PCI topology over a sysfs tree built on disk; needs no hardware.
 add_executable(test_topology_pci application/test_topology_pci.cpp)
 target_include_directories(test_topology_pci PUBLIC ${CMAKE_SOURCE_DIR}/include)
