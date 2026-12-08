@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>All-to-all + GEMM &mdash; MORI development (7be264a3) documentation</title>
+  <title>All-to-all + GEMM &mdash; MORI development (e2d0b005) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=012e0c70"></script>
+      <script src="_static/documentation_options.js?v=d7863b45"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -1135,7 +1135,7 @@ command.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">'amd_mori[flydsl]'</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RuntimeError:</span> <span class="pre">A2aGemmOp</span> <span class="pre">needs</span> <span class="pre">an</span> <span class="pre">SDMA</span> <span class="pre">queue</span> <span class="pre">per</span> <span class="pre">peer</span> <span class="pre">...</span></code></p></td>
-<td><p>MORI built with <code class="docutils literal notranslate"><span class="pre">BUILD_CCO_SDMA=OFF</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_SDMA</span></code> not set when the communicator was created, or no peer reports SDMA. cco logs “no SDMA queues will be created”.</p></td>
+<td><p>MORI built with <code class="docutils literal notranslate"><span class="pre">BUILD_CCO_SDMA=OFF</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_SDMA</span></code> not set when the communicator was created, or a rank has no queue for an LSA peer. cco logs “no SDMA queues will be created”.</p></td>
 <td><p>Rebuild with <code class="docutils literal notranslate"><span class="pre">BUILD_CCO_SDMA=ON</span></code>; export <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_SDMA=1</span></code> before <code class="docutils literal notranslate"><span class="pre">Communicator.init</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RuntimeError:</span> <span class="pre">a2a_gemm</span> <span class="pre">self-test</span> <span class="pre">failed:</span> <span class="pre">recv</span> <span class="pre">slab</span> <span class="pre">from</span> <span class="pre">rank</span> <span class="pre">s</span> <span class="pre">holds</span> <span class="pre">v,</span> <span class="pre">expected</span> <span class="pre">s+1</span></code></p></td>
@@ -1204,7 +1204,7 @@ of Ulysses attention, and
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-07.
+      <span class="lastupdated">Last updated on 2026-12-08.
       </span></p>
   </div>
 
