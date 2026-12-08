@@ -844,6 +844,8 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
         for (int i = 0; i < 8; i++) acc[i] += float(b[i]);
       }
     }
+    // InterNodeV1LL rounds each node's partial to bf16 (its staging is bf16); match it bit for bit.
+    for (int i = 0; i < 8; i++) acc[i] = float(__float2bfloat16(acc[i]));
   }
   if (threadIdx.x == 0) SMALL_LL_TS(2);
 
@@ -869,8 +871,13 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
       SMALL_LL_TS(4);
     }
   } else {
+    // Node partials are added in node order, as InterNodeV1LL's EpCombineAll does.
+    float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int m2 = 0; m2 < nNodes; m2++) {
-      if (m2 == myNode) continue;
+      if (m2 == myNode) {
+        for (int i = 0; i < 8; i++) sum[i] += acc[i];
+        continue;
+      }
       if (lane == 0) {
         while (uint32_t(mori::core::AtomicLoadRelaxedSystem(combFlag + p * nNodes + m2) >> 32) != r) {
         }
@@ -880,13 +887,13 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
         const float4* src =
             reinterpret_cast<const float4*>(combRecv + ((size_t(p) * nNodes + m2) * T + t) * hidden + e0);
         const float4 a0 = src[0], a1 = src[1];
-        acc[0] += a0.x; acc[1] += a0.y; acc[2] += a0.z; acc[3] += a0.w;
-        acc[4] += a1.x; acc[5] += a1.y; acc[6] += a1.z; acc[7] += a1.w;
+        sum[0] += a0.x; sum[1] += a0.y; sum[2] += a0.z; sum[3] += a0.w;
+        sum[4] += a1.x; sum[5] += a1.y; sum[6] += a1.z; sum[7] += a1.w;
       }
     }
     if (threadIdx.x == 0) SMALL_LL_TS(3);
     if (active) {
-      for (int i = 0; i < 8; i++) out[size_t(t) * hidden + e0 + i] = __float2bfloat16(acc[i]);
+      for (int i = 0; i < 8; i++) out[size_t(t) * hidden + e0 + i] = __float2bfloat16(sum[i]);
     }
   }
   }
