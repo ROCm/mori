@@ -30,6 +30,13 @@ from .local_expert_count import (
     launch_local_expert_count,
 )
 
+if importlib.import_module("os").environ.get("MORI_SMALL_LL", "0").lower() in ("1", "true", "on"):
+    # Opt-in: single-node IntraNode handles become SmallLLEpOp (small-token kernels up to
+    # MORI_SMALL_LL_MAX_TOKENS per rank, the regular op above).
+    from .small_ll import small_ll_op_factory as _small_ll_op_factory
+
+    EpDispatchCombineOp = _small_ll_op_factory(EpDispatchCombineOp)
+
 # dispatch_combine_v2, gemm_ar, gemm_a2a, a2a_gemm, gemm_ag, ag_gemm and
 # sdma_allgather (FlyDSL) require the optional `flydsl` dependency, and
 # dispatch_combine_kiwi requires a BUILD_OPS_KIWI build, so they are imported

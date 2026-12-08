@@ -160,3 +160,28 @@ class SmallLLEpOp:
             self.LE, 0, self.post_descs.data_ptr(), self.tok_bytes, self.scale_bytes,
             self._comb_input.data_ptr(), self.total.data_ptr(), self.stage_cnt.data_ptr())
         return self.out, None
+
+
+def small_ll_op_factory(op_cls):
+    """Wraps an EpDispatchCombineOp class so that constructing it returns a SmallLLEpOp around the
+    real op for single-node IntraNode configs (what vLLM picks on one node), and the plain op
+    otherwise. mori.ops installs it when MORI_SMALL_LL=1, so frameworks that build their handle
+    with mori.ops.EpDispatchCombineOp(config) need no change."""
+    from mori.ops.dispatch_combine import EpDispatchCombineKernelType
+
+    class SmallLLOpFactory(op_cls):
+        def __new__(cls, config, *args, **kwargs):
+            op = op_cls(config, *args, **kwargs)
+            single_node = config.world_size <= config.gpu_per_node
+            if config.kernel_type != EpDispatchCombineKernelType.IntraNode or not single_node:
+                return op
+            return SmallLLEpOp(
+                op, rank=config.rank, world_size=config.world_size,
+                hidden_dim=config.hidden_dim, data_type=config.data_type,
+                scale_dim=config.scale_dim, scale_type_size=config.scale_type_size,
+                num_experts_per_rank=config.num_experts_per_rank,
+                num_experts_per_token=config.num_experts_per_token,
+                gpu_per_node=config.gpu_per_node)
+
+    SmallLLOpFactory.__name__ = op_cls.__name__
+    return SmallLLOpFactory
