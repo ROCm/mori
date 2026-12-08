@@ -153,8 +153,10 @@ class XgmiBackend : public Backend {
   std::shared_ptr<XgmiBackendSession> GetOrCreateSessionCached(const MemoryDesc& local,
                                                                const MemoryDesc& remote);
   void InvalidateSessionsForMemory(MemoryUniqueId id);
-  // The state of the engine's current registration, made on first use. Null for this engine.
+  // The state of the engine's current registration, made on first use. Null for this
+  // engine; a dead one for an engine deregistered and not registered again.
   std::shared_ptr<XgmiPeerState> PeerStateFor(const EngineKey& engineKey);
+  bool IsDeregistered(const EngineKey& engineKey) const;
 
  private:
   EngineKey myEngKey;
@@ -207,9 +209,11 @@ class XgmiBackend : public Backend {
 
   std::unordered_map<EngineKey, EngineDesc> remoteEngines;
   std::unordered_map<EngineKey, std::shared_ptr<XgmiPeerState>> peerStates_;  // remoteEnginesMu
+  // Keys deregistered and not registered again; one entry per such key, kept for good.
+  std::unordered_set<EngineKey> deregisteredPeers_;  // remoteEnginesMu
   mutable std::mutex remoteEnginesMu;
-  // Held through a deregistration, and to make a peer state: no session to the engine is
-  // made, and no mapping of its memory opened, while the old ones are being closed.
+  // Held through a deregistration and a registration: the key is not registered again, so
+  // no new mapping of its memory is opened, while the old ones are being closed.
   std::mutex peerLifecycleMu_;
   // For FenceRemoteEngine, which must not forget: whether this engine ever registered GPU
   // memory (exported over IPC, or reachable by a peer in this process through a direct
