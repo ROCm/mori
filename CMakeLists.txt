@@ -394,6 +394,8 @@ if(BUILD_UMBP)
 endif()
 
 if(BUILD_M2N)
+  # libmori_opt, the shared optimization layer, is built for the consumers that use it.
+  add_subdirectory(src/opt)
   add_subdirectory(src/m2n)
 endif()
 

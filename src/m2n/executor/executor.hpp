@@ -41,6 +41,10 @@
 #include "src/m2n/planner/plan_cache.hpp"
 #include "src/m2n/planner/planner.hpp"
 
+namespace mori::opt {
+class Observer;
+}  // namespace mori::opt
+
 namespace mori::m2n {
 
 namespace executor {
@@ -102,6 +106,7 @@ class Plan {
   uint64_t commSerial_ = 0;  // the attach it belongs to (a later one may reuse the address)
   std::vector<planner::ReshardEntry> set_;
   std::shared_ptr<const executor::ScheduleTemplate> tmpl_;
+  executor::ScheduleParams params_;  // how each stream moves (ChooseScheduleParams)
   uint64_t sendBytes_ = 0;
   uint64_t recvBytes_ = 0;
   uint32_t blocks_ = 0;  // pairs x channels; 0 when nothing moves through this rank
@@ -167,12 +172,12 @@ class Communicator {
  private:
   Communicator() = default;
 
-  // Whether this rank's streams can run here, and the launch they need.
-  Result CheckPairs(const executor::ScheduleTemplate& t, uint32_t* blocks, bool* anyGda) const;
+  // Whether this rank's streams can run here, and how each moves (ChooseScheduleParams).
+  Result CheckPairs(const executor::ScheduleTemplate& t, executor::ScheduleParams* params) const;
   // The tables of `t` on `tiles`: PairDesc[pairs] at `table`, SegDesc[segments] after
   // pairBytes.
-  void FillTable(const executor::ScheduleTemplate& t, const executor::LocalTiles& tiles,
-                 char* table, size_t pairBytes) const;
+  void FillTable(const executor::ScheduleTemplate& t, const executor::ScheduleParams& params,
+                 const executor::LocalTiles& tiles, char* table, size_t pairBytes) const;
   executor::KernelArgs BaseArgs() const;
   // Calls run one after another, whatever their streams: each waits for the previous
   // call's kernel (the counters in seqDev_ and the shared table need it done). On the
@@ -199,6 +204,7 @@ class Communicator {
   bool gdaReady_ = false;                   // the DevComm has GDA QPs
   bool attached_ = false;
   int numCus_ = 0;
+  executor::ScheduleInputs inputs_;  // what ChooseScheduleParams decides from
   uint64_t ticksPerMs_ = 100000;
   int* abortFlag_ = nullptr;
   executor::DeviceStatus* status_ = nullptr;
@@ -253,5 +259,11 @@ Result GroupEnd();
 Result GroupAbort();
 // The calling thread's last error, best effort.
 const char* LastError();
+
+// Receives every communicator's host steps in this process (plan, prepare, bind,
+// submit) as mori::opt trace events, or nothing with nullptr. Off by default;
+// MORI_OPT_TRACE=1 starts with an observer that writes to stderr. The observer must
+// outlive every call that may report to it.
+void SetObserver(mori::opt::Observer* observer);
 
 }  // namespace mori::m2n

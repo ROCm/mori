@@ -8,6 +8,16 @@ add_executable(test_m2n_schedule test_m2n_schedule.cpp)
 target_link_libraries(test_m2n_schedule PRIVATE mori_m2n_schedule gtest_main)
 add_test(NAME m2n_schedule COMMAND test_m2n_schedule)
 
+# Region maps, consumer lists and the CPU oracle, against the executor's streams.
+add_executable(test_m2n_region_map test_m2n_region_map.cpp)
+target_link_libraries(test_m2n_region_map PRIVATE mori_m2n_schedule gtest_main)
+add_test(NAME m2n_region_map COMMAND test_m2n_region_map)
+
+# The executor's one schedule-parameter function.
+add_executable(test_m2n_schedule_params test_m2n_schedule_params.cpp)
+target_link_libraries(test_m2n_schedule_params PRIVATE mori_m2n_schedule gtest_main)
+add_test(NAME m2n_schedule_params COMMAND test_m2n_schedule_params)
+
 # The executor on this node's GPUs, one process per GPU (the CCO test harness).
 add_executable(test_m2n_executor test_m2n_executor.cpp)
 set_source_files_properties(test_m2n_executor.cpp PROPERTIES LANGUAGE HIP)

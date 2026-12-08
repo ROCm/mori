@@ -81,6 +81,40 @@ planner::Status BuildScheduleTemplate(const planner::LogicalReshardPlan& plan, i
 // Whether `tiles` holds every tile the template reads or writes.
 planner::Status CheckTiles(const ScheduleTemplate& t, const LocalTiles& tiles);
 
+// What decides how this rank's streams move: today the attach config and the
+// communicator's node layout. The topology and the performance model feed the same
+// function later, without its callers changing.
+struct ScheduleInputs {
+  uint64_t slotBytes = 0;               // a staging slot's payload (Config::chunkBytes)
+  int channels = 1;                     // chunk streams per pair (Config::channels)
+  Transport transport = kTransportLsa;  // how chunks cross to same-node peers
+  int nodeStart = 0;                    // this node's LSA team: ranks
+  int nodeSize = 1;                     // [nodeStart, nodeStart + nodeSize)
+  bool gdaReady = false;                // the communicator has GDA connections
+  uint64_t maxBlocks = 0;               // resident blocks this GPU can run: its CUs
+};
+
+// How one of this rank's streams moves.
+struct PairParams {
+  Transport transport = kTransportLsa;  // kTransportGda: through the NIC
+  int peerLsa = -1;                     // the peer's index in this node's LSA team, -1 off node
+  uint64_t chunkBytes = 0;              // at most the slots' (PairChunkBytes)
+  uint64_t chunks = 0;
+};
+
+struct ScheduleParams {
+  std::vector<PairParams> pairs;  // per pair of the template, in its order
+  int channels = 0;
+  uint32_t blocks = 0;  // pairs x channels, one block per (pair, channel)
+  bool anyGda = false;  // a pair goes through the NIC
+};
+
+// The one place the executor decides how each stream moves. kUnsupported when a pair
+// needs the NIC and the communicator has no GDA connection, or the launch needs more
+// resident blocks than the GPU has.
+planner::Status ChooseScheduleParams(const ScheduleTemplate& t, const ScheduleInputs& in,
+                                     ScheduleParams* out);
+
 // Segment `k` of the template on these tiles: its address and copy unit.
 inline SegDesc PlaceSegment(const ScheduleTemplate& t, const LocalTiles& tiles, Role role, size_t k,
                             const SegDesc& seg) {

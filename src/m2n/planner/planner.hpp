@@ -42,38 +42,107 @@ struct ReshardEntry {
   TensorLayout dst;
 };
 
-// The part of one destination tile held by one source tile.
+// The part of one destination tile held by one source tile, for one rank that
+// consumes the destination tile.
 struct Fragment {
-  uint32_t entry = 0;
+  uint32_t entry = 0;  // the entry whose destination tile it fills
   int dstRank = 0;
   uint64_t srcTile = 0;  // linear tile index on the source side
   Region region;
+  // The entry whose source tile it reads: `entry` for layouts, while a region map may
+  // fill one entry's destination from other entries' sources.
+  uint32_t srcEntry = 0;
 };
 
-// The owner-independent part of a plan for a set of tensors.
+// The logical plan's unit: one source tile's part of one destination tile, with every
+// rank that consumes it. Its fragments, one per consumer in ascending rank order, are
+// SetGeometry::groupFragments[begin, end), and DIRECT delivers each of them on its own.
+struct FragmentGroup {
+  uint64_t dstTile = 0;  // linear tile index on the destination side
+  uint32_t begin = 0;
+  uint32_t end = 0;
+};
+
+// A buffer of a region map: the same bytes held by every rank in `ranks` (a source's
+// replicas, or a destination's consumers), each binding its copy at `entry`.
+struct MapBuffer {
+  uint32_t entry = 0;
+  uint64_t bytes = 0;
+  std::vector<int> ranks;  // ascending
+};
+
+// The owner-independent part of a plan for a set of tensors or a region map.
 struct SetGeometry {
   int commSize = 0;
-  std::vector<ResolvedLayout> src;  // per entry
-  std::vector<ResolvedLayout> dst;  // per entry
-  // Ordered by entry, then destination rank, then source tile. Each destination
-  // tile is the disjoint union of its fragments.
+  uint32_t numEntries = 0;
+  std::vector<ResolvedLayout> src;  // per entry; empty for a region map
+  std::vector<ResolvedLayout> dst;  // per entry; empty for a region map
+  // Ordered by entry, then destination rank, then source tile (a region map's: then
+  // region). Each destination tile is the disjoint union of its fragments.
   std::vector<Fragment> fragments;
-  // The ranks holding each source tile, ascending: entry e's tile t starts at
-  // replicas[replicaBase[e] + t * src[e].numReplicas].
+  // The ranks holding each source tile, ascending, tile after tile: entry e's tile t
+  // is tile k = replicaBase[e] + t, held by replicas[tileReplicas[k], tileReplicas[k + 1]).
   std::vector<int> replicas;
-  std::vector<uint64_t> replicaBase;
-  uint64_t totalBytes = 0;  // over all fragments
+  std::vector<uint64_t> replicaBase;   // per entry
+  std::vector<uint64_t> tileReplicas;  // per source tile, plus one
+  // The fragments grouped by the bytes they carry, so each group lists its consumers.
+  // A layout set's groups are ordered by entry, destination tile, then source tile; a
+  // region map's follow its regions.
+  std::vector<FragmentGroup> groups;
+  std::vector<uint32_t> groupFragments;
+  // A region map's buffers, entry by entry: entry e's source tile t is
+  // srcBuffers[replicaBase[e] + t], its destination tile t dstBuffers[dstBase[e] + t].
+  // Empty for layouts.
+  std::vector<MapBuffer> srcBuffers;
+  std::vector<MapBuffer> dstBuffers;
+  std::vector<uint64_t> dstBase;  // per entry, plus one
+  uint64_t totalBytes = 0;        // over all fragments
 
   const int* ReplicasOf(const Fragment& f) const {
-    return replicas.data() + replicaBase[f.entry] + f.srcTile * src[f.entry].numReplicas;
+    return replicas.data() + tileReplicas[replicaBase[f.srcEntry] + f.srcTile];
   }
-  uint64_t NumReplicas(const Fragment& f) const { return src[f.entry].numReplicas; }
+  uint64_t NumReplicas(const Fragment& f) const {
+    const uint64_t k = replicaBase[f.srcEntry] + f.srcTile;
+    return tileReplicas[k + 1] - tileReplicas[k];
+  }
+  // The bytes of the tile `rank` binds at `entry` on each side, 0 where it binds
+  // none. Linear in the entry's buffers for a region map: not for hot paths.
+  uint64_t SrcBytes(uint32_t entry, int rank) const;
+  uint64_t DstBytes(uint32_t entry, int rank) const;
 };
 
 // Validates every entry and intersects its destination tiles with the source
 // tile grid. Errors name the failing entry's index.
 Status BuildGeometry(const std::vector<ReshardEntry>& set, int commSize,
                      std::shared_ptr<const SetGeometry>* out);
+
+// One region of a region map: bytes of source buffer `src` placed into destination
+// buffer `dst`, its offsets and strides within the two buffers.
+struct MapRegion {
+  uint32_t src = 0;  // index into RegionMap::sources
+  uint32_t dst = 0;  // index into RegionMap::destinations
+  Region region;
+};
+
+// A reshard given as explicit regions, for what box layouts can't describe: a
+// destination filled from several source tensors (a fused qkv_proj or gate_up_proj), byte
+// ranges that don't follow a tile grid (Megatron FSDP's flat buffers), or a staging
+// buffer as a destination. Every rank binds at most one source and one destination
+// buffer per entry, as for a set of layouts.
+struct RegionMap {
+  uint32_t numEntries = 0;
+  std::vector<MapBuffer> sources;
+  std::vector<MapBuffer> destinations;
+  std::vector<MapRegion> regions;
+};
+
+// Validates a region map as BuildGeometry validates layouts, then builds its geometry:
+// every destination byte written by exactly one region, every region inside both of its
+// buffers, every buffer's ranks inside the communicator. Each region becomes a group with
+// one fragment per consumer, and AssignOwners picks their senders among the source's
+// ranks as for layouts. Errors name the failing buffer or region.
+Status BuildMapGeometry(const RegionMap& map, int commSize,
+                        std::shared_ptr<const SetGeometry>* out);
 
 enum class LoadBalance {
   // Balance bytes across the replicas' NICs, then across the replicas.
@@ -120,6 +189,10 @@ Status AssignOwners(std::shared_ptr<const SetGeometry> geometry, const PlanOptio
 Status PlanSet(const std::vector<ReshardEntry>& set, int commSize, const PlanOptions& options,
                BalanceState* state, LogicalReshardPlan* out);
 
+// Whether every fragment has an owner among its source tile's holders: what a plan
+// whose owners come from outside AssignOwners must pass before it runs.
+Status CheckOwners(const LogicalReshardPlan& plan);
+
 // What one rank sends and receives, as indices into the geometry's fragments.
 // Empty for a plan that a failed call left default-constructed.
 struct RankView {
@@ -141,6 +214,8 @@ std::vector<uint64_t> SendBytesPerRank(const LogicalReshardPlan& plan);
 // one fragment. Ungrouped calls cache the SetGeometry by GeometryKey and call
 // AssignOwners on every call.
 std::string GeometryKey(const std::vector<ReshardEntry>& set, int commSize);
+// Covers everything BuildMapGeometry reads; never equal to a GeometryKey.
+std::string MapGeometryKey(const RegionMap& map, int commSize);
 std::string PlanKey(const std::vector<ReshardEntry>& set, int commSize, const PlanOptions& options,
                     uint64_t contextTag);
 

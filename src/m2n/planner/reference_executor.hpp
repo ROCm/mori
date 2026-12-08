@@ -38,8 +38,10 @@ using SrcTileFn = std::function<const uint8_t*(uint32_t entry, int rank)>;
 using DstTileFn = std::function<uint8_t*(uint32_t entry, int rank)>;
 
 // The serial reference for what a plan means: every fragment copied from its
-// owner's source tile into its destination tile. Tiles are tightly packed,
-// row-major and at least ResolvedLayout::localBytes long.
+// owner's source tile (at the fragment's srcEntry) into its destination tile (at its
+// entry). Tiles are at least SetGeometry::SrcBytes / DstBytes long. Every executor's
+// tests compare against it (tests/cpp/m2n/m2n_oracle.hpp), as region maps have no
+// descriptor to derive the expected bytes from.
 Status ExecuteOnHost(const LogicalReshardPlan& plan, const SrcTileFn& src, const DstTileFn& dst);
 
 }  // namespace mori::m2n::planner
