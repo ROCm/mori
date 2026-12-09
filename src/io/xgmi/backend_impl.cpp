@@ -1040,6 +1040,13 @@ void* XgmiBackend::GetRemappedAddress(const MemoryDesc& desc, int localDeviceId)
     std::shared_lock<std::shared_mutex> rlock(ipcMutex);
     auto it = remoteIpcHandles.find(cacheKey);
     if (it != remoteIpcHandles.end() && it->second.remappedAddr != nullptr) {
+      if (std::memcmp(&it->second.handle, desc.ipcHandle.data(), kIpcHandleSize) != 0) {
+        MORI_IO_WARN(
+            "XGMI: memory id={} of engine {} has another IPC handle than the one mapped: the "
+            "engine was restarted without being deregistered",
+            desc.id, desc.engineKey);
+        return nullptr;
+      }
       return static_cast<char*>(it->second.remappedAddr) + desc.ipcOffset;
     }
   }
@@ -1165,7 +1172,14 @@ std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
   std::lock_guard<std::mutex> lock(sessionCacheMu);
   auto it = sessionCache.find(key);
   if (it != sessionCache.end()) {
-    return it->second;
+    if (it->second.remoteIpcHandle != remote.ipcHandle) {
+      MORI_IO_WARN(
+          "XGMI: memory id={} of engine {} has another IPC handle than its session's: the engine "
+          "was restarted without being deregistered",
+          remote.id, remote.engineKey);
+      return nullptr;
+    }
+    return it->second.session;
   }
   // As in CreateSession; a session of a deregistered engine is not cached.
   auto peerLock = LockPeer(peer);
@@ -1202,7 +1216,7 @@ std::shared_ptr<XgmiBackendSession> XgmiBackend::GetOrCreateSessionCached(
   auto sess = std::make_shared<XgmiBackendSession>(config, localAddr, remoteAddr, localDevice,
                                                    remoteDevice, ipcSession, this, streamPool.get(),
                                                    eventPool.get(), peer);
-  sessionCache[key] = sess;
+  sessionCache[key] = CachedSession{sess, remote.ipcHandle};
 
   MORI_IO_TRACE("XGMI: Created session for local.id={}, remote.id={}", local.id, remote.id);
   return sess;

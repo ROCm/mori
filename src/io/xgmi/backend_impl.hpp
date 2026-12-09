@@ -23,6 +23,7 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -203,8 +204,13 @@ class XgmiBackend : public Backend {
   std::unordered_map<MemoryUniqueId, hipIpcMemHandle_t> localIpcHandles;
   std::unordered_map<IpcCacheKey, IpcHandleEntry, IpcCacheKeyHash> remoteIpcHandles;
 
-  std::unordered_map<SessionCacheKey, std::shared_ptr<XgmiBackendSession>, SessionCacheKeyHash>
-      sessionCache;
+  struct CachedSession {
+    std::shared_ptr<XgmiBackendSession> session;
+    // The remote memory's IPC handle the session was made with. Another handle under the same
+    // key and memory id is another process's memory.
+    std::array<char, kIpcHandleSize> remoteIpcHandle{};
+  };
+  std::unordered_map<SessionCacheKey, CachedSession, SessionCacheKeyHash> sessionCache;
   std::mutex sessionCacheMu;
 
   std::unordered_map<EngineKey, EngineDesc> remoteEngines;
