@@ -553,7 +553,6 @@ __forceinline__ __device__ void WarpAccumDynamic(T* __restrict__ dest, T* const*
         }
       }
     } else {
-#pragma unroll
       for (int i = 0; i < accumNum; ++i) {
         if (srcs[i] == nullptr) continue;
         DataType srcVal = load<VecBytes, EAddrGlobal>(srcs[i] + offset + laneOffset);
@@ -593,7 +592,7 @@ __forceinline__ __device__ void WarpAccumDynamic(T* __restrict__ dest, T* const*
 // Accumulate/encode through WarpAccumPackedDecode / AccumPackedEncodeWord, so
 // fp8/fp4/bf16 sources get the gfx950 packed-convert fast path; other T fall back
 // to the scalar VecElem/T(float) math.
-template <typename T, int VecBytes, int AccumNum, int Unroll>
+template <typename T, int VecBytes, int AccumNum, int Unroll, int Depth = 0>
 __forceinline__ __device__ void WarpAccumImpl(T* __restrict__ dest, T* const* __restrict__ srcs,
                                               const float* __restrict__ srcScales, size_t& offset,
                                               size_t nelems) {
@@ -612,10 +611,11 @@ __forceinline__ __device__ void WarpAccumImpl(T* __restrict__ dest, T* const* __
 
   constexpr int kN = Unroll * AccumNum;
 #if defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__)
-  constexpr int LoadDepth = 1;
+  constexpr int kDefaultDepth = 1;
 #else
-  constexpr int LoadDepth = kN;
+  constexpr int kDefaultDepth = kN;
 #endif
+  constexpr int LoadDepth = Depth > 0 ? std::min(Depth, kN) : kDefaultDepth;
   static_assert(LoadDepth > 0, "LoadDepth must be greater than 0");
 
   for (; offset + elemsPerWarp <= nelems; offset += elemsPerWarp) {
@@ -672,7 +672,7 @@ __forceinline__ __device__ void WarpAccumImpl(T* __restrict__ dest, T* const* __
 /* ---------------------------------------------------------------------------------------------- */
 // Unroll is a template parameter so a caller can override it without changing
 // the default for every other user of this primitive.
-template <typename T, int VecBytes, int Unroll = WARP_ACCUM_UNROLL>
+template <typename T, int VecBytes, int Unroll = WARP_ACCUM_UNROLL, int Depth = 0>
 __forceinline__ __device__ void WarpAccumLF(T* __restrict__ dest, T* const* __restrict__ srcs,
                                             const float* __restrict__ srcScales, size_t accumNum,
                                             size_t nelems) {
@@ -683,11 +683,11 @@ __forceinline__ __device__ void WarpAccumLF(T* __restrict__ dest, T* const* __re
 // with a dword-wide (VecBytes=4) pass that still runs through WarpAccumPackedDecode /
 // AccumPackedEncodeWord, so the tail keeps the gfx950 packed-convert fast path instead of
 // dropping to the per-element scalar loop. Continues from the same (by-ref) offset.
-#define WARP_ACCUM_LF_CASE(AccumNum)                                                     \
-  case AccumNum:                                                                         \
-    WarpAccumImpl<T, VecBytes, AccumNum, Unroll>(dest, srcs, srcScales, offset, nelems); \
-    if constexpr (VecBytes > 4)                                                          \
-      WarpAccumImpl<T, 4, AccumNum, 1>(dest, srcs, srcScales, offset, nelems);           \
+#define WARP_ACCUM_LF_CASE(AccumNum)                                                            \
+  case AccumNum:                                                                                \
+    WarpAccumImpl<T, VecBytes, AccumNum, Unroll, Depth>(dest, srcs, srcScales, offset, nelems); \
+    if constexpr (VecBytes > 4)                                                                 \
+      WarpAccumImpl<T, 4, AccumNum, 1, Depth>(dest, srcs, srcScales, offset, nelems);           \
     break;
   switch (accumNum) {
     WARP_ACCUM_LF_CASE(1)
@@ -699,9 +699,9 @@ __forceinline__ __device__ void WarpAccumLF(T* __restrict__ dest, T* const* __re
     default:
       if constexpr (VecBytes <= 8) {
         if (accumNum == 9) {
-          WarpAccumImpl<T, VecBytes, 9, Unroll>(dest, srcs, srcScales, offset, nelems);
+          WarpAccumImpl<T, VecBytes, 9, Unroll, Depth>(dest, srcs, srcScales, offset, nelems);
           if constexpr (VecBytes > 4)
-            WarpAccumImpl<T, 4, 9, 1>(dest, srcs, srcScales, offset, nelems);
+            WarpAccumImpl<T, 4, 9, 1, Depth>(dest, srcs, srcScales, offset, nelems);
           break;
         }
       }
@@ -730,7 +730,12 @@ template <typename T, int VecBytes>
 __forceinline__ __device__ void WarpAccum(T* __restrict__ dest, T* const* __restrict__ srcs,
                                           const float* __restrict__ srcScales, size_t accumNum,
                                           size_t nelems) {
-  WarpAccumLF<T, VecBytes, /*Unroll=*/1>(dest, srcs, srcScales, accumNum, nelems);
+#if defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__)
+  constexpr int kDepth = 2;
+#else
+  constexpr int kDepth = 0;  // 0 => WarpAccumImpl's arch default (kN)
+#endif
+  WarpAccumLF<T, VecBytes, /*Unroll=*/1, kDepth>(dest, srcs, srcScales, accumNum, nelems);
 }
 
 #if defined(MORI_FP8_TYPE_OCP_ENABLED) || defined(MORI_FP8_TYPE_FNUZ_ENABLED)
