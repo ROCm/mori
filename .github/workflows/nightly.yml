@@ -1187,11 +1187,13 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             timeout 300 pytest tests/python/cco/test_sdma_api.py -v"
 
-      - name: FlyDSL buffer cache-policy check
+      - name: FlyDSL buffer cache-policy and pinned-launch checks
         run: |
           $CT exec $CONTAINER bash -c "\
             cd /tmp && \
-            timeout 600 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_buffer.py"
+            timeout 600 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_buffer.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_launch.py"
 
       - name: GEMM+AR numerics
         run: |

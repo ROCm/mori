@@ -273,13 +273,16 @@ jobs:
             cd /tmp && \
             timeout 600 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_sdma_allgather_op.py"
 
-      - name: Run CCO FlyDSL buffer cache-policy check
+      - name: Run CCO FlyDSL buffer cache-policy and pinned-launch checks
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |
           # A wrong cache policy still runs, so check the bits in the emitted ISA.
+          # A launcher that lost its pin still runs too, so count its traces.
           $CT exec $CONTAINER bash -c "\
             cd /tmp && \
-            timeout 600 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_buffer.py"
+            timeout 600 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_buffer.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_launch.py"
 
       - name: Validate CCO ROCm runtime import order
         if: contains(fromJSON(inputs.groups), 'cco')

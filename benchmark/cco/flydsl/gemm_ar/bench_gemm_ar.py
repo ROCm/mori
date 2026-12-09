@@ -119,7 +119,7 @@ from mori.ops.gemm_ar import (
 )
 from mori.ops.gemm_ar.kernels_fused_bf16 import compile_fused_gemm_scatter_bf16
 from mori.tensor_utils import from_gpu_ptr
-from mori.ops.gemm_ar.op import _PinnedLaunch
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 VMM_SLACK = 512 * 1024 * 1024
 MODES = (
@@ -495,7 +495,7 @@ def run(args) -> int:
                 relaxed_rows=args.relaxed_rows,
             )
         if not args.raw_jit:
-            gemm = _PinnedLaunch(gemm)
+            gemm = PinnedLaunch(gemm)
         # The BF16 kernel takes int16 views (an int8 one would describe twice
         # as many bf16 elements as exist); fp8 takes int8.
         op_view = torch.int16 if args.quant == "bf16" else torch.int8
@@ -562,7 +562,7 @@ def run(args) -> int:
             if not args.raw_jit:
                 orders = ("order", "fused_order", "rs_order", "fused_rs_order")
                 for phase in {name for o in orders for name in parts[o]}:
-                    parts[phase] = _PinnedLaunch(parts[phase])
+                    parts[phase] = PinnedLaunch(parts[phase])
         if args.mode == "split-lsa":
             lsa_ar, _ = build_lsa_ar(cfg, rank)
 
