@@ -33,6 +33,37 @@ def plan(src, dst):
     return tuple(src), tuple(dst)
 
 
+@pytest.mark.parametrize("slots", [(1, 2), (4, 1)])
+@pytest.mark.parametrize("short_read", [False, True])
+def test_complete_pages_publish_after_validation(
+    tmp_path, monkeypatch, slots, short_read
+):
+    host = torch.arange(6).byte().view(-1, 1).expand(-1, PAGE).contiguous()
+    original = host.clone()
+    dest = torch.full_like(host, 42)
+    store = SparseRefill(FileTier(tmp_path), PAGE)
+    try:
+        store.publish(0, [5, 2, 3], {0: host})
+        host.fill_(91)
+        if short_read:
+            segment = store.owners[0][1][0]
+            monkeypatch.setattr(segment, "_read", lambda pages: original[:1])
+        store.submit(0, plan([3, 5], slots), host, dest)
+        assert (dest == 42).all()
+        store.finish(0)
+        expected = torch.full_like(host, 42)
+        expected[list(slots)] = (host if short_read else original)[[3, 5]]
+        assert torch.equal(dest, expected)
+        # A repeated source needs only one backend page and two published rows.
+        if not short_read:
+            store.submit(0, plan([2, 2], slots), host, dest)
+            store.finish(0)
+            expected[list(slots)] = original[[2, 2]]
+            assert torch.equal(dest, expected)
+    finally:
+        store.close()
+
+
 def test_active_misses_only():
     src = torch.tensor([[70, -1], [20, 21], [99, 99]])
     dst = torch.tensor([[10, -1], [40, 41], [10, 10]])

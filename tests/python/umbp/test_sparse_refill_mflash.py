@@ -44,6 +44,7 @@ class Bridge:
         self.active = None
         self.fail = False
         self.closed = False
+        self.batches = []
 
     def provide(self, scratch, count, name):
         self.scratch = scratch
@@ -58,6 +59,7 @@ class Bridge:
 
     def batch(self, link, items, count, capacity, status):
         assert link == 42
+        self.batches.append((items, count, capacity, status))
         return struct.pack("=QQQQ", items, count, capacity, status)
 
     def submit(self, direct, batch, stream, write):
@@ -71,17 +73,18 @@ class Bridge:
         items, count, capacity, status = struct.unpack(
             "=QQQQ", ctypes.string_at(batch, 32)
         )
-        assert ctypes.c_int32.from_address(count).value == capacity
+        active = ctypes.c_int32.from_address(count).value
+        assert 0 < active <= capacity
         for i, page in enumerate(
-            struct.unpack(f"={capacity}Q", ctypes.string_at(items, capacity * 8))
+            struct.unpack(f"={active}Q", ctypes.string_at(items, active * 8))
         ):
+            code = ctypes.c_int32.from_address(status + i * self.status_bytes)
+            assert code.value == -1
             if self.active[1]:
                 self.pages[page] = self.scratch[i].clone()
             else:
                 self.scratch[i].copy_(self.pages[page])
-            ctypes.c_int32.from_address(status + i * self.status_bytes).value = (
-                3 if self.fail else 1
-            )
+            code.value = 3 if self.fail else 1
         self.active = None
         self.trace.append(("finish", direct))
         return 0
@@ -106,7 +109,11 @@ def bridge(monkeypatch):
 
 
 @pytest.mark.parametrize("name", ["xio", "mflashkv"])
-def test_single_link_serialization_and_failure(bridge, name):
+def test_single_link_serialization_and_failure(bridge, name, monkeypatch):
+    def numpy_unavailable(*args, **kwargs):
+        raise RuntimeError("NumPy is unavailable")
+
+    monkeypatch.setattr(torch.Tensor, "numpy", numpy_unavailable)
     tier = MFlashTier(
         name,
         "cpu",
@@ -129,6 +136,7 @@ def test_single_link_serialization_and_failure(bridge, name):
         assert dst[:, 0].tolist() == [10, 9, 8]
         assert all(direct == (name == "xio") for _, direct in bridge.trace)
         assert [op for op, _ in bridge.trace] == ["submit", "finish"] * 8
+        assert len(bridge.batches) == 1 and bridge.batches[0][2] == 2
         bridge.fail = True
         store.submit(1, plan, host, dst)
         store.finish(1)

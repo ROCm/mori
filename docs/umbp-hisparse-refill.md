@@ -123,7 +123,10 @@ measurement, and add this object to the existing `--hisparse-config` JSON:
 
 Use an existing writable directory on the chosen filesystem. Each worker
 publishes private segments on admission; the decode tail still reads
-from the live host replica. `file` reads selected 4 KiB pages in a worker
+from the live host replica. When one segment supplies every requested row
+as a distinct, whole 4 KiB page, refill publishes the validated batch
+directly to its destination slots. Contiguous slots use one copy and
+scattered slots use one indexed copy. `file` reads selected 4 KiB pages in a worker
 thread. `hipfile` takes the same directory and requires MORI built with
 hipFile headers and a working runtime. `umbp` uses the deployment from
 `UMBPConfig.from_environment()` and its configured range-read route.
@@ -237,8 +240,10 @@ Add the resulting shared object's directory to `PYTHONPATH`.
   that many link-relative writable blocks, with integer `device_link`,
   registration `lkey`, and `close()` which quiesces DMA before returning.
   Use this path to grant separate resources for each distributed worker.
-  `capacity_pages` bounds registered scratch (default 256). A subsequent
-  submit on the same link first finishes its predecessor into private storage.
+  `capacity_pages` bounds registered scratch and reusable per-link request
+  and status buffers (default 256). A subsequent submit on the same link
+  first finishes its predecessor into private storage. Each wave uploads
+  its active requests and resets the corresponding completion statuses.
 
 For hipFile and MFlashKV, `timeout` bounds the host wait for a read or a
 transport wave (seconds, default 5). A stalled hipFile call retains its own
