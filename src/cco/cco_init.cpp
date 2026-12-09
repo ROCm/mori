@@ -1450,26 +1450,25 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
   MORI_SHMEM_TRACE("ccoWindowRegister: rank={} ptr={} size={} slotOffset={} fabric={}", rank, ptr,
                    size, slotOffset, useFabric);
 
-  // Peer addresses are winBase-relative, so every rank must import at the same data offset.
-  uint64_t dataOffset = meta.dataOffset;
-  std::vector<uint64_t> allDataOffsets(worldSize, 0);
-  comm->bootNet->Allgather(&dataOffset, allDataOffsets.data(), sizeof(uint64_t));
-  for (int pe = 0; pe < worldSize; pe++) {
-    if (allDataOffsets[pe] != dataOffset) {
-      MORI_SHMEM_ERROR(
-          "ccoWindowRegister: rank {} data offset {} differs from rank {} offset {}; imported "
-          "buffers must start at the same offset in their allocations on every rank",
-          rank, dataOffset, pe, allDataOffsets[pe]);
-      return -1;
-    }
-  }
+  size_t dataOffset = meta.dataOffset;
+  struct WindowMetaCheck {
+    uint64_t dataOffset;
+    uint64_t slotOffset;
+    uint64_t alignedSize;
+    uint64_t size;
+    int32_t uncached;
+    int32_t isFabric;
+  };
+  static_assert(sizeof(WindowMetaCheck) == 40, "WindowMetaCheck layout");
+  WindowMetaCheck mine{dataOffset,
+                       slotOffset,
+                       alignedSize,
+                       size,
+                       static_cast<int32_t>(meta.uncached),
+                       static_cast<int32_t>(useFabric ? 1 : 0)};
+  std::vector<WindowMetaCheck> allMeta(worldSize);
+  comm->bootNet->Allgather(&mine, allMeta.data(), sizeof(WindowMetaCheck));
 
-  // P2P imported handles — collected during the exchange loop below,
-  // ownership later transferred to ccoWindowHost so Deregister can release.
-  std::vector<hipMemGenericAllocationHandle_t> p2pImportedHandles;
-
-  // P2P: exchange handles with same-node peers and map their slots into
-  // the LSA flat VA.
   std::vector<int> p2pPeers;
   for (int pe = 0; pe < worldSize; pe++) {
     if (CcoCanLsaMapPeer(comm, pe)) {
@@ -1477,6 +1476,46 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
     }
   }
 
+  // Compare against rank 0 so every rank rejects the same mismatch before mapping peers.
+  // CommCreate enforces uniform LSA team sizes, so the fabric check is also symmetric.
+  const auto& expected = allMeta[0];
+  for (int pe = 1; pe < worldSize; pe++) {
+    const auto& peer = allMeta[pe];
+    if (peer.dataOffset != expected.dataOffset) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} dataOffset {} differs from rank 0 ({})", pe,
+                       peer.dataOffset, expected.dataOffset);
+      return -1;
+    }
+    if (peer.slotOffset != expected.slotOffset) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} slotOffset {} differs from rank 0 ({})", pe,
+                       peer.slotOffset, expected.slotOffset);
+      return -1;
+    }
+    if (peer.alignedSize != expected.alignedSize) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} alignedSize {} differs from rank 0 ({})", pe,
+                       peer.alignedSize, expected.alignedSize);
+      return -1;
+    }
+    if (peer.size != expected.size) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} size {} differs from rank 0 ({})", pe, peer.size,
+                       expected.size);
+      return -1;
+    }
+    if (peer.uncached != expected.uncached) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} uncached {} differs from rank 0 ({})", pe,
+                       peer.uncached, expected.uncached);
+      return -1;
+    }
+    if (!p2pPeers.empty() && peer.isFabric != expected.isFabric) {
+      MORI_SHMEM_ERROR("ccoWindowRegister: rank {} isFabric {} differs from rank 0 ({})", pe,
+                       peer.isFabric, expected.isFabric);
+      return -1;
+    }
+  }
+
+  // P2P: exchange handles with LSA peers and map their slots into the flat VA.
+  // Ownership of the imported handles is later transferred to ccoWindowHost.
+  std::vector<hipMemGenericAllocationHandle_t> p2pImportedHandles;
   if (!p2pPeers.empty()) {
     // Common peer-mapping helpers shared by both fabric and FD paths.
     hipMemAccessDesc accessDesc = {};

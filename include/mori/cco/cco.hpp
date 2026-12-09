@@ -1080,11 +1080,12 @@ int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** ptr);
 int ccoWindowUncached();
 
 // ── Phase 2: Window registration (P2P mapping + RDMA MR + SDMA signals + GPU structs) ──
-// Collective: all ranks must call in the same order with the same size (and, for imports, the
-// same data offset in the allocation).
+// Collective: all ranks must call in the same order with matching size, reported cacheability
+// (-1 matches only -1), allocation layout (slotOffset, aligned size, dataOffset), and handle mode
+// when LSA peers exist. Mismatches fail on every rank.
 // Overload A: internal allocation (= MemAlloc + WindowRegister(ptr))
 int ccoWindowRegister(ccoComm* comm, size_t size, ccoWindow_t* win, void** localPtr);
-// Overload B: register pre-allocated ptr from ccoMemAlloc
+// Overload B: register pre-allocated ptr from ccoMemAlloc, ccoMemAllocEx, or ccoMemImport.
 int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* win);
 // Overload C: import + register an external HIP VMM allocation (= MemImport +
 // WindowRegister(ptr)); *localPtr returns the flat-VA alias.

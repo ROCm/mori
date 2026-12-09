@@ -23,12 +23,14 @@
 // Single process, N threads (one per GPU) via SocketBootstrapNetwork.
 // Validates: CommCreate → MemAlloc → WindowRegister → DevCommCreate → P2P read → teardown.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <thread>
 #include <vector>
 
 #include "hip/hip_runtime.h"
+#include "mori/application/bootstrap/base_bootstrap.hpp"
 #include "mori/cco/cco.hpp"
 #include "mori/utils/mori_log.hpp"
 
@@ -122,52 +124,143 @@ static void run_rank(int rank, int nranks, const mori::cco::ccoUniqueId& uid,
 
   // Phase 1.7: ccoMemAllocEx (DEFAULT/CACHED/UNCACHED), ccoMemIsUncached, and WindowRegister.
   {
+    auto allRanksAgree = [&](bool vote) {
+      int v = vote ? 1 : 0;
+      std::vector<int> all(nranks, 0);
+      comm->bootNet->Allgather(&v, all.data(), sizeof(int));
+      return std::all_of(all.begin(), all.end(), [](int x) { return x != 0; });
+    };
+
     void* invalid = nullptr;
-    if (mori::cco::ccoMemAllocEx(comm, WINDOW_SIZE, static_cast<mori::cco::ccoMemType>(99),
-                                 &invalid) == 0 ||
-        mori::cco::ccoMemIsUncached(comm, nullptr) >= 0) {
+    bool ok = mori::cco::ccoMemAllocEx(comm, WINDOW_SIZE, static_cast<mori::cco::ccoMemType>(99),
+                                       &invalid) != 0 &&
+              mori::cco::ccoMemIsUncached(comm, nullptr) < 0;
+    if (!ok) {
       snprintf(result->detail, sizeof(result->detail), "MemAllocEx/IsUncached guard failed");
-      mori::cco::ccoMemFree(comm, buf);
-      mori::cco::ccoCommDestroy(comm);
-      return;
+      mori::cco::ccoMemFree(comm, invalid);
     }
     const int defaultUncached = mori::cco::ccoWindowUncached();
+    bool supportsUncached = false;
+    size_t cachedAlignedSize = 0;
     for (mori::cco::ccoMemType type :
          {mori::cco::CCO_MEM_DEFAULT, mori::cco::CCO_MEM_CACHED, mori::cco::CCO_MEM_UNCACHED}) {
       void* cbuf = nullptr;
       mori::cco::ccoWindow_t cwin = nullptr;
-      if (mori::cco::ccoMemAllocEx(comm, WINDOW_SIZE, type, &cbuf) != 0 || cbuf == nullptr) {
-        snprintf(result->detail, sizeof(result->detail), "MemAllocEx(%d) failed",
-                 static_cast<int>(type));
-        mori::cco::ccoMemFree(comm, buf);
-        mori::cco::ccoCommDestroy(comm);
-        return;
+      int isUncached = -1;
+      if (ok) {
+        if (mori::cco::ccoMemAllocEx(comm, WINDOW_SIZE, type, &cbuf) != 0 || cbuf == nullptr) {
+          snprintf(result->detail, sizeof(result->detail), "MemAllocEx(%d) failed",
+                   static_cast<int>(type));
+          ok = false;
+        } else {
+          isUncached = mori::cco::ccoMemIsUncached(comm, cbuf);
+          ok = (type == mori::cco::CCO_MEM_DEFAULT && isUncached == defaultUncached) ||
+               (type == mori::cco::CCO_MEM_CACHED && isUncached == 0) ||
+               (type == mori::cco::CCO_MEM_UNCACHED && (isUncached == 0 || isUncached == 1) &&
+                (!defaultUncached || isUncached == 1));
+          if (!ok) {
+            snprintf(result->detail, sizeof(result->detail), "MemIsUncached(%d)=%d unexpected",
+                     static_cast<int>(type), isUncached);
+          }
+        }
       }
-      int isUncached = mori::cco::ccoMemIsUncached(comm, cbuf);
-      bool ok = (type == mori::cco::CCO_MEM_DEFAULT && isUncached == defaultUncached) ||
-                (type == mori::cco::CCO_MEM_CACHED && isUncached == 0) ||
-                (type == mori::cco::CCO_MEM_UNCACHED && (isUncached == 0 || isUncached == 1) &&
-                 (!defaultUncached || isUncached == 1));
+      // WindowRegister is collective, so a local failure must make every rank skip it.
+      if (!allRanksAgree(ok)) {
+        mori::cco::ccoMemFree(comm, cbuf);
+        break;
+      }
+
+      const int registerRc = mori::cco::ccoWindowRegister(comm, cbuf, WINDOW_SIZE, &cwin);
+      // Keep exported handles alive until every rank has finished registering.
+      const bool allRegistered = allRanksAgree(registerRc == 0);
+      const int barrierRc = allRegistered ? mori::cco::ccoBarrierAll(comm) : 0;
+      if (type == mori::cco::CCO_MEM_CACHED) cachedAlignedSize = comm->allocTable.at(cbuf).size;
+      if (type == mori::cco::CCO_MEM_UNCACHED) {
+        supportsUncached = isUncached == 1 && comm->allocTable.at(cbuf).size == cachedAlignedSize;
+      }
+      const int deregisterRc = registerRc == 0 ? mori::cco::ccoWindowDeregister(comm, cwin) : 0;
+      const int freeRc = mori::cco::ccoMemFree(comm, cbuf);
+      ok = registerRc == 0 && barrierRc == 0 && deregisterRc == 0 && freeRc == 0;
       if (!ok) {
-        snprintf(result->detail, sizeof(result->detail), "MemIsUncached(%d)=%d unexpected",
-                 static_cast<int>(type), isUncached);
-        mori::cco::ccoMemFree(comm, cbuf);
-        mori::cco::ccoMemFree(comm, buf);
-        mori::cco::ccoCommDestroy(comm);
-        return;
-      }
-      if (mori::cco::ccoWindowRegister(comm, cbuf, WINDOW_SIZE, &cwin) != 0) {
-        snprintf(result->detail, sizeof(result->detail), "WindowRegister(type=%d) failed",
-                 static_cast<int>(type));
-        mori::cco::ccoMemFree(comm, cbuf);
-        mori::cco::ccoMemFree(comm, buf);
-        mori::cco::ccoCommDestroy(comm);
-        return;
-      }
-      mori::cco::ccoWindowDeregister(comm, cwin);
-      mori::cco::ccoMemFree(comm, cbuf);
-      if (mori::cco::ccoMemIsUncached(comm, cbuf) >= 0) {
+        snprintf(result->detail, sizeof(result->detail),
+                 "type=%d register=%d barrier=%d deregister=%d free=%d", static_cast<int>(type),
+                 registerRc, barrierRc, deregisterRc, freeRc);
+      } else if (mori::cco::ccoMemIsUncached(comm, cbuf) >= 0) {
         snprintf(result->detail, sizeof(result->detail), "MemIsUncached after free did not fail");
+        ok = false;
+      }
+      if (!allRegistered) break;
+    }
+
+    if (!allRanksAgree(ok)) {
+      if (ok) {
+        snprintf(result->detail, sizeof(result->detail), "Phase 1.7 failed on another rank");
+      }
+      mori::cco::ccoMemFree(comm, buf);
+      mori::cco::ccoCommDestroy(comm);
+      return;
+    }
+
+    if (nranks > 1) {
+      const auto checkRegister = [&](const char* label, size_t allocSize, size_t registerSize,
+                                     mori::cco::ccoMemType type, bool twoSlots, int expected) {
+        void* ptrA = nullptr;
+        void* ptrB = nullptr;
+        mori::cco::ccoWindow_t win = nullptr;
+        const bool allocated =
+            mori::cco::ccoMemAllocEx(comm, allocSize, type, &ptrA) == 0 && ptrA != nullptr &&
+            (!twoSlots || (mori::cco::ccoMemAlloc(comm, allocSize, &ptrB) == 0 && ptrB));
+        // Do not let a different backing size mask the cacheability rejection.
+        const bool ready = allocated && (type != mori::cco::CCO_MEM_UNCACHED ||
+                                         comm->allocTable.at(ptrA).size == cachedAlignedSize);
+        const bool allReady = allRanksAgree(ready);
+        const int rc = allReady ? mori::cco::ccoWindowRegister(
+                                      comm, twoSlots && rank != 0 ? ptrB : ptrA, registerSize, &win)
+                                : -1;
+        const bool allRegistered = allRanksAgree(allReady && rc == 0);
+        const int barrierRc = (expected == 0 && allRegistered) ? mori::cco::ccoBarrierAll(comm) : 0;
+        const int deregisterRc = rc == 0 ? mori::cco::ccoWindowDeregister(comm, win) : 0;
+        const int freeB = mori::cco::ccoMemFree(comm, ptrB);
+        const int freeA = mori::cco::ccoMemFree(comm, ptrA);
+
+        const bool caseOk = allReady && rc == expected && barrierRc == 0 && deregisterRc == 0 &&
+                            freeA == 0 && freeB == 0;
+        if (!allRanksAgree(caseOk)) {
+          snprintf(result->detail, sizeof(result->detail),
+                   "%s: ready=%d allReady=%d register=%d (expected %d) barrier=%d deregister=%d "
+                   "free=%d/%d; at least one rank failed",
+                   label, ready, allReady, rc, expected, barrierRc, deregisterRc, freeA, freeB);
+          return false;
+        }
+        printf("[rank %d] %s: %s\n", rank, label, expected == -1 ? "rejected" : "OK");
+        return true;
+      };
+
+      const size_t gran = comm->vmmGranularity;
+      // The live Phase 1.5 buffer plus either one two-granule or two one-granule allocations.
+      const bool testMultiGranule =
+          allRanksAgree(gran >= WINDOW_SIZE && gran <= comm->perRankSize / 3);
+      const bool testUncached = allRanksAgree(supportsUncached);
+      if (rank == 0 && !testMultiGranule) {
+        printf("alignedSize/slotOffset mismatch: SKIPPED (VMM granularity)\n");
+      }
+      if (rank == 0 && !testUncached) {
+        printf("uncached mismatch: SKIPPED (uncached VMM unavailable or different aligned size)\n");
+      }
+
+      if (!checkRegister("size mismatch", WINDOW_SIZE, rank == 0 ? WINDOW_SIZE / 2 : WINDOW_SIZE,
+                         mori::cco::CCO_MEM_DEFAULT, false, -1) ||
+          (testMultiGranule &&
+           !checkRegister("alignedSize mismatch", rank == 0 ? gran + 1 : gran, WINDOW_SIZE,
+                          mori::cco::CCO_MEM_DEFAULT, false, -1)) ||
+          (testMultiGranule && !checkRegister("slotOffset mismatch", WINDOW_SIZE, WINDOW_SIZE,
+                                              mori::cco::CCO_MEM_DEFAULT, true, -1)) ||
+          (testUncached &&
+           !checkRegister("uncached mismatch", WINDOW_SIZE, WINDOW_SIZE,
+                          rank == 0 ? mori::cco::CCO_MEM_CACHED : mori::cco::CCO_MEM_UNCACHED,
+                          false, -1)) ||
+          !checkRegister("post-rejection recovery", WINDOW_SIZE, WINDOW_SIZE,
+                         mori::cco::CCO_MEM_CACHED, false, 0)) {
         mori::cco::ccoMemFree(comm, buf);
         mori::cco::ccoCommDestroy(comm);
         return;
