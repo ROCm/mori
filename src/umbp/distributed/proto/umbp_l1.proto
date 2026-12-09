@@ -364,6 +364,16 @@ message PoolStats {
   uint64 peer_held_evictions = 51;
   uint64 peer_holds_calls = 52;
   uint64 peer_holds_keys = 53;
+  // The recheck before a last L1 copy goes (UMBP_L1_STORE_RECHECK): keys of
+  // this pool the store was asked about; of those, keys it no longer had
+  // (written again, or counted in lost_slots) and keys it had, renewed in its
+  // eviction order; of the keys asked about, those asked inside an eviction;
+  // and last copies evicted on the pools' memory alone, unasked.
+  uint64 store_rechecked_slots = 37;
+  uint64 store_recheck_missing_slots = 29;
+  uint64 store_recheck_touched_slots = 30;
+  uint64 store_rechecked_at_eviction_slots = 31;
+  uint64 store_unchecked_evictions = 32;
 }
 
 message StatsResponse {
