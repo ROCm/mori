@@ -130,6 +130,26 @@ set_target_properties(mori_ibv_shim PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set_source_files_properties(${MORI_APP_SOURCES} PROPERTIES LANGUAGE CXX)
 find_library(HSA_RUNTIME_LIB hsa-runtime64 HINTS ${ROCM_PATH}/lib /opt/rocm/lib REQUIRED)
 
+# TheRock ROCm (pip rocm-sdk, tarballs) builds libhsa-runtime64 against its own
+# libdrm in lib/rocm_sysdeps/lib, but hsakmt::hsakmt links -ldrm -ldrm_amdgpu
+# by name, which finds the distro's libdrm. The thunk embedded from libhsakmt.a
+# then runs on a second libdrm instance: it opens a second DRM fd per GPU, and
+# AMDKFD_IOC_ACQUIRE_VM on it fails with EBUSY (hsaKmtAcquireSystemProperties
+# in the SDMA setup). Link the runtime's libdrm instead.
+get_filename_component(MORI_HSA_LIBDIR "${HSA_RUNTIME_LIB}" DIRECTORY)
+set(MORI_SYSDEPS_LIBDIR "${MORI_HSA_LIBDIR}/rocm_sysdeps/lib")
+if(MORI_HSAKMT_LINK_LIBS AND EXISTS "${MORI_SYSDEPS_LIBDIR}/libdrm_amdgpu.so")
+  list(TRANSFORM MORI_HSAKMT_LINK_LIBS REPLACE "-ldrm>$"
+                                               "${MORI_SYSDEPS_LIBDIR}/libdrm.so>")
+  list(TRANSFORM MORI_HSAKMT_LINK_LIBS REPLACE "-ldrm_amdgpu>$"
+                                               "${MORI_SYSDEPS_LIBDIR}/libdrm_amdgpu.so>")
+  set_target_properties(hsakmt::hsakmt PROPERTIES INTERFACE_LINK_LIBRARIES
+                                                  "${MORI_HSAKMT_LINK_LIBS}")
+  set_property(TARGET hsakmt::hsakmt APPEND PROPERTY INTERFACE_LINK_OPTIONS
+                                                     "LINKER:-rpath,${MORI_SYSDEPS_LIBDIR}")
+  message(STATUS "hsakmt links ROCm's libdrm: ${MORI_SYSDEPS_LIBDIR}")
+endif()
+
 # Application sources are compiled once (PIC) into an OBJECT library, shared by:
 #   * mori_application (SHARED)         — the usual dependency for shmem/io/ops/…
 #   * mori_application_static (STATIC)  — absorbed whole into libmori_cco.so so
