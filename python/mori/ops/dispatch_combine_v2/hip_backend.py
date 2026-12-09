@@ -592,13 +592,10 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 cfg.schedule = tuple(
                     (e, db, dw, comb_b, comb_w) for (e, db, dw, _, _) in cfg.schedule
                 )
-        self._schedule = tuning.resolve_schedule(
-            cfg, cu_count=self._multi_processor_count
+        self._set_bands(
+            tuning.resolve_band_schedules(cfg, cu_count=self._multi_processor_count)
         )
-        self._ll_schedule = tuning.resolve_ll_schedule(
-            cfg, cu_count=self._multi_processor_count
-        )
-        rows = self._schedule + self._ll_schedule
+        rows = self._band_rows()
         if cfg.rank == 0 and not cfg.async_ll and logger.isEnabledFor(logging.INFO):
             logger.info("%s", tuning.describe_schedule(cfg, rows))
         self._dispatch_specs = tuple(dict.fromkeys(row.dispatch for row in rows))
@@ -993,6 +990,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             plan.bind(**static_args)
 
     def _internode_unsupported(self, cfg) -> tuple[str, ...]:
+        if cfg.internode_kernel == "kiwi":
+            return ('internode_kernel="kiwi": the kiwi kernel family is not built yet',)
         bad = []
         # Checked HERE rather than where the plans are built: _build_internode_kernels
         # runs after the arena and the device communicator are taken, and its caller
@@ -1946,12 +1945,21 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
         return run
 
+    def _set_bands(self, bands):
+        """Install the per-family schedules; ``_schedule`` is the open-ended band's."""
+        self._bands = tuple(bands)
+        self._schedule = self._bands[-1].rows
+
+    def _band_rows(self):
+        """Every band's rows, the open-ended band first."""
+        return tuple(row for band in reversed(self._bands) for row in band.rows)
+
     def _reachable_schedule(self, cfg):
         """Schedule rows a launch can select: those starting below the capacity."""
         rows = []
-        for schedule in (self._schedule, self._ll_schedule):
+        for band in reversed(self._bands):
             lower = 0
-            for row in schedule:
+            for row in band.rows:
                 if lower >= cfg.max_num_inp_token_per_rank:
                     break
                 rows.append(row)
@@ -2178,11 +2186,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         run with resolve_active_qps(cfg). A set_active_qps() override replaces
         both phases' active count.
         """
-        schedule = self._schedule
-        if self._ll_schedule:
-            family = tuning.internode_kernel_family(self.cfg, max_tokens=max_tokens)
-            if family == "v2_ll":
-                schedule = self._ll_schedule
+        schedule = tuning.band_for(self._bands, max_tokens).rows
         selected = tuning.pick_bucket(schedule, num_tokens)
         override = getattr(self, "_active_qps_override", None)
         if override is None:
@@ -2217,9 +2221,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             snapshot and self.cfg.quant_type in _PUSH_QUANT_TYPES
         ):
             return split["max_tok"]
-        if getattr(self, "_ll_schedule", ()):
-            return self.cfg.internode_auto_ll_max_tokens
-        return None
+        ceilings = [
+            band.max_tokens
+            for band in getattr(self, "_bands", ())
+            if band.max_tokens is not None
+        ]
+        return max(ceilings) if ceilings else None
 
     def _wrap_internode(self, phase, group, zero_copy=None):
         """One ABI crossing for the whole pass sequence.
