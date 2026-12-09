@@ -100,3 +100,25 @@ def test_native_xio_checked_read_and_retirement(monkeypatch, error):
         owner.try_quiesce = lambda: True
         tier.close()
     assert state.closed and state.released and tier not in xio._quarantined
+
+
+def test_quiescent_xio_retries_failed_extent_release():
+    tier = xio.NativeXioTier.__new__(xio.NativeXioTier)
+    calls = []
+
+    def release():
+        calls.append("release")
+        if calls.count("release") == 1:
+            raise OSError("transient release error")
+
+    tier.fault = True
+    tier.owner = SimpleNamespace(
+        try_quiesce=lambda: True, close=lambda: calls.append("close")
+    )
+    tier.deferred = [SimpleNamespace(release=release)]
+    with pytest.raises(OSError, match="transient release"):
+        tier._close_queue()
+    assert tier in xio._quarantined and len(tier.deferred) == 1
+    tier._close_queue()
+    assert tier not in xio._quarantined and not tier.deferred
+    assert calls == ["close", "release", "release"]
