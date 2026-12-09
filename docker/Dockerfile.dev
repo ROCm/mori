@@ -69,8 +69,8 @@ RUN set -ex; \
 # 1 installs flydsl, which only the cco Python examples need.
 ARG WITH_FLYDSL=0
 # The version aiter pins, so CI runs mori against the FlyDSL it ships with.
-# mori itself also runs on 0.2.x and 0.3.x; nightly.yml's flydsl-compat job
-# builds this image with an older one to keep those paths covered.
+# mori itself also runs on 0.2.x, 0.3.x and 0.5.x; nightly.yml's flydsl-compat
+# job builds this image with each of those to keep their paths covered.
 ARG FLYDSL_VERSION=0.4.0
 RUN if [ "${WITH_FLYDSL}" = "1" ]; then pip install --no-cache-dir "flydsl==${FLYDSL_VERSION}"; fi
 
