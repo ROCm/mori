@@ -32,7 +32,6 @@
 #include <cstring>
 #include <exception>
 #include <map>
-#include <numeric>
 #include <random>
 #include <shared_mutex>
 #include <stdexcept>
@@ -392,12 +391,6 @@ constexpr int kAheadRest = 9;
 // which for keys on another node is one call to the master and one to each
 // node that holds some of them.
 constexpr size_t kRecheckBatch = 256;
-// A write at eviction that the store answers "already there" for and the node
-// holding the key does not confirm is made again this many times, this long
-// (times the attempt) apart, before the block is counted lost: 15 ms at most,
-// inside the Allocate or Fetch that evicts, and only in that case.
-constexpr int kUnconfirmedRetries = 2;
-constexpr std::chrono::milliseconds kUnconfirmedRetryGap{5};
 // Published slots the writer looks at in one round for ones that have landed,
 // and the run of ones that have not at which it stops looking.
 constexpr size_t kFreshScan = 8192;
@@ -588,6 +581,9 @@ BackingStoreOptions BackingStoreOptionsFromEnv() {
   options.recheck = EnvCount("UMBP_L1_STORE_RECHECK", 0) != 0;
   options.recheck_valid_ms = EnvCount("UMBP_L1_STORE_RECHECK_MS", options.recheck_valid_ms);
   options.recheck_at_eviction = EnvCount("UMBP_L1_STORE_RECHECK_AT_EVICTION", 1) != 0;
+  // The refresh on a deduplicated write: off unless asked for, and
+  // independent of the recheck.
+  options.refresh_on_dedup = EnvCount("UMBP_L1_STORE_REFRESH_ON_DEDUP", 0) != 0;
   return options;
 }
 
@@ -622,9 +618,7 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
         "as stored is asked about before it goes unless the store vouched for its key within {} "
         "ms (UMBP_L1_STORE_RECHECK_MS); a key the store no longer has is written again, one it "
         "has is renewed in its eviction order. Asked {}; a last copy that reaches its eviction "
-        "unasked is {} (UMBP_L1_STORE_RECHECK_AT_EVICTION={}{}). A write the store answers "
-        "\"already there\" without a copy is confirmed and renewed on the node that holds the key "
-        "before it counts as stored",
+        "unasked is {} (UMBP_L1_STORE_RECHECK_AT_EVICTION={}{})",
         store_options_.recheck_valid_ms,
         store_options_.ahead > 0
             ? "by the writer ahead, in batches"
@@ -640,6 +634,16 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
         "[L1Pool] backing store recheck: off (UMBP_L1_STORE_RECHECK=0): a key the store was "
         "given is believed stored until this process's store reports its drop");
   }
+  MORI_UMBP_INFO(
+      "[L1Pool] backing store refresh on a deduplicated write: {} "
+      "(UMBP_L1_STORE_REFRESH_ON_DEDUP={}): {}",
+      store_options_.refresh_on_dedup ? "on" : "off", store_options_.refresh_on_dedup ? 1 : 0,
+      store_options_.refresh_on_dedup
+          ? "a write the store answers \"already there\" without a copy is confirmed by the node "
+            "that holds the key, which counts the copy as just used; a key that node does not "
+            "have is copied for real in the same write"
+          : "a write the store answers \"already there\" is believed, and leaves the copy as old "
+            "in the store's eviction order as it was");
   if ((store_options_.ahead > 0 || store_options_.write_at_publish) && !store_worker_.joinable()) {
     stopping_ = false;
     store_worker_ = std::thread(&PoolManager::StoreWorker, this);
@@ -868,7 +872,7 @@ PoolManager::StoreCall PoolManager::StoreCallLocked(const Pool* pool) const {
   call.generation = pool->content_group->generation;
   call.space = pool->space_prefix + "/" + std::to_string(call.generation);
   call.threads = store_options_.threads;
-  call.recheck = store_options_.recheck;
+  call.refresh_on_dedup = store_options_.refresh_on_dedup;
   return call;
 }
 
@@ -960,9 +964,11 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
                                          const StoreCall& call, bool ahead) {
   std::vector<bool> stored(slots.size(), false);
   if (slots.empty()) return stored;
-  // Writes the store answered without a copy, by what the node that holds the
-  // key then said (the recheck).
+  // The refresh on a deduplicated write: slots the store answered for without
+  // a copy, and what became of them.
+  uint64_t deduplicated = 0;
   uint64_t refreshed = 0;
+  uint64_t rewritten = 0;
   uint64_t unconfirmed = 0;
   const auto started = std::chrono::steady_clock::now();
   // Known as in flight from before the store is asked: a drop of one of these
@@ -974,82 +980,103 @@ std::vector<bool> PoolManager::WriteBack(Pool* pool, const std::vector<StoreSlot
     BeginStoreFlight(call, flight_keys);
   }
   if (call.store != nullptr) {
-    // One Write of `slots[which]`, into `stored`. With the recheck on it is
-    // followed by the recheck's other half, for the write that copied
-    // nothing: the store had the key -- a block an engine loaded into its own
-    // slots and published is written like one never stored -- so its copy is
-    // where the load left it in the store's eviction order, and the "already
-    // there" may come from an index that is behind the node. The node that
-    // holds the key is asked: it confirms and renews the copy, or the block
-    // does not count as stored. Returns the slots left unconfirmed.
-    const auto write = [&](const std::vector<size_t>& which) {
-      std::vector<BackingStore::Block> blocks(which.size());
-      uint64_t bytes = 0;
-      for (size_t k = 0; k < which.size(); ++k) {
-        blocks[k].key = slots[which[k]].key;
-        AppendFragments(*pool, slots[which[k]].slot, &blocks[k].fragments);
-        for (const BackingStore::Fragment& fragment : blocks[k].fragments) bytes += fragment.bytes;
-      }
-      std::vector<bool> done;
-      std::vector<bool> existed;
-      {
-        Flight flight(this, ahead ? "store write" : "store write at eviction", pool->id,
-                      which.size(), bytes);
-        done =
-            StoreBlocks(call, std::move(blocks), /*write=*/true, call.recheck ? &existed : nullptr);
-      }
+    // The fragments of slots[i], as a block of the store.
+    const auto block_of = [&](size_t i, uint64_t* bytes) {
+      BackingStore::Block block;
+      block.key = slots[i].key;
+      AppendFragments(*pool, slots[i].slot, &block.fragments);
+      for (const BackingStore::Fragment& fragment : block.fragments) *bytes += fragment.bytes;
+      return block;
+    };
+    std::vector<BackingStore::Block> blocks;
+    blocks.reserve(slots.size());
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < slots.size(); ++i) blocks.push_back(block_of(i, &bytes));
+    std::vector<bool> existed;
+    {
+      Flight flight(this, ahead ? "store write" : "store write at eviction", pool->id, slots.size(),
+                    bytes);
+      stored = StoreBlocks(call, std::move(blocks), /*write=*/true,
+                           call.refresh_on_dedup ? &existed : nullptr);
+    }
+    // The refresh on a deduplicated write. The store answered "already there"
+    // and copied nothing: it had the key -- a block an engine loaded into its
+    // own slots and published is written like one never stored. Its copy is
+    // then where the load left it in the store's eviction order, and with a
+    // master the answer is the word of an index that may be behind the node.
+    // So the node that holds the key is asked, one call for the batch and no
+    // lock held: it confirms the copy and counts it as used just now, as the
+    // write would have; or it does not have the key (it dropped it and the
+    // index has not heard, another writer's put of it has not committed, or
+    // the node does not answer), and the block is copied for real, here.
+    if (call.refresh_on_dedup) {
       std::vector<std::string> keys;
-      std::vector<size_t> asked;
-      for (size_t k = 0; k < which.size(); ++k) {
-        stored[which[k]] = done[k];
-        if (!call.recheck || !done[k] || k >= existed.size() || !existed[k]) continue;
-        keys.push_back(slots[which[k]].key);
-        asked.push_back(which[k]);
+      std::vector<size_t> at;
+      for (size_t i = 0; i < slots.size(); ++i) {
+        if (!stored[i] || i >= existed.size() || !existed[i]) continue;
+        keys.push_back(slots[i].key);
+        at.push_back(i);
       }
-      std::vector<size_t> open;
-      if (keys.empty()) return open;
-      const std::vector<bool> held = AskStore(call, pool->id, keys);
-      for (size_t j = 0; j < keys.size(); ++j) {
-        if (held[j]) {
-          ++refreshed;
-        } else {
-          stored[asked[j]] = false;
-          open.push_back(asked[j]);
+      deduplicated = keys.size();
+      std::vector<size_t> missing;
+      if (!keys.empty()) {
+        const std::vector<bool> held = AskStore(call, pool->id, keys);
+        for (size_t j = 0; j < keys.size(); ++j) {
+          if (held[j]) {
+            ++refreshed;
+          } else {
+            missing.push_back(at[j]);
+          }
         }
       }
-      return open;
-    };
-    std::vector<size_t> all(slots.size());
-    std::iota(all.begin(), all.end(), size_t{0});
-    std::vector<size_t> open = write(all);
-    // An "already there" the node does not confirm is one of three things: a
-    // put of the same key by another writer, not yet committed; an index that
-    // has not heard the node dropped the key; a node that does not answer.
-    // Ahead of eviction the block simply stays unstored, and the writer
-    // offers it again. At eviction there is no later: the slot is handed out
-    // when this returns. So the write is made again, a moment on -- the other
-    // writer has committed by then, or the index has caught up and the block
-    // is copied for real -- before the block is given up as lost.
-    for (int attempt = 1; !ahead && !open.empty() && attempt <= kUnconfirmedRetries; ++attempt) {
-      std::this_thread::sleep_for(attempt * kUnconfirmedRetryGap);
-      open = write(open);
+      if (!missing.empty()) {
+        std::vector<BackingStore::Block> copies;
+        copies.reserve(missing.size());
+        uint64_t copy_bytes = 0;
+        for (size_t i : missing) copies.push_back(block_of(i, &copy_bytes));
+        std::vector<bool> copied;
+        {
+          Flight flight(this, "store write of a key the store did not have after all", pool->id,
+                        missing.size(), copy_bytes);
+          try {
+            copied = call.store->WriteCopy(call.space, copies);
+          } catch (const BackingStoreCompletionUnknown&) {
+            throw;
+          } catch (const std::exception& error) {
+            throw BackingStoreCompletionUnknown(error.what());
+          } catch (...) {
+            throw BackingStoreCompletionUnknown("store threw without a completion proof");
+          }
+        }
+        copied.resize(missing.size(), false);
+        for (size_t k = 0; k < missing.size(); ++k) {
+          if (copied[k]) {
+            ++rewritten;
+          } else {
+            stored[missing[k]] = false;
+            ++unconfirmed;
+          }
+        }
+      }
     }
-    unconfirmed = open.size();
   }
   const size_t written = static_cast<size_t>(std::count(stored.begin(), stored.end(), true));
   std::lock_guard<std::mutex> lock(mutex_);
   const uint64_t before = pool->written_back_slots + pool->written_ahead_slots;
   (ahead ? pool->written_ahead_slots : pool->written_back_slots) += written;
   pool->offered_slots += slots.size();
-  pool->refreshed_on_write_slots += refreshed;
+  pool->dedup_slots += deduplicated;
+  pool->dedup_refreshed_slots += refreshed;
+  pool->dedup_rewritten_slots += rewritten;
   if (unconfirmed != 0) {
-    const uint64_t seen = pool->unconfirmed_write_slots;
-    pool->unconfirmed_write_slots += unconfirmed;
-    if (seen < 16 || seen / 4096 != pool->unconfirmed_write_slots / 4096) {
+    const uint64_t seen = pool->dedup_unconfirmed_slots;
+    pool->dedup_unconfirmed_slots += unconfirmed;
+    if (seen < 16 || seen / 4096 != pool->dedup_unconfirmed_slots / 4096) {
       MORI_UMBP_WARN(
           "[L1Pool] the backing store answered \"already there\" for {} slots of pool={} whose "
-          "key the node holding it did not confirm ({} so far): not counted as stored{}",
-          unconfirmed, pool->id, pool->unconfirmed_write_slots,
+          "key the node holding it did not confirm and that could not be copied either ({} so "
+          "far): not counted as stored{}",
+          unconfirmed, pool->id, pool->dedup_unconfirmed_slots,
           ahead ? ", offered again" : "; evicted, so counted lost");
     }
   }
@@ -1092,15 +1119,15 @@ void PoolManager::LogStoreStatsLocked(const Pool& pool) {
       "[L1Pool] backing store pool={} published={} offered={} written_at_eviction={} "
       "written_ahead={} unstored={} loaded={} lost={} micros={} named_to_store={} "
       "store_dropped_held={} store_dropped_keys={} rechecked={} recheck_missing={} "
-      "recheck_touched={} rechecked_at_eviction={} evicted_unchecked={} refreshed_on_write={} "
-      "write_unconfirmed={}",
+      "recheck_touched={} rechecked_at_eviction={} evicted_unchecked={} dedup={} "
+      "dedup_refreshed={} dedup_rewritten={} dedup_unconfirmed={}",
       pool.id, pool.published_slots, pool.offered_slots, pool.written_back_slots,
       pool.written_ahead_slots, pool.unstored, pool.loaded_slots, pool.lost_slots, pool.tier_micros,
       pool.store_released_slots, pool.store_dropped_held_slots,
       pool.content_group == nullptr ? 0 : pool.content_group->store_dropped_keys,
       pool.rechecked_slots, pool.recheck_missing_slots, pool.recheck_touched_slots,
-      pool.rechecked_at_eviction_slots, pool.unchecked_evictions, pool.refreshed_on_write_slots,
-      pool.unconfirmed_write_slots);
+      pool.rechecked_at_eviction_slots, pool.unchecked_evictions, pool.dedup_slots,
+      pool.dedup_refreshed_slots, pool.dedup_rewritten_slots, pool.dedup_unconfirmed_slots);
 }
 
 // ------------------- the recheck before a last copy goes ------------------- //
@@ -1124,16 +1151,9 @@ void PoolManager::LogStoreStatsLocked(const Pool& pool) {
 //     for everything an Allocate or a Fetch evicts, before the slots are
 //     handed out; what the store no longer has is written there and then.
 //
-// And one case where the mark is missing rather than stale. An engine loads a
-// block into slots it holds (`FetchOptions::dst_slots`) and publishes it
-// itself, so the pools never learn that the store has it: the block is
-// written like any other, and the store answers "already there" without a
-// copy. That answer does not move the copy in the store's eviction order,
-// and may come from an index that is behind the node. So a write answered
-// without a copy is followed, in `WriteBack`, by the same question about the
-// same key: confirmed and renewed, the block counts as stored; not
-// confirmed, it does not -- it is offered again, or, the slot being evicted,
-// counted lost.
+// The same question is asked, under a switch of its own, where the mark is
+// missing rather than stale (`BackingStoreOptions::refresh_on_dedup`, in
+// `WriteBack`): of a key a write was answered "already there" for.
 //
 // What the store still has, the same call renews in its eviction order: a
 // copy that stayed in L1 was never read from the store, and would otherwise
@@ -3506,8 +3526,10 @@ std::vector<PoolStats> PoolManager::Stats() const {
     stats.store_recheck_touched_slots = pool.recheck_touched_slots;
     stats.store_rechecked_at_eviction_slots = pool.rechecked_at_eviction_slots;
     stats.store_unchecked_evictions = pool.unchecked_evictions;
-    stats.store_refreshed_on_write_slots = pool.refreshed_on_write_slots;
-    stats.store_unconfirmed_write_slots = pool.unconfirmed_write_slots;
+    stats.store_dedup_slots = pool.dedup_slots;
+    stats.store_dedup_refreshed_slots = pool.dedup_refreshed_slots;
+    stats.store_dedup_rewritten_slots = pool.dedup_rewritten_slots;
+    stats.store_dedup_unconfirmed_slots = pool.dedup_unconfirmed_slots;
     out.push_back(std::move(stats));
   }
   std::sort(out.begin(), out.end(),

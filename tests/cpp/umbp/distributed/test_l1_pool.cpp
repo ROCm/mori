@@ -1115,19 +1115,23 @@ class FakeStore final : public BackingStore {
         ++duplicate_writes;
         continue;
       }
-      std::vector<uint8_t> bytes;
-      for (const Fragment& f : block.fragments) {
-        const auto* at = static_cast<const uint8_t*>(f.address);
-        bytes.insert(bytes.end(), at, at + f.bytes);
-      }
-      objects_[name] = std::move(bytes);
-      order_.push_back(name);
-      ++written;
-      // Room for `capacity` objects: the oldest goes, as a store's eviction would.
-      while (capacity != 0 && order_.size() > capacity) {
-        objects_.erase(order_.front());
-        order_.pop_front();
-      }
+      CopyInLocked(name, block);
+    }
+    return stored;
+  }
+
+  // The write for real of a key a Write said was there and a Recheck said was
+  // not: copied whatever the index (`Phantoms`) says.
+  std::vector<bool> WriteCopy(const std::string& space, const std::vector<Block>& blocks) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++copy_calls;
+    std::vector<bool> stored(blocks.size(), false);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      const Block& block = blocks[i];
+      if (refuse_writes || refuse_copies || !InsideMemoryLocked(block)) continue;
+      const std::string name = space + '\n' + block.key;
+      stored[i] = true;
+      if (objects_.count(name) == 0) CopyInLocked(name, block);
     }
     return stored;
   }
@@ -1283,6 +1287,8 @@ class FakeStore final : public BackingStore {
   size_t largest_recheck = 0;
   bool failing_recheck = false;
   std::atomic<int> duplicate_writes{0};  // blocks a Write answered for without a copy
+  std::atomic<int> copy_calls{0};        // WriteCopy calls
+  bool refuse_copies = false;            // WriteCopy takes nothing (no room on this node)
   bool renew_on_read = false;            // a read moves the object last in `Order`
   // Keys a Write answers "already there" for though the store does not hold
   // them: the word of a master's index that has not heard of a drop.
@@ -1294,6 +1300,23 @@ class FakeStore final : public BackingStore {
   std::function<void()> after_recheck;  // once Recheck has its answer
 
  private:
+  // The block's bytes become the object `name`, the newest the store holds.
+  void CopyInLocked(const std::string& name, const Block& block) {
+    std::vector<uint8_t> bytes;
+    for (const Fragment& f : block.fragments) {
+      const auto* at = static_cast<const uint8_t*>(f.address);
+      bytes.insert(bytes.end(), at, at + f.bytes);
+    }
+    objects_[name] = std::move(bytes);
+    order_.push_back(name);
+    ++written;
+    // Room for `capacity` objects: the oldest goes, as a store's eviction would.
+    while (capacity != 0 && order_.size() > capacity) {
+      objects_.erase(order_.front());
+      order_.pop_front();
+    }
+  }
+
   // Every fragment lies in memory a pool registered: the store is never
   // handed an address it was not told about.
   bool InsideMemoryLocked(const Block& block) const {
@@ -1332,6 +1355,7 @@ class L1StoreTest : public L1PoolTest {
     options.recheck = recheck;
     options.recheck_valid_ms = recheck_valid_ms;
     options.recheck_at_eviction = recheck_at_eviction;
+    options.refresh_on_dedup = refresh_on_dedup;
     options.ahead = ahead;
     options.write_at_eviction = write_at_eviction;
     options.write_at_publish = write_at_publish;
@@ -1407,6 +1431,7 @@ class L1StoreTest : public L1PoolTest {
   bool recheck = false;
   uint32_t recheck_valid_ms = 0;
   bool recheck_at_eviction = true;
+  bool refresh_on_dedup = false;  // UMBP_L1_STORE_REFRESH_ON_DEDUP
   // "a" in the store and, loaded back from it, as the last L1 copy in p1 --
   // remembered there as stored.
   void LoadBackIntoP1(const std::vector<std::string>& keys = {"a"}) {
@@ -2747,33 +2772,16 @@ TEST_F(L1StoreTest, AStoreThatCannotAnswerARecheckIsOfferedTheKeyAgain) {
   recheck = true;
   Bring();
   LoadBackIntoP1();
-  // The recheck at eviction gets no answer; the one that follows the write
-  // does.
-  store->on_recheck = [&] { store->failing_recheck = store->recheck_calls == 0; };
-  EvictAll(1);
-  store->on_recheck = nullptr;
-  const PoolStats stats = StatsOf("p1");
-  EXPECT_EQ(stats.store_recheck_missing_slots, 1u) << "not vouched for";
-  EXPECT_EQ(store->duplicate_writes, 1) << "offered again: the store, which has it, copies nothing";
-  EXPECT_EQ(store->written, 1);
-  EXPECT_EQ(stats.store_refreshed_on_write_slots, 1u) << "and is asked about what it then said";
-  EXPECT_EQ(stats.written_back_slots, 1u);
-  EXPECT_EQ(stats.lost_slots, 0u);
-  EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u);
-}
-
-TEST_F(L1StoreTest, AStoreThatNeverAnswersARecheckVouchesForNothing) {
-  recheck = true;
-  Bring();
-  LoadBackIntoP1();
   store->failing_recheck = true;
   EvictAll(1);
   const PoolStats stats = StatsOf("p1");
-  EXPECT_EQ(stats.store_recheck_missing_slots, 1u);
-  EXPECT_EQ(store->duplicate_writes, 3) << "offered again, and twice more before it is given up";
-  EXPECT_EQ(stats.store_unconfirmed_write_slots, 1u) << "its \"already there\" went unconfirmed";
-  EXPECT_EQ(stats.written_back_slots, 0u);
-  EXPECT_EQ(stats.lost_slots, 1u) << "nothing is counted as stored on a word nobody stands behind";
+  EXPECT_EQ(stats.store_recheck_missing_slots, 1u) << "not vouched for";
+  EXPECT_EQ(stats.written_back_slots, 1u) << "offered again";
+  EXPECT_EQ(store->duplicate_writes, 1) << "which a store that has the key takes as a duplicate";
+  EXPECT_EQ(store->written, 1);
+  EXPECT_EQ(stats.store_dedup_slots, 0u) << "the other switch is off: a duplicate is believed";
+  EXPECT_EQ(stats.lost_slots, 0u);
+  EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u);
 }
 
 TEST_F(L1StoreTest, AKeyTheStoreDroppedAndDoesNotTakeAgainIsCountedLost) {
@@ -2946,7 +2954,7 @@ TEST_F(L1StoreTest, NoLastCopyIsEvictedUnwrittenOnAStaleMarkHoweverTheStoreDrops
       << "a last copy was evicted unwritten, and uncounted, on a stale mark";
 }
 
-// ---- The recheck's other half: the write that copies nothing. ----
+// ---- The refresh on a deduplicated write (UMBP_L1_STORE_REFRESH_ON_DEDUP). ----
 //
 // An engine loads into slots it holds (`FetchOptions::dst_slots`) and
 // publishes the block itself. The pools never learn that the store has it,
@@ -2954,7 +2962,9 @@ TEST_F(L1StoreTest, NoLastCopyIsEvictedUnwrittenOnAStaleMarkHoweverTheStoreDrops
 // "already there". The store here keeps its objects in the order of their
 // last write or read, as a real one's eviction order does.
 
-TEST_F(L1StoreTest, WithTheRecheckOffAnEngineLoadedBlockKeepsItsLoadTimePlaceInTheStore) {
+TEST_F(L1StoreTest, WithTheRefreshOffAnEngineLoadedBlockKeepsItsLoadTimePlaceInTheStore) {
+  recheck = true;  // the other switch does not do this one's work
+  recheck_valid_ms = 60000;
   Bring();
   store->renew_on_read = true;
   Cache(0, {"a"}, 1);
@@ -2977,12 +2987,13 @@ TEST_F(L1StoreTest, WithTheRecheckOffAnEngineLoadedBlockKeepsItsLoadTimePlaceInT
   EXPECT_EQ(store->Order(), (std::vector<std::string>{"x", "a", "y", "z"}))
       << "the copy is as old as the load made it";
   EXPECT_EQ(store->recheck_calls, 0);
-  EXPECT_EQ(StatsOf("p1").store_refreshed_on_write_slots, 0u);
+  EXPECT_EQ(StatsOf("p1").store_dedup_slots, 0u) << "not even counted with the switch off";
+  EXPECT_EQ(StatsOf("p1").store_dedup_refreshed_slots, 0u);
   EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
 }
 
 TEST_F(L1StoreTest, AWriteAnsweredWithoutACopyRenewsTheBlockAnEngineLoaded) {
-  recheck = true;
+  refresh_on_dedup = true;
   Bring();
   store->renew_on_read = true;
   Cache(0, {"a"}, 1);
@@ -3000,18 +3011,21 @@ TEST_F(L1StoreTest, AWriteAnsweredWithoutACopyRenewsTheBlockAnEngineLoaded) {
   EXPECT_EQ(store->Order(), (std::vector<std::string>{"x", "y", "z", "a"}))
       << "its age in the store runs from when L1 let go of it, not from the load";
   const PoolStats stats = StatsOf("p1");
-  EXPECT_EQ(stats.store_refreshed_on_write_slots, 1u);
-  EXPECT_EQ(stats.store_unconfirmed_write_slots, 0u);
+  EXPECT_EQ(stats.store_dedup_slots, 1u);
+  EXPECT_EQ(stats.store_dedup_refreshed_slots, 1u);
+  EXPECT_EQ(stats.store_dedup_rewritten_slots, 0u);
+  EXPECT_EQ(stats.store_dedup_unconfirmed_slots, 0u);
   EXPECT_EQ(stats.store_rechecked_slots, 0u)
-      << "not the first half's doing: the block was never remembered as stored";
-  EXPECT_EQ(store->recheck_calls, 1);
+      << "not the recheck's doing: the block was never remembered as stored";
+  EXPECT_EQ(store->recheck_calls, 1) << "one call for the batch";
   EXPECT_EQ(store->Touched(), (std::vector<std::string>{"a"}));
-  EXPECT_EQ(store->lookups, lookups) << "asked by the recheck, not by a lookup that may lease";
+  EXPECT_EQ(store->lookups, lookups) << "asked without a lookup, which may lease";
   EXPECT_EQ(store->written, written) << "still nothing copied";
+  EXPECT_EQ(store->copy_calls, 0);
   EXPECT_EQ(stats.written_back_slots, 1u);
   EXPECT_EQ(stats.lost_slots, 0u);
   // What p0 wrote in the same steps was copied: nothing to confirm there.
-  EXPECT_EQ(StatsOf("p0").store_refreshed_on_write_slots, 0u);
+  EXPECT_EQ(StatsOf("p0").store_dedup_slots, 0u);
   EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
   FetchResult fetched = manager->Fetch("p0", {"a"});
   ASSERT_EQ(fetched.slots.size(), 1u);
@@ -3019,8 +3033,7 @@ TEST_F(L1StoreTest, AWriteAnsweredWithoutACopyRenewsTheBlockAnEngineLoaded) {
 }
 
 TEST_F(L1StoreTest, TheWriterAheadRenewsAnEngineLoadedBlockAndTheEvictionAsksNothing) {
-  recheck = true;
-  recheck_valid_ms = 60000;
+  refresh_on_dedup = true;
   Bring(/*ahead=*/1.0);
   Cache(0, {"a"}, 1);
   EvictAll(0);
@@ -3028,82 +3041,123 @@ TEST_F(L1StoreTest, TheWriterAheadRenewsAnEngineLoadedBlockAndTheEvictionAsksNot
   const int written = store->written;
   EngineLoads(1, {"a"});
   // Unstored as far as the pools know, so the writer ahead offers it.
-  ASSERT_TRUE(Eventually([&] { return StatsOf("p1").store_refreshed_on_write_slots == 1; }));
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p1").store_dedup_refreshed_slots == 1; }));
   EXPECT_EQ(StatsOf("p1").unstored_slots, 0u);
   EXPECT_EQ(StatsOf("p1").written_ahead_slots, 1u);
   EXPECT_EQ(store->written, written);
   EXPECT_EQ(store->Touched(), (std::vector<std::string>{"a"}));
   const int asked = store->recheck_calls;
   EvictAll(1);
-  EXPECT_EQ(store->recheck_calls, asked) << "confirmed a moment ago: the eviction does not ask";
+  EXPECT_EQ(store->recheck_calls, asked) << "stored now: the eviction has nothing to write or ask";
   EXPECT_EQ(StatsOf("p1").written_back_slots, 0u);
   EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
   EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u);
 }
 
 // "Already there", on the word of an index that has not heard that the node
-// dropped the key. With the recheck off the block is counted as stored and is
-// gone; with it on, the node is asked, and the block is counted lost at its
-// eviction, or kept unstored and written for real once the index catches up.
-TEST_F(L1StoreTest, AnAlreadyThereTheNodeDoesNotConfirmIsNotCountedAsStored) {
-  Bring();  // the recheck off
+// dropped the key. With the switch off the block is marked stored and is
+// gone, unseen.
+TEST_F(L1StoreTest, WithTheRefreshOffAnAlreadyThereTheNodeDoesNotHaveLosesTheBlockUnseen) {
+  recheck = true;  // the other switch does not do this one's work
+  recheck_valid_ms = 60000;
+  Bring();
   Cache(1, {"a"}, 1);
   store->Phantoms({"a"});
   EvictAll(1);
   EXPECT_EQ(StatsOf("p1").written_back_slots, 1u) << "believed";
   EXPECT_EQ(StatsOf("p1").lost_slots, 0u) << "and so lost unseen";
+  EXPECT_EQ(store->recheck_calls, 0);
+  EXPECT_EQ(store->copy_calls, 0);
+  EXPECT_TRUE(store->Object("a").empty());
   EXPECT_TRUE(manager->Fetch("p0", {"a"}).slots.empty());
+}
 
-  recheck = true;
+// With it on the node is asked, does not have the key, and the block is
+// copied for real in the same write-back: at eviction, and ahead of it.
+TEST_F(L1StoreTest, AnAlreadyThereTheNodeDoesNotHaveIsWrittenForReal) {
+  refresh_on_dedup = true;
   Bring();
-  Cache(1, {"a"}, 1);
+  Cache(1, {"a", "b"}, 1);
   store->Phantoms({"a"});
-  EvictAll(1);
-  EXPECT_EQ(StatsOf("p1").store_unconfirmed_write_slots, 1u);
-  EXPECT_EQ(StatsOf("p1").store_refreshed_on_write_slots, 0u);
-  EXPECT_EQ(StatsOf("p1").written_back_slots, 0u);
-  EXPECT_EQ(StatsOf("p1").lost_slots, 1u) << "lost, and counted";
+  EvictAll(1);  // "a": said to be there, and is not; "b": never stored
+  PoolStats stats = StatsOf("p1");
+  EXPECT_EQ(stats.store_dedup_slots, 1u);
+  EXPECT_EQ(stats.store_dedup_refreshed_slots, 0u);
+  EXPECT_EQ(stats.store_dedup_rewritten_slots, 1u);
+  EXPECT_EQ(stats.store_dedup_unconfirmed_slots, 0u);
+  EXPECT_EQ(store->Rechecked(), (std::vector<std::string>{"a"})) << "only the duplicate is asked";
+  EXPECT_EQ(store->write_calls, 1);
+  EXPECT_EQ(store->copy_calls, 1);
+  EXPECT_EQ(store->written, 2);
+  EXPECT_EQ(stats.written_back_slots, 2u);
+  EXPECT_EQ(stats.lost_slots, 0u);
+  std::memset(api->bases[1], 0xEE, kBytes);  // the engine has since reused its pool
+  FetchResult fetched = manager->Fetch("p0", {"a", "b"});
+  ASSERT_EQ(fetched.slots.size(), 2u);
+  EXPECT_TRUE(Holds(0, fetched.slots[0], 1));
+  EXPECT_TRUE(Holds(0, fetched.slots[1], 2));
 
   Bring(/*ahead=*/1.0);
   store->Phantoms({"a"});
   Cache(1, {"a"}, 1);
-  ASSERT_TRUE(Eventually([&] { return StatsOf("p1").store_unconfirmed_write_slots >= 1; }));
-  EXPECT_EQ(StatsOf("p1").unstored_slots, 1u) << "not remembered as stored";
-  EXPECT_EQ(StatsOf("p1").written_ahead_slots, 0u);
-  store->Phantoms({});  // the index has caught up: the next offer is a write
   ASSERT_TRUE(Eventually([&] { return StatsOf("p1").unstored_slots == 0; }));
-  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
-  EXPECT_FALSE(store->Object("a").empty()) << "written for real";
+  stats = StatsOf("p1");
+  EXPECT_EQ(stats.store_dedup_slots, 1u);
+  EXPECT_EQ(stats.store_dedup_rewritten_slots, 1u);
+  EXPECT_EQ(stats.written_ahead_slots, 1u);
+  EXPECT_FALSE(store->Object("a").empty()) << "written for real, with the block still in L1";
   EvictAll(1);
+  EXPECT_EQ(StatsOf("p1").written_back_slots, 0u);
   EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
-  FetchResult fetched = manager->Fetch("p0", {"a"});
-  ASSERT_EQ(fetched.slots.size(), 1u);
-  EXPECT_TRUE(Holds(0, fetched.slots[0], 1));
+  EXPECT_EQ(manager->Fetch("p0", {"a"}).slots.size(), 1u);
 }
 
-// An "already there" at eviction that the node does not confirm is not given
-// up at once: it may be another writer's put that has not committed yet, or
-// an index a moment behind. The write is made again, and here it then copies.
-TEST_F(L1StoreTest, AnUnconfirmedWriteAtEvictionIsMadeAgainBeforeTheBlockIsGivenUp) {
-  recheck = true;
+// A node that does not answer has confirmed nothing: its key is copied too,
+// which a store that does have it takes as a duplicate.
+TEST_F(L1StoreTest, ADeduplicatedWriteTheNodeDoesNotAnswerForIsCopiedToo) {
+  refresh_on_dedup = true;
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  EngineLoads(1, {"a"});
+  store->failing_recheck = true;
+  const int written = store->written;
+  EvictAll(1);
+  const PoolStats stats = StatsOf("p1");
+  EXPECT_EQ(stats.store_dedup_slots, 1u);
+  EXPECT_EQ(stats.store_dedup_refreshed_slots, 0u);
+  EXPECT_EQ(stats.store_dedup_rewritten_slots, 1u);
+  EXPECT_EQ(store->copy_calls, 1);
+  EXPECT_EQ(store->written, written) << "the store had it: the copy copied nothing";
+  EXPECT_EQ(stats.written_back_slots, 1u);
+  EXPECT_EQ(stats.lost_slots, 0u);
+}
+
+// Neither confirmed nor copied (the node denies the key and this node has no
+// room for it): not counted as stored. Evicted, it is lost, and counted;
+// ahead of eviction it stays unstored and is offered again.
+TEST_F(L1StoreTest, ADeduplicatedWriteNeitherConfirmedNorCopiedIsNotCountedAsStored) {
+  refresh_on_dedup = true;
   Bring();
   Cache(1, {"a"}, 1);
   store->Phantoms({"a"});
-  // By the second write the index has caught up.
-  store->on_call = [&] {
-    if (store->write_calls >= 1) store->Phantoms({});
-  };
+  store->refuse_copies = true;
   EvictAll(1);
-  store->on_call = nullptr;
-  const PoolStats stats = StatsOf("p1");
-  EXPECT_EQ(store->write_calls, 2);
-  EXPECT_EQ(store->written, 1) << "copied on the second try";
-  EXPECT_EQ(stats.written_back_slots, 1u);
-  EXPECT_EQ(stats.store_unconfirmed_write_slots, 0u);
-  EXPECT_EQ(stats.lost_slots, 0u);
-  FetchResult fetched = manager->Fetch("p0", {"a"});
-  ASSERT_EQ(fetched.slots.size(), 1u);
-  EXPECT_TRUE(Holds(0, fetched.slots[0], 1));
+  PoolStats stats = StatsOf("p1");
+  EXPECT_EQ(stats.store_dedup_slots, 1u);
+  EXPECT_EQ(stats.store_dedup_unconfirmed_slots, 1u);
+  EXPECT_EQ(stats.store_dedup_rewritten_slots, 0u);
+  EXPECT_EQ(stats.written_back_slots, 0u);
+  EXPECT_EQ(stats.lost_slots, 1u) << "lost, and counted";
+
+  Bring(/*ahead=*/1.0);
+  store->Phantoms({"a"});
+  store->refuse_copies = true;
+  Cache(1, {"a"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("p1").store_dedup_unconfirmed_slots >= 1; }));
+  EXPECT_EQ(StatsOf("p1").unstored_slots, 1u) << "not remembered as stored";
+  EXPECT_EQ(StatsOf("p1").written_ahead_slots, 0u);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u) << "still in L1";
 }
 
 // The recheck beside owners at work and a store that drops what it likes

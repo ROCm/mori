@@ -96,6 +96,18 @@ class ClientL1BackingStore final : public l1::BackingStore {
     }
   }
 
+  std::vector<bool> WriteCopy(const std::string& space, const std::vector<Block>& blocks) override {
+    // Said to be stored, and not held by the node named: copied onto this
+    // node, which answers for itself, without asking the master again.
+    Ranges ranges(space, blocks);
+    try {
+      return client_->BatchPutRangesHere(ranges.keys, ranges.object_sizes, ranges.addresses,
+                                         ranges.sizes, ranges.offsets);
+    } catch (const TransferCompletionUnknown& error) {
+      throw l1::BackingStoreCompletionUnknown(error.what());
+    }
+  }
+
   std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
     Ranges ranges(space, blocks);
     try {

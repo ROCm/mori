@@ -1368,8 +1368,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       inner_->RemoveMemory(base);
     }
     // `existed` (which blocks the store had already) is the store's to fill:
-    // passed through, or the recheck of a write that copied nothing never
-    // happens.
+    // passed through, or the refresh on a deduplicated write
+    // (UMBP_L1_STORE_REFRESH_ON_DEDUP) never happens.
     std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks,
                             std::vector<bool>* existed) override {
       Stage stage(this, kWrite);
@@ -1380,6 +1380,16 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         return std::vector<bool>(blocks.size(), false);
       }
       return inner_->Write(space, blocks, existed);
+    }
+    // The write for real of a key the store said it had and the node named
+    // did not: a write like the one above, and locked as one.
+    std::vector<bool> WriteCopy(const std::string& space,
+                                const std::vector<Block>& blocks) override {
+      Stage stage(this, kWrite);
+      DataPathLock lock(server_->client_mu_, server_->WriteLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) return std::vector<bool>(blocks.size(), false);
+      return inner_->WriteCopy(space, blocks);
     }
     std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
       Stage stage(this, kRead);

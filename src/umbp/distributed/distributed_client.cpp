@@ -325,6 +325,22 @@ std::vector<bool> DistributedClient::BatchPutRangesNotingDuplicates(
       pool_client_->BatchPutRanges(keys, object_sizes, src_ptrs, sizes, dst_offsets, duplicates));
 }
 
+std::vector<bool> DistributedClient::BatchPutRangesHere(
+    const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+    const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& dst_offsets) {
+  if (closing_) return std::vector<bool>(keys.size(), false);
+  auto metadata = PrepareKvMetadata(keys);
+  std::shared_lock lk(op_mutex_);
+  if (closed_ || !pool_client_) return std::vector<bool>(keys.size(), false);
+  std::vector<std::vector<const void*>> src_ptrs(srcs.size());
+  for (size_t i = 0; i < srcs.size(); ++i) {
+    src_ptrs[i].reserve(srcs[i].size());
+    for (uintptr_t ptr : srcs[i]) src_ptrs[i].push_back(reinterpret_cast<const void*>(ptr));
+  }
+  return pool_client_->BatchPutRangesHere(keys, object_sizes, src_ptrs, sizes, dst_offsets);
+}
+
 std::vector<bool> DistributedClient::BatchExists(const std::vector<std::string>& keys) const {
   SimCall call(sim_trace_.get(), "batch_exists", keys.size(), 0);
   if (closing_) return std::vector<bool>(keys.size(), false);

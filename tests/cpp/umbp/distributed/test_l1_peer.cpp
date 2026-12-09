@@ -227,6 +227,9 @@ class AlwaysHitStore final : public BackingStore {
     if (existed != nullptr) existed->assign(blocks.size(), false);
     return std::vector<bool>(blocks.size(), true);
   }
+  std::vector<bool> WriteCopy(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), true);
+  }
   std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
     ++reads;
     for (const auto& block : blocks)
@@ -1065,6 +1068,9 @@ class CallbackStore final : public BackingStore {
         written.insert(written.end(), bytes, bytes + fragment.bytes);
       }
     RunOnce(on_write);
+    return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> WriteCopy(const std::string&, const std::vector<Block>& blocks) override {
     return std::vector<bool>(blocks.size(), true);
   }
   std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {

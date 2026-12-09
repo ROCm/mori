@@ -217,6 +217,14 @@ class PoolClient {
                                    const std::vector<std::vector<size_t>>& sizes,
                                    const std::vector<std::vector<size_t>>& dst_offsets,
                                    std::vector<bool>* duplicates = nullptr);
+  // IUMBPClient::BatchPutRangesHere: the same put onto this node's medium,
+  // with no master asked -- for keys the master said were stored and the node
+  // it named did not have.
+  std::vector<bool> BatchPutRangesHere(const std::vector<std::string>& keys,
+                                       const std::vector<size_t>& object_sizes,
+                                       const std::vector<std::vector<const void*>>& srcs,
+                                       const std::vector<std::vector<size_t>>& sizes,
+                                       const std::vector<std::vector<size_t>>& dst_offsets);
 
   // Cluster-wide existence check: this node's media first, the master for the
   // rest.  No RDMA.  BatchExists is a lookup and leases what this node holds

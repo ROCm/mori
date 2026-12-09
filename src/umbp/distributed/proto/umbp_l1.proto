@@ -322,12 +322,16 @@ message PoolStats {
   uint64 store_recheck_touched_slots = 30;
   uint64 store_rechecked_at_eviction_slots = 31;
   uint64 store_unchecked_evictions = 32;
-  // The recheck's other half: slots whose write the store answered "already
-  // there" without a copy and whose key the node holding it then confirmed
-  // and renewed (a block an engine loaded and the pool wrote again); and
-  // those it did not confirm -- not counted as stored.
-  uint64 store_refreshed_on_write_slots = 33;
-  uint64 store_unconfirmed_write_slots = 34;
+  // The refresh on a deduplicated write (UMBP_L1_STORE_REFRESH_ON_DEDUP):
+  // slots whose write the store answered "already there" without a copy (a
+  // block an engine loaded and the pool wrote again); of those, the ones the
+  // node holding the key confirmed and renewed, the ones it did not have and
+  // that were copied for real, and the ones neither confirmed nor copied --
+  // not counted as stored.
+  uint64 store_dedup_slots = 33;
+  uint64 store_dedup_refreshed_slots = 34;
+  uint64 store_dedup_rewritten_slots = 35;
+  uint64 store_dedup_unconfirmed_slots = 36;
 }
 
 message StatsResponse {

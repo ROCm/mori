@@ -151,9 +151,13 @@ class L1BackingStoreTest : public ::testing::Test {
   // node that makes it, so no object's bytes ever cross -- only the control
   // calls do, which is what the recheck is. The pools, and `client`, are node
   // A; `other` is node B, whose store evicts at 95 of its 100 pages.
+  // The heartbeat interval is far longer than a test: the master hears of
+  // what a node stores and drops only when the test has that node flush (or
+  // 128 events have gathered there), which is how its index is made to lag.
   void BringTwoNodes(const l1::BackingStoreOptions& options) {
     MasterServerConfig master_config;
     master_config.listen_address = "0.0.0.0:0";
+    master_config.registry_config.heartbeat_ttl = std::chrono::seconds(3600);
     master_config.put_strategy = std::make_unique<ConfigurableRoutePutStrategy>(
         ConfigurableRoutePutStrategy::SelectAlgo::kMostAvailable,
         ConfigurableRoutePutStrategy::NodeAffinity::kLocal);
@@ -331,7 +335,9 @@ class L1BackingStoreTest : public ::testing::Test {
     return StatsOf("r0").store_dropped_held_slots + StatsOf("r1").store_dropped_held_slots;
   }
 
-  void AnEngineLoadsThenTheStoreFillsUp(bool recheck);
+  void AnEngineLoadsThenTheStoreFillsUp(bool refresh);
+  void APoolWritesWhatTheOtherNodeHolds(bool refresh);
+  void APoolWritesWhatTheMasterWronglySaysIsStored(bool refresh);
 
   std::unique_ptr<IUMBPClient> client;
   std::unique_ptr<IUMBPClient> other;  // node B's (`BringTwoNodes`)
@@ -737,9 +743,6 @@ TEST_F(L1BackingStoreTest, ARecheckAsksTheNodeThatHoldsTheCopyAndWritesAgainWhat
   // is stored already -- on node B -- and r0 remembers it as stored.
   Cache(0, {"a"}, 1);
   ASSERT_TRUE(Eventually([&] { return StatsOf("r0").unstored_slots == 0; }));
-  EXPECT_EQ(StatsOf("r0").store_refreshed_on_write_slots, 1u)
-      << "the master's \"already there\" was not confirmed by the node that holds the copy";
-  EXPECT_EQ(StatsOf("r0").store_unconfirmed_write_slots, 0u);
   // From here on the writer ahead asks node B about it, sweep after sweep.
   ASSERT_TRUE(Eventually([&] { return StatsOf("r0").store_recheck_touched_slots >= 2; }))
       << "node B was not asked, or did not answer";
@@ -793,21 +796,21 @@ TEST_F(L1BackingStoreTest, WithTheRecheckOffABlockAnotherNodeDroppedIsLostUnseen
   EXPECT_TRUE(manager->Fetch("r1", {"a"}).slots.empty());
 }
 
-// ---- The recheck's other half: the write that copies nothing. ----
+// ---- The refresh on a deduplicated write (UMBP_L1_STORE_REFRESH_ON_DEDUP). ----
 //
 // What a serving engine does: it loads a block into a slot it holds
 // (`FetchOptions::dst_slots`) and publishes it itself, so the pools do not
 // know the store has it; when the block's last L1 copy goes it is written,
 // and the store, which has the key, copies nothing. In the real store's
-// eviction order the copy is then as old as the load -- unless the recheck is
+// eviction order the copy is then as old as the load -- unless the refresh is
 // on, which renews it as the write would have.
 
 // "a" and "b" are the store's two oldest objects; r1 loads "a" as an engine
 // does, others' objects follow, and r1 then gives "a" up. Returns once the
 // store has gone over its mark and evicted its coldest.
-void L1BackingStoreTest::AnEngineLoadsThenTheStoreFillsUp(bool recheck) {
+void L1BackingStoreTest::AnEngineLoadsThenTheStoreFillsUp(bool refresh) {
   l1::BackingStoreOptions options;
-  options.recheck = recheck;
+  options.refresh_on_dedup = refresh;
   BringEvicting(options);
   Cache(0, {"a", "b"}, 1);
   EvictAll(0);  // in the store only: 6 of its 100 pages
@@ -832,8 +835,10 @@ void L1BackingStoreTest::AnEngineLoadsThenTheStoreFillsUp(bool recheck) {
   const PoolStats stats = StatsOf("r1");
   EXPECT_EQ(stats.written_back_slots, 1u);
   EXPECT_EQ(stats.lost_slots, 0u);
-  EXPECT_EQ(stats.store_refreshed_on_write_slots, recheck ? 1u : 0u);
-  EXPECT_EQ(stats.store_unconfirmed_write_slots, 0u);
+  EXPECT_EQ(stats.store_dedup_slots, refresh ? 1u : 0u);
+  EXPECT_EQ(stats.store_dedup_refreshed_slots, refresh ? 1u : 0u);
+  EXPECT_EQ(stats.store_dedup_rewritten_slots, 0u) << "nothing is copied either way";
+  EXPECT_EQ(stats.store_dedup_unconfirmed_slots, 0u);
   EXPECT_EQ(stats.store_rechecked_slots, 0u) << "the block was never remembered as stored";
   EXPECT_EQ(StatsOf("r0").lost_slots, 0u);
 
@@ -841,8 +846,8 @@ void L1BackingStoreTest::AnEngineLoadsThenTheStoreFillsUp(bool recheck) {
   ASSERT_TRUE(FillStoreUntil([&] { return !InStore("b"); }));
 }
 
-TEST_F(L1BackingStoreTest, AnEngineLoadedBlockWrittenAgainIsTheStoresFreshestWithTheRecheckOn) {
-  ASSERT_NO_FATAL_FAILURE(AnEngineLoadsThenTheStoreFillsUp(/*recheck=*/true));
+TEST_F(L1BackingStoreTest, AnEngineLoadedBlockWrittenAgainIsTheStoresFreshestWithTheRefreshOn) {
+  ASSERT_NO_FATAL_FAILURE(AnEngineLoadsThenTheStoreFillsUp(/*refresh=*/true));
   const auto has_filler = [&](int i) -> bool {
     return client->BatchContains({"filler/" + std::to_string(i)}).front();
   };
@@ -858,15 +863,122 @@ TEST_F(L1BackingStoreTest, AnEngineLoadedBlockWrittenAgainIsTheStoresFreshestWit
   EXPECT_TRUE(manager->Fetch("r0", {"a"}).slots.empty());
 }
 
-TEST_F(L1BackingStoreTest, WithTheRecheckOffAnEngineLoadedBlockKeepsTheAgeOfItsLoad) {
-  ASSERT_NO_FATAL_FAILURE(AnEngineLoadsThenTheStoreFillsUp(/*recheck=*/false));
+TEST_F(L1BackingStoreTest, WithTheRefreshOffAnEngineLoadedBlockKeepsTheAgeOfItsLoad) {
+  ASSERT_NO_FATAL_FAILURE(AnEngineLoadsThenTheStoreFillsUp(/*refresh=*/false));
   const auto has_filler = [&](int i) -> bool {
     return client->BatchContains({"filler/" + std::to_string(i)}).front();
   };
   // The same pass: "b", then "a" -- six pages, which covers the five.
   ASSERT_TRUE(Eventually([&] { return !InStore("a"); }))
-      << "not evicted with the coldest: the write renewed it without the recheck";
+      << "not evicted with the coldest: the write renewed it with the switch off";
   EXPECT_TRUE(has_filler(0)) << "an object put after its load went before it";
+}
+
+// Two nodes under a master. The copy is on node B, its oldest object; the
+// pool that writes the block is on node A. The master answers the write
+// "already exists". Returns with node B over its mark and its coldest
+// evicted.
+void L1BackingStoreTest::APoolWritesWhatTheOtherNodeHolds(bool refresh) {
+  l1::BackingStoreOptions options;
+  options.ahead = 1.0;
+  options.refresh_on_dedup = refresh;
+  BringTwoNodes(options);
+  const std::string store_key = standalone::L1StoreKey(space, "a");
+  PutOnTheOtherNode("a", 1);  // 3 pages
+  FillTheOtherNode(88);       // 91 of node B's 100 pages: under the mark
+  ASSERT_TRUE(OnTheOtherNode(store_key));
+
+  Cache(0, {"a"}, 1);  // the writer ahead offers it
+  ASSERT_TRUE(Eventually([&] { return StatsOf("r0").unstored_slots == 0; }));
+  const PoolStats stats = StatsOf("r0");
+  EXPECT_EQ(stats.written_ahead_slots, 1u);
+  EXPECT_EQ(stats.store_dedup_slots, refresh ? 1u : 0u);
+  EXPECT_EQ(stats.store_dedup_refreshed_slots, refresh ? 1u : 0u)
+      << "the node that holds the copy did not confirm the master's \"already exists\"";
+  EXPECT_EQ(stats.store_dedup_rewritten_slots, 0u) << "nothing is copied either way";
+  EXPECT_EQ(stats.lost_slots, 0u);
+  // Node A's own store was given nothing: the copy is node B's.
+  EXPECT_EQ(client->BatchTouch({store_key}), 0u);
+
+  FillTheOtherNode(5);  // over the mark: node B evicts five pages' worth of its coldest
+}
+
+TEST_F(L1BackingStoreTest, ADeduplicatedWriteIsRefreshedOnTheNodeThatHoldsTheCopy) {
+  ASSERT_NO_FATAL_FAILURE(APoolWritesWhatTheOtherNodeHolds(/*refresh=*/true));
+  const std::string store_key = standalone::L1StoreKey(space, "a");
+  ASSERT_TRUE(GoneFromTheOtherNode("filler/0")) << "node B did not evict";
+  EXPECT_TRUE(OnTheOtherNode(store_key))
+      << "node B evicted the block as its oldest object: the write did not renew it there";
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("r0").lost_slots, 0u);
+  EXPECT_EQ(client->BatchRefresh({store_key}), std::vector<bool>({true}))
+      << "L1 let go of the block and no store has it";
+}
+
+TEST_F(L1BackingStoreTest, WithTheRefreshOffADeduplicatedWriteLeavesTheOtherNodesCopyOld) {
+  ASSERT_NO_FATAL_FAILURE(APoolWritesWhatTheOtherNodeHolds(/*refresh=*/false));
+  const std::string store_key = standalone::L1StoreKey(space, "a");
+  // Node B's pass takes its oldest: "a" (three pages) and two fillers.
+  ASSERT_TRUE(GoneFromTheOtherNode(store_key))
+      << "not evicted as node B's oldest: the write renewed it with the switch off";
+  EXPECT_TRUE(OnTheOtherNode("filler/10")) << "objects put after it went before it";
+  // And node A's pool, which still counts the block as stored, loses it.
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("r0").written_back_slots, 0u);
+  EXPECT_EQ(StatsOf("r0").lost_slots, 0u) << "unseen";
+  EXPECT_EQ(client->BatchRefresh({store_key}), std::vector<bool>({false}));
+}
+
+// Two nodes, and a master whose index is behind: node B has evicted the
+// copy and the master has not heard. The master answers node A's write
+// "already exists". Returns once node A's writer ahead has offered the block.
+void L1BackingStoreTest::APoolWritesWhatTheMasterWronglySaysIsStored(bool refresh) {
+  l1::BackingStoreOptions options;
+  options.ahead = 1.0;
+  options.refresh_on_dedup = refresh;
+  BringTwoNodes(options);
+  const std::string store_key = standalone::L1StoreKey(space, "a");
+  PutOnTheOtherNode("a", 1);  // node B's oldest object, and the master knows of it
+  // Node B fills to its mark and evicts its coldest: "a", then two fillers.
+  // It tells the master nothing (and the master never heard of the fillers,
+  // so what node B says of them is its own store's word).
+  FillTheOtherNode(92);
+  ASSERT_TRUE(Eventually([&] { return !OnTheOtherNode("filler/0"); })) << "node B did not evict";
+  ASSERT_EQ(other->BatchTouch({store_key}), 0u) << "node B still holds the block";
+  ASSERT_TRUE(client->BatchContains({store_key}).front())
+      << "the master has heard of the drop: its index is not behind";
+
+  Cache(0, {"a"}, 1);
+  ASSERT_TRUE(Eventually([&] { return StatsOf("r0").unstored_slots == 0; }));
+  EXPECT_EQ(StatsOf("r0").written_ahead_slots, 1u);
+}
+
+TEST_F(L1BackingStoreTest, AnAlreadyExistsTheNodeHasDroppedIsWrittenForReal) {
+  ASSERT_NO_FATAL_FAILURE(APoolWritesWhatTheMasterWronglySaysIsStored(/*refresh=*/true));
+  const std::string store_key = standalone::L1StoreKey(space, "a");
+  const PoolStats stats = StatsOf("r0");
+  EXPECT_EQ(stats.store_dedup_slots, 1u);
+  EXPECT_EQ(stats.store_dedup_refreshed_slots, 0u);
+  EXPECT_EQ(stats.store_dedup_rewritten_slots, 1u) << "not copied onto this node";
+  EXPECT_EQ(stats.store_dedup_unconfirmed_slots, 0u);
+  EXPECT_EQ(client->BatchTouch({store_key}), 1u) << "node A's store does not hold the block";
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("r0").lost_slots, 0u);
+  FetchResult fetched = manager->Fetch("r1", {"a"});
+  ASSERT_EQ(fetched.slots.size(), 1u) << "the block is gone from L1 and from every store";
+  EXPECT_TRUE(Holds(1, fetched.slots[0], 1));
+}
+
+TEST_F(L1BackingStoreTest, WithTheRefreshOffAnAlreadyExistsTheNodeHasDroppedLosesTheBlockUnseen) {
+  ASSERT_NO_FATAL_FAILURE(APoolWritesWhatTheMasterWronglySaysIsStored(/*refresh=*/false));
+  const std::string store_key = standalone::L1StoreKey(space, "a");
+  EXPECT_EQ(StatsOf("r0").store_dedup_slots, 0u);
+  EXPECT_EQ(client->BatchTouch({store_key}), 0u) << "marked stored, and copied nowhere";
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("r0").written_back_slots, 0u);
+  EXPECT_EQ(StatsOf("r0").lost_slots, 0u) << "not even counted";
+  EXPECT_EQ(client->BatchRefresh({store_key}), std::vector<bool>({false})) << "no node has it";
+  EXPECT_TRUE(manager->Fetch("r1", {"a"}).slots.empty());
 }
 
 }  // namespace

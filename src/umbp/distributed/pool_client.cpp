@@ -4610,6 +4610,48 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
   return results;
 }
 
+std::vector<bool> PoolClient::BatchPutRangesHere(
+    const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+    const std::vector<std::vector<const void*>>& srcs,
+    const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& dst_offsets) {
+  const size_t n = keys.size();
+  std::vector<bool> results(n, false);
+  if (!initialized_ || n == 0 || object_sizes.size() != n ||
+      !RangeBatchShapeValid(n, srcs, sizes, dst_offsets)) {
+    return results;
+  }
+  // Every key goes to this node's medium, as a put does when there is no
+  // master to ask: the master is not asked here because its answer is the
+  // one being corrected.  The pool's own allocation still deduplicates, so a
+  // key this node does hold is answered for without a copy, and rightly.
+  std::vector<std::optional<RoutePutResult>> routes;
+  RouteAllPutsLocally(n, &routes);
+  std::vector<LocalRangeWriteRequest> local_writes;
+  local_writes.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    if (!RangesTileObject(object_sizes[i], sizes[i], dst_offsets[i])) {
+      MORI_UMBP_ERROR("[PoolClient] BatchPutRangesHere: ranges do not tile key='{}' size={}",
+                      keys[i], object_sizes[i]);
+      continue;
+    }
+    local_writes.push_back({i, &keys[i], object_sizes[i],
+                            MakeWriteRanges(srcs[i], sizes[i], dst_offsets[i]), routes[i]->tier,
+                            routes[i]->logical_tier});
+  }
+  double local_bytes = 0.0;
+  ExecuteLocalPutRangesBatch(local_writes, &results, &local_bytes);
+  static std::atomic<uint64_t> here_calls{0};
+  const uint64_t call = ++here_calls;
+  if (call <= 10 || call % 1000 == 0) {
+    MORI_UMBP_INFO(
+        "[PoolClient] BatchPutRangesHere call {}: {} keys the cluster was said to hold and no "
+        "node confirmed, {} stored on this node",
+        call, n, static_cast<size_t>(std::count(results.begin(), results.end(), true)));
+  }
+  return results;
+}
+
 PoolClient::BatchGetPlan PoolClient::PartitionBatchGetTargets(
     const std::vector<std::string>& keys, const std::vector<void*>& dsts,
     const std::vector<size_t>& sizes, const std::vector<std::optional<RouteGetResult>>& routes,
