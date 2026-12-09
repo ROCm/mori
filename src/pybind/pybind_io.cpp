@@ -188,6 +188,7 @@ void RegisterMoriIo(pybind11::module_& m) {
       .def_readonly("host", &mori::io::EngineDesc::host)
       .def_readonly("port", &mori::io::EngineDesc::port)
       .def_readonly("pid", &mori::io::EngineDesc::pid)
+      .def_readonly("incarnation", &mori::io::EngineDesc::incarnation)
       .def_property_readonly("backend_descs",
                              [](const mori::io::EngineDesc& d) {
                                py::dict out;

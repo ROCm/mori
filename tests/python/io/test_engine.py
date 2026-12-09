@@ -1051,8 +1051,9 @@ def test_engine_replaced_under_the_same_key_gets_the_writes():
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
 def test_engine_registered_over_by_its_replacement_gets_the_writes():
     """As above, but the new engine is registered without deregistering the old one first.
-    Its description differs (another port), so registering it resets the old engine's
-    connections and memory regions, and the writes reach the new engine."""
+    It is another incarnation, so registering it resets the old engine's connections and
+    memory regions, and the writes reach the new engine. A late deregistration of the old
+    engine leaves the new one alone."""
     initiator, old_target = create_connected_engine_pair(
         "rereg_replace", qp_per_transfer=2, post_batch_size=-1, num_worker_threads=1
     )
@@ -1076,7 +1077,7 @@ def test_engine_registered_over_by_its_replacement_gets_the_writes():
     new_tensor = torch.zeros_like(old_tensor)
     new_mem = new_target.register_torch_tensor(new_tensor)
     assert new_mem.id == old_mem.id
-    assert new_target.get_engine_desc().port != old_desc.port
+    assert new_target.get_engine_desc().incarnation != old_desc.incarnation
 
     initiator.register_remote_engine(new_target.get_engine_desc())
     assert not held.alive(), "a session to the replaced engine must be dead"
@@ -1090,6 +1091,13 @@ def test_engine_registered_over_by_its_replacement_gets_the_writes():
     assert status.Succeeded(), status.Message()
     assert not old_tensor.any(), "the write landed in the old engine's buffer"
     assert torch.equal(initiator_tensor.cpu(), new_tensor.cpu())
+
+    sess = initiator.create_session(initiator_mem, new_mem)
+    initiator.deregister_remote_engine(old_desc)
+    assert sess.alive(), "a late deregistration of the old engine reset the new one"
+    status = sess.write(0, 0, size, initiator.allocate_transfer_uid())
+    wait_status(status)
+    assert status.Succeeded(), status.Message()
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
