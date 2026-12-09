@@ -331,6 +331,8 @@ class L1BackingStoreTest : public ::testing::Test {
     return StatsOf("r0").store_dropped_held_slots + StatsOf("r1").store_dropped_held_slots;
   }
 
+  void AnEngineLoadsThenTheStoreFillsUp(bool recheck);
+
   std::unique_ptr<IUMBPClient> client;
   std::unique_ptr<IUMBPClient> other;  // node B's (`BringTwoNodes`)
   std::unique_ptr<MasterServer> master;
@@ -735,6 +737,9 @@ TEST_F(L1BackingStoreTest, ARecheckAsksTheNodeThatHoldsTheCopyAndWritesAgainWhat
   // is stored already -- on node B -- and r0 remembers it as stored.
   Cache(0, {"a"}, 1);
   ASSERT_TRUE(Eventually([&] { return StatsOf("r0").unstored_slots == 0; }));
+  EXPECT_EQ(StatsOf("r0").store_refreshed_on_write_slots, 1u)
+      << "the master's \"already there\" was not confirmed by the node that holds the copy";
+  EXPECT_EQ(StatsOf("r0").store_unconfirmed_write_slots, 0u);
   // From here on the writer ahead asks node B about it, sweep after sweep.
   ASSERT_TRUE(Eventually([&] { return StatsOf("r0").store_recheck_touched_slots >= 2; }))
       << "node B was not asked, or did not answer";
@@ -786,6 +791,82 @@ TEST_F(L1BackingStoreTest, WithTheRecheckOffABlockAnotherNodeDroppedIsLostUnseen
   EXPECT_EQ(stats.written_back_slots, 0u);
   EXPECT_EQ(stats.lost_slots, 0u) << "not even counted";
   EXPECT_TRUE(manager->Fetch("r1", {"a"}).slots.empty());
+}
+
+// ---- The recheck's other half: the write that copies nothing. ----
+//
+// What a serving engine does: it loads a block into a slot it holds
+// (`FetchOptions::dst_slots`) and publishes it itself, so the pools do not
+// know the store has it; when the block's last L1 copy goes it is written,
+// and the store, which has the key, copies nothing. In the real store's
+// eviction order the copy is then as old as the load -- unless the recheck is
+// on, which renews it as the write would have.
+
+// "a" and "b" are the store's two oldest objects; r1 loads "a" as an engine
+// does, others' objects follow, and r1 then gives "a" up. Returns once the
+// store has gone over its mark and evicted its coldest.
+void L1BackingStoreTest::AnEngineLoadsThenTheStoreFillsUp(bool recheck) {
+  l1::BackingStoreOptions options;
+  options.recheck = recheck;
+  BringEvicting(options);
+  Cache(0, {"a", "b"}, 1);
+  EvictAll(0);  // in the store only: 6 of its 100 pages
+  AllocateResult held = manager->Allocate("r1", 1);
+  ASSERT_EQ(held.slots.size(), 1u);
+  FetchOptions into;
+  into.dst_slots = held.slots;
+  ASSERT_EQ(manager->Fetch("r1", {"a"}, into).copied_slots, 1u);
+  ASSERT_TRUE(Holds(1, held.slots[0], 1));
+  ASSERT_TRUE(manager
+                  ->Apply("r1", {Op{OpKind::kPublish, held.slots[0], "a"},
+                                 Op{OpKind::kRelease, held.slots[0], ""}})
+                  .ok);
+  ASSERT_EQ(StatsOf("r1").loaded_slots, 1u);
+  ASSERT_EQ(StatsOf("r1").unstored_slots, 1u)
+      << "the pools know that the store has what an engine loaded: the premise is gone";
+  // Others' objects, after the load: 90 pages, still under the mark.
+  ASSERT_TRUE(FillStoreUntil([&] { return fillers == 84; }));
+  ASSERT_TRUE(InStore("a") && InStore("b"));
+
+  EvictAll(1);  // the last L1 copy of "a" goes: written, and the store has it
+  const PoolStats stats = StatsOf("r1");
+  EXPECT_EQ(stats.written_back_slots, 1u);
+  EXPECT_EQ(stats.lost_slots, 0u);
+  EXPECT_EQ(stats.store_refreshed_on_write_slots, recheck ? 1u : 0u);
+  EXPECT_EQ(stats.store_unconfirmed_write_slots, 0u);
+  EXPECT_EQ(stats.store_rechecked_slots, 0u) << "the block was never remembered as stored";
+  EXPECT_EQ(StatsOf("r0").lost_slots, 0u);
+
+  // Over the mark: five pages' worth of the coldest go, "b" first.
+  ASSERT_TRUE(FillStoreUntil([&] { return !InStore("b"); }));
+}
+
+TEST_F(L1BackingStoreTest, AnEngineLoadedBlockWrittenAgainIsTheStoresFreshestWithTheRecheckOn) {
+  ASSERT_NO_FATAL_FAILURE(AnEngineLoadsThenTheStoreFillsUp(/*recheck=*/true));
+  const auto has_filler = [&](int i) -> bool {
+    return client->BatchContains({"filler/" + std::to_string(i)}).front();
+  };
+  // The store's pass frees five pages: "b" and the two oldest objects put
+  // after the load.
+  ASSERT_TRUE(Eventually([&] { return !has_filler(0) && !has_filler(1); }))
+      << "objects put after the load did not go first";
+  EXPECT_TRUE(InStore("a")) << "the copy kept the age of its load: it went with the coldest";
+  // Renewed, not leased: it goes when everything older than its write has.
+  ASSERT_TRUE(FillStoreUntil([&] { return !InStore("a"); }));
+  EXPECT_FALSE(has_filler(83));
+  // And it is gone from the pools' point of view too: nothing serves it.
+  EXPECT_TRUE(manager->Fetch("r0", {"a"}).slots.empty());
+}
+
+TEST_F(L1BackingStoreTest, WithTheRecheckOffAnEngineLoadedBlockKeepsTheAgeOfItsLoad) {
+  ASSERT_NO_FATAL_FAILURE(AnEngineLoadsThenTheStoreFillsUp(/*recheck=*/false));
+  const auto has_filler = [&](int i) -> bool {
+    return client->BatchContains({"filler/" + std::to_string(i)}).front();
+  };
+  // The same pass: "b", then "a" -- six pages, which covers the five.
+  ASSERT_TRUE(Eventually([&] { return !InStore("a"); }))
+      << "not evicted with the coldest: the write renewed it without the recheck";
+  EXPECT_TRUE(has_filler(0)) << "an object put after its load went before it";
 }
 
 }  // namespace

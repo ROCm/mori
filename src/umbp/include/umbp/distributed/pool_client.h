@@ -207,11 +207,16 @@ class PoolClient {
                                    const std::vector<std::vector<void*>>& dsts,
                                    const std::vector<std::vector<size_t>>& sizes,
                                    const std::vector<std::vector<size_t>>& src_offsets);
+  // `duplicates`, when given, comes back sized like `keys`: true for a key
+  // answered true without a copy -- stored already, by the master's index or
+  // by the node asked, or being stored by another writer right now
+  // (IUMBPClient::BatchPutRangesNotingDuplicates).
   std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
                                    const std::vector<size_t>& object_sizes,
                                    const std::vector<std::vector<const void*>>& srcs,
                                    const std::vector<std::vector<size_t>>& sizes,
-                                   const std::vector<std::vector<size_t>>& dst_offsets);
+                                   const std::vector<std::vector<size_t>>& dst_offsets,
+                                   std::vector<bool>* duplicates = nullptr);
 
   // Cluster-wide existence check: this node's media first, the master for the
   // rest.  No RDMA.  BatchExists is a lookup and leases what this node holds
@@ -656,9 +661,14 @@ class PoolClient {
   // RangedPhaseSinks.  Its members are independently nullable too, and a null
   // one costs nothing -- that is what keeps this off the hot path when the
   // ranged debug switch is off.
+  //
+  // `duplicates`, when non-null, is indexed like `results` and set true for a
+  // key this node's pool answered without a copy: stored already, or another
+  // writer's put of it in flight.
   void ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteRequest>& requests,
                                   std::vector<bool>* results, double* committed_bytes = nullptr,
-                                  const RangedPhaseSinks* sinks = nullptr);
+                                  const RangedPhaseSinks* sinks = nullptr,
+                                  std::vector<bool>* duplicates = nullptr);
   // After a successful remote DRAM fetch, if cache_remote_fetches is enabled and
   // the admission gate admits the block, enqueue it for asynchronous install into
   // this node's local DRAM tier (see ReCacheWorkerLoop). The install (DRAM

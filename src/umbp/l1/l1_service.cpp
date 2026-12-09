@@ -255,6 +255,8 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
       out->set_store_recheck_touched_slots(stats.store_recheck_touched_slots);
       out->set_store_rechecked_at_eviction_slots(stats.store_rechecked_at_eviction_slots);
       out->set_store_unchecked_evictions(stats.store_unchecked_evictions);
+      out->set_store_refreshed_on_write_slots(stats.store_refreshed_on_write_slots);
+      out->set_store_unconfirmed_write_slots(stats.store_unconfirmed_write_slots);
     }
     return grpc::Status::OK;
   }
@@ -686,6 +688,8 @@ Status L1Client::Stats(std::vector<PoolStats>* out) {
     stats.store_recheck_touched_slots = in.store_recheck_touched_slots();
     stats.store_rechecked_at_eviction_slots = in.store_rechecked_at_eviction_slots();
     stats.store_unchecked_evictions = in.store_unchecked_evictions();
+    stats.store_refreshed_on_write_slots = in.store_refreshed_on_write_slots();
+    stats.store_unconfirmed_write_slots = in.store_unconfirmed_write_slots();
     out->push_back(std::move(stats));
   }
   return Status{};

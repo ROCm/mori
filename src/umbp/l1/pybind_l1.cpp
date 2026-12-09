@@ -276,6 +276,8 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           d["store_recheck_touched_slots"] = stats.store_recheck_touched_slots;
           d["store_rechecked_at_eviction_slots"] = stats.store_rechecked_at_eviction_slots;
           d["store_unchecked_evictions"] = stats.store_unchecked_evictions;
+          d["store_refreshed_on_write_slots"] = stats.store_refreshed_on_write_slots;
+          d["store_unconfirmed_write_slots"] = stats.store_unconfirmed_write_slots;
           out.append(std::move(d));
         }
         return out;

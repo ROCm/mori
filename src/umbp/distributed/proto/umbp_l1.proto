@@ -322,6 +322,12 @@ message PoolStats {
   uint64 store_recheck_touched_slots = 30;
   uint64 store_rechecked_at_eviction_slots = 31;
   uint64 store_unchecked_evictions = 32;
+  // The recheck's other half: slots whose write the store answered "already
+  // there" without a copy and whose key the node holding it then confirmed
+  // and renewed (a block an engine loaded and the pool wrote again); and
+  // those it did not confirm -- not counted as stored.
+  uint64 store_refreshed_on_write_slots = 33;
+  uint64 store_unconfirmed_write_slots = 34;
 }
 
 message StatsResponse {

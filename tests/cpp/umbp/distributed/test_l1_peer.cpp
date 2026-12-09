@@ -222,7 +222,9 @@ class AlwaysHitStore final : public BackingStore {
     return !refuse_memory;
   }
   void RemoveMemory(void*) override {}
-  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks,
+                          std::vector<bool>* existed) override {
+    if (existed != nullptr) existed->assign(blocks.size(), false);
     return std::vector<bool>(blocks.size(), true);
   }
   std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
@@ -1054,7 +1056,9 @@ class CallbackStore final : public BackingStore {
     return true;
   }
   void RemoveMemory(void*) override {}
-  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks,
+                          std::vector<bool>* existed) override {
+    if (existed != nullptr) existed->assign(blocks.size(), false);
     for (const auto& block : blocks)
       for (const auto& fragment : block.fragments) {
         const auto* bytes = static_cast<const unsigned char*>(fragment.address);

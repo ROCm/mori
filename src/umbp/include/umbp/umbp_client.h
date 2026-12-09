@@ -130,6 +130,23 @@ class IUMBPClient {
                                            const std::vector<std::vector<size_t>>& sizes,
                                            const std::vector<std::vector<size_t>>& dst_offsets) = 0;
 
+  /// BatchPutRanges that also says which keys it answered true for without
+  /// copying anything.  `duplicates`, when given, comes back sized like
+  /// `keys`: true where the object was stored already -- on the word of the
+  /// master's index, or of the node the key was routed to -- or where another
+  /// writer's put of the same key was in flight.  Such a put moves nothing in
+  /// any eviction order, and an index's word can be older than the copy; a
+  /// caller that needs the copy behind it asks the node (BatchRefresh).  A
+  /// client that cannot tell says false for every key.
+  virtual std::vector<bool> BatchPutRangesNotingDuplicates(
+      const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+      const std::vector<std::vector<uintptr_t>>& srcs,
+      const std::vector<std::vector<size_t>>& sizes,
+      const std::vector<std::vector<size_t>>& dst_offsets, std::vector<bool>* duplicates) {
+    if (duplicates != nullptr) duplicates->assign(keys.size(), false);
+    return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets);
+  }
+
   /// A lookup, for keys the caller means to read: whether each exists anywhere
   /// in the pool.  This node leases the keys it holds for UMBP_LOOKUP_LEASE_MS
   /// so the read that follows still finds them (see runtime-env-vars.md).

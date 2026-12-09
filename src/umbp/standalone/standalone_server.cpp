@@ -1367,12 +1367,19 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       stage.Entered();
       inner_->RemoveMemory(base);
     }
-    std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks) override {
+    // `existed` (which blocks the store had already) is the store's to fill:
+    // passed through, or the recheck of a write that copied nothing never
+    // happens.
+    std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks,
+                            std::vector<bool>* existed) override {
       Stage stage(this, kWrite);
       DataPathLock lock(server_->client_mu_, server_->WriteLocking());
       stage.Entered();
-      if (server_->shutdown_.load()) return std::vector<bool>(blocks.size(), false);
-      return inner_->Write(space, blocks);
+      if (server_->shutdown_.load()) {
+        if (existed != nullptr) existed->assign(blocks.size(), false);
+        return std::vector<bool>(blocks.size(), false);
+      }
+      return inner_->Write(space, blocks, existed);
     }
     std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
       Stage stage(this, kRead);

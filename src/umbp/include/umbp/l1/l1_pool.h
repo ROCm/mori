@@ -192,7 +192,21 @@ class BackingStore {
   virtual void RemoveMemory(void* base) = 0;
   // Store every block under (`space`, key) and return once its bytes are out
   // of the pool. result[i]: block i is stored; a key already there counts.
-  virtual std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks) = 0;
+  //
+  // `existed`, when given, comes back sized like `blocks`: existed[i] says
+  // the store answered for block i without copying anything -- the key was
+  // there already, as far as whoever answered knows (a master's index, the
+  // node itself), or another writer is storing it right now. Such a write
+  // leaves the copy's place in the store's eviction order where it was, and
+  // its answer may be older than the copy: with the recheck on, the pools ask
+  // about those keys (`Recheck`) before they count them as stored. A store
+  // that cannot tell says false for all, which is the answer of one that
+  // copied everything. No default: see `Recheck`.
+  virtual std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks,
+                                  std::vector<bool>* existed) = 0;
+  std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks) {
+    return Write(space, blocks, nullptr);
+  }
   // Fill every block's fragments with what is stored under (`space`, key);
   // the bytes have landed when this returns. result[i]: block i was filled.
   virtual std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) = 0;
@@ -297,6 +311,17 @@ struct BackingStoreOptions {
   // is counted as used just now in the store's eviction order. The writer
   // ahead asks, in batches, for the slots it walks (`ahead` > 0). Off, a key
   // once stored is believed stored until this process's store says otherwise.
+  //
+  // The same switch covers the write that copies nothing. A block an engine
+  // loaded into slots it holds and then published is not remembered as stored
+  // (the pools never saw what the load was of), so it is written like any
+  // other -- and the store, which has the key, answers "already there". That
+  // answer leaves the copy as old in the store's eviction order as the load
+  // made it, however long L1 then kept the block. With this on, a key a write
+  // was answered for without a copy (`BackingStore::Write`'s `existed`) is
+  // asked about in the same breath: the node that holds it confirms it and
+  // counts it as used just now, or does not have it after all, and then the
+  // block does not count as stored (`store_unconfirmed_write_slots`).
   bool recheck = false;
   // How long the store's word is good for: a key it took, supplied or
   // answered for within this long is not asked about again.
@@ -469,6 +494,15 @@ struct PoolStats {
   uint64_t store_recheck_touched_slots = 0;
   uint64_t store_rechecked_at_eviction_slots = 0;
   uint64_t store_unchecked_evictions = 0;
+  // The other half of the recheck, counted apart from the keys above: slots
+  // of this pool whose write the store answered without a copy and whose key
+  // the node that holds it then confirmed and renewed -- what a block loaded
+  // by an engine and written again comes to; and those it did not confirm
+  // (not there after all, being stored by another writer just then, or a node
+  // that did not answer): not counted as stored, so offered again, or, in a
+  // write at eviction, counted in `lost_slots`.
+  uint64_t store_refreshed_on_write_slots = 0;
+  uint64_t store_unconfirmed_write_slots = 0;
 };
 
 // What the always-on stall diagnostics have seen (`PoolManager::Diagnostics`).
@@ -817,6 +851,8 @@ class PoolManager {
     uint64_t recheck_touched_slots = 0;
     uint64_t rechecked_at_eviction_slots = 0;
     uint64_t unchecked_evictions = 0;
+    uint64_t refreshed_on_write_slots = 0;
+    uint64_t unconfirmed_write_slots = 0;
     // `ReleaseToStore` leaves a pool whose walk reached its end alone until then.
     std::chrono::steady_clock::time_point release_not_before{};
     // Where `ReleaseToStore` has got to in this pool's cached slots, from the
@@ -862,6 +898,7 @@ class PoolManager {
     std::string space;
     uint64_t generation = 0;
     uint32_t threads = 1;
+    bool recheck = false;  // `BackingStoreOptions::recheck`
   };
 
   struct Group {
@@ -965,8 +1002,11 @@ class PoolManager {
   static void AppendFragments(const Pool& pool, uint32_t slot,
                               std::vector<BackingStore::Fragment>* out);
   // One Write (or Read) of `blocks`, split over `call.threads` store calls.
+  // `existed`, for a Write: which blocks the store answered for without a
+  // copy (`BackingStore::Write`).
   static std::vector<bool> StoreBlocks(const StoreCall& call,
-                                       std::vector<BackingStore::Block> blocks, bool write);
+                                       std::vector<BackingStore::Block> blocks, bool write,
+                                       std::vector<bool>* existed = nullptr);
   void StoreWorker();
   // What one round of a writer did.
   struct WriterRound {
