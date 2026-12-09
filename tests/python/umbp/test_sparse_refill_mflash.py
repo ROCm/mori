@@ -91,7 +91,10 @@ class Bridge:
 def bridge(monkeypatch):
     bridge = Bridge()
     stream = SimpleNamespace(
-        cuda_stream=4, synchronize=lambda: None, wait_stream=lambda _: None
+        cuda_stream=4,
+        synchronize=lambda: None,
+        wait_stream=lambda _: None,
+        query=lambda: True,
     )
     monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
     monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
@@ -135,3 +138,48 @@ def test_single_link_serialization_and_failure(bridge, name):
     finally:
         store.close()
     assert bridge.closed and tier.descriptors is None
+
+
+def test_failed_teardown_quarantines_once_and_retries(bridge):
+    from mori.umbp_sparse.mflash import _quarantined
+
+    tier = MFlashTier("xio", "cpu", block_count=2, provider="test_refill_owner:provide")
+
+    def unavailable():
+        raise OSError("still active")
+
+    tier.link.close = unavailable
+    for _ in range(2):
+        with pytest.raises(OSError, match="still active"):
+            tier.close()
+    assert _quarantined.count(tier) == 1
+    tier.link.close = bridge.close
+    tier.close()
+    assert bridge.closed and tier not in _quarantined
+
+
+def test_stalled_completion_retains_live_dma_until_stream_settles(bridge):
+    from mori.umbp_sparse.mflash import _quarantined
+
+    tier = MFlashTier(
+        "mflashkv",
+        "cpu",
+        block_count=2,
+        provider="test_refill_owner:provide",
+        timeout=0.001,
+    )
+    store = SparseRefill(tier, PAGE)
+    host = torch.ones((1, PAGE), dtype=torch.uint8)
+    dst = torch.zeros_like(host)
+    store.publish(0, [0], {1: host})
+    host.fill_(7)
+    store.submit(1, ((0,), (0,)), host, dst)
+    tier.stream.query = lambda: False
+    store.finish(1)
+    assert (dst == 7).all() and tier.descriptors is not None
+    with pytest.raises(TimeoutError):
+        store.close()
+    assert tier in _quarantined and not bridge.closed
+    tier.stream.query = lambda: True
+    store.close()
+    assert tier not in _quarantined and bridge.closed

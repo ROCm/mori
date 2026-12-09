@@ -80,6 +80,7 @@ class SparseRefill:
         self.directory = {}
         self.owners = {}
         self.pending = {}
+        self.cancelled_layers = set()
 
     def publish(self, owner, host_rows, layers):
         rows = tuple(host_rows)
@@ -129,6 +130,7 @@ class SparseRefill:
     def submit(self, layer, plan, host, destination):
         if layer in self.pending:
             raise RuntimeError("previous refill for layer is still pending")
+        self.cancelled_layers.discard(layer)
         src, dst = plan
         host = _rows(host, self.width)
         destination = _rows(destination, self.width)
@@ -195,6 +197,9 @@ class SparseRefill:
         return None if failed else results
 
     def finish(self, layer):
+        if layer in self.cancelled_layers:
+            self.cancelled_layers.remove(layer)
+            return
         src, dst, host, destination, reads = self.pending.pop(layer)
         results = self._join(reads)
         if not src:
@@ -207,6 +212,9 @@ class SparseRefill:
         covered = set()
         if results is not None:
             for read, data in zip(reads, results):
+                if not data.is_cuda and destination.is_cuda:
+                    # One transfer per completed batch, including crossing-page rows.
+                    data = data.to(destination.device, non_blocking=True)
                 if data.is_cuda:
                     # The backend allocated this tensor on its I/O stream. The
                     # allocator must also observe the last read on this stream.
@@ -228,14 +236,44 @@ class SparseRefill:
         for _, _, _, _, reads in self.pending.values():
             self._join(reads)
         self.pending.clear()
+        self.cancelled_layers.clear()
 
-    def release(self, owner):
-        self.drain()
-        entries, segments = self.owners.pop(owner, ((), ()))
+    def release(self, owner, host_rows=()):
+        # The engine also supplies its live decode-tail rows before recycling.
+        entries, segments = self.owners.get(owner, ((), ()))
+        if self.pending:
+            recycled = {row for _, row in entries}
+            recycled.update(
+                host_rows.tolist() if isinstance(host_rows, torch.Tensor) else host_rows
+            )
+            for layer, (src, dst, host, destination, reads) in tuple(
+                self.pending.items()
+            ):
+                if recycled.isdisjoint(src):
+                    continue
+                self._join(reads)
+                del self.pending[layer]
+                keep = [i for i, row in enumerate(src) if row not in recycled]
+                if keep:
+                    # Cancellation is uncommon. Reissue the surviving rows using
+                    # their original slots and preserve the layer's finish ticket.
+                    self.submit(
+                        layer,
+                        (tuple(src[i] for i in keep), tuple(dst[i] for i in keep)),
+                        host,
+                        destination,
+                    )
+                else:
+                    self.cancelled_layers.add(layer)
         for key in entries:
-            del self.directory[key]
-        for segment in segments:
-            segment.close()
+            self.directory.pop(key, None)
+        for i, segment in enumerate(segments):
+            try:
+                segment.close()
+            except BaseException:
+                self.owners[owner] = ((), segments[i:])
+                raise
+        self.owners.pop(owner, None)
 
     def close(self):
         self.drain()

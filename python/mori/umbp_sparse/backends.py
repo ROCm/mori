@@ -21,8 +21,10 @@
 # SOFTWARE.
 """Sealed page sources for the eager HiSparse adapter."""
 
+import math
 import os
 import tempfile
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -34,11 +36,34 @@ from .refill import PAGE
 class FileTier:
     """One reader thread per coordinator. Each live layer owns a private, unlinked file."""
 
-    def __init__(self, directory, device=None):
+    def __init__(
+        self,
+        directory,
+        device=None,
+        *,
+        native_io=None,
+        via_cco=False,
+        direct=False,
+        timeout=5.0,
+    ):
         self.directory = directory
         self.device = device
         self.read_gpu = None
-        if device is not None:
+        self.direct = direct
+        self.reader = None
+        self.timed_out = False
+        self.timeout = timeout
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("storage timeout must be finite and positive")
+        if native_io is not None:
+            from mori.cpp import SparseFileReader
+
+            if native_io not in ("posix", "io_uring"):
+                raise ValueError("storage reader must be posix or io_uring")
+            with torch.cuda.device(device):
+                self.reader = SparseFileReader(via_cco, native_io == "io_uring")
+        elif device is not None:
+            self.direct = True
             from mori.cpp import umbp_hipfile_available, umbp_read_hipfile_pages
 
             if not umbp_hipfile_available():
@@ -49,6 +74,8 @@ class FileTier:
         )
 
     def seal(self, data):
+        if self.timed_out:
+            raise OSError("hipFile worker timed out")
         # Ownership passes to the segment after the write completes.
         f = tempfile.TemporaryFile(dir=self.directory)  # noqa: SIM115
         try:
@@ -61,7 +88,8 @@ class FileTier:
             raise
 
     def close(self):
-        self.worker.shutdown(wait=True)
+        self.worker.shutdown(wait=not self.timed_out, cancel_futures=self.timed_out)
+        self.reader = None
 
 
 class _FileSegment:
@@ -70,29 +98,48 @@ class _FileSegment:
         self.file = file
         self.size = size
         self.direct_fd = None
-        if tier.read_gpu is not None:
+        if tier.direct:
             self.direct_fd = os.open(
                 f"/proc/self/fd/{file.fileno()}", os.O_RDONLY | os.O_DIRECT
             )
 
     def submit(self, pages):
-        return self.tier.worker.submit(self._read, pages).result
+        if self.tier.read_gpu is None:
+            return self.tier.worker.submit(self._read, pages).result
+        if self.tier.timed_out:
+            raise OSError("hipFile worker timed out")
+        # A timed-out native call still owns its fd and scratch until it returns.
+        fd = os.dup(self.direct_fd)
+        deadline = time.monotonic() + self.tier.timeout
+        try:
+            future = self.tier.worker.submit(self._read_gpu, pages, fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        future.add_done_callback(lambda _: os.close(fd))
+
+        def finish():
+            try:
+                return future.result(timeout=max(0, deadline - time.monotonic()))
+            except TimeoutError:
+                self.tier.timed_out = True
+                raise
+
+        return finish
 
     def _read(self, pages):
-        if self.direct_fd is not None:
+        if self.tier.reader is not None:
             with torch.cuda.device(self.tier.device):
-                # The external DMA engine requires a page-aligned destination.
-                allocation = torch.empty(
-                    len(pages) * PAGE + PAGE - 1,
-                    dtype=torch.uint8,
-                    device=self.tier.device,
+                # O_DIRECT also requires an aligned userspace buffer.
+                size = len(pages) * PAGE
+                backing = torch.empty(
+                    size + PAGE - 1, dtype=torch.uint8, device="cpu", pin_memory=True
                 )
-                offset = -allocation.data_ptr() % PAGE
-                data = allocation.narrow(0, offset, len(pages) * PAGE).view(-1, PAGE)
-                torch.cuda.current_stream().synchronize()
-                self.tier.read_gpu(
-                    self.direct_fd, self.size, pages, data.data_ptr(), data.device.index
+                data = backing.narrow(0, -backing.data_ptr() % PAGE, size).view(
+                    -1, PAGE
                 )
+                fd = self.file.fileno() if self.direct_fd is None else self.direct_fd
+                self.tier.reader.read(fd, self.size, pages, data.numpy())
                 return data
         data = torch.empty((len(pages), PAGE), dtype=torch.uint8, device="cpu")
         for i, page in enumerate(pages):
@@ -100,6 +147,20 @@ class _FileSegment:
             if self.file.readinto(memoryview(data[i].numpy())) != PAGE:
                 raise OSError(f"short KV page read at {page}")
         return data
+
+    def _read_gpu(self, pages, fd):
+        with torch.cuda.device(self.tier.device):
+            # The external DMA engine requires a page-aligned destination.
+            allocation = torch.empty(
+                len(pages) * PAGE + PAGE - 1,
+                dtype=torch.uint8,
+                device=self.tier.device,
+            )
+            offset = -allocation.data_ptr() % PAGE
+            data = allocation.narrow(0, offset, len(pages) * PAGE).view(-1, PAGE)
+            torch.cuda.current_stream().synchronize()
+            self.tier.read_gpu(fd, self.size, pages, data.data_ptr(), data.device.index)
+            return data
 
     def close(self):
         if self.direct_fd is not None:
@@ -238,17 +299,45 @@ class _WindowSegment:
 def make_tier(config, device):
     options = dict(config)
     name = options.pop("backend")
-    if name in ("hipfile", "xio-native", "mflashkv", "xio", "cco"):
+    if name in (
+        "hipfile",
+        "xio-native",
+        "mflashkv",
+        "xio",
+        "cco",
+        "cco-proxy",
+        "io_uring",
+        "posix",
+    ):
         device = torch.device(device)
         if device.type == "cuda" and device.index is None:
             # Worker threads start with their own HIP current device.
             device = torch.device("cuda", torch.cuda.current_device())
-    if name == "file":
-        return FileTier(**options)
-    if name == "hipfile":
+    if name == "file" and set(options) == {"directory"}:
+        return FileTier(options["directory"])
+    if name in ("posix", "io_uring", "cco-proxy"):
+        directory = options.pop("directory")
+        direct = options.pop("direct", False)
+        io = options.pop("io", "posix") if name == "cco-proxy" else name
+        if options or not isinstance(direct, bool):
+            raise ValueError(f"invalid {name} options")
+        return FileTier(
+            directory, device, native_io=io, via_cco=name == "cco-proxy", direct=direct
+        )
+    if (
+        name == "hipfile"
+        and "directory" in options
+        and options.keys() <= {"directory", "timeout"}
+    ):
         return FileTier(**options, device=device)
     if name == "cco" and not options:
         return CcoTier(device)
+    if name == "spdk":
+        from mori.cpp import SparseSpdkStore
+
+        from .spdk import SpdkTier
+
+        return SpdkTier(SparseSpdkStore(**options))
     if name == "umbp" and not options:
         from mori.umbp import UMBPClient, UMBPConfig
 

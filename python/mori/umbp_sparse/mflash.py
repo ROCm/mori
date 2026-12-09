@@ -22,6 +22,7 @@
 """Two-phase MFlashKV HIP reads over a provisioned, exclusive namespace range."""
 
 import importlib
+import math
 import os
 import time
 from pathlib import Path
@@ -51,6 +52,7 @@ class MFlashTier:
         exchange_directory=None,
         hca=None,
         connect_timeout=30,
+        timeout=5.0,
     ):
         import mori_mflashkv_hip as bridge
 
@@ -58,6 +60,9 @@ class MFlashTier:
             raise ValueError(
                 "the granted block range and scratch capacity must be positive"
             )
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("MFlashKV completion timeout must be finite and positive")
+        self.timeout = timeout
         self.bridge = bridge
         self.direct = name == "xio"
         self.device = torch.device(device)
@@ -200,13 +205,21 @@ class MFlashTier:
                 self.active.finish()
         finally:
             try:
+                if self.fault and not self.stream.query():
+                    raise TimeoutError(
+                        "MFlashKV stream is still active; retaining registration"
+                    )
                 self.link.close()
             except BaseException:
-                _quarantined.append(self)
+                self.fault = True
+                if self not in _quarantined:
+                    _quarantined.append(self)
                 raise
             self.descriptors = None
             self.active = None
             self.closed = True
+            if self in _quarantined:
+                _quarantined.remove(self)
 
 
 class _Extent:
@@ -299,6 +312,13 @@ class _Transfer:
                         t.direct, batch.data_ptr(), t.stream.cuda_stream
                     ):
                         raise OSError("MFlashKV finish failed")
+                    # The upstream RDMA drain can keep polling the NIC in a GPU
+                    # kernel. Bound the host wait without freeing active descriptors.
+                    deadline = time.monotonic() + t.timeout
+                    while not t.stream.query():
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("MFlashKV completion timed out")
+                        time.sleep(0.00005)
                     if not (status[:, 0] == t.bridge.success).all().item():
                         raise OSError("MFlashKV page completion failed")
                     if self.output is not None:

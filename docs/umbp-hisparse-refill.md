@@ -76,8 +76,9 @@ private storage before old readers finish. `finish(layer)` is called on
 the current consumer stream. The eager implementation can join the worker
 and issue the scatter directly on that stream; stream order then supplies
 the filled dependency. A new writer also observes the decode backup stream.
-`drain()` settles pending I/O without scattering. Release, destruction and
-aborted groups drain before recycling resources. If the native anchor has
+`drain()` settles pending I/O without scattering. Releasing a request joins its affected tickets and cancels its sealed and
+live-tail rows before host-slot reuse. Other requests retain their finish tickets.
+Destruction and a group-wide abort drain all tickets. If the native anchor has
 already updated LRU and a refill fails, the adapter must restore the
 reserved rows from a valid replica or invalidate the worker before retry.
 
@@ -131,6 +132,50 @@ registered window and gathers pages with the GPU-side CCO `Window.lsa_ptr`
 primitive using MORI's Triton device bitcode. This exercises
 the memory-window path and consumes GPU memory. Remote LSA, SDMA and IBGDA
 require a peer-window provider and their own completion protocol.
+
+### Host storage and CCO host proxy
+
+The following settings share the anchor submit and pre-attention finish points
+above. Each file segment belongs to one request and layer.
+
+| `umbp_refill` backend | Submit and data path | Finish and requirements |
+| --- | --- | --- |
+| `posix` | A worker calls the UMBP POSIX driver's batched pread into aligned pinned host pages. | Join the worker and copy the completed page batch to the consumer GPU before row assembly. |
+| `io_uring` | The worker queues the deduplicated 4 KiB reads through UMBP's io_uring driver with depth 128. | Check all CQEs and byte counts. Selecting io_uring requires creating a real ring. |
+| `cco-proxy` | One HIP wave posts up to 64 page IDs and their ordinals to the CCO device-to-host SPSC queue. A storage worker drains each wave, checks the descriptors, then calls the selected POSIX or io_uring driver for the batch. | Join host I/O and copy private staging to HBM before scatter. Requires a build with the CCO proxy and a gfx942/gfx950 device. |
+| `spdk` | Seal one UUID-prefixed 4 KiB object per page in an existing UMBP SPDK proxy tenant. A worker requests exactly the selected objects with `SpdkProxyTier::BatchReadIntoPtr`. | Validate each object's status, then transfer the completed host batch to HBM. Partial admission removes all keys. An interrupted eviction is retryable. |
+
+For example, set the refill config to
+`{"backend":"cco-proxy","directory":"/mnt/kv","io":"io_uring","direct":true}`.
+The default `io` for CCO is `posix`. The three native file readers take
+`"direct":true` for O_DIRECT. Their default buffered reads can hit the Linux
+page cache. The CCO transport carries control messages. The payload returns
+through host staging. Its current eager producer receives page IDs from the
+same CPU miss-plan snapshot as the other backends, so GPU queue setup and
+the extra launch are part of its measured cost. This adapter uses the CCO
+queue primitives with a storage dispatcher. The existing CCO verbs proxy
+and the rank-local `cco` HBM window serve separate use cases.
+
+Use `{"backend":"spdk","shm_name":"/umbp_spdk_proxy","tenant_id":0}` with
+the SHM name and tenant assigned by a running UMBP SPDK daemon. The client
+attaches to an existing READY channel and fails initialization if unavailable.
+Provision the daemon's bdev separately. Report its bdev type and SHM cache
+settings when comparing latency. The SPDK tier currently implements full
+object reads, hence the per-page object layout and its extra metadata cost.
+
+To reproduce an eager refill comparison, run the following from the MORI checkout:
+
+```bash
+python tests/python/umbp/bench_sparse_refill.py --directory /mnt/kv \
+  --misses 64 --iterations 200 --warmup 20 --gemms 4 --direct
+```
+
+Add `--spdk-shm NAME --spdk-tenant ID` to include a provisioned SPDK daemon.
+The benchmark interleaves backend order on identical seeded 576-byte row plans,
+clears the host replica, and checks the GPU bytes outside the measured interval.
+It reports wall-clock submit, exposed finish wait through GPU completion, and
+submit-to-ready p50/p99. The optional intervening work is a fixed count of
+1536-square bf16 GEMMs. Publish cost and model-wide decode time are separate.
 
 **Standalone XIO.** Select `xio-native` to bypass MFlashKV entirely.
 This eager reference binds the ROCm XIO
@@ -188,6 +233,13 @@ Add the resulting shared object's directory to `PYTHONPATH`.
   Use this path to grant separate resources for each distributed worker.
   `capacity_pages` bounds registered scratch (default 256). A subsequent
   submit on the same link first finishes its predecessor into private storage.
+
+For hipFile and MFlashKV, `timeout` bounds the host wait for a read or a
+transport wave (seconds, default 5). A stalled hipFile call retains its own
+fd and GPU scratch until return. A stalled MFlashKV kernel faults the link,
+retains its descriptors and rejects close while the HIP stream is active.
+The serving layer can recover from its live host copy. Device or process
+recovery remains necessary if the underlying driver never returns.
 
 The public Python entry points are `mori.umbp_sparse.SparseRefill`,
 `snapshot_plan`, and `mori.umbp_sparse.backends.make_tier`. The anchor

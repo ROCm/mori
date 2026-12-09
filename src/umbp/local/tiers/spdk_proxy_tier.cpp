@@ -574,6 +574,11 @@ uint64_t SpdkProxyTier::ChargedBytes(const std::string& /*key*/, size_t size) co
   return BlockChargedBytes(size, shm_.Header()->block_size);
 }
 
+bool SpdkProxyTier::EvictIfPresent(const std::string& key) {
+  auto rc = SubmitAndWait(RequestType::REMOVE, key, nullptr, 0, nullptr, 0);
+  return rc == ResultCode::OK || rc == ResultCode::NOT_FOUND;
+}
+
 std::pair<size_t, size_t> SpdkProxyTier::Capacity() const {
   uint64_t result_size = 0, result_aux = 0;
   auto rc = SubmitAndWait(RequestType::CAPACITY_TENANT, "", nullptr, 0, nullptr, 0, 0, &result_size,
