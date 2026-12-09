@@ -266,3 +266,67 @@ native vs refill attention output, exposed wait and decode latency at fixed
 batch size. Separate compiled adapters, emulated tests and hardware runs
 in results. Cold data in a mirror does not reduce host capacity until the
 engine can release those host slots independently of the directory.
+
+## vLLM V1 HiSparse worker interface
+
+The Model Runner V2 HiSparse runtime already resolves logical top-k into
+attention indices and a compact device miss plan. The leader resolves its
+index group once. It stages followers early only when the model and runtime
+enable group prefetch. Each layer supplies its own KV payload.
+
+| Boundary | vLLM owns | MoRI adapter action |
+| --- | --- | --- |
+| Bind and seal | `HiSparseRuntime.bind_hot_cache/bind_source_cache`, worker mirror completion and source-block lifetime | Register rank-local layer/cache-group layout and hot view. Publish immutable, generation-tagged host row ranges after their mirror copy completes. New or mutable rows use the live replica. |
+| Issue | `_resolve_and_stage_group` or `_stage_this_layer` on `group.copy_stream`, then `_swap_rows(shared_rows)` | Use selected slices of `swap_host_physical_rows`, `swap_device_physical_rows` and `swap_counts`. Submit once per participating layer after the producer event. Lease the plan or snapshot the active rows before vLLM reuses the workspace. |
+| Consume | `swap_in` calls `wait_for_staged_swap` before returning `physical_topk_indices` and optional valid counts | Finish the layer ticket in submission order on its I/O stream. Check completion or complete recovery, publish hot slots, record the ready event after the final write, and make the consumer stream wait. |
+| Recycle | Worker invalidation, preemption, request finish, reset or cache rebind | Retire the source generation and fence outstanding writes and previous attention reads before recycling the destination slots. Retain the backing segment until outstanding reads drain. |
+
+For a connectivity adapter, wrap the cache op supplied by
+`HiSparseBackend.create_cache_ops(runtime)`. Implement its five-argument
+`hisparse_gather_compact(host, hot, src, dst, counts)` using
+`snapshot_plan`, `SparseRefill.submit` and `finish` in the same copy-stream
+call. The existing layer event can then cover the actual slot writes. The
+source rows already index the host mirror. The hot destination is
+`[blocks, block_size, row_width]`. For compact slot `s`, its byte address
+is `base + (s // block_size) * block_stride_bytes + (s % block_size) * row_stride_bytes`.
+Use a writable storage view or explicit byte strides when the blocks include
+padding. Preserve the separately generated physical top-k in query order and
+the valid counts for attention. On ROCm the host pool is rank-local.
+
+For overlapping I/O, split the adapter at issue and consumption and extend
+MoRI with the following worker-side contract. These signatures describe a
+proposed interface.
+
+```python
+layer = worker.bind_layer(cache_group, layer_id, rank, host_view, hot_view, layout)
+extent = worker.publish(layer, owner_generation, host_row_ranges, source_ready)
+ticket = worker.submit(layer, device_plan, producer_stream, slot_lease)
+ready = worker.finish(ticket, consumer_stream)
+worker.retire(extent, last_use)
+```
+
+`device_plan` carries the device-resident int32 source rows, hot slots,
+per-row miss counts, valid query rows and step generation. Handle empty plans
+and graph padding on device. `layout` records row bytes, dtype/packing,
+strides, block size and rank-local device. A ticket owns staging and
+completion state per layer and step. Define backpressure for exhaustible
+links or scratch and report per-batch failures before making the slots
+visible. Backend capabilities must declare graph-capture support and whether
+reads can populate registered GPU destinations. The eager Python interface
+requires execution outside capture. The host proxy can consume a compact
+batch on its worker thread. GPU-initiated backends can build transport
+descriptors from the device plan. An MFlashKV implementation can overlap
+tickets using independently owned links/staging or a single batched submission
+covering their extents.
+
+The existing connector's `start_load_kv` and request lifecycle are suitable
+for mirror and ownership events. Decode misses become available in the
+attention runtime after the indexer. The indexer and attention kernel keep
+their current input/output contracts. The examined ROCm sparse MLA HiSparse
+path requires gfx950, a BF16 model, a supported cache dtype and the 512+64
+layout. End-to-end validation of that vLLM path requires a supported GPU.
+
+[vLLM HiSparse runtime](https://github.com/vllm-project/vllm/blob/8860e18ced8b8d5ce7b914333a7d3a6672c96904/vllm/v1/hisparse/runtime.py#L961)
+· [Index group](https://github.com/vllm-project/vllm/blob/8860e18ced8b8d5ce7b914333a7d3a6672c96904/vllm/v1/attention/backends/mla/index_group.py#L222)
+· [Attention consumer](https://github.com/vllm-project/vllm/blob/8860e18ced8b8d5ce7b914333a7d3a6672c96904/vllm/model_executor/layers/attention/sparse_mla_attention.py#L1155)
+· [ROCm eligibility](https://github.com/vllm-project/vllm/blob/8860e18ced8b8d5ce7b914333a7d3a6672c96904/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py#L797).

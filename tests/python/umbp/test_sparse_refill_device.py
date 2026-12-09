@@ -27,7 +27,49 @@ import os
 import pytest
 import torch
 from mori.umbp_sparse import SparseRefill
-from mori.umbp_sparse.backends import make_tier
+from mori.umbp_sparse.backends import FileTier, make_tier
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize(
+    ("width", "reject_launch"), [(576, False), (5003, False), (576, True)]
+)
+def test_batched_fragments_mixed_segments(tmp_path, monkeypatch, width, reject_launch):
+    rejected = []
+    if reject_launch:
+        pytest.importorskip("triton")
+        from mori.umbp_sparse import fragments
+
+        def reject(*args, **kwargs):
+            rejected.append(True)
+            raise PermissionError("test compiler cache")
+
+        monkeypatch.setattr(fragments, "_unavailable", set())
+        monkeypatch.setattr(fragments._copy_fragments, "warmup", reject)
+    host = (
+        torch.arange(64 * width, dtype=torch.int32)
+        .reshape(64, width)
+        .remainder(197)
+        .byte()
+    )
+    src = tuple(range(62, -1, -1)) + (7,)
+    slots = tuple(range(1, 2 * len(src), 2))
+    expected = torch.full((2 * len(src), width), 235, dtype=torch.uint8)
+    expected[list(slots)] = host[list(src)]
+    destination = torch.full_like(expected, 235, device="cuda")
+    store = SparseRefill(FileTier(tmp_path), width)
+    try:
+        store.publish(0, range(24), {0: host})
+        store.publish(1, range(24, 56), {0: host})
+        assert len(store.owners) == 2
+        host[:56].zero_()
+        store.submit(0, (src, slots), host, destination)
+        store.finish(0)
+        assert torch.equal(destination.cpu(), expected)
+        if reject_launch:
+            assert len(rejected) == 1
+    finally:
+        store.close()
 
 
 @pytest.mark.skipif(

@@ -25,11 +25,22 @@ import logging
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 
 import torch
 
 PAGE = 4096
 logger = logging.getLogger(__name__)
+
+
+@cache
+def _fragment_copier():
+    # A torch-only install can still use the reference copy on every backend.
+    try:
+        from .fragments import copy_fragments
+    except (ImportError, OSError, RuntimeError):
+        return None
+    return copy_fragments
 
 
 def snapshot_plan(src, dst, counts, real):
@@ -219,6 +230,16 @@ class SparseRefill:
                     # The backend allocated this tensor on its I/O stream. The
                     # allocator must also observe the last read on this stream.
                     data.record_stream(torch.cuda.current_stream(data.device))
+                if (
+                    out.is_cuda
+                    and data.device == out.device
+                    and data.is_contiguous()
+                    and len(read.fragments) >= 16
+                ):
+                    copier = _fragment_copier()
+                    if copier is not None and copier(data, out, read.fragments):
+                        covered.update(fragment[0] for fragment in read.fragments)
+                        continue
                 for row, out_offset, page, offset, size in read.fragments:
                     out[row, out_offset : out_offset + size].copy_(
                         data[page, offset : offset + size]
