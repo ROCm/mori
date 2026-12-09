@@ -401,8 +401,6 @@ class PoolClient {
   // Legacy default tier, cached from the first configured backend. Read by
   // re-cache paths that do not yet carry a PoolPolicy decision.
   TierType medium_ = TierType::DRAM;
-  // The used fraction of medium_ at which it starts evicting; see HasRoomToSpare.
-  double evict_high_watermark_ = 0.95;
 
   std::unique_ptr<PeerServiceServer> peer_service_;
 
@@ -702,9 +700,6 @@ class PoolClient {
   // arena slice is the whole object, or the peer can write straight into a slot
   // -- costs nothing on the wire, only capacity.  Every mode but off keeps it.
   bool CanInstallLocally() const;
-  // Whether `bytes` more fit in the medium without carrying it to the watermark
-  // at which it starts evicting.
-  bool HasRoomToSpare(uint64_t bytes) const;
   // Fetching the object a SECOND time in the background costs up to one extra
   // copy of it on the wire.  Only full does that, sized by the re-cache
   // admission policy.

@@ -103,8 +103,8 @@ class RangedLocalityTest : public ::testing::Test {
   // With `numa_nodes`, the medium is one buffer of `capacity` on each.
   PoolClient* MakeNode(const std::string& node_id, size_t capacity, RangedLocality locality,
                        bool locality_prefetch = true, bool single_flight = true,
-                       uint32_t single_flight_wait_ms = 30000, double evict_high = 0.95,
-                       double evict_low = 0.9, const std::vector<int>& numa_nodes = {}) {
+                       uint32_t single_flight_wait_ms = 30000,
+                       const std::vector<int>& numa_nodes = {}) {
     nodes_.push_back(std::make_unique<Node>());
     Node* node = nodes_.back().get();
     PoolClientConfig cfg;
@@ -128,8 +128,6 @@ class RangedLocalityTest : public ::testing::Test {
     cfg.ranged_locality_prefetch = locality_prefetch;
     cfg.remote_single_flight = single_flight;
     cfg.remote_single_flight_wait_ms = single_flight_wait_ms;
-    cfg.local_evict_high_watermark = evict_high;
-    cfg.local_evict_low_watermark = evict_low;
     node->client = std::make_unique<PoolClient>(std::move(cfg));
     EXPECT_TRUE(node->client->Init());
     EXPECT_TRUE(node->client->RegisterMemory(node->get_scratch.data(), node->get_scratch.size()));
@@ -146,12 +144,7 @@ class RangedLocalityTest : public ::testing::Test {
 
   // Writes the target's medium directly, so the only copy is on the target.
   void PutOnTarget(const std::string& key, const std::vector<char>& object) {
-    PutOn(target_, key, object);
-  }
-
-  // An object `node` holds for itself, written straight into its medium.
-  void PutOn(PoolClient* node, const std::string& key, const std::vector<char>& object) {
-    auto* backend = node->Backends().Get(TierType::DRAM);
+    auto* backend = target_->Backends().Get(TierType::DRAM);
     ASSERT_NE(backend, nullptr);
     auto allocated = backend->BatchAllocate({AllocateRequest{key, object.size()}}).front();
     ASSERT_EQ(allocated.outcome, AllocateOutcome::kSuccessAllocated);
@@ -425,44 +418,6 @@ TEST_F(RangedLocalityTest, OffFollowerThatStopsWaitingStillGetsItsBytes) {
   EXPECT_EQ(AvailableBytes(reader), available);
 }
 
-// Under off a leader's slot is held only while its joiners copy from it, and
-// only if the medium has room for it under its eviction watermark: without the
-// room the readers are served from the arena, each getting its bytes, and the
-// node evicts nothing for a slot it would release right after.
-TEST_F(RangedLocalityTest, OffTakesNoSlotWithoutRoom) {
-  PoolClient* reader =
-      MakeNode("locality-off-full", kReaderCapacity, RangedLocality::kOff,
-               /*locality_prefetch=*/true, /*single_flight=*/true,
-               /*single_flight_wait_ms=*/30000, /*evict_high=*/0.6, /*evict_low=*/0.5);
-  // Four of its own fill half of 16 pages; a two-page slot would make 62.5%.
-  std::vector<std::string> own;
-  for (unsigned k = 0; k < 4; ++k) {
-    own.push_back("off-full-own-" + std::to_string(k));
-    PutOn(reader, own.back(), MakeObject(90 + k));
-  }
-  const std::string key = "off-full-remote";
-  const auto object = MakeObject(99);
-  PutOnTarget(key, object);
-  Publish(reader, {key});
-
-  constexpr int kReaders = 4;
-  std::atomic<int> ready{0}, bad{0};
-  std::vector<std::thread> readers;
-  for (int r = 0; r < kReaders; ++r) {
-    readers.emplace_back([&] {
-      std::vector<char> mine;
-      ready.fetch_add(1);
-      while (ready.load() < kReaders) std::this_thread::yield();
-      if (!Read(reader, key, /*whole=*/true, &mine) || mine != object) bad.fetch_add(1);
-    });
-  }
-  for (auto& thread : readers) thread.join();
-  EXPECT_EQ(bad.load(), 0);
-  auto* medium = reader->Backends().Get(reader->Medium());
-  EXPECT_FALSE(medium->BatchContains({key}).front());
-  for (bool kept : medium->BatchContains(own)) EXPECT_TRUE(kept);
-}
-
 // A whole read's slot is on the caller's NUMA node, as the arena is: read into
 // the last GPU, the copy is in that GPU's node's buffer, though the other
 // node's is as empty.
@@ -478,8 +433,7 @@ TEST_F(RangedLocalityTest, SlotIsOnTheCallersNumaNode) {
   }
   PoolClient* reader = MakeNode("locality-numa", kReaderCapacity, RangedLocality::kFreeOnly,
                                 /*locality_prefetch=*/true, /*single_flight=*/true,
-                                /*single_flight_wait_ms=*/30000, /*evict_high=*/0.95,
-                                /*evict_low=*/0.9, {first_node, last_node});
+                                /*single_flight_wait_ms=*/30000, {first_node, last_node});
   const std::string key = "locality-numa-remote";
   const auto object = MakeObject(61);
   PutOnTarget(key, object);
