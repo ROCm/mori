@@ -30,8 +30,8 @@ _MAX_QP = 8
 
 
 def _ll_row_bytes(nbytes):
-    # A row as LL lines: 120 data bytes + an 8-byte tag per 128-byte line (LLRowBytes).
-    return (nbytes // 8 + 14) // 15 * 128
+    # A row as LL lines: 56 data bytes + an 8-byte tag per 64-byte line (LLRowBytes).
+    return (nbytes // 8 + 6) // 7 * 64
 
 
 def _agreed_num_tokens(local: int) -> int:
@@ -94,21 +94,20 @@ class SmallLLEpOp:
 
         # Symmetric buffers: every rank allocates the same sequence.
         self.send_tab = mori_shmem_create_tensor((2, T, row), torch.uint8)
-        self.rail_recv = mori_shmem_create_tensor((2, nn, T, row), torch.uint8)
         self.send_flag = mori_shmem_create_tensor((2,), torch.int64)
-        self.rail_flag = mori_shmem_create_tensor((2 * nn,), torch.int64)
         self.pos_push = mori_shmem_create_tensor((self.gpn * world_size * T,), torch.int32)
         self.comb_in = mori_shmem_create_tensor((self.max_recv, H), torch.bfloat16)
         self.ready_flag = mori_shmem_create_tensor((2,), torch.int64)
-        # RDMA payloads travel as tagged LL rows (see LLRowBytes in the kernel); the *_sig / comb_flag
-        # words only receive the signal WRITEs that keep each QP's completion accounting going.
+        # RDMA payloads travel as tagged LL rows (see LLRowBytes in the kernel) and readers poll the
+        # line tags; rail_sig / comb_flag only receive the signal WRITEs that keep each QP's
+        # completion accounting going.
         self.comb_send = mori_shmem_create_tensor((2, nn, T, ll_comb), torch.uint8)
         self.comb_recv = mori_shmem_create_tensor((2, nn, T, ll_comb), torch.uint8)
         self.comb_flag = mori_shmem_create_tensor((2 * nn * T,), torch.int64)
         self.rail_send_ll = mori_shmem_create_tensor((2, T, ll_row), torch.uint8)
         self.rail_recv_ll = mori_shmem_create_tensor((2, nn, T, ll_row), torch.uint8)
         self.rail_sig = mori_shmem_create_tensor((2 * nn * T,), torch.int64)
-        for t in (self.send_tab, self.rail_recv, self.send_flag, self.rail_flag, self.pos_push,
+        for t in (self.send_tab, self.send_flag, self.pos_push,
                   self.comb_in, self.ready_flag, self.comb_send, self.comb_recv, self.comb_flag,
                   self.rail_send_ll, self.rail_recv_ll, self.rail_sig):
             t.zero_()
@@ -125,7 +124,6 @@ class SmallLLEpOp:
         self.out = torch.zeros((T, H), dtype=torch.bfloat16, device=dev)
         self.send_cnt = torch.zeros(2 * nn * T, dtype=torch.int32, device=dev)
         self.pack_cnt = torch.zeros(2, dtype=torch.int32, device=dev)
-        self.unpack_cnt = torch.zeros(2 * nn, dtype=torch.int32, device=dev)
         self.comb_round = torch.zeros(2, dtype=torch.int32, device=dev)
         self.stage_cnt = torch.zeros(2, dtype=torch.int32, device=dev)
         self.row_list = torch.zeros(world_size * T, dtype=torch.int32, device=dev)
@@ -187,8 +185,8 @@ class SmallLLEpOp:
         b = self._blocks_per_src(n)
         self._disp.launch(
             (self.world * b,), (1024,), 0, torch.cuda.current_stream().cuda_stream,
-            self.send_tab.data_ptr(), self.rail_recv.data_ptr(), self.send_flag.data_ptr(),
-            self.rail_flag.data_ptr(), self.out_x.data_ptr(), self.out_scales.data_ptr(),
+            self.send_tab.data_ptr(), self.rail_recv_ll.data_ptr(), self.send_flag.data_ptr(),
+            self.rail_sig.data_ptr(), self.out_x.data_ptr(), self.out_scales.data_ptr(),
             self.out_ids.data_ptr(), self.out_w.data_ptr(), self.out_src.data_ptr(),
             self.pos_push.data_ptr(), self.row_cnt.data_ptr(), self.total.data_ptr(),
             self.disp_round.data_ptr(), n, self.rank, self.world, self.gpn, self.T,
@@ -196,8 +194,7 @@ class SmallLLEpOp:
             self.post_descs.data_ptr(), b,
             self.row_list.data_ptr(), self.row_ready.data_ptr(), x.data_ptr(),
             s.data_ptr() if s is not None else 0, ids.data_ptr(), w.data_ptr(), self.disp_chunk,
-            self.num_qp, self.pack_cnt.data_ptr(), self.rail_send_ll.data_ptr(),
-            self.rail_recv_ll.data_ptr(), self.rail_sig.data_ptr(), self.unpack_cnt.data_ptr())
+            self.num_qp, self.pack_cnt.data_ptr(), self.rail_send_ll.data_ptr())
         out = self.out_x.view(self.data_type).view(self.max_recv, self.H)
         out_scales = None
         if self.scale_bytes:
@@ -211,8 +208,8 @@ class SmallLLEpOp:
         self._comb_input = input.to(torch.bfloat16).contiguous()
         self._comb.launch(
             (self.n_nodes * self.T,), (1024,), 0, torch.cuda.current_stream().cuda_stream,
-            self.send_tab.data_ptr(), self.rail_recv.data_ptr(), self.send_flag.data_ptr(),
-            self.rail_flag.data_ptr(), self.pos_push.data_ptr(), self.comb_in.data_ptr(),
+            self.send_tab.data_ptr(), self.rail_recv_ll.data_ptr(), self.send_flag.data_ptr(),
+            self.pos_push.data_ptr(), self.comb_in.data_ptr(),
             self.ready_flag.data_ptr(), self.comb_send.data_ptr(), self.comb_recv.data_ptr(),
             self.comb_flag.data_ptr(), self.out.data_ptr(), self.send_cnt.data_ptr(),
             self.comb_round.data_ptr(), self.rank, self.world, self.gpn, self.T, self.H, self.K,

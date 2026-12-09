@@ -223,19 +223,21 @@ __device__ __forceinline__ void SmallPost(bool shared, SmallPostDesc& d, int pe,
   }
 }
 
-// LL128-style rows for the RDMA hops. A WRITE's payload is not guaranteed to be visible before a
-// later WRITE on the same QP (on ionic we see 128-byte lines land after the signal), so nothing
-// waits on a separate flag: each 128-byte line carries 120 bytes of data (15 8-byte units) and,
-// in its last 8 bytes, the tag (round << 32) | count, and a reader polls the tag of every line it
-// uses. Lines are read and written with system-scope 8-byte accesses.
-constexpr int kLLUnits = 15;
+// LL rows for the RDMA hops. A WRITE's payload is not guaranteed to be visible before a later
+// WRITE on the same QP (on ionic, 64-byte pieces of the payload land after the signal, and the
+// two halves of a 128-byte line can land in either order), so nothing waits on a separate flag:
+// each 64-byte line carries 56 bytes of data (7 8-byte units) and, in its last 8 bytes, the tag
+// (round << 32) | count, and a reader checks the tag of every line it uses.
+constexpr int kLLLine = 64;
+constexpr int kLLUnits = kLLLine / 8 - 1;
+constexpr int kLLLanes = kLLLine / 16;  // lanes that read one line, 16 bytes each
 
 __host__ __device__ constexpr size_t LLRowBytes(size_t bytes) {
-  return (bytes / 8 + kLLUnits - 1) / kLLUnits * 128;
+  return (bytes / 8 + kLLUnits - 1) / kLLUnits * kLLLine;
 }
 
 __device__ __forceinline__ size_t LLUnitOff(int u) {
-  return size_t(u / kLLUnits) * 128 + size_t(u % kLLUnits) * 8;
+  return size_t(u / kLLUnits) * kLLLine + size_t(u % kLLUnits) * 8;
 }
 
 // Writes `rows` rows of `bytes` (a multiple of 8) from src (row stride srcStride) as LL rows at
@@ -243,7 +245,7 @@ __device__ __forceinline__ size_t LLUnitOff(int u) {
 __device__ __forceinline__ void LLPack(uint8_t* dst, const uint8_t* src, size_t srcStride,
                                        int rows, int bytes, uint64_t tag, int i0, int n) {
   const int units = bytes / 8, lines = (units + kLLUnits - 1) / kLLUnits;
-  const size_t llRow = size_t(lines) * 128;
+  const size_t llRow = size_t(lines) * kLLLine;
   for (int i = i0; i < rows * units; i += n) {
     const int rr = i / units, u = i % units;
     *reinterpret_cast<uint64_t*>(dst + rr * llRow + LLUnitOff(u)) =
@@ -251,18 +253,83 @@ __device__ __forceinline__ void LLPack(uint8_t* dst, const uint8_t* src, size_t 
   }
   for (int i = i0; i < rows * lines; i += n) {
     const int rr = i / lines, l = i % lines;
-    *reinterpret_cast<uint64_t*>(dst + rr * llRow + size_t(l) * 128 + 120) = tag;
+    *reinterpret_cast<uint64_t*>(dst + rr * llRow + size_t(l) * kLLLine + kLLLine - 8) = tag;
   }
+}
+
+// Readers first use plain loads; a line whose tag does not match yet (not landed, or a stale
+// cached copy) is waited for with system-scope loads of its tag and then re-read after an acquire.
+// Tag and data share the 64-byte line, so a matching tag vouches for the data loaded with it.
+__device__ __noinline__ void LLWaitLine(const uint8_t* line, uint64_t tag) {
+  const uint64_t* tp = reinterpret_cast<const uint64_t*>(line + kLLLine - 8);
+  while (__hip_atomic_load(tp, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != tag) {
+  }
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 }
 
 // Unit u of an LL row, once its line carries `tag`.
 __device__ __forceinline__ uint64_t LLRead(const uint8_t* llRow, int u, uint64_t tag) {
-  const uint8_t* line = llRow + size_t(u / kLLUnits) * 128;
-  const uint64_t* tp = reinterpret_cast<const uint64_t*>(line + 120);
-  while (__hip_atomic_load(tp, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != tag) {
+  const uint8_t* line = llRow + size_t(u / kLLUnits) * kLLLine;
+  const uint64_t* up = reinterpret_cast<const uint64_t*>(line + (u % kLLUnits) * 8);
+  const uint64_t* tp = reinterpret_cast<const uint64_t*>(line + kLLLine - 8);
+  uint64_t v = *up;
+  if (*tp != tag) {
+    LLWaitLine(line, tag);
+    v = __hip_atomic_load(up, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
   }
-  return __hip_atomic_load(reinterpret_cast<const uint64_t*>(line + (u % kLLUnits) * 8),
-                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  return v;
+}
+
+// Units u and u + 1 (u even) of an LL row as 16 bytes.
+__device__ __forceinline__ uint4 LLRead2(const uint8_t* llRow, int u, uint64_t tag) {
+  if (u % kLLUnits == kLLUnits - 1) {  // the pair straddles two lines
+    const uint64_t a = LLRead(llRow, u, tag), b = LLRead(llRow, u + 1, tag);
+    return make_uint4(uint32_t(a), uint32_t(a >> 32), uint32_t(b), uint32_t(b >> 32));
+  }
+  const uint8_t* line = llRow + size_t(u / kLLUnits) * kLLLine;
+  const uint4* up = reinterpret_cast<const uint4*>(line + (u % kLLUnits) * 8);
+  uint4 v = *up;
+  if (*reinterpret_cast<const uint64_t*>(line + kLLLine - 8) != tag) {
+    LLWaitLine(line, tag);
+    const uint64_t* q = reinterpret_cast<const uint64_t*>(up);
+    const uint64_t a = __hip_atomic_load(q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t b = __hip_atomic_load(q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    v = make_uint4(uint32_t(a), uint32_t(a >> 32), uint32_t(b), uint32_t(b >> 32));
+  }
+  return v;
+}
+
+// Warp copy of data bytes [0, bytes) of an LL row: each group of kLLLanes lanes takes one line
+// per step (16 bytes each; the group's last lane gets the last 8 data bytes and the tag), checks
+// the tag once per line, and stores bytes [0, split) at dstA, the rest at dstB.
+__device__ __forceinline__ void LLCopyRowWarp(const uint8_t* llRow, int bytes, uint64_t tag,
+                                              uint8_t* dstA, int split, uint8_t* dstB, int lane,
+                                              int line0, int lineStep) {
+  const int lines = (bytes / 8 + kLLUnits - 1) / kLLUnits;
+  const int j = lane % kLLLanes;
+  for (int base = line0; base < lines; base += lineStep) {
+    const int l = base + lane / kLLLanes;
+    const uint8_t* line = llRow + size_t(l) * kLLLine;
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (l < lines) v = *reinterpret_cast<const uint4*>(line + j * 16);
+    const int okLast = (l >= lines) || ((uint64_t(v.w) << 32 | v.z) == tag);
+    const bool ok = __shfl(okLast, (lane / kLLLanes) * kLLLanes + kLLLanes - 1) != 0;
+    if (!ok) {
+      LLWaitLine(line, tag);
+      const uint64_t* q = reinterpret_cast<const uint64_t*>(line + j * 16);
+      const uint64_t a = __hip_atomic_load(q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      const uint64_t b = __hip_atomic_load(q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      v = make_uint4(uint32_t(a), uint32_t(a >> 32), uint32_t(b), uint32_t(b >> 32));
+    }
+    if (l >= lines) continue;
+    const uint64_t half[2] = {uint64_t(v.y) << 32 | v.x, uint64_t(v.w) << 32 | v.z};
+    for (int h = 0; h < (j == kLLLanes - 1 ? 1 : 2); h++) {
+      const int d = l * (kLLUnits * 8) + j * 16 + h * 8;
+      if (d >= bytes) break;
+      uint8_t* dst = d < split ? dstA + d : dstB + (d - split);
+      *reinterpret_cast<uint64_t*>(dst) = half[h];
+    }
+  }
 }
 
 }  // namespace
@@ -742,7 +809,7 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
 constexpr int kSmallMaxTok = 256;
 
 extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
-SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
+SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, uint64_t* railSig,
                     uint8_t* outX, uint8_t* outScales, int* outIds, float* outW, int* outSrc,
                     int* posPush,
                     uint32_t* rowCnt, int* totalOut, uint32_t* roundCtr, int nTok, int rank,
@@ -751,8 +818,7 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
                     SmallPostDesc* descs, int blocksPerSrc, int* rowList, uint64_t* rowReady,
                     const uint8_t* inX, const uint8_t* inScales, const int* inIds,
                     const float* inW, int chunk, int numQp, uint32_t* packCnt,
-                    uint8_t* railSendLL, uint8_t* railRecvLL, uint64_t* railSig,
-                    uint32_t* unpackCnt) {
+                    uint8_t* railSendLL) {
   __shared__ int sRows[kSmallMaxTok];
   __shared__ int sNumRows;
   __shared__ uint64_t sTag;
@@ -839,51 +905,19 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
   }
 
   const int s = blockIdx.x / blocksPerSrc, bs = blockIdx.x % blocksPerSrc;
-  uint64_t tabAddr, flagAddr;
-  int holder;
-  if (s / gpn == myNode) {
-    holder = s;
-    tabAddr = uint64_t(sendTab + p * tabBytes);
-    flagAddr = uint64_t(sendFlag + p);
-  } else {
-    holder = myNode * gpn + s % gpn;
-    tabAddr = uint64_t(railRecv + (size_t(p) * nNodes + s / gpn) * tabBytes);
-    flagAddr = uint64_t(railFlag + p * nNodes + s / gpn);
-  }
-  if (holder == rank && s != rank) {
-    // This GPU is s's rail peer: the blocks of s check every line of s's table as it lands and
-    // unpack it into railRecv, then the last one raises railFlag for the node's readers.
-    const uint8_t* llTab = railRecvLL + (size_t(p) * nNodes + s / gpn) * T * llRow;
-    if (threadIdx.x == 0) {
-      uint64_t v;
-      do {
-        v = mori::core::AtomicLoadRelaxedSystem(
-            const_cast<uint64_t*>(reinterpret_cast<const uint64_t*>(llTab + 120)));
-      } while (uint32_t(v >> 32) != r);
-      sTag = v;
-    }
-    __syncthreads();
-    const uint64_t tag = sTag;
-    const int units = int(row / 8);
-    uint8_t* plain = railRecv + (size_t(p) * nNodes + s / gpn) * tabBytes;
-    for (int i = bs * blockDim.x + threadIdx.x; i < int(uint32_t(tag)) * units;
-         i += blocksPerSrc * blockDim.x) {
-      const int rr = i / units, u = i % units;
-      *reinterpret_cast<uint64_t*>(plain + rr * row + size_t(u) * 8) =
-          LLRead(llTab + rr * llRow, u, tag);
-    }
-    __threadfence_system();
-    __syncthreads();
-    if (threadIdx.x == 0 &&
-        atomicAdd(unpackCnt + p * nNodes + s / gpn, 1u) == uint32_t(blocksPerSrc - 1)) {
-      unpackCnt[p * nNodes + s / gpn] = 0;
-      __threadfence_system();
-      __hip_atomic_store(railFlag + p * nNodes + s / gpn, tag, __ATOMIC_RELAXED,
-                         __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-  }
-  const uint8_t* tab = reinterpret_cast<const uint8_t*>(mori::shmem::ShmemPtrP2p(tabAddr, holder));
-  uint64_t* flag = reinterpret_cast<uint64_t*>(mori::shmem::ShmemPtrP2p(flagAddr, holder));
+  // A source on this node is read from its own sendTab (plain rows, sendFlag); a source on
+  // another node from the LL rows that landed on the GPU on its rail here (railRecvLL), whose line
+  // tags (round << 32) | count say when each line is there.
+  const bool remote = s / gpn != myNode;
+  const int holder = remote ? myNode * gpn + s % gpn : s;
+  const uint8_t* tab = reinterpret_cast<const uint8_t*>(mori::shmem::ShmemPtrP2p(
+      remote ? uint64_t(railRecvLL + (size_t(p) * nNodes + s / gpn) * T * llRow)
+             : uint64_t(sendTab + p * tabBytes),
+      holder));
+  const size_t tabRow = remote ? llRow : row;
+  uint64_t* flag = remote ? const_cast<uint64_t*>(reinterpret_cast<const uint64_t*>(tab + kLLLine - 8))
+                          : reinterpret_cast<uint64_t*>(
+                                mori::shmem::ShmemPtrP2p(uint64_t(sendFlag + p), holder));
   // The reducer of every token of s on this node is the GPU on s's rail; resolve its slice of
   // posPush once, before waiting for the data.
   int* reducerPos = reinterpret_cast<int*>(mori::shmem::ShmemPtrP2p(
@@ -901,14 +935,19 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
       v = __shfl(v, 0);
       const int n = int(uint32_t(v));
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+      // Word k (4 bytes) after the token and scales of row t: topk ids, then topk weights.
+      auto metaWord = [&](int t, int k) -> uint32_t {
+        const int off = int(meta) + 4 * k;
+        if (!remote) return *reinterpret_cast<const uint32_t*>(tab + size_t(t) * row + off);
+        return uint32_t(LLRead(tab + size_t(t) * llRow, off / 8, v) >> (32 * ((off % 8) / 4)));
+      };
       int numRows = 0;
       // Tokens go 64 at a time, one per lane: does any of its experts live on this rank?
       for (int base = 0; base < n; base += warpSize) {
         const int t = base + lane;
         bool mine = false;
         if (t < n) {
-          const int* ids = reinterpret_cast<const int*>(tab + size_t(t) * row + meta);
-          for (int k = 0; k < topk; k++) mine |= (ids[k] / LE == rank);
+          for (int k = 0; k < topk; k++) mine |= (int(metaWord(t, k)) / LE == rank);
         }
         const uint64_t mask = __ballot(mine);
         const int c = __popcll(mask);
@@ -923,17 +962,16 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
           // Hand the reducer the row now, so its combine reads the position locally.
           reducerPos[t] = dst;
           outSrc[dst] = s * T + t;
-          const int* ids = reinterpret_cast<const int*>(tab + size_t(t) * row + meta);
-          const float* w = reinterpret_cast<const float*>(tab + size_t(t) * row + meta + topk * 4);
           for (int k = 0; k < topk; k++) {
-            outIds[size_t(dst) * topk + k] = ids[k];
-            outW[size_t(dst) * topk + k] = w[k];
+            outIds[size_t(dst) * topk + k] = int(metaWord(t, k));
+            outW[size_t(dst) * topk + k] = __uint_as_float(metaWord(t, topk + k));
           }
         }
         numRows += c;
       }
       if (lane == 0) {
         sNumRows = numRows;
+        sTag = v;
         if (blocksPerSrc > 1) {
           __threadfence();
           __hip_atomic_store(rowReady + s, (uint64_t(r) << 32) | uint32_t(numRows),
@@ -947,6 +985,8 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
       v = __hip_atomic_load(rowReady + s, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
     } while (uint32_t(v >> 32) != r);
     sNumRows = int(uint32_t(v));
+    // Row 0's first line has landed (block 0 of s read it): its tag is this round's.
+    sTag = remote ? __hip_atomic_load(flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) : 0;
   }
   __syncthreads();
   if (bs != 0) {
@@ -955,20 +995,34 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
   }
   if (threadIdx.x == 0) SMALL_LL_TS(4);
 
-  // Unit u = (row, slice); the blocks of this source split the units.
   const int numRows = sNumRows;
-  const size_t slice = hb / nWarps;
-  const int stride = blocksPerSrc * nWarps;
-  for (int u = bs * nWarps + warp; u < numRows * nWarps; u += stride) {
-    const int item = sRows[u / nWarps], c = u % nWarps;
-    const int dst = item >> 8, t = item & 0xff;
-    const uint4* src = reinterpret_cast<const uint4*>(tab + size_t(t) * row + c * slice);
-    uint4* out = reinterpret_cast<uint4*>(outX + size_t(dst) * hb + c * slice);
-    for (size_t q = lane; q < slice / 16; q += warpSize) out[q] = src[q];
-    if (c == 0 && scaleBytes > 0) {
-      const uint32_t* ss = reinterpret_cast<const uint32_t*>(tab + size_t(t) * row + hb);
-      uint32_t* so = reinterpret_cast<uint32_t*>(outScales + size_t(dst) * scaleBytes);
-      for (int q = lane; q < scaleBytes / 4; q += warpSize) so[q] = ss[q];
+  if (remote) {
+    // Unit u = (row, step of warpSize / kLLLanes lines); a warp copies a step's lines, checking
+    // each line's tag.
+    const uint64_t tag = sTag;
+    const int perStep = warpSize / kLLLanes;
+    const int steps = int((meta / 8 + kLLUnits - 1) / kLLUnits + perStep - 1) / perStep;
+    for (int u = bs * nWarps + warp; u < numRows * steps; u += blocksPerSrc * nWarps) {
+      const int item = sRows[u / steps], k = u % steps;
+      const int dst = item >> 8, t = item & 0xff;
+      LLCopyRowWarp(tab + size_t(t) * llRow, int(meta), tag, outX + size_t(dst) * hb, int(hb),
+                    outScales + size_t(dst) * scaleBytes, lane, k * perStep, 1 << 30);
+    }
+  } else {
+    // Unit u = (row, slice); the blocks of this source split the units.
+    const size_t slice = hb / nWarps;
+    const int stride = blocksPerSrc * nWarps;
+    for (int u = bs * nWarps + warp; u < numRows * nWarps; u += stride) {
+      const int item = sRows[u / nWarps], c = u % nWarps;
+      const int dst = item >> 8, t = item & 0xff;
+      const uint4* src = reinterpret_cast<const uint4*>(tab + size_t(t) * row + c * slice);
+      uint4* out = reinterpret_cast<uint4*>(outX + size_t(dst) * hb + c * slice);
+      for (size_t q = lane; q < slice / 16; q += warpSize) out[q] = src[q];
+      if (c == 0 && scaleBytes > 0) {
+        const uint32_t* ss = reinterpret_cast<const uint32_t*>(tab + size_t(t) * row + hb);
+        uint32_t* so = reinterpret_cast<uint32_t*>(outScales + size_t(dst) * scaleBytes);
+        for (int q = lane; q < scaleBytes / 4; q += warpSize) so[q] = ss[q];
+      }
     }
   }
   __syncthreads();
@@ -986,9 +1040,9 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
 // row the GPU pushed into posPush during dispatch, pulls the row over XGMI and adds it. Partials
 // then travel exactly as in SmallLLCombine.
 extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
-SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t* railFlag,
-                   int* posPush, __hip_bfloat16* combIn, uint64_t* readyFlag,
-                   uint8_t* combSend, uint8_t* combRecv, uint64_t* combFlag, __hip_bfloat16* out, uint32_t* sendCnt,
+SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, int* posPush,
+                   __hip_bfloat16* combIn, uint64_t* readyFlag, uint8_t* combSend,
+                   uint8_t* combRecv, uint64_t* combFlag, __hip_bfloat16* out, uint32_t* sendCnt,
                    uint32_t* roundCtr, int rank, int world, int gpn, int T, int hidden, int topk,
                    int LE, uint64_t* dbgTs, SmallPostDesc* descs, int tokBytes, int scaleBytes,
                    const __hip_bfloat16* inComb, const int* recvRows, uint32_t* stageCnt,
@@ -1035,9 +1089,15 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
   if (threadIdx.x == 0) SMALL_LL_TS(6);
   const int m = blockIdx.x / T, t = blockIdx.x % T;
   const int s = m * gpn + myLocal;
+  // Tokens of a source on another node: the LL rows its dispatch left here (landed by now).
+  const size_t llTabRow = LLRowBytes(row);
   const uint8_t* tab = (m == myNode) ? sendTab + p * tabBytes
-                                     : railRecv + (size_t(p) * nNodes + m) * tabBytes;
-  const int n = int(uint32_t(m == myNode ? sendFlag[p] : railFlag[p * nNodes + m]));
+                                     : railRecvLL + (size_t(p) * nNodes + m) * T * llTabRow;
+  const uint64_t tabTag =
+      m == myNode ? sendFlag[p]
+                  : __hip_atomic_load(reinterpret_cast<const uint64_t*>(tab + kLLLine - 8),
+                                      __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  const int n = int(uint32_t(tabTag));
   // Partials travel as LL rows (tag (round << 32) | n on every line) in chunks of `chunk` tokens,
   // chunk c on QP c % numQp; a reducer polls the tags of its own row. The signal WRITE (combFlag)
   // only keeps the QP's completion accounting going.
@@ -1050,7 +1110,12 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
   if (warp == 0) {
     int owner = -1;
     if (lane < topk) {
-      owner = reinterpret_cast<const int*>(tab + size_t(t) * row + meta)[lane] / LE;
+      const int off = int(meta) + 4 * lane;
+      const int id = m == myNode
+                         ? reinterpret_cast<const int*>(tab + size_t(t) * row + meta)[lane]
+                         : int(LLRead(tab + size_t(t) * llTabRow, off / 8, tabTag) >>
+                               (32 * ((off % 8) / 4)));
+      owner = id / LE;
       if (owner / gpn != myNode) owner = -1;
     }
     // One row per distinct owner GPU: keep the lowest lane of each owner.
@@ -1114,8 +1179,8 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
       *reinterpret_cast<uint64_t*>(llOut + LLUnitOff(u0 + 1)) =
           packed.z | (uint64_t(packed.w) << 32);
     }
-    for (int l = threadIdx.x; l < int(llRow / 128); l += blockDim.x) {
-      *reinterpret_cast<uint64_t*>(llOut + size_t(l) * 128 + 120) = tag;
+    for (int l = threadIdx.x; l < int(llRow / kLLLine); l += blockDim.x) {
+      *reinterpret_cast<uint64_t*>(llOut + size_t(l) * kLLLine + kLLLine - 8) = tag;
     }
     __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __syncthreads();
@@ -1141,8 +1206,8 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
       }
       if (active) {
         const uint8_t* llIn = combRecv + ((size_t(p) * nNodes + m2) * T + t) * llRow;
-        const uint64_t w[2] = {LLRead(llIn, u0, tag), LLRead(llIn, u0 + 1, tag)};
-        const __hip_bfloat16* b = reinterpret_cast<const __hip_bfloat16*>(w);
+        const uint4 w = LLRead2(llIn, u0, tag);
+        const __hip_bfloat16* b = reinterpret_cast<const __hip_bfloat16*>(&w);
         for (int i = 0; i < 8; i++) sum[i] += float(b[i]);
       }
     }
