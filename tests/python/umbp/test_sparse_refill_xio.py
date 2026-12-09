@@ -122,3 +122,27 @@ def test_quiescent_xio_retries_failed_extent_release():
     tier._close_queue()
     assert tier not in xio._quarantined and not tier.deferred
     assert calls == ["close", "release", "release"]
+
+
+def test_healthy_xio_release_error_keeps_lease_and_retires_sibling():
+    tier = xio.NativeXioTier.__new__(xio.NativeXioTier)
+    calls = []
+
+    def release():
+        calls.append("first")
+        if len(calls) == 1:
+            raise OSError("retry later")
+
+    tier.fault = False
+    tier.owner = SimpleNamespace(close=lambda: calls.append("close"))
+    tier.deferred = []
+    first = xio._XioExtent(tier, SimpleNamespace(release=release), ())
+    sibling = xio._XioExtent(
+        tier, SimpleNamespace(release=lambda: calls.append("sibling")), ()
+    )
+    store = SparseRefill(tier, PAGE)
+    store.owners[0] = ((), [first, sibling])
+    store.release(0)
+    assert calls == ["first", "sibling"] and tier.deferred == [first.lease]
+    tier._close_queue()
+    assert calls == ["first", "sibling", "close", "first"] and not tier.deferred

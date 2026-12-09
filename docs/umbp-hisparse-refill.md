@@ -143,7 +143,7 @@ and commits a padded immutable extent on that queue's namespace through
 the owner's independent storage path. The reference shim uses NSID 1.
 The writer must remain usable while XIO holds its queue. The returned
 lease has `first_lba` in namespace logical blocks, `byte_length`, and
-`release()`. Its allocation stays valid
+an idempotent `release()` that may be retried after an error. Its allocation stays valid
 through outstanding reads and queue teardown. The owner's `close()`
 must quiesce the queue or raise and keep its registrations alive. After
 a transport fault, a nonblocking `try_quiesce()` must first confirm DMA has
