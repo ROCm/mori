@@ -107,6 +107,64 @@ the two AMD transports below use the separately versioned Bates HIP fork.
 
 ## Acceptance
 
+### Running the eager implementation
+
+Install MORI and SGLang with the companion coordinator change. For a
+shared-index DSA model enable HiSparse, disable CUDA graphs for the eager
+measurement, and add this object to the existing `--hisparse-config` JSON:
+
+```json
+{"umbp_refill": {"backend": "file", "directory": "/mnt/kv"}}
+```
+
+Use an existing writable directory on the chosen filesystem. Each worker
+publishes private segments on admission; the decode tail still reads
+from the live host replica. `file` reads selected 4 KiB pages in a worker
+thread. `hipfile` takes the same directory and requires MORI built with
+hipFile headers and a working runtime. `umbp` uses the deployment from
+`UMBPConfig.from_environment()` and its configured range-read route.
+`cco` uses a rank-local, single-member CCO communicator, allocates a
+registered window and copies from its local LSA mapping. This exercises
+the memory-window path and consumes GPU memory. Remote LSA, SDMA, IBGDA,
+and independent native XIO queue implementations are extension points.
+
+For AMD MFlashKV use the [Bates HIP fork](https://github.com/sbates130272/MFlashKV/tree/f3a233b)
+and a compatible XIO build. Build the optional Python bridge in the
+fork's `src/hip` directory. Set `ARCH`, `DEPTH`, `XIO` and `XIO_BUILD`
+just as for its examples, install pybind11 for the active Python, and run
+`make -f /path/to/mori/examples/umbp/mflashkv/Makefile refill-bridge`.
+Add the resulting shared object's directory to `PYTHONPATH`.
+
+* `xio` uses the concrete XIO nvme-ep transport in the HIP direct fork.
+  Set `target` to the dedicated MFlashKV target device, and set
+  `target_index`, `queue_id`, `first_block` and `block_count` to the
+  **exclusively granted** queue and writable range. Every instance writes
+  sealed KV into this range starting at its first block. Sharing a range
+  between workers corrupts KV. The standalone native-controller setup
+  requires a separately provisioned link.
+* `mflashkv` uses the fork's HIP RDMA initiator. Supply `hca`,
+  `first_block`, `block_count`, and a fresh per-worker `exchange_directory`
+  containing the exported `target.bin`. The worker publishes `peer.bin`.
+  The target operator connects the peer, then creates `connected` in that
+  directory. Setup times out after `connect_timeout` seconds (default 30).
+* An embedding can instead supply `provider: "module:factory"` and
+  `block_count`. The factory receives the aligned scratch tensor, block
+  count and backend name. It returns an exclusive activated link covering
+  that many link-relative writable blocks, with integer `device_link`,
+  registration `lkey`, and `close()` which quiesces DMA before returning.
+  Use this path to grant separate resources for each distributed worker.
+  `capacity_pages` bounds registered scratch (default 256). A subsequent
+  submit on the same link first finishes its predecessor into private storage.
+
+The public Python entry points are `mori.umbp_sparse.SparseRefill`,
+`snapshot_plan`, and `mori.umbp_sparse.backends.make_tier`. The anchor
+performs one eager host snapshot of the device miss plan per group.
+The file and MFlashKV tiers currently keep a complete prefill mirror.
+Ordinary captured runs follow the native copy path. Test correctness before
+using these eager results to estimate useful overlap.
+
+### Test criteria
+
 Compare exact destination bytes and unchanged neighbor slots to the native
 host refill. Exercise empty/padded plans, shared pages, cross-page and final
 rows, a mixed native/cold batch, short reads and exceptions, delayed I/O,

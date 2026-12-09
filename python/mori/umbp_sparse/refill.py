@@ -1,0 +1,213 @@
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Shared-index refill for compact, fixed-width KV rows. Calls are serialized by the engine."""
+
+import logging
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import torch
+
+PAGE = 4096
+logger = logging.getLogger(__name__)
+
+
+def snapshot_plan(src, dst, counts, real):
+    """Return active (host row, device slot) pairs, omitting graph padding."""
+    if src.ndim != 2 or dst.shape != src.shape or counts.shape != src.shape[:1]:
+        raise ValueError("invalid miss plan shape")
+    if not 0 <= real <= src.size(0):
+        raise ValueError("invalid real batch size")
+    lengths = counts[:real].tolist()
+    if any(n < 0 or n > src.size(1) for n in lengths):
+        raise ValueError("invalid miss count")
+    if not any(lengths):
+        return (), ()
+    mask = torch.arange(src.size(1), device=src.device) < counts[:real, None]
+    return tuple(src[:real][mask].tolist()), tuple(dst[:real][mask].tolist())
+
+
+def _rows(tensor, width):
+    if (
+        width <= 0
+        or not tensor.is_contiguous()
+        or tensor[0].numel() * tensor.element_size() != width
+    ):
+        raise ValueError("refill requires contiguous fixed-width rows")
+    return tensor.view(torch.uint8).view(tensor.size(0), width)
+
+
+@dataclass
+class _Read:
+    finish: Callable[[], torch.Tensor]
+    count: int
+    fragments: list
+
+
+class SparseRefill:
+    """Publish immutable segments and own all outstanding reads for one engine worker.
+
+    A backend seals a padded CPU byte tensor and returns a segment. Its
+    submit(pages) returns a callable joining that read into a private uint8
+    tensor of shape [len(pages), PAGE]. close() releases the segment.
+    """
+
+    def __init__(self, backend, width):
+        if width <= 0:
+            raise ValueError("row width must be positive")
+        self.backend = backend
+        self.width = width
+        self.directory = {}
+        self.owners = {}
+        self.pending = {}
+
+    def publish(self, owner, host_rows, layers):
+        rows = tuple(host_rows)
+        if owner in self.owners or len(set(rows)) != len(rows):
+            raise ValueError("request or host rows already published")
+        entries = {}
+        segments = []
+        try:
+            for layer, host in layers.items():
+                if any(
+                    (layer, row) in self.directory or not 0 <= row < host.size(0)
+                    for row in rows
+                ):
+                    raise ValueError("invalid or overlapping host rows")
+                if not rows:
+                    continue
+                values = _rows(host, self.width)[list(rows)].reshape(-1)
+                padded = torch.zeros(
+                    (values.numel() + PAGE - 1) // PAGE * PAGE,
+                    dtype=torch.uint8,
+                    device="cpu",
+                )
+                padded[: values.numel()].copy_(values)
+                segment = self.backend.seal(padded)
+                segments.append(segment)
+                entries.update(
+                    {
+                        (layer, row): (segment, i * self.width)
+                        for i, row in enumerate(rows)
+                    }
+                )
+        except BaseException:
+            for segment in segments:
+                segment.close()
+            raise
+        self.directory.update(entries)
+        self.owners[owner] = (tuple(entries), segments)
+
+    def submit(self, layer, plan, host, destination):
+        if layer in self.pending:
+            raise RuntimeError("previous refill for layer is still pending")
+        src, dst = plan
+        host = _rows(host, self.width)
+        destination = _rows(destination, self.width)
+        if len(src) != len(dst) or len(set(dst)) != len(dst):
+            raise ValueError("each refill needs a distinct destination slot")
+        if any(not 0 <= i < host.size(0) for i in src) or any(
+            not 0 <= i < destination.size(0) for i in dst
+        ):
+            raise IndexError("refill row outside its pool")
+
+        groups = defaultdict(list)
+        for index, row in enumerate(src):
+            entry = self.directory.get((layer, row))
+            if entry:
+                segment, offset = entry
+                groups[segment].append((index, offset))
+
+        reads = []
+        # The eager reference keeps the live host replica for mixed plans and
+        # whole-layer recovery. No backend writes to an engine slot.
+        ticket = (src, dst, host, destination, reads)
+        self.pending[layer] = ticket
+        try:
+            for segment, ranges in groups.items():
+                pages = {}
+                fragments = []
+                for index, offset in ranges:
+                    end = offset + self.width
+                    start = offset
+                    while start < end:
+                        page, within = divmod(start, PAGE)
+                        size = min(end - start, PAGE - within)
+                        page_index = pages.setdefault(page, len(pages))
+                        fragments.append(
+                            (index, start - offset, page_index, within, size)
+                        )
+                        start += size
+                reads.append(_Read(segment.submit(tuple(pages)), len(pages), fragments))
+        except Exception:
+            # Prior submissions are live. Join them before using host recovery.
+            self._join(reads)
+            reads.clear()
+            logger.warning(
+                "KV submit failed; recovering layer %s from its host replica",
+                layer,
+                exc_info=True,
+            )
+
+    @staticmethod
+    def _join(reads):
+        results = []
+        failed = False
+        for read in reads:
+            try:
+                values = read.finish()
+                if values.shape != (read.count, PAGE) or values.dtype != torch.uint8:
+                    raise ValueError("backend returned invalid page data")
+                results.append(values)
+            except Exception:
+                failed = True
+                logger.warning(
+                    "KV page read failed; using host recovery", exc_info=True
+                )
+        return None if failed else results
+
+    def finish(self, layer):
+        src, dst, host, destination, reads = self.pending.pop(layer)
+        results = self._join(reads)
+        if not src:
+            return
+        # Assemble privately. Publish all slots together after validating the
+        # backend's active statuses; failed batches use the live host replica.
+        out = torch.empty(
+            (len(src), self.width), dtype=torch.uint8, device=destination.device
+        )
+        covered = set()
+        if results is not None:
+            for read, data in zip(reads, results):
+                for row, out_offset, page, offset, size in read.fragments:
+                    out[row, out_offset : out_offset + size].copy_(
+                        data[page, offset : offset + size]
+                    )
+                    covered.add(row)
+        missing = [i for i in range(len(src)) if i not in covered]
+        if missing:
+            fallback = host[[src[i] for i in missing]].to(destination.device)
+            out.index_copy_(
+                0, torch.tensor(missing, device=destination.device), fallback
+            )
+        destination.index_copy_(0, torch.tensor(dst, device=destination.device), out)
+
+    def drain(self):
+        for _, _, _, _, reads in self.pending.values():
+            self._join(reads)
+        self.pending.clear()
+
+    def release(self, owner):
+        self.drain()
+        entries, segments = self.owners.pop(owner, ((), ()))
+        for key in entries:
+            del self.directory[key]
+        for segment in segments:
+            segment.close()
+
+    def close(self):
+        self.drain()
+        for owner in tuple(self.owners):
+            self.release(owner)
+        self.backend.close()

@@ -1,0 +1,210 @@
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Sealed page sources for the eager HiSparse adapter."""
+
+import os
+import tempfile
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+import torch
+
+from .refill import PAGE
+
+
+class FileTier:
+    """One reader thread per coordinator. Each live layer owns a private, unlinked file."""
+
+    def __init__(self, directory, device=None):
+        self.directory = directory
+        self.device = device
+        self.read_gpu = None
+        if device is not None:
+            from mori.cpp import umbp_read_hipfile_pages
+
+            self.read_gpu = umbp_read_hipfile_pages
+        self.worker = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="umbp-refill"
+        )
+
+    def seal(self, data):
+        f = tempfile.TemporaryFile(
+            dir=self.directory
+        )  # noqa: SIM115 - transferred to the segment
+        try:
+            if f.write(memoryview(data.numpy())) != data.numel():
+                raise OSError("short KV segment write")
+            f.flush()
+            return _FileSegment(self, f, data.numel())
+        except BaseException:
+            f.close()
+            raise
+
+    def close(self):
+        self.worker.shutdown(wait=True)
+
+
+class _FileSegment:
+    def __init__(self, tier, file, size):
+        self.tier = tier
+        self.file = file
+        self.size = size
+        self.direct_fd = None
+        if tier.read_gpu is not None:
+            self.direct_fd = os.open(
+                f"/proc/self/fd/{file.fileno()}", os.O_RDONLY | os.O_DIRECT
+            )
+
+    def submit(self, pages):
+        return self.tier.worker.submit(self._read, pages).result
+
+    def _read(self, pages):
+        if self.direct_fd is not None:
+            with torch.cuda.device(self.tier.device):
+                # The external DMA engine requires a page-aligned destination.
+                allocation = torch.empty(
+                    len(pages) * PAGE + PAGE - 1,
+                    dtype=torch.uint8,
+                    device=self.tier.device,
+                )
+                offset = -allocation.data_ptr() % PAGE
+                data = allocation.narrow(0, offset, len(pages) * PAGE).view(-1, PAGE)
+                torch.cuda.current_stream().synchronize()
+                self.tier.read_gpu(
+                    self.direct_fd, self.size, pages, data.data_ptr(), data.device.index
+                )
+                return data
+        data = torch.empty((len(pages), PAGE), dtype=torch.uint8, device="cpu")
+        for i, page in enumerate(pages):
+            self.file.seek(page * PAGE)
+            if self.file.readinto(memoryview(data[i].numpy())) != PAGE:
+                raise OSError(f"short KV page read at {page}")
+        return data
+
+    def close(self):
+        if self.direct_fd is not None:
+            os.close(self.direct_fd)
+            self.direct_fd = None
+        self.file.close()
+
+
+class UmbpTier:
+    """Use an existing UMBP client and its configured storage and routing policy."""
+
+    def __init__(self, client):
+        if not client.supports_ranged_io():
+            raise ValueError("UMBP sparse refill requires ranged reads")
+        self.client = client
+        self.worker = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="umbp-ranges"
+        )
+
+    def seal(self, data):
+        key = "sparse-kv/" + uuid.uuid4().hex
+        if not self.client.put_from_ptr(key, data.data_ptr(), data.numel()):
+            raise OSError("UMBP failed to publish sealed KV")
+        return _ObjectSegment(self, key)
+
+    def close(self):
+        self.worker.shutdown(wait=True)
+
+
+class _ObjectSegment:
+    def __init__(self, tier, key):
+        self.tier = tier
+        self.key = key
+
+    def submit(self, pages):
+        return self.tier.worker.submit(self._read, pages).result
+
+    def _read(self, pages):
+        data = torch.empty((len(pages), PAGE), dtype=torch.uint8, device="cpu")
+        ptrs = [data[i].data_ptr() for i in range(len(pages))]
+        ok = self.tier.client.batch_get_ranges_into_ptr(
+            [self.key], [ptrs], [[PAGE] * len(pages)], [[p * PAGE for p in pages]]
+        )
+        if list(ok) != [True]:
+            raise OSError("UMBP sparse range read failed")
+        return data
+
+    def close(self):
+        self.tier.client.batch_remove([self.key])
+
+
+class CcoTier:
+    """Rank-local CCO LSA window. Registration never rendezvous with serving peers."""
+
+    def __init__(self, device):
+        from mori.cco import Communicator
+
+        self.device = device
+        with torch.cuda.device(device):
+            self.comm = Communicator.init(1, 0, Communicator.get_unique_id())
+
+    def seal(self, data):
+        from mori.tensor_utils import from_gpu_ptr
+
+        with torch.cuda.device(self.device):
+            allocation = self.comm.alloc_mem(data.numel())
+            window = None
+            try:
+                window = self.comm.register_window(allocation.ptr, data.numel())
+                view = from_gpu_ptr(
+                    window.local_ptr, (data.numel() // PAGE, PAGE), torch.uint8
+                )
+                view.copy_(data.view(-1, PAGE))
+                torch.cuda.current_stream().synchronize()
+                return _WindowSegment(allocation, window, view)
+            except BaseException:
+                if window is not None:
+                    window.close()
+                allocation.close()
+                raise
+
+    def close(self):
+        with torch.cuda.device(self.device):
+            self.comm.destroy()
+
+
+class _WindowSegment:
+    def __init__(self, allocation, window, view):
+        self.allocation = allocation
+        self.window = window
+        self.view = view
+
+    def submit(self, pages):
+        with torch.cuda.device(self.view.device):
+            data = self.view[list(pages)]
+            event = torch.cuda.Event()
+            event.record()
+
+        def finish():
+            event.synchronize()
+            return data
+
+        return finish
+
+    def close(self):
+        with torch.cuda.device(self.view.device):
+            self.window.close()
+            self.allocation.close()
+
+
+def make_tier(config, device):
+    options = dict(config)
+    name = options.pop("backend")
+    if name == "file":
+        return FileTier(**options)
+    if name == "hipfile":
+        return FileTier(**options, device=device)
+    if name == "cco" and not options:
+        return CcoTier(device)
+    if name == "umbp" and not options:
+        from mori.umbp import UMBPClient, UMBPConfig
+
+        return UmbpTier(UMBPClient(UMBPConfig.from_environment()))
+    if name in ("mflashkv", "xio"):
+        from .mflash import MFlashTier
+
+        return MFlashTier(name, device, **options)
+    raise ValueError(f"invalid sparse refill configuration for {name!r}")
