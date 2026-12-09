@@ -31,8 +31,9 @@ from .local_expert_count import (
 )
 
 if importlib.import_module("os").environ.get("MORI_SMALL_LL", "0").lower() in ("1", "true", "on"):
-    # Opt-in: single-node IntraNode handles become SmallLLEpOp (small-token kernels up to
-    # MORI_SMALL_LL_MAX_TOKENS per rank, the regular op above).
+    # Opt-in: InterNodeV1LL handles over more than one node become SmallLLEpOp (small-token
+    # kernels up to MORI_SMALL_LL_MAX_TOKENS per rank, InterNodeV1LL above); dispatch then needs
+    # max_tokens_across_ranks (see mori/ops/small_ll.py).
     from .small_ll import small_ll_op_factory as _small_ll_op_factory
 
     EpDispatchCombineOp = _small_ll_op_factory(EpDispatchCombineOp)

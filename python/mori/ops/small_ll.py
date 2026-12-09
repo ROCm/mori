@@ -3,25 +3,35 @@
 # MIT License
 """Small-token EP dispatch/combine (flat InterNodeV1LL layout) behind the EpDispatchCombineOp API.
 
-``SmallLLEpOp`` runs the one-kernel flat dispatch/combine of src/ops/kernels/ep_small_ll.hip for
-batches of at most ``max_tokens`` tokens per rank and hands larger batches to a regular
-``EpDispatchCombineOp`` (``fallback``). Outputs follow the fallback's contract: dispatch returns
-(tokens, weights, scales, indices, total_recv) in flat per-(token, destination GPU) rows, and
-combine returns (output, None) with the rows of every destination GPU summed (callers apply the
-top-k weights before combine, as vLLM does with weights=None).
+``SmallLLEpOp`` is a mixed op for more than one node: it runs the one-kernel flat dispatch/combine
+of src/ops/kernels/ep_small_ll.hip for batches of at most ``max_tokens`` tokens per rank and hands
+larger batches to an InterNodeV1LL ``EpDispatchCombineOp`` (``fallback``). On one node MORI's
+IntraNode / IntraNodeLL kernels are as fast or faster, so the factory does not wrap them. Outputs follow the fallback's contract: dispatch returns (tokens,
+weights, scales, indices, total_recv) in flat per-(token, destination GPU) rows, and combine
+returns (output, None) with the rows of every destination GPU summed (callers apply the top-k
+weights before combine, as vLLM does with weights=None).
 
-Every rank must take the same path in a step, so the choice uses a batch size all ranks agree on:
-vLLM's forward-context maximum across data-parallel ranks when it is available, else the local
-token count (correct when callers pad to a common size). Dispatch tokens may be bf16/fp16, or fp8
-with per-token fp32 scales; combine is bf16.
+Every rank must take the same path in a step, and ranks usually hold different token counts, so
+the choice uses the largest token count of any rank in the step: pass it as
+``dispatch(..., max_tokens_across_ranks=n)`` (vLLM: the max of num_tokens_across_dp). Callers that
+pad every rank to one size may set ``uniform_tokens=True`` (MORI_SMALL_LL_UNIFORM_TOKENS=1) and
+omit it; otherwise a missing hint is an error, since a local count can send ranks down different
+paths and hang. Under CUDA graphs the path is fixed at capture, by the captured size.
+
+``max_tokens`` defaults to the crossover against the fallback measured with MORI's EP benches
+(_DEFAULT_MAX_TOKENS); MORI_SMALL_LL_MAX_TOKENS overrides it, 0 disables the small kernels.
+Dispatch tokens may be bf16/fp16, or fp8 with per-token fp32 scales; combine is bf16.
 """
 
+import ctypes
 import os
 
 import torch
 import torch.distributed as dist
 
+from mori.jit.hip_driver import _check, _get_hip_lib
 from mori.ops._jit_loader import ensure_compiled, load_hip_module
+from mori.ops.dispatch_combine import TOPK_IDX_DTYPE
 from mori.shmem.tensor_utils import mori_shmem_create_tensor
 
 _KERNEL_FILE = "ep_small_ll"
@@ -34,32 +44,71 @@ def _ll_row_bytes(nbytes):
     return (nbytes // 8 + 6) // 7 * 64
 
 
-def _agreed_num_tokens(local: int) -> int:
-    try:
-        from vllm.forward_context import get_forward_context, is_forward_context_available
+# Largest per-rank batch that runs on the small kernels by default, keyed by (fp8 dispatch,
+# hidden >= 4096): the crossover against InterNodeV1LL on 2 x 8 MI355X (DeepSeek-V3 shape; the
+# hidden < 4096 entries are not measured yet).
+_DEFAULT_MAX_TOKENS = {
+    (True, True): 96,
+    (False, True): 64,
+    (True, False): 32,
+    (False, False): 32,
+}
 
-        if is_forward_context_available():
-            dp = get_forward_context().dp_metadata
-            if dp is not None:
-                return int(dp.num_tokens_across_dp_cpu.max())
-    except Exception:
-        pass
-    return local
+
+class _CachedLaunch:
+    """hipModuleLaunchKernel with one persistent argument array. HipFunction.launch builds a fresh
+    ctypes array (several objects per argument) on every call, which with ~35 arguments costs tens
+    of us of host time per eager launch; here each call only copies the values in."""
+
+    def __init__(self, fn):
+        self._fn = fn._func
+        self._hip = _get_hip_lib()
+        self._name = fn._name
+        self._vals = None
+
+    def __call__(self, grid, stream, *args):
+        if self._vals is None:  # sized by the first call; every call passes the same arguments
+            self._vals = (ctypes.c_uint64 * len(args))()
+            base = ctypes.addressof(self._vals)
+            self._ptrs = (ctypes.c_void_p * len(args))(*[base + 8 * i for i in range(len(args))])
+            self._argv = ctypes.cast(self._ptrs, ctypes.POINTER(ctypes.c_void_p))
+        self._vals[:] = args
+        err = self._hip.hipModuleLaunchKernel(
+            self._fn, ctypes.c_uint(grid), ctypes.c_uint(1), ctypes.c_uint(1),
+            ctypes.c_uint(1024), ctypes.c_uint(1), ctypes.c_uint(1), ctypes.c_uint(0),
+            ctypes.c_void_p(stream), self._argv, ctypes.c_void_p(0))
+        _check(err, f"hipModuleLaunchKernel({self._name})")
+
+
+def default_max_tokens(data_type, hidden_dim):
+    fp8 = torch.empty((), dtype=data_type).element_size() == 1
+    return _DEFAULT_MAX_TOKENS[(fp8, hidden_dim >= 4096)]
 
 
 class SmallLLEpOp:
+    # dispatch() takes max_tokens_across_ranks.
+    accepts_max_tokens_hint = True
+
     def __init__(self, fallback, *, rank, world_size, hidden_dim, data_type, scale_dim,
                  scale_type_size, num_experts_per_rank, num_experts_per_token, gpu_per_node,
-                 max_tokens=None, dispatch_chunk=None, combine_chunk=None, num_qp=None,
-                 blocks_per_src=None, combine_blocks=None):
+                 max_tokens=None, uniform_tokens=None, dispatch_chunk=None, combine_chunk=None,
+                 num_qp=None, blocks_per_src=None, combine_blocks=None):
         self.fallback = fallback
         self.rank, self.world = rank, world_size
         self.gpn = gpu_per_node
         self.n_nodes = world_size // gpu_per_node
         self.H, self.K, self.LE = hidden_dim, num_experts_per_token, num_experts_per_rank
-        self.T = int(max_tokens or os.environ.get("MORI_SMALL_LL_MAX_TOKENS", "32"))
-        if self.K > 8 or self.T > 256 or (hidden_dim * 2) % (16 * 16) != 0:
-            raise ValueError("SmallLLEpOp needs topk <= 8, max_tokens <= 256, hidden % 128 == 0")
+        env = os.environ.get
+        if max_tokens is None:
+            max_tokens = int(env("MORI_SMALL_LL_MAX_TOKENS") or
+                             default_max_tokens(data_type, hidden_dim))
+        self.T = int(max_tokens)
+        if uniform_tokens is None:
+            uniform_tokens = env("MORI_SMALL_LL_UNIFORM_TOKENS", "0").lower() in ("1", "true", "on")
+        self.uniform_tokens = bool(uniform_tokens)
+        if self.K > 8 or not 1 <= self.T <= 256 or (hidden_dim * 2) % (16 * 16) != 0:
+            raise ValueError("SmallLLEpOp needs topk <= 8, 1 <= max_tokens <= 256, "
+                             "hidden % 128 == 0")
         self.data_type = data_type
         self.tok_bytes = hidden_dim * torch.empty((), dtype=data_type).element_size()
         self.scale_dim = scale_dim
@@ -75,7 +124,6 @@ class SmallLLEpOp:
         # (node, token) items.
         # Both kernels' blocks wait on each other's progress across GPUs, so keep each grid well
         # under the CU count: a block that is not resident stalls the whole round.
-        env = os.environ.get
         self.disp_chunk = int(dispatch_chunk or env("MORI_SMALL_LL_DISPATCH_CHUNK", "8"))
         self.comb_chunk = int(combine_chunk or env("MORI_SMALL_LL_COMBINE_CHUNK", "16"))
         num_qp = int(num_qp or env("MORI_SMALL_LL_NUM_QP", "4"))
@@ -95,9 +143,9 @@ class SmallLLEpOp:
         ensure_compiled(_KERNEL_FILE)
         module = load_hip_module(_KERNEL_FILE, init_shmem=True)
         # One node takes no RDMA path: its dispatch kernel is built without it (starts faster).
-        self._disp = module.get_function(
-            "SmallLLDispatchFlat" if self.n_nodes > 1 else "SmallLLDispatchFlat1N")
-        self._comb = module.get_function("SmallLLCombineFlat")
+        self._disp = _CachedLaunch(module.get_function(
+            "SmallLLDispatchFlat" if self.n_nodes > 1 else "SmallLLDispatchFlat1N"))
+        self._comb = _CachedLaunch(module.get_function("SmallLLCombineFlat"))
         desc_init = module.get_function("SmallLLPostDescInitQp")
 
         # Symmetric buffers: every rank allocates the same sequence.
@@ -157,6 +205,7 @@ class SmallLLEpOp:
             self.ts_comb = torch.zeros(64 * 1024 * 8, dtype=torch.int64, device=dev)
         self._small = False
         self._n = 0
+        self._stride = fallback.max_num_tokens_to_send()
         if rank == 0:
             print(f"[mori] SmallLLEpOp active: up to {self.T} tokens/rank on the small-token kernels, "
                   f"{type(fallback).__name__} above (world {world_size}, hidden {hidden_dim}, "
@@ -181,9 +230,21 @@ class SmallLLEpOp:
         # grid (world x this) stays at or under 128 blocks.
         return max(1, min(max(4, min(8, n // 8)), 128 // self.world))
 
-    def dispatch(self, input, weights, scales, indices, *args, **kwargs):
+    def dispatch(self, input, weights, scales, indices, *args, max_tokens_across_ranks=None,
+                 **kwargs):
         n = int(input.size(0))
-        self._small = _agreed_num_tokens(n) <= self.T and input.dtype == self.data_type
+        if max_tokens_across_ranks is None:
+            if not self.uniform_tokens:
+                raise ValueError(
+                    "SmallLLEpOp.dispatch needs max_tokens_across_ranks (the largest token count "
+                    "of any rank this step) so every rank takes the same path; pass it, or "
+                    "construct with uniform_tokens=True / MORI_SMALL_LL_UNIFORM_TOKENS=1 if every "
+                    "rank is padded to the same size")
+            max_tokens_across_ranks = n
+        if n > max_tokens_across_ranks:
+            raise ValueError(f"local token count {n} exceeds max_tokens_across_ranks "
+                             f"{max_tokens_across_ranks}")
+        self._small = max_tokens_across_ranks <= self.T and input.dtype == self.data_type
         if not self._small:
             return self.fallback.dispatch(input, weights, scales, indices, *args, **kwargs)
         self._n = n
@@ -196,8 +257,8 @@ class SmallLLEpOp:
         )
         x, s, ids, w = self._inputs
         b = self._blocks_per_src(n)
-        self._disp.launch(
-            (self.world * b,), (1024,), 0, torch.cuda.current_stream().cuda_stream,
+        self._disp(
+            self.world * b, torch.cuda.current_stream().cuda_stream,
             self.send_tab.data_ptr(), self.rail_recv_ll.data_ptr(), self.send_flag.data_ptr(),
             self.rail_sig.data_ptr(), self.out_x.data_ptr(), self.out_scales.data_ptr(),
             self.out_ids.data_ptr(), self.out_w.data_ptr(), self.out_src.data_ptr(),
@@ -214,13 +275,22 @@ class SmallLLEpOp:
             out_scales = self.out_scales.view(self.scale_dtype).view(self.max_recv, -1)
         return out, self.out_w, out_scales, self.out_ids, self.total
 
+    def get_dispatch_src_token_pos(self):
+        """Flat send index (source rank * max_num_tokens_to_send() + token) of each row of the last
+        dispatch, as the fallback reports it."""
+        if not self._small:
+            return self.fallback.get_dispatch_src_token_pos()
+        torch.cuda.synchronize()
+        src = self.out_src[: int(self.total[0])].to(torch.int64)
+        return ((src // self.T) * self._stride + src % self.T).to(TOPK_IDX_DTYPE)
+
     def combine(self, input, weights, indices, *args, **kwargs):
         if not self._small:
             return self.fallback.combine(input, weights, indices, *args, **kwargs)
         # The combine kernel stages this round's rows (total_recv of them) into comb_in itself.
         self._comb_input = input.to(torch.bfloat16).contiguous()
-        self._comb.launch(
-            (min(self.n_nodes * self.T, self._combine_blocks(self._n)),), (1024,), 0,
+        self._comb(
+            min(self.n_nodes * self.T, self._combine_blocks(self._n)),
             torch.cuda.current_stream().cuda_stream,
             self.send_tab.data_ptr(), self.rail_recv_ll.data_ptr(), self.send_flag.data_ptr(),
             self.pos_push.data_ptr(), self.comb_in.data_ptr(),
@@ -234,17 +304,22 @@ class SmallLLEpOp:
 
 
 def small_ll_op_factory(op_cls):
-    """Wraps an EpDispatchCombineOp class so that constructing it returns a SmallLLEpOp around the
-    real op for single-node IntraNode configs (what vLLM picks on one node), and the plain op
-    otherwise. mori.ops installs it when MORI_SMALL_LL=1, so frameworks that build their handle
-    with mori.ops.EpDispatchCombineOp(config) need no change."""
-    from mori.ops.dispatch_combine import EpDispatchCombineKernelType
+    """Wraps an EpDispatchCombineOp class so that constructing an InterNodeV1LL op over more than
+    one node returns a SmallLLEpOp around it (small-token kernels up to max_tokens, InterNodeV1LL
+    above), and the plain op otherwise. mori.ops installs it when MORI_SMALL_LL=1, so frameworks
+    that build their handle with mori.ops.EpDispatchCombineOp(config) only have to pass
+    max_tokens_across_ranks to dispatch."""
+    from mori.ops.dispatch_combine import EpDispatchCombineKernelType as KT
 
     class SmallLLOpFactory(op_cls):
         def __new__(cls, config, *args, **kwargs):
             op = op_cls(config, *args, **kwargs)
-            single_node = config.world_size <= config.gpu_per_node
-            if config.kernel_type != EpDispatchCombineKernelType.IntraNode or not single_node:
+            if config.kernel_type != KT.InterNodeV1LL or config.world_size <= config.gpu_per_node:
+                return op
+            env = os.environ.get("MORI_SMALL_LL_MAX_TOKENS")
+            cap = int(env) if env else default_max_tokens(config.data_type, config.hidden_dim)
+            cap = min(cap, config.max_num_inp_token_per_rank, 256)
+            if cap < 1:
                 return op
             return SmallLLEpOp(
                 op, rank=config.rank, world_size=config.world_size,
@@ -252,7 +327,7 @@ def small_ll_op_factory(op_cls):
                 scale_dim=config.scale_dim, scale_type_size=config.scale_type_size,
                 num_experts_per_rank=config.num_experts_per_rank,
                 num_experts_per_token=config.num_experts_per_token,
-                gpu_per_node=config.gpu_per_node)
+                gpu_per_node=config.gpu_per_node, max_tokens=cap)
 
     SmallLLOpFactory.__name__ = op_cls.__name__
     return SmallLLOpFactory

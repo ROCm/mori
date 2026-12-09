@@ -701,6 +701,9 @@ class EpDispatchCombineTestCase:
                 device=self.device,
             )
 
+        # A mixed op (MORI_SMALL_LL=1) picks its path from the largest count of any rank.
+        self._max_tokens_hint = int(num_token.max())
+
         # gen indices - vectorized version for speed
         num_total_experts = self.config.num_experts_per_rank * self.config.world_size
         all_rank_indices = [None] * self.world_size
@@ -882,6 +885,9 @@ class EpDispatchCombineTestCase:
             )
             op.dispatch_recv(block_num=block_num, warp_per_block=warp_per_block)
         else:
+            hint = {}
+            if getattr(op, "accepts_max_tokens_hint", False):
+                hint["max_tokens_across_ranks"] = self._max_tokens_hint
             ret = op.dispatch(
                 token,
                 weights,
@@ -890,6 +896,7 @@ class EpDispatchCombineTestCase:
                 block_num=block_num,
                 rdma_block_num=rdma_block_num,
                 warp_per_block=warp_per_block,
+                **hint,
             )
         return ret
 

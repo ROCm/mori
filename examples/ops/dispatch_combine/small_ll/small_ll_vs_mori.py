@@ -44,7 +44,8 @@ def main():
         **cfg, max_token_type_size=2, max_num_inp_token_per_rank=256, warp_num_per_block=16,
         block_num=80, kernel_type=kt.IntraNode if world <= 8 else kt.InterNodeV1LL,
         gpu_per_node=gpn, rdma_block_num=0 if world <= 8 else 16))
-    small = SmallLLEpOp(ref, **cfg, gpu_per_node=gpn, max_tokens=T)
+    # Every rank sends the same token count here.
+    small = SmallLLEpOp(ref, **cfg, gpu_per_node=gpn, max_tokens=T, uniform_tokens=True)
     n_experts = LE * world
 
     def inputs(n, seed):
