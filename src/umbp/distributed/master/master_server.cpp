@@ -27,6 +27,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <map>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -257,17 +259,19 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
 
     // Use the reaper timeout so stale clients can register before the next sweep.
     const auto stale_after = config_.heartbeat_ttl * config_.max_missed_heartbeats;
-    const bool registered =
-        store_.RegisterClient(registration, std::chrono::system_clock::now(), stale_after);
-    if (!registered) {
-      return grpc::Status(grpc::StatusCode::ALREADY_EXISTS,
-                          "node is already alive and cannot be re-registered");
+    {
+      std::unique_lock node_state(node_state_mutex_);
+      const bool registered =
+          store_.RegisterClient(registration, std::chrono::system_clock::now(), stale_after);
+      if (!registered) {
+        return grpc::Status(grpc::StatusCode::ALREADY_EXISTS,
+                            "node is already alive and cannot be re-registered");
+      }
+      NotePeerDriven(request->node_id(), request->peer_driven_eviction());
+      UpdateClientCapacityMetrics(request->node_id(), caps);
+      UpdateClientLogicalTierMetrics(request->node_id(), registration.logical_tier_capacities);
     }
-
-    NotePeerDriven(request->node_id(), request->peer_driven_eviction());
     UpdateClientCountMetric();
-    UpdateClientCapacityMetrics(request->node_id(), caps);
-    UpdateClientLogicalTierMetrics(request->node_id(), registration.logical_tier_capacities);
 
     auto interval_ms =
         static_cast<uint64_t>(config_.heartbeat_ttl.count() * 1000) / HeartbeatIntervalDivisor();
@@ -282,8 +286,11 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   grpc::Status UnregisterClient(grpc::ServerContext* /*ctx*/,
                                 const ::umbp::UnregisterClientRequest* request,
                                 ::umbp::UnregisterClientResponse* /*response*/) override {
+    // The store call wipes the node's block locations, which takes a while for
+    // a large node, so it runs outside node_state_mutex_; ForgetIfGone then
+    // skips the node if its id registered again meanwhile.
     store_.UnregisterClient(request->node_id());
-    NotePeerDriven(request->node_id(), false);
+    ForgetIfGone(request->node_id());
     UpdateClientCountMetric();
     return grpc::Status::OK;
   }
@@ -292,7 +299,6 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
 
   grpc::Status Heartbeat(grpc::ServerContext* /*ctx*/, const ::umbp::HeartbeatRequest* request,
                          ::umbp::HeartbeatResponse* response) override {
-    NotePeerDriven(request->node_id(), request->peer_driven_eviction());
     std::map<TierType, TierCapacity> caps;
     for (const auto& tc : request->tier_capacities()) {
       TierCapacity c;
@@ -387,17 +393,22 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     response->set_acked_seq(acked_seq);
     response->set_request_full_sync(request_full_sync);
 
+    // A node the store does not know gets no per-node state: nothing would
+    // remove it. Checked again under node_state_mutex_, because a heartbeat can
+    // still be running here after its client timed it out and unregistered.
+    if (client_status == ClientStatus::UNKNOWN) return grpc::Status::OK;
+    std::shared_lock node_state(node_state_mutex_);
+    const auto tags = store_.GetClientTags(request->node_id());
+    if (!tags.has_value()) return grpc::Status::OK;
+    NotePeerDriven(request->node_id(), request->peer_driven_eviction());
+    // A full sync can revive an EXPIRED record, which the reaper counted out.
+    if (request->is_full_sync()) UpdateClientCountMetric();
+
     UpdateClientCapacityMetrics(request->node_id(), caps);
     UpdateClientLogicalTierMetrics(request->node_id(), logical_caps);
 
     if (metrics_ != nullptr && request->tier_kv_counts_size() > 0) {
-      mori::metrics::MetricsServer::Labels base = {{"node", request->node_id()}};
-      for (const auto& tag : store_.GetClientTags(request->node_id())) {
-        const auto sep = tag.find('=');
-        if (sep != std::string::npos) {
-          base.push_back({tag.substr(0, sep), tag.substr(sep + 1)});
-        }
-      }
+      const auto base = NodeLabels(request->node_id(), *tags);
       uint64_t total = 0;
       for (const auto& tkc : request->tier_kv_counts()) {
         total += tkc.count();
@@ -765,14 +776,16 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
                              const ::umbp::ReportMetricsRequest* request,
                              ::umbp::ReportMetricsResponse* /*response*/) override {
     if (!metrics_) return grpc::Status::OK;
+    // Only for a node the store has a record of, ALIVE or EXPIRED: series for
+    // any other would never be removed (one that unregistered, or was erased,
+    // keeps reporting until its metrics thread stops; one not yet registered
+    // sends none). An EXPIRED node's reports are kept, since it may come back
+    // and its client will not resend them; its series go when it is erased.
+    std::shared_lock node_state(node_state_mutex_);
+    const auto tags = store_.GetClientTags(request->node_id());
+    if (!tags.has_value()) return grpc::Status::OK;
 
-    mori::metrics::MetricsServer::Labels base = {{"node", request->node_id()}};
-    for (const auto& tag : store_.GetClientTags(request->node_id())) {
-      const auto sep = tag.find('=');
-      if (sep != std::string::npos) {
-        base.push_back({tag.substr(0, sep), tag.substr(sep + 1)});
-      }
-    }
+    const auto base = NodeLabels(request->node_id(), *tags);
     for (const auto& s : request->metrics()) {
       mori::metrics::MetricsServer::Labels labels = base;
       for (const auto& l : s.labels()) labels.push_back({l.name(), l.value()});
@@ -802,21 +815,63 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   }
 
   void SetMetrics(mori::metrics::MetricsServer* metrics) { metrics_ = metrics; }
+  // Also called by the reaper, the one other path that removes live clients.
+  // Count and publish under one lock: two callers that read the count in one
+  // order and set the gauge in the other would leave the older count shown.
+  void UpdateClientCountMetric() {
+    if (!metrics_) return;
+    std::lock_guard<std::mutex> lock(client_count_mutex_);
+    metrics_->setGauge(MORI_UMBP_METRIC_CLIENT_COUNT, MORI_UMBP_METRIC_CLIENT_COUNT_HELP,
+                       static_cast<double>(store_.AliveClientCount()));
+  }
+  // For the reaper: series labelled with a node the store has no record of,
+  // whichever handler wrote them (route and external-KV counters label nodes
+  // too, without node_state_mutex_), are forgotten like an unregistered node's.
+  void ForgetUnknownNodes() {
+    if (!metrics_) return;
+    for (const auto& node_id : metrics_->labelValues("node")) {
+      // Cheap check first; ForgetIfGone checks again under the lock.
+      if (!store_.GetClientTags(node_id).has_value()) ForgetIfGone(node_id);
+    }
+  }
+
+  // After the store dropped a node (unregistered, or erased by the reaper):
+  // forget it unless its id registered again since (an id can be reused, e.g.
+  // a fixed UMBP_NODE_ID).
+  void ForgetIfGone(const std::string& node_id) {
+    std::unique_lock node_state(node_state_mutex_);
+    if (store_.GetClient(node_id).has_value()) return;
+    ForgetClient(node_id);
+  }
   void SetEvictionManager(EvictionManager* eviction_manager) {
     eviction_manager_ = eviction_manager;
   }
 
  private:
+  // The node label plus the node's registration tags (key=value), the labels
+  // every series reported for a node carries.
+  static mori::metrics::MetricsServer::Labels NodeLabels(const std::string& node_id,
+                                                         const std::vector<std::string>& tags) {
+    mori::metrics::MetricsServer::Labels labels = {{"node", node_id}};
+    for (const auto& tag : tags) {
+      const auto sep = tag.find('=');
+      if (sep != std::string::npos) labels.push_back({tag.substr(0, sep), tag.substr(sep + 1)});
+    }
+    return labels;
+  }
+
+  // Drop what the service keeps per node once the store no longer has it
+  // (unregistered, or erased after its retention): its eviction mode and every
+  // metric series labelled with it. Caller holds node_state_mutex_.
+  void ForgetClient(const std::string& node_id) {
+    NotePeerDriven(node_id, false);
+    if (metrics_) metrics_->removeSeries("node", node_id);
+  }
+
   void NotePeerDriven(const std::string& node_id, bool peer_driven) {
     if (eviction_manager_ == nullptr || node_id.empty()) return;
     eviction_manager_->SetPeerDriven(node_id,
                                      peer_driven && config_.advertise_peer_driven_eviction);
-  }
-
-  void UpdateClientCountMetric() {
-    if (!metrics_) return;
-    metrics_->setGauge(MORI_UMBP_METRIC_CLIENT_COUNT, MORI_UMBP_METRIC_CLIENT_COUNT_HELP,
-                       static_cast<double>(store_.AliveClientCount()));
   }
 
   void UpdateClientCapacityMetrics(const std::string& node_id,
@@ -884,6 +939,14 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   ClientRegistryConfig config_;
   mori::metrics::MetricsServer* metrics_ = nullptr;
   EvictionManager* eviction_manager_ = nullptr;  // non-owning; set before Run()
+  std::mutex client_count_mutex_;
+  // Orders changes to a node's record in the store with the per-node state
+  // kept here (its eviction mode and metric series): exclusive for registering
+  // and for forgetting a node the store dropped; shared for heartbeats' and
+  // reports' per-node writes, which first check the store still has the node.
+  // So a node is never forgotten after it registered again, and nothing
+  // recreates state for a node already forgotten.
+  std::shared_mutex node_state_mutex_;
 };
 
 MasterServer::MasterServer(MasterServerConfig config)
@@ -1005,8 +1068,9 @@ void MasterServer::StartReaper() {
   reaper_thread_ = std::thread(&MasterServer::ReaperLoop, this);
   const auto expiry =
       config_.registry_config.heartbeat_ttl * config_.registry_config.max_missed_heartbeats;
-  MORI_UMBP_INFO("[Reaper] Started (interval={}s, expiry={}s)",
-                 config_.registry_config.reaper_interval.count(), expiry.count());
+  MORI_UMBP_INFO("[Reaper] Started (interval={}s, expiry={}s, expired retention={}s)",
+                 config_.registry_config.reaper_interval.count(), expiry.count(),
+                 config_.registry_config.expired_client_retention.count());
 }
 
 void MasterServer::StopReaper() {
@@ -1033,6 +1097,18 @@ void MasterServer::ReaperLoop() {
     for (const auto& node_id : expired) {
       MORI_UMBP_WARN("[Reaper] Expired client: {}", node_id);
     }
+    if (!expired.empty()) service_->UpdateClientCountMetric();
+
+    // Retention pass: erase records expired long enough ago, then forget what
+    // the service keeps for them (unless the id registered again meanwhile).
+    const auto retention = config_.registry_config.expired_client_retention;
+    for (const auto& node_id : store_->EraseExpiredClients(cutoff - retention)) {
+      MORI_UMBP_INFO("[Reaper] Erased expired client: {} (no heartbeat for over {}s)", node_id,
+                     (expiry + retention).count());
+      service_->ForgetIfGone(node_id);
+    }
+    // Sweep: series for any node the store has no record of.
+    service_->ForgetUnknownNodes();
   }
 }
 

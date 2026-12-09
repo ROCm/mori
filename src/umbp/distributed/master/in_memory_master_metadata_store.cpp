@@ -389,6 +389,23 @@ std::vector<std::string> InMemoryMasterMetadataStore::ExpireStaleClients(
   return dead_nodes;
 }
 
+std::vector<std::string> InMemoryMasterMetadataStore::EraseExpiredClients(
+    std::chrono::system_clock::time_point cutoff) {
+  // Meta section only: the node's block locations and external-kv entries
+  // went when it expired, so there is nothing to cascade.
+  std::vector<std::string> erased;
+  std::unique_lock lock(meta_mutex_);
+  for (auto it = clients_.begin(); it != clients_.end();) {
+    if (it->second.status == ClientStatus::EXPIRED && it->second.last_heartbeat < cutoff) {
+      erased.push_back(it->first);
+      it = clients_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return erased;
+}
+
 // =====================================================================
 // External-KV writes
 // =====================================================================
@@ -691,11 +708,11 @@ std::size_t InMemoryMasterMetadataStore::AliveClientCount() const {
   return count;
 }
 
-std::vector<std::string> InMemoryMasterMetadataStore::GetClientTags(
+std::optional<std::vector<std::string>> InMemoryMasterMetadataStore::GetClientTags(
     const std::string& node_id) const {
   std::shared_lock lock(meta_mutex_);
   auto it = clients_.find(node_id);
-  if (it == clients_.end()) return {};
+  if (it == clients_.end()) return std::nullopt;
   return it->second.tags;
 }
 

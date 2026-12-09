@@ -65,16 +65,22 @@ add_test(NAME umbp_master_client_lifecycle
 # tracking integration.
 umbp_add_grpc_binary(test_umbp_client_metrics
                      test_umbp_client_metrics.cpp gtest)
-# Registered as two cases from one binary: the buffering suites talk to a mock
+# Registered as three cases from one binary: the buffering suites talk to a mock
 # service, while PoolClientLocalByteTracking stands up a real MasterServer and
 # belongs to the integration tier below. The default case excludes by name, so a
 # newly added suite lands there instead of silently going unrun.
-add_test(NAME umbp_client_metrics
-         COMMAND test_umbp_client_metrics
-                 --gtest_filter=-PoolClientLocalByteTrackingTest.*)
+add_test(
+  NAME umbp_client_metrics
+  COMMAND test_umbp_client_metrics
+          --gtest_filter=-PoolClientLocalByteTrackingTest.*:MasterReaperMetricsTest.*:MasterRevivalMetricsTest.*)
 add_test(NAME umbp_client_metrics_pool_bytes
          COMMAND test_umbp_client_metrics
                  --gtest_filter=PoolClientLocalByteTrackingTest.*)
+# MasterReaperMetrics / MasterRevivalMetrics also stand up a real MasterServer
+# (no RDMA): integration.
+add_test(NAME umbp_client_metrics_reaper
+         COMMAND test_umbp_client_metrics
+                 --gtest_filter=MasterReaperMetricsTest.*:MasterRevivalMetricsTest.*)
 
 # ScopedRpcTimer / MasterClient RPC latency instrumentation.
 umbp_add_grpc_binary(test_umbp_master_client_rpc_latency
@@ -287,7 +293,8 @@ add_test(NAME umbp_range_map COMMAND test_umbp_range_map)
 
 set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
                      umbp_medium_selection umbp_tier_benchmark
-                     umbp_client_metrics_pool_bytes umbp_tags_real_master
+                     umbp_client_metrics_pool_bytes umbp_client_metrics_reaper
+                     umbp_tags_real_master
                      umbp_pool_client_ranges umbp_ssd_ranged_io
                      PROPERTIES
                        LABELS "integration"

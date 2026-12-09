@@ -1,0 +1,89 @@
+# UMBP storage servers (umbp_standalone_server): one on every node labelled
+# umbp-server=true, which is also the label that puts engines next to one.
+# Each registers with the master as <node name>-<suffix new on every start> and
+# advertises the node's IP. Add or remove a node with:
+#   kubectl label node <node> umbp-server=true
+#   kubectl label node <node> umbp-server-
+#
+# Device access (see the guide, "RDMA and GPU access"):
+#   - No GPU: a DRAM server serves host memory, to its peers over RDMA and to
+#     the engines on its node, and starts without /dev/kfd. Engine pods see
+#     their GPUs under their own ordinals, so they could not register GPU
+#     memory with a GPU given to this pod anyway; see the guide.
+#   - rdma/hca_shared_devices_a comes from the RDMA shared device plugin
+#     (/dev/infiniband). Rename it to the resource your cluster exposes.
+#   - hostNetwork: the RDMA data path and the peer service bind the node's
+#     interfaces, and peers on other nodes dial the node IP.
+#   - IPC_LOCK: lets the server pin (register) its pool for RDMA beyond the
+#     container's RLIMIT_MEMLOCK.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: umbp-server
+  labels:
+    app.kubernetes.io/name: umbp
+    app.kubernetes.io/component: server
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: umbp
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: umbp
+        app.kubernetes.io/component: server
+    spec:
+      # Engines reach their node's server through /run/umbp, so schedule them
+      # with the same nodeSelector.
+      nodeSelector:
+        umbp-server: "true"
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        # Set, not left to the kubelet's default (Unconfined unless
+        # seccompDefault is on): see the guide, "Cluster policy".
+        seccompProfile: {type: RuntimeDefault}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: server
+          image: umbp-server
+          envFrom:
+            - configMapRef:
+                name: umbp-server-config
+          # With hostNetwork these are host ports, so the scheduler sees a
+          # clash with other host-network pods. Keep them equal to
+          # UMBP_IO_ENGINE_PORT / UMBP_PEER_SERVICE_PORT in the ConfigMap.
+          ports:
+            - {name: io-engine, containerPort: 16000}
+            - {name: peer, containerPort: 16001}
+          env:
+            # One server per node: the entrypoint names it after the node, with a
+            # suffix new on every start (see the guide, "When a server restarts").
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            # With hostNetwork this is the node's IP: what peers dial.
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          securityContext:
+            capabilities:
+              add: ["IPC_LOCK"]
+          resources:
+            requests:
+              cpu: "8"
+              memory: 80Gi
+            limits:
+              memory: 96Gi            # UMBP_DRAM_CAPACITY (64 GiB) plus staging and overhead
+              rdma/hca_shared_devices_a: 1
+          readinessProbe:
+            # The peer service is what other servers call.
+            tcpSocket: {port: peer}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            # Engines on the same node reach the server through this socket:
+            # mount the same host directory into them.
+            - {name: run-umbp, mountPath: /run/umbp}
+      volumes:
+        - name: run-umbp
+          hostPath: {path: /run/umbp, type: DirectoryOrCreate}

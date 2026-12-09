@@ -57,6 +57,7 @@ Read by the **master process** (`bin/master_main.cpp` via
 | `UMBP_HEARTBEAT_TTL_SEC` | `10` | sec | Registry entry TTL; client is evicted if no heartbeat arrives within `heartbeat_ttl × max_missed_heartbeats`. |
 | `UMBP_REAPER_INTERVAL_SEC` | `5` | sec | Reaper wake-up period inside `ClientRegistry`. |
 | `UMBP_MAX_MISSED_HEARTBEATS` | `3` | count | Consecutive misses before a client is considered dead. |
+| `UMBP_EXPIRED_CLIENT_RETENTION_SEC` | `600` | sec | How long the master keeps an expired client's record and its `node`-labelled metric series before the reaper erases them. A client that comes back after that registers afresh. `0` erases it in the same reaper pass that expires it. |
 | `UMBP_EVICTION_CHECK_INTERVAL_SEC` | `5` | sec | `EvictionManager` loop period. |
 | `UMBP_LEASE_DURATION_SEC` | `2` | sec | Master-side read-lease length granted by `Router::RouteGet`: `IsLeased()` keys are skipped by the eviction scan, keeping a key alive from the moment the master returns its location until the reader connects to the owning peer. Only needs to cover the master→reader gRPC round trip + reach the peer (the actual RDMA transfer is covered peer-side by `UMBP_DRAM_READ_LEASE_MS`), so seconds is already generous; larger values pin actively-read (hot) keys against eviction. |
 | `UMBP_HEARTBEAT_INTERVAL_DIVISOR` | `2` | count | Recommended client heartbeat interval = `heartbeat_ttl / divisor`. `min_allowed=1` guards against div-by-zero. Read by the master and echoed in `RegisterClientResponse.heartbeat_interval_ms`. |
@@ -194,6 +195,7 @@ operators can find them in one place.
 | `UMBP_IO_ENGINE_HOST` | `mori::io::IOEngine` listener host (typically `127.0.0.1`). |
 | `UMBP_IO_ENGINE_PORT` / `UMBP_IO_ENGINE_PORTS` | IO engine port (single port, or comma-separated list for multi-engine deployments). |
 | `UMBP_PEER_SERVICE_PORT` | Port `PeerServiceServer` should bind. |
+| `UMBP_STANDALONE_ADDRESS` | Where `umbp_standalone_server` listens for local engines, e.g. `unix:///run/umbp/standalone/umbp.grpc.sock`. Its first argument takes precedence; unset, it is `unix:///run/umbp/standalone/<UMBP_NODE_ID>.grpc.sock`. The directory is created `0700` and the socket `0600`, so engines must run as the server's user. |
 | `UMBP_CACHE_REMOTE_FETCHES` | `true`/`false`: locally re-cache blocks fetched from a remote peer. Set to `false` for clean throughput benchmarks where you want to measure raw remote-fetch cost. |
 
 ---

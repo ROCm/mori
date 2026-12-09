@@ -1,0 +1,26 @@
+# UMBP on Kubernetes: one master plus N storage servers.
+# Guide: src/umbp/doc/kubernetes-deployment.md
+#
+#   kubectl label node <node> umbp-server=true   # each node that gets a server
+#   kubectl apply -k deploy/kubernetes/umbp
+#
+# Set the image references below (or with `kustomize edit set image`) to the
+# tags built from docker/umbp/Dockerfile.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: umbp
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - master.yaml
+  - server.yaml
+# AMD Pollara (ionic) NICs: uncomment to use the node's ionic verbs provider.
+# components:
+#   - ionic-host-verbs
+images:
+  - name: umbp-master
+    newName: rocm/mori
+    newTag: umbp-master
+  - name: umbp-server
+    newName: rocm/mori
+    newTag: umbp-server

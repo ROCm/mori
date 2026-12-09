@@ -77,6 +77,7 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    Pool rules: per-pool management policy <umbp-pool-rules>
    KV indexer export <umbp-kv-indexer-export>
    Monitoring <umbp-monitoring>
+   Kubernetes deployment <umbp-kubernetes-deployment>
    PD disaggregation benchmark <MORI-UMBP-PD-BENCHMARK>
    Tier-management benchmark <UMBP-TIER-MANAGEMENT-BENCHMARK>
    Simulation <umbp-simulation>
