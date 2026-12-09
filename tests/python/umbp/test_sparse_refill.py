@@ -19,6 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+import os
 import threading
 
 import pytest
@@ -218,3 +219,115 @@ def test_umbp_range_client_contract():
     finally:
         store.close()
     assert not client.values
+
+
+def test_cancel_preserves_unrelated_and_mixed_tickets(tmp_path):
+    store = SparseRefill(FileTier(tmp_path), 1)
+    host = torch.arange(8).byte().view(-1, 1)
+    dst = torch.full_like(host, 77)
+    try:
+        store.publish("old", [0], {1: host, 2: host})
+        store.publish("live", [1], {1: host, 2: host})
+        store.submit(1, plan([1], [4]), host, dst)
+        store.submit(2, plan([0, 1, 2], [3, 4, 5]), host, dst)
+        store.release("absent")
+        store.release("old", torch.tensor([0, 2]))
+        host.zero_()
+        store.finish(1)
+        store.finish(2)
+        assert dst[:, 0].tolist() == [77, 77, 77, 77, 1, 77, 77, 77]
+        store.submit(1, plan([1], [3]), host, dst)
+        store.release("live")
+        store.finish(1)
+        assert dst[3].item() == 77
+    finally:
+        store.close()
+
+
+def test_spdk_partial_publication_read_failure_and_release_retry():
+    from mori.umbp_sparse.spdk import SpdkTier
+
+    class Proxy:
+        def __init__(self):
+            self.values = {}
+            self.short_write = False
+            self.short_read = False
+            self.remove_error = False
+
+        def transfer(self, keys, data, write):
+            status = []
+            for i, key in enumerate(keys):
+                if write and not (self.short_write and i == 1):
+                    self.values[key] = data[i].copy()
+                if not write and key in self.values:
+                    data[i] = self.values[key]
+                status.append(key in self.values and (write or not self.short_read))
+            return status
+
+        def remove(self, keys):
+            for key in keys:
+                self.values.pop(key, None)
+            return [not self.remove_error] * len(keys)
+
+    proxy = Proxy()
+    tier = SpdkTier(proxy)
+    host = torch.arange(3).byte().view(3, 1).expand(3, PAGE).contiguous()
+    dst = torch.zeros_like(host)
+    store = SparseRefill(tier, PAGE)
+    try:
+        proxy.short_write = True
+        store.publish(0, range(3), {1: host})
+        assert not proxy.values and not store.owners
+        proxy.short_write = False
+        store.publish(0, range(3), {1: host})
+        host.fill_(8)
+        store.submit(1, plan([2, 1], [0, 1]), host, dst)
+        store.finish(1)
+        assert dst[:, 0].tolist() == [2, 1, 0]
+        proxy.short_read = True
+        store.submit(1, plan([2, 1], [0, 1]), host, dst)
+        store.finish(1)
+        assert dst[:, 0].tolist() == [8, 8, 0]
+        proxy.remove_error = True
+        with pytest.raises(OSError, match="release every page"):
+            store.release(0)
+        proxy.remove_error = False
+        store.release(0)
+        assert not tier.cleanup and not store.owners
+    finally:
+        store.close()
+
+
+def test_hipfile_timeout_owns_fd_until_native_return(tmp_path, monkeypatch):
+    tier = FileTier(tmp_path, timeout=0.01)
+    segment = tier.seal(torch.arange(PAGE).byte())
+    segment.direct_fd = os.dup(segment.file.fileno())
+    tier.read_gpu = object()
+    entered, resume, completed = threading.Event(), threading.Event(), threading.Event()
+    observed = []
+
+    def delayed(pages, fd):
+        entered.set()
+        try:
+            assert resume.wait(10)
+            os.lseek(fd, 0, os.SEEK_SET)
+            observed.append(os.read(fd, 1))
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(segment, "_read_gpu", delayed)
+    try:
+        finish = segment.submit((0,))
+        assert entered.wait(10)
+        with pytest.raises(TimeoutError):
+            finish()
+        with pytest.raises(OSError, match="timed out"):
+            segment.submit((0,))
+        segment.close()
+        tier.close()
+        resume.set()
+        assert completed.wait(10) and observed == [bytes(1)]
+    finally:
+        resume.set()
+        segment.close()
+        tier.close()

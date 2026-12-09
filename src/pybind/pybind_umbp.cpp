@@ -44,6 +44,10 @@ namespace mori {
 using namespace umbp;
 
 void RegisterMoriUmbp(py::module_& m) {
+  RegisterSparseFileReader(m);
+#ifdef MORI_SPARSE_SPDK_PROXY
+  RegisterSparseSpdkStore(m);
+#endif
 #ifdef UMBP_ENABLE_GDS
   m.def("umbp_hipfile_available", &GdsEngine::Available);
   // The caller holds an O_DIRECT fd and owns the page-aligned GPU scratch

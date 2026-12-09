@@ -67,3 +67,29 @@ def test_registered_backend_on_consumer_stream():
         assert (dst[2].cpu() == 79).all() and (dst[6].cpu() == 79).all()
     finally:
         store.close()
+
+
+@pytest.mark.skipif(
+    "MORI_TEST_SPARSE_TIER" not in os.environ, reason="no provisioned tier"
+)
+def test_native_storage_multiwave_and_short_read():
+    config = json.loads(os.environ["MORI_TEST_SPARSE_TIER"])
+    if config["backend"] not in ("cco-proxy", "io_uring", "posix"):
+        pytest.skip("requires the native file reader")
+    device = torch.device("cuda", torch.cuda.current_device())
+    tier = make_tier(config, device)
+    pages = torch.arange(143).byte().view(-1, 1).expand(-1, 4096).contiguous()
+    segment = tier.seal(pages.reshape(-1))
+    try:
+        # Two full queue laps, a partial wave and a second ticket on the same queue.
+        order = tuple(reversed(range(len(pages)))) + (3, 7)
+        for _ in range(2):
+            assert torch.equal(segment.submit(order)(), pages[list(order)])
+        segment.file.truncate(4096)
+        with pytest.raises(RuntimeError):
+            segment.submit((0, 142))()
+        with pytest.raises((IndexError, ValueError)):
+            segment.submit((143,))()
+    finally:
+        segment.close()
+        tier.close()
