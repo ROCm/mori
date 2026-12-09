@@ -360,14 +360,16 @@ jobs:
           # known_bug are expected to fail until fixed. The step fails on a new failure,
           # or on a known bug that now passes (its fix PR removes the known_bug lines).
           # MORI_IO_FAULT_TARGET_GPU=0 keeps both ends on one NIC if two cannot reach each other.
+          # test_engine runs here too: some of its cases inject faults and skip in the plain build.
           REPORT=$GITHUB_WORKSPACE/build_fault/fault_report.md
           set +e
           $CT exec -e GITHUB_ACTIONS=true -e MORI_IO_FAULT_REPORT=$REPORT $CONTAINER bash -c "
             set -e
             cd $GITHUB_WORKSPACE
             cmake -B build_fault -DBUILD_IO=ON -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF -DBUILD_SHMEM=OFF -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF -DBUILD_METRICS=OFF -DENABLE_IO_FAULT_INJECTION=ON
-            cmake --build build_fault -j --target test_fault_injection test_fault_injector test_flat_yaml
+            cmake --build build_fault -j --target test_fault_injection test_fault_injector test_flat_yaml test_engine
             timeout 60 ./build_fault/tests/cpp/test_flat_yaml
+            timeout 300 ./build_fault/tests/cpp/test_engine
             MORI_IO_LOG_LEVEL=error ./build_fault/tests/cpp/test_fault_injection --check-catalog
             MORI_IO_LOG_LEVEL=error MORI_IO_FAULT_CATALOG=async_events.yaml ./build_fault/tests/cpp/test_fault_injection --check-catalog
             MORI_IO_LOG_LEVEL=error ./build_fault/tests/cpp/test_fault_injection --check-async-sources
