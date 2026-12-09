@@ -314,9 +314,9 @@ struct PoolClientConfig {
   // See UMBPDistributedConfig::prefetch_budget_bytes.
   size_t prefetch_budget_bytes = 16ULL << 30;
 
-  // See UMBPDistributedConfig::ranged_locality and ranged_locality_prefetch;
-  // PoolClient runs with EffectiveRangedLocality() of the two.
-  RangedLocality ranged_locality = RangedLocality::kFull;
+  // See UMBPDistributedConfig::cache_remote_range_fetches and ranged_locality_prefetch;
+  // PoolClient runs with EffectiveCacheRemoteRangeFetches() of the two.
+  CacheRemoteRangeFetches cache_remote_range_fetches = CacheRemoteRangeFetches::kWholeAndPartial;
   bool ranged_locality_prefetch = true;
 
   // See UMBPDistributedConfig::remote_single_flight.
@@ -422,7 +422,7 @@ inline PoolClientConfig ToPoolClientConfig(const UMBPDistributedConfig& dc,
   pc.cache_remote_admission = dc.cache_remote_admission;
   pc.admission_max_block_bytes = dc.admission_max_block_bytes;
   pc.prefetch_budget_bytes = dc.prefetch_budget_bytes;
-  pc.ranged_locality = dc.ranged_locality;
+  pc.cache_remote_range_fetches = dc.cache_remote_range_fetches;
   pc.ranged_locality_prefetch = dc.ranged_locality_prefetch;
   pc.remote_single_flight = dc.remote_single_flight;
   pc.remote_single_flight_wait_ms = dc.remote_single_flight_wait_ms;

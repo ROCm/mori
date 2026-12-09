@@ -34,7 +34,7 @@
 //                         layer group at a time (sglang's layer-wise reader):
 //                         bytes on the wire per key.
 //
-//   --mode=off|free_only|full   ranged_locality of node A
+//   --mode=none|whole_only|whole_and_partial   cache_remote_range_fetches of node A
 //   --single_flight=0|1         remote_single_flight of node A
 
 #include <algorithm>
@@ -61,10 +61,10 @@ namespace {
 
 struct Args {
   std::string scenario = "capacity";
-  std::string mode = "full";
+  std::string mode = "whole_and_partial";
   bool single_flight = true;
   size_t page = 64 * 1024;
-  size_t object_pages = 16;     // 1 MiB objects
+  size_t object_pages = 16;      // 1 MiB objects
   size_t capacity_objects = 64;  // per node, capacity scenario
   size_t steps = 400;
   size_t window = 8;
@@ -107,9 +107,9 @@ Args Parse(int argc, char** argv) {
   return a;
 }
 
-RangedLocality ParseMode(const std::string& mode) {
-  RangedLocality out = RangedLocality::kFull;
-  if (!ParseRangedLocality(mode, &out)) {
+CacheRemoteRangeFetches ParseMode(const std::string& mode) {
+  CacheRemoteRangeFetches out = CacheRemoteRangeFetches::kWholeAndPartial;
+  if (!ParseCacheRemoteRangeFetches(mode, &out)) {
     std::fprintf(stderr, "unknown --mode=%s\n", mode.c_str());
     std::exit(2);
   }
@@ -137,7 +137,7 @@ class Cluster {
     thread_.join();
   }
 
-  PoolClient* Add(const std::string& id, size_t capacity_bytes, RangedLocality locality,
+  PoolClient* Add(const std::string& id, size_t capacity_bytes, CacheRemoteRangeFetches mode,
                   bool single_flight, double evict_high, double evict_low) {
     auto node = std::make_unique<Node>();
     const size_t scratch = args_.ObjectBytes() * args_.threads;
@@ -157,7 +157,7 @@ class Cluster {
         {node->get.data(), node->get.size(), /*numa_node=*/-1, /*shards=*/args_.threads}};
     cfg.ranged_put_scratch = {{node->put.data(), node->put.size(), -1, args_.threads}};
     cfg.cache_remote_fetches = false;
-    cfg.ranged_locality = locality;
+    cfg.cache_remote_range_fetches = mode;
     cfg.remote_single_flight = single_flight;
     cfg.local_evict_high_watermark = evict_high;
     cfg.local_evict_low_watermark = evict_low;
@@ -251,8 +251,8 @@ int Capacity(const Args& a) {
   const size_t capacity = a.capacity_objects * a.ObjectBytes();
   PoolClient* reader = cluster.Add("bench-a", capacity, ParseMode(a.mode), a.single_flight,
                                    /*evict_high=*/0.85, /*evict_low=*/0.75);
-  PoolClient* other = cluster.Add("bench-b", capacity, RangedLocality::kOff, a.single_flight, 0.85,
-                                  0.75);
+  PoolClient* other =
+      cluster.Add("bench-b", capacity, CacheRemoteRangeFetches::kNone, a.single_flight, 0.85, 0.75);
   std::mt19937 rng(a.seed);
   std::vector<std::string> keys;
   size_t reads = 0, misses = 0, put_failures = 0;
@@ -264,8 +264,8 @@ int Capacity(const Args& a) {
     // A full pool refuses the put until local eviction frees room; an engine
     // retries its stores the same way.
     bool stored = false;
-    for (int attempt = 0; attempt < 200 && !(stored = PutOn(owner, keys.back(),
-                                                            Object(a.ObjectBytes(), t)));
+    for (int attempt = 0;
+         attempt < 200 && !(stored = PutOn(owner, keys.back(), Object(a.ObjectBytes(), t)));
          ++attempt) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
@@ -312,9 +312,9 @@ int Capacity(const Args& a) {
 int Tp(const Args& a, bool partial) {
   Cluster cluster(a);
   const size_t big = (a.keys + 8) * a.ObjectBytes();
-  PoolClient* reader =
-      cluster.Add("bench-a", big, ParseMode(a.mode), a.single_flight, 0.99, 0.98);
-  PoolClient* holder = cluster.Add("bench-b", big, RangedLocality::kOff, true, 0.99, 0.98);
+  PoolClient* reader = cluster.Add("bench-a", big, ParseMode(a.mode), a.single_flight, 0.99, 0.98);
+  PoolClient* holder =
+      cluster.Add("bench-b", big, CacheRemoteRangeFetches::kNone, true, 0.99, 0.98);
   std::vector<std::string> keys;
   for (size_t k = 0; k < a.keys; ++k) {
     keys.push_back(Key(partial ? "tpp-" : "tpw-", k));
@@ -331,8 +331,8 @@ int Tp(const Args& a, bool partial) {
   std::atomic<size_t> failures{0};
   const auto start = std::chrono::steady_clock::now();
   for (size_t first = 0; first < keys.size(); first += a.batch) {
-    const std::vector<std::string> batch(
-        keys.begin() + first, keys.begin() + std::min(keys.size(), first + a.batch));
+    const std::vector<std::string> batch(keys.begin() + first,
+                                         keys.begin() + std::min(keys.size(), first + a.batch));
     std::atomic<size_t> ready{0};
     std::vector<std::thread> ranks;
     for (size_t r = 0; r < a.threads; ++r) {

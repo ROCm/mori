@@ -20,7 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// What each ranged_locality mode leaves on the reading node after a remote
+// What each cache_remote_range_fetches mode leaves on the reading node after a remote
 // ranged read, for both read shapes: a read whose ranges tile the object in
 // order (vLLM's), and one that takes part of it (sglang's layer-wise reader).
 //
@@ -66,7 +66,7 @@ std::vector<char> MakeObject(unsigned seed) {
   return object;
 }
 
-class RangedLocalityTest : public ::testing::Test {
+class CacheRemoteRangeFetchesTest : public ::testing::Test {
  protected:
   // A client and the arenas it was handed; the arenas must outlive it.
   struct Node {
@@ -86,7 +86,7 @@ class RangedLocalityTest : public ::testing::Test {
     }
     ASSERT_NE(master_->GetBoundPort(), 0);
     master_address_ = "localhost:" + std::to_string(master_->GetBoundPort());
-    target_ = MakeNode("locality-target", kTargetCapacity, RangedLocality::kFull);
+    target_ = MakeNode("mode-target", kTargetCapacity, CacheRemoteRangeFetches::kWholeAndPartial);
   }
 
   void TearDown() override {
@@ -101,7 +101,7 @@ class RangedLocalityTest : public ::testing::Test {
 
   // Owned by the fixture, so every client outlives the case that made it.
   // With `numa_nodes`, the medium is one buffer of `capacity` on each.
-  PoolClient* MakeNode(const std::string& node_id, size_t capacity, RangedLocality locality,
+  PoolClient* MakeNode(const std::string& node_id, size_t capacity, CacheRemoteRangeFetches mode,
                        bool locality_prefetch = true, bool single_flight = true,
                        const std::vector<int>& numa_nodes = {}) {
     nodes_.push_back(std::make_unique<Node>());
@@ -123,7 +123,7 @@ class RangedLocalityTest : public ::testing::Test {
     cfg.ranged_get_scratch = {{node->get_scratch.data(), node->get_scratch.size()}};
     cfg.ranged_put_scratch = {{node->put_scratch.data(), node->put_scratch.size()}};
     cfg.cache_remote_fetches = false;
-    cfg.ranged_locality = locality;
+    cfg.cache_remote_range_fetches = mode;
     cfg.ranged_locality_prefetch = locality_prefetch;
     cfg.remote_single_flight = single_flight;
     node->client = std::make_unique<PoolClient>(std::move(cfg));
@@ -133,9 +133,9 @@ class RangedLocalityTest : public ::testing::Test {
     return node->client.get();
   }
 
-  PoolClient* MakeReader(const std::string& node_id, RangedLocality locality,
+  PoolClient* MakeReader(const std::string& node_id, CacheRemoteRangeFetches mode,
                          bool locality_prefetch = true, bool single_flight = true) {
-    return MakeNode(node_id, kReaderCapacity, locality, locality_prefetch, single_flight);
+    return MakeNode(node_id, kReaderCapacity, mode, locality_prefetch, single_flight);
   }
 
   // Writes the target's medium directly, so the only copy is on the target.
@@ -203,27 +203,28 @@ class RangedLocalityTest : public ::testing::Test {
   PoolClient* target_ = nullptr;
 };
 
-// What each mode keeps: a copy is free when the read already brought the whole
-// object, and costs a second fetch when it took only part.  The deprecated
-// prefetch switch lowers full to free_only and nothing else.
-TEST_F(RangedLocalityTest, EachModeKeepsWhatItPaysFor) {
+// What each mode keeps: a copy of a whole read costs no second fetch, one of a
+// partial read does.  The deprecated prefetch switch lowers whole_and_partial
+// to whole_only and nothing else.
+TEST_F(CacheRemoteRangeFetchesTest, EachModeKeepsWhatItPaysFor) {
   struct Case {
     const char* name;
-    RangedLocality locality;
+    CacheRemoteRangeFetches mode;
     bool locality_prefetch;
     bool keeps_whole;
     bool keeps_part;
   };
   const Case cases[] = {
-      {"off", RangedLocality::kOff, true, false, false},
-      {"free_only", RangedLocality::kFreeOnly, true, true, false},
-      {"full", RangedLocality::kFull, true, true, true},
-      {"full_prefetch_off", RangedLocality::kFull, false, true, false},
+      {"none", CacheRemoteRangeFetches::kNone, true, false, false},
+      {"whole_only", CacheRemoteRangeFetches::kWholeOnly, true, true, false},
+      {"whole_and_partial", CacheRemoteRangeFetches::kWholeAndPartial, true, true, true},
+      {"whole_and_partial_prefetch_off", CacheRemoteRangeFetches::kWholeAndPartial, false, true,
+       false},
   };
   unsigned seed = 1;
   for (const Case& c : cases) {
     SCOPED_TRACE(c.name);
-    auto reader = MakeReader(std::string("locality-") + c.name, c.locality, c.locality_prefetch);
+    auto reader = MakeReader(std::string("mode-") + c.name, c.mode, c.locality_prefetch);
     const std::string whole_key = std::string(c.name) + "-whole";
     const std::string part_key = std::string(c.name) + "-part";
     const std::vector<char> object = MakeObject(seed++);
@@ -249,11 +250,11 @@ TEST_F(RangedLocalityTest, EachModeKeepsWhatItPaysFor) {
   }
 }
 
-// off keeps no copy of either shape, and every byte still arrives, including
+// none keeps no copy of either shape, and every byte still arrives, including
 // when several readers want the same key at once.
-TEST_F(RangedLocalityTest, OffKeepsNoCopyUnderConcurrentReaders) {
-  auto reader = MakeReader("locality-off-concurrent", RangedLocality::kOff);
-  const std::string key = "off-concurrent";
+TEST_F(CacheRemoteRangeFetchesTest, NoneKeepsNoCopyUnderConcurrentReaders) {
+  auto reader = MakeReader("mode-none-concurrent", CacheRemoteRangeFetches::kNone);
+  const std::string key = "none-concurrent";
   const std::vector<char> object = MakeObject(11);
   PutOnTarget(key, object);
   Publish(reader, {key});
@@ -289,7 +290,7 @@ TEST_F(RangedLocalityTest, OffKeepsNoCopyUnderConcurrentReaders) {
 // A whole read's slot is on the caller's NUMA node, as the arena is: read into
 // the last GPU, the copy is in that GPU's node's buffer, though the other
 // node's is as empty.
-TEST_F(RangedLocalityTest, SlotIsOnTheCallersNumaNode) {
+TEST_F(CacheRemoteRangeFetchesTest, SlotIsOnTheCallersNumaNode) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices < 1) GTEST_SKIP() << "no GPU";
   int first_node = -1;
@@ -300,9 +301,9 @@ TEST_F(RangedLocalityTest, SlotIsOnTheCallersNumaNode) {
     GTEST_SKIP() << "needs GPUs on two NUMA nodes";
   }
   PoolClient* reader =
-      MakeNode("locality-numa", kReaderCapacity, RangedLocality::kFreeOnly,
+      MakeNode("mode-numa", kReaderCapacity, CacheRemoteRangeFetches::kWholeOnly,
                /*locality_prefetch=*/true, /*single_flight=*/true, {first_node, last_node});
-  const std::string key = "locality-numa-remote";
+  const std::string key = "mode-numa-remote";
   const auto object = MakeObject(61);
   PutOnTarget(key, object);
   Publish(reader, {key});

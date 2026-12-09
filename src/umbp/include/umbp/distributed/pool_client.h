@@ -674,7 +674,7 @@ class PoolClient {
   // object_size`): the whole-object reader would otherwise pull every object
   // twice, once for itself and once for a cache it just filled.
   //
-  // Best-effort in every direction: gated by ranged_locality = full and the
+  // Best-effort in every direction: gated by cache_remote_range_fetches = whole_and_partial and the
   // re-cache admission policy, deduplicated against both the queue and this
   // node's medium, bounded, and silent on failure.  It never runs on, and never
   // blocks, the read that scheduled it.  True if a pull was queued.
@@ -691,17 +691,17 @@ class PoolClient {
   // this call committed the object.
   bool MaybeInstallCompleteArenaObject(const std::string& key, const void* arena_slice,
                                        size_t object_size);
-  // The mode this node runs with; see RangedLocality.
-  RangedLocality RangedLocalityMode() const;
+  // The mode this node runs with; see CacheRemoteRangeFetches.
+  CacheRemoteRangeFetches CacheRemoteRangeFetchesMode() const;
   // The two locality paths are gated separately, because they do not cost the
   // same thing.
   //
   // Landing the object in this node's medium when it is ALREADY IN HAND -- the
   // arena slice is the whole object, or the peer can write straight into a slot
-  // -- costs nothing on the wire, only capacity.  Every mode but off keeps it.
+  // -- costs nothing on the wire, only capacity.  Every mode but none keeps it.
   bool CanInstallLocally() const;
   // Fetching the object a SECOND time in the background costs up to one extra
-  // copy of it on the wire.  Only full does that, sized by the re-cache
+  // copy of it on the wire.  Only whole_and_partial does that, sized by the re-cache
   // admission policy.
   bool LocalityPrefetchAdmits(size_t object_size) const;
   // Background worker that drains recache_queue_ and performs the DRAM install

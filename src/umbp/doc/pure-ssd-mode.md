@@ -240,10 +240,10 @@ L3 is ~1.3x faster than cold recompute at 4K and ~9x by 128K.
   node registers no DRAM pool.
 - `cache_remote_fetches: false` keeps remote-fetch cost honest by not re-caching
   whole-object remote reads. It does **not** cover remote *ranged* reads; those
-  follow `ranged_locality`: `off` keeps no copy, `free_only` keeps only the
-  copies whose every byte the read already brought (nothing more on the wire),
-  and `full`, the default and the production hit-rate setup, also pulls the
-  whole object again after a partial read.
+  follow `cache_remote_range_fetches`: `none` keeps no copy, `whole_only` keeps
+  only the copies whose every byte the read already brought (nothing more on the
+  wire), and `whole_and_partial`, the default and the production hit-rate setup,
+  also pulls the whole object again after a partial read.
 - **SPDK.** `UMBP_SPDK_REACTOR_MASK` defaults to `0x1` — a single core polling
   all drives. Give it at least one core per drive (`0x3`, `0xf`, …) before
   expecting multi-drive scaling on that path. Multi-drive tiers and SPDK RAID0

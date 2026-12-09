@@ -1072,19 +1072,24 @@ bool PoolClient::Init() {
   // is consulted at all -- it is worth 30% of a fully-local call.
   //
   // ranged_locality_prefetch and ranged_whole_object_cache are what the two
-  // switches ranged_locality replaced were called, printed as the mode implies
-  // them: deployment scripts grep for that pair to confirm their configuration.
-  const RangedLocality locality = RangedLocalityMode();
+  // switches cache_remote_range_fetches replaced were called, printed as the
+  // mode implies them: deployment scripts grep for that pair to confirm their
+  // configuration.
+  const CacheRemoteRangeFetches mode = CacheRemoteRangeFetchesMode();
   MORI_UMBP_INFO(
       "[PoolClient] routing: local_first={} cache_remote_fetches={} ranged_locality_prefetch={} "
-      "ranged_whole_object_cache={} ranged_locality={} remote_single_flight={} (wait {} ms)",
-      config_.local_first, config_.cache_remote_fetches, locality == RangedLocality::kFull,
-      locality != RangedLocality::kOff, RangedLocalityName(locality), config_.remote_single_flight,
+      "ranged_whole_object_cache={} cache_remote_range_fetches={} "
+      "remote_single_flight={} (wait {} ms)",
+      config_.local_first, config_.cache_remote_fetches,
+      mode == CacheRemoteRangeFetches::kWholeAndPartial, mode != CacheRemoteRangeFetches::kNone,
+      CacheRemoteRangeFetchesName(mode), config_.remote_single_flight,
       config_.remote_single_flight_wait_ms);
-  if (!config_.ranged_locality_prefetch && config_.ranged_locality == RangedLocality::kFull) {
+  if (!config_.ranged_locality_prefetch &&
+      config_.cache_remote_range_fetches == CacheRemoteRangeFetches::kWholeAndPartial) {
     MORI_UMBP_WARN(
-        "[PoolClient] ranged_locality_prefetch=false is deprecated; it lowers ranged_locality "
-        "from full to free_only. Set ranged_locality (UMBP_DISTRIBUTED_RANGED_LOCALITY) instead.");
+        "[PoolClient] ranged_locality_prefetch=false is deprecated; it lowers "
+        "cache_remote_range_fetches from whole_and_partial to whole_only. Set "
+        "cache_remote_range_fetches (UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES) instead.");
   }
 
   if (master_client_) master_client_->SetBackendRegistry(&registry_);
@@ -1197,8 +1202,10 @@ bool PoolClient::Init() {
   // Start the async re-cache worker only when something can feed it and this
   // node has an exportable local medium to install into.  Three independent
   // producers share it: cache_remote_fetches (whole-object BatchGet),
-  // ranged_locality = full (partial remote ranged reads) and BatchPrefetch.
-  if ((config_.cache_remote_fetches || RangedLocalityMode() == RangedLocality::kFull ||
+  // cache_remote_range_fetches = whole_and_partial (partial remote ranged reads) and
+  // BatchPrefetch.
+  if ((config_.cache_remote_fetches ||
+       CacheRemoteRangeFetchesMode() == CacheRemoteRangeFetches::kWholeAndPartial ||
        config_.prefetch_budget_bytes > 0) &&
       registry_.Get(medium_) != nullptr) {
     {
@@ -2248,8 +2255,9 @@ void PoolClient::MaybeReCacheAfterRemote(const std::string& key, const void* src
 // bounded when objects are multi-MiB.
 constexpr size_t kPrefetchBatchMax = 256;
 
-RangedLocality PoolClient::RangedLocalityMode() const {
-  return EffectiveRangedLocality(config_.ranged_locality, config_.ranged_locality_prefetch);
+CacheRemoteRangeFetches PoolClient::CacheRemoteRangeFetchesMode() const {
+  return EffectiveCacheRemoteRangeFetches(config_.cache_remote_range_fetches,
+                                          config_.ranged_locality_prefetch);
 }
 
 bool PoolClient::CanInstallLocally() const {
@@ -2258,10 +2266,10 @@ bool PoolClient::CanInstallLocally() const {
 }
 
 bool PoolClient::LocalityPrefetchAdmits(size_t object_size) const {
-  if (RangedLocalityMode() != RangedLocality::kFull) return false;
+  if (CacheRemoteRangeFetchesMode() != CacheRemoteRangeFetches::kWholeAndPartial) return false;
   if (!CanInstallLocally()) return false;
   // Same admission policy as the non-ranged re-cache, minus its enable flag:
-  // ranged_locality is this path's switch and was checked above, so the
+  // cache_remote_range_fetches is this path's switch and was checked above, so the
   // predicate is asked only about the policy and the block size.
   return ShouldAdmitReCache(/*cache_remote_fetches=*/true, config_.cache_remote_admission,
                             config_.admission_max_block_bytes, object_size);
@@ -2269,7 +2277,8 @@ bool PoolClient::LocalityPrefetchAdmits(size_t object_size) const {
 
 bool PoolClient::MaybeInstallCompleteArenaObject(const std::string& key, const void* arena_slice,
                                                  size_t object_size) {
-  if (RangedLocalityMode() == RangedLocality::kOff || !CanInstallLocally()) return false;
+  if (CacheRemoteRangeFetchesMode() == CacheRemoteRangeFetches::kNone || !CanInstallLocally())
+    return false;
   // Synchronous on purpose, and cheap relative to the alternative: the slice is
   // live only until the next sub-batch reuses it, and a local copy of the
   // object beats a second RDMA of the same bytes.  This is also exactly what
@@ -4117,7 +4126,8 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
   // its slots are committed, and on every exit after this point.
   LedEpisodes led;
   ScopeExit finish_led{[this, &led] { FinishRemoteEpisodes(&led); }};
-  if (followers != nullptr && RangedLocalityMode() != RangedLocality::kOff && CanInstallLocally()) {
+  if (followers != nullptr && CacheRemoteRangeFetchesMode() != CacheRemoteRangeFetches::kNone &&
+      CanInstallLocally()) {
     ClaimRemoteFetches(keys, &units, &unit_ok, &led, followers);
   }
 
@@ -4856,8 +4866,9 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
   // Only a unit that is the whole object can go straight into a slot.  No size
   // cap: the bytes are crossing the wire either way, so landing them in a slot
   // instead of the arena costs nothing extra on the wire -- only the capacity
-  // that ranged_locality = off declines to spend.
-  const bool can_install = RangedLocalityMode() != RangedLocality::kOff && CanInstallLocally();
+  // that cache_remote_range_fetches = none declines to spend.
+  const bool can_install =
+      CacheRemoteRangeFetchesMode() != CacheRemoteRangeFetches::kNone && CanInstallLocally();
   std::vector<size_t> candidates;
   for (size_t i = 0; i < units.size(); ++i) {
     if (can_install && units[i].holds_whole_object) {

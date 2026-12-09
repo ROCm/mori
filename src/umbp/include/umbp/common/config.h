@@ -335,42 +335,47 @@ inline bool ShouldAdmitReCache(bool cache_remote_fetches, CacheRemoteAdmission p
 // next read of the key is served by this node instead of the peer.  A copy
 // always costs local capacity; the modes differ in what else they pay.
 //
-//   kOff       keep nothing.
-//   kFreeOnly  keep a copy only when the read itself brought the whole object,
-//              i.e. its ranges tile the object in order from byte 0.  The bytes
-//              are already here, so nothing more crosses the wire.
-//   kFull      also pull the whole object in the background after a read that
-//              took only part of it -- up to one more copy of it on the wire --
-//              gated by cache_remote_admission / admission_max_block_bytes.
+//   kNone             keep nothing, at the cost of pulling the key again on
+//                     every read: concurrent whole reads of one key each pull
+//                     it, so a TP-replicated key is pulled up to tp_size times.
+//   kWholeOnly        keep a copy only when the read itself brought the whole
+//                     object, i.e. its ranges tile the object in order from
+//                     byte 0.  The bytes are already here, so nothing more
+//                     crosses the wire; the copy still takes capacity.
+//   kWholeAndPartial  also pull the whole object in the background after a read
+//                     that took only part of it -- up to one more copy of it on
+//                     the wire -- gated by cache_remote_admission /
+//                     admission_max_block_bytes.
 //
 // Which reads are whole is a property of the caller: vLLM's connector reads a
 // block's every layer at once, sglang's layer-wise reader one layer group at a
-// time.  So for vLLM free_only and full coincide, and for sglang free_only and
-// off do.
-enum class RangedLocality : int {
-  kOff = 0,
-  kFreeOnly = 1,
-  kFull = 2,
+// time.  So for vLLM whole_only and whole_and_partial coincide, and for sglang
+// whole_only and none do.
+enum class CacheRemoteRangeFetches : int {
+  kNone = 0,
+  kWholeOnly = 1,
+  kWholeAndPartial = 2,
 };
 
-inline const char* RangedLocalityName(RangedLocality mode) {
+inline const char* CacheRemoteRangeFetchesName(CacheRemoteRangeFetches mode) {
   switch (mode) {
-    case RangedLocality::kOff:
-      return "off";
-    case RangedLocality::kFreeOnly:
-      return "free_only";
-    case RangedLocality::kFull:
-      return "full";
+    case CacheRemoteRangeFetches::kNone:
+      return "none";
+    case CacheRemoteRangeFetches::kWholeOnly:
+      return "whole_only";
+    case CacheRemoteRangeFetches::kWholeAndPartial:
+      return "whole_and_partial";
   }
   return "unknown";
 }
 
-// Accepts the names RangedLocalityName returns, in any case.
-inline bool ParseRangedLocality(std::string value, RangedLocality* out) {
+// Accepts the names CacheRemoteRangeFetchesName returns, in any case.
+inline bool ParseCacheRemoteRangeFetches(std::string value, CacheRemoteRangeFetches* out) {
   for (char& ch : value) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  for (RangedLocality mode :
-       {RangedLocality::kOff, RangedLocality::kFreeOnly, RangedLocality::kFull}) {
-    if (value == RangedLocalityName(mode)) {
+  for (CacheRemoteRangeFetches mode :
+       {CacheRemoteRangeFetches::kNone, CacheRemoteRangeFetches::kWholeOnly,
+        CacheRemoteRangeFetches::kWholeAndPartial}) {
+    if (value == CacheRemoteRangeFetchesName(mode)) {
       *out = mode;
       return true;
     }
@@ -378,14 +383,15 @@ inline bool ParseRangedLocality(std::string value, RangedLocality* out) {
   return false;
 }
 
-// The mode a node runs with: `ranged_locality`, lowered to kFreeOnly by the
+// The mode a node runs with: `cache_remote_range_fetches`, lowered to kWholeOnly by the
 // deprecated `ranged_locality_prefetch = false` that predates it.
-inline RangedLocality EffectiveRangedLocality(RangedLocality ranged_locality,
-                                              bool ranged_locality_prefetch) {
-  if (!ranged_locality_prefetch && ranged_locality == RangedLocality::kFull) {
-    return RangedLocality::kFreeOnly;
+inline CacheRemoteRangeFetches EffectiveCacheRemoteRangeFetches(
+    CacheRemoteRangeFetches cache_remote_range_fetches, bool ranged_locality_prefetch) {
+  if (!ranged_locality_prefetch &&
+      cache_remote_range_fetches == CacheRemoteRangeFetches::kWholeAndPartial) {
+    return CacheRemoteRangeFetches::kWholeOnly;
   }
-  return ranged_locality;
+  return cache_remote_range_fetches;
 }
 
 // User-facing HBM-tier knobs for distributed mode. Unlike dram/ssd, HBM has
@@ -478,16 +484,16 @@ struct UMBPDistributedConfig {
 
   // Re-cache what a remote NON-ranged BatchGet fetched, by copying it out of the
   // caller's destination buffer.  Ranged reads never use this path; their
-  // local copies are ranged_locality's.
+  // local copies are cache_remote_range_fetches's.
   bool cache_remote_fetches = true;
 
-  // Local copies of remote ranged reads; see RangedLocality.  The default keeps
+  // Local copies of remote ranged reads; see CacheRemoteRangeFetches.  The default keeps
   // every copy the ranged path has always kept.
-  RangedLocality ranged_locality = RangedLocality::kFull;
+  CacheRemoteRangeFetches cache_remote_range_fetches = CacheRemoteRangeFetches::kWholeAndPartial;
 
-  // Deprecated: false lowers ranged_locality from full to free_only, which is
-  // all it ever switched off (the background pull after a partial read).  Kept
-  // so a config written before ranged_locality keeps its meaning.
+  // Deprecated: false lowers cache_remote_range_fetches from whole_and_partial to whole_only, which
+  // is all it ever switched off (the background pull after a partial read).  Kept so a config
+  // written before cache_remote_range_fetches keeps its meaning.
   bool ranged_locality_prefetch = true;
 
   // One remote pull per key per node at a time.  Concurrent whole-object ranged
@@ -496,7 +502,7 @@ struct UMBPDistributedConfig {
   // over RDMA and each commit it, and all but the first commit are thrown away.
   // With this on, the first read pulls and commits; the others wait for that
   // commit (up to remote_single_flight_wait_ms) and read the local copy, or
-  // pull it themselves if it did not land.  Under ranged_locality = off nothing
+  // pull it themselves if it did not land.  Under cache_remote_range_fetches = none nothing
   // is committed, so there is nothing to wait for and every read pulls.
   bool remote_single_flight = true;
   uint32_t remote_single_flight_wait_ms = 30000;
