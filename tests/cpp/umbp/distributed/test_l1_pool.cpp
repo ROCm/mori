@@ -26,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -33,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <ostream>
 #include <set>
 #include <string>
 #include <thread>
@@ -1597,11 +1599,15 @@ TEST_F(L1StoreTest, AnEvictedSlotItsOwnerIsStillWritingIsLostNotWritten) {
 }
 
 TEST_F(L1StoreTest, AnEvictionThatMayNotWaitForTheStoreLosesWhatWasNotWrittenAhead) {
-  Bring(/*ahead=*/0.0, /*write_at_eviction=*/false);
+  // A writer ahead whose share, a tenth of eight slots, is no whole slot: it
+  // runs and writes nothing. (With no writer at all the pools never write, and
+  // what they evict is dropped, not lost: see below.)
+  Bring(/*ahead=*/0.1, /*write_at_eviction=*/false);
   Cache(0, {"a", "b"}, 1);
   EvictAll(0);
   EXPECT_EQ(store->write_calls, 0);
   EXPECT_EQ(StatsOf("p0").lost_slots, 2u);
+  EXPECT_EQ(StatsOf("p0").dropped_unwritten_slots, 0u);
   EXPECT_TRUE(manager->Fetch("p1", {"a"}).slots.empty());
 }
 
@@ -1614,6 +1620,334 @@ TEST_F(L1StoreTest, AWriteTheStoreRefusesLosesTheContentAndSaysSo) {
   EXPECT_EQ(StatsOf("p0").written_back_slots, 0u);
   EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
   EXPECT_TRUE(manager->Fetch("p1", {"a"}).slots.empty());
+}
+
+// ------------------- pools that never write to the store ------------------- //
+
+// The variables `BackingStoreOptionsFromEnv` reads the write paths from, set
+// for one scope and put back after it. nullptr: unset.
+class WriteEnv {
+ public:
+  WriteEnv(const char* write, const char* ahead, const char* at_eviction) {
+    const char* values[] = {write, ahead, at_eviction};
+    for (size_t i = 0; i < 3; ++i) {
+      const char* old = std::getenv(kNames[i]);
+      had_[i] = old != nullptr;
+      if (had_[i]) old_[i] = old;
+      Set(kNames[i], values[i]);
+    }
+  }
+  ~WriteEnv() {
+    for (size_t i = 0; i < 3; ++i) Set(kNames[i], had_[i] ? old_[i].c_str() : nullptr);
+  }
+  WriteEnv(const WriteEnv&) = delete;
+  WriteEnv& operator=(const WriteEnv&) = delete;
+
+ private:
+  static void Set(const char* name, const char* value) {
+    if (value == nullptr) {
+      unsetenv(name);
+    } else {
+      setenv(name, value, 1);
+    }
+  }
+  static constexpr const char* kNames[3] = {"UMBP_L1_DRAM_WRITE", "UMBP_L1_DRAM_AHEAD",
+                                            "UMBP_L1_DRAM_WRITE_AT_EVICTION"};
+  bool had_[3] = {false, false, false};
+  std::string old_[3];
+};
+
+BackingStoreOptions OptionsFromEnv(const char* write, const char* ahead, const char* at_eviction) {
+  WriteEnv env(write, ahead, at_eviction);
+  return BackingStoreOptionsFromEnv();
+}
+
+TEST(L1StoreOptionsTest, TheWritePathsAreReadAsBeforeFromEveryOldValue) {
+  for (const char* write : {static_cast<const char*>(nullptr), "", "ahead", "neither"}) {
+    SCOPED_TRACE(write == nullptr ? "(unset)" : write);
+    BackingStoreOptions options = OptionsFromEnv(write, nullptr, nullptr);
+    EXPECT_EQ(options.ahead, 0.0);
+    EXPECT_TRUE(options.write_at_eviction);
+    EXPECT_FALSE(options.write_at_publish);
+    EXPECT_TRUE(options.Writes());
+    options = OptionsFromEnv(write, "0.25", "0");
+    EXPECT_EQ(options.ahead, 0.25);
+    EXPECT_FALSE(options.write_at_eviction);
+    EXPECT_FALSE(options.write_at_publish);
+    EXPECT_TRUE(options.Writes());
+  }
+  BackingStoreOptions options = OptionsFromEnv("publish", nullptr, nullptr);
+  EXPECT_EQ(options.ahead, 0.0);
+  EXPECT_TRUE(options.write_at_eviction);
+  EXPECT_TRUE(options.write_at_publish);
+  // Write-through with neither fallback still writes.
+  options = OptionsFromEnv("publish", "0", "0");
+  EXPECT_EQ(options.ahead, 0.0);
+  EXPECT_FALSE(options.write_at_eviction);
+  EXPECT_TRUE(options.write_at_publish);
+  EXPECT_TRUE(options.Writes());
+  options = OptionsFromEnv("publish", "0.5", "1");
+  EXPECT_EQ(options.ahead, 0.5);
+  EXPECT_TRUE(options.write_at_eviction);
+  EXPECT_TRUE(options.write_at_publish);
+}
+
+TEST(L1StoreOptionsTest, OffLeavesNoWritePathOnWhateverTheOtherVariablesSay) {
+  for (const char* ahead : {static_cast<const char*>(nullptr), "0", "0.5", "1"}) {
+    for (const char* at_eviction : {static_cast<const char*>(nullptr), "0", "1"}) {
+      SCOPED_TRACE(std::string(ahead == nullptr ? "(unset)" : ahead) + " / " +
+                   (at_eviction == nullptr ? "(unset)" : at_eviction));
+      const BackingStoreOptions options = OptionsFromEnv("off", ahead, at_eviction);
+      EXPECT_EQ(options.ahead, 0.0);
+      EXPECT_FALSE(options.write_at_eviction);
+      EXPECT_FALSE(options.write_at_publish);
+      EXPECT_FALSE(options.Writes());
+    }
+  }
+}
+
+TEST(L1StoreOptionsTest, TheThreeVariablesThatUsedToSpellItGiveTheSameOptionsAsOff) {
+  const BackingStoreOptions off = OptionsFromEnv("off", "1", "1");
+  const BackingStoreOptions spelled = OptionsFromEnv("ahead", "0", "0");
+  EXPECT_FALSE(spelled.Writes());
+  EXPECT_EQ(spelled.ahead, off.ahead);
+  EXPECT_EQ(spelled.write_at_eviction, off.write_at_eviction);
+  EXPECT_EQ(spelled.write_at_publish, off.write_at_publish);
+  EXPECT_EQ(spelled.threads, off.threads);
+  EXPECT_EQ(spelled.release_held, off.release_held);
+  // Unset is `ahead`.
+  EXPECT_FALSE(OptionsFromEnv(nullptr, "0", "0").Writes());
+}
+
+// The startup line: what it said before for every setting that writes, and
+// the plain truth for one that does not.
+TEST(L1StoreOptionsTest, TheStartupLineSaysWhatIsWrittenAndWhenNothingIs) {
+  BackingStoreOptions options;
+  EXPECT_EQ(DescribeBackingStoreWrites(options),
+            "a key's last L1 copy is written at its eviction, over 4 store calls at once");
+  options.ahead = 0.25;
+  EXPECT_EQ(DescribeBackingStoreWrites(options),
+            "a key's last L1 copy is written at its eviction and ahead of it, over 4 store calls "
+            "at once");
+  options.write_at_eviction = false;
+  EXPECT_EQ(
+      DescribeBackingStoreWrites(options),
+      "a key's last L1 copy is written only ahead of its eviction, over 4 store calls at once");
+  options = BackingStoreOptions{};
+  options.write_at_publish = true;
+  options.threads = 2;
+  EXPECT_EQ(DescribeBackingStoreWrites(options),
+            "every block is written once its publish has landed (UMBP_L1_DRAM_WRITE=publish); "
+            "what that misses, a key's last L1 copy is written at its eviction, over 2 store "
+            "calls at once");
+  options.write_at_eviction = false;
+  EXPECT_EQ(DescribeBackingStoreWrites(options),
+            "every block is written once its publish has landed (UMBP_L1_DRAM_WRITE=publish); "
+            "what that misses, a key's last L1 copy is written only ahead of its eviction, over 2 "
+            "store calls at once");
+  const std::string never =
+      "this server's L1 pools never write to the store (UMBP_L1_DRAM_WRITE=off, or "
+      "UMBP_L1_DRAM_AHEAD=0 with UMBP_L1_DRAM_WRITE_AT_EVICTION=0): a block whose last L1 copy "
+      "is evicted is dropped; what the store holds is still fetched from it, over 4 store calls "
+      "at once";
+  EXPECT_EQ(DescribeBackingStoreWrites(OptionsFromEnv("off", "1", "1")), never);
+  EXPECT_EQ(DescribeBackingStoreWrites(OptionsFromEnv("ahead", "0", "0")), never);
+}
+
+// The two ways to have pools that never write: the switch, here over
+// variables that ask for writes, and the three variables that used to spell
+// it. Everything below holds for both.
+struct NoWrites {
+  const char* name;
+  const char* write;
+  const char* ahead;
+  const char* at_eviction;
+};
+void PrintTo(const NoWrites& how, std::ostream* os) { *os << how.name; }
+
+class L1StoreNoWritesTest : public L1StoreTest, public ::testing::WithParamInterface<NoWrites> {
+ protected:
+  void BringNoWrites() {
+    const NoWrites& how = GetParam();
+    BackingStoreOptions options = OptionsFromEnv(how.write, how.ahead, how.at_eviction);
+    options.threads = 2;
+    options.release_held = release_held;
+    api = std::make_shared<RecordingApi>();
+    store = std::make_shared<FakeStore>();
+    manager = std::make_unique<PoolManager>(api);
+    manager->SetBackingStore(store, options);
+    L1PoolTest::BringPools();
+  }
+
+  // Another server's pool over the same store, one that writes -- the prefill
+  // tray's -- caches `keys` and evicts them: they are in the store, put there
+  // by someone else, and in no pool.
+  void AnotherServerStores(const std::vector<std::string>& keys, uint8_t first) {
+    auto other_api = std::make_shared<RecordingApi>();
+    PoolManager other(other_api);
+    BackingStoreOptions writes;
+    writes.threads = 2;
+    other.SetBackingStore(store, writes);
+    ASSERT_TRUE(other.Attach("q0", "g", 0, kBytes).status.ok);
+    ASSERT_TRUE(other.BindLayout("q0", TestLayout()).ok);
+    ASSERT_EQ(other.Open("q0").num_slots, kSlots);
+    AllocateResult got = other.Allocate("q0", static_cast<uint32_t>(keys.size()));
+    ASSERT_EQ(got.slots.size(), keys.size());
+    std::vector<Op> ops;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const uint8_t value = static_cast<uint8_t>(first + i);
+      std::memset(other_api->bases[0] + got.slots[i] * kUnitA, value, kUnitA);
+      std::memset(other_api->bases[0] + kSlots * kUnitA + got.slots[i] * kUnitB, value + 100,
+                  kUnitB);
+      ops.push_back(Op{OpKind::kPublish, got.slots[i], keys[i]});
+    }
+    for (uint32_t slot : got.slots) ops.push_back(Op{OpKind::kRelease, slot, ""});
+    ASSERT_TRUE(other.Apply("q0", ops).ok);
+    ASSERT_EQ(other.Allocate("q0", kSlots).slots.size(), kSlots);
+    ASSERT_EQ(store->Objects(), keys.size());
+  }
+};
+
+TEST_P(L1StoreNoWritesTest, NothingIsOfferedToTheStoreAndNoWriterIsStarted) {
+  BringNoWrites();
+  EXPECT_FALSE(manager->StoreWriterStarted());
+  Cache(0, {"a", "b"}, 1);
+  // Held and landed: what write-through takes at once, and a writer ahead next.
+  const uint32_t held = PublishHeld(1, "c", 3);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(store->write_calls, 0);
+  EvictAll(0);
+  ASSERT_TRUE(manager->Apply("p1", {Op{OpKind::kRelease, held, ""}}).ok);
+  EvictAll(1);
+  EXPECT_EQ(store->write_calls, 0);
+  EXPECT_EQ(store->Objects(), 0u);
+  for (const char* id : {"p0", "p1"}) {
+    const PoolStats stats = StatsOf(id);
+    EXPECT_EQ(stats.offered_slots, 0u) << id;
+    EXPECT_EQ(stats.written_back_slots + stats.written_ahead_slots, 0u) << id;
+  }
+  EXPECT_FALSE(manager->StoreWriterStarted());
+}
+
+TEST_P(L1StoreNoWritesTest, AnEvictedLastCopyIsCountedDroppedUnwrittenAndNotLost) {
+  BringNoWrites();
+  Cache(0, {"a", "b"}, 1);
+  ASSERT_EQ(manager->Fetch("p1", {"a"}).slots.size(), 1u);  // two pools hold "a"
+  EvictAll(0);                                              // "a": a spare copy; "b": the last
+  EXPECT_EQ(StatsOf("p0").dropped_unwritten_slots, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  EXPECT_TRUE(manager->Fetch("p0", {"b"}).slots.empty()) << "dropped: it is nowhere";
+  EvictAll(1);  // p1's is the last copy of "a" now
+  EXPECT_EQ(StatsOf("p1").dropped_unwritten_slots, 1u);
+  EXPECT_EQ(StatsOf("p1").lost_slots, 0u);
+  // Content its owner is still writing could not have been written either
+  // way: with no write due, that is a drop like the others.
+  AllocateResult got = manager->Allocate("p0", 1);
+  ASSERT_TRUE(manager
+                  ->Apply("p0",
+                          {Op{OpKind::kPublish, got.slots[0], "late"},
+                           Op{OpKind::kRelease, got.slots[0], ""}},
+                          /*stamp=*/900)
+                  .ok);
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").dropped_unwritten_slots, 2u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  EXPECT_EQ(store->write_calls, 0);
+}
+
+TEST_P(L1StoreNoWritesTest, AFetchStillFindsAndLoadsWhatAnotherServerPutInTheStore) {
+  BringNoWrites();
+  AnotherServerStores({"a", "b"}, 1);
+  const int writes = store->write_calls;
+  FetchOptions probe;
+  probe.probe_only = true;
+  EXPECT_EQ(manager->Fetch("p0", {"a", "b", "missing"}, probe).available, 2u);
+  FetchResult fetched = manager->Fetch("p0", {"a", "b", "missing"});
+  ASSERT_TRUE(fetched.status.ok) << fetched.status.error;
+  ASSERT_EQ(fetched.slots.size(), 2u);
+  EXPECT_TRUE(Holds(0, fetched.slots[0], 1));
+  EXPECT_TRUE(Holds(0, fetched.slots[1], 2));
+  EXPECT_EQ(StatsOf("p0").loaded_slots, 2u);
+  // In L1 again and still in the store: evicting it drops nothing.
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").dropped_unwritten_slots, 0u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  FetchResult again = manager->Fetch("p1", {"a", "b"});
+  ASSERT_EQ(again.slots.size(), 2u);
+  EXPECT_TRUE(Holds(1, again.slots[1], 2));
+  EXPECT_EQ(store->write_calls, writes) << "read, never written";
+}
+
+TEST_P(L1StoreNoWritesTest, TheStoresOwnEvictionIsStillToldToThePoolsAndAskedOfThem) {
+  BringNoWrites();
+  AnotherServerStores({"a", "b"}, 1);
+  const int writes = store->write_calls;
+  ASSERT_EQ(manager->Fetch("p0", {"a", "b"}).slots.size(), 2u);
+  // A store that must evict is still named what the pools hold of its keys.
+  EXPECT_EQ(Released(8), (std::vector<std::string>{"b", "a"}));
+  StoreEvicts("a");
+  EXPECT_EQ(StatsOf("p0").store_dropped_held_slots, 1u);
+  EXPECT_EQ(StatsOf("p0").store_dropped_keys, 1u);
+  // "a" is in L1 alone now, and is not written again: its eviction drops it.
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("p0").dropped_unwritten_slots, 1u);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 0u);
+  EXPECT_EQ(store->write_calls, writes);
+  EXPECT_TRUE(manager->Fetch("p1", {"a"}).slots.empty());
+  EXPECT_EQ(manager->Fetch("p1", {"b"}).slots.size(), 1u);
+}
+
+// Enough evictions for the line that reports them, and with it the line of
+// a pool that never reaches the one a write-back logs.
+TEST_P(L1StoreNoWritesTest, EveryDroppedLastCopyIsCountedOverManyEvictions) {
+  BringNoWrites();
+  const uint64_t rounds = 16384 / kSlots + 1;
+  const std::vector<std::string> keys = {"k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"};
+  for (uint64_t round = 0; round < rounds; ++round) {
+    Cache(0, keys, 1);
+    EvictAll(0);
+  }
+  const PoolStats stats = StatsOf("p0");
+  EXPECT_EQ(stats.evicted, rounds * kSlots);
+  EXPECT_EQ(stats.dropped_unwritten_slots, rounds * kSlots);
+  EXPECT_EQ(stats.lost_slots, 0u);
+  EXPECT_EQ(store->write_calls, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    WriteOff, L1StoreNoWritesTest,
+    ::testing::Values(NoWrites{"Off", "off", "1", "1"},
+                      NoWrites{"AheadZeroAndNoWriteAtEviction", "ahead", "0", "0"}),
+    [](const ::testing::TestParamInfo<NoWrites>& info) { return std::string(info.param.name); });
+
+// With a write path on, the counters mean what they meant: a write that was
+// due and was refused, or could not be made, is lost.
+TEST_F(L1StoreTest, WithAWritePathOnARefusedOrImpossibleWriteIsLostAndNothingIsDroppedUnwritten) {
+  Bring();
+  EXPECT_FALSE(manager->StoreWriterStarted()) << "writes at eviction need no writer";
+  Cache(0, {"a"}, 1);
+  store->refuse_writes = true;
+  EvictAll(0);
+  store->refuse_writes = false;
+  EXPECT_EQ(store->write_calls, 1);
+  EXPECT_EQ(StatsOf("p0").lost_slots, 1u);
+  AllocateResult got = manager->Allocate("p0", 1);
+  ASSERT_TRUE(manager
+                  ->Apply("p0",
+                          {Op{OpKind::kPublish, got.slots[0], "late"},
+                           Op{OpKind::kRelease, got.slots[0], ""}},
+                          /*stamp=*/900)
+                  .ok);
+  EvictAll(0);  // before the owner's Commit reaches the stamp: nothing to read out
+  EXPECT_EQ(StatsOf("p0").lost_slots, 2u);
+  EXPECT_EQ(StatsOf("p0").dropped_unwritten_slots, 0u);
+}
+
+TEST_F(L1StoreTest, AWriterIsStartedOnlyForAWriterAheadOrWriteThrough) {
+  Bring(/*ahead=*/0.5);
+  EXPECT_TRUE(manager->StoreWriterStarted());
+  BringWriteThrough(/*ahead=*/0.0, /*write_at_eviction=*/false);
+  EXPECT_TRUE(manager->StoreWriterStarted());
 }
 
 TEST_F(L1StoreTest, ClearingAPoolPutsWhatItsGroupWroteOutOfReach) {

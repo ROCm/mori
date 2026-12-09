@@ -264,6 +264,12 @@ struct BackingStoreOptions {
   // fallback for what this missed: a block the store refused, or one
   // published before the store was there.
   bool write_at_publish = false;
+  // Whether any of the three paths above is on. With none
+  // (UMBP_L1_DRAM_WRITE=off, or no writer ahead and no write at eviction) the
+  // pools never write to the store: a last L1 copy that is evicted is dropped
+  // and counted (`PoolStats::dropped_unwritten_slots`), not lost. The store
+  // is still read: a fetch finds there what another node put, and loads it.
+  bool Writes() const { return ahead > 0 || write_at_eviction || write_at_publish; }
   // Store calls one write-back or load is split over, side by side: the store
   // copies one call's blocks on the calling thread.
   uint32_t threads = 4;
@@ -273,10 +279,15 @@ struct BackingStoreOptions {
   // what it dropped).
   bool release_held = true;
 };
+// What a server is started with. UMBP_L1_DRAM_WRITE=off leaves no write path
+// on (`Writes()` is false), whatever the other variables say.
 // From UMBP_L1_DRAM_AHEAD, UMBP_L1_DRAM_WRITE_AT_EVICTION, UMBP_L1_DRAM_THREADS,
 // UMBP_L1_DRAM_WRITE (`ahead`, the default, or `publish`) and
 // UMBP_L1_STORE_EVICT_HELD (default 1).
 BackingStoreOptions BackingStoreOptionsFromEnv();
+// What the pools write to the store and when, in words: the startup line
+// (`[L1Pool] backing store: ...`).
+std::string DescribeBackingStoreWrites(const BackingStoreOptions& options);
 
 struct AttachResult {
   Status status;
@@ -391,6 +402,11 @@ struct PoolStats {
   uint64_t written_ahead_slots = 0;
   uint64_t loaded_slots = 0;
   uint64_t lost_slots = 0;
+  // Last copies evicted by pools that never write to the store
+  // (`BackingStoreOptions::Writes()` false): dropped as configured, and so
+  // not in `lost_slots`, which counts a write that was due and failed or
+  // could not be made.
+  uint64_t dropped_unwritten_slots = 0;
   // Time this pool's calls spent in the store: lookups, writes and loads.
   // What the store holds and has room for is in the store's own metrics.
   uint64_t tier_micros = 0;
@@ -501,6 +517,12 @@ class PoolManager {
   // ahead. For the store's owner, before it closes the store; the pools'
   // memory is still taken out of it as they go.
   void StopBackingStore();
+  // Whether the background writer runs: only with a writer ahead or
+  // write-through to serve.
+  bool StoreWriterStarted() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return store_worker_.joinable();
+  }
   bool HasPendingCopies() const;
 
   // ---- The store's own eviction, as the store reports it. ----
@@ -744,6 +766,7 @@ class PoolManager {
     uint64_t written_ahead_slots = 0;
     uint64_t loaded_slots = 0;
     uint64_t lost_slots = 0;
+    uint64_t dropped_unwritten_slots = 0;
     uint64_t tier_micros = 0;
     uint64_t published_slots = 0;
     uint64_t offered_slots = 0;
