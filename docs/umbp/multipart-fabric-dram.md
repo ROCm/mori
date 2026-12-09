@@ -42,6 +42,41 @@ on each destination device, copies all parts, and reports slots only after all
 copies complete. Unknown copy/cleanup completion retains source pins,
 destination writers, and mappings, and quarantines the destination pool.
 
+## Prefill/decode pairs: turn L1 store writes off on the decode tray
+
+In a prefill/decode pair the prefill tray computes every prefix and hands each
+request's blocks to the decode tray. On the decode tray, replace the two write
+settings above with one:
+
+```bash
+UMBP_L1_DRAM_WRITE=off
+```
+
+The decode tray's L1 pools then never write to the store, whatever
+`UMBP_L1_DRAM_AHEAD` and `UMBP_L1_DRAM_WRITE_AT_EVICTION` say. Its store still
+takes the prefill tray's blocks that are placed on it, and its pools still
+fetch from the store. The prefill tray keeps `UMBP_L1_DRAM_WRITE=publish`.
+The decode tray's server logs `[L1Pool] backing store: this server's L1 pools
+never write to the store ...` at startup and counts the last copies it evicts
+in `dropped_unwritten_slots`.
+
+Measured with MiniMax-M3.1 on 1 prefill + 1 decode tray, AgentX at 192
+concurrent sessions for 900 s, steady window. The two runs with decode writes
+off are independent, on two different pairs of trays; they set the equivalent
+`UMBP_L1_DRAM_WRITE=ahead`, `UMBP_L1_DRAM_AHEAD=0` and
+`UMBP_L1_DRAM_WRITE_AT_EVICTION=0`.
+
+| Decode tray L1 store writes | Prefix hit rate | TTFT P90 | Throughput per GPU |
+|---|---|---|---|
+| on | 91.19% | 2.85 s | 163,570 tok/s |
+| off, run 1 | 93.52% | 1.69 s | 171,679 tok/s |
+| off, run 2 | 93.13% | 1.82 s | 171,231 tok/s |
+
+The decode pools turn over in about a minute and the prefill pool in about 2.5
+minutes, so the decode pools were making 72% of all store writes, of blocks
+the prefill pool still held. With decode writes off, store writes fell from
+1.09M to 0.79M blocks and the prefill tray lost nothing.
+
 ## Sharing different PP and DP partitions
 
 By default, region order and part boundaries define a positional layout. Such
