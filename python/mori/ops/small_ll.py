@@ -94,7 +94,9 @@ class SmallLLEpOp:
 
         ensure_compiled(_KERNEL_FILE)
         module = load_hip_module(_KERNEL_FILE, init_shmem=True)
-        self._disp = module.get_function("SmallLLDispatchFlat")
+        # One node takes no RDMA path: its dispatch kernel is built without it (starts faster).
+        self._disp = module.get_function(
+            "SmallLLDispatchFlat" if self.n_nodes > 1 else "SmallLLDispatchFlat1N")
         self._comb = module.get_function("SmallLLCombineFlat")
         desc_init = module.get_function("SmallLLPostDescInitQp")
 

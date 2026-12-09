@@ -808,17 +808,23 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
 // rowReady[s] = (round << 32) | rows; the other blocks of s wait for it and share the copies.
 constexpr int kSmallMaxTok = 256;
 
-extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
-SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, uint64_t* railSig,
-                    uint8_t* outX, uint8_t* outScales, int* outIds, float* outW, int* outSrc,
-                    int* posPush,
-                    uint32_t* rowCnt, int* totalOut, uint32_t* roundCtr, int nTok, int rank,
-                    int world, int gpn, int T, int tokBytes, int scaleBytes, int topk, int LE,
-                    uint64_t* dbgTs,
-                    SmallPostDesc* descs, int blocksPerSrc, int* rowList, uint64_t* rowReady,
-                    const uint8_t* inX, const uint8_t* inScales, const int* inIds,
-                    const float* inW, int chunk, int numQp, uint32_t* packCnt,
-                    uint8_t* railSendLL) {
+// MultiNode = false compiles out the rail table RDMA path (LL pack, posts, LL reads): one node
+// never takes it, and the smaller kernel starts measurably faster (~1.5 us at 1 token).
+template <bool MultiNode>
+__device__ __forceinline__ void DispatchFlatImpl(uint8_t* sendTab, uint8_t* railRecvLL,
+                                                 uint64_t* sendFlag, uint64_t* railSig,
+                                                 uint8_t* outX, uint8_t* outScales, int* outIds,
+                                                 float* outW, int* outSrc, int* posPush,
+                                                 uint32_t* rowCnt, int* totalOut,
+                                                 uint32_t* roundCtr, int nTok, int rank, int world,
+                                                 int gpn, int T, int tokBytes, int scaleBytes,
+                                                 int topk, int LE, uint64_t* dbgTs,
+                                                 SmallPostDesc* descs, int blocksPerSrc,
+                                                 int* rowList, uint64_t* rowReady,
+                                                 const uint8_t* inX, const uint8_t* inScales,
+                                                 const int* inIds, const float* inW, int chunk,
+                                                 int numQp, uint32_t* packCnt,
+                                                 uint8_t* railSendLL) {
   __shared__ int sRows[kSmallMaxTok];
   __shared__ int sNumRows;
   __shared__ uint64_t sTag;
@@ -871,11 +877,14 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, u
       __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
       __syncthreads();
     }
-    // nTok == 0 still sends one (tagged) row: the receiver learns the count from the tag.
+    // nTok == 0 still sends one (tagged) row: the receiver learns the count from the tag. One
+    // node sends nothing, so it skips the LL copy.
     uint8_t* llOut = railSendLL + (size_t(p) * T + t0) * llRow;
-    LLPack(llOut, tabOut, row, max(nt, 1), int(row), sendV, threadIdx.x, blockDim.x);
-    __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    __syncthreads();
+    if (MultiNode && nNodes > 1) {
+      LLPack(llOut, tabOut, row, max(nt, 1), int(row), sendV, threadIdx.x, blockDim.x);
+      __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
+      __syncthreads();
+    }
     if (threadIdx.x == 0) {
       SMALL_LL_TS(1);
       if (nChunks == 1) {
@@ -891,7 +900,7 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, u
           __hip_atomic_store(sendFlag + p, sendV, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         }
       }
-      for (int m = 0; m < nNodes; m++) {
+      for (int m = 0; MultiNode && m < nNodes; m++) {
         if (m == myNode) continue;
         const int pe = m * gpn + myLocal, q = c % numQp;
         SmallPostDesc d = descs[q * world + pe];
@@ -908,14 +917,13 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, u
   // A source on this node is read from its own sendTab (plain rows, sendFlag); a source on
   // another node from the LL rows that landed on the GPU on its rail here (railRecvLL), whose line
   // tags (round << 32) | count say when each line is there.
-  const bool remote = s / gpn != myNode;
+  const bool remote = MultiNode && s / gpn != myNode;
   const int holder = remote ? myNode * gpn + s % gpn : s;
   const uint8_t* tab = reinterpret_cast<const uint8_t*>(mori::shmem::ShmemPtrP2p(
       remote ? uint64_t(railRecvLL + (size_t(p) * nNodes + s / gpn) * T * llRow)
              : uint64_t(sendTab + p * tabBytes),
       holder));
-  const size_t tabRow = remote ? llRow : row;
-  uint64_t* flag = remote ? const_cast<uint64_t*>(reinterpret_cast<const uint64_t*>(tab + kLLLine - 8))
+  uint64_t* flag = remote ? reinterpret_cast<uint64_t*>(const_cast<uint8_t*>(tab) + kLLLine - 8)
                           : reinterpret_cast<uint64_t*>(
                                 mori::shmem::ShmemPtrP2p(uint64_t(sendFlag + p), holder));
   // The reducer of every token of s on this node is the GPU on s's rail; resolve its slice of
@@ -1033,6 +1041,41 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, u
     totalOut[0] = int(rowCnt[p]);
   }
 }
+
+extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
+SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, uint64_t* railSig,
+                    uint8_t* outX, uint8_t* outScales, int* outIds, float* outW, int* outSrc,
+                    int* posPush,
+                    uint32_t* rowCnt, int* totalOut, uint32_t* roundCtr, int nTok, int rank,
+                    int world, int gpn, int T, int tokBytes, int scaleBytes, int topk, int LE,
+                    uint64_t* dbgTs,
+                    SmallPostDesc* descs, int blocksPerSrc, int* rowList, uint64_t* rowReady,
+                    const uint8_t* inX, const uint8_t* inScales, const int* inIds,
+                    const float* inW, int chunk, int numQp, uint32_t* packCnt,
+                    uint8_t* railSendLL) {
+  DispatchFlatImpl<true>(sendTab, railRecvLL, sendFlag, railSig, outX, outScales, outIds, outW,
+                         outSrc, posPush, rowCnt, totalOut, roundCtr, nTok, rank, world, gpn, T,
+                         tokBytes, scaleBytes, topk, LE, dbgTs, descs, blocksPerSrc, rowList,
+                         rowReady, inX, inScales, inIds, inW, chunk, numQp, packCnt, railSendLL);
+}
+
+extern "C" __global__ __launch_bounds__(1024) __attribute__((visibility("default"))) void
+SmallLLDispatchFlat1N(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, uint64_t* railSig,
+                      uint8_t* outX, uint8_t* outScales, int* outIds, float* outW, int* outSrc,
+                      int* posPush,
+                      uint32_t* rowCnt, int* totalOut, uint32_t* roundCtr, int nTok, int rank,
+                      int world, int gpn, int T, int tokBytes, int scaleBytes, int topk, int LE,
+                      uint64_t* dbgTs,
+                      SmallPostDesc* descs, int blocksPerSrc, int* rowList, uint64_t* rowReady,
+                      const uint8_t* inX, const uint8_t* inScales, const int* inIds,
+                      const float* inW, int chunk, int numQp, uint32_t* packCnt,
+                      uint8_t* railSendLL) {
+  DispatchFlatImpl<false>(sendTab, railRecvLL, sendFlag, railSig, outX, outScales, outIds, outW,
+                          outSrc, posPush, rowCnt, totalOut, roundCtr, nTok, rank, world, gpn, T,
+                          tokBytes, scaleBytes, topk, LE, dbgTs, descs, blocksPerSrc, rowList,
+                          rowReady, inX, inScales, inIds, inW, chunk, numQp, packCnt, railSendLL);
+}
+
 // Combine for the flat layout. combIn[maxRecv][hidden] (symmetric, zero-copy) holds one row per
 // received token, already summed over this GPU's experts with the topk weights (what fused_moe
 // returns). Block (m, t) reduces token t of source s = (node m, this rank's rail): for every
