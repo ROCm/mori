@@ -20,7 +20,12 @@ paths and hang. Under CUDA graphs the path is fixed at capture, by the captured 
 
 ``max_tokens`` defaults to the crossover against the fallback measured with MORI's EP benches
 (_DEFAULT_MAX_TOKENS); MORI_SMALL_LL_MAX_TOKENS overrides it, 0 disables the small kernels.
-Dispatch tokens may be bf16/fp16, or fp8 with per-token fp32 scales; combine is bf16.
+Dispatch tokens may be bf16/fp16, fp8 with per-token fp32 scales, or MXFP4 (float4_e2m1fn_x2
+packed [n, hidden / 2] with e8m0 scales [n, hidden / 32]; config hidden_dim is the unpacked
+width, as for the fallback). Combine reduces in bf16; an input of another dtype (fp16, fp32, fp8)
+is converted in and the output converted back to it. With the fallback's zero-copy combine
+(use_external_inp_buf off, input = get_registered_combine_input_buffer(bf16)) the small path
+reads the expert outputs straight from that registered buffer instead of staging them.
 """
 
 import ctypes
@@ -55,6 +60,12 @@ _DEFAULT_MAX_TOKENS = {
 }
 
 
+# Combine inputs the small path accepts: it reduces in bf16 and converts back.
+_COMBINE_DTYPES = tuple(d for d in (torch.bfloat16, torch.float16, torch.float32,
+                                     getattr(torch, "float8_e4m3fn", None),
+                                     getattr(torch, "float8_e4m3fnuz", None)) if d is not None)
+
+
 class _CachedLaunch:
     """hipModuleLaunchKernel with one persistent argument array. HipFunction.launch builds a fresh
     ctypes array (several objects per argument) on every call, which with ~35 arguments costs tens
@@ -80,9 +91,14 @@ class _CachedLaunch:
         _check(err, f"hipModuleLaunchKernel({self._name})")
 
 
+def _is_fp4x2(dtype):
+    return dtype == getattr(torch, "float4_e2m1fn_x2", None)
+
+
 def default_max_tokens(data_type, hidden_dim):
-    fp8 = torch.empty((), dtype=data_type).element_size() == 1
-    return _DEFAULT_MAX_TOKENS[(fp8, hidden_dim >= 4096)]
+    # fp8 and MXFP4 dispatch share the narrow-dispatch row (MXFP4 is not measured separately yet).
+    narrow = data_type.itemsize == 1
+    return _DEFAULT_MAX_TOKENS[(narrow, hidden_dim >= 4096)]
 
 
 class SmallLLEpOp:
@@ -110,12 +126,15 @@ class SmallLLEpOp:
             raise ValueError("SmallLLEpOp needs topk <= 8, 1 <= max_tokens <= 256, "
                              "hidden % 128 == 0")
         self.data_type = data_type
-        self.tok_bytes = hidden_dim * torch.empty((), dtype=data_type).element_size()
+        # Dispatched elements per token: MXFP4 packs two values per byte (hidden_dim is unpacked).
+        self.disp_elems = hidden_dim // 2 if _is_fp4x2(data_type) else hidden_dim
+        self.tok_bytes = self.disp_elems * data_type.itemsize
         self.scale_dim = scale_dim
         self.scale_bytes = scale_dim * scale_type_size if scale_dim > 0 else 0
         if self.scale_bytes % 4:
             raise ValueError("SmallLLEpOp copies scales in 4-byte words")
-        self.scale_dtype = {4: torch.float32, 1: torch.uint8}.get(scale_type_size, torch.float32)
+        if self.tok_bytes % 256:
+            raise ValueError("SmallLLEpOp needs dispatch token bytes of a multiple of 256")
         # Tuning (constructor argument, else environment, else default). The rail tables and the
         # combine partials go over RDMA in chunks of *_chunk tokens, spread over num_qp of the shmem
         # QPs to each peer (MORI_NUM_QP_PER_PE, 4 by default, caps it); blocks_per_src overrides how
@@ -206,6 +225,7 @@ class SmallLLEpOp:
         self._small = False
         self._n = 0
         self._stride = fallback.max_num_tokens_to_send()
+        self._registered = None
         if rank == 0:
             print(f"[mori] SmallLLEpOp active: up to {self.T} tokens/rank on the small-token kernels, "
                   f"{type(fallback).__name__} above (world {world_size}, hidden {hidden_dim}, "
@@ -269,10 +289,12 @@ class SmallLLEpOp:
             self.row_list.data_ptr(), self.row_ready.data_ptr(), x.data_ptr(),
             s.data_ptr() if s is not None else 0, ids.data_ptr(), w.data_ptr(), self.disp_chunk,
             self.num_qp, self.pack_cnt.data_ptr(), self.rail_send_ll.data_ptr())
-        out = self.out_x.view(self.data_type).view(self.max_recv, self.H)
+        out = self.out_x.view(self.data_type).view(self.max_recv, self.disp_elems)
         out_scales = None
         if self.scale_bytes:
-            out_scales = self.out_scales.view(self.scale_dtype).view(self.max_recv, -1)
+            # Same dtype as the caller's scales (fp32, or e8m0 / uint8 for MXFP4), as the fallback.
+            out_scales = self.out_scales[:, : self.scale_bytes].view(scales.dtype).view(
+                self.max_recv, self.scale_dim)
         return out, self.out_w, out_scales, self.out_ids, self.total
 
     def get_dispatch_src_token_pos(self):
@@ -284,22 +306,50 @@ class SmallLLEpOp:
         src = self.out_src[: int(self.total[0])].to(torch.int64)
         return ((src // self.T) * self._stride + src % self.T).to(TOPK_IDX_DTYPE)
 
-    def combine(self, input, weights, indices, *args, **kwargs):
+    def _zero_copy_input(self, input, use_external_inp_buf):
+        """True when combine's input is the fallback's registered (symmetric) bf16 buffer in
+        zero-copy mode: peers can then read the expert outputs from it directly."""
+        ext = (use_external_inp_buf if use_external_inp_buf >= 0
+               else int(self.fallback.config.use_external_inp_buf))
+        if ext or input.dtype != torch.bfloat16:
+            return False
+        if self._registered is None:
+            self._registered = self.fallback.get_registered_combine_input_buffer(
+                torch.bfloat16, hidden_dim=self.H)
+        reg = self._registered
+        if input.data_ptr() != reg.data_ptr() or input.stride() != reg.stride():
+            raise ValueError("zero-copy combine needs get_registered_combine_input_buffer("
+                             "torch.bfloat16) as its input")
+        return True
+
+    def combine(self, input, weights, indices, *args, use_external_inp_buf=-1, **kwargs):
         if not self._small:
-            return self.fallback.combine(input, weights, indices, *args, **kwargs)
-        # The combine kernel stages this round's rows (total_recv of them) into comb_in itself.
-        self._comb_input = input.to(torch.bfloat16).contiguous()
+            return self.fallback.combine(input, weights, indices, *args,
+                                         use_external_inp_buf=use_external_inp_buf, **kwargs)
+        if input.dtype not in _COMBINE_DTYPES:
+            raise ValueError(f"SmallLLEpOp combines bf16, fp16, fp32 or fp8, not {input.dtype}")
+        if self._zero_copy_input(input, use_external_inp_buf):
+            # Owners' rows stay where the caller wrote them; the kernel only publishes them.
+            comb_in, staged = input.data_ptr(), 0
+            self._comb_input = None
+        else:
+            # The kernel stages this round's rows (total_recv of them) into comb_in itself.
+            self._comb_input = input.to(torch.bfloat16).contiguous()
+            comb_in, staged = self.comb_in.data_ptr(), self._comb_input.data_ptr()
         self._comb(
             min(self.n_nodes * self.T, self._combine_blocks(self._n)),
             torch.cuda.current_stream().cuda_stream,
             self.send_tab.data_ptr(), self.rail_recv_ll.data_ptr(), self.send_flag.data_ptr(),
-            self.pos_push.data_ptr(), self.comb_in.data_ptr(),
+            self.pos_push.data_ptr(), comb_in,
             self.ready_flag.data_ptr(), self.comb_send.data_ptr(), self.comb_recv.data_ptr(),
             self.comb_flag.data_ptr(), self.out.data_ptr(), self.send_cnt.data_ptr(),
             self.comb_round.data_ptr(), self.rank, self.world, self.gpn, self.T, self.H, self.K,
             self.LE, self._ts(self.ts_comb), self.post_descs.data_ptr(), self.tok_bytes,
-            self.scale_bytes, self._comb_input.data_ptr(), self.total.data_ptr(),
+            self.scale_bytes, staged, self.total.data_ptr(),
             self.stage_cnt.data_ptr(), self.comb_chunk, self.num_qp)
+        # Reduced in bf16; like the fallback, return the combine input's dtype.
+        if input.dtype != torch.bfloat16:
+            return self.out.to(input.dtype), None
         return self.out, None
 
 
