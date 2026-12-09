@@ -95,6 +95,26 @@ def _is_fp4x2(dtype):
     return dtype == getattr(torch, "float4_e2m1fn_x2", None)
 
 
+def unsupported_reason(*, num_experts_per_token, gpu_per_node, hidden_dim, data_type,
+                       scale_dim=0, scale_type_size=0):
+    """Why the small-token kernels cannot run this config, or None. Top-k is bounded by one warp
+    (a lane per expert id when resolving owners); combine pulls from at most one row per GPU of
+    the node, kSmallMaxTopk (8) slots."""
+    if not 1 <= num_experts_per_token <= 64:
+        return f"topk {num_experts_per_token} is not in 1..64"
+    if gpu_per_node > 8:
+        return f"gpu_per_node {gpu_per_node} > 8"
+    if hidden_dim % 128:
+        return f"hidden_dim {hidden_dim} is not a multiple of 128"
+    tok_bytes = (hidden_dim // 2 if _is_fp4x2(data_type) else hidden_dim) * data_type.itemsize
+    if tok_bytes % 256:
+        return f"dispatch token bytes {tok_bytes} are not a multiple of 256"
+    scale_bytes = scale_dim * scale_type_size if scale_dim > 0 else 0
+    if scale_bytes % 4 or (tok_bytes + scale_bytes + num_experts_per_token * 8) % 8:
+        return "scales are not whole 4-byte words / dispatch rows not a multiple of 8 bytes"
+    return None
+
+
 def default_max_tokens(data_type, hidden_dim):
     # fp8 and MXFP4 dispatch share the narrow-dispatch row (MXFP4 is not measured separately yet).
     narrow = data_type.itemsize == 1
@@ -122,19 +142,18 @@ class SmallLLEpOp:
         if uniform_tokens is None:
             uniform_tokens = env("MORI_SMALL_LL_UNIFORM_TOKENS", "0").lower() in ("1", "true", "on")
         self.uniform_tokens = bool(uniform_tokens)
-        if self.K > 8 or not 1 <= self.T <= 256 or (hidden_dim * 2) % (16 * 16) != 0:
-            raise ValueError("SmallLLEpOp needs topk <= 8, 1 <= max_tokens <= 256, "
-                             "hidden % 128 == 0")
+        why = unsupported_reason(num_experts_per_token=num_experts_per_token,
+                                 gpu_per_node=gpu_per_node, hidden_dim=hidden_dim,
+                                 data_type=data_type, scale_dim=scale_dim,
+                                 scale_type_size=scale_type_size)
+        if why or not 1 <= self.T <= 256:
+            raise ValueError(f"SmallLLEpOp cannot run this config: {why or 'max_tokens not in 1..256'}")
         self.data_type = data_type
         # Dispatched elements per token: MXFP4 packs two values per byte (hidden_dim is unpacked).
         self.disp_elems = hidden_dim // 2 if _is_fp4x2(data_type) else hidden_dim
         self.tok_bytes = self.disp_elems * data_type.itemsize
         self.scale_dim = scale_dim
         self.scale_bytes = scale_dim * scale_type_size if scale_dim > 0 else 0
-        if self.scale_bytes % 4:
-            raise ValueError("SmallLLEpOp copies scales in 4-byte words")
-        if self.tok_bytes % 256:
-            raise ValueError("SmallLLEpOp needs dispatch token bytes of a multiple of 256")
         # Tuning (constructor argument, else environment, else default). The rail tables and the
         # combine partials go over RDMA in chunks of *_chunk tokens, spread over num_qp of the shmem
         # QPs to each peer (MORI_NUM_QP_PER_PE, 4 by default, caps it); blocks_per_src overrides how
@@ -153,8 +172,6 @@ class SmallLLEpOp:
         if self.disp_chunk < 1 or self.comb_chunk < 1 or not 1 <= num_qp <= _MAX_QP:
             raise ValueError(f"SmallLLEpOp needs chunks >= 1 and 1 <= num_qp <= {_MAX_QP}")
         row = self.tok_bytes + self.scale_bytes + self.K * 8
-        if row % 8:
-            raise ValueError("SmallLLEpOp needs dispatch rows of a multiple of 8 bytes")
         T, H, nn = self.T, self.H, self.n_nodes
         ll_row, ll_comb = _ll_row_bytes(row), _ll_row_bytes(H * 2)
         self.max_recv = world_size * T
@@ -369,7 +386,14 @@ def small_ll_op_factory(op_cls):
             env = os.environ.get("MORI_SMALL_LL_MAX_TOKENS")
             cap = int(env) if env else default_max_tokens(config.data_type, config.hidden_dim)
             cap = min(cap, config.max_num_inp_token_per_rank, 256)
-            if cap < 1:
+            why = unsupported_reason(
+                num_experts_per_token=config.num_experts_per_token,
+                gpu_per_node=config.gpu_per_node, hidden_dim=config.hidden_dim,
+                data_type=config.data_type, scale_dim=config.scale_dim,
+                scale_type_size=config.scale_type_size)
+            if cap < 1 or why:
+                if why and config.rank == 0:
+                    print(f"[mori] MORI_SMALL_LL: keeping plain InterNodeV1LL ({why})", flush=True)
                 return op
             return SmallLLEpOp(
                 op, rank=config.rank, world_size=config.world_size,

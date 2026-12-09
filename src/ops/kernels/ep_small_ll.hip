@@ -1090,6 +1090,7 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, in
                    int LE, uint64_t* dbgTs, SmallPostDesc* descs, int tokBytes, int scaleBytes,
                    const __hip_bfloat16* inComb, const int* recvRows, uint32_t* stageCnt,
                    int chunk, int numQp) {
+  // One source row per owner GPU of this node: at most gpn (<= kSmallMaxTopk) rows, any topk.
   __shared__ const __hip_bfloat16* sSrc[kSmallMaxTopk];
   __shared__ int sNumSrc;
   const int lane = threadIdx.x % warpSize;
