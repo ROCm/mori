@@ -156,10 +156,8 @@ class NativeXioTier:
         self._close_queue()
 
     def _close_queue(self):
-        if self.owner is None:
-            return
         try:
-            if self.fault:
+            if self.owner is not None and self.fault:
                 quiesce = getattr(self.owner, "try_quiesce", None)
                 if quiesce is None or not quiesce():
                     if self not in _quarantined:
@@ -168,17 +166,18 @@ class NativeXioTier:
                         "Retaining faulted XIO queue and extents until DMA is quiescent"
                     )
                     return
-            self.owner.close()
+            if self.owner is not None:
+                self.owner.close()
+                self.owner = None
+            while self.deferred:
+                self.deferred[-1].release()
+                self.deferred.pop()
         except BaseException:
             if self not in _quarantined:
                 _quarantined.append(self)
             raise
-        self.owner = None
         if self in _quarantined:
             _quarantined.remove(self)
-        for lease in self.deferred:
-            lease.release()
-        self.deferred.clear()
 
 
 class _XioExtent:
