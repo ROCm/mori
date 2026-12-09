@@ -28,9 +28,8 @@ class FileTier:
         )
 
     def seal(self, data):
-        f = tempfile.TemporaryFile(
-            dir=self.directory
-        )  # noqa: SIM115 - transferred to the segment
+        # Ownership passes to the segment after the write completes.
+        f = tempfile.TemporaryFile(dir=self.directory)  # noqa: SIM115
         try:
             if f.write(memoryview(data.numpy())) != data.numel():
                 raise OSError("short KV segment write")
@@ -193,6 +192,11 @@ class _WindowSegment:
 def make_tier(config, device):
     options = dict(config)
     name = options.pop("backend")
+    if name in ("hipfile", "xio-native", "mflashkv", "xio", "cco"):
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            # Worker threads start with their own HIP current device.
+            device = torch.device("cuda", torch.cuda.current_device())
     if name == "file":
         return FileTier(**options)
     if name == "hipfile":
@@ -207,4 +211,8 @@ def make_tier(config, device):
         from .mflash import MFlashTier
 
         return MFlashTier(name, device, **options)
+    if name == "xio-native":
+        from .xio import NativeXioTier
+
+        return NativeXioTier(device, **options)
     raise ValueError(f"invalid sparse refill configuration for {name!r}")

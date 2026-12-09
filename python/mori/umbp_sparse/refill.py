@@ -92,6 +92,14 @@ class SparseRefill:
                         for i, row in enumerate(rows)
                     }
                 )
+        except (OSError, MemoryError, torch.OutOfMemoryError):
+            for segment in segments:
+                segment.close()
+            logger.warning(
+                "Could not mirror prefill; retaining host KV for this admission",
+                exc_info=True,
+            )
+            return
         except BaseException:
             for segment in segments:
                 segment.close()
@@ -180,6 +188,10 @@ class SparseRefill:
         covered = set()
         if results is not None:
             for read, data in zip(reads, results):
+                if data.is_cuda:
+                    # The backend allocated this tensor on its I/O stream. The
+                    # allocator must also observe the last read on this stream.
+                    data.record_stream(torch.cuda.current_stream(data.device))
                 for row, out_offset, page, offset, size in read.fragments:
                     out[row, out_offset : out_offset + size].copy_(
                         data[page, offset : offset + size]
