@@ -29,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "mori/io/engine.hpp"
@@ -60,6 +61,9 @@ struct HostFabricView {
 struct HostFabricViews {
   // The view holding `address`, or null when no GPU can address it.
   std::function<std::shared_ptr<const HostFabricView>(uintptr_t address)> find;
+  // The same, through the local GPU chosen for the other end's device ordinal
+  // (-1: unknown). Unset: `find` answers for every peer device.
+  std::function<std::shared_ptr<const HostFabricView>(uintptr_t address, int peer_device)> find_for;
   // With no other transport, a host endpoint the fabric cannot carry is rejected.
   bool required = false;
 };
@@ -227,7 +231,7 @@ class MoriIoEngine final : public TransferEngine, public PeerDirectory {
   // (kPull), release.  Returns false and fills `failure` on any error.
   bool RunBouncePlanInline(const TransferPlan& plan, TransferFailure* failure);
 
-  std::shared_ptr<const HostFabricView> HostViewFor(uintptr_t address) const;
+  std::shared_ptr<const HostFabricView> HostViewFor(uintptr_t address, int peer_device = -1) const;
 
   std::string local_engine_key_;
   bool local_loopback_ = false;  // set once, before Init() and before any transfer
@@ -241,10 +245,13 @@ class MoriIoEngine final : public TransferEngine, public PeerDirectory {
   // Host views, keyed by the host base of the registered piece. Planning is
   // still free of IO: a view is created on first use and then only read.
   int host_view_device_ = -1;
+  // The GPUs that serve host endpoints; one entry (host_view_device_) unless
+  // UMBP_FABRIC_HOST_DEVICES lists more.
+  std::vector<int> host_view_devices_;
   HostFabricViews host_views_api_;
   mutable std::mutex host_views_mutex_;
   mutable HostPieceLookup host_piece_lookup_;
-  mutable std::map<uintptr_t, std::shared_ptr<const HostFabricView>> host_views_;
+  mutable std::map<std::pair<int, uintptr_t>, std::shared_ptr<const HostFabricView>> host_views_;
 
   mutable std::mutex remotes_mutex_;
   std::unordered_map<std::string, RemoteNode> remotes_;
