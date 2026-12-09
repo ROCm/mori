@@ -1049,14 +1049,18 @@ class EpDispatchRoutingHandle:
         tensors,
         cur_rank_num_token=None,
         max_num_inp_token_across_ranks=_UNKNOWN_PEAK,
+        peer_fault_mask=None,
     ):
         """Rebuild a handle from tensors(). Pass cur_rank_num_token (the token count
         of the dispatch that made the tensors) to replay it: replay walks that many
-        rows of the dest map, so it refuses a handle without one."""
+        rows of the dest map, so it refuses a handle without one. Under a peer-wait
+        timeout, pass the original handle's peer_fault_mask too, or the rebuilt
+        handle is refused for replay while any peer is masked."""
         return cls(
             *tensors,
             cur_rank_num_token=cur_rank_num_token,
             max_num_inp_token_across_ranks=max_num_inp_token_across_ranks,
+            peer_fault_mask=peer_fault_mask,
         )
 
 
@@ -2099,17 +2103,28 @@ class EpDispatchCombineOp:
             )
 
     def update_mask_buffer(self, rank, masked=True):
+        """Set or clear ``rank`` in this rank's fault mask.
+
+        Every live rank must hold the same mask at each step: apply an edit on
+        all of them between the same two steps. A rank still waiting on a peer
+        the others skip is a full timeout late to them, and they mask it."""
         self._fault_mask()[int(rank)] = int(bool(masked))
 
     def clean_mask_buffer(self):
+        """Clear this rank's fault mask. Like update_mask_buffer(), on every
+        live rank between the same two steps."""
         self._fault_mask().zero_()
 
     def recover(self):
         """Reset this rank's dispatch/combine handshake state after a fault.
 
-        reset() without its barrier, which a dead rank would never join: every
-        live rank must call this with no dispatch or combine in flight, before
-        any of them resumes. The fault mask is left as it is."""
+        reset() without its barrier, which a dead rank would never join. Before
+        the first rank calls this, every live rank must have stopped launching
+        dispatch and combine and its last kernels must have finished; no rank
+        resumes until all have called it. A kernel still running on one rank
+        writes into state its peers have already reset, and every later step is
+        then wrong with no error and an empty mask. The fault mask is left as
+        it is."""
         self._fault_mask()
         self._reset_local()
         torch.cuda.synchronize()

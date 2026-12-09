@@ -154,13 +154,27 @@ def _test_fault_recovery(rank, world_size, kernel_type_name):
                 routing=masked_handle[0],
             )
             test_case.check_combine_result(op, masked_data, out, out_weights)
+            # Rebuilt from its tensors, the handle replays only with its mask.
+            made = masked_handle[0]
+            with pytest.raises(RuntimeError, match="replay dispatch refused"):
+                replay(type(made).from_tensors(made.tensors(), made.cur_rank_num_token))
+            replay(
+                type(made).from_tensors(
+                    made.tensors(),
+                    made.cur_rank_num_token,
+                    peer_fault_mask=made.peer_fault_mask,
+                )
+            )
+            torch.cuda.synchronize()
             assert query_mask() == [int(r == faulty) for r in range(world_size)]
     else:
-        for _ in range(2):
-            test_case.gen_test_data(use_max_token_num=True)
+        test_case.gen_test_data(use_max_token_num=True)
         # The ones inside its peers' check_combine_result().
         for _ in range(2 if has_routing else 1):
             dist.barrier()
+        # A late step: launched after its peers gave up, and finished before
+        # any rank recovers.
+        step()
     dist.barrier()
 
     op.recover()

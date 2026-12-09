@@ -23,9 +23,9 @@
 (flydsl backend).
 
 Run under pytest, this launches itself on 8 ranks with torchrun. The last rank
-sits out two steps: its peers must time out and mask it, run the next step with
-no wait left to time out, and after recover() on every rank the op must give
-correct results again.
+sits out two steps: its peers must time out and mask it, and run the next step
+with no wait left to time out. It then runs one late step alone, and after
+recover() on every rank the op must give correct results again.
 """
 import os
 import subprocess
@@ -46,6 +46,7 @@ def _worker():
     from mori.ops.dispatch_combine_v2 import (
         EpDispatchCombineConfig,
         EpDispatchCombineOp,
+        EpDispatchRoutingHandle,
     )
 
     rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
@@ -142,7 +143,42 @@ def _worker():
                 out, _ = op.combine(recv_x, wts, routing=masked_handle)
                 torch.cuda.synchronize()
                 assert matches(out.float().cpu(), expected_masked)
+                # Rebuilt from its tensors, the handle replays only with its mask.
+                rebuilt = dict(
+                    cur_rank_num_token=_TOKENS,
+                    max_num_inp_token_across_ranks=(
+                        masked_handle.max_num_inp_token_across_ranks
+                    ),
+                )
+                tensors = masked_handle.tensors()
+                with pytest.raises(RuntimeError, match="routing replay refused"):
+                    op.dispatch(
+                        inp,
+                        wts,
+                        None,
+                        idx,
+                        routing=EpDispatchRoutingHandle.from_tensors(
+                            tensors, **rebuilt
+                        ),
+                    )
+                op.dispatch(
+                    inp,
+                    wts,
+                    None,
+                    idx,
+                    routing=EpDispatchRoutingHandle.from_tensors(
+                        tensors,
+                        peer_fault_mask=masked_handle.peer_fault_mask,
+                        **rebuilt,
+                    ),
+                )
+                torch.cuda.synchronize()
                 assert query_mask() == [int(r == faulty) for r in range(world)]
+            dist.barrier()
+            if rank == faulty:
+                # A late step: launched after its peers gave up, and finished
+                # before any rank recovers.
+                step()
             dist.barrier()
 
             op.recover()

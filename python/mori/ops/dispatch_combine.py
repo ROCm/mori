@@ -146,8 +146,15 @@ class EpDispatchRoutingHandle:
         )
 
     @classmethod
-    def from_tensors(cls, tensors, cur_rank_num_token=0):
-        return cls(*tensors, cur_rank_num_token=cur_rank_num_token)
+    def from_tensors(cls, tensors, cur_rank_num_token=0, peer_fault_mask=None):
+        """Rebuild a handle from tensors(). Under a peer-wait timeout, pass the
+        original handle's peer_fault_mask too, or the rebuilt handle is refused
+        for replay while any peer is masked."""
+        return cls(
+            *tensors,
+            cur_rank_num_token=cur_rank_num_token,
+            peer_fault_mask=peer_fault_mask,
+        )
 
 
 @dataclass
@@ -1787,7 +1794,10 @@ class EpDispatchCombineOp:
 
         A replay dispatch is refused if a peer has been masked since its
         routing handle was made, since the cached routing still sends to that
-        peer. A handle made with the peer already masked replays as usual.
+        peer. A handle made with the peer already masked replays as usual. The
+        check reads the mask back, so with a timeout set a replay dispatch
+        waits for the stream. Combine is not checked: one that follows a handle
+        from before the fault is already invalid by the rule below.
 
         The mask is this rank's own verdict: the peer is not told, and a peer
         that was only late keeps stepping against ranks that stopped counting
@@ -1842,21 +1852,33 @@ class EpDispatchCombineOp:
             )
 
     def update_mask_buffer(self, rank: int, masked: bool = True) -> None:
+        """Set or clear ``rank`` in this rank's fault mask.
+
+        Every live rank must hold the same mask at each step: apply an edit on
+        all of them between the same two steps. A rank still waiting on a peer
+        the others skip is a full timeout late to them, and they mask it.
+        """
         mori_cpp.launch_update_peer_fault_mask(
             self._handle, int(rank), bool(masked), _current_stream()
         )
 
     def clean_mask_buffer(self) -> None:
+        """Clear this rank's fault mask. Like ``update_mask_buffer``, on every
+        live rank between the same two steps."""
         mori_cpp.launch_clean_peer_fault_mask(self._handle, _current_stream())
 
     def recover(self) -> None:
         """Reset this rank's dispatch/combine handshake state after a fault.
 
-        Every live rank must call this with no dispatch or combine in flight,
-        before any of them resumes. The fault mask is left as it is, as it is
-        by ``reset``.
+        Before the first rank calls this, every live rank must have stopped
+        launching dispatch and combine and its last kernels must have finished;
+        no rank resumes until all have called it. A kernel still running on one
+        rank writes into state its peers have already reset, and every later
+        step is then wrong with no error and an empty mask. Waits for the
+        stream. The fault mask is left as it is, as it is by ``reset``.
         """
         mori_cpp.launch_fault_recovery(self._handle, _current_stream())
+        torch.cuda.current_stream().synchronize()
 
     def _allgather_with_token_num_padding(self, input, max_token_num):
         shape = list(input.shape)

@@ -170,7 +170,9 @@ __device__ inline void ComputeTokenRoute(EpDispatchCombineArgs<T>& args, int tok
   if (laneId < topK) {
     index_t expertId = args.tokenIndices[tokenId * topK + laneId];
     warpTargetPe = (expertId >= 0) ? (expertId / config.numExpertPerRank) : -1;
-    if (warpTargetPe >= 0 && PeerMasked(args, warpTargetPe)) warpTargetPe = -1;
+    if (warpTargetPe >= 0 && warpTargetPe < config.worldSize && PeerMasked(args, warpTargetPe)) {
+      warpTargetPe = -1;
+    }
   }
 
   // PE dedup via readlane — each PE lane scans all expert slots

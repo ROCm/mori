@@ -280,18 +280,6 @@ class EpDispatchCombineOpFlyDSL(EpDispatchCombineOp, backend="flydsl"):
             for (b, w) in dispatch_specs
         }
         self._dispatch_replay_variants_raw = {}  # lazily compiled per (block, warp)
-        if cfg.peer_wait_timeout_ms:
-            # Not lazily under a deadline: a rank compiling inside its first
-            # replay is late to its peers, who would time out and mask it.
-            self._dispatch_replay_variants_raw = {
-                (b, w): make_dispatch(
-                    replay=True,
-                    block_num=b,
-                    warp_num_per_block=w,
-                    **self._dispatch_kwargs,
-                )
-                for (b, w) in dispatch_specs
-            }
         if cfg.is_scatter:
             self._combine_variants = {
                 (b, w): make_combine_scatter(
