@@ -110,7 +110,7 @@ class SsdBackendTest : public ::testing::Test {
   // about exhaustion set it small.
   SsdBackend* Start(uint32_t staging_pages = 8,
                     std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500},
-                    uint64_t ssd_capacity = 64ULL * 1024 * 1024) {
+                    uint64_t ssd_capacity = 64ULL * 1024 * 1024, uint64_t segment_size = 0) {
     SsdBackend::Config cfg;
     cfg.page_size = kPageSize;
     cfg.staging_pages = staging_pages;
@@ -119,6 +119,7 @@ class SsdBackendTest : public ::testing::Test {
     cfg.ssd.ssd.enabled = true;
     cfg.ssd.ssd.storage_dir = dir_.string();
     cfg.ssd.ssd.capacity_bytes = ssd_capacity;
+    if (segment_size != 0) cfg.ssd.ssd.segment_size_bytes = segment_size;
     cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;  // avoid io_uring container flakiness
 
     auto owned = std::make_unique<SsdBackend>(std::move(cfg));
@@ -930,6 +931,25 @@ TEST_F(SsdBackendTest, CandidatesAreColdestFirstAndSkipALeasedKey) {
   EXPECT_EQ(offers.size(), 2u);
 }
 
+// The reclaim drains the first segment in the tier's order key by key; a key
+// still being read back keeps that segment, now mostly dead, at the front.  Its
+// lease must not shorten the answer: an empty one reads to the pool as
+// "nothing to evict" and ends the reclaim pass with the disk full.
+TEST_F(SsdBackendTest, ALeasedKeyAtTheFrontDoesNotShortenTheCandidates) {
+  constexpr uint64_t kRecord = 8 * 1024;  // a 1 KiB value on disk
+  SsdBackend* backend = Start(/*staging_pages=*/8, /*read_lease_ttl=*/std::chrono::seconds{60},
+                              64ULL * 1024 * 1024, /*segment_size=*/4 * kRecord);
+  for (const char* key : {"a", "x1", "x2", "x3", "c", "d"}) {
+    ASSERT_TRUE(Put(backend, key, Payload(1024, 1)));
+  }
+  backend->Evict({"x1", "x2", "x3"});  // the first segment keeps only "a"
+  ASSERT_TRUE(backend->BatchResolve({"a"}, false)[0].found);
+
+  const auto offers = backend->EvictionCandidates(1);
+  ASSERT_EQ(offers.size(), 1u);
+  EXPECT_EQ(offers[0].key, "c");
+}
+
 // A client loads what its lookup found seconds later; evicting it in between fails the load.
 TEST_F(SsdBackendTest, PoolLookupRenewsTheKeysEvictionOrder) {
   SsdBackend* ssd = Start();
@@ -1415,6 +1435,20 @@ TEST_F(SsdBackendTest, AStagingRefusalDoesNotTakeDiskBudgetFromLaterEntries) {
   const auto committed = backend->BatchCommit({CommitRequest{batch[1].slot_id, "small"}});
   ASSERT_EQ(committed.size(), 1u);
   EXPECT_TRUE(committed[0].success);
+}
+
+// A write the full disk cannot take is refused at allocation, retryable and
+// before its bytes are copied into staging, not at commit after the copy.
+TEST_F(SsdBackendTest, AWriteTheFullDiskCannotTakeIsRefusedBeforeTheCopy) {
+  const uint64_t record = segment::RecordBytes(1, kPageSize);
+  SsdBackend* backend = Start(/*staging_pages=*/8, std::chrono::milliseconds{500},
+                              /*ssd_capacity=*/2 * record - 1);
+  ASSERT_TRUE(Put(backend, "a", Payload(kPageSize, 1)));
+
+  const auto refused = backend->BatchAllocate({AllocateRequest{"b", kPageSize}});
+  ASSERT_EQ(refused.size(), 1u);
+  EXPECT_EQ(refused[0].outcome, AllocateOutcome::kFailedNoSpace);
+  EXPECT_EQ(PagesInUse(), 0u);
 }
 
 }  // namespace
