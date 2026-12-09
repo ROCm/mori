@@ -19,6 +19,7 @@ with per-token fp32 scales; combine is bf16.
 import os
 
 import torch
+import torch.distributed as dist
 
 from mori.ops._jit_loader import ensure_compiled, load_hip_module
 from mori.shmem.tensor_utils import mori_shmem_create_tensor
@@ -102,7 +103,13 @@ class SmallLLEpOp:
         self.post_descs = torch.zeros(world_size * _DESC_BYTES, dtype=torch.uint8, device=dev)
         desc_init.launch((1,), (64,), 0, torch.cuda.current_stream().cuda_stream,
                          self.post_descs.data_ptr(), rank, world_size, gpu_per_node)
+        # The symmetric buffers above are zeroed after the last (collective) allocation, and a
+        # peer's first dispatch writes into them: without a barrier a rank still zeroing wipes a
+        # faster peer's table / flag and hangs the round (the race EpDispatchCombineOp.__init__
+        # closes the same way). The sync finishes our zeroing, the barrier makes peers wait for it.
         torch.cuda.synchronize()
+        if dist.is_initialized():
+            dist.barrier()
         self._small = False
         self._n = 0
         if rank == 0:
