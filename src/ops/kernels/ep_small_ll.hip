@@ -1087,143 +1087,149 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, in
   }
 
   if (threadIdx.x == 0) SMALL_LL_TS(6);
-  const int m = blockIdx.x / T, t = blockIdx.x % T;
-  const int s = m * gpn + myLocal;
-  // Tokens of a source on another node: the LL rows its dispatch left here (landed by now).
-  const size_t llTabRow = LLRowBytes(row);
-  const uint8_t* tab = (m == myNode) ? sendTab + p * tabBytes
-                                     : railRecvLL + (size_t(p) * nNodes + m) * T * llTabRow;
-  const uint64_t tabTag =
-      m == myNode ? sendFlag[p]
-                  : __hip_atomic_load(reinterpret_cast<const uint64_t*>(tab + kLLLine - 8),
-                                      __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-  const int n = int(uint32_t(tabTag));
-  // Partials travel as LL rows (tag (round << 32) | n on every line) in chunks of `chunk` tokens,
-  // chunk c on QP c % numQp; a reducer polls the tags of its own row. The signal WRITE (combFlag)
-  // only keeps the QP's completion accounting going.
-  const int c = t / chunk, qp = c % numQp;
-  const size_t llRow = LLRowBytes(size_t(hidden) * sizeof(__hip_bfloat16));
-  const uint64_t tag = (uint64_t(r) << 32) | uint32_t(n);
-  if (t < n) {
-  SmallPostDesc pd{};
-  if (m != myNode && threadIdx.x == 0) pd = descs[qp * world + s];
-  if (warp == 0) {
-    int owner = -1;
-    if (lane < topk) {
-      const int off = int(meta) + 4 * lane;
-      const int id = m == myNode
-                         ? reinterpret_cast<const int*>(tab + size_t(t) * row + meta)[lane]
-                         : int(LLRead(tab + size_t(t) * llTabRow, off / 8, tabTag) >>
-                               (32 * ((off % 8) / 4)));
-      owner = id / LE;
-      if (owner / gpn != myNode) owner = -1;
-    }
-    // One row per distinct owner GPU: keep the lowest lane of each owner.
-    bool first = owner >= 0;
-    for (int k = 0; k < topk; k++) {
-      const int o = __shfl(owner, k);
-      if (k < lane && o == owner) first = false;
-    }
-    const __hip_bfloat16* src = nullptr;
-    if (first) {
-      uint64_t* rf =
-          reinterpret_cast<uint64_t*>(mori::shmem::ShmemPtrP2p(uint64_t(readyFlag + p), owner));
-      while (mori::core::AtomicLoadRelaxedSystem(rf) != r) {
-      }
-      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-      const int dst = __hip_atomic_load(posPush + (size_t(owner % gpn) * world + s) * T + t,
+  // Items (node m, token t) of this rank's rail, spread over the grid: the tokens whose partial
+  // goes to another node come first, so no block waits on a reduce that only a later item of its
+  // own would unblock, and the grid need not be co-resident beyond the staging above.
+  for (int item = blockIdx.x; item < nNodes * T; item += gridDim.x) {
+    const int m = (myNode + 1 + item / T) % nNodes, t = item % T;
+    const int s = m * gpn + myLocal;
+    // Tokens of a source on another node: the LL rows its dispatch left here (landed by now).
+    const size_t llTabRow = LLRowBytes(row);
+    const uint8_t* tab = (m == myNode) ? sendTab + p * tabBytes
+                                       : railRecvLL + (size_t(p) * nNodes + m) * T * llTabRow;
+    const uint64_t tabTag =
+        m == myNode ? sendFlag[p]
+                    : __hip_atomic_load(reinterpret_cast<const uint64_t*>(tab + kLLLine - 8),
                                         __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-      src = reinterpret_cast<const __hip_bfloat16*>(
-          mori::shmem::ShmemPtrP2p(uint64_t(combIn + size_t(dst) * hidden), owner));
-    }
-    const uint64_t mask = __ballot(src != nullptr);
-    if (src) sSrc[__popcll(mask & ((1ull << lane) - 1))] = src;
-    if (lane == 0) sNumSrc = __popcll(mask);
-  }
-  __syncthreads();
-  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-  if (threadIdx.x == 0) SMALL_LL_TS(1);
-
-  const int per = hidden / nWarps;
-  const int e0 = warp * per + lane * 8;
-  const bool active = lane * 8 < per;
-  const int u0 = e0 / 4;  // this lane's 8 bf16 are LL units u0 and u0 + 1
-  float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  if (active) {
-    const int numSrc = sNumSrc;
-    uint4 v[kSmallMaxTopk];
-#pragma unroll
-    for (int q = 0; q < kSmallMaxTopk; q++) {
-      if (q < numSrc) v[q] = *reinterpret_cast<const uint4*>(sSrc[q] + e0);
-    }
-#pragma unroll
-    for (int q = 0; q < kSmallMaxTopk; q++) {
-      if (q < numSrc) {
-        const __hip_bfloat16* b = reinterpret_cast<const __hip_bfloat16*>(&v[q]);
-        for (int i = 0; i < 8; i++) acc[i] += float(b[i]);
+    const int n = int(uint32_t(tabTag));
+    // Partials travel as LL rows (tag (round << 32) | n on every line) in chunks of `chunk` tokens,
+    // chunk c on QP c % numQp; a reducer polls the tags of its own row. The signal WRITE (combFlag)
+    // only keeps the QP's completion accounting going.
+    const int c = t / chunk, qp = c % numQp;
+    const size_t llRow = LLRowBytes(size_t(hidden) * sizeof(__hip_bfloat16));
+    const uint64_t tag = (uint64_t(r) << 32) | uint32_t(n);
+    if (t < n) {
+    SmallPostDesc pd{};
+    if (m != myNode && threadIdx.x == 0) pd = descs[qp * world + s];
+    if (warp == 0) {
+      int owner = -1;
+      if (lane < topk) {
+        const int off = int(meta) + 4 * lane;
+        const int id = m == myNode
+                           ? reinterpret_cast<const int*>(tab + size_t(t) * row + meta)[lane]
+                           : int(LLRead(tab + size_t(t) * llTabRow, off / 8, tabTag) >>
+                                 (32 * ((off % 8) / 4)));
+        owner = id / LE;
+        if (owner / gpn != myNode) owner = -1;
       }
+      // One row per distinct owner GPU: keep the lowest lane of each owner.
+      bool first = owner >= 0;
+      for (int k = 0; k < topk; k++) {
+        const int o = __shfl(owner, k);
+        if (k < lane && o == owner) first = false;
+      }
+      const __hip_bfloat16* src = nullptr;
+      if (first) {
+        uint64_t* rf =
+            reinterpret_cast<uint64_t*>(mori::shmem::ShmemPtrP2p(uint64_t(readyFlag + p), owner));
+        while (mori::core::AtomicLoadRelaxedSystem(rf) != r) {
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+        const int dst = __hip_atomic_load(posPush + (size_t(owner % gpn) * world + s) * T + t,
+                                          __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        src = reinterpret_cast<const __hip_bfloat16*>(
+            mori::shmem::ShmemPtrP2p(uint64_t(combIn + size_t(dst) * hidden), owner));
+      }
+      const uint64_t mask = __ballot(src != nullptr);
+      if (src) sSrc[__popcll(mask & ((1ull << lane) - 1))] = src;
+      if (lane == 0) sNumSrc = __popcll(mask);
     }
-    // InterNodeV1LL rounds each node's partial to bf16 (its staging is bf16); match it bit for bit.
-    for (int i = 0; i < 8; i++) acc[i] = float(__float2bfloat16(acc[i]));
-  }
-  if (threadIdx.x == 0) SMALL_LL_TS(2);
-
-  if (m != myNode) {
-    uint8_t* llOut = combSend + ((size_t(p) * nNodes + m) * T + t) * llRow;
-    if (active) {
-      // acc is already bf16-exact, so the bf16 partial loses nothing and halves the RDMA bytes.
-      uint4 packed;
-      __hip_bfloat16* b = reinterpret_cast<__hip_bfloat16*>(&packed);
-      for (int i = 0; i < 8; i++) b[i] = __float2bfloat16(acc[i]);
-      *reinterpret_cast<uint64_t*>(llOut + LLUnitOff(u0)) = packed.x | (uint64_t(packed.y) << 32);
-      *reinterpret_cast<uint64_t*>(llOut + LLUnitOff(u0 + 1)) =
-          packed.z | (uint64_t(packed.w) << 32);
-    }
-    for (int l = threadIdx.x; l < int(llRow / kLLLine); l += blockDim.x) {
-      *reinterpret_cast<uint64_t*>(llOut + size_t(l) * kLLLine + kLLLine - 8) = tag;
-    }
-    __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __syncthreads();
-    if (threadIdx.x == 0) SMALL_LL_TS(3);
-    const int t0 = c * chunk, nt = min(chunk, n - t0);
-    uint32_t* cnt = sendCnt + (size_t(p) * nNodes + m) * T + c;
-    if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == uint32_t(nt - 1)) {
-      *cnt = 0;
-      SmallPost((n + chunk - 1) / chunk > numQp, pd, s, qp,
-                combSend + ((size_t(p) * nNodes + m) * T + t0) * llRow,
-                combRecv + ((size_t(p) * nNodes + myNode) * T + t0) * llRow, int(nt * llRow),
-                combFlag + (size_t(p) * nNodes + myNode) * T + c, tag);
-      descs[qp * world + s].doneIdx = pd.doneIdx;
-      SMALL_LL_TS(4);
-    }
-  } else {
-    // Node partials are added in node order, as InterNodeV1LL's EpCombineAll does.
-    float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int m2 = 0; m2 < nNodes; m2++) {
-      if (m2 == myNode) {
-        for (int i = 0; i < 8; i++) sum[i] += acc[i];
-        continue;
-      }
-      if (active) {
-        const uint8_t* llIn = combRecv + ((size_t(p) * nNodes + m2) * T + t) * llRow;
-        const uint4 w = LLRead2(llIn, u0, tag);
-        const __hip_bfloat16* b = reinterpret_cast<const __hip_bfloat16*>(&w);
-        for (int i = 0; i < 8; i++) sum[i] += float(b[i]);
-      }
-    }
-    if (threadIdx.x == 0) SMALL_LL_TS(3);
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    if (threadIdx.x == 0) SMALL_LL_TS(1);
+
+    const int per = hidden / nWarps;
+    const int e0 = warp * per + lane * 8;
+    const bool active = lane * 8 < per;
+    const int u0 = e0 / 4;  // this lane's 8 bf16 are LL units u0 and u0 + 1
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (active) {
-      uint4 packed;
-      __hip_bfloat16* b = reinterpret_cast<__hip_bfloat16*>(&packed);
-      for (int i = 0; i < 8; i++) b[i] = __float2bfloat16(sum[i]);
-      *reinterpret_cast<uint4*>(out + size_t(t) * hidden + e0) = packed;
+      const int numSrc = sNumSrc;
+      uint4 v[kSmallMaxTopk];
+  #pragma unroll
+      for (int q = 0; q < kSmallMaxTopk; q++) {
+        if (q < numSrc) v[q] = *reinterpret_cast<const uint4*>(sSrc[q] + e0);
+      }
+  #pragma unroll
+      for (int q = 0; q < kSmallMaxTopk; q++) {
+        if (q < numSrc) {
+          const __hip_bfloat16* b = reinterpret_cast<const __hip_bfloat16*>(&v[q]);
+          for (int i = 0; i < 8; i++) acc[i] += float(b[i]);
+        }
+      }
+      // InterNodeV1LL rounds each node's partial to bf16 (its staging is bf16); match it bit for bit.
+      for (int i = 0; i < 8; i++) acc[i] = float(__float2bfloat16(acc[i]));
     }
-  }
+    if (threadIdx.x == 0) SMALL_LL_TS(2);
+
+    if (m != myNode) {
+      uint8_t* llOut = combSend + ((size_t(p) * nNodes + m) * T + t) * llRow;
+      if (active) {
+        // acc is already bf16-exact, so the bf16 partial loses nothing and halves the RDMA bytes.
+        uint4 packed;
+        __hip_bfloat16* b = reinterpret_cast<__hip_bfloat16*>(&packed);
+        for (int i = 0; i < 8; i++) b[i] = __float2bfloat16(acc[i]);
+        *reinterpret_cast<uint64_t*>(llOut + LLUnitOff(u0)) = packed.x | (uint64_t(packed.y) << 32);
+        *reinterpret_cast<uint64_t*>(llOut + LLUnitOff(u0 + 1)) =
+            packed.z | (uint64_t(packed.w) << 32);
+      }
+      for (int l = threadIdx.x; l < int(llRow / kLLLine); l += blockDim.x) {
+        *reinterpret_cast<uint64_t*>(llOut + size_t(l) * kLLLine + kLLLine - 8) = tag;
+      }
+      __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
+      __syncthreads();
+      if (threadIdx.x == 0) SMALL_LL_TS(3);
+      const int t0 = c * chunk, nt = min(chunk, n - t0);
+      uint32_t* cnt = sendCnt + (size_t(p) * nNodes + m) * T + c;
+      if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == uint32_t(nt - 1)) {
+        *cnt = 0;
+        SmallPost((n + chunk - 1) / chunk > numQp, pd, s, qp,
+                  combSend + ((size_t(p) * nNodes + m) * T + t0) * llRow,
+                  combRecv + ((size_t(p) * nNodes + myNode) * T + t0) * llRow, int(nt * llRow),
+                  combFlag + (size_t(p) * nNodes + myNode) * T + c, tag);
+        descs[qp * world + s].doneIdx = pd.doneIdx;
+        SMALL_LL_TS(4);
+      }
+    } else {
+      // Node partials are added in node order, as InterNodeV1LL's EpCombineAll does.
+      float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+      for (int m2 = 0; m2 < nNodes; m2++) {
+        if (m2 == myNode) {
+          for (int i = 0; i < 8; i++) sum[i] += acc[i];
+          continue;
+        }
+        if (active) {
+          const uint8_t* llIn = combRecv + ((size_t(p) * nNodes + m2) * T + t) * llRow;
+          const uint4 w = LLRead2(llIn, u0, tag);
+          const __hip_bfloat16* b = reinterpret_cast<const __hip_bfloat16*>(&w);
+          for (int i = 0; i < 8; i++) sum[i] += float(b[i]);
+        }
+      }
+      if (threadIdx.x == 0) SMALL_LL_TS(3);
+      if (active) {
+        uint4 packed;
+        __hip_bfloat16* b = reinterpret_cast<__hip_bfloat16*>(&packed);
+        for (int i = 0; i < 8; i++) b[i] = __float2bfloat16(sum[i]);
+        *reinterpret_cast<uint4*>(out + size_t(t) * hidden + e0) = packed;
+      }
+    }
+    }
+    __syncthreads();  // sSrc / sNumSrc are reused by the next item
   }
 
   __syncthreads();
   if (threadIdx.x == 0) SMALL_LL_TS(5);
-  if (threadIdx.x == 0 && atomicAdd(roundCtr + 1, 1u) == uint32_t(nNodes * T) - 1) {
+  if (threadIdx.x == 0 && atomicAdd(roundCtr + 1, 1u) == gridDim.x - 1) {
     roundCtr[1] = 0;
     roundCtr[0] = r;
   }
