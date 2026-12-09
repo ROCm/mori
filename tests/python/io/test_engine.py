@@ -983,7 +983,7 @@ def test_deregister_remote_engine_tears_down_its_sessions():
 def test_deregister_drops_the_engines_queued_peer_failures():
     """Each QP to a dead peer queues its own failure. Once the peer is deregistered they
     describe connections that are gone, and a caller that reconnects on a failure must
-    not take them for failures of the new connection. Those of other peers stay queued."""
+    not take them for failures of the new connection. Other peers' failures stay."""
     initiator, target = create_connected_engine_pair(
         "dereg_failures", qp_per_transfer=2, post_batch_size=-1, num_worker_threads=1
     )
