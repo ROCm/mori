@@ -67,8 +67,10 @@ atomic across these layers. Release removes its bindings before the slot is
 returned to the allocator. A later admission creates fresh storage even
 when both the request slot and the host row numbers repeat.
 
-`submit(layer, src_rows, dst_rows, host, destination)` records one ticket
-per skip layer. The eager adapter copies only active plan entries and can
+`submit(layer, plan, host, destination)` records one ticket per skip layer.
+`plan` is the pair `(src_rows, dst_rows)` returned by
+`snapshot_plan(miss_src, miss_dst, miss_count, real_batch_size)`.
+The eager adapter copies only active plan entries and can
 reuse the plan snapshot for the whole group. It may submit disk work into
 private storage before old readers finish. `finish(layer)` is called on
 the current consumer stream. The eager implementation can join the worker
