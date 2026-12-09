@@ -138,6 +138,31 @@ def test_publication_rollback_and_slot_bounds(tmp_path):
         store.close()
 
 
+def test_full_tier_keeps_host_admission(tmp_path, monkeypatch):
+    host = torch.tensor([[4], [8]], dtype=torch.uint8)
+    store = SparseRefill(FileTier(tmp_path), 1)
+    seal = store.backend.seal
+    created = []
+
+    def limited(data):
+        if created:
+            raise OSError("no space left")
+        created.append(seal(data))
+        return created[-1]
+
+    monkeypatch.setattr(store.backend, "seal", limited)
+    try:
+        store.publish(7, [0, 1], {1: host, 2: host})
+        assert created[0].file.closed
+        assert not store.directory and not store.owners
+        dest = torch.zeros_like(host)
+        store.submit(1, plan([1], [0]), host, dest)
+        store.finish(1)
+        assert dest[:, 0].tolist() == [8, 0]
+    finally:
+        store.close()
+
+
 def test_umbp_range_client_contract():
     import ctypes
 

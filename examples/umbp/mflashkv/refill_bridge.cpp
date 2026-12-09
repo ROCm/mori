@@ -1,13 +1,13 @@
 // Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
 // SPDX-License-Identifier: MIT
 // Build with the same HIP fork / queue depth as the provisioned links.
-#include <mflashkv/hip.hpp>
-#include <mflashkv/hip_direct.hpp>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
 #include <cstdint>
 #include <cstring>
+#include <mflashkv/hip.hpp>
+#include <mflashkv/hip_direct.hpp>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -59,7 +59,8 @@ class RemoteLink {
     namespace io = mflashkv::hip;
     io::LinkOptions options{};
     if (context_ || endpoint.size() != sizeof(options.endpoint) || !count || !size ||
-        scratch % 4096) throw std::invalid_argument("invalid remote endpoint or registration");
+        scratch % 4096)
+      throw std::invalid_argument("invalid remote endpoint or registration");
     std::memcpy(&options.endpoint, endpoint.data(), sizeof(options.endpoint));
     options.first_block = first;
     options.block_count = count;
@@ -109,14 +110,14 @@ PYBIND11_MODULE(mori_mflashkv_hip, m) {
       items[i] = {pages[i], reinterpret_cast<uint8_t*>(base + i * kBlockBytes), lkey};
     return py::bytes(reinterpret_cast<const char*>(items.data()), items.size() * sizeof(IoRequest));
   });
-  m.def("batch", [](uintptr_t link, uintptr_t items, uintptr_t count, uint32_t capacity,
-                    uintptr_t results) {
-    IoBatch batch{reinterpret_cast<IoLinkDevice*>(link),
-                  {reinterpret_cast<const IoRequest*>(items),
-                   reinterpret_cast<const uint32_t*>(count), capacity},
-                  reinterpret_cast<IoStatus*>(results)};
-    return py::bytes(reinterpret_cast<const char*>(&batch), sizeof(batch));
-  });
+  m.def("batch",
+        [](uintptr_t link, uintptr_t items, uintptr_t count, uint32_t capacity, uintptr_t results) {
+          IoBatch batch{reinterpret_cast<IoLinkDevice*>(link),
+                        {reinterpret_cast<const IoRequest*>(items),
+                         reinterpret_cast<const uint32_t*>(count), capacity},
+                        reinterpret_cast<IoStatus*>(results)};
+          return py::bytes(reinterpret_cast<const char*>(&batch), sizeof(batch));
+        });
   m.def("submit", [](bool direct, uintptr_t batch, uintptr_t stream, bool write) {
     const auto* b = reinterpret_cast<const IoBatch*>(batch);
     auto s = reinterpret_cast<hipStream_t>(stream);

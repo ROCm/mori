@@ -125,8 +125,32 @@ hipFile headers and a working runtime. `umbp` uses the deployment from
 `UMBPConfig.from_environment()` and its configured range-read route.
 `cco` uses a rank-local, single-member CCO communicator, allocates a
 registered window and copies from its local LSA mapping. This exercises
-the memory-window path and consumes GPU memory. Remote LSA, SDMA, IBGDA,
-and independent native XIO queue implementations are extension points.
+the memory-window path and consumes GPU memory. Remote LSA, SDMA and IBGDA
+require a peer-window provider and their own completion protocol.
+
+**Standalone XIO.** Select `xio-native` to bypass MFlashKV entirely.
+This eager reference binds the ROCm XIO
+[rxio C shim](https://github.com/ROCm/rocm-xio/blob/661e2df/docker/rocm-xio-engine/rocm-xio-hip.h).
+Pass `library` pointing to a shared object built from the HIP shim and
+librocm-xio (use the compile flags in the upstream Dockerfile.fio), and
+`provider: "module:factory"`. The deployment factory receives the device
+and returns an owner of an exclusive initialized stateful queue (`queue`,
+the rxio_queue_ctx pointer from this same library). Provision at least one
+4 KiB slot, with single_size=4096. Its `publish(cpu_uint8_tensor)` writes
+and commits a padded immutable extent on that queue's namespace through
+the owner's independent storage path. The returned lease has `first_lba`
+in namespace logical blocks and `release()`. Its allocation stays valid
+through outstanding reads and queue teardown. The owner's `close()`
+must quiesce the queue or raise and keep its registrations alive.
+
+Submit posts work to one worker that issues `rxio_submit`, calls
+`rxio_sync`, and copies slot zero to private CPU staging. Finish joins
+that work. The upstream stateful kernel polls the completion phase and the
+shim reports HIP errors. MORI also validates each page against its SHA-256
+at publication before passing it to scatter. Account for both host copies
+and checksum time. A transport failure quarantines the queue. This backend
+requires a deployment provisioner and is intended for comparison with HIP
+direct, which keeps its read payload on the GPU.
 
 For AMD MFlashKV use the [Bates HIP fork](https://github.com/sbates130272/MFlashKV/tree/f3a233b)
 and a compatible XIO build. Build the optional Python bridge in the
