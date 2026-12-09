@@ -45,6 +45,7 @@ using namespace umbp;
 
 void RegisterMoriUmbp(py::module_& m) {
 #ifdef UMBP_ENABLE_GDS
+  m.def("umbp_hipfile_available", &GdsEngine::Available);
   // The caller holds an O_DIRECT fd and owns the page-aligned GPU scratch
   // buffer. The worker selects its HIP device before entering this binding.
   m.def(

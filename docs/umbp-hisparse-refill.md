@@ -124,7 +124,8 @@ thread. `hipfile` takes the same directory and requires MORI built with
 hipFile headers and a working runtime. `umbp` uses the deployment from
 `UMBPConfig.from_environment()` and its configured range-read route.
 `cco` uses a rank-local, single-member CCO communicator, allocates a
-registered window and copies from its local LSA mapping. This exercises
+registered window and gathers pages with the GPU-side CCO `Window.lsa_ptr`
+primitive using MORI's Triton device bitcode. This exercises
 the memory-window path and consumes GPU memory. Remote LSA, SDMA and IBGDA
 require a peer-window provider and their own completion protocol.
 
@@ -184,7 +185,8 @@ The public Python entry points are `mori.umbp_sparse.SparseRefill`,
 `snapshot_plan`, and `mori.umbp_sparse.backends.make_tier`. The anchor
 performs one eager host snapshot of the device miss plan per group.
 The file and MFlashKV tiers currently keep a complete prefill mirror.
-Ordinary captured runs follow the native copy path. Test correctness before
+The serving adapter requires `--disable-decode-cuda-graph` at startup.
+Test correctness before
 using these eager results to estimate useful overlap.
 
 ### Test criteria
