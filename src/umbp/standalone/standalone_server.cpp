@@ -1389,6 +1389,19 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
       return inner_->Contains(space, keys);
     }
+    // The recheck before a last L1 copy goes (UMBP_L1_STORE_RECHECK). It has
+    // no default in the base class, so that it cannot be left out here: every
+    // call of the store's must come through this wrapper to be made at all.
+    // A lookup in all but name (recency moves, bytes do not), so it locks as
+    // one.
+    std::vector<bool> Recheck(const std::string& space,
+                              const std::vector<std::string>& keys) override {
+      Stage stage(this, kLookup);
+      DataPathLock lock(server_->client_mu_, server_->LookupLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
+      return inner_->Recheck(space, keys);
+    }
     std::vector<bool> Lookup(const std::string& space,
                              const std::vector<std::string>& keys) override {
       Stage stage(this, kLookup);

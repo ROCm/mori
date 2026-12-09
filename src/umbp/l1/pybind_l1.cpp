@@ -271,6 +271,11 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           d["store_released_slots"] = stats.store_released_slots;
           d["store_dropped_held_slots"] = stats.store_dropped_held_slots;
           d["store_dropped_keys"] = stats.store_dropped_keys;
+          d["store_rechecked_slots"] = stats.store_rechecked_slots;
+          d["store_recheck_missing_slots"] = stats.store_recheck_missing_slots;
+          d["store_recheck_touched_slots"] = stats.store_recheck_touched_slots;
+          d["store_rechecked_at_eviction_slots"] = stats.store_rechecked_at_eviction_slots;
+          d["store_unchecked_evictions"] = stats.store_unchecked_evictions;
           out.append(std::move(d));
         }
         return out;

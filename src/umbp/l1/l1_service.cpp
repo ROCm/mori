@@ -250,6 +250,11 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
       out->set_store_released_slots(stats.store_released_slots);
       out->set_store_dropped_held_slots(stats.store_dropped_held_slots);
       out->set_store_dropped_keys(stats.store_dropped_keys);
+      out->set_store_rechecked_slots(stats.store_rechecked_slots);
+      out->set_store_recheck_missing_slots(stats.store_recheck_missing_slots);
+      out->set_store_recheck_touched_slots(stats.store_recheck_touched_slots);
+      out->set_store_rechecked_at_eviction_slots(stats.store_rechecked_at_eviction_slots);
+      out->set_store_unchecked_evictions(stats.store_unchecked_evictions);
     }
     return grpc::Status::OK;
   }
@@ -676,6 +681,11 @@ Status L1Client::Stats(std::vector<PoolStats>* out) {
     stats.store_released_slots = in.store_released_slots();
     stats.store_dropped_held_slots = in.store_dropped_held_slots();
     stats.store_dropped_keys = in.store_dropped_keys();
+    stats.store_rechecked_slots = in.store_rechecked_slots();
+    stats.store_recheck_missing_slots = in.store_recheck_missing_slots();
+    stats.store_recheck_touched_slots = in.store_recheck_touched_slots();
+    stats.store_rechecked_at_eviction_slots = in.store_rechecked_at_eviction_slots();
+    stats.store_unchecked_evictions = in.store_unchecked_evictions();
     out->push_back(std::move(stats));
   }
   return Status{};

@@ -235,6 +235,9 @@ class AlwaysHitStore final : public BackingStore {
   std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
     return std::vector<bool>(keys.size(), true);
   }
+  std::vector<bool> Recheck(const std::string&, const std::vector<std::string>& keys) override {
+    return std::vector<bool>(keys.size(), true);
+  }
   int reads = 0;
   bool refuse_memory = false;
 };
@@ -1065,6 +1068,9 @@ class CallbackStore final : public BackingStore {
   }
   std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
     RunOnce(on_lookup);
+    return std::vector<bool>(keys.size(), false);
+  }
+  std::vector<bool> Recheck(const std::string&, const std::vector<std::string>& keys) override {
     return std::vector<bool>(keys.size(), false);
   }
   std::function<void()> on_lookup, on_write;

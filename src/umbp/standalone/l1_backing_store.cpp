@@ -107,6 +107,13 @@ class ClientL1BackingStore final : public l1::BackingStore {
     return client_->BatchContains(StoreKeys(space, keys));
   }
 
+  std::vector<bool> Recheck(const std::string& space,
+                            const std::vector<std::string>& keys) override {
+    // Before a last L1 copy goes: the node that holds the object answers for
+    // it and counts it as just used; nothing is leased, here or there.
+    return client_->BatchRefresh(StoreKeys(space, keys));
+  }
+
   std::vector<bool> Lookup(const std::string& space,
                            const std::vector<std::string>& keys) override {
     // A probe: the fetch that may follow should still find the keys.
