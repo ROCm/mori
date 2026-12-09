@@ -295,6 +295,9 @@ message PoolStats {
   uint64 written_ahead_slots = 16;
   uint64 loaded_slots = 17;
   uint64 lost_slots = 18;
+  // Last copies evicted by pools that never write to the store
+  // (UMBP_L1_DRAM_WRITE=off): dropped as configured, and not in lost_slots.
+  uint64 dropped_unwritten_slots = 40;
   uint64 tier_micros = 19;
   // Used by a draft of this message and never released.
   reserved 20, 21;

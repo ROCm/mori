@@ -264,6 +264,7 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           d["written_ahead_slots"] = stats.written_ahead_slots;
           d["loaded_slots"] = stats.loaded_slots;
           d["lost_slots"] = stats.lost_slots;
+          d["dropped_unwritten_slots"] = stats.dropped_unwritten_slots;
           d["tier_micros"] = stats.tier_micros;
           d["published_slots"] = stats.published_slots;
           d["offered_slots"] = stats.offered_slots;

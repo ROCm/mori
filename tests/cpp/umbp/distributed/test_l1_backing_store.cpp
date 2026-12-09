@@ -438,6 +438,80 @@ TEST_F(L1BackingStoreTest, AClosedStoreTakesNothingAndThePoolsCarryOn) {
   EXPECT_TRUE(manager->Fetch("r1", {"a"}).slots.empty());
 }
 
+// UMBP_L1_DRAM_WRITE=off over the real store, its eviction wired to the pools:
+// this server's pools put nothing in it, and still load what the pools of
+// another server -- the prefill tray's, which write -- put there.
+TEST_F(L1BackingStoreTest, PoolsThatNeverWriteStillLoadWhatAnotherServersPoolsStored) {
+  l1::BackingStoreOptions never;
+  never.write_at_eviction = false;  // and no writer ahead, no write-through
+  ASSERT_FALSE(never.Writes());
+  BringEvicting(never);
+  std::vector<uint8_t> theirs[2] = {std::vector<uint8_t>(kBytes0, 0),
+                                    std::vector<uint8_t>(kBytes1, 0)};
+  {
+    PoolManager writer(l1::MakeHostMemoryApi());
+    writer.SetBackingStore(store);
+    for (uint32_t part : {0u, 1u}) {
+      const uint64_t address = reinterpret_cast<uint64_t>(theirs[part].data());
+      l1::ExternalMemory external;
+      external.handle.assign(reinterpret_cast<const char*>(&address), sizeof(address));
+      ASSERT_TRUE(writer
+                      .Attach("w0", "g", 20 + static_cast<int>(part), part == 0 ? kBytes0 : kBytes1,
+                              external, PartSpec{part, 2})
+                      .status.ok);
+      ASSERT_TRUE(writer.BindLayout("w0", part == 0 ? Layout0() : Layout1(), part).ok);
+    }
+    ASSERT_EQ(writer.Open("w0").num_slots, kSlots);
+    AllocateResult got = writer.Allocate("w0", 2);
+    ASSERT_EQ(got.slots.size(), 2u);
+    for (size_t k = 0; k < 2; ++k) {
+      const uint8_t seed = static_cast<uint8_t>(1 + k);
+      const uint32_t slot = got.slots[k];
+      uint8_t* a = theirs[0].data() + slot * kUnitA;
+      uint8_t* b = theirs[0].data() + kSlots * kUnitA + slot * kUnitB;
+      uint8_t* c = theirs[1].data() + slot * kUnitC;
+      for (uint64_t i = 0; i < kUnitA; ++i) a[i] = ByteOf(seed, i);
+      for (uint64_t i = 0; i < kUnitB; ++i) b[i] = ByteOf(seed, kUnitA + i);
+      for (uint64_t i = 0; i < kUnitC; ++i) c[i] = ByteOf(seed, kUnitA + kUnitB + i);
+    }
+    ASSERT_TRUE(writer
+                    .Apply("w0", {Op{OpKind::kPublish, got.slots[0], "a"},
+                                  Op{OpKind::kPublish, got.slots[1], "b"},
+                                  Op{OpKind::kRelease, got.slots[0], ""},
+                                  Op{OpKind::kRelease, got.slots[1], ""}})
+                    .ok);
+    ASSERT_EQ(writer.Allocate("w0", kSlots).slots.size(), kSlots);  // evicted: written
+    ASSERT_EQ(writer.Stats().front().written_back_slots, 2u);
+  }
+  ASSERT_TRUE(InStore("a"));
+  ASSERT_TRUE(InStore("b"));
+  FetchOptions probe;
+  probe.probe_only = true;
+  EXPECT_EQ(manager->Fetch("r0", {"a", "b", "never"}, probe).available, 2u);
+  FetchResult fetched = manager->Fetch("r0", {"a", "b", "never"});
+  ASSERT_TRUE(fetched.status.ok) << fetched.status.error;
+  ASSERT_EQ(fetched.slots.size(), 2u);
+  EXPECT_TRUE(Holds(0, fetched.slots[0], 1));
+  EXPECT_TRUE(Holds(0, fetched.slots[1], 2));
+  EXPECT_EQ(StatsOf("r0").loaded_slots, 2u);
+  // What this server's own pools compute goes nowhere when it is evicted.
+  Cache(1, {"c"}, 3);
+  EvictAll(1);
+  EXPECT_FALSE(InStore("c"));
+  const PoolStats stats = StatsOf("r1");
+  EXPECT_EQ(stats.dropped_unwritten_slots, 1u);
+  EXPECT_EQ(stats.lost_slots, 0u);
+  EXPECT_EQ(stats.offered_slots, 0u);
+  EXPECT_EQ(stats.written_back_slots + stats.written_ahead_slots, 0u);
+  EXPECT_TRUE(manager->Fetch("r0", {"c"}).slots.empty());
+  // And the loaded blocks are in the store still: their eviction drops nothing.
+  EvictAll(0);
+  EXPECT_EQ(StatsOf("r0").dropped_unwritten_slots, 0u);
+  FetchResult again = manager->Fetch("r1", {"a", "b"});
+  ASSERT_EQ(again.slots.size(), 2u);
+  EXPECT_TRUE(Holds(1, again.slots[1], 2));
+}
+
 TEST_F(L1BackingStoreTest, AnAllocationTwoPoolsShareIsRegisteredOnce) {
   BringStore(16);
   std::vector<uint8_t> shared(1 << 16);

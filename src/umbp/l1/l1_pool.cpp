@@ -568,12 +568,44 @@ BackingStoreOptions BackingStoreOptionsFromEnv() {
     const std::string policy(write);
     if (policy == "publish") {
       options.write_at_publish = true;
+    } else if (policy == "off") {
+      // No write path at all, whatever the other two variables say.
+      const char* at_eviction = std::getenv("UMBP_L1_DRAM_WRITE_AT_EVICTION");
+      if (options.ahead > 0 || EnvCount("UMBP_L1_DRAM_WRITE_AT_EVICTION", 0) != 0) {
+        MORI_UMBP_WARN(
+            "[L1Pool] UMBP_L1_DRAM_WRITE=off overrides UMBP_L1_DRAM_AHEAD={} and "
+            "UMBP_L1_DRAM_WRITE_AT_EVICTION={}: the L1 pools never write to the store",
+            options.ahead, at_eviction == nullptr ? "" : at_eviction);
+      }
+      options.ahead = 0.0;
+      options.write_at_eviction = false;
     } else if (policy != "ahead") {
-      MORI_UMBP_WARN("[L1Pool] UMBP_L1_DRAM_WRITE={} is neither `ahead` nor `publish`: ahead",
-                     policy);
+      MORI_UMBP_WARN(
+          "[L1Pool] UMBP_L1_DRAM_WRITE={} is none of `ahead`, `publish` and `off`: ahead", policy);
     }
   }
   return options;
+}
+
+std::string DescribeBackingStoreWrites(const BackingStoreOptions& options) {
+  const std::string calls =
+      ", over " + std::to_string(std::max<uint32_t>(1, options.threads)) + " store calls at once";
+  if (!options.Writes()) {
+    return "this server's L1 pools never write to the store (UMBP_L1_DRAM_WRITE=off, or "
+           "UMBP_L1_DRAM_AHEAD=0 with UMBP_L1_DRAM_WRITE_AT_EVICTION=0): a block whose last L1 "
+           "copy is evicted is dropped; what the store holds is still fetched from it" +
+           calls;
+  }
+  std::string text;
+  if (options.write_at_publish) {
+    text =
+        "every block is written once its publish has landed (UMBP_L1_DRAM_WRITE=publish); "
+        "what that misses, ";
+  }
+  text += "a key's last L1 copy is written ";
+  text += options.write_at_eviction ? "at its eviction" : "only ahead of its eviction";
+  if (options.write_at_eviction && options.ahead > 0) text += " and ahead of it";
+  return text + calls;
 }
 
 void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
@@ -584,20 +616,12 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
   store_options_ = options;
   store_options_.threads = std::max<uint32_t>(1, options.threads);
   if (!store_on_) return;
+  MORI_UMBP_INFO("[L1Pool] backing store: {}", DescribeBackingStoreWrites(store_options_));
   MORI_UMBP_INFO(
-      "[L1Pool] backing store: {}a key's last L1 copy is written {}{}, over {} store calls at "
-      "once",
-      store_options_.write_at_publish
-          ? "every block is written once its publish has landed (UMBP_L1_DRAM_WRITE=publish); "
-            "what that misses, "
-          : "",
-      store_options_.write_at_eviction ? "at its eviction" : "only ahead of its eviction",
-      store_options_.write_at_eviction && store_options_.ahead > 0 ? " and ahead of it" : "",
-      store_options_.threads);
-  MORI_UMBP_INFO(
-      "[L1Pool] backing store eviction: a key the store drops while a pool holds it is written "
-      "again before its last L1 copy goes; keys the pools hold are {} to a store that must evict "
-      "(UMBP_L1_STORE_EVICT_HELD={})",
+      "[L1Pool] backing store eviction: a key the store drops while a pool holds it is {}; keys "
+      "the pools hold are {} to a store that must evict (UMBP_L1_STORE_EVICT_HELD={})",
+      store_options_.Writes() ? "written again before its last L1 copy goes"
+                              : "not written again (the pools never write)",
       store_options_.release_held ? "named first" : "not named",
       store_options_.release_held ? 1 : 0);
   if ((store_options_.ahead > 0 || store_options_.write_at_publish) && !store_worker_.joinable()) {
@@ -1157,8 +1181,10 @@ void PoolManager::StoreDropped(const std::string& space, const std::vector<std::
     if (group->store_dropped_keys / kStoreDropLogEvery != before / kStoreDropLogEvery) {
       MORI_UMBP_INFO(
           "[L1Pool] the backing store has dropped {} keys of space {}: {} of them a pool still "
-          "held (nothing lost; written again before their last L1 copy goes)",
-          group->store_dropped_keys, space, group->store_dropped_held_keys);
+          "held ({})",
+          group->store_dropped_keys, space, group->store_dropped_held_keys,
+          store_options_.Writes() ? "nothing lost; written again before their last L1 copy goes"
+                                  : "in L1 alone now: the pools never write");
     }
   }
   // What a pool holds unwritten again may be in the share the writer keeps
@@ -1909,11 +1935,15 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
       // Content its owner is still writing cannot be read out: it is lost. So
       // is content not written ahead when evictions do not wait for the store,
       // and content the store is dropping right now: it would answer that it
-      // has the key, and then not have it.
+      // has the key, and then not have it. Pools that never write lose
+      // nothing they were to keep: their last copies are dropped, and counted
+      // as that.
       if (store_options_.write_at_eviction && Readable(*pool, s) && !s.content->second.dropping) {
         victims->push_back(StoreSlot{victim, s.content->first});
-      } else {
+      } else if (store_options_.Writes()) {
         ++pool->lost_slots;
+      } else {
+        ++pool->dropped_unwritten_slots;
       }
     }
     evicted->push_back(s.content->first);
@@ -1924,6 +1954,15 @@ bool PoolManager::TakeFreeLocked(Pool* pool, uint32_t* slot, std::vector<std::st
           "vacant={}",
           pool->id, pool->evicted, pool->evicted_spare, pool->lru.size + pool->kept.size,
           pool->kept.size, pool->vacant.size() + pool->unsettled.size());
+      // Pools that never write never reach the line a write-back logs.
+      if (BackedLocked(pool) && !store_options_.Writes()) {
+        MORI_UMBP_INFO(
+            "[L1Pool] backing store pool={} writes=off dropped_unwritten={} loaded={} "
+            "unstored={} micros={} named_to_store={} store_dropped_held={} store_dropped_keys={}",
+            pool->id, pool->dropped_unwritten_slots, pool->loaded_slots, pool->unstored,
+            pool->tier_micros, pool->store_released_slots, pool->store_dropped_held_slots,
+            pool->content_group == nullptr ? 0 : pool->content_group->store_dropped_keys);
+      }
     }
   }
   return true;
@@ -3149,6 +3188,7 @@ std::vector<PoolStats> PoolManager::Stats() const {
     stats.written_ahead_slots = pool.written_ahead_slots;
     stats.loaded_slots = pool.loaded_slots;
     stats.lost_slots = pool.lost_slots;
+    stats.dropped_unwritten_slots = pool.dropped_unwritten_slots;
     stats.tier_micros = pool.tier_micros;
     stats.published_slots = pool.published_slots;
     stats.offered_slots = pool.offered_slots;

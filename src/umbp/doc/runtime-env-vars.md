@@ -225,14 +225,15 @@ A block is written to the store at one of three moments: **at its eviction**
 (the eviction waits for the write), **ahead of its eviction** by a background
 writer, or, with write-through, **once its publish has landed**. The first
 two write only a key's last L1 copy -- a copy another pool also holds is
-dropped, not written.
+dropped, not written. With `UMBP_L1_DRAM_WRITE=off` there is no such moment:
+this server's pools never write, and only read what the store holds.
 
 | Env var | Default | Description |
 |---|---|---|
 | `UMBP_L1_DRAM_STORE` | `0` | `1`: put the store under the L1 pools. Needs the server's store on the DRAM medium. With a master, also needs the ranged scratch arenas (`UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES`, a shard at least one slot large): a slot the master routes to another node is assembled there before it is sent, and one read from another node is staged there or in this node's DRAM. |
-| `UMBP_L1_DRAM_WRITE` | `ahead` | `publish`: write-through. Every published block is offered to the store as soon as its owner's writes have landed, the newest first, whether or not it is cold, held or a last copy; the first holder whose copy has landed writes it, once. For a store other ranks and nodes read what a rank has just computed from, and one that must already hold a block when an eviction that does not wait takes it. `UMBP_L1_DRAM_AHEAD` and the write at eviction stay as the fallback for a block the store refused. |
+| `UMBP_L1_DRAM_WRITE` | `ahead` | `ahead`, `publish` or `off`; any other value is logged and read as `ahead`. `ahead`: a key's last L1 copy is written at its eviction and/or ahead of it, as the next two rows say. `publish`: write-through. Every published block is offered to the store as soon as its owner's writes have landed, the newest first, whether or not it is cold, held or a last copy; the first holder whose copy has landed writes it, once. For a store other ranks and nodes read what a rank has just computed from, and one that must already hold a block when an eviction that does not wait takes it. `UMBP_L1_DRAM_AHEAD` and the write at eviction stay as the fallback for a block the store refused. `off`: this server's L1 pools never write to the store, whatever `UMBP_L1_DRAM_AHEAD` and `UMBP_L1_DRAM_WRITE_AT_EVICTION` say (one warning is logged if either asks for writes). No writer thread is started; a last L1 copy that is evicted is dropped and counted in `dropped_unwritten_slots`, not in `lost_slots`. Everything else stays: the store still takes the blocks other nodes place on it, a fetch still finds and loads what the store holds, and the store's eviction is still reported to the pools. For the decode tray of a prefill/decode pair, whose blocks the prefill tray has already written (see `docs/umbp/multipart-fabric-dram.md`). The startup line `[L1Pool] backing store: ...` then says that the pools never write. |
 | `UMBP_L1_DRAM_AHEAD` | `0` | Fraction of each pool's slots (`0`..`1`) whose content -- the cached last copies an eviction takes next -- a background thread keeps already written, so the eviction does not wait for the write. |
-| `UMBP_L1_DRAM_WRITE_AT_EVICTION` | `1` | `0`: an eviction never waits for the store; a last copy the store was not given beforehand is lost and counted (`lost_slots`). |
+| `UMBP_L1_DRAM_WRITE_AT_EVICTION` | `1` | `0`: an eviction never waits for the store; a last copy the store was not given beforehand is lost and counted (`lost_slots`). With `UMBP_L1_DRAM_AHEAD=0` and no write-through as well, no write path is left: the same as `UMBP_L1_DRAM_WRITE=off`, and such a copy is counted in `dropped_unwritten_slots` instead. |
 | `UMBP_L1_STORE_EVICT_HELD` | `1` | The store evicts on its own, at its watermarks, and tells the pools what it drops: a key dropped while a pool still holds it is written again before its last L1 copy goes (or counted in `lost_slots`), never believed stored. With `1`, a store that has to evict (no master, or `UMBP_EVICTION_MODE=local`) is also named the keys the pools still hold, the most recently used first, and drops those before its own coldest: the pools' memory then adds to the store's instead of holding a second copy of the same blocks. Naming a key changes nothing: it counts as stored until the store reports its drop. Never named: the coldest slots of a pool (twice `UMBP_L1_DRAM_AHEAD` of it), which are what L1 evicts next. `0`: the store's own order only; the reports stay. Per-pool stats: `store_released_slots` (keys named, dropped or not), `store_dropped_held_slots` (dropped while a pool held them: nothing lost), `store_dropped_keys` (every key the store dropped, a count of the group; minus the held ones over all pools, the keys really gone). |
 | `UMBP_L1_DRAM_THREADS` | `4` | Store calls one burst of evictions, or one load, is split over. |
 | `UMBP_L1_KEEP_COPIES` | `1` | Copies of a key eviction keeps in L1: a pool gives up a copy that this many other pools hold a newer copy of before it gives up its coldest slot. `0`: least recently released. |
@@ -242,7 +243,11 @@ The L1 stats (`Stats` RPC, `L1Client.stats()`) say what the store was given:
 write-through included), `loaded_slots`, `lost_slots`, and `published_slots`,
 `offered_slots` and `unstored_slots` -- the last is the number of a pool's
 slots whose key the store has not been given by any pool, which under
-write-through is the writer's backlog.
+write-through is the writer's backlog. `lost_slots` counts a write that was
+due and failed or could not be made. Pools that never write
+(`UMBP_L1_DRAM_WRITE=off`) count the last copies they evict in
+`dropped_unwritten_slots` instead, and log it with their evictions
+(`[L1Pool] backing store pool=... writes=off dropped_unwritten=...`).
 
 A store call or a copy between pools that takes more than a second is logged
 at WARN when it returns, and one still out after ten seconds is logged once
