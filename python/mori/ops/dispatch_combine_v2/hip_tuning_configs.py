@@ -923,6 +923,8 @@ def resolve_schedule(
         )
 
     family = kernel_family or internode_kernel_family(cfg)
+    if family == "kiwi":
+        return kiwi_schedule(cu_count=cu_count)
     geometries = internode_schedule(cfg, cu_count=cu_count, kernel_family=family)
     entries = []
     for ceiling, dispatch, combine, load_first in geometries:
@@ -947,6 +949,31 @@ def resolve_schedule(
             )
         )
     return tuple(entries)
+
+
+# Kiwi's own launch rule (dispatch_combine_kiwi's generic tuning): blocks per call
+# by max_num_inp_token_across_ranks, the same grid for both phases.
+KIWI_BLOCK_BANDS = ((1, 12), (2, 20), (32, 32), (64, 64), (None, 256))
+# Must match ep_kiwi_spec.hpp (kKiwiWarpPerBlock, kKiwiMaxTopk, kKiwiMaxWorldSize).
+KIWI_WARP_PER_BLOCK = 16
+KIWI_MAX_TOPK = 16
+KIWI_MAX_WORLD_SIZE = 64
+
+
+def kiwi_schedule(cu_count=None) -> tuple[ScheduleEntry, ...]:
+    """KIWI_BLOCK_BANDS as schedule rows. Both kernels wait on a grid barrier, so
+    each grid is capped at ``cu_count`` (one 1024-thread block per CU); bands the
+    cap makes identical are merged."""
+    rows = []
+    for ceiling, blocks in KIWI_BLOCK_BANDS:
+        if cu_count:
+            blocks = min(blocks, cu_count)
+        spec = KernelConfig("kiwi", blocks, KIWI_WARP_PER_BLOCK)
+        if rows and rows[-1].dispatch == spec:
+            rows[-1] = ScheduleEntry(ceiling, spec, spec)
+        else:
+            rows.append(ScheduleEntry(ceiling, spec, spec))
+    return tuple(rows)
 
 
 def resolve_band_schedules(cfg, cu_count=None) -> tuple[ScheduleBand, ...]:
@@ -1193,6 +1220,7 @@ _INTERNODE_TABLE_DIR = Path(__file__).parent / "tuning_configs"
 _V2_KERNEL_TYPES = {
     "v2": "InterNodeV2",
     "v2_ll": "InterNodeV2LL",
+    "kiwi": "InterNodeKiwi",
     "intra": "IntraNodeV2",
 }
 _INTERNODE_PHASES = ("dispatch", "combine")
