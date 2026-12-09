@@ -58,7 +58,39 @@ Host-side expansion/status checks in the eager path are synchronization
 costs. Graph replay requires device-resident dynamic counts, persistent
 descriptors, a replay-safe failure path, and exclusive link ownership.
 
+### Eager interface and ordering
+
+The engine serializes lifecycle calls for one coordinator. At admission,
+`publish(owner, host_rows, layers)` snapshots the immutable prefill rows
+for the skip layers. The owner is the live request pool slot. Publication is
+atomic across these layers. Release removes its bindings before the slot is
+returned to the allocator. A later admission creates fresh storage even
+when both the request slot and the host row numbers repeat.
+
+`submit(layer, src_rows, dst_rows, host, destination)` records one ticket
+per skip layer. The eager adapter copies only active plan entries and can
+reuse the plan snapshot for the whole group. It may submit disk work into
+private storage before old readers finish. `finish(layer)` is called on
+the current consumer stream. The eager implementation can join the worker
+and issue the scatter directly on that stream; stream order then supplies
+the filled dependency. A new writer also observes the decode backup stream.
+`drain()` settles pending I/O without scattering. Release, destruction and
+aborted groups drain before recycling resources. If the native anchor has
+already updated LRU and a refill fails, the adapter must restore the
+reserved rows from a valid replica or invalidate the worker before retry.
+
 ## Backend contracts
+
+Use the pool's runtime byte stride for ordinary two-dimensional MLA Top-K.
+Keep a later speculative, padded-layout or captured execution on its native
+path. Link scheduling is per active batch. With one link and several
+layers, finish the current transfer into private staging before submitting
+another on that link, even if its consumer has not arrived yet. Defer only
+consumption. An implementation with several links can finish each layer
+closer to use, within its submit-time timeout. At high queue occupancy,
+earlier finish can hide the remaining waves. Measure both policies against
+the same eager baseline. Upstream publishes CUDA and Ascend initiators;
+the two AMD transports below use the separately versioned Bates HIP fork.
 
 | Backend | Source and submit | Finish, ownership and limits |
 | --- | --- | --- |
