@@ -306,6 +306,7 @@ def make_tier(config, device):
         "xio",
         "cco",
         "cco-proxy",
+        "spdk",
         "io_uring",
         "posix",
     ):
@@ -337,7 +338,7 @@ def make_tier(config, device):
 
         from .spdk import SpdkTier
 
-        return SpdkTier(SparseSpdkStore(**options))
+        return SpdkTier(SparseSpdkStore(**options), device)
     if name == "umbp" and not options:
         from mori.umbp import UMBPClient, UMBPConfig
 

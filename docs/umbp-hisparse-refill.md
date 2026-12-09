@@ -162,6 +162,12 @@ attaches to an existing READY channel and fails initialization if unavailable.
 Provision the daemon's bdev separately. Report its bdev type and SHM cache
 settings when comparing latency. The SPDK tier currently implements full
 object reads, hence the per-page object layout and its extra metadata cost.
+Set `UMBP_SPDK_RING_MB=0` and `UMBP_SPDK_PROXY_WRITE_BACK=0` on the daemon
+to measure uncached bdev reads. On a machine without a granted NVMe namespace,
+`UMBP_SPDK_SOFTWARE_BDEV_CONFIG` can point to an SPDK JSON configuration
+using `bdev_aio_create` on a private regular file. Set `UMBP_SPDK_BDEV` to
+that bdev's name. This mode starts SPDK without PCI or hugepages. Its timing
+includes the kernel file I/O path.
 
 To reproduce an eager refill comparison, run the following from the MORI checkout:
 
