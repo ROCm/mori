@@ -393,6 +393,12 @@ constexpr size_t kFreshScan = 8192;
 constexpr size_t kFreshUnsettledRun = 64;
 // One line per this many keys the store said it dropped.
 constexpr uint64_t kStoreDropLogEvery = 65536;
+// Load and remove: keys per store call, tries per key, the wait between
+// tries, and one log line per this many keys given up.
+constexpr size_t kRemoveBatch = 1024;
+constexpr uint8_t kRemoveTries = 3;
+constexpr std::chrono::milliseconds kRemoveRetry{2500};
+constexpr uint64_t kRemoveLogEvery = 65536;
 // How long the report of a stuck call tries for the pool manager's lock.
 constexpr int kLockProbes = 20;
 constexpr std::chrono::milliseconds kLockProbeGap{10};
@@ -563,6 +569,8 @@ BackingStoreOptions BackingStoreOptionsFromEnv() {
   options.write_at_eviction = EnvCount("UMBP_L1_DRAM_WRITE_AT_EVICTION", 1) != 0;
   options.threads = std::max<uint32_t>(1, EnvCount("UMBP_L1_DRAM_THREADS", options.threads));
   options.release_held = EnvCount("UMBP_L1_STORE_EVICT_HELD", 1) != 0;
+  options.remove_on_load = EnvCount("UMBP_L1_DRAM_LOAD_REMOVE", 0) != 0;
+  options.remove_delay_ms = EnvCount("UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS", options.remove_delay_ms);
   const char* write = std::getenv("UMBP_L1_DRAM_WRITE");
   if (write != nullptr && *write != '\0') {
     const std::string policy(write);
@@ -604,6 +612,16 @@ void PoolManager::SetBackingStore(std::shared_ptr<BackingStore> store,
     stopping_ = false;
     store_worker_ = std::thread(&PoolManager::StoreWorker, this);
   }
+  if (store_options_.remove_on_load) {
+    MORI_UMBP_INFO(
+        "[L1Pool] load and remove: the store gives up a block {} ms after a pool has loaded it "
+        "(UMBP_L1_DRAM_LOAD_REMOVE=1); the block is written again when its last L1 copy goes",
+        store_options_.remove_delay_ms);
+    if (!remove_worker_.joinable()) {
+      stopping_ = false;
+      remove_worker_ = std::thread(&PoolManager::RemoveWorker, this);
+    }
+  }
 }
 
 void PoolManager::StopStoreWorker() {
@@ -612,7 +630,18 @@ void PoolManager::StopStoreWorker() {
     stopping_ = true;
   }
   store_wake_.notify_all();
+  remove_wake_.notify_all();
   if (store_worker_.joinable()) store_worker_.join();
+  if (remove_worker_.joinable()) {
+    if (std::this_thread::get_id() == remove_worker_.get_id()) {
+      // Destroyed from inside the remover's own store call: it cannot join
+      // itself. It sees this once the call returns, and leaves.
+      remove_alive_->store(false);
+      remove_worker_.detach();
+    } else {
+      remove_worker_.join();
+    }
+  }
 }
 
 void PoolManager::StopBackingStore() {
@@ -1565,6 +1594,135 @@ PoolManager::WriterRound PoolManager::WriteAhead() {
   // Every pool has been walked to its end: the next call starts over.
   ++ahead_sweep_;
   return round;
+}
+
+// Load and remove. A key a pool loaded from the store is given up there once
+// the store's lease on it is over, while a pool still holds it and counts it
+// as stored: the holder's slot is pinned across the call, so the copy the
+// store frees is never the last one. A freed key is no longer marked stored
+// and is written again before its last L1 copy goes, as content never written
+// is; a key the store keeps (a reader leases it, or it is on a node that does
+// not answer) stays marked stored, which is what it was before this.
+void PoolManager::RemoveWorker() {
+  const std::shared_ptr<std::atomic<bool>> alive = remove_alive_;
+  std::unique_lock<std::mutex> lock(mutex_);
+  while (!stopping_) {
+    if (pending_removes_.empty()) {
+      remove_wake_.wait_for(lock, std::chrono::seconds(1));
+      continue;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (pending_removes_.front().ready > now) {
+      remove_wake_.wait_until(lock, pending_removes_.front().ready);
+      continue;
+    }
+    if (!store_on_ || store_ == nullptr) {
+      pending_removes_.clear();
+      continue;
+    }
+    const std::string space = pending_removes_.front().space;
+    std::vector<PendingRemove> batch;
+    while (!pending_removes_.empty() && batch.size() < kRemoveBatch &&
+           pending_removes_.front().ready <= now && pending_removes_.front().space == space) {
+      batch.push_back(std::move(pending_removes_.front()));
+      pending_removes_.pop_front();
+    }
+    struct Pinned {
+      Pool* pool;
+      uint32_t slot;
+      uint8_t tries;
+    };
+    std::vector<std::string> keys;
+    std::vector<Pinned> pinned;
+    Group* group = GroupOfSpaceLocked(space);
+    for (PendingRemove& item : batch) {
+      if (group == nullptr) {
+        ++removes_skipped_;
+        continue;
+      }
+      const auto entry = group->content.find(item.key);
+      // No pool holds it: not published yet (an engine publishes what it
+      // loaded a moment later), or evicted already -- then the store's copy
+      // is the only one. Tried again, and left alone if still not held.
+      if (entry == group->content.end() || entry->second.empty()) {
+        if (item.tries + 1 < kRemoveTries) {
+          pending_removes_.push_back(PendingRemove{space, std::move(item.key), now + kRemoveRetry,
+                                                   static_cast<uint8_t>(item.tries + 1)});
+        } else {
+          ++removes_skipped_;
+          ++removes_gone_;
+        }
+        continue;
+      }
+      // Being written or dropped right now: left to that.
+      if (entry->second.writing || entry->second.dropping != 0) {
+        ++removes_skipped_;
+        ++removes_busy_;
+        continue;
+      }
+      if (!entry->second.stored) ++removes_unmarked_;  // an engine's load: published as unwritten
+      const Holder& holder = entry->second[entry->second.size() - 1];
+      ++holder.pool->slots[holder.slot].pins;
+      ++holder.pool->busy;
+      pinned.push_back(Pinned{holder.pool, holder.slot, item.tries});
+      keys.push_back(std::move(item.key));
+    }
+    if (keys.empty()) continue;
+    const std::shared_ptr<BackingStore> store = store_;
+    lock.unlock();
+    std::vector<bool> removed;
+    try {
+      removed = store->Remove(space, keys);
+    } catch (const std::exception& error) {
+      MORI_UMBP_WARN("[L1Pool] load and remove: the store call failed: {}", error.what());
+    }
+    if (!alive->load()) {
+      lock.release();  // the manager, and this mutex, are gone
+      return;
+    }
+    lock.lock();
+    const uint64_t before = removes_done_;
+    bool unstored = false;
+    group = GroupOfSpaceLocked(space);
+    const auto retry_at = std::chrono::steady_clock::now() + kRemoveRetry;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      --pinned[i].pool->slots[pinned[i].slot].pins;
+      --pinned[i].pool->busy;
+      if (i < removed.size() && removed[i]) {
+        ++removes_done_;
+        if (group != nullptr) {
+          const auto entry = group->content.find(keys[i]);
+          if (entry != group->content.end() && entry->second.stored) {
+            ClearStoredLocked(&entry->second);
+            unstored = true;
+          }
+        }
+      } else if (pinned[i].tries + 1 < kRemoveTries) {
+        pending_removes_.push_back(PendingRemove{space, std::move(keys[i]), retry_at,
+                                                 static_cast<uint8_t>(pinned[i].tries + 1)});
+      } else {
+        ++removes_kept_;
+      }
+    }
+    idle_.notify_all();
+    if (unstored) store_wake_.notify_one();
+    ++remove_calls_;
+    removes_asked_ += keys.size();
+    if (remove_calls_ <= 40 || remove_calls_ % 200 == 0) {
+      MORI_UMBP_INFO(
+          "[L1Pool] load and remove call {}: asked {} keys, the store freed {} (answer size {}); "
+          "totals asked={} freed={} kept={} skipped={} (gone={} unmarked={} busy={}) waiting={}",
+          remove_calls_, keys.size(), removes_done_ - before, removed.size(), removes_asked_,
+          removes_done_, removes_kept_, removes_skipped_, removes_gone_, removes_unmarked_,
+          removes_busy_, pending_removes_.size());
+    }
+    if (removes_done_ / kRemoveLogEvery != before / kRemoveLogEvery) {
+      MORI_UMBP_INFO(
+          "[L1Pool] load and remove: the store gave up {} loaded keys, kept {}, {} were no longer "
+          "held or were in flight; {} waiting",
+          removes_done_, removes_kept_, removes_skipped_, pending_removes_.size());
+    }
+  }
 }
 
 void PoolManager::StoreWorker() {
@@ -2987,6 +3145,19 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
         count_source();
         ++pool->fetched_in_slots;
         ++result.copied_slots;
+        // Load and remove: this is how an engine loads (it publishes the slot
+        // afterwards, as content never written). The store's copy, aged from
+        // this read, is given up once the lease is over and the slot is
+        // published; a write of the block then is a real one.
+        if (store_options_.remove_on_load && step.src == nullptr &&
+            store_generation_now == store_call.generation && store_key_dropped[i] == 0) {
+          pending_removes_.push_back(
+              PendingRemove{store_call.space, key,
+                            std::chrono::steady_clock::now() +
+                                std::chrono::milliseconds(store_options_.remove_delay_ms),
+                            0});
+          remove_wake_.notify_one();
+        }
       } else {
         valid_keys = std::min(valid_keys, step.key_index);
       }
@@ -3015,6 +3186,16 @@ FetchResult PoolManager::FetchLocal(const std::string& pool_id,
       if (step.src == nullptr && store_generation_now == store_call.generation &&
           store_key_dropped[i] == 0) {
         MarkStoredLocked(&entry->second);
+        // Load and remove: ask the store to give this copy up once its read
+        // lease is over. Until it has, the mark above stands.
+        if (store_options_.remove_on_load && entry->second.stored) {
+          pending_removes_.push_back(
+              PendingRemove{store_call.space, key,
+                            std::chrono::steady_clock::now() +
+                                std::chrono::milliseconds(store_options_.remove_delay_ms),
+                            0});
+          remove_wake_.notify_one();
+        }
       }
       count_source();
       ++pool->fetched_in_slots;
