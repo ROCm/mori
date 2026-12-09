@@ -72,7 +72,8 @@ def _rows(tensor, width):
 class _Read:
     finish: Callable[[], torch.Tensor]
     count: int
-    fragments: list
+    # None means these pages already form the complete batch in request order.
+    fragments: list | None
 
 
 class SparseRefill:
@@ -147,8 +148,9 @@ class SparseRefill:
         destination = _rows(destination, self.width)
         if len(src) != len(dst) or len(set(dst)) != len(dst):
             raise ValueError("each refill needs a distinct destination slot")
-        if any(not 0 <= i < host.size(0) for i in src) or any(
-            not 0 <= i < destination.size(0) for i in dst
+        host_rows, slots = host.size(0), destination.size(0)
+        if any(not 0 <= i < host_rows for i in src) or any(
+            not 0 <= i < slots for i in dst
         ):
             raise IndexError("refill row outside its pool")
 
@@ -166,6 +168,11 @@ class SparseRefill:
         self.pending[layer] = ticket
         try:
             for segment, ranges in groups.items():
+                if self.width == PAGE and len(ranges) == len(src):
+                    ordered = tuple(offset // PAGE for _, offset in ranges)
+                    if len(set(ordered)) == len(ordered):
+                        reads.append(_Read(segment.submit(ordered), len(ordered), None))
+                        continue
                 pages = {}
                 fragments = []
                 for index, offset in ranges:
@@ -214,6 +221,22 @@ class SparseRefill:
         src, dst, host, destination, reads = self.pending.pop(layer)
         results = self._join(reads)
         if not src:
+            return
+        if results is not None and len(reads) == 1 and reads[0].fragments is None:
+            pages = results[0]
+            if pages.is_cuda:
+                pages.record_stream(torch.cuda.current_stream(pages.device))
+            if all(slot == dst[0] + i for i, slot in enumerate(dst)):
+                destination.narrow(0, dst[0], len(dst)).copy_(
+                    pages, non_blocking=destination.is_cuda
+                )
+            else:
+                indices = torch.tensor(dst, device=destination.device)
+                destination.index_copy_(
+                    0,
+                    indices,
+                    pages.to(destination.device, non_blocking=destination.is_cuda),
+                )
             return
         # Assemble privately. Publish all slots together after validating the
         # backend's active statuses; failed batches use the live host replica.

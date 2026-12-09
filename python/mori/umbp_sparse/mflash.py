@@ -21,9 +21,11 @@
 # SOFTWARE.
 """Two-phase MFlashKV HIP reads over a provisioned, exclusive namespace range."""
 
+import ctypes
 import importlib
 import math
 import os
+import struct
 import time
 from pathlib import Path
 
@@ -237,6 +239,49 @@ class _Extent:
         self.tier._release(self.first, self.size)
 
 
+class _Descriptors:
+    """Storage for one serialized link, kept alive through transport teardown."""
+
+    def __init__(self, tier, request_bytes):
+        capacity = tier.scratch.size(0)
+        # Reserve one request-sized prefix for the uint32 count. This keeps
+        # the following IoRequest array aligned and allows a single upload.
+        self.items_offset = request_bytes
+        self.host = torch.empty(
+            (capacity + 1) * request_bytes,
+            dtype=torch.uint8,
+            device="cpu",
+            pin_memory=tier.device.type == "cuda",
+        )
+        # self.host owns the pinned allocation for the lifetime of this view.
+        byte_array = (ctypes.c_ubyte * self.host.numel()).from_address(
+            self.host.data_ptr()
+        )
+        self.host_bytes = memoryview(byte_array).cast("B")
+        self.device = torch.empty_like(self.host, device=tier.device)
+        self.status = torch.empty(
+            (capacity, tier.bridge.status_bytes // 4),
+            dtype=torch.int32,
+            device=tier.device,
+        )
+        base = self.device.data_ptr()
+        raw = tier.bridge.batch(
+            tier.link.device_link,
+            base + self.items_offset,
+            base,
+            capacity,
+            self.status.data_ptr(),
+        )
+        self.batch = torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(tier.device)
+
+    def update(self, count, requests):
+        end = self.items_offset + len(requests)
+        struct.pack_into("=I", self.host_bytes, 0, count)
+        self.host_bytes[self.items_offset : end] = requests
+        self.device[:end].copy_(self.host[:end], non_blocking=True)
+        self.status[:count].fill_(-1)
+
+
 class _Transfer:
     def __init__(self, tier, pages, write):
         self.tier = tier
@@ -257,31 +302,15 @@ class _Transfer:
                 self.write[self.offset : self.offset + self.count]
             )
 
-        def device_bytes(raw):
-            return torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(t.device)
-
-        items = device_bytes(
-            t.bridge.requests(batch_pages, t.scratch.data_ptr(), t.link.lkey)
-        )
-        count = torch.tensor([self.count], dtype=torch.int32, device=t.device)
-        status = torch.full(
-            (self.count, t.bridge.status_bytes // 4),
-            -1,
-            dtype=torch.int32,
-            device=t.device,
-        )
-        batch = device_bytes(
-            t.bridge.batch(
-                t.link.device_link,
-                items.data_ptr(),
-                count.data_ptr(),
-                self.count,
-                status.data_ptr(),
-            )
-        )
-        t.descriptors = items, count, status, batch
+        requests = t.bridge.requests(batch_pages, t.scratch.data_ptr(), t.link.lkey)
+        if t.descriptors is None:
+            t.descriptors = _Descriptors(t, len(requests) // self.count)
+        t.descriptors.update(self.count, requests)
         if t.bridge.submit(
-            t.direct, batch.data_ptr(), t.stream.cuda_stream, self.write is not None
+            t.direct,
+            t.descriptors.batch.data_ptr(),
+            t.stream.cuda_stream,
+            self.write is not None,
         ):
             raise OSError("MFlashKV submit failed")
 
@@ -293,7 +322,8 @@ class _Transfer:
                     self.output = torch.empty(
                         (len(self.pages), PAGE), dtype=torch.uint8, device=t.device
                     )
-                self._enqueue()
+                if self.pages:
+                    self._enqueue()
         except BaseException:
             t.fault = True
             raise
@@ -307,7 +337,8 @@ class _Transfer:
         try:
             with torch.cuda.device(t.device), torch.cuda.stream(t.stream):
                 while self.offset < len(self.pages):
-                    _, _, status, batch = t.descriptors
+                    status = t.descriptors.status[: self.count]
+                    batch = t.descriptors.batch
                     if t.bridge.finish(
                         t.direct, batch.data_ptr(), t.stream.cuda_stream
                     ):
@@ -334,5 +365,4 @@ class _Transfer:
             raise
         self.done = True
         t.active = None
-        t.descriptors = None
         return self.output

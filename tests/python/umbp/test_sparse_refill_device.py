@@ -75,10 +75,12 @@ def test_batched_fragments_mixed_segments(tmp_path, monkeypatch, width, reject_l
 @pytest.mark.skipif(
     "MORI_TEST_SPARSE_TIER" not in os.environ, reason="no provisioned tier"
 )
-def test_registered_backend_on_consumer_stream():
+@pytest.mark.parametrize(
+    ("width", "slots"), [(576, (3, 4, 5)), (4096, (3, 4, 5)), (4096, (5, 3, 4))]
+)
+def test_registered_backend_on_consumer_stream(width, slots):
     config = json.loads(os.environ["MORI_TEST_SPARSE_TIER"])
     device = torch.device("cuda", torch.cuda.current_device())
-    width = 576
     host = (
         torch.arange(width * 32, dtype=torch.int32)
         .reshape(32, width)
@@ -96,11 +98,11 @@ def test_registered_backend_on_consumer_stream():
         host.zero_()
         io.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(io):
-            store.submit(1, ((7, 8, 30), (3, 4, 5)), host, dst)
+            store.submit(1, ((7, 8, 30), slots), host, dst)
         consumer.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(consumer):
             store.finish(1)
-            observed = dst[3:6].clone()
+            observed = dst[list(slots)]
         with torch.cuda.stream(io):
             # Exercise allocator reuse on the producer before synchronizing the consumer.
             torch.empty((4, 4096), dtype=torch.uint8, device=device).fill_(255)
