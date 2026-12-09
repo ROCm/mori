@@ -137,6 +137,24 @@ class IUMBPClient {
     return BatchPutRanges(keys, object_sizes, srcs, sizes, dst_offsets);
   }
 
+  /// BatchPutRanges onto THIS node's medium, without asking a master where
+  /// the objects belong or whether they exist: for a caller that was told a
+  /// key is stored already (BatchPutRangesNotingDuplicates) and then heard
+  /// from the node said to hold it that it is not (BatchRefresh).  The master
+  /// would only repeat what its index says until that node's report reaches
+  /// it, so the copy is made here, where this client answers for itself; the
+  /// master hears of it as of any put on this node, on the next heartbeat.
+  /// result[i]: keys[i] is stored on this node now -- a copy this node
+  /// already had counts.  False where this node has no room, and for every
+  /// key from a client with no store of its own (the default).
+  virtual std::vector<bool> BatchPutRangesHere(
+      const std::vector<std::string>& keys, const std::vector<size_t>& /*object_sizes*/,
+      const std::vector<std::vector<uintptr_t>>& /*srcs*/,
+      const std::vector<std::vector<size_t>>& /*sizes*/,
+      const std::vector<std::vector<size_t>>& /*dst_offsets*/) {
+    return std::vector<bool>(keys.size(), false);
+  }
+
   /// Reports whether each key exists anywhere in the pool. Outside master eviction mode,
   /// local-first probes can lease local DRAM and HBM hits for UMBP_LOOKUP_LEASE_MS.
   virtual std::vector<bool> BatchExists(const std::vector<std::string>& keys) const = 0;

@@ -246,6 +246,9 @@ class AlwaysHitStore final : public BackingStore {
     if (existed != nullptr) existed->assign(blocks.size(), false);
     return std::vector<bool>(blocks.size(), true);
   }
+  std::vector<bool> WriteCopy(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), true);
+  }
   std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
     ++reads;
     for (const auto& block : blocks)
@@ -1215,6 +1218,9 @@ class CallbackStore final : public BackingStore {
     RunOnce(on_write);
     return std::vector<bool>(blocks.size(), true);
   }
+  std::vector<bool> WriteCopy(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), true);
+  }
   std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
     return std::vector<bool>(blocks.size(), false);
   }
@@ -1312,10 +1318,18 @@ class RecordingStore final : public BackingStore {
     return true;
   }
   void RemoveMemory(void*) override {}
-  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks,
+                          std::vector<bool>* existed) override {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto& block : blocks) keys_.insert(block.key);
+    if (existed != nullptr) existed->assign(blocks.size(), false);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      const bool inserted = keys_.insert(blocks[i].key).second;
+      if (existed != nullptr) (*existed)[i] = !inserted;
+    }
     return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> WriteCopy(const std::string& space, const std::vector<Block>& blocks) override {
+    return Write(space, blocks, nullptr);
   }
   std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1333,6 +1347,10 @@ class RecordingStore final : public BackingStore {
     std::vector<bool> out;
     for (const auto& key : keys) out.push_back(keys_.count(key) != 0);
     return out;
+  }
+  std::vector<bool> Recheck(const std::string& space,
+                            const std::vector<std::string>& keys) override {
+    return Contains(space, keys);
   }
   // Load and remove: gives a key up unless the test has it kept, as a store
   // does for a key a reader still leases.

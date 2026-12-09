@@ -265,14 +265,23 @@ class TakingStore final : public BackingStore {
     return true;
   }
   void RemoveMemory(void*) override {}
-  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks,
+                          std::vector<bool>* existed) override {
+    if (existed != nullptr) existed->assign(blocks.size(), false);
     return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> WriteCopy(const std::string& space, const std::vector<Block>& blocks) override {
+    return Write(space, blocks, nullptr);
   }
   std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
     return std::vector<bool>(blocks.size(), false);
   }
   std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
     return std::vector<bool>(keys.size(), false);
+  }
+  std::vector<bool> Recheck(const std::string& space,
+                            const std::vector<std::string>& keys) override {
+    return Contains(space, keys);
   }
 };
 
