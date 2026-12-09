@@ -20,8 +20,10 @@ class FileTier:
         self.device = device
         self.read_gpu = None
         if device is not None:
-            from mori.cpp import umbp_read_hipfile_pages
+            from mori.cpp import umbp_hipfile_available, umbp_read_hipfile_pages
 
+            if not umbp_hipfile_available():
+                raise RuntimeError("hipFile runtime unavailable")
             self.read_gpu = umbp_read_hipfile_pages
         self.worker = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="umbp-refill"
@@ -135,25 +137,36 @@ class CcoTier:
 
     def __init__(self, device):
         from mori.cco import Communicator
+        from mori.ir.triton import cco
+
+        from .cco import gather_pages
 
         self.device = device
         with torch.cuda.device(device):
+            self.gather = gather_pages
+            self.extern_libs = cco.get_extern_libs()
             self.comm = Communicator.init(1, 0, Communicator.get_unique_id())
 
     def seal(self, data):
         from mori.tensor_utils import from_gpu_ptr
 
         with torch.cuda.device(self.device):
-            allocation = self.comm.alloc_mem(data.numel())
+            try:
+                allocation = self.comm.alloc_mem(data.numel())
+            except RuntimeError as exc:
+                raise OSError("CCO could not allocate a sealed KV window") from exc
             window = None
             try:
-                window = self.comm.register_window(allocation.ptr, data.numel())
+                try:
+                    window = self.comm.register_window(allocation.ptr, data.numel())
+                except RuntimeError as exc:
+                    raise OSError("CCO could not register the KV allocation") from exc
                 view = from_gpu_ptr(
                     window.local_ptr, (data.numel() // PAGE, PAGE), torch.uint8
                 )
                 view.copy_(data.view(-1, PAGE))
                 torch.cuda.current_stream().synchronize()
-                return _WindowSegment(allocation, window, view)
+                return _WindowSegment(self, allocation, window)
             except BaseException:
                 if window is not None:
                     window.close()
@@ -166,14 +179,28 @@ class CcoTier:
 
 
 class _WindowSegment:
-    def __init__(self, allocation, window, view):
+    def __init__(self, tier, allocation, window):
+        self.tier = tier
         self.allocation = allocation
         self.window = window
-        self.view = view
 
     def submit(self, pages):
-        with torch.cuda.device(self.view.device):
-            data = self.view[list(pages)]
+        if any(not 0 <= page < self.window.size // PAGE for page in pages):
+            raise IndexError("page outside CCO window")
+        with torch.cuda.device(self.tier.device):
+            indices = torch.tensor(pages, device=self.tier.device, dtype=torch.int64)
+            data = torch.empty(
+                (len(pages), PAGE), device=self.tier.device, dtype=torch.uint8
+            )
+            self.tier.gather[(len(pages),)](
+                self.window.handle,
+                0,
+                0,
+                indices,
+                data,
+                PAGE,
+                extern_libs=self.tier.extern_libs,
+            )
             event = torch.cuda.Event()
             event.record()
 
@@ -184,7 +211,7 @@ class _WindowSegment:
         return finish
 
     def close(self):
-        with torch.cuda.device(self.view.device):
+        with torch.cuda.device(self.tier.device):
             self.window.close()
             self.allocation.close()
 
