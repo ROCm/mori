@@ -116,9 +116,20 @@ class NativeXioTier:
             lease.byte_length != len(raw)
             or not 0 <= lease.first_lba <= self.capacity - len(hashes) * self.lbas
         ):
-            lease.release()
+            self.release_extent(lease)
             raise ValueError("published XIO extent outside namespace")
         return _XioExtent(self, lease, hashes)
+
+    def release_extent(self, lease):
+        if not self.fault:
+            try:
+                lease.release()
+                return
+            except Exception:
+                logger.warning(
+                    "Deferring XIO extent release until close", exc_info=True
+                )
+        self.deferred.append(lease)
 
     def read(self, first_lba, hashes, pages):
         if self.fault:
@@ -194,7 +205,4 @@ class _XioExtent:
         ).result
 
     def close(self):
-        if self.tier.fault:
-            self.tier.deferred.append(self.lease)
-        else:
-            self.lease.release()
+        self.tier.release_extent(self.lease)
