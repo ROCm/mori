@@ -126,7 +126,8 @@ Read by the **spdk_proxy daemon** (for intervals it emits) and by the
 | `UMBP_SPDK_PROXY_TENANT_GRACE_MS` | `30000` | ms | Grace period before forcibly reaping an inactive tenant. |
 | `UMBP_SPDK_PROXY_WRITE_BACK` | `0` | bool | Set non-zero to enable proxy write-back caching. |
 | `UMBP_SPDK_PROXY_DEFAULT_TENANT_QUOTA_BYTES` | `0` | bytes | Per-tenant SHM data-region quota. `0` = no per-tenant cap. |
-| `UMBP_SPDK_PROXY_CACHE_MB` / `UMBP_SPDK_RING_MB` | — | MB | SPDK ring buffer size in MB. `UMBP_SPDK_RING_MB` is the canonical name; `UMBP_SPDK_PROXY_CACHE_MB` is the legacy alias. |
+| `UMBP_SPDK_SOFTWARE_BDEV_CONFIG` | unset | JSON file | Load a software bdev configuration with PCI disabled and ordinary pages. Set `UMBP_SPDK_BDEV` to its bdev name. |
+| `UMBP_SPDK_PROXY_CACHE_MB` / `UMBP_SPDK_RING_MB` | — | MB | SPDK ring buffer size in MB. Set it to 0 with write-back disabled to measure uncached bdev reads. `UMBP_SPDK_RING_MB` is the canonical name; `UMBP_SPDK_PROXY_CACHE_MB` is the legacy alias. |
 | `UMBP_SPDK_RAID_STRIP_KB` | `128` | KB | RAID strip size when constructing a SPDK RAID bdev across multiple NVMe controllers. |
 
 ---

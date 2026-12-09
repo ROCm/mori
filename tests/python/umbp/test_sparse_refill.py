@@ -267,10 +267,13 @@ def test_spdk_partial_publication_read_failure_and_release_retry():
         def remove(self, keys):
             for key in keys:
                 self.values.pop(key, None)
-            return [not self.remove_error] * len(keys)
+            if self.remove_error:
+                self.remove_error = False
+                return [False] * len(keys)
+            return [True] * len(keys)
 
     proxy = Proxy()
-    tier = SpdkTier(proxy)
+    tier = SpdkTier(proxy, "cpu")
     host = torch.arange(3).byte().view(3, 1).expand(3, PAGE).contiguous()
     dst = torch.zeros_like(host)
     store = SparseRefill(tier, PAGE)
@@ -288,12 +291,16 @@ def test_spdk_partial_publication_read_failure_and_release_retry():
         store.submit(1, plan([2, 1], [0, 1]), host, dst)
         store.finish(1)
         assert dst[:, 0].tolist() == [8, 8, 0]
+        store.publish(1, range(3), {2: host})
         proxy.remove_error = True
-        with pytest.raises(OSError, match="release every page"):
-            store.release(0)
-        proxy.remove_error = False
         store.release(0)
-        assert not tier.cleanup and not store.owners
+        store.release(1)
+        assert len(tier.cleanup) == 1 and not store.owners
+        proxy.remove_error = True
+        with pytest.raises(OSError, match="retry backend close"):
+            store.close()
+        store.close()
+        assert not tier.cleanup
     finally:
         store.close()
 

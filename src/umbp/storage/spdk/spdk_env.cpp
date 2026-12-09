@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <vector>
@@ -314,7 +315,15 @@ int SpdkEnv::Init(const SpdkEnvConfig& config) {
   init_result_ = -1;
 
   std::string json_path;
-  if (config_.use_malloc_bdev) {
+  const char* software_config = std::getenv("UMBP_SPDK_SOFTWARE_BDEV_CONFIG");
+  const bool software_bdev = software_config && *software_config;
+  if (software_bdev) {
+    if (!pci_addrs.empty() || config_.use_malloc_bdev || config_.bdev_name.empty()) {
+      MORI_UMBP_ERROR("SPDK software bdev needs an explicit bdev name and no PCI or malloc target");
+      return -1;
+    }
+    json_path = software_config;
+  } else if (config_.use_malloc_bdev) {
     json_path = "/tmp/umbp_spdk_bdev.json";
     FILE* f = fopen(json_path.c_str(), "w");
     if (f) {
@@ -397,11 +406,16 @@ int SpdkEnv::Init(const SpdkEnvConfig& config) {
     }
   }
 
-  reactor_thread_ = std::thread([this, json_path]() {
+  reactor_thread_ = std::thread([this, json_path, software_bdev]() {
     struct spdk_app_opts opts = {};
     spdk_app_opts_init(&opts, sizeof(opts));
     opts.name = config_.name.c_str();
     opts.shutdown_cb = nullptr;
+    opts.disable_signal_handlers = config_.disable_signal_handlers;
+    if (software_bdev) {
+      opts.no_pci = true;
+      opts.no_huge = true;
+    }
     opts.reactor_mask = config_.reactor_mask.c_str();
     if (config_.mem_size_mb > 0) {
       opts.mem_size = config_.mem_size_mb;

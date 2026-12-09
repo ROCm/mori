@@ -21,6 +21,7 @@
 # SOFTWARE.
 """Read 4 KiB objects through a provisioned UMBP SPDK proxy tenant."""
 
+import logging
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -28,9 +29,12 @@ import torch
 
 from .refill import PAGE
 
+logger = logging.getLogger(__name__)
+
 
 class SpdkTier:
-    def __init__(self, proxy):
+    def __init__(self, proxy, device):
+        self.device = torch.device(device)
         self.proxy = proxy
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="umbp-spdk")
         self.cleanup = set()
@@ -54,6 +58,8 @@ class SpdkTier:
         self.worker.shutdown(wait=True)
         for segment in tuple(self.cleanup):
             segment.close()
+        if self.cleanup:
+            raise OSError("SPDK pages still await removal; retry backend close")
         self.proxy = None
 
 
@@ -69,15 +75,29 @@ class _SpdkSegment:
         return self.tier.worker.submit(self._read, keys).result
 
     def _read(self, keys):
-        data = torch.empty((len(keys), PAGE), dtype=torch.uint8, device="cpu")
+        device = self.tier.device
+        with torch.cuda.device(device.index if device.type == "cuda" else -1):
+            data = torch.empty(
+                (len(keys), PAGE),
+                dtype=torch.uint8,
+                device="cpu",
+                pin_memory=device.type == "cuda",
+            )
         status = self.tier.proxy.transfer(keys, data.numpy(), False)
         if len(status) != len(keys) or not all(status):
             raise OSError("incomplete SPDK page read")
         return data
 
     def close(self):
-        if self in self.tier.cleanup:
+        if self not in self.tier.cleanup:
+            return
+        try:
             status = self.tier.proxy.remove(self.keys)
             if len(status) != len(self.keys) or not all(status):
                 raise OSError("SPDK could not release every page")
-            self.tier.cleanup.remove(self)
+        except Exception:
+            # Only private keys remain at the proxy. The engine may retire
+            # the request and reuse its host and device slots immediately.
+            logger.warning("Deferring SPDK page removal until close", exc_info=True)
+            return
+        self.tier.cleanup.remove(self)

@@ -1242,10 +1242,14 @@ int main(int argc, char** argv) {
     ring_mb = 32768;
   }
 
-  if (ring_mb < kMinRingMb) {
+  if (ring_mb == 0 && write_back) {
+    fprintf(stderr, "spdk_proxy: write-back requires a nonzero cache ring\n");
+    return 1;
+  }
+  if (ring_mb != 0 && ring_mb < kMinRingMb) {
     fprintf(stderr,
             "spdk_proxy: UMBP_SPDK_RING_MB=%zu is below minimum %zu. "
-            "Set UMBP_SPDK_RING_MB >= %zu.\n",
+            "Set it to 0 for uncached I/O or >= %zu.\n",
             ring_mb, kMinRingMb, kMinRingMb);
     return 1;
   }
@@ -1272,6 +1276,7 @@ int main(int argc, char** argv) {
   env_cfg.bdev_name = bdev_name;
   env_cfg.reactor_mask = reactor_mask;
   env_cfg.mem_size_mb = mem_mb;
+  env_cfg.disable_signal_handlers = true;
   env_cfg.nvme_pci_addr = nvme_pci;
   env_cfg.nvme_ctrl_name = nvme_ctrl;
 
