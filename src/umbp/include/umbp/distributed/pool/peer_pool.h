@@ -312,10 +312,13 @@ class PeerPool {
   // its own so it never collides with that node's entry as a storage peer.
   bool KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) const;
   PeerDirectory* fabric_peers_ = nullptr;
-  // One owner-side copy at a time, and an abort or a repeated commit waits
-  // for it: both would otherwise answer while this node's GPU is still
-  // reading the writer's memory or writing pages the abort is about to free.
-  std::mutex fabric_direct_mutex_;
+  // One owner-side pull (a write into this node's tier) at a time, and an
+  // abort or a repeated commit waits for it: both would otherwise answer while
+  // this node's GPU is still reading the writer's memory or writing pages the
+  // abort is about to free. Pushes (reads of this node's tier) only read pages
+  // their resolve holds in place, so they share the lock: several readers'
+  // batches are copied side by side, and a pull or an abort waits for them.
+  std::shared_mutex fabric_direct_mutex_;
   std::atomic<uint64_t> pulled_writes_{0};
   std::atomic<uint64_t> pulled_bytes_{0};
   std::atomic<uint64_t> pushed_reads_{0};

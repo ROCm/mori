@@ -2495,5 +2495,68 @@ TEST(PeerPoolFabricDirect, OwnerPushWritesAHostTierStraightIntoTheReadersHbm) {
             (std::vector<bool>{false}));
 }
 
+// Reads of the tier do not queue behind each other on the owner: two readers'
+// batches are copied side by side. A write that this node's GPU pulls in, and
+// so an abort, still waits for every copy in flight.
+TEST(PeerPoolFabricDirect, OwnerPushesRunSideBySideAndAPullWaitsForThem) {
+  FabricDirectNode node(/*tier_pages=*/8);
+  for (const std::string key : {"a", "b"}) {
+    auto request = PutRequest(key, "dram");
+    request.size = 64;
+    const auto allocation = node.pool->BatchAllocate({request}).front();
+    ASSERT_EQ(allocation.allocation.outcome, AllocateOutcome::kSuccessAllocated);
+    auto* backend = node.registry.Get("dram");
+    const auto& page = allocation.allocation.pages[0];
+    for (uint64_t i = 0; i < 64; ++i)
+      static_cast<char*>(backend->BufferRef(page.buffer_index)
+                             .host_ptr)[page.page_index * FabricDirectNode::kPage + i] =
+          static_cast<char>((key == "a" ? 1 : 101) + i);
+    ASSERT_TRUE(node.pool
+                    ->BatchCommit({PoolCommitRequest{
+                        {allocation.backend_id, allocation.allocation.slot_id}, key}})
+                    .front()
+                    .commit.success);
+  }
+  const auto written = node.pool->BatchAllocate({node.Write("w", 64)}).front();
+  ASSERT_TRUE(written.owner_pull);
+  std::fill(node.remote_bytes_.begin(), node.remote_bytes_.end(), char{0x5A});
+
+  std::atomic<int> inside{0};
+  std::promise<void> both_inside, release;
+  auto released = release.get_future().share();
+  node.engine.before_copy = [&] {
+    if (++inside == 2) both_inside.set_value();
+    released.wait();
+  };
+  // `-> bool`: front() of a temporary vector<bool> is a proxy into it.
+  auto first = std::async(std::launch::async, [&]() -> bool {
+    return node.pool->PushToReader({"a"}, {{node.Range(0, 64, 0)}}, node.other).front();
+  });
+  auto second = std::async(std::launch::async, [&]() -> bool {
+    return node.pool->PushToReader({"b"}, {{node.Range(0, 64, 64)}}, node.other).front();
+  });
+  // Both copies are in flight at once: the second did not wait for the first.
+  ASSERT_EQ(both_inside.get_future().wait_for(std::chrono::seconds(20)), std::future_status::ready);
+  // A pull writes this node's pages and reads the writer's memory: it waits.
+  auto pulling = std::async(std::launch::async, [&] {
+    return node.pool
+        ->BatchCommit({FabricDirectNode::Commit(written, "w", {node.Range(0, 64, 128)})},
+                      &node.other)
+        .front()
+        .commit.success;
+  });
+  EXPECT_EQ(pulling.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  release.set_value();
+  EXPECT_TRUE(first.get());
+  EXPECT_TRUE(second.get());
+  EXPECT_TRUE(pulling.get());
+  for (size_t i = 0; i < 64; ++i) {
+    ASSERT_EQ(node.remote_bytes_[i], static_cast<char>(1 + i)) << i;
+    ASSERT_EQ(node.remote_bytes_[64 + i], static_cast<char>(101 + i)) << i;
+  }
+  EXPECT_EQ(node.pool->GetFabricDirectStats().pushed_reads, 2u);
+  EXPECT_EQ(node.engine.copies, 3);
+}
+
 }  // namespace
 }  // namespace mori::umbp
