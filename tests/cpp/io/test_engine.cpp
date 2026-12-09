@@ -1669,8 +1669,8 @@ void CaseEngineRegistrationFollowsTheIncarnation() {
     sess.Write(0, 0, kSize, &status, initiator.AllocateTransferUniqueId());
     std::string err;
     Require(WaitTransferDone(&status, 5000, &err), what + ": " + err);
-    Require(status.Succeeded(), what + ": code=" + std::to_string(status.CodeUint32()) +
-                                    ", msg='" + status.Message() + "'");
+    Require(status.Succeeded(), what + ": code=" + std::to_string(status.CodeUint32()) + ", msg='" +
+                                    status.Message() + "'");
   };
 
   std::optional<IOEngineSession> sess = initiator.CreateSession(src.desc, dst.desc);
@@ -2500,7 +2500,8 @@ void CaseXgmiRefusesAnotherIpcHandleForACachedSession() {
   write(restarted, &second);
   Require(second.Failed(),
           "a write to memory with another IPC handle than its cached session's must fail, got "
-          "code=" + std::to_string(second.CodeUint32()));
+          "code=" +
+              std::to_string(second.CodeUint32()));
 }
 
 void CaseXgmiCrossEngineIpc() {
