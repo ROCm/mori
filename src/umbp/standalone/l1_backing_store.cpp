@@ -113,6 +113,11 @@ class ClientL1BackingStore final : public l1::BackingStore {
     return client_->BatchExists(StoreKeys(space, keys));
   }
 
+  std::vector<bool> Remove(const std::string& space,
+                           const std::vector<std::string>& keys) override {
+    return client_->BatchDiscard(StoreKeys(space, keys));
+  }
+
  private:
   static std::vector<std::string> StoreKeys(const std::string& space,
                                             const std::vector<std::string>& keys) {

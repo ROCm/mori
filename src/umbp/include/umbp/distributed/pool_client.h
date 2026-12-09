@@ -231,6 +231,9 @@ class PoolClient {
   // this node only, and only without a master, whose index would still name
   // the dropped copies.  Returns the keys that had a copy freed.
   size_t BatchRemove(const std::vector<std::string>& keys);
+  // Free every local copy of each key and, with a master, the copy on the node that
+  // holds it (peer EvictKey).  result[i]: keys[i] had a copy freed.
+  std::vector<bool> BatchDiscard(const std::vector<std::string>& keys);
 
   // IUMBPClient::SetLocalEvictionHooks, on this node's pool.  The drop hooks
   // always apply; `candidates` only where this node chooses its own victims

@@ -207,6 +207,13 @@ class BackingStore {
   virtual std::vector<bool> Lookup(const std::string& space, const std::vector<std::string>& keys) {
     return Contains(space, keys);
   }
+  // Give up what is stored under (`space`, key): the caller holds the content
+  // in a pool. result[i]: keys[i] had a copy freed. Best effort: a store may
+  // keep a key a reader still leases, and one that cannot remove keeps all.
+  virtual std::vector<bool> Remove(const std::string& /*space*/,
+                                   const std::vector<std::string>& keys) {
+    return std::vector<bool>(keys.size(), false);
+  }
   // What the store's calls are waiting for right now, in a few words, for the
   // report of a call that does not come back. Must not block.
   virtual std::string Describe() { return {}; }
@@ -272,6 +279,16 @@ struct BackingStoreOptions {
   // Off, the store evicts in its own order alone (the pools are still told
   // what it dropped).
   bool release_held = true;
+  // Load and remove: once a pool has loaded a block from the store, the store
+  // gives its copy up, so the block is in L1 or in the store and never both.
+  // The pool then writes it again when its last L1 copy goes, which is when
+  // its age in the store should start. Off, the store keeps the copy it
+  // served, aged from that read. (UMBP_L1_DRAM_LOAD_REMOVE, default 0)
+  bool remove_on_load = false;
+  // How long after the load the removal is asked for: the store leases what
+  // it has just served to its reader and frees nothing under a lease.
+  // (UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS, default 3000)
+  uint32_t remove_delay_ms = 3000;
 };
 // From UMBP_L1_DRAM_AHEAD, UMBP_L1_DRAM_WRITE_AT_EVICTION, UMBP_L1_DRAM_THREADS,
 // UMBP_L1_DRAM_WRITE (`ahead`, the default, or `publish`) and
@@ -998,6 +1015,31 @@ class PoolManager {
   std::thread store_worker_;  // the writer: write-through and ahead of eviction
   std::condition_variable store_wake_;
   bool stopping_ = false;
+  // Load and remove: keys just loaded from the store, to be given up there
+  // once its read lease on them has run out.
+  struct PendingRemove {
+    std::string space;
+    std::string key;
+    std::chrono::steady_clock::time_point ready;
+    uint8_t tries = 0;
+  };
+  std::deque<PendingRemove> pending_removes_;
+  std::thread remove_worker_;
+  std::condition_variable remove_wake_;
+  // Cleared when the manager is destroyed from inside the remover's own store
+  // call (the store reports the drop on the calling thread, through a hook
+  // that may hold the manager's last reference): the remover then returns
+  // without touching the manager again.
+  std::shared_ptr<std::atomic<bool>> remove_alive_ = std::make_shared<std::atomic<bool>>(true);
+  uint64_t removes_done_ = 0;  // the store freed its copy; the block is written again at eviction
+  uint64_t removes_kept_ = 0;  // the store kept it (leased, in flight): it stays marked stored
+  uint64_t removes_skipped_ = 0;   // no pool held it any more, or it was being written or dropped
+  uint64_t remove_calls_ = 0;      // store calls made
+  uint64_t removes_asked_ = 0;     // keys those calls named
+  uint64_t removes_gone_ = 0;      // skipped: no pool held the key any more
+  uint64_t removes_unmarked_ = 0;  // skipped: no longer marked stored
+  uint64_t removes_busy_ = 0;      // skipped: being written or dropped
+  void RemoveWorker();
   // The writer ahead's sweep over the pools, the pool it walked last, and
   // when it may walk again: it leaves the lock alone nine tenths of the time.
   uint64_t ahead_sweep_ = 1;
