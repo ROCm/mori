@@ -983,24 +983,45 @@ def test_deregister_remote_engine_tears_down_its_sessions():
 def test_deregister_drops_the_engines_queued_peer_failures():
     """Each QP to a dead peer queues its own failure. Once the peer is deregistered they
     describe connections that are gone, and a caller that reconnects on a failure must
-    not take them for failures of the new connection."""
+    not take them for failures of the new connection. Those of other peers stay queued."""
     initiator, target = create_connected_engine_pair(
         "dereg_failures", qp_per_transfer=2, post_batch_size=-1, num_worker_threads=1
     )
-    initiator_tensor, _, initiator_mem, target_mem = alloc_and_register_mem(
+    other = IOEngine(
+        key="dereg_failures_other", config=IOEngineConfig(host="127.0.0.1", port=0)
+    )
+    with temporary_env("MORI_DISABLE_AUTO_XGMI", "1"):
+        other.create_backend(
+            BackendType.RDMA,
+            RdmaBackendConfig(
+                qp_per_transfer=2, post_batch_size=-1, num_worker_threads=1
+            ),
+        )
+    initiator.register_remote_engine(other.get_engine_desc())
+    other.register_remote_engine(initiator.get_engine_desc())
+    initiator_tensor, target_tensor, initiator_mem, target_mem = alloc_and_register_mem(
         (initiator, target), (1, 4096)
     )
-    sess = initiator.create_session(initiator_mem, target_mem)
+    other_mem = other.register_torch_tensor(torch.empty_like(target_tensor))
+    sessions = [
+        initiator.create_session(initiator_mem, target_mem),
+        initiator.create_session(initiator_mem, other_mem),
+    ]
     target_desc = target.get_engine_desc()
-    del target
+    del target, other
     gc.collect()
 
     # The failure is reported before the transfer's status turns failed.
-    status = sess.batch_write([0, 2048], [0, 2048], [2048, 2048], 1)
-    wait_status(status)
-    assert status.Failed()
+    for sess in sessions:
+        status = sess.batch_write([0, 2048], [0, 2048], [2048, 2048], 1)
+        wait_status(status)
+        assert status.Failed()
     initiator.deregister_remote_engine(target_desc)
-    assert initiator.pop_peer_failure() is None
+    keys = []
+    while (event := initiator.pop_peer_failure()) is not None:
+        keys.append(event.remote_engine_key)
+    assert keys, "the other peer's failures were dropped too"
+    assert set(keys) == {"dereg_failures_other"}, keys
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
