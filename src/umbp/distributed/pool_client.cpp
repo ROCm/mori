@@ -1076,14 +1076,19 @@ bool PoolClient::Init() {
   // mode implies them: deployment scripts grep for that pair to confirm their
   // configuration.
   const CacheRemoteRangeFetches mode = CacheRemoteRangeFetchesMode();
+  // Only ranged reads use single-flight, and under none they leave nothing for
+  // a waiter to read, so there the switch does nothing.
+  const bool single_flight_unused =
+      config_.remote_single_flight && mode == CacheRemoteRangeFetches::kNone;
   MORI_UMBP_INFO(
       "[PoolClient] routing: local_first={} cache_remote_fetches={} ranged_locality_prefetch={} "
-      "ranged_whole_object_cache={} cache_remote_range_fetches={} "
-      "remote_single_flight={} (wait {} ms)",
+      "ranged_whole_object_cache={} cache_remote_range_fetches={} remote_single_flight={} {}",
       config_.local_first, config_.cache_remote_fetches,
       mode == CacheRemoteRangeFetches::kWholeAndPartial, mode != CacheRemoteRangeFetches::kNone,
       CacheRemoteRangeFetchesName(mode), config_.remote_single_flight,
-      config_.remote_single_flight_wait_ms);
+      single_flight_unused
+          ? std::string("(no effect under cache_remote_range_fetches=none)")
+          : "(wait " + std::to_string(config_.remote_single_flight_wait_ms) + " ms)");
   if (!config_.ranged_locality_prefetch &&
       config_.cache_remote_range_fetches == CacheRemoteRangeFetches::kWholeAndPartial) {
     MORI_UMBP_WARN(
