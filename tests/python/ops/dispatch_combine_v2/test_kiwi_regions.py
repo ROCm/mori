@@ -59,7 +59,9 @@ def _cfg(**over):
 _CASES = {
     "base": _cfg(),
     "scales": _cfg(scale_dim=56, scale_type_size=4),
-    "topk16_ep64": _cfg(world_size=64, num_experts_per_token=16, num_experts_per_rank=4),
+    "topk16_ep64": _cfg(
+        world_size=64, num_experts_per_token=16, num_experts_per_rank=4
+    ),
     "one_token": _cfg(max_num_inp_token_per_rank=1),
 }
 

@@ -241,10 +241,10 @@ __device__ void EpKiwiDispatch_body(EpInterNodeArgs args, const ::mori::cco::cco
             e);
       }
       if (__ballot(remote)) {
-        proxy.putValue(laneId, win, EpInterNodeOffset(cells, L::CountCell(myPe)), count,
-                       ccoGda_WindowSignalSet{win, EpInterNodeOffset(cells, L::CountEpochCell(myPe)),
-                                              e},
-                       ccoCoopLaneMasked{remote});
+        proxy.putValue(
+            laneId, win, EpInterNodeOffset(cells, L::CountCell(myPe)), count,
+            ccoGda_WindowSignalSet{win, EpInterNodeOffset(cells, L::CountEpochCell(myPe)), e},
+            ccoCoopLaneMasked{remote});
       }
     }
   }
@@ -269,7 +269,8 @@ __device__ void EpKiwiDispatch_body(EpInterNodeArgs args, const ::mori::cco::cco
       const int row = myPe * L::M + slot;
       proxy.put(dest, win, EpInterNodeOffset(recv, static_cast<size_t>(row) * L::kSlot), win,
                 EpInterNodeOffset(args.reg(args.offKiwiSend), static_cast<size_t>(t) * L::kSlot),
-                L::kSlot, ccoGda_WindowSignalSet{win, EpInterNodeOffset(flags, L::DispFlag(row)), e},
+                L::kSlot,
+                ccoGda_WindowSignalSet{win, EpInterNodeOffset(flags, L::DispFlag(row)), e},
                 ccoCoopLaneMasked{remote});
     }
     uint64_t localMask = __ballot(dest >= 0 && !remote);
@@ -347,8 +348,8 @@ __device__ void EpKiwiDispatch_body(EpInterNodeArgs args, const ::mori::cco::cco
           slotPtr + L::kScaleOff, L::kScaleBytes);
     }
     if (laneId == 0) {
-      recvToSrc[r] = FlatTokenIndex(
-          config, src, *reinterpret_cast<const ep_index_t*>(slotPtr + L::kSrcIdOff));
+      recvToSrc[r] =
+          FlatTokenIndex(config, src, *reinterpret_cast<const ep_index_t*>(slotPtr + L::kSrcIdOff));
     }
   }
   // Cross-node rows need no flush here: every one is waited for by its receiver,
@@ -386,15 +387,16 @@ __device__ void EpKiwiCombine_body(EpInterNodeArgs args, const ::mori::cco::ccoD
     const int flat = recvToSrc[r];
     const int src = PeFromFlatTokenIndex(config, flat);
     const int row = myPe * L::M + LocalTokIdFromFlatTokenIndex(config, flat);
-    const uint8_t* rowIn = reinterpret_cast<const uint8_t*>(input + static_cast<size_t>(r) * hiddenDim);
+    const uint8_t* rowIn =
+        reinterpret_cast<const uint8_t*>(input + static_cast<size_t>(r) * hiddenDim);
     if (src / gpn == myNode) {
       core::WarpCopy<uint8_t, 4>(
           combRecv.template GetAs<uint8_t*>(src) + static_cast<size_t>(row) * L::kCombSlot, rowIn,
           hiddenBytes);
       __threadfence_system();
       if (laneId == 0) {
-        StoreSys(reinterpret_cast<uint64_t*>(flags.template GetAs<uint8_t*>(src) + L::CombFlag(row)),
-                 e);
+        StoreSys(
+            reinterpret_cast<uint64_t*>(flags.template GetAs<uint8_t*>(src) + L::CombFlag(row)), e);
       }
     } else {
       core::WarpCopy<uint8_t, 4>(

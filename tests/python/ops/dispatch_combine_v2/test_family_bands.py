@@ -54,9 +54,10 @@ def op_for(cfg):
     return op
 
 
+@pytest.mark.usefixtures("tables")
 @pytest.mark.parametrize("family", ["auto", "v2", "v2_ll"])
 @pytest.mark.parametrize("crossover", [0, 8, 16, 64, 512])
-def test_bands_select_what_two_families_did(tables, family, crossover):
+def test_bands_select_what_two_families_did(family, crossover):
     cfg = config(internode_kernel=family, internode_auto_ll_max_tokens=crossover)
     op = op_for(cfg)
     for num_tokens in range(1, cfg.max_num_inp_token_per_rank + 1):
@@ -70,8 +71,9 @@ def test_bands_select_what_two_families_did(tables, family, crossover):
             )
 
 
+@pytest.mark.usefixtures("tables")
 @pytest.mark.parametrize("family", ["auto", "v2", "v2_ll"])
-def test_peak_limit_is_the_last_ceiling(tables, family):
+def test_peak_limit_is_the_last_ceiling(family):
     op = op_for(config(internode_kernel=family, internode_auto_ll_max_tokens=16))
     assert op._peak_limit(False) == (16 if family == "auto" else None)
 
@@ -92,11 +94,14 @@ def test_band_for_takes_the_first_covering_band():
         tuning.ScheduleBand(f, c, (entry(f),))
         for f, c in (("a", 4), ("b", 16), ("c", None))
     )
-    picks = {peak: tuning.band_for(bands, peak).family for peak in (None, 1, 4, 5, 16, 17)}
+    picks = {
+        peak: tuning.band_for(bands, peak).family for peak in (None, 1, 4, 5, 16, 17)
+    }
     assert picks == {None: "c", 1: "a", 4: "a", 5: "b", 16: "b", 17: "c"}
 
 
-def test_ll_schedule_is_the_v2_ll_band(tables):
+@pytest.mark.usefixtures("tables")
+def test_ll_schedule_is_the_v2_ll_band():
     cfg = config(internode_auto_ll_max_tokens=16)
     bands = tuning.resolve_band_schedules(cfg)
     assert tuning.resolve_ll_schedule(cfg) == bands[0].rows

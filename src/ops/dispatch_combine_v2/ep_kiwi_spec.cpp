@@ -86,8 +86,8 @@ EpInterNodeCfg MakeEpKiwiCfg(const std::string& arch, const EpInterNodeRequest& 
   normalized.noRdmaAtomics = false;
   normalized.proxyTransport = false;
   normalized.windowUncached = false;
-  EpInterNodeCfg cfg = MakeEpInterNodeCfg(arch, normalized, EpInterNodeKernel::Dispatch,
-                                          EpInterNodeFamily::Kiwi);
+  EpInterNodeCfg cfg =
+      MakeEpInterNodeCfg(arch, normalized, EpInterNodeKernel::Dispatch, EpInterNodeFamily::Kiwi);
   const EpInterNodeKernelCfg& k = cfg.kernelCfg;
   if (k.numExpertPerToken > kKiwiMaxTopk) {
     Refuse("numExpertPerToken " + std::to_string(k.numExpertPerToken) + " exceeds " +
@@ -160,16 +160,16 @@ mori::jit::v2::LaunchGeometry EpKiwiGeometry(const EpInterNodeCfg& cfg, EpKiwiKe
   return geometry;
 }
 
-#define MORI_EP_KIWI_DEFINE_SPEC(ClassName, KIND)                                             \
-  std::string ClassName::EntryName(const Cfg& cfg) {                                          \
-    return EpKiwiEntryName(cfg, EpKiwiKernel::KIND);                                          \
-  }                                                                                           \
-  std::string ClassName::RenderSource(const Cfg& cfg) {                                       \
-    return EpKiwiRenderSource(cfg, EpKiwiKernel::KIND);                                       \
-  }                                                                                           \
-  mori::jit::v2::LaunchGeometry ClassName::Geometry(const Cfg& cfg) {                         \
-    return EpKiwiGeometry(cfg, EpKiwiKernel::KIND);                                           \
-  }                                                                                           \
+#define MORI_EP_KIWI_DEFINE_SPEC(ClassName, KIND)                     \
+  std::string ClassName::EntryName(const Cfg& cfg) {                  \
+    return EpKiwiEntryName(cfg, EpKiwiKernel::KIND);                  \
+  }                                                                   \
+  std::string ClassName::RenderSource(const Cfg& cfg) {               \
+    return EpKiwiRenderSource(cfg, EpKiwiKernel::KIND);               \
+  }                                                                   \
+  mori::jit::v2::LaunchGeometry ClassName::Geometry(const Cfg& cfg) { \
+    return EpKiwiGeometry(cfg, EpKiwiKernel::KIND);                   \
+  }                                                                   \
   const std::vector<std::string>& ClassName::SourceDeps() { return EpKiwiSourceDeps(); }
 
 MORI_EP_KIWI_DEFINE_SPEC(EpKiwiDispatchSpec, Dispatch)

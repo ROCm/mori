@@ -2211,9 +2211,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 kernels[phase][spec] = self._wrap_kiwi(
                     phase, plan_api.make_launch_group([plan])
                 )
-        probe = cb.kiwi_plan("probe")(
-            **self._kiwi_request(cfg, cfg.dispatch_dtype, 1)
-        )
+        probe = cb.kiwi_plan("probe")(**self._kiwi_request(cfg, cfg.dispatch_dtype, 1))
         self._plans.append(probe)
         self._kiwi_probe_group = plan_api.make_launch_group([probe])
         self._kiwi_next = "dispatch"
