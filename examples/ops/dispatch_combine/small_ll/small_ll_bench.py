@@ -62,7 +62,7 @@ def main():
     recv_w = torch.zeros((LE, world, T), dtype=torch.float32, device="cuda")
     round_ctr = torch.zeros(2, dtype=torch.int32, device="cuda")
     disp_ts = torch.zeros(64 * 64 * 8, dtype=torch.int64, device="cuda")
-    # Per-peer post descriptors (SmallPostDesc, 80 bytes; 128 reserved per peer).
+    # Per-peer post descriptors (SmallPostDesc, 72 bytes; 128 reserved per peer).
     post_descs = torch.zeros(world * 128, dtype=torch.uint8, device="cuda")
     desc_init.launch((1,), (64,), 0, torch.cuda.current_stream().cuda_stream, post_descs.data_ptr(),
                      rank, world, gpn)

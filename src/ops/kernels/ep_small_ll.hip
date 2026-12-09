@@ -129,9 +129,11 @@ __device__ void LeanPutSignal(const LeanPostArgs& a, uint64_t sigVal, int pe) {
 }
 
 // Everything one put + signal to a peer needs, gathered once by SmallLLPostDescInit so a post
-// costs one round of independent loads instead of MORI's pointer chase. postIdx / doneIdx are
-// owned by the single poster of that QP and mirrored into the MORI WorkQueueHandle so
-// ShmemQuietThread keeps working.
+// costs one round of independent loads instead of MORI's pointer chase. MORI's own EP ops (the
+// SmallLLEpOp fallback included) post on the same QP 0, so postIdx is read from the MORI
+// WorkQueueHandle at every post, never cached; doneIdx is cached here (it only ever lags the
+// handle's, which can only cost an extra reload). Each post is mirrored into the handle so
+// ShmemQuietThread and later MORI posts keep working.
 struct SmallPostDesc {
   ionic_v1_wqe* sq;
   uint64_t* dbrAddr;
@@ -143,18 +145,17 @@ struct SmallPostDesc {
   uint32_t sqWqeNum;
   uint32_t lkey;
   uint32_t rkey;
-  uint32_t postIdx;
   uint32_t doneIdx;
-  uint32_t pad;
 };
 
 // Payload write + inline signal on the peer's QP 0, then one s_waitcnt (SQ and heap are
-// uncached) and the doorbell. `d` is a register copy; the caller writes postIdx / doneIdx back.
+// uncached) and the doorbell. `d` is a register copy; the caller writes doneIdx back.
 __device__ __forceinline__ void SmallPostFire(SmallPostDesc& d, int pe, const uint8_t* src,
                                               uint8_t* dst, int bytes, uint64_t* sigDest,
                                               uint64_t sigVal) {
   using namespace mori;
-  const uint32_t idx = d.postIdx;
+  const uint32_t idx =
+      __hip_atomic_load(&d.wq->postIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   if (idx + 2 - d.doneIdx > d.sqWqeNum) {
     d.doneIdx = __hip_atomic_load(&d.wq->doneIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     while (idx + 2 - d.doneIdx > d.sqWqeNum) {
@@ -162,7 +163,6 @@ __device__ __forceinline__ void SmallPostFire(SmallPostDesc& d, int pe, const ui
       d.doneIdx = __hip_atomic_load(&d.wq->doneIdx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
   }
-  d.postIdx = idx + 2;
   const uint32_t mask = d.sqWqeNum - 1;
   ionic_v1_wqe* w0 = d.sq + (idx & mask);
   ionic_v1_wqe* w1 = d.sq + ((idx + 1) & mask);
@@ -213,7 +213,6 @@ extern "C" __global__ __attribute__((visibility("default"))) void SmallLLPostDes
     d.sqWqeNum = ep.wqHandle.sqWqeNum;
     d.lkey = gs->heapObj->lkey;
     d.rkey = gs->heapObj->peerRkeys[pe];
-    d.postIdx = ep.wqHandle.postIdx;
     d.doneIdx = ep.wqHandle.doneIdx;
     descs[pe] = d;
   }
@@ -381,7 +380,6 @@ SmallLLDispatch(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_
       SmallPostFire(d, pe, sendTab + p * tabBytes,
                     railRecv + (size_t(p) * nNodes + myNode) * tabBytes,
                     int((nTok > 0 ? nTok : 1) * row), railFlag + p * nNodes + myNode, v);
-      descs[pe].postIdx = d.postIdx;
       descs[pe].doneIdx = d.doneIdx;
     }
     SMALL_LL_TS(2);
@@ -603,7 +601,6 @@ SmallLLCombine(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint64_t
                     reinterpret_cast<uint8_t*>(combRecv + (size_t(p) * nNodes + myNode) * T * hidden),
                     int(n * rowBytes), combFlag + p * nNodes + myNode,
                     (uint64_t(r) << 32) | uint32_t(n));
-      descs[s].postIdx = pd.postIdx;
       descs[s].doneIdx = pd.doneIdx;
       SMALL_LL_TS(4);
     }
@@ -718,7 +715,6 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uin
       SmallPostFire(d, pe, sendTab + p * tabBytes,
                     railRecv + (size_t(p) * nNodes + myNode) * tabBytes,
                     int((nTok > 0 ? nTok : 1) * row), railFlag + p * nNodes + myNode, v);
-      descs[pe].postIdx = d.postIdx;
       descs[pe].doneIdx = d.doneIdx;
     }
     SMALL_LL_TS(2);
@@ -964,7 +960,6 @@ SmallLLCombineFlat(uint8_t* sendTab, uint8_t* railRecv, uint64_t* sendFlag, uint
                     reinterpret_cast<uint8_t*>(combRecv + (size_t(p) * nNodes + myNode) * T * hidden),
                     int(n * rowBytes), combFlag + p * nNodes + myNode,
                     (uint64_t(r) << 32) | uint32_t(n));
-      descs[s].postIdx = pd.postIdx;
       descs[s].doneIdx = pd.doneIdx;
       SMALL_LL_TS(4);
     }

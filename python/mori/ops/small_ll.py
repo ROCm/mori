@@ -24,7 +24,7 @@ from mori.ops._jit_loader import ensure_compiled, load_hip_module
 from mori.shmem.tensor_utils import mori_shmem_create_tensor
 
 _KERNEL_FILE = "ep_small_ll"
-_DESC_BYTES = 128  # per peer; SmallPostDesc is 80 bytes
+_DESC_BYTES = 128  # per peer; SmallPostDesc is 72 bytes
 
 
 def _agreed_num_tokens(local: int) -> int:
