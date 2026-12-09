@@ -111,7 +111,14 @@ def _read(engine, dst_mem, src_mem, blocks):
     """One batch_read_strided of `blocks` from src_mem into dst_mem."""
     lo, ro, sz, nr, lp, rp = _columns(blocks)
     (status,) = engine.batch_read_strided(
-        [dst_mem], [lo], [src_mem], [ro], [sz], [nr], [lp], [rp],
+        [dst_mem],
+        [lo],
+        [src_mem],
+        [ro],
+        [sz],
+        [nr],
+        [lp],
+        [rp],
         [engine.allocate_transfer_uid()],
     )
     status.Wait()
@@ -128,7 +135,12 @@ def _extent(blocks, side):
 
 def _check_blocks(engine, blocks, src_gpu=SRC_GPU, dst_gpu=DST_GPU, seed=0):
     src, dst, src_mem, dst_mem = _alloc(
-        engine, src_gpu, dst_gpu, max(_extent(blocks, 1), 1), max(_extent(blocks, 0), 1), seed
+        engine,
+        src_gpu,
+        dst_gpu,
+        max(_extent(blocks, 1), 1),
+        max(_extent(blocks, 0), 1),
+        seed,
     )
     status = _read(engine, dst_mem, src_mem, blocks)
     assert status.Succeeded(), f"transfer failed: {status.Message()}"
@@ -213,7 +225,10 @@ def test_two_batches_one_call(xgmi_engine):
     a = _alloc(xgmi_engine, SRC_GPU, DST_GPU, 1 << 20, 1 << 20, seed=1)
     b = _alloc(xgmi_engine, DST_GPU, SRC_GPU, 1 << 20, 1 << 20, seed=2)
     ba = [(0, 4 * KiB, 4 * KiB, 64, 4 * KiB, 8 * KiB)]
-    bb = [(8 * KiB, 0, 100 * KiB, 3, 100 * KiB, 200 * KiB), (512 * KiB, 0, 4 * KiB, 1, 0, 0)]
+    bb = [
+        (8 * KiB, 0, 100 * KiB, 3, 100 * KiB, 200 * KiB),
+        (512 * KiB, 0, 4 * KiB, 1, 0, 0),
+    ]
     (lo_a, ro_a, sz_a, nr_a, lp_a, rp_a), (lo_b, ro_b, sz_b, nr_b, lp_b, rp_b) = (
         _columns(ba),
         _columns(bb),
@@ -240,7 +255,12 @@ def test_two_batches_one_call(xgmi_engine):
     "size,rows,local_pitch,remote_pitch",
     [
         (384, 2048, 384, 1536),  # expert down_proj shard
-        (768 * KiB, 2, 768 * KiB, 3 * 1024 * KiB),  # wider than one SDMA packet (16 Ki elements)
+        (
+            768 * KiB,
+            2,
+            768 * KiB,
+            3 * 1024 * KiB,
+        ),  # wider than one SDMA packet (16 Ki elements)
         (4 * 1024 * KiB, 8, 4 * 1024 * KiB, 6 * 1024 * KiB),  # Q blocks of a fused QKV
         (4 * KiB, 20000, 4 * KiB, 8 * KiB),  # more rows than one SDMA packet (16 Ki)
         (1, 100, 1, 4),  # 1-byte elements
@@ -288,7 +308,14 @@ def test_many_calls_in_flight(xgmi_engine):
         for b in range(0, n, 62):
             lo, ro, sz, nr, lp, rp = _columns(blocks[b : b + 62])
             (st,) = xgmi_engine.batch_read_strided(
-                [dst_mem], [lo], [src_mem], [ro], [sz], [nr], [lp], [rp],
+                [dst_mem],
+                [lo],
+                [src_mem],
+                [ro],
+                [sz],
+                [nr],
+                [lp],
+                [rp],
                 [xgmi_engine.allocate_transfer_uid()],
             )
             pending.append(st)
@@ -388,7 +415,9 @@ def _worker(rank, master_port, result_queue, gpus):
                 buf = src.to(torch.device("cuda", gpus[rank]))
             else:
                 buf = torch.zeros(
-                    XP_DST_BYTES, dtype=torch.uint8, device=torch.device("cuda", gpus[rank])
+                    XP_DST_BYTES,
+                    dtype=torch.uint8,
+                    device=torch.device("cuda", gpus[rank]),
                 )
             torch.cuda.synchronize()
             mem = engine.register_torch_tensor(buf)
@@ -401,8 +430,13 @@ def _worker(rank, master_port, result_queue, gpus):
                     ok, detail = False, f"transfer failed: {status.Message()}"
                 else:
                     torch.cuda.synchronize()
-                    if not torch.equal(buf.cpu(), _expected(src, XP_DST_BYTES, XP_BLOCKS)):
-                        ok, detail = False, "cross-process strided read returned wrong bytes"
+                    if not torch.equal(
+                        buf.cpu(), _expected(src, XP_DST_BYTES, XP_BLOCKS)
+                    ):
+                        ok, detail = (
+                            False,
+                            "cross-process strided read returned wrong bytes",
+                        )
             dist.barrier()
             result_queue.put(("PASS", "") if ok else ("FAIL", detail))
     except Exception as e:
@@ -420,7 +454,9 @@ def test_cross_process(src_gpu):
     ctx = mp.get_context("spawn")
     result_queue = ctx.Queue()
     procs = [
-        ctx.Process(target=_worker, args=(rank, master_port, result_queue, (0, src_gpu)))
+        ctx.Process(
+            target=_worker, args=(rank, master_port, result_queue, (0, src_gpu))
+        )
         for rank in range(2)
     ]
     for p in procs:

@@ -727,9 +727,8 @@ void IOEngine::BatchRead(const MemDescVec& localDest, const BatchSizeVec& localO
 void IOEngine::BatchReadStrided(const MemDescVec& localDest, const BatchSizeVec& localOffsets,
                                 const MemDescVec& remoteSrc, const BatchSizeVec& remoteOffsets,
                                 const BatchSizeVec& sizes, const BatchSizeVec& rows,
-                                const BatchSizeVec& localPitches,
-                                const BatchSizeVec& remotePitches, TransferStatusPtrVec& status,
-                                TransferUniqueIdVec& ids) {
+                                const BatchSizeVec& localPitches, const BatchSizeVec& remotePitches,
+                                TransferStatusPtrVec& status, TransferUniqueIdVec& ids) {
   MORI_IO_FUNCTION_TIMER;
   size_t batchSize = localDest.size();
   assert(batchSize == remoteSrc.size());
@@ -755,8 +754,8 @@ void IOEngine::BatchReadStrided(const MemDescVec& localDest, const BatchSizeVec&
     Backend* backend = nullptr;
     SELECT_BACKEND_AND_RETURN_IF_NONE(localDest[i], remoteSrc[i], status[i], backend);
     backend->BatchReadWriteStrided(localDest[i], localOffsets[i], remoteSrc[i], remoteOffsets[i],
-                                   sizes[i], rows[i], localPitches[i], remotePitches[i],
-                                   status[i], ids[i], true);
+                                   sizes[i], rows[i], localPitches[i], remotePitches[i], status[i],
+                                   ids[i], true);
     if (status[i]->Failed()) {
       LogTransferFailure(diagnostics, "Engine strided batch read error {} message {}",
                          status[i]->CodeUint32(), status[i]->Message());

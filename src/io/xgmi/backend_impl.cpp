@@ -203,11 +203,10 @@ bool IssueRectCopies(const std::vector<Rect>& rects, bool isRead, bool sameGpu, 
     for (const Rect& rc : rects) {
       char* local = localBase + rc.localOff;
       char* remote = remoteBase + rc.remoteOff;
-      hipError_t err =
-          isRead ? hipMemcpy2DAsync(local, rc.localPitch, remote, rc.remotePitch, rc.sz, rc.rows,
-                                    hipMemcpyDeviceToDevice, stream)
-                 : hipMemcpy2DAsync(remote, rc.remotePitch, local, rc.localPitch, rc.sz, rc.rows,
-                                    hipMemcpyDeviceToDevice, stream);
+      hipError_t err = isRead ? hipMemcpy2DAsync(local, rc.localPitch, remote, rc.remotePitch,
+                                                 rc.sz, rc.rows, hipMemcpyDeviceToDevice, stream)
+                              : hipMemcpy2DAsync(remote, rc.remotePitch, local, rc.localPitch,
+                                                 rc.sz, rc.rows, hipMemcpyDeviceToDevice, stream);
       if (err != hipSuccess) {
         (void)hipGetLastError();
         (void)hipStreamSynchronize(stream);
@@ -427,9 +426,9 @@ void XgmiBackendSession::IssueBatch(const SizeVec& localOffsets, const SizeVec& 
 
   // Strided entries go first, on the same stream; if HIP rejects them, their rows join the rest.
   const bool rectsIssued =
-      !rects.empty() && IssueRectCopies(rects, isRead, srcDevice == dstDevice && !hiddenRemote,
-                                        static_cast<char*>(localAddr),
-                                        static_cast<char*>(remoteAddr), stream);
+      !rects.empty() &&
+      IssueRectCopies(rects, isRead, srcDevice == dstDevice && !hiddenRemote,
+                      static_cast<char*>(localAddr), static_cast<char*>(remoteAddr), stream);
   if (!rects.empty() && !rectsIssued) {
     for (const Rect& rc : rects)
       for (size_t r = 0; r < rc.rows; ++r)
@@ -1132,17 +1131,16 @@ void XgmiBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& loc
 void XgmiBackend::BatchReadWriteStrided(const MemoryDesc& localDest, const SizeVec& localOffsets,
                                         const MemoryDesc& remoteSrc, const SizeVec& remoteOffsets,
                                         const SizeVec& sizes, const SizeVec& rows,
-                                        const SizeVec& localPitches,
-                                        const SizeVec& remotePitches, TransferStatus* status,
-                                        TransferUniqueId id, bool isRead) {
+                                        const SizeVec& localPitches, const SizeVec& remotePitches,
+                                        TransferStatus* status, TransferUniqueId id, bool isRead) {
   XgmiBackendSession* sess = GetOrCreateSessionCached(localDest, remoteSrc);
   if (sess == nullptr) {
     status->Update(StatusCode::ERR_BAD_STATE, "XGMI: Failed to create session");
     return;
   }
 
-  sess->BatchReadWriteStrided(localOffsets, remoteOffsets, sizes, rows, localPitches,
-                              remotePitches, status, id, isRead);
+  sess->BatchReadWriteStrided(localOffsets, remoteOffsets, sizes, rows, localPitches, remotePitches,
+                              status, id, isRead);
 }
 
 BackendSession* XgmiBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remote) {
