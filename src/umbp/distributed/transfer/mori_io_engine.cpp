@@ -179,15 +179,25 @@ bool MoriIoEngine::Init() {
   }
   if (fabric_enabled_ && transport_.fabric_host_endpoints) {
     host_view_device_ = transport_.fabric_host_device;
+    host_view_devices_ = transport_.fabric_host_devices;
+    if (host_view_devices_.empty()) host_view_devices_.push_back(host_view_device_);
+    host_view_device_ = host_view_devices_.front();
     host_views_api_.find = [this](uintptr_t address) { return HostViewFor(address); };
+    host_views_api_.find_for = [this](uintptr_t address, int peer_device) {
+      return HostViewFor(address, peer_device);
+    };
     host_views_api_.required = strict;
   }
   if (strict) {
     // No RDMA backend and so no loopback or bounce pool.
     local_loopback_ = false;
     bounce_size_ = 0;
+    std::string devices;
+    for (int device : host_view_devices_)
+      devices += (devices.empty() ? "" : ",") + std::to_string(device);
     MORI_UMBP_INFO("[MoriIoEngine] initialized key={} mode=fabric_strict host_view_device={}",
-                   local_engine_key_, host_view_device_);
+                   local_engine_key_,
+                   devices.empty() ? std::to_string(host_view_device_) : devices);
     return true;
   }
 
@@ -247,6 +257,7 @@ void MoriIoEngine::Shutdown() {
     host_piece_lookup_ = nullptr;
   }
   host_view_device_ = -1;
+  host_view_devices_.clear();
   fabric_enabled_ = false;
   rdma_enabled_ = false;
   if (io_engine_ != nullptr && bounce_buffer_ != nullptr) {
@@ -351,31 +362,50 @@ void MoriIoEngine::DropHostViews(const void* base, size_t bytes) {
   }
 }
 
-std::shared_ptr<const HostFabricView> MoriIoEngine::HostViewFor(uintptr_t address) const {
+std::shared_ptr<const HostFabricView> MoriIoEngine::HostViewFor(uintptr_t address,
+                                                                int peer_device) const {
   if (io_engine_ == nullptr || host_view_device_ < 0) return nullptr;
-  std::lock_guard<std::mutex> lock(host_views_mutex_);
-  auto after = host_views_.upper_bound(address);
-  if (after != host_views_.begin()) {
-    const auto& held = std::prev(after)->second;
-    if (address - held->host_base < held->bytes) return held;
+  // The GPU that copies for this peer device. With one configured it is that
+  // one for every peer; with several, the peer's ordinal picks among them, so
+  // what another tray's GPUs read and write is spread over this tray's.
+  int device = host_view_device_;
+  if (peer_device >= 0 && host_view_devices_.size() > 1) {
+    device = host_view_devices_[static_cast<size_t>(peer_device) % host_view_devices_.size()];
   }
+  std::lock_guard<std::mutex> lock(host_views_mutex_);
+  const auto held_on = [&](int on) -> std::shared_ptr<const HostFabricView> {
+    auto after = host_views_.upper_bound({on, address});
+    if (after == host_views_.begin()) return nullptr;
+    const auto& entry = *std::prev(after);
+    if (entry.first.first != on || address - entry.second->host_base >= entry.second->bytes)
+      return nullptr;
+    return entry.second;
+  };
+  if (auto held = held_on(device)) return held;
   if (!host_piece_lookup_) return nullptr;
   HostDevicePiece piece;
-  if (!host_piece_lookup_(reinterpret_cast<const void*>(address), host_view_device_, &piece) ||
+  if (!host_piece_lookup_(reinterpret_cast<const void*>(address), device, &piece) ||
       piece.device_base == nullptr || piece.bytes == 0) {
-    return nullptr;
+    // Not addressable by the GPU picked for this peer: the first one serves.
+    if (device == host_view_device_) return nullptr;
+    device = host_view_device_;
+    if (auto held = held_on(device)) return held;
+    if (!host_piece_lookup_(reinterpret_cast<const void*>(address), device, &piece) ||
+        piece.device_base == nullptr || piece.bytes == 0) {
+      return nullptr;
+    }
   }
   auto view = std::make_shared<HostFabricView>();
   view->host_base = reinterpret_cast<uintptr_t>(piece.host_base);
   view->bytes = piece.bytes;
   view->ref = TransferRef::HostBytes(piece.device_base, piece.bytes,
-                                     mori::io::MemoryLocationType::GPU, host_view_device_);
+                                     mori::io::MemoryLocationType::GPU, device);
   try {
     // Registered as GPU memory: the fabric backend records the device's vPOD
     // and finds nothing to export, which is right -- this is a local operand.
     // RDMA registration is lazy, and the fabric is chosen first for every
     // pair this view is planned into, so no NIC region is ever made for it.
-    view->ref.mem = io_engine_->RegisterMemory(piece.device_base, piece.bytes, host_view_device_,
+    view->ref.mem = io_engine_->RegisterMemory(piece.device_base, piece.bytes, device,
                                                mori::io::MemoryLocationType::GPU);
   } catch (const std::exception& e) {
     MORI_UMBP_WARN("[MoriIoEngine] host view registration failed for {} MiB at {}: {}",
@@ -383,7 +413,7 @@ std::shared_ptr<const HostFabricView> MoriIoEngine::HostViewFor(uintptr_t addres
     return nullptr;
   }
   if (!view->ref.HasMemoryDesc()) return nullptr;
-  host_views_[view->host_base] = view;
+  host_views_[{device, view->host_base}] = view;
   return view;
 }
 
@@ -638,7 +668,7 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
       std::vector<TransferItem> parts;
       bool carried = true;
       for (uint64_t done = 0; carried && done < item.size;) {
-        const auto view = HostView(first + done);
+        const auto view = HostView(first + done, remote.device);
         if (view == nullptr || !FabricReaches(view->ref.mem, remote.mem)) {
           carried = false;
           break;
@@ -676,10 +706,12 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
  private:
   // The view holding `address`. Consecutive items usually share a piece, so
   // the last one answers without asking the engine.
-  std::shared_ptr<const HostFabricView> HostView(uintptr_t address) {
-    if (last_view_ == nullptr || address < last_view_->host_base ||
-        address - last_view_->host_base >= last_view_->bytes) {
-      last_view_ = host_views_->find(address);
+  std::shared_ptr<const HostFabricView> HostView(uintptr_t address, int peer_device) {
+    if (last_view_ == nullptr || peer_device != last_peer_device_ ||
+        address < last_view_->host_base || address - last_view_->host_base >= last_view_->bytes) {
+      last_view_ = host_views_->find_for ? host_views_->find_for(address, peer_device)
+                                         : host_views_->find(address);
+      last_peer_device_ = peer_device;
     }
     return last_view_;
   }
@@ -771,6 +803,7 @@ class MoriIoPlanBuilder final : public TransferPlanBuilder {
   const bool fabric_strict_;
   const HostFabricViews* const host_views_;
   std::shared_ptr<const HostFabricView> last_view_;
+  int last_peer_device_ = -1;
   const bool local_loopback_;
   TransferPlanSet out_;
   std::unordered_map<PairKey, std::vector<size_t>, PairKeyHash> pair_to_plans_;
