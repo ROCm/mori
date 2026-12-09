@@ -2032,7 +2032,8 @@ bool PoolClient::BuildRangesToContiguousItems(const std::vector<ObjectRange>& ra
 
 void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteRequest>& requests,
                                             std::vector<bool>* results, double* committed_bytes,
-                                            const RangedPhaseSinks* sinks_or_null) {
+                                            const RangedPhaseSinks* sinks_or_null,
+                                            std::vector<bool>* duplicates) {
   static const RangedPhaseSinks kNoSinks;
   const RangedPhaseSinks& sinks = sinks_or_null != nullptr ? *sinks_or_null : kNoSinks;
   if (requests.empty()) return;
@@ -2094,6 +2095,7 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
     const AllocateResult& alloc_res = allocations[r].allocation;
     if (alloc_res.outcome == AllocateOutcome::kSuccessAlreadyExists || allocations[r].in_flight) {
       (*results)[request.result_index] = true;
+      if (duplicates != nullptr) (*duplicates)[request.result_index] = true;
       continue;
     }
     if (alloc_res.outcome != AllocateOutcome::kSuccessAllocated) continue;
@@ -4312,9 +4314,13 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                                              const std::vector<std::vector<const void*>>& srcs,
                                              const std::vector<std::vector<size_t>>& sizes,
                                              const std::vector<std::vector<size_t>>& dst_offsets,
-                                             const KeyClasses* classes) {
+                                             const KeyClasses* classes, std::vector<bool>* duplicates) {
   const size_t n = keys.size();
   std::vector<bool> results(n, false);
+  // Which keys are answered true without a copy: by the master's index, by
+  // this node's pool, or by the node a key was routed to (stored already, or
+  // another writer's put of it in flight).
+  if (duplicates != nullptr) duplicates->assign(n, false);
   if (!initialized_ || n == 0 || object_sizes.size() != n ||
       !RangeBatchShapeValid(n, srcs, sizes, dst_offsets)) {
     return results;
@@ -4394,6 +4400,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     const auto& route = *routes[r];
     if (route.outcome == RoutePutOutcome::kAlreadyExists) {
       results[original] = true;
+      if (duplicates != nullptr) (*duplicates)[original] = true;
       continue;
     }
     if (route.node_id != config_.master_config.node_id) {
@@ -4422,7 +4429,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
       sinks = {&dbg->resolve, &dbg->classify, &dbg->build, &dbg->commit, &dbg->items, &steps};
     }
     ExecuteLocalPutRangesBatch(local_writes, &results, &local_bytes,
-                               dbg != nullptr ? &sinks : nullptr);
+                               dbg != nullptr ? &sinks : nullptr, duplicates);
   }
   if (dbg != nullptr) {
     // The sub-phases above are all timed inside the xfer window, so xfer alone
@@ -4475,6 +4482,9 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
           results[item.index] = outcomes[item.index] != PutEntryOutcome::kFailed;
           if (outcomes[item.index] == PutEntryOutcome::kSucceeded)
             remote_bytes += static_cast<double>(item.size);
+          if (duplicates != nullptr && outcomes[item.index] == PutEntryOutcome::kAlreadyExists) {
+            (*duplicates)[item.index] = true;
+          }
         }
       }
     }
@@ -4628,6 +4638,9 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
         // IsCountedForBandwidth's rule for the whole-object BatchPut family.
         if (outcomes[j] == PutEntryOutcome::kSucceeded) {
           remote_bytes += static_cast<double>(sub_sizes[j]);
+        }
+        if (duplicates != nullptr && outcomes[j] == PutEntryOutcome::kAlreadyExists) {
+          (*duplicates)[sub_originals[j]] = true;
         }
       }
     }

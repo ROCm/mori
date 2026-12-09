@@ -82,11 +82,15 @@ class ClientL1BackingStore final : public l1::BackingStore {
     client_->DeregisterMemory(reinterpret_cast<uintptr_t>(base));
   }
 
-  std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks) override {
+  std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks,
+                          std::vector<bool>* existed) override {
     Ranges ranges(space, blocks);
     try {
-      return client_->BatchPutRanges(ranges.keys, ranges.object_sizes, ranges.addresses,
-                                     ranges.sizes, ranges.offsets);
+      // `existed`: the puts answered without a copy -- the master's index or
+      // the node asked had the key, or another put of it was in flight.
+      return client_->BatchPutRangesNotingDuplicates(ranges.keys, ranges.object_sizes,
+                                                     ranges.addresses, ranges.sizes, ranges.offsets,
+                                                     existed);
     } catch (const TransferCompletionUnknown& error) {
       throw l1::BackingStoreCompletionUnknown(error.what());
     }

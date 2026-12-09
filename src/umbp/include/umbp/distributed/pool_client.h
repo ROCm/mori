@@ -179,12 +179,17 @@ class PoolClient {
                                    const std::vector<std::vector<size_t>>& src_offsets);
 
   // Write ranges for each key must cover [0, object_size) exactly, without overlaps or gaps.
+  // `duplicates`, when given, comes back sized like `keys`: true for a key
+  // answered true without a copy -- stored already, by the master's index or
+  // by the node asked, or being stored by another writer right now
+  // (IUMBPClient::BatchPutRangesNotingDuplicates).
   std::vector<bool> BatchPutRanges(const std::vector<std::string>& keys,
                                    const std::vector<size_t>& object_sizes,
                                    const std::vector<std::vector<const void*>>& srcs,
                                    const std::vector<std::vector<size_t>>& sizes,
                                    const std::vector<std::vector<size_t>>& dst_offsets,
-                                   const KeyClasses* classes = nullptr);
+                                   const KeyClasses* classes = nullptr,
+                                   std::vector<bool>* duplicates = nullptr);
 
   // BatchExists may lease local hits when LookupsLease permits, while BatchContains leaves them
   // unchanged.
@@ -628,9 +633,19 @@ class PoolClient {
   // wrote.  Deliberately not derivable from `results`: a key already present in
   // the medium reports success without moving anything, and crediting it would
   // inflate the bandwidth histogram.
+  //
+  // `sinks`, when non-null, attributes the call's time to phases; see
+  // RangedPhaseSinks.  Its members are independently nullable too, and a null
+  // one costs nothing -- that is what keeps this off the hot path when the
+  // ranged debug switch is off.
+  //
+  // `duplicates`, when non-null, is indexed like `results` and set true for a
+  // key this node's pool answered without a copy: stored already, or another
+  // writer's put of it in flight.
   void ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteRequest>& requests,
                                   std::vector<bool>* results, double* committed_bytes = nullptr,
-                                  const RangedPhaseSinks* sinks = nullptr);
+                                  const RangedPhaseSinks* sinks = nullptr,
+                                  std::vector<bool>* duplicates = nullptr);
   // Admitted whole-object reads queue an idempotent local install, and a full queue or failed
   // install leaves the read successful.
   void MaybeReCacheAfterRemote(const std::string& key, const void* src, size_t size);

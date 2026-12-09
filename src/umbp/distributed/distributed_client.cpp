@@ -306,6 +306,22 @@ std::vector<bool> DistributedClient::BatchPutRanges(
     const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
     const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
     const std::vector<std::vector<size_t>>& dst_offsets, const KeyClasses& classes) {
+  return BatchPutRangesImpl(keys, object_sizes, srcs, sizes, dst_offsets, classes, nullptr);
+}
+
+std::vector<bool> DistributedClient::BatchPutRangesNotingDuplicates(
+    const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+    const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& dst_offsets, std::vector<bool>* duplicates) {
+  return BatchPutRangesImpl(keys, object_sizes, srcs, sizes, dst_offsets, KeyClasses{}, duplicates);
+}
+
+std::vector<bool> DistributedClient::BatchPutRangesImpl(
+    const std::vector<std::string>& keys, const std::vector<size_t>& object_sizes,
+    const std::vector<std::vector<uintptr_t>>& srcs, const std::vector<std::vector<size_t>>& sizes,
+    const std::vector<std::vector<size_t>>& dst_offsets, const KeyClasses& classes,
+    std::vector<bool>* duplicates) {
+  if (duplicates != nullptr) duplicates->assign(keys.size(), false);
   SimCall call(sim_trace_.get(), "batch_put_ranges", keys.size(), sizes);
   if (closing_) return std::vector<bool>(keys.size(), false);
   auto metadata = PrepareKvMetadata(keys);
@@ -317,7 +333,7 @@ std::vector<bool> DistributedClient::BatchPutRanges(
     for (uintptr_t ptr : srcs[i]) src_ptrs[i].push_back(reinterpret_cast<const void*>(ptr));
   }
   return call.Result(
-      pool_client_->BatchPutRanges(keys, object_sizes, src_ptrs, sizes, dst_offsets, &classes));
+      pool_client_->BatchPutRanges(keys, object_sizes, src_ptrs, sizes, dst_offsets, &classes, duplicates));
 }
 
 std::vector<bool> DistributedClient::BatchExists(const std::vector<std::string>& keys) const {
