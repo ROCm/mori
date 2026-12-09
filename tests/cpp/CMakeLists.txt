@@ -36,6 +36,18 @@ target_include_directories(test_flat_yaml PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(test_flat_yaml PRIVATE gtest_main)
 add_test(NAME flat_yaml COMMAND test_flat_yaml)
 
+# Write-back of the L2 before uncached memory is released (needs a GPU).
+add_executable(test_l2_flush application/test_l2_flush.cpp)
+target_include_directories(test_l2_flush PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_l2_flush PRIVATE mori_application gtest_main hip::host)
+add_test(NAME l2_flush COMMAND test_l2_flush)
+
+# Host-only SDMA doorbell rule (anvil/sdma_doorbell.hpp).
+add_executable(test_sdma_doorbell application/test_sdma_doorbell.cpp)
+target_include_directories(test_sdma_doorbell PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_sdma_doorbell PRIVATE gtest_main)
+add_test(NAME sdma_doorbell COMMAND test_sdma_doorbell)
+
 # PCI topology over a sysfs tree built on disk; needs no hardware.
 add_executable(test_topology_pci application/test_topology_pci.cpp)
 target_include_directories(test_topology_pci PUBLIC ${CMAKE_SOURCE_DIR}/include)
@@ -59,6 +71,14 @@ target_include_directories(test_transport_ibverbs PUBLIC ${CMAKE_SOURCE_DIR})
 # dlopen shim instead of the real libibverbs so BUILD_TESTS=ON does not
 # reintroduce a link-time dependency on a host without RDMA installed.
 target_link_libraries(test_transport_ibverbs mori_application mori_ibv_shim)
+
+# How the amdgpu driver counts VRAM that a NIC pins (ROCm/mori#721), and the HIP GEM
+# allocator that avoids it. Needs a GPU and an RDMA device; not a ctest. The header
+# comment lists the expected output on each amdgpu driver.
+add_executable(test_kfd_vram_accounting application/test_kfd_vram_accounting.cpp)
+target_include_directories(test_kfd_vram_accounting PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_kfd_vram_accounting PUBLIC ${CMAKE_SOURCE_DIR})
+target_link_libraries(test_kfd_vram_accounting mori_application mori_ibv_shim gtest_main)
 
 # Pure host planner: no HIP runtime, IO library, or GPU required.
 add_executable(test_fabric_copy_plan io/test_fabric_copy_plan.cpp
