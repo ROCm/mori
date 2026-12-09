@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -929,6 +930,48 @@ TEST(MoriIoEngine, FabricReachesExportableHbmInTheSameVpodOnly) {
   EXPECT_TRUE(FabricReaches(local, named));
   named.vpodPpodId = "pod-b";
   EXPECT_FALSE(FabricReaches(local, named));
+}
+
+// With several GPUs serving host endpoints, the planner asks for the view of
+// the GPU that goes with the other end's device, so the copies for another
+// tray's GPUs do not all run on one of this tray's.
+TEST(MoriIoEngine, FabricPlannerAsksForTheHostViewOfThePeersDevice) {
+  std::vector<char> host(FakeHostViews::kPiece);
+  FakeHostViews views(host.data(), 1, /*required=*/true);
+  // The same piece as GPU 1 and GPU 3 of this node see it.
+  std::map<int, std::shared_ptr<HostFabricView>> per_device;
+  std::vector<int> asked;
+  views.api.find_for = [&](uintptr_t address,
+                           int peer_device) -> std::shared_ptr<const HostFabricView> {
+    asked.push_back(peer_device);
+    auto& view = per_device[peer_device];
+    if (view == nullptr) {
+      view = std::make_shared<HostFabricView>(*views.views[0]);
+      view->ref.device = peer_device;
+      view->ref.mem.id = 500 + peer_device;
+    }
+    return address >= view->host_base && address - view->host_base < view->bytes ? view : nullptr;
+  };
+  const std::string key = "local";
+  const TransferRef none;
+  const auto local = TransferRef::HostBytes(host.data(), host.size());
+  auto on_one = ExportableRef("peer", 2, 1 << 20, 1);
+  on_one.device = 1;
+  auto on_three = ExportableRef("peer", 3, 1 << 20, 1);
+  on_three.device = 3;
+
+  auto push = MakeFabricPlanBuilder(key, 0, none, /*fabric_strict=*/true, &views.api);
+  push->Add(MakeItem(local, 0, on_one, 0, 100, 1));
+  push->Add(MakeItem(local, 100, on_one, 100, 100, 2));  // same peer device: no new lookup
+  push->Add(MakeItem(local, 200, on_three, 0, 100, 3));
+  const auto planned = push->Finish();
+  EXPECT_TRUE(planned.rejected_tags.empty());
+  EXPECT_EQ(asked, (std::vector<int>{1, 3}));
+  EXPECT_EQ(views.lookups, 0u) << "find is not used once find_for is set";
+  ASSERT_EQ(planned.plans.size(), 2u);
+  EXPECT_EQ(planned.plans[0].src.mem.id, 501u);
+  EXPECT_EQ(planned.plans[0].sizes.size(), 1u) << "adjacent segments of one pair merge";
+  EXPECT_EQ(planned.plans[1].src.mem.id, 503u);
 }
 
 TEST(MoriIoEngine, FabricPlannerCarriesHostEndpointsThroughDeviceViews) {

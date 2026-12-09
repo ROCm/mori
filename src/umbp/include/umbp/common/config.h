@@ -308,6 +308,25 @@ struct UMBPIoEngineConfig {
     const char* value = std::getenv("UMBP_FABRIC_HOST_DEVICE");
     return value && *value ? std::atoi(value) : 0;
   }();
+  // More than one GPU to serve host endpoints (UMBP_FABRIC_HOST_DEVICES, a
+  // comma-separated list of ordinals such as 0,1,2,3). A copy then runs on the
+  // listed GPU the other end's device ordinal maps to, so the copies for the
+  // GPUs of another tray are spread over this tray's instead of all landing
+  // on one. Empty (the default): fabric_host_device alone.
+  std::vector<int> fabric_host_devices = [] {
+    std::vector<int> devices;
+    const char* value = std::getenv("UMBP_FABRIC_HOST_DEVICES");
+    if (value == nullptr) return devices;
+    for (const char* at = value; *at != '\0';) {
+      char* end = nullptr;
+      const long device = std::strtol(at, &end, 10);
+      if (end == at) break;
+      if (device >= 0) devices.push_back(static_cast<int>(device));
+      at = *end == ',' ? end + 1 : end;
+      if (*end != ',' && *end != '\0') break;
+    }
+    return devices;
+  }();
 };
 
 // Admission policy for re-caching remotely-fetched blocks locally.
