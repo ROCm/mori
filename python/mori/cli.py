@@ -218,11 +218,35 @@ def _cmd_netmon_import(rest: List[str]) -> int:
     return netmon_entry.import_main(rest)
 
 
-def _cmd_umbp(rest: List[str]) -> int:
-    """Inspect and tune UMBP pool rules."""
-    from . import umbp_entry
+# `mori umbp <subcommand>` is one command for UMBP's operator tools: each
+# subcommand names the module (under mori/) whose main() handles it. A tool adds
+# its subcommands here.
+UMBP_SUBCOMMANDS = {
+    # pool rules of a store (umbp_entry.py)
+    "state": "umbp_entry",
+    "apply": "umbp_entry",
+    "objects": "umbp_entry",
+    "profile": "umbp_entry",
+    "tune": "umbp_entry",
+    "settings": "umbp_entry",
+    # a running master, read-only (umbp_admin.py)
+    "key": "umbp_admin",
+    "node": "umbp_admin",
+    "nodes": "umbp_admin",
+}
 
-    return umbp_entry.main(rest) or 0
+
+def _cmd_umbp(rest: List[str]) -> int:
+    """``mori umbp <subcommand> ...``: the tool that owns the subcommand."""
+    import importlib
+
+    # The first argument naming a subcommand picks the tool (the admin CLI
+    # takes its options before it too); the tool gets every argument. Without
+    # one, the pool-rules tool prints its usage.
+    module = next(
+        (UMBP_SUBCOMMANDS[a] for a in rest if a in UMBP_SUBCOMMANDS), "umbp_entry"
+    )
+    return importlib.import_module(f".{module}", __package__).main(rest) or 0
 
 
 def _cmd_version(_rest: List[str]) -> int:
@@ -260,7 +284,8 @@ _COMMANDS = {
     ),
     "umbp": (
         _cmd_umbp,
-        "inspect or tune pool rules (state | apply | objects | profile | tune | settings)",
+        "UMBP: pool rules (state | apply | objects | profile | tune | settings), "
+        "a running master (key | node | nodes, read-only)",
     ),
     "version": (_cmd_version, "print mori version"),
 }
@@ -286,6 +311,7 @@ def _print_usage() -> None:
             "  mori netmon record -o DIR -d 60s   # record AINIC counters (see tools/netmon)",
             "  mori xgmi-netmon record -o DIR -d 60s   # record XGMI bandwidth (see tools/xgmi_netmon)",
             "  mori umbp state --address unix:/tmp/umbp.sock   # a UMBP store's pool-rules state",
+            "  mori umbp --url http://MASTER:9091 nodes   # UMBP node health and capacity",
         ]
     )
     print("\n".join(lines))

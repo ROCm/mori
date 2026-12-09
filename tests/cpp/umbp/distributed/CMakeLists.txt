@@ -100,6 +100,20 @@ add_test(NAME umbp_tags
 add_test(NAME umbp_tags_real_master
          COMMAND test_umbp_tags --gtest_filter=RealMasterServerTagsTest.*)
 
+# Read-only admin HTTP API (MasterAdmin) against the store, then over HTTP from
+# a real MasterServer's metrics port.
+add_executable(test_umbp_master_admin test_master_admin.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_umbp_master_admin PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_umbp_master_admin PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                                 ${_TEST_GRPCPP_LIB} gtest_main)
+add_test(NAME umbp_master_admin
+         COMMAND test_umbp_master_admin --gtest_filter=-RealMasterAdminTest.*)
+add_test(NAME umbp_master_admin_real_master
+         COMMAND test_umbp_master_admin --gtest_filter=RealMasterAdminTest.*)
+
 # --------------------------------------------------------------------------
 # Unit tests (pure logic; no gRPC / RDMA).  Linked against umbp_common only.
 # --------------------------------------------------------------------------
@@ -289,6 +303,7 @@ set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
                      umbp_medium_selection umbp_tier_benchmark
                      umbp_client_metrics_pool_bytes umbp_tags_real_master
                      umbp_pool_client_ranges umbp_ssd_ranged_io
+                     umbp_master_admin_real_master
                      PROPERTIES
                        LABELS "integration"
                        ENVIRONMENT

@@ -93,6 +93,13 @@ struct TierCapacity {
   uint64_t max_allocatable_bytes = 0;
 };
 
+// The largest single value `capacity` can admit now, with a zero
+// max_allocatable_bytes read as available_bytes.
+inline uint64_t AllocatableBytes(const TierCapacity& capacity) {
+  if (capacity.max_allocatable_bytes == 0) return capacity.available_bytes;
+  return std::min(capacity.available_bytes, capacity.max_allocatable_bytes);
+}
+
 // Slots to reserve in a per-key index over a paged tier.  A key takes at least a
 // page, so this bounds the index and a rehash of millions of keys never runs
 // under the index's lock.  The cap spares a fine-grained pool from paying for
@@ -245,6 +252,16 @@ struct BlockMetrics {
   std::chrono::system_clock::time_point created_at;
   std::chrono::system_clock::time_point last_accessed_at;
   uint64_t access_count = 0;
+};
+
+// Everything the master holds for one key, read without side effects
+// (IMasterMetadataStore::InspectBlock). Lease and recency are per key, not per
+// location: a RouteGet that resolves any copy leases and touches the key.
+struct BlockInspection {
+  std::vector<Location> locations;
+  BlockMetrics metrics;
+  // Epoch (zero) when the key was never leased.
+  std::chrono::system_clock::time_point lease_expiry;
 };
 
 // The metadata store enumerates eligible copies for MasterEvictStrategy.

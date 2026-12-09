@@ -51,11 +51,6 @@ struct PlacementSlot {
   uint64_t available;
 };
 
-uint64_t AllocatableBytes(const TierCapacity& capacity) {
-  if (capacity.max_allocatable_bytes == 0) return capacity.available_bytes;
-  return std::min(capacity.available_bytes, capacity.max_allocatable_bytes);
-}
-
 std::string JoinStrings(const std::vector<std::string>& items) {
   if (items.empty()) return "";
   std::ostringstream oss;
