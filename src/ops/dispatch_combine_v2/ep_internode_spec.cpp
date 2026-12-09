@@ -190,7 +190,9 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   // particular lane-mask width. It shares this factory, not those kernels.
   // Narrowing the gate here rather than deleting it keeps v2/v2_ll refusing
   // wave32 until that idiom is rewritten.
-  if (family == EpInterNodeFamily::InterNode && cfg.waveSize != 64) {
+  // Kiwi deduplicates destinations and posts per-lane ops on 64-bit masks for the
+  // same reason, so it is held to the same rule.
+  if (family != EpInterNodeFamily::AsyncLL && cfg.waveSize != 64) {
     throw std::runtime_error("mori ep internode v2: waveSize " + std::to_string(cfg.waveSize) +
                              " is unsupported; the internode kernels are wave64 only");
   }
@@ -200,7 +202,8 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   // nothing AND makes the dispatch fan-in wait on rdmaBlockNum * warpNum
   // arrivals that can never occur, so every peer spins forever. Strict, because
   // rdmaBlockNum == blockNum is equally broken: it leaves xgmiBlockNum == 0.
-  if (cfg.rdmaBlockNum >= cfg.blockNum) {
+  // Kiwi does not split its grid, so the rule does not reach it.
+  if (family != EpInterNodeFamily::Kiwi && cfg.rdmaBlockNum >= cfg.blockNum) {
     throw std::runtime_error("mori ep internode v2: rdmaBlockNum " +
                              std::to_string(cfg.rdmaBlockNum) + " must be < blockNum " +
                              std::to_string(cfg.blockNum) +

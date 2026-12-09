@@ -265,6 +265,7 @@ enum class EpInterNodeKernel {
 enum class EpInterNodeFamily {
   InterNode,
   AsyncLL,
+  Kiwi,
 };
 
 // Geometry rules differ per pass, so the Request -> Cfg step is told which pass
