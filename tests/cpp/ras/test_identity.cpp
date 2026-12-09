@@ -19,9 +19,12 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include <arpa/inet.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 
+#include <array>
+#include <climits>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -29,10 +32,12 @@
 #include <string>
 #include <vector>
 
+#include "mori/application/transport/rdma/gid_rank.hpp"
 #include "src/ras/identity.hpp"
 #include "src/ras/protocol.hpp"
 
 using namespace mori::ras;
+using mori::application::GidType;
 
 namespace {
 
@@ -192,6 +197,78 @@ TEST(RasIdentity, FiltersNicsLikeMoriRdmaDevices) {
   s.sysRoot = t.Root() + "/missing";
   s.rdmaDevices.clear();
   EXPECT_TRUE(ReadNicInventory(s).empty());
+}
+
+// The rank RAS shares with MORI-IO's AutoSelectGidIndex.
+TEST(RasIdentity, RanksGidsTheWayMoriIoPicksThem) {
+  auto gid = [](const char* text) {
+    std::array<uint8_t, 16> g{};
+    EXPECT_EQ(inet_pton(AF_INET6, text, g.data()), 1) << text;
+    return g;
+  };
+  auto score = [](const std::array<uint8_t, 16>& g, GidType type, int index) {
+    return mori::application::ScoreGid(g.data(), type, index);
+  };
+  auto v4 = gid("::ffff:10.3.0.7"), v6 = gid("fd00:4::7"), ll = gid("fe80::1"), zero = gid("::");
+  // The type first, then IPv4 over global IPv6 over link-local, then the lower index.
+  EXPECT_GT(score(v4, GidType::kRoceV2, 3), score(v6, GidType::kRoceV2, 1));
+  EXPECT_GT(score(v6, GidType::kRoceV2, 1), score(ll, GidType::kRoceV2, 0));
+  EXPECT_GT(score(ll, GidType::kRoceV2, 9), score(v4, GidType::kRoceV1, 0));
+  EXPECT_GT(score(v4, GidType::kRoceV1, 9), score(v4, GidType::kIb, 0));
+  EXPECT_GT(score(v4, GidType::kRoceV2, 2), score(v4, GidType::kRoceV2, 3));
+  EXPECT_EQ(score(zero, GidType::kRoceV2, 0), INT_MIN);
+
+  EXPECT_EQ(mori::application::ParseSysfsGidType("RoCE v2"), GidType::kRoceV2);
+  EXPECT_EQ(mori::application::ParseSysfsGidType("IB/RoCE v1"), GidType::kRoceV1);
+  EXPECT_EQ(mori::application::ParseSysfsGidType("IB"), GidType::kIb);
+  EXPECT_FALSE(mori::application::ParseSysfsGidType("").has_value());
+}
+
+TEST(RasIdentity, ReportsTheGidMoriIoUses) {
+  FixtureTree t;
+  BuildNics(t);
+  const std::string zero = "0000:0000:0000:0000:0000:0000:0000:0000";
+  // Only link-local GIDs: MORI-IO falls back to the RoCE v2 one, which names no rail.
+  t.Port("ionic_2", 1, "Ethernet",
+         {{0, "fe80:0000:0000:0000:0262:0bff:fe12:3458", "RoCE v2", "enp11s0"},
+          {1, "fe80:0000:0000:0000:0262:0bff:fe12:3458", "IB/RoCE v1", "enp11s0"}});
+  // Only RoCE v1.
+  t.Port("ionic_3", 1, "Ethernet",
+         {{0, "0000:0000:0000:0000:0000:ffff:0a09:0007", "IB/RoCE v1", "enp12s0"}});
+  // Nothing but zeros: MORI-IO's fallback, entry 0, has no address to report.
+  t.Port("ionic_4", 1, "Ethernet", {{0, zero, "RoCE v2", "enp13s0"}});
+  // A tie between an IPv4 GID at 150 and a global IPv6 one at 50 goes to the lower index, as
+  // AutoSelectGidIndex scans; in name order "150" would come first.
+  t.Port("ionic_5", 1, "Ethernet",
+         {{150, "0000:0000:0000:0000:0000:ffff:0a05:0007", "RoCE v2", "enp14s0"},
+          {50, "fd00:0005:0000:0000:0000:0000:0000:0007", "RoCE v2", "enp14s0"}});
+  // InfiniBand prefers a GID with a global subnet prefix over the default fe80 one.
+  t.Port("mlx5_1", 1, "InfiniBand",
+         {{0, "fe80:0000:0000:0000:0002:c903:00ab:cdf0", "", ""},
+          {1, "fec0:0000:0000:0007:0002:c903:00ab:cdf0", "", ""}});
+  TopologySources s = FixtureSources(t);
+  std::vector<NicAttachment> nics = ReadNicInventory(s);
+
+  EXPECT_EQ(FindNic(nics, "ionic_2")->address, "fe80::262:bff:fe12:3458");
+  EXPECT_EQ(FindNic(nics, "ionic_2")->netdev, "enp11s0");
+  EXPECT_EQ(FindNic(nics, "ionic_2")->rail, "");
+  EXPECT_EQ(FindNic(nics, "ionic_3")->address, "10.9.0.7");
+  EXPECT_EQ(FindNic(nics, "ionic_3")->netdev, "enp12s0");
+  EXPECT_EQ(FindNic(nics, "ionic_4")->address, "");
+  EXPECT_EQ(FindNic(nics, "ionic_5")->address, "fd00:5::7");
+  EXPECT_EQ(FindNic(nics, "mlx5_1")->address, "fec0::7:2:c903:ab:cdf0");
+  EXPECT_EQ(FindNic(nics, "mlx5_1")->rail, "");
+
+  // MORI_IB_GID_INDEX picks the entry outright, even a link-local one, as it does for MORI-IO.
+  s.gidIndex = 1;
+  nics = ReadNicInventory(s);
+  const NicAttachment* chosen = FindNic(nics, "ionic_0");
+  EXPECT_EQ(chosen->address, "fe80::262:bff:fe12:3456");
+  EXPECT_EQ(chosen->netdev, "enp9s0");
+  EXPECT_EQ(chosen->rail, "");
+  EXPECT_EQ(FindNic(nics, "ionic_1")->address, "fd00:4::7");
+  // An index the port doesn't have leaves MORI-IO with no GID there, and RAS with no address.
+  EXPECT_EQ(FindNic(nics, "ionic_3")->address, "");
 }
 
 TEST(RasIdentity, AppliesTheTopologyFile) {

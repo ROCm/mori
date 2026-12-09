@@ -26,8 +26,10 @@
 // - Process facts from /proc: the PID namespace (inode of /proc/self/ns/pid), the start time
 //   (field 22 of /proc/self/stat), and the boot ID that scopes it.
 // - NICs from /sys/class/infiniband: every RDMA port on the host, filtered by
-//   MORI_RDMA_DEVICES the way MORI's RDMA context filters it, with its RoCEv2 GID address and
-//   netdev. The rail is the address's subnet, from the netdev's prefix length.
+//   MORI_RDMA_DEVICES the way MORI's RDMA context filters it, with the address and netdev of
+//   the GID MORI-IO's traffic uses: the one MORI_IB_GID_INDEX names, else the one
+//   AutoSelectGidIndex ranks best (application/transport/rdma/gid_rank.hpp). The rail is the
+//   address's subnet, from the netdev's prefix length; a link-local address names none.
 // - Rack, leaf switch, rail names, and LLDP neighbors from the file MORI_RAS_TOPOLOGY_FILE
 //   names, written by site tooling. It holds key=value lines:
 //       rack=<name>
@@ -73,6 +75,7 @@ struct TopologySources {
   std::string sysRoot{"/sys"};
   std::string topologyFile;          // MORI_RAS_TOPOLOGY_FILE
   std::string rdmaDevices;           // MORI_RDMA_DEVICES
+  int gidIndex{-1};                  // MORI_IB_GID_INDEX; -1 picks the best, as MORI-IO does
   std::string slurmTopologyAddr;     // SLURM_TOPOLOGY_ADDR
   std::string slurmTopologyPattern;  // SLURM_TOPOLOGY_ADDR_PATTERN
   // Prefix length of `address` on `netdev`, or -1 if it isn't configured there.

@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +38,7 @@
 #include <set>
 #include <sstream>
 
+#include "mori/application/transport/rdma/gid_rank.hpp"
 #include "mori/utils/env_utils.hpp"
 #include "src/ras/protocol.hpp"
 
@@ -45,7 +47,6 @@ namespace ras {
 namespace {
 
 constexpr size_t kMaxTopologyFileBytes = 64 * 1024;
-constexpr int kMaxGidsScanned = 256;
 
 std::string FirstLine(const std::string& path) {
   std::ifstream in(path);
@@ -143,52 +144,50 @@ std::string Subnet(int family, const uint8_t* bytes, int prefixLen) {
   return FormatAddress(family, masked) + "/" + std::to_string(prefixLen);
 }
 
-bool IsZero(const uint8_t* b, int n) {
-  for (int i = 0; i < n; ++i) {
-    if (b[i] != 0) return false;
-  }
-  return true;
+bool ReadGid(const std::string& portDir, int index, uint8_t gid[16]) {
+  return inet_pton(AF_INET6, Attr(portDir + "/gids/" + std::to_string(index)).c_str(), gid) == 1;
 }
 
-// Fills address, netdev, and rail from the port's RoCEv2 GIDs: the first IPv4-mapped one,
-// else the first global IPv6 one. Link-local GIDs are skipped.
-void SelectRoceGid(const std::string& portDir, const TopologySources& src, NicAttachment* nic) {
-  std::vector<int> indices;
-  for (const std::string& name : ListDir(portDir + "/gids")) {
-    uint64_t i;
-    if (ParseU64(name, &i) && i < kMaxGidsScanned) indices.push_back(static_cast<int>(i));
-  }
-  std::sort(indices.begin(), indices.end());
-  int v6Index = -1;
-  uint8_t v6Bytes[16];
-  for (int i : indices) {
-    std::string idx = std::to_string(i);
-    if (Attr(portDir + "/gid_attrs/types/" + idx) != "RoCE v2") continue;
-    uint8_t g[16];
-    if (inet_pton(AF_INET6, Attr(portDir + "/gids/" + idx).c_str(), g) != 1) continue;
-    if (IsZero(g, 16)) continue;
-    if (g[0] == 0xfe && (g[1] & 0xc0) == 0x80) continue;
-    bool v4Mapped = IsZero(g, 10) && g[10] == 0xff && g[11] == 0xff;
-    if (v4Mapped) {
-      nic->netdev = Attr(portDir + "/gid_attrs/ndevs/" + idx);
-      nic->address = FormatAddress(AF_INET, g + 12);
-      if (src.prefixLength) {
-        nic->rail = Subnet(AF_INET, g + 12, src.prefixLength(nic->netdev, nic->address));
+// The GID MORI-IO's traffic uses on this port, picked as AutoSelectGidIndex picks it: the
+// MORI_IB_GID_INDEX entry if that is set, else the best by ScoreGid, else entry 0. Fills the
+// address and netdev from it, and the rail unless the address is link-local or InfiniBand's.
+void SelectGid(const std::string& portDir, bool infiniband, const TopologySources& src,
+               NicAttachment* nic) {
+  int chosen = src.gidIndex;
+  if (chosen < 0) {
+    std::vector<int> indices;
+    for (const std::string& name : ListDir(portDir + "/gids")) {
+      uint64_t i;
+      if (ParseU64(name, &i) && i < INT_MAX) indices.push_back(static_cast<int>(i));
+    }
+    // Ascending, as AutoSelectGidIndex scans, so a tied score goes to the lower index.
+    std::sort(indices.begin(), indices.end());
+    int bestScore = INT_MIN;
+    for (int i : indices) {
+      uint8_t g[16];
+      if (!ReadGid(portDir, i, g)) continue;
+      application::GidType type = application::GidType::kIb;
+      if (!infiniband) {
+        type =
+            application::ParseSysfsGidType(Attr(portDir + "/gid_attrs/types/" + std::to_string(i)))
+                .value_or(application::GidType::kRoceV1);
       }
-      return;
+      int score = application::ScoreGid(g, type, i);
+      if (score > bestScore) {
+        bestScore = score;
+        chosen = i;
+      }
     }
-    if (v6Index < 0) {
-      v6Index = i;
-      std::memcpy(v6Bytes, g, 16);
-    }
+    if (bestScore == INT_MIN) chosen = 0;
   }
-  if (v6Index >= 0) {
-    nic->netdev = Attr(portDir + "/gid_attrs/ndevs/" + std::to_string(v6Index));
-    nic->address = FormatAddress(AF_INET6, v6Bytes);
-    if (src.prefixLength) {
-      nic->rail = Subnet(AF_INET6, v6Bytes, src.prefixLength(nic->netdev, nic->address));
-    }
-  }
+  uint8_t g[16];
+  if (!ReadGid(portDir, chosen, g) || application::IsZeroGid(g)) return;
+  if (!infiniband) nic->netdev = Attr(portDir + "/gid_attrs/ndevs/" + std::to_string(chosen));
+  bool ipv4 = application::IsIpv4MappedGid(g);
+  nic->address = ipv4 ? FormatAddress(AF_INET, g + 12) : FormatAddress(AF_INET6, g);
+  if (infiniband || application::IsLinkLocalGid(g) || !src.prefixLength) return;
+  int prefix = src.prefixLength(nic->netdev, nic->address);
+  nic->rail = ipv4 ? Subnet(AF_INET, g + 12, prefix) : Subnet(AF_INET6, g, prefix);
 }
 
 int LivePrefixLength(const std::string& netdev, const std::string& address) {
@@ -280,6 +279,8 @@ TopologySources LiveTopologySources() {
   s.rdmaDevices = env::GetString("MORI_RDMA_DEVICES").value_or("");
   s.slurmTopologyAddr = env::GetString("SLURM_TOPOLOGY_ADDR").value_or("");
   s.slurmTopologyPattern = env::GetString("SLURM_TOPOLOGY_ADDR_PATTERN").value_or("");
+  // Read as MORI-IO reads it, so both pick the same GID.
+  if (const char* gidIndex = std::getenv("MORI_IB_GID_INDEX")) s.gidIndex = std::atoi(gidIndex);
   s.prefixLength = LivePrefixLength;
   return s;
 }
@@ -297,14 +298,7 @@ std::vector<NicAttachment> ReadNicInventory(const TopologySources& src) {
       NicAttachment nic;
       nic.device = Clip(dev);
       nic.port = static_cast<uint32_t>(port);
-      if (Attr(portDir + "/link_layer") == "InfiniBand") {
-        uint8_t g[16];
-        if (inet_pton(AF_INET6, Attr(portDir + "/gids/0").c_str(), g) == 1) {
-          nic.address = FormatAddress(AF_INET6, g);
-        }
-      } else {
-        SelectRoceGid(portDir, src, &nic);
-      }
+      SelectGid(portDir, Attr(portDir + "/link_layer") == "InfiniBand", src, &nic);
       nic.netdev = Clip(nic.netdev);
       nics.push_back(std::move(nic));
       if (nics.size() == proto::kMaxNics) return nics;
