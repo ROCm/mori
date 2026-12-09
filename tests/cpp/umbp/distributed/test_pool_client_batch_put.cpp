@@ -263,8 +263,20 @@ TEST_F(BatchPutWarnTest, BatchDiscardFreesLocalAndRemoteCopiesWithAMaster) {
   bool all_put = true;
   for (bool ok : put) all_put = all_put && ok;
   if (!all_put) GTEST_SKIP() << "no transport to the other node here";
-  gone = caller_->BatchDiscard(keys);
-  for (size_t i = 0; i < gone.size(); ++i) EXPECT_TRUE(gone[i]) << "remote " << keys[i];
+  // The master hears of the new copies on the other node's next heartbeat,
+  // and the write leaves them leased for a moment: ask until they are gone.
+  std::vector<bool> freed(keys.size(), false);
+  for (int attempt = 0; attempt < 24; ++attempt) {
+    gone = caller_->BatchDiscard(keys);
+    bool all_freed = true;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (i < gone.size() && gone[i]) freed[i] = true;
+      all_freed = all_freed && freed[i];
+    }
+    if (all_freed) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
+  for (size_t i = 0; i < freed.size(); ++i) EXPECT_TRUE(freed[i]) << "remote " << keys[i];
 }
 
 // Registered caller src goes through the zero-copy branch — no batch
