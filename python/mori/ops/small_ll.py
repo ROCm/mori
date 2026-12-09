@@ -25,7 +25,13 @@ from mori.ops._jit_loader import ensure_compiled, load_hip_module
 from mori.shmem.tensor_utils import mori_shmem_create_tensor
 
 _KERNEL_FILE = "ep_small_ll"
-_DESC_BYTES = 128  # per peer; SmallPostDesc is 72 bytes
+_DESC_BYTES = 128  # per (QP, peer); SmallPostDesc is 72 bytes
+_MAX_QP = 8
+
+
+def _ll_row_bytes(nbytes):
+    # A row as LL lines: 120 data bytes + an 8-byte tag per 128-byte line (LLRowBytes).
+    return (nbytes // 8 + 14) // 15 * 128
 
 
 def _agreed_num_tokens(local: int) -> int:
@@ -44,7 +50,8 @@ def _agreed_num_tokens(local: int) -> int:
 class SmallLLEpOp:
     def __init__(self, fallback, *, rank, world_size, hidden_dim, data_type, scale_dim,
                  scale_type_size, num_experts_per_rank, num_experts_per_token, gpu_per_node,
-                 max_tokens=None):
+                 max_tokens=None, dispatch_chunk=None, combine_chunk=None, num_qp=None,
+                 blocks_per_src=None):
         self.fallback = fallback
         self.rank, self.world = rank, world_size
         self.gpn = gpu_per_node
@@ -60,15 +67,30 @@ class SmallLLEpOp:
         if self.scale_bytes % 4:
             raise ValueError("SmallLLEpOp copies scales in 4-byte words")
         self.scale_dtype = {4: torch.float32, 1: torch.uint8}.get(scale_type_size, torch.float32)
+        # Tuning (constructor argument, else environment, else default). The rail tables and the
+        # combine partials go over RDMA in chunks of *_chunk tokens, spread over num_qp of the shmem
+        # QPs to each peer (MORI_NUM_QP_PER_PE, 4 by default, caps it); blocks_per_src overrides how
+        # many dispatch blocks copy each source's rows (default: grows with the token count).
+        env = os.environ.get
+        self.disp_chunk = int(dispatch_chunk or env("MORI_SMALL_LL_DISPATCH_CHUNK", "8"))
+        self.comb_chunk = int(combine_chunk or env("MORI_SMALL_LL_COMBINE_CHUNK", "8"))
+        num_qp = int(num_qp or env("MORI_SMALL_LL_NUM_QP", "4"))
+        bps = blocks_per_src or env("MORI_SMALL_LL_BLOCKS_PER_SRC")
+        self.blocks_per_src = int(bps) if bps else None
+        if self.disp_chunk < 1 or self.comb_chunk < 1 or not 1 <= num_qp <= _MAX_QP:
+            raise ValueError(f"SmallLLEpOp needs chunks >= 1 and 1 <= num_qp <= {_MAX_QP}")
         row = self.tok_bytes + self.scale_bytes + self.K * 8
+        if row % 8:
+            raise ValueError("SmallLLEpOp needs dispatch rows of a multiple of 8 bytes")
         T, H, nn = self.T, self.H, self.n_nodes
+        ll_row, ll_comb = _ll_row_bytes(row), _ll_row_bytes(H * 2)
         self.max_recv = world_size * T
 
         ensure_compiled(_KERNEL_FILE)
         module = load_hip_module(_KERNEL_FILE, init_shmem=True)
         self._disp = module.get_function("SmallLLDispatchFlat")
         self._comb = module.get_function("SmallLLCombineFlat")
-        desc_init = module.get_function("SmallLLPostDescInit")
+        desc_init = module.get_function("SmallLLPostDescInitQp")
 
         # Symmetric buffers: every rank allocates the same sequence.
         self.send_tab = mori_shmem_create_tensor((2, T, row), torch.uint8)
@@ -78,11 +100,17 @@ class SmallLLEpOp:
         self.pos_push = mori_shmem_create_tensor((self.gpn * world_size * T,), torch.int32)
         self.comb_in = mori_shmem_create_tensor((self.max_recv, H), torch.bfloat16)
         self.ready_flag = mori_shmem_create_tensor((2,), torch.int64)
-        self.comb_send = mori_shmem_create_tensor((2, nn, T, H), torch.float32)
-        self.comb_recv = mori_shmem_create_tensor((2, nn, T, H), torch.float32)
-        self.comb_flag = mori_shmem_create_tensor((2 * nn,), torch.int64)
+        # RDMA payloads travel as tagged LL rows (see LLRowBytes in the kernel); the *_sig / comb_flag
+        # words only receive the signal WRITEs that keep each QP's completion accounting going.
+        self.comb_send = mori_shmem_create_tensor((2, nn, T, ll_comb), torch.uint8)
+        self.comb_recv = mori_shmem_create_tensor((2, nn, T, ll_comb), torch.uint8)
+        self.comb_flag = mori_shmem_create_tensor((2 * nn * T,), torch.int64)
+        self.rail_send_ll = mori_shmem_create_tensor((2, T, ll_row), torch.uint8)
+        self.rail_recv_ll = mori_shmem_create_tensor((2, nn, T, ll_row), torch.uint8)
+        self.rail_sig = mori_shmem_create_tensor((2 * nn * T,), torch.int64)
         for t in (self.send_tab, self.rail_recv, self.send_flag, self.rail_flag, self.pos_push,
-                  self.comb_in, self.ready_flag, self.comb_send, self.comb_recv, self.comb_flag):
+                  self.comb_in, self.ready_flag, self.comb_send, self.comb_recv, self.comb_flag,
+                  self.rail_send_ll, self.rail_recv_ll, self.rail_sig):
             t.zero_()
         dev = "cuda"
         self.out_x = torch.zeros((self.max_recv, self.tok_bytes), dtype=torch.uint8, device=dev)
@@ -95,21 +123,32 @@ class SmallLLEpOp:
         self.total = torch.zeros(1, dtype=torch.int32, device=dev)
         self.disp_round = torch.zeros(2, dtype=torch.int32, device=dev)
         self.out = torch.zeros((T, H), dtype=torch.bfloat16, device=dev)
-        self.send_cnt = torch.zeros(2 * nn, dtype=torch.int32, device=dev)
+        self.send_cnt = torch.zeros(2 * nn * T, dtype=torch.int32, device=dev)
+        self.pack_cnt = torch.zeros(2, dtype=torch.int32, device=dev)
+        self.unpack_cnt = torch.zeros(2 * nn, dtype=torch.int32, device=dev)
         self.comb_round = torch.zeros(2, dtype=torch.int32, device=dev)
         self.stage_cnt = torch.zeros(2, dtype=torch.int32, device=dev)
         self.row_list = torch.zeros(world_size * T, dtype=torch.int32, device=dev)
         self.row_ready = torch.zeros(world_size, dtype=torch.int64, device=dev)
-        self.post_descs = torch.zeros(world_size * _DESC_BYTES, dtype=torch.uint8, device=dev)
-        desc_init.launch((1,), (64,), 0, torch.cuda.current_stream().cuda_stream,
-                         self.post_descs.data_ptr(), rank, world_size, gpu_per_node)
+        self.post_descs = torch.zeros(_MAX_QP * world_size * _DESC_BYTES, dtype=torch.uint8,
+                                      device=dev)
+        nq = torch.zeros(1, dtype=torch.int32, device=dev)
+        desc_init.launch((1,), (256,), 0, torch.cuda.current_stream().cuda_stream,
+                         self.post_descs.data_ptr(), rank, world_size, gpu_per_node, num_qp,
+                         nq.data_ptr())
         # The symmetric buffers above are zeroed after the last (collective) allocation, and a
         # peer's first dispatch writes into them: without a barrier a rank still zeroing wipes a
         # faster peer's table / flag and hangs the round (the race EpDispatchCombineOp.__init__
         # closes the same way). The sync finishes our zeroing, the barrier makes peers wait for it.
         torch.cuda.synchronize()
+        self.num_qp = int(nq.item())
         if dist.is_initialized():
             dist.barrier()
+        # MORI_SMALL_LL_TS=1: per-block wall_clock64 stamps, [64 rounds][1024 blocks][8 events].
+        self.ts_disp = self.ts_comb = None
+        if os.environ.get("MORI_SMALL_LL_TS") == "1":
+            self.ts_disp = torch.zeros(64 * 1024 * 8, dtype=torch.int64, device=dev)
+            self.ts_comb = torch.zeros(64 * 1024 * 8, dtype=torch.int64, device=dev)
         self._small = False
         self._n = 0
         if rank == 0:
@@ -122,8 +161,14 @@ class SmallLLEpOp:
         return getattr(self.__dict__["fallback"], name)
 
     @staticmethod
-    def _blocks_per_src(n):
-        return 1 if n <= 16 else min(8, n // 16)
+    def _ts(buf):
+        return buf.data_ptr() if buf is not None else 0
+
+    def _blocks_per_src(self, n):
+        if self.blocks_per_src:
+            return self.blocks_per_src
+        # Swept on 2 x 8 MI355X, DSV3 shape: 4 up to ~32 tokens, 6 around 48, 8 from 64.
+        return max(4, min(8, n // 8))
 
     def dispatch(self, input, weights, scales, indices, *args, **kwargs):
         n = int(input.size(0))
@@ -147,9 +192,12 @@ class SmallLLEpOp:
             self.out_ids.data_ptr(), self.out_w.data_ptr(), self.out_src.data_ptr(),
             self.pos_push.data_ptr(), self.row_cnt.data_ptr(), self.total.data_ptr(),
             self.disp_round.data_ptr(), n, self.rank, self.world, self.gpn, self.T,
-            self.tok_bytes, self.scale_bytes, self.K, self.LE, 0, self.post_descs.data_ptr(), b,
+            self.tok_bytes, self.scale_bytes, self.K, self.LE, self._ts(self.ts_disp),
+            self.post_descs.data_ptr(), b,
             self.row_list.data_ptr(), self.row_ready.data_ptr(), x.data_ptr(),
-            s.data_ptr() if s is not None else 0, ids.data_ptr(), w.data_ptr())
+            s.data_ptr() if s is not None else 0, ids.data_ptr(), w.data_ptr(), self.disp_chunk,
+            self.num_qp, self.pack_cnt.data_ptr(), self.rail_send_ll.data_ptr(),
+            self.rail_recv_ll.data_ptr(), self.rail_sig.data_ptr(), self.unpack_cnt.data_ptr())
         out = self.out_x.view(self.data_type).view(self.max_recv, self.H)
         out_scales = None
         if self.scale_bytes:
@@ -168,8 +216,9 @@ class SmallLLEpOp:
             self.ready_flag.data_ptr(), self.comb_send.data_ptr(), self.comb_recv.data_ptr(),
             self.comb_flag.data_ptr(), self.out.data_ptr(), self.send_cnt.data_ptr(),
             self.comb_round.data_ptr(), self.rank, self.world, self.gpn, self.T, self.H, self.K,
-            self.LE, 0, self.post_descs.data_ptr(), self.tok_bytes, self.scale_bytes,
-            self._comb_input.data_ptr(), self.total.data_ptr(), self.stage_cnt.data_ptr())
+            self.LE, self._ts(self.ts_comb), self.post_descs.data_ptr(), self.tok_bytes,
+            self.scale_bytes, self._comb_input.data_ptr(), self.total.data_ptr(),
+            self.stage_cnt.data_ptr(), self.comb_chunk, self.num_qp)
         return self.out, None
 
 

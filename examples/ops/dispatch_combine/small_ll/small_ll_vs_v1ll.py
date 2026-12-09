@@ -57,11 +57,15 @@ def main():
     pos_map = mori_shmem_create_tensor((gpn * world * T,), torch.int32)
     comb_in = mori_shmem_create_tensor((max_recv, H), torch.bfloat16)
     ready_flag = mori_shmem_create_tensor((2,), torch.int64)
-    comb_send = mori_shmem_create_tensor((2, n_nodes, T, H), torch.float32)
-    comb_recv = mori_shmem_create_tensor((2, n_nodes, T, H), torch.float32)
-    comb_flag = mori_shmem_create_tensor((2 * n_nodes,), torch.int64)
+    ll_row, ll_comb = (row // 8 + 14) // 15 * 128, (H * 2 // 8 + 14) // 15 * 128
+    comb_send = mori_shmem_create_tensor((2, n_nodes, T, ll_comb), torch.uint8)
+    comb_recv = mori_shmem_create_tensor((2, n_nodes, T, ll_comb), torch.uint8)
+    comb_flag = mori_shmem_create_tensor((2 * n_nodes * T,), torch.int64)
+    rail_send_ll = mori_shmem_create_tensor((2, T, ll_row), torch.uint8)
+    rail_recv_ll = mori_shmem_create_tensor((2, n_nodes, T, ll_row), torch.uint8)
+    rail_sig = mori_shmem_create_tensor((2 * n_nodes * T,), torch.int64)
     for t in (send_tab, rail_recv, send_flag, rail_flag, pos_map, comb_in, ready_flag, comb_send,
-              comb_recv, comb_flag):
+              comb_recv, comb_flag, rail_send_ll, rail_recv_ll, rail_sig):
         t.zero_()
     out_x = torch.zeros((max_recv, H), dtype=torch.bfloat16, device="cuda")
     out_scales = torch.zeros(max_recv * 4, dtype=torch.uint8, device="cuda")  # bf16 rows carry no scales
@@ -72,7 +76,9 @@ def main():
     total = torch.zeros(1, dtype=torch.int32, device="cuda")
     disp_round = torch.zeros(2, dtype=torch.int32, device="cuda")
     out = torch.zeros((T, H), dtype=torch.bfloat16, device="cuda")
-    send_cnt = torch.zeros(2 * n_nodes, dtype=torch.int32, device="cuda")
+    send_cnt = torch.zeros(2 * n_nodes * T, dtype=torch.int32, device="cuda")
+    pack_cnt = torch.zeros(2, dtype=torch.int32, device="cuda")
+    unpack_cnt = torch.zeros(2 * n_nodes, dtype=torch.int32, device="cuda")
     comb_round = torch.zeros(2, dtype=torch.int32, device="cuda")
     post_descs = torch.zeros(world * 128, dtype=torch.uint8, device="cuda")
     row_list = torch.zeros(world * T, dtype=torch.int32, device="cuda")
@@ -148,7 +154,9 @@ def main():
                                out_src.data_ptr(), pos_map.data_ptr(), row_cnt.data_ptr(),
                                total.data_ptr(), disp_round.data_ptr(), n, rank, world, gpn, T, H * 2,
                                0, K, LE, 0, post_descs.data_ptr(), blocks_per_src(n),
-                               row_list.data_ptr(), row_ready.data_ptr(), 0, 0, 0, 0)
+                               row_list.data_ptr(), row_ready.data_ptr(), 0, 0, 0, 0, T, 1,
+                               pack_cnt.data_ptr(), rail_send_ll.data_ptr(), rail_recv_ll.data_ptr(),
+                               rail_sig.data_ptr(), unpack_cnt.data_ptr())
             torch.cuda.synchronize()
             st = int(total[0])
             s_rows = (out_x[:st].cpu(), out_ids[:st].cpu(), out_w[:st].cpu())
@@ -160,7 +168,8 @@ def main():
                                pos_map.data_ptr(), comb_in.data_ptr(), ready_flag.data_ptr(),
                                comb_send.data_ptr(), comb_recv.data_ptr(), comb_flag.data_ptr(),
                                out.data_ptr(), send_cnt.data_ptr(), comb_round.data_ptr(), rank,
-                               world, gpn, T, H, K, LE, 0, post_descs.data_ptr(), H * 2, 0, 0, 0, 0)
+                               world, gpn, T, H, K, LE, 0, post_descs.data_ptr(), H * 2, 0, 0, 0, 0,
+                               T, 1)
             torch.cuda.synchronize()
             s_final = out[:n].cpu().clone()
             refresh_descs()
