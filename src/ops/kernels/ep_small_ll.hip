@@ -839,7 +839,7 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, u
   // [tokens][scales][ids][weights]; skipped when inX == nullptr, i.e. the caller packed it), then
   // the same rows as LL lines tagged sendV into railSendLL, and posts those to every other node's
   // GPU on this rail on QP c % numQp. The signal WRITE (railSig) only keeps the QP's completion
-  // accounting going; the receiver polls the line tags. The last block to finish its chunks raises
+  // accounting going; the receiver polls the line tags. The last block to finish packing raises
   // sendFlag[p] for this node's readers.
   const int nChunks = nTok > 0 ? (nTok + chunk - 1) / chunk : 1;
   const uint64_t sendV = (uint64_t(r) << 32) | uint32_t(nTok);
@@ -881,6 +881,15 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, u
       if (nChunks == 1) {
         // One chunk, packed by this block: no counting.
         __hip_atomic_store(sendFlag + p, sendV, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      } else {
+        // This node's readers need the table packed, not posted: with several chunks the posts
+        // queue on the QPs and would hold them back by tens of us.
+        __threadfence();
+        if (atomicAdd(packCnt + p, 1u) == uint32_t(nChunks - 1)) {
+          packCnt[p] = 0;
+          __threadfence();
+          __hip_atomic_store(sendFlag + p, sendV, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
       }
       for (int m = 0; m < nNodes; m++) {
         if (m == myNode) continue;
@@ -892,15 +901,6 @@ SmallLLDispatchFlat(uint8_t* sendTab, uint8_t* railRecvLL, uint64_t* sendFlag, u
         descs[q * world + pe].doneIdx = d.doneIdx;
       }
       SMALL_LL_TS(2);
-      // After the posts: the RDMA hop, not this node's readers, is the critical path.
-      if (nChunks > 1) {
-        __threadfence();
-        if (atomicAdd(packCnt + p, 1u) == uint32_t(nChunks - 1)) {
-          packCnt[p] = 0;
-          __threadfence();
-          __hip_atomic_store(sendFlag + p, sendV, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        }
-      }
     }
   }
 

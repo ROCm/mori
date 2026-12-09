@@ -71,16 +71,18 @@ class SmallLLEpOp:
         # combine partials go over RDMA in chunks of *_chunk tokens, spread over num_qp of the shmem
         # QPs to each peer (MORI_NUM_QP_PER_PE, 4 by default, caps it); blocks_per_src overrides how
         # many dispatch blocks copy each source's rows (default: grows with the token count);
-        # combine_blocks is the combine grid, each block looping over its (node, token) items.
+        # combine_blocks is the combine grid (default by token count), each block looping over its
+        # (node, token) items.
         # Both kernels' blocks wait on each other's progress across GPUs, so keep each grid well
         # under the CU count: a block that is not resident stalls the whole round.
         env = os.environ.get
         self.disp_chunk = int(dispatch_chunk or env("MORI_SMALL_LL_DISPATCH_CHUNK", "8"))
-        self.comb_chunk = int(combine_chunk or env("MORI_SMALL_LL_COMBINE_CHUNK", "8"))
+        self.comb_chunk = int(combine_chunk or env("MORI_SMALL_LL_COMBINE_CHUNK", "16"))
         num_qp = int(num_qp or env("MORI_SMALL_LL_NUM_QP", "4"))
         bps = blocks_per_src or env("MORI_SMALL_LL_BLOCKS_PER_SRC")
         self.blocks_per_src = int(bps) if bps else None
-        self.comb_blocks = int(combine_blocks or env("MORI_SMALL_LL_COMBINE_BLOCKS", "64"))
+        cb = combine_blocks or env("MORI_SMALL_LL_COMBINE_BLOCKS")
+        self.comb_blocks = int(cb) if cb else None
         if self.disp_chunk < 1 or self.comb_chunk < 1 or not 1 <= num_qp <= _MAX_QP:
             raise ValueError(f"SmallLLEpOp needs chunks >= 1 and 1 <= num_qp <= {_MAX_QP}")
         row = self.tok_bytes + self.scale_bytes + self.K * 8
@@ -166,6 +168,10 @@ class SmallLLEpOp:
     def _ts(buf):
         return buf.data_ptr() if buf is not None else 0
 
+    def _combine_blocks(self, n):
+        # Swept on 2 x 8 MI355X, DSV3 shape: 64 up to 32 tokens, 32 above (16 and 128 lose).
+        return self.comb_blocks or (64 if n <= 32 else 32)
+
     def _blocks_per_src(self, n):
         if self.blocks_per_src:
             return self.blocks_per_src
@@ -212,7 +218,7 @@ class SmallLLEpOp:
         # The combine kernel stages this round's rows (total_recv of them) into comb_in itself.
         self._comb_input = input.to(torch.bfloat16).contiguous()
         self._comb.launch(
-            (min(self.n_nodes * self.T, self.comb_blocks),), (1024,), 0,
+            (min(self.n_nodes * self.T, self._combine_blocks(self._n)),), (1024,), 0,
             torch.cuda.current_stream().cuda_stream,
             self.send_tab.data_ptr(), self.rail_recv_ll.data_ptr(), self.send_flag.data_ptr(),
             self.pos_push.data_ptr(), self.comb_in.data_ptr(),
