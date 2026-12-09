@@ -11,7 +11,9 @@ from mori.umbp_sparse import SparseRefill, xio
 from mori.umbp_sparse.refill import PAGE
 
 
-@pytest.mark.parametrize("error", ["none", "stale", "transport"])
+@pytest.mark.parametrize(
+    "error", ["none", "stale", "transport", "timeout", "submit", "copy"]
+)
 def test_native_xio_checked_read_and_retirement(monkeypatch, error):
     state = SimpleNamespace(page=None, disk=None, closed=False, released=False)
     lbas = []
@@ -19,28 +21,35 @@ def test_native_xio_checked_read_and_retirement(monkeypatch, error):
     def publish(data):
         state.disk = data.clone().view(-1, PAGE)
         return SimpleNamespace(
-            first_lba=24, release=lambda: setattr(state, "released", True)
+            first_lba=24,
+            byte_length=data.numel(),
+            release=lambda: setattr(state, "released", True),
         )
 
     def submit(ctx, lba, count, write, slot, ops):
         assert (ctx, count, write, slot, ops) == (7, 8, 0, 0, 1)
         lbas.append(lba)
         state.page = state.disk[(lba - 24) // 8]
-        return 0
+        return -1 if error == "submit" else 0
 
     def copy(ctx, ptr, size, slot):
         src = torch.zeros(PAGE, dtype=torch.uint8) if error == "stale" else state.page
         ctypes.memmove(ptr, src.data_ptr(), size)
-        return 0
+        return -1 if error == "copy" else 0
 
     owner = SimpleNamespace(
-        queue=7, publish=publish, close=lambda: setattr(state, "closed", True)
+        queue=7,
+        publish=publish,
+        close=lambda: setattr(state, "closed", True),
+        try_quiesce=lambda: error != "timeout",
     )
     api = SimpleNamespace(
         rxio_lba_size=lambda _: 512,
         rxio_ns_capacity_lbas=lambda _: 100,
         rxio_submit=submit,
-        rxio_sync=lambda _: int(error == "transport"),
+        rxio_poll=lambda _: (
+            {"transport": -1, "timeout": 0}.get(error, 1) if lbas else 1
+        ),
         rxio_copy_from_gpu=copy,
     )
     monkeypatch.setattr(xio, "_bind", lambda _: api)
@@ -48,7 +57,9 @@ def test_native_xio_checked_read_and_retirement(monkeypatch, error):
     monkeypatch.setitem(
         sys.modules, "rxio_owner", SimpleNamespace(open=lambda _: owner)
     )
-    tier = xio.NativeXioTier("cpu", library="rxio", provider="rxio_owner:open")
+    tier = xio.NativeXioTier(
+        "cpu", library="rxio", provider="rxio_owner:open", timeout=0.01
+    )
     store = SparseRefill(tier, PAGE)
     host = torch.arange(1, 4).byte().view(-1, 1).expand(3, PAGE).contiguous()
     dst = torch.zeros_like(host)
@@ -62,7 +73,11 @@ def test_native_xio_checked_read_and_retirement(monkeypatch, error):
         if error == "none":
             assert lbas == [40, 24]
         store.release(0)
-        assert state.released == (error != "transport")
+        assert state.released == (error in ("none", "stale"))
     finally:
         store.close()
-    assert state.closed and state.released
+    if error == "timeout":
+        assert not state.closed and not state.released and tier in xio._quarantined
+        owner.try_quiesce = lambda: True
+        tier.close()
+    assert state.closed and state.released and tier not in xio._quarantined

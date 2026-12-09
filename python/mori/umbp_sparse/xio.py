@@ -5,6 +5,9 @@
 import ctypes
 import hashlib
 import importlib
+import logging
+import math
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
@@ -13,6 +16,7 @@ from .refill import PAGE
 
 # Keep faulted queues and leases alive if the external owner cannot quiesce DMA.
 _quarantined = []
+logger = logging.getLogger(__name__)
 
 
 def _bind(library):
@@ -32,7 +36,7 @@ def _bind(library):
                 ctypes.c_int,
             ],
         ),
-        "rxio_sync": (ctypes.c_int, [ptr]),
+        "rxio_poll": (ctypes.c_int, [ptr]),
         "rxio_copy_from_gpu": (ctypes.c_int, [ptr, ptr, ctypes.c_size_t, ctypes.c_int]),
     }
     for name, (result, args) in signatures.items():
@@ -50,7 +54,10 @@ class NativeXioTier:
     buffer back to the caller. Check every page against its sealed digest.
     """
 
-    def __init__(self, device, *, library, provider):
+    def __init__(self, device, *, library, provider, timeout=5.0):
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("XIO completion timeout must be positive and finite")
+        self.timeout = timeout
         self.api = _bind(library)
         module, name = provider.split(":")
         self.device = device
@@ -61,6 +68,9 @@ class NativeXioTier:
         try:
             if not self.queue:
                 raise ValueError("a provisioned XIO queue is required")
+            if self.api.rxio_poll(self.queue) != 1:
+                self.fault = True
+                raise OSError("the provisioned XIO queue must be idle")
             size = self.api.rxio_lba_size(self.queue)
             if size not in (512, 1024, 2048, PAGE):
                 raise ValueError("unsupported XIO logical block size")
@@ -70,7 +80,7 @@ class NativeXioTier:
                 max_workers=1, thread_name_prefix="umbp-xio"
             )
         except BaseException:
-            self.owner.close()
+            self._close_queue()
             raise
 
     def seal(self, data):
@@ -83,7 +93,10 @@ class NativeXioTier:
         # The owner uses its independent storage write path. Publication and
         # the reader use the same namespace and the owner's exclusive range.
         lease = self.owner.publish(data)
-        if not 0 <= lease.first_lba <= self.capacity - len(hashes) * self.lbas:
+        if (
+            lease.byte_length != len(raw)
+            or not 0 <= lease.first_lba <= self.capacity - len(hashes) * self.lbas
+        ):
             lease.release()
             raise ValueError("published XIO extent outside namespace")
         return _XioExtent(self, lease, hashes)
@@ -95,11 +108,18 @@ class NativeXioTier:
         with torch.cuda.device(self.device):
             for index, page in enumerate(pages):
                 lba = first_lba + page * self.lbas
-                if self.api.rxio_submit(
-                    self.queue, lba, self.lbas, 0, 0, 1
-                ) or self.api.rxio_sync(self.queue):
+                if self.api.rxio_submit(self.queue, lba, self.lbas, 0, 0, 1):
                     self.fault = True
-                    raise OSError("XIO submission or synchronization failed")
+                    raise OSError("XIO submission failed")
+                deadline = time.monotonic() + self.timeout
+                while True:
+                    status = self.api.rxio_poll(self.queue)
+                    if status == 1:
+                        break
+                    if status < 0 or time.monotonic() >= deadline:
+                        self.fault = True
+                        raise OSError("XIO completion error or timeout")
+                    time.sleep(0.0001)
                 if self.api.rxio_copy_from_gpu(
                     self.queue, result[index].data_ptr(), PAGE, 0
                 ):
@@ -114,11 +134,29 @@ class NativeXioTier:
 
     def close(self):
         self.worker.shutdown(wait=True)
+        self._close_queue()
+
+    def _close_queue(self):
+        if self.owner is None:
+            return
         try:
+            if self.fault:
+                quiesce = getattr(self.owner, "try_quiesce", None)
+                if quiesce is None or not quiesce():
+                    if self not in _quarantined:
+                        _quarantined.append(self)
+                    logger.error(
+                        "Retaining faulted XIO queue and extents until DMA is quiescent"
+                    )
+                    return
             self.owner.close()
         except BaseException:
-            _quarantined.append(self)
+            if self not in _quarantined:
+                _quarantined.append(self)
             raise
+        self.owner = None
+        if self in _quarantined:
+            _quarantined.remove(self)
         for lease in self.deferred:
             lease.release()
         self.deferred.clear()

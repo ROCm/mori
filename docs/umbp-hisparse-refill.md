@@ -139,13 +139,18 @@ and returns an owner of an exclusive initialized stateful queue (`queue`,
 the rxio_queue_ctx pointer from this same library). Provision at least one
 4 KiB slot, with single_size=4096. Its `publish(cpu_uint8_tensor)` writes
 and commits a padded immutable extent on that queue's namespace through
-the owner's independent storage path. The returned lease has `first_lba`
-in namespace logical blocks and `release()`. Its allocation stays valid
+the owner's independent storage path. The reference shim uses NSID 1.
+The writer must remain usable while XIO holds its queue. The returned
+lease has `first_lba` in namespace logical blocks, `byte_length`, and
+`release()`. Its allocation stays valid
 through outstanding reads and queue teardown. The owner's `close()`
-must quiesce the queue or raise and keep its registrations alive.
+must quiesce the queue or raise and keep its registrations alive. After
+a transport fault, a nonblocking `try_quiesce()` must first confirm DMA has
+stopped. Without that proof MORI retains the queue and leases in quarantine.
 
 Submit posts work to one worker that issues `rxio_submit`, calls
-`rxio_sync`, and copies slot zero to private CPU staging. Finish joins
+`rxio_poll` with a per-page timeout (default 5 seconds), and copies slot
+zero to private CPU staging. Finish joins
 that work. The upstream stateful kernel polls the completion phase and the
 shim reports HIP errors. MORI also validates each page against its SHA-256
 at publication before passing it to scatter. Account for both host copies
