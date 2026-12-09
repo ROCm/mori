@@ -96,7 +96,7 @@ InMemoryMasterMetadataStore::InMemoryMasterMetadataStore() : num_shards_(IndexSh
 
 size_t InMemoryMasterMetadataStore::ApplyAddOrRemoveLocked(
     Shard& shard, const std::string& node_id, const KvEvent& ev,
-    std::chrono::system_clock::time_point now) {
+    std::chrono::system_clock::time_point now, std::vector<ResidencyEvent>* sink) {
   if (ev.kind == KvEvent::Kind::ADD) {
     auto& entry = shard.entries[ev.key];
     if (entry.locations.empty()) {
@@ -117,20 +117,22 @@ size_t InMemoryMasterMetadataStore::ApplyAddOrRemoveLocked(
       return 0;
     }
     loc->size = ev.size;
+    CollectLocation(sink, ResidencyEvent::Kind::PUT, ResidencyEvent::Reason::HEARTBEAT, ev.key,
+                    *loc, now);
     return 1;
   }
   // REMOVE
   auto it = shard.entries.find(ev.key);
   if (it == shard.entries.end()) return 0;
   auto& locs = it->second.locations;
-  const size_t before = locs.size();
-  locs.erase(std::remove_if(locs.begin(), locs.end(),
-                            [&](const Location& l) {
-                              return l.node_id == node_id && l.tier == ev.tier &&
-                                     l.logical_tier == ev.logical_tier;
-                            }),
-             locs.end());
-  if (locs.size() == before) return 0;
+  auto loc_it = std::find_if(locs.begin(), locs.end(), [&](const Location& l) {
+    return l.node_id == node_id && l.tier == ev.tier && l.logical_tier == ev.logical_tier;
+  });
+  if (loc_it == locs.end()) return 0;
+  // Identities are unique within a key (FindOrInsertLocation), so one erase.
+  CollectLocation(sink, ResidencyEvent::Kind::EVICT, ResidencyEvent::Reason::HEARTBEAT, ev.key,
+                  *loc_it, now);
+  locs.erase(loc_it);
   // find(), not operator[]: don't grow an empty bucket for strangers.
   if (!HasLocationForNode(it->second.locations, node_id)) {
     auto rev_it = shard.node_to_keys.find(node_id);
@@ -143,8 +145,9 @@ size_t InMemoryMasterMetadataStore::ApplyAddOrRemoveLocked(
   return 1;
 }
 
-void InMemoryMasterMetadataStore::RemoveNodeLocationsLocked(Shard& shard,
-                                                            const std::string& node_id) {
+void InMemoryMasterMetadataStore::RemoveNodeLocationsLocked(
+    Shard& shard, const std::string& node_id,
+    std::vector<std::pair<std::string, Location>>* removed) {
   auto rev_it = shard.node_to_keys.find(node_id);
   if (rev_it == shard.node_to_keys.end()) return;
   auto keys = std::move(rev_it->second);
@@ -153,6 +156,11 @@ void InMemoryMasterMetadataStore::RemoveNodeLocationsLocked(Shard& shard,
     auto eit = shard.entries.find(key);
     if (eit == shard.entries.end()) continue;
     auto& locs = eit->second.locations;
+    if (removed != nullptr) {
+      for (const auto& l : locs) {
+        if (l.node_id == node_id) removed->emplace_back(key, l);
+      }
+    }
     locs.erase(std::remove_if(locs.begin(), locs.end(),
                               [&](const Location& l) { return l.node_id == node_id; }),
                locs.end());
@@ -177,6 +185,8 @@ size_t InMemoryMasterMetadataStore::ApplyEventsToShards(const std::string& node_
   std::sort(shard_order.begin(), shard_order.end());
 
   size_t mutated = 0;
+  const bool publish = events_.load(std::memory_order_acquire) != nullptr;
+  std::vector<ResidencyEvent> pending;
   for (size_t run_begin = 0; run_begin < shard_order.size();) {
     const size_t si = shard_order[run_begin].first;
     auto& sh = shard_at(si);
@@ -184,8 +194,9 @@ size_t InMemoryMasterMetadataStore::ApplyEventsToShards(const std::string& node_
     size_t run_end = run_begin;
     for (; run_end < shard_order.size() && shard_order[run_end].first == si; ++run_end) {
       const KvEvent& ev = events[shard_order[run_end].second];
-      mutated += ApplyAddOrRemoveLocked(sh, node_id, ev, now);
+      mutated += ApplyAddOrRemoveLocked(sh, node_id, ev, now, publish ? &pending : nullptr);
     }
+    FlushEvents(&pending);
     run_begin = run_end;
   }
   return mutated;
@@ -206,12 +217,15 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
   // NOT a global snapshot: full_sync is atomic within each shard (a single key
   // never tears), but a concurrent reader may observe some shards replaced and
   // others not — see the atomicity contract in master_metadata_store.h.
+  const bool publish = events_.load(std::memory_order_acquire) != nullptr;
+  std::vector<std::pair<std::string, Location>> removed;
   for (size_t si = 0; si < num_shards_; ++si) {
     auto& sh = shard_at(si);
     std::unique_lock lock(sh.mutex);
 
     // O(N_node_in_shard) clear via the shard-local reverse index.
-    RemoveNodeLocationsLocked(sh, node_id);
+    removed.clear();
+    RemoveNodeLocationsLocked(sh, node_id, publish ? &removed : nullptr);
 
     for (const KvEvent* ev : adds_by_shard[si]) {
       auto& entry = sh.entries[ev->key];
@@ -228,17 +242,170 @@ void InMemoryMasterMetadataStore::ReplaceNodeLocationsInShards(
       loc->size = ev->size;
       sh.node_to_keys[node_id].insert(ev->key);
     }
+    if (publish) {
+      std::vector<ResidencyEvent> pending;
+      PublishFullSyncDiffLocked(sh, node_id, adds_by_shard[si], removed, now, &pending);
+      FlushEvents(&pending);
+    }
   }
 }
 
-void InMemoryMasterMetadataStore::RemoveBlocksByNodeInShards(const std::string& node_id) {
+namespace {
+
+// A node's location of a key, by reference into data that outlives the diff
+// (the removed list, the full sync's events): no string is built per location.
+struct LocationId {
+  std::string_view key;
+  TierType tier;
+  std::string_view logical_tier;
+  bool operator==(const LocationId& o) const {
+    return tier == o.tier && key == o.key && logical_tier == o.logical_tier;
+  }
+};
+struct LocationIdHash {
+  size_t operator()(const LocationId& id) const {
+    size_t h = std::hash<std::string_view>{}(id.key);
+    h ^= std::hash<std::string_view>{}(id.logical_tier) + 0x9e3779b97f4a7c15ULL + (h << 6) +
+         (h >> 2);
+    return h ^ (static_cast<size_t>(id.tier) * 0x9e3779b97f4a7c15ULL);
+  }
+};
+
+}  // namespace
+
+void InMemoryMasterMetadataStore::PublishFullSyncDiffLocked(
+    const Shard& shard, const std::string& node_id, const std::vector<const KvEvent*>& adds,
+    const std::vector<std::pair<std::string, Location>>& removed,
+    std::chrono::system_clock::time_point now, std::vector<ResidencyEvent>* sink) {
+  // A full sync is a change only where the node's locations differ: what it
+  // had and no longer reports is evicted, what it reports anew (or with a new
+  // size) is put. Unchanged locations publish nothing. This runs under the
+  // shard lock, so it builds no string per location.
+  std::unordered_map<LocationId, size_t, LocationIdHash> before;  // -> index in `removed`
+  before.reserve(removed.size());
+  for (size_t i = 0; i < removed.size(); ++i) {
+    const auto& [key, loc] = removed[i];
+    before.emplace(LocationId{key, loc.tier, loc.logical_tier}, i);
+  }
+  std::vector<char> still_reported(removed.size(), 0);
+  std::unordered_set<LocationId, LocationIdHash> fresh;  // reported, not held before
+  std::vector<std::pair<const std::string*, const Location*>> puts;
+  for (const KvEvent* ev : adds) {
+    const LocationId id{ev->key, ev->tier, ev->logical_tier};
+    const auto old = before.find(id);
+    if (old != before.end()) {
+      if (still_reported[old->second]) continue;  // reported twice
+      still_reported[old->second] = 1;
+    } else if (!fresh.insert(id).second) {
+      continue;
+    }
+    auto entry = shard.entries.find(ev->key);
+    if (entry == shard.entries.end()) continue;
+    for (const auto& loc : entry->second.locations) {
+      if (loc.node_id != node_id || loc.tier != ev->tier || loc.logical_tier != ev->logical_tier) {
+        continue;
+      }
+      if (old == before.end() || removed[old->second].second.size != loc.size) {
+        puts.emplace_back(&entry->first, &loc);
+      }
+    }
+  }
+  for (size_t i = 0; i < removed.size(); ++i) {
+    if (!still_reported[i]) {
+      CollectLocation(sink, ResidencyEvent::Kind::EVICT, ResidencyEvent::Reason::FULL_SYNC,
+                      removed[i].first, removed[i].second, now);
+    }
+  }
+  for (const auto& [key, loc] : puts) {
+    CollectLocation(sink, ResidencyEvent::Kind::PUT, ResidencyEvent::Reason::FULL_SYNC, *key, *loc,
+                    now);
+  }
+}
+
+void InMemoryMasterMetadataStore::RemoveBlocksByNodeInShards(
+    const std::string& node_id, ResidencyEvent::Reason reason,
+    std::chrono::system_clock::time_point now) {
   // O(N_node_in_shard) per shard via the reverse index (not a full scan).
   // UnregisterClient/ExpireStaleClients hit this per dead node.
+  const bool publish = events_.load(std::memory_order_acquire) != nullptr;
+  std::vector<std::pair<std::string, Location>> removed;
   for (size_t si = 0; si < num_shards_; ++si) {
     auto& sh = shard_at(si);
     std::unique_lock lock(sh.mutex);
-    RemoveNodeLocationsLocked(sh, node_id);
+    removed.clear();
+    RemoveNodeLocationsLocked(sh, node_id, publish ? &removed : nullptr);
+    if (removed.empty()) continue;
+    std::vector<ResidencyEvent> pending;
+    pending.reserve(removed.size());
+    for (const auto& [key, loc] : removed) {
+      CollectLocation(&pending, ResidencyEvent::Kind::EVICT, reason, key, loc, now);
+    }
+    FlushEvents(&pending);
   }
+}
+
+void InMemoryMasterMetadataStore::FlushEvents(std::vector<ResidencyEvent>* sink) const {
+  if (sink->empty()) return;
+  ResidencyEventLog* log = events_.load(std::memory_order_acquire);
+  if (log == nullptr) {
+    sink->clear();
+    return;
+  }
+  log->AppendBatch(sink);
+}
+
+void InMemoryMasterMetadataStore::CollectLocation(std::vector<ResidencyEvent>* sink,
+                                                  ResidencyEvent::Kind kind,
+                                                  ResidencyEvent::Reason reason,
+                                                  const std::string& key, const Location& loc,
+                                                  std::chrono::system_clock::time_point now) {
+  if (sink == nullptr) return;
+  ResidencyEvent ev;
+  ev.kind = kind;
+  ev.reason = reason;
+  ev.key = key;
+  ev.node_id = loc.node_id;
+  ev.tier = loc.tier;
+  ev.logical_tier = loc.logical_tier;
+  ev.size = loc.size;
+  ev.time_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+  sink->push_back(std::move(ev));
+}
+
+void InMemoryMasterMetadataStore::PublishNodeLocked(
+    ResidencyEvent::Kind kind, ResidencyEvent::Reason reason, const ClientRecord& record,
+    std::chrono::system_clock::time_point now) const {
+  ResidencyEventLog* log = events_.load(std::memory_order_acquire);
+  if (log == nullptr) return;
+  ResidencyEvent ev;
+  ev.kind = kind;
+  ev.reason = reason;
+  ev.node_id = record.node_id;
+  ev.node_address = record.node_address;
+  ev.peer_address = record.peer_address;
+  ev.time_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+  log->Append(std::move(ev));
+}
+
+bool InMemoryMasterMetadataStore::ForEachLocation(
+    const std::function<void(const std::string& key, const Location& location)>& fn) const {
+  // One shard at a time under its shared lock, copied out, so `fn` (which may
+  // write to a slow network stream) never runs with a lock held.
+  std::vector<std::pair<std::string, Location>> batch;
+  for (size_t si = 0; si < num_shards_; ++si) {
+    batch.clear();
+    {
+      auto& sh = shard_at(si);
+      std::shared_lock lock(sh.mutex);
+      for (const auto& [key, entry] : sh.entries) {
+        for (const auto& loc : entry.locations) batch.emplace_back(key, loc);
+      }
+    }
+    for (const auto& [key, loc] : batch) fn(key, loc);
+  }
+  return true;
 }
 
 // =====================================================================
@@ -296,7 +463,8 @@ bool InMemoryMasterMetadataStore::RegisterClient(const ClientRegistration& regis
   record.last_applied_seq = 0;
   record.tags = registration.tags;
 
-  clients_[registration.node_id] = std::move(record);
+  auto& stored = clients_[registration.node_id] = std::move(record);
+  PublishNodeLocked(ResidencyEvent::Kind::NODE_UP, ResidencyEvent::Reason::REGISTERED, stored, now);
 
   std::string tags_str;
   for (const auto& t : registration.tags) {
@@ -318,12 +486,18 @@ void InMemoryMasterMetadataStore::UnregisterClient(const std::string& node_id) {
     std::unique_lock lock(meta_mutex_);
     auto it = clients_.find(node_id);
     if (it == clients_.end()) return;  // unknown node: nothing to cascade
+    // An EXPIRED row already announced its NODE_DOWN (and lost its locations).
+    if (it->second.status != ClientStatus::EXPIRED) {
+      PublishNodeLocked(ResidencyEvent::Kind::NODE_DOWN, ResidencyEvent::Reason::NODE_UNREGISTERED,
+                        it->second, std::chrono::system_clock::now());
+    }
     clients_.erase(it);
     RemoveExternalKvByNodeLocked(node_id);
   }
   // meta_mutex_ released (client existed, else we returned early): wipe its
   // block locations per-shard.
-  RemoveBlocksByNodeInShards(node_id);
+  RemoveBlocksByNodeInShards(node_id, ResidencyEvent::Reason::NODE_UNREGISTERED,
+                             std::chrono::system_clock::now());
   MORI_UMBP_INFO("[MetadataStore] Unregistered node: {}", node_id);
 }
 
@@ -367,8 +541,15 @@ HeartbeatResult InMemoryMasterMetadataStore::ApplyHeartbeat(
       return HeartbeatResult{HeartbeatResult::SEQ_GAP, record.last_applied_seq};
     }
 
+    // A full sync from an EXPIRED row revives it. Its NODE_DOWN went out at
+    // expiry, so announce it again before the PUTs that restore its locations.
+    const bool revived = record.status == ClientStatus::EXPIRED;
     record.last_heartbeat = now;
     record.status = ClientStatus::ALIVE;
+    if (revived) {
+      PublishNodeLocked(ResidencyEvent::Kind::NODE_UP, ResidencyEvent::Reason::FULL_SYNC, record,
+                        now);
+    }
     record.tier_capacities = caps;
     record.logical_tier_capacities = logical_caps;
     record.last_applied_seq = seq;
@@ -402,13 +583,18 @@ std::vector<std::string> InMemoryMasterMetadataStore::ExpireStaleClients(
         MORI_UMBP_WARN("[MetadataStore] Expiring stale client: {}", node_id);
         record.status = ClientStatus::EXPIRED;
         dead_nodes.push_back(node_id);
+        PublishNodeLocked(ResidencyEvent::Kind::NODE_DOWN, ResidencyEvent::Reason::NODE_EXPIRED,
+                          record, std::chrono::system_clock::now());
       }
     }
     for (const auto& dead_id : dead_nodes) RemoveExternalKvByNodeLocked(dead_id);
   }
 
   // meta_mutex_ released: clear each dead node's block locations per-shard.
-  for (const auto& dead_id : dead_nodes) RemoveBlocksByNodeInShards(dead_id);
+  for (const auto& dead_id : dead_nodes) {
+    RemoveBlocksByNodeInShards(dead_id, ResidencyEvent::Reason::NODE_EXPIRED,
+                               std::chrono::system_clock::now());
+  }
   return dead_nodes;
 }
 

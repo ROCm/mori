@@ -124,6 +124,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -134,6 +135,8 @@
 #include "umbp/distributed/types.h"
 
 namespace mori::umbp {
+
+class ResidencyEventLog;
 
 // =====================================================================
 // IMasterMetadataStore -- the single state interface for the master.
@@ -178,6 +181,22 @@ namespace mori::umbp {
 class IMasterMetadataStore {
  public:
   virtual ~IMasterMetadataStore() = default;
+
+  // Residency event stream (src/umbp/doc/residency-events.md). A backend that
+  // supports it appends every location change (PUT / EVICT) and node change
+  // (NODE_UP / NODE_DOWN) to `log` from then on, in the same critical section
+  // as the change, and returns true; nullptr detaches. The default returns
+  // false: the backend publishes nothing. Called at startup, before serving.
+  virtual bool SetResidencyEventLog(ResidencyEventLog* /*log*/) { return false; }
+
+  // Snapshot for the stream: calls `fn` once per current location. A backend
+  // may copy a part of the index under its lock and call `fn` outside it, so
+  // the snapshot is not atomic; residency-events.md explains why a consumer
+  // still converges. Returns false when the backend cannot enumerate.
+  virtual bool ForEachLocation(
+      const std::function<void(const std::string& key, const Location& location)>& /*fn*/) const {
+    return false;
+  }
 
   // ===================================================================
   // Cross-store write operations — each call is atomic.

@@ -72,6 +72,7 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    NUMA placement for a DRAM tier <umbp-numa-tier-placement>
    UALink fabric <umbp-ualink-fabric>
    KV indexer export <umbp-kv-indexer-export>
+   Residency event stream <umbp-residency-events>
    Monitoring <umbp-monitoring>
    PD disaggregation benchmark <MORI-UMBP-PD-BENCHMARK>
    Tier-management benchmark <UMBP-TIER-MANAGEMENT-BENCHMARK>

@@ -23,10 +23,14 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <list>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,6 +44,8 @@
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
 #include "umbp/distributed/master/master_metadata_store.h"
 #include "umbp/distributed/master/master_metrics.h"
+#include "umbp/distributed/master/residency_events.h"
+#include "umbp/distributed/master/residency_proto.h"
 #include "umbp/distributed/routing/router.h"
 #include "umbp_peer.grpc.pb.h"
 
@@ -120,6 +126,11 @@ int EvictKeyDeadlineMs() {
                            .count());
   return v;
 }
+
+// WatchResidency: how long an idle stream waits before re-checking for
+// cancellation, and how many events it copies out of the log per read.
+constexpr auto kResidencyWatchPoll = std::chrono::milliseconds(500);
+constexpr size_t kResidencyReadBatch = 1024;
 
 // Master-owned outbound stub pool.  EvictionManager calls into this to
 // ship EvictKey to peers; the pool keeps one stub per node_id and
@@ -213,6 +224,10 @@ MasterServerConfig MasterServerConfig::FromEnvironment() {
     affinity = Affinity::kLocal;
   }
   cfg.put_strategy = std::make_unique<ConfigurableRoutePutStrategy>(algo, affinity);
+  cfg.residency_event_buffer =
+      static_cast<size_t>(GetEnvUint64("UMBP_RESIDENCY_EVENT_BUFFER", cfg.residency_event_buffer));
+  cfg.residency_max_watchers = static_cast<size_t>(
+      GetEnvUint64("UMBP_RESIDENCY_MAX_WATCHERS", cfg.residency_max_watchers, /*min_allowed=*/1));
   return cfg;
 }
 
@@ -811,6 +826,157 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     return grpc::Status::OK;
   }
 
+  // -------- Residency event stream --------
+
+  grpc::Status WatchResidency(grpc::ServerContext* ctx,
+                              const ::umbp::WatchResidencyRequest* request,
+                              grpc::ServerWriter<::umbp::ResidencyEvent>* writer) override {
+    ResidencyEventLog* log = residency_log_;
+    if (log == nullptr) {
+      return grpc::Status(
+          grpc::StatusCode::FAILED_PRECONDITION,
+          residency_requested_
+              ? "residency events are not supported by this master's metadata backend"
+              : "residency events are off: start the master with "
+                "UMBP_RESIDENCY_EVENT_BUFFER=<events>");
+    }
+    ResidencyWatcher self;
+    self.ctx = ctx;
+    {
+      std::lock_guard<std::mutex> lock(watchers_mutex_);
+      if (watchers_.size() >= max_watchers_) {
+        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
+                            "already " + std::to_string(watchers_.size()) +
+                                " residency streams (UMBP_RESIDENCY_MAX_WATCHERS)");
+      }
+      watchers_.push_back(&self);
+    }
+    // Leaves the list on every return, before `self` goes out of scope.
+    struct Leave {
+      UMBPMasterServiceImpl* service;
+      ResidencyWatcher* watcher;
+      ~Leave() {
+        std::lock_guard<std::mutex> lock(service->watchers_mutex_);
+        service->watchers_.remove(watcher);
+      }
+    } leave{this, &self};
+    const auto write = [&](const ::umbp::ResidencyEvent& ev) {
+      if (!writer->Write(ev)) return false;
+      self.written.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    };
+
+    const uint64_t epoch = log->Epoch();
+    uint64_t cursor = 0;
+    if (request->snapshot()) {
+      // Live events resume after the seq taken BEFORE the state is read, so
+      // every change racing the snapshot is replayed too; events are absolute,
+      // so replaying one the snapshot already reflects is harmless.
+      cursor = log->LastSeq();
+      self.cursor.store(cursor, std::memory_order_relaxed);
+      const SnapshotResult result = WriteResidencySnapshot(store_, epoch, write);
+      if (result == SnapshotResult::UNSUPPORTED) {
+        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
+                            "this master's metadata backend cannot enumerate its locations "
+                            "for a snapshot");
+      }
+      if (result == SnapshotResult::CONSUMER_GONE) return grpc::Status::OK;
+      ::umbp::ResidencyEvent end;
+      end.set_kind(::umbp::ResidencyEvent::SNAPSHOT_END);
+      end.set_reason(::umbp::ResidencyEvent::REASON_SNAPSHOT);
+      end.set_seq(cursor);
+      end.set_epoch(epoch);
+      if (!write(end)) return grpc::Status::OK;
+    } else if (request->after_seq() == 0 && request->epoch() == 0) {
+      cursor = log->LastSeq();
+    } else {
+      // A resume. after_seq 0 with an epoch is valid: the consumer's snapshot
+      // came from an empty log, so it needs every event since.
+      if (request->epoch() == 0) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            "after_seq needs the epoch of the stream it came from");
+      }
+      if (request->epoch() != epoch) {
+        return grpc::Status(grpc::StatusCode::OUT_OF_RANGE,
+                            "epoch " + std::to_string(request->epoch()) +
+                                " is not this master's event log (epoch " + std::to_string(epoch) +
+                                "): it restarted; resubscribe with snapshot");
+      }
+      cursor = request->after_seq();
+    }
+    self.cursor.store(cursor, std::memory_order_relaxed);
+
+    std::vector<ResidencyEventPtr> batch;
+    // Until the stream first catches up, a snapshot's replay is still pending:
+    // losing it then means the buffer is smaller than the changes made while
+    // the snapshot streams, and every retry will lose it again.
+    bool replaying_snapshot = request->snapshot();
+    while (!ctx->IsCancelled()) {
+      batch.clear();
+      switch (log->ReadAfter(cursor, kResidencyReadBatch, &batch)) {
+        case ResidencyEventLog::ReadStatus::TRUNCATED:
+          return grpc::Status(
+              grpc::StatusCode::OUT_OF_RANGE,
+              "events after seq " + std::to_string(cursor) +
+                  " were dropped (the master keeps the last " + std::to_string(log->Capacity()) +
+                  (replaying_snapshot
+                       ? ") while the snapshot was streaming; a retry will likely fail the same "
+                         "way unless UMBP_RESIDENCY_EVENT_BUFFER holds every change made during "
+                         "one snapshot"
+                       : "); resubscribe with snapshot"));
+        case ResidencyEventLog::ReadStatus::AHEAD:
+          // Same epoch (checked above), so not a restart: this log never
+          // reached that seq.
+          return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                              "after_seq " + std::to_string(cursor) +
+                                  " is past the end of this log (last seq " +
+                                  std::to_string(log->LastSeq()) + ")");
+        case ResidencyEventLog::ReadStatus::OK:
+          break;
+      }
+      for (const auto& ev : batch) {
+        if (!write(ResidencyEventToProto(*ev, epoch))) return grpc::Status::OK;
+        cursor = ev->seq;
+        self.cursor.store(cursor, std::memory_order_relaxed);
+      }
+      if (batch.empty()) replaying_snapshot = false;
+      if (batch.empty() && !log->WaitAfter(cursor, kResidencyWatchPoll) && log->Closed()) {
+        return grpc::Status(grpc::StatusCode::UNAVAILABLE, "master is shutting down");
+      }
+    }
+    return grpc::Status::OK;
+  }
+
+  // `requested`: UMBP_RESIDENCY_EVENT_BUFFER asked for the stream (with a null
+  // `log`, the metadata backend could not provide it).
+  void SetResidencyLog(ResidencyEventLog* log, bool requested, size_t max_watchers) {
+    residency_log_ = log;
+    residency_requested_ = requested;
+    max_watchers_ = std::max<size_t>(1, max_watchers);
+  }
+
+  // For the reaper: ends each stream that needs an event the log already
+  // dropped and has written nothing since the previous call. Such a stream is
+  // almost surely blocked writing to a consumer that stopped reading, holding
+  // its handler thread and slot for good; a consumer that is still there gets
+  // CANCELLED and resubscribes. One that is behind but still writing (a slow
+  // snapshot) is left to finish and report the overrun itself.
+  void EndStuckWatchers() {
+    ResidencyEventLog* log = residency_log_;
+    if (log == nullptr) return;
+    const uint64_t first = log->FirstSeq();
+    std::lock_guard<std::mutex> lock(watchers_mutex_);
+    for (ResidencyWatcher* w : watchers_) {
+      const uint64_t written = w->written.load(std::memory_order_relaxed);
+      if (w->cursor.load(std::memory_order_relaxed) + 1 < first && written == w->checked_written) {
+        MORI_UMBP_WARN("[Master] Ending a residency stream stuck behind the log ({})",
+                       w->ctx->peer());
+        w->ctx->TryCancel();
+      }
+      w->checked_written = written;
+    }
+  }
+
   void SetMetrics(mori::metrics::MetricsServer* metrics) { metrics_ = metrics; }
   void SetEvictionManager(EvictionManager* eviction_manager) {
     eviction_manager_ = eviction_manager;
@@ -894,6 +1060,18 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   ClientRegistryConfig config_;
   mori::metrics::MetricsServer* metrics_ = nullptr;
   EvictionManager* eviction_manager_ = nullptr;  // non-owning; set before Run()
+  ResidencyEventLog* residency_log_ = nullptr;   // non-owning; null = stream off
+  bool residency_requested_ = false;
+  // WatchResidency streams being served: for the cap, and for EndStuckWatchers.
+  struct ResidencyWatcher {
+    grpc::ServerContext* ctx = nullptr;
+    std::atomic<uint64_t> cursor{0};        // the seq it resumes after
+    std::atomic<uint64_t> written{0};       // events written so far
+    uint64_t checked_written = UINT64_MAX;  // `written` at the previous check
+  };
+  std::mutex watchers_mutex_;
+  std::list<ResidencyWatcher*> watchers_;
+  size_t max_watchers_ = 1;
 };
 
 // ---------------------------------------------------------------------------
@@ -911,6 +1089,22 @@ MasterServer::MasterServer(MasterServerConfig config)
                                                           std::move(config_.evict_strategy))) {
   router_.SetLeaseDuration(config_.eviction_config.lease_duration);
   service_->SetEvictionManager(eviction_manager_.get());
+
+  if (config_.residency_event_buffer > 0) {
+    residency_log_ = std::make_unique<ResidencyEventLog>(config_.residency_event_buffer);
+    if (store_->SetResidencyEventLog(residency_log_.get())) {
+      service_->SetResidencyLog(residency_log_.get(), /*requested=*/true,
+                                config_.residency_max_watchers);
+      MORI_UMBP_INFO("[Master] Residency event stream on (keeps the last {} events, epoch {})",
+                     residency_log_->Capacity(), residency_log_->Epoch());
+    } else {
+      MORI_UMBP_WARN(
+          "[Master] UMBP_RESIDENCY_EVENT_BUFFER is set, but this metadata backend does not "
+          "publish residency events; the stream stays off");
+      residency_log_.reset();
+      service_->SetResidencyLog(nullptr, /*requested=*/true, config_.residency_max_watchers);
+    }
+  }
 }
 
 MasterServer::~MasterServer() {
@@ -967,6 +1161,8 @@ void MasterServer::Run() {
 
 void MasterServer::Shutdown() {
   if (eviction_manager_) eviction_manager_->Stop();
+  // Ends every WatchResidency stream, so server shutdown need not wait them out.
+  if (residency_log_) residency_log_->Close();
   if (server_) {
     const auto deadline = std::chrono::system_clock::now() + GrpcShutdownDeadline();
     MORI_UMBP_INFO("[Master] Shutting down");
@@ -1044,6 +1240,7 @@ void MasterServer::ReaperLoop() {
                           [this] { return !reaper_running_.load(); });
     }
     if (!reaper_running_) break;
+    service_->EndStuckWatchers();
 
     const auto cutoff = std::chrono::system_clock::now() - expiry;
     auto expired = store_->ExpireStaleClients(cutoff);

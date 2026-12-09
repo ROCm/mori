@@ -52,6 +52,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -61,9 +62,11 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "umbp/distributed/master/master_metadata_store.h"
+#include "umbp/distributed/master/residency_events.h"
 #include "umbp/distributed/types.h"
 
 namespace mori::umbp {
@@ -78,6 +81,13 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
 
   InMemoryMasterMetadataStore(const InMemoryMasterMetadataStore&) = delete;
   InMemoryMasterMetadataStore& operator=(const InMemoryMasterMetadataStore&) = delete;
+
+  bool SetResidencyEventLog(ResidencyEventLog* log) override {
+    events_.store(log, std::memory_order_release);
+    return true;
+  }
+  bool ForEachLocation(const std::function<void(const std::string& key, const Location& location)>&
+                           fn) const override;
 
   // --- Cross-store writes ---
   bool RegisterClient(const ClientRegistration& registration,
@@ -203,22 +213,49 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
                              std::chrono::system_clock::time_point now);
   void ReplaceNodeLocationsInShards(const std::string& node_id, const std::vector<KvEvent>& adds,
                                     std::chrono::system_clock::time_point now);
-  void RemoveBlocksByNodeInShards(const std::string& node_id);
+  void RemoveBlocksByNodeInShards(const std::string& node_id, ResidencyEvent::Reason reason,
+                                  std::chrono::system_clock::time_point now);
+
+  // Residency events for location changes are collected per locked section
+  // into `sink` (no-op when null) and appended with one FlushEvents call,
+  // still under the shard lock that ordered the changes. Batching takes the
+  // log's mutex once per section rather than once per event; heartbeats on
+  // different shards still meet on it, which is most of what a turned-on
+  // stream costs them.
+  static void CollectLocation(std::vector<ResidencyEvent>* sink, ResidencyEvent::Kind kind,
+                              ResidencyEvent::Reason reason, const std::string& key,
+                              const Location& loc, std::chrono::system_clock::time_point now);
+  void FlushEvents(std::vector<ResidencyEvent>* sink) const;
 
   // --- Single-shard block helpers (caller MUST hold that shard's unique lock).
   // Static members so they can name the private Shard / BlockEntry types. ---
   // Apply one ADD/REMOVE to a shard; returns 1 iff a location was mutated (a
   // duplicate ADD is an idempotent no-op that does NOT count).
+  // `sink` (null when the stream is off) collects the residency events.
   static size_t ApplyAddOrRemoveLocked(Shard& shard, const std::string& node_id, const KvEvent& ev,
-                                       std::chrono::system_clock::time_point now);
+                                       std::chrono::system_clock::time_point now,
+                                       std::vector<ResidencyEvent>* sink);
   // Drop every location owned by node_id in one shard, driven by the shard-local
   // reverse index (O(node's keys in this shard), not a full scan).
-  static void RemoveNodeLocationsLocked(Shard& shard, const std::string& node_id);
+  // When `removed` is set, appends each dropped (key, location) to it.
+  static void RemoveNodeLocationsLocked(
+      Shard& shard, const std::string& node_id,
+      std::vector<std::pair<std::string, Location>>* removed = nullptr);
+  // Right after replacing the node's locations in `shard`: collects what the
+  // full sync changed there into `sink`.
+  static void PublishFullSyncDiffLocked(
+      const Shard& shard, const std::string& node_id, const std::vector<const KvEvent*>& adds,
+      const std::vector<std::pair<std::string, Location>>& removed,
+      std::chrono::system_clock::time_point now, std::vector<ResidencyEvent>* sink);
 
   // --- Meta-domain locked helpers (caller MUST hold meta_mutex_'s unique lock
   // for the mutators, shared for IsClientAliveLocked) ---
   void RemoveExternalKvByNodeLocked(const std::string& node_id);
   bool IsClientAliveLocked(const std::string& node_id) const;
+  // Appends a NODE_UP / NODE_DOWN for `record` to the residency log, if any.
+  void PublishNodeLocked(ResidencyEvent::Kind kind, ResidencyEvent::Reason reason,
+                         const ClientRecord& record,
+                         std::chrono::system_clock::time_point now) const;
 
   // Meta domain: client records + external-kv locations + per-hash hit counts.
   mutable std::shared_mutex meta_mutex_;
@@ -233,6 +270,9 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
 
   // Per-hash hit counts (from ExternalKvHitIndex).
   std::unordered_map<std::string, HitEntry> external_kv_hits_;
+
+  // Residency event log, or null when the stream is off.
+  std::atomic<ResidencyEventLog*> events_{nullptr};
 
   // Block domain: key-hashed shards, each independently locked.
   const size_t num_shards_;

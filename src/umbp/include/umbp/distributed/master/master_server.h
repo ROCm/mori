@@ -37,6 +37,7 @@
 #include "umbp/distributed/master/eviction_manager.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
 #include "umbp/distributed/master/master_metadata_store.h"
+#include "umbp/distributed/master/residency_events.h"
 #include "umbp/distributed/routing/route_get_strategy.h"
 #include "umbp/distributed/routing/route_put_strategy.h"
 #include "umbp/distributed/routing/router.h"
@@ -65,8 +66,14 @@ class MasterServer {
     return store_ ? store_->GetClient(node_id) : std::nullopt;
   }
 
+  // The residency event log, or null when the stream is off. For tests.
+  const ResidencyEventLog* GetResidencyEventLog() const { return residency_log_.get(); }
+
  private:
   MasterServerConfig config_;
+  // Residency event log (null when the stream is off). Declared before store_
+  // so it outlives the store, which holds a pointer to it.
+  std::unique_ptr<ResidencyEventLog> residency_log_;
   // Single owner of all master metadata state (block locations, client
   // records, external-KV locations, hit counts).  Declared before router_ and
   // service_ so it outlives the references they hold.

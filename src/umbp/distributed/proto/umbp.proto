@@ -388,6 +388,59 @@ message GetExternalKvHitCountsResponse {
 
 
 // ============================================================
+//  Residency event stream (src/umbp/doc/residency-events.md)
+// ============================================================
+
+// One change to the master's view of where keys live, or a node joining or
+// leaving. A location is (key, node_id, tier, logical_tier): PUT says it is
+// resident, EVICT that it is not. Events are absolute, not deltas, so
+// replaying one twice is harmless; per location, the last event wins.
+message ResidencyEvent {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    PUT              = 1;
+    EVICT            = 2;
+    NODE_UP          = 3;  // node_id registered: node_address, peer_address set
+    NODE_DOWN        = 4;  // node_id left; EVICTs for its locations follow
+    SNAPSHOT_END     = 5;  // the snapshot is complete; seq = where live events resume
+  }
+  enum Reason {
+    REASON_UNSPECIFIED       = 0;
+    REASON_HEARTBEAT         = 1;  // a heartbeat ADD / REMOVE
+    REASON_FULL_SYNC         = 2;  // a full-sync heartbeat replaced the node's set
+    REASON_NODE_UNREGISTERED = 3;
+    REASON_NODE_EXPIRED      = 4;  // missed heartbeats
+    REASON_SNAPSHOT          = 5;  // current state at subscription
+    REASON_REGISTERED        = 6;
+  }
+  uint64   seq          = 1;   // 0 on snapshot entries
+  Kind     kind         = 2;
+  Reason   reason       = 3;
+  string   key          = 4;   // the physical key, as stored
+  string   node_id      = 5;   // the storage node that holds / held it
+  TierType tier         = 6;   // physical tier of this copy
+  string   logical_tier = 7;   // the node's named tier; "" without a tier policy
+  uint64   size         = 8;   // bytes (PUT, EVICT)
+  string   node_address = 9;   // NODE_UP, NODE_DOWN
+  string   peer_address = 10;  // NODE_UP, NODE_DOWN: the node's peer service
+  int64    time_ms      = 11;  // Unix epoch ms the master applied the change
+  uint64   epoch        = 12;  // the event log's id (changes when the master restarts)
+}
+
+message WatchResidencyRequest {
+  // With `epoch`: resume after this seq (0 included: every event kept); the
+  // stream ends with OUT_OF_RANGE if those events are no longer kept or
+  // `epoch` names another log, and INVALID_ARGUMENT if the seq is past the end
+  // of this log. Without `epoch`, only 0 is valid: live events from now on (a
+  // nonzero after_seq without epoch is INVALID_ARGUMENT).
+  uint64 after_seq = 1;
+  uint64 epoch     = 2;  // the epoch of the event (or SNAPSHOT_END) after_seq came from
+  // Start with the current state: NODE_UP / PUT entries (reason SNAPSHOT,
+  // seq 0), then SNAPSHOT_END, then live events. Ignores after_seq.
+  bool   snapshot  = 3;
+}
+
+// ============================================================
 //  Service
 // ============================================================
 
@@ -426,4 +479,8 @@ service UMBPMaster {
 
   // Client-side metrics reporting
   rpc ReportMetrics(ReportMetricsRequest) returns (ReportMetricsResponse);
+
+  // Residency event stream. Off unless the master runs with
+  // UMBP_RESIDENCY_EVENT_BUFFER > 0 (FAILED_PRECONDITION otherwise).
+  rpc WatchResidency(WatchResidencyRequest) returns (stream ResidencyEvent);
 }

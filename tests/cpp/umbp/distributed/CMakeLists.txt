@@ -147,6 +147,36 @@ add_test(NAME umbp_tags
 add_test(NAME umbp_tags_real_master
          COMMAND test_umbp_tags --gtest_filter=RealMasterServerTagsTest.*)
 
+# Residency event stream: the event log, what the store publishes, snapshot +
+# replay convergence, and WatchResidency on a real master.
+add_executable(test_umbp_residency_events test_residency_events.cpp)
+# ResidencyWatchToolTest runs the watcher binary: build it with the test.
+add_dependencies(test_umbp_residency_events umbp_residency_watch)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_umbp_residency_events PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_umbp_residency_events PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                                     ${_TEST_GRPCPP_LIB} gtest_main)
+# WatchResidencyTest stands up a real MasterServer: integration tier below.
+add_test(NAME umbp_residency_events
+         COMMAND test_umbp_residency_events --gtest_filter=-WatchResidencyTest.*)
+add_test(NAME umbp_residency_events_real_master
+         COMMAND test_umbp_residency_events --gtest_filter=WatchResidencyTest.*)
+# ResidencyWatchToolTest runs umbp_residency_watch. Its RPATH is $ORIGIN, so in
+# the build tree it needs the directories of the libraries it loads.
+set(_RESIDENCY_WATCH_LIBS
+    "$<TARGET_FILE_DIR:mori_io>:$<TARGET_FILE_DIR:mori_application>:$<TARGET_FILE_DIR:mori_metrics>")
+if(DEFINED ENV{LD_LIBRARY_PATH} AND NOT "$ENV{LD_LIBRARY_PATH}" STREQUAL "")
+  string(APPEND _RESIDENCY_WATCH_LIBS ":$ENV{LD_LIBRARY_PATH}")
+endif()
+set_tests_properties(
+  umbp_residency_events
+  PROPERTIES
+    ENVIRONMENT
+    "UMBP_RESIDENCY_WATCH_BIN=$<TARGET_FILE:umbp_residency_watch>;LD_LIBRARY_PATH=${_RESIDENCY_WATCH_LIBS}"
+)
+
 # --------------------------------------------------------------------------
 # Unit tests (pure logic; no gRPC / RDMA).  Linked against umbp_common only.
 # --------------------------------------------------------------------------
@@ -395,6 +425,7 @@ set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
                      umbp_medium_selection umbp_tier_benchmark
                      umbp_client_metrics_pool_bytes umbp_tags_real_master
                      umbp_pool_client_ranges umbp_ssd_ranged_io
+                     umbp_residency_events_real_master
                      PROPERTIES
                        LABELS "integration"
                        ENVIRONMENT

@@ -415,6 +415,7 @@ add_library(
   distributed/benchmark/workload_trace.cpp
   distributed/benchmark/workload_trace_recorder.cpp
   distributed/master/in_memory_master_metadata_store.cpp
+  distributed/master/residency_events.cpp
   distributed/master/master_server.cpp
   distributed/master/master_client.cpp
   distributed/master/rpc_latency_timer.cpp
@@ -600,6 +601,19 @@ target_link_libraries(umbp_master PRIVATE umbp_common ${_PROTOBUF_LIBS}
 set_target_properties(umbp_master PROPERTIES BUILD_RPATH "$ORIGIN;${ROCM_PATH}/lib"
                                              INSTALL_RPATH "$ORIGIN;${ROCM_PATH}/lib"
                                              BUILD_WITH_INSTALL_RPATH TRUE)
+
+# ---------- Residency event stream consumer (example) -------------------------
+
+add_executable(umbp_residency_watch distributed/bin/residency_watch_main.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(umbp_residency_watch PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(umbp_residency_watch PRIVATE umbp_common ${_PROTOBUF_LIBS}
+                                                   ${_GRPCPP_LIB})
+set_target_properties(
+  umbp_residency_watch
+  PROPERTIES BUILD_RPATH "$ORIGIN;${ROCM_PATH}/lib" INSTALL_RPATH
+             "$ORIGIN;${ROCM_PATH}/lib" BUILD_WITH_INSTALL_RPATH TRUE)
 
 # ---------- Client executable -------------------------------------------------
 

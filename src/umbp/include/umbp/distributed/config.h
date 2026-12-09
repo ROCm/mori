@@ -134,6 +134,15 @@ struct MasterServerConfig {
   std::string route_put_algo = "most_available";
   std::string route_put_affinity = "none";
 
+  // Residency event stream (residency-events.md): how many recent events the
+  // master keeps for WatchResidency consumers. 0 turns the stream off.
+  // FromEnvironment() reads UMBP_RESIDENCY_EVENT_BUFFER.
+  size_t residency_event_buffer = 0;
+  // At most this many WatchResidency streams at once (each holds a handler
+  // thread); one more is refused with RESOURCE_EXHAUSTED. FromEnvironment()
+  // reads UMBP_RESIDENCY_MAX_WATCHERS.
+  size_t residency_max_watchers = 16;
+
   // Composes ClientRegistryConfig::FromEnvironment() and
   // EvictionConfig::FromEnvironment().  listen_address is NOT read from env
   // here; callers (e.g. bin/master_main.cpp) apply argv overrides after
