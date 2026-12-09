@@ -2463,6 +2463,46 @@ void CaseXgmiVisibleDeviceRegression() {
                                   status.Message() + "'");
 }
 
+// The same engine key and memory id with another IPC handle is another process's memory (a
+// peer restarted without being deregistered); a session cached for the old one must not be
+// used for it.
+void CaseXgmiRefusesAnotherIpcHandleForACachedSession() {
+  if (GetGpuCount() < 2) throw TestSkip("requires at least 2 GPUs");
+  IOEngineConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  auto engineA = std::make_unique<IOEngine>("xgmi_handle_A", cfg);
+  auto engineB = std::make_unique<IOEngine>("xgmi_handle_B", cfg);
+  XgmiBackendConfig xgmiCfg{};
+  engineA->CreateBackend(BackendType::XGMI, xgmiCfg);
+  engineB->CreateBackend(BackendType::XGMI, xgmiCfg);
+  engineA->RegisterRemoteEngine(engineB->GetEngineDesc());
+  engineB->RegisterRemoteEngine(engineA->GetEngineDesc());
+
+  constexpr size_t kSize = 64 * 1024;
+  auto src = RegisterGpuMemory(engineA.get(), kSize, 0);
+  auto dst = RegisterGpuMemory(engineB.get(), kSize, 1);
+  auto other = RegisterGpuMemory(engineB.get(), kSize, 1);
+  auto write = [&](const MemoryDesc& remote, TransferStatus* status) {
+    engineA->Write(src.desc, 0, remote, 0, kSize, status, engineA->AllocateTransferUniqueId());
+    std::string err;
+    Require(WaitTransferDone(status, 5000, &err), "xgmi write timeout: " + err);
+  };
+
+  TransferStatus first;
+  write(dst.desc, &first);
+  Require(first.Succeeded(), "xgmi write failed: " + first.Message());
+
+  MemoryDesc restarted = dst.desc;
+  restarted.ipcHandle = other.desc.ipcHandle;
+  Require(restarted.ipcHandle != dst.desc.ipcHandle, "two allocations share an IPC handle");
+  TransferStatus second;
+  write(restarted, &second);
+  Require(second.Failed(),
+          "a write to memory with another IPC handle than its cached session's must fail, got "
+          "code=" + std::to_string(second.CodeUint32()));
+}
+
 void CaseXgmiCrossEngineIpc() {
   // Tests cross-engine XGMI IPC: two IOEngines in the same process exchange
   // data between GPU 0 and GPU 1 using IPC handles.
@@ -2970,6 +3010,8 @@ int main(int argc, char* argv[]) {
       {"is_ipc_handle_empty", CaseIsIpcHandleEmpty},
       {"xgmi_visible_device_regression", CaseXgmiVisibleDeviceRegression},
       {"xgmi_cross_engine_ipc", CaseXgmiCrossEngineIpc},
+      {"xgmi_refuses_another_ipc_handle_for_a_cached_session",
+       CaseXgmiRefusesAnotherIpcHandleForACachedSession},
       {"xgmi_hidden_device_split_visibility", CaseXgmiHiddenDeviceSplitVisibility},
       {"xgmi_hidden_device_export_from_nonzero_device",
        CaseXgmiHiddenDeviceExportFromNonZeroDevice},
