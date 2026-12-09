@@ -896,26 +896,11 @@ class PoolClient {
   // (so it never holds an arena lease or an unfinished episode of its own while
   // waiting), and then reads the key again, locally if the leader's commit
   // landed.
-  //
-  // Under ranged_locality = off the leader commits nothing.  Its slot is left
-  // pending instead -- unpublished, and out of eviction's reach -- and the
-  // joiners copy from it.  Whoever drops the last reference aborts it: the
-  // leader holds one until it finishes the episode, each joiner one until it
-  // has copied or given up.
   struct RemoteFetchEpisode {
     std::mutex mutex;
     std::condition_variable cv;
     bool done = false;
-    int refs = 1;
-    bool shared = false;  // the fields below hold the object for the joiners
-    MediumBackend* backend = nullptr;
-    TransferRef slot_ref;
-    uint64_t slot_offset = 0;
-    uint64_t slot_id = 0;
-    size_t object_size = 0;
   };
-  // Drops one reference to `episode`, aborting its shared slot if it was the last.
-  void ReleaseEpisodeRef(RemoteFetchEpisode& episode);
   using LedEpisodes = std::vector<std::pair<std::string, std::shared_ptr<RemoteFetchEpisode>>>;
   // Caller key indices a BatchGetRanges call left for ServeRangedFollowers,
   // with the episode each waits on (null: already local, nothing to wait for).
@@ -928,7 +913,6 @@ class PoolClient {
     std::atomic<uint64_t> joined{0};
     std::atomic<uint64_t> already_local{0};
     std::atomic<uint64_t> served_local{0};
-    std::atomic<uint64_t> served_shared{0};
     std::atomic<uint64_t> refetched{0};
     std::atomic<uint64_t> timed_out{0};
   };
@@ -1158,12 +1142,9 @@ class PoolClient {
   // are all slot-served never reaches that loop -- and that is exactly the
   // shape this path exists to make fast, so leaving it out would blank the
   // bandwidth metric precisely where it matters.
-  //
-  // Under ranged_locality = off only the units this call leads (`led`) take a
-  // slot, and the slot is handed to their episode instead of being committed.
   std::vector<RangeFetchUnit> ServeWholeObjectUnitsFromMedium(
       const std::vector<std::string>& keys, std::vector<RangeFetchUnit> units,
-      const LedEpisodes& led, std::unordered_map<size_t, bool>* unit_ok, double* remote_bytes);
+      std::unordered_map<size_t, bool>* unit_ok, double* remote_bytes);
 
   // `followers` null disables single-flight for the call (the follower re-read).
   std::vector<bool> BatchGetRangesImpl(const std::vector<std::string>& keys,

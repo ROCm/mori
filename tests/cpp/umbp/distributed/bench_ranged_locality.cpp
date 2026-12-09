@@ -236,14 +236,14 @@ void PrintStats(const char* prefix, PoolClient* node) {
       "%s\"remote_whole\":%llu,\"remote_whole_bytes\":%llu,\"remote_partial\":%llu,"
       "\"remote_partial_bytes\":%llu,\"copied\":%llu,\"prefetch_queued\":%llu,"
       "\"prefetch_pulled\":%llu,\"prefetch_pulled_bytes\":%llu,\"sf_lead\":%llu,"
-      "\"sf_joined\":%llu,\"sf_shared\":%llu,\"sf_local\":%llu,\"sf_refetched\":%llu",
+      "\"sf_joined\":%llu,\"sf_local\":%llu,\"sf_refetched\":%llu",
       prefix, (unsigned long long)r.remote_whole, (unsigned long long)r.remote_whole_bytes,
       (unsigned long long)r.remote_partial, (unsigned long long)r.remote_partial_bytes,
       (unsigned long long)(r.copied_from_slot + r.copied_from_arena),
       (unsigned long long)r.prefetch_queued, (unsigned long long)r.prefetch_pulled,
       (unsigned long long)r.prefetch_pulled_bytes, (unsigned long long)s.lead,
-      (unsigned long long)s.joined, (unsigned long long)s.served_shared,
-      (unsigned long long)s.served_local, (unsigned long long)s.refetched);
+      (unsigned long long)s.joined, (unsigned long long)s.served_local,
+      (unsigned long long)s.refetched);
 }
 
 int Capacity(const Args& a) {

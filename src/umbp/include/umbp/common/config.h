@@ -335,9 +335,7 @@ inline bool ShouldAdmitReCache(bool cache_remote_fetches, CacheRemoteAdmission p
 // next read of the key is served by this node instead of the peer.  A copy
 // always costs local capacity; the modes differ in what else they pay.
 //
-//   kOff       keep nothing.  Concurrent whole-object reads of one key are still
-//              pulled once per node (remote_single_flight): the others copy
-//              from the first read's slot, which is never committed.
+//   kOff       keep nothing.
 //   kFreeOnly  keep a copy only when the read itself brought the whole object,
 //              i.e. its ranges tile the object in order from byte 0.  The bytes
 //              are already here, so nothing more crosses the wire.
@@ -498,9 +496,8 @@ struct UMBPDistributedConfig {
   // over RDMA and each commit it, and all but the first commit are thrown away.
   // With this on, the first read pulls and commits; the others wait for that
   // commit (up to remote_single_flight_wait_ms) and read the local copy, or
-  // pull it themselves if it did not land.  Under ranged_locality = off the
-  // first read commits nothing: its slot stays pending -- unpublished and not
-  // evictable -- the others copy from it, and it is released once they have.
+  // pull it themselves if it did not land.  Under ranged_locality = off nothing
+  // is committed, so there is nothing to wait for and every read pulls.
   bool remote_single_flight = true;
   uint32_t remote_single_flight_wait_ms = 30000;
 

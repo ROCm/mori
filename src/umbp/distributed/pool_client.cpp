@@ -4114,11 +4114,10 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
   // Single-flight: a whole-object unit another call is already pulling (or that
   // has landed locally since phase 1) is left to ServeRangedFollowers instead
   // of being pulled a second time.  Whatever this call leads is finished once
-  // its slots are committed (or, under ranged_locality = off, handed to its
-  // episode), and on every exit after this point.
+  // its slots are committed, and on every exit after this point.
   LedEpisodes led;
   ScopeExit finish_led{[this, &led] { FinishRemoteEpisodes(&led); }};
-  if (followers != nullptr && CanInstallLocally()) {
+  if (followers != nullptr && RangedLocalityMode() != RangedLocality::kOff && CanInstallLocally()) {
     ClaimRemoteFetches(keys, &units, &unit_ok, &led, followers);
   }
 
@@ -4126,7 +4125,7 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
   // comes back is everything that still needs one.
   {
     PhaseTimer medium_timer(dbg ? &dbg->rmt_medium : nullptr);
-    units = ServeWholeObjectUnitsFromMedium(keys, std::move(units), led, &unit_ok, &remote_bytes);
+    units = ServeWholeObjectUnitsFromMedium(keys, std::move(units), &unit_ok, &remote_bytes);
   }
   // Committed or given up: either way the joiners can stop waiting now, before
   // this call spends time on its arena units.
@@ -4719,10 +4718,6 @@ void PoolClient::ClaimRemoteFetches(const std::vector<std::string>& keys,
       const std::string& key = candidate_keys[c];
       const auto it = remote_inflight_.find(key);
       if (it != remote_inflight_.end()) {
-        {
-          std::lock_guard<std::mutex> episode_lock(it->second->mutex);
-          ++it->second->refs;
-        }
         followers->indices.push_back((*units)[u].original);
         followers->episodes.push_back(it->second);
         follows[u] = 1;
@@ -4760,7 +4755,6 @@ SingleFlightActivity PoolClient::RemoteSingleFlightStats() const {
   out.joined = single_flight_stats_.joined.load(std::memory_order_relaxed);
   out.already_local = single_flight_stats_.already_local.load(std::memory_order_relaxed);
   out.served_local = single_flight_stats_.served_local.load(std::memory_order_relaxed);
-  out.served_shared = single_flight_stats_.served_shared.load(std::memory_order_relaxed);
   out.refetched = single_flight_stats_.refetched.load(std::memory_order_relaxed);
   out.timed_out = single_flight_stats_.timed_out.load(std::memory_order_relaxed);
   return out;
@@ -4798,22 +4792,8 @@ void PoolClient::FinishRemoteEpisodes(LedEpisodes* led) {
       episode->done = true;
     }
     episode->cv.notify_all();
-    ReleaseEpisodeRef(*episode);
   }
   led->clear();
-}
-
-void PoolClient::ReleaseEpisodeRef(RemoteFetchEpisode& episode) {
-  MediumBackend* backend = nullptr;
-  uint64_t slot_id = 0;
-  {
-    std::lock_guard<std::mutex> lock(episode.mutex);
-    if (--episode.refs != 0 || !episode.shared) return;
-    episode.shared = false;
-    backend = episode.backend;
-    slot_id = episode.slot_id;
-  }
-  backend->BatchAbort({slot_id});
 }
 
 void PoolClient::ServeRangedFollowers(const std::vector<std::string>& keys,
@@ -4832,70 +4812,17 @@ void PoolClient::ServeRangedFollowers(const std::vector<std::string>& keys,
       ++timed_out;
     }
   }
-  single_flight_stats_.timed_out.fetch_add(timed_out, std::memory_order_relaxed);
 
-  // A leader that kept no copy left its slot pending for us: copy straight out
-  // of it, every such follower in one transfer.
   const size_t m = followers.indices.size();
-  std::vector<char> served(m, 0);
-  std::vector<TransferItem> items;
-  std::vector<size_t> item_follower;  // tag -> follower position
-  std::vector<ObjectRange> ranges;
-  for (size_t j = 0; j < m; ++j) {
-    const auto& episode = followers.episodes[j];
-    if (episode == nullptr) continue;
-    TransferRef slot_ref;
-    uint64_t slot_offset = 0;
-    size_t object_size = 0;
-    {
-      std::lock_guard<std::mutex> lock(episode->mutex);
-      if (!episode->done || !episode->shared) continue;
-      slot_ref = episode->slot_ref;
-      slot_offset = episode->slot_offset;
-      object_size = episode->object_size;
-    }
-    const size_t index = followers.indices[j];
-    FillReadRanges(dsts[index], sizes[index], src_offsets[index], &ranges);
-    if (BuildContiguousToRangesItems(slot_ref, slot_offset, object_size, ranges,
-                                     item_follower.size(), &items)) {
-      item_follower.push_back(j);
-    }
-  }
-  if (!items.empty()) {
-    std::vector<size_t> failed_tags;
-    transfer_engine_->Transfer(items, &failed_tags);
-    const std::unordered_set<size_t> failed(failed_tags.begin(), failed_tags.end());
-    uint64_t shared = 0;
-    for (size_t tag = 0; tag < item_follower.size(); ++tag) {
-      if (failed.count(tag) != 0) continue;
-      served[item_follower[tag]] = 1;
-      (*results)[followers.indices[item_follower[tag]]] = true;
-      ++shared;
-    }
-    single_flight_stats_.served_shared.fetch_add(shared, std::memory_order_relaxed);
-  }
-  // Each follower took a reference when it joined, and gives it back now
-  // whether it copied, found nothing shared, or stopped waiting.
-  for (const auto& episode : followers.episodes) {
-    if (episode != nullptr) ReleaseEpisodeRef(*episode);
-  }
-
-  std::vector<size_t> rest;
-  rest.reserve(m);
-  for (size_t j = 0; j < m; ++j) {
-    if (served[j] == 0) rest.push_back(j);
-  }
-  if (rest.empty()) return;
   std::vector<std::string> sub_keys;
   std::vector<std::vector<void*>> sub_dsts;
   std::vector<std::vector<size_t>> sub_sizes;
   std::vector<std::vector<size_t>> sub_offsets;
-  sub_keys.reserve(rest.size());
-  sub_dsts.reserve(rest.size());
-  sub_sizes.reserve(rest.size());
-  sub_offsets.reserve(rest.size());
-  for (size_t j : rest) {
-    const size_t index = followers.indices[j];
+  sub_keys.reserve(m);
+  sub_dsts.reserve(m);
+  sub_sizes.reserve(m);
+  sub_offsets.reserve(m);
+  for (size_t index : followers.indices) {
     sub_keys.push_back(keys[index]);
     sub_dsts.push_back(dsts[index]);
     sub_sizes.push_back(sizes[index]);
@@ -4908,18 +4835,19 @@ void PoolClient::ServeRangedFollowers(const std::vector<std::string>& keys,
     uint64_t local = 0;
     for (bool hit : present) local += hit ? 1 : 0;
     single_flight_stats_.served_local.fetch_add(local, std::memory_order_relaxed);
-    single_flight_stats_.refetched.fetch_add(rest.size() - local, std::memory_order_relaxed);
+    single_flight_stats_.refetched.fetch_add(m - local, std::memory_order_relaxed);
   }
+  single_flight_stats_.timed_out.fetch_add(timed_out, std::memory_order_relaxed);
 
   // Single-flight off for the re-read: a key the leader did not leave local is
   // pulled by this call itself, exactly as it would have been without the wait.
   const std::vector<bool> again =
       BatchGetRangesImpl(sub_keys, sub_dsts, sub_sizes, sub_offsets, /*followers=*/nullptr);
-  for (size_t k = 0; k < rest.size(); ++k) (*results)[followers.indices[rest[k]]] = again[k];
+  for (size_t j = 0; j < m; ++j) (*results)[followers.indices[j]] = again[j];
 }
 
 std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMedium(
-    const std::vector<std::string>& keys, std::vector<RangeFetchUnit> units, const LedEpisodes& led,
+    const std::vector<std::string>& keys, std::vector<RangeFetchUnit> units,
     std::unordered_map<size_t, bool>* unit_ok, double* remote_bytes) {
   auto* backend = registry_.Get(medium_);
   std::vector<RangeFetchUnit> leftover;
@@ -4928,18 +4856,11 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
   // Only a unit that is the whole object can go straight into a slot.  No size
   // cap: the bytes are crossing the wire either way, so landing them in a slot
   // instead of the arena costs nothing extra on the wire -- only the capacity
-  // that ranged_locality = off declines to spend.  Under off a unit this call
-  // leads still takes one, for its joiners to copy from before it is released.
-  const bool keep = RangedLocalityMode() != RangedLocality::kOff;
-  std::unordered_map<std::string, RemoteFetchEpisode*> sharing;
-  if (!keep) {
-    for (const auto& [key, episode] : led) sharing.emplace(key, episode.get());
-  }
-  const bool can_install = CanInstallLocally();
+  // that ranged_locality = off declines to spend.
+  const bool can_install = RangedLocalityMode() != RangedLocality::kOff && CanInstallLocally();
   std::vector<size_t> candidates;
   for (size_t i = 0; i < units.size(); ++i) {
-    if (can_install && units[i].holds_whole_object &&
-        (keep || sharing.count(keys[units[i].original]) != 0)) {
+    if (can_install && units[i].holds_whole_object) {
       candidates.push_back(i);
     } else {
       leftover.push_back(std::move(units[i]));
@@ -4975,8 +4896,6 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
   }
   if (requests.empty()) return leftover;
 
-  // Taken before the allocation, so the age it gives a slot is never short.
-  const auto allocated_at = std::chrono::steady_clock::now();
   auto allocs = backend->BatchAllocate(requests);
 
   // slot_refs and slot_offsets are reserved up front and never grow: the plan
@@ -5064,28 +4983,9 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
     if (!CopyContiguousToRanges(slot_refs[i], slot_offsets[i], unit.object_size, unit.packed)) {
       (*unit_ok)[unit.original] = false;
     }
-    // Commit (or share) either way: the slot holds the object whether or not
-    // the caller's copy-out worked, and the next reader can still use it.
-    if (keep) {
-      commits.push_back(CommitRequest{alloc.slot_id, keys[unit.original]});
-      continue;
-    }
-    // The reaper frees a pending slot at its TTL whatever still reads it, so
-    // only a slot with most of its TTL left is handed to joiners, who copy as
-    // soon as the episode is done.
-    if ((std::chrono::steady_clock::now() - allocated_at) * 2 >=
-        std::chrono::milliseconds(alloc.pending_ttl_ms)) {
-      aborts.push_back(alloc.slot_id);
-      continue;
-    }
-    RemoteFetchEpisode* episode = sharing.at(keys[unit.original]);
-    std::lock_guard<std::mutex> lock(episode->mutex);
-    episode->shared = true;
-    episode->backend = backend;
-    episode->slot_ref = slot_refs[i];
-    episode->slot_offset = slot_offsets[i];
-    episode->slot_id = alloc.slot_id;
-    episode->object_size = unit.object_size;
+    // Commit either way: the slot holds the object whether or not the caller's
+    // copy-out worked, and caching it still helps the next reader.
+    commits.push_back(CommitRequest{alloc.slot_id, keys[unit.original]});
   }
   uint64_t copied = 0;
   if (!commits.empty()) {

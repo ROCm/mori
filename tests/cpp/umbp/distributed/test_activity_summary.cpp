@@ -211,20 +211,6 @@ TEST(ActivitySummary, RangedReadLineTellsWholeFromPartial) {
   EXPECT_EQ(quiet.find("ranged reads"), std::string::npos) << quiet;
 }
 
-TEST(ActivitySummary, SingleFlightLineSaysHowWaitersWereServed) {
-  ActivitySummary summary;
-  ActivitySnapshot snap = WithDram(0, 0, 0, 0, 0, 0);
-  snap.single_flight.lead = 2;
-  snap.single_flight.joined = 6;
-  snap.single_flight.served_shared = 5;
-  snap.single_flight.refetched = 1;
-  const std::string all = Joined(summary.Render(snap, 60.0));
-  EXPECT_NE(all.find("remote single-flight: 2 led, 6 joined, 0 already local; after the wait "
-                     "0 local, 5 from the leader's slot, 1 refetched (0 timed out)"),
-            std::string::npos)
-      << all;
-}
-
 TEST(ActivitySummary, BreaksDownByTierOnlyWhenThereIsMoreThanOne) {
   ActivitySummary summary;
 
