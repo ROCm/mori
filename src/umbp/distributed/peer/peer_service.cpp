@@ -555,6 +555,23 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     return grpc::Status::OK;
   }
 
+  // A holder elsewhere asks whether this peer still has each key, and has the
+  // ones it does counted as just used (PeerPool::Refresh).  Nothing is read
+  // and no lease is taken: unlike BatchResolveKeys, this leaves the keys as
+  // evictable as they were.
+  grpc::Status RefreshKeys(grpc::ServerContext* /*ctx*/, const ::umbp::RefreshKeysRequest* request,
+                           ::umbp::RefreshKeysResponse* response) override {
+    const int n = request->keys_size();
+    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const std::vector<bool> held =
+        pool_ == nullptr ? std::vector<bool>(keys.size(), false) : pool_->Refresh(keys);
+    response->mutable_held()->Reserve(n);
+    for (int i = 0; i < n; ++i) {
+      response->add_held(static_cast<size_t>(i) < held.size() && held[i]);
+    }
+    return grpc::Status::OK;
+  }
+
  private:
   MediumBackend* Backend(uint32_t backend_id) const {
     return registry_ == nullptr ? nullptr : registry_->Get(backend_id);

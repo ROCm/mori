@@ -164,6 +164,37 @@ class IUMBPClient {
   /// `master` mode), or from an older server.
   virtual size_t BatchTouch(const std::vector<std::string>& /*keys*/) { return 0; }
 
+  /// Whether each object is still stored, asked of the node that holds it,
+  /// and a recency hint for the ones that are: for a caller that keeps the
+  /// content in a faster cache of its own, is about to let go of it there,
+  /// and needs to know that the stored copy is still behind it (the L1 pools,
+  /// before the last L1 copy of a block goes).  result[i]: keys[i] is stored,
+  /// on this node or on the node the master placed it on.  That node answers
+  /// for its own copy -- the master only says which node to ask -- and counts
+  /// a copy it has as just used in its eviction order, as BatchTouch does
+  /// here.  Nothing is read and nothing is leased on any node, so a refreshed
+  /// object is as evictable afterwards as before, only last in line; the
+  /// master's index holds a routed key for its own lease
+  /// (UMBP_LEASE_DURATION_SEC), which keeps it off the master's victim lists
+  /// and stops no eviction.  False also for a key whose node cannot be asked
+  /// (the master or that node does not answer, or runs a build without this
+  /// call): the caller cannot count on that copy.
+  ///
+  /// The default is for a client with no store of its own to ask: BatchContains,
+  /// then BatchTouch for what it found.  Through a client that forwards to a
+  /// server that is a lookup, which leases there; only a client that hosts
+  /// the store gives the no-lease guarantee.
+  virtual std::vector<bool> BatchRefresh(const std::vector<std::string>& keys) {
+    std::vector<bool> found = BatchContains(keys);
+    found.resize(keys.size(), false);
+    std::vector<std::string> held;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (found[i]) held.push_back(keys[i]);
+    }
+    if (!held.empty()) BatchTouch(held);
+    return found;
+  }
+
   /// Drop objects the caller knows it will never read again, so they stop
   /// taking capacity from ones it will: every copy on this node's media, and
   /// only without a master, whose index would still name them.  Best effort:

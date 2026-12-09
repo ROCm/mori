@@ -219,6 +219,13 @@ class PoolClient {
   bool Exists(const std::string& key);
   std::vector<bool> BatchExists(const std::vector<std::string>& keys);
   std::vector<bool> BatchContains(const std::vector<std::string>& keys);
+  // IUMBPClient::BatchRefresh: whether each key is still stored, answered by
+  // the node that holds it, which also counts it as just used.  This node's
+  // media first (PeerPool::Refresh); for the rest the master names the node
+  // and that node is asked over its peer service (RefreshKeys), one call a
+  // node.  No lease on any node, no RDMA.  False where a node cannot be
+  // asked.
+  std::vector<bool> BatchRefresh(const std::vector<std::string>& keys);
   // Ahead of a read: local SSD keys are copied into DRAM (PeerPool::Prefetch),
   // and keys on peers are pulled into this node's medium in the background.
   size_t BatchPrefetch(const std::vector<std::string>& keys);

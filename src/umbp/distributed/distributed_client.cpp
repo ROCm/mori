@@ -336,6 +336,13 @@ std::vector<bool> DistributedClient::BatchContains(const std::vector<std::string
   return pool_client_->BatchContains(keys);
 }
 
+std::vector<bool> DistributedClient::BatchRefresh(const std::vector<std::string>& keys) {
+  if (closing_ || keys.empty()) return std::vector<bool>(keys.size(), false);
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return std::vector<bool>(keys.size(), false);
+  return pool_client_->BatchRefresh(keys);
+}
+
 size_t DistributedClient::BatchPrefetch(const std::vector<std::string>& keys) {
   if (closing_) return 0;
   std::shared_lock lk(op_mutex_);

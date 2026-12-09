@@ -1747,6 +1747,39 @@ TEST(PeerPoolLocalEviction, ACheckWithoutTheLeaseFencesNothing) {
   for (int i = 4; i <= 8; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
 }
 
+// A refresh (the L1 pools' recheck before a last L1 copy goes, from this node
+// or over RefreshKeys from another): what it finds is renewed, the last to go
+// in its turn, and not leased -- it can be freed at once, where a key a
+// lookup found cannot.
+TEST(PeerPoolLocalEviction, ARefreshRenewsWhatItFindsAndLeasesNothing) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+
+  for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  EXPECT_EQ(pool.Refresh({"k0", "missing", "k1"}), (std::vector<bool>{true, false, true}));
+  EXPECT_EQ(pool.Lookup({"k2"}), (std::vector<bool>{true}));  // the control: leased
+  auto freed = pool.Evict(std::vector<std::string>{"k1", "k2"}, PoolEvictMode::kDiscard);
+  ASSERT_EQ(freed.size(), 2u);
+  EXPECT_EQ(freed[0].outcome, PoolEvictOutcome::kFreed) << "the refresh left a lease behind";
+  EXPECT_EQ(freed[1].outcome, PoolEvictOutcome::kNone);
+
+  // Seven keys left; two more reach the high watermark, and the four coldest
+  // go: not the leased k2, and not k0, which the refresh made the newest.
+  CommitKey(&pool, "k8");
+  CommitKey(&pool, "k9");
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 5; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(dram->OwnedKeyCount(), 5u);
+  EXPECT_TRUE(dram->Contains("k0")) << "a refreshed key went before colder ones";
+  for (int i = 3; i <= 6; ++i) EXPECT_FALSE(dram->Contains("k" + std::to_string(i))) << i;
+  for (int i : {2, 7, 8, 9}) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
+}
+
 TEST(PeerPool, ATouchReachesEveryCopyInAMediumThatKeepsAnOrder) {
   LocalCopyEngine engine;
   BackendRegistry registry;

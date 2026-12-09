@@ -621,6 +621,12 @@ inline std::chrono::milliseconds ResolveBusyRetryTimeout() {
   return std::chrono::milliseconds(std::min<uint64_t>(ms, 300000));
 }
 
+// How long BatchRefresh waits for another node to answer RefreshKeys.  The L1
+// pools make that call inside an eviction when their writer ahead has not got
+// to a block first, so a node that does not answer must not hold it up for
+// long: its keys are then reported as not stored, and written again.
+constexpr std::chrono::seconds kRefreshPeerDeadline{2};
+
 // Check-after-read for remote readers (#749).  On by default;
 // UMBP_REMOTE_READ_VALIDATE=0 turns it off for an A/B of its cost, which also
 // reopens the window where a read returns another key's bytes as a hit.
@@ -5708,6 +5714,129 @@ std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys,
     if (remote[j]) out[unknown_indices[j]] = true;
   }
   return out;
+}
+
+std::vector<bool> PoolClient::BatchRefresh(const std::vector<std::string>& keys) {
+  std::vector<bool> held(keys.size(), false);
+  if (!initialized_ || keys.empty()) return held;
+
+  // This node's copies: found and renewed in its own media, nothing leased.
+  std::vector<size_t> elsewhere;
+  if (default_pool_ != nullptr) {
+    const std::vector<bool> here = default_pool_->Refresh(keys);
+    // In the master eviction modes victims follow the master's recency, which
+    // hears of uses of this node's copies only through these reports.
+    const bool report = master_client_ != nullptr && master_client_->ReportsLocalReads();
+    std::vector<std::string> local;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (i < here.size() && here[i]) {
+        held[i] = true;
+        if (report) local.push_back(keys[i]);
+      } else {
+        elsewhere.push_back(i);
+      }
+    }
+    if (!local.empty()) master_client_->NoteLocalReads(local);
+  } else {
+    elsewhere.resize(keys.size());
+    std::iota(elsewhere.begin(), elsewhere.end(), 0);
+  }
+  const size_t local_hits = keys.size() - elsewhere.size();
+
+  // The rest are wherever the master placed them, if anywhere.  The master
+  // only names the node: its index learns of a drop on that node a heartbeat
+  // late, so the node itself answers for its copy, and renews it.  The route
+  // counts as an access in the master's index, which is what a renewal should
+  // do there, and takes the index's own short lease
+  // (UMBP_LEASE_DURATION_SEC): the master then leaves the key off its victim
+  // lists for that long.  No node is asked to hold anything.
+  size_t routed = 0;
+  size_t remote_hits = 0;
+  size_t failed_calls = 0;
+  size_t unasked = 0;  // keys whose node, or the master, did not answer
+  std::string failure;
+  if (!elsewhere.empty() && HasMaster()) {
+    std::vector<std::string> route_keys;
+    route_keys.reserve(elsewhere.size());
+    for (size_t i : elsewhere) route_keys.push_back(keys[i]);
+    const std::unordered_set<std::string> excludes{config_.master_config.node_id};
+    std::vector<std::optional<RouteGetResult>> routes;
+    const grpc::Status status = master_client_->BatchRouteGet(route_keys, excludes, &routes);
+    if (!status.ok()) {
+      ++failed_calls;
+      unasked += elsewhere.size();
+      failure = "master: " + status.error_message();
+    } else {
+      routes.resize(route_keys.size());
+      struct Target {
+        std::string peer_address;
+        std::vector<size_t> indices;  // into `keys`
+      };
+      std::map<std::string, Target> by_node;
+      for (size_t r = 0; r < elsewhere.size(); ++r) {
+        if (!routes[r].has_value() || routes[r]->node_id.empty()) continue;
+        Target& target = by_node[routes[r]->node_id];
+        target.peer_address = routes[r]->peer_address;
+        target.indices.push_back(elsewhere[r]);
+        ++routed;
+      }
+      for (const auto& [node_id, target] : by_node) {
+        PeerConnection& peer = GetOrConnectPeer(node_id, target.peer_address);
+        auto* stub = EnsurePeerServiceConnection(peer)
+                         ? static_cast<::umbp::UMBPPeer::Stub*>(peer.peer_stub.get())
+                         : nullptr;
+        if (stub == nullptr) {
+          ++failed_calls;
+          unasked += target.indices.size();
+          failure = node_id + ": no peer service connection";
+          continue;
+        }
+        ::umbp::RefreshKeysRequest request;
+        request.mutable_keys()->Reserve(static_cast<int>(target.indices.size()));
+        for (size_t index : target.indices) request.add_keys(keys[index]);
+        ::umbp::RefreshKeysResponse response;
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + kRefreshPeerDeadline);
+        const grpc::Status refreshed = stub->RefreshKeys(&ctx, request, &response);
+        if (!refreshed.ok() || response.held_size() != request.keys_size()) {
+          ++failed_calls;
+          unasked += target.indices.size();
+          failure =
+              node_id + ": " +
+              (refreshed.ok() ? std::string("answer count mismatch") : refreshed.error_message());
+          continue;
+        }
+        for (int j = 0; j < response.held_size(); ++j) {
+          if (!response.held(j)) continue;
+          held[target.indices[static_cast<size_t>(j)]] = true;
+          ++remote_hits;
+        }
+      }
+    }
+  }
+
+  // Enough to tell, in a server's log, that the call is made and what it
+  // finds: the first few, then a sample; every failure of a node to answer,
+  // sampled the same way.
+  static std::atomic<uint64_t> refresh_calls{0};
+  static std::atomic<uint64_t> refresh_failures{0};
+  const uint64_t call = ++refresh_calls;
+  if (failed_calls != 0) {
+    const uint64_t failures = ++refresh_failures;
+    if (failures <= 10 || failures % 1000 == 0) {
+      MORI_UMBP_WARN(
+          "[PoolClient] BatchRefresh call {}: {} of {} keys could not be asked about ({} calls "
+          "failed, last: {}); they are reported as not stored",
+          call, unasked, keys.size(), failed_calls, failure);
+    }
+  }
+  if (call <= 10 || call % 2000 == 0) {
+    MORI_UMBP_INFO(
+        "[PoolClient] BatchRefresh call {}: {} keys, {} held and renewed here, {} routed to "
+        "other nodes of which {} held and renewed there, {} not stored",
+        call, keys.size(), local_hits, routed, remote_hits, keys.size() - local_hits - remote_hits);
+  }
+  return held;
 }
 
 size_t PoolClient::BatchTouch(const std::vector<std::string>& keys) {
