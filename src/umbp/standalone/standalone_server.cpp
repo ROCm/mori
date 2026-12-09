@@ -1367,12 +1367,29 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       stage.Entered();
       inner_->RemoveMemory(base);
     }
-    std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks) override {
+    // `existed` (which blocks the store had already) is the store's to fill:
+    // passed through, or the refresh on a deduplicated write
+    // (UMBP_L1_STORE_REFRESH_ON_DEDUP) never happens.
+    std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks,
+                            std::vector<bool>* existed) override {
+      Stage stage(this, kWrite);
+      DataPathLock lock(server_->client_mu_, server_->WriteLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) {
+        if (existed != nullptr) existed->assign(blocks.size(), false);
+        return std::vector<bool>(blocks.size(), false);
+      }
+      return inner_->Write(space, blocks, existed);
+    }
+    // The write for real of a key the store said it had and the node named
+    // did not: a write like the one above, and locked as one.
+    std::vector<bool> WriteCopy(const std::string& space,
+                                const std::vector<Block>& blocks) override {
       Stage stage(this, kWrite);
       DataPathLock lock(server_->client_mu_, server_->WriteLocking());
       stage.Entered();
       if (server_->shutdown_.load()) return std::vector<bool>(blocks.size(), false);
-      return inner_->Write(space, blocks);
+      return inner_->WriteCopy(space, blocks);
     }
     std::vector<bool> Read(const std::string& space, const std::vector<Block>& blocks) override {
       Stage stage(this, kRead);
@@ -1388,6 +1405,19 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       stage.Entered();
       if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
       return inner_->Contains(space, keys);
+    }
+    // The recheck before a last L1 copy goes (UMBP_L1_STORE_RECHECK). It has
+    // no default in the base class, so that it cannot be left out here: every
+    // call of the store's must come through this wrapper to be made at all.
+    // A lookup in all but name (recency moves, bytes do not), so it locks as
+    // one.
+    std::vector<bool> Recheck(const std::string& space,
+                              const std::vector<std::string>& keys) override {
+      Stage stage(this, kLookup);
+      DataPathLock lock(server_->client_mu_, server_->LookupLocking());
+      stage.Entered();
+      if (server_->shutdown_.load()) return std::vector<bool>(keys.size(), false);
+      return inner_->Recheck(space, keys);
     }
     std::vector<bool> Lookup(const std::string& space,
                              const std::vector<std::string>& keys) override {

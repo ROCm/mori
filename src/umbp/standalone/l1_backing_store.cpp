@@ -82,11 +82,27 @@ class ClientL1BackingStore final : public l1::BackingStore {
     client_->DeregisterMemory(reinterpret_cast<uintptr_t>(base));
   }
 
-  std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks) override {
+  std::vector<bool> Write(const std::string& space, const std::vector<Block>& blocks,
+                          std::vector<bool>* existed) override {
     Ranges ranges(space, blocks);
     try {
-      return client_->BatchPutRanges(ranges.keys, ranges.object_sizes, ranges.addresses,
-                                     ranges.sizes, ranges.offsets);
+      // `existed`: the puts answered without a copy -- the master's index or
+      // the node asked had the key, or another put of it was in flight.
+      return client_->BatchPutRangesNotingDuplicates(ranges.keys, ranges.object_sizes,
+                                                     ranges.addresses, ranges.sizes, ranges.offsets,
+                                                     existed);
+    } catch (const TransferCompletionUnknown& error) {
+      throw l1::BackingStoreCompletionUnknown(error.what());
+    }
+  }
+
+  std::vector<bool> WriteCopy(const std::string& space, const std::vector<Block>& blocks) override {
+    // Said to be stored, and not held by the node named: copied onto this
+    // node, which answers for itself, without asking the master again.
+    Ranges ranges(space, blocks);
+    try {
+      return client_->BatchPutRangesHere(ranges.keys, ranges.object_sizes, ranges.addresses,
+                                         ranges.sizes, ranges.offsets);
     } catch (const TransferCompletionUnknown& error) {
       throw l1::BackingStoreCompletionUnknown(error.what());
     }
@@ -105,6 +121,13 @@ class ClientL1BackingStore final : public l1::BackingStore {
                              const std::vector<std::string>& keys) override {
     // A fetch reads at once: nothing to lease for.
     return client_->BatchContains(StoreKeys(space, keys));
+  }
+
+  std::vector<bool> Recheck(const std::string& space,
+                            const std::vector<std::string>& keys) override {
+    // Before a last L1 copy goes: the node that holds the object answers for
+    // it and counts it as just used; nothing is leased, here or there.
+    return client_->BatchRefresh(StoreKeys(space, keys));
   }
 
   std::vector<bool> Lookup(const std::string& space,

@@ -1486,6 +1486,19 @@ size_t PeerPool::BatchTouch(const std::vector<std::string>& keys) {
   return touched;
 }
 
+std::vector<bool> PeerPool::Refresh(const std::vector<std::string>& keys) {
+  // Two passes, each under its own locks: an existence answer from the media
+  // in read order, then the recency of the copies found.  No lease is taken
+  // in either.
+  std::vector<bool> found = FindKeys(keys, /*lease=*/false);
+  std::vector<std::string> held;
+  for (size_t i = 0; i < keys.size() && i < found.size(); ++i) {
+    if (found[i]) held.push_back(keys[i]);
+  }
+  if (!held.empty()) BatchTouch(held);
+  return found;
+}
+
 void PeerPool::RepairAfterDropLocked(const std::string& key) {
   auto draining = draining_sources_.find(key);
   if (draining != draining_sources_.end()) {

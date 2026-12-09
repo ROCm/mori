@@ -31,6 +31,13 @@ service UMBPPeer {
   // Check-after-read for remote readers: a reader that copied bytes out of a
   // resolved key asks whether that copy was still the key's when it finished.
   rpc ValidateReads     (ValidateReadsRequest)      returns (ValidateReadsResponse);
+  // Which of these keys this peer still holds, each of those counted as just
+  // used in its eviction order.  For a holder elsewhere that keeps the content
+  // in a faster cache of its own and is about to let go of it (the L1 pools'
+  // recheck, IUMBPClient::BatchRefresh).  Unlike a resolve it reads nothing
+  // and takes no lease: the keys stay evictable.  A peer built before this
+  // answers UNIMPLEMENTED, which the asker takes as "cannot be asked".
+  rpc RefreshKeys       (RefreshKeysRequest)        returns (RefreshKeysResponse);
 }
 
 // ============================================================
@@ -319,4 +326,14 @@ message ValidateReadsResponse {
   // Parallel to request.keys.  False: the copy was freed or replaced while the
   // reader was copying, so what it read may be another key's bytes.
   repeated bool still_valid = 1;
+}
+
+message RefreshKeysRequest {
+  repeated string keys = 1;
+}
+
+message RefreshKeysResponse {
+  // Parallel to request.keys.  True: this peer holds the key, and has counted
+  // it as just used.
+  repeated bool held = 1;
 }
