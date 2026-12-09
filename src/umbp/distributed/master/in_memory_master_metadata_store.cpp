@@ -493,6 +493,25 @@ std::vector<Location> InMemoryMasterMetadataStore::LookupBlock(const std::string
   return it->second.locations;
 }
 
+std::optional<BlockInspection> InMemoryMasterMetadataStore::InspectBlock(
+    const std::string& key) const {
+  auto& sh = shard_for(key);
+  std::shared_lock lock(sh.mutex);
+  auto it = sh.entries.find(key);
+  if (it == sh.entries.end()) return std::nullopt;
+  const BlockEntry& entry = it->second;
+  using Duration = std::chrono::system_clock::duration;
+  using TimePoint = std::chrono::system_clock::time_point;
+  BlockInspection out;
+  out.locations = entry.locations;
+  out.metrics.created_at = entry.metrics.created_at;
+  // The atomics, not entry.metrics: RouteGet updates only these.
+  out.metrics.last_accessed_at = entry.GetLastAccessed();
+  out.metrics.access_count = entry.atomic_access_count.load(std::memory_order_relaxed);
+  out.lease_expiry = TimePoint(Duration(entry.lease_expiry_rep.load(std::memory_order_acquire)));
+  return out;
+}
+
 std::vector<Location> InMemoryMasterMetadataStore::LookupBlockForRouteGet(
     const std::string& key, const std::unordered_set<std::string>& exclude_nodes,
     std::chrono::system_clock::time_point now, std::chrono::system_clock::duration lease_duration) {

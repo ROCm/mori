@@ -360,6 +360,72 @@ TEST(InMemoryStore, LookupBlockHasNoLeaseOrAccessSideEffects) {
   EXPECT_EQ(cands.begin()->second.size(), 1u);
 }
 
+// The admin API's read: locations plus lease/access metadata, and like
+// LookupBlock it grants no lease, counts no access and leaves eviction order.
+TEST(InMemoryStore, InspectBlockHasNoLeaseOrAccessSideEffects) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "n1");
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k1", TierType::HBM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  EXPECT_FALSE(store.InspectBlock("missing").has_value());
+
+  for (int i = 0; i < 3; ++i) {
+    auto block = store.InspectBlock("k1");
+    ASSERT_TRUE(block.has_value());
+    ASSERT_EQ(block->locations.size(), 1u);
+    EXPECT_EQ(block->locations[0].node_id, "n1");
+    EXPECT_EQ(block->metrics.access_count, 0u);
+    EXPECT_EQ(block->lease_expiry.time_since_epoch().count(), 0);
+  }
+
+  // Not leased -> still an eviction candidate at kT0.
+  auto cands = store.EnumerateEvictionCandidates(Buckets("n1", TierType::HBM),
+                                                 EvictionOrder::kLeastRecentlyAccessed, 0, kT0);
+  ASSERT_EQ(cands.size(), 1u);
+
+  // A RouteGet's lease and access show up, and inspecting again changes neither.
+  ASSERT_EQ(store.LookupBlockForRouteGet("k1", {}, kT0, 60s).size(), 1u);
+  auto leased = store.InspectBlock("k1");
+  ASSERT_TRUE(leased.has_value());
+  EXPECT_EQ(leased->metrics.access_count, 1u);
+  EXPECT_EQ(leased->lease_expiry, kT0 + 60s);
+  EXPECT_EQ(store.InspectBlock("k1")->metrics.access_count, 1u);
+}
+
+// A key that loses its last copy is dropped with its lease, so the same key
+// added again (by a delta or a full sync) starts unleased, as InspectBlock and
+// eviction see it.
+TEST(InMemoryStore, ReAddedKeyStartsUnleased) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "n1");
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k1", TierType::HBM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(store.LookupBlockForRouteGet("k1", {}, kT0, 60s).size(), 1u);
+  ASSERT_EQ(store.InspectBlock("k1")->lease_expiry, kT0 + 60s);
+
+  ASSERT_EQ(Beat(store, "n1", 2, {Remove("k1", TierType::HBM)}, kT0 + 1s).status,
+            HeartbeatResult::APPLIED);
+  EXPECT_FALSE(store.InspectBlock("k1").has_value());
+  ASSERT_EQ(Beat(store, "n1", 3, {Add("k1", TierType::HBM, 10)}, kT0 + 1s).status,
+            HeartbeatResult::APPLIED);
+  auto readded = store.InspectBlock("k1");
+  ASSERT_TRUE(readded.has_value());
+  EXPECT_EQ(readded->lease_expiry.time_since_epoch().count(), 0);
+  EXPECT_EQ(readded->metrics.access_count, 0u);
+
+  // Same through a full sync that drops the key and one that brings it back.
+  ASSERT_EQ(store.LookupBlockForRouteGet("k1", {}, kT0 + 1s, 60s).size(), 1u);
+  ASSERT_EQ(store.ApplyHeartbeat("n1", 4, kT0 + 2s, Caps(), {}, /*is_full_sync=*/true).status,
+            HeartbeatResult::APPLIED);
+  EXPECT_FALSE(store.InspectBlock("k1").has_value());
+  ASSERT_EQ(store
+                .ApplyHeartbeat("n1", 5, kT0 + 2s, Caps(), {Add("k1", TierType::HBM, 10)},
+                                /*is_full_sync=*/true)
+                .status,
+            HeartbeatResult::APPLIED);
+  EXPECT_EQ(store.InspectBlock("k1")->lease_expiry.time_since_epoch().count(), 0);
+}
+
 TEST(InMemoryStore, LookupBlockForRouteGetGrantsLeaseAndAccess) {
   InMemoryMasterMetadataStore store;
   RegisterAlive(store, "n1");

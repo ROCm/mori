@@ -205,6 +205,16 @@ struct BlockMetrics {
   uint64_t access_count = 0;
 };
 
+// Everything the master holds for one key, read without side effects
+// (IMasterMetadataStore::InspectBlock). Lease and recency are per key, not per
+// location: a RouteGet that resolves any copy leases and touches the key.
+struct BlockInspection {
+  std::vector<Location> locations;
+  BlockMetrics metrics;
+  // Epoch (zero) when the key was never leased.
+  std::chrono::system_clock::time_point lease_expiry;
+};
+
 // One eviction-eligible (key, location) row returned by the master metadata
 // store's candidate enumeration.  Hoisted from GlobalBlockIndex because it is
 // part of the IMasterMetadataStore contract (EnumerateEvictionCandidates

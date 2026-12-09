@@ -47,11 +47,6 @@ namespace mori::umbp {
 
 namespace {
 
-uint32_t HeartbeatIntervalDivisor() {
-  static const uint32_t v = GetEnvUint32("UMBP_HEARTBEAT_INTERVAL_DIVISOR", 2, /*min_allowed=*/1);
-  return v;
-}
-
 std::chrono::seconds GrpcShutdownDeadline() {
   static const auto v =
       GetEnvSeconds("UMBP_GRPC_SHUTDOWN_DEADLINE_SEC", std::chrono::seconds(3), /*min_allowed=*/1);
@@ -197,6 +192,7 @@ MasterServerConfig MasterServerConfig::FromEnvironment() {
   MasterServerConfig cfg;
   cfg.registry_config = ClientRegistryConfig::FromEnvironment();
   cfg.eviction_config = EvictionConfig::FromEnvironment();
+  cfg.admin_api = GetEnvEnum("UMBP_MASTER_ADMIN_API", "0", {"0", "1"}) == "1";
 
   cfg.route_put_algo =
       GetEnvEnum("UMBP_ROUTE_PUT_SELECT_ALGO", "most_available", {"most_available", "random"});
@@ -260,10 +256,10 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     registration.engine_desc_bytes.assign(engine_desc_str.begin(), engine_desc_str.end());
     registration.tags.assign(request->tags().begin(), request->tags().end());
 
-    // stale_after mirrors ClientRegistry::ExpiryDuration() (heartbeat_ttl ×
+    // stale_after is ClientRegistryConfig::ExpiryDuration() (heartbeat_ttl ×
     // max_missed_heartbeats) so a TTL-stale ALIVE record the reaper hasn't yet
     // flipped can still be re-registered (hazard #2).
-    const auto stale_after = config_.heartbeat_ttl * config_.max_missed_heartbeats;
+    const auto stale_after = config_.ExpiryDuration();
     const bool registered =
         store_.RegisterClient(registration, std::chrono::system_clock::now(), stale_after);
     if (!registered) {
@@ -276,9 +272,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     UpdateClientCapacityMetrics(request->node_id(), caps);
     UpdateClientLogicalTierMetrics(request->node_id(), registration.logical_tier_capacities);
 
-    auto interval_ms =
-        static_cast<uint64_t>(config_.heartbeat_ttl.count() * 1000) / HeartbeatIntervalDivisor();
-    response->set_heartbeat_interval_ms(interval_ms);
+    response->set_heartbeat_interval_ms(static_cast<uint64_t>(config_.HeartbeatInterval().count()));
     response->set_ack_seq(0);
     response->set_supports_max_allocatable_bytes(config_.advertise_max_allocatable_bytes);
     response->set_supports_logical_tiers(config_.advertise_logical_tiers);
@@ -926,6 +920,27 @@ void MasterServer::Run() {
                               0.0);
     MORI_UMBP_INFO("[Master] Metrics server listening on port {}", config_.metrics_port);
   }
+  if (metrics_server_ && config_.admin_api) {
+    admin_ = std::make_unique<MasterAdmin>(*store_, config_.registry_config);
+    metrics_server_->setRouteHandler(
+        [admin = admin_.get()](std::string_view method, std::string_view target,
+                               mori::metrics::MetricsServer::HttpResponse* out) {
+          AdminResponse response;
+          if (!admin->Handle(method, target, std::chrono::system_clock::now(), &response)) {
+            return false;
+          }
+          out->status = response.status;
+          out->content_type = "application/json";
+          out->body = std::move(response.body);
+          if (!response.allow.empty()) out->headers.emplace_back("Allow", response.allow);
+          return true;
+        });
+    MORI_UMBP_INFO("[Master] Read-only admin API on http://0.0.0.0:{}/admin/v1",
+                   config_.metrics_port);
+  } else if (metrics_server_) {
+    MORI_UMBP_INFO("[Master] Admin API off (UMBP_MASTER_ADMIN_API=1 serves it on port {})",
+                   config_.metrics_port);
+  }
 
   StartReaper();
   eviction_manager_->Start();
@@ -1020,8 +1035,7 @@ void MasterServer::StartReaper() {
   bool expected = false;
   if (!reaper_running_.compare_exchange_strong(expected, true)) return;
   reaper_thread_ = std::thread(&MasterServer::ReaperLoop, this);
-  const auto expiry =
-      config_.registry_config.heartbeat_ttl * config_.registry_config.max_missed_heartbeats;
+  const auto expiry = config_.registry_config.ExpiryDuration();
   MORI_UMBP_INFO("[Reaper] Started (interval={}s, expiry={}s)",
                  config_.registry_config.reaper_interval.count(), expiry.count());
 }
@@ -1035,8 +1049,7 @@ void MasterServer::StopReaper() {
 }
 
 void MasterServer::ReaperLoop() {
-  const auto expiry =
-      config_.registry_config.heartbeat_ttl * config_.registry_config.max_missed_heartbeats;
+  const auto expiry = config_.registry_config.ExpiryDuration();
   while (reaper_running_) {
     {
       std::unique_lock lock(reaper_cv_mutex_);
