@@ -1647,6 +1647,59 @@ void CaseRdmaTransferBasic() {
               inbound.Message() + "'");
 }
 
+// Which registrations of a key reset its connections: another incarnation does, even with
+// the same address and pid (a peer restarted in place); the same incarnation under another
+// port does not (a description taken before the peer bound its port). Deregistering with the
+// description of an incarnation registered over since is ignored.
+void CaseEngineRegistrationFollowsTheIncarnation() {
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  ScopedEnvVar disableAutoXgmi("MORI_DISABLE_AUTO_XGMI", "1");
+  ConnectedEnginePair pair = CreateConnectedRdmaPair("reg_incarnation", true);
+  IOEngine& initiator = *pair.initiator;
+  constexpr size_t kSize = 64 * 1024;
+  auto src = RegisterGpuMemory(&initiator, kSize, 0);
+  auto dst = RegisterGpuMemory(pair.target.get(), kSize, 0);
+  const EngineDesc first = pair.target->GetEngineDesc();
+  Require(first.incarnation != 0, "an engine must draw an incarnation");
+  Require(first.incarnation != initiator.GetEngineDesc().incarnation,
+          "two engines must not share an incarnation");
+
+  auto write = [&](IOEngineSession& sess, const std::string& what) {
+    TransferStatus status;
+    sess.Write(0, 0, kSize, &status, initiator.AllocateTransferUniqueId());
+    std::string err;
+    Require(WaitTransferDone(&status, 5000, &err), what + ": " + err);
+    Require(status.Succeeded(), what + ": code=" + std::to_string(status.CodeUint32()) +
+                                    ", msg='" + status.Message() + "'");
+  };
+
+  std::optional<IOEngineSession> sess = initiator.CreateSession(src.desc, dst.desc);
+  Require(sess.has_value(), "no session");
+  write(*sess, "first write");
+
+  EngineDesc unbound = first;
+  unbound.port = 0;
+  initiator.RegisterRemoteEngine(unbound);
+  initiator.RegisterRemoteEngine(first);
+  Require(sess->Alive(), "registering the engine under another port must keep its connections");
+  write(*sess, "write after registering another port");
+
+  EngineDesc restarted = first;
+  restarted.incarnation = first.incarnation + 1;
+  initiator.RegisterRemoteEngine(restarted);
+  Require(!sess->Alive(), "registering another incarnation over the engine must reset it");
+
+  std::optional<IOEngineSession> next = initiator.CreateSession(src.desc, dst.desc);
+  Require(next.has_value(), "no session after the reset");
+  write(*next, "write after the reset");
+  initiator.DeregisterRemoteEngine(first);
+  Require(next->Alive(), "deregistering a replaced incarnation must leave its replacement");
+  write(*next, "write after the late deregistration");
+
+  initiator.DeregisterRemoteEngine(restarted);
+  Require(!next->Alive(), "deregistering the registered incarnation must reset it");
+}
+
 // An RdmaBackend used without an IOEngine, so a test can count the QPs it holds.
 struct DirectRdmaBackend {
   std::unique_ptr<RdmaBackend> backend;
@@ -2906,6 +2959,7 @@ int main(int argc, char* argv[]) {
       {"rdma_deregistered_live_peer_rebuilds_at_once", CaseRdmaDeregisteredLivePeerRebuildsAtOnce},
       {"rdma_release_waits_out_an_async_event", CaseRdmaReleaseWaitsOutAnAsyncEvent},
       {"rdma_deregister_names_itself_in_the_status", CaseRdmaDeregisterNamesItselfInTheStatus},
+      {"engine_registration_follows_the_incarnation", CaseEngineRegistrationFollowsTheIncarnation},
       {"xgmi_transfer_after_deregister_is_refused", CaseXgmiTransferAfterDeregisterIsRefused},
       {"rdma_dmabuf_interior_range_transfer", CaseRdmaDmabufInteriorRangeTransfer},
       {"rdma_dmabuf_vmm_interior_range_transfer", CaseRdmaDmabufVmmInteriorRangeTransfer},
