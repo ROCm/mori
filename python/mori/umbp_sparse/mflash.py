@@ -1,0 +1,299 @@
+# Copyright (c) Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Two-phase MFlashKV HIP reads over a provisioned, exclusive namespace range."""
+
+import importlib
+import os
+import time
+from pathlib import Path
+
+import torch
+
+from .refill import PAGE
+
+# An unsuccessful transport teardown leaves DMA ownership with the transport.
+# Keep the descriptor storage and GPU allocation alive until process exit.
+_quarantined = []
+
+
+class MFlashTier:
+    def __init__(
+        self,
+        name,
+        device,
+        *,
+        block_count,
+        provider=None,
+        target=None,
+        target_index=0,
+        queue_id=None,
+        first_block=None,
+        capacity_pages=256,
+        exchange_directory=None,
+        hca=None,
+        connect_timeout=30,
+    ):
+        import mori_mflashkv_hip as bridge
+
+        if block_count <= 0 or capacity_pages <= 0:
+            raise ValueError(
+                "the granted block range and scratch capacity must be positive"
+            )
+        self.bridge = bridge
+        self.direct = name == "xio"
+        self.device = torch.device(device)
+        self.free = [(0, block_count)]
+        self.active = None
+        self.fault = False
+        self.descriptors = None
+        self.closed = False
+        with torch.cuda.device(self.device):
+            self.stream = torch.cuda.Stream()
+            raw = torch.empty(
+                capacity_pages * PAGE + PAGE - 1, dtype=torch.uint8, device=self.device
+            )
+            self.scratch = raw.narrow(
+                0, -raw.data_ptr() % PAGE, capacity_pages * PAGE
+            ).view(-1, PAGE)
+            if provider is not None:
+                # A trusted worker-side factory completes the remote handshake
+                # and registers this allocation. Block IDs are link-relative.
+                module, factory = provider.split(":")
+                self.link = getattr(importlib.import_module(module), factory)(
+                    self.scratch, block_count, name
+                )
+            elif (
+                self.direct
+                and target
+                and queue_id
+                and first_block is not None
+                and first_block >= 0
+            ):
+                self.link = bridge.DirectLink()
+                try:
+                    self.link.open(
+                        target,
+                        target_index,
+                        queue_id,
+                        first_block,
+                        block_count,
+                        self.scratch.device.index,
+                        self.scratch.data_ptr(),
+                        self.scratch.numel(),
+                    )
+                except BaseException:
+                    self.close()
+                    raise
+            elif (
+                not self.direct
+                and exchange_directory
+                and hca
+                and first_block is not None
+                and first_block >= 0
+            ):
+                directory = Path(exchange_directory)
+                ack = directory / "connected"
+                if ack.exists():
+                    raise ValueError(
+                        "use a fresh endpoint exchange directory for this worker"
+                    )
+                self.link = bridge.RemoteLink()
+                try:
+                    peer = self.link.prepare(
+                        hca,
+                        (directory / "target.bin").read_bytes(),
+                        first_block,
+                        block_count,
+                        self.scratch.device.index,
+                        self.scratch.data_ptr(),
+                        self.scratch.numel(),
+                    )
+                    # Publish the complete descriptor exactly once. The target
+                    # creates 'connected' after its connect operation succeeds.
+                    with (directory / "peer.tmp").open("xb") as f:
+                        f.write(peer)
+                    os.link(directory / "peer.tmp", directory / "peer.bin")
+                    deadline = time.monotonic() + connect_timeout
+                    while not ack.is_file():
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                "target did not acknowledge the MFlashKV peer"
+                            )
+                        time.sleep(0.05)
+                    self.link.activate()
+                except BaseException:
+                    self.close()
+                    raise
+            else:
+                raise ValueError(
+                    "supply a provisioned link provider or a dedicated local target and granted extent"
+                )
+
+    def _settle(self):
+        if self.active is not None:
+            self.active.finish()
+        if self.fault or self.closed:
+            raise OSError("MFlashKV link unavailable")
+
+    def _transfer(self, pages, write=None):
+        self._settle()
+        with torch.cuda.device(self.device):
+            self.stream.wait_stream(torch.cuda.current_stream())
+        operation = _Transfer(self, pages, write)
+        self.active = operation
+        operation.start()
+        return operation
+
+    def seal(self, data):
+        self._settle()
+        size = data.numel() // PAGE
+        for i, (first, count) in enumerate(self.free):
+            if count >= size:
+                break
+        else:
+            raise MemoryError("granted MFlashKV extent exhausted")
+        self.free[i : i + 1] = [(first + size, count - size)] if count > size else []
+        try:
+            self._transfer(range(first, first + size), data.view(-1, PAGE)).finish()
+        except BaseException:
+            if not self.fault:
+                self._release(first, size)
+            raise
+        return _Extent(self, first, size)
+
+    def _release(self, first, count):
+        if self.fault:
+            return
+        spans = sorted([*self.free, (first, count)])
+        self.free = []
+        for start, length in spans:
+            if self.free and sum(self.free[-1]) == start:
+                old, n = self.free[-1]
+                self.free[-1] = (old, n + length)
+            else:
+                self.free.append((start, length))
+
+    def close(self):
+        if self.closed:
+            return
+        try:
+            if self.active is not None and not self.fault:
+                self.active.finish()
+        finally:
+            try:
+                self.link.close()
+            except BaseException:
+                _quarantined.append(self)
+                raise
+            self.descriptors = None
+            self.active = None
+            self.closed = True
+
+
+class _Extent:
+    def __init__(self, tier, first, size):
+        self.tier = tier
+        self.first = first
+        self.size = size
+
+    def submit(self, pages):
+        if any(not 0 <= p < self.size for p in pages):
+            raise ValueError("read exceeds sealed extent")
+        return self.tier._transfer(tuple(self.first + p for p in pages)).finish
+
+    def close(self):
+        self.tier._release(self.first, self.size)
+
+
+class _Transfer:
+    def __init__(self, tier, pages, write):
+        self.tier = tier
+        self.pages = pages
+        self.write = write
+        self.offset = 0
+        self.count = 0
+        self.done = False
+        self.output = None
+
+    def _enqueue(self):
+        t = self.tier
+        remaining = len(self.pages) - self.offset
+        self.count = min(t.scratch.size(0), remaining)
+        batch_pages = self.pages[self.offset : self.offset + self.count]
+        if self.write is not None:
+            t.scratch[: self.count].copy_(
+                self.write[self.offset : self.offset + self.count]
+            )
+
+        def device_bytes(raw):
+            return torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(t.device)
+
+        items = device_bytes(
+            t.bridge.requests(batch_pages, t.scratch.data_ptr(), t.link.lkey)
+        )
+        count = torch.tensor([self.count], dtype=torch.int32, device=t.device)
+        status = torch.full(
+            (self.count, t.bridge.status_bytes // 4),
+            -1,
+            dtype=torch.int32,
+            device=t.device,
+        )
+        batch = device_bytes(
+            t.bridge.batch(
+                t.link.device_link,
+                items.data_ptr(),
+                count.data_ptr(),
+                self.count,
+                status.data_ptr(),
+            )
+        )
+        t.descriptors = items, count, status, batch
+        if t.bridge.submit(
+            t.direct, batch.data_ptr(), t.stream.cuda_stream, self.write is not None
+        ):
+            raise OSError("MFlashKV submit failed")
+
+    def start(self):
+        t = self.tier
+        try:
+            with torch.cuda.device(t.device), torch.cuda.stream(t.stream):
+                if self.write is None:
+                    self.output = torch.empty(
+                        (len(self.pages), PAGE), dtype=torch.uint8, device=t.device
+                    )
+                self._enqueue()
+        except BaseException:
+            t.fault = True
+            raise
+
+    def finish(self):
+        if self.done:
+            return self.output
+        t = self.tier
+        if t.fault:
+            raise OSError("MFlashKV link quarantined")
+        try:
+            with torch.cuda.device(t.device), torch.cuda.stream(t.stream):
+                while self.offset < len(self.pages):
+                    _, _, status, batch = t.descriptors
+                    if t.bridge.finish(
+                        t.direct, batch.data_ptr(), t.stream.cuda_stream
+                    ):
+                        raise OSError("MFlashKV finish failed")
+                    if not (status[:, 0] == t.bridge.success).all().item():
+                        raise OSError("MFlashKV page completion failed")
+                    if self.output is not None:
+                        self.output[self.offset : self.offset + self.count].copy_(
+                            t.scratch[: self.count]
+                        )
+                    self.offset += self.count
+                    if self.offset < len(self.pages):
+                        self._enqueue()
+                t.stream.synchronize()
+        except BaseException:
+            t.fault = True
+            raise
+        self.done = True
+        t.active = None
+        t.descriptors = None
+        return self.output

@@ -32,6 +32,9 @@
 #include "umbp/distributed/distributed_client.h"
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/types.h"
+#ifdef UMBP_ENABLE_GDS
+#include "umbp/distributed/transfer/gds_engine.h"
+#endif
 #include "umbp/local/host_mem_allocator.h"
 #include "umbp/umbp_client.h"
 
@@ -41,6 +44,30 @@ namespace mori {
 using namespace umbp;
 
 void RegisterMoriUmbp(py::module_& m) {
+#ifdef UMBP_ENABLE_GDS
+  // The caller holds an O_DIRECT fd and owns the page-aligned GPU scratch
+  // buffer. The worker selects its HIP device before entering this binding.
+  m.def("umbp_read_hipfile_pages",
+        [](int fd, uint64_t bytes, const std::vector<uint64_t>& pages, uintptr_t ptr, int device) {
+          constexpr size_t page_bytes = 4096;
+          if (ptr == 0 || ptr % page_bytes || pages.size() > SIZE_MAX / page_bytes)
+            throw std::invalid_argument("invalid hipFile destination");
+          GdsEngine engine;
+          auto src = engine.RegisterFile(fd, 0, bytes);
+          if (!src.IsFile()) throw std::runtime_error("hipFile file registration failed");
+          auto dst = TransferRef::HostBytes(reinterpret_cast<void*>(ptr), pages.size() * page_bytes,
+                                            io::MemoryLocationType::GPU, device);
+          std::vector<TransferItem> items;
+          items.reserve(pages.size());
+          for (size_t i = 0; i < pages.size(); ++i) {
+            if (pages[i] >= bytes / page_bytes) throw std::out_of_range("invalid KV page");
+            items.push_back({src, pages[i] * page_bytes, dst, i * page_bytes, page_bytes, i});
+          }
+          std::vector<size_t> failures;
+          if (!engine.Transfer(items, &failures)) throw std::runtime_error("hipFile read failed");
+        },
+        py::call_guard<py::gil_scoped_release>());
+#endif
   py::enum_<HostBufferBacking>(m, "UMBPHostBufferBacking")
       .value("Anonymous", HostBufferBacking::kAnonymous)
       .value("AnonymousHugetlb", HostBufferBacking::kAnonymousHugetlb)
