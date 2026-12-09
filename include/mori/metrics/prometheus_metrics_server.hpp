@@ -45,6 +45,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -139,6 +140,18 @@ class MetricsServer {
   void observeAggregated(std::string_view name, std::string_view help, const Labels& labels,
                          const std::vector<double>& bounds,
                          const std::vector<uint64_t>& bucket_counts, uint64_t count, double sum);
+
+  // Drop every labeled gauge, counter and histogram series that carries the
+  // label pair `label`="`value`" (for a node that is gone, so it stops being
+  // exported), and any family left with no series. Unlabeled metrics are
+  // untouched. A later update recreates the series from zero. Label values are
+  // stored unescaped, so this assumes `value` and the other label values on
+  // those series contain no double quote.
+  void removeSeries(std::string_view label, std::string_view value);
+
+  // Every value `label` takes across the labeled series (same unescaped-value
+  // assumption as removeSeries), e.g. to find series for a node that is gone.
+  std::set<std::string> labelValues(std::string_view label) const;
 
   // ------------------------------------------------------------------
   // Accessors

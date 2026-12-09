@@ -114,7 +114,9 @@ AREAS = [
         "docs",
         (),
         r"(\.md|\.rst|\.png|\.jpg|\.svg)$|^docs/|^LICENSE|^\.gitignore$|^\.claude/"
-        r"|^\.github/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE|CODEOWNERS)|^src/umbp/doc/",
+        r"|^\.github/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE|CODEOWNERS)|^src/umbp/doc/"
+        # Deployment manifests: no lane applies them.
+        r"|^deploy/",
     ),
     # Lint and style configs: only the pre-commit check reads them.
     (

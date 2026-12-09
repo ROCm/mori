@@ -20,7 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Two test suites:
+// Three test suites:
 //
 // 1. MasterClientMetricsTest — unit tests for MasterClient::AddCounter,
 //    SetGauge, and Observe buffering.  Uses a fake recording server that
@@ -31,6 +31,12 @@
 //    single-node PoolClient reports correct Put/Get byte counts (traffic=local)
 //    through the full pipeline: PoolClient → MasterClient buffer →
 //    ReportMetrics RPC → MasterServer → Prometheus HTTP endpoint.
+//
+// 3. MasterReaperMetricsTest — integration test verifying that the master's
+//    client count drops when the reaper expires a node that stopped
+//    heartbeating without unregistering.
+//
+// Suites 2 and 3 share RealMasterTest, a MasterServer with a Prometheus port.
 //
 // main() shortens the independently configured heartbeat and metrics intervals
 // before either suite constructs a client.
@@ -364,23 +370,18 @@ static double ParseMetricValue(const std::string& body, const std::string& name,
 constexpr size_t kLocalPageSize = 4096;
 constexpr size_t kLocalBufSize = 8 << 20;
 
-class PoolClientLocalByteTrackingTest : public ::testing::Test {
+// A real MasterServer with a Prometheus port, run on its own thread. Fixtures
+// adjust its configuration through ConfigureMaster().
+class RealMasterTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    src_ = std::malloc(kLocalPageSize);
-    dst_ = std::malloc(kLocalPageSize);
-    ASSERT_NE(src_, nullptr);
-    ASSERT_NE(dst_, nullptr);
-    std::memset(src_, 0xAB, kLocalPageSize);
-    std::memset(dst_, 0, kLocalPageSize);
-
-    // The master's gRPC port and the IO engine's port are requested as 0 and
-    // read back, so neither is reserved and released. metrics_port_ cannot be:
-    // MasterServerConfig takes it as a number, treats 0 as "no metrics server",
-    // and exposes no accessor for what it bound. Losing AllocPort's
-    // reserve-close-rebind race throws inside MetricsServer's constructor on
-    // the Run() thread, which is std::terminate rather than a test failure, so
-    // retry the whole server on a fresh port instead.
+    // The master's gRPC port is requested as 0 and read back, so it is never
+    // reserved and released. metrics_port_ cannot be: MasterServerConfig takes
+    // it as a number, treats 0 as "no metrics server", and exposes no accessor
+    // for what it bound. Losing AllocPort's reserve-close-rebind race throws
+    // inside MetricsServer's constructor on the Run() thread, which is
+    // std::terminate rather than a test failure, so retry the whole server on
+    // a fresh port instead.
     constexpr int kMaxAttempts = 8;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
       metrics_port_ = AllocPort();
@@ -390,6 +391,7 @@ class PoolClientLocalByteTrackingTest : public ::testing::Test {
       master_cfg.registry_config.heartbeat_ttl = std::chrono::seconds(1);
       master_cfg.listen_address = "0.0.0.0:0";
       master_cfg.metrics_port = metrics_port_;
+      ConfigureMaster(&master_cfg);
       master_ = std::make_unique<MasterServer>(std::move(master_cfg));
       run_failed_.store(false);
       server_thread_ = std::thread([this] {
@@ -422,11 +424,42 @@ class PoolClientLocalByteTrackingTest : public ::testing::Test {
     ASSERT_FALSE(run_failed_.load()) << "MasterServer::Run() kept failing to bind a metrics port";
     ASSERT_NE(master_->GetBoundPort(), 0);
     master_port_ = static_cast<uint16_t>(master_->GetBoundPort());
+  }
+
+  // Lets a fixture change the master's configuration before it starts.
+  virtual void ConfigureMaster(MasterServerConfig* /*config*/) {}
+
+  void TearDown() override {
+    if (master_) master_->Shutdown();
+    if (server_thread_.joinable()) server_thread_.join();
+  }
+
+  std::string MasterAddress() const { return "localhost:" + std::to_string(master_port_); }
+
+  uint16_t master_port_ = 0;
+  uint16_t metrics_port_ = 0;
+  std::unique_ptr<MasterServer> master_;
+  std::thread server_thread_;
+  std::atomic<bool> run_failed_{false};
+};
+
+class PoolClientLocalByteTrackingTest : public RealMasterTest {
+ protected:
+  void SetUp() override {
+    src_ = std::malloc(kLocalPageSize);
+    dst_ = std::malloc(kLocalPageSize);
+    ASSERT_NE(src_, nullptr);
+    ASSERT_NE(dst_, nullptr);
+    std::memset(src_, 0xAB, kLocalPageSize);
+    std::memset(dst_, 0, kLocalPageSize);
+
+    RealMasterTest::SetUp();
+    if (HasFatalFailure()) return;
 
     PoolClientConfig cfg;
     cfg.master_config.node_id = "node-local";
     cfg.master_config.node_address = "127.0.0.1";
-    cfg.master_config.master_address = "localhost:" + std::to_string(master_port_);
+    cfg.master_config.master_address = MasterAddress();
     cfg.io_engine.host = "0.0.0.0";
     cfg.io_engine.port = 0;
     cfg.dram_page_size = kLocalPageSize;
@@ -443,19 +476,13 @@ class PoolClientLocalByteTrackingTest : public ::testing::Test {
 
   void TearDown() override {
     if (client_) client_->Shutdown();
-    if (master_) master_->Shutdown();
-    if (server_thread_.joinable()) server_thread_.join();
+    RealMasterTest::TearDown();
     std::free(src_);
     std::free(dst_);
   }
 
-  uint16_t master_port_ = 0;
-  uint16_t metrics_port_ = 0;
   void* src_ = nullptr;
   void* dst_ = nullptr;
-  std::unique_ptr<MasterServer> master_;
-  std::thread server_thread_;
-  std::atomic<bool> run_failed_{false};
   std::unique_ptr<PoolClient> client_;
 };
 
@@ -829,6 +856,213 @@ TEST_F(PoolClientLogicalTierMetricsTest, PublishesCapacityPerLogicalTier) {
   // Only the entry tier takes new PUTs; cold is reachable by offload alone.
   EXPECT_EQ(ParseMetricValue(body, "mori_umbp_client_logical_tier_put_eligible", hot), 1.0);
   EXPECT_EQ(ParseMetricValue(body, "mori_umbp_client_logical_tier_put_eligible", cold), 0.0);
+}
+
+// ============================================================
+//  Suite 3: master client count after a reaper expiry (integration)
+//  Uses a real MasterServer with Prometheus metrics port.
+// ============================================================
+
+class MasterReaperMetricsTest : public RealMasterTest {
+ protected:
+  // Expire a node 2 s after its last heartbeat and erase it 1 s after that,
+  // checked every second.
+  void ConfigureMaster(MasterServerConfig* config) override {
+    config->registry_config.max_missed_heartbeats = 2;
+    config->registry_config.reaper_interval = std::chrono::seconds(1);
+    config->registry_config.expired_client_retention = std::chrono::seconds(1);
+  }
+
+  std::unique_ptr<MasterClient> Register(const std::string& node_id) {
+    UMBPMasterClientConfig cfg;
+    cfg.node_id = node_id;
+    cfg.node_address = "127.0.0.1";
+    cfg.master_address = MasterAddress();
+    auto client = std::make_unique<MasterClient>(cfg);
+    auto status = client->RegisterSelf({{TierType::DRAM, {1 << 20, 1 << 20}}});
+    EXPECT_TRUE(status.ok()) << status.error_message();
+    return client;
+  }
+
+  double ClientCount() const {
+    return ParseMetricValue(FetchPrometheusMetrics(metrics_port_), "mori_umbp_client_count", "");
+  }
+
+  // Whether /metrics still exports any series labelled node=<node_id>.
+  bool Exported(const std::string& node_id) const {
+    return FetchPrometheusMetrics(metrics_port_).find("node=\"" + node_id + "\"") !=
+           std::string::npos;
+  }
+
+  // Requests a MasterClient would not send as they are (it re-registers when
+  // the master answers UNKNOWN), straight through the master's gRPC stub.
+  std::unique_ptr<::umbp::UMBPMaster::Stub> Stub() const {
+    return ::umbp::UMBPMaster::NewStub(
+        grpc::CreateChannel(MasterAddress(), grpc::InsecureChannelCredentials()));
+  }
+
+  // A heartbeat carrying everything the master turns into node state: capacity,
+  // a live-key count, an event and the peer-driven eviction flag.
+  ::umbp::HeartbeatResponse Heartbeat(const std::string& node_id, bool full_sync) const {
+    ::umbp::HeartbeatRequest req;
+    req.set_node_id(node_id);
+    req.set_is_full_sync(full_sync);
+    req.set_peer_driven_eviction(true);
+    auto* cap = req.add_tier_capacities();
+    cap->set_tier(::umbp::TIER_DRAM);
+    cap->set_total_capacity_bytes(1 << 20);
+    cap->set_available_capacity_bytes(1 << 20);
+    auto* count = req.add_tier_kv_counts();
+    count->set_tier(::umbp::TIER_DRAM);
+    count->set_count(1);
+    ::umbp::HeartbeatResponse resp;
+    grpc::ClientContext ctx;
+    const auto status = Stub()->Heartbeat(&ctx, req, &resp);
+    EXPECT_TRUE(status.ok()) << status.error_message();
+    return resp;
+  }
+
+  void ReportGauge(const std::string& node_id) const {
+    ::umbp::ReportMetricsRequest req;
+    req.set_node_id(node_id);
+    auto* sample = req.add_metrics();
+    sample->set_name("mori_umbp_test_gauge");
+    sample->set_help("test");
+    sample->set_gauge_value(1);
+    ::umbp::ReportMetricsResponse resp;
+    grpc::ClientContext ctx;
+    const auto status = Stub()->ReportMetrics(&ctx, req, &resp);
+    EXPECT_TRUE(status.ok()) << status.error_message();
+  }
+
+  void TearDown() override {
+    // Clients unregister on destruction, which needs the master still up.
+    clients_.clear();
+    RealMasterTest::TearDown();
+  }
+
+  std::vector<std::unique_ptr<MasterClient>> clients_;
+};
+
+// A server that dies without unregistering (OOM kill, lost node) is expired by
+// the reaper; mori_umbp_client_count must count it out then, not only on a
+// graceful UnregisterClient.
+TEST_F(MasterReaperMetricsTest, ReaperExpiryUpdatesClientCount) {
+  clients_.push_back(Register("stays"));
+  clients_.push_back(Register("crashes"));
+  clients_[0]->StartHeartbeat();  // "crashes" never heartbeats
+  EXPECT_EQ(ClientCount(), 2.0);
+
+  double count = -1;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < deadline && (count = ClientCount()) != 1.0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  EXPECT_EQ(count, 1.0) << "the expired server is still counted";
+}
+
+// With a new node id on every server start, each crash used to leave its
+// capacity series behind for good. Once the expired node's retention runs out
+// the master erases it and stops exporting it; a live node keeps its series.
+TEST_F(MasterReaperMetricsTest, ErasedNodeIsNoLongerExported) {
+  clients_.push_back(Register("stays"));
+  clients_.push_back(Register("crashes"));
+  clients_[0]->StartHeartbeat();
+  ASSERT_TRUE(Exported("crashes"));
+
+  bool exported = true;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while (std::chrono::steady_clock::now() < deadline && (exported = Exported("crashes"))) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  EXPECT_FALSE(exported) << "the erased node's series are still exported";
+  EXPECT_TRUE(Exported("stays"));
+}
+
+// A server that shuts down cleanly unregisters; its series go at once and do
+// not come back. The client's metrics thread is still running here (it stops
+// only on destruction) and reports the unregister RPC's own latency under
+// node="leaves" within one 10 ms interval; the master must drop that report.
+TEST_F(MasterReaperMetricsTest, UnregisteredNodeIsNoLongerExported) {
+  clients_.push_back(Register("leaves"));
+  ASSERT_TRUE(Exported("leaves"));
+  ASSERT_TRUE(clients_[0]->UnregisterSelf().ok());
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_FALSE(Exported("leaves")) << "after " << i * 100 << " ms";
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+}
+
+// A node the master has no record of (never registered, unregistered, or
+// erased) gets UNKNOWN for its heartbeats and must not gain series from them or
+// from its metric reports: nothing would ever remove those.
+TEST_F(MasterReaperMetricsTest, NodeTheMasterDoesNotKnowIsNotExported) {
+  EXPECT_EQ(Heartbeat("ghost", /*full_sync=*/false).status(), ::umbp::CLIENT_STATUS_UNKNOWN);
+  EXPECT_EQ(Heartbeat("ghost", /*full_sync=*/true).status(), ::umbp::CLIENT_STATUS_UNKNOWN);
+  ReportGauge("ghost");
+  EXPECT_FALSE(Exported("ghost"));
+}
+
+// Writers other than heartbeats and reports also label series with a node id
+// the master may not know, e.g. a rejected external-KV report. Nothing ever
+// removed those either.
+TEST_F(MasterReaperMetricsTest, UnknownNodeSeriesFromOtherWritersAreSweptAway) {
+  ::umbp::ReportExternalKvBlocksRequest req;
+  req.set_node_id("stranger");
+  req.add_hashes("h1");
+  req.set_tier(::umbp::TIER_DRAM);
+  ::umbp::ReportExternalKvBlocksResponse resp;
+  grpc::ClientContext ctx;
+  ASSERT_TRUE(Stub()->ReportExternalKvBlocks(&ctx, req, &resp).ok());
+
+  bool exported = true;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline && (exported = Exported("stranger"))) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  EXPECT_FALSE(exported) << "series for a node the master does not know are never removed";
+}
+
+// Long enough a retention that an expired node is still there to come back.
+class MasterRevivalMetricsTest : public MasterReaperMetricsTest {
+ protected:
+  void ConfigureMaster(MasterServerConfig* config) override {
+    MasterReaperMetricsTest::ConfigureMaster(config);
+    config->registry_config.expired_client_retention = std::chrono::seconds(60);
+  }
+};
+
+// The reaper counts an expired node out; a full-sync heartbeat revives its
+// record, and the count must take it back in.
+TEST_F(MasterRevivalMetricsTest, NodeRevivedByFullSyncIsCountedAgain) {
+  clients_.push_back(Register("returns"));  // never heartbeats on its own
+  ASSERT_EQ(ClientCount(), 1.0);
+  double count = -1;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < deadline && (count = ClientCount()) != 0.0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  ASSERT_EQ(count, 0.0) << "the node was never expired";
+
+  EXPECT_EQ(Heartbeat("returns", /*full_sync=*/true).status(), ::umbp::CLIENT_STATUS_ALIVE);
+  EXPECT_EQ(ClientCount(), 1.0) << "the revived node is not counted";
+}
+
+// A node the reaper expired is still on record until its retention ends, and
+// may come back. Its metric reports must be kept meanwhile: the client has
+// already handed those counter deltas over and will not send them again.
+TEST_F(MasterRevivalMetricsTest, ExpiredNodeReportsAreKept) {
+  clients_.push_back(Register("quiet"));  // never heartbeats on its own
+  double count = -1;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < deadline && (count = ClientCount()) != 0.0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  ASSERT_EQ(count, 0.0) << "the node was never expired";
+
+  ReportGauge("quiet");
+  EXPECT_NE(FetchPrometheusMetrics(metrics_port_).find("mori_umbp_test_gauge{node=\"quiet\"}"),
+            std::string::npos);
 }
 
 }  // namespace

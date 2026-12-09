@@ -99,9 +99,14 @@ class MasterServer {
   std::condition_variable hit_index_gc_cv_;
 
   // Client-expiry reaper.  Formerly owned by ClientRegistry; the schedule
-  // (timer + cv) lives here now and the per-tick action is a single
-  // store_->ExpireStaleClients(cutoff) call, where cutoff is on the
-  // system_clock basis so it's comparable to the records' last_heartbeat.
+  // (timer + cv) lives here now. Each tick runs two passes, with cutoffs on
+  // the system_clock basis so they compare with the records' last_heartbeat:
+  // store_->ExpireStaleClients(cutoff) flips silent ALIVE records to EXPIRED
+  // (then a client-count refresh when it expired anyone), and
+  // store_->EraseExpiredClients(cutoff - retention) deletes EXPIRED records
+  // silent past UMBP_EXPIRED_CLIENT_RETENTION_SEC, after which the service
+  // forgets their metric series and eviction mode. Then it forgets the series
+  // of any node id the store has no record of, whatever wrote them.
   void StartReaper();
   void StopReaper();
   void ReaperLoop();
