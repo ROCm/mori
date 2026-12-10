@@ -29,9 +29,12 @@
 #include <hip/hip_runtime.h>
 #include <sys/mman.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "umbp/common/hsa_batch_copy.h"
@@ -113,12 +116,27 @@ void ExpectFragments(const char* actual, const char* expected, char gap, const c
   }
 }
 
-std::vector<HsaCopyFragment> Fragments(const char* src, char* dst) {
-  std::vector<HsaCopyFragment> fragments;
-  for (int i = 0; i < kFragments; ++i) {
-    fragments.push_back({src + i * kStride, dst + i * kStride, kFragment});
-  }
+HsaCopyList Fragments(const char* src, char* dst, int count = kFragments) {
+  HsaCopyList fragments;
+  for (int i = 0; i < count; ++i) fragments.Add(src + i * kStride, dst + i * kStride, kFragment);
   return fragments;
+}
+
+// The lists hold the fragments in order, leave out those of 0 bytes, and keep a prefix.
+TEST(HsaCopyList, KeepsOrderLeavesOutEmptyFragmentsAndTruncates) {
+  char a[4], b[4];
+  HsaCopyList list;
+  list.Add(a, b, 1);
+  list.Add(a + 1, b + 1, 0);
+  list.Add(a + 2, b + 2, 2);
+  ASSERT_EQ(list.size(), 2u);
+  EXPECT_EQ(list.src()[1], a + 2);
+  EXPECT_EQ(list.dst()[1], b + 2);
+  EXPECT_EQ(list.bytes()[1], 2u);
+  list.Truncate(1);
+  ASSERT_EQ(list.size(), 1u);
+  EXPECT_EQ(list.src()[0], a);
+  EXPECT_EQ(list.bytes()[0], 1u);
 }
 
 TEST(HsaBatchCopy, HostToGpuAndBackAcrossSeveralOps) {
@@ -140,8 +158,7 @@ TEST(HsaBatchCopy, HostToGpuAndBackAcrossSeveralOps) {
 
   std::string error;
   auto fragments = Fragments(host_gpu, static_cast<char*>(device));
-  ASSERT_EQ(HsaBatchCopy(-1, 0, fragments.data(), fragments.size(), &error), HsaCopyStatus::kDone)
-      << error;
+  ASSERT_EQ(HsaBatchCopy(-1, 0, fragments, &error), HsaCopyStatus::kDone) << error;
   std::vector<char> on_device(span);
   ASSERT_EQ(hipMemcpy(on_device.data(), device, span, hipMemcpyDeviceToHost), hipSuccess);
   ExpectFragments(on_device.data(), original.data(), 0, "to the device");
@@ -149,7 +166,7 @@ TEST(HsaBatchCopy, HostToGpuAndBackAcrossSeveralOps) {
   // And back, into a host region that was zeroed.
   std::memset(host.data(), 0, span);
   auto back = Fragments(static_cast<char*>(device), host_gpu);
-  ASSERT_EQ(HsaBatchCopy(0, -1, back.data(), back.size(), &error), HsaCopyStatus::kDone) << error;
+  ASSERT_EQ(HsaBatchCopy(0, -1, back, &error), HsaCopyStatus::kDone) << error;
   ExpectFragments(host.data(), original.data(), 0, "from the device");
   (void)hipFree(device);
 }
@@ -174,8 +191,7 @@ TEST(HsaBatchCopy, BetweenTwoGpus) {
 
   std::string error;
   auto fragments = Fragments(static_cast<char*>(from), static_cast<char*>(to));
-  ASSERT_EQ(HsaBatchCopy(0, 1, fragments.data(), fragments.size(), &error), HsaCopyStatus::kDone)
-      << error;
+  ASSERT_EQ(HsaBatchCopy(0, 1, fragments, &error), HsaCopyStatus::kDone) << error;
   std::vector<char> landed(span);
   ASSERT_EQ(hipMemcpy(landed.data(), to, span, hipMemcpyDeviceToHost), hipSuccess);
   ExpectFragments(landed.data(), pattern.data(), 0, "gpu to gpu");
@@ -197,14 +213,15 @@ void EnablePeers(const std::vector<int>& devices) {
   (void)hipGetLastError();
 }
 
-// UMBP_HBM_COPY_HSA_RELAY (the test_hbm_copy_hsa_relay run sets it): a batch between
-// two GPUs shared out over the source's engine and the relays' engines lands in full,
-// and the relays were used.  Skips without the variable.
+// UMBP_HBM_COPY_HSA_RELAY (the test_hbm_copy_hsa_relay and _pull runs set it): a batch
+// between two GPUs shared out over the source's engine and the relays' engines lands in
+// full, and the relays were used.  Skips without the variable, or with "all" on a host
+// with no third GPU.
 TEST(HsaBatchCopy, BetweenTwoGpusThroughRelays) {
-  SKIP_UNLESS_READY(3)
+  SKIP_UNLESS_READY(2)
   const size_t span = kStride * kFragments;
   const std::vector<int> relays = HsaBatchRelayCandidates(0, 1, span);
-  if (relays.empty()) GTEST_SKIP() << "UMBP_HBM_COPY_HSA_RELAY is not set";
+  if (relays.empty()) GTEST_SKIP() << "no relay for GPU 0 -> 1 (UMBP_HBM_COPY_HSA_RELAY)";
   std::vector<int> devices = {0, 1};
   devices.insert(devices.end(), relays.begin(), relays.end());
   EnablePeers(devices);
@@ -223,9 +240,7 @@ TEST(HsaBatchCopy, BetweenTwoGpusThroughRelays) {
   std::string error;
   const uint64_t relayed = HsaBatchRelayCount();
   auto fragments = Fragments(static_cast<char*>(from), static_cast<char*>(to));
-  ASSERT_EQ(HsaBatchCopy(0, 1, fragments.data(), fragments.size(), &error, relays),
-            HsaCopyStatus::kDone)
-      << error;
+  ASSERT_EQ(HsaBatchCopy(0, 1, fragments, &error, relays), HsaCopyStatus::kDone) << error;
   EXPECT_EQ(HsaBatchRelayCount(), relayed + 1);
   std::vector<char> landed(span);
   ASSERT_EQ(hipMemcpy(landed.data(), to, span, hipMemcpyDeviceToHost), hipSuccess);
@@ -237,9 +252,9 @@ TEST(HsaBatchCopy, BetweenTwoGpusThroughRelays) {
 // A batch with fewer fragments than paths uses as many paths as it has fragments, and
 // one fragment is not relayed at all.
 TEST(HsaBatchCopy, RelaysAreNotUsedBeyondTheFragments) {
-  SKIP_UNLESS_READY(3)
+  SKIP_UNLESS_READY(2)
   const std::vector<int> relays = HsaBatchRelayCandidates(0, 1, 1ULL << 30);
-  if (relays.empty()) GTEST_SKIP() << "UMBP_HBM_COPY_HSA_RELAY is not set";
+  if (relays.empty()) GTEST_SKIP() << "no relay for GPU 0 -> 1 (UMBP_HBM_COPY_HSA_RELAY)";
   std::vector<int> devices = {0, 1};
   devices.insert(devices.end(), relays.begin(), relays.end());
   EnablePeers(devices);
@@ -262,14 +277,9 @@ TEST(HsaBatchCopy, RelaysAreNotUsedBeyondTheFragments) {
     ASSERT_EQ(hipMemset(to, 0, span), hipSuccess);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
     const uint64_t relayed = HsaBatchRelayCount();
-    std::vector<HsaCopyFragment> fragments;
-    for (size_t i = 0; i < count; ++i) {
-      fragments.push_back({static_cast<char*>(from) + i * kStride,
-                           static_cast<char*>(to) + i * kStride, kFragment});
-    }
-    ASSERT_EQ(HsaBatchCopy(0, 1, fragments.data(), fragments.size(), &error, relays),
-              HsaCopyStatus::kDone)
-        << error;
+    const HsaCopyList fragments =
+        Fragments(static_cast<char*>(from), static_cast<char*>(to), static_cast<int>(count));
+    ASSERT_EQ(HsaBatchCopy(0, 1, fragments, &error, relays), HsaCopyStatus::kDone) << error;
     EXPECT_EQ(HsaBatchRelayCount(), relayed + (count > 1 ? 1 : 0)) << count << " fragments";
     ASSERT_EQ(hipMemcpy(landed.data(), to, span, hipMemcpyDeviceToHost), hipSuccess);
     ExpectFragments(landed.data(), pattern.data(), 0, "few fragments through relays",
@@ -279,20 +289,115 @@ TEST(HsaBatchCopy, RelaysAreNotUsedBeyondTheFragments) {
   (void)hipFree(to);
 }
 
-// Which GPUs may be relays: the configured ones, never the two the copy is between,
-// and only for a GPU -> GPU batch of at least the minimum size.
+// Which GPUs may be relays: the configured ones, never the source, the destination
+// only first and only with "pull", no GPU twice, and only for a GPU -> GPU batch of at
+// least the minimum size.
 TEST(HsaBatchCopy, RelayCandidatesLeaveOutEndpointsHostAndSmallBatches) {
-  SKIP_UNLESS_READY(3)
+  SKIP_UNLESS_READY(2)
   const std::vector<int> relays = HsaBatchRelayCandidates(0, 1, 1ULL << 30);
-  if (relays.empty()) GTEST_SKIP() << "UMBP_HBM_COPY_HSA_RELAY is not set";
-  for (const int device : relays) {
-    EXPECT_NE(device, 0);
-    EXPECT_NE(device, 1);
+  if (relays.empty()) GTEST_SKIP() << "no relay for GPU 0 -> 1 (UMBP_HBM_COPY_HSA_RELAY)";
+  for (size_t i = 0; i < relays.size(); ++i) {
+    EXPECT_NE(relays[i], 0);
+    if (i > 0) EXPECT_NE(relays[i], 1) << "the destination can only come first";
+    for (size_t j = 0; j < i; ++j) EXPECT_NE(relays[i], relays[j]);
   }
   EXPECT_TRUE(HsaBatchRelayCandidates(0, 1, 4096).empty());         // under the minimum
   EXPECT_TRUE(HsaBatchRelayCandidates(-1, 1, 1ULL << 30).empty());  // a host side
   EXPECT_TRUE(HsaBatchRelayCandidates(0, -1, 1ULL << 30).empty());
   EXPECT_TRUE(HsaBatchRelayCandidates(1, 1, 1ULL << 30).empty());  // one device
+}
+
+// The destination's own engine as the second path ("pull"), whatever the variable says:
+// half of the batch is copied by GPU 0's engine, half by GPU 1's, which reads GPU 0's
+// memory through peer access.  ROCr takes a GPU named as the op's src_agent as the copy
+// engine even when it holds the destination and not the source.
+TEST(HsaBatchCopy, TheDestinationsEngineCopiesHalf) {
+  SKIP_UNLESS_READY(2)
+  EnablePeers({0, 1});
+  const size_t span = kStride * kFragments;
+  std::vector<char> pattern(span);
+  FillPattern(pattern.data(), span, 7);
+  void *from = nullptr, *to = nullptr;
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  ASSERT_EQ(hipMalloc(&from, span), hipSuccess);
+  ASSERT_EQ(hipMemcpy(from, pattern.data(), span, hipMemcpyHostToDevice), hipSuccess);
+  ASSERT_EQ(hipSetDevice(1), hipSuccess);
+  ASSERT_EQ(hipMalloc(&to, span), hipSuccess);
+  ASSERT_EQ(hipMemset(to, 0, span), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+
+  std::string error;
+  const uint64_t relayed = HsaBatchRelayCount();
+  auto fragments = Fragments(static_cast<char*>(from), static_cast<char*>(to));
+  ASSERT_EQ(HsaBatchCopy(0, 1, fragments, &error, {1}), HsaCopyStatus::kDone) << error;
+  EXPECT_EQ(HsaBatchRelayCount(), relayed + 1);
+  std::vector<char> landed(span);
+  ASSERT_EQ(hipMemcpy(landed.data(), to, span, hipMemcpyDeviceToHost), hipSuccess);
+  ExpectFragments(landed.data(), pattern.data(), 0, "gpu to gpu, half pulled");
+  (void)hipFree(from);
+  (void)hipFree(to);
+}
+
+// Several threads copying at once, each over the source's and the destination's engines
+// and any relays: each thread hands the paths beyond the first to its own submit
+// threads.  Every batch is checked.  Between some batches a thread waits long enough for
+// its submit threads to fall asleep, so that waking them is covered as well as finding
+// them awake.
+TEST(HsaBatchCopy, ConcurrentCallersOverSeveralPaths) {
+  SKIP_UNLESS_READY(2)
+  std::vector<int> relays = {1};
+  for (const int device : HsaBatchRelayCandidates(0, 1, 1ULL << 30)) {
+    if (device != 1) relays.push_back(device);
+  }
+  std::vector<int> devices = {0, 1};
+  devices.insert(devices.end(), relays.begin() + 1, relays.end());
+  EnablePeers(devices);
+
+  constexpr int kThreads = 4;
+  constexpr int kRounds = 12;
+  constexpr int kCount = 1200;
+  const size_t span = kStride * kCount;
+  std::atomic<int> failures{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      std::vector<char> pattern(span);
+      FillPattern(pattern.data(), span, 11 + t);
+      void *from = nullptr, *to = nullptr;
+      if (hipSetDevice(0) != hipSuccess || hipMalloc(&from, span) != hipSuccess ||
+          hipMemcpy(from, pattern.data(), span, hipMemcpyHostToDevice) != hipSuccess ||
+          hipSetDevice(1) != hipSuccess || hipMalloc(&to, span) != hipSuccess) {
+        ++failures;
+        return;
+      }
+      const HsaCopyList fragments =
+          Fragments(static_cast<char*>(from), static_cast<char*>(to), kCount);
+      std::vector<char> landed(span);
+      for (int round = 0; round < kRounds && failures.load() == 0; ++round) {
+        std::string error;
+        if (hipMemset(to, 0, span) != hipSuccess || hipDeviceSynchronize() != hipSuccess ||
+            HsaBatchCopy(0, 1, fragments, &error, relays) != HsaCopyStatus::kDone ||
+            hipMemcpy(landed.data(), to, span, hipMemcpyDeviceToHost) != hipSuccess) {
+          ADD_FAILURE() << "thread " << t << " round " << round << ": " << error;
+          ++failures;
+          break;
+        }
+        for (int i = 0; i < kCount; ++i) {
+          if (std::memcmp(landed.data() + i * kStride, pattern.data() + i * kStride, kFragment) !=
+              0) {
+            ADD_FAILURE() << "thread " << t << " round " << round << " fragment " << i;
+            ++failures;
+            break;
+          }
+        }
+        if (round % 2 == 1) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      (void)hipFree(from);
+      (void)hipFree(to);
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  EXPECT_EQ(failures.load(), 0);
 }
 
 // One fragment far over an op's usual entries, at an odd offset: host -> GPU 0
@@ -329,17 +434,19 @@ TEST(HsaBatchCopy, OneLargeFragmentAcrossHostAndTwoGpus) {
 
   std::string error;
   auto one = [&](const char* src, void* dst) {
-    return HsaCopyFragment{src + lead, static_cast<char*>(dst) + lead, big};
+    HsaCopyList step;
+    step.Add(src + lead, static_cast<char*>(dst) + lead, big);
+    return step;
   };
-  HsaCopyFragment step = one(host_gpu, a);
-  ASSERT_EQ(HsaBatchCopy(-1, 0, &step, 1, &error), HsaCopyStatus::kDone) << error;
-  step = one(static_cast<char*>(a), b);
-  ASSERT_EQ(HsaBatchCopy(0, 1, &step, 1, &error), HsaCopyStatus::kDone) << error;
-  step = one(static_cast<char*>(b), back);
-  ASSERT_EQ(HsaBatchCopy(1, 0, &step, 1, &error), HsaCopyStatus::kDone) << error;
+  ASSERT_EQ(HsaBatchCopy(-1, 0, one(host_gpu, a), &error), HsaCopyStatus::kDone) << error;
+  ASSERT_EQ(HsaBatchCopy(0, 1, one(static_cast<char*>(a), b), &error), HsaCopyStatus::kDone)
+      << error;
+  ASSERT_EQ(HsaBatchCopy(1, 0, one(static_cast<char*>(b), back), &error), HsaCopyStatus::kDone)
+      << error;
   std::memset(host.data(), 0, span);
-  step = one(static_cast<char*>(back), host_gpu);
-  ASSERT_EQ(HsaBatchCopy(0, -1, &step, 1, &error), HsaCopyStatus::kDone) << error;
+  ASSERT_EQ(HsaBatchCopy(0, -1, one(static_cast<char*>(back), host_gpu), &error),
+            HsaCopyStatus::kDone)
+      << error;
 
   EXPECT_EQ(std::memcmp(host.data() + lead, original.data() + lead, big), 0);
   for (size_t i = 0; i < lead; ++i) ASSERT_EQ(host.data()[i], 0) << "before the fragment, " << i;
@@ -363,9 +470,10 @@ TEST(HsaBatchCopy, B2bModeFollowsTheGpu) {
 TEST(HsaBatchCopy, UnknownDeviceIsNotTaken) {
   SKIP_UNLESS_READY()
   char byte = 0;
-  HsaCopyFragment fragment{&byte, &byte, 1};
+  HsaCopyList fragment;
+  fragment.Add(&byte, &byte, 1);
   std::string error;
-  EXPECT_EQ(HsaBatchCopy(-1, 9999, &fragment, 1, &error), HsaCopyStatus::kNotTaken);
+  EXPECT_EQ(HsaBatchCopy(-1, 9999, fragment, &error), HsaCopyStatus::kNotTaken);
   EXPECT_FALSE(error.empty());
 }
 

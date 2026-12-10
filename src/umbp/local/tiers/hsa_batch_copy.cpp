@@ -28,12 +28,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
@@ -90,7 +93,7 @@ bool HsaBatchCopyEnabled() { return false; }
 bool HsaBatchCopyRequested() { return false; }
 bool HsaBatchCopyAnyShape() { return false; }
 std::vector<int> HsaBatchRelayCandidates(int, int, size_t) { return {}; }
-HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyFragment*, size_t, std::string* error,
+HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyList&, std::string* error,
                            const std::vector<int>&) {
   *error = "ROCr headers have no hsa_amd_memory_async_batch_copy";
   return HsaCopyStatus::kNotTaken;
@@ -181,7 +184,10 @@ const Agents& GetAgents() {
 }
 
 // Completion signals, reused: creating one costs more than the copies it waits
-// for are worth when a batch is small.  Called from many threads.
+// for are worth when a batch is small.  Called from many threads.  They raise no
+// interrupt: WaitFor polls them anyway, and on gfx1250 ROCr ends a batch whose signal
+// raises one with a step of its own (it polls every engine's part, then a fence and a
+// trap), which costs 1 to 5 us a call.
 class SignalPool {
  public:
   bool Acquire(hsa_signal_t* signal) {
@@ -193,7 +199,8 @@ class SignalPool {
         return true;
       }
     }
-    return hsa_signal_create(1, 0, nullptr, signal) == HSA_STATUS_SUCCESS;
+    return hsa_amd_signal_create(1, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, signal) ==
+           HSA_STATUS_SUCCESS;
   }
   void Release(hsa_signal_t signal) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -228,21 +235,29 @@ std::atomic<uint64_t>& Relayed() {
   return relayed;
 }
 
-// One op's arrays.  They are sized for a full op once and kept by the thread that made them,
-// so a call fills them by index and allocates nothing once they exist.  Growing four vectors
-// with push_back on every call cost about 14 ns a fragment on the host that was measured,
-// about as much as ROCr spends on the fragment itself.
+// One op: a run of up to HsaBatchCopyEntriesPerOp() fragments for one copy engine.
 struct Op {
-  hsa_agent_t src_agent{};  // the agent whose copy engine runs the op
-  std::vector<void*> src;
-  std::vector<void*> dst;
-  std::vector<size_t> bytes;
-  std::vector<hsa_agent_t> dst_agent;
-  // What dst_agent holds, so that it is rewritten only when it changes.
-  hsa_agent_t dst_agent_filled{};
-  size_t count = 0;  // entries in use this call
-  hsa_signal_t signal{};
+  hsa_signal_t signal{};  // kept from call to call; 0 until the op first goes out
   bool submitted = false;
+};
+
+// What a thread keeps for the path it submits, between calls.  The ops keep their signals,
+// so that a call takes none from the pool: two paths' threads taking signals at the same
+// time wait for each other on the pool's mutex.  They go back to the pool with the thread.
+struct PathOps {
+  PathOps() = default;
+  PathOps(const PathOps&) = delete;
+  PathOps& operator=(const PathOps&) = delete;
+  ~PathOps() {
+    for (const Op& op : ops) {
+      if (op.signal.handle != 0) Signals().Release(op.signal);
+    }
+  }
+
+  std::vector<Op> ops;
+  size_t used = 0;  // ops this call started on
+  // dst_agent_list for every op: the destination's agent in every entry.
+  std::vector<hsa_agent_t> dst_agents;
 };
 
 // 0 = finished with the copy done, -1 = finished with an error, 1 = not finished.
@@ -257,6 +272,140 @@ int WaitFor(hsa_signal_t signal, uint64_t timestamp_hz) {
     if (std::chrono::steady_clock::now() >= give_up) return 1;
   }
 }
+
+// One path of a batch: fragments [first, first + count) of `list` for the copy engine of
+// `src_agent`, up to HsaBatchCopyEntriesPerOp() to an op.  ROCr reads every op's entries
+// straight from `list`.  Sets path->used to the ops this call started on; one that did not
+// go out has `submitted` false.  Stops at the first op that does not go out and returns why;
+// "" when all went out.
+std::string SubmitPath(const HsaCopyList& list, size_t first, size_t count, hsa_agent_t src_agent,
+                       hsa_agent_t dst_agent, PathOps* path) {
+  const size_t per_op = HsaBatchCopyEntriesPerOp();
+  if (path->dst_agents.size() < per_op || path->dst_agents[0].handle != dst_agent.handle) {
+    path->dst_agents.assign(per_op, dst_agent);
+  }
+  path->used = 0;
+  for (size_t at = first; at < first + count; at += per_op) {
+    if (path->ops.size() == path->used) path->ops.emplace_back();
+    Op& op = path->ops[path->used++];
+    op.submitted = false;
+    if (op.signal.handle == 0 && !Signals().Acquire(&op.signal)) {
+      return "hsa_amd_signal_create failed";
+    }
+    hsa_signal_store_relaxed(op.signal, 1);
+    hsa_amd_memory_copy_op_t copy{};
+    copy.version = HSA_AMD_MEMORY_COPY_OP_VERSION;
+    copy.type = HSA_AMD_MEMORY_COPY_OP_LINEAR;
+    copy.num_entries = static_cast<uint16_t>(std::min(per_op, first + count - at));
+    copy.completion_signal = op.signal;
+    // ROCr only reads the lists; its struct does not say const.
+    copy.src_list = const_cast<void**>(list.src() + at);
+    copy.src_agent = src_agent;
+    copy.dst_list = const_cast<void**>(list.dst() + at);
+    copy.dst_agent_list = path->dst_agents.data();
+    copy.size_list = const_cast<size_t*>(list.bytes() + at);
+    const hsa_status_t status = hsa_amd_memory_async_batch_copy(&copy, 1, 0, nullptr);
+    if (status != HSA_STATUS_SUCCESS) {
+      return "hsa_amd_memory_async_batch_copy status " + std::to_string(status);
+    }
+    op.submitted = true;
+  }
+  return {};
+}
+
+inline void CpuRelax() {
+#if defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#endif
+}
+
+// How long a submit helper keeps polling for its next path after one, before it sleeps.
+// Waking a sleeping thread costs tens of microseconds, about what handing a few thousand
+// fragments to ROCr costs, so a caller that copies batch after batch should find it awake.
+constexpr auto kHelperSpin = std::chrono::microseconds(50);
+
+// A thread that hands one path's ops to ROCr for the thread that owns it.  Handing a
+// fragment to ROCr costs CPU time (about 22 ns on gfx1250, where a batch of small fragments
+// takes longer to submit than to copy), and ROCr takes the ops of different agents in
+// parallel, so the paths are submitted by as many threads.
+class SubmitHelper {
+ public:
+  SubmitHelper() : thread_([this] { Run(); }) {}
+  ~SubmitHelper() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_.store(true);
+    }
+    wake_.notify_one();
+    thread_.join();
+  }
+  SubmitHelper(const SubmitHelper&) = delete;
+  SubmitHelper& operator=(const SubmitHelper&) = delete;
+
+  // Starts on one path (see SubmitPath).  `list` must stay as it is until Finish() returns.
+  void Post(const HsaCopyList* list, size_t first, size_t count, hsa_agent_t src_agent,
+            hsa_agent_t dst_agent) {
+    list_ = list;
+    first_ = first;
+    count_ = count;
+    src_agent_ = src_agent;
+    dst_agent_ = dst_agent;
+    posted_.store(posted_.load(std::memory_order_relaxed) + 1);
+    // With posted_ and sleeping_ both sequentially consistent, either the helper sees the
+    // new job before it waits or this sees it waiting: no wake-up is lost.
+    if (sleeping_.load()) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      wake_.notify_one();
+    }
+  }
+
+  // Waits for the posted path to be submitted; returns what SubmitPath returned.
+  const std::string& Finish() {
+    const uint64_t posted = posted_.load(std::memory_order_relaxed);
+    while (done_.load(std::memory_order_acquire) != posted) CpuRelax();
+    return failure_;
+  }
+
+  // The ops of the last path, after Finish().
+  PathOps& path() { return path_; }
+
+ private:
+  void Run() {
+    uint64_t seen = 0;
+    for (;;) {
+      const auto spin_until = std::chrono::steady_clock::now() + kHelperSpin;
+      while (posted_.load() == seen && !stop_.load() &&
+             std::chrono::steady_clock::now() < spin_until) {
+        CpuRelax();
+      }
+      if (posted_.load() == seen) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        sleeping_.store(true);
+        wake_.wait(lock, [&] { return stop_.load() || posted_.load() != seen; });
+        sleeping_.store(false);
+      }
+      if (posted_.load() == seen) return;  // stopped, with nothing posted
+      seen = posted_.load();
+      failure_ = SubmitPath(*list_, first_, count_, src_agent_, dst_agent_, &path_);
+      done_.store(seen, std::memory_order_release);
+    }
+  }
+
+  const HsaCopyList* list_ = nullptr;
+  size_t first_ = 0;
+  size_t count_ = 0;
+  hsa_agent_t src_agent_{};
+  hsa_agent_t dst_agent_{};
+  PathOps path_;
+  std::string failure_;
+  std::atomic<uint64_t> posted_{0};
+  std::atomic<uint64_t> done_{0};
+  std::atomic<bool> sleeping_{false};
+  std::atomic<bool> stop_{false};
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  std::thread thread_;  // last: it starts on members that must exist already
+};
 
 }  // namespace
 
@@ -320,6 +469,7 @@ namespace {
 struct RelayConfig {
   bool on = false;
   bool all = false;
+  bool pull = false;  // the destination's own engines as well
   std::vector<int> devices;
   size_t min_bytes = 1ULL << 20;
 };
@@ -328,28 +478,29 @@ RelayConfig ParseRelayConfig() {
   RelayConfig config;
   if (!EnvAsks("UMBP_HBM_COPY_HSA_RELAY")) return config;
   const std::string text(std::getenv("UMBP_HBM_COPY_HSA_RELAY"));
-  config.on = true;
-  if (text == "all") {
-    config.all = true;
-  } else {
-    size_t start = 0;
-    while (start <= text.size()) {
-      const size_t comma = text.find(',', start);
-      const std::string token =
-          text.substr(start, comma == std::string::npos ? comma : comma - start);
-      char* end = nullptr;
-      const long device = std::strtol(token.c_str(), &end, 10);
-      if (!token.empty() && end != nullptr && *end == '\0' && device >= 0) {
-        config.devices.push_back(static_cast<int>(device));
-      } else {
-        MORI_UMBP_WARN(
-            "[HsaBatchCopy] UMBP_HBM_COPY_HSA_RELAY: '{}' is not a device ordinal, ignored", token);
-      }
-      if (comma == std::string::npos) break;
-      start = comma + 1;
+  size_t start = 0;
+  while (start <= text.size()) {
+    const size_t comma = text.find(',', start);
+    const std::string token =
+        text.substr(start, comma == std::string::npos ? comma : comma - start);
+    char* end = nullptr;
+    const long device = std::strtol(token.c_str(), &end, 10);
+    if (token == "all") {
+      config.all = true;
+    } else if (token == "pull") {
+      config.pull = true;
+    } else if (!token.empty() && end != nullptr && *end == '\0' && device >= 0) {
+      config.devices.push_back(static_cast<int>(device));
+    } else {
+      MORI_UMBP_WARN(
+          "[HsaBatchCopy] UMBP_HBM_COPY_HSA_RELAY: '{}' is not 'all', 'pull' or a device "
+          "ordinal, ignored",
+          token);
     }
-    config.on = !config.devices.empty();
+    if (comma == std::string::npos) break;
+    start = comma + 1;
   }
+  config.on = config.all || config.pull || !config.devices.empty();
   if (const char* min = std::getenv("UMBP_HBM_COPY_HSA_RELAY_MIN_BYTES")) {
     char* end = nullptr;
     const unsigned long long value = std::strtoull(min, &end, 10);
@@ -371,24 +522,27 @@ std::vector<int> HsaBatchRelayCandidates(int src_device, int dst_device, size_t 
   const RelayConfig& config = Relays();
   if (!config.on || bytes < config.min_bytes || !HsaBatchCopyEnabled()) return candidates;
   const Agents& agents = GetAgents();
+  const auto has_agent = [&](int device) {
+    return device >= 0 && static_cast<size_t>(device) < agents.gpu.size() &&
+           agents.gpu[device].handle != 0;
+  };
+  if (config.pull && has_agent(dst_device)) candidates.push_back(dst_device);
   auto add = [&](int device) {
-    if (device >= 0 && static_cast<size_t>(device) < agents.gpu.size() &&
-        agents.gpu[device].handle != 0 && device != src_device && device != dst_device &&
+    if (has_agent(device) && device != src_device && device != dst_device &&
         std::find(candidates.begin(), candidates.end(), device) == candidates.end()) {
       candidates.push_back(device);
     }
   };
   if (config.all) {
     for (size_t device = 0; device < agents.gpu.size(); ++device) add(static_cast<int>(device));
-  } else {
-    for (const int device : config.devices) add(device);
   }
+  for (const int device : config.devices) add(device);
   return candidates;
 }
 
-HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,
-                           size_t count, std::string* error,
-                           const std::vector<int>& relay_devices) {
+HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyList& fragments,
+                           std::string* error, const std::vector<int>& relay_devices) {
+  const size_t count = fragments.size();
   const Agents& agents = GetAgents();
   auto agent_of = [&agents](int device, hsa_agent_t* agent) {
     if (device < 0) {
@@ -408,11 +562,12 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
   }
 
   // The paths a batch goes over: the source's own engine, then one per relay
-  // (GPU -> GPU only; never the source or destination, and never a repeat).
+  // (GPU -> GPU only; the destination's own engine at most once, never the source, and
+  // never a repeat).
   thread_local std::vector<hsa_agent_t> path_agent;
   path_agent.assign(1, src_agent);
   if (src_device >= 0 && dst_device >= 0 && !relay_devices.empty()) {
-    std::vector<int> used{src_device, dst_device};
+    std::vector<int> used{src_device};
     for (const int relay : relay_devices) {
       hsa_agent_t agent{};
       if (relay < 0 || std::find(used.begin(), used.end(), relay) != used.end() ||
@@ -425,87 +580,43 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
   }
   const size_t paths = std::max<size_t>(1, std::min(path_agent.size(), count));
 
-  // This thread's ops, kept between calls.  Only the first op_count are used by this call.
-  // Fragments are dealt out in order, evenly, one run to a path; an op holds the
-  // fragments of one path, because one op has one source agent.
-  const size_t per_op = HsaBatchCopyEntriesPerOp();
-  thread_local std::vector<Op> op_buffers;
-  size_t op_count = 0;
-  size_t begin = 0;
-  for (size_t path = 0; path < paths; ++path) {
-    const size_t end = begin + count / paths + (path < count % paths ? 1 : 0);
-    bool new_path = true;
-    for (size_t i = begin; i < end; ++i) {
-      if (fragments[i].bytes == 0) continue;
-      if (new_path || op_buffers[op_count - 1].count == per_op) {
-        if (op_buffers.size() == op_count) op_buffers.emplace_back();
-        Op& fresh = op_buffers[op_count++];
-        fresh.src_agent = path_agent[path];
-        fresh.count = 0;
-        fresh.submitted = false;
-        if (fresh.src.size() < per_op) {
-          fresh.src.resize(per_op);
-          fresh.dst.resize(per_op);
-          fresh.bytes.resize(per_op);
-          fresh.dst_agent.resize(per_op);
-          fresh.dst_agent_filled = hsa_agent_t{};  // the new entries are not filled yet
-        }
-        if (fresh.dst_agent_filled.handle != dst_agent.handle) {
-          std::fill(fresh.dst_agent.begin(), fresh.dst_agent.end(), dst_agent);
-          fresh.dst_agent_filled = dst_agent;
-        }
-        new_path = false;
-      }
-      Op& op = op_buffers[op_count - 1];
-      op.src[op.count] = const_cast<void*>(fragments[i].src);
-      op.dst[op.count] = fragments[i].dst;
-      op.bytes[op.count] = fragments[i].bytes;
-      ++op.count;
-    }
-    begin = end;
+  // Fragments are dealt out in order, evenly, one run to a path.  Path 0 is submitted by
+  // this thread, every other path by a helper thread of this thread, all at once.  The
+  // helpers and this thread's ops are made on first use and live as long as this thread.
+  thread_local PathOps own;
+  thread_local std::vector<std::unique_ptr<SubmitHelper> > helpers;
+  while (helpers.size() + 1 < paths) helpers.push_back(std::make_unique<SubmitHelper>());
+  const size_t own_count = count / paths + (count % paths > 0 ? 1 : 0);
+  size_t begin = own_count;
+  for (size_t path = 1; path < paths; ++path) {
+    const size_t share = count / paths + (path < count % paths ? 1 : 0);
+    helpers[path - 1]->Post(&fragments, begin, share, path_agent[path], dst_agent);
+    begin += share;
   }
-
-  std::string failure;
-  for (size_t o = 0; o < op_count; ++o) {
-    Op& op = op_buffers[o];
-    if (!Signals().Acquire(&op.signal)) {
-      failure = "hsa_signal_create failed";
-      break;
-    }
-    hsa_signal_store_relaxed(op.signal, 1);
-    hsa_amd_memory_copy_op_t copy{};
-    copy.version = HSA_AMD_MEMORY_COPY_OP_VERSION;
-    copy.type = HSA_AMD_MEMORY_COPY_OP_LINEAR;
-    copy.num_entries = static_cast<uint16_t>(op.count);
-    copy.completion_signal = op.signal;
-    copy.src_list = op.src.data();
-    copy.src_agent = op.src_agent;
-    copy.dst_list = op.dst.data();
-    copy.dst_agent_list = op.dst_agent.data();
-    copy.size_list = op.bytes.data();
-    const hsa_status_t status = hsa_amd_memory_async_batch_copy(&copy, 1, 0, nullptr);
-    if (status != HSA_STATUS_SUCCESS) {
-      Signals().Release(op.signal);
-      failure = "hsa_amd_memory_async_batch_copy status " + std::to_string(status);
-      break;
-    }
-    op.submitted = true;
+  std::string failure = SubmitPath(fragments, 0, own_count, path_agent[0], dst_agent, &own);
+  for (size_t path = 1; path < paths; ++path) {
+    const std::string& theirs = helpers[path - 1]->Finish();
+    if (failure.empty()) failure = theirs;
   }
 
   // Every op that went out is waited for, whatever happened to the others: a
   // destination is not free to be rewritten until its copy has finished.
   bool timed_out = false;
-  for (size_t o = 0; o < op_count; ++o) {
-    Op& op = op_buffers[o];
-    if (!op.submitted) continue;
-    const int outcome = WaitFor(op.signal, agents.timestamp_hz);
-    if (outcome == 1) {
-      timed_out = true;  // the signal is leaked on purpose: the copy may still write to it
-    } else {
-      Signals().Release(op.signal);
-      if (outcome < 0 && failure.empty()) failure = "a copy finished with an error";
+  auto wait_for = [&](PathOps& path) {
+    for (size_t o = 0; o < path.used; ++o) {
+      Op& op = path.ops[o];
+      if (!op.submitted) continue;
+      const int outcome = WaitFor(op.signal, agents.timestamp_hz);
+      if (outcome == 1) {
+        timed_out = true;
+        op.signal = hsa_signal_t{};  // leaked on purpose: the copy may still write to it
+      } else if (outcome < 0 && failure.empty()) {
+        failure = "a copy finished with an error";
+      }
     }
-  }
+  };
+  wait_for(own);
+  for (size_t path = 1; path < paths; ++path) wait_for(helpers[path - 1]->path());
 
   if (timed_out) {
     Latched().store(true, std::memory_order_relaxed);

@@ -654,8 +654,8 @@ set_tests_properties(
 # The batch copy with relays (UMBP_HBM_COPY_HSA_RELAY): a batch between two GPUs is
 # shared out over the other GPUs' copy engines.  The unit binary again, where the
 # relay cases run, and the engine test again, so that every GPU -> GPU copy
-# HbmCopyEngine takes through the batch copy goes over relays.  The relay cases skip
-# on a host with fewer than three GPUs.
+# HbmCopyEngine takes through the batch copy goes over relays.  With "all" the relay
+# cases skip on a host with fewer than three GPUs.
 add_test(NAME test_hbm_copy_hsa_relay COMMAND test_hbm_copy_hsa)
 set_tests_properties(test_hbm_copy_hsa_relay PROPERTIES ENVIRONMENT "UMBP_HBM_COPY_HSA_RELAY=all")
 add_test(NAME test_transfer_engine_hsa_relay COMMAND test_transfer_engine)
@@ -663,6 +663,15 @@ set_tests_properties(
   test_transfer_engine_hsa_relay
   PROPERTIES ENVIRONMENT
              "UMBP_HBM_COPY_HSA=1;HSA_SDMA_LINEAR_B2B=1;UMBP_HBM_COPY_HSA_RELAY=all")
+# And with the destination's own engine as the second path (pull), which needs only
+# two GPUs.
+add_test(NAME test_hbm_copy_hsa_pull COMMAND test_hbm_copy_hsa)
+set_tests_properties(test_hbm_copy_hsa_pull PROPERTIES ENVIRONMENT "UMBP_HBM_COPY_HSA_RELAY=pull")
+add_test(NAME test_transfer_engine_hsa_pull COMMAND test_transfer_engine)
+set_tests_properties(
+  test_transfer_engine_hsa_pull
+  PROPERTIES ENVIRONMENT
+             "UMBP_HBM_COPY_HSA=1;HSA_SDMA_LINEAR_B2B=1;UMBP_HBM_COPY_HSA_RELAY=pull")
 
 # test_ssd_backend — SSD as a MediumBackend, staged through registered host
 # DRAM: Put spills to the tier, Get stages back under a read lease, and the
