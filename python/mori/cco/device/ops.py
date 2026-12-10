@@ -65,7 +65,7 @@ class ThreadMode:
     ``INDEPENDENT`` makes each participating thread issue its own transfer.
     ``AGGREGATE`` gives the warp's lanes one reservation and one doorbell (each
     lane still posts its own WQE; a signal fires once, with the last active
-    lane's signal_id / signal_val) and is valid only with ``CoopScope.THREAD``;
+    lane's signal arguments) and is valid only with ``CoopScope.THREAD``;
     every lane in the warp must enter the operation, with the same peer and ctx.
     """
 
@@ -94,16 +94,18 @@ class GdaDoorbell:
     IMMEDIATE = 0
     # A post writes its WQEs and a ready mark but does not ring; the next ring
     # that reaches it (an IMMEDIATE post or signal after it, flush, flush_peer,
-    # flush_async, a full SQ) releases it. Mixes freely with IMMEDIATE on a QP.
+    # flush_async, counter, a full SQ) releases it. Mixes freely with IMMEDIATE
+    # on a QP.
     DEFERRED = 1
-    # A post writes its WQEs only; only a CALLER_ORDERED flush releases it.
-    # Contract, unchecked: every post on the QP has returned when that flush
-    # starts (e.g. posters bump a counter after the post returns, the flusher
-    # waits for it); while any is pending, only CALLER_ORDERED handles post to or
-    # flush the QP, so give such traffic its own contexts; fewer than the SQ
-    # depth in WQEs (one per posting lane, plus one per signal) between two
-    # flushes. flush() rings every peer's QP on the context, so the contract then
-    # covers all of them. No signal(): put with a signal_op instead.
+    # A post writes its WQEs only; only a CALLER_ORDERED flush or counter
+    # releases it. Contract, unchecked: every post on the QP has returned when
+    # that flush starts (e.g. posters bump a counter after the post returns, the
+    # flusher waits for it); while any is pending, only CALLER_ORDERED handles
+    # post to or flush the QP, so give such traffic its own contexts; fewer than
+    # the SQ depth in WQEs (one per posting lane, plus one per signal) between
+    # two flushes. flush() and counter() ring every peer's QP on the context, so
+    # the contract then covers all of them. No signal(): put with a signal_op
+    # instead.
     CALLER_ORDERED = 2
 
 
@@ -139,23 +141,20 @@ class GdaFlags:
     TEAM_GDA = 1 << 8
     # put_value only: how many low bytes of the value to write, 1 to 8; 0 is 8.
     VALUE_BYTES_SHIFT = 12
-    VALUE_BYTES_MASK = 0xF << VALUE_BYTES_SHIFT
 
 
-def gda_flags(*, team=Team.WORLD, value_bytes=None):
+def gda_flags(*, team=Team.WORLD, value_bytes=8):
     """:class:`GdaFlags` for one GDA op; the arguments are C++'s template ones.
-    ``value_bytes`` is put_value's width (C++ ``putValue<T>``), default 8."""
+    ``value_bytes`` is put_value's width (C++ ``putValue<T>``)."""
     if team not in (Team.WORLD, Team.GDA):
         raise ValueError("cco: GDA team must be Team.WORLD or Team.GDA")
+    # A bool is an int: True would read as 1 byte.
+    if isinstance(value_bytes, bool) or value_bytes not in range(1, 9):
+        raise ValueError(
+            f"cco: put_value value_bytes must be 1 to 8, not {value_bytes!r}"
+        )
     flags = GdaFlags.TEAM_GDA if team == Team.GDA else 0
-    if value_bytes is not None:
-        # A bool is an int: True would read as 1 byte.
-        if isinstance(value_bytes, bool) or value_bytes not in range(1, 9):
-            raise ValueError(
-                f"cco: put_value value_bytes must be 1 to 8, not {value_bytes!r}"
-            )
-        flags |= (value_bytes % 8) << GdaFlags.VALUE_BYTES_SHIFT
-    return flags
+    return flags | (value_bytes % 8) << GdaFlags.VALUE_BYTES_SHIFT
 
 
 class SdmaOptFlags:
@@ -617,7 +616,7 @@ for _db in GDA_FLUSH_DOORBELL_TAGS:
             family="gda_flush_peer",
             tag=f"{_coop}{_db}",
         )
-        # (devComm, ctx, counterId): flush every peer, then bump the counter.
+        # (devComm, ctx, counterId)
         _add(
             f"gda_counter_{_coop}{_db[1:]}",
             f"cco_gda_counter__{_coop}{_db}",

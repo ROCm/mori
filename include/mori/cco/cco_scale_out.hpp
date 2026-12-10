@@ -220,8 +220,7 @@ struct ccoGda {
                              RemoteAction remoteAction = ccoGda_NoSignal{}, Coop coop = Coop{});
 
   // putValue: write an immediate value (≤8 bytes) with optional remote signal.
-  // `bytes` (at most sizeof(T)) writes only that many low bytes of `value`, for
-  // a width chosen at run time.
+  // `bytes` (1 to sizeof(T), else trap): write only that many low bytes of `value`.
   template <ccoTeamMode TeamMode = CCO_TEAM_WORLD,
             ccoGdaThreadMode ThreadMode = ccoGdaThreadIndependent, typename T,
             typename RemoteAction = ccoGda_NoSignal, typename Coop = ccoCoopThread>
@@ -1047,7 +1046,7 @@ __device__ inline static void putValueImpl(core::RdmaEndpointDevice* ep, uint32_
                                            uintptr_t remoteAddr, uint32_t remoteKey, T value,
                                            bool hasSignal, uintptr_t signalRemoteAddr,
                                            uint32_t signalRemoteKey, ccoGdaSignalOp_t signalOp,
-                                           uint64_t signalOpArg, size_t bytes = sizeof(T)) {
+                                           uint64_t signalOpArg, size_t bytes) {
   static_assert(sizeof(T) <= 8, "putValue only supports types <= 8 bytes");
 
   core::WorkQueueHandle* wq = &ep->wqHandle;
@@ -1519,6 +1518,7 @@ __device__ inline void ccoGda<PrvdType, Doorbell>::putValue(int peer, ccoWindow_
   impl::checkGdaCoop<Coop>();
   static_assert(sizeof(T) <= 8, "putValue only supports types <= 8 bytes");
   impl::checkGdaRemoteAction<RemoteAction>();
+  if (bytes == 0 || bytes > sizeof(T)) __builtin_trap();
   if constexpr (ThreadMode == ccoGdaThreadAggregate) {
     static_assert(
         std::is_same_v<Coop, ccoCoopThread>,

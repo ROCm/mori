@@ -50,8 +50,7 @@
 //   signal/wait_signal/wait_counter/flush_async/wait — coop-only tag: thread /
 //   warp / block; flush/flush_peer/counter — warp / block.
 //   put/put_value/signal also carry a remote-action tag: none / inc / add / wadd
-//   (signal has no none). wadd is ccoGda_WindowSignalAdd: its wrappers take a
-//   window, an offset and a value where the others take a slot id and a value.
+//   (signal has no none).
 //   The handle's doorbell mode is a name suffix too: put/put_value/get take ""
 //   (Immediate) / __deferred / __caller_ordered; flush/flush_peer/flush_async/
 //   counter "" / __caller_ordered. GDA put/put_value/get/signal/flush_peer/
@@ -574,10 +573,9 @@ inline __device__ void GdaWithTeam(int flags, Fn&& fn) {
   }
 }
 
-// put_value's width in bytes, from `flags`.
+// put_value's width in bytes, from `flags`; 0 is 8.
 inline __device__ size_t GdaValueBytes(int flags) {
   const int bytes = (flags & kGdaFlagValueBytesMask) >> kGdaFlagValueBytesShift;
-  if (bytes > 8) __builtin_trap();  // wider than putValue takes
   return bytes ? bytes : 8;
 }
 
@@ -786,9 +784,7 @@ CCO_FLUSH_DOORBELL_LIST(CCO_DEF_FLUSH, warp, ccoCoopWarp)
 CCO_FLUSH_DOORBELL_LIST(CCO_DEF_FLUSH, block, ccoCoopBlock)
 #undef CCO_DEF_FLUSH
 
-// ── GDA counter (>= warp): cco_gda_counter__<coop><doorbell> ──
-// Rings and drains every GDA-team peer's QP on the context, as flush does, then
-// adds one to the local counter slot `cid`. Doorbell suffix as for flush.
+// ── GDA counter (>= warp): cco_gda_counter__<coop><doorbell>, doorbell suffix as for flush ──
 #define CCO_DEF_COUNTER(TAG, COOP, DB, MODE)                                                   \
   CCO_DEV int cco_gda_counter__##TAG##DB(uint64_t dc, int ctx, int cid) {                      \
     WithGda<MODE>(                                                                             \

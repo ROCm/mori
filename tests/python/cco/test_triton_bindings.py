@@ -385,7 +385,9 @@ def test_flydsl_and_triton_share_the_same_scalar_abi():
         assert extern._ret == meta["ret"]
 
 
-def test_flydsl_gda_doorbell_picks_symbols(monkeypatch):
+@pytest.fixture
+def fake_gda(monkeypatch):
+    """Gda's methods on plain attributes, recording every extern call; no trace."""
     pytest.importorskip("flydsl")
     from mori.cco.device.flydsl import _internal, handles
 
@@ -396,17 +398,24 @@ def test_flydsl_gda_doorbell_picks_symbols(monkeypatch):
         lambda self, *args: called.append((self._symbol, args)) or 0,
     )
 
-    class FakeGda:  # Gda's methods on plain attributes; no trace needed
+    class FakeGda:
         dev_comm, ctx = 1, 0
 
         def __init__(self, doorbell):
             self.doorbell = doorbell
 
-    for name in ("_ctx", "_db", "put", "put_value", "get", "signal"):
-        setattr(FakeGda, name, getattr(handles.Gda, name))
-    for name in ("flush", "flush_peer", "flush_async"):
-        setattr(FakeGda, name, getattr(handles.Gda, name))
+    for name, member in vars(handles.Gda).items():
+        if not name.startswith("__") and (
+            callable(member) or isinstance(member, property)
+        ):
+            setattr(FakeGda, name, member)
+    return FakeGda, called
 
+
+def test_flydsl_gda_doorbell_picks_symbols(fake_gda):
+    from mori.cco.device.flydsl import handles
+
+    FakeGda, called = fake_gda
     team = handles.Team.GDA
     for mode, tag in GDA_DOORBELL_TAG.items():
         called.clear()
@@ -437,33 +446,12 @@ def test_flydsl_gda_doorbell_picks_symbols(monkeypatch):
         handles.DevComm.gda(None, 0, doorbell=3)
 
 
-def test_flydsl_gda_window_add_counters_width_and_team(monkeypatch):
-    pytest.importorskip("flydsl")
-    from mori.cco.device.flydsl import _internal, handles
+def test_flydsl_gda_window_add_counters_width_and_team(fake_gda):
+    from mori.cco.device.flydsl import handles
 
-    called = []
-    monkeypatch.setattr(
-        _internal._LazyExtern,
-        "__call__",
-        lambda self, *args: called.append((self._symbol, args)) or 0,
-    )
-
-    class FakeGda:  # Gda's methods on plain attributes; no trace needed
-        dev_comm, ctx = 1, 0
-
-        def __init__(self, doorbell):
-            self.doorbell = doorbell
-
-    for name, member in vars(handles.Gda).items():
-        if name.startswith("__"):
-            continue
-        if callable(member) or isinstance(member, property):
-            setattr(FakeGda, name, member)
-
+    FakeGda, called = fake_gda
     wadd, warp = handles.SignalOp.WINDOW_ADD, handles.CoopScope.WARP
     gda = FakeGda(GdaDoorbell.DEFERRED)
-    # A window add passes (window, offset, value) where a slot signal passes
-    # (id, value); the rest of the argument list is the same.
     gda.put(
         1, 10, 0, 11, 0, 64, signal_op=wadd, signal_win=12, signal_off=8, signal_val=3
     )
@@ -476,6 +464,8 @@ def test_flydsl_gda_window_add_counters_width_and_team(monkeypatch):
     ]
     with pytest.raises(ValueError, match="requires signal_win"):
         gda.put(1, 10, 0, 11, 0, 64, signal_op=wadd)
+    with pytest.raises(ValueError, match="8-byte aligned"):
+        gda.put(1, 10, 0, 11, 0, 64, signal_op=wadd, signal_win=12, signal_off=4)
     with pytest.raises(ValueError, match="WINDOW_ADD only"):
         gda.put(1, 10, 0, 11, 0, 64, signal_op=handles.SignalOp.INC, signal_win=12)
 
@@ -492,27 +482,29 @@ def test_flydsl_gda_window_add_counters_width_and_team(monkeypatch):
             gda.put_value(1, 10, 0, 7, value_bytes=width)
 
     # counter() flushes, so its symbol follows the flush doorbell tag.
-    for mode in GdaDoorbell.IMMEDIATE, GdaDoorbell.DEFERRED, GdaDoorbell.CALLER_ORDERED:
+    for mode, tag in GDA_FLUSH_DOORBELL_TAG.items():
         called.clear()
         gda = FakeGda(mode)
         gda.counter(3)
         gda.counter(3, coop=handles.CoopScope.BLOCK, ctx=2)
-        gda.wait_counter(3, 2, coop=warp)
-        gda.read_counter(3)
-        gda.reset_counter(3)
-        tag = GDA_FLUSH_DOORBELL_TAG[mode]
         assert called == [
             (f"cco_gda_counter__warp{tag}", (1, 0, 3)),
             (f"cco_gda_counter__block{tag}", (1, 2, 3)),
-            ("cco_gda_wait_counter__warp", (1, 0, 3, 2, 56)),
-            ("cco_gda_read_counter", (1, 0, 3, 56)),
-            ("cco_gda_reset_counter", (1, 0, 3)),
         ]
+    with pytest.raises(ValueError, match="counter\\(\\) needs coop"):
+        gda.counter(3, coop=handles.CoopScope.THREAD)
 
     called.clear()
-    assert (gda.rank, gda.n_ranks, gda.world_peer(1)) == (0, 0, 0)
+    gda.wait_counter(3, 2, coop=warp)
+    gda.read_counter(3)
+    gda.reset_counter(3)
+    _ = gda.rank, gda.n_ranks
+    gda.world_peer(1)
     gda.world_peer(1, team=handles.Team.WORLD)
     assert called == [
+        ("cco_gda_wait_counter__warp", (1, 0, 3, 2, 56)),
+        ("cco_gda_read_counter", (1, 0, 3, 56)),
+        ("cco_gda_reset_counter", (1, 0, 3)),
         ("cco_gda_rank", (1,)),
         ("cco_gda_n_ranks", (1,)),
         ("cco_gda_world_peer", (1, 1, GdaFlags.TEAM_GDA)),

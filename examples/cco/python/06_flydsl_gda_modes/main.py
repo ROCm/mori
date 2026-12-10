@@ -87,11 +87,11 @@ SIGNALS = [
 ]
 FLAG_BYTES = 4096  # the window the WINDOW_ADD words live in, one 8-byte word each
 DEFER_CHUNKS = 8
-# The last kernel: put_value widths, each into its own 16-byte cell, then one
+# The last kernel: put_value widths, each into its own 8-byte cell, then one
 # 8-byte result per query from RESULT_OFF on.
 WIDTHS = (1, 2, 4, 8)
 WIDE_VALUE = 0x1122334455667788
-RESULT_OFF = 16 * len(WIDTHS)
+RESULT_OFF = 8 * len(WIDTHS)
 RESULTS = (
     "counter after two counter() calls",
     "counter after reset_counter",
@@ -130,7 +130,6 @@ def _make_put_kernel(coop, thread_mode, signal_op):
         sig_off: Int64,
     ):
         gda = cco.DevComm(dev_comm).gda(0)
-        # A window add names a window and an offset where INC / ADD name a slot.
         target = (
             dict(signal_win=sig_win, signal_off=sig_off)
             if window_add
@@ -243,7 +242,7 @@ def extras_kernel(
     # put_value of the low 1, 2, 4 and 8 bytes: the rest of each cell stays.
     for i, width in enumerate(WIDTHS):  # unrolled at trace time
         gda.put_value(
-            DST_RANK, recv_win, 16 * i, WIDE_VALUE, value_bytes=width, coop=block
+            DST_RANK, recv_win, 8 * i, WIDE_VALUE, value_bytes=width, coop=block
         )
 
     # counter() drains the context, then counts; wait_counter takes a total.
@@ -432,7 +431,7 @@ def main() -> int:
             sig_id += 1
 
         # put_value widths, counters, team queries and the other window adds.
-        cells = 2 * len(WIDTHS) + len(RESULTS)
+        cells = len(WIDTHS) + len(RESULTS)
         if rank == DST_RANK:
             fill(recv_win.local_ptr, [2**64 - 1] * cells)
         comm.barrier()
@@ -448,17 +447,14 @@ def main() -> int:
             checks = [
                 (
                     f"put_value value_bytes={width}",
-                    (host[2 * i], host[2 * i + 1]),
+                    host[i],
                     # The low `width` bytes change; the cell's other bytes stay.
-                    (
-                        (WIDE_VALUE & (2 ** (8 * width) - 1))
-                        | ((2**64 - 1) >> (8 * width) << (8 * width)),
-                        2**64 - 1,
-                    ),
+                    (WIDE_VALUE & (2 ** (8 * width) - 1))
+                    | ((2**64 - 1) >> (8 * width) << (8 * width)),
                 )
                 for i, width in enumerate(WIDTHS)
             ]
-            base = 2 * len(WIDTHS)
+            base = len(WIDTHS)
             for i, want in enumerate((2, 0, 0, nranks, DST_RANK, 5, 9, 1)):
                 checks.append((RESULTS[i], host[base + i], want))
             checks.append(("window add on put_value", flags[0], ADD_VAL))

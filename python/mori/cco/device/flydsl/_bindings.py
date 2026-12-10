@@ -40,9 +40,8 @@ Symbol tags (must match the wrapper):
     coop-only tag ``thread`` / ``warp`` / ``block``; ``flush`` / ``flush_peer`` /
     ``counter``: ``warp`` / ``block``.
   * ``put`` / ``put_value`` / ``signal`` also carry a signal-op tag
-    ``none`` / ``inc`` / ``add`` / ``wadd`` (``signal`` has no ``none``). A
-    ``wadd`` symbol takes (window, offset, value) where the others take (signal
-    id, value); see ``GDA_SIGNAL_ARGS``.
+    ``none`` / ``inc`` / ``add`` / ``wadd`` (``signal`` has no ``none``); args per
+    ``GDA_SIGNAL_ARGS``.
   * the handle's doorbell mode ends the data-path tag (``__deferred`` /
     ``__caller_ordered``) and the flush / counter tag (``__caller_ordered``);
     see ``GDA_DOORBELL_TAG``.

@@ -239,7 +239,7 @@ Each template axis (coop scope, thread mode, signal action, doorbell mode) is a 
 | Transport | What the kernel gets |
 |-----------|----------------------|
 | **LSA** (intra-node) | `lsa_ptr`: the load/store address of a peer window. The kernel reads and writes it directly. CCO does not move the data |
-| **GDA** (RDMA) | Device ops: `put`, `put_value`, `get`, `signal`, `wait_signal`, `flush`, `flush_async` and `wait`. Peers are world ranks, or GDA-team indices with `team=Team.GDA`. FlyDSL also has the window signal (`SignalOp.WINDOW_ADD`), `put_value` of 1 to 8 bytes, the counters (`counter`, `wait_counter`, `read_counter`, `reset_counter`) and the GDA team queries (`rank`, `n_ranks`, `world_peer`) |
+| **GDA** (RDMA) | Device ops: `put`, `put_value`, `get`, `signal`, `wait_signal`, `flush`, `flush_async` and `wait`. Peers are world ranks, or GDA-team indices with `team=Team.GDA`. FlyDSL also binds `SignalOp.WINDOW_ADD`, 1–8 byte `put_value`, counters and GDA team queries |
 | **SDMA** (copy engine) | `put` and `get` on windows or resolved pointers, with signals, `wait_signal` and `quiet`. Peers are LSA ranks |
 
 #### The bitcode and its NIC parameters

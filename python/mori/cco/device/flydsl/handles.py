@@ -96,12 +96,12 @@ def _tc(coop, thread_mode):
         )
 
 
-def _gda_flags(team, value_bytes=None):
+def _gda_flags(team, value_bytes=8):
     """GdaFlags for one op; team (and put_value's width) pick the
     instantiation, so they are constant."""
-    if value_bytes is not None:
-        _const(value_bytes, "value_bytes")
-    return gda_flags(team=_const(team, "team"), value_bytes=value_bytes)
+    return gda_flags(
+        team=_const(team, "team"), value_bytes=_const(value_bytes, "value_bytes")
+    )
 
 
 def _signal_args(signal_op, signal_id, signal_val, signal_win, signal_off):
@@ -110,6 +110,10 @@ def _signal_args(signal_op, signal_id, signal_val, signal_win, signal_off):
     if signal_op == SignalOp.WINDOW_ADD:
         if signal_win is None:
             raise ValueError("cco: SignalOp.WINDOW_ADD requires signal_win")
+        if isinstance(signal_off, int) and signal_off % 8:
+            raise ValueError(
+                "cco: SignalOp.WINDOW_ADD signal_off must be 8-byte aligned"
+            )
         return _win(signal_win), signal_off, signal_val
     if signal_win is not None:
         raise ValueError(
@@ -221,21 +225,13 @@ class Gda:
 
     Each op's ``team`` keyword says how ``peer`` is numbered: ``Team.WORLD`` (a
     world rank, the default) or ``Team.GDA`` (an index in the GDA team -- the
-    node index on a RAIL connection). ``rank`` / ``n_ranks`` are this rank's
-    index in that team and its size; ``world_peer`` turns an index into a world
-    rank.
-
-    put / put_value / signal take a remote action, ``signal_op``. ``INC`` /
-    ``ADD`` add to the peer's signal slot ``signal_id``, which it reads with
-    wait_signal / read_signal. ``WINDOW_ADD`` adds ``signal_val`` to the 8 bytes
-    at ``signal_off`` (8-byte aligned) in the peer's copy of ``signal_win``, a
-    window of the caller's; the peer polls that memory itself.
+    node index on a RAIL connection).
 
     ``doorbell`` (Constexpr, a :class:`GdaDoorbell`) is the handle's mode, C++'s
     ``ccoGda<P, Mode>``: ``IMMEDIATE`` posts ring for themselves; ``DEFERRED``
     put / put_value / get ring nothing and the next ring that reaches them
     releases them; ``CALLER_ORDERED`` ones also skip the ready mark and only this mode's
-    flush / flush_peer / flush_async release them, under the contract on
+    flush / flush_peer / flush_async / counter release them, under the contract on
     :class:`GdaDoorbell`. A CALLER_ORDERED handle has no signal(): put with a
     ``signal_op`` instead. Handles on one context share its QPs whatever their
     mode: while CALLER_ORDERED posts are pending on a QP, only CALLER_ORDERED
@@ -400,7 +396,9 @@ class Gda:
     def counter(self, counter_id, *, coop=CoopScope.WARP, ctx=None):
         """Ring and drain every GDA-team peer's QP on the context, as
         :meth:`flush` does, then add one to local counter ``counter_id``. Needs
-        >= warp (THREAD maps to warp), and the whole group calls it together."""
+        >= warp, and the whole group calls it together."""
+        if _const(coop, "coop") == CoopScope.THREAD:
+            raise ValueError("cco: counter() needs coop WARP or BLOCK")
         raw.COUNTER[_flush_tag(coop) + self._db(flush=True)](
             self.dev_comm, self._ctx(ctx), counter_id
         )
@@ -427,7 +425,7 @@ class Gda:
     @property
     def n_ranks(self):
         """Size of the DevComm's GDA team: the world on a FULL connection, the
-        nodes on RAIL; 0 without GDA."""
+        nodes on RAIL, worldSize - lsaSize + 1 on CROSSNODE; 0 without GDA."""
         return raw.cco_gda_n_ranks(self.dev_comm)
 
     def world_peer(self, peer, *, team=Team.GDA):
