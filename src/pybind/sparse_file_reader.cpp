@@ -29,6 +29,7 @@
 #include <mutex>
 #include <stdexcept>
 
+#include "src/pybind/linux_aio_page_reader.hpp"
 #include "src/pybind/mori.hpp"
 #include "umbp/storage/io/storage_io_driver.h"
 
@@ -64,10 +65,16 @@ void CheckHip(hipError_t status) {
 class SparseFileReader {
  public:
   SparseFileReader(bool proxy, bool use_ring)
-      : io_(umbp::CreateStorageIoDriver(
-            use_ring ? umbp::UMBPIoBackend::IoUring : umbp::UMBPIoBackend::Posix, 128)) {
-    if (use_ring && !io_->Capabilities().native_async)
-      throw std::runtime_error("sparse io_uring could not create a submission ring");
+      : SparseFileReader(proxy, std::string(use_ring ? "io_uring" : "posix")) {}
+  SparseFileReader(bool proxy, const std::string& driver) {
+    if (driver == "linux_aio") {
+      aio_ = std::make_unique<LinuxAioPageReader>();
+    } else {
+      if (driver != "posix" && driver != "io_uring")
+        throw std::invalid_argument("unknown sparse file reader: " + driver);
+      io_ = driver == "io_uring" ? umbp::CreateRequiredIoUringStorageIoDriver(128)
+                                 : umbp::CreateStorageIoDriver(umbp::UMBPIoBackend::Posix, 128);
+    }
     if (proxy) {
 #ifdef MORI_SPARSE_CCO_PROXY
       CheckHip(hipGetDevice(&device_));
@@ -133,12 +140,24 @@ class SparseFileReader {
       for (size_t i = 0; i < pages.size(); ++i)
         ops.push_back({fd, data + i * kPage, kPage, pages[i] * kPage});
     }
+    if (aio_) {
+      try {
+        aio_->Read(ops);
+      } catch (const LinuxAioPageReader::PendingIo&) {
+        // Quarantine this one allocation until process exit if even io_destroy
+        // fails. Outstanding reads must never write into a recycled tensor.
+        (void)dst.release();
+        throw;
+      }
+      return;
+    }
     auto status = io_->ReadBatch(ops);
     if (!status.ok()) throw std::runtime_error(status.message());
   }
 
  private:
   std::unique_ptr<umbp::StorageIoDriver> io_;
+  std::unique_ptr<LinuxAioPageReader> aio_;
   std::mutex mutex_;
 #ifdef MORI_SPARSE_CCO_PROXY
   int device_ = -1;
@@ -150,6 +169,8 @@ class SparseFileReader {
 
 void RegisterSparseFileReader(pybind11::module_& m) {
   pybind11::class_<SparseFileReader>(m, "SparseFileReader")
+      .def(pybind11::init<bool, const std::string&>(), pybind11::arg("via_cco"),
+           pybind11::arg("driver"))
       .def(pybind11::init<bool, bool>(), pybind11::arg("via_cco"), pybind11::arg("use_ring"))
       .def("read", &SparseFileReader::Read, pybind11::arg("fd"), pybind11::arg("size"),
            pybind11::arg("pages"), pybind11::arg("destination").noconvert());
