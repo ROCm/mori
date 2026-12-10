@@ -46,7 +46,7 @@ void TestReadWait(const std::vector<int>& wait_errors, int expected_error) {
   // either request complete during the injected syscall errors.
   std::array<std::promise<bool>, 2> allow_write;
   std::array<std::future<bool>, 2> write_ready = {allow_write[0].get_future(),
-                                                 allow_write[1].get_future()};
+                                                  allow_write[1].get_future()};
   size_t waits = 0;
   size_t released = 0;
   auto driver = CreateIoUringStorageIoDriverForTest(8, 0, [&](uint32_t&, uint32_t wait) {
@@ -69,8 +69,8 @@ void TestReadWait(const std::vector<int>& wait_errors, int expected_error) {
   });
 
   std::array<char, 2> actual{};
-  const IoStatus status = driver->ReadBatch(
-      {{pipes[0][0], &actual[0], 1, 0}, {pipes[1][0], &actual[1], 1, 0}});
+  const IoStatus status =
+      driver->ReadBatch({{pipes[0][0], &actual[0], 1, 0}, {pipes[1][0], &actual[1], 1, 0}});
   // If the driver returned early, stop the writer without dropping the read
   // buffers or starting another batch on the ring.
   const size_t released_at_return = released;
@@ -103,13 +103,12 @@ void TestReadWait(const std::vector<int>& wait_errors, int expected_error) {
 
 void TestPartialSubmission(int expected_error) {
   size_t submissions = 0;
-  auto driver = CreateIoUringStorageIoDriverForTest(
-      8, 0, [&](uint32_t& submit, uint32_t) {
-        if (submit == 0) return 0;
-        ++submissions;
-        if (submissions == 1) submit = 1;
-        return submissions == 2 ? expected_error : 0;
-      });
+  auto driver = CreateIoUringStorageIoDriverForTest(8, 0, [&](uint32_t& submit, uint32_t) {
+    if (submit == 0) return 0;
+    ++submissions;
+    if (submissions == 1) submit = 1;
+    return submissions == 2 ? expected_error : 0;
+  });
   FILE* file = std::tmpfile();
   Check(file != nullptr, "temporary file creation failed");
   const int fd = ::fileno(file);
