@@ -609,9 +609,14 @@ __forceinline__ __device__ void WarpAccumImpl(T* __restrict__ dest, T* const* __
     cached_srcs[i] = srcs[i];
   }
 
+  // Peer reads kept in flight. Explicit Depth wins (capped at kN); Depth==0 uses the
+  // per-arch default. On gfx94x the fabric is near its limit, so each extra read in
+  // flight only adds congestion: the unrolled schedule (WarpAccumLF, Unroll>1) is best
+  // at 1, while the single-chunk schedule (WarpAccum, Unroll==1) has fewer active waves
+  // and needs 2 to hide xGMI latency. Other archs keep every load (kN) in flight.
   constexpr int kN = Unroll * AccumNum;
 #if defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__)
-  constexpr int kDefaultDepth = 1;
+  constexpr int kDefaultDepth = (Unroll == 1) ? std::min(2, kN) : 1;
 #else
   constexpr int kDefaultDepth = kN;
 #endif
@@ -724,18 +729,14 @@ __forceinline__ __device__ void WarpAccumLF(T* __restrict__ dest, T* const* __re
   }
 }
 
-// One vec-chunk per source per iteration, whatever WARP_ACCUM_UNROLL is (the JIT build leaves it
-// at 2): unrolled, the internode V1 LL combine kernels spill heavily.
+// One vec-chunk per source per iteration (Unroll=1), whatever WARP_ACCUM_UNROLL is (the JIT build
+// leaves it at 2): unrolled, the internode V1 LL combine kernels spill heavily. The load depth is
+// chosen from Unroll inside WarpAccumImpl.
 template <typename T, int VecBytes>
 __forceinline__ __device__ void WarpAccum(T* __restrict__ dest, T* const* __restrict__ srcs,
                                           const float* __restrict__ srcScales, size_t accumNum,
                                           size_t nelems) {
-#if defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__)
-  constexpr int kDepth = 2;
-#else
-  constexpr int kDepth = 0;  // 0 => WarpAccumImpl's arch default (kN)
-#endif
-  WarpAccumLF<T, VecBytes, /*Unroll=*/1, kDepth>(dest, srcs, srcScales, accumNum, nelems);
+  WarpAccumLF<T, VecBytes, /*Unroll=*/1>(dest, srcs, srcScales, accumNum, nelems);
 }
 
 #if defined(MORI_FP8_TYPE_OCP_ENABLED) || defined(MORI_FP8_TYPE_FNUZ_ENABLED)
