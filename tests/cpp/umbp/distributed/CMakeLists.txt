@@ -346,6 +346,17 @@ target_link_libraries(
           gtest_main)
 add_test(NAME umbp_pool_client_ranges COMMAND test_umbp_pool_client_ranges)
 
+# test_umbp_cache_remote_range_fetches — what each cache_remote_range_fetches mode leaves on the
+# reading node after a remote ranged read, for whole and partial reads.
+add_executable(test_umbp_cache_remote_range_fetches test_cache_remote_range_fetches.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_umbp_cache_remote_range_fetches PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_umbp_cache_remote_range_fetches PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                                    ${_TEST_GRPCPP_LIB} gtest_main)
+add_test(NAME umbp_cache_remote_range_fetches COMMAND test_umbp_cache_remote_range_fetches)
+
 # test_umbp_ssd_ranged_io — ranged multi-buffer I/O on an SSD-medium node
 # (doc/design-ssd-ranged-io.md, D0): the capability flag now turning on the
 # arena alone, plus local and remote ranged put/get against an SSD-only peer.

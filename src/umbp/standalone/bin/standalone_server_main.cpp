@@ -255,6 +255,44 @@ bool ApplyDistributedBackendConfigFromEnv(mori::umbp::UMBPConfig* config,
                     error)) {
     return false;
   }
+  const auto range_fetches = EnvString("UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES");
+  if (range_fetches.has_value() &&
+      !mori::umbp::ParseCacheRemoteRangeFetches(*range_fetches, &dist.cache_remote_range_fetches)) {
+    *error =
+        "UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES must be one of: none, whole_only, "
+        "whole_and_partial";
+    return false;
+  }
+  // Recipes written for builds that had a separate switch for whole-object
+  // copies set this to 0 to keep no copy at all; it still means exactly that.
+  bool whole_object_copies = true;
+  if (!ParseBoolEnv("UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE", &whole_object_copies, error)) {
+    return false;
+  }
+  const bool legacy_set = EnvString("UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE").has_value() ||
+                          EnvString("UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH").has_value();
+  if (range_fetches.has_value()) {
+    // The new name decides alone, so a recipe can keep the deprecated ones
+    // for older builds, which do not read it.
+    dist.ranged_locality_prefetch = true;
+    if (legacy_set) {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES={} is set, so the "
+          "deprecated "
+          "UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH and "
+          "UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE are ignored",
+          *range_fetches);
+    }
+  } else {
+    if (EnvString("UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE").has_value()) {
+      MORI_UMBP_WARN(
+          "[StandaloneServer] UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE is deprecated; set "
+          "UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES=none (or whole_only/whole_and_partial) "
+          "instead");
+    }
+    if (!whole_object_copies)
+      dist.cache_remote_range_fetches = mori::umbp::CacheRemoteRangeFetches::kNone;
+  }
   if (!ParseBoolEnv("UMBP_DISTRIBUTED_LOCAL_FIRST", &dist.local_first, error)) {
     return false;
   }
