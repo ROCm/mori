@@ -624,7 +624,7 @@ target_compile_features(test_hbm_backend PRIVATE cxx_std_17)
 add_test(NAME test_hbm_backend COMMAND test_hbm_backend)
 
 # test_hbm_copy_hsa — the SDMA batch copy (UMBP_HBM_COPY_HSA): fragment batches
-# over 1024 entries, host <-> GPU and GPU <-> GPU, and HbmCopyEngine taking plans
+# over one op's entries, host <-> GPU and GPU <-> GPU, and HbmCopyEngine taking plans
 # through it.  Its own main sets the environment ROCr reads at initialisation.
 # Skipped without a GPU or without ROCr's batch copy.
 add_executable(test_hbm_copy_hsa test_hbm_copy_hsa.cpp)
