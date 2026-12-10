@@ -108,6 +108,38 @@ def bridge(monkeypatch):
     return bridge
 
 
+@pytest.mark.parametrize("options,expected", [({}, 1), ({"rd_atomic": 8}, 8)])
+def test_native_rdma_read_credits(bridge, monkeypatch, tmp_path, options, expected):
+    (tmp_path / "target.bin").write_bytes(b"endpoint")
+
+    def prepare(hca, endpoint, first, count, gpu, scratch, size, credits):
+        assert credits == expected
+        (tmp_path / "connected").touch()
+        return b"peer"
+
+    link = SimpleNamespace(prepare=prepare, activate=lambda: None, close=lambda: None)
+    monkeypatch.setattr(bridge, "RemoteLink", lambda: link, raising=False)
+    tier = MFlashTier(
+        "mflashkv",
+        "cpu",
+        block_count=4,
+        hca="test",
+        exchange_directory=tmp_path,
+        first_block=0,
+        **options,
+    )
+    try:
+        assert (tmp_path / "peer.bin").read_bytes() == b"peer"
+    finally:
+        tier.close()
+
+
+@pytest.mark.parametrize("credits", [0, 17, True, 2.5])
+def test_invalid_rdma_read_credits(bridge, credits):
+    with pytest.raises(ValueError, match="rd_atomic"):
+        MFlashTier("mflashkv", "cpu", block_count=4, rd_atomic=credits)
+
+
 @pytest.mark.parametrize("name", ["xio", "mflashkv"])
 def test_single_link_serialization_and_failure(bridge, name, monkeypatch):
     def numpy_unavailable(*args, **kwargs):

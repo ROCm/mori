@@ -53,11 +53,21 @@ class MFlashTier:
         capacity_pages=256,
         exchange_directory=None,
         hca=None,
+        rd_atomic=None,
         connect_timeout=30,
         timeout=5.0,
     ):
         import mori_mflashkv_hip as bridge
 
+        if rd_atomic is not None and (
+            name != "mflashkv"
+            or provider is not None
+            or type(rd_atomic) is not int
+            or not 1 <= rd_atomic <= 16
+        ):
+            raise ValueError(
+                "rd_atomic requires a native RDMA link and an integer from 1 to 16"
+            )
         if block_count <= 0 or capacity_pages <= 0:
             raise ValueError(
                 "the granted block range and scratch capacity must be positive"
@@ -133,6 +143,7 @@ class MFlashTier:
                         self.scratch.device.index,
                         self.scratch.data_ptr(),
                         self.scratch.numel(),
+                        1 if rd_atomic is None else rd_atomic,
                     )
                     # Publish the complete descriptor exactly once. The target
                     # creates 'connected' after its connect operation succeeds.
