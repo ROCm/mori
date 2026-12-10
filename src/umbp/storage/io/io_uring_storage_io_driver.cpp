@@ -33,6 +33,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "storage_io_driver_impl.h"
@@ -54,7 +55,10 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
     if (queue_depth == 0) queue_depth = 128;
     struct io_uring_params p{};
     ring_fd_ = static_cast<int>(syscall(__NR_io_uring_setup, entriesOrDefault(queue_depth), &p));
-    if (ring_fd_ < 0) return;
+    if (ring_fd_ < 0) {
+      init_errno_ = errno;
+      return;
+    }
 
     single_mmap_ = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
 
@@ -69,6 +73,8 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
     sq_ring_ptr_ = mmap(nullptr, sq_ring_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
                         ring_fd_, IORING_OFF_SQ_RING);
     if (sq_ring_ptr_ == MAP_FAILED) {
+      init_errno_ = errno;
+      init_stage_ = "mmap io_uring SQ";
       sq_ring_ptr_ = nullptr;
       close(ring_fd_);
       ring_fd_ = -1;
@@ -81,6 +87,8 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
       cq_ring_ptr_ = mmap(nullptr, cq_ring_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
                           ring_fd_, IORING_OFF_CQ_RING);
       if (cq_ring_ptr_ == MAP_FAILED) {
+        init_errno_ = errno;
+        init_stage_ = "mmap io_uring CQ";
         cq_ring_ptr_ = nullptr;
         munmap(sq_ring_ptr_, sq_ring_sz_);
         sq_ring_ptr_ = nullptr;
@@ -93,6 +101,8 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
     sqes_ptr_ = mmap(nullptr, sqes_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd_,
                      IORING_OFF_SQES);
     if (sqes_ptr_ == MAP_FAILED) {
+      init_errno_ = errno;
+      init_stage_ = "mmap io_uring SQEs";
       sqes_ptr_ = nullptr;
       if (!single_mmap_ && cq_ring_ptr_) munmap(cq_ring_ptr_, cq_ring_sz_);
       if (sq_ring_ptr_) munmap(sq_ring_ptr_, sq_ring_sz_);
@@ -120,6 +130,10 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
     cqes_ =
         reinterpret_cast<struct io_uring_cqe*>(static_cast<char*>(cq_ring_ptr_) + p.cq_off.cqes);
     ready_ = true;
+  }
+
+  void RequireReady() const {
+    if (!ready_) throw std::system_error(init_errno_, std::generic_category(), init_stage_);
   }
 
   ~IoUringStorageIoDriver() override {
@@ -558,6 +572,8 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
   }
 
   int ring_fd_ = -1;
+  int init_errno_ = 0;
+  const char* init_stage_ = "io_uring_setup";
   bool ready_ = false;
   uint32_t eagain_completions_;
   bool single_mmap_ = false;
@@ -592,6 +608,12 @@ std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriverForTest(uint32_t qu
 
 std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriver(uint32_t queue_depth) {
   return std::make_unique<IoUringStorageIoDriver>(queue_depth);
+}
+
+std::unique_ptr<StorageIoDriver> CreateRequiredIoUringStorageIoDriver(uint32_t queue_depth) {
+  auto driver = std::make_unique<IoUringStorageIoDriver>(queue_depth);
+  driver->RequireReady();
+  return driver;
 }
 
 }  // namespace mori::umbp

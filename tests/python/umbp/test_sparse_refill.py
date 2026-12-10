@@ -33,6 +33,25 @@ def plan(src, dst):
     return tuple(src), tuple(dst)
 
 
+def test_linux_aio_drains_short_reads_and_reuses_context(tmp_path):
+    cpp = pytest.importorskip("mori.cpp")
+    if not hasattr(cpp, "SparseFileReader"):
+        pytest.skip("requires the UMBP native reader")
+    reader = cpp.SparseFileReader(False, "linux_aio")
+    rows = torch.arange(150).byte().view(-1, 1).expand(-1, PAGE).contiguous()
+    dst = torch.empty_like(rows)
+    pages = tuple(reversed(range(len(rows))))
+    with (tmp_path / "kv").open("w+b", buffering=0) as f:
+        f.write(memoryview(rows.numpy()))
+        reader.read(f.fileno(), rows.numel(), pages, dst.numpy())
+        assert torch.equal(dst, rows.flip(0))
+        f.truncate(PAGE)
+        with pytest.raises(RuntimeError, match="short"):
+            reader.read(f.fileno(), rows.numel(), pages, dst.numpy())
+        reader.read(f.fileno(), PAGE, (0,), dst[:1].numpy())
+        assert torch.equal(dst[0], rows[0])
+
+
 @pytest.mark.parametrize("slots", [(1, 2), (4, 1)])
 @pytest.mark.parametrize("short_read", [False, True])
 def test_complete_pages_publish_after_validation(
@@ -336,24 +355,30 @@ def test_spdk_partial_publication_read_failure_and_release_retry():
         store.close()
 
 
-def test_hipfile_timeout_owns_fd_until_native_return(tmp_path, monkeypatch):
+@pytest.mark.parametrize("native", [True, False])
+def test_storage_timeout_owns_fd_until_native_return(tmp_path, monkeypatch, native):
     tier = FileTier(tmp_path, timeout=0.01)
     segment = tier.seal(torch.arange(PAGE).byte())
     segment.direct_fd = os.dup(segment.file.fileno())
-    tier.read_gpu = object()
+    reader = object()
+    if native:
+        tier.reader = reader
+    else:
+        tier.read_gpu = reader
     entered, resume, completed = threading.Event(), threading.Event(), threading.Event()
     observed = []
 
-    def delayed(pages, fd):
+    def delayed(pages, fd, *args):
         entered.set()
         try:
             assert resume.wait(10)
+            assert args == ((reader,) if native else ())
             os.lseek(fd, 0, os.SEEK_SET)
             observed.append(os.read(fd, 1))
         finally:
             completed.set()
 
-    monkeypatch.setattr(segment, "_read_gpu", delayed)
+    monkeypatch.setattr(segment, "_read_native" if native else "_read_gpu", delayed)
     try:
         finish = segment.submit((0,))
         assert entered.wait(10)

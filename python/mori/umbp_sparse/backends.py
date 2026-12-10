@@ -58,10 +58,13 @@ class FileTier:
         if native_io is not None:
             from mori.cpp import SparseFileReader
 
-            if native_io not in ("posix", "io_uring"):
-                raise ValueError("storage reader must be posix or io_uring")
+            if native_io not in ("posix", "io_uring", "linux_aio"):
+                raise ValueError("storage reader must be posix, io_uring or linux_aio")
             with torch.cuda.device(device):
-                self.reader = SparseFileReader(via_cco, native_io == "io_uring")
+                driver = (
+                    "linux_aio" if native_io == "linux_aio" else native_io == "io_uring"
+                )
+                self.reader = SparseFileReader(via_cco, driver)
         elif device is not None:
             self.direct = True
             from mori.cpp import umbp_hipfile_available, umbp_read_hipfile_pages
@@ -75,7 +78,7 @@ class FileTier:
 
     def seal(self, data):
         if self.timed_out:
-            raise OSError("hipFile worker timed out")
+            raise OSError("storage worker timed out")
         # Ownership passes to the segment after the write completes.
         f = tempfile.TemporaryFile(dir=self.directory)  # noqa: SIM115
         try:
@@ -104,15 +107,19 @@ class _FileSegment:
             )
 
     def submit(self, pages):
-        if self.tier.read_gpu is None:
-            return self.tier.worker.submit(self._read, pages).result
+        reader = self.tier.reader
         if self.tier.timed_out:
-            raise OSError("hipFile worker timed out")
+            raise OSError("storage worker timed out")
+        if self.tier.read_gpu is None and reader is None:
+            return self.tier.worker.submit(self._read, pages).result
         # A timed-out native call still owns its fd and scratch until it returns.
-        fd = os.dup(self.direct_fd)
+        fd = os.dup(self.file.fileno() if self.direct_fd is None else self.direct_fd)
         deadline = time.monotonic() + self.tier.timeout
         try:
-            future = self.tier.worker.submit(self._read_gpu, pages, fd)
+            if reader is None:
+                future = self.tier.worker.submit(self._read_gpu, pages, fd)
+            else:
+                future = self.tier.worker.submit(self._read_native, pages, fd, reader)
         except BaseException:
             os.close(fd)
             raise
@@ -127,20 +134,17 @@ class _FileSegment:
 
         return finish
 
+    def _read_native(self, pages, fd, reader):
+        with torch.cuda.device(self.tier.device):
+            size = len(pages) * PAGE
+            backing = torch.empty(
+                size + PAGE - 1, dtype=torch.uint8, device="cpu", pin_memory=True
+            )
+            data = backing.narrow(0, -backing.data_ptr() % PAGE, size).view(-1, PAGE)
+            reader.read(fd, self.size, pages, data.numpy())
+            return data
+
     def _read(self, pages):
-        if self.tier.reader is not None:
-            with torch.cuda.device(self.tier.device):
-                # O_DIRECT also requires an aligned userspace buffer.
-                size = len(pages) * PAGE
-                backing = torch.empty(
-                    size + PAGE - 1, dtype=torch.uint8, device="cpu", pin_memory=True
-                )
-                data = backing.narrow(0, -backing.data_ptr() % PAGE, size).view(
-                    -1, PAGE
-                )
-                fd = self.file.fileno() if self.direct_fd is None else self.direct_fd
-                self.tier.reader.read(fd, self.size, pages, data.numpy())
-                return data
         data = torch.empty((len(pages), PAGE), dtype=torch.uint8, device="cpu")
         for i, page in enumerate(pages):
             self.file.seek(page * PAGE)
@@ -308,6 +312,7 @@ def make_tier(config, device):
         "cco-proxy",
         "spdk",
         "io_uring",
+        "linux_aio",
         "posix",
     ):
         device = torch.device(device)
@@ -316,14 +321,20 @@ def make_tier(config, device):
             device = torch.device("cuda", torch.cuda.current_device())
     if name == "file" and set(options) == {"directory"}:
         return FileTier(options["directory"])
-    if name in ("posix", "io_uring", "cco-proxy"):
+    if name in ("posix", "io_uring", "linux_aio", "cco-proxy"):
         directory = options.pop("directory")
-        direct = options.pop("direct", False)
         io = options.pop("io", "posix") if name == "cco-proxy" else name
+        direct = options.pop("direct", io == "linux_aio")
+        timeout = options.pop("timeout", 5.0)
         if options or not isinstance(direct, bool):
             raise ValueError(f"invalid {name} options")
         return FileTier(
-            directory, device, native_io=io, via_cco=name == "cco-proxy", direct=direct
+            directory,
+            device,
+            native_io=io,
+            via_cco=name == "cco-proxy",
+            direct=direct,
+            timeout=timeout,
         )
     if (
         name == "hipfile"

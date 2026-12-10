@@ -118,7 +118,7 @@ def test_registered_backend_on_consumer_stream(width, slots):
 )
 def test_native_storage_multiwave_and_short_read():
     config = json.loads(os.environ["MORI_TEST_SPARSE_TIER"])
-    if config["backend"] not in ("cco-proxy", "io_uring", "posix"):
+    if config["backend"] not in ("cco-proxy", "io_uring", "linux_aio", "posix"):
         pytest.skip("requires the native file reader")
     device = torch.device("cuda", torch.cuda.current_device())
     tier = make_tier(config, device)
@@ -134,6 +134,7 @@ def test_native_storage_multiwave_and_short_read():
             segment.submit((0, 142))()
         with pytest.raises((IndexError, ValueError)):
             segment.submit((143,))()
+        assert torch.equal(segment.submit((0, 0))(), pages[[0, 0]])
     finally:
         segment.close()
         tier.close()

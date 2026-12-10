@@ -145,14 +145,22 @@ above. Each file segment belongs to one request and layer.
 | --- | --- | --- |
 | `posix` | A worker calls the UMBP POSIX driver's batched pread into aligned pinned host pages. | Join the worker and copy the completed page batch to the consumer GPU before row assembly. |
 | `io_uring` | The worker queues the deduplicated 4 KiB reads through UMBP's io_uring driver with depth 128. | Check all CQEs and byte counts. Selecting io_uring requires creating a real ring. |
+| `linux_aio` | One kernel AIO context per reader submits up to 128 independent 4 KiB reads per wave into aligned pinned memory. | Drain every accepted operation and check each byte count before publishing the batch. Requires Linux native AIO. Direct I/O is enabled by default. |
 | `cco-proxy` | One HIP wave posts up to 64 page IDs and their ordinals to the CCO device-to-host SPSC queue. A storage worker drains each wave, checks the descriptors, then calls the selected POSIX or io_uring driver for the batch. | Join host I/O and copy private staging to HBM before scatter. Requires a build with the CCO proxy and a gfx942/gfx950 device. |
 | `spdk` | Seal one UUID-prefixed 4 KiB object per page in an existing UMBP SPDK proxy tenant. A worker requests exactly the selected objects with `SpdkProxyTier::BatchReadIntoPtr`. | Validate each object's status, then transfer the completed host batch to HBM. Partial admission removes all keys. An interrupted eviction is retryable. |
 
 For example, set the refill config to
 `{"backend":"cco-proxy","directory":"/mnt/kv","io":"io_uring","direct":true}`.
-The default `io` for CCO is `posix`. The three native file readers take
-`"direct":true` for O_DIRECT. Their default buffered reads can hit the Linux
-page cache. The CCO transport carries control messages. The payload returns
+The default `io` for CCO is `posix`. The proxy can also use `linux_aio`.
+Use `{"backend":"linux_aio","directory":"/mnt/kv","timeout":5.0}` for
+files on an O_DIRECT-capable filesystem. POSIX and io_uring enable O_DIRECT
+with `"direct":true`. Buffered reads can hit the Linux page cache.
+An explicit io_uring request reports the setup or mapping error if the host
+policy prevents it. Each native file worker has a configurable deadline
+in seconds (default 5), measured from submit and including queue time.
+A finish timeout quarantines the worker and lets the coordinator recover from
+the host mirror. Outstanding kernel I/O keeps its fd, reader and scratch
+until completion and can delay process exit. The CCO transport carries control messages. The payload returns
 through host staging. Its current eager producer receives page IDs from the
 same CPU miss-plan snapshot as the other backends, so GPU queue setup and
 the extra launch are part of its measured cost. This adapter uses the CCO
