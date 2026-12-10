@@ -22,6 +22,7 @@
 #include "mori/application/topology/net.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -44,8 +45,7 @@ PciBusId ParseBusIdFromSysfs(std::filesystem::path path) {
   for (auto it = path; !it.empty(); it = it.parent_path()) {
     auto comp = it.filename().string();
     if (IsBdfString(comp)) return PciBusId(comp);
-    // "/" is its own parent: an absolute path without a BDF (a virtual device such as
-    // /sys/devices/virtual/infiniband/rxe0) ends here.
+    // "/" is its own parent: a path with no BDF (a virtual device) ends here.
     if (it == it.parent_path()) break;
   }
 
@@ -96,6 +96,7 @@ void TopoSystemNet::Load() {
   try {
     application::RdmaContext rdma(application::RdmaBackendType::IBVerbs);
     auto devices = rdma.GetRdmaDeviceList();
+    static std::atomic<bool> warned{false};  // once per process
 
     for (auto& dev : devices) {
       // TODO: finish nic plane
@@ -103,10 +104,9 @@ void TopoSystemNet::Load() {
       auto rPath = std::filesystem::canonical(dev->GetIbvDevice()->ibdev_path);
       nic->name = dev->Name();
       nic->busId = ParseBusIdFromSysfs(rPath);
-      if (nic->busId.packed == 0) {
+      if (nic->busId.packed == 0 && !warned.exchange(true)) {
         MORI_APP_WARN(
-            "TopoSystemNet: NIC {} has no PCI BDF in its sysfs path {}; it is not paired with a "
-            "GPU automatically (MORI_DISABLE_TOPO=1 picks NICs by index)",
+            "TopoSystemNet: NIC {} has no PCI BDF ({}); it is left out of GPU-NIC pairing",
             nic->name, rPath.string());
       }
       nic->totalGbps = dev->TotalActiveGbps();

@@ -205,10 +205,11 @@ std::vector<std::string> TopoSystem::MatchCpuNics(int numaNode, int k) {
   }
 
   std::sort(candidates.begin(), candidates.end(), [&](TopoNodeNic* a, TopoNodeNic* b) -> bool {
+    // A NIC without a PCI BDF ranks last, as GPU pairing skips it.
+    if ((a->busId.packed == 0) != (b->busId.packed == 0)) return b->busId.packed == 0;
     if (numaNode >= 0) {
-      // A NIC without a PCI BDF (busId 0) has no known NUMA node.
-      TopoNodePci* aNode = a->busId.packed == 0 ? nullptr : pci->Node(a->busId);
-      TopoNodePci* bNode = b->busId.packed == 0 ? nullptr : pci->Node(b->busId);
+      TopoNodePci* aNode = pci->Node(a->busId);
+      TopoNodePci* bNode = pci->Node(b->busId);
       const bool aLocal = (aNode != nullptr) && (aNode->NumaNode() == numaNode);
       const bool bLocal = (bNode != nullptr) && (bNode->NumaNode() == numaNode);
       if (aLocal != bLocal) return aLocal;
