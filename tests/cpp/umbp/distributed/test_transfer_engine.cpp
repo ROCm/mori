@@ -228,6 +228,48 @@ TEST(LocalCopyEngine, MergesWithinEachPairWhenPairsInterleave) {
 //  HbmCopyEngine
 // ---------------------------------------------------------------------------
 
+// Each kind of copy keeps the gather kernel up to the fragment size measured for
+// it, and a batch copy takes over above where the process has one; the SDMA
+// batch copy never copies within one GPU.
+TEST(CopyRoute, EachKindTakesTheRouteOfItsFragmentSize) {
+  const CopyBatches none{};
+  const CopyBatches hip{false, true};
+  const CopyBatches sdma{true, false};
+  const CopyBatches both{true, true};
+  const auto route = [](CopyKind kind, size_t fragment, CopyBatches batches) {
+    return ChooseCopyRoute(kind, 8, 8 * fragment, batches);
+  };
+  EXPECT_EQ(ChooseCopyRoute(CopyKind::kRestore, 0, 0, none), CopyRoute::kBlockingCopies);
+
+  EXPECT_EQ(route(CopyKind::kRestore, 256 << 10, none), CopyRoute::kGatherKernel);
+  EXPECT_EQ(route(CopyKind::kRestore, (256 << 10) + 1, none), CopyRoute::kQueuedCopies);
+  EXPECT_EQ(route(CopyKind::kStore, 128 << 10, none), CopyRoute::kGatherKernel);
+  EXPECT_EQ(route(CopyKind::kStore, 190720, none), CopyRoute::kQueuedCopies);
+  EXPECT_EQ(route(CopyKind::kAcrossDevices, 1 << 20, none), CopyRoute::kGatherKernel);
+  EXPECT_EQ(route(CopyKind::kAcrossDevices, 3 << 19, none), CopyRoute::kQueuedCopies);
+  EXPECT_EQ(route(CopyKind::kWithinDevice, 2 << 20, none), CopyRoute::kGatherKernel);
+  EXPECT_EQ(route(CopyKind::kWithinDevice, 8 << 20, none), CopyRoute::kBlockingCopies);
+
+  for (const CopyKind kind : {CopyKind::kRestore, CopyKind::kStore, CopyKind::kAcrossDevices}) {
+    EXPECT_EQ(route(kind, 16 << 10, hip), CopyRoute::kGatherKernel);
+    EXPECT_EQ(route(kind, 20 << 10, hip), CopyRoute::kHipBatch);
+    EXPECT_EQ(route(kind, size_t{1} << 30, hip), CopyRoute::kHipBatch);
+  }
+  EXPECT_EQ(route(CopyKind::kWithinDevice, 512 << 10, hip), CopyRoute::kGatherKernel);
+  EXPECT_EQ(route(CopyKind::kWithinDevice, 1 << 20, hip), CopyRoute::kHipBatch);
+  EXPECT_EQ(route(CopyKind::kWithinDevice, 8 << 20, hip), CopyRoute::kBlockingCopies);
+
+  for (const CopyBatches batches : {sdma, both}) {
+    for (const CopyKind kind : {CopyKind::kRestore, CopyKind::kStore, CopyKind::kAcrossDevices}) {
+      EXPECT_EQ(route(kind, 2 << 10, batches), CopyRoute::kGatherKernel);
+      EXPECT_EQ(route(kind, 4 << 10, batches), CopyRoute::kSdmaBatch);
+      EXPECT_EQ(route(kind, size_t{1} << 30, batches), CopyRoute::kSdmaBatch);
+    }
+  }
+  EXPECT_EQ(route(CopyKind::kWithinDevice, 8 << 20, sdma), CopyRoute::kBlockingCopies);
+  EXPECT_EQ(route(CopyKind::kWithinDevice, 1 << 20, both), CopyRoute::kHipBatch);
+}
+
 TEST(HbmCopyEngine, BuilderMergesAdjacentRanges) {
   HbmCopyEngine engine;
   std::vector<char> src(64, 'x'), dst(64, 0);
@@ -549,7 +591,7 @@ TEST(HbmCopyEngine, GatherStreamsOutliveTheirThreads) {
   if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
 
   constexpr size_t kBytes = 1 << 20;
-  constexpr size_t kFragment = 4096;
+  constexpr size_t kFragment = 2048;  // the kernel's whatever batch copies there are
   constexpr int kThreads = 16;
   AlignedBuffer host(kBytes);
   for (size_t i = 0; i < kBytes; ++i) host.data()[i] = static_cast<char>(i * 131 + 7);
@@ -599,7 +641,7 @@ TEST(HbmCopyEngine, GathersRunOnPrewarmedStreams) {
   if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
 
   constexpr size_t kBytes = 1 << 20;
-  constexpr size_t kFragment = 4096;
+  constexpr size_t kFragment = 2048;  // the kernel's whatever batch copies there are
   constexpr size_t kPrewarmed = 3;
   AlignedBuffer host(kBytes);
   for (size_t i = 0; i < kBytes; ++i) host.data()[i] = static_cast<char>(i * 37 + 3);
@@ -761,6 +803,11 @@ TEST(HbmCopyEngine, FragmentsBetweenTwoGpusTakeOneGatherLaunch) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices < 2) GTEST_SKIP() << "needs two GPUs";
   if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
+  const CopyBatches batches{HsaBatchCopyEnabled(), HbmCopyEngine::CopyBatchesEnabled()};
+  if (ChooseCopyRoute(CopyKind::kAcrossDevices, 48, 48 * 4096, batches) !=
+      CopyRoute::kGatherKernel) {
+    GTEST_SKIP() << "a batch copy takes 4 KiB fragments between two GPUs here";
+  }
 
   for (const auto& [src_device, dst_device] : {std::pair{0, 1}, std::pair{1, 0}}) {
     DevicePair pair(src_device, dst_device);
@@ -776,8 +823,8 @@ TEST(HbmCopyEngine, FragmentsBetweenTwoGpusTakeOneGatherLaunch) {
   }
 }
 
-// With UMBP_HBM_COPY_HSA on, fragments of 8 KiB or more between two GPUs go to the
-// SDMA batch copy and not to the kernel: the source's copy engine writes into the
+// With UMBP_HBM_COPY_HSA on, fragments of 16 KiB between two GPUs go to the SDMA
+// batch copy and not to the kernel: the source's copy engine writes into the
 // destination.  Nothing here enables peer access by hand, so a run with the batch
 // copy on is the one that catches the engine enabling too few directions: the
 // copy faults the GPU and ends the process.
@@ -807,6 +854,69 @@ TEST(HbmCopyEngine, LargeFragmentsBetweenTwoGpusTakeTheBatchCopy) {
     EXPECT_EQ(batched, 1u);
     EXPECT_EQ(DeviceGatherLaunchCount(), launches_before)
         << "the kernel should not take fragments this large when the batch copy is on";
+  }
+}
+
+// Between two GPUs, fragments of 1.5 MiB are past the kernel's route whatever
+// batch copies there are: they go to the copy engine, queued on one stream and
+// waited for once, in one hipMemcpyBatchAsync batch, or in one SDMA batch.
+TEST(HbmCopyEngine, LargeFragmentsBetweenTwoGpusLeaveTheKernel) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices < 2) GTEST_SKIP() << "needs two GPUs";
+
+  constexpr size_t kFragment = 3 << 19;
+  constexpr size_t kBytes = 8 << 20;
+  const CopyBatches batches{HsaBatchCopyEnabled(), HbmCopyEngine::CopyBatchesEnabled()};
+  const CopyRoute route = ChooseCopyRoute(CopyKind::kAcrossDevices, 3, 3 * kFragment, batches);
+  EXPECT_NE(route, CopyRoute::kGatherKernel);
+  std::vector<char> pattern(kBytes);
+  for (size_t i = 0; i < kBytes; ++i) pattern[i] = static_cast<char>(i * 97 + 13);
+  for (const auto& [src_device, dst_device] : {std::pair{0, 1}, std::pair{1, 0}}) {
+    void* src = nullptr;
+    void* dst = nullptr;
+    ASSERT_EQ(hipSetDevice(src_device), hipSuccess);
+    ASSERT_EQ(hipMalloc(&src, kBytes), hipSuccess);
+    ASSERT_EQ(hipMemcpy(src, pattern.data(), kBytes, hipMemcpyHostToDevice), hipSuccess);
+    ASSERT_EQ(hipSetDevice(dst_device), hipSuccess);
+    ASSERT_EQ(hipMalloc(&dst, kBytes), hipSuccess);
+    ASSERT_EQ(hipMemset(dst, 0, kBytes), hipSuccess);
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+    ASSERT_EQ(hipSetDevice(0), hipSuccess);
+    const auto from =
+        TransferRef::HostBytes(src, kBytes, mori::io::MemoryLocationType::GPU, src_device);
+    const auto to =
+        TransferRef::HostBytes(dst, kBytes, mori::io::MemoryLocationType::GPU, dst_device);
+    HbmCopyEngine engine;
+    // Gaps in the source, so the fragments stay fragments.
+    std::vector<TransferItem> items;
+    for (size_t i = 0; i < 3; ++i) {
+      items.push_back(MakeItem(from, i * 2 * kFragment, to, i * kFragment, kFragment, i));
+    }
+    const uint64_t launches_before = DeviceGatherLaunchCount();
+    const uint64_t hip_before = HbmCopyEngine::CopyBatchCount();
+    const uint64_t sdma_before = HsaBatchCopyCount();
+    EXPECT_TRUE(SubmitAndWait(engine, items).empty());
+    const uint64_t hip_batches = HbmCopyEngine::CopyBatchCount() - hip_before;
+    const uint64_t sdma_batches = HsaBatchCopyCount() - sdma_before;
+    EXPECT_EQ(DeviceGatherLaunchCount(), launches_before);
+    std::vector<char> copied(kBytes);
+    ASSERT_EQ(hipMemcpy(copied.data(), dst, kBytes, hipMemcpyDeviceToHost), hipSuccess);
+    for (const auto& item : items) {
+      EXPECT_EQ(
+          std::memcmp(copied.data() + item.dst_offset, pattern.data() + item.src_offset, item.size),
+          0)
+          << "fragment " << item.tag << ", GPU " << src_device << " -> " << dst_device;
+    }
+    (void)hipFree(src);
+    (void)hipFree(dst);
+    const uint64_t expected_batches = route == CopyRoute::kQueuedCopies ? 0u : 1u;
+    const uint64_t batched = route == CopyRoute::kSdmaBatch ? sdma_batches : hip_batches;
+    if (batched == 0 && expected_batches == 1) {
+      std::printf("no peer access both ways between GPU %d and %d: not batched\n", src_device,
+                  dst_device);
+    } else {
+      EXPECT_EQ(batched, expected_batches) << "GPU " << src_device << " -> " << dst_device;
+    }
   }
 }
 

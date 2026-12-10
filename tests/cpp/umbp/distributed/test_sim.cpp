@@ -46,6 +46,7 @@
 #include "umbp/distributed/pool_platform.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/mori_io_engine.h"
+#include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/sim/sim.h"
 #include "umbp/sim/ssd.h"
 #include "umbp/standalone/ipc.h"
@@ -904,9 +905,15 @@ TEST_F(SimTest, ModelCountsBytesOnceAndUsesCoalescedCopyCosts) {
 TEST_F(SimTest, GatherModelRequiresRegisteredHostAndEligibleDeviceBatch) {
   Profile(R"({"cpu_gpu":{"channel":"link","latency_ns":30000000,"bandwidth_bytes_per_second":1e12,
     "interleave_copies":true},
-    "cpu_gpu_gather":{"channel":"link","latency_ns":5000000,"bandwidth_bytes_per_second":1e12}})");
+    "cpu_gpu_gather":{"channel":"link","latency_ns":5000000,"bandwidth_bytes_per_second":1e12},
+    "gpu_cpu":{"channel":"link","latency_ns":30000000,"bandwidth_bytes_per_second":1e12,
+    "interleave_copies":true},
+    "gpu_cpu_gather":{"channel":"link","latency_ns":5000000,"bandwidth_bytes_per_second":1e12}})");
   SimTransferEngine engine(Config().sim.profile_path);
-  constexpr size_t bytes = 256 << 10;
+  // Fragments just past the kernel's route for restores and for stores.
+  constexpr size_t restore_past = kRestoreRoutes[0].upto + kPage;
+  constexpr size_t store_past = kStoreRoutes[0].upto + kPage;
+  constexpr size_t bytes = restore_past;
   const auto host = Buffer(2 * bytes), gpu = Buffer(2 * bytes);
   auto item = [&](size_t offset, size_t size, int device = 0) {
     return TransferItem{
@@ -925,12 +932,27 @@ TEST_F(SimTest, GatherModelRequiresRegisteredHostAndEligibleDeviceBatch) {
     else
       EXPECT_GE(Clock::now() - start, 30ms);
   };
+  const bool gather = DeviceGatherEnabled() && HostRegistrationEnabled();
   run({item(0, kPage), item(kPage, kPage)}, false);
   engine.AddHostGatherRegion(reinterpret_cast<void*>(host), 2 * bytes);
-  run({item(0, kPage), item(kPage, kPage)}, DeviceGatherEnabled() && HostRegistrationEnabled());
+  run({item(0, kPage), item(kPage, kPage)}, gather);
   run({item(0, kPage)}, false);                         // One fragment takes memcpy.
   run({item(0, kPage), item(kPage, kPage, 1)}, false);  // One fragment per device.
-  run({item(0, 128 << 10), item(128 << 10, 128 << 10)}, false);
+  run({item(0, restore_past), item(restore_past, restore_past)}, false);
+  // Stores take the kernel the same way, in a launch of their own: a restore and
+  // a store are one fragment each, which is memcpy's case.
+  auto store = [&](size_t offset, size_t size) {
+    return TransferItem{
+        TransferRef::HostBytes(reinterpret_cast<void*>(gpu + offset), size, MemLoc::GPU, 0),
+        0,
+        TransferRef::HostBytes(reinterpret_cast<void*>(host + offset), size),
+        0,
+        size,
+        offset};
+  };
+  run({store(0, kPage), store(kPage, kPage)}, gather);
+  run({item(0, kPage), store(kPage, kPage)}, false);
+  run({store(0, store_past), store(store_past, store_past)}, false);
   engine.ClearHostGatherRegions();
   run({item(0, kPage), item(kPage, kPage)}, false);
 }

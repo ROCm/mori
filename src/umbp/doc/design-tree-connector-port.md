@@ -379,7 +379,10 @@ a few lines. This branch keeps the original rationale — the measured
 per-fragment costs that justify a kernel over `hipMemcpy` / `hipMemcpy2DAsync`,
 the ~128 KiB crossover, and why registration is single-shot and all-or-nothing.
 Those numbers are why the code has the shape it has, and §10.3 depends on the
-crossover being written down.
+crossover being written down. (Re-measured later with compute running on every
+GPU that copies, the crossover depends on the direction of the copy and on the
+batch copies the process has; `ChooseCopyRoute` in `plan_builder.h` carries the
+current table.)
 
 ### 10.2 `1d3c859e` — bound heartbeat event batches
 

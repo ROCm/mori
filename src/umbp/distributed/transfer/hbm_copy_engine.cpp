@@ -71,9 +71,9 @@ inline hipMemcpyKind KindFor(const TransferRef& src, const TransferRef& dst) {
 //  worst at: each call costs a fixed submission (~5.4 us with 8 ranks active)
 //  that a 4 KiB copy cannot amortize.  One kernel doing all of them measures
 //  ~0.57 us per fragment and is flat in fragment size — see the rationale on
-//  LaunchDeviceGather.  Above roughly 128 KiB per fragment the copy engine wins
-//  again, because one large hipMemcpyAsync already amortizes its own
-//  submission.
+//  LaunchDeviceGather.  Its waves take compute units from the GPU's other work,
+//  which a copy engine never does; which plans take it, and which a copy
+//  engine, is ChooseCopyRoute's table (plan_builder.h).
 //
 //  This is what makes ranged I/O worth having on a GPU caller: reading one
 //  layer out of page-granular objects is exactly "dozens of small strided
@@ -206,8 +206,8 @@ inline double GiBps(double bytes, double seconds) {
   return (bytes / seconds) / static_cast<double>(1ULL << 30);
 }
 
-// The three ways a plan can be copied.
-enum class CopyPath { kGather, kHsa, kHipMemcpy };
+// The ways a plan can be copied.
+enum class CopyPath { kGather, kHsa, kHipBatch, kHipMemcpy };
 
 // Cumulative per-path totals.  A serving run's per-call numbers are noisy and
 // bimodal (a cold page fault dwarfs a warm copy), so the aggregate is the one
@@ -216,7 +216,10 @@ class DebugStats {
  public:
   void Record(CopyPath path, uint64_t segments, double bytes, double seconds) {
     std::lock_guard<std::mutex> lock(mutex_);
-    Totals& t = path == CopyPath::kGather ? gather_ : path == CopyPath::kHsa ? hsa_ : memcpy_;
+    Totals& t = path == CopyPath::kGather     ? gather_
+                : path == CopyPath::kHsa      ? hsa_
+                : path == CopyPath::kHipBatch ? hip_batch_
+                                              : memcpy_;
     t.calls += 1;
     t.segments += segments;
     t.bytes += bytes;
@@ -241,6 +244,7 @@ class DebugStats {
     MORI_UMBP_INFO(
         "[HbmCopyEngine][dbg] SUMMARY gather[calls={} segs={} bytes={:.3f}GiB busy={:.3f}s "
         "mean_seg={}B agg={:.3f}GiB/s] hsa[calls={} segs={} bytes={:.3f}GiB busy={:.3f}s "
+        "mean_seg={}B agg={:.3f}GiB/s] hipBatch[calls={} segs={} bytes={:.3f}GiB busy={:.3f}s "
         "mean_seg={}B agg={:.3f}GiB/s] hipMemcpy[calls={} segs={} bytes={:.3f}GiB busy={:.3f}s "
         "mean_seg={}B agg={:.3f}GiB/s]",
         gather_.calls, gather_.segments, gather_.bytes / static_cast<double>(1ULL << 30),
@@ -248,14 +252,18 @@ class DebugStats {
         GiBps(gather_.bytes, gather_.seconds), hsa_.calls, hsa_.segments,
         hsa_.bytes / static_cast<double>(1ULL << 30), hsa_.seconds,
         hsa_.segments ? hsa_.bytes / hsa_.segments : 0.0, GiBps(hsa_.bytes, hsa_.seconds),
-        memcpy_.calls, memcpy_.segments, memcpy_.bytes / static_cast<double>(1ULL << 30),
-        memcpy_.seconds, memcpy_.segments ? memcpy_.bytes / memcpy_.segments : 0.0,
+        hip_batch_.calls, hip_batch_.segments, hip_batch_.bytes / static_cast<double>(1ULL << 30),
+        hip_batch_.seconds, hip_batch_.segments ? hip_batch_.bytes / hip_batch_.segments : 0.0,
+        GiBps(hip_batch_.bytes, hip_batch_.seconds), memcpy_.calls, memcpy_.segments,
+        memcpy_.bytes / static_cast<double>(1ULL << 30), memcpy_.seconds,
+        memcpy_.segments ? memcpy_.bytes / memcpy_.segments : 0.0,
         GiBps(memcpy_.bytes, memcpy_.seconds));
   }
 
   std::mutex mutex_;
   Totals gather_;
   Totals hsa_;
+  Totals hip_batch_;
   Totals memcpy_;
   std::chrono::steady_clock::time_point last_report_ = std::chrono::steady_clock::now();
 };
@@ -381,6 +389,85 @@ std::atomic<bool>& GatherDisabled() {
   return disabled;
 }
 
+// ---------------------------------------------------------------------------
+//  hipMemcpyBatchAsync
+//
+//  Hands a whole scatter list to the copy engine in one call.  The API arrived
+//  in HIP 7.12; RCCL, which drives its copy-engine collectives through it,
+//  records that older runtimes never signal the completion of a batch holding
+//  several copies to one destination, and trusts such batches from 7.18.26461
+//  on.  Every batch here is several copies to one destination, so it is used
+//  only on a runtime at least that new, unless UMBP_HBM_COPY_BATCH=1 forces it;
+//  UMBP_HBM_COPY_BATCH=0 keeps it off.
+// ---------------------------------------------------------------------------
+
+#if defined(HIP_VERSION) && HIP_VERSION >= 71200000
+#define UMBP_HBM_COPY_BATCH_API 1
+#else
+#define UMBP_HBM_COPY_BATCH_API 0
+#endif
+
+// hipDriverGetVersion() of the first runtime verified to complete batches with
+// several copies per destination.
+constexpr int kCopyBatchMinDriverVersion = 71826461;
+
+// Latches on the first batch that fails; the copies then take the routes they
+// have without batches.
+std::atomic<bool>& CopyBatchDisabled() {
+  static std::atomic<bool> disabled{false};
+  return disabled;
+}
+
+std::atomic<uint64_t>& CopyBatchesCompleted() {
+  static std::atomic<uint64_t> completed{0};
+  return completed;
+}
+
+bool CopyBatchEnabled() {
+  static const bool enabled = [] {
+    const char* raw = std::getenv("UMBP_HBM_COPY_BATCH");
+    const std::string mode = raw == nullptr ? "" : raw;
+    if (mode == "0" || mode == "off" || mode == "false") return false;
+    const bool forced = mode == "1" || mode == "on" || mode == "true";
+    if (!UMBP_HBM_COPY_BATCH_API) {
+      if (forced) MORI_UMBP_WARN("[HbmCopyEngine] UMBP_HBM_COPY_BATCH=1, but built without it");
+      return false;
+    }
+    int version = 0;
+    if (hipDriverGetVersion(&version) != hipSuccess) {
+      (void)hipGetLastError();
+      version = 0;
+    }
+    const bool verified = version >= kCopyBatchMinDriverVersion;
+    if (forced && !verified) {
+      MORI_UMBP_WARN(
+          "[HbmCopyEngine] copy-engine batches forced on by UMBP_HBM_COPY_BATCH=1 on HIP {}, "
+          "below {}, the first runtime known to complete them",
+          version, kCopyBatchMinDriverVersion);
+    } else {
+      MORI_UMBP_INFO("[HbmCopyEngine] copy-engine batches {} (HIP {}; needs {} or later)",
+                     verified ? "on" : "off", version, kCopyBatchMinDriverVersion);
+    }
+    return forced || verified;
+  }();
+  return enabled && !CopyBatchDisabled().load(std::memory_order_relaxed);
+}
+
+hipError_t CopyBatchAsync(std::vector<void*>& dsts, std::vector<void*>& srcs,
+                          std::vector<size_t>& sizes, hipStream_t stream) {
+#if UMBP_HBM_COPY_BATCH_API
+  size_t failed_index = 0;
+  return hipMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), sizes.size(), nullptr, nullptr,
+                             0, &failed_index, stream);
+#else
+  (void)dsts;
+  (void)srcs;
+  (void)sizes;
+  (void)stream;
+  return hipErrorNotSupported;
+#endif
+}
+
 // Whether work running on `kernel_device` (a kernel, or a copy on its engine)
 // may dereference memory that lives on `other`. Peer access makes it so, for
 // ordinary and VMM allocations alike and for a buffer another process shared
@@ -421,6 +508,35 @@ inline int DeviceFor(const TransferPlan& plan) {
   return -1;
 }
 
+// Only for a plan with a GPU side.
+inline CopyKind CopyKindFor(const TransferPlan& plan) {
+  if (!IsGpu(plan.src)) return CopyKind::kRestore;
+  if (!IsGpu(plan.dst)) return CopyKind::kStore;
+  return plan.src.device == plan.dst.device ? CopyKind::kWithinDevice : CopyKind::kAcrossDevices;
+}
+
+// A plan with no GPU side never reaches this engine, and would copy one segment
+// at a time.  UMBP_HBM_COPY_HSA_FORCE sends every plan the SDMA batch copy can
+// carry to it.
+CopyRoute PlanRoute(const TransferPlan& plan, CopyBatches batches) {
+  if (!IsGpu(plan.src) && !IsGpu(plan.dst)) return CopyRoute::kBlockingCopies;
+  const CopyKind kind = CopyKindFor(plan);
+  if (batches.sdma && kind != CopyKind::kWithinDevice && HsaBatchCopyAnyShape()) {
+    return CopyRoute::kSdmaBatch;
+  }
+  size_t bytes = 0;
+  for (const size_t size : plan.sizes) bytes += size;
+  return ChooseCopyRoute(kind, plan.sizes.size(), bytes, batches);
+}
+
+// Whether all of [ptr, ptr + bytes) lies inside `piece`; never for an empty one.
+inline bool SegmentInPiece(const HostDevicePiece& piece, const char* ptr, size_t bytes) {
+  const char* base = static_cast<const char*>(piece.host_base);
+  if (base == nullptr || ptr < base) return false;
+  const size_t offset = static_cast<size_t>(ptr - base);
+  return offset <= piece.bytes && bytes <= piece.bytes - offset;
+}
+
 // Every plan this engine produces is executed before Submit returns, so the
 // handle only has to replay the outcome.  (Same shape as LocalCopyEngine's;
 // kept file-local in both because it is an implementation detail of "this
@@ -454,42 +570,40 @@ void WarnNotTakenOnce(int src_device, int dst_device, const std::string& error) 
     if (!warned->insert(std::make_pair(src_device, dst_device)).second) return;
   }
   MORI_UMBP_WARN(
-      "[HbmCopyEngine] hsa batch copy not taken for device {} -> {} ({}), using the gather kernel "
-      "and hipMemcpy",
+      "[HbmCopyEngine] hsa batch copy not taken for device {} -> {} ({}), taking the routes "
+      "without it",
       src_device, dst_device, error);
 }
 
-// With UMBP_HBM_COPY_HSA on, carries the plans the SDMA batch copy can take and
-// hands back the rest for the gather kernel and hipMemcpy.  A plan is taken when
-// it has two or more fragments averaging at least 8 KiB (HsaShapeEligible: below
-// that the kernel is faster; there is no upper bound), a host side inside a
-// registered region, and for GPU <-> GPU two different devices with peer access
-// both ways (within one GPU a kernel is several times faster than the copy
-// engine).  Unlike the kernel, this takes no compute units.
-// UMBP_HBM_COPY_HSA_FORCE drops the size rule and nothing else: a plan of any
-// shape is taken, also small fragments and a single one.
+// Carries the plans routed to the SDMA batch copy, per (source device,
+// destination device): all the plans of a pair as one batch, the way the gather
+// pass makes one launch of all its plans.  A Submit has one plan for each pool
+// region it touches, and a wait for the copy engine after each of them costs
+// more than the kernel does.  A plan goes when its host side is inside a
+// registered region, and between two GPUs when they have peer access both
+// ways.  A pair's batch needs two fragments or more, unless
+// UMBP_HBM_COPY_HSA_FORCE says otherwise: one is hipMemcpy's best case.
 //
-// The plans taken go out per (source device, destination device), all the plans
-// of a pair as one batch, the way the gather pass makes one launch of all its
-// plans.  A Submit has one plan for each pool region it touches, and a wait for
-// the copy engine after each of them costs more than the kernel does.
-//
-// A batch the copy could not start comes back with the rest, to be copied the
-// old way.  One that may still be in flight fails every plan in it: their
-// destinations cannot be rewritten.
-std::vector<TransferPlan> TakeHsaPlans(
-    std::vector<TransferPlan> plans, const std::function<void*(const void*, size_t, int)>& map_host,
-    std::vector<TransferFailure>* failures) {
+// A plan that cannot go, and every plan of a batch the copy could not start,
+// takes the route it has without the SDMA batch copy.  A batch that may still
+// be in flight fails every plan in it: their destinations cannot be rewritten.
+void SdmaBatchPlans(const std::vector<TransferPlan>& plans, CopyBatches batches,
+                    const std::function<void*(const void*, size_t, int)>& map_host,
+                    std::vector<CopyRoute>* routes, std::vector<char>* done,
+                    std::vector<TransferFailure>* failures) {
   // Keyed by (source device, destination device); -1 is the host.
   struct Batch {
     std::vector<HsaCopyFragment> fragments;
     std::vector<size_t> plan_indices;
     size_t bytes = 0;
   };
-  std::map<std::pair<int, int>, Batch> batches;
-  const bool any_shape = HsaBatchCopyAnyShape();
+  std::map<std::pair<int, int>, Batch> pairs;
+  CopyBatches without = batches;
+  without.sdma = false;
+  auto reroute = [&](size_t p) { (*routes)[p] = PlanRoute(plans[p], without); };
 
   for (size_t p = 0; p < plans.size(); ++p) {
+    if ((*routes)[p] != CopyRoute::kSdmaBatch) continue;
     const TransferPlan& plan = plans[p];
     const hipMemcpyKind kind = KindFor(plan.src, plan.dst);
     size_t bytes = 0;
@@ -504,8 +618,7 @@ std::vector<TransferPlan> TakeHsaPlans(
     // host address only when ROCr registers host memory as SVM; with
     // HSA_USE_SVM=0, or a driver without SVM, the host address faults the GPU.
     std::vector<HsaCopyFragment> fragments;
-    bool eligible = kind != hipMemcpyHostToHost &&
-                    (any_shape ? bytes > 0 : HsaShapeEligible(plan.sizes.size(), bytes));
+    bool eligible = kind != hipMemcpyHostToHost && bytes > 0;
     if (eligible && kind == hipMemcpyDeviceToDevice) {
       // The source's copy engine writes into the destination, and ROCr asks that
       // the agents of a copy reach both buffers: peer access both ways.  (The
@@ -529,18 +642,24 @@ std::vector<TransferPlan> TakeHsaPlans(
                         : HsaCopyFragment{src + plan.src_offsets[i], gpu_side, plan.sizes[i]});
       }
     }
-    if (!eligible) continue;
+    if (!eligible) {
+      reroute(p);
+      continue;
+    }
 
-    Batch& batch = batches[std::make_pair(src_device, dst_device)];
+    Batch& batch = pairs[std::make_pair(src_device, dst_device)];
     batch.fragments.insert(batch.fragments.end(), fragments.begin(), fragments.end());
     batch.plan_indices.push_back(p);
     batch.bytes += bytes;
   }
 
-  // A plan is settled when its batch is done or failed; the others go on.
-  std::vector<char> settled(plans.size(), 0);
   const bool debug = DebugEnabled();
-  for (auto& [devices, batch] : batches) {
+  const bool any_shape = HsaBatchCopyAnyShape();
+  for (auto& [devices, batch] : pairs) {
+    if (batch.fragments.size() < 2 && !any_shape) {
+      for (const size_t p : batch.plan_indices) reroute(p);
+      continue;
+    }
     const int src_device = devices.first;
     const int dst_device = devices.second;
     const auto started = std::chrono::steady_clock::now();
@@ -548,7 +667,7 @@ std::vector<TransferPlan> TakeHsaPlans(
     switch (HsaBatchCopy(src_device, dst_device, batch.fragments.data(), batch.fragments.size(),
                          &error)) {
       case HsaCopyStatus::kDone:
-        for (const size_t p : batch.plan_indices) settled[p] = 1;
+        for (const size_t p : batch.plan_indices) (*done)[p] = 1;
         if (debug) {
           const double seconds = Seconds(started, std::chrono::steady_clock::now());
           const double bytes = static_cast<double>(batch.bytes);
@@ -568,23 +687,17 @@ std::vector<TransferPlan> TakeHsaPlans(
         break;
       case HsaCopyStatus::kNotTaken:
         WarnNotTakenOnce(src_device, dst_device, error);
+        for (const size_t p : batch.plan_indices) reroute(p);
         break;
       case HsaCopyStatus::kFailed:
         for (const size_t p : batch.plan_indices) {
-          settled[p] = 1;
+          (*done)[p] = 1;
           failures->push_back(TransferFailure{plans[p].tags, 1, "hsa batch copy: " + error,
                                               std::string("hbm:hsa")});
         }
         break;
     }
   }
-
-  std::vector<TransferPlan> rest;
-  rest.reserve(plans.size());
-  for (size_t p = 0; p < plans.size(); ++p) {
-    if (settled[p] == 0) rest.push_back(std::move(plans[p]));
-  }
-  return rest;
 }
 
 }  // namespace
@@ -677,6 +790,12 @@ void* HbmCopyEngine::HostRegionDeviceAddress(const void* ptr, size_t size, int d
 
 uint64_t HbmCopyEngine::GatherStreamsCreated() { return GatherStreamPool::Instance().Created(); }
 
+bool HbmCopyEngine::CopyBatchesEnabled() { return CopyBatchEnabled(); }
+
+uint64_t HbmCopyEngine::CopyBatchCount() {
+  return CopyBatchesCompleted().load(std::memory_order_relaxed);
+}
+
 void HbmCopyEngine::Prewarm(size_t gather_streams_per_device) {
   if (gather_streams_per_device == 0) return;
   int devices = 0;
@@ -739,12 +858,11 @@ void HbmCopyEngine::Prewarm(size_t gather_streams_per_device) {
 // is one (src base, dst base) pair, so a caller reading three ranges into three
 // separate GPU allocations produces three single-segment plans — nothing to
 // gather within any of them, while together they are exactly the scattered
-// small-fragment batch the kernel wins on.  Direction does not partition the
-// buckets either: once the host side is registered both endpoints are
-// dereferenceable from the device, so one kernel can carry H2D and D2H
-// fragments at once.  D2D joins the same bucket with nothing to register: both
-// of its endpoints are device addresses already, and between two GPUs peer
-// access lets the destination's kernel read the source's.
+// small-fragment batch the kernel wins on.  The kind of copy partitions the
+// buckets too: restores, stores and copies between GPU buffers each take a
+// launch of their own, so a store never rides in a restore's launch.  D2D needs
+// nothing registered: both of its endpoints are device addresses already, and
+// between two GPUs peer access lets the destination's kernel read the source's.
 //
 // Never reports a plan it did not fully complete.  Anything declined or failed
 // is left for the hipMemcpy loop, which reaches the same result whether or not
@@ -771,8 +889,8 @@ const char* HbmCopyEngine::GatherSkipName(GatherSkip reason) {
       return "no-fragments";
     case GatherSkip::kTooFewFragments:
       return "too-few-fragments";
-    case GatherSkip::kFragmentAtOrAboveThreshold:
-      return "mean-seg-at-or-above-threshold";
+    case GatherSkip::kOtherRoute:
+      return "other-route";
     case GatherSkip::kSetDeviceFailed:
       return "hipSetDevice-failed";
     case GatherSkip::kNoStream:
@@ -786,6 +904,8 @@ const char* HbmCopyEngine::GatherSkipName(GatherSkip reason) {
 }
 
 std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferPlan>& plans,
+                                                     const std::vector<CopyRoute>& routes,
+                                                     const std::vector<char>& settled,
                                                      std::vector<GatherSkip>* skip_reasons) {
   std::vector<char> done(plans.size(), 0);
   if (skip_reasons != nullptr) skip_reasons->assign(plans.size(), GatherSkip::kUnrecorded);
@@ -803,18 +923,19 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     std::vector<DeviceGatherFragment> fragments;
     std::vector<size_t> plan_indices;
     size_t total_bytes = 0;
-    // Debug-only shape.  A bucket may legitimately mix directions: every
-    // endpoint in it is device-dereferenceable, so one kernel can carry H2D,
-    // D2H and D2D fragments at once.
+    // Debug-only shape.
     size_t min_fragment = std::numeric_limits<size_t>::max();
     size_t max_fragment = 0;
-    size_t h2d_fragments = 0;
-    size_t d2h_fragments = 0;
-    size_t d2d_fragments = 0;
   };
-  std::map<int, Bucket> buckets;
+  // Restores sort first, so within one Submit they launch ahead of stores.
+  std::map<std::pair<int, CopyKind>, Bucket> buckets;
 
   for (size_t p = 0; p < plans.size(); ++p) {
+    if (settled[p] != 0) continue;
+    if (routes[p] != CopyRoute::kGatherKernel) {
+      note(p, GatherSkip::kOtherRoute);
+      continue;
+    }
     const auto& plan = plans[p];
     const hipMemcpyKind kind = KindFor(plan.src, plan.dst);
     if (kind == hipMemcpyHostToHost) {  // never reaches this engine
@@ -857,6 +978,10 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     fragments.reserve(plan.sizes.size());
     size_t plan_bytes = 0;
     bool eligible = true;
+    // The registered piece the previous segment's host side lay in. The builder
+    // never lets a segment cross a piece, so a plan's segments share a few
+    // pieces at most, and a lookup takes the regions' lock to scan them.
+    HostDevicePiece piece;
     for (size_t i = 0; i < plan.sizes.size() && eligible; ++i) {
       const void* fragment_src = src + plan.src_offsets[i];
       void* fragment_dst = dst + plan.dst_offsets[i];
@@ -865,15 +990,18 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
         plan_bytes += plan.sizes[i];
         continue;
       }
-      const void* host_side = host_is_src ? fragment_src : fragment_dst;
+      const char* host_side = static_cast<const char*>(host_is_src ? fragment_src : fragment_dst);
       // A kernel cannot dereference plain mmap memory — it faults the GPU — so
       // an uncovered host side disqualifies the whole plan. Nor can it use the
       // host address: only the host side is replaced by its per-device alias.
-      void* const host_alias = HostRegionDeviceAddress(host_side, plan.sizes[i], device_id);
-      if (host_alias == nullptr) {
+      if (!SegmentInPiece(piece, host_side, plan.sizes[i]) &&
+          !(HostRegionDevicePiece(host_side, device_id, &piece) &&
+            SegmentInPiece(piece, host_side, plan.sizes[i]))) {
         eligible = false;
         break;
       }
+      void* const host_alias = static_cast<char*>(piece.device_base) +
+                               (host_side - static_cast<const char*>(piece.host_base));
       if (host_is_src) {
         fragments.push_back({host_alias, fragment_dst, plan.sizes[i]});
       } else {
@@ -890,36 +1018,28 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
       continue;
     }
 
-    auto& bucket = buckets[device_id];
+    auto& bucket = buckets[{device_id, CopyKindFor(plan)}];
     for (const auto& fragment : fragments) {
       bucket.min_fragment = std::min(bucket.min_fragment, fragment.bytes);
       bucket.max_fragment = std::max(bucket.max_fragment, fragment.bytes);
     }
-    (device_to_device ? bucket.d2d_fragments
-     : host_is_src    ? bucket.h2d_fragments
-                      : bucket.d2h_fragments) += fragments.size();
     bucket.fragments.insert(bucket.fragments.end(), fragments.begin(), fragments.end());
     bucket.plan_indices.push_back(p);
     bucket.total_bytes += plan_bytes;
   }
 
   const bool debug = DebugEnabled();
-  for (auto& [device_id, bucket] : buckets) {
+  for (auto& [key, bucket] : buckets) {
+    const int device_id = key.first;
+    const CopyKind copy_kind = key.second;
     // Bound to a plain reference first: capturing the structured binding
     // `bucket` directly is a C++20 extension and warns under this build.
     auto& bucket_plans = bucket.plan_indices;
     auto note_bucket = [&bucket_plans, &note](GatherSkip reason) {
       for (size_t p : bucket_plans) note(p, reason);
     };
-    // One fragment is a plain hipMemcpy's best case; above the threshold the
-    // copy engine wins because a single large async copy amortizes its own
-    // submission.
     if (bucket.fragments.size() < 2) {
       note_bucket(GatherSkip::kTooFewFragments);
-      continue;
-    }
-    if (!GatherShapeEligible(bucket.fragments.size(), bucket.total_bytes)) {
-      note_bucket(GatherSkip::kFragmentAtOrAboveThreshold);
       continue;
     }
     if (hipSetDevice(device_id) != hipSuccess) {
@@ -964,16 +1084,142 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     Stats().Record(CopyPath::kGather, bucket.fragments.size(), bytes, seconds);
     note_bucket(GatherSkip::kTaken);
     if (!DebugSampleThisCall()) continue;
+    const size_t segs = bucket.fragments.size();
     MORI_UMBP_INFO(
         "[HbmCopyEngine][dbg] path=gather dev={} plans={} segs={} h2d={} d2h={} d2d={} bytes={} "
         "seg_min={} seg_mean={} seg_max={} seconds={:.6f} GiBps={:.3f}",
-        device_id, bucket.plan_indices.size(), bucket.fragments.size(), bucket.h2d_fragments,
-        bucket.d2h_fragments, bucket.d2d_fragments, bucket.total_bytes, bucket.min_fragment,
-        bucket.total_bytes / bucket.fragments.size(), bucket.max_fragment, seconds,
-        GiBps(bytes, seconds));
+        device_id, bucket.plan_indices.size(), segs, copy_kind == CopyKind::kRestore ? segs : 0,
+        copy_kind == CopyKind::kStore ? segs : 0,
+        copy_kind == CopyKind::kAcrossDevices || copy_kind == CopyKind::kWithinDevice ? segs : 0,
+        bucket.total_bytes, bucket.min_fragment, bucket.total_bytes / segs, bucket.max_fragment,
+        seconds, GiBps(bytes, seconds));
     for (size_t p : bucket.plan_indices) LogPlanGeometry("gather", p, plans[p], device_id);
   }
   return done;
+}
+
+// The plans routed to hipMemcpyBatchAsync go to the copy engine bucketed like
+// the kernel's, per device and kind of copy: one batch per bucket on a pooled
+// stream, waited for once.  A plan joins when its host side is registered (the
+// copy engine wants it pinned), or between two GPUs when each can reach the
+// other's memory (the engine running the batch has to reach both buffers), and
+// never for a copy within one allocation (a batch has no order).  A plan that
+// cannot join, a bucket of one copy and a failed batch take the route they have
+// without batches; a failed batch also turns batches off for the process.
+void HbmCopyEngine::HipBatchPlans(const std::vector<TransferPlan>& plans, CopyBatches batches,
+                                  std::vector<CopyRoute>* routes, std::vector<char>* done) {
+  CopyBatches without = batches;
+  without.hip = false;
+  auto reroute = [&](size_t p) { (*routes)[p] = PlanRoute(plans[p], without); };
+
+  struct Bucket {
+    std::vector<void*> dsts;
+    std::vector<void*> srcs;
+    std::vector<size_t> sizes;
+    std::vector<size_t> plan_indices;
+    size_t bytes = 0;
+  };
+  std::map<std::pair<int, CopyKind>, Bucket> buckets;
+  const size_t piece_bytes = HostRegistrationChunkBytes();
+  for (size_t p = 0; p < plans.size(); ++p) {
+    if ((*done)[p] != 0 || (*routes)[p] != CopyRoute::kHipBatch) continue;
+    const auto& plan = plans[p];
+    const hipMemcpyKind kind = KindFor(plan.src, plan.dst);
+    const int device_id = DeviceFor(plan);
+    bool eligible = device_id >= 0 && !plan.sizes.empty();
+    if (eligible && kind == hipMemcpyDeviceToDevice) {
+      const auto src_base = reinterpret_cast<uintptr_t>(plan.src.host_ptr);
+      const auto dst_base = reinterpret_cast<uintptr_t>(plan.dst.host_ptr);
+      const bool overlap =
+          src_base < dst_base + plan.dst.size && dst_base < src_base + plan.src.size;
+      eligible = plan.src.device >= 0 && plan.dst.device >= 0 && !overlap &&
+                 (plan.src.device == plan.dst.device ||
+                  (PeerAccessReady(plan.dst.device, plan.src.device) &&
+                   PeerAccessReady(plan.src.device, plan.dst.device)));
+    }
+    char* dst = static_cast<char*>(plan.dst.host_ptr);
+    char* src = static_cast<char*>(plan.src.host_ptr);
+    std::vector<void*> dsts, srcs;
+    std::vector<size_t> sizes;
+    HostDevicePiece piece;
+    for (size_t i = 0; eligible && i < plan.sizes.size();) {
+      size_t coalesced = 0;
+      const size_t j = CoalescedRunEnd(plan, i, piece_bytes, &coalesced);
+      char* run_dst = dst + plan.dst_offsets[i];
+      char* run_src = src + plan.src_offsets[i];
+      if (kind != hipMemcpyDeviceToDevice) {
+        const char* host_side = kind == hipMemcpyHostToDevice ? run_src : run_dst;
+        eligible = SegmentInPiece(piece, host_side, coalesced) ||
+                   (HostRegionDevicePiece(host_side, device_id, &piece) &&
+                    SegmentInPiece(piece, host_side, coalesced));
+      }
+      dsts.push_back(run_dst);
+      srcs.push_back(run_src);
+      sizes.push_back(coalesced);
+      i = j;
+    }
+    if (!eligible) {
+      reroute(p);
+      continue;
+    }
+    Bucket& bucket = buckets[{device_id, CopyKindFor(plan)}];
+    bucket.dsts.insert(bucket.dsts.end(), dsts.begin(), dsts.end());
+    bucket.srcs.insert(bucket.srcs.end(), srcs.begin(), srcs.end());
+    bucket.sizes.insert(bucket.sizes.end(), sizes.begin(), sizes.end());
+    for (const size_t size : sizes) bucket.bytes += size;
+    bucket.plan_indices.push_back(p);
+  }
+
+  const bool debug = DebugEnabled();
+  for (auto& [key, bucket] : buckets) {
+    const int device_id = key.first;
+    hipStream_t stream = nullptr;
+    if (bucket.sizes.size() >= 2 && CopyBatchEnabled()) {
+      if (hipSetDevice(device_id) == hipSuccess) {
+        stream = GatherStreamPool::Instance().Acquire(device_id);
+      } else {
+        (void)hipGetLastError();
+      }
+    }
+    if (stream == nullptr) {
+      for (const size_t p : bucket.plan_indices) reroute(p);
+      continue;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const hipError_t err = CopyBatchAsync(bucket.dsts, bucket.srcs, bucket.sizes, stream);
+    // Waited for even when the call failed: it may have queued part of the batch.
+    const hipError_t sync = hipStreamSynchronize(stream);
+    if (err != hipSuccess || sync != hipSuccess) {
+      (void)hipGetLastError();
+      if (sync == hipSuccess) {
+        GatherStreamPool::Instance().Release(device_id, stream);
+      } else {
+        GatherStreamPool::Instance().Discard(device_id);
+      }
+      CopyBatchDisabled().store(true, std::memory_order_relaxed);
+      MORI_UMBP_ERROR(
+          "[HbmCopyEngine] copy-engine batch dev={} copies={} failed: {}; taking the routes "
+          "without batches from now on",
+          device_id, bucket.sizes.size(), hipGetErrorString(err != hipSuccess ? err : sync));
+      for (const size_t p : bucket.plan_indices) reroute(p);
+      continue;
+    }
+    GatherStreamPool::Instance().Release(device_id, stream);
+    for (const size_t p : bucket.plan_indices) (*done)[p] = 1;
+    CopyBatchesCompleted().fetch_add(1, std::memory_order_relaxed);
+    if (!debug) continue;
+
+    const double seconds = Seconds(started, std::chrono::steady_clock::now());
+    const double bytes = static_cast<double>(bucket.bytes);
+    Stats().Record(CopyPath::kHipBatch, bucket.sizes.size(), bytes, seconds);
+    if (!DebugSampleThisCall()) continue;
+    MORI_UMBP_INFO(
+        "[HbmCopyEngine][dbg] path=hipBatch dev={} plans={} segs={} bytes={} seg_mean={} "
+        "seconds={:.6f} GiBps={:.3f}",
+        device_id, bucket.plan_indices.size(), bucket.sizes.size(), bucket.bytes,
+        bucket.bytes / bucket.sizes.size(), seconds, GiBps(bytes, seconds));
+    for (const size_t p : bucket.plan_indices) LogPlanGeometry("hipBatch", p, plans[p], device_id);
+  }
 }
 
 std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> plans) {
@@ -988,8 +1234,8 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
   bool device_touched = false;
   int current_device = -1;
 
-  // The gather pass sets the device itself, so the save has to happen before
-  // it rather than at the first plan that needs one.
+  // The batch and gather passes set the device themselves, so the save has to
+  // happen before them rather than at the first plan that needs one.
   if (hipGetDevice(&entry_device) != hipSuccess) {
     entry_device = -1;
   } else {
@@ -1003,23 +1249,27 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
     return std::make_unique<SettledHandle>(std::move(failures));
   }
 
-  if (HsaBatchCopyEnabled()) {
-    plans = TakeHsaPlans(std::move(plans), map_host, &failures);
-    if (plans.empty()) {
-      if (device_touched && entry_device >= 0) (void)hipSetDevice(entry_device);
-      return std::make_unique<SettledHandle>(std::move(failures));
-    }
-  }
+  // Each plan's route (ChooseCopyRoute).  A batch pass that cannot take a plan
+  // routes it again without that batch, so each pass runs before the ones it
+  // can hand plans to.
+  const CopyBatches batches{HsaBatchCopyEnabled(), CopyBatchEnabled()};
+  std::vector<CopyRoute> routes(plans.size());
+  for (size_t p = 0; p < plans.size(); ++p) routes[p] = PlanRoute(plans[p], batches);
+  std::vector<char> done(plans.size(), 0);
+  if (batches.sdma) SdmaBatchPlans(plans, batches, map_host, &routes, &done, &failures);
+  if (batches.hip) HipBatchPlans(plans, batches, &routes, &done);
 
   const bool debug = DebugEnabled();
   std::vector<GatherSkip> skips;
-  const std::vector<char> gathered = GatherEligiblePlans(plans, debug ? &skips : nullptr);
-  // The pass may have left the current device anywhere.
+  const std::vector<char> gathered =
+      GatherEligiblePlans(plans, routes, done, debug ? &skips : nullptr);
+  for (size_t p = 0; p < plans.size(); ++p) done[p] |= gathered[p];
+  // The passes may have left the current device anywhere.
   current_device = -1;
 
   for (size_t plan_index = 0; plan_index < plans.size(); ++plan_index) {
     const auto& plan = plans[plan_index];
-    if (gathered[plan_index] != 0) continue;
+    if (done[plan_index] != 0) continue;
     const int want_device = DeviceFor(plan);
     if (want_device >= 0 && want_device != current_device) {
       if (!device_touched) {
@@ -1045,29 +1295,54 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
     // One failure per PLAN, not per segment: the plan is the unit a tag set
     // maps back to, and a partially-copied key is failed wholesale anyway.
     //
-    // hipMemcpy is BLOCKING, so this loop is already launch-to-completion and
-    // the debug clock below needs no synchronize of its own.
-    //
-    // Coalesce adjacent segments before issuing hipMemcpy.  When DRAM pages are
+    // Coalesce adjacent segments before issuing the copies.  When DRAM pages are
     // sequential in both source and destination (the common case: a key's pages
     // occupy a contiguous run in both the DRAM pool buffer and the caller's GPU
     // buffer) each run merges into one large call.  This is critical on the H2D
     // pageable path: hipMemcpy without hipHostRegister allocates a temporary
     // pinned staging buffer per call, and the per-call overhead dominates for
     // small (e.g. 64 KiB) pages — 32,000 calls × ~50 µs ≈ 1.6 s for 500 keys.
-    size_t plan_bytes = 0;
-    const auto started = std::chrono::steady_clock::now();
-    hipError_t err = hipSuccess;
+    std::vector<std::pair<size_t, size_t>> runs;  // first segment, bytes
     const size_t piece = HostRegistrationChunkBytes();
     for (size_t i = 0; i < plan.sizes.size();) {
       // Never across a host registration piece: the builder split there, and a
       // merged call fails with "invalid argument" (CoalescedRunEnd).
       size_t coalesced = 0;
       const size_t j = CoalescedRunEnd(plan, i, piece, &coalesced);
-      err = hipMemcpy(dst + plan.dst_offsets[i], src + plan.src_offsets[i], coalesced, kind);
-      if (err != hipSuccess) break;
-      plan_bytes += coalesced;
+      runs.emplace_back(i, coalesced);
       i = j;
+    }
+    // Several runs are queued on a pooled stream and waited for once, unless the
+    // route is blocking copies: within one GPU, at fragments of megabytes, the
+    // runtime's blocking copy is twice as fast as hipMemcpyAsync on a stream.
+    // One run is plain hipMemcpy's best case.  Either way the copies have
+    // landed when the loop is done, so the debug clock below needs no
+    // synchronize of its own.
+    hipStream_t stream =
+        routes[plan_index] != CopyRoute::kBlockingCopies && runs.size() >= 2 && want_device >= 0
+            ? GatherStreamPool::Instance().Acquire(want_device)
+            : nullptr;
+    size_t plan_bytes = 0;
+    const auto started = std::chrono::steady_clock::now();
+    hipError_t err = hipSuccess;
+    for (const auto& [i, bytes] : runs) {
+      err = stream != nullptr
+                ? hipMemcpyAsync(dst + plan.dst_offsets[i], src + plan.src_offsets[i], bytes, kind,
+                                 stream)
+                : hipMemcpy(dst + plan.dst_offsets[i], src + plan.src_offsets[i], bytes, kind);
+      if (err != hipSuccess) break;
+      plan_bytes += bytes;
+    }
+    if (stream != nullptr) {
+      // Waited for after a failed call too: the runs before it are in flight.
+      const hipError_t sync = hipStreamSynchronize(stream);
+      if (err == hipSuccess) err = sync;
+      if (sync == hipSuccess) {
+        GatherStreamPool::Instance().Release(want_device, stream);
+      } else {
+        (void)hipGetLastError();
+        GatherStreamPool::Instance().Discard(want_device);
+      }
     }
     if (debug && err == hipSuccess) {
       const double seconds = Seconds(started, std::chrono::steady_clock::now());
@@ -1077,9 +1352,9 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
         const size_t mean = plan.sizes.empty() ? 0 : plan_bytes / plan.sizes.size();
         MORI_UMBP_INFO(
             "[HbmCopyEngine][dbg] path=hipMemcpy dev={} kind={} segs={} bytes={} seg_mean={} "
-            "seconds={:.6f} GiBps={:.3f} why_not_gather={}",
+            "seconds={:.6f} GiBps={:.3f} queued={} why_not_gather={}",
             want_device, KindName(kind), plan.sizes.size(), plan_bytes, mean, seconds,
-            GiBps(static_cast<double>(plan_bytes), seconds),
+            GiBps(static_cast<double>(plan_bytes), seconds), stream != nullptr ? 1 : 0,
             GatherSkipName(plan_index < skips.size() ? skips[plan_index]
                                                      : GatherSkip::kUnrecorded));
         LogPlanGeometry("hipMemcpy", plan_index, plan, want_device);
