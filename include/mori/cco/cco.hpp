@@ -2373,11 +2373,12 @@ inline __device__ void ccoSdmaCommitBlock(ccoSdmaQueueDeviceHandle** deviceHandl
 /*                                         Completion Queue                                       */
 /* ---------------------------------------------------------------------------------------------- */
 // Re-ring for the drain. A doorbell write can be lost: on MI355X, SDMA queues rung around a KFD
-// runlist update (creating a HIP stream causes one) were left idle one submission short of
-// committedWptr, and only a doorbell rung again with that value moved the engine on. A queue that
-// keeps receiving submissions recovers by itself; a lost doorbell shows when it was the last one
-// before a drain, as a read pointer that stops short of the target for good. So the drain re-rings
-// a queue whose read pointer has not moved for CCO_SDMA_KICK_TICKS.
+// runlist update on the device, from any process (creating a HIP stream causes one), were left
+// idle one submission short of committedWptr, and only a doorbell rung again with that value moved
+// the engine on. A queue that keeps receiving submissions recovers by itself; a lost doorbell shows
+// when it was the last one before a drain, as a read pointer that stops short of the target until
+// the queue is rung again or the next runlist update. So the drain re-rings a queue whose read
+// pointer has not moved for CCO_SDMA_KICK_TICKS.
 //
 // The kick rings the last published value, committedWptr, again. It posts nothing, so it needs no
 // ring space; on an engine that did take that doorbell and is only slow, the write repeats the
@@ -2390,6 +2391,10 @@ inline __device__ void ccoSdmaCommitBlock(ccoSdmaQueueDeviceHandle** deviceHandl
 // while that or any other reservation is pending, and its owner rings past base anyway. Neither
 // step waits, so the lanes of a wave that drain one queue kick at most once between them and cannot
 // deadlock on its chain.
+//
+// Expect about one kick per drain in flight per runlist update anywhere on the device: an update
+// takes each SDMA queue off its engine until its turn in the map order, up to about 2 ms with 56
+// queues, so most drains that span one wait over 1 ms. Each such kick is one doorbell write.
 constexpr uint64_t CCO_SDMA_KICK_TICKS = 100000;  // the 100 MHz steady counter: 1 ms
 
 inline __device__ void ccoSdmaKickQueue(const ccoSdmaQueueDeviceHandle& handle) {
@@ -2913,6 +2918,11 @@ struct ccoSdma {
   // comm.rank) or by srcRank's remoteSignal. `expected` is the caller's to keep:
   // monotonic, never reset, one running total per (srcRank, queueId) — a counter
   // shared across queues never fires.
+  // It does not kick (see ccoSdmaKickQueue). A signal whose doorbell was lost
+  // lands only when its queue is rung again or at the next runlist update, so
+  // drain the queue that writes a localSignal before waiting on it (quietQueue,
+  // then waitSignal): the drain kicks it. A remoteSignal behind a lost doorbell
+  // lands when the sender next drains that queue.
   __device__ inline void waitSignal(int srcRank, int queueId, uint64_t expected) {
     const ccoSdmaContext& s = comm.sdma;
     const uint32_t n = s.sdmaNumQueue;
@@ -2931,7 +2941,8 @@ struct ccoSdma {
   // signalSlot: the counter waitSignal polls, for callers that poll it
   // themselves. The SDMA engine writes it, so read it with a system-scope
   // atomic load, with acquire ordering if the caller then reads the data the
-  // signal covers. nullptr when srcRank or queueId is out of range.
+  // signal covers. nullptr when srcRank or queueId is out of range. waitSignal's
+  // note on lost doorbells applies to such polls too.
   __device__ inline uint64_t* signalSlot(int srcRank, int queueId) const {
     const ccoSdmaContext& s = comm.sdma;
     const uint32_t n = s.sdmaNumQueue;
