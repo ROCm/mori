@@ -51,6 +51,11 @@ using CombineInternalFp8 = __hip_fp8_e4m3_fnuz;
 using CombineInternalFp8 = uint8_t;
 #endif
 
+// Default unroll factor for WarpAccumLF.
+#ifndef WARP_ACCUM_UNROLL
+#define WARP_ACCUM_UNROLL 2
+#endif
+
 /* ---------------------------------------------------------------------------------------------- */
 /*                                        Type Definitions                                        */
 /* ---------------------------------------------------------------------------------------------- */
@@ -667,10 +672,6 @@ __forceinline__ __device__ void WarpAccumImpl(T* __restrict__ dest, T* const* __
     }  // for Unroll
   }  // for offset += elemsPerWarp
 }
-
-#ifndef WARP_ACCUM_UNROLL
-#define WARP_ACCUM_UNROLL 2
-#endif
 
 /* ---------------------------------------------------------------------------------------------- */
 /*                        Load-first + unroll combine gather (v2-style)                           */
