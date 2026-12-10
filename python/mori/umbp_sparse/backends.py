@@ -27,6 +27,7 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 
 import torch
 
@@ -128,7 +129,7 @@ class _FileSegment:
         def finish():
             try:
                 return future.result(timeout=max(0, deadline - time.monotonic()))
-            except TimeoutError:
+            except FutureTimeoutError:
                 self.tier.timed_out = True
                 raise
 
