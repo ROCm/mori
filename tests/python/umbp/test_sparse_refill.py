@@ -21,6 +21,7 @@
 # SOFTWARE.
 import os
 import threading
+from concurrent.futures import TimeoutError as FutureTimeoutError
 
 import pytest
 import torch
@@ -382,7 +383,7 @@ def test_storage_timeout_owns_fd_until_native_return(tmp_path, monkeypatch, nati
     try:
         finish = segment.submit((0,))
         assert entered.wait(10)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(FutureTimeoutError):
             finish()
         with pytest.raises(OSError, match="timed out"):
             segment.submit((0,))
