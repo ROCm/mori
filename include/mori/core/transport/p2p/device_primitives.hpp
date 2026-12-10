@@ -621,11 +621,11 @@ __forceinline__ __device__ void WarpAccumImpl(T* __restrict__ dest, T* const* __
   // and needs 2 to hide xGMI latency. Other archs keep every load (kN) in flight.
   constexpr int kN = Unroll * AccumNum;
 #if defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__)
-  constexpr int kDefaultDepth = (Unroll == 1) ? std::min(2, kN) : 1;
+  constexpr int kDefaultDepth = Unroll == 1 ? 2 : 1;
 #else
   constexpr int kDefaultDepth = kN;
 #endif
-  constexpr int LoadDepth = Depth > 0 ? std::min(Depth, kN) : kDefaultDepth;
+  constexpr int LoadDepth = std::min(Depth > 0 ? Depth : kDefaultDepth, kN);
   static_assert(LoadDepth > 0, "LoadDepth must be greater than 0");
 
   for (; offset + elemsPerWarp <= nelems; offset += elemsPerWarp) {
