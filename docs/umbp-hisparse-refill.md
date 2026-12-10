@@ -143,10 +143,10 @@ above. Each file segment belongs to one request and layer.
 
 | `umbp_refill` backend | Submit and data path | Finish and requirements |
 | --- | --- | --- |
-| `posix` | A worker calls the UMBP POSIX driver's batched pread into aligned pinned host pages. | Join the worker and copy the completed page batch to the consumer GPU before row assembly. |
+| `posix` | A worker issues one synchronous pread per page into aligned pinned host memory. | Join the worker and copy the completed page batch to the consumer GPU before row assembly. |
 | `io_uring` | The worker queues the deduplicated 4 KiB reads through UMBP's io_uring driver with depth 128. | Check all CQEs and byte counts. Selecting io_uring requires creating a real ring. |
 | `linux_aio` | One kernel AIO context per reader submits up to 128 independent 4 KiB reads per wave into aligned pinned memory. | Drain every accepted operation and check each byte count before publishing the batch. Requires Linux native AIO. Direct I/O is enabled by default. |
-| `cco-proxy` | One HIP wave posts up to 64 page IDs and their ordinals to the CCO device-to-host SPSC queue. A storage worker drains each wave, checks the descriptors, then calls the selected POSIX or io_uring driver for the batch. | Join host I/O and copy private staging to HBM before scatter. Requires a build with the CCO proxy and a gfx942/gfx950 device. |
+| `cco-proxy` | One HIP wave posts up to 64 page IDs and their ordinals to the CCO device-to-host SPSC queue. A storage worker drains each wave, checks the descriptors, then reads the batch with POSIX, io_uring or Linux native AIO. | Join host I/O and copy private staging to HBM before scatter. Requires a build with the CCO proxy and a gfx942/gfx950 device. |
 | `spdk` | Seal one UUID-prefixed 4 KiB object per page in an existing UMBP SPDK proxy tenant. A worker requests exactly the selected objects with `SpdkProxyTier::BatchReadIntoPtr`. | Validate each object's status, then transfer the completed host batch to HBM. Partial admission removes all keys. An interrupted eviction is retryable. |
 
 For example, set the refill config to
