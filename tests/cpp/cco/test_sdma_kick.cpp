@@ -30,9 +30,10 @@
 //      lane may kick at a time: a kick that waited on the queue's chain would deadlock the wave.
 //   3. Kicks racing posts. Block 0's lane p posts KICK_POSTS puts to peer p through the chain;
 //      every lane of block 1 kicks the queue of peer (lane % nRanks) back to back until those posts
-//      are done, so the RINGING bit and the slot CAS contend with the posts and with each other.
-//      Then the queue must drain, its pointers must agree (committed == reserved == wptr, no
-//      RINGING bit left), and the data must be the posts'.
+//      are done, so the RINGING bit and the cachedWptr CAS contend with the posts and with each
+//      other. Then the queue must drain, its pointers must agree (committed == reserved == wptr, no
+//      RINGING bit left), the queue must hold exactly the posts' bytes (a kick posts nothing), and
+//      the data must be the posts'.
 //
 // Requires MORI_ENABLE_SDMA=1; otherwise the comm has no SDMA queues and SKIPs.
 
@@ -115,7 +116,7 @@ __global__ void SdmaKickRaceKernel(ccoWindowDevice* sendWin, ccoWindowDevice* re
       ccoSdmaLoadQueueHandle(devComm.sdma.deviceHandles + p * devComm.sdma.sdmaNumQueue);
   unsigned long long k = 0;
   while (!__hip_atomic_load(&done[p], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) {
-    ccoSdmaKickQueue(h, __hip_atomic_load(h.rptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM));
+    ccoSdmaKickQueue(h);
     k++;
   }
   atomicAdd(&attempts[p], k);
@@ -280,6 +281,12 @@ int run_test(int rank, int nranks, const mori::cco::ccoUniqueId& uid) {
         ok_race = false;
       }
       const uint64_t bytes = committed - before[4 * p];
+      if (bytes != static_cast<uint64_t>(KICK_POSTS) * mori::cco::CCO_SDMA_UNIT) {
+        fprintf(stderr, "[rank %d] RACE bytes peer %d: %lu, want %lu (a kick posts nothing)\n",
+                rank, p, (unsigned long)bytes,
+                (unsigned long)(static_cast<uint64_t>(KICK_POSTS) * mori::cco::CCO_SDMA_UNIT));
+        ok_race = false;
+      }
       minBytes = std::min(minBytes, bytes);
       maxBytes = std::max(maxBytes, bytes);
       totalAttempts += hAttempts[p];
