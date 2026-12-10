@@ -685,8 +685,7 @@ jobs:
     # passed in as part of the CCO unit test: on MI355X-AINIC-PIT-G17,
     # test_asyncll's back_to_back check fails. The other EPv2 steps run in
     # cco-unit-test.
-    # Off: MI355X-AINIC, this job's only runner, is down.
-    if: false && contains(fromJSON(inputs.groups), 'epv2')
+    if: contains(fromJSON(inputs.groups), 'epv2')
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -767,21 +766,20 @@ jobs:
         # internode job, which is the configuration those hosts are known to talk
         # over.
         include:
-          # Off: MI355X-AINIC is down; MI300X_MLX runs the job meanwhile. Its
-          # device names differ from the single-node job's rdma0-7 above.
-          # - platform: MI355X_AINIC
-          #   runner: [self-hosted, MI355X-AINIC]
-          #   node1_host: 10.2.80.20
-          #   node2_host: 10.2.80.10
-          #   node2_port: 22
-          #   node1_ifname: enp193s0f1np1
-          #   node2_ifname: enp193s0f1np1
-          #   rdma_devices: rocep105s0,rocep121s0,rocep137s0,rocep153s0,rocep233s0,rocep249s0,rocep25s0,rocep9s0
-          #   rdma_sl: 3
-          #   rdma_tc: 104
-          #   hsa_use_svm: 0  # the amdgpu-dkms workaround, see cco-v2-test
-          #   ct: podman
-          #   gpu_archs: gfx950 gfx1250
+          # Its device names differ from the single-node job's rdma0-7 above.
+          - platform: MI355X_AINIC
+            runner: [self-hosted, MI355X-AINIC]
+            node1_host: 10.2.228.18
+            node2_host: 10.2.228.19
+            node2_port: 22
+            node1_ifname: enp193s0f1np1
+            node2_ifname: enp193s0f1np1
+            rdma_devices: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+            rdma_sl: 3
+            rdma_tc: 104
+            hsa_use_svm: 0  # the amdgpu-dkms workaround, see cco-v2-test
+            ct: podman
+            gpu_archs: gfx950 gfx1250
           # ci.yml's internode-test-mi300x pair: InfiniBand, so no rdma_sl/rdma_tc,
           # and mlx5_8 is the TCP rendezvous port, not a rail.
           - platform: MI300X_MLX
