@@ -19,11 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Launch a ``@flyc.jit`` launcher without FlyDSL's per-call dispatch.
-
-A plain call to a launcher costs more than the launch itself. How much depends
-on the FlyDSL version, and :class:`PinnedLaunch` pays it once on each of them.
-"""
+"""Launch a ``@flyc.jit`` launcher without FlyDSL's per-call dispatch."""
 
 from __future__ import annotations
 
@@ -37,12 +33,11 @@ logger = logging.getLogger(__name__)
 
 # flydsl >= 0.5.1: flyc.compile(..., compile_only=True) launches nothing and returns a handle.
 _compile = getattr(flyc, "compile", None)
-HAS_COMPILE_ONLY = (
-    _compile is not None
-    and "compile_only" in inspect.signature(type(_compile).__call__).parameters
+_HAS_COMPILE_ONLY = (
+    _compile is not None and "compile_only" in inspect.signature(_compile).parameters
 )
 
-_warned = False
+_warned: set[str] = set()  # launcher names
 
 
 def _compile_only_env() -> bool:
@@ -56,16 +51,16 @@ def _compile_only_env() -> bool:
 
 
 def _warn_plain(fn) -> None:
-    global _warned
-    if _warned:
+    name = fn.func.__name__
+    if name in _warned:
         return
-    _warned = True
+    _warned.add(name)
     logger.warning(
         "flydsl %s traces %s on every call and it cannot be pinned (no compile-only "
         "handle before 0.5.1, or the arguments are not in signature order): expect "
-        "tens of ms of host time per launch",
-        getattr(flydsl, "__version__", "unknown"),
-        getattr(getattr(fn, "func", fn), "__name__", fn),
+        "up to hundreds of ms of host time per launch",
+        flydsl.__version__,
+        name,
     )
 
 
@@ -80,13 +75,13 @@ class PinnedLaunch:
     What a plain call pays every time, and what this does instead:
 
     * flydsl >= 0.5 traces the launcher and its kernels (its cache is keyed on
-      the traced IR): tens of milliseconds. From 0.5.1 the first call here takes
-      a ``flyc.compile(..., compile_only=True)`` handle and later calls use it.
+      the traced IR): up to hundreds of milliseconds. From 0.5.1 the first call
+      here takes a ``flyc.compile(..., compile_only=True)`` handle and later
+      calls use it.
     * flydsl <= 0.4 re-derives its cache key -- a signature bind, a snapshot of
-      the referenced globals, a drift check: 32 us for a phase and 86 us for the
-      fused GEMM at M=5120, against 6 us of ``hipModuleLaunchKernel``. Here the
-      first call goes through the launcher and later calls reuse the
-      ``CallState`` it left, which re-reads every argument on each call.
+      the referenced globals, a drift check. Here the first call goes through
+      the launcher and later calls reuse the ``CallState`` it left, which
+      re-reads every argument on each call.
 
     flydsl 0.5.0 has neither, so there every call stays a plain one.
 
@@ -115,7 +110,7 @@ class PinnedLaunch:
             return self._state(args + (stream,))
         if _compile_only_env():
             return self._fn(*args, stream=stream)
-        if HAS_COMPILE_ONLY and self._in_order(args, stream):
+        if _HAS_COMPILE_ONLY and self._in_order(args, stream):
             handle = _compile(self._fn, *args, stream, compile_only=True)
             out = handle(*args, stream)
             self._handle = handle

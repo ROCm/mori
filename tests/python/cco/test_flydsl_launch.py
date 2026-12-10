@@ -24,7 +24,7 @@
 Losing the pin is silent: every call still launches, it just goes back through
 FlyDSL's dispatch, and from FlyDSL 0.5 that is a full trace per call. So this
 counts the traces. Each call also passes different addresses, which a pinned
-launch has to re-read. Nightly runs it on the other FlyDSL versions.
+launch has to re-read.
 """
 
 import pytest
@@ -40,8 +40,6 @@ from mori.cco.device.flydsl import buffer  # noqa: E402
 from mori.cco.device.flydsl.launch import PinnedLaunch  # noqa: E402
 
 CALLS = 8
-
-
 _TRACES = []
 
 

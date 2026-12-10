@@ -277,7 +277,6 @@ jobs:
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |
           # A wrong cache policy still runs, so check the bits in the emitted ISA.
-          # A launcher that lost its pin still runs too, so count its traces.
           $CT exec $CONTAINER bash -c "\
             cd /tmp && \
             timeout 600 python -m pytest -v \

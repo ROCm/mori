@@ -1509,8 +1509,8 @@ collective to fuse with, so fusing could never have reached them.
 > re-walked: the two paths do not share a FlyDSL `JitFunction` or `CallState`
 > (two identical compiles return distinct objects); 30 rounds of interleaving
 > the two paths on four ranks is clean; so is 40 rounds of driving one layer
-> across the fusing threshold; `PinnedLaunch` survives being pinned inside a
-> CUDA graph and reused eagerly, replaying bit-identical to a fresh call; and
+> across the fusing threshold; `PinnedLaunch` (on FlyDSL 0.4) survives being
+> pinned inside a CUDA graph and reused eagerly, replaying bit-identical to a fresh call; and
 > memory is not it -- the two servers' pools are byte-identical and 31.7 GB was
 > free at the fault. The standalone GEMM also served the same M distribution in
 > the run that did not fault as in the one that did.

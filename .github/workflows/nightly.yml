@@ -1117,8 +1117,7 @@ jobs:
     # too; this runs the FlyDSL-backed tests on those so the paths stay
     # exercised: 0.2.4 is flydsl.expr.buffer_ops, 0.3.0 still takes `aux` on the
     # raw buffer ops positionally (0.3.1 made it the keyword attribute that CI's
-    # 0.4.0 covers), and on 0.5.5 a launcher traces on every call, so
-    # PinnedLaunch holds a compiled handle where 0.4.0 has a CallState.
+    # 0.4.0 covers), and 0.5.5 is where PinnedLaunch takes a compile-only handle.
     name: FlyDSL ${{ matrix.flydsl }} compat (MI355X_AINIC)
     runs-on: [self-hosted, MI355X-AINIC-PIT-G17]
     strategy:
