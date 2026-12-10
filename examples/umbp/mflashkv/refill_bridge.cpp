@@ -74,7 +74,7 @@ class DirectLink {
 class RemoteLink {
  public:
   py::bytes Prepare(const std::string& hca, const std::string& endpoint, uint64_t first,
-                    uint64_t count, int gpu, uintptr_t scratch, size_t size) {
+                    uint64_t count, int gpu, uintptr_t scratch, size_t size, uint32_t rd_atomic) {
     namespace io = mflashkv::hip;
     io::LinkOptions options{};
     if (context_ || endpoint.size() != sizeof(options.endpoint) || !count || !size ||
@@ -86,6 +86,7 @@ class RemoteLink {
     io::ContextOptions ctx{};
     ctx.gpu = gpu;
     ctx.hca = hca.c_str();
+    ctx.rd_atomic = rd_atomic;
     Check(io::create_context(ctx, &context_));
     mflashkv_endpoint peer{};
     Check(io::prepare_link(context_, options, &link_, &peer));
@@ -109,7 +110,9 @@ PYBIND11_MODULE(mori_mflashkv_hip, m) {
   using namespace mflashkv;
   py::class_<RemoteLink>(m, "RemoteLink")
       .def(py::init<>())
-      .def("prepare", &RemoteLink::Prepare)
+      .def("prepare", &RemoteLink::Prepare, py::arg("hca"), py::arg("endpoint"), py::arg("first"),
+           py::arg("count"), py::arg("gpu"), py::arg("scratch"), py::arg("size"),
+           py::arg("rd_atomic") = 1)
       .def("activate", &RemoteLink::Activate)
       .def_property_readonly("device_link", &RemoteLink::Device)
       .def_property_readonly("lkey", &RemoteLink::Key)

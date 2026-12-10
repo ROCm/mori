@@ -242,6 +242,10 @@ Add the resulting shared object's directory to `PYTHONPATH`.
   containing the exported `target.bin`. The worker publishes `peer.bin`.
   The target operator connects the peer, then creates `connected` in that
   directory. Setup times out after `connect_timeout` seconds (default 30).
+  The endpoint descriptor does not advertise RDMA READ credits. The native
+  bridge defaults to one outstanding READ. Set `rd_atomic` (1–16) up to
+  the provisioned initiator and target QP limits. Exceeding the peer's
+  limit can fault the GPU queue. Rebuild the bridge when updating this adapter.
 * An embedding can instead supply `provider: "module:factory"` and
   `block_count`. The factory receives the aligned scratch tensor, block
   count and backend name. It returns an exclusive activated link covering
