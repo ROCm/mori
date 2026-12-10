@@ -21,7 +21,8 @@
 // SOFTWARE.
 
 // TopoSystemPci over a PCI tree built on disk, so the shapes a real host only
-// shows by accident (a bridge left in reset) can be pinned down. No hardware.
+// shows by accident (a bridge left in reset) can be pinned down, and the BDF a
+// NIC's sysfs path yields. No hardware.
 
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -33,10 +34,12 @@
 #include <string>
 #include <vector>
 
+#include "mori/application/topology/net.hpp"
 #include "mori/application/topology/pci.hpp"
 
 namespace {
 
+using mori::application::ParseBusIdFromSysfs;
 using mori::application::PciBusId;
 using mori::application::TopoNodePci;
 using mori::application::TopoNodePciType;
@@ -152,6 +155,23 @@ TEST(TopoSystemPci, ABridgeWithoutBusNumbersClaimsNoBus) {
   // The rest of the tree is untouched.
   EXPECT_EQ(Upstream(&pci, "0000:13:00.0"), pci.Node(PciBusId("0000:12:00.0")));
   EXPECT_NE(pci.Path(PciBusId("0000:13:00.0"), PciBusId("0000:17:00.0")), nullptr);
+}
+
+// A NIC's sysfs path names the PCI function it sits on, below the bridges above it.
+TEST(ParseBusIdFromSysfs, TakesTheNearestBdfAboveTheDevice) {
+  EXPECT_EQ(ParseBusIdFromSysfs("/sys/devices/pci0000:00/0000:00:01.0/0000:8c:00.0/infiniband/"
+                                "mlx5_0")
+                .packed,
+            PciBusId("0000:8c:00.0").packed);
+}
+
+// A virtual device (soft-RoCE, a vendor's virtual NIC) has no BDF anywhere on its
+// path. The walk stops at "/", which is its own parent, instead of spinning there.
+TEST(ParseBusIdFromSysfs, AVirtualDeviceHasNone) {
+  EXPECT_EQ(ParseBusIdFromSysfs("/sys/devices/virtual/infiniband/rxe0").packed, 0u);
+  EXPECT_EQ(ParseBusIdFromSysfs("/").packed, 0u);
+  EXPECT_EQ(ParseBusIdFromSysfs("infiniband/rxe0").packed, 0u);
+  EXPECT_EQ(ParseBusIdFromSysfs("").packed, 0u);
 }
 
 }  // namespace
