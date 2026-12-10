@@ -472,7 +472,10 @@ void WarnNotTakenOnce(int src_device, int dst_device, const std::string& error) 
 // The plans taken go out per (source device, destination device), all the plans
 // of a pair as one batch, the way the gather pass makes one launch of all its
 // plans.  A Submit has one plan for each pool region it touches, and a wait for
-// the copy engine after each of them costs more than the kernel does.
+// the copy engine after each of them costs more than the kernel does.  Every
+// batch is posted before any is waited for: a Submit whose plans go to several
+// GPUs (a block spread over the GPUs of a pipeline, say) has their copy engines
+// work at the same time instead of one GPU after another.
 //
 // A batch the copy could not start comes back with the rest, to be copied the
 // old way.  One that may still be in flight fails every plan in it: their
@@ -544,17 +547,28 @@ std::vector<TransferPlan> TakeHsaPlans(
   // A plan is settled when its batch is done or failed; the others go on.
   std::vector<char> settled(plans.size(), 0);
   const bool debug = DebugEnabled();
+  std::vector<HsaCopyBatch> posted;
+  posted.reserve(batches.size());
+  for (auto& [devices, batch] : batches) {
+    HsaCopyBatch& one = posted.emplace_back();
+    one.src_device = devices.first;
+    one.dst_device = devices.second;
+    one.fragments = batch.fragments.data();
+    one.count = batch.fragments.size();
+  }
+  HsaBatchCopyMany(posted.data(), posted.size());
+  size_t index = 0;
   for (auto& [devices, batch] : batches) {
     const int src_device = devices.first;
     const int dst_device = devices.second;
-    const auto started = std::chrono::steady_clock::now();
-    std::string error;
-    switch (HsaBatchCopy(src_device, dst_device, batch.fragments.data(), batch.fragments.size(),
-                         &error)) {
+    const HsaCopyBatch& outcome = posted[index++];
+    const std::string& error = outcome.error;
+    switch (outcome.status) {
       case HsaCopyStatus::kDone:
         for (const size_t p : batch.plan_indices) settled[p] = 1;
         if (debug) {
-          const double seconds = Seconds(started, std::chrono::steady_clock::now());
+          // From the start of the call, so batches that ran side by side overlap in the sum.
+          const double seconds = outcome.seconds;
           const double bytes = static_cast<double>(batch.bytes);
           Stats().Record(CopyPath::kHsa, batch.fragments.size(), bytes, seconds);
           if (DebugSampleThisCall()) {
