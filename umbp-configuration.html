@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (e2d0b005) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (0a373e37) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=d7863b45"></script>
+      <script src="_static/documentation_options.js?v=250d0494"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -448,17 +448,32 @@ that has loaded <code class="docutils literal notranslate"><span class="pre">lib
 <td><p>bool</p></td>
 <td><p>Lay the ranged scratch arenas out by NUMA node: each arena’s bytes are split evenly over the nodes that have GPUs, each part bound to its node and registered on its own, and a remote ranged call stages through the part on its caller buffer’s node (a GPU’s node for device memory). Its RDMA leg then runs on that node’s NICs and the copy into the GPU stays on its socket; total memory is unchanged. A node whose part cannot be allocated on it falls back to one arena per direction. <code class="docutils literal notranslate"><span class="pre">0</span></code> keeps one arena per direction. Standalone server binary only.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">whole_and_partial</span></code></p></td>
+<td><p>enum</p></td>
+<td><p>Which remote ranged reads leave a local copy, so the next read of the key is served by this node; the ranged counterpart of <code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_CACHE_REMOTE_FETCHES</span></code>. <code class="docutils literal notranslate"><span class="pre">none</span></code>: keep nothing. Nothing takes capacity, and every read of a remote key pulls it again: concurrent whole reads of one key each pull it (remote single-flight does not apply), so a TP-replicated key is pulled up to <code class="docutils literal notranslate"><span class="pre">tp_size</span></code> times. <code class="docutils literal notranslate"><span class="pre">whole_only</span></code>: keep a copy when the read brought the whole object (its ranges tile the object in order from byte 0) — no extra bytes on the wire, but the copy takes capacity. <code class="docutils literal notranslate"><span class="pre">whole_and_partial</span></code>: also pull the whole object in the background after a read that took only part of it — up to one more copy on the wire, sized by the re-cache admission policy. vLLM reads whole objects and sglang’s layer-wise reader reads parts, so <code class="docutils literal notranslate"><span class="pre">whole_only</span></code> behaves as <code class="docutils literal notranslate"><span class="pre">whole_and_partial</span></code> for the first and as <code class="docutils literal notranslate"><span class="pre">none</span></code> for the second; the activity summary’s <code class="docutils literal notranslate"><span class="pre">ranged</span> <span class="pre">reads:</span></code> line says which shape a node sees. The startup line <code class="docutils literal notranslate"><span class="pre">[PoolClient]</span> <span class="pre">routing:</span> <span class="pre">...</span> <span class="pre">cache_remote_range_fetches=&lt;value&gt;</span></code> shows the value in effect. Standalone server binary only; pybind field <code class="docutils literal notranslate"><span class="pre">cache_remote_range_fetches</span></code> (<code class="docutils literal notranslate"><span class="pre">UMBPCacheRemoteRangeFetches</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
+<td><p>bool</p></td>
+<td><p>Deprecated. <code class="docutils literal notranslate"><span class="pre">0</span></code> lowers <code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES</span></code> from <code class="docutils literal notranslate"><span class="pre">whole_and_partial</span></code> to <code class="docutils literal notranslate"><span class="pre">whole_only</span></code>, which is all it ever switched off. Ignored when <code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES</span></code> is set.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE</span></code></p></td>
+<td><p>unset</p></td>
+<td><p>bool</p></td>
+<td><p>Deprecated, for recipes written against builds that had a separate switch for whole-object copies: <code class="docutils literal notranslate"><span class="pre">0</span></code> sets <code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES=none</span></code>; <code class="docutils literal notranslate"><span class="pre">1</span></code> changes nothing. Ignored when <code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES</span></code> is set, so a recipe can set the deprecated variables for older builds and <code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES</span></code> for this one.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
 <td><p>bool</p></td>
 <td><p>Carry copies between this node’s own <strong>registered</strong> host buffer and <strong>registered</strong> GPU buffer on the NIC (mori-io loopback, the GPU initiating: a pull into the GPU, a push out of it) instead of the copy engine or the gather kernel. Chosen <strong>per item by size</strong>: an item of at least <code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY_MIN_BYTES</span></code> goes to the NIC, a smaller one stays with the copy engine / gather kernel, so one batch can use both. Frees the GPU’s compute units; costs NIC and PCIe bandwidth that remote traffic shares. <strong>Not faster</strong> than the gather kernel on the measured shapes (MI355X, 2 NICs, GPU idle): ~6-23% slower at 37-42 KiB fragments, 1.3-1.9x slower at 8 KiB. Needs both buffers registered with mori-io, and the host side kept to a region the NIC fully translates: on AINIC firmware before 1.117.5-a-190 use hugepages or keep a 4 KiB-page region within 1 GiB, or the NIC silently writes the wrong place. Tune with the <code class="docutils literal notranslate"><span class="pre">MORI_IO_*</span></code> knobs (QP count, NICs per transfer). Read once at <code class="docutils literal notranslate"><span class="pre">PoolClient::Init</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY_MIN_BYTES</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY_MIN_BYTES</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">32768</span></code></p></td>
 <td><p>bytes</p></td>
 <td><p>Smallest item <code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY</span></code> sends to the NIC; <code class="docutils literal notranslate"><span class="pre">0</span></code> sends every item. Below ~32 KiB the NIC loses to the gather kernel by more than a quarter. Ignored unless <code class="docutils literal notranslate"><span class="pre">UMBP_LOCAL_RDMA_COPY=1</span></code>.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_MEDIUM</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_DISTRIBUTED_MEDIUM</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">DRAM</span></code></p></td>
 <td><p>enum</p></td>
 <td><p>The one medium this node serves when no backend policy is given: <code class="docutils literal notranslate"><span class="pre">DRAM</span></code>, <code class="docutils literal notranslate"><span class="pre">HBM</span></code> or <code class="docutils literal notranslate"><span class="pre">SSD</span></code>. Selecting <code class="docutils literal notranslate"><span class="pre">SSD</span></code> is the whole opt-in for a storage node — there is no separate pure-SSD flag. An unknown value is rejected at startup rather than silently defaulting. Ignored once <code class="docutils literal notranslate"><span class="pre">UMBP_BACKEND_POLICY</span></code> names a policy, which describes the backends directly. Standalone server binary only; the SGLang path uses the pybind <code class="docutils literal notranslate"><span class="pre">medium</span></code> field.</p></td>
@@ -889,7 +904,7 @@ entire process.</p></li>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-08.
+      <span class="lastupdated">Last updated on 2026-12-10.
       </span></p>
   </div>
 
