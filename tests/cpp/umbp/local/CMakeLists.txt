@@ -14,6 +14,11 @@ add_executable(test_ssd_tier test_ssd_tier.cpp)
 target_link_libraries(test_ssd_tier PRIVATE umbp_core)
 add_test(NAME test_ssd_tier COMMAND test_ssd_tier)
 
+add_executable(test_storage_io_uring test_storage_io_uring.cpp)
+target_link_libraries(test_storage_io_uring PRIVATE umbp_core)
+add_test(NAME test_storage_io_uring COMMAND test_storage_io_uring)
+set_tests_properties(test_storage_io_uring PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 20)
+
 add_executable(test_umbp_ssd_tier_ranges test_ssd_tier_ranges.cpp)
 target_link_libraries(test_umbp_ssd_tier_ranges PRIVATE umbp_core GTest::gtest_main)
 target_compile_features(test_umbp_ssd_tier_ranges PRIVATE cxx_std_17)
