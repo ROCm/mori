@@ -220,12 +220,14 @@ struct ccoGda {
                              RemoteAction remoteAction = ccoGda_NoSignal{}, Coop coop = Coop{});
 
   // putValue: write an immediate value (≤8 bytes) with optional remote signal.
+  // `bytes` (at most sizeof(T)) writes only that many low bytes of `value`, for
+  // a width chosen at run time.
   template <ccoTeamMode TeamMode = CCO_TEAM_WORLD,
             ccoGdaThreadMode ThreadMode = ccoGdaThreadIndependent, typename T,
             typename RemoteAction = ccoGda_NoSignal, typename Coop = ccoCoopThread>
   __device__ inline void putValue(int peer, ccoWindow_t dstWin, size_t dstOffset, T value,
-                                  RemoteAction remoteAction = ccoGda_NoSignal{},
-                                  Coop coop = Coop{});
+                                  RemoteAction remoteAction = ccoGda_NoSignal{}, Coop coop = Coop{},
+                                  size_t bytes = sizeof(T));
 
   // get: rdma read — pull peer's window content into our local window.
   template <ccoTeamMode TeamMode = CCO_TEAM_WORLD,
@@ -1037,15 +1039,15 @@ __device__ inline static void putImpl(
   }
 }
 
-// putValueImpl - Inline write for small values. One group per call (the facade
-// groups lanes by QP); same warp-aggregate posting as putImpl.
+// putValueImpl - Inline write of the low `bytes` of a small value. One group per
+// call (the facade groups lanes by QP); same warp-aggregate posting as putImpl.
 template <core::ProviderType PrvdType, typename T, bool DeferDoorbell = false,
           bool CallerOrdered = false>
 __device__ inline static void putValueImpl(core::RdmaEndpointDevice* ep, uint32_t qpn,
                                            uintptr_t remoteAddr, uint32_t remoteKey, T value,
                                            bool hasSignal, uintptr_t signalRemoteAddr,
                                            uint32_t signalRemoteKey, ccoGdaSignalOp_t signalOp,
-                                           uint64_t signalOpArg) {
+                                           uint64_t signalOpArg, size_t bytes = sizeof(T)) {
   static_assert(sizeof(T) <= 8, "putValue only supports types <= 8 bytes");
 
   core::WorkQueueHandle* wq = &ep->wqHandle;
@@ -1075,7 +1077,7 @@ __device__ inline static void putValueImpl(core::RdmaEndpointDevice* ep, uint32_
     waitSqSpace<PrvdType>(ep, base, totalWqes);
     uint64_t dbrVal =
         core::PostWriteInline<PrvdType>(*wq, mySlot, mySlot, dataPsn, true /*cqeSignal*/, qpn,
-                                        &value, remoteAddr, remoteKey, sizeof(T));
+                                        &value, remoteAddr, remoteKey, bytes);
     __threadfence();
     if (isLeader) {
       if (hasSignal) {
@@ -1088,9 +1090,8 @@ __device__ inline static void putValueImpl(core::RdmaEndpointDevice* ep, uint32_
   } else {
     // MLX5/PSD: the WQE slot index doubles as the PSN.
     waitSqSpace<PrvdType>(ep, base, totalWqes);
-    uint64_t dbrVal =
-        core::PostWriteInline<PrvdType>(*wq, mySlot, mySlot, mySlot, true /*cqeSignal*/, qpn,
-                                        &value, remoteAddr, remoteKey, sizeof(T));
+    uint64_t dbrVal = core::PostWriteInline<PrvdType>(
+        *wq, mySlot, mySlot, mySlot, true /*cqeSignal*/, qpn, &value, remoteAddr, remoteKey, bytes);
     fenceAfterWqes<PrvdType, false>();
     if (isLeader) {
       if (hasSignal) {
@@ -1513,7 +1514,8 @@ template <ccoTeamMode TeamMode, ccoGdaThreadMode ThreadMode, typename T, typenam
           typename Coop>
 __device__ inline void ccoGda<PrvdType, Doorbell>::putValue(int peer, ccoWindow_t dstWin,
                                                             size_t dstOffset, T value,
-                                                            RemoteAction remoteAction, Coop coop) {
+                                                            RemoteAction remoteAction, Coop coop,
+                                                            size_t bytes) {
   impl::checkGdaCoop<Coop>();
   static_assert(sizeof(T) <= 8, "putValue only supports types <= 8 bytes");
   impl::checkGdaRemoteAction<RemoteAction>();
@@ -1570,12 +1572,12 @@ __device__ inline void ccoGda<PrvdType, Doorbell>::putValue(int peer, ccoWindow_
         needTurn = false;
         impl::putValueImpl<PrvdType, T, kDeferDoorbell, kCallerOrdered>(
             ep, qpn, remoteAddr, dstRkey, value, hasSignal, signalRaddr, signalRkey, signalOp,
-            signalOpArg);
+            signalOpArg, bytes);
       }
     } else {
       impl::putValueImpl<PrvdType, T, kDeferDoorbell, kCallerOrdered>(
           ep, qpn, remoteAddr, dstRkey, value, hasSignal, signalRaddr, signalRkey, signalOp,
-          signalOpArg);
+          signalOpArg, bytes);
     }
   }
   coop.sync();
