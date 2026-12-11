@@ -559,6 +559,10 @@ jobs:
       # Must precede Checkout: see the matching step in the build-wheel job.
       - name: Reset workspace ownership
         run: |
+          # Rootless podman already maps container root to the runner user. The
+          # runner's uid inside the container is a subuid on the host, so the
+          # chown -R below would hand the workspace to that subuid instead.
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && exit 0
           mkdir -p $GITHUB_WORKSPACE
           for IMG in $IMAGE ${{ matrix.base_image }}; do
             $CT image inspect "$IMG" >/dev/null 2>&1 || continue
@@ -620,10 +624,13 @@ jobs:
           # so nothing there ever resets ownership. The CI container runs as root,
           # so a previous run leaves root-owned build output in the workspace and
           # the rsync below dies on EPERM before anything installs.
+          # Rootless podman already maps container root to the runner user, so the
+          # chown -R below would hand the workspace to a subuid there.
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && ROOTLESS=1 || ROOTLESS=
           ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "
             $CT rm -f $CONTAINER 2>/dev/null || true
             mkdir -p $GITHUB_WORKSPACE
-            $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE ${{ matrix.base_image }} \
+            test -n '$ROOTLESS' || $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE ${{ matrix.base_image }} \
               chown -R \$(id -u):\$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           "
           # --delete: node2 gets no checkout, so without it the workspace only ever
@@ -940,7 +947,10 @@ jobs:
       - name: Fix perf data ownership (node1)
         if: always() && matrix.platform == 'MI355X_AINIC'
         run: |
-          if $CT image inspect $IMAGE &>/dev/null; then
+          # Rootless podman already maps container root to the runner user, so the
+          # chown -R below would hand _perf to a subuid there.
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && ROOTLESS=1 || ROOTLESS=
+          if [ -z "$ROOTLESS" ] && $CT image inspect $IMAGE &>/dev/null; then
             $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE $IMAGE \
               chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE/_perf 2>/dev/null || true
           fi
@@ -958,8 +968,11 @@ jobs:
       - name: Cleanup node1
         if: always()
         run: |
+          # Rootless podman already maps container root to the runner user, so the
+          # chown -R below would hand the workspace to a subuid there.
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && ROOTLESS=1 || ROOTLESS=
           $CT rm -f $CONTAINER || true
-          if $CT image inspect $IMAGE &>/dev/null; then
+          if [ -z "$ROOTLESS" ] && $CT image inspect $IMAGE &>/dev/null; then
             $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE $IMAGE \
                 chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           fi
