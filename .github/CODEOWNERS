@@ -1,33 +1,33 @@
 # Code owners of MoRI. See GOVERNANCE.md. Keep this file and MAINTAINERS.md the same.
 # The last matching pattern wins, so a module line lists its maintainers and then the
-# core maintainers (@jhchouuu @QizhouZhang97).
+# core maintainers (@jhchouuu @TianDi101 @QizhouZhang97).
 
 # Core maintainers own each path that no line below claims.
-*                           @jhchouuu @QizhouZhang97
+*                           @jhchouuu @QizhouZhang97 @TianDi101
 
 # EP
-/src/ops/                   @jhchouuu @zhangfei829 @QizhouZhang97
-/include/mori/ops/          @jhchouuu @zhangfei829 @QizhouZhang97
-/python/mori/ops/           @jhchouuu @zhangfei829 @QizhouZhang97
-/tests/cpp/ops/             @jhchouuu @zhangfei829 @QizhouZhang97
-/tests/python/ops/          @jhchouuu @zhangfei829 @QizhouZhang97
-/examples/ops/              @jhchouuu @zhangfei829 @QizhouZhang97
+/src/ops/                   @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
+/include/mori/ops/          @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
+/python/mori/ops/           @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
+/tests/cpp/ops/             @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
+/tests/python/ops/          @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
+/examples/ops/              @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
 
 # SHMEM
-/src/shmem/                 @jhchouuu @QizhouZhang97
-/include/mori/shmem/        @jhchouuu @QizhouZhang97
-/python/mori/shmem/         @jhchouuu @QizhouZhang97
-/tests/python/shmem/        @jhchouuu @QizhouZhang97
-/benchmark/shmem/           @jhchouuu @QizhouZhang97
-/examples/shmem/            @jhchouuu @QizhouZhang97
+/src/shmem/                 @jhchouuu @QizhouZhang97 @TianDi101
+/include/mori/shmem/        @jhchouuu @QizhouZhang97 @TianDi101
+/python/mori/shmem/         @jhchouuu @QizhouZhang97 @TianDi101
+/tests/python/shmem/        @jhchouuu @QizhouZhang97 @TianDi101
+/benchmark/shmem/           @jhchouuu @QizhouZhang97 @TianDi101
+/examples/shmem/            @jhchouuu @QizhouZhang97 @TianDi101
 
 # IO
-/src/io/                    @maning00 @isytwu @jhchouuu @QizhouZhang97
-/include/mori/io/           @maning00 @isytwu @jhchouuu @QizhouZhang97
-/python/mori/io/            @maning00 @isytwu @jhchouuu @QizhouZhang97
-/tests/cpp/io/              @maning00 @isytwu @jhchouuu @QizhouZhang97
-/tests/python/io/           @maning00 @isytwu @jhchouuu @QizhouZhang97
-/examples/io/               @maning00 @isytwu @jhchouuu @QizhouZhang97
+/src/io/                    @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
+/include/mori/io/           @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
+/python/mori/io/            @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
+/tests/cpp/io/              @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
+/tests/python/io/           @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
+/examples/io/               @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
 
 # UMBP
 /src/umbp/                  @TianDi101 @isytwu @jhchouuu @QizhouZhang97
@@ -38,28 +38,28 @@
 /examples/umbp/             @TianDi101 @isytwu @jhchouuu @QizhouZhang97
 
 # JIT
-/src/jit/                   @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
-/include/mori/jit/          @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
-/python/mori/jit/           @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
-/python/mori/ir/            @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
-/tests/cpp/jit/             @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
-/tests/python/jit/          @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
+/src/jit/                   @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
+/include/mori/jit/          @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
+/python/mori/jit/           @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
+/python/mori/ir/            @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
+/tests/cpp/jit/             @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
+/tests/python/jit/          @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
 
 # Application (bootstrap, topology, transport)
-/src/application/           @jhchouuu @QizhouZhang97
-/include/mori/application/  @jhchouuu @QizhouZhang97
-/tests/cpp/application/     @jhchouuu @QizhouZhang97
-/examples/application/      @jhchouuu @QizhouZhang97
+/src/application/           @jhchouuu @QizhouZhang97 @TianDi101
+/include/mori/application/  @jhchouuu @QizhouZhang97 @TianDi101
+/tests/cpp/application/     @jhchouuu @QizhouZhang97 @TianDi101
+/examples/application/      @jhchouuu @QizhouZhang97 @TianDi101
 
 # Build, CI and tools
-/.github/                   @jhchouuu @QizhouZhang97
-/cmake/                     @jhchouuu @QizhouZhang97
-/docker/                    @jhchouuu @QizhouZhang97
-/tools/                     @jhchouuu @QizhouZhang97
-/CMakeLists.txt             @jhchouuu @QizhouZhang97
-/setup.py                   @jhchouuu @QizhouZhang97
-/pyproject.toml             @jhchouuu @QizhouZhang97
-/MANIFEST.in                @jhchouuu @QizhouZhang97
+/.github/                   @jhchouuu @QizhouZhang97 @TianDi101
+/cmake/                     @jhchouuu @QizhouZhang97 @TianDi101
+/docker/                    @jhchouuu @QizhouZhang97 @TianDi101
+/tools/                     @jhchouuu @QizhouZhang97 @TianDi101
+/CMakeLists.txt             @jhchouuu @QizhouZhang97 @TianDi101
+/setup.py                   @jhchouuu @QizhouZhang97 @TianDi101
+/pyproject.toml             @jhchouuu @QizhouZhang97 @TianDi101
+/MANIFEST.in                @jhchouuu @QizhouZhang97 @TianDi101
 
 # Documentation
 /docs/                      @jhchouuu @TianDi101 @QizhouZhang97
@@ -68,34 +68,34 @@
 # CCO, collectives and fused ops
 # This section is last on purpose: it claims paths inside python/mori/ops, python/mori/ir,
 # tools and docs, and the last matching pattern wins.
-/src/cco/                   @jhchouuu @yangyuhuiling @QizhouZhang97
-/include/mori/cco/          @jhchouuu @yangyuhuiling @QizhouZhang97
-/python/mori/cco/           @jhchouuu @yangyuhuiling @QizhouZhang97
-/src/collective/            @jhchouuu @yangyuhuiling @QizhouZhang97
-/include/mori/collective/   @jhchouuu @yangyuhuiling @QizhouZhang97
-/python/mori/ccl/           @jhchouuu @yangyuhuiling @QizhouZhang97
-/tests/cpp/cco/             @jhchouuu @yangyuhuiling @QizhouZhang97
-/tests/cpp/collective/      @jhchouuu @yangyuhuiling @QizhouZhang97
-/tests/cpp/proxy/           @jhchouuu @yangyuhuiling @QizhouZhang97
-/tests/python/cco/          @jhchouuu @yangyuhuiling @QizhouZhang97
-/tests/python/ccl/          @jhchouuu @yangyuhuiling @QizhouZhang97
-/benchmark/cco/             @jhchouuu @yangyuhuiling @QizhouZhang97
-/examples/cco/              @jhchouuu @yangyuhuiling @QizhouZhang97
-/examples/collective/       @jhchouuu @yangyuhuiling @QizhouZhang97
-/python/mori/ops/gemm_ar/   @jhchouuu @yangyuhuiling @QizhouZhang97
-/python/mori/ops/gemm_ag/   @jhchouuu @yangyuhuiling @QizhouZhang97
-/python/mori/ops/gemm_a2a/  @jhchouuu @yangyuhuiling @QizhouZhang97
-/python/mori/ops/ag_gemm/   @jhchouuu @yangyuhuiling @QizhouZhang97
-/python/mori/ops/a2a_gemm/  @jhchouuu @yangyuhuiling @QizhouZhang97
-/python/mori/ir/flydsl/     @jhchouuu @yangyuhuiling @QizhouZhang97
-/python/mori/ir/triton/cco/ @jhchouuu @yangyuhuiling @QizhouZhang97
-/tools/*cco*                @jhchouuu @yangyuhuiling @QizhouZhang97
-/docs/cco-*.md              @jhchouuu @yangyuhuiling @QizhouZhang97
-/docs/fused-*.md            @jhchouuu @yangyuhuiling @QizhouZhang97
-/docs/MORI-CCO-*.md         @jhchouuu @yangyuhuiling @QizhouZhang97
-/docs/assets/fused-*        @jhchouuu @yangyuhuiling @QizhouZhang97
+/src/cco/                   @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/include/mori/cco/          @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/python/mori/cco/           @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/src/collective/            @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/include/mori/collective/   @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/python/mori/ccl/           @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/tests/cpp/cco/             @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/tests/cpp/collective/      @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/tests/cpp/proxy/           @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/tests/python/cco/          @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/tests/python/ccl/          @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/benchmark/cco/             @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/examples/cco/              @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/examples/collective/       @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/python/mori/ops/gemm_ar/   @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/python/mori/ops/gemm_ag/   @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/python/mori/ops/gemm_a2a/  @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/python/mori/ops/ag_gemm/   @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/python/mori/ops/a2a_gemm/  @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/python/mori/ir/flydsl/     @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/python/mori/ir/triton/cco/ @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/tools/*cco*                @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/docs/cco-*.md              @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/docs/fused-*.md            @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/docs/MORI-CCO-*.md         @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+/docs/assets/fused-*        @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
 
 # Governance: core maintainers only.
-/GOVERNANCE.md              @jhchouuu @QizhouZhang97
-/MAINTAINERS.md             @jhchouuu @QizhouZhang97
-/.github/CODEOWNERS         @jhchouuu @QizhouZhang97
+/GOVERNANCE.md              @jhchouuu @QizhouZhang97 @TianDi101
+/MAINTAINERS.md             @jhchouuu @QizhouZhang97 @TianDi101
+/.github/CODEOWNERS         @jhchouuu @QizhouZhang97 @TianDi101

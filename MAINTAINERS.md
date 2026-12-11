@@ -4,9 +4,15 @@ The roles and the rules are in [GOVERNANCE.md](GOVERNANCE.md). Keep this file an
 [.github/CODEOWNERS](.github/CODEOWNERS) the same: a change to one is a change to
 the other.
 
-## Core maintainers
+## Lead core maintainers
 
 - [@jhchouuu](https://github.com/jhchouuu)
+- [@TianDi101](https://github.com/TianDi101)
+
+## Core maintainers
+
+The lead core maintainers, and:
+
 - [@QizhouZhang97](https://github.com/QizhouZhang97)
 
 Core maintainers also own each path that no module below claims, for example

@@ -1,8 +1,7 @@
 # MoRI Governance
 
 This document says who decides what in MoRI, and how a person becomes or stops
-being a maintainer. It follows the open governance model of PyTorch, reduced to
-the two roles that a project of this size needs.
+being a maintainer. It follows the open governance model of PyTorch.
 
 [MAINTAINERS.md](MAINTAINERS.md) lists the people. [.github/CODEOWNERS](.github/CODEOWNERS)
 asks them for review automatically.
@@ -31,9 +30,18 @@ of the project. A core maintainer:
 - can approve a change to any module;
 - decides when a module is added, removed, or has its scope changed;
 - decides a dispute that module maintainers cannot resolve;
-- confirms and removes maintainers (see below).
+- confirms and removes module maintainers (see below).
 
-A person can hold both roles.
+**Lead core maintainer.** A core maintainer that the project names as a lead.
+MoRI has two lead core maintainers. A lead core maintainer:
+
+- decides a tie among the core maintainers;
+- confirms and removes core maintainers (see below).
+
+The two lead core maintainers act together: a decision of the leads needs both of
+them. If they disagree, the proposal does not pass and nothing changes.
+
+A person can hold more than one role.
 
 ## Modules
 
@@ -68,8 +76,8 @@ their reviews, and their agreement with the direction of the project.
 3. The core maintainers decide in that pull request, by majority, and give a reason.
 
 To become a core maintainer, the nominee must be a module maintainer first. The
-same process applies, and the nomination needs support from the current core
-maintainers.
+same process applies, but the lead core maintainers decide, after they hear the
+other core maintainers.
 
 ## Stop being a maintainer
 
@@ -83,13 +91,17 @@ maintainers.
 - A maintainer who is inactive for a long time can move to emeritus status. The
   entry stays in `MAINTAINERS.md`, marked `(emeritus)`, and has no review duty.
 
+The lead core maintainers decide the removal of a core maintainer, after they hear
+the other core maintainers.
+
 There are no term limits.
 
 ## Disputes
 
 Module maintainers resolve a dispute about their module in the issue or pull
 request, and write down the arguments and the result. If they cannot resolve it,
-the core maintainers decide by majority. Their decision and its reason are public.
+the core maintainers decide by majority, and the lead core maintainers decide a
+tie. The decision and its reason are public.
 
 ## Change this document
 
