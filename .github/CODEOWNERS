@@ -1,0 +1,53 @@
+# Code owners of MoRI. See GOVERNANCE.md. Keep this file and MAINTAINERS.md the same.
+# A module line lists its maintainers and then the core maintainers (@jhchouuu @TianDi101),
+# except that @jhchouuu is not on the IO, UMBP and CCL lines, and @TianDi101 is not on the EP lines and the python/mori/ops line.
+# The last matching pattern wins. A folder that holds the code of two modules is at the
+# end and lists the owners of both. Paths with no line here belong to the core maintainers.
+
+# Core maintainers own each path that no line below claims.
+*                         @jhchouuu @TianDi101
+
+# Build, CI and tools
+/.github/                 @QizhouZhang97 @jhchouuu @TianDi101
+/cmake/                   @QizhouZhang97 @jhchouuu @TianDi101
+/docker/                  @QizhouZhang97 @jhchouuu @TianDi101
+/tools/                   @QizhouZhang97 @jhchouuu @TianDi101
+/CMakeLists.txt           @QizhouZhang97 @jhchouuu @TianDi101
+/setup.py                 @QizhouZhang97 @jhchouuu @TianDi101
+/pyproject.toml           @QizhouZhang97 @jhchouuu @TianDi101
+/MANIFEST.in              @QizhouZhang97 @jhchouuu @TianDi101
+
+# SHMEM
+**/shmem/                 @QizhouZhang97 @jhchouuu @TianDi101
+
+# IO
+**/io/                    @maning00 @isytwu @TianDi101
+**/ras/                   @maning00 @isytwu @TianDi101
+
+# CCL
+**/ccl/                   @zhangfei829 @wuyl1 @TianDi101
+**/collective/            @zhangfei829 @wuyl1 @TianDi101
+
+# UMBP
+**/umbp/                  @isytwu @maning00 @wuyl1 @TianDi101
+**/umbp_l1/               @isytwu @maning00 @wuyl1 @TianDi101
+**/metrics/               @isytwu @maning00 @wuyl1 @TianDi101
+
+# EP
+**/ops/                   @zhangfei829 @kawhil-amd @QizhouZhang97 @jhchouuu
+**/kiwi/                  @zhangfei829 @kawhil-amd @QizhouZhang97 @jhchouuu
+/python/mori/jax/         @zhangfei829 @kawhil-amd @QizhouZhang97 @jhchouuu
+
+# CCO and fused ops
+**/cco/                   @yangyuhuiling @kawhil-amd @jhchouuu @TianDi101
+**/allocator/             @yangyuhuiling @kawhil-amd @jhchouuu @TianDi101
+/tests/cpp/proxy/         @yangyuhuiling @kawhil-amd @jhchouuu @TianDi101
+
+# Folders that hold the code of two modules.
+/python/mori/ops/         @zhangfei829 @kawhil-amd @QizhouZhang97 @yangyuhuiling @jhchouuu
+/python/mori/ir/          @QizhouZhang97 @yangyuhuiling @kawhil-amd @jhchouuu @TianDi101
+
+# Governance: core maintainers only.
+/GOVERNANCE.md            @jhchouuu @TianDi101
+/MAINTAINERS.md           @jhchouuu @TianDi101
+/.github/CODEOWNERS       @jhchouuu @TianDi101
