@@ -540,7 +540,7 @@ command.
 | Error or symptom | Cause | What to do |
 |---|---|---|
 | `ModuleNotFoundError: No module named 'flydsl'` on importing `A2aGemmOp` | FlyDSL is not installed | `pip install 'amd_mori[flydsl]'` |
-| `RuntimeError: A2aGemmOp needs an SDMA queue per peer ...` | MORI built with `BUILD_CCO_SDMA=OFF`, `MORI_ENABLE_SDMA` not set when the communicator was created, or no peer reports SDMA. cco logs "no SDMA queues will be created". | Rebuild with `BUILD_CCO_SDMA=ON`; export `MORI_ENABLE_SDMA=1` before `Communicator.init` |
+| `RuntimeError: A2aGemmOp needs an SDMA queue per peer ...` | MORI built with `BUILD_CCO_SDMA=OFF`, `MORI_ENABLE_SDMA` not set when the communicator was created, or a rank has no queue for an LSA peer. cco logs "no SDMA queues will be created". | Rebuild with `BUILD_CCO_SDMA=ON`; export `MORI_ENABLE_SDMA=1` before `Communicator.init` |
 | `RuntimeError: a2a_gemm self-test failed: recv slab from rank s holds v, expected s+1` | The copy engines move no bytes | As for the SDMA error above |
 | `RuntimeError: A2aGemmOp needs every rank in one LSA domain (one node)` | The ranks span nodes | Run every rank on one node |
 | `RuntimeError: ccoMemAlloc failed`, "slot exhausted" in the log | `per_rank_vmm` is too small for the window | Size it from `window_bytes_for` with the same `k` and `m_max` |

@@ -38,6 +38,7 @@
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 
@@ -337,6 +338,7 @@ AnvilLib::~AnvilLib() {
   for (auto& p : sdma_channels_) {
     p.second.clear();
   }
+  queue_pools_.clear();
   CloseKFD();
   hsa_shut_down();
 }
@@ -684,6 +686,67 @@ SdmaQueue* AnvilLib::getSdmaQueue(int srcNode, int dstNode, int idx) {
     return nullptr;
   }
   return it->second[idx].get();
+}
+
+// One pool per GPU, shared by every peer and every comm in the process. Queues go round-robin
+// from the highest engine down, and each engine keeps one queue slot free. An engine KFD refuses
+// (its slots are taken) is skipped from then on.
+int AnvilLib::ensureQueuePool(int srcNode, int count) {
+  std::lock_guard<std::mutex> lock(channels_mutex_);
+  auto& pool = queue_pools_[srcNode];
+  const int before = static_cast<int>(pool.queues.size());
+  if (before >= count) return before;
+  const int numEngines =
+      std::min(32, static_cast<int>(kfdNodeProperty(srcNode, "num_sdma_engines") +
+                                    kfdNodeProperty(srcNode, "num_sdma_xgmi_engines")));
+  const int slots = static_cast<int>(kfdNodeProperty(srcNode, "num_sdma_queues_per_engine"));
+  const int perEngine = slots > 1 ? slots - 1 : 1;
+  const uint32_t hsakmtNode = hsakmtNodeForKfdNode(srcNode);
+  while (static_cast<int>(pool.queues.size()) < count) {
+    int engine = -1;
+    for (int i = 0; i < numEngines && engine < 0; ++i) {
+      const int pos = (pool.cursor + i) % numEngines;
+      const int e = numEngines - 1 - pos;
+      if (!(pool.full & (1u << e)) && pool.onEngine[e] < perEngine) {
+        engine = e;
+        pool.cursor = (pos + 1) % numEngines;
+      }
+    }
+    if (engine < 0) break;
+    HSAKMT_STATUS status = HSAKMT_STATUS_SUCCESS;
+    auto queue = SdmaQueue::tryCreate(hsakmtNode, engine, &status);
+    if (!queue) {
+      pool.full |= 1u << engine;
+      MORI_APP_WARN("SDMA: node {} engine {} has no free queue slot (status {}); the pool skips it",
+                    srcNode, engine, static_cast<int>(status));
+      continue;
+    }
+    pool.onEngine[engine]++;
+    pool.queues.push_back(std::move(queue));
+  }
+  const int size = static_cast<int>(pool.queues.size());
+  if (size > before) {
+    std::string use;
+    for (int e = numEngines - 1; e >= 0; --e) {
+      if (pool.onEngine[e])
+        use += " e" + std::to_string(e) + "x" + std::to_string(pool.onEngine[e]);
+    }
+    MORI_APP_INFO("SDMA: node {} queue pool has {} queues:{}", srcNode, size, use);
+  }
+  if (size < count) {
+    MORI_APP_WARN("SDMA: node {} queue pool holds {} of the {} queues asked for; peers share them",
+                  srcNode, size, count);
+  }
+  return size;
+}
+
+SdmaQueue* AnvilLib::getPoolQueue(int srcNode, int idx) {
+  std::lock_guard<std::mutex> lock(channels_mutex_);
+  auto it = queue_pools_.find(srcNode);
+  if (it == queue_pools_.end() || idx < 0 || idx >= static_cast<int>(it->second.queues.size())) {
+    return nullptr;
+  }
+  return it->second.queues[idx].get();
 }
 
 AnvilLib& AnvilLib::getInstance() {

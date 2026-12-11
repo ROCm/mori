@@ -881,7 +881,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 raise ValueError(
                     "async_ll_transport='sdma' but this communicator has no SDMA "
                     "queues (mori built with BUILD_CCO_SDMA=OFF, MORI_ENABLE_SDMA "
-                    "unset, or no peer reports SDMA capability -- the log above "
+                    "unset, or a rank has no queue for an LSA peer -- the log above "
                     "says which); every transfer would be a no-op and the receiver "
                     "would wait forever. Use async_ll_transport='lsa', which needs "
                     "no engine, or fix the SDMA setup"

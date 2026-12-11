@@ -172,8 +172,7 @@ void RegisterMoriUmbp(py::module_& m) {
 
   py::class_<UMBPDurabilityConfig>(m, "UMBPDurabilityConfig")
       .def(py::init<>())
-      .def_readwrite("mode", &UMBPDurabilityConfig::mode)
-      .def_readwrite("enable_background_gc", &UMBPDurabilityConfig::enable_background_gc);
+      .def_readwrite("mode", &UMBPDurabilityConfig::mode);
 
   py::class_<UMBPSsdConfig>(m, "UMBPSsdConfig")
       .def(py::init<>())
@@ -246,6 +245,11 @@ void RegisterMoriUmbp(py::module_& m) {
       .value("NEVER", CacheRemoteAdmission::NEVER)
       .value("ALWAYS", CacheRemoteAdmission::ALWAYS);
 
+  py::enum_<CacheRemoteRangeFetches>(m, "UMBPCacheRemoteRangeFetches")
+      .value("NONE", CacheRemoteRangeFetches::kNone)
+      .value("WHOLE_ONLY", CacheRemoteRangeFetches::kWholeOnly)
+      .value("WHOLE_AND_PARTIAL", CacheRemoteRangeFetches::kWholeAndPartial);
+
   py::enum_<UMBPMedium>(m, "UMBPMedium")
       .value("DRAM", UMBPMedium::DRAM)
       .value("HBM", UMBPMedium::HBM)
@@ -271,6 +275,8 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("ssd_staging_hugepage_size", &UMBPDistributedConfig::ssd_staging_hugepage_size)
       .def_readwrite("peer_service_port", &UMBPDistributedConfig::peer_service_port)
       .def_readwrite("cache_remote_fetches", &UMBPDistributedConfig::cache_remote_fetches)
+      .def_readwrite("cache_remote_range_fetches",
+                     &UMBPDistributedConfig::cache_remote_range_fetches)
       .def_readwrite("ranged_locality_prefetch", &UMBPDistributedConfig::ranged_locality_prefetch)
       .def_readwrite("remote_single_flight", &UMBPDistributedConfig::remote_single_flight)
       .def_readwrite("remote_single_flight_wait_ms",
@@ -339,8 +345,6 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("copy_pipeline", &UMBPConfig::copy_pipeline)
       .def_readwrite("kv_indexer", &UMBPConfig::kv_indexer)
       .def_readwrite("role", &UMBPConfig::role)
-      .def_readwrite("follower_mode", &UMBPConfig::follower_mode)
-      .def_readwrite("force_ssd_copy_on_write", &UMBPConfig::force_ssd_copy_on_write)
       .def_readwrite("distributed", &UMBPConfig::distributed)
       .def_readwrite("standalone_process", &UMBPConfig::standalone_process)
       .def_readwrite("backend_policy_path", &UMBPConfig::backend_policy_path)
