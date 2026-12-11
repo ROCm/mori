@@ -147,7 +147,7 @@ TEST(RasEngineDesc, TheRasFieldIsAppendedAtTheEnd) {
   std::vector<uint8_t> expected = kLegacyBytes;
   expected[0] = 0x99;
   expected.insert(expected.end(), {0x95, 0xa0, 0x00, 0xa0, 0x00, 0x00});  // ["", 0, "", 0, 0]
-  expected.push_back(0x00);  // incarnation
+  expected.push_back(0x00);                                               // incarnation
   EXPECT_EQ(empty, expected);
 }
 
