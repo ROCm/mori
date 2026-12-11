@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI JIT Compilation Framework &mdash; MORI development (eb06244f) documentation</title>
+  <title>MORI JIT Compilation Framework &mdash; MORI development (6f32f668) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=5f0767fe"></script>
+      <script src="_static/documentation_options.js?v=e1893f0b"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -316,15 +316,11 @@ incompatibilities.</p>
 <td><p>AsyncLL send/recv</p></td>
 <td><p>Runtime JIT</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">cast_kernel.hip</span></code></p></td>
-<td><p>Float→FP4 cast</p></td>
-<td><p>Runtime JIT</p></td>
-</tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">shmem_kernels.hip</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">shmem_kernels.hip</span></code></p></td>
 <td><p>shmem barrier + <code class="docutils literal notranslate"><span class="pre">globalGpuStates</span></code> shim</p></td>
 <td><p>Runtime JIT</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">shmem_device_api_wrapper.cpp</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">shmem_device_api_wrapper.cpp</span></code></p></td>
 <td><p>shmem device bitcode (put/get/signal)</p></td>
 <td><p>Runtime JIT (bitcode)</p></td>
 </tr>
@@ -518,8 +514,6 @@ every compiled Triton module</p></li>
     │   └── ep_intranode.hsaco
     ├── afcfa60c20a2/
     │   └── libmori_shmem_device.bc
-    ├── 575fe0455099/
-    │   └── cast_kernel.hsaco
     └── ...
 </pre></div>
 </div>
@@ -615,7 +609,7 @@ pip<span class="w"> </span>install<span class="w"> </span>-e<span class="w"> </s
 <h3>3. Pre-compile All Kernels<a class="headerlink" href="#pre-compile-all-kernels" title="Link to this heading"></a></h3>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>rm<span class="w"> </span>-rf<span class="w"> </span>~/.mori/jit
 <span class="nv">MORI_PRECOMPILE</span><span class="o">=</span><span class="m">1</span><span class="w"> </span>python<span class="w"> </span>-c<span class="w"> </span><span class="s2">"import mori"</span>
-<span class="c1"># Expected: ~22s, 6 .hsaco files + 1 .bc + 1 cast_kernel.hsaco</span>
+<span class="c1"># Expected: ~22s, 6 .hsaco files + 1 .bc</span>
 </pre></div>
 </div>
 </section>
@@ -717,7 +711,6 @@ torchrun<span class="w"> </span>--nproc_per_node<span class="o">=</span><span cl
 ├── ep_internode_v1.hip           # InterNodeV1 dispatch + combine + sync
 ├── ep_internode_v1ll.hip         # InterNodeV1LL low-latency variant
 ├── ep_async_ll.hip               # AsyncLL send/recv
-├── cast_kernel.hip               # Float→FP4 cast (Python-side launcher)
 └── shmem_kernels.hip             # shmem barrier kernel + globalGpuStates
 </pre></div>
 </div>
