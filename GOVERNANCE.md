@@ -1,0 +1,103 @@
+# MoRI Governance
+
+This document says who decides what in MoRI, and how a person becomes or stops
+being a maintainer. It follows the open governance model of PyTorch, reduced to
+the two roles that a project of this size needs.
+
+[MAINTAINERS.md](MAINTAINERS.md) lists the people. [.github/CODEOWNERS](.github/CODEOWNERS)
+asks them for review automatically.
+
+## Principles
+
+- Membership belongs to a person. No seat is reserved for a company or a team.
+- Technical decisions are made in public, in issues and pull requests.
+- A maintainer gives the reason for each decision that other people can dispute.
+
+## Roles
+
+**Contributor.** Anyone who files an issue, opens a pull request, or reviews one.
+Any contributor can become a maintainer.
+
+**Module maintainer.** A small group that drives one module. A module maintainer:
+
+- triages and fixes the high-priority issues of the module;
+- reviews, and lands, the pull requests of the module;
+- keeps the documentation of the module correct;
+- answers user questions about the module.
+
+**Core maintainer.** A person who knows the whole code base and sets the direction
+of the project. A core maintainer:
+
+- can approve a change to any module;
+- decides when a module is added, removed, or has its scope changed;
+- decides a dispute that module maintainers cannot resolve;
+- confirms and removes maintainers (see below).
+
+A person can hold both roles.
+
+## Modules
+
+A module is a set of directories in this repository. The module names and their
+directories are in [MAINTAINERS.md](MAINTAINERS.md). The same directories are in
+[.github/CODEOWNERS](.github/CODEOWNERS). Core maintainers own each path that no
+module claims.
+
+## Review and merge
+
+- Changes go in through pull requests. A maintainer does not push to `main`.
+- A pull request needs approval from one maintainer of each module that it
+  changes. A core maintainer can approve for any module.
+- A maintainer does not approve their own pull request.
+
+A substantial change needs a GitHub issue for discussion, before the pull request.
+It also needs approval from a core maintainer. A change is substantial when it:
+
+- breaks a public Python or C++ API, or a wire or on-disk format;
+- adds a new module, or removes one;
+- removes a supported feature, GPU architecture, or platform.
+
+## Become a maintainer
+
+Maintainers are chosen for merit: the depth of their contribution, the quality of
+their reviews, and their agreement with the direction of the project.
+
+1. Any maintainer can nominate a contributor. A contributor can also ask.
+2. The nomination is a pull request that edits `MAINTAINERS.md` and
+   `.github/CODEOWNERS`. It states the evidence: merged work, reviews, and the
+   support of current maintainers of the module.
+3. The core maintainers decide in that pull request, by majority, and give a reason.
+
+To become a core maintainer, the nominee must be a module maintainer first. The
+same process applies, and the nomination needs support from the current core
+maintainers.
+
+## Stop being a maintainer
+
+- A maintainer can resign at any time with a pull request.
+- Any person can nominate the removal of a maintainer, and a maintainer can
+  nominate their own. The nomination is a pull request that states the reason.
+- The core maintainers decide in that pull request, by majority, without the
+  person who has a conflict of interest. Accepted reasons are long inactivity,
+  a divergence from the direction of the project, a conduct problem, or a conflict
+  of interest.
+- A maintainer who is inactive for a long time can move to emeritus status. The
+  entry stays in `MAINTAINERS.md`, marked `(emeritus)`, and has no review duty.
+
+There are no term limits.
+
+## Disputes
+
+Module maintainers resolve a dispute about their module in the issue or pull
+request, and write down the arguments and the result. If they cannot resolve it,
+the core maintainers decide by majority. Their decision and its reason are public.
+
+## Change this document
+
+A change to `GOVERNANCE.md` is a pull request. It needs approval from a majority
+of the core maintainers.
+
+## Scope
+
+This document does not change the GitHub permissions of the `ROCm` organization.
+Organization administrators grant write access. A maintainer needs write access
+to approve a pull request in a way that GitHub counts.

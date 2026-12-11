@@ -1,0 +1,78 @@
+# Code owners of MoRI. See GOVERNANCE.md. Keep this file and MAINTAINERS.md the same.
+# The last matching pattern wins, so a module line lists its maintainers and the
+# core maintainers (@jhchouuu @QizhouZhang97 @isytwu).
+
+# Core maintainers own each path that no line below claims.
+*                           @jhchouuu @QizhouZhang97 @isytwu
+
+# EP
+/src/ops/                   @jhchouuu @zhangfei829 @QizhouZhang97 @isytwu
+/include/mori/ops/          @jhchouuu @zhangfei829 @QizhouZhang97 @isytwu
+/python/mori/ops/           @jhchouuu @zhangfei829 @QizhouZhang97 @isytwu
+/tests/cpp/ops/             @jhchouuu @zhangfei829 @QizhouZhang97 @isytwu
+/tests/python/ops/          @jhchouuu @zhangfei829 @QizhouZhang97 @isytwu
+
+# SHMEM
+/src/shmem/                 @jhchouuu @QizhouZhang97 @isytwu
+/include/mori/shmem/        @jhchouuu @QizhouZhang97 @isytwu
+/python/mori/shmem/         @jhchouuu @QizhouZhang97 @isytwu
+/tests/python/shmem/        @jhchouuu @QizhouZhang97 @isytwu
+
+# IO
+/src/io/                    @maning00 @isytwu @jhchouuu @QizhouZhang97
+/include/mori/io/           @maning00 @isytwu @jhchouuu @QizhouZhang97
+/python/mori/io/            @maning00 @isytwu @jhchouuu @QizhouZhang97
+/tests/cpp/io/              @maning00 @isytwu @jhchouuu @QizhouZhang97
+/tests/python/io/           @maning00 @isytwu @jhchouuu @QizhouZhang97
+
+# UMBP
+/src/umbp/                  @TianDi101 @isytwu @jhchouuu @QizhouZhang97
+/python/mori/umbp/          @TianDi101 @isytwu @jhchouuu @QizhouZhang97
+/python/mori/umbp_l1/       @TianDi101 @isytwu @jhchouuu @QizhouZhang97
+/tests/cpp/umbp/            @TianDi101 @isytwu @jhchouuu @QizhouZhang97
+/tests/python/umbp/         @TianDi101 @isytwu @jhchouuu @QizhouZhang97
+
+# CCO and collectives
+/src/cco/                   @jhchouuu @QizhouZhang97 @isytwu
+/include/mori/cco/          @jhchouuu @QizhouZhang97 @isytwu
+/python/mori/cco/           @jhchouuu @QizhouZhang97 @isytwu
+/src/collective/            @jhchouuu @QizhouZhang97 @isytwu
+/include/mori/collective/   @jhchouuu @QizhouZhang97 @isytwu
+/python/mori/ccl/           @jhchouuu @QizhouZhang97 @isytwu
+/tests/cpp/cco/             @jhchouuu @QizhouZhang97 @isytwu
+/tests/cpp/collective/      @jhchouuu @QizhouZhang97 @isytwu
+/tests/cpp/proxy/           @jhchouuu @QizhouZhang97 @isytwu
+/tests/python/cco/          @jhchouuu @QizhouZhang97 @isytwu
+/tests/python/ccl/          @jhchouuu @QizhouZhang97 @isytwu
+
+# JIT
+/src/jit/                   @jhchouuu @QizhouZhang97 @isytwu
+/include/mori/jit/          @jhchouuu @QizhouZhang97 @isytwu
+/python/mori/jit/           @jhchouuu @QizhouZhang97 @isytwu
+/python/mori/ir/            @jhchouuu @QizhouZhang97 @isytwu
+/tests/cpp/jit/             @jhchouuu @QizhouZhang97 @isytwu
+/tests/python/jit/          @jhchouuu @QizhouZhang97 @isytwu
+
+# Application (bootstrap, topology, transport)
+/src/application/           @jhchouuu @isytwu @QizhouZhang97
+/include/mori/application/  @jhchouuu @isytwu @QizhouZhang97
+/tests/cpp/application/     @jhchouuu @isytwu @QizhouZhang97
+
+# Build, CI and tools
+/.github/                   @jhchouuu @QizhouZhang97 @isytwu
+/cmake/                     @jhchouuu @QizhouZhang97 @isytwu
+/docker/                    @jhchouuu @QizhouZhang97 @isytwu
+/tools/                     @jhchouuu @QizhouZhang97 @isytwu
+/CMakeLists.txt             @jhchouuu @QizhouZhang97 @isytwu
+/setup.py                   @jhchouuu @QizhouZhang97 @isytwu
+/pyproject.toml             @jhchouuu @QizhouZhang97 @isytwu
+/MANIFEST.in                @jhchouuu @QizhouZhang97 @isytwu
+
+# Documentation
+/docs/                      @jhchouuu @TianDi101 @QizhouZhang97 @isytwu
+/README.md                  @jhchouuu @TianDi101 @QizhouZhang97 @isytwu
+
+# Governance: core maintainers only.
+/GOVERNANCE.md             @jhchouuu @QizhouZhang97 @isytwu
+/MAINTAINERS.md            @jhchouuu @QizhouZhang97 @isytwu
+/.github/CODEOWNERS        @jhchouuu @QizhouZhang97 @isytwu
