@@ -29,6 +29,12 @@ set -euo pipefail
 #                          has no filter to lift.
 #   MORI_CI_CACHE_VOLUME — Named volume for the build caches that outlive the
 #                          container (default mori_ci_cache); empty disables it.
+#   MORI_CI_HOST_RDMA_LIBS — Set to 0 to keep the image's own ionic provider
+#                          instead of mounting the host's libibverbs/libionic
+#                          (default 1). The host libs need the host's glibc, so
+#                          an image older than the host (ubuntu22.04 on an
+#                          ubuntu24.04 host) cannot load them and sees no RDMA
+#                          device.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -124,6 +130,7 @@ nic_mount_flags() {
             fi
             ;;
         ionic)
+            [[ "${MORI_CI_HOST_RDMA_LIBS:-1}" == "0" ]] && return
             local host_ibverbs
             host_ibverbs=$(find_host_ibverbs)
             if [[ -n "$host_ibverbs" ]]; then

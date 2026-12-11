@@ -484,6 +484,9 @@ jobs:
             # userptr instead. Not in the image: with SVM off every pageable copy is
             # pinned again. Drop it once the hosts' amdgpu-dkms carries the fix.
             hsa_use_svm: 0
+            # The hosts' libibverbs/libionic need glibc 2.38 (ubuntu24.04) and
+            # this base is ubuntu22.04, so use the image's own ionic provider.
+            host_rdma_libs: 0
           - platform: MI355X_AINIC
             python: "3.12"
             runner: [self-hosted, MI355X-AINIC]
@@ -548,6 +551,7 @@ jobs:
       MORI_RDMA_TC: ${{ matrix.rdma_tc }}
       MORI_SOCKET_IFNAME: ${{ matrix.node1_ifname }}
       HSA_USE_SVM: ${{ matrix.hsa_use_svm }}
+      MORI_CI_HOST_RDMA_LIBS: ${{ matrix.host_rdma_libs }}
       # Perf dashboard capture on node1/rank0 (MI355X_AINIC only for now).
       MORI_PERF_OUT: ${{ matrix.platform == 'MI355X_AINIC' && format('{0}/_perf/perf.jsonl', github.workspace) || '' }}
       MORI_PERF_RUN_ID: ${{ github.run_id }}
@@ -644,7 +648,7 @@ jobs:
           ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "
             cd $GITHUB_WORKSPACE &&
             $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev . &&
-            CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
+            MORI_CI_HOST_RDMA_LIBS=$MORI_CI_HOST_RDMA_LIBS CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
               -e MORI_RDMA_DEVICES=$MORI_RDMA_DEVICES \
               -e MORI_RDMA_SL=$MORI_RDMA_SL \
               -e MORI_RDMA_TC=$MORI_RDMA_TC \

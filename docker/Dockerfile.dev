@@ -83,3 +83,22 @@ RUN pip install --no-cache-dir "pytest-xdist==3.8.0"
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ccache numactl && \
     rm -rf /var/lib/apt/lists/*
+
+# AINIC (ionic) RDMA userspace provider, built against the base's own
+# rdma-core. ci_run.sh mounts the host's libibverbs/libionic over it unless
+# MORI_CI_HOST_RDMA_LIBS=0; this copy is for bases older than the host, which
+# cannot load the host's libs. AINIC_VERSION is the newest 1.117.5 build in
+# the public repo; its provider also drives the 1.117.5-a-254 hosts.
+ARG AINIC_VERSION=1.117.5-a-196
+RUN set -ex; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends wget gnupg ca-certificates; \
+    mkdir -p --mode=0755 /etc/apt/keyrings; \
+    wget -qO - https://repo.radeon.com/rocm/rocm.gpg.key \
+      | gpg --dearmor > /etc/apt/keyrings/amdainic.gpg; \
+    codename="$(. /etc/os-release && echo "${VERSION_CODENAME}")"; \
+    echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/amdainic.gpg] https://repo.radeon.com/amdainic/pensando/ubuntu/${AINIC_VERSION} ${codename} main" \
+      > /etc/apt/sources.list.d/amdainic.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends libionic1; \
+    rm -rf /var/lib/apt/lists/*
