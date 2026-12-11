@@ -1,22 +1,25 @@
 # Code owners of MoRI. See GOVERNANCE.md. Keep this file and MAINTAINERS.md the same.
-# The last matching pattern wins, so a module line lists its maintainers and the
-# core maintainers (@jhchouuu @QizhouZhang97 @isytwu).
+# The last matching pattern wins, so a module line lists its maintainers and then the
+# core maintainers (@jhchouuu @QizhouZhang97).
 
 # Core maintainers own each path that no line below claims.
-*                           @jhchouuu @QizhouZhang97 @isytwu
+*                           @jhchouuu @QizhouZhang97
 
 # EP
-/src/ops/                   @jhchouuu @zhangfei829 @QizhouZhang97 @isytwu
-/include/mori/ops/          @jhchouuu @zhangfei829 @QizhouZhang97 @isytwu
-/python/mori/ops/           @jhchouuu @zhangfei829 @QizhouZhang97 @isytwu
-/tests/cpp/ops/             @jhchouuu @zhangfei829 @QizhouZhang97 @isytwu
-/tests/python/ops/          @jhchouuu @zhangfei829 @QizhouZhang97 @isytwu
+/src/ops/                   @jhchouuu @zhangfei829 @QizhouZhang97
+/include/mori/ops/          @jhchouuu @zhangfei829 @QizhouZhang97
+/python/mori/ops/           @jhchouuu @zhangfei829 @QizhouZhang97
+/tests/cpp/ops/             @jhchouuu @zhangfei829 @QizhouZhang97
+/tests/python/ops/          @jhchouuu @zhangfei829 @QizhouZhang97
+/examples/ops/              @jhchouuu @zhangfei829 @QizhouZhang97
 
 # SHMEM
-/src/shmem/                 @jhchouuu @QizhouZhang97 @isytwu
-/include/mori/shmem/        @jhchouuu @QizhouZhang97 @isytwu
-/python/mori/shmem/         @jhchouuu @QizhouZhang97 @isytwu
-/tests/python/shmem/        @jhchouuu @QizhouZhang97 @isytwu
+/src/shmem/                 @jhchouuu @QizhouZhang97
+/include/mori/shmem/        @jhchouuu @QizhouZhang97
+/python/mori/shmem/         @jhchouuu @QizhouZhang97
+/tests/python/shmem/        @jhchouuu @QizhouZhang97
+/benchmark/shmem/           @jhchouuu @QizhouZhang97
+/examples/shmem/            @jhchouuu @QizhouZhang97
 
 # IO
 /src/io/                    @maning00 @isytwu @jhchouuu @QizhouZhang97
@@ -24,6 +27,7 @@
 /python/mori/io/            @maning00 @isytwu @jhchouuu @QizhouZhang97
 /tests/cpp/io/              @maning00 @isytwu @jhchouuu @QizhouZhang97
 /tests/python/io/           @maning00 @isytwu @jhchouuu @QizhouZhang97
+/examples/io/               @maning00 @isytwu @jhchouuu @QizhouZhang97
 
 # UMBP
 /src/umbp/                  @TianDi101 @isytwu @jhchouuu @QizhouZhang97
@@ -31,48 +35,67 @@
 /python/mori/umbp_l1/       @TianDi101 @isytwu @jhchouuu @QizhouZhang97
 /tests/cpp/umbp/            @TianDi101 @isytwu @jhchouuu @QizhouZhang97
 /tests/python/umbp/         @TianDi101 @isytwu @jhchouuu @QizhouZhang97
-
-# CCO and collectives
-/src/cco/                   @jhchouuu @QizhouZhang97 @isytwu
-/include/mori/cco/          @jhchouuu @QizhouZhang97 @isytwu
-/python/mori/cco/           @jhchouuu @QizhouZhang97 @isytwu
-/src/collective/            @jhchouuu @QizhouZhang97 @isytwu
-/include/mori/collective/   @jhchouuu @QizhouZhang97 @isytwu
-/python/mori/ccl/           @jhchouuu @QizhouZhang97 @isytwu
-/tests/cpp/cco/             @jhchouuu @QizhouZhang97 @isytwu
-/tests/cpp/collective/      @jhchouuu @QizhouZhang97 @isytwu
-/tests/cpp/proxy/           @jhchouuu @QizhouZhang97 @isytwu
-/tests/python/cco/          @jhchouuu @QizhouZhang97 @isytwu
-/tests/python/ccl/          @jhchouuu @QizhouZhang97 @isytwu
+/examples/umbp/             @TianDi101 @isytwu @jhchouuu @QizhouZhang97
 
 # JIT
-/src/jit/                   @jhchouuu @QizhouZhang97 @isytwu
-/include/mori/jit/          @jhchouuu @QizhouZhang97 @isytwu
-/python/mori/jit/           @jhchouuu @QizhouZhang97 @isytwu
-/python/mori/ir/            @jhchouuu @QizhouZhang97 @isytwu
-/tests/cpp/jit/             @jhchouuu @QizhouZhang97 @isytwu
-/tests/python/jit/          @jhchouuu @QizhouZhang97 @isytwu
+/src/jit/                   @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
+/include/mori/jit/          @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
+/python/mori/jit/           @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
+/python/mori/ir/            @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
+/tests/cpp/jit/             @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
+/tests/python/jit/          @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97
 
 # Application (bootstrap, topology, transport)
-/src/application/           @jhchouuu @isytwu @QizhouZhang97
-/include/mori/application/  @jhchouuu @isytwu @QizhouZhang97
-/tests/cpp/application/     @jhchouuu @isytwu @QizhouZhang97
+/src/application/           @jhchouuu @QizhouZhang97
+/include/mori/application/  @jhchouuu @QizhouZhang97
+/tests/cpp/application/     @jhchouuu @QizhouZhang97
+/examples/application/      @jhchouuu @QizhouZhang97
 
 # Build, CI and tools
-/.github/                   @jhchouuu @QizhouZhang97 @isytwu
-/cmake/                     @jhchouuu @QizhouZhang97 @isytwu
-/docker/                    @jhchouuu @QizhouZhang97 @isytwu
-/tools/                     @jhchouuu @QizhouZhang97 @isytwu
-/CMakeLists.txt             @jhchouuu @QizhouZhang97 @isytwu
-/setup.py                   @jhchouuu @QizhouZhang97 @isytwu
-/pyproject.toml             @jhchouuu @QizhouZhang97 @isytwu
-/MANIFEST.in                @jhchouuu @QizhouZhang97 @isytwu
+/.github/                   @jhchouuu @QizhouZhang97
+/cmake/                     @jhchouuu @QizhouZhang97
+/docker/                    @jhchouuu @QizhouZhang97
+/tools/                     @jhchouuu @QizhouZhang97
+/CMakeLists.txt             @jhchouuu @QizhouZhang97
+/setup.py                   @jhchouuu @QizhouZhang97
+/pyproject.toml             @jhchouuu @QizhouZhang97
+/MANIFEST.in                @jhchouuu @QizhouZhang97
 
 # Documentation
-/docs/                      @jhchouuu @TianDi101 @QizhouZhang97 @isytwu
-/README.md                  @jhchouuu @TianDi101 @QizhouZhang97 @isytwu
+/docs/                      @jhchouuu @TianDi101 @QizhouZhang97
+/README.md                  @jhchouuu @TianDi101 @QizhouZhang97
+
+# CCO, collectives and fused ops
+# This section is last on purpose: it claims paths inside python/mori/ops, python/mori/ir,
+# tools and docs, and the last matching pattern wins.
+/src/cco/                   @jhchouuu @yangyuhuiling @QizhouZhang97
+/include/mori/cco/          @jhchouuu @yangyuhuiling @QizhouZhang97
+/python/mori/cco/           @jhchouuu @yangyuhuiling @QizhouZhang97
+/src/collective/            @jhchouuu @yangyuhuiling @QizhouZhang97
+/include/mori/collective/   @jhchouuu @yangyuhuiling @QizhouZhang97
+/python/mori/ccl/           @jhchouuu @yangyuhuiling @QizhouZhang97
+/tests/cpp/cco/             @jhchouuu @yangyuhuiling @QizhouZhang97
+/tests/cpp/collective/      @jhchouuu @yangyuhuiling @QizhouZhang97
+/tests/cpp/proxy/           @jhchouuu @yangyuhuiling @QizhouZhang97
+/tests/python/cco/          @jhchouuu @yangyuhuiling @QizhouZhang97
+/tests/python/ccl/          @jhchouuu @yangyuhuiling @QizhouZhang97
+/benchmark/cco/             @jhchouuu @yangyuhuiling @QizhouZhang97
+/examples/cco/              @jhchouuu @yangyuhuiling @QizhouZhang97
+/examples/collective/       @jhchouuu @yangyuhuiling @QizhouZhang97
+/python/mori/ops/gemm_ar/   @jhchouuu @yangyuhuiling @QizhouZhang97
+/python/mori/ops/gemm_ag/   @jhchouuu @yangyuhuiling @QizhouZhang97
+/python/mori/ops/gemm_a2a/  @jhchouuu @yangyuhuiling @QizhouZhang97
+/python/mori/ops/ag_gemm/   @jhchouuu @yangyuhuiling @QizhouZhang97
+/python/mori/ops/a2a_gemm/  @jhchouuu @yangyuhuiling @QizhouZhang97
+/python/mori/ir/flydsl/     @jhchouuu @yangyuhuiling @QizhouZhang97
+/python/mori/ir/triton/cco/ @jhchouuu @yangyuhuiling @QizhouZhang97
+/tools/*cco*                @jhchouuu @yangyuhuiling @QizhouZhang97
+/docs/cco-*.md              @jhchouuu @yangyuhuiling @QizhouZhang97
+/docs/fused-*.md            @jhchouuu @yangyuhuiling @QizhouZhang97
+/docs/MORI-CCO-*.md         @jhchouuu @yangyuhuiling @QizhouZhang97
+/docs/assets/fused-*        @jhchouuu @yangyuhuiling @QizhouZhang97
 
 # Governance: core maintainers only.
-/GOVERNANCE.md             @jhchouuu @QizhouZhang97 @isytwu
-/MAINTAINERS.md            @jhchouuu @QizhouZhang97 @isytwu
-/.github/CODEOWNERS        @jhchouuu @QizhouZhang97 @isytwu
+/GOVERNANCE.md              @jhchouuu @QizhouZhang97
+/MAINTAINERS.md             @jhchouuu @QizhouZhang97
+/.github/CODEOWNERS         @jhchouuu @QizhouZhang97
