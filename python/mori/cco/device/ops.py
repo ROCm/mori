@@ -400,6 +400,19 @@ for _op in ("put", "get"):
             family=f"sdma_{_op}_ptr",
             tag=_tag,
         )
+# ccoSdma::put2dPtr / get2dPtr: (devComm, peer, dst, dstPitch, src, srcPitch,
+# widthBytes, height, qid, flags). flags is SdmaFlags without SIGNAL_PER_COPY
+# and SAME_QUEUE.
+for _op in ("put", "get"):
+    for _tag in COOP_TAGS:
+        _add(
+            f"sdma_{_op}2d_ptr_{_tag}",
+            f"cco_sdma_{_op}2d_ptr__{_tag}",
+            [_U64, _I32, _U64, _I32, _U64, _I32, _I32, _I32, _I32, _I32],
+            _I32,
+            family=f"sdma_{_op}2d_ptr",
+            tag=_tag,
+        )
 _add(
     "sdma_wait_signal",
     "cco_sdma_wait_signal",
