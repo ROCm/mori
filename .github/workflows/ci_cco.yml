@@ -159,6 +159,14 @@ jobs:
           # multiprocess) can't form FULL connections there. Not yet tried on PIT-G17.
           $CT exec -e MORI_CCO_SKIP_GDA_FULL=1 $CONTAINER bash $GITHUB_WORKSPACE/tools/run_cco_tests.sh $GITHUB_WORKSPACE/build 4 2>&1
 
+      - name: Run CCO per-allocation cacheability stress test with CCO_UNCACHED_WINDOW=0
+        if: contains(fromJSON(inputs.groups), 'cco')
+        run: |
+          # Exercise CCO_MEM_UNCACHED as the non-default allocation type.
+          $CT exec -e CCO_UNCACHED_WINDOW=0 $CONTAINER bash -c "\
+            cd $GITHUB_WORKSPACE/build && \
+            timeout -k 10 120 ./tests/cpp/cco/test_mem_alloc_ex_stress 4"
+
       - name: Run CCO SDMA C++ tests (fork mode, 8 ranks)
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |
@@ -296,6 +304,13 @@ jobs:
           $CT exec $CONTAINER bash -c "\
             cd $GITHUB_WORKSPACE && \
             timeout 300 pytest -v tests/python/cco/test_cco_bitcode.py"
+
+      - name: Run CCO alloc_mem cached tests
+        if: contains(fromJSON(inputs.groups), 'cco')
+        run: |
+          $CT exec $CONTAINER bash -c "\
+            cd $GITHUB_WORKSPACE && \
+            timeout 120 pytest -v tests/python/cco/test_alloc_mem_cached.py"
 
       - name: Run CCO Triton bindings, LSA, and SDMA tests
         if: contains(fromJSON(inputs.groups), 'cco')

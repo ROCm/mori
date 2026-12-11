@@ -6,15 +6,17 @@
 from libc.stdint cimport intptr_t
 from libc.stddef cimport size_t
 from libc.string cimport memcpy
+from libcpp cimport bool as cbool
 
 from .cco cimport (
     ccoComm, ccoUniqueId, ccoDevCommRequirements, ccoDevComm, ccoWindow_t,
-    ccoGdaConnectionType,
+    ccoGdaConnectionType, ccoMemType,
     CCO_API_MAGIC, CCO_API_VERSION,
     CCO_GDA_CONNECTION_NONE, CCO_GDA_CONNECTION_FULL,
     CCO_GDA_CONNECTION_CROSSNODE, CCO_GDA_CONNECTION_RAIL,
+    CCO_MEM_DEFAULT, CCO_MEM_CACHED, CCO_MEM_UNCACHED,
     ccoGetUniqueId, ccoCommCreate, ccoCommDestroy,
-    ccoMemAlloc, ccoMemImport, ccoMemFree, ccoWindowUncached,
+    ccoMemAlloc, ccoMemAllocEx, ccoMemIsUncached, ccoMemImport, ccoMemFree, ccoWindowUncached,
     ccoWindowDeregister, ccoDevCommCreate, ccoDevCommDestroy,
     ccoDevCommCopyToDevice, ccoDevCommFreeDeviceCopy,
     ccoBarrierAll, ccoWindowRegister,
@@ -297,22 +299,63 @@ def comm_destroy(Comm comm):
 
 
 def window_uncached():
-    """True if cco windows are allocated uncached (device stores bypass L2)."""
+    """True if default cco allocations (ccoMemAlloc / CCO_MEM_DEFAULT) are uncached.
+
+    Only describes default allocations; use mem_is_uncached(comm, ptr) or
+    AllocatedMemory.uncached for a specific allocation.
+    """
     return bool(ccoWindowUncached())
 
 
-def mem_alloc(Comm comm, size_t size):
+def mem_alloc(Comm comm not None, size_t size):
     """
     Allocate symmetric GPU memory.  Returns the local pointer as intptr_t.
     The allocation is P2P-accessible by all LSA peers after window_register().
     """
     cdef void* ptr = NULL
     cdef int ret
+    if comm._ptr == NULL:
+        raise RuntimeError("Cannot allocate memory on an uninitialized or destroyed communicator")
     with nogil:
         ret = ccoMemAlloc(comm._ptr, size, &ptr)
     if ret != 0:
         raise RuntimeError(f"ccoMemAlloc failed: {ret}")
     return <intptr_t>ptr
+
+
+MEM_DEFAULT = CCO_MEM_DEFAULT
+MEM_CACHED = CCO_MEM_CACHED
+MEM_UNCACHED = CCO_MEM_UNCACHED
+
+
+def mem_alloc_ex(Comm comm not None, size_t size, int mem_type):
+    """Allocate symmetric GPU memory with MEM_DEFAULT, MEM_CACHED, or MEM_UNCACHED."""
+    cdef void* ptr = NULL
+    cdef int ret
+    if comm._ptr == NULL:
+        raise RuntimeError("Cannot allocate memory on an uninitialized or destroyed communicator")
+    with nogil:
+        ret = ccoMemAllocEx(comm._ptr, size, <ccoMemType>mem_type, &ptr)
+    if ret != 0:
+        raise RuntimeError(f"ccoMemAllocEx failed: {ret}")
+    return <intptr_t>ptr
+
+
+def mem_is_uncached(Comm comm not None, intptr_t ptr):
+    """Return True if the live allocation at ptr is uncached, False if cached.
+
+    Raises RuntimeError if ptr is not a live allocation on comm or its
+    cacheability is unknown.
+    """
+    cdef int ret
+    cdef cbool uncached = False
+    if comm._ptr == NULL:
+        raise RuntimeError("Cannot query memory on an uninitialized or destroyed communicator")
+    with nogil:
+        ret = ccoMemIsUncached(comm._ptr, <const void*>ptr, &uncached)
+    if ret != 0:
+        raise RuntimeError(f"ccoMemIsUncached failed: {ret}")
+    return bool(uncached)
 
 
 def mem_import(Comm comm, intptr_t external_ptr, size_t size):
@@ -332,7 +375,7 @@ def mem_import(Comm comm, intptr_t external_ptr, size_t size):
 
 
 def mem_free(Comm comm, intptr_t ptr):
-    """Free symmetric GPU memory previously allocated by mem_alloc()."""
+    """Free symmetric GPU memory from mem_alloc(), mem_alloc_ex(), or mem_import()."""
     cdef int ret
     with nogil:
         ret = ccoMemFree(comm._ptr, <void*>ptr)
@@ -359,7 +402,8 @@ def window_register(Comm comm, size_t size):
 
 def window_register_ptr(Comm comm, intptr_t ptr, size_t size):
     """
-    Overload B: register a pre-allocated ccoMemAlloc pointer as a window.
+    Overload B: register a pointer from mem_alloc(), mem_alloc_ex(), or
+    mem_import() as a window.
     Collective — all ranks call in the same order with the same size.
 
     Returns win: intptr_t.

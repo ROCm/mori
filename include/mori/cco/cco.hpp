@@ -990,6 +990,7 @@ struct ccoComm {
       ccoFabricHandle_t fabricHandle;
     };
     bool isFabric{false};
+    int8_t uncached{-1};
     size_t slotOffset{0};
     size_t size{0};
     // Key pointer minus the mapping start: nonzero only for an import from inside an allocation.
@@ -1054,7 +1055,20 @@ int ccoCommCreate(const ccoUniqueId& uniqueId, int nRanks, int rank, size_t perR
 int ccoCommDestroy(ccoComm* comm);
 
 // ── Phase 1.5 (optional): VMM allocation + P2P flat-space mapping ──
+enum ccoMemType : int {
+  CCO_MEM_DEFAULT = 0,  // follow CCO_UNCACHED_WINDOW, same as ccoMemAlloc
+  CCO_MEM_CACHED = 1,
+  CCO_MEM_UNCACHED = 2,  // falls back to cached if HIP cannot provide it
+};
+
 int ccoMemAlloc(ccoComm* comm, size_t size, void** ptr);
+// Allocate with an explicit cacheability preference. Use the same type across ranks.
+int ccoMemAllocEx(ccoComm* comm, size_t size, ccoMemType type, void** ptr);
+// Query whether a live allocation on comm is uncached (true) or cached (false).
+// Sets *uncached and returns 0 on success; returns < 0 (leaving *uncached unchanged)
+// if any argument is null, ptr is not a live pointer returned by ccoMemAlloc /
+// ccoMemAllocEx / ccoMemImport on comm, or its cacheability is unknown.
+int ccoMemIsUncached(ccoComm* comm, const void* ptr, bool* uncached);
 int ccoMemFree(ccoComm* comm, void* ptr);
 // Like ccoMemAlloc, but aliases an EXTERNAL HIP VMM allocation (e.g. a
 // torch.symm_mem buffer) into the flat-VA slot instead of allocating: retains its
@@ -1062,17 +1076,19 @@ int ccoMemFree(ccoComm* comm, void* ptr);
 // the allocation (torch >= 2.14 puts the signal pad first); *ptr then aliases the
 // same byte. Release via ccoMemFree.
 int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** ptr);
-// 1 if ccoMemAlloc memory is uncached, so device stores to it bypass L2: CCO_UNCACHED_WINDOW is
-// not 0 and the HIP runtime is 7.14 or later (earlier ones place uncached VMM allocations in the
-// cached pool). 0 otherwise.
+// 1 if default allocations (ccoMemAlloc / CCO_MEM_DEFAULT) use uncached VMM memory:
+// CCO_UNCACHED_WINDOW is not 0 and the HIP runtime is 7.14 or later (earlier ones place uncached
+// VMM allocations in the cached pool). 0 otherwise. Only describes default allocations; use
+// ccoMemIsUncached(comm, ptr, &uncached) for the per-allocation answer.
 int ccoWindowUncached();
 
 // ── Phase 2: Window registration (P2P mapping + RDMA MR + SDMA signals + GPU structs) ──
-// Collective: all ranks must call in the same order with the same size (and, for imports, the
-// same data offset in the allocation).
+// Collective: all ranks must call in the same order with matching size, cacheability
+// (unknown matches only unknown), allocation layout (slotOffset, aligned size, dataOffset),
+// and handle mode when LSA peers exist. Mismatches fail on every rank.
 // Overload A: internal allocation (= MemAlloc + WindowRegister(ptr))
 int ccoWindowRegister(ccoComm* comm, size_t size, ccoWindow_t* win, void** localPtr);
-// Overload B: register pre-allocated ptr from ccoMemAlloc
+// Overload B: register pre-allocated ptr from ccoMemAlloc, ccoMemAllocEx, or ccoMemImport.
 int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* win);
 // Overload C: import + register an external HIP VMM allocation (= MemImport +
 // WindowRegister(ptr)); *localPtr returns the flat-VA alias.
@@ -1085,7 +1101,8 @@ int ccoWindowDeregister(ccoComm* comm, ccoWindow_t win);
 // device-side ccoGetLsaPeerPtr but is computable on the host, so callers can
 // pre-fill peer-pointer tables (e.g. a SymmMemObj::p2pPeerPtrs array) that a
 // kernel later dereferences directly. `localPtr` must be a pointer returned by
-// ccoMemAlloc / ccoWindowRegister on this comm; `pe` is a world rank in the
+// ccoMemAlloc / ccoMemAllocEx / ccoMemImport / ccoWindowRegister on this comm
+// (and registered as a window before dereferencing); `pe` is a world rank in the
 // same LSA (intra-node) team. Returns the peer's flat VA (valid device address),
 // or nullptr if pe is not reachable via LSA.
 void* ccoGetPeerPtr(ccoComm* comm, void* localPtr, int pe);
