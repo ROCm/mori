@@ -29,24 +29,47 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Single node, so it shares ci.yml's intranode runner. MI355X-AINIC
-          # keeps the two internode jobs, which need that pair, and cco-v2-test.
+          # Single node and no NIC-to-NIC traffic, so it runs on whichever
+          # MI355X-1N host is free: PIT-G17 (ci.yml's intranode runner) or
+          # mi355-gpu-49 (MI355X-AINIC, between its internode jobs).
           - platform: MI355X_AINIC
-            runner: [self-hosted, MI355X-AINIC-PIT-G17]
+            runner: [self-hosted, MI355X-1N]
             rdma_devices: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
             rdma_sl: 3
             rdma_tc: 104
     env:
-      CT: docker
       MORI_RDMA_DEVICES: ${{ matrix.rdma_devices }}
       MORI_RDMA_SL: ${{ matrix.rdma_sl }}
       MORI_RDMA_TC: ${{ matrix.rdma_tc }}
-      # Pinned for the same reason as ci.yml's intranode-test socket_ifname: on
-      # this host auto-detection picks eno1, which does not accept local TCP.
-      MORI_SOCKET_IFNAME: eno0
-      NCCL_SOCKET_IFNAME: eno0
     timeout-minutes: 60
     steps:
+      # MI355X-1N is on two hosts, so a job learns its host only here. A value
+      # written to $GITHUB_ENV overrides the env above in the steps that follow.
+      - &mi355x-1n-host
+        name: Host settings
+        run: |
+          case "$RUNNER_NAME" in
+            pit2-p03-g17)
+              echo CT=docker >> "$GITHUB_ENV"
+              # Auto-detection picks eno1, which does not accept local TCP, so a
+              # job that pins no interface gets eno0.
+              if [ -z "$MORI_SOCKET_IFNAME" ]; then
+                printf 'MORI_SOCKET_IFNAME=eno0\nNCCL_SOCKET_IFNAME=eno0\n' >> "$GITHUB_ENV"
+              fi
+              echo CI_GDA_DEVICE=rdma0 >> "$GITHUB_ENV"
+              ;;
+            mi355-gpu-49)
+              # Rootless podman, and interface auto-detection works. Its NICs are
+              # ionic_*, so MORI_RDMA_DEVICES matches none and cco runs without a
+              # NIC, as in cco-v2-test; HSA_USE_SVM=0 for the reason given there.
+              printf 'CT=podman\nHSA_USE_SVM=0\nCI_GDA_DEVICE=ionic_0\n' >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "::error::no host settings for runner $RUNNER_NAME"
+              exit 1
+              ;;
+          esac
+
       - &cco-fix-perms
         name: Fix workspace permissions
         run: |
@@ -325,12 +348,12 @@ jobs:
         run: |
           # Runtime GDA-FULL tests and examples are gated above: on the MI355X-AINIC
           # runner the intranode AINIC path faults even when both ranks use one HCA.
-          # Still create the resources and compile/link every Triton GDA variant.
-          FIRST_RDMA_DEVICE="${MORI_RDMA_DEVICES%%,*}"
+          # Still create the resources and compile/link every Triton GDA variant,
+          # on a NIC the host has (Host settings).
           $CT exec \
-            -e MORI_CCO_TRITON_GDA_DEVICE=$FIRST_RDMA_DEVICE \
+            -e MORI_CCO_TRITON_GDA_DEVICE=$CI_GDA_DEVICE \
             -e MORI_CCO_TRITON_GDA_COMPILE_ONLY=1 \
-            -e MORI_RDMA_DEVICES=$FIRST_RDMA_DEVICE \
+            -e MORI_RDMA_DEVICES=$CI_GDA_DEVICE \
             -e MORI_DISABLE_TOPO=1 \
             -e MORI_DEVICE_NIC=ionic \
             -e BUILD_CCO_SDMA=ON \
@@ -460,7 +483,7 @@ jobs:
           # BACK_TO_BACK=0 because of this runner, not because of the combine. The
           # comment on cco-v2-test records why that job exists at all: "on
           # MI355X-AINIC-PIT-G17, test_asyncll's back_to_back check fails", and
-          # PIT-G17 is the runner this job uses. Everything else the script checks
+          # PIT-G17 is one of this job's two hosts. Everything else the script checks
           # still runs -- shapes, graph replays, two-op layers, call order, the
           # segmented receive layouts.
           #
@@ -522,7 +545,7 @@ jobs:
   cco-fused-test:
     name: CCO fused GEMM test (${{ matrix.platform }})
     # The fused GEMM + collective ops use SDMA over loopback only, so they need no
-    # NIC and leave MI355X-AINIC to the jobs that need its two nodes.
+    # NIC and run on whichever MI355X-1N host is free (see cco-unit-test).
     if: contains(fromJSON(inputs.groups), 'fused')
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -530,12 +553,11 @@ jobs:
       matrix:
         include:
           - platform: MI355X_AINIC
-            runner: [self-hosted, MI355X-AINIC-PIT-G17]
+            runner: [self-hosted, MI355X-1N]
             rdma_devices: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
             rdma_sl: 3
             rdma_tc: 104
     env:
-      CT: docker
       CONTAINER: mori_cco_fused_${{ github.run_id }}
       # 0 skips the ci_full cases (tests/python/cco/conftest.py).
       MORI_CI_FULL: ${{ (github.event_name != 'pull_request' || inputs.full) && '1' || '0' }}
@@ -556,6 +578,7 @@ jobs:
         ${{ github.workspace }}/tests/python/cco/test_gemm_ag_op.py
     timeout-minutes: 60
     steps:
+      - *mi355x-1n-host
       - *cco-fix-perms
       - *cco-checkout
       - *cco-build-image
