@@ -14,9 +14,12 @@ Both core maintainers are lead core maintainers.
 Core maintainers own each path that no module below claims. Examples are `docs`,
 `README.md`, `src/pybind`, `src/application`, `src/jit`, and the profiler code.
 
-`CODEOWNERS` does not list [@jhchouuu](https://github.com/jhchouuu) on the folders of
-MORI-IO, MORI-UMBP and MORI-CCL. The module maintainers and
-[@TianDi101](https://github.com/TianDi101) own these folders.
+`CODEOWNERS` lists both core maintainers on every folder, with two exceptions:
+
+- [@jhchouuu](https://github.com/jhchouuu) is not on the folders of MORI-IO, MORI-UMBP
+  and MORI-CCL.
+- [@TianDi101](https://github.com/TianDi101) is not on the folders of MORI-EP, except
+  the shared folder `python/mori/ops` (see below).
 
 ## Module maintainers
 
@@ -26,7 +29,7 @@ every folder with its name, in any directory: `src/io`, `include/mori/io`,
 
 | Module | Folders | Maintainers |
 |---|---|---|
-| MORI-EP | `ops`, `kiwi`, `python/mori/jax` | [@zhangfei829](https://github.com/zhangfei829), [@kawhil-amd](https://github.com/kawhil-amd) |
+| MORI-EP | `ops`, `kiwi`, `python/mori/jax` | [@zhangfei829](https://github.com/zhangfei829), [@kawhil-amd](https://github.com/kawhil-amd), [@QizhouZhang97](https://github.com/QizhouZhang97) |
 | MORI-IO | `io`, `ras` | [@maning00](https://github.com/maning00), [@isytwu](https://github.com/isytwu) |
 | MORI-CCL | `collective`, `ccl` | [@zhangfei829](https://github.com/zhangfei829), [@wuyl1](https://github.com/wuyl1) |
 | MORI-UMBP | `umbp`, `umbp_l1`, `metrics` | [@isytwu](https://github.com/isytwu), [@maning00](https://github.com/maning00), [@wuyl1](https://github.com/wuyl1) |
