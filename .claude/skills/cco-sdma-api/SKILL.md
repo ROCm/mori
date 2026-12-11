@@ -162,9 +162,9 @@ A bitmask, and a template argument. Two bits:
 `ccoSdmaOptFlagsAggregate` posts without ringing the doorbell — issue N puts,
 then one `commit(peer, queueId)` rings the batch. Amortises the doorbell; sweet
 spot around N = 8–16. A batch must stay below the 256 KB ring: at most
-256 KB − 4 B on a queue before `commit` (9362 single-copy puts of 28 B, without
-signals). The put that would fill the ring waits for the engine, which an
-uncommitted batch never starts, so it hangs.
+256 KB − 4 B on a queue before `commit` (on gfx9, 4681 signal-less single-copy
+puts of 56 B: a lone copy is two halves). The put that would fill the ring waits
+for the engine, which an uncommitted batch never starts, so it hangs.
 
 `ccoSdmaOptFlagsSignalPerCopy` gives every copy its own signal packet. **You
 rarely want this.** By default a group of lanes signals once, after all of its
@@ -316,6 +316,13 @@ packets back to back, with two exceptions that cco applies for you:
   payload put before it. gfx9 completes copies in order and needs no NOP.
   ATOMIC signals are ordered behind copies on both.
 
+**Do not post WRITE_LINEAR for now.** On MI355X (SDMA FW 12) a WRITE_LINEAR
+that ends within ~1.8 KB below a 2^32 multiple of the ring pointer, with the
+doorbell already past it, stops the engine (every queue on it) until a GPU
+reset; a queue passes a multiple every 4 GB it carries. cco posts none. Put an
+immediate dword in the ring with FENCE, or with CONST_FILL at fillsize 2
+(fillsize 0 repeats the dword's low byte), instead.
+
 ## Engine-side wait and broadcast
 
 Two more packets, with the gfx9 layouts. Validated on gfx950 and gfx1250.
@@ -433,6 +440,7 @@ by one NOP dword (the two-packet rule), and on gfx12.5 every broadcast is.
 | receiver sees a signal but stale data | signal fired on a different queue than the copy |
 | a queue stops moving after `postWaitMem` | the flag never reached the value, or it points at another GPU's memory — `win`/`offset` must be local |
 | `postWaitSignal` releases too early | `expected` is 2^32 or more and was truncated to 32 bits |
+| every queue on one engine stops for good, once in ~4 GB of a queue's traffic | a WRITE_LINEAR packet just below a 2^32 multiple of the ring pointer: do not post WRITE_LINEAR |
 
 Build with `-DMORI_CCO_SDMA_DEBUG` when any of these appear: it turns the
 misuse checks into traps at the offending call instead of a hang or corruption.

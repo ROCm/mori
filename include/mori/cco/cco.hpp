@@ -1186,6 +1186,10 @@ namespace cco {
 const unsigned int CCO_SDMA_OP_COPY = 1;
 const unsigned int CCO_SDMA_OP_POLL_REGMEM = 8;
 const unsigned int CCO_SDMA_OP_ATOMIC = 10;
+// Do not post WRITE_LINEAR for now: on MI355X (SDMA FW 12) one that ends within ~1.8 KiB below a
+// 2^32 multiple of the ring pointer, with the doorbell already past it, stops the engine until a
+// GPU reset. The other packets pass there; carry an immediate dword with FENCE, or with
+// CONST_FILL at fillsize 2 (fillsize 0 repeats the dword's low byte).
 
 const unsigned int CCO_SDMA_SUBOP_COPY_LINEAR = 0;
 const unsigned int CCO_SDMA_ATOMIC_ADD64 = 47;
