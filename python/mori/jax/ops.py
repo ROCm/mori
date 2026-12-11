@@ -63,21 +63,95 @@ class EpDispatchCombineOp:
     def __init__(self, config: cpp.EpDispatchCombineConfig):
         self.config = config
 
+    def _require_routing_supported(self):
+        if self.config.kernel_type.value not in (
+            cpp.EpDispatchCombineKernelType.IntraNode.value,
+            cpp.EpDispatchCombineKernelType.InterNodeV1.value,
+        ):
+            raise NotImplementedError(
+                "JAX routing snapshot/replay currently supports only IntraNode "
+                "and InterNodeV1; the other kernels require additional routing state"
+            )
+
+    def _is_internode_v1(self):
+        return (
+            self.config.kernel_type.value
+            == cpp.EpDispatchCombineKernelType.InterNodeV1.value
+        )
+
+    def _inter_node_map_lens(self):
+        """Element counts of the two InterNodeV1 routing snapshots (see the C++ handle
+        allocation in dispatch_combine.cpp): the inter-node dest map has one entry per
+        (send slot, top-k), the inter-node send map one per send slot."""
+        n_nodes = max(1, self.config.world_size // self.config.gpu_per_node)
+        m_send = self.config.max_num_tokens_to_send_per_rank()
+        inter_dest_len = n_nodes * m_send * self.config.num_experts_per_token
+        inter_send_len = n_nodes * m_send
+        return inter_dest_len, inter_send_len
+
+    def barrier(self, dependency):
+        """Run an all-PE MORI SHMEM barrier after ``dependency`` is ready."""
+        return jax.ffi.ffi_call(
+            "mori_ep",
+            jax.ShapeDtypeStruct((), jnp.int32),
+            has_side_effect=True,
+        )(
+            dependency,
+            ep_config=np.asarray(self.config.to_packed_array(), dtype=np.int32),
+            barrier_op=True,
+        )
+
     # output tuple (weights and scales could be None):
     # (out, out_indices, total_recv_token_num, out_weights (optional), out_scales (optional))
+    # has_side_effect: set to True to prevent DCE optimization of the op.
     def dispatch(
         self,
         input,
         weights,
         scales,
         indices,
-        block_num: int = -1,
-        rdma_block_num: int = -1,
-        warp_per_block: int = -1,
+        has_side_effect: bool = False,
+        return_routing: bool = False,
+        routing=None,
+        total_recv=None,
+        inter_node_dest_map=None,
+        inter_node_send_map=None,
+        dependency=None,
     ):
+        if routing is not None and return_routing:
+            raise ValueError(
+                "pass either `routing=` (replay) or `return_routing=True` "
+                "(new layout), not both"
+            )
+        if routing is not None or return_routing:
+            self._require_routing_supported()
+        if routing is not None and total_recv is None:
+            raise ValueError("replay dispatch requires the matching `total_recv`")
+        if routing is None and total_recv is not None:
+            raise ValueError("`total_recv` is valid only with replay `routing`")
+
         n_tokens = self.config.max_num_tokens_to_recv()
         has_scales = scales is not None and self.config.scale_dim > 0
         has_weights = weights is not None
+        has_routing = routing is not None
+        has_dependency = dependency is not None
+        # InterNodeV1 carries two extra routing maps through capture and replay.
+        is_inter = self._is_internode_v1()
+        if (
+            has_routing
+            and is_inter
+            and (inter_node_dest_map is None or inter_node_send_map is None)
+        ):
+            raise ValueError(
+                "InterNodeV1 replay dispatch requires `inter_node_dest_map` and "
+                "`inter_node_send_map` (from the forward `return_routing` snapshot)"
+            )
+        # Routing snapshot lengths (see the C++ FFI): the dest map has one entry per
+        # (src token, top-k slot); the src map spans this rank's send/recv-slot capacity.
+        dest_map_len = int(input.shape[0]) * self.config.num_experts_per_token
+        src_map_len = (
+            self.config.max_num_tokens_to_send() * self.config.num_experts_per_rank
+        )
 
         outputs = [
             # out
@@ -99,46 +173,114 @@ class EpDispatchCombineOp:
             outputs.append(
                 jax.ShapeDtypeStruct((n_tokens, self.config.scale_dim), scales.dtype),
             )
+        if return_routing:
+            # routing snapshots (dest map, then src map) -- always the LAST outputs.
+            # InterNodeV1 appends its two inter-node maps right after (see the C++ FFI).
+            outputs.append(jax.ShapeDtypeStruct((dest_map_len,), jnp.int32))
+            outputs.append(jax.ShapeDtypeStruct((src_map_len,), jnp.int32))
+            if is_inter:
+                inter_dest_len, inter_send_len = self._inter_node_map_lens()
+                outputs.append(jax.ShapeDtypeStruct((inter_dest_len,), jnp.int32))
+                outputs.append(jax.ShapeDtypeStruct((inter_send_len,), jnp.int32))
         args = [input, indices]
         if has_weights:
             args.append(weights)
         if has_scales:
             args.append(scales)
+        if has_routing:
+            # Routing replay map and its matching receive count, then (InterNodeV1) the two
+            # inter-node maps -- order must match the C++ FFI's trailing-input decode.
+            args.append(routing)
+            args.append(total_recv)
+            if is_inter:
+                args.append(inter_node_dest_map)
+                args.append(inter_node_send_map)
+        if has_dependency:
+            # The FFI need not read this value; the operand creates the XLA edge.
+            args.append(dependency)
 
-        output = jax.ffi.ffi_call("mori_ep", outputs)(
+        output = jax.ffi.ffi_call("mori_ep", outputs, has_side_effect=has_side_effect)(
             *args,
             ep_config=np.asarray(self.config.to_packed_array(), dtype=np.int32),
             dispatch_op=True,
             has_scales=np.int32(has_scales),
-            block_num=np.int32(block_num),
-            rdma_block_num=np.int32(rdma_block_num),
-            warp_per_block=np.int32(warp_per_block),
+            has_weights=np.int32(has_weights),
+            has_routing=np.int32(has_routing),
+            return_routing=np.int32(return_routing),
         )
-        # Normalize output to always be:
+        # Peel the optional routing snapshots off the end first: (dest, src) for IntraNode,
+        # plus (inter_dest, inter_send) for InterNodeV1.
+        routing_out = None
+        if return_routing:
+            if is_inter:
+                *output, dest_map_out, src_map_out, inter_dest_out, inter_send_out = (
+                    output
+                )
+                routing_out = (
+                    dest_map_out,
+                    src_map_out,
+                    inter_dest_out,
+                    inter_send_out,
+                )
+            else:
+                *output, dest_map_out, src_map_out = output
+                routing_out = (dest_map_out, src_map_out)
+
+        # Normalize the core outputs to:
         # [out, out_indices, total_recv_token_num, out_weights, out_scales]
-        if has_weights:
-            if not has_scales:
-                return (*output, None)
-            return output
-        if has_scales:
+        if has_weights and has_scales:
+            core = tuple(output)
+        elif has_weights:
+            core = (*output, None)
+        elif has_scales:
             out, out_indices, total, out_scales = output
-            return (out, out_indices, total, None, out_scales)
-        return (*output, None, None)
+            core = (out, out_indices, total, None, out_scales)
+        else:
+            core = (*output, None, None)
+
+        if return_routing:
+            return (*core, routing_out)
+        return core
 
     # output order:
     # out, out_weights (optional)
+    # has_side_effect: set to True to prevent DCE optimization of the op.
     def combine(
         self,
         input,
         weights,
         indices,
-        block_num: int = -1,
-        rdma_block_num: int = -1,
-        warp_per_block: int = -1,
         call_reset: bool = False,
+        has_side_effect: bool = False,
+        routing=None,
+        total_recv=None,
+        src_map=None,
+        inter_node_dest_map=None,
+        inter_node_send_map=None,
     ):
         n_tokens = self.config.max_num_inp_token_per_rank
         has_weights = weights is not None
+        # Routing mode gathers from caller-owned maps/count rather than handle state
+        # and skips resetting the handle's shared receive count.
+        has_routing = routing is not None
+        is_inter = self._is_internode_v1()
+        if has_routing:
+            self._require_routing_supported()
+            if total_recv is None or src_map is None:
+                raise ValueError(
+                    "combine routing mode requires `total_recv` and `src_map`"
+                )
+            if is_inter and (
+                inter_node_dest_map is None or inter_node_send_map is None
+            ):
+                raise ValueError(
+                    "InterNodeV1 combine routing mode requires `inter_node_dest_map` "
+                    "and `inter_node_send_map`"
+                )
+        elif total_recv is not None or src_map is not None:
+            raise ValueError(
+                "`total_recv` and `src_map` are valid only with combine `routing`"
+            )
         outputs = [
             jax.ShapeDtypeStruct((n_tokens, self.config.hidden_dim), input.dtype)
         ]
@@ -152,14 +294,22 @@ class EpDispatchCombineOp:
         args = [input, indices]
         if has_weights:
             args.append(weights)
+        if has_routing:
+            # routing dest map, matching total-recv scalar, src map, then (InterNodeV1) the two
+            # inter-node maps -- order must match the C++ FFI's trailing-input decode.
+            args.append(routing)
+            args.append(total_recv)
+            args.append(src_map)
+            if is_inter:
+                args.append(inter_node_dest_map)
+                args.append(inter_node_send_map)
 
-        output = jax.ffi.ffi_call("mori_ep", outputs)(
+        output = jax.ffi.ffi_call("mori_ep", outputs, has_side_effect=has_side_effect)(
             *args,
             ep_config=np.asarray(self.config.to_packed_array(), dtype=np.int32),
             combine_op=True,
-            block_num=np.int32(block_num),
-            rdma_block_num=np.int32(rdma_block_num),
-            warp_per_block=np.int32(warp_per_block),
+            has_weights=np.int32(has_weights),
+            has_routing=np.int32(has_routing),
         )
         if call_reset:
             jax.ffi.ffi_call("mori_ep", (), has_side_effect=True)(

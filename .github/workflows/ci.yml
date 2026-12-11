@@ -651,8 +651,8 @@ jobs:
                 chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           fi
 
-  jax-intranode-test:
-    name: mori JAX intranode test (${{ matrix.platform }})
+  jax-ep-test:
+    name: mori JAX EP test (${{ matrix.platform }})
     needs: scope
     if: needs.scope.outputs.mori == 'true' && contains(fromJSON(needs.scope.outputs.groups), 'ep')
     runs-on: ${{ matrix.runner }}
@@ -732,9 +732,14 @@ jobs:
 
       - name: MORI-EP JAX test
         run: |
+          # This file runs IntraNode plus the InterNodeV1/AsyncLL cases
+          # (gpu_per_node < world_size on one host). InterNodeV1LL is excluded:
+          # its 2-node RDMA path has an occasional hang unresponsive to SIGTERM
+          # (independent of these bindings). TODO: re-enable once the hang is fixed.
           $CT exec ${CONTAINER}_jax bash -c "
             cd $GITHUB_WORKSPACE
             MORI_KERNEL_DIR=\$(ls -d $GITHUB_WORKSPACE/build/lib/gfx* | head -1) \
+            MORI_TEST_TIMEOUT=100 \
             timeout 300 pytest tests/python/ops/test_dispatch_combine_jax.py -s -v
           "
 
@@ -1560,7 +1565,7 @@ jobs:
     # One check that is green when every lane the scope picked passed, CCO's
     # included; a lane the scope skipped counts as passed.
     if: always()
-    needs: [scope, build, intranode-test, intranode-test-mi300x, intranode-test-rocm714, jax-intranode-test, umbp-unit-test, internode-test, internode-test-mi300x, cco]
+    needs: [scope, build, intranode-test, intranode-test-mi300x, intranode-test-rocm714, jax-ep-test, umbp-unit-test, internode-test, internode-test-mi300x, cco]
     runs-on: ubuntu-latest
     permissions:
       actions: read

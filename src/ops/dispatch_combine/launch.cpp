@@ -426,7 +426,9 @@ static void ensure_loaded() {
 // -----------------------------------------------------------------------
 void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights, void* scales,
                     void* indices, int64_t num_tokens, hipDataType dtype, int block_num,
-                    int rdma_block_num, int warp_per_block, hipStream_t stream, int hidden_dim) {
+                    int rdma_block_num, int warp_per_block, hipStream_t stream, int hidden_dim,
+                    bool replay_mode, index_t* replay_dest_map, index_t* replay_total_recv,
+                    index_t* replay_inter_node_dest_map, index_t* replay_inter_node_send_map) {
   ensure_loaded();
 
   handle.PrepareInference(dtype, input, nullptr, reinterpret_cast<float*>(weights),
@@ -438,6 +440,26 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
   int rbn = (rdma_block_num <= 0) ? handle.config.rdmaBlockNum : rdma_block_num;
 
   EpDispatchCombineArgsRaw args = GetEpDispatchCombineArgsRaw(handle, rbn);
+  // Replay the routing cached in the handle (dispDestTokIdMap / dispTokIdToSrcTokId) by the
+  // most recent cache-routing dispatch, scattering to identical recv slots.
+  args.replayMode = replay_mode;
+  // When the caller supplies the dest-slot map as data, replay from it directly
+  // instead of the handle's cached copy.
+  if (replay_mode) {
+    if (replay_dest_map != nullptr) {
+      args.dispDestTokIdMap = replay_dest_map;
+    }
+    if (replay_total_recv != nullptr) {
+      args.totalRecvTokenNum = replay_total_recv;
+    }
+    if (replay_inter_node_dest_map != nullptr) {
+      args.interNodeDispDestTokIdMap = replay_inter_node_dest_map;
+    }
+    if (replay_inter_node_send_map != nullptr) {
+      args.interNodeDispSendMap = replay_inter_node_send_map;
+    }
+  }
+
   if (hidden_dim > 0) {
     args.config.hiddenDim = hidden_dim;
     handle.curHiddenDim = hidden_dim;
@@ -500,8 +522,9 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
 // -----------------------------------------------------------------------
 void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, void* indices,
                    int64_t num_tokens, hipDataType dtype, int block_num, int rdma_block_num,
-                   int warp_per_block, int use_external_inp_buf, hipStream_t stream,
-                   int hidden_dim) {
+                   int warp_per_block, int use_external_inp_buf, hipStream_t stream, int hidden_dim,
+                   index_t* routing_dest_map, index_t* total_recv, index_t* routing_src_map,
+                   index_t* routing_inter_node_dest_map, index_t* routing_inter_node_send_map) {
   ensure_loaded();
 
   handle.PrepareInference(dtype, input, nullptr, reinterpret_cast<float*>(weights),
@@ -512,6 +535,23 @@ void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, 
   int rbn = (rdma_block_num <= 0) ? handle.config.rdmaBlockNum : rdma_block_num;
 
   EpDispatchCombineArgsRaw args = GetEpDispatchCombineArgsRaw(handle, rbn);
+  if (routing_dest_map != nullptr) {
+    // Routing-handle mode: gather entirely from caller-owned routing (dest map + src map) and
+    // count, so this combine does not depend on handle state at all (it can run on a different op
+    // handle than the forward dispatch). Setting dispTokIdToSrcTokIdLocal != nullptr also marks the
+    // combine as routing-driven, which skips the end-of-combine reset of totalRecvTokenNum.
+    args.dispDestTokIdMap = routing_dest_map;
+    if (total_recv != nullptr) args.totalRecvTokenNum = total_recv;
+    args.dispTokIdToSrcTokIdLocal =
+        (routing_src_map != nullptr) ? routing_src_map
+                                     : handle.dispTokIdToSrcTokIdMemObj->template GetAs<index_t*>();
+    if (routing_inter_node_dest_map != nullptr) {
+      args.interNodeDispDestTokIdMap = routing_inter_node_dest_map;
+    }
+    if (routing_inter_node_send_map != nullptr) {
+      args.interNodeDispSendMap = routing_inter_node_send_map;
+    }
+  }
   if (hidden_dim > 0) {
     args.config.hiddenDim = hidden_dim;
     handle.curHiddenDim = hidden_dim;
