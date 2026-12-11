@@ -439,7 +439,8 @@ void SimBackend::RegisterRemoteEngine(const EngineDesc& rdesc) {
 }
 
 void SimBackend::DeregisterRemoteEngine(const EngineDesc& rdesc) {
-  // In-flight transfers keep their Peer alive, as RDMA QPs outlive the engine registration.
+  // In-flight transfers keep their Peer alive and run on. The RDMA backend differs: it cuts
+  // the engine's QPs and fails them.
   std::lock_guard<std::mutex> lock(peersMu_);
   auto it = peers_.find(rdesc.key);
   if (it == peers_.end()) return;

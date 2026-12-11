@@ -85,6 +85,13 @@ class IOEngine {
 
   EngineDesc GetEngineDesc() const { return desc; }
 
+  // Registering a key already registered for another process (another incarnation, see
+  // EngineDesc::incarnation) deregisters that one first, as DeregisterRemoteEngine does: a
+  // peer that restarted under its key gets new connections, not the old process's.
+  // Registering the description the key has again changes nothing. Deregistering with the
+  // description of a process the key was since registered over is ignored, so a late
+  // cleanup of the old process leaves the new one alone. Registrations and deregistrations
+  // of one key run one at a time.
   void RegisterRemoteEngine(const EngineDesc&);
   void DeregisterRemoteEngine(const EngineDesc&);
 
@@ -179,6 +186,9 @@ class IOEngine {
   bool SupportsXgmiBackendByP2P() const;
   void EnsureXgmiBackendCreatedIfSupported();
   void CaptureBackendDesc(BackendType type);
+  std::shared_ptr<std::mutex> RegistrationLock(const EngineKey& key);
+  // DeregisterRemoteEngine with the key's registration lock and backendsMu_ held.
+  void DeregisterRemoteEngineLocked(const EngineDesc& remote);
   void InvalidateRouteCache();
   void UpdateRouteCache(const RouteCacheKey& key, BackendType backendType);
   std::optional<BackendType> QueryRouteCache(const RouteCacheKey& key) const;
@@ -192,6 +202,15 @@ class IOEngine {
   std::atomic<uint32_t> nextMemUid{0};
   std::unordered_map<MemoryUniqueId, MemoryDesc> memPool;
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
+  // Exclusive where `backends` changes, shared by RegisterRemoteEngine and
+  // DeregisterRemoteEngine, which run without the GIL and can take seconds.
+  std::shared_mutex backendsMu_;
+  // The engines registered, to tell a key registered again for another process.
+  std::mutex remoteEnginesMu_;
+  std::unordered_map<EngineKey, EngineDesc> remoteEngines_;
+  // One per key, held through a registration or deregistration of it; taken before
+  // backendsMu_. Under remoteEnginesMu_.
+  std::unordered_map<EngineKey, std::shared_ptr<std::mutex>> registrationMu_;
   mutable std::shared_mutex routeCacheMu;
   std::unordered_map<RouteCacheKey, BackendType, RouteCacheKeyHash> routeCache;
 };

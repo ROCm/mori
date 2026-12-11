@@ -162,6 +162,40 @@ void ResourceRetirement() {
   Require(!injector.Failed(), "resource retirement reported an injection error");
 }
 
+// An event still queued when its QP or CQ is retired goes with it: the monitor would
+// otherwise read a destroyed object. Events about other QPs stay.
+void QueuedEventsGoWithTheirEndpoint() {
+  auto& injector = FaultInjector::Instance();
+  ibv_async_event event{};
+  {
+    Endpoint ep;
+    ibv_qp sibling = ep.qp;
+    sibling.qp_num = 18;
+    injector.WatchAsyncContext(&ep.context);
+    injector.Arm(ParseFaultRule("async_event:value=qp_fatal:op=write:count=2"));
+    Require(ep.Post() == 0, "QP fault changed its post");
+    ibv_send_wr* bad = nullptr;
+    Require(injector.PostSend(&sibling, &ep.wr, &bad) == 0, "QP fault changed the sibling's post");
+    injector.Disarm();
+    injector.ForgetAsyncEndpoint(&ep.context, ep.qp.qp_num, nullptr);
+    Require(injector.GetAsyncEvent(&ep.context, &event) == 0 && event.element.qp == &sibling,
+            "a retired QP's queued event survived, or took its sibling's with it");
+    injector.AckAsyncEvent(&event);
+    Require(injector.GetAsyncEvent(&ep.context, &event) != 0, "a retired QP's event was queued");
+  }
+  {
+    Endpoint ep;
+    injector.WatchAsyncContext(&ep.context);
+    injector.Arm(ParseFaultRule("async_event:value=cq_err:op=write"));
+    Require(ep.Post() == 0, "CQ fault changed its post");
+    injector.Disarm();
+    injector.ForgetAsyncEndpoint(&ep.context, ep.qp.qp_num, &ep.cq);
+    Require(injector.GetAsyncEvent(&ep.context, &event) != 0,
+            "a retired CQ's queued event survived");
+  }
+  Require(!injector.Failed(), "retiring queued events reported an injection error");
+}
+
 void NotificationStaging() {
   Endpoint ep;
   auto& injector = FaultInjector::Instance();
@@ -201,8 +235,10 @@ int main() {
   try {
     PortRecoveryOrder();
     ResourceRetirement();
+    QueuedEventsGoWithTheirEndpoint();
     NotificationStaging();
-    std::cout << "PASS: port recovery order, resource retirement, notification staging\n";
+    std::cout << "PASS: port recovery order, resource retirement, queued events, notification "
+                 "staging\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << '\n';

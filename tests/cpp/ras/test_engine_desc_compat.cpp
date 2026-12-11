@@ -111,6 +111,7 @@ TEST(RasEngineDesc, AnEngineWithRasDecodesAnEngineWithoutRas) {
   EngineDesc d = Unpack<EngineDesc>(kLegacyBytes);
   ExpectLegacyFields(d);
   EXPECT_EQ(d.ras, RasDesc{});  // no RAS endpoint: never linked to
+  EXPECT_EQ(d.incarnation, 0u);
 
   LegacyEngineDesc legacy{"engine-a", "node-1", "host-1", "10.0.0.1", 12345, 4242, {}};
   legacy.backendDescs[BackendType::RDMA] = {1, 2, 3};
@@ -140,11 +141,13 @@ TEST(RasEngineDesc, TheRasFieldIsAppendedAtTheEnd) {
   EXPECT_EQ(back, d);
   EXPECT_EQ(back.ras, SampleRas());
 
-  // The new layout is the legacy one with the array grown by one and the field at its end.
+  // The new layout is the legacy one with the array grown and the field after the legacy
+  // ones; only incarnation (appended later, 0 here) follows it.
   std::vector<uint8_t> empty = Pack(Sample());
   std::vector<uint8_t> expected = kLegacyBytes;
-  expected[0] = 0x98;
+  expected[0] = 0x99;
   expected.insert(expected.end(), {0x95, 0xa0, 0x00, 0xa0, 0x00, 0x00});  // ["", 0, "", 0, 0]
+  expected.push_back(0x00);                                               // incarnation
   EXPECT_EQ(empty, expected);
 }
 

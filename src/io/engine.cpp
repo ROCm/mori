@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -52,6 +53,21 @@ namespace mori {
 namespace io {
 
 namespace {
+
+uint64_t NewIncarnation() {
+  uint64_t id = 0;
+  try {
+    std::random_device rd;
+    id = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+  } catch (const std::exception&) {
+  }
+  // Without a random device, the clock and pid still differ between incarnations.
+  if (id == 0) {
+    id = static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count()) ^
+         (static_cast<uint64_t>(getpid()) << 40);
+  }
+  return id != 0 ? id : 1;
+}
 
 template <typename... Args>
 inline void LogTransferFailure(const std::shared_ptr<internal::IoCallDiagnostics>& diagnostics,
@@ -206,6 +222,7 @@ IOEngine::IOEngine(EngineKey key, IOEngineConfig config) : config(config) {
   desc.host = config.host;
   desc.port = config.port;
   desc.pid = static_cast<int>(getpid());
+  desc.incarnation = NewIncarnation();
   // RAS starts with the process's first engine. Built out, disabled, or failed to start, it
   // returns nullptr and the engine advertises no RAS endpoint.
   if (ras::RasRuntime* rt =
@@ -222,6 +239,7 @@ IOEngine::~IOEngine() {
 }
 
 void IOEngine::CreateBackend(BackendType type, const BackendConfig& beConfig) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
   if (sim::IsEnabled()) {
     CreateSimBackend(type, beConfig);
     return;
@@ -469,6 +487,7 @@ void IOEngine::EnsureXgmiBackendCreatedIfSupported() {
 }
 
 void IOEngine::RemoveBackend(BackendType type) {
+  std::unique_lock<std::shared_mutex> backendsGuard(backendsMu_);
   backends.erase(type);
   desc.backendDescs.erase(type);
   InvalidateRouteCache();
@@ -481,9 +500,52 @@ void IOEngine::CaptureBackendDesc(BackendType type) {
   }
 }
 
+namespace {
+
+// False when the two descriptions of a key cannot be of one process.
+bool SameProcess(const EngineDesc& a, const EngineDesc& b) {
+  if (a.incarnation != 0 && b.incarnation != 0) return a.incarnation == b.incarnation;
+  // One is from an engine older than the incarnation: what stays fixed while a process
+  // lives. Not the port, set when the RDMA backend is created, nor the backend descriptors,
+  // which grow as backends are created.
+  return a.nodeId == b.nodeId && a.hostname == b.hostname && a.host == b.host && a.pid == b.pid &&
+         a.ras == b.ras;
+}
+
+}  // namespace
+
+std::shared_ptr<std::mutex> IOEngine::RegistrationLock(const EngineKey& key) {
+  std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+  std::shared_ptr<std::mutex>& mu = registrationMu_[key];
+  if (!mu) mu = std::make_shared<std::mutex>();
+  return mu;
+}
+
 void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
+  std::shared_ptr<std::mutex> keyMu = RegistrationLock(remote.key);
+  std::lock_guard<std::mutex> keyGuard(*keyMu);
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  std::optional<EngineDesc> replaced;
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    auto it = remoteEngines_.find(remote.key);
+    if (it != remoteEngines_.end() && !SameProcess(it->second, remote)) replaced = it->second;
+  }
+  if (replaced.has_value()) {
+    // The connections, memory regions and mappings kept for the key are the old process's.
+    MORI_IO_WARN(
+        "Remote engine {} is registered again for another process ({}:{} pid {}, was {}:{} pid "
+        "{}) without being deregistered; deregistering the old one first",
+        remote.key, remote.host, remote.port, remote.pid, replaced->host, replaced->port,
+        replaced->pid);
+    DeregisterRemoteEngineLocked(*replaced);
+  }
   for (auto& it : backends) {
     it.second->RegisterRemoteEngine(remote);
+  }
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    remoteEngines_[remote.key] = remote;
   }
   InvalidateRouteCache();
   if (ras::RasRuntime* rt = ras::RasRuntime::Get()) {
@@ -496,6 +558,31 @@ void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
 }
 
 void IOEngine::DeregisterRemoteEngine(const EngineDesc& remote) {
+  std::shared_ptr<std::mutex> keyMu = RegistrationLock(remote.key);
+  std::lock_guard<std::mutex> keyGuard(*keyMu);
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    auto it = remoteEngines_.find(remote.key);
+    if (it != remoteEngines_.end() && !SameProcess(it->second, remote)) {
+      // The key was registered over since: this is a late cleanup of the old process, and
+      // the backends' state for the key is the new one's.
+      MORI_IO_WARN(
+          "Not deregistering remote engine {} for {}:{} pid {}: the key is registered for "
+          "another process ({}:{} pid {})",
+          remote.key, remote.host, remote.port, remote.pid, it->second.host, it->second.port,
+          it->second.pid);
+      return;
+    }
+  }
+  DeregisterRemoteEngineLocked(remote);
+}
+
+void IOEngine::DeregisterRemoteEngineLocked(const EngineDesc& remote) {
+  {
+    std::lock_guard<std::mutex> lock(remoteEnginesMu_);
+    remoteEngines_.erase(remote.key);
+  }
   for (auto& it : backends) {
     it.second->DeregisterRemoteEngine(remote);
   }

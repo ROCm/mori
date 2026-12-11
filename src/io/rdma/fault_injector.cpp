@@ -115,6 +115,23 @@ int SendOpcode(const ibv_send_wr* wr) {
   }
 }
 
+// Event types whose element is a QP, as PrepareAsyncEvent fills them in.
+bool IsQpEvent(ibv_event_type type) noexcept {
+  switch (type) {
+    case IBV_EVENT_QP_FATAL:
+    case IBV_EVENT_QP_REQ_ERR:
+    case IBV_EVENT_QP_ACCESS_ERR:
+    case IBV_EVENT_PATH_MIG:
+    case IBV_EVENT_PATH_MIG_ERR:
+    case IBV_EVENT_COMM_EST:
+    case IBV_EVENT_SQ_DRAINED:
+    case IBV_EVENT_QP_LAST_WQE_REACHED:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // Called under mu_: the counter is either zero or one, mirroring queue emptiness.
 bool SetSourceReadable(int fd, bool readable) noexcept {
   uint64_t one = 1;
@@ -708,9 +725,35 @@ void FaultInjector::ReleaseAsyncContext(ibv_context* ctx) noexcept try {
 
 void FaultInjector::ForgetAsyncEndpoint(ibv_context* ctx, uint32_t qpn, ibv_cq* cq) noexcept try {
   std::lock_guard<std::mutex> lock(mu_);
+  ibv_qp* qp = nullptr;
   auto qps = qps_.find(ctx);
-  if (qps != qps_.end()) qps->second.erase(qpn);
+  if (qps != qps_.end()) {
+    auto known = qps->second.find(qpn);
+    if (known != qps->second.end()) {
+      qp = known->second;
+      qps->second.erase(known);
+    }
+  }
   deadCqs_.erase(cq);
+  // A queued event points at the QP or CQ, which is being destroyed or already is: the
+  // monitor must not read it. The destroy path holds the monitor's event lock, so it is not
+  // reading one right now either.
+  auto source = sources_.find(ctx);
+  if (source != sources_.end() && !source->second.queue.empty()) {
+    auto& queue = source->second.queue;
+    queue.erase(std::remove_if(queue.begin(), queue.end(),
+                               [&](const ibv_async_event& event) {
+                                 if (event.event_type == IBV_EVENT_CQ_ERR) {
+                                   return cq != nullptr && event.element.cq == cq;
+                                 }
+                                 return IsQpEvent(event.event_type) && qp != nullptr &&
+                                        event.element.qp == qp;
+                               }),
+                queue.end());
+    if (queue.empty() && !SetSourceReadable(source->second.fd, false)) {
+      FailInjection("eventfd read", errno);
+    }
+  }
   hasDeadResources_.store(!deadCqs_.empty() || !deadDevices_.empty(), std::memory_order_relaxed);
 } catch (const std::exception& error) {
   FailInjection(error.what());

@@ -27,11 +27,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -45,6 +47,11 @@
 #include "mori/utils/host_utils.hpp"
 #include "src/io/rdma/backend_impl.hpp"
 #include "src/io/rdma/common.hpp"
+#include "src/io/xgmi/backend_impl.hpp"
+#ifdef MORI_IO_FAULT_INJECTION
+#include "src/io/rdma/async_event_monitor.hpp"
+#include "src/io/rdma/fault_injector.hpp"
+#endif
 
 using namespace mori::io;
 
@@ -124,6 +131,17 @@ bool WaitTransferDone(TransferStatus* status, int timeoutMs, std::string* err) {
            status->Message() + "'";
   }
   return false;
+}
+
+// For a transfer whose status and buffers the caller owns: one still running at the
+// timeout keeps using them, so the run stops here instead of unwinding and freeing them
+// under it.
+void WaitOrAbort(TransferStatus* status, int timeoutMs, const std::string& what) {
+  std::string err;
+  if (WaitTransferDone(status, timeoutMs, &err)) return;
+  std::fprintf(stderr, "FATAL: %s still running after %d ms (%s); aborting\n", what.c_str(),
+               timeoutMs, err.c_str());
+  std::abort();
 }
 
 bool WaitInboundStatusWithTimeout(IOEngine* engine, const EngineKey& remoteKey, TransferUniqueId id,
@@ -1629,6 +1647,537 @@ void CaseRdmaTransferBasic() {
               inbound.Message() + "'");
 }
 
+// Which registrations of a key reset its connections: another incarnation does, even with
+// the same address and pid (a peer restarted in place); the same incarnation under another
+// port does not (a description taken before the peer bound its port). Deregistering with the
+// description of an incarnation registered over since is ignored.
+void CaseEngineRegistrationFollowsTheIncarnation() {
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  ScopedEnvVar disableAutoXgmi("MORI_DISABLE_AUTO_XGMI", "1");
+  ConnectedEnginePair pair = CreateConnectedRdmaPair("reg_incarnation", true);
+  IOEngine& initiator = *pair.initiator;
+  constexpr size_t kSize = 64 * 1024;
+  auto src = RegisterGpuMemory(&initiator, kSize, 0);
+  auto dst = RegisterGpuMemory(pair.target.get(), kSize, 0);
+  const EngineDesc first = pair.target->GetEngineDesc();
+  Require(first.incarnation != 0, "an engine must draw an incarnation");
+  Require(first.incarnation != initiator.GetEngineDesc().incarnation,
+          "two engines must not share an incarnation");
+
+  auto write = [&](IOEngineSession& sess, const std::string& what) {
+    TransferStatus status;
+    sess.Write(0, 0, kSize, &status, initiator.AllocateTransferUniqueId());
+    std::string err;
+    Require(WaitTransferDone(&status, 5000, &err), what + ": " + err);
+    Require(status.Succeeded(), what + ": code=" + std::to_string(status.CodeUint32()) + ", msg='" +
+                                    status.Message() + "'");
+  };
+
+  std::optional<IOEngineSession> sess = initiator.CreateSession(src.desc, dst.desc);
+  Require(sess.has_value(), "no session");
+  write(*sess, "first write");
+
+  EngineDesc unbound = first;
+  unbound.port = 0;
+  initiator.RegisterRemoteEngine(unbound);
+  initiator.RegisterRemoteEngine(first);
+  Require(sess->Alive(), "registering the engine under another port must keep its connections");
+  write(*sess, "write after registering another port");
+
+  EngineDesc restarted = first;
+  restarted.incarnation = first.incarnation + 1;
+  initiator.RegisterRemoteEngine(restarted);
+  Require(!sess->Alive(), "registering another incarnation over the engine must reset it");
+
+  std::optional<IOEngineSession> next = initiator.CreateSession(src.desc, dst.desc);
+  Require(next.has_value(), "no session after the reset");
+  write(*next, "write after the reset");
+  initiator.DeregisterRemoteEngine(first);
+  Require(next->Alive(), "deregistering a replaced incarnation must leave its replacement");
+  write(*next, "write after the late deregistration");
+
+  initiator.DeregisterRemoteEngine(restarted);
+  Require(!next->Alive(), "deregistering the registered incarnation must reset it");
+}
+
+// An RdmaBackend used without an IOEngine, so a test can count the QPs it holds.
+struct DirectRdmaBackend {
+  std::unique_ptr<RdmaBackend> backend;
+  EngineDesc desc;
+};
+
+DirectRdmaBackend MakeDirectRdmaBackend(const std::string& key) {
+  IOEngineConfig engCfg;
+  engCfg.host = "127.0.0.1";
+  engCfg.port = 0;
+  RdmaBackendConfig cfg{};
+  cfg.enableNotification = true;
+  DirectRdmaBackend b;
+  b.backend = std::make_unique<RdmaBackend>(key, engCfg, cfg);
+  b.desc.key = key;
+  b.desc.host = engCfg.host;
+  b.desc.port = b.backend->GetListenPort().value();
+  return b;
+}
+
+MemoryDesc RegisterOnBackend(DirectRdmaBackend& b, const RegisteredGpuMem& mem, size_t size) {
+  MemoryDesc desc;
+  desc.engineKey = b.desc.key;
+  desc.id = 1;  // Each engine numbers its memory from the same start.
+  desc.deviceId = 0;
+  desc.data = reinterpret_cast<uintptr_t>(mem.ptr);
+  desc.size = size;
+  desc.loc = MemoryLocationType::GPU;
+  b.backend->RegisterMemory(desc);
+  return desc;
+}
+
+RegisteredGpuMem AllocGpu(size_t size, uint8_t fill) {
+  RegisteredGpuMem m;
+  HIP_RUNTIME_CHECK(hipSetDevice(0));
+  HIP_RUNTIME_CHECK(hipMalloc(&m.ptr, size));
+  HIP_RUNTIME_CHECK(hipMemset(m.ptr, fill, size));
+  HIP_RUNTIME_CHECK(hipDeviceSynchronize());
+  return m;
+}
+
+bool GpuBufferIs(const RegisteredGpuMem& m, size_t size, uint8_t value) {
+  std::vector<uint8_t> host(size);
+  HIP_RUNTIME_CHECK(hipMemcpy(host.data(), m.ptr, size, hipMemcpyDeviceToHost));
+  return std::all_of(host.begin(), host.end(), [value](uint8_t b) { return b == value; });
+}
+
+void WriteAndWait(BackendSession* sess, size_t size, TransferUniqueId id, const std::string& what) {
+  TransferStatus status;
+  sess->Write(0, 0, size, &status, id);
+  WaitOrAbort(&status, 5000, what);
+  Require(status.Succeeded(), what + " failed: code=" + std::to_string(status.CodeUint32()) +
+                                  ", msg='" + status.Message() + "'");
+}
+
+bool WaitForQps(const DirectRdmaBackend& b, size_t expected) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (b.backend->NumQps() != expected) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return true;
+}
+
+// Deregistering a remote engine tears down its QPs: a session still held to it is dead and
+// fails at once, the QPs keep their numbers through the release delay and are destroyed
+// after it, and registering the engine again builds new ones. Without the teardown the QPs
+// stay up and pile up with every cycle.
+void CaseRdmaDeregisterFreesQpsAndRebuilds() {
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  if (!RdmaBackend::HasActiveDevices()) throw TestSkip("requires at least one active RDMA device");
+  constexpr int kQps = 2;
+  ScopedEnvVar qps("MORI_IO_QP_PER_TRANSFER", std::to_string(kQps).c_str());
+  ScopedEnvVar delay("MORI_IO_FENCE_RELEASE_DELAY_MS", "200");
+  constexpr size_t kSize = 64 * 1024;
+
+  DirectRdmaBackend a = MakeDirectRdmaBackend("dereg_initiator");
+  DirectRdmaBackend b = MakeDirectRdmaBackend("dereg_target");
+  a.backend->RegisterRemoteEngine(b.desc);
+  b.backend->RegisterRemoteEngine(a.desc);
+  RegisteredGpuMem src = AllocGpu(kSize, 0xA1);
+  RegisteredGpuMem dst = AllocGpu(kSize, 0x00);
+  MemoryDesc srcDesc = RegisterOnBackend(a, src, kSize);
+  MemoryDesc dstDesc = RegisterOnBackend(b, dst, kSize);
+
+  std::unique_ptr<BackendSession> held(a.backend->CreateSession(srcDesc, dstDesc));
+  WriteAndWait(held.get(), kSize, 1, "first write");
+  Require(a.backend->NumQps() == kQps,
+          "expected " + std::to_string(kQps) + " QPs, have " + std::to_string(a.backend->NumQps()));
+
+  a.backend->DeregisterRemoteEngine(b.desc);
+  Require(!held->Alive(), "a session to a deregistered engine must report dead");
+  TransferStatus status;
+  held->Write(0, 0, kSize, &status, 2);
+  WaitOrAbort(&status, 1000, "a write on a deregistered engine's session");
+  Require(status.Failed(), "a write on a deregistered engine's session must fail, got code=" +
+                               std::to_string(status.CodeUint32()));
+  Require(WaitForQps(a, 0),
+          std::to_string(a.backend->NumQps()) + " QP(s) left after the release delay");
+  held.reset();
+
+  for (int cycle = 0; cycle < 4; ++cycle) {
+    const std::string at = "cycle " + std::to_string(cycle) + ": ";
+    a.backend->RegisterRemoteEngine(b.desc);
+    std::unique_ptr<BackendSession> sess(a.backend->CreateSession(srcDesc, dstDesc));
+    Require(sess->Alive(), at + "a session built after registering again must be alive");
+    WriteAndWait(sess.get(), kSize, 10 + cycle, at + "write after the rebuild");
+    Require(a.backend->NumQps() == kQps, at + "expected " + std::to_string(kQps) + " QPs, have " +
+                                             std::to_string(a.backend->NumQps()));
+    sess.reset();
+    a.backend->DeregisterRemoteEngine(b.desc);
+    // The peer may still use its ends, so the numbers stay taken through the delay.
+    Require(a.backend->NumQps() == kQps, at + "QPs were destroyed before the release delay");
+    Require(WaitForQps(a, 0), at + std::to_string(a.backend->NumQps()) + " QP(s) left");
+  }
+
+  // The target was told which connections were cut, and holds its ends until it
+  // deregisters the initiator in turn.
+  Require(b.backend->NumQps() > 0, "the target should still hold its QPs");
+  b.backend->DeregisterRemoteEngine(a.desc);
+  Require(WaitForQps(b, 0), std::to_string(b.backend->NumQps()) +
+                                " target QP(s) left after it deregistered the initiator");
+
+  b.backend->DeregisterMemory(dstDesc);
+  a.backend->DeregisterMemory(srcDesc);
+}
+
+// Deregistering an engine the application fenced does not lift the fence: the engine stays
+// refused, and the QPs the fence cut stay until it is unfenced and the delay has passed.
+void CaseRdmaDeregisterKeepsTheApplicationsFence() {
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  if (!RdmaBackend::HasActiveDevices()) throw TestSkip("requires at least one active RDMA device");
+  constexpr int kQps = 2;
+  constexpr int kReleaseDelayMs = 200;
+  ScopedEnvVar qps("MORI_IO_QP_PER_TRANSFER", std::to_string(kQps).c_str());
+  ScopedEnvVar delay("MORI_IO_FENCE_RELEASE_DELAY_MS", std::to_string(kReleaseDelayMs).c_str());
+  constexpr size_t kSize = 64 * 1024;
+
+  DirectRdmaBackend a = MakeDirectRdmaBackend("fenced_dereg_writer");
+  DirectRdmaBackend b = MakeDirectRdmaBackend("fenced_dereg_target");
+  a.backend->RegisterRemoteEngine(b.desc);
+  b.backend->RegisterRemoteEngine(a.desc);
+  RegisteredGpuMem src = AllocGpu(kSize, 0xB1);
+  RegisteredGpuMem dst = AllocGpu(kSize, 0x00);
+  MemoryDesc srcDesc = RegisterOnBackend(a, src, kSize);
+  MemoryDesc dstDesc = RegisterOnBackend(b, dst, kSize);
+  {
+    std::unique_ptr<BackendSession> sess(a.backend->CreateSession(srcDesc, dstDesc));
+    WriteAndWait(sess.get(), kSize, 1, "write before the fence");
+  }
+  Require(b.backend->NumQps() == kQps, "expected " + std::to_string(kQps) + " target QPs");
+
+  FenceResult fence = b.backend->FenceRemoteEngine(a.desc.key);
+  Require(fence.Ok() && fence.endpointsFenced == kQps, "the fence must cut every QP");
+  b.backend->DeregisterRemoteEngine(a.desc);
+  std::this_thread::sleep_for(std::chrono::milliseconds(3 * kReleaseDelayMs));
+  Require(b.backend->NumQps() == kQps, "deregistering must keep the QPs the fence cut");
+  TransferStatus refused;
+  a.backend->ReadWrite(srcDesc, 0, dstDesc, 0, kSize, &refused, 2, /*isRead=*/false);
+  WaitOrAbort(&refused, 30000, "the write to the fenced engine");
+  Require(refused.Failed(), "a fenced engine's writes must still be refused after deregistering");
+  Require(b.backend->UnfenceRemoteEngine(a.desc.key), "deregistering must not lift the fence");
+  Require(WaitForQps(b, 0), std::to_string(b.backend->NumQps()) +
+                                " target QP(s) left after the unfence and the delay");
+
+  a.backend->DeregisterRemoteEngine(b.desc);
+  b.backend->DeregisterMemory(dstDesc);
+  a.backend->DeregisterMemory(srcDesc);
+}
+
+// A peer replaced by a new engine under the same key, e.g. a restarted process, numbers
+// its memory as the old one did. Once the old engine is deregistered and the new one
+// registered, writes must reach the new engine's buffer: neither the old QPs nor the
+// old engine's memory region may be reused for it. The old engine stays up, so a write
+// misrouted to it succeeds and only the buffer contents tell.
+void CaseRdmaDeregisterThenReplacedEngineGetsTheData() {
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  if (!RdmaBackend::HasActiveDevices()) throw TestSkip("requires at least one active RDMA device");
+  constexpr size_t kSize = 64 * 1024;
+
+  DirectRdmaBackend a = MakeDirectRdmaBackend("replace_initiator");
+  DirectRdmaBackend oldPeer = MakeDirectRdmaBackend("replace_target");
+  a.backend->RegisterRemoteEngine(oldPeer.desc);
+  RegisteredGpuMem src = AllocGpu(kSize, 0xB2);
+  RegisteredGpuMem oldDst = AllocGpu(kSize, 0x00);
+  MemoryDesc srcDesc = RegisterOnBackend(a, src, kSize);
+  MemoryDesc oldDstDesc = RegisterOnBackend(oldPeer, oldDst, kSize);
+  {
+    std::unique_ptr<BackendSession> sess(a.backend->CreateSession(srcDesc, oldDstDesc));
+    WriteAndWait(sess.get(), kSize, 1, "write to the old engine");
+  }
+  Require(GpuBufferIs(oldDst, kSize, 0xB2), "the old engine did not get the first write");
+  HIP_RUNTIME_CHECK(hipMemset(oldDst.ptr, 0x00, kSize));
+  HIP_RUNTIME_CHECK(hipDeviceSynchronize());
+
+  DirectRdmaBackend newPeer = MakeDirectRdmaBackend("replace_target");
+  RegisteredGpuMem newDst = AllocGpu(kSize, 0x00);
+  MemoryDesc newDstDesc = RegisterOnBackend(newPeer, newDst, kSize);
+  a.backend->DeregisterRemoteEngine(oldPeer.desc);
+  a.backend->RegisterRemoteEngine(newPeer.desc);
+  HIP_RUNTIME_CHECK(hipMemset(src.ptr, 0xC3, kSize));
+  HIP_RUNTIME_CHECK(hipDeviceSynchronize());
+  {
+    std::unique_ptr<BackendSession> sess(a.backend->CreateSession(srcDesc, newDstDesc));
+    WriteAndWait(sess.get(), kSize, 2, "write to the new engine");
+  }
+  Require(GpuBufferIs(oldDst, kSize, 0x00),
+          "the write meant for the new engine landed in the old engine's buffer");
+  Require(GpuBufferIs(newDst, kSize, 0xC3), "the new engine's buffer did not get the write");
+
+  newPeer.backend->DeregisterMemory(newDstDesc);
+  oldPeer.backend->DeregisterMemory(oldDstDesc);
+  a.backend->DeregisterMemory(srcDesc);
+}
+
+// A verbs async event already acknowledged when the QP and CQ it is about are released is
+// reported before they are destroyed. Reported after, it could match a new QP or CQ that took
+// the old one's number or address, and fail transfers the NIC is running. Driven through the
+// fence and unfence, which release QPs as a deregistration does, but without the
+// deregistration's purge of queued failures, which waits for the event on its own.
+void CaseRdmaReleaseWaitsOutAnAsyncEvent() {
+#ifndef MORI_IO_FAULT_INJECTION
+  throw TestSkip("requires a build with ENABLE_IO_FAULT_INJECTION");
+#else
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  if (!RdmaBackend::HasActiveDevices()) throw TestSkip("requires at least one active RDMA device");
+  ScopedEnvVar qps("MORI_IO_QP_PER_TRANSFER", "1");
+  ScopedEnvVar delay("MORI_IO_FENCE_RELEASE_DELAY_MS", "50");
+  constexpr size_t kSize = 64 * 1024;
+  constexpr auto kHold = std::chrono::milliseconds(300);
+  // Destroyed after the backends, so their monitor threads are gone when the hook goes.
+  struct ClearOnExit {
+    ~ClearOnExit() {
+      RdmaAsyncEventMonitor::testEventAcked = nullptr;
+      FaultInjector::Instance().Disarm();
+    }
+  } clearOnExit;
+
+  DirectRdmaBackend a = MakeDirectRdmaBackend("async_initiator");
+  DirectRdmaBackend b = MakeDirectRdmaBackend("async_target");
+  a.backend->RegisterRemoteEngine(b.desc);
+  RegisteredGpuMem src = AllocGpu(kSize, 0xA7);
+  RegisteredGpuMem dst = AllocGpu(kSize, 0x00);
+  MemoryDesc srcDesc = RegisterOnBackend(a, src, kSize);
+  MemoryDesc dstDesc = RegisterOnBackend(b, dst, kSize);
+  std::unique_ptr<BackendSession> sess(a.backend->CreateSession(srcDesc, dstDesc));
+
+  // The initiator's monitor holds the event between acknowledging and reporting it.
+  std::promise<void> acked;
+  std::atomic<bool> fired{false}, reported{false};
+  RdmaAsyncEventMonitor::testEventAcked = [&] {
+    if (fired.exchange(true)) return;
+    acked.set_value();
+    std::this_thread::sleep_for(kHold);
+    reported.store(true);
+  };
+  FaultInjector::Instance().Arm(ParseFaultRule("async_event:value=cq_err:op=write:count=1"));
+  TransferStatus status;
+  sess->Write(0, 0, kSize, &status, 1);
+  const bool held =
+      acked.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  FaultInjector::Instance().Disarm();
+  if (!held) WaitOrAbort(&status, 10000, "the write the async event was injected on");
+  Require(held, "the injected async event never reached the monitor");
+  sess.reset();
+  Require(a.backend->FenceRemoteEngine(b.desc.key).Ok(), "the fence must succeed");
+  Require(a.backend->UnfenceRemoteEngine(b.desc.key), "the peer must have been fenced");
+  WaitOrAbort(&status, 10000, "the write the async event was injected on");
+  Require(WaitForQps(a, 0), std::to_string(a.backend->NumQps()) + " QP(s) left");
+  Require(reported.load(),
+          "the QP and CQ were destroyed before the async event about them was reported");
+
+  HIP_RUNTIME_CHECK(hipMemset(dst.ptr, 0x00, kSize));
+  HIP_RUNTIME_CHECK(hipDeviceSynchronize());
+  sess.reset(a.backend->CreateSession(srcDesc, dstDesc));
+  WriteAndWait(sess.get(), kSize, 2, "write after the release");
+  Require(GpuBufferIs(dst, kSize, 0xA7), "the write after the release did not land");
+  sess.reset();
+  a.backend->DeregisterRemoteEngine(b.desc);
+  b.backend->DeregisterMemory(dstDesc);
+  a.backend->DeregisterMemory(srcDesc);
+#endif
+}
+
+// A deregistered peer that is still up is told which of its connections were cut, so its
+// next write rebuilds them instead of going out on a QP whose other end is gone and failing
+// after the transport's retries.
+void CaseRdmaDeregisteredLivePeerRebuildsAtOnce() {
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  if (!RdmaBackend::HasActiveDevices()) throw TestSkip("requires at least one active RDMA device");
+  ScopedEnvVar qps("MORI_IO_QP_PER_TRANSFER", "1");
+  constexpr size_t kSize = 64 * 1024;
+  // Time for the notice, one local TCP message, to reach the peer.
+  constexpr auto kNotice = std::chrono::milliseconds(500);
+
+  DirectRdmaBackend a = MakeDirectRdmaBackend("told_deregistering");
+  DirectRdmaBackend b = MakeDirectRdmaBackend("told_peer");
+  a.backend->RegisterRemoteEngine(b.desc);
+  b.backend->RegisterRemoteEngine(a.desc);
+  RegisteredGpuMem src = AllocGpu(kSize, 0xC9);
+  RegisteredGpuMem dst = AllocGpu(kSize, 0x00);
+  MemoryDesc srcDesc = RegisterOnBackend(b, src, kSize);
+  MemoryDesc dstDesc = RegisterOnBackend(a, dst, kSize);
+  TransferStatus first;
+  b.backend->ReadWrite(srcDesc, 0, dstDesc, 0, kSize, &first, 1, /*isRead=*/false);
+  WaitOrAbort(&first, 5000, "the peer's first write");
+  Require(first.Succeeded(), "the peer's first write failed: " + first.Message());
+
+  // Registered again only once the notice has gone: it must reach the peer although the
+  // control plane forgot the peer's address.
+  a.backend->DeregisterRemoteEngine(b.desc);
+  std::this_thread::sleep_for(kNotice);
+  a.backend->RegisterRemoteEngine(b.desc);
+  HIP_RUNTIME_CHECK(hipMemset(src.ptr, 0xDA, kSize));
+  HIP_RUNTIME_CHECK(hipDeviceSynchronize());
+  TransferStatus again;
+  b.backend->ReadWrite(srcDesc, 0, dstDesc, 0, kSize, &again, 2, /*isRead=*/false);
+  WaitOrAbort(&again, 60000, "the peer's write after being deregistered");
+  Require(again.Succeeded(),
+          "the peer's first write after being deregistered must rebuild the cut connection and "
+          "succeed, got: " +
+              again.Message());
+  Require(GpuBufferIs(dst, kSize, 0xDA), "the write over the rebuilt connection did not land");
+
+  b.backend->DeregisterRemoteEngine(a.desc);
+  a.backend->DeregisterRemoteEngine(b.desc);
+  a.backend->DeregisterMemory(dstDesc);
+  b.backend->DeregisterMemory(srcDesc);
+}
+
+// A transfer a deregistration fails says the peer was deregistered. Worded as for a fence,
+// it sends whoever debugs a peer restart looking for a fence nobody made.
+void CaseRdmaDeregisterNamesItselfInTheStatus() {
+#ifndef MORI_IO_FAULT_INJECTION
+  throw TestSkip("requires a build with ENABLE_IO_FAULT_INJECTION");
+#else
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  if (!RdmaBackend::HasActiveDevices()) throw TestSkip("requires at least one active RDMA device");
+  ScopedEnvVar qps("MORI_IO_QP_PER_TRANSFER", "1");
+  constexpr size_t kSize = 64 * 1024;
+  struct DisarmOnExit {
+    ~DisarmOnExit() { FaultInjector::Instance().Disarm(); }
+  } disarmOnExit;
+
+  DirectRdmaBackend a = MakeDirectRdmaBackend("dereg_status_initiator");
+  DirectRdmaBackend b = MakeDirectRdmaBackend("dereg_status_target");
+  a.backend->RegisterRemoteEngine(b.desc);
+  RegisteredGpuMem src = AllocGpu(kSize, 0xE1);
+  RegisteredGpuMem dst = AllocGpu(kSize, 0x00);
+  MemoryDesc srcDesc = RegisterOnBackend(a, src, kSize);
+  MemoryDesc dstDesc = RegisterOnBackend(b, dst, kSize);
+  std::unique_ptr<BackendSession> sess(a.backend->CreateSession(srcDesc, dstDesc));
+  WriteAndWait(sess.get(), kSize, 1, "the first write");
+
+  // Its completion never arrives, so the write is still in flight when the peer goes.
+  FaultInjector::Instance().Arm(ParseFaultRule("cqe_drop:op=write:count=1"));
+  TransferStatus status;
+  sess->Write(0, 0, kSize, &status, 2);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  Require(status.InProgress(), "the write should wait for the completion that was dropped");
+  a.backend->DeregisterRemoteEngine(b.desc);
+  WaitOrAbort(&status, 5000, "the write the deregistration fails");
+  Require(status.Failed(), "the deregistration must fail the write in flight");
+  Require(status.Message().find("was deregistered") != std::string::npos &&
+              status.Message().find("fenced") == std::string::npos,
+          "the status must name the deregistration, got: " + status.Message());
+
+  sess.reset();
+  b.backend->DeregisterMemory(dstDesc);
+  a.backend->DeregisterMemory(srcDesc);
+#endif
+}
+
+// Subprocess of CaseXgmiTransferAfterDeregisterIsRefused. Writes 0x5A into the exporter's
+// buffer through an XgmiBackend, deregisters the exporter, then sends 0xA5 through the same
+// backend, as a transfer that chose it before the deregistration would. That one must be
+// refused: made anew for the key, the peer's state would map the old memory again, and cache
+// the mapping for an engine registered next under the key. Exit code 0 when refused.
+int RunXgmiDeregisteredWriter(const char* descPath) {
+  SetLogLevel("info");
+  int fd = open(descPath, O_RDONLY);
+  if (fd < 0) return 10;
+  char buf[4096];
+  ssize_t n = read(fd, buf, sizeof(buf));
+  close(fd);
+  if (n <= 0) return 10;
+  MemoryDesc remote;
+  msgpack::unpack(buf, static_cast<size_t>(n)).get().convert(remote);
+
+  IOEngineConfig engCfg;
+  engCfg.host = "127.0.0.1";
+  engCfg.port = 0;
+  XgmiBackend backend("xgmi_dereg_writer", engCfg, XgmiBackendConfig{});
+  EngineDesc remoteEngine;
+  remoteEngine.key = remote.engineKey;
+  char hostname[HOST_NAME_MAX];
+  gethostname(hostname, HOST_NAME_MAX);
+  remoteEngine.hostname = hostname;
+  remoteEngine.nodeId = mori::ResolveNodeId(remoteEngine.hostname);
+  remoteEngine.host = "127.0.0.1";
+  remoteEngine.port = 0;
+  remoteEngine.pid = static_cast<int>(getppid());
+  backend.RegisterRemoteEngine(remoteEngine);
+
+  void* src = nullptr;
+  HIP_RUNTIME_CHECK(hipSetDevice(0));
+  HIP_RUNTIME_CHECK(hipMalloc(&src, remote.size));
+  MemoryDesc local;
+  local.engineKey = "xgmi_dereg_writer";
+  local.id = 1;
+  local.deviceId = 0;
+  local.data = reinterpret_cast<uintptr_t>(src);
+  local.size = remote.size;
+  local.loc = MemoryLocationType::GPU;
+  auto write = [&](uint8_t value, TransferUniqueId id, TransferStatus* status) {
+    HIP_RUNTIME_CHECK(hipMemset(src, value, remote.size));
+    HIP_RUNTIME_CHECK(hipDeviceSynchronize());
+    backend.ReadWrite(local, 0, remote, 0, remote.size, status, id, /*isRead=*/false);
+    std::string err;
+    return WaitTransferDone(status, 5000, &err);
+  };
+
+  TransferStatus first;
+  if (!write(0x5A, 1, &first) || !first.Succeeded()) {
+    std::fprintf(stderr, "writer: the first write failed: %s\n", first.Message().c_str());
+    return 1;
+  }
+  backend.DeregisterRemoteEngine(remoteEngine);
+  TransferStatus late;
+  if (!write(0xA5, 2, &late) || late.Code() != StatusCode::ERR_BAD_STATE) {
+    std::fprintf(stderr, "writer: the write after the deregistration was not refused: code=%u %s\n",
+                 late.CodeUint32(), late.Message().c_str());
+    return 2;
+  }
+  HIP_RUNTIME_CHECK(hipFree(src));
+  return 0;
+}
+
+void CaseXgmiTransferAfterDeregisterIsRefused() {
+  if (GetGpuCount() < 1) throw TestSkip("requires at least one GPU");
+  const std::string descPath = "/dev/shm/mori_test_xgmi_dereg_" + std::to_string(getpid());
+
+  IOEngineConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  IOEngine engine("xgmi_dereg_exporter", cfg);
+  engine.CreateBackend(BackendType::XGMI, XgmiBackendConfig{});
+  constexpr size_t kSize = 1024 * 1024;
+  auto mem = RegisterGpuMemory(&engine, kSize, 0);
+  HIP_RUNTIME_CHECK(hipSetDevice(0));
+  HIP_RUNTIME_CHECK(hipMemset(mem.ptr, 0x00, kSize));
+  HIP_RUNTIME_CHECK(hipDeviceSynchronize());
+
+  msgpack::sbuffer sbuf;
+  msgpack::pack(sbuf, mem.desc);
+  int fd = open(descPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+  Require(fd >= 0, "failed to create " + descPath);
+  ssize_t written = write(fd, sbuf.data(), sbuf.size());
+  close(fd);
+  Require(written == static_cast<ssize_t>(sbuf.size()), "failed to write the descriptor");
+
+  char selfExe[PATH_MAX];
+  ssize_t len = readlink("/proc/self/exe", selfExe, sizeof(selfExe) - 1);
+  Require(len > 0, "failed to read /proc/self/exe");
+  selfExe[len] = '\0';
+  const std::string cmd =
+      std::string(selfExe) + " --xgmi-deregistered-writer " + descPath + " 2>&1";
+  int rc = system(cmd.c_str());
+  unlink(descPath.c_str());
+  int exitCode = WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+  Require(exitCode == 0, "writer subprocess failed with exit code " + std::to_string(exitCode));
+
+  std::vector<uint8_t> host(kSize);
+  HIP_RUNTIME_CHECK(hipMemcpy(host.data(), mem.ptr, kSize, hipMemcpyDeviceToHost));
+  Require(std::all_of(host.begin(), host.end(), [](uint8_t b) { return b == 0x5A; }),
+          "the buffer must hold the first write and only it");
+}
+
 // Writes kXfer bytes from srcBase + offset to dstBase + offset over the dma-buf
 // registration path and checks the payload landed at dstBase + offset, not at
 // dstBase. Both bases point at allocations of at least allocSize bytes.
@@ -1912,6 +2461,47 @@ void CaseXgmiVisibleDeviceRegression() {
   Require(status.Succeeded(), "xgmi visible-device regression transfer failed: code=" +
                                   std::to_string(status.CodeUint32()) + ", msg='" +
                                   status.Message() + "'");
+}
+
+// The same engine key and memory id with another IPC handle is another process's memory (a
+// peer restarted without being deregistered); a session cached for the old one must not be
+// used for it.
+void CaseXgmiRefusesAnotherIpcHandleForACachedSession() {
+  if (GetGpuCount() < 2) throw TestSkip("requires at least 2 GPUs");
+  IOEngineConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  auto engineA = std::make_unique<IOEngine>("xgmi_handle_A", cfg);
+  auto engineB = std::make_unique<IOEngine>("xgmi_handle_B", cfg);
+  XgmiBackendConfig xgmiCfg{};
+  engineA->CreateBackend(BackendType::XGMI, xgmiCfg);
+  engineB->CreateBackend(BackendType::XGMI, xgmiCfg);
+  engineA->RegisterRemoteEngine(engineB->GetEngineDesc());
+  engineB->RegisterRemoteEngine(engineA->GetEngineDesc());
+
+  constexpr size_t kSize = 64 * 1024;
+  auto src = RegisterGpuMemory(engineA.get(), kSize, 0);
+  auto dst = RegisterGpuMemory(engineB.get(), kSize, 1);
+  auto other = RegisterGpuMemory(engineB.get(), kSize, 1);
+  auto write = [&](const MemoryDesc& remote, TransferStatus* status) {
+    engineA->Write(src.desc, 0, remote, 0, kSize, status, engineA->AllocateTransferUniqueId());
+    std::string err;
+    Require(WaitTransferDone(status, 5000, &err), "xgmi write timeout: " + err);
+  };
+
+  TransferStatus first;
+  write(dst.desc, &first);
+  Require(first.Succeeded(), "xgmi write failed: " + first.Message());
+
+  MemoryDesc restarted = dst.desc;
+  restarted.ipcHandle = other.desc.ipcHandle;
+  Require(restarted.ipcHandle != dst.desc.ipcHandle, "two allocations share an IPC handle");
+  TransferStatus second;
+  write(restarted, &second);
+  Require(second.Failed(),
+          "a write to memory with another IPC handle than its cached session's must fail, got "
+          "code=" +
+              std::to_string(second.CodeUint32()));
 }
 
 void CaseXgmiCrossEngineIpc() {
@@ -2341,6 +2931,9 @@ int main(int argc, char* argv[]) {
   if (argc >= 3 && std::string(argv[1]) == "--hidden-device-importer") {
     return RunHiddenDeviceImporter(argv[2], argc >= 4 ? std::atoi(argv[3]) : 0);
   }
+  if (argc >= 3 && std::string(argv[1]) == "--xgmi-deregistered-writer") {
+    return RunXgmiDeregisteredWriter(argv[2]);
+  }
 
   SetLogLevel("info");
   std::vector<TestCase> cases = {
@@ -2400,6 +2993,15 @@ int main(int argc, char* argv[]) {
       {"rdma_backend_can_handle_rejects_sentinel_port_remote",
        CaseRdmaBackendCanHandleRejectsSentinelPortRemote},
       {"rdma_transfer_basic", CaseRdmaTransferBasic},
+      {"rdma_deregister_frees_qps_and_rebuilds", CaseRdmaDeregisterFreesQpsAndRebuilds},
+      {"rdma_deregister_keeps_the_applications_fence", CaseRdmaDeregisterKeepsTheApplicationsFence},
+      {"rdma_deregister_then_replaced_engine_gets_the_data",
+       CaseRdmaDeregisterThenReplacedEngineGetsTheData},
+      {"rdma_deregistered_live_peer_rebuilds_at_once", CaseRdmaDeregisteredLivePeerRebuildsAtOnce},
+      {"rdma_release_waits_out_an_async_event", CaseRdmaReleaseWaitsOutAnAsyncEvent},
+      {"rdma_deregister_names_itself_in_the_status", CaseRdmaDeregisterNamesItselfInTheStatus},
+      {"engine_registration_follows_the_incarnation", CaseEngineRegistrationFollowsTheIncarnation},
+      {"xgmi_transfer_after_deregister_is_refused", CaseXgmiTransferAfterDeregisterIsRefused},
       {"rdma_dmabuf_interior_range_transfer", CaseRdmaDmabufInteriorRangeTransfer},
       {"rdma_dmabuf_vmm_interior_range_transfer", CaseRdmaDmabufVmmInteriorRangeTransfer},
       {"rdma_notification_disabled_behavior", CaseRdmaNotificationDisabledBehavior},
@@ -2409,6 +3011,8 @@ int main(int argc, char* argv[]) {
       {"is_ipc_handle_empty", CaseIsIpcHandleEmpty},
       {"xgmi_visible_device_regression", CaseXgmiVisibleDeviceRegression},
       {"xgmi_cross_engine_ipc", CaseXgmiCrossEngineIpc},
+      {"xgmi_refuses_another_ipc_handle_for_a_cached_session",
+       CaseXgmiRefusesAnotherIpcHandleForACachedSession},
       {"xgmi_hidden_device_split_visibility", CaseXgmiHiddenDeviceSplitVisibility},
       {"xgmi_hidden_device_export_from_nonzero_device",
        CaseXgmiHiddenDeviceExportFromNonZeroDevice},

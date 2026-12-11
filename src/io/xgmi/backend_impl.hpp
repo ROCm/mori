@@ -23,6 +23,7 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -44,12 +45,23 @@ namespace io {
 /* ---------------------------------------------------------------------------------------------- */
 class XgmiBackend;
 
+// One registration of a remote engine, shared by the sessions to it. Deregistering the
+// engine marks it, and its sessions then refuse transfers: the IPC mappings of its memory
+// they point at are closed.
+struct XgmiPeerState {
+  // Shared by a session while it issues a transfer or is being created, exclusive to the
+  // deregistration, which so waits them out.
+  std::shared_mutex mu;
+  bool deregistered{false};
+};
+
 class XgmiBackendSession : public BackendSession {
  public:
   XgmiBackendSession() = default;
   XgmiBackendSession(const XgmiBackendConfig& config, void* localAddr, void* remoteAddr,
                      int localDevice, int remoteDevice, bool isIpcSession, XgmiBackend* backend,
-                     StreamPool* streamPool, EventPool* eventPool);
+                     StreamPool* streamPool, EventPool* eventPool,
+                     std::shared_ptr<XgmiPeerState> peer = nullptr);
   ~XgmiBackendSession() = default;
 
   void ReadWrite(size_t localOffset, size_t remoteOffset, size_t size, TransferStatus* status,
@@ -71,6 +83,8 @@ class XgmiBackendSession : public BackendSession {
   XgmiBackend* backend{nullptr};
   StreamPool* streamPool{nullptr};
   EventPool* eventPool{nullptr};
+  // Null for a session within this engine, which is never deregistered.
+  std::shared_ptr<XgmiPeerState> peer;
 };
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -136,8 +150,14 @@ class XgmiBackend : public Backend {
       return seed;
     }
   };
-  XgmiBackendSession* GetOrCreateSessionCached(const MemoryDesc& local, const MemoryDesc& remote);
+  // Shared: a transfer may still be running on a session the cache has dropped.
+  std::shared_ptr<XgmiBackendSession> GetOrCreateSessionCached(const MemoryDesc& local,
+                                                               const MemoryDesc& remote);
   void InvalidateSessionsForMemory(MemoryUniqueId id);
+  // The state of the engine's current registration, made on first use. Null for this
+  // engine; a dead one for an engine deregistered and not registered again.
+  std::shared_ptr<XgmiPeerState> PeerStateFor(const EngineKey& engineKey);
+  bool IsDeregistered(const EngineKey& engineKey) const;
 
  private:
   EngineKey myEngKey;
@@ -184,12 +204,23 @@ class XgmiBackend : public Backend {
   std::unordered_map<MemoryUniqueId, hipIpcMemHandle_t> localIpcHandles;
   std::unordered_map<IpcCacheKey, IpcHandleEntry, IpcCacheKeyHash> remoteIpcHandles;
 
-  std::unordered_map<SessionCacheKey, std::unique_ptr<XgmiBackendSession>, SessionCacheKeyHash>
-      sessionCache;
+  struct CachedSession {
+    std::shared_ptr<XgmiBackendSession> session;
+    // The remote memory's IPC handle the session was made with. Another handle under the same
+    // key and memory id is another process's memory.
+    std::array<char, kIpcHandleSize> remoteIpcHandle{};
+  };
+  std::unordered_map<SessionCacheKey, CachedSession, SessionCacheKeyHash> sessionCache;
   std::mutex sessionCacheMu;
 
   std::unordered_map<EngineKey, EngineDesc> remoteEngines;
+  std::unordered_map<EngineKey, std::shared_ptr<XgmiPeerState>> peerStates_;  // remoteEnginesMu
+  // Keys deregistered and not registered again; one entry per such key, kept for good.
+  std::unordered_set<EngineKey> deregisteredPeers_;  // remoteEnginesMu
   mutable std::mutex remoteEnginesMu;
+  // Held through a deregistration and a registration: the key is not registered again, so
+  // no new mapping of its memory is opened, while the old ones are being closed.
+  std::mutex peerLifecycleMu_;
   // For FenceRemoteEngine, which must not forget: whether this engine ever registered GPU
   // memory (exported over IPC, or reachable by a peer in this process through a direct
   // pointer), and whether each peer it ever registered sat on this node. Deregistering a
