@@ -6,6 +6,7 @@
 from libc.stdint cimport intptr_t
 from libc.stddef cimport size_t
 from libc.string cimport memcpy
+from libcpp cimport bool as cbool
 
 from .cco cimport (
     ccoComm, ccoUniqueId, ccoDevCommRequirements, ccoDevComm, ccoWindow_t,
@@ -343,13 +344,14 @@ def mem_alloc_ex(Comm comm not None, size_t size, int mem_type):
 def mem_is_uncached(Comm comm not None, intptr_t ptr):
     """Return True if the allocation at ptr is actually uncached."""
     cdef int ret
+    cdef cbool uncached = False
     if comm._ptr == NULL:
         raise RuntimeError("Cannot query memory on an uninitialized or destroyed communicator")
     with nogil:
-        ret = ccoMemIsUncached(comm._ptr, <void*>ptr)
-    if ret < 0:
+        ret = ccoMemIsUncached(comm._ptr, <const void*>ptr, &uncached)
+    if ret != 0:
         raise RuntimeError(f"ccoMemIsUncached failed: {ret}")
-    return bool(ret)
+    return bool(uncached)
 
 
 def mem_import(Comm comm, intptr_t external_ptr, size_t size):

@@ -1064,8 +1064,11 @@ enum ccoMemType : int {
 int ccoMemAlloc(ccoComm* comm, size_t size, void** ptr);
 // Allocate with an explicit cacheability preference. Use the same type across ranks.
 int ccoMemAllocEx(ccoComm* comm, size_t size, ccoMemType type, void** ptr);
-// 1 if this allocation is actually uncached, 0 if not, <0 if ptr or its cacheability is unknown.
-int ccoMemIsUncached(ccoComm* comm, void* ptr);
+// Query whether a live allocation on comm is uncached (true) or cached (false).
+// Sets *uncached and returns 0 on success; returns < 0 (leaving *uncached unchanged)
+// if any argument is null, ptr is not a live pointer returned by ccoMemAlloc /
+// ccoMemAllocEx / ccoMemImport on comm, or its cacheability is unknown.
+int ccoMemIsUncached(ccoComm* comm, const void* ptr, bool* uncached);
 int ccoMemFree(ccoComm* comm, void* ptr);
 // Like ccoMemAlloc, but aliases an EXTERNAL HIP VMM allocation (e.g. a
 // torch.symm_mem buffer) into the flat-VA slot instead of allocating: retains its
@@ -1076,13 +1079,13 @@ int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** ptr);
 // 1 if default allocations (ccoMemAlloc / CCO_MEM_DEFAULT) use uncached VMM memory:
 // CCO_UNCACHED_WINDOW is not 0 and the HIP runtime is 7.14 or later (earlier ones place uncached
 // VMM allocations in the cached pool). 0 otherwise. Only describes default allocations; use
-// ccoMemIsUncached(comm, ptr) for the per-allocation answer.
+// ccoMemIsUncached(comm, ptr, &uncached) for the per-allocation answer.
 int ccoWindowUncached();
 
 // ── Phase 2: Window registration (P2P mapping + RDMA MR + SDMA signals + GPU structs) ──
-// Collective: all ranks must call in the same order with matching size, reported cacheability
-// (-1 matches only -1), allocation layout (slotOffset, aligned size, dataOffset), and handle mode
-// when LSA peers exist. Mismatches fail on every rank.
+// Collective: all ranks must call in the same order with matching size, cacheability
+// (unknown matches only unknown), allocation layout (slotOffset, aligned size, dataOffset),
+// and handle mode when LSA peers exist. Mismatches fail on every rank.
 // Overload A: internal allocation (= MemAlloc + WindowRegister(ptr))
 int ccoWindowRegister(ccoComm* comm, size_t size, ccoWindow_t* win, void** localPtr);
 // Overload B: register pre-allocated ptr from ccoMemAlloc, ccoMemAllocEx, or ccoMemImport.

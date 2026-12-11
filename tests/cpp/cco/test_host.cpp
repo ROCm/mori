@@ -132,9 +132,11 @@ static void run_rank(int rank, int nranks, const mori::cco::ccoUniqueId& uid,
     };
 
     void* invalid = nullptr;
+    bool outUncached = true;
     bool ok = mori::cco::ccoMemAllocEx(comm, WINDOW_SIZE, static_cast<mori::cco::ccoMemType>(99),
                                        &invalid) != 0 &&
-              mori::cco::ccoMemIsUncached(comm, nullptr) < 0;
+              mori::cco::ccoMemIsUncached(comm, nullptr, &outUncached) < 0 && outUncached &&
+              mori::cco::ccoMemIsUncached(comm, buf, nullptr) < 0;
     if (!ok) {
       snprintf(result->detail, sizeof(result->detail), "MemAllocEx/IsUncached guard failed");
       mori::cco::ccoMemFree(comm, invalid);
@@ -146,21 +148,22 @@ static void run_rank(int rank, int nranks, const mori::cco::ccoUniqueId& uid,
          {mori::cco::CCO_MEM_DEFAULT, mori::cco::CCO_MEM_CACHED, mori::cco::CCO_MEM_UNCACHED}) {
       void* cbuf = nullptr;
       mori::cco::ccoWindow_t cwin = nullptr;
-      int isUncached = -1;
+      bool isUncached = (type == mori::cco::CCO_MEM_CACHED);
       if (ok) {
         if (mori::cco::ccoMemAllocEx(comm, WINDOW_SIZE, type, &cbuf) != 0 || cbuf == nullptr) {
           snprintf(result->detail, sizeof(result->detail), "MemAllocEx(%d) failed",
                    static_cast<int>(type));
           ok = false;
         } else {
-          isUncached = mori::cco::ccoMemIsUncached(comm, cbuf);
-          ok = (type == mori::cco::CCO_MEM_DEFAULT && isUncached == defaultUncached) ||
-               (type == mori::cco::CCO_MEM_CACHED && isUncached == 0) ||
-               (type == mori::cco::CCO_MEM_UNCACHED && (isUncached == 0 || isUncached == 1) &&
-                (!defaultUncached || isUncached == 1));
+          const int queryRc = mori::cco::ccoMemIsUncached(comm, cbuf, &isUncached);
+          ok = queryRc == 0 &&
+               ((type == mori::cco::CCO_MEM_DEFAULT && isUncached == (defaultUncached != 0)) ||
+                (type == mori::cco::CCO_MEM_CACHED && !isUncached) ||
+                (type == mori::cco::CCO_MEM_UNCACHED && (!defaultUncached || isUncached)));
           if (!ok) {
-            snprintf(result->detail, sizeof(result->detail), "MemIsUncached(%d)=%d unexpected",
-                     static_cast<int>(type), isUncached);
+            snprintf(result->detail, sizeof(result->detail),
+                     "MemIsUncached(%d) rc=%d val=%d unexpected", static_cast<int>(type), queryRc,
+                     static_cast<int>(isUncached));
           }
         }
       }
@@ -176,17 +179,20 @@ static void run_rank(int rank, int nranks, const mori::cco::ccoUniqueId& uid,
       const int barrierRc = allRegistered ? mori::cco::ccoBarrierAll(comm) : 0;
       if (type == mori::cco::CCO_MEM_CACHED) cachedAlignedSize = comm->allocTable.at(cbuf).size;
       if (type == mori::cco::CCO_MEM_UNCACHED) {
-        supportsUncached = isUncached == 1 && comm->allocTable.at(cbuf).size == cachedAlignedSize;
+        supportsUncached = isUncached && comm->allocTable.at(cbuf).size == cachedAlignedSize;
       }
       const int deregisterRc = registerRc == 0 ? mori::cco::ccoWindowDeregister(comm, cwin) : 0;
       const int freeRc = mori::cco::ccoMemFree(comm, cbuf);
       ok = registerRc == 0 && barrierRc == 0 && deregisterRc == 0 && freeRc == 0;
+      bool afterFreeUncached = false;
       if (!ok) {
         snprintf(result->detail, sizeof(result->detail),
                  "type=%d register=%d barrier=%d deregister=%d free=%d", static_cast<int>(type),
                  registerRc, barrierRc, deregisterRc, freeRc);
-      } else if (mori::cco::ccoMemIsUncached(comm, cbuf) >= 0) {
-        snprintf(result->detail, sizeof(result->detail), "MemIsUncached after free did not fail");
+      } else if (mori::cco::ccoMemIsUncached(comm, cbuf, &afterFreeUncached) >= 0 ||
+                 afterFreeUncached) {
+        snprintf(result->detail, sizeof(result->detail),
+                 "MemIsUncached after free did not fail or modified out-param");
         ok = false;
       }
       if (!allRegistered) break;

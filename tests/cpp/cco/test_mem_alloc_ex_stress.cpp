@@ -156,29 +156,37 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
         fail_now();
       }
 
-      const int isUncached = ccoMemIsUncached(comm, ptrs[i]);
-      if (i == 0 && isUncached != 0) {
-        fprintf(stderr, "[rank %d] round %d: CACHED reported isUncached=%d\n", rank, r, isUncached);
+      bool isUncached = (types[i] == CCO_MEM_CACHED);
+      const int queryRc = ccoMemIsUncached(comm, ptrs[i], &isUncached);
+      if (queryRc != 0) {
+        fprintf(stderr, "[rank %d] round %d slot %d: ccoMemIsUncached failed rc=%d\n", rank, r, i,
+                queryRc);
+        fail_now();
+      }
+      if (i == 0 && isUncached) {
+        fprintf(stderr, "[rank %d] round %d: CACHED reported isUncached=%d\n", rank, r,
+                static_cast<int>(isUncached));
         fail_now();
       }
       if (i == 1) {
-        if ((isUncached != 0 && isUncached != 1) || (mustBeUncached && isUncached != 1)) {
+        if (mustBeUncached && !isUncached) {
           fprintf(stderr,
                   "[rank %d] round %d: UNCACHED reported isUncached=%d (default=%d, hipVer=%d)\n",
-                  rank, r, isUncached, defaultUncached, hipRuntimeVer);
+                  rank, r, static_cast<int>(isUncached), defaultUncached, hipRuntimeVer);
           fail_now();
         }
+        const int observed = static_cast<int>(isUncached);
         if (observedUncached < 0) {
-          observedUncached = isUncached;
-        } else if (isUncached != observedUncached) {
+          observedUncached = observed;
+        } else if (observed != observedUncached) {
           fprintf(stderr, "[rank %d] round %d: UNCACHED changed from %d to %d\n", rank, r,
-                  observedUncached, isUncached);
+                  observedUncached, observed);
           fail_now();
         }
       }
-      if (i == 2 && isUncached != defaultUncached) {
+      if (i == 2 && isUncached != (defaultUncached != 0)) {
         fprintf(stderr, "[rank %d] round %d: DEFAULT reported isUncached=%d want %d\n", rank, r,
-                isUncached, defaultUncached);
+                static_cast<int>(isUncached), defaultUncached);
         fail_now();
       }
 
@@ -216,9 +224,14 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
         fprintf(stderr, "[rank %d] round %d slot %d: ccoMemFree failed\n", rank, r, idx);
         fail_now();
       }
-      if (ccoMemIsUncached(comm, freedPtr) >= 0) {
-        fprintf(stderr, "[rank %d] round %d slot %d: ccoMemIsUncached succeeded after free\n", rank,
-                r, idx);
+      const bool sentinel = (k % 2 == 0);
+      bool afterFreeUncached = sentinel;
+      if (ccoMemIsUncached(comm, freedPtr, &afterFreeUncached) >= 0 ||
+          afterFreeUncached != sentinel) {
+        fprintf(stderr,
+                "[rank %d] round %d slot %d: ccoMemIsUncached succeeded after free or modified "
+                "out-param\n",
+                rank, r, idx);
         fail_now();
       }
     }

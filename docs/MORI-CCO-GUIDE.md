@@ -133,13 +133,20 @@ win = comm.register_window(mem.ptr, mem.size)   # RegisteredWindow: .handle, .lo
 - `alloc_mem` / `register_window` are the two-step form; both track the resource
   on the communicator, so they are freed automatically on `comm.destroy()` (or
   context exit).
-- `alloc_mem(size, cached=None)` follows `CCO_UNCACHED_WINDOW` when `cached` is
-  `None`, forces L2-cached VMM memory when `cached=True`, and requests uncached
-  VMM memory when `cached=False` (falling back to cached if HIP cannot provide
-  it). Check `mem.uncached` for the actual per-allocation cacheability; all
-  ranks must pass the same `cached` choice.
-- Window registration is **collective**: all ranks must call it in the same order
-  with the same size.
+- `alloc_mem(size, cached=None)` selects the cacheability of the allocation:
+  - `None` (default): follows `CCO_UNCACHED_WINDOW`.
+  - `True`: always L2-cached memory.
+  - `False`: requests uncached memory. Still yields cached memory on ROCm < 7.14
+    or when HIP rejects the uncached type (any fallback warning is logged once
+    per process at `MORI_SHMEM_LOG_LEVEL=warn` or more verbose; silent by
+    default).
+
+  Check `mem.uncached` for the actual result.
+- Window registration is **collective**: every rank must allocate its buffer in
+  the same order with the same size and cacheability, then register it in the
+  same order with the same window size. Use the same `cached` argument and
+  `CCO_UNCACHED_WINDOW` on every rank; if the resulting cacheability or layout
+  differs across ranks, `register_window` fails on every rank.
 - `win.handle` is the device-side window handle to hand to kernels;
   `win.local_ptr` is this rank's local pointer into the window.
 
@@ -430,15 +437,22 @@ ccoCommDestroy(comm);
 
 To override `CCO_UNCACHED_WINDOW` for a single allocation, use
 `ccoMemAllocEx(comm, size, type, &ptr)` with `CCO_MEM_DEFAULT`,
-`CCO_MEM_CACHED`, or `CCO_MEM_UNCACHED` (all ranks must pass the same `type`),
-and query the actual per-allocation cacheability with
-`ccoMemIsUncached(comm, ptr)` (`1` = uncached, `0` = cached, `< 0` = unknown).
+`CCO_MEM_CACHED`, or `CCO_MEM_UNCACHED` (all ranks must pass the same `type`).
+When HIP rejects the uncached allocation type, `CCO_MEM_UNCACHED` falls back to
+cached memory, whereas `CCO_MEM_DEFAULT` (and `ccoMemAlloc`) returns an error
+(`< 0`).
+
+`ccoMemIsUncached(comm, ptr, &uncached)` returns `0` and sets `*uncached` to the
+allocation's cacheability (`true` = uncached, `false` = cached), or returns
+`< 0` (leaving `*uncached` unchanged) if any argument is null, `ptr` is not a
+live pointer returned by `ccoMemAlloc`, `ccoMemAllocEx`, or `ccoMemImport` on
+`comm`, or its cacheability is unknown.
 
 ## 9. Environment Variables
 
 | Variable | Purpose |
 |---|---|
-| `CCO_UNCACHED_WINDOW` | Unset (default): symmetric windows allocate uncached VMM memory on ROCm ≥ 7.14. `0`: allocate L2-cached pinned memory by default |
+| `CCO_UNCACHED_WINDOW` | Default cacheability of symmetric memory. Unset or a non-zero integer: uncached (cached on ROCm < 7.14, which cannot provide uncached VMM memory). `0`: L2-cached pinned memory. Non-numeric values such as `true` or an empty string are read as `0`. Read once per process; must be the same on all ranks |
 | `MORI_SOCKET_IFNAME` | Network interface for the unique-id socket rendezvous |
 | `MORI_RDMA_DEVICES` | Comma-separated RDMA devices to use (GDA) |
 | `MORI_RDMA_TC` | RDMA traffic class (GDA) |

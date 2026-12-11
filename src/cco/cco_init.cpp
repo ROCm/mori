@@ -1147,12 +1147,13 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
   return ccoMemAllocEx(comm, size, CCO_MEM_DEFAULT, outPtr);
 }
 
-int ccoMemIsUncached(ccoComm* comm, void* ptr) {
-  if (comm == nullptr || ptr == nullptr) return -1;
+int ccoMemIsUncached(ccoComm* comm, const void* ptr, bool* uncached) {
+  if (comm == nullptr || ptr == nullptr || uncached == nullptr) return -1;
   std::lock_guard<std::mutex> lock(comm->allocMutex);
-  auto it = comm->allocTable.find(ptr);
-  if (it == comm->allocTable.end()) return -1;
-  return it->second.uncached;
+  auto it = comm->allocTable.find(const_cast<void*>(ptr));
+  if (it == comm->allocTable.end() || it->second.uncached < 0) return -1;
+  *uncached = (it->second.uncached != 0);
+  return 0;
 }
 
 /* ========================================================================== */

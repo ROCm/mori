@@ -5,6 +5,7 @@
 
 from libc.stdint cimport intptr_t, uint32_t, uint64_t
 from libc.stddef cimport size_t
+from libcpp cimport bool as cbool
 
 cdef extern from "mori/cco/cco.hpp" namespace "mori::cco":
 
@@ -127,7 +128,7 @@ cdef extern from "mori/cco/cco.hpp" namespace "mori::cco":
         CCO_MEM_UNCACHED
 
     int ccoMemAllocEx(ccoComm* comm, size_t size, ccoMemType type, void** outPtr) nogil
-    int ccoMemIsUncached(ccoComm* comm, void* ptr) nogil
+    int ccoMemIsUncached(ccoComm* comm, const void* ptr, cbool* uncached) nogil
     int ccoWindowUncached() nogil
     int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** outPtr) nogil
     int ccoMemFree(ccoComm* comm, void* ptr) nogil
