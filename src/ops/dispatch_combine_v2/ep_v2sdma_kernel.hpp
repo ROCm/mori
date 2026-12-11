@@ -223,15 +223,15 @@ using Poster = ::mori::cco::ccoSdmaPoster;
 constexpr uint64_t kCopyBytes = ::mori::cco::CCO_SDMA_COPY_BYTES;
 constexpr uint64_t kFenceBytes = ::mori::cco::CCO_SDMA_FENCE_BYTES;
 constexpr uint64_t kNopBytes = ::mori::cco::CCO_SDMA_NOP_BYTES;
-// A 64-bit trigger: high dword by WRITE, then low dword by FENCE, written once every earlier
+// A 64-bit trigger: high dword by CONST_FILL, then low dword by FENCE, written once every earlier
 // operation on the queue has completed. A poller seeing new-high/old-low never matches: an epoch's
-// low half changes every round.
-constexpr uint64_t kTriggerBytes = ::mori::cco::CCO_SDMA_WRITE32_BYTES + kFenceBytes;
+// low half changes every round. No WRITE_LINEAR (see cco.hpp).
+constexpr uint64_t kTriggerBytes = ::mori::cco::CCO_SDMA_FILL_BYTES + kFenceBytes;
 __device__ __forceinline__ void PlaceTrigger(uint32_t* ring, uint64_t at, void* dst,
                                              uint64_t value) {
-  ::mori::cco::ccoSdma::placeWrite32(ring, at, static_cast<uint8_t*>(dst) + sizeof(uint32_t),
-                                     static_cast<uint32_t>(value >> 32));
-  ::mori::cco::ccoSdma::placeFence(ring, at + ::mori::cco::CCO_SDMA_WRITE32_BYTES, dst,
+  ::mori::cco::ccoSdma::placeFill32(ring, at, static_cast<uint8_t*>(dst) + sizeof(uint32_t),
+                                    static_cast<uint32_t>(value >> 32));
+  ::mori::cco::ccoSdma::placeFence(ring, at + ::mori::cco::CCO_SDMA_FILL_BYTES, dst,
                                    static_cast<uint32_t>(value));
 }
 
@@ -1082,7 +1082,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");  // the staged field rows and base past L2
     size_t dst = 0, src = 0, bytes = 0;
     // Lane 0: the base, staged in this rank's place slot for p, into p's base slot for this rank
-    // (a COPY with the fields: a WRITE64 ahead of the FENCE costs a remote write's latency).
+    // (a COPY with the fields: an immediate ahead of the FENCE costs a remote write's latency).
     // Lanes 1..4: index, weight, scale, source-token rows, staging -> p's packed output.
     if (!self && laneId == 0 && sent > 0) {
       dst = EpInterNodeOffset(wordRegion, v2sdma::ReserveBaseSlot(config, myPe));

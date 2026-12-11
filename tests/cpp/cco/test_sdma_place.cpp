@@ -20,10 +20,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// ccoSdma placement and ccoSdmaPoster, rank 0 toward peer 1 (gfx9: WRITE and FENCE packets).
+// ccoSdma placement and ccoSdmaPoster, rank 0 toward peer 1 (gfx9: CONST_FILL and FENCE packets).
 //   runs:   each case places one run through a poster on an idle queue; the ring between
 //           committedWptr before and after must parse into known packets, two or more.
-//   data:   the copies, WRITE32/WRITE64 values and FENCE values land at peer 1.
+//   data:   the copies, CONST_FILL values (a dword, and a 64-bit word as two) and FENCE values
+//           land at peer 1.
 //   shared: several waves post COPY+FENCE runs through their own posters on one queue while
 //           another wave puts on it, past the ring end; every copy and the last FENCE of each
 //           wave land.
@@ -37,19 +38,19 @@ static const size_t BUF = 8ULL << 20;
 using namespace mori::cco;
 
 enum Case : int {
-  kCopyHalves,      // a lone COPY as two
-  kFenceNop,        // a lone FENCE with a NOP behind it
-  kCopyWriteFence,  // COPY, WRITE32, FENCE
-  kWrite64Fence,    // WRITE64, FENCE
+  kCopyHalves,     // a lone COPY as two
+  kFenceNop,       // a lone FENCE with a NOP behind it
+  kCopyFillFence,  // COPY, CONST_FILL, FENCE
+  kFill64Fence,    // two CONST_FILLs (a 64-bit word), FENCE
   kNumCases
 };
-static const char* kNames[kNumCases] = {"copy-halves", "fence+nop", "copy+write32+fence",
-                                        "write64+fence"};
+static const char* kNames[kNumCases] = {"copy-halves", "fence+nop", "copy+fill+fence",
+                                        "fill64+fence"};
 
 // Flag words at peer 1 (u32 index into the flag window).
-constexpr int kFlagWrite32 = 0, kFlagWrite64 = 2, kFlagFence = 4;  // fences: 4 + case
-constexpr uint32_t kWrite32 = 0x5a5a1234u, kFence = 0x0f0f0f0fu;
-constexpr uint64_t kWrite64 = 0x1122334455667788ull;
+constexpr int kFlagFill32 = 0, kFlagFill64 = 2, kFlagFence = 4;  // fences: 4 + case
+constexpr uint32_t kFill32 = 0x5a5a1234u, kFence = 0x0f0f0f0fu;
+constexpr uint64_t kFill64 = 0x1122334455667788ull;
 // Copy destinations per case, and the shared test's slots.
 constexpr size_t kCaseBytes = 64 * 1024;
 constexpr size_t kSharedBase = 1 << 20;
@@ -69,7 +70,7 @@ __device__ uint32_t PacketBytes(uint32_t h, uint32_t next) {
   if (op == 0) return 4;  // NOP
   if (op == CCO_SDMA_OP_COPY) return sizeof(CCO_SDMA_PKT_COPY_LINEAR);
   if (op == CCO_SDMA_OP_FENCE) return sizeof(CCO_SDMA_PKT_FENCE);
-  if (op == CCO_SDMA_OP_WRITE) return 16 + 4 * ((next & 0x3fffff) + 1);  // count = N - 1
+  if (op == CCO_SDMA_OP_CONST_FILL) return sizeof(CCO_SDMA_PKT_CONST_FILL);
   return 0;
 }
 
@@ -96,18 +97,22 @@ __global__ void RunCase(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t flag, cc
       ccoSdma::placeFence(ring, at, ccoGetLsaPeerPtr(flag, 1, (kFlagFence + c) * 4), kFence);
       ccoSdma::placeNop(ring, at + CCO_SDMA_FENCE_BYTES);
       break;
-    case kCopyWriteFence:
-      at = p.reserve(CCO_SDMA_COPY_BYTES + CCO_SDMA_WRITE32_BYTES + CCO_SDMA_FENCE_BYTES, q);
+    case kCopyFillFence:
+      at = p.reserve(CCO_SDMA_COPY_BYTES + CCO_SDMA_FILL_BYTES + CCO_SDMA_FENCE_BYTES, q);
       ccoSdma::placeCopy(ring, at, dst, src, kCaseBytes);
-      ccoSdma::placeWrite32(ring, at + CCO_SDMA_COPY_BYTES,
-                            ccoGetLsaPeerPtr(flag, 1, kFlagWrite32 * 4), kWrite32);
-      ccoSdma::placeFence(ring, at + CCO_SDMA_COPY_BYTES + CCO_SDMA_WRITE32_BYTES,
+      ccoSdma::placeFill32(ring, at + CCO_SDMA_COPY_BYTES,
+                           ccoGetLsaPeerPtr(flag, 1, kFlagFill32 * 4), kFill32);
+      ccoSdma::placeFence(ring, at + CCO_SDMA_COPY_BYTES + CCO_SDMA_FILL_BYTES,
                           ccoGetLsaPeerPtr(flag, 1, (kFlagFence + c) * 4), kFence + 1);
       break;
-    case kWrite64Fence:
-      at = p.reserve(CCO_SDMA_WRITE64_BYTES + CCO_SDMA_FENCE_BYTES, q);
-      ccoSdma::placeWrite64(ring, at, ccoGetLsaPeerPtr(flag, 1, kFlagWrite64 * 4), kWrite64);
-      ccoSdma::placeFence(ring, at + CCO_SDMA_WRITE64_BYTES,
+    case kFill64Fence:
+      at = p.reserve(2 * CCO_SDMA_FILL_BYTES + CCO_SDMA_FENCE_BYTES, q);
+      ccoSdma::placeFill32(ring, at, ccoGetLsaPeerPtr(flag, 1, kFlagFill64 * 4),
+                           static_cast<uint32_t>(kFill64));
+      ccoSdma::placeFill32(ring, at + CCO_SDMA_FILL_BYTES,
+                           ccoGetLsaPeerPtr(flag, 1, (kFlagFill64 + 1) * 4),
+                           static_cast<uint32_t>(kFill64 >> 32));
+      ccoSdma::placeFence(ring, at + 2 * CCO_SDMA_FILL_BYTES,
                           ccoGetLsaPeerPtr(flag, 1, (kFlagFence + c) * 4), kFence + 2);
       break;
   }
@@ -245,18 +250,18 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
           }
       };
       check("copy-halves", kCopyHalves * kCaseBytes, kCaseBytes);
-      check("copy+write32+fence", kCopyWriteFence * kCaseBytes, kCaseBytes);
+      check("copy+fill+fence", kCopyFillFence * kCaseBytes, kCaseBytes);
       check("shared", kSharedBase, (kWaves * kRuns + kPutRounds) * kSlot);
       uint32_t words[32];
       HIP_CHECK(hipMemcpy(words, f, sizeof(words), hipMemcpyDeviceToHost));
-      uint64_t w64 = words[kFlagWrite64] | (uint64_t(words[kFlagWrite64 + 1]) << 32);
+      uint64_t w64 = words[kFlagFill64] | (uint64_t(words[kFlagFill64 + 1]) << 32);
       const uint32_t* fence = words + kFlagFence;  // one word per case
-      const bool imm = words[kFlagWrite32] == kWrite32 && w64 == kWrite64 &&
-                       fence[kFenceNop] == kFence && fence[kCopyWriteFence] == kFence + 1 &&
-                       fence[kWrite64Fence] == kFence + 2;
+      const bool imm = words[kFlagFill32] == kFill32 && w64 == kFill64 &&
+                       fence[kFenceNop] == kFence && fence[kCopyFillFence] == kFence + 1 &&
+                       fence[kFill64Fence] == kFence + 2;
       fails += !imm;
-      printf("[rank 1] write32=%#x write64=%#lx fences=%#x/%#x/%#x %s\n", words[kFlagWrite32], w64,
-             fence[kFenceNop], fence[kCopyWriteFence], fence[kWrite64Fence], imm ? "PASS" : "FAIL");
+      printf("[rank 1] fill32=%#x fill64=%#lx fences=%#x/%#x/%#x %s\n", words[kFlagFill32], w64,
+             fence[kFenceNop], fence[kCopyFillFence], fence[kFill64Fence], imm ? "PASS" : "FAIL");
       for (int w = 0; w < kWaves; w++) {
         if (words[16 + w] != static_cast<uint32_t>(kRuns)) {
           printf("[rank 1] shared: wave %d fence %u, want %d\n", w, words[16 + w], kRuns);

@@ -1186,7 +1186,7 @@ typedef uint64_t HSAuint64;
 namespace mori {
 namespace cco {
 
-// ── from sdma_pkt_struct.h — only the two packets cco posts ──
+// ── from sdma_pkt_struct.h — only the packets cco posts ──
 const unsigned int CCO_SDMA_OP_COPY = 1;
 const unsigned int CCO_SDMA_OP_POLL_REGMEM = 8;
 const unsigned int CCO_SDMA_OP_ATOMIC = 10;
@@ -1196,9 +1196,8 @@ const unsigned int CCO_SDMA_OP_ATOMIC = 10;
 // CONST_FILL at fillsize 2 (fillsize 0 repeats the dword's low byte). Rings of 4 MiB and up do
 // not stop (2 MiB and less do): a path that needs WRITE_LINEAR raises CCO_SDMA_QUEUE_SIZE and
 // anvil::SDMA_QUEUE_SIZE together to 4 MiB, at 4 MiB of VRAM per queue.
-const unsigned int CCO_SDMA_OP_WRITE = 2;
 const unsigned int CCO_SDMA_OP_FENCE = 5;
-const unsigned int CCO_SDMA_SUBOP_WRITE_LINEAR = 0;
+const unsigned int CCO_SDMA_OP_CONST_FILL = 11;
 
 const unsigned int CCO_SDMA_SUBOP_COPY_LINEAR = 0;
 const unsigned int CCO_SDMA_ATOMIC_ADD64 = 47;
@@ -1510,40 +1509,36 @@ static_assert(sizeof(CCO_SDMA_PKT_COPY_BROADCAST) == 9 * sizeof(uint32_t),
               "SDMA copy-broadcast packet must be exactly 9 dwords");
 
 // Immediate writes: the value rides in the packet, so nothing has to be in memory before the
-// doorbell. gfx9 layouts (sdma_pkt_struct.h SDMA_PKT_WRITE_UNTILED / SDMA_PKT_FENCE); not
-// validated on gfx12.5.
+// doorbell. gfx9 layouts (sdma_pkt_struct.h SDMA_PKT_CONSTANT_FILL / SDMA_PKT_FENCE); not
+// validated on gfx12.5. No WRITE_LINEAR: on MI355X (SDMA FW 12) one that ends just below a 2^32
+// multiple of the ring pointer, with the doorbell past it, stops the engine until a GPU reset.
 //
-// WRITE_LINEAR with N data dwords at a dword-aligned dst. count is N - 1, as the amdgpu driver's
-// SDMA ring test (one dword, COUNT(0)) and PTE writes (ndw - 1) use it.
-template <unsigned int N>
-struct CCO_SDMA_PKT_WRITE_IMM {
+// CONST_FILL of count + 1 bytes at a dword-aligned dst. fillsize 2 repeats the 32-bit DATA (0
+// would repeat its low byte); one dword is count 3.
+typedef struct CCO_SDMA_PKT_CONST_FILL_TAG {
   union {
     struct {
       unsigned int op : 8;
       unsigned int sub_op : 8;
-      unsigned int reserved_0 : 16;
+      unsigned int sw : 2;
+      unsigned int reserved_0 : 12;
+      unsigned int fillsize : 2;
     };
     unsigned int DW_0_DATA;
   } HEADER_UNION;
   unsigned int DST_ADDR_LO;
   unsigned int DST_ADDR_HI;
+  unsigned int DATA;
   union {
     struct {
       unsigned int count : 22;
-      unsigned int reserved_0 : 2;
-      unsigned int sw : 2;
-      unsigned int reserved_1 : 6;
+      unsigned int reserved_0 : 10;
     };
-    unsigned int DW_3_DATA;
+    unsigned int DW_4_DATA;
   } COUNT_UNION;
-  unsigned int DATA[N];
-};
-using CCO_SDMA_PKT_WRITE32 = CCO_SDMA_PKT_WRITE_IMM<1>;
-using CCO_SDMA_PKT_WRITE64 = CCO_SDMA_PKT_WRITE_IMM<2>;
-static_assert(sizeof(CCO_SDMA_PKT_WRITE32) == 5 * sizeof(uint32_t),
-              "SDMA write-linear (1 dword) packet must be exactly 5 dwords");
-static_assert(sizeof(CCO_SDMA_PKT_WRITE64) == 6 * sizeof(uint32_t),
-              "SDMA write-linear (2 dwords) packet must be exactly 6 dwords");
+} CCO_SDMA_PKT_CONST_FILL;
+static_assert(sizeof(CCO_SDMA_PKT_CONST_FILL) == 5 * sizeof(uint32_t),
+              "SDMA const-fill packet must be exactly 5 dwords");
 
 // FENCE: a 32-bit immediate at a dword-aligned addr, written once the queue's earlier operations
 // have completed (the amdgpu driver's job-completion packet). Header is op only: SDMA 4.x
@@ -2083,20 +2078,18 @@ inline __device__ void ccoSdmaWriteBroadcast(uint32_t* queueBuf, uint64_t at, vo
   ccoSdmaWritePacket(queueBuf, at, pkt);
 }
 
-constexpr uint64_t CCO_SDMA_WRITE32_BYTES = sizeof(CCO_SDMA_PKT_WRITE32);
-constexpr uint64_t CCO_SDMA_WRITE64_BYTES = sizeof(CCO_SDMA_PKT_WRITE64);
+constexpr uint64_t CCO_SDMA_FILL_BYTES = sizeof(CCO_SDMA_PKT_CONST_FILL);
 constexpr uint64_t CCO_SDMA_FENCE_BYTES = sizeof(CCO_SDMA_PKT_FENCE);
 
-template <unsigned int N>
-inline __device__ void ccoSdmaWriteImm(uint32_t* queueBuf, uint64_t at, void* dstPtr,
-                                       const uint32_t (&data)[N]) {
-  CCO_SDMA_PKT_WRITE_IMM<N> pkt = {};
-  pkt.HEADER_UNION.op = CCO_SDMA_OP_WRITE;
-  pkt.HEADER_UNION.sub_op = CCO_SDMA_SUBOP_WRITE_LINEAR;
+inline __device__ void ccoSdmaWriteFill32(uint32_t* queueBuf, uint64_t at, void* dstPtr,
+                                          uint32_t value) {
+  CCO_SDMA_PKT_CONST_FILL pkt = {};
+  pkt.HEADER_UNION.op = CCO_SDMA_OP_CONST_FILL;
+  pkt.HEADER_UNION.fillsize = 2;
   pkt.DST_ADDR_LO = (uint32_t)(uintptr_t)dstPtr;
   pkt.DST_ADDR_HI = (uint32_t)((uintptr_t)dstPtr >> 32);
-  pkt.COUNT_UNION.count = N - 1;
-  for (unsigned int i = 0; i < N; ++i) pkt.DATA[i] = data[i];
+  pkt.DATA = value;
+  pkt.COUNT_UNION.count = sizeof(uint32_t) - 1;
   ccoSdmaWritePacket(queueBuf, at, pkt);
 }
 
@@ -3203,19 +3196,13 @@ struct ccoSdma {
     h.submitPacket(base, end);
   }
   // Immediate packets for the same reserved range; any lane, `dst` dword aligned, gfx9 only.
-  //   placeWrite32/64: WRITE_LINEAR of `value` (CCO_SDMA_WRITE32/64_BYTES); executed in ring
-  //                    order like a COPY, but nothing waits for earlier writes to complete.
-  //   placeFence:      FENCE of the 32-bit `value` (CCO_SDMA_FENCE_BYTES); written only once
-  //                    the queue's earlier operations have completed.
-  __device__ static inline void placeWrite32(uint32_t* ring, uint64_t at, void* dst,
-                                             uint32_t value) {
-    const uint32_t data[1] = {value};
-    ccoSdmaWriteImm(ring, at, dst, data);
-  }
-  __device__ static inline void placeWrite64(uint32_t* ring, uint64_t at, void* dst,
-                                             uint64_t value) {
-    const uint32_t data[2] = {static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32)};
-    ccoSdmaWriteImm(ring, at, dst, data);
+  //   placeFill32: CONST_FILL of the 32-bit `value` (CCO_SDMA_FILL_BYTES); executed in ring
+  //                order like a COPY, but nothing waits for earlier writes to complete.
+  //   placeFence:  FENCE of the 32-bit `value` (CCO_SDMA_FENCE_BYTES); written only once
+  //                the queue's earlier operations have completed.
+  __device__ static inline void placeFill32(uint32_t* ring, uint64_t at, void* dst,
+                                            uint32_t value) {
+    ccoSdmaWriteFill32(ring, at, dst, value);
   }
   __device__ static inline void placeFence(uint32_t* ring, uint64_t at, void* dst, uint32_t value) {
     ccoSdmaWriteFence(ring, at, dst, value);
