@@ -1,101 +1,52 @@
 # Code owners of MoRI. See GOVERNANCE.md. Keep this file and MAINTAINERS.md the same.
-# The last matching pattern wins, so a module line lists its maintainers and then the
-# core maintainers (@jhchouuu @TianDi101 @QizhouZhang97).
+# A module line lists its maintainers and then the core maintainers (@jhchouuu @TianDi101).
+# The last matching pattern wins. A folder that holds the code of two modules is at the
+# end and lists the owners of both. Paths with no line here belong to the core maintainers.
 
 # Core maintainers own each path that no line below claims.
-*                           @jhchouuu @QizhouZhang97 @TianDi101
-
-# EP
-/src/ops/                   @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
-/include/mori/ops/          @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
-/python/mori/ops/           @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
-/tests/cpp/ops/             @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
-/tests/python/ops/          @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
-/examples/ops/              @jhchouuu @zhangfei829 @QizhouZhang97 @TianDi101
-
-# SHMEM
-/src/shmem/                 @jhchouuu @QizhouZhang97 @TianDi101
-/include/mori/shmem/        @jhchouuu @QizhouZhang97 @TianDi101
-/python/mori/shmem/         @jhchouuu @QizhouZhang97 @TianDi101
-/tests/python/shmem/        @jhchouuu @QizhouZhang97 @TianDi101
-/benchmark/shmem/           @jhchouuu @QizhouZhang97 @TianDi101
-/examples/shmem/            @jhchouuu @QizhouZhang97 @TianDi101
-
-# IO
-/src/io/                    @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
-/include/mori/io/           @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
-/python/mori/io/            @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
-/tests/cpp/io/              @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
-/tests/python/io/           @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
-/examples/io/               @maning00 @isytwu @jhchouuu @QizhouZhang97 @TianDi101
-
-# UMBP
-/src/umbp/                  @TianDi101 @isytwu @jhchouuu @QizhouZhang97
-/python/mori/umbp/          @TianDi101 @isytwu @jhchouuu @QizhouZhang97
-/python/mori/umbp_l1/       @TianDi101 @isytwu @jhchouuu @QizhouZhang97
-/tests/cpp/umbp/            @TianDi101 @isytwu @jhchouuu @QizhouZhang97
-/tests/python/umbp/         @TianDi101 @isytwu @jhchouuu @QizhouZhang97
-/examples/umbp/             @TianDi101 @isytwu @jhchouuu @QizhouZhang97
-
-# JIT
-/src/jit/                   @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
-/include/mori/jit/          @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
-/python/mori/jit/           @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
-/python/mori/ir/            @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
-/tests/cpp/jit/             @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
-/tests/python/jit/          @jhchouuu @zhangfei829 @kawhil-amd @QizhouZhang97 @TianDi101
-
-# Application (bootstrap, topology, transport)
-/src/application/           @jhchouuu @QizhouZhang97 @TianDi101
-/include/mori/application/  @jhchouuu @QizhouZhang97 @TianDi101
-/tests/cpp/application/     @jhchouuu @QizhouZhang97 @TianDi101
-/examples/application/      @jhchouuu @QizhouZhang97 @TianDi101
+*                         @jhchouuu @TianDi101
 
 # Build, CI and tools
-/.github/                   @jhchouuu @QizhouZhang97 @TianDi101
-/cmake/                     @jhchouuu @QizhouZhang97 @TianDi101
-/docker/                    @jhchouuu @QizhouZhang97 @TianDi101
-/tools/                     @jhchouuu @QizhouZhang97 @TianDi101
-/CMakeLists.txt             @jhchouuu @QizhouZhang97 @TianDi101
-/setup.py                   @jhchouuu @QizhouZhang97 @TianDi101
-/pyproject.toml             @jhchouuu @QizhouZhang97 @TianDi101
-/MANIFEST.in                @jhchouuu @QizhouZhang97 @TianDi101
+/.github/                 @QizhouZhang97 @jhchouuu @TianDi101
+/cmake/                   @QizhouZhang97 @jhchouuu @TianDi101
+/docker/                  @QizhouZhang97 @jhchouuu @TianDi101
+/tools/                   @QizhouZhang97 @jhchouuu @TianDi101
+/CMakeLists.txt           @QizhouZhang97 @jhchouuu @TianDi101
+/setup.py                 @QizhouZhang97 @jhchouuu @TianDi101
+/pyproject.toml           @QizhouZhang97 @jhchouuu @TianDi101
+/MANIFEST.in              @QizhouZhang97 @jhchouuu @TianDi101
 
-# Documentation
-/docs/                      @jhchouuu @TianDi101 @QizhouZhang97
-/README.md                  @jhchouuu @TianDi101 @QizhouZhang97
+# SHMEM
+**/shmem/                 @QizhouZhang97 @jhchouuu @TianDi101
 
-# CCO, collectives and fused ops
-# This section is last on purpose: it claims paths inside python/mori/ops, python/mori/ir,
-# tools and docs, and the last matching pattern wins.
-/src/cco/                   @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/include/mori/cco/          @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/python/mori/cco/           @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/src/collective/            @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/include/mori/collective/   @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/python/mori/ccl/           @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/tests/cpp/cco/             @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/tests/cpp/collective/      @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/tests/cpp/proxy/           @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/tests/python/cco/          @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/tests/python/ccl/          @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/benchmark/cco/             @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/examples/cco/              @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/examples/collective/       @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/python/mori/ops/gemm_ar/   @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/python/mori/ops/gemm_ag/   @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/python/mori/ops/gemm_a2a/  @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/python/mori/ops/ag_gemm/   @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/python/mori/ops/a2a_gemm/  @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/python/mori/ir/flydsl/     @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/python/mori/ir/triton/cco/ @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/tools/*cco*                @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/docs/cco-*.md              @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/docs/fused-*.md            @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/docs/MORI-CCO-*.md         @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
-/docs/assets/fused-*        @jhchouuu @yangyuhuiling @QizhouZhang97 @TianDi101
+# IO
+**/io/                    @maning00 @isytwu @jhchouuu @TianDi101
+**/ras/                   @maning00 @isytwu @jhchouuu @TianDi101
+
+# CCL
+**/ccl/                   @jhchouuu @TianDi101
+**/collective/            @jhchouuu @TianDi101
+
+# UMBP
+**/umbp/                  @isytwu @maning00 @jhchouuu @TianDi101
+**/umbp_l1/               @isytwu @maning00 @jhchouuu @TianDi101
+**/metrics/               @isytwu @maning00 @jhchouuu @TianDi101
+
+# EP
+**/ops/                   @zhangfei829 @kawhil-amd @jhchouuu @TianDi101
+**/kiwi/                  @zhangfei829 @kawhil-amd @jhchouuu @TianDi101
+/python/mori/jax/         @zhangfei829 @kawhil-amd @jhchouuu @TianDi101
+
+# CCO and fused ops
+**/cco/                   @yangyuhuiling @kawhil-amd @jhchouuu @TianDi101
+**/allocator/             @yangyuhuiling @kawhil-amd @jhchouuu @TianDi101
+/tests/cpp/proxy/         @yangyuhuiling @kawhil-amd @jhchouuu @TianDi101
+
+# Folders that hold the code of two modules.
+/python/mori/ops/         @zhangfei829 @kawhil-amd @yangyuhuiling @jhchouuu @TianDi101
+/python/mori/ir/          @QizhouZhang97 @yangyuhuiling @kawhil-amd @jhchouuu @TianDi101
 
 # Governance: core maintainers only.
-/GOVERNANCE.md              @jhchouuu @QizhouZhang97 @TianDi101
-/MAINTAINERS.md             @jhchouuu @QizhouZhang97 @TianDi101
-/.github/CODEOWNERS         @jhchouuu @QizhouZhang97 @TianDi101
+/GOVERNANCE.md            @jhchouuu @TianDi101
+/MAINTAINERS.md           @jhchouuu @TianDi101
+/.github/CODEOWNERS       @jhchouuu @TianDi101

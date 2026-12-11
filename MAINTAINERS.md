@@ -4,46 +4,40 @@ The roles and the rules are in [GOVERNANCE.md](GOVERNANCE.md). Keep this file an
 [.github/CODEOWNERS](.github/CODEOWNERS) the same: a change to one is a change to
 the other.
 
-## Lead core maintainers
-
-- [@jhchouuu](https://github.com/jhchouuu)
-- [@TianDi101](https://github.com/TianDi101)
-
 ## Core maintainers
 
-The lead core maintainers, and:
+Both core maintainers are lead core maintainers.
 
-- [@QizhouZhang97](https://github.com/QizhouZhang97)
+- [@jhchouuu](https://github.com/jhchouuu) (lead)
+- [@TianDi101](https://github.com/TianDi101) (lead)
 
-Core maintainers also own each path that no module below claims, for example
-`src/kiwi`, `src/ras`, `src/metrics`, `src/pybind`, and `src/allocator`.
+Core maintainers own each path that no module below claims. Examples are `docs`,
+`README.md`, `src/pybind`, `src/application`, `src/jit`, and the profiler code.
 
 ## Module maintainers
 
-| Module | Directories | Maintainers |
+The modules are the components that [README.md](README.md) lists. A module owns
+every folder with its name, in any directory: `src/io`, `include/mori/io`,
+`python/mori/io`, `tests/cpp/io`, `examples/io`, and so on.
+
+| Module | Folders | Maintainers |
 |---|---|---|
-| EP (dispatch and combine) | `src/ops`, `include/mori/ops`, `python/mori/ops` | [@jhchouuu](https://github.com/jhchouuu), [@zhangfei829](https://github.com/zhangfei829) |
-| SHMEM | `src/shmem`, `include/mori/shmem`, `python/mori/shmem` | [@jhchouuu](https://github.com/jhchouuu), [@QizhouZhang97](https://github.com/QizhouZhang97) |
-| IO | `src/io`, `include/mori/io`, `python/mori/io` | [@maning00](https://github.com/maning00), [@isytwu](https://github.com/isytwu) |
-| UMBP | `src/umbp`, `python/mori/umbp`, `python/mori/umbp_l1` | [@TianDi101](https://github.com/TianDi101), [@isytwu](https://github.com/isytwu) |
-| JIT | `src/jit`, `include/mori/jit`, `python/mori/jit`, `python/mori/ir` | [@jhchouuu](https://github.com/jhchouuu), [@zhangfei829](https://github.com/zhangfei829), [@kawhil-amd](https://github.com/kawhil-amd), [@QizhouZhang97](https://github.com/QizhouZhang97) |
-| Application (bootstrap, topology, transport) | `src/application`, `include/mori/application` | [@jhchouuu](https://github.com/jhchouuu), [@QizhouZhang97](https://github.com/QizhouZhang97) |
-| Build, CI and tools | `.github`, `cmake`, `docker`, `tools`, `CMakeLists.txt`, `setup.py`, `pyproject.toml`, `MANIFEST.in` | [@jhchouuu](https://github.com/jhchouuu), [@QizhouZhang97](https://github.com/QizhouZhang97) |
-| Documentation | `docs`, `README.md` | [@jhchouuu](https://github.com/jhchouuu), [@TianDi101](https://github.com/TianDi101) |
-| CCO, collectives and fused ops | `src/cco`, `include/mori/cco`, `python/mori/cco`, `src/collective`, `include/mori/collective`, `python/mori/ccl` | [@jhchouuu](https://github.com/jhchouuu), [@yangyuhuiling](https://github.com/yangyuhuiling) |
+| MORI-EP | `ops`, `kiwi`, `python/mori/jax` | [@zhangfei829](https://github.com/zhangfei829), [@kawhil-amd](https://github.com/kawhil-amd) |
+| MORI-IO | `io`, `ras` | [@maning00](https://github.com/maning00), [@isytwu](https://github.com/isytwu) |
+| MORI-CCL | `collective`, `ccl` | None. The core maintainers. |
+| MORI-UMBP | `umbp`, `umbp_l1`, `metrics` | [@isytwu](https://github.com/isytwu), [@maning00](https://github.com/maning00) |
+| MORI-SHMEM | `shmem` | [@QizhouZhang97](https://github.com/QizhouZhang97) |
+| MORI-CCO and MORI-FUSED | `cco`, `allocator`, `tests/cpp/proxy` | [@yangyuhuiling](https://github.com/yangyuhuiling), [@kawhil-amd](https://github.com/kawhil-amd) |
+| Build, CI and tools | `.github`, `cmake`, `docker`, `tools`, `CMakeLists.txt`, `setup.py`, `pyproject.toml`, `MANIFEST.in` | [@QizhouZhang97](https://github.com/QizhouZhang97) |
 
-Each module also owns its tests (`tests/cpp/<module>`, `tests/python/<module>`),
-its `benchmark/<module>`, and its `examples/<module>`, if they exist.
+MORI-FUSED has no folder of its own. Its code is in `python/mori/ops` (the fused
+GEMM ops), `python/mori/ir/flydsl`, and `tests/python/cco`, so CCO and FUSED have
+the same maintainers.
 
-CCO also owns these paths, which are inside the directories of other modules:
+Two folders hold the code of two modules. The owners of both modules own them:
 
-- the fused GEMM and collective ops: `python/mori/ops/gemm_ar`, `gemm_ag`,
-  `gemm_a2a`, `ag_gemm`, and `a2a_gemm`;
-- `python/mori/ir/flydsl` and `python/mori/ir/triton/cco`;
-- `examples/collective` and `tests/cpp/proxy`;
-- the CCO documents: `docs/cco-*.md`, `docs/fused-*.md`, `docs/MORI-CCO-*.md`,
-  and `docs/assets/fused-*`;
-- the CCO scripts in `tools`: `tools/*cco*`.
+- `python/mori/ops`: MORI-EP, and the fused GEMM ops and `sdma_allgather` of MORI-CCO.
+- `python/mori/ir`: MORI-SHMEM, and `flydsl` and `triton/cco` of MORI-CCO.
 
 [.github/CODEOWNERS](.github/CODEOWNERS) is the exact list of paths.
 

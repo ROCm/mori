@@ -45,8 +45,8 @@ A person can hold more than one role.
 
 ## Modules
 
-A module is a set of directories in this repository. The module names and their
-directories are in [MAINTAINERS.md](MAINTAINERS.md). The same directories are in
+A module is a component that `README.md` lists, for example MORI-EP or MORI-IO.
+The folders of each module are in [MAINTAINERS.md](MAINTAINERS.md) and in
 [.github/CODEOWNERS](.github/CODEOWNERS). Core maintainers own each path that no
 module claims.
 
