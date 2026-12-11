@@ -1,5 +1,6 @@
 # Code owners of MoRI. See GOVERNANCE.md. Keep this file and MAINTAINERS.md the same.
-# A module line lists its maintainers and then the core maintainers (@jhchouuu @TianDi101).
+# A module line lists its maintainers and then the core maintainers (@jhchouuu @TianDi101),
+# except that @jhchouuu is not on the IO, UMBP and CCL lines.
 # The last matching pattern wins. A folder that holds the code of two modules is at the
 # end and lists the owners of both. Paths with no line here belong to the core maintainers.
 
@@ -20,17 +21,17 @@
 **/shmem/                 @QizhouZhang97 @jhchouuu @TianDi101
 
 # IO
-**/io/                    @maning00 @isytwu @jhchouuu @TianDi101
-**/ras/                   @maning00 @isytwu @jhchouuu @TianDi101
+**/io/                    @maning00 @isytwu @TianDi101
+**/ras/                   @maning00 @isytwu @TianDi101
 
 # CCL
-**/ccl/                   @zhangfei829 @wuyl1 @jhchouuu @TianDi101
-**/collective/            @zhangfei829 @wuyl1 @jhchouuu @TianDi101
+**/ccl/                   @zhangfei829 @wuyl1 @TianDi101
+**/collective/            @zhangfei829 @wuyl1 @TianDi101
 
 # UMBP
-**/umbp/                  @isytwu @maning00 @wuyl1 @jhchouuu @TianDi101
-**/umbp_l1/               @isytwu @maning00 @wuyl1 @jhchouuu @TianDi101
-**/metrics/               @isytwu @maning00 @wuyl1 @jhchouuu @TianDi101
+**/umbp/                  @isytwu @maning00 @wuyl1 @TianDi101
+**/umbp_l1/               @isytwu @maning00 @wuyl1 @TianDi101
+**/metrics/               @isytwu @maning00 @wuyl1 @TianDi101
 
 # EP
 **/ops/                   @zhangfei829 @kawhil-amd @jhchouuu @TianDi101

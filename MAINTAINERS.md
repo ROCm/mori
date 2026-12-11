@@ -14,6 +14,10 @@ Both core maintainers are lead core maintainers.
 Core maintainers own each path that no module below claims. Examples are `docs`,
 `README.md`, `src/pybind`, `src/application`, `src/jit`, and the profiler code.
 
+`CODEOWNERS` does not list [@jhchouuu](https://github.com/jhchouuu) on the folders of
+MORI-IO, MORI-UMBP and MORI-CCL. The module maintainers and
+[@TianDi101](https://github.com/TianDi101) own these folders.
+
 ## Module maintainers
 
 The modules are the components that [README.md](README.md) lists. A module owns
