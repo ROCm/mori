@@ -2774,18 +2774,27 @@ struct ccoSdma {
   __device__ inline void put2d(int peer, ccoWindow_t dstWin, size_t dstOffset, uint32_t dstPitch,
                                ccoWindow_t srcWin, size_t srcOffset, uint32_t srcPitch,
                                uint32_t widthBytes, uint32_t height, int queueId = 0) {
+    put2dPtr<Coop, localSignal, remoteSignal, optFlags>(
+        peer, ccoGetLsaPeerPtr(dstWin, peer, dstOffset), dstPitch,
+        ccoGetLocalPtr(srcWin, srcOffset), srcPitch, widthBytes, height, queueId);
+  }
+
+  // put2dPtr: put2d() on addresses the caller already resolved, as putPtr is to
+  // put(). `dst` must be in `peer`'s memory as mapped here, `src` local. Neither
+  // is checked. Unlike put2d's window wrapper, remoteSignal is reachable here,
+  // so a push can bump the peer's signal slot for (my lsa rank, queueId).
+  template <typename Coop = ccoCoopThread, bool localSignal = false, bool remoteSignal = false,
+            uint32_t optFlags = ccoSdmaOptFlagsDefault>
+  __device__ inline void put2dPtr(int peer, void* dst, uint32_t dstPitch, void* src,
+                                  uint32_t srcPitch, uint32_t widthBytes, uint32_t height,
+                                  int queueId = 0) {
     static_assert(std::is_same_v<Coop, ccoCoopThread> || std::is_same_v<Coop, ccoCoopWarp> ||
                       std::is_same_v<Coop, ccoCoopBlock>,
-                  "ccoSdma::put2d supports ccoCoopThread, ccoCoopWarp, or ccoCoopBlock");
+                  "ccoSdma::put2d/put2dPtr supports ccoCoopThread, ccoCoopWarp, or ccoCoopBlock");
     static_assert((optFlags & ~static_cast<uint32_t>(ccoSdmaOptFlagsAggregate)) == 0,
-                  "ccoSdma::put2d: only ccoSdmaOptFlagsAggregate is supported");
+                  "ccoSdma::put2d/put2dPtr: only ccoSdmaOptFlagsAggregate is supported");
     const ccoSdmaContext& s = comm.sdma;
-    const ccoSdmaRect rect{ccoGetLocalPtr(srcWin, srcOffset),
-                           ccoGetLsaPeerPtr(dstWin, peer, dstOffset),
-                           srcPitch,
-                           dstPitch,
-                           widthBytes,
-                           height};
+    const ccoSdmaRect rect{src, dst, srcPitch, dstPitch, widthBytes, height};
     ccoSdmaDispatchPut2D<Coop, localSignal, remoteSignal, optFlags>(
         s, peer, s.sdmaNumQueue, rect, queueId, static_cast<uint32_t>(comm.lsaRank));
   }
@@ -2796,18 +2805,25 @@ struct ccoSdma {
   __device__ inline void get2d(int peer, ccoWindow_t dstWin, size_t dstOffset, uint32_t dstPitch,
                                ccoWindow_t srcWin, size_t srcOffset, uint32_t srcPitch,
                                uint32_t widthBytes, uint32_t height, int queueId = 0) {
+    get2dPtr<Coop, localSignal, remoteSignal, optFlags>(
+        peer, ccoGetLocalPtr(dstWin, dstOffset), dstPitch,
+        ccoGetLsaPeerPtr(srcWin, peer, srcOffset), srcPitch, widthBytes, height, queueId);
+  }
+
+  // get2dPtr: get2d() on resolved addresses, the mirror of put2dPtr: `dst`
+  // local, `src` in `peer`'s memory as mapped here. Unchecked the same way.
+  template <typename Coop = ccoCoopThread, bool localSignal = false, bool remoteSignal = false,
+            uint32_t optFlags = ccoSdmaOptFlagsDefault>
+  __device__ inline void get2dPtr(int peer, void* dst, uint32_t dstPitch, void* src,
+                                  uint32_t srcPitch, uint32_t widthBytes, uint32_t height,
+                                  int queueId = 0) {
     static_assert(std::is_same_v<Coop, ccoCoopThread> || std::is_same_v<Coop, ccoCoopWarp> ||
                       std::is_same_v<Coop, ccoCoopBlock>,
-                  "ccoSdma::get2d supports ccoCoopThread, ccoCoopWarp, or ccoCoopBlock");
+                  "ccoSdma::get2d/get2dPtr supports ccoCoopThread, ccoCoopWarp, or ccoCoopBlock");
     static_assert((optFlags & ~static_cast<uint32_t>(ccoSdmaOptFlagsAggregate)) == 0,
-                  "ccoSdma::get2d: only ccoSdmaOptFlagsAggregate is supported");
+                  "ccoSdma::get2d/get2dPtr: only ccoSdmaOptFlagsAggregate is supported");
     const ccoSdmaContext& s = comm.sdma;
-    const ccoSdmaRect rect{ccoGetLsaPeerPtr(srcWin, peer, srcOffset),
-                           ccoGetLocalPtr(dstWin, dstOffset),
-                           srcPitch,
-                           dstPitch,
-                           widthBytes,
-                           height};
+    const ccoSdmaRect rect{src, dst, srcPitch, dstPitch, widthBytes, height};
     ccoSdmaDispatchPut2D<Coop, localSignal, remoteSignal, optFlags>(
         s, peer, s.sdmaNumQueue, rect, queueId, static_cast<uint32_t>(comm.lsaRank));
   }

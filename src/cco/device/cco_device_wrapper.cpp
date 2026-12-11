@@ -381,6 +381,35 @@ CCO_DEF_SDMA_PTR(get, getPtr, warp, ccoCoopWarp)
 CCO_DEF_SDMA_PTR(get, getPtr, block, ccoCoopBlock)
 #undef CCO_DEF_SDMA_PTR
 
+// ── SDMA 2D put/get on resolved addresses: cco_sdma_{put,get}2d_ptr__<coop> ──
+// ccoSdma::put2dPtr / get2dPtr, `flags` as for cco_sdma_{put,get}_ptr__<coop>.
+// The 2D post takes only the AGGREGATE opt bit; SIGNAL_PER_COPY and SAME_QUEUE
+// trap. dP/sP are row pitches in bytes, w (bytes) x h (rows) the rect.
+#define CCO_DEF_SDMA_2D_PTR(OP, CPP_OP, TAG, COOP)                                                \
+  CCO_DEV int cco_sdma_##OP##2d_ptr__##TAG(uint64_t dc, int peer, uint64_t dst, int dP,           \
+                                           uint64_t src, int sP, int w, int h, int qid,           \
+                                           int flags) {                                           \
+    if (flags & (ccoSdmaOptFlagsSignalPerCopy | kSdmaFlagSameQueue)) __builtin_trap();            \
+    Sdma sdma{*AsDevComm(dc)};                                                                    \
+    void* d = reinterpret_cast<void*>(dst);                                                       \
+    void* s = reinterpret_cast<void*>(src);                                                       \
+    SdmaWithFlags<COOP>(flags, [&](auto local, auto remote, auto opt, auto) {                     \
+      if constexpr ((decltype(opt)::value & ccoSdmaOptFlagsSignalPerCopy) == 0) {                 \
+        sdma.CPP_OP<COOP, decltype(local)::value, decltype(remote)::value, decltype(opt)::value>( \
+            peer, d, static_cast<uint32_t>(dP), s, static_cast<uint32_t>(sP),                     \
+            static_cast<uint32_t>(w), static_cast<uint32_t>(h), qid);                             \
+      }                                                                                           \
+    });                                                                                           \
+    return 0;                                                                                     \
+  }
+CCO_DEF_SDMA_2D_PTR(put, put2dPtr, thread, ccoCoopThread)
+CCO_DEF_SDMA_2D_PTR(put, put2dPtr, warp, ccoCoopWarp)
+CCO_DEF_SDMA_2D_PTR(put, put2dPtr, block, ccoCoopBlock)
+CCO_DEF_SDMA_2D_PTR(get, get2dPtr, thread, ccoCoopThread)
+CCO_DEF_SDMA_2D_PTR(get, get2dPtr, warp, ccoCoopWarp)
+CCO_DEF_SDMA_2D_PTR(get, get2dPtr, block, ccoCoopBlock)
+#undef CCO_DEF_SDMA_2D_PTR
+
 // Poll our signal counter for (src lsa rank, qid) until it reaches `expected`
 // (ccoSdma::waitSignal; returns at once for an out-of-range qid).
 CCO_DEV int cco_sdma_wait_signal(uint64_t dc, int src, int qid, uint64_t expected) {

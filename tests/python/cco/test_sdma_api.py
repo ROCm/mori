@@ -896,6 +896,118 @@ def _worker_put2d(rank, world_size, uid_path, coop_name, results_path):
         f.write(err or "")
 
 
+def _worker_2d_ptr_signals(rank, world_size, uid_path, coop_name, results_path):
+    """put2d_ptr with a remote signal and get2d_ptr with a local one, consumed by
+    wait_signal. The window put2d has no remote signal; put2d_ptr is how a push
+    tells the receiver its rect has landed. Both slots are read back whole."""
+    err = None
+    try:
+        mods = _worker_imports()
+        flyc, fx, Int64, cco = mods["flyc"], mods["fx"], mods["Int64"], mods["cco"]
+        sync, fill, zero, read = mods["sync"], mods["fill"], mods["zero"], mods["read"]
+        u32 = mods["ctypes"].c_uint32
+        CCODevCommRequirements = mods["CCODevCommRequirements"]
+        GDA_CONNECTION_NONE = mods["GDA_CONNECTION_NONE"]
+
+        comm = _init_comm(rank, world_size, uid_path)
+
+        # src: S_ROWS x S_COLS u32; each dst slot: D_ROWS x D_COLS u32.
+        S_ROWS, S_COLS, D_ROWS, D_COLS = 80, 32, 80, 48
+        SY, SX, DY, DX, H, W = 3, 5, 2, 7, 64, 16  # rect origin/extent, u32 units
+        s_pitch, d_pitch = S_COLS * 4, D_COLS * 4
+        slot_bytes = D_ROWS * d_pitch
+        # Window layout: [ send | put2d_ptr recv | get2d_ptr recv ]
+        send_off = 0
+        put_off = S_ROWS * s_pitch
+        get_off = put_off + slot_bytes
+        win_bytes = get_off + slot_bytes
+
+        mem = comm.alloc_mem(win_bytes)
+        win = comm.register_window(mem.ptr, mem.size)
+        zero(win.local_ptr, win_bytes)
+
+        def val(r, row, col):
+            return r * 100000 + row * 100 + col + 1
+
+        fill(
+            win.local_ptr + send_off,
+            [val(rank, y, x) for y in range(S_ROWS) for x in range(S_COLS)],
+            u32,
+        )
+
+        reqs = CCODevCommRequirements()
+        reqs.gda_connection_type = GDA_CONNECTION_NONE
+        reqs.gda_signal_count = 0
+        reqs.gda_counter_count = 0
+        reqs.sdma_queue_count = 8
+        dc = comm.create_dev_comm(reqs)
+
+        me, peer = rank, 1 - rank
+        src0 = send_off + (SY * S_COLS + SX) * 4
+        rect0 = (DY * D_COLS + DX) * 4
+
+        @flyc.kernel(known_block_size=[THREADS, 1, 1])
+        def ptr2d_kernel(dev_comm: Int64, w: Int64):
+            sdma = cco.DevComm(dev_comm).sdma()
+            window = cco.Window(w)
+            if fx.thread_idx.x == 0:
+                sdma.put2d_ptr(
+                    peer,
+                    window.lsa_ptr(peer, put_off + rect0),
+                    d_pitch,
+                    window.lsa_ptr(me, src0),
+                    s_pitch,
+                    W * 4,
+                    H,
+                    0,
+                    remote_signal=True,
+                )
+                sdma.get2d_ptr(
+                    peer,
+                    window.lsa_ptr(me, get_off + rect0),
+                    d_pitch,
+                    window.lsa_ptr(peer, src0),
+                    s_pitch,
+                    W * 4,
+                    H,
+                    0,
+                    local_signal=True,
+                )
+                # Ours: the get2d_ptr. The peer's: its put2d_ptr.
+                sdma.wait_signal(me, 0, 1)
+                sdma.wait_signal(peer, 0, 1)
+                sdma.quiet_queue(peer, 0)
+
+        @flyc.jit
+        def run(dev_comm: Int64, w: Int64, stream=fx.Stream(None)):
+            ptr2d_kernel(dev_comm, w).launch(
+                grid=(1, 1, 1), block=[THREADS, 1, 1], stream=stream
+            )
+
+        comm.barrier()
+        run(dc.ptr, win.handle)
+        sync()
+
+        # No barrier before the reads: the signals alone must order them.
+        for off, what in ((put_off, "put2d_ptr"), (get_off, "get2d_ptr")):
+            got = read(win.local_ptr + off, D_ROWS * D_COLS, u32)
+            for y in range(D_ROWS):
+                for x in range(D_COLS):
+                    inside = DY <= y < DY + H and DX <= x < DX + W
+                    exp = val(peer, SY + y - DY, SX + x - DX) if inside else 0
+                    if got[y * D_COLS + x] != exp:
+                        raise AssertionError(
+                            f"rank {me} {what} ({y},{x})="
+                            f"{got[y * D_COLS + x]} expected {exp}"
+                        )
+        comm.barrier()
+        comm.destroy()
+    except Exception:
+        err = traceback.format_exc()
+    with open(results_path % rank, "w") as f:
+        f.write(err or "")
+
+
 def _worker_post_wait_mem(rank, world_size, uid_path, coop_name, results_path):
     """post_wait_mem parks a queue on a local flag: the put posted behind it must
     not move until the host raises the flag, and must all arrive afterwards.
@@ -1854,6 +1966,11 @@ def test_sdma_put_aggregate():
 def test_sdma_put2d(coop_name, world_size):
     """put2d moves exactly the rect; THREAD batches 64 one-row rects in one run."""
     _run(_worker_put2d, world_size=world_size, coop_name=coop_name)
+
+
+def test_sdma_2d_ptr_signals():
+    """put2d_ptr / get2d_ptr, their signals ordering the host reads."""
+    _run(_worker_2d_ptr_signals, world_size=2, coop_name="THREAD")
 
 
 @pytest.mark.parametrize("coop_name", ["THREAD", "WARP"])

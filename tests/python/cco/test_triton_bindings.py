@@ -236,7 +236,7 @@ def test_gda_doorbell_symbols_are_registered_per_mode():
 
 
 def test_all_cco_device_symbols_are_exported_to_triton():
-    assert len(CCO_DEVICE_FUNCTIONS) == 171
+    assert len(CCO_DEVICE_FUNCTIONS) == 177
     assert set(CCO_DEVICE_FUNCTIONS).issubset(cco.__all__)
     for name in CCO_DEVICE_FUNCTIONS:
         assert callable(getattr(cco, name))
