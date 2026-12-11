@@ -50,7 +50,8 @@ class CompositeTransferEngine::FanOutHandle final : public TransferHandle {
 
   explicit FanOutHandle(CompositeTransferEngine* owner) : owner_(owner) {}
 
-  void Add(std::unique_ptr<TransferHandle> handle, std::vector<Charge> charges) {
+  void Add(std::unique_ptr<TransferHandle> handle, std::vector<Charge> charges,
+           std::chrono::steady_clock::time_point submitted_at) {
     if (handle == nullptr) {
       // Nothing posted: the caller fails these tags, and so do the metrics.
       for (auto& c : charges) {
@@ -58,7 +59,7 @@ class CompositeTransferEngine::FanOutHandle final : public TransferHandle {
       }
       return;
     }
-    handles_.push_back({std::move(handle), std::move(charges)});
+    handles_.push_back({std::move(handle), std::move(charges), submitted_at});
   }
   void AddFailure(TransferFailure f) { failures_.push_back(std::move(f)); }
   bool Empty() const { return handles_.empty() && failures_.empty(); }
@@ -74,11 +75,10 @@ class CompositeTransferEngine::FanOutHandle final : public TransferHandle {
     // leave live statuses behind.
     for (auto& entry : handles_) {
       std::vector<TransferFailure> mine;
-      const auto start = std::chrono::steady_clock::now();
       entry.handle->Wait(&mine);
       const uint64_t nanos =
           static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    std::chrono::steady_clock::now() - start)
+                                    std::chrono::steady_clock::now() - entry.submitted_at)
                                     .count());
 
       // One TransferFailure per failed plan (see TransferHandle::Wait), so the
@@ -108,6 +108,7 @@ class CompositeTransferEngine::FanOutHandle final : public TransferHandle {
   struct Entry {
     std::unique_ptr<TransferHandle> handle;
     std::vector<Charge> charges;
+    std::chrono::steady_clock::time_point submitted_at;
   };
 
   CompositeTransferEngine* owner_ = nullptr;
@@ -311,13 +312,17 @@ std::unique_ptr<TransferHandle> CompositeTransferEngine::Submit(std::vector<Tran
       live.push_back(c);
     }
 
+    // In-flight time starts here, not at Wait: HbmCopyEngine, LocalCopyEngine,
+    // GdsEngine and PosixEngine move every byte inside Submit, so timing Wait
+    // alone would charge them ~0 s and inflate achieved bandwidth.
+    const auto submitted_at = std::chrono::steady_clock::now();
     auto sub = engine->Submit(std::move(engine_plans));
     if (sub != nullptr) {
-      handle->Add(std::move(sub), std::move(live));
+      handle->Add(std::move(sub), std::move(live), submitted_at);
       continue;
     }
     // Submit posted nothing: the caller will never get a completion for these.
-    handle->Add(nullptr, std::move(live));
+    handle->Add(nullptr, std::move(live), submitted_at);
     TransferFailure f;
     f.message = std::string(engine->Name()) + " submitted nothing";
     f.tags = std::move(tags);
