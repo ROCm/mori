@@ -36,13 +36,15 @@ Symbol tags (must match the wrapper):
   * data path (``put`` / ``put_value`` / ``get``): ``(ThreadMode, Coop)`` tag —
     ``it`` indep+thread, ``iw`` indep+warp, ``ib`` indep+block, ``at`` aggr+thread
     (aggregate is only valid with thread coop).
-  * ``signal`` / ``wait_signal`` / ``flush_async`` / ``wait``: coop-only tag
-    ``thread`` / ``warp`` / ``block``; ``flush`` / ``flush_peer``: ``warp`` / ``block``.
+  * ``signal`` / ``wait_signal`` / ``wait_counter`` / ``flush_async`` / ``wait``:
+    coop-only tag ``thread`` / ``warp`` / ``block``; ``flush`` / ``flush_peer`` /
+    ``counter``: ``warp`` / ``block``.
   * ``put`` / ``put_value`` / ``signal`` also carry a signal-op tag
-    ``none`` / ``inc`` / ``add`` (``signal`` has no ``none``).
+    ``none`` / ``inc`` / ``add`` / ``wadd`` (``signal`` has no ``none``); args per
+    ``GDA_SIGNAL_ARGS``.
   * the handle's doorbell mode ends the data-path tag (``__deferred`` /
-    ``__caller_ordered``) and the flush tag (``__caller_ordered``); see
-    ``GDA_DOORBELL_TAG``.
+    ``__caller_ordered``) and the flush / counter tag (``__caller_ordered``);
+    see ``GDA_DOORBELL_TAG``.
 """
 
 from mori.cco.device.ops import (
@@ -83,12 +85,10 @@ def _by_tag(family):
 PUT = _by_tag("gda_put")  # "<tc>__<sig><doorbell>"
 PUT_VALUE = _by_tag("gda_put_value")
 GET = _by_tag("gda_get")  # "<tc><doorbell>"
-SIGNAL = {
-    f"{c}__{s}": _binding(f"gda_signal_{c}_{s}")
-    for c in COOP_TAGS
-    for s in ("inc", "add")
-}
+SIGNAL = _by_tag("gda_signal")  # "<coop>__<sig>"
 WAIT_SIGNAL = {c: _binding(f"gda_wait_signal_{c}") for c in COOP_TAGS}
+COUNTER = _by_tag("gda_counter")  # "<coop><flush doorbell>"
+WAIT_COUNTER = {c: _binding(f"gda_wait_counter_{c}") for c in COOP_TAGS}
 FLUSH = _by_tag("gda_flush")  # "<coop><flush doorbell>"
 FLUSH_PEER = _by_tag("gda_flush_peer")
 FLUSH_ASYNC = _by_tag("gda_flush_async")
@@ -153,3 +153,8 @@ cco_devcomm_lsa_size = _binding("devcomm_lsa_size")
 
 cco_gda_read_signal = _binding("gda_read_signal")
 cco_gda_reset_signal = _binding("gda_reset_signal")
+cco_gda_read_counter = _binding("gda_read_counter")
+cco_gda_reset_counter = _binding("gda_reset_counter")
+cco_gda_rank = _binding("gda_rank")
+cco_gda_n_ranks = _binding("gda_n_ranks")
+cco_gda_world_peer = _binding("gda_world_peer")

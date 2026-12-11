@@ -222,7 +222,7 @@ def test_triton_gda_namespace_picks_its_doorbell_symbol(mode, op):
 def test_gda_doorbell_symbols_are_registered_per_mode():
     by_symbol = CCO_DEVICE_FUNCTIONS_BY_SYMBOL
     data = ("gda_put", "gda_put_value", "gda_get")
-    flush = ("gda_flush", "gda_flush_peer", "gda_flush_async")
+    flush = ("gda_flush", "gda_flush_peer", "gda_flush_async", "gda_counter")
     for name, meta in CCO_DEVICE_FUNCTIONS.items():
         if meta["family"] not in data + flush:
             continue
@@ -232,11 +232,13 @@ def test_gda_doorbell_symbols_are_registered_per_mode():
         for mode, tag in tags.items():
             moded = by_symbol[meta["symbol"] + tag][0]
             assert moded == name + tag[1:], (mode, moded)
-    assert not any(s.endswith("__deferred") for s in by_symbol if "flush" in s)
+    assert not any(
+        s.endswith("__deferred") for s in by_symbol if "flush" in s or "counter" in s
+    )
 
 
 def test_all_cco_device_symbols_are_exported_to_triton():
-    assert len(CCO_DEVICE_FUNCTIONS) == 177
+    assert len(CCO_DEVICE_FUNCTIONS) == 216
     assert set(CCO_DEVICE_FUNCTIONS).issubset(cco.__all__)
     for name in CCO_DEVICE_FUNCTIONS:
         assert callable(getattr(cco, name))
@@ -383,7 +385,9 @@ def test_flydsl_and_triton_share_the_same_scalar_abi():
         assert extern._ret == meta["ret"]
 
 
-def test_flydsl_gda_doorbell_picks_symbols(monkeypatch):
+@pytest.fixture
+def fake_gda(monkeypatch):
+    """Gda's methods on plain attributes, recording every extern call; no trace."""
     pytest.importorskip("flydsl")
     from mori.cco.device.flydsl import _internal, handles
 
@@ -394,17 +398,24 @@ def test_flydsl_gda_doorbell_picks_symbols(monkeypatch):
         lambda self, *args: called.append((self._symbol, args)) or 0,
     )
 
-    class FakeGda:  # Gda's methods on plain attributes; no trace needed
+    class FakeGda:
         dev_comm, ctx = 1, 0
 
         def __init__(self, doorbell):
             self.doorbell = doorbell
 
-    for name in ("_ctx", "_db", "put", "put_value", "get", "signal"):
-        setattr(FakeGda, name, getattr(handles.Gda, name))
-    for name in ("flush", "flush_peer", "flush_async"):
-        setattr(FakeGda, name, getattr(handles.Gda, name))
+    for name, member in vars(handles.Gda).items():
+        if not name.startswith("__") and (
+            callable(member) or isinstance(member, property)
+        ):
+            setattr(FakeGda, name, member)
+    return FakeGda, called
 
+
+def test_flydsl_gda_doorbell_picks_symbols(fake_gda):
+    from mori.cco.device.flydsl import handles
+
+    FakeGda, called = fake_gda
     team = handles.Team.GDA
     for mode, tag in GDA_DOORBELL_TAG.items():
         called.clear()
@@ -433,6 +444,72 @@ def test_flydsl_gda_doorbell_picks_symbols(monkeypatch):
             gda.signal(1)
     with pytest.raises(ValueError, match="doorbell must be"):
         handles.DevComm.gda(None, 0, doorbell=3)
+
+
+def test_flydsl_gda_window_add_counters_width_and_team(fake_gda):
+    from mori.cco.device.flydsl import handles
+
+    FakeGda, called = fake_gda
+    wadd, warp = handles.SignalOp.WINDOW_ADD, handles.CoopScope.WARP
+    gda = FakeGda(GdaDoorbell.DEFERRED)
+    gda.put(
+        1, 10, 0, 11, 0, 64, signal_op=wadd, signal_win=12, signal_off=8, signal_val=3
+    )
+    gda.put_value(1, 10, 0, 7, signal_op=wadd, signal_win=12, signal_off=16, coop=warp)
+    gda.signal(1, signal_op=wadd, signal_win=12, signal_off=24, signal_val=5, coop=warp)
+    assert called == [
+        ("cco_gda_put__it__wadd__deferred", (1, 0, 1, 10, 0, 11, 0, 64, 12, 8, 3, 0)),
+        ("cco_gda_put_value__iw__wadd__deferred", (1, 0, 1, 10, 0, 7, 12, 16, 0, 0)),
+        ("cco_gda_signal__warp__wadd", (1, 0, 1, 12, 24, 5, 0)),
+    ]
+    with pytest.raises(ValueError, match="requires signal_win"):
+        gda.put(1, 10, 0, 11, 0, 64, signal_op=wadd)
+    with pytest.raises(ValueError, match="8-byte aligned"):
+        gda.put(1, 10, 0, 11, 0, 64, signal_op=wadd, signal_win=12, signal_off=4)
+    with pytest.raises(ValueError, match="WINDOW_ADD only"):
+        gda.put(1, 10, 0, 11, 0, 64, signal_op=handles.SignalOp.INC, signal_win=12)
+
+    # put_value's width rides in the flags word, next to the team; 8 is 0.
+    called.clear()
+    for width in (1, 2, 4, 8):
+        gda.put_value(1, 10, 0, 7, value_bytes=width, team=handles.Team.GDA)
+    assert [args[-1] for _, args in called] == [
+        GdaFlags.TEAM_GDA | (width % 8) << GdaFlags.VALUE_BYTES_SHIFT
+        for width in (1, 2, 4, 8)
+    ]
+    for width in (0, 9, True):
+        with pytest.raises(ValueError, match="value_bytes must be 1 to 8"):
+            gda.put_value(1, 10, 0, 7, value_bytes=width)
+
+    # counter() flushes, so its symbol follows the flush doorbell tag.
+    for mode, tag in GDA_FLUSH_DOORBELL_TAG.items():
+        called.clear()
+        gda = FakeGda(mode)
+        gda.counter(3)
+        gda.counter(3, coop=handles.CoopScope.BLOCK, ctx=2)
+        assert called == [
+            (f"cco_gda_counter__warp{tag}", (1, 0, 3)),
+            (f"cco_gda_counter__block{tag}", (1, 2, 3)),
+        ]
+    with pytest.raises(ValueError, match="counter\\(\\) needs coop"):
+        gda.counter(3, coop=handles.CoopScope.THREAD)
+
+    called.clear()
+    gda.wait_counter(3, 2, coop=warp)
+    gda.read_counter(3)
+    gda.reset_counter(3)
+    _ = gda.rank, gda.n_ranks
+    gda.world_peer(1)
+    gda.world_peer(1, team=handles.Team.WORLD)
+    assert called == [
+        ("cco_gda_wait_counter__warp", (1, 0, 3, 2, 56)),
+        ("cco_gda_read_counter", (1, 0, 3, 56)),
+        ("cco_gda_reset_counter", (1, 0, 3)),
+        ("cco_gda_rank", (1,)),
+        ("cco_gda_n_ranks", (1,)),
+        ("cco_gda_world_peer", (1, 1, GdaFlags.TEAM_GDA)),
+        ("cco_gda_world_peer", (1, 1, 0)),
+    ]
 
 
 def test_cco_bitcode_is_shared_and_the_nic_picks_the_parameters(monkeypatch, tmp_path):

@@ -47,13 +47,15 @@
 //   only valid with thread coop (static_assert in cco_scale_out.hpp):
 //     it = independent+thread   iw = independent+warp
 //     ib = independent+block    at = aggregate+thread
-//   signal/wait_signal/flush_async/wait — coop-only tag: thread / warp / block;
-//   flush/flush_peer — warp / block.
-//   put/put_value/signal also carry a remote-action tag: none / inc / add.
+//   signal/wait_signal/wait_counter/flush_async/wait — coop-only tag: thread /
+//   warp / block; flush/flush_peer/counter — warp / block.
+//   put/put_value/signal also carry a remote-action tag: none / inc / add / wadd
+//   (signal has no none).
 //   The handle's doorbell mode is a name suffix too: put/put_value/get take ""
-//   (Immediate) / __deferred / __caller_ordered; flush/flush_peer/flush_async ""
-//   / __caller_ordered. GDA put/put_value/get/signal/flush_peer/flush_async take
-//   a trailing `flags` word for the team only (GdaWithTeam).
+//   (Immediate) / __deferred / __caller_ordered; flush/flush_peer/flush_async/
+//   counter "" / __caller_ordered. GDA put/put_value/get/signal/flush_peer/
+//   flush_async/world_peer take a trailing `flags` word: the team (GdaWithTeam)
+//   and, for put_value, the value's width (GdaValueBytes).
 //   SDMA put/get on resolved addresses — coop tag only; their other axes ride
 //   in a `flags` argument (SdmaWithFlags). Either `flags` constant-folds once
 //   the wrapper is inlined.
@@ -85,6 +87,7 @@ inline __device__ const ccoDevComm* AsDevComm(uint64_t h) {
 }
 inline __device__ ccoWindow_t AsWindow(uint64_t h) { return reinterpret_cast<ccoWindow_t>(h); }
 inline __device__ ccoGdaSignal_t AsSig(int id) { return static_cast<ccoGdaSignal_t>(id); }
+inline __device__ ccoGdaCounter_t AsCounter(int id) { return static_cast<ccoGdaCounter_t>(id); }
 
 // A template argument chosen from `flags` by GdaWithTeam / SdmaWithFlags below.
 template <typename T, T v>
@@ -120,14 +123,21 @@ inline __device__ __attribute__((always_inline)) void WithGda(uint64_t dc, int c
 // A lambda handed to WithGda: inlined with it, so the provider switch folds in the caller.
 #define CCO_GDA_FN(gda) [&](auto& gda) __attribute__((always_inline))
 
-// Remote-action constructors, keyed by the signal-op tag (sid/sv are the
-// signal-id / signal-value parameters present in each wrapper signature).
+// Remote-action constructors, keyed by the signal-op tag, and the signal
+// parameters that tag puts in a wrapper signature (CCO_SIGP_<tag>): a slot id
+// and a value, or for wadd a window, a window-relative offset and a value.
 #define CCO_RA_none \
   ccoGda_NoSignal {}
 #define CCO_RA_inc \
   ccoGda_SignalInc { AsSig(sid) }
 #define CCO_RA_add \
   ccoGda_SignalAdd { AsSig(sid), sv }
+#define CCO_RA_wadd \
+  ccoGda_WindowSignalAdd { AsWindow(gW), gO, sv }
+#define CCO_SIGP_none int sid, uint64_t sv
+#define CCO_SIGP_inc int sid, uint64_t sv
+#define CCO_SIGP_add int sid, uint64_t sv
+#define CCO_SIGP_wadd uint64_t gW, uint64_t gO, uint64_t sv
 
 // Valid (tag, ThreadMode, Coop) combos for the data path.
 #define CCO_TC_LIST(X)                          \
@@ -570,14 +580,18 @@ CCO_DEV int cco_devcomm_lsa_size(uint64_t dc) { return AsDevComm(dc)->lsaSize; }
 
 // ── GDA `flags` ──
 // The GDA data path, signal and per-peer completion take a trailing `flags` word
-// carrying only the team `peer` is numbered in; the doorbell mode is in the
-// symbol name. Mirrored by GdaFlags in ops.py. The wrappers are inlined into the
-// caller's kernel, so a compile-time constant `flags` folds the dispatch to one
-// instantiation. Any other bit traps.
+// carrying the team `peer` is numbered in and, for put_value, the value's width;
+// the doorbell mode is in the symbol name. Mirrored by GdaFlags in ops.py. The
+// wrappers are inlined into the caller's kernel, so a compile-time constant
+// `flags` folds the dispatch to one instantiation. Any other bit traps.
 namespace {
 // Bit 8 selects CCO_TEAM_GDA (peer is an index in the GDA team -- the node index
 // on a RAIL connection) over CCO_TEAM_WORLD.
 constexpr int kGdaFlagTeamGda = 1 << 8;
+// Bits 12-15, put_value only: how many low bytes of the value to write, 1 to 8
+// (C++'s putValue<T>); 0 is 8.
+constexpr int kGdaFlagValueBytesShift = 12;
+constexpr int kGdaFlagValueBytesMask = 0xF << kGdaFlagValueBytesShift;
 
 // Calls fn(team), a std::integral_constant, for the team `flags` names.
 template <typename Fn>
@@ -588,6 +602,12 @@ inline __device__ void GdaWithTeam(int flags, Fn&& fn) {
   } else {
     fn(Const<ccoTeamMode, CCO_TEAM_WORLD>{});
   }
+}
+
+// put_value's width in bytes, from `flags`; 0 is 8.
+inline __device__ size_t GdaValueBytes(int flags) {
+  const int bytes = (flags & kGdaFlagValueBytesMask) >> kGdaFlagValueBytesShift;
+  return bytes ? bytes : 8;
 }
 
 // A flushAsync request in one scalar: qpIdx in the high half, postIdx (a 32-bit
@@ -618,7 +638,7 @@ inline __device__ ccoGdaRequest_t UnpackRequest(uint64_t packed) {
 #define CCO_DEF_PUT(TAG, TM, COOP, SIG, DB, MODE)                                                \
   CCO_DEV int cco_gda_put__##TAG##__##SIG##DB(uint64_t dc, int ctx, int peer, uint64_t dW,       \
                                               uint64_t dO, uint64_t sW, uint64_t sO, uint64_t n, \
-                                              int sid, uint64_t sv, int flags) {                 \
+                                              CCO_SIGP_##SIG, int flags) {                       \
     WithGda<MODE>(                                                                               \
         dc, ctx, CCO_GDA_FN(gda) {                                                               \
           GdaWithTeam(flags, [&](auto team) {                                                    \
@@ -631,7 +651,8 @@ inline __device__ ccoGdaRequest_t UnpackRequest(uint64_t packed) {
 #define CCO_DEF_PUT_SIGS(TAG, TM, COOP)               \
   CCO_DOORBELL_LIST(CCO_DEF_PUT, TAG, TM, COOP, none) \
   CCO_DOORBELL_LIST(CCO_DEF_PUT, TAG, TM, COOP, inc)  \
-  CCO_DOORBELL_LIST(CCO_DEF_PUT, TAG, TM, COOP, add)
+  CCO_DOORBELL_LIST(CCO_DEF_PUT, TAG, TM, COOP, add)  \
+  CCO_DOORBELL_LIST(CCO_DEF_PUT, TAG, TM, COOP, wadd)
 CCO_TC_LIST(CCO_DEF_PUT_SIGS)
 #undef CCO_DEF_PUT_SIGS
 #undef CCO_DEF_PUT
@@ -639,13 +660,14 @@ CCO_TC_LIST(CCO_DEF_PUT_SIGS)
 // ── GDA put_value: cco_gda_put_value__<tc>__<sig><doorbell> ──
 #define CCO_DEF_PUTV(TAG, TM, COOP, SIG, DB, MODE)                                               \
   CCO_DEV int cco_gda_put_value__##TAG##__##SIG##DB(uint64_t dc, int ctx, int peer, uint64_t dW, \
-                                                    uint64_t dO, uint64_t value, int sid,        \
-                                                    uint64_t sv, int flags) {                    \
+                                                    uint64_t dO, uint64_t value, CCO_SIGP_##SIG, \
+                                                    int flags) {                                 \
     WithGda<MODE>(                                                                               \
         dc, ctx, CCO_GDA_FN(gda) {                                                               \
-          GdaWithTeam(flags, [&](auto team) {                                                    \
+          GdaWithTeam(flags & ~kGdaFlagValueBytesMask, [&](auto team) {                          \
             gda.template putValue<decltype(team)::value, TM, uint64_t, decltype(CCO_RA_##SIG),   \
-                                  COOP>(peer, AsWindow(dW), dO, value, CCO_RA_##SIG, COOP{});    \
+                                  COOP>(peer, AsWindow(dW), dO, value, CCO_RA_##SIG, COOP{},     \
+                                        GdaValueBytes(flags));                                   \
           });                                                                                    \
         });                                                                                      \
     return 0;                                                                                    \
@@ -653,7 +675,8 @@ CCO_TC_LIST(CCO_DEF_PUT_SIGS)
 #define CCO_DEF_PUTV_SIGS(TAG, TM, COOP)               \
   CCO_DOORBELL_LIST(CCO_DEF_PUTV, TAG, TM, COOP, none) \
   CCO_DOORBELL_LIST(CCO_DEF_PUTV, TAG, TM, COOP, inc)  \
-  CCO_DOORBELL_LIST(CCO_DEF_PUTV, TAG, TM, COOP, add)
+  CCO_DOORBELL_LIST(CCO_DEF_PUTV, TAG, TM, COOP, add)  \
+  CCO_DOORBELL_LIST(CCO_DEF_PUTV, TAG, TM, COOP, wadd)
 CCO_TC_LIST(CCO_DEF_PUTV_SIGS)
 #undef CCO_DEF_PUTV_SIGS
 #undef CCO_DEF_PUTV
@@ -676,22 +699,23 @@ CCO_TC_LIST(CCO_DEF_GET_MODES)
 #undef CCO_DEF_GET_MODES
 #undef CCO_DEF_GET
 
-// ── GDA signal (inc/add only): cco_gda_signal__<coop>__<sig> ──
+// ── GDA signal (inc/add/wadd): cco_gda_signal__<coop>__<sig> ──
 // A signal always rings, so it has no doorbell suffix (Immediate handle).
-#define CCO_DEF_SIGNAL(TAG, COOP, SIG)                                                             \
-  CCO_DEV int cco_gda_signal__##TAG##__##SIG(uint64_t dc, int ctx, int peer, int sid, uint64_t sv, \
-                                             int flags) {                                          \
-    WithGda<ccoGdaDoorbellImmediate>(                                                              \
-        dc, ctx, CCO_GDA_FN(gda) {                                                                 \
-          GdaWithTeam(flags, [&](auto team) {                                                      \
-            gda.template signal<decltype(team)::value>(peer, CCO_RA_##SIG, COOP{});                \
-          });                                                                                      \
-        });                                                                                        \
-    return 0;                                                                                      \
+#define CCO_DEF_SIGNAL(TAG, COOP, SIG)                                                       \
+  CCO_DEV int cco_gda_signal__##TAG##__##SIG(uint64_t dc, int ctx, int peer, CCO_SIGP_##SIG, \
+                                             int flags) {                                    \
+    WithGda<ccoGdaDoorbellImmediate>(                                                        \
+        dc, ctx, CCO_GDA_FN(gda) {                                                           \
+          GdaWithTeam(flags, [&](auto team) {                                                \
+            gda.template signal<decltype(team)::value>(peer, CCO_RA_##SIG, COOP{});          \
+          });                                                                                \
+        });                                                                                  \
+    return 0;                                                                                \
   }
 #define CCO_DEF_SIGNAL_SIGS(TAG, COOP) \
   CCO_DEF_SIGNAL(TAG, COOP, inc)       \
-  CCO_DEF_SIGNAL(TAG, COOP, add)
+  CCO_DEF_SIGNAL(TAG, COOP, add)       \
+  CCO_DEF_SIGNAL(TAG, COOP, wadd)
 CCO_COOP_LIST(CCO_DEF_SIGNAL_SIGS)
 #undef CCO_DEF_SIGNAL_SIGS
 #undef CCO_DEF_SIGNAL
@@ -720,6 +744,55 @@ CCO_DEV int cco_gda_reset_signal(uint64_t dc, int ctx, int sigId) {
 CCO_COOP_LIST(CCO_DEF_WAIT)
 #undef CCO_DEF_WAIT
 
+// ── counter slot local ops (no template axis) ──
+CCO_DEV uint64_t cco_gda_read_counter(uint64_t dc, int ctx, int cid, int bits) {
+  uint64_t value = 0;
+  WithGda<ccoGdaDoorbellImmediate>(
+      dc, ctx, CCO_GDA_FN(gda) { value = gda.readCounter(AsCounter(cid), bits); });
+  return value;
+}
+
+CCO_DEV int cco_gda_reset_counter(uint64_t dc, int ctx, int cid) {
+  WithGda<ccoGdaDoorbellImmediate>(dc, ctx, CCO_GDA_FN(gda) { gda.resetCounter(AsCounter(cid)); });
+  return 0;
+}
+
+// ── GDA wait_counter: cco_gda_wait_counter__<coop> ──
+#define CCO_DEF_WAIT_COUNTER(TAG, COOP)                                                      \
+  CCO_DEV int cco_gda_wait_counter__##TAG(uint64_t dc, int ctx, int cid, uint64_t least,     \
+                                          int bits) {                                        \
+    WithGda<ccoGdaDoorbellImmediate>(                                                        \
+        dc, ctx, CCO_GDA_FN(gda) { gda.waitCounter(AsCounter(cid), least, COOP{}, bits); }); \
+    return 0;                                                                                \
+  }
+CCO_COOP_LIST(CCO_DEF_WAIT_COUNTER)
+#undef CCO_DEF_WAIT_COUNTER
+
+// ── GDA team queries: ccoGda::rank / nRanks / resolveWorldPeer ──
+CCO_DEV int cco_gda_rank(uint64_t dc) {
+  int rank = 0;
+  WithGda<ccoGdaDoorbellImmediate>(dc, 0, CCO_GDA_FN(gda) { rank = gda.rank; });
+  return rank;
+}
+
+CCO_DEV int cco_gda_n_ranks(uint64_t dc) {
+  int nRanks = 0;
+  WithGda<ccoGdaDoorbellImmediate>(dc, 0, CCO_GDA_FN(gda) { nRanks = gda.nRanks; });
+  return nRanks;
+}
+
+// `peer` as a world rank; `flags` names the team it is numbered in.
+CCO_DEV int cco_gda_world_peer(uint64_t dc, int peer, int flags) {
+  int world = -1;
+  WithGda<ccoGdaDoorbellImmediate>(
+      dc, 0, CCO_GDA_FN(gda) {
+        GdaWithTeam(flags, [&](auto team) {
+          world = gda.template resolveWorldPeer<decltype(team)::value>(peer);
+        });
+      });
+  return world;
+}
+
 // ── GDA completion (>= warp): cco_gda_flush__<coop><doorbell> /
 //    cco_gda_flush_peer__<coop><doorbell> ──
 // The __caller_ordered flushes release CallerOrdered posts; the plain ones serve
@@ -741,6 +814,17 @@ CCO_COOP_LIST(CCO_DEF_WAIT)
 CCO_FLUSH_DOORBELL_LIST(CCO_DEF_FLUSH, warp, ccoCoopWarp)
 CCO_FLUSH_DOORBELL_LIST(CCO_DEF_FLUSH, block, ccoCoopBlock)
 #undef CCO_DEF_FLUSH
+
+// ── GDA counter (>= warp): cco_gda_counter__<coop><doorbell>, doorbell suffix as for flush ──
+#define CCO_DEF_COUNTER(TAG, COOP, DB, MODE)                                                   \
+  CCO_DEV int cco_gda_counter__##TAG##DB(uint64_t dc, int ctx, int cid) {                      \
+    WithGda<MODE>(                                                                             \
+        dc, ctx, CCO_GDA_FN(gda) { gda.counter(ccoGda_CounterInc{AsCounter(cid)}, COOP{}); }); \
+    return 0;                                                                                  \
+  }
+CCO_FLUSH_DOORBELL_LIST(CCO_DEF_COUNTER, warp, ccoCoopWarp)
+CCO_FLUSH_DOORBELL_LIST(CCO_DEF_COUNTER, block, ccoCoopBlock)
+#undef CCO_DEF_COUNTER
 
 // ── GDA split completion: cco_gda_flush_async__<coop><doorbell> / cco_gda_wait__<coop> ──
 // flush_async rings `peer`'s QP up to its current reservation (deferred posts
