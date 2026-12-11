@@ -24,13 +24,13 @@
 **/ras/                   @maning00 @isytwu @jhchouuu @TianDi101
 
 # CCL
-**/ccl/                   @jhchouuu @TianDi101
-**/collective/            @jhchouuu @TianDi101
+**/ccl/                   @zhangfei829 @wuyl1 @jhchouuu @TianDi101
+**/collective/            @zhangfei829 @wuyl1 @jhchouuu @TianDi101
 
 # UMBP
-**/umbp/                  @isytwu @maning00 @jhchouuu @TianDi101
-**/umbp_l1/               @isytwu @maning00 @jhchouuu @TianDi101
-**/metrics/               @isytwu @maning00 @jhchouuu @TianDi101
+**/umbp/                  @isytwu @maning00 @wuyl1 @jhchouuu @TianDi101
+**/umbp_l1/               @isytwu @maning00 @wuyl1 @jhchouuu @TianDi101
+**/metrics/               @isytwu @maning00 @wuyl1 @jhchouuu @TianDi101
 
 # EP
 **/ops/                   @zhangfei829 @kawhil-amd @jhchouuu @TianDi101
