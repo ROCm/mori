@@ -45,10 +45,10 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
   (`cco_gda_put__iw__inc__deferred` = indep warp + signal-inc on a DEFERRED
   handle). These are compile-time constants (Python enums), so `handles.py`
   picks the symbol by name at trace time and the kernel emits **one direct call
-  to one instantiation**. The team rides in a constant `GdaFlags` word that
-  folds once the wrapper is inlined. Passing a runtime DSL value for any
-  axis is a `TypeError` (it can't select a symbol). `always_inline` (`CCO_DEV`)
-  then inlines the thin forwarder into the kernel.
+  to one instantiation**. The team, and put_value's width, ride in a constant
+  `GdaFlags` word that folds once the wrapper is inlined. Passing a runtime DSL
+  value for any axis is a `TypeError` (it can't select a symbol).
+  `always_inline` (`CCO_DEV`) then inlines the thin forwarder into the kernel.
 - **ThreadMode is selectable** (`ThreadMode.INDEPENDENT` / `AGGREGATE`); the
   data path carries it as part of its `(ThreadMode,Coop)` tag (`it/iw/ib/at`).
   `AGGREGATE` is only valid with `CoopScope.THREAD` (cco coalesces the warp's
@@ -76,7 +76,20 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
   `gda.put / put_value / get / signal / wait_signal / flush / flush_peer /
   flush_async / wait`. `team` (`Team.WORLD`, or `Team.GDA` for a peer numbered
   in the GDA team, i.e. the node index on a RAIL connection) rides in a
-  constant `GdaFlags` word.
+  constant `GdaFlags` word. `gda.rank` / `gda.n_ranks` are this rank's index in
+  that team and its size; `gda.world_peer(peer)` is a team peer's world rank.
+  - **Remote action** (`signal_op`) of put / put_value / signal: `INC` / `ADD`
+    add to the peer's signal slot `signal_id`, read there with `wait_signal` /
+    `read_signal`. `WINDOW_ADD` adds `signal_val` to the 8 bytes at `signal_off`
+    (8-byte aligned) in the peer's copy of `signal_win`, a window of the
+    caller's, which the peer polls itself. On a put it shares the put's
+    reservation and doorbell.
+  - **`put_value(..., value_bytes=n)`** writes the low `n` bytes (1 to 8,
+    default 8) of the value.
+  - **Counters** are local slots (`gda_counter_count` of them).
+    `gda.counter(id)` drains every GDA-team peer's QP on the context, as `flush`
+    does, then adds one to slot `id`; `wait_counter(id, least)` blocks until the
+    slot reaches `least`; `read_counter` / `reset_counter` read and zero it.
   - **Doorbell mode** belongs to the handle, `dc.gda(ctx,
     doorbell=GdaDoorbell.X)`, and is part of the symbol name. `IMMEDIATE`
     (default) posts ring for themselves. `DEFERRED` put / put_value / get post
