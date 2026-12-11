@@ -177,6 +177,7 @@ class AllocatedMemory(CCOResource):
 
     @property
     def uncached(self) -> bool:
+        """True if this allocation is uncached, False if cached (or size == 0)."""
         self._check_valid()
         if not self._ptr:
             return False
@@ -192,7 +193,7 @@ class AllocatedMemory(CCOResource):
 
 
 class RegisteredWindow(CCOResource):
-    """Window registered from a caller-allocated ``ccoMemAlloc`` pointer."""
+    """Window registered from a pointer allocated or imported by CCO."""
 
     def __init__(self, comm: Communicator, ptr: int, size: int) -> None:
         super().__init__(comm)
@@ -449,8 +450,10 @@ class Communicator:
     def alloc_mem(self, size: int, cached: bool | None = None) -> AllocatedMemory:
         """Allocate symmetric GPU memory, using the CCO default if cached is None.
 
-        True requests cached memory; False requests uncached memory when HIP
-        supports it. Use the same setting across ranks for symmetric memory.
+        True forces cached memory; False requests uncached memory (falling back
+        to cached on ROCm < 7.14 or if HIP rejects the type — check `.uncached`
+        for the actual result). Non-bool values raise TypeError. Use the same
+        setting across ranks for symmetric memory.
         """
         self._check_valid("alloc_mem")
         r = AllocatedMemory(self, size, cached=cached)
