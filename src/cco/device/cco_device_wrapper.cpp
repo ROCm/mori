@@ -384,7 +384,9 @@ CCO_DEF_SDMA_PTR(get, getPtr, block, ccoCoopBlock)
 // ── SDMA 2D put/get on resolved addresses: cco_sdma_{put,get}2d_ptr__<coop> ──
 // ccoSdma::put2dPtr / get2dPtr, `flags` as for cco_sdma_{put,get}_ptr__<coop>.
 // The 2D post takes only the AGGREGATE opt bit; SIGNAL_PER_COPY and SAME_QUEUE
-// trap. dP/sP are row pitches in bytes, w (bytes) x h (rows) the rect.
+// trap. dP/sP are row pitches in bytes, w (bytes) x h (rows) the rect. Unlike
+// cco_sdma_{put,get}2d__<tag>, which hard-code remoteSignal off, these take
+// REMOTE_SIGNAL, so a 2D push can tell the receiver its rect has landed.
 #define CCO_DEF_SDMA_2D_PTR(OP, CPP_OP, TAG, COOP)                                                \
   CCO_DEV int cco_sdma_##OP##2d_ptr__##TAG(uint64_t dc, int peer, uint64_t dst, int dP,           \
                                            uint64_t src, int sP, int w, int h, int qid,           \

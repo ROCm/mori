@@ -898,8 +898,8 @@ def _worker_put2d(rank, world_size, uid_path, coop_name, results_path):
 
 def _worker_2d_ptr_signals(rank, world_size, uid_path, coop_name, results_path):
     """put2d_ptr with a remote signal and get2d_ptr with a local one, consumed by
-    wait_signal. The window put2d has no remote signal; put2d_ptr is how a push
-    tells the receiver its rect has landed. Both slots are read back whole."""
+    wait_signal. The window put2d binding has no remote signal; put2d_ptr is how
+    a push tells the receiver its rect has landed. Both slots are read back whole."""
     err = None
     try:
         mods = _worker_imports()
@@ -1000,6 +1000,132 @@ def _worker_2d_ptr_signals(rank, world_size, uid_path, coop_name, results_path):
                             f"rank {me} {what} ({y},{x})="
                             f"{got[y * D_COLS + x]} expected {exp}"
                         )
+        comm.barrier()
+        comm.destroy()
+    except Exception:
+        err = traceback.format_exc()
+    with open(results_path % rank, "w") as f:
+        f.write(err or "")
+
+
+def _worker_2d_ptr_pieces(rank, world_size, uid_path, coop_name, results_path):
+    """put2d_ptr / get2d_ptr of a rect too wide for one packet, with signals.
+
+    An odd width forces 1-byte elements, and 65537 B a row is past gfx1250's
+    65536-byte piece, so the rect goes out as 2 packets (on gfx9, one large
+    sub-window packet). The signal rides on the last piece only, so reading the
+    slots after wait_signal alone, with no quiet or barrier, catches a signal
+    that lands before the data. put2d_ptr signals the peer on queue 0,
+    get2d_ptr ourselves on queue 1. THREAD posts from one lane; WARP from every
+    wave's leader (one signal each); BLOCK once for the block."""
+    err = None
+    try:
+        mods = _worker_imports()
+        flyc, fx, Int64, cco = mods["flyc"], mods["fx"], mods["Int64"], mods["cco"]
+        sync, fill, zero, read = mods["sync"], mods["fill"], mods["zero"], mods["read"]
+        u8 = mods["ctypes"].c_uint8
+        CCODevCommRequirements = mods["CCODevCommRequirements"]
+        GDA_CONNECTION_NONE = mods["GDA_CONNECTION_NONE"]
+
+        coop = getattr(cco.CoopScope, coop_name)
+        comm = _init_comm(rank, world_size, uid_path)
+
+        W, H = 65537, 3  # rect: bytes a row, rows
+        SY, SX, DY, DX = 1, 5, 2, 3  # rect origins, bytes and rows
+        s_pitch, d_pitch = 65600, 65664
+        s_rows, d_rows = SY + H + 1, DY + H + 1
+        slot_bytes = d_rows * d_pitch
+        # Window layout: [ send | put2d_ptr recv | get2d_ptr recv ]
+        send_off = 0
+        put_off = s_rows * s_pitch
+        get_off = put_off + slot_bytes
+        win_bytes = get_off + slot_bytes
+
+        mem = comm.alloc_mem(win_bytes)
+        win = comm.register_window(mem.ptr, mem.size)
+        zero(win.local_ptr, win_bytes)
+
+        def src_bytes(r):
+            return bytes((r * 101 + i * 7 + i // 251) & 0xFF for i in range(put_off))
+
+        fill(win.local_ptr + send_off, list(src_bytes(rank)), u8)
+
+        reqs = CCODevCommRequirements()
+        reqs.gda_connection_type = GDA_CONNECTION_NONE
+        reqs.gda_signal_count = 0
+        reqs.gda_counter_count = 0
+        reqs.sdma_queue_count = 8
+        dc = comm.create_dev_comm(reqs)
+
+        me, peer = rank, 1 - rank
+        src0 = send_off + SY * s_pitch + SX
+        rect0 = DY * d_pitch + DX
+        posts = {
+            "THREAD": 1,
+            "WARP": THREADS // torch.cuda.get_device_properties(rank).warp_size,
+            "BLOCK": 1,
+        }[coop_name]
+        single = coop == cco.CoopScope.THREAD
+
+        @flyc.kernel(known_block_size=[THREADS, 1, 1])
+        def pieces_kernel(dev_comm: Int64, w: Int64):
+            sdma = cco.DevComm(dev_comm).sdma()
+            window = cco.Window(w)
+            tid = fx.thread_idx.x
+            active = tid == 0 if single else tid < THREADS
+            if active:
+                sdma.put2d_ptr(
+                    peer,
+                    window.lsa_ptr(peer, put_off + rect0),
+                    d_pitch,
+                    window.lsa_ptr(me, src0),
+                    s_pitch,
+                    W,
+                    H,
+                    0,
+                    coop=coop,
+                    remote_signal=True,
+                )
+                sdma.get2d_ptr(
+                    peer,
+                    window.lsa_ptr(me, get_off + rect0),
+                    d_pitch,
+                    window.lsa_ptr(peer, src0),
+                    s_pitch,
+                    W,
+                    H,
+                    1,
+                    coop=coop,
+                    local_signal=True,
+                )
+            if tid == 0:
+                sdma.wait_signal(me, 1, posts)  # our get2d_ptr
+                sdma.wait_signal(peer, 0, posts)  # the peer's put2d_ptr
+
+        @flyc.jit
+        def run(dev_comm: Int64, w: Int64, stream=fx.Stream(None)):
+            pieces_kernel(dev_comm, w).launch(
+                grid=(1, 1, 1), block=[THREADS, 1, 1], stream=stream
+            )
+
+        comm.barrier()
+        run(dc.ptr, win.handle)
+        sync()
+
+        src = src_bytes(peer)
+        exp = bytearray(slot_bytes)
+        for y in range(H):
+            d = (DY + y) * d_pitch + DX
+            s = (SY + y) * s_pitch + SX
+            exp[d : d + W] = src[s : s + W]
+        for off, what in ((put_off, "put2d_ptr"), (get_off, "get2d_ptr")):
+            got = bytes(read(win.local_ptr + off, slot_bytes, u8))
+            if got != exp:
+                bad = next(i for i in range(slot_bytes) if got[i] != exp[i])
+                raise AssertionError(
+                    f"rank {me} {what} ({bad // d_pitch},{bad % d_pitch})="
+                    f"{got[bad]} expected {exp[bad]}"
+                )
         comm.barrier()
         comm.destroy()
     except Exception:
@@ -1971,6 +2097,12 @@ def test_sdma_put2d(coop_name, world_size):
 def test_sdma_2d_ptr_signals():
     """put2d_ptr / get2d_ptr, their signals ordering the host reads."""
     _run(_worker_2d_ptr_signals, world_size=2, coop_name="THREAD")
+
+
+@pytest.mark.parametrize("coop_name", ["THREAD", "WARP", "BLOCK"])
+def test_sdma_2d_ptr_pieces(coop_name):
+    """A 2-packet put2d_ptr / get2d_ptr: one signal, after the last piece."""
+    _run(_worker_2d_ptr_pieces, world_size=2, coop_name=coop_name)
 
 
 @pytest.mark.parametrize("coop_name", ["THREAD", "WARP"])

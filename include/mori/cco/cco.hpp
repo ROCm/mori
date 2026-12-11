@@ -2781,8 +2781,7 @@ struct ccoSdma {
 
   // put2dPtr: put2d() on addresses the caller already resolved, as putPtr is to
   // put(). `dst` must be in `peer`'s memory as mapped here, `src` local. Neither
-  // is checked. Unlike put2d's window wrapper, remoteSignal is reachable here,
-  // so a push can bump the peer's signal slot for (my lsa rank, queueId).
+  // is checked.
   template <typename Coop = ccoCoopThread, bool localSignal = false, bool remoteSignal = false,
             uint32_t optFlags = ccoSdmaOptFlagsDefault>
   __device__ inline void put2dPtr(int peer, void* dst, uint32_t dstPitch, void* src,
