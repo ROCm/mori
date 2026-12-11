@@ -96,9 +96,30 @@ def _tc(coop, thread_mode):
         )
 
 
-def _gda_flags(team):
-    """GdaFlags for one op; team picks the instantiation, so it is constant."""
-    return gda_flags(team=_const(team, "team"))
+def _gda_flags(team, value_bytes=8):
+    """GdaFlags for one op; team (and put_value's width) pick the
+    instantiation, so they are constant."""
+    return gda_flags(
+        team=_const(team, "team"), value_bytes=_const(value_bytes, "value_bytes")
+    )
+
+
+def _signal_args(signal_op, signal_id, signal_val, signal_win, signal_off):
+    """The signal arguments of the wrapper ``signal_op`` selects: a slot id and
+    a value, or for WINDOW_ADD a window, an offset in it and a value."""
+    if signal_op == SignalOp.WINDOW_ADD:
+        if signal_win is None:
+            raise ValueError("cco: SignalOp.WINDOW_ADD requires signal_win")
+        if isinstance(signal_off, int) and signal_off % 8:
+            raise ValueError(
+                "cco: SignalOp.WINDOW_ADD signal_off must be 8-byte aligned"
+            )
+        return _win(signal_win), signal_off, signal_val
+    if signal_win is not None:
+        raise ValueError(
+            "cco: signal_win / signal_off go with SignalOp.WINDOW_ADD only"
+        )
+    return signal_id, signal_val
 
 
 def _flush_tag(coop):
@@ -210,7 +231,7 @@ class Gda:
     ``ccoGda<P, Mode>``: ``IMMEDIATE`` posts ring for themselves; ``DEFERRED``
     put / put_value / get ring nothing and the next ring that reaches them
     releases them; ``CALLER_ORDERED`` ones also skip the ready mark and only this mode's
-    flush / flush_peer / flush_async release them, under the contract on
+    flush / flush_peer / flush_async / counter release them, under the contract on
     :class:`GdaDoorbell`. A CALLER_ORDERED handle has no signal(): put with a
     ``signal_op`` instead. Handles on one context share its QPs whatever their
     mode: while CALLER_ORDERED posts are pending on a QP, only CALLER_ORDERED
@@ -247,6 +268,8 @@ class Gda:
         signal_op=SignalOp.NONE,
         signal_id=0,
         signal_val=0,
+        signal_win=None,
+        signal_off=0,
         coop=CoopScope.THREAD,
         thread_mode=ThreadMode.INDEPENDENT,
         team=Team.WORLD,
@@ -263,8 +286,7 @@ class Gda:
             _win(src_win),
             src_off,
             nbytes,
-            signal_id,
-            signal_val,
+            *_signal_args(signal_op, signal_id, signal_val, signal_win, signal_off),
             _gda_flags(team),
         )
 
@@ -275,14 +297,19 @@ class Gda:
         dst_off,
         value,
         *,
+        value_bytes=8,
         signal_op=SignalOp.NONE,
         signal_id=0,
         signal_val=0,
+        signal_win=None,
+        signal_off=0,
         coop=CoopScope.THREAD,
         thread_mode=ThreadMode.INDEPENDENT,
         team=Team.WORLD,
         ctx=None,
     ):
+        """Write the low ``value_bytes`` (1 to 8, a compile-time constant) bytes
+        of ``value`` at ``dst_off`` in the peer's ``dst_win``."""
         sig = _SIG_TAG[_const(signal_op, "signal_op")]
         sym = raw.PUT_VALUE[f"{_tc(coop, thread_mode)}__{sig}{self._db()}"]
         sym(
@@ -292,9 +319,8 @@ class Gda:
             _win(dst_win),
             dst_off,
             value,
-            signal_id,
-            signal_val,
-            _gda_flags(team),
+            *_signal_args(signal_op, signal_id, signal_val, signal_win, signal_off),
+            _gda_flags(team, value_bytes),
         )
 
     def get(
@@ -331,6 +357,8 @@ class Gda:
         signal_op=SignalOp.INC,
         signal_id=0,
         signal_val=0,
+        signal_win=None,
+        signal_off=0,
         coop=CoopScope.THREAD,
         team=Team.WORLD,
         ctx=None,
@@ -338,7 +366,7 @@ class Gda:
         _const(signal_op, "signal_op")
         _const(coop, "coop")
         if signal_op == SignalOp.NONE:
-            raise ValueError("cco: signal() requires signal_op INC or ADD")
+            raise ValueError("cco: signal() requires signal_op INC, ADD or WINDOW_ADD")
         if self.doorbell == GdaDoorbell.CALLER_ORDERED:
             raise ValueError(
                 "cco: a CALLER_ORDERED Gda has no signal(); put / put_value with a "
@@ -346,7 +374,11 @@ class Gda:
                 "IMMEDIATE one"
             )
         raw.SIGNAL[f"{_COOP_TAG[coop]}__{_SIG_TAG[signal_op]}"](
-            self.dev_comm, self._ctx(ctx), peer, signal_id, signal_val, _gda_flags(team)
+            self.dev_comm,
+            self._ctx(ctx),
+            peer,
+            *_signal_args(signal_op, signal_id, signal_val, signal_win, signal_off),
+            _gda_flags(team),
         )
 
     def read_signal(self, signal_id, bits=64):
@@ -359,6 +391,46 @@ class Gda:
         raw.WAIT_SIGNAL[_COOP_TAG[_const(coop, "coop")]](
             self.dev_comm, self.ctx, signal_id, least, bits
         )
+
+    # ── counter: local slots, DevCommRequirements.gda_counter_count of them ──
+    def counter(self, counter_id, *, coop=CoopScope.WARP, ctx=None):
+        """Ring and drain every GDA-team peer's QP on the context, as
+        :meth:`flush` does, then add one to local counter ``counter_id``. Needs
+        >= warp, and the whole group calls it together."""
+        if _const(coop, "coop") == CoopScope.THREAD:
+            raise ValueError("cco: counter() needs coop WARP or BLOCK")
+        raw.COUNTER[_flush_tag(coop) + self._db(flush=True)](
+            self.dev_comm, self._ctx(ctx), counter_id
+        )
+
+    def read_counter(self, counter_id, bits=56):
+        return raw.cco_gda_read_counter(self.dev_comm, self.ctx, counter_id, bits)
+
+    def reset_counter(self, counter_id):
+        raw.cco_gda_reset_counter(self.dev_comm, self.ctx, counter_id)
+
+    def wait_counter(self, counter_id, least, *, bits=56, coop=CoopScope.THREAD):
+        """Block until local counter ``counter_id`` is at least ``least``: an
+        absolute value, which the wait does not consume (unlike wait_signal)."""
+        raw.WAIT_COUNTER[_COOP_TAG[_const(coop, "coop")]](
+            self.dev_comm, self.ctx, counter_id, least, bits
+        )
+
+    # ── GDA team ──
+    @property
+    def rank(self):
+        """This rank's index in the DevComm's GDA team."""
+        return raw.cco_gda_rank(self.dev_comm)
+
+    @property
+    def n_ranks(self):
+        """Size of the DevComm's GDA team: the world on a FULL connection, the
+        nodes on RAIL, worldSize - lsaSize + 1 on CROSSNODE; 0 without GDA."""
+        return raw.cco_gda_n_ranks(self.dev_comm)
+
+    def world_peer(self, peer, *, team=Team.GDA):
+        """``peer``, numbered in ``team``, as a world rank."""
+        return raw.cco_gda_world_peer(self.dev_comm, peer, _gda_flags(team))
 
     # ── completion: flush / flush_peer need >= warp (THREAD maps to warp);
     # flush_async / wait take any coop ──

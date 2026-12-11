@@ -43,11 +43,20 @@ class CoopScope:
 
 
 class SignalOp:
-    """Remote action attached to a GDA operation."""
+    """Remote action attached to a GDA operation.
+
+    ``INC`` / ``ADD`` add to signal slot ``signal_id`` of the peer's DevComm,
+    which the peer reads with wait_signal / read_signal. ``WINDOW_ADD`` (C++
+    ``ccoGda_WindowSignalAdd``) adds ``signal_val`` to the 8 bytes at
+    ``signal_off`` (8-byte aligned) in the peer's copy of the caller's window
+    ``signal_win``; the peer polls that memory itself, wait_signal /
+    read_signal do not see it.
+    """
 
     NONE = 0
     INC = 1
     ADD = 2
+    WINDOW_ADD = 3
 
 
 class ThreadMode:
@@ -56,7 +65,7 @@ class ThreadMode:
     ``INDEPENDENT`` makes each participating thread issue its own transfer.
     ``AGGREGATE`` gives the warp's lanes one reservation and one doorbell (each
     lane still posts its own WQE; a signal fires once, with the last active
-    lane's signal_id / signal_val) and is valid only with ``CoopScope.THREAD``;
+    lane's signal arguments) and is valid only with ``CoopScope.THREAD``;
     every lane in the warp must enter the operation, with the same peer and ctx.
     """
 
@@ -85,16 +94,18 @@ class GdaDoorbell:
     IMMEDIATE = 0
     # A post writes its WQEs and a ready mark but does not ring; the next ring
     # that reaches it (an IMMEDIATE post or signal after it, flush, flush_peer,
-    # flush_async, a full SQ) releases it. Mixes freely with IMMEDIATE on a QP.
+    # flush_async, counter, a full SQ) releases it. Mixes freely with IMMEDIATE
+    # on a QP.
     DEFERRED = 1
-    # A post writes its WQEs only; only a CALLER_ORDERED flush releases it.
-    # Contract, unchecked: every post on the QP has returned when that flush
-    # starts (e.g. posters bump a counter after the post returns, the flusher
-    # waits for it); while any is pending, only CALLER_ORDERED handles post to or
-    # flush the QP, so give such traffic its own contexts; fewer than the SQ
-    # depth in WQEs (one per posting lane, plus one per signal) between two
-    # flushes. flush() rings every peer's QP on the context, so the contract then
-    # covers all of them. No signal(): put with a signal_op instead.
+    # A post writes its WQEs only; only a CALLER_ORDERED flush or counter
+    # releases it. Contract, unchecked: every post on the QP has returned when
+    # that flush starts (e.g. posters bump a counter after the post returns, the
+    # flusher waits for it); while any is pending, only CALLER_ORDERED handles
+    # post to or flush the QP, so give such traffic its own contexts; fewer than
+    # the SQ depth in WQEs (one per posting lane, plus one per signal) between
+    # two flushes. flush() and counter() ring every peer's QP on the context, so
+    # the contract then covers all of them. No signal(): put with a signal_op
+    # instead.
     CALLER_ORDERED = 2
 
 
@@ -122,19 +133,28 @@ def gda_doorbell_tag(doorbell, *, flush=False):
 
 class GdaFlags:
     """The trailing ``flags`` word of the GDA wrappers that take a peer (put,
-    put_value, get, signal, flush_peer, flush_async). Pass a compile-time
-    constant: the wrapper is inlined and its dispatch on ``flags`` then folds
-    to one instantiation. Any other bit traps."""
+    put_value, get, signal, flush_peer, flush_async, world_peer). Pass a
+    compile-time constant: the wrapper is inlined and its dispatch on ``flags``
+    then folds to one instantiation. Any other bit traps."""
 
     # peer is numbered in Team.GDA rather than Team.WORLD.
     TEAM_GDA = 1 << 8
+    # put_value only: how many low bytes of the value to write, 1 to 8; 0 is 8.
+    VALUE_BYTES_SHIFT = 12
 
 
-def gda_flags(*, team=Team.WORLD):
-    """:class:`GdaFlags` for one GDA op; the argument is C++'s template one."""
+def gda_flags(*, team=Team.WORLD, value_bytes=8):
+    """:class:`GdaFlags` for one GDA op; the arguments are C++'s template ones.
+    ``value_bytes`` is put_value's width (C++ ``putValue<T>``)."""
     if team not in (Team.WORLD, Team.GDA):
         raise ValueError("cco: GDA team must be Team.WORLD or Team.GDA")
-    return GdaFlags.TEAM_GDA if team == Team.GDA else 0
+    # A bool is an int: True would read as 1 byte.
+    if isinstance(value_bytes, bool) or value_bytes not in range(1, 9):
+        raise ValueError(
+            f"cco: put_value value_bytes must be 1 to 8, not {value_bytes!r}"
+        )
+    flags = GdaFlags.TEAM_GDA if team == Team.GDA else 0
+    return flags | (value_bytes % 8) << GdaFlags.VALUE_BYTES_SHIFT
 
 
 class SdmaOptFlags:
@@ -208,6 +228,7 @@ SIGNAL_TAG = {
     SignalOp.NONE: "none",
     SignalOp.INC: "inc",
     SignalOp.ADD: "add",
+    SignalOp.WINDOW_ADD: "wadd",
 }
 COOP_TAG = {
     CoopScope.THREAD: "thread",
@@ -448,22 +469,18 @@ _add(
 )
 
 # GDA data path. Every op that takes a peer ends in a GdaFlags word.
-# (devComm, ctx, peer, dstWin, dstOff, srcWin, srcOff, nbytes, sigId, sigVal, flags)
-_gda_put_args = [
-    _U64,
-    _I32,
-    _I32,
-    _U64,
-    _U64,
-    _U64,
-    _U64,
-    _U64,
-    _I32,
-    _U64,
-    _I32,
-]
-# (devComm, ctx, peer, dstWin, dstOff, value, sigId, sigVal, flags)
-_gda_put_value_args = [_U64, _I32, _I32, _U64, _U64, _U64, _I32, _U64, _I32]
+# The signal arguments of put / put_value / signal, by signal tag: (sigId,
+# sigVal), or for wadd (sigWin, sigOff, sigVal).
+GDA_SIGNAL_ARGS = {
+    "none": [_I32, _U64],
+    "inc": [_I32, _U64],
+    "add": [_I32, _U64],
+    "wadd": [_U64, _U64, _U64],
+}
+# (devComm, ctx, peer, dstWin, dstOff, srcWin, srcOff, nbytes, <signal>, flags)
+_gda_put_head = [_U64, _I32, _I32, _U64, _U64, _U64, _U64, _U64]
+# (devComm, ctx, peer, dstWin, dstOff, value, <signal>, flags)
+_gda_put_value_head = [_U64, _I32, _I32, _U64, _U64, _U64]
 # (devComm, ctx, peer, remoteWin, remoteOff, localWin, localOff, nbytes, flags)
 _gda_get_args = [_U64, _I32, _I32, _U64, _U64, _U64, _U64, _U64, _I32]
 
@@ -476,7 +493,7 @@ for _db in GDA_DOORBELL_TAGS:
             _add(
                 f"gda_put_{_tc}_{_sig}{_db[1:]}",
                 f"cco_gda_put__{_tag}",
-                _gda_put_args,
+                _gda_put_head + GDA_SIGNAL_ARGS[_sig] + [_I32],
                 _I32,
                 family="gda_put",
                 tag=_tag,
@@ -484,7 +501,7 @@ for _db in GDA_DOORBELL_TAGS:
             _add(
                 f"gda_put_value_{_tc}_{_sig}{_db[1:]}",
                 f"cco_gda_put_value__{_tag}",
-                _gda_put_value_args,
+                _gda_put_value_head + GDA_SIGNAL_ARGS[_sig] + [_I32],
                 _I32,
                 family="gda_put_value",
                 tag=_tag,
@@ -499,12 +516,13 @@ for _db in GDA_DOORBELL_TAGS:
         )
 
 for _coop in COOP_TAGS:
-    for _sig in ("inc", "add"):
+    # (devComm, ctx, peer, <signal>, flags); a signal has no "none".
+    for _sig in GDA_SIGNAL_TAGS[1:]:
         _tag = f"{_coop}__{_sig}"
         _add(
             f"gda_signal_{_coop}_{_sig}",
             f"cco_gda_signal__{_tag}",
-            [_U64, _I32, _I32, _I32, _U64, _I32],
+            [_U64, _I32, _I32] + GDA_SIGNAL_ARGS[_sig] + [_I32],
             _I32,
             family="gda_signal",
             tag=_tag,
@@ -533,6 +551,53 @@ _add(
     family="gda_reset_signal",
 )
 
+# GDA counters: local slots, bumped by gda_counter once the context has drained.
+# (devComm, ctx, counterId, bits) -> value
+_add(
+    "gda_read_counter",
+    "cco_gda_read_counter",
+    [_U64, _I32, _I32, _I32],
+    _U64,
+    family="gda_read_counter",
+)
+_add(
+    "gda_reset_counter",
+    "cco_gda_reset_counter",
+    [_U64, _I32, _I32],
+    _I32,
+    family="gda_reset_counter",
+)
+for _coop in COOP_TAGS:
+    # (devComm, ctx, counterId, least, bits)
+    _add(
+        f"gda_wait_counter_{_coop}",
+        f"cco_gda_wait_counter__{_coop}",
+        [_U64, _I32, _I32, _U64, _I32],
+        _I32,
+        family="gda_wait_counter",
+        tag=_coop,
+    )
+
+# The DevComm's GDA team: my index, its size, and a peer of it as a world rank.
+for _field in ("rank", "n_ranks"):
+    _add(
+        f"gda_{_field}",
+        f"cco_gda_{_field}",
+        [_U64],
+        _I32,
+        pure=True,
+        family="gda_team",
+    )
+# (devComm, peer, flags) -> world rank
+_add(
+    "gda_world_peer",
+    "cco_gda_world_peer",
+    [_U64, _I32, _I32],
+    _I32,
+    pure=True,
+    family="gda_team",
+)
+
 for _db in GDA_FLUSH_DOORBELL_TAGS:
     for _coop in ("warp", "block"):
         _add(
@@ -549,6 +614,15 @@ for _db in GDA_FLUSH_DOORBELL_TAGS:
             [_U64, _I32, _I32, _I32],
             _I32,
             family="gda_flush_peer",
+            tag=f"{_coop}{_db}",
+        )
+        # (devComm, ctx, counterId)
+        _add(
+            f"gda_counter_{_coop}{_db[1:]}",
+            f"cco_gda_counter__{_coop}{_db}",
+            [_U64, _I32, _I32],
+            _I32,
+            family="gda_counter",
             tag=f"{_coop}{_db}",
         )
     # (devComm, ctx, peer, flags) -> request, for gda_wait_<coop>
@@ -600,6 +674,7 @@ __all__ = [
     "DATA_PATH_TAG",
     "GDA_DATA_TAGS",
     "GDA_SIGNAL_TAGS",
+    "GDA_SIGNAL_ARGS",
     "COOP_TAGS",
     "GDA_DOORBELL_TAGS",
     "GDA_FLUSH_DOORBELL_TAGS",

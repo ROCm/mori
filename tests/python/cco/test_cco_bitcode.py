@@ -531,6 +531,7 @@ def test_build_leaves_nic_and_ccqe_as_link_time_parameters(tmp_path):
     defined = symbols(bc, "--defined-only")
     # SDMA is always compiled in, whatever the host library was built with.
     assert {"cco_gda_put__it__none", "cco_sdma_quiet_queue", "cco_lsa_ptr"} <= defined
+    assert {"cco_gda_put__it__wadd", "cco_gda_counter__warp", "cco_gda_rank"} <= defined
     text = subprocess.run(
         [dis, "-o", "-", str(bc)], check=True, capture_output=True, text=True
     ).stdout
