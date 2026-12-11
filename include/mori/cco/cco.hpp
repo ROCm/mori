@@ -382,7 +382,7 @@ struct ccoGdaBarrierHandle {
   int nBarriers;     // 0 == disabled
 };
 
-// SDMA context: per-DevComm signal pool + IPC-mapped peer pointers.
+// SDMA context: per-DevComm signal pool in the resource window + its LSA peer addresses.
 // Empty when SDMA is not used by this DevComm.
 struct ccoSdmaContext {
   uint32_t sdmaNumQueue;                     // 0 when SDMA disabled
@@ -392,7 +392,7 @@ struct ccoSdmaContext {
   // peer's pool via peerSignalPtrs). Polled by waitSignal. Not used by quiet
   // (quiet drains via rptr/wptr).
   uint64_t* signalBuf;        // [lsaSize * sdmaNumQueue], local
-  uint64_t** peerSignalPtrs;  // [lsaSize], peer signalBuf base via IPC
+  uint64_t** peerSignalPtrs;  // [lsaSize], each peer's signalBuf in the flat VA
 };
 
 // ccoProxy device context (cco_scale_out.hpp section 6). Each pool's KIWI
@@ -978,6 +978,8 @@ struct ccoComm {
   ccoProviderType providerType{CCO_PROVIDER_UNKNOWN};
 
   // SDMA queue handles (per-comm, sized lsaSize * sdmaNumQueue, indexed by lsaRank).
+  // gfx1250: from this GPU's queue pool, a queue per slot until the pool is full. Elsewhere a
+  // peer on another host of the LSA team shares this GPU's loopback queues.
   ccoSdmaQueueDeviceHandle** sdmaDevHandles{nullptr};
   int sdmaNumQueue{0};
 
@@ -1154,8 +1156,8 @@ int ccoBarrierAll(ccoComm* comm);
 }  // namespace cco
 }  // namespace mori
 
-// SDMA (intra-node copy-engine) session: non-blocking put/get, peers by LSA
-// rank, completion awaited by quiet. Device-only; the struct layout above is
+// SDMA (copy-engine) session: non-blocking put/get, peers by LSA rank,
+// completion awaited by quiet. Device-only; the struct layout above is
 // unaffected when this is compiled out.
 #if (defined(__HIPCC__) || defined(__CUDACC__)) && BUILD_CCO_SDMA
 
@@ -2372,6 +2374,60 @@ inline __device__ void ccoSdmaCommitBlock(ccoSdmaQueueDeviceHandle** deviceHandl
 /* ---------------------------------------------------------------------------------------------- */
 /*                                         Completion Queue                                       */
 /* ---------------------------------------------------------------------------------------------- */
+// Re-ring for the drain. A doorbell write can be lost: on MI355X, SDMA queues rung around a KFD
+// runlist update on the device, from any process (creating a HIP stream causes one), were left
+// idle one submission short of committedWptr, and only a doorbell rung again with that value moved
+// the engine on. A queue that keeps receiving submissions recovers by itself; a lost doorbell shows
+// when it was the last one before a drain, as a read pointer that stops short of the target until
+// the queue is rung again or the next runlist update. So the drain re-rings a queue whose read
+// pointer has not moved for CCO_SDMA_KICK_TICKS.
+//
+// The kick rings the last published value, committedWptr, again. It posts nothing, so it needs no
+// ring space; on an engine that did take that doorbell and is only slow, the write repeats the
+// value the engine holds. A doorbell must still never walk backwards (see ccoSdmaRingQueueDbr), so
+// the kick rings only when no reservation is pending. It takes the doorbell first
+// (CCO_SDMA_RINGING on committedWptr: publishers wait for committedWptr to equal their base,
+// ccoSdmaRingQueueDbr backs off), then checks with a CAS of cachedWptr from base to base that
+// nothing is reserved past base. The bit alone is not enough: a publisher that passed its wait
+// before our CAS may have rung past base without having released committedWptr yet. The CAS fails
+// while that or any other reservation is pending, and its owner rings past base anyway. Neither
+// step waits, so the lanes of a wave that drain one queue kick at most once between them and cannot
+// deadlock on its chain.
+//
+// Expect about one kick per drain in flight per runlist update anywhere on the device: an update
+// takes each SDMA queue off its engine until its turn in the map order, up to about 2 ms with 56
+// queues, so most drains that span one wait over 1 ms. Each such kick is one doorbell write.
+constexpr uint64_t CCO_SDMA_KICK_TICKS = 100000;  // the 100 MHz steady counter: 1 ms
+
+inline __device__ void ccoSdmaKickQueue(const ccoSdmaQueueDeviceHandle& handle) {
+  const uint64_t base = __hip_atomic_load(impl::global(handle.committedWptr), __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+  if (base & CCO_SDMA_RINGING) return;
+  uint64_t seen = base;
+  if (!__hip_atomic_compare_exchange_strong(impl::global(handle.committedWptr), &seen,
+                                            base | CCO_SDMA_RINGING, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) {
+    return;  // a commit got there first, and its doorbell is newer
+  }
+  uint64_t reserved = base;
+  if (__hip_atomic_compare_exchange_strong(impl::global(handle.cachedWptr), &reserved, base,
+                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED,
+                                           __HIP_MEMORY_SCOPE_AGENT)) {
+    __hip_atomic_store(impl::global(handle.doorbell), base, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    __hip_atomic_store(impl::global(handle.committedWptr), base, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_AGENT);  // release
+    return;
+  }
+  // A reservation is pending: hand the doorbell back. A publisher that passed its wait before our
+  // CAS may have released committedWptr past base already, so undo only our own bit.
+  seen = base | CCO_SDMA_RINGING;
+  __hip_atomic_compare_exchange_strong(impl::global(handle.committedWptr), &seen, base,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_AGENT);
+}
+
 // Local completion: wait until the engine has consumed everything the CU
 // published on this queue (rptr >= committedWptr). Independent of signals, so it
 // works whatever a put's signal targets (local / peer / none).
@@ -2391,9 +2447,21 @@ inline __device__ void ccoSdmaDrainQueue(ccoSdmaQueueDeviceHandle& handle) {
       __builtin_trap();  // un-committed Aggregate puts: call commit() first
     }
   }
-  while (__hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) <
-         target) {
+  uint64_t seen =
+      __hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  uint64_t since = __builtin_readsteadycounter();
+  while (seen < target) {
     __builtin_amdgcn_s_sleep(1);
+    const uint64_t r =
+        __hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t now = __builtin_readsteadycounter();
+    if (r != seen) {
+      seen = r;
+      since = now;
+    } else if (now - since > CCO_SDMA_KICK_TICKS) {
+      ccoSdmaKickQueue(handle);  // no progress: the last doorbell may be lost
+      since = now;
+    }
   }
 }
 
@@ -2852,6 +2920,11 @@ struct ccoSdma {
   // comm.rank) or by srcRank's remoteSignal. `expected` is the caller's to keep:
   // monotonic, never reset, one running total per (srcRank, queueId) — a counter
   // shared across queues never fires.
+  // It does not kick (see ccoSdmaKickQueue). A signal whose doorbell was lost
+  // lands only when its queue is rung again or at the next runlist update, so
+  // drain the queue that writes a localSignal before waiting on it (quietQueue,
+  // then waitSignal): the drain kicks it. A remoteSignal behind a lost doorbell
+  // lands when the sender next drains that queue.
   __device__ inline void waitSignal(int srcRank, int queueId, uint64_t expected) {
     const ccoSdmaContext& s = comm.sdma;
     const uint32_t n = s.sdmaNumQueue;
@@ -2870,7 +2943,8 @@ struct ccoSdma {
   // signalSlot: the counter waitSignal polls, for callers that poll it
   // themselves. The SDMA engine writes it, so read it with a system-scope
   // atomic load, with acquire ordering if the caller then reads the data the
-  // signal covers. nullptr when srcRank or queueId is out of range.
+  // signal covers. nullptr when srcRank or queueId is out of range. waitSignal's
+  // note on lost doorbells applies to such polls too.
   __device__ inline uint64_t* signalSlot(int srcRank, int queueId) const {
     const ccoSdmaContext& s = comm.sdma;
     const uint32_t n = s.sdmaNumQueue;
@@ -2937,7 +3011,8 @@ struct ccoSdma {
   // the pair. Caveats: the queue is blocked until the condition holds, so
   // anything else posted to it waits too, and a flag that never arrives parks it
   // for good. A full ring spins the poster until the wait clears. Thread scope
-  // posts one active lane at a time.
+  // posts one active lane at a time. Where peers share a queue (see
+  // ccoComm::sdmaDevHandles), a wait posted for one parks the others too.
   template <typename Coop = ccoCoopThread, uint32_t optFlags = ccoSdmaOptFlagsDefault>
   __device__ inline void postWaitMem(int peer, int queueId, ccoWindow_t win, size_t offset,
                                      uint32_t value, ccoSdmaCmp cmp = ccoSdmaCmpEq,

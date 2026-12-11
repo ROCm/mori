@@ -1714,6 +1714,40 @@ TEST_F(PoolClientRangesTest, OutOfOrderFullCoverageDoesNotInstallFromArena) {
   EXPECT_EQ(std::memcmp(again.data(), object.data(), kObjectSize), 0);
 }
 
+// Whether reads are whole or partial decides which local-copy path runs, so the
+// counters must tell the four cases apart: a whole remote read is one free copy,
+// a partial one can only queue a pull.
+TEST_F(PoolClientRangesTest, RangedReadsAreCountedByShape) {
+  std::vector<char> object(kObjectSize);
+  for (size_t i = 0; i < kObjectSize; ++i) object[i] = static_cast<char>((i * 59 + 3) & 0xff);
+  PutLocalReplica(caller_.get(), "shape-local", object);
+  SeedRemoteObject("shape-remote-whole", object);
+  SeedRemoteObject("shape-remote-part", object);
+  const RangedReadActivity before = caller_->RangedReadStats();
+
+  std::vector<char> whole(kObjectSize, 0), part(512, 0);
+  const auto read = [&](const std::string& key, bool all) -> bool {
+    std::vector<std::vector<void*>> ptrs = {{all ? whole.data() : part.data()}};
+    std::vector<std::vector<size_t>> sizes = {{all ? kObjectSize : part.size()}};
+    std::vector<std::vector<size_t>> offsets = {{all ? 0 : size_t{1024}}};
+    return caller_->BatchGetRanges({key}, ptrs, sizes, offsets).front();
+  };
+  ASSERT_TRUE(read("shape-local", true));
+  ASSERT_TRUE(read("shape-local", false));
+  ASSERT_TRUE(read("shape-remote-whole", true));
+  ASSERT_TRUE(read("shape-remote-part", false));
+
+  const RangedReadActivity after = caller_->RangedReadStats();
+  EXPECT_EQ(after.local_whole - before.local_whole, 1u);
+  EXPECT_EQ(after.local_partial - before.local_partial, 1u);
+  EXPECT_EQ(after.remote_whole - before.remote_whole, 1u);
+  EXPECT_EQ(after.remote_whole_bytes - before.remote_whole_bytes, kObjectSize);
+  EXPECT_EQ(after.copied_from_slot - before.copied_from_slot, 1u);
+  EXPECT_EQ(after.remote_partial - before.remote_partial, 1u);
+  EXPECT_EQ(after.remote_partial_bytes - before.remote_partial_bytes, part.size());
+  EXPECT_EQ(after.prefetch_queued - before.prefetch_queued, 1u);
+}
+
 TEST_F(PoolClientRangesTest, MixedLocalAndRemoteRangedKeys) {
   const std::string local_key = "mixed-local";
   const std::string remote_key = "mixed-remote";

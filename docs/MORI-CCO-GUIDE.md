@@ -149,7 +149,7 @@ every rank calls it, in the same order. Common fields:
 | `gda_signal_count` | # of GDA signal slots (completion signalling) |
 | `gda_counter_count` | # of GDA counter slots |
 | `lsa_barrier_count` | # of intra-node (LSA) barriers |
-| `sdma_queue_count` | # of SDMA queues per peer. 0 (the default) creates none; SDMA also needs `MORI_ENABLE_SDMA=1`. The first device communicator on a communicator that asks for queues fixes the count. On gfx942/gfx950, with 2 or more queues the second queue of a peer link goes to the link's odd SDMA engine, see [§9](#9-environment-variables) |
+| `sdma_queue_count` | # of SDMA queues per peer. 0 (the default) creates none; SDMA also needs `MORI_ENABLE_SDMA=1`. The first device communicator on a communicator that asks for queues fixes the count; every rank must ask for the same count, or no rank gets queues. On gfx1250 the queues come from one pool per GPU that serves every LSA peer, on this host or across the fabric; peers share queues only when a team needs more than the pool holds. On gfx942/gfx950, with 2 or more queues the second queue of a peer link goes to the link's odd SDMA engine, see [§9](#9-environment-variables) |
 
 The NICs are opened only when a peer needs RDMA. That happens at communicator
 creation when some peers are outside the LSA team, or at the first device
@@ -239,7 +239,7 @@ Each template axis (coop scope, thread mode, signal action, doorbell mode) is a 
 | Transport | What the kernel gets |
 |-----------|----------------------|
 | **LSA** (intra-node) | `lsa_ptr`: the load/store address of a peer window. The kernel reads and writes it directly. CCO does not move the data |
-| **GDA** (RDMA) | Device ops: `put`, `put_value`, `get`, `signal`, `wait_signal`, `flush`, `flush_async` and `wait`. Peers are world ranks, or GDA-team indices with `team=Team.GDA` |
+| **GDA** (RDMA) | Device ops: `put`, `put_value`, `get`, `signal`, `wait_signal`, `flush`, `flush_async` and `wait`. Peers are world ranks, or GDA-team indices with `team=Team.GDA`. FlyDSL also binds `SignalOp.WINDOW_ADD`, 1–8 byte `put_value`, counters and GDA team queries |
 | **SDMA** (copy engine) | `put` and `get` on windows or resolved pointers, with signals, `wait_signal` and `quiet`. Peers are LSA ranks |
 
 #### The bitcode and its NIC parameters
@@ -385,7 +385,7 @@ Runnable examples live in [`examples/cco/`](https://github.com/ROCm/mori/blob/ma
 | `python/03_flydsl_put` | py | FlyDSL GDA put + signal/wait |
 | `python/04_flydsl_lsa_put` | py | FlyDSL LSA direct peer-pointer store |
 | `python/05_flydsl_lsa_allreduce` | py | FlyDSL LSA custom all-reduce |
-| `python/06_flydsl_gda_modes` | py | FlyDSL GDA (thread_mode, coop) × signal matrix, plus DEFERRED / CALLER_ORDERED handles |
+| `python/06_flydsl_gda_modes` | py | FlyDSL GDA (thread_mode, coop) × signal matrix, DEFERRED / CALLER_ORDERED handles, narrow `put_value`, counters and team queries |
 | `cpp/01_lsa_put.cpp` | c++ | intra-node LSA put (includes only `cco.hpp`) |
 | `cpp/02_gda_put.cpp` | c++ | GPU-initiated RDMA put + signal/wait (`cco_scale_out.hpp`) |
 | `cpp/03_proxy_put.cpp` | c++ | ccoProxy put + SignalSet/wait on a proxy-only DevComm, with timeouts |
