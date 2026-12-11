@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI CCO Guide &mdash; MORI development (f3ee697f) documentation</title>
+  <title>MORI CCO Guide &mdash; MORI development (d6efa64c) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=5c7f668b"></script>
+      <script src="_static/documentation_options.js?v=7d1d18d6"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -457,7 +457,7 @@ Immediate <code class="docutils literal notranslate"><span class="pre">ccoGda&lt
 <td><p><code class="docutils literal notranslate"><span class="pre">lsa_ptr</span></code>: the load/store address of a peer window. The kernel reads and writes it directly. CCO does not move the data</p></td>
 </tr>
 <tr class="row-odd"><td><p><strong>GDA</strong> (RDMA)</p></td>
-<td><p>Device ops: <code class="docutils literal notranslate"><span class="pre">put</span></code>, <code class="docutils literal notranslate"><span class="pre">put_value</span></code>, <code class="docutils literal notranslate"><span class="pre">get</span></code>, <code class="docutils literal notranslate"><span class="pre">signal</span></code>, <code class="docutils literal notranslate"><span class="pre">wait_signal</span></code>, <code class="docutils literal notranslate"><span class="pre">flush</span></code>, <code class="docutils literal notranslate"><span class="pre">flush_async</span></code> and <code class="docutils literal notranslate"><span class="pre">wait</span></code>. Peers are world ranks, or GDA-team indices with <code class="docutils literal notranslate"><span class="pre">team=Team.GDA</span></code></p></td>
+<td><p>Device ops: <code class="docutils literal notranslate"><span class="pre">put</span></code>, <code class="docutils literal notranslate"><span class="pre">put_value</span></code>, <code class="docutils literal notranslate"><span class="pre">get</span></code>, <code class="docutils literal notranslate"><span class="pre">signal</span></code>, <code class="docutils literal notranslate"><span class="pre">wait_signal</span></code>, <code class="docutils literal notranslate"><span class="pre">flush</span></code>, <code class="docutils literal notranslate"><span class="pre">flush_async</span></code> and <code class="docutils literal notranslate"><span class="pre">wait</span></code>. Peers are world ranks, or GDA-team indices with <code class="docutils literal notranslate"><span class="pre">team=Team.GDA</span></code>. FlyDSL also binds <code class="docutils literal notranslate"><span class="pre">SignalOp.WINDOW_ADD</span></code>, 1–8 byte <code class="docutils literal notranslate"><span class="pre">put_value</span></code>, counters and GDA team queries</p></td>
 </tr>
 <tr class="row-even"><td><p><strong>SDMA</strong> (copy engine)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">put</span></code> and <code class="docutils literal notranslate"><span class="pre">get</span></code> on windows or resolved pointers, with signals, <code class="docutils literal notranslate"><span class="pre">wait_signal</span></code> and <code class="docutils literal notranslate"><span class="pre">quiet</span></code>. Peers are LSA ranks</p></td>
@@ -627,7 +627,7 @@ torchrun<span class="w"> </span>--standalone<span class="w"> </span>--nproc_per_
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">python/06_flydsl_gda_modes</span></code></p></td>
 <td><p>py</p></td>
-<td><p>FlyDSL GDA (thread_mode, coop) × signal matrix, plus DEFERRED / CALLER_ORDERED handles</p></td>
+<td><p>FlyDSL GDA (thread_mode, coop) × signal matrix, DEFERRED / CALLER_ORDERED handles, narrow <code class="docutils literal notranslate"><span class="pre">put_value</span></code>, counters and team queries</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">cpp/01_lsa_put.cpp</span></code></p></td>
 <td><p>c++</p></td>

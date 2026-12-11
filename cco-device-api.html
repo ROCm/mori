@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CCO device API → FlyDSL and Triton integration &mdash; MORI development (f3ee697f) documentation</title>
+  <title>CCO device API → FlyDSL and Triton integration &mdash; MORI development (d6efa64c) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=5c7f668b"></script>
+      <script src="_static/documentation_options.js?v=7d1d18d6"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -229,10 +229,10 @@ device implementation (<code class="docutils literal notranslate"><span class="p
 (<code class="docutils literal notranslate"><span class="pre">cco_gda_put__iw__inc__deferred</span></code> = indep warp + signal-inc on a DEFERRED
 handle). These are compile-time constants (Python enums), so <code class="docutils literal notranslate"><span class="pre">handles.py</span></code>
 picks the symbol by name at trace time and the kernel emits <strong>one direct call
-to one instantiation</strong>. The team rides in a constant <code class="docutils literal notranslate"><span class="pre">GdaFlags</span></code> word that
-folds once the wrapper is inlined. Passing a runtime DSL value for any
-axis is a <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> (it can’t select a symbol). <code class="docutils literal notranslate"><span class="pre">always_inline</span></code> (<code class="docutils literal notranslate"><span class="pre">CCO_DEV</span></code>)
-then inlines the thin forwarder into the kernel.</p></li>
+to one instantiation</strong>. The team, and put_value’s width, ride in a constant
+<code class="docutils literal notranslate"><span class="pre">GdaFlags</span></code> word that folds once the wrapper is inlined. Passing a runtime DSL
+value for any axis is a <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> (it can’t select a symbol).
+<code class="docutils literal notranslate"><span class="pre">always_inline</span></code> (<code class="docutils literal notranslate"><span class="pre">CCO_DEV</span></code>) then inlines the thin forwarder into the kernel.</p></li>
 <li><p><strong>ThreadMode is selectable</strong> (<code class="docutils literal notranslate"><span class="pre">ThreadMode.INDEPENDENT</span></code> / <code class="docutils literal notranslate"><span class="pre">AGGREGATE</span></code>); the
 data path carries it as part of its <code class="docutils literal notranslate"><span class="pre">(ThreadMode,Coop)</span></code> tag (<code class="docutils literal notranslate"><span class="pre">it/iw/ib/at</span></code>).
 <code class="docutils literal notranslate"><span class="pre">AGGREGATE</span></code> is only valid with <code class="docutils literal notranslate"><span class="pre">CoopScope.THREAD</span></code> (cco coalesces the warp’s
@@ -261,8 +261,21 @@ load/store-accessible VA. <strong>The kernel operates on that pointer directly</
 <li><p><strong>GDA</strong> (RDMA): opaque network ops, so they ARE exposed as device ops —
 <code class="docutils literal notranslate"><span class="pre">gda.put</span> <span class="pre">/</span> <span class="pre">put_value</span> <span class="pre">/</span> <span class="pre">get</span> <span class="pre">/</span> <span class="pre">signal</span> <span class="pre">/</span> <span class="pre">wait_signal</span> <span class="pre">/</span> <span class="pre">flush</span> <span class="pre">/</span> <span class="pre">flush_peer</span> <span class="pre">/</span> <span class="pre">flush_async</span> <span class="pre">/</span> <span class="pre">wait</span></code>. <code class="docutils literal notranslate"><span class="pre">team</span></code> (<code class="docutils literal notranslate"><span class="pre">Team.WORLD</span></code>, or <code class="docutils literal notranslate"><span class="pre">Team.GDA</span></code> for a peer numbered
 in the GDA team, i.e. the node index on a RAIL connection) rides in a
-constant <code class="docutils literal notranslate"><span class="pre">GdaFlags</span></code> word.</p>
+constant <code class="docutils literal notranslate"><span class="pre">GdaFlags</span></code> word. <code class="docutils literal notranslate"><span class="pre">gda.rank</span></code> / <code class="docutils literal notranslate"><span class="pre">gda.n_ranks</span></code> are this rank’s index in
+that team and its size; <code class="docutils literal notranslate"><span class="pre">gda.world_peer(peer)</span></code> is a team peer’s world rank.</p>
 <ul class="simple">
+<li><p><strong>Remote action</strong> (<code class="docutils literal notranslate"><span class="pre">signal_op</span></code>) of put / put_value / signal: <code class="docutils literal notranslate"><span class="pre">INC</span></code> / <code class="docutils literal notranslate"><span class="pre">ADD</span></code>
+add to the peer’s signal slot <code class="docutils literal notranslate"><span class="pre">signal_id</span></code>, read there with <code class="docutils literal notranslate"><span class="pre">wait_signal</span></code> /
+<code class="docutils literal notranslate"><span class="pre">read_signal</span></code>. <code class="docutils literal notranslate"><span class="pre">WINDOW_ADD</span></code> adds <code class="docutils literal notranslate"><span class="pre">signal_val</span></code> to the 8 bytes at <code class="docutils literal notranslate"><span class="pre">signal_off</span></code>
+(8-byte aligned) in the peer’s copy of <code class="docutils literal notranslate"><span class="pre">signal_win</span></code>, a window of the
+caller’s, which the peer polls itself. On a put it shares the put’s
+reservation and doorbell.</p></li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">put_value(...,</span> <span class="pre">value_bytes=n)</span></code></strong> writes the low <code class="docutils literal notranslate"><span class="pre">n</span></code> bytes (1 to 8,
+default 8) of the value.</p></li>
+<li><p><strong>Counters</strong> are local slots (<code class="docutils literal notranslate"><span class="pre">gda_counter_count</span></code> of them).
+<code class="docutils literal notranslate"><span class="pre">gda.counter(id)</span></code> drains every GDA-team peer’s QP on the context, as <code class="docutils literal notranslate"><span class="pre">flush</span></code>
+does, then adds one to slot <code class="docutils literal notranslate"><span class="pre">id</span></code>; <code class="docutils literal notranslate"><span class="pre">wait_counter(id,</span> <span class="pre">least)</span></code> blocks until the
+slot reaches <code class="docutils literal notranslate"><span class="pre">least</span></code>; <code class="docutils literal notranslate"><span class="pre">read_counter</span></code> / <code class="docutils literal notranslate"><span class="pre">reset_counter</span></code> read and zero it.</p></li>
 <li><p><strong>Doorbell mode</strong> belongs to the handle, <code class="docutils literal notranslate"><span class="pre">dc.gda(ctx,</span> <span class="pre">doorbell=GdaDoorbell.X)</span></code>, and is part of the symbol name. <code class="docutils literal notranslate"><span class="pre">IMMEDIATE</span></code>
 (default) posts ring for themselves. <code class="docutils literal notranslate"><span class="pre">DEFERRED</span></code> put / put_value / get post
 without ringing; the next ring that reaches them (an IMMEDIATE post or
