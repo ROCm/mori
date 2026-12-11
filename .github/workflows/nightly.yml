@@ -1119,7 +1119,8 @@ jobs:
     # 0.3.0 still takes `aux` on the raw buffer ops positionally (0.3.1 made it the
     # keyword attribute that CI's 0.4.0 covers).
     name: FlyDSL ${{ matrix.flydsl }} compat (MI355X_AINIC)
-    runs-on: [self-hosted, MI355X-AINIC-PIT-G17]
+    # Single node and no NIC, so either MI355X-1N host (see ci_cco.yml).
+    runs-on: [self-hosted, MI355X-1N]
     strategy:
       fail-fast: false
       max-parallel: 1  # each leg uses all 8 GPUs; never share a host
@@ -1129,18 +1130,37 @@ jobs:
       MORI_RDMA_DEVICES: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7  # as ci_cco.yml
       MORI_RDMA_SL: 3
       MORI_RDMA_TC: 104
-      # Pinned for the same reason as test-wheel's socket_ifname: on this host
-      # auto-detection picks eno1, which does not accept local TCP.
-      MORI_SOCKET_IFNAME: eno0
-      NCCL_SOCKET_IFNAME: eno0
       IMAGE: rocm/mori:ci-flydsl-${{ matrix.flydsl }}
       BASE_IMAGE: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
       CONTAINER: mori_flydsl_compat_${{ github.run_id }}_${{ strategy.job-index }}
     timeout-minutes: 90
     steps:
+      # The same as ci_cco.yml's Host settings: a value written to $GITHUB_ENV
+      # overrides the env above in the steps that follow.
+      - name: Host settings
+        run: |
+          case "$RUNNER_NAME" in
+            pit2-p03-g17)
+              # Auto-detection picks eno1, which does not accept local TCP.
+              printf 'CT=docker\nMORI_SOCKET_IFNAME=eno0\nNCCL_SOCKET_IFNAME=eno0\n' >> "$GITHUB_ENV"
+              ;;
+            mi355-gpu-49)
+              # Rootless podman, interface auto-detection works, and HSA_USE_SVM=0
+              # for the reason given in ci_cco.yml's cco-v2-test.
+              printf 'CT=podman\nHSA_USE_SVM=0\n' >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "::error::no host settings for runner $RUNNER_NAME"
+              exit 1
+              ;;
+          esac
+
       # Must precede Checkout: see the matching step in the build-wheel job.
+      # Rootless podman already maps container root to the runner user, so it
+      # needs no chown (one to the runner's uid would map to a subordinate uid).
       - name: Reset workspace ownership
         run: |
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && exit 0
           mkdir -p $GITHUB_WORKSPACE
           for IMG in $IMAGE $BASE_IMAGE; do
             $CT image inspect "$IMG" >/dev/null 2>&1 || continue
@@ -1163,13 +1183,16 @@ jobs:
 
       - name: Start container
         run: |
+          # An interface and HSA_USE_SVM only when the host sets one: cco reads an
+          # empty MORI_SOCKET_IFNAME as an interface named "".
           $CT rm -f $CONTAINER 2>/dev/null || true
           CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
             -e MORI_RDMA_DEVICES=$MORI_RDMA_DEVICES \
             -e MORI_RDMA_SL=$MORI_RDMA_SL \
             -e MORI_RDMA_TC=$MORI_RDMA_TC \
-            -e MORI_SOCKET_IFNAME=$MORI_SOCKET_IFNAME \
-            -e NCCL_SOCKET_IFNAME=$NCCL_SOCKET_IFNAME \
+            ${MORI_SOCKET_IFNAME:+-e MORI_SOCKET_IFNAME=$MORI_SOCKET_IFNAME} \
+            ${NCCL_SOCKET_IFNAME:+-e NCCL_SOCKET_IFNAME=$NCCL_SOCKET_IFNAME} \
+            ${HSA_USE_SVM:+-e HSA_USE_SVM=$HSA_USE_SVM} \
             -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE \
             -w $GITHUB_WORKSPACE \
             $IMAGE sleep infinity
@@ -1221,7 +1244,9 @@ jobs:
       - name: Cleanup
         if: always()
         run: |
-          $CT exec $CONTAINER chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
+          # No chown under rootless podman (see Reset workspace ownership).
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && ROOTLESS=1 || ROOTLESS=
+          [ -n "$ROOTLESS" ] || $CT exec $CONTAINER chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           CONTAINER_RUNTIME=$CT bash docker/ci_stop.sh $CONTAINER || true
           # Only this leg's FlyDSL layer is unique; the rest is shared with ci-cco.
           $CT rmi -f $IMAGE 2>/dev/null || true
