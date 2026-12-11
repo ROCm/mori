@@ -3808,6 +3808,9 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
     }
     // No value means fallback; an attempted copy settles only its gathered keys.
     if (copied.has_value()) {
+      // A fused attempt requires all candidates to be resolved local hits.
+      if (dbg != nullptr && dbg->object_size == 0)
+        dbg->object_size = resolutions[candidates.front()].size;
       if (*copied) {
         for (size_t i : gathered) {
           results[i] = true;

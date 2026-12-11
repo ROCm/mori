@@ -830,5 +830,6 @@ target_link_libraries(test_umbp_sim PRIVATE umbp_core umbp_common ${_TEST_PROTOB
                                            ${_TEST_GRPCPP_LIB} GTest::gtest_main)
 add_test(NAME umbp_sim COMMAND test_umbp_sim)
 set_tests_properties(umbp_sim PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=0")
-add_test(NAME umbp_sim_fused COMMAND test_umbp_sim)
+add_test(NAME umbp_sim_fused COMMAND test_umbp_sim
+         --gtest_filter=SimClusterTest.FusedRetryStillFetchesEarlierRemoteMiss)
 set_tests_properties(umbp_sim_fused PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1")

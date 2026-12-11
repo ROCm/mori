@@ -287,6 +287,8 @@ gather. Other unsupported batches use the existing path. An execution failure
 is reported as a failed restore, not retried as an unsupported batch. CPU
 validation, object resolution, and source-page lifetime holds remain in place
 through kernel completion.
+When both fused gather and `UMBP_HBM_COPY_HSA` are enabled, eligible restores
+use fused gather first and are not counted in the HBM copy-engine path statistics.
 
 If stream synchronization fails, the failed stream is discarded and the same
 process-wide failure latch used by the existing gather kernel is set. Subsequent

@@ -118,7 +118,8 @@ class HbmCopyEngine final : public TransferEngine {
   void ClearHostGatherRegions();
 
   // nullopt: no copy; false: failed; true: candidates contains the copied objects.
-  // copy_seconds optionally accumulates metadata upload, kernel launch, and wait time.
+  // copy_seconds optionally accumulates stream acquisition, metadata upload, kernel launch, and
+  // synchronization time.
   std::optional<bool> CopyPagedRanges(const MediumBackend& backend, std::vector<size_t>& candidates,
                                       const std::vector<ResolvedEntry>& resolved,
                                       const std::vector<std::vector<void*>>& dsts,

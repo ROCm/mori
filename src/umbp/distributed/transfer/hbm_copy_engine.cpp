@@ -43,8 +43,8 @@
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/device_gather.h"
-#include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/common/hsa_batch_copy.h"
+#include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/distributed/transfer/restore_scheduler.h"
 
@@ -740,10 +740,13 @@ std::optional<bool> HbmCopyEngine::CopyPagedRanges(const MediumBackend& backend,
   if (ranges.empty()) return std::nullopt;
   ScopedHipDevice device_guard(device);
   if (!device_guard.IsValid()) return std::nullopt;
-  hipStream_t stream = GatherStreamPool::Instance().Acquire(device);
-  if (!stream) return std::nullopt;
   const auto started =
       copy_seconds ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  hipStream_t stream = GatherStreamPool::Instance().Acquire(device);
+  if (!stream) {
+    if (copy_seconds) *copy_seconds += Seconds(started, std::chrono::steady_clock::now());
+    return std::nullopt;
+  }
   const bool launched = LaunchDevicePagedGather(
       object_page_offsets.data(), object_page_offsets.size(), page_size, page_addresses.data(),
       page_addresses.size(), ranges.data(), ranges.size(), device, stream);
