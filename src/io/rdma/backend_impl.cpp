@@ -1339,7 +1339,7 @@ void NotifManager::MainLoop() {
     while (running.load()) {
       FlushRoundStats roundStats;
       bool handledCqEvent = false;
-      int nfds = epoll_wait(epfd, events, maxEvents, 0 /*ms*/);
+      int nfds = epoll_wait(epfd, events, maxEvents, 5 /*ms*/);
       for (int i = 0; i < nfds; ++i) {
         EndpointId eid = events[i].data.u64;
 
@@ -1440,10 +1440,11 @@ void NotifManager::Start() {
 
 void NotifManager::Shutdown() {
   running.store(false);
-  if (config.pollCqMode == PollCqMode::EVENT) {
-    epfd = close(epfd);
-  }
   if (thd.joinable()) thd.join();
+  if (epfd >= 0) {
+    close(epfd);
+    epfd = -1;
+  }
 }
 
 /* ----------------------------------------------------------------------------------------------
