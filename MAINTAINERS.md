@@ -18,8 +18,8 @@ Core maintainers own each path that no module below claims. Examples are `docs`,
 
 - [@jhchouuu](https://github.com/jhchouuu) is not on the folders of MORI-IO, MORI-UMBP
   and MORI-CCL.
-- [@TianDi101](https://github.com/TianDi101) is not on the folders of MORI-EP, except
-  the shared folder `python/mori/ops` (see below).
+- [@TianDi101](https://github.com/TianDi101) is not on the folders of MORI-EP, and not
+  on the shared folder `python/mori/ops` (see below).
 
 ## Module maintainers
 
