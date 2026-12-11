@@ -52,11 +52,11 @@ struct CcoLsaKey {
   int vpodSize;              // UALink vpod_size (0 if n/a)
   unsigned char ppodId[16];  // UALink ppod_id UUID (zeros if n/a)
   int hostLead;              // lowest rank on this rank's host: equal iff same host
-  // For error messages only; never compared.
-  int fabricDisabled;  // MORI_CCO_FABRIC_DISABLE set on this rank
-  int ualinkPresent;   // the GPU has a UALink link, ready or not
-  char bdf[16];        // the GPU's PCI address
-  char ualink[32];     // its UALink state, e.g. "UALoE/active" or "none"
+  int fabricDisabled;        // MORI_CCO_FABRIC_DISABLE set on this rank
+  // For messages only; never decide the grouping.
+  int ualinkPresent;  // the GPU has a UALink link, ready or not
+  char bdf[16];       // the GPU's PCI address
+  char ualink[32];    // its UALink state, e.g. "UALoE/active" or "none"
   char host[48];
 };
 
@@ -81,14 +81,17 @@ struct CcoLsaDecision {
   CcoLsaGrouping grouping{CcoLsaGrouping::kHost};
   int manualCnt{0}, fabricCnt{0}, disabledCnt{0}, ualinkCnt{0};
   bool spansHosts{false};
-  int vpodRank{-1};           // kBrokenVpod: a ready rank of the vPOD that spans hosts
-  std::vector<int> notReady;  // ranks off the fabric, when some others are on it
+  int vpodRank{-1};  // kBrokenVpod: a ready rank of the vPOD that spans hosts
+  // Ranks off the fabric, when some others are on it; for kBrokenVpod, only those on a host
+  // of a vPOD that spans hosts.
+  std::vector<int> notReady;
 };
 
 // The job-wide grouping. Depends only on the allgathered keys, so every rank decides alike.
-// A fabric ready on only some ranks is an error only where it was meant to join hosts: two
-// ready ranks on different hosts in one vPOD. A host outside any vPOD, or with no UALink, falls
-// back to host LSA, as callers that need the fabric across hosts check lsa_size themselves.
+// A fabric ready on only some ranks is an error only where it was meant to join hosts: a rank
+// off the fabric on a host whose ready ranks share a vPOD with another host. A host outside
+// every such vPOD, or with no UALink, falls back to host LSA at any host count, as callers that
+// need the fabric across hosts check lsa_size themselves.
 inline CcoLsaDecision CcoDecideLsaGrouping(const std::vector<CcoLsaKey>& keys) {
   CcoLsaDecision d;
   const int n = static_cast<int>(keys.size());
@@ -113,15 +116,24 @@ inline CcoLsaDecision CcoDecideLsaGrouping(const std::vector<CcoLsaKey>& keys) {
   for (int pe = 0; pe < n; pe++)
     if (keys[pe].mode != CCO_LSA_FABRIC) d.notReady.push_back(pe);
   if (d.disabledCnt > 0 || !d.spansHosts) return d;
+  std::vector<char> crossHost(n, 0);  // ready, and its vPOD has a ready rank on another host
   for (int a = 0; a < n; a++) {
     if (keys[a].mode != CCO_LSA_FABRIC) continue;
-    for (int b = a + 1; b < n; b++) {
-      if (keys[b].hostLead != keys[a].hostLead && CcoLsaKeySame(keys[a], keys[b])) {
-        d.grouping = CcoLsaGrouping::kBrokenVpod;
-        d.vpodRank = a;
-        return d;
-      }
+    for (int b = 0; b < n && !crossHost[a]; b++)
+      crossHost[a] = keys[b].hostLead != keys[a].hostLead && CcoLsaKeySame(keys[a], keys[b]);
+  }
+  std::vector<int> broken;
+  for (int pe : d.notReady) {
+    for (int a = 0; a < n; a++) {
+      if (!crossHost[a] || keys[a].hostLead != keys[pe].hostLead) continue;
+      broken.push_back(pe);
+      if (d.vpodRank < 0) d.vpodRank = a;
+      break;
     }
+  }
+  if (!broken.empty()) {
+    d.grouping = CcoLsaGrouping::kBrokenVpod;
+    d.notReady = broken;
   }
   return d;
 }

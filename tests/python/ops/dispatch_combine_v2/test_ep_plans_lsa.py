@@ -29,15 +29,8 @@ import mori.cco.communicator as communicator
 from mori.ops.dispatch_combine_v2 import ep_plans
 
 
-class _Plan:
-    _kernel = "ep_dispatch"
-
-    def __init__(self, world_size):
-        self.info = {"worldSize": world_size}
-        self.closed = False
-
-    def close(self):
-        self.closed = True
+class _Compiled(Exception):
+    """Raised by the stubbed JIT plan constructor: the check let the plan through."""
 
 
 @pytest.fixture
@@ -53,27 +46,50 @@ def lsa_of_window(monkeypatch):
     return teams
 
 
+@pytest.fixture
+def no_jit(monkeypatch):
+    def compile_(self, **kwargs):
+        raise _Compiled
+
+    monkeypatch.setattr(ep_plans._EpDispatchJitPlan, "__init__", compile_)
+    monkeypatch.setattr(ep_plans._EpCombineJitPlan, "__init__", compile_)
+
+
+def _args(handle, world_size=8):
+    return {"arena": SimpleNamespace(handle=handle), "world_size": world_size}
+
+
 def test_refuses_a_team_smaller_than_the_plan(lsa_of_window):
-    lsa_of_window[0x1000] = (
-        4  # two hosts of 4, fabric off: each rank maps only its host
-    )
-    plan = _Plan(8)
+    lsa_of_window[0x1000] = 4  # two hosts of 4, fabric off: each rank maps its host
     with pytest.raises(ValueError, match="only 4 are in this rank's LSA team"):
-        ep_plans._check_lsa_covers_world(plan, SimpleNamespace(handle=0x1000))
-    assert plan.closed
+        ep_plans._check_lsa_covers_world("ep_dispatch", _args(0x1000))
 
 
 def test_accepts_a_team_that_holds_every_rank(lsa_of_window):
     lsa_of_window[0x1000] = 8
-    plan = _Plan(8)
-    ep_plans._check_lsa_covers_world(plan, SimpleNamespace(handle=0x1000))
-    assert not plan.closed
+    ep_plans._check_lsa_covers_world("ep_dispatch", _args(0x1000))
 
 
 @pytest.mark.parametrize(
-    "arena", [None, SimpleNamespace(handle=0), SimpleNamespace(handle=0x2000)]
+    "kwargs",
+    [
+        {"world_size": 8},
+        {"arena": None, "world_size": 8},
+        _args(0),
+        _args(0x2000),  # not a cco window
+        {"arena": SimpleNamespace(handle=0x1000)},  # no world_size to check against
+    ],
 )
-def test_skips_arenas_that_are_not_cco_windows(lsa_of_window, arena):
-    plan = _Plan(8)
-    ep_plans._check_lsa_covers_world(plan, arena)
-    assert not plan.closed
+def test_skips_what_it_cannot_check(lsa_of_window, kwargs):
+    lsa_of_window[0x1000] = 4
+    ep_plans._check_lsa_covers_world("ep_dispatch", kwargs)
+
+
+@pytest.mark.parametrize("plan", ["EpDispatchPlan", "EpCombinePlan"])
+def test_plans_check_before_compiling(lsa_of_window, no_jit, plan):
+    lsa_of_window[0x1000] = 4
+    with pytest.raises(ValueError, match="LSA team"):
+        getattr(ep_plans, plan)(**_args(0x1000))
+    lsa_of_window[0x1000] = 8
+    with pytest.raises(_Compiled):
+        getattr(ep_plans, plan)(**_args(0x1000))

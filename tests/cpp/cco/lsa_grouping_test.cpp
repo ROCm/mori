@@ -66,7 +66,7 @@ CcoLsaKey Manual(int host, int vpod) {
   return k;
 }
 
-// Ranks 4h..4h+3 sit on host h (hostLead 4h), as torchrun lays them out.
+// The hosts' ranks in rank order. Each key's hostLead must be the first rank of its host.
 std::vector<CcoLsaKey> Hosts(std::vector<std::vector<CcoLsaKey>> perHost) {
   std::vector<CcoLsaKey> keys;
   for (auto& h : perHost) keys.insert(keys.end(), h.begin(), h.end());
@@ -121,13 +121,45 @@ TEST(CcoLsaGrouping, PartialFabricInDifferentVpodsFallsBack) {
   EXPECT_EQ(CcoDecideLsaGrouping(byPpod).grouping, CcoLsaGrouping::kHost);
 }
 
-TEST(CcoLsaGrouping, ThreeHostsOneBrokenVpodFails) {
-  auto keys = Hosts({{Fabric(0, 2), Fabric(0, 2)},
+TEST(CcoLsaGrouping, ThreeHostsWithOneOffTheFabricFallBack) {
+  // vPOD 2 joins hosts 0 and 2; host 4 has no UALink, or is out of the vPOD.
+  for (bool ualink : {false, true}) {
+    auto keys = Hosts({{Fabric(0, 2), Fabric(0, 2)},
+                       {Fabric(2, 2), Fabric(2, 2)},
+                       {NotReady(4, ualink), NotReady(4, ualink)}});
+    auto d = CcoDecideLsaGrouping(keys);
+    EXPECT_EQ(d.grouping, CcoLsaGrouping::kHost) << "ualink " << ualink;
+    EXPECT_EQ(d.notReady, (std::vector<int>{4, 5}));
+  }
+}
+
+TEST(CcoLsaGrouping, ThreeHostsLinkDownInsideTheVpodFails) {
+  // Only the rank on a host of the vPOD is reported, not host 4, which has no UALink.
+  auto keys = Hosts({{Fabric(0, 2), NotReady(0)},
                      {Fabric(2, 2), Fabric(2, 2)},
                      {NotReady(4, false), NotReady(4, false)}});
   auto d = CcoDecideLsaGrouping(keys);
   EXPECT_EQ(d.grouping, CcoLsaGrouping::kBrokenVpod);
-  EXPECT_EQ(d.notReady, (std::vector<int>{4, 5}));
+  EXPECT_EQ(d.notReady, std::vector<int>{1});
+  EXPECT_EQ(d.vpodRank, 0);
+}
+
+TEST(CcoLsaGrouping, FourHostsTwoVpods) {
+  // vPOD 2 = hosts 0 and 2, healthy; vPOD 3 = hosts 4 and 6.
+  auto hostOut = Hosts({{Fabric(0, 2), Fabric(0, 2)},
+                        {Fabric(2, 2), Fabric(2, 2)},
+                        {Fabric(4, 3), Fabric(4, 3)},
+                        {NotReady(6), NotReady(6)}});
+  EXPECT_EQ(CcoDecideLsaGrouping(hostOut).grouping, CcoLsaGrouping::kHost);
+
+  auto linkDown = Hosts({{Fabric(0, 2), Fabric(0, 2)},
+                         {Fabric(2, 2), Fabric(2, 2)},
+                         {Fabric(4, 3), Fabric(4, 3)},
+                         {Fabric(6, 3), NotReady(6)}});
+  auto d = CcoDecideLsaGrouping(linkDown);
+  EXPECT_EQ(d.grouping, CcoLsaGrouping::kBrokenVpod);
+  EXPECT_EQ(d.notReady, std::vector<int>{7});
+  EXPECT_EQ(linkDown[d.vpodRank].vpodId, 3);
 }
 
 TEST(CcoLsaGrouping, SingleHostWithALinkDownUsesHostLsa) {

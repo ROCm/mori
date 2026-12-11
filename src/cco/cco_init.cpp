@@ -574,9 +574,10 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
   // Each rank computes its LSA-team key (host / manual vPOD / UALink fabric),
   // then we allgather + decide the job-wide grouping. Manual (MORI_VPOD_ID) is
   // all-or-none; UALink fabric grouping only kicks in when EVERY rank reports a
-  // ready fabric. A job across hosts where only some ranks report one has a
-  // broken fabric, and fails here rather than in its first cross-host access;
-  // MORI_CCO_FABRIC_DISABLE=1 runs it with host LSA instead.
+  // ready fabric. A rank off the fabric on a host whose vPOD joins another host
+  // means a link is down there: the job fails here rather than in its first
+  // cross-host access (MORI_CCO_FABRIC_DISABLE=1 runs it with host LSA). Any
+  // other partial fabric falls back to host LSA.
   CcoLsaKey myKey;
   CcoComputeLsaKey(comm->hipDev, &myKey);
   myKey.hostLead = comm->rank;
@@ -597,9 +598,6 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
         "be all-or-none across the job.",
         lsa.manualCnt, comm->worldSize);
   } else if (lsa.grouping == CcoLsaGrouping::kBrokenVpod) {
-    // A vPOD meant to join hosts is missing members: a link is down. Host LSA would leave
-    // the hosts reachable only over RDMA, and fabric-only callers would hang on their
-    // first cross-host access instead of failing here.
     if (comm->rank == 0) {
       MORI_SHMEM_ERROR(
           "ccoCommCreate: UALink vPOD ({}) spans hosts, but only {}/{} ranks are on a ready "
@@ -617,8 +615,8 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
   } else if (lsa.grouping == CcoLsaGrouping::kHost && comm->rank == 0) {
     if (!lsa.notReady.empty() && lsa.spansHosts && lsa.disabledCnt == 0) {
       MORI_SHMEM_WARN(
-          "ccoCommCreate: the UALink fabric is ready on only {}/{} ranks and joins no two "
-          "hosts; using host LSA, so the hosts reach each other over RDMA only. Not ready: {}",
+          "ccoCommCreate: the UALink fabric is ready on only {}/{} ranks; using host LSA, so "
+          "the hosts reach each other over RDMA only. Not ready: {}",
           lsa.fabricCnt, comm->worldSize, CcoLsaRankList(allKeys, lsa.notReady));
     } else if (!lsa.notReady.empty()) {
       MORI_SHMEM_INFO("ccoCommCreate: UALink fabric ready on only {}/{} ranks — using host LSA{}",
@@ -635,6 +633,7 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
       lsa.grouping == CcoLsaGrouping::kBrokenVpod) {
     delete comm->ctx;
     comm->bootNet->Finalize();
+    delete comm->bootNet;
     delete comm;
     *outComm = nullptr;
     return -1;
@@ -666,6 +665,7 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
           comm->rank, firstInTeam, lastInTeam, lsaCount);
       delete comm->ctx;
       comm->bootNet->Finalize();
+      delete comm->bootNet;
       delete comm;
       *outComm = nullptr;
       return -1;
@@ -682,6 +682,7 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
             comm->rank, lsaCount, r, allLsaSizes[r]);
         delete comm->ctx;
         comm->bootNet->Finalize();
+        delete comm->bootNet;
         delete comm;
         *outComm = nullptr;
         return -1;
@@ -776,6 +777,7 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
           comm->lsaSize);
       delete comm->ctx;
       comm->bootNet->Finalize();
+      delete comm->bootNet;
       delete comm;
       *outComm = nullptr;
       return -1;
