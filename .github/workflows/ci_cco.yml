@@ -923,17 +923,24 @@ jobs:
           # dispatch takes v2_ll's per-token receive, bf16 at this hidden its
           # per-expert one; it combines in bf16, since a GPU compiles a combine
           # only in its own fp8 format (gfx942 fnuz, gfx950 e4m3).
+          #
+          # The proxy: cases run the same kernels over ccoProxy (MORI_EP_TRANSPORT=proxy), one per
+          # family, with the active count switching as above.
           for CASE in "v2 128 --num-qp 8" "v2 4096 --num-qp 8" "v2_ll 128 --num-qp 8" \
                       "auto 128 --num-qp 8" \
                       "v2 4096 --num-qp 8 -- --active-qp-counts 1,2,4,8" \
                       "v2_ll 128 --num-qp 8 -- --active-qp-counts 1,2,4,8" \
                       "v2 128 --num-qp 8 -- --routing dropped" \
                       "v2_ll 128 --num-qp 8 -- --routing dropped" \
-                      "v2_ll 128 --num-qp 8 --dtype fp8_e4m3 --combine-dtype bf16 -- --routing dropped"; do
+                      "v2_ll 128 --num-qp 8 --dtype fp8_e4m3 --combine-dtype bf16 -- --routing dropped" \
+                      "proxy:v2 4096 --num-qp 8 -- --active-qp-counts 1,2,4,8" \
+                      "proxy:v2_ll 128 --num-qp 8 -- --active-qp-counts 1,2,4,8"; do
+            XENV=""
+            if [[ "$CASE" == proxy:* ]]; then XENV="-e MORI_EP_TRANSPORT=proxy"; CASE="${CASE#proxy:}"; fi
             set -- $CASE; KERNEL=$1; TOKENS=$2; shift 2; EXTRA="$*"
-            echo "=== cco test kernel=$KERNEL max-tokens=$TOKENS $EXTRA port=$PORT ==="
+            echo "=== cco test kernel=$KERNEL max-tokens=$TOKENS $EXTRA $XENV port=$PORT ==="
             NODE2_CMD=(
-              $CT exec -e MORI_INTERNODE_TIMEOUT=900 $CONTAINER bash $SCRIPT
+              $CT exec -e MORI_INTERNODE_TIMEOUT=900 $XENV $CONTAINER bash $SCRIPT
               --rank 1 --master-addr $NODE1_HOST --master-port $PORT
               --ifname $NODE2_IFNAME --entry $ENTRY
               --cmd test --kernel-type $KERNEL --quant-type none --dtype bf16
@@ -941,7 +948,7 @@ jobs:
             )
             ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "${NODE2_CMD[*]}" &
             NODE2_PID=$!
-            $CT exec -e MORI_INTERNODE_TIMEOUT=900 $CONTAINER bash $SCRIPT \
+            $CT exec -e MORI_INTERNODE_TIMEOUT=900 $XENV $CONTAINER bash $SCRIPT \
               --rank 0 --master-addr $NODE1_HOST --master-port $PORT \
               --ifname $NODE1_IFNAME --entry $ENTRY \
               --cmd test --kernel-type $KERNEL --quant-type none --dtype bf16 \

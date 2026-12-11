@@ -268,6 +268,41 @@ def asyncll_regions(cfg):
     return [(name, regions[name]) for name in order]
 
 
+KIWI_FLAG_STRIDE = 64
+
+
+def kiwi_comb_slot_bytes(cfg):
+    """One combine row: the hidden payload at max_token_type_size, padded to 16 B."""
+    return (cfg.hidden_dim * cfg.max_token_type_size + 15) // 16 * 16
+
+
+def kiwi_regions(cfg):
+    """``[(name, nbytes)]`` for the kiwi family: :func:`internode_regions`, whose
+    output, metadata and recv-map regions kiwi writes in the same layout, plus its
+    own five. Must match KiwiLayout in ep_kiwi_kernel.hpp.
+
+      * ``kiwi_send``: ``M`` slots, this rank's packed cross-node rows by token;
+      * ``kiwi_recv``: ``W * M`` slots, dispatch rows at ``srcRank * M + slot``,
+        reused as combine's cross-node send staging;
+      * ``kiwi_comb_recv``: ``W * M`` combine rows at ``producer * M + srcTokId``;
+      * ``kiwi_flags``: one u64 per dispatch row then per combine row, 64 B apart;
+      * ``kiwi_cells``: per source a (count, epoch) pair, a combine barrier word and
+        a probe word.
+
+    A slot is hidden | indices | weights | scales | srcTokId, the same size as
+    :func:`xfer_bytes_per_token`.
+    """
+    w, m = cfg.world_size, cfg.max_num_inp_token_per_rank
+    slot = xfer_bytes_per_token(cfg)
+    return internode_regions(cfg) + [
+        ("kiwi_send", m * slot),
+        ("kiwi_recv", w * m * slot),
+        ("kiwi_comb_recv", w * m * kiwi_comb_slot_bytes(cfg)),
+        ("kiwi_flags", 2 * w * m * KIWI_FLAG_STRIDE),
+        ("kiwi_cells", 32 * w),
+    ]
+
+
 _SEG_ALIGN = 256
 
 

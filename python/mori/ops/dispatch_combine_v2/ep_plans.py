@@ -298,3 +298,21 @@ def asyncll_plan(name):
         plan = make_plan(f"ep_asyncll_{name}", enums=_INTERNODE_ENUMS)
         _asyncll_seg_plans[name] = plan
     return plan
+
+
+# Kiwi (internode_kernel="kiwi"): the internode Request and Args schema again,
+# one dispatch and one combine pass plus the construction-time transport probe.
+# Made on first use, like the segmented passes.
+KIWI_PASSES = ("dispatch", "combine", "probe")
+EP_KIWI_PLANS = {}
+
+
+def kiwi_plan(name):
+    """The Plan class of kiwi pass `name`."""
+    if name not in KIWI_PASSES:
+        raise KeyError(f"no kiwi pass {name!r}; expected one of {KIWI_PASSES}")
+    plan = EP_KIWI_PLANS.get(name)
+    if plan is None:
+        plan = make_plan(f"ep_kiwi_{name}", enums=_INTERNODE_ENUMS)
+        EP_KIWI_PLANS[name] = plan
+    return plan

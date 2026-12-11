@@ -298,7 +298,12 @@ __device__ inline int LanePe(const EpInterNodeDeviceCfg& config, int expert, int
   X(interNodeBlocksBarrier, "p")         \
   X(crossDeviceBarrierFlag, "p")         \
   X(dispReceiverIdxMap, "p")             \
-  X(segStride, "u64")
+  X(segStride, "u64")                    \
+  X(offKiwiSend, "u64")                  \
+  X(offKiwiRecv, "u64")                  \
+  X(offKiwiCombRecv, "u64")              \
+  X(offKiwiFlags, "u64")                 \
+  X(offKiwiCells, "u64")
 
 #define MORI_EP_INTERNODE_ARGS_SCHEMA_ENTRY(name, tag) #name ":" tag ","
 // Trailing comma: the binding skips empty items, so there is no last-element
@@ -391,6 +396,17 @@ struct EpInterNodeArgs {
   // struct still ends on an 8-byte boundary (see the tail-padding assert).
   uint64_t segStride{0};
 
+  // Kiwi only (kiwi_regions); 0 for every other family, whose arenas do not
+  // carry these regions. Send staging [M] slots; dispatch receive [W*M] slots
+  // indexed srcRank*M + srcSlot; combine receive [W*M] rows indexed
+  // producerRank*M + srcTokId; readiness flags; and the per-source cells that
+  // carry counts, the combine barrier and the transport probe.
+  uint64_t offKiwiSend{0};
+  uint64_t offKiwiRecv{0};
+  uint64_t offKiwiCombRecv{0};
+  uint64_t offKiwiFlags{0};
+  uint64_t offKiwiCells{0};
+
   // An offset as something addressable. Built per access; the three members are
   // all the accessors need, so this costs nothing at -O2.
   __device__ __host__ EpInterNodeRegion reg(uint64_t off) const {
@@ -416,7 +432,7 @@ constexpr bool EpInterNodeArgsOffsetsAscend() {
 
 }  // namespace detail
 
-static_assert(detail::kEpInterNodeArgsFieldCount == 42,
+static_assert(detail::kEpInterNodeArgsFieldCount == 47,
               "added an EpInterNodeArgs field -- add it to MORI_EP_INTERNODE_ARGS_FIELDS in "
               "the same position and bump this count");
 static_assert(detail::EpInterNodeArgsOffsetsAscend(),
@@ -434,7 +450,7 @@ static_assert(detail::EpInterNodeArgsOffsetsAscend(),
 // state. Nothing else catches it -- both layouts have the SAME sizeof, so the
 // binding's size check passes, and the ascending-offset assert above is about
 // the fields, not about what follows them.
-static_assert(offsetof(EpInterNodeArgs, segStride) + sizeof(EpInterNodeArgs::segStride) ==
+static_assert(offsetof(EpInterNodeArgs, offKiwiCells) + sizeof(EpInterNodeArgs::offKiwiCells) ==
                   sizeof(EpInterNodeArgs),
               "EpInterNodeArgs has tail padding -- the binding would place devComm before "
               "C++ does. End on an 8-byte boundary (update the name here if it changes)");

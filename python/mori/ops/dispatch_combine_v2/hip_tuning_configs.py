@@ -877,6 +877,15 @@ class ScheduleEntry(NamedTuple):
     combine: KernelConfig
 
 
+class ScheduleBand(NamedTuple):
+    """The schedule one internode family serves, for calls whose
+    max_num_inp_token_across_ranks is at most ``max_tokens`` (None: the rest)."""
+
+    family: str | None
+    max_tokens: int | None
+    rows: tuple[ScheduleEntry, ...]
+
+
 def resolve_schedule(
     cfg, cu_count=None, kernel_family=None
 ) -> tuple[ScheduleEntry, ...]:
@@ -914,6 +923,8 @@ def resolve_schedule(
         )
 
     family = kernel_family or internode_kernel_family(cfg)
+    if family == "kiwi":
+        return kiwi_schedule(cu_count=cu_count)
     geometries = internode_schedule(cfg, cu_count=cu_count, kernel_family=family)
     entries = []
     for ceiling, dispatch, combine, load_first in geometries:
@@ -940,26 +951,76 @@ def resolve_schedule(
     return tuple(entries)
 
 
-def resolve_ll_schedule(cfg, cu_count=None) -> tuple[ScheduleEntry, ...]:
-    """The v2_ll schedule an internode "auto" op runs for calls whose
-    max_num_inp_token_across_ranks is at most internode_auto_ll_max_tokens.
+# Kiwi's own launch rule (dispatch_combine_kiwi's generic tuning): blocks per call
+# by max_num_inp_token_across_ranks, the same grid for both phases.
+KIWI_BLOCK_BANDS = ((1, 12), (2, 20), (32, 32), (64, 64), (None, 256))
+# Must match ep_kiwi_spec.hpp (kKiwiWarpPerBlock, kKiwiMaxTopk, kKiwiMaxWorldSize).
+KIWI_WARP_PER_BLOCK = 16
+KIWI_MAX_TOPK = 16
+KIWI_MAX_WORLD_SIZE = 64
 
-    resolve_schedule() for kernel_family="v2_ll", up to and including the first
-    bucket whose ceiling reaches the crossover, which internode_schedule() makes
-    a bucket edge. Empty for every other op; resolve_schedule() alone serves it.
+
+def kiwi_schedule(cu_count=None) -> tuple[ScheduleEntry, ...]:
+    """KIWI_BLOCK_BANDS as schedule rows. Both kernels wait on a grid barrier, so
+    each grid is capped at ``cu_count`` (one 1024-thread block per CU); bands the
+    cap makes identical are merged."""
+    rows = []
+    for ceiling, blocks in KIWI_BLOCK_BANDS:
+        if cu_count:
+            blocks = min(blocks, cu_count)
+        spec = KernelConfig("kiwi", blocks, KIWI_WARP_PER_BLOCK)
+        if rows and rows[-1].dispatch == spec:
+            rows[-1] = ScheduleEntry(ceiling, spec, spec)
+        else:
+            rows.append(ScheduleEntry(ceiling, spec, spec))
+    return tuple(rows)
+
+
+def resolve_band_schedules(cfg, cu_count=None) -> tuple[ScheduleBand, ...]:
+    """Every family's schedule, in internode_family_bands() order.
+
+    A band with a ceiling keeps resolve_schedule()'s rows for its family up to
+    and including the first bucket that reaches the ceiling, which
+    internode_schedule() makes a bucket edge; the last band keeps them all.
+    Intranode and AsyncLL ops have one band, family None.
     """
+    if getattr(cfg, "async_ll", False) or not cfg.is_internode:
+        return (ScheduleBand(None, None, resolve_schedule(cfg, cu_count=cu_count)),)
+    bands = []
+    for family, ceiling in internode_family_bands(cfg):
+        rows = []
+        for row in resolve_schedule(cfg, cu_count=cu_count, kernel_family=family):
+            rows.append(row)
+            if ceiling is not None and (
+                row.max_tokens is None or row.max_tokens >= ceiling
+            ):
+                break
+        bands.append(ScheduleBand(family, ceiling, tuple(rows)))
+    return tuple(bands)
+
+
+def band_for(bands, max_tokens):
+    """The band a call runs: the first whose ceiling covers ``max_tokens``, the
+    last without one."""
+    if max_tokens is not None:
+        for band in bands:
+            if band.max_tokens is None or max_tokens <= band.max_tokens:
+                return band
+    return bands[-1]
+
+
+def resolve_ll_schedule(cfg, cu_count=None) -> tuple[ScheduleEntry, ...]:
+    """The v2_ll band's rows of an internode "auto" op, else ()."""
     if (
         getattr(cfg, "async_ll", False)
         or not cfg.is_internode
         or cfg.internode_kernel != "auto"
     ):
         return ()
-    rows = []
-    for row in resolve_schedule(cfg, cu_count=cu_count, kernel_family="v2_ll"):
-        rows.append(row)
-        if row.max_tokens is None or row.max_tokens >= cfg.internode_auto_ll_max_tokens:
-            break
-    return tuple(rows)
+    for band in resolve_band_schedules(cfg, cu_count=cu_count):
+        if band.family == "v2_ll":
+            return band.rows
+    return ()
 
 
 def describe_schedule(cfg, schedule) -> str:
@@ -1159,6 +1220,7 @@ _INTERNODE_TABLE_DIR = Path(__file__).parent / "tuning_configs"
 _V2_KERNEL_TYPES = {
     "v2": "InterNodeV2",
     "v2_ll": "InterNodeV2LL",
+    "kiwi": "InterNodeKiwi",
     "intra": "IntraNodeV2",
 }
 _INTERNODE_PHASES = ("dispatch", "combine")
@@ -1168,20 +1230,28 @@ _INTERNODE_GEOMETRY_FIELDS = (
 )
 
 
-def internode_kernel_family(cfg, *, max_tokens=None):
-    """Resolve auto from the call's max token count across ranks; v2 without one."""
+def internode_family_bands(cfg):
+    """(family, inclusive max_num_inp_token_across_ranks ceiling) per band, in
+    selection order; the last band has no ceiling. An explicit family is one band."""
     if cfg.internode_kernel != "auto":
-        return cfg.internode_kernel
-    if max_tokens is not None and max_tokens <= cfg.internode_auto_ll_max_tokens:
-        return "v2_ll"
-    return "v2"
+        return ((cfg.internode_kernel, None),)
+    return (("v2_ll", cfg.internode_auto_ll_max_tokens), ("v2", None))
+
+
+def internode_kernel_family(cfg, *, max_tokens=None):
+    """Resolve auto from the call's max token count across ranks: the first band
+    whose ceiling covers it, the last band without one."""
+    bands = internode_family_bands(cfg)
+    if max_tokens is not None:
+        for family, ceiling in bands:
+            if ceiling is None or max_tokens <= ceiling:
+                return family
+    return bands[-1][0]
 
 
 def internode_kernel_families(cfg):
-    """Families to prepare before launch; only auto needs both."""
-    return (
-        ("v2", "v2_ll") if cfg.internode_kernel == "auto" else (cfg.internode_kernel,)
-    )
+    """Families to prepare before launch, the open-ended band first."""
+    return tuple(family for family, _ in reversed(internode_family_bands(cfg)))
 
 
 def fit_internode_geometry(geometry, *, clamp_to_cu=False, cu_count=None):
@@ -1254,8 +1324,8 @@ def internode_schedule(cfg, cu_count=None, kernel_family=None):
         _geometry_from_env("MORI_EP_DISP_GEOM", cfg),
         _geometry_from_env("MORI_EP_COMB_GEOM", cfg),
     ]
-    crossover = (
-        (cfg.internode_auto_ll_max_tokens,) if cfg.internode_kernel == "auto" else ()
+    crossover = tuple(
+        ceiling for _, ceiling in internode_family_bands(cfg) if ceiling is not None
     )
     if all(overrides):
         fitted = tuple(fit_internode_geometry(g) for g in overrides)

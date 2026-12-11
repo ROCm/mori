@@ -860,6 +860,7 @@ class ccoProxyEngine {
     free(scratch);
     if (flushDone) (void)hipFree(flushDone);
     if (flushTicket) (void)hipFree(flushTicket);
+    if (mpscCredit) (void)hipFree(mpscCredit);
   }
 
   void StopAndJoin() {
@@ -880,6 +881,7 @@ class ccoProxyEngine {
   ibv_mr* scratchMr{nullptr};      // on the borrowed PD
   uint64_t* flushDone{nullptr};    // [numSpsc + numMpsc]
   uint64_t* flushTicket{nullptr};  // [numSpsc + numMpsc]
+  uint64_t* mpscCredit{nullptr};   // [numMpsc]
   std::atomic<bool> stop{false};
 };
 
@@ -983,6 +985,12 @@ ccoProxyEngine* ccoProxyEngineCreate(application::Context* ctx,
         hipMalloc(reinterpret_cast<void**>(&engine->flushTicket), sizeof(uint64_t) * numQueues),
         "hipMalloc");
     HipOrThrow(hipMemset(engine->flushTicket, 0, sizeof(uint64_t) * numQueues), "hipMemset");
+    if (numMpsc > 0) {
+      HipOrThrow(
+          hipMalloc(reinterpret_cast<void**>(&engine->mpscCredit), sizeof(uint64_t) * numMpsc),
+          "hipMalloc");
+      HipOrThrow(hipMemset(engine->mpscCredit, 0, sizeof(uint64_t) * numMpsc), "hipMemset");
+    }
     // The memsets land before any host write to flushDone.
     HipOrThrow(hipStreamSynchronize(nullptr), "hipStreamSynchronize");
 
@@ -1119,6 +1127,7 @@ ccoProxyEngine* ccoProxyEngineCreate(application::Context* ctx,
   out->mpscContext = engine->mpsc ? engine->mpsc->device_context() : nullptr;
   out->flushDone = engine->flushDone;
   out->flushTicket = engine->flushTicket;
+  out->mpscCredit = engine->mpscCredit;
   out->maxPutBytes = static_cast<uint32_t>(maxMsgBytes);  // <= impl::ccoProxyMaxPutBytes
   return engine.release();
 }

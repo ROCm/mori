@@ -117,7 +117,7 @@ _PUSH_QUANT_TYPES = _FP4_QUANT_TYPES + ("fp8_blockwise_1x32",)
 # Removed quant types and their replacement, named in the error.
 _REMOVED_QUANT_TYPES = {"fp8_direct_cast": "fp8_blockwise"}
 
-_INTERNODE_KERNELS = ("auto", "v2", "v2_ll")
+_INTERNODE_KERNELS = ("auto", "v2", "v2_ll", "kiwi")
 
 _UNKNOWN_PEAK = object()
 
@@ -221,6 +221,9 @@ class EpDispatchCombineConfig:
     #   "auto"   compile BOTH and pick per launch from max_num_inp_token_across_ranks,
     #            at internode_auto_ll_max_tokens ("v2" without it). The only mode that
     #            switches at runtime, and the only one that pays for both compiles.
+    #   "kiwi"   the KIWI kernels: one dispatch and one combine kernel over ccoProxy
+    #            SPSC queues (one per wavefront) and LSA, for small batches. Internode
+    #            only, and only by name: "auto" never picks it.
     internode_kernel: str = "auto"
     # The "auto" crossover. Compared against the max_num_inp_token_across_ranks
     # this call's dispatch is given -- its combine reuses it -- so one op
@@ -416,6 +419,11 @@ class EpDispatchCombineConfig:
             raise ValueError(
                 f"internode_kernel must be one of {_INTERNODE_KERNELS}, got "
                 f"{self.internode_kernel!r}"
+            )
+        if self.internode_kernel == "kiwi" and (self.async_ll or not self.is_internode):
+            raise ValueError(
+                "internode_kernel='kiwi' is an internode family: it needs "
+                "gpu_per_node < world_size and async_ll=False"
             )
         if self.internode_auto_ll_max_tokens < 0:
             raise ValueError(

@@ -311,7 +311,8 @@ __device__ inline void CheckLaneSlice(const uint32_t* recvLocal, uint32_t salt, 
 
 // Idle lanes pass a valid put (kThreadPutSignal) or garbage (other modes): neither
 // may be issued or read. Round r of unit u uses chunk slot u * rounds + r.
-template <typename Q, int Mode>
+// kHandlePerCall: each put builds its own handle, as a caller that does not keep one does.
+template <typename Q, int Mode, bool kHandlePerCall = false>
 __global__ void ProxyThreadKernel(ccoDevComm dc, ccoWindow_t sendWin, ccoWindow_t recvWin,
                                   uint32_t* sendLocal, const uint32_t* recvLocal, uint32_t salt,
                                   size_t chunk, int nUnits, int rounds, int* err) {
@@ -333,7 +334,12 @@ __global__ void ProxyThreadKernel(ccoDevComm dc, ccoWindow_t sendWin, ccoWindow_
       const ccoWindow_t dst = garbage ? nullptr : recvWin;
       const ccoWindow_t src = garbage ? nullptr : sendWin;
       const size_t bytes = garbage ? ~size_t{0} : active ? ThreadBytes(lane) : kLaneSlice;
-      if constexpr (Mode == kThreadPutSignal) {
+      if constexpr (Mode == kThreadPutSignal && kHandlePerCall) {
+        ccoProxy<Q> call{dc, u};
+        call.put(peer, dst, off(me, r), src, off(p, r), bytes,
+                 ccoGda_SignalAdd{LaneSlot(n, me, u, lane), static_cast<uint64_t>(lane + 1)},
+                 ccoCoopLaneMasked{active});
+      } else if constexpr (Mode == kThreadPutSignal) {
         proxy.put(peer, dst, off(me, r), src, off(p, r), bytes,
                   ccoGda_SignalAdd{LaneSlot(n, me, u, lane), static_cast<uint64_t>(lane + 1)},
                   ccoCoopLaneMasked{active});
@@ -1133,13 +1139,30 @@ static int LaneCase(Ctx& c, const Case& k, const ccoDevComm& d, int nSlots, Laun
 
 // ProxyThreadKernel on kUnits one-wavefront blocks, kRounds put rounds: a
 // chunk slot per (unit, round).
-template <typename Q, int Mode, int kUnits, int kRounds = 1>
+template <typename Q, int Mode, int kUnits, int kRounds = 1, bool kHandlePerCall = false>
 static int ThreadCase(Ctx& c, const Case& k, const ccoDevComm& d) {
   return LaneCase(c, k, d, kUnits * kRounds, [&] {
-    ProxyThreadKernel<Q, Mode><<<kUnits, 64, 0, c.stream>>>(
+    ProxyThreadKernel<Q, Mode, kHandlePerCall><<<kUnits, 64, 0, c.stream>>>(
         d, c.sendWin, c.recvWin, static_cast<uint32_t*>(c.sendBuf),
         static_cast<const uint32_t*>(c.recvBuf), k.salt, kChunk, kUnits, kRounds, c.dErr);
   });
+}
+
+// thr_small_mpsc with a handle per put: the rings wrap, so each queue's shared credit
+// (comm.proxy.mpscCredit) must have moved past 0, and a handle that starts there must
+// not overrun its consumer (the slices and signals are checked).
+static int MpscCreditCase(Ctx& c, const Case& k, const ccoDevComm& d) {
+  int rc = ThreadCase<ccoProxyMpsc, kThreadPutSignal, kMaxUnits, kThreadRounds, true>(c, k, d);
+  std::vector<uint64_t> credit(d.proxy.numMpscQueues);
+  HIP_CHECK(hipMemcpy(credit.data(), d.proxy.mpscCredit, credit.size() * sizeof(uint64_t),
+                      hipMemcpyDeviceToHost));
+  for (size_t q = 0; q < credit.size(); q++) {
+    if (credit[q] == 0) {
+      printf("[rank %d] %s: MPSC queue %zu's shared credit never moved\n", c.rank, k.name, q);
+      rc = 1;
+    }
+  }
+  return rc;
 }
 
 template <int Mode>
@@ -1296,6 +1319,7 @@ static const Case kCases[] = {
      ThreadCase<Spsc, kThreadPutSignal, kSpscQueues, kThreadRounds>},
     {"thr_small_mpsc", 25, false, &Ctx::dcThread, 256,
      ThreadCase<Mpsc, kThreadPutSignal, kMaxUnits, kThreadRounds>},
+    {"mpsc_credit", 66, false, &Ctx::dcThread, 256, MpscCreditCase},
     {"tm_group_sig", 53, false, &Ctx::dc, 0, ThreadModeCase<kTmGroupSignal>},
     {"tm_group_split", 54, false, &Ctx::dc, 256, ThreadModeCase<kTmGroupSignal>},
     {"tm_lane_sig", 55, false, &Ctx::dc, 0, ThreadModeCase<kTmLaneSignal>},
