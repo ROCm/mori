@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CCO device API → FlyDSL and Triton integration &mdash; MORI development (eb0c26f2) documentation</title>
+  <title>CCO device API → FlyDSL and Triton integration &mdash; MORI development (f3d4ec67) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=021cdd53"></script>
+      <script src="_static/documentation_options.js?v=3f7d028b"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -300,8 +300,9 @@ warp.</p></li>
 </ul>
 <p>See examples 03/06.</p>
 </li>
-<li><p><strong>SDMA</strong> (intra-node copy engine): <code class="docutils literal notranslate"><span class="pre">sdma.put</span> <span class="pre">/</span> <span class="pre">get</span></code> (window + offset) and
-<code class="docutils literal notranslate"><span class="pre">put_ptr</span> <span class="pre">/</span> <span class="pre">get_ptr</span></code> (resolved addresses) mirror <code class="docutils literal notranslate"><span class="pre">ccoSdma</span></code>’s, with its template
+<li><p><strong>SDMA</strong> (intra-node copy engine): <code class="docutils literal notranslate"><span class="pre">sdma.put</span> <span class="pre">/</span> <span class="pre">get</span></code> (window + offset),
+<code class="docutils literal notranslate"><span class="pre">put_ptr</span> <span class="pre">/</span> <span class="pre">get_ptr</span></code> (resolved addresses) and their 2D forms <code class="docutils literal notranslate"><span class="pre">put2d</span> <span class="pre">/</span> <span class="pre">get2d</span></code>
+and <code class="docutils literal notranslate"><span class="pre">put2d_ptr</span> <span class="pre">/</span> <span class="pre">get2d_ptr</span></code> mirror <code class="docutils literal notranslate"><span class="pre">ccoSdma</span></code>’s, with its template
 arguments as compile-time keywords (<code class="docutils literal notranslate"><span class="pre">coop</span></code>, <code class="docutils literal notranslate"><span class="pre">local_signal</span></code>, <code class="docutils literal notranslate"><span class="pre">remote_signal</span></code>,
 <code class="docutils literal notranslate"><span class="pre">aggregate</span></code> + <code class="docutils literal notranslate"><span class="pre">commit</span></code>, <code class="docutils literal notranslate"><span class="pre">signal_per_copy</span></code>, <code class="docutils literal notranslate"><span class="pre">same_queue</span></code>). A signal bumps
 <code class="docutils literal notranslate"><span class="pre">signal_slot(&lt;sender</span> <span class="pre">lsa</span> <span class="pre">rank&gt;,</span> <span class="pre">qid)</span></code> – ours for <code class="docutils literal notranslate"><span class="pre">local_signal</span></code>, the peer’s
