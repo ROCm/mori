@@ -40,15 +40,13 @@ CcoLsaKey Fabric(int host, int vpod, unsigned char ppod = kPpodA) {
   k.vpodId = vpod;
   k.ppodId[0] = ppod;
   k.hostLead = host;
-  k.ualinkPresent = 1;
   return k;
 }
 
-CcoLsaKey NotReady(int host, bool ualink = true) {
+CcoLsaKey NotReady(int host) {
   CcoLsaKey k{};
   k.mode = CCO_LSA_HOST;
   k.hostLead = host;
-  k.ualinkPresent = ualink;
   return k;
 }
 
@@ -95,21 +93,12 @@ TEST(CcoLsaGrouping, LinkDownInsideAVpodThatSpansHostsFails) {
 }
 
 TEST(CcoLsaGrouping, HostOutsideTheVpodFallsBackToHostTeams) {
-  // A tray rebooted out of its vPOD (UALink present, not ready), or one with no UALink at all:
-  // no vPOD joins two hosts, so each host is a team and RDMA connects them.
-  for (bool ualink : {true, false}) {
-    auto keys = Hosts(
-        {{Fabric(0, 2), Fabric(0, 2), Fabric(0, 2), Fabric(0, 2)},
-         {NotReady(4, ualink), NotReady(4, ualink), NotReady(4, ualink), NotReady(4, ualink)}});
-    auto d = CcoDecideLsaGrouping(keys);
-    EXPECT_EQ(d.grouping, CcoLsaGrouping::kHost) << "ualink " << ualink;
-    EXPECT_EQ(d.notReady, (std::vector<int>{4, 5, 6, 7}));
-  }
-}
-
-TEST(CcoLsaGrouping, ReadyHostsInDifferentVpodsGroupByVpod) {
-  auto keys = Hosts({{Fabric(0, 2), Fabric(0, 2)}, {Fabric(2, 3), Fabric(2, 3)}});
-  EXPECT_EQ(CcoDecideLsaGrouping(keys).grouping, CcoLsaGrouping::kVpod);
+  // A tray out of the vPOD, or with no UALink: no vPOD joins two hosts, so RDMA connects them.
+  auto keys = Hosts({{Fabric(0, 2), Fabric(0, 2), Fabric(0, 2), Fabric(0, 2)},
+                     {NotReady(4), NotReady(4), NotReady(4), NotReady(4)}});
+  auto d = CcoDecideLsaGrouping(keys);
+  EXPECT_EQ(d.grouping, CcoLsaGrouping::kHost);
+  EXPECT_EQ(d.notReady, (std::vector<int>{4, 5, 6, 7}));
 }
 
 TEST(CcoLsaGrouping, PartialFabricInDifferentVpodsFallsBack) {
@@ -122,22 +111,18 @@ TEST(CcoLsaGrouping, PartialFabricInDifferentVpodsFallsBack) {
 }
 
 TEST(CcoLsaGrouping, ThreeHostsWithOneOffTheFabricFallBack) {
-  // vPOD 2 joins hosts 0 and 2; host 4 has no UALink, or is out of the vPOD.
-  for (bool ualink : {false, true}) {
-    auto keys = Hosts({{Fabric(0, 2), Fabric(0, 2)},
-                       {Fabric(2, 2), Fabric(2, 2)},
-                       {NotReady(4, ualink), NotReady(4, ualink)}});
-    auto d = CcoDecideLsaGrouping(keys);
-    EXPECT_EQ(d.grouping, CcoLsaGrouping::kHost) << "ualink " << ualink;
-    EXPECT_EQ(d.notReady, (std::vector<int>{4, 5}));
-  }
+  // vPOD 2 joins hosts 0 and 2; host 4 is off the fabric.
+  auto keys = Hosts(
+      {{Fabric(0, 2), Fabric(0, 2)}, {Fabric(2, 2), Fabric(2, 2)}, {NotReady(4), NotReady(4)}});
+  auto d = CcoDecideLsaGrouping(keys);
+  EXPECT_EQ(d.grouping, CcoLsaGrouping::kHost);
+  EXPECT_EQ(d.notReady, (std::vector<int>{4, 5}));
 }
 
 TEST(CcoLsaGrouping, ThreeHostsLinkDownInsideTheVpodFails) {
-  // Only the rank on a host of the vPOD is reported, not host 4, which has no UALink.
-  auto keys = Hosts({{Fabric(0, 2), NotReady(0)},
-                     {Fabric(2, 2), Fabric(2, 2)},
-                     {NotReady(4, false), NotReady(4, false)}});
+  // Only the rank on a host of the vPOD is reported, not host 4, which is off the fabric.
+  auto keys = Hosts(
+      {{Fabric(0, 2), NotReady(0)}, {Fabric(2, 2), Fabric(2, 2)}, {NotReady(4), NotReady(4)}});
   auto d = CcoDecideLsaGrouping(keys);
   EXPECT_EQ(d.grouping, CcoLsaGrouping::kBrokenVpod);
   EXPECT_EQ(d.notReady, std::vector<int>{1});
@@ -178,12 +163,10 @@ TEST(CcoLsaGrouping, FabricDisableOnAnyRankUsesHostLsa) {
 }
 
 TEST(CcoLsaGrouping, NoFabricAnywhereUsesHostLsa) {
-  auto keys =
-      Hosts({{NotReady(0, false), NotReady(0, false)}, {NotReady(2, false), NotReady(2, false)}});
+  auto keys = Hosts({{NotReady(0), NotReady(0)}, {NotReady(2), NotReady(2)}});
   auto d = CcoDecideLsaGrouping(keys);
   EXPECT_EQ(d.grouping, CcoLsaGrouping::kHost);
   EXPECT_TRUE(d.notReady.empty());
-  EXPECT_EQ(d.ualinkCnt, 0);
 }
 
 TEST(CcoLsaGrouping, ManualVpodIsAllOrNone) {

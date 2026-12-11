@@ -61,7 +61,7 @@ def _args(handle, world_size=8):
 
 def test_refuses_a_team_smaller_than_the_plan(lsa_of_window):
     lsa_of_window[0x1000] = 4  # two hosts of 4, fabric off: each rank maps its host
-    with pytest.raises(ValueError, match="only 4 are in this rank's LSA team"):
+    with pytest.raises(ValueError, match="maps only the 4 ranks"):
         ep_plans._check_lsa_covers_world("ep_dispatch", _args(0x1000))
 
 

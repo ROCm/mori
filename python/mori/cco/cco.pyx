@@ -286,8 +286,6 @@ def comm_create(UniqueId uid, int n_ranks, int rank, size_t per_rank_vmm_size):
 
 def comm_lsa_size(Comm comm):
     """Ranks in this rank's LSA team (reachable through the flat VA). Not collective."""
-    if comm._ptr == NULL:
-        raise RuntimeError("comm_lsa_size on a destroyed communicator")
     return ccoCommLsaSize(comm._ptr)
 
 

@@ -54,9 +54,8 @@ struct CcoLsaKey {
   int hostLead;              // lowest rank on this rank's host: equal iff same host
   int fabricDisabled;        // MORI_CCO_FABRIC_DISABLE set on this rank
   // For messages only; never decide the grouping.
-  int ualinkPresent;  // the GPU has a UALink link, ready or not
-  char bdf[16];       // the GPU's PCI address
-  char ualink[32];    // its UALink state, e.g. "UALoE/active" or "none"
+  char bdf[16];     // the GPU's PCI address
+  char ualink[32];  // its UALink state, e.g. "UALoE/active" or "none"
   char host[48];
 };
 
@@ -79,7 +78,7 @@ enum class CcoLsaGrouping {
 
 struct CcoLsaDecision {
   CcoLsaGrouping grouping{CcoLsaGrouping::kHost};
-  int manualCnt{0}, fabricCnt{0}, disabledCnt{0}, ualinkCnt{0};
+  int manualCnt{0}, fabricCnt{0}, disabledCnt{0};
   bool spansHosts{false};
   int vpodRank{-1};  // kBrokenVpod: a ready rank of the vPOD that spans hosts
   // Ranks off the fabric, when some others are on it; for kBrokenVpod, only those on a host
@@ -101,7 +100,6 @@ inline CcoLsaDecision CcoDecideLsaGrouping(const std::vector<CcoLsaKey>& keys) {
     else if (k.mode == CCO_LSA_FABRIC)
       d.fabricCnt++;
     d.disabledCnt += k.fabricDisabled;
-    d.ualinkCnt += k.ualinkPresent;
     if (k.hostLead != keys[0].hostLead) d.spansHosts = true;
   }
   if (d.manualCnt > 0) {

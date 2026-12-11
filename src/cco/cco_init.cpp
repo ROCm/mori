@@ -427,7 +427,6 @@ static bool CcoReadFabricKey(CcoLsaKey* key) {
   std::string link, state, ppod;
   if (!CcoReadSysfsLine(dir + "/link_type", link)) return notReady("none");  // not a UALink GPU
   if (link != "UALoE" && link != "UALLink") return notReady(link);
-  key->ualinkPresent = 1;
   if (!CcoReadSysfsLine(dir + "/accel_state", state)) return notReady(link + "/no accel_state");
   if (state != "active" && state != "ready") return notReady(link + "/" + state);  // not usable yet
   if (!CcoReadSysfsLine(dir + "/ppod_id", ppod) || !CcoParseUuid(ppod, key->ppodId))
@@ -445,7 +444,6 @@ static bool CcoReadFabricKey(CcoLsaKey* key) {
 static void CcoComputeLsaKey(int hipDev, CcoLsaKey* key) {
   memset(key, 0, sizeof(*key));
   key->mode = CCO_LSA_HOST;
-  snprintf(key->ualink, sizeof(key->ualink), "not read");
   gethostname(key->host, sizeof(key->host) - 1);
   char bdf[32] = {0};
   if (hipDeviceGetPCIBusId(bdf, sizeof(bdf), hipDev) == hipSuccess) {
@@ -572,12 +570,7 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
   // Both are required by the flat-VA formula `lsaFlatBase + lsaRank * stride`.
 
   // Each rank computes its LSA-team key (host / manual vPOD / UALink fabric),
-  // then we allgather + decide the job-wide grouping. Manual (MORI_VPOD_ID) is
-  // all-or-none; UALink fabric grouping only kicks in when EVERY rank reports a
-  // ready fabric. A rank off the fabric on a host whose vPOD joins another host
-  // means a link is down there: the job fails here rather than in its first
-  // cross-host access (MORI_CCO_FABRIC_DISABLE=1 runs it with host LSA). Any
-  // other partial fabric falls back to host LSA.
+  // then we allgather + decide the job-wide grouping (CcoDecideLsaGrouping).
   CcoLsaKey myKey;
   CcoComputeLsaKey(comm->hipDev, &myKey);
   myKey.hostLead = comm->rank;
@@ -600,17 +593,12 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
   } else if (lsa.grouping == CcoLsaGrouping::kBrokenVpod) {
     if (comm->rank == 0) {
       MORI_SHMEM_ERROR(
-          "ccoCommCreate: UALink vPOD ({}) spans hosts, but only {}/{} ranks are on a ready "
-          "fabric. Not ready: {}. Fix the fabric on those GPUs, or set "
-          "MORI_CCO_FABRIC_DISABLE=1 on every rank to run without it (hosts then reach each "
-          "other over RDMA only).",
-          CcoLsaKeyName(allKeys[lsa.vpodRank]), lsa.fabricCnt, comm->worldSize,
-          CcoLsaRankList(allKeys, lsa.notReady));
+          "ccoCommCreate: UALink vPOD ({}) spans hosts, but these ranks on its hosts are not on "
+          "a ready fabric: {}. Fix it, or set MORI_CCO_FABRIC_DISABLE=1 on every rank.",
+          CcoLsaKeyName(allKeys[lsa.vpodRank]), CcoLsaRankList(allKeys, lsa.notReady));
     } else {
       MORI_SHMEM_ERROR(
-          "ccoCommCreate: UALink vPOD spans hosts, but only {}/{} ranks are on a ready "
-          "fabric (this is {}); rank 0 lists the others",
-          lsa.fabricCnt, comm->worldSize, CcoLsaRankList(allKeys, std::vector<int>{comm->rank}));
+          "ccoCommCreate: a UALink vPOD that spans hosts is missing ranks; see rank 0");
     }
   } else if (lsa.grouping == CcoLsaGrouping::kHost && comm->rank == 0) {
     if (!lsa.notReady.empty() && lsa.spansHosts && lsa.disabledCnt == 0) {
@@ -622,11 +610,6 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
       MORI_SHMEM_INFO("ccoCommCreate: UALink fabric ready on only {}/{} ranks — using host LSA{}",
                       lsa.fabricCnt, comm->worldSize,
                       lsa.disabledCnt ? " (MORI_CCO_FABRIC_DISABLE)" : "");
-    } else if (lsa.ualinkCnt > 0 && lsa.disabledCnt == 0 && lsa.spansHosts) {
-      MORI_SHMEM_WARN(
-          "ccoCommCreate: {}/{} ranks have a UALink link but none is ready (rank 0: {}); the "
-          "hosts reach each other over RDMA only",
-          lsa.ualinkCnt, comm->worldSize, allKeys[0].ualink);
     }
   }
   if (lsa.grouping == CcoLsaGrouping::kManualPartial ||
@@ -692,7 +675,6 @@ static int ccoCommCreateImpl(application::BootstrapNetwork* bootNet, size_t perR
     comm->lsaSize = lsaCount;
     comm->myNodeStart = firstInTeam;
     comm->lsaRank = comm->rank - firstInTeam;
-    if (vpodMode) comm->lsaFabricKey = CcoLsaKeyName(myKey);
 
     // Sanity: on a UALink fabric the team should match the reported vpod_size
     // (a mismatch just means a subset of the vPOD was launched — informational).
@@ -1470,17 +1452,11 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
           // Fail loudly at register time rather than leaving a peer VA that
           // faults on first device access. For cross-node this most likely means
           // the fabric is not a scale-up (load/store) domain.
-          if (crossNodePeer) {
-            MORI_SHMEM_ERROR(
-                "ccoWindowRegister: hipMemSetAccess PE {} failed after retries: {}. PE {} is on "
-                "another host but in this rank's LSA team ({}), and its memory cannot be mapped: "
-                "the fabric between the two hosts is not working. Check it on both hosts, or "
-                "set MORI_CCO_FABRIC_DISABLE=1 to run without it.",
-                pe, static_cast<int>(setErr), pe, comm->lsaFabricKey);
-          } else {
-            MORI_SHMEM_ERROR("ccoWindowRegister: hipMemSetAccess PE {} failed after retries: {}",
-                             pe, static_cast<int>(setErr));
-          }
+          MORI_SHMEM_ERROR("ccoWindowRegister: hipMemSetAccess PE {} failed after retries: {}{}",
+                           pe, static_cast<int>(setErr),
+                           crossNodePeer ? " (the fabric between the hosts is down; "
+                                           "MORI_CCO_FABRIC_DISABLE=1 runs without it)"
+                                         : "");
           {
             vmmProcessLock vmmLock;
             (void)hipMemUnmap(peerVa, alignedSize);

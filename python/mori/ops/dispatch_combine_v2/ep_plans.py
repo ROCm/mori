@@ -218,30 +218,22 @@ class EpCombinePlan(_EpCombineJitPlan):
 
 
 def _check_lsa_covers_world(kernel: str, kwargs: dict) -> None:
-    """Refuse a cco window that does not map every rank of the plan.
-
-    These kernels reach each rank through the window's flat VA, which maps only
-    the ranks of this rank's LSA team; one outside it would hang or fault the
-    first launch. Runs on the plan's arguments, before its JIT compile.
-    """
+    """Refuse a cco window whose flat VA (the LSA team) misses a rank of the plan."""
     handle = int(getattr(kwargs.get("arena"), "handle", 0) or 0)
     world = kwargs.get("world_size", kwargs.get("worldSize"))
     if not handle or world is None:
         return
-    try:
-        from mori.cco.communicator import communicator_of_window
-    except ImportError:  # a mori without cco has no cco window to check
-        return
+    from mori.cco.communicator import communicator_of_window
+
     comm = communicator_of_window(handle)
     if comm is None:
         return
     world, lsa = int(world), comm.lsa_size
     if lsa < world:
         raise ValueError(
-            f"{kernel}: the plan reaches all {world} ranks through the window's "
-            f"flat VA, but only {lsa} are in this rank's LSA team, so the rest are not "
-            "mapped. Ranks on different hosts share one only on a working UALink vPOD "
-            "(not with MORI_CCO_FABRIC_DISABLE=1); otherwise use the internode path."
+            f"{kernel}: the window maps only the {lsa} ranks of this rank's LSA team, "
+            f"not all {world}; ranks on other hosts join it only on a ready UALink vPOD, "
+            "else use the internode path"
         )
 
 
