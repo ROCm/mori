@@ -38,6 +38,8 @@
 
 #include "mori/io/engine.hpp"
 #include "umbp/common/config.h"
+#include "umbp/distributed/config.h"
+#include "umbp/distributed/peer/backend/dram_quota.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/peer/backend/page_pool.h"
 #include "umbp/distributed/peer/backend/peer_page_allocator.h"
@@ -184,23 +186,11 @@ class PageBackend : public MediumBackend {
     std::vector<void*> buffer_bases;
   };
 
-  // Ownership config: sizes only.  Init(TransferEngine*) self-allocates one
-  // HostMemAllocator buffer per entry and registers it with the engine —
+  // Init(TransferEngine*) self-allocates one HostMemAllocator buffer per entry
+  // and registers it with the engine —
   // PageBackend is the allocator now, not a bookkeeper over memory handed to
   // it from outside (design doc §1 item 4).
-  struct OwnershipConfig {
-    std::vector<uint64_t> buffer_sizes;
-    bool use_hugepages = false;
-    uint64_t hugepage_size = 2ULL * 1024 * 1024;
-    std::vector<int> numa_nodes;
-    bool prefault = true;
-    bool numa_strict = false;
-    int prefault_threads = 0;
-    // Largest region of a buffer registered with the NIC as one memory region
-    // (UMBP_DRAM_MAX_MR_BYTES); a bigger buffer is registered in several,
-    // each its own allocator buffer on the same NUMA node.  0 = no limit.
-    uint64_t max_mr_bytes = kDefaultDramMaxMrBytes;
-  };
+  using OwnershipConfig = DramOwnershipConfig;
 
   // `pending_ttl` is the only TTL in the system.  After this elapses
   // without a matching Commit / Abort, the reaper frees the slot's
@@ -258,6 +248,7 @@ class PageBackend : public MediumBackend {
   std::vector<KvEvent> SnapshotOwnedKeysForFullSync() override;
 
   void ClearLocal() override;
+  bool ClearKeyPrefix(const std::string& prefix) override;
   void ClearFullSyncAcked() override;
   bool IsClearFullSyncPending() const override {
     return clear_full_sync_pending_.load(std::memory_order_acquire);
@@ -343,13 +334,17 @@ class PageBackend : public MediumBackend {
   void StopReaper();
 
   struct PendingSlot {
-    uint64_t slot_id = 0;
+    std::string key;  // Commit must name the key the pages were allocated for.
     std::vector<PageLocation> pages;
     uint64_t size = 0;
+    // The quota reservation, held until abort, expiry, or hand-over to the committed slot.
+    DramQuota::Charge quota_charge;
     std::chrono::steady_clock::time_point deadline;
-    // Snapshot of allocator_generation_ at Allocate().  Commit() rejects
-    // slots whose generation no longer matches the current.
+    // Snapshot of allocator_generation_ at Allocate().  A full ClearLocal()
+    // bumps the generation; ClearKeyPrefix() sets `cleared` on its own slots.
+    // Either way Commit() frees the pages instead of publishing them.
     uint64_t generation = 0;
+    bool cleared = false;
     bool owner_pull = false;  // Held until copy completion is confirmed, never by TTL.
   };
 
@@ -367,7 +362,7 @@ class PageBackend : public MediumBackend {
     // thread already extended.
     std::atomic<int64_t> read_lease_ns{0};
     // Copied into every kLocal hit; a reader still has it while use_count() > 1.
-    // Made at commit, so the shared-lock resolve path only copies it.
+    // A charged slot reuses its reservation as the reader hold.
     std::shared_ptr<const void> hold;
     // ResolvedEntry::generation for these pages.  Stamped at commit; the pages
     // are freed only with the slot (Evict, ClearLocal), so a slot that still
@@ -382,32 +377,9 @@ class PageBackend : public MediumBackend {
     std::list<std::string>::iterator lru_it{};
     bool in_lru = false;
 
-    // std::atomic is neither copyable nor movable, but OwnedSlot is stored by
-    // value in owned_ and moved into place on commit, so the moves are spelled
-    // out.  Relaxed is enough: the map slot is exclusively owned at this point.
-    OwnedSlot() = default;
-    OwnedSlot(OwnedSlot&& other) noexcept
-        : pages(std::move(other.pages)),
-          size(other.size),
-          read_lease_ns(other.read_lease_ns.load(std::memory_order_relaxed)),
-          hold(std::move(other.hold)),
-          generation(other.generation),
-          lru_it(other.lru_it),
-          in_lru(other.in_lru) {}
-    OwnedSlot& operator=(OwnedSlot&& other) noexcept {
-      if (this == &other) return *this;
-      pages = std::move(other.pages);
-      size = other.size;
-      read_lease_ns.store(other.read_lease_ns.load(std::memory_order_relaxed),
-                          std::memory_order_relaxed);
-      hold = std::move(other.hold);
-      generation = other.generation;
-      lru_it = other.lru_it;
-      in_lru = other.in_lru;
-      return *this;
-    }
-    OwnedSlot(const OwnedSlot&) = delete;
-    OwnedSlot& operator=(const OwnedSlot&) = delete;
+    explicit OwnedSlot(const PendingSlot& pending)
+        : size(pending.size),
+          hold(pending.quota_charge ? pending.quota_charge : std::make_shared<char>()) {}
   };
 
   // steady_clock <-> the atomic lease representation.
@@ -426,6 +398,21 @@ class PageBackend : public MediumBackend {
 
   AllocateResult AllocateLocked(const std::string& key, uint64_t size,
                                 int preferred_numa_node = -1);
+  // Reserve the pages and publish the pending slot, or return the failure and
+  // release any resources acquired for this write. Caller holds mutex_.
+  AllocateResult AllocatePendingSlotLocked(const std::string& key, uint64_t size,
+                                           uint32_t num_pages,
+                                           std::optional<size_t> preferred_buffer);
+  AllocateResult AllocationFailureLocked(const std::string& key, uint64_t size,
+                                         AllocateOutcome outcome, const char* reason);
+  // False once a clear has overtaken the write: its pages must not be published.
+  bool SurvivedClearLocked(const PendingSlot& slot) const {
+    return !slot.cleared && slot.generation == allocator_generation_;
+  }
+  // Drop owned keys starting with `prefix` (all keys for an empty prefix),
+  // deferring pages a read lease or a local reader still covers.
+  void ReleaseOwnedLocked(const std::string& prefix);
+
   bool CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed);
   bool AbortLocked(uint64_t slot_id);
 
@@ -508,6 +495,7 @@ class PageBackend : public MediumBackend {
   // Init/InstallTierConfig, and nothing else in this class learns which pool
   // it got.  See page_pool.h.
   std::unique_ptr<PagePool> allocator_;
+  std::shared_ptr<DramQuota> quota_;  // Null unless the pool is divided between owners.
   std::vector<std::vector<uint8_t>> buffer_descs_;
   // Local host base pointer per buffer_index.
   std::vector<void*> buffer_bases_;

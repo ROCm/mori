@@ -57,7 +57,7 @@ construction, not just same-host-capable.
 
 ### Non-goals (v1)
 
-- Per-tenant DRAM quota enforcement across workers sharing one server.
+- Elastic quotas, per-user quotas, and quotas across multiple servers.
 - A `tcp_staging` (non-UDS, inline-payload) transport — the zero-copy
   shared-memory data plane requires `AF_UNIX`/`SCM_RIGHTS`; no
   drop-in TCP equivalent exists. This is deferred until a concrete
@@ -318,9 +318,9 @@ process on a host to reach `CreateUMBPClient` (leader election is the
 protocol) probes the UDS; if absent, it forks+execs the server binary
 using the same `fork()` + `setsid()` + `execlp()` sequence
 `LocalStorageManager::SpawnProxyDaemon` already uses, and waits for
-readiness bounded by `startup_timeout_ms`. A bootstrap lock (the
-existing `ScopedBootstrapLock` pattern) prevents a thundering herd of
-workers all trying to spawn the server simultaneously. No CUDA/HIP/
+readiness bounded by `startup_timeout_ms`. The launching worker holds the
+bootstrap lock until the server answers its readiness probe. Another rank-0
+worker then checks the running server's configuration before connecting. No CUDA/HIP/
 gRPC call may happen between `fork()` and `execlp()`, matching the
 fork-safety discipline `SpawnProxyDaemon` already requires.
 
@@ -376,45 +376,76 @@ currently no supervised-restart or reconnect path (§8, item 1).
 
 ### 5.4 Multi-tenant workers on one host
 
-Multiple SGLang worker processes (e.g. one per TP/DP rank) attach to
-the same standalone server. Each gets a `client_id` (UUID, assigned at
-first `RegisterMemory` call) and its own shm registration entry,
-mirroring Mooncake's per-client `shm_contexts_` map. Capacity
-accounting inside `LocalStorageManager`/`DRAMTier` is global, not
-per-caller — per-tenant DRAM quota is not implemented (§8, item 2).
+Each worker attached to the server has a `client_id` for shared-memory registration.
+Workers in the same deployment set the same `UMBPStandaloneProcessConfig::tenant_id`.
+They share one namespace and one fixed DRAM budget. Different deployments can store
+different values under the same key.
+
+For an auto-started server, set `tenant_dram_budgets` on the launching worker's
+`UMBPStandaloneProcessConfig`. For a separately launched server, pass the map as
+`UMBP_STANDALONE_TENANT_DRAM_BUDGETS='{"blue":"8388608","green":"4194304"}'`.
+The values are byte limits expressed as decimal strings. Workers connecting to
+an existing server set only their tenant ID. The server checks this ID when the worker
+connects, so an unknown ID fails client construction. A worker that does carry
+budgets (for example the launcher of a second deployment that found the server
+already running) fails client construction unless its map equals the server's,
+so two deployments cannot each believe their own limits are in force. An empty
+budget map selects the original shared namespace. With budgets enabled, every
+storage request needs a configured ID.
+
+In Python, assign the entire budget dictionary with integer byte values before
+creating the launching client. This example starts a 12 MiB pool for two deployments.
+
+```python
+from mori.umbp import UMBPClient, UMBPConfig, UMBPStandaloneProcessConfig
+
+blue = UMBPStandaloneProcessConfig()
+blue.address = "unix:///tmp/umbp-tenants.sock"
+blue.tenant_id = "blue"
+blue.auto_start = True
+blue.tenant_dram_budgets = {"blue": 8 << 20, "green": 4 << 20}
+
+config = UMBPConfig()
+config.ssd.enabled = False
+config.dram.capacity_bytes = 12 << 20
+config.page_size = 4096
+config.standalone_process = blue
+blue_client = UMBPClient(config)
+
+green = UMBPStandaloneProcessConfig()
+green.address = blue.address
+green.tenant_id = "green"
+worker = UMBPConfig()
+worker.standalone_process = green
+green_client = UMBPClient(worker)
+```
+
+Each budget must be a whole number of pages, and the sum of budgets must fit in
+the usable pages of the local DRAM pool. The server checks both at startup.
+A write also needs enough free pages on one eligible backend. For example, one
+free page on each of two backends cannot hold a two-page object, even if the
+tenant has two pages of budget left. For a 4 KiB page size, a 4,097-byte write
+reserves 8 KiB. A duplicate key
+uses its existing allocation. A write that would exceed the deployment's
+budget returns failure for that key. Tenant clear removes that deployment's
+keys from lookup immediately. Pending writes and active readers keep their
+pages charged until the allocator can safely reuse them.
+
+With fixed budgets, a write that exceeds the deployment's remaining allowance
+fails and its existing entries stay cached. A deployment can make room with
+`BatchRemove` or by clearing its namespace. The server's metrics endpoint
+reports, per `tenant` label, `mori_umbp_tenant_dram_budget_bytes`,
+`mori_umbp_tenant_dram_charged_bytes` and
+`mori_umbp_tenant_dram_rejections_total`. The counter records requests for more
+pages than the tenant's remaining allowance.
 
 ### 5.5 Duplicate writes from sibling workers
 
-`local/` mode used to provide a Shared-SSD Leader/Follower model
-(`UMBPRole::SharedSSDLeader`/`SharedSSDFollower`, `common/config.h`)
-for the case where N sibling worker processes each owned their own
-`LocalStorageManager` but pointed at one shared on-disk SSD directory:
-only the leader wrote to SSD and followers opened it read-only, so
-sibling ranks did not issue duplicate or concurrent writes to the shared
-segmented-log. That model is gone: `LocalStorageManager` was removed, and
-`SSDTier` no longer has a read-only way to open another process's log.
-
-Standalone-process mode addresses the same concern by construction
-rather than by role coordination, because its topology is different:
-there is a single backend instance (one `client_`, one
-`LocalStorageManager` or one `DistributedClient`) shared by all workers
-over IPC, and all data-path RPCs are serialized on the server's
-`client_mu_` (`standalone_server.cpp`). There is therefore a single
-writer to the backing storage, so the multi-writer-to-shared-storage
-coordination the Leader/Follower model existed for does not arise, and
-the server sets no role.
-
-Duplicate writes of the same key from different workers are collapsed
-by the backend's existing content-addressed index:
-`StandaloneClient::Put`/`BatchPut` return early for a key already
-present (`index_.MayExist`, `standalone_client.cpp`), so a repeat write
-of an already-stored key is a no-op rather than a second copy into the
-tier. This is first-writer-wins with no content comparison: if two
-workers write different bytes under the same key, writes after the
-first are dropped (reported successful, not stored). Whether sibling
-workers actually issue same-key writes is determined by the caller
-(SGLang), which is outside this design's scope; this section only
-describes the server's behavior when they do.
+Workers share the server's storage client. A put of an existing key succeeds
+and keeps the stored bytes. In a local batch, repeated entries for a new key
+share one allocation and copy. If that write fails admission, copy, or commit,
+each repeat reports failure. With tenant budgets enabled, these rules apply
+within each deployment's namespace.
 
 ## 6. Cross-Node Extension: `DistributedClient`-backed Server
 
@@ -820,10 +851,12 @@ from core memory registration via an async/retry path.
    state machine (`CONNECTED` → `DISCONNECTED` → optionally
    `RECONNECTING`) in `StandaloneProcessClient` that does not exist
    today.
-2. **Per-tenant DRAM quota** is not implemented in
-   `LocalStorageManager`/`DRAMTier` — no notion of "owner" per key
-   exists, so multiple workers sharing one server's DRAM tier can
-   starve each other.
+2. **Fixed budgets** apply to real, standalone DRAM. They use admission at
+   allocation time and disable pool-wide watermark eviction, which would pick
+   victims across deployments; there is no eviction within a budget yet. The operator
+   configures the limits at startup. Tier offload, peer access, the L1 DRAM
+   backing store and the external KV indexer require unbudgeted mode. Tenant
+   IDs are supplied by trusted workers with access to the server socket.
 3. **fd-handoff listener lifetime**: long-lived for the server
    process's whole lifetime (matches Mooncake), chosen over a
    short-lived per-registration-window socket for simplicity, relying

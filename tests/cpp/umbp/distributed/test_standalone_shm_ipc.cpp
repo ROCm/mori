@@ -32,8 +32,10 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -227,6 +229,135 @@ TEST(StandaloneShmIpcTest, GpuRegistrationRejectsSsdBackedServer) {
   unlink(grpc_path.c_str());
   unlink(fd_path.c_str());
   std::filesystem::remove_all(ssd_path);
+}
+
+TEST(StandaloneShmIpcTest, TenantBudgetsUseWholePagesAndIsolateDeployments) {
+  constexpr size_t page = 4096;
+  const std::string address = "unix:///tmp/umbp_tenants_" + std::to_string(getpid()) + ".grpc.sock";
+  UMBPConfig config;
+  config.dram.capacity_bytes = 4 * page;
+  config.page_size = page;
+  config.ssd.enabled = false;
+  standalone::StandaloneServer server(config, address, {{"a", 2 * page}, {"a:b", 2 * page}});
+  ASSERT_TRUE(server.Start());
+
+  UMBPConfig worker;
+  auto& settings = worker.standalone_process.emplace();
+  settings.address = address;
+  EXPECT_THROW(CreateUMBPClient(worker), std::runtime_error);
+  settings.tenant_id = "unconfigured";
+  EXPECT_THROW(CreateUMBPClient(worker), std::runtime_error);
+  settings.tenant_id = "a";
+  auto a = CreateUMBPClient(worker);
+  auto replica = CreateUMBPClient(worker);
+  settings.tenant_id = "a:b";
+  auto b = CreateUMBPClient(worker);
+
+  HostMemAllocator allocator;
+  HostBufferOptions opts;
+  opts.backing = HostBufferBacking::kAnonymousShm;
+  auto handle = allocator.Alloc(3 * page, opts);
+  ASSERT_TRUE(handle.valid());
+  const auto ptr = reinterpret_cast<uintptr_t>(handle.ptr);
+  auto* bytes = static_cast<unsigned char*>(handle.ptr);
+  for (auto* client : {a.get(), replica.get(), b.get()})
+    ASSERT_TRUE(client->RegisterMemory(ptr, handle.mapped_size));
+
+  // Same user key, different data. A's replica shares its last page and cannot
+  // borrow a page from B, even while B's entire budget is still unused.
+  std::memset(bytes, 0xab, page + 1);
+  ASSERT_TRUE(a->Put("same", ptr, page + 1));
+  EXPECT_TRUE(replica->Put("same", ptr, page + 1));
+  EXPECT_EQ(replica->BatchPut({"extra", "extra"}, {ptr, ptr}, {1, 1}),
+            (std::vector<bool>{false, false}));
+  EXPECT_FALSE(replica->Exists("extra"));
+  EXPECT_FALSE(b->Exists("same"));
+  bytes[2 * page] = 0xcd;
+  EXPECT_EQ(b->BatchPut({"same", "extra", "same", "over", "over"},
+                        {ptr + 2 * page, ptr, ptr, ptr, ptr}, {1, 1, 1, 1, 1}),
+            (std::vector<bool>{true, true, true, false, false}));
+  EXPECT_EQ(b->BatchPutRanges({"over", "over"}, {1, 1}, {{ptr}, {ptr}}, {{1}, {1}}, {{0}, {0}}),
+            (std::vector<bool>{false, false}));
+  EXPECT_FALSE(replica->Get("extra", ptr, 1));
+  EXPECT_EQ(replica->BatchTouch({"same", "extra"}), 1u);
+  EXPECT_EQ(b->BatchTouch({"same", "extra"}), 2u);
+  ASSERT_TRUE(replica->Get("same", ptr, page + 1));
+  EXPECT_EQ(bytes[0], 0xab);
+  ASSERT_TRUE(b->Get("same", ptr, 1));
+  EXPECT_EQ(bytes[0], 0xcd);
+
+  auto stub = ::umbp::UMBPStandalone::NewStub(
+      grpc::CreateChannel(address, grpc::InsecureChannelCredentials()));
+  grpc::ClientContext probe_ctx;
+  ::umbp::PingResponse ping;
+  ASSERT_TRUE(stub->Ping(&probe_ctx, {}, &ping).ok());
+  EXPECT_TRUE(ping.ready());
+  grpc::ClientContext global_ctx;
+  ::umbp::BoolResponse response;
+  EXPECT_EQ(stub->Clear(&global_ctx, {}, &response).error_code(),
+            grpc::StatusCode::FAILED_PRECONDITION);
+  grpc::ClientContext unknown_ctx;
+  ::umbp::StandaloneTenantRequest unknown;
+  unknown.set_tenant_id("unconfigured");
+  EXPECT_EQ(stub->ClearTenant(&unknown_ctx, unknown, &response).error_code(),
+            grpc::StatusCode::INVALID_ARGUMENT);
+  ASSERT_TRUE(replica->Clear());
+  EXPECT_FALSE(a->Exists("same"));
+  EXPECT_EQ(a->BatchPutRanges({"r", "r"}, {1, 1}, {{ptr}, {ptr}}, {{1}, {1}}, {{0}, {0}}),
+            (std::vector<bool>{true, true}));
+  EXPECT_EQ(a->BatchRemove({"r"}), 1u);
+  EXPECT_EQ(b->BatchExists({"same", "extra"}), (std::vector<bool>{true, true}));
+  EXPECT_EQ(a->BatchRemove({"extra"}), 0u);
+  // Different worker connections compete for the same two freed pages.
+  bool replica_wrote = false;
+  std::thread writer([&] { replica_wrote = replica->Put("replica", ptr, page + 1); });
+  const bool a_wrote = a->Put("new", ptr, page + 1);
+  writer.join();
+  EXPECT_NE(a_wrote, replica_wrote);
+  for (auto* client : {a.get(), replica.get(), b.get()}) client->DeregisterMemory(ptr);
+  allocator.Free(handle);
+}
+
+TEST(StandaloneShmIpcTest, RejectsTenantBudgetsExceedingUsablePages) {
+  constexpr size_t page = 64 * 1024;
+  UMBPConfig config;
+  config.page_size = page;
+  config.dram.capacity_bytes = 2 * page + 4096;  // Two usable pages.
+  config.ssd.enabled = false;
+  const std::string address = "unix:///tmp/umbp_overbudget.sock";
+  EXPECT_THROW(standalone::StandaloneServer(config, address, {{"a", page}, {"b", 2 * page}}),
+               std::invalid_argument);
+  // A remainder below one page could never be used, so it is refused too.
+  EXPECT_THROW(standalone::StandaloneServer(config, address, {{"a", page + 1}}),
+               std::invalid_argument);
+}
+
+TEST(StandaloneShmIpcTest, WorkersWithBudgetsMustMatchTheRunningServer) {
+  constexpr size_t page = 4096;
+  const std::string address =
+      "unix:///tmp/umbp_tenant_budgets_" + std::to_string(getpid()) + ".grpc.sock";
+  UMBPConfig config;
+  config.dram.capacity_bytes = 4 * page;
+  config.page_size = page;
+  config.ssd.enabled = false;
+  const std::map<std::string, uint64_t> budgets = {{"blue", 2 * page}, {"green", 2 * page}};
+  standalone::StandaloneServer server(config, address, budgets);
+  ASSERT_TRUE(server.Start());
+
+  // A launcher-style worker of another deployment finds the server running.
+  UMBPConfig worker;
+  auto& settings = worker.standalone_process.emplace();
+  settings.address = address;
+  settings.auto_start = true;
+  settings.tenant_id = "green";
+  settings.tenant_dram_budgets = {{"blue", page}, {"green", 3 * page}};
+  EXPECT_THROW(CreateUMBPClient(worker), std::runtime_error);
+  settings.tenant_dram_budgets = budgets;
+  EXPECT_NE(CreateUMBPClient(worker), nullptr);
+  // A worker without budgets defers to the server.
+  settings.auto_start = false;
+  settings.tenant_dram_budgets.clear();
+  EXPECT_NE(CreateUMBPClient(worker), nullptr);
 }
 
 TEST(StandaloneShmIpcTest, WorkerRegistrationUsesNonZeroOffsetsAndCanReregister) {

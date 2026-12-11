@@ -609,6 +609,14 @@ struct UMBPStandaloneProcessConfig {
   std::string worker_node_id;
   std::string worker_node_address;
   std::vector<std::string> tags;
+
+  // Workers sharing a standalone DRAM budget use the same deployment ID.
+  // Empty means the client has no configured tenant.
+  std::string tenant_id{};
+
+  // Server startup setting. Maps each deployment's tenant_id to its DRAM
+  // limit in bytes. An empty map disables tenant quotas on a new server.
+  std::map<std::string, uint64_t> tenant_dram_budgets;
 };
 
 struct UMBPSimConfig {
@@ -698,12 +706,22 @@ struct UMBPConfig {
       }
     }
     if (standalone_process.has_value() && !standalone_process->auto_start &&
-        (!backend_policy_path.empty() || page_size.has_value())) {
+        (!backend_policy_path.empty() || page_size.has_value() ||
+         !standalone_process->tenant_dram_budgets.empty())) {
       if (error_message)
         *error_message =
             "standalone storage settings require auto_start; configure an existing "
             "server separately";
       return false;
+    }
+    if (standalone_process && !standalone_process->tenant_dram_budgets.empty()) {
+      const auto& budgets = standalone_process->tenant_dram_budgets;
+      if (budgets.count("") || !budgets.count(standalone_process->tenant_id)) {
+        if (error_message)
+          *error_message =
+              "tenant budgets require named tenants and a configured launcher tenant_id";
+        return false;
+      }
     }
     return true;
   }

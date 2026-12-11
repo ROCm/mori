@@ -4,8 +4,10 @@ package umbp;
 import "umbp.proto";
 
 service UMBPStandalone {
-  rpc Ping(Empty) returns (PingResponse);
+  rpc Ping(StandaloneTenantRequest) returns (PingResponse);
 
+  // The standalone client supplies its configured tenant_id for the whole request.
+  // An empty ID selects legacy behavior only when the server has quotas disabled.
   rpc Put(PutRequest) returns (BoolResponse);
   rpc Get(GetRequest) returns (BoolResponse);
   rpc BatchPut(BatchDataRequest) returns (BatchBoolResponse);
@@ -23,6 +25,8 @@ service UMBPStandalone {
   rpc BatchRemove(BatchKeysRequest) returns (CountResponse);
 
   rpc Clear(Empty) returns (BoolResponse);
+  // Separate method so an older server returns UNIMPLEMENTED for a tenant clear.
+  rpc ClearTenant(StandaloneTenantRequest) returns (BoolResponse);
   rpc Flush(Empty) returns (BoolResponse);
   rpc ConfigureKvIndexer(StandaloneKvIndexerConfig) returns (BoolResponse);
   rpc RegisterMemory(RegisterMemoryRequest) returns (BoolResponse);
@@ -37,6 +41,11 @@ service UMBPStandalone {
 }
 
 message Empty {}
+
+message StandaloneTenantRequest {
+  // An omitted ID on Ping is a health probe. Workers send their configured ID.
+  optional string tenant_id = 1;
+}
 
 message StandaloneKvIndexerConfig {
   string endpoint = 1;
@@ -62,6 +71,11 @@ message PingResponse {
   StandaloneBackendMode deployment_mode = 2;
   bool supports_ranged_io = 3;
   bool simulation = 4;
+  // True when the server enforces fixed tenant budgets and scopes key operations.
+  bool tenant_quotas_enabled = 5;
+  // The budgets the server enforces, in bytes per tenant_id. A worker that was
+  // configured with budgets refuses a server whose budgets differ.
+  map<string, uint64> tenant_dram_budgets = 6;
 }
 
 message BoolResponse {
@@ -82,10 +96,12 @@ message CountResponse {
 
 message KeyRequest {
   string key = 1;
+  string tenant_id = 2;
 }
 
 message BatchKeysRequest {
   repeated string keys = 1;
+  string tenant_id = 2;
 }
 
 message PutRequest {
@@ -96,6 +112,7 @@ message PutRequest {
   // Worker VA base of the region shm_offset is relative to (== the worker_base
   // sent at RegisterMemory). 0 means single-region / legacy first-fit.
   uint64 region_base = 5;
+  string tenant_id = 6;
 }
 
 message GetRequest {
@@ -104,6 +121,7 @@ message GetRequest {
   uint64 shm_offset = 3;
   uint64 size = 4;
   uint64 region_base = 5;
+  string tenant_id = 6;
 }
 
 message BatchDataRequest {
@@ -115,6 +133,7 @@ message BatchDataRequest {
   // region shm_offsets[i] is relative to. Empty means single-region / legacy.
   repeated uint64 region_bases = 5;
   repeated StandaloneKvBlock kv_blocks = 6; // Put only; validated before writing.
+  string tenant_id = 7;
 }
 
 message BatchRangeDataRequest {
@@ -143,6 +162,7 @@ message BatchRangeDataRequest {
   uint64 key_handle = 9;
   uint64 key_fingerprint = 10;
   repeated StandaloneKvBlock kv_blocks = 11; // Put only.
+  string tenant_id = 12;
 }
 
 message BatchDataWithDepthRequest {
@@ -153,6 +173,7 @@ message BatchDataWithDepthRequest {
   repeated int32 depths = 5;
   repeated uint64 region_bases = 6;
   repeated StandaloneKvBlock kv_blocks = 7;
+  string tenant_id = 8;
 }
 
 message BatchBoolResponse {

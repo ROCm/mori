@@ -206,14 +206,16 @@ UMBPConfig WithEmbeddedDefaults(const UMBPConfig& config) {
   return out;
 }
 
+std::unique_ptr<DistributedClient> CreateDistributedClient(const UMBPConfig& config,
+                                                           std::shared_ptr<DramQuota> dram_quota) {
+  auto client = std::make_unique<DistributedClient>(config, std::move(dram_quota));
+  if (config.kv_indexer) client->ConfigureKvIndexer(*config.kv_indexer);
+  return client;
+}
+
 std::unique_ptr<IUMBPClient> CreateUMBPClient(const UMBPConfig& config) {
-  std::unique_ptr<IUMBPClient> client;
-  if (config.standalone_process.has_value()) {
-    client = std::make_unique<standalone::StandaloneProcessClient>(config);
-  } else {
-    // Fill embedded defaults only when no master-led deployment is configured.
-    client = std::make_unique<DistributedClient>(WithEmbeddedDefaults(config));
-  }
+  if (!config.standalone_process) return CreateDistributedClient(WithEmbeddedDefaults(config));
+  auto client = std::make_unique<standalone::StandaloneProcessClient>(config);
   if (config.kv_indexer) client->ConfigureKvIndexer(*config.kv_indexer);
   return client;
 }

@@ -103,6 +103,11 @@ class InstrumentedBackend final : public MediumBackend {
     inner_->ClearLocal();
     NotifyChange();
   }
+  bool ClearKeyPrefix(const std::string& prefix) override {
+    const bool cleared = inner_->ClearKeyPrefix(prefix);
+    NotifyChange();
+    return cleared;
+  }
   void SetChangeHook(ChangeHook callback) override {
     std::atomic_store(&change_hook_, std::make_shared<const ChangeHook>(std::move(callback)));
   }

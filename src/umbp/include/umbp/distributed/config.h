@@ -42,6 +42,7 @@ namespace mori::umbp {
 // Forward declarations for strategy interfaces used by MasterServerConfig.
 class RouteGetStrategy;
 class RoutePutStrategy;
+class DramQuota;
 class MasterEvictStrategy;
 
 // The user-facing medium selector, lowered to the tier id the routing plane
@@ -158,7 +159,7 @@ struct MasterServerConfig {
   MasterServerConfig& operator=(MasterServerConfig&&) noexcept;
 };
 
-// Ownership config for this node's DRAM/HBM backend pool(s) — sizes only.
+// Ownership config for this node's DRAM pools. HBM pools use HbmOwnershipConfig.
 // PageBackend::Init(TransferEngine*) self-allocates one HostMemAllocator
 // buffer per entry in `buffer_sizes` and registers it with the transfer
 // engine; PoolClientConfig never sees a buffer pointer (backend-agnostic
@@ -174,6 +175,11 @@ struct DramOwnershipConfig {
   bool numa_strict = false;
   int prefault_threads = 0;
   uint64_t max_mr_bytes = kDefaultDramMaxMrBytes;  // see UMBPDramConfig
+
+  // Admission for a pool divided between owners (standalone tenant budgets).
+  // Null disables quotas. Every backend built from this config shares it, so
+  // one owner's limit covers all of the node's DRAM pools.
+  std::shared_ptr<DramQuota> quota;
 };
 
 // HBM-tier ownership knobs.  Deliberately NOT a superset of the DRAM ones:

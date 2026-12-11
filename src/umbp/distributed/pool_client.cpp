@@ -53,6 +53,7 @@
 #include "umbp/distributed/benchmark/workload_trace_recorder.h"
 #include "umbp/distributed/indexer/kv_indexer_reporter.h"
 #include "umbp/distributed/master/master_metrics.h"
+#include "umbp/distributed/peer/backend/dram_quota.h"
 #include "umbp/distributed/peer/backend/instrumented_backend.h"
 #include "umbp/distributed/peer/batch_resolve_codec.h"
 #include "umbp/distributed/peer/peer_service.h"
@@ -872,6 +873,25 @@ bool PoolClient::Init() {
   }
 
   auto backend_configs = EffectiveBackendConfigs(config_);
+  if (config_.dram.quota) {
+    // A shared watermark or a tier transition can choose another deployment's
+    // pages. Fixed-budget standalone pools use admission as their only pressure policy.
+    for (auto& backend : backend_configs) {
+      if (backend.tier != TierType::DRAM) {
+        MORI_UMBP_ERROR("[PoolClient] tenant budgets require every storage backend to be DRAM");
+        initialized_.store(false);
+        return false;
+      }
+      backend.dram.quota = config_.dram.quota;
+    }
+    for (const auto& tier : config_.logical_tiers) {
+      if (!tier.offload_to.empty()) {
+        MORI_UMBP_ERROR("[PoolClient] tenant DRAM budgets do not support tier offload");
+        initialized_.store(false);
+        return false;
+      }
+    }
+  }
   // No address, no master.  Everything below -- backends, transfer engine, peer
   // service -- is built either way; only routing, registration and the
   // heartbeat are skipped.  That is what lets one binary be a single node or a
@@ -996,6 +1016,13 @@ bool PoolClient::Init() {
   for (const auto& backend_config : backend_configs) {
     auto* backend = registry_.Get(backend_config.name);
     if (backend == nullptr) continue;
+    if (backend_config.dram.quota) {
+      // No watermark evictor: it would pick victims across owners, so a
+      // budgeted pool admits writes only while the owner has budget left.
+      // The recency order is still kept so BatchTouch counts its hits.
+      backend->TrackEvictionOrder();
+      continue;
+    }
     const bool ssd = backend_config.tier == TierType::SSD;
     if (!ssd && !self_evicting) continue;
     const uint32_t backend_id = registry_.BackendId(backend);
@@ -1380,6 +1407,17 @@ bool PoolClient::Clear() {
     for (auto* backend : registry_.All()) backend->ClearFullSyncAcked();
   }
   return ok;
+}
+
+bool PoolClient::ClearKeyPrefix(const std::string& prefix) {
+  if (!initialized_.load()) return true;
+  // A master would still index the keys, and only a budgeted standalone pool
+  // keeps one owner's keys under one prefix.
+  if (master_client_ || !config_.dram.quota) {
+    MORI_UMBP_ERROR("[PoolClient] ClearKeyPrefix requires a budgeted pool without a master");
+    return false;
+  }
+  return default_pool_ == nullptr || default_pool_->ClearKeyPrefix(prefix);
 }
 
 bool PoolClient::IsInitialized() const { return initialized_; }
@@ -2066,6 +2104,7 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
   // each backend so weighted/logical-tier placement and pending state remain
   // authoritative.
   std::vector<PoolAllocateResult> allocations;
+  PeerPool::BatchDuplicates duplicates;
   std::vector<MediumBackend*> backend_of(requests.size(), nullptr);
   {
     PhaseTimer alloc_timer(sinks.resolve);
@@ -2083,7 +2122,7 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
                                           /*backend_name=*/{}, request.logical_tier, preferred_node,
                                           source_device});
     }
-    allocations = default_pool_->BatchAllocate(asks);
+    allocations = default_pool_->BatchAllocate(asks, &duplicates);
     allocations.resize(requests.size());
     for (size_t r = 0; r < requests.size(); ++r) {
       backend_of[r] = registry_.Get(allocations[r].backend_id);
@@ -2186,6 +2225,8 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
     }
   }
   flush_aborts();
+  for (const auto& [repeat, first] : duplicates)
+    (*results)[requests[repeat].result_index] = (*results)[requests[first].result_index];
 
   if (committed_bytes != nullptr) *committed_bytes += put_bytes;
   if (put_bytes > 0.0) {
@@ -2659,7 +2700,8 @@ void PoolClient::ExecuteBatchPutPlan(const BatchPutPlan& plan,
           *item.key, item.size, item.route.tier, /*backend_name=*/{}, item.route.logical_tier,
           PreferredNumaNodeFor(const_cast<void*>(item.src), item.size)});
     }
-    auto allocations = default_pool_->BatchAllocate(asks);
+    PeerPool::BatchDuplicates duplicates;
+    auto allocations = default_pool_->BatchAllocate(asks, &duplicates);
     allocations.resize(local.size());
 
     // `staged` carries the keys that reached the copy phase; every slot that
@@ -2729,6 +2771,10 @@ void PoolClient::ExecuteBatchPutPlan(const BatchPutPlan& plan,
       put_bytes += static_cast<double>(local[k].size);
     }
     if (!to_abort.empty()) default_pool_->BatchAbort(to_abort);
+    for (const auto& [repeat, first] : duplicates) {
+      if ((*results)[local[first].index] != PutEntryOutcome::kFailed)
+        (*results)[local[repeat].index] = PutEntryOutcome::kAlreadyExists;
+    }
 
     if (put_bytes > 0.0) {
       // One update for the batch rather than two per key; the totals are the
@@ -6056,6 +6102,11 @@ void PoolClient::PublishComponentMetrics() {
     const MetricLabels labels = {{"tier", TierTypeName(backend->Tier())},
                                  {"backend", backend_name}};
     metric_publisher_.Publish(std::string("backend:") + backend_name, labels, *backend, sink);
+  }
+
+  // Owner budgets span every DRAM backend, so they are published once here.
+  if (config_.dram.quota != nullptr) {
+    metric_publisher_.Publish("dram_quota", {}, *config_.dram.quota, sink);
   }
 
   // The transfer layer.  Its samples already carry engine=, stamped by the

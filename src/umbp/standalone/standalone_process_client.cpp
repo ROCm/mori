@@ -25,7 +25,10 @@
 #include "umbp/standalone/standalone_process_client.h"
 
 #include <fcntl.h>
+#include <google/protobuf/struct.pb.h>
+#include <google/protobuf/util/json_util.h>
 #include <grpcpp/grpcpp.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -33,9 +36,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -174,7 +179,36 @@ void SetEnv(const char* name, bool value) { setenv(name, value ? "1" : "0", 1); 
 
 void SetEnv(const char* name, double value) { setenv(name, std::to_string(value).c_str(), 1); }
 
-void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
+std::string SerializeTenantDramBudgets(const std::map<std::string, uint64_t>& budgets) {
+  google::protobuf::Struct object;
+  auto& fields = *object.mutable_fields();
+  for (const auto& [tenant_id, bytes] : budgets) {
+    // Struct stores JSON numbers as doubles. Decimal strings preserve every uint64_t value.
+    fields[tenant_id].set_string_value(std::to_string(bytes));
+  }
+  std::string json;
+  const auto status = google::protobuf::util::MessageToJsonString(object, &json);
+  if (!status.ok())
+    throw std::runtime_error("cannot serialize tenant DRAM budgets: " + status.ToString());
+  return json;
+}
+
+bool SameTenantDramBudgets(const std::map<std::string, uint64_t>& configured,
+                           const google::protobuf::Map<std::string, uint64_t>& served) {
+  if (configured.size() != served.size()) return false;
+  for (const auto& [tenant_id, bytes] : configured) {
+    const auto it = served.find(tenant_id);
+    if (it == served.end() || it->second != bytes) return false;
+  }
+  return true;
+}
+
+void ExportServerEnv(const UMBPConfig& config, const std::string& address,
+                     const std::string& tenant_dram_budgets_json) {
+  if (setenv("UMBP_STANDALONE_TENANT_DRAM_BUDGETS", tenant_dram_budgets_json.c_str(), 1) != 0) {
+    std::perror("setenv UMBP_STANDALONE_TENANT_DRAM_BUDGETS");
+    _exit(127);
+  }
   SetEnv("UMBP_STANDALONE_ADDRESS", address);
   SetEnv("UMBP_SIM_ENABLE", config.sim.enabled);
   setenv("UMBP_SIM_PROFILE", config.sim.profile_path.c_str(), 1);
@@ -227,7 +261,7 @@ class ScopedBootstrapLock {
  public:
   ScopedBootstrapLock() {
     std::string path = BootstrapLockPath();
-    fd_ = open(path.c_str(), O_CREAT | O_RDWR, 0600);
+    fd_ = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd_ >= 0 && flock(fd_, LOCK_EX) != 0) {
       close(fd_);
       fd_ = -1;
@@ -343,8 +377,7 @@ StandaloneProcessClient::StandaloneProcessClient(const UMBPConfig& config) : con
       grpc::CreateCustomChannel(address_, grpc::InsecureChannelCredentials(), GrpcChannelArgs());
   stub_ = ::umbp::UMBPStandalone::NewStub(channel_);
 
-  MaybeAutoStart();
-  if (!WaitReady(standalone_config_.startup_timeout_ms)) {
+  if (!Connect()) {
     throw std::runtime_error("StandaloneProcessClient: server is not ready at " + address_);
   }
   if (config_.sim.enabled) sim_trace_ = std::make_unique<SimTrace>(config_.sim.trace_path);
@@ -369,12 +402,30 @@ bool StandaloneProcessClient::WaitReady(int timeout_ms) {
   while (std::chrono::steady_clock::now() < deadline) {
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(500));
-    ::umbp::Empty req;
+    ::umbp::StandaloneTenantRequest req;
+    req.set_tenant_id(standalone_config_.tenant_id);
     ::umbp::PingResponse resp;
     grpc::Status status = stub_->Ping(&ctx, req, &resp);
+    if (status.error_code() == grpc::StatusCode::INVALID_ARGUMENT ||
+        status.error_code() == grpc::StatusCode::FAILED_PRECONDITION)
+      throw std::runtime_error("StandaloneProcessClient: " + status.error_message());
     if (status.ok() && resp.ready()) {
       if (resp.simulation() != config_.sim.enabled)
         throw std::runtime_error("StandaloneProcessClient: client/server sim mode mismatch");
+      // A legacy server accepts Ping but ignores its tenant_id field.
+      if (!resp.tenant_quotas_enabled() && !standalone_config_.tenant_id.empty())
+        throw std::runtime_error("StandaloneProcessClient: server does not enforce tenant quotas");
+      // Only the worker that starts the server supplies its budgets. Any other
+      // worker configured with budgets must agree with them, or two
+      // deployments would each believe their own limits are in force.
+      if (!standalone_config_.tenant_dram_budgets.empty() &&
+          !SameTenantDramBudgets(standalone_config_.tenant_dram_budgets,
+                                 resp.tenant_dram_budgets())) {
+        throw std::runtime_error(
+            "StandaloneProcessClient: tenant_dram_budgets differ from those of the running "
+            "server at " +
+            address_);
+      }
       backend_mode_ = BackendModeFromProto(resp.deployment_mode());
       supports_ranged_io_ = resp.supports_ranged_io();
       return true;
@@ -384,19 +435,24 @@ bool StandaloneProcessClient::WaitReady(int timeout_ms) {
   return false;
 }
 
-void StandaloneProcessClient::MaybeAutoStart() {
-  if (WaitReady(200)) return;
-  if (!standalone_config_.auto_start) return;
+bool StandaloneProcessClient::Connect() {
+  const int timeout_ms = standalone_config_.startup_timeout_ms;
+  if (!standalone_config_.auto_start || !IsLocalRankZero()) return WaitReady(timeout_ms);
 
+  // Probe under the lock so a second launcher sees the first server's budgets.
+  // Keep the lock through the readiness handshake, including after fork().
   ScopedBootstrapLock lock;
   if (!lock.valid()) {
     MORI_UMBP_WARN("[StandaloneProcessClient] bootstrap lock unavailable; waiting for server");
-    return;
+    return WaitReady(timeout_ms);
   }
-  if (WaitReady(200)) return;
-  if (!IsLocalRankZero()) return;
+  if (WaitReady(200)) return true;
 
+  if (!standalone_config_.tenant_id.empty() && standalone_config_.tenant_dram_budgets.empty())
+    throw std::invalid_argument("starting a tenant-scoped server requires tenant_dram_budgets");
   std::string bin = FindStandaloneServerBinary();
+  const std::string budgets_json =
+      SerializeTenantDramBudgets(standalone_config_.tenant_dram_budgets);
   pid_t pid = fork();
   if (pid < 0) {
     throw std::runtime_error("StandaloneProcessClient: fork() failed: " +
@@ -404,7 +460,7 @@ void StandaloneProcessClient::MaybeAutoStart() {
   }
   if (pid == 0) {
     setsid();
-    ExportServerEnv(config_, address_);
+    ExportServerEnv(config_, address_, budgets_json);
     execlp(bin.c_str(), "umbp_standalone_server", address_.c_str(), static_cast<char*>(nullptr));
     fprintf(stderr, "[UMBP ERROR] execlp('%s') failed: %s\n", bin.c_str(), std::strerror(errno));
     _exit(127);
@@ -412,6 +468,15 @@ void StandaloneProcessClient::MaybeAutoStart() {
   MORI_UMBP_INFO(
       "[StandaloneProcessClient] spawned umbp_standalone_server pid={} bin={} address={}", pid, bin,
       address_);
+  if (WaitReady(timeout_ms)) return true;
+
+  // A timed-out child must not bind the socket after the next launcher starts.
+  if (waitpid(pid, nullptr, WNOHANG) == 0) {
+    kill(pid, SIGKILL);
+    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+    }
+  }
+  return false;
 }
 
 bool StandaloneProcessClient::OffsetFor(uintptr_t ptr, size_t size, uint64_t* offset,
@@ -449,6 +514,7 @@ bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t 
   ::umbp::PutRequest req;
   req.set_key(key);
   req.set_client_id(ClientId());
+  req.set_tenant_id(standalone_config_.tenant_id);
   req.set_shm_offset(offset);
   req.set_size(size);
   req.set_region_base(region_base);
@@ -469,6 +535,7 @@ bool StandaloneProcessClient::Get(const std::string& key, uintptr_t dst, size_t 
   ::umbp::GetRequest req;
   req.set_key(key);
   req.set_client_id(ClientId());
+  req.set_tenant_id(standalone_config_.tenant_id);
   req.set_shm_offset(offset);
   req.set_size(size);
   req.set_region_base(region_base);
@@ -485,6 +552,7 @@ bool StandaloneProcessClient::Exists(const std::string& key) const {
   grpc::ClientContext ctx;
   SetLookupDeadline(&ctx, standalone_config_.lookup_timeout_ms);
   ::umbp::KeyRequest req;
+  req.set_tenant_id(standalone_config_.tenant_id);
   req.set_key(key);
   ::umbp::BoolResponse resp;
   grpc::Status status = stub_->Exists(&ctx, req, &resp);
@@ -512,6 +580,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutImpl(const std::vector<std::s
     return std::vector<bool>(keys.size(), false);
   }
   req.set_client_id(ClientId());
+  req.set_tenant_id(standalone_config_.tenant_id);
   for (size_t i = 0; i < keys.size(); ++i) {
     uint64_t offset = 0;
     uint64_t region_base = 0;
@@ -548,6 +617,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutWithDepth(const std::vector<s
     return std::vector<bool>(keys.size(), false);
   }
   req.set_client_id(ClientId());
+  req.set_tenant_id(standalone_config_.tenant_id);
   for (size_t i = 0; i < keys.size(); ++i) {
     uint64_t offset = 0;
     uint64_t region_base = 0;
@@ -581,6 +651,7 @@ std::vector<bool> StandaloneProcessClient::BatchGet(const std::vector<std::strin
   }
   ::umbp::BatchDataRequest req;
   req.set_client_id(ClientId());
+  req.set_tenant_id(standalone_config_.tenant_id);
   for (size_t i = 0; i < keys.size(); ++i) {
     uint64_t offset = 0;
     uint64_t region_base = 0;
@@ -691,6 +762,7 @@ std::vector<bool> StandaloneProcessClient::BatchGetRanges(
 
   ::umbp::BatchRangeDataRequest req;
   req.set_client_id(ClientId());
+  req.set_tenant_id(standalone_config_.tenant_id);
   req.set_key_fingerprint(fingerprint);
   // The keys are deliberately NOT added here: whether they travel at all is
   // decided per attempt below, and registration_mu_ guards only the region
@@ -759,6 +831,7 @@ std::vector<bool> StandaloneProcessClient::BatchPutRanges(
   }
 
   req.set_client_id(ClientId());
+  req.set_tenant_id(standalone_config_.tenant_id);
   {
     std::lock_guard<std::mutex> registration_lock(registration_mu_);
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -794,6 +867,7 @@ std::vector<bool> StandaloneProcessClient::BatchExists(const std::vector<std::st
   grpc::ClientContext ctx;
   SetLookupDeadline(&ctx, standalone_config_.lookup_timeout_ms);
   ::umbp::BatchKeysRequest req;
+  req.set_tenant_id(standalone_config_.tenant_id);
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::BatchBoolResponse resp;
   grpc::Status status = stub_->BatchExists(&ctx, req, &resp);
@@ -812,6 +886,7 @@ size_t StandaloneProcessClient::BatchExistsConsecutive(const std::vector<std::st
   grpc::ClientContext ctx;
   SetLookupDeadline(&ctx, standalone_config_.lookup_timeout_ms);
   ::umbp::BatchKeysRequest req;
+  req.set_tenant_id(standalone_config_.tenant_id);
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::CountResponse resp;
   grpc::Status status = stub_->BatchExistsConsecutive(&ctx, req, &resp);
@@ -845,6 +920,7 @@ size_t StandaloneProcessClient::BatchPrefetch(const std::vector<std::string>& ke
   if (closed_) return 0;
   grpc::ClientContext ctx;
   ::umbp::BatchKeysRequest req;
+  req.set_tenant_id(standalone_config_.tenant_id);
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::CountResponse resp;
   grpc::Status status = stub_->BatchPrefetch(&ctx, req, &resp);
@@ -857,6 +933,7 @@ size_t StandaloneProcessClient::BatchTouch(const std::vector<std::string>& keys)
   if (closed_) return 0;
   grpc::ClientContext ctx;
   ::umbp::BatchKeysRequest req;
+  req.set_tenant_id(standalone_config_.tenant_id);
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::CountResponse resp;
   // A server built before BatchTouch answers UNIMPLEMENTED: nothing touched.
@@ -878,6 +955,7 @@ size_t StandaloneProcessClient::BatchRemove(const std::vector<std::string>& keys
   if (closed_) return 0;
   grpc::ClientContext ctx;
   ::umbp::BatchKeysRequest req;
+  req.set_tenant_id(standalone_config_.tenant_id);
   for (const auto& key : keys) req.add_keys(key);
   ::umbp::CountResponse resp;
   // A server built before BatchRemove answers UNIMPLEMENTED: nothing removed.
@@ -891,9 +969,16 @@ bool StandaloneProcessClient::Clear() {
   std::unique_lock lk(op_mutex_);
   if (closed_) return call.Result(true);
   grpc::ClientContext ctx;
-  ::umbp::Empty req;
   ::umbp::BoolResponse resp;
-  grpc::Status status = stub_->Clear(&ctx, req, &resp);
+  grpc::Status status;
+  if (standalone_config_.tenant_id.empty()) {
+    ::umbp::Empty req;
+    status = stub_->Clear(&ctx, req, &resp);
+  } else {
+    ::umbp::StandaloneTenantRequest req;
+    req.set_tenant_id(standalone_config_.tenant_id);
+    status = stub_->ClearTenant(&ctx, req, &resp);
+  }
   return call.Result(status.ok() && resp.ok());
 }
 
