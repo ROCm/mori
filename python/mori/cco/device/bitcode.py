@@ -182,7 +182,13 @@ def _key_sources(mori_root: Path) -> "list[Path]":
     """The mori sources the wrapper may include. The build checks this is all of them."""
     include = mori_root / "include" / "mori"
     top_level = sorted(p for p in include.glob("*.h*") if p.is_file())
-    return [mori_root / _WRAPPER, include / "cco", include / "core", *top_level]
+    return [
+        mori_root / _WRAPPER,
+        include / "cco",
+        include / "core",
+        include / "utils" / "spin_diag.hpp",
+        *top_level,
+    ]
 
 
 def _key_files(mori_root: Path) -> "list[Path]":

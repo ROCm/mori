@@ -35,6 +35,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "mori/utils/spin_diag.hpp"
+
 // HIP/host compatibility shim — keeps this header self-contained (no
 // <hip/hip_runtime.h>). Device/kernel TUs use clang AMDGCN builtins directly;
 // __device__/__host__ are #ifndef-guarded attribute macros so the header
@@ -1664,18 +1666,22 @@ struct ccoSdmaQueueDeviceHandle {
     }
     uint64_t base = __hip_atomic_fetch_add(impl::global(cachedWptr), slotBytes, __ATOMIC_RELAXED,
                                            __HIP_MEMORY_SCOPE_AGENT);
-    if (!CanWriteUpto(base + slotBytes, cachedHwReadIndex)) {
+    const uint64_t end = base + slotBytes;
+    if (!CanWriteUpto(end, cachedHwReadIndex)) {
       [[maybe_unused]] int retries = 0;
+      MORI_SPIN_DIAG_DECL(spinDiag);
       do {
         cachedHwReadIndex =
             __hip_atomic_load(impl::global(rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        MORI_SPIN_DIAG_TICK(spinDiag, "sdma-ring-full q=%p want=%llu rptr=%llu", (void*)queueBuf,
+                            (unsigned long long)end, (unsigned long long)cachedHwReadIndex);
         if constexpr (CCO_SDMA_BREAK_ON_RETRIES) {
           if (retries++ == CCO_SDMA_MAX_RETRIES) {
             __builtin_trap();
             break;
           }
         }
-      } while (!CanWriteUpto(base + slotBytes, cachedHwReadIndex));
+      } while (!CanWriteUpto(end, cachedHwReadIndex));
       __hip_atomic_store(impl::global(&shared->cachedHwReadIndex), cachedHwReadIndex,
                          __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
@@ -1687,9 +1693,15 @@ struct ccoSdmaQueueDeviceHandle {
     // s_waitcnt(0) publishes the packet dwords before the doorbell; the three
     // stores below rely on landing in order, unlike upstream anvil_device.hpp.
     [[maybe_unused]] int retries = 0;
+    MORI_SPIN_DIAG_DECL(spinDiag);
     while (__hip_atomic_load(impl::global(committedWptr), __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_AGENT) != base) {
       __builtin_amdgcn_s_sleep(1);
+      MORI_SPIN_DIAG_TICK(
+          spinDiag, "sdma-chain q=%p base=%llu committed=%llu cached=%llu rptr=%llu",
+          (void*)queueBuf, (unsigned long long)base,
+          (unsigned long long)*impl::global(committedWptr),
+          (unsigned long long)*impl::global(cachedWptr), (unsigned long long)*impl::global(rptr));
       if constexpr (CCO_SDMA_BREAK_ON_RETRIES) {
         if (retries++ == CCO_SDMA_MAX_RETRIES) {
           __builtin_trap();  // submitPacket: retry limit exceeded
@@ -2157,6 +2169,7 @@ __device__ inline void ccoSdmaPublishInChainOrder(const ccoSdmaQueueDeviceHandle
   // Uniform loop: `left` is a ballot result, identical in every lane.
   uint64_t left = impl::waveBallot(true);
   [[maybe_unused]] int retries = 0;
+  MORI_SPIN_DIAG_DECL(spinDiag);
   while (left) {
     const bool ready = ((left >> myLane) & 1ull) &&
                        __hip_atomic_load(impl::global(handle.committedWptr), __ATOMIC_RELAXED,
@@ -2178,6 +2191,10 @@ __device__ inline void ccoSdmaPublishInChainOrder(const ccoSdmaQueueDeviceHandle
     left &= ~go;
     if (left) {
       __builtin_amdgcn_s_sleep(1);
+      if ((left >> myLane) & 1ull)
+        MORI_SPIN_DIAG_TICK(spinDiag, "sdma-chain-mq q=%p base=%llu committed=%llu",
+                            (void*)handle.queueBuf, (unsigned long long)base,
+                            (unsigned long long)*impl::global(handle.committedWptr));
       if constexpr (CCO_SDMA_BREAK_ON_RETRIES) {
         if (retries++ == CCO_SDMA_MAX_RETRIES) {
           __builtin_trap();  // multi-queue publish: retry limit exceeded
@@ -2513,6 +2530,10 @@ inline __device__ void ccoSdmaDrainQueue(ccoSdmaQueueDeviceHandle& handle) {
       __builtin_trap();  // un-committed Aggregate puts: call commit() first
     }
   }
+  MORI_SPIN_DIAG_DECL(spinDiag);
+#if MORI_SPIN_DIAG && defined(__HIP_DEVICE_COMPILE__)
+  bool ringDumped = false;
+#endif
   uint64_t seen =
       __hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
   uint64_t since = __builtin_readsteadycounter();
@@ -2528,6 +2549,28 @@ inline __device__ void ccoSdmaDrainQueue(ccoSdmaQueueDeviceHandle& handle) {
       ccoSdmaKickQueue(handle);  // no progress: the last doorbell may be lost
       since = now;
     }
+#if MORI_SPIN_DIAG && defined(__HIP_DEVICE_COMPILE__)
+    if (!ringDumped && spinDiag.t0 && wall_clock64() - spinDiag.t0 > 150000000ull) {
+      ringDumped = true;
+      // The packets around the stop: 48 dwords from rptr - 64 bytes, 8 per line.
+      auto ring = impl::global(handle.queueBuf);
+      const uint64_t d0 = r / sizeof(uint32_t) - 16;
+      for (int line = 0; line < 6; ++line) {
+        const uint64_t d = d0 + line * 8;
+        auto w = [&](int i) { return ring[(d + i) & (CCO_SDMA_RING_DWORDS - 1)]; };
+        printf("[mori-spin] sdma-ring q=%p at=%lld %08x %08x %08x %08x %08x %08x %08x %08x\n",
+               (void*)handle.queueBuf,
+               (long long)(d * 4) - (long long)((d * 4 + (1ull << 31)) & ~0xffffffffull), w(0),
+               w(1), w(2), w(3), w(4), w(5), w(6), w(7));
+      }
+    }
+#endif
+    MORI_SPIN_DIAG_TICK(
+        spinDiag, "sdma-drain q=%p target=%llu rptr=%llu wptr=%llu committed=%llu cached=%llu",
+        (void*)handle.queueBuf, (unsigned long long)target, (unsigned long long)r,
+        (unsigned long long)*impl::global(handle.wptr),
+        (unsigned long long)*impl::global(handle.committedWptr),
+        (unsigned long long)*impl::global(handle.cachedWptr));
   }
 }
 
