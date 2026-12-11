@@ -19,7 +19,6 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""CPU-only tests for the communicator's allocation dispatch and ownership."""
 
 import importlib.util
 import sys
@@ -131,3 +130,42 @@ def test_alloc_mem_rejects_non_bool_cached(communicator_and_backend, bad_cached)
         comm.alloc_mem(4096, bad_cached)
     backend.mem_alloc_ex.assert_not_called()
     comm.destroy()
+
+
+def test_alloc_mem_cached_live_bindings():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
+        pytest.skip("requires a GPU")
+
+    from mori.cco import Communicator
+    from mori.cco import cco as raw_cco
+
+    torch.cuda.set_device(0)
+    uid = Communicator.get_unique_id()
+    with Communicator.init(1, 0, uid, per_rank_vmm=64 * 1024 * 1024) as comm:
+        default_uncached = raw_cco.window_uncached()
+        mem_types = (raw_cco.MEM_DEFAULT, raw_cco.MEM_CACHED, raw_cco.MEM_UNCACHED)
+        assert mem_types == (0, 1, 2)
+
+        mem_default = comm.alloc_mem(4096)
+        assert mem_default.uncached is default_uncached
+
+        mem_cached = comm.alloc_mem(4096, cached=True)
+        assert mem_cached.uncached is False
+
+        mem_uncached = comm.alloc_mem(4096, cached=False)
+        assert isinstance(mem_uncached.uncached, bool)
+        if default_uncached:
+            assert mem_uncached.uncached is True
+
+        raw_ptr = raw_cco.mem_alloc_ex(comm._raw, 4096, raw_cco.MEM_CACHED)
+        try:
+            assert raw_cco.mem_is_uncached(comm._raw, raw_ptr) is False
+        finally:
+            raw_cco.mem_free(comm._raw, raw_ptr)
+
+        with pytest.raises(RuntimeError):
+            raw_cco.mem_is_uncached(comm._raw, raw_ptr)
+
+        with pytest.raises(RuntimeError):
+            raw_cco.mem_alloc_ex(comm._raw, 4096, 99)
