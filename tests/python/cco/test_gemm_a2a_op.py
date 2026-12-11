@@ -129,6 +129,24 @@ def test_op_lands_at_the_fp8_floor(mode, quant, cases):
 
 
 @requires_world
+@pytest.mark.parametrize("mode", ["fused", "split"])
+def test_bf16_op_lands_with_a_ragged_shard_and_a_partial_tile(mode, cases):
+    """quant="bf16": a shard of 1.5 tiles (ragged) and an M of 3.5 row tiles
+    (partial), alternating with a whole-tile M, then graph replays at the
+    partial M; every received block, from every source, against fp32."""
+    ranks = cases[f"correct/{mode}/bf16"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    for r in ranks:
+        assert sorted(r["plans"]) == ["2048", "896"], r["plans"]
+        if mode == "fused":
+            # One chunk per wave over the partial M's 4 row tiles of 256.
+            assert sum(r["plans"]["896"]) == 4, r["plans"]
+        else:
+            assert all(p == [] for p in r["plans"].values()), r["plans"]
+
+
+@requires_world
 def test_fused_default_runs_one_chunk_per_wave(cases):
     """The fused default is the wave rule: uneven chunks at M=2048 (16 row tiles,
     2.5 waves on 256 CUs). The split mode has no chunk plan."""
@@ -158,7 +176,9 @@ def test_the_boundary_schedule_lands(cases):
     ranks = cases["correct/fused/ptpc/boundary"]
     bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
     assert not bad, bad
-    assert all(all(r["scheduled"].values()) for r in ranks), [r["scheduled"] for r in ranks]
+    assert all(all(r["scheduled"].values()) for r in ranks), [
+        r["scheduled"] for r in ranks
+    ]
     assert not any(any(r["scheduled"].values()) for r in cases["correct/fused/ptpc"])
 
 
@@ -189,6 +209,9 @@ def test_constructor_refuses_what_would_return_wrong_bytes():
         assert r["k128"].startswith("rejected: ValueError"), r
         assert r["one_queue"] == "accepted", r
         assert r["two_queues"].startswith("rejected: RuntimeError"), r
+        assert r["bf16_ragged"] == "accepted", r
+        assert r["bf16_n_not_granules"].startswith("rejected: ValueError"), r
+        assert r["bf16_k64"].startswith("rejected: ValueError"), r
 
 
 @requires_world

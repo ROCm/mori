@@ -53,6 +53,11 @@ TOL = 3e-3
 #: Spans a single band (P=8 at 1024 and 2048), several bands with ``wait=tile``
 #: (P=8 at 4096), and a change of chunk count between consecutive calls.
 M_PLAN = (4096, 1024, 2048, 4096)
+#: bf16: partial last row tiles (896 and 384 tokens are 3.5 and 1.5 tiles of
+#: 256, as MiniMax-H3's 3968 is 15.5), uneven bands, and a change of band count
+#: between consecutive calls. The in-place call and the graph run at 896.
+BF16_M_PLAN = (1024, 896, 384, 1024)
+BF16_M = 896
 
 
 def _setup():
@@ -66,17 +71,26 @@ def _setup():
 
 
 class _Inputs:
-    def __init__(self, rank, world, n, k):
+    def __init__(self, rank, world, n, k, dtype="fp8"):
         self.rank, self.world, self.k = rank, world, k
-        self.b, self.sb = B.weight(n, k)
-        self.b_pre = preshuffle_b(self.b)
+        self.bf16 = dtype == "bf16"
+        self.dt = torch.bfloat16 if self.bf16 else B.FP8
+        self.b, self.sb = B.weight(n, k, self.dt)
+        # bf16 takes the weight as stored.
+        self.b_pre = self.b if self.bf16 else preshuffle_b(self.b)
 
     def a(self, m, salt):
-        return B.head_shard(self.rank, self.world * m, self.k // self.world, salt)
+        return B.head_shard(
+            self.rank, self.world * m, self.k // self.world, salt, self.dt
+        )
 
     def sa(self, m, salt):
         r = self.rank
         return B.token_scale(self.world * m, salt)[r * m : (r + 1) * m].contiguous()
+
+    def scales(self, m, salt):
+        """The call's scale arguments: none for bf16."""
+        return () if self.bf16 else (self.sa(m, salt), self.sb)
 
     def rel(self, c, m, salt):
         ref = B.reference(self.world, self.rank, m, self.k, self.b, self.sb, salt)
@@ -85,36 +99,39 @@ class _Inputs:
 
 def case_correct(op, x: _Inputs):
     """Several M on one instance (and so several chunk counts), one call that
-    quantizes straight into ``send_buffer``, then graph replays."""
+    quantizes (fp8) or writes (bf16) straight into ``send_buffer``, then graph
+    replays."""
     out = []
-    for i, m in enumerate(M_PLAN):
+    for i, m in enumerate(BF16_M_PLAN if x.bf16 else M_PLAN):
         salt = 1 + i
-        c = op(x.a(m, salt), x.b_pre, x.sa(m, salt), x.sb)
+        c = op(x.a(m, salt), x.b_pre, *x.scales(m, salt))
         torch.cuda.synchronize()
         out.append(("eager", m, op.chunks_for(m), x.rel(c, m, salt)))
-    m, salt = 2048, 9
+    m, salt = (BF16_M if x.bf16 else 2048), 9
     send = op.send_buffer(m)
     send.copy_(x.a(m, salt))
-    c = op(send, x.b_pre, x.sa(m, salt), x.sb)
+    c = op(send, x.b_pre, *x.scales(m, salt))
     torch.cuda.synchronize()
     out.append(("in-place", m, op.chunks_for(m), x.rel(c, m, salt)))
     # Graph: capture on static inputs, then refill them and replay. The epoch
     # and the counter snapshot live in the window, so a replay advances them
     # exactly as an eager call does.
-    m = 4096
-    a_s, sa_s = x.a(m, 10).clone(), x.sa(m, 10).clone()
+    m = BF16_M if x.bf16 else 4096
+    a_s = x.a(m, 10).clone()
+    sc_s = [t.clone() for t in x.scales(m, 10)]
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s):
-        op(a_s, x.b_pre, sa_s, x.sb)
+        op(a_s, x.b_pre, *sc_s)
     torch.cuda.current_stream().wait_stream(s)
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        c = op(a_s, x.b_pre, sa_s, x.sb)
+        c = op(a_s, x.b_pre, *sc_s)
     for salt in (11, 12):
         a_s.copy_(x.a(m, salt))
-        sa_s.copy_(x.sa(m, salt))
+        for dst, src in zip(sc_s, x.scales(m, salt)):
+            dst.copy_(src)
         g.replay()
         torch.cuda.synchronize()
         out.append(("graph", m, op.chunks_for(m), x.rel(c, m, salt)))
@@ -135,12 +152,12 @@ def case_skew(op, x: _Inputs, delay_ms):
     """Back to back with no host sync, one rank late per call, as a slow
     attention would be. Bands from a peer that is ahead must not be counted
     toward the late rank's previous call, nor land in a recv it still reads."""
-    m, calls = 4096, x.world
+    m, calls = (BF16_M if x.bf16 else 4096), x.world
     outs = []
     for i in range(calls):
         if x.rank == i % x.world:
             _delay(delay_ms)
-        outs.append(op(x.a(m, 20 + i), x.b_pre, x.sa(m, 20 + i), x.sb).clone())
+        outs.append(op(x.a(m, 20 + i), x.b_pre, *x.scales(m, 20 + i)).clone())
     torch.cuda.synchronize()
     rels = [x.rel(c, m, 20 + i) for i, c in enumerate(outs)]
     return {"rels": rels, "ok": all(r < TOL for r in rels)}
@@ -161,6 +178,11 @@ def case_reject(comm, n, k):
         "k_not_whole_steps": verdict(k=k + 64),
         "n_not_tiled": verdict(n=n + 128),
         "bad_mode": verdict(mode="pull"),
+        # bf16 steps K by 64: a segment of 64 more columns per source is whole
+        # steps there, 32 more is not.
+        "bf16_ok": verdict(dtype="bf16", k=k + 64 * 8, m_max=384),
+        "bf16_k_not_whole_steps": verdict(dtype="bf16", k=k + 32 * 8),
+        "bad_dtype": verdict(dtype="fp16"),
     }
 
 
@@ -172,6 +194,7 @@ def main() -> int:
         required=True,
     )
     p.add_argument("--mode", default="fused")
+    p.add_argument("--dtype", default="fp8", choices=("fp8", "bf16"))
     p.add_argument("-n", type=int, default=2048)
     p.add_argument("--k-shard", type=int, default=512)
     p.add_argument("--delay-ms", type=float, default=20.0)
@@ -183,21 +206,29 @@ def main() -> int:
     # "all": every case but reject, an op each, keyed case/mode. reject stays a
     # launch of its own: it needs the communicator's first dev-comm.
     if args.case == "all":
-        runs = [("self_test", "fused")] + [
-            (case, mode) for case in ("correct", "skew") for mode in ("fused", "split")
+        runs = [("self_test", "fused", "fp8"), ("self_test", "fused", "bf16")] + [
+            (case, mode, dtype)
+            for case in ("correct", "skew")
+            for mode in ("fused", "split")
+            for dtype in ("fp8", "bf16")
         ]
     else:
-        runs = [(args.case, args.mode)]
-    wb = A2aGemmOp.window_bytes_for(world, k=k, m_max=m_max)
+        runs = [(args.case, args.mode, args.dtype)]
+    wb = max(
+        A2aGemmOp.window_bytes_for(world, k=k, m_max=m_max, dtype=dtype)
+        for _, _, dtype in runs
+    )
     vmm = (len(runs) + 1) * wb + (256 << 20)
     results = []
     with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
-        for case, mode in runs:
+        for case, mode, dtype in runs:
             if case == "reject":
                 res = case_reject(comm, args.n, k)
             else:
-                x = _Inputs(rank, world, args.n, k)
-                with A2aGemmOp(comm, n=args.n, k=k, m_max=m_max, mode=mode) as op:
+                x = _Inputs(rank, world, args.n, k, dtype)
+                with A2aGemmOp(
+                    comm, n=args.n, k=k, m_max=m_max, mode=mode, dtype=dtype
+                ) as op:
                     if case == "self_test":
                         op.self_test()
                         res = {"ok": True}
@@ -206,9 +237,13 @@ def main() -> int:
                     else:
                         res = case_skew(op, x, args.delay_ms)
                     torch.cuda.synchronize()
-            key = (
-                case if args.case != "all" or case == "self_test" else f"{case}/{mode}"
-            )
+            if args.case != "all" or case == "reject":
+                key = case
+            elif case == "self_test":
+                # fp8 keeps the key it always had.
+                key = "self_test" + ("/bf16" if dtype == "bf16" else "")
+            else:
+                key = f"{case}/{mode}" + ("/bf16" if dtype == "bf16" else "")
             results.append((key, res))
     for key, res in results:
         gathered = [None] * world

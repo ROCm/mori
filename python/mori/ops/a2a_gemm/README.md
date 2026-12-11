@@ -264,9 +264,13 @@ epilogue under Ulysses) rather than from block 0.
 mainloop: bf16 A per source segment, bf16 `B [N, K]` as stored (no preshuffle,
 no scales), bf16 C, over the same window (`A2aGemmConfig(elem_bytes=2)`) with
 the same poster, waits and closing barrier; `build_phases` serves both dtypes.
-Its tile is 128 or 256 rows by 128 or 256 columns. `A2aGemmOp` still takes fp8
-only; the bf16 kernel is reached through `compile_bf16_a2a_gemm`, as the bench's
-`--dtype bf16` and `tests/python/cco/test_a2a_gemm.py` do.
+Its tile is 128 or 256 rows by 128 or 256 columns. `A2aGemmOp(dtype="bf16")`
+runs it at 256x256: `op(a, b)`, bf16 `a [world*M, K/world]` and the weight
+`b [N, K]` as stored, no scales, `M` padded to 128 rows (`padded_m`), four
+bands (`BF16_CHUNKS`, fewer when M has fewer row tiles) and `wait="tile"`
+(`BF16_WAIT`) unless `chunks=` / `wait=` say otherwise. The bench's
+`--dtype bf16` and `tests/python/cco/test_a2a_gemm.py` call
+`compile_bf16_a2a_gemm` directly.
 
 The shape it was built for is MiniMax-H3's DiT under Ulysses-8: `K = 7168` (56
 heads of 128), `N = 5376`, `k_shard = 896`, and `m_local = 3968 / 7808 / 11520`
@@ -299,6 +303,12 @@ bf16 GEMM is 12–36% slower than hipBLASLt here, most at `m_local` 3968, where
 16 x 21 = 336 tiles fill 1.3 waves of 256 CUs. The best fused cell is 70–112 us
 over `gemm-only`.
 
+`wait="segment"` loses here. On another node of the same kind, at 256x256 with
+`acquire=inv`, it took 1.13–1.44x `tile`'s time. With four bands that was 433 /
+758 / 1118 us against 369 / 598 / 774 us; with eight it was 409 / 709 / 1045
+against 361 / 606 / 828 us. At 128x256 tiles the ratio was 1.35–1.57x. Hence
+`BF16_WAIT = "tile"`.
+
 ## Using it
 
 ```python
@@ -313,6 +323,10 @@ m = op.padded_m(tokens_per_rank)
 a = op.send_buffer(m)                # [world*m, K/world] fp8, in the window
 quantize_attention_output_into(a)    # or pass any [world*m, K/world] fp8 tensor
 c = op(a, b, a_scale, b_scale)       # [m, N] bf16; a_scale [m], b_scale [N]
+
+op16 = A2aGemmOp(comm, n=N, k=K, m_max=max_tokens_per_rank, dtype="bf16")
+a16 = op16.send_buffer(op16.padded_m(tokens_per_rank))  # bf16, in the window
+c16 = op16(a16, w_o_bf16)            # the weight as stored, no scales
 ```
 
 One instance serves one weight shape and every `M` up to `m_max`, with a plan
@@ -365,5 +379,5 @@ every one.
 Posting before the GEMM at P=8, from attention's epilogue (see above); a per-M
 tile choice (the op always uses 256x256); blockscale
 and mxfp8; N that is not a multiple of 256; fp8 head shards quantized against a
-per-shard scale (the scale has to be global, see above); bf16 through
-`A2aGemmOp` (the kernel is here, the op takes fp8); a model integration.
+per-shard scale (the scale has to be global, see above); a model integration
+(MiniMax-H3: q/k RMSNorm and RoPE move after the exchange).
