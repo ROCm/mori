@@ -310,6 +310,17 @@ def compile_fused_gemm_a2a(
             f"({cfg.block_m}, {cfg.block_n}); the destination map is derived from "
             f"the config's, so the two must be the same"
         )
+    if BLOCK_N != DEFAULT_BLOCK_N:
+        raise ValueError(
+            f"the fp8 GEMM's BLOCK_N is {DEFAULT_BLOCK_N}, got {BLOCK_N}: its "
+            f"epilogue's permlane transpose is written for that width"
+        )
+    if cfg.ragged_n or cfg.partial_m:
+        raise ValueError(
+            f"the fp8 GEMM takes whole tiles: shard_n={cfg.shard_n} and m={cfg.m} "
+            f"must be multiples of {BLOCK_N} and {BLOCK_M} (a ragged shard or a "
+            f"partial row tile is the bf16 GEMM's, kernels_fused_bf16.py)"
+        )
     assert K % BLOCK_K == 0
     if K < 2 * BLOCK_K:
         raise ValueError(

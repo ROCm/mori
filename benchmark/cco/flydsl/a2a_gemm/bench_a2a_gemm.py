@@ -19,11 +19,14 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""All-to-all + fp8 GEMM, fused against split, at Ulysses' o-projection.
+"""All-to-all + fp8 or bf16 GEMM, fused against split, at Ulysses' o-projection.
 
     MORI_SOCKET_IFNAME=lo MORI_ENABLE_SDMA=1 \\
     torchrun --standalone --nproc_per_node=4 bench_a2a_gemm.py \\
         -m 2048 4096 -n 6144 -k 6144 --chunks 1 2 4 8 --rounds 3 --out a2a.jsonl
+
+``--dtype bf16`` runs the bf16 GEMM (``kernels_bf16.py``): bf16 operands, no
+scales, the plain weight.
 
 ``-m`` is tokens **per rank** after the exchange. Before it, every rank holds
 all ``world*m`` tokens for its ``K/world`` columns (its heads); after it, its
@@ -69,10 +72,12 @@ from mori.cco import (
     UniqueId,
 )
 from mori.ops.a2a_gemm import A2aGemmConfig, build_phases, compile_a2a_gemm
+from mori.ops.a2a_gemm.layout import BF16_BYTES, FP8_BYTES
 from mori.ops.gemm_ar import preshuffle_b
 from mori.tensor_utils import from_gpu_ptr
 
 MODES = ("gemm-only", "split-rccl", "split-sdma", "fused-sdma")
+FP8 = torch.float8_e4m3fn
 VMM_SLACK = 512 * 1024 * 1024
 
 
@@ -87,12 +92,10 @@ def _setup_distributed():
     return local_rank, rank, world, UniqueId.from_bytes(payload[0])
 
 
-def head_shard(src: int, tokens: int, k_shard: int, salt: int):
-    """Source ``src``'s attention output: every token, its own heads, fp8."""
+def head_shard(src: int, tokens: int, k_shard: int, salt: int, dtype=FP8):
+    """Source ``src``'s attention output: every token, its own heads, fp8 or bf16."""
     g = torch.Generator(device="cuda").manual_seed(1000 + src + 7919 * salt)
-    return (torch.randn(tokens, k_shard, generator=g, device="cuda") / 8).to(
-        torch.float8_e4m3fn
-    )
+    return (torch.randn(tokens, k_shard, generator=g, device="cuda") / 8).to(dtype)
 
 
 def token_scale(tokens: int, salt: int):
@@ -105,10 +108,11 @@ def token_scale(tokens: int, salt: int):
     )
 
 
-def weight(n: int, k: int):
-    """The replicated o-projection weight and its per-channel scale."""
+def weight(n: int, k: int, dtype=FP8):
+    """The replicated o-projection weight and its per-channel scale (unread for
+    bf16, which has no scales)."""
     g = torch.Generator(device="cuda").manual_seed(5000)
-    b = (torch.randn(n, k, generator=g, device="cuda") / 8).to(torch.float8_e4m3fn)
+    b = (torch.randn(n, k, generator=g, device="cuda") / 8).to(dtype)
     sb = torch.rand(n, generator=g, device="cuda", dtype=torch.float32) * 0.01 + 0.01
     return b, sb
 
@@ -117,11 +121,13 @@ def reference(world, rank, m, k, b, sb, salt):
     ks = k // world
     a = torch.cat(
         [
-            head_shard(s, world * m, ks, salt)[rank * m : (rank + 1) * m]
+            head_shard(s, world * m, ks, salt, b.dtype)[rank * m : (rank + 1) * m]
             for s in range(world)
         ],
         dim=1,
     ).float()
+    if b.dtype == torch.bfloat16:
+        return a @ b.float().T
     sa = token_scale(world * m, salt)[rank * m : (rank + 1) * m]
     return (a @ b.float().T) * sa[:, None] * sb[None, :]
 
@@ -174,13 +180,24 @@ class Bench:
 
     def __init__(self, args, world, rank, uid):
         self.args, self.world, self.rank = args, world, rank
-        self.b, self.sb = weight(args.n, args.k)
-        self.b_i8 = preshuffle_b(self.b).contiguous().view(torch.int8).view(-1)
+        self.bf16 = args.dtype == "bf16"
+        self.dtype = torch.bfloat16 if self.bf16 else FP8
+        self.elem_bytes = BF16_BYTES if self.bf16 else FP8_BYTES
+        self.b, self.sb = weight(args.n, args.k, self.dtype)
+        if self.bf16:
+            # The bf16 GEMM reads the plain [N, K] weight, as int16.
+            self.b_i8 = self.b.contiguous().view(torch.int16).view(-1)
+        else:
+            self.b_i8 = preshuffle_b(self.b).contiguous().view(torch.int8).view(-1)
         # The Triton GEMM reads the plain [N, K] weight.
         self.b_plain = self.b.contiguous().view(torch.int8).view(-1)
         self.use_triton = args.gemm_impl == "triton"
+        # Uneven bands pad the recv slots: size for every case's count.
         cap = max(
-            A2aGemmConfig(world, m, args.k, args.block_m).window_bytes for m in args.m
+            A2aGemmConfig(
+                world, m, args.k, args.block_m, c, elem_bytes=self.elem_bytes
+            ).window_bytes
+            for m, c in {(m, c) for _, m, c, _ in _cases(args, world)}
         )
         self.comm = Communicator.init(
             world, rank, uid, per_rank_vmm=2 * cap + VMM_SLACK
@@ -209,6 +226,26 @@ class Bench:
             self.args.acquire,
             self.args.no_post,
         )
+        if key not in self._kernels and self.bf16:
+            from mori.ops.a2a_gemm.kernels_bf16 import compile_bf16_a2a_gemm
+
+            launch = compile_bf16_a2a_gemm(
+                cfg,
+                self.rank,
+                N=self.args.n,
+                BLOCK_N=self.args.block_n,
+                fuse=fuse,
+                self_from_send=self_from_send,
+                waves_per_eu=self.args.waves_per_eu,
+                wait=wait,
+                acquire=self.args.acquire,
+            )
+
+            # The fp8 launch's signature, the scales dropped: bf16 has none.
+            def gemm_bf16(A, B_T, C, _sa, _sb, dc, win, stream=None):
+                launch(A, B_T, C, dc, win, stream=stream)
+
+            self._kernels[key] = gemm_bf16
         if key not in self._kernels and self.use_triton:
             # The Triton fp8 GEMM as the consumer, on the same poster, walk, gate
             # and drain; it gates per tile only (kernels_triton.py).
@@ -249,15 +286,31 @@ class Bench:
 
     def case(self, mode, m, chunks, wait="segment"):
         args, world, rank = self.args, self.world, self.rank
-        cfg = A2aGemmConfig(world, m, args.k, args.block_m, chunks)
+        cfg = A2aGemmConfig(
+            world, m, args.k, args.block_m, chunks, elem_bytes=self.elem_bytes
+        )
         cfg.validate()
+        row_bytes = cfg.k_shard * self.elem_bytes
         ptr = self.mem.ptr
         # Flags, barriers and the epoch are compared before they are written; a
         # previous case's residue would satisfy a wait early.
         from_gpu_ptr(ptr, (cfg.control_bytes,), torch.uint8).zero_()
-        send = from_gpu_ptr(ptr + cfg.send_off, (world * m, cfg.k_shard), torch.uint8)
-        recv = from_gpu_ptr(ptr + cfg.recv_off, (world * m, cfg.k_shard), torch.uint8)
-        a_i8 = from_gpu_ptr(ptr + cfg.send_off, (cfg.operand_bytes,), torch.int8)
+        send = from_gpu_ptr(ptr + cfg.send_off, (world * m, row_bytes), torch.uint8)
+        recv = from_gpu_ptr(ptr + cfg.recv_off, (world * m, row_bytes), torch.uint8)
+        # A partial last tile or uneven bands pad the recv slots (layout.py):
+        # RCCL then lands each source's slab at its own slot.
+        recv_slots = [
+            from_gpu_ptr(ptr + cfg.recv_slot_off(s), (cfg.slab_bytes,), torch.uint8)
+            for s in range(world)
+        ]
+        padded = cfg.recv_slot_bytes != cfg.slab_bytes
+        # The GEMM's A: the window from send through recv, as int8 (fp8) or int16
+        # (bf16) elements.
+        a_i8 = from_gpu_ptr(
+            ptr + cfg.send_off,
+            (cfg.operand_bytes // self.elem_bytes,),
+            torch.int16 if self.bf16 else torch.int8,
+        )
         c = torch.empty(m, args.n, device="cuda", dtype=torch.bfloat16)
         sa = torch.empty(m, device="cuda", dtype=torch.float32)
         torch.cuda.synchronize()
@@ -274,7 +327,11 @@ class Bench:
         self.comm.barrier()
 
         def load(salt):
-            send.copy_(head_shard(rank, world * m, cfg.k_shard, salt).view(torch.uint8))
+            send.copy_(
+                head_shard(rank, world * m, cfg.k_shard, salt, self.dtype).view(
+                    torch.uint8
+                )
+            )
             sa.copy_(token_scale(world * m, salt)[rank * m : (rank + 1) * m])
 
         b_arg = self.b_plain if self.use_triton else self.b_i8
@@ -286,7 +343,10 @@ class Bench:
                 gemm(a_i8, b_arg, out.view(-1), sa, self.sb, dc, win, stream=stream)
 
             if mode == "split-rccl":
-                dist.all_to_all_single(recv.view(-1), send.view(-1))
+                if padded:
+                    dist.all_to_all(recv_slots, list(send.view(world, -1).unbind(0)))
+                else:
+                    dist.all_to_all_single(recv.view(-1), send.view(-1))
                 run()
             elif mode == "split-sdma":
                 phases["push"](dc, win, stream=stream)
@@ -334,7 +394,9 @@ class Bench:
             outs = [torch.empty_like(c) for _ in range(args.back_to_back)]
             stage = [
                 (
-                    head_shard(rank, world * m, cfg.k_shard, 10 + i).view(torch.uint8),
+                    head_shard(rank, world * m, cfg.k_shard, 10 + i, self.dtype).view(
+                        torch.uint8
+                    ),
                     token_scale(world * m, 10 + i)[rank * m : (rank + 1) * m].clone(),
                 )
                 for i in range(args.back_to_back)
@@ -366,6 +428,7 @@ class Bench:
         dist.all_gather_object(gathered, {"us": us, "ok": ok, "rel": rel_l2})
         return {
             "mode": mode,
+            "dtype": self.args.dtype,
             "world_size": world,
             "m_local": m,
             "n": args.n,
@@ -374,6 +437,7 @@ class Bench:
             "wait": wait if fused else None,
             "acquire": args.acquire if fused else None,
             "block_m": args.block_m,
+            "block_n": args.block_n if self.bf16 else 256,
             "gemm_impl": args.gemm_impl,
             "triton_order": args.triton_order if self.use_triton else None,
             "gemm_config": getattr(gemm, "config", None),
@@ -385,13 +449,20 @@ class Bench:
         }
 
 
+def _bands_fit(m, block_m, chunks):
+    """``chunks`` bands of whole row tiles, none empty (the last band may be
+    short, and the last tile partial: A2aGemmConfig)."""
+    tiles = -(-m // block_m)
+    return m % 128 == 0 and (chunks - 1) * -(-tiles // chunks) < tiles
+
+
 def _cases(args, world):
     out = []
     for m in args.m:
         for mode in args.modes:
             if mode == "fused-sdma":
                 for c in args.chunks:
-                    if m % (args.block_m * c) == 0:
+                    if _bands_fit(m, args.block_m, c):
                         out.extend((mode, m, c, w) for w in args.wait)
             else:
                 out.append((mode, m, 1, None))
@@ -418,6 +489,10 @@ def _impl_tag(args):
 def run(args) -> int:
     if args.gemm_impl != "triton" and (args.no_gate or args.triton_order != "hook"):
         raise SystemExit("--no-gate and --triton-order are the Triton kernel's")
+    if args.dtype == "bf16" and (args.gemm_impl == "triton" or args.no_post):
+        raise SystemExit("--dtype bf16 runs the FlyDSL GEMM, without --no-post")
+    if args.dtype == "fp8" and args.block_n != 256:
+        raise SystemExit("--block-n is the bf16 GEMM's; the fp8 one tiles N by 256")
     local_rank, rank, world, uid = _setup_distributed()
     bench = Bench(args, world, rank, uid)
     cases = _cases(args, world)
@@ -458,6 +533,20 @@ def build_parser():
     p.add_argument("-k", type=int, default=6144)
     p.add_argument("--chunks", type=int, nargs="+", default=[1, 2, 4])
     p.add_argument("--block-m", type=int, default=256)
+    p.add_argument(
+        "--dtype",
+        choices=("fp8", "bf16"),
+        default="fp8",
+        help="fp8: per-token x per-channel scaled fp8 (kernels.py); bf16: plain "
+        "bf16 operands (kernels_bf16.py)",
+    )
+    p.add_argument(
+        "--block-n",
+        type=int,
+        choices=(128, 256),
+        default=256,
+        help="--dtype bf16: the GEMM's N tile (128 stores 8 bytes per lane)",
+    )
     p.add_argument(
         "--wait",
         nargs="+",

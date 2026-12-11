@@ -1,4 +1,4 @@
-# `mori.ops.a2a_gemm` -- all-to-all fused into the fp8 GEMM that consumes it
+# `mori.ops.a2a_gemm` -- all-to-all fused into the fp8 or bf16 GEMM that consumes it
 
 Ulysses sequence parallelism ends attention with every rank holding all
 `world * m_local` tokens for its own `K / world` columns of heads. The
@@ -27,6 +27,13 @@ segment at a time from wherever it lives: `send[rank]` for this rank's own
 columns, which never travel, and `recv[s]` for every other source. Only the A
 addressing changes in the GEMM (row stride `k_shard`, a base per segment); the
 8-wave main loop is `gemm_ar`'s, untouched.
+
+A band is `ceil(m_tiles / chunks)` row tiles, so `chunks` need not divide the
+row tiles: the last band is short, but its put moves a whole band's bytes like
+the others (the poster takes one size for every band). What it reads past
+`send[d]` lands in the tail of a `recv` slot sized for `chunks` whole bands
+(`recv_slot_bytes`), which no tile reads; with even bands the slots are a slab
+apart, as drawn above.
 
 1. **Block 0 is the poster.** Lanes `0..world-1` each own a peer and push it
    `send[peer]` in `chunks` row bands, back to back. Each put carries a trailing
@@ -251,6 +258,47 @@ Inside this kernel the bound holds: what is left is to have the bytes on the
 wire before the GEMM starts -- posting from the producer of A (attention's
 epilogue under Ulysses) rather than from block 0.
 
+## BF16 — MiniMax-H3's o-projection at P=8
+
+`kernels_bf16.compile_bf16_a2a_gemm` is this kernel on `gemm_ag`'s 8-wave bf16
+mainloop: bf16 A per source segment, bf16 `B [N, K]` as stored (no preshuffle,
+no scales), bf16 C, over the same window (`A2aGemmConfig(elem_bytes=2)`) with
+the same poster, waits and closing barrier; `build_phases` serves both dtypes.
+Its tile is 128 or 256 rows by 128 or 256 columns. `A2aGemmOp` still takes fp8
+only; the bf16 kernel is reached through `compile_bf16_a2a_gemm`, as the bench's
+`--dtype bf16` and `tests/python/cco/test_a2a_gemm.py` do.
+
+The shape it was built for is MiniMax-H3's DiT under Ulysses-8: `K = 7168` (56
+heads of 128), `N = 5376`, `k_shard = 896`, and `m_local = 3968 / 7808 / 11520`
+tokens per rank (5 / 10 / 15 s of 768p video). At 256x256 those are 15.5 /
+30.5 / 45 row tiles. The last tile of the first two is partial: its rows past
+`m_local` read what lies past them in the window -- the band's padding in
+`recv`, the next slab in `send` -- and are not stored. 16 and 31 row tiles do
+not split evenly into most chunk counts, hence the uneven bands above.
+`m_local` must still be whole 128-row granules (3968 = 31 x 128).
+
+Measured on one node of 8x MI355X (bare metal; torch 2.11.0+rocm10.0.0, FlyDSL
+0.4.2; 2026-12-11): 256x256, `--wait tile --acquire inv`, the timing above, two
+interleaved rounds, the better one shown (spread 0.0–1.7%). Every case validated
+every row of C against an fp32 reference (relL2 1.66e-3), and every mode
+produced the same bytes. The **torch path** is what SGLang runs around this
+projection under Ulysses: `all_to_all_single` of the attention output, a copy
+from `[src][m_local][k_shard]` into `[m_local, K]`, then `torch.mm` (hipBLASLt)
+(`benchmark/cco/flydsl/gemm_a2a/bench_torch_ulysses.py`; same node, same
+timing). Times in us:
+
+| m_local | torch path | its torch.mm | gemm-only | split-rccl | split-sdma | fused c1 | c2 | c4 | c8 | vs torch path |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 3968 | 437 | 218 | 297 | 467 | 430 | 430 | 379 | 375 | **367** | -16.1% |
+| 7808 | 822 | 419 | 493 | 799 | 728 | 732 | 648 | **604** | 610 | -26.5% |
+| 11520 | 1180 | 624 | 701 | 1118 | 1016 | 1027 | 886 | **804** | 836 | -31.9% |
+
+One band (`c1`) is `split-sdma`'s time: the whole transfer stands in front of
+the first remote segment. What is left is mostly the GEMM: FlyDSL's 256x256
+bf16 GEMM is 12–36% slower than hipBLASLt here, most at `m_local` 3968, where
+16 x 21 = 336 tiles fill 1.3 waves of 256 CUs. The best fused cell is 70–112 us
+over `gemm-only`.
+
 ## Using it
 
 ```python
@@ -295,6 +343,12 @@ HIP_VISIBLE_DEVICES=0,1,2,3 MORI_SOCKET_IFNAME=lo MORI_ENABLE_SDMA=1 \
   -n 6144 -k 6144 --chunks 1 2 4 8 --wait segment tile --acquire none \
   --rounds 3 --out m3.jsonl
 
+# bf16: MiniMax-H3's o-projection at P=8 (the BF16 table)
+MORI_SOCKET_IFNAME=lo MORI_ENABLE_SDMA=1 torchrun --standalone --nproc_per_node=8 \
+  benchmark/cco/flydsl/a2a_gemm/bench_a2a_gemm.py --dtype bf16 --block-m 256 \
+  --block-n 256 -m 3968 7808 11520 -n 5376 -k 7168 --chunks 1 2 4 8 --wait tile \
+  --acquire inv --rounds 2 --warmup 10 --iters 50 --min-seconds 1.5 --out h3.jsonl
+
 MORI_ENABLE_SDMA=1 pytest -q tests/python/cco/test_a2a_gemm.py \
   tests/python/cco/test_a2a_gemm_op.py
 ```
@@ -311,4 +365,5 @@ every one.
 Posting before the GEMM at P=8, from attention's epilogue (see above); a per-M
 tile choice (the op always uses 256x256); blockscale
 and mxfp8; N that is not a multiple of 256; fp8 head shards quantized against a
-per-shard scale (the scale has to be global, see above); a model integration.
+per-shard scale (the scale has to be global, see above); bf16 through
+`A2aGemmOp` (the kernel is here, the op takes fp8); a model integration.

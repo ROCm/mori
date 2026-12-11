@@ -355,7 +355,12 @@ def compile_triton_a2a_gemm(
         raise ValueError(
             f"K={K} and k_shard={cfg.k_shard} must be whole {BK}-wide K steps"
         )
-    band = M // cfg.chunks
+    if cfg.partial_m:
+        raise ValueError(
+            f"m_local={cfg.m_local} must be whole block_m={cfg.block_m} row tiles "
+            f"here (a partial last tile is the FlyDSL bf16 GEMM's)"
+        )
+    band = cfg.chunk_rows  # the last band may be short (layout.py)
     if fuse and band % BM:
         # A tile waits on the band its rows are in: one band per tile.
         raise ValueError(
@@ -375,7 +380,7 @@ def compile_triton_a2a_gemm(
         KS=cfg.k_shard // BK,
         OWN_SEG=cfg.segment_off(rank, rank, self_from_send=self_from_send),
         RECV_REL=cfg.recv_off - cfg.send_off,
-        SLOT=cfg.slab_bytes,
+        SLOT=cfg.recv_slot_bytes,
         TILES=triton.cdiv(M, BM) * nb,
         NB=nb,
         MTPC=max(1, band // BM),

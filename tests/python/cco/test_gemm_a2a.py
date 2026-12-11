@@ -31,6 +31,7 @@ The multi-rank half spawns the benchmark and checks the modes agree.
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -154,21 +155,25 @@ def test_recv_slot_offsets_are_source_major_and_stay_in_region():
         c.recv_slot_off(8)
 
 
-def test_n_must_split_into_whole_n_tiles_per_destination():
+def test_n_must_split_into_whole_128_column_granules_per_destination():
     """``n % world == 0`` is not enough, and this is the case that shows why.
 
-    world=8, n=2048+256: 2304/8 = 288 columns each, which is not a multiple of
-    the 256-wide GEMM tile -- so a tile would straddle two destinations and its
-    store could not stay contiguous.
+    world=8, n=2048+256: 2304/8 = 288 columns each, not whole 128-column
+    granules -- so no tile, shifted or not, ends on a shard's last column, and
+    one would straddle two destinations. A shard of 1.5 tiles is fine: its last
+    tile is shifted back inside it.
     """
-    with pytest.raises(ValueError, match="whole number of N tiles"):
+    with pytest.raises(ValueError, match="whole 128-column granules"):
         layout.a2a_config(world_size=8, m=128, n=2304).validate()
-    # The neighbouring legal shape is accepted.
+    with pytest.raises(ValueError, match="narrower than block_n"):
+        layout.a2a_config(world_size=8, m=128, n=1024).validate()
+    # The neighbouring legal shapes are accepted.
     layout.a2a_config(world_size=8, m=128, n=2048).validate()
+    layout.a2a_config(world_size=8, m=128, n=3072).validate()
 
 
-def test_m_must_be_whole_row_tiles_and_chunks_must_divide_them():
-    with pytest.raises(ValueError, match="multiple of block_m"):
+def test_m_must_be_whole_granules_and_chunks_must_divide_the_row_tiles():
+    with pytest.raises(ValueError, match="multiple of 128"):
         layout.a2a_config(world_size=8, m=100, n=2048).validate()
     with pytest.raises(ValueError, match="must divide"):
         # 2048/128 = 16 row tiles; 5 does not divide 16.
@@ -209,7 +214,8 @@ def test_chunk_plan_rejects(plan, chunks, match):
         (dict(world_size=1, m=128, n=2048), "world_size"),
         (dict(world_size=9, m=128, n=2048), "world_size"),
         (dict(world_size=8, m=0, n=2048), "positive"),
-        (dict(world_size=8, m=128, n=2048, block_n=128), "block_n"),
+        (dict(world_size=8, m=128, n=2048, block_n=192), "block_n"),
+        (dict(world_size=8, m=128, n=2048, block_n=512), "block_n"),
         (dict(world_size=8, m=128, n=2048, block_m=64), "block_m"),
         (dict(world_size=8, m=128, n=2048, counter_chunks=0), "counter_chunks"),
         (
@@ -223,6 +229,53 @@ def test_chunk_plan_rejects(plan, chunks, match):
 def test_validate_rejects(kwargs, match):
     with pytest.raises(ValueError, match=match):
         layout.A2aConfig(**kwargs).validate()
+
+
+def test_a_128_wide_tile_takes_a_shard_that_is_not_whole_256_wide_tiles():
+    """MiniMax-H3's qkv projection at Ulysses 8: n=21504 gives each rank 2688
+    columns, 10.5 tiles of 256; the bf16 GEMM can tile N by 128 (21 per shard)."""
+    c = layout.a2a_config(world_size=8, m=3968, n=21504, block_n=128)
+    assert c.shard_n == 2688 and c.n_blocks_per_peer == 21 and not c.ragged_n
+    assert c.m_tiles == 31 and not c.partial_m  # 3968 / 128
+    for d in range(8):
+        assert (d * c.shard_n) % c.block_n == 0
+    assert [c.tile_col(b) for b in (0, 20, 21)] == [0, 2560, 2688]
+
+
+def test_a_ragged_shard_shifts_its_last_tile_back_inside_it():
+    """Or by 256 with the shard ragged: 11 tiles, the 11th starting at
+    2688 - 256 = 2432 so it ends on the shard's last column, overlapping the
+    10th by 128. No tile crosses into the next destination's columns."""
+    c = layout.a2a_config(world_size=8, m=3968, n=21504, block_m=256, staged=True)
+    assert c.ragged_n and c.n_blocks_per_peer == 11 and c.n_blocks == 88
+    assert [c.tile_col(b) for b in (0, 9, 10, 11, 21)] == [
+        0,
+        2304,
+        2432,
+        2688,
+        2688 + 2432,
+    ]
+    for b in range(c.n_blocks):
+        d = b // c.n_blocks_per_peer
+        assert d * c.shard_n <= c.tile_col(b) <= (d + 1) * c.shard_n - c.block_n
+
+
+def test_a_partial_row_tile_counts_its_chunks_in_granules():
+    """3968 rows at block_m=256 are 15.5 tiles: 16, the last half past m. Its
+    tail reports granules inside m only, so the plan in granules loses the
+    missing half from its last chunk, and each put is the chunk's exact rows."""
+    c = layout.a2a_config(
+        world_size=8, m=3968, n=21504, block_m=256, staged=True, counter_chunks=4
+    )
+    assert c.partial_m and c.m_tiles == 16 and c.m_granules == 31
+    assert c.chunk_tiles == (4, 4, 4, 4)
+    assert c.granule_plan() == (8, 8, 8, 7)
+    assert sum(c.granule_plan()) * 128 == c.m
+    w = layout.a2a_config(
+        world_size=8, m=3968, n=21504, block_m=256, staged=True,
+        counter_chunks=3, chunk_plan=(6, 6, 4),
+    )  # fmt: skip
+    assert w.granule_plan() == (12, 12, 7)
 
 
 def test_capacity_m_pins_the_offsets_so_two_shapes_cannot_alias():
@@ -511,7 +564,10 @@ _QUEUE_EXHAUSTED = "anvil.cpp"
 
 
 def _run_bench(world_size, mode, m, n, k, extra=()):
-    """One benchmark process group, retried once if its queues were not free."""
+    """One benchmark process group, retried once if its queues were not free.
+
+    Returns rank 0's record, with ``outhash`` {rank: sha256} when the launch
+    asked for ``--print-hash``."""
     result = _spawn_bench(world_size, mode, m, n, k, extra)
     if result is None:
         time.sleep(_SETTLE_SECONDS * 3)
@@ -559,4 +615,57 @@ def _spawn_bench(world_size, mode, m, n, k, extra=(), last=False):
         if line.startswith("RESULT_JSON ")
     ]
     assert len(records) == 1, output
+    # Matched anywhere: unbuffered ranks' records can run together on one line.
+    hashes = {
+        rank: sha
+        for rank, sha in re.findall(r"OUTHASH \S+? rank=(\d+) ([0-9a-f]{64})", output)
+    }
+    if hashes:
+        records[0]["outhash"] = hashes
     return records[0]
+
+
+def _gpus():
+    try:
+        import torch
+    except ImportError:
+        return 0
+    return torch.cuda.device_count() if torch.cuda.is_available() else 0
+
+
+requires_8_gpus = pytest.mark.skipif(_gpus() < 8, reason="needs 8 GPUs")
+
+
+@requires_8_gpus
+@pytest.mark.parametrize(
+    "m, n, block_m, block_n",
+    [
+        (512, 8 * 384, 128, 128),
+        (512, 8 * 512, 128, 256),
+        (384, 8 * 384, 256, 256),
+        (640, 8 * 512, 256, 256),
+    ],
+    ids=["bn128", "bn256", "ragged-partial", "partial"],
+)
+def test_bf16_split_and_fused_land_the_same_bytes(m, n, block_m, block_n):
+    """The bf16 GEMM (kernels_fused_bf16.py) in every staging mode. A tile's
+    accumulation does not depend on the mode, so split-rccl, split-sdma and
+    fused-sdma deliver the same recv bytes on every rank, each within bf16's
+    rounding of the fp32 reference. A 384-column shard takes the 128-wide tile
+    (8-byte stores), or two 256-wide ones, the second shifted back over the
+    first (a ragged shard); a 512-column one the 256-wide pair. 384 and 640
+    rows at block_m=256 end in a partial row tile, whose chunks count and post
+    in 128-row granules."""
+    by_mode = {}
+    for mode in ("gemm-only", "split-rccl", "split-sdma", "fused-sdma"):
+        extra = ["--quant", "bf16", "--print-hash"]
+        extra += ["--block-m", str(block_m), "--block-n", str(block_n)]
+        if mode == "fused-sdma":
+            extra += ["--chunks", "2"]
+        rec = _run_bench(8, mode, m, n, 1024, extra)
+        assert rec["validated"] and rec["rel_l2"] < 3e-3, rec
+        assert rec["quant"] == "bf16", rec
+        by_mode[mode] = rec["outhash"]
+    assert len(by_mode["split-rccl"]) == 8, by_mode
+    assert by_mode["split-sdma"] == by_mode["split-rccl"], by_mode
+    assert by_mode["fused-sdma"] == by_mode["split-rccl"], by_mode
