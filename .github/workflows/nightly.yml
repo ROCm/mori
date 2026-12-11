@@ -484,6 +484,10 @@ jobs:
             # userptr instead. Not in the image: with SVM off every pageable copy is
             # pinned again. Drop it once the hosts' amdgpu-dkms carries the fix.
             hsa_use_svm: 0
+            # The hosts' libibverbs/libionic need glibc 2.38 (ubuntu24.04) and
+            # this base is ubuntu22.04: run the hosts' libionic against the
+            # image's libibverbs (see tools/make_ainic_compat.sh).
+            ionic_compat: true
           - platform: MI355X_AINIC
             python: "3.12"
             runner: [self-hosted, MI355X-AINIC]
@@ -548,6 +552,7 @@ jobs:
       MORI_RDMA_TC: ${{ matrix.rdma_tc }}
       MORI_SOCKET_IFNAME: ${{ matrix.node1_ifname }}
       HSA_USE_SVM: ${{ matrix.hsa_use_svm }}
+      MORI_CI_IONIC_COMPAT_DIR: ${{ matrix.ionic_compat && format('{0}/_ionic_compat', github.workspace) || '' }}
       # Perf dashboard capture on node1/rank0 (MI355X_AINIC only for now).
       MORI_PERF_OUT: ${{ matrix.platform == 'MI355X_AINIC' && format('{0}/_perf/perf.jsonl', github.workspace) || '' }}
       MORI_PERF_RUN_ID: ${{ github.run_id }}
@@ -559,6 +564,10 @@ jobs:
       # Must precede Checkout: see the matching step in the build-wheel job.
       - name: Reset workspace ownership
         run: |
+          # Rootless podman already maps container root to the runner user. The
+          # runner's uid inside the container is a subuid on the host, so the
+          # chown -R below would hand the workspace to that subuid instead.
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && exit 0
           mkdir -p $GITHUB_WORKSPACE
           for IMG in $IMAGE ${{ matrix.base_image }}; do
             $CT image inspect "$IMG" >/dev/null 2>&1 || continue
@@ -580,6 +589,16 @@ jobs:
 
       - name: Build CI image
         run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev .
+
+      # Into the workspace, so the rsync in "Start container on node2" carries it
+      # there too: both nodes run the same AINIC software.
+      - name: Build ionic compat lib
+        if: matrix.ionic_compat
+        run: |
+          $CT run --rm --network=host \
+            -v /opt/amd/ainic/deb-repo:/opt/amd/ainic/deb-repo:ro \
+            -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE -w $GITHUB_WORKSPACE $IMAGE \
+            bash tools/make_ainic_compat.sh /opt/amd/ainic/deb-repo $MORI_CI_IONIC_COMPAT_DIR
 
       - name: Start container on node1
         run: |
@@ -620,10 +639,13 @@ jobs:
           # so nothing there ever resets ownership. The CI container runs as root,
           # so a previous run leaves root-owned build output in the workspace and
           # the rsync below dies on EPERM before anything installs.
+          # Rootless podman already maps container root to the runner user, so the
+          # chown -R below would hand the workspace to a subuid there.
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && ROOTLESS=1 || ROOTLESS=
           ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "
             $CT rm -f $CONTAINER 2>/dev/null || true
             mkdir -p $GITHUB_WORKSPACE
-            $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE ${{ matrix.base_image }} \
+            test -n '$ROOTLESS' || $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE ${{ matrix.base_image }} \
               chown -R \$(id -u):\$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           "
           # --delete: node2 gets no checkout, so without it the workspace only ever
@@ -637,7 +659,7 @@ jobs:
           ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "
             cd $GITHUB_WORKSPACE &&
             $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev . &&
-            CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
+            MORI_CI_IONIC_COMPAT_DIR=$MORI_CI_IONIC_COMPAT_DIR CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
               -e MORI_RDMA_DEVICES=$MORI_RDMA_DEVICES \
               -e MORI_RDMA_SL=$MORI_RDMA_SL \
               -e MORI_RDMA_TC=$MORI_RDMA_TC \
@@ -940,7 +962,10 @@ jobs:
       - name: Fix perf data ownership (node1)
         if: always() && matrix.platform == 'MI355X_AINIC'
         run: |
-          if $CT image inspect $IMAGE &>/dev/null; then
+          # Rootless podman already maps container root to the runner user, so the
+          # chown -R below would hand _perf to a subuid there.
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && ROOTLESS=1 || ROOTLESS=
+          if [ -z "$ROOTLESS" ] && $CT image inspect $IMAGE &>/dev/null; then
             $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE $IMAGE \
               chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE/_perf 2>/dev/null || true
           fi
@@ -958,8 +983,11 @@ jobs:
       - name: Cleanup node1
         if: always()
         run: |
+          # Rootless podman already maps container root to the runner user, so the
+          # chown -R below would hand the workspace to a subuid there.
+          [ "$CT" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] && ROOTLESS=1 || ROOTLESS=
           $CT rm -f $CONTAINER || true
-          if $CT image inspect $IMAGE &>/dev/null; then
+          if [ -z "$ROOTLESS" ] && $CT image inspect $IMAGE &>/dev/null; then
             $CT run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE $IMAGE \
                 chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           fi
