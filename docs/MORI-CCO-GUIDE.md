@@ -125,17 +125,53 @@ The rendezvous network interface is selected via `MORI_SOCKET_IFNAME`
 ## 3. Memory and Windows
 
 ```python
-mem = comm.alloc_mem(size)          # AllocatedMemory: .ptr, .size
+mem = comm.alloc_mem(size)                      # AllocatedMemory: .ptr, .size, .uncached
+mem_cached = comm.alloc_mem(size, cached=True)  # override CCO_UNCACHED_WINDOW per allocation
 win = comm.register_window(mem.ptr, mem.size)   # RegisteredWindow: .handle, .local_ptr
 ```
 
 - `alloc_mem` / `register_window` are the two-step form; both track the resource
   on the communicator, so they are freed automatically on `comm.destroy()` (or
   context exit).
+- `alloc_mem(size, cached=None)` follows `CCO_UNCACHED_WINDOW` when `cached` is
+  `None`, forces L2-cached VMM memory when `cached=True`, and requests uncached
+  VMM memory when `cached=False` (falling back to cached if HIP cannot provide
+  it). Check `mem.uncached` for the actual per-allocation cacheability; all
+  ranks must pass the same `cached` choice.
 - Window registration is **collective**: all ranks must call it in the same order
   with the same size.
 - `win.handle` is the device-side window handle to hand to kernels;
   `win.local_ptr` is this rank's local pointer into the window.
+
+### SDMA collectives (`mori.ops.cco_sdma`)
+
+`CcoSdmaInbox` and `CcoSdmaReduceScatter` provide a HIP-graph-capturable
+intra-node reduce-scatter using SDMA engines with a double-buffered inbox
+(up to 8 ranks, 16-byte-aligned shards, `bf16` / `fp16` / `fp32`).
+
+```python
+import torch.distributed as dist
+
+from mori.ops.cco_sdma import CcoSdmaInbox, CcoSdmaReduceScatter
+
+# Size per_rank_vmm via CcoSdmaInbox.per_rank_vmm(max_shard_bytes, world_size).
+inbox = CcoSdmaInbox(comm, max_shard_bytes, stream=stream, agree=agree)
+rs = CcoSdmaReduceScatter(comm, inbox=inbox)
+rs.reduce_scatter(out, inp, stream)
+# Retire graphs, drain stream, and rendezvous across ranks before local close():
+stream.synchronize()
+dist.barrier()
+rs.close()
+inbox.close()
+```
+
+- Requires `BUILD_CCO_SDMA=ON` at build time and `MORI_ENABLE_SDMA=1` before
+  communicator creation.
+- `CcoSdmaInbox(..., cached=False)` (default) requires uncached VMM
+  (ROCm >= 7.14); `cached=True` opts into L2-cached VMM.
+- `close()` is local (no host barrier); callers must drain and rendezvous
+  across ranks first. `CcoSdmaReduceScatter` requires an explicit `inbox=`;
+  `rs.close()` closes only the op, not the borrowed inbox.
 
 ## 4. Device Communicator
 
@@ -422,10 +458,17 @@ ccoMemFree(comm, ptr);
 ccoCommDestroy(comm);
 ```
 
+To override `CCO_UNCACHED_WINDOW` for a single allocation, use
+`ccoMemAllocEx(comm, size, type, &ptr)` with `CCO_MEM_DEFAULT`,
+`CCO_MEM_CACHED`, or `CCO_MEM_UNCACHED` (all ranks must pass the same `type`),
+and query the actual per-allocation cacheability with
+`ccoMemIsUncached(comm, ptr)` (`1` = uncached, `0` = cached, `< 0` = unknown).
+
 ## 9. Environment Variables
 
 | Variable | Purpose |
 |---|---|
+| `CCO_UNCACHED_WINDOW` | Unset (default): symmetric windows allocate uncached VMM memory on ROCm ≥ 7.14. `0`: allocate L2-cached pinned memory by default |
 | `MORI_SOCKET_IFNAME` | Network interface for the unique-id socket rendezvous |
 | `MORI_RDMA_DEVICES` | Comma-separated RDMA devices to use (GDA) |
 | `MORI_RDMA_TC` | RDMA traffic class (GDA) |
