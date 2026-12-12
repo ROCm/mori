@@ -69,6 +69,7 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    Pure-SSD mode and multi-drive tiers <umbp-pure-ssd-mode>
    NUMA placement for a DRAM tier <umbp-numa-tier-placement>
    UALink fabric <umbp-ualink-fabric>
+   Pool rules: per-pool management policy <umbp-pool-rules>
    KV indexer export <umbp-kv-indexer-export>
    Monitoring <umbp-monitoring>
    PD disaggregation benchmark <MORI-UMBP-PD-BENCHMARK>

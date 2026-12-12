@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "umbp/distributed/pool/pool_policy.h"
+#include "umbp/distributed/pool/pool_rules.h"
 #include "umbp/distributed/pool/tier_transition.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
 
@@ -54,6 +55,9 @@ struct PoolAllocateResult {
   AllocateResult allocation;
   // Failed because another writer is storing this key right now.
   bool in_flight = false;
+  // The key's pool rule does not admit it (PoolRule::admit): nothing was
+  // allocated, and a retry gets the same answer until the rule changes.
+  bool declined = false;
   // No pages are handed out: the slot is in a host-resident tier the writer
   // cannot name, and the writer's source is exportable HBM, so this node's GPU
   // copies it straight into the tier when the write commits.
@@ -178,6 +182,11 @@ class PeerPool {
             pushed_bytes_.load(std::memory_order_relaxed),
             fabric_direct_failures_.load(std::memory_order_relaxed)};
   }
+
+  // Per-pool management rules and the per-class counters behind them; see
+  // pool_rules.h.  Safe to call from any thread while the pool runs.
+  PoolRules& Rules() { return rules_; }
+  const PoolRules& Rules() const { return rules_; }
 
   std::vector<PoolAllocateResult> BatchAllocate(const std::vector<PoolPlacementRequest>& requests);
   // `writer` names the remote node when any request carries pull ranges.
@@ -394,6 +403,7 @@ class PeerPool {
 
   BackendRegistry* backends_;
   std::unique_ptr<PoolPolicy> policy_;
+  PoolRules rules_;
   TransferEngine* transfer_engine_;
   std::shared_ptr<const LogicalTierGraph> tier_graph_;
   TierTransitionExecutor transition_executor_;
