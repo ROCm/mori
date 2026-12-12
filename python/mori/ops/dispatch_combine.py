@@ -1195,38 +1195,36 @@ class EpDispatchCombineOp:
                 stream,
                 args_ptr,
             )
-        elif kt == EpDispatchCombineKernelType.InterNodeV1.value:
+        elif kt in (
+            EpDispatchCombineKernelType.InterNodeV1.value,
+            EpDispatchCombineKernelType.InterNodeV1LL.value,
+        ):
             mp = self._handle_info["multi_processor_count"]
             bsz = self._warp_size * actual_wpb
-            self._launch_multi(
-                [
-                    f"EpCombineSync_{sfx}",
-                    f"EpCombineSyncBarrier_{sfx}",
-                    f"EpCombineInterNodeV1Kernel_{sfx}{self._atomic_free_sfx}",
-                    f"EpCombineAll_{sfx}",
-                ],
-                [mp, 1, actual_bn, mp],
-                [bsz, self._warp_size, bsz, bsz],
-                [0, 0, shared_mem, shared_mem],
-                stream,
-                args_ptr,
+            main_kernel = (
+                "EpCombineInterNodeV1Kernel"
+                if kt == EpDispatchCombineKernelType.InterNodeV1.value
+                else "EpCombineInterNodeV1KernelLowLatency"
             )
-        elif kt == EpDispatchCombineKernelType.InterNodeV1LL.value:
-            mp = self._handle_info["multi_processor_count"]
-            bsz = self._warp_size * actual_wpb
-            self._launch_multi(
-                [
-                    f"EpCombineSync_{sfx}",
-                    f"EpCombineSyncBarrier_{sfx}",
-                    f"EpCombineInterNodeV1KernelLowLatency_{sfx}{self._atomic_free_sfx}",
-                    f"EpCombineAll_{sfx}",
-                ],
-                [mp, 1, actual_bn, mp],
-                [bsz, self._warp_size, bsz, bsz],
-                [0, 0, shared_mem, shared_mem],
-                stream,
-                args_ptr,
-            )
+            names = [
+                f"EpCombineSync_{sfx}",
+                f"EpCombineSyncBarrier_{sfx}",
+                f"{main_kernel}_{sfx}{self._atomic_free_sfx}",
+                f"EpCombineAll_{sfx}",
+            ]
+            grids = [mp, 1, actual_bn, mp]
+            blocks = [bsz, self._warp_size, bsz, bsz]
+            smems = [0, 0, shared_mem, shared_mem]
+            # Zero-copy without weights leaves EpCombineSync nothing to copy: the input already
+            # is the registered combine buffer. EpCombineSyncBarrier still has to run.
+            if is_zero_copy and weight_ptr == 0:
+                names, grids, blocks, smems = (
+                    names[1:],
+                    grids[1:],
+                    blocks[1:],
+                    smems[1:],
+                )
+            self._launch_multi(names, grids, blocks, smems, stream, args_ptr)
         elif kt in (
             EpDispatchCombineKernelType.IntraNode.value,
             EpDispatchCombineKernelType.IntraNodeLL.value,
