@@ -93,6 +93,13 @@ HsaCopyStatus HsaBatchCopy(int, int, const HsaCopyFragment*, size_t, std::string
   *error = "ROCr headers have no hsa_amd_memory_async_batch_copy";
   return HsaCopyStatus::kNotTaken;
 }
+void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
+  for (size_t b = 0; b < count; ++b) {
+    batches[b].status = HsaCopyStatus::kNotTaken;
+    batches[b].error = "ROCr headers have no hsa_amd_memory_async_batch_copy";
+    batches[b].seconds = 0;
+  }
+}
 uint64_t HsaBatchCopyCount() { return 0; }
 
 #else
@@ -305,6 +312,18 @@ uint64_t HsaBatchCopyCount() { return Completed().load(std::memory_order_relaxed
 
 HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,
                            size_t count, std::string* error) {
+  HsaCopyBatch batch;
+  batch.src_device = src_device;
+  batch.dst_device = dst_device;
+  batch.fragments = fragments;
+  batch.count = count;
+  HsaBatchCopyMany(&batch, 1);
+  if (batch.status != HsaCopyStatus::kDone) *error = batch.error;
+  return batch.status;
+}
+
+void HsaBatchCopyMany(HsaCopyBatch* batches, size_t count) {
+  const auto started = std::chrono::steady_clock::now();
   const Agents& agents = GetAgents();
   auto agent_of = [&agents](int device, hsa_agent_t* agent) {
     if (device < 0) {
@@ -316,97 +335,125 @@ HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment
     }
     return true;
   };
-  hsa_agent_t src_agent{}, dst_agent{};
-  if (!agents.ok || !agent_of(src_device, &src_agent) || !agent_of(dst_device, &dst_agent)) {
-    *error = "no HSA agent for device " + std::to_string(src_device) + " -> " +
-             std::to_string(dst_device);
-    return HsaCopyStatus::kNotTaken;
-  }
 
-  // This thread's ops, kept between calls.  Only the first op_count are used by this call.
+  // This thread's ops, kept between calls.  Only the first op_count are used by this call;
+  // batch b has ops [op_first[b], op_first[b + 1]).  An op never mixes batches: its agents
+  // are the batch's.
   const size_t per_op = HsaBatchCopyEntriesPerOp();
   thread_local std::vector<Op> op_buffers;
+  thread_local std::vector<size_t> op_first;
+  op_first.assign(count + 1, 0);
   size_t op_count = 0;
-  for (size_t i = 0; i < count; ++i) {
-    if (fragments[i].bytes == 0) continue;
-    if (op_count == 0 || op_buffers[op_count - 1].count == per_op) {
-      if (op_buffers.size() == op_count) op_buffers.emplace_back();
-      Op& fresh = op_buffers[op_count++];
-      fresh.count = 0;
-      fresh.submitted = false;
-      if (fresh.src.size() < per_op) {
-        fresh.src.resize(per_op);
-        fresh.dst.resize(per_op);
-        fresh.bytes.resize(per_op);
-        fresh.dst_agent.resize(per_op);
-        fresh.dst_agent_filled = hsa_agent_t{};  // the new entries are not filled yet
-      }
-      if (fresh.dst_agent_filled.handle != dst_agent.handle) {
-        std::fill(fresh.dst_agent.begin(), fresh.dst_agent.end(), dst_agent);
-        fresh.dst_agent_filled = dst_agent;
-      }
-    }
-    Op& op = op_buffers[op_count - 1];
-    op.src[op.count] = const_cast<void*>(fragments[i].src);
-    op.dst[op.count] = fragments[i].dst;
-    op.bytes[op.count] = fragments[i].bytes;
-    ++op.count;
-  }
 
-  std::string failure;
-  for (size_t o = 0; o < op_count; ++o) {
-    Op& op = op_buffers[o];
-    if (!Signals().Acquire(&op.signal)) {
-      failure = "hsa_signal_create failed";
-      break;
+  // Post every batch before waiting for any.
+  for (size_t b = 0; b < count; ++b) {
+    HsaCopyBatch& batch = batches[b];
+    op_first[b] = op_count;
+    batch.status = HsaCopyStatus::kNotTaken;
+    batch.error.clear();
+    batch.seconds = 0;
+    hsa_agent_t src_agent{}, dst_agent{};
+    if (!agents.ok || !agent_of(batch.src_device, &src_agent) ||
+        !agent_of(batch.dst_device, &dst_agent)) {
+      batch.error = "no HSA agent for device " + std::to_string(batch.src_device) + " -> " +
+                    std::to_string(batch.dst_device);
+      continue;
     }
-    hsa_signal_store_relaxed(op.signal, 1);
-    hsa_amd_memory_copy_op_t copy{};
-    copy.version = HSA_AMD_MEMORY_COPY_OP_VERSION;
-    copy.type = HSA_AMD_MEMORY_COPY_OP_LINEAR;
-    copy.num_entries = static_cast<uint16_t>(op.count);
-    copy.completion_signal = op.signal;
-    copy.src_list = op.src.data();
-    copy.src_agent = src_agent;
-    copy.dst_list = op.dst.data();
-    copy.dst_agent_list = op.dst_agent.data();
-    copy.size_list = op.bytes.data();
-    const hsa_status_t status = hsa_amd_memory_async_batch_copy(&copy, 1, 0, nullptr);
-    if (status != HSA_STATUS_SUCCESS) {
-      Signals().Release(op.signal);
-      failure = "hsa_amd_memory_async_batch_copy status " + std::to_string(status);
-      break;
+
+    for (size_t i = 0; i < batch.count; ++i) {
+      const HsaCopyFragment& fragment = batch.fragments[i];
+      if (fragment.bytes == 0) continue;
+      if (op_count == op_first[b] || op_buffers[op_count - 1].count == per_op) {
+        if (op_buffers.size() == op_count) op_buffers.emplace_back();
+        Op& fresh = op_buffers[op_count++];
+        fresh.count = 0;
+        fresh.submitted = false;
+        if (fresh.src.size() < per_op) {
+          fresh.src.resize(per_op);
+          fresh.dst.resize(per_op);
+          fresh.bytes.resize(per_op);
+          fresh.dst_agent.resize(per_op);
+          fresh.dst_agent_filled = hsa_agent_t{};  // the new entries are not filled yet
+        }
+        if (fresh.dst_agent_filled.handle != dst_agent.handle) {
+          std::fill(fresh.dst_agent.begin(), fresh.dst_agent.end(), dst_agent);
+          fresh.dst_agent_filled = dst_agent;
+        }
+      }
+      Op& op = op_buffers[op_count - 1];
+      op.src[op.count] = const_cast<void*>(fragment.src);
+      op.dst[op.count] = fragment.dst;
+      op.bytes[op.count] = fragment.bytes;
+      ++op.count;
     }
-    op.submitted = true;
+
+    // A batch that could not post all its ops is not taken; the ops it did post are still
+    // waited for below.  The other batches go on: they are other pairs of devices.
+    for (size_t o = op_first[b]; o < op_count; ++o) {
+      Op& op = op_buffers[o];
+      if (!Signals().Acquire(&op.signal)) {
+        batch.error = "hsa_signal_create failed";
+        break;
+      }
+      hsa_signal_store_relaxed(op.signal, 1);
+      hsa_amd_memory_copy_op_t copy{};
+      copy.version = HSA_AMD_MEMORY_COPY_OP_VERSION;
+      copy.type = HSA_AMD_MEMORY_COPY_OP_LINEAR;
+      copy.num_entries = static_cast<uint16_t>(op.count);
+      copy.completion_signal = op.signal;
+      copy.src_list = op.src.data();
+      copy.src_agent = src_agent;
+      copy.dst_list = op.dst.data();
+      copy.dst_agent_list = op.dst_agent.data();
+      copy.size_list = op.bytes.data();
+      const hsa_status_t status = hsa_amd_memory_async_batch_copy(&copy, 1, 0, nullptr);
+      if (status != HSA_STATUS_SUCCESS) {
+        Signals().Release(op.signal);
+        batch.error = "hsa_amd_memory_async_batch_copy status " + std::to_string(status);
+        break;
+      }
+      op.submitted = true;
+    }
   }
+  op_first[count] = op_count;
 
   // Every op that went out is waited for, whatever happened to the others: a
   // destination is not free to be rewritten until its copy has finished.
-  bool timed_out = false;
-  for (size_t o = 0; o < op_count; ++o) {
-    Op& op = op_buffers[o];
-    if (!op.submitted) continue;
-    const int outcome = WaitFor(op.signal, agents.timestamp_hz);
-    if (outcome == 1) {
-      timed_out = true;  // the signal is leaked on purpose: the copy may still write to it
+  bool any_timed_out = false;
+  for (size_t b = 0; b < count; ++b) {
+    HsaCopyBatch& batch = batches[b];
+    bool timed_out = false, errored = false;
+    for (size_t o = op_first[b]; o < op_first[b + 1]; ++o) {
+      Op& op = op_buffers[o];
+      if (!op.submitted) continue;
+      const int outcome = WaitFor(op.signal, agents.timestamp_hz);
+      if (outcome == 1) {
+        timed_out = true;  // the signal is leaked on purpose: the copy may still write to it
+      } else {
+        Signals().Release(op.signal);
+        if (outcome < 0) errored = true;
+      }
+    }
+    batch.seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    if (timed_out) {
+      any_timed_out = true;
+      batch.status = HsaCopyStatus::kFailed;
+      batch.error = "gave up waiting " + std::to_string(kGiveUpSeconds) + " s for a copy";
+    } else if (!batch.error.empty() || errored) {
+      batch.status = HsaCopyStatus::kNotTaken;
+      if (batch.error.empty()) batch.error = "a copy finished with an error";
     } else {
-      Signals().Release(op.signal);
-      if (outcome < 0 && failure.empty()) failure = "a copy finished with an error";
+      batch.status = HsaCopyStatus::kDone;
+      Completed().fetch_add(1, std::memory_order_relaxed);
     }
   }
 
-  if (timed_out) {
+  if (any_timed_out) {
     Latched().store(true, std::memory_order_relaxed);
-    *error = "gave up waiting " + std::to_string(kGiveUpSeconds) + " s for a copy";
-    MORI_UMBP_ERROR("[HsaBatchCopy] {}, disabling the HSA copy path", *error);
-    return HsaCopyStatus::kFailed;
+    MORI_UMBP_ERROR("[HsaBatchCopy] gave up waiting {} s for a copy, disabling the HSA copy path",
+                    kGiveUpSeconds);
   }
-  if (!failure.empty()) {
-    *error = failure;
-    return HsaCopyStatus::kNotTaken;
-  }
-  Completed().fetch_add(1, std::memory_order_relaxed);
-  return HsaCopyStatus::kDone;
 }
 
 #endif  // HSA_AMD_MEMORY_COPY_OP_VERSION
