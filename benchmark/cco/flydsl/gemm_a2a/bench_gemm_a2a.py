@@ -68,6 +68,7 @@ from mori.cco import (
     UniqueId,
 )
 from mori.tensor_utils import from_gpu_ptr
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 from mori.ops.gemm_ar import preshuffle_a_scale
 from mori.ops.gemm_a2a import (
@@ -470,6 +471,7 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             swap_ab=args.swap_ab,
             permlane=args.permlane,
         )
+    gemm = PinnedLaunch(gemm)  # an unpinned eager call re-traces on FlyDSL 0.5
     if needs_staging and args.staging_store == "copy":
         # The copy path's descriptor is the staging region, so that is what
         # the kernel's C argument has to be.
@@ -503,14 +505,17 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
         sa_arg, sb_arg = sa, sb
 
     parts = (
-        build_sdma_phases(
-            cfg,
-            rank,
-            queues=args.sdma_queues,
-            stamp_off=stamp_off,
-            stamp_drain=stamp_drain,
-            war_credit=not args.no_war_credit,
-        )
+        {
+            name: PinnedLaunch(fn)
+            for name, fn in build_sdma_phases(
+                cfg,
+                rank,
+                queues=args.sdma_queues,
+                stamp_off=stamp_off,
+                stamp_drain=stamp_drain,
+                war_credit=not args.no_war_credit,
+            ).items()
+        }
         if needs_sdma
         else None
     )

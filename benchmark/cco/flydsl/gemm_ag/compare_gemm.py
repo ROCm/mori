@@ -32,6 +32,7 @@ import flydsl.expr as fx
 import torch
 import torch.distributed as dist
 from mori.ops.gemm_ag import ag_config, compile_bf16_gemm_ag
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 
 def main():
@@ -69,14 +70,16 @@ def main():
             block_m=bm,
             block_n=bn,
         )
-        gemm = compile_bf16_gemm_ag(
-            cfg,
-            rank,
-            K=k,
-            BLOCK_M=bm,
-            BLOCK_N=bn,
-            out_dtype="fp32",
-            peer_uncached=publish,
+        gemm = PinnedLaunch(  # an unpinned eager call re-traces on FlyDSL 0.5
+            compile_bf16_gemm_ag(
+                cfg,
+                rank,
+                K=k,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                out_dtype="fp32",
+                peer_uncached=publish,
+            )
         )
         c = torch.empty((m, n), device="cuda", dtype=torch.float32)
         c_arg = c.view(-1)

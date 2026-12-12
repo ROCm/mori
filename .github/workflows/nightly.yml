@@ -1112,19 +1112,19 @@ jobs:
 
   flydsl-compat:
     # CI proper runs the FlyDSL that aiter pins (docker/Dockerfile.dev). mori's
-    # FlyDSL shims (mori.cco.device.flydsl.buffer and
-    # ops/dispatch_combine_v2/flydsl_compat.py) still carry 0.2.x and 0.3.x paths
-    # for environments pinned to an older one; this runs the FlyDSL-backed tests
-    # on those so the paths stay exercised: 0.2.4 is flydsl.expr.buffer_ops, and
-    # 0.3.0 still takes `aux` on the raw buffer ops positionally (0.3.1 made it the
-    # keyword attribute that CI's 0.4.0 covers).
+    # FlyDSL shims (mori.cco.device.flydsl.{buffer,launch} and
+    # ops/dispatch_combine_v2/flydsl_compat.py) carry paths for other versions
+    # too; this runs the FlyDSL-backed tests on those so the paths stay
+    # exercised: 0.2.4 is flydsl.expr.buffer_ops, 0.3.0 still takes `aux` on the
+    # raw buffer ops positionally (0.3.1 made it the keyword attribute), and
+    # 0.4.0 is where PinnedLaunch pins the launcher's CallState.
     name: FlyDSL ${{ matrix.flydsl }} compat (MI355X_AINIC)
     runs-on: [self-hosted, MI355X-AINIC-PIT-G17]
     strategy:
       fail-fast: false
       max-parallel: 1  # each leg uses all 8 GPUs; never share a host
       matrix:
-        flydsl: ["0.2.4", "0.3.0"]
+        flydsl: ["0.2.4", "0.3.0", "0.4.0"]
     env:
       MORI_RDMA_DEVICES: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7  # as ci_cco.yml
       MORI_RDMA_SL: 3
@@ -1187,11 +1187,13 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             timeout 300 pytest tests/python/cco/test_sdma_api.py -v"
 
-      - name: FlyDSL buffer cache-policy check
+      - name: FlyDSL buffer cache-policy and pinned-launch checks
         run: |
           $CT exec $CONTAINER bash -c "\
             cd /tmp && \
-            timeout 600 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_buffer.py"
+            timeout 600 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_buffer.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_launch.py"
 
       - name: GEMM+AR numerics
         run: |

@@ -29,6 +29,7 @@ import flydsl.expr as fx
 import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+from mori.cco.device.flydsl.launch import PinnedLaunch
 from mori.tensor_utils import from_gpu_ptr
 
 from ._gemm_a16w16_8wave import BLOCK_K as BF16_BLOCK_K
@@ -622,62 +623,6 @@ def _flatten_mxfp8_raw_scale(
     )
 
 
-class _PinnedLaunch:
-    """A compiled FlyDSL kernel with its dispatch resolved once.
-
-    ``JitFunction.__call__`` re-derives the cache key on every call before it
-    reaches the ``CallState`` that does the work: an ``inspect`` signature bind,
-    a snapshot of ~35 referenced globals, a drift check against them, a
-    compile-hint resolve and a runtime-pairing check. Measured on the fused wo_b
-    at M=5120: **31.9us for a phase and 85.9us for the GEMM**, against 5.9us of
-    actual ``hipModuleLaunchKernel``. Four launches per call is 181.6us of
-    Python, and the phases are sequential, so it sits on the critical path
-    between them -- enough to make a layer whose GPU work is 526us take 707us.
-
-    So let the first call go through the normal path, then keep the
-    ``CallState`` it produced and hand it the argument tuple directly. Safe
-    because ``CallState`` re-reads every argument each call -- it pre-allocates
-    the ctypes storage, not the values.
-
-    The tuple order is *verified*, not assumed: at capture time this binds the
-    same arguments through FlyDSL's own signature and checks element-by-element
-    that the tuple it would build is identical. Getting that order wrong would
-    not fail, it would feed the kernel the wrong pointers.
-    """
-
-    __slots__ = ("_fn", "_state")
-
-    def __init__(self, fn):
-        self._fn = fn
-        self._state = None
-
-    def __call__(self, *args, stream):
-        if self._state is not None:
-            return self._state(args + (stream,))
-        out = self._fn(*args, stream=stream)
-        self._pin(args, stream)
-        return out
-
-    def _pin(self, args, stream):
-        """Capture the CallState, or give up and stay on the normal path."""
-        try:
-            cache = self._fn._call_state_cache
-            # One JitFunction per compiled shape here, so one entry. More than
-            # one means it is shared and the entry cannot be chosen blind.
-            if len(cache) != 1:
-                return
-            state = next(iter(cache.values()))
-            bound = self._fn._sig.bind(*args, stream=stream)
-            bound.apply_defaults()
-            want = tuple(bound.arguments.values())
-            ours = args + (stream,)
-            if len(want) != len(ours) or any(a is not b for a, b in zip(want, ours)):
-                return
-        except Exception:  # noqa: BLE001 - any surprise means stay on the slow path
-            return
-        self._state = state
-
-
 class _Plan(NamedTuple):
     """One M's compiled pipeline.
 
@@ -997,9 +942,9 @@ class GemmAllReduceOp:
         # drain/reduce/gather would skip them and reduce into zeros.
         # Pinned launchers on the hot path; `parts` keeps the raw ones, which is
         # what self_test uses (it runs a different order, once).
-        tail = tuple(_PinnedLaunch(parts[name]) for name in parts[self._FUSED_ORDER])
+        tail = tuple(PinnedLaunch(parts[name]) for name in parts[self._FUSED_ORDER])
         hit = _Plan(
-            gemm=_PinnedLaunch(gemm),
+            gemm=PinnedLaunch(gemm),
             tail=tail,
             parts=parts,
             input=from_gpu_ptr(

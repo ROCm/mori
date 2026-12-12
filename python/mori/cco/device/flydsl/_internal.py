@@ -73,8 +73,8 @@ class _LazyExtern:
         self._by_bitcode = {}
 
     def __call__(self, *args):
-        # The arch FlyDSL compiles this kernel for: ARCH, else FLYDSL_GPU_ARCH,
-        # else this machine's GPU. get_rocm_arch() alone would miss ARCH.
+        # The arch FlyDSL compiles this kernel for: FLYDSL_GPU_ARCH, else this machine's
+        # GPU; FlyDSL <= 0.4 reads ARCH first, which get_rocm_arch() alone would miss.
         try:
             from flydsl.compiler.backends import get_backend
 
