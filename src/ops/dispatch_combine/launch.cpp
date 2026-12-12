@@ -432,6 +432,7 @@ void LaunchDispatch(EpDispatchCombineHandle& handle, void* input, void* weights,
   handle.PrepareInference(dtype, input, nullptr, reinterpret_cast<float*>(weights),
                           reinterpret_cast<uint8_t*>(scales), reinterpret_cast<index_t*>(indices),
                           num_tokens);
+  handle.NoteLaunchForStats(kEpStatsDispatch, hidden_dim);
 
   int wpb = (warp_per_block <= 0) ? handle.config.warpNumPerBlock : warp_per_block;
   int bn = (block_num <= 0) ? handle.config.blockNum : block_num;
@@ -506,6 +507,7 @@ void LaunchCombine(EpDispatchCombineHandle& handle, void* input, void* weights, 
 
   handle.PrepareInference(dtype, input, nullptr, reinterpret_cast<float*>(weights),
                           reinterpret_cast<index_t*>(indices), num_tokens);
+  handle.NoteLaunchForStats(kEpStatsCombine, hidden_dim);
 
   int wpb = (warp_per_block <= 0) ? handle.config.warpNumPerBlock : warp_per_block;
   int bn = (block_num <= 0) ? handle.config.blockNum : block_num;
