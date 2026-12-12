@@ -39,7 +39,6 @@
 #include "umbp/distributed/master/evict_strategy.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
 #include "umbp/distributed/master/master_metadata_store.h"
-#include "umbp/distributed/master/master_metadata_store_factory.h"
 #include "umbp/distributed/master/master_metrics.h"
 #include "umbp/distributed/routing/router.h"
 #include "umbp_peer.grpc.pb.h"
@@ -235,12 +234,8 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
 
   // Run a handler body, converting any exception that escapes the metadata
   // store into a clean grpc::UNAVAILABLE instead of letting it propagate out of
-  // the gRPC handler and terminate the whole master process. The RESP/Redis
-  // backend signals transport failures (and Phase-2-unimplemented methods) by
-  // throwing; the in-memory backend never throws, so this is a no-op cost
-  // there. This is the master's half of the "degrade, don't fabricate"
-  // contract in design-redis-metadata-store.md §7 — a struggling store drains
-  // this replica via failed RPCs rather than crashing it.
+  // the gRPC handler and terminate the whole master process. The in-memory
+  // store does not throw in normal operation, so this costs nothing there.
   template <typename Fn>
   static grpc::Status GuardStore(const char* rpc, Fn&& fn) {
     try {
@@ -956,7 +951,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
 // ---------------------------------------------------------------------------
 MasterServer::MasterServer(MasterServerConfig config)
     : config_(std::move(config)),
-      store_(MakeMasterMetadataStore()),
+      store_(std::make_unique<InMemoryMasterMetadataStore>()),
       router_(*store_, std::move(config_.get_strategy), std::move(config_.put_strategy)),
       service_(std::make_unique<UMBPMasterServiceImpl>(*store_, router_, config_.registry_config,
                                                        nullptr)),
@@ -977,7 +972,6 @@ void MasterServer::Run() {
   if (config_.metrics_port > 0) {
     metrics_server_ = std::make_unique<mori::metrics::MetricsServer>(config_.metrics_port);
     service_->SetMetrics(metrics_server_.get());
-    store_->SetMetricsSink(metrics_server_.get());
     metrics_server_->setGauge(MORI_UMBP_METRIC_CLIENT_COUNT, MORI_UMBP_METRIC_CLIENT_COUNT_HELP,
                               0.0);
     MORI_UMBP_INFO("[Master] Metrics server listening on port {}", config_.metrics_port);

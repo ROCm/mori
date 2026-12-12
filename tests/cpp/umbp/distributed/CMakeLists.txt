@@ -485,8 +485,8 @@ target_link_libraries(umbp_master_metadata_store_self_compile
 target_compile_features(umbp_master_metadata_store_self_compile
                         PRIVATE cxx_std_17)
 
-# test_in_memory_master_metadata_store — Phase 2 behavioral suite for the
-# InMemoryMasterMetadataStore implementation of IMasterMetadataStore (§6a).
+# test_in_memory_master_metadata_store — behavioral suite for the
+# InMemoryMasterMetadataStore implementation of IMasterMetadataStore.
 add_executable(test_in_memory_master_metadata_store
                test_in_memory_master_metadata_store.cpp)
 target_link_libraries(test_in_memory_master_metadata_store
@@ -770,45 +770,6 @@ target_link_libraries(
   bench_umbp_kvevent_master_pressure
   PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
           gtest_main)
-
-# bench_master_metadata_store — store-level microbench isolating the hot-path
-# IMasterMetadataStore methods (RouteGet / Exists / Heartbeat) across backends
-# (UMBP_METADATA_BACKEND). No gRPC / RDMA; links umbp_common only. Standalone
-# executable, not a CTest target.
-add_executable(bench_umbp_master_metadata_store bench_master_metadata_store.cpp)
-target_link_libraries(bench_umbp_master_metadata_store PRIVATE umbp_common)
-target_compile_features(bench_umbp_master_metadata_store PRIVATE cxx_std_17)
-
-# bench_master_metadata_store_extkv — sibling microbench isolating the
-# EXTERNAL-KV hot-path IMasterMetadataStore methods (MatchExternalKv /
-# RegisterExternalKvIfAlive / UnregisterExternalKv / GetExternalKvHitCounts)
-# across backends (UMBP_METADATA_BACKEND). No gRPC / RDMA; links umbp_common
-# only. Standalone executable, not a CTest target.
-add_executable(bench_umbp_master_metadata_store_extkv
-               bench_master_metadata_store_extkv.cpp)
-target_link_libraries(bench_umbp_master_metadata_store_extkv PRIVATE umbp_common)
-target_compile_features(bench_umbp_master_metadata_store_extkv PRIVATE cxx_std_17)
-
-# test_redis_master_metadata_store — Phase 1 targeted tests for the RESP/Redis
-# backend. Built only when the Redis backend is compiled in; the test itself
-# skips at runtime when no RESP store is reachable at UMBP_REDIS_URI.
-if(USE_REDIS_BACKEND)
-  add_executable(test_redis_master_metadata_store
-                 test_redis_master_metadata_store.cpp)
-  target_link_libraries(test_redis_master_metadata_store
-                        PRIVATE umbp_common GTest::gtest_main)
-  target_compile_features(test_redis_master_metadata_store PRIVATE cxx_std_17)
-  add_test(NAME test_redis_master_metadata_store COMMAND test_redis_master_metadata_store)
-
-  # test_sharded_read — pure unit tests for the block-read fan-out
-  # (redis/sharded_read.h) against a fake IRespClient. No live store needed, so
-  # it always runs (unlike test_redis_master_metadata_store, which skips without
-  # a reachable backend).
-  add_executable(test_sharded_read test_sharded_read.cpp)
-  target_link_libraries(test_sharded_read PRIVATE umbp_common GTest::gtest_main)
-  target_compile_features(test_sharded_read PRIVATE cxx_std_17)
-  add_test(NAME test_sharded_read COMMAND test_sharded_read)
-endif()
 
 # GDS-vs-staging A/B for SSD reads into device memory.  Run twice, once with
 # UMBP_ENABLE_GDS=1, and diff the CSV.  Standalone executable; not a CTest

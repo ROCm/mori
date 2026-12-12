@@ -20,10 +20,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Phase 2 behavioral suite for InMemoryMasterMetadataStore (§6a). Written
-// against IMasterMetadataStore& so the same cases validate the Redis backend
-// later. Tests use injected system_clock times (no real-time sleeps) so they
-// are deterministic in CI.
+// Behavioral suite for InMemoryMasterMetadataStore, written against
+// IMasterMetadataStore&. Tests use injected system_clock times (no real-time
+// sleeps) so they are deterministic in CI.
 //
 // State that the interface does not expose directly — lease_expiry and
 // last_accessed_at on block entries — is observed through
