@@ -171,6 +171,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "umbp/distributed/types.h"
@@ -390,7 +391,8 @@ class IMasterMetadataStore {
   // RouteGet primitive. Atomically reads every location for `key`,
   // filters out locations whose node_id is in `exclude_nodes`,
   // and — only if at least one location survives the filter — sets
-  // lease_expiry to now + lease_duration and bumps last_accessed_at
+  // lease_expiry to now + lease_duration (a store with lookup leases keeps
+  // a longer one, such as a lookup's) and bumps last_accessed_at
   // to now / access_count by 1. Returns the filtered locations, or
   // empty if the key has no locations or all were excluded.
   // Filtering inside the store (not post-hoc in the caller) is
@@ -428,6 +430,54 @@ class IMasterMetadataStore {
   // landing on an existing key isn't a "read" and must not extend
   // the lease or perturb LRU ordering. One round trip.
   virtual std::vector<bool> BatchExistsBlock(const std::vector<std::string>& keys) const = 0;
+
+  // Whether this store keeps lookup leases: BatchLookupBlockAndLease and
+  // ExtendLeases below do their work only where it does (the in-memory
+  // store).  A master on any other store neither advertises nor takes lookup
+  // leases, and behaves as before them.
+  virtual bool SupportsLookupLease() const { return false; }
+
+  // One key of a lookup: whether it exists, whether this lookup renewed its
+  // lookup lease, and if so the nodes holding it (each once), which the
+  // caller passes the lease on to.  Owners are filled only on a renewal, as
+  // renewals are rare and copying locations on every lookup is not.
+  struct LookupLease {
+    bool found = false;
+    bool renewed = false;
+    std::vector<std::string> owners;
+  };
+
+  // A client's lookup (BatchLookup with a lease): BatchExistsBlock that also
+  // keeps every key it finds from eviction for lease_duration.  No access is
+  // recorded: a lookup asks about more keys than the client reads, and
+  // counting all of them as used would keep what is never read over what is.
+  //
+  // A key's lookup lease is renewed only once less than half of
+  // lease_duration is left of it, so a key looked up again and again is
+  // written (and its owners told) about once per half lease, not once per
+  // lookup; a lookup's lease thus lasts at least lease_duration / 2 after the
+  // last lookup.  The decision reads the lookup lease alone, kept apart from
+  // the other leases on the key (RouteGet's, an owner's EvictKey refusal), so
+  // that a shorter lease of another kind never stops a renewal the owners
+  // need.  The key's eviction lease becomes the longest of all of them, never
+  // shortened.  `renewed` says which keys the caller must pass on to the
+  // owners.  One round trip.  Without SupportsLookupLease: existence only.
+  virtual std::vector<LookupLease> BatchLookupBlockAndLease(
+      const std::vector<std::string>& keys, std::chrono::system_clock::time_point /*now*/,
+      std::chrono::system_clock::duration /*lease_duration*/) {
+    const auto exists = BatchExistsBlock(keys);
+    std::vector<LookupLease> out(keys.size());
+    for (size_t i = 0; i < keys.size() && i < exists.size(); ++i) out[i].found = exists[i];
+    return out;
+  }
+
+  // An owner refused to evict these keys because they are leased there, for
+  // the given time yet: lease each that still exists here as long (never
+  // shortening a lease), so the eviction scan skips it and picks others
+  // meanwhile.  Records no access.  Without SupportsLookupLease: nothing.
+  virtual void ExtendLeases(
+      const std::vector<std::pair<std::string, std::chrono::milliseconds>>& /*leases*/,
+      std::chrono::system_clock::time_point /*now*/) {}
 
   // Policy-neutral eviction-candidate enumeration. For each (node, tier)
   // in `buckets`, returns the eviction-eligible rows (lease_expiry <= now

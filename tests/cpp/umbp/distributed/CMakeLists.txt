@@ -674,6 +674,20 @@ target_link_libraries(
 target_compile_features(test_peer_service_dispatch PRIVATE cxx_std_17)
 add_test(NAME test_peer_service_dispatch COMMAND test_peer_service_dispatch)
 
+# test_umbp_lookup_lease — a lookup's lease on keys another node holds: the
+# master's BatchLookup with lease_ms, the LeaseForwarder, and the peer's
+# LeaseKeys handler, against a real MasterServer and peer service.  Nodes are
+# registered with raw gRPC calls, so it needs no RDMA.
+add_executable(test_umbp_lookup_lease test_lookup_lease.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_umbp_lookup_lease PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_umbp_lookup_lease PRIVATE umbp_common ${_TEST_PROTOBUF_LIB}
+                                 GTest::gtest_main)
+target_compile_features(test_umbp_lookup_lease PRIVATE cxx_std_17)
+add_test(NAME umbp_lookup_lease COMMAND test_umbp_lookup_lease)
+
 # test_router_dedup — master-side BatchRoutePut dedup via IMasterMetadataStore
 add_executable(test_router_dedup test_router_dedup.cpp)
 target_link_libraries(test_router_dedup PRIVATE umbp_common GTest::gtest_main)

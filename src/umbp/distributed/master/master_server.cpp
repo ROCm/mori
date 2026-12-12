@@ -23,6 +23,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -38,6 +39,7 @@
 #include "umbp/common/grpc_limits.h"
 #include "umbp/distributed/master/evict_strategy.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
+#include "umbp/distributed/master/lease_forwarder.h"
 #include "umbp/distributed/master/master_metadata_store.h"
 #include "umbp/distributed/master/master_metadata_store_factory.h"
 #include "umbp/distributed/master/master_metrics.h"
@@ -122,18 +124,66 @@ int EvictKeyDeadlineMs() {
   return v;
 }
 
+// LeaseKeys is worth sending only if it arrives before the read it is for,
+// tens of ms after the lookup, so it gets far less than EvictKey's second; a
+// node that misses it is backed off by the LeaseForwarder.
+int LeaseKeysDeadlineMs() {
+  static const int v =
+      static_cast<int>(GetEnvMilliseconds("UMBP_LEASEKEYS_DEADLINE_MS",
+                                          std::chrono::milliseconds(200), /*min_allowed=*/1)
+                           .count());
+  return v;
+}
+
+// A lookup's lease past this keeps keys from eviction for nothing; the same
+// cap as a node's own UMBP_LOOKUP_LEASE_MS.
+constexpr std::chrono::milliseconds kMaxLookupLease{std::chrono::minutes(10)};
+
 // Master-owned outbound stub pool.  EvictionManager calls into this to
-// ship EvictKey to peers; the pool keeps one stub per node_id and
-// drops it when the peer's address changes or the RPC fails (so the
-// next dispatch rebuilds against a fresh channel).
-class MasterPeerStubPool : public EvictKeyDispatcher {
+// ship EvictKey to peers, and the LeaseForwarder to ship LeaseKeys; the
+// pool keeps one stub per node_id and drops it when the peer's address
+// changes or the RPC fails (so the next dispatch rebuilds against a fresh
+// channel).
+class MasterPeerStubPool : public EvictKeyDispatcher, public LeaseKeysDispatcher {
  public:
-  void DispatchEvictKey(const std::string& node_id, const std::string& peer_address,
-                        std::vector<EvictionVictim> victims) override {
-    if (victims.empty() || peer_address.empty()) return;
+  LeaseDispatchResult DispatchLeaseKeys(const std::string& node_id, const std::string& peer_address,
+                                        std::vector<std::string> keys,
+                                        std::chrono::milliseconds ttl) override {
+    if (keys.empty()) return LeaseDispatchResult::kOk;
+    if (peer_address.empty()) return LeaseDispatchResult::kFailed;
+    auto stub = GetOrCreateStub(node_id, peer_address);
+    if (stub == nullptr) return LeaseDispatchResult::kFailed;
+
+    ::umbp::LeaseKeysRequest req;
+    req.mutable_keys()->Reserve(static_cast<int>(keys.size()));
+    for (auto& key : keys) req.add_keys(std::move(key));
+    req.set_ttl_ms(static_cast<uint32_t>(ttl.count()));
+    ::umbp::LeaseKeysResponse resp;
+    grpc::ClientContext ctx;
+    ctx.set_deadline(std::chrono::system_clock::now() +
+                     std::chrono::milliseconds(LeaseKeysDeadlineMs()));
+    auto status = stub->LeaseKeys(&ctx, req, &resp);
+    if (!status.ok()) {
+      // A peer that predates LeaseKeys needs no new channel; the forwarder
+      // backs it off as any failing node.
+      if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+        return LeaseDispatchResult::kUnimplemented;
+      }
+      MORI_UMBP_DEBUG("[Master] LeaseKeys to {} failed: {}", node_id, status.error_message());
+      DropStub(node_id);
+      return LeaseDispatchResult::kFailed;
+    }
+    MORI_UMBP_DEBUG("[Master] LeaseKeys to {}: {} of {} keys leased for {} ms", node_id,
+                    resp.leased(), req.keys_size(), ttl.count());
+    return LeaseDispatchResult::kOk;
+  }
+
+  LeasedKeys DispatchEvictKey(const std::string& node_id, const std::string& peer_address,
+                              std::vector<EvictionVictim> victims) override {
+    if (victims.empty() || peer_address.empty()) return {};
 
     auto stub = GetOrCreateStub(node_id, peer_address);
-    if (stub == nullptr) return;
+    if (stub == nullptr) return {};
 
     // keys and tiers are parallel, so a peer that predates `tiers` still reads
     // a complete key list.
@@ -156,9 +206,16 @@ class MasterPeerStubPool : public EvictKeyDispatcher {
       // Drop the cached stub so the next dispatch picks up a fresh
       // channel (covers transient gRPC channel teardown / restart).
       DropStub(node_id);
-      return;
+      return {};
     }
     MORI_UMBP_DEBUG("[Master] EvictKey to {}: {} entries acked", node_id, resp.evicted_size());
+    LeasedKeys leased;
+    for (const auto& entry : resp.evicted()) {
+      if (entry.leased_ms() > 0) {
+        leased.emplace_back(entry.key(), std::chrono::milliseconds(entry.leased_ms()));
+      }
+    }
+    return leased;
   }
 
   // Called when ClientRegistry sees a node leave (Unregister or
@@ -193,6 +250,11 @@ class MasterPeerStubPool : public EvictKeyDispatcher {
 };
 
 }  // namespace
+
+bool MasterTakesLookupLeases(const ClientRegistryConfig& config,
+                             const IMasterMetadataStore& store) {
+  return config.advertise_lookup_lease && store.SupportsLookupLease();
+}
 
 MasterServerConfig MasterServerConfig::FromEnvironment() {
   MasterServerConfig cfg;
@@ -231,7 +293,11 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
  public:
   UMBPMasterServiceImpl(IMasterMetadataStore& store, Router& router,
                         const ClientRegistryConfig& config, mori::metrics::MetricsServer* metrics)
-      : store_(store), router_(router), config_(config), metrics_(metrics) {}
+      : store_(store),
+        router_(router),
+        config_(config),
+        metrics_(metrics),
+        lookup_leases_(MasterTakesLookupLeases(config, store)) {}
 
   // Run a handler body, converting any exception that escapes the metadata
   // store into a clean grpc::UNAVAILABLE instead of letting it propagate out of
@@ -287,6 +353,10 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
       const auto stale_after = config_.heartbeat_ttl * config_.max_missed_heartbeats;
       const bool registered =
           store_.RegisterClient(registration, std::chrono::system_clock::now(), stale_after);
+      // A node that registers may have been upgraded or restarted, even one
+      // refused as still alive (its client then carries on as registered):
+      // what its LeaseKeys failures taught the forwarder no longer holds.
+      if (lease_forwarder_ != nullptr) lease_forwarder_->Forget(request->node_id());
       if (!registered) {
         return grpc::Status(grpc::StatusCode::ALREADY_EXISTS,
                             "node is already alive and cannot be re-registered");
@@ -304,6 +374,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
       response->set_supports_max_allocatable_bytes(config_.advertise_max_allocatable_bytes);
       response->set_supports_logical_tiers(config_.advertise_logical_tiers);
       response->set_supports_peer_driven_eviction(config_.advertise_peer_driven_eviction);
+      response->set_supports_lookup_lease(lookup_leases_);
       return grpc::Status::OK;
     });
   }
@@ -314,6 +385,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     return GuardStore("UnregisterClient", [&]() -> grpc::Status {
       store_.UnregisterClient(request->node_id());
       NotePeerDriven(request->node_id(), false);
+      if (lease_forwarder_ != nullptr) lease_forwarder_->Forget(request->node_id());
       UpdateClientCountMetric();
       return grpc::Status::OK;
     });
@@ -615,8 +687,40 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
                            ::umbp::BatchLookupResponse* response) override {
     return GuardStore("BatchLookup", [&]() -> grpc::Status {
       std::vector<std::string> keys(request->keys().begin(), request->keys().end());
-      auto found = store_.BatchExistsBlock(keys);
-      for (bool b : found) response->add_found(b);
+      // A master that does not take lookup leases ignores them, as an older
+      // one does.
+      const auto lease =
+          lookup_leases_ ? std::min(std::chrono::milliseconds(request->lease_ms()), kMaxLookupLease)
+                         : std::chrono::milliseconds(0);
+      if (lease.count() == 0) {
+        for (bool b : store_.BatchExistsBlock(keys)) response->add_found(b);
+        return grpc::Status::OK;
+      }
+
+      // A lookup: the found keys are leased here, so this master's rounds and
+      // GetEvictionCandidates skip them.  A key is renewed only once less
+      // than half its lookup lease is left, so a key looked up at every
+      // scheduling step costs a store write and a LeaseKeys about once per
+      // half lease, and its lease outlasts the last lookup by at least half.
+      const auto looked =
+          store_.BatchLookupBlockAndLease(keys, std::chrono::system_clock::now(), lease);
+      for (const auto& key : looked) response->add_found(key.found);
+
+      // The owners evict for themselves unless in the master mode, so each one
+      // leases its copy too, when the lease here was renewed (an owner's lease
+      // runs as long, so it holds until the next renewal).  In the
+      // background: the client is waiting for this answer to schedule, and
+      // the owners' addresses are looked up there too.  The caller is not
+      // left out: a local-first caller asks only about keys it does not hold,
+      // and one that is not local-first leased nothing itself.
+      if (lease_forwarder_ == nullptr) return grpc::Status::OK;
+      std::unordered_map<std::string, std::vector<std::string>> by_owner;
+      for (size_t i = 0; i < keys.size(); ++i) {
+        if (!looked[i].renewed) continue;
+        for (const auto& owner : looked[i].owners) by_owner[owner].push_back(keys[i]);
+      }
+      for (const auto& [node_id, owned] : by_owner)
+        lease_forwarder_->Enqueue(node_id, owned, lease);
       return grpc::Status::OK;
     });
   }
@@ -870,6 +974,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   void SetEvictionManager(EvictionManager* eviction_manager) {
     eviction_manager_ = eviction_manager;
   }
+  void SetLeaseForwarder(LeaseForwarder* lease_forwarder) { lease_forwarder_ = lease_forwarder; }
 
  private:
   void NotePeerDriven(const std::string& node_id, bool peer_driven) {
@@ -949,6 +1054,8 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   ClientRegistryConfig config_;
   mori::metrics::MetricsServer* metrics_ = nullptr;
   EvictionManager* eviction_manager_ = nullptr;  // non-owning; set before Run()
+  LeaseForwarder* lease_forwarder_ = nullptr;    // non-owning; set before Run()
+  const bool lookup_leases_;
 };
 
 // ---------------------------------------------------------------------------
@@ -961,11 +1068,19 @@ MasterServer::MasterServer(MasterServerConfig config)
       service_(std::make_unique<UMBPMasterServiceImpl>(*store_, router_, config_.registry_config,
                                                        nullptr)),
       peer_stub_pool_(std::make_unique<MasterPeerStubPool>()),
+      // The pool is the one MasterPeerStubPool made just above.  Addresses
+      // come from the store's live view, read once per batch the forwarder
+      // sends.
+      lease_forwarder_(std::make_unique<LeaseForwarder>(
+          static_cast<MasterPeerStubPool*>(peer_stub_pool_.get()),
+          [store = store_.get()] { return store->GetAlivePeerView(); })),
       eviction_manager_(std::make_unique<EvictionManager>(*store_, config_.eviction_config,
                                                           peer_stub_pool_.get(),
                                                           std::move(config_.evict_strategy))) {
   router_.SetLeaseDuration(config_.eviction_config.lease_duration);
   service_->SetEvictionManager(eviction_manager_.get());
+  eviction_manager_->SetLeaseFeedback(MasterTakesLookupLeases(config_.registry_config, *store_));
+  service_->SetLeaseForwarder(lease_forwarder_.get());
 }
 
 MasterServer::~MasterServer() {
@@ -985,6 +1100,7 @@ void MasterServer::Run() {
 
   StartReaper();
   eviction_manager_->Start();
+  lease_forwarder_->Start();
   StartHitIndexGc();
 
   grpc::ServerBuilder builder;
@@ -1028,6 +1144,8 @@ void MasterServer::Shutdown() {
     MORI_UMBP_INFO("[Master] Shutting down");
     server_->Shutdown(deadline);
   }
+  // After the server: no handler queues a lease once this has stopped.
+  if (lease_forwarder_) lease_forwarder_->Stop();
   StopReaper();
   StopHitIndexGc();
 }

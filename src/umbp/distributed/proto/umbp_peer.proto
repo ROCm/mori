@@ -19,6 +19,8 @@ service UMBPPeer {
   rpc AbortSlot   (AbortSlotRequest)    returns (AbortSlotResponse);
   rpc ResolveKey  (ResolveKeyRequest)   returns (ResolveKeyResponse);
   rpc EvictKey    (EvictKeyRequest)     returns (EvictKeyResponse);
+  // From the master: another node looked these keys up and reads them next.
+  rpc LeaseKeys   (LeaseKeysRequest)    returns (LeaseKeysResponse);
 
   rpc BatchAllocateSlots(BatchAllocateSlotsRequest) returns (BatchAllocateSlotsResponse);
   rpc BatchCommitSlots  (BatchCommitSlotsRequest)   returns (BatchCommitSlotsResponse);
@@ -165,6 +167,10 @@ message ResolveKeyResponse {
 message EvictKeyEntry {
   string key         = 1;
   uint64 bytes_freed = 2;  // 0 if the key was already gone or held a read lease
+  // Refused for a lease (a reader's, or a lookup's): how long it has to run,
+  // so the master leases the key as long and picks others meanwhile.  0 if
+  // not refused for a lease.  Relative, as the clocks differ.
+  uint32 leased_ms   = 3;
 }
 message EvictKeyRequest {
   repeated string keys = 1;
@@ -174,6 +180,16 @@ message EvictKeyRequest {
 }
 message EvictKeyResponse {
   repeated EvictKeyEntry evicted = 1;
+}
+
+// Keep keys[] from eviction for ttl_ms, as this node's own lookup would
+// (PeerPool::Lease).  A node with UMBP_LOOKUP_LEASE_MS=0 leases nothing.
+message LeaseKeysRequest {
+  repeated string keys = 1;
+  uint32 ttl_ms = 2;
+}
+message LeaseKeysResponse {
+  uint32 leased = 1;  // how many of keys[] this node holds and leased
 }
 
 // ============================================================

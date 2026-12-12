@@ -311,7 +311,25 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       auto* entry = response->add_evicted();
       entry->set_key(requests[i].key);
       entry->set_bytes_freed(i < evicted.size() ? evicted[i].bytes_freed : 0);
+      // A key kept for a lease says for how long, so the master leases it as
+      // long and stops picking it (a master that does not know the field
+      // retries it next round, as before).
+      if (i < evicted.size() && evicted[i].bytes_freed == 0 && evicted[i].leased_for.count() > 0) {
+        entry->set_leased_ms(static_cast<uint32_t>(std::min<int64_t>(
+            evicted[i].leased_for.count(), std::numeric_limits<uint32_t>::max())));
+      }
     }
+    return grpc::Status::OK;
+  }
+
+  grpc::Status LeaseKeys(grpc::ServerContext* /*ctx*/, const ::umbp::LeaseKeysRequest* request,
+                         ::umbp::LeaseKeysResponse* response) override {
+    // Another node looked these keys up and reads them next: lease them as a
+    // lookup here would.  PeerPool::Lease does nothing with leases off here.
+    if (pool_ == nullptr || request->keys_size() == 0) return grpc::Status::OK;
+    const std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    const auto leased = pool_->Lease(keys, std::chrono::milliseconds(request->ttl_ms()));
+    response->set_leased(static_cast<uint32_t>(std::count(leased.begin(), leased.end(), true)));
     return grpc::Status::OK;
   }
 

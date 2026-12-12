@@ -111,6 +111,8 @@ struct PoolEvictResult {
   std::string key;
   uint64_t bytes_freed = 0;  // by the time Evict returned; 0 for a queued demotion
   PoolEvictOutcome outcome = PoolEvictOutcome::kNone;
+  // Kept, on some medium, for a lease with this long to run (the longest).
+  std::chrono::milliseconds leased_for{0};
 };
 
 // Why a key is being removed. A tiered pool answers the two intents
@@ -202,6 +204,18 @@ class PeerPool {
   // what is.  A medium that takes no lookup lease (SSD) renews instead.  With
   // UMBP_LOOKUP_LEASE_MS=0 this is BatchContains.
   std::vector<bool> Lookup(const std::vector<std::string>& keys);
+  // Lookup's lease, for keys another node looked up (the master's LeaseKeys):
+  // leases the keys held here for `ttl` (at most 10 minutes), recency
+  // untouched; a medium that takes no lookup lease (SSD) renews instead, as
+  // for Lookup.  With UMBP_LOOKUP_LEASE_MS=0 on this node it leases nothing,
+  // whoever asks.  Returns the keys it leased.
+  std::vector<bool> Lease(const std::vector<std::string>& keys, std::chrono::milliseconds ttl);
+  // How many keys Lease has leased here so far, for diagnostics and tests.
+  uint64_t KeysLeasedForPeers() const {
+    return keys_leased_for_peers_.load(std::memory_order_relaxed);
+  }
+  // UMBP_LOOKUP_LEASE_MS as this pool read it; zero when lookups lease nothing.
+  std::chrono::milliseconds LookupLeaseTtl() const { return lookup_lease_ttl_; }
   // Copies keys held on SSD into DRAM of the same tier, else of a tier above, so
   // the coming read is served from DRAM. The SSD copy stays, and the oldest
   // prefetched copies are dropped past `budget_bytes`. Returns the keys copied.
@@ -289,8 +303,9 @@ class PeerPool {
     uint64_t page_size = 0;
     uint64_t size = 0;
   };
-  // BatchContains, or with `lease` Lookup.
-  std::vector<bool> FindKeys(const std::vector<std::string>& keys, bool lease);
+  // BatchContains, or with a nonzero `lease_ttl` Lookup / Lease.
+  std::vector<bool> FindKeys(const std::vector<std::string>& keys,
+                             std::chrono::milliseconds lease_ttl);
   // See the definition: the source GPU's HBM backend first, among equals.
   void PreferSourceDevice(int device, std::vector<uint32_t>* order) const;
   struct PendingPlacement {
@@ -399,6 +414,7 @@ class PeerPool {
   TierTransitionExecutor transition_executor_;
   // UMBP_LOOKUP_LEASE_MS, read once per pool; zero turns lookup leases off.
   const std::chrono::milliseconds lookup_lease_ttl_;
+  std::atomic<uint64_t> keys_leased_for_peers_{0};
   // Only watermark-driven offload consumes recency order. On-evict policies
   // name their victim explicitly, and non-tiered pools never read the LRU.
   bool track_access_order_ = false;

@@ -1726,6 +1726,43 @@ TEST(PeerPoolLocalEviction, ALookupFencesNothingWithTheLeaseOff) {
   for (int i = 4; i <= 8; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
 }
 
+// Another node's lookup, passed on by the master (LeaseKeys): the key is
+// kept from eviction, and Evict says how long its lease has to run (what
+// EvictKey reports to the master); a freed key reports no lease.
+TEST(PeerPoolLocalEviction, ALeaseForAnotherNodeKeepsTheKeyAndSaysForHowLong) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  CommitKey(&pool, "k0");
+  CommitKey(&pool, "k1");
+  EXPECT_EQ(pool.Lease({"k0", "missing"}, std::chrono::seconds(5)),
+            (std::vector<bool>{true, false}));
+  const auto evicted = pool.Evict(std::vector<std::string>{"k0", "k1"}, PoolEvictMode::kReclaim);
+  ASSERT_EQ(evicted.size(), 2u);
+  EXPECT_EQ(evicted[0].bytes_freed, 0u);
+  EXPECT_GT(evicted[0].leased_for.count(), 0);
+  EXPECT_LE(evicted[0].leased_for.count(), 5000);
+  EXPECT_GT(evicted[1].bytes_freed, 0u);
+  EXPECT_EQ(evicted[1].leased_for.count(), 0);
+}
+
+// A node with UMBP_LOOKUP_LEASE_MS=0 takes no lease another node asks of it.
+TEST(PeerPoolLocalEviction, ALeaseForAnotherNodeIsIgnoredWithTheLeaseOff) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  setenv("UMBP_LOOKUP_LEASE_MS", "0", 1);
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);  // reads it once
+  unsetenv("UMBP_LOOKUP_LEASE_MS");
+  CommitKey(&pool, "k0");
+  EXPECT_EQ(pool.Lease({"k0"}, std::chrono::seconds(5)), (std::vector<bool>{false}));
+  EXPECT_GT(pool.Evict(std::vector<std::string>{"k0"}, PoolEvictMode::kReclaim).front().bytes_freed,
+            0u);
+}
+
 // A check that is not a lookup (an L1 pool asking its backing store) leases
 // nothing even with the lease on, and a checked key goes in its turn.
 TEST(PeerPoolLocalEviction, ACheckWithoutTheLeaseFencesNothing) {

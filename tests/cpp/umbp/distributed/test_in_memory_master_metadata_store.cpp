@@ -35,11 +35,13 @@
 #include <atomic>
 #include <chrono>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_set>
 #include <vector>
 
+#include "umbp/distributed/master/eviction_manager.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
 #include "umbp/distributed/types.h"
 
@@ -429,6 +431,133 @@ TEST(InMemoryStore, BatchExistsBlockNoSideEffects) {
                    .EnumerateEvictionCandidates(Buckets("n1", TierType::HBM),
                                                 EvictionOrder::kLeastRecentlyAccessed, 0, kT0)
                    .empty());
+}
+
+// A lookup's lease: the found keys are leased and their locations returned,
+// with no access recorded -- the key keeps its place in the LRU order.
+TEST(InMemoryStore, LookupLeaseGrantsLeaseWithoutAccess) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "n1");
+  RegisterAlive(store, "n2");
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k_old", TierType::HBM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(Beat(store, "n1", 2, {Add("k_new", TierType::HBM, 10)}, kT0 + 1s).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(Beat(store, "n2", 1, {Add("k_old", TierType::DRAM, 10)}, kT0 + 1s).status,
+            HeartbeatResult::APPLIED);
+
+  // n1 holds k_old on two media: still one owner.
+  ASSERT_EQ(Beat(store, "n1", 3, {Add("k_old", TierType::DRAM, 10)}, kT0 + 1s).status,
+            HeartbeatResult::APPLIED);
+
+  auto out = store.BatchLookupBlockAndLease({"k_old", "missing"}, kT0 + 5s, 10s);
+  ASSERT_EQ(out.size(), 2u);
+  EXPECT_TRUE(out[0].found);
+  EXPECT_TRUE(out[0].renewed);
+  // Every owner once, for the master to pass the lease on to.
+  ASSERT_EQ(out[0].owners.size(), 2u);
+  EXPECT_EQ(std::unordered_set<std::string>(out[0].owners.begin(), out[0].owners.end()),
+            (std::unordered_set<std::string>{"n1", "n2"}));
+  EXPECT_FALSE(out[1].found);
+  EXPECT_FALSE(out[1].renewed);
+  EXPECT_TRUE(out[1].owners.empty());
+
+  // Looked up again soon: found, not renewed, and no owners copied out.
+  auto again = store.BatchLookupBlockAndLease({"k_old"}, kT0 + 6s, 10s);
+  EXPECT_TRUE(again[0].found);
+  EXPECT_FALSE(again[0].renewed);
+  EXPECT_TRUE(again[0].owners.empty());
+
+  // Leased: only k_new is a candidate while the lease runs.
+  auto leased = store.EnumerateEvictionCandidates(
+      Buckets("n1", TierType::HBM), EvictionOrder::kLeastRecentlyAccessed, 0, kT0 + 14s);
+  ASSERT_EQ(leased.size(), 1u);
+  ASSERT_EQ(leased.begin()->second.size(), 1u);
+  EXPECT_EQ(leased.begin()->second[0].key, "k_new");
+
+  // After it, k_old is the oldest again: the lookup was no access.
+  auto after = store.EnumerateEvictionCandidates(
+      Buckets("n1", TierType::HBM), EvictionOrder::kLeastRecentlyAccessed, 0, kT0 + 16s);
+  ASSERT_EQ(after.size(), 1u);
+  auto& bucket = after.begin()->second;
+  ASSERT_EQ(bucket.size(), 2u);
+  EXPECT_EQ(bucket[0].key, "k_old");
+  EXPECT_EQ(bucket[0].last_accessed_at, kT0);
+}
+
+// A key looked up again is renewed (and so passed on to its owners) only
+// once less than half its lookup lease is left; another kind of lease on the
+// key (a RouteGet's, an owner's refusal) does not hold the renewal back.
+TEST(InMemoryStore, LookupLeaseRenewsOnlyPastHalfTheLease) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "n1");
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k", TierType::HBM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  store.LookupBlockForRouteGet("k", {}, kT0, 60s);
+  store.ExtendLeases({{"k", std::chrono::milliseconds(60000)}}, kT0);
+  const auto renewed = [&](Clock::time_point when) {
+    return store.BatchLookupBlockAndLease({"k"}, when, 10s)[0].renewed;
+  };
+  EXPECT_TRUE(renewed(kT0));        // lookup lease to kT0 + 10 s
+  EXPECT_FALSE(renewed(kT0 + 1s));  // 9 s left
+  EXPECT_FALSE(renewed(kT0 + 5s));  // 5 s left: not under half
+  EXPECT_TRUE(renewed(kT0 + 6s));   // 4 s left: renewed to kT0 + 16 s
+  EXPECT_FALSE(renewed(kT0 + 7s));
+}
+
+// A lease is extended, never shortened: neither a shorter lookup, a
+// RouteGet's own lease nor an owner's refusal cuts short a longer one; and a
+// refusal leases a key for the time it gave.
+TEST(InMemoryStore, LeasesAreNeverShortened) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "n1");
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k1", TierType::HBM, 10), Add("k2", TierType::HBM, 10)}, kT0)
+                .status,
+            HeartbeatResult::APPLIED);
+  const auto candidates_at = [&](Clock::time_point when) {
+    std::set<std::string> keys;
+    for (const auto& [bucket, rows] : store.EnumerateEvictionCandidates(
+             Buckets("n1", TierType::HBM), EvictionOrder::kLeastRecentlyAccessed, 0, when)) {
+      for (const auto& row : rows) keys.insert(row.key);
+    }
+    return keys;
+  };
+
+  store.BatchLookupBlockAndLease({"k1"}, kT0, 30s);
+  store.BatchLookupBlockAndLease({"k1"}, kT0 + 1s, 2s);
+  store.BatchLookupBlockForRouteGet({"k1"}, {}, kT0 + 1s, 2s);
+  store.ExtendLeases({{"k1", std::chrono::milliseconds(1000)},
+                      {"k2", std::chrono::milliseconds(3000)},
+                      {"missing", std::chrono::milliseconds(1000)}},
+                     kT0 + 1s);
+  EXPECT_TRUE(candidates_at(kT0 + 2s).empty());
+  EXPECT_EQ(candidates_at(kT0 + 5s), (std::set<std::string>{"k2"}));
+  EXPECT_EQ(candidates_at(kT0 + 31s), (std::set<std::string>{"k1", "k2"}));
+  EXPECT_TRUE(store.LookupBlock("missing").empty());
+
+  // And a later, longer lookup extends one a RouteGet took.
+  store.LookupBlockForRouteGet("k1", {}, kT0 + 40s, 2s);
+  store.BatchLookupBlockAndLease({"k1"}, kT0 + 40s, 30s);
+  EXPECT_EQ(candidates_at(kT0 + 60s), (std::set<std::string>{"k2"}));
+}
+
+// The peer-driven candidates (master_ranked) skip what a lookup leased.
+TEST(InMemoryStore, PeerEvictionCandidatesSkipLookupLeasedKeys) {
+  InMemoryMasterMetadataStore store;
+  RegisterAlive(store, "n1");
+  ASSERT_EQ(Beat(store, "n1", 1, {Add("k0", TierType::HBM, 10)}, kT0).status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(Beat(store, "n1", 2, {Add("k1", TierType::HBM, 10)}, kT0 + 1s).status,
+            HeartbeatResult::APPLIED);
+  store.BatchLookupBlockAndLease({"k0"}, kT0 + 2s, 10s);
+
+  auto rows = SelectPeerEvictionCandidates(store, "n1", TierType::HBM, "", /*bytes=*/100,
+                                           /*max_keys=*/0, kT0 + 5s);
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows[0].key, "k1");
+  rows = SelectPeerEvictionCandidates(store, "n1", TierType::HBM, "", 100, 0, kT0 + 13s);
+  ASSERT_EQ(rows.size(), 2u);
+  EXPECT_EQ(rows[0].key, "k0");
 }
 
 // ---------------------------------------------------------------------------

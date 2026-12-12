@@ -238,6 +238,9 @@ struct EvictResult {
   // 0 if the key was unknown, already freed, or protected (read lease / pin).
   // The master retries protected keys on a later round.
   uint64_t bytes_freed = 0;
+  // Kept for a lease (a reader's or a lookup's): how long it has to run.
+  // Zero otherwise, and on media that keep no leases.
+  std::chrono::milliseconds leased_for{0};
 };
 
 class MediumBackend : public MetricSource {

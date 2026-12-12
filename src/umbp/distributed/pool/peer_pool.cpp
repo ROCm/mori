@@ -1353,14 +1353,29 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
 }
 
 std::vector<bool> PeerPool::BatchContains(const std::vector<std::string>& keys) {
-  return FindKeys(keys, /*lease=*/false);
+  return FindKeys(keys, std::chrono::milliseconds(0));
 }
 
 std::vector<bool> PeerPool::Lookup(const std::vector<std::string>& keys) {
-  return FindKeys(keys, /*lease=*/true);
+  return FindKeys(keys, lookup_lease_ttl_);
 }
 
-std::vector<bool> PeerPool::FindKeys(const std::vector<std::string>& keys, bool lease) {
+std::vector<bool> PeerPool::Lease(const std::vector<std::string>& keys,
+                                  std::chrono::milliseconds ttl) {
+  // This node's switch, not the asker's: with leases off here nothing is
+  // leased, whoever asks.
+  if (lookup_lease_ttl_.count() == 0 || ttl.count() <= 0) {
+    return std::vector<bool>(keys.size(), false);
+  }
+  auto leased = FindKeys(keys, std::min(ttl, kMaxLookupLeaseTtl));
+  keys_leased_for_peers_.fetch_add(
+      static_cast<uint64_t>(std::count(leased.begin(), leased.end(), true)),
+      std::memory_order_relaxed);
+  return leased;
+}
+
+std::vector<bool> PeerPool::FindKeys(const std::vector<std::string>& keys,
+                                     std::chrono::milliseconds lease_ttl) {
   std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   std::vector<bool> out(keys.size(), false);
   if (keys.empty()) return out;
@@ -1389,9 +1404,8 @@ std::vector<bool> PeerPool::FindKeys(const std::vector<std::string>& keys, bool 
     for (size_t i : pending) batch.push_back(keys[i]);
 
     // With the lease off a lookup changes nothing, on any medium.
-    const auto hits = lease && lookup_lease_ttl_.count() > 0
-                          ? backend->Lease(batch, lookup_lease_ttl_)
-                          : backend->BatchContains(batch);
+    const auto hits =
+        lease_ttl.count() > 0 ? backend->Lease(batch, lease_ttl) : backend->BatchContains(batch);
     still_missing.clear();
     for (size_t j = 0; j < pending.size(); ++j) {
       if (j < hits.size() && hits[j]) {
@@ -1613,6 +1627,7 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     for (size_t j = 0; j < indices.size() && j < results.size(); ++j) {
       out[indices[j]].bytes_freed += results[j].bytes_freed;
       if (results[j].bytes_freed > 0) out[indices[j]].outcome = PoolEvictOutcome::kFreed;
+      out[indices[j]].leased_for = std::max(out[indices[j]].leased_for, results[j].leased_for);
     }
   }
   operation_lock.lock();
