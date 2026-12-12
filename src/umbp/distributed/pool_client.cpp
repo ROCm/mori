@@ -5849,11 +5849,14 @@ size_t PoolClient::BatchTouch(const std::vector<std::string>& keys) {
 }
 
 size_t PoolClient::BatchRemove(const std::vector<std::string>& keys) {
-  if (!initialized_ || keys.empty() || default_pool_ == nullptr || master_client_) return 0;
+  if (!initialized_ || keys.empty() || default_pool_ == nullptr) return 0;
   size_t freed = 0;
   for (const auto& result : default_pool_->Evict(keys, PoolEvictMode::kDiscard)) {
     if (result.outcome == PoolEvictOutcome::kFreed) ++freed;
   }
+  // Until the master hears of the drops, its index still names them and a put
+  // of the same key is answered "already exists" and writes nothing.
+  if (freed > 0 && master_client_) master_client_->SendHeartbeatNow();
   return freed;
 }
 
