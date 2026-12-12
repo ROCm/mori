@@ -120,6 +120,61 @@ static void run_rank(int rank, int nranks, const mori::cco::ccoUniqueId& uid,
     mori::cco::ccoMemFree(comm, b);
   }
 
+  // Phase 1.7: ccoMemAllocEx (DEFAULT/CACHED/UNCACHED), ccoMemIsUncached, and WindowRegister.
+  {
+    void* invalid = nullptr;
+    if (mori::cco::ccoMemAllocEx(comm, WINDOW_SIZE, static_cast<mori::cco::ccoMemType>(99),
+                                 &invalid) == 0 ||
+        mori::cco::ccoMemIsUncached(comm, nullptr) >= 0) {
+      snprintf(result->detail, sizeof(result->detail), "MemAllocEx/IsUncached guard failed");
+      mori::cco::ccoMemFree(comm, buf);
+      mori::cco::ccoCommDestroy(comm);
+      return;
+    }
+    const int defaultUncached = mori::cco::ccoWindowUncached();
+    for (mori::cco::ccoMemType type :
+         {mori::cco::CCO_MEM_DEFAULT, mori::cco::CCO_MEM_CACHED, mori::cco::CCO_MEM_UNCACHED}) {
+      void* cbuf = nullptr;
+      mori::cco::ccoWindow_t cwin = nullptr;
+      if (mori::cco::ccoMemAllocEx(comm, WINDOW_SIZE, type, &cbuf) != 0 || cbuf == nullptr) {
+        snprintf(result->detail, sizeof(result->detail), "MemAllocEx(%d) failed",
+                 static_cast<int>(type));
+        mori::cco::ccoMemFree(comm, buf);
+        mori::cco::ccoCommDestroy(comm);
+        return;
+      }
+      int isUncached = mori::cco::ccoMemIsUncached(comm, cbuf);
+      bool ok = (type == mori::cco::CCO_MEM_DEFAULT && isUncached == defaultUncached) ||
+                (type == mori::cco::CCO_MEM_CACHED && isUncached == 0) ||
+                (type == mori::cco::CCO_MEM_UNCACHED && (isUncached == 0 || isUncached == 1) &&
+                 (!defaultUncached || isUncached == 1));
+      if (!ok) {
+        snprintf(result->detail, sizeof(result->detail), "MemIsUncached(%d)=%d unexpected",
+                 static_cast<int>(type), isUncached);
+        mori::cco::ccoMemFree(comm, cbuf);
+        mori::cco::ccoMemFree(comm, buf);
+        mori::cco::ccoCommDestroy(comm);
+        return;
+      }
+      if (mori::cco::ccoWindowRegister(comm, cbuf, WINDOW_SIZE, &cwin) != 0) {
+        snprintf(result->detail, sizeof(result->detail), "WindowRegister(type=%d) failed",
+                 static_cast<int>(type));
+        mori::cco::ccoMemFree(comm, cbuf);
+        mori::cco::ccoMemFree(comm, buf);
+        mori::cco::ccoCommDestroy(comm);
+        return;
+      }
+      mori::cco::ccoWindowDeregister(comm, cwin);
+      mori::cco::ccoMemFree(comm, cbuf);
+      if (mori::cco::ccoMemIsUncached(comm, cbuf) >= 0) {
+        snprintf(result->detail, sizeof(result->detail), "MemIsUncached after free did not fail");
+        mori::cco::ccoMemFree(comm, buf);
+        mori::cco::ccoCommDestroy(comm);
+        return;
+      }
+    }
+  }
+
   // Write unique pattern: byte[0] = (rank+1)*10
   std::vector<uint8_t> pattern(WINDOW_SIZE);
   for (size_t i = 0; i < WINDOW_SIZE; i++) {
