@@ -112,16 +112,35 @@ jobs:
             timeout 60 ./build_host/tests/cpp/test_topology_pci
           "
 
-      # Host-only, no GPU: the M2N resharding planner. BUILD_M2N is OFF by default,
-      # so nothing else builds it.
-      - name: M2N planner test
+      # Host-only, no GPU: libmori_opt and the M2N planner, schedules and region maps.
+      # BUILD_M2N is OFF by default, so nothing else builds them.
+      - name: M2N and libmori_opt host tests
         run: |
           $CT exec $CONTAINER bash -c "
             set -e
             cd $GITHUB_WORKSPACE
             cmake -B build_host -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_M2N=ON
-            cmake --build build_host -j --target test_m2n_planner
+            cmake --build build_host -j --target test_opt test_m2n_planner test_m2n_schedule test_m2n_region_map test_m2n_schedule_params
+            timeout 120 ./build_host/tests/cpp/opt/test_opt
             timeout 120 ./build_host/tests/cpp/m2n/test_m2n_planner
+            timeout 120 ./build_host/tests/cpp/m2n/test_m2n_schedule
+            timeout 120 ./build_host/tests/cpp/m2n/test_m2n_region_map
+            timeout 120 ./build_host/tests/cpp/m2n/test_m2n_schedule_params
+          "
+
+      # The same host tests under ASan with UBSan, then under TSan.
+      - name: M2N and libmori_opt host tests under sanitizers
+        run: |
+          $CT exec $CONTAINER bash -c "
+            set -e
+            cd $GITHUB_WORKSPACE
+            TESTS='opt/test_opt m2n/test_m2n_planner m2n/test_m2n_schedule m2n/test_m2n_region_map m2n/test_m2n_schedule_params'
+            cmake -B build_host_asan -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_M2N=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo '-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined'
+            cmake -B build_host_tsan -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_M2N=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo '-DCMAKE_CXX_FLAGS=-fsanitize=thread'
+            for dir in build_host_asan build_host_tsan; do
+              cmake --build \$dir -j --target test_opt test_m2n_planner test_m2n_schedule test_m2n_region_map test_m2n_schedule_params
+              for t in \$TESTS; do timeout 600 ./\$dir/tests/cpp/\$t; done
+            done
           "
 
       # BUILD_CCO_SDMA is ON by default, so without this nothing builds the

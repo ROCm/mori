@@ -6,6 +6,8 @@ add_library(
   planner/reference_executor.cpp)
 set_target_properties(mori_m2n_planner PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(mori_m2n_planner PUBLIC ${CMAKE_SOURCE_DIR})
+# Region maps are validated by libmori_opt's exact-cover contract.
+target_link_libraries(mori_m2n_planner PUBLIC mori_opt)
 
 # The executor's host-only part: each rank's byte streams and the chunk copy loop
 # (copy.hpp), which the host tests run as the kernels do.
