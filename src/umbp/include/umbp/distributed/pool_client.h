@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "mori/io/engine.hpp"
+#include "umbp/context_retention.h"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/metrics/activity_summary.h"
@@ -222,6 +223,10 @@ class PoolClient {
   // and keys on peers are pulled into this node's medium in the background.
   size_t BatchPrefetch(const std::vector<std::string>& keys);
 
+  LifetimeCapabilities GetLifetimeCapabilities();
+  ContextResult ReplaceContext(const ContextRevision& id, const std::vector<std::string>& keys,
+                               uint32_t lease_ms);
+  ContextResult EndContext(const ContextRevision& id);
   // Recency hint (IUMBPClient::BatchTouch); returns the copies touched on this
   // node's media.  In the master eviction modes the keys also join the local
   // reads reported to the master.  Never contacts another peer.

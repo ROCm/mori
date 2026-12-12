@@ -550,9 +550,13 @@ target_link_libraries(test_backend_registry PRIVATE umbp_common GTest::gtest_mai
 target_compile_features(test_backend_registry PRIVATE cxx_std_17)
 add_test(NAME test_backend_registry COMMAND test_backend_registry)
 
+add_executable(test_context_registry test_context_registry.cpp)
+target_link_libraries(test_context_registry PRIVATE umbp_common GTest::gtest_main)
+target_compile_features(test_context_registry PRIVATE cxx_std_17)
+add_test(NAME umbp_context_registry COMMAND test_context_registry)
+
 # test_peer_pool — implicit default Pool, SingleBackendPolicy compatibility,
 # logical key placement, named same-tier backend dispatch, and recovery fallback.
-# Registered under the umbp_ prefix so CI's ctest filter picks it up.
 add_executable(test_peer_pool test_peer_pool.cpp)
 target_link_libraries(test_peer_pool PRIVATE umbp_common GTest::gtest_main)
 target_compile_features(test_peer_pool PRIVATE cxx_std_17)

@@ -43,11 +43,14 @@
 #include <unordered_set>
 #include <vector>
 
+#include "umbp/distributed/pool/context_registry.h"
 #include "umbp/distributed/pool/pool_policy.h"
 #include "umbp/distributed/pool/tier_transition.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
 
 namespace mori::umbp {
+
+class PageBackend;
 
 struct PoolAllocateResult {
   uint32_t backend_id = BackendRegistry::kMaxBackends;
@@ -247,6 +250,9 @@ class PeerPool {
   // its coldest keys down to `low`.  Puts only wake the worker.  False for an
   // unknown backend or watermarks outside 0 < low < high <= 1.
   bool EnableLocalEviction(uint32_t backend_id, double high_watermark, double low_watermark);
+  bool EnableLocalEviction(uint32_t backend_id, double high_watermark, double low_watermark,
+                           bool soft_retention);
+  ContextRegistry* Retention() { return retention_.get(); }
   LocalEvictionMetrics LocalEvictionStats() const;
   // Test seam: one synchronous pass.  Returns keys dropped or queued.
   size_t RunLocalEvictionOnceForTest() { return LocalEvictionPass(); }
@@ -347,9 +353,11 @@ class PeerPool {
   void StopTransitionWorker();
   void DropEvictedCopyLocked(const TransitionJob& job);
 
+  std::unique_ptr<ContextRegistry> retention_;
   struct LocalEvictionWatermarks {
     double high = 0.0;
     double low = 0.0;
+    PageBackend* retention_pages = nullptr;
   };
   void WakeLocalEviction();  // put path: one atomic exchange, no capacity read
   void LocalEvictionLoop();
@@ -375,6 +383,9 @@ class PeerPool {
   uint32_t FindOwnerLocked(const std::string& key) const;
   // The backend holding the copy a request names, or kMaxBackends.
   uint32_t EvictSourceLocked(const PoolEvictRequest& request) const;
+  std::vector<PoolEvictResult> EvictImpl(const std::vector<PoolEvictRequest>& requests,
+                                         PoolEvictMode mode,
+                                         const std::vector<uint64_t>& generations);
   // Re-points the placement at a surviving copy (or forgets the key); drops
   // run unlocked, so it re-checks the backends.
   void RepairAfterDropLocked(const std::string& key);

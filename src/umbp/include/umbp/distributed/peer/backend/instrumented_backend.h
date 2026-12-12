@@ -144,6 +144,8 @@ class InstrumentedBackend final : public MediumBackend {
       ResolveReader reader = ResolveReader::kRemote,
       const std::vector<ObjectExtent>* extents = nullptr) override;
   std::vector<EvictResult> Evict(const std::vector<std::string>& keys) override;
+  std::vector<EvictResult> EvictCopies(const std::vector<std::string>& keys,
+                                       const std::vector<uint64_t>& generations) override;
 
   // ---- bootstrap / local endpoints: pass-through ----
   uint64_t PageSize() const override { return inner_->PageSize(); }

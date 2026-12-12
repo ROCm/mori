@@ -1007,7 +1007,13 @@ bool PoolClient::Init() {
         low = tier_graph->NodeAt(*index).low_watermark;
       }
     }
-    if (!default_pool_->EnableLocalEviction(backend_id, high, low) && ssd) {
+    const char* retention = std::getenv("UMBP_SOFT_RETENTION");
+    const char* l1_store = std::getenv("UMBP_L1_DRAM_STORE");
+    const bool soft_retention = retention && std::string_view(retention) == "1" &&
+                                !master_client_ && backend_configs.size() == 1 && !tier_graph &&
+                                backend_config.tier == TierType::DRAM && !config_.sim.enabled &&
+                                (!l1_store || !*l1_store || std::string_view(l1_store) == "0");
+    if (!default_pool_->EnableLocalEviction(backend_id, high, low, soft_retention) && ssd) {
       MORI_UMBP_ERROR("[PoolClient] backend '{}': invalid SSD watermarks high={} low={}",
                       backend_config.name, high, low);
       Shutdown();
@@ -5840,6 +5846,25 @@ std::vector<bool> PoolClient::ExistsInPool(const std::vector<std::string>& keys,
   return out;
 }
 
+LifetimeCapabilities PoolClient::GetLifetimeCapabilities() {
+  auto* registry = initialized_ && default_pool_ ? default_pool_->Retention() : nullptr;
+  if (!registry) return {};
+  return registry->Capabilities();
+}
+
+ContextResult PoolClient::ReplaceContext(const ContextRevision& id,
+                                         const std::vector<std::string>& keys, uint32_t lease_ms) {
+  auto* registry = initialized_ && default_pool_ ? default_pool_->Retention() : nullptr;
+  if (!registry) return ContextResult::kUnsupported;
+  return registry->Replace(id, keys, lease_ms);
+}
+
+ContextResult PoolClient::EndContext(const ContextRevision& id) {
+  auto* registry = initialized_ && default_pool_ ? default_pool_->Retention() : nullptr;
+  if (!registry) return ContextResult::kUnsupported;
+  return registry->End(id);
+}
+
 size_t PoolClient::BatchTouch(const std::vector<std::string>& keys) {
   if (!initialized_ || keys.empty() || default_pool_ == nullptr) return 0;
   // In the master eviction modes victims follow the master's recency, which
@@ -5859,6 +5884,7 @@ size_t PoolClient::BatchRemove(const std::vector<std::string>& keys) {
 
 bool PoolClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
   if (!initialized_ || default_pool_ == nullptr) return false;
+  if (hooks.candidates && default_pool_->Retention()) return false;
   PeerPool::DropObserver observer;
   observer.will_drop = std::move(hooks.will_drop);
   observer.dropped = std::move(hooks.dropped);

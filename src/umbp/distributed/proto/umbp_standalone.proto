@@ -22,6 +22,10 @@ service UMBPStandalone {
   // IUMBPClient::BatchRemove; a server without it answers UNIMPLEMENTED.
   rpc BatchRemove(BatchKeysRequest) returns (CountResponse);
 
+  rpc GetLifetimeCapabilities(Empty) returns (LifetimeCapabilitiesResponse);
+  rpc ReplaceContext(ReplaceContextRequest) returns (ContextUpdateResponse);
+  rpc EndContext(BranchRevision) returns (ContextUpdateResponse);
+
   rpc Clear(Empty) returns (BoolResponse);
   rpc Flush(Empty) returns (BoolResponse);
   rpc ConfigureKvIndexer(StandaloneKvIndexerConfig) returns (BoolResponse);
@@ -37,6 +41,46 @@ service UMBPStandalone {
 }
 
 message Empty {}
+
+message BranchRevision {
+  // Opaque identifiers; textual identifiers retain their exact wire encoding.
+  bytes owner_epoch = 1;
+  bytes adapter_epoch = 2;
+  bytes branch = 3;
+  uint64 revision = 4;
+}
+
+message ReplaceContextRequest {
+  BranchRevision id = 1;
+  repeated bytes keys = 2;
+  uint32 lease_ms = 3;
+}
+
+message LifetimeCapabilitiesResponse {
+  uint32 version = 1;
+  string owner_epoch = 2;
+  uint32 max_keys = 3;
+  uint32 max_bytes = 4;
+  uint32 max_lease_ms = 5;
+  uint32 max_branches = 6;
+}
+
+enum ContextUpdateResult {
+  CONTEXT_UNSUPPORTED = 0;
+  CONTEXT_APPLIED = 1;
+  CONTEXT_DUPLICATE = 2;
+  CONTEXT_STALE_REVISION = 3;
+  CONTEXT_CONFLICT = 4;
+  CONTEXT_ENDED = 5;
+  CONTEXT_INVALID = 6;
+  CONTEXT_LIMIT = 7;
+  CONTEXT_STALE_EPOCH = 8;
+  CONTEXT_UNAVAILABLE = 9;
+}
+
+message ContextUpdateResponse {
+  ContextUpdateResult result = 1;
+}
 
 message StandaloneKvIndexerConfig {
   string endpoint = 1;

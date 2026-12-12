@@ -43,7 +43,7 @@ namespace mori::umbp {
 /// the same transfer engine, with nothing routed, registered or heartbeated,
 /// and a local miss as the final answer.  Configuration alone decides which,
 /// which is why there is no separate local implementation.
-class DistributedClient : public IUMBPClient {
+class DistributedClient : public IContextRetentionClient {
  public:
   explicit DistributedClient(const UMBPConfig& config);
   ~DistributedClient() override;
@@ -82,6 +82,10 @@ class DistributedClient : public IUMBPClient {
   std::vector<bool> BatchContains(const std::vector<std::string>& keys) const override;
   size_t BatchExistsConsecutive(const std::vector<std::string>& keys) const override;
   size_t BatchPrefetch(const std::vector<std::string>& keys) override;
+  LifetimeCapabilities GetLifetimeCapabilities() override;
+  ContextResult ReplaceContext(const ContextRevision& id, const std::vector<std::string>& keys,
+                               uint32_t lease_ms) override;
+  ContextResult EndContext(const ContextRevision& id) override;
   size_t BatchTouch(const std::vector<std::string>& keys) override;
   size_t BatchRemove(const std::vector<std::string>& keys) override;
   bool SetLocalEvictionHooks(LocalEvictionHooks hooks) override;

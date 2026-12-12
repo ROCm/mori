@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -280,6 +281,8 @@ class PageBackend : public MediumBackend {
   std::vector<bool> BatchStillHolds(const std::vector<std::string>& keys,
                                     const std::vector<uint64_t>& generations) const override;
   std::vector<EvictResult> Evict(const std::vector<std::string>& keys) override;
+  std::vector<EvictResult> EvictCopies(const std::vector<std::string>& keys,
+                                       const std::vector<uint64_t>& generations) override;
 
   uint64_t PageSize() const override { return page_size_; }
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override;
@@ -324,6 +327,27 @@ class PageBackend : public MediumBackend {
   // TrackEvictionOrder().  Candidates skip what Evict() would refuse.
   void TrackEvictionOrder() override;
   std::vector<EvictionOffer> EvictionCandidates(size_t max_count) override;
+  // One serialized watermark walk per pool. False starts a scan, true resumes
+  // its position; the output says whether another window remains.
+  std::vector<EvictionOffer> EvictionWindow(size_t max_count, bool* more,
+                                            std::vector<uint64_t>* generations = nullptr);
+
+  struct ResidentRank {
+    uint64_t recency;
+    uint64_t generation;
+  };
+  struct ResidentOffer {
+    std::string key;
+    ResidentRank rank;
+  };
+  // Enable after TrackEvictionOrder(). A generation cursor walks residents
+  // newest commit first. Touches cannot extend the walk. Zero starts it and
+  // is returned when it is exhausted.
+  void TrackRetentionResidents();
+  std::vector<ResidentOffer> ResidentWindow(size_t count, uint64_t* before) const;
+  std::vector<EvictionOffer> ResolveResidentOffers(
+      const std::vector<ResidentRank>& ranks, size_t offset, size_t count,
+      std::vector<uint64_t>* generations = nullptr) const;
 
   // Moves held keys to the recent end of the order, as a read would, without
   // the read's lease.  0 until TrackEvictionOrder().
@@ -380,34 +404,8 @@ class PageBackend : public MediumBackend {
     // GUARDED BY lru_mutex_, not mutex_ -- the resolve paths touch the LRU
     // while holding only a shared lock on mutex_.
     std::list<std::string>::iterator lru_it{};
+    std::atomic<uint64_t> recency{0};
     bool in_lru = false;
-
-    // std::atomic is neither copyable nor movable, but OwnedSlot is stored by
-    // value in owned_ and moved into place on commit, so the moves are spelled
-    // out.  Relaxed is enough: the map slot is exclusively owned at this point.
-    OwnedSlot() = default;
-    OwnedSlot(OwnedSlot&& other) noexcept
-        : pages(std::move(other.pages)),
-          size(other.size),
-          read_lease_ns(other.read_lease_ns.load(std::memory_order_relaxed)),
-          hold(std::move(other.hold)),
-          generation(other.generation),
-          lru_it(other.lru_it),
-          in_lru(other.in_lru) {}
-    OwnedSlot& operator=(OwnedSlot&& other) noexcept {
-      if (this == &other) return *this;
-      pages = std::move(other.pages);
-      size = other.size;
-      read_lease_ns.store(other.read_lease_ns.load(std::memory_order_relaxed),
-                          std::memory_order_relaxed);
-      hold = std::move(other.hold);
-      generation = other.generation;
-      lru_it = other.lru_it;
-      in_lru = other.in_lru;
-      return *this;
-    }
-    OwnedSlot(const OwnedSlot&) = delete;
-    OwnedSlot& operator=(const OwnedSlot&) = delete;
   };
 
   // steady_clock <-> the atomic lease representation.
@@ -518,6 +516,10 @@ class PageBackend : public MediumBackend {
 
   std::unordered_map<uint64_t, PendingSlot> pending_;
   std::unordered_map<std::string, OwnedSlot> owned_;
+  // Only enabled for soft retention. Rehash preserves pointers to map entries.
+  using ResidentIndex = std::map<uint64_t, const decltype(owned_)::value_type*>;
+  std::optional<ResidentIndex> retention_residents_;
+  uint64_t recency_ = 0;  // assigned under lru_mutex_ or exclusive mutex_
   std::vector<KvEvent> pending_events_;
 
   // Auto-flush state (see QueueEventLocked):
@@ -539,6 +541,9 @@ class PageBackend : public MediumBackend {
   // Front = most recently committed, resolved or touched; back = eviction candidate.
   // Empty and unmaintained until track_eviction_order_.
   std::list<std::string> lru_;
+  // Next original LRU position, maintained under lru_mutex_ when a slot moves.
+  std::list<std::string>::iterator scan_next_ = lru_.end();
+  void AdvanceScanPast(const OwnedSlot& slot);
   // Guards lru_ and the per-slot lru_it/in_lru fields.  Separate from mutex_
   // so a resolve can record an access while holding only a shared lock; the
   // critical section is a list splice, not a hash lookup plus a page-vector
