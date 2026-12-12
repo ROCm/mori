@@ -67,6 +67,7 @@ New to MORI? :doc:`Install it <installation>`, then work through the :doc:`quick
    Overview <umbp-overview>
    Configuration and environment variables <umbp-configuration>
    Pure-SSD mode and multi-drive tiers <umbp-pure-ssd-mode>
+   Sparse KV refill for shared-index decode <umbp-hisparse-refill>
    NUMA placement for a DRAM tier <umbp-numa-tier-placement>
    UALink fabric <umbp-ualink-fabric>
    KV indexer export <umbp-kv-indexer-export>

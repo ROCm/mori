@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -67,10 +68,18 @@ class StorageIoDriver {
 };
 
 std::unique_ptr<StorageIoDriver> CreateStorageIoDriver(UMBPIoBackend backend, uint32_t queue_depth);
+// Report the failing system call when an explicitly requested ring is unavailable.
+std::unique_ptr<StorageIoDriver> CreateRequiredIoUringStorageIoDriver(uint32_t queue_depth);
 
 // For tests: an io_uring driver whose next `eagain_completions` successful
 // completions report -EAGAIN instead, as when the kernel could not issue them.
 std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriverForTest(uint32_t queue_depth,
                                                                      uint32_t eagain_completions);
+
+// For tests: cap the submission count or return a positive errno instead of
+// calling io_uring_enter. Return zero to enter the real ring.
+std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriverForTest(
+    uint32_t queue_depth, uint32_t eagain_completions,
+    std::function<int(uint32_t& to_submit, uint32_t min_complete)> enter_hook);
 
 }  // namespace mori::umbp
