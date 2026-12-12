@@ -33,7 +33,9 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -46,6 +48,8 @@
 #include "umbp/distributed/transfer/composite_transfer_engine.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/posix_engine.h"
+#include "umbp/local/tiers/segment/segment_format.h"
+#include "umbp/local/tiers/tier_backend.h"
 #ifdef UMBP_ENABLE_GDS
 #include <hip/hip_runtime.h>
 
@@ -106,7 +110,7 @@ class SsdBackendTest : public ::testing::Test {
   // about exhaustion set it small.
   SsdBackend* Start(uint32_t staging_pages = 8,
                     std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500},
-                    uint64_t ssd_capacity = 64ULL * 1024 * 1024) {
+                    uint64_t ssd_capacity = 64ULL * 1024 * 1024, uint64_t segment_size = 0) {
     SsdBackend::Config cfg;
     cfg.page_size = kPageSize;
     cfg.staging_pages = staging_pages;
@@ -115,10 +119,24 @@ class SsdBackendTest : public ::testing::Test {
     cfg.ssd.ssd.enabled = true;
     cfg.ssd.ssd.storage_dir = dir_.string();
     cfg.ssd.ssd.capacity_bytes = ssd_capacity;
+    if (segment_size != 0) cfg.ssd.ssd.segment_size_bytes = segment_size;
     cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;  // avoid io_uring container flakiness
 
     auto owned = std::make_unique<SsdBackend>(std::move(cfg));
     backend_ = std::move(owned);
+    EXPECT_TRUE(backend_->Init(&registrar_));
+    return backend_.get();
+  }
+
+  // Same as Start(), over |tier| instead of the file SSD tier.
+  SsdBackend* StartOver(std::unique_ptr<TierBackend> tier, uint32_t staging_pages = 8) {
+    SsdBackend::Config cfg;
+    cfg.page_size = kPageSize;
+    cfg.staging_pages = staging_pages;
+    cfg.ssd.enabled = true;
+    cfg.ssd.ssd.enabled = true;
+    backend_ = std::make_unique<SsdBackend>(
+        std::move(cfg), std::make_unique<PeerSsdManager>(std::move(tier)), nullptr);
     EXPECT_TRUE(backend_->Init(&registrar_));
     return backend_.get();
   }
@@ -913,6 +931,25 @@ TEST_F(SsdBackendTest, CandidatesAreColdestFirstAndSkipALeasedKey) {
   EXPECT_EQ(offers.size(), 2u);
 }
 
+// The reclaim drains the first segment in the tier's order key by key; a key
+// still being read back keeps that segment, now mostly dead, at the front.  Its
+// lease must not shorten the answer: an empty one reads to the pool as
+// "nothing to evict" and ends the reclaim pass with the disk full.
+TEST_F(SsdBackendTest, ALeasedKeyAtTheFrontDoesNotShortenTheCandidates) {
+  constexpr uint64_t kRecord = 8 * 1024;  // a 1 KiB value on disk
+  SsdBackend* backend = Start(/*staging_pages=*/8, /*read_lease_ttl=*/std::chrono::seconds{60},
+                              64ULL * 1024 * 1024, /*segment_size=*/4 * kRecord);
+  for (const char* key : {"a", "x1", "x2", "x3", "c", "d"}) {
+    ASSERT_TRUE(Put(backend, key, Payload(1024, 1)));
+  }
+  backend->Evict({"x1", "x2", "x3"});  // the first segment keeps only "a"
+  ASSERT_TRUE(backend->BatchResolve({"a"}, false)[0].found);
+
+  const auto offers = backend->EvictionCandidates(1);
+  ASSERT_EQ(offers.size(), 1u);
+  EXPECT_EQ(offers[0].key, "c");
+}
+
 // A client loads what its lookup found seconds later; evicting it in between fails the load.
 TEST_F(SsdBackendTest, PoolLookupRenewsTheKeysEvictionOrder) {
   SsdBackend* ssd = Start();
@@ -1319,6 +1356,116 @@ TEST_F(SsdBackendExtentTest, KillSwitchRestoresWholeObjectStaging) {
   ASSERT_TRUE(got[0].found);
   EXPECT_EQ(got[0].covered_size, 0u);
   EXPECT_EQ(DeviceReadBytes() - before, kObject);
+}
+
+// A tier that, like SPDK, stores a value in aligned value bytes with no file
+// record header or key prefix, and reports no WriteFootprint().
+class AlignedValueTier final : public TierBackend {
+ public:
+  AlignedValueTier(size_t capacity, size_t align)
+      : TierBackend(StorageTier::LOCAL_SSD), capacity_(capacity), align_(align) {}
+
+  bool Write(const std::string& key, const void* data, size_t size) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    const size_t need = Aligned(size);
+    if (used_ + need > capacity_) return false;
+    store_[key].assign(static_cast<const char*>(data), static_cast<const char*>(data) + size);
+    used_ += need;
+    return true;
+  }
+  bool ReadIntoPtr(const std::string& key, uintptr_t dst, size_t size) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = store_.find(key);
+    if (it == store_.end() || it->second.size() != size) return false;
+    std::memcpy(reinterpret_cast<void*>(dst), it->second.data(), size);
+    return true;
+  }
+  bool Exists(const std::string& key) const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return store_.count(key) != 0;
+  }
+  bool Evict(const std::string& key) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = store_.find(key);
+    if (it == store_.end()) return false;
+    used_ -= Aligned(it->second.size());
+    store_.erase(it);
+    return true;
+  }
+  std::pair<size_t, size_t> Capacity() const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return {used_, capacity_};
+  }
+  void Clear() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    store_.clear();
+    used_ = 0;
+  }
+
+ private:
+  size_t Aligned(size_t n) const { return (n + align_ - 1) / align_ * align_; }
+
+  mutable std::mutex mu_;
+  std::map<std::string, std::vector<char>> store_;
+  size_t used_ = 0;
+  const size_t capacity_;
+  const size_t align_;
+};
+
+// The up-front disk check must not apply the file record format to a tier
+// that stores values differently: with 4 KiB left, a 4 KiB value fits an
+// aligned-value tier, although a file record of it would need more.
+TEST_F(SsdBackendTest, AValueThatFitsATierWithoutAFootprintIsNotRefusedUpFront) {
+  constexpr size_t kBlock = 4096;
+  // Startup discards whatever the tier held, so the filler goes through the
+  // backend; it leaves one 4 KiB block of the four free.
+  SsdBackend* backend = StartOver(std::make_unique<AlignedValueTier>(4 * kBlock, kBlock));
+  ASSERT_TRUE(Put(backend, "filler", Payload(3 * kBlock, 3)));
+  ASSERT_GT(segment::RecordBytes(1, kBlock), kBlock);  // the file format would not fit
+
+  EXPECT_TRUE(Put(backend, "k", Payload(kBlock, 9)));
+  std::vector<char> out;
+  ASSERT_TRUE(Get(backend, "k", &out));
+  EXPECT_EQ(out, Payload(kBlock, 9));
+}
+
+// An entry refused for staging takes no disk budget from the rest of its
+// batch: "big" cannot get two staging pages while a pending write holds two
+// of the three, and "small" still fits the last page and the disk.
+TEST_F(SsdBackendTest, AStagingRefusalDoesNotTakeDiskBudgetFromLaterEntries) {
+  const uint64_t big = 2 * kPageSize;
+  const uint64_t small = kPageSize;
+  const uint64_t big_record = segment::RecordBytes(3, big);
+  const uint64_t small_record = segment::RecordBytes(5, small);
+  // Room for "small" or "big" on the disk, not both.
+  SsdBackend* backend = Start(/*staging_pages=*/3, std::chrono::milliseconds{500},
+                              /*ssd_capacity=*/big_record + small_record - 1);
+
+  const auto blocker = backend->BatchAllocate({AllocateRequest{"blk", big}});
+  ASSERT_EQ(blocker[0].outcome, AllocateOutcome::kSuccessAllocated);
+
+  const auto batch =
+      backend->BatchAllocate({AllocateRequest{"big", big}, AllocateRequest{"small", small}});
+  ASSERT_EQ(batch.size(), 2u);
+  EXPECT_EQ(batch[0].outcome, AllocateOutcome::kFailedNoSpace);
+  ASSERT_EQ(batch[1].outcome, AllocateOutcome::kSuccessAllocated);
+  const auto committed = backend->BatchCommit({CommitRequest{batch[1].slot_id, "small"}});
+  ASSERT_EQ(committed.size(), 1u);
+  EXPECT_TRUE(committed[0].success);
+}
+
+// A write the full disk cannot take is refused at allocation, retryable and
+// before its bytes are copied into staging, not at commit after the copy.
+TEST_F(SsdBackendTest, AWriteTheFullDiskCannotTakeIsRefusedBeforeTheCopy) {
+  const uint64_t record = segment::RecordBytes(1, kPageSize);
+  SsdBackend* backend = Start(/*staging_pages=*/8, std::chrono::milliseconds{500},
+                              /*ssd_capacity=*/2 * record - 1);
+  ASSERT_TRUE(Put(backend, "a", Payload(kPageSize, 1)));
+
+  const auto refused = backend->BatchAllocate({AllocateRequest{"b", kPageSize}});
+  ASSERT_EQ(refused.size(), 1u);
+  EXPECT_EQ(refused[0].outcome, AllocateOutcome::kFailedNoSpace);
+  EXPECT_EQ(PagesInUse(), 0u);
 }
 
 }  // namespace

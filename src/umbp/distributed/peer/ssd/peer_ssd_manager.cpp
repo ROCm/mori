@@ -368,14 +368,40 @@ std::vector<EvictionOffer> PeerSsdManager::EvictionCandidates(size_t max_count) 
       skipped = inflight_reads_.size() + evicting_.size();
     }
     const auto hints = backend_->EvictionOrder(max_count + skipped);
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto& hint : hints) {
-      if (candidates.size() >= max_count) break;
-      if (inflight_reads_.count(hint.key) != 0) continue;
-      if (evicting_.count(hint.key) != 0) continue;
-      // Not recorded yet (its write is still landing) or already gone.
-      if (owned_.find(hint.key) == owned_.end()) continue;
-      candidates.push_back(EvictionOffer{hint.key, hint.reclaim_bytes});
+    size_t reading = 0, evicting = 0, unowned = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const auto& hint : hints) {
+        if (candidates.size() >= max_count) break;
+        if (inflight_reads_.count(hint.key) != 0) {
+          ++reading;
+          continue;
+        }
+        if (evicting_.count(hint.key) != 0) {
+          ++evicting;
+          continue;
+        }
+        // Not recorded yet (its write is still landing) or already gone.
+        if (owned_.find(hint.key) == owned_.end()) {
+          ++unowned;
+          continue;
+        }
+        candidates.push_back(EvictionOffer{hint.key, hint.reclaim_bytes});
+      }
+    }
+    if (candidates.empty()) {
+      // The reclaim pass gives up on an empty answer; say what stood in the way.
+      const uint64_t n = empty_candidate_answers_.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n <= 16 || n % 1000 == 0) {
+        const auto [used, total] = backend_->Capacity();
+        const TierSpaceStats space = backend_->SpaceStats();
+        MORI_UMBP_WARN(
+            "[PeerSsdManager] no eviction candidate: tier offered {} of {} asked (in-flight read "
+            "{}, evicting {}, not owned {}); disk {}/{}B, live {}B in {} segment file(s) [{} so "
+            "far]",
+            hints.size(), max_count + skipped, reading, evicting, unowned, used, total,
+            space.live_bytes, space.files, n);
+      }
     }
     return candidates;
   }
