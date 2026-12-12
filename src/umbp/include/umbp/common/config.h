@@ -97,6 +97,10 @@ struct UMBPIoConfig {
   // Rings for batch reads per drive, apart from the write ring, so concurrent
   // batches overlap on the drive.  1 = reads share the write ring and its lock.
   size_t read_rings = 4;
+  // Rings for record writes, so writers (the transition workers' write-backs,
+  // a reservation's header and its commit) do not take turns on the one ring
+  // and its lock.  1 = every write goes through that ring, one at a time.
+  size_t write_rings = 4;
 };
 
 struct UMBPDurabilityConfig {
@@ -846,6 +850,7 @@ struct UMBPConfig {
     cfg.ssd.shard_io_threads = getenv_int("UMBP_SSD_SHARD_IO_THREADS", cfg.ssd.shard_io_threads);
     cfg.ssd.tier_io_threads = getenv_int("UMBP_SSD_TIER_IO_THREADS", cfg.ssd.tier_io_threads);
     cfg.ssd.io.read_rings = getenv_size("UMBP_SSD_READ_RINGS", cfg.ssd.io.read_rings);
+    cfg.ssd.io.write_rings = getenv_size("UMBP_SSD_WRITE_RINGS", cfg.ssd.io.write_rings);
     cfg.ssd.direct_io = getenv_int("UMBP_SSD_DIRECT_IO", cfg.ssd.direct_io ? 1 : 0) != 0;
     cfg.ssd.single_flight_reads =
         getenv_int("UMBP_SSD_SINGLE_FLIGHT", cfg.ssd.single_flight_reads ? 1 : 0) != 0;

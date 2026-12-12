@@ -21,6 +21,11 @@
 // SOFTWARE.
 #include "umbp/storage/io/storage_io_driver.h"
 
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <memory>
 #include <unordered_set>
 
@@ -42,6 +47,38 @@ IoStatus StorageIoDriver::ReadBatch(const std::vector<IoReadOp>& ops) {
     if (!status.ok()) return status;
   }
   return IoStatus::Ok();
+}
+
+void StorageIoDriver::ReadvEach(const std::vector<IoReadvOp>& ops, size_t /*max_inflight*/,
+                                std::vector<bool>* ok) {
+  ok->assign(ops.size(), false);
+  for (size_t i = 0; i < ops.size(); ++i) {
+    std::vector<iovec> iov = ops[i].iov;
+    uint64_t offset = ops[i].offset;
+    size_t first = 0;
+    bool good = !iov.empty();
+    while (good && first < iov.size()) {
+      const int count = static_cast<int>(std::min<size_t>(iov.size() - first, IOV_MAX));
+      const ssize_t n = ::preadv(ops[i].fd, &iov[first], count, static_cast<off_t>(offset));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        good = false;
+        break;
+      }
+      offset += static_cast<uint64_t>(n);
+      for (size_t left = static_cast<size_t>(n); left > 0;) {
+        if (left >= iov[first].iov_len) {
+          left -= iov[first].iov_len;
+          ++first;
+        } else {
+          iov[first].iov_base = static_cast<char*>(iov[first].iov_base) + left;
+          iov[first].iov_len -= left;
+          left = 0;
+        }
+      }
+    }
+    (*ok)[i] = good;
+  }
 }
 
 IoStatus StorageIoDriver::SyncMany(const std::vector<int>& fds) {
