@@ -786,6 +786,8 @@ class CMakeBuild(build_ext):
         build_xla_ffi_ops = os.environ.get("BUILD_XLA_FFI_OPS", "OFF")
         build_cco_proxy_enabled = _env_flag("BUILD_CCO_PROXY", "ON")
         build_ops_kiwi_enabled = _env_flag("BUILD_OPS_KIWI", "OFF")
+        # M2N mesh-to-mesh resharding (RFC #952): experimental, off until P2 completes.
+        build_m2n_enabled = _env_flag("BUILD_M2N", "OFF")
         with_mpi = (
             "ON"
             if (
@@ -852,6 +854,7 @@ class CMakeBuild(build_ext):
             f"-DBUILD_OPS_DEVICE={build_ops_device}",
             f"-DBUILD_CCO_PROXY={'ON' if build_cco_proxy_enabled else 'OFF'}",
             f"-DBUILD_OPS_KIWI={'ON' if build_ops_kiwi_enabled else 'OFF'}",
+            f"-DBUILD_M2N={'ON' if build_m2n_enabled else 'OFF'}",
             f"-DBUILD_CCO_SDMA={BUILD_CCO_SDMA}",
             f"-DMORI_MULTITHREAD_SUPPORT={multithread_support}",
             "-B",
@@ -956,6 +959,17 @@ class CMakeBuild(build_ext):
                 shutil.copyfile(kiwi_src, kiwi_dst)
             elif kiwi_dst.exists():
                 kiwi_dst.unlink()
+
+        # M2N: the executor library and its bindings, keyed on the flag like UMBP's.
+        for m2n_src, m2n_lib in (
+            (build_dir / "src/m2n/libmori_m2n.so", "libmori_m2n.so"),
+            (build_dir / "src/pybind/libmori_m2n_pybinds.so", "libmori_m2n_pybinds.so"),
+        ):
+            m2n_dst = root_dir / "python/mori" / m2n_lib
+            if build_m2n_enabled and m2n_src.exists():
+                shutil.copyfile(m2n_src, m2n_dst)
+            elif m2n_dst.exists():
+                m2n_dst.unlink()
 
         spdk_proxy_src = build_dir / "src/umbp/spdk_proxy"
         spdk_proxy_dst = root_dir / "python/mori/spdk_proxy"
@@ -1273,6 +1287,8 @@ mori_package_data = [
     "libmori_umbp_pybinds.so",  # optional: only present when BUILD_UMBP=ON
     "libmori_ops_kiwi.so",  # optional: only present when BUILD_OPS_KIWI=ON
     "libmori_kiwi_ep_pybinds.so",  # optional: only present when BUILD_OPS_KIWI=ON
+    "libmori_m2n.so",  # optional: only present when BUILD_M2N=ON
+    "libmori_m2n_pybinds.so",  # optional: only present when BUILD_M2N=ON
     "umbp_master",
     "umbp_standalone_server",
     "bin/ainic-netmon",  # optional: absent when BUILD_NETMON=OFF

@@ -208,22 +208,28 @@ hsa_status_t rocm_hsa_agent_callback(hsa_agent_t agent, [[maybe_unused]] void* d
   return status;
 }
 
+// Fills gpu_agents and cpu_agents once per process. Every QP container calls it, from the
+// thread that creates the QP: two threads appending to the tables at once corrupted the heap,
+// or handed a QP a stale pool (hsa_amd_memory_lock_to_pool: 0x28, invalid memory pool).
 int rocm_init() {
-  hsa_status_t status{hsa_init()};
+  static const int rc = [] {
+    hsa_status_t status{hsa_init()};
 
-  if (status != HSA_STATUS_SUCCESS) {
-    printf("Failure to open HSA connection: 0x%x", status);
-    return 1;
-  }
+    if (status != HSA_STATUS_SUCCESS) {
+      printf("Failure to open HSA connection: 0x%x", status);
+      return 1;
+    }
 
-  status = hsa_iterate_agents(rocm_hsa_agent_callback, nullptr);
+    status = hsa_iterate_agents(rocm_hsa_agent_callback, nullptr);
 
-  if (status != HSA_STATUS_SUCCESS && status != HSA_STATUS_INFO_BREAK) {
-    printf("Failure to iterate HSA agents: 0x%x", status);
-    return 1;
-  }
+    if (status != HSA_STATUS_SUCCESS && status != HSA_STATUS_INFO_BREAK) {
+      printf("Failure to iterate HSA agents: 0x%x", status);
+      return 1;
+    }
 
-  return 0;
+    return 0;
+  }();
+  return rc;
 }
 
 void rocm_memory_lock_to_fine_grain(void* ptr, size_t size, void** gpu_ptr, int gpu_id) {
