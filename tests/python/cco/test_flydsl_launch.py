@@ -68,10 +68,13 @@ def _make():
     return run
 
 
-@pytest.mark.skipif(
+_NO_PIN = pytest.mark.skipif(
     getattr(flydsl, "__version__", "") == "0.5.0",
     reason="flydsl 0.5.0 traces on every call and has no compile-only handle",
 )
+
+
+@_NO_PIN
 def test_pinned_launch_traces_once_and_rereads_its_arguments(tmp_path, monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
@@ -88,4 +91,37 @@ def test_pinned_launch_traces_once_and_rereads_its_arguments(tmp_path, monkeypat
 
     assert dst.tolist() == src.tolist()
     assert launch.pinned
+    assert len(_TRACES) == 1
+
+
+@_NO_PIN
+def test_pinned_launch_first_called_inside_a_graph_capture(tmp_path, monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    # Empty cache: the first call compiles inside the capture.
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
+
+    _TRACES.clear()
+    launch = PinnedLaunch(_make())
+    src = torch.tensor([1000], dtype=torch.int32, device="cuda")
+    dst = torch.zeros_like(src)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        stream = fx.Stream(torch.cuda.current_stream())
+        launch(src.data_ptr(), dst.data_ptr(), stream=stream)
+    assert launch.pinned
+
+    src.fill_(7)
+    graph.replay()
+    # A later eager call takes its own addresses; the graph keeps the captured ones.
+    src2 = torch.tensor([42], dtype=torch.int32, device="cuda")
+    dst2 = torch.zeros_like(src2)
+    launch(
+        src2.data_ptr(), dst2.data_ptr(), stream=fx.Stream(torch.cuda.current_stream())
+    )
+    dst.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert (dst.item(), dst2.item()) == (7, 42)
     assert len(_TRACES) == 1
