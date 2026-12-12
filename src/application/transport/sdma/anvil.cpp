@@ -37,6 +37,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -82,11 +83,6 @@ bool alignDeviceDoorbell() {
       exit(EXIT_FAILURE);                                                                 \
     }                                                                                     \
   } while (0)
-
-// MI308X xGMI SDMA engines; 0 is the general engine and keeps loopback and host
-// copies. KFD exposes 8 user-queue slots per engine on gfx942.
-constexpr std::array<uint32_t, 3> kMi308xXgmiEngines = {2u, 4u, 6u};
-constexpr int kMi308xQueuesPerEngine = 8;
 
 // HSA agents
 std::vector<hsa_agent_t> cpuAgents_;
@@ -236,10 +232,8 @@ uint32_t hsakmtNodeForKfdNode(int node) {
         return n;
     }
   }
-  // Exit like a failed hsaKmt call in SdmaQueue: shmem would catch an exception
-  // and blame the network, and cco cannot propagate one into Python.
-  MORI_APP_ERROR("SDMA: no libhsakmt node has the gpu_id of KFD node {}", node);
-  exit(EXIT_FAILURE);
+  throw std::runtime_error("SDMA: no libhsakmt node has the gpu_id of KFD node " +
+                           std::to_string(node));
 }
 
 // Allocates the ring and asks KFD for a queue on `engineId`. On failure the ring is
@@ -400,102 +394,6 @@ void AnvilLib::init() {
 
 bool AnvilLib::connect(int srcNode, int dstNode, int numChannels) {
   std::lock_guard<std::mutex> lock(channels_mutex_);
-  // Spread the channels across the engines recommended for this peer link. On
-  // MI350 the mask typically reports 2 engines per peer; on platforms with a
-  // single recommended engine all channels share it.
-  std::vector<uint32_t> engines;
-  engines.reserve(2);
-  if (srcNode == dstNode) {
-    // Loopback has no self io_link, so KFD recommends no engine. On gfx1250 each
-    // engine holds only 6 queues and ROCr's blit queues already sit on the low
-    // ones, so pinning every loopback channel to engine 0 hits NO_MEMORY at the
-    // sixth channel; spread over the CPU-link engines (all 16 there) instead.
-    // Other archs are not engine-0-bound for loopback (gfx950: 8 queues/engine,
-    // only engines 0-1 general) and regress if a channel lands on a busy engine,
-    // so keep them pinned to engine 0. Some gfx1250 GPUs report no CPU link at all
-    // (two of four on HELIOS), so they take the engines of their peer links instead.
-    if (isGfx1250(srcNode)) {
-      uint32_t mask = getHostLinkEngineMask(srcNode);
-      if (!mask) mask = getAnyLinkEngineMask(srcNode);
-      for (uint32_t b = 0; b < 32; ++b) {
-        if (mask & (1u << b)) engines.push_back(b);
-      }
-    }
-    if (engines.empty()) engines.push_back(0);
-  } else {
-    uint32_t mask = getRecommendedEngineMask(srcNode, dstNode);
-    for (uint32_t b = 0; b < 32; ++b) {
-      if (mask & (1u << b)) engines.push_back(b);
-    }
-    // amdkfd recommends one engine per peer link only on a bare-metal, single-partition,
-    // 8-GPU hive (kfd_set_recommended_sdma_engines). Otherwise (an SR-IOV VF under any
-    // hypervisor, a hive of another size) it reports every xGMI engine: 14 on a GPU with 16
-    // SDMA engines in SPX mode. Round-robin over that puts channel 1 on an odd engine, where
-    // a copy started by a doorbell written from device code never runs. The static OAM table
-    // is the kernel's per-peer table for an 8-GPU hive, so use it for a 14-engine mask and
-    // only if the mask holds the engine it picks; otherwise (other parts, partition modes,
-    // an unreadable or out-of-range xGMI id) keep the KFD mask.
-    if (engines.size() == 14) {
-      try {
-        uint32_t e = static_cast<uint32_t>(getSdmaEngineId(srcNode, dstNode));
-        if (mask & (1u << e)) {
-          engines.assign(1, e);
-          static bool logged = false;  // connect() runs under channels_mutex_
-          if (!logged) {
-            logged = true;
-            MORI_APP_INFO(
-                "SDMA: amdkfd reports 14 engines per xGMI link, using the static OAM table to "
-                "pick one engine per peer");
-          }
-          MORI_APP_DEBUG("SDMA: node {} -> {} uses engine {}", srcNode, dstNode, e);
-        }
-      } catch (const std::exception& ex) {
-        MORI_APP_WARN("SDMA: node {} -> {} keeps the KFD engine mask: {}", srcNode, dstNode,
-                      ex.what());
-      }
-    }
-    // Fall back to the static OAM table if KFD did not report a mask.
-    if (engines.empty()) {
-      int e = getSdmaEngineId(srcNode, dstNode);
-      engines.push_back(e);
-    }
-  }
-
-  // MI308X is a 4-XCD harvest of the 8-XCD MI300X: only 4 physical SDMA engines
-  // exist, exposed at the even KFD logical engine ids (0,2,4,6); the odd ids
-  // (1,3,5,7) name fused-off engines. IP-discovery firmware still advertises the
-  // full MI300X layout (2 general + 6 xGMI = 8) and recommended_sdma_engine_id_mask
-  // points at odd ids for many links (this box lacks the upstream amdkfd
-  // "rec SDMA engines with limited XGMI" fix). Creating a queue on an odd id and
-  // ringing its doorbell hangs, so fold every selected id down to its backing
-  // even engine (id & ~1) and dedup, preserving order, so the per-engine queue
-  // budget is not double-charged.
-  const bool mi308x = isMi308x(srcNode);
-  if (mi308x) {
-    uint32_t seen = 0;
-    std::vector<uint32_t> evenEngines;
-    for (uint32_t e : engines) {
-      uint32_t backing = e & ~1u;
-      if (!(seen & (1u << backing))) {
-        seen |= (1u << backing);
-        evenEngines.push_back(backing);
-      }
-    }
-    engines.swap(evenEngines);
-  }
-
-  // KFD recommends one engine per peer link, so every channel of a link shares it.
-  // On gfx942/gfx950 the link's odd sibling can carry channels too wherever a kernel
-  // can ring its queues: on a driver with ee1379e6d7da, or with
-  // MORI_SDMA_ALIGN_DEVICE_DOORBELL=1 on one without. The channel loop falls back to
-  // the even engine otherwise. Any engine reaches any peer.
-  const bool blockRouted = hasShaderDoorbellBlockRouting(srcNode);
-  if (blockRouted && !mi308x && srcNode != dstNode && engines.size() == 1) {
-    engines.push_back(engines[0] ^ 1u);
-  }
-
-  const int numEngines = static_cast<int>(engines.size());
-
   // Queues live in this process-global singleton and are shared across every
   // Context/comm for this node pair (getSdmaQueue keys on KFD node ids, not on
   // the comm), and are only reclaimed when the process exits. So create just the
@@ -503,80 +401,121 @@ bool AnvilLib::connect(int srcNode, int dstNode, int numChannels) {
   // hardware queues (getSdmaQueue only ever indexes the first numChannels) and
   // eventually exhaust the per-engine queue slots.
   auto& channels = sdma_channels_[std::make_pair(srcNode, dstNode)];
-  if (static_cast<int>(channels.size()) < numChannels) {
-    const uint32_t hsakmtNode = hsakmtNodeForKfdNode(srcNode);
-    // The fold above puts several of a MI308X GPU's peer links on one engine
-    // (masks 0x40 and 0x80 both land on 6), serialising its copies to those
-    // peers, so its peer links are balanced over the xGMI engines instead.
-    const bool balance = mi308x && srcNode != dstNode;
-    if (balance) mi308xLinkEngine(srcNode, dstNode, engines);
-    // Queues parked past the doorbells a kernel cannot ring. They are freed when the
-    // link has all its channels; an already created queue keeps its doorbell.
-    SdmaQueueVector parked;
-    for (int c = static_cast<int>(channels.size()); c < numChannels; ++c) {
-      const uint32_t engineId =
-          balance ? mi308xQueueEngine(srcNode, dstNode) : engines[c % numEngines];
-      std::unique_ptr<SdmaQueue> queue;
-      if (blockRouted) {
-        queue = createKernelRingableQueue(srcNode, hsakmtNode, engineId, parked);
-        if (!queue) {
-          // A kernel can ring every queue of an even engine on these GPUs.
-          MORI_APP_DEBUG("SDMA: node {} -> {} channel {} moves from engine {} to engine {}",
-                         srcNode, dstNode, c, engineId, engineId & ~1u);
-          queue = std::make_unique<SdmaQueue>(hsakmtNode, engineId & ~1u);
+  if (static_cast<int>(channels.size()) >= numChannels) return true;
+
+  plan::SourcePlan& sp = sourcePlan(srcNode);
+  const bool loopback = srcNode == dstNode;
+  // Loopback has no self io_link, so KFD recommends no engine: engine 0, or on gfx1250
+  // the engines of its host links (of any link if it has none), as before.
+  uint32_t mask = 0;
+  if (!loopback) {
+    mask = getRecommendedEngineMask(srcNode, dstNode);
+  } else if (isGfx1250(srcNode)) {
+    mask = getHostLinkEngineMask(srcNode);
+    if (!mask) mask = getAnyLinkEngineMask(srcNode);
+  }
+  std::optional<uint32_t> oam;
+  std::string oamError;
+  if (!loopback && sp.WantsOam(mask)) {
+    try {
+      oam = static_cast<uint32_t>(getSdmaEngineId(srcNode, dstNode));
+    } catch (const std::exception& ex) {
+      oamError = ex.what();
+      MORI_APP_WARN("SDMA: node {} -> {} has no OAM-table engine: {}", srcNode, dstNode, oamError);
+    }
+  }
+
+  if (!sp.HasEngine(loopback, mask, oam)) {
+    throw std::runtime_error(
+        fmt::format("SDMA: no engine for node {} -> {}: KFD mask {:#x}{}", srcNode, dstNode, mask,
+                    oamError.empty() ? "" : ", no OAM-table engine (" + oamError + ")"));
+  }
+
+  const uint32_t hsakmtNode = hsakmtNodeForKfdNode(srcNode);
+  const bool blockRouted = hasShaderDoorbellBlockRouting(srcNode);
+  // Queues parked past the doorbells a kernel cannot ring. They are freed when the
+  // link has all its channels; an already created queue keeps its doorbell.
+  SdmaQueueVector parked;
+  for (int c = static_cast<int>(channels.size()); c < numChannels; ++c) {
+    std::unique_ptr<SdmaQueue> q;
+    std::string tried;
+    for (uint32_t e : sp.Candidates(dstNode, loopback, c, mask, oam)) {
+      HSAKMT_STATUS st = HSAKMT_STATUS_SUCCESS;
+      if (blockRouted && (e & 1u)) {
+        // An odd engine: only a queue a kernel can ring will do. Without one the
+        // engine is skipped from now on, like a full one.
+        q = createKernelRingableQueue(srcNode, hsakmtNode, e, parked);
+        if (!q) {
+          sp.MarkFull(e);
+          tried += fmt::format("{}{} (no queue a kernel can ring)", tried.empty() ? "" : ", ", e);
+          continue;
         }
       } else {
-        queue = std::make_unique<SdmaQueue>(hsakmtNode, engineId);
+        q = SdmaQueue::tryCreate(hsakmtNode, e, &st);
+        if (!q) {
+          // Only a full engine is skipped for good; any other refusal is not
+          // something another engine fixes.
+          if (st != HSAKMT_STATUS_NO_MEMORY && st != HSAKMT_STATUS_OUT_OF_RESOURCES) {
+            throw std::runtime_error(
+                fmt::format("SDMA: node {} engine {} refused a queue for node {} -> {} channel "
+                            "{} (status {})",
+                            srcNode, e, srcNode, dstNode, c, static_cast<int>(st)));
+          }
+          sp.MarkFull(e);
+          tried +=
+              fmt::format("{}{} (status {})", tried.empty() ? "" : ", ", e, static_cast<int>(st));
+          MORI_APP_WARN(
+              "SDMA: node {} engine {} has no free queue slot (status {}); node {} -> {} "
+              "channel {} tries another engine",
+              srcNode, e, static_cast<int>(st), srcNode, dstNode, c);
+          continue;
+        }
       }
-      channels.emplace_back(std::move(queue));
+      sp.Commit(dstNode, loopback, e);
+      MORI_APP_DEBUG("SDMA: node {} -> {} channel {} on engine {}", srcNode, dstNode, c, e);
+      break;
     }
+    if (!q) {
+      std::string counts;
+      for (uint32_t e = 0; e < plan::kMaxEngines; ++e)
+        if (sp.QueuesOn(e)) counts += fmt::format(" {}:{}", e, sp.QueuesOn(e));
+      if (counts.empty()) counts = " none";
+      throw std::runtime_error(fmt::format(
+          "SDMA queue exhausted [anvil.cpp]: node {} -> {} channel {} of {}, KFD mask {:#x}, "
+          "engines tried [{}], this process's queues per engine:{}; restart with fewer SDMA "
+          "channels per peer (MORI_SDMA_NUM_CHANNELS, sdmaQueueCount): queues are freed only "
+          "when the process exits",
+          srcNode, dstNode, c, numChannels, mask, tried, counts));
+    }
+    channels.push_back(std::move(q));
   }
   return true;
 }
 
-// The engine of a MI308X peer link: the xGMI engine carrying the fewest of this
-// GPU's peer links, ties to a recommended engine, then the lowest id. Decided
-// once per (src, dst) so every queue of a link shares one engine: AsyncLL uses
-// one queue per peer per op, and a link whose queues were spread over engines
-// measured 28-53% slower.
-uint32_t AnvilLib::mi308xLinkEngine(int srcNode, int dstNode,
-                                    const std::vector<uint32_t>& recommended) {
-  const auto key = std::make_pair(srcNode, dstNode);
-  auto it = mi308x_link_engine_.find(key);
-  if (it != mi308x_link_engine_.end()) return it->second;
-  auto& use = mi308x_engine_use_[srcNode];
-  auto rank = [&](uint32_t e) {
-    const bool notRecommended =
-        std::find(recommended.begin(), recommended.end(), e) == recommended.end();
-    return std::make_tuple(use.links[e], notRecommended, e);
-  };
-  uint32_t best = kMi308xXgmiEngines[0];
-  for (uint32_t e : kMi308xXgmiEngines) {
-    if (rank(e) < rank(best)) best = e;
+plan::SourcePlan& AnvilLib::sourcePlan(int srcNode) {
+  auto it = plans_.find(srcNode);
+  if (it != plans_.end()) return it->second;
+  auto props = readKfdProperties(kfdNodePath(srcNode) + "/properties");
+  plan::NodeCaps caps;
+  caps.arch = plan::Classify(props["gfx_target_version"]);
+  caps.nGeneral = static_cast<uint32_t>(props["num_sdma_engines"]);
+  caps.nXgmi = static_cast<uint32_t>(props["num_sdma_xgmi_engines"]);
+  caps.cap = static_cast<int>(props["num_sdma_queues_per_engine"]);
+  // A link's odd sibling carries channels wherever a kernel can ring its queues
+  // (checked per queue in connect()); MI308X has no odd engines to offer.
+  caps.oddSiblings = caps.arch == plan::Arch::Gfx9Xgmi && hasShaderDoorbellBlockRouting(srcNode) &&
+                     !isMi308x(srcNode);
+  it = plans_.emplace(srcNode, plan::SourcePlan(caps)).first;
+  const auto& c = it->second.Caps();
+  if (c.arch == plan::Arch::Gfx9Xgmi) {
+    MORI_APP_INFO("SDMA: node {} engine plan {} ({} general + {} xGMI engines, {} queues each{})",
+                  srcNode, plan::ArchName(c.arch), c.nGeneral, c.nXgmi, c.cap,
+                  c.oddSiblings ? ", odd siblings" : "");
+  } else {
+    MORI_APP_INFO("SDMA: node {} engine plan {} (KFD mask per link)", srcNode,
+                  plan::ArchName(c.arch));
   }
-  use.links[best]++;
-  mi308x_link_engine_[key] = best;
-  return best;
-}
-
-// The engine of one more queue on a MI308X peer link: the link's engine, or the
-// xGMI engine with the fewest queues once that one is full. KFD rejects the
-// ninth queue on an engine, and SdmaQueue's constructor would then exit().
-uint32_t AnvilLib::mi308xQueueEngine(int srcNode, int dstNode) {
-  auto& use = mi308x_engine_use_[srcNode];
-  uint32_t e = mi308x_link_engine_.at(std::make_pair(srcNode, dstNode));
-  if (use.queues[e] >= kMi308xQueuesPerEngine) {
-    e = *std::min_element(kMi308xXgmiEngines.begin(), kMi308xXgmiEngines.end(),
-                          [&](uint32_t a, uint32_t b) { return use.queues[a] < use.queues[b]; });
-    if (use.queues[e] >= kMi308xQueuesPerEngine) {
-      throw std::runtime_error("SDMA: KFD node " + std::to_string(srcNode) + " has all " +
-                               std::to_string(kMi308xQueuesPerEngine) +
-                               " queue slots of every xGMI SDMA engine in use; request fewer "
-                               "SDMA channels per peer (MORI_SDMA_NUM_CHANNELS)");
-    }
-  }
-  use.queues[e]++;
-  return e;
+  return it->second;
 }
 
 uint32_t AnvilLib::getRecommendedEngineMask(int srcNode, int dstNode) {
@@ -675,7 +614,7 @@ std::unique_ptr<SdmaQueue> AnvilLib::createKernelRingableQueue(int srcNode, uint
 
 // MI308X (PCI device_id 0x74A2) is a 4-XCD harvest of the 8-XCD MI300X. Both are
 // gfx942, so EngineId cannot tell them apart; match the PCI device id instead.
-// See connect() for why its odd SDMA engine ids must be avoided.
+// Its odd SDMA engine ids are fused off, so sourcePlan() gives its links no odd sibling.
 bool AnvilLib::isMi308x(int node) { return kfdNodeProperty(node, "device_id") == 0x74A2; }
 
 SdmaQueue* AnvilLib::getSdmaQueue(int srcNode, int dstNode, int idx) {

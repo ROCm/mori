@@ -89,6 +89,12 @@ target_include_directories(test_sdma_doorbell PUBLIC ${CMAKE_SOURCE_DIR}/include
 target_link_libraries(test_sdma_doorbell PRIVATE gtest_main)
 add_test(NAME sdma_doorbell COMMAND test_sdma_doorbell)
 
+# Host-only SDMA engine plan (anvil/sdma_engine_plan.hpp).
+add_executable(test_sdma_engine_plan application/test_sdma_engine_plan.cpp)
+target_include_directories(test_sdma_engine_plan PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_sdma_engine_plan PRIVATE gtest_main)
+add_test(NAME sdma_engine_plan COMMAND test_sdma_engine_plan)
+
 # PCI topology over a sysfs tree built on disk; needs no hardware.
 add_executable(test_topology_pci application/test_topology_pci.cpp)
 target_include_directories(test_topology_pci PUBLIC ${CMAKE_SOURCE_DIR}/include)
