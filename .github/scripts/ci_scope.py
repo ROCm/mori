@@ -169,7 +169,8 @@ AREAS = [
         {"cco"},
         r"^tests/(cpp|python)/cco/|^examples/cco|^benchmark/cco/"
         r"|^tools/run_cco_(tests|proxy_internode)\.sh$"
-        r"|^(src|tests/python)/allocator/|^python/mori/ops/sdma_allgather/",
+        r"|^(src|tests/python)/allocator/|^python/mori/ops/(sdma_allgather|cco_sdma)/"
+        r"|^src/ops/cco_sdma/|^src/ops/kernels/cco_sdma_collectives\.hip$",
     ),
     (
         "cco",
@@ -241,7 +242,7 @@ AREAS = [
 # EP v1, shmem, KIWI, mlx5, IO, the shared RDMA/SDMA/bootstrap/topology code, CCL,
 # ccoProxy, NIC detection, and what builds or runs them there.
 MI300X_PATHS = re.compile(
-    r"^(src|include/mori|python/mori)/ops/(?!dispatch_combine_v2/|gemm_|ag_gemm/|a2a_gemm/|sdma_allgather/|__init__\.py$)"
+    r"^(src|include/mori|python/mori)/ops/(?!dispatch_combine_v2/|gemm_|ag_gemm/|a2a_gemm/|sdma_allgather/|cco_sdma/|kernels/cco_sdma_collectives\.hip$|__init__\.py$)"
     r"|^tests/python/ops/(?!dispatch_combine_v2/)|^examples/ops/"
     r"|(^|/)(shmem|kiwi)(/|_|\.|$)|mlx5|(^|/|_)io(/|_|\.|$)|(^|/)ras(/|_|\.|$)"
     r"|^(src|include/mori)/application/(transport/(rdma|sdma)|bootstrap|topology|context|memory)/"

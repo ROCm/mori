@@ -125,13 +125,19 @@ The rendezvous network interface is selected via `MORI_SOCKET_IFNAME`
 ## 3. Memory and Windows
 
 ```python
-mem = comm.alloc_mem(size)          # AllocatedMemory: .ptr, .size
+mem = comm.alloc_mem(size)                      # AllocatedMemory: .ptr, .size, .uncached
+mem_cached = comm.alloc_mem(size, cached=True)  # override CCO_UNCACHED_WINDOW per allocation
 win = comm.register_window(mem.ptr, mem.size)   # RegisteredWindow: .handle, .local_ptr
 ```
 
 - `alloc_mem` / `register_window` are the two-step form; both track the resource
   on the communicator, so they are freed automatically on `comm.destroy()` (or
   context exit).
+- `alloc_mem(size, cached=None)` follows `CCO_UNCACHED_WINDOW` when `cached` is
+  `None`, forces L2-cached VMM memory when `cached=True`, and requests uncached
+  VMM memory when `cached=False` (falling back to cached if HIP cannot provide
+  it). Check `mem.uncached` for the actual per-allocation cacheability; all
+  ranks must pass the same `cached` choice.
 - Window registration is **collective**: all ranks must call it in the same order
   with the same size.
 - `win.handle` is the device-side window handle to hand to kernels;
@@ -422,10 +428,17 @@ ccoMemFree(comm, ptr);
 ccoCommDestroy(comm);
 ```
 
+To override `CCO_UNCACHED_WINDOW` for a single allocation, use
+`ccoMemAllocEx(comm, size, type, &ptr)` with `CCO_MEM_DEFAULT`,
+`CCO_MEM_CACHED`, or `CCO_MEM_UNCACHED` (all ranks must pass the same `type`),
+and query the actual per-allocation cacheability with
+`ccoMemIsUncached(comm, ptr)` (`1` = uncached, `0` = cached, `< 0` = unknown).
+
 ## 9. Environment Variables
 
 | Variable | Purpose |
 |---|---|
+| `CCO_UNCACHED_WINDOW` | Unset (default): symmetric windows allocate uncached VMM memory on ROCm ≥ 7.14. `0`: allocate L2-cached pinned memory by default |
 | `MORI_SOCKET_IFNAME` | Network interface for the unique-id socket rendezvous |
 | `MORI_RDMA_DEVICES` | Comma-separated RDMA devices to use (GDA) |
 | `MORI_RDMA_TC` | RDMA traffic class (GDA) |
