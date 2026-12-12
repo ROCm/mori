@@ -74,6 +74,7 @@ from mori.cco import (
     UniqueId,
 )
 from mori.tensor_utils import from_gpu_ptr
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 from mori.ops.gemm_ar import preshuffle_a_scale
 from mori.ops.gemm_ag import (
@@ -522,6 +523,8 @@ def run(args) -> int:
                 swap_ab=args.swap_ab,
                 permlane=args.permlane,
             )
+        if gemm is not None:
+            gemm = PinnedLaunch(gemm)  # an unpinned eager call re-traces on FlyDSL 0.5
         if bf16_in:
             # int16 views, not int8: make_bf16_buffer_tensor reuses the incoming
             # tensor's layout, and a byte-counted one would describe twice as
@@ -553,7 +556,12 @@ def run(args) -> int:
             sa_arg, sb_arg = sa, sb
 
         parts = (
-            build_sdma_phases(cfg, rank, queues=args.sdma_queues)
+            {
+                name: PinnedLaunch(fn)
+                for name, fn in build_sdma_phases(
+                    cfg, rank, queues=args.sdma_queues
+                ).items()
+            }
             if needs_sdma
             else None
         )

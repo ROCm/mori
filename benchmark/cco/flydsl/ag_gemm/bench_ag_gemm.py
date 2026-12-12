@@ -63,6 +63,7 @@ from mori.cco import (
 from mori.ops.ag_gemm import AgGemmConfig, build_phases, compile_ag_gemm
 from mori.ops.gemm_ar import preshuffle_b
 from mori.tensor_utils import from_gpu_ptr
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 MODES = ("gemm-only", "split-rccl", "split-sdma", "fused-sdma")
 VMM_SLACK = 512 * 1024 * 1024
@@ -173,10 +174,17 @@ def run(args) -> int:
             reqs.sdma_queue_count = 1
         dc = comm.create_dev_comm(reqs)
 
-        gemm = compile_ag_gemm(
-            cfg, rank, N=args.n, fuse=fused, waves_per_eu=args.waves_per_eu
+        # Pinned: an unpinned eager call re-traces on FlyDSL 0.5.
+        gemm = PinnedLaunch(
+            compile_ag_gemm(
+                cfg, rank, N=args.n, fuse=fused, waves_per_eu=args.waves_per_eu
+            )
         )
-        phases = build_phases(cfg, rank) if sdma else None
+        phases = (
+            {name: PinnedLaunch(fn) for name, fn in build_phases(cfg, rank).items()}
+            if sdma
+            else None
+        )
         # RCCL gathers out of a tensor of its own; fp8 travels as bytes.
         local_a = torch.empty(args.m, args.k, device="cuda", dtype=torch.uint8)
         local_s = torch.empty(args.m, device="cuda", dtype=torch.float32)
