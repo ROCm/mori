@@ -565,6 +565,8 @@ def run(args) -> int:
                     parts[phase] = PinnedLaunch(parts[phase])
         if args.mode == "split-lsa":
             lsa_ar, _ = build_lsa_ar(cfg, rank)
+            if not args.raw_jit:
+                lsa_ar = PinnedLaunch(lsa_ar)
 
         def once():
             stream = fx.Stream(torch.cuda.current_stream())

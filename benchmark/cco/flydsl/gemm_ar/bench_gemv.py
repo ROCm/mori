@@ -48,6 +48,7 @@ import flydsl.expr as fx
 import torch
 from mori.ops.gemm_ar import preshuffle_b
 from mori.ops.gemm_ar.kernels_gemv import compile_mxfp8_gemv
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 sys.path.insert(0, str(Path(__file__).parent))
 import timing  # noqa: E402
@@ -121,7 +122,8 @@ def build(m_max, n, k, seed=1234):
 
 
 def mori_call(cfg, n, k, m, m_max, x, w, ex, ew, out):
-    gemv = compile_mxfp8_gemv(n=n, k=k, m_max=m_max, **cfg)
+    # Pinned: an unpinned eager call re-traces on FlyDSL 0.5.
+    gemv = PinnedLaunch(compile_mxfp8_gemv(n=n, k=k, m_max=m_max, **cfg))
     w_shuf = preshuffle_b(w).contiguous().view(torch.int32).view(-1)
     ws = ew.contiguous().view(torch.int32).view(-1)
     xs = ex.contiguous().view(torch.int32).view(-1)
