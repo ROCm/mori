@@ -331,6 +331,9 @@ class PeerPool {
     // An eviction demotion's retries are bounded by time from its first attempt.
     std::chrono::steady_clock::time_point first_attempt{};
     bool evict = false;  // from Evict(): ignores watermarks; drops once retries run out
+    // Write-through backup copy to lower tier: never deletes the source copy
+    // and keeps placements_ pointing at the upper tier.
+    bool keep_source = false;
   };
 
   // What the copy phase needs, resolved while the pool lock is still held.
@@ -462,7 +465,16 @@ class PeerPool {
   // no rescan, which is what keeps repeated commits off the placement map.
   std::vector<size_t> queued_by_tier_;
   bool stop_transition_worker_ = false;
-  std::thread transition_worker_;
+  // Synchronously frees up to `need_bytes` of clean (already backed on an
+  // offload target) LRU keys from a DRAM backend. Pure in-memory; never blocks
+  // on disk I/O and preserves active read leases / migration pins.
+  uint64_t ReclaimCleanDramLocked(uint32_t backend_id, uint64_t need_bytes);
+  // Returns the first offload target backend id that already contains `key`,
+  // or BackendRegistry::kMaxBackends if none.
+  uint32_t FindCleanBackupLocked(const std::string& key, uint32_t source_backend_id) const;
+  bool eager_offload_copy_ = false;
+  uint64_t in_flight_promote_bytes_ = 0;
+  std::vector<std::thread> transition_workers_;
   std::chrono::milliseconds evict_demotion_retry_budget_{30000};  // transition worker only
 
   // Local watermark eviction.  local_evict_mutex_ guards local_evict_,
