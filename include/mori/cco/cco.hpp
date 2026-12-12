@@ -990,6 +990,7 @@ struct ccoComm {
       ccoFabricHandle_t fabricHandle;
     };
     bool isFabric{false};
+    int8_t uncached{-1};
     size_t slotOffset{0};
     size_t size{0};
     // Key pointer minus the mapping start: nonzero only for an import from inside an allocation.
@@ -1054,7 +1055,17 @@ int ccoCommCreate(const ccoUniqueId& uniqueId, int nRanks, int rank, size_t perR
 int ccoCommDestroy(ccoComm* comm);
 
 // ── Phase 1.5 (optional): VMM allocation + P2P flat-space mapping ──
+enum ccoMemType : int {
+  CCO_MEM_DEFAULT = 0,  // follow CCO_UNCACHED_WINDOW, same as ccoMemAlloc
+  CCO_MEM_CACHED = 1,
+  CCO_MEM_UNCACHED = 2,  // falls back to cached if HIP cannot provide it
+};
+
 int ccoMemAlloc(ccoComm* comm, size_t size, void** ptr);
+// Allocate with an explicit cacheability preference. Use the same type across ranks.
+int ccoMemAllocEx(ccoComm* comm, size_t size, ccoMemType type, void** ptr);
+// 1 if this allocation is actually uncached, 0 if not, <0 if ptr or its cacheability is unknown.
+int ccoMemIsUncached(ccoComm* comm, void* ptr);
 int ccoMemFree(ccoComm* comm, void* ptr);
 // Like ccoMemAlloc, but aliases an EXTERNAL HIP VMM allocation (e.g. a
 // torch.symm_mem buffer) into the flat-VA slot instead of allocating: retains its
@@ -1062,9 +1073,10 @@ int ccoMemFree(ccoComm* comm, void* ptr);
 // the allocation (torch >= 2.14 puts the signal pad first); *ptr then aliases the
 // same byte. Release via ccoMemFree.
 int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** ptr);
-// 1 if ccoMemAlloc memory is uncached, so device stores to it bypass L2: CCO_UNCACHED_WINDOW is
-// not 0 and the HIP runtime is 7.14 or later (earlier ones place uncached VMM allocations in the
-// cached pool). 0 otherwise.
+// 1 if default allocations (ccoMemAlloc / CCO_MEM_DEFAULT) use uncached VMM memory:
+// CCO_UNCACHED_WINDOW is not 0 and the HIP runtime is 7.14 or later (earlier ones place uncached
+// VMM allocations in the cached pool). 0 otherwise. Only describes default allocations; use
+// ccoMemIsUncached(comm, ptr) for the per-allocation answer.
 int ccoWindowUncached();
 
 // ── Phase 2: Window registration (P2P mapping + RDMA MR + SDMA signals + GPU structs) ──
