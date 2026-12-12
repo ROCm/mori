@@ -262,6 +262,14 @@ void MoriIoEngine::Shutdown() {
 //  Registration
 // ---------------------------------------------------------------------------
 
+TransferRef MoriIoEngine::RegisterFabricMemory(void* base, size_t size, int device,
+                                               const mori::io::MemoryDesc& exported) {
+  if (!io_engine_ || transport_.mode != UMBPTransferMode::kFabricStrict) return {};
+  auto ref = TransferRef::HostBytes(base, size, mori::io::MemoryLocationType::GPU, device);
+  ref.mem = io_engine_->RegisterFabricMemory(base, size, device, exported);
+  return ref;
+}
+
 TransferRef MoriIoEngine::RegisterMemory(void* base, size_t size, mori::io::MemoryLocationType loc,
                                          int device) {
   TransferRef ref = TransferRef::HostBytes(base, size, loc, device);

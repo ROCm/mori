@@ -1422,7 +1422,8 @@ LocalEvictionMetrics PoolClient::LocalEvictionStats() const {
 // ---------------------------------------------------------------------------
 
 bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocationType loc,
-                                int device, MemoryRegistration mode) {
+                                int device, MemoryRegistration mode,
+                                const mori::io::MemoryDesc* fabric) {
   if (!transfer_engine_ && mode == MemoryRegistration::kPinned) {
     MORI_UMBP_ERROR("[PoolClient] RegisterMemory: transfer engine not available");
     return false;
@@ -1440,7 +1441,10 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
     // Re-registering the same base with a larger size is not idempotent: the
     // existing registration covers fewer bytes, so FindRegisteredMemory would
     // start rejecting the tail and silently fall back to unregistered bytes.
-    if (size <= reg.size) return true;
+    if (size <= reg.size &&
+        (fabric == nullptr || (reg.ref.mem.fabricHandle == fabric->fabricHandle &&
+                               reg.ref.mem.fabricOffset == fabric->fabricOffset)))
+      return true;
     MORI_UMBP_ERROR(
         "[PoolClient] RegisterMemory: ptr={} already registered with smaller size {}<{}", ptr,
         reg.size, size);
@@ -1460,7 +1464,8 @@ bool PoolClient::RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocation
   // map).  A throw here would propagate out through the pybind boundary; the
   // documented contract is a bool.
   try {
-    TransferRef ref = transfer_engine_->RegisterMemory(ptr, size, loc, device);
+    TransferRef ref = fabric ? transfer_engine_->RegisterFabricMemory(ptr, size, device, *fabric)
+                             : transfer_engine_->RegisterMemory(ptr, size, loc, device);
     // Validate what came back rather than trusting it. A ref whose location or
     // device disagrees with what the caller allocated would send every later
     // transfer to the wrong engine, and one that covers fewer bytes than asked
@@ -3172,6 +3177,12 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
     auto commit_status = stub->BatchCommitSlots(&commit_ctx, commit_req, &commit_resp);
     if (!commit_status.ok() ||
         commit_resp.success_size() != static_cast<int>(commit_indices.size())) {
+      if (any_pull && commit_status.error_code() != grpc::StatusCode::UNIMPLEMENTED &&
+          commit_status.error_code() != grpc::StatusCode::INVALID_ARGUMENT) {
+        // Do not abort or release the source: the peer may still be reading it.
+        throw TransferCompletionUnknown("owner pull completion unknown: " +
+                                        commit_status.error_message());
+      }
       const std::string& node_id = entries[commit_indices.front()].item->route.node_id;
       MORI_UMBP_WARN("[PoolClient] BatchCommitSlots failed on {}: {}", node_id,
                      commit_status.error_message());
@@ -5137,9 +5148,12 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, ::umbp::UM
   grpc::ClientContext context;
   const auto status = stub->BatchPushKeys(&context, request, &response);
   if (!status.ok() || response.success_size() != static_cast<int>(items.size())) {
-    // An owner without owner push answers UNIMPLEMENTED before touching
-    // anything; the keys go through the ordinary path.
-    return false;
+    // These rejections occur before submission. A broken connection, malformed
+    // reply or other RPC error cannot prove that the owner stopped writing.
+    if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED ||
+        status.error_code() == grpc::StatusCode::INVALID_ARGUMENT)
+      return false;
+    throw TransferCompletionUnknown("owner push completion unknown: " + status.error_message());
   }
   std::vector<BatchGetItem> unpushed;
   for (size_t i = 0; i < items.size(); ++i) {

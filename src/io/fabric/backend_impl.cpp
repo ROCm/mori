@@ -34,9 +34,11 @@
 #include <cstring>
 #include <functional>
 #include <sstream>
+#include <stdexcept>
 
 #include "mori/io/logging.hpp"
 #include "mori/utils/hip_compat.hpp"
+#include "mori/utils/hip_drain.hpp"
 #include "mori/utils/host_utils.hpp"
 #include "src/io/fabric/copy_plan.hpp"
 #include "src/io/fabric/copy_test_hooks.hpp"
@@ -122,6 +124,7 @@ size_t AlignToFabricGranularity(int device, size_t size) {
 struct TransferCompletion {
   TransferStatus* status{nullptr};
   hipEvent_t event{nullptr};
+  hipStream_t stream{nullptr};
   int eventDevice{-1};
   EventPool* eventPool{nullptr};
   std::function<void()> cleanup;
@@ -136,6 +139,7 @@ struct TransferCompletion {
       if (err == hipSuccess) {
         status->SetCode(StatusCode::SUCCESS);
       } else {
+        WaitForHipStreamDrain(stream, eventDevice, "FABRIC event wait");
         status->Update(StatusCode::ERR_GPU_OP, std::string("FABRIC: hipEventSynchronize failed: ") +
                                                    hipGetErrorString(err));
       }
@@ -158,6 +162,7 @@ struct TransferCompletion {
       if (err == hipSuccess) {
         status->SetCode(StatusCode::SUCCESS);
       } else {
+        WaitForHipStreamDrain(stream, eventDevice, "FABRIC event query");
         status->Update(StatusCode::ERR_GPU_OP,
                        std::string("FABRIC: hipEventQuery failed: ") + hipGetErrorString(err));
       }
@@ -168,11 +173,13 @@ struct TransferCompletion {
   }
 };
 
-void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, int eventDevice,
-                           EventPool* eventPool, std::function<void()> cleanup = {}) {
+void ArmTransferCompletion(TransferStatus* status, hipEvent_t event, hipStream_t stream,
+                           int eventDevice, EventPool* eventPool,
+                           std::function<void()> cleanup = {}) {
   auto completion = std::make_shared<TransferCompletion>();
   completion->status = status;
   completion->event = event;
+  completion->stream = stream;
   completion->eventDevice = eventDevice;
   completion->eventPool = eventPool;
   completion->cleanup = std::move(cleanup);
@@ -352,11 +359,12 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
       hipError_t drain = hipStreamSynchronize(stream);
       if (hooks) {
         if (hooks->drainError != hipSuccess) drain = hooks->drainError;
-        if (hooks->onDrain) hooks->onDrain(true, stream);
       }
       if (drain != hipSuccess) {
         message += std::string("; hipStreamSynchronize drain failed: ") + hipGetErrorString(drain);
+        WaitForHipStreamDrain(stream, localDevice, "FABRIC failed submission");
       }
+      if (hooks && hooks->onDrain) hooks->onDrain(true, stream);
     }
     // Publish only after the drain, preserving the original submission error.
     status->Update(StatusCode::ERR_GPU_OP, message);
@@ -415,7 +423,7 @@ void FabricBackendSession::BatchReadWrite(const SizeVec& localOffsets, const Siz
   }
 
   status->SetCode(StatusCode::IN_PROGRESS);
-  ArmTransferCompletion(status, event, localDevice, eventPool);
+  ArmTransferCompletion(status, event, stream, localDevice, eventPool);
   MORI_IO_TRACE("FABRIC: Transfer issued, id={}, segments={}, isRead={}", id, plan.segments.size(),
                 isRead);
 }
@@ -559,6 +567,8 @@ void FabricBackend::RegisterMemory(MemoryDesc& desc) {
 
   auto reject = [&](std::string reason) {
     desc.fabricReason = std::move(reason);
+    if (!IsFabricHandleEmpty(desc.fabricHandle))
+      throw std::invalid_argument("FABRIC: cannot adopt exported memory: " + desc.fabricReason);
     bool first;
     {
       std::lock_guard<std::mutex> lock(registrationReasonsMu);
@@ -581,6 +591,18 @@ void FabricBackend::RegisterMemory(MemoryDesc& desc) {
   if (!key.valid) {
     reject("device " + std::to_string(dev) +
            " is not on a ready UALink fabric: " + key.invalidReason);
+    return;
+  }
+  if (!IsFabricHandleEmpty(desc.fabricHandle)) {
+    // An imported allocation cannot necessarily be exported again. Preserve
+    // the original owner's token and bounds after validating its local domain.
+    if (desc.vpodId != key.vpodId || desc.vpodPpodId != key.ppodId)
+      throw std::invalid_argument("FABRIC: exported memory domain does not match the local GPU");
+    if (desc.fabricAllocSize == 0 || desc.size == 0 || desc.fabricOffset > desc.fabricAllocSize ||
+        desc.size > desc.fabricAllocSize - desc.fabricOffset)
+      throw std::invalid_argument("FABRIC: exported memory range leaves its allocation");
+    desc.fabricReason.clear();
+    exportedMemory_.store(true, std::memory_order_release);
     return;
   }
   desc.vpodId = key.vpodId;

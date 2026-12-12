@@ -118,6 +118,7 @@ class RealPoolPlatform final : public PoolPlatform {
         MORI_UMBP_INFO(
             "[PoolClient] UMBP_LOCAL_RDMA_COPY=1: registered host<->GPU copies use the NIC");
       }
+      io_engine_ = rdma.get();
       composite->AddEngine(std::move(rdma));
     }
     hbm_engine_ = hbm_observer;

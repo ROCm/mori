@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "mori/utils/hip_drain.hpp"
 #include "mori/utils/mori_log.hpp"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/hsa_batch_copy.h"
@@ -716,15 +717,19 @@ void HbmCopyEngine::Prewarm(size_t gather_streams_per_device) {
     if (hipHostMalloc(&host_bytes, kPrewarmCopyBytes, hipHostMallocDefault) == hipSuccess &&
         hipMalloc(&device_bytes, kPrewarmCopyBytes) == hipSuccess) {
       // The hipMemcpy fallback runs on the null stream.
-      (void)hipMemcpy(device_bytes, host_bytes, kPrewarmCopyBytes, hipMemcpyHostToDevice);
-      (void)hipMemcpy(host_bytes, device_bytes, kPrewarmCopyBytes, hipMemcpyDeviceToHost);
+      if (hipMemcpy(device_bytes, host_bytes, kPrewarmCopyBytes, hipMemcpyHostToDevice) !=
+          hipSuccess)
+        WaitForHipStreamDrain(nullptr, device_id, "HBM prewarm H2D");
+      if (hipMemcpy(host_bytes, device_bytes, kPrewarmCopyBytes, hipMemcpyDeviceToHost) !=
+          hipSuccess)
+        WaitForHipStreamDrain(nullptr, device_id, "HBM prewarm D2H");
     }
     for (hipStream_t stream : streams) {
       if (hipStreamSynchronize(stream) == hipSuccess) {
         GatherStreamPool::Instance().Release(device_id, stream);
         ++warmed;
       } else {
-        (void)hipGetLastError();
+        WaitForHipStreamDrain(stream, device_id, "HBM prewarm gather");
         GatherStreamPool::Instance().Discard(device_id);
       }
     }
@@ -942,12 +947,15 @@ std::vector<char> HbmCopyEngine::GatherEligiblePlans(const std::vector<TransferP
     // perturb what is being measured.
     const auto started = std::chrono::steady_clock::now();
     if (!LaunchDeviceGather(bucket.fragments.data(), bucket.fragments.size(), device_id, stream)) {
+      // Descriptor upload may already be queued even when kernel launch fails.
+      WaitForHipStreamDrain(stream, device_id, "HBM gather launch");
       GatherStreamPool::Instance().Release(device_id, stream);
       note_bucket(GatherSkip::kLaunchFailed);
       continue;
     }
     const hipError_t sync = hipStreamSynchronize(stream);
     if (sync != hipSuccess) {
+      WaitForHipStreamDrain(stream, device_id, "HBM gather completion");
       // Latch off: a kernel that cannot complete here will not start working
       // later, and every caller still has the fallback.  The stream is dropped
       // rather than returned to the pool.
@@ -1090,6 +1098,7 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
       }
     }
     if (err != hipSuccess) {
+      WaitForHipStreamDrain(nullptr, want_device, "HBM hipMemcpy");
       MORI_UMBP_ERROR("[HbmCopyEngine] hipMemcpy kind={} dev={} failed: {}", static_cast<int>(kind),
                       want_device, hipGetErrorString(err));
       failures.push_back(TransferFailure{plan.tags, static_cast<uint32_t>(err),

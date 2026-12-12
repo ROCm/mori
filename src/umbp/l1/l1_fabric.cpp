@@ -34,6 +34,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "mori/io/common.hpp"
 #include "mori/utils/hip_compat.hpp"
 #include "src/io/fabric/copy_plan.hpp"
 #include "src/io/fabric/vpod_topology.hpp"
@@ -366,7 +367,7 @@ class FabricMemoryApi final : public MemoryApi {
     // These are host-side address/length metadata, passed as kernel arguments.
     // No allocation here holds any KV payload; the only payload addresses are
     // the imported source allocation and the caller's final destination slots.
-    // Match the MORI-IO multi-segment copy budget; 32 blocks underfill 455 GPUs.
+    // Match the MORI-IO multi-segment copy budget.
     auto plan = fabric::PlanCopy(std::move(segments), 1536, true, true);
     if (!plan.error.empty()) return Failed(plan.error);
     bool submitted = false;
@@ -477,6 +478,23 @@ bool ValidateFabricRange(const std::string& handle, uint64_t offset, uint64_t by
     *error = "native L1 pool range exceeds the exported FABRIC view";
     return false;
   }
+  return true;
+}
+
+bool DescribeFabricMemory(const ExternalMemory& external, uint64_t bytes,
+                          mori::io::MemoryDesc* desc, std::string* error) {
+  Descriptor decoded;
+  if (external.kind != "hip_fabric" || !Decode(external.handle, &decoded, error) ||
+      !ValidateFabricRange(external.handle, external.offset, bytes, error))
+    return false;
+  *desc = {};
+  std::copy(decoded.token.begin(), decoded.token.end(), desc->fabricHandle.begin());
+  desc->fabricAllocSize = decoded.allocation_bytes;
+  desc->fabricOffset = decoded.offset + external.offset;
+  desc->vpodId = decoded.domain.vpodId;
+  desc->vpodPpodId = decoded.domain.ppodId;
+  desc->loc = mori::io::MemoryLocationType::GPU;
+  desc->size = bytes;
   return true;
 }
 

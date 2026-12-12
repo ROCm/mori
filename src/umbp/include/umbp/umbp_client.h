@@ -35,6 +35,10 @@
 #include "umbp/common/config.h"
 #include "umbp/distributed/types.h"
 
+namespace mori::io {
+struct MemoryDesc;
+}
+
 namespace mori::umbp {
 
 enum class UMBPDeploymentMode : int {
@@ -234,6 +238,9 @@ class IUMBPClient {
       mori::io::MemoryLocationType /*loc*/ = mori::io::MemoryLocationType::CPU, int /*device*/ = -1,
       MemoryRegistration /*mode*/ = MemoryRegistration::kPinned) {
     return true;
+  }
+  virtual bool RegisterFabricMemory(uintptr_t, size_t, int, const mori::io::MemoryDesc&) {
+    return false;
   }
   virtual void DeregisterMemory(uintptr_t /*ptr*/) {}
 

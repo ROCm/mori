@@ -696,7 +696,8 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
       backend_requests.reserve(indices.size());
       for (size_t index : indices) {
         backend_requests.push_back(AllocateRequest{requests[index].key, requests[index].size,
-                                                   requests[index].preferred_numa_node});
+                                                   requests[index].preferred_numa_node, false,
+                                                   FabricDirectEnabled()});
       }
 
       auto results = backend->BatchAllocate(backend_requests);
@@ -712,6 +713,13 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
           case AllocateOutcome::kSuccessAllocated: {
             const uint64_t slot_id = out[index].allocation.slot_id;
             const auto ttl_ms = out[index].allocation.pending_ttl_ms;
+            if (FabricDirectEnabled() && ttl_ms != 0) {
+              // This medium cannot protect an in-flight GPU write from its reaper.
+              backend->BatchAbort({slot_id});
+              out[index].allocation = AllocateResult{};
+              pending_keys_.erase(requests[index].key);
+              break;
+            }
             const auto expires_at =
                 ttl_ms == 0 ? std::chrono::steady_clock::time_point::max()
                             : std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);

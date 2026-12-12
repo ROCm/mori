@@ -58,6 +58,9 @@ namespace mori::umbp::standalone {
 // the master routes to another node is therefore staged: gathered into the
 // store's registered scratch arena, then sent from there.
 //
+// FABRIC arenas instead pass kPinned on their first registration: strict
+// ranged I/O requires an exportable GPU descriptor and uses no scratch.
+//
 // `location` is where the pools' memory is: GPU in the server, CPU for a test
 // that runs the pools over host memory.
 //
@@ -65,7 +68,8 @@ namespace mori::umbp::standalone {
 // fail and store nothing. No locking is added: the caller serializes against
 // the client's lifecycle the way it does for its other data-path calls.
 std::shared_ptr<l1::BackingStore> MakeL1BackingStore(
-    IUMBPClient* client, mori::io::MemoryLocationType location = mori::io::MemoryLocationType::GPU);
+    IUMBPClient* client, mori::io::MemoryLocationType location = mori::io::MemoryLocationType::GPU,
+    MemoryRegistration registration = MemoryRegistration::kLocalCopyOnly);
 
 // The key a slot's content is stored under. Store keys are text; the pools'
 // are opaque bytes, so one that is not printable is written in hex.

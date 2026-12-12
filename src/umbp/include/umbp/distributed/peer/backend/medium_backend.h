@@ -130,6 +130,9 @@ struct AllocateRequest {
   // The writer is a local file engine: a file-backed medium may hand out a
   // file range (AllocateResult::file_ref) instead of staged pages.
   bool allow_file_ref = false;
+  // GPU writes can outlive an RPC or timeout. In this mode only an explicit
+  // commit/abort may release the reservation; report pending_ttl_ms == 0.
+  bool hold_until_commit = false;
 };
 
 // Populated fields below `outcome` are meaningful ONLY when

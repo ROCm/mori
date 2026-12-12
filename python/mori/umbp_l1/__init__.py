@@ -47,12 +47,12 @@ def require_native_l1_support(module=None):
                 "Native L1 FABRIC needs mori_umbp_l1 on PYTHONPATH, built with "
                 "-DBUILD_UMBP_L1_PYTHON=ON"
             ) from exc
-    if getattr(module, "NATIVE_L1_FABRIC_VERSION", None) != 2 or not callable(
+    if getattr(module, "NATIVE_L1_FABRIC_VERSION", None) != 3 or not callable(
         getattr(module, "export_fabric_memory", None)
     ):
         raise RuntimeError(
             "Native L1 FABRIC needs the matching mori_umbp_l1 extension "
-            "(NATIVE_L1_FABRIC_VERSION=2 with export_fabric_memory)"
+            "(NATIVE_L1_FABRIC_VERSION=3 with export_fabric_memory)"
         )
     return module
 
@@ -66,11 +66,22 @@ class NativeL1Memory:
     neither timeout nor destruction permits freeing an uncertain allocation.
     """
 
-    def __init__(self, client, pool_id: str, group: str):
+    def __init__(
+        self, client, pool_id: str, group: str, *, part: int = 0, num_parts: int = 1
+    ):
         if not isinstance(pool_id, str) or not pool_id:
             raise ValueError("pool_id must be a nonempty string")
         if not isinstance(group, str) or not group:
             raise ValueError("group must be a nonempty string")
+        if (
+            type(part) is not int
+            or type(num_parts) is not int
+            or not 0 <= part < num_parts <= 64
+        ):
+            raise ValueError("part must identify one of num_parts allocations")
+        self._part_args = (
+            {"part": part, "num_parts": num_parts} if num_parts > 1 else {}
+        )
         self._module = require_native_l1_support()
         self._client = client
         self._pool_id = pool_id
@@ -131,7 +142,7 @@ class NativeL1Memory:
                 torch.bitwise_and(self._arena, 0, out=self._arena)
             return self._arena
 
-    def bind_layout(self, buf, num_slots: int, regions) -> None:
+    def bind_layout(self, buf, num_slots: int, regions, *, identities=None) -> None:
         """Bind (offset, unit_bytes) regions, each containing num_slots units."""
         with self._lock:
             if self._closing or self._closed:
@@ -162,6 +173,24 @@ class NativeL1Memory:
                 if current[0] + num_slots * current[1] > following[0]:
                     raise ValueError("Native L1 layout regions overlap")
 
+            if identities is not None:
+                identities = list(identities)
+                if getattr(self._module, "NATIVE_L1_NAMED_LAYOUT_VERSION", 0) != 1:
+                    raise RuntimeError("native L1 named layout support is required")
+                if (
+                    len(identities) != len(layout)
+                    or any(
+                        not isinstance(name, str)
+                        or not name
+                        or len(name.encode()) > 1024
+                        for name in identities
+                    )
+                    or len(set(identities)) != len(identities)
+                ):
+                    raise ValueError(
+                        "one unique bounded identity is required per region"
+                    )
+
             import torch
 
             # Initialize before Attach; the caller fences later writes via Commit.
@@ -181,8 +210,12 @@ class NativeL1Memory:
                     # The descriptor already includes the suballocation offset.
                     external_offset=0,
                     external_kind="hip_fabric",
+                    **self._part_args,
                 )
-                self._client.bind_layout(self._pool_id, num_slots, layout)
+                part_args = {"part": self._part_args["part"]} if self._part_args else {}
+                if identities is not None:
+                    part_args["identities"] = identities
+                self._client.bind_layout(self._pool_id, num_slots, layout, **part_args)
             except Exception as exc:
                 raise L1MemoryInDoubtError(
                     f"Native L1 pool {self._pool_id}: registration was not "

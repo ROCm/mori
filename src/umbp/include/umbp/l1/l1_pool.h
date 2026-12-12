@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -95,6 +96,10 @@ namespace mori::umbp::l1 {
 struct Region {
   uint64_t offset = 0;
   uint64_t unit_bytes = 0;
+  // Optional stable identity (including semantic format). Named regions are
+  // ordered by identity across all parts, independent of physical partition.
+  // Every region of a pool must be named, or none of them.
+  std::string identity;
 };
 
 struct Layout {
@@ -156,6 +161,15 @@ class MemoryApi {
 //
 // Every call may come from several threads at once, and none is made with the
 // pool manager's lock held.
+// A store operation may still access its source or destination memory.
+// False results are clean misses/failures; this exception requires retaining it.
+class BackingStoreCompletionUnknown : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+struct ExternalMemory;
+
 class BackingStore {
  public:
   struct Fragment {
@@ -173,7 +187,8 @@ class BackingStore {
   virtual ~BackingStore() = default;
   // An allocation of a pool, on `device`, that later blocks point into. Called
   // once when a pool attaches the memory, never on the copy path.
-  virtual bool AddMemory(void* base, uint64_t bytes, int device, std::string* error) = 0;
+  virtual bool AddMemory(void* base, uint64_t bytes, int device, std::string* error,
+                         const ExternalMemory* external = nullptr) = 0;
   virtual void RemoveMemory(void* base) = 0;
   // Store every block under (`space`, key) and return once its bytes are out
   // of the pool. result[i]: block i is stored; a key already there counts.
@@ -315,6 +330,7 @@ struct PeerProbeResult {
   std::string incarnation;
   uint32_t available = 0;
   uint64_t read_epoch = 0;  // Owner-issued admission epoch, not a lease on active pins.
+  std::string layout;       // Echo the complete logical schema; empty for legacy single-part pools.
 };
 struct PeerReadRequest {
   std::string operation_id;
@@ -322,6 +338,7 @@ struct PeerReadRequest {
   std::string group;
   std::vector<std::string> keys;
   std::vector<uint64_t> unit_bytes;
+  std::string layout;
 };
 struct PeerReadRegion {
   uint32_t handle_index = 0;  // Zero-based index into PeerReadResult::handles.
@@ -335,6 +352,7 @@ struct PeerReadResult {
   std::vector<PeerReadRegion> regions;
   // Own the descriptors: a returned/replayed result can outlive its read grant.
   std::vector<std::string> handles;
+  std::string layout;
 };
 struct PeerReleaseResult {
   Status status;
@@ -344,7 +362,8 @@ class PeerApi {
  public:
   virtual ~PeerApi() = default;
   virtual PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
-                                const std::vector<uint64_t>& unit_bytes) = 0;
+                                const std::vector<uint64_t>& unit_bytes,
+                                const std::string& layout = "") = 0;
   virtual PeerReadResult AcquireRead(const PeerReadRequest& request) = 0;
   virtual PeerReleaseResult ReleaseRead(const std::string& operation_id,
                                         const std::string& expected_incarnation, bool drained) = 0;
@@ -482,6 +501,7 @@ class PoolManager {
   // ahead. For the store's owner, before it closes the store; the pools'
   // memory is still taken out of it as they go.
   void StopBackingStore();
+  bool HasPendingCopies() const;
 
   // ---- The store's own eviction, as the store reports it. ----
   // A store key space and keys in it, as the pools name them.
@@ -563,7 +583,7 @@ class PoolManager {
   void ConfigurePeers(std::vector<std::shared_ptr<PeerApi>> peers);
   const std::string& Incarnation() const { return incarnation_; }
   PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
-                        const std::vector<uint64_t>& unit_bytes);
+                        const std::vector<uint64_t>& unit_bytes, const std::string& layout = "");
   PeerReadResult AcquireRead(const PeerReadRequest& request);
   Status ReleaseRead(const std::string& operation_id, const std::string& expected_incarnation,
                      bool drained);
@@ -687,11 +707,16 @@ class PoolManager {
     std::string group;
     Group* content_group = nullptr;  // set once every part is bound
     std::vector<Part> parts;
-    bool quarantined = false;  // Unmap or copy completion is unconfirmed.
+    // Logical slot order. Legacy layouts retain part/region order; named
+    // layouts sort by identity, so PP and DP can address the same bytes.
+    std::vector<std::pair<uint32_t, uint32_t>> region_order;
+    std::vector<std::pair<std::string, uint64_t>> schema;
+    std::string peer_layout;
     // Every part attached and bound: the pool has slots and can be opened.
     bool bound = false;
     // Every part is known to the backing store: evicted last copies go there.
     bool backed = false;
+    bool quarantined = false;  // Copy or unmap completion has not been confirmed.
     // Names the group and how its slots are cut, for the store's key space.
     std::string space_prefix;
     uint32_t num_slots = 0;
@@ -773,6 +798,7 @@ class PoolManager {
     // Per part index, the slot size of each region; empty until a pool of the
     // group binds that part.
     std::vector<std::vector<uint64_t>> unit_bytes;
+    std::vector<std::pair<std::string, uint64_t>> schema;
     Content content;
     uint64_t slots = 0;  // of every pool bound so far: what `content` is sized for
     // Part of the store's key space. A Clear moves the group to a new one:
@@ -810,8 +836,14 @@ class PoolManager {
   void FinishRelease(const std::string& operation, const PeerReleaseResult& result);
   void RetryReleases();
   FetchResult FetchLocal(const std::string& pool_id, const std::vector<std::string>& keys,
+                         const FetchOptions& options, bool allow_store = false);
+  FetchResult FetchPeers(const std::string& pool_id, const std::vector<std::string>& keys,
                          const FetchOptions& options);
-  const Holder* PeerSourceLocked(const std::string& group, const std::string& key);
+  const Holder* PeerSourceLocked(const std::string& group, const std::string& key,
+                                 const std::string& layout);
+  bool PeerShapeLocked(const std::string& group, const std::vector<uint64_t>& units,
+                       const std::string& layout) const;
+  static std::vector<uint64_t> Units(const Pool& pool);
   Pool* FindLocked(const std::string& pool_id);
   static void PushBack(Pool* pool, SlotList* list, uint32_t slot);
   static void PushFront(Pool* pool, SlotList* list, uint32_t slot);
@@ -937,7 +969,7 @@ class PoolManager {
   };
   class CallScope;
   static bool Readable(const Pool& pool, const Slot& slot) {
-    return slot.written <= pool.committed;
+    return !pool.quarantined && slot.writers == 0 && slot.written <= pool.committed;
   }
   static bool Fillable(const Pool& pool, const Slot& slot) {
     return slot.released <= pool.committed && slot.written <= pool.committed;
@@ -945,12 +977,13 @@ class PoolManager {
   bool HasPinnedFreeLocked(const Pool* pool) const;
   Status WaitIdleLocked(std::unique_lock<std::mutex>& lock, const std::string& pool_id,
                         const char* operation);
-  // Waits without the lock and leaves any replacement under this id untouched.
+  // Waits, without the lock, for the pool's copies to finish. Destroys nothing
+  // if the pool was detached or replaced under its id in the meantime.
   Status DestroyLocked(std::unique_lock<std::mutex>& lock, Pool* pool);
   // Take a part's memory out of the backing store, then unmap it if adopted
   // or free it if allocated. Without the lock: the store may make this wait
   // for its calls in flight.
-  void ReleasePart(const Part& part);
+  Status ReleasePart(Part& part);
   // Whether a slot of `src` can be copied into `dst`: the same parts, each
   // with the same regions.
   static bool SameShape(const Pool& src, const Pool& dst);
@@ -990,6 +1023,8 @@ class PoolManager {
   // A grant prefers evicting cold content to handing out a slot whose owner's
   // writes have not landed (UMBP_L1_GRANT_SETTLED_FIRST, default on).
   bool settled_first_ = true;
+  // Pools are each other's fetch sources (UMBP_L1_PEER_SOURCE, default on).
+  bool peer_source_ = true;
   const std::string incarnation_;
   uint64_t next_read_ = 0;
   std::vector<std::shared_ptr<PeerApi>> peers_;
@@ -1003,8 +1038,6 @@ class PoolManager {
   bool stop_releases_ = false;
   std::thread release_thread_;
 
-  // Pools are each other's fetch sources (UMBP_L1_PEER_SOURCE, default on).
-  bool peer_source_ = true;
   mutable std::mutex mutex_;
   std::condition_variable idle_;
   std::unordered_map<std::string, std::unique_ptr<Pool>> pools_;

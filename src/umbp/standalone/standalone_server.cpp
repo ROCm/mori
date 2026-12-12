@@ -65,6 +65,7 @@
 #include "umbp/distributed/metrics/prometheus_metric_sink.h"
 #include "umbp/distributed/tier_proto.h"
 #include "umbp/distributed/transfer/hbm_copy_engine.h"
+#include "umbp/l1/l1_fabric.h"
 #include "umbp/l1/l1_service.h"
 #include "umbp/sim/sim.h"
 #include "umbp/standalone/external_kv_identity_client.h"
@@ -552,11 +553,40 @@ class EngineL1MemoryApi final : public l1::MemoryApi {
 };
 
 std::shared_ptr<l1::MemoryApi> MakeL1MemoryApi() {
+  const char* kind = std::getenv("UMBP_L1_MEMORY_KIND");
+  if (kind != nullptr && kind[0] != '\0' && std::strcmp(kind, "hip_ipc") != 0) {
+    if (std::strcmp(kind, "hip_fabric") != 0)
+      throw std::invalid_argument("UMBP_L1_MEMORY_KIND must be hip_ipc or hip_fabric");
+    const char* kernel = std::getenv("UMBP_FABRIC_KERNEL_PATH");
+    MORI_UMBP_INFO("[StandaloneServer] L1 fetch copies use native FABRIC");
+    // Keep tracked completion and direct FABRIC copies: the gather wrapper
+    // only implements the HIP IPC path and must not wrap this backend.
+    return l1::MakeFabricMemoryApi(kernel != nullptr ? kernel : "");
+  }
   std::shared_ptr<l1::MemoryApi> api = l1::MakeHipMemoryApi();
   const char* raw = std::getenv("UMBP_L1_GATHER_COPY");
   if (raw != nullptr && std::strcmp(raw, "0") == 0) return api;
   MORI_UMBP_INFO("[StandaloneServer] L1 fetch copies go through the HBM copy engine (gather)");
   return std::make_shared<EngineL1MemoryApi>(std::move(api));
+}
+
+std::vector<std::shared_ptr<l1::PeerApi>> L1PeersFromEnv() {
+  std::vector<std::shared_ptr<l1::PeerApi>> peers;
+  const char* raw = std::getenv("UMBP_L1_PEERS");
+  const std::string addresses = raw != nullptr ? raw : "";
+  size_t start = 0;
+  while (start < addresses.size()) {
+    const size_t end = addresses.find(',', start);
+    const std::string entry = addresses.substr(start, end - start);
+    const size_t first = entry.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos) {
+      peers.push_back(
+          l1::MakeL1Peer(entry.substr(first, entry.find_last_not_of(" \t\r\n") - first + 1)));
+    }
+    if (end == std::string::npos) break;
+    start = end + 1;
+  }
+  return peers;
 }
 
 bool EnvSwitchOn(const char* name) {
@@ -640,7 +670,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     // first, since its handlers call the L1 pools; then the pools, which give
     // their memory back to the store through client_mu_ while it still exists.
     server_.reset();
+    l1_peer_server_.reset();
     l1_service_.reset();
+    l1_peer_service_.reset();
     l1_manager_.reset();
   }
 
@@ -659,6 +691,19 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     unlink(grpc_path.c_str());
     unlink(fd_socket_path_.c_str());
 
+    // Build one manager for the local engine and remote L1 control service.
+    // Neither memory API initializes a GPU before an engine attaches a pool.
+    try {
+      auto api = MakeL1MemoryApi();
+      l1_fabric_ = api->SupportsFabric();
+      l1_manager_ = std::make_shared<l1::PoolManager>(std::move(api));
+      l1_manager_->ConfigurePeers(L1PeersFromEnv());
+      PutStoreUnderL1Pools();
+    } catch (const std::exception& exc) {
+      MORI_UMBP_ERROR("[StandaloneServer] cannot configure L1 pools: {}", exc.what());
+      return false;
+    }
+
     if (!StartFdListener()) return false;
 
     grpc::ServerBuilder builder;
@@ -669,10 +714,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     int selected_port = 0;
     builder.AddListeningPort(address_, grpc::InsecureServerCredentials(), &selected_port);
     builder.RegisterService(this);
-    // L1 block pools ride the same socket. Registering costs nothing: no GPU
-    // context or memory exists until an engine attaches a pool.
-    l1_manager_ = std::make_shared<l1::PoolManager>(MakeL1MemoryApi());
-    PutStoreUnderL1Pools();
+    // Local workers retain the existing UNIX socket and standalone API.
     l1_service_ = l1::MakeL1PoolService(l1_manager_);
     builder.RegisterService(l1_service_.get());
     mode_t old_umask = umask(0077);
@@ -685,6 +727,24 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     }
 
     chmod(grpc_path.c_str(), 0600);
+    if (const char* peer_address = std::getenv("UMBP_L1_PEER_ADDRESS");
+        peer_address != nullptr && peer_address[0] != '\0') {
+      // Export only L1 control RPCs over TCP. Both services refer to the same
+      // pools, backing store and incarnation; there is no second pool manager.
+      grpc::ServerBuilder peer_builder;
+      ApplyGrpcLimits(&peer_builder);
+      l1_peer_service_ = l1::MakeL1PoolService(l1_manager_);
+      peer_builder.RegisterService(l1_peer_service_.get());
+      int peer_port = 0;
+      peer_builder.AddListeningPort(peer_address, grpc::InsecureServerCredentials(), &peer_port);
+      l1_peer_server_ = peer_builder.BuildAndStart();
+      if (!l1_peer_server_ || peer_port == 0) {
+        MORI_UMBP_ERROR("[StandaloneServer] failed to start L1 peer server on {}", peer_address);
+        Shutdown();
+        return false;
+      }
+      MORI_UMBP_INFO("[StandaloneServer] L1 peer control listening on {}", peer_address);
+    }
     MORI_UMBP_INFO("[StandaloneServer] listening grpc={} fd_socket={}", address_, fd_socket_path_);
     if (concurrent_backend_) {
       MORI_UMBP_INFO(
@@ -704,6 +764,8 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     if (server_) server_->Wait();
   }
 
+  bool RetainsResources() const { return retain_resources_; }
+
   void Shutdown() {
     bool expected = false;
     if (!shutdown_.compare_exchange_strong(expected, true)) return;
@@ -713,8 +775,17 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
     // round numbers would otherwise take its last, most-settled window of
     // measurements with it.
     key_handle_stats_.Report();
-    if (server_) {
-      server_->Shutdown(std::chrono::system_clock::now() + ShutdownDeadline());
+    const auto deadline = std::chrono::system_clock::now() + ShutdownDeadline();
+    if (l1_peer_server_) l1_peer_server_->Shutdown(deadline);
+    if (server_) server_->Shutdown(deadline);
+    // The pools stop writing evicted content to the store before it closes.
+    if (l1_manager_) l1_manager_->StopBackingStore();
+    if (l1_manager_ && l1_manager_->HasPendingCopies()) {
+      retain_resources_ = true;
+      MORI_UMBP_ERROR(
+          "[StandaloneServer] L1 copies have not drained; retaining pools, store client and "
+          "all mappings until process exit");
+      return;
     }
     UnregisterAllExternalIdentities();
     // The pools stop writing evicted content to the store before it closes.
@@ -1274,9 +1345,13 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   class L1Store final : public l1::BackingStore {
    public:
     explicit L1Store(Impl* server)
-        : server_(server), inner_(MakeL1BackingStore(server->client_.get())) {}
+        : server_(server),
+          inner_(MakeL1BackingStore(server->client_.get(), mori::io::MemoryLocationType::GPU,
+                                    server->l1_fabric_ ? MemoryRegistration::kPinned
+                                                       : MemoryRegistration::kLocalCopyOnly)) {}
 
-    bool AddMemory(void* base, uint64_t bytes, int device, std::string* error) override {
+    bool AddMemory(void* base, uint64_t bytes, int device, std::string* error,
+                   const l1::ExternalMemory* external = nullptr) override {
       Stage stage(this, kRegister);
       std::unique_lock<std::shared_mutex> lock(server_->client_mu_);
       stage.Entered();
@@ -1284,7 +1359,7 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
         *error = "the server is shutting down";
         return false;
       }
-      return inner_->AddMemory(base, bytes, device, error);
+      return inner_->AddMemory(base, bytes, device, error, external);
     }
     void RemoveMemory(void* base) override {
       Stage stage(this, kRegister);
@@ -2147,7 +2222,11 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
   // until the server is destroyed.
   std::shared_ptr<l1::PoolManager> l1_manager_;
   std::unique_ptr<grpc::Service> l1_service_;
+  std::unique_ptr<grpc::Service> l1_peer_service_;
   std::unique_ptr<grpc::Server> server_;
+  std::unique_ptr<grpc::Server> l1_peer_server_;
+  bool l1_fabric_ = false;
+  bool retain_resources_ = false;
   std::atomic<bool> shutdown_{false};
 
   // Data operations acquire client_mu_ before memory_mu_ and keep the client
@@ -2280,7 +2359,15 @@ StandaloneServer::StandaloneServer(UMBPConfig config, std::string address)
   impl_ = std::make_unique<Impl>(config_, address_);
 }
 
-StandaloneServer::~StandaloneServer() { Shutdown(); }
+StandaloneServer::~StandaloneServer() {
+  Shutdown();
+  if (impl_ && impl_->RetainsResources()) {
+    // L1Store borrows Impl and the backend borrows the metrics sink. Preserve
+    // the complete owner graph while a remote device may still touch memory.
+    (void)impl_.release();
+    (void)metric_sink_.release();
+  }
+}
 
 bool StandaloneServer::Start() { return impl_->Start(); }
 

@@ -1074,7 +1074,8 @@ TEST_F(L1PartsTest, DetachReleasesEveryPart) {
 // decides what it refuses, drops and how much it holds.
 class FakeStore final : public BackingStore {
  public:
-  bool AddMemory(void* base, uint64_t bytes, int device, std::string* error) override {
+  bool AddMemory(void* base, uint64_t bytes, int device, std::string* error,
+                 const ExternalMemory* = nullptr) override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (refuse_memory) {
       *error = "injected";
@@ -1094,6 +1095,7 @@ class FakeStore final : public BackingStore {
     if (on_call) on_call();
     std::lock_guard<std::mutex> lock(mutex_);
     ++write_calls;
+    if (unknown_write) throw BackingStoreCompletionUnknown("");
     largest_write = std::max(largest_write, blocks.size());
     std::vector<bool> stored(blocks.size(), false);
     for (size_t i = 0; i < blocks.size(); ++i) {
@@ -1125,6 +1127,7 @@ class FakeStore final : public BackingStore {
     if (on_read) on_read();
     std::lock_guard<std::mutex> lock(mutex_);
     ++read_calls;
+    if (unknown_read) throw BackingStoreCompletionUnknown("");
     std::vector<bool> filled(blocks.size(), false);
     for (size_t i = 0; i < blocks.size(); ++i) {
       const Block& block = blocks[i];
@@ -1218,10 +1221,12 @@ class FakeStore final : public BackingStore {
   size_t largest_write = 0;
   size_t fragments_of_last_block = 0;
   size_t capacity = 0;  // objects; 0: no bound
+  bool unknown_write = false;
+  bool unknown_read = false;
   bool refuse_memory = false;
   bool refuse_writes = false;
-  std::function<void()> on_call;       // on entry to Write, Read and Contains
-  std::function<void()> on_read;       // on entry to Read
+  std::function<void()> on_call;  // on entry to Write, Read and Contains
+  std::function<void()> on_read;
   std::function<void()> after_lookup;  // once Contains has its answer
 
  private:
@@ -1329,6 +1334,49 @@ class L1StoreTest : public L1PoolTest {
   std::shared_ptr<FakeStore> store;
   bool release_held = true;  // UMBP_L1_STORE_EVICT_HELD
 };
+
+TEST_F(L1StoreTest, UnknownStoreReadRetainsDestinationAndRegistration) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  EvictAll(0);
+  const auto slots = manager->Allocate("p1", 1).slots;
+  ASSERT_EQ(slots.size(), 1u);
+  store->unknown_read = true;
+  FetchOptions options;
+  options.dst_slots = slots;
+  const auto result = manager->Fetch("p1", {"a"}, options);
+  EXPECT_FALSE(result.status.ok);
+  EXPECT_TRUE(result.completion_unknown);
+  EXPECT_TRUE(result.slots.empty());
+  EXPECT_TRUE(manager->HasPendingCopies());
+  EXPECT_FALSE(manager->Apply("p1", {{OpKind::kRelease, slots[0], ""}}).ok);
+  EXPECT_FALSE(manager->Detach("p1").ok);
+  EXPECT_EQ(store->removes, 0);
+}
+
+TEST_F(L1StoreTest, UnknownEvictionWriteRetainsSourceAndRegistration) {
+  Bring();
+  Cache(0, {"a"}, 1);
+  store->unknown_write = true;
+  const auto result = manager->Allocate("p0", kSlots);
+  EXPECT_FALSE(result.status.ok);
+  EXPECT_TRUE(result.slots.empty());
+  EXPECT_TRUE(manager->HasPendingCopies());
+  EXPECT_FALSE(manager->Allocate("p0", 1).status.ok);
+  EXPECT_FALSE(manager->Detach("p0").ok);
+  EXPECT_EQ(store->removes, 0);
+}
+
+TEST_F(L1StoreTest, UnknownPublishWriteQuarantinesWithoutStoppingTheWorker) {
+  BringWriteThrough();
+  store->unknown_write = true;
+  const uint32_t slot = PublishHeld(0, "a", 1);
+  ASSERT_TRUE(Eventually([&] { return !manager->Apply("p0", {{OpKind::kHold, slot, ""}}).ok; }));
+  EXPECT_TRUE(manager->HasPendingCopies());
+  EXPECT_FALSE(manager->Detach("p0").ok);
+  manager->StopBackingStore();
+  EXPECT_EQ(store->removes, 0);
+}
 
 TEST_F(L1StoreTest, ContentAnEngineJustComputedIsNotWrittenToTheStore) {
   Bring();
@@ -2966,9 +3014,9 @@ TEST(L1ServiceTest, RoundTripsOverAUnixSocket) {
     }
     AllocateResult shard = client.Allocate("r0", 1, 1);
     ASSERT_TRUE(client.Apply("r0", {Op{OpKind::kPublish, shard.slots[0], "s"}}, 700).ok);
-    ASSERT_TRUE(client.Commit("r0", 700, 0).ok);
+    ASSERT_TRUE(client.Commit("r0", 700, 0, 120000).ok);
     EXPECT_TRUE(client.Fetch("r1", {"s"}).slots.empty());
-    ASSERT_TRUE(client.Commit("r0", 700, 1).ok);
+    ASSERT_TRUE(client.Commit("r0", 700, 1, 120000).ok);
     FetchResult both = client.Fetch("r1", {"s"});
     EXPECT_EQ(both.slots.size(), 1u);
     EXPECT_EQ(both.copied_bytes, 2 * (kUnitA + kUnitB));
@@ -2977,6 +3025,104 @@ TEST(L1ServiceTest, RoundTripsOverAUnixSocket) {
     EXPECT_EQ(stats[1].parts, 2u);
   }
   unlink(path.c_str());
+}
+
+// Canonical slots retain each region's semantic identity across unequal PP/DP
+// partitions. Equal-sized fields deliberately contain different bytes.
+TEST(L1NamedLayout, RepartitionsEveryRegionThroughLocalHbmAndBackingStore) {
+  for (bool dram : {false, true}) {
+    for (uint32_t source_parts : {1u, 4u}) {
+      const uint32_t destination_parts = source_parts == 1 ? 4 : 1;
+      auto api = std::make_shared<RecordingApi>();
+      auto store = std::make_shared<FakeStore>();
+      PoolManager manager(api);
+      manager.SetPeerSource(!dram);
+      if (dram) manager.SetBackingStore(store);
+      std::vector<Layout> src(source_parts), dst(destination_parts);
+      const auto bring = [&](const std::string& id, int device_start, std::vector<Layout>& layouts,
+                             bool reverse) {
+        for (uint32_t i = 0; i < 14; ++i) {
+          const uint32_t logical = reverse ? 13 - i : i;
+          // Unequal 4/4/4/2 split, including a separately named draft field.
+          const uint32_t p = layouts.size() == 1 ? 0 : i / 4;
+          Layout& layout = layouts[p];
+          layout.num_slots = kSlots;
+          const uint64_t offset =
+              layout.regions.empty()
+                  ? 16
+                  : layout.regions.back().offset + kSlots * layout.regions.back().unit_bytes + 16;
+          layout.regions.push_back(
+              {offset, 4 * (1 + logical % 3), "region-" + std::to_string(logical)});
+        }
+        for (uint32_t p = layouts.size(); p-- > 0;) {
+          ASSERT_TRUE(manager
+                          .Attach(id, "canonical", device_start + p, 4096, {},
+                                  {p, static_cast<uint32_t>(layouts.size())})
+                          .status.ok);
+          auto status = manager.BindLayout(id, layouts[p], p);
+          ASSERT_TRUE(status.ok) << status.error;
+          std::memset(api->bases[device_start + p], 0xED, 4096);
+        }
+        ASSERT_EQ(manager.Open(id).num_slots, kSlots);
+      };
+      bring("src", 0, src, false);
+      bring("dst", 10, dst, true);
+      const auto slot = manager.Allocate("src", 1).slots.at(0);
+      for (uint32_t p = 0; p < src.size(); ++p)
+        for (const auto& r : src[p].regions)
+          std::memset(api->bases[p] + r.offset + slot * r.unit_bytes,
+                      1 + std::stoi(r.identity.substr(7)), r.unit_bytes);
+      ASSERT_TRUE(manager.Apply("src", {{OpKind::kPublish, slot, "key"}}, 100).ok);
+      for (uint32_t p = 0; p + 1 < src.size(); ++p) ASSERT_TRUE(manager.Commit("src", 100, p).ok);
+      FetchOptions probe;
+      probe.probe_only = true;
+      EXPECT_EQ(manager.Fetch("dst", {"key"}, probe).available, 0u);
+      ASSERT_TRUE(manager.Commit("src", 100, src.size() - 1).ok);
+      if (dram) {
+        ASSERT_TRUE(manager.Apply("src", {{OpKind::kRelease, slot, ""}}).ok);
+        ASSERT_EQ(manager.Allocate("src", kSlots).slots.size(), kSlots);
+        ASSERT_EQ(store->Objects(), 1u);
+        ASSERT_TRUE(manager.Detach("src").ok);  // No source HBM remains.
+      }
+      const auto got = manager.Fetch("dst", {"key", "missing"});
+      ASSERT_TRUE(got.status.ok) << got.status.error;
+      ASSERT_EQ(got.slots.size(), 1u);
+      uint64_t bytes = 0;
+      for (uint32_t p = 0; p < dst.size(); ++p) {
+        std::vector<uint8_t> expected(4096, 0xED);
+        for (const auto& r : dst[p].regions) {
+          std::memset(expected.data() + r.offset + got.slots[0] * r.unit_bytes,
+                      1 + std::stoi(r.identity.substr(7)), r.unit_bytes);
+          bytes += r.unit_bytes;
+        }
+        EXPECT_EQ(std::memcmp(api->bases[10 + p], expected.data(), expected.size()), 0);
+      }
+      EXPECT_EQ(got.copied_bytes, bytes);
+      ASSERT_TRUE(manager.Detach("dst").ok);
+      if (!dram) ASSERT_TRUE(manager.Detach("src").ok);
+      EXPECT_TRUE(manager.Stats().empty());
+    }
+  }
+}
+
+TEST(L1NamedLayout, RejectsMissingDuplicateMixedAndMismatchedFieldsBeforeOpening) {
+  auto api = std::make_shared<RecordingApi>();
+  PoolManager manager(api);
+  ASSERT_TRUE(manager.Attach("dp", "g", 0, 512).status.ok);
+  ASSERT_TRUE(manager.BindLayout("dp", {8, {{0, 4, "K"}, {64, 4, "V"}}}).ok);
+  ASSERT_TRUE(manager.Attach("pp", "g", 1, 512, {}, {0, 2}).status.ok);
+  ASSERT_TRUE(manager.Attach("pp", "g", 2, 512, {}, {1, 2}).status.ok);
+  ASSERT_TRUE(manager.BindLayout("pp", {8, {{0, 4, "K"}}}, 0).ok);
+  EXPECT_FALSE(manager.BindLayout("pp", {8, {{0, 4, "K"}}}, 1).ok);
+  EXPECT_FALSE(manager.BindLayout("pp", {8, {{0, 4, ""}}}, 1).ok);
+  EXPECT_FALSE(manager.BindLayout("pp", {8, {{0, 8, "V"}}}, 1).ok);
+  EXPECT_FALSE(manager.BindLayout("pp", {8, {{0, 4, "other"}}}, 1).ok);
+  EXPECT_FALSE(manager.Open("pp").status.ok);
+  ASSERT_TRUE(manager.BindLayout("pp", {8, {{0, 4, "V"}}}, 1).ok);
+  ASSERT_TRUE(manager.Open("pp").status.ok);
+  // A failed rebind preserves the complete usable schema and slot table.
+  EXPECT_FALSE(manager.BindLayout("pp", {8, {{0, 4, "missing"}}}, 1).ok);
+  EXPECT_TRUE(manager.Open("pp").status.ok);
 }
 
 }  // namespace
