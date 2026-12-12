@@ -74,6 +74,7 @@ class EpDispatchPlan(_EpDispatchJitPlan):
     __doc__ = _EpDispatchJitPlan.__doc__
 
     def __init__(self, **kwargs):
+        _check_lsa_covers_world("ep_dispatch", kwargs)
         self._staging = None
         super().__init__(**kwargs)
         self._fallback_staging = None
@@ -205,7 +206,36 @@ def _caller_stacklevel() -> int:
     return level
 
 
-EpCombinePlan = make_plan("ep_combine")
+_EpCombineJitPlan = make_plan("ep_combine")
+
+
+class EpCombinePlan(_EpCombineJitPlan):
+    __doc__ = _EpCombineJitPlan.__doc__
+
+    def __init__(self, **kwargs):
+        _check_lsa_covers_world("ep_combine", kwargs)
+        super().__init__(**kwargs)
+
+
+def _check_lsa_covers_world(kernel: str, kwargs: dict) -> None:
+    """Refuse a cco window whose flat VA (the LSA team) misses a rank of the plan."""
+    handle = int(getattr(kwargs.get("arena"), "handle", 0) or 0)
+    world = kwargs.get("world_size", kwargs.get("worldSize"))
+    if not handle or world is None:
+        return
+    from mori.cco.communicator import communicator_of_window
+
+    comm = communicator_of_window(handle)
+    if comm is None:
+        return
+    world, lsa = int(world), comm.lsa_size
+    if lsa < world:
+        raise ValueError(
+            f"{kernel}: the window maps only the {lsa} ranks of this rank's LSA team, "
+            f"not all {world}; ranks on other hosts join it only on a ready UALink vPOD, "
+            "else use the internode path"
+        )
+
 
 # The local kernels (local_expert_count, the StdMoE converts), made on first use so
 # a library built without them still serves dispatch and combine.

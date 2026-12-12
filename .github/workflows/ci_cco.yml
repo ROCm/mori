@@ -131,7 +131,8 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             timeout 120 python -m pytest -v \
               tests/python/ops/dispatch_combine_v2/test_internode_regions.py \
-              tests/python/ops/dispatch_combine_v2/test_active_qp_config.py"
+              tests/python/ops/dispatch_combine_v2/test_active_qp_config.py \
+              tests/python/ops/dispatch_combine_v2/test_ep_plans_lsa.py"
 
       - name: Check arch detection, tuning tables and AsyncLL options
         if: contains(fromJSON(inputs.groups), 'epv2')

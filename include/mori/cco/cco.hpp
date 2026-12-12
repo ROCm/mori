@@ -1053,6 +1053,10 @@ int ccoCommCreate(const ccoUniqueId& uniqueId, int nRanks, int rank, size_t perR
 // call on it after this.
 int ccoCommDestroy(ccoComm* comm);
 
+// Size of this rank's LSA team: the ranks whose windows it reaches through the flat VA.
+// Not collective. -1 for a null comm.
+int ccoCommLsaSize(const ccoComm* comm);
+
 // ── Phase 1.5 (optional): VMM allocation + P2P flat-space mapping ──
 int ccoMemAlloc(ccoComm* comm, size_t size, void** ptr);
 int ccoMemFree(ccoComm* comm, void* ptr);
