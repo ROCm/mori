@@ -132,6 +132,9 @@ class EpDispatchRoutingHandle:
     total_recv_token_num: torch.Tensor
     disp_tok_id_to_src_tok_id_local: torch.Tensor
     cur_rank_num_token: int = 0
+    # The op's fault mask when this routing was computed (None = not recorded).
+    # Replay refuses once a peer outside it has been masked.
+    peer_fault_mask: "torch.Tensor | None" = None
 
     def tensors(self):
         return (
@@ -803,9 +806,14 @@ class EpDispatchCombineOp:
             )
         if return_routing:
             routing = self._alloc_routing_handle()
+            if getattr(self, "_peer_wait_timeout_ms", 0):
+                # Queued ahead of the launch, so a peer this dispatch masks is
+                # not in it.
+                routing.peer_fault_mask = self._query_mask()
 
         num_tokens = int(input.size(0))
         if is_replay:
+            self._refuse_stale_replay(routing)
             replay_n = self._routing_source_token_count(routing)
             if num_tokens != replay_n:
                 raise ValueError(
@@ -1766,6 +1774,89 @@ class EpDispatchCombineOp:
 
     def reset(self):
         self._reset_func(self._handle, _current_stream())
+
+    # ------------------------------------------------------------------
+    # Fault tolerance (IntraNode / IntraNodeLL kernels)
+    # ------------------------------------------------------------------
+    def set_peer_wait_timeout(self, timeout_ms: int) -> None:
+        """Bound every wait on a peer rank in dispatch and combine.
+
+        A wait that exceeds ``timeout_ms`` gives up and marks that peer in the
+        fault mask. Waits on a masked peer return at once and tokens routed to
+        it are dropped. ``0`` restores the default of waiting forever.
+
+        A replay dispatch is refused if a peer has been masked since its
+        routing handle was made, since the cached routing still sends to that
+        peer. A handle made with the peer already masked replays as usual.
+
+        The mask is this rank's own verdict: the peer is not told, and a peer
+        that was only late keeps stepping against ranks that stopped counting
+        its tokens. So once any rank has a bit set (``any_peer_masked``), the
+        outputs of that step and of every later one are invalid on every rank,
+        the late one included, until all of them have called ``recover``. The
+        caller has to carry that verdict between ranks itself; nothing here can,
+        since a collective would wait on the rank that is gone.
+
+        Choose a timeout longer than the longest legitimate skew between ranks,
+        including first-use JIT compiles and warm-up. Under a framework with its
+        own hang detection that restarts the whole world, either set it above
+        that framework's step timeout, so the framework acts first, or check
+        ``any_peer_masked`` after every step.
+        """
+        mori_cpp.set_peer_wait_timeout_ms(self._handle, int(timeout_ms))
+        self._peer_wait_timeout_ms = int(timeout_ms)
+
+    def query_mask_buffer(self, mask: torch.Tensor) -> None:
+        """Copy the fault mask into ``mask``: int32, ``world_size`` long, on
+        this device. ``1`` marks a masked rank."""
+        assert mask.dtype == torch.int32 and mask.numel() == self.config.world_size
+        mori_cpp.launch_query_peer_fault_mask(
+            self._handle, mask.data_ptr(), _current_stream()
+        )
+
+    def _query_mask(self) -> torch.Tensor:
+        mask = torch.empty(self.config.world_size, dtype=torch.int32, device="cuda")
+        self.query_mask_buffer(mask)
+        return mask
+
+    def any_peer_masked(self) -> bool:
+        """Whether this rank has masked any peer. Waits for the stream.
+
+        True on any one rank means every rank has to stop and ``recover``; see
+        ``set_peer_wait_timeout``."""
+        return bool(self._query_mask().any().item())
+
+    def _refuse_stale_replay(self, routing) -> None:
+        # A replay sends along the handle's cached map and combine follows it.
+        # That is right for peers already masked when the map was made, whose
+        # slots it dropped, and wrong for one masked since.
+        if not getattr(self, "_peer_wait_timeout_ms", 0):
+            return
+        masked = self._query_mask() != 0
+        if routing.peer_fault_mask is not None:
+            masked = masked & (routing.peer_fault_mask == 0)
+        if masked.any().item():
+            raise RuntimeError(
+                "replay dispatch refused: a peer has been masked since this handle "
+                "was made, and its cached routing still sends to it"
+            )
+
+    def update_mask_buffer(self, rank: int, masked: bool = True) -> None:
+        mori_cpp.launch_update_peer_fault_mask(
+            self._handle, int(rank), bool(masked), _current_stream()
+        )
+
+    def clean_mask_buffer(self) -> None:
+        mori_cpp.launch_clean_peer_fault_mask(self._handle, _current_stream())
+
+    def recover(self) -> None:
+        """Reset this rank's dispatch/combine handshake state after a fault.
+
+        Every live rank must call this with no dispatch or combine in flight,
+        before any of them resumes. The fault mask is left as it is, as it is
+        by ``reset``.
+        """
+        mori_cpp.launch_fault_recovery(self._handle, _current_stream())
 
     def _allgather_with_token_num_padding(self, input, max_token_num):
         shape = list(input.shape)

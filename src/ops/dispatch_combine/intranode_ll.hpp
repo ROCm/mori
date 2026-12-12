@@ -170,6 +170,7 @@ __device__ inline void ComputeTokenRoute(EpDispatchCombineArgs<T>& args, int tok
   if (laneId < topK) {
     index_t expertId = args.tokenIndices[tokenId * topK + laneId];
     warpTargetPe = (expertId >= 0) ? (expertId / config.numExpertPerRank) : -1;
+    if (warpTargetPe >= 0 && PeerMasked(args, warpTargetPe)) warpTargetPe = -1;
   }
 
   // PE dedup via readlane — each PE lane scans all expert slots
@@ -432,7 +433,7 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
 
       index_t tokenSignal = core::AtomicLoadRelaxed(args.destPeTokenCounter + pe) + 1;
       index_t* signalSlot = args.recvTokenNumMemObj->template GetAs<index_t*>(pe) + warpRank;
-      shmem::ShmemInt32WaitUntilEquals(signalSlot, 0);
+      WaitForPeer(args, pe, [&]() { return core::AtomicLoadRelaxedSystem(signalSlot) == 0; });
       core::AtomicStoreRelaxedSystem(signalSlot, tokenSignal);
     }
   }
@@ -442,7 +443,12 @@ __device__ void EpDispatchIntraNodeLLKernel_body(EpDispatchCombineArgs<T> args) 
   if (globalWarpIdEpi == 0) {
     for (int pe = laneId; pe < numRanks; pe += warpSize) {
       index_t* signalSlot = recvTokenNums + pe;
-      index_t recvCount = shmem::ShmemInt32WaitUntilGreaterThan(signalSlot, 0) - 1;
+      index_t recvSignal = 0;
+      const bool received = WaitForPeer(args, pe, [&]() {
+        recvSignal = core::AtomicLoadRelaxedSystem(signalSlot);
+        return recvSignal > 0;
+      });
+      index_t recvCount = received ? recvSignal - 1 : 0;
       core::AtomicStoreRelaxedSystem(signalSlot, 0);
       atomicAdd(args.totalRecvTokenNum, recvCount);
 

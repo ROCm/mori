@@ -370,6 +370,13 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             python -m pytest tests/python/ops/dispatch_combine_v2/test_dispatch_combine_v2_intranode.py -v"
 
+      - name: Run ops-v2 fault tolerance test (EP8, 8 ranks)
+        if: contains(fromJSON(inputs.groups), 'epv2')
+        run: |
+          $CT exec $CONTAINER bash -c "\
+            cd $GITHUB_WORKSPACE && \
+            timeout 300 python -m pytest tests/python/ops/dispatch_combine_v2/test_fault_tolerance.py -v"
+
       - name: Run ops-v2 HIP backend (EP8, 8 ranks)
         if: contains(fromJSON(inputs.groups), 'epv2')
         run: |

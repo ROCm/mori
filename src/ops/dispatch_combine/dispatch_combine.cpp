@@ -520,6 +520,9 @@ void EpDispatchCombineHandle::InitializeBarrier() {
                                              (1 + config.numQpPerPe) * sizeof(uint64_t));
   }
   crossDeviceBarrierMemObj = MallocSymm(crossDeviceBarrierSize, hipDeviceMallocUncached);
+  crossDeviceBarrierBytes = crossDeviceBarrierSize;
+  HIP_RUNTIME_CHECK(hipMalloc(&peerFaultMask, barrierSize));
+  HIP_RUNTIME_CHECK(hipMemset(peerFaultMask, 0, barrierSize));
 
   size_t interNodeChunkFlagSize = static_cast<size_t>(config.worldSize) / config.gpuPerNode *
                                   config.MaxNumTokensToSendPerRank() * sizeof(uint64_t);
@@ -536,6 +539,7 @@ void EpDispatchCombineHandle::FinalizeBarrier() {
   HIP_RUNTIME_CHECK(hipFree(dispatchGridBarrier));
   HIP_RUNTIME_CHECK(hipFree(combineGridBarrier));
   HIP_RUNTIME_CHECK(hipFree(crossDeviceBarrierFlag));
+  HIP_RUNTIME_CHECK(hipFree(peerFaultMask));
   HIP_RUNTIME_CHECK(hipFree(interNodeChunkFlagCombine));
   HIP_RUNTIME_CHECK(hipFree(interNodeBlocksBarrier));
   FreeSymmByLocalPtr(crossDeviceBarrierMemObj->localPtr);
@@ -543,6 +547,61 @@ void EpDispatchCombineHandle::FinalizeBarrier() {
 }
 
 void EpDispatchCombineHandle::LaunchReset(hipStream_t stream) {}
+
+static void RequireIntraNodeFaultTolerance(const EpDispatchCombineConfig& config) {
+  if (config.kernelType != KernelType::IntraNode && config.kernelType != KernelType::IntraNodeLL) {
+    throw std::runtime_error(
+        "EpDispatchCombine fault tolerance supports only the IntraNode and IntraNodeLL kernels");
+  }
+}
+
+uint64_t WallClockRateKhz() {
+  int device = 0;
+  int rateKhz = 0;
+  HIP_RUNTIME_CHECK(hipGetDevice(&device));
+  HIP_RUNTIME_CHECK(hipDeviceGetAttribute(&rateKhz, hipDeviceAttributeWallClockRate, device));
+  if (rateKhz <= 0) throw std::runtime_error("device reports no wall clock rate");
+  return static_cast<uint64_t>(rateKhz);
+}
+
+void EpDispatchCombineHandle::SetPeerWaitTimeoutMs(uint64_t timeoutMs) {
+  RequireIntraNodeFaultTolerance(config);
+  peerWaitTimeoutTicks = timeoutMs == 0 ? 0 : timeoutMs * WallClockRateKhz();
+}
+
+void EpDispatchCombineHandle::LaunchQueryPeerFaultMask(uint32_t* dst, hipStream_t stream) {
+  HIP_RUNTIME_CHECK(hipMemcpyAsync(dst, peerFaultMask, config.worldSize * sizeof(uint32_t),
+                                   hipMemcpyDeviceToDevice, stream));
+}
+
+void EpDispatchCombineHandle::LaunchUpdatePeerFaultMask(int rank, bool masked, hipStream_t stream) {
+  if (rank < 0 || rank >= config.worldSize) throw std::out_of_range("rank out of range");
+  HIP_RUNTIME_CHECK(hipMemsetD32Async(peerFaultMask + rank, masked ? 1 : 0, 1, stream));
+}
+
+void EpDispatchCombineHandle::LaunchCleanPeerFaultMask(hipStream_t stream) {
+  HIP_RUNTIME_CHECK(hipMemsetD32Async(peerFaultMask, 0, config.worldSize, stream));
+}
+
+void EpDispatchCombineHandle::LaunchFaultRecovery(hipStream_t stream) {
+  RequireIntraNodeFaultTolerance(config);
+  // A rank that timed out or faulted mid-step leaves these out of step with its peers: the
+  // token-count signals and slot offset peers wrote into this rank, the local counters, and the
+  // barrier epoch every rank advances once per combine.
+  const size_t signalBytes = config.worldSize * sizeof(index_t) * 2 * config.numQpPerPe;
+  HIP_RUNTIME_CHECK(hipMemsetAsync(recvTokenNumMemObj->localPtr, 0, signalBytes, stream));
+  HIP_RUNTIME_CHECK(hipMemsetAsync(dispTokOffsetMemObj->localPtr, 0, sizeof(index_t), stream));
+  HIP_RUNTIME_CHECK(
+      hipMemsetAsync(destPeTokenCounter, 0, config.worldSize * sizeof(index_t), stream));
+  HIP_RUNTIME_CHECK(hipMemsetAsync(totalRecvTokenNum, 0, sizeof(index_t), stream));
+  HIP_RUNTIME_CHECK(hipMemsetD32Async(dispatchGridBarrier, 0, config.worldSize, stream));
+  HIP_RUNTIME_CHECK(hipMemsetD32Async(combineGridBarrier, 0, config.worldSize, stream));
+  HIP_RUNTIME_CHECK(
+      hipMemsetAsync(crossDeviceBarrierMemObj->localPtr, 0, crossDeviceBarrierBytes, stream));
+  HIP_RUNTIME_CHECK(hipMemsetAsync(crossDeviceBarrierFlag, 0, sizeof(uint64_t), stream));
+  HIP_RUNTIME_CHECK(
+      hipMemsetD32Async(reinterpret_cast<uint32_t*>(crossDeviceBarrierFlag), 1, 1, stream));
+}
 
 /* ---------------------------------------------------------------------------------------------- */
 /*                              Args construction for Python launch                               */
@@ -592,6 +651,8 @@ EpDispatchCombineArgsRaw GetEpDispatchCombineArgsRaw(const EpDispatchCombineHand
   args.totalRecvTokenNum = handle.totalRecvTokenNum;
   args.crossDeviceBarrierMemObj = handle.crossDeviceBarrierMemObj;
   args.crossDeviceBarrierFlag = handle.crossDeviceBarrierFlag;
+  args.peerFaultMask = handle.peerFaultMask;
+  args.peerWaitTimeoutTicks = handle.peerWaitTimeoutTicks;
   args.interNodeChunkFlagMemObj = handle.interNodeChunkFlagMemObj;
   args.destNodeTokenCounter = handle.destNodeTokenCounter;
   args.nodeRecvTokenNumMemObj = handle.nodeRecvTokenNumMemObj;
