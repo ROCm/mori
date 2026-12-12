@@ -169,8 +169,26 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             for t in test_sdma_put test_sdma_get test_sdma_put_mt test_sdma_block test_sdma_edge \
                      test_sdma_signal test_sdma_warp_issue test_sdma_put2d \
-                     test_sdma_put2d_shapes test_sdma_wait_broadcast test_sdma_kick; do \
+                     test_sdma_put2d_shapes test_sdma_wait_broadcast test_sdma_kick \
+                     test_sdma_run_packets test_sdma_signal_order; do \
               echo \"=== \$t ===\" && \
+              out=\$(timeout 240 ./build/tests/cpp/cco/\$t 8 2>&1) || { echo \"\$out\"; exit 1; }; \
+              echo \"\$out\"; \
+              case \"\$out\" in *SKIP*) echo \"\$t SKIPped: SDMA is not active\"; exit 1;; esac; \
+            done"
+
+      - name: Run CCO SDMA C++ tests across a 2^32 ring-pointer multiple (8 ranks)
+        if: contains(fromJSON(inputs.groups), 'cco')
+        run: |
+          # Every queue starts 512 B short of 2^32 (anvil.cpp, MORI_SDMA_TEST_START), so each
+          # test's packets cross a 2^32 multiple of the ring pointer. Getting a queue there takes
+          # ~1.5 s, so only these six run (~5 min): run_packets calls every post path once and
+          # the others post in bulk. put_mt alone would take ~4.5 min (184 queues in one process).
+          $CT exec -e MORI_ENABLE_SDMA=1 -e MORI_SDMA_TEST_START=4294966784 $CONTAINER bash -c "\
+            cd $GITHUB_WORKSPACE && \
+            for t in test_sdma_put test_sdma_warp_issue test_sdma_signal test_sdma_put2d \
+                     test_sdma_wait_broadcast test_sdma_run_packets; do \
+              echo \"=== \$t (2^32 - 512) ===\" && \
               out=\$(timeout 240 ./build/tests/cpp/cco/\$t 8 2>&1) || { echo \"\$out\"; exit 1; }; \
               echo \"\$out\"; \
               case \"\$out\" in *SKIP*) echo \"\$t SKIPped: SDMA is not active\"; exit 1;; esac; \

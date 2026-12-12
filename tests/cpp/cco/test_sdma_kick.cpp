@@ -90,6 +90,11 @@ __global__ void SdmaLostDoorbellWaveKernel(ccoWindowDevice* sendWin, ccoWindowDe
   if (threadIdx.x == 0) ticks[p] = __builtin_readsteadycounter() - t0;
 }
 
+// Ring bytes of one signal-less put from one lane (a lone COPY is two halves).
+__global__ void SdmaPutBytesKernel(uint64_t* out) {
+  *out = mori::cco::ccoSdmaGroupBytes<false, false, false>(1);
+}
+
 // 3. Posts in block 0, kicks in block 1.
 __global__ void SdmaKickRaceKernel(ccoWindowDevice* sendWin, ccoWindowDevice* recvWin, size_t count,
                                    int posts, ccoDevComm devComm, uint32_t* done,
@@ -264,6 +269,11 @@ int run_test(int rank, int nranks, const mori::cco::ccoUniqueId& uid) {
     HIP_CHECK(hipMemcpyAsync(hAttempts.data(), attempts, MAX_RANKS * sizeof(unsigned long long),
                              hipMemcpyDeviceToHost, stream));
     HIP_CHECK(hipStreamSynchronize(stream));
+    SdmaPutBytesKernel<<<1, 1, 0, stream>>>(ptrs);
+    uint64_t putBytes = 0;
+    HIP_CHECK(hipMemcpyAsync(&putBytes, ptrs, sizeof(putBytes), hipMemcpyDeviceToHost, stream));
+    HIP_CHECK(hipStreamSynchronize(stream));
+    const uint64_t wantBytes = static_cast<uint64_t>(KICK_POSTS) * putBytes;
     bool ok_race = CheckRecv(rank, nranks, recvBuf, "RACE");
     unsigned long long totalAttempts = 0;
     uint64_t minBytes = ~0ull, maxBytes = 0;
@@ -281,10 +291,9 @@ int run_test(int rank, int nranks, const mori::cco::ccoUniqueId& uid) {
         ok_race = false;
       }
       const uint64_t bytes = committed - before[4 * p];
-      if (bytes != static_cast<uint64_t>(KICK_POSTS) * mori::cco::CCO_SDMA_UNIT) {
+      if (bytes != wantBytes) {
         fprintf(stderr, "[rank %d] RACE bytes peer %d: %lu, want %lu (a kick posts nothing)\n",
-                rank, p, (unsigned long)bytes,
-                (unsigned long)(static_cast<uint64_t>(KICK_POSTS) * mori::cco::CCO_SDMA_UNIT));
+                rank, p, (unsigned long)bytes, (unsigned long)wantBytes);
         ok_race = false;
       }
       minBytes = std::min(minBytes, bytes);
