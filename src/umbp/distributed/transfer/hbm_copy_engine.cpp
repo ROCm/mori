@@ -480,13 +480,21 @@ void WarnNotTakenOnce(int src_device, int dst_device, const std::string& error) 
 std::vector<TransferPlan> TakeHsaPlans(
     std::vector<TransferPlan> plans, const std::function<void*(const void*, size_t, int)>& map_host,
     std::vector<TransferFailure>* failures) {
-  // Keyed by (source device, destination device); -1 is the host.
+  // Keyed by (source device, destination device); -1 is the host.  Kept by the thread
+  // between calls, so that the fragment lists are not grown from empty every time (with
+  // push_back that cost several nanoseconds a fragment); a batch with no plan this call is
+  // skipped.
   struct Batch {
-    std::vector<HsaCopyFragment> fragments;
+    HsaCopyList fragments;
     std::vector<size_t> plan_indices;
     size_t bytes = 0;
   };
-  std::map<std::pair<int, int>, Batch> batches;
+  thread_local std::map<std::pair<int, int>, Batch> batches;
+  for (auto& [devices, batch] : batches) {
+    batch.fragments.Truncate(0);
+    batch.plan_indices.clear();
+    batch.bytes = 0;
+  }
   const bool any_shape = HsaBatchCopyAnyShape();
 
   for (size_t p = 0; p < plans.size(); ++p) {
@@ -499,15 +507,6 @@ std::vector<TransferPlan> TakeHsaPlans(
     const char* src = static_cast<const char*>(plan.src.host_ptr);
     char* dst = static_cast<char*>(plan.dst.host_ptr);
 
-    // The fragments as the copy engine will take them.  A host side is the GPU's
-    // own address of the registered range, as for the gather kernel.  It is the
-    // host address only when ROCr registers host memory as SVM; with
-    // HSA_USE_SVM=0, or a driver without SVM, the host address faults the GPU.
-    // Kept by the thread between calls: growing it from empty with push_back on every call
-    // cost several nanoseconds a fragment.
-    thread_local std::vector<HsaCopyFragment> fragments;
-    fragments.clear();
-    fragments.reserve(plan.sizes.size());
     bool eligible = kind != hipMemcpyHostToHost &&
                     (any_shape ? bytes > 0 : HsaShapeEligible(plan.sizes.size(), bytes));
     if (eligible && kind == hipMemcpyDeviceToDevice) {
@@ -516,10 +515,22 @@ std::vector<TransferPlan> TakeHsaPlans(
       // gather kernel runs on the destination and needs only dst -> src.)
       eligible = src_device >= 0 && dst_device >= 0 && src_device != dst_device &&
                  PeerAccessReady(src_device, dst_device) && PeerAccessReady(dst_device, src_device);
-      for (size_t i = 0; eligible && i < plan.sizes.size(); ++i) {
-        fragments.push_back({src + plan.src_offsets[i], dst + plan.dst_offsets[i], plan.sizes[i]});
+    }
+    if (!eligible) continue;
+
+    // The fragments go straight into the lists that the copy engine reads, those of the
+    // plan's pair of devices.  A host side is the GPU's own address of the registered
+    // range, as for the gather kernel.  It is the host address only when ROCr registers
+    // host memory as SVM; with HSA_USE_SVM=0, or a driver without SVM, the host address
+    // faults the GPU.  A plan with a host side outside a registered range takes its
+    // fragments back out.
+    Batch& batch = batches[std::make_pair(src_device, dst_device)];
+    const size_t before = batch.fragments.size();
+    if (kind == hipMemcpyDeviceToDevice) {
+      for (size_t i = 0; i < plan.sizes.size(); ++i) {
+        batch.fragments.Add(src + plan.src_offsets[i], dst + plan.dst_offsets[i], plan.sizes[i]);
       }
-    } else if (eligible) {
+    } else {
       const bool host_is_src = kind == hipMemcpyHostToDevice;
       const int device_id = DeviceFor(plan);
       for (size_t i = 0; eligible && i < plan.sizes.size(); ++i) {
@@ -528,15 +539,17 @@ std::vector<TransferPlan> TakeHsaPlans(
             device_id >= 0 ? map_host(host_side, plan.sizes[i], device_id) : nullptr;
         eligible = gpu_side != nullptr;
         if (!eligible) break;
-        fragments.push_back(
-            host_is_src ? HsaCopyFragment{gpu_side, dst + plan.dst_offsets[i], plan.sizes[i]}
-                        : HsaCopyFragment{src + plan.src_offsets[i], gpu_side, plan.sizes[i]});
+        if (host_is_src) {
+          batch.fragments.Add(gpu_side, dst + plan.dst_offsets[i], plan.sizes[i]);
+        } else {
+          batch.fragments.Add(src + plan.src_offsets[i], gpu_side, plan.sizes[i]);
+        }
       }
     }
-    if (!eligible) continue;
-
-    Batch& batch = batches[std::make_pair(src_device, dst_device)];
-    batch.fragments.insert(batch.fragments.end(), fragments.begin(), fragments.end());
+    if (!eligible) {
+      batch.fragments.Truncate(before);
+      continue;
+    }
     batch.plan_indices.push_back(p);
     batch.bytes += bytes;
   }
@@ -545,12 +558,26 @@ std::vector<TransferPlan> TakeHsaPlans(
   std::vector<char> settled(plans.size(), 0);
   const bool debug = DebugEnabled();
   for (auto& [devices, batch] : batches) {
+    if (batch.plan_indices.empty()) continue;
     const int src_device = devices.first;
     const int dst_device = devices.second;
     const auto started = std::chrono::steady_clock::now();
     std::string error;
-    switch (HsaBatchCopy(src_device, dst_device, batch.fragments.data(), batch.fragments.size(),
-                         &error)) {
+    // Between two GPUs the batch may be shared out over relay GPUs
+    // (UMBP_HBM_COPY_HSA_RELAY).  A relay's copy engine reads the source and
+    // writes the destination through its own page tables, so only a GPU with
+    // peer access to both devices and from both of them is used; without it the
+    // GPU faults and the process ends.  The destination's own engine (pull) needs
+    // the access both ways between the two devices that this batch already has.
+    std::vector<int> relays;
+    for (const int relay : HsaBatchRelayCandidates(src_device, dst_device, batch.bytes)) {
+      if (relay == dst_device ||
+          (PeerAccessReady(relay, src_device) && PeerAccessReady(relay, dst_device) &&
+           PeerAccessReady(src_device, relay) && PeerAccessReady(dst_device, relay))) {
+        relays.push_back(relay);
+      }
+    }
+    switch (HsaBatchCopy(src_device, dst_device, batch.fragments, &error, relays)) {
       case HsaCopyStatus::kDone:
         for (const size_t p : batch.plan_indices) settled[p] = 1;
         if (debug) {
@@ -563,10 +590,10 @@ std::vector<TransferPlan> TakeHsaPlans(
                                                         : hipMemcpyDeviceToDevice;
             MORI_UMBP_INFO(
                 "[HbmCopyEngine][dbg] path=hsa src_dev={} dst_dev={} kind={} plans={} segs={} "
-                "bytes={} seg_mean={} seconds={:.6f} GiBps={:.3f}",
+                "bytes={} seg_mean={} relays={} seconds={:.6f} GiBps={:.3f}",
                 src_device, dst_device, KindName(kind), batch.plan_indices.size(),
-                batch.fragments.size(), batch.bytes, batch.bytes / batch.fragments.size(), seconds,
-                GiBps(bytes, seconds));
+                batch.fragments.size(), batch.bytes, batch.bytes / batch.fragments.size(),
+                relays.size(), seconds, GiBps(bytes, seconds));
           }
         }
         break;

@@ -24,13 +24,36 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace mori::umbp {
 
-struct HsaCopyFragment {
-  const void* src;
-  void* dst;
-  size_t bytes;
+// The fragments of one batch as the three lists ROCr reads (sources, destinations, sizes):
+// HsaBatchCopy hands runs of them to the copy engine as they are, without copying them
+// into lists of its own.  Fragments of 0 bytes are left out.
+class HsaCopyList {
+ public:
+  void Add(const void* src, void* dst, size_t bytes) {
+    if (bytes == 0) return;
+    src_.push_back(const_cast<void*>(src));
+    dst_.push_back(dst);
+    bytes_.push_back(bytes);
+  }
+  // Keeps the first `count` fragments and drops the rest; the memory stays for reuse.
+  void Truncate(size_t count) {
+    src_.resize(count);
+    dst_.resize(count);
+    bytes_.resize(count);
+  }
+  size_t size() const { return bytes_.size(); }
+  void* const* src() const { return src_.data(); }
+  void* const* dst() const { return dst_.data(); }
+  const size_t* bytes() const { return bytes_.data(); }
+
+ private:
+  std::vector<void*> src_;
+  std::vector<void*> dst_;
+  std::vector<size_t> bytes_;
 };
 
 enum class HsaCopyStatus {
@@ -105,10 +128,70 @@ inline bool HsaShapeEligible(size_t fragments, size_t bytes) {
 // devices with peer access both ways.  Reads the environment and nothing else.
 bool HsaBatchCopyAnyShape();
 
+// Relays.  A copy between two GPUs runs on the source's copy engine and is held
+// to the one link between the two devices (about 60 GB/s per direction on MI355X).
+// ROCr runs a batch on the engine of the op's src_agent, and nothing says that
+// agent must hold the memory: the copy engine of a third GPU reads the source and
+// writes the destination through its own links, with no staging buffer.  This
+// rests on how ROCr picks the copy agent (hsa_ext_amd.cpp, for a multi-entry
+// linear op with a GPU source: "D2D or D2H: use src GPU as the copy engine"), not
+// on anything the API documents; test_hbm_copy_hsa checks that it still holds.  Spread
+// over the source's engine and R relay GPUs, one copy goes over R + 1 links, up
+// to R + 1 times as fast (measured on MI355X, 6 relays: 4.6x for 2000 fragments
+// of 8448 B, 5.1x for 8000, 6.2x for 1600 of 41984 B, on an idle node).
+//
+// On gfx1250 the link is not what holds a copy between two GPUs back.  With
+// HSA_SDMA_LINEAR_B2B=0 ROCr spends CPU time on every fragment it hands to the 16
+// engines (about 22 ns), more than the engines need to copy it when fragments are
+// small, and it takes one agent's ops one at a time.  The destination's own engines
+// ("pull" below: they read the source through peer access) add 16 engines and a
+// second agent to submit to, over the same link.  Measured on gfx1250, GPU 2 -> 3 on a
+// host of four, source's engine against "pull": 2048 B x 6000 fragments 199 us against
+// 119 (1.7x), 2048 B x 18000 549 against 291 (1.9x), 8448 B x 8000 269 against 178
+// (1.5x), 41984 B x 1600 88 against 72 (1.2x), 8448 B x 512 37 against 32 (1.15x), and
+// level at 8448 B x 128 (1.1 MB).  With the two other GPUs as well ("pull,all") the first
+// three are 2.3x, 2.6x and 2.1x, but fragments of 40 KiB and more and batches of 512
+// fragments and fewer are slower than with "pull" alone.
+//
+// UMBP_HBM_COPY_HSA_RELAY names the relay GPUs, as a comma separated list of "all"
+// (every GPU but the two the copy is between), "pull" (the destination itself, put
+// first) and HIP device ordinals.  Unset, "", "0", "off" and "false" mean no relays,
+// which is the default.  The copy must be worth it: UMBP_HBM_COPY_HSA_RELAY_MIN_BYTES
+// (default 1 MiB, where it is already about 2x faster on MI355X; below 0.2 MB it is
+// level with the direct copy) is the smallest batch that is sent through relays.  Both
+// are read once.
+//
+// Every path after the source's own is handed to ROCr by a submit thread of the calling
+// thread, so that the paths are submitted at once: a process has at most (calling
+// threads) x (paths - 1) of them.  They are made on first use and end with the calling
+// thread.  After a batch a submit thread polls for the next one for 50 us, then sleeps.
+//
+// A relay's engine reads and writes the pool memory through the relay GPU's own
+// page tables.  Without peer access from the relay to both devices, in both
+// directions, the GPU faults and ROCr ends the process: the caller passes only
+// relays it has enabled peer access for (HbmCopyEngine does, with the check it
+// makes for the source and destination).  The destination's own engine needs only the
+// access both ways between the two devices, which a GPU -> GPU batch has anyway.
+// hipMalloc memory and memory opened with hipIpcOpenMemHandle both work this way once
+// peer access is on (checked on MI355X); other kinds of memory have not been tried.
+//
+// The configured relays for a batch of `bytes` between two GPUs: `dst_device` first
+// with "pull", then the third GPUs, never `src_device` and no GPU twice.  Empty for a
+// host side, for the same device, for a batch below the minimum, with relays off, or
+// with the batch copy not enabled.
+std::vector<int> HsaBatchRelayCandidates(int src_device, int dst_device, size_t bytes);
+
 // Blocks until every fragment has landed.  `src_device` / `dst_device` are HIP
 // device ordinals, or -1 for host memory.  Fragments must not overlap.
-HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyFragment* fragments,
-                           size_t count, std::string* error);
+// `relay_devices` (GPU -> GPU only): the fragments are shared out evenly, in
+// order, between the source's engine and these GPUs' engines.  `dst_device` may be
+// one of them; `src_device`, a host side and repeats are ignored.  See the note on
+// relays above for what each of them must be able to reach.
+HsaCopyStatus HsaBatchCopy(int src_device, int dst_device, const HsaCopyList& fragments,
+                           std::string* error, const std::vector<int>& relay_devices = {});
+
+// Batches that went through at least one relay, so far; for tests.
+uint64_t HsaBatchRelayCount();
 
 // Batches completed so far; for tests.
 uint64_t HsaBatchCopyCount();
