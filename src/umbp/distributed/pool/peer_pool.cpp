@@ -858,7 +858,7 @@ bool PeerPool::PullIntoSlot(uint32_t backend_id, const PullSlot& slot,
 
 std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
                                          const std::vector<std::vector<FabricDirectRange>>& ranges,
-                                         const FabricDirectPeer& reader) {
+                                         const FabricDirectPeer& reader, bool verify) {
   std::vector<bool> out(keys.size(), false);
   if (!FabricDirectEnabled() || ranges.size() != keys.size() || !KnowsFabricPeer("push:", reader))
     return out;
@@ -866,6 +866,27 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
   // are until this function drops it, which is after the copies finish.
   auto resolved =
       BatchResolve(keys, /*include_descs=*/false, /*allow_file_refs=*/false, ResolveReader::kLocal);
+  // The reader is handed no checksum to check the pushed bytes against, so a
+  // reader that checks asks for each copy to be checked here first.
+  if (verify) {
+    std::vector<size_t> asked;
+    std::vector<uint32_t> backend_ids;
+    std::vector<std::string> asked_keys;
+    std::vector<uint64_t> generations;
+    for (size_t i = 0; i < keys.size() && i < resolved.size(); ++i) {
+      if (!resolved[i].resolved.found || !resolved[i].resolved.checksum) continue;
+      asked.push_back(i);
+      backend_ids.push_back(resolved[i].backend_id);
+      asked_keys.push_back(keys[i]);
+      generations.push_back(resolved[i].resolved.generation);
+    }
+    const auto checks = asked.empty() ? std::vector<CopyCheck>{}
+                                      : VerifyCopies(backend_ids, asked_keys, generations);
+    for (size_t j = 0; j < asked.size() && j < checks.size(); ++j) {
+      if (checks[j] == CopyCheck::kIntact || checks[j] == CopyCheck::kUnchecked) continue;
+      resolved[asked[j]].resolved = ResolvedEntry{};  // not pushed; lets go of its hold
+    }
+  }
   std::lock_guard<std::mutex> direct_lock(fabric_direct_mutex_);
   std::vector<TransferItem> items;
   std::vector<char> failed(keys.size(), 1);

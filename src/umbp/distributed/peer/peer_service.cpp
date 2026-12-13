@@ -450,7 +450,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid push destination");
     }
     uint64_t total_bytes = 0;
-    const auto pushed = pool_->PushToReader(keys, ranges, reader);
+    const auto pushed = pool_->PushToReader(keys, ranges, reader, request->owner_verify());
     for (int i = 0; i < n && static_cast<size_t>(i) < pushed.size(); ++i) {
       response->set_success(i, pushed[i]);
       if (!pushed[i]) continue;

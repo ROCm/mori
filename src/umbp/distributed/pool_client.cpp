@@ -1665,6 +1665,114 @@ std::vector<std::optional<uint32_t>> PoolClient::CallerChecksums(
   return out;
 }
 
+void PoolClient::CountReadChecksums(const char* result, const char* traffic, double n) {
+  if (n <= 0.0) return;
+  CountMetric(MORI_UMBP_METRIC_CLIENT_GET_CHECKSUM_TOTAL,
+              MORI_UMBP_METRIC_CLIENT_GET_CHECKSUM_TOTAL_HELP,
+              {{"result", result}, {"traffic", traffic}}, n);
+}
+
+bool PoolClient::LandsWholeObject(const BatchGetItem& item) {
+  if (!item.Ranged()) return true;
+  // Packed in span order at the destination, so spans that tile the object in
+  // order land it exactly as stored.
+  size_t cursor = 0;
+  for (const auto& span : *item.spans) {
+    if (span.object_offset != cursor) return false;
+    cursor += span.size;
+  }
+  return cursor == item.size;
+}
+
+void PoolClient::CheckLandedRemoteGets(std::vector<RemoteGetEntry>& entries) {
+  if (!config_.verify_crc) return;
+  // Where a read's bytes landed: the caller's buffer, or the local slot it
+  // named by its backend's ref.  Null when neither is addressable here.
+  const auto landed_at = [](const BatchGetItem& item) -> const void* {
+    if (item.dst != nullptr) return item.dst;
+    if (item.dst_ref != nullptr && item.dst_ref->HasHostPtr()) {
+      return static_cast<const char*>(item.dst_ref->host_ptr) + item.dst_ref_offset;
+    }
+    return nullptr;
+  };
+  std::vector<size_t> todo;
+  double unverified = 0.0;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const auto& entry = entries[i];
+    if (entry.failed || !LandsWholeObject(*entry.item)) continue;
+    if (!entry.checksum) {
+      unverified += 1.0;
+      continue;
+    }
+    todo.push_back(i);
+  }
+  enum : char { kOk, kMismatch, kUnread };
+  std::vector<char> outcome(todo.size(), kUnread);
+  std::vector<uint32_t> actual(todo.size(), 0);
+  ParallelFor(todo.size(), LocalCopyThreadLimit("UMBP_DRAM_WRITE_THREADS"), [&](size_t t) {
+    const auto& entry = entries[todo[t]];
+    const void* landed = landed_at(*entry.item);
+    if (landed == nullptr) return;
+    const auto sum = CallerChecksum(*entry.item->key, {{landed, entry.item->size}});
+    if (!sum) return;
+    actual[t] = *sum;
+    outcome[t] = *sum == *entry.checksum ? kOk : kMismatch;
+  });
+  double ok = 0.0;
+  double mismatched = 0.0;
+  for (size_t t = 0; t < todo.size(); ++t) {
+    auto& entry = entries[todo[t]];
+    if (outcome[t] == kOk) {
+      ok += 1.0;
+    } else if (outcome[t] == kUnread) {
+      unverified += 1.0;
+    } else {
+      mismatched += 1.0;
+      entry.failed = true;
+      entry.checksum_mismatch = true;
+      MORI_UMBP_ERROR(
+          "[PoolClient] checksum mismatch on a remote read key='{}' node='{}' size={} "
+          "expected={:#010x} actual={:#010x}: returned as a miss, reported to the owner",
+          *entry.item->key, entry.item->route.node_id, entry.item->size, *entry.checksum,
+          actual[t]);
+    }
+  }
+  CountReadChecksums("ok", "remote", ok);
+  CountReadChecksums("mismatch", "remote", mismatched);
+  CountReadChecksums("unverified", "remote", unverified);
+  if (mismatched > 0.0) {
+    CountMetric(MORI_UMBP_METRIC_CLIENT_REMOTE_GET_DROPPED_TOTAL,
+                MORI_UMBP_METRIC_CLIENT_REMOTE_GET_DROPPED_TOTAL_HELP, {{"reason", "checksum"}},
+                mismatched);
+  }
+}
+
+void PoolClient::VerifyLocalCopiesForRangedRead(const std::vector<std::string>& keys,
+                                                const std::vector<size_t>& indices,
+                                                std::vector<MediumBackend*>* holders,
+                                                std::vector<ResolvedEntry>* resolutions) {
+  if (!config_.verify_crc) return;
+  std::unordered_map<MediumBackend*, std::vector<size_t>> by_holder;
+  for (size_t i : indices) {
+    if ((*holders)[i] == nullptr || !(*resolutions)[i].checksum) continue;
+    by_holder[(*holders)[i]].push_back(i);
+  }
+  for (auto& [holder, which] : by_holder) {
+    std::vector<std::string> batch_keys;
+    std::vector<uint64_t> generations;
+    for (size_t i : which) {
+      batch_keys.push_back(keys[i]);
+      generations.push_back((*resolutions)[i].generation);
+    }
+    const auto checks = holder->VerifyCopies(batch_keys, generations);
+    for (size_t j = 0; j < which.size() && j < checks.size(); ++j) {
+      if (checks[j] == CopyCheck::kIntact || checks[j] == CopyCheck::kUnchecked) continue;
+      (*holders)[which[j]] = nullptr;
+      (*resolutions)[which[j]] = ResolvedEntry{};  // lets go of its hold
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 //  Self-target paths
 //
@@ -2240,7 +2348,8 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
   }
 }
 
-void PoolClient::MaybeReCacheAfterRemote(const std::string& key, const void* src, size_t size) {
+void PoolClient::MaybeReCacheAfterRemote(const std::string& key, const void* src, size_t size,
+                                         std::optional<uint32_t> checksum) {
   auto* local = registry_.Get(medium_);
   if (local == nullptr || local->BufferCount() == 0) return;  // no exportable local medium here
   // Admission gate (cache_remote_fetches / size==0 / NEVER / SIZE cap): shared
@@ -2268,6 +2377,7 @@ void PoolClient::MaybeReCacheAfterRemote(const std::string& key, const void* src
     return;
   }
   job.size = size;
+  job.checksum = checksum;  // the install's commit checks this copy against it
   const auto ref = LocalUserBytes(const_cast<void*>(src), size);
   if (!transfer_engine_->Transfer(
           {{ref, 0, TransferRef::HostBytes(job.bytes.get(), size), 0, size, 0}}, nullptr)) {
@@ -2320,7 +2430,8 @@ bool PoolClient::LocalityPrefetchAdmits(size_t object_size) const {
 }
 
 bool PoolClient::MaybeInstallCompleteArenaObject(const std::string& key, const void* arena_slice,
-                                                 size_t object_size) {
+                                                 size_t object_size,
+                                                 std::optional<uint32_t> checksum) {
   if (CacheRemoteRangeFetchesMode() == CacheRemoteRangeFetches::kNone || !CanInstallLocally())
     return false;
   // Synchronous on purpose, and cheap relative to the alternative: the slice is
@@ -2328,7 +2439,7 @@ bool PoolClient::MaybeInstallCompleteArenaObject(const std::string& key, const v
   // object beats a second RDMA of the same bytes.  This is also exactly what
   // the pre-ranged code did on every remote ranged read -- the difference is
   // that it now only happens when the object really is complete here.
-  const auto installed = ExecuteLocalPut(key, arena_slice, object_size, medium_);
+  const auto installed = ExecuteLocalPut(key, arena_slice, object_size, medium_, {}, checksum);
   if (installed != PutAttemptOutcome::kSuccess &&
       installed != PutAttemptOutcome::kSuccessAlreadyExists) {
     NoteRangedInstallFailure();
@@ -2445,7 +2556,10 @@ void PoolClient::FetchWholeObjectsIntoMedium(std::vector<ReCacheJob>& jobs) {
   if (planned.empty()) return;
 
   std::vector<bool> fetched(planned.size(), false);
-  ExecuteRemoteBatchGetPlan(plan, &fetched, /*recache_remote=*/false);
+  // What each fetch was checked against: its slot commits with it, so the
+  // medium holds the object to the checksum its writer took.
+  std::vector<std::optional<uint32_t>> checksums(planned.size());
+  ExecuteRemoteBatchGetPlan(plan, &fetched, /*recache_remote=*/false, {}, &checksums);
   uint64_t pulled = 0;
   uint64_t pulled_bytes = 0;
   for (size_t i = 0; i < planned.size(); ++i) {
@@ -2469,7 +2583,8 @@ void PoolClient::FetchWholeObjectsIntoMedium(std::vector<ReCacheJob>& jobs) {
       ++not_installed;
       continue;
     }
-    commits.push_back(CommitRequest{alloc.slot_id, jobs[wanted[planned[i]]].key});
+    commits.push_back(CommitRequest{alloc.slot_id, jobs[wanted[planned[i]]].key,
+                                    config_.verify_crc ? checksums[i] : std::nullopt});
   }
   if (!commits.empty()) {
     const auto results = backend->BatchCommit(commits);
@@ -2540,7 +2655,7 @@ void PoolClient::ReCacheWorkerLoop() {
     // the master via heartbeat — mirroring the local Put publish path.
     // kSuccessAlreadyExists makes this idempotent for a repeat remote read of
     // the same key.
-    switch (ExecuteLocalPut(job.key, job.bytes.get(), job.size, medium_)) {
+    switch (ExecuteLocalPut(job.key, job.bytes.get(), job.size, medium_, {}, job.checksum)) {
       case PutAttemptOutcome::kSuccess:
         recache_stats_.installed.fetch_add(1, std::memory_order_relaxed);
         break;
@@ -3384,14 +3499,60 @@ std::vector<size_t> PoolClient::ServeLocalGetPart(const std::vector<std::string>
 
   std::vector<size_t> failed_tags;
   transfer_engine_->Transfer(items, &failed_tags);
-  const std::unordered_set<size_t> failed(failed_tags.begin(), failed_tags.end());
+  std::unordered_set<size_t> failed(failed_tags.begin(), failed_tags.end());
+
+  // What landed against the stored checksum.  A mismatch is a miss, looked for
+  // elsewhere, and the medium checks its copy -- withdrawing it if the copy is
+  // what went bad -- while this read still holds it.
+  if (config_.verify_crc) {
+    std::vector<size_t> checked;
+    double unverified = 0.0;
+    for (size_t i : local_keys) {
+      if (failed.count(i) != 0) continue;
+      if (resolutions[i].checksum) {
+        checked.push_back(i);
+      } else {
+        unverified += 1.0;
+      }
+    }
+    std::vector<std::optional<uint32_t>> actual(checked.size());
+    ParallelFor(checked.size(), LocalCopyThreadLimit("UMBP_DRAM_WRITE_THREADS"), [&](size_t c) {
+      const size_t i = checked[c];
+      actual[c] = CallerChecksum(keys[i], {{dsts[i], sizes[i]}});
+    });
+    double ok = 0.0;
+    double mismatched = 0.0;
+    for (size_t c = 0; c < checked.size(); ++c) {
+      const size_t i = checked[c];
+      if (!actual[c]) {
+        unverified += 1.0;
+        continue;
+      }
+      if (*actual[c] == *resolutions[i].checksum) {
+        ok += 1.0;
+        continue;
+      }
+      mismatched += 1.0;
+      failed.insert(i);
+      const auto check = holders[i]->VerifyCopies({keys[i]}, {resolutions[i].generation});
+      MORI_UMBP_ERROR(
+          "[PoolClient] checksum mismatch on a local read key='{}' size={} expected={:#010x} "
+          "actual={:#010x}: returned as a miss; the copy here {}",
+          keys[i], sizes[i], *resolutions[i].checksum, *actual[c],
+          !check.empty() && check.front() == CopyCheck::kWithdrawn ? "was bad and is withdrawn"
+                                                                    : "is intact");
+    }
+    CountReadChecksums("ok", "local", ok);
+    CountReadChecksums("mismatch", "local", mismatched);
+    CountReadChecksums("unverified", "local", unverified);
+  }
 
   double local_get_bytes = 0.0;
   for (size_t i : local_keys) {
     if (failed.count(i) != 0) {
       // Any failed fragment fails the whole key: the destination now holds a
       // partial object, and reporting a hit would hand the caller bytes it
-      // cannot tell are incomplete.
+      // cannot tell are incomplete.  So does a checksum mismatch.
       miss(i);
       continue;
     }
@@ -3890,6 +4051,9 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
     }
     std::vector<char> is_later(later.empty() ? 0 : n, 0);
     for (size_t i : later) is_later[i] = 1;
+    // A ranged read cannot check part of an object, so each copy is checked
+    // here before any of it is read; one that fails is looked for elsewhere.
+    VerifyLocalCopiesForRangedRead(keys, candidates, &holders, &resolutions);
 
     // The range count is a reservation hint for buffered engines; HBM builds
     // plans directly and ignores it.
@@ -4304,7 +4468,8 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
     // recache_remote=false: a ranged entry never holds the whole object, so
     // there is nothing the generic re-cache could legally install.  Locality is
     // restored by MaybePrefetchWholeObject below instead.
-    ExecuteRemoteBatchGetPlan(plan, &fetched, /*recache_remote=*/false);
+    std::vector<std::optional<uint32_t>> checksums(count);
+    ExecuteRemoteBatchGetPlan(plan, &fetched, /*recache_remote=*/false, {}, &checksums);
 
     // Scatter EVERY fetched unit out of the arena with ONE transfer, for the
     // same reason the put side assembles with one (see BatchPutRanges): a
@@ -4377,7 +4542,8 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
       // reuses this slice.
       PhaseTimer install_timer(dbg ? &dbg->rmt_install : nullptr);
       if (unit.holds_whole_object) {
-        if (MaybeInstallCompleteArenaObject(sub_keys[j], sub_dsts[j], unit.object_size)) {
+        if (MaybeInstallCompleteArenaObject(sub_keys[j], sub_dsts[j], unit.object_size,
+                                            config_.verify_crc ? checksums[j] : std::nullopt)) {
           ++copied_from_arena;
         }
       } else if (MaybePrefetchWholeObject(sub_keys[j], unit.object_size, *unit.route)) {
@@ -5057,7 +5223,8 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
   if (planned.empty()) return leftover;
 
   std::vector<bool> fetched(planned.size(), false);
-  ExecuteRemoteBatchGetPlan(plan, &fetched, /*recache_remote=*/false);
+  std::vector<std::optional<uint32_t>> checksums(planned.size());
+  ExecuteRemoteBatchGetPlan(plan, &fetched, /*recache_remote=*/false, {}, &checksums);
 
   std::vector<CommitRequest> commits;
   std::vector<uint64_t> aborts;
@@ -5087,8 +5254,10 @@ std::vector<PoolClient::RangeFetchUnit> PoolClient::ServeWholeObjectUnitsFromMed
       (*unit_ok)[unit.original] = false;
     }
     // Commit either way: the slot holds the object whether or not the caller's
-    // copy-out worked, and caching it still helps the next reader.
-    commits.push_back(CommitRequest{alloc.slot_id, keys[unit.original]});
+    // copy-out worked, and caching it still helps the next reader.  With the
+    // checksum the read was checked against, as FetchWholeObjectsIntoMedium.
+    commits.push_back(CommitRequest{alloc.slot_id, keys[unit.original],
+                                    config_.verify_crc ? checksums[i] : std::nullopt});
   }
   uint64_t copied = 0;
   if (!commits.empty()) {
@@ -5152,7 +5321,8 @@ void PoolClient::ExecuteBatchGetPlan(const BatchGetPlan& plan, const std::vector
 
 void PoolClient::ExecuteRemoteBatchGetPlan(const BatchGetPlan& plan, std::vector<bool>* results,
                                            bool recache_remote,
-                                           const std::function<void()>& in_flight_window) {
+                                           const std::function<void()>& in_flight_window,
+                                           std::vector<std::optional<uint32_t>>* checksums) {
   // Submit every peer (posted, not waited) to overlap wire time across peers,
   // run whatever the caller wants overlapped in that window, then wait all.  On
   // early/exceptional exit the engine handle's destructor drains in-flight
@@ -5167,7 +5337,13 @@ void PoolClient::ExecuteRemoteBatchGetPlan(const BatchGetPlan& plan, std::vector
     if (auto f = SubmitRemoteBatchGet(items, results)) inflights.push_back(std::move(f));
   }
   if (in_flight_window) in_flight_window();
-  for (auto& f : inflights) WaitRemoteBatchGet(*f, results, recache_remote);
+  for (auto& f : inflights) {
+    WaitRemoteBatchGet(*f, results, recache_remote);
+    if (checksums == nullptr) continue;
+    for (const auto& entry : f->entries) {
+      if (entry.result_index < checksums->size()) (*checksums)[entry.result_index] = entry.checksum;
+    }
+  }
 }
 
 void PoolClient::NoteRangedInstallFailure(size_t count) {
@@ -5216,6 +5392,7 @@ bool PoolClient::TryOwnerPush(const std::vector<BatchGetItem>& items, ::umbp::UM
     }
   }
   request.set_reader_id(config_.master_config.node_id);
+  request.set_owner_verify(config_.verify_crc);
   const auto engine_desc = peer_directory_->PackedLocalEngineDesc();
   request.set_engine_desc(engine_desc.data(), engine_desc.size());
 
@@ -5447,6 +5624,9 @@ void PoolClient::WaitRemoteBatchGet(RemoteGetInFlight& f, std::vector<bool>* res
     PhaseTimer final_timer(t_remote_leg ? t_remote_leg->final_ : nullptr);
     ApplyTransferFailures(f.entries, failures, "RemoteGet");
   }
+  // What landed against the stored checksum, before the peer is asked about
+  // the copies: a mismatch rides that same call back to the owner.
+  CheckLandedRemoteGets(f.entries);
   // Before anything is reported or re-cached: a read the peer cannot vouch for
   // must not become a hit, nor be installed locally under the key.  Timed on
   // its own, outside `final_`, because it is a network round trip.
@@ -5476,6 +5656,13 @@ bool PoolClient::PrepareRemoteGetEntries(const std::vector<BatchGetItem>& items,
   ::umbp::BatchResolveKeysRequest resolve_req;
   for (const auto& item : items) resolve_req.add_keys(*item.key);
   resolve_req.set_omit_descs(have_descs);
+  // A read that will not land the whole object cannot check it, so the owner
+  // checks its copy before handing it out.
+  if (config_.verify_crc &&
+      std::any_of(items.begin(), items.end(),
+                  [](const BatchGetItem& item) { return !LandsWholeObject(item); })) {
+    for (const auto& item : items) resolve_req.add_owner_verify(!LandsWholeObject(item));
+  }
 
   DecodedBatchResolve decoded;
   const auto retry_timeout = ResolveBusyRetryTimeout();
@@ -5572,6 +5759,7 @@ bool PoolClient::PrepareRemoteGetEntries(const std::vector<BatchGetItem>& items,
     entry.plan.backend_id = key.backend_id;
     entry.plan.pages = std::move(decoded.keys[i].pages);
     entry.generation = key.generation;
+    entry.checksum = key.checksum;
     // Descriptors were hydrated batch-level above; the per-entry plan carries
     // none (BuildRemoteGetTransfers' EnsureBufferDescsCached call is a no-op on
     // an empty list and the read path resolves descriptors by buffer_index).
@@ -5751,20 +5939,29 @@ void PoolClient::FinalizeRemoteGetEntries(std::vector<RemoteGetEntry>& entries,
     // whose remaining bytes are undefined.  The ranged path schedules its own
     // whole-object prefetch instead (MaybePrefetchWholeObject).
     if (recache_remote && entry.item && !entry.item->Ranged()) {
-      MaybeReCacheAfterRemote(*entry.item->key, entry.item->dst, entry.item->size);
+      MaybeReCacheAfterRemote(*entry.item->key, entry.item->dst, entry.item->size,
+                              config_.verify_crc ? entry.checksum : std::nullopt);
     }
   }
 }
 
 void PoolClient::ValidateRemoteGetEntries(PeerConnection& peer,
                                           std::vector<RemoteGetEntry>& entries) {
-  if (!RemoteReadValidateEnabled()) return;
+  // A checksum mismatch is reported even with the check-after-read off: the
+  // owner may be holding a bad copy that every other reader would get too.
+  const bool validate = RemoteReadValidateEnabled();
+  const bool any_mismatch =
+      std::any_of(entries.begin(), entries.end(), [](const RemoteGetEntry& entry) {
+        return entry.checksum_mismatch && entry.generation != 0;
+      });
+  if (!validate && !any_mismatch) return;
 
   // Name every entry that carries a generation.  0 means the medium does not
   // stamp copies, or the peer predates the field and so has no ValidateReads to
   // call either.  The answer matters only for reads that landed (`asked`); a
   // read that already failed is listed so the peer can stop holding its copy
-  // for us, which is what `release` asks for the whole list.
+  // for us, which is what `release` asks for the whole list.  With the check
+  // off, only the mismatches are named, and nothing is asked.
   ::umbp::ValidateReadsRequest req;
   req.set_release(true);
   std::vector<size_t> asked;    // entries whose answer is used
@@ -5772,13 +5969,15 @@ void PoolClient::ValidateRemoteGetEntries(PeerConnection& peer,
   for (size_t i = 0; i < entries.size(); ++i) {
     const auto& entry = entries[i];
     if (entry.generation == 0) continue;
-    if (!entry.failed) {
+    if (!validate && !entry.checksum_mismatch) continue;
+    if (validate && !entry.failed) {
       asked.push_back(i);
       asked_slot.push_back(req.keys_size());
     }
     req.add_keys(*entry.item->key);
     req.add_backend_id(entry.plan.backend_id);
     req.add_generation(entry.generation);
+    if (any_mismatch) req.add_checksum_mismatch(entry.checksum_mismatch);
   }
   if (req.keys_size() == 0) return;
 

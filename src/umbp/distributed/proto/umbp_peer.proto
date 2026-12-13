@@ -228,6 +228,10 @@ message BatchPushKeysRequest {
   string reader_id   = 1;
   bytes  engine_desc = 2;
   repeated PushKey keys = 3;
+  // The reader checks objects (UMBP_VERIFY_CRC) but is handed no checksum to
+  // check pushed bytes against, so the owner checks each copy before pushing
+  // it, withdrawing one that fails.
+  bool owner_verify = 4;
 }
 message BatchPushKeysResponse {
   // Per key: every requested byte has landed. False covers a miss, a tier

@@ -163,9 +163,11 @@ class PeerPool {
   // Copies the requested ranges of each key into the reader's HBM. One entry
   // per key: false for a key that is missing, busy, not directly addressable,
   // or whose copy failed. Returns only when every posted copy has finished.
+  // `verify`: check each copy against its checksum first (VerifyCopies); one
+  // that fails is withdrawn and answered false.
   std::vector<bool> PushToReader(const std::vector<std::string>& keys,
                                  const std::vector<std::vector<FabricDirectRange>>& ranges,
-                                 const FabricDirectPeer& reader);
+                                 const FabricDirectPeer& reader, bool verify = false);
   struct FabricDirectStats {
     uint64_t pulled_writes = 0;
     uint64_t pulled_bytes = 0;

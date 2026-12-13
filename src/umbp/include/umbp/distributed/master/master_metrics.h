@@ -261,6 +261,14 @@
 #define MORI_UMBP_METRIC_CLIENT_REMOTE_GET_DROPPED_TOTAL_HELP \
   "Remote reads returned as misses because the copy could not be confirmed after the read"
 
+// Whole-object reads checked against the object's checksum (UMBP_VERIFY_CRC),
+// labels result = ok | mismatch | unverified, traffic = local | remote.  A
+// mismatch was returned as a miss; unverified means the object carries no
+// checksum (written with checksums off) or the landed bytes could not be read.
+#define MORI_UMBP_METRIC_CLIENT_GET_CHECKSUM_TOTAL "mori_umbp_client_get_checksum_total"
+#define MORI_UMBP_METRIC_CLIENT_GET_CHECKSUM_TOTAL_HELP \
+  "Whole-object reads checked against the object's end-to-end checksum"
+
 // --- Heartbeat / event-shipping counters (master-as-advisor) ----------------
 
 #define MORI_UMBP_METRIC_HEARTBEAT_EVENTS_APPLIED_TOTAL "mori_umbp_heartbeat_events_applied_total"

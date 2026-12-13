@@ -676,7 +676,10 @@ class PoolClient {
   // path so it does not add latency to concurrent Gets. Idempotent
   // (kSuccessAlreadyExists) and best-effort: the queue is bounded and drops on
   // full; failure does not affect the returned Get result.
-  void MaybeReCacheAfterRemote(const std::string& key, const void* src, size_t size);
+  // `checksum`: what the read was checked against, which the install's commit
+  // checks the copied bytes against in turn.
+  void MaybeReCacheAfterRemote(const std::string& key, const void* src, size_t size,
+                               std::optional<uint32_t> checksum = {});
 
   // After a remote RANGED read served `fetched_bytes` of `object_size`, queue a
   // background pull of the WHOLE object into this node's medium, so the next
@@ -706,7 +709,7 @@ class PoolClient {
   // with MaybePrefetchWholeObject — exactly one runs per fetched key.  True if
   // this call committed the object.
   bool MaybeInstallCompleteArenaObject(const std::string& key, const void* arena_slice,
-                                       size_t object_size);
+                                       size_t object_size, std::optional<uint32_t> checksum = {});
   // The mode this node runs with; see CacheRemoteRangeFetches.
   CacheRemoteRangeFetches CacheRemoteRangeFetchesMode() const;
   // The two locality paths are gated separately, because they do not cost the
@@ -745,6 +748,7 @@ class PoolClient {
     std::unique_ptr<char[], BufferDeleter> bytes{nullptr, BufferDeleter{}};
     size_t size = 0;
     std::optional<RouteGetResult> route;
+    std::optional<uint32_t> checksum;  // of `bytes`, from the read that fetched them
   };
   // Pull whole objects from their peers straight into freshly allocated local
   // slots and commit them.  Peer pages and medium pages are both registered
@@ -1120,9 +1124,13 @@ class PoolClient {
   // before any of them is waited on -- which is where local reads belong, so
   // they overlap the wire instead of following it.  A ranged plan has no local
   // half by construction and passes nothing.
+  // `checksums`, when set (sized like `results`), gets each key's stored
+  // checksum: for a read that landed the whole object, the one it was checked
+  // against, which an install of those bytes commits with.
   void ExecuteRemoteBatchGetPlan(const BatchGetPlan& plan, std::vector<bool>* results,
                                  bool recache_remote,
-                                 const std::function<void()>& in_flight_window = {});
+                                 const std::function<void()>& in_flight_window = {},
+                                 std::vector<std::optional<uint32_t>>* checksums = nullptr);
   // One place to say "this key was fetched but did not become local".  Every
   // way that can happen -- no slot, a slot that cannot be addressed as one run,
   // a refused commit, a background pull that never landed -- reports here, so
@@ -1213,6 +1221,10 @@ class PoolClient {
     // Which copy the peer resolved (0 = unstamped, nothing to check).
     uint64_t generation = 0;
     bool failed = false;
+    // The object's stored checksum, as the resolve returned it.
+    std::optional<uint32_t> checksum;
+    // What landed did not match `checksum`; reported in ValidateReads.
+    bool checksum_mismatch = false;
   };
 
   bool AllocateRemotePutEntries(const std::vector<BatchPutItem>& items,
@@ -1241,6 +1253,27 @@ class PoolClient {
   // it resolved.  Marks entries whose copy changed (or that cannot be
   // confirmed) failed, so they become misses instead of another key's bytes.
   void ValidateRemoteGetEntries(PeerConnection& peer, std::vector<RemoteGetEntry>& entries);
+
+  // ---- End-to-end checksums, the reader's half ----
+  //
+  // A read that lands the whole object in object order -- a plain get, or a
+  // ranged one whose single span is the object -- can check it, and does.  Any
+  // other ranged read cannot, so it asks the owner to check its copy first.
+  static bool LandsWholeObject(const BatchGetItem& item);
+  // Check each landed whole-object entry against its checksum.  A mismatch is
+  // failed (a miss) and flagged, for ValidateRemoteGetEntries to report.
+  void CheckLandedRemoteGets(std::vector<RemoteGetEntry>& entries);
+  // Ask each holder to check the copies of `indices` that a local ranged read
+  // is about to take part of; one withdrawn or gone loses its holder, so the
+  // read looks for the key elsewhere.
+  void VerifyLocalCopiesForRangedRead(const std::vector<std::string>& keys,
+                                      const std::vector<size_t>& indices,
+                                      std::vector<MediumBackend*>* holders,
+                                      std::vector<ResolvedEntry>* resolutions);
+  // Count the reader's checks: result = ok | mismatch | unverified (the object
+  // has no checksum, or the landed bytes could not be read), traffic = local |
+  // remote.  A put's check is the owner's, counted there.
+  void CountReadChecksums(const char* result, const char* traffic, double n);
 
   // One posted-but-not-yet-waited remote read for a single peer; the scheduler
   // waits it later.  The lifetime contract that used to live here — statuses
