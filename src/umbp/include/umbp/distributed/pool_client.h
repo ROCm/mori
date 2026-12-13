@@ -1047,14 +1047,11 @@ class PoolClient {
 
   // Group a BatchPut's routes into a BatchPutPlan; master-side dedup and
   // zero-size skips are projected straight into *results.
-  BatchPutPlan PartitionBatchPutTargets(const std::vector<std::string>& keys,
-                                        const std::vector<const void*>& srcs,
-                                        const std::vector<size_t>& sizes,
-                                        const std::vector<std::optional<RoutePutResult>>& routes,
-                                        std::vector<PutEntryOutcome>* results,
-                                        const std::vector<int>* numa_hints = nullptr,
-                                        const std::vector<std::optional<uint32_t>>* checksums =
-                                            nullptr);
+  BatchPutPlan PartitionBatchPutTargets(
+      const std::vector<std::string>& keys, const std::vector<const void*>& srcs,
+      const std::vector<size_t>& sizes, const std::vector<std::optional<RoutePutResult>>& routes,
+      std::vector<PutEntryOutcome>* results, const std::vector<int>* numa_hints = nullptr,
+      const std::vector<std::optional<uint32_t>>* checksums = nullptr);
   // Execute a BatchPutPlan.  Zero-copy submits all peers (not waited), runs the
   // deferred local puts in that window, then waits all + commits; staging runs
   // per peer serially.  Writes per-key outcomes into *results.

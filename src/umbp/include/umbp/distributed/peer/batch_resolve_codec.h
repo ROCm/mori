@@ -139,8 +139,8 @@ inline void EncodeBatchResolveResponse(const std::vector<ResolvedKeyEntry>& keys
   resp->mutable_buffer_index()->Reserve(static_cast<int>(total_pages));
   resp->mutable_page_index()->Reserve(static_cast<int>(total_pages));
   // Only a batch that carries a checksum pays for the array.
-  const bool any_checksum = std::any_of(keys.begin(), keys.end(),
-                                        [](const ResolvedKeyEntry& k) { return k.checksum; });
+  const bool any_checksum =
+      std::any_of(keys.begin(), keys.end(), [](const ResolvedKeyEntry& k) { return k.checksum; });
   if (any_checksum) resp->mutable_checksum()->Reserve(static_cast<int>(keys.size()));
 
   for (const auto& k : keys) {

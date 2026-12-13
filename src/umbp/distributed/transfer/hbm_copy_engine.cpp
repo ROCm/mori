@@ -1131,10 +1131,10 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
     MORI_UMBP_ERROR("[HbmCopyEngine] device-to-device copies on dev={} did not complete: {}",
                     device, hipGetErrorString(err));
     for (size_t plan_index : indices) {
-      failures.push_back(TransferFailure{plans[plan_index].tags, static_cast<uint32_t>(err),
-                                         std::string("hipStreamSynchronize: ") +
-                                             hipGetErrorString(err),
-                                         std::string("hbm:dev") + std::to_string(device)});
+      failures.push_back(
+          TransferFailure{plans[plan_index].tags, static_cast<uint32_t>(err),
+                          std::string("hipStreamSynchronize: ") + hipGetErrorString(err),
+                          std::string("hbm:dev") + std::to_string(device)});
     }
   }
 

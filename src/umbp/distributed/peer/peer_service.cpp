@@ -523,9 +523,9 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
         verify_backends.push_back(entries[i].backend_id);
         verify_generations.push_back(entries[i].generation);
       }
-      const auto checks = asked.empty() ? std::vector<CopyCheck>{}
-                                        : pool_->VerifyCopies(verify_backends, verify_keys,
-                                                              verify_generations);
+      const auto checks =
+          asked.empty() ? std::vector<CopyCheck>{}
+                        : pool_->VerifyCopies(verify_backends, verify_keys, verify_generations);
       for (size_t j = 0; j < asked.size() && j < checks.size(); ++j) {
         if (checks[j] == CopyCheck::kIntact || checks[j] == CopyCheck::kUnchecked) continue;
         auto& entry = entries[asked[j]];

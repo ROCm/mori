@@ -58,10 +58,10 @@ std::unique_ptr<PageBackend> MakeHostBackend(
     std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500}) {
   PageBackend::OwnershipConfig cfg;
   cfg.buffer_sizes = {64 * kPage};
-  auto backend = std::make_unique<PageBackend>(TierType::DRAM, kPage, cfg,
-                                               /*pending_ttl=*/std::chrono::seconds(30),
-                                               read_lease_ttl,
-                                               /*reaper_interval=*/std::chrono::milliseconds(10));
+  auto backend =
+      std::make_unique<PageBackend>(TierType::DRAM, kPage, cfg,
+                                    /*pending_ttl=*/std::chrono::seconds(30), read_lease_ttl,
+                                    /*reaper_interval=*/std::chrono::milliseconds(10));
   return backend->Init(nullptr) ? std::move(backend) : nullptr;
 }
 
@@ -179,9 +179,9 @@ TEST(PageBackendIntegrity, VerifyCopiesWithdrawsABadCopy) {
   const uint64_t before = Available(*backend);
 
   FlipBit(*backend, pb, 8 * kPage + 3);  // in the partial last page
-  EXPECT_EQ(backend->VerifyCopies({"a", "b", "c"}, {0, 0, 0}),
-            (std::vector<CopyCheck>{CopyCheck::kIntact, CopyCheck::kWithdrawn,
-                                    CopyCheck::kIntact}));
+  EXPECT_EQ(
+      backend->VerifyCopies({"a", "b", "c"}, {0, 0, 0}),
+      (std::vector<CopyCheck>{CopyCheck::kIntact, CopyCheck::kWithdrawn, CopyCheck::kIntact}));
   EXPECT_EQ(Event(*backend, "checksum_verify_ok"), 2u);
   EXPECT_EQ(Event(*backend, "checksum_verify_mismatch"), 1u);
   EXPECT_FALSE(backend->Contains("b"));
@@ -333,10 +333,10 @@ TEST(PageBackendIntegrity, OwnerPullCommitChecksTheWritersChecksum) {
     ASSERT_EQ(alloc.outcome, AllocateOutcome::kSuccessAllocated);
     ASSERT_TRUE(backend->BeginOwnerPull(alloc.slot_id));
     Land(*backend, alloc.pages, value);
-    EXPECT_EQ(backend->FinishOwnerPull(alloc.slot_id, "a", /*copied=*/true,
-                                       match ? good : good ^ 1u)
-                  .success,
-              match);
+    EXPECT_EQ(
+        backend->FinishOwnerPull(alloc.slot_id, "a", /*copied=*/true, match ? good : good ^ 1u)
+            .success,
+        match);
     EXPECT_EQ(backend->Contains("a"), match);
   }
   EXPECT_EQ(Event(*backend, "checksum_commit_mismatch"), 1u);

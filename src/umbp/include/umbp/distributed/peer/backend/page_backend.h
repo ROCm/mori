@@ -499,9 +499,8 @@ class PageBackend : public MediumBackend {
 
   // Free `pages` now if nothing still reads them, else defer them to the reaper.
   // Caller MUST hold `mutex_` exclusively.
-  void FreeOrDeferLocked(const std::string& key, std::vector<PageLocation> pages,
-                         int64_t lease_ns, std::shared_ptr<const void> hold,
-                         uint64_t pin_token);
+  void FreeOrDeferLocked(const std::string& key, std::vector<PageLocation> pages, int64_t lease_ns,
+                         std::shared_ptr<const void> hold, uint64_t pin_token);
   bool AbortLocked(uint64_t slot_id);
 
   // Single entry point for appending to the event outbox; when the outbox

@@ -39,7 +39,7 @@ constexpr size_t kStagingBytes = 8ULL << 20;
 // A stream, a pinned staging buffer and an ordering event on one device.
 struct Scratch {
   hipStream_t stream = nullptr;
-  uint8_t* staging = nullptr;  // pinned, kStagingBytes
+  uint8_t* staging = nullptr;          // pinned, kStagingBytes
   hipEvent_t after_default = nullptr;  // see WithScratch
 };
 
@@ -156,9 +156,10 @@ bool WithScratch(int device, const char* what, Fn&& fn) {
   if (hipEventRecord(s.after_default, nullptr) != hipSuccess ||
       hipStreamWaitEvent(s.stream, s.after_default, 0) != hipSuccess) {
     (void)hipGetLastError();
-    MORI_UMBP_WARN("[DeviceChecksum] cannot order after device {}'s default stream: {} not "
-                   "checksummed",
-                   device, what);
+    MORI_UMBP_WARN(
+        "[DeviceChecksum] cannot order after device {}'s default stream: {} not "
+        "checksummed",
+        device, what);
     return false;
   }
   if (!fn(s)) {

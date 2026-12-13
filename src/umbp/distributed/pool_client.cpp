@@ -2327,7 +2327,9 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
       to_abort.push_back(write.slot);
       continue;
     }
-    commits.push_back(PoolCommitRequest{write.slot, *requests[write.request_index].key, {},
+    commits.push_back(PoolCommitRequest{write.slot,
+                                        *requests[write.request_index].key,
+                                        {},
                                         requests[write.request_index].checksum});
     commit_owner.push_back(write.request_index);
   }
@@ -3560,7 +3562,7 @@ std::vector<size_t> PoolClient::ServeLocalGetPart(const std::vector<std::string>
           "actual={:#010x}: returned as a miss; the copy here {}",
           keys[i], sizes[i], *resolutions[i].checksum, *actual[c],
           !check.empty() && check.front() == CopyCheck::kWithdrawn ? "was bad and is withdrawn"
-                                                                    : "is intact");
+                                                                   : "is intact");
     }
     CountReadChecksums("ok", "local", ok);
     CountReadChecksums("mismatch", "local", mismatched);
@@ -5684,9 +5686,9 @@ bool PoolClient::PrepareRemoteGetEntries(const std::vector<BatchGetItem>& items,
   resolve_req.set_omit_descs(have_descs);
   // A read that will not land the whole object cannot check it, so the owner
   // checks its copy before handing it out.
-  if (config_.verify_crc &&
-      std::any_of(items.begin(), items.end(),
-                  [](const BatchGetItem& item) { return !LandsWholeObject(item); })) {
+  if (config_.verify_crc && std::any_of(items.begin(), items.end(), [](const BatchGetItem& item) {
+        return !LandsWholeObject(item);
+      })) {
     for (const auto& item : items) resolve_req.add_owner_verify(!LandsWholeObject(item));
   }
 
@@ -5976,10 +5978,9 @@ void PoolClient::ValidateRemoteGetEntries(PeerConnection& peer,
   // A checksum mismatch is reported even with the check-after-read off: the
   // owner may be holding a bad copy that every other reader would get too.
   const bool validate = RemoteReadValidateEnabled();
-  const bool any_mismatch =
-      std::any_of(entries.begin(), entries.end(), [](const RemoteGetEntry& entry) {
-        return entry.checksum_mismatch && entry.generation != 0;
-      });
+  const bool any_mismatch = std::any_of(
+      entries.begin(), entries.end(),
+      [](const RemoteGetEntry& entry) { return entry.checksum_mismatch && entry.generation != 0; });
   if (!validate && !any_mismatch) return;
 
   // Name every entry that carries a generation.  0 means the medium does not

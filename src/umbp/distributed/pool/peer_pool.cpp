@@ -1055,9 +1055,9 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
       if (to_pull.count(index) != 0) {
         // Wait returned: finish and publish/abort atomically, without a gap in
         // which the expired pending slot could be reaped under this commit.
-        backend_results[i] = backend->FinishOwnerPull(
-            requests[index].slot.local_slot_id, requests[index].key, unfilled.count(index) == 0,
-            requests[index].expected_checksum);
+        backend_results[i] =
+            backend->FinishOwnerPull(requests[index].slot.local_slot_id, requests[index].key,
+                                     unfilled.count(index) == 0, requests[index].expected_checksum);
         continue;
       }
       committed.push_back(i);

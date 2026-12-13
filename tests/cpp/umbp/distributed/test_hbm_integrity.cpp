@@ -160,9 +160,9 @@ TEST(HbmIntegrity, ChecksumPathCost) {
     for (int it = 0; it < 25; ++it) {
       const auto t0 = std::chrono::steady_clock::now();
       fn();
-      if (it >= 5) t.push_back(std::chrono::duration<double, std::milli>(
-                                   std::chrono::steady_clock::now() - t0)
-                                   .count());
+      if (it >= 5)
+        t.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                        .count());
     }
     std::sort(t.begin(), t.end());
     return t[t.size() / 2];
@@ -176,7 +176,8 @@ TEST(HbmIntegrity, ChecksumPathCost) {
       median_ms([&] { ASSERT_TRUE(DeviceObjectChecksums(0, one_key, one_value, &out)); });
   volatile uint32_t sink = 0;
   const double cpu_batch = median_ms([&] {
-    for (int i = 0; i < kObjects; ++i) sink ^= ObjectChecksum(names[i], host.data() + i * kObject, kObject);
+    for (int i = 0; i < kObjects; ++i)
+      sink ^= ObjectChecksum(names[i], host.data() + i * kObject, kObject);
   });
   std::printf(
       "HBM_PATH_COST 64x2MiB batch: staged %.3f ms, cpu on host bytes %.3f ms;  "
@@ -191,8 +192,8 @@ class HbmBackendIntegrity : public ::testing::Test {
   static constexpr int kObjects = 64;
 
   void Start() {
-    backend_ = MakeHbmBackend(kPage, /*device=*/0, {2 * kObjects * kPage},
-                              std::chrono::seconds{30}, std::chrono::milliseconds{500});
+    backend_ = MakeHbmBackend(kPage, /*device=*/0, {2 * kObjects * kPage}, std::chrono::seconds{30},
+                              std::chrono::milliseconds{500});
     ASSERT_TRUE(backend_->Init(&registrar_));
   }
   void TearDown() override {
@@ -247,9 +248,9 @@ TEST_F(HbmBackendIntegrity, VerifyCopiesWithdrawsABadCopy) {
   EXPECT_EQ(Event(*backend_, "checksum_commit_mismatch"), 0u);
 
   ASSERT_NO_FATAL_FAILURE(FlipBit(pb[1], 17));  // in the second, partial page
-  EXPECT_EQ(backend_->VerifyCopies({"a", "b", "c"}, {0, 0, 0}),
-            (std::vector<CopyCheck>{CopyCheck::kIntact, CopyCheck::kWithdrawn,
-                                    CopyCheck::kIntact}));
+  EXPECT_EQ(
+      backend_->VerifyCopies({"a", "b", "c"}, {0, 0, 0}),
+      (std::vector<CopyCheck>{CopyCheck::kIntact, CopyCheck::kWithdrawn, CopyCheck::kIntact}));
   EXPECT_EQ(Event(*backend_, "checksum_verify_mismatch"), 1u);
   EXPECT_FALSE(backend_->Contains("b"));
   EXPECT_FALSE(Found(backend_->BatchResolve({"b"}, false, false, ResolveReader::kLocal)[0]));
@@ -264,9 +265,9 @@ TEST_F(HbmBackendIntegrity, CommitChecksTheExpectedChecksum) {
   for (bool match : {false, true}) {
     auto alloc = backend_->BatchAllocate({AllocateRequest{"m", value.size()}}).front();
     ASSERT_EQ(alloc.outcome, AllocateOutcome::kSuccessAllocated);
-    ASSERT_EQ(hipMemcpy(PageAddress(alloc.pages[0]), value.data(), value.size(),
-                        hipMemcpyHostToDevice),
-              hipSuccess);
+    ASSERT_EQ(
+        hipMemcpy(PageAddress(alloc.pages[0]), value.data(), value.size(), hipMemcpyHostToDevice),
+        hipSuccess);
     EXPECT_EQ(backend_->BatchCommit({CommitRequest{alloc.slot_id, "m", match ? good : good ^ 1u}})
                   .front()
                   .success,

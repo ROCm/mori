@@ -170,8 +170,7 @@ class EndToEndIntegrity : public ::testing::TestWithParam<TierType> {
   }
 
   // The stored copy's checksum and the address of byte `offset` of its value.
-  std::optional<uint32_t> Stored(const std::string& key, void** byte = nullptr,
-                                 size_t offset = 0) {
+  std::optional<uint32_t> Stored(const std::string& key, void** byte = nullptr, size_t offset = 0) {
     ResolvedEntry entry;
     if (!Medium()->AcquireMigrationRead(key, &entry, false)) return std::nullopt;
     Medium()->ReleaseMigrationRead(key);
@@ -273,7 +272,8 @@ TEST_P(EndToEndIntegrity, ARangedReadHasTheOwnerCheckTheCopy) {
                                     {{kOffset}, {kOffset}}),
             (std::vector<bool>{true, false}));
   const auto a = Pattern(0);
-  EXPECT_EQ(Read(dst_a, kSize), std::vector<char>(a.begin() + kOffset, a.begin() + kOffset + kSize));
+  EXPECT_EQ(Read(dst_a, kSize),
+            std::vector<char>(a.begin() + kOffset, a.begin() + kOffset + kSize));
   EXPECT_FALSE(Medium()->Contains("b"));
   EXPECT_EQ(Event(Medium(), "checksum_verify_ok"), 1u);
   EXPECT_EQ(Event(Medium(), "checksum_verify_mismatch"), 1u);
@@ -288,8 +288,8 @@ TEST_P(EndToEndIntegrity, ARangedPutCarriesTheWholeObjectsChecksum) {
   const void* head = Buffer(std::vector<char>(value.begin(), value.begin() + split));
   const void* tail = Buffer(std::vector<char>(value.begin() + split, value.end()));
   // Tail first: the checksum must not follow the order the ranges come in.
-  ASSERT_EQ(client_->BatchPutRanges({"r"}, {kObject}, {{tail, head}},
-                                    {{kObject - split, split}}, {{split, 0}}),
+  ASSERT_EQ(client_->BatchPutRanges({"r"}, {kObject}, {{tail, head}}, {{kObject - split, split}},
+                                    {{split, 0}}),
             std::vector<bool>{true});
   EXPECT_EQ(Stored("r"), ObjectChecksum("r", value.data(), value.size()));
   std::vector<std::vector<char>> got;
@@ -329,8 +329,7 @@ TEST_P(EndToEndIntegrity, OffServesAsBefore) {
   EXPECT_EQ(Event(Medium(), "checksum_put"), 0u);
 }
 
-INSTANTIATE_TEST_SUITE_P(Media, EndToEndIntegrity,
-                         ::testing::Values(TierType::DRAM, TierType::HBM),
+INSTANTIATE_TEST_SUITE_P(Media, EndToEndIntegrity, ::testing::Values(TierType::DRAM, TierType::HBM),
                          [](const ::testing::TestParamInfo<TierType>& info) {
                            return info.param == TierType::HBM ? std::string("HBM")
                                                               : std::string("DRAM");

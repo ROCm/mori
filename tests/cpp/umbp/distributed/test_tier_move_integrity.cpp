@@ -161,8 +161,8 @@ class TierMoveIntegrityTest : public ::testing::Test {
   // One DRAM and one SSD backend in a registry; either may be a corrupting one.
   template <class Dram = PageBackend, class Ssd = SsdBackend>
   void Build(TransferEngine& engine) {
-    auto dram = std::make_unique<Dram>(TierType::DRAM, kPage, DramConfig(), std::chrono::seconds{30},
-                                       std::chrono::seconds{30});
+    auto dram = std::make_unique<Dram>(TierType::DRAM, kPage, DramConfig(),
+                                       std::chrono::seconds{30}, std::chrono::seconds{30});
     ASSERT_TRUE(dram->Init(&engine));
     auto ssd = std::make_unique<Ssd>(SsdConfig());
     ASSERT_TRUE(ssd->Init(&registrar_));

@@ -636,9 +636,8 @@ CommitResult PageBackend::FinishOwnerPull(uint64_t slot_id, const std::string& k
                                           std::optional<uint32_t> expected_checksum) {
   // The pull hold keeps the slot from the reaper, so its pages are still the
   // copy's when the lock is taken below.
-  const auto checksum = copied && expected_checksum
-                            ? ChecksumPendingSlots({slot_id}, {key}).front()
-                            : std::optional<uint32_t>{};
+  const auto checksum = copied && expected_checksum ? ChecksumPendingSlots({slot_id}, {key}).front()
+                                                    : std::optional<uint32_t>{};
   std::unique_lock<std::shared_mutex> lock(mutex_);
   auto it = pending_.find(slot_id);
   if (it == pending_.end() || !it->second.owner_pull) return {};
@@ -873,7 +872,8 @@ std::vector<std::optional<uint32_t>> PageBackend::ChecksumObjects(
       return false;
     }
     for (const PageLocation& page : *pages[i]) {
-      if (page.buffer_index >= buffer_bases_.size() || buffer_bases_[page.buffer_index] == nullptr) {
+      if (page.buffer_index >= buffer_bases_.size() ||
+          buffer_bases_[page.buffer_index] == nullptr) {
         return false;
       }
     }
@@ -1147,8 +1147,9 @@ void PageBackend::ClearLocal() {
   // REMOVE events — the upcoming full-sync empty snapshot collapses
   // master's index.
   for (auto& [key, slot] : owned_) {
-    FreeOrDeferLocked(key, std::move(slot.pages), slot.read_lease_ns.load(std::memory_order_relaxed),
-                      std::move(slot.hold), /*pin_token=*/0);
+    FreeOrDeferLocked(key, std::move(slot.pages),
+                      slot.read_lease_ns.load(std::memory_order_relaxed), std::move(slot.hold),
+                      /*pin_token=*/0);
   }
   owned_.clear();
   {
