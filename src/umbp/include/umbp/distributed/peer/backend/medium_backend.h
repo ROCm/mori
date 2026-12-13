@@ -154,10 +154,10 @@ struct CommitRequest {
   uint64_t slot_id = 0;
   std::string key;
   // ObjectChecksum the committed bytes must have (umbp/common/checksum.h), when
-  // the caller knows it: a tier move carries the source's.  A medium that can
-  // check it does so before publishing, and a mismatch fails the commit with
-  // nothing published.  One that cannot check keeps it as the object's checksum.
-  // In-process only; not carried on the wire.
+  // the caller knows it: a writer's over its source, or a tier move's source.
+  // A medium that can check it does so before publishing, and a mismatch fails
+  // the commit with nothing published.  Either way it becomes the object's
+  // stored checksum.  Empty: the object is stored without one.
   std::optional<uint32_t> expected_checksum;
 };
 
@@ -222,10 +222,19 @@ struct ResolvedEntry {
   // not stamp copies.
   uint64_t generation = 0;
 
-  // The object's stored checksum (ObjectChecksum), set by AcquireMigrationRead
-  // so a tier move can hand it to the target's commit.  Empty when the medium
-  // keeps none for this copy.  In-process only; not carried on the wire.
+  // The object's stored checksum (ObjectChecksum): the writer's, checked at
+  // commit.  A whole-object reader checks what landed against it; a tier move
+  // hands it to the target's commit.  Empty when the copy was stored without
+  // one.
   std::optional<uint32_t> checksum;
+};
+
+// What VerifyCopies found for one copy.
+enum class CopyCheck {
+  kUnchecked,  // stored without a checksum, or its bytes could not be read
+  kIntact,     // the bytes match the stored checksum
+  kWithdrawn,  // they did not: the copy was withdrawn, as by Evict
+  kGone,       // that copy is no longer held (evicted, replaced, withdrawn)
 };
 
 // The next copy generation.  One counter for the whole process, so two media,
@@ -407,9 +416,11 @@ class MediumBackend : public MetricSource {
   // Begin fails if the slot is gone, expired, or already being copied. Only
   // Finish, called after the transfer has settled, may publish/free its pages.
   // If completion is unknown, leave the hold in place (including on exception).
+  // `expected_checksum`: as CommitRequest's.
   virtual bool BeginOwnerPull(uint64_t /*slot_id*/) { return false; }
   virtual CommitResult FinishOwnerPull(uint64_t /*slot_id*/, const std::string& /*key*/,
-                                       bool /*copied*/) {
+                                       bool /*copied*/,
+                                       std::optional<uint32_t> /*expected_checksum*/ = {}) {
     return {};
   }
 
@@ -491,6 +502,18 @@ class MediumBackend : public MetricSource {
   virtual std::vector<bool> BatchFinishReads(const std::vector<std::string>& keys,
                                              const std::vector<uint64_t>& generations) {
     return BatchStillHolds(keys, generations);
+  }
+
+  // Check the copies named by (key, generation) -- generation 0 names whatever
+  // copy is held -- against their stored checksums, and withdraw any that
+  // fail.  Asked for a copy about to be read in part, which its reader cannot
+  // check, and for one whose reader found a mismatch in what landed.  Reads
+  // every byte, so it is called on request and never on the plain read path.
+  // The default suits a medium that keeps no checksums.
+  virtual std::vector<CopyCheck> VerifyCopies(const std::vector<std::string>& keys,
+                                              const std::vector<uint64_t>& generations) {
+    (void)generations;
+    return std::vector<CopyCheck>(keys.size(), CopyCheck::kUnchecked);
   }
 
   // The medium's only eviction path, reached via PeerPool::Evict: frees keys a

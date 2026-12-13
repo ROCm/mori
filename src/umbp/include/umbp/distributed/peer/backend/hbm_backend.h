@@ -93,7 +93,6 @@ class HbmPageMemorySource final : public PageMemorySource {
 std::unique_ptr<MediumBackend> MakeHbmBackend(
     uint64_t page_size, int device, std::vector<uint64_t> buffer_sizes,
     std::chrono::milliseconds pending_ttl, std::chrono::milliseconds read_lease_ttl,
-    HbmPageMemorySource::Allocation allocation = HbmPageMemorySource::Allocation::kHip,
-    bool verify_crc = false);
+    HbmPageMemorySource::Allocation allocation = HbmPageMemorySource::Allocation::kHip);
 
 }  // namespace mori::umbp

@@ -610,7 +610,6 @@ bool ApplyBackendPolicy(const BackendPolicyConfig& policy, PoolClientConfig* con
                                                       : backend.name + "@" + std::to_string(device);
           instance.tier = TierType::HBM;
           instance.hbm.device = device;
-          instance.hbm.verify_crc = config->hbm.verify_crc;
           instance.hbm.buffer_sizes = {base + (i < remainder ? 1 : 0)};
           concrete_names.push_back(instance.name);
           concrete_backends.push_back(std::move(instance));

@@ -146,12 +146,10 @@ std::unique_ptr<MediumBackend> MakeHbmBackend(uint64_t page_size, int device,
                                               std::vector<uint64_t> buffer_sizes,
                                               std::chrono::milliseconds pending_ttl,
                                               std::chrono::milliseconds read_lease_ttl,
-                                              HbmPageMemorySource::Allocation allocation,
-                                              bool verify_crc) {
-  return std::make_unique<PageBackend>(
-      TierType::HBM, page_size, std::make_unique<HbmPageMemorySource>(device, allocation),
-      std::move(buffer_sizes), pending_ttl, read_lease_ttl, std::chrono::milliseconds{200},
-      kDefaultDramMaxMrBytes, std::vector<int>{}, verify_crc);
+                                              HbmPageMemorySource::Allocation allocation) {
+  return std::make_unique<PageBackend>(TierType::HBM, page_size,
+                                       std::make_unique<HbmPageMemorySource>(device, allocation),
+                                       std::move(buffer_sizes), pending_ttl, read_lease_ttl);
 }
 
 }  // namespace mori::umbp

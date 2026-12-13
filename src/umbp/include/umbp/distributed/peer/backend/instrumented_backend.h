@@ -89,6 +89,17 @@ class InstrumentedBackend final : public MediumBackend {
                                      const std::vector<uint64_t>& generations) override {
     return inner_->BatchFinishReads(keys, generations);
   }
+  // Must forward: the default checks nothing.  A withdrawn copy is a change.
+  std::vector<CopyCheck> VerifyCopies(const std::vector<std::string>& keys,
+                                      const std::vector<uint64_t>& generations) override {
+    auto out = inner_->VerifyCopies(keys, generations);
+    std::vector<std::string> withdrawn;
+    for (size_t i = 0; i < out.size() && i < keys.size(); ++i) {
+      if (out[i] == CopyCheck::kWithdrawn) withdrawn.push_back(keys[i]);
+    }
+    if (!withdrawn.empty()) NotifyChange(withdrawn);
+    return out;
+  }
   bool AcquireMigrationRead(const std::string& key, ResolvedEntry* resolved,
                             bool allow_file_ref) override {
     return inner_->AcquireMigrationRead(key, resolved, allow_file_ref);
@@ -137,7 +148,8 @@ class InstrumentedBackend final : public MediumBackend {
   std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>& reqs) override;
   std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& reqs) override;
   bool BeginOwnerPull(uint64_t slot_id) override { return inner_->BeginOwnerPull(slot_id); }
-  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) override;
+  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied,
+                               std::optional<uint32_t> expected_checksum = {}) override;
   std::vector<bool> BatchAbort(const std::vector<uint64_t>& slot_ids) override;
   std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,

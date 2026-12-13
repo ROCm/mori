@@ -129,6 +129,8 @@ message AllocateSlotResponse {
 message CommitSlotRequest {
   uint64 slot_id = 1;
   string key     = 2;
+  // See BatchCommitSlotEntry.checksum.
+  optional uint32 checksum = 3;
 }
 message CommitSlotResponse {
   bool success = 1;  // false if slot already reaped or unknown
@@ -157,6 +159,9 @@ message ResolveKeyResponse {
   uint64 size      = 5;
   // Which backend `pages` index into; a key lives entirely in one medium.
   uint32 backend_id = 6;
+  // The object's ObjectChecksum (CRC-32C over key then value), as its writer
+  // computed it.  Absent: stored without one.
+  optional uint32 checksum = 7;
 }
 
 // Master-driven eviction.  Idempotent: already-evicted keys produce a
@@ -201,6 +206,11 @@ message BatchCommitSlotEntry {
   // Owner-pull slots only: source ranges that tile the object. The source
   // must stay unchanged until this commit, or an abort of the slot, replies.
   repeated FabricDirectRange pull = 3;
+  // ObjectChecksum the writer took over its source before sending.  The owner
+  // checksums what landed and fails the commit, publishing nothing, if the two
+  // differ; on success it is stored and handed to readers.  Absent: the object
+  // is stored without one.
+  optional uint32 checksum = 4;
 }
 message BatchCommitSlotsRequest {
   repeated BatchCommitSlotEntry entries = 1;
@@ -247,6 +257,12 @@ message BatchResolveKeysRequest {
   // While it published one medium's, this flag suppressed the descriptors that
   // would have corrected the reader, and the miss became a wrong-memory read.
   bool omit_descs = 2;
+  // Per key (parallel to `keys`, or empty for none): check the stored copy
+  // against its checksum before handing it out, and withdraw it -- answering
+  // MISSING -- if it fails.  For a reader that will read only part of the
+  // object, which leaves it nothing to check against.  A whole-object reader
+  // checks what landed itself.
+  repeated bool owner_verify = 3;
 }
 
 enum ResolveStatus {
@@ -300,6 +316,10 @@ message BatchResolveKeysResponse {
   // The reader hands it back in ValidateReads.  0 = this medium does not stamp
   // copies (nothing to check); absent entirely = an old peer.
   repeated uint64 generation = 11;
+  // Per key: the object's ObjectChecksum as (1 << 32) | crc, or 0 when it was
+  // stored without one.  Empty when no key in the batch has one, and from an
+  // old peer.  A whole-object reader checks what landed against it.
+  repeated uint64 checksum = 12;
 }
 
 // Parallel arrays, one entry per key read.  backend_id and generation are the
@@ -313,6 +333,11 @@ message ValidateReadsRequest {
   // resolve answer a reader keeps is listed once.  An old reader never sets
   // this, and what it resolved waits out the lease as before.
   bool release = 4;
+  // Per key (parallel to `keys`, or empty for none): what landed did not match
+  // the checksum the resolve returned.  The peer checks the copy it handed
+  // out: a bad copy is withdrawn; a good one means the bytes changed on the
+  // way.  The reader has already turned the read into a miss either way.
+  repeated bool checksum_mismatch = 5;
 }
 
 message ValidateReadsResponse {

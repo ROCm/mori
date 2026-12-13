@@ -199,8 +199,6 @@ class PageBackend : public MediumBackend {
     // Local host base pointer of each buffer (same order as buffer_sizes);
     // may be empty when the buffers are not addressable here.
     std::vector<void*> buffer_bases;
-    // See OwnershipConfig::verify_crc.
-    bool verify_crc = false;
   };
 
   // Ownership config: sizes only.  Init(TransferEngine*) self-allocates one
@@ -219,11 +217,6 @@ class PageBackend : public MediumBackend {
     // (UMBP_DRAM_MAX_MR_BYTES); a bigger buffer is registered in several,
     // each its own allocator buffer on the same NUMA node.  0 = no limit.
     uint64_t max_mr_bytes = kDefaultDramMaxMrBytes;
-    // Checksum each object at commit and verify it before a resolve hands it
-    // out (UMBP_DRAM_VERIFY_CRC).  A copy that fails is withdrawn: the resolve
-    // misses, and the reader falls back to another copy or recomputes.  Off by
-    // default; see UMBPDramConfig::verify_crc for what it costs.
-    bool verify_crc = false;
   };
 
   // `pending_ttl` is the only TTL in the system.  After this elapses
@@ -254,8 +247,7 @@ class PageBackend : public MediumBackend {
               std::vector<uint64_t> buffer_sizes, std::chrono::milliseconds pending_ttl,
               std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500},
               std::chrono::milliseconds reaper_interval = std::chrono::milliseconds{200},
-              uint64_t max_mr_bytes = kDefaultDramMaxMrBytes, std::vector<int> numa_nodes = {},
-              bool verify_crc = false);
+              uint64_t max_mr_bytes = kDefaultDramMaxMrBytes, std::vector<int> numa_nodes = {});
 
   ~PageBackend() override;
 
@@ -291,7 +283,8 @@ class PageBackend : public MediumBackend {
   std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>& entries) override;
   std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& entries) override;
   bool BeginOwnerPull(uint64_t slot_id) override;
-  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) override;
+  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied,
+                               std::optional<uint32_t> expected_checksum = {}) override;
   std::vector<bool> BatchAbort(const std::vector<uint64_t>& slot_ids) override;
   std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
@@ -304,12 +297,14 @@ class PageBackend : public MediumBackend {
   std::vector<bool> BatchContains(const std::vector<std::string>& keys) const override;
   std::vector<bool> BatchStillHolds(const std::vector<std::string>& keys,
                                     const std::vector<uint64_t>& generations) const override;
+  std::vector<CopyCheck> VerifyCopies(const std::vector<std::string>& keys,
+                                      const std::vector<uint64_t>& generations) override;
   std::vector<EvictResult> Evict(const std::vector<std::string>& keys) override;
 
   uint64_t PageSize() const override { return page_size_; }
 
-  // Checksum counts: what was checksummed at commit, what a resolve verified,
-  // what failed and was withdrawn, and what was served unverified.
+  // Checksum counts: objects committed with a checksum, commits that failed
+  // it, and what VerifyCopies found.
   std::vector<MetricSample> SampleMetrics() const override;
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override;
 
@@ -461,22 +456,25 @@ class PageBackend : public MediumBackend {
 
   AllocateResult AllocateLocked(const std::string& key, uint64_t size,
                                 int preferred_numa_node = -1);
-  // `checksum` is what ChecksumPendingSlots took over the slot's bytes;
-  // `expected` what the caller says they must be (CommitRequest).  A mismatch
-  // drops the slot and publishes nothing.  When the bytes could not be read,
-  // `expected` is kept as the object's checksum.
+  // `expected` is what the writer says the bytes are (CommitRequest), and
+  // becomes the object's stored checksum; `checksum` what ChecksumPendingSlots
+  // took over what landed.  A mismatch drops the slot and publishes nothing.
   bool CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed,
                     std::optional<uint32_t> checksum = std::nullopt,
                     std::optional<uint32_t> expected = std::nullopt);
 
-  // ---- integrity (see OwnershipConfig::verify_crc) ----
+  // ---- integrity ----
+  //
+  // No switch here: the writer decides.  An object committed with an expected
+  // checksum is checked against what landed and stored with it; one without is
+  // stored without.  Reads are checked by their reader, or by VerifyCopies.
 
   // ObjectChecksum of each object: keys[i]'s value is the first sizes[i] bytes
   // of *pages[i], in object order.  Host-readable buffers are read here; any
   // others go to the medium (PageMemorySource::ObjectChecksums) as one batch.
-  // Empty for an object that cannot be checksummed, and for all of them when
-  // verification is off.  Reads the pages without the lock: the caller must
-  // hold them still, as a pending slot, a hold, a lease or a pin does.
+  // Empty for an object that cannot be checksummed.  Reads the pages without
+  // the lock: the caller must hold them still, as a pending slot, a hold, a
+  // lease or a pin does.
   std::vector<std::optional<uint32_t>> ChecksumObjects(
       const std::vector<const std::string*>& keys,
       const std::vector<const std::vector<PageLocation>*>& pages,
@@ -484,21 +482,13 @@ class PageBackend : public MediumBackend {
   std::optional<uint32_t> ChecksumPages(const std::string& key,
                                         const std::vector<PageLocation>& pages,
                                         uint64_t size) const;
-  // Verification is on and this medium's bytes can be checksummed somewhere.
+  // This medium's bytes can be checksummed somewhere.
   bool CanChecksum() const;
 
-  // The checksum each slot in `slot_ids` would commit with, taken outside the
+  // The checksum of what landed in each slot of `slot_ids`, taken outside the
   // lock.  Parallel to `slot_ids`; empty for an unknown slot.
   std::vector<std::optional<uint32_t>> ChecksumPendingSlots(
       const std::vector<uint64_t>& slot_ids, const std::vector<std::string>& keys) const;
-
-  // Check every found entry of `out` against `expected` (taken with the entry,
-  // under the same lock).  A mismatch is withdrawn and its entry turned into a
-  // miss.  Call without mutex_ held; the entries' holds and leases keep their
-  // pages still while their bytes are read.
-  void VerifyResolved(const std::vector<std::string>& keys,
-                      const std::vector<std::optional<uint32_t>>& expected,
-                      std::vector<ResolvedEntry>* out);
 
   // Caller MUST hold `mutex_` exclusively.  Withdraw the copy of `key` stamped
   // `generation`: it stops resolving at once and a REMOVE goes to the master,
@@ -671,18 +661,17 @@ class PageBackend : public MediumBackend {
   mori::io::MemoryLocationType buffer_loc_ = mori::io::MemoryLocationType::CPU;
   int buffer_device_ = -1;
 
-  // ---- integrity (see OwnershipConfig::verify_crc) ----
-  bool verify_crc_ = false;
+  // ---- integrity ----
   // PageMemorySource::HostReadable, mirrored like buffer_loc_.  The TierConfig
   // constructor's buffers are the caller's host memory.
   bool host_readable_ = true;
   std::atomic<uint64_t> checksum_put_{0};
   std::atomic<uint64_t> checksum_put_bytes_{0};
-  std::atomic<uint64_t> checksum_get_ok_{0};
-  std::atomic<uint64_t> checksum_get_bytes_{0};
-  std::atomic<uint64_t> checksum_get_mismatch_{0};
-  std::atomic<uint64_t> checksum_get_unverified_{0};
   std::atomic<uint64_t> checksum_commit_mismatch_{0};
+  std::atomic<uint64_t> checksum_verify_ok_{0};
+  std::atomic<uint64_t> checksum_verify_bytes_{0};
+  std::atomic<uint64_t> checksum_verify_mismatch_{0};
+  std::atomic<uint64_t> checksum_verify_unchecked_{0};
   std::atomic<uint64_t> checksum_move_source_mismatch_{0};
 
   bool owns_memory_ = false;  // true once Init() has self-allocated

@@ -59,6 +59,7 @@ std::vector<ResolvedKeyEntry> SampleEntries() {
   entries[0].size = 3 * 4096;
   entries[0].pages = {{0, 10}, {1, 11}, {0, 12}};
   entries[0].generation = 0x9e3779b97f4a7c15ull;  // uses the full 64 bits
+  entries[0].checksum = 0;                        // a checksum of 0 is still one
 
   entries[1].found = false;  // miss: no tier / size / pages
 
@@ -67,6 +68,7 @@ std::vector<ResolvedKeyEntry> SampleEntries() {
   entries[2].size = 4096;
   entries[2].pages = {{2, 7}};
   entries[2].generation = 7;
+  entries[2].checksum = 0xFFFFFFFFu;
 
   entries[3].found = true;
   entries[3].tier = TierType::SSD;
@@ -86,6 +88,7 @@ void ExpectKeyMatches(const ResolvedKeyEntry& src, const DecodedResolveKey& dec)
   EXPECT_EQ(src.tier, dec.tier);
   EXPECT_EQ(src.size, dec.size);
   EXPECT_EQ(src.generation, dec.generation);
+  EXPECT_EQ(src.checksum, dec.checksum);
   ASSERT_EQ(src.pages.size(), dec.pages.size());
   for (size_t p = 0; p < src.pages.size(); ++p) {
     EXPECT_EQ(src.pages[p].buffer_index, dec.pages[p].buffer_index);
@@ -204,6 +207,33 @@ TEST(BatchResolveCodec, DecodesLegacyFoundOnlyResponse) {
   // A peer that predates `generation` reads as "unstamped": the reader has
   // nothing to check, and never calls a ValidateReads that peer lacks.
   EXPECT_EQ(decoded.keys[0].generation, 0u);
+  // Nor does it hand out checksums: the read is served unchecked.
+  EXPECT_FALSE(decoded.keys[0].checksum);
+}
+
+// A batch where no object has a checksum pays nothing for the array; one where
+// any does carries one entry per key.
+TEST(BatchResolveCodec, ChecksumArrayOnlyWhenNeeded) {
+  std::vector<ResolvedKeyEntry> entries(2);
+  for (auto& e : entries) {
+    e.found = true;
+    e.size = 4096;
+    e.pages = {{0, 1}};
+  }
+  ::umbp::BatchResolveKeysResponse resp;
+  EncodeBatchResolveResponse(entries, 4096, {}, &resp);
+  EXPECT_EQ(resp.checksum_size(), 0);
+
+  entries[1].checksum = 42;
+  EncodeBatchResolveResponse(entries, 4096, {}, &resp);
+  ASSERT_EQ(resp.checksum_size(), 2);
+  const auto decoded = DecodeBatchResolveResponse(resp);
+  ASSERT_EQ(decoded.keys.size(), 2u);
+  EXPECT_FALSE(decoded.keys[0].checksum);
+  EXPECT_EQ(decoded.keys[1].checksum, 42u);
+
+  resp.mutable_checksum()->RemoveLast();
+  EXPECT_TRUE(DecodeBatchResolveResponse(resp).keys.empty());  // all-or-nothing
 }
 
 TEST(BatchResolveCodec, MalformedGenerationLengthRejected) {

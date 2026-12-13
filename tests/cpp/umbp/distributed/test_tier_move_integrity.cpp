@@ -153,7 +153,6 @@ class TierMoveIntegrityTest : public ::testing::Test {
   static PageBackend::OwnershipConfig DramConfig() {
     PageBackend::OwnershipConfig cfg;
     cfg.buffer_sizes = {8 * kPage};
-    cfg.verify_crc = true;  // off by default
     return cfg;
   }
 
@@ -180,6 +179,7 @@ class TierMoveIntegrityTest : public ::testing::Test {
     return v;
   }
 
+  // As a writer with checksums on puts it: with its checksum over the source.
   void Put(MediumBackend* backend, TransferEngine& engine, const std::string& key,
            const std::vector<char>& payload) {
     const auto slot = backend->BatchAllocate({AllocateRequest{key, payload.size()}})[0];
@@ -190,7 +190,8 @@ class TierMoveIntegrityTest : public ::testing::Test {
     put.dst_offset = static_cast<uint64_t>(slot.pages[0].page_index) * kPage;
     put.size = payload.size();
     ASSERT_TRUE(engine.Transfer({put}, nullptr));
-    ASSERT_TRUE(backend->BatchCommit({CommitRequest{slot.slot_id, key}})[0].success);
+    const uint32_t checksum = ObjectChecksum(key, payload.data(), payload.size());
+    ASSERT_TRUE(backend->BatchCommit({CommitRequest{slot.slot_id, key, checksum}})[0].success);
   }
 
   // The checksum a medium reports for `key` through a migration read.

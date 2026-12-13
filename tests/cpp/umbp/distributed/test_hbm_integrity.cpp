@@ -190,10 +190,9 @@ class HbmBackendIntegrity : public ::testing::Test {
   static constexpr uint64_t kPage = 2ULL << 20;
   static constexpr int kObjects = 64;
 
-  void Start(bool verify) {
+  void Start() {
     backend_ = MakeHbmBackend(kPage, /*device=*/0, {2 * kObjects * kPage},
-                              std::chrono::seconds{30}, std::chrono::milliseconds{500},
-                              HbmPageMemorySource::Allocation::kHip, verify);
+                              std::chrono::seconds{30}, std::chrono::milliseconds{500});
     ASSERT_TRUE(backend_->Init(&registrar_));
   }
   void TearDown() override {
@@ -205,7 +204,8 @@ class HbmBackendIntegrity : public ::testing::Test {
            static_cast<uint64_t>(page.page_index) * kPage;
   }
 
-  // Put `value` the way a writer's copy would land it in HBM, then commit.
+  // Put `value` the way a writer's copy would land it in HBM, then commit with
+  // the writer's checksum.
   void Put(const std::string& key, const std::vector<uint8_t>& value,
            std::vector<PageLocation>* pages = nullptr) {
     auto alloc = backend_->BatchAllocate({AllocateRequest{key, value.size()}}).front();
@@ -216,7 +216,9 @@ class HbmBackendIntegrity : public ::testing::Test {
                           hipMemcpyHostToDevice),
                 hipSuccess);
     }
-    ASSERT_TRUE(backend_->BatchCommit({CommitRequest{alloc.slot_id, key}}).front().success);
+    const uint32_t checksum = ObjectChecksum(key, value.data(), value.size());
+    ASSERT_TRUE(
+        backend_->BatchCommit({CommitRequest{alloc.slot_id, key, checksum}}).front().success);
     if (pages) *pages = alloc.pages;
   }
 
@@ -231,46 +233,32 @@ class HbmBackendIntegrity : public ::testing::Test {
   std::unique_ptr<MediumBackend> backend_;
 };
 
-TEST_F(HbmBackendIntegrity, OffByDefault) {
-  if (!HaveGpu()) GTEST_SKIP() << "no GPU visible";
-  EXPECT_FALSE(HbmOwnershipConfig{}.verify_crc);
-  ASSERT_NO_FATAL_FAILURE(Start(/*verify=*/false));
-  ASSERT_NO_FATAL_FAILURE(Put("a", RandomBytes(kPage, 1)));
-  EXPECT_TRUE(Found(backend_->BatchResolve({"a"}, false, false, ResolveReader::kLocal)[0]));
-  EXPECT_EQ(Event(*backend_, "checksum_put"), 0u);
-  EXPECT_EQ(Event(*backend_, "checksum_get_ok"), 0u);
-}
-
 // The DRAM acceptance case on HBM: one flipped bit in one object of a batch.
-TEST_F(HbmBackendIntegrity, FlippedBitMissesAndStaysWithdrawn) {
+// The committed checksum held because the staged one is the host's; the bad
+// copy is withdrawn, its neighbours stay.
+TEST_F(HbmBackendIntegrity, VerifyCopiesWithdrawsABadCopy) {
   if (!HaveGpu()) GTEST_SKIP() << "no GPU visible";
-  ASSERT_NO_FATAL_FAILURE(Start(/*verify=*/true));
+  ASSERT_NO_FATAL_FAILURE(Start());
   std::vector<PageLocation> pb;
   ASSERT_NO_FATAL_FAILURE(Put("a", RandomBytes(kPage + 4096, 1)));
   ASSERT_NO_FATAL_FAILURE(Put("b", RandomBytes(kPage + 4096, 2), &pb));
   ASSERT_NO_FATAL_FAILURE(Put("c", RandomBytes(100, 3)));
   EXPECT_EQ(Event(*backend_, "checksum_put"), 3u);
-  // The staged checksum is the host's: the committed value is ObjectChecksum.
-  ResolvedEntry moved;
-  ASSERT_TRUE(backend_->AcquireMigrationRead("c", &moved, false));
-  const auto c = RandomBytes(100, 3);
-  EXPECT_EQ(moved.checksum, ObjectChecksum("c", c.data(), c.size()));
-  backend_->ReleaseMigrationRead("c");
+  EXPECT_EQ(Event(*backend_, "checksum_commit_mismatch"), 0u);
 
   ASSERT_NO_FATAL_FAILURE(FlipBit(pb[1], 17));  // in the second, partial page
-  auto got = backend_->BatchResolve({"a", "b", "c"}, false, false, ResolveReader::kLocal);
-  EXPECT_TRUE(Found(got[0]));
-  EXPECT_FALSE(Found(got[1]));
-  EXPECT_TRUE(Found(got[2]));
-  EXPECT_EQ(Event(*backend_, "checksum_get_mismatch"), 1u);
+  EXPECT_EQ(backend_->VerifyCopies({"a", "b", "c"}, {0, 0, 0}),
+            (std::vector<CopyCheck>{CopyCheck::kIntact, CopyCheck::kWithdrawn,
+                                    CopyCheck::kIntact}));
+  EXPECT_EQ(Event(*backend_, "checksum_verify_mismatch"), 1u);
   EXPECT_FALSE(backend_->Contains("b"));
   EXPECT_FALSE(Found(backend_->BatchResolve({"b"}, false, false, ResolveReader::kLocal)[0]));
 }
 
-// A tier move into HBM checks what landed against the source's checksum.
+// A put or tier move into HBM checks what landed against the writer's checksum.
 TEST_F(HbmBackendIntegrity, CommitChecksTheExpectedChecksum) {
   if (!HaveGpu()) GTEST_SKIP() << "no GPU visible";
-  ASSERT_NO_FATAL_FAILURE(Start(/*verify=*/true));
+  ASSERT_NO_FATAL_FAILURE(Start());
   const auto value = RandomBytes(kPage, 9);
   const uint32_t good = ObjectChecksum("m", value.data(), value.size());
   for (bool match : {false, true}) {
@@ -287,39 +275,34 @@ TEST_F(HbmBackendIntegrity, CommitChecksTheExpectedChecksum) {
   EXPECT_EQ(Event(*backend_, "checksum_commit_mismatch"), 1u);
 }
 
-// What verifying costs on HBM: a 64 x 2 MiB batch resolve, verification on vs
-// off.  Printed, not asserted: a number for the overhead report.
+// What an owner-side check costs on HBM (a ranged reader's, or a reported
+// mismatch): VerifyCopies over a 64 x 2 MiB batch and over one object.
+// Printed, not asserted: a number for the overhead report.
 TEST_F(HbmBackendIntegrity, BatchVerifyCost) {
   if (!HaveGpu()) GTEST_SKIP() << "no GPU visible";
-  std::map<bool, std::pair<double, double>> ms;  // verify -> (batch resolve, one-object resolve)
-  for (bool verify : {false, true}) {
-    if (backend_) backend_->Shutdown();
-    ASSERT_NO_FATAL_FAILURE(Start(verify));
-    std::vector<std::string> keys;
-    for (int i = 0; i < kObjects; ++i) {
-      keys.push_back("k" + std::to_string(i));
-      ASSERT_NO_FATAL_FAILURE(Put(keys.back(), RandomBytes(kPage, 100 + i)));
-    }
-    std::vector<double> batch, single;
-    for (int it = 0; it < 25; ++it) {
-      auto t0 = std::chrono::steady_clock::now();
-      auto got = backend_->BatchResolve(keys, false, false, ResolveReader::kLocal);
-      const auto t1 = std::chrono::steady_clock::now();
-      for (const auto& e : got) ASSERT_TRUE(Found(e));
-      got = backend_->BatchResolve({keys[it % kObjects]}, false, false, ResolveReader::kLocal);
-      const auto t2 = std::chrono::steady_clock::now();
-      if (it < 5) continue;
-      batch.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-      single.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
-    }
-    std::sort(batch.begin(), batch.end());
-    std::sort(single.begin(), single.end());
-    ms[verify] = {batch[batch.size() / 2], single[single.size() / 2]};
+  ASSERT_NO_FATAL_FAILURE(Start());
+  std::vector<std::string> keys;
+  for (int i = 0; i < kObjects; ++i) {
+    keys.push_back("k" + std::to_string(i));
+    ASSERT_NO_FATAL_FAILURE(Put(keys.back(), RandomBytes(kPage, 100 + i)));
   }
-  std::printf(
-      "HBM_VERIFY_COST 64x2MiB batch resolve p50: off %.3f ms, on %.3f ms; "
-      "one 2MiB object: off %.1f us, on %.1f us\n",
-      ms[false].first, ms[true].first, ms[false].second * 1e3, ms[true].second * 1e3);
+  const std::vector<uint64_t> any(keys.size(), 0);
+  std::vector<double> batch, single;
+  for (int it = 0; it < 25; ++it) {
+    auto t0 = std::chrono::steady_clock::now();
+    const auto got = backend_->VerifyCopies(keys, any);
+    const auto t1 = std::chrono::steady_clock::now();
+    for (const auto check : got) ASSERT_EQ(check, CopyCheck::kIntact);
+    (void)backend_->VerifyCopies({keys[it % kObjects]}, {0});
+    const auto t2 = std::chrono::steady_clock::now();
+    if (it < 5) continue;
+    batch.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+    single.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
+  }
+  std::sort(batch.begin(), batch.end());
+  std::sort(single.begin(), single.end());
+  std::printf("HBM_VERIFY_COST VerifyCopies p50: 64x2MiB batch %.3f ms; one 2MiB object %.1f us\n",
+              batch[batch.size() / 2], single[single.size() / 2] * 1e3);
 }
 
 }  // namespace
