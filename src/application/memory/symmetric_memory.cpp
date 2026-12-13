@@ -366,10 +366,27 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
 void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
   if (memObjPool.find(localPtr) == memObjPool.end()) return;
 
-  RdmaDeviceContext* rdmaDeviceContext = context.GetRdmaDeviceContext();
-  if (rdmaDeviceContext) rdmaDeviceContext->DeregisterRdmaMemoryRegion(localPtr);
-
+  // Heap allocations borrow the heap's resources and are released as such, not as owners.
+  if (staticSubRegions_.count(localPtr) != 0) {
+    DeregisterStaticHeapSubRegion(localPtr);
+    return;
+  }
   SymmMemObjPtr memObjPtr = memObjPool.at(localPtr);
+  if (memObjPtr.cpu->vmmLkeyInfo != nullptr) {
+    VMMDeregisterSymmMemObj(localPtr);
+    return;
+  }
+
+  ReleaseSymmMemObj(memObjPtr);
+  memObjPool.erase(localPtr);
+}
+
+void SymmMemManager::DeregisterStaticHeap(SymmMemObjPtr heapObj) { ReleaseSymmMemObj(heapObj); }
+
+void SymmMemManager::ReleaseSymmMemObj(SymmMemObjPtr memObjPtr) {
+  RdmaDeviceContext* rdmaDeviceContext = context.GetRdmaDeviceContext();
+  if (rdmaDeviceContext) rdmaDeviceContext->DeregisterRdmaMemoryRegion(memObjPtr.cpu->localPtr);
+
   SymmMemObj gpuMemObjHost{};
   bool haveGpuMemObjHost = false;
   hipError_t copyErr =
@@ -447,8 +464,6 @@ void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
     freeGpuMetadata(gpuMemObjHost.peerRkeys, "peerRkeys");
   }
   freeGpuMetadata(memObjPtr.gpu, "SymmMemObj");
-
-  memObjPool.erase(localPtr);
 }
 
 SymmMemObjPtr SymmMemManager::RegisterStaticHeapSubRegion(void* localPtr, size_t size,
@@ -519,6 +534,7 @@ SymmMemObjPtr SymmMemManager::RegisterStaticHeapSubRegion(void* localPtr, size_t
   }
 
   memObjPool.insert({localPtr, SymmMemObjPtr{cpuMemObj, gpuMemObj}});
+  staticSubRegions_.insert(localPtr);
   return memObjPool.at(localPtr);
 }
 
@@ -539,6 +555,7 @@ void SymmMemManager::DeregisterStaticHeapSubRegion(void* localPtr) {
   HIP_RUNTIME_CHECK(hipFree(memObjPtr.gpu));
 
   memObjPool.erase(localPtr);
+  staticSubRegions_.erase(localPtr);
 }
 
 void SymmMemManager::VMMDeregisterSymmMemObj(void* localPtr) {

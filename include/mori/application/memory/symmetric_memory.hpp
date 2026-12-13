@@ -30,6 +30,7 @@
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "mori/application/application_device_types.hpp"
@@ -67,6 +68,9 @@ class SymmMemManager {
   // Static Heap Operations
   SymmMemObjPtr RegisterStaticHeapSubRegion(void* localPtr, size_t size, SymmMemObjPtr* heapObj);
   void DeregisterStaticHeapSubRegion(void* localPtr);
+  // Releases everything RegisterSymmMemObj acquired for the static heap, including the IPC
+  // mappings of the peers' heaps. Does not free the heap itself.
+  void DeregisterStaticHeap(SymmMemObjPtr heapObj);
 
   // VMM Heap Operations
   bool InitializeVMMHeap(size_t virtualSize, size_t chunkSize = 0,
@@ -104,6 +108,10 @@ class SymmMemManager {
   BootstrapNetwork& bootNet;
   Context& context;
   std::unordered_map<void*, SymmMemObjPtr> memObjPool;
+  // Entries of memObjPool that borrow the static heap's IPC mappings, MR and SDMA state.
+  std::unordered_set<void*> staticSubRegions_;
+
+  void ReleaseSymmMemObj(SymmMemObjPtr memObjPtr);
 
   // VMM Heap State
   struct VMMChunkInfo {

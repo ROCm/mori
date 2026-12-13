@@ -63,6 +63,14 @@ if(BUILD_SHMEM AND WITH_MPI)
   endif()
 endif()
 
+# ShmemFinalize between two processes. Needs two GPUs, so it is not registered with ctest.
+if(BUILD_SHMEM)
+  add_executable(test_shmem_finalize shmem/test_shmem_finalize.cpp)
+  target_include_directories(test_shmem_finalize PRIVATE ${CMAKE_SOURCE_DIR}/include
+                                                         ${CMAKE_SOURCE_DIR})
+  target_link_libraries(test_shmem_finalize mori_shmem gtest_main hip::host)
+endif()
+
 # Core logging is header-only (spdlog); test its thread-safety independently of
 # BUILD_IO. Run under ThreadSanitizer to actually prove the maps are safe.
 add_executable(test_logging utils/test_logging.cpp)

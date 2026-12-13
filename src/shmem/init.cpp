@@ -852,24 +852,8 @@ static void FinalizeVMMHeap(ShmemStates* states) {
 static void FinalizeStaticHeap(ShmemStates* states) {
   MORI_SHMEM_TRACE("Finalizing static heap");
 
-  // Free CPU-side metadata
-  free(states->memoryStates->staticHeapObj.cpu->peerPtrs);
-  free(states->memoryStates->staticHeapObj.cpu->peerRkeys);
-  free(states->memoryStates->staticHeapObj.cpu->ipcMemHandles);
-
-  // Deregister RDMA memory region
-  application::RdmaDeviceContext* rdmaDeviceContext =
-      states->rdmaStates->commContext->GetRdmaDeviceContext();
-  if (rdmaDeviceContext) {
-    rdmaDeviceContext->DeregisterRdmaMemoryRegion(states->memoryStates->staticHeapBasePtr);
-  }
-
-  free(states->memoryStates->staticHeapObj.cpu);
-
-  // Clean up GPU side metadata
-  HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapObj.gpu->peerPtrs));
-  HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapObj.gpu->peerRkeys));
-  HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapObj.gpu));
+  // A peer's heap stays resident until its importers close their mappings of it.
+  states->memoryStates->symmMemMgr->DeregisterStaticHeap(states->memoryStates->staticHeapObj);
 
   // Free the actual heap memory
   HIP_RUNTIME_CHECK(hipFree(states->memoryStates->staticHeapBasePtr));
