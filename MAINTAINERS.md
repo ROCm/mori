@@ -72,7 +72,3 @@ A maintainer:
 - triages, reviews, and lands the high-priority pull requests of their module;
 - answers user questions about their module;
 - keeps the user and developer documentation of their module correct.
-
-## Emeritus maintainers
-
-None.
