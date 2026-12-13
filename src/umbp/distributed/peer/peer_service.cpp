@@ -626,11 +626,15 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
               bad_keys[j]);
           break;
         case CopyCheck::kUnchecked:
-        case CopyCheck::kGone:
           MORI_UMBP_WARN(
               "[PeerService] a reader's copy of key='{}' arrived corrupted; the copy here could "
-              "not be checked (no checksum, or no longer held)",
+              "not be checked",
               bad_keys[j]);
+          break;
+        case CopyCheck::kGone:
+          // The copy was freed or replaced under the read: the reader read
+          // other bytes, which is an eviction race, not corruption.  The
+          // answer below tells it so, and it counts the read as stale.
           break;
       }
     }

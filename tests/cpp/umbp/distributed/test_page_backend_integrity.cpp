@@ -43,6 +43,7 @@
 #include "umbp/common/checksum.h"
 #include "umbp/common/config.h"
 #include "umbp/distributed/config.h"
+#include "umbp/distributed/peer/backend/instrumented_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/range_map.h"
 
@@ -291,6 +292,33 @@ TEST(PageBackendIntegrity, MigrationPinKeepsWithdrawnPagesUntilReleased) {
 
   backend->ReleaseMigrationRead("a");
   EXPECT_TRUE(WaitForAvailable(*backend, before + pages.size() * kPage));
+}
+
+// A move that finds its source bad withdraws it; through the metrics decorator
+// that is announced as a change, as VerifyCopies' withdrawals are.
+TEST(PageBackendIntegrity, AWithdrawnMoveSourceIsAnnounced) {
+  auto inner = MakeHostBackend();
+  ASSERT_NE(inner, nullptr);
+  PageBackend* page = inner.get();
+  auto backend = MakeInstrumentedBackend(std::move(inner));
+  std::vector<std::string> changed;
+  backend->SetChangeHook([&changed](const std::vector<std::string>& keys) {
+    changed.insert(changed.end(), keys.begin(), keys.end());
+  });
+  std::vector<PageLocation> pages;
+  ASSERT_NO_FATAL_FAILURE(Put(*page, "a", Value(1), &pages));
+  changed.clear();
+
+  FlipBit(*page, pages, 21);
+  ResolvedEntry entry;
+  EXPECT_FALSE(backend->AcquireMigrationRead("a", &entry, false));
+  EXPECT_FALSE(backend->Contains("a"));
+  EXPECT_EQ(changed, std::vector<std::string>{"a"});
+
+  // A key that was never there is no change.
+  changed.clear();
+  EXPECT_FALSE(backend->AcquireMigrationRead("absent", &entry, false));
+  EXPECT_TRUE(changed.empty());
 }
 
 // An owner-pull put publishes through FinishOwnerPull, not BatchCommit, and is

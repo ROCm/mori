@@ -39,12 +39,12 @@ struct DeviceChecksumPiece {
 // number the host computes over the same bytes, so an HBM object's checksum is
 // comparable with its DRAM or SSD copy's.
 //
-// The way Mooncake Store checksums GPU buffers: each value is copied to pinned
-// host memory in 8 MiB pieces and checksummed on the CPU.  No kernel, so no
-// compute units are taken from whatever else runs on the GPU; the copies go
-// through the DMA engines on a non-blocking stream of this module's own, so
-// they never wait for, or hold up, work queued on the device's other streams
-// (Mooncake's blocking hipMemcpy on the null stream does both).
+// Each value is copied to pinned host memory in 8 MiB pieces and checksummed
+// on the CPU.  No kernel, so no compute units are taken from whatever else runs
+// on the GPU.  The copies go through the DMA engines on a non-blocking stream
+// of this module's own, ordered after what was already queued on the default
+// stream (where UMBP's copies run, so the bytes they wrote have landed) and
+// before nothing: later work on any stream does not wait for a checksum.
 //
 // Thread-safe, from any thread: each call takes a stream and an 8 MiB pinned
 // buffer from a per-device pool, which grows to the most calls ever running at

@@ -148,8 +148,10 @@ class TierMoveIntegrityTest : public ::testing::Test {
     cfg.ssd.ssd.storage_dir = dir_.string();
     cfg.ssd.ssd.capacity_bytes = 64ULL * 1024 * 1024;
     cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+    cfg.ssd.ssd.verify_crc = ssd_record_crcs_;
     return cfg;
   }
+  bool ssd_record_crcs_ = true;  // UMBP_SSD_VERIFY_CRC
   static PageBackend::OwnershipConfig DramConfig() {
     PageBackend::OwnershipConfig cfg;
     cfg.buffer_sizes = {8 * kPage};
@@ -283,6 +285,39 @@ TEST_F(TierMoveIntegrityTest, BadStagedSsdTargetIsNotPublished) {
   EXPECT_TRUE(dram_->Contains("k"));
   EXPECT_EQ(Events(*ssd_)["checksum_commit_mismatch"], 1u);
 
+  ssd->corrupt = false;
+  EXPECT_TRUE(executor.Execute("k", dram_id_, {ssd_id_}, /*remove_source=*/true).success);
+}
+
+// UMBP_SSD_VERIFY_CRC=0 turns off the SSD tier's own record CRCs, not the
+// checks a writer asks for: a move that brings its checksum is still held to
+// it, staged and in place alike.
+TEST_F(TierMoveIntegrityTest, SsdRecordCrcsOffStillCheckAStagedMovesChecksum) {
+  ssd_record_crcs_ = false;
+  ASSERT_NO_FATAL_FAILURE((Build<PageBackend, CorruptOnCommit<SsdBackend>>(memory_only_)));
+  auto* ssd = static_cast<CorruptOnCommit<SsdBackend>*>(ssd_);
+  ASSERT_NO_FATAL_FAILURE(Put(dram_, memory_only_, "k", Payload(3)));
+  TierTransitionExecutor executor(registry_.get(), &memory_only_);
+  ssd->corrupt = true;
+  EXPECT_FALSE(executor.Execute("k", dram_id_, {ssd_id_}, /*remove_source=*/true).success);
+  EXPECT_FALSE(ssd_->Contains("k"));
+  EXPECT_TRUE(dram_->Contains("k"));
+  EXPECT_EQ(Events(*ssd_)["checksum_commit_mismatch"], 1u);
+  ssd->corrupt = false;
+  EXPECT_TRUE(executor.Execute("k", dram_id_, {ssd_id_}, /*remove_source=*/true).success);
+}
+
+TEST_F(TierMoveIntegrityTest, SsdRecordCrcsOffStillCheckAnInPlaceMovesChecksum) {
+  ssd_record_crcs_ = false;
+  ASSERT_NO_FATAL_FAILURE((Build<PageBackend, CorruptOnCommit<SsdBackend>>(files_)));
+  auto* ssd = static_cast<CorruptOnCommit<SsdBackend>*>(ssd_);
+  ASSERT_NO_FATAL_FAILURE(Put(dram_, files_, "k", Payload(3)));
+  TierTransitionExecutor executor(registry_.get(), &files_);
+  ssd->corrupt = true;
+  EXPECT_FALSE(executor.Execute("k", dram_id_, {ssd_id_}, /*remove_source=*/true).success);
+  EXPECT_FALSE(ssd_->Contains("k"));
+  EXPECT_TRUE(dram_->Contains("k"));
+  EXPECT_EQ(Events(*ssd_)["checksum_commit_mismatch"], 1u);
   ssd->corrupt = false;
   EXPECT_TRUE(executor.Execute("k", dram_id_, {ssd_id_}, /*remove_source=*/true).success);
 }

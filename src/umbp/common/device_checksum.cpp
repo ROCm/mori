@@ -36,10 +36,11 @@ namespace {
 
 constexpr size_t kStagingBytes = 8ULL << 20;
 
-// A stream and a pinned staging buffer on one device.
+// A stream, a pinned staging buffer and an ordering event on one device.
 struct Scratch {
   hipStream_t stream = nullptr;
   uint8_t* staging = nullptr;  // pinned, kStagingBytes
+  hipEvent_t after_default = nullptr;  // see WithScratch
 };
 
 // Per device, a free list shared by every thread: callers include short-lived
@@ -73,6 +74,11 @@ class ScratchLease {
     if (hipStreamCreateWithFlags(&fresh->stream, hipStreamNonBlocking) != hipSuccess) return;
     if (hipHostMalloc(reinterpret_cast<void**>(&fresh->staging), kStagingBytes,
                       hipHostMallocDefault) != hipSuccess) {
+      (void)hipStreamDestroy(fresh->stream);
+      return;
+    }
+    if (hipEventCreateWithFlags(&fresh->after_default, hipEventDisableTiming) != hipSuccess) {
+      (void)hipHostFree(fresh->staging);
       (void)hipStreamDestroy(fresh->stream);
       return;
     }
@@ -141,7 +147,21 @@ bool WithScratch(int device, const char* what, Fn&& fn) {
     MORI_UMBP_WARN("[DeviceChecksum] no staging on device {}: {} not checksummed", device, what);
     return false;
   }
-  if (!fn(*lease.get())) {
+  // Order the staging copies behind what is already queued on the default
+  // stream, where UMBP's own copies run: a hipMemcpy that wrote these bytes
+  // may have returned before landing (device to device, or from pageable host
+  // memory).  A device-side wait on this stream only; later work on the
+  // default stream does not wait for the checksum.
+  Scratch& s = *lease.get();
+  if (hipEventRecord(s.after_default, nullptr) != hipSuccess ||
+      hipStreamWaitEvent(s.stream, s.after_default, 0) != hipSuccess) {
+    (void)hipGetLastError();
+    MORI_UMBP_WARN("[DeviceChecksum] cannot order after device {}'s default stream: {} not "
+                   "checksummed",
+                   device, what);
+    return false;
+  }
+  if (!fn(s)) {
     MORI_UMBP_WARN("[DeviceChecksum] copy from device {} failed: {} not checksummed", device, what);
     return false;
   }

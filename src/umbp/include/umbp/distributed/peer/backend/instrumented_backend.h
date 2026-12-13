@@ -100,9 +100,15 @@ class InstrumentedBackend final : public MediumBackend {
     if (!withdrawn.empty()) NotifyChange(withdrawn);
     return out;
   }
+  // A medium withdraws a move's source that fails its checksum, which is a
+  // change like VerifyCopies'.  The answer alone does not say why it failed,
+  // so a key that was held before and is gone after is reported.
   bool AcquireMigrationRead(const std::string& key, ResolvedEntry* resolved,
                             bool allow_file_ref) override {
-    return inner_->AcquireMigrationRead(key, resolved, allow_file_ref);
+    const bool held = inner_->Contains(key);
+    const bool acquired = inner_->AcquireMigrationRead(key, resolved, allow_file_ref);
+    if (!acquired && held && !inner_->Contains(key)) NotifyChange({key});
+    return acquired;
   }
   void ReleaseMigrationRead(const std::string& key) override { inner_->ReleaseMigrationRead(key); }
   std::vector<KvEvent> DrainPendingEvents() override { return inner_->DrainPendingEvents(); }

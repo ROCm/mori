@@ -528,9 +528,8 @@ std::vector<AllocateResult> PageBackend::BatchAllocate(
 // ---------------------------------------------------------------------------
 
 bool PageBackend::Commit(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed) {
-  const auto checksum = ChecksumPendingSlots({slot_id}, {key}).front();
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  return CommitLocked(slot_id, key, bytes_committed, checksum);
+  return CommitLocked(slot_id, key, bytes_committed);
 }
 
 bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed,
@@ -683,22 +682,22 @@ ResolvedEntry PageBackend::Resolve(const std::string& key) {
   // Shared: this reads owned_ only.  The lease is an atomic and the LRU has
   // its own lock, so neither needs exclusion here.
   std::shared_lock<std::shared_mutex> lock(mutex_);
-  std::vector<ResolvedEntry> r(1);
+  ResolvedEntry r;
   auto it = owned_.find(key);
-  if (it == owned_.end()) return r.front();
-  r[0].outcome = ResolveOutcome::kFound;
-  r[0].found = true;
-  r[0].pages = it->second.pages;
-  r[0].size = it->second.size;
-  r[0].page_size = page_size_;
-  r[0].generation = it->second.generation;
-  r[0].checksum = it->second.checksum;
+  if (it == owned_.end()) return r;
+  r.outcome = ResolveOutcome::kFound;
+  r.found = true;
+  r.pages = it->second.pages;
+  r.size = it->second.size;
+  r.page_size = page_size_;
+  r.generation = it->second.generation;
+  r.checksum = it->second.checksum;
   // Extend the read lease so concurrent Evict reports bytes_freed=0 for
   // this key.  CAS-max rather than a plain store: with a shared lock two
   // readers can renew the same key at once, and neither may shorten it.
   RenewLeaseAtomic(it->second, SteadyNs(std::chrono::steady_clock::now() + read_lease_ttl_));
   TouchLru(key, it->second);
-  return r.front();
+  return r;
 }
 
 std::vector<ResolvedEntry> PageBackend::BatchResolve(const std::vector<std::string>& keys,

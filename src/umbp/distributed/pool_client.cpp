@@ -1673,6 +1673,10 @@ void PoolClient::CountReadChecksums(const char* result, const char* traffic, dou
 }
 
 bool PoolClient::LandsWholeObject(const BatchGetItem& item) {
+  // A read with no one landing address (a direct ranged read into the caller's
+  // own ranges) leaves the reader nothing contiguous to check, so it counts as
+  // partial and the owner checks, whatever its spans cover.
+  if (item.dst == nullptr && item.dst_ref == nullptr) return false;
   if (!item.Ranged()) return true;
   // Packed in span order at the destination, so spans that tile the object in
   // order land it exactly as stored.
@@ -1720,7 +1724,6 @@ void PoolClient::CheckLandedRemoteGets(std::vector<RemoteGetEntry>& entries) {
     outcome[t] = *sum == *entry.checksum ? kOk : kMismatch;
   });
   double ok = 0.0;
-  double mismatched = 0.0;
   for (size_t t = 0; t < todo.size(); ++t) {
     auto& entry = entries[todo[t]];
     if (outcome[t] == kOk) {
@@ -1728,24 +1731,34 @@ void PoolClient::CheckLandedRemoteGets(std::vector<RemoteGetEntry>& entries) {
     } else if (outcome[t] == kUnread) {
       unverified += 1.0;
     } else {
-      mismatched += 1.0;
+      // A miss either way.  Logged and counted only once ValidateReads has
+      // said whether the copy was replaced under the read, which is an
+      // ordinary eviction race rather than corruption.
       entry.failed = true;
       entry.checksum_mismatch = true;
-      MORI_UMBP_ERROR(
-          "[PoolClient] checksum mismatch on a remote read key='{}' node='{}' size={} "
-          "expected={:#010x} actual={:#010x}: returned as a miss, reported to the owner",
-          *entry.item->key, entry.item->route.node_id, entry.item->size, *entry.checksum,
-          actual[t]);
+      entry.landed_checksum = actual[t];
     }
   }
   CountReadChecksums("ok", "remote", ok);
-  CountReadChecksums("mismatch", "remote", mismatched);
   CountReadChecksums("unverified", "remote", unverified);
-  if (mismatched > 0.0) {
-    CountMetric(MORI_UMBP_METRIC_CLIENT_REMOTE_GET_DROPPED_TOTAL,
-                MORI_UMBP_METRIC_CLIENT_REMOTE_GET_DROPPED_TOTAL_HELP, {{"reason", "checksum"}},
-                mismatched);
+}
+
+void PoolClient::NoteRemoteChecksumMismatches(const std::vector<RemoteGetEntry>& entries) {
+  double mismatched = 0.0;
+  for (const auto& entry : entries) {
+    if (!entry.checksum_mismatch || entry.stale) continue;
+    mismatched += 1.0;
+    MORI_UMBP_ERROR(
+        "[PoolClient] checksum mismatch on a remote read key='{}' node='{}' size={} "
+        "expected={:#010x} actual={:#010x}: returned as a miss, reported to the owner",
+        *entry.item->key, entry.item->route.node_id, entry.item->size, *entry.checksum,
+        entry.landed_checksum);
   }
+  if (mismatched == 0.0) return;
+  CountReadChecksums("mismatch", "remote", mismatched);
+  CountMetric(MORI_UMBP_METRIC_CLIENT_REMOTE_GET_DROPPED_TOTAL,
+              MORI_UMBP_METRIC_CLIENT_REMOTE_GET_DROPPED_TOTAL_HELP, {{"reason", "checksum"}},
+              mismatched);
 }
 
 void PoolClient::VerifyLocalCopiesForRangedRead(const std::vector<std::string>& keys,
@@ -5646,6 +5659,7 @@ void PoolClient::WaitRemoteBatchGet(RemoteGetInFlight& f, std::vector<bool>* res
     PhaseTimer check_timer(t_remote_leg ? t_remote_leg->check : nullptr);
     ValidateRemoteGetEntries(*f.peer, f.entries);
   }
+  NoteRemoteChecksumMismatches(f.entries);
   // Nothing to copy out here even for a staged read: the engine owns its bounce
   // pool and lands the bytes in the user's dst before its Wait returns.
   PhaseTimer final_timer(t_remote_leg ? t_remote_leg->final_ : nullptr);
@@ -5978,6 +5992,10 @@ void PoolClient::ValidateRemoteGetEntries(PeerConnection& peer,
   req.set_release(true);
   std::vector<size_t> asked;    // entries whose answer is used
   std::vector<int> asked_slot;  // their position in the request
+  // Checksum mismatches, whose answer says whether the copy was replaced
+  // under the read: an eviction race, not corruption.
+  std::vector<size_t> mismatched;
+  std::vector<int> mismatched_slot;
   for (size_t i = 0; i < entries.size(); ++i) {
     const auto& entry = entries[i];
     if (entry.generation == 0) continue;
@@ -5985,6 +6003,10 @@ void PoolClient::ValidateRemoteGetEntries(PeerConnection& peer,
     if (validate && !entry.failed) {
       asked.push_back(i);
       asked_slot.push_back(req.keys_size());
+    }
+    if (entry.checksum_mismatch) {
+      mismatched.push_back(i);
+      mismatched_slot.push_back(req.keys_size());
     }
     req.add_keys(*entry.item->key);
     req.add_backend_id(entry.plan.backend_id);
@@ -6023,6 +6045,11 @@ void PoolClient::ValidateRemoteGetEntries(PeerConnection& peer,
   std::vector<size_t> stale;
   for (size_t j = 0; j < asked.size(); ++j) {
     if (!resp.still_valid(asked_slot[j])) stale.push_back(asked[j]);
+  }
+  for (size_t j = 0; j < mismatched.size(); ++j) {
+    if (resp.still_valid(mismatched_slot[j])) continue;
+    entries[mismatched[j]].stale = true;
+    stale.push_back(mismatched[j]);
   }
   if (stale.empty()) return;
   MORI_UMBP_WARN(

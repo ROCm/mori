@@ -1235,8 +1235,12 @@ class PoolClient {
     bool failed = false;
     // The object's stored checksum, as the resolve returned it.
     std::optional<uint32_t> checksum;
-    // What landed did not match `checksum`; reported in ValidateReads.
+    // What landed did not match `checksum` (it was `landed_checksum`);
+    // reported in ValidateReads.  `stale`: the peer then said the copy had
+    // been replaced under the read, which explains the mismatch.
     bool checksum_mismatch = false;
+    uint32_t landed_checksum = 0;
+    bool stale = false;
   };
 
   bool AllocateRemotePutEntries(const std::vector<BatchPutItem>& items,
@@ -1275,6 +1279,9 @@ class PoolClient {
   // Check each landed whole-object entry against its checksum.  A mismatch is
   // failed (a miss) and flagged, for ValidateRemoteGetEntries to report.
   void CheckLandedRemoteGets(std::vector<RemoteGetEntry>& entries);
+  // After ValidateRemoteGetEntries: log and count the mismatches it did not
+  // explain as a copy replaced under the read.
+  void NoteRemoteChecksumMismatches(const std::vector<RemoteGetEntry>& entries);
   // Ask each holder to check the copies of `indices` that a local ranged read
   // is about to take part of; one withdrawn or gone loses its holder, so the
   // read looks for the key elsewhere.

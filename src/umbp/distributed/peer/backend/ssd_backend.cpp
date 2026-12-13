@@ -540,8 +540,10 @@ std::vector<CommitResult> SsdBackend::BatchCommit(const std::vector<CommitReques
     const void* src = StagingPagePtr(slots[i].span.first_page);
     if (src == nullptr) continue;
     // Checked before the write, which would otherwise checksum whatever landed
-    // in staging and store bad bytes under a good CRC.
-    if (entries[i].expected_checksum && cfg_.ssd.ssd.verify_crc) {
+    // in staging and store bad bytes under a good CRC.  Whenever the writer
+    // sent one, as the DRAM and HBM media do: UMBP_SSD_VERIFY_CRC governs the
+    // record CRCs this tier keeps, not the checks its writers ask for.
+    if (entries[i].expected_checksum) {
       const uint32_t actual = ObjectChecksum(entries[i].key, src, slots[i].size);
       if (actual != *entries[i].expected_checksum) {
         staged_checksum_mismatches_.fetch_add(1, std::memory_order_relaxed);

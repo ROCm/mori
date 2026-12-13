@@ -1343,9 +1343,10 @@ bool SSDTier::CommitRecord(const std::string& key, const RecordReservation& r) {
   // A value written in place was never checksummed by this tier.  When the
   // writer knows what it must be, read it back and check before committing: a
   // tier move must not publish an SSD copy that differs from its source.
+  // Whatever UMBP_SSD_VERIFY_CRC says: the writer asked for the check.
   bool ok = true;
   std::optional<uint32_t> crc;
-  if (r.expected_checksum && ssd_config_.verify_crc) {
+  if (r.expected_checksum) {
     const size_t size = static_cast<size_t>(r.location.value_size);
     AlignedBuffer value(size);
     IoStatus read;
