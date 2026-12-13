@@ -101,9 +101,9 @@ class EndToEndIntegrity : public ::testing::TestWithParam<TierType> {
     cfg.medium = GetParam();
     if (GetParam() == TierType::HBM) {
       cfg.hbm.device = 0;
-      cfg.hbm.buffer_sizes = {64 * kPage};
+      cfg.hbm.buffer_sizes = {512 * kPage};
     } else {
-      cfg.dram.buffer_sizes = {64 * kPage};
+      cfg.dram.buffer_sizes = {512 * kPage};
     }
     cfg.verify_crc = verify;
     client_ = std::make_unique<PoolClient>(std::move(cfg));
@@ -295,6 +295,24 @@ TEST_P(EndToEndIntegrity, ARangedPutCarriesTheWholeObjectsChecksum) {
   std::vector<std::vector<char>> got;
   ASSERT_EQ(GetAll({"r"}, &got), std::vector<bool>{true});
   EXPECT_EQ(got[0], value);
+}
+
+// One object per put, large, committed straight after its copy: what the owner
+// checks must be the bytes the copy left, not what the page held before it.  On
+// HBM with a GPU source that copy is device-to-device, which hipMemcpy returns
+// from before it lands unless the engine waits for it.
+TEST_P(EndToEndIntegrity, SinglePutsCommitWhatTheCopyLanded) {
+  ASSERT_NO_FATAL_FAILURE(Start(/*verify=*/true));
+  constexpr size_t kLarge = 8 * kPage + 123;
+  std::vector<char> value(kLarge);
+  for (size_t i = 0; i < kLarge; ++i) value[i] = static_cast<char>((i * 7 + 3) & 0xFF);
+  const void* src = Buffer(value);
+  for (int i = 0; i < 20; ++i) {
+    const std::string key = "single/" + std::to_string(i);
+    ASSERT_TRUE(client_->Put(key, src, kLarge)) << key;
+    EXPECT_EQ(Stored(key), ObjectChecksum(key, value.data(), value.size())) << key;
+  }
+  EXPECT_EQ(Event(Medium(), "checksum_commit_mismatch"), 0u);
 }
 
 // With checksums off nothing is computed and nothing is caught: objects carry
