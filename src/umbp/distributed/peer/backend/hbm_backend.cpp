@@ -23,8 +23,6 @@
 
 #include <hip/hip_runtime.h>
 
-#include <cstdlib>
-#include <string>
 #include <utility>
 
 #include "mori/utils/mori_log.hpp"
@@ -141,14 +139,7 @@ void HbmPageMemorySource::Release() {
 bool HbmPageMemorySource::ObjectChecksums(
     const std::vector<const std::string*>& keys,
     const std::vector<std::vector<DeviceChecksumPiece>>& values, std::vector<uint32_t>* out) const {
-  // UMBP_HBM_CHECKSUM_PATH=host checksums on the CPU through pinned staging,
-  // the way Mooncake does; the default keeps the bytes on the GPU.
-  static const bool host = [] {
-    const char* path = std::getenv("UMBP_HBM_CHECKSUM_PATH");
-    return path != nullptr && std::string(path) == "host";
-  }();
-  return host ? HostStagedObjectChecksums(device_, keys, values, out)
-              : DeviceObjectChecksums(device_, keys, values, out);
+  return DeviceObjectChecksums(device_, keys, values, out);
 }
 
 std::unique_ptr<MediumBackend> MakeHbmBackend(uint64_t page_size, int device,

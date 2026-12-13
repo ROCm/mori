@@ -92,7 +92,7 @@ endif()
 # Core static library
 set(UMBP_CORE_SRCS
     common/checksum.cpp
-    common/device_checksum.hip
+    common/device_checksum.cpp
     common/device_copy.cpp
     storage/io/storage_io_driver.cpp
     storage/io/posix_storage_io_driver.cpp

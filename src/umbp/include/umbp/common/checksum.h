@@ -52,17 +52,6 @@ uint32_t Crc32cUpdatePortable(const void* data, size_t size, uint32_t crc = kCrc
 // one value can be checksummed independently (threads, pages, a GPU) and merged.
 uint32_t Crc32cCombine(uint32_t crc_a, uint32_t crc_b, uint64_t len_b);
 
-// What feeding `len` zero bytes does to a CRC register: crc * x^(8 * len) mod P.
-// A register's update is linear, so the register after M from a start state S
-// is Crc32cShift(S, |M|) ^ (M's register from 0): values checksummed in pieces,
-// elsewhere (device_checksum.h), are assembled from this.
-uint32_t Crc32cShift(uint32_t crc, uint64_t len);
-
-// x^(8 * 2^j) mod P for j = 0..63, the factors Crc32cShift multiplies in for
-// each set bit j of `len`, for code that does the same arithmetic on a GPU.
-inline constexpr int kCrc32cShiftPowers = 64;
-const uint32_t* Crc32cShiftPowers();
-
 // ObjectChecksum for a value held in pieces (pages): construct with the key,
 // Update each piece in object order, Finish.
 class ObjectChecksumBuilder {

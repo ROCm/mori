@@ -420,8 +420,8 @@ inline bool HbmVerifyCrcFromEnvironment() {
 struct UMBPHbmConfig {
   int device = 0;               // GPU ordinal the pool is allocated on
   uint64_t capacity_bytes = 0;  // single-buffer pool size
-  // UMBPDramConfig::verify_crc for HBM objects, checksummed on their GPU (one
-  // kernel launch per batch).  Off by default, like DRAM.
+  // UMBPDramConfig::verify_crc for HBM objects, copied through pinned host
+  // memory and checksummed on the CPU.  Off by default, like DRAM.
   bool verify_crc = HbmVerifyCrcFromEnvironment();
 };
 

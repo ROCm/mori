@@ -38,25 +38,18 @@ struct DeviceChecksumPiece {
 // number the host computes over the same bytes, so an HBM object's checksum is
 // comparable with its DRAM or SSD copy's.
 //
-// One kernel launch for the whole batch.  Every thread takes a 256-byte chunk,
-// computes its CRC from a zero register, and a block merges its chunks with
-// precomputed powers of x -- CRC is linear, so the pieces add up to the whole.
-// The host then folds in the key and the initial register.  The bytes never
-// leave the GPU.
+// The way Mooncake Store checksums GPU buffers: each value is copied to pinned
+// host memory in 8 MiB pieces and checksummed on the CPU.  No kernel, so no
+// compute units are taken from whatever else runs on the GPU; the copies go
+// through the DMA engines on a non-blocking stream of this module's own, so
+// they never wait for, or hold up, work queued on the device's other streams
+// (Mooncake's blocking hipMemcpy on the null stream does both).
 //
-// Thread-safe; a calling thread keeps a stream and scratch per device.  False,
-// with `out` untouched, if the work could not be issued: the caller then has
+// Thread-safe; a calling thread keeps a stream and an 8 MiB pinned buffer per
+// device.  False, with `out` untouched, if a copy fails: the caller then has
 // no checksum for these objects.
 bool DeviceObjectChecksums(int device, const std::vector<const std::string*>& keys,
                            const std::vector<std::vector<DeviceChecksumPiece>>& values,
                            std::vector<uint32_t>* out);
-
-// The same checksums the way Mooncake Store checksums GPU buffers: copy each
-// value to pinned host memory in 8 MiB pieces and checksum it on the CPU, one
-// piece after another.  Kept as the baseline the kernel is measured against
-// (UMBP_HBM_CHECKSUM_PATH=host).  Same contract as DeviceObjectChecksums.
-bool HostStagedObjectChecksums(int device, const std::vector<const std::string*>& keys,
-                               const std::vector<std::vector<DeviceChecksumPiece>>& values,
-                               std::vector<uint32_t>* out);
 
 }  // namespace mori::umbp

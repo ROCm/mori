@@ -173,17 +173,6 @@ TEST(Checksum, CombineBeyondFourGiB) {
   EXPECT_EQ(Crc32cCombine(Finished(a, 0, a.size()), z, z_len), ~streamed);
 }
 
-// Crc32cShift is what zero bytes do to a register (zeros from a zero register
-// add nothing), which is what lets the GPU sum chunks computed apart.
-TEST(Checksum, ShiftEqualsFeedingZeros) {
-  const std::vector<uint8_t> zeros(100003, 0);
-  for (uint32_t state : {kCrc32cInit, 0x12345678u, 1u}) {
-    for (size_t n : {size_t{0}, size_t{1}, size_t{7}, size_t{4096}, size_t{12289}, zeros.size()}) {
-      EXPECT_EQ(Crc32cShift(state, n), Crc32cUpdate(zeros.data(), n, state)) << "n=" << n;
-    }
-  }
-}
-
 // The fault the integrity checks exist for: any single flipped bit is caught.
 TEST(Checksum, EverySingleBitFlipIsDetected) {
   const std::string key = "victim";

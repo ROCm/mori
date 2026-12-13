@@ -67,8 +67,8 @@ class HbmPageMemorySource final : public PageMemorySource {
   }
   int Device() const override { return device_; }
   bool HostReadable() const override { return false; }
-  // On the GPU that holds them, one kernel launch per batch (device_checksum.h):
-  // the bytes never cross to the host.
+  // Copied through pinned host memory and checksummed on the CPU
+  // (device_checksum.h): no kernel, and no compute units taken from the GPU.
   bool ObjectChecksums(const std::vector<const std::string*>& keys,
                        const std::vector<std::vector<DeviceChecksumPiece>>& values,
                        std::vector<uint32_t>* out) const override;

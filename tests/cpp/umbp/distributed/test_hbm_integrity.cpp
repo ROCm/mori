@@ -20,9 +20,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// HBM integrity: objects in GPU memory are checksummed on the GPU
-// (device_checksum.h) with the number the host computes over the same bytes, so
-// an HBM copy is checked exactly like a DRAM one.  Skips without a GPU.
+// HBM integrity: objects in GPU memory are copied through pinned host memory
+// and checksummed on the CPU (device_checksum.h), giving the number the host
+// computes over the same bytes, so an HBM copy is checked exactly like a DRAM
+// one.  Skips without a GPU.
 
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
@@ -83,12 +84,12 @@ bool Found(const ResolvedEntry& entry) {
   return EffectiveResolveOutcome(entry) == ResolveOutcome::kFound;
 }
 
-// The GPU and the host agree on every shape a value can take: empty, shorter
-// than a chunk, not a multiple of 16, unaligned pieces, many pieces.
-TEST(HbmIntegrity, GpuChecksumEqualsHostChecksum) {
+// Staged and host checksums agree on every shape a value can take: empty, one
+// byte, unaligned pieces, many pieces, a piece longer than the 8 MiB staging.
+TEST(HbmIntegrity, StagedChecksumEqualsHostChecksum) {
   if (!HaveGpu()) GTEST_SKIP() << "no GPU visible";
   ASSERT_EQ(hipSetDevice(0), hipSuccess);
-  const size_t total = 5 << 20;
+  const size_t total = 20 << 20;
   const auto host = RandomBytes(total, 7);
   uint8_t* device = nullptr;
   ASSERT_EQ(hipMalloc(reinterpret_cast<void**>(&device), total), hipSuccess);
@@ -107,6 +108,7 @@ TEST(HbmIntegrity, GpuChecksumEqualsHostChecksum) {
       {"page-plus-tail", {{0, (2 << 20) + 77}}},
       {"scattered", {{(4 << 20) + 5, 4099}, {17, 65536}, {(2 << 20) + 1, 300000}}},
       {"", {{100, 12345}}},
+      {"beyond-staging", {{3, (17 << 20) + 5}}},
   };
   std::vector<const std::string*> keys;
   std::vector<std::vector<DeviceChecksumPiece>> values;
@@ -122,23 +124,19 @@ TEST(HbmIntegrity, GpuChecksumEqualsHostChecksum) {
     values.push_back(std::move(pieces));
     expected.push_back(builder.Finish());
   }
-  for (bool gpu : {true, false}) {
-    std::vector<uint32_t> got;
-    ASSERT_TRUE(gpu ? DeviceObjectChecksums(0, keys, values, &got)
-                    : HostStagedObjectChecksums(0, keys, values, &got));
-    ASSERT_EQ(got.size(), expected.size());
-    for (size_t i = 0; i < expected.size(); ++i) {
-      EXPECT_EQ(got[i], expected[i]) << (gpu ? "gpu" : "host-staged") << " shape '"
-                                     << shapes[i].key << "'";
-    }
+  std::vector<uint32_t> got;
+  ASSERT_TRUE(DeviceObjectChecksums(0, keys, values, &got));
+  ASSERT_EQ(got.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(got[i], expected[i]) << "shape '" << shapes[i].key << "'";
   }
   (void)hipFree(device);
 }
 
-// The two ways to checksum GPU-resident objects, on the same 64 x 2 MiB: the
-// kernel, and Mooncake's (copy to pinned host memory, CPU checksum), with the
-// CPU checksum of the same bytes already in host memory as a reference.
-// Printed, not asserted: numbers for choosing the default.
+// Checksumming GPU-resident objects on the same 64 x 2 MiB, staged through
+// pinned host memory, with the CPU checksum of the same bytes already in host
+// memory as a reference.  Printed, not asserted: numbers for the overhead
+// report.
 TEST(HbmIntegrity, ChecksumPathCost) {
   if (!HaveGpu()) GTEST_SKIP() << "no GPU visible";
   ASSERT_EQ(hipSetDevice(0), hipSuccess);
@@ -172,20 +170,18 @@ TEST(HbmIntegrity, ChecksumPathCost) {
   std::vector<uint32_t> out;
   const std::vector<const std::string*> one_key = {keys[0]};
   const std::vector<std::vector<DeviceChecksumPiece>> one_value = {values[0]};
-  const double gpu_batch = median_ms([&] { ASSERT_TRUE(DeviceObjectChecksums(0, keys, values, &out)); });
-  const double gpu_one = median_ms([&] { ASSERT_TRUE(DeviceObjectChecksums(0, one_key, one_value, &out)); });
-  const double host_batch =
-      median_ms([&] { ASSERT_TRUE(HostStagedObjectChecksums(0, keys, values, &out)); });
-  const double host_one =
-      median_ms([&] { ASSERT_TRUE(HostStagedObjectChecksums(0, one_key, one_value, &out)); });
+  const double staged_batch =
+      median_ms([&] { ASSERT_TRUE(DeviceObjectChecksums(0, keys, values, &out)); });
+  const double staged_one =
+      median_ms([&] { ASSERT_TRUE(DeviceObjectChecksums(0, one_key, one_value, &out)); });
   volatile uint32_t sink = 0;
   const double cpu_batch = median_ms([&] {
     for (int i = 0; i < kObjects; ++i) sink ^= ObjectChecksum(names[i], host.data() + i * kObject, kObject);
   });
   std::printf(
-      "HBM_PATH_COST 64x2MiB batch: gpu kernel %.3f ms, host-staged (Mooncake-style) %.3f ms, "
-      "cpu on host bytes %.3f ms;  one 2MiB object: gpu %.1f us, host-staged %.1f us\n",
-      gpu_batch, host_batch, cpu_batch, gpu_one * 1e3, host_one * 1e3);
+      "HBM_PATH_COST 64x2MiB batch: staged %.3f ms, cpu on host bytes %.3f ms;  "
+      "one 2MiB object: staged %.1f us\n",
+      staged_batch, cpu_batch, staged_one * 1e3);
   (void)hipFree(device);
 }
 
@@ -254,7 +250,7 @@ TEST_F(HbmBackendIntegrity, FlippedBitMissesAndStaysWithdrawn) {
   ASSERT_NO_FATAL_FAILURE(Put("b", RandomBytes(kPage + 4096, 2), &pb));
   ASSERT_NO_FATAL_FAILURE(Put("c", RandomBytes(100, 3)));
   EXPECT_EQ(Event(*backend_, "checksum_put"), 3u);
-  // The GPU checksum is the host's: the committed value is ObjectChecksum.
+  // The staged checksum is the host's: the committed value is ObjectChecksum.
   ResolvedEntry moved;
   ASSERT_TRUE(backend_->AcquireMigrationRead("c", &moved, false));
   const auto c = RandomBytes(100, 3);

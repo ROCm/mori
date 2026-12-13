@@ -180,14 +180,4 @@ uint32_t Crc32cCombine(uint32_t crc_a, uint32_t crc_b, uint64_t len_b) {
   return MultModP(X2nModP(len_b, kMaxShift), crc_a) ^ crc_b;
 }
 
-uint32_t Crc32cShift(uint32_t crc, uint64_t len) {
-  return MultModP(X2nModP(len, kMaxShift), crc);
-}
-
-const uint32_t* Crc32cShiftPowers() {
-  // X2nTable entry k is x^(2^k); a byte length's bit j stands for 8 * 2^j bits.
-  static const X2nTable table;
-  return table.entry + kMaxShift;
-}
-
 }  // namespace mori::umbp
