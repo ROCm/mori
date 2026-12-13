@@ -163,8 +163,7 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("numa_strict", &UMBPDramConfig::numa_strict)
       .def_readwrite("prefault_threads", &UMBPDramConfig::prefault_threads)
       .def_readwrite("max_mr_bytes", &UMBPDramConfig::max_mr_bytes)
-      .def_readwrite("prefault", &UMBPDramConfig::prefault)
-      .def_readwrite("verify_crc", &UMBPDramConfig::verify_crc);
+      .def_readwrite("prefault", &UMBPDramConfig::prefault);
 
   py::class_<UMBPIoConfig>(m, "UMBPIoConfig")
       .def(py::init<>())
@@ -259,8 +258,7 @@ void RegisterMoriUmbp(py::module_& m) {
   py::class_<UMBPHbmConfig>(m, "UMBPHbmConfig")
       .def(py::init<>())
       .def_readwrite("device", &UMBPHbmConfig::device)
-      .def_readwrite("capacity_bytes", &UMBPHbmConfig::capacity_bytes)
-      .def_readwrite("verify_crc", &UMBPHbmConfig::verify_crc);
+      .def_readwrite("capacity_bytes", &UMBPHbmConfig::capacity_bytes);
 
   py::class_<UMBPDistributedConfig>(m, "UMBPDistributedConfig")
       .def(py::init<>())
@@ -350,7 +348,8 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("distributed", &UMBPConfig::distributed)
       .def_readwrite("standalone_process", &UMBPConfig::standalone_process)
       .def_readwrite("backend_policy_path", &UMBPConfig::backend_policy_path)
-      .def_readwrite("page_size", &UMBPConfig::page_size);
+      .def_readwrite("page_size", &UMBPConfig::page_size)
+      .def_readwrite("verify_crc", &UMBPConfig::verify_crc);
 
   py::class_<IUMBPClient, std::unique_ptr<IUMBPClient>>(m, "UMBPClient")
       // Not `py::arg("config") = UMBPConfig{}`: that default would snapshot the

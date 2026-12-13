@@ -24,6 +24,8 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "mori/utils/mori_log.hpp"
@@ -34,29 +36,61 @@ namespace {
 
 constexpr size_t kStagingBytes = 8ULL << 20;
 
-// Per thread and device, created on first use and never freed: releasing HIP
-// resources from a static destructor races with runtime teardown (as in
-// device_gather.hip), and the threads that call in are a bounded pool.
+// A stream and a pinned staging buffer on one device.
 struct Scratch {
   hipStream_t stream = nullptr;
   uint8_t* staging = nullptr;  // pinned, kStagingBytes
 };
 
-Scratch* ScratchFor(int device) {
-  thread_local auto* by_device = new std::unordered_map<int, Scratch>();
-  Scratch& s = (*by_device)[device];
-  if (s.stream == nullptr && hipStreamCreateWithFlags(&s.stream, hipStreamNonBlocking) != hipSuccess) {
-    s.stream = nullptr;
-    return nullptr;
-  }
-  if (s.staging == nullptr &&
-      hipHostMalloc(reinterpret_cast<void**>(&s.staging), kStagingBytes, hipHostMallocDefault) !=
-          hipSuccess) {
-    s.staging = nullptr;
-    return nullptr;
-  }
-  return &s;
+// Per device, a free list shared by every thread: callers include short-lived
+// worker threads (ParallelFor), which a per-thread buffer would leak one each.
+// It grows to the most checksums ever run at once on a device and never
+// shrinks, and is never freed: releasing HIP resources from a static
+// destructor races with runtime teardown (as in device_gather.hip).
+std::mutex& PoolMutex() {
+  static auto* mutex = new std::mutex();
+  return *mutex;
 }
+std::unordered_map<int, std::vector<Scratch*>>& FreeScratch() {
+  static auto* free = new std::unordered_map<int, std::vector<Scratch*>>();
+  return *free;
+}
+
+// Held for one checksum call; the device must be current.
+class ScratchLease {
+ public:
+  explicit ScratchLease(int device) : device_(device) {
+    {
+      std::lock_guard<std::mutex> lock(PoolMutex());
+      auto& free = FreeScratch()[device];
+      if (!free.empty()) {
+        scratch_ = free.back();
+        free.pop_back();
+        return;
+      }
+    }
+    auto fresh = std::make_unique<Scratch>();
+    if (hipStreamCreateWithFlags(&fresh->stream, hipStreamNonBlocking) != hipSuccess) return;
+    if (hipHostMalloc(reinterpret_cast<void**>(&fresh->staging), kStagingBytes,
+                      hipHostMallocDefault) != hipSuccess) {
+      (void)hipStreamDestroy(fresh->stream);
+      return;
+    }
+    scratch_ = fresh.release();
+  }
+  ~ScratchLease() {
+    if (scratch_ == nullptr) return;
+    std::lock_guard<std::mutex> lock(PoolMutex());
+    FreeScratch()[device_].push_back(scratch_);
+  }
+  ScratchLease(const ScratchLease&) = delete;
+  ScratchLease& operator=(const ScratchLease&) = delete;
+  Scratch* get() const { return scratch_; }
+
+ private:
+  int device_;
+  Scratch* scratch_ = nullptr;
+};
 
 class ScopedDevice {
  public:
@@ -75,42 +109,73 @@ class ScopedDevice {
   bool ok_ = false;
 };
 
+// Feed `bytes` of device memory at `data` into the CRC register `*crc`, through
+// the staging buffer.
+bool StageCrc(Scratch& s, const void* data, uint64_t bytes, uint32_t* crc) {
+  for (uint64_t off = 0; off < bytes; off += kStagingBytes) {
+    const size_t chunk = static_cast<size_t>(std::min<uint64_t>(kStagingBytes, bytes - off));
+    if (hipMemcpyAsync(s.staging, static_cast<const uint8_t*>(data) + off, chunk,
+                       hipMemcpyDeviceToHost, s.stream) != hipSuccess ||
+        hipStreamSynchronize(s.stream) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+    *crc = Crc32cUpdate(s.staging, chunk, *crc);
+  }
+  return true;
+}
+
+// Run `fn(scratch)` with `device` current and a staging lease held.  False,
+// logged, if either cannot be had or `fn` fails.
+template <class Fn>
+bool WithScratch(int device, const char* what, Fn&& fn) {
+  ScopedDevice scope(device);
+  if (!scope.ok()) {
+    (void)hipGetLastError();
+    MORI_UMBP_WARN("[DeviceChecksum] cannot select device {}: {} not checksummed", device, what);
+    return false;
+  }
+  ScratchLease lease(device);
+  if (lease.get() == nullptr) {
+    (void)hipGetLastError();
+    MORI_UMBP_WARN("[DeviceChecksum] no staging on device {}: {} not checksummed", device, what);
+    return false;
+  }
+  if (!fn(*lease.get())) {
+    MORI_UMBP_WARN("[DeviceChecksum] copy from device {} failed: {} not checksummed", device, what);
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 bool DeviceObjectChecksums(int device, const std::vector<const std::string*>& keys,
                            const std::vector<std::vector<DeviceChecksumPiece>>& values,
                            std::vector<uint32_t>* out) {
   if (out == nullptr || keys.size() != values.size()) return false;
-  ScopedDevice scope(device);
-  Scratch* s = scope.ok() ? ScratchFor(device) : nullptr;
-  if (s == nullptr) {
-    (void)hipGetLastError();
-    MORI_UMBP_WARN("[DeviceChecksum] no staging on device {}: {} objects not checksummed", device,
-                   values.size());
-    return false;
-  }
   std::vector<uint32_t> sums(values.size());
-  for (size_t o = 0; o < values.size(); ++o) {
-    ObjectChecksumBuilder builder(*keys[o]);
-    for (const auto& piece : values[o]) {
-      for (uint64_t off = 0; off < piece.bytes; off += kStagingBytes) {
-        const size_t bytes =
-            static_cast<size_t>(std::min<uint64_t>(kStagingBytes, piece.bytes - off));
-        if (hipMemcpyAsync(s->staging, static_cast<const uint8_t*>(piece.data) + off, bytes,
-                           hipMemcpyDeviceToHost, s->stream) != hipSuccess ||
-            hipStreamSynchronize(s->stream) != hipSuccess) {
-          (void)hipGetLastError();
-          MORI_UMBP_WARN("[DeviceChecksum] copy from device {} failed: {} objects not checksummed",
-                         device, values.size());
-          return false;
-        }
-        builder.Update(s->staging, bytes);
+  const bool ok = WithScratch(device, "objects", [&](Scratch& s) {
+    for (size_t o = 0; o < values.size(); ++o) {
+      uint32_t crc = Crc32cUpdate(keys[o]->data(), keys[o]->size());
+      for (const auto& piece : values[o]) {
+        if (!StageCrc(s, piece.data, piece.bytes, &crc)) return false;
       }
+      sums[o] = ~crc;
     }
-    sums[o] = builder.Finish();
+    return true;
+  });
+  if (ok) *out = std::move(sums);
+  return ok;
+}
+
+std::optional<uint32_t> DeviceCrc32c(int device, const void* data, uint64_t bytes) {
+  uint32_t crc = kCrc32cInit;
+  if (!WithScratch(device, "a buffer",
+                   [&](Scratch& s) { return StageCrc(s, data, bytes, &crc); })) {
+    return std::nullopt;
   }
-  *out = std::move(sums);
-  return true;
+  return ~crc;
 }
 
 }  // namespace mori::umbp

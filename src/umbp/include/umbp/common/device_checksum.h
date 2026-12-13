@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,11 +46,17 @@ struct DeviceChecksumPiece {
 // they never wait for, or hold up, work queued on the device's other streams
 // (Mooncake's blocking hipMemcpy on the null stream does both).
 //
-// Thread-safe; a calling thread keeps a stream and an 8 MiB pinned buffer per
-// device.  False, with `out` untouched, if a copy fails: the caller then has
-// no checksum for these objects.
+// Thread-safe, from any thread: each call takes a stream and an 8 MiB pinned
+// buffer from a per-device pool, which grows to the most calls ever running at
+// once.  False, with `out` untouched, if a copy fails: the caller then has no
+// checksum for these objects.
 bool DeviceObjectChecksums(int device, const std::vector<const std::string*>& keys,
                            const std::vector<std::vector<DeviceChecksumPiece>>& values,
                            std::vector<uint32_t>* out);
+
+// The finished CRC-32C of `bytes` bytes of GPU memory on `device`, staged the
+// same way: one piece of a caller's buffer, for Crc32cCombine.  Empty if a
+// copy fails.
+std::optional<uint32_t> DeviceCrc32c(int device, const void* data, uint64_t bytes);
 
 }  // namespace mori::umbp

@@ -45,6 +45,8 @@
 
 #include "mori/application/utils/cpu_affinity.hpp"
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/checksum.h"
+#include "umbp/common/device_checksum.h"
 #include "umbp/common/device_copy.h"
 #include "umbp/common/env_time.h"
 #include "umbp/common/grpc_limits.h"
@@ -1629,6 +1631,40 @@ int PoolClient::PreferredNumaNodeFor(void* ptr, size_t size) const {
   return it == gpu_to_numa_.end() ? -1 : it->second;
 }
 
+std::optional<uint32_t> PoolClient::CallerChecksum(
+    const std::string& key, const std::vector<std::pair<const void*, size_t>>& pieces) const {
+  if (!config_.verify_crc) return std::nullopt;
+  // The key's CRC, then each piece's appended to it: pieces may sit in
+  // different memory, and Crc32cCombine joins CRCs taken apart.
+  uint32_t crc = ~Crc32cUpdate(key.data(), key.size());
+  for (const auto& [data, size] : pieces) {
+    if (size == 0) continue;
+    const auto ref = UserBufferRef(const_cast<void*>(data), size).first;
+    std::optional<uint32_t> piece;
+    if (ref.loc == mori::io::MemoryLocationType::GPU && ref.device >= 0) {
+      piece = DeviceCrc32c(ref.device, data, size);
+    } else {
+      piece = ~Crc32cUpdate(data, size);
+    }
+    if (!piece) return std::nullopt;
+    crc = Crc32cCombine(crc, *piece, size);
+  }
+  return crc;
+}
+
+std::vector<std::optional<uint32_t>> PoolClient::CallerChecksums(
+    const std::vector<std::string>& keys, const std::vector<const void*>& srcs,
+    const std::vector<size_t>& sizes) const {
+  std::vector<std::optional<uint32_t>> out(keys.size());
+  if (!config_.verify_crc) return out;
+  ParallelFor(keys.size(), LocalCopyThreadLimit("UMBP_DRAM_WRITE_THREADS"), [&](size_t i) {
+    if (i < srcs.size() && i < sizes.size() && srcs[i] != nullptr && sizes[i] != 0) {
+      out[i] = CallerChecksum(keys[i], {{srcs[i], sizes[i]}});
+    }
+  });
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 //  Self-target paths
 //
@@ -1683,7 +1719,8 @@ bool PoolClient::BuildLocalPageTransfers(MediumBackend* backend,
 
 PoolClient::PutAttemptOutcome PoolClient::ExecuteLocalPut(const std::string& key, const void* src,
                                                           size_t size, TierType tier,
-                                                          const std::string& logical_tier) {
+                                                          const std::string& logical_tier,
+                                                          std::optional<uint32_t> checksum) {
   if (default_pool_ == nullptr || registry_.Empty()) {
     MORI_UMBP_ERROR("[PoolClient] Local Put requested but no default pool is initialized");
     return PutAttemptOutcome::kFatal;
@@ -1730,6 +1767,7 @@ PoolClient::PutAttemptOutcome PoolClient::ExecuteLocalPut(const std::string& key
   PoolCommitRequest commit;
   commit.slot = PoolSlotRef{pool_alloc.backend_id, alloc_res.slot_id};
   commit.key = key;
+  commit.expected_checksum = checksum;
   if (!default_pool_->BatchCommit({commit}).front().commit.success) {
     default_pool_->BatchAbort({commit.slot});
     return PutAttemptOutcome::kFatal;
@@ -2167,7 +2205,8 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
       to_abort.push_back(write.slot);
       continue;
     }
-    commits.push_back(PoolCommitRequest{write.slot, *requests[write.request_index].key});
+    commits.push_back(PoolCommitRequest{write.slot, *requests[write.request_index].key, {},
+                                        requests[write.request_index].checksum});
     commit_owner.push_back(write.request_index);
   }
 
@@ -2559,7 +2598,20 @@ std::vector<bool> PoolClient::BatchPut(const std::vector<std::string>& keys,
     if (routes.size() < keys.size()) routes.resize(keys.size());
   }
 
-  BatchPutPlan plan = PartitionBatchPutTargets(keys, srcs, sizes, routes, &outcomes);
+  // The writer's checksums, over the caller's bytes before any copy; none for a
+  // key the master says is already stored.
+  std::vector<std::optional<uint32_t>> checksums;
+  if (config_.verify_crc) {
+    std::vector<const void*> to_checksum(srcs);
+    for (size_t i = 0; i < to_checksum.size(); ++i) {
+      if (!routes[i].has_value() || routes[i]->outcome == RoutePutOutcome::kAlreadyExists) {
+        to_checksum[i] = nullptr;
+      }
+    }
+    checksums = CallerChecksums(keys, to_checksum, sizes);
+  }
+  BatchPutPlan plan = PartitionBatchPutTargets(keys, srcs, sizes, routes, &outcomes,
+                                               /*numa_hints=*/nullptr, &checksums);
   ExecuteBatchPutPlan(plan, &outcomes);
 
   const auto call_end = std::chrono::steady_clock::now();
@@ -2594,9 +2646,14 @@ std::vector<bool> PoolClient::BatchPut(const std::vector<std::string>& keys,
 PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
     const std::vector<std::string>& keys, const std::vector<const void*>& srcs,
     const std::vector<size_t>& sizes, const std::vector<std::optional<RoutePutResult>>& routes,
-    std::vector<PutEntryOutcome>* results, const std::vector<int>* numa_hints) {
+    std::vector<PutEntryOutcome>* results, const std::vector<int>* numa_hints,
+    const std::vector<std::optional<uint32_t>>* checksums) {
   BatchPutPlan plan;
   const size_t count = keys.size();
+  const auto checksum_of = [&](size_t i) {
+    return checksums != nullptr && i < checksums->size() ? (*checksums)[i]
+                                                         : std::optional<uint32_t>{};
+  };
   for (size_t i = 0; i < count; ++i) {
     // Zero-size puts are meaningless: leave the result kFailed, never execute.
     if (sizes[i] == 0) {
@@ -2613,8 +2670,12 @@ PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
     if (route.node_id == config_.master_config.node_id) {
       // Self-target: deferred (with its tier) so ExecuteBatchPutPlan can run the
       // local memcpy inside the remote-DRAM submit..wait window.
-      plan.local_items.push_back(BatchPutItem{
-          .index = i, .key = &keys[i], .src = srcs[i], .size = sizes[i], .route = route});
+      plan.local_items.push_back(BatchPutItem{.index = i,
+                                              .key = &keys[i],
+                                              .src = srcs[i],
+                                              .size = sizes[i],
+                                              .route = route,
+                                              .checksum = checksum_of(i)});
       continue;
     }
     // No tier filter: every medium a peer advertises publishes registered
@@ -2627,7 +2688,8 @@ PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
         .src = srcs[i],
         .size = sizes[i],
         .route = route,
-        .numa_hint = numa_hints != nullptr && i < numa_hints->size() ? (*numa_hints)[i] : -1});
+        .numa_hint = numa_hints != nullptr && i < numa_hints->size() ? (*numa_hints)[i] : -1,
+        .checksum = checksum_of(i)});
   }
   return plan;
 }
@@ -2713,7 +2775,7 @@ void PoolClient::ExecuteBatchPutPlan(const BatchPutPlan& plan,
         to_abort.push_back(slot);
         continue;
       }
-      commits.push_back(PoolCommitRequest{slot, *local[k].key});
+      commits.push_back(PoolCommitRequest{slot, *local[k].key, {}, local[k].checksum});
       commit_owner.push_back(k);
     }
 
@@ -3134,6 +3196,7 @@ void PoolClient::FinalizeRemotePutEntries(std::vector<RemotePutEntry>& entries,
     auto* commit = commit_req.add_entries();
     commit->set_slot_id(entry.slot_id);
     commit->set_key(*entry.item->key);
+    if (entry.item->checksum) commit->set_checksum(*entry.item->checksum);
     commit_indices.push_back(idx);
     if (!entry.plan.owner_pull) continue;
     // Name the source: the owner's GPU reads it inside this commit, so it
@@ -4410,6 +4473,25 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
   }
   routes.resize(valid.size());
 
+  // The writer's checksums, over the caller's own ranges in object order and
+  // before any copy of them -- the arena assembly below included -- so the
+  // owner's check at commit covers every hop.
+  std::vector<std::optional<uint32_t>> checksums(n);
+  if (config_.verify_crc) {
+    ParallelFor(valid.size(), LocalCopyThreadLimit("UMBP_DRAM_WRITE_THREADS"), [&](size_t r) {
+      if (!routes[r].has_value() || routes[r]->outcome == RoutePutOutcome::kAlreadyExists) return;
+      const size_t i = valid[r];
+      std::vector<size_t> order(sizes[i].size());
+      std::iota(order.begin(), order.end(), size_t{0});
+      std::sort(order.begin(), order.end(),
+                [&](size_t a, size_t b) { return dst_offsets[i][a] < dst_offsets[i][b]; });
+      std::vector<std::pair<const void*, size_t>> pieces;
+      pieces.reserve(order.size());
+      for (size_t k : order) pieces.emplace_back(srcs[i][k], sizes[i][k]);
+      checksums[i] = CallerChecksum(keys[i], pieces);
+    });
+  }
+
   std::vector<size_t> remote;
   std::vector<LocalRangeWriteRequest> local_writes;
   remote.reserve(valid.size());
@@ -4431,7 +4513,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     // land where they belong.
     local_writes.push_back({original, &keys[original], object_sizes[original],
                             MakeWriteRanges(srcs[original], sizes[original], dst_offsets[original]),
-                            route.tier, route.logical_tier});
+                            route.tier, route.logical_tier, checksums[original]});
   }
   // One transfer for every locally-routed key in the batch, not one per key.
   if (dbg != nullptr) {
@@ -4487,7 +4569,8 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                        .size = object_sizes[original],
                        .route = route,
                        .numa_hint = SourceNumaHint(srcs[original].front(), sizes[original].front()),
-                       .ranges = &direct_ranges[k]});
+                       .ranges = &direct_ranges[k],
+                       .checksum = checksums[original]});
     }
     if (!plan.remote_groups.empty()) {
       PhaseTimer remote_timer(dbg ? &dbg->remote : nullptr);
@@ -4582,12 +4665,15 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     // The writer's GPU node per object: its bytes leave from the shared arena, whose
     // node says nothing about where the reader of the object will be.
     std::vector<int> sub_numa;
+    // Taken over the caller's ranges above, not over the assembled slice.
+    std::vector<std::optional<uint32_t>> sub_checksums;
     sub_keys.reserve(count);
     sub_srcs.reserve(count);
     sub_sizes.reserve(count);
     sub_routes.reserve(count);
     sub_originals.reserve(count);
     sub_numa.reserve(count);
+    sub_checksums.reserve(count);
     // Assemble EVERY object in this arena round with ONE transfer.
     //
     // This used to copy per key, and each of those copies was a
@@ -4643,12 +4729,13 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                              : SourceNumaHint(srcs[original].front(), sizes[original].front()));
       sub_routes.push_back(routes[route_index]);
       sub_originals.push_back(original);
+      sub_checksums.push_back(checksums[original]);
     }
 
     if (!sub_keys.empty()) {
       std::vector<PutEntryOutcome> outcomes(sub_keys.size(), PutEntryOutcome::kFailed);
-      BatchPutPlan plan =
-          PartitionBatchPutTargets(sub_keys, sub_srcs, sub_sizes, sub_routes, &outcomes, &sub_numa);
+      BatchPutPlan plan = PartitionBatchPutTargets(sub_keys, sub_srcs, sub_sizes, sub_routes,
+                                                   &outcomes, &sub_numa, &sub_checksums);
       ExecuteBatchPutPlan(plan, &outcomes);
       for (size_t j = 0; j < outcomes.size(); ++j) {
         results[sub_originals[j]] = outcomes[j] != PutEntryOutcome::kFailed;

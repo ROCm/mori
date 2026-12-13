@@ -89,13 +89,6 @@ struct UMBPDramConfig {
   // Largest piece of a host buffer registered with the NIC as one memory
   // region; a bigger buffer is registered in pieces.  0 = no limit.
   size_t max_mr_bytes = kDefaultDramMaxMrBytes;
-  // Checksum each object at commit and verify it before a read is served; a
-  // copy that fails is withdrawn and the read misses (UMBP_DRAM_VERIFY_CRC).
-  // Off by default: every byte of every put and get then passes through a CPU
-  // core, ~53 us per 2 MiB object at ~39 GB/s, on the request path.  Turn it on
-  // to catch memory or transfer corruption.  Unlike the SSD tier's verify_crc,
-  // which a drive's bandwidth hides.
-  bool verify_crc = false;
 };
 
 struct UMBPIoConfig {
@@ -411,18 +404,9 @@ inline CacheRemoteRangeFetches EffectiveCacheRemoteRangeFetches(
 // dimension the way host memory does, so there is nothing else to expose.
 // No `enabled` flag: UMBPDistributedConfig::medium is the single selector,
 // and these knobs are read only when it names HBM.
-// UMBP_HBM_VERIFY_CRC = 0 | 1, the default of UMBPHbmConfig::verify_crc.
-inline bool HbmVerifyCrcFromEnvironment() {
-  const char* value = std::getenv("UMBP_HBM_VERIFY_CRC");
-  return value != nullptr && std::string(value) != "" && std::string(value) != "0";
-}
-
 struct UMBPHbmConfig {
   int device = 0;               // GPU ordinal the pool is allocated on
   uint64_t capacity_bytes = 0;  // single-buffer pool size
-  // UMBPDramConfig::verify_crc for HBM objects, copied through pinned host
-  // memory and checksummed on the CPU.  Off by default, like DRAM.
-  bool verify_crc = HbmVerifyCrcFromEnvironment();
 };
 
 // The one storage medium a legacy distributed node serves.
@@ -690,6 +674,19 @@ struct UMBPConfig {
   std::optional<uint64_t> page_size;
   UMBPSimConfig sim;
 
+  // End-to-end object checksums (UMBP_VERIFY_CRC), distributed and standalone
+  // modes.  A put checksums its source (CRC-32C over key and value) before
+  // sending it; the node that stores the object checks what landed against
+  // that and stores nothing if they differ.  A get checks what landed against
+  // the stored checksum and turns a mismatch into a miss, reporting it to the
+  // owner, which withdraws its copy if the copy is what went bad.  A read of
+  // part of an object, which has nothing to check, asks the owner to check its
+  // copy first.  Catches bad memory on the owner and corruption in transfer.
+  // Off by default: each side reads every byte once more, on the CPU (GPU
+  // buffers are copied through pinned host memory first).  Objects put with it
+  // off carry no checksum and are served unchecked either way.
+  bool verify_crc = false;
+
   bool ValidateStorageConfig(std::string* error_message = nullptr) const {
     if (sim.enabled && sim.profile_path.empty() &&
         (!standalone_process.has_value() || standalone_process->auto_start)) {
@@ -903,8 +900,7 @@ struct UMBPConfig {
       throw std::invalid_argument("UMBP_DRAM_PREFAULT_THREADS must be between 0 and 16");
     }
     cfg.dram.prefault = getenv_int("UMBP_DRAM_PREFAULT", cfg.dram.prefault ? 1 : 0) != 0;
-    cfg.dram.verify_crc =
-        getenv_int("UMBP_DRAM_VERIFY_CRC", cfg.dram.verify_crc ? 1 : 0) != 0;
+    cfg.verify_crc = getenv_int("UMBP_VERIFY_CRC", cfg.verify_crc ? 1 : 0) != 0;
 
     cfg.ssd.ssd_backend = getenv_str("UMBP_SSD_BACKEND", cfg.ssd.ssd_backend);
     if (cfg.ssd.ssd_backend == "file" && !std::getenv("UMBP_SSD_BACKEND") &&

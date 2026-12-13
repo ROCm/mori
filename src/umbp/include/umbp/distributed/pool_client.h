@@ -498,8 +498,23 @@ class PoolClient {
   // by the caller (Partition / Allocate).
   enum class PutAttemptOutcome { kSuccess, kSuccessAlreadyExists, kRetry, kFatal };
 
+  // `checksum`: the object's ObjectChecksum, checked at commit and stored.
   PutAttemptOutcome ExecuteLocalPut(const std::string& key, const void* src, size_t size,
-                                    TierType tier, const std::string& logical_tier = {});
+                                    TierType tier, const std::string& logical_tier = {},
+                                    std::optional<uint32_t> checksum = {});
+
+  // ---- End-to-end checksums (PoolClientConfig::verify_crc) ----
+  //
+  // The ObjectChecksum of a caller's object given as its pieces in object
+  // order; a piece in GPU memory is copied through pinned host memory first
+  // (device_checksum.h).  Empty when checksums are off, or when a GPU piece
+  // cannot be read: the object then goes without one.
+  std::optional<uint32_t> CallerChecksum(
+      const std::string& key, const std::vector<std::pair<const void*, size_t>>& pieces) const;
+  // CallerChecksum of each whole contiguous object, in parallel.
+  std::vector<std::optional<uint32_t>> CallerChecksums(const std::vector<std::string>& keys,
+                                                       const std::vector<const void*>& srcs,
+                                                       const std::vector<size_t>& sizes) const;
 
   // Resolve `keys` through the PeerPool. On return holders[i] is the
   // backend that owns keys[i] (nullptr when nothing here does) and, when it is
@@ -628,6 +643,7 @@ class PoolClient {
     std::vector<ObjectRange> ranges;
     TierType tier = TierType::UNKNOWN;
     std::string logical_tier;
+    std::optional<uint32_t> checksum;  // as BatchPutItem::checksum
   };
 
   // Allocate a slot per request, write the ranges straight into its pages, and
@@ -948,6 +964,9 @@ class PoolClient {
     // Set instead of `src` for a ranged write sent straight from the caller's
     // own ranges, which tile the object: no assembly copy on this node.
     const std::vector<ObjectRange>* ranges = nullptr;
+    // The writer's ObjectChecksum, taken over the caller's bytes before any
+    // copy (an assembly into the arena included); sent with the commit.
+    std::optional<uint32_t> checksum;
   };
   // Whether everything this write sends is fabric-exportable HBM.
   bool SourceIsExportable(const BatchPutItem& item) const;
@@ -1017,7 +1036,9 @@ class PoolClient {
                                         const std::vector<size_t>& sizes,
                                         const std::vector<std::optional<RoutePutResult>>& routes,
                                         std::vector<PutEntryOutcome>* results,
-                                        const std::vector<int>* numa_hints = nullptr);
+                                        const std::vector<int>* numa_hints = nullptr,
+                                        const std::vector<std::optional<uint32_t>>* checksums =
+                                            nullptr);
   // Execute a BatchPutPlan.  Zero-copy submits all peers (not waited), runs the
   // deferred local puts in that window, then waits all + commits; staging runs
   // per peer serially.  Writes per-key outcomes into *results.

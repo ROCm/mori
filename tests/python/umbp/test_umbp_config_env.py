@@ -35,16 +35,14 @@ def test_config_constructor_reads_environment(monkeypatch):
 
 
 def test_object_checksums_are_off_unless_asked_for(monkeypatch):
-    monkeypatch.delenv("UMBP_DRAM_VERIFY_CRC", raising=False)
-    monkeypatch.delenv("UMBP_HBM_VERIFY_CRC", raising=False)
-    assert not umbp.UMBPConfig().dram.verify_crc
-    assert not umbp.UMBPHbmConfig().verify_crc
+    monkeypatch.delenv("UMBP_VERIFY_CRC", raising=False)
+    assert not umbp.UMBPConfig().verify_crc
 
-    monkeypatch.setenv("UMBP_DRAM_VERIFY_CRC", "1")
-    monkeypatch.setenv("UMBP_HBM_VERIFY_CRC", "1")
-    assert umbp.UMBPConfig().dram.verify_crc
-    assert umbp.UMBPHbmConfig().verify_crc
+    monkeypatch.setenv("UMBP_VERIFY_CRC", "1")
+    assert umbp.UMBPConfig().verify_crc
 
-    dram = umbp.UMBPDramConfig()
-    dram.verify_crc = True
-    assert dram.verify_crc
+    monkeypatch.setenv("UMBP_VERIFY_CRC", "0")
+    cfg = umbp.UMBPConfig()
+    assert not cfg.verify_crc
+    cfg.verify_crc = True
+    assert cfg.verify_crc
