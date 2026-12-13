@@ -1,7 +1,7 @@
 # MoRI Governance
 
 This document says who decides what in MoRI, and how a person becomes or stops
-being a maintainer. It follows the open governance model of PyTorch.
+being a maintainer. It follows the open governance models of PyTorch and vLLM.
 
 [MAINTAINERS.md](MAINTAINERS.md) lists the people. [.github/CODEOWNERS](.github/CODEOWNERS)
 asks them for review automatically.
@@ -16,6 +16,11 @@ asks them for review automatically.
 
 **Contributor.** Anyone who files an issue, opens a pull request, or reviews one.
 Any contributor can become a maintainer.
+
+**Committer.** A person with write access and merge rights. A committer reviews
+pull requests and answers issues and questions. Every core maintainer and every
+module maintainer is a committer. [MAINTAINERS.md](MAINTAINERS.md) lists the
+committers.
 
 **Module maintainer.** A small group that drives one module. A module maintainer:
 
@@ -53,9 +58,13 @@ module claims.
 ## Review and merge
 
 - Changes go in through pull requests. A maintainer does not push to `main`.
-- A pull request needs approval from one maintainer of each module that it
-  changes. A core maintainer can approve for any module.
-- A maintainer does not approve their own pull request.
+- A pull request needs at least one approval from a committer.
+- If the pull request changes a path that has a line in
+  [.github/CODEOWNERS](.github/CODEOWNERS), the owners of that path review it.
+- A committer does not approve their own pull request.
+- A lead core maintainer can merge a trivial change or a hotfix directly.
+- If CI fails for a reason that is not related to the pull request, a lead core
+  maintainer can force merge. That overrides the CI checks.
 
 A substantial change needs a GitHub issue for discussion, before the pull request.
 It also needs approval from a core maintainer. A change is substantial when it:

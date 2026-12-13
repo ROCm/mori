@@ -48,6 +48,22 @@ Two folders hold the code of two modules. The owners of both modules own them:
 
 [.github/CODEOWNERS](.github/CODEOWNERS) is the exact list of paths.
 
+## Committers
+
+Committers have write access and merge rights. This list has every core maintainer
+and every module maintainer, sorted by GitHub handle. It does not replace the
+tables above, and it does not replace `CODEOWNERS`: the three complement each other.
+
+- [@isytwu](https://github.com/isytwu): MORI-IO, MORI-UMBP
+- [@jhchouuu](https://github.com/jhchouuu): Core maintainer (lead)
+- [@kawhil-amd](https://github.com/kawhil-amd): MORI-EP, MORI-CCO and MORI-FUSED
+- [@maning00](https://github.com/maning00): MORI-IO, MORI-UMBP
+- [@QizhouZhang97](https://github.com/QizhouZhang97): Build, CI and tools; MORI-SHMEM; MORI-EP
+- [@TianDi101](https://github.com/TianDi101): Core maintainer (lead)
+- [@wuyl1](https://github.com/wuyl1): MORI-UMBP, MORI-CCL
+- [@yangyuhuiling](https://github.com/yangyuhuiling): MORI-CCO and MORI-FUSED
+- [@zhangfei829](https://github.com/zhangfei829): MORI-EP, MORI-CCL
+
 ## Responsibilities
 
 A maintainer:
