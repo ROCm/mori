@@ -61,7 +61,6 @@ module claims.
 - A pull request needs at least one approval from a committer.
 - If the pull request changes a path that has a line in
   [.github/CODEOWNERS](.github/CODEOWNERS), the owners of that path review it.
-- A committer does not approve their own pull request.
 - A lead core maintainer can merge a trivial change or a hotfix directly.
 - If CI fails for a reason that is not related to the pull request, a lead core
   maintainer can force merge. That overrides the CI checks.
