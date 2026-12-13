@@ -333,6 +333,19 @@ target_link_libraries(
           gtest_main)
 add_test(NAME umbp_no_master COMMAND test_umbp_no_master)
 
+# test_e2e_integrity — end-to-end checksums (UMBP_VERIFY_CRC) through PoolClient
+# on one node: corruption injected on the way in, on the way out and in the
+# stored copy, for DRAM and (with a GPU) HBM with GPU buffers.
+add_executable(test_e2e_integrity test_e2e_integrity.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_e2e_integrity PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_e2e_integrity
+  PRIVATE umbp_core umbp_common hip::host ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
+          gtest_main)
+add_test(NAME test_e2e_integrity COMMAND test_e2e_integrity)
+
 # test_umbp_pool_client_ranges — ranged multi-buffer I/O through PoolClient:
 # local range reads/writes against the node's own medium, the remote path via
 # the scratch arena, range validation, and GPU caller buffers.

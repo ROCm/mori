@@ -1713,6 +1713,7 @@ void PoolClient::CheckLandedRemoteGets(std::vector<RemoteGetEntry>& entries) {
     const auto& entry = entries[todo[t]];
     const void* landed = landed_at(*entry.item);
     if (landed == nullptr) return;
+    if (get_tamper_) get_tamper_(*entry.item->key, const_cast<void*>(landed), entry.item->size);
     const auto sum = CallerChecksum(*entry.item->key, {{landed, entry.item->size}});
     if (!sum) return;
     actual[t] = *sum;
@@ -2724,6 +2725,11 @@ std::vector<bool> PoolClient::BatchPut(const std::vector<std::string>& keys,
       }
     }
     checksums = CallerChecksums(keys, to_checksum, sizes);
+    if (put_tamper_) {
+      for (size_t i = 0; i < checksums.size(); ++i) {
+        if (checksums[i]) put_tamper_(keys[i], const_cast<void*>(srcs[i]), sizes[i]);
+      }
+    }
   }
   BatchPutPlan plan = PartitionBatchPutTargets(keys, srcs, sizes, routes, &outcomes,
                                                /*numa_hints=*/nullptr, &checksums);
@@ -3518,6 +3524,7 @@ std::vector<size_t> PoolClient::ServeLocalGetPart(const std::vector<std::string>
     std::vector<std::optional<uint32_t>> actual(checked.size());
     ParallelFor(checked.size(), LocalCopyThreadLimit("UMBP_DRAM_WRITE_THREADS"), [&](size_t c) {
       const size_t i = checked[c];
+      if (get_tamper_) get_tamper_(keys[i], dsts[i], sizes[i]);
       actual[c] = CallerChecksum(keys[i], {{dsts[i], sizes[i]}});
     });
     double ok = 0.0;
@@ -4656,6 +4663,11 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
       for (size_t k : order) pieces.emplace_back(srcs[i][k], sizes[i][k]);
       checksums[i] = CallerChecksum(keys[i], pieces);
     });
+    if (put_tamper_) {
+      for (size_t i = 0; i < n; ++i) {
+        if (checksums[i]) put_tamper_(keys[i], const_cast<void*>(srcs[i][0]), sizes[i][0]);
+      }
+    }
   }
 
   std::vector<size_t> remote;

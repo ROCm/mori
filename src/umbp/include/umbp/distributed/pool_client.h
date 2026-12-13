@@ -262,6 +262,16 @@ class PoolClient {
 
   bool IsInitialized() const;
 
+  // Fault injection, tests only (cf. PageBackend::RunReaperOnceForTest).  The
+  // put hook runs on each source a put checksummed, after the checksum and
+  // before the copy; the get hook on each whole-object destination a get will
+  // check, after the bytes land and before the check.  Changing the bytes there
+  // is corruption in transfer.  Set before the calls it should see; empty to
+  // remove.  Called from worker threads.
+  using BytesHookForTest = std::function<void(const std::string& key, void* bytes, size_t size)>;
+  void SetPutTamperForTest(BytesHookForTest hook) { put_tamper_ = std::move(hook); }
+  void SetGetTamperForTest(BytesHookForTest hook) { get_tamper_ = std::move(hook); }
+
   // External KV block events.
   bool ReportExternalKvBlocks(const std::vector<std::string>& hashes, TierType tier);
   bool RevokeExternalKvBlocks(const std::vector<std::string>& hashes, TierType tier);
@@ -480,6 +490,8 @@ class PoolClient {
   bool RangeIsExportable(const void* ptr, size_t size) const;
   std::atomic<uint64_t> owner_pull_bytes_{0};
   std::atomic<uint64_t> owner_push_bytes_{0};
+  BytesHookForTest put_tamper_;  // SetPutTamperForTest
+  BytesHookForTest get_tamper_;  // SetGetTamperForTest
   mutable std::shared_mutex registered_mem_mutex_;
   std::vector<RegisteredRegion> registered_regions_;
 
