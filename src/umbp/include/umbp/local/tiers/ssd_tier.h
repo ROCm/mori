@@ -36,7 +36,7 @@
 #include <vector>
 
 #include "umbp/common/config.h"
-#include "umbp/local/tiers/offset/offset_allocator.h"
+#include "umbp/local/tiers/offset/offset_record_allocator.h"
 #include "umbp/local/tiers/segment/segment_index.h"
 #include "umbp/local/tiers/segment/segment_scanner.h"
 #include "umbp/local/tiers/segment/segment_writer.h"
@@ -105,7 +105,8 @@ class SSDTier : public TierBackend {
   // offset_allocator layout: {bytes allocated, capacity}.
   std::pair<size_t, size_t> Capacity() const override;
   // offset_allocator layout: the size of the last refused record while no free
-  // range can hold it (see starved_need_bytes_).  0 for the segment layout.
+  // range can hold it (see offset::RecordAllocator::ContiguousNeedBytes()).  0 for the segment
+  // layout.
   uint64_t ContiguousNeedBytes() const override;
   // offset_allocator layout: a record must fit in one free range, so this is
   // the largest free range.  A freed allocation that waits for the end of a
@@ -183,8 +184,8 @@ class SSDTier : public TierBackend {
   // Closes parked fds whose grace has run out (all of them when `all`).
   void SweepGraveyard(bool all, bool run_hook = true) const;
 
-  // Reserves a record's space: the append cursor, or in the offset_allocator layout an
-  // allocation that goes into allocations_.
+  // Reserves a record's space: the append cursor, or in the offset_allocator
+  // layout an allocation from records_.
   bool ReserveLocked(const std::string& key, size_t size, segment::Meta* seg,
                      segment::PreparedRecord* pr);
   // Pins what a read or write of the record at `value_offset` in `segment_id`
@@ -195,13 +196,14 @@ class SSDTier : public TierBackend {
   // segment 0, with an empty allocator.  Throws if the file cannot be opened or
   // preallocated: a tier without it could hold nothing.
   void OpenOffsetAllocatorFileLocked();
-  // Makes `fd` (at `path`) segment 0 and gives it an empty allocator.
+  // Makes `fd` (at `path`) segment 0 and gives it an empty records_.
   void InstallOffsetAllocatorFileLocked(int fd, const std::string& path);
   // Frees the allocation at `value_offset` if no key maps to it and no I/O holds
   // it.  Under a retired-file grace, it parks the allocation for the grace first,
   // since a zero-copy reader may still be reading it (see LocateRecord).
   void FreeAllocationIfDeadLocked(uint64_t value_offset);
-  void SweepFreedAllocationsLocked() const;
+  // Tells records_ if a key still maps to a record.  Caller holds mu_.
+  offset::RecordAllocator::IsLive IsLiveLocked() const;
 
   // Startup: index every committed record already in the directory.
   bool ScanDiskLocked();
@@ -269,37 +271,9 @@ class SSDTier : public TierBackend {
   };
   std::unordered_map<uint64_t, PendingRecord> pending_records_;
 
-  // offset_allocator layout state, guarded by mu_.
-  struct Allocation {
-    ::umbp::offset_allocator::OffsetAllocationHandle handle;  // frees on destruction
-    std::string key;                                          // live while it maps here
-    uint32_t io_refs = 0;
-    uint64_t padding = 0;  // granularity bytes past the record (0 under ~15 TiB)
-  };
-  std::shared_ptr<::umbp::offset_allocator::OffsetAllocator> allocator_;
-  std::unordered_map<uint64_t, Allocation> allocations_;  // by the record's value_offset
-  uint64_t allocation_padding_bytes_ = 0;                 // sum of allocations_' padding
-  // Size of the last record refused for want of a free range (at most 1/8 of
-  // the drive).  While no free range can hold it, ContiguousNeedBytes() reports
-  // it, so watermark eviction makes a hole.  Cleared once one of these is true:
-  //   * a range that size is free.
-  //   * a record that size is placed.
-  //   * a key is evicted.
-  // So one refusal buys one eviction batch.  A write that is retried and refused
-  // again asks again.
-  mutable uint64_t starved_need_bytes_ = 0;
-  // One node per allocation and one per free range (see
-  // OpenOffsetAllocatorFileLocked).  Refusals for want of one, or of a free
-  // range that fits while bytes are free.
-  uint32_t max_nodes_ = 0;
-  uint64_t node_limit_refusals_ = 0;
-  uint64_t fragmented_refusals_ = 0;
-  mutable uint64_t freed_pending_bytes_ = 0;  // freed_allocations_' bytes, still allocated
-  struct FreedAllocation {
-    ::umbp::offset_allocator::OffsetAllocationHandle handle;
-    std::chrono::steady_clock::time_point free_at;
-  };
-  mutable std::deque<FreedAllocation> freed_allocations_;
+  // offset_allocator layout only: the allocations of the data file (segment
+  // 0).  Guarded by mu_.
+  std::unique_ptr<offset::RecordAllocator> records_;
 };
 
 }  // namespace mori::umbp

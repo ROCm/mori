@@ -59,17 +59,6 @@ namespace {
 // (0.9 -> 0.7) to a couple of segments' worth of keys.
 constexpr uint64_t kMinSegmentsPerTier = 8;
 
-// OffsetAllocator needs a node per allocation and one per free range, and
-// refuses every allocation once all nodes are in use.  A drive full of records
-// of this average size or more never uses all its nodes: up to 2 x capacity /
-// this + 1.  Each node is 32 B (a 28 B Node and a 4 B free-list slot).  The
-// allocator reserves the nodes in advance (443 MB for a 454 GB drive, 3.4 GB
-// for a 3.5 TB one).  But it touches a node only when it uses it.  Capped at
-// 2^28 nodes (8 GiB, drives past 8 TiB), and at least 1024 (small test drives).
-constexpr uint64_t kSmallRecordBytes = 64 * 1024;
-constexpr uint64_t kMinAllocatorNodes = 1024;
-constexpr uint64_t kMaxAllocatorNodes = 1ULL << 28;
-
 template <typename Fn>
 class ScopeExit {
  public:
@@ -348,78 +337,33 @@ void SSDTier::InstallOffsetAllocatorFileLocked(int fd, const std::string& path) 
   index_.AdvanceNextSegmentId(1);
   index_.set_active_segment_id(0);
 
-  // See kSmallRecordBytes.  Never more than the drive's 4 KiB units + 1, all
-  // that can ever be in use.
-  const uint64_t nodes = std::min({std::clamp<uint64_t>(2 * capacity_ / kSmallRecordBytes + 1,
-                                                        kMinAllocatorNodes, kMaxAllocatorNodes),
-                                   capacity_ / segment::kRecordAlign + 1});
-  max_nodes_ = static_cast<uint32_t>(nodes);
-  // Exact fit: a record holds its own 4 KiB units, not the allocator's size
-  // class.  The size class is up to 12.5% more, 7.6% for a 13 MiB KV block.
-  allocator_ = ::umbp::offset_allocator::OffsetAllocator::createAligned(
-      0, capacity_, segment::kRecordAlign,
-      /*init_capacity=*/std::min<uint32_t>(max_nodes_, 128 * 1024),
-      /*max_capacity=*/max_nodes_, /*exact_fit=*/true);
+  std::chrono::milliseconds grace{0};
+  {
+    std::lock_guard<std::mutex> lock(graveyard_mu_);
+    grace = retired_grace_;
+  }
+  records_ = std::make_unique<offset::RecordAllocator>(dir_, capacity_, grace);
   MORI_UMBP_INFO(
-      "[SSDTier] {}: layout=offset_allocator file={} size={}B granularity={}B "
-      "max_nodes={} (records of {}B+ on average fill it) direct_io={} (starts empty)",
-      dir_, path, capacity_, allocator_->allocationSize(1), max_nodes_, kSmallRecordBytes,
-      direct_io_);
+      "[SSDTier] {}: layout=offset_allocator file={} size={}B direct_io={} (starts empty)", dir_,
+      path, capacity_, direct_io_);
 }
 
 bool SSDTier::ReserveLocked(const std::string& key, size_t size, segment::Meta* seg,
                             segment::PreparedRecord* pr) {
   if (!offset_allocator_layout()) return writer_->Reserve(key, size, seg, index_, pr);
-  if (!allocator_) return false;
-  SweepFreedAllocationsLocked();
-  const uint64_t bytes = segment::RecordBytes(key.size(), size);
-  // Ask for what the allocation really holds, so allocated bytes and Capacity()
-  // count it.  That is the record's bytes, rounded to the granularity (coarser
-  // than 4 KiB only past ~15 TiB).
-  const uint64_t rounded = allocator_->allocationSize(static_cast<size_t>(bytes));
-  auto handle = rounded == 0 ? std::nullopt : allocator_->allocate(static_cast<size_t>(rounded));
-  if (!handle) {
-    // Report a need of this size until a range this size is free
-    // (ContiguousNeedBytes()).  The pool's watermark eviction then runs
-    // whatever the allocated bytes say.
-    // Skip this for a record over 1/8 of the drive.  To make it a hole, eviction
-    // in LRU order would have to empty most of the drive.
-    if (rounded != 0 && rounded <= capacity_ / 8) starved_need_bytes_ = rounded;
-    // Full is ordinary admission: the caller evicts and retries.  Out of
-    // nodes, or free bytes that no single free range can hold, is worth saying.
-    if (allocator_->nodeLimitReached()) {
-      const uint64_t n = ++node_limit_refusals_;
-      if (n <= 16 || n % 1000 == 0) {
-        MORI_UMBP_WARN(
-            "[SSDTier] {}: allocator node limit reached ({} nodes for {} records and the free "
-            "ranges between them; sized for records of {}B or more on average), write of {}B "
-            "refused [{} so far]",
-            dir_, max_nodes_, allocations_.size(), kSmallRecordBytes, rounded, n);
-      }
-    } else if (const auto m = allocator_->get_metrics(); m.total_free_space_ >= rounded) {
-      const uint64_t n = ++fragmented_refusals_;
-      if (n <= 16 || n % 1000 == 0) {
-        MORI_UMBP_WARN(
-            "[SSDTier] {}: no free range of {}B although {}B are free (largest free {}B): "
-            "fragmented, write refused [{} so far]",
-            dir_, rounded, m.total_free_space_, m.largest_free_region_, n);
-      }
-    }
-    return false;
-  }
-  // The handle frees itself if the index refuses the record.
-  if (!writer_->Reserve(key, size, seg, index_, pr, handle->address())) return false;
-  allocations_.emplace(pr->reservation.meta.value_offset,
-                       Allocation{std::move(*handle), key, 0, rounded - bytes});
-  allocation_padding_bytes_ += rounded - bytes;
-  if (rounded >= starved_need_bytes_) starved_need_bytes_ = 0;
+  if (!records_) return false;
+  auto allocation = records_->Allocate(segment::RecordBytes(key.size(), size));
+  if (!allocation) return false;
+  const uint64_t address = allocation->handle.address();
+  // The allocation frees itself if the index refuses the record.
+  if (!writer_->Reserve(key, size, seg, index_, pr, address)) return false;
+  records_->Adopt(pr->reservation.meta.value_offset, key, std::move(*allocation));
   return true;
 }
 
 void SSDTier::PinLocked(uint64_t segment_id, uint64_t value_offset, std::vector<uint64_t>* pinned) {
   if (offset_allocator_layout()) {
-    auto it = allocations_.find(value_offset);
-    if (it != allocations_.end()) ++it->second.io_refs;
+    if (records_) records_->Pin(value_offset);
     pinned->push_back(value_offset);
     return;
   }
@@ -428,30 +372,14 @@ void SSDTier::PinLocked(uint64_t segment_id, uint64_t value_offset, std::vector<
 }
 
 void SSDTier::FreeAllocationIfDeadLocked(uint64_t value_offset) {
-  auto it = allocations_.find(value_offset);
-  if (it == allocations_.end() || it->second.io_refs > 0) return;
-  const auto* meta = index_.FindKey(it->second.key);
-  if (meta != nullptr && meta->value_offset == value_offset) return;  // still the key's record
-  std::chrono::milliseconds grace{0};
-  {
-    std::lock_guard<std::mutex> lock(graveyard_mu_);
-    grace = retired_grace_;
-  }
-  if (grace.count() > 0) {
-    freed_pending_bytes_ += it->second.handle.size();
-    freed_allocations_.push_back(
-        {std::move(it->second.handle), std::chrono::steady_clock::now() + grace});
-  }
-  allocation_padding_bytes_ -= it->second.padding;
-  allocations_.erase(it);  // without a grace, the handle frees the allocation here
+  if (records_) records_->FreeIfDead(value_offset, IsLiveLocked());
 }
 
-void SSDTier::SweepFreedAllocationsLocked() const {
-  const auto now = std::chrono::steady_clock::now();
-  while (!freed_allocations_.empty() && freed_allocations_.front().free_at <= now) {
-    freed_pending_bytes_ -= freed_allocations_.front().handle.size();
-    freed_allocations_.pop_front();
-  }
+offset::RecordAllocator::IsLive SSDTier::IsLiveLocked() const {
+  return [this](const std::string& key, uint64_t value_offset) {
+    const auto* meta = index_.FindKey(key);
+    return meta != nullptr && meta->value_offset == value_offset;
+  };
 }
 
 bool SSDTier::EnsureActiveSegment(size_t need_bytes, std::vector<segment::Meta>* doomed) {
@@ -514,11 +442,9 @@ void SSDTier::CollectReclaimableLocked(uint64_t segment_id, std::vector<segment:
 
 void SSDTier::UnpinLocked(const std::vector<uint64_t>& pinned, std::vector<segment::Meta>* doomed) {
   if (offset_allocator_layout()) {
-    for (uint64_t value_offset : pinned) {
-      auto it = allocations_.find(value_offset);
-      if (it != allocations_.end() && it->second.io_refs > 0) --it->second.io_refs;
-      FreeAllocationIfDeadLocked(value_offset);
-    }
+    if (!records_) return;
+    const auto is_live = IsLiveLocked();
+    for (uint64_t value_offset : pinned) records_->Unpin(value_offset, is_live);
     return;
   }
   for (uint64_t id : pinned) index_.UnpinSegment(id);
@@ -594,9 +520,16 @@ void SSDTier::SweepGraveyard(bool all, bool run_hook) const {
 
 void SSDTier::SetRetiredFileHook(std::function<void(int fd)> on_close,
                                  std::chrono::milliseconds grace) {
-  std::lock_guard<std::mutex> lock(graveyard_mu_);
-  retired_hook_ = std::move(on_close);
-  retired_grace_ = grace.count() > 0 ? grace : std::chrono::milliseconds{0};
+  if (grace.count() < 0) grace = std::chrono::milliseconds{0};
+  {
+    std::lock_guard<std::mutex> lock(graveyard_mu_);
+    retired_hook_ = std::move(on_close);
+    retired_grace_ = grace;
+  }
+  // The offset_allocator layout frees an allocation after the same grace.
+  // The lock order is mu_, then graveyard_mu_, so mu_ is taken here, after.
+  std::lock_guard<std::mutex> lock(mu_);
+  if (records_) records_->SetGrace(grace);
 }
 
 bool SSDTier::ScanDiskLocked() {
@@ -1309,8 +1242,8 @@ bool SSDTier::Evict(const std::string& key) {
     if (offset_allocator_layout()) {
       // This frees the allocation now, or when the last read or write on it ends.
       FreeAllocationIfDeadLocked(value_offset);
-      // Eviction ran: a refused record got its batch (see starved_need_bytes_).
-      starved_need_bytes_ = 0;
+      // Eviction ran: a refused record got its pass.
+      if (records_) records_->NoteEviction();
     } else {
       // Nothing on disk changes for the key itself.  Its bytes return with
       // the whole segment, once this was the segment's last live record.
@@ -1325,42 +1258,23 @@ std::pair<size_t, size_t> SSDTier::Capacity() const {
   SweepGraveyard(/*all=*/false);
   std::lock_guard<std::mutex> lock(mu_);
   if (offset_allocator_layout()) {
-    SweepFreedAllocationsLocked();
-    if (!allocator_) return {0, capacity_};
-    const auto m = allocator_->get_metrics();
-    const uint64_t held = std::min<uint64_t>(m.allocated_size_, capacity_);
-    // Freed allocations held for the retired grace (GDS) return on their own,
-    // so they count as free.  A deleted segment does the same while its fd
-    // waits for the end of the grace.  Otherwise every eviction pass of the
-    // grace would evict again for the same bytes.  Placement still cannot use
-    // them until the grace ends.  SsdBackend advertises only capacity -
-    // allocated as allocatable.
-    const uint64_t used = held - std::min(freed_pending_bytes_, held);
-    return {used, capacity_};
+    if (!records_) return {0, capacity_};
+    // Freed allocations that wait for the retired grace count as free (see
+    // offset::RecordAllocator::UsedBytes()).
+    return {records_->UsedBytes(), capacity_};
   }
   return index_.Capacity();
 }
 
 uint64_t SSDTier::ContiguousNeedBytes() const {
   std::lock_guard<std::mutex> lock(mu_);
-  if (!offset_allocator_layout() || !allocator_ || starved_need_bytes_ == 0) return 0;
-  // The need stays while the last refused record fits no free range.  Then the
-  // pool's watermark eviction runs and makes a hole, also when few bytes are
-  // allocated.  An eviction, a placed record of that size or larger, or a free
-  // range of that size clears the need.  So one refusal starts one eviction
-  // pass.  If pinned allocations separate the holes, the need stays until the
-  // reads end, a key is evicted, or a record of that size is placed.
-  SweepFreedAllocationsLocked();
-  if (allocator_->canAllocate(starved_need_bytes_)) starved_need_bytes_ = 0;
-  return starved_need_bytes_;
+  return offset_allocator_layout() && records_ ? records_->ContiguousNeedBytes() : 0;
 }
 
 uint64_t SSDTier::LargestPlaceableBytes() const {
   if (!offset_allocator_layout()) return TierBackend::LargestPlaceableBytes();
   std::lock_guard<std::mutex> lock(mu_);
-  if (!allocator_) return 0;
-  SweepFreedAllocationsLocked();
-  return allocator_->largestFreeRange();
+  return records_ ? records_->LargestFreeRange() : 0;
 }
 
 TierSpaceStats SSDTier::SpaceStats() const {
@@ -1369,14 +1283,7 @@ TierSpaceStats SSDTier::SpaceStats() const {
     std::lock_guard<std::mutex> lock(mu_);
     out.live_bytes = index_.live_bytes();
     out.files = index_.Segments().size();
-    if (offset_allocator_layout() && allocator_) {
-      SweepFreedAllocationsLocked();
-      const auto m = allocator_->get_metrics();
-      out.allocated_bytes = m.allocated_size_;
-      out.largest_free_bytes = allocator_->largestFreeRange();
-      out.padding_bytes = allocation_padding_bytes_;
-      out.node_limit_refusals = node_limit_refusals_;
-    }
+    if (offset_allocator_layout() && records_) records_->FillSpaceStats(&out);
   }
   out.files_deleted = segments_reclaimed_.load(std::memory_order_relaxed);
   out.bytes_deleted = bytes_reclaimed_.load(std::memory_order_relaxed);
@@ -1423,11 +1330,7 @@ void SSDTier::Clear() {
     }
     index_.ResetAll();
     pending_records_.clear();
-    allocations_.clear();
-    freed_allocations_.clear();
-    freed_pending_bytes_ = 0;
-    allocation_padding_bytes_ = 0;
-    starved_need_bytes_ = 0;
+    records_.reset();  // a new one comes with the data file
     if (offset_allocator_layout()) {
       if (data_file) InstallOffsetAllocatorFileLocked(data_file->fd, data_file->path);
     } else {
