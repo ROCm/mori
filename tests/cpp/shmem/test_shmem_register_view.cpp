@@ -161,7 +161,21 @@ int RunRank(int rank, mori_shmem_uniqueid_t& uid, std::atomic<int>* bar) {
   return failures == 0 ? 0 : 1;
 }
 
+// Counted in a child, because HIP must not be initialized before the ranks fork.
+int VisibleGpus() {
+  const pid_t pid = fork();
+  if (pid == 0) {
+    int count = 0;
+    _exit(hipGetDeviceCount(&count) == hipSuccess ? count : 0);
+  }
+  int status = 0;
+  if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 0;
+  return WEXITSTATUS(status);
+}
+
 TEST(ShmemSymmetricRegister, ViewInsideAllocation) {
+  if (VisibleGpus() < kRanks) GTEST_SKIP() << "needs two GPUs";
+
   setenv("MORI_SHMEM_MODE", "static_heap", 1);
   setenv("MORI_SHMEM_HEAP_SIZE", "256M", 1);
   setenv("MORI_SOCKET_IFNAME", "lo", 0);
