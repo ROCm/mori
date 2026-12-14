@@ -21,8 +21,9 @@
 // SOFTWARE.
 #pragma once
 
-// Spin-wait diagnostics. -DMORI_SPIN_DIAG=1 (e.g. MORI_JIT_EXTRA_FLAGS=-DMORI_SPIN_DIAG=1) makes a
-// wait that has not finished after ~2 s print one line, and again after ~20 s, then keep waiting.
+// Spin-wait diagnostics. -DMORI_SPIN_DIAG=1 makes a wait that has not finished after ~2 s print one
+// line, and again after ~20 s, then keep waiting. JIT-compiled kernels take it from
+// MORI_JIT_EXTRA_FLAGS; the cco bitcode and the prebuilt library need it in their own build flags.
 // Device printf goes out over hostcall while the kernel still runs. Off by default: the macros
 // compile to nothing.
 #ifndef MORI_SPIN_DIAG

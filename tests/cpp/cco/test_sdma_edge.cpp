@@ -22,21 +22,20 @@
 //
 // test: cco sdma edge cases — three behaviors not covered by the put/get tests:
 //
-//   1. Ring-buffer wraparound, uniform slot size. Post WRAP_ITERS puts on a
+//   1. Ring-buffer wraparound, uniform run size. Post WRAP_ITERS puts on a
 //      single queue so the cumulative command bytes far exceed
 //      CCO_SDMA_QUEUE_SIZE, driving the wrap and the hw-read-index
 //      backpressure path. All iterations write the same slice, so the result is
 //      deterministic.
 //   2. Zero-byte transfer. put(bytes=0) then quiet must NOT hang and must write
-//      nothing (validates the size==0 guard in ccoSdmaPostCopy: it returns
+//      nothing (validates the size==0 guard in ccoSdmaPutThread: it returns
 //      before posting, so quiet drains instantly).
 //   3. copy_size < queNum. A warp-coop put smaller than the queue count — the
 //      leader drives the whole copy on the requested queue.
-//   4. Ring-buffer wraparound, MIXED slot sizes. ccoSdmaPostCopy sizes its slot
-//      by signal count, so interleaving no-signal / one-signal / two-signal puts
-//      leaves the write pointer on offsets that are not a multiple of the largest
-//      slot — the case where a slot can reach past the ring end. Phase 1 cannot
-//      catch it: same-size puts keep the offset slot-aligned forever.
+//   4. Ring-buffer wraparound, MIXED run sizes. A put's run grows with its
+//      signal count, so interleaving no-signal / one-signal / two-signal puts
+//      moves the write pointer by mixed amounts, and runs cross the ring end at
+//      many offsets.
 //
 // Requires MORI_ENABLE_SDMA=1; otherwise the comm has no SDMA queues and SKIPs.
 
@@ -45,9 +44,8 @@
 static const size_t PER_RANK_VMM_SIZE = 256ULL * 1024 * 1024;
 static const size_t COUNT = 64;  // elements per rank-pair (small; wrap is about packet count)
 static const int WRAP_ITERS = 8192 * (mori::cco::CCO_SDMA_QUEUE_SIZE >> 18);  // ~60B/put: ~1.9 laps
-// A round (none+none+one+two signals) advances the pointer by a non-multiple of
-// the largest slot, so that slot walks every alignment; 8192 rounds is several
-// laps, enough to land one on the last slot before the ring end.
+// A round (none+none+one+two signals) posts runs of three sizes; 8192 rounds is
+// several laps, so runs straddle the ring end at many offsets.
 static const int MIXWRAP_ROUNDS = 8192 * (mori::cco::CCO_SDMA_QUEUE_SIZE >> 18);
 static const float ZERO_MARKER = 7.0f;  // recv preset; must survive a 0-byte put untouched
 

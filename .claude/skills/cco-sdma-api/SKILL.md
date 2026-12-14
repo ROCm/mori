@@ -308,7 +308,9 @@ packets back to back, with two exceptions that cco applies for you:
 - **Every doorbell covers at least two packets.** A doorbell that covers a
   single packet can stop the queue for good when the next doorbell arrives
   ~1 µs later (MI355X). A signal-less put of one COPY is therefore posted as
-  two half COPYs, and a lone 2D copy as two half rectangles. A lone POLL or
+  two half COPYs, and a lone 2D copy as two half rectangles, cut so that 16 B
+  words stay whole. A put under 32 B stays one COPY with NOP dwords behind it,
+  so a small word such as a ready word lands in one write. A lone POLL or
   broadcast gets a NOP dword.
 - **gfx12.5 keeps each put's copies ordered.** SDMA 7.1 can complete
   back-to-back copies out of order, so there each put's copies end with a NOP

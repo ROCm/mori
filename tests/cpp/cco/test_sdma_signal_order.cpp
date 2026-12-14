@@ -23,7 +23,8 @@
 // A put's signal must not be seen before its data. Rank 0 fills a buffer with the round number and
 // puts it to rank 1 with a remote signal; rank 1 waits for the signal and at once reads the last
 // and first dwords of the destination. Also checks a ready word sent as its own small put right
-// after the payload on the same queue, the way a notify word is posted.
+// after the payload on the same queue, the way a notify word is posted, and that the word lands in
+// one write.
 #include "cco_test_harness.hpp"
 
 static const size_t PER_RANK_VMM_SIZE = 256ULL * 1024 * 1024;
@@ -32,7 +33,7 @@ static const size_t BYTES = 4ULL << 20;
 using namespace mori::cco;
 
 // mode 0: payload put with remote signal; mode 1: payload put, then an 8 B put of the round number
-// as a ready word (no signals).
+// in both halves as a ready word (no signals).
 __global__ void Sender(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t word, ccoWindow_t ack,
                        ccoDevComm dc, uint32_t* sendBuf, uint64_t* wordBuf, uint32_t* ackBuf,
                        int rounds, int mode) {
@@ -40,7 +41,7 @@ __global__ void Sender(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t word, cco
   const size_t n = BYTES / 4;
   for (int r = 1; r <= rounds; r++) {
     for (size_t i = threadIdx.x; i < n; i += blockDim.x) sendBuf[i] = (uint32_t)r;
-    if (threadIdx.x == 0) wordBuf[0] = (uint64_t)r;
+    if (threadIdx.x == 0) wordBuf[0] = (uint64_t)r * 0x100000001ull;
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -59,6 +60,7 @@ __global__ void Sender(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t word, cco
   if (threadIdx.x == 0) sdma.quiet<ccoCoopThread>(1);
 }
 
+// stale[0]: rounds whose data was stale; stale[1]: rounds whose ready word was seen half-written.
 __global__ void Receiver(ccoWindow_t ack, ccoDevComm dc, const uint32_t* recvBuf,
                          const uint64_t* wordBuf, int rounds, int mode, unsigned long long* stale) {
   if (threadIdx.x != 0) return;
@@ -69,9 +71,13 @@ __global__ void Receiver(ccoWindow_t ack, ccoDevComm dc, const uint32_t* recvBuf
     if (mode == 0) {
       sdma.waitSignal(0, 0, (uint64_t)r);
     } else {
-      while (__hip_atomic_load(wordBuf, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) !=
-             (uint64_t)r) {
-      }
+      // Anything but the old or the new word has one half of each.
+      const uint64_t want = (uint64_t)r * 0x100000001ull, old = want - 0x100000001ull;
+      bool torn = false;
+      for (uint64_t v;
+           (v = __hip_atomic_load(wordBuf, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) != want;)
+        torn |= v != old;
+      if (torn) atomicAdd(stale + 1, 1ull);
     }
     const uint32_t last =
         __hip_atomic_load(recvBuf + n - 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -114,9 +120,9 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     printf("[rank %d] SKIP: no SDMA queues (set MORI_ENABLE_SDMA=1)\n", rank);
   const int rounds = getenv("ORDER_ROUNDS") ? atoi(getenv("ORDER_ROUNDS")) : 2000;
   unsigned long long* stale = nullptr;
-  HIP_CHECK(hipMalloc(&stale, 8));
+  HIP_CHECK(hipMalloc(&stale, 16));
   for (int mode = 0; mode < 2 && dc.sdma.sdmaNumQueue > 0; mode++) {
-    HIP_CHECK(hipMemset(stale, 0, 8));
+    HIP_CHECK(hipMemset(stale, 0, 16));
     HIP_CHECK(hipMemset(d, 0, BYTES));
     HIP_CHECK(hipMemset(w, 0, BYTES));
     HIP_CHECK(hipMemset(a, 0, BYTES));
@@ -131,15 +137,18 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     HIP_CHECK(hipDeviceSynchronize());
     ccoBarrierAll(comm);
     if (rank == 1) {
-      unsigned long long st = 0;
-      HIP_CHECK(hipMemcpy(&st, stale, 8, hipMemcpyDeviceToHost));
-      printf("[rank 1] %s: %llu of %d rounds saw stale data after the %s\n",
-             mode == 0 ? "put+signal" : "put, then ready-word put", st, rounds,
+      unsigned long long st[2] = {};
+      HIP_CHECK(hipMemcpy(st, stale, 16, hipMemcpyDeviceToHost));
+      const char* what = mode == 0 ? "put+signal" : "put, then ready-word put";
+      printf("[rank 1] %s: %llu of %d rounds saw stale data after the %s", what, st[0], rounds,
              mode == 0 ? "signal" : "ready word");
+      if (mode == 1) printf(", %llu saw the word half-written", st[1]);
+      printf("\n");
       fflush(stdout);
-      fails += st != 0;
+      fails += st[0] != 0 || st[1] != 0;
     }
   }
+  HIP_CHECK(hipFree(stale));
   ccoBarrierAll(comm);
   ccoDevCommDestroy(comm, &dc);
   for (auto win : {aw, ww, rw, sw}) ccoWindowDeregister(comm, win);

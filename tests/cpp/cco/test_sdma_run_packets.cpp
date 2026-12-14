@@ -22,7 +22,8 @@
 
 // Every SDMA run holds at least two packets (see the layout comment in cco.hpp). Each case makes
 // one API call on an idle queue toward peer 1, then decodes the ring between committedWptr before
-// and after: the run must parse exactly into known packets, and there must be two or more. The
+// and after: the run must parse exactly into known packets, and there must be two or more. A lone
+// put must be two COPYs, or one if it is under 32 B, so a small word lands in one write. The
 // copies themselves are checked too.
 #include "cco_test_harness.hpp"
 
@@ -34,6 +35,7 @@ using namespace mori::cco;
 enum Case : int {
   kPut,        // one lane, no signal
   kPutTiny,    // one lane, no signal, one byte
+  kPutWord,    // one lane, no signal, 8 B
   kPutSignal,  // one lane, remote signal
   kPutAgg,     // one lane, Aggregate, then commit
   kPut2D,      // one rectangle of several rows
@@ -43,9 +45,11 @@ enum Case : int {
   kBroadcast,  // broadcast without signals
   kNumCases
 };
-static const char* kNames[kNumCases] = {"put",      "put-1B",      "put+signal",
-                                        "put-agg",  "put2d",       "put2d-row",
-                                        "put2d-4B", "postWaitMem", "putBroadcast"};
+static const char* kNames[kNumCases] = {"put",         "put-1B",      "put-8B",    "put+signal",
+                                        "put-agg",     "put2d",       "put2d-row", "put2d-4B",
+                                        "postWaitMem", "putBroadcast"};
+// Linear COPYs the run must hold (-1: not checked).
+static const int kCopies[kNumCases] = {2, 1, 1, -1, 2, -1, -1, -1, -1, -1};
 
 __device__ __forceinline__ uint64_t Committed(const ccoDevComm& dc) {
   ccoSdmaQueueDeviceHandle* sh = *impl::global(dc.sdma.deviceHandles + 1 * dc.sdma.sdmaNumQueue);
@@ -71,7 +75,8 @@ __device__ uint32_t PacketBytes(uint32_t h) {
   return 0;
 }
 
-// out: [0] packets, [1] bytes walked, [2] run bytes, [3] first unknown header (0 if none)
+// out: [0] packets, [1] bytes walked, [2] run bytes, [3] first unknown header (0 if none),
+// [4] linear COPYs
 __global__ void RunCase(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t flag, ccoDevComm dc, int c,
                         uint64_t* out) {
   if (threadIdx.x != 0) return;
@@ -83,6 +88,9 @@ __global__ void RunCase(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t flag, cc
       break;
     case kPutTiny:
       sdma.put(1, recv, 0, send, 0, 1, 0);
+      break;
+    case kPutWord:
+      sdma.put(1, recv, 0, send, 0, 8, 0);
       break;
     case kPutSignal:
       sdma.put<ccoCoopThread, false, true>(1, recv, 0, send, 0, 64 * 1024, 0);
@@ -112,7 +120,7 @@ __global__ void RunCase(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t flag, cc
   const uint64_t after = Committed(dc);
   ccoSdmaQueueDeviceHandle* sh = *impl::global(dc.sdma.deviceHandles + 1 * dc.sdma.sdmaNumQueue);
   const uint32_t* ring = sh->queueBuf;
-  uint64_t at = before, n = 0, bad = 0;
+  uint64_t at = before, n = 0, bad = 0, copies = 0;
   while (at < after) {
     const uint32_t h = ring[(at / 4) & (CCO_SDMA_QUEUE_SIZE / 4 - 1)];
     const uint32_t len = PacketBytes(h);
@@ -120,6 +128,7 @@ __global__ void RunCase(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t flag, cc
       bad = h | (1ull << 63);
       break;
     }
+    copies += (h & 0xffff) == CCO_SDMA_OP_COPY && len == sizeof(CCO_SDMA_PKT_COPY_LINEAR);
     at += len;
     n++;
   }
@@ -127,6 +136,7 @@ __global__ void RunCase(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t flag, cc
   out[1] = at - before;
   out[2] = after - before;
   out[3] = bad;
+  out[4] = copies;
 }
 
 int run_test(int rank, int nranks, const ccoUniqueId& uid) {
@@ -173,14 +183,17 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
     for (int c = 0; c < kNumCases; c++) {
       RunCase<<<1, 64>>>(sw, rw, fw, dc, c, out);
       HIP_CHECK(hipDeviceSynchronize());
-      uint64_t o[4];
+      uint64_t o[5];
       HIP_CHECK(hipMemcpy(o, out, sizeof(o), hipMemcpyDeviceToHost));
-      const bool ok = o[3] == 0 && o[1] == o[2] && o[0] >= 2;
+      const bool copiesOk = kCopies[c] < 0 || o[4] == static_cast<uint64_t>(kCopies[c]);
+      const bool ok = o[3] == 0 && o[1] == o[2] && o[0] >= 2 && copiesOk;
       fails += !ok;
-      printf("[rank 0] %-13s packets=%lu run=%luB %s%s\n", kNames[c], o[0], o[2],
-             ok ? "PASS" : "FAIL", o[3] ? " (unknown header)" : "");
+      printf("[rank 0] %-13s packets=%lu copies=%lu run=%luB %s%s%s\n", kNames[c], o[0], o[4], o[2],
+             ok ? "PASS" : "FAIL", o[3] ? " (unknown header)" : "",
+             copiesOk ? "" : " (copy count)");
       fflush(stdout);
     }
+    HIP_CHECK(hipFree(out));
   }
   ccoBarrierAll(comm);
   if (rank == 1 && dc.sdma.sdmaNumQueue > 0) {
