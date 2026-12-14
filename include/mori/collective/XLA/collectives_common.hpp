@@ -166,6 +166,24 @@ struct CopyTuple {
   int n;
 };
 
+// Entries of one batched push reduce-scatter launch (see
+// ReduceScatterBatchPushKernel). Entry e reduces input[npes*elems] into
+// output[elems], elems in the kernel's compute-type units; its npes-1 staging
+// slots start stagingOfs bytes into the staging buffer. Entry e signals scatter
+// slot e of the arrived row, so a batch holds at most kPushMaxSlices entries.
+// Passed BY VALUE as a kernel argument.
+struct RsBatch {
+  static constexpr int Size = 8;
+  struct {
+    const void* input;
+    void* output;
+    size_t elems;
+    size_t stagingOfs;
+  } p[Size];
+  int n;
+};
+static_assert(RsBatch::Size <= kPushMaxSlices, "batch entry e signals scatter slot e");
+
 // All endpoints of one all-to-all launch, passed BY VALUE as a kernel argument
 // so every queued or graph-captured launch keeps its own pointers (a shared
 // host table would be read at run/replay time, after later calls rewrote it).
@@ -929,6 +947,91 @@ __device__ __forceinline__ void StartSdmaTupleScatter(cco::ccoSdmaContext sdma, 
                     PeerPtr(dst, p.dstPe, myPe, stride4G), entry.bytes);
       }
     });
+  }
+}
+
+static_assert((RsBatch::Size + 1) * kSDMACopySignalPkt < cco::CCO_SDMA_QUEUE_SIZE,
+              "A batched reduce-scatter push must fit into the SDMA ring");
+
+// One peer of a batched reduce-scatter push (see StartSdmaBatchScatter).
+struct BatchPeer {
+  bool active;           // issue this peer's copies
+  size_t slot;           // my slot in each entry's staging on the peer
+  uint8_t* staging;      // peer's staging base
+  uint64_t* sigBase;     // peer's copy of my arrived row; entry e signals sigBase[e]
+  const uint32_t* gate;  // as ScatterPeer::gate
+  uint32_t gateValue;
+};
+
+// Batched variant of StartSdmaScatter for reduce-scatter, same lane mapping
+// (4 lanes per peer, sub==0 the queue's only producer). Peer p's queue gets
+// [POLL] then, per entry e, its shard input_e + p*bytes_e copied into
+// staging + stagingOfs_e + slot*bytes_e on p, packed by SdmaCopyPacker and
+// trailed by a swap of `value` into sigBase[e]. Each entry thus completes on its
+// own slot, the way a slice does in StartSdmaScatter, so the receiver reduces
+// entry e while later entries are still in flight. One reservation; doorbell 1
+// covers [POLL] + entry 0 so the engine starts early, doorbell 2 the rest.
+template <class PeerFn>
+__device__ __forceinline__ void StartSdmaBatchScatter(cco::ccoSdmaContext sdma, int npes,
+                                                      const RsBatch& batch, size_t elemBytes,
+                                                      uint64_t value, PeerFn peerOf) {
+  const int tid = static_cast<int>(threadIdx.x), B = static_cast<int>(blockDim.x);
+  const int nWork = npes << 2;
+  const int n = batch.n;
+  uint64_t entriesBytes = 0;
+  for (int e = 0; e < n; e++) {
+    entriesBytes += PackedCopyBytes(NumCopyPackets(batch.p[e].elems * elemBytes));
+  }
+  const uint64_t totalBytes = kSDMAPollPkt + entriesBytes;
+
+  for (int i = tid; i < nWork; i += B) {
+    const int peer = i >> 2, sub = i & 3;
+    const BatchPeer p = peerOf(peer);
+    // active is uniform across the peer's 4 lanes, so the quad stays together.
+    if (!p.active) continue;
+
+    SdmaCollectiveHandle h, *shared = nullptr;
+    uint32_t* queueBuf = nullptr;
+    uint64_t hint0 = 0, pktBase = 0;
+    if (sub == 0) {
+      shared = GetSharedHandle(sdma.deviceHandles + peer);
+      h = *cco::impl::global(shared);
+      hint0 = h.cachedHwReadIndex;
+      queueBuf = h.queueBuf;
+      pktBase = h.ReserveSingleProducer(totalBytes);
+    }
+    queueBuf = BroadcastQuad(queueBuf);
+    pktBase = BroadcastQuad(pktBase);
+
+    WritePollPacket(sub, p.gate, p.gateValue, queueBuf, pktBase);
+    uint64_t pos = pktBase + kSDMAPollPkt, headEnd = 0;
+    for (int e = 0; e < n; e++) {
+      const auto& en = batch.p[e];
+      const size_t bytes = en.elems * elemBytes;
+      const uint32_t nPkts = NumCopyPackets(bytes);
+      SdmaCopyPacker packer{queueBuf, pos, nPkts, p.sigBase + e, value};
+      if (nPkts == 0) {
+        packer.signalOnly(sub);
+      } else {
+        packer.copy(sub, static_cast<const uint8_t*>(en.input) + peer * bytes,
+                    p.staging + en.stagingOfs + p.slot * bytes, bytes);
+      }
+      pos = packer.pos;
+      if (e == 0) {
+        headEnd = pos;
+        cco::ccoSdmaPublishStores();
+        __builtin_amdgcn_wave_barrier();
+        if (sub == 0) h.submitPacket(pktBase, headEnd);
+      }
+    }
+    if (n > 1) {
+      cco::ccoSdmaPublishStores();
+      __builtin_amdgcn_wave_barrier();
+      if (sub == 0) h.submitPacket(headEnd, pktBase + totalBytes);
+    }
+    if (sub == 0 && h.cachedHwReadIndex != hint0) {
+      AtomicStore<EAgentScope>(&shared->cachedHwReadIndex, h.cachedHwReadIndex);
+    }
   }
 }
 

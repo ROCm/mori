@@ -365,6 +365,14 @@ class CollectivesFacade {
   // scatter is issued; the reduce runs in AsyncDone. Input must stay untouched
   // and output unread until then, and no other collective may run on this
   // communicator in between.
+  // Inside a group, consecutive calls are collected into batches of at most
+  // RsBatch::Size (all with the same stream and isAsync, else
+  // hipErrorInvalidValue; a call with another dt or op, or one that finds the
+  // batch full, flushes it synchronously and starts the next one). A batch of
+  // one runs as above; two or more always push, in one batched launch whose
+  // entries need (npes-1)*shardBytes of staging each: if they do not all fit in
+  // maxStagingBytes the batch fails with hipErrorInvalidConfiguration (it is
+  // never split).
   hipError_t RunReduceScatter(const void* input, void* output, size_t count,
                               DataType dt, ReduceOpKind op, hipStream_t stream,
                               bool isAsync = false);
@@ -461,9 +469,9 @@ class CollectivesFacade {
   // GroupEnd() (groups may nest). Inside a group an async Run* call is held
   // back: the next async call flushes it synchronously, and the outermost
   // GroupEnd() issues the last one async, so at most one collective is left
-  // pending for AsyncDone. Sync calls run immediately, except collective-permutes
-  // and all-gathers, which are batched into tuples (see RunCollectivePermute,
-  // RunAllGather). GroupEnd(discard=true)
+  // pending for AsyncDone. Sync calls run immediately, except collective-permutes,
+  // all-gathers and reduce-scatters, which are batched into tuples (see
+  // RunCollectivePermute, RunAllGather, RunReduceScatter). GroupEnd(discard=true)
   // drops the held call instead of issuing it (e.g. when the group failed).
   hipError_t GroupStart() {
     ++groupDepth_;
@@ -480,6 +488,7 @@ class CollectivesFacade {
     if (discard) {
       permGroup_ = {};
       agGroup_ = {};
+      rsGroup_ = {};
       return hipSuccess;
     }
     return last(/*isAsync=*/true);
@@ -649,6 +658,24 @@ class CollectivesFacade {
   };
   hipError_t launchAllGather(const AllGatherGroup& g, bool isAsync);
 
+  // A batched reduce-scatter launch: batch holds the calls' (input, output,
+  // count) with count in T elements (stagingOfs unset). Inside a group,
+  // rsGroup_ accumulates the calls until the group flushes them.
+  struct RsGroup {
+    RsBatch batch{};
+    DataType dt{};
+    ReduceOpKind op{};
+    hipStream_t stream = nullptr;
+    bool isAsync = false;
+  };
+  hipError_t launchReduceScatterBatch(const RsGroup& g, bool isAsync);
+  // One ungrouped reduce-scatter (RunReduceScatter outside a group).
+  hipError_t runReduceScatter(const void* input, void* output, size_t count, DataType dt,
+                              ReduceOpKind op, hipStream_t stream, bool isAsync);
+  // `batch` as in RsGroup; `phase` as in reduceScatterImpl.
+  template <class T, class Op>
+  hipError_t reduceScatterBatchImpl(const RsBatch& batch, hipStream_t stream, int phase);
+
   // Holds `launch` until the next async call or the outermost GroupEnd(),
   // first flushing the previously held one synchronously.
   hipError_t deferAsync(std::function<hipError_t(bool isAsync)> launch) {
@@ -668,7 +695,9 @@ private:
   uint64_t* barrierCtr_;     // this range's control slot in state_.commCtl
   uint64_t* arrived_;        // barrierCtr_ + kCCLMaxPeers
   // The async collective awaiting AsyncDone.
-  enum class AsyncOp { kNone, kAllGather, kAllToAll, kRaggedAllToAll, kPermute, kReduceScatter };
+  enum class AsyncOp {
+    kNone, kAllGather, kAllToAll, kRaggedAllToAll, kPermute, kReduceScatter, kReduceScatterBatch
+  };
   struct PendingAsync {
     AsyncOp op = AsyncOp::kNone;
     int npes = 0, dstPe = -1, srcPe = -1;  // kPermute only: global PE ranks
@@ -676,17 +705,21 @@ private:
     const void* input = nullptr;
     void* output = nullptr;
     size_t count = 0;
+    // kReduceScatter and kReduceScatterBatch.
     DataType dt{};
     ReduceOpKind reduceOp{};
+    // kReduceScatterBatch only: the batch as in RsGroup.
+    RsBatch batch{};
   };
   PendingAsync pending_;
   // GroupStart nesting depth and the async call held back within the group.
   int groupDepth_ = 0;
   std::function<hipError_t(bool isAsync)> deferred_;
-  // Collective-permutes / all-gathers collected in the current group
-  // (tuple.n == 0: none).
+  // Collective-permutes / all-gathers / reduce-scatters collected in the current
+  // group (n == 0: none).
   PermuteGroup permGroup_;
   AllGatherGroup agGroup_;
+  RsGroup rsGroup_;
 };
 
 }  // namespace ccl

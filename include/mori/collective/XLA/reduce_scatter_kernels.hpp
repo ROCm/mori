@@ -470,6 +470,73 @@ __global__ void ReduceScatterPushStart(int myPe, int npes, int logS, size_t chun
 }
 
 // ---------------------------------------------------------------------------
+// Batched push reduce-scatter: batch.n (<= RsBatch::Size) independent
+// reduce-scatters of the same type and op in one launch. Entry e takes the
+// role a slice has in ReduceScatterPushKernel: block 0 scatters every entry to
+// every peer (StartSdmaBatchScatter, entry e signalling scatter slot e), and
+// every block then walks the entries in queue order, waiting for entry e from
+// all senders and reducing it with the whole grid (WaitAndReduceSlice), so
+// entry e's reduce overlaps the transfer of entries e+1.. An entry is not
+// sliced any further.
+//
+// Entry e's staging is its own region at stagingOfs_e (npes-1 slots of
+// elems_e, densely packed as in ReduceScatterPushKernel); the host lays the
+// regions out and checks they fit. Generation, gate and completion handling are
+// ReduceScatterPushKernel's: block 0 returns only once the last entry landed at
+// every peer (the queue is in-order, so that covers every entry), and the last
+// block out advances the generation.
+//
+// Flags: kAsyncStart issues the copies only (launch with one block),
+// kAsyncDone reduces only, kSync does both.
+// ---------------------------------------------------------------------------
+template <int Flags, int NumVecs, class ReduceOp, class T = typename ReduceOp::Type>
+__global__ void __launch_bounds__(256, 1)
+ReduceScatterBatchPushKernel(int myPe, int npes, RsBatch batch, uint32_t* __restrict__ groupCtr,
+                             cco::ccoDevComm devComm, cco::ccoWindow_t heapWin,
+                             T* __restrict__ staging, uint64_t* __restrict__ barrierCtr,
+                             uint64_t* __restrict__ arrived) {
+  const uint64_t pushGen = LoadPushGen(barrierCtr, myPe);
+  const uint32_t stride4G = heapWin->stride4G;
+
+  if constexpr (Flags & kAsyncStart) {
+    if (blockIdx.x == 0) {
+      PostArrival(barrierCtr, pushGen - 1, myPe, npes, stride4G);
+      __syncthreads();
+      StartSdmaBatchScatter(devComm.sdma, npes, batch, sizeof(T), pushGen, [=](int peer) {
+        auto [stagingP, arrivedP] =
+            PeerPtrs(reinterpret_cast<uint8_t*>(staging), arrived + myPe * kArrivedStride,
+                     peer, myPe, stride4G);
+        return BatchPeer{peer != myPe, static_cast<size_t>(myPe < peer ? myPe : myPe - 1),
+                         stagingP, arrivedP, BarrierGate(barrierCtr, peer),
+                         static_cast<uint32_t>(pushGen - 1)};
+      });
+    }
+  }
+  if constexpr ((Flags & kAsyncDone) == 0) return;
+
+  const uint32_t lstride = FORCE_SGPR(gridDim.x * blockDim.x);
+  for (int e = 0; e < batch.n; e++) {
+    const auto& en = batch.p[e];
+    const T* entryStaging = reinterpret_cast<const T*>(
+        reinterpret_cast<const uint8_t*>(staging) + en.stagingOfs);
+    detail::WaitAndReduceSlice<NumVecs, ReduceOp>(
+        arrived, pushGen, static_cast<uint32_t>(e), myPe, npes,
+        static_cast<const T*>(en.input), entryStaging, static_cast<T*>(en.output),
+        0, en.elems, en.elems, en.elems, lstride);
+  }
+
+  if (blockIdx.x == 0 && threadIdx.x < warpSize) {
+    WaitDelivered(arrived, batch.n - 1, pushGen, myPe, npes, stride4G,
+                  [=](int peer) { return peer != myPe; } MORI_PT_ARGS(PT().dlv));
+  }
+
+  if (threadIdx.x == 0 &&
+      atomicInc(&groupCtr[kArrivalIdx], gridDim.x - 1) == gridDim.x - 1) {
+    AtomicStore<ESystemScope>(&barrierCtr[myPe], pushGen);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Direct "pull" reduce-scatter kernel (no staging, no SDMA scatter) — CCO/LSA.
 //
 // A thin wrapper over detail::PullReduceShard, which is the whole collective
