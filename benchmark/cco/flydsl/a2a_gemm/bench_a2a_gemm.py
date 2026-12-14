@@ -231,16 +231,19 @@ class Bench:
         if key not in self._kernels and self.bf16:
             from mori.ops.a2a_gemm.kernels_bf16 import compile_bf16_a2a_gemm
 
-            launch = compile_bf16_a2a_gemm(
-                cfg,
-                self.rank,
-                N=self.args.n,
-                BLOCK_N=self.args.block_n,
-                fuse=fuse,
-                self_from_send=self_from_send,
-                waves_per_eu=self.args.waves_per_eu,
-                wait=wait,
-                acquire=self.args.acquire,
+            # Pinned: an unpinned eager call re-traces on FlyDSL 0.5.
+            launch = PinnedLaunch(
+                compile_bf16_a2a_gemm(
+                    cfg,
+                    self.rank,
+                    N=self.args.n,
+                    BLOCK_N=self.args.block_n,
+                    fuse=fuse,
+                    self_from_send=self_from_send,
+                    waves_per_eu=self.args.waves_per_eu,
+                    wait=wait,
+                    acquire=self.args.acquire,
+                )
             )
 
             # The fp8 launch's signature, the scales dropped: bf16 has none.
