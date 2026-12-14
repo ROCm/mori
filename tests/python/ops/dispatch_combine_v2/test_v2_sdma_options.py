@@ -586,16 +586,16 @@ class V2SdmaOptionsTest(unittest.TestCase):
         ):
             with self.subTest(**{k: str(v) for k, v in shape.items()}):
                 self.assertEqual(self.rules({}, **shape).stream_min, want)
-        # MI300X: about 6.5 MB per link at 8 ranks.
+        # MI300X: about 9 MB per link at 8 ranks.
         for shape, want in (
-            ({}, 686),
+            ({}, 949),
             (
                 dict(
                     num_experts_per_rank=112, num_experts_per_token=16, hidden_dim=3584
                 ),
-                1026,
+                1421,
             ),
-            (dict(world_size=4, hidden_dim=6144, num_experts_per_token=4), 1174),
+            (dict(world_size=4, hidden_dim=6144, num_experts_per_token=4), 1625),
         ):
             with self.subTest(arch="gfx942", **{k: str(v) for k, v in shape.items()}):
                 self.assertEqual(self.rules({}, "gfx942", **shape).stream_min, want)
@@ -708,7 +708,7 @@ class V2SdmaBuildTest(unittest.TestCase):
         op, _, _ = _build({"MORI_V2_SDMA_STREAM_MIN": "100"})
         self.assertEqual(op._v2sdma_thresholds.stream_min, 100)
         op, _, _ = _build(arch="gfx942")
-        self.assertEqual(op._v2sdma_thresholds.stream_min, 686)
+        self.assertEqual(op._v2sdma_thresholds.stream_min, 949)
 
     def test_two_queue_plans_on_gfx950_from_the_threshold(self):
         one = {"dispatch": 2, "dispatch_small": 1}

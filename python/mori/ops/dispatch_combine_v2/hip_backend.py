@@ -470,7 +470,7 @@ class _V2SdmaRules(NamedTuple):
 # The streamed combine wins once a link carries this many reply bytes per round at
 # 8 ranks, by arch (MI300X's one engine per link: sooner); with fewer peers each link
 # gets more of the device's copy bandwidth, so it scales by sqrt(7 / peers).
-_V2SDMA_STREAM_LINK_BYTES = {"gfx942": 6.5e6, "gfx950": 13.0e6}
+_V2SDMA_STREAM_LINK_BYTES = {"gfx942": 9.0e6, "gfx950": 13.0e6}
 
 
 def _v2sdma_stream_min(cfg, arch) -> int:

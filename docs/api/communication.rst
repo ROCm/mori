@@ -241,12 +241,12 @@ combine sends each peer's replies on one queue.
        ``pair`` below it. Every rank must use the same value.
    * - ``MORI_V2_SDMA_STREAM_MIN``
      - By the config: the hint at which each link carries about 13 MB of replies
-       at 8 ranks on MI355X (gfx950) and 6.5 MB on MI300X (gfx942), times
+       at 8 ranks on MI355X (gfx950) and 9 MB on MI300X (gfx942), times
        sqrt(7 / (ranks − 1)) at other sizes. A token sends a peer its reply when one
        of its ``num_experts_per_token`` experts is there, so a link carries hint ×
        P(hit) × ``hidden_dim`` × the combine element size. With a bf16 combine at 8
-       ranks, for example 1371 (MI355X) and 686 (MI300X) for DeepSeek-R1 (hidden
-       7168, top-8 of 256 experts), and 2533 and 1267 for hidden 6144, top-4 of 128
+       ranks, for example 1371 (MI355X) and 949 (MI300X) for DeepSeek-R1 (hidden
+       7168, top-8 of 256 experts), and 2533 and 1754 for hidden 6144, top-4 of 128
        experts. Every rank must use the same value.
    * - ``MORI_V2_SDMA_DUAL_MIN``
      - ``1536``. gfx950: rounds with a ``max_num_inp_token_across_ranks`` from this
