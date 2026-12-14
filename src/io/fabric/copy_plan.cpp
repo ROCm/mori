@@ -22,6 +22,7 @@
 #include "src/io/fabric/copy_plan.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -136,5 +137,31 @@ CopyPlan PlanCopy(std::vector<CopySegment> segments, uint32_t maxBlocks, bool ke
     begin = end;
   }
   return plan;
+}
+
+std::vector<SdmaOp> PlanSdmaOps(const std::vector<CopySegment>& segments, size_t entriesPerOp,
+                                uint64_t maxEntryBytes) {
+  if (entriesPerOp == 0 || maxEntryBytes == 0)
+    throw std::invalid_argument("SDMA op limits must be positive");
+  std::vector<SdmaOp> ops;
+  for (const auto& s : segments) {
+    for (uint64_t done = 0; done < s.size;) {
+      const uint64_t bytes = std::min(s.size - done, maxEntryBytes);
+      if (ops.empty() || ops.back().size.size() == entriesPerOp) ops.emplace_back();
+      SdmaOp& op = ops.back();
+      op.src.push_back(reinterpret_cast<void*>(s.src + done));
+      op.dst.push_back(reinterpret_cast<void*>(s.dst + done));
+      op.size.push_back(static_cast<size_t>(bytes));
+      done += bytes;
+    }
+  }
+  return ops;
+}
+
+bool EnvAsks(const char* name) {
+  const char* value = std::getenv(name);
+  if (value == nullptr) return false;
+  const std::string text(value);
+  return !text.empty() && text != "0" && text != "off" && text != "false";
 }
 }  // namespace mori::io::fabric
