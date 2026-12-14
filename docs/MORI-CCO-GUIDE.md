@@ -122,6 +122,13 @@ comm.destroy()   # or use `with Communicator.init(...) as comm:`
 The rendezvous network interface is selected via `MORI_SOCKET_IFNAME`
 (see [Environment Variables](#9-environment-variables)).
 
+`init` takes two per-communicator options; `lsa_only` must match on every rank.
+
+| Option | Default | Effect |
+|---|---|---|
+| `cpu_affinity` | `True` | Pin the calling thread to its GPU's NUMA-local CPUs (see [Environment Variables](#9-environment-variables)). `False` leaves the thread's affinity alone. |
+| `lsa_only` | `False` | Never open the NICs. By default a communicator opens them when some peer is outside its LSA team, or for a `FULL` device communicator; with `lsa_only` it does neither, so only LSA-team peers are reachable and windows get no RDMA registration. A device communicator that needs GDA QPs is rejected: `FULL` always, and `CROSSNODE`/`RAIL` when the ranks span more than one LSA team. |
+
 ## 3. Memory and Windows
 
 ```python
@@ -403,6 +410,11 @@ if (rank == 0) ccoGetUniqueId(&id);
 /* broadcast id to all ranks */
 ccoComm* comm;
 ccoCommCreate(id, nRanks, rank, perRankVmmSize, &comm);
+// or, with per-communicator options:
+//   ccoCommConfig config = CCO_COMM_CONFIG_INITIALIZER;
+//   config.cpuAffinity = 0;   // leave the calling thread's CPU affinity alone
+//   config.lsaOnly = 1;       // never open the NICs, even across LSA teams
+//   ccoCommCreate(id, nRanks, rank, perRankVmmSize, &config, &comm);
 
 void* ptr;
 ccoMemAlloc(comm, size, &ptr);
@@ -430,7 +442,7 @@ ccoCommDestroy(comm);
 | `MORI_RDMA_DEVICES` | Comma-separated RDMA devices to use (GDA) |
 | `MORI_RDMA_TC` | RDMA traffic class (GDA) |
 | `MORI_RDMA_SL` | RDMA service level (GDA) |
-| `MORI_IGNORE_CPU_AFFINITY` | `1` skips the CPU bind done at communicator creation, leaving placement to an outer `numactl`/`torchrun` |
+| `MORI_IGNORE_CPU_AFFINITY` | `1` skips the CPU bind done at communicator creation, leaving placement to an outer `numactl`/`torchrun`. `ccoCommConfig::cpuAffinity = 0` does the same for one communicator |
 | `MORI_CPU_AFFINITY_NO_SPLIT` | `1` binds to the whole NUMA node instead of this rank's own slice of it |
 | `MORI_CCO_DISABLE_PROXY`, `MORI_CCO_PROXY_CPUS` | ccoProxy; see [§10](#10-ccoproxy-host-proxy-rdma) |
 | `MORI_FLUSH_L2_ON_UNCACHED_FREE` | `1` writes back and invalidates the owning GPU's L2 before uncached window memory is released, on gfx942/gfx950. There an uncached window is cached in L2 on its own GPU, and nothing else cleans the L2 when memory is freed, so a stale line can later be written over whatever reuses the memory. Each release takes about 0.13 ms and keeps a code object (2 MB of VRAM) loaded; past 8 of them, each release also unloads the oldest (about 1.5 ms). Also flushes before a communicator frees its GPU-side RDMA rings. Partition modes where several GPUs share a memory partition are not covered. Off by default. See known issue 6 in `.claude/skills/known-issues` |
@@ -446,7 +458,8 @@ even engine unless `MORI_SDMA_ALIGN_DEVICE_DOORBELL=1`. With a count of 1 the od
 never used. `build/examples/sdma_odd_engine` checks each queue of a node.
 
 Communicator creation (`ccoCommCreate`) pins the calling thread to the CPUs
-local to its current HIP device before the bootstrap and any worker thread, so
+local to its current HIP device (once per thread, unless `cpuAffinity` is 0)
+before the bootstrap and any worker thread, so
 new threads inherit the affinity. The GPU-local CPU list (sysfs
 `local_cpulist`) is intersected with the existing cpuset, so cgroup limits and
 an outer binding are respected. Within that set the CPUs are grouped into
