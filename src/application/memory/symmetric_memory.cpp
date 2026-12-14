@@ -130,8 +130,18 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
   cpuMemObj->p2pPeerPtrs = static_cast<uintptr_t*>(calloc(worldSize, sizeof(uintptr_t)));
   cpuMemObj->p2pPeerPtrs[rank] = reinterpret_cast<uintptr_t>(localPtr);  // Set self pointer
 
+  // A peer maps an IPC handle at the base of the allocation, and localPtr may lie inside it (a
+  // tensor view, a slice of the symmetric heap). Export the base and add the offset after opening.
+  hipDeviceptr_t allocBase = nullptr;
+  size_t allocSize = 0;
+  HIP_RUNTIME_CHECK(
+      hipMemGetAddressRange(&allocBase, &allocSize, reinterpret_cast<hipDeviceptr_t>(localPtr)));
+  size_t offset = static_cast<char*>(localPtr) - reinterpret_cast<char*>(allocBase);
+  std::vector<size_t> peerOffsets(worldSize);
+  bootNet.Allgather(&offset, peerOffsets.data(), sizeof(size_t));
+
   hipIpcMemHandle_t handle;
-  HIP_RUNTIME_CHECK(hipIpcGetMemHandle(&handle, localPtr));
+  HIP_RUNTIME_CHECK(hipIpcGetMemHandle(&handle, reinterpret_cast<void*>(allocBase)));
   cpuMemObj->ipcMemHandles =
       static_cast<hipIpcMemHandle_t*>(calloc(worldSize, sizeof(hipIpcMemHandle_t)));
   bootNet.Allgather(&handle, cpuMemObj->ipcMemHandles, sizeof(hipIpcMemHandle_t));
@@ -163,9 +173,10 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
       }
       continue;
     }
-    HIP_RUNTIME_CHECK(hipIpcOpenMemHandle(reinterpret_cast<void**>(&cpuMemObj->p2pPeerPtrs[i]),
-                                          cpuMemObj->ipcMemHandles[i],
-                                          hipIpcMemLazyEnablePeerAccess));
+    void* peerBase = nullptr;
+    HIP_RUNTIME_CHECK(
+        hipIpcOpenMemHandle(&peerBase, cpuMemObj->ipcMemHandles[i], hipIpcMemLazyEnablePeerAccess));
+    cpuMemObj->p2pPeerPtrs[i] = reinterpret_cast<uintptr_t>(peerBase) + peerOffsets[i];
   }
 
   // Update peerPtrs based on transport type:
@@ -402,7 +413,14 @@ void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
     if (context.SameProcessP2P(i)) continue;
     if (memObjPtr.cpu->p2pPeerPtrs && memObjPtr.cpu->p2pPeerPtrs[i] != 0) {
       void* peerPtr = reinterpret_cast<void*>(memObjPtr.cpu->p2pPeerPtrs[i]);
-      hipError_t closeErr = hipIpcCloseMemHandle(peerPtr);
+      // Closing takes the pointer the open returned, which is the base of the mapping.
+      hipDeviceptr_t peerBase = nullptr;
+      size_t peerSize = 0;
+      hipError_t closeErr =
+          hipMemGetAddressRange(&peerBase, &peerSize, reinterpret_cast<hipDeviceptr_t>(peerPtr));
+      if (closeErr == hipSuccess) {
+        closeErr = hipIpcCloseMemHandle(reinterpret_cast<void*>(peerBase));
+      }
       if (closeErr != hipSuccess) {
         MORI_APP_WARN("hipIpcCloseMemHandle failed for peer {} ptr {:p}: {}", i, peerPtr,
                       hipGetErrorString(closeErr));
