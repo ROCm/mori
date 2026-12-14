@@ -928,6 +928,30 @@ TEST_F(SsdBackendTest, PoolLookupRenewsTheKeysEvictionOrder) {
   EXPECT_EQ(offers[0].key, "b");
 }
 
+// A read served from a staging copy is a use of the key.  "a" is read from the
+// drive, then "b", then "a" again from its staging copy.  So "a" is the newest
+// and "c" the oldest.  Before, the staging read did not refresh "a", and "a"
+// was the next victim after "c".
+TEST_F(SsdBackendTest, AReadFromStagingRenewsTheKeysEvictionOrder) {
+  SsdBackend* ssd = Start(/*staging_pages=*/8, /*read_lease_ttl=*/std::chrono::milliseconds{100});
+  ASSERT_TRUE(Put(ssd, "a", Payload(1024, 1)));
+  ASSERT_TRUE(Put(ssd, "b", Payload(1024, 2)));
+  ASSERT_TRUE(Put(ssd, "c", Payload(1024, 3)));
+
+  ASSERT_TRUE(ssd->BatchResolve({"a"}, false)[0].found);
+  ASSERT_TRUE(ssd->BatchResolve({"b"}, false)[0].found);
+  ASSERT_TRUE(ssd->BatchResolve({"a"}, false)[0].found);  // from staging
+
+  // The leases end, so every key can be offered again.
+  std::this_thread::sleep_for(std::chrono::milliseconds{200});
+  ssd->RunReaperOnceForTest();
+  const auto offers = ssd->EvictionCandidates(10);
+  ASSERT_EQ(offers.size(), 3u);
+  EXPECT_EQ(offers[0].key, "c");
+  EXPECT_EQ(offers[1].key, "b");
+  EXPECT_EQ(offers[2].key, "a");
+}
+
 // With UMBP_LOOKUP_LEASE_MS=0 a lookup leaves SSD's order alone too.
 TEST_F(SsdBackendTest, PoolLookupLeavesTheOrderAloneWithTheLeaseOff) {
   SsdBackend* ssd = Start();

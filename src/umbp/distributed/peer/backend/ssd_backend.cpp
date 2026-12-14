@@ -686,6 +686,9 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
   // Before mutex_: one PeerSsdManager lock, not one per key under ours.  A key
   // evicted or rewritten meanwhile fails its read like any racing evict.
   const std::vector<uint64_t> sizes = ssd_->SizesOf(keys);
+  // Keys served from a staging copy.  They do not read the drive, so they do
+  // not refresh the SSD LRU there (PeerSsdManager::PrepareReadBatch).
+  std::vector<std::string> staged_hits;
 
   // Phase 1 (ONE lock): serve every key that is already staged, size every
   // unique remaining key, then reserve the spans.  A remote reader retries a
@@ -702,6 +705,7 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
           ++it->second.remote_readers;
         }
         publish(results[i], it->second);
+        staged_hits.push_back(keys[i]);
         continue;
       }
 
@@ -836,6 +840,10 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
       }
     }
   }
+  // A read from staging is a use of the key like a read from the drive.
+  // Without this, a key that is read only from staging gets old in the LRU and
+  // eviction can take it.  After mutex_: Touch takes the PeerSsdManager lock.
+  if (!staged_hits.empty()) ssd_->Touch(staged_hits);
   if (reads.empty() && joined.empty()) return results;
 
   // Phase 2 (no lock): ONE batched SSD read.  ShardedSsdTier turns this into
