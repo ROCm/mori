@@ -2721,6 +2721,48 @@ TEST(PeerPoolRules, AFastAgeingClassLeavesBeforeOlderUnclassifiedKeys) {
   for (int i = 1; i <= 5; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
 }
 
+// Found in an E2E run (2026-12-09). A lookup leases the keys it finds (UMBP_LOOKUP_LEASE_MS), and
+// the medium leaves leased keys out of its eviction offers. With weighted rules the pass ranks only
+// what scores above the medium's coldest window: when that window is full of slow-ageing keys
+// nothing in it qualifies, and the only candidates left are the fast-ageing keys from the rules'
+// own list. If those are leased the pass frees nothing and gives up, although unleased keys further
+// up could go.
+TEST(PeerPoolRules, LeasedFastAgeingKeysDoNotHoldUpEviction) {
+  setenv("UMBP_LOOKUP_LEASE_MS", "8000", 1);
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 200,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  unsetenv("UMBP_LOOKUP_LEASE_MS");
+  auto* dram = registry.Get("dram");
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(dram), 0.9, 0.5));
+  ASSERT_TRUE(pool.Rules().SetTableJson(
+      "state", R"({"rules": {"1": {"weight": 0.001}, "9": {"weight": 1000}}})"));
+
+  // The cold end of the tier: 100 slow-ageing keys, more than one eviction window (64).
+  for (int i = 0; i < 100; ++i) CommitClassed(&pool, "slow" + std::to_string(i), "state", 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  // 70 fast-ageing keys, which a later request looks up: leased for the lookup window.
+  std::vector<std::string> fast;
+  for (int i = 0; i < 70; ++i) {
+    fast.push_back("fast" + std::to_string(i));
+    CommitClassed(&pool, fast.back(), "state", 9);
+  }
+  EXPECT_EQ(pool.Lookup(fast), std::vector<bool>(fast.size(), true));
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  // 11 plain keys take the tier over its high watermark (180 of 200 pages).
+  for (int i = 0; i < 11; ++i) CommitKey(&pool, "plain" + std::to_string(i));
+  ASSERT_GE(dram->OwnedKeyCount(), 180u);
+
+  // 111 keys are unleased; reaching the low watermark (100 pages) needs 81 of them.
+  EXPECT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 100; }, std::chrono::seconds(3)))
+      << "owned " << dram->OwnedKeyCount() << ", stalled " << pool.LocalEvictionStats().stalled
+      << ", rounds " << pool.LocalEvictionStats().rounds << ", evicted "
+      << pool.LocalEvictionStats().keys;
+  for (const auto& key : fast) EXPECT_TRUE(dram->Contains(key)) << key << " is leased";
+}
+
 TEST(PeerPoolRules, ASlowAgeingClassOutlivesYoungerUnclassifiedKeys) {
   LocalCopyEngine engine;
   BackendRegistry registry;
