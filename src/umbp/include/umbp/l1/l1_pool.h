@@ -289,10 +289,25 @@ struct BackingStoreOptions {
   // it has just served to its reader and frees nothing under a lease.
   // (UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS, default 3000)
   uint32_t remove_delay_ms = 3000;
+  // Peer last copy: a last copy here that a peer server's pools also hold is
+  // not this server's to write. The writer ahead asks the peers
+  // (`PeerApi::Holds`) about the last copies it is about to write, leaves
+  // alone the ones a peer holds, and remembers that answer with the slot; an
+  // eviction asks nobody, and drops without a write a slot whose answer is
+  // younger than `peer_last_copy_ttl_ms`. The peer is then the one that
+  // writes the block when its own last copy goes: it must write at eviction,
+  // and must not have this switched on towards this server. With `ahead` 0
+  // nobody is asked and nothing changes. (UMBP_L1_PEER_LAST_COPY, default 0)
+  bool peer_last_copy = false;
+  // How long an eviction believes such an answer; the writer ahead asks again
+  // once it is half as old. (UMBP_L1_PEER_LAST_COPY_TTL_MS, default 10000)
+  uint32_t peer_last_copy_ttl_ms = 10000;
 };
 // From UMBP_L1_DRAM_AHEAD, UMBP_L1_DRAM_WRITE_AT_EVICTION, UMBP_L1_DRAM_THREADS,
-// UMBP_L1_DRAM_WRITE (`ahead`, the default, or `publish`) and
-// UMBP_L1_STORE_EVICT_HELD (default 1).
+// UMBP_L1_DRAM_WRITE (`ahead`, the default, or `publish`),
+// UMBP_L1_STORE_EVICT_HELD (default 1), UMBP_L1_DRAM_LOAD_REMOVE,
+// UMBP_L1_DRAM_LOAD_REMOVE_DELAY_MS, UMBP_L1_PEER_LAST_COPY and
+// UMBP_L1_PEER_LAST_COPY_TTL_MS.
 BackingStoreOptions BackingStoreOptionsFromEnv();
 
 struct AttachResult {
@@ -375,6 +390,10 @@ struct PeerReleaseResult {
   Status status;
   std::string incarnation;  // Only a received owner reply may establish a restart.
 };
+struct PeerHoldsResult {
+  Status status;
+  std::vector<bool> held;  // One per key, in request order; only with status.ok.
+};
 class PeerApi {
  public:
   virtual ~PeerApi() = default;
@@ -384,6 +403,16 @@ class PeerApi {
   virtual PeerReadResult AcquireRead(const PeerReadRequest& request) = 0;
   virtual PeerReleaseResult ReleaseRead(const std::string& operation_id,
                                         const std::string& expected_incarnation, bool drained) = 0;
+  // Which of `keys` the peer's pools hold readable now: what Probe looks up,
+  // key by key instead of as a prefix. Pins nothing and promises nothing: the
+  // answer is stale once given. Not pure: a peer that predates the call fails
+  // it, which its caller must read as "holds none".
+  virtual PeerHoldsResult Holds(const std::string& /*group*/,
+                                const std::vector<std::string>& /*keys*/,
+                                const std::vector<uint64_t>& /*unit_bytes*/,
+                                const std::string& /*layout*/ = "") {
+    return {Status::Error("native L1 peer does not answer Holds"), {}};
+  }
 };
 
 struct PoolStats {
@@ -430,6 +459,17 @@ struct PoolStats {
   uint64_t store_released_slots = 0;
   uint64_t store_dropped_held_slots = 0;
   uint64_t store_dropped_keys = 0;
+  // Peer last copy (`BackingStoreOptions::peer_last_copy`; all 0 without it).
+  // Slots of this pool the writer ahead left unwritten because a peer said it
+  // holds their key (a slot counts once while that stays so); evictions of a
+  // last copy dropped without a write on such an answer -- not in
+  // `lost_slots`, and lost all the same if the peer does not write the block
+  // when its own copy goes; and the Holds calls made for this pool and the
+  // keys they named.
+  uint64_t peer_held_ahead_slots = 0;
+  uint64_t peer_held_evictions = 0;
+  uint64_t peer_holds_calls = 0;
+  uint64_t peer_holds_keys = 0;
 };
 
 // What the always-on stall diagnostics have seen (`PoolManager::Diagnostics`).
@@ -604,6 +644,10 @@ class PoolManager {
   PeerReadResult AcquireRead(const PeerReadRequest& request);
   Status ReleaseRead(const std::string& operation_id, const std::string& expected_incarnation,
                      bool drained);
+  // `PeerApi::Holds`, answered for this manager's pools: Probe's lookup for
+  // each key on its own. Takes no read reference and no admission epoch.
+  PeerHoldsResult Holds(const std::string& group, const std::vector<std::string>& keys,
+                        const std::vector<uint64_t>& unit_bytes, const std::string& layout = "");
 
  private:
   enum class SlotState : uint8_t { kVacant, kCached, kHeld, kFilling };
@@ -680,6 +724,11 @@ class PoolManager {
     uint64_t released = 0;
     // The key this slot holds, as its entry in the group's index; null: none.
     ContentEntry* content = nullptr;
+    // Peer last copy: a peer said it holds the key this slot holds now, and
+    // when it was asked. Cleared whenever `content` changes, so the answer
+    // never outlives the key it was given for.
+    bool peer_held = false;
+    Clock::time_point peer_held_at{};
   };
 
   // Slots linked through `Slot::prev` / `Slot::next`.
@@ -768,6 +817,10 @@ class PoolManager {
     uint64_t unstored = 0;
     uint64_t store_released_slots = 0;
     uint64_t store_dropped_held_slots = 0;
+    uint64_t peer_held_ahead_slots = 0;
+    uint64_t peer_held_evictions = 0;
+    uint64_t peer_holds_calls = 0;
+    uint64_t peer_holds_keys = 0;
     // `ReleaseToStore` leaves a pool whose walk reached its end alone until then.
     std::chrono::steady_clock::time_point release_not_before{};
     // Where `ReleaseToStore` has got to in this pool's cached slots, from the
@@ -929,6 +982,21 @@ class PoolManager {
   // holds on entry and on return); mark what the store took as stored.
   int WritePinnedLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
                         const std::vector<StoreSlot>& slots);
+  // Whether the peers are asked before a last copy is written ahead.
+  bool PeerLastCopyLocked() const {
+    return store_options_.peer_last_copy && peer_source_ && !peers_.empty();
+  }
+  // Whether a peer said it holds `slot`'s key recently enough for an eviction
+  // to believe it.
+  bool PeerHeldLocked(const Slot& slot) const;
+  // Peer last copy: ask the peers which of `slots`' keys they hold, outside
+  // the lock (which `lock` holds on entry and on return) and without pinning
+  // anything. A slot a peer holds is stamped and taken out of `slots`; so is
+  // one that no longer holds the key asked for, or can no longer be written.
+  void AskPeersLocked(std::unique_lock<std::mutex>& lock, Pool* pool,
+                      std::vector<StoreSlot>* slots);
+  // The periodic line of a pool's store counters.
+  void LogStoreLocked(const Pool* pool) const;
   void StopStoreWorker();
   // A key gained or is about to lose `pool` as a holder; the store was given
   // a key; nothing a group wrote can be found any more.
@@ -1070,6 +1138,9 @@ class PoolManager {
   const std::string incarnation_;
   uint64_t next_read_ = 0;
   std::vector<std::shared_ptr<PeerApi>> peers_;
+  // Peer last copy: per peer, when it may be asked again after a Holds call
+  // of it failed (an old or unreachable peer is not asked every round).
+  std::vector<Clock::time_point> peer_holds_retry_;
   std::unordered_map<std::string, ReadGrant> read_grants_;
   std::function<Clock::time_point()> now_;
   uint64_t read_epoch_ = 1;
