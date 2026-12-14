@@ -71,7 +71,7 @@ class GatedBackend : public TierBackend {
       ++reads_started_;
       started_cv_.notify_all();
       gate_cv_.wait(lk, [this] { return !blocked_; });
-      if (fail_) return false;
+      if (fail_ || outage_) return false;
     }
     std::lock_guard<std::mutex> lk(mu_);
     auto it = store_.find(key);
@@ -117,6 +117,10 @@ class GatedBackend : public TierBackend {
   }
 
   bool Exists(const std::string& key) const override {
+    {
+      std::lock_guard<std::mutex> lk(gate_mu_);
+      if (outage_) return false;
+    }
     std::lock_guard<std::mutex> lk(mu_);
     return store_.count(key) != 0;
   }
@@ -153,6 +157,11 @@ class GatedBackend : public TierBackend {
     std::lock_guard<std::mutex> lk(gate_mu_);
     fail_ = f;
   }
+  // Reads fail and Exists says no, as SpdkProxyTier does while its proxy is down.
+  void SetOutage(bool o) {
+    std::lock_guard<std::mutex> lk(gate_mu_);
+    outage_ = o;
+  }
   void WaitReadsStarted(int n) {
     std::unique_lock<std::mutex> lk(gate_mu_);
     started_cv_.wait(lk, [&] { return reads_started_ >= n; });
@@ -174,6 +183,7 @@ class GatedBackend : public TierBackend {
   std::condition_variable started_cv_;
   bool blocked_ = false;
   bool fail_ = false;
+  bool outage_ = false;
   int reads_started_ = 0;
 };
 
@@ -278,6 +288,25 @@ TEST(PeerSsdSingleFlight, LeaderFailureReleasesFollowersWithError) {
   for (int i = 0; i < kFanout; ++i) {
     EXPECT_EQ(outs[i].status, SsdReadStatus::kError) << "reader " << i;
   }
+}
+
+// A backend that does not drop corrupt keys can fail a read for a short time.
+// The manager must keep the key: it is still on the drive.
+TEST(PeerSsdSingleFlight, AFailedReadKeepsTheKeyOfABackendThatDropsNothing) {
+  auto h = MakeHarness();
+  const std::string payload = "kv-page-payload";
+  ASSERT_TRUE(Put(*h.mgr, "K", payload));
+  h.mgr->DrainPendingEvents();
+
+  std::vector<char> buf(payload.size(), '\0');
+  h.backend->SetOutage(true);
+  EXPECT_EQ(h.mgr->PrepareRead("K", buf.data(), buf.size()).status, SsdReadStatus::kError);
+  h.backend->SetOutage(false);
+
+  EXPECT_TRUE(h.mgr->Exists("K"));
+  EXPECT_TRUE(h.mgr->DrainPendingEvents().empty()) << "no REMOVE for a key still on the drive";
+  EXPECT_EQ(h.mgr->PrepareRead("K", buf.data(), buf.size()).status, SsdReadStatus::kOk);
+  EXPECT_EQ(std::string(buf.begin(), buf.end()), payload);
 }
 
 // Distinct keys share no episode, so nothing merges — this is the MHA case,

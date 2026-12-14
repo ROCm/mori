@@ -31,6 +31,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -55,7 +56,10 @@ namespace mori::umbp {
 //     write in flight on its fd.
 class SSDTier : public TierBackend {
  public:
-  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config);
+  // io_driver replaces the driver that ssd_config.io selects.  Tests use it to
+  // inject I/O errors.
+  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config,
+          std::unique_ptr<StorageIoDriver> io_driver = nullptr);
   ~SSDTier() override;
 
   SSDTier(const SSDTier&) = delete;
@@ -103,6 +107,7 @@ class SSDTier : public TierBackend {
                           std::chrono::milliseconds grace) override;
 
   TierSpaceStats SpaceStats() const override;
+  bool DropsCorruptKeys() const override { return true; }
   // Segment size in effect: ssd.segment_size_bytes, capped for a small tier.
   uint64_t segment_size() const { return segment_size_; }
   std::optional<RecordLocation> LocateRecord(const std::string& key) override;
@@ -172,8 +177,18 @@ class SSDTier : public TierBackend {
 
   segment::Meta* GetSegmentLocked(uint64_t segment_id);
   const segment::Meta* GetSegmentLocked(uint64_t segment_id) const;
-  bool ReadRecordLocked(const std::string& key, void* dst, size_t size, uint32_t expected_crc,
-                        uint64_t value_offset, int read_fd, bool crc_valid) const;
+  // A read has three outcomes.  An I/O error changes nothing: a transient error
+  // must not destroy a good record.  A CRC mismatch means the bytes on disk are
+  // wrong, so the key leaves the index (see AfterRead).
+  enum class ReadResult { kOk, kIoError, kCorrupt };
+  ReadResult ReadRecordLocked(const std::string& key, void* dst, size_t size, uint32_t expected_crc,
+                              uint64_t value_offset, int read_fd, bool crc_valid) const;
+  // Bookkeeping after one whole-value read of the record of `generation`: a
+  // corrupt key is dropped.
+  void AfterRead(const std::string& key, uint64_t generation, ReadResult result);
+  // Under mu_: drops `key` if it still names the record of `generation`.
+  void DropCorruptLocked(const std::string& key, uint64_t generation,
+                         std::vector<segment::Meta>* doomed);
   // Issue one value read, transparently bouncing through an aligned buffer when
   // direct I/O is on and `dst`/`size` do not meet the alignment rules.
   IoStatus ReadValueInto(int fd, void* dst, size_t size, uint64_t value_offset) const;
@@ -203,6 +218,7 @@ class SSDTier : public TierBackend {
   std::atomic<uint64_t> segments_reclaimed_{0};
   std::atomic<uint64_t> bytes_reclaimed_{0};
   mutable std::atomic<uint64_t> no_room_refusals_{0};
+  std::atomic<uint64_t> crc_failures_{0};
 
   mutable std::mutex mu_;
   mutable std::mutex io_mu_;
@@ -226,6 +242,12 @@ class SSDTier : public TierBackend {
     std::vector<uint64_t> pinned;
   };
   std::unordered_map<uint64_t, PendingRecord> pending_records_;
+
+  // Generations of the records that Write and BatchWrite reserved and still
+  // write.  The index points at such a record before its bytes are on the
+  // drive, so a read can see the key and fail the CRC check.  That read is a
+  // miss, not damage: the key stays.  Guarded by mu_.
+  std::unordered_set<uint64_t> writing_;
 };
 
 }  // namespace mori::umbp

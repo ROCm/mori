@@ -1311,6 +1311,11 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   state("live_bytes", space.live_bytes);
   state("segment_files", space.files);
 
+  // CRC checks: keys that a read dropped, and the keys that this node then
+  // removed (REMOVE to the master).
+  event("crc_failure", space.crc_failures);
+  event("read_dropped", ssd_->ReadDropped());
+
   state("staging_pages_in_use", staging_pages_in_use_.load(std::memory_order_relaxed));
   state("staging_pages_peak", staging_pages_peak_.load(std::memory_order_relaxed));
   state("staging_pages_total", cfg_.staging_pages);

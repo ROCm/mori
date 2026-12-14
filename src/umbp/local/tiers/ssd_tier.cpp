@@ -72,13 +72,16 @@ class ScopeExit {
 
 }  // namespace
 
-SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config)
+SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config,
+                 std::unique_ptr<StorageIoDriver> io_driver)
     : TierBackend(StorageTier::LOCAL_SSD),
       dir_(dir),
       capacity_(capacity),
       ssd_config_(ssd_config),
-      io_driver_(CreateStorageIoDriver(ssd_config.io.backend,
-                                       static_cast<uint32_t>(ssd_config.io.queue_depth))),
+      io_driver_(io_driver
+                     ? std::move(io_driver)
+                     : CreateStorageIoDriver(ssd_config.io.backend,
+                                             static_cast<uint32_t>(ssd_config.io.queue_depth))),
       index_(capacity) {
   std::string error_message;
   if (!ssd_config_.Validate(&error_message)) {
@@ -417,6 +420,31 @@ bool SSDTier::ScanDiskLocked() {
   return ok;
 }
 
+void SSDTier::DropCorruptLocked(const std::string& key, uint64_t generation,
+                                std::vector<segment::Meta>* doomed) {
+  const auto* meta = index_.FindKey(key);
+  if (meta == nullptr || meta->generation != generation) return;
+  // The read came before the bytes of this record: a miss, not damage.
+  if (writing_.count(generation) != 0) return;
+  const uint64_t segment_id = meta->segment_id;
+  index_.EraseKey(key);
+  CollectReclaimableLocked(segment_id, doomed);
+  const uint64_t n = crc_failures_.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 16 || n % 1000 == 0) {
+    MORI_UMBP_WARN("[SSDTier] {}: CRC mismatch on key '{}': key dropped [{} so far]", dir_, key, n);
+  }
+}
+
+void SSDTier::AfterRead(const std::string& key, uint64_t generation, ReadResult result) {
+  if (result != ReadResult::kCorrupt) return;
+  std::vector<segment::Meta> doomed;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    DropCorruptLocked(key, generation, &doomed);
+  }
+  DisposeSegments(&doomed);
+}
+
 bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
   const size_t record_size = static_cast<size_t>(segment::RecordBytes(key.size(), size));
   segment::PreparedRecord pr;
@@ -440,6 +468,7 @@ bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
       pinned.push_back(seg->id);
       if (pr.reservation.had_previous) pinned.push_back(pr.reservation.previous_meta.segment_id);
       for (uint64_t id : pinned) index_.PinSegment(id);
+      writing_.insert(pr.reservation.meta.generation);
     }
   }
   DisposeSegments(&doomed);
@@ -458,6 +487,7 @@ bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
   const bool ok = status.ok();
   {
     std::lock_guard<std::mutex> lock(mu_);
+    writing_.erase(pr.reservation.meta.generation);
     if (!ok) index_.RollbackWrite(pr.reservation);
     UnpinLocked(pinned, &doomed);
   }
@@ -530,6 +560,7 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
         if (built[i].reservation.had_previous) {
           pinned.push_back(built[i].reservation.previous_meta.segment_id);
         }
+        writing_.insert(built[i].reservation.meta.generation);
         prepared.push_back(std::move(built[i]));
         prepared_index.push_back(i);
       }
@@ -571,6 +602,7 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
   const bool ok = status.ok();
   {
     std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& p : prepared) writing_.erase(p.reservation.meta.generation);
     if (!ok) {
       // Newest first, so each rollback finds its record at the segment's tail
       // and can give the bytes back.
@@ -610,9 +642,9 @@ IoStatus SSDTier::ReadValueInto(int fd, void* dst, size_t size, uint64_t value_o
   return io_driver_->ReadAt(fd, dst, size, value_offset);
 }
 
-bool SSDTier::ReadRecordLocked(const std::string& key, void* dst, size_t size,
-                               uint32_t expected_crc, uint64_t value_offset, int read_fd,
-                               bool crc_valid) const {
+SSDTier::ReadResult SSDTier::ReadRecordLocked(const std::string& key, void* dst, size_t size,
+                                              uint32_t expected_crc, uint64_t value_offset,
+                                              int read_fd, bool crc_valid) const {
   const bool needs_external_lock = !io_driver_->Capabilities().thread_safe;
   IoStatus status;
   if (needs_external_lock) {
@@ -621,14 +653,11 @@ bool SSDTier::ReadRecordLocked(const std::string& key, void* dst, size_t size,
   } else {
     status = ReadValueInto(read_fd, dst, size, value_offset);
   }
-  if (!status.ok()) {
-    return false;
-  }
-
+  if (!status.ok()) return ReadResult::kIoError;
   if (ShouldVerifyCrc(crc_valid) && segment::ComputeRecordCrc32(key, dst, size) != expected_crc) {
-    return false;
+    return ReadResult::kCorrupt;
   }
-  return true;
+  return ReadResult::kOk;
 }
 
 bool SSDTier::ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size) {
@@ -636,6 +665,7 @@ bool SSDTier::ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size
   uint64_t value_offset = 0;
   uint32_t expected_crc = 0;
   bool crc_valid = true;
+  uint64_t generation = 0;
   // The segment's fd is used below without mu_, so the segment must not be
   // deleted (and its fd closed, and the number reused) until the read is done.
   std::vector<uint64_t> pinned;
@@ -650,13 +680,16 @@ bool SSDTier::ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size
     value_offset = meta->value_offset;
     expected_crc = meta->crc32;
     crc_valid = meta->crc_valid;
+    generation = meta->generation;
     index_.PinSegment(seg->id);
     pinned.push_back(seg->id);
     index_.TouchLRU(key);
   }
   ScopeExit release([&] { ReleasePins(pinned); });
-  return ReadRecordLocked(key, reinterpret_cast<void*>(dst_ptr), size, expected_crc, value_offset,
-                          read_fd, crc_valid);
+  const ReadResult result = ReadRecordLocked(key, reinterpret_cast<void*>(dst_ptr), size,
+                                             expected_crc, value_offset, read_fd, crc_valid);
+  AfterRead(key, generation, result);
+  return result == ReadResult::kOk;
 }
 
 std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys,
@@ -677,6 +710,7 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
     void* io_dst;    // where the I/O lands: dst, or `bounce` when misaligned
     size_t io_size;  // bytes to transfer: size, or the padded value length
     bool crc_valid;
+    uint64_t generation;
     AlignedBuffer bounce;  // only allocated when a bounce is actually needed
   };
 
@@ -717,6 +751,7 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
       lk.size = sizes[i];
       lk.dst = reinterpret_cast<void*>(dst_ptrs[i]);
       lk.crc_valid = meta->crc_valid;
+      lk.generation = meta->generation;
       lk.io_dst = lk.dst;
       lk.io_size = lk.size;
       // Direct I/O demands an aligned buffer and length.  KV page buffers are
@@ -790,6 +825,7 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
     if (io_ok[j]) verified_bytes += lookups[j].size;
   }
 
+  // 1 = served, 2 = CRC mismatch, 0 = I/O error.
   std::vector<char> key_ok(lookups.size(), 0);
   ParallelFor(lookups.size(), TierThreads(), [&](size_t j) {
     if (!io_ok[j]) return;
@@ -798,15 +834,28 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
     // CRC covers exactly the value, never the record's alignment padding.
     if (ShouldVerifyCrc(lk.crc_valid) &&
         segment::ComputeRecordCrc32(keys[lk.orig_idx], lk.dst, lk.size) != lk.expected_crc) {
-      return;  // key_ok stays 0
+      key_ok[j] = 2;
+      return;
     }
     key_ok[j] = 1;
   });
 
+  bool corrupt = false;
   for (size_t j = 0; j < lookups.size(); ++j) {
-    if (!io_ok[j]) continue;
-    if (!key_ok[j]) continue;
-    results[lookups[j].orig_idx] = true;
+    if (key_ok[j] == 1) results[lookups[j].orig_idx] = true;
+    corrupt |= key_ok[j] == 2;
+  }
+  if (corrupt) {
+    std::vector<segment::Meta> doomed;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      for (size_t j = 0; j < lookups.size(); ++j) {
+        if (key_ok[j] == 2) {
+          DropCorruptLocked(keys[lookups[j].orig_idx], lookups[j].generation, &doomed);
+        }
+      }
+    }
+    DisposeSegments(&doomed);
   }
   crc_ms = ssdperf::MsSince(t_crc);
 
@@ -1141,6 +1190,7 @@ TierSpaceStats SSDTier::SpaceStats() const {
   out.files_deleted = segments_reclaimed_.load(std::memory_order_relaxed);
   out.bytes_deleted = bytes_reclaimed_.load(std::memory_order_relaxed);
   out.no_room = no_room_refusals_.load(std::memory_order_relaxed);
+  out.crc_failures = crc_failures_.load(std::memory_order_relaxed);
   return out;
 }
 
@@ -1187,6 +1237,7 @@ std::vector<char> SSDTier::Read(const std::string& key) {
   uint32_t read_size = 0;
   uint32_t expected_crc = 0;
   bool crc_valid = true;
+  uint64_t generation = 0;
   std::vector<uint64_t> pinned;  // see ReadIntoPtr
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1199,6 +1250,7 @@ std::vector<char> SSDTier::Read(const std::string& key) {
     read_size = meta->size;
     expected_crc = meta->crc32;
     crc_valid = meta->crc_valid;
+    generation = meta->generation;
     index_.PinSegment(seg->id);
     pinned.push_back(seg->id);
     index_.TouchLRU(key);
@@ -1209,9 +1261,10 @@ std::vector<char> SSDTier::Read(const std::string& key) {
   // ReadValueInto bounces it; that is the whole cost of keeping this API's
   // std::vector<char> return type.
   std::vector<char> out(read_size);
-  if (!ReadRecordLocked(key, out.data(), out.size(), expected_crc, value_offset, read_fd,
-                        crc_valid))
-    return {};
+  const ReadResult result =
+      ReadRecordLocked(key, out.data(), out.size(), expected_crc, value_offset, read_fd, crc_valid);
+  AfterRead(key, generation, result);
+  if (result != ReadResult::kOk) return {};
   return out;
 }
 

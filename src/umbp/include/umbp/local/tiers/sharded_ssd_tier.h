@@ -85,6 +85,7 @@ class ShardedSsdTier : public TierBackend {
   void SetRetiredFileHook(std::function<void(int fd)> on_close,
                           std::chrono::milliseconds grace) override;
   TierSpaceStats SpaceStats() const override;
+  bool DropsCorruptKeys() const override { return true; }
   std::optional<RecordLocation> LocateRecord(const std::string& key) override;
   std::optional<RecordReservation> ReserveRecord(const std::string& key, size_t size) override;
   bool CommitRecord(const std::string& key, const RecordReservation& r) override;
@@ -138,6 +139,9 @@ class ShardedSsdTier : public TierBackend {
   void RefreshHintsLocked();
   // Drops the placement of a key its shard no longer holds (a failed write).
   void ForgetIfGone(const std::string& key, int shard);
+  // After a write or a reserve of |key| on |shard| succeeds: maps the key
+  // again if a failed read unmapped it while the shard wrote (ForgetIfGone).
+  void RemapLocked(const std::string& key, int shard, size_t size);
 
   // Shard assignment + the byte count needed to release the placement hint on
   // evict, so eviction never has to re-read a key just to learn its size.

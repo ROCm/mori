@@ -64,6 +64,7 @@ struct TierSpaceStats {
   uint64_t files_deleted = 0;  // emptied segment files deleted
   uint64_t bytes_deleted = 0;  // disk those files held
   uint64_t no_room = 0;        // new segments refused: the filesystem was full
+  uint64_t crc_failures = 0;   // keys that a read dropped because the CRC check failed
 };
 
 // Physical location of a value inside a segment file, for a zero-copy reader
@@ -160,6 +161,10 @@ class TierBackend {
 
   // Default: a tier that deletes no files reports nothing.
   virtual TierSpaceStats SpaceStats() const { return {}; }
+
+  // True if a read that finds a corrupt record drops the key, so that a failed
+  // read can mean the key is gone.  Exists() is then an index lookup.
+  virtual bool DropsCorruptKeys() const { return false; }
 
   // Batch write: write multiple keys in one call.
   // Default loops over Write(). Override for deep-queue NVMe pipeline.

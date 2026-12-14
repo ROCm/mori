@@ -23,6 +23,7 @@
 // SsdBackend: the staged path (spill on Commit, fill on Resolve, the arena both
 // borrow from) and the in-place path a local file engine takes.
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -862,6 +863,32 @@ TEST_F(SsdBackendTest, EvictOfAnUnknownKeyFreesNothing) {
   auto evicted = backend->Evict({"nope"});
   ASSERT_EQ(evicted.size(), 1u);
   EXPECT_EQ(evicted[0].bytes_freed, 0u);
+}
+
+// A read whose CRC check fails drops the key, and the metrics show the drop.
+TEST_F(SsdBackendTest, AKeyDroppedAfterACorruptReadIsCounted) {
+  SsdBackend* backend = Start();
+  ASSERT_TRUE(Put(backend, "key-a", Payload(4096, 3)));
+  ResolvedEntry moved;
+  ASSERT_TRUE(backend->AcquireMigrationRead("key-a", &moved, /*allow_file_ref=*/true));
+  ASSERT_TRUE(moved.file_ref.IsFile());
+  // The segment fd can be O_DIRECT, so change one value byte through a buffered fd.
+  const std::string path = "/proc/self/fd/" + std::to_string(moved.file_ref.file_fd);
+  const int fd = ::open(path.c_str(), O_RDWR);
+  ASSERT_GE(fd, 0);
+  const off_t at = static_cast<off_t>(moved.file_ref.file_offset + 100);
+  char byte = 0;
+  ASSERT_EQ(::pread(fd, &byte, 1, at), 1);
+  byte = static_cast<char>(byte ^ 0x5a);
+  ASSERT_EQ(::pwrite(fd, &byte, 1, at), 1);
+  ::close(fd);
+  backend->ReleaseMigrationRead("key-a");
+
+  std::vector<char> out;
+  EXPECT_FALSE(Get(backend, "key-a", &out));
+  auto events = Samples(*backend, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL);
+  EXPECT_EQ(events["crc_failure"], 1u);
+  EXPECT_EQ(events["read_dropped"], 1u);
 }
 
 // A staged read holds the bytes live; master retries on a later round.
