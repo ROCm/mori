@@ -147,9 +147,9 @@ __global__ void RelayKernel(ccoWindowDevice* sendWin, ccoWindowDevice* recvWin,
 
 /* ---------------------------------- part D ---------------------------------- */
 
-// 36B each, about 2.2 laps of the 256KB ring. The ring is not a multiple of 36B,
+// 36B each, about 2.2 laps of the ring. The ring is not a multiple of 36B,
 // so of the two ring ends crossed at most one can fall between two packets.
-constexpr int WRAP_ITERS = 16000;
+constexpr int WRAP_ITERS = 16000 * (mori::cco::CCO_SDMA_QUEUE_SIZE >> 18);
 
 __global__ void BroadcastWrapKernel(ccoWindowDevice* sendWin, ccoWindowDevice* recvWin,
                                     ccoWindowDevice* recv2Win, int qid, uint32_t* straddles,

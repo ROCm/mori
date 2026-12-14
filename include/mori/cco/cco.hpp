@@ -1189,7 +1189,9 @@ const unsigned int CCO_SDMA_OP_ATOMIC = 10;
 // Do not post WRITE_LINEAR for now: on MI355X (SDMA FW 12) one that ends within ~1.8 KiB below a
 // 2^32 multiple of the ring pointer, with the doorbell already past it, stops the engine until a
 // GPU reset. The other packets pass there; carry an immediate dword with FENCE, or with
-// CONST_FILL at fillsize 2 (fillsize 0 repeats the dword's low byte).
+// CONST_FILL at fillsize 2 (fillsize 0 repeats the dword's low byte). Rings of 4 MiB and up do
+// not stop (2 MiB and less do): a path that needs WRITE_LINEAR raises CCO_SDMA_QUEUE_SIZE and
+// anvil::SDMA_QUEUE_SIZE together to 4 MiB, at 4 MiB of VRAM per queue.
 
 const unsigned int CCO_SDMA_SUBOP_COPY_LINEAR = 0;
 const unsigned int CCO_SDMA_ATOMIC_ADD64 = 47;
@@ -1501,7 +1503,7 @@ static_assert(sizeof(CCO_SDMA_PKT_COPY_BROADCAST) == 9 * sizeof(uint32_t),
               "SDMA copy-broadcast packet must be exactly 9 dwords");
 
 // ── from anvil_device.hpp (device path only; host queue-setup constants omitted) ──
-constexpr uint32_t CCO_SDMA_QUEUE_SIZE = 256 * 1024;  // 256KB
+constexpr uint32_t CCO_SDMA_QUEUE_SIZE = 256 * 1024;  // 256KB; must equal anvil::SDMA_QUEUE_SIZE
 // Top bit of committedWptr: a commit owns the doorbell while it is set.
 constexpr uint64_t CCO_SDMA_RINGING = 1ull << 63;
 constexpr int CCO_SDMA_MAX_RETRIES = 1 << 30;

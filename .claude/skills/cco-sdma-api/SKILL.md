@@ -321,7 +321,10 @@ that ends within ~1.8 KB below a 2^32 multiple of the ring pointer, with the
 doorbell already past it, stops the engine (every queue on it) until a GPU
 reset; a queue passes a multiple every 4 GB it carries. cco posts none. Put an
 immediate dword in the ring with FENCE, or with CONST_FILL at fillsize 2
-(fillsize 0 repeats the dword's low byte), instead.
+(fillsize 0 repeats the dword's low byte), instead. The stop needs a ring of
+2 MiB or less: a path that must post WRITE_LINEAR raises `CCO_SDMA_QUEUE_SIZE`
+and `anvil::SDMA_QUEUE_SIZE` together to 4 MiB (they must stay equal). That
+costs 4 MiB of VRAM per queue, ~256 MiB per GPU for an 8-GPU AsyncLL.
 
 ## Engine-side wait and broadcast
 
@@ -440,7 +443,7 @@ by one NOP dword (the two-packet rule), and on gfx12.5 every broadcast is.
 | receiver sees a signal but stale data | signal fired on a different queue than the copy |
 | a queue stops moving after `postWaitMem` | the flag never reached the value, or it points at another GPU's memory — `win`/`offset` must be local |
 | `postWaitSignal` releases too early | `expected` is 2^32 or more and was truncated to 32 bits |
-| every queue on one engine stops for good, once in ~4 GB of a queue's traffic | a WRITE_LINEAR packet just below a 2^32 multiple of the ring pointer: do not post WRITE_LINEAR |
+| every queue on one engine stops for good, once in ~4 GB of a queue's traffic | a WRITE_LINEAR packet just below a 2^32 multiple of the ring pointer: do not post WRITE_LINEAR, or use 4 MiB rings |
 
 Build with `-DMORI_CCO_SDMA_DEBUG` when any of these appear: it turns the
 misuse checks into traps at the offending call instead of a hang or corruption.

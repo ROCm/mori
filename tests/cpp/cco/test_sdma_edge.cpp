@@ -24,7 +24,7 @@
 //
 //   1. Ring-buffer wraparound, uniform slot size. Post WRAP_ITERS puts on a
 //      single queue so the cumulative command bytes far exceed
-//      CCO_SDMA_QUEUE_SIZE (256KB), driving the wrap and the hw-read-index
+//      CCO_SDMA_QUEUE_SIZE, driving the wrap and the hw-read-index
 //      backpressure path. All iterations write the same slice, so the result is
 //      deterministic.
 //   2. Zero-byte transfer. put(bytes=0) then quiet must NOT hang and must write
@@ -43,12 +43,12 @@
 #include "cco_test_harness.hpp"
 
 static const size_t PER_RANK_VMM_SIZE = 256ULL * 1024 * 1024;
-static const size_t COUNT = 64;      // elements per rank-pair (small; wrap is about packet count)
-static const int WRAP_ITERS = 8192;  // ~60B/put*8192 ≈ 480KB > 256KB queue → wraps ~1.9x
+static const size_t COUNT = 64;  // elements per rank-pair (small; wrap is about packet count)
+static const int WRAP_ITERS = 8192 * (mori::cco::CCO_SDMA_QUEUE_SIZE >> 18);  // ~60B/put: ~1.9 laps
 // A round (none+none+one+two signals) advances the pointer by a non-multiple of
 // the largest slot, so that slot walks every alignment; 8192 rounds is several
 // laps, enough to land one on the last slot before the ring end.
-static const int MIXWRAP_ROUNDS = 8192;
+static const int MIXWRAP_ROUNDS = 8192 * (mori::cco::CCO_SDMA_QUEUE_SIZE >> 18);
 static const float ZERO_MARKER = 7.0f;  // recv preset; must survive a 0-byte put untouched
 
 // 1. wraparound: thread p issues WRAP_ITERS identical puts on peer p's queue 0,
