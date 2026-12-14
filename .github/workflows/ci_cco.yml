@@ -664,6 +664,20 @@ jobs:
               $GITHUB_WORKSPACE/tests/python/cco/test_ag_gemm.py \
               $GITHUB_WORKSPACE/tests/python/cco/test_ag_gemm_op.py"
 
+      # After the other 8-rank steps for the same reason: test_mega_moe_op.py
+      # settles and retries around slow-to-return SDMA queues (anvil.cpp).
+
+      - name: Run CCO MegaMoE op against a torch reference (8 ranks)
+        run: |
+          # From /tmp for the packaging reason above. test_mega_moe_op.py runs the
+          # public MegaMoeOp on 8 ranks: several token counts on one instance,
+          # graph replay, back-to-back calls with a late rank and uneven token
+          # counts, and the constructor's refusals with SDMA on and off.
+          $CT exec -e MORI_ENABLE_SDMA=1 -e MORI_SOCKET_IFNAME=lo $CONTAINER bash -c "\
+            cd /tmp && python -c 'import mori.ops.mega_moe as g; print(g.MegaMoeOp)' && \
+            timeout 1500 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_op.py"
+
       - *cco-cleanup
 
   cco-v2-test:

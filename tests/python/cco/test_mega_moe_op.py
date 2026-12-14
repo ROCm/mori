@@ -1,0 +1,148 @@
+# Copyright © Advanced Micro Devices, Inc. All rights reserved.
+#
+# MIT License
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""``MegaMoeOp`` on 8 ranks, against a torch reference (``mega_moe_op_worker.py``):
+several token counts on one instance, graph replay with fresh inputs, back-to-back
+calls with a late rank and a different token count per rank, the SDMA self-test,
+and what the constructor refuses.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import sys
+import time
+
+import pytest
+
+from . import kfd_settle
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("flydsl")
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+WORKER = pathlib.Path(__file__).with_name("mega_moe_op_worker.py")
+WORLD = 8
+
+#: SDMA queues from the previous 8-rank launch are not always reclaimed at once
+#: (anvil.cpp); the only failure worth one retry.
+_QUEUE_EXHAUSTED = "anvil.cpp"
+_SETTLE_SECONDS = 20
+
+requires_world = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < WORLD,
+    reason=f"needs {WORLD} GPUs",
+)
+
+
+def _spawn(*args: str, timeout: int = 1200, last: bool = False, env=None):
+    env = {**os.environ, **(env or {})}
+    env.setdefault("MORI_SOCKET_IFNAME", "lo")
+    env.setdefault("MORI_ENABLE_SDMA", "1")
+    result = kfd_settle.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            f"--nproc_per_node={WORLD}",
+            str(WORKER),
+            *args,
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    output = result.stdout + result.stderr
+    if result.returncode != 0:
+        if _QUEUE_EXHAUSTED in output and not last:
+            return None
+        raise AssertionError(output[-4000:])
+    lines = [ln for ln in output.splitlines() if ln.startswith("RESULT_JSON ")]
+    assert lines, output[-4000:]
+    return {
+        r["case"]: r["ranks"]
+        for r in (json.loads(ln.removeprefix("RESULT_JSON ")) for ln in lines)
+    }
+
+
+def _run_cases(*args: str, env=None):
+    recs = _spawn(*args, env=env)
+    if recs is None:
+        time.sleep(_SETTLE_SECONDS * 3)
+        recs = _spawn(*args, last=True, env=env)
+    return recs
+
+
+@pytest.fixture(scope="module")
+def cases():
+    """Every case but reject, from one 8-rank launch."""
+    return _run_cases("--case", "all")
+
+
+@requires_world
+def test_self_test_sees_every_peer(cases):
+    assert all(r["ok"] for r in cases["self_test"])
+
+
+@requires_world
+def test_token_counts_and_graph_replay_match_the_reference(cases):
+    """1 to 4096 tokens on one instance (both GEMM1 tile heights), then a graph replayed
+    with fresh inputs. Each check is [tokens, rows over tolerance, worst row, relL2]."""
+    bad = [(i, r["checks"]) for i, r in enumerate(cases["correct"]) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
+def test_back_to_back_with_a_late_rank_and_uneven_tokens(cases):
+    bad = [(i, r["checks"]) for i, r in enumerate(cases["skew"]) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
+def test_no_row_overflows_the_send_buffer(cases):
+    assert all(r["rows"] == 0 for r in cases["overflow_rows"])
+
+
+@requires_world
+def test_constructor_refuses_what_the_kernel_cannot_express():
+    for r in next(iter(_run_cases("--case", "reject").values())):
+        assert r["ok_args"] == "accepted", r
+        for key in (
+            "hidden_not_256",
+            "experts_not_divisible",
+            "topk_zero",
+            "weights_wrong_size",
+            "m_max_too_large",
+        ):
+            assert r[key].startswith("rejected: ValueError"), r
+
+
+@requires_world
+def test_constructor_refuses_a_communicator_without_sdma():
+    """With SDMA off every put is a no-op and every wait would hang."""
+    recs = _run_cases("--case", "reject", env={"MORI_ENABLE_SDMA": "0"})
+    for r in next(iter(recs.values())):
+        assert r["ok_args"].startswith("rejected: RuntimeError"), r

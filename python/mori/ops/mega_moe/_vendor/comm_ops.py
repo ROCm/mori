@@ -1,0 +1,239 @@
+# Copyright © Advanced Micro Devices, Inc. All rights reserved.
+#
+# MIT License
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+#
+# This file is vendored from aiter, where it carries the notice below. It is
+# reproduced here unchanged as the upstream attribution; the MIT grant above is
+# mori's, and does not restate or replace it.
+#
+#     SPDX-License-Identifier: Apache-2.0
+#     Copyright (c) 2025 FlyDSL Project Contributors
+
+"""Vendored from aiter ``aiter/ops/flydsl/kernels/communication_ops_utils.py`` at bc55ab2cc: only the definitions the
+MegaMoE operator uses, unchanged. mori does not depend on aiter, so they are
+copied rather than imported.
+
+Two helpers at the end are not in that revision: ``traced`` (later aiter has it, with the
+same body) and ``wait_lds_wave``. The MegaMoE examples patched both in."""
+
+from __future__ import annotations
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.compiler.ast_rewriter import ASTRewriter
+from flydsl.expr import rocdl
+from flydsl.expr.typing import T
+
+
+def _to_ptr_global(v, dtype=fx.Int32, alignment=4):
+    """Cast an integer address to an aligned global FlyDSL pointer."""
+    ptr_type = fx.PointerType.get(dtype.ir_type, fx.AddressSpace.Global, alignment)
+    return fx.inttoptr(ptr_type, fx.Int64(v))
+
+
+def _to_ptr_shared(v):
+    """Cast an integer address to an aligned shared i32 pointer."""
+    ptr_type = fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Shared, 4)
+    return fx.inttoptr(ptr_type, fx.Int64(v))
+
+
+_to_ptr_lds = _to_ptr_shared
+
+
+def atomic_add_lds(addr_i64, val):
+    """Workgroup-scope LDS fetch-and-add at ``addr_i64``; returns the old value.
+
+    ``addr_i64`` is a raw LDS byte address (``ptrtoint`` of a SharedAllocator
+    pointer), not a global one: the block-local counters this serves are hit by
+    every lane of every warp in the block, which in global memory would cost a
+    device-scope atomic per route.
+    """
+    return fx.atomic_add(_to_ptr_lds(addr_i64), fx.Int32(val), syncscope="workgroup")
+
+
+def load_i32_lds(addr_i64):
+    """Plain i32 load from a raw LDS byte address."""
+    return fx.ptr_load(_to_ptr_lds(addr_i64))
+
+
+def store_i32_lds(addr_i64, val):
+    """Plain i32 store to a raw LDS byte address."""
+    fx.ptr_store(fx.Int32(val), _to_ptr_lds(addr_i64))
+
+
+def load_i32_acquire(addr_i64):
+    """Volatile monotonic i32 load suitable for a spin-wait."""
+    return fx.generic_load(
+        _to_ptr_global(addr_i64),
+        volatile=True,
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope="one-as",
+    )
+
+
+def load_i32_global_system(addr_i64, *, acquire=False):
+    """Volatile i32 load with system visibility for a spin-wait."""
+    return fx.generic_load(
+        _to_ptr_global(addr_i64),
+        volatile=True,
+        memory_order=(
+            fx.AtomicOrdering.Acquire if acquire else fx.AtomicOrdering.Monotonic
+        ),
+        syncscope=fx.rocdl.SyncScope.OneAs,
+    )
+
+
+def load_i32_global_agent(addr_i64):
+    """Volatile monotonic i32 load with agent-one-as visibility."""
+    return fx.generic_load(
+        _to_ptr_global(addr_i64),
+        volatile=True,
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope=fx.rocdl.SyncScope.AgentOneAs,
+    )
+
+
+def load_i64_acquire(addr_i64):
+    """Volatile monotonic i64 load suitable for a spin-wait."""
+    return fx.generic_load(
+        _to_ptr_global(addr_i64, fx.Int64, 8),
+        volatile=True,
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope="one-as",
+    )
+
+
+def load_i32_system(addr_i64, index):
+    """Compatibility system-scope i32 load at ``addr_i64 + index * 4``."""
+    item_addr = fx.Int64(addr_i64) + fx.Int64(index) * 4
+    return fx.Int32(load_i32_acquire(item_addr))
+
+
+@flyc.jit
+def spin_until_ge_i32_system(addr_i64, val, *, acquire=False, sleep=True):
+    """Spin on a system-visible i32 flag until it reaches ``val``."""
+    cur = fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
+    while cur < fx.Int32(val):
+        if fx.const_expr(sleep):
+            fx.rocdl.s_sleep(1)
+        cur = fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
+    return cur
+
+
+@flyc.jit
+def spin_until_ge_i32_agent(addr_i64, val, *, sleep=True):
+    """Spin on an agent-visible i32 flag until it reaches ``val``."""
+    cur = fx.Int32(load_i32_global_agent(addr_i64))
+    while cur < fx.Int32(val):
+        if fx.const_expr(sleep):
+            fx.rocdl.s_sleep(1)
+        cur = fx.Int32(load_i32_global_agent(addr_i64))
+    return cur
+
+
+def store_i32_global_system_monotonic(addr_i64, val):
+    """System-visible monotonic store to a global i32 address."""
+    fx.generic_store(
+        _to_ptr_global(addr_i64),
+        fx.Int32(val),
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope=fx.rocdl.SyncScope.OneAs,
+    )
+
+
+def store_i32_global_system_release(addr_i64, val):
+    """System-visible release store to a global i32 address."""
+    fx.generic_store(
+        _to_ptr_global(addr_i64),
+        fx.Int32(val),
+        memory_order=fx.AtomicOrdering.Release,
+        syncscope=fx.rocdl.SyncScope.OneAs,
+    )
+
+
+def fence_acquire(syncscope):
+    """Emit an acquire fence for the selected AMDGPU memory scope."""
+    fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope=syncscope)
+
+
+def fence_release(syncscope):
+    """Emit a release fence for the selected AMDGPU memory scope."""
+    fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope=syncscope)
+
+
+def fence_system_acquire():
+    """System-scope acquire fence."""
+    fence_acquire(fx.rocdl.SyncScope.OneAs)
+
+
+def fence_system_release():
+    """System-scope release fence."""
+    fence_release(fx.rocdl.SyncScope.OneAs)
+
+
+def fence_agent_acquire():
+    """Agent-scope acquire fence."""
+    fence_acquire(fx.rocdl.SyncScope.AgentOneAs)
+
+
+def fence_agent_release():
+    """Agent-scope release fence."""
+    fence_release(fx.rocdl.SyncScope.AgentOneAs)
+
+
+def atomic_add_global_at(addr_i64, val, syncscope="one-as"):
+    """Monotonic global fetch-add with configurable agent/system visibility."""
+    dtype = (
+        fx.Int32
+        if isinstance(val, int)
+        else fx.Int64 if fx.as_ir_value(val).type == T.i64 else fx.Int32
+    )
+    ptr = _to_ptr_global(addr_i64, dtype, dtype.width // 8)
+    return fx.atomic_add(ptr, dtype(val), syncscope=syncscope)
+
+
+def atomic_add_agent(addr_i64, val):
+    """Agent-scope monotonic global fetch-and-add."""
+    return atomic_add_global_at(addr_i64, val, syncscope=fx.rocdl.SyncScope.Agent)
+
+
+def atomic_add_system(addr_i64, val):
+    """System-scope monotonic global fetch-and-add."""
+    return atomic_add_global_at(addr_i64, val)
+
+
+# --- not in aiter bc55ab2cc ---------------------------------------------------------------
+
+
+def traced(fn):
+    """Run FlyDSL's AST rewriting over a helper that kernel bodies call.
+
+    ``@flyc.kernel`` and ``@flyc.jit`` apply this same transform to their own
+    source but do not recurse into callees, so a helper that wants ``if`` /
+    ``while`` over traced values (rather than a host-side truthiness test) has
+    to opt in.
+    """
+    return ASTRewriter.transform(fn)
+
+
+def wait_lds_wave():
+    """``s_waitcnt lgkmcnt(0)``: this wave's LDS accesses are done. A workgroup barrier would be
+    wrong where the waves of a block work on their own tokens."""
+    rocdl.s_waitcnt(lgkmcnt=0)
