@@ -289,16 +289,18 @@ def test_flydsl_binding_links_the_bitcode_of_the_arch_flydsl_compiles_for(monkey
     for arch in ("gfx950", "gfx1250", "gfx950"):
         monkeypatch.setenv("FLYDSL_GPU_ARCH", arch)
         extern(1)
-    # ARCH is FlyDSL's compile target when set, whatever FLYDSL_GPU_ARCH says.
+    # FlyDSL <= 0.4 compiles for ARCH when it is set, whatever FLYDSL_GPU_ARCH says;
+    # 0.5 dropped ARCH.
+    from flydsl.utils import env as flydsl_env
+
+    reads_arch = hasattr(type(flydsl_env.compile), "arch")
     monkeypatch.setenv("ARCH", "gfx942")
     extern(1)
-    calls = ("gfx950", "gfx1250", "gfx950", "gfx942")
+    calls = ("gfx950", "gfx1250", "gfx950", "gfx942" if reads_arch else "gfx950")
     assert asked == list(calls)  # every call asks: the lookup is what caches
     assert linked == [f"/{a}/libmori_cco_device.bc" for a in calls]
     # One extern per bitcode, built on its first call.
-    assert externs == [
-        f"/{a}/libmori_cco_device.bc" for a in ("gfx950", "gfx1250", "gfx942")
-    ]
+    assert externs == [f"/{a}/libmori_cco_device.bc" for a in dict.fromkeys(calls)]
 
 
 def test_flydsl_binding_links_the_nic_parameters_only_for_wrappers_that_read_them(
