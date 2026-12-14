@@ -108,7 +108,8 @@ class ScopeExit {
 
 }  // namespace
 
-SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config)
+SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config,
+                 bool discard_existing)
     : TierBackend(StorageTier::LOCAL_SSD),
       dir_(dir),
       capacity_(capacity),
@@ -137,6 +138,7 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
   writer_ = std::make_unique<segment::Writer>(*io_driver_, ssd_config_.verify_crc);
   fs::create_directories(dir_);
   LockDir();
+  if (discard_existing) UnlinkSegmentFiles();
 
   segment_size_ = ssd_config_.segment_size_bytes;
   const uint64_t slice = (capacity_ / kMinSegmentsPerTier) & ~(segment::kRecordAlign - 1);
@@ -305,6 +307,30 @@ void SSDTier::LockDir() {
                                path + " is locked). Give each store its own ssd.storage_dir");
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+}
+
+void SSDTier::UnlinkSegmentFiles() {
+  size_t unlinked = 0;
+  for (const auto& entry : fs::directory_iterator(dir_)) {
+    uint64_t id = 0;
+    if (!entry.is_regular_file() ||
+        !segment::ParseFileName(entry.path().filename().string(), &id)) {
+      continue;
+    }
+    std::error_code ec;
+    if (fs::remove(entry.path(), ec)) {
+      ++unlinked;
+    } else if (ec) {
+      // The scan that follows then loads the file, and the caller's discard
+      // clears it with everything else.
+      MORI_UMBP_WARN("[SSDTier] {}: cannot unlink {}: {}", dir_, entry.path().string(),
+                     ec.message());
+    }
+  }
+  if (unlinked > 0) {
+    MORI_UMBP_INFO("[SSDTier] {}: startup discard unlinked {} segment files without a scan", dir_,
+                   unlinked);
   }
 }
 

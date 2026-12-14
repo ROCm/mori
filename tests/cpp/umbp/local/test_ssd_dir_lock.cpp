@@ -21,7 +21,8 @@
 // SOFTWARE.
 //
 // One store per SSD directory: the file SSD tier locks its directory
-// (umbp_ssd.lock) for its whole life.
+// (umbp_ssd.lock) for its whole life.  A caller that discards what a previous
+// process left gets the segment files unlinked without a scan.
 #include <gtest/gtest.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -29,12 +30,14 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "umbp/local/tiers/ssd_backend_factory.h"
 #include "umbp/local/tiers/ssd_tier.h"
 
 namespace mori::umbp {
@@ -43,7 +46,10 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr size_t kMiB = 1024 * 1024;
+// A 60 KiB value plus its 4 KiB prefix is a 64 KiB record, so a 1 MiB segment
+// holds 16 records.
 constexpr size_t kValue = 60 * 1024;
+constexpr int kPerSegment = 16;
 
 std::string Key(int i) { return "k" + std::to_string(i); }
 
@@ -86,6 +92,13 @@ class SsdDirLockTest : public ::testing::Test {
   static bool Write(TierBackend& tier, int i) {
     const auto v = ValueFor(i);
     return tier.Write(Key(i), v.data(), v.size());
+  }
+  static size_t SegmentFiles(const fs::path& dir) {
+    size_t n = 0;
+    for (const auto& e : fs::directory_iterator(dir)) {
+      if (e.path().filename().string().rfind("segment_", 0) == 0) ++n;
+    }
+    return n;
   }
   static bool ReadsBack(TierBackend& tier, int i) {
     std::vector<char> buf(kValue);
@@ -151,6 +164,51 @@ TEST_F(SsdDirLockTest, AForkedChildDoesNotHoldTheDirectoryLock) {
   close(pipe_fds[1]);
   int status = 0;
   waitpid(pid, &status, 0);
+}
+
+// discard_existing unlinks what a previous process left without loading it,
+// and keeps files that are not segments.  Without it, the tier still scans and
+// keeps the keys.
+TEST_F(SsdDirLockTest, DiscardExistingUnlinksSegmentsWithoutAScan) {
+  {
+    auto tier = MakeTier();
+    for (int i = 0; i < 3 * kPerSegment; ++i) ASSERT_TRUE(Write(*tier, i));
+  }
+  ASSERT_GE(SegmentFiles(dir_), 3u);
+  {
+    std::ofstream(dir_ / "not_a_segment.txt") << "keep";
+  }
+
+  {
+    auto kept = MakeTier();
+    EXPECT_TRUE(ReadsBack(*kept, 0)) << "the default must still scan";
+  }
+
+  SSDTier fresh(dir_.string(), 8 * kMiB, Config(8 * kMiB), /*discard_existing=*/true);
+  EXPECT_FALSE(fresh.Exists(Key(0)));
+  EXPECT_FALSE(fresh.Exists(Key(3 * kPerSegment - 1)));
+  EXPECT_EQ(fresh.SpaceStats().live_bytes, 0u);
+  EXPECT_EQ(SegmentFiles(dir_), 1u) << "only the new active segment";
+  EXPECT_TRUE(fs::exists(dir_ / "not_a_segment.txt"));
+  EXPECT_TRUE(Write(fresh, 7));
+  EXPECT_TRUE(ReadsBack(fresh, 7));
+}
+
+// The factory passes discard_existing to every drive of a sharded tier.
+TEST_F(SsdDirLockTest, FactoryDiscardsOnEveryDrive) {
+  const fs::path a = dir_ / "a", b = dir_ / "b";
+  UMBPSsdConfig cfg = Config(16 * kMiB);
+  cfg.storage_dir = a.string() + "," + b.string();
+  {
+    auto backend = MakeFileSsdBackend(cfg);
+    for (int i = 0; i < 32; ++i) ASSERT_TRUE(Write(*backend, i));
+  }
+  ASSERT_GE(SegmentFiles(a), 1u);
+  ASSERT_GE(SegmentFiles(b), 1u);
+
+  auto backend = MakeFileSsdBackend(cfg, /*discard_existing=*/true);
+  for (int i = 0; i < 32; ++i) EXPECT_FALSE(backend->Exists(Key(i))) << Key(i);
+  EXPECT_EQ(backend->Capacity().first, 0u);
 }
 
 }  // namespace

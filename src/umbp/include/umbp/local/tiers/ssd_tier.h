@@ -59,7 +59,10 @@ namespace mori::umbp {
 // A child that fork() makes closes the lock file, so it does not hold the lock.
 class SSDTier : public TierBackend {
  public:
-  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config);
+  // discard_existing unlinks the segments that a previous process left, without
+  // scanning them.  Use it when the caller would discard them anyway.
+  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config,
+          bool discard_existing = false);
   ~SSDTier() override;
 
   SSDTier(const SSDTier&) = delete;
@@ -169,6 +172,8 @@ class SSDTier : public TierBackend {
 
   // Startup: take the directory lock, or throw if another tier holds it.
   void LockDir();
+  // Startup: unlink every segment file in the directory, without a scan.
+  void UnlinkSegmentFiles();
   // Startup: index every committed record already in the directory.
   bool ScanDiskLocked();
   // Startup repair: truncate each segment to the last record the scanner could
