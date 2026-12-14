@@ -11,11 +11,11 @@ device bindings in `mori.cco.device.flydsl`.
 
 ## Prerequisites
 - `mori` built with the cco host extension (Cython `mori.cco.cco`).
-- The cco device bitcode `libmori_cco_device.bc`:
+- The cco device bitcode `libmori_cco_device.bc`. It is built on first use; to
+  build it ahead of time:
   ```
-  bash tools/build_cco_bitcode.sh        # auto arch+NIC, cov=6, -> lib/
+  python -m mori.cco.device.aot          # this machine's GPU arch, every NIC
   ```
-  (or set `MORI_CCO_BC=/path/to/libmori_cco_device.bc`)
 - FlyDSL installed, `mpi4py`, and 2 GPUs across 2 nodes for CROSSNODE GDA.
 
 ## Run

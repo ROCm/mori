@@ -6695,7 +6695,8 @@ __device__ void EpCombine1250xBody(EpArgs args) {
         int _cLive = 0;
         for (int _j = 0; _j < _nSrc; ++_j) _cLive += (srcPtrs[_j] != nullptr) ? 1 : 0;
         _cLive = __builtin_amdgcn_readfirstlane(_cLive);
-        if (_cPipe) {
+        // No live source: the folds would read an unloaded tile; WarpAccumLF writes zeros.
+        if (_cPipe && _cLive > 0) {
           const int _cTile = _cPipeTileElems;
           const size_t _cSet = (size_t)_cLive * _cTile;
           auto _cIssue = [&](size_t _o, int _b) {
@@ -6762,9 +6763,9 @@ __device__ void EpCombine1250xBody(EpArgs args) {
             _cBuf ^= 1;
           }
           _pullDone = true;
-        } else if (_cPullOk && (int)validAccumCount <= _cPullSrcMax) {
-          const int _cCap = (_cPullSrcMax * _cPullWarpElems / (_cLive > 0 ? _cLive : 1)) /
-                            _cPullFoldElems * _cPullFoldElems;
+        } else if (_cPullOk && (int)validAccumCount <= _cPullSrcMax && _cLive > 0) {
+          const int _cCap =
+              (_cPullSrcMax * _cPullWarpElems / _cLive) / _cPullFoldElems * _cPullFoldElems;
           int _cTile = _cPullTileElems;
           if (_cCap >= _cPullFoldElems) {
             const int _k = ((int)hiddenDimSize + _cCap - 1) / _cCap;

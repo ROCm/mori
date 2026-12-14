@@ -45,6 +45,7 @@
 
 #include "umbp/distributed/pool/pool_policy.h"
 #include "umbp/distributed/pool/tier_transition.h"
+#include "umbp/distributed/transfer/transfer_engine.h"
 
 namespace mori::umbp {
 
@@ -53,6 +54,26 @@ struct PoolAllocateResult {
   AllocateResult allocation;
   // Failed because another writer is storing this key right now.
   bool in_flight = false;
+  // No pages are handed out: the slot is in a host-resident tier the writer
+  // cannot name, and the writer's source is exportable HBM, so this node's GPU
+  // copies it straight into the tier when the write commits.
+  bool owner_pull = false;
+};
+
+// One byte range of an object and where it lives in a remote node's
+// exportable HBM: the source of an owner-pull write, or the destination of an
+// owner-push read.
+struct FabricDirectRange {
+  uint64_t object_offset = 0;
+  uint64_t size = 0;
+  TransferRef remote;
+  uint64_t remote_offset = 0;
+};
+
+// The node on the other end of an owner-pull or owner-push.
+struct FabricDirectPeer {
+  std::string node_id;
+  std::string engine_desc;
 };
 
 struct PoolSlotRef {
@@ -63,6 +84,8 @@ struct PoolSlotRef {
 struct PoolCommitRequest {
   PoolSlotRef slot;
   std::string key;
+  // Owner-pull slots only: ranges of the writer's HBM that tile the object.
+  std::vector<FabricDirectRange> pull;
 };
 
 struct PoolCommitResult {
@@ -121,8 +144,45 @@ class PeerPool {
 
   BackendRegistry* Backends() const { return backends_; }
 
+  // ---- One-hop UALink paths for a host-resident tier ----
+  //
+  // Host memory cannot be exported to the fabric, so a GPU on another tray
+  // cannot name this node's DRAM. This node's own GPU can address both its
+  // DRAM and exportable HBM on the other tray, so it does the copy:
+  //  * owner pull: a remote write commits by this node reading the writer's
+  //    HBM straight into the tier (see PoolAllocateResult::owner_pull);
+  //  * owner push: a remote read is served by this node writing the tier's
+  //    bytes straight into the reader's HBM (PushToReader).
+  // `peers` registers the other node's engine and must outlive the pool.
+  void EnableFabricDirect(PeerDirectory* peers) { fabric_peers_ = peers; }
+  bool FabricDirectEnabled() const {
+    return fabric_peers_ != nullptr && transfer_engine_ != nullptr;
+  }
+  // Copies the requested ranges of each key into the reader's HBM. One entry
+  // per key: false for a key that is missing, busy, not directly addressable,
+  // or whose copy failed. Returns only when every posted copy has finished.
+  std::vector<bool> PushToReader(const std::vector<std::string>& keys,
+                                 const std::vector<std::vector<FabricDirectRange>>& ranges,
+                                 const FabricDirectPeer& reader);
+  struct FabricDirectStats {
+    uint64_t pulled_writes = 0;
+    uint64_t pulled_bytes = 0;
+    uint64_t pushed_reads = 0;
+    uint64_t pushed_bytes = 0;
+    uint64_t failures = 0;
+  };
+  FabricDirectStats GetFabricDirectStats() const {
+    return {pulled_writes_.load(std::memory_order_relaxed),
+            pulled_bytes_.load(std::memory_order_relaxed),
+            pushed_reads_.load(std::memory_order_relaxed),
+            pushed_bytes_.load(std::memory_order_relaxed),
+            fabric_direct_failures_.load(std::memory_order_relaxed)};
+  }
+
   std::vector<PoolAllocateResult> BatchAllocate(const std::vector<PoolPlacementRequest>& requests);
-  std::vector<PoolCommitResult> BatchCommit(const std::vector<PoolCommitRequest>& requests);
+  // `writer` names the remote node when any request carries pull ranges.
+  std::vector<PoolCommitResult> BatchCommit(const std::vector<PoolCommitRequest>& requests,
+                                            const FabricDirectPeer* writer = nullptr);
   std::vector<bool> BatchAbort(const std::vector<PoolSlotRef>& slots);
   // `reader` and `extents` (parallel to `keys`, or null) are passed to every
   // backend asked (see MediumBackend::BatchResolve).
@@ -132,9 +192,16 @@ class PeerPool {
                                               const std::vector<ObjectExtent>* extents = nullptr);
   // Existence only, in request order. Cheaper than BatchResolve, which
   // heap-copies the page vector of every key it finds -- work an existence
-  // check discards. Takes no read lease, but renews recency: a client looks
-  // keys up to load them next, and evicting them in between fails that load.
+  // check discards. Changes nothing.
   std::vector<bool> BatchContains(const std::vector<std::string>& keys);
+  // BatchContains for keys a client means to read next: leases what it finds
+  // for UMBP_LOOKUP_LEASE_MS, since evicting a key between the lookup and the
+  // read fails that read.  Recency stays put: a lookup asks about more than
+  // the client reads (a hybrid model asks for its state at every boundary and
+  // reads one), and renewing all of it would keep what is never read over
+  // what is.  A medium that takes no lookup lease (SSD) renews instead.  With
+  // UMBP_LOOKUP_LEASE_MS=0 this is BatchContains.
+  std::vector<bool> Lookup(const std::vector<std::string>& keys);
   // Copies keys held on SSD into DRAM of the same tier, else of a tier above, so
   // the coming read is served from DRAM. The SSD copy stays, and the oldest
   // prefetched copies are dropped past `budget_bytes`. Returns the keys copied.
@@ -193,16 +260,67 @@ class PeerPool {
   // unavailable.  The master's GetEvictionCandidates in peer-driven mode.
   using EvictionCandidateSource = std::function<std::optional<std::vector<EvictionOffer>>(
       TierType tier, const std::string& logical_tier, uint64_t bytes)>;
-  void SetEvictionCandidateSource(EvictionCandidateSource source);
+  // `in_process`: the source answers from this process's own memory, in
+  // bounded time (the L1 pools). It is then asked on the eviction thread and
+  // its answer used at once, each time one runs out, so the medium's own order
+  // only covers what the source has nothing for; an empty answer is not asked
+  // for again for kRankedCandidatesMinInterval.
+  void SetEvictionCandidateSource(EvictionCandidateSource source, bool in_process = false);
+
+  // Told what this pool drops of its own accord, with no pool lock held: the
+  // drops of Evict() (before each batch, then what became of it), a demotion
+  // that could not be carried out (after), and ClearLocal.  For an owner of a
+  // faster cache above this pool that remembers which keys it has put here.
+  // A key that is only demoted to a lower tier is not reported: it can still
+  // be read.  gone[i]: no backend of this pool holds keys[i] any more.
+  struct DropObserver {
+    std::function<void(const std::vector<std::string>& keys)> will_drop;
+    std::function<void(const std::vector<std::string>& keys, const std::vector<bool>& gone)>
+        dropped;
+    std::function<void()> cleared;
+  };
+  void SetDropObserver(DropObserver observer);
 
  private:
+  // The tier pages of an owner-pull slot, withheld from the writer and filled
+  // by this node when the write commits.
+  struct PullSlot {
+    std::vector<PageLocation> pages;
+    uint64_t page_size = 0;
+    uint64_t size = 0;
+  };
+  // BatchContains, or with `lease` Lookup.
+  std::vector<bool> FindKeys(const std::vector<std::string>& keys, bool lease);
   // See the definition: the source GPU's HBM backend first, among equals.
   void PreferSourceDevice(int device, std::vector<uint32_t>* order) const;
   struct PendingPlacement {
     uint32_t backend_id = BackendRegistry::kMaxBackends;
     uint64_t local_slot_id = 0;
     std::chrono::steady_clock::time_point expires_at = std::chrono::steady_clock::time_point::max();
+    std::shared_ptr<const PullSlot> pull;
   };
+  // Whether a fresh remote allocation should be filled by owner pull, and if
+  // so withholds its pages.
+  std::shared_ptr<const PullSlot> PlanOwnerPull(const PoolPlacementRequest& request,
+                                                PoolAllocateResult* result) const;
+  // Reads the writer's ranges into `slot`'s tier pages. Runs without
+  // operation_mutex_. False when anything was refused or failed; nothing of
+  // the object is then published.
+  bool PullIntoSlot(uint32_t backend_id, const PullSlot& slot,
+                    const std::vector<FabricDirectRange>& ranges, bool* settled);
+  // Makes the other node's mori-io engine known to this one, under a name of
+  // its own so it never collides with that node's entry as a storage peer.
+  bool KnowsFabricPeer(const char* role, const FabricDirectPeer& peer) const;
+  PeerDirectory* fabric_peers_ = nullptr;
+  // One owner-side copy at a time, and an abort or a repeated commit waits
+  // for it: both would otherwise answer while this node's GPU is still
+  // reading the writer's memory or writing pages the abort is about to free.
+  std::mutex fabric_direct_mutex_;
+  std::atomic<uint64_t> pulled_writes_{0};
+  std::atomic<uint64_t> pulled_bytes_{0};
+  std::atomic<uint64_t> pushed_reads_{0};
+  std::atomic<uint64_t> pushed_bytes_{0};
+  std::atomic<uint64_t> fabric_direct_failures_{0};
 
   struct TransitionJob {
     TierTransitionKind kind = TierTransitionKind::kOffload;
@@ -279,6 +397,8 @@ class PeerPool {
   TransferEngine* transfer_engine_;
   std::shared_ptr<const LogicalTierGraph> tier_graph_;
   TierTransitionExecutor transition_executor_;
+  // UMBP_LOOKUP_LEASE_MS, read once per pool; zero turns lookup leases off.
+  const std::chrono::milliseconds lookup_lease_ttl_;
   // Only watermark-driven offload consumes recency order. On-evict policies
   // name their victim explicitly, and non-tiered pools never read the LRU.
   bool track_access_order_ = false;
@@ -359,11 +479,16 @@ class PeerPool {
   std::atomic<uint64_t> local_evict_no_candidate_{0};
   std::atomic<uint64_t> local_evict_stalled_{0};
   std::atomic<uint64_t> local_evict_master_keys_{0};
-  EvictionCandidateSource candidate_source_;  // guarded by local_evict_mutex_
+  EvictionCandidateSource candidate_source_;           // guarded by local_evict_mutex_
+  bool candidate_source_in_process_ = false;           // guarded by local_evict_mutex_
+  std::shared_ptr<const DropObserver> drop_observer_;  // guarded by local_evict_mutex_
+  std::shared_ptr<const DropObserver> DropObserverNow() const;
   // At most one source query in flight per backend; pass thread only.  Last
   // member, so a pending query is joined before anything else goes away.
   struct RankedQuery {
     std::chrono::steady_clock::time_point started{};
+    // In-process source: it had nothing to name; not asked again before this.
+    std::chrono::steady_clock::time_point empty_until{};
     std::future<std::optional<std::vector<EvictionOffer>>> answer;
   };
   std::map<uint32_t, RankedQuery> ranked_queries_;

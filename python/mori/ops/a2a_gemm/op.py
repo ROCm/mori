@@ -59,9 +59,10 @@ import flydsl.expr as fx
 import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+from mori.cco.device.flydsl.launch import PinnedLaunch
 from mori.tensor_utils import from_gpu_ptr
 
-from ..gemm_ar.op import FP8_DTYPES, _PinnedLaunch
+from ..gemm_ar.op import FP8_DTYPES
 from .kernels import ACQUIRE_MODES, WAIT_MODES, build_phases, compile_a2a_gemm
 from .kernels_bf16 import compile_bf16_a2a_gemm
 from .layout import BF16_BYTES, FP8_BYTES, GRANULE_M, MAX_CHUNKS, A2aGemmConfig
@@ -335,10 +336,10 @@ class A2aGemmOp:
         else:
             gemm = compile_a2a_gemm(cfg, self.rank, **common)
         phases = {
-            name: _PinnedLaunch(fn) for name, fn in build_phases(cfg, self.rank).items()
+            name: PinnedLaunch(fn) for name, fn in build_phases(cfg, self.rank).items()
         }
         out = torch.empty((m, self.n), dtype=torch.bfloat16, device="cuda")
-        hit = self._cache[m] = _Plan(cfg, _PinnedLaunch(gemm), phases, out)
+        hit = self._cache[m] = _Plan(cfg, PinnedLaunch(gemm), phases, out)
         return hit
 
     def send_buffer(self, m: int) -> torch.Tensor:

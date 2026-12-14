@@ -320,7 +320,6 @@ Membership ledger + heartbeat ingestion.
 | `heartbeat_ttl` | 10 s |
 | `reaper_interval` | 5 s |
 | `max_missed_heartbeats` | 3 |
-| `default_dram_page_size` | 2 MiB |
 
 ### 4.2 GlobalBlockIndex  (`include/umbp/distributed/master/global_block_index.h`)
 
@@ -886,6 +885,7 @@ fields:
 |---|---|---|---|
 | `dram` | `capacity_bytes` | 4 GiB | Local DRAM tier size. |
 | `dram` | `high_watermark` / `low_watermark` | 0.95 / 0.9 | LRU eviction trigger band. |
+| `dram` | `use_shared_memory` / `shm_name` | `false` / `/umbp_dram` | Accepted and ignored; kept because vLLM's embedded connector assigns them. |
 | `ssd` | `enabled` | true | Toggle SSD tier. |
 | `ssd` | `storage_dir` | `/tmp/umbp_ssd` | POSIX backend root. |
 | `ssd` | `capacity_bytes` | 32 GiB | |
@@ -895,9 +895,9 @@ fields:
 | `ssd` | `spdk_*` | — | SPDK/proxy tuning (BDF, reactor mask, channels, shm name, ...), all under `ssd.*`. |
 | `ssd.io` | `backend` | `IoUring` | `Posix` or `IoUring`. |
 | `ssd.durability` | `mode` | `Strict` | `Strict` or `Relaxed`. |
-| `eviction` | `policy` | `lru` | |
-| `copy_pipeline` | `worker_threads` | 2 | Async DRAM→SSD copy-on-commit workers. |
-| top-level | `role` | `Standalone` | `Standalone` / `SharedSSDLeader` / `SharedSSDFollower`. |
+| `eviction` | `policy` | `lru` | Accepted and ignored; nothing reads it. |
+| `copy_pipeline` | `worker_threads` | 2 | Accepted and ignored; the copy pipeline is gone. |
+| top-level | `role` | `Standalone` | `Standalone` / `SharedSSDLeader` / `SharedSSDFollower`. Accepted and ignored; not read from the environment. |
 | top-level | `distributed` | `nullopt` | Set to enable master-led mode. |
 
 `UMBPDistributedConfig`:
@@ -914,7 +914,7 @@ fields:
 | `ssd_staging_buffer_slots` | 0 | SSD staging arena in pages; 0 = 4 GiB capped at the SSD tier. |
 | `peer_service_port` | 0 | `0` = OS-assigned. |
 | `cache_remote_fetches` | true | Locally re-cache blocks fetched from a remote peer. |
-| `dram_page_size` | 0 | `0` ⇒ use master's `default_dram_page_size` (2 MiB). |
+| `dram_page_size` | 0 | `0` ⇒ 2 MiB, substituted by `PoolClient`. |
 
 `UMBPConfig::FromEnvironment()` overlays `UMBP_*` env vars on top of
 the defaults; see `runtime-env-vars.md` for the full list.

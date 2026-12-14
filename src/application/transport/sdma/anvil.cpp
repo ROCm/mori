@@ -38,13 +38,25 @@
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 
+#include "mori/application/transport/sdma/sdma_doorbell.hpp"
+#include "mori/utils/env_utils.hpp"
 #include "mori/utils/mori_log.hpp"
 namespace anvil {
 
 namespace {
+
+// MORI_SDMA_ALIGN_DEVICE_DOORBELL=1: on a driver without ee1379e6d7da, park the
+// queues of an odd engine whose doorbell a kernel cannot ring (see
+// KernelCanRingSdmaDoorbell) until KFD hands out one it can. It holds up to four of
+// the engine's slots while connect() builds the link, so it is opt-in.
+bool alignDeviceDoorbell() {
+  static const bool on = mori::env::IsEnvVarEnabled("MORI_SDMA_ALIGN_DEVICE_DOORBELL");
+  return on;
+}
 
 #define CHECK_HSA_ERROR(cmd)                                                                 \
   do {                                                                                       \
@@ -230,9 +242,10 @@ uint32_t hsakmtNodeForKfdNode(int node) {
   exit(EXIT_FAILURE);
 }
 
-}  // namespace
-
-SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) {
+// Allocates the ring and asks KFD for a queue on `engineId`. On failure the ring is
+// freed again and null returned; `*status` says why.
+void* createQueue(uint32_t hsakmtNodeId, uint32_t engineId, HsaQueueResource* queue,
+                  HSAKMT_STATUS* status) {
   // Allocate SDMA queue buffer on device side, requires ExecuteAccess
   HsaMemFlags memFlags = {};
   memFlags.ui32.NonPaged = 1;
@@ -242,22 +255,47 @@ SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) {
   memFlags.ui32.ExecuteAccess = 1;
   memFlags.ui32.Uncached = 1;
 
-  // std::cout << "Allocating SDMA Queue Buffer for device: " << hsakmtNodeId << std::endl <<
-  // std::flush;
-
-  CHECK_HSAKMT_SUCCESS(hsaKmtAllocMemory(hsakmtNodeId, SDMA_QUEUE_SIZE, memFlags, &queueBuffer_),
+  void* buffer = nullptr;
+  CHECK_HSAKMT_SUCCESS(hsaKmtAllocMemory(hsakmtNodeId, SDMA_QUEUE_SIZE, memFlags, &buffer),
                        "Failed");
-  CHECK_HSAKMT_SUCCESS(hsaKmtMapMemoryToGPU(queueBuffer_, SDMA_QUEUE_SIZE, NULL), "Failed");
+  CHECK_HSAKMT_SUCCESS(hsaKmtMapMemoryToGPU(buffer, SDMA_QUEUE_SIZE, NULL), "Failed");
 
-  // Create SDMA Queue
-  // TODO needed here?
-  memset(&queue_, 0, sizeof(HsaQueueResource));
-
-  CHECK_HSAKMT_SUCCESS(
+  memset(queue, 0, sizeof(HsaQueueResource));
+  *status =
       hsaKmtCreateQueueExt(hsakmtNodeId, HSA_QUEUE_SDMA_BY_ENG_ID, 100, HSA_QUEUE_PRIORITY_MAXIMUM,
-                           engineId, queueBuffer_, SDMA_QUEUE_SIZE, nullptr, &queue_),
-      "Failed");
+                           engineId, buffer, SDMA_QUEUE_SIZE, nullptr, queue);
+  if (*status != HSAKMT_STATUS_SUCCESS) {
+    CHECK_HSAKMT_SUCCESS(hsaKmtUnmapMemoryToGPU(buffer), "Failed");
+    CHECK_HSAKMT_SUCCESS(hsaKmtFreeMemory(buffer, SDMA_QUEUE_SIZE), "Failed");
+    return nullptr;
+  }
+  return buffer;
+}
 
+}  // namespace
+
+SdmaQueue::SdmaQueue(uint32_t hsakmtNodeId, uint32_t engineId) {
+  HSAKMT_STATUS status;
+  queueBuffer_ = createQueue(hsakmtNodeId, engineId, &queue_, &status);
+  CHECK_HSAKMT_SUCCESS(status, "Failed");
+  engineId_ = engineId;
+  initDeviceHandle();
+}
+
+std::unique_ptr<SdmaQueue> SdmaQueue::tryCreate(uint32_t hsakmtNodeId, uint32_t engineId,
+                                                HSAKMT_STATUS* status) {
+  HsaQueueResource queue;
+  void* buffer = createQueue(hsakmtNodeId, engineId, &queue, status);
+  if (buffer == nullptr) return nullptr;
+  std::unique_ptr<SdmaQueue> q(new SdmaQueue());
+  q->queueBuffer_ = buffer;
+  q->queue_ = queue;
+  q->engineId_ = engineId;
+  q->initDeviceHandle();
+  return q;
+}
+
+void SdmaQueue::initDeviceHandle() {
   // Populate Device Handle
   // TODO uncached
   CHECK_HIP_ERROR(hipMalloc(&deviceHandle_, sizeof(SdmaQueueDeviceHandle)));
@@ -300,6 +338,7 @@ AnvilLib::~AnvilLib() {
   for (auto& p : sdma_channels_) {
     p.second.clear();
   }
+  queue_pools_.clear();
   CloseKFD();
   hsa_shut_down();
 }
@@ -335,6 +374,10 @@ void AnvilLib::init() {
   if (node < 0)
     throw std::runtime_error("SDMA: no KFD node for HIP device " + std::to_string(hipDev));
   return static_cast<uint32_t>(node);
+}
+
+/*static*/ uint32_t AnvilLib::hsakmtNodeForHipDevice(int hipDev) {
+  return hsakmtNodeForKfdNode(static_cast<int>(nodeForHipDevice(hipDev)));
 }
 
 // Resolve the KFD topology node id of the given HIP device WITHOUT initializing HSA.
@@ -441,6 +484,16 @@ bool AnvilLib::connect(int srcNode, int dstNode, int numChannels) {
     engines.swap(evenEngines);
   }
 
+  // KFD recommends one engine per peer link, so every channel of a link shares it.
+  // On gfx942/gfx950 the link's odd sibling can carry channels too wherever a kernel
+  // can ring its queues: on a driver with ee1379e6d7da, or with
+  // MORI_SDMA_ALIGN_DEVICE_DOORBELL=1 on one without. The channel loop falls back to
+  // the even engine otherwise. Any engine reaches any peer.
+  const bool blockRouted = hasShaderDoorbellBlockRouting(srcNode);
+  if (blockRouted && !mi308x && srcNode != dstNode && engines.size() == 1) {
+    engines.push_back(engines[0] ^ 1u);
+  }
+
   const int numEngines = static_cast<int>(engines.size());
 
   // Queues live in this process-global singleton and are shared across every
@@ -457,10 +510,25 @@ bool AnvilLib::connect(int srcNode, int dstNode, int numChannels) {
     // peers, so its peer links are balanced over the xGMI engines instead.
     const bool balance = mi308x && srcNode != dstNode;
     if (balance) mi308xLinkEngine(srcNode, dstNode, engines);
+    // Queues parked past the doorbells a kernel cannot ring. They are freed when the
+    // link has all its channels; an already created queue keeps its doorbell.
+    SdmaQueueVector parked;
     for (int c = static_cast<int>(channels.size()); c < numChannels; ++c) {
       const uint32_t engineId =
           balance ? mi308xQueueEngine(srcNode, dstNode) : engines[c % numEngines];
-      channels.emplace_back(std::make_unique<SdmaQueue>(hsakmtNode, engineId));
+      std::unique_ptr<SdmaQueue> queue;
+      if (blockRouted) {
+        queue = createKernelRingableQueue(srcNode, hsakmtNode, engineId, parked);
+        if (!queue) {
+          // A kernel can ring every queue of an even engine on these GPUs.
+          MORI_APP_DEBUG("SDMA: node {} -> {} channel {} moves from engine {} to engine {}",
+                         srcNode, dstNode, c, engineId, engineId & ~1u);
+          queue = std::make_unique<SdmaQueue>(hsakmtNode, engineId & ~1u);
+        }
+      } else {
+        queue = std::make_unique<SdmaQueue>(hsakmtNode, engineId);
+      }
+      channels.emplace_back(std::move(queue));
     }
   }
   return true;
@@ -544,6 +612,67 @@ bool AnvilLib::isGfx1250(int node) {
   return v / 10000 % 100 == 12 && v / 100 % 100 == 5;
 }
 
+bool AnvilLib::hasShaderDoorbellBlockRouting(int node) {
+  return HasShaderDoorbellBlockRouting(kfdNodeProperty(node, "gfx_target_version"));
+}
+
+std::unique_ptr<SdmaQueue> AnvilLib::createKernelRingableQueue(int srcNode, uint32_t hsakmtNode,
+                                                               uint32_t engineId,
+                                                               SdmaQueueVector& parked) {
+  const size_t parkedBefore = parked.size();
+  HSAKMT_STATUS status = HSAKMT_STATUS_SUCCESS;
+  uintptr_t lastDoorbell = 0;
+  TakeOutcome outcome;
+  auto q = TakeKernelRingableQueue<SdmaQueue>(
+      [&] {
+        auto created = SdmaQueue::tryCreate(hsakmtNode, engineId, &status);
+        if (created) lastDoorbell = created->doorbellAddress();
+        return created;
+      },
+      engineId, alignDeviceDoorbell(), parked, &outcome);
+  const size_t parkedNow = parked.size() - parkedBefore;
+  switch (outcome) {
+    case TakeOutcome::kTaken:
+      if (parkedNow > 0) {
+        MORI_APP_INFO(
+            "SDMA: node {} engine {} parks {} queue(s) a kernel cannot ring until the "
+            "link is up",
+            srcNode, engineId, parkedNow);
+      }
+      break;
+    case TakeOutcome::kNoSlot:
+      if (parkedNow > 0) {
+        MORI_APP_WARN(
+            "SDMA: node {} engine {} has no queue slot left that a kernel can ring (status {})",
+            srcNode, engineId, static_cast<int>(status));
+      }
+      break;
+    case TakeOutcome::kUnknownLayout: {
+      // Not the layout the rule knows: trust no queue of this engine, and park nothing.
+      static bool warned = false;  // under channels_mutex_
+      if (!warned) {
+        warned = true;
+        MORI_APP_WARN(
+            "SDMA: node {} engine {} has doorbell page offset {:#x}, outside the expected "
+            "layout; using even engines only",
+            srcNode, engineId, lastDoorbell & 0xfff);
+      }
+      break;
+    }
+    case TakeOutcome::kRejected: {
+      static bool logged = false;  // under channels_mutex_
+      if (!logged) {
+        logged = true;
+        MORI_APP_INFO(
+            "SDMA: this driver gives odd engines queues a kernel cannot ring (no ee1379e6d7da); "
+            "using even engines. MORI_SDMA_ALIGN_DEVICE_DOORBELL=1 enables the odd ones.");
+      }
+      break;
+    }
+  }
+  return q;
+}
+
 // MI308X (PCI device_id 0x74A2) is a 4-XCD harvest of the 8-XCD MI300X. Both are
 // gfx942, so EngineId cannot tell them apart; match the PCI device id instead.
 // See connect() for why its odd SDMA engine ids must be avoided.
@@ -557,6 +686,67 @@ SdmaQueue* AnvilLib::getSdmaQueue(int srcNode, int dstNode, int idx) {
     return nullptr;
   }
   return it->second[idx].get();
+}
+
+// One pool per GPU, shared by every peer and every comm in the process. Queues go round-robin
+// from the highest engine down, and each engine keeps one queue slot free. An engine KFD refuses
+// (its slots are taken) is skipped from then on.
+int AnvilLib::ensureQueuePool(int srcNode, int count) {
+  std::lock_guard<std::mutex> lock(channels_mutex_);
+  auto& pool = queue_pools_[srcNode];
+  const int before = static_cast<int>(pool.queues.size());
+  if (before >= count) return before;
+  const int numEngines =
+      std::min(32, static_cast<int>(kfdNodeProperty(srcNode, "num_sdma_engines") +
+                                    kfdNodeProperty(srcNode, "num_sdma_xgmi_engines")));
+  const int slots = static_cast<int>(kfdNodeProperty(srcNode, "num_sdma_queues_per_engine"));
+  const int perEngine = slots > 1 ? slots - 1 : 1;
+  const uint32_t hsakmtNode = hsakmtNodeForKfdNode(srcNode);
+  while (static_cast<int>(pool.queues.size()) < count) {
+    int engine = -1;
+    for (int i = 0; i < numEngines && engine < 0; ++i) {
+      const int pos = (pool.cursor + i) % numEngines;
+      const int e = numEngines - 1 - pos;
+      if (!(pool.full & (1u << e)) && pool.onEngine[e] < perEngine) {
+        engine = e;
+        pool.cursor = (pos + 1) % numEngines;
+      }
+    }
+    if (engine < 0) break;
+    HSAKMT_STATUS status = HSAKMT_STATUS_SUCCESS;
+    auto queue = SdmaQueue::tryCreate(hsakmtNode, engine, &status);
+    if (!queue) {
+      pool.full |= 1u << engine;
+      MORI_APP_WARN("SDMA: node {} engine {} has no free queue slot (status {}); the pool skips it",
+                    srcNode, engine, static_cast<int>(status));
+      continue;
+    }
+    pool.onEngine[engine]++;
+    pool.queues.push_back(std::move(queue));
+  }
+  const int size = static_cast<int>(pool.queues.size());
+  if (size > before) {
+    std::string use;
+    for (int e = numEngines - 1; e >= 0; --e) {
+      if (pool.onEngine[e])
+        use += " e" + std::to_string(e) + "x" + std::to_string(pool.onEngine[e]);
+    }
+    MORI_APP_INFO("SDMA: node {} queue pool has {} queues:{}", srcNode, size, use);
+  }
+  if (size < count) {
+    MORI_APP_WARN("SDMA: node {} queue pool holds {} of the {} queues asked for; peers share them",
+                  srcNode, size, count);
+  }
+  return size;
+}
+
+SdmaQueue* AnvilLib::getPoolQueue(int srcNode, int idx) {
+  std::lock_guard<std::mutex> lock(channels_mutex_);
+  auto it = queue_pools_.find(srcNode);
+  if (it == queue_pools_.end() || idx < 0 || idx >= static_cast<int>(it->second.queues.size())) {
+    return nullptr;
+  }
+  return it->second.queues[idx].get();
 }
 
 AnvilLib& AnvilLib::getInstance() {

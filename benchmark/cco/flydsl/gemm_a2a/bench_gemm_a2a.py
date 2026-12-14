@@ -69,6 +69,7 @@ from mori.cco import (
     UniqueId,
 )
 from mori.tensor_utils import from_gpu_ptr
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 from mori.ops.gemm_ar import preshuffle_a_scale
 from mori.ops.gemm_a2a import (
@@ -567,24 +568,26 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             )
         if stamp_off:
             raise SystemExit("--quant bf16 has no --timeline")
-        launch_bf16 = compile_bf16_gemm_a2a(
-            cfg,
-            rank,
-            K=args.k,
-            BLOCK_M=args.block_m,
-            BLOCK_N=args.block_n,
-            waves_per_eu=args.waves_per_eu,
-            xcd_swizzle=args.xcd_swizzle,
-            rotated=args.rotated,
-            n_stripe=args.n_stripe,
-            fuse=args.mode == "fused-sdma",
-            chunks=chunks,
-            sdma_queues=args.sdma_queues,
-            self_to_recv=args.mode != "split-rccl",
-            war_credit=not args.no_war_credit,
-            emit_put=not args.no_put,
-            ctr_order=args.ctr_order,
-            sched_off=cfg.sched_off if P.sched_codes is not None else 0,
+        launch_bf16 = PinnedLaunch(
+            compile_bf16_gemm_a2a(
+                cfg,
+                rank,
+                K=args.k,
+                BLOCK_M=args.block_m,
+                BLOCK_N=args.block_n,
+                waves_per_eu=args.waves_per_eu,
+                xcd_swizzle=args.xcd_swizzle,
+                rotated=args.rotated,
+                n_stripe=args.n_stripe,
+                fuse=args.mode == "fused-sdma",
+                chunks=chunks,
+                sdma_queues=args.sdma_queues,
+                self_to_recv=args.mode != "split-rccl",
+                war_credit=not args.no_war_credit,
+                emit_put=not args.no_put,
+                ctr_order=args.ctr_order,
+                sched_off=cfg.sched_off if P.sched_codes is not None else 0,
+            )
         )
 
         def gemm(A, B_T, C, _sa, _sb, c_m, c_n, dc_ptr, win_h, stream=None):
@@ -653,6 +656,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             swap_ab=args.swap_ab,
             permlane=args.permlane,
         )
+    if not (use_triton or bf16):
+        gemm = PinnedLaunch(gemm)  # an unpinned eager call re-traces on FlyDSL 0.5
     if use_triton and needs_staging:
         # The Triton kernel's staging map addresses the window from its base.
         c_for_gemm = from_gpu_ptr(mem.ptr, (alloc_bytes // 2,), torch.bfloat16)
@@ -695,14 +700,17 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
         sa_arg, sb_arg = sa, sb
 
     parts = (
-        build_sdma_phases(
-            cfg,
-            rank,
-            queues=args.sdma_queues,
-            stamp_off=stamp_off,
-            stamp_drain=stamp_drain,
-            war_credit=not args.no_war_credit,
-        )
+        {
+            name: PinnedLaunch(fn)
+            for name, fn in build_sdma_phases(
+                cfg,
+                rank,
+                queues=args.sdma_queues,
+                stamp_off=stamp_off,
+                stamp_drain=stamp_drain,
+                war_credit=not args.no_war_credit,
+            ).items()
+        }
         if needs_sdma
         else None
     )

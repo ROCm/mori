@@ -416,7 +416,7 @@ TEST_F(SimTest, SsdMissingModelRollsBackAndUnsupportedBackendsFailFast) {
   EXPECT_FALSE(backend->Contains("failed"));
   EXPECT_EQ(backend->Capacity().available_bytes, available);
   EXPECT_TRUE(backend->DrainPendingEvents().empty());
-  for (const char* kind : {"spdk", "spdk_proxy", "dummy_storage"}) {
+  for (const char* kind : {"spdk", "spdk_proxy"}) {
     config.ssd.ssd.ssd_backend = kind;
     EXPECT_THROW(MakeSimSsdBackend(config, engine), std::invalid_argument);
   }

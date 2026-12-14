@@ -44,11 +44,6 @@
 
 namespace mori::umbp {
 
-enum class SSDAccessMode : int {
-  ReadWrite = 0,
-  ReadOnlyShared = 1,
-};
-
 // An append-only log of segment files.  A record is never rewritten in place;
 // evicting a key only drops it from the index, so its bytes stay on disk until
 // every record in its segment is gone and the segment file itself is deleted.
@@ -60,8 +55,7 @@ enum class SSDAccessMode : int {
 //     write in flight on its fd.
 class SSDTier : public TierBackend {
  public:
-  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config,
-          SSDAccessMode access_mode = SSDAccessMode::ReadWrite);
+  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config);
   ~SSDTier() override;
 
   SSDTier(const SSDTier&) = delete;
@@ -132,7 +126,6 @@ class SSDTier : public TierBackend {
   void AbortRecord(const std::string& key, const RecordReservation& r) override;
 
  private:
-  bool IsReadOnlyShared() const { return access_mode_ == SSDAccessMode::ReadOnlyShared; }
   bool ShouldSyncOnWrite() const {
     return ssd_config_.durability.mode == UMBPDurabilityMode::Strict;
   }
@@ -154,7 +147,7 @@ class SSDTier : public TierBackend {
   bool HasRoomForNewSegment() const;
 
   // If `segment_id` can be deleted, moves it from the index into `doomed`.  An
-  // emptied active segment is rolled past first.  Owner only.
+  // emptied active segment is rolled past first.
   void CollectReclaimableLocked(uint64_t segment_id, std::vector<segment::Meta>* doomed);
   // Drops the pins a read or write took, collecting segments that were waiting
   // only on them.
@@ -168,15 +161,15 @@ class SSDTier : public TierBackend {
   // Closes parked fds whose grace has run out (all of them when `all`).
   void SweepGraveyard(bool all, bool run_hook = true) const;
 
-  bool RefreshFromDiskLocked(bool force_full_rescan);
+  // Startup: index every committed record already in the directory.
+  bool ScanDiskLocked();
   // Startup repair: truncate each segment to the last record the scanner could
   // parse.  Removes records from an older kRecordVersion and torn tails, both of
   // which would otherwise make every subsequently appended record unreadable
-  // after a restart.  Owner-only; no-op for a fully-parsed segment.
+  // after a restart.  No-op for a fully-parsed segment.
   void DropUnparsedTailsLocked();
   bool OpenOrCreateSegmentLocked(uint64_t segment_id);
 
-  bool RefreshFollowerLocked() const;
   segment::Meta* GetSegmentLocked(uint64_t segment_id);
   const segment::Meta* GetSegmentLocked(uint64_t segment_id) const;
   bool ReadRecordLocked(const std::string& key, void* dst, size_t size, uint32_t expected_crc,
@@ -194,7 +187,6 @@ class SSDTier : public TierBackend {
   std::string dir_;
   size_t capacity_;
   UMBPSsdConfig ssd_config_;
-  SSDAccessMode access_mode_;
   bool direct_io_ = false;
   uint64_t segment_size_ = 0;
   std::function<void(uint64_t)> payload_timing_observer_;

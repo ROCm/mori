@@ -178,31 +178,32 @@ class HookLibrary:
         self.prefix = f"{name}{hashlib.sha256(text.encode()).hexdigest()[:8]}_"
         self._paths = {}
 
-    def bitcode(self, cov: int) -> str:
-        """The hooks' bitcode for code object version ``cov``, built once."""
-        if cov not in self._paths:
+    def bitcode(self, cov=None, *, arch=None) -> str:
+        """The hooks' bitcode for ``arch`` (default: this machine's GPU), built
+        once. Like the cco device bitcode, one build serves FlyDSL and Triton
+        (both code object versions; ``cov`` is accepted and ignored)."""
+        if arch not in self._paths:
             from .bitcode import build_hooks_bitcode
             from .fusion_abi import check_bitcode
 
             symbols = [f"cco_fusion_{n}" for n in self.hooks]
             symbols.append(f"cco_fusion_abi_v{self.version}")
             path = build_hooks_bitcode(
-                self.source, prefix=self.prefix, symbols=symbols, cov=cov
+                self.source, prefix=self.prefix, symbols=symbols, arch=arch
             )
             check_bitcode(path, prefix=self.prefix, version=self.version)
-            self._paths[cov] = path
-        return self._paths[cov]
+            self._paths[arch] = path
+        return self._paths[arch]
 
     @functools.cached_property
     def flydsl(self):
         """The hooks as FlyDSL bindings: ``cco_fusion_<name>``, keyword-only."""
-        from .bitcode import _FLYDSL_COV
         from .flydsl._bindings import fusion_namespace
 
         return fusion_namespace(
             self.hooks,
             prefix=self.prefix,
-            bitcode=lambda: self.bitcode(_FLYDSL_COV),
+            bitcode=self.bitcode,
             version=self.version,
         )
 
@@ -210,24 +211,24 @@ class HookLibrary:
     def triton(self):
         """The hooks as a module of Triton externs: ``fusion_<name>``."""
         from mori.ir.triton.cco.ops import fusion_module
-        from mori.ir.triton.cco.runtime import _TRITON_COV
 
         return fusion_module(
             self.hooks,
             prefix=self.prefix,
-            bitcode=lambda: self.bitcode(_TRITON_COV),
+            bitcode=self.bitcode,
             version=self.version,
             name=f"mori_fusion_hooks_{self.prefix[:-1]}",
         )
 
-    def extern_libs(self) -> dict:
-        """A Triton launch's ``extern_libs``: the cco bitcode and these hooks.
+    def extern_libs(self, arch=None) -> dict:
+        """A Triton launch's ``extern_libs``: the cco bitcode (with its NIC
+        parameters) and these hooks, for ``arch`` (default: this machine's GPU).
 
         Triton links a library into a kernel only if its key is in the name of
         a symbol the kernel calls, so the key is the prefix."""
-        from mori.ir.triton.cco.runtime import _TRITON_COV, get_extern_libs
+        from mori.ir.triton.cco.runtime import get_extern_libs
 
-        return {**get_extern_libs(), self.prefix: self.bitcode(_TRITON_COV)}
+        return {**get_extern_libs(arch), self.prefix: self.bitcode(arch=arch)}
 
     def __repr__(self):
         return f"HookLibrary({str(self.source)!r}, prefix={self.prefix!r})"

@@ -32,7 +32,8 @@
 namespace mori {
 namespace application {
 
-// Extract a PCI BDF (e.g. 0000:8c:00.0) from a sysfs path by walking up parents.
+// Extract a PCI BDF (e.g. 0000:8c:00.0) from a sysfs path by walking up parents;
+// PciBusId(0) when no component is one (a virtual device).
 PciBusId ParseBusIdFromSysfs(std::filesystem::path path);
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -47,6 +48,9 @@ class TopoNodeNic : public TopoNode {
   std::string name{};
   PciBusId busId{0};
   double totalGbps{0};
+  // False for a NIC that MORI_RDMA_DEVICES filters out. Such NICs are kept only so the
+  // NIC <-> GPU pairing can be computed as if they were present.
+  bool enabled{true};
 };
 
 class TopoSystemNet {
@@ -54,8 +58,11 @@ class TopoSystemNet {
   TopoSystemNet();
   ~TopoSystemNet();
 
-  int NumNics() const { return nics.size(); }
+  int NumNics() const;
+  // NICs that MORI_RDMA_DEVICES leaves enabled: the ones this process may use.
   std::vector<TopoNodeNic*> GetNics() const;
+  // Every NIC of the host, including those MORI_RDMA_DEVICES filters out.
+  std::vector<TopoNodeNic*> GetAllNics() const;
 
   // Add an externally-discovered NIC (e.g. a fabric NIC not exposed through
   // ibverbs). Keeps fabric-specific discovery out of the generic topology layer.
@@ -63,6 +70,7 @@ class TopoSystemNet {
 
  private:
   void Load();
+  void LoadFilteredOutNics();
 
  private:
   std::vector<std::unique_ptr<TopoNodeNic>> nics;

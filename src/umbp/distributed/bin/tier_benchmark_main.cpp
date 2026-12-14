@@ -393,7 +393,6 @@ class MasterHarness {
   explicit MasterHarness(const Options& options) {
     MasterServerConfig config;
     config.listen_address = "127.0.0.1:0";
-    config.registry_config.default_dram_page_size = options.page_size;
     const auto algorithm = options.put_strategy == "random"
                                ? ConfigurableRoutePutStrategy::SelectAlgo::kRandom
                                : ConfigurableRoutePutStrategy::SelectAlgo::kMostAvailable;

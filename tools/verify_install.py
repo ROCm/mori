@@ -41,6 +41,7 @@ Two modes, because the two catch different things:
 import argparse
 import importlib.util
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -141,6 +142,11 @@ def check_wheel(path: str) -> None:
             for m in members
             if m.startswith("mori/") and m.endswith(".so")
         }
+        texts = {
+            m: zf.read(m).decode()
+            for m in members
+            if m.startswith(_CCO_AOT) and m.endswith(".txt")
+        }
 
     for prefix in _REQUIRED_EXTENSIONS:
         if not any(m.startswith(prefix) and m.endswith(".so") for m in members):
@@ -158,7 +164,76 @@ def check_wheel(path: str) -> None:
         )
     _check_netmon_in_wheel(name, zf_infos(path))
     _check_xgmi_netmon_in_wheel(name, zf_infos(path))
+    _check_cco_bitcode_in_wheel(name, members, texts)
     print(f"verify_install: {name} carries every required extension")
+
+
+_CCO_AOT = "mori/cco/device/aot/"
+_CCO_AOT_FILES = (
+    "libmori_cco_device.bc",
+    "nic_mlx5.ll",
+    "nic_bnxt.ll",
+    "nic_ionic.ll",
+    "nic_ionic_ccqe.ll",
+    "toolchain.txt",
+)
+
+
+def _check_cco_bitcode_in_wheel(name: str, members: list, texts: dict) -> None:
+    """The cco bitcode a wheel carries is whole, and one per arch.
+
+    A build missing a NIC parameter module resolves, then fails at the first
+    kernel on that NIC. Two builds of one arch mean something stale was packaged.
+    Whether the key matches the sources is checked on the installed package
+    (_check_cco_bitcode_installed).
+    """
+    builds = {}
+    for m in members:
+        parts = m[len(_CCO_AOT) :].split("/") if m.startswith(_CCO_AOT) else []
+        if len(parts) == 3 and parts[2]:
+            builds.setdefault((parts[0], parts[1]), set()).add(parts[2])
+    for (arch, key), files in sorted(builds.items()):
+        missing = [f for f in _CCO_AOT_FILES if f not in files]
+        if missing:
+            _fail(f"{name}: cco bitcode {arch}/{key} lacks {missing}")
+    archs = [arch for arch, _ in builds]
+    twice = sorted({a for a in archs if archs.count(a) > 1})
+    if twice:
+        _fail(f"{name}: more than one cco bitcode build for {twice}; one is stale")
+    wanted = [
+        a for a in re.split(r"[;,\s]+", os.environ.get("MORI_CCO_AOT_ARCHS", "")) if a
+    ]
+    absent = [a for a in wanted if a not in archs]
+    if absent:
+        _fail(
+            f"{name}: MORI_CCO_AOT_ARCHS names {absent}, but it has no cco bitcode for them"
+        )
+    for arch, key in sorted(builds):
+        made_by = texts.get(f"{_CCO_AOT}{arch}/{key}/toolchain.txt", "").splitlines()
+        print(
+            f"verify_install: {name} carries cco bitcode for {arch}, made by {made_by[-1]}"
+        )
+
+
+def _check_cco_bitcode_installed() -> None:
+    """Every cco bitcode in the installed package is the one the lookup will take."""
+    from mori.cco.device import bitcode
+    from mori.jit.config import get_mori_source_root
+
+    root = bitcode.default_aot_dir()
+    shipped = sorted(d for d in root.glob("*/*") if d.is_dir()) if root.is_dir() else []
+    for build in shipped:
+        want = bitcode.build_dir(root, build.parent.name, get_mori_source_root())
+        if build != want:
+            _fail(
+                f"{build} is in the package, but the lookup takes {want}: it was built "
+                "from other sources"
+            )
+    if shipped:
+        archs = sorted({d.parent.name for d in shipped})
+        print(
+            f"verify_install: the packaged cco bitcode for {archs} matches the sources"
+        )
 
 
 _NETMON_BIN = "mori/bin/ainic-netmon"
@@ -319,6 +394,7 @@ def check_install() -> None:
     )
     _check_netmon_installed(pkg)
     _check_xgmi_netmon_installed(pkg)
+    _check_cco_bitcode_installed()
 
 
 def main() -> None:

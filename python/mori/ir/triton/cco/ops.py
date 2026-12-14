@@ -166,9 +166,7 @@ def _make_fusion_extern(spec, *, prefix="", bitcode=None, version=FUSION_ABI_VER
         def bitcode():
             from mori.cco.device.bitcode import find_cco_bitcode
 
-            from .runtime import _TRITON_COV
-
-            return find_cco_bitcode(cov=_TRITON_COV)
+            return find_cco_bitcode()
 
     @core.extern
     def _fn(*args, _semantic=None, **kwargs):
@@ -209,7 +207,7 @@ _fusion_ops = {
 }
 globals().update(_fusion_ops)
 
-_GDA_FLUSH_FAMILIES = ("gda_flush", "gda_flush_peer", "gda_flush_async")
+_GDA_FLUSH_FAMILIES = ("gda_flush", "gda_flush_peer", "gda_flush_async", "gda_counter")
 
 
 @core.extern

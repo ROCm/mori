@@ -22,6 +22,47 @@ if(DEFINED GPU_TARGETS)
     PROPERTIES HIP_ARCHITECTURES "${GPU_TARGETS}")
 endif()
 
+# WarpAccum / WarpAccumLF correctness sweep + micro-benchmark on a single GPU
+# (header-only, no MPI/shmem). Needs a GPU, so it is not registered with ctest.
+add_executable(test_warp_accum ops/test_warp_accum.cpp)
+set_source_files_properties(ops/test_warp_accum.cpp PROPERTIES LANGUAGE HIP)
+target_include_directories(test_warp_accum PRIVATE ${CMAKE_SOURCE_DIR}/include
+                                                   ${CMAKE_SOURCE_DIR})
+target_link_libraries(test_warp_accum hip::host hip::device)
+# Match the kernel hipcc line (src/ops/CMakeLists.txt) so line tables in the
+# disassembly point at device_primitives.hpp and assert() stays compiled out.
+target_compile_options(test_warp_accum PRIVATE -gline-tables-only -DNDEBUG)
+if(DEFINED GPU_TARGETS)
+  set_target_properties(test_warp_accum PROPERTIES HIP_ARCHITECTURES
+                                                   "${GPU_TARGETS}")
+  # Same as the JIT build: HW fp4/fp8 converts on gfx950. The define cannot be
+  # set per arch, so only add it when gfx950 is the sole target.
+  if(GPU_TARGETS STREQUAL "gfx950")
+    target_compile_definitions(test_warp_accum
+                               PRIVATE HIP_ENABLE_GFX950_OCP_BUILTINS=1)
+  endif()
+endif()
+
+# Two-GPU BlockCopy alignment sweep (P2P via shmem). Needs MPI and two GPUs,
+# so it is not registered with ctest.
+if(BUILD_SHMEM AND WITH_MPI)
+  find_package(MPI REQUIRED)
+  add_executable(test_block_copy_alignment ops/test_block_copy_alignment.cpp)
+  set_source_files_properties(ops/test_block_copy_alignment.cpp PROPERTIES LANGUAGE HIP)
+  target_include_directories(
+    test_block_copy_alignment PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}
+                            ${MPI_CXX_INCLUDE_DIRS})
+  target_link_libraries(test_block_copy_alignment mori_shmem hip::host hip::device
+                        ${MPI_CXX_LIBRARIES})
+  if(MORI_DEVICE_NIC_DEFINE)
+    target_compile_definitions(test_block_copy_alignment PRIVATE ${MORI_DEVICE_NIC_DEFINE})
+  endif()
+  if(DEFINED GPU_TARGETS)
+    set_target_properties(test_block_copy_alignment PROPERTIES HIP_ARCHITECTURES
+                                                     "${GPU_TARGETS}")
+  endif()
+endif()
+
 # Core logging is header-only (spdlog); test its thread-safety independently of
 # BUILD_IO. Run under ThreadSanitizer to actually prove the maps are safe.
 add_executable(test_logging utils/test_logging.cpp)
@@ -35,6 +76,18 @@ add_executable(test_flat_yaml utils/test_flat_yaml.cpp)
 target_include_directories(test_flat_yaml PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(test_flat_yaml PRIVATE gtest_main)
 add_test(NAME flat_yaml COMMAND test_flat_yaml)
+
+# Write-back of the L2 before uncached memory is released (needs a GPU).
+add_executable(test_l2_flush application/test_l2_flush.cpp)
+target_include_directories(test_l2_flush PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_l2_flush PRIVATE mori_application gtest_main hip::host)
+add_test(NAME l2_flush COMMAND test_l2_flush)
+
+# Host-only SDMA doorbell rule (anvil/sdma_doorbell.hpp).
+add_executable(test_sdma_doorbell application/test_sdma_doorbell.cpp)
+target_include_directories(test_sdma_doorbell PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_sdma_doorbell PRIVATE gtest_main)
+add_test(NAME sdma_doorbell COMMAND test_sdma_doorbell)
 
 # PCI topology over a sysfs tree built on disk; needs no hardware.
 add_executable(test_topology_pci application/test_topology_pci.cpp)
@@ -59,6 +112,14 @@ target_include_directories(test_transport_ibverbs PUBLIC ${CMAKE_SOURCE_DIR})
 # dlopen shim instead of the real libibverbs so BUILD_TESTS=ON does not
 # reintroduce a link-time dependency on a host without RDMA installed.
 target_link_libraries(test_transport_ibverbs mori_application mori_ibv_shim)
+
+# How the amdgpu driver counts VRAM that a NIC pins (ROCm/mori#721), and the HIP GEM
+# allocator that avoids it. Needs a GPU and an RDMA device; not a ctest. The header
+# comment lists the expected output on each amdgpu driver.
+add_executable(test_kfd_vram_accounting application/test_kfd_vram_accounting.cpp)
+target_include_directories(test_kfd_vram_accounting PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(test_kfd_vram_accounting PUBLIC ${CMAKE_SOURCE_DIR})
+target_link_libraries(test_kfd_vram_accounting mori_application mori_ibv_shim gtest_main)
 
 # Pure host planner: no HIP runtime, IO library, or GPU required.
 add_executable(test_fabric_copy_plan io/test_fabric_copy_plan.cpp

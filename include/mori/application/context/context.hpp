@@ -88,6 +88,9 @@ class Context {
   TransportType GetTransportType(int destRank) const { return transportTypes[destRank]; }
   const std::vector<TransportType>& GetTransportTypes() const { return transportTypes; }
   int GetNumQpPerPe() const { return numQpPerPe; }
+  // Endpoint config (port, GID index, ...) Context uses for its own QPs; valid once
+  // RdmaTransportEnabled().
+  const RdmaEndpointConfig& GetRdmaEndpointConfig() const { return savedEpConfig; }
 
   // Capability-level query: reveals all transports physically available to
   // reach the peer, without baking any policy choice. Use this when you need
@@ -123,6 +126,10 @@ class Context {
     int peerLocalGpu = peerRank % nCtx;
     int agreedRail = std::max(LocalRankInNode(), peerLocalGpu) % nCtx;
     return allRdmaDeviceContexts[agreedRail].get();
+  }
+  // The device context that holds the additional endpoints to peerRank.
+  RdmaDeviceContext* EndpointContext(int peerRank) const {
+    return proxyEnabled ? GetRailContext(peerRank) : rdmaDeviceContext.get();
   }
 
   // Check if P2P connection is possible with a peer (same node)
@@ -186,6 +193,10 @@ class Context {
   // INIT → RTR → RTS. Must use the same peerMask as CreateAdditionalEndpoints.
   void ConnectAdditionalEndpoints(std::vector<RdmaEndpoint>& endpoints, int numQpPerPe,
                                   const std::vector<bool>& peerMask);
+
+  // Release a set from CreateAdditionalEndpoints; stub slots are skipped. A provider that
+  // cannot destroy endpoints early keeps them until the context is torn down. Local only.
+  void DestroyAdditionalEndpoints(const std::vector<RdmaEndpoint>& endpoints, int numQpPerPe);
 
  private:
   void CollectHostNames();

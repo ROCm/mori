@@ -160,8 +160,18 @@ bool EnsureParentDirectory(const std::string& path, std::string* error) {
   return true;
 }
 
+// A version-2 message on the wire: the version-1 layout followed by the GPU extension.
+struct FdRegistrationGpuWire {
+  FdRegistrationMessage message;
+  FdRegistrationGpu gpu;
+};
+static_assert(sizeof(FdRegistrationGpuWire) ==
+                  sizeof(FdRegistrationMessage) + sizeof(FdRegistrationGpu),
+              "unpadded wire layout");
+
 int SendFdRegistration(const std::string& socket_path, int fd, const std::string& client_id,
-                       uintptr_t worker_base, size_t size, int timeout_ms, std::string* error) {
+                       uintptr_t worker_base, size_t size, int timeout_ms, std::string* error,
+                       const FdRegistrationGpu* gpu) {
   if (client_id.empty() || client_id.size() >= kClientIdBytes) {
     SetError(error, "client_id is empty or too long");
     return -1;
@@ -189,16 +199,22 @@ int SendFdRegistration(const std::string& socket_path, int fd, const std::string
     return -1;
   }
 
-  FdRegistrationMessage msg;
+  FdRegistrationGpuWire wire;
+  FdRegistrationMessage& msg = wire.message;
   std::strncpy(msg.client_id, client_id.c_str(), sizeof(msg.client_id) - 1);
   msg.worker_base = static_cast<uint64_t>(worker_base);
   msg.size = static_cast<uint64_t>(size);
+  if (gpu) {
+    msg.version = kFdRegistrationGpuDmabufVersion;
+    wire.gpu = *gpu;
+  }
+  const size_t wire_size = gpu ? sizeof(wire) : sizeof(msg);
 
   msghdr hdr;
   std::memset(&hdr, 0, sizeof(hdr));
   iovec iov;
-  iov.iov_base = &msg;
-  iov.iov_len = sizeof(msg);
+  iov.iov_base = &wire;
+  iov.iov_len = wire_size;
   hdr.msg_iov = &iov;
   hdr.msg_iovlen = 1;
 
@@ -215,7 +231,7 @@ int SendFdRegistration(const std::string& socket_path, int fd, const std::string
   while (true) {
     ssize_t sent = sendmsg(sock, &hdr, 0);
     if (sent < 0 && errno == EINTR) continue;
-    if (sent != static_cast<ssize_t>(sizeof(msg))) {
+    if (sent != static_cast<ssize_t>(wire_size)) {
       SetError(error, sent < 0 ? ErrnoMessage("sendmsg") : "short sendmsg");
       close(sock);
       return -1;
@@ -232,13 +248,15 @@ int SendFdRegistration(const std::string& socket_path, int fd, const std::string
   return status;
 }
 
-int RecvFdRegistration(int socket_fd, FdRegistrationMessage* message, std::string* error) {
+int RecvFdRegistration(int socket_fd, FdRegistrationMessage* message, std::string* error,
+                       FdRegistrationGpu* gpu) {
   if (!message) return -1;
+  FdRegistrationGpuWire wire;
   msghdr hdr;
   std::memset(&hdr, 0, sizeof(hdr));
   iovec iov;
-  iov.iov_base = message;
-  iov.iov_len = sizeof(*message);
+  iov.iov_base = &wire;
+  iov.iov_len = sizeof(wire);
   hdr.msg_iov = &iov;
   hdr.msg_iovlen = 1;
 
@@ -261,12 +279,15 @@ int RecvFdRegistration(int socket_fd, FdRegistrationMessage* message, std::strin
       if (delivered_fd >= 0) close(delivered_fd);
     }
   };
-  if (received != static_cast<ssize_t>(sizeof(*message)) ||
-      (hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+  const uint32_t version = wire.message.version;
+  const size_t expected =
+      version == kFdRegistrationGpuDmabufVersion ? sizeof(wire) : sizeof(wire.message);
+  if (received != static_cast<ssize_t>(expected) || (hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
     close_delivered_fd();
     SetError(error, received < 0 ? ErrnoMessage("recvmsg") : "malformed fd registration message");
     return -1;
   }
+  *message = wire.message;
 
   cmsghdr* cmsg = CMSG_FIRSTHDR(&hdr);
   if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
@@ -276,12 +297,15 @@ int RecvFdRegistration(int socket_fd, FdRegistrationMessage* message, std::strin
   }
   int received_fd = -1;
   std::memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(int));
-  if (message->magic != kFdRegistrationMagic || message->version != kFdRegistrationVersion ||
+  const bool gpu_dmabuf = version == kFdRegistrationGpuDmabufVersion;
+  if (message->magic != kFdRegistrationMagic ||
+      (version != kFdRegistrationVersion && !gpu_dmabuf) || (gpu_dmabuf && !gpu) ||
       message->client_id[kClientIdBytes - 1] != '\0' || message->size == 0) {
     close(received_fd);
     SetError(error, "invalid fd registration payload");
     return -1;
   }
+  if (gpu) *gpu = gpu_dmabuf ? wire.gpu : FdRegistrationGpu{};
   return received_fd;
 }
 

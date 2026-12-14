@@ -48,8 +48,7 @@ except ImportError as e:  # optional dependency
         "cco FlyDSL bindings require FlyDSL. Install it with: pip install flydsl"
     ) from e
 
-from mori.cco.device.bitcode import find_cco_bitcode
-
+from mori.cco.device.bitcode import find_cco_link_libs, needs_nic_params
 
 # ── FFI factory ──
 
@@ -68,41 +67,65 @@ def _load_flydsl():
 
 
 class _LazyExtern:
-    """Builds the linked extern on first call (defers bitcode lookup).
+    """Builds the linked extern on first call (defers bitcode lookup), per bitcode.
 
     ``bitcode`` is the path (or a callable returning it) of the bitcode that
-    defines ``symbol``; None is the cco device bitcode. FlyDSL links it into
-    each kernel that calls the extern, so kernels in one process can link
-    different bitcodes. ``on_link(path)`` runs once, before the first call.
+    defines ``symbol``. None is the cco device bitcode for the arch the kernel
+    is compiled for, with its NIC parameters. FlyDSL links it into each kernel
+    that calls the extern, so kernels in one process can link different
+    bitcodes. ``on_link(path)`` runs once per bitcode, before its first call.
     """
 
     def __init__(self, symbol, args, ret, pure=False, bitcode=None, on_link=None):
         self._symbol, self._args, self._ret, self._pure = symbol, list(args), ret, pure
         self._bitcode, self._on_link = bitcode, on_link
-        self._fn = None
+        self._by_bitcode = {}
 
     def __call__(self, *args):
-        if self._fn is None:
-            ffi, link_extern = _load_flydsl()
-            if self._bitcode is None:
-                path = find_cco_bitcode()
-            elif callable(self._bitcode):
-                path = self._bitcode()
-            else:
-                path = self._bitcode
+        if self._bitcode is None:
+            # The arch FlyDSL compiles this kernel for: FLYDSL_GPU_ARCH, else this
+            # machine's GPU; FlyDSL <= 0.4 reads ARCH first, which get_rocm_arch()
+            # alone would miss.
+            try:
+                from flydsl.compiler.backends import get_backend
+
+                arch = get_backend().target.arch
+            except (ImportError, RuntimeError):  # older FlyDSL, or no target named
+                arch = None  # this machine's, as find_cco_link_libs() detects it
+            # Asked on every call (the lookup caches): the arch and MORI_CCO_NIC may
+            # differ from one kernel to the next.
+            bitcode, *params = find_cco_link_libs(arch)
+        else:
+            bitcode = self._bitcode() if callable(self._bitcode) else self._bitcode
+            params = []
+        fn = self._by_bitcode.get(bitcode)
+        if fn is None:
             if self._on_link is not None:
-                self._on_link(path)
-            self._fn = link_extern(
+                self._on_link(bitcode)
+            ffi, link_extern = _load_flydsl()
+            fn = self._by_bitcode[bitcode] = link_extern(
                 ffi(self._symbol, self._args, self._ret, is_pure=self._pure),
-                bitcode_path=path,
+                bitcode_path=bitcode,
                 module_init_fn=None,
             )
-        return self._fn(*args)
+        out = fn(*args)  # registers the bitcode with the kernel being traced
+        # The NIC parameters go after it: a library is linked only for symbols
+        # already referenced, and it is the bitcode that references them. Only
+        # for a wrapper that reads them, so the kernel's link libraries say
+        # whether it is one NIC's.
+        if params and needs_nic_params(self._symbol):
+            from flydsl.compiler.kernel_function import CompilationContext
+
+            ctx = CompilationContext.get_current()
+            if ctx is not None:
+                for path in params:
+                    ctx.add_link_lib(path)
+        return out
 
 
 def _ffi(symbol, args, ret, pure=False, bitcode=None, on_link=None):
-    """Lazy ``link_extern(ffi(...), bitcode_path=...)``, by default
-    libmori_cco_device.bc."""
+    """Lazy ``link_extern(ffi(...), bitcode_path=...)``: by default
+    libmori_cco_device.bc plus its NIC parameters."""
     return _LazyExtern(symbol, args, ret, pure=pure, bitcode=bitcode, on_link=on_link)
 
 

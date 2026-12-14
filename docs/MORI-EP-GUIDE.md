@@ -609,6 +609,7 @@ if __name__ == "__main__":
 |----------|---------|-------------|
 | `MORI_SHMEM_HEAP_SIZE` | — | Symmetric heap size (e.g., `"6G"`, `"2G"`). Must be set before shmem init. |
 | `MORI_RDMA_DEVICES` | all available | RDMA NIC selection. Include: `mlx5_0,mlx5_1`. Exclude: `^mlx5_2,mlx5_3` |
+| `MORI_RDMA_TC` / `MORI_RDMA_SL` | device default / `0` (`1` on bnxt) | Traffic class (the IP TOS byte, DSCP × 4) and service level of EP's RDMA QPs. `mori setup` configures the NICs' QoS and, when sourced, exports its lossless class. MORI-IO, and EP / shmem / CCO over the ibverbs path, use them too unless `MORI_IO_TC` / `MORI_IO_SL` are set. When KV transfers share the NICs, see [Sharing NICs with MoRI EP](MORI-IO-GUIDE.md#sharing-nics-with-mori-ep). |
 | `MORI_EP_LAUNCH_CONFIG_MODE` | `"MANUAL"` | Launch config mode: `"MANUAL"` or `"AUTO"` |
 | `ENABLE_PROFILER` | `""` (disabled) | Enable kernel profiler for JIT-compiled kernels. Set to `ON`, `1`, `true`, or `yes` to enable. Must also build with `ENABLE_PROFILER=ON`. |
 | `GLOO_SOCKET_IFNAME` | — | TCP interface for torch distributed (e.g., `enp81s0f1`) |

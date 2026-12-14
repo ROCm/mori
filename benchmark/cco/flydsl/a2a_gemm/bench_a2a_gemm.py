@@ -75,6 +75,7 @@ from mori.ops.a2a_gemm import A2aGemmConfig, build_phases, compile_a2a_gemm
 from mori.ops.a2a_gemm.layout import BF16_BYTES, FP8_BYTES
 from mori.ops.gemm_ar import preshuffle_b
 from mori.tensor_utils import from_gpu_ptr
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 MODES = ("gemm-only", "split-rccl", "split-sdma", "fused-sdma")
 FP8 = torch.float8_e4m3fn
@@ -265,23 +266,29 @@ class Bench:
                 order=self.args.triton_order,
             )
         if key not in self._kernels:
-            self._kernels[key] = compile_a2a_gemm(
-                cfg,
-                self.rank,
-                N=self.args.n,
-                fuse=fuse,
-                self_from_send=self_from_send,
-                waves_per_eu=self.args.waves_per_eu,
-                wait=wait,
-                acquire=self.args.acquire,
-                _post=not self.args.no_post,
+            # Pinned: an unpinned eager call re-traces on FlyDSL 0.5.
+            self._kernels[key] = PinnedLaunch(
+                compile_a2a_gemm(
+                    cfg,
+                    self.rank,
+                    N=self.args.n,
+                    fuse=fuse,
+                    self_from_send=self_from_send,
+                    waves_per_eu=self.args.waves_per_eu,
+                    wait=wait,
+                    acquire=self.args.acquire,
+                    _post=not self.args.no_post,
+                )
             )
         return self._kernels[key]
 
     def _phases(self, cfg):
         key = ("phases", cfg)
         if key not in self._kernels:
-            self._kernels[key] = build_phases(cfg, self.rank)
+            self._kernels[key] = {
+                name: PinnedLaunch(fn)
+                for name, fn in build_phases(cfg, self.rank).items()
+            }
         return self._kernels[key]
 
     def case(self, mode, m, chunks, wait="segment"):

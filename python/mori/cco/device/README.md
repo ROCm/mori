@@ -9,9 +9,9 @@ device implementation (`ccoGda<P, Mode>` / `ccoSdma`) is reused unchanged.
 ```
 CCO_DEVICE_FUNCTIONS (one scalar ABI table)
   ├─ FlyDSL: cco.DevComm(h).gda(0).put(...)
-  │    └─ link_extern(ffi(...), cov6 bitcode)
+  │    └─ link_extern(ffi(...), bitcode) + NIC parameters
   └─ Triton: mori.ir.triton.cco.gda_put_iw_inc(...)
-       └─ core.extern_elementwise(..., cov5 bitcode)
+       └─ core.extern_elementwise(..., bitcode) + NIC parameters
             └─ llvm.call @cco_gda_put__iw__inc
                  └─ ccoGda<P, Mode>::put<...>() / ccoSdma::put<...>()
 ```
@@ -30,9 +30,9 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
 | `_ffi` factory + `cco_struct` (handle keeps methods across `if`/`for`) | `flydsl/_internal.py` |
 | Buffer load/store with a cache policy that holds on every FlyDSL version | `flydsl/buffer.py` |
 | u32 signal-slot accessors (peer flags, rank-private epochs) | `flydsl/signals.py` |
-| How the `.bc` is located at runtime | `python/mori/cco/device/bitcode.py` (`find_cco_bitcode`) |
-| How the `.bc` is built (JIT, per arch+NIC+cov) | `bitcode.py::_jit_compile` (reuses `mori.jit`) |
-| How to prebuild the `.bc` manually | `tools/build_cco_bitcode.sh` |
+| How the `.bc` and its NIC parameters are located | `python/mori/cco/device/bitcode.py` (`find_cco_link_libs`) |
+| How the `.bc` is built (one per arch) | `bitcode.py::build_cco_bitcode`, on first use or ahead of time |
+| How to build the `.bc` ahead of time | `python -m mori.cco.device.aot --arch ...` (from a checkout: `tools/build_cco_bitcode.sh`) |
 | Runnable examples | `examples/cco/python/03..06_flydsl_*` |
 
 ## Key design points
@@ -46,10 +46,10 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
   (`cco_gda_put__iw__inc__deferred` = indep warp + signal-inc on a DEFERRED
   handle). These are compile-time constants (Python enums), so `handles.py`
   picks the symbol by name at trace time and the kernel emits **one direct call
-  to one instantiation**. The team rides in a constant `GdaFlags` word that
-  folds once the wrapper is inlined. Passing a runtime DSL value for any
-  axis is a `TypeError` (it can't select a symbol). `always_inline` (`CCO_DEV`)
-  then inlines the thin forwarder into the kernel.
+  to one instantiation**. The team, and put_value's width, ride in a constant
+  `GdaFlags` word that folds once the wrapper is inlined. Passing a runtime DSL
+  value for any axis is a `TypeError` (it can't select a symbol).
+  `always_inline` (`CCO_DEV`) then inlines the thin forwarder into the kernel.
 - **ThreadMode is selectable** (`ThreadMode.INDEPENDENT` / `AGGREGATE`); the
   data path carries it as part of its `(ThreadMode,Coop)` tag (`it/iw/ib/at`).
   `AGGREGATE` is only valid with `CoopScope.THREAD` (cco coalesces the warp's
@@ -57,8 +57,11 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
 - **Concrete status returns.** Side-effect wrappers return `int32` status 0.
   FlyDSL ignores it; Triton needs a concrete element return type for
   `extern_elementwise`, especially when an argument is a block value.
-- **Provider fixed at build time** via `CCO_GDA_BUILD_PROVIDER` (NIC macro) — one
-  `ccoGda<P, Mode>` per NIC, same as the C++ kernels / shmem bitcode.
+- **Provider and CCQE are link-time parameters.** The bitcode builds
+  `ccoGda<P, Mode>` for every provider and leaves two constants undefined
+  (`__mori_cco_gda_provider`, `__mori_ionic_ccqe`). A `nic_<name>.ll` linked
+  after the bitcode defines them, and the kernel compiler folds the wrappers to
+  that provider. One bitcode per GPU arch therefore serves every NIC.
 - **OO handles** (`DevComm/Window/Gda`) are method-carrying `fx.struct`s
   (`cco_struct`): build once, reuse across control flow. `Gda.ctx` and
   `Gda.doorbell` are `Constexpr` so the handle carries a single IR value; an op
@@ -74,7 +77,20 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
   `gda.put / put_value / get / signal / wait_signal / flush / flush_peer /
   flush_async / wait`. `team` (`Team.WORLD`, or `Team.GDA` for a peer numbered
   in the GDA team, i.e. the node index on a RAIL connection) rides in a
-  constant `GdaFlags` word.
+  constant `GdaFlags` word. `gda.rank` / `gda.n_ranks` are this rank's index in
+  that team and its size; `gda.world_peer(peer)` is a team peer's world rank.
+  - **Remote action** (`signal_op`) of put / put_value / signal: `INC` / `ADD`
+    add to the peer's signal slot `signal_id`, read there with `wait_signal` /
+    `read_signal`. `WINDOW_ADD` adds `signal_val` to the 8 bytes at `signal_off`
+    (8-byte aligned) in the peer's copy of `signal_win`, a window of the
+    caller's, which the peer polls itself. On a put it shares the put's
+    reservation and doorbell.
+  - **`put_value(..., value_bytes=n)`** writes the low `n` bytes (1 to 8,
+    default 8) of the value.
+  - **Counters** are local slots (`gda_counter_count` of them).
+    `gda.counter(id)` drains every GDA-team peer's QP on the context, as `flush`
+    does, then adds one to slot `id`; `wait_counter(id, least)` blocks until the
+    slot reaches `least`; `read_counter` / `reset_counter` read and zero it.
   - **Doorbell mode** belongs to the handle, `dc.gda(ctx,
     doorbell=GdaDoorbell.X)`, and is part of the symbol name. `IMMEDIATE`
     (default) posts ring for themselves. `DEFERRED` put / put_value / get post
@@ -99,8 +115,9 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
     warp.
 
   See examples 03/06.
-- **SDMA** (intra-node copy engine): `sdma.put / get` (window + offset) and
-  `put_ptr / get_ptr` (resolved addresses) mirror `ccoSdma`'s, with its template
+- **SDMA** (intra-node copy engine): `sdma.put / get` (window + offset),
+  `put_ptr / get_ptr` (resolved addresses) and their 2D forms `put2d / get2d`
+  and `put2d_ptr / get2d_ptr` mirror `ccoSdma`'s, with its template
   arguments as compile-time keywords (`coop`, `local_signal`, `remote_signal`,
   `aggregate` + `commit`, `signal_per_copy`, `same_queue`). A signal bumps
   `signal_slot(<sender lsa rank>, qid)` -- ours for `local_signal`, the peer's
@@ -114,13 +131,13 @@ then install MORI and the example runtime deps:
 
 ```bash
 pip install .                          # builds + co-locates all libmori_*.so
-pip install mpi4py "flydsl==0.4.0"     # mpi4py: bootstrap; flydsl: the device bindings
+pip install mpi4py "flydsl==0.5.5"     # mpi4py: bootstrap; flydsl: the device bindings
 ```
 
 After `pip install .` no `PYTHONPATH` / `LD_LIBRARY_PATH` / `MORI_CCO_BC` is
 needed — the libs are co-located in `site-packages/mori/` (RUNPATH `$ORIGIN`) and
-the device bitcode is JIT-compiled on first use (cached in `~/.mori/jit`, per
-arch+NIC+cov). The only run-time env var is the RDMA interface:
+the device bitcode is built on first use (cached in `~/.mori/jit`, per arch)
+unless it was built ahead of time. The only run-time env var is the RDMA interface:
 
 ```bash
 export MORI_SOCKET_IFNAME=<iface>      # e.g. enp159s0np0
@@ -130,10 +147,10 @@ mpirun -n 2 python examples/cco/python/03_flydsl_put/main.py
 
 See [`examples/cco/README.md`](https://github.com/ROCm/mori/blob/main/examples/cco/README.md) for the full
 run guide (Python + C++), including the two-node (`crossnode`) setup. To skip
-JIT, override with `MORI_CCO_BC=/path/to/libmori_cco_device.bc` or prebuild via
-`tools/build_cco_bitcode.sh`.
+the build on first use, run `python -m mori.cco.device.aot --arch <gfx...>` once
+(no GPU needed), or override with `MORI_CCO_BC=/path/to/libmori_cco_device.bc`.
 
-Triton uses code object version 5 and passes CCO state explicitly:
+Triton passes CCO state explicitly:
 
 ```python
 from mori.ir.triton import cco
@@ -165,13 +182,14 @@ torchrun --standalone --nproc_per_node=2 \
      GDA ops that take a peer). The wrapper is inlined, so a
      compile-time constant `flags` folds to one instantiation; the Python
      handles always pass one. Prefer this for an axis with many combinations.
-   SDMA wrappers go inside `#if BUILD_CCO_SDMA`. JIT re-compiles automatically —
-   the cache key includes `src/cco/device/` and the cco headers. A fusion hook
-   goes in `cco_fusion_hooks.hpp` instead, and is registered with its
-   parameter names (docs/fused-hooks.md, "Calling a hook").
+   SDMA wrappers go inside `#if BUILD_CCO_SDMA`; the bitcode is always built
+   with it on. JIT re-compiles automatically — the cache key includes
+   `src/cco/device/` and the cco headers. A fusion hook goes in
+   `cco_fusion_hooks.hpp` instead, and is registered with its parameter names
+   (docs/fused-hooks.md, "Calling a hook").
 2. Add the scalar signature once to `CCO_DEVICE_FUNCTIONS` in `ops.py`. Give an
-   SDMA op a `family` starting with `sdma_`: the bitcode tests use it to skip
-   the op when BUILD_CCO_SDMA is off (the `#if` above is what drops the symbol).
+   SDMA op a `family` starting with `sdma_`: tests that run a kernel use it to
+   skip the op when the host library was built without SDMA queues.
    Triton exports the entry and FlyDSL binds it (`_bindings.ALL`) automatically.
 3. Expose it as a method in both `flydsl/handles.py` and
    `mori/ir/triton/cco/handles.py`, with the keywords of the C++ template

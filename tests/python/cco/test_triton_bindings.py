@@ -29,7 +29,7 @@ import triton
 import triton.language as tl
 from triton.compiler.errors import CompilationError
 
-from mori.cco.device.bitcode import _sdma_enabled, find_cco_bitcode
+from mori.cco.device.bitcode import find_cco_bitcode
 from mori.cco.device.ops import (
     FUSION_ABI_VERSION,
     CCO_DEVICE_FUNCTIONS,
@@ -76,9 +76,6 @@ def sdma_runtime_flags_kernel(dev_comm, dst, src, flags):
 def test_sdma_constant_flags_fold_to_one_instantiation():
     # The handles pass SdmaFlags as a constant so the wrapper's dispatch over
     # every instantiation compiles away; a runtime `flags` keeps all of them.
-    if not _sdma_enabled():
-        pytest.skip("MORI was not built with BUILD_CCO_SDMA=ON")
-
     def instructions(kernel, *args):
         compiled = kernel.warmup(
             *args, grid=(1,), extern_libs=cco.get_extern_libs(), num_warps=1
@@ -226,7 +223,7 @@ def test_triton_gda_namespace_picks_its_doorbell_symbol(mode, op):
 def test_gda_doorbell_symbols_are_registered_per_mode():
     by_symbol = CCO_DEVICE_FUNCTIONS_BY_SYMBOL
     data = ("gda_put", "gda_put_value", "gda_get")
-    flush = ("gda_flush", "gda_flush_peer", "gda_flush_async")
+    flush = ("gda_flush", "gda_flush_peer", "gda_flush_async", "gda_counter")
     for name, meta in CCO_DEVICE_FUNCTIONS.items():
         if meta["family"] not in data + flush:
             continue
@@ -236,11 +233,13 @@ def test_gda_doorbell_symbols_are_registered_per_mode():
         for mode, tag in tags.items():
             moded = by_symbol[meta["symbol"] + tag][0]
             assert moded == name + tag[1:], (mode, moded)
-    assert not any(s.endswith("__deferred") for s in by_symbol if "flush" in s)
+    assert not any(
+        s.endswith("__deferred") for s in by_symbol if "flush" in s or "counter" in s
+    )
 
 
 def test_all_cco_device_symbols_are_exported_to_triton():
-    assert len(CCO_DEVICE_FUNCTIONS) == 193
+    assert len(CCO_DEVICE_FUNCTIONS) == 238
     assert set(CCO_DEVICE_FUNCTIONS).issubset(cco.__all__)
     for name in CCO_DEVICE_FUNCTIONS:
         assert callable(getattr(cco, name))
@@ -323,16 +322,15 @@ def test_cov5_bitcode_contains_every_enabled_wrapper_symbol():
         text=True,
     )
     defined = {line.split()[0] for line in result.stdout.splitlines() if line}
-    expected = {
-        meta["symbol"]
-        for meta in CCO_DEVICE_FUNCTIONS.values()
-        if _sdma_enabled() or not meta["family"].startswith("sdma_")
-    }
+    # Every wrapper, SDMA included: the bitcode carries them whatever the host
+    # library was built with.
+    expected = {meta["symbol"] for meta in CCO_DEVICE_FUNCTIONS.values()}
     assert expected <= defined
     # And the other way: a wrapper nobody registered is unreachable from
     # FlyDSL and Triton, so it must not ship silently. The fusion hooks' ABI
     # marker is the exception: the bindings read its name, nothing calls it.
-    marker = {f"cco_fusion_abi_v{FUSION_ABI_VERSION}"} if _sdma_enabled() else set()
+    # The bitcode is always built with SDMA, so it always has the hooks.
+    marker = {f"cco_fusion_abi_v{FUSION_ABI_VERSION}"}
     assert marker <= defined
     unregistered = {symbol for symbol in defined if symbol.startswith("cco_")} - {
         meta["symbol"] for meta in CCO_DEVICE_FUNCTIONS.values()
@@ -370,7 +368,6 @@ def test_cov5_bitcode_signatures_match_the_declared_abi():
     expected = {
         symbol: (llvm_type[meta["ret"]], [llvm_type[arg] for arg in meta["args"]])
         for symbol, (_, meta) in CCO_DEVICE_FUNCTIONS_BY_SYMBOL.items()
-        if _sdma_enabled() or not meta["family"].startswith("sdma_")
     }
 
     assert expected.keys() <= definitions.keys()
@@ -394,7 +391,9 @@ def test_flydsl_and_triton_share_the_same_scalar_abi():
         assert extern._ret == meta["ret"]
 
 
-def test_flydsl_gda_doorbell_picks_symbols(monkeypatch):
+@pytest.fixture
+def fake_gda(monkeypatch):
+    """Gda's methods on plain attributes, recording every extern call; no trace."""
     pytest.importorskip("flydsl")
     from mori.cco.device.flydsl import _internal, handles
 
@@ -405,17 +404,24 @@ def test_flydsl_gda_doorbell_picks_symbols(monkeypatch):
         lambda self, *args: called.append((self._symbol, args)) or 0,
     )
 
-    class FakeGda:  # Gda's methods on plain attributes; no trace needed
+    class FakeGda:
         dev_comm, ctx = 1, 0
 
         def __init__(self, doorbell):
             self.doorbell = doorbell
 
-    for name in ("_ctx", "_db", "put", "put_value", "get", "signal"):
-        setattr(FakeGda, name, getattr(handles.Gda, name))
-    for name in ("flush", "flush_peer", "flush_async"):
-        setattr(FakeGda, name, getattr(handles.Gda, name))
+    for name, member in vars(handles.Gda).items():
+        if not name.startswith("__") and (
+            callable(member) or isinstance(member, property)
+        ):
+            setattr(FakeGda, name, member)
+    return FakeGda, called
 
+
+def test_flydsl_gda_doorbell_picks_symbols(fake_gda):
+    from mori.cco.device.flydsl import handles
+
+    FakeGda, called = fake_gda
     team = handles.Team.GDA
     for mode, tag in GDA_DOORBELL_TAG.items():
         called.clear()
@@ -446,35 +452,107 @@ def test_flydsl_gda_doorbell_picks_symbols(monkeypatch):
         handles.DevComm.gda(None, 0, doorbell=3)
 
 
-def test_cco_bitcode_cache_key_follows_ccqe(monkeypatch, tmp_path):
-    """-DIONIC_CCQE changes the bitcode, so each mode gets its own cache dir."""
-    from types import SimpleNamespace
+def test_flydsl_gda_window_add_counters_width_and_team(fake_gda):
+    from mori.cco.device.flydsl import handles
 
-    import mori.jit.cache as jit_cache
-    import mori.jit.config as jit_config
-    import mori.jit.core as jit_core
+    FakeGda, called = fake_gda
+    wadd, warp = handles.SignalOp.WINDOW_ADD, handles.CoopScope.WARP
+    gda = FakeGda(GdaDoorbell.DEFERRED)
+    gda.put(
+        1, 10, 0, 11, 0, 64, signal_op=wadd, signal_win=12, signal_off=8, signal_val=3
+    )
+    gda.put_value(1, 10, 0, 7, signal_op=wadd, signal_win=12, signal_off=16, coop=warp)
+    gda.signal(1, signal_op=wadd, signal_win=12, signal_off=24, signal_val=5, coop=warp)
+    assert called == [
+        ("cco_gda_put__it__wadd__deferred", (1, 0, 1, 10, 0, 11, 0, 64, 12, 8, 3, 0)),
+        ("cco_gda_put_value__iw__wadd__deferred", (1, 0, 1, 10, 0, 7, 12, 16, 0, 0)),
+        ("cco_gda_signal__warp__wadd", (1, 0, 1, 12, 24, 5, 0)),
+    ]
+    with pytest.raises(ValueError, match="requires signal_win"):
+        gda.put(1, 10, 0, 11, 0, 64, signal_op=wadd)
+    with pytest.raises(ValueError, match="8-byte aligned"):
+        gda.put(1, 10, 0, 11, 0, 64, signal_op=wadd, signal_win=12, signal_off=4)
+    with pytest.raises(ValueError, match="WINDOW_ADD only"):
+        gda.put(1, 10, 0, 11, 0, 64, signal_op=handles.SignalOp.INC, signal_win=12)
+
+    # put_value's width rides in the flags word, next to the team; 8 is 0.
+    called.clear()
+    for width in (1, 2, 4, 8):
+        gda.put_value(1, 10, 0, 7, value_bytes=width, team=handles.Team.GDA)
+    assert [args[-1] for _, args in called] == [
+        GdaFlags.TEAM_GDA | (width % 8) << GdaFlags.VALUE_BYTES_SHIFT
+        for width in (1, 2, 4, 8)
+    ]
+    for width in (0, 9, True):
+        with pytest.raises(ValueError, match="value_bytes must be 1 to 8"):
+            gda.put_value(1, 10, 0, 7, value_bytes=width)
+
+    # counter() flushes, so its symbol follows the flush doorbell tag.
+    for mode, tag in GDA_FLUSH_DOORBELL_TAG.items():
+        called.clear()
+        gda = FakeGda(mode)
+        gda.counter(3)
+        gda.counter(3, coop=handles.CoopScope.BLOCK, ctx=2)
+        assert called == [
+            (f"cco_gda_counter__warp{tag}", (1, 0, 3)),
+            (f"cco_gda_counter__block{tag}", (1, 2, 3)),
+        ]
+    with pytest.raises(ValueError, match="counter\\(\\) needs coop"):
+        gda.counter(3, coop=handles.CoopScope.THREAD)
+
+    called.clear()
+    gda.wait_counter(3, 2, coop=warp)
+    gda.read_counter(3)
+    gda.reset_counter(3)
+    _ = gda.rank, gda.n_ranks
+    gda.world_peer(1)
+    gda.world_peer(1, team=handles.Team.WORLD)
+    assert called == [
+        ("cco_gda_wait_counter__warp", (1, 0, 3, 2, 56)),
+        ("cco_gda_read_counter", (1, 0, 3, 56)),
+        ("cco_gda_reset_counter", (1, 0, 3)),
+        ("cco_gda_rank", (1,)),
+        ("cco_gda_n_ranks", (1,)),
+        ("cco_gda_world_peer", (1, 1, GdaFlags.TEAM_GDA)),
+        ("cco_gda_world_peer", (1, 1, 0)),
+    ]
+
+
+def test_cco_bitcode_is_shared_and_the_nic_picks_the_parameters(monkeypatch, tmp_path):
+    """One bitcode for every NIC and CCQE mode; that only selects the module linked after it."""
     from mori.cco.device import bitcode
 
-    repo = Path(__file__).resolve().parents[3]
-    monkeypatch.setattr(jit_config, "get_mori_source_root", lambda: repo)
-    monkeypatch.setattr(
-        jit_config, "detect_build_config", lambda: SimpleNamespace(arch="gfx950")
-    )
-    monkeypatch.setattr(jit_config, "detect_nic_type", lambda: "ionic")
-    monkeypatch.setattr(bitcode, "_sdma_enabled", lambda: False)
-    keys = []
+    for name in bitcode._NIC_PARAMS:
+        (tmp_path / f"nic_{name}.ll").write_text("")
+    bc = tmp_path / bitcode._BC_FILENAME
+    bc.write_bytes(b"")
+    monkeypatch.setenv("MORI_CCO_BC", str(bc))
+    libs = []
+    for nic in ("ionic_ccqe", "ionic", "bnxt"):
+        monkeypatch.setenv("MORI_CCO_NIC", nic)
+        libs.append(bitcode.find_cco_link_libs())
+    assert {pair[0] for pair in libs} == {str(bc)}
+    # Triton links a library only for a called function whose name contains the
+    # key: the parameters only for a kernel that calls a GDA wrapper.
+    assert list(cco.get_extern_libs()) == ["cco", "cco_gda_"]
+    assert [Path(pair[1]).name for pair in libs] == [
+        "nic_ionic_ccqe.ll",
+        "nic_ionic.ll",
+        "nic_bnxt.ll",
+    ]
 
-    def fake_cache_dir(arch, paths, nic, profiler=False, *, cov=None, ccqe=False):
-        keys.append(ccqe)
-        cache_dir = tmp_path / f"{arch}_{nic}_cov{cov}_ccqe{int(ccqe)}"
-        cache_dir.mkdir(exist_ok=True)
-        (cache_dir / bitcode._BC_FILENAME).write_bytes(b"")  # cached: nothing compiles
-        return cache_dir
 
-    monkeypatch.setattr(jit_cache, "get_cache_dir", fake_cache_dir)
-    paths = []
-    for ccqe in (True, False):
-        monkeypatch.setattr(jit_core, "is_ccqe_enabled", lambda on=ccqe: on)
-        paths.append(bitcode._jit_compile(6))
-    assert keys == [True, False]
-    assert None not in paths and paths[0] != paths[1]
+def test_extern_libs_are_those_of_the_arch_the_caller_names(monkeypatch):
+    from mori.ir.triton.cco import runtime
+
+    asked = []
+
+    def find(arch=None):
+        asked.append(arch)
+        return ["/bc", "/nic_mlx5.ll"]
+
+    monkeypatch.setattr(runtime, "find_cco_link_libs", find)
+    # Triton compiling for another arch than mori detects: the caller names it.
+    assert cco.get_extern_libs("gfx942") == {"cco": "/bc", "cco_gda_": "/nic_mlx5.ll"}
+    cco.get_extern_libs()
+    assert asked == ["gfx942", None]
