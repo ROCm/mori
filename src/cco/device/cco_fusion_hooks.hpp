@@ -166,11 +166,12 @@ __device__ __attribute__((always_inline)) inline uint32_t FusionCount(uint32_t* 
       return __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
   }
 }
-// A timeline stamp: the 100 MHz s_memrealtime clock, stored (volatile) at u64
+// A timeline stamp: the 100 MHz steady clock (s_memrealtime on gfx9; the builtin also
+// compiles for gfx1250, which the bitcode is built for too), stored (volatile) at u64
 // slot `slot` of the stamp region at `base` (gemm_a2a's timeline.stamp).
 __device__ __attribute__((always_inline)) inline void FusionStamp(uint64_t base, int slot) {
   *reinterpret_cast<volatile uint64_t*>(base + static_cast<uint64_t>(slot) * 8) =
-      __builtin_amdgcn_s_memrealtime();
+      __builtin_readsteadycounter();
 }
 }  // namespace
 
