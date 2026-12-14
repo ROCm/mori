@@ -30,6 +30,9 @@ target_link_libraries(mori_cco PRIVATE
 target_link_options(mori_cco PRIVATE LINKER:--exclude-libs,ALL)
 
 target_link_libraries(mori_cco PUBLIC mori_logging hip::host)
+if(BUILD_METRICS)
+  target_link_libraries(mori_cco PUBLIC mori_metrics)
+endif()
 
 # ccoProxy host engine (gfx942/gfx950 only); MORI_CCO_PROXY marks it built in.
 # Without it, cco_proxy_engine_stub.cpp provides the entry points.
