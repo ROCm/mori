@@ -134,7 +134,9 @@ nic_mount_flags() {
             local compat="${MORI_CI_IONIC_COMPAT_DIR:-}"
             if [[ -n "$compat" ]]; then
                 local libdir=/usr/lib/x86_64-linux-gnu
+                # mori dlopens the direct-verbs library as exactly libionic.so.
                 flags+=(-v "$compat/libionic.so.1:$libdir/libionic.so.1:ro")
+                flags+=(-v "$compat/libionic.so.1:$libdir/libionic.so:ro")
                 flags+=(-v "$compat/libionic.so.1:$libdir/libibverbs/libionic-rdmav34.so:ro")
                 if [[ -f "$compat/libionic_glibc.so" ]]; then
                     flags+=(-v "$compat/libionic_glibc.so:$libdir/libionic_glibc.so:ro")
