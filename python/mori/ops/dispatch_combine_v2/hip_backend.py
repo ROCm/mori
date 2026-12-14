@@ -64,6 +64,7 @@ import collections
 import dataclasses
 import functools
 import logging
+import math
 import os
 import re
 from typing import NamedTuple
@@ -466,10 +467,28 @@ class _V2SdmaRules(NamedTuple):
     small_max: int  # the small dispatch up to this hint; 0: none
 
 
+# The streamed combine wins once a link carries this many reply bytes per round at
+# 8 ranks; with fewer peers each link gets more of the device's copy bandwidth, so
+# it scales by sqrt(7 / peers).
+_V2SDMA_STREAM_LINK_BYTES = 13.5e6
+
+
+def _v2sdma_stream_min(cfg) -> int:
+    """The hint from which the streamed combine wins: a token sends a peer its
+    reply when one of its top-k experts is there."""
+    epr, experts = cfg.num_experts_per_rank, cfg.world_size * cfg.num_experts_per_rank
+    miss = 1.0
+    for i in range(cfg.num_experts_per_token):
+        miss *= max(experts - epr - i, 0) / (experts - i)
+    link = (1 - miss) * cfg.hidden_dim * cfg.combine_elem_size
+    peers = max(cfg.world_size - 1, 1)
+    return math.ceil(_V2SDMA_STREAM_LINK_BYTES * math.sqrt(7 / peers) / link)
+
+
 # Each threshold's env override and rule (the config to its value); the env wins.
 _V2SDMA_RULES = {
-    "dual_min": ("MORI_V2_SDMA_DUAL_MIN", lambda cfg: 2048),
-    "stream_min": ("MORI_V2_SDMA_STREAM_MIN", lambda cfg: 2048),
+    "dual_min": ("MORI_V2_SDMA_DUAL_MIN", lambda cfg: 1536),
+    "stream_min": ("MORI_V2_SDMA_STREAM_MIN", _v2sdma_stream_min),
     "small_max": ("MORI_V2_SDMA_SMALL_MAX", lambda cfg: 16),
 }
 # Compile-time knobs the host sets per plan (the dispatch's queue count) or that are

@@ -66,7 +66,7 @@
 #define MORI_V2SDMA_DUAL MORI_V2SDMA_TWO_ENGINES  // dispatch: runs r % 16 < DUAL_B on q ^ 1
 #endif
 #ifndef MORI_V2SDMA_DUAL_MIN
-#define MORI_V2SDMA_DUAL_MIN 2048
+#define MORI_V2SDMA_DUAL_MIN 1536
 #endif
 #ifndef MORI_V2SDMA_DUAL_B
 #define MORI_V2SDMA_DUAL_B 6

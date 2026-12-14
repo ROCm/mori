@@ -240,9 +240,15 @@ combine sends each peer's replies on one queue.
        ``max_num_inp_token_across_ranks`` of ``MORI_V2_SDMA_STREAM_MIN`` and
        ``pair`` below it. Every rank must use the same value.
    * - ``MORI_V2_SDMA_STREAM_MIN``
-     - ``2048``. Every rank must use the same value.
+     - By the config: the hint at which each link carries about 13.5 MB of replies
+       at 8 ranks (13.5 MB × sqrt(7 / (ranks − 1)) at other sizes). A token sends a
+       peer its reply when one of its ``num_experts_per_token`` experts is there,
+       so a link carries hint × P(hit) × ``hidden_dim`` × the combine element size.
+       For example 1423 for DeepSeek-R1 (hidden 7168, top-8 of 256 experts) and
+       2630 for hidden 6144, top-4 of 128 experts at 8 ranks. Every rank must use
+       the same value.
    * - ``MORI_V2_SDMA_DUAL_MIN``
-     - ``2048``. gfx950: rounds with a ``max_num_inp_token_across_ranks`` from this
+     - ``1536``. gfx950: rounds with a ``max_num_inp_token_across_ranks`` from this
        value run the dispatch on two queues per peer; a value above
        ``max_num_inp_token_per_rank`` keeps every round on one. Every rank must use
        the same value.

@@ -739,7 +739,7 @@ def run_two_streams_shared_queue(d, comm_a, comm_b, rounds, m=64, hint=None, n_m
     """Two ops on the shared SDMA queues (no v2_sdma_own_queue), each on its own
     stream, issued back to back with no host sync: their kernels run at the same time
     and post to the same queues, which the commit chain keeps apart. `hint`
-    (max_num_inp_token_across_ranks) of MORI_V2_SDMA_DUAL_MIN (2048) or more with few
+    (max_num_inp_token_across_ranks) of MORI_V2_SDMA_DUAL_MIN (1536) or more with few
     tokens (`n_max`) gives two-queue rounds (gfx950) whose passes leave one queue
     without runs."""
     hidden, topk, epr = 4096, 6, 16
@@ -1296,14 +1296,15 @@ def run_refused(d, comm):
 def run_hints(d, comm):
     """One op, rounds whose hint crosses every threshold both ways: the small dispatch
     (MORI_V2_SDMA_SMALL_MAX, 16), one and (gfx950) two copy queues per link
-    (MORI_V2_SDMA_DUAL_MIN, 2048), the pair and the streamed combine
-    (MORI_V2_SDMA_STREAM_MIN, 2048, under the default auto), and the epoch moved by
-    65534 after the first streamed round, so the next streamed round's 16-bit progress
-    tag equals it. One rank has no tokens. Some rounds are replayed with a hint on the
-    other side of 2048: a replay picks its dispatch and combine by its own hint."""
+    (MORI_V2_SDMA_DUAL_MIN, 1536), the pair and the streamed combine
+    (MORI_V2_SDMA_STREAM_MIN, 1423 for this shape at 8 ranks, under the default
+    auto), and the epoch moved by 65534 after the first streamed round, so the next
+    streamed round's 16-bit progress tag equals it. One rank has no tokens. Some
+    rounds are replayed with a hint on the other side of a threshold: a replay picks
+    its dispatch and combine by its own hint."""
     rank, world = d.rank, d.world
     dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
-    hidden, topk, epr, m = 2048, 8, 8, 2304
+    hidden, topk, epr, m = 7168, 8, 32, 2560
     failures = 0
     with EpDispatchCombineOp(_cfg(d, hidden, topk, epr, m), comm) as op:
         # REQUIRE_PAIRED=1: the two-queue rounds must run on two engines here.
@@ -1316,17 +1317,23 @@ def run_hints(d, comm):
                 flush=True,
             )
             failures += 1
+        dual, stream = op._v2sdma_thresholds.dual_min, op._v2sdma_thresholds.stream_min
+        if max(dual, stream) >= m:
+            print(f"[rank {rank}] hints: thresholds {dual}, {stream} not below {m}")
+            failures += 1
         # (hint, epoch bump, the replay's hint or None)
         for r, (hint, bump, again) in enumerate(
             (
                 (m, 65534, None),
                 (64, 0, None),
-                (2048, 0, 2047),
-                (2047, 0, 2048),
+                (dual, 0, dual - 1),
+                (dual - 1, 0, dual),
+                (stream, 0, stream - 1),
+                (stream - 1, 0, stream),
                 (16, 0, None),
                 (m, 0, 64),
                 (600, 0, m),
-                (2048, 0, 16),
+                (dual, 0, 16),
                 (m, 0, None),
             )
         ):
@@ -1684,7 +1691,7 @@ def main():
     failures += _own_comm(d, cfg(2048, 8, 8, 32), lambda c: run_refused(d, c))
     failures += _own_comm(d, cfg(2048, 8, 8, 32), lambda c: run_call_order(d, c))
     failures += _own_comm(d, cfg(2048, 8, 8, 64), lambda c: run_hint_mismatch(d, c))
-    failures += _own_comm(d, cfg(2048, 8, 8, 2304), lambda c: run_hints(d, c))
+    failures += _own_comm(d, cfg(7168, 8, 32, 2560), lambda c: run_hints(d, c))
     failures += _own_comm(
         d, cfg(2048, 8, 8, 256, fp8=True), lambda c: run_fold_replay(d, c)
     )

@@ -552,8 +552,34 @@ class V2SdmaOptionsTest(unittest.TestCase):
         rules = self.rules({})
         self.assertIsInstance(rules, tuple)
         self.assertEqual(
-            rules._asdict(), dict(dual_min=2048, stream_min=2048, small_max=16)
+            rules._asdict(), dict(dual_min=1536, stream_min=1423, small_max=16)
         )
+        # The streamed combine from about 13.5 MB of replies per link at 8 ranks.
+        for shape, want in (
+            (
+                dict(hidden_dim=7168, num_experts_per_rank=48, num_experts_per_token=6),
+                1701,
+            ),
+            (
+                dict(
+                    hidden_dim=3584, num_experts_per_rank=112, num_experts_per_token=16
+                ),
+                2131,
+            ),
+            (dict(hidden_dim=4096, num_experts_per_rank=16), 2470),
+            (
+                dict(hidden_dim=6144, num_experts_per_rank=16, num_experts_per_token=4),
+                2630,
+            ),
+            # 4 ranks: each link carries sqrt(7 / 3) times more.
+            (dict(world_size=4, hidden_dim=6144, num_experts_per_token=4), 2438),
+            # An fp32 combine sends twice the bytes.
+            (dict(combine_data_type=torch.float32), 712),
+            # Every token hits every peer.
+            (dict(world_size=2, num_experts_per_rank=1, num_experts_per_token=2), 2492),
+        ):
+            with self.subTest(**{k: str(v) for k, v in shape.items()}):
+                self.assertEqual(self.rules({}, **shape).stream_min, want)
         # The defaults do not follow the capacity.
         self.assertEqual(self.rules({}, max_num_inp_token_per_rank=65534), rules)
         env = {
@@ -657,7 +683,7 @@ class V2SdmaBuildTest(unittest.TestCase):
         self.assertEqual(set(_passes(op)), set(V2SDMA_PASSES))
         self.assertEqual(_passes(op)["combine_recv"], 5)
         self.assertEqual(
-            (op._v2sdma_combine, op._v2sdma_thresholds.stream_min), ("auto", 2048)
+            (op._v2sdma_combine, op._v2sdma_thresholds.stream_min), ("auto", 1423)
         )
         op, _, _ = _build({"MORI_V2_SDMA_STREAM_MIN": "100"})
         self.assertEqual(op._v2sdma_thresholds.stream_min, 100)
@@ -666,10 +692,10 @@ class V2SdmaBuildTest(unittest.TestCase):
         one = {"dispatch": 2, "dispatch_small": 1}
         two = {"dispatch": 2, "dispatch_small": 1, "dispatch_dual": 2}
         for arch, env, m, want in (
-            # The hint is at most the capacity: no round reaches 2048 here.
+            # The hint is at most the capacity: no round reaches 1536 here.
             ("gfx950", {}, 128, one),
-            ("gfx950", {}, 2047, one),
-            ("gfx950", {}, 2048, two),
+            ("gfx950", {}, 1535, one),
+            ("gfx950", {}, 1536, two),
             ("gfx950", {"MORI_V2_SDMA_DUAL_MIN": "128"}, 128, two),
             ("gfx950", {"MORI_V2_SDMA_DUAL_MIN": "129"}, 128, one),
             # From hint 0 the two-queue plan takes every round.
@@ -839,7 +865,7 @@ class V2SdmaBuildTest(unittest.TestCase):
         text = "\n".join(cm.output)
         self.assertIn(
             "v2_sdma: dispatch small to hint 16, two queues never; combine=auto "
-            "(streamed from hint 2048), receive grid T<=8:8, T<=16:16, T<=32:32, "
+            "(streamed from hint 1423), receive grid T<=8:8, T<=16:16, T<=32:32, "
             "T<=128:64, T<=any:128, stream grid 64",
             text,
         )
@@ -877,7 +903,7 @@ class V2SdmaBuildTest(unittest.TestCase):
             dict(
                 MORI_V2_SDMA_COMBINE="auto",
                 MORI_V2_SDMA_DUAL_MIN=1024,
-                MORI_V2_SDMA_STREAM_MIN=2048,
+                MORI_V2_SDMA_STREAM_MIN=1423,
                 MORI_V2_SDMA_SMALL_MAX=16,
                 MORI_JIT_EXTRA_FLAGS="-DFOO=1 -O3",
                 refused=(),
@@ -1222,15 +1248,15 @@ class V2SdmaLaunchTest(unittest.TestCase):
 
     def test_two_queue_dispatch_takes_rounds_from_its_hint(self):
         op, ks, log = _ready(max_num_inp_token_per_rank=4096, hidden_dim=256)
-        self.assertEqual(op._v2sdma_thresholds.dual_min, 2048)
+        self.assertEqual(op._v2sdma_thresholds.dual_min, 1536)
         # Up across the threshold and back down, fresh rounds and replays alike.
         for hint, want in (
             (16, "dispatch_small"),
-            (2047, "dispatch"),
-            (2048, "dispatch_dual"),
+            (1535, "dispatch"),
+            (1536, "dispatch_dual"),
             (4096, "dispatch_dual"),
-            (2047, "dispatch"),
-            (2048, "dispatch_dual"),
+            (1535, "dispatch"),
+            (1536, "dispatch_dual"),
             (1, "dispatch_small"),
         ):
             with self.subTest(hint=hint):
@@ -1241,8 +1267,8 @@ class V2SdmaLaunchTest(unittest.TestCase):
                 self.assertEqual(log[0][3]["segStride"], hint)
         # A replay picks by its own hint, not its fresh round's.
         for fresh, again, want in (
-            (2048, 2047, "dispatch/replay"),
-            (2047, 2048, "dispatch_dual/replay"),
+            (1536, 1535, "dispatch/replay"),
+            (1535, 1536, "dispatch_dual/replay"),
             (4096, 1, "dispatch/replay"),
             (16, 4096, "dispatch_dual/replay"),
         ):
@@ -1270,7 +1296,7 @@ class V2SdmaLaunchTest(unittest.TestCase):
             arch="gfx942",
             max_num_inp_token_per_rank=4096,
         )
-        for hint in (1, 2048, 4096):
+        for hint in (1, 1536, 4096):
             log.clear()
             op._v2sdma_hint = hint
             self.dispatch(op, ks)
@@ -1406,9 +1432,11 @@ class V2SdmaLaunchTest(unittest.TestCase):
                 op._set_segment_stride(None, 1, peak)
                 self.combine(op, ks, n=1)
                 self.assertEqual(_names(log), want)
-        # The default threshold; no hint is the capacity.
+        # A 256-wide token's threshold (38365) is above this op's capacity (4096):
+        # every hint, and no hint (the capacity), takes the pair.
         op, ks, log = _ready(max_num_inp_token_per_rank=4096, hidden_dim=256)
-        for peak, want in ((2047, _PAIR), (2048, _STREAM64), (None, _STREAM64)):
+        self.assertEqual(op._v2sdma_thresholds.stream_min, 39840)
+        for peak, want in ((2048, _PAIR), (4096, _PAIR), (None, _PAIR)):
             with self.subTest(peak=peak):
                 log.clear()
                 op._set_segment_stride(None, 1, peak)
