@@ -452,6 +452,8 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
       out.page_size = cfg_.page_size;
       out.pending_ttl_ms = static_cast<uint64_t>(cfg_.pending_ttl.count());
       out.file_ref = TransferRef::File(loc.fd, loc.value_offset, loc.readable_size);
+      // With verify_crc off the tier writes no CRC, so the writer computes none.
+      out.wants_crc = cfg_.ssd.ssd.verify_crc;
       continue;
     }
 

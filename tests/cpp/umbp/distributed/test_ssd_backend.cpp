@@ -118,6 +118,7 @@ class SsdBackendTest : public ::testing::Test {
     cfg.ssd.ssd.storage_dir = dir_.string();
     cfg.ssd.ssd.capacity_bytes = ssd_capacity;
     cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;  // avoid io_uring container flakiness
+    cfg.ssd.ssd.verify_crc = verify_crc_;
 
     auto owned = std::make_unique<SsdBackend>(std::move(cfg));
     backend_ = std::move(owned);
@@ -181,6 +182,7 @@ class SsdBackendTest : public ::testing::Test {
   }
 
   fs::path dir_;
+  bool verify_crc_ = true;  // ssd.verify_crc of the next Start()
   LocalOnlyRegistrar registrar_;
   CompositeTransferEngine engine_;
   std::unique_ptr<SsdBackend> backend_;
@@ -341,6 +343,19 @@ TEST_F(SsdInPlaceCrcTest, AMoveIntoTheFileStoresTheCrcOfItsSource) {
   ASSERT_NO_FATAL_FAILURE(MoveIntoTheFile(payload, &header));
   EXPECT_EQ(header.flags & segment::kFlagNoCrc, 0);
   EXPECT_EQ(header.crc32, segment::ComputeRecordCrc32("k", payload.data(), payload.size()));
+  std::vector<char> out;
+  ASSERT_TRUE(Get(ssd_, "k", &out));
+  EXPECT_EQ(out, payload);
+}
+
+// With verify_crc off the move computes no CRC, as a staged write computes
+// none.  UMBP_SSD_VERIFY_CRC=0 then turns off every SSD CRC.
+TEST_F(SsdInPlaceCrcTest, AMoveIntoTheFileStoresNoCrcWithVerifyCrcOff) {
+  verify_crc_ = false;
+  const auto payload = Payload(10000, 3);
+  segment::RecordHeader header;
+  ASSERT_NO_FATAL_FAILURE(MoveIntoTheFile(payload, &header));
+  EXPECT_NE(header.flags & segment::kFlagNoCrc, 0);
   std::vector<char> out;
   ASSERT_TRUE(Get(ssd_, "k", &out));
   EXPECT_EQ(out, payload);

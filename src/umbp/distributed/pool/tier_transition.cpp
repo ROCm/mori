@@ -153,7 +153,9 @@ TierTransitionResult TierTransitionExecutor::Execute(
       }
       result.bytes_read += resolved.size;
       CommitRequest commit{allocation.slot_id, key};
-      if (allocation.file_ref.IsFile()) commit.crc32 = HostSourceCrc(key, transfers);
+      if (allocation.file_ref.IsFile() && allocation.wants_crc) {
+        commit.crc32 = HostSourceCrc(key, transfers);
+      }
       auto committed = target->BatchCommit({commit});
       if (committed.empty() || !committed.front().success) {
         target->BatchAbort({allocation.slot_id});
