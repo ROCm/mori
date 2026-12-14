@@ -52,6 +52,7 @@
 
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/peer/backend/mock_backend.h"
+#include "umbp/distributed/peer/batch_resolve_codec.h"
 #include "umbp/distributed/peer/peer_service.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp_peer.grpc.pb.h"
@@ -686,9 +687,46 @@ class StampingMockBackend final : public MockBackend {
     auto out = MockBackend::BatchCommit(entries);
     std::lock_guard<std::mutex> lock(gen_mutex_);
     for (size_t i = 0; i < entries.size() && i < out.size(); ++i) {
-      if (out[i].success) generations_[entries[i].key] = NextCopyGeneration();
+      if (!out[i].success) continue;
+      generations_[entries[i].key] = NextCopyGeneration();
+      if (entries[i].expected_checksum) checksums_[entries[i].key] = *entries[i].expected_checksum;
     }
     return out;
+  }
+
+  // A copy marked corrupt fails its check and is withdrawn; any other copy
+  // with a checksum passes.
+  std::vector<CopyCheck> VerifyCopies(const std::vector<std::string>& keys,
+                                      const std::vector<uint64_t>& generations) override {
+    const auto held = BatchStillHolds(keys, generations);
+    std::vector<CopyCheck> out(keys.size(), CopyCheck::kGone);
+    std::vector<std::string> withdraw;
+    {
+      std::lock_guard<std::mutex> lock(gen_mutex_);
+      for (size_t i = 0; i < keys.size(); ++i) {
+        verified_.push_back(keys[i]);
+        if (!held[i] || generations_.count(keys[i]) == 0) continue;
+        if (checksums_.count(keys[i]) == 0) {
+          out[i] = CopyCheck::kUnchecked;
+        } else if (corrupt_.count(keys[i]) != 0) {
+          out[i] = CopyCheck::kWithdrawn;
+          withdraw.push_back(keys[i]);
+        } else {
+          out[i] = CopyCheck::kIntact;
+        }
+      }
+    }
+    if (!withdraw.empty()) Evict(withdraw);
+    return out;
+  }
+
+  void Corrupt(const std::string& key) {
+    std::lock_guard<std::mutex> lock(gen_mutex_);
+    corrupt_.insert(key);
+  }
+  std::vector<std::string> Verified() const {
+    std::lock_guard<std::mutex> lock(gen_mutex_);
+    return verified_;
   }
 
   std::vector<ResolvedEntry> BatchResolve(
@@ -705,6 +743,8 @@ class StampingMockBackend final : public MockBackend {
       }
       auto it = generations_.find(keys[i]);
       if (out[i].found && it != generations_.end()) out[i].generation = it->second;
+      auto sum = checksums_.find(keys[i]);
+      if (out[i].found && sum != checksums_.end()) out[i].checksum = sum->second;
     }
     return out;
   }
@@ -731,7 +771,10 @@ class StampingMockBackend final : public MockBackend {
     auto out = MockBackend::Evict(keys);
     std::lock_guard<std::mutex> lock(gen_mutex_);
     for (const auto& r : out) {
-      if (r.bytes_freed > 0) generations_.erase(r.key);
+      if (r.bytes_freed == 0) continue;
+      generations_.erase(r.key);
+      checksums_.erase(r.key);
+      corrupt_.erase(r.key);
     }
     return out;
   }
@@ -750,8 +793,11 @@ class StampingMockBackend final : public MockBackend {
  private:
   mutable std::mutex gen_mutex_;
   std::map<std::string, uint64_t> generations_;
+  std::map<std::string, uint32_t> checksums_;
   std::set<std::string> busy_;
+  std::set<std::string> corrupt_;
   std::vector<std::string> finished_;
+  std::vector<std::string> verified_;
 };
 
 class PeerServiceValidateReadsTest : public PeerServiceDispatchTest {
@@ -856,6 +902,102 @@ TEST_F(PeerServiceValidateReadsTest, ABusyAnswerIsFinishedByThePeer) {
   ASSERT_EQ(resolved.resolve_status_size(), 2);
   EXPECT_EQ(Stamping(kFirstByTier)->Finished(), std::vector<std::string>{"a"});
   EXPECT_TRUE(Stamping(kSecondByTier)->Finished().empty()) << "b was never handed out";
+}
+
+// ---- Checksums (P2-5) -------------------------------------------------------
+
+// The writer's checksum rides the commit and comes back with every resolve.
+TEST_F(PeerServiceValidateReadsTest, TheWritersChecksumReachesItsReaders) {
+  Mock(kFirstByTier)->PublishBuffers(1, 0xA1);
+  const auto slot = Allocate("a", 8, kFirstByTier);
+  ::umbp::CommitSlotRequest commit;
+  commit.set_slot_id(slot.slot_id());
+  commit.set_key("a");
+  commit.set_checksum(0xC0FFEEu);
+  ::umbp::CommitSlotResponse committed;
+  {
+    grpc::ClientContext ctx;
+    ASSERT_TRUE(stub_->CommitSlot(&ctx, commit, &committed).ok());
+  }
+  ASSERT_TRUE(committed.success());
+  SeedKey(kSecondByTier, "plain", 8);
+
+  ::umbp::BatchResolveKeysRequest req;
+  req.add_keys("a");
+  req.add_keys("plain");
+  ::umbp::BatchResolveKeysResponse resolved;
+  grpc::ClientContext ctx;
+  ASSERT_TRUE(stub_->BatchResolveKeys(&ctx, req, &resolved).ok());
+  ASSERT_EQ(resolved.checksum_size(), 2);
+  EXPECT_EQ(resolved.checksum(0), (uint64_t{1} << 32) | 0xC0FFEEu);
+  EXPECT_EQ(resolved.checksum(1), 0u);  // stored without one
+}
+
+// A reader that will read only part of an object asks the peer to check it.
+// Only the keys it flags are read; a bad one comes back as a miss.
+TEST_F(PeerServiceValidateReadsTest, OwnerVerifyTurnsABadCopyIntoAMiss) {
+  Mock(kFirstByTier)->PublishBuffers(1, 0xA1);
+  for (const std::string key : {"a", "b", "c"}) {
+    auto* backend = Backend(kFirstByTier);
+    auto slot = backend->BatchAllocate({{key, 8}})[0];
+    ASSERT_TRUE(backend->BatchCommit({{slot.slot_id, key, 7u}})[0].success);
+  }
+  Stamping(kFirstByTier)->Corrupt("a");
+  Stamping(kFirstByTier)->Corrupt("c");
+
+  ::umbp::BatchResolveKeysRequest req;
+  for (const char* key : {"a", "b", "c"}) req.add_keys(key);
+  req.add_owner_verify(true);
+  req.add_owner_verify(true);
+  req.add_owner_verify(false);  // a whole-object read: the reader checks
+  ::umbp::BatchResolveKeysResponse resolved;
+  grpc::ClientContext ctx;
+  ASSERT_TRUE(stub_->BatchResolveKeys(&ctx, req, &resolved).ok());
+  const auto decoded = DecodeBatchResolveResponse(resolved);
+  ASSERT_EQ(decoded.keys.size(), 3u);
+  EXPECT_FALSE(decoded.keys[0].found);
+  EXPECT_TRUE(decoded.keys[1].found);
+  EXPECT_TRUE(decoded.keys[2].found);
+  EXPECT_EQ(Stamping(kFirstByTier)->Verified(), (std::vector<std::string>{"a", "b"}));
+  EXPECT_FALSE(Backend(kFirstByTier)->Contains("a"));
+}
+
+// A reader whose bytes did not match tells the peer, which checks that copy
+// and withdraws it if it is the copy that is bad.  Keys not reported are left.
+TEST_F(PeerServiceValidateReadsTest, AReportedMismatchIsCheckedByThePeer) {
+  Mock(kFirstByTier)->PublishBuffers(1, 0xA1);
+  for (const std::string key : {"a", "b"}) {
+    auto* backend = Backend(kFirstByTier);
+    auto slot = backend->BatchAllocate({{key, 8}})[0];
+    ASSERT_TRUE(backend->BatchCommit({{slot.slot_id, key, 9u}})[0].success);
+  }
+  Stamping(kFirstByTier)->Corrupt("a");
+
+  ::umbp::BatchResolveKeysRequest resolve;
+  resolve.add_keys("a");
+  resolve.add_keys("b");
+  ::umbp::BatchResolveKeysResponse resolved;
+  {
+    grpc::ClientContext ctx;
+    ASSERT_TRUE(stub_->BatchResolveKeys(&ctx, resolve, &resolved).ok());
+  }
+  ::umbp::ValidateReadsRequest req;
+  req.set_release(true);
+  for (int i = 0; i < 2; ++i) {
+    req.add_keys(resolve.keys(i));
+    req.add_backend_id(resolved.backend_id(i));
+    req.add_generation(resolved.generation(i));
+    req.add_checksum_mismatch(i == 0);
+  }
+  ::umbp::ValidateReadsResponse resp;
+  grpc::ClientContext ctx;
+  ASSERT_TRUE(stub_->ValidateReads(&ctx, req, &resp).ok());
+  EXPECT_EQ(Stamping(kFirstByTier)->Verified(), std::vector<std::string>{"a"});
+  EXPECT_FALSE(Backend(kFirstByTier)->Contains("a"));
+  EXPECT_TRUE(Backend(kFirstByTier)->Contains("b"));
+  ASSERT_EQ(resp.still_valid_size(), 2);
+  EXPECT_FALSE(resp.still_valid(0));  // withdrawn before the answer
+  EXPECT_TRUE(resp.still_valid(1));
 }
 
 TEST_F(PeerServiceValidateReadsTest, RejectsArraysOfDifferentLengths) {

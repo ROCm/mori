@@ -28,6 +28,7 @@
 #include <utility>
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/checksum.h"
 #include "umbp/distributed/master/master_metrics.h"
 
 namespace mori::umbp {
@@ -530,11 +531,29 @@ std::vector<CommitResult> SsdBackend::BatchCommit(const std::vector<CommitReques
   batched.reserve(todo.size());
   for (size_t i : todo) {
     if (slots[i].record) {
-      if (ssd_->CommitReserved(entries[i].key, *slots[i].record)) written.push_back(i);
+      // The tier reads an in-place value back against this before committing.
+      RecordReservation record = *slots[i].record;
+      record.expected_checksum = entries[i].expected_checksum;
+      if (ssd_->CommitReserved(entries[i].key, record)) written.push_back(i);
       continue;
     }
     const void* src = StagingPagePtr(slots[i].span.first_page);
     if (src == nullptr) continue;
+    // Checked before the write, which would otherwise checksum whatever landed
+    // in staging and store bad bytes under a good CRC.  Whenever the writer
+    // sent one, as the DRAM and HBM media do: UMBP_SSD_VERIFY_CRC governs the
+    // record CRCs this tier keeps, not the checks its writers ask for.
+    if (entries[i].expected_checksum) {
+      const uint32_t actual = ObjectChecksum(entries[i].key, src, slots[i].size);
+      if (actual != *entries[i].expected_checksum) {
+        staged_checksum_mismatches_.fetch_add(1, std::memory_order_relaxed);
+        MORI_UMBP_ERROR(
+            "[SsdBackend] checksum mismatch at commit key='{}' size={} expected={:#010x} "
+            "actual={:#010x}: nothing written",
+            entries[i].key, slots[i].size, *entries[i].expected_checksum, actual);
+        continue;
+      }
+    }
     keys.push_back(entries[i].key);
     srcs.push_back(src);
     sizes.push_back(slots[i].size);
@@ -931,6 +950,8 @@ bool SsdBackend::AcquireMigrationRead(const std::string& key, ResolvedEntry* res
     resolved->size = loc->value_size;
     resolved->page_size = cfg_.page_size;
     resolved->file_ref = TransferRef::File(loc->fd, loc->value_offset, loc->readable_size);
+    // Read in place, so never verified here: the target checks it at commit.
+    resolved->checksum = loc->checksum;
     migrations_in_place_.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
@@ -968,6 +989,10 @@ bool SsdBackend::AcquireMigrationRead(const std::string& key, ResolvedEntry* res
   }
   resolved->size = outcome.size;
   resolved->page_size = cfg_.page_size;
+  // PrepareRead verified the staged bytes against this already; the target
+  // checks them again at commit, after they cross the transfer.  The migration
+  // pin keeps the record from changing between the two calls.
+  if (const auto loc = ssd_->LocateRecord(key)) resolved->checksum = loc->checksum;
   migrations_staged_.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
@@ -1294,6 +1319,11 @@ std::vector<MetricSample> SsdBackend::SampleMetrics() const {
   event("migration_staged", migrations_staged_.load(std::memory_order_relaxed));
   event("write_in_place", ssd_->WritesInPlace());
   event("write_in_place_aborted", ssd_->WriteInPlaceAborts());
+  // Commits refused because the bytes were not the ones the writer sent (a
+  // tier move's source checksum), staged or read back in place.  Same event
+  // name as PageBackend's, so one panel shows every medium.
+  event("checksum_commit_mismatch", staged_checksum_mismatches_.load(std::memory_order_relaxed) +
+                                        ssd_->CommitChecksumMismatches());
 
   // Bytes that actually crossed the device boundary, as opposed to the logical
   // bytes in mori_umbp_backend_bytes_total.  Reads exclude single-flight merges,

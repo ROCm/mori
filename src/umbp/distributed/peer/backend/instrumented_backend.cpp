@@ -175,12 +175,13 @@ std::vector<CommitResult> InstrumentedBackend::BatchCommit(const std::vector<Com
 }
 
 CommitResult InstrumentedBackend::FinishOwnerPull(uint64_t slot_id, const std::string& key,
-                                                  bool copied) {
+                                                  bool copied,
+                                                  std::optional<uint32_t> expected_checksum) {
   ops_[kCommit].batches.fetch_add(1, std::memory_order_relaxed);
   CommitResult result;
   {
     ScopedNanos timer(ops_[kCommit].nanos);
-    result = inner_->FinishOwnerPull(slot_id, key, copied);
+    result = inner_->FinishOwnerPull(slot_id, key, copied, expected_checksum);
   }
   Add(kCommit, result.success ? kOk : kFailed, 1);
   if (result.success) {

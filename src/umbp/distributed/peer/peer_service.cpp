@@ -259,6 +259,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     entry.slot.backend_id = BackendIdFromSlotId(request->slot_id());
     entry.slot.local_slot_id = LocalSlotId(request->slot_id());
     entry.key = request->key();
+    if (request->has_checksum()) entry.expected_checksum = request->checksum();
     const auto result = pool_->BatchCommit({entry}).front().commit;
     response->set_success(result.success);
     if (result.success) {
@@ -288,6 +289,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     FillPagesAndDescs(response, result.resolved.pages, result.resolved.page_size,
                       result.resolved.descs, result.backend_id);
     response->set_size(result.resolved.size);
+    if (result.resolved.checksum) response->set_checksum(*result.resolved.checksum);
     RecordInboundGet(result.resolved.size, "remote");
     return grpc::Status::OK;
   }
@@ -386,6 +388,9 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       entry.slot.backend_id = BackendIdFromSlotId(request->entries(i).slot_id());
       entry.slot.local_slot_id = LocalSlotId(request->entries(i).slot_id());
       entry.key = request->entries(i).key();
+      if (request->entries(i).has_checksum()) {
+        entry.expected_checksum = request->entries(i).checksum();
+      }
       if (request->entries(i).pull_size() > 0) {
         // This peer's GPU will read these ranges.
         if (!DecodeFabricRanges(request->entries(i).pull(), writer, &entry.pull))
@@ -445,7 +450,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid push destination");
     }
     uint64_t total_bytes = 0;
-    const auto pushed = pool_->PushToReader(keys, ranges, reader);
+    const auto pushed = pool_->PushToReader(keys, ranges, reader, request->owner_verify());
     for (int i = 0; i < n && static_cast<size_t>(i) < pushed.size(); ++i) {
       response->set_success(i, pushed[i]);
       if (!pushed[i]) continue;
@@ -486,6 +491,7 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
       entries[i].size = r.size;
       entries[i].pages = std::move(r.pages);
       entries[i].generation = r.generation;
+      entries[i].checksum = r.checksum;
       total_bytes += r.size;
 
       if (omit_descs) continue;
@@ -496,6 +502,36 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
         seen[d.buffer_index] = true;
         d.backend_id = result.backend_id;
         batch_descs.push_back(std::move(d));
+      }
+    }
+
+    // A reader that will read part of an object cannot check it, so it asks this
+    // peer to.  A copy that fails is withdrawn and answered as a miss; so is one
+    // that left while it was being checked.
+    if (pool_ != nullptr && request->owner_verify_size() == static_cast<int>(keys.size())) {
+      std::vector<size_t> asked;
+      std::vector<std::string> verify_keys;
+      std::vector<uint32_t> verify_backends;
+      std::vector<uint64_t> verify_generations;
+      for (size_t i = 0; i < entries.size(); ++i) {
+        if (!request->owner_verify(static_cast<int>(i)) || !entries[i].found ||
+            !entries[i].checksum) {
+          continue;
+        }
+        asked.push_back(i);
+        verify_keys.push_back(keys[i]);
+        verify_backends.push_back(entries[i].backend_id);
+        verify_generations.push_back(entries[i].generation);
+      }
+      const auto checks =
+          asked.empty() ? std::vector<CopyCheck>{}
+                        : pool_->VerifyCopies(verify_backends, verify_keys, verify_generations);
+      for (size_t j = 0; j < asked.size() && j < checks.size(); ++j) {
+        if (checks[j] == CopyCheck::kIntact || checks[j] == CopyCheck::kUnchecked) continue;
+        auto& entry = entries[asked[j]];
+        total_bytes -= entry.size;
+        entry = ResolvedKeyEntry{};
+        entry.outcome = ResolveOutcome::kMissing;
       }
     }
 
@@ -545,6 +581,10 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<uint32_t> backend_ids(request->backend_id().begin(), request->backend_id().end());
     std::vector<uint64_t> generations(request->generation().begin(), request->generation().end());
+    // Before the release below, while the reader still holds what it read.
+    if (pool_ != nullptr && request->checksum_mismatch_size() == n) {
+      CheckReportedMismatches(*request, keys, backend_ids, generations);
+    }
     auto valid = pool_ == nullptr
                      ? std::vector<bool>(keys.size(), false)
                      : pool_->ValidateResolved(backend_ids, keys, generations, request->release());
@@ -556,6 +596,50 @@ class PeerServiceServer::UMBPPeerServiceImpl final : public ::umbp::UMBPPeer::Se
   }
 
  private:
+  // A reader found that what landed did not match the checksum it was given.
+  // Either this copy is bad -- withdrawn here, so no one else reads it -- or it
+  // is intact and the bytes changed on the way.  The reader has already turned
+  // the read into a miss; this only tells the two apart, in the log.
+  void CheckReportedMismatches(const ::umbp::ValidateReadsRequest& request,
+                               const std::vector<std::string>& keys,
+                               const std::vector<uint32_t>& backend_ids,
+                               const std::vector<uint64_t>& generations) {
+    std::vector<std::string> bad_keys;
+    std::vector<uint32_t> bad_backends;
+    std::vector<uint64_t> bad_generations;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (!request.checksum_mismatch(static_cast<int>(i))) continue;
+      bad_keys.push_back(keys[i]);
+      bad_backends.push_back(backend_ids[i]);
+      bad_generations.push_back(generations[i]);
+    }
+    if (bad_keys.empty()) return;
+    const auto checks = pool_->VerifyCopies(bad_backends, bad_keys, bad_generations);
+    for (size_t j = 0; j < bad_keys.size() && j < checks.size(); ++j) {
+      switch (checks[j]) {
+        case CopyCheck::kWithdrawn:
+          break;  // the medium logged it
+        case CopyCheck::kIntact:
+          MORI_UMBP_ERROR(
+              "[PeerService] a reader's copy of key='{}' arrived corrupted, but the copy here "
+              "is intact: the bytes changed in transfer",
+              bad_keys[j]);
+          break;
+        case CopyCheck::kUnchecked:
+          MORI_UMBP_WARN(
+              "[PeerService] a reader's copy of key='{}' arrived corrupted; the copy here could "
+              "not be checked",
+              bad_keys[j]);
+          break;
+        case CopyCheck::kGone:
+          // The copy was freed or replaced under the read: the reader read
+          // other bytes, which is an eviction race, not corruption.  The
+          // answer below tells it so, and it counts the read as stale.
+          break;
+      }
+    }
+  }
+
   MediumBackend* Backend(uint32_t backend_id) const {
     return registry_ == nullptr ? nullptr : registry_->Get(backend_id);
   }

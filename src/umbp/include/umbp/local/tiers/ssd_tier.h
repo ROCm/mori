@@ -122,8 +122,14 @@ class SSDTier : public TierBackend {
   // The uncommitted prefix goes down at reserve, so the log stays parseable and
   // the scanner skips the record until CommitRecord flips its flag.
   std::optional<RecordReservation> ReserveRecord(const std::string& key, size_t size) override;
+  // With r.expected_checksum set (and verify_crc on), the value the file engine
+  // wrote is read back and checked first: a mismatch rolls the record back, a
+  // match commits it with its CRC rather than as kFlagNoCrc.
   bool CommitRecord(const std::string& key, const RecordReservation& r) override;
   void AbortRecord(const std::string& key, const RecordReservation& r) override;
+  uint64_t CommitChecksumMismatches() const override {
+    return commit_checksum_mismatches_.load(std::memory_order_relaxed);
+  }
 
  private:
   bool ShouldSyncOnWrite() const {
@@ -203,6 +209,7 @@ class SSDTier : public TierBackend {
   std::atomic<uint64_t> segments_reclaimed_{0};
   std::atomic<uint64_t> bytes_reclaimed_{0};
   mutable std::atomic<uint64_t> no_room_refusals_{0};
+  std::atomic<uint64_t> commit_checksum_mismatches_{0};
 
   mutable std::mutex mu_;
   mutable std::mutex io_mu_;

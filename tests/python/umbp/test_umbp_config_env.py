@@ -32,3 +32,17 @@ def test_config_constructor_reads_environment(monkeypatch):
     assert cfg.sim.enabled
     assert cfg.sim.profile_path == "/tmp/sim-profile.json"
     assert not cfg.ssd.single_flight_reads
+
+
+def test_object_checksums_are_off_unless_asked_for(monkeypatch):
+    monkeypatch.delenv("UMBP_VERIFY_CRC", raising=False)
+    assert not umbp.UMBPConfig().verify_crc
+
+    monkeypatch.setenv("UMBP_VERIFY_CRC", "1")
+    assert umbp.UMBPConfig().verify_crc
+
+    monkeypatch.setenv("UMBP_VERIFY_CRC", "0")
+    cfg = umbp.UMBPConfig()
+    assert not cfg.verify_crc
+    cfg.verify_crc = True
+    assert cfg.verify_crc

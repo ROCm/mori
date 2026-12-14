@@ -333,6 +333,19 @@ target_link_libraries(
           gtest_main)
 add_test(NAME umbp_no_master COMMAND test_umbp_no_master)
 
+# test_e2e_integrity — end-to-end checksums (UMBP_VERIFY_CRC) through PoolClient
+# on one node: corruption injected on the way in, on the way out and in the
+# stored copy, for DRAM and (with a GPU) HBM with GPU buffers.
+add_executable(test_e2e_integrity test_e2e_integrity.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_e2e_integrity PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_e2e_integrity
+  PRIVATE umbp_core umbp_common hip::host ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
+          gtest_main)
+add_test(NAME test_e2e_integrity COMMAND test_e2e_integrity)
+
 # test_umbp_pool_client_ranges — ranged multi-buffer I/O through PoolClient:
 # local range reads/writes against the node's own medium, the remote path via
 # the scratch arena, range validation, and GPU caller buffers.
@@ -543,6 +556,12 @@ target_link_libraries(test_page_backend PRIVATE umbp_common
 target_compile_features(test_page_backend PRIVATE cxx_std_17)
 add_test(NAME test_page_backend COMMAND test_page_backend)
 
+# Checksum at commit, verify on resolve, withdraw a copy that fails.
+add_executable(test_page_backend_integrity test_page_backend_integrity.cpp)
+target_link_libraries(test_page_backend_integrity PRIVATE umbp_common GTest::gtest_main)
+target_compile_features(test_page_backend_integrity PRIVATE cxx_std_17)
+add_test(NAME test_page_backend_integrity COMMAND test_page_backend_integrity)
+
 # BackendRegistry dispatch and the heartbeat event aggregation MediumBackend
 # absorbed from OwnedLocationSource. MockBackend is only the test double.
 add_executable(test_backend_registry test_backend_registry.cpp)
@@ -623,6 +642,13 @@ target_link_libraries(test_hbm_backend PRIVATE umbp_common hip::host
 target_compile_features(test_hbm_backend PRIVATE cxx_std_17)
 add_test(NAME test_hbm_backend COMMAND test_hbm_backend)
 
+# HBM objects checksummed on their GPU: the GPU sum equals the host's, a flipped
+# bit is withdrawn, a move's expected checksum is checked; prints the verify cost.
+add_executable(test_hbm_integrity test_hbm_integrity.cpp)
+target_link_libraries(test_hbm_integrity PRIVATE umbp_common hip::host GTest::gtest_main)
+target_compile_features(test_hbm_integrity PRIVATE cxx_std_17)
+add_test(NAME test_hbm_integrity COMMAND test_hbm_integrity)
+
 # test_hbm_copy_hsa — the SDMA batch copy (UMBP_HBM_COPY_HSA): fragment batches
 # over one op's entries, host <-> GPU and GPU <-> GPU, and HbmCopyEngine taking plans
 # through it.  Its own main sets the environment ROCr reads at initialisation.
@@ -658,6 +684,13 @@ add_executable(test_ssd_backend test_ssd_backend.cpp)
 target_link_libraries(test_ssd_backend PRIVATE umbp_common GTest::gtest_main)
 target_compile_features(test_ssd_backend PRIVATE cxx_std_17)
 add_test(NAME umbp_ssd_backend COMMAND test_ssd_backend)
+
+# A tier move carries the object's checksum: a bad source is withdrawn, a bad
+# target (DRAM, SSD in place, SSD staged) publishes nothing.
+add_executable(test_tier_move_integrity test_tier_move_integrity.cpp)
+target_link_libraries(test_tier_move_integrity PRIVATE umbp_common GTest::gtest_main)
+target_compile_features(test_tier_move_integrity PRIVATE cxx_std_17)
+add_test(NAME test_tier_move_integrity COMMAND test_tier_move_integrity)
 
 # test_peer_service_dispatch — PeerServiceServer dispatch through
 # BackendRegistry: tier compatibility, named same-tier instances, the

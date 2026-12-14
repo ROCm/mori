@@ -136,6 +136,12 @@ void HbmPageMemorySource::Release() {
   ptrs_.clear();
 }
 
+bool HbmPageMemorySource::ObjectChecksums(
+    const std::vector<const std::string*>& keys,
+    const std::vector<std::vector<DeviceChecksumPiece>>& values, std::vector<uint32_t>* out) const {
+  return DeviceObjectChecksums(device_, keys, values, out);
+}
+
 std::unique_ptr<MediumBackend> MakeHbmBackend(uint64_t page_size, int device,
                                               std::vector<uint64_t> buffer_sizes,
                                               std::chrono::milliseconds pending_ttl,

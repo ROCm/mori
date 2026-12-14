@@ -1020,6 +1020,8 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
   const std::vector<char> gathered = GatherEligiblePlans(plans, debug ? &skips : nullptr);
   // The pass may have left the current device anywhere.
   current_device = -1;
+  // Device-to-device plans issued and not yet waited for, by device; see below.
+  std::map<int, std::vector<size_t>> unsettled;
 
   for (size_t plan_index = 0; plan_index < plans.size(); ++plan_index) {
     const auto& plan = plans[plan_index];
@@ -1049,8 +1051,15 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
     // One failure per PLAN, not per segment: the plan is the unit a tag set
     // maps back to, and a partially-copied key is failed wholesale anyway.
     //
-    // hipMemcpy is BLOCKING, so this loop is already launch-to-completion and
-    // the debug clock below needs no synchronize of its own.
+    // hipMemcpy blocks the host for copies to or from host memory, but a
+    // device-to-device one only queues on the null stream and may return
+    // before it lands (as cudaMemcpy does).  The caller commits the key as
+    // soon as Transfer returns, and a reader not ordered behind the null
+    // stream -- an RDMA read of an HBM page, a checksum on another stream --
+    // then sees the old bytes.  So device-to-device plans are waited for before
+    // Submit returns: once per device after the loop, so a batch's copies
+    // still run back to back, or per plan in debug mode, which keeps the
+    // debug clock launch-to-completion.
     //
     // Coalesce adjacent segments before issuing hipMemcpy.  When DRAM pages are
     // sequential in both source and destination (the common case: a key's pages
@@ -1072,6 +1081,13 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
       if (err != hipSuccess) break;
       plan_bytes += coalesced;
       i = j;
+    }
+    if (err == hipSuccess && kind == hipMemcpyDeviceToDevice) {
+      if (debug) {
+        err = hipStreamSynchronize(nullptr);
+      } else {
+        unsettled[want_device].push_back(plan_index);
+      }
     }
     if (debug && err == hipSuccess) {
       const double seconds = Seconds(started, std::chrono::steady_clock::now());
@@ -1095,6 +1111,30 @@ std::unique_ptr<TransferHandle> HbmCopyEngine::Submit(std::vector<TransferPlan> 
       failures.push_back(TransferFailure{plan.tags, static_cast<uint32_t>(err),
                                          std::string("hipMemcpy: ") + hipGetErrorString(err),
                                          std::string("hbm:dev") + std::to_string(want_device)});
+    }
+  }
+
+  // Wait for the device-to-device copies; a device that cannot be waited for
+  // fails every plan issued on it, since none of them is known to have landed.
+  for (const auto& [device, indices] : unsettled) {
+    hipError_t err = hipSuccess;
+    if (device >= 0 && device != current_device) {
+      if (!device_touched) {
+        if (hipGetDevice(&entry_device) != hipSuccess) entry_device = -1;
+        device_touched = true;
+      }
+      err = hipSetDevice(device);
+      if (err == hipSuccess) current_device = device;
+    }
+    if (err == hipSuccess) err = hipStreamSynchronize(nullptr);
+    if (err == hipSuccess) continue;
+    MORI_UMBP_ERROR("[HbmCopyEngine] device-to-device copies on dev={} did not complete: {}",
+                    device, hipGetErrorString(err));
+    for (size_t plan_index : indices) {
+      failures.push_back(
+          TransferFailure{plans[plan_index].tags, static_cast<uint32_t>(err),
+                          std::string("hipStreamSynchronize: ") + hipGetErrorString(err),
+                          std::string("hbm:dev") + std::to_string(device)});
     }
   }
 

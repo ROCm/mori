@@ -321,6 +321,9 @@ struct PoolClientConfig {
   // trade-off.
   bool local_first = true;
 
+  // End-to-end object checksums: see UMBPConfig::verify_crc.
+  bool verify_crc = false;
+
   // Page size of this node's paged backends; the same value applies to DRAM
   // and HBM.  0 = 2 MiB, which PoolClient::Init substitutes.  Set to an
   // explicit byte count to override.

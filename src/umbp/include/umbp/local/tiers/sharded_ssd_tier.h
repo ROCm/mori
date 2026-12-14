@@ -89,6 +89,7 @@ class ShardedSsdTier : public TierBackend {
   std::optional<RecordReservation> ReserveRecord(const std::string& key, size_t size) override;
   bool CommitRecord(const std::string& key, const RecordReservation& r) override;
   void AbortRecord(const std::string& key, const RecordReservation& r) override;
+  uint64_t CommitChecksumMismatches() const override;
   bool Flush() override;
 
   // Parallel across shards: keys are bucketed by their (assigned or resolved)

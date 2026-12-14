@@ -395,6 +395,12 @@ void ShardedSsdTier::AbortRecord(const std::string& key, const RecordReservation
   ForgetIfGone(key, shard);
 }
 
+uint64_t ShardedSsdTier::CommitChecksumMismatches() const {
+  uint64_t total = 0;
+  for (const auto& shard : shards_) total += shard->CommitChecksumMismatches();
+  return total;
+}
+
 void ShardedSsdTier::ForgetIfGone(const std::string& key, int shard) {
   if (shards_[shard]->Exists(key)) return;
   std::unique_lock<std::shared_mutex> lock(map_mu_);

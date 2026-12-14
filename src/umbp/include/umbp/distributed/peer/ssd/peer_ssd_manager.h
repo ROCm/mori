@@ -214,6 +214,11 @@ class PeerSsdManager {
   // Prometheus-only observability snapshots (see metrics_ below), sampled by
   // SsdBackend::SampleMetrics; never drive correctness.
   uint64_t ReadOk() const { return metrics_.read_ok.load(std::memory_order_relaxed); }
+  // CommitReserved calls the tier refused because the value read back did not
+  // match RecordReservation::expected_checksum.
+  uint64_t CommitChecksumMismatches() const {
+    return backend_ ? backend_->CommitChecksumMismatches() : 0;
+  }
   uint64_t ReadNotFound() const { return metrics_.read_not_found.load(std::memory_order_relaxed); }
   uint64_t ReadSizeTooLarge() const {
     return metrics_.read_size_too_large.load(std::memory_order_relaxed);

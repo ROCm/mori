@@ -28,6 +28,11 @@ add_executable(test_segment_crc test_segment_crc.cpp)
 target_link_libraries(test_segment_crc PRIVATE umbp_core)
 add_test(NAME test_segment_crc COMMAND test_segment_crc)
 
+add_executable(test_umbp_checksum test_checksum.cpp)
+target_link_libraries(test_umbp_checksum PRIVATE umbp_core GTest::gtest_main)
+target_compile_features(test_umbp_checksum PRIVATE cxx_std_17)
+add_test(NAME umbp_checksum COMMAND test_umbp_checksum)
+
 add_executable(test_sharded_ssd_tier test_sharded_ssd_tier.cpp)
 target_link_libraries(test_sharded_ssd_tier PRIVATE umbp_core)
 add_test(NAME umbp_sharded_ssd_tier COMMAND test_sharded_ssd_tier)

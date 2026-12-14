@@ -1253,6 +1253,7 @@ std::optional<RecordLocation> SSDTier::LocateRecord(const std::string& key) {
   loc.readable_size = segment::AlignUp(meta->size);
   loc.value_size = meta->size;
   loc.direct_io = direct_io_;
+  if (meta->crc_valid) loc.checksum = meta->crc32;
   return loc;
 }
 
@@ -1330,7 +1331,7 @@ std::optional<RecordReservation> SSDTier::ReserveRecord(const std::string& key, 
   return std::nullopt;
 }
 
-bool SSDTier::CommitRecord(const std::string& /*key*/, const RecordReservation& r) {
+bool SSDTier::CommitRecord(const std::string& key, const RecordReservation& r) {
   PendingRecord pending;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1339,16 +1340,54 @@ bool SSDTier::CommitRecord(const std::string& /*key*/, const RecordReservation& 
     pending = std::move(it->second);
     pending_records_.erase(it);
   }
-  const uint16_t flags = segment::kFlagCommitted | segment::kFlagNoCrc;
-  std::memcpy(pending.prefix.record.data() + offsetof(segment::RecordHeader, flags), &flags,
-              sizeof(flags));
-  IoStatus status = WritePrepared(pending.fd, pending.prefix, ShouldSyncOnWrite());
-  const bool ok = status.ok();
+  // A value written in place was never checksummed by this tier.  When the
+  // writer knows what it must be, read it back and check before committing: a
+  // tier move must not publish an SSD copy that differs from its source.
+  // Whatever UMBP_SSD_VERIFY_CRC says: the writer asked for the check.
+  bool ok = true;
+  std::optional<uint32_t> crc;
+  if (r.expected_checksum) {
+    const size_t size = static_cast<size_t>(r.location.value_size);
+    AlignedBuffer value(size);
+    IoStatus read;
+    if (io_driver_->Capabilities().thread_safe) {
+      read = ReadValueInto(pending.fd, value.data(), size, r.location.value_offset);
+    } else {
+      std::lock_guard<std::mutex> io_lock(io_mu_);
+      read = ReadValueInto(pending.fd, value.data(), size, r.location.value_offset);
+    }
+    const uint32_t actual = read.ok() ? segment::ComputeRecordCrc32(key, value.data(), size) : 0;
+    if (!read.ok() || actual != *r.expected_checksum) {
+      ok = false;
+      if (read.ok()) {
+        commit_checksum_mismatches_.fetch_add(1, std::memory_order_relaxed);
+        MORI_UMBP_ERROR(
+            "[SSDTier] checksum mismatch at commit key='{}' size={} expected={:#010x} "
+            "actual={:#010x}: record rolled back",
+            key, size, *r.expected_checksum, actual);
+      }
+    } else {
+      crc = actual;
+    }
+  }
+  if (ok) {
+    const auto flags =
+        static_cast<uint16_t>(segment::kFlagCommitted | (crc ? 0 : segment::kFlagNoCrc));
+    std::memcpy(pending.prefix.record.data() + offsetof(segment::RecordHeader, flags), &flags,
+                sizeof(flags));
+    if (crc) {
+      std::memcpy(pending.prefix.record.data() + offsetof(segment::RecordHeader, crc32), &*crc,
+                  sizeof(*crc));
+    }
+    ok = WritePrepared(pending.fd, pending.prefix, ShouldSyncOnWrite()).ok();
+  }
   std::vector<segment::Meta> doomed;
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (!ok) {
       index_.RollbackWrite(pending.prefix.reservation);
+    } else if (crc) {
+      index_.SetVerifiedCrc(key, pending.prefix.reservation.meta.generation, *crc);
     }
     UnpinLocked(pending.pinned, &doomed);
   }

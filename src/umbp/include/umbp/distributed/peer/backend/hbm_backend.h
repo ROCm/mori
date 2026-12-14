@@ -66,6 +66,12 @@ class HbmPageMemorySource final : public PageMemorySource {
     return mori::io::MemoryLocationType::GPU;
   }
   int Device() const override { return device_; }
+  bool HostReadable() const override { return false; }
+  // Copied through pinned host memory and checksummed on the CPU
+  // (device_checksum.h): no kernel, and no compute units taken from the GPU.
+  bool ObjectChecksums(const std::vector<const std::string*>& keys,
+                       const std::vector<std::vector<DeviceChecksumPiece>>& values,
+                       std::vector<uint32_t>* out) const override;
   const char* Name() const override { return "HbmPageMemorySource"; }
 
  private:

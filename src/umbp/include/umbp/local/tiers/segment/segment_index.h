@@ -49,6 +49,16 @@ class Index {
     return (it == key_meta_.end()) ? nullptr : &it->second;
   }
 
+  // Give a record reserved without a CRC (written in place) the one its value
+  // was verified against.  False if `key` no longer names that write.
+  bool SetVerifiedCrc(const std::string& key, uint64_t generation, uint32_t crc) {
+    auto it = key_meta_.find(key);
+    if (it == key_meta_.end() || it->second.generation != generation) return false;
+    it->second.crc32 = crc;
+    it->second.crc_valid = true;
+    return true;
+  }
+
   Meta* FindSegment(uint64_t segment_id) {
     auto it = segments_.find(segment_id);
     return (it == segments_.end()) ? nullptr : &it->second;

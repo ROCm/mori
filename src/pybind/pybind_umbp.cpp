@@ -348,7 +348,8 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("distributed", &UMBPConfig::distributed)
       .def_readwrite("standalone_process", &UMBPConfig::standalone_process)
       .def_readwrite("backend_policy_path", &UMBPConfig::backend_policy_path)
-      .def_readwrite("page_size", &UMBPConfig::page_size);
+      .def_readwrite("page_size", &UMBPConfig::page_size)
+      .def_readwrite("verify_crc", &UMBPConfig::verify_crc);
 
   py::class_<IUMBPClient, std::unique_ptr<IUMBPClient>>(m, "UMBPClient")
       // Not `py::arg("config") = UMBPConfig{}`: that default would snapshot the

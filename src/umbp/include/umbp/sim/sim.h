@@ -48,6 +48,7 @@ class SimPageMemorySource final : public PageMemorySource {
   void Release() override;
   mori::io::MemoryLocationType LocationType() const override { return loc_; }
   int Device() const override { return device_; }
+  bool HostReadable() const override { return false; }  // PROT_NONE
   const char* Name() const override { return "SimPageMemorySource"; }
 
  private:

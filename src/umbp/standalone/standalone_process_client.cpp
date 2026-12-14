@@ -177,6 +177,7 @@ void SetEnv(const char* name, double value) { setenv(name, std::to_string(value)
 void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
   SetEnv("UMBP_STANDALONE_ADDRESS", address);
   SetEnv("UMBP_SIM_ENABLE", config.sim.enabled);
+  SetEnv("UMBP_VERIFY_CRC", config.verify_crc);
   setenv("UMBP_SIM_PROFILE", config.sim.profile_path.c_str(), 1);
   const std::string server_trace =
       config.sim.trace_path.empty() ? "" : config.sim.trace_path + ".server";

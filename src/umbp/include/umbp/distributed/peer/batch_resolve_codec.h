@@ -27,7 +27,9 @@
 // header-only and depends only on the generated proto plus the host-side POD
 // types, so it is unit-testable without gRPC / RDMA.
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -52,6 +54,8 @@ struct ResolvedKeyEntry {
   uint32_t backend_id = 0;
   // Which copy `pages` belong to (ResolvedEntry::generation); 0 = unstamped.
   uint64_t generation = 0;
+  // The stored ObjectChecksum (ResolvedEntry::checksum); empty = none.
+  std::optional<uint32_t> checksum;
 };
 
 // One key decoded out of the SoA response (page_size and descs are batch-level
@@ -65,6 +69,8 @@ struct DecodedResolveKey {
   uint32_t backend_id = 0;
   // 0 when the medium does not stamp copies or the peer predates the field.
   uint64_t generation = 0;
+  // Empty when the object was stored without one or the peer predates the field.
+  std::optional<uint32_t> checksum;
 };
 
 // Whole-batch decode result.
@@ -132,6 +138,10 @@ inline void EncodeBatchResolveResponse(const std::vector<ResolvedKeyEntry>& keys
   resp->mutable_generation()->Reserve(static_cast<int>(keys.size()));
   resp->mutable_buffer_index()->Reserve(static_cast<int>(total_pages));
   resp->mutable_page_index()->Reserve(static_cast<int>(total_pages));
+  // Only a batch that carries a checksum pays for the array.
+  const bool any_checksum =
+      std::any_of(keys.begin(), keys.end(), [](const ResolvedKeyEntry& k) { return k.checksum; });
+  if (any_checksum) resp->mutable_checksum()->Reserve(static_cast<int>(keys.size()));
 
   for (const auto& k : keys) {
     const ResolveOutcome outcome = k.found ? ResolveOutcome::kFound : k.outcome;
@@ -141,6 +151,7 @@ inline void EncodeBatchResolveResponse(const std::vector<ResolvedKeyEntry>& keys
     resp->add_size(k.size);
     resp->add_backend_id(k.backend_id);
     resp->add_generation(k.generation);
+    if (any_checksum) resp->add_checksum(k.checksum ? (uint64_t{1} << 32) | *k.checksum : 0);
     resp->add_page_count(static_cast<uint32_t>(k.pages.size()));
     for (const auto& p : k.pages) {
       resp->add_buffer_index(p.buffer_index);
@@ -184,6 +195,7 @@ inline DecodedBatchResolve DecodeBatchResolveResponse(
   }
   if (resp.resolve_status_size() != 0 && resp.resolve_status_size() != n) return out;
   if (resp.generation_size() != 0 && resp.generation_size() != n) return out;
+  if (resp.checksum_size() != 0 && resp.checksum_size() != n) return out;
 
   size_t total_pages = 0;
   for (int i = 0; i < n; ++i) total_pages += resp.page_count(i);
@@ -203,6 +215,9 @@ inline DecodedBatchResolve DecodeBatchResolveResponse(
     k.size = resp.size(i);
     k.backend_id = resp.backend_id(i);
     k.generation = resp.generation_size() == n ? resp.generation(i) : 0;
+    if (resp.checksum_size() == n && (resp.checksum(i) >> 32) != 0) {
+      k.checksum = static_cast<uint32_t>(resp.checksum(i));
+    }
     const uint32_t pc = resp.page_count(i);
     k.pages.reserve(pc);
     for (uint32_t p = 0; p < pc; ++p) {

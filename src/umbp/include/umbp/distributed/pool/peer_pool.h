@@ -86,6 +86,8 @@ struct PoolCommitRequest {
   std::string key;
   // Owner-pull slots only: ranges of the writer's HBM that tile the object.
   std::vector<FabricDirectRange> pull;
+  // The writer's ObjectChecksum over its source (CommitRequest::expected_checksum).
+  std::optional<uint32_t> expected_checksum;
 };
 
 struct PoolCommitResult {
@@ -161,9 +163,11 @@ class PeerPool {
   // Copies the requested ranges of each key into the reader's HBM. One entry
   // per key: false for a key that is missing, busy, not directly addressable,
   // or whose copy failed. Returns only when every posted copy has finished.
+  // `verify`: check each copy against its checksum first (VerifyCopies); one
+  // that fails is withdrawn and answered false.
   std::vector<bool> PushToReader(const std::vector<std::string>& keys,
                                  const std::vector<std::vector<FabricDirectRange>>& ranges,
-                                 const FabricDirectPeer& reader);
+                                 const FabricDirectPeer& reader, bool verify = false);
   struct FabricDirectStats {
     uint64_t pulled_writes = 0;
     uint64_t pulled_bytes = 0;
@@ -222,6 +226,12 @@ class PeerPool {
                                      const std::vector<std::string>& keys,
                                      const std::vector<uint64_t>& generations,
                                      bool release = false);
+
+  // MediumBackend::VerifyCopies for each (backend, key, generation), parallel
+  // vectors, one answer per key in order; kGone when the backend is gone.
+  std::vector<CopyCheck> VerifyCopies(const std::vector<uint32_t>& backend_ids,
+                                      const std::vector<std::string>& keys,
+                                      const std::vector<uint64_t>& generations);
 
   // The single eviction entry point (master EvictKey and local eviction).
   // Drops happen before it returns; demotions are only queued.  One result per

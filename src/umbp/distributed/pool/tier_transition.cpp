@@ -129,7 +129,11 @@ TierTransitionResult TierTransitionExecutor::Execute(
         continue;
       }
       result.bytes_read += resolved.size;
-      auto committed = target->BatchCommit({CommitRequest{allocation.slot_id, key}});
+      // The source's checksum travels with its bytes: a target that can read
+      // what landed checks it before publishing, and a failed check is an
+      // ordinary failed commit, so the move retries and the source stays.
+      auto committed =
+          target->BatchCommit({CommitRequest{allocation.slot_id, key, resolved.checksum}});
       if (committed.empty() || !committed.front().success) {
         target->BatchAbort({allocation.slot_id});
         result.retryable = true;

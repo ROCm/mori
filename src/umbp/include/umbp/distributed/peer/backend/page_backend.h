@@ -38,6 +38,7 @@
 
 #include "mori/io/engine.hpp"
 #include "umbp/common/config.h"
+#include "umbp/common/device_checksum.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/peer/backend/page_pool.h"
 #include "umbp/distributed/peer/backend/peer_page_allocator.h"
@@ -101,6 +102,21 @@ class PageMemorySource {
   virtual mori::io::MemoryLocationType LocationType() const = 0;
   virtual int Device() const = 0;
 
+  // True iff the host may read the bytes at these buffers' bases, which is what
+  // checksumming them at commit and on resolve takes.  Not implied by
+  // LocationType: a simulated pool is CPU-typed address space with no bytes.
+  virtual bool HostReadable() const = 0;
+
+  // ObjectChecksum (umbp/common/checksum.h) of objects whose values sit in this
+  // medium's buffers when the host cannot read them (HostReadable false),
+  // computed where the bytes are; each value as its pieces in object order.
+  // False when this medium cannot: those objects are then served unverified.
+  virtual bool ObjectChecksums(const std::vector<const std::string*>& /*keys*/,
+                               const std::vector<std::vector<DeviceChecksumPiece>>& /*values*/,
+                               std::vector<uint32_t>* /*out*/) const {
+    return false;
+  }
+
   virtual const char* Name() const = 0;
 
  protected:
@@ -131,6 +147,7 @@ class HostPageMemorySource final : public PageMemorySource {
     return mori::io::MemoryLocationType::CPU;
   }
   int Device() const override { return -1; }
+  bool HostReadable() const override { return true; }
   const char* Name() const override { return "HostPageMemorySource"; }
 
  private:
@@ -266,7 +283,8 @@ class PageBackend : public MediumBackend {
   std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>& entries) override;
   std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& entries) override;
   bool BeginOwnerPull(uint64_t slot_id) override;
-  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) override;
+  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied,
+                               std::optional<uint32_t> expected_checksum = {}) override;
   std::vector<bool> BatchAbort(const std::vector<uint64_t>& slot_ids) override;
   std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
@@ -279,9 +297,15 @@ class PageBackend : public MediumBackend {
   std::vector<bool> BatchContains(const std::vector<std::string>& keys) const override;
   std::vector<bool> BatchStillHolds(const std::vector<std::string>& keys,
                                     const std::vector<uint64_t>& generations) const override;
+  std::vector<CopyCheck> VerifyCopies(const std::vector<std::string>& keys,
+                                      const std::vector<uint64_t>& generations) override;
   std::vector<EvictResult> Evict(const std::vector<std::string>& keys) override;
 
   uint64_t PageSize() const override { return page_size_; }
+
+  // Checksum counts: objects committed with a checksum, commits that failed
+  // it, and what VerifyCopies found.
+  std::vector<MetricSample> SampleMetrics() const override;
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override;
 
   size_t BufferCount() const override { return buffer_refs_.size(); }
@@ -381,6 +405,10 @@ class PageBackend : public MediumBackend {
     // while holding only a shared lock on mutex_.
     std::list<std::string>::iterator lru_it{};
     bool in_lru = false;
+    // ObjectChecksum(key, value), taken at commit.  Empty when verification was
+    // off at commit or the pages cannot be read from the host: the copy is then
+    // served unverified.
+    std::optional<uint32_t> checksum;
 
     // std::atomic is neither copyable nor movable, but OwnedSlot is stored by
     // value in owned_ and moved into place on commit, so the moves are spelled
@@ -393,7 +421,8 @@ class PageBackend : public MediumBackend {
           hold(std::move(other.hold)),
           generation(other.generation),
           lru_it(other.lru_it),
-          in_lru(other.in_lru) {}
+          in_lru(other.in_lru),
+          checksum(other.checksum) {}
     OwnedSlot& operator=(OwnedSlot&& other) noexcept {
       if (this == &other) return *this;
       pages = std::move(other.pages);
@@ -404,6 +433,7 @@ class PageBackend : public MediumBackend {
       generation = other.generation;
       lru_it = other.lru_it;
       in_lru = other.in_lru;
+      checksum = other.checksum;
       return *this;
     }
     OwnedSlot(const OwnedSlot&) = delete;
@@ -426,7 +456,51 @@ class PageBackend : public MediumBackend {
 
   AllocateResult AllocateLocked(const std::string& key, uint64_t size,
                                 int preferred_numa_node = -1);
-  bool CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed);
+  // `expected` is what the writer says the bytes are (CommitRequest), and
+  // becomes the object's stored checksum; `checksum` what ChecksumPendingSlots
+  // took over what landed.  A mismatch drops the slot and publishes nothing.
+  bool CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed,
+                    std::optional<uint32_t> checksum = std::nullopt,
+                    std::optional<uint32_t> expected = std::nullopt);
+
+  // ---- integrity ----
+  //
+  // No switch here: the writer decides.  An object committed with an expected
+  // checksum is checked against what landed and stored with it; one without is
+  // stored without.  Reads are checked by their reader, or by VerifyCopies.
+
+  // ObjectChecksum of each object: keys[i]'s value is the first sizes[i] bytes
+  // of *pages[i], in object order.  Host-readable buffers are read here; any
+  // others go to the medium (PageMemorySource::ObjectChecksums) as one batch.
+  // Empty for an object that cannot be checksummed.  Reads the pages without
+  // the lock: the caller must hold them still, as a pending slot, a hold, a
+  // lease or a pin does.
+  std::vector<std::optional<uint32_t>> ChecksumObjects(
+      const std::vector<const std::string*>& keys,
+      const std::vector<const std::vector<PageLocation>*>& pages,
+      const std::vector<uint64_t>& sizes) const;
+  std::optional<uint32_t> ChecksumPages(const std::string& key,
+                                        const std::vector<PageLocation>& pages,
+                                        uint64_t size) const;
+  // This medium's bytes can be checksummed somewhere.
+  bool CanChecksum() const;
+
+  // The checksum of what landed in each slot of `slot_ids`, taken outside the
+  // lock.  Parallel to `slot_ids`; empty for an unknown slot.
+  std::vector<std::optional<uint32_t>> ChecksumPendingSlots(
+      const std::vector<uint64_t>& slot_ids, const std::vector<std::string>& keys) const;
+
+  // Caller MUST hold `mutex_` exclusively.  Withdraw the copy of `key` stamped
+  // `generation`: it stops resolving at once and a REMOVE goes to the master,
+  // but its pages are freed only once no lease, local reader or migration pin
+  // still covers them.  Evict() would refuse exactly those, which is why a bad
+  // copy is not evicted.  False if that copy is already gone.
+  bool QuarantineLocked(const std::string& key, uint64_t generation);
+
+  // Free `pages` now if nothing still reads them, else defer them to the reaper.
+  // Caller MUST hold `mutex_` exclusively.
+  void FreeOrDeferLocked(const std::string& key, std::vector<PageLocation> pages, int64_t lease_ns,
+                         std::shared_ptr<const void> hold, uint64_t pin_token);
   bool AbortLocked(uint64_t slot_id);
 
   // Single entry point for appending to the event outbox; when the outbox
@@ -486,6 +560,9 @@ class PageBackend : public MediumBackend {
     std::vector<PageLocation> pages;
     std::chrono::steady_clock::time_point release_at;
     std::shared_ptr<const void> hold;
+    // Nonzero: a migration pinned these pages when they were withdrawn, and
+    // they stay until pins_ no longer holds this token for the key.
+    uint64_t pin_token = 0;
   };
 
   TierType tier_;
@@ -582,6 +659,19 @@ class PageBackend : public MediumBackend {
   // for both constructors and so cannot reach through source_ unconditionally.
   mori::io::MemoryLocationType buffer_loc_ = mori::io::MemoryLocationType::CPU;
   int buffer_device_ = -1;
+
+  // ---- integrity ----
+  // PageMemorySource::HostReadable, mirrored like buffer_loc_.  The TierConfig
+  // constructor's buffers are the caller's host memory.
+  bool host_readable_ = true;
+  std::atomic<uint64_t> checksum_put_{0};
+  std::atomic<uint64_t> checksum_put_bytes_{0};
+  std::atomic<uint64_t> checksum_commit_mismatch_{0};
+  std::atomic<uint64_t> checksum_verify_ok_{0};
+  std::atomic<uint64_t> checksum_verify_bytes_{0};
+  std::atomic<uint64_t> checksum_verify_mismatch_{0};
+  std::atomic<uint64_t> checksum_verify_unchecked_{0};
+  std::atomic<uint64_t> checksum_move_source_mismatch_{0};
 
   bool owns_memory_ = false;  // true once Init() has self-allocated
   std::vector<TransferRef> owned_refs_;

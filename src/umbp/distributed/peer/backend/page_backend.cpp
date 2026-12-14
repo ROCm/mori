@@ -39,9 +39,11 @@
 #endif
 
 #include "mori/utils/mori_log.hpp"
+#include "umbp/common/checksum.h"
 #include "umbp/common/nic_limits.h"
 #include "umbp/common/numa_config.h"
 #include "umbp/common/parallel_for.h"
+#include "umbp/distributed/range_map.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
 
 namespace mori::umbp {
@@ -156,6 +158,7 @@ PageBackend::PageBackend(TierType tier, uint64_t page_size,
   // runs for the TierConfig constructor too, where there is no source.
   buffer_loc_ = source_->LocationType();
   buffer_device_ = source_->Device();
+  host_readable_ = source_->HostReadable();
   buffer_numa_nodes_ = NormalizeNumaNodes(std::move(numa_nodes));
   // Not yet configured — allocator_ stays null until Init() self-allocates.
 }
@@ -529,8 +532,8 @@ bool PageBackend::Commit(uint64_t slot_id, const std::string& key, uint64_t& byt
   return CommitLocked(slot_id, key, bytes_committed);
 }
 
-bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key,
-                               uint64_t& bytes_committed) {
+bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed,
+                               std::optional<uint32_t> checksum, std::optional<uint32_t> expected) {
   bytes_committed = 0;
   auto it = pending_.find(slot_id);
   if (it == pending_.end()) {
@@ -561,11 +564,31 @@ bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key,
     return true;
   }
 
+  // The bytes that landed are not the bytes the writer sent: publish nothing.
+  // The writer (a put, or a tier move) still holds its source and may retry.
+  if (checksum && expected && *checksum != *expected) {
+    checksum_commit_mismatch_.fetch_add(1, std::memory_order_relaxed);
+    MORI_UMBP_ERROR(
+        "[PageBackend] checksum mismatch at commit tier={} key='{}' size={} expected={:#010x} "
+        "actual={:#010x}: nothing published",
+        TierTypeName(tier_), key, it->second.size, *expected, *checksum);
+    if (allocator_) allocator_->Deallocate(it->second.pages);
+    pending_.erase(it);
+    return false;
+  }
+
   OwnedSlot owned;
   owned.pages = std::move(it->second.pages);
   owned.size = it->second.size;
   owned.hold = std::make_shared<char>();
   owned.generation = NextCopyGeneration();
+  // The writer's, which the bytes were just checked against; bytes this host
+  // cannot read keep it unchecked.
+  owned.checksum = expected;
+  if (expected) {
+    checksum_put_.fetch_add(1, std::memory_order_relaxed);
+    checksum_put_bytes_.fetch_add(owned.size, std::memory_order_relaxed);
+  }
   QueueEventLocked(KvEvent{KvEvent::Kind::ADD, key, tier_, owned.size});
   owned_[key] = std::move(owned);
   TouchLru(key, owned_[key]);
@@ -577,9 +600,23 @@ bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key,
 std::vector<CommitResult> PageBackend::BatchCommit(const std::vector<CommitRequest>& entries) {
   std::vector<CommitResult> out(entries.size());
   if (entries.empty()) return out;
+  // Only a commit that names its checksum has anything to be checked against.
+  std::vector<size_t> checked;
+  std::vector<uint64_t> slot_ids;
+  std::vector<std::string> keys;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (!entries[i].expected_checksum) continue;
+    checked.push_back(i);
+    slot_ids.push_back(entries[i].slot_id);
+    keys.push_back(entries[i].key);
+  }
+  std::vector<std::optional<uint32_t>> checksums(entries.size());
+  const auto sums = ChecksumPendingSlots(slot_ids, keys);
+  for (size_t j = 0; j < checked.size() && j < sums.size(); ++j) checksums[checked[j]] = sums[j];
   std::unique_lock<std::shared_mutex> lock(mutex_);
   for (size_t i = 0; i < entries.size(); ++i) {
-    out[i].success = CommitLocked(entries[i].slot_id, entries[i].key, out[i].bytes_committed);
+    out[i].success = CommitLocked(entries[i].slot_id, entries[i].key, out[i].bytes_committed,
+                                  checksums[i], entries[i].expected_checksum);
   }
   return out;
 }
@@ -595,14 +632,20 @@ bool PageBackend::BeginOwnerPull(uint64_t slot_id) {
   return true;
 }
 
-CommitResult PageBackend::FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) {
+CommitResult PageBackend::FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied,
+                                          std::optional<uint32_t> expected_checksum) {
+  // The pull hold keeps the slot from the reaper, so its pages are still the
+  // copy's when the lock is taken below.
+  const auto checksum = copied && expected_checksum ? ChecksumPendingSlots({slot_id}, {key}).front()
+                                                    : std::optional<uint32_t>{};
   std::unique_lock<std::shared_mutex> lock(mutex_);
   auto it = pending_.find(slot_id);
   if (it == pending_.end() || !it->second.owner_pull) return {};
   it->second.owner_pull = false;
   CommitResult result;
   if (copied)
-    result.success = CommitLocked(slot_id, key, result.bytes_committed);
+    result.success =
+        CommitLocked(slot_id, key, result.bytes_committed, checksum, expected_checksum);
   else
     AbortLocked(slot_id);
   return result;
@@ -647,6 +690,7 @@ ResolvedEntry PageBackend::Resolve(const std::string& key) {
   r.size = it->second.size;
   r.page_size = page_size_;
   r.generation = it->second.generation;
+  r.checksum = it->second.checksum;
   // Extend the read lease so concurrent Evict reports bytes_freed=0 for
   // this key.  CAS-max rather than a plain store: with a shared lock two
   // readers can renew the same key at once, and neither may shorten it.
@@ -685,6 +729,8 @@ std::vector<ResolvedEntry> PageBackend::BatchResolve(const std::vector<std::stri
     entry.size = it->second.size;
     entry.page_size = page_size_;
     entry.generation = it->second.generation;
+    // Taken with the pages, so it is the checksum of exactly the copy handed out.
+    entry.checksum = it->second.checksum;
     if (include_descs) entry.descs = BuildBufferDescsLocked(it->second.pages);
     if (reader == ResolveReader::kLocal) {
       entry.hold = it->second.hold;
@@ -711,8 +757,29 @@ bool PageBackend::AcquireMigrationRead(const std::string& key, ResolvedEntry* re
   resolved->pages = owned->second.pages;
   resolved->size = owned->second.size;
   resolved->page_size = page_size_;
+  resolved->generation = owned->second.generation;
+  resolved->checksum = owned->second.checksum;
   pins_[key] = PinState{next_pin_token_++, std::chrono::steady_clock::now()};
-  return true;
+  lock.unlock();
+
+  // A move must not copy bad bytes into a new tier and present them as good.
+  // Checked outside the lock; the pin just taken holds the pages.
+  if (!resolved->checksum) return true;
+  const std::optional<uint32_t> actual = ChecksumPages(key, resolved->pages, resolved->size);
+  if (!actual || *actual == *resolved->checksum) return true;
+
+  lock.lock();
+  pins_.erase(key);
+  if (QuarantineLocked(key, resolved->generation)) {
+    checksum_move_source_mismatch_.fetch_add(1, std::memory_order_relaxed);
+    MORI_UMBP_ERROR(
+        "[PageBackend] checksum mismatch at move source tier={} key='{}' size={} generation={} "
+        "expected={:#010x} actual={:#010x}: copy withdrawn, move abandoned",
+        TierTypeName(tier_), key, resolved->size, resolved->generation, *resolved->checksum,
+        *actual);
+  }
+  *resolved = ResolvedEntry{};
+  return false;
 }
 
 void PageBackend::ReleaseMigrationRead(const std::string& key) {
@@ -792,12 +859,268 @@ bool PageBackend::HasActivePinLocked(const std::string& key) const {
 }
 
 // ---------------------------------------------------------------------------
+//  Integrity (the writer's checksum checked at commit; copies checked on request)
+// ---------------------------------------------------------------------------
+
+std::vector<std::optional<uint32_t>> PageBackend::ChecksumObjects(
+    const std::vector<const std::string*>& keys,
+    const std::vector<const std::vector<PageLocation>*>& pages,
+    const std::vector<uint64_t>& sizes) const {
+  std::vector<std::optional<uint32_t>> out(keys.size());
+  const auto readable = [&](size_t i) {
+    if (pages[i] == nullptr || !SizeMatchesAllocation(sizes[i], pages[i]->size(), page_size_)) {
+      return false;
+    }
+    for (const PageLocation& page : *pages[i]) {
+      if (page.buffer_index >= buffer_bases_.size() ||
+          buffer_bases_[page.buffer_index] == nullptr) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto page_bytes = [&](size_t i, size_t j) {
+    const auto* base = static_cast<const uint8_t*>(buffer_bases_[(*pages[i])[j].buffer_index]);
+    return std::make_pair(
+        base + PageOffset((*pages[i])[j], page_size_),
+        LogicalPageBytes(j, pages[i]->size(), page_size_, static_cast<size_t>(sizes[i])));
+  };
+
+  if (host_readable_) {
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (!readable(i)) continue;
+      ObjectChecksumBuilder builder(*keys[i]);
+      for (size_t j = 0; j < pages[i]->size(); ++j) {
+        const auto [data, bytes] = page_bytes(i, j);
+        builder.Update(data, bytes);
+      }
+      out[i] = builder.Finish();
+    }
+    return out;
+  }
+
+  // Bytes the host cannot read go to the medium, the whole batch at once (HBM
+  // stages them through pinned host memory).  Pages that follow each other in
+  // a buffer go as one piece.
+  if (source_ == nullptr) return out;
+  std::vector<size_t> index;
+  std::vector<const std::string*> medium_keys;
+  std::vector<std::vector<DeviceChecksumPiece>> values;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (!readable(i)) continue;
+    std::vector<DeviceChecksumPiece> pieces;
+    for (size_t j = 0; j < pages[i]->size(); ++j) {
+      const auto [data, bytes] = page_bytes(i, j);
+      if (!pieces.empty() &&
+          static_cast<const uint8_t*>(pieces.back().data) + pieces.back().bytes == data) {
+        pieces.back().bytes += bytes;
+      } else {
+        pieces.push_back(DeviceChecksumPiece{data, bytes});
+      }
+    }
+    index.push_back(i);
+    medium_keys.push_back(keys[i]);
+    values.push_back(std::move(pieces));
+  }
+  std::vector<uint32_t> sums;
+  if (index.empty() || !source_->ObjectChecksums(medium_keys, values, &sums) ||
+      sums.size() != index.size()) {
+    return out;
+  }
+  for (size_t j = 0; j < index.size(); ++j) out[index[j]] = sums[j];
+  return out;
+}
+
+std::optional<uint32_t> PageBackend::ChecksumPages(const std::string& key,
+                                                   const std::vector<PageLocation>& pages,
+                                                   uint64_t size) const {
+  return ChecksumObjects({&key}, {&pages}, {size}).front();
+}
+
+bool PageBackend::CanChecksum() const { return host_readable_ || source_ != nullptr; }
+
+std::vector<std::optional<uint32_t>> PageBackend::ChecksumPendingSlots(
+    const std::vector<uint64_t>& slot_ids, const std::vector<std::string>& keys) const {
+  std::vector<std::optional<uint32_t>> out(slot_ids.size());
+  if (!CanChecksum() || slot_ids.empty()) return out;
+  // Page lists copied under the lock, bytes read outside it.  A slot's pages
+  // are its own for as long as it stays in pending_, and slot ids are never
+  // reused, so a slot CommitLocked still finds is the one these bytes came from.
+  // A slot that leaves meanwhile fails its commit, so its checksum is dropped.
+  std::vector<std::vector<PageLocation>> pages(slot_ids.size());
+  std::vector<uint64_t> sizes(slot_ids.size(), 0);
+  {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    for (size_t i = 0; i < slot_ids.size(); ++i) {
+      const auto it = pending_.find(slot_ids[i]);
+      if (it == pending_.end()) continue;
+      pages[i] = it->second.pages;
+      sizes[i] = it->second.size;
+    }
+  }
+  std::vector<size_t> index;
+  std::vector<const std::string*> batch_keys;
+  std::vector<const std::vector<PageLocation>*> batch_pages;
+  std::vector<uint64_t> batch_sizes;
+  for (size_t i = 0; i < slot_ids.size() && i < keys.size(); ++i) {
+    if (pages[i].empty()) continue;
+    index.push_back(i);
+    batch_keys.push_back(&keys[i]);
+    batch_pages.push_back(&pages[i]);
+    batch_sizes.push_back(sizes[i]);
+  }
+  const auto sums = ChecksumObjects(batch_keys, batch_pages, batch_sizes);
+  for (size_t j = 0; j < index.size(); ++j) out[index[j]] = sums[j];
+  return out;
+}
+
+std::vector<CopyCheck> PageBackend::VerifyCopies(const std::vector<std::string>& keys,
+                                                 const std::vector<uint64_t>& generations) {
+  std::vector<CopyCheck> out(keys.size(), CopyCheck::kGone);
+  if (keys.empty()) return out;
+  // Each copy as it is held now, and a hold on it: a held copy is neither
+  // evicted nor freed, so its bytes can be read without the lock.
+  struct Copy {
+    size_t index;
+    std::vector<PageLocation> pages;
+    uint64_t size;
+    uint64_t generation;
+    uint32_t expected;
+    std::shared_ptr<const void> hold;
+  };
+  std::vector<Copy> copies;
+  {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const auto it = owned_.find(keys[i]);
+      const uint64_t generation = i < generations.size() ? generations[i] : 0;
+      if (it == owned_.end() || (generation != 0 && it->second.generation != generation)) {
+        continue;
+      }
+      if (!it->second.checksum) {
+        out[i] = CopyCheck::kUnchecked;
+        checksum_verify_unchecked_.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      copies.push_back(Copy{i, it->second.pages, it->second.size, it->second.generation,
+                            *it->second.checksum, it->second.hold});
+    }
+  }
+  // One batch, so a medium that checksums elsewhere (HBM) does it in one go.
+  std::vector<const std::string*> batch_keys;
+  std::vector<const std::vector<PageLocation>*> batch_pages;
+  std::vector<uint64_t> batch_sizes;
+  for (const auto& copy : copies) {
+    batch_keys.push_back(&keys[copy.index]);
+    batch_pages.push_back(&copy.pages);
+    batch_sizes.push_back(copy.size);
+  }
+  const auto actual = ChecksumObjects(batch_keys, batch_pages, batch_sizes);
+
+  std::vector<size_t> bad;  // into copies
+  for (size_t j = 0; j < copies.size(); ++j) {
+    Copy& copy = copies[j];
+    // Let go first, so a copy withdrawn below that nobody else reads is freed
+    // at once rather than at the next reaper sweep.
+    copy.hold.reset();
+    if (!actual[j]) {
+      out[copy.index] = CopyCheck::kUnchecked;
+      checksum_verify_unchecked_.fetch_add(1, std::memory_order_relaxed);
+    } else if (*actual[j] == copy.expected) {
+      out[copy.index] = CopyCheck::kIntact;
+      checksum_verify_ok_.fetch_add(1, std::memory_order_relaxed);
+      checksum_verify_bytes_.fetch_add(copy.size, std::memory_order_relaxed);
+    } else {
+      bad.push_back(j);
+    }
+  }
+  if (bad.empty()) return out;
+
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  for (size_t j : bad) {
+    const Copy& copy = copies[j];
+    const std::string& key = keys[copy.index];
+    // A copy already gone was freed while it was being read, so the mismatch
+    // says nothing about its bytes and is not counted.
+    if (!QuarantineLocked(key, copy.generation)) continue;
+    out[copy.index] = CopyCheck::kWithdrawn;
+    checksum_verify_mismatch_.fetch_add(1, std::memory_order_relaxed);
+    MORI_UMBP_ERROR(
+        "[PageBackend] checksum mismatch tier={} key='{}' size={} generation={} "
+        "expected={:#010x} actual={:#010x}: copy withdrawn",
+        TierTypeName(tier_), key, copy.size, copy.generation, copy.expected, *actual[j]);
+  }
+  return out;
+}
+
+bool PageBackend::QuarantineLocked(const std::string& key, uint64_t generation) {
+  auto it = owned_.find(key);
+  if (it == owned_.end() || it->second.generation != generation) return false;
+  OwnedSlot& slot = it->second;
+  const auto pin = pins_.find(key);
+  FreeOrDeferLocked(key, std::move(slot.pages), slot.read_lease_ns.load(std::memory_order_relaxed),
+                    std::move(slot.hold), pin == pins_.end() ? 0 : pin->second.token);
+  QueueEventLocked(KvEvent{KvEvent::Kind::REMOVE, key, tier_, 0});
+  RemoveFromLru(slot);
+  owned_.erase(it);
+  return true;
+}
+
+void PageBackend::FreeOrDeferLocked(const std::string& key, std::vector<PageLocation> pages,
+                                    int64_t lease_ns, std::shared_ptr<const void> hold,
+                                    uint64_t pin_token) {
+  if (lease_ns <= SteadyNs(std::chrono::steady_clock::now()) && hold.use_count() <= 1 &&
+      pin_token == 0) {
+    if (allocator_) allocator_->Deallocate(pages);
+    return;
+  }
+  DeferredFree df;
+  df.key = key;
+  df.pages = std::move(pages);
+  df.release_at = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(lease_ns));
+  df.hold = std::move(hold);
+  df.pin_token = pin_token;
+  deferred_frees_.push_back(std::move(df));
+}
+
+std::vector<MetricSample> PageBackend::SampleMetrics() const {
+  // Only what the decorator cannot see from outside: whether a commit carried a
+  // checksum and held to it, and what VerifyCopies found.  Generic names with
+  // the specifics in event=, per the MediumBackend observability rule.
+  std::vector<MetricSample> out;
+  auto event = [&out](const char* name, const std::atomic<uint64_t>& v) {
+    const uint64_t n = v.load(std::memory_order_relaxed);
+    if (n == 0) return;
+    out.push_back(MetricSample{MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL,
+                               MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL_HELP,
+                               {{"event", name}},
+                               n});
+  };
+  auto bytes = [&out](const char* name, const std::atomic<uint64_t>& v) {
+    const uint64_t n = v.load(std::memory_order_relaxed);
+    if (n == 0) return;
+    out.push_back(MetricSample{MORI_UMBP_METRIC_BACKEND_MEDIUM_BYTES_TOTAL,
+                               MORI_UMBP_METRIC_BACKEND_MEDIUM_BYTES_TOTAL_HELP,
+                               {{"event", name}},
+                               n});
+  };
+  event("checksum_put", checksum_put_);
+  bytes("checksum_put", checksum_put_bytes_);
+  event("checksum_commit_mismatch", checksum_commit_mismatch_);
+  event("checksum_verify_ok", checksum_verify_ok_);
+  bytes("checksum_verify_ok", checksum_verify_bytes_);
+  event("checksum_verify_mismatch", checksum_verify_mismatch_);
+  event("checksum_verify_unchecked", checksum_verify_unchecked_);
+  event("checksum_move_source_mismatch", checksum_move_source_mismatch_);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 //  Clear (distributed clear; gates writes until the full-sync ack)
 // ---------------------------------------------------------------------------
 
 void PageBackend::ClearLocal() {
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  const auto now = std::chrono::steady_clock::now();
 
   // Pending slots become pre-clear via generation mismatch; their pages
   // stay reserved (RDMA write may still be in flight) and are freed by the
@@ -823,19 +1146,10 @@ void PageBackend::ClearLocal() {
   // may be in flight); free the rest immediately.  No
   // REMOVE events — the upcoming full-sync empty snapshot collapses
   // master's index.
-  const int64_t now_ns = SteadyNs(now);
   for (auto& [key, slot] : owned_) {
-    const int64_t lease_ns = slot.read_lease_ns.load(std::memory_order_relaxed);
-    if (lease_ns > now_ns || slot.hold.use_count() > 1) {
-      DeferredFree df;
-      df.key = key;
-      df.pages = std::move(slot.pages);
-      df.release_at = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(lease_ns));
-      df.hold = std::move(slot.hold);
-      deferred_frees_.push_back(std::move(df));
-      continue;
-    }
-    if (allocator_) allocator_->Deallocate(slot.pages);
+    FreeOrDeferLocked(key, std::move(slot.pages),
+                      slot.read_lease_ns.load(std::memory_order_relaxed), std::move(slot.hold),
+                      /*pin_token=*/0);
   }
   owned_.clear();
   {
@@ -1151,9 +1465,12 @@ void PageBackend::ReaperSweep() {
     }
   }
 
-  // Release ClearLocal()-deferred pages no lease or reader covers any more.
+  // Release deferred pages (ClearLocal, a withdrawn copy) that no lease, reader
+  // or migration pin covers any more.
   for (auto it = deferred_frees_.begin(); it != deferred_frees_.end();) {
-    if (it->release_at <= now && it->hold.use_count() <= 1) {
+    const auto pin = it->pin_token == 0 ? pins_.end() : pins_.find(it->key);
+    const bool pinned = pin != pins_.end() && pin->second.token == it->pin_token;
+    if (it->release_at <= now && it->hold.use_count() <= 1 && !pinned) {
       if (allocator_) allocator_->Deallocate(it->pages);
       MORI_UMBP_DEBUG("[PageBackend] released deferred key='{}' pages={}", it->key,
                       it->pages.size());

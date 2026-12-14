@@ -674,6 +674,19 @@ struct UMBPConfig {
   std::optional<uint64_t> page_size;
   UMBPSimConfig sim;
 
+  // End-to-end object checksums (UMBP_VERIFY_CRC), distributed and standalone
+  // modes.  A put checksums its source (CRC-32C over key and value) before
+  // sending it; the node that stores the object checks what landed against
+  // that and stores nothing if they differ.  A get checks what landed against
+  // the stored checksum and turns a mismatch into a miss, reporting it to the
+  // owner, which withdraws its copy if the copy is what went bad.  A read of
+  // part of an object, which has nothing to check, asks the owner to check its
+  // copy first.  Catches bad memory on the owner and corruption in transfer.
+  // Off by default: each side reads every byte once more, on the CPU (GPU
+  // buffers are copied through pinned host memory first).  Objects put with it
+  // off carry no checksum and are served unchecked either way.
+  bool verify_crc = false;
+
   bool ValidateStorageConfig(std::string* error_message = nullptr) const {
     if (sim.enabled && sim.profile_path.empty() &&
         (!standalone_process.has_value() || standalone_process->auto_start)) {
@@ -887,6 +900,7 @@ struct UMBPConfig {
       throw std::invalid_argument("UMBP_DRAM_PREFAULT_THREADS must be between 0 and 16");
     }
     cfg.dram.prefault = getenv_int("UMBP_DRAM_PREFAULT", cfg.dram.prefault ? 1 : 0) != 0;
+    cfg.verify_crc = getenv_int("UMBP_VERIFY_CRC", cfg.verify_crc ? 1 : 0) != 0;
 
     cfg.ssd.ssd_backend = getenv_str("UMBP_SSD_BACKEND", cfg.ssd.ssd_backend);
     if (cfg.ssd.ssd_backend == "file" && !std::getenv("UMBP_SSD_BACKEND") &&

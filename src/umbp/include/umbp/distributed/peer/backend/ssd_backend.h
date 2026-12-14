@@ -338,6 +338,9 @@ class SsdBackend : public MediumBackend {
   // Migration pins (a source read, or a target after commit): file range or staging.
   std::atomic<uint64_t> migrations_in_place_{0};
   std::atomic<uint64_t> migrations_staged_{0};
+  // Staged commits refused because the staging bytes did not match
+  // CommitRequest::expected_checksum.
+  std::atomic<uint64_t> staged_checksum_mismatches_{0};
   // Live arena occupancy, mirrored out of staging_page_used_ so SampleMetrics
   // can read it without taking mutex_ (the metrics tick must never contend with
   // a read).

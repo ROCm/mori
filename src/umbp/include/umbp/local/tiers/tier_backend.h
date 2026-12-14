@@ -76,12 +76,19 @@ struct RecordLocation {
   uint64_t readable_size = 0;  // 4 KiB-aligned padded length safe to read
   uint64_t value_size = 0;     // logical value length (<= readable_size)
   bool direct_io = false;      // fd is O_DIRECT — a hipFile fastpath precondition
+  // The record's checksum (ObjectChecksum of key + value); empty for a record
+  // written without one (kFlagNoCrc).
+  std::optional<uint32_t> checksum;
 };
 
 // Room for one value that a file engine writes in place at `location`.
 struct RecordReservation {
   RecordLocation location;
   uint64_t token = 0;  // tier-private
+  // Set before CommitRecord when the writer knows what the value must be: the
+  // tier reads the value back, refuses the commit on a mismatch, and otherwise
+  // records the checksum instead of committing the record without one.
+  std::optional<uint32_t> expected_checksum;
 };
 
 // Abstract base class for storage tier backends (SSD, SPDK, ...).
@@ -196,6 +203,9 @@ class TierBackend {
     return false;
   }
   virtual void AbortRecord(const std::string& /*key*/, const RecordReservation& /*r*/) {}
+  // CommitRecords refused because the value read back did not match
+  // RecordReservation::expected_checksum.
+  virtual uint64_t CommitChecksumMismatches() const { return 0; }
 
   // Which StorageTier does this backend represent?
   StorageTier tier_id() const { return tier_id_; }
