@@ -1,0 +1,168 @@
+# Copyright © Advanced Micro Devices, Inc. All rights reserved.
+#
+# MIT License
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""Read a UMBP store's pool-rules state and apply one change to it, from the command line.
+
+It runs where `mori.umbp` imports and the store is reachable: in the serving container, or
+anywhere with `--address` pointing at a standalone server's socket. Standard library and mori only.
+
+    python -m mori.umbp_tuning.ctl state [--address unix:/path/umbp.sock]
+        the pool-rules state, JSON on stdout
+    python -m mori.umbp_tuning.ctl apply [--address ...]
+        one write, JSON on stdin, then the state after it:
+          {"pool": P, "table": {...}}                  replaces the pool's table
+          {"tier": "DRAM", "high": 0.9, "low": 0.8}    sets a watermark pair on every backend of the
+                                                       medium; "tier": "backend:<name>" sets one
+          {"param": "evict.batch_keys", "value": 128}  sets one run-time parameter
+    python -m mori.umbp_tuning.ctl objects [--address ...]
+        the stored objects of the pool-rules classes: one line of JSON (format, pools by index,
+        now_unix_s, objects, and what the listing cost), then 32 bytes an object, little-endian:
+        label u64, bytes u64, tag u32, idle_ms u32, age_ms u32, reads u16, pool u8, tier u8.
+        No key and no content.
+
+Watermarks, run-time parameters and the object listing need a store that has them; without, the
+command says so and exits non-zero. A change the store rejects leaves what was in force.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+
+
+def client(address=None):
+    from mori.umbp import UMBPClient, UMBPConfig, UMBPStandaloneProcessConfig
+
+    config = UMBPConfig.from_environment()
+    if address:  # the store lives in umbp_standalone_server: forward to it
+        server = config.standalone_process or UMBPStandaloneProcessConfig()
+        server.address, server.auto_start = address, False
+        config.standalone_process = server
+    return UMBPClient(config)
+
+
+def main(argv=None, stdin=None) -> None:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("cmd", choices=("state", "apply", "objects"))
+    ap.add_argument(
+        "--address",
+        help="the standalone server's socket (else UMBP's environment decides)",
+    )
+    ap.add_argument(
+        "--slice-us",
+        type=int,
+        default=20,
+        help="objects: how long the store's lock is held at a time",
+    )
+    ap.add_argument(
+        "--gap-us", type=int, default=50, help="objects: the pause between two holds"
+    )
+    ap.add_argument(
+        "--budget-s",
+        type=float,
+        default=30.0,
+        help="objects: give the listing up after this long",
+    )
+    a = ap.parse_args(argv)
+    c = client(a.address)
+    if a.cmd == "objects":
+        return objects(c, a.slice_us, a.gap_us, a.budget_s)
+    if a.cmd == "apply":
+        op = json.load(stdin or sys.stdin)
+        try:
+            if "pool" in op:
+                c.set_pool_rules(op["pool"], json.dumps(op["table"]))
+            elif "param" in op:
+                if not hasattr(c, "set_runtime_param"):
+                    sys.exit("this store has no run-time parameters")
+                c.set_runtime_param(op["param"], op["value"])
+            else:
+                if not hasattr(c, "set_eviction_watermarks"):
+                    sys.exit("this store's watermarks cannot be set at run time")
+                c.set_eviction_watermarks(op["tier"], op["high"], op["low"])
+        except (
+            ValueError
+        ) as e:  # a table or a pair is taken whole or not at all: what was in force stays
+            sys.exit(f"rejected by UMBP: {e}")
+    text = c.get_pool_rules_state()
+    if not text:
+        sys.exit("this store has no pool rules")
+    print(text)
+
+
+def objects(c, slice_us: int, gap_us: int, budget_s: float, out=None) -> None:
+    if not hasattr(c, "list_pool_objects"):
+        sys.exit("this store lists no objects")
+    parts, page, began, restarts, hold, slices = (
+        [],
+        {"cursor": 0, "epoch": 0, "done": False},
+        time.monotonic(),
+        0,
+        0,
+        0,
+    )
+    while not page["done"]:
+        page = c.list_pool_objects(
+            cursor=page["cursor"],
+            epoch=page["epoch"],
+            max_objects=16384,
+            slice_us=slice_us,
+            gap_us=gap_us,
+        )
+        if page is None:
+            sys.exit(
+                "this store lists no objects (a server without the listing, or no pool rules)"
+            )
+        if page[
+            "restarted"
+        ]:  # the key table was rebuilt: what was listed may miss keys or repeat them
+            parts, restarts = [], restarts + 1
+        parts.append(page["records"])
+        hold, slices = max(hold, page["max_hold_ns"]), slices + page["slices"]
+        if time.monotonic() - began > budget_s or restarts > 3:
+            sys.exit(
+                f"the listing was given up after {time.monotonic() - began:.1f} s and {restarts} restarts"
+            )
+        if not page["done"]:
+            # a client in the store's own process takes one hold a call: the pause is here
+            time.sleep(gap_us * 1e-6)
+    body = b"".join(parts)
+    head = {
+        "format": 1,
+        "pools": list(page["pools"]),
+        "now_unix_s": page["now_unix_s"],
+        "objects": len(body) // 32,
+        "took_s": round(time.monotonic() - began, 4),
+        "slices": slices,
+        "max_hold_us": round(hold / 1e3, 1),
+        "restarts": restarts,
+    }
+    out = out or sys.stdout.buffer
+    out.write(json.dumps(head).encode() + b"\n" + body)
+    out.flush()
+
+
+if __name__ == "__main__":
+    main()
