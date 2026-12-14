@@ -1811,7 +1811,8 @@ inline constexpr uint64_t ccoSdmaSignalBytes() {
 // Bytes one lane's slot occupies, and how far apart consecutive lanes sit.
 template <bool localSignal, bool remoteSignal, bool signalPerCopy>
 inline constexpr uint64_t ccoSdmaStrideBytes() {
-  return CCO_SDMA_COPY_BYTES + (signalPerCopy ? ccoSdmaSignalBytes<localSignal, remoteSignal>() : 0);
+  return CCO_SDMA_COPY_BYTES +
+         (signalPerCopy ? ccoSdmaSignalBytes<localSignal, remoteSignal>() : 0);
 }
 
 // Bytes a group of `n` lanes must reserve.
@@ -1887,9 +1888,9 @@ struct ccoSdmaRect {
 };
 
 inline __device__ void ccoSdmaWriteCopy2D(uint32_t* queueBuf, uint64_t at, const ccoSdmaRect& r) {
-  ccoSdmaWritePacket(queueBuf, at,
-                     ccoCreateCopy2DPacket(r.src, r.srcPitch, r.dst, r.dstPitch, r.widthBytes,
-                                           r.height));
+  ccoSdmaWritePacket(
+      queueBuf, at,
+      ccoCreateCopy2DPacket(r.src, r.srcPitch, r.dst, r.dstPitch, r.widthBytes, r.height));
 }
 
 #if defined(CCO_GFX125X)

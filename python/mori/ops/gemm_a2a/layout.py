@@ -309,7 +309,8 @@ def boundary_schedule(
     last = per % wave or wave
     if per <= last:
         return None
-    keep = -(-last // (2 * n_blocks_per_peer))  # rows kept: about half of the last wave's
+    # rows kept: about half of the last wave's
+    keep = -(-last // (2 * n_blocks_per_peer))
     moved_each = last - keep * n_blocks_per_peer
     lists = [[order[XCDS * i + x] for i in range(per)] for x in range(XCDS)]
     own = [x for x in range(XCDS) if x % world_size == 0]
@@ -330,7 +331,11 @@ def boundary_schedule(
         lists[x] = head[: per - take - last] + mine + head[per - take - last :]
     for j, x in enumerate(remote):
         r = lists[x]
-        lists[x] = r[: cut - moved_each] + fillers[j * moved_each : (j + 1) * moved_each] + r[cut:]
+        lists[x] = (
+            r[: cut - moved_each]
+            + fillers[j * moved_each : (j + 1) * moved_each]
+            + r[cut:]
+        )
     out = [None] * grid
     for x in range(XCDS):
         for i, t in enumerate(lists[x]):
@@ -343,7 +348,10 @@ def default_schedule(
 ) -> str:
     """``"boundary"`` in its region (BOUNDARY_MIN_WK, BOUNDARY_MIN_WAVES), else
     ``"rotated"``; ``boundary_schedule`` may still find it does not apply."""
-    if world_size * k >= BOUNDARY_MIN_WK and m_tiles * n_blocks >= BOUNDARY_MIN_WAVES * num_cus:
+    if (
+        world_size * k >= BOUNDARY_MIN_WK
+        and m_tiles * n_blocks >= BOUNDARY_MIN_WAVES * num_cus
+    ):
         return "boundary"
     return "rotated"
 
@@ -651,11 +659,15 @@ class A2aConfig:
     @property
     def sched_off(self) -> int:
         """This shape slot's schedule table."""
-        return self.sched_region_off + self.counter_shape_index * self.sched_capacity * 4
+        return (
+            self.sched_region_off + self.counter_shape_index * self.sched_capacity * 4
+        )
 
     @property
     def sched_bytes(self) -> int:
-        return _align_up(self.sched_capacity * 4 * self.counter_shape_slots, SIGNAL_ALIGN)
+        return _align_up(
+            self.sched_capacity * 4 * self.counter_shape_slots, SIGNAL_ALIGN
+        )
 
     @property
     def signal_bytes(self) -> int:

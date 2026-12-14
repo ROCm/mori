@@ -188,7 +188,9 @@ def _tile_arms(m: int, n: int, k: int, quant: str, world: int, num_cus: int):
         boundary_schedule(m // pick, n // world // 256, world, r, num_cus) is not None
         for r in range(world)
     ):
-        arms.append((f"boundary t{pick}", ["--block-m", str(pick), "--schedule", "boundary"]))
+        arms.append(
+            (f"boundary t{pick}", ["--block-m", str(pick), "--schedule", "boundary"])
+        )
     return arms
 
 
@@ -203,7 +205,16 @@ def _cases(a, world: int, num_cus: int):
                     (f"before t{before}", ["--block-m", str(before)]),
                     ("after", ["--block-m", "0", "--schedule", "auto"]),
                 ):
-                    argv = ["--mode", "fused-sdma", "-m", str(m), "-n", str(n), "-k", str(k)]
+                    argv = [
+                        "--mode",
+                        "fused-sdma",
+                        "-m",
+                        str(m),
+                        "-n",
+                        str(n),
+                        "-k",
+                        str(k),
+                    ]
                     argv += ["--quant", a.quant, "--chunk-rule", "waves", *extra]
                     out.append((f"{name}@M{m} {label}", name, m, argv))
     elif a.arms == "tiles":
@@ -211,7 +222,16 @@ def _cases(a, world: int, num_cus: int):
             for name, shape in TILE_SHAPES[a.suite].items():
                 n, k = shape["n"], shape["k"]
                 for label, extra in _tile_arms(m, n, k, a.quant, world, num_cus):
-                    argv = ["--mode", "fused-sdma", "-m", str(m), "-n", str(n), "-k", str(k)]
+                    argv = [
+                        "--mode",
+                        "fused-sdma",
+                        "-m",
+                        str(m),
+                        "-n",
+                        str(n),
+                        "-k",
+                        str(k),
+                    ]
                     argv += ["--quant", a.quant, "--chunk-rule", "waves", *extra]
                     out.append((f"{name}@M{m} {label}", name, m, argv))
     elif a.arms == "ab":
@@ -271,7 +291,9 @@ def main() -> int:
     ap.add_argument("--suite", choices=("models", "minimax"), required=True)
     ap.add_argument("--quant", default="ptpc")
     ap.add_argument("--alt-tile", action="store_true")
-    ap.add_argument("--arms", choices=("default", "ab", "tiles", "confirm"), default="default")
+    ap.add_argument(
+        "--arms", choices=("default", "ab", "tiles", "confirm"), default="default"
+    )
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--round-offset", type=int, default=0)
     ap.add_argument("--warmup", type=int, default=30)
