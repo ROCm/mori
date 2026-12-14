@@ -151,14 +151,14 @@ int ShardedSsdTier::PickShardLocked(size_t size, size_t key_len) const {
   if (best >= 0) return best;
   // Every shard is full or has a need (RefreshHintsLocked).  An offset_allocator
   // shard with a need can have room left.  The shard whose largest free range
-  // fits still takes the record.  (0 for the segment layout, which is skipped
-  // only when it is full.)  Writes that are not complete can use that range.
+  // fits still takes the record.  (A segment shard gets here only when it is
+  // full.)  Writes that are not complete can use that range.
   // Thus subtract their records from it.  The result is the smallest size that
   // the range can have, and two records do not get the same space.
   const uint64_t record = segment::RecordBytes(key_len, size);
   uint64_t best_hole = 0;
   for (size_t i = 0; i < shards_.size(); ++i) {
-    const uint64_t largest = shards_[i]->SpaceStats().largest_free_bytes;
+    const uint64_t largest = shards_[i]->LargestPlaceableBytes();
     const uint64_t hole = largest > unwritten_bytes_[i] ? largest - unwritten_bytes_[i] : 0;
     if (hole >= record && hole > best_hole) {
       best = static_cast<int>(i);
@@ -410,9 +410,15 @@ uint64_t ShardedSsdTier::ContiguousNeedBytes() const {
   if (need == 0) return 0;
   if (overwrite) return need;
   for (const auto& s : shards_) {
-    if (s->SpaceStats().largest_free_bytes >= need) return 0;
+    if (s->LargestPlaceableBytes() >= need) return 0;
   }
   return need;
+}
+
+uint64_t ShardedSsdTier::LargestPlaceableBytes() const {
+  uint64_t best = 0;
+  for (const auto& s : shards_) best = std::max(best, s->LargestPlaceableBytes());
+  return best;
 }
 
 std::optional<RecordLocation> ShardedSsdTier::LocateRecord(const std::string& key) {

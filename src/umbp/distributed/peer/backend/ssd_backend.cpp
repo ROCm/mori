@@ -291,25 +291,18 @@ TierCapacity SsdBackend::Capacity() const {
   const uint64_t staging_capacity =
       static_cast<uint64_t>(staging_page_used_.size()) * cfg_.page_size;
   cap.max_allocatable_bytes = std::min({cap.available_bytes, cap.total_bytes, staging_capacity});
-  cap.contiguous_need_bytes = ssd_->ContiguousNeedBytes();
-  // offset_allocator layout: a record must fit in one free range.  So placement
-  // gets at most the largest free range.  A record of that size or smaller fits.
-  // Under GDS, freed allocations wait for the end of the read lease.  Meanwhile
-  // they count as free, so eviction does not evict again for them
-  // (SSDTier::Capacity()).  But the tier cannot place a record on them until the
-  // lease ends, so placement gets only the rest.  (1, not 0: 0 means "not
-  // reported" to the router.)
-  if (cfg_.ssd.ssd.layout_mode == UMBPSsdLayoutMode::OffsetAllocator && cap.available_bytes > 0) {
-    const TierSpaceStats space = ssd_->SpaceStats();
-    uint64_t placeable = space.largest_free_bytes;
-    if (gds_enabled_) {
-      placeable = std::min(placeable, cap.total_bytes > space.allocated_bytes
-                                          ? cap.total_bytes - space.allocated_bytes
-                                          : 0);
-    }
-    cap.max_allocatable_bytes =
-        std::max<uint64_t>(1, std::min(cap.max_allocatable_bytes, placeable));
+  // The tier tells the largest record it can place now (for offset_allocator,
+  // its largest free range).  Under GDS, a freed allocation waits for the end
+  // of the read lease.  Meanwhile it counts as free in `available_bytes`, so
+  // eviction does not evict again for it (SSDTier::Capacity()).  But the tier
+  // cannot place a record on it yet, so the tier does not count it here.  0
+  // means "not reported" to the router, so a tier with free bytes but no room
+  // for a record reports 1.
+  const uint64_t placeable = ssd_->LargestPlaceableBytes();
+  if (placeable < cap.max_allocatable_bytes) {
+    cap.max_allocatable_bytes = std::max<uint64_t>(1, placeable);
   }
+  cap.contiguous_need_bytes = ssd_->ContiguousNeedBytes();
   return cap;
 }
 

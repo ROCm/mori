@@ -171,6 +171,14 @@ class TierBackend {
   // eviction runs.  0 means no need.  Default: 0.
   virtual uint64_t ContiguousNeedBytes() const { return 0; }
 
+  // The largest record that this tier can place now.  The router sends no
+  // larger record to this tier.  Default: the free bytes, for a tier that can
+  // place a record in any free bytes.
+  virtual uint64_t LargestPlaceableBytes() const {
+    const auto [used, total] = Capacity();
+    return total > used ? static_cast<uint64_t>(total - used) : 0;
+  }
+
   // Batch write: write multiple keys in one call.
   // Default loops over Write(). Override for deep-queue NVMe pipeline.
   virtual std::vector<bool> BatchWrite(const std::vector<std::string>& keys,

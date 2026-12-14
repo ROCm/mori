@@ -1355,6 +1355,14 @@ uint64_t SSDTier::ContiguousNeedBytes() const {
   return starved_need_bytes_;
 }
 
+uint64_t SSDTier::LargestPlaceableBytes() const {
+  if (!offset_allocator_layout()) return TierBackend::LargestPlaceableBytes();
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!allocator_) return 0;
+  SweepFreedAllocationsLocked();
+  return allocator_->largestFreeRange();
+}
+
 TierSpaceStats SSDTier::SpaceStats() const {
   TierSpaceStats out;
   {

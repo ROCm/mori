@@ -876,6 +876,34 @@ void LeaveOne32KiBRange(SSDTier& tier) {
   ASSERT_EQ(tier.ContiguousNeedBytes(), 40 * kKiB);
 }
 
+// Each tier tells the largest record it can place now.  The segment layout
+// places a record in any free bytes.  The offset_allocator layout needs one free
+// range.  The sharded tier gives the best shard, because a record goes to one
+// shard.  SsdBackend gives this number to the router.
+TEST_F(OffsetAllocatorLayout, EachTierTellsTheLargestRecordItCanPlace) {
+  const std::string seg_dir = Dir("placeable_segment");
+  UMBPSsdConfig seg_cfg = OffsetAllocatorConfig(seg_dir, 512 * kKiB);
+  seg_cfg.layout_mode = UMBPSsdLayoutMode::SegmentedLog;
+  SSDTier segment(seg_dir, 512 * kKiB, seg_cfg);
+  const auto v = ValueFor(1, kSmallValue);
+  ASSERT_TRUE(segment.Write("s", v.data(), v.size()));
+  const auto [seg_used, seg_total] = segment.Capacity();
+  EXPECT_EQ(segment.LargestPlaceableBytes(), seg_total - seg_used);
+
+  auto offset = MakeTier(Dir("placeable_offset"), 512 * kKiB);
+  ASSERT_NO_FATAL_FAILURE(LeaveOne32KiBRange(*offset));
+  const auto [used, total] = offset->Capacity();
+  EXPECT_EQ(total - used, 4 * 8 * kKiB + 0u) << "4 free 8 KiB records";
+  EXPECT_EQ(offset->LargestPlaceableBytes(), 32 * kKiB);
+
+  std::vector<std::unique_ptr<TierBackend>> shards;
+  shards.push_back(std::move(offset));
+  auto empty = MakeTier(Dir("placeable_empty"), 256 * kKiB);
+  shards.push_back(std::move(empty));
+  ShardedSsdTier sharded(std::move(shards));
+  EXPECT_EQ(sharded.LargestPlaceableBytes(), 256 * kKiB);
+}
+
 // Two shards, each with one free range of 4 records.  The records of one batch
 // count against that range, so 4 records go to each shard and all 8 fit.
 // Before, each record saw the full range of the first shard: 8 records went

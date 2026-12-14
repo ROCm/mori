@@ -90,6 +90,8 @@ class ShardedSsdTier : public TierBackend {
   // (PickShardLocked), so no eviction is necessary.  An overwrite cannot move:
   // when a shard refused an overwrite, its need is reported in all cases.
   uint64_t ContiguousNeedBytes() const override;
+  // A record goes to one shard: the largest answer of a shard.
+  uint64_t LargestPlaceableBytes() const override;
   std::optional<RecordLocation> LocateRecord(const std::string& key) override;
   std::optional<RecordReservation> ReserveRecord(const std::string& key, size_t size) override;
   bool CommitRecord(const std::string& key, const RecordReservation& r) override;

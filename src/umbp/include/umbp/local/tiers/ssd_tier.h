@@ -107,6 +107,10 @@ class SSDTier : public TierBackend {
   // offset_allocator layout: the size of the last refused record while no free
   // range can hold it (see starved_need_bytes_).  0 for the segment layout.
   uint64_t ContiguousNeedBytes() const override;
+  // offset_allocator layout: a record must fit in one free range, so this is
+  // the largest free range.  A freed allocation that waits for the end of a
+  // read lease is not free yet.  Segment layout: the free bytes.
+  uint64_t LargestPlaceableBytes() const override;
   void Clear() override;
   std::vector<char> Read(const std::string& key) override;
   TierCapabilities Capabilities() const override;
