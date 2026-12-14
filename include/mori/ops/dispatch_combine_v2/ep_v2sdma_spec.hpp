@@ -21,8 +21,8 @@
 // SOFTWARE.
 //
 // ---------------------------------------------------------------------------
-// Host side of intranode_kernel="v2_sdma" (ep_v2sdma_kernel.hpp): the kernel
-// enum, entry names, rendering and launch geometry.
+// Host side of v2_sdma (ep_v2sdma_kernel.hpp): the kernel enum, entry names, rendering
+// and launch geometry.
 //
 // The Request, the Cfg and the Args are the internode family's: the kernels are
 // specialised on the same shape and launched against the same argument struct.

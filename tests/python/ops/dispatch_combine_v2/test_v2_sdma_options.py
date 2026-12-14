@@ -19,10 +19,11 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""intranode_kernel="v2_sdma" host checks: imports Torch/native bindings, but uses no GPU."""
+"""v2_sdma host checks: imports Torch/native bindings, but uses no GPU."""
 
 import collections
 import contextlib
+import dataclasses
 import os
 import re
 import unittest
@@ -45,7 +46,7 @@ from mori.ops.dispatch_combine_v2.v2_sdma_regions import (
 )
 
 _ENV = {"MORI_ENABLE_SDMA": "1"}
-_NEED = "intranode_kernel='v2_sdma' needs"
+_NEED = "v2_sdma needs"
 _STREAM = 0x5EED
 # Above any user-space address, so no CPU tensor overlaps the fake arena.
 _ARENA_BASE = 1 << 60
@@ -68,7 +69,7 @@ def _base(**overrides):
 
 
 def _cfg(**overrides):
-    return _base(**{"intranode_kernel": "v2_sdma", **overrides})
+    return _base(**{"v2_sdma": True, **overrides})
 
 
 def _op(arch="gfx950", mp=256, device=0):
@@ -236,22 +237,28 @@ def _buckets(op, key="recv"):
 class V2SdmaConfigTest(unittest.TestCase):
     def test_default_family_is_v2(self):
         cfg = _base()
-        self.assertEqual(cfg.intranode_kernel, "v2")
+        self.assertIs(cfg.v2_sdma, False)
         self.assertIs(cfg.v2_sdma_own_queue, False)
-        for bad in ("v3", "V2_SDMA", "sdma", ""):
-            with (
-                self.subTest(bad=bad),
-                self.assertRaisesRegex(ValueError, "intranode_kernel must be one of"),
-            ):
-                _base(intranode_kernel=bad)
+        self.assertIsNone(cfg.v2_sdma_queue_count)
+        self.assertFalse(hasattr(cfg, "intranode_kernel"))
+        for name in ("v2_sdma", "v2_sdma_own_queue"):
+            for bad in ("v2_sdma", 1, None):
+                with (
+                    self.subTest(name=name, bad=bad),
+                    self.assertRaisesRegex(ValueError, f"{name} must be True or False"),
+                ):
+                    _base(**{name: bad})
 
     def test_refusals_name_the_switch(self):
         for overrides, needle in (
             (dict(async_ll=True), "async_ll=False"),
+            (dict(async_ll_own_sdma_queue=True), "async_ll_own_sdma_queue=False"),
+            (dict(async_ll_transport="lsa"), "async_ll_transport left at its default"),
             (dict(kernel_backend="flydsl"), "kernel_backend='hip' or unset"),
             (dict(quant_type="fp8_blockwise_1x128"), "quant_type='none'"),
             (dict(combine_mode="scatter"), "combine_mode='gather'"),
             (dict(enable_std_moe=True), "enable_std_moe=False"),
+            (dict(low_latency=True), "low_latency unset or False"),
             (dict(world_size=16, gpu_per_node=8), "one node"),
         ):
             with (
@@ -267,13 +274,24 @@ class V2SdmaConfigTest(unittest.TestCase):
         self.assertIn("async_ll=False", str(cm.exception))
         self.assertIn("combine_mode='gather'", str(cm.exception))
         self.assertEqual(_cfg(kernel_backend="hip").kernel_backend, "hip")
+        self.assertIs(_cfg(low_latency=False).low_latency, False)
 
     def test_own_queue_needs_v2_sdma(self):
         self.assertIs(_cfg(v2_sdma_own_queue=True).v2_sdma_own_queue, True)
-        with self.assertRaisesRegex(
-            ValueError, re.escape("v2_sdma_own_queue needs intranode_kernel='v2_sdma'")
-        ):
-            _base(v2_sdma_own_queue=True)
+        self.assertEqual(_cfg(v2_sdma_queue_count=6).v2_sdma_queue_count, 6)
+        need = "v2_sdma_own_queue and v2_sdma_queue_count need v2_sdma=True"
+        for overrides in (dict(v2_sdma_own_queue=True), dict(v2_sdma_queue_count=2)):
+            with (
+                self.subTest(overrides=overrides),
+                self.assertRaisesRegex(ValueError, re.escape(need)),
+            ):
+                _base(**overrides)
+        for bad in (0, 9, -1, 2.0, "2", True):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(ValueError, r"v2_sdma_queue_count must be"),
+            ):
+                _cfg(v2_sdma_queue_count=bad)
 
     def test_not_an_async_ll_op(self):
         cfg = _cfg()
@@ -292,19 +310,37 @@ class V2SdmaConfigTest(unittest.TestCase):
                 self.assertEqual(
                     (cfg.dispatch_block_num, cfg.combine_block_num), (world, world)
                 )
+                self.assertEqual(cfg.warp_num_per_block, 4)
                 self.assertEqual(cfg.combine_warp_num_per_block, 16)
                 self.assertIsNone(cfg.schedule)
-        # Block counts and the schedule are not the caller's; the receive width is.
+                # A built config's own values are accepted, so replace() works.
+                again = dataclasses.replace(cfg, hidden_dim=4096)
+                self.assertEqual(again.dispatch_block_num, world)
+        # The receive width is the caller's; equal pins are accepted.
         pinned = _cfg(
-            dispatch_block_num=3,
-            combine_block_num=5,
-            warp_num_per_block=2,
+            dispatch_block_num=8,
+            combine_block_num=8,
+            warp_num_per_block=4,
             combine_warp_num_per_block=8,
-            schedule=((None, 1, 2, 3, 4),),
         )
         self.assertEqual((pinned.dispatch_block_num, pinned.combine_block_num), (8, 8))
         self.assertEqual(pinned.combine_warp_num_per_block, 8)
-        self.assertIsNone(pinned.schedule)
+        for overrides, needle in (
+            (dict(dispatch_block_num=3), "dispatch_block_num=3 (it runs 8)"),
+            (dict(combine_block_num=5), "combine_block_num=5 (it runs 8)"),
+            (dict(warp_num_per_block=2), "warp_num_per_block=2 (it runs 4)"),
+            (dict(schedule=((None, 8, 4, 8, 16),)), "schedule (it has one geometry)"),
+        ):
+            with (
+                self.subTest(overrides=overrides),
+                self.assertRaisesRegex(
+                    ValueError,
+                    re.escape("v2_sdma fixes its launch geometry")
+                    + ".*"
+                    + re.escape(needle),
+                ),
+            ):
+                _cfg(**overrides)
 
     def test_backend_is_hip(self):
         cfg, v2 = _cfg(), _base()
@@ -344,7 +380,8 @@ class V2SdmaGateTest(unittest.TestCase):
         ):
             with self.subTest(overrides=overrides):
                 self.assertEqual(self.refusals(cfg=_cfg(**overrides)), ())
-        for value in ("1", "true", "True"):
+        # As C++ env::IsEnvVarEnabled reads it.
+        for value in ("1", "true", "True", "on", "YES", "2"):
             self.assertEqual(self.refusals({"MORI_ENABLE_SDMA": value}), ())
         for combine in ("pair", "stream", "auto"):
             env = dict(_ENV, MORI_V2_SDMA_COMBINE=combine)
@@ -380,8 +417,11 @@ class V2SdmaGateTest(unittest.TestCase):
             (_ENV, dict(max_num_inp_token_per_rank=65535), "gfx950", "at most 65534"),
             (_ENV, dict(scale_dim=3, scale_type_size=1), "gfx950", "whole dwords"),
             ({}, {}, "gfx950", "MORI_ENABLE_SDMA=1"),
+            ({"MORI_ENABLE_SDMA": ""}, {}, "gfx950", "MORI_ENABLE_SDMA=1"),
             ({"MORI_ENABLE_SDMA": "0"}, {}, "gfx950", "MORI_ENABLE_SDMA=1"),
-            ({"MORI_ENABLE_SDMA": "yes"}, {}, "gfx950", "MORI_ENABLE_SDMA=1"),
+            ({"MORI_ENABLE_SDMA": "Off"}, {}, "gfx950", "MORI_ENABLE_SDMA=1"),
+            ({"MORI_ENABLE_SDMA": "no"}, {}, "gfx950", "MORI_ENABLE_SDMA=1"),
+            ({"MORI_ENABLE_SDMA": "FALSE"}, {}, "gfx950", "MORI_ENABLE_SDMA=1"),
         ):
             with self.subTest(env=env, overrides=overrides, arch=arch):
                 bad = self.refusals(env, _cfg(**overrides), arch)
@@ -685,7 +725,10 @@ class V2SdmaBuildTest(unittest.TestCase):
         self.assertIsInstance(ks, KernelSet)
         self.assertIs(ks.paired_rounds, True)
         self.assertIs(ks.stages_in_kernel, True)
-        self.assertEqual(ks.capabilities, frozenset({"gather", "scales", "replay"}))
+        self.assertEqual(
+            ks.capabilities,
+            frozenset({"v2_sdma", "gather", "scales", "replay", "recv_cap"}),
+        )
         self.assertEqual(ks.unsupported, ())
         for split in ("dispatch_send", "dispatch_recv", "combine_send", "combine_recv"):
             self.assertIsNone(getattr(ks, split), split)
@@ -697,7 +740,10 @@ class V2SdmaBuildTest(unittest.TestCase):
         self.assertEqual(set(ks.dispatch_replay), {"d"})
         self.assertIsNot(ks.dispatch["d"], ks.dispatch_replay["d"])
         op._kernels = ks
-        self.assertEqual(op.capabilities, frozenset({"gather", "scales", "replay"}))
+        self.assertEqual(
+            op.capabilities,
+            frozenset({"v2_sdma", "gather", "scales", "replay", "recv_cap"}),
+        )
 
     def test_rank0_logs_and_ignores_asyncll_variables(self):
         env = {
@@ -739,7 +785,6 @@ class V2SdmaAllocTest(unittest.TestCase):
                     offStaging="inter_staging",
                     offDispatchOut="inter_dispatch_out",
                     offCombineOut="inter_combine_out",
-                    offDispatchStaging="inter_dispatch_staging",
                     offDispatchOutWeights="dispatch_out_weights",
                     offCombineOutWeights="combine_out_weights",
                     offOutIndices="out_indices",
@@ -751,6 +796,8 @@ class V2SdmaAllocTest(unittest.TestCase):
                 want = {k: arena.offset(v) for k, v in offsets.items()}
                 want.update(
                     window=arena.handle,
+                    # combine_in_view() is a local tensor, not a region.
+                    offDispatchStaging=0,
                     offOutScales=arena.offset("out_scales") if scales else 0,
                     rank=0,
                     lsaBase=0,
@@ -768,9 +815,8 @@ class V2SdmaAllocTest(unittest.TestCase):
                 self.assertEqual(replay.bound["replayMode"], 1)
                 # Capacity as the hint until a dispatch says otherwise; nothing to replay.
                 self.assertEqual(op._v2sdma_hint, m)
-                self.assertIsNone(op._v2sdma_fresh_map)
+                self.assertEqual(op._v2sdma_round, 0)
                 self.assertIs(op._v2sdma_has_weights, False)
-                self.assertIsNone(op._v2sdma_indices)
                 self.assertEqual(op._null_flat, w * m)
                 self.assertEqual(tuple(op.token_dest_map.shape), (m * topk,))
                 self.assertTrue(bool((op.routing_dest_map == w * m).all()))
@@ -788,6 +834,7 @@ class V2SdmaAllocTest(unittest.TestCase):
 class V2SdmaLaunchTest(unittest.TestCase):
     def dispatch(self, op, ks, replay=False, n=4, dest=None, **kwargs):
         x = torch.zeros(n, op.cfg.hidden_dim, dtype=torch.bfloat16)
+        kwargs.setdefault("indices", torch.zeros(n, 8, dtype=torch.int32))
         dest = op.routing_dest_map if dest is None else dest
         table = ks.dispatch_replay if replay else ks.dispatch
         with _no_gpu():
@@ -852,16 +899,40 @@ class V2SdmaLaunchTest(unittest.TestCase):
             (args["weightsBuf"], args["scalesBuf"]), (w.data_ptr(), s.data_ptr())
         )
         self.assertIs(op._v2sdma_has_weights, True)
-        self.assertIs(op._v2sdma_indices, idx)
         # Weights without tokens still make the round a weighted one.
         recv = torch.ones(op.cfg.effective_max_recv, 8)
         op.recv_weights = lambda: recv
         self.dispatch(op, ks, n=0, weights=SimpleNamespace(data_ptr=lambda: 0))
         self.assertEqual(log[-1][3]["weightsBuf"], recv.data_ptr())
         self.assertIs(op._v2sdma_has_weights, True)
-        self.assertIsNone(op._v2sdma_indices)
         self.dispatch(op, ks)
         self.assertIs(op._v2sdma_has_weights, False)
+        # No tokens: nothing of this rank's to fold, so no weights is fine too.
+        self.dispatch(op, ks, n=0)
+        self.assertIs(op._v2sdma_has_weights, True)
+
+    def test_indices_are_required(self):
+        op, ks, log = _ready()
+        n = len(log)
+        # Refused with or without tokens, so every rank refuses alike.
+        for tokens in (0, 4):
+            with self.assertRaisesRegex(ValueError, "needs indices"):
+                self.dispatch(op, ks, n=tokens, indices=None)
+        self.assertEqual(len(log), n)
+        self.dispatch(op, ks, n=0)  # an empty [0, topk] tensor
+        self.assertEqual(len(log), n + 1)
+
+    def test_missing_hint_warns_once_on_rank0(self):
+        op, _, _ = _ready()
+        with self.assertLogs(hip_backend.logger, level="WARNING") as cm:
+            op._set_segment_stride(None, 4, None)
+            op._set_segment_stride(None, 4, None)
+        self.assertEqual(len(cm.output), 1, cm.output)
+        self.assertIn("without max_num_inp_token_across_ranks", cm.output[0])
+        self.assertEqual(op._v2sdma_hint, 128)
+        op, _, _ = _ready(rank=1)
+        with self.assertNoLogs(hip_backend.logger, level="WARNING"):
+            op._set_segment_stride(None, 4, None)
 
     def test_small_dispatch_takes_rounds_up_to_its_hint(self):
         for env, small_max in (({}, 16), ({"MORI_V2_SDMA_SMALL_MAX": "64"}, 64)):
@@ -892,42 +963,63 @@ class V2SdmaLaunchTest(unittest.TestCase):
             _build({"MORI_V2_SDMA_SMALL_MAX": "-1"})
 
     def test_replay_takes_only_the_last_fresh_routing(self):
-        op, ks, log = _ready()
-        mine = op.routing_dest_map
-        other = torch.zeros_like(mine)
+        op, ks, _ = _ready()
         refused = "replays only the routing of the last"
-        # Nothing to replay before a fresh dispatch.
-        with self.assertRaisesRegex(ValueError, refused):
-            self.dispatch(op, ks, replay=True)
-        self.assertEqual(log, [])
-        self.dispatch(op, ks)
-        self.assertEqual(op._v2sdma_fresh_map, (mine.data_ptr(), 4))
-        self.dispatch(op, ks, replay=True)
-        self.assertEqual(_names(log), [("dispatch", 0), ("dispatch/replay", 0)])
-        # A replay keeps the fresh routing.
-        self.assertEqual(op._v2sdma_fresh_map, (mine.data_ptr(), 4))
-        for case, kwargs in (("map", dict(dest=other)), ("tokens", dict(n=3))):
-            with self.subTest(case=case), self.assertRaisesRegex(ValueError, refused):
-                self.dispatch(op, ks, replay=True, **kwargs)
-        self.assertEqual(len(log), 2)
-        # A fresh dispatch into another map moves the routing there.
-        self.dispatch(op, ks, dest=other)
-        with self.assertRaisesRegex(ValueError, refused):
-            self.dispatch(op, ks, replay=True)
-        self.dispatch(op, ks, replay=True, dest=other)
-        self.assertEqual(log[-1][0], "dispatch/replay")
 
-    def test_reset_clears_the_fresh_routing(self):
+        def handle():
+            h = SimpleNamespace(disp_dest_tok_id_map=op.routing_dest_map)
+            op._tag_routing_handle(h)
+            return h
+
+        # A from_tensors handle carries no tag. (Before a fresh dispatch no tagged
+        # handle of this op exists: a handle is tagged after a fresh round.)
+        untagged = SimpleNamespace(disp_dest_tok_id_map=op.routing_dest_map)
+        with self.assertRaisesRegex(ValueError, refused):
+            op._check_replay_handle(untagged)
+        self.dispatch(op, ks)
+        first = handle()
+        op._check_replay_handle(first)
+        # A replay keeps the fresh routing.
+        self.dispatch(op, ks, replay=True)
+        op._check_replay_handle(first)
+        # A fresh dispatch, with or without a handle, retires the older ones.
+        self.dispatch(op, ks)
+        with self.assertRaisesRegex(ValueError, refused):
+            op._check_replay_handle(first)
+        last = handle()
+        op._check_replay_handle(last)
+        # A copy pointed at another dest map.
+        moved = SimpleNamespace(**vars(last))
+        moved.disp_dest_tok_id_map = op.routing_dest_map.clone()
+        with self.assertRaisesRegex(ValueError, refused):
+            op._check_replay_handle(moved)
+        # Another op's handle of the same round.
+        other, other_ks, _ = _ready()
+        self.dispatch(other, other_ks)
+        self.dispatch(other, other_ks)
+        h = SimpleNamespace(disp_dest_tok_id_map=op.routing_dest_map)
+        other._tag_routing_handle(h)
+        self.assertEqual(h._v2sdma_round[1], op._v2sdma_round)
+        with self.assertRaisesRegex(ValueError, refused):
+            op._check_replay_handle(h)
+
+    def test_reset_retires_the_handles(self):
         op, ks, _ = _ready()
         self.dispatch(op, ks)
+        h = SimpleNamespace(disp_dest_tok_id_map=op.routing_dest_map)
+        op._tag_routing_handle(h)
+        op._check_replay_handle(h)
         op._asyncll_state = "dispatched"
         with _no_gpu():
             op.reset()
-        self.assertIsNone(op._v2sdma_fresh_map)
         self.assertEqual(op._asyncll_state, "idle")
         self.assertEqual(op.arena.zeroes, 1)
         with self.assertRaisesRegex(ValueError, "replays only the routing"):
-            self.dispatch(op, ks, replay=True)
+            op._check_replay_handle(h)
+
+    def test_peak_below_tokens_is_allowed(self):
+        op, _, _ = _ready()
+        self.assertIs(op._peak_picks_paths_only(), True)
 
     def test_combine_args(self):
         op, ks, log = _ready({"MORI_V2_SDMA_COMBINE": "pair"})
@@ -940,7 +1032,7 @@ class V2SdmaLaunchTest(unittest.TestCase):
         want = dict(
             curRankNumToken=4,
             dispDestTokIdMap=op.routing_dest_map.data_ptr(),
-            tokenIndices=idx.data_ptr(),
+            tokenIndices=0,  # no combine kernel reads it
             inpTokenBuf=inp.data_ptr(),
             weightsBuf=0,
             scalesBuf=0,
@@ -1029,15 +1121,24 @@ class V2SdmaLaunchTest(unittest.TestCase):
                 for *_, args in log:
                     self.assertEqual(args["weightsBuf"], staged.data_ptr())
 
-    def test_weight_fold_needs_dispatched_weights(self):
+    def test_weight_fold_without_dispatched_weights(self):
         op, ks, log = _ready()
+        rows = op.cfg.effective_max_recv
+        op.recv_weights = lambda: torch.zeros(rows, 8)
         self.dispatch(op, ks)
         log.clear()
+        # Launched, so the peers get this rank's replies; refused after it.
+        self.combine(op, ks, want_weights=True)
+        self.assertEqual(
+            _names(log), [("combine_send_fold", 0), ("combine_recv_fold", 8)]
+        )
         with self.assertRaisesRegex(ValueError, "carried no weights"):
-            self.combine(op, ks, want_weights=True)
-        self.assertEqual(log, [])
-        self.combine(op, ks)
-        self.assertEqual(_names(log), _PAIR)
+            op._raise_after_launch()
+        op._raise_after_launch()
+        # A rank without tokens has nothing to fold.
+        self.dispatch(op, ks, n=0)
+        self.combine(op, ks, n=0, want_weights=True)
+        self.assertIsNone(op._error_after_launch)
 
 
 class V2SdmaStageInputTest(unittest.TestCase):
@@ -1076,10 +1177,22 @@ class V2SdmaStageInputTest(unittest.TestCase):
         for src in (buf[0:16], buf[32:40], buf[20:20], torch.zeros(4, 64)):
             with self.subTest(shape=tuple(src.shape)):
                 self.assertIs(op._v2sdma_stage_input(src), src)
-        # combine_in_view()'s own region is not peer-written.
-        op, _ = self.op("inter_dispatch_staging", buf[16:32])
+        # A region peers do not write.
+        op, _ = self.op("inter_combine_out", buf[16:32])
         src = buf[18:21]
         self.assertIs(op._v2sdma_stage_input(src), src)
+
+    def test_combine_in_view_is_local(self):
+        op, _, _ = _ready()
+        with _no_gpu():
+            view = op.combine_in_view()
+        self.assertEqual(
+            tuple(view.shape), (op.cfg.effective_max_recv, op.cfg.hidden_dim)
+        )
+        self.assertEqual(view.dtype, op.cfg.combine_dtype)
+        self.assertEqual(view.device, op.dev)
+        self.assertIs(op.combine_in_view(), view)
+        self.assertEqual(op._combine_inp_ptr(), view.data_ptr())
 
 
 class V2SdmaRoundTripTest(unittest.TestCase):
@@ -1111,7 +1224,7 @@ class V2SdmaRoundTripTest(unittest.TestCase):
             out, outw = op.combine(y, routing=handle)
             self.assertEqual(_names(log)[1:], _PAIR)
             self.assertEqual(log[-1][3]["segStride"], 96)
-            self.assertEqual(log[-1][3]["tokenIndices"], idx.data_ptr())
+            self.assertEqual(log[-1][3]["tokenIndices"], 0)
             self.assertEqual(tuple(out.shape), (4, hidden))
             self.assertIsNone(outw)
             self.assertEqual(op._asyncll_state, "idle")
@@ -1126,7 +1239,7 @@ class V2SdmaRoundTripTest(unittest.TestCase):
             # After reset() the handle has nothing to replay.
             op.reset()
             n = len(log)
-            with self.assertRaisesRegex(ValueError, "replays only the routing"):
+            with self.assertRaisesRegex(ValueError, "v2_sdma replays only the routing"):
                 op.dispatch(x, w, None, idx, routing=handle)
             # Refused before the launch: the state and the hint stay.
             with self.assertRaisesRegex(NotImplementedError, "no segmented dispatch"):
@@ -1203,9 +1316,7 @@ class PairedRoundsGuardTest(unittest.TestCase):
         x = object()
         with self.assertRaisesRegex(
             ValueError,
-            re.escape(
-                "snapshot=True does not apply to async_ll or intranode_kernel='v2_sdma'"
-            ),
+            re.escape("snapshot=True does not apply to async_ll or v2_sdma"),
         ):
             op.dispatch(x, None, None, x, return_routing=True, snapshot=True)
         self.assertEqual(op._asyncll_state, "idle")
@@ -1217,7 +1328,6 @@ class V2SdmaArenaTest(unittest.TestCase):
         "inter_staging",
         "inter_dispatch_out",
         "inter_combine_out",
-        "inter_dispatch_staging",
         "dispatch_out_weights",
         "combine_out_weights",
         "out_indices",
@@ -1233,8 +1343,14 @@ class V2SdmaArenaTest(unittest.TestCase):
             name for name, _ in v2sdma_regions(_cfg(scale_dim=56, scale_type_size=4))
         ]
         self.assertEqual(scaled, self._NAMES + ["out_scales", "send_count"])
-        # Peers place rows straight into the packed regions: no AsyncLL landing.
-        for gone in ("inter_dispatch_inp", "inp_weights", "inter_combine_staging"):
+        # Peers place rows straight into the packed regions: no AsyncLL landing,
+        # and combine_in_view() is a local tensor.
+        for gone in (
+            "inter_dispatch_inp",
+            "inp_weights",
+            "inter_combine_staging",
+            "inter_dispatch_staging",
+        ):
             self.assertNotIn(gone, scaled)
 
     def test_region_sizes(self):
@@ -1265,7 +1381,7 @@ class V2SdmaArenaTest(unittest.TestCase):
         # Epochs at u64 [0, 2W), the round marker at [4W] (SyncRoundSlot).
         self.assertGreaterEqual(size["cross_device_barrier"], (4 * w + 1) * 8)
         # RecvCountSlot: one u64 per source.
-        self.assertGreaterEqual(size["recv_token_num"], w * 8)
+        self.assertEqual(size["recv_token_num"], w * 8)
         self.assertGreaterEqual(size["disp_tok_id_to_src_tok_id"], recv * 4)
 
     def test_views_fit_their_regions(self):
@@ -1287,7 +1403,6 @@ class V2SdmaArenaTest(unittest.TestCase):
                 recv, topk = cfg.effective_max_recv, cfg.num_experts_per_token
                 need = {
                     "disp_out": recv * cfg.token_nbytes,
-                    "out_tok": recv * cfg.hidden_dim * cfg.combine_elem_size,
                     "out_wts": recv * topk * 4,
                     "out_idx": recv * topk * 4,
                     "recv_to_src_token": recv * 4,
@@ -1300,8 +1415,6 @@ class V2SdmaArenaTest(unittest.TestCase):
                     self.assertEqual(op.scale_stride_bytes(), 0)
                 for view, nbytes in need.items():
                     self.assertGreaterEqual(size[op._region(view)], nbytes, view)
-                # combine_in_view() sits apart from what peers write.
-                self.assertEqual(op._region("out_tok"), "inter_dispatch_staging")
                 self.assertEqual(op._describe(cfg), ((), ()))
 
     def test_words_mirror_the_kernel_slots(self):
@@ -1415,7 +1528,7 @@ class V2SdmaWordViewTest(unittest.TestCase):
         with patch.object(hip_backend, "from_gpu_ptr", fake):
             self.assertEqual(op.hint_mismatches(), 3)
             self.assertEqual(seen, [(base + words["errors"] * 8, (2,), torch.int64)])
-            op.v2sdma_word_view("errors")
+            op._v2sdma_word_view("errors")
             self.assertEqual(len(seen), 1)  # cached
             for name, n, dtype in (
                 ("rows", 8, torch.int64),
@@ -1428,7 +1541,7 @@ class V2SdmaWordViewTest(unittest.TestCase):
                 ("progress2", 8, torch.int32),
             ):
                 with self.subTest(name=name):
-                    op.v2sdma_word_view(name)
+                    op._v2sdma_word_view(name)
                     ptr, shape, got = seen[-1]
                     self.assertEqual(
                         (ptr, shape, got), (base + words[name] * 8, (n,), dtype)
@@ -1440,8 +1553,8 @@ class V2SdmaWordViewTest(unittest.TestCase):
         op = object.__new__(EpDispatchCombineOpHip)
         self.assertEqual(op.hint_mismatches(), 0)
         op._v2sdma = False
-        with self.assertRaisesRegex(ValueError, "needs intranode_kernel='v2_sdma'"):
-            op.v2sdma_word_view("errors")
+        with self.assertRaisesRegex(ValueError, "needs v2_sdma=True"):
+            op._v2sdma_word_view("errors")
 
 
 class V2SdmaQueueOffsetTest(unittest.TestCase):
@@ -1457,25 +1570,45 @@ class V2SdmaQueueOffsetTest(unittest.TestCase):
     def test_step(self):
         take = hip_backend._take_sdma_queue_offset
         give = hip_backend._give_back_sdma_queue_offset
-        for i, (queues, step, want) in enumerate(
+        pair = (-1, 0, 1)
+        for i, (queues, step, span, want) in enumerate(
             (
-                (8, 2, [0, 2, 4, 6, 0]),
-                (6, 2, [0, 2, 4, 0]),
-                (4, 2, [0, 2, 0]),
-                (8, 1, [0, 1, 2, 3, 4]),
-                (2, 1, [0, 1, 0]),
+                # Each op's pair is apart from every earlier one's while there are any.
+                (8, 2, pair, [0, 4, 2, 6, 0]),
+                (6, 2, pair, [0, 2, 4, 0]),
+                (4, 2, pair, [0, 2, 0]),
+                (8, 1, (0,), [0, 1, 2, 3, 4]),
+                (2, 1, (0,), [0, 1, 0]),
             )
         ):
             with self.subTest(queues=queues, step=step):
                 dev = self._DEV + i
-                got = [take(dev, queues, step=step) for _ in want]
-                self.assertEqual(got, want)
-                for offset in got:
-                    give(dev, offset)
+                got = [take(dev, queues, step=step, span=span) for _ in want]
+                self.assertEqual([o for o, _ in got], want)
+                for o, held in got:
+                    self.assertEqual(
+                        held, tuple(sorted({(o + d) % queues for d in span}))
+                    )
+                    give(dev, held)
                 self.assertEqual(self.users(dev), {})
-        # AsyncLL's default step is unchanged.
+        # AsyncLL alone gets what it always did.
         dev = self._DEV + 9
-        self.assertEqual([take(dev, 4) for _ in range(5)], [0, 1, 2, 3, 0])
+        self.assertEqual([take(dev, 4)[0] for _ in range(5)], [0, 1, 2, 3, 0])
+
+    def test_asyncll_keeps_off_a_v2_sdma_pair(self):
+        def queue(n, dest, offset, paired):
+            q = (dest + offset) % n
+            return q & ~1 if paired else q
+
+        take = hip_backend._take_sdma_queue_offset
+        dev = self._DEV + 8
+        v2sdma, _ = take(dev, 8, step=2, span=(-1, 0, 1))
+        asyncll = [take(dev, 8)[0] for _ in range(5)]
+        self.assertEqual((v2sdma, asyncll), (0, [2, 3, 4, 5, 6]))
+        for dest in range(8):
+            pair = {queue(8, dest, v2sdma, True), queue(8, dest, v2sdma, True) + 1}
+            for o in asyncll:
+                self.assertNotIn(queue(8, dest, o, False), pair, (dest, o))
 
     def test_queue_count_is_what_the_kernels_use(self):
         count = hip_backend._v2sdma_sdma_queues
@@ -1486,6 +1619,8 @@ class V2SdmaQueueOffsetTest(unittest.TestCase):
         for env, want in (("6", 6), ("12", 8), ("0", 2), ("x", 2)):
             with patch.dict(os.environ, {"MORI_SDMA_NUM_CHANNELS": env}, clear=True):
                 self.assertEqual(count(None, False), want, env)
+                # The config's count wins over the env and the part's cap.
+                self.assertEqual(count("mi308x", True, 5), 5, env)
 
     def test_even_offsets_keep_pairs_apart(self):
         def queue(n, dest, offset):
@@ -1494,7 +1629,7 @@ class V2SdmaQueueOffsetTest(unittest.TestCase):
             return q & ~1 if n % 2 == 0 else q
 
         take = hip_backend._take_sdma_queue_offset
-        offsets = [take(self._DEV, 8, step=2) for _ in range(4)]
+        offsets = [take(self._DEV, 8, step=2, span=(-1, 0, 1))[0] for _ in range(4)]
         for dest in range(8):
             self.assertEqual(len({queue(8, dest, o) for o in offsets}), 4, dest)
         # Odd offsets would put two ops on one pair.
@@ -1515,7 +1650,7 @@ class V2SdmaQueueOffsetTest(unittest.TestCase):
                 (True, 2, [0, 0, 0], True),
                 (True, 3, [0, 1, 2], True),
                 (True, 6, [0, 2, 4, 0], True),
-                (True, 8, [0, 2, 4, 6], True),
+                (True, 8, [0, 4, 2, 6], True),
             )
         ):
             with self.subTest(own=own, queues=queues):

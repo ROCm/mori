@@ -104,12 +104,11 @@ COMB_MODE = os.environ.get("COMB_MODE", "push")
 # times the whole phase; the send/recv seam only pays off with real work in it,
 # and this bench has none to put there.
 ASYNC_LL = int(os.environ.get("ASYNC_LL", 0)) == 1
-# INTRANODE_KERNEL=v2_sdma builds the ops intranode_kernel="v2_sdma" (hip backend). It
-# pairs each dispatch with the next combine as AsyncLL does, so the paired-round rules
-# below apply to both (PAIRED): COMB_MODE=pull, no combine weights, the NaN reply
-# landing and CHECK_REPEAT.
-INTRANODE_KERNEL = os.environ.get("INTRANODE_KERNEL", "v2")
-V2SDMA = INTRANODE_KERNEL == "v2_sdma"
+# V2_SDMA=1 builds the ops with v2_sdma=True (hip backend; it fixes its own grid, so
+# leave DBN/DWPB/CBN unset). It pairs each dispatch with the next combine as AsyncLL
+# does, so the paired-round rules below apply to both (PAIRED): COMB_MODE=pull, no
+# combine weights, the NaN reply landing and CHECK_REPEAT.
+V2SDMA = int(os.environ.get("V2_SDMA", 0)) == 1
 PAIRED = ASYNC_LL or V2SDMA
 # "sdma" (copy engine, overlappable) or "lsa" (peer stores, faster on one node).
 ASYNC_LL_TRANSPORT = os.environ.get("ASYNC_LL_TRANSPORT", "sdma")
@@ -367,7 +366,7 @@ def main():
             combine_mode="scatter" if _SCATTER else "gather",
             async_ll=ASYNC_LL,
             async_ll_transport=ASYNC_LL_TRANSPORT,
-            intranode_kernel=INTRANODE_KERNEL,
+            v2_sdma=V2SDMA,
         )
         cfg = EpDispatchCombineConfig(
             **common,
@@ -383,7 +382,7 @@ def main():
             ):
                 raise ValueError(
                     f"BACKENDS entry {name!r}: "
-                    f"{INTRANODE_KERNEL if V2SDMA else 'AsyncLL' if ASYNC_LL else 'the gfx1250 LL128 plan for this shape'}"
+                    f"{'v2_sdma' if V2SDMA else 'AsyncLL' if ASYNC_LL else 'the gfx1250 LL128 plan for this shape'}"
                     " sets its own grid, so <backend>@<blocks> does not apply"
                 )
             cfg = regrid(cfg, common, int(blocks), int(warps) if warps else _G["DWPB"])
@@ -405,7 +404,7 @@ def main():
                 f" asyncll_quant={ASYNC_LL_QUANT}"
                 if ASYNC_LL
                 else (
-                    f" intranode_kernel={INTRANODE_KERNEL} v2_sdma_combine="
+                    f" v2_sdma=1 v2_sdma_combine="
                     f"{os.environ.get('MORI_V2_SDMA_COMBINE', 'auto')}"
                     if V2SDMA
                     else ""

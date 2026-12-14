@@ -825,7 +825,7 @@ TEST(AsyncLLMode, HostCfgAndRequestFieldCountsMatchTheirVisitors) {
 #endif
 
 // --------------------------------------------------------------------------
-// intranode_kernel="v2_sdma": the internode Request and Cfg, its own kernels.
+// v2_sdma: the internode Request and Cfg, its own kernels.
 // --------------------------------------------------------------------------
 
 namespace {

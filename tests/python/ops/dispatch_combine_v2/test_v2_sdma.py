@@ -19,8 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""intranode_kernel="v2_sdma" (every byte moved by the SDMA copy engines)
-correctness on one node.
+"""v2_sdma correctness on one node (every byte moved by the SDMA copy engines).
 
 A torchrun script, not a pytest file -- it needs eight ranks and a cco
 communicator, like its neighbours here.
@@ -139,7 +138,7 @@ def _cfg(d, hidden, topk, epr, m, fp8=False, **extra):
         num_experts_per_rank=epr,
         num_experts_per_token=topk,
         data_type=torch.bfloat16,
-        intranode_kernel="v2_sdma",  # picks the hip backend itself
+        v2_sdma=True,  # picks the hip backend itself
     )
     if fp8:
         kw.update(
@@ -915,18 +914,18 @@ def run_call_order(d, comm):
         )
         verified_round("first round after refusals")
 
-        # A round without weights, so a fold request below is refused.
+        # A round without weights: a fold request still runs, so no peer waits,
+        # then raises on every rank with tokens (all of them here).
         *_, routing = op.dispatch(x, None, None, idx, return_routing=True)
         lockstep()
         refused("dispatch twice", lambda: op.dispatch(x, w, None, idx))
-        # A refused weight-fold request must not advance the state either.
         refused(
             "combine weight fold without dispatched weights",
-            lambda: op.combine(x, w, routing=routing),
+            lambda: op.combine(op.combine_in_view(), w, routing=routing),
             kind=ValueError,
         )
-        op.combine(op.combine_in_view(), routing=routing)
         lockstep()
+        # It ran, so the round is closed.
         refused("combine twice", lambda: op.combine(x, routing=routing))
 
         op.dispatch(x, w, None, idx)
@@ -1085,7 +1084,7 @@ def run_compact_reserve(d, comm, case):
             )
             failures += bad
             counts_by_src = [int((rev // _RES_M == s).sum()) for s in range(world)]
-            bases = op.v2sdma_word_view("base").cpu().tolist()
+            bases = op._v2sdma_word_view("base").cpu().tolist()
             prefix = [sum(counts_by_src[:s]) for s in range(world)]
             if any(counts_by_src[s] and bases[s] != prefix[s] for s in range(world)):
                 out_of_order += 1
@@ -1120,7 +1119,7 @@ def run_compact_reserve(d, comm, case):
                         flush=True,
                     )
                     failures += 1
-        errs = op.v2sdma_word_view("errors").cpu().tolist()
+        errs = op._v2sdma_word_view("errors").cpu().tolist()
         if errs != [0, 0]:
             print(
                 f"[rank {rank}] compact reserve {case}: error counts {errs}", flush=True
@@ -1204,6 +1203,9 @@ def run_refused(d, comm):
         ("kernel_backend='flydsl'", dict(kernel_backend="flydsl")),
         ("quant_type", dict(quant_type="fp8_blockwise_1x128")),
         ("combine_mode='scatter'", dict(combine_mode="scatter")),
+        ("low_latency=True", dict(low_latency=True)),
+        ("async_ll_transport='lsa'", dict(async_ll_transport="lsa")),
+        ("a pinned dispatch grid", dict(dispatch_block_num=64)),
     ):
         refused(
             what,
@@ -1217,10 +1219,8 @@ def run_refused(d, comm):
         ValueError,
     )
     refused(
-        "v2_sdma_own_queue on intranode_kernel='v2'",
-        lambda: _cfg(
-            d, hidden, topk, epr, m, intranode_kernel="v2", v2_sdma_own_queue=True
-        ),
+        "v2_sdma_own_queue without v2_sdma",
+        lambda: _cfg(d, hidden, topk, epr, m, v2_sdma=False, v2_sdma_own_queue=True),
         ValueError,
     )
 
@@ -1293,7 +1293,7 @@ def run_hints(d, comm):
                 d, op, dev, n, hint, 2468 + rank * 13 + r, m, hidden, topk, epr, tag
             )
             if hint < 512:
-                words = op.v2sdma_word_view("progress2")
+                words = op._v2sdma_word_view("progress2")
                 if bool(words.cpu().ne(0).any()):
                     print(f"[rank {rank}] {tag}: stale progress2 words", flush=True)
                     failures += 1
@@ -1301,7 +1301,7 @@ def run_hints(d, comm):
                 op.cross_device_flag.add_(bump)
                 torch.cuda.synchronize()
                 dist.barrier()
-        errs = op.v2sdma_word_view("errors").cpu().tolist()
+        errs = op._v2sdma_word_view("errors").cpu().tolist()
         if errs != [0, 0]:
             print(f"[rank {rank}] hints: error counts {errs}", flush=True)
             failures += 1
@@ -1469,18 +1469,22 @@ def run_fold_replay(d, comm):
         failures += check_recv("replay idx", outs, total, rev3, g3, ids=ids_b)
         failures += round_trip("replay idx", outs[0], total, routing, w3, g3)
 
-        # A fold after a dispatch without weights is refused; the op stays usable.
+        # A fold after a dispatch without weights runs (no peer waits), then raises
+        # on every rank with tokens; the op stays usable.
         *outs, total, routing = op.dispatch(
             x1, None, s1, idx, return_routing=True, max_num_inp_token_across_ranks=m
         )
         expert = outs[0][: int(total.item())].to(torch.bfloat16)
         try:
             op.combine(expert, w1, routing=routing)
-            print(f"[rank {rank}] a fold without dispatched weights ran", flush=True)
-            failures += 1
+            if x1.shape[0]:
+                print(
+                    f"[rank {rank}] a fold without dispatched weights passed",
+                    flush=True,
+                )
+                failures += 1
         except ValueError:
             pass
-        op.combine(expert, routing=routing)
         torch.cuda.synchronize()
         dist.barrier()
 
@@ -1649,7 +1653,7 @@ def main():
             f"2 graph scenarios x {graph_replays} replays, "
             f"{back_to_back} back-to-back rounds, {two_ops} two-op layers, call order, "
             f"compact reserve {reserve_runs}, refusals, hints, fold, replay "
-            f"(intranode_kernel=v2_sdma, combine={combine})",
+            f"(v2_sdma, combine={combine})",
             flush=True,
         )
     dist.destroy_process_group()

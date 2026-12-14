@@ -23,6 +23,20 @@ backends:
   combine; no quant/StdMoE/scatter). Works on a machine with no FlyDSL. See
   `docs/MORI_JIT_V2_DESIGN.md`.
 
+The hip backend has two kernel families of its own, each switched on by the op
+because it needs host resources the v2 kernels do not:
+
+| switch | family | moves bytes with | host resources |
+|---|---|---|---|
+| (none) | v2 intranode / internode (`internode_kernel` picks v2 or v2_ll) | peer stores; GDA RDMA across nodes | the arena; internode also a device communicator with QPs |
+| `async_ll=True` | AsyncLL: split send/recv calls | ccoSdma (or peer stores) on a node, GDA RDMA across nodes | a device communicator with SDMA queues and GDA |
+| `v2_sdma=True` | v2_sdma: one node, the v2 recv views, every byte by SDMA | ccoSdma only | a device communicator with SDMA queues only (`MORI_ENABLE_SDMA=1`) |
+
+A `*_kernel` field chooses between families that share the arena and the
+device communicator, which is what lets `internode_kernel="auto"` switch per
+call; a family with host resources of its own is an op-level switch. See
+`docs/api/communication.rst` ("v2 SDMA kernel family") for v2_sdma.
+
 Select with `cfg.kernel_backend` or `MORI_V2_KERNEL_BACKEND`; unset, it is hip on
 gfx125x and flydsl elsewhere. Same-node peer addresses are computed in-kernel
 over the flat LSA VA, no host P2P tables; a peer on another node is reached with
@@ -333,8 +347,9 @@ print(selected.dispatch.family, selected.dispatch.block_num,
 print(selected.combine)
 ```
 
-`family` is `"intra"`, `"v2"` or `"v2_ll"`, or `"asyncll"` on an AsyncLL op;
-intra and AsyncLL have `rdma_block_num=None`.
+`family` is `"intra"`, `"v2"` or `"v2_ll"`, `"asyncll"` on an AsyncLL op, or
+`"v2_sdma"` on a v2_sdma op; intra, AsyncLL and v2_sdma have
+`rdma_block_num=None`.
 Intra manual geometry retains its existing fallback behavior; inter supports
 per-field tuning overrides as described above.
 

@@ -19,7 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""The symmetric arena of intranode_kernel="v2_sdma" (ep_v2sdma_kernel.hpp).
+"""The symmetric arena of v2_sdma (ep_v2sdma_kernel.hpp).
 
 Region names are the internode ones, so the plans bind through the same argument
 fields (``offDispatchOut``, ``offCombineInp``, ...). Peers place rows straight
@@ -31,15 +31,16 @@ into the packed receive regions; nothing lands in a per-source landing.
                               (:func:`v2sdma_staging_layout`)
   ``inter_dispatch_out``      the packed received rows
   ``inter_combine_out``       the combine output
-  ``inter_dispatch_staging``  the combine input (``combine_in_view()``), apart
-                              from everything peers write
   ``dispatch_out_weights``, ``out_indices``, ``disp_tok_id_to_src_tok_id``,
   ``out_scales``              the received fields, one row per received row
   ``combine_out_weights``     the weight fold's output
-  ``recv_token_num``          each source's count trigger
+  ``recv_token_num``          each source's count trigger (one u64)
   ``cross_device_barrier``    each source's combine epoch ([0, W), the second
                               queue's at [W, 2W)) and the round marker at [4W]
   ``send_count``              the words (:func:`v2sdma_words`)
+
+``combine_in_view()`` is not here: peers never write it, so it is a local
+tensor the op takes on first use.
 """
 
 from __future__ import annotations
@@ -124,11 +125,10 @@ def v2sdma_regions(cfg):
         ("inter_staging", max(slots * meta, v2sdma_staging_layout(cfg)["bytes"])),
         ("inter_dispatch_out", max_recv * cfg.token_nbytes),
         ("inter_combine_out", m * hidden_bytes),
-        ("inter_dispatch_staging", max_recv * hidden_bytes),
         ("dispatch_out_weights", max_recv * topk * _F32),
         ("combine_out_weights", m * topk * _F32),
         ("out_indices", max_recv * topk * _I32),
-        ("recv_token_num", w * _I32 * 2 * cfg.num_qp_per_pe),
+        ("recv_token_num", w * _U64),
         ("disp_tok_id_to_src_tok_id", slots * _I32),
         ("cross_device_barrier", w * _I32 * 2 * _U64),
     ]
@@ -138,8 +138,9 @@ def v2sdma_regions(cfg):
     return regions
 
 
-# ccoMemAlloc rounds an allocation to the VMM granularity (2 MiB past 2 GiB); each
-# op also maps its device communicator's resource window.
+# ccoMemAlloc rounds an allocation to the VMM granularity (2 MiB past 2 GiB). Each
+# op also maps its device communicator's resource window; the slack is the same
+# headroom the other EPv2 tests give it, not a measured size.
 _VMM_ALLOC_ALIGN = 2 << 20
 _VMM_DEVCOMM_SLACK = 256 << 20
 

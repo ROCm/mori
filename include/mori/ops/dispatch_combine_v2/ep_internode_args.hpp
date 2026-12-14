@@ -328,12 +328,13 @@ struct EpInterNodeArgs {
   // Only read when config.scaleDim > 0; the arena does not carry the region
   // otherwise, so this stays 0 and nothing dereferences it.
   uint64_t offOutScales{0};
-  // AsyncLL only. One u64 per destination PE, holding `tokenNum + 1` for the
+  // AsyncLL: one u64 per destination PE, holding `tokenNum + 1` for the
   // transfer that is about to go out. It exists because ccoSdma moves window to
   // window and has no immediate form: v1 published the same number with
   // ShmemPutUint64ImmNbiThread, which carries its payload in the WQE, while an
-  // SDMA copy needs a real source address. Left 0 by the other kernel families,
-  // whose arenas do not carry the region.
+  // SDMA copy needs a real source address. v2_sdma: its sync words
+  // (v2sdma_words). Left 0 by the other kernel families, whose arenas do not
+  // carry the region.
   uint64_t offSendCount{0};
   // AsyncLL only: combine's send staging, separate from offStaging so that
   // writing it cannot race dispatch's in-flight transfer reading the other one.
@@ -351,8 +352,9 @@ struct EpInterNodeArgs {
   // the binding computes.
   int32_t replayMode{0};
   int32_t curRankNumToken{0};
-  // AsyncLL/SDMA: per-op offset added to the destination PE when picking its SDMA
-  // queue (asyncll::QueueForPe). Fills the alignment gap, so no field moves.
+  // AsyncLL and v2_sdma: per-op offset added to the destination PE when picking
+  // its SDMA queue (asyncll::QueueForPe, v2sdma::QueueForPe). Fills the alignment
+  // gap, so no field moves.
   int32_t sdmaQueueOffset{0};
 
   ep_index_t* tokenIndices{nullptr};
@@ -373,7 +375,7 @@ struct EpInterNodeArgs {
   ep_index_t* interNodeDispDestTokIdMap{nullptr};
   ep_index_t* interNodeDispSendMap{nullptr};
   ep_index_t* interNodeChunkFlagCombine{nullptr};
-  ep_index_t* destPeTokenCounter{nullptr};  // AsyncLL only
+  ep_index_t* destPeTokenCounter{nullptr};  // AsyncLL; v2_sdma: coop count split
   ep_index_t* blockFlagCounter{nullptr};
   ep_index_t* totalRecvTokenNum{nullptr};
   uint32_t* dispatchGridBarrier{nullptr};
@@ -384,10 +386,11 @@ struct EpInterNodeArgs {
   // v1 calls this dispReceiverIdxMap and keeps it in plain device memory too.
   ep_index_t* dispReceiverIdxMap{nullptr};
 
-  // AsyncLL segmented layout only (EpDispatchCombineConfig.async_ll_recv_layout).
+  // AsyncLL segmented layout (EpDispatchCombineConfig.async_ll_recv_layout).
   // 0 on an op without it. On an op with it, bit 63 is set on every call and the
   // low 32 bits are the round's stride: 0 runs the compact layout, S > 0 lands
-  // source s's rows at [s * S, s * S + n_s). Appended so no earlier field moves; 8 bytes so the
+  // source s's rows at [s * S, s * S + n_s). v2_sdma: the round hint
+  // (v2sdma::HintOf). Appended so no earlier field moves; 8 bytes so the
   // struct still ends on an 8-byte boundary (see the tail-padding assert).
   uint64_t segStride{0};
 

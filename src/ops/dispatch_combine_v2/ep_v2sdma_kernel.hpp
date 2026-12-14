@@ -20,7 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// intranode_kernel="v2_sdma": a single-node dispatch and combine that move every byte between
+// v2_sdma: a single-node dispatch and combine that move every byte between
 // ranks with the SDMA copy engines (gfx942/gfx950).
 //
 // Dispatch is one launch, block p for peer p (p == myPe over the loopback queue). Block p reserves
@@ -47,7 +47,7 @@
 #include "src/ops/dispatch_combine_v2/ep_internode_kernel.hpp"
 
 #if defined(CCO_GFX125X)
-#error "intranode_kernel=v2_sdma uses the gfx9 SDMA WRITE/FENCE packets"
+#error "v2_sdma uses the gfx9 SDMA CONST_FILL/FENCE packets"
 #endif
 
 // Built as two plans per combine pass: 0 without the weight fold, 1 with it (its registers stay out

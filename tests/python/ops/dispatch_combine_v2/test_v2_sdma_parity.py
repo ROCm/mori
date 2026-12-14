@@ -19,7 +19,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""intranode_kernel="v2_sdma" vs the v2 intranode kernels (flydsl and hip) on the same
+"""v2_sdma vs the v2 intranode kernels (flydsl and hip) on the same
 inputs: the received rows and maps must agree byte for byte.
 
     MORI_ENABLE_SDMA=1 torchrun --standalone --nproc_per_node=8 test_v2_sdma_parity.py
@@ -64,7 +64,7 @@ def make_cfg(kernel, rank, world):
             dispatch_data_type=torch.float8_e4m3fn, combine_data_type=torch.bfloat16
         )
     if kernel == "v2_sdma":
-        extra["intranode_kernel"] = "v2_sdma"
+        extra["v2_sdma"] = True
     else:
         extra["kernel_backend"] = kernel
     return EpDispatchCombineConfig(

@@ -28,7 +28,11 @@ can be served -- everything out of range is rejected at CONSTRUCTION rather than
 at launch.
 
 Two paths live here, selected by ``cfg.is_internode`` (world_size larger than
-gpu_per_node; there is no kernel_type enum on the v2 side):
+gpu_per_node; there is no kernel_type enum on the v2 side), and two kernel
+families switched on by the op, because each needs host resources the v2
+kernels do not: ``cfg.async_ll`` (split send/recv over ccoSdma or GDA) and
+``cfg.v2_sdma`` (one node, every byte by SDMA, the v2 recv views; its device
+communicator has SDMA queues only):
 
 * intranode -- one dispatch kernel and one combine kernel (a gather; on
   gfx942/gfx950 also the quantized and unquantized scatters, on gfx125x the push),
@@ -84,7 +88,7 @@ from .v2_sdma_regions import v2sdma_regions, v2sdma_words
 logger = logging.getLogger(__name__)
 
 
-def _check_ranks_agree(cfg, **settings):
+def _check_ranks_agree(cfg, remedy=None, **settings):
     """Raise when ranks disagree on op-wide settings their kernels must share.
 
     Every rank must agree on MORI_EP_DISABLE_RDMA_ATOMICS, and atomic-free ops
@@ -106,9 +110,12 @@ def _check_ranks_agree(cfg, **settings):
     if differ:
         raise ValueError(
             f"mori ep v2: ranks disagree on {dict(mine)} (this rank "
-            f"{dist.get_rank()}); differing ranks: {differ}. Set "
-            "MORI_EP_DISABLE_RDMA_ATOMICS, the tuning table, active_qp_counts and "
-            "MORI_EP_*_GEOM the same on every rank."
+            f"{dist.get_rank()}); differing ranks: {differ}. "
+            + (
+                remedy
+                or "Set MORI_EP_DISABLE_RDMA_ATOMICS, the tuning table, "
+                "active_qp_counts and MORI_EP_*_GEOM the same on every rank."
+            )
         )
 
 
@@ -182,28 +189,43 @@ _FP8_TUNING_DTYPES = (torch.float8_e4m3fnuz, torch.float8_e4m3fn)
 # would have held MI300X and MI325X, which have the full set, to three as well.
 _ASYNCLL_SDMA_QUEUE_CAP = {"mi308x": 3}
 
-# Per device: how many live AsyncLL ops use each SDMA queue offset.
+# Per device: how many live ops with their own SDMA queues (AsyncLL, v2_sdma) use
+# each queue offset.
 _ASYNCLL_QUEUE_OFFSET_USERS = collections.defaultdict(collections.Counter)
 
 
-def _take_sdma_queue_offset(device_index: int, num_queues: int, step: int = 1) -> int:
-    """Least-used offset among live ops on the device, lowest on a tie; a multiple
-    of `step` (v2_sdma pairs queue q with q ^ 1).
+def _take_sdma_queue_offset(
+    device_index: int, num_queues: int, step: int = 1, span=(0,)
+) -> tuple[int, tuple[int, ...]]:
+    """(offset, the offsets it occupies): the multiple of `step` whose queues live
+    ops use least, lowest on a tie.
 
-    close() gives it back. More live ops than queues share one: slower, still
-    correct.
+    An op at offset o sends to peer p on queue (p + o + d) % num_queues, d in
+    `span`: (0,) for AsyncLL. v2_sdma with an even count sends on the pair q,
+    q ^ 1 holding p + o, so (-1, 0, 1): an AsyncLL op at o - 1 or o + 1 would
+    share a queue with it at every odd or even peer. Alone, AsyncLL ops get what
+    they always did. close() gives the offsets back. More live ops than queues
+    share one: slower, still correct.
     """
     users = _ASYNCLL_QUEUE_OFFSET_USERS[device_index]
-    offset = min(range(0, num_queues, step), key=lambda o: (users[o], o))
-    users[offset] += 1
-    return offset
+
+    def held(o):
+        return tuple(sorted({(o + d) % num_queues for d in span}))
+
+    offset = min(
+        range(0, num_queues, step), key=lambda o: (sum(users[t] for t in held(o)), o)
+    )
+    for t in held(offset):
+        users[t] += 1
+    return offset, held(offset)
 
 
-def _give_back_sdma_queue_offset(device_index: int, offset: int) -> None:
+def _give_back_sdma_queue_offset(device_index: int, held) -> None:
     users = _ASYNCLL_QUEUE_OFFSET_USERS[device_index]
-    users[offset] -= 1
-    if users[offset] <= 0:
-        del users[offset]
+    for t in held:
+        users[t] -= 1
+        if users[t] <= 0:
+            del users[t]
 
 
 def _hsa_cu_mask_cus(device_index: int, mp_count: int):
@@ -269,11 +291,14 @@ def _asyncll_sdma_queues(model, gpu_per_node: int) -> int:
     return min(want, cap) if cap else want
 
 
-def _v2sdma_sdma_queues(model, own_queue: bool) -> int:
-    """SDMA queues per peer for intranode_kernel="v2_sdma": the pair q and q ^ 1 its
-    kernels use, two pairs with v2_sdma_own_queue (two such ops get one each).
-    MORI_SDMA_NUM_CHANNELS wins, clamped to 1..8; parts in _ASYNCLL_SDMA_QUEUE_CAP keep
-    their cap. Idle queues still cost: each KFD sdma_<gpu_id> read scans them."""
+def _v2sdma_sdma_queues(model, own_queue: bool, requested=None) -> int:
+    """SDMA queues per peer for v2_sdma: cfg.v2_sdma_queue_count, else
+    MORI_SDMA_NUM_CHANNELS (clamped to 1..8), else the pair q and q ^ 1 its kernels
+    use, two pairs with v2_sdma_own_queue (two such ops get one each); parts in
+    _ASYNCLL_SDMA_QUEUE_CAP keep their cap. Idle queues still cost: each KFD
+    sdma_<gpu_id> read scans them."""
+    if requested is not None:
+        return requested
     try:
         env = int(os.environ.get("MORI_SDMA_NUM_CHANNELS", "0"))
     except ValueError:
@@ -283,6 +308,13 @@ def _v2sdma_sdma_queues(model, own_queue: bool) -> int:
     want = 4 if own_queue else 2
     cap = _ASYNCLL_SDMA_QUEUE_CAP.get(model)
     return min(want, cap) if cap else want
+
+
+def _env_enabled(name: str) -> bool:
+    """A MORI boolean as C++ env::IsEnvVarEnabled reads it: unset or empty is off,
+    0/false/off/no (any case) is off, anything else is on."""
+    value = os.environ.get(name, "")
+    return value != "" and value.lower() not in ("0", "false", "off", "no")
 
 
 def _raw_stream(device_index: int) -> int:
@@ -414,7 +446,7 @@ _SCATTER_QUANT_TYPES = ("fp8_blockwise_1x32", "fp8_blockwise_1x128")
 _SCATTER_FP4_QUANT_TYPES = ("fp4_blockwise_1x32", "fp4_blockwise_1x128")
 # The AsyncLL combine's fp8 wires: elements per scale (EpInterNodeKernelCfg.combineQGroup).
 _ASYNCLL_QUANT_GROUPS = {"fp8_blockwise_1x32": 32, "fp8_blockwise_1x128": 128}
-# intranode_kernel="v2_sdma": the most rows per source (rows + 1 fits the count
+# v2_sdma: the most rows per source (rows + 1 fits the count
 # trigger's 16 bits); the combines MORI_V2_SDMA_COMBINE picks from; the pair
 # receive's grid by token count when MORI_V2_SDMA_RECV_BLOCKS is unset (the fewest
 # blocks that keep its time; 0 = the receive cap).
@@ -533,7 +565,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     dtypes. mori does no quantizing here: fp8/fp4 payloads arrive already packed.
     """
 
-    # intranode_kernel="v2_sdma" (set in __init__; False for an op built another way).
+    # cfg.v2_sdma (set in __init__; False for an op built another way).
     _v2sdma = False
 
     def __init__(self, cfg, comm):
@@ -556,7 +588,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         _arch = getattr(torch.cuda.get_device_properties(dev), "gcnArchName", "") or ""
         self._arch = _arch.split(":")[0]
         self._is1250 = is_gfx125x_arch(_arch)
-        self._v2sdma = getattr(cfg, "intranode_kernel", "v2") == "v2_sdma"
+        self._v2sdma = bool(getattr(cfg, "v2_sdma", False))
         self._multi_processor_count = torch.cuda.get_device_properties(
             dev
         ).multi_processor_count
@@ -735,7 +767,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             and self._dev_comm is not None
             and self._dev_comm.sdma_num_queue > 1
         ):
-            self._sdma_queue_offset = _take_sdma_queue_offset(
+            self._sdma_queue_offset, self._sdma_queue_held = _take_sdma_queue_offset(
                 self._device_index, self._dev_comm.sdma_num_queue
             )
             self._holds_sdma_queue_offset = True
@@ -1980,11 +2012,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     def _set_segment_stride(self, stride, num_tokens, peak=None):
         if self._v2sdma:
             if stride:
-                raise NotImplementedError(
-                    "intranode_kernel='v2_sdma' has no segmented dispatch"
-                )
+                raise NotImplementedError("v2_sdma has no segmented dispatch")
             # The round hint: it picks the queues and the combine on both ends of
             # every link, so it must be the same on every rank.
+            if peak is None:
+                self._v2sdma_warn_no_hint()
             self._v2sdma_hint = int(
                 peak if peak is not None else self.cfg.max_num_inp_token_per_rank
             )
@@ -2329,7 +2361,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
         return run
 
-    # -- intranode_kernel="v2_sdma" -------------------------------------------
+    # -- v2_sdma ---------------------------------------------------------------
     #
     # Its own kernels (ep_v2sdma_kernel.hpp), plans (ep_v2sdma_*), arena
     # (v2_sdma_regions) and launch path; it shares the internode Request and Args
@@ -2342,7 +2374,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     def _v2sdma_unsupported(self, cfg) -> tuple[str, ...]:
         """What v2_sdma needs beyond the config's own checks (one node, no
         async_ll, gather, no quant_type or StdMoE)."""
-        need = "intranode_kernel='v2_sdma' needs"
+        need = "v2_sdma needs"
         bad = []
         if not self._arch.startswith(("gfx942", "gfx950")):
             bad.append(f"{need} gfx942/gfx950, not {self._arch or 'this GPU'}")
@@ -2366,7 +2398,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 f"{need} a per-token scale row of whole dwords, got "
                 f"{cfg.scale_dim * cfg.scale_type_size} B"
             )
-        if os.environ.get("MORI_ENABLE_SDMA", "") not in ("1", "true", "True"):
+        if not _env_enabled("MORI_ENABLE_SDMA"):
             bad.append(
                 f"{need} MORI_ENABLE_SDMA=1: cco creates no SDMA queues without it"
             )
@@ -2446,20 +2478,20 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             return max(usable // 2, 1)
         return max(mp // 2, 1)
 
-    @staticmethod
-    def _v2sdma_dev_comm(cfg, comm):
-        """The device communicator: its SDMA queues carry every transfer."""
+    def _v2sdma_dev_comm(self, cfg, comm):
+        """The device communicator: SDMA queues only, which carry every transfer.
+        No GDA connections, signals or counters: the kernels use none."""
         from mori.cco import cco as _cco
-        from mori.cco.communicator import DevCommHandle
 
         requirements = _cco.DevCommRequirements()
-        requirements.gda_connection_type = _cco.GDA_CONNECTION_RAIL
-        requirements.gda_context_count = max(1, cfg.num_qp_per_pe)
-        # The first device communicator on a communicator fixes its queue count.
-        requirements.sdma_queue_count = _v2sdma_sdma_queues(
-            _gpu.detect_model(), cfg.v2_sdma_own_queue
+        requirements.gda_connection_type = _cco.GDA_CONNECTION_NONE
+        requirements.gda_signal_count = 0
+        requirements.gda_counter_count = 0
+        asked = _v2sdma_sdma_queues(
+            _gpu.detect_model(), cfg.v2_sdma_own_queue, cfg.v2_sdma_queue_count
         )
-        handle = DevCommHandle(comm, requirements=requirements)
+        requirements.sdma_queue_count = asked
+        handle = comm.create_dev_comm(requirements)
         try:
             if handle.world_size != cfg.world_size:
                 raise ValueError(
@@ -2468,21 +2500,43 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 )
             if handle.lsa_size != cfg.world_size or handle.lsa_rank != cfg.rank:
                 raise ValueError(
-                    f"intranode_kernel='v2_sdma' needs every rank in one flat-VA team: "
-                    f"CCO reports lsa_size {handle.lsa_size} and lsa_rank "
-                    f"{handle.lsa_rank} for rank {cfg.rank} of {cfg.world_size}"
+                    f"v2_sdma needs every rank in one flat-VA team: CCO reports "
+                    f"lsa_size {handle.lsa_size} and lsa_rank {handle.lsa_rank} for "
+                    f"rank {cfg.rank} of {cfg.world_size}"
                 )
             # Zero queues (BUILD_CCO_SDMA=OFF, no SDMA-capable peer) would make every
             # transfer a no-op and the receiver wait forever.
             if cfg.world_size > 1 and handle.sdma_num_queue == 0:
                 raise ValueError(
-                    "intranode_kernel='v2_sdma' but this communicator has no SDMA "
-                    "queues (mori built with BUILD_CCO_SDMA=OFF, or no peer reports "
-                    "SDMA capability; the log above says which)"
+                    "v2_sdma but this communicator has no SDMA queues (mori built "
+                    "with BUILD_CCO_SDMA=OFF, or no peer reports SDMA capability; "
+                    "the log above says which)"
                 )
         except BaseException:
             handle.close()
             raise
+        if cfg.rank == 0:
+            n = handle.sdma_num_queue
+            if n != asked:
+                logger.warning(
+                    "v2_sdma asked for %d SDMA queues per peer, but this "
+                    "communicator has %d: the first device communicator on it that "
+                    "asked for queues fixed the count for every later one. Build "
+                    "this op first or on its own communicator to get its count.",
+                    asked,
+                    n,
+                )
+            # Only gfx950 sends on q ^ 1 too; gfx942 keeps each link on one engine.
+            if (
+                self._arch.startswith("gfx950")
+                and n >= 2
+                and n % 2 == 0
+                and not handle.sdma_paired_engines
+            ):
+                logger.warning(
+                    "v2_sdma: SDMA queues q and q ^ 1 are not on different engines "
+                    "on every rank, so large rounds send on one engine per peer"
+                )
         return handle
 
     def _v2sdma_request(self, cfg, leg, block_num=0, warp_per_block=0):
@@ -2511,6 +2565,17 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         from mori.jit.v2 import plan_api
 
         combine, stream_min, stream_blocks, recv_schedule = self._v2sdma_options()
+        self._v2sdma_small_max = self._v2sdma_env_int("MORI_V2_SDMA_SMALL_MAX", 16)
+        # Both ends of a link pick the combine from these, so ranks that differ hang
+        # in it even with the same hint. Collective: every rank builds the op.
+        _check_ranks_agree(
+            cfg,
+            remedy="Set MORI_V2_SDMA_COMBINE, MORI_V2_SDMA_STREAM_MIN and "
+            "MORI_V2_SDMA_SMALL_MAX the same on every rank.",
+            MORI_V2_SDMA_COMBINE=combine,
+            MORI_V2_SDMA_STREAM_MIN=stream_min,
+            MORI_V2_SDMA_SMALL_MAX=self._v2sdma_small_max,
+        )
         self._v2sdma_combine = combine
         self._v2sdma_stream_min = stream_min
         cap = self._v2sdma_recv_cap()
@@ -2534,7 +2599,6 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             "replay": group(plan("dispatch", "dispatch", replay=1)),
         }
         # Rounds up to this hint take the small dispatch (few rows to a peer go as one post).
-        self._v2sdma_small_max = self._v2sdma_env_int("MORI_V2_SDMA_SMALL_MAX", 16)
         if self._v2sdma_small_max:
             groups["dispatch_small"] = group(plan("dispatch_small", "dispatch"))
         self._v2sdma_recv_buckets = {}
@@ -2590,12 +2654,15 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             dispatch_replay={spec: replay for spec in self._dispatch_specs},
             stages_in_kernel=True,
             paired_rounds=True,
-            capabilities=frozenset({"gather", "scales", "replay"}),
+            capabilities=frozenset(
+                {"v2_sdma", "gather", "scales", "replay", "recv_cap"}
+            ),
         )
 
     def _v2sdma_take_queue_offset(self, cfg):
         """v2_sdma_own_queue: an offset of its own (even when the kernels pair q with
-        q ^ 1), shared with AsyncLL's counter so both spread over the same queues."""
+        q ^ 1), from AsyncLL's counter so the two never share a queue while there
+        are enough."""
         self._sdma_queue_offset = 0
         self._holds_sdma_queue_offset = False
         n = self._dev_comm.sdma_num_queue
@@ -2605,12 +2672,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 "v2_sdma_own_queue: this communicator has %d SDMA queue(s) per peer "
                 "(fixed by its first device communicator that asked for queues), so the "
                 "op shares its queues with the communicator's other ops. Build it "
-                "first, give it its own communicator, or set MORI_SDMA_NUM_CHANNELS.",
+                "first, give it its own communicator, or set v2_sdma_queue_count.",
                 n,
             )
         if cfg.v2_sdma_own_queue and n > 1:
-            self._sdma_queue_offset = _take_sdma_queue_offset(
-                self._device_index, n, step=step
+            self._sdma_queue_offset, self._sdma_queue_held = _take_sdma_queue_offset(
+                self._device_index, n, step=step, span=(-1, 0, 1) if step == 2 else (0,)
             )
             self._holds_sdma_queue_offset = True
 
@@ -2641,10 +2708,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         self.combine_out_weights = from_gpu_ptr(
             self.arena.local_ptr("combine_out_weights"), (m * topk,), torch.float32
         )
-        self._v2sdma_fresh_map = None
+        # Fresh dispatches so far, and this op: a replay takes only a handle of the
+        # last one.
+        self._v2sdma_round = 0
+        self._v2sdma_token = object()
         self._v2sdma_hint = m
         self._v2sdma_has_weights = False
-        self._v2sdma_indices = None
         arena = self.arena
         offset = arena.offset
         static = dict(
@@ -2653,7 +2722,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             offStaging=offset("inter_staging"),
             offDispatchOut=offset("inter_dispatch_out"),
             offCombineOut=offset("inter_combine_out"),
-            offDispatchStaging=offset("inter_dispatch_staging"),
+            # combine_in_view() is a local tensor: no region.
+            offDispatchStaging=0,
             offDispatchOutWeights=offset("dispatch_out_weights"),
             offCombineOutWeights=offset("combine_out_weights"),
             offOutIndices=offset("out_indices"),
@@ -2677,16 +2747,14 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
     def _v2sdma_dispatch_fn(self, launch, replay, small=None):
         def run(*, input, num_tokens, dest_map, **kwargs):
-            # A replay reuses the bases the last fresh round staged and reads that
-            # round's routing from the dest map it wrote: the handle it returned.
-            fresh = (dest_map.data_ptr(), num_tokens)
-            if replay and fresh != self._v2sdma_fresh_map:
-                raise ValueError(
-                    "intranode_kernel='v2_sdma' replays only the routing of the last "
-                    "dispatch(return_routing=True) since the op was built or reset: "
-                    "pass the handle that dispatch returned"
-                )
             weights, indices = kwargs.get("weights"), kwargs.get("indices")
+            # Refused on presence alone, as every rank passes it or none: a refusal
+            # that hangs on this rank's token count leaves its peers in the round.
+            if indices is None:
+                raise ValueError(
+                    "v2_sdma dispatch needs indices (an empty [0, topk] tensor on a "
+                    "rank with no tokens)"
+                )
             weights_ptr = 0 if weights is None else weights.data_ptr()
             if weights_ptr == 0 and weights is not None:
                 # No tokens here (an empty tensor): still not the no-weights round.
@@ -2700,32 +2768,29 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 _raw_stream(self._device_index),
                 curRankNumToken=num_tokens,
                 dispDestTokIdMap=dest_map.data_ptr(),
-                tokenIndices=0 if indices is None else indices.data_ptr(),
+                tokenIndices=indices.data_ptr(),
                 inpTokenBuf=input.data_ptr(),
                 weightsBuf=weights_ptr,
                 scalesBuf=0 if scales is None else scales.data_ptr(),
                 segStride=self._v2sdma_hint,
             )
             if not replay:
-                self._v2sdma_fresh_map = fresh
-            self._v2sdma_has_weights = weights is not None
-            # The tensor, not its address: combine passes it again.
-            self._v2sdma_indices = indices
+                self._v2sdma_round += 1
+            # With no tokens here there is nothing of this rank's to fold.
+            self._v2sdma_has_weights = weights is not None or num_tokens == 0
 
         return run
 
     def _v2sdma_combine_fn(self):
         def run(*, input, num_tokens, dest_map, want_weights=False, **_):
             input = self._v2sdma_stage_input(input)
-            weights_ptr = self._v2sdma_fold_source() if want_weights else 0
             fold = "_fold" if want_weights else ""
-            indices = self._v2sdma_indices
             args = dict(
                 curRankNumToken=num_tokens,
                 dispDestTokIdMap=dest_map.data_ptr(),
-                tokenIndices=0 if indices is None else indices.data_ptr(),
+                tokenIndices=0,  # no combine kernel reads it
                 inpTokenBuf=input.data_ptr(),
-                weightsBuf=weights_ptr,
+                weightsBuf=self._v2sdma_fold_source() if want_weights else 0,
                 scalesBuf=0,
                 segStride=self._v2sdma_hint,
             )
@@ -2735,14 +2800,65 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 combine == "auto" and self._v2sdma_hint >= self._v2sdma_stream_min
             ):
                 self._v2sdma_groups["stream" + fold].launch(stream, **args)
-                return
-            self._v2sdma_groups["send" + fold].launch(stream, **args)
-            for bound, launch in self._v2sdma_recv_buckets["recv" + fold]:
-                if bound is None or num_tokens <= bound:
-                    launch.launch(stream, **args)
-                    return
+            else:
+                self._v2sdma_groups["send" + fold].launch(stream, **args)
+                for bound, launch in self._v2sdma_recv_buckets["recv" + fold]:
+                    if bound is None or num_tokens <= bound:
+                        launch.launch(stream, **args)
+                        break
+            if want_weights and not self._v2sdma_has_weights:
+                # Raised after the launch: the peers wait for this rank's replies.
+                self._error_after_launch = (
+                    "combine(weights=...) asks for the weight fold, but this rank's "
+                    "preceding dispatch carried no weights for its tokens: the "
+                    "combine folds the weights dispatch delivered, not the "
+                    "argument, so this rank's out_weights are not valid"
+                )
 
         return run
+
+    def _v2sdma_warn_no_hint(self):
+        if self.cfg.rank == 0 and not getattr(self, "_v2sdma_warned_no_hint", False):
+            self._v2sdma_warned_no_hint = True
+            logger.warning(
+                "v2_sdma dispatch() without max_num_inp_token_across_ranks hints the "
+                "capacity (%d), which picks the copy queues and the combine for the "
+                "largest round. Pass the largest token count across ranks, the same "
+                "on every rank, to pick them by the round.",
+                self.cfg.max_num_inp_token_per_rank,
+            )
+
+    def _peak_picks_paths_only(self):
+        return self._v2sdma
+
+    def _check_replay_handle(self, routing):
+        if not self._v2sdma:
+            return
+        # The replay reuses the bases the last fresh round staged and reads that
+        # round's routing from the op's dest map. The tag follows the call sequence,
+        # which is the same on every rank, so all of them refuse together.
+        if (
+            getattr(routing, "_v2sdma_round", None)
+            != (
+                self._v2sdma_token,
+                self._v2sdma_round,
+            )
+            or getattr(routing, "disp_dest_tok_id_map", None)
+            is not self.routing_dest_map
+        ):
+            raise ValueError(
+                "v2_sdma replays only the routing of the last "
+                "dispatch(return_routing=True) on this op since it was built or "
+                "reset: pass the handle that dispatch returned (a handle rebuilt "
+                "with from_tensors cannot be replayed)"
+            )
+
+    def _tag_routing_handle(self, handle):
+        if self._v2sdma:
+            handle._v2sdma_round = (self._v2sdma_token, self._v2sdma_round)
+
+    def _gate_subject(self):
+        return "v2_sdma" if self._v2sdma else super()._gate_subject()
 
     _V2SDMA_PEER_WRITTEN = (
         "inter_dispatch_out",
@@ -2777,12 +2893,6 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         stream first. Replies read them before any peer can start its next round,
         but own rows are read during the reduce, which a peer's next dispatch into
         the recv views can overlap."""
-        if not self._v2sdma_has_weights:
-            raise ValueError(
-                "combine(weights=...) asks for the weight fold, but the preceding "
-                "dispatch carried no weights: the combine folds the weights dispatch "
-                "delivered, not the argument"
-            )
         recv = self.recv_weights()
         staged = getattr(self, "_v2sdma_fold_weights", None)
         if staged is None or staged.shape != recv.shape:
@@ -2790,13 +2900,13 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         staged.copy_(recv)
         return staged.data_ptr()
 
-    def v2sdma_word_view(self, name):
-        """intranode_kernel='v2_sdma' (tests, diagnostics): device view of one array
-        of the words (v2sdma_words): int64 for rows/errors/base/place/tag/counter,
-        int32 for progress/trigger2/progress2/mark and marktag. world_size entries
-        (errors: 2, counter and marktag: 1)."""
+    def _v2sdma_word_view(self, name):
+        """v2_sdma (tests, diagnostics): device view of one array of the words
+        (v2sdma_words): int64 for rows/errors/base/place/tag/counter, int32 for
+        progress/trigger2/progress2/mark and marktag. world_size entries (errors: 2,
+        counter and marktag: 1)."""
         if not self._v2sdma:
-            raise ValueError("v2sdma_word_view needs intranode_kernel='v2_sdma'")
+            raise ValueError("_v2sdma_word_view needs v2_sdma=True")
         words = v2sdma_words(self.cfg.world_size)
         key = "v2sdma_word_" + name
         view = self._views.get(key)
@@ -2814,7 +2924,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         return view
 
     def hint_mismatches(self):
-        """intranode_kernel='v2_sdma': rounds in which a source's round hint
+        """v2_sdma: rounds in which a source's round hint
         (max_num_inp_token_across_ranks, else the capacity) differed from this
         rank's, since the op was built or reset; 0 on other ops. Counted from the
         count trigger, which carries hint % 251, so hints that differ by a multiple
@@ -2822,9 +2932,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         different queues, and under MORI_V2_SDMA_COMBINE=auto hints on both sides
         of MORI_V2_SDMA_STREAM_MIN pick different combines: both hang before
         anything is counted. Synchronizes."""
-        if not getattr(self, "_v2sdma", False):
+        if not self._v2sdma:
             return 0
-        return int(self.v2sdma_word_view("errors")[0].item())
+        return int(self._v2sdma_word_view("errors")[0].item())
 
     def _build_kernels(self, cfg, arena) -> KernelSet:
         bad = self._unsupported(cfg)
@@ -3042,7 +3152,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # segment_error_flags() baseline restarts with them.
         self._seg_error_base = (0, 0)
         # ... and the bases a v2_sdma replay would reuse: none before a fresh dispatch.
-        self._v2sdma_fresh_map = None
+        if self._v2sdma:
+            self._v2sdma_round += 1
 
     def _close_backend(self):
         for plan in getattr(self, "_plans", ()):
@@ -3060,7 +3171,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             dev_comm.close()
         if getattr(self, "_holds_sdma_queue_offset", False):
             self._holds_sdma_queue_offset = False
-            _give_back_sdma_queue_offset(self._device_index, self._sdma_queue_offset)
+            _give_back_sdma_queue_offset(self._device_index, self._sdma_queue_held)
 
     # -- views (same contract as the FlyDSL backend) -----------------------
 
@@ -3083,10 +3194,13 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     def _region(self, name):
         intranode, internode = self._VIEW_REGION[name]
         # AsyncLL's arena is the internode one with different extents, so it uses
-        # the internode names even on a single node; so does v2_sdma's.
-        if self.cfg.async_ll or getattr(self, "_v2sdma", False):
+        # the internode names even on a single node; so does v2_sdma's, whose
+        # combine input is a local tensor (combine_in_view()).
+        if self.cfg.async_ll:
             return self._ASYNCLL_VIEW_REGION.get(name, internode)
-        return internode if self.cfg.is_internode else intranode
+        if self.cfg.is_internode or self._v2sdma:
+            return internode
+        return intranode
 
     def _recv_region(self, name):
         if self._ll_last:
@@ -3128,7 +3242,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     def _combine_inp_ptr(self):
         ptr = getattr(self, "_combine_inp_addr", None)
         if ptr is None:
-            ptr = self._combine_inp_addr = self.arena.local_ptr(self._region("out_tok"))
+            ptr = self._combine_inp_addr = (
+                self.combine_in_view().data_ptr()
+                if self._v2sdma
+                else self.arena.local_ptr(self._region("out_tok"))
+            )
         return ptr
 
     def combine_in_view(self):
@@ -3146,11 +3264,16 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             )
         view = self._views.get("combine_in")
         if view is None:
-            view = from_gpu_ptr(
-                self.arena.local_ptr(self._region("out_tok")),
-                (self._recv_cap, self.cfg.hidden_dim),
-                self.cfg.combine_dtype,
-            )
+            shape = (self._recv_cap, self.cfg.hidden_dim)
+            if self._v2sdma:
+                # Peers never write it, so it is a local tensor, taken on first use.
+                view = torch.empty(shape, dtype=self.cfg.combine_dtype, device=self.dev)
+            else:
+                view = from_gpu_ptr(
+                    self.arena.local_ptr(self._region("out_tok")),
+                    shape,
+                    self.cfg.combine_dtype,
+                )
             self._views["combine_in"] = view
         return view
 

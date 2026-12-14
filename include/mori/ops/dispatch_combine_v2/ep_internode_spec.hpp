@@ -262,7 +262,7 @@ enum class EpInterNodeKernel {
 enum class EpInterNodeFamily {
   InterNode,
   AsyncLL,
-  // intranode_kernel="v2_sdma" (ep_v2sdma_spec.hpp): one node; its specs supply the geometry.
+  // v2_sdma (ep_v2sdma_spec.hpp): one node; its specs supply the geometry.
   V2Sdma,
 };
 
