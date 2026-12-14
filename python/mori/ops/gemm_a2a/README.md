@@ -259,7 +259,8 @@ thread that brings a counter to its target reads none of the tiles it counted:
 the copy engine reads them, after the doorbell that thread rings once its
 increment has returned. `acq_rel` wrapped the increment in its own
 `buffer_wbl2` / `buffer_inv` on every block, a second L2 writeback after the
-fence's.
+fence's. (The fence has since gone too: the staged C is stored write-through,
+"The publication" below.)
 
 **Measured.** `sweep_inproc.py --arms ab` ran these arms, all at the op's tile:
 - `default_chunks`' count with the `acq_rel` counter (before);
@@ -459,6 +460,94 @@ of the batch count each asks for (a gloo all_reduce), on every rank;
 `a2a_gemm`'s bench does the same. With the same 0.5 s skew the case completes, and
 a confirmation sweep on the fixed bench matched the earlier one (median +0.21%).
 
+## The publication: write-through staging, no fence
+
+A block counts its tile toward a chunk only once the tile's C is where the copy
+engine reads it: memory, not the CU's L2. Until 2026-12-14 the staging stores
+were cached, and thread 0 of every block ran a system fence before the count
+(`cco_fusion_gemm_a2a_tile_done`, `__threadfence_system()`): on gfx950 a
+`buffer_wbl2 sc0 sc1` and a `buffer_inv sc0 sc1` of the XCD's L2. The fused
+kernel runs one tile per block, so that was one writeback and invalidate per
+tile (per 128-row granule of a partial row tile): 2,728 / 5,368 / 3,960 per
+call at MiniMax-H3's M = 3968 / 7808 / 11520.
+
+The default now stores the staged C write-through and fences nothing
+(`peer_uncached=True, fence="none"`):
+- The epilogue's 16 `buffer_store_dwordx4` per tile carry `sc0 sc1`.
+- The `s_waitcnt vmcnt(0)` that retires the block's stores before thread 0
+  counts the tile now waits until they are in memory.
+- The block whose count completes the chunk rings the doorbell after its count
+  returns, and the copy engine reads memory after the doorbell.
+- A tile's tail is `s_waitcnt vmcnt(0)`, `s_barrier` and the relaxed counter
+  add. That is how hipBLASLt's fused GemmA2A publishes its tiles too: `sc1`
+  stores, a wait, a barrier, an atomic.
+- The submit lock's agent-scope acquire and release (`buffer_inv sc1`,
+  `buffer_wbl2 sc1`) stay. Only the block that posts a chunk runs them.
+
+The earlier publication stays selectable: `peer_uncached=False,
+fence="leader"`. `fence` takes the other `PRODUCER_FENCES` values too. Cached
+stores with `fence="none"` are refused on a cached cco window
+(`CCO_UNCACHED_WINDOW=0`); write-through needs nothing from the window. The
+Triton GEMM (`--gemm-impl triton`) keeps cached stores and the hook's default
+fence.
+
+**Measured.** `sweep_inproc.py --arms publish` runs four arms at the op's tile,
+chunk rule and schedule:
+- the staging GEMM alone;
+- the fenced publication (before);
+- write-through (after);
+- write-through with thread 0's system-scope release added (`wt + release`,
+  `gemm_ag`'s default publication).
+
+All four ran in one process per suite on one bare-metal node of 8x MI355X, on
+2026-12-14: torch 2.11.0+rocm10.0.0 and FlyDSL 0.5.5. Timing is as in
+Conditions. MiniMax-H3 (bf16) ran three interleaved rounds and the models
+(ptpc) two. Values are medians in us. The spread over rounds was at most 1.5%,
+and every sample validated (relL2 1.66e-3).
+
+| shape | M | tile, chunks | staging GEMM | before | after | wt + release | after vs before | tail over the GEMM, before -> after |
+|---|---:|---|---:|---:|---:|---:|---:|---|
+| H3 QKV (bf16) | 3968 | 256, 6 | 764.4 | 839.4 | 807.5 | 831.2 | **-31.9 (-3.8%)** | 75.0 -> 43.1 |
+| | 7808 | 256, 11 | 1449.8 | 1575.5 | 1509.3 | 1546.9 | **-66.2 (-4.2%)** | 125.7 -> 59.5 |
+| | 11520 | 256, 16 | 2123.1 | 2233.8 | 2185.3 | 2218.3 | **-48.5 (-2.2%)** | 110.7 -> 62.2 |
+| 70B (ptpc) | 2048 | 128, 3 | 151.5 | 193.3 | 186.4 | 189.9 | **-6.9 (-3.6%)** | 41.8 -> 34.9 |
+| | 4096 | 256, 3 | 260.6 | 320.6 | 313.4 | 317.5 | **-7.2 (-2.2%)** | 60.0 -> 52.8 |
+| | 8192 | 256, 5 | 480.6 | 550.4 | 536.2 | 545.1 | **-14.2 (-2.6%)** | 69.8 -> 55.6 |
+| | 16384 | 256, 10 | 973.3 | 1094.0 | 1053.1 | 1087.8 | **-40.9 (-3.7%)** | 120.7 -> 79.8 |
+| 405B (ptpc) | 2048 | 256, 3 | 517.4 | 569.0 | 558.4 | 566.7 | **-10.6 (-1.9%)** | 51.6 -> 41.0 |
+| | 4096 | 256, 5 | 946.8 | 1001.1 | 985.9 | 996.7 | **-15.1 (-1.5%)** | 54.3 -> 39.2 |
+| | 8192 | 256, 9 | 1786.3 | 1858.9 | 1837.9 | 1851.8 | **-21.0 (-1.1%)** | 72.6 -> 51.6 |
+| | 16384 | 256, 16 | 3560.4 | 3703.3 | 3656.9 | 3676.5 | **-46.4 (-1.3%)** | 142.9 -> 96.5 |
+
+- **After is faster in every cell:** by 2.2-4.2% on H3's bf16 QKV, 2.2-3.7% on
+  70B and 1.1-1.9% on 405B. 405B's longer K loop (K=16384) puts fewer tile
+  tails into each microsecond of GEMM.
+- **What the fence cost is the operation.** `wt + release` writes back an L2
+  with no dirty C lines in it, yet takes back 42-85% of the gain. Only dropping
+  the writeback recovers it.
+- **On H3 the tail over the GEMM roughly halves** (75-126 to 43-62 us). The
+  fence was most of the 73-121 us the "BF16" section below finds between the
+  fused path and its staged GEMM, and all of the fused path's gap to
+  hipBLASLt's fused GemmA2A at 5 s and 10 s of video. In a diagnostic build on
+  FlyDSL 0.4.2, write-through with no fence was 0.9-4.6% faster than
+  hipBLASLt's kernel at all three sizes. That kernel needs the 2688-column
+  shard padded to its 256-column tile (2816 columns); padded to the same width,
+  ours was within 1.7% of it either way.
+
+**Checked.** A cached cco window (`CCO_UNCACHED_WINDOW=0`) is where a missing
+publication shows: a cached store stays in the L2 until something writes it
+back, so the copy engine reads the previous call's data. On it,
+`tests/python/cco/test_gemm_a2a_op.py` runs the default publication through
+400 back-to-back calls at H3's QKV (bf16, M=3968) and 70B's (ptpc, M=4096),
+alternating two input sets and comparing every output bit for bit with its
+set's first. Cached stores with no fence must fail it (the test's negative
+control, in bf16). In a diagnostic run of the same check they failed on all
+eight ranks, 5-205 of the 400 calls per rank in bf16 and 1-17 in ptpc, where
+the plain correctness check had passed in ptpc; write-through and the earlier
+fence failed none. On the default uncached window cached stores with no fence
+passed both checks, so `GemmA2AOp` refuses them only on a cached window. The
+tests also run the earlier publication (`correct/fused/*/fenced`).
+
 ## Reading the tables
 
 **Fusing wins in all eight cells, and the margin grows with sequence length
@@ -577,7 +666,9 @@ What is left, in three parts:
   `gemm-staging` took 760 / 1439 / 2105 us against `gemm-only`'s 740 / 1426 /
   2023 us.
 * The fused path is 73–121 us over that staged GEMM (834 / 1560 / 2217 us in
-  the same run).
+  the same run). Most of it was the system fence every tile ran before it
+  counted; "The publication" above stores the staged C write-through instead,
+  which halves it.
 
 ## Shape constraints
 
@@ -658,6 +749,16 @@ MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
 HIP_VISIBLE_DEVICES=0,1,2,3 MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
   python -m torch.distributed.run --standalone --nproc_per_node=4 \
   benchmark/cco/flydsl/gemm_a2a/sweep_inproc.py --suite minimax --arms ab --out ab4.jsonl
+
+# the publication: fenced against write-through (and wt + release), H3 bf16 and the models
+MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
+  python -m torch.distributed.run --standalone --nproc_per_node=8 \
+  benchmark/cco/flydsl/gemm_a2a/sweep_inproc.py --suite h3 --quant bf16 --arms publish \
+  --out publish_h3.jsonl
+MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
+  python -m torch.distributed.run --standalone --nproc_per_node=8 \
+  benchmark/cco/flydsl/gemm_a2a/sweep_inproc.py --suite models --arms publish --rounds 2 \
+  --out publish_models.jsonl
 
 # the tile rule and the boundary schedule: fitting, then the defaults before and after
 MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \

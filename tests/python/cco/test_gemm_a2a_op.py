@@ -227,6 +227,73 @@ def test_a_first_call_under_capture_keeps_the_kernels_own_order():
 
 
 @requires_world
+@pytest.mark.parametrize("quant", ["ptpc", "bf16"])
+def test_the_fenced_publication_still_lands(quant, cases):
+    """peer_uncached=False, fence="leader": cached staging and thread 0's system
+    fence on every tile, the publication before write-through; it stays
+    selectable, so it stays tested."""
+    ranks = cases[f"correct/fused/{quant}/fenced"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
+@pytest.mark.parametrize("quant", ["ptpc", "bf16"])
+def test_write_through_lands_on_a_cached_window(quant):
+    """CCO_UNCACHED_WINDOW=0 puts the window in L2-cached memory, where a cached
+    store stays in this XCD's L2 until it is written back. The default
+    publication stores the staged C write-through and fences nothing, so every
+    block must still land there."""
+    ranks = _run(
+        "--case",
+        "correct",
+        "--mode",
+        "fused",
+        "--quant",
+        quant,
+        env={"CCO_UNCACHED_WINDOW": "0"},
+    )
+    assert not any(r["window_uncached"] for r in ranks), ranks
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
+@pytest.mark.parametrize("quant", ["ptpc", "bf16"])
+def test_write_through_holds_over_back_to_back_calls_on_a_cached_window(quant):
+    """400 back-to-back calls at a production shape (MiniMax-H3's QKV in bf16,
+    Llama-3.1-70B's in ptpc), alternating two input sets, on a cached window:
+    every output must equal its set's first bit for bit. A tile counted before
+    its stores reached memory hands the copy engine the previous call's data.
+    The test above can miss that in ptpc; this one does not."""
+    ranks = _run("--case", "stress", "--quant", quant, env={"CCO_UNCACHED_WINDOW": "0"})
+    assert not any(r["window_uncached"] for r in ranks), ranks
+    bad = [
+        (i, r["bad_calls"], r["first_worst"])
+        for i, r in enumerate(ranks)
+        if not r["ok"]
+    ]
+    assert not bad, bad
+
+
+@requires_world
+def test_without_a_publication_the_stale_read_is_real():
+    """Negative control: cached staging with no fence, on a cached window, must
+    fail the stress above. If it passes cleanly, the stress proves nothing."""
+    ranks = _run(
+        "--case",
+        "stress",
+        "--quant",
+        "bf16",
+        "--publication",
+        "cached-none",
+        env={"CCO_UNCACHED_WINDOW": "0"},
+    )
+    assert not any(r["window_uncached"] for r in ranks), ranks
+    assert not all(r["ok"] for r in ranks), ranks
+
+
+@requires_world
 @pytest.mark.parametrize("mode", ["fused", "split"])
 def test_credit_keeps_a_slow_reader_intact(mode, cases):
     """The victim reads call 1's result 50 ms late while its peers run call 2."""
@@ -256,6 +323,20 @@ def test_constructor_refuses_what_would_return_wrong_bytes():
         assert r["bf16_ragged"] == "accepted", r
         assert r["bf16_n_not_granules"].startswith("rejected: ValueError"), r
         assert r["bf16_k64"].startswith("rejected: ValueError"), r
+        assert r["bad_fence"].startswith("rejected: ValueError"), r
+        assert r["fenced"] == "accepted", r
+        # Cached staging with no fence publishes only on an uncached window.
+        want = "accepted" if r["window_uncached"] else "rejected: ValueError"
+        assert r["none_cached"] == want, r
+
+
+@requires_world
+def test_constructor_refuses_unpublished_staging_on_a_cached_window():
+    """fence="none" with peer_uncached=False would leave the staged C in L2."""
+    for r in _run("--case", "reject", env={"CCO_UNCACHED_WINDOW": "0"}):
+        assert not r["window_uncached"], r
+        assert r["none_cached"] == "rejected: ValueError", r
+        assert r["fenced"] == "accepted", r
 
 
 @requires_world

@@ -70,6 +70,7 @@ from mori.cco import (
 )
 from mori.tensor_utils import from_gpu_ptr
 from mori.cco.device.flydsl.launch import PinnedLaunch
+from mori.cco.device.fusion import PRODUCER_FENCES
 
 from mori.ops.gemm_ar import preshuffle_a_scale
 from mori.ops.gemm_a2a import (
@@ -587,6 +588,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
                 emit_put=not args.no_put,
                 ctr_order=args.ctr_order,
                 sched_off=cfg.sched_off if P.sched_codes is not None else 0,
+                fence=args.fence,
+                peer_uncached=args.peer_uncached,
             )
         )
 
@@ -642,6 +645,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             emit_put=not args.no_put,
             ctr_order=args.ctr_order,
             sched_off=cfg.sched_off if P.sched_codes is not None else 0,
+            fence=args.fence,
+            peer_uncached=args.peer_uncached,
         )
     else:
         gemm = compile_gemm_local(
@@ -899,6 +904,18 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "chunk_plan": list(cfg.chunk_tiles) if needs_sdma else [],
             "chunk_rule": args.chunk_rule,
             "ctr_order": args.ctr_order,
+            # The fused tail's publication; the Triton kernel keeps the hook's
+            # default (cached stores, thread 0's system fence).
+            "fence": (
+                None
+                if args.mode != "fused-sdma"
+                else "leader" if args.gemm_impl == "triton" else args.fence
+            ),
+            "peer_uncached": (
+                None
+                if args.mode != "fused-sdma"
+                else args.gemm_impl != "triton" and args.peer_uncached
+            ),
             "schedule": "boundary" if P.sched_codes is not None else "rotated",
             "us": max(g["us"] for g in gathered),
             "rel_l2": rel_l2,
@@ -1022,6 +1039,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="the chunk counter's ordering; acq_rel is the earlier default",
     )
     p.add_argument("--staging-store", choices=("buffer", "copy"), default="buffer")
+    p.add_argument(
+        "--fence",
+        choices=tuple(PRODUCER_FENCES),
+        default="none",
+        help="fused-sdma's publication fence after the staged C stores "
+        "(cco_fusion_gemm_a2a_tile_done's fence); with --no-peer-uncached, leader is "
+        "the publication before write-through. The Triton kernel ignores it",
+    )
+    p.add_argument(
+        "--peer-uncached",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="fused-sdma stores the staged C write-through (sc0|sc1), so no fence "
+        "is needed; --no-peer-uncached stores it cached",
+    )
     p.add_argument("--sdma-queues", type=int, default=1)
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--iters", type=int, default=20)
