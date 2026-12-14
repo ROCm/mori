@@ -244,8 +244,8 @@ combine sends each peer's replies on one queue.
        at 8 ranks (13.5 MB × sqrt(7 / (ranks − 1)) at other sizes). A token sends a
        peer its reply when one of its ``num_experts_per_token`` experts is there,
        so a link carries hint × P(hit) × ``hidden_dim`` × the combine element size.
-       For example 1423 for DeepSeek-R1 (hidden 7168, top-8 of 256 experts) and
-       2630 for hidden 6144, top-4 of 128 experts at 8 ranks. Every rank must use
+       With a bf16 combine, for example 1423 for DeepSeek-R1 (hidden 7168, top-8 of
+       256 experts) and 2630 for hidden 6144, top-4 of 128 experts at 8 ranks. Every rank must use
        the same value.
    * - ``MORI_V2_SDMA_DUAL_MIN``
      - ``1536``. gfx950: rounds with a ``max_num_inp_token_across_ranks`` from this
@@ -263,7 +263,7 @@ combine sends each peer's replies on one queue.
        higher, and a replay never runs the small dispatch. Every rank must use the
        same value.
    * - ``MORI_V2_SDMA_RECV_BLOCKS``
-     - ``8:8,16:16,32:32,128:64,0:0``. The pair combine's receive grid by this rank's
+     - ``8:8,16:16,32:32,64:64,0:0``. The pair combine's receive grid by this rank's
        token count, as ``tokens:blocks`` pairs: the first bound at or above the
        count wins, bound 0 matches any count, and blocks 0 is the receive cap.
 

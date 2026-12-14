@@ -455,7 +455,7 @@ _ASYNCLL_QUANT_GROUPS = {"fp8_blockwise_1x32": 32, "fp8_blockwise_1x128": 128}
 # blocks that keep its time; 0 = the receive cap).
 _V2SDMA_MAX_ROWS = 65534
 _V2SDMA_COMBINES = ("pair", "stream", "auto")
-_V2SDMA_RECV_SCHEDULE = ((8, 8), (16, 16), (32, 32), (128, 64), (0, 0))
+_V2SDMA_RECV_SCHEDULE = ((8, 8), (16, 16), (32, 32), (64, 64), (0, 0))
 
 
 class _V2SdmaRules(NamedTuple):
@@ -479,8 +479,13 @@ def _v2sdma_stream_min(cfg) -> int:
     epr, experts = cfg.num_experts_per_rank, cfg.world_size * cfg.num_experts_per_rank
     miss = 1.0
     for i in range(cfg.num_experts_per_token):
-        miss *= max(experts - epr - i, 0) / (experts - i)
+        if experts - epr - i <= 0:
+            miss = 0.0
+            break
+        miss *= (experts - epr - i) / (experts - i)
     link = (1 - miss) * cfg.hidden_dim * cfg.combine_elem_size
+    if link <= 0:
+        return 0  # no replies: either combine
     peers = max(cfg.world_size - 1, 1)
     return math.ceil(_V2SDMA_STREAM_LINK_BYTES * math.sqrt(7 / peers) / link)
 

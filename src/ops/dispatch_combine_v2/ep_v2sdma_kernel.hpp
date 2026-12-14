@@ -75,7 +75,7 @@
 #define MORI_V2SDMA_FIELDQ MORI_V2SDMA_TWO_ENGINES  // dispatch: fields + count on q ^ 1
 #endif
 #ifndef MORI_V2SDMA_FIELDQ_MIN
-#define MORI_V2SDMA_FIELDQ_MIN 2048
+#define MORI_V2SDMA_FIELDQ_MIN 1536
 #endif
 #ifndef MORI_V2SDMA_COOP_MIN
 #define MORI_V2SDMA_COOP_MIN 2048  // dispatch: from this many tokens the blocks split the count

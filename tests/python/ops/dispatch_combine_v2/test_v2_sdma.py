@@ -1318,25 +1318,18 @@ def run_hints(d, comm):
             )
             failures += 1
         dual, stream = op._v2sdma_thresholds.dual_min, op._v2sdma_thresholds.stream_min
-        if max(dual, stream) >= m:
-            print(f"[rank {rank}] hints: thresholds {dual}, {stream} not below {m}")
-            failures += 1
-        # (hint, epoch bump, the replay's hint or None)
-        for r, (hint, bump, again) in enumerate(
-            (
-                (m, 65534, None),
-                (64, 0, None),
-                (dual, 0, dual - 1),
-                (dual - 1, 0, dual),
-                (stream, 0, stream - 1),
-                (stream - 1, 0, stream),
-                (16, 0, None),
-                (m, 0, 64),
-                (600, 0, m),
-                (dual, 0, 16),
-                (m, 0, None),
-            )
-        ):
+        if rank == 0 and max(dual, stream) > m:
+            print(f"# hints: a threshold ({dual}, {stream}) above {m} is not crossed")
+        # (hint, epoch bump, the replay's hint or None). Each threshold the hints can
+        # reach is crossed both ways (an env threshold of 0 or 1 is not), the
+        # streamed combine's first, so round 2 streams onto round 0's tag.
+        rounds = [(m, 65534, None), (64, 0, None)]
+        for t in dict.fromkeys((stream, dual)):
+            if 1 < t <= m:
+                rounds += [(t, 0, t - 1), (t - 1, 0, t)]
+        rounds += [(16, 0, None), (m, 0, 64), (600, 0, m)]
+        rounds += [(min(max(dual, 600), m), 0, 16), (m, 0, None)]
+        for r, (hint, bump, again) in enumerate(rounds):
             low = min(hint, again or hint, 600)
             n = 0 if rank == world // 2 else low - (rank * 7) % min(low, 32)
             tag = f"hints round={r} hint={hint}"

@@ -51,7 +51,7 @@ _STREAM = 0x5EED
 # Above any user-space address, so no CPU tensor overlaps the fake arena.
 _ARENA_BASE = 1 << 60
 # The default receive schedule's grids on 256 CUs (cap 128), world_size 8.
-_DEFAULT_BUCKETS = [(8, 8), (16, 16), (32, 32), (128, 64), (None, 128)]
+_DEFAULT_BUCKETS = [(8, 8), (16, 16), (32, 32), (64, 64), (None, 128)]
 _PAIR = [("combine_send", 0), ("combine_recv", 8)]
 _STREAM64 = [("combine_stream", 64)]
 
@@ -495,7 +495,7 @@ class V2SdmaOptionsTest(unittest.TestCase):
 
     def test_default_schedule(self):
         self.assertEqual(
-            self.schedule(), ((8, 8), (16, 16), (32, 32), (128, 64), (0, 0))
+            self.schedule(), ((8, 8), (16, 16), (32, 32), (64, 64), (0, 0))
         )
 
     def test_parse_and_order(self):
@@ -528,7 +528,7 @@ class V2SdmaOptionsTest(unittest.TestCase):
                 self.schedule(value)
 
     def test_options(self):
-        default = ((8, 8), (16, 16), (32, 32), (128, 64), (0, 0))
+        default = ((8, 8), (16, 16), (32, 32), (64, 64), (0, 0))
         self.assertEqual(self.options({}), ("auto", 64, default))
         env = {
             "MORI_V2_SDMA_COMBINE": "pair",
@@ -574,7 +574,13 @@ class V2SdmaOptionsTest(unittest.TestCase):
             # 4 ranks: each link carries sqrt(7 / 3) times more.
             (dict(world_size=4, hidden_dim=6144, num_experts_per_token=4), 2438),
             # An fp32 combine sends twice the bytes.
-            (dict(combine_data_type=torch.float32), 712),
+            (
+                dict(
+                    dispatch_data_type=torch.bfloat16,
+                    combine_data_type=torch.float32,
+                ),
+                712,
+            ),
             # Every token hits every peer.
             (dict(world_size=2, num_experts_per_rank=1, num_experts_per_token=2), 2492),
         ):
@@ -866,7 +872,7 @@ class V2SdmaBuildTest(unittest.TestCase):
         self.assertIn(
             "v2_sdma: dispatch small to hint 16, two queues never; combine=auto "
             "(streamed from hint 1423), receive grid T<=8:8, T<=16:16, T<=32:32, "
-            "T<=128:64, T<=any:128, stream grid 64",
+            "T<=64:64, T<=any:128, stream grid 64",
             text,
         )
         self.assertIn(
@@ -998,7 +1004,7 @@ class V2SdmaBuildTest(unittest.TestCase):
         for env in (
             {"MORI_V2_SDMA_STREAM_BLOCKS": "32"},
             {"MORI_V2_SDMA_RECV_BLOCKS": "0:16"},
-            {"MORI_V2_SDMA_DUAL_MIN": " 2048 "},
+            {"MORI_V2_SDMA_DUAL_MIN": " 1536 "},
             {"MORI_V2_SDMA_COMBINE": "auto"},
         ):
             with self.subTest(env=env):
@@ -1290,6 +1296,21 @@ class V2SdmaLaunchTest(unittest.TestCase):
             self.assertEqual(
                 _names(log), [("dispatch_dual", 0), ("dispatch_dual/replay", 0)]
             )
+        # Where both are built, the two-queue dispatch wins over the small one.
+        op, ks, log = _ready(
+            {"MORI_V2_SDMA_DUAL_MIN": "8", "MORI_V2_SDMA_SMALL_MAX": "16"}
+        )
+        for hint, want in (
+            (7, "dispatch_small"),
+            (8, "dispatch_dual"),
+            (16, "dispatch_dual"),
+            (17, "dispatch_dual"),
+        ):
+            with self.subTest(dual_min=8, hint=hint):
+                log.clear()
+                op._v2sdma_hint = hint
+                self.dispatch(op, ks)
+                self.assertEqual(_names(log), [(want, 0)])
         # gfx942 keeps one queue at any hint.
         op, ks, log = _ready(
             {"MORI_V2_SDMA_DUAL_MIN": "0"},
@@ -1396,8 +1417,8 @@ class V2SdmaLaunchTest(unittest.TestCase):
             (17, 32),
             (32, 32),
             (33, 64),
-            (128, 64),
-            (129, 128),
+            (64, 64),
+            (65, 128),
             (256, 128),
         ):
             with self.subTest(n=n):
