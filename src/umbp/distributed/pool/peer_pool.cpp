@@ -1928,7 +1928,16 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
       progressed = evict_some(offers, &next) || progressed;
     }
     if (!progressed) {
-      // All got leased or pinned since offered; retry on the next wake.
+      // Nothing in this fetch could go: all got leased or pinned since they
+      // were offered, or, under weighted rules, the window held only keys
+      // that score below what the medium did not offer and the fast-ageing
+      // keys added from the rules' lists are leased by a lookup.  The keys
+      // tried are settled, so a wider window reaches the ones that can go.
+      if (!exhausted) {
+        window *= 2;
+        continue;
+      }
+      // The whole medium was ranked; retry on the next wake.
       local_evict_stalled_.fetch_add(1, std::memory_order_relaxed);
       break;
     }
