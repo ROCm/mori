@@ -6190,9 +6190,13 @@ __device__ void EpCombine1250xBody(EpArgs args) {
     EpCrossDeviceBarrier1250x<kCfg>(args, staged);
   else
     EpFp4CrossDeviceBarrier1250x<kCfg>(args, staged);
-  if (args.numTokens == 0) return;
   if constexpr (!UseP2PRead) {
+    if (args.numTokens == 0) return;
     EpFp4CombineReduce<kCfg, T>(args, rFirst);
+    return;
+  }
+  if (args.numTokens == 0) {
+    if constexpr (kCfg.combineExitBarrier) EpCrossDeviceBarrier1250x<kCfg>(args, true);
     return;
   }
 
@@ -6803,6 +6807,7 @@ __device__ void EpCombine1250xBody(EpArgs args) {
         }
       }
     }
+  if constexpr (kCfg.combineExitBarrier) EpCrossDeviceBarrier1250x<kCfg>(args, true);
 }
 
 }  // namespace v2
