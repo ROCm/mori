@@ -467,6 +467,12 @@ target_link_libraries(
 add_executable(bench_umbp_route_strategy bench_route_strategy.cpp)
 target_link_libraries(bench_umbp_route_strategy PRIVATE umbp_common)
 
+# PoolRules bench: what a weighted eviction pass (ApplyWeights) and a read
+# (OnAccess) cost, by the keys of the class on the medium and off it.  Pure
+# logic (umbp_common only); standalone executable, not a CTest target.
+add_executable(bench_umbp_pool_rules bench_pool_rules.cpp)
+target_link_libraries(bench_umbp_pool_rules PRIVATE umbp_common)
+
 # ===========================================================================
 # Metadata-store / external-KV / SSD-tier suite (migrated from src/umbp/tests).
 # These link umbp_common (pure logic). Each binary is registered as a single

@@ -1352,6 +1352,52 @@ TEST(StandaloneShmIpcTest, PoolRulesReachTheServerThroughTheClient) {
   EXPECT_NE(state.find("\"version\":2"), std::string::npos) << state;
   EXPECT_EQ(class_number(state, "7", "admitted"), 1) << state;
 
+  // The eviction watermarks are replaced through the same server, and the
+  // state shows the pair in force.
+  EXPECT_FALSE(client->SetEvictionWatermarks("DRAM", 0.5, 0.7, &error));
+  EXPECT_NE(error.find("0 < low < high <= 1"), std::string::npos) << error;
+  EXPECT_FALSE(client->SetEvictionWatermarks("tape", 0.9, 0.5, &error));
+  EXPECT_NE(error.find("unknown tier"), std::string::npos) << error;
+  EXPECT_FALSE(client->SetEvictionWatermarks("backend:absent", 0.9, 0.5, &error));
+  EXPECT_NE(error.find("no 'absent' backend"), std::string::npos) << error;
+  ASSERT_TRUE(client->SetEvictionWatermarks("DRAM", 0.8, 0.6, &error)) << error;
+  state = client->GetPoolRulesState();
+  EXPECT_NE(state.find("\"high\":0.8"), std::string::npos) << state;
+  EXPECT_NE(state.find("\"low\":0.6"), std::string::npos) << state;
+
+  // A label given with the class comes back in the listing of the stored objects, through the
+  // server, one object a call or all at once; a key without a class is not listed.
+  EXPECT_EQ(client->BatchSetKeyClass("state", {"kept", "declined"}, {1, 7}, {0x1111, 0x2222}), 2u);
+  for (const uint32_t step : {1u, 1000u}) {
+    PoolObjectPage page;
+    int calls = 0;
+    do {
+      ASSERT_TRUE(client->ListPoolObjects(page.cursor, page.epoch, step, 1000, 1, &page));
+    } while (!page.done && ++calls < 100000);
+    ASSERT_TRUE(page.done);
+    // Every key stored with a class is listed (the puts above gave six of them one); the two
+    // that were given a label carry it, the others have none.
+    ASSERT_EQ(page.records.size() % sizeof(PoolObjectRecord), 0u) << "step " << step;
+    const size_t listed = page.records.size() / sizeof(PoolObjectRecord);
+    ASSERT_GE(listed, 2u) << "step " << step;
+    ASSERT_EQ(page.pools, (std::vector<std::string>{"state"}));
+    uint64_t labels = 0;
+    size_t labelled = 0;
+    for (size_t i = 0; i < listed; ++i) {
+      PoolObjectRecord record;
+      std::memcpy(&record, page.records.data() + i * sizeof(record), sizeof(record));
+      EXPECT_GE(record.bytes, 32u);
+      EXPECT_EQ(record.tier, static_cast<uint8_t>(TierType::DRAM));
+      if (record.label == 0) continue;
+      ++labelled;
+      labels += record.label;
+      EXPECT_EQ(record.tag, record.label == 0x1111 ? 1u : 7u);
+    }
+    EXPECT_EQ(labelled, 2u);
+    EXPECT_EQ(labels, 0x3333u);
+    EXPECT_GT(page.max_hold_ns, 0u);
+  }
+
   client->DeregisterMemory(reinterpret_cast<uintptr_t>(handle.ptr));
   client->Close();
   allocator.Free(handle);

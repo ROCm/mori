@@ -97,6 +97,19 @@ namespace mori::umbp {
   "mori_umbp_backend_batches_total for mean call latency, or by "            \
   "mori_umbp_backend_ops_total for mean per-key latency"
 
+// op=<commit|resolve>, le=<upper bound in seconds|+Inf>.  The distribution
+// behind _op_seconds_total: one count per batch call, cumulative over `le` as
+// in a Prometheus histogram, with _op_seconds_total as its sum and
+// _batches_total as its count.  Sent as counters, so it needs no second
+// transport; histogram_quantile() reads it like any other bucket series.
+// A commit's time includes the write of its bytes on both write paths: inside
+// the call when the medium copies them from staging, and ahead of it when a
+// tier move wrote them into the medium's file (CommitRequest::in_place_write_nanos).
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_BUCKET "mori_umbp_backend_op_seconds_bucket"
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_BUCKET_HELP                              \
+  "Storage-backend batch calls that took at most `le` seconds, by op (cumulative). " \
+  "Buckets double from 1 microsecond; the write (commit) and read (resolve) calls only"
+
 // --- Medium-specific detail, under generic names ---------------------------
 // A medium reports what its interface cannot show from outside.  The medium
 // names the EVENT, never the metric, so every medium lands in the same panel.

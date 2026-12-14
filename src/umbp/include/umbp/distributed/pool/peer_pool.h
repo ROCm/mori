@@ -256,7 +256,22 @@ class PeerPool {
   // its coldest keys down to `low`.  Puts only wake the worker.  False for an
   // unknown backend or watermarks outside 0 < low < high <= 1.
   bool EnableLocalEviction(uint32_t backend_id, double high_watermark, double low_watermark);
+  // Replace, while the pool runs, the watermarks of the locally evicting backends the call
+  // names: every one of medium `tier`, or with `backend_name` the one registered under that
+  // name.  A logical tier those backends belong to offloads by the same pair, and both are
+  // replaced in one commit.  The next eviction pass uses it.  False with *error set, and
+  // nothing changed, unless 0 < low < high <= 1, some named backend evicts here, and every
+  // member of a watermark-offload tier the call reaches is named (the tier has one pair).
+  bool SetEvictionWatermarks(TierType tier, double high_watermark, double low_watermark,
+                             std::string* error = nullptr, const std::string& backend_name = {});
+  // The pair in force for each locally evicting backend.
+  std::vector<EvictionWatermarks> EvictionWatermarksInForce() const;
   LocalEvictionMetrics LocalEvictionStats() const;
+  // Test seam: the (high, low) pair logical tier `tier` offloads by.
+  std::pair<double, double> TierWatermarksForTest(size_t tier) const {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
+    return {tier_watermarks_.at(tier).high, tier_watermarks_.at(tier).low};
+  }
   // Test seam: one synchronous pass.  Returns keys dropped or queued.
   size_t RunLocalEvictionOnceForTest() { return LocalEvictionPass(); }
   // UMBP_EVICT_DEMOTION_RETRY_MS override; set it before queueing work.
@@ -461,6 +476,9 @@ class PeerPool {
   // to queue. A pressured tier with no candidates must not make every commit
   // batch pay for another walk.
   std::vector<std::chrono::steady_clock::time_point> tier_scan_backoff_;
+  // Each tier's watermarks for watermark offload: the policy's until
+  // SetEvictionWatermarks replaces them.
+  std::vector<LocalEvictionWatermarks> tier_watermarks_;
   TierTransitionMetrics transition_metrics_;
   std::map<std::string, uint64_t> tier_read_hits_;
   // Invalidates a resolve plan if a clear completed while it was dispatched.

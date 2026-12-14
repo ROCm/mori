@@ -244,9 +244,16 @@ class PoolClient {
   // Pool rules of this node's default pool (IUMBPClient; pool/pool_rules.h).
   // BatchSetKeyClass re-tags keys stored here with a class.
   size_t BatchSetKeyClass(const std::string& pool, const std::vector<std::string>& keys,
-                          const std::vector<uint32_t>& tags);
+                          const std::vector<uint32_t>& tags,
+                          const std::vector<uint64_t>& labels = {});
+  // One slice of PoolRules::ListObjects of the default pool.
+  bool ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects, uint32_t slice_us,
+                       PoolObjectPage* page);
   bool SetPoolRules(const std::string& pool, const std::string& table_json, std::string* error);
   std::string GetPoolRulesState();
+  // IUMBPClient::SetEvictionWatermarks; `tier` is HBM, DRAM, SSD or backend:<name>.
+  bool SetEvictionWatermarks(const std::string& tier, double high_watermark, double low_watermark,
+                             std::string* error);
 
   MasterClient& Master();
 
@@ -642,6 +649,7 @@ class PoolClient {
     // The key's class, as the put gave it; null pool: none.
     const std::string* rule_pool = nullptr;
     uint32_t rule_tag = 0;
+    uint64_t rule_label = 0;
   };
 
   // Allocate a slot per request, write the ranges straight into its pages, and
@@ -965,6 +973,7 @@ class PoolClient {
     // The key's class, as the put gave it; null pool: none.
     const std::string* rule_pool = nullptr;
     uint32_t rule_tag = 0;
+    uint64_t rule_label = 0;
   };
   // Whether everything this write sends is fabric-exportable HBM.
   bool SourceIsExportable(const BatchPutItem& item) const;

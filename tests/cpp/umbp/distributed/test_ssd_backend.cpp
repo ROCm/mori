@@ -27,6 +27,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -40,6 +41,8 @@
 #include <vector>
 
 #include "umbp/common/fd_limit.h"
+#include "umbp/distributed/peer/backend/instrumented_backend.h"
+#include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/peer/backend/ssd_backend.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/pool/tier_transition.h"
@@ -1319,6 +1322,66 @@ TEST_F(SsdBackendExtentTest, KillSwitchRestoresWholeObjectStaging) {
   ASSERT_TRUE(got[0].found);
   EXPECT_EQ(got[0].covered_size, 0u);
   EXPECT_EQ(DeviceReadBytes() - before, kObject);
+}
+
+// A tier move writes the object into the SSD's file ahead of its commit. The commit's
+// duration (what the latency buckets of the metrics decorator hold) has to carry that write:
+// without it the SSD's write histogram shows only the sealing of the record.
+TEST_F(SsdBackendTest, ACommitAfterAnInPlaceWriteCarriesTheWriteTime) {
+  constexpr uint64_t kObject = 8ull << 20;
+  Start(/*staging_pages=*/static_cast<uint32_t>(2 * kObject / kPageSize),
+        std::chrono::milliseconds{500}, /*ssd_capacity=*/64 * kObject);
+  auto ssd_owned = MakeInstrumentedBackend(std::move(backend_));
+  MediumBackend* ssd = ssd_owned.get();
+  PageBackend::OwnershipConfig ownership;
+  ownership.buffer_sizes = {2 * kObject};
+  auto dram_owned = MakePageBackend(TierType::DRAM, kPageSize, ownership, std::chrono::seconds{30},
+                                    std::chrono::seconds{30});
+  ASSERT_TRUE(dram_owned->Init(&engine_));
+  MediumBackend* dram = dram_owned.get();
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("dram", std::move(dram_owned)));
+  ASSERT_TRUE(registry.Register("ssd", std::move(ssd_owned)));
+
+  const auto payload = Payload(kObject, 5);
+  const auto slot = dram->BatchAllocate({AllocateRequest{"k", payload.size()}})[0];
+  ASSERT_EQ(slot.outcome, AllocateOutcome::kSuccessAllocated);
+  std::vector<TransferItem> items;
+  for (size_t page = 0; page < slot.pages.size(); ++page) {
+    TransferItem item;
+    item.tag = page;
+    item.size = std::min<uint64_t>(kPageSize, payload.size() - page * kPageSize);
+    item.src =
+        TransferRef::HostBytes(const_cast<char*>(payload.data()) + page * kPageSize, item.size);
+    item.dst = dram->BufferRef(slot.pages[page].buffer_index);
+    item.dst_offset = static_cast<uint64_t>(slot.pages[page].page_index) * kPageSize;
+    items.push_back(item);
+  }
+  ASSERT_TRUE(engine_.Transfer(items, nullptr));
+  ASSERT_TRUE(dram->BatchCommit({CommitRequest{slot.slot_id, "k"}})[0].success);
+
+  TierTransitionExecutor executor(&registry, &engine_);
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(executor
+                  .Execute("k", registry.BackendId(dram), {registry.BackendId(ssd)},
+                           /*remove_source=*/true)
+                  .success);
+  const auto wall_nanos = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+          .count());
+
+  EXPECT_EQ(Samples(*ssd, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL)["write_in_place"], 1u);
+  uint64_t commit_nanos = 0;
+  for (const auto& m : ssd->SampleMetrics()) {
+    if (std::string(m.name) != MORI_UMBP_METRIC_BACKEND_OP_SECONDS_TOTAL) continue;
+    for (const auto& label : m.labels) {
+      if (label.first == "op" && label.second == "commit") commit_nanos = m.value;
+    }
+  }
+  EXPECT_GE(commit_nanos, wall_nanos / 2)
+      << "the commit of a " << kObject << "-byte object took " << commit_nanos << " ns of a "
+      << wall_nanos << " ns move";
+  ssd->Shutdown();
 }
 
 }  // namespace

@@ -89,6 +89,18 @@
 #define MORI_UMBP_METRIC_CLIENT_COUNT "mori_umbp_client_count"
 #define MORI_UMBP_METRIC_CLIENT_COUNT_HELP "Number of alive clients registered with the master"
 
+// --- Freshness of a masterless node's series (gauges) -----------------------
+// A scrape always succeeds, so a reader needs these to tell a restarted pool
+// (counters began again) and a stalled publisher (values no longer move).
+
+#define MORI_UMBP_METRIC_CLIENT_START_TIME "mori_umbp_client_start_time_seconds"
+#define MORI_UMBP_METRIC_CLIENT_START_TIME_HELP \
+  "Unix time the node's pool started, the started_unix_s of its pool-rules state"
+
+#define MORI_UMBP_METRIC_CLIENT_PUBLISH_TIME "mori_umbp_client_publish_time_seconds"
+#define MORI_UMBP_METRIC_CLIENT_PUBLISH_TIME_HELP \
+  "Unix time the node last refreshed its sampled series (once per metrics interval)"
+
 // --- Per-client tier capacity gauges ---------------------------------------
 // Full name: prefix + sanitized_node_id + "_" + tier (hbm|dram|ssd)
 

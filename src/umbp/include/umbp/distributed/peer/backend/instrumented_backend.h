@@ -162,6 +162,8 @@ class InstrumentedBackend final : public MediumBackend {
   }
   std::shared_ptr<const ChangeHook> change_hook_;
 
+  static constexpr int kLatencyBuckets = 27;
+
   // One op's accumulators.  Relaxed atomics: these are read once per metrics
   // tick from another thread and are never correctness state, so ordering
   // against the data plane buys nothing.
@@ -169,6 +171,9 @@ class InstrumentedBackend final : public MediumBackend {
     std::atomic<uint64_t> batches{0};
     std::atomic<uint64_t> nanos{0};
     std::atomic<uint64_t> bytes{0};
+    // Calls by duration: bucket 0 is under 1 us, bucket k is [2^(k-1), 2^k) us,
+    // the last one everything from 2^(kLatencyBuckets-2) us (about 33.6 s) up.
+    std::atomic<uint64_t> latency[kLatencyBuckets] = {};
   };
 
   // Per (op, status) entry counts.  A fixed array rather than a map because the

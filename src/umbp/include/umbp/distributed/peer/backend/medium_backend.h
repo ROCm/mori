@@ -153,6 +153,10 @@ struct AllocateResult {
 struct CommitRequest {
   uint64_t slot_id = 0;
   std::string key;
+  // Time the writer spent putting the bytes into a file range the allocation handed out
+  // (AllocateResult::file_ref).  The metrics decorator adds it to the commit's duration, so a
+  // commit is the device write on both write paths; a medium does not read it.
+  uint64_t in_place_write_nanos = 0;
 };
 
 struct CommitResult {
@@ -231,6 +235,15 @@ inline uint64_t NextCopyGeneration() {
 
 inline ResolveOutcome EffectiveResolveOutcome(const ResolvedEntry& entry) {
   return entry.found ? ResolveOutcome::kFound : entry.outcome;
+}
+
+// Bytes a reader takes from a found entry: the extent it asked for, else the
+// window the medium published, else the whole object.
+inline uint64_t ResolvedReadBytes(const ResolvedEntry& entry, const ObjectExtent* extent) {
+  if (extent != nullptr && extent->length != 0) {
+    return extent->offset < entry.size ? std::min(extent->length, entry.size - extent->offset) : 0;
+  }
+  return entry.covered_size != 0 ? entry.covered_size : entry.size;
 }
 
 struct EvictResult {

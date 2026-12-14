@@ -39,6 +39,7 @@ The puts take the class, and three calls manage it, on `IUMBPClient` (C++) and
 | `SetPoolRules(pool, table_json, &error)` | `set_pool_rules(pool, table_json)` | replace a pool's table at run time |
 | `GetPoolRulesState()` | `get_pool_rules_state()` | tables and per-class counters, as JSON |
 | `BatchSetKeyClass(pool, keys, tags)` | `batch_set_key_class(pool, keys, tags)` | change the class of keys already stored with one |
+| `ListPoolObjects(cursor, epoch, max, slice_us, gap_us, &page)` | `list_pool_objects(...)` | the stored objects, a slice at a time |
 
 ### 1. Put keys with their class
 
@@ -79,6 +80,12 @@ To change the class of stored keys as their role changes, call
 `BatchSetKeyClass`. The keys keep their recency. It returns the number of
 keys now in the class: a key that is not stored, or that was stored without a
 class, is skipped.
+
+`BatchSetKeyClass` takes a fourth argument, `labels`: one 64-bit number per
+key, or none. A label is the caller's own name for the object, for example a
+hash of what it holds. UMBP keeps it with the key and never reads it; the
+listing of section 6 gives it back. A call without labels leaves the labels
+the keys have.
 
 ### 2. Write a table
 
@@ -172,13 +179,36 @@ controller that computes tables from the counters below, or the engine itself.
 | `declared` | puts that named this class, stored or not, and keys re-tagged into it |
 | `admitted`, `admitted_bytes` | puts stored |
 | `declined`, `declined_bytes` | puts refused by `admit: false` |
+| `refused`, `refused_bytes` | admitted puts that failed, for example because no medium had room |
 | `reads`, `touches` | reads served and `BatchTouch` hints received |
+| `reads_by_tier` | reads by the tier that served them; a read that promoted the key counts for the tier it came from |
+| `read_bytes`, `read_bytes_by_tier` | bytes those reads took back, in all and by the same tier; value bytes (a ranged read counts its range), not whole pages |
 | `reuse_by_idle` | reads and touches by how long the key had been idle; bucket *i* ends at `idle_bucket_upper_s[i]`, the last bucket is open |
 | `demoted*`, `promoted*` | moves to a lower / higher tier |
 | `dropped`, `dropped_bytes` | keys that left the store |
 | `dropped_unread` | of those, keys never read while stored |
+| `lost` | puts of a key that had been dropped (the last 262144 dropped keys are remembered) |
+| `lost_by_idle` | those puts by how long the key had been idle since its last use, same buckets as `reuse_by_idle` |
 | `mean_residency_s` | mean time from put to leaving the store |
 | `live` | keys and bytes held now, per tier |
+
+`started_unix_s`, at the top level, is when the counters started from zero,
+and `now_unix_s` is when this document was made, on the same clock: a reader
+takes rates over the difference of two `now_unix_s`, and sees a restart as a
+changed `started_unix_s`.
+
+`eviction_watermarks`, at the top level, is the pair in force for each
+backend that evicts locally: `{"dram": {"tier": "DRAM", "high": 0.95, "low": 0.9}}`.
+`SetEvictionWatermarks(tier, high, low, &error)` (Python
+`set_eviction_watermarks(tier, high, low)`) replaces, while the store runs, the
+pair of every backend of one medium (`"HBM"`, `"DRAM"` or `"SSD"`), or of the
+one backend `"backend:<name>"`, named as `eviction_watermarks` lists it. A tier
+that offloads by watermark follows it. One call is one commit: every pair it
+names changes, or it is refused with the reason and none does. A tier that
+offloads by watermark has one pair for all its members, so a call that names
+only some of them is refused. The next eviction pass uses the pair, so a
+lowered pair evicts down to the new low at once: lower it in small steps.
+A restart returns to the configured pair.
 
 Bytes are counted as the medium charges them (whole pages), so they add up
 with the tier's capacity figures.
@@ -188,6 +218,42 @@ example: a class with `dropped_unread` close to `dropped` is a candidate for
 `admit: false`; a class whose `reuse_by_idle` mass sits in the first buckets
 can take a high `weight`; a class that is rarely read after it has been
 demoted can take `demote: false` to spare the lower tier's writes.
+
+### 6. List the stored objects
+
+`list_pool_objects()` gives what the state document has only as totals: one
+record per stored object of a class, with its label, class, tier, size, the
+time since its last use and since its put, and its read count. No key and no
+content leave the store.
+
+```python
+import struct
+
+records, page = b"", {"cursor": 0, "epoch": 0, "done": False}
+while not page["done"]:
+    page = client.list_pool_objects(cursor=page["cursor"], epoch=page["epoch"])
+    if page["restarted"]:          # the key table was rebuilt: start over
+        records = b""
+    records += page["records"]
+for label, size, tag, idle_ms, age_ms, reads, pool, tier in struct.iter_unpack("<QQIIIHBB", records):
+    ...                            # page["pools"][pool] is the pool's name; tier 2 = DRAM, 3 = SSD
+```
+
+The listing never holds the lock of the put and get decisions for the whole
+table. It walks the key table bucket by bucket and holds the lock for one
+slice at a time: `slice_us` microseconds (default 20, at most 1000) and at
+most 1024 objects, with nothing allocated while it is held. Through the
+standalone server one call takes as many slices as `max_objects` needs and
+sleeps `gap_us` between two; a client in the store's own process takes one
+slice a call. A put or a get therefore waits for one slice at most, however
+many objects there are.
+
+What is listed is not one instant: an object stored or dropped while the
+listing runs may or may not be in it. Each record is true of the moment its
+slice was taken. When the key table grows past its buckets during a listing
+the walk starts over and the reply says `restarted`.
+
+Keys that were never given a class are not listed.
 
 ## How the decisions are applied
 

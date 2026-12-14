@@ -89,10 +89,15 @@ class StandaloneProcessClient : public IUMBPClient {
   size_t BatchTouch(const std::vector<std::string>& keys) override;
   size_t BatchRemove(const std::vector<std::string>& keys) override;
   size_t BatchSetKeyClass(const std::string& pool, const std::vector<std::string>& keys,
-                          const std::vector<uint32_t>& tags) override;
+                          const std::vector<uint32_t>& tags,
+                          const std::vector<uint64_t>& labels = {}) override;
+  bool ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects, uint32_t slice_us,
+                       uint32_t gap_us, PoolObjectPage* page) override;
   bool SetPoolRules(const std::string& pool, const std::string& table_json,
                     std::string* error = nullptr) override;
   std::string GetPoolRulesState() override;
+  bool SetEvictionWatermarks(const std::string& tier, double high_watermark, double low_watermark,
+                             std::string* error = nullptr) override;
 
   void ConfigureKvIndexer(const KvIndexerConfig& config) override;
 

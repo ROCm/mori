@@ -413,11 +413,21 @@ bool DistributedClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
 
 size_t DistributedClient::BatchSetKeyClass(const std::string& pool,
                                            const std::vector<std::string>& keys,
-                                           const std::vector<uint32_t>& tags) {
+                                           const std::vector<uint32_t>& tags,
+                                           const std::vector<uint64_t>& labels) {
   if (closing_ || keys.empty()) return 0;
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
-  return pool_client_->BatchSetKeyClass(pool, keys, tags);
+  return pool_client_->BatchSetKeyClass(pool, keys, tags, labels);
+}
+
+bool DistributedClient::ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects,
+                                        uint32_t slice_us, uint32_t /*gap_us*/,
+                                        PoolObjectPage* page) {
+  // One slice a call: the caller's own loop is the gap between two of them.
+  std::shared_lock lk(op_mutex_);
+  if (closing_ || closed_ || page == nullptr) return false;
+  return pool_client_->ListPoolObjects(cursor, epoch, max_objects, slice_us, page);
 }
 
 bool DistributedClient::SetPoolRules(const std::string& pool, const std::string& table_json,
@@ -434,6 +444,16 @@ std::string DistributedClient::GetPoolRulesState() {
   std::shared_lock lk(op_mutex_);
   if (closing_ || closed_) return {};
   return pool_client_->GetPoolRulesState();
+}
+
+bool DistributedClient::SetEvictionWatermarks(const std::string& tier, double high_watermark,
+                                              double low_watermark, std::string* error) {
+  std::shared_lock lk(op_mutex_);
+  if (closing_ || closed_) {
+    if (error != nullptr) *error = "the client is closed";
+    return false;
+  }
+  return pool_client_->SetEvictionWatermarks(tier, high_watermark, low_watermark, error);
 }
 
 // ---------------------------------------------------------------------------
