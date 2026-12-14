@@ -12,6 +12,11 @@ on:
         description: 'PR number to review'
         required: true
         type: number
+      code_review_effort:
+        description: 'Effort of the /code-review pass: low, medium, high, xhigh, max, or off. Empty: the repository setting.'
+        required: false
+        type: string
+        default: ''
 
 # Two reviews of one PR running at once would both post the same findings.
 concurrency:
@@ -119,9 +124,18 @@ jobs:
           EOF
           echo "file=$config" >> "$GITHUB_OUTPUT"
 
+      # The review is two passes in one session: /review-mori-pr, this repository's
+      # skill, which knows MORI's contracts and conventions, and /code-review, the
+      # general correctness review bundled with Claude Code. The effort of
+      # /code-review comes from the repository variable CLAUDE_CODE_REVIEW_EFFORT
+      # (low, medium, high, xhigh or max; high when unset), and `off` drops the
+      # pass. Like CLAUDE_AUTO_REVIEW it is a variable, so the gateway quota a
+      # review spends can be changed without a commit. `Task` in --allowedTools is
+      # for the reviewer subagents /code-review starts.
       - name: Review Pull Request
         id: claude-code
-        timeout-minutes: 30
+        # Two review passes; /code-review at high effort runs reviewer subagents.
+        timeout-minutes: 60
         uses: anthropics/claude-code-action@v1
         env:
           ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
@@ -159,21 +173,40 @@ jobs:
             gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.client_payload.pull_number || inputs.pr_number }}/comments" | jq -s 'add // [] | [.[] | select((.user.login == "github-actions[bot]" or .user.login == "claude[bot]") and .in_reply_to_id == null)] | length'
             ```
 
-            ## Step 2 — Fresh Review
-            Run the /review-mori-pr skill with only the PR number as the argument
-            (e.g. /review-mori-pr 640). This produces a fresh set of findings from the diff.
-            Do NOT post anything to GitHub yet.
+            ## Step 2 — Fresh Review, two passes
+            Do NOT post anything to GitHub in this step.
+
+            **2a. MORI review.** Run the /review-mori-pr skill with only the PR number as
+            the argument (e.g. /review-mori-pr 640). It reviews the diff against MORI's
+            contracts and conventions.
+
+            **2b. General code review.** Effort level: `${{ inputs.code_review_effort || vars.CLAUDE_CODE_REVIEW_EFFORT || 'high' }}`.
+            If the level is `off`, skip 2b. Otherwise run the bundled /code-review skill
+            through the Skill tool, with the level and the PR number as its arguments
+            (e.g. skill `code-review`, arguments `high 640`). Do not pass `--comment` or
+            `--fix`: the skill only reports its findings back to you. Wait for its report.
+
+            **2c. One list.** Merge the findings of 2a and 2b into one list:
+            - A defect both passes report is one finding. Keep the more specific wording.
+            - Keep a 2b finding only when it concerns lines this PR adds or changes, the
+              scope /review-mori-pr works to, and anchor it to such a line. Drop a 2b
+              finding about code the PR did not touch.
+            - Do not drop a 2b finding because 2a did not report it, or because it would
+              not pass /review-mori-pr's practicality rule: 2b is the wider net.
+            - When /code-review reports a finding as plausible or unverified, say so in
+              the first sentence of the comment.
+            - No severity labels, as in /review-mori-pr.
 
             ## Step 3 — Post Results
 
             **If Step 1 returned 0 (no previous Claude comments — initial review):**
-            Post all findings directly:
+            Post all findings of the merged list directly:
             - Use `mcp__github_inline_comment__create_inline_comment` to post each finding
               inline on the relevant diff lines.
 
             **If Step 1 returned > 0 (previous Claude comments exist — re-review):**
             Run the /update-pr-review skill with only the PR number as the argument
-            (e.g. /update-pr-review 640), passing the findings from Step 2 as context.
+            (e.g. /update-pr-review 640), passing the merged list from Step 2c as context.
             This skill handles thread-aware updates (resolved replies, follow-up replies) and
             returns only genuinely new findings. Then use
             `mcp__github_inline_comment__create_inline_comment` to post those new findings only.
@@ -190,7 +223,7 @@ jobs:
             describes as your final structured output. It covers the PR as it stands
             now, on a re-review too, and counts every inline finding that is still open.
           claude_args: |
-            --allowedTools "Skill,mcp__github_inline_comment__create_inline_comment,Bash(gh *),Bash(git *),Bash(jq *),Bash(head *),Bash(grep *),Read,Grep,Glob" --mcp-config ${{ steps.mcp.outputs.file }}
+            --allowedTools "Skill,Task,mcp__github_inline_comment__create_inline_comment,Bash(gh *),Bash(git *),Bash(jq *),Bash(head *),Bash(grep *),Read,Grep,Glob" --mcp-config ${{ steps.mcp.outputs.file }}
             --json-schema '{"type":"object","properties":{"verdict":{"type":"string"},"what_it_does":{"type":"string"},"areas":{"type":"string"},"effort":{"type":"string","enum":["low","medium","high"]},"effort_reason":{"type":"string"},"risks":{"type":"array","items":{"type":"string"}},"look_first":{"type":"array","items":{"type":"string"}},"not_checked":{"type":"array","items":{"type":"string"}}},"required":["verdict","what_it_does","areas","effort","effort_reason","risks","look_first","not_checked"],"additionalProperties":false}'
           settings: |
             {
