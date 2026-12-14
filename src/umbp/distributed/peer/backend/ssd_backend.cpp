@@ -530,7 +530,9 @@ std::vector<CommitResult> SsdBackend::BatchCommit(const std::vector<CommitReques
   batched.reserve(todo.size());
   for (size_t i : todo) {
     if (slots[i].record) {
-      if (ssd_->CommitReserved(entries[i].key, *slots[i].record)) written.push_back(i);
+      RecordReservation record = *slots[i].record;
+      record.crc32 = entries[i].crc32;
+      if (ssd_->CommitReserved(entries[i].key, record)) written.push_back(i);
       continue;
     }
     const void* src = StagingPagePtr(slots[i].span.first_page);

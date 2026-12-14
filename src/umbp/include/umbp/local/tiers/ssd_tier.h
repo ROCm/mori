@@ -125,7 +125,8 @@ class SSDTier : public TierBackend {
   }
 
   // The uncommitted prefix goes down at reserve, so the log stays parseable and
-  // the scanner skips the record until CommitRecord flips its flag.
+  // the scanner skips the record until CommitRecord flips its flag.  A key that
+  // the tier holds, or that has a reservation, gets no reservation.
   std::optional<RecordReservation> ReserveRecord(const std::string& key, size_t size) override;
   bool CommitRecord(const std::string& key, const RecordReservation& r) override;
   void AbortRecord(const std::string& key, const RecordReservation& r) override;

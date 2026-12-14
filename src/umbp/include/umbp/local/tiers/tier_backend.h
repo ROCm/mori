@@ -83,6 +83,10 @@ struct RecordLocation {
 struct RecordReservation {
   RecordLocation location;
   uint64_t token = 0;  // tier-private
+  // CRC-32C over the key and the value the writer put at `location`
+  // (segment::ComputeRecordCrc32).  Set before CommitRecord by a writer that
+  // could read its source.  Without it the record carries no CRC.
+  std::optional<uint32_t> crc32;
 };
 
 // Abstract base class for storage tier backends (SSD, SPDK, ...).

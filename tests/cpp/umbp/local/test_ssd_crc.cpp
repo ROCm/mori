@@ -22,7 +22,8 @@
 //
 // CRC checks of the SSD tier: a CRC mismatch on a read drops the key, an I/O
 // error keeps it, and the races between a failed read and a write of the same
-// key keep a key that a write put back.
+// key keep a key that a write put back.  An in-place record committed with a
+// CRC is checked like any other record.
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -141,6 +142,41 @@ TEST_F(SsdCrcTest, BatchReadDropsOnlyTheCorruptKey) {
   EXPECT_EQ(ok, (std::vector<bool>{true, true, false, true}));
   EXPECT_FALSE(tier->Exists(Key(2)));
   EXPECT_TRUE(tier->Exists(Key(3)));
+}
+
+// An in-place record committed with its CRC is checked on read, like a record
+// the tier wrote itself.  Before, such records never carried a CRC.
+TEST_F(SsdCrcTest, AnInPlaceRecordWithItsCrcIsChecked) {
+  auto tier = MakeTier();
+  const auto v = ValueFor(7);
+  auto r = tier->ReserveRecord(Key(7), v.size());
+  ASSERT_TRUE(r.has_value());
+  ASSERT_EQ(pwrite(r->location.fd, v.data(), v.size(), r->location.value_offset),
+            static_cast<ssize_t>(v.size()));
+  r->crc32 = segment::ComputeRecordCrc32(Key(7), v.data(), v.size());
+  ASSERT_TRUE(tier->CommitRecord(Key(7), *r));
+  EXPECT_TRUE(ReadsBack(*tier, 7));
+  FlipValueByte(*tier, 7);
+  EXPECT_FALSE(ReadsBack(*tier, 7)) << "the stored CRC must catch the flipped byte";
+  EXPECT_FALSE(tier->Exists(Key(7)));
+}
+
+// A second reservation of a key would replace the meta of the key with one
+// that has no CRC, so a read would get the bytes of the second record.  The
+// tier refuses it, and a read gets the value of the first commit.
+TEST_F(SsdCrcTest, ASecondReservationOfAKeyIsRefused) {
+  auto tier = MakeTier();
+  const auto v = ValueFor(7);
+  auto first = tier->ReserveRecord(Key(7), v.size());
+  ASSERT_TRUE(first.has_value());
+  auto second = tier->ReserveRecord(Key(7), v.size());
+  EXPECT_FALSE(second.has_value());
+  ASSERT_EQ(pwrite(first->location.fd, v.data(), v.size(), first->location.value_offset),
+            static_cast<ssize_t>(v.size()));
+  first->crc32 = segment::ComputeRecordCrc32(Key(7), v.data(), v.size());
+  ASSERT_TRUE(tier->CommitRecord(Key(7), *first));
+  EXPECT_TRUE(ReadsBack(*tier, 7)) << "the read did not get the committed value";
+  if (second) tier->AbortRecord(Key(7), *second);
 }
 
 // Fails every read while `armed` is true, as a drive with a media error does.

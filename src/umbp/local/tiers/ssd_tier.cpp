@@ -1347,6 +1347,10 @@ std::optional<RecordReservation> SSDTier::ReserveRecord(const std::string& key, 
   std::vector<segment::Meta> doomed;
   {
     std::lock_guard<std::mutex> lock(mu_);
+    // A key that the tier holds keeps its record.  A reservation would replace
+    // the key's meta with one that has no CRC, and a read before the commit
+    // would get bytes that nobody wrote.
+    if (index_.HasKey(key)) return std::nullopt;
     const auto need = static_cast<size_t>(segment::RecordBytes(key.size(), size));
     auto* seg =
         EnsureActiveSegment(need, &doomed) ? GetSegmentLocked(index_.active_segment_id()) : nullptr;
@@ -1392,16 +1396,25 @@ bool SSDTier::CommitRecord(const std::string& /*key*/, const RecordReservation& 
     pending = std::move(it->second);
     pending_records_.erase(it);
   }
-  const uint16_t flags = segment::kFlagCommitted | segment::kFlagNoCrc;
-  std::memcpy(pending.prefix.record.data() + offsetof(segment::RecordHeader, flags), &flags,
-              sizeof(flags));
+  // A writer that filled the value from memory it could checksum passes that
+  // CRC.  Storing it lets reads check the record.
+  const uint16_t flags = segment::kFlagCommitted | (r.crc32 ? 0 : segment::kFlagNoCrc);
+  char* header = pending.prefix.record.data();
+  std::memcpy(header + offsetof(segment::RecordHeader, flags), &flags, sizeof(flags));
+  if (r.crc32) {
+    const uint32_t crc = *r.crc32;
+    std::memcpy(header + offsetof(segment::RecordHeader, crc32), &crc, sizeof(crc));
+  }
   IoStatus status = WritePrepared(pending.fd, pending.prefix, ShouldSyncOnWrite());
   const bool ok = status.ok();
   std::vector<segment::Meta> doomed;
   {
     std::lock_guard<std::mutex> lock(mu_);
+    const auto& reservation = pending.prefix.reservation;
     if (!ok) {
-      index_.RollbackWrite(pending.prefix.reservation);
+      index_.RollbackWrite(reservation);
+    } else if (r.crc32) {
+      index_.SetCrc(reservation.key, reservation.meta.generation, *r.crc32);
     }
     UnpinLocked(pending.pinned, &doomed);
   }

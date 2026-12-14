@@ -47,6 +47,7 @@
 #include "umbp/distributed/transfer/composite_transfer_engine.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/posix_engine.h"
+#include "umbp/local/tiers/segment/segment_format.h"
 #ifdef UMBP_ENABLE_GDS
 #include <hip/hip_runtime.h>
 
@@ -273,6 +274,76 @@ TEST_F(SsdBackendTest, ExecutorDemotesAndPromotesWithoutStaging) {
   EXPECT_GE(events["migration_in_place"], 1u);
   EXPECT_EQ(events["migration_staged"], 0u);
   ssd->Shutdown();
+}
+
+// DRAM -> SSD through the executor: the move writes the value straight into
+// the SSD file, as an in-place record.
+class SsdInPlaceCrcTest : public SsdBackendTest {
+ protected:
+  void TearDown() override {
+    if (ssd_ != nullptr) ssd_->Shutdown();
+    SsdBackendTest::TearDown();
+  }
+
+  // Puts "k" in DRAM, moves it into the SSD file, and reads the header of the
+  // record that the move committed.
+  void MoveIntoTheFile(const std::vector<char>& payload, segment::RecordHeader* header) {
+    Start();
+    PageBackend::OwnershipConfig ownership;
+    ownership.buffer_sizes = {4 * kPageSize};
+    auto dram_owned = MakePageBackend(TierType::DRAM, kPageSize, ownership,
+                                      std::chrono::seconds{30}, std::chrono::seconds{30});
+    ASSERT_TRUE(dram_owned->Init(&engine_));
+    MediumBackend* dram = dram_owned.get();
+    ssd_ = backend_.get();
+    ASSERT_TRUE(registry_.Register("dram", std::move(dram_owned)));
+    ASSERT_TRUE(registry_.Register("ssd", std::move(backend_)));
+
+    const auto slot = dram->BatchAllocate({AllocateRequest{"k", payload.size()}})[0];
+    ASSERT_EQ(slot.outcome, AllocateOutcome::kSuccessAllocated);
+    TransferItem put;
+    put.src = TransferRef::HostBytes(const_cast<char*>(payload.data()), payload.size());
+    put.dst = dram->BufferRef(slot.pages[0].buffer_index);
+    put.dst_offset = static_cast<uint64_t>(slot.pages[0].page_index) * kPageSize;
+    put.size = payload.size();
+    ASSERT_TRUE(engine_.Transfer({put}, nullptr));
+    ASSERT_TRUE(dram->BatchCommit({CommitRequest{slot.slot_id, "k"}})[0].success);
+
+    TierTransitionExecutor executor(&registry_, &engine_);
+    ASSERT_TRUE(executor.Execute("k", registry_.BackendId(dram), {registry_.BackendId(ssd_)},
+                                 /*remove_source=*/true)
+                    .success);
+    ASSERT_EQ(Samples(*ssd_, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL)["write_in_place"], 1u);
+
+    // The header sits before the value.  Read it through a buffered fd.
+    ResolvedEntry moved;
+    ASSERT_TRUE(ssd_->AcquireMigrationRead("k", &moved, /*allow_file_ref=*/true));
+    ASSERT_TRUE(moved.file_ref.IsFile());
+    const std::string path = "/proc/self/fd/" + std::to_string(moved.file_ref.file_fd);
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    ASSERT_GE(fd, 0);
+    const off_t at = static_cast<off_t>(moved.file_ref.file_offset - segment::PrefixBytes(1));
+    const ssize_t got = ::pread(fd, header, sizeof(*header), at);
+    ::close(fd);
+    ssd_->ReleaseMigrationRead("k");
+    ASSERT_EQ(got, static_cast<ssize_t>(sizeof(*header)));
+  }
+
+  BackendRegistry registry_;
+  SsdBackend* ssd_ = nullptr;
+};
+
+// A move from host memory into the SSD file stores the CRC of its source, so
+// reads check the record as they check a staged one.
+TEST_F(SsdInPlaceCrcTest, AMoveIntoTheFileStoresTheCrcOfItsSource) {
+  const auto payload = Payload(10000, 3);
+  segment::RecordHeader header;
+  ASSERT_NO_FATAL_FAILURE(MoveIntoTheFile(payload, &header));
+  EXPECT_EQ(header.flags & segment::kFlagNoCrc, 0);
+  EXPECT_EQ(header.crc32, segment::ComputeRecordCrc32("k", payload.data(), payload.size()));
+  std::vector<char> out;
+  ASSERT_TRUE(Get(ssd_, "k", &out));
+  EXPECT_EQ(out, payload);
 }
 
 // ---------------------------------------------------------------------------

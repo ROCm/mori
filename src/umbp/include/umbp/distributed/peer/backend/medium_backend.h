@@ -153,6 +153,10 @@ struct AllocateResult {
 struct CommitRequest {
   uint64_t slot_id = 0;
   std::string key;
+  // For a file-ref slot: CRC-32C over the key and the value the writer put in
+  // the file (segment::ComputeRecordCrc32).  Without it the record has no CRC,
+  // and reads do not check it.
+  std::optional<uint32_t> crc32;
 };
 
 struct CommitResult {
