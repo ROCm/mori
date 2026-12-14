@@ -2177,34 +2177,32 @@ inline __device__ void ccoSdmaRingQueueDbr(ccoSdmaQueueDeviceHandle& handle) {
 // One thread's runs on one queue, through the commit chain, so other posters and puts on the queue
 // (other kernels and streams) stay correct. A commit() that rings everything reserved (Aggregate
 // puts) must not share the queue with a poster that holds an unpublished run. reserve is one
-// fetch_add, with committedWptr read alongside it; publish skips the chain's wait when that read,
-// or this poster's last publish, is at the run's base (only the base's holder moves committedWptr
-// past it). One reservation per publish; a zero-byte reservation takes no chain position and
-// publishes nothing. Each run holds at least two packets (see ccoSdma::placeNop).
+// fetch_add, then a read of committedWptr that overlaps the placing; publish skips the chain's
+// wait when that read is exactly the run's base. Only the base's holder moves committedWptr past
+// it, and a kick (ccoSdmaKickQueue) rings base again only if nothing is reserved: read after the
+// reservation, base without CCO_SDMA_RINGING means no kick can still ring it. One reservation per
+// publish; a zero-byte reservation takes no chain position and publishes nothing. Each run holds
+// at least two packets (see ccoSdma::placeNop).
 struct ccoSdmaPoster {
   ccoSdmaQueueDeviceHandle h;
   uint64_t base, w;
-  uint64_t seen;  // committedWptr when reserving
-  uint64_t mine;  // end of this poster's last publish
-  __device__ __forceinline__ void open(ccoSdmaQueueDeviceHandle* qh) {
-    h = *impl::global(qh);
-    mine = ~0ull;
-  }
+  uint64_t seen;  // committedWptr, read after reserving
+  __device__ __forceinline__ void open(ccoSdmaQueueDeviceHandle* qh) { h = *impl::global(qh); }
   __device__ __forceinline__ uint64_t reserve(uint64_t bytes, ccoSdmaQueueDeviceHandle* qh) {
     if (bytes == 0) {
       base = w = ~0ull;
       return base;
     }
+    base = h.ReserveSlot(bytes, qh);  // returns once the fetch_add is done (it uses base)
+    w = base + bytes;
     seen = __hip_atomic_load(impl::global(h.committedWptr), __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_AGENT);
-    base = h.ReserveSlot(bytes, qh);
-    w = base + bytes;
     return base;
   }
   // Rings for the reservation; every placer's stores drained and ordered before it.
   __device__ __forceinline__ void publish() {
     if (w == base) return;
-    if (base != mine && seen != base) {
+    if (seen != base) {
       h.submitPacket(base, w);
     } else {
       ccoSdmaPublishStores();
@@ -2215,7 +2213,6 @@ struct ccoSdmaPoster {
       __hip_atomic_store(impl::global(h.committedWptr), w, __ATOMIC_RELAXED,
                          __HIP_MEMORY_SCOPE_AGENT);
     }
-    mine = w;
   }
 };
 

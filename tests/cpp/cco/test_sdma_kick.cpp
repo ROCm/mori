@@ -34,6 +34,10 @@
 //      other. Then the queue must drain, its pointers must agree (committed == reserved == wptr, no
 //      RINGING bit left), the queue must hold exactly the posts' bytes (a kick posts nothing), and
 //      the data must be the posts'.
+//   4. The same with poster runs (ccoSdmaPoster, a COPY as two halves per run) in place of the
+//   puts:
+//      a poster publishes without the chain's wait when it holds the position, so a kick that rang
+//      the old position must not land after that publish.
 //
 // Requires MORI_ENABLE_SDMA=1; otherwise the comm has no SDMA queues and SKIPs.
 
@@ -90,12 +94,14 @@ __global__ void SdmaLostDoorbellWaveKernel(ccoWindowDevice* sendWin, ccoWindowDe
   if (threadIdx.x == 0) ticks[p] = __builtin_readsteadycounter() - t0;
 }
 
-// Ring bytes of one signal-less put from one lane (a lone COPY is two halves).
+// Ring bytes of one signal-less put from one lane (a lone COPY is two halves), and of a poster run.
 __global__ void SdmaPutBytesKernel(uint64_t* out) {
-  *out = mori::cco::ccoSdmaGroupBytes<false, false, false>(1);
+  out[0] = mori::cco::ccoSdmaGroupBytes<false, false, false>(1);
+  out[1] = 2 * mori::cco::CCO_SDMA_COPY_BYTES;
 }
 
-// 3. Posts in block 0, kicks in block 1.
+// 3./4. Posts (puts, or poster runs) in block 0, kicks in block 1.
+template <bool kPoster>
 __global__ void SdmaKickRaceKernel(ccoWindowDevice* sendWin, ccoWindowDevice* recvWin, size_t count,
                                    int posts, ccoDevComm devComm, uint32_t* done,
                                    unsigned long long* attempts) {
@@ -107,9 +113,24 @@ __global__ void SdmaKickRaceKernel(ccoWindowDevice* sendWin, ccoWindowDevice* re
   if (blockIdx.x == 0) {
     const int p = threadIdx.x;
     if (p >= nRanks || p == myRank) return;
-    for (int it = 0; it < posts; it++) {
-      sdma.put(p, reinterpret_cast<ccoWindow_t>(recvWin), myRank * perPair,
-               reinterpret_cast<ccoWindow_t>(sendWin), p * perPair, perPair);
+    if constexpr (kPoster) {
+      ccoSdmaQueueDeviceHandle* q = sdma.queueHandle(p, 0);
+      uint32_t* ring = ccoSdma::ring(q);
+      void* dst = ccoGetLsaPeerPtr(reinterpret_cast<ccoWindow_t>(recvWin), p, myRank * perPair);
+      void* src = ccoGetLocalPtr(reinterpret_cast<ccoWindow_t>(sendWin), p * perPair);
+      ccoSdmaPoster poster{};
+      poster.open(q);
+      for (int it = 0; it < posts; it++) {
+        const uint64_t at = poster.reserve(2 * CCO_SDMA_COPY_BYTES, q);
+        ccoSdma::placeCopyHalves(ring, at, dst, src, perPair);
+        ccoSdmaPublishStores();
+        poster.publish();
+      }
+    } else {
+      for (int it = 0; it < posts; it++) {
+        sdma.put(p, reinterpret_cast<ccoWindow_t>(recvWin), myRank * perPair,
+                 reinterpret_cast<ccoWindow_t>(sendWin), p * perPair, perPair);
+      }
     }
     __hip_atomic_store(&done[p], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     sdma.quietQueue(p, 0);
@@ -246,68 +267,83 @@ int run_test(int rank, int nranks, const mori::cco::ccoUniqueId& uid) {
     const bool ok_wave = CheckRecv(rank, nranks, recvBuf, "WAVE");
     const uint64_t waveTicks = maxTicks();
 
-    // ── phase 3: kicks racing posts ──────────────────────────────────────────
+    // ── phases 3 and 4: kicks racing puts, then poster runs ──────────────────
     std::vector<uint64_t> before(4 * MAX_RANKS), after(4 * MAX_RANKS);
     std::vector<unsigned long long> hAttempts(MAX_RANKS);
-    HIP_CHECK(hipMemset(recvBuf, 0xff, bufSize));
-    HIP_CHECK(hipMemset(ptrs, 0, 4 * MAX_RANKS * sizeof(uint64_t)));
-    HIP_CHECK(hipMemset(done, 0, MAX_RANKS * sizeof(uint32_t)));
-    HIP_CHECK(hipMemset(attempts, 0, MAX_RANKS * sizeof(unsigned long long)));
-    HIP_CHECK(hipDeviceSynchronize());
-    SdmaReadPointersKernel<<<1, 64, 0, stream>>>(devComm, ptrs);
-    HIP_CHECK(hipMemcpyAsync(before.data(), ptrs, before.size() * sizeof(uint64_t),
-                             hipMemcpyDeviceToHost, stream));
-    HIP_CHECK(hipStreamSynchronize(stream));
-    mori::cco::ccoBarrierAll(comm);
-    SdmaKickRaceKernel<<<2, 64, 0, stream>>>(sendWin, recvWin, COUNT, KICK_POSTS, devComm, done,
-                                             attempts);
-    HIP_CHECK(hipStreamSynchronize(stream));
-    mori::cco::ccoBarrierAll(comm);
-    SdmaReadPointersKernel<<<1, 64, 0, stream>>>(devComm, ptrs);
-    HIP_CHECK(hipMemcpyAsync(after.data(), ptrs, after.size() * sizeof(uint64_t),
-                             hipMemcpyDeviceToHost, stream));
-    HIP_CHECK(hipMemcpyAsync(hAttempts.data(), attempts, MAX_RANKS * sizeof(unsigned long long),
-                             hipMemcpyDeviceToHost, stream));
-    HIP_CHECK(hipStreamSynchronize(stream));
+    uint64_t runBytes[2] = {0, 0};  // a put, a poster run
     SdmaPutBytesKernel<<<1, 1, 0, stream>>>(ptrs);
-    uint64_t putBytes = 0;
-    HIP_CHECK(hipMemcpyAsync(&putBytes, ptrs, sizeof(putBytes), hipMemcpyDeviceToHost, stream));
+    HIP_CHECK(hipMemcpyAsync(runBytes, ptrs, sizeof(runBytes), hipMemcpyDeviceToHost, stream));
     HIP_CHECK(hipStreamSynchronize(stream));
-    const uint64_t wantBytes = static_cast<uint64_t>(KICK_POSTS) * putBytes;
-    bool ok_race = CheckRecv(rank, nranks, recvBuf, "RACE");
-    unsigned long long totalAttempts = 0;
-    uint64_t minBytes = ~0ull, maxBytes = 0;
-    for (int p = 0; p < nranks; p++) {
-      if (p == rank) continue;
-      const uint64_t committed = after[4 * p], reserved = after[4 * p + 1], wptr = after[4 * p + 2],
-                     rptr = after[4 * p + 3];
-      if (committed != reserved || wptr != committed || rptr < committed ||
-          (committed & mori::cco::CCO_SDMA_RINGING)) {
-        fprintf(stderr,
-                "[rank %d] RACE pointers peer %d: committed %#lx reserved %#lx wptr %#lx rptr "
-                "%#lx\n",
-                rank, p, (unsigned long)committed, (unsigned long)reserved, (unsigned long)wptr,
-                (unsigned long)rptr);
-        ok_race = false;
+    struct RaceResult {
+      bool ok;
+      unsigned long long attempts;
+      uint64_t minBytes, maxBytes;
+    };
+    auto race = [&](bool poster, const char* what) {
+      HIP_CHECK(hipMemset(recvBuf, 0xff, bufSize));
+      HIP_CHECK(hipMemset(ptrs, 0, 4 * MAX_RANKS * sizeof(uint64_t)));
+      HIP_CHECK(hipMemset(done, 0, MAX_RANKS * sizeof(uint32_t)));
+      HIP_CHECK(hipMemset(attempts, 0, MAX_RANKS * sizeof(unsigned long long)));
+      HIP_CHECK(hipDeviceSynchronize());
+      SdmaReadPointersKernel<<<1, 64, 0, stream>>>(devComm, ptrs);
+      HIP_CHECK(hipMemcpyAsync(before.data(), ptrs, before.size() * sizeof(uint64_t),
+                               hipMemcpyDeviceToHost, stream));
+      HIP_CHECK(hipStreamSynchronize(stream));
+      mori::cco::ccoBarrierAll(comm);
+      if (poster)
+        SdmaKickRaceKernel<true>
+            <<<2, 64, 0, stream>>>(sendWin, recvWin, COUNT, KICK_POSTS, devComm, done, attempts);
+      else
+        SdmaKickRaceKernel<false>
+            <<<2, 64, 0, stream>>>(sendWin, recvWin, COUNT, KICK_POSTS, devComm, done, attempts);
+      HIP_CHECK(hipStreamSynchronize(stream));
+      mori::cco::ccoBarrierAll(comm);
+      SdmaReadPointersKernel<<<1, 64, 0, stream>>>(devComm, ptrs);
+      HIP_CHECK(hipMemcpyAsync(after.data(), ptrs, after.size() * sizeof(uint64_t),
+                               hipMemcpyDeviceToHost, stream));
+      HIP_CHECK(hipMemcpyAsync(hAttempts.data(), attempts, MAX_RANKS * sizeof(unsigned long long),
+                               hipMemcpyDeviceToHost, stream));
+      HIP_CHECK(hipStreamSynchronize(stream));
+      const uint64_t wantBytes = static_cast<uint64_t>(KICK_POSTS) * runBytes[poster ? 1 : 0];
+      RaceResult r{CheckRecv(rank, nranks, recvBuf, what), 0, ~0ull, 0};
+      for (int p = 0; p < nranks; p++) {
+        if (p == rank) continue;
+        const uint64_t committed = after[4 * p], reserved = after[4 * p + 1],
+                       wptr = after[4 * p + 2], rptr = after[4 * p + 3];
+        if (committed != reserved || wptr != committed || rptr < committed ||
+            (committed & mori::cco::CCO_SDMA_RINGING)) {
+          fprintf(stderr,
+                  "[rank %d] %s pointers peer %d: committed %#lx reserved %#lx wptr %#lx rptr "
+                  "%#lx\n",
+                  rank, what, p, (unsigned long)committed, (unsigned long)reserved,
+                  (unsigned long)wptr, (unsigned long)rptr);
+          r.ok = false;
+        }
+        const uint64_t bytes = committed - before[4 * p];
+        if (bytes != wantBytes) {
+          fprintf(stderr, "[rank %d] %s bytes peer %d: %lu, want %lu (a kick posts nothing)\n",
+                  rank, what, p, (unsigned long)bytes, (unsigned long)wantBytes);
+          r.ok = false;
+        }
+        r.minBytes = std::min(r.minBytes, bytes);
+        r.maxBytes = std::max(r.maxBytes, bytes);
+        r.attempts += hAttempts[p];
       }
-      const uint64_t bytes = committed - before[4 * p];
-      if (bytes != wantBytes) {
-        fprintf(stderr, "[rank %d] RACE bytes peer %d: %lu, want %lu (a kick posts nothing)\n",
-                rank, p, (unsigned long)bytes, (unsigned long)wantBytes);
-        ok_race = false;
-      }
-      minBytes = std::min(minBytes, bytes);
-      maxBytes = std::max(maxBytes, bytes);
-      totalAttempts += hAttempts[p];
-    }
+      return r;
+    };
+    const RaceResult rPut = race(false, "RACE");
+    const RaceResult rPoster = race(true, "POSTER");
+    const bool ok_race = rPut.ok, ok_poster = rPoster.ok;
 
-    ok = ok_lost && ok_wave && ok_race;
+    ok = ok_lost && ok_wave && ok_race && ok_poster;
     printf(
         "[rank %d] lost=%s (%.2f ms) wave=%s (%.2f ms) race=%s (%d posts/queue, %llu kick "
-        "attempts, %lu-%lu B per queue) %s\n",
+        "attempts, %lu-%lu B per queue) poster=%s (%llu kick attempts, %lu-%lu B per queue) %s\n",
         rank, ok_lost ? "PASS" : "FAIL", lostTicks / 1e5, ok_wave ? "PASS" : "FAIL",
-        waveTicks / 1e5, ok_race ? "PASS" : "FAIL", KICK_POSTS, totalAttempts,
-        (unsigned long)minBytes, (unsigned long)maxBytes, ok ? "PASSED" : "FAILED");
+        waveTicks / 1e5, ok_race ? "PASS" : "FAIL", KICK_POSTS, rPut.attempts,
+        (unsigned long)rPut.minBytes, (unsigned long)rPut.maxBytes, ok_poster ? "PASS" : "FAIL",
+        rPoster.attempts, (unsigned long)rPoster.minBytes, (unsigned long)rPoster.maxBytes,
+        ok ? "PASSED" : "FAILED");
     fflush(stdout);
     HIP_CHECK(hipFree(ticks));
     HIP_CHECK(hipFree(ptrs));
