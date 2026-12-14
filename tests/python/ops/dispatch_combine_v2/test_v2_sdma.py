@@ -1297,8 +1297,8 @@ def run_hints(d, comm):
     """One op, rounds whose hint crosses every threshold both ways: the small dispatch
     (MORI_V2_SDMA_SMALL_MAX, 16), one and (gfx950) two copy queues per link
     (MORI_V2_SDMA_DUAL_MIN, 1536), the pair and the streamed combine
-    (MORI_V2_SDMA_STREAM_MIN, 1423 for this shape at 8 ranks, under the default
-    auto), and the epoch moved by 65534 after the first streamed round, so the next
+    (MORI_V2_SDMA_STREAM_MIN, for this shape at 8 ranks 1371 on MI355X and 686 on
+    MI300X, under the default auto), and the epoch moved by 65534 after the first streamed round, so the next
     streamed round's 16-bit progress tag equals it. One rank has no tokens. Some
     rounds are replayed with a hint on the other side of a threshold: a replay picks
     its dispatch and combine by its own hint."""

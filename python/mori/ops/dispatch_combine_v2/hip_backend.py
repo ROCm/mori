@@ -468,12 +468,12 @@ class _V2SdmaRules(NamedTuple):
 
 
 # The streamed combine wins once a link carries this many reply bytes per round at
-# 8 ranks; with fewer peers each link gets more of the device's copy bandwidth, so
-# it scales by sqrt(7 / peers).
-_V2SDMA_STREAM_LINK_BYTES = 13.5e6
+# 8 ranks, by arch (MI300X's one engine per link: sooner); with fewer peers each link
+# gets more of the device's copy bandwidth, so it scales by sqrt(7 / peers).
+_V2SDMA_STREAM_LINK_BYTES = {"gfx942": 6.5e6, "gfx950": 13.0e6}
 
 
-def _v2sdma_stream_min(cfg) -> int:
+def _v2sdma_stream_min(cfg, arch) -> int:
     """The hint from which the streamed combine wins: a token sends a peer its
     reply when one of its top-k experts is there."""
     epr, experts = cfg.num_experts_per_rank, cfg.world_size * cfg.num_experts_per_rank
@@ -487,14 +487,16 @@ def _v2sdma_stream_min(cfg) -> int:
     if link <= 0:
         return 0  # no replies: either combine
     peers = max(cfg.world_size - 1, 1)
-    return math.ceil(_V2SDMA_STREAM_LINK_BYTES * math.sqrt(7 / peers) / link)
+    per_link = _V2SDMA_STREAM_LINK_BYTES.get(arch, _V2SDMA_STREAM_LINK_BYTES["gfx950"])
+    return math.ceil(per_link * math.sqrt(7 / peers) / link)
 
 
-# Each threshold's env override and rule (the config to its value); the env wins.
+# Each threshold's env override and rule (the config and arch to its value); the env
+# wins.
 _V2SDMA_RULES = {
-    "dual_min": ("MORI_V2_SDMA_DUAL_MIN", lambda cfg: 1536),
+    "dual_min": ("MORI_V2_SDMA_DUAL_MIN", lambda cfg, arch: 1536),
     "stream_min": ("MORI_V2_SDMA_STREAM_MIN", _v2sdma_stream_min),
-    "small_max": ("MORI_V2_SDMA_SMALL_MAX", lambda cfg: 16),
+    "small_max": ("MORI_V2_SDMA_SMALL_MAX", lambda cfg, arch: 16),
 }
 # Compile-time knobs the host sets per plan (the dispatch's queue count) or that are
 # gone (CDUAL): MORI_JIT_EXTRA_FLAGS may not set them.
@@ -2515,18 +2517,18 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         )
 
     @classmethod
-    def _v2sdma_rules(cls, cfg) -> _V2SdmaRules:
-        """The round-hint thresholds for `cfg`: each one's env variable if set, else
-        its rule (_V2SDMA_RULES)."""
+    def _v2sdma_rules(cls, cfg, arch) -> _V2SdmaRules:
+        """The round-hint thresholds for `cfg` on `arch`: each one's env variable if
+        set, else its rule (_V2SDMA_RULES)."""
         return _V2SdmaRules(
             **{
-                field: cls._v2sdma_env_int(env, rule(cfg))
+                field: cls._v2sdma_env_int(env, rule(cfg, arch))
                 for field, (env, rule) in _V2SDMA_RULES.items()
             }
         )
 
     def _v2sdma_settings(self, cfg):
-        """(_v2sdma_options(), _v2sdma_rules(cfg)), refused alike on every rank.
+        """(_v2sdma_options(), _v2sdma_rules(cfg, arch)), refused alike on every rank.
         Collective: ranks compare what both ends of a link pick kernels from, the
         extra flags every kernel compiles with, and what each rank refuses."""
         refused = []
@@ -2538,7 +2540,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 refused.append(str(e))
 
         options = parse(self._v2sdma_options)
-        rules = parse(lambda: self._v2sdma_rules(cfg))
+        rules = parse(lambda: self._v2sdma_rules(cfg, self._arch))
         extra = " ".join(os.environ.get("MORI_JIT_EXTRA_FLAGS", "").split())
         owned = sorted(set(_V2SDMA_HOST_MACRO_RE.findall(extra)))
         if owned:

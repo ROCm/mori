@@ -544,48 +544,62 @@ class V2SdmaOptionsTest(unittest.TestCase):
         ):
             self.options({"MORI_V2_SDMA_STREAM_BLOCKS": "-3"})
 
-    def rules(self, env, **overrides):
+    def rules(self, env, arch="gfx950", **overrides):
         with patch.dict(os.environ, env, clear=True):
-            return EpDispatchCombineOpHip._v2sdma_rules(_cfg(**overrides))
+            return EpDispatchCombineOpHip._v2sdma_rules(_cfg(**overrides), arch)
 
     def test_rules(self):
         rules = self.rules({})
         self.assertIsInstance(rules, tuple)
         self.assertEqual(
-            rules._asdict(), dict(dual_min=1536, stream_min=1423, small_max=16)
+            rules._asdict(), dict(dual_min=1536, stream_min=1371, small_max=16)
         )
-        # The streamed combine from about 13.5 MB of replies per link at 8 ranks.
+        # The streamed combine from about 13 MB of replies per link at 8 ranks.
         for shape, want in (
             (
                 dict(hidden_dim=7168, num_experts_per_rank=48, num_experts_per_token=6),
-                1701,
+                1638,
             ),
             (
                 dict(
                     hidden_dim=3584, num_experts_per_rank=112, num_experts_per_token=16
                 ),
-                2131,
+                2052,
             ),
-            (dict(hidden_dim=4096, num_experts_per_rank=16), 2470),
+            (dict(hidden_dim=4096, num_experts_per_rank=16), 2378),
             (
                 dict(hidden_dim=6144, num_experts_per_rank=16, num_experts_per_token=4),
-                2630,
+                2533,
             ),
             # 4 ranks: each link carries sqrt(7 / 3) times more.
-            (dict(world_size=4, hidden_dim=6144, num_experts_per_token=4), 2438),
+            (dict(world_size=4, hidden_dim=6144, num_experts_per_token=4), 2347),
             # An fp32 combine sends twice the bytes.
             (
                 dict(
                     dispatch_data_type=torch.bfloat16,
                     combine_data_type=torch.float32,
                 ),
-                712,
+                686,
             ),
             # Every token hits every peer.
-            (dict(world_size=2, num_experts_per_rank=1, num_experts_per_token=2), 2492),
+            (dict(world_size=2, num_experts_per_rank=1, num_experts_per_token=2), 2400),
         ):
             with self.subTest(**{k: str(v) for k, v in shape.items()}):
                 self.assertEqual(self.rules({}, **shape).stream_min, want)
+        # MI300X: about 6.5 MB per link at 8 ranks.
+        for shape, want in (
+            ({}, 686),
+            (
+                dict(
+                    num_experts_per_rank=112, num_experts_per_token=16, hidden_dim=3584
+                ),
+                1026,
+            ),
+            (dict(world_size=4, hidden_dim=6144, num_experts_per_token=4), 1174),
+        ):
+            with self.subTest(arch="gfx942", **{k: str(v) for k, v in shape.items()}):
+                self.assertEqual(self.rules({}, "gfx942", **shape).stream_min, want)
+        self.assertEqual(self.rules({}, "gfx942").dual_min, 1536)
         # The defaults do not follow the capacity.
         self.assertEqual(self.rules({}, max_num_inp_token_per_rank=65534), rules)
         env = {
@@ -689,10 +703,12 @@ class V2SdmaBuildTest(unittest.TestCase):
         self.assertEqual(set(_passes(op)), set(V2SDMA_PASSES))
         self.assertEqual(_passes(op)["combine_recv"], 5)
         self.assertEqual(
-            (op._v2sdma_combine, op._v2sdma_thresholds.stream_min), ("auto", 1423)
+            (op._v2sdma_combine, op._v2sdma_thresholds.stream_min), ("auto", 1371)
         )
         op, _, _ = _build({"MORI_V2_SDMA_STREAM_MIN": "100"})
         self.assertEqual(op._v2sdma_thresholds.stream_min, 100)
+        op, _, _ = _build(arch="gfx942")
+        self.assertEqual(op._v2sdma_thresholds.stream_min, 686)
 
     def test_two_queue_plans_on_gfx950_from_the_threshold(self):
         one = {"dispatch": 2, "dispatch_small": 1}
@@ -871,7 +887,7 @@ class V2SdmaBuildTest(unittest.TestCase):
         text = "\n".join(cm.output)
         self.assertIn(
             "v2_sdma: dispatch small to hint 16, two queues never; combine=auto "
-            "(streamed from hint 1423), receive grid T<=8:8, T<=16:16, T<=32:32, "
+            "(streamed from hint 1371), receive grid T<=8:8, T<=16:16, T<=32:32, "
             "T<=64:64, T<=any:128, stream grid 64",
             text,
         )
@@ -909,7 +925,7 @@ class V2SdmaBuildTest(unittest.TestCase):
             dict(
                 MORI_V2_SDMA_COMBINE="auto",
                 MORI_V2_SDMA_DUAL_MIN=1024,
-                MORI_V2_SDMA_STREAM_MIN=1423,
+                MORI_V2_SDMA_STREAM_MIN=1371,
                 MORI_V2_SDMA_SMALL_MAX=16,
                 MORI_JIT_EXTRA_FLAGS="-DFOO=1 -O3",
                 refused=(),
@@ -1456,7 +1472,7 @@ class V2SdmaLaunchTest(unittest.TestCase):
         # A 256-wide token's threshold (38365) is above this op's capacity (4096):
         # every hint, and no hint (the capacity), takes the pair.
         op, ks, log = _ready(max_num_inp_token_per_rank=4096, hidden_dim=256)
-        self.assertEqual(op._v2sdma_thresholds.stream_min, 39840)
+        self.assertEqual(op._v2sdma_thresholds.stream_min, 38365)
         for peak, want in ((2048, _PAIR), (4096, _PAIR), (None, _PAIR)):
             with self.subTest(peak=peak):
                 log.clear()
