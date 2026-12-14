@@ -299,9 +299,12 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             timeout 300 pytest -v tests/python/cco/test_cco_bitcode.py"
 
-      - name: Run CCO Triton bindings, LSA, and SDMA tests
+      - name: Run CCO Triton bindings, fusion hooks, LSA, and SDMA tests
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |
+          # test_fusion_hooks.py checks the hooks' C++ signatures against the
+          # registry in ops.py and FUSION_ABI_VERSION, and runs the hooks on the
+          # GPU from Triton and FlyDSL against their Python mirrors.
           $CT exec \
             -e MORI_ENABLE_SDMA=1 \
             -e BUILD_CCO_SDMA=ON \
@@ -309,6 +312,7 @@ jobs:
               cd $GITHUB_WORKSPACE && \
               timeout 300 pytest -v \
                 tests/python/cco/test_triton_bindings.py \
+                tests/python/cco/test_fusion_hooks.py \
                 tests/python/cco/test_triton_lsa.py \
                 tests/python/cco/test_triton_sdma.py"
 
@@ -547,12 +551,15 @@ jobs:
       MORI_SOCKET_IFNAME: lo
       NCCL_SOCKET_IFNAME: lo
       # Every step that picks from these files by mark lists all of them, so a
-      # test's mark alone decides which step runs it.
+      # test's mark alone decides which step runs it. test_gemm_ar_decode.py's
+      # 4-rank case needs aiter's MXFP8 GEMM, which this image lacks, so here it
+      # skips; its plan, its constraints and its kernels' build run.
       GEMM_AR_TESTS: >-
         ${{ github.workspace }}/tests/python/cco/test_gemm_ar.py
         ${{ github.workspace }}/tests/python/cco/test_gemm_ar_op.py
         ${{ github.workspace }}/tests/python/cco/test_gemm_ar_schedule.py
         ${{ github.workspace }}/tests/python/cco/test_flydsl_ar.py
+        ${{ github.workspace }}/tests/python/cco/test_gemm_ar_decode.py
       GEMM_AG_TESTS: >-
         ${{ github.workspace }}/tests/python/cco/test_gemm_ag.py
         ${{ github.workspace }}/tests/python/cco/test_gemm_ag_op.py
