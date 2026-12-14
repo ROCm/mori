@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -242,6 +243,51 @@ uint32_t hsakmtNodeForKfdNode(int node) {
   exit(EXIT_FAILURE);
 }
 
+// Test hook, MORI_SDMA_TEST_START=<bytes>: NOP the new queue from the host until its 64-bit ring
+// pointers reach <bytes>, so tests reach the next 2^32 multiple in seconds. Any failure exits.
+void fastForwardForTest(HsaQueueResource& q, void* ring) {
+  const char* env = std::getenv("MORI_SDMA_TEST_START");
+  if (env == nullptr || *env == '\0') return;
+  char* endp = nullptr;
+  errno = 0;
+  const uint64_t target = std::strtoull(env, &endp, 0) & ~3ull;
+  if (errno != 0 || endp == env || *endp != '\0') {
+    MORI_APP_ERROR("MORI_SDMA_TEST_START={} is not a byte count", env);
+    std::exit(EXIT_FAILURE);
+  }
+  volatile uint64_t* wptr = reinterpret_cast<volatile uint64_t*>(q.Queue_write_ptr_aql);
+  volatile uint64_t* rptr = reinterpret_cast<volatile uint64_t*>(q.Queue_read_ptr_aql);
+  volatile uint64_t* doorbell = reinterpret_cast<volatile uint64_t*>(q.Queue_DoorBell_aql);
+  // One NOP packet per lap of at most 64 KiB (its COUNT skips the rest), three laps per doorbell.
+  constexpr uint64_t kLap = 65536;
+  constexpr uint64_t kRingDwords = SDMA_QUEUE_SIZE / sizeof(uint32_t);
+  static_assert(kLap / 4 - 1 <= 0x3fff && SDMA_QUEUE_SIZE % kLap == 0 && 3 * kLap < SDMA_QUEUE_SIZE,
+                "a lap is one NOP packet; three fit in the ring");
+  uint64_t at = *wptr;
+  while (at < target) {
+    const uint64_t end = std::min(target, at + 3 * kLap - (at % kLap));
+    for (uint64_t a = at; a < end;) {
+      const uint64_t next = std::min(end, a + kLap - (a % kLap));
+      static_cast<uint32_t*>(ring)[(a / 4) % kRingDwords] =
+          static_cast<uint32_t>((next - a) / 4 - 1) << 16;  // SDMA_OP_NOP, COUNT
+      a = next;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *wptr = end;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *doorbell = end;
+    for (uint64_t spin = 0; *rptr < end; ++spin) {
+      if (spin == (1ull << 30)) {
+        MORI_APP_ERROR("SDMA test fast-forward stuck: rptr {} wptr {}", (uint64_t)*rptr, end);
+        std::exit(EXIT_FAILURE);
+      }
+    }
+    at = end;
+  }
+  MORI_APP_WARN("SDMA test fast-forward: queue {} at rptr {} wptr {}", q.QueueId, (uint64_t)*rptr,
+                (uint64_t)*wptr);
+}
+
 // Allocates the ring and asks KFD for a queue on `engineId`. On failure the ring is
 // freed again and null returned; `*status` says why.
 void* createQueue(uint32_t hsakmtNodeId, uint32_t engineId, HsaQueueResource* queue,
@@ -269,6 +315,7 @@ void* createQueue(uint32_t hsakmtNodeId, uint32_t engineId, HsaQueueResource* qu
     CHECK_HSAKMT_SUCCESS(hsaKmtFreeMemory(buffer, SDMA_QUEUE_SIZE), "Failed");
     return nullptr;
   }
+  fastForwardForTest(*queue, buffer);
   return buffer;
 }
 
