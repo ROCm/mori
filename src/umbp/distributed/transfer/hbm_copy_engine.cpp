@@ -503,7 +503,11 @@ std::vector<TransferPlan> TakeHsaPlans(
     // own address of the registered range, as for the gather kernel.  It is the
     // host address only when ROCr registers host memory as SVM; with
     // HSA_USE_SVM=0, or a driver without SVM, the host address faults the GPU.
-    std::vector<HsaCopyFragment> fragments;
+    // Kept by the thread between calls: growing it from empty with push_back on every call
+    // cost several nanoseconds a fragment.
+    thread_local std::vector<HsaCopyFragment> fragments;
+    fragments.clear();
+    fragments.reserve(plan.sizes.size());
     bool eligible = kind != hipMemcpyHostToHost &&
                     (any_shape ? bytes > 0 : HsaShapeEligible(plan.sizes.size(), bytes));
     if (eligible && kind == hipMemcpyDeviceToDevice) {

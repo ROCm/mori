@@ -100,15 +100,16 @@ jobs:
       - name: Build and install mori
         run: $CT exec $CONTAINER pip install .
 
-      # Host-only, no GPU: the SDMA doorbell rule anvil uses to pick odd engines.
-      - name: SDMA doorbell rule test
+      # Host-only, no GPU: the SDMA doorbell rule and PCI topology / NIC BDF parsing.
+      - name: SDMA doorbell rule and PCI topology tests
         run: |
           $CT exec $CONTAINER bash -c "
             set -e
             cd $GITHUB_WORKSPACE
             cmake -B build_host -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF
-            cmake --build build_host -j --target test_sdma_doorbell
+            cmake --build build_host -j --target test_sdma_doorbell test_topology_pci
             timeout 60 ./build_host/tests/cpp/test_sdma_doorbell
+            timeout 60 ./build_host/tests/cpp/test_topology_pci
           "
 
       # BUILD_CCO_SDMA is ON by default, so without this nothing builds the
@@ -453,6 +454,17 @@ jobs:
           $CT exec $CONTAINER bash -c "
             set -e
             cd $GITHUB_WORKSPACE
+            cmake -B build_tests -DBUILD_TESTS=ON -DBUILD_COLLECTIVE=OFF -DBUILD_EXAMPLES=OFF \
+                                 -DBUILD_OPS=OFF -DBUILD_IO=OFF -DBUILD_PYBINDS=OFF -DBUILD_UMBP=OFF \
+                                 -DWITH_MPI=ON -DBUILD_CCO=OFF
+            cmake --build build_tests --target test_block_copy_alignment -j
+            MORI_SHMEM_HEAP_SIZE=6G timeout 180 mpirun --allow-run-as-root -np 2 ./build_tests/tests/cpp/test_block_copy_alignment
+            # WarpAccum / WarpAccumLF correctness sweep: single-GPU, no MPI/shmem.
+            cmake --build build_tests --target test_warp_accum -j
+            timeout 180 ./build_tests/tests/cpp/test_warp_accum
+            # A couple of WarpAccum micro-benchmarks, mirroring the vec-16 lf2 combine gathers.
+            timeout 120 ./build_tests/tests/cpp/test_warp_accum --bench --type bf16 --vec 16 --mode lf2 --accum 8 --nelems 7168 --check
+            timeout 120 ./build_tests/tests/cpp/test_warp_accum --bench --type fp8 --vec 16 --mode lf2 --accum 8 --nelems 7168 --check --peer
             timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/concurrent_put_thread
             timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/concurrent_get_thread
             timeout 60 mpirun --allow-run-as-root -np 2 ./build/examples/concurrent_put_imm_thread
@@ -869,8 +881,7 @@ jobs:
     name: mori internode test (${{ matrix.platform }})
     # Not on build: that runs on another runner, and this job builds mori itself.
     needs: scope
-    # Off: MI355X-AINIC, this job's only runner, is down.
-    if: false && needs.scope.outputs.mori == 'true' && (contains(fromJSON(needs.scope.outputs.groups), 'ep') || contains(fromJSON(needs.scope.outputs.groups), 'ccl') || contains(fromJSON(needs.scope.outputs.groups), 'io'))
+    if: needs.scope.outputs.mori == 'true' && (contains(fromJSON(needs.scope.outputs.groups), 'ep') || contains(fromJSON(needs.scope.outputs.groups), 'ccl') || contains(fromJSON(needs.scope.outputs.groups), 'io'))
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -878,12 +889,13 @@ jobs:
         include:
           - platform: MI355X_AINIC
             runner: [self-hosted, MI355X-AINIC]
-            node1_host: 10.2.80.20
-            node2_host: 10.2.80.10
+            # node1 is the runner itself (mi355-gpu-49); node2 is mi355-gpu-50.
+            node1_host: 10.2.228.18
+            node2_host: 10.2.228.19
             node2_port: 22
             node1_ifname: enp193s0f1np1
             node2_ifname: enp193s0f1np1
-            rdma_devices: rocep105s0,rocep121s0,rocep137s0,rocep153s0,rocep233s0,rocep249s0,rocep25s0,rocep9s0
+            rdma_devices: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
             rdma_sl: 3
             rdma_tc: 104
             ct: podman
