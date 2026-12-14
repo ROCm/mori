@@ -114,6 +114,9 @@ bool ReadsBack(TierBackend& tier, const std::string& key, const std::vector<char
 // Each test's directories live under TMPDIR, named per process and test, and
 // go when the test ends, passed or not.
 class OffsetAllocatorLayout : public ::testing::Test {
+ public:
+  std::string TestDir(const std::string& name) { return Dir(name); }
+
  protected:
   std::string Dir(const std::string& name) {
     static std::atomic<int> counter{0};
@@ -790,6 +793,69 @@ TEST_F(OffsetAllocatorLayout, ShardsWithANeedStillTakeARecordThatFits) {
   EXPECT_EQ(raw[0]->ContiguousNeedBytes(), 2 * kRecord);
   EXPECT_EQ(raw[1]->ContiguousNeedBytes(), 0u);
   EXPECT_EQ(sharded.ContiguousNeedBytes(), 0u);
+}
+
+// An overwrite stays on the shard of its key.  Shard s has only 64 KiB free
+// ranges and the other shard is empty.  Shard s refuses an overwrite that
+// needs 128 KiB.  The sharded tier must report that need, because a free range
+// on the other shard does not help it.  Before, the empty shard hid the need, so no
+// eviction ran and the overwrite failed again and again.  When a neighbour on
+// s is evicted, the overwrite fits.
+void OverwriteOnAFullShardReportsItsNeed(OffsetAllocatorLayout* fixture, bool batch,
+                                         const std::string& tag) {
+  std::vector<std::unique_ptr<TierBackend>> shards;
+  for (const char* name : {"ow_a", "ow_b"}) {
+    shards.push_back(MakeTier(fixture->TestDir(tag + name), 16 * kRecord));
+  }
+  ShardedSsdTier sharded(std::move(shards));
+  for (int i = 0; i < 32; ++i) {
+    const auto v = ValueFor(i);
+    ASSERT_TRUE(sharded.Write(Key(i), v.data(), v.size()));
+  }
+  const int s = sharded.ShardOf(Key(0));
+  ASSERT_GE(s, 0);
+  // The keys of shard s in write order hold its offsets 0, 64 KiB, 128 KiB...
+  std::vector<std::string> on_s;
+  for (int i = 0; i < 32; ++i) {
+    if (sharded.ShardOf(Key(i)) == s) {
+      on_s.push_back(Key(i));
+    } else {
+      ASSERT_TRUE(sharded.Evict(Key(i)));
+    }
+  }
+  ASSERT_EQ(on_s.size(), 16u);
+  for (size_t j = 0; j < on_s.size(); j += 2) ASSERT_TRUE(sharded.Evict(on_s[j]));
+  ASSERT_EQ(sharded.ContiguousNeedBytes(), 0u);
+
+  const std::string& key = on_s[5];
+  const auto big = ValueFor(300, 2 * kRecord - 4 * kKiB);
+  const auto refused = [&] {
+    if (!batch) return !sharded.Write(key, big.data(), big.size());
+    const auto ok = sharded.BatchWrite({key}, {big.data()}, {big.size()});
+    return !ok[0];
+  };
+  ASSERT_TRUE(refused());
+  EXPECT_EQ(sharded.ShardOf(key), s);
+  EXPECT_EQ(sharded.ContiguousNeedBytes(), 2 * kRecord);
+  EXPECT_TRUE(ReadsBack(sharded, key, ValueFor(static_cast<int>(std::stoi(key.substr(1))))));
+
+  // on_s[1] sits between the free ranges of on_s[0] and on_s[2]: 192 KiB.
+  ASSERT_TRUE(sharded.Evict(on_s[1]));
+  EXPECT_EQ(sharded.ContiguousNeedBytes(), 0u);
+  if (batch) {
+    ASSERT_TRUE(sharded.BatchWrite({key}, {big.data()}, {big.size()})[0]);
+  } else {
+    ASSERT_TRUE(sharded.Write(key, big.data(), big.size()));
+  }
+  EXPECT_TRUE(ReadsBack(sharded, key, big));
+}
+
+TEST_F(OffsetAllocatorLayout, OverwriteOnAFullShardReportsItsNeed) {
+  OverwriteOnAFullShardReportsItsNeed(this, /*batch=*/false, "write_");
+}
+
+TEST_F(OffsetAllocatorLayout, BatchOverwriteOnAFullShardReportsItsNeed) {
+  OverwriteOnAFullShardReportsItsNeed(this, /*batch=*/true, "batch_");
 }
 
 // A 4 KiB value and its 4 KiB prefix: an 8 KiB record.

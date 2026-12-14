@@ -118,6 +118,7 @@ ShardedSsdTier::ShardedSsdTier(std::vector<std::unique_ptr<TierBackend>> shards,
   shard_total_.reserve(shards_.size());
   used_hint_.assign(shards_.size(), 0);
   unwritten_bytes_.assign(shards_.size(), 0);
+  overwrite_need_.assign(shards_.size(), 0);
   for (size_t i = 0; i < shards_.size(); ++i) {
     auto cap = shards_[i]->Capacity();
     used_hint_[i] = cap.first;
@@ -228,6 +229,7 @@ bool ShardedSsdTier::Write(const std::string& key, const void* data, size_t size
     key_shard_.erase(key);
     ReleaseLocked(shard, size);
   }
+  if (!ok && !is_new) NoteOverwriteNeedLocked(shard);
   return ok;
 }
 
@@ -391,9 +393,22 @@ TierSpaceStats ShardedSsdTier::SpaceStats() const {
 }
 
 uint64_t ShardedSsdTier::ContiguousNeedBytes() const {
+  std::vector<uint64_t> overwrite_need;
+  {
+    std::shared_lock<std::shared_mutex> lock(map_mu_);
+    overwrite_need = overwrite_need_;
+  }
   uint64_t need = 0;
-  for (const auto& s : shards_) need = std::max(need, s->ContiguousNeedBytes());
+  bool overwrite = false;
+  for (size_t i = 0; i < shards_.size(); ++i) {
+    const uint64_t one = shards_[i]->ContiguousNeedBytes();
+    need = std::max(need, one);
+    // A refused overwrite stays on the shard of its key.  A free range on
+    // another shard does not help it.
+    if (one != 0 && one == overwrite_need[i]) overwrite = true;
+  }
   if (need == 0) return 0;
+  if (overwrite) return need;
   for (const auto& s : shards_) {
     if (s->SpaceStats().largest_free_bytes >= need) return 0;
   }
@@ -410,10 +425,12 @@ std::optional<RecordReservation> ShardedSsdTier::ReserveRecord(const std::string
                                                                size_t size) {
   const uint64_t record = segment::RecordBytes(key.size(), size);
   int shard;
+  bool is_new;
   {
     std::unique_lock<std::shared_mutex> lock(map_mu_);
     shard = LookupLocked(key);
-    if (shard < 0) {
+    is_new = shard < 0;
+    if (is_new) {
       RefreshHintsLocked();
       shard = PickShardLocked(size, key.size());
       if (shard < 0) return std::nullopt;
@@ -426,9 +443,16 @@ std::optional<RecordReservation> ShardedSsdTier::ReserveRecord(const std::string
   {
     std::unique_lock<std::shared_mutex> lock(map_mu_);
     EndWriteLocked(shard, record);
+    if (!r && !is_new) NoteOverwriteNeedLocked(shard);
   }
   if (!r) ForgetIfGone(key, shard);
   return r;
+}
+
+void ShardedSsdTier::NoteOverwriteNeedLocked(int shard) {
+  // The shard reports the need of the record it refused, or 0 when it refused
+  // for another reason.
+  overwrite_need_[shard] = shards_[shard]->ContiguousNeedBytes();
 }
 
 bool ShardedSsdTier::CommitRecord(const std::string& key, const RecordReservation& r) {
@@ -525,7 +549,11 @@ std::vector<bool> ShardedSsdTier::BatchWrite(const std::vector<std::string>& key
   for (int s : busy) {
     for (size_t i : buckets[s]) {
       EndWriteLocked(s, segment::RecordBytes(keys[i].size(), sizes[i]));
-      if (results[i] || !is_new[i]) continue;
+      if (results[i]) continue;
+      if (!is_new[i]) {
+        NoteOverwriteNeedLocked(s);
+        continue;
+      }
       auto it = key_shard_.find(keys[i]);
       if (it != key_shard_.end()) {
         ReleaseLocked(static_cast<int>(it->second.shard), it->second.size);
