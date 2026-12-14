@@ -241,11 +241,14 @@ jobs:
           body="$(jq -rn --arg marker "$marker" --argjson t "$TRIAGE" --argjson pr "$pr_json" --argjson th "$threads" '
             def bullets: if length == 0 then "- none" else map("- " + (gsub("[\r\n]+"; " "))) | join("\n") end;
             def oneline: gsub("[\r\n]+"; " ");
-            ($t.effort | (.[0:1] | ascii_upcase) + .[1:]) as $effort
+            # The effort level is the headline: it is what a reviewer scanning
+            # the PR has to see first.
+            ({low: "🟢", medium: "🟡", high: "🔴"}[$t.effort]) as $mark
             | [ $marker,
-                "## Claude review: \($t.verdict | oneline)",
+                "## \($mark) Human review effort: \($t.effort | ascii_upcase)",
+                "**Why:** \($t.effort_reason | oneline)",
                 "",
-                "**Suggested human effort:** \($effort). \($t.effort_reason | oneline)",
+                "**Claude review:** \($t.verdict | oneline)",
                 "**What it does:** \($t.what_it_does | oneline)",
                 "**Size:** +\($pr.additions) / -\($pr.deletions) lines, \($pr.changed_files) files (\($t.areas | oneline))",
                 "",
