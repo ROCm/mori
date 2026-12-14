@@ -354,7 +354,8 @@ class EpDispatchCombineConfig:
     # max_num_inp_token_across_ranks (else the capacity, with a warning) picks
     # each round's copy queues and combine, so every rank must pass the same
     # value; one that differs only counts (hint_mismatches()) unless it puts
-    # ranks on both sides of 512 or of MORI_V2_SDMA_STREAM_MIN, which hangs.
+    # ranks on both sides of MORI_V2_SDMA_DUAL_MIN or MORI_V2_SDMA_STREAM_MIN,
+    # which hangs.
     # Launch geometry is fixed per kernel: leave the block and warp fields unset
     # (or equal to world_size, world_size, 4); combine_warp_num_per_block sets
     # the pair receive's block width (default 16 warps).

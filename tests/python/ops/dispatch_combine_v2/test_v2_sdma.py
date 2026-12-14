@@ -66,18 +66,20 @@ The scenarios that target the protocol rather than the data path:
     queue q with q ^ 1); an op on the shared queues takes offset 0.
   * **two streams, shared queues** -- two ops on the shared queues, each on its
     own stream, so their kernels post to the same queues at once; once more with
-    a hint of 1024 and few tokens, whose two-queue rounds leave a queue idle.
+    a hint of 2048 and few tokens, whose two-queue rounds (gfx950) leave a queue
+    idle.
   * **call order** -- every out-of-order call (dispatch twice, combine twice,
     combine before dispatch, ...) is refused on the host before launching, and
     the op is usable afterwards, both by finishing the open round and by reset().
   * **refusals** -- the split calls and segment_stride (NotImplementedError),
     snapshot=True, and configs with async_ll, another backend, a quant_type, a
     scatter combine or the segmented layout (ValueError); the op stays usable.
-  * **hints** -- one op whose rounds cross every hint threshold (one and two copy
-    queues per link, the pair and the streamed combine) with the epoch moved so a
-    streamed round's 16-bit progress tag equals an earlier one's (a stale
-    progress word must not pass); a hint one rank gets wrong must be counted on
-    every rank.
+  * **hints** -- one op whose rounds cross every hint threshold both ways (the
+    small, the one- and (gfx950) the two-queue dispatch, the pair and the
+    streamed combine), replays included, each picking by its own hint, with the
+    epoch moved so a streamed round's 16-bit progress tag equals an earlier
+    one's (a stale progress word must not pass); a hint one rank gets wrong must
+    be counted on every rank.
   * **fold and replay** -- the weight fold and routing replay on fp8 dispatch
     with scale rows; a fold without dispatched weights and a replay of another
     routing are refused.
@@ -737,8 +739,9 @@ def run_two_streams_shared_queue(d, comm_a, comm_b, rounds, m=64, hint=None, n_m
     """Two ops on the shared SDMA queues (no v2_sdma_own_queue), each on its own
     stream, issued back to back with no host sync: their kernels run at the same time
     and post to the same queues, which the commit chain keeps apart. `hint`
-    (max_num_inp_token_across_ranks) of 512 or more with few tokens (`n_max`) gives
-    two-queue rounds whose passes leave one queue without runs."""
+    (max_num_inp_token_across_ranks) of MORI_V2_SDMA_DUAL_MIN (2048) or more with few
+    tokens (`n_max`) gives two-queue rounds (gfx950) whose passes leave one queue
+    without runs."""
     hidden, topk, epr = 4096, 6, 16
     rank, world = d.rank, d.world
     dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
@@ -1131,21 +1134,49 @@ def run_compact_reserve(d, comm, case):
 # --- round hints, refusals, fold and replay -------------------------------------
 
 
-def _hint_round(d, op, dev, n, hint, seed, m, hidden, topk, epr, tag):
+def _hint_round(d, op, dev, n, hint, seed, m, hidden, topk, epr, tag, keep=None):
     """One round with `hint` as max_num_inp_token_across_ranks: the combine landing
-    NaN-filled first, then the dispatch and an identity round trip."""
-    rank = d.rank
+    NaN-filled first, then the dispatch and an identity round trip. `keep`: a list
+    the round's (routing, indices) are appended to, for _replay_round."""
     gen = torch.Generator(device=dev).manual_seed(seed)
     x = torch.randn(n, hidden, generator=gen, device=dev, dtype=torch.bfloat16)
     w = torch.rand(n, topk, generator=gen, device=dev, dtype=torch.float32)
-    idx = _routing(rank, d.world, m, topk, epr, dev, gen, n)
+    idx = _routing(d.rank, d.world, m, topk, epr, dev, gen, n)
+    failures, routing = _round_trip(d, op, x, w, idx, hint, m, epr, tag)
+    if keep is not None:
+        keep.append((routing, idx))
+    return failures
+
+
+def _replay_round(d, op, dev, kept, hint, seed, m, hidden, topk, epr, tag):
+    """A replay of `kept` (a fresh round's routing and indices) with new tokens and
+    weights and its own `hint`, checked as _hint_round checks a fresh round."""
+    routing, idx = kept
+    n = idx.shape[0]
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    x = torch.randn(n, hidden, generator=gen, device=dev, dtype=torch.bfloat16)
+    w = torch.rand(n, topk, generator=gen, device=dev, dtype=torch.float32)
+    return _round_trip(d, op, x, w, idx, hint, m, epr, tag, routing)[0]
+
+
+def _round_trip(d, op, x, w, idx, hint, m, epr, tag, replay=None):
+    """(failures, routing) of a dispatch and an identity combine, a replay of
+    `replay` if given; the combine landing NaN-filled first."""
+    rank = d.rank
     gathered = _gather_inputs(x, idx, w, d.world)
     _poison_combine_landing(op)
     torch.cuda.synchronize()
     dist.barrier()
-    out, out_w, _, out_idx, total, routing = op.dispatch(
-        x, w, None, idx, return_routing=True, max_num_inp_token_across_ranks=hint
-    )
+    if replay is None:
+        out, out_w, _, out_idx, total, routing = op.dispatch(
+            x, w, None, idx, return_routing=True, max_num_inp_token_across_ranks=hint
+        )
+    else:
+        # Its fresh round's layout: the reverse map read then still holds.
+        routing = replay
+        out, out_w, _, out_idx, total = op.dispatch(
+            x, w, None, idx, routing=routing, max_num_inp_token_across_ranks=hint
+        )
     torch.cuda.synchronize()
     dist.barrier()
     recv, failures = _check_dispatch(
@@ -1163,13 +1194,14 @@ def _hint_round(d, op, dev, n, hint, seed, m, hidden, topk, epr, tag):
     cout, _ = op.combine(out[:recv].clone(), routing=routing)
     torch.cuda.synchronize()
     dist.barrier()
+    n = x.shape[0]
     if n:
         want = _identity_want(gathered[rank][1], gathered[rank][2], epr)
         ok, diff = _combine_close(cout[:n].cpu(), want)
         if not ok:
             print(f"[rank {rank}] {tag}: combine max |diff| {diff:.4f}", flush=True)
             failures += 1
-    return failures
+    return failures, routing
 
 
 def run_refused(d, comm):
@@ -1262,13 +1294,13 @@ def run_refused(d, comm):
 
 
 def run_hints(d, comm):
-    """One op, rounds whose hint crosses every threshold: one and two copy queues per
-    link (MORI_V2SDMA_DUAL_MIN, CDUAL_MIN: 512), the pair and the streamed combine
+    """One op, rounds whose hint crosses every threshold both ways: the small dispatch
+    (MORI_V2_SDMA_SMALL_MAX, 16), one and (gfx950) two copy queues per link
+    (MORI_V2_SDMA_DUAL_MIN, 2048), the pair and the streamed combine
     (MORI_V2_SDMA_STREAM_MIN, 2048, under the default auto), and the epoch moved by
     65534 after the first streamed round, so the next streamed round's 16-bit progress
-    tag equals it. One rank has no tokens. A round below the CDUAL hint leaves the
-    second-queue progress words at 0 (pair and streamed alike), so a later CDUAL round
-    cannot take a stale word for its own."""
+    tag equals it. One rank has no tokens. Some rounds are replayed with a hint on the
+    other side of 2048: a replay picks its dispatch and combine by its own hint."""
     rank, world = d.rank, d.world
     dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
     hidden, topk, epr, m = 2048, 8, 8, 2304
@@ -1284,19 +1316,52 @@ def run_hints(d, comm):
                 flush=True,
             )
             failures += 1
-        for r, (hint, bump) in enumerate(
-            ((m, 65534), (64, 0), (m, 0), (600, 0), (64, 0), (600, 0), (m, 0))
-        ):
-            n = 0 if rank == world // 2 else min(hint, 600) - (rank * 7) % 32
-            tag = f"hints round={r} hint={hint}"
-            failures += _hint_round(
-                d, op, dev, n, hint, 2468 + rank * 13 + r, m, hidden, topk, epr, tag
+        # (hint, epoch bump, the replay's hint or None)
+        for r, (hint, bump, again) in enumerate(
+            (
+                (m, 65534, None),
+                (64, 0, None),
+                (2048, 0, 2047),
+                (2047, 0, 2048),
+                (16, 0, None),
+                (m, 0, 64),
+                (600, 0, m),
+                (2048, 0, 16),
+                (m, 0, None),
             )
-            if hint < 512:
-                words = op._v2sdma_word_view("progress2")
-                if bool(words.cpu().ne(0).any()):
-                    print(f"[rank {rank}] {tag}: stale progress2 words", flush=True)
-                    failures += 1
+        ):
+            low = min(hint, again or hint, 600)
+            n = 0 if rank == world // 2 else low - (rank * 7) % min(low, 32)
+            tag = f"hints round={r} hint={hint}"
+            kept = []
+            failures += _hint_round(
+                d,
+                op,
+                dev,
+                n,
+                hint,
+                2468 + rank * 13 + r,
+                m,
+                hidden,
+                topk,
+                epr,
+                tag,
+                kept,
+            )
+            if again is not None:
+                failures += _replay_round(
+                    d,
+                    op,
+                    dev,
+                    kept[0],
+                    again,
+                    8642 + rank * 13 + r,
+                    m,
+                    hidden,
+                    topk,
+                    epr,
+                    f"{tag} replay hint={again}",
+                )
             if bump:
                 op.cross_device_flag.add_(bump)
                 torch.cuda.synchronize()
@@ -1598,7 +1663,7 @@ def main():
         if d.rank == 0:
             print(f"# v2_sdma two ops interleaved: {two_ops} layers done", flush=True)
         # The second: two-queue rounds with passes that leave a queue idle.
-        for m, hint, n_max in ((64, None, 64), (1024, 1024, 16)):
+        for m, hint, n_max in ((64, None, 64), (2048, 2048, 16)):
             failures += _own_comm(
                 d,
                 cfg(4096, 6, 16, m),

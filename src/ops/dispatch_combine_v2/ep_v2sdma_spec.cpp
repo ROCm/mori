@@ -42,14 +42,17 @@ struct V2SdmaDescriptor {
   const char* body;    // the *_body function in ep_v2sdma_kernel.hpp
   bool fold;           // rendered with MORI_V2SDMA_FOLD=1
   bool small = false;  // rendered with MORI_V2SDMA_SMALL=1
+  int queues = 0;      // dispatch: queues per peer, rendered as the DUAL/FIELDQ knobs
 };
 
 V2SdmaDescriptor DescriptorFor(EpV2SdmaKernel kind) {
   switch (kind) {
     case EpV2SdmaKernel::Dispatch:
-      return {"dispatch", "EpV2SdmaDispatch_body", false};
+      return {"dispatch", "EpV2SdmaDispatch_body", false, false, 1};
     case EpV2SdmaKernel::DispatchSmall:
-      return {"dispatch_small", "EpV2SdmaDispatch_body", false, true};
+      return {"dispatch_small", "EpV2SdmaDispatch_body", false, true, 1};
+    case EpV2SdmaKernel::DispatchDual:
+      return {"dispatch_dual", "EpV2SdmaDispatch_body", false, false, 2};
     case EpV2SdmaKernel::CombineSend:
       return {"combine_send", "EpV2SdmaCombineSend_body", false};
     case EpV2SdmaKernel::CombineSendFold:
@@ -110,6 +113,11 @@ std::string EpV2SdmaRenderSource(const EpInterNodeCfg& cfg, EpV2SdmaKernel kind)
   std::string source = "// mori jit — generated, do not edit.\n";
   source += "#define MORI_V2SDMA_FOLD " + std::string(descriptor.fold ? "1" : "0") + "\n";
   if (descriptor.small) source += "#define MORI_V2SDMA_SMALL 1\n";
+  // The host picks the dispatch's queue count per round, so each plan fixes it.
+  if (descriptor.queues == 1)
+    source += "#define MORI_V2SDMA_DUAL 0\n#define MORI_V2SDMA_FIELDQ 0\n";
+  else if (descriptor.queues == 2)
+    source += "#define MORI_V2SDMA_DUAL_MIN 0\n#define MORI_V2SDMA_FIELDQ_MIN 0\n";
   source +=
       "#include \"src/ops/dispatch_combine_v2/ep_v2sdma_kernel.hpp\"\n"
       "constexpr ::mori::ops::v2::EpInterNodeKernelCfg kConfig = ";
@@ -132,6 +140,7 @@ mori::jit::v2::LaunchGeometry EpV2SdmaGeometry(const EpInterNodeCfg& cfg, EpV2Sd
     // Block p = peer p; four waves (wave 1 drains while wave 0 waits).
     case EpV2SdmaKernel::Dispatch:
     case EpV2SdmaKernel::DispatchSmall:
+    case EpV2SdmaKernel::DispatchDual:
       geometry.gridX = static_cast<unsigned>(worldSize);
       geometry.blockX = static_cast<unsigned>(cfg.waveSize) * 4;
       break;
@@ -172,6 +181,7 @@ mori::jit::v2::LaunchGeometry EpV2SdmaGeometry(const EpInterNodeCfg& cfg, EpV2Sd
 
 MORI_EP_V2SDMA_DEFINE_SPEC(EpV2SdmaDispatchSpec, Dispatch)
 MORI_EP_V2SDMA_DEFINE_SPEC(EpV2SdmaDispatchSmallSpec, DispatchSmall)
+MORI_EP_V2SDMA_DEFINE_SPEC(EpV2SdmaDispatchDualSpec, DispatchDual)
 MORI_EP_V2SDMA_DEFINE_SPEC(EpV2SdmaCombineSendSpec, CombineSend)
 MORI_EP_V2SDMA_DEFINE_SPEC(EpV2SdmaCombineSendFoldSpec, CombineSendFold)
 MORI_EP_V2SDMA_DEFINE_SPEC(EpV2SdmaCombineRecvSpec, CombineRecv)
@@ -218,6 +228,7 @@ int EpV2SdmaNoPrecompile(const std::string&) { return 0; }
 
 MORI_EP_V2SDMA_DEFINE_PLAN(ep_v2sdma_dispatch, EpV2SdmaDispatchSpec)
 MORI_EP_V2SDMA_DEFINE_PLAN(ep_v2sdma_dispatch_small, EpV2SdmaDispatchSmallSpec)
+MORI_EP_V2SDMA_DEFINE_PLAN(ep_v2sdma_dispatch_dual, EpV2SdmaDispatchDualSpec)
 MORI_EP_V2SDMA_DEFINE_PLAN(ep_v2sdma_combine_send, EpV2SdmaCombineSendSpec)
 MORI_EP_V2SDMA_DEFINE_PLAN(ep_v2sdma_combine_send_fold, EpV2SdmaCombineSendFoldSpec)
 MORI_EP_V2SDMA_DEFINE_PLAN(ep_v2sdma_combine_recv, EpV2SdmaCombineRecvSpec)

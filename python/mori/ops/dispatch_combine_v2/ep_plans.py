@@ -305,6 +305,7 @@ def asyncll_plan(name):
 V2SDMA_PASSES = (
     "dispatch",
     "dispatch_small",
+    "dispatch_dual",
     "combine_send",
     "combine_send_fold",
     "combine_recv",

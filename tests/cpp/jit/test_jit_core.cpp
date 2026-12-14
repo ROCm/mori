@@ -843,7 +843,8 @@ EpInterNodeCfg V2SdmaCfg(int blockNum = 0, int warpPerBlock = 0) {
 
 TEST(V2SdmaSpec, DispatchAndSendAreOneBlockPerPeer) {
   const auto cfg = V2SdmaCfg(4);  // blockNum never reaches them
-  for (const auto kind : {EpV2SdmaKernel::Dispatch, EpV2SdmaKernel::DispatchSmall}) {
+  for (const auto kind :
+       {EpV2SdmaKernel::Dispatch, EpV2SdmaKernel::DispatchSmall, EpV2SdmaKernel::DispatchDual}) {
     const auto dispatch = EpV2SdmaGeometry(cfg, kind);
     EXPECT_EQ(dispatch.gridX, 8u);
     EXPECT_EQ(dispatch.blockX, 256u);
@@ -882,6 +883,7 @@ TEST(V2SdmaSpec, EntryNamesBodiesAndTheFoldDefine) {
        std::vector<std::tuple<EpV2SdmaKernel, std::string, std::string, bool>>{
            {EpV2SdmaKernel::Dispatch, "dispatch", "EpV2SdmaDispatch_body", false},
            {EpV2SdmaKernel::DispatchSmall, "dispatch_small", "EpV2SdmaDispatch_body", false},
+           {EpV2SdmaKernel::DispatchDual, "dispatch_dual", "EpV2SdmaDispatch_body", false},
            {EpV2SdmaKernel::CombineSend, "combine_send", "EpV2SdmaCombineSend_body", false},
            {EpV2SdmaKernel::CombineSendFold, "combine_send_fold", "EpV2SdmaCombineSend_body", true},
            {EpV2SdmaKernel::CombineRecv, "combine_recv", "EpV2SdmaCombineRecv_body", false},
@@ -904,6 +906,26 @@ TEST(V2SdmaSpec, EntryNamesBodiesAndTheFoldDefine) {
     EXPECT_EQ(source.find("#define MORI_V2SDMA_SMALL 1\n") != std::string::npos,
               kind == EpV2SdmaKernel::DispatchSmall)
         << tag;
+    // The dispatch's queue count is fixed per plan, ahead of the kernel header; combines set none.
+    const bool dual = kind == EpV2SdmaKernel::DispatchDual;
+    const bool one = kind == EpV2SdmaKernel::Dispatch || kind == EpV2SdmaKernel::DispatchSmall;
+    const std::string oneQueue = "#define MORI_V2SDMA_DUAL 0\n#define MORI_V2SDMA_FIELDQ 0\n";
+    const std::string twoQueues =
+        "#define MORI_V2SDMA_DUAL_MIN 0\n#define MORI_V2SDMA_FIELDQ_MIN 0\n";
+    const size_t include = source.find("#include");
+    EXPECT_EQ(source.find(oneQueue) < include, one) << tag;
+    EXPECT_EQ(source.find(twoQueues) < include, dual) << tag;
+    EXPECT_EQ(source.find("CDUAL"), std::string::npos) << tag;
+  }
+  // The plain and the two-queue dispatch's defines, up to the config.
+  for (const auto& [kind, golden] : std::vector<std::pair<EpV2SdmaKernel, std::string>>{
+           {EpV2SdmaKernel::Dispatch, "#define MORI_V2SDMA_DUAL 0\n#define MORI_V2SDMA_FIELDQ 0\n"},
+           {EpV2SdmaKernel::DispatchDual,
+            "#define MORI_V2SDMA_DUAL_MIN 0\n#define MORI_V2SDMA_FIELDQ_MIN 0\n"}}) {
+    const std::string source = EpV2SdmaRenderSource(cfg, kind);
+    EXPECT_EQ(source.substr(0, source.find("constexpr")),
+              "// mori jit — generated, do not edit.\n#define MORI_V2SDMA_FOLD 0\n" + golden +
+                  "#include \"src/ops/dispatch_combine_v2/ep_v2sdma_kernel.hpp\"\n");
   }
   // Geometry is not rendered: two receive grids share one module.
   EXPECT_EQ(EpV2SdmaRenderSource(V2SdmaCfg(16, 16), EpV2SdmaKernel::CombineRecv),
@@ -934,9 +956,10 @@ TEST(V2SdmaSpec, OneNodeOnlyAndNoAsyncLLMode) {
 
 TEST(V2SdmaSpec, PlansAreRegistered) {
   for (const char* name :
-       {"ep_v2sdma_dispatch", "ep_v2sdma_dispatch_small", "ep_v2sdma_combine_send",
-        "ep_v2sdma_combine_send_fold", "ep_v2sdma_combine_recv", "ep_v2sdma_combine_recv_fold",
-        "ep_v2sdma_combine_stream", "ep_v2sdma_combine_stream_fold"}) {
+       {"ep_v2sdma_dispatch", "ep_v2sdma_dispatch_small", "ep_v2sdma_dispatch_dual",
+        "ep_v2sdma_combine_send", "ep_v2sdma_combine_send_fold", "ep_v2sdma_combine_recv",
+        "ep_v2sdma_combine_recv_fold", "ep_v2sdma_combine_stream",
+        "ep_v2sdma_combine_stream_fold"}) {
     EXPECT_NE(mori::jit::v2::FindPlan(name), nullptr) << name;
   }
 }

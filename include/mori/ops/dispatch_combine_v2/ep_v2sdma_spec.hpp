@@ -43,10 +43,13 @@ namespace ops {
 namespace v2 {
 
 // The entry points. The *Fold kinds are the combine passes built with the weight fold
-// (MORI_V2SDMA_FOLD=1), so the plain ones keep their registers.
+// (MORI_V2SDMA_FOLD=1), so the plain ones keep their registers. Dispatch and DispatchSmall send on
+// one queue per peer (MORI_V2SDMA_DUAL = FIELDQ = 0); DispatchDual on two (DUAL_MIN = FIELDQ_MIN =
+// 0), which the host builds on gfx950 only.
 enum class EpV2SdmaKernel {
   Dispatch,         // one launch: count, reserve, rows, fields, count trigger
   DispatchSmall,    // Dispatch for small rounds (MORI_V2SDMA_SMALL): few rows to a peer, one post
+  DispatchDual,     // Dispatch on q and q ^ 1 for large rounds
   CombineSend,      // the pair combine's send
   CombineSendFold,  //
   CombineRecv,      // the pair combine's receive
@@ -57,7 +60,7 @@ enum class EpV2SdmaKernel {
 
 std::string EpV2SdmaEntryName(const EpInterNodeCfg& cfg, EpV2SdmaKernel kind);
 std::string EpV2SdmaRenderSource(const EpInterNodeCfg& cfg, EpV2SdmaKernel kind);
-// Grids: Dispatch and CombineSend one block per peer (4 waves, 1 wave); CombineRecv and
+// Grids: the dispatches and CombineSend one block per peer (4 waves, 1 wave); CombineRecv and
 // CombineStream blockNum blocks (at most mpCount) aligned down to worldSize, of warpPerBlock
 // waves and 16 waves.
 mori::jit::v2::LaunchGeometry EpV2SdmaGeometry(const EpInterNodeCfg& cfg, EpV2SdmaKernel kind);
@@ -75,6 +78,7 @@ mori::jit::v2::LaunchGeometry EpV2SdmaGeometry(const EpInterNodeCfg& cfg, EpV2Sd
 
 MORI_EP_V2SDMA_DECLARE_SPEC(EpV2SdmaDispatchSpec, "ep_v2sdma_dispatch");
 MORI_EP_V2SDMA_DECLARE_SPEC(EpV2SdmaDispatchSmallSpec, "ep_v2sdma_dispatch_small");
+MORI_EP_V2SDMA_DECLARE_SPEC(EpV2SdmaDispatchDualSpec, "ep_v2sdma_dispatch_dual");
 MORI_EP_V2SDMA_DECLARE_SPEC(EpV2SdmaCombineSendSpec, "ep_v2sdma_combine_send");
 MORI_EP_V2SDMA_DECLARE_SPEC(EpV2SdmaCombineSendFoldSpec, "ep_v2sdma_combine_send_fold");
 MORI_EP_V2SDMA_DECLARE_SPEC(EpV2SdmaCombineRecvSpec, "ep_v2sdma_combine_recv");

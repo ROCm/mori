@@ -65,6 +65,8 @@ import dataclasses
 import functools
 import logging
 import os
+import re
+from typing import NamedTuple
 
 import torch
 
@@ -453,6 +455,29 @@ _ASYNCLL_QUANT_GROUPS = {"fp8_blockwise_1x32": 32, "fp8_blockwise_1x128": 128}
 _V2SDMA_MAX_ROWS = 65534
 _V2SDMA_COMBINES = ("pair", "stream", "auto")
 _V2SDMA_RECV_SCHEDULE = ((8, 8), (16, 16), (32, 32), (128, 64), (0, 0))
+
+
+class _V2SdmaRules(NamedTuple):
+    """v2_sdma's round-hint thresholds: both ends of every link pick their kernels
+    from them, so every rank must have the same."""
+
+    dual_min: int  # gfx950: the dispatch on two queues per peer from this hint
+    stream_min: int  # MORI_V2_SDMA_COMBINE=auto: the streamed combine from this hint
+    small_max: int  # the small dispatch up to this hint; 0: none
+
+
+# Each threshold's env override and rule (the config to its value); the env wins.
+_V2SDMA_RULES = {
+    "dual_min": ("MORI_V2_SDMA_DUAL_MIN", lambda cfg: 2048),
+    "stream_min": ("MORI_V2_SDMA_STREAM_MIN", lambda cfg: 2048),
+    "small_max": ("MORI_V2_SDMA_SMALL_MAX", lambda cfg: 16),
+}
+# Compile-time knobs the host sets per plan (the dispatch's queue count) or that are
+# gone (CDUAL): MORI_JIT_EXTRA_FLAGS may not set them.
+_V2SDMA_HOST_MACRO_RE = re.compile(
+    r"(?:^|\s)(?:-[DU]|--(?:un)?define-macro=?)\s*"
+    r"(MORI_V2SDMA_(?:DUAL|FIELDQ|DUAL_MIN|FIELDQ_MIN|CDUAL|CDUAL_MIN))(?=[=\s]|$)"
+)
 
 
 def _card_layout(cfg):
@@ -2365,15 +2390,17 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     #
     # Its own kernels (ep_v2sdma_kernel.hpp), plans (ep_v2sdma_*), arena
     # (v2_sdma_regions) and launch path; it shares the internode Request and Args
-    # schema and the device communicator's SDMA queues. Dispatch is one launch.
-    # Combine is the pair (a send launch, then a receive bucketed by token count
-    # from MORI_V2_SDMA_RECV_BLOCKS) or the streamed combine (one launch), picked by
-    # MORI_V2_SDMA_COMBINE and, under auto, the round hint. A weighted combine runs
-    # the *_fold plans.
+    # schema and the device communicator's SDMA queues. Dispatch is one launch: the
+    # small, the plain or (gfx950) the two-queue plan, by the round hint
+    # (_v2sdma_rules). Combine is the pair (a send launch, then a receive bucketed by
+    # token count from MORI_V2_SDMA_RECV_BLOCKS) or the streamed combine (one
+    # launch), picked by MORI_V2_SDMA_COMBINE and, under auto, the round hint. A
+    # weighted combine runs the *_fold plans.
 
     def _v2sdma_unsupported(self, cfg) -> tuple[str, ...]:
         """What v2_sdma needs beyond the config's own checks (one node, no
-        async_ll, gather, no quant_type or StdMoE)."""
+        async_ll, gather, no quant_type or StdMoE). Its MORI_V2_SDMA_* settings are
+        checked at build, once the ranks have compared them (_v2sdma_settings)."""
         need = "v2_sdma needs"
         bad = []
         if not self._arch.startswith(("gfx942", "gfx950")):
@@ -2407,10 +2434,6 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 f"{need} combine_warp_num_per_block in [1, 16] (the pair receive's block), "
                 f"got {cfg.combine_warp_num_per_block}"
             )
-        try:
-            self._v2sdma_options()
-        except ValueError as e:
-            bad.append(f"{need} valid settings: {e}")
         return tuple(bad)
 
     @staticmethod
@@ -2455,7 +2478,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
     @classmethod
     def _v2sdma_options(cls):
-        """(combine, stream_min, stream_blocks, recv_schedule) from the env."""
+        """(combine, stream_blocks, recv_schedule) from the env."""
         combine = os.environ.get("MORI_V2_SDMA_COMBINE", "auto")
         if combine not in _V2SDMA_COMBINES:
             raise ValueError(
@@ -2463,10 +2486,62 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             )
         return (
             combine,
-            cls._v2sdma_env_int("MORI_V2_SDMA_STREAM_MIN", 2048),
             cls._v2sdma_env_int("MORI_V2_SDMA_STREAM_BLOCKS", 64),
             cls._v2sdma_recv_schedule(),
         )
+
+    @classmethod
+    def _v2sdma_rules(cls, cfg) -> _V2SdmaRules:
+        """The round-hint thresholds for `cfg`: each one's env variable if set, else
+        its rule (_V2SDMA_RULES)."""
+        return _V2SdmaRules(
+            **{
+                field: cls._v2sdma_env_int(env, rule(cfg))
+                for field, (env, rule) in _V2SDMA_RULES.items()
+            }
+        )
+
+    def _v2sdma_settings(self, cfg):
+        """(_v2sdma_options(), _v2sdma_rules(cfg)), refused alike on every rank.
+        Collective: ranks compare what both ends of a link pick kernels from, the
+        extra flags every kernel compiles with, and what each rank refuses."""
+        refused = []
+
+        def parse(read):
+            try:
+                return read()
+            except ValueError as e:
+                refused.append(str(e))
+
+        options = parse(self._v2sdma_options)
+        rules = parse(lambda: self._v2sdma_rules(cfg))
+        extra = " ".join(os.environ.get("MORI_JIT_EXTRA_FLAGS", "").split())
+        owned = sorted(set(_V2SDMA_HOST_MACRO_RE.findall(extra)))
+        if owned:
+            refused.append(
+                f"MORI_JIT_EXTRA_FLAGS sets {', '.join(owned)}, which the op sets "
+                "itself: it picks the dispatch's queues per round "
+                "(MORI_V2_SDMA_DUAL_MIN), and its combine sends on one queue per peer"
+            )
+        shared = dict(
+            # The value _v2sdma_options takes, valid or not.
+            MORI_V2_SDMA_COMBINE=os.environ.get("MORI_V2_SDMA_COMBINE", "auto"),
+            **{
+                env: None if rules is None else getattr(rules, field)
+                for field, (env, _) in _V2SDMA_RULES.items()
+            },
+            MORI_JIT_EXTRA_FLAGS=extra,
+        )
+        _check_ranks_agree(
+            cfg,
+            remedy=f"Set {', '.join(shared)} the same on every rank, and every "
+            "MORI_V2_SDMA_* variable to a valid value.",
+            refused=tuple(refused),
+            **shared,
+        )
+        if refused:
+            raise ValueError("v2_sdma needs valid settings: " + "; ".join(refused))
+        return options, rules
 
     def _v2sdma_recv_cap(self):
         """The receive grids' ceiling: half the CUs this process can use. A receive
@@ -2564,20 +2639,17 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     def _v2sdma_build_kernels(self, cfg) -> KernelSet:
         from mori.jit.v2 import plan_api
 
-        combine, stream_min, stream_blocks, recv_schedule = self._v2sdma_options()
-        self._v2sdma_small_max = self._v2sdma_env_int("MORI_V2_SDMA_SMALL_MAX", 16)
-        # Both ends of a link pick the combine from these, so ranks that differ hang
-        # in it even with the same hint. Collective: every rank builds the op.
-        _check_ranks_agree(
-            cfg,
-            remedy="Set MORI_V2_SDMA_COMBINE, MORI_V2_SDMA_STREAM_MIN and "
-            "MORI_V2_SDMA_SMALL_MAX the same on every rank.",
-            MORI_V2_SDMA_COMBINE=combine,
-            MORI_V2_SDMA_STREAM_MIN=stream_min,
-            MORI_V2_SDMA_SMALL_MAX=self._v2sdma_small_max,
-        )
+        (combine, stream_blocks, recv_schedule), rules = self._v2sdma_settings(cfg)
         self._v2sdma_combine = combine
-        self._v2sdma_stream_min = stream_min
+        self._v2sdma_thresholds = rules
+        # Two queues per peer only where a link has two engines (gfx950), and only if
+        # a round can reach the threshold (the hint is at most the capacity).
+        dual = (
+            self._arch.startswith("gfx950")
+            and rules.dual_min <= cfg.max_num_inp_token_per_rank
+        )
+        # The two-queue dispatch takes every round from hint 0.
+        small = rules.small_max > 0 and not (dual and rules.dual_min == 0)
         cap = self._v2sdma_recv_cap()
         w = cfg.world_size
 
@@ -2598,8 +2670,13 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             "dispatch": group(plan("dispatch", "dispatch")),
             "replay": group(plan("dispatch", "dispatch", replay=1)),
         }
-        # Rounds up to this hint take the small dispatch (few rows to a peer go as one post).
-        if self._v2sdma_small_max:
+        # Rounds from dual_min take the two-queue dispatch, replays too.
+        if dual:
+            groups["dispatch_dual"] = group(plan("dispatch_dual", "dispatch"))
+            groups["replay_dual"] = group(plan("dispatch_dual", "dispatch", replay=1))
+        # Rounds up to small_max (below dual_min) take the small dispatch (few rows to a
+        # peer go as one post).
+        if small:
             groups["dispatch_small"] = group(plan("dispatch_small", "dispatch"))
         self._v2sdma_recv_buckets = {}
         desc = []
@@ -2632,9 +2709,16 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         self._v2sdma_groups = groups
         if cfg.rank == 0:
             logger.info(
-                "v2_sdma: combine=%s%s, receive grid %s",
+                "v2_sdma: dispatch small to hint %s, two queues %s; combine=%s%s, "
+                "receive grid %s",
+                rules.small_max if small else "none",
+                f"from hint {rules.dual_min}" if dual else "never",
                 combine,
-                f" (streamed from hint {stream_min})" if combine == "auto" else "",
+                (
+                    f" (streamed from hint {rules.stream_min})"
+                    if combine == "auto"
+                    else ""
+                ),
                 ", ".join(desc),
             )
             stale = sorted(k for k in os.environ if k.startswith("MORI_ASYNCLL_"))
@@ -2644,9 +2728,14 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 )
 
         dispatch = self._v2sdma_dispatch_fn(
-            groups["dispatch"], replay=False, small=groups.get("dispatch_small")
+            groups["dispatch"],
+            replay=False,
+            small=groups.get("dispatch_small"),
+            dual=groups.get("dispatch_dual"),
         )
-        replay = self._v2sdma_dispatch_fn(groups["replay"], replay=True)
+        replay = self._v2sdma_dispatch_fn(
+            groups["replay"], replay=True, dual=groups.get("replay_dual")
+        )
         comb = self._v2sdma_combine_fn()
         return KernelSet(
             dispatch={spec: dispatch for spec in self._dispatch_specs},
@@ -2745,7 +2834,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         for plan in self._plans:
             plan.bind(**static)
 
-    def _v2sdma_dispatch_fn(self, launch, replay, small=None):
+    def _v2sdma_dispatch_fn(self, launch, replay, small=None, dual=None):
+        rules = self._v2sdma_thresholds
+
         def run(*, input, num_tokens, dest_map, **kwargs):
             weights, indices = kwargs.get("weights"), kwargs.get("indices")
             # Refused on presence alone, as every rank passes it or none: a refusal
@@ -2760,11 +2851,17 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 # No tokens here (an empty tensor): still not the no-weights round.
                 weights_ptr = self.recv_weights().data_ptr()
             scales = kwargs.get("scales")
-            # The hint is the same on every rank, so all of them take the same kernel.
-            use_small = (
-                small is not None and self._v2sdma_hint <= self._v2sdma_small_max
-            )
-            (small if use_small else launch).launch(
+            # The hint is the same on every rank, so all of them take the same kernel,
+            # whose receive waits for what its senders' copy posted: a replay picks by
+            # its own hint, as a fresh round does.
+            hint = self._v2sdma_hint
+            if dual is not None and hint >= rules.dual_min:
+                group = dual
+            elif small is not None and hint <= rules.small_max:
+                group = small
+            else:
+                group = launch
+            group.launch(
                 _raw_stream(self._device_index),
                 curRankNumToken=num_tokens,
                 dispDestTokIdMap=dest_map.data_ptr(),
@@ -2797,7 +2894,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             stream = _raw_stream(self._device_index)
             combine = self._v2sdma_combine
             if combine == "stream" or (
-                combine == "auto" and self._v2sdma_hint >= self._v2sdma_stream_min
+                combine == "auto"
+                and self._v2sdma_hint >= self._v2sdma_thresholds.stream_min
             ):
                 self._v2sdma_groups["stream" + fold].launch(stream, **args)
             else:
@@ -2903,8 +3001,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     def _v2sdma_word_view(self, name):
         """v2_sdma (tests, diagnostics): device view of one array of the words
         (v2sdma_words): int64 for rows/errors/base/place/tag/counter, int32 for
-        progress/trigger2/progress2/mark and marktag. world_size entries (errors: 2,
-        counter and marktag: 1)."""
+        progress/trigger2/mark and marktag. world_size entries (errors: 2, counter and
+        marktag: 1)."""
         if not self._v2sdma:
             raise ValueError("_v2sdma_word_view needs v2_sdma=True")
         words = v2sdma_words(self.cfg.world_size)
@@ -2913,7 +3011,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         if view is None:
             w = self.cfg.world_size
             ptr = self.arena.local_ptr("send_count") + words[name] * 8
-            if name in ("progress", "trigger2", "progress2", "mark"):
+            if name in ("progress", "trigger2", "mark"):
                 view = from_gpu_ptr(ptr, (w,), torch.int32)
             elif name == "marktag":
                 view = from_gpu_ptr(ptr, (1,), torch.int32)
@@ -2928,9 +3026,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         (max_num_inp_token_across_ranks, else the capacity) differed from this
         rank's, since the op was built or reset; 0 on other ops. Counted from the
         count trigger, which carries hint % 251, so hints that differ by a multiple
-        of 251 are not counted. Hints on both sides of 512 split the dispatch over
-        different queues, and under MORI_V2_SDMA_COMBINE=auto hints on both sides
-        of MORI_V2_SDMA_STREAM_MIN pick different combines: both hang before
+        of 251 are not counted. Hints on both sides of MORI_V2_SDMA_DUAL_MIN (gfx950)
+        pick different dispatches, and under MORI_V2_SDMA_COMBINE=auto hints on both
+        sides of MORI_V2_SDMA_STREAM_MIN pick different combines: both hang before
         anything is counted. Synchronizes."""
         if not self._v2sdma:
             return 0

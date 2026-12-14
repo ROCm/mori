@@ -184,11 +184,11 @@ def _no_gpu():
         yield
 
 
-def _build(env=None, mp=256, device=0, **overrides):
+def _build(env=None, mp=256, device=0, arch="gfx950", **overrides):
     """_v2sdma_build_kernels with fake plans and launch groups."""
     from mori.jit.v2 import plan_api
 
-    op = _op(mp=mp, device=device)
+    op = _op(arch=arch, mp=mp, device=device)
     op.cfg = _cfg(**overrides)
     op._plans = []
     op._dispatch_specs, op._combine_specs = ("d",), ("c",)
@@ -200,6 +200,28 @@ def _build(env=None, mp=256, device=0, **overrides):
     ):
         kernels = op._v2sdma_build_kernels(op.cfg)
     return op, kernels, log
+
+
+@contextlib.contextmanager
+def _dist(peers, seen=None):
+    """torch.distributed with this op's 8 ranks: this one is rank 0, and `peers`
+    (None: as this rank) are what ranks 1-7 send to all_gather_object."""
+    import torch.distributed as dist
+
+    def gather(out, mine):
+        if seen is not None:
+            seen.append(mine)
+        out[:] = [mine] + [mine if p is None else p for p in peers]
+
+    with patch.multiple(
+        dist,
+        is_available=lambda: True,
+        is_initialized=lambda: True,
+        get_world_size=lambda: 8,
+        get_rank=lambda: 0,
+        all_gather_object=gather,
+    ):
+        yield
 
 
 def _ready(env=None, queue_offset=0, **overrides):
@@ -383,16 +405,20 @@ class V2SdmaGateTest(unittest.TestCase):
         # As C++ env::IsEnvVarEnabled reads it.
         for value in ("1", "true", "True", "on", "YES", "2"):
             self.assertEqual(self.refusals({"MORI_ENABLE_SDMA": value}), ())
-        for combine in ("pair", "stream", "auto"):
-            env = dict(_ENV, MORI_V2_SDMA_COMBINE=combine)
-            self.assertEqual(self.refusals(env), ())
-        zeros = dict(
+
+    def test_settings_are_checked_at_build(self):
+        # A rank refused here leaves the others in the build's collectives.
+        env = dict(
             _ENV,
-            MORI_V2_SDMA_STREAM_MIN="0",
-            MORI_V2_SDMA_STREAM_BLOCKS="0",
-            MORI_V2_SDMA_RECV_BLOCKS="0:0",
+            MORI_V2_SDMA_COMBINE="on",
+            MORI_V2_SDMA_STREAM_MIN="-1",
+            MORI_V2_SDMA_DUAL_MIN="2k",
+            MORI_V2_SDMA_SMALL_MAX="",
+            MORI_V2_SDMA_STREAM_BLOCKS="x",
+            MORI_V2_SDMA_RECV_BLOCKS="bad",
+            MORI_JIT_EXTRA_FLAGS="-DMORI_V2SDMA_DUAL=0",
         )
-        self.assertEqual(self.refusals(zeros), ())
+        self.assertEqual(self.refusals(env), ())
 
     def test_asyncll_variables_do_not_reach_it(self):
         env = dict(
@@ -431,26 +457,9 @@ class V2SdmaGateTest(unittest.TestCase):
         worst = _cfg(
             max_num_inp_token_per_rank=65535, scale_dim=3, scale_type_size=1, **fp4
         )
-        bad = self.refusals({"MORI_V2_SDMA_COMBINE": "on"}, worst, "gfx1250")
-        self.assertEqual(len(bad), 6, bad)
+        bad = self.refusals({}, worst, "gfx1250")
+        self.assertEqual(len(bad), 5, bad)
         self.assertTrue(all(b.startswith(_NEED) for b in bad), bad)
-
-    def test_bad_variables_are_named(self):
-        cases = [("MORI_V2_SDMA_COMBINE", v) for v in ("on", "Stream", "1", "")]
-        cases += [
-            (name, v)
-            for name in ("MORI_V2_SDMA_STREAM_MIN", "MORI_V2_SDMA_STREAM_BLOCKS")
-            for v in ("-1", "abc", "1.5", "")
-        ]
-        cases += [
-            ("MORI_V2_SDMA_RECV_BLOCKS", v)
-            for v in ("128", "a:8", "-1:8", "8:-1", "1:2:3", "128:", "8:16,8:32")
-        ]
-        for name, value in cases:
-            with self.subTest(name=name, value=value):
-                bad = self.refusals(dict(_ENV, **{name: value}))
-                self.assertEqual(len(bad), 1, bad)
-                self.assert_refused(bad, name)
 
     def test_unsupported_is_the_v2_sdma_gate(self):
         op, cfg = _op("gfx1250"), _cfg()
@@ -467,6 +476,7 @@ class V2SdmaGateTest(unittest.TestCase):
             _ENV,
             MORI_V2_SDMA_COMBINE="x",
             MORI_V2_SDMA_STREAM_MIN="-1",
+            MORI_V2_SDMA_DUAL_MIN="x",
             MORI_V2_SDMA_RECV_BLOCKS="bad",
         )
         with patch.dict(os.environ, env, clear=True):
@@ -519,20 +529,52 @@ class V2SdmaOptionsTest(unittest.TestCase):
 
     def test_options(self):
         default = ((8, 8), (16, 16), (32, 32), (128, 64), (0, 0))
-        self.assertEqual(self.options({}), ("auto", 2048, 64, default))
+        self.assertEqual(self.options({}), ("auto", 64, default))
         env = {
             "MORI_V2_SDMA_COMBINE": "pair",
-            "MORI_V2_SDMA_STREAM_MIN": "0",
             "MORI_V2_SDMA_STREAM_BLOCKS": " 12 ",
             "MORI_V2_SDMA_RECV_BLOCKS": "0:8",
         }
-        self.assertEqual(self.options(env), ("pair", 0, 12, ((0, 8),)))
+        self.assertEqual(self.options(env), ("pair", 12, ((0, 8),)))
         for combine in ("pair", "stream", "auto"):
             env = {"MORI_V2_SDMA_COMBINE": combine}
             self.assertEqual(self.options(env)[0], combine)
-        for name in ("MORI_V2_SDMA_STREAM_MIN", "MORI_V2_SDMA_STREAM_BLOCKS"):
-            with self.assertRaisesRegex(ValueError, f"{name} must be a non-negative"):
-                self.options({name: "-3"})
+        with self.assertRaisesRegex(
+            ValueError, "MORI_V2_SDMA_STREAM_BLOCKS must be a non-negative"
+        ):
+            self.options({"MORI_V2_SDMA_STREAM_BLOCKS": "-3"})
+
+    def rules(self, env, **overrides):
+        with patch.dict(os.environ, env, clear=True):
+            return EpDispatchCombineOpHip._v2sdma_rules(_cfg(**overrides))
+
+    def test_rules(self):
+        rules = self.rules({})
+        self.assertIsInstance(rules, tuple)
+        self.assertEqual(
+            rules._asdict(), dict(dual_min=2048, stream_min=2048, small_max=16)
+        )
+        # The defaults do not follow the capacity.
+        self.assertEqual(self.rules({}, max_num_inp_token_per_rank=65534), rules)
+        env = {
+            "MORI_V2_SDMA_DUAL_MIN": " 0 ",
+            "MORI_V2_SDMA_STREAM_MIN": "100",
+            "MORI_V2_SDMA_SMALL_MAX": "0",
+        }
+        self.assertEqual(tuple(self.rules(env)), (0, 100, 0))
+        for name in (
+            "MORI_V2_SDMA_DUAL_MIN",
+            "MORI_V2_SDMA_STREAM_MIN",
+            "MORI_V2_SDMA_SMALL_MAX",
+        ):
+            for bad in ("-3", "abc", ""):
+                with (
+                    self.subTest(name=name, bad=bad),
+                    self.assertRaisesRegex(
+                        ValueError, f"{name} must be a non-negative"
+                    ),
+                ):
+                    self.rules({name: bad})
 
     def test_receive_cap_is_half_the_usable_cus(self):
         for mp, device, mask, want in (
@@ -597,13 +639,15 @@ class V2SdmaBuildTest(unittest.TestCase):
         self.assertEqual(op._v2sdma_groups["stream"].grid, 64)
 
     def test_auto_builds_both(self):
-        op, _, _ = _build()
+        op, _, _ = _build({"MORI_V2_SDMA_DUAL_MIN": "64"})
         self.assertEqual(
             set(op._v2sdma_groups),
             {
                 "dispatch",
                 "dispatch_small",
+                "dispatch_dual",
                 "replay",
+                "replay_dual",
                 "send",
                 "send_fold",
                 "stream",
@@ -612,9 +656,48 @@ class V2SdmaBuildTest(unittest.TestCase):
         )
         self.assertEqual(set(_passes(op)), set(V2SDMA_PASSES))
         self.assertEqual(_passes(op)["combine_recv"], 5)
-        self.assertEqual((op._v2sdma_combine, op._v2sdma_stream_min), ("auto", 2048))
+        self.assertEqual(
+            (op._v2sdma_combine, op._v2sdma_thresholds.stream_min), ("auto", 2048)
+        )
         op, _, _ = _build({"MORI_V2_SDMA_STREAM_MIN": "100"})
-        self.assertEqual(op._v2sdma_stream_min, 100)
+        self.assertEqual(op._v2sdma_thresholds.stream_min, 100)
+
+    def test_two_queue_plans_on_gfx950_from_the_threshold(self):
+        one = {"dispatch": 2, "dispatch_small": 1}
+        two = {"dispatch": 2, "dispatch_small": 1, "dispatch_dual": 2}
+        for arch, env, m, want in (
+            # The hint is at most the capacity: no round reaches 2048 here.
+            ("gfx950", {}, 128, one),
+            ("gfx950", {}, 2047, one),
+            ("gfx950", {}, 2048, two),
+            ("gfx950", {"MORI_V2_SDMA_DUAL_MIN": "128"}, 128, two),
+            ("gfx950", {"MORI_V2_SDMA_DUAL_MIN": "129"}, 128, one),
+            # From hint 0 the two-queue plan takes every round.
+            (
+                "gfx950",
+                {"MORI_V2_SDMA_DUAL_MIN": "0"},
+                128,
+                {"dispatch": 2, "dispatch_dual": 2},
+            ),
+            # gfx942 has one engine per link: never.
+            ("gfx942", {}, 4096, one),
+            ("gfx942", {"MORI_V2_SDMA_DUAL_MIN": "0"}, 128, one),
+        ):
+            with self.subTest(arch=arch, env=env, m=m):
+                op, _, _ = _build(env, arch=arch, max_num_inp_token_per_rank=m)
+                passes = {
+                    k: v for k, v in _passes(op).items() if k.startswith("dispatch")
+                }
+                self.assertEqual(passes, want)
+                dual = "dispatch_dual" in want
+                self.assertEqual("dispatch_dual" in op._v2sdma_groups, dual)
+                self.assertEqual("replay_dual" in op._v2sdma_groups, dual)
+                if dual:
+                    replay = op._v2sdma_groups["replay_dual"].plans[0]
+                    self.assertEqual(replay.pass_name, "dispatch_dual")
+                    self.assertEqual(replay.bound["replayMode"], 1)
+                    fresh = op._v2sdma_groups["dispatch_dual"].plans[0]
+                    self.assertEqual(fresh.bound["replayMode"], 0)
 
     def test_receive_buckets(self):
         op, _, _ = _build()
@@ -755,8 +838,9 @@ class V2SdmaBuildTest(unittest.TestCase):
             op, _, _ = _build(env)
         text = "\n".join(cm.output)
         self.assertIn(
-            "v2_sdma: combine=auto (streamed from hint 2048), receive grid T<=8:8, "
-            "T<=16:16, T<=32:32, T<=128:64, T<=any:128, stream grid 64",
+            "v2_sdma: dispatch small to hint 16, two queues never; combine=auto "
+            "(streamed from hint 2048), receive grid T<=8:8, T<=16:16, T<=32:32, "
+            "T<=128:64, T<=any:128, stream grid 64",
             text,
         )
         self.assertIn(
@@ -767,6 +851,180 @@ class V2SdmaBuildTest(unittest.TestCase):
         # They change nothing.
         self.assertEqual(_buckets(op), _DEFAULT_BUCKETS)
         self.assertEqual(op._v2sdma_groups["stream"].grid, 64)
+        env = {"MORI_V2_SDMA_DUAL_MIN": "64", "MORI_V2_SDMA_SMALL_MAX": "0"}
+        with self.assertLogs(hip_backend.logger, level="INFO") as cm:
+            _build(env)
+        self.assertIn(
+            "v2_sdma: dispatch small to hint none, two queues from hint 64;",
+            "\n".join(cm.output),
+        )
+
+    def test_ranks_compare_the_thresholds_and_extra_flags(self):
+        seen = []
+
+        def agree(cfg, remedy, **settings):
+            seen.append((remedy, settings))
+
+        env = {
+            "MORI_V2_SDMA_DUAL_MIN": "1024",
+            "MORI_JIT_EXTRA_FLAGS": "  -DFOO=1 \t -O3 ",
+        }
+        with patch.object(hip_backend, "_check_ranks_agree", agree):
+            _build(env)
+        [(remedy, settings)] = seen
+        self.assertEqual(
+            settings,
+            dict(
+                MORI_V2_SDMA_COMBINE="auto",
+                MORI_V2_SDMA_DUAL_MIN=1024,
+                MORI_V2_SDMA_STREAM_MIN=2048,
+                MORI_V2_SDMA_SMALL_MAX=16,
+                MORI_JIT_EXTRA_FLAGS="-DFOO=1 -O3",
+                refused=(),
+            ),
+        )
+        for name in settings:
+            if name != "refused":
+                self.assertIn(name, remedy)
+
+    def test_zero_settings_build(self):
+        zeros = dict(
+            MORI_V2_SDMA_STREAM_MIN="0",
+            MORI_V2_SDMA_DUAL_MIN="0",
+            MORI_V2_SDMA_SMALL_MAX="0",
+            MORI_V2_SDMA_STREAM_BLOCKS="0",
+            MORI_V2_SDMA_RECV_BLOCKS="0:0",
+        )
+        op, ks, _ = _build(zeros)
+        self.assertEqual(ks.unsupported, ())
+        self.assertEqual(tuple(op._v2sdma_thresholds), (0, 0, 0))
+        for combine in ("pair", "stream", "auto"):
+            op, _, _ = _build({"MORI_V2_SDMA_COMBINE": combine})
+            self.assertEqual(op._v2sdma_combine, combine)
+
+    def test_bad_variables_are_refused_after_the_ranks_compare_them(self):
+        cases = [("MORI_V2_SDMA_COMBINE", v) for v in ("on", "Stream", "1", "")]
+        cases += [
+            (name, v)
+            for name in (
+                "MORI_V2_SDMA_STREAM_MIN",
+                "MORI_V2_SDMA_STREAM_BLOCKS",
+                "MORI_V2_SDMA_DUAL_MIN",
+                "MORI_V2_SDMA_SMALL_MAX",
+            )
+            for v in ("-1", "abc", "1.5", "")
+        ]
+        cases += [
+            ("MORI_V2_SDMA_RECV_BLOCKS", v)
+            for v in ("128", "a:8", "-1:8", "8:-1", "1:2:3", "128:", "8:16,8:32")
+        ]
+        for name, value in cases:
+            seen = []
+            with (
+                self.subTest(name=name, value=value),
+                patch.object(
+                    hip_backend, "_check_ranks_agree", lambda *a, **k: seen.append(k)
+                ),
+                self.assertRaisesRegex(
+                    ValueError, f"^v2_sdma needs valid settings: {name} "
+                ),
+            ):
+                _build({name: value})
+            [settings] = seen
+            [reason] = settings["refused"]
+            self.assertTrue(reason.startswith(name), reason)
+
+    def test_a_bad_setting_on_one_rank_refuses_on_every_rank(self):
+        def gathered(env):
+            seen = []
+            with _dist([None] * 7, seen), contextlib.suppress(ValueError):
+                _build(env)
+            [mine] = seen
+            return mine
+
+        good = gathered({})
+        for env in (
+            {"MORI_V2_SDMA_DUAL_MIN": "2k"},
+            {"MORI_V2_SDMA_SMALL_MAX": "-1"},
+            {"MORI_V2_SDMA_COMBINE": "on"},
+            {"MORI_V2_SDMA_STREAM_BLOCKS": "x"},
+            {"MORI_V2_SDMA_RECV_BLOCKS": "bad"},
+            {"MORI_JIT_EXTRA_FLAGS": "-DMORI_V2SDMA_DUAL=0"},
+        ):
+            bad = gathered(env)
+            self.assertNotEqual(bad, good)
+            # The good ranks see the bad one and it sees them: all refuse.
+            for mine, peer in (({}, bad), (env, good)):
+                with (
+                    self.subTest(env=env, mine=mine),
+                    _dist([good] * 6 + [peer]),
+                    self.assertRaisesRegex(ValueError, "ranks disagree"),
+                ):
+                    _build(mine)
+            # Every rank alike: each refuses the value.
+            with (
+                self.subTest(env=env, every_rank=True),
+                _dist([None] * 7),
+                self.assertRaisesRegex(ValueError, "needs valid settings"),
+            ):
+                _build(env)
+        # The receive grids may differ; thresholds compare by value.
+        for env in (
+            {"MORI_V2_SDMA_STREAM_BLOCKS": "32"},
+            {"MORI_V2_SDMA_RECV_BLOCKS": "0:16"},
+            {"MORI_V2_SDMA_DUAL_MIN": " 2048 "},
+            {"MORI_V2_SDMA_COMBINE": "auto"},
+        ):
+            with self.subTest(env=env):
+                self.assertEqual(gathered(env), good)
+                with _dist([good] * 7):
+                    _build(env)
+
+    def test_extra_flags_may_not_set_the_queue_knobs(self):
+        owned = (
+            "MORI_V2SDMA_DUAL",
+            "MORI_V2SDMA_FIELDQ",
+            "MORI_V2SDMA_DUAL_MIN",
+            "MORI_V2SDMA_FIELDQ_MIN",
+            "MORI_V2SDMA_CDUAL",
+            "MORI_V2SDMA_CDUAL_MIN",
+        )
+        for flags, named in (
+            *((f"-D{m}=0", m) for m in owned),
+            ("-DMORI_V2SDMA_DUAL", "MORI_V2SDMA_DUAL"),
+            ("-O3 -D MORI_V2SDMA_FIELDQ_MIN=4096", "MORI_V2SDMA_FIELDQ_MIN"),
+            ("-UMORI_V2SDMA_CDUAL", "MORI_V2SDMA_CDUAL"),
+            ("--define-macro=MORI_V2SDMA_DUAL_MIN=1", "MORI_V2SDMA_DUAL_MIN"),
+            (
+                "-DMORI_V2SDMA_DUAL=0 -DMORI_V2SDMA_FIELDQ=0",
+                "MORI_V2SDMA_DUAL, MORI_V2SDMA_FIELDQ",
+            ),
+        ):
+            seen = []
+            with (
+                self.subTest(flags=flags),
+                patch.object(
+                    hip_backend, "_check_ranks_agree", lambda *a, **k: seen.append(k)
+                ),
+                self.assertRaisesRegex(
+                    ValueError,
+                    re.escape(f"MORI_JIT_EXTRA_FLAGS sets {named}, which the op sets"),
+                ),
+            ):
+                _build({"MORI_JIT_EXTRA_FLAGS": flags})
+            # Refused after the ranks compare it, so every rank refuses.
+            [settings] = seen
+            self.assertIn(named, settings["refused"][0])
+        # Other knobs and names that only start alike are the user's.
+        for flags in (
+            "-DMORI_V2SDMA_DUAL_B=0",
+            "-DMORI_V2SDMA_LMIN=64",
+            "-DMORI_V2SDMA_NO_GATE=1",
+            "-DXMORI_V2SDMA_DUAL=0",
+            "-DMORI_V2SDMA_COOP_MIN=8",
+        ):
+            with self.subTest(flags=flags):
+                _build({"MORI_JIT_EXTRA_FLAGS": flags})
 
 
 class V2SdmaAllocTest(unittest.TestCase):
@@ -938,7 +1196,7 @@ class V2SdmaLaunchTest(unittest.TestCase):
         for env, small_max in (({}, 16), ({"MORI_V2_SDMA_SMALL_MAX": "64"}, 64)):
             with self.subTest(env=env):
                 op, ks, log = _ready(env)
-                self.assertEqual(op._v2sdma_small_max, small_max)
+                self.assertEqual(op._v2sdma_thresholds.small_max, small_max)
                 for hint, want in (
                     (1, "dispatch_small"),
                     (small_max, "dispatch_small"),
@@ -961,6 +1219,64 @@ class V2SdmaLaunchTest(unittest.TestCase):
         self.assertEqual(_names(log), [("dispatch", 0)])
         with self.assertRaisesRegex(ValueError, "MORI_V2_SDMA_SMALL_MAX"):
             _build({"MORI_V2_SDMA_SMALL_MAX": "-1"})
+
+    def test_two_queue_dispatch_takes_rounds_from_its_hint(self):
+        op, ks, log = _ready(max_num_inp_token_per_rank=4096, hidden_dim=256)
+        self.assertEqual(op._v2sdma_thresholds.dual_min, 2048)
+        # Up across the threshold and back down, fresh rounds and replays alike.
+        for hint, want in (
+            (16, "dispatch_small"),
+            (2047, "dispatch"),
+            (2048, "dispatch_dual"),
+            (4096, "dispatch_dual"),
+            (2047, "dispatch"),
+            (2048, "dispatch_dual"),
+            (1, "dispatch_small"),
+        ):
+            with self.subTest(hint=hint):
+                log.clear()
+                op._set_segment_stride(None, 4, hint)
+                self.dispatch(op, ks)
+                self.assertEqual(_names(log), [(want, 0)])
+                self.assertEqual(log[0][3]["segStride"], hint)
+        # A replay picks by its own hint, not its fresh round's.
+        for fresh, again, want in (
+            (2048, 2047, "dispatch/replay"),
+            (2047, 2048, "dispatch_dual/replay"),
+            (4096, 1, "dispatch/replay"),
+            (16, 4096, "dispatch_dual/replay"),
+        ):
+            with self.subTest(fresh=fresh, again=again):
+                op._set_segment_stride(None, 4, fresh)
+                self.dispatch(op, ks)
+                log.clear()
+                op._set_segment_stride(None, 4, again)
+                self.dispatch(op, ks, replay=True)
+                self.assertEqual(_names(log), [(want, 0)])
+                self.assertEqual(log[0][3]["segStride"], again)
+        # The env moves the threshold; from 0 every round takes two queues.
+        op, ks, log = _ready({"MORI_V2_SDMA_DUAL_MIN": "0"})
+        for hint in (0, 1, 16, 128):
+            log.clear()
+            op._v2sdma_hint = hint
+            self.dispatch(op, ks)
+            self.dispatch(op, ks, replay=True)
+            self.assertEqual(
+                _names(log), [("dispatch_dual", 0), ("dispatch_dual/replay", 0)]
+            )
+        # gfx942 keeps one queue at any hint.
+        op, ks, log = _ready(
+            {"MORI_V2_SDMA_DUAL_MIN": "0"},
+            arch="gfx942",
+            max_num_inp_token_per_rank=4096,
+        )
+        for hint in (1, 2048, 4096):
+            log.clear()
+            op._v2sdma_hint = hint
+            self.dispatch(op, ks)
+            self.assertEqual(
+                _names(log), [("dispatch_small" if hint <= 16 else "dispatch", 0)]
+            )
 
     def test_replay_takes_only_the_last_fresh_routing(self):
         op, ks, _ = _ready()
@@ -1378,7 +1694,7 @@ class V2SdmaArenaTest(unittest.TestCase):
         )
         self.assertEqual(size["combine_out_weights"], m * topk * 4)
         self.assertEqual(size["send_count"], v2sdma_words(w)["words"] * 8)
-        # Epochs at u64 [0, 2W), the round marker at [4W] (SyncRoundSlot).
+        # Epochs at u64 [0, W); [W, 2W) and [4W] reserved.
         self.assertGreaterEqual(size["cross_device_barrier"], (4 * w + 1) * 8)
         # RecvCountSlot: one u64 per source.
         self.assertEqual(size["recv_token_num"], w * 8)
@@ -1429,7 +1745,7 @@ class V2SdmaArenaTest(unittest.TestCase):
                 "counter": 64,
                 "progress": 96,
                 "trigger2": 100,
-                "progress2": 104,
+                "reserved": 104,
                 "mark": 108,
                 "marktag": 112,
                 "words": 113,
@@ -1450,7 +1766,7 @@ class V2SdmaArenaTest(unittest.TestCase):
                 self.assertEqual(counter % 256, 0)
                 self.assertGreaterEqual(counter, (4 * w + 2) * 8)
                 # SyncWordsSlot(which, src): counter + 256 B + which * half u64 + src u32.
-                names = ("progress", "trigger2", "progress2", "mark")
+                names = ("progress", "trigger2", "reserved", "mark")
                 for which, name in enumerate(names):
                     start = counter + 256 + which * half * 8
                     self.assertEqual(words[name] * 8, start)
@@ -1538,7 +1854,7 @@ class V2SdmaWordViewTest(unittest.TestCase):
                 ("counter", 1, torch.int64),
                 ("progress", 8, torch.int32),
                 ("trigger2", 8, torch.int32),
-                ("progress2", 8, torch.int32),
+                ("mark", 8, torch.int32),
             ):
                 with self.subTest(name=name):
                     op._v2sdma_word_view(name)

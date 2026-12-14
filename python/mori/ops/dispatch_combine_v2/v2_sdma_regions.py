@@ -35,8 +35,8 @@ into the packed receive regions; nothing lands in a per-source landing.
   ``out_scales``              the received fields, one row per received row
   ``combine_out_weights``     the weight fold's output
   ``recv_token_num``          each source's count trigger (one u64)
-  ``cross_device_barrier``    each source's combine epoch ([0, W), the second
-                              queue's at [W, 2W)) and the round marker at [4W]
+  ``cross_device_barrier``    each source's combine epoch at [0, W); [W, 2W) and
+                              [4W] reserved
   ``send_count``              the words (:func:`v2sdma_words`)
 
 ``combine_in_view()`` is not here: peers never write it, so it is a local
@@ -64,14 +64,14 @@ def _recv_per_rank(cfg):
 
 def v2sdma_words(world_size):
     """Indices (u64 words) in ``send_count``. Must match the slot helpers in
-    ep_v2sdma_kernel.hpp (RowsSlot ... SyncProgress2Slot).
+    ep_v2sdma_kernel.hpp (RowsSlot ... MarkTagSlot).
 
     ``rows`` (one per source: its rows this round), ``errors`` (``[0]``: sources
     whose round hint differed), ``base`` (where each source's rows start here),
     ``place`` / ``tag`` (this rank's base at each peer and the rows it accepted,
     kept for a replay), ``counter`` (alone on a 256 B line; peers reserve from
     it), then four u32 arrays of one word per source: ``progress``, ``trigger2``,
-    ``progress2``, ``mark``, then ``marktag`` (one u32 in a u64 word). ``words`` is
+    ``reserved``, ``mark``, then ``marktag`` (one u32 in a u64 word). ``words`` is
     the region's length."""
     w = world_size
     counter = _align(4 * w + 2, 32)
@@ -85,7 +85,7 @@ def v2sdma_words(world_size):
         "counter": counter,
         "progress": counter + 32,
         "trigger2": counter + 32 + half,
-        "progress2": counter + 32 + 2 * half,
+        "reserved": counter + 32 + 2 * half,
         "mark": counter + 32 + 3 * half,
         "marktag": counter + 32 + 4 * half,
         "words": counter + 32 + 4 * half + 1,
