@@ -19,6 +19,8 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -917,6 +919,91 @@ int ccoWindowUncached() {
                                                                                               : 0;
 }
 
+// HIP 7.0 to 7.2 (ROCm 7.0 - 7.2 and the 7.9 - 7.11 previews) can refuse hipMemSetAccess on a
+// valid mapping with hipErrorInvalidValue. Its coverage check adds up the sizes of the mappings in
+// the address reservation, starting at the first one the runtime holds instead of at `ptr`, and
+// passes only if that running total reaches `size`. A mapping is therefore usually refused once
+// the reservation holds one of another size, and cco maps windows of different sizes into one flat
+// VA (an EP arena and the DevComm resource window, for one). ROCm/rocm-systems#2451 fixed the
+// check; a build of these versions that has the fix never returns the error.
+static bool CcoRuntimeMayRefuseSetAccess() {
+  int version = 0;
+  return hipRuntimeGetVersion(&version) == hipSuccess && version >= 70000000 && version < 70300000;
+}
+
+// The HSA agent of a HIP device, matched by PCI address; a null handle if there is none.
+static hsa_agent_t CcoHsaAgentOfHipDevice(int hipDev) {
+  struct Lookup {
+    uint32_t domain, bus, device;
+    hsa_agent_t agent{};
+  };
+  hipDeviceProp_t prop{};
+  if (hipGetDeviceProperties(&prop, hipDev) != hipSuccess) return {};
+  Lookup lookup{static_cast<uint32_t>(prop.pciDomainID), static_cast<uint32_t>(prop.pciBusID),
+                static_cast<uint32_t>(prop.pciDeviceID)};
+  // HIP keeps the HSA runtime open, so this needs no hsa_init of its own.
+  (void)hsa_iterate_agents(
+      [](hsa_agent_t agent, void* data) -> hsa_status_t {
+        auto& want = *static_cast<Lookup*>(data);
+        hsa_device_type_t type{};
+        uint32_t domain = 0;
+        uint32_t bdf = 0;
+        if (hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &type) != HSA_STATUS_SUCCESS ||
+            type != HSA_DEVICE_TYPE_GPU ||
+            hsa_agent_get_info(agent, static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_DOMAIN),
+                               &domain) != HSA_STATUS_SUCCESS ||
+            hsa_agent_get_info(agent, static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_BDFID),
+                               &bdf) != HSA_STATUS_SUCCESS) {
+          return HSA_STATUS_SUCCESS;
+        }
+        if (domain != want.domain || ((bdf >> 8) & 0xffu) != want.bus ||
+            ((bdf >> 3) & 0x1fu) != want.device) {
+          return HSA_STATUS_SUCCESS;
+        }
+        want.agent = agent;
+        return HSA_STATUS_INFO_BREAK;
+      },
+      &lookup);
+  return lookup.agent;
+}
+
+// hipMemSetAccess for one device. On a runtime that refuses valid mappings (see
+// CcoRuntimeMayRefuseSetAccess) a refusal is answered with hsa_amd_vmem_set_access, the call
+// hipMemSetAccess itself makes once its check has passed.
+static hipError_t CcoMemSetAccess(void* va, size_t size, const hipMemAccessDesc& desc) {
+  const hipError_t err = hipMemSetAccess(va, size, &desc, 1);
+  if (err != hipErrorInvalidValue || desc.location.type != hipMemLocationTypeDevice ||
+      !CcoRuntimeMayRefuseSetAccess()) {
+    return err;
+  }
+
+  hsa_amd_memory_access_desc_t hsaDesc{};
+  hsaDesc.permissions = static_cast<hsa_access_permission_t>(desc.flags);
+  hsaDesc.agent_handle = CcoHsaAgentOfHipDevice(desc.location.id);
+  if (hsaDesc.agent_handle.handle == 0) {
+    MORI_SHMEM_WARN("hipMemSetAccess refused {} ({} bytes) and HIP device {} matches no HSA agent",
+                    va, size, desc.location.id);
+    return err;
+  }
+  const hsa_status_t status = hsa_amd_vmem_set_access(va, size, &hsaDesc, 1);
+  if (status != HSA_STATUS_SUCCESS) {
+    const char* text = nullptr;
+    (void)hsa_status_string(status, &text);
+    MORI_SHMEM_WARN("hipMemSetAccess refused {} ({} bytes) and hsa_amd_vmem_set_access failed: {}",
+                    va, size, text ? text : "unknown HSA error");
+    return err;
+  }
+  // The refusal left the runtime's last error set, which a framework call would later raise.
+  (void)hipGetLastError();
+  static std::once_flag warned;
+  std::call_once(warned, [] {
+    MORI_SHMEM_WARN(
+        "this HIP runtime refuses hipMemSetAccess on valid mappings (ROCm 7.0 - 7.2, "
+        "ROCm/rocm-systems#2451); cco grants the access through hsa_amd_vmem_set_access instead");
+  });
+  return hipSuccess;
+}
+
 int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
   if (outPtr == nullptr) {
     MORI_SHMEM_ERROR("ccoMemAlloc: outPtr is NULL");
@@ -1001,7 +1088,7 @@ int ccoMemAlloc(ccoComm* comm, size_t size, void** outPtr) {
   for (int retry = 0; retry < 5; retry++) {
     {
       vmmProcessLock vmmLock;
-      err = hipMemSetAccess(localVa, alignedSize, &accessDesc, 1);
+      err = CcoMemSetAccess(localVa, alignedSize, accessDesc);
     }
     if (err == hipSuccess) break;
     usleep(1000 * (1 << retry));
@@ -1153,7 +1240,7 @@ int ccoMemImport(ccoComm* comm, void* externalPtr, size_t size, void** outPtr) {
   for (int retry = 0; retry < 5; retry++) {
     {
       vmmProcessLock vmmLock;
-      err = hipMemSetAccess(localVa, alignedSize, &accessDesc, 1);
+      err = CcoMemSetAccess(localVa, alignedSize, accessDesc);
     }
     if (err == hipSuccess) break;
     usleep(1000 * (1 << retry));
@@ -1433,7 +1520,7 @@ int ccoWindowRegister(ccoComm* comm, void* ptr, size_t size, ccoWindow_t* outWin
       for (int retry = 0; retry < 5; retry++) {
         {
           vmmProcessLock vmmLock;
-          setErr = hipMemSetAccess(peerVa, alignedSize, &accessDesc, 1);
+          setErr = CcoMemSetAccess(peerVa, alignedSize, accessDesc);
         }
         if (setErr == hipSuccess) break;
         usleep(1000 * (1 << retry));
