@@ -429,13 +429,13 @@ requires_gpu = pytest.mark.skipif(torch.cuda.device_count() < 1, reason="needs a
 
 
 def _mxfp8_gemm_rel_l2(
-    n: int, k: int, m: int, pad: bool = False, quant: str = "mxfp8"
+    n: int, k: int, m: int, pad: bool = False, quant: str = "mxfp8", op=None
 ) -> float:
     """One standalone GEMM against an fp32 reference built from the same bytes."""
     from mori.ops.gemm_ar import Mxfp8GemmOp, preshuffle_a_scale, preshuffle_b
 
     g = torch.Generator(device="cuda").manual_seed(11)
-    op = Mxfp8GemmOp(n=n, k=k, quant=quant)
+    op = Mxfp8GemmOp(n=n, k=k, quant=quant) if op is None else op
     m_pad = op.padded_m(m) if pad else m
     a_bf16 = (torch.randn(m, k, generator=g, device="cuda") / 8).to(torch.bfloat16)
     a_in = op.pad_rows(a_bf16, m_pad) if m_pad != m else a_bf16
@@ -506,6 +506,18 @@ def test_standalone_mxfp8_raw_takes_any_m(m):
 
     assert Mxfp8GemmOp(n=5120, k=2048, quant="mxfp8_raw").padded_m(m) == m
     assert _mxfp8_gemm_rel_l2(5120, 2048, m, quant="mxfp8_raw") < FP8_FLOOR
+
+
+@pytest.mark.single_gpu
+@requires_gpu
+def test_standalone_mxfp8_gemm_reuses_its_launch_across_m():
+    """Every M of a tile runs the launch the first M pinned."""
+    from mori.ops.gemm_ar import Mxfp8GemmOp
+
+    op = Mxfp8GemmOp(n=5120, k=2048)
+    for m in (64, 192, 1024):
+        assert _mxfp8_gemm_rel_l2(5120, 2048, m, op=op) < FP8_FLOOR
+    assert list(op._launch) == [True] and op._launch[True].pinned
 
 
 @pytest.mark.single_gpu

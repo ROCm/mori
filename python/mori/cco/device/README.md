@@ -114,8 +114,9 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
     warp.
 
   See examples 03/06.
-- **SDMA** (intra-node copy engine): `sdma.put / get` (window + offset) and
-  `put_ptr / get_ptr` (resolved addresses) mirror `ccoSdma`'s, with its template
+- **SDMA** (intra-node copy engine): `sdma.put / get` (window + offset),
+  `put_ptr / get_ptr` (resolved addresses) and their 2D forms `put2d / get2d`
+  and `put2d_ptr / get2d_ptr` mirror `ccoSdma`'s, with its template
   arguments as compile-time keywords (`coop`, `local_signal`, `remote_signal`,
   `aggregate` + `commit`, `signal_per_copy`, `same_queue`). A signal bumps
   `signal_slot(<sender lsa rank>, qid)` -- ours for `local_signal`, the peer's
@@ -129,7 +130,7 @@ then install MORI and the example runtime deps:
 
 ```bash
 pip install .                          # builds + co-locates all libmori_*.so
-pip install mpi4py "flydsl==0.4.0"     # mpi4py: bootstrap; flydsl: the device bindings
+pip install mpi4py "flydsl==0.5.5"     # mpi4py: bootstrap; flydsl: the device bindings
 ```
 
 After `pip install .` no `PYTHONPATH` / `LD_LIBRARY_PATH` / `MORI_CCO_BC` is

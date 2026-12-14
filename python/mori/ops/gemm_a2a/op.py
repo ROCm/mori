@@ -55,9 +55,10 @@ import flydsl.expr as fx
 import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+from mori.cco.device.flydsl.launch import PinnedLaunch
 from mori.tensor_utils import from_gpu_ptr
 
-from ..gemm_ar.op import MIN_K, FP8_DTYPES, _flatten_mxfp8_a_scale, _PinnedLaunch
+from ..gemm_ar.op import MIN_K, FP8_DTYPES, _flatten_mxfp8_a_scale
 from .kernels_fused import BLOCK_K, compile_fused_gemm_a2a
 from .kernels_sdma import build_sdma_phases
 from .layout import (
@@ -304,8 +305,8 @@ class GemmA2AOp:
             cfg, self.rank, queues=self.sdma_queues, war_credit=self.war_credit
         )
         hit = _Plan(
-            gemm=_PinnedLaunch(gemm),
-            tail=_PinnedLaunch(phases["drain" if fused else "scatter"]),
+            gemm=PinnedLaunch(gemm),
+            tail=PinnedLaunch(phases["drain" if fused else "scatter"]),
             recv=from_gpu_ptr(
                 self.mem.ptr + cfg.recv_off,
                 (self.world_size * m, cfg.shard_n),

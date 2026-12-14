@@ -115,6 +115,13 @@ cco_sdma_quiet_queue = _binding("sdma_quiet_queue")
 # ccoSdma::putPtr / getPtr by coop tag; the last argument is SdmaFlags.
 SDMA_PUT_PTR = {s: _binding(f"sdma_put_ptr_{s}") for s in ("thread", "warp", "block")}
 SDMA_GET_PTR = {s: _binding(f"sdma_get_ptr_{s}") for s in ("thread", "warp", "block")}
+# ccoSdma::put2dPtr / get2dPtr by coop tag; the last argument is SdmaFlags.
+SDMA_PUT2D_PTR = {
+    s: _binding(f"sdma_put2d_ptr_{s}") for s in ("thread", "warp", "block")
+}
+SDMA_GET2D_PTR = {
+    s: _binding(f"sdma_get2d_ptr_{s}") for s in ("thread", "warp", "block")
+}
 cco_sdma_wait_signal = _binding("sdma_wait_signal")
 cco_sdma_put_ptr_rsig_thread = _binding("sdma_put_ptr_rsig_thread")
 cco_sdma_signal_slot = _binding("sdma_signal_slot")
