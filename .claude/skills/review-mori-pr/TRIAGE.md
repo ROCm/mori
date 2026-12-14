@@ -21,7 +21,8 @@ yourself.
 - `areas` — the modules touched, a few words: "UMBP routing, tests".
 - `effort` — `low`, `medium` or `high`, by the rules below.
 - `effort_reason` — one sentence naming the rule that decided the level. The
-  workflow prints the level in front of it, so do not repeat the level.
+  workflow prints the level as the comment's headline, right above it, so do not
+  repeat the level.
 - `risks` — up to five short bullets: what could go wrong in production and
   what limits it. Say what the PR does not touch when that is the reassuring
   part ("no wire-format or ABI change"). Say whether tests were added and
