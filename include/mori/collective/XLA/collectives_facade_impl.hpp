@@ -239,6 +239,59 @@ hipError_t CollectivesFacade::reduceScatterImpl(const void* input_v, void* outpu
   return hipGetLastError();
 }
 
+template <class T, class Op>
+hipError_t CollectivesFacade::reduceScatterBatchImpl(const RsBatch& calls, hipStream_t stream,
+                                                     int phase) {
+  using ComputeT = typename detail::ReduceComputeType<T>::type;
+  constexpr int NumVecs = 8;
+  constexpr int VecSize = VecBytes / sizeof(ComputeT);
+  constexpr int kThreads = 256;
+
+  // Counts become ComputeT packs (rounded up, as in reduceScatterImpl), and
+  // entry e's npes-1 staging slots get their own kDefAlign-aligned region.
+  RsBatch batch = calls;
+  size_t stagingEnd = 0, maxElemsC = 0;
+  for (int e = 0; e < batch.n; e++) {
+    auto& en = batch.p[e];
+    en.elems = (en.elems * sizeof(T) + sizeof(ComputeT) - 1) / sizeof(ComputeT);
+    en.stagingOfs = (stagingEnd + kDefAlign - 1) & ~(kDefAlign - 1);
+    stagingEnd = en.stagingOfs + (nPes_ - 1) * en.elems * sizeof(ComputeT);
+    maxElemsC = std::max(maxElemsC, en.elems);
+  }
+  if (stagingEnd > state_.stagingBytes) {
+    FACADE_PRINTF("ReduceScatter: batch of %d needs %zu staging bytes but only %zu are "
+                  "available; increase maxStagingBytes (batches are never split)",
+                  batch.n, stagingEnd, state_.stagingBytes);
+    for (int e = 0; e < batch.n; e++) {
+      const size_t shardBytes = batch.p[e].elems * sizeof(ComputeT);
+      FACADE_PRINTF("  entry %d: shard %zu bytes, staging %zu bytes at offset %zu", e,
+                    shardBytes, (nPes_ - 1) * shardBytes, batch.p[e].stagingOfs);
+    }
+    return hipErrorInvalidConfiguration;
+  }
+
+  const size_t totalVecs = maxElemsC / (VecSize * NumVecs);
+  int wantBlocks = static_cast<int>(std::max<size_t>(1, (totalVecs + kThreads - 1) / kThreads));
+  int blocks = std::min(wantBlocks, std::max(1, state_.MP_count));
+  if (state_.maxNBlocks > 0) blocks = std::min(blocks, state_.maxNBlocks);
+
+  auto* staging = reinterpret_cast<ComputeT*>(state_.staging);
+  if (phase == kAsyncStart) {
+    ReduceScatterBatchPushKernel<kAsyncStart, NumVecs, Op><<<1, 64, 0, stream>>>(
+        myPe_, nPes_, batch, state_.groupCtr, devComm_, state_.heapWin, staging, barrierCtr_,
+        arrived_);
+  } else if (phase == kAsyncDone) {
+    ReduceScatterBatchPushKernel<kAsyncDone, NumVecs, Op><<<blocks, kThreads, 0, stream>>>(
+        myPe_, nPes_, batch, state_.groupCtr, devComm_, state_.heapWin, staging, barrierCtr_,
+        arrived_);
+  } else {
+    ReduceScatterBatchPushKernel<kSync, NumVecs, Op><<<blocks, kThreads, 0, stream>>>(
+        myPe_, nPes_, batch, state_.groupCtr, devComm_, state_.heapWin, staging, barrierCtr_,
+        arrived_);
+  }
+  return hipGetLastError();
+}
+
 // MORI_ENABLE_ASYNC gates the async collective path: async is on by default and
 // MORI_ENABLE_ASYNC=0 forces every async collective to run synchronously.
 bool AsyncEnabled() {
@@ -255,11 +308,69 @@ hipError_t CollectivesFacade::RunReduceScatter(const void* input, void* output, 
                                                DataType dt, ReduceOpKind op, hipStream_t stream,
                                                bool isAsync) {
   isAsync = isAsync && AsyncEnabled();
-  if (isAsync && groupDepth_ > 0) {
-    return deferAsync([=](bool a) {
-      return RunReduceScatter(input, output, count, dt, op, stream, a);
-    });
+  if (groupDepth_ == 0) {
+    return runReduceScatter(input, output, count, dt, op, stream, isAsync);
   }
+
+  // Inside a group: collect into the batch, issued when the group flushes it.
+  // The pack check runs here so a bad call fails at its own call site.
+  hipError_t err = detail::DispatchReduceType(dt, [&](auto typeTag) -> hipError_t {
+    using T = decltype(typeTag);
+    constexpr size_t kPack = sizeof(typename detail::ReduceComputeType<T>::type) / sizeof(T);
+    if (count % kPack != 0) {
+      FACADE_PRINTF("ReduceScatter: count %zu must be a multiple of %zu for %zu-byte elements",
+                    count, kPack, sizeof(T));
+      return hipErrorInvalidValue;
+    }
+    return hipSuccess;
+  });
+  if (err != hipSuccess) return err;
+  RsGroup& g = rsGroup_;
+  if (g.batch.n > 0 && (g.stream != stream || g.isAsync != isAsync)) {
+    FACADE_PRINTF("ReduceScatter: grouped reduce-scatters disagree (async %d/%d, or stream)",
+                  g.isAsync, isAsync);
+    return hipErrorInvalidValue;
+  }
+  // The batched kernel is per type and op, so another dt/op starts a new batch.
+  if (g.batch.n == 0 || g.batch.n == RsBatch::Size || g.dt != dt || g.op != op) {
+    err = deferAsync([this](bool a) {
+      const RsGroup batch = std::exchange(rsGroup_, RsGroup{});
+      return launchReduceScatterBatch(batch, a && batch.isAsync);
+    });
+    if (err != hipSuccess) return err;
+    g.dt = dt;
+    g.op = op;
+    g.stream = stream;
+    g.isAsync = isAsync;
+  }
+  g.batch.p[g.batch.n++] = {.input = input, .output = output, .elems = count, .stagingOfs = 0};
+  return hipSuccess;
+}
+
+hipError_t CollectivesFacade::launchReduceScatterBatch(const RsGroup& g, bool isAsync) {
+  if (g.batch.n == 1) {
+    const auto& en = g.batch.p[0];
+    return runReduceScatter(en.input, en.output, en.elems, g.dt, g.op, g.stream, isAsync);
+  }
+  const int phase = isAsync ? kAsyncStart : kSync;
+  hipError_t err = detail::DispatchReduceType(g.dt, [&](auto typeTag) {
+    using T = decltype(typeTag);
+    return detail::DispatchReduceOp<T>(g.op, [&](auto reduceOp) {
+      return this->reduceScatterBatchImpl<T, decltype(reduceOp)>(g.batch, g.stream, phase);
+    });
+  });
+  if (isAsync && err == hipSuccess) {
+    pending_ = {AsyncOp::kReduceScatterBatch};
+    pending_.dt = g.dt;
+    pending_.reduceOp = g.op;
+    pending_.batch = g.batch;
+  }
+  return err;
+}
+
+hipError_t CollectivesFacade::runReduceScatter(const void* input, void* output, size_t count,
+                                               DataType dt, ReduceOpKind op, hipStream_t stream,
+                                               bool isAsync) {
   const int phase = isAsync ? kAsyncStart : kSync;
   auto go = [=](auto typeTag) {
     using T = decltype(typeTag);
@@ -505,6 +616,14 @@ hipError_t CollectivesFacade::AsyncDone(hipStream_t stream) {
         return detail::DispatchReduceOp<T>(p.reduceOp, [&](auto reduceOp) {
           return this->reduceScatterImpl<T, decltype(reduceOp)>(p.input, p.output, p.count,
                                                                 stream, kAsyncDone);
+        });
+      });
+    case AsyncOp::kReduceScatterBatch:
+      return detail::DispatchReduceType(p.dt, [&](auto typeTag) {
+        using T = decltype(typeTag);
+        return detail::DispatchReduceOp<T>(p.reduceOp, [&](auto reduceOp) {
+          return this->reduceScatterBatchImpl<T, decltype(reduceOp)>(p.batch, stream,
+                                                                     kAsyncDone);
         });
       });
   }
