@@ -237,8 +237,9 @@ def _kfd_sdma_queues():
             for q in os.listdir(qdir):
                 if open(f"{qdir}/{q}/gpuid").read().strip() != gpu_id:
                     continue
-                # KFD_QUEUE_TYPE_SDMA = 1, KFD_QUEUE_TYPE_SDMA_XGMI = 4
-                if open(f"{qdir}/{q}/type").read().strip() in ("1", "4"):
+                # A user queue is compute (0) or SDMA. SDMA_XGMI's number differs
+                # between amdgpu builds (4 or 3), so count every non-compute queue.
+                if open(f"{qdir}/{q}/type").read().strip() != "0":
                     found.add((p, q))
         except OSError:
             continue
