@@ -101,6 +101,11 @@ message RegisterClientResponse {
   bool supports_max_allocatable_bytes = 3;
   bool supports_logical_tiers = 4;
   bool supports_peer_driven_eviction = 5;
+  // BatchLookup honours lease_ms, and EvictKey's leased_ms is taken as a
+  // lease.  An older master does neither, so in the master eviction mode a
+  // client must not lease its local hits: the master would pick them, be
+  // refused, and pick them again every round.
+  bool supports_lookup_lease = 6;
 }
 
 message UnregisterClientRequest {
@@ -265,16 +270,22 @@ message BatchRouteGetResponse {
   repeated string   logical_tier = 5; // per key
 }
 
-// Read-only batched existence probe.  Unlike BatchRouteGet, this does
-// not bump RecordAccess / GrantLease on the index and emits no per-node
-// RouteGet counters — used by PoolClient::Exists / BatchExists for the
-// sglang probe path where the caller only wants to know "is the key
-// resident?" and is not about to RDMA-read it.
+// Batched existence probe, for PoolClient::BatchExists / BatchContains.
+// Unlike BatchRouteGet it records no access and emits no per-node RouteGet
+// counters: a lookup asks about more keys than the client reads.  With
+// lease_ms it is a lookup that also keeps the keys it finds from eviction
+// until the read that follows: the master leases them (its eviction rounds
+// and GetEvictionCandidates skip them) and asks each owner to lease its copy
+// (UMBPPeer.LeaseKeys), in the background.  A key looked up again is renewed
+// only once less than half its lease is left.
 message BatchLookupRequest {
   // Caller node_id; carried for parity with other RPCs (audit / future
   // tagging).  Server currently ignores it.
   string node_id = 1;
   repeated string keys = 2;
+  // How long to lease the found keys; 0 leases nothing (an older client).
+  // The master caps it at 10 minutes.
+  uint32 lease_ms = 3;
 }
 message BatchLookupResponse {
   // Parallel to BatchLookupRequest.keys; found[i] corresponds to keys[i].

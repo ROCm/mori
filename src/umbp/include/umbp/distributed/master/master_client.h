@@ -25,6 +25,7 @@
 #include <grpcpp/support/status.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -125,6 +126,15 @@ class MasterClient : public MetricSink {
   // counters — use this instead of BatchRouteGet when the caller only
   // wants to know "is the key resident?" and is not about to RDMA-read.
   grpc::Status BatchLookup(const std::vector<std::string>& keys, std::vector<bool>* out);
+  // The same probe as a lookup: the master leases the keys it finds for
+  // `lease` (no access recorded) and has their owners lease their copies.
+  // A zero `lease` is the plain probe.
+  grpc::Status BatchLookup(const std::vector<std::string>& keys, std::vector<bool>* out,
+                           std::chrono::milliseconds lease);
+  // The master takes lookup leases and EvictKey's lease feedback: it said so
+  // on registration (supports_lookup_lease).  False until registered, and
+  // for an older master.
+  bool SupportsLookupLease() const { return supports_lookup_lease_.load(); }
 
   // --- Peer-driven eviction ---
   // Ask the master to stop EvictKey rounds for this node; set before
@@ -265,6 +275,8 @@ class MasterClient : public MetricSink {
   bool peer_driven_requested_ = false;
   // Rewritten on re-registration (heartbeat thread), read by eviction.
   std::atomic<bool> supports_peer_driven_eviction_{false};
+  // Likewise rewritten on re-registration, read by lookups.
+  std::atomic<bool> supports_lookup_lease_{false};
   std::atomic<bool> local_read_reports_requested_{false};
   std::mutex local_reads_mutex_;
   std::unordered_set<std::string> local_reads_;

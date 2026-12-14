@@ -36,12 +36,20 @@
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/eviction_manager.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
+#include "umbp/distributed/master/lease_forwarder.h"
 #include "umbp/distributed/master/master_metadata_store.h"
 #include "umbp/distributed/routing/route_get_strategy.h"
 #include "umbp/distributed/routing/route_put_strategy.h"
 #include "umbp/distributed/routing/router.h"
 
 namespace mori::umbp {
+
+// Whether a master takes lookup leases, and advertises supports_lookup_lease:
+// configured to (advertise_lookup_lease), and on a store that keeps them
+// (IMasterMetadataStore::SupportsLookupLease, the in-memory one).  A master on
+// another store must not advertise them, or its master-mode nodes would lease
+// keys locally that it then picks every round.
+bool MasterTakesLookupLeases(const ClientRegistryConfig& config, const IMasterMetadataStore& store);
 
 class MasterServer {
  public:
@@ -84,6 +92,10 @@ class MasterServer {
   // header sees only the EvictKeyDispatcher base.  Must outlive
   // eviction_manager_, which holds a non-owning pointer to it.
   std::unique_ptr<EvictKeyDispatcher> peer_stub_pool_;
+
+  // Sends a lookup's lease on to the keys' owners (LeaseKeys) in the
+  // background, through peer_stub_pool_.
+  std::unique_ptr<LeaseForwarder> lease_forwarder_;
 
   std::unique_ptr<EvictionManager> eviction_manager_;
 

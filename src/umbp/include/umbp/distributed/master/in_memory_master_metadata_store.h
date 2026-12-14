@@ -115,6 +115,12 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
   void RecordLocalReads(const std::vector<std::string>& keys,
                         std::chrono::system_clock::time_point now) override;
   std::vector<bool> BatchExistsBlock(const std::vector<std::string>& keys) const override;
+  bool SupportsLookupLease() const override { return true; }
+  std::vector<LookupLease> BatchLookupBlockAndLease(
+      const std::vector<std::string>& keys, std::chrono::system_clock::time_point now,
+      std::chrono::system_clock::duration lease_duration) override;
+  void ExtendLeases(const std::vector<std::pair<std::string, std::chrono::milliseconds>>& leases,
+                    std::chrono::system_clock::time_point now) override;
   std::map<NodeTierKey, std::vector<EvictionCandidate>> EnumerateEvictionCandidates(
       const std::vector<NodeTierKey>& buckets, EvictionOrder order, size_t max_per_bucket,
       std::chrono::system_clock::time_point now) const override;
@@ -147,13 +153,39 @@ class InMemoryMasterMetadataStore : public IMasterMetadataStore {
     BlockMetrics metrics;
 
     std::atomic<int64_t> lease_expiry_rep{0};
+    // The lookup lease alone (also folded into lease_expiry_rep), for the
+    // renewal decision; see BatchLookupBlockAndLease.
+    std::atomic<int64_t> lookup_lease_rep{0};
     std::atomic<int64_t> last_accessed_rep{0};
     std::atomic<uint64_t> atomic_access_count{0};
 
+    // Leased until at least now + duration.  Never shortens a lease already
+    // running longer: a RouteGet's 2 s must not cut short a lookup's lease
+    // another client still reads under, and both race under the shard's
+    // shared lock, hence the CAS.
     void GrantLease(std::chrono::system_clock::time_point now,
                     std::chrono::system_clock::duration duration) {
-      auto expiry = now + duration;
-      lease_expiry_rep.store(expiry.time_since_epoch().count(), std::memory_order_release);
+      const int64_t expiry = (now + duration).time_since_epoch().count();
+      int64_t current = lease_expiry_rep.load(std::memory_order_acquire);
+      while (current < expiry &&
+             !lease_expiry_rep.compare_exchange_weak(current, expiry, std::memory_order_acq_rel)) {
+      }
+    }
+
+    // A lookup's lease: renewed to now + duration only if less than half of
+    // `duration` is left of the last one.  Returns whether it was.
+    bool RenewLookupLease(std::chrono::system_clock::time_point now,
+                          std::chrono::system_clock::duration duration) {
+      const int64_t due = (now + duration / 2).time_since_epoch().count();
+      const int64_t expiry = (now + duration).time_since_epoch().count();
+      int64_t current = lookup_lease_rep.load(std::memory_order_acquire);
+      while (current < due) {
+        if (lookup_lease_rep.compare_exchange_weak(current, expiry, std::memory_order_acq_rel)) {
+          GrantLease(now, duration);
+          return true;
+        }
+      }
+      return false;  // fresh enough, or another lookup just renewed it
     }
 
     bool IsLeased(std::chrono::system_clock::time_point now) const {

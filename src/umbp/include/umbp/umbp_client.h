@@ -127,8 +127,9 @@ class IUMBPClient {
                                            const std::vector<std::vector<size_t>>& dst_offsets) = 0;
 
   /// A lookup, for keys the caller means to read: whether each exists anywhere
-  /// in the pool.  This node leases the keys it holds for UMBP_LOOKUP_LEASE_MS
-  /// so the read that follows still finds them (see runtime-env-vars.md).
+  /// in the pool.  The keys found are leased for UMBP_LOOKUP_LEASE_MS so the
+  /// read that follows still finds them: on this node, and for keys held
+  /// elsewhere at the master and on their owners (see runtime-env-vars.md).
   virtual std::vector<bool> BatchExists(const std::vector<std::string>& keys) const = 0;
 
   /// The same answer as BatchExists, but changes nothing: no lease, no

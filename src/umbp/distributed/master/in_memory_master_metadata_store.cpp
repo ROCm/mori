@@ -600,6 +600,56 @@ std::vector<bool> InMemoryMasterMetadataStore::BatchExistsBlock(
   return results;
 }
 
+std::vector<IMasterMetadataStore::LookupLease>
+InMemoryMasterMetadataStore::BatchLookupBlockAndLease(
+    const std::vector<std::string>& keys, std::chrono::system_clock::time_point now,
+    std::chrono::system_clock::duration lease_duration) {
+  std::vector<LookupLease> out(keys.size());
+  if (keys.empty()) return out;
+  // The lease is atomic, so the shard's shared lock is enough, as for RouteGet.
+  std::vector<std::vector<size_t>> idx_by_shard(num_shards_);
+  for (size_t i = 0; i < keys.size(); ++i) idx_by_shard[shard_index(keys[i])].push_back(i);
+  for (size_t si = 0; si < num_shards_; ++si) {
+    if (idx_by_shard[si].empty()) continue;
+    auto& sh = shard_at(si);
+    std::shared_lock lock(sh.mutex);
+    for (size_t i : idx_by_shard[si]) {
+      auto it = sh.entries.find(keys[i]);
+      if (it == sh.entries.end() || it->second.locations.empty()) continue;
+      out[i].found = true;
+      out[i].renewed = it->second.RenewLookupLease(now, lease_duration);
+      if (!out[i].renewed) continue;
+      for (const auto& loc : it->second.locations) {
+        // A key on two media of one node is one owner.
+        if (std::find(out[i].owners.begin(), out[i].owners.end(), loc.node_id) ==
+            out[i].owners.end()) {
+          out[i].owners.push_back(loc.node_id);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+void InMemoryMasterMetadataStore::ExtendLeases(
+    const std::vector<std::pair<std::string, std::chrono::milliseconds>>& leases,
+    std::chrono::system_clock::time_point now) {
+  if (leases.empty()) return;
+  std::vector<std::vector<size_t>> idx_by_shard(num_shards_);
+  for (size_t i = 0; i < leases.size(); ++i) {
+    idx_by_shard[shard_index(leases[i].first)].push_back(i);
+  }
+  for (size_t si = 0; si < num_shards_; ++si) {
+    if (idx_by_shard[si].empty()) continue;
+    auto& sh = shard_at(si);
+    std::shared_lock lock(sh.mutex);
+    for (size_t i : idx_by_shard[si]) {
+      auto it = sh.entries.find(leases[i].first);
+      if (it != sh.entries.end()) it->second.GrantLease(now, leases[i].second);
+    }
+  }
+}
+
 std::map<NodeTierKey, std::vector<EvictionCandidate>>
 InMemoryMasterMetadataStore::EnumerateEvictionCandidates(
     const std::vector<NodeTierKey>& buckets, EvictionOrder order, size_t max_per_bucket,

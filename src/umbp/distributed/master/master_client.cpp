@@ -220,6 +220,7 @@ grpc::Status MasterClient::RegisterSelf(
   supports_max_allocatable_capacity_ = resp.supports_max_allocatable_bytes();
   supports_logical_tiers_ = resp.supports_logical_tiers();
   supports_peer_driven_eviction_ = resp.supports_peer_driven_eviction();
+  supports_lookup_lease_ = resp.supports_lookup_lease();
   aggregate_backend_capacities_ =
       aggregate_backend_capacities_requested_ && supports_max_allocatable_capacity_;
   {
@@ -427,6 +428,11 @@ grpc::Status MasterClient::BatchRouteGet(const std::vector<std::string>& keys,
 
 grpc::Status MasterClient::BatchLookup(const std::vector<std::string>& keys,
                                        std::vector<bool>* out) {
+  return BatchLookup(keys, out, std::chrono::milliseconds(0));
+}
+
+grpc::Status MasterClient::BatchLookup(const std::vector<std::string>& keys, std::vector<bool>* out,
+                                       std::chrono::milliseconds lease) {
   ScopedRpcTimer _rpc_timer(this, "BatchLookup");
   if (out == nullptr) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "out is null");
@@ -436,6 +442,11 @@ grpc::Status MasterClient::BatchLookup(const std::vector<std::string>& keys,
   ::umbp::BatchLookupRequest req;
   req.set_node_id(config_.node_id);
   for (const auto& k : keys) req.add_keys(k);
+  if (lease.count() > 0) {
+    // The master caps it far lower; this only keeps the cast in range.
+    req.set_lease_ms(static_cast<uint32_t>(
+        std::min<int64_t>(lease.count(), std::numeric_limits<uint32_t>::max())));
+  }
 
   ::umbp::BatchLookupResponse resp;
   grpc::ClientContext ctx;
@@ -810,6 +821,7 @@ bool MasterClient::SendDeltaHeartbeatLocked(const std::map<TierType, TierCapacit
           re_status.ok() && re_resp.supports_max_allocatable_bytes();
       supports_logical_tiers_ = re_status.ok() && re_resp.supports_logical_tiers();
       supports_peer_driven_eviction_ = re_status.ok() && re_resp.supports_peer_driven_eviction();
+      supports_lookup_lease_ = re_status.ok() && re_resp.supports_lookup_lease();
       aggregate_backend_capacities_ =
           aggregate_backend_capacities_requested_ && supports_max_allocatable_capacity_;
       registered_ = true;
