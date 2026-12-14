@@ -95,7 +95,10 @@ every scenario on the streamed combine; add
 MORI_JIT_EXTRA_FLAGS=-DMORI_V2SDMA_LMIN=1 so even the small shapes stream in
 several chunks. MORI_V2_SDMA_COMBINE=pair runs every scenario on the pair;
 MORI_V2_SDMA_STREAM_BLOCKS and MORI_V2_SDMA_RECV_BLOCKS ("tokens:blocks,...")
-set the streamed combine's and the pair receive's grids, and
+set the streamed combine's and the pair receive's grids (with
+MORI_V2_SDMA_COMBINE=pair, MORI_V2_SDMA_RECV_BLOCKS=0:8 gives the larger rounds
+of four of the six shapes more token slices than receive waves, so they take
+the slice-width search), and
 -DMORI_V2SDMA_COOP_MIN=1 puts every dispatch of more than one block of tokens
 (256) on the blocks' shared count.
 

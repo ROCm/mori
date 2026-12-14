@@ -86,6 +86,9 @@
 #ifndef MORI_V2SDMA_SMALL_ROWS
 #define MORI_V2SDMA_SMALL_ROWS 8  // small dispatch: at most this many rows to a peer go as one post
 #endif
+#ifndef MORI_V2SDMA_RECV_ITEM
+#define MORI_V2SDMA_RECV_ITEM 512  // pair receive: an item's fixed cost, in bytes of a row (0: off)
+#endif
 #ifndef MORI_V2SDMA_COMBINE_COMPACT
 #define MORI_V2SDMA_COMBINE_COMPACT 1  // reduce over at most worldSize rows when topk is larger
 #endif
@@ -1287,6 +1290,25 @@ __device__ void EpV2SdmaCombineRecvImpl(EpDispatchCombineArgs args,
   int dimPerWarp = (dim + perItem - 1) / perItem;
   dimPerWarp = (dimPerWarp + kGran - 1) / kGran * kGran;
   perItem = (dim + dimPerWarp - 1) / dimPerWarp;
+#if MORI_V2SDMA_RECV_ITEM > 0
+  // More items than warps: the slice width whose busiest warp does the least, an item costing
+  // its bytes plus MORI_V2SDMA_RECV_ITEM.
+  if (static_cast<int64_t>(tokens) * perItem > globalWarpNum) {
+    constexpr int kStep = kGran * static_cast<int>(sizeof(T));  // one 16 B x 64-lane step
+    const int chunks = (dim + kGran - 1) / kGran;
+    int64_t best = -1;
+    for (int c = chunks; c >= 1; --c) {
+      const int p = (chunks + c - 1) / c;
+      const int rounds = (tokens * p + globalWarpNum - 1) / globalWarpNum;
+      const int64_t cost = static_cast<int64_t>(rounds) * (c * kStep + MORI_V2SDMA_RECV_ITEM);
+      if (best < 0 || cost < best) {
+        best = cost;
+        perItem = p;
+        dimPerWarp = c * kGran;
+      }
+    }
+  }
+#endif
   const int items = tokens > 0 ? tokens * perItem : 0;
   if (blockId != 0 && blockId * warpNum >= items) return;
 
@@ -1484,7 +1506,7 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
       if (laneId == 0) sq.publish();
     }
   }
-  // The pair receive's item split; self rows are read in place.
+  // Items: the pair receive's first split capped at SPLIT elements; self rows are read in place.
   const int tokens = args.curRankNumToken;
   const int dim = static_cast<int>(hiddenDim);
   constexpr int kGran = static_cast<int>(v2sdma::CombineGranularity<T>());
