@@ -21,6 +21,7 @@
 
 ## News
 
+- **[2026/11]** 🔥 MoRI UMBP runs the agentic KV cache on NVMe alongside vLLM on AMD Instinct™ MI355X, staying within 1% of a DRAM-backed pool on Kimi-K3 AgentX traces at a lower cost ([blog](https://vllm.ai/blog/2026-11-23-skip-the-dram-tier)).
 - **[2026/10]** 🔥 MoRI UMBP Empowers AMD Instinct™ MI355X GPU to Demonstrate Token-per-Dollar TCO Leadership on the Public AgentX Leaderboard ([blog](https://www.amd.com/en/developer/resources/technical-articles/2026/mori-umbp-empowers-amd-instinct-gpus.html)).
 - **[2026/07]** 🔥 MORI powers Kimi's agentic AI serving solution with UMBP, co-designed by AMD and Moonshot AI for AMD Instinct™ GPUs ([blog](https://www.amd.com/en/developer/resources/technical-articles/2026/rebuilding-agentic-ai-for-amd-gpu.html)).
 - **[2026/05]** 🔥 MORI powers SGLang on AMD Instinct™ MI355X achieves competitive TCO for large-scale DeepSeek disaggregated inference ([blog](https://www.lmsys.org/blog/2026-05-28-mori/)).
