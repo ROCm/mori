@@ -34,7 +34,10 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1246,6 +1249,41 @@ TEST(StandaloneShmIpcTest, BatchRemoveDropsTheKeysTheServerHolds) {
   server_thread.join();
   unlink(grpc_path.c_str());
   unlink(fd_path.c_str());
+}
+
+// An auto-started server gets the verify_crc of the config that started it.
+// Before, verify_crc set in code reached only the client: the server used the
+// environment or the default.  The "server" here is a script that writes its
+// environment and exits.
+TEST(StandaloneShmIpcTest, AnAutoStartedServerGetsVerifyCrc) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("umbp_autostart_env_" + std::to_string(getpid()));
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const auto script = dir / "server.sh";
+  const auto dump = dir / "env.txt";
+  std::ofstream(script) << "#!/bin/sh\nenv > '" << dump.string() << ".tmp' && mv '"
+                        << dump.string() << ".tmp' '" << dump.string() << "'\n";
+  std::filesystem::permissions(script, std::filesystem::perms::owner_all);
+  ASSERT_EQ(setenv("UMBP_STANDALONE_BIN", script.c_str(), 1), 0);
+
+  UMBPConfig config;
+  config.ssd.verify_crc = false;  // not the default, so only the export can give it
+  UMBPStandaloneProcessConfig sp;
+  sp.address = "unix://" + (dir / "server.sock").string();
+  sp.auto_start = true;
+  sp.startup_timeout_ms = 500;
+  config.standalone_process = sp;
+  EXPECT_THROW(CreateUMBPClient(config), std::runtime_error) << "the script serves nothing";
+  unsetenv("UMBP_STANDALONE_BIN");
+
+  for (int i = 0; i < 100 && !std::filesystem::exists(dump); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  std::stringstream env;
+  env << "\n" << std::ifstream(dump).rdbuf();  // each line now starts after a '\n'
+  EXPECT_NE(env.str().find("\nUMBP_SSD_VERIFY_CRC=0\n"), std::string::npos) << env.str();
+  std::filesystem::remove_all(dir);
 }
 
 }  // namespace
