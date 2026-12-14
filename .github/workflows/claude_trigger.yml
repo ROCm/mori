@@ -1,25 +1,35 @@
 name: Claude Review Trigger
 
-# Request a Claude review of a PR: comment "/claude-review" on the PR, or add
-# the "claude-review" label. Either way this dispatches claude_auto_review.yml.
+# Starts a Claude review of a PR by dispatching claude_auto_review.yml:
+#   - automatically, when a PR from a branch of this repository is opened or
+#     marked ready for review (drafts are skipped), if the repository variable
+#     CLAUDE_AUTO_REVIEW is "true". The variable is the switch: every review
+#     spends LLM gateway quota, so it can be turned off without a commit.
+#   - on request, when someone with write access comments "/claude-review" on
+#     the PR or adds the "claude-review" label. A re-review after new pushes is
+#     requested this way; a push alone does not start one.
 #
-# The review does not run on these events directly. claude-code-action gets
-# its claude[bot] token by exchanging the job's GitHub OIDC token, and the
-# exchange rejects the subject that PR events carry (repo:ROCm/mori:pull_request)
-# but accepts the ref-based subject of a repository_dispatch run. The review
-# has to post as claude[bot], because update-pr-review finds the earlier review
-# threads by that login. A GITHUB_TOKEN may send repository_dispatch, and that
-# event starts workflows even when GITHUB_TOKEN sent it.
+# The review does not run on these events directly, for two reasons. A
+# repository_dispatch run always takes the workflow and the review skills from
+# the default branch, so a PR cannot change how it is reviewed or what the job
+# holding the gateway secrets runs. And if the review moves to the claude[bot]
+# identity (see github_token in claude_auto_review.yml), the OIDC exchange that
+# yields that token rejects the subject PR events carry
+# (repo:ROCm/mori:pull_request) but accepts a repository_dispatch run's. A
+# GITHUB_TOKEN may send repository_dispatch, and that event starts workflows
+# even when GITHUB_TOKEN sent it.
 #
-# Fork PRs: use the comment. A label event on a fork PR gets a read-only
-# GITHUB_TOKEN, which cannot send the dispatch, so the label path skips them.
+# Fork PRs: a maintainer comments "/claude-review" after looking at the PR.
+# They are not reviewed automatically and the label does not work for them: a
+# fork PR's events get a read-only GITHUB_TOKEN, which cannot send the dispatch,
+# and nobody with write access has looked at the PR's content yet.
 # (pull_request_target would have a write token, but GitHub's default policy
 # blocks it in public repositories from 2026-12-02.)
 on:
   issue_comment:
     types: [created]
   pull_request:
-    types: [labeled]
+    types: [labeled, opened, ready_for_review]
 
 permissions:
   contents: write  # repository_dispatch
@@ -31,8 +41,11 @@ jobs:
     if: |
       (github.event_name == 'issue_comment' && github.event.issue.pull_request != null &&
        startsWith(github.event.comment.body, '/claude-review')) ||
-      (github.event_name == 'pull_request' && github.event.label.name == 'claude-review' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       ((github.event.action == 'labeled' && github.event.label.name == 'claude-review') ||
+        (github.event.action != 'labeled' && !github.event.pull_request.draft &&
+         vars.CLAUDE_AUTO_REVIEW == 'true')))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/github-script@v7
@@ -40,6 +53,8 @@ jobs:
           script: |
             const { owner, repo } = context.repo;
             const number = context.issue.number;
+            // opened / ready_for_review: nobody asked, so say nothing on a skip.
+            const requested = context.eventName === 'issue_comment' || context.payload.action === 'labeled';
             const reply = (body) =>
               github.rest.issues.createComment({ owner, repo, issue_number: number, body })
                 .catch((e) => core.warning(`could not comment: ${e.message}`));
@@ -62,6 +77,10 @@ jobs:
                 owner, repo, username: context.actor }));
             } catch (e) {}
             if (!['admin', 'maintain', 'write'].includes(permission)) {
+              if (!requested) {
+                core.info(`no automatic review: ${context.actor} has ${permission} access`);
+                return;
+              }
               await dropLabel();
               await reply(`A Claude review needs write access to ${owner}/${repo}; @${context.actor} has \`${permission}\`.`);
               return;

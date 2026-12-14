@@ -36,7 +36,9 @@ gh api --paginate "repos/$REPO/pulls/$ARGUMENTS/comments" | jq -s 'add // []' > 
 From the JSON, build the following picture:
 
 **Claude root comments** — entries where all of these are true:
-- `user.login == "claude[bot]"`
+- `user.login` is `"github-actions[bot]"` or `"claude[bot]"` (the review posts as
+  the first with the workflow token, as the second once the Claude GitHub App is
+  installed)
 - `in_reply_to_id` is null (i.e. they are thread roots, not replies)
 
 These represent issues flagged in previous Claude reviews.
@@ -45,7 +47,7 @@ These represent issues flagged in previous Claude reviews.
 Group replies under the root comment they belong to (follow `in_reply_to_id` chains to the root).
 
 **Human replies to Claude** — within a Claude-rooted thread, any reply where
-`user.login != "claude[bot]"`. These are the developer's responses.
+`user.login` is neither of those two logins. These are the developer's responses.
 
 For each Claude root comment, record:
 - `id` — used for reactions and replies

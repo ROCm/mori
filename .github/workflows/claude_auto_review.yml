@@ -21,23 +21,42 @@ concurrency:
 jobs:
   claude-review:
     # The LLM gateway behind ANTHROPIC_BASE_URL resolves only on the internal
-    # network, so GitHub-hosted runners cannot reach it. build-only-mori is a
-    # CPU-only pool like ROCm/xla's build-only-xla.
-    runs-on: build-only-mori
+    # network, so GitHub-hosted runners cannot reach it. claude-runner is a
+    # CPU-only self-hosted runner registered on this repository.
+    runs-on: [self-hosted, claude-runner]
+    # The review posts with this job's GITHUB_TOKEN (see github_token below), so
+    # no id-token permission: nothing here exchanges an OIDC token.
     permissions:
       contents: read
       pull-requests: write
-      id-token: write  # Required by claude-code-action for OIDC auth.
     steps:
       # Without git, actions/checkout falls back to a tarball with no .git; the
       # setup-bun step inside claude-code-action extracts with unzip; the review
       # itself runs gh and jq. Name what is missing instead of failing later.
-      - name: Check runner tools
+      # The same step names an unset secret and an unreachable gateway: either
+      # one otherwise shows up minutes later as an opaque API error in the review.
+      - name: Check runner tools, secrets and gateway
+        env:
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          LLM_GATEWAY_KEY: ${{ secrets.LLM_GATEWAY_KEY }}
+          USER_NTID: ${{ secrets.USER_NTID }}
         run: |
           missing=""
           for t in git gh jq curl unzip; do command -v "$t" >/dev/null || missing="$missing $t"; done
           if [ -n "$missing" ]; then
             echo "::error::runner $RUNNER_NAME is missing:$missing"
+            exit 1
+          fi
+          unset_secrets=""
+          for s in ANTHROPIC_BASE_URL LLM_GATEWAY_KEY USER_NTID; do [ -n "${!s}" ] || unset_secrets="$unset_secrets $s"; done
+          if [ -n "$unset_secrets" ]; then
+            echo "::error::repository secrets not set:$unset_secrets"
+            exit 1
+          fi
+          # Any HTTP status means the gateway answered; only a connection
+          # failure (DNS, routing, TLS) fails here.
+          if ! curl -sS -o /dev/null --max-time 20 "$ANTHROPIC_BASE_URL"; then
+            echo "::error::runner $RUNNER_NAME cannot reach the LLM gateway (ANTHROPIC_BASE_URL)"
             exit 1
           fi
 
@@ -48,12 +67,16 @@ jobs:
         with:
           ref: refs/pull/${{ github.event.client_payload.pull_number || inputs.pr_number }}/head
 
-      # The PR branch may not have the .claude/ directory (skills, settings) since it
-      # only lives on the default branch. Overlay it so Claude Code can find the skill.
-      - name: Fetch .claude config from default branch
+      # Take .claude/ (the review skills) from the commit this workflow runs
+      # from, never from the PR: the PR branch may predate the skills, and a PR
+      # must not be able to rewrite the instructions it is reviewed with. Under
+      # repository_dispatch that commit is the default branch's head; under a
+      # workflow_dispatch from another ref it is that ref, which is how a change
+      # to the skills is tried before it merges.
+      - name: Take .claude config from the workflow's commit
         run: |
-          git fetch origin ${{ github.event.repository.default_branch }}
-          git restore --source=origin/${{ github.event.repository.default_branch }} --worktree -- .claude
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git restore --source=FETCH_HEAD --worktree -- .claude
           find .claude -type f | sort
 
       # claude-code-action auto-configures the GitHub inline comment MCP server only
@@ -112,6 +135,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           anthropic_api_key: "sk-ant-dummy-gateway-key"
+          # Post with this job's token, so the comments come from
+          # github-actions[bot]. Without this input the action exchanges an OIDC
+          # token for a claude[bot] token, which needs the Claude GitHub App
+          # installed on the repository; it is not. To move to claude[bot] once
+          # it is: remove this input and add `id-token: write` above. Earlier
+          # threads stay findable, since the review looks for both logins.
+          github_token: ${{ secrets.GITHUB_TOKEN }}
           # When triggered via repository_dispatch, the actor is github-actions[bot],
           # not a human. Without this, claude-code-action rejects the run.
           allowed_bots: "github-actions[bot]"
@@ -126,7 +156,7 @@ jobs:
             ## Step 1 — Check for previous Claude review comments
             Run this command to determine whether previous Claude inline comments exist on this PR:
             ```
-            gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.client_payload.pull_number || inputs.pr_number }}/comments" | jq -s 'add // [] | [.[] | select(.user.login == "claude[bot]" and .in_reply_to_id == null)] | length'
+            gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.client_payload.pull_number || inputs.pr_number }}/comments" | jq -s 'add // [] | [.[] | select((.user.login == "github-actions[bot]" or .user.login == "claude[bot]") and .in_reply_to_id == null)] | length'
             ```
 
             ## Step 2 — Fresh Review
