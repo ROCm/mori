@@ -433,3 +433,13 @@ pre-commit run --all-files
 ```
 
 Pre-commit automatically checks code formatting, linting, license headers, and other quality checks on commit. To skip checks when necessary: `git commit --no-verify`
+
+### Code Review
+
+Every pull request is reviewed by Claude first and by a maintainer second. Please settle Claude's findings before you ask a maintainer to look.
+
+1. **Claude reviews the PR.** For a PR from a branch of this repository, the review starts by itself when the PR is opened or marked ready for review. Draft PRs are not reviewed. For a PR from a fork, a maintainer starts the review with a `/claude-review` comment after a first look.
+2. **Read what it posts.** Findings arrive as inline comments on the lines concerned. One comment at the top of the PR summarizes the change, lists the risks and where to look first, and suggests how much human review the PR needs; the PR gets the matching `review-effort-low`, `-medium` or `-high` label.
+3. **Resolve every finding.** Either push a fix, or reply in the thread to say why the finding does not apply, and then resolve the thread. Claude reads the code without building or running it and can be wrong, so a reasoned reply is a fine answer.
+4. **Ask for a re-review after you push.** A push alone does not start one. Comment `/claude-review` on the PR (this needs write access; from a fork, ask a maintainer). The re-review closes the threads you fixed and reports only what is new.
+5. **Request a maintainer's review** once no finding is left open. Claude's review is advisory: a maintainer still approves the PR.
