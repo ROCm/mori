@@ -100,16 +100,18 @@ jobs:
       - name: Build and install mori
         run: $CT exec $CONTAINER pip install .
 
-      # Host-only, no GPU: the SDMA doorbell rule and PCI topology / NIC BDF parsing.
-      - name: SDMA doorbell rule and PCI topology tests
+      # Host-only, no GPU: the SDMA doorbell rule anvil uses to pick odd engines, PCI
+      # topology / NIC BDF parsing, and cco's LSA-team grouping rule.
+      - name: Host-only rule tests
         run: |
           $CT exec $CONTAINER bash -c "
             set -e
             cd $GITHUB_WORKSPACE
             cmake -B build_host -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF
-            cmake --build build_host -j --target test_sdma_doorbell test_topology_pci
+            cmake --build build_host -j --target test_sdma_doorbell test_topology_pci test_cco_lsa_grouping
             timeout 60 ./build_host/tests/cpp/test_sdma_doorbell
             timeout 60 ./build_host/tests/cpp/test_topology_pci
+            timeout 60 ./build_host/tests/cpp/test_cco_lsa_grouping
           "
 
       # BUILD_CCO_SDMA is ON by default, so without this nothing builds the
