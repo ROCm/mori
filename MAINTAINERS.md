@@ -14,13 +14,6 @@ Both core maintainers are lead core maintainers.
 Core maintainers own each path that no module below claims. Examples are `docs`,
 `README.md`, `src/pybind`, `src/application`, `src/jit`, and the profiler code.
 
-`CODEOWNERS` lists both core maintainers on every folder, with two exceptions:
-
-- [@jhchouuu](https://github.com/jhchouuu) is not on the folders of MORI-IO, MORI-UMBP
-  and MORI-CCL.
-- [@TianDi101](https://github.com/TianDi101) is not on the folders of MORI-EP, and not
-  on the shared folder `python/mori/ops` (see below).
-
 ## Module maintainers
 
 The modules are the components that [README.md](README.md) lists. A module owns
@@ -54,15 +47,16 @@ Committers have write access and merge rights. This list has every core maintain
 and every module maintainer, sorted by GitHub handle. It does not replace the
 tables above, and it does not replace `CODEOWNERS`: the three complement each other.
 
-- [@isytwu](https://github.com/isytwu): MORI-IO, MORI-UMBP
+- [@TianDi101](https://github.com/TianDi101): Core maintainer (lead)
 - [@jhchouuu](https://github.com/jhchouuu): Core maintainer (lead)
-- [@kawhil-amd](https://github.com/kawhil-amd): MORI-EP, MORI-CCO and MORI-FUSED
+- [@isytwu](https://github.com/isytwu): MORI-IO, MORI-UMBP
 - [@maning00](https://github.com/maning00): MORI-IO, MORI-UMBP
 - [@QizhouZhang97](https://github.com/QizhouZhang97): Build, CI and tools; MORI-SHMEM; MORI-EP
-- [@TianDi101](https://github.com/TianDi101): Core maintainer (lead)
 - [@wuyl1](https://github.com/wuyl1): MORI-UMBP, MORI-CCL
 - [@yangyuhuiling](https://github.com/yangyuhuiling): MORI-CCO and MORI-FUSED
 - [@zhangfei829](https://github.com/zhangfei829): MORI-EP, MORI-CCL
+- [@kawhil-amd](https://github.com/kawhil-amd): MORI-EP, MORI-CCO and MORI-FUSED
+
 
 ## Responsibilities
 
