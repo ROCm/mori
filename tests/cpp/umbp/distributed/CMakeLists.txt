@@ -400,6 +400,16 @@ set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
                        ENVIRONMENT
                          "MORI_IO_QP_MAX_SEND_WR=1024;MORI_IO_QP_MAX_CQE=4096")
 
+# --------------------------------------------------------------------------
+# Benchmark (manual; built but NOT registered with add_test).
+# --------------------------------------------------------------------------
+
+# PoolRules bench: what a weighted eviction pass (ApplyWeights) and a read
+# (OnAccess) cost, by the keys of the class on the medium and off it.  Pure
+# logic (umbp_common only); standalone executable, not a CTest target.
+add_executable(bench_umbp_pool_rules bench_pool_rules.cpp)
+target_link_libraries(bench_umbp_pool_rules PRIVATE umbp_common)
+
 # ===========================================================================
 # Metadata-store / external-KV / SSD-tier suite (migrated from src/umbp/tests).
 # These link umbp_common (pure logic). Each binary is registered as a single

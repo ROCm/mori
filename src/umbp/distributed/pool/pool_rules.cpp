@@ -25,6 +25,7 @@
 #include <google/protobuf/util/json_util.h>
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -189,7 +190,11 @@ std::string PoolRuleTableJson(const PoolRuleTable& table) {
   return StructJson(root);
 }
 
-PoolRules::PoolRules() : clock_(SteadyNowNs) {}
+PoolRules::PoolRules()
+    : started_unix_s_(std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count()),
+      clock_(SteadyNowNs) {}
 
 void PoolRules::SetClockForTest(Clock clock) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -214,6 +219,45 @@ uint32_t PoolRules::PoolIndexLocked(const std::string& pool) {
 
 PoolRules::Class& PoolRules::ClassOfLocked(const Record& record) {
   return pools_[record.pool].classes[record.tag];
+}
+
+void PoolRules::UnlinkLocked(Class* cls, Record* record) {
+  auto order = cls->orders.find(record->backend_id);
+  assert(order != cls->orders.end());  // a stored key is in its class's order on its medium
+  order->second.erase(record->place);
+  if (order->second.empty()) cls->orders.erase(order);
+}
+
+void PoolRules::RelinkLocked(Class* cls, Record* record, Order* target) {
+  auto source = cls->orders.find(record->backend_id);
+  assert(source != cls->orders.end());
+  // Nothing can fail between taking the entry out and putting it in: `target`
+  // exists and a node moves without an allocation.  The end is a hint, not the
+  // place: it is where a key that moves down usually belongs (the medium below
+  // holds what this one gave up before it), and a wrong hint only costs the
+  // O(log n) of an insert without one.
+  record->place = target->insert(target->end(), source->second.extract(record->place));
+  if (source->second.empty()) cls->orders.erase(source);
+}
+
+std::map<std::tuple<std::string, uint32_t, uint32_t>, std::vector<std::string>>
+PoolRules::OrdersForTest() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::map<std::tuple<std::string, uint32_t, uint32_t>, std::vector<std::string>> orders;
+  for (const auto& pool : pools_) {
+    for (const auto& [tag, cls] : pool.classes) {
+      for (const auto& [backend_id, order] : cls.orders) {
+        auto& keys = orders[{pool.name, tag, backend_id}];
+        for (const auto& [use, key] : order) keys.push_back(key);
+      }
+    }
+  }
+  return orders;
+}
+
+uint64_t PoolRules::KeysWeighedForTest() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return keys_weighed_;
 }
 
 const PoolRule& PoolRules::RuleOfLocked(const Record& record) const {
@@ -289,9 +333,10 @@ bool PoolRules::LoadFile(const std::string& path, std::string* error) {
 }
 
 size_t PoolRules::Retag(const std::string& pool, const std::vector<std::string>& keys,
-                        const std::vector<uint32_t>& tags) {
+                        const std::vector<uint32_t>& tags, const std::vector<uint64_t>& labels) {
   if (pool.empty() || keys.empty()) return 0;
   if (tags.size() != keys.size() && tags.size() != 1) return 0;
+  const bool labelled = labels.size() == keys.size();
   std::lock_guard<std::mutex> lock(mutex_);
   // Named only once a key joins it: a call that matches nothing leaves no pool.
   uint32_t pool_index = ClassId::kNoPool;
@@ -303,6 +348,7 @@ size_t PoolRules::Retag(const std::string& pool, const std::vector<std::string>&
     if (it == keys_.end()) continue;
     Record& record = it->second;
     ++retagged;
+    if (labelled) record.label = labels[i];
     if (pool_index == ClassId::kNoPool) pool_index = PoolIndexLocked(pool);
     if (record.pool == pool_index && record.tag == tag) continue;
     // Change class in place: leave the old class's books, join the new one's
@@ -311,33 +357,11 @@ size_t PoolRules::Retag(const std::string& pool, const std::vector<std::string>&
     auto& live = old_class.stats.live[TierTypeName(record.tier)];
     if (live.first > 0) --live.first;
     live.second -= std::min(live.second, record.bytes);
-    old_class.lru.erase(record.lru);
+    // The new class and its order are made first, if they are new.
+    Class& new_class = pools_[pool_index].classes[tag];
+    RelinkLocked(&old_class, &record, &new_class.orders[record.backend_id]);
     record.pool = pool_index;
     record.tag = tag;
-    Class& new_class = ClassOfLocked(record);
-    // Keep the list ordered by last use: insert before the first older key.
-    // Walk from the recent end, then from the cold end; a list too long to
-    // settle within the bound takes the key at the cold-end walk's stop, which
-    // can only make it look older than it is.
-    const auto older = [this, &record](const std::string& other_key) {
-      auto other = keys_.find(other_key);
-      return other == keys_.end() || other->second.last_ns <= record.last_ns;
-    };
-    auto position = new_class.lru.begin();
-    size_t steps = 0;
-    while (position != new_class.lru.end() && steps < kMaxPlacementWalk && !older(*position)) {
-      ++position;
-      ++steps;
-    }
-    if (position != new_class.lru.end() && !older(*position)) {
-      position = new_class.lru.end();
-      for (steps = 0; steps < kMaxPlacementWalk && position != new_class.lru.begin(); ++steps) {
-        auto previous = std::prev(position);
-        if (!older(*previous)) break;
-        position = previous;
-      }
-    }
-    record.lru = new_class.lru.insert(position, keys[i]);
     auto& joined = new_class.stats.live[TierTypeName(record.tier)];
     ++joined.first;
     joined.second += record.bytes;
@@ -383,6 +407,7 @@ void PoolRules::OnStored(const std::string& key, ClassId cls, uint32_t backend_i
   Record& record = it->second;
   record.pool = cls.pool;
   record.tag = cls.tag;
+  record.label = cls.label;
   Class& stored_in = ClassOfLocked(record);
   const int64_t now = clock_();
   record.backend_id = backend_id;
@@ -390,8 +415,17 @@ void PoolRules::OnStored(const std::string& key, ClassId cls, uint32_t backend_i
   record.bytes = bytes;
   record.last_ns = record.born_ns = now;
   record.reads = 0;
-  stored_in.lru.push_front(key);
-  record.lru = stored_in.lru.begin();
+  record.read_tier = TierType::UNKNOWN;
+  if (!dropped_.empty()) {
+    auto lost = dropped_.find(std::hash<std::string>{}(key));
+    if (lost != dropped_.end()) {
+      ++stored_in.stats.lost;
+      ++stored_in.stats.lost_by_idle[Bucket(static_cast<double>(now - lost->second) / 1e9)];
+      dropped_.erase(lost);
+    }
+  }
+  Order& order = stored_in.orders[backend_id];
+  record.place = order.emplace_hint(order.end(), ++uses_, key);
   ++stored_in.stats.admitted;
   stored_in.stats.admitted_bytes += bytes;
   auto& live = stored_in.stats.live[TierTypeName(tier)];
@@ -403,10 +437,10 @@ void PoolRules::UnstoreLocked(Record* record, Class* cls) {
   auto& live = cls->stats.live[TierTypeName(record->tier)];
   if (live.first > 0) --live.first;
   live.second -= std::min(live.second, record->bytes);
-  cls->lru.erase(record->lru);
+  UnlinkLocked(cls, record);
 }
 
-void PoolRules::OnAccess(const std::string& key, bool read) {
+void PoolRules::OnAccess(const std::string& key, bool read, uint64_t bytes, TierType served) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = keys_.find(key);
   if (it == keys_.end()) return;
@@ -417,12 +451,28 @@ void PoolRules::OnAccess(const std::string& key, bool read) {
   ++cls.stats.reuse_by_idle[Bucket(idle_s)];
   if (read) {
     ++cls.stats.reads;
+    cls.stats.read_bytes += bytes;
     ++record.reads;
+    // A promoting read counts where the key was; any other, where this read was served: the
+    // record's tier may already be a move ahead of it.
+    const TierType at = record.read_tier != TierType::UNKNOWN ? record.read_tier
+                        : served != TierType::UNKNOWN         ? served
+                                                              : record.tier;
+    auto& by_tier = cls.stats.reads_by_tier[TierTypeName(at)];
+    ++by_tier.first;
+    by_tier.second += bytes;
+    record.read_tier = TierType::UNKNOWN;
   } else {
     ++cls.stats.touches;
   }
   record.last_ns = now;
-  cls.lru.splice(cls.lru.begin(), cls.lru, record.lru);
+  // The same entry under a new number, on the end of the order it is in: no
+  // allocation, no copy of the key.
+  auto order = cls.orders.find(record.backend_id);
+  assert(order != cls.orders.end());
+  auto entry = order->second.extract(record.place);
+  entry.key() = ++uses_;
+  record.place = order->second.insert(order->second.end(), std::move(entry));
 }
 
 void PoolRules::OnMoved(const std::string& key, uint32_t backend_id, TierType tier, bool promotion,
@@ -431,10 +481,20 @@ void PoolRules::OnMoved(const std::string& key, uint32_t backend_id, TierType ti
   auto it = keys_.find(key);
   if (it == keys_.end()) return;
   Record& record = it->second;
-  ClassStats& stats = ClassOfLocked(record).stats;
+  if (record.backend_id == backend_id) return;  // told already
+  Class& cls = ClassOfLocked(record);
+  ClassStats& stats = cls.stats;
+  // A move is not a use: the key leaves the order of the medium it was on and
+  // joins the other's where its last use puts it.
+  RelinkLocked(&cls, &record, &cls.orders[backend_id]);
   auto& from = stats.live[TierTypeName(record.tier)];
   if (from.first > 0) --from.first;
   from.second -= std::min(from.second, record.bytes);
+  if (!promotion) {
+    record.read_tier = TierType::UNKNOWN;
+  } else if (record.read_tier == TierType::UNKNOWN) {
+    record.read_tier = record.tier;
+  }
   record.backend_id = backend_id;
   record.tier = tier;
   if (bytes != 0) record.bytes = bytes;  // the target medium may round differently
@@ -460,8 +520,28 @@ void PoolRules::OnDropped(const std::string& key) {
   cls.stats.dropped_bytes += record.bytes;
   if (record.reads == 0) ++cls.stats.dropped_unread;
   cls.stats.residency_s += static_cast<double>(clock_() - record.born_ns) / 1e9;
+  // shortcut: a key the caller evicted itself is remembered like one the pool
+  // dropped; tell the two apart here if callers start deleting keys they reuse.
+  const uint64_t hash = std::hash<std::string>{}(key);
+  dropped_[hash] = record.last_ns;
+  dropped_fifo_.emplace_back(hash, record.last_ns);
+  while (dropped_fifo_.size() > kMaxDropped) {
+    auto oldest = dropped_.find(dropped_fifo_.front().first);
+    if (oldest != dropped_.end() && oldest->second == dropped_fifo_.front().second) {
+      dropped_.erase(oldest);
+    }
+    dropped_fifo_.pop_front();
+  }
   UnstoreLocked(&record, &cls);
   keys_.erase(it);
+}
+
+void PoolRules::OnRefused(ClassId cls, uint64_t bytes) {
+  if (!cls) return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  ClassStats& stats = pools_[cls.pool].classes[cls.tag].stats;
+  ++stats.refused;
+  stats.refused_bytes += bytes;
 }
 
 bool PoolRules::ShouldDemote(const std::string& key) {
@@ -502,7 +582,7 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete,
   for (auto& offer : *offers) {
     auto it = keys_.find(offer.key);
     const double weight = it == keys_.end() ? 1.0 : RuleOfLocked(it->second).weight;
-    // Fast-ageing classes are collected from their own lists below.
+    // Fast-ageing classes are collected from their own orders below.
     if (weight > 1.0) continue;
     const double score = static_cast<double>(offer.idle_ms) * weight;
     if (score >= cut) scored.emplace_back(score, std::move(offer));
@@ -514,16 +594,19 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete,
       const double weight = pool.table.For(tag).weight;
       if (weight <= 1.0) continue;
       size_t taken = 0;
-      for (auto key = cls.lru.rbegin(); key != cls.lru.rend() && taken < limit; ++key) {
-        auto it = keys_.find(*key);
+      // The class's keys on this medium and no others, coldest first.
+      auto order = cls.orders.find(backend_id);
+      if (order == cls.orders.end()) continue;
+      for (const auto& [use, key] : order->second) {
+        if (taken == limit) break;
+        ++keys_weighed_;
+        auto it = keys_.find(key);
         if (it == keys_.end()) continue;
         const Record& record = it->second;
         const double idle_ms = static_cast<double>(now - record.last_ns) / 1e6;
         const double score = idle_ms * weight;
-        if (score < cut) break;  // the list is coldest first: the rest score lower still
-        if (record.backend_id != backend_id) continue;
-        scored.emplace_back(score,
-                            EvictionOffer{*key, record.bytes, static_cast<int64_t>(idle_ms)});
+        if (score < cut) break;  // coldest first: the rest score lower still
+        scored.emplace_back(score, EvictionOffer{key, record.bytes, static_cast<int64_t>(idle_ms)});
         ++taken;
       }
     }
@@ -538,29 +621,129 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete,
 void PoolRules::ClearKeys() {
   std::lock_guard<std::mutex> lock(mutex_);
   keys_.clear();
+  dropped_.clear();
+  dropped_fifo_.clear();
   for (auto& pool : pools_) {
     for (auto& [tag, cls] : pool.classes) {
-      cls.lru.clear();
+      cls.orders.clear();
       cls.stats.live.clear();
     }
   }
 }
 
-std::string PoolRules::StateJson() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+void PoolRules::ListObjects(uint64_t cursor, uint64_t epoch, size_t max_objects, int64_t slice_ns,
+                            PoolObjectPage* page) const {
+  slice_ns = std::clamp(slice_ns, kMinListSliceNs, kMaxListSliceNs);
+  const auto saturate = [](int64_t value, uint64_t top) {
+    return value <= 0 ? uint64_t{0} : std::min<uint64_t>(static_cast<uint64_t>(value), top);
+  };
+  // A slice's records are gathered here and appended to the page after the
+  // lock is released: nothing is allocated while it is held.
+  std::array<PoolObjectRecord, kMaxListSliceObjects> batch;
+  size_t listed = 0;
+  std::unique_lock<std::mutex> lock(mutex_);
+  const auto held_from = std::chrono::steady_clock::now();
+  const auto held_ns = [held_from] {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                                held_from)
+        .count();
+  };
+  const uint64_t buckets = keys_.bucket_count();
+  if (epoch != buckets || cursor > buckets) {
+    // A rehash moved every key to another bucket: what was listed so far may
+    // miss keys and hold others twice.
+    if (epoch != 0) {
+      page->restarted = true;
+      page->records.clear();
+    }
+    cursor = 0;
+  }
+  page->epoch = buckets;
+  if (page->pools.size() != pools_.size()) {
+    page->pools.clear();
+    for (const auto& pool : pools_) page->pools.push_back(pool.name);
+  }
+  page->now_unix_s =
+      std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+  const int64_t now = clock_();
+  max_objects = std::min(max_objects, batch.size());
+  while (cursor < buckets && listed < max_objects) {
+    // A bucket is taken whole (the cursor counts buckets), so room is left for one.
+    // shortcut: of a bucket of more than kListBucketRoom keys the rest is not listed;
+    // read the bucket's size first if a key table ever hashes that badly.
+    if (listed + kListBucketRoom > batch.size()) break;
+    for (auto it = keys_.cbegin(cursor); it != keys_.cend(cursor); ++it) {
+      const Record& record = it->second;
+      if (listed == batch.size()) break;
+      PoolObjectRecord& out = batch[listed];
+      out.label = record.label;
+      out.bytes = record.bytes;
+      out.tag = record.tag;
+      out.idle_ms = static_cast<uint32_t>(saturate((now - record.last_ns) / 1'000'000, UINT32_MAX));
+      out.age_ms = static_cast<uint32_t>(saturate((now - record.born_ns) / 1'000'000, UINT32_MAX));
+      out.reads = static_cast<uint16_t>(std::min<uint32_t>(record.reads, UINT16_MAX));
+      out.pool = static_cast<uint8_t>(std::min<uint32_t>(record.pool, UINT8_MAX));
+      out.tier = static_cast<uint8_t>(record.tier);
+      ++listed;
+    }
+    ++cursor;
+    // The clock is read every 8 buckets: about as many keys, well under a slice.
+    if ((cursor & 7) == 0 && held_ns() >= slice_ns) break;
+  }
+  page->cursor = cursor;
+  page->done = cursor >= buckets;
+  ++page->slices;
+  page->max_hold_ns = std::max<uint64_t>(page->max_hold_ns, static_cast<uint64_t>(held_ns()));
+  lock.unlock();
+  page->records.append(reinterpret_cast<const char*>(batch.data()),
+                       listed * sizeof(PoolObjectRecord));
+}
+
+std::string PoolRules::StateJson(const std::vector<EvictionWatermarks>& eviction) const {
+  // Copied under the lock and written out after it: every put and get decision
+  // waits on this mutex, and building the JSON takes far longer than the copy.
+  struct PoolCopy {
+    std::string name;
+    PoolRuleTable table;
+    std::vector<std::pair<uint32_t, ClassStats>> classes;
+  };
+  std::vector<PoolCopy> pools;
+  double now_unix_s = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    now_unix_s =
+        std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    pools.reserve(pools_.size());
+    for (const auto& pool : pools_) {
+      pools.push_back({pool.name, pool.table, {}});
+      pools.back().classes.reserve(pool.classes.size());
+      for (const auto& [tag, cls] : pool.classes) pools.back().classes.emplace_back(tag, cls.stats);
+    }
+  }
   Struct root;
   auto& top = *root.mutable_fields();
+  // When this document was made, on the clock started_unix_s is on.
+  top["now_unix_s"].set_number_value(now_unix_s);
+  auto* watermarks = top["eviction_watermarks"].mutable_struct_value();
+  for (const auto& entry : eviction) {
+    auto& fields =
+        *(*watermarks->mutable_fields())[entry.backend].mutable_struct_value()->mutable_fields();
+    fields["tier"].set_string_value(TierTypeName(entry.tier));
+    fields["high"].set_number_value(entry.high);
+    fields["low"].set_number_value(entry.low);
+  }
   auto* edges = top["idle_bucket_upper_s"].mutable_list_value();
   for (size_t bucket = 0; bucket + 1 < kAgeBuckets; ++bucket) {
     edges->add_values()->set_number_value(static_cast<double>(uint64_t{1} << bucket));
   }
-  auto* pools = top["pools"].mutable_struct_value();
-  for (const auto& pool : pools_) {
-    auto& entry = *(*pools->mutable_fields())[pool.name].mutable_struct_value()->mutable_fields();
+  top["started_unix_s"].set_number_value(static_cast<double>(started_unix_s_));
+  auto* pools_json = top["pools"].mutable_struct_value();
+  for (const auto& pool : pools) {
+    auto& entry =
+        *(*pools_json->mutable_fields())[pool.name].mutable_struct_value()->mutable_fields();
     TableToStruct(pool.table, entry["table"].mutable_struct_value());
     auto* classes = entry["classes"].mutable_struct_value();
-    for (const auto& [tag, cls] : pool.classes) {
-      const ClassStats& stats = cls.stats;
+    for (const auto& [tag, stats] : pool.classes) {
       auto& fields = *(*classes->mutable_fields())[std::to_string(tag)]
                           .mutable_struct_value()
                           ->mutable_fields();
@@ -572,7 +755,10 @@ std::string PoolRules::StateJson() const {
       number("admitted_bytes", static_cast<double>(stats.admitted_bytes));
       number("declined", static_cast<double>(stats.declined));
       number("declined_bytes", static_cast<double>(stats.declined_bytes));
+      number("refused", static_cast<double>(stats.refused));
+      number("refused_bytes", static_cast<double>(stats.refused_bytes));
       number("reads", static_cast<double>(stats.reads));
+      number("read_bytes", static_cast<double>(stats.read_bytes));
       number("touches", static_cast<double>(stats.touches));
       number("demoted", static_cast<double>(stats.demoted));
       number("demoted_bytes", static_cast<double>(stats.demoted_bytes));
@@ -586,6 +772,17 @@ std::string PoolRules::StateJson() const {
       auto* reuse = fields["reuse_by_idle"].mutable_list_value();
       for (uint64_t count : stats.reuse_by_idle) {
         reuse->add_values()->set_number_value(static_cast<double>(count));
+      }
+      number("lost", static_cast<double>(stats.lost));
+      auto* lost = fields["lost_by_idle"].mutable_list_value();
+      for (uint64_t count : stats.lost_by_idle) {
+        lost->add_values()->set_number_value(static_cast<double>(count));
+      }
+      auto& by_tier = *fields["reads_by_tier"].mutable_struct_value()->mutable_fields();
+      auto& bytes_by_tier = *fields["read_bytes_by_tier"].mutable_struct_value()->mutable_fields();
+      for (const auto& [tier, counts] : stats.reads_by_tier) {
+        by_tier[tier].set_number_value(static_cast<double>(counts.first));
+        bytes_by_tier[tier].set_number_value(static_cast<double>(counts.second));
       }
       auto* live = fields["live"].mutable_struct_value();
       for (const auto& [tier, counts] : stats.live) {

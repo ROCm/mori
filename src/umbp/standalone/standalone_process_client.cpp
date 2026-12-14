@@ -436,6 +436,7 @@ bool StandaloneProcessClient::OffsetForLocked(uintptr_t ptr, size_t size, uint64
 void StandaloneProcessClient::EncodeClasses(const KeyClasses& classes, ::umbp::PutClasses* out) {
   out->set_pool(classes.pool);
   for (uint32_t tag : classes.tags) out->add_tags(tag);
+  for (uint64_t label : classes.labels) out->add_labels(label);
   std::call_once(pool_rules_probe_, [this] {
     grpc::ClientContext ctx;
     ::umbp::Empty req;
@@ -938,7 +939,8 @@ size_t StandaloneProcessClient::BatchRemove(const std::vector<std::string>& keys
 
 size_t StandaloneProcessClient::BatchSetKeyClass(const std::string& pool,
                                                  const std::vector<std::string>& keys,
-                                                 const std::vector<uint32_t>& tags) {
+                                                 const std::vector<uint32_t>& tags,
+                                                 const std::vector<uint64_t>& labels) {
   if (closing_ || keys.empty()) return 0;
   std::shared_lock lk(op_mutex_);
   if (closed_) return 0;
@@ -947,6 +949,7 @@ size_t StandaloneProcessClient::BatchSetKeyClass(const std::string& pool,
   req.set_pool(pool);
   for (const auto& key : keys) req.add_keys(key);
   for (uint32_t tag : tags) req.add_tags(tag);
+  for (uint64_t label : labels) req.add_labels(label);
   ::umbp::CountResponse resp;
   // A server built before pool rules answers UNIMPLEMENTED: no key changes class.
   const grpc::Status status = stub_->BatchSetKeyClass(&ctx, req, &resp);
@@ -992,6 +995,58 @@ std::string StandaloneProcessClient::GetPoolRulesState() {
   ::umbp::Empty req;
   ::umbp::PoolRulesStateResponse resp;
   return stub_->GetPoolRulesState(&ctx, req, &resp).ok() ? resp.json() : std::string();
+}
+
+bool StandaloneProcessClient::ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects,
+                                              uint32_t slice_us, uint32_t gap_us,
+                                              PoolObjectPage* page) {
+  if (closing_ || page == nullptr) return false;
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return false;
+  grpc::ClientContext ctx;
+  ::umbp::PoolObjectsRequest req;
+  req.set_cursor(cursor);
+  req.set_epoch(epoch);
+  req.set_max_objects(max_objects);
+  req.set_slice_us(slice_us);
+  req.set_gap_us(gap_us);
+  ::umbp::PoolObjectsResponse resp;
+  if (!stub_->ListPoolObjects(&ctx, req, &resp).ok()) return false;  // an older server too
+  if (resp.restarted()) page->records.clear();
+  page->records.append(resp.records());
+  page->cursor = resp.cursor();
+  page->epoch = resp.epoch();
+  page->done = resp.done();
+  page->restarted = resp.restarted();
+  page->pools.assign(resp.pools().begin(), resp.pools().end());
+  page->now_unix_s = resp.now_unix_s();
+  page->max_hold_ns = std::max<uint64_t>(page->max_hold_ns, resp.max_hold_ns());
+  page->slices += resp.slices();
+  return true;
+}
+
+bool StandaloneProcessClient::SetEvictionWatermarks(const std::string& tier, double high_watermark,
+                                                    double low_watermark, std::string* error) {
+  const auto fail = [error](std::string reason) {
+    if (error != nullptr) *error = std::move(reason);
+    return false;
+  };
+  if (closing_) return fail("the client is closed");
+  std::shared_lock lk(op_mutex_);
+  if (closed_) return fail("the client is closed");
+  grpc::ClientContext ctx;
+  ::umbp::EvictionWatermarksRequest req;
+  req.set_tier(tier);
+  req.set_high_watermark(high_watermark);
+  req.set_low_watermark(low_watermark);
+  ::umbp::BoolResponse resp;
+  const grpc::Status status = stub_->SetEvictionWatermarks(&ctx, req, &resp);
+  if (status.error_code() == grpc::StatusCode::UNIMPLEMENTED) {
+    return fail("the server predates run-time eviction watermarks");
+  }
+  if (!status.ok()) return fail(status.error_message());
+  if (!resp.ok()) return fail(resp.error());
+  return true;
 }
 
 bool StandaloneProcessClient::Clear() {

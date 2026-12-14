@@ -23,6 +23,7 @@
 
 import ctypes
 import json
+import time
 
 import pytest
 
@@ -130,3 +131,124 @@ def test_a_malformed_table_is_rejected_with_the_reason():
     assert table["rules"]["1"]["weight"] == 2
 
     assert client.clear()
+
+
+def test_a_dropped_key_that_is_put_again_is_counted_as_lost():
+    client = _make_client(dram_capacity_bytes=1024 * 1024)
+    data = (ctypes.c_ubyte * 65536)(*([7] * 65536))
+    out = (ctypes.c_ubyte * 65536)()
+
+    assert client.batch_set_key_class("state", ["k"], [9]) == 1
+    assert _put(client, "k", data)
+    assert client.get_into_ptr("k", ctypes.addressof(out), len(out))
+
+    def counters():
+        return json.loads(client.get_pool_rules_state())["pools"]["state"]["classes"][
+            "9"
+        ]
+
+    # More than the DRAM holds: eviction, in the background, drops the oldest key.
+    # The state is read to wait for it, because exists() would count as a use of "k".
+    for i in range(300):
+        _put(client, f"fill{i}", data)
+        if counters()["dropped"]:
+            break
+        time.sleep(0.05)
+    assert counters()["dropped"] == 1
+    assert not client.exists("k")
+    assert counters()["lost"] == 0
+
+    assert client.batch_set_key_class("state", ["k"], [9]) == 1
+    for _ in range(300):  # the DRAM may still be full: wait for room
+        if _put(client, "k", data):
+            break
+        time.sleep(0.05)
+    after = counters()
+    assert after["lost"] == 1
+    assert sum(after["lost_by_idle"]) == 1
+    assert after["reads_by_tier"] == {"DRAM": 1}
+    assert after["read_bytes"] == len(data)
+    assert after["read_bytes_by_tier"] == {"DRAM": len(data)}
+    assert json.loads(client.get_pool_rules_state())["started_unix_s"] > 0
+
+    assert client.clear()
+
+
+def test_eviction_watermarks_are_replaced_while_the_store_runs():
+    client = _make_client()
+
+    def in_force():
+        state = json.loads(client.get_pool_rules_state())
+        assert state["now_unix_s"] >= state["started_unix_s"]
+        return [
+            (w["tier"], w["high"], w["low"])
+            for w in state["eviction_watermarks"].values()
+        ]
+
+    assert [tier for tier, _, _ in in_force()] == ["DRAM"]
+    client.set_eviction_watermarks("DRAM", 0.8, 0.6)
+    assert in_force() == [("DRAM", 0.8, 0.6)]
+
+    # A pair that is refused, or a medium this node does not have, changes nothing.
+    with pytest.raises(ValueError, match="low < high"):
+        client.set_eviction_watermarks("DRAM", 0.5, 0.7)
+    with pytest.raises(ValueError, match="no SSD backend"):
+        client.set_eviction_watermarks("SSD", 0.9, 0.5)
+    with pytest.raises(ValueError, match="unknown tier"):
+        client.set_eviction_watermarks("tape", 0.9, 0.5)
+    with pytest.raises(ValueError, match="no 'absent' backend"):
+        client.set_eviction_watermarks("backend:absent", 0.9, 0.5)
+    assert in_force() == [("DRAM", 0.8, 0.6)]
+
+    # One backend, by the name the state lists it under.
+    (name,) = json.loads(client.get_pool_rules_state())["eviction_watermarks"]
+    client.set_eviction_watermarks(f"backend:{name}", 0.7, 0.5)
+    assert in_force() == [("DRAM", 0.7, 0.5)]
+
+    assert client.clear()
+
+
+def test_stored_objects_are_listed_with_the_labels_their_classes_came_with():
+    import struct
+
+    client = _make_client()
+    data = (ctypes.c_ubyte * 256)(*([7] * 256))
+    keys = [f"key-{i}" for i in range(40)]
+    labels = [2**63 + i for i in range(40)]  # any 64 bits
+    assert client.batch_set_key_class("kv", keys[:30], [10], labels[:30]) == 30
+    assert client.batch_set_key_class("state", keys[30:], [1], labels[30:]) == 10
+    for key in keys:
+        assert _put(client, key, data)
+    assert _put(client, "unclassified", data)
+    time.sleep(0.05)
+
+    def listing(step):
+        records, page, calls = b"", {"cursor": 0, "epoch": 0, "done": False}, 0
+        while not page["done"]:
+            page = client.list_pool_objects(
+                cursor=page["cursor"], epoch=page["epoch"], max_objects=step
+            )
+            assert page is not None and not page["restarted"]
+            records += page["records"]
+            calls += 1
+            assert calls < 1000
+        return page, list(struct.iter_unpack("<QQIIIHBB", records)), calls
+
+    page, objects, calls = listing(1000)
+    assert page["pools"] == ["kv", "state"] and calls == 1
+    assert page["now_unix_s"] == pytest.approx(time.time(), abs=5)
+    assert sorted(o[0] for o in objects) == labels  # the unclassified key is not listed
+    for label, size, tag, idle_ms, age_ms, reads, pool, tier in objects:
+        assert (pool, tag) == ((0, 10) if label < 2**63 + 30 else (1, 1))
+        assert size >= 256 and tier == 2 and reads == 0  # DRAM
+        assert 40 <= idle_ms <= 5000 and idle_ms <= age_ms <= 5000
+    assert sorted(o[0] for o in listing(3)[1]) == labels and listing(3)[2] > 5
+    # a class given again without labels leaves them; with labels they are replaced
+    assert client.batch_set_key_class("kv", keys[:2], [20]) == 2
+    assert client.batch_set_key_class("kv", keys[2:3], [20], [5]) == 1
+    by_label = {o[0]: o for o in listing(1000)[1]}
+    assert (
+        by_label[labels[0]][2] == 20
+        and by_label[5][2] == 20
+        and labels[2] not in by_label
+    )

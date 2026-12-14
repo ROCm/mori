@@ -63,6 +63,8 @@ struct PoolPlacementRequest {
   // the tag decides how it is managed.  An empty pool: no class.
   std::string rule_pool;
   uint32_t rule_tag = 0;
+  // The caller's 64-bit name for the object, kept with the key (0 = none).
+  uint64_t rule_label = 0;
 };
 
 // Decision-only interface. A policy returns backend ids; PeerPool owns slot

@@ -746,7 +746,9 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
 
   // The class a put request carries; empty when it carries none.
   static KeyClasses ClassesOf(const ::umbp::PutClasses& classes) {
-    return KeyClasses{classes.pool(), {classes.tags().begin(), classes.tags().end()}};
+    return KeyClasses{classes.pool(),
+                      {classes.tags().begin(), classes.tags().end()},
+                      {classes.labels().begin(), classes.labels().end()}};
   }
 
   grpc::Status Put(grpc::ServerContext*, const ::umbp::PutRequest* request,
@@ -1115,12 +1117,55 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                                 ::umbp::CountResponse* response) override {
     std::vector<std::string> keys(request->keys().begin(), request->keys().end());
     std::vector<uint32_t> tags(request->tags().begin(), request->tags().end());
+    std::vector<uint64_t> labels(request->labels().begin(), request->labels().end());
     DataPathLock lock(client_mu_, LookupLocking());
     if (shutdown_.load()) {
       response->set_count(0);
       return grpc::Status::OK;
     }
-    response->set_count(client_->BatchSetKeyClass(request->pool(), keys, tags));
+    response->set_count(client_->BatchSetKeyClass(request->pool(), keys, tags, labels));
+    return grpc::Status::OK;
+  }
+
+  // The listing takes the data-path lock and the rules lock one slice at a
+  // time and sleeps between two slices, so a put or a get waits for one slice
+  // at most, however many objects there are.
+  grpc::Status ListPoolObjects(grpc::ServerContext*, const ::umbp::PoolObjectsRequest* request,
+                               ::umbp::PoolObjectsResponse* response) override {
+    constexpr uint32_t kDefaultObjects = 16384, kMaxObjects = 65536;  // 2 MiB of records at most
+    constexpr uint32_t kDefaultSliceUs = 20, kMaxGapUs = 100000;
+    const uint32_t wanted = std::min(
+        request->max_objects() == 0 ? kDefaultObjects : request->max_objects(), kMaxObjects);
+    const uint32_t slice_us = request->slice_us() == 0 ? kDefaultSliceUs : request->slice_us();
+    const auto gap = std::chrono::microseconds(std::min(request->gap_us(), kMaxGapUs));
+    PoolObjectPage page;
+    uint64_t cursor = request->cursor(), epoch = request->epoch();
+    bool restarted = false;
+    while (true) {
+      const size_t listed = page.records.size() / sizeof(PoolObjectRecord);
+      if (page.done || listed >= wanted) break;
+      {
+        DataPathLock lock(client_mu_, LookupLocking());
+        if (shutdown_.load()) break;
+        if (!client_->ListPoolObjects(cursor, epoch, wanted - static_cast<uint32_t>(listed),
+                                      slice_us, 0, &page)) {
+          return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "no pool rules on this node");
+        }
+      }
+      restarted = restarted || page.restarted;
+      cursor = page.cursor;
+      epoch = page.epoch;
+      if (!page.done) std::this_thread::sleep_for(gap);
+    }
+    response->set_records(std::move(page.records));
+    response->set_cursor(cursor);
+    response->set_epoch(epoch);
+    response->set_done(page.done);
+    response->set_restarted(restarted);
+    for (const auto& pool : page.pools) response->add_pools(pool);
+    response->set_now_unix_s(page.now_unix_s);
+    response->set_max_hold_ns(page.max_hold_ns);
+    response->set_slices(page.slices);
     return grpc::Status::OK;
   }
 
@@ -1142,6 +1187,22 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
                                  ::umbp::PoolRulesStateResponse* response) override {
     DataPathLock lock(client_mu_, LookupLocking());
     if (!shutdown_.load()) response->set_json(client_->GetPoolRulesState());
+    return grpc::Status::OK;
+  }
+
+  grpc::Status SetEvictionWatermarks(grpc::ServerContext*,
+                                     const ::umbp::EvictionWatermarksRequest* request,
+                                     ::umbp::BoolResponse* response) override {
+    DataPathLock lock(client_mu_, LookupLocking());
+    if (shutdown_.load()) {
+      response->set_ok(false);
+      response->set_error("the server is shutting down");
+      return grpc::Status::OK;
+    }
+    std::string error;
+    response->set_ok(client_->SetEvictionWatermarks(request->tier(), request->high_watermark(),
+                                                    request->low_watermark(), &error));
+    response->set_error(error);
     return grpc::Status::OK;
   }
 

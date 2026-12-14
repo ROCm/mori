@@ -2497,6 +2497,60 @@ TEST(PeerPoolFabricDirect, OwnerPushWritesAHostTierStraightIntoTheReadersHbm) {
             (std::vector<bool>{false}));
 }
 
+TEST(PeerPoolLocalEviction, WatermarksCanBeReplacedWhileThePoolRuns) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("dram")), 0.9, 0.5));
+  for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  auto* dram = registry.Get("dram");
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  ASSERT_EQ(dram->OwnedKeyCount(), 8u) << "8 of 10 pages is under the high watermark";
+
+  // A pair that is refused changes nothing.
+  std::string error;
+  EXPECT_FALSE(pool.SetEvictionWatermarks(TierType::DRAM, 0.5, 0.7, &error));
+  EXPECT_NE(error.find("0 < low < high <= 1"), std::string::npos) << error;
+  EXPECT_FALSE(pool.SetEvictionWatermarks(TierType::SSD, 0.9, 0.5, &error));
+  EXPECT_NE(error.find("no SSD backend"), std::string::npos) << error;
+  ASSERT_EQ(pool.EvictionWatermarksInForce().size(), 1u);
+  EXPECT_EQ(pool.EvictionWatermarksInForce().front().high, 0.9);
+
+  // Lowered under the usage: the worker drains to the new low, coldest first.
+  ASSERT_TRUE(pool.SetEvictionWatermarks(TierType::DRAM, 0.6, 0.3, &error)) << error;
+  ASSERT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 3; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(dram->OwnedKeyCount(), 3u);
+  for (int i = 5; i < 8; ++i) EXPECT_TRUE(dram->Contains("k" + std::to_string(i))) << i;
+  const auto in_force = pool.EvictionWatermarksInForce();
+  ASSERT_EQ(in_force.size(), 1u);
+  EXPECT_EQ(in_force.front().backend, "dram");
+  EXPECT_EQ(in_force.front().tier, TierType::DRAM);
+  EXPECT_EQ(in_force.front().high, 0.6);
+  EXPECT_EQ(in_force.front().low, 0.3);
+}
+
+TEST(PeerPoolLocalEviction, AWatermarkOffloadTierFollowsTheReplacedWatermarks) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 10);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 40);
+  // The policy offloads at 0.4; eviction starts as PoolClient starts it, from the same pair.
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kWatermark), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("hot")), 0.4, 0.2));
+
+  // Raised: 6 of 10 pages used to be over the offload watermark and is not any more.
+  ASSERT_TRUE(pool.SetEvictionWatermarks(TierType::DRAM, 0.9, 0.8));
+  for (int i = 0; i < 6; ++i) CommitKey(&pool, "k" + std::to_string(i));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(registry.Get("hot")->OwnedKeyCount(), 6u);
+  EXPECT_EQ(registry.Get("cold")->OwnedKeyCount(), 0u) << "offload still ran at the policy's 0.4";
+}
+
 // ---- Pool rules: the four management decisions follow the key's class ----
 
 // Reads one number out of PoolRules::StateJson() by path, e.g.
@@ -2829,6 +2883,10 @@ TEST(PeerPoolRules, AClassWithDemoteOffIsDroppedNotWrittenToTheNextTier) {
   EXPECT_EQ(ClassNumber(state, "state", "1", {"dropped"}), 2) << state;
   EXPECT_EQ(ClassNumber(state, "state", "1", {"dropped_unread"}), 2) << state;
   EXPECT_EQ(ClassNumber(state, "state", "1", {"demoted"}), 0) << state;
+
+  // The caller wanted a dropped key after all and puts it again.
+  CommitClassed(&pool, "d0", "state", 1);
+  EXPECT_EQ(ClassNumber(pool.Rules().StateJson(), "state", "1", {"lost"}), 1);
 }
 
 TEST(PeerPoolRules, APromoteRuleOverridesTheTiersTrigger) {
@@ -2875,6 +2933,9 @@ TEST(PeerPoolRules, CountersSeeStoresReadsAndTouches) {
   EXPECT_EQ(ClassNumber(state, "kv", "4", {"admitted"}), 2) << state;
   EXPECT_EQ(ClassNumber(state, "kv", "4", {"admitted_bytes"}), 2 * kHostPage) << "whole pages";
   EXPECT_EQ(ClassNumber(state, "kv", "4", {"reads"}), 1) << state;
+  const double object_bytes = static_cast<double>(PutRequest("a").size);
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"read_bytes"}), object_bytes) << "the value, not pages";
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"read_bytes_by_tier", "DRAM"}), object_bytes) << state;
   EXPECT_EQ(ClassNumber(state, "kv", "4", {"touches"}), 2) << state;
   EXPECT_EQ(ClassNumber(state, "kv", "4", {"live", "DRAM", "keys"}), 2) << state;
 
@@ -2882,6 +2943,258 @@ TEST(PeerPoolRules, CountersSeeStoresReadsAndTouches) {
   const std::string cleared = pool.Rules().StateJson();
   EXPECT_EQ(ClassNumber(cleared, "kv", "4", {"admitted"}), 2) << "totals outlive a clear";
   EXPECT_EQ(ClassNumber(cleared, "kv", "4", {"live", "DRAM", "keys"}), -1) << cleared;
+}
+
+// ---- Run-time watermarks: one call is one commit, for a medium or for one backend ----
+
+std::pair<double, double> PairInForce(const PeerPool& pool, const std::string& backend) {
+  for (const auto& w : pool.EvictionWatermarksInForce()) {
+    if (w.backend == backend) return {w.high, w.low};
+  }
+  return {0, 0};
+}
+
+TEST(PeerPoolLocalEviction, AMixedWatermarkTierRefusesAPairForSomeOfItsMembers) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "d", TierType::DRAM, kHostPage, 10);
+  RegisterPageBackend(&registry, &engine, "s", TierType::SSD, kHostPage, 10);
+  RegisterPageBackend(&registry, &engine, "below", TierType::SSD, kHostPage, 40);
+  LogicalTierConfig mixed;
+  mixed.name = "mixed";
+  mixed.entry = true;
+  mixed.members = {{"d", 1}, {"s", 1}};
+  mixed.offload_to = {"below"};
+  mixed.trigger = PoolOffloadTrigger::kWatermark;
+  mixed.high_watermark = 0.9;
+  mixed.low_watermark = 0.8;
+  LogicalTierConfig below;
+  below.name = "below";
+  below.members = {{"below", 1}};
+  auto compiled = LogicalTierGraph::Compile({mixed, below}, registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("d")), 0.9, 0.8));
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("s")), 0.9, 0.8));
+  for (int i = 0; i < 7; ++i) CommitKey(&pool, "s" + std::to_string(i), "s");  // s at 70 %
+  for (int i = 0; i < 3; ++i) CommitKey(&pool, "d" + std::to_string(i), "d");  // d at 30 %
+
+  // The tier offloads d and s by one pair: (0.6, 0.5) for DRAM alone would offload s.
+  std::string error;
+  EXPECT_FALSE(pool.SetEvictionWatermarks(TierType::DRAM, 0.6, 0.5, &error));
+  EXPECT_NE(error.find("holds 's' too"), std::string::npos) << error;
+  EXPECT_FALSE(pool.SetEvictionWatermarks(TierType::UNKNOWN, 0.6, 0.5, &error, "d"));
+  EXPECT_NE(error.find("holds 's' too"), std::string::npos) << error;
+  EXPECT_EQ(PairInForce(pool, "d"), std::make_pair(0.9, 0.8));
+  EXPECT_EQ(PairInForce(pool, "s"), std::make_pair(0.9, 0.8));
+  EXPECT_EQ(pool.TierWatermarksForTest(0), std::make_pair(0.9, 0.8));
+  CommitKey(&pool, "d3", "d");  // a commit runs the offload scan
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_EQ(registry.Get("below")->OwnedKeyCount(), 0u) << "s was offloaded at a refused pair";
+}
+
+TEST(PeerPoolLocalEviction, OneBackendOfAMediumCanBeSetAndRestoredAlone) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 10);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::DRAM, kHostPage, 10);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kWatermark), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("hot")), 0.9, 0.8));
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("cold")), 0.7, 0.6));
+
+  std::string error;
+  ASSERT_TRUE(pool.SetEvictionWatermarks(TierType::UNKNOWN, 0.85, 0.75, &error, "hot")) << error;
+  EXPECT_EQ(PairInForce(pool, "hot"), std::make_pair(0.85, 0.75));
+  EXPECT_EQ(PairInForce(pool, "cold"), std::make_pair(0.7, 0.6)) << "only the named backend";
+  EXPECT_EQ(pool.TierWatermarksForTest(0), std::make_pair(0.85, 0.75)) << "its tier follows";
+
+  // The medium form gives both one pair; each is then put back by its name.
+  ASSERT_TRUE(pool.SetEvictionWatermarks(TierType::DRAM, 0.5, 0.4, &error)) << error;
+  EXPECT_EQ(PairInForce(pool, "hot"), PairInForce(pool, "cold"));
+  ASSERT_TRUE(pool.SetEvictionWatermarks(TierType::UNKNOWN, 0.9, 0.8, &error, "hot")) << error;
+  ASSERT_TRUE(pool.SetEvictionWatermarks(TierType::UNKNOWN, 0.7, 0.6, &error, "cold")) << error;
+  EXPECT_EQ(PairInForce(pool, "hot"), std::make_pair(0.9, 0.8));
+  EXPECT_EQ(PairInForce(pool, "cold"), std::make_pair(0.7, 0.6));
+
+  EXPECT_FALSE(pool.SetEvictionWatermarks(TierType::UNKNOWN, 0.9, 0.8, &error, "absent"));
+  EXPECT_NE(error.find("no 'absent' backend evicts locally"), std::string::npos) << error;
+}
+
+// Two writers at once must not leave eviction on one writer's pair and offload on the other's.
+TEST(PeerPoolLocalEviction, ConcurrentSettersLeaveOnePairInForce) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 64);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 64);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kWatermark), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(registry.Get("hot")), 0.95, 0.9));
+  ASSERT_TRUE(pool.SetEvictionWatermarks(TierType::DRAM, 0.95, 0.9));
+  for (int i = 0; i < 8; ++i) CommitKey(&pool, "k" + std::to_string(i));
+
+  constexpr int kRounds = 20000;
+  std::atomic<int> go{0};
+  std::atomic<int> done{0};
+  std::atomic<bool> stop{false};
+  const auto setter = [&](double high, double low) {
+    for (int seen = 0;; ++seen) {
+      while (go.load(std::memory_order_acquire) == seen) {
+        if (stop.load(std::memory_order_acquire)) return;
+        std::this_thread::yield();
+      }
+      pool.SetEvictionWatermarks(TierType::DRAM, high, low);
+      done.fetch_add(1, std::memory_order_release);
+    }
+  };
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; ++t) {  // data-path load on the pool's lock, as a serving node has
+    threads.emplace_back([&, t] {
+      const std::vector<std::string> keys = {"k" + std::to_string(t), "k" + std::to_string(t + 4)};
+      while (!stop.load(std::memory_order_acquire)) pool.BatchTouch(keys);
+    });
+  }
+  threads.emplace_back(setter, 0.95, 0.9);
+  threads.emplace_back(setter, 0.85, 0.8);
+  int split = 0;
+  for (int round = 0; round < kRounds; ++round) {
+    done.store(0, std::memory_order_release);
+    go.fetch_add(1, std::memory_order_release);
+    while (done.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+    if (PairInForce(pool, "hot") != pool.TierWatermarksForTest(0)) ++split;
+  }
+  stop.store(true, std::memory_order_release);
+  for (auto& thread : threads) thread.join();
+  EXPECT_EQ(split, 0) << "rounds that ended with eviction and offload on different pairs";
+}
+
+// A page backend that stops one call at a chosen point until the test lets it go on.
+class ParkingBackend final : public PageBackend {
+ public:
+  using PageBackend::PageBackend;
+  enum class At { kNowhere, kAfterResolve, kAfterMigrationRelease };
+
+  std::vector<ResolvedEntry> BatchResolve(
+      const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
+      ResolveReader reader = ResolveReader::kRemote,
+      const std::vector<ObjectExtent>* extents = nullptr) override {
+    auto out = PageBackend::BatchResolve(keys, include_descs, allow_file_refs, reader, extents);
+    Park(At::kAfterResolve);
+    return out;
+  }
+  void ReleaseMigrationRead(const std::string& key) override {
+    PageBackend::ReleaseMigrationRead(key);
+    Park(At::kAfterMigrationRelease);
+  }
+  void Arm(At at) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    armed_ = at;
+  }
+  bool WaitUntilParked() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(5), [this] { return parked_; });
+  }
+  void Release() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    released_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  void Park(At at) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (armed_ != at) return;
+    armed_ = At::kNowhere;
+    parked_ = true;
+    cv_.notify_all();
+    cv_.wait_for(lock, std::chrono::seconds(5), [this] { return released_; });
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  At armed_ = At::kNowhere;
+  bool parked_ = false;
+  bool released_ = false;
+};
+
+ParkingBackend* RegisterParkingBackend(BackendRegistry* registry, TransferEngine* engine,
+                                       const std::string& name, TierType tier) {
+  PageBackend::OwnershipConfig ownership;
+  ownership.buffer_sizes = {8 * kHostPage};
+  auto backend = std::make_unique<ParkingBackend>(tier, kHostPage, ownership, kNoExpiry,
+                                                  std::chrono::milliseconds(1));
+  auto* raw = backend.get();
+  EXPECT_TRUE(raw->Init(engine));
+  EXPECT_TRUE(registry->Register(name, std::move(backend)));
+  return raw;
+}
+
+// A read that got its DRAM pages, and is counted only after a demotion of the same key landed,
+// is still a DRAM read.
+TEST(PeerPoolRules, AReadIsCountedOnTheTierThatServedIt) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  auto* hot = RegisterParkingBackend(&registry, &engine, "hot", TierType::DRAM);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 8);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  CommitClassed(&pool, "k", "state", 1);
+  const uint32_t hot_id = registry.BackendId(hot);
+  const uint32_t cold_id = registry.BackendId(registry.Get("cold"));
+
+  hot->Arm(ParkingBackend::At::kAfterResolve);
+  std::vector<PoolResolvedEntry> got;
+  std::thread reader([&] { got = pool.BatchResolve({"k"}, false); });
+  ASSERT_TRUE(hot->WaitUntilParked());
+  pool.Evict({PoolEvictRequest{"k", TierType::DRAM, hot_id}}, PoolEvictMode::kReclaim);
+  const bool moved = WaitUntil([&] { return pool.PlacementBackend("k") == cold_id; });
+  hot->Release();
+  reader.join();
+  ASSERT_TRUE(moved) << "the demotion did not land while the read was parked";
+
+  ASSERT_EQ(got.size(), 1u);
+  ASSERT_TRUE(got.front().resolved.found);
+  ASSERT_EQ(got.front().tier, TierType::DRAM);
+  const std::string state = pool.Rules().StateJson();
+  const double bytes = static_cast<double>(PutRequest("k").size);
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"reads_by_tier", "DRAM"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"read_bytes_by_tier", "DRAM"}), bytes) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"reads_by_tier", "SSD"}), -1) << state;
+}
+
+// A read between "the source copy is gone" and "the transition is finished" repairs the
+// placement to the target; the finish must still tell the rules the key moved.
+TEST(PeerPoolRules, AMoveIsCountedWhenAReadRepairedThePlacementFirst) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 8,
+                      std::chrono::milliseconds(1));
+  auto* cold = RegisterParkingBackend(&registry, &engine, "cold", TierType::SSD);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  CommitClassed(&pool, "k", "state", 1);
+  const uint32_t hot_id = registry.BackendId(registry.Get("hot"));
+
+  cold->Arm(ParkingBackend::At::kAfterMigrationRelease);
+  pool.Evict({PoolEvictRequest{"k", TierType::DRAM, hot_id}}, PoolEvictMode::kReclaim);
+  ASSERT_TRUE(cold->WaitUntilParked());  // the bytes are on cold, hot's copy is evicted
+  const auto during = pool.BatchResolve({"k"}, false);
+  cold->Release();
+  ASSERT_TRUE(WaitUntil([&] { return pool.TransitionMetrics().succeeded == 1; }));
+  const auto after = pool.BatchResolve({"k"}, false);
+
+  ASSERT_EQ(during.front().tier, TierType::SSD);
+  ASSERT_EQ(after.front().tier, TierType::SSD);
+  const std::string state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
+  EXPECT_LE(ClassNumber(state, "state", "1", {"live", "DRAM", "keys"}), 0) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"demoted"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"reads_by_tier", "SSD"}), 2) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"reads_by_tier", "DRAM"}), -1) << state;
 }
 
 }  // namespace

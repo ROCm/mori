@@ -136,6 +136,10 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
     queued_by_tier_.assign(tier_graph_->TierCount(), 0);
     for (size_t tier = 0; tier < tier_graph_->TierCount(); ++tier) {
       const auto& node = tier_graph_->NodeAt(tier);
+      tier_watermarks_.push_back({node.high_watermark, node.low_watermark});
+    }
+    for (size_t tier = 0; tier < tier_graph_->TierCount(); ++tier) {
+      const auto& node = tier_graph_->NodeAt(tier);
       if (node.trigger == PoolOffloadTrigger::kWatermark && !node.offload_to.empty()) {
         track_access_order_ = true;
         break;
@@ -257,7 +261,7 @@ size_t PeerPool::EnqueueWatermarkCandidatesLocked(LogicalTierGraph::TierIndex ti
     // Draining a member that is not itself under pressure frees nothing that
     // was scarce, and in a mixed-medium tier it would move keys off the roomy
     // member while the full one stays full.
-    if (!tier_graph_->MemberAtOrAbove(backend_id, tier.low_watermark)) return;
+    if (!tier_graph_->MemberAtOrAbove(backend_id, tier_watermarks_[tier_index].low)) return;
     if (migrating_keys_.count(key) != 0) return;
     // A class that is dropped rather than demoted is not offloaded ahead of time either.
     if (rules_.Active() && !rules_.ShouldDemote(key)) return;
@@ -284,7 +288,7 @@ void PeerPool::MaybeEnqueueWatermarkOffloadLocked() {
     const auto& tier = tier_graph_->NodeAt(tier_index);
     if (tier.trigger != PoolOffloadTrigger::kWatermark || tier.offload_to.empty() ||
         now < tier_scan_backoff_[tier_index] ||
-        !tier_graph_->AtOrAbove(tier_index, tier.high_watermark)) {
+        !tier_graph_->AtOrAbove(tier_index, tier_watermarks_[tier_index].high)) {
       continue;
     }
     {
@@ -353,7 +357,10 @@ void PeerPool::FinishTransitionLocked(const TransitionJob& job,
   // re-placed the key meanwhile. Only the placement this transition started
   // from may be advanced to the target.
   auto placement = placements_.find(job.key);
-  if (placement != placements_.end() && placement->second == job.source_backend_id) {
+  // A read that found the key on the target before this point has already repaired the
+  // placement to it; the rules still have to hear of the move.
+  if (placement != placements_.end() && (placement->second == job.source_backend_id ||
+                                         placement->second == result.target_backend_id)) {
     placement->second = result.target_backend_id;
     if (rules_.Active()) {
       auto* target = backends_ == nullptr ? nullptr : backends_->Get(result.target_backend_id);
@@ -547,9 +554,9 @@ void PeerPool::TransitionWorkerLoop() {
     {
       std::unique_lock<std::mutex> lock(operation_mutex_);
       if (tier_graph_ != nullptr) {
-        const auto& tier = tier_graph_->NodeAt(job.source_tier);
+        const double low_watermark = tier_watermarks_[job.source_tier].low;
         const bool watermark_driven = WatermarkDrivenLocked(job);
-        if (!watermark_driven || tier_graph_->AtOrAbove(job.source_tier, tier.low_watermark)) {
+        if (!watermark_driven || tier_graph_->AtOrAbove(job.source_tier, low_watermark)) {
           if (job.evict && job.first_attempt == std::chrono::steady_clock::time_point{}) {
             job.first_attempt = std::chrono::steady_clock::now();
           }
@@ -566,7 +573,7 @@ void PeerPool::TransitionWorkerLoop() {
             dropped_key = true;
           }
           const bool still_pressured =
-              watermark_driven && tier_graph_->AtOrAbove(job.source_tier, tier.low_watermark);
+              watermark_driven && tier_graph_->AtOrAbove(job.source_tier, low_watermark);
           retry = (still_pressured && !result.success && job.attempts < 3) || evict_retry;
           // Keep the drain going without waiting for the next commit batch to
           // notice the tier is still above its low watermark. The scan skips
@@ -692,6 +699,7 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
         continue;
       }
       classes[i] = decision.cls;
+      classes[i].label = requests[i].rule_label;
     }
 
     put_orders[i] = policy_->PutOrder(*backends_, requests[i]);
@@ -793,6 +801,16 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
       }
     }
     active = std::move(retry);
+  }
+  if (rules_.Active()) {
+    for (size_t i = 0; i < requests.size(); ++i) {
+      const AllocateOutcome outcome = out[i].allocation.outcome;
+      const bool failed =
+          outcome == AllocateOutcome::kFailed || outcome == AllocateOutcome::kFailedNoSpace;
+      if (failed && !out[i].declined && !out[i].in_flight) {
+        rules_.OnRefused(classes[i], requests[i].size);
+      }
+    }
   }
   return out;
 }
@@ -1246,7 +1264,11 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
     }
     if (rules_.Active()) {
       for (size_t i = 0; i < out.size() && i < keys.size(); ++i) {
-        if (out[i].resolved.found) rules_.OnAccess(keys[i], /*read=*/true);
+        if (!out[i].resolved.found) continue;
+        rules_.OnAccess(
+            keys[i], /*read=*/true,
+            ResolvedReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),
+            out[i].tier);
       }
     }
     if (all_found || (batch_busy && busy_discards)) return out;
@@ -1401,7 +1423,12 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
       // resurrect only its LRU entry from a resolve that started earlier.
       const bool still_placed = metadata_current || placements_.find(keys[i]) != placements_.end();
       if (still_placed) TouchLocked(keys[i]);
-      if (still_placed && rules_.Active()) rules_.OnAccess(keys[i], /*read=*/true);
+      if (still_placed && rules_.Active()) {
+        rules_.OnAccess(
+            keys[i], /*read=*/true,
+            ResolvedReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),
+            out[i].tier);
+      }
       if (tier_graph_ != nullptr) {
         ++tier_read_hits_[tier_graph_->NameForBackend(out[i].backend_id)];
       }
@@ -1740,6 +1767,80 @@ bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark,
                  entry == nullptr ? std::string(backend->Name()) : entry->name,
                  TierTypeName(backend->Tier()), high_watermark, low_watermark);
   return true;
+}
+
+bool PeerPool::SetEvictionWatermarks(TierType tier, double high_watermark, double low_watermark,
+                                     std::string* error, const std::string& backend_name) {
+  const auto fail = [error](std::string reason) {
+    if (error != nullptr) *error = std::move(reason);
+    return false;
+  };
+  if (!(high_watermark > 0.0 && high_watermark <= 1.0 && low_watermark > 0.0 &&
+        low_watermark < high_watermark)) {
+    return fail("watermarks must satisfy 0 < low < high <= 1");
+  }
+  const std::string target =
+      backend_name.empty() ? std::string(TierTypeName(tier)) : "'" + backend_name + "'";
+  size_t changed = 0;
+  {
+    // Both pairs in one commit, so two callers cannot leave eviction on one pair and offload
+    // on the other.  operation_mutex_ first: the order FinishTransitionLocked wakes eviction in.
+    std::lock_guard<std::mutex> operation_lock(operation_mutex_);
+    std::lock_guard<std::mutex> lock(local_evict_mutex_);
+    const MediumBackend* one = backend_name.empty() ? nullptr : backends_->Get(backend_name);
+    const auto named = [&](const MediumBackend* backend) {
+      if (backend == nullptr) return false;
+      return backend_name.empty() ? backend->Tier() == tier : backend == one;
+    };
+    // A watermark tier offloads all its members by one pair; a call that names only some of
+    // them would move the offload level of the others without being asked to.
+    for (const auto& [backend_id, watermarks] : local_evict_) {
+      if (tier_graph_ == nullptr || !named(backends_->Get(backend_id))) continue;
+      const auto index = tier_graph_->TierIndexForBackendId(backend_id);
+      if (!index.has_value()) continue;
+      const auto& node = tier_graph_->NodeAt(*index);
+      if (node.trigger != PoolOffloadTrigger::kWatermark || node.offload_to.empty()) continue;
+      for (const auto& member : node.members) {
+        const auto* other = backends_->Get(member.backend_name);
+        if (other != nullptr && !named(other)) {
+          return fail("tier '" + node.name + "' offloads all its members by one pair and holds '" +
+                      member.backend_name + "' too: its pair cannot be set for " + target +
+                      " alone");
+        }
+      }
+    }
+    for (auto& [backend_id, watermarks] : local_evict_) {
+      if (!named(backends_->Get(backend_id))) continue;
+      watermarks = LocalEvictionWatermarks{high_watermark, low_watermark};
+      ++changed;
+      if (tier_graph_ == nullptr) continue;
+      // The same pair for watermark offload, or a tier would go on offloading at
+      // the policy file's level whatever its eviction was told.
+      if (const auto index = tier_graph_->TierIndexForBackendId(backend_id)) {
+        tier_watermarks_[*index] = LocalEvictionWatermarks{high_watermark, low_watermark};
+      }
+    }
+  }
+  if (changed == 0) {
+    return fail("no " + target + " backend evicts locally on this node");
+  }
+  MORI_UMBP_INFO("[PeerPool] eviction watermarks of {} set to high={} low={} ({} backends)", target,
+                 high_watermark, low_watermark, changed);
+  WakeLocalEviction();  // a lowered pair takes effect now, not at the next poll
+  return true;
+}
+
+std::vector<EvictionWatermarks> PeerPool::EvictionWatermarksInForce() const {
+  std::vector<EvictionWatermarks> out;
+  std::lock_guard<std::mutex> lock(local_evict_mutex_);
+  for (const auto& [backend_id, watermarks] : local_evict_) {
+    auto* backend = backends_->Get(backend_id);
+    if (backend == nullptr) continue;
+    const auto* entry = backends_->GetEntry(backend_id);
+    out.push_back({entry == nullptr ? std::string(backend->Name()) : entry->name, backend->Tier(),
+                   watermarks.high, watermarks.low});
+  }
+  return out;
 }
 
 LocalEvictionMetrics PeerPool::LocalEvictionStats() const {

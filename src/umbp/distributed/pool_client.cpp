@@ -2101,6 +2101,7 @@ void PoolClient::ExecuteLocalPutRangesBatch(const std::vector<LocalRangeWriteReq
       if (request.rule_pool != nullptr) {
         asks.back().rule_pool = *request.rule_pool;
         asks.back().rule_tag = request.rule_tag;
+        asks.back().rule_label = request.rule_label;
       }
     }
     allocations = default_pool_->BatchAllocate(asks);
@@ -2549,6 +2550,9 @@ const std::string* RulePoolOf(const KeyClasses* classes) {
 uint32_t RuleTagOf(const KeyClasses* classes, size_t i) {
   return classes != nullptr && classes->Any() ? classes->TagAt(i) : 0;
 }
+uint64_t RuleLabelOf(const KeyClasses* classes, size_t i) {
+  return classes != nullptr && classes->Any() ? classes->LabelAt(i) : 0;
+}
 
 }  // namespace
 
@@ -2660,7 +2664,8 @@ PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
                                               .size = sizes[i],
                                               .route = route,
                                               .rule_pool = rule_pool,
-                                              .rule_tag = RuleTagOf(classes, i)});
+                                              .rule_tag = RuleTagOf(classes, i),
+                                              .rule_label = RuleLabelOf(classes, i)});
       continue;
     }
     // No tier filter: every medium a peer advertises publishes registered
@@ -2675,7 +2680,8 @@ PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
         .route = route,
         .numa_hint = numa_hints != nullptr && i < numa_hints->size() ? (*numa_hints)[i] : -1,
         .rule_pool = rule_pool,
-        .rule_tag = RuleTagOf(classes, i)});
+        .rule_tag = RuleTagOf(classes, i),
+        .rule_label = RuleLabelOf(classes, i)});
   }
   return plan;
 }
@@ -2709,6 +2715,7 @@ void PoolClient::ExecuteBatchPutPlan(const BatchPutPlan& plan,
       if (item.rule_pool != nullptr) {
         asks.back().rule_pool = *item.rule_pool;
         asks.back().rule_tag = item.rule_tag;
+        asks.back().rule_label = item.rule_label;
       }
     }
     auto allocations = default_pool_->BatchAllocate(asks);
@@ -4547,8 +4554,8 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     // land where they belong.
     local_writes.push_back({original, &keys[original], object_sizes[original],
                             MakeWriteRanges(srcs[original], sizes[original], dst_offsets[original]),
-                            route.tier, route.logical_tier, rule_pool,
-                            RuleTagOf(classes, original)});
+                            route.tier, route.logical_tier, rule_pool, RuleTagOf(classes, original),
+                            RuleLabelOf(classes, original)});
   }
   // One transfer for every locally-routed key in the batch, not one per key.
   if (dbg != nullptr) {
@@ -4606,7 +4613,8 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                        .numa_hint = SourceNumaHint(srcs[original].front(), sizes[original].front()),
                        .ranges = &direct_ranges[k],
                        .rule_pool = rule_pool,
-                       .rule_tag = RuleTagOf(classes, original)});
+                       .rule_tag = RuleTagOf(classes, original),
+                       .rule_label = RuleLabelOf(classes, original)});
     }
     if (!plan.remote_groups.empty()) {
       PhaseTimer remote_timer(dbg ? &dbg->remote : nullptr);
@@ -4765,7 +4773,10 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                              : SourceNumaHint(srcs[original].front(), sizes[original].front()));
       sub_routes.push_back(routes[route_index]);
       sub_originals.push_back(original);
-      if (rule_pool != nullptr) sub_classes.tags.push_back(RuleTagOf(classes, original));
+      if (rule_pool != nullptr) {
+        sub_classes.tags.push_back(RuleTagOf(classes, original));
+        sub_classes.labels.push_back(RuleLabelOf(classes, original));
+      }
     }
 
     if (!sub_keys.empty()) {
@@ -6011,9 +6022,17 @@ bool PoolClient::SetLocalEvictionHooks(LocalEvictionHooks hooks) {
 }
 
 size_t PoolClient::BatchSetKeyClass(const std::string& pool, const std::vector<std::string>& keys,
-                                    const std::vector<uint32_t>& tags) {
+                                    const std::vector<uint32_t>& tags,
+                                    const std::vector<uint64_t>& labels) {
   if (!initialized_ || default_pool_ == nullptr) return 0;
-  return default_pool_->Rules().Retag(pool, keys, tags);
+  return default_pool_->Rules().Retag(pool, keys, tags, labels);
+}
+
+bool PoolClient::ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects,
+                                 uint32_t slice_us, PoolObjectPage* page) {
+  if (!initialized_ || default_pool_ == nullptr || page == nullptr) return false;
+  default_pool_->Rules().ListObjects(cursor, epoch, max_objects, int64_t{slice_us} * 1000, page);
+  return true;
 }
 
 bool PoolClient::SetPoolRules(const std::string& pool, const std::string& table_json,
@@ -6034,7 +6053,30 @@ bool PoolClient::SetPoolRules(const std::string& pool, const std::string& table_
 
 std::string PoolClient::GetPoolRulesState() {
   if (!initialized_ || default_pool_ == nullptr) return {};
-  return default_pool_->Rules().StateJson();
+  return default_pool_->Rules().StateJson(default_pool_->EvictionWatermarksInForce());
+}
+
+bool PoolClient::SetEvictionWatermarks(const std::string& tier, double high_watermark,
+                                       double low_watermark, std::string* error) {
+  if (!initialized_ || default_pool_ == nullptr) {
+    if (error != nullptr) *error = "the pool is not initialized";
+    return false;
+  }
+  for (TierType type : {TierType::HBM, TierType::DRAM, TierType::SSD}) {
+    if (tier == TierTypeName(type)) {
+      return default_pool_->SetEvictionWatermarks(type, high_watermark, low_watermark, error);
+    }
+  }
+  // One backend, under the name the state's eviction_watermarks lists it by.
+  static constexpr std::string_view kBackend = "backend:";
+  if (tier.size() > kBackend.size() && tier.compare(0, kBackend.size(), kBackend) == 0) {
+    return default_pool_->SetEvictionWatermarks(TierType::UNKNOWN, high_watermark, low_watermark,
+                                                error, tier.substr(kBackend.size()));
+  }
+  if (error != nullptr) {
+    *error = "unknown tier '" + tier + "' (HBM, DRAM, SSD or backend:<name>)";
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -6331,6 +6373,12 @@ void PoolClient::PublishNodeStateGauges() {
                          static_cast<double>(total_keys));
 
   if (default_pool_ == nullptr) return;
+  metric_sink_->SetGauge(MORI_UMBP_METRIC_CLIENT_START_TIME,
+                         MORI_UMBP_METRIC_CLIENT_START_TIME_HELP, {},
+                         static_cast<double>(default_pool_->Rules().StartedUnixS()));
+  metric_sink_->SetGauge(
+      MORI_UMBP_METRIC_CLIENT_PUBLISH_TIME, MORI_UMBP_METRIC_CLIENT_PUBLISH_TIME_HELP, {},
+      std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
   for (const auto& [name, logical] : default_pool_->LogicalTierCapacities()) {
     const auto& cap = logical.capacity;
     const MetricSink::Labels labels = {{"logical_tier", name},

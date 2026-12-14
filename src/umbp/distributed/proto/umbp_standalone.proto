@@ -27,6 +27,10 @@ service UMBPStandalone {
   rpc BatchSetKeyClass(KeyClassRequest) returns (CountResponse);
   rpc SetPoolRules(PoolRulesRequest) returns (BoolResponse);
   rpc GetPoolRulesState(Empty) returns (PoolRulesStateResponse);
+  // IUMBPClient::SetEvictionWatermarks; a server without it answers UNIMPLEMENTED.
+  rpc SetEvictionWatermarks(EvictionWatermarksRequest) returns (BoolResponse);
+  // IUMBPClient::ListPoolObjects; a server without it answers UNIMPLEMENTED.
+  rpc ListPoolObjects(PoolObjectsRequest) returns (PoolObjectsResponse);
 
   rpc Clear(Empty) returns (BoolResponse);
   rpc Flush(Empty) returns (BoolResponse);
@@ -101,12 +105,36 @@ message BatchKeysRequest {
 message PutClasses {
   string pool = 1;
   repeated uint32 tags = 2;
+  // One 64-bit name per key, or none (see KeyClassRequest.labels).
+  repeated uint64 labels = 3;
 }
 
 message KeyClassRequest {
   string pool = 1;
   repeated string keys = 2;
   repeated uint32 tags = 3;
+  // One per key, or none: the caller's 64-bit name of each object.
+  repeated fixed64 labels = 4;
+}
+
+message PoolObjectsRequest {
+  uint64 cursor = 1;
+  uint64 epoch = 2;
+  uint32 max_objects = 3;  // 0: the server's default
+  uint32 slice_us = 4;     // 0: the server's default
+  uint32 gap_us = 5;
+}
+
+message PoolObjectsResponse {
+  bytes records = 1;  // PoolObjectRecord x n (umbp/distributed/types.h)
+  uint64 cursor = 2;
+  uint64 epoch = 3;
+  bool done = 4;
+  bool restarted = 5;
+  repeated string pools = 6;
+  double now_unix_s = 7;
+  uint64 max_hold_ns = 8;
+  uint64 slices = 9;
 }
 
 message PoolRulesRequest {
@@ -116,6 +144,12 @@ message PoolRulesRequest {
 
 message PoolRulesStateResponse {
   string json = 1;
+}
+
+message EvictionWatermarksRequest {
+  string tier = 1;  // HBM, DRAM or SSD, or backend:<name> for one backend
+  double high_watermark = 2;
+  double low_watermark = 3;
 }
 
 message PutRequest {

@@ -135,6 +135,41 @@ struct LocalEvictionMetrics {
   uint64_t master_keys = 0;   // of `keys`, those the candidate source ranked
 };
 
+// The eviction watermarks in force for one locally evicting backend.
+struct EvictionWatermarks {
+  std::string backend;
+  TierType tier = TierType::UNKNOWN;
+  double high = 0.0;
+  double low = 0.0;
+};
+
+// One stored object of a pool-rules class, as ListPoolObjects gives it: 32 bytes,
+// little-endian, no key and no content.
+struct PoolObjectRecord {
+  uint64_t label;    // the name its caller gave it with its class (BatchSetKeyClass); 0 = none
+  uint64_t bytes;    // what it occupies
+  uint32_t tag;      // its class
+  uint32_t idle_ms;  // since its last use; saturates
+  uint32_t age_ms;   // since it was stored; saturates
+  uint16_t reads;    // since it was stored; saturates
+  uint8_t pool;      // index into PoolObjectPage::pools
+  uint8_t tier;      // TierType
+};
+static_assert(sizeof(PoolObjectRecord) == 32, "the listing's record is 32 bytes");
+
+// One step of a listing of the stored objects (IUMBPClient::ListPoolObjects).
+struct PoolObjectPage {
+  std::string records;             // PoolObjectRecord x n
+  uint64_t cursor = 0;             // where the next call goes on
+  uint64_t epoch = 0;              // the shape of the key table this listing walks
+  bool done = false;               // the walk reached the end
+  bool restarted = false;          // the table was rebuilt: `records` starts over from here
+  std::vector<std::string> pools;  // pool names, by PoolObjectRecord::pool
+  double now_unix_s = 0;           // when the last slice was taken
+  uint64_t max_hold_ns = 0;        // the longest one slice held the rules lock
+  uint64_t slices = 0;             // lock holds this page took
+};
+
 struct ExternalKvHitCountEntry {
   std::string hash;
   uint64_t hit_count_total = 0;
@@ -247,11 +282,16 @@ struct EvictionOffer {
 struct KeyClasses {
   std::string pool;
   std::vector<uint32_t> tags;
+  // One 64-bit name per key, or none: kept with the key and given back by
+  // ListPoolObjects.  UMBP never reads it.  Labels that do not fit the batch
+  // are ignored.  Not carried by a put the master routes to another node.
+  std::vector<uint64_t> labels;
 
   bool Any() const { return !pool.empty(); }
   // Whether the tags fit a put of `keys` keys.
   bool Fits(size_t keys) const { return pool.empty() || tags.size() == 1 || tags.size() == keys; }
   uint32_t TagAt(size_t i) const { return tags.size() == 1 ? tags[0] : tags[i]; }
+  uint64_t LabelAt(size_t i) const { return i < labels.size() ? labels[i] : 0; }
 };
 
 /// What a process that keeps a faster cache of its own above this node's store
