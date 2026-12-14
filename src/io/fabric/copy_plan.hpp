@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <variant>
 #include <vector>
@@ -46,4 +47,22 @@ struct CopyPlan {
 // maxBlocks must be positive. No allocation addresses are dereferenced.
 CopyPlan PlanCopy(std::vector<CopySegment> segments, uint32_t maxBlocks, bool kernelLoaded,
                   bool remoteIsSrc = false);
+
+// One op of ROCr's batch copy: parallel arrays, an entry per contiguous copy.
+struct SdmaOp {
+  std::vector<void*> src;
+  std::vector<void*> dst;
+  std::vector<size_t> size;
+};
+// Entries one op carries, and the bytes one entry does: a longer segment is cut,
+// so no entry depends on how a ROCr splits a copy beyond one SDMA packet.
+inline constexpr size_t kSdmaEntriesPerOp = 1024;
+inline constexpr uint64_t kSdmaMaxEntryBytes = 512ull << 20;
+// A plan's segments as SDMA ops, in order. No address is dereferenced.
+std::vector<SdmaOp> PlanSdmaOps(const std::vector<CopySegment>& segments,
+                                size_t entriesPerOp = kSdmaEntriesPerOp,
+                                uint64_t maxEntryBytes = kSdmaMaxEntryBytes);
+
+// Whether the environment asks for `name`: set, and not "", "0", "off" or "false".
+bool EnvAsks(const char* name);
 }  // namespace mori::io::fabric
