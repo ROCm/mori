@@ -22,6 +22,8 @@
 #include "umbp/local/tiers/ssd_tier.h"
 
 #include <fcntl.h>
+#include <pthread.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -29,6 +31,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -36,6 +39,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "mori/utils/mori_log.hpp"
@@ -57,6 +61,38 @@ namespace {
 // evicting part of it.  Eight keeps a pass between the default watermarks
 // (0.9 -> 0.7) to a couple of segments' worth of keys.
 constexpr uint64_t kMinSegmentsPerTier = 8;
+
+// The scanner reads only segment_<id>.log files, so the lock file needs no
+// special case anywhere else.
+constexpr char kDirLockFile[] = "umbp_ssd.lock";
+// How long a new tier waits for a previous process that still closes the
+// directory, for example a restart right after a SIGTERM.  Tests shorten it.
+std::atomic<int64_t> dir_lock_wait_ms{10000};
+
+// The lock fds of the live tiers.  A flock belongs to the open file, and a
+// child that fork() makes shares that file.  The child closes these fds, so
+// that a child that outlives its parent does not keep a directory locked.
+struct LockFds {
+  std::mutex mu;
+  std::unordered_set<int*> fds;  // guarded by mu
+};
+
+LockFds& Locks() {
+  // Never deleted: a tier can close after the static destructors ran.
+  static LockFds* locks = [] {
+    auto* l = new LockFds;
+    pthread_atfork([] { Locks().mu.lock(); }, [] { Locks().mu.unlock(); },
+                   [] {
+                     for (int* fd : Locks().fds) {
+                       if (*fd >= 0) close(*fd);
+                       *fd = -1;
+                     }
+                     Locks().mu.unlock();
+                   });
+    return l;
+  }();
+  return *locks;
+}
 
 template <typename Fn>
 class ScopeExit {
@@ -100,6 +136,7 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
   }
   writer_ = std::make_unique<segment::Writer>(*io_driver_, ssd_config_.verify_crc);
   fs::create_directories(dir_);
+  LockDir();
 
   segment_size_ = ssd_config_.segment_size_bytes;
   const uint64_t slice = (capacity_ / kMinSegmentsPerTier) & ~(segment::kRecordAlign - 1);
@@ -216,6 +253,59 @@ void SSDTier::DropUnparsedTailsLocked() {
     seg.write_offset = seg.scanned_offset;
   }
   index_.RecomputeDiskBytes();
+}
+
+SSDTier::DirLock::~DirLock() {
+  {
+    std::lock_guard<std::mutex> lock(Locks().mu);
+    Locks().fds.erase(&fd);
+  }
+  if (fd >= 0) close(fd);  // releases the flock
+}
+
+void SSDTier::SetDirLockWaitForTest(std::chrono::milliseconds wait) {
+  dir_lock_wait_ms.store(wait.count());
+}
+
+// flock() locks belong to the open file, so a second SSDTier on dir_ is refused
+// in this process as well as in another one.
+void SSDTier::LockDir() {
+  const std::string path = dir_ + "/" + kDirLockFile;
+  int open_errno = 0;
+  {
+    // Under the registry lock, so that a fork cannot come between the open and
+    // the registration.
+    std::lock_guard<std::mutex> lock(Locks().mu);
+    dir_lock_.fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    open_errno = errno;
+    if (dir_lock_.fd >= 0) Locks().fds.insert(&dir_lock_.fd);
+  }
+  if (dir_lock_.fd < 0) {
+    throw std::runtime_error("[SSDTier] " + dir_ + ": cannot open lock file " + path + ": " +
+                             std::strerror(open_errno));
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(dir_lock_wait_ms.load());
+  while (flock(dir_lock_.fd, LOCK_EX | LOCK_NB) != 0) {
+    const int err = errno;
+    if (err == EINTR) continue;
+    if (err == ENOLCK || err == EOPNOTSUPP) {
+      MORI_UMBP_WARN(
+          "[SSDTier] {}: this filesystem cannot lock {} ({}). A second process on this "
+          "directory is not detected",
+          dir_, path, std::strerror(err));
+      return;
+    }
+    if (err != EWOULDBLOCK) {
+      throw std::runtime_error("[SSDTier] " + dir_ + ": cannot lock " + path + ": " +
+                               std::strerror(err));
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      throw std::runtime_error("[SSDTier] " + dir_ + ": another UMBP store uses this directory (" +
+                               path + " is locked). Give each store its own ssd.storage_dir");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
 }
 
 SSDTier::~SSDTier() {

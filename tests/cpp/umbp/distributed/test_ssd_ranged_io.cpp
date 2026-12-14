@@ -146,7 +146,9 @@ class SsdRangedIoTest : public ::testing::Test {
     // The SSD tier's own knobs live on UMBPConfig, not on the distributed
     // block: DistributedClient lowers config.ssd into PeerSsdConfig::ssd, and
     // only the *enabled* flag comes from the medium selector.
-    config.ssd.storage_dir = ssd_dir_.string();
+    // One directory per node: the SSD tier locks its directory, so two
+    // clients in one test cannot share it.
+    config.ssd.storage_dir = (ssd_dir_ / node_id).string();
     config.ssd.capacity_bytes = 64ULL * 1024 * 1024;
     config.ssd.io.backend = UMBPIoBackend::Posix;  // avoid io_uring container flakiness
 

@@ -204,6 +204,7 @@ for HiCache's L3 path to initialize, but `random` routing skips any node that
 | Node comes up with an empty cache after an upgrade | On-disk record format changed; older records are dropped on version mismatch |
 | Tier fills far earlier than expected | Capacity is charged in padded bytes — small values pay up to 16× |
 | SSD used is well above the live data | Used counts dead records until their segment file empties. Compare `mori_umbp_backend_medium_state{state="live_bytes"}` with it; `medium_events_total{event="segment_deleted"}` should grow while the tier evicts |
+| Startup fails with `another UMBP store uses this directory` | Another live process holds the lock file `umbp_ssd.lock` of a directory in `ssd_storage_dir`. Give each store its own directories. A new store waits up to 10 s for the lock, so a restart right after a stop starts when the old process exits in that time |
 | Startup rejects `medium: SSD` | `ssd.capacity_bytes` or `ssd.segment_size_bytes` is 0 — the selected medium must be sized |
 | A config key seems to do nothing | `extra_config` is an allow-list; unknown or wrong-mode keys are ignored with a warning. Grep the engine log for `UMBPStore:` |
 | Reads keep missing after killing/relaunching a node several times | The master drops a dead client only after it has missed heartbeats for `heartbeat_ttl × max_missed_heartbeats`; until then its entry stays capacity-weighted and `random` can still pick it. Restart `umbp_master` along with every engine/worker whenever node topology (count, capacity, drives) changes |
