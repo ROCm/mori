@@ -205,6 +205,8 @@ class IMasterMetadataStore {
   // internally for !is_full_sync, but is_full_sync MUST apply
   // atomically per key (a half-applied replace would leave the index
   // in a torn state).
+  // A full sync sent as parts (HeartbeatRequest.full_sync_epoch) reaches
+  // this method as one call with all of its events.
   virtual HeartbeatResult ApplyHeartbeat(
       const std::string& node_id, uint64_t seq, std::chrono::system_clock::time_point now,
       const std::map<TierType, TierCapacity>& caps, const std::vector<KvEvent>& events,

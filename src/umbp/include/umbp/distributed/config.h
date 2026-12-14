@@ -89,6 +89,9 @@ struct ClientRegistryConfig {
   // Serve GetEvictionCandidates and stop EvictKey rounds for peers that evict
   // for themselves.  False emulates an older Master.
   bool advertise_peer_driven_eviction = true;
+  // Accept a full sync sent as several heartbeats.  False emulates an older
+  // Master, which would take each part for a whole sync.
+  bool advertise_full_sync_parts = true;
 };
 
 struct EvictionConfig {
