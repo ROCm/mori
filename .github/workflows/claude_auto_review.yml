@@ -180,13 +180,18 @@ jobs:
             Do NOT post inline comments for findings already handled as thread updates.
 
             **Always (both cases):**
-            - Use `gh pr comment` to post ONLY a short top-level summary. Do NOT repeat
-              individual findings in the top-level comment — those belong inline.
+            - Do NOT post a top-level comment (no `gh pr comment`). The workflow posts
+              one itself, from the triage in Step 4.
             - Do NOT post intermediate analysis steps or thinking-out-loud to the PR.
-            - Only post GitHub comments — do not submit review text as messages.
             - NEVER post the same issue twice as a new inline comment.
+
+            ## Step 4 — Triage for the human reviewer
+            Read `.claude/skills/review-mori-pr/TRIAGE.md` and return the triage it
+            describes as your final structured output. It covers the PR as it stands
+            now, on a re-review too, and counts every inline finding that is still open.
           claude_args: |
             --allowedTools "Skill,mcp__github_inline_comment__create_inline_comment,Bash(gh *),Bash(git *),Bash(jq *),Bash(head *),Bash(grep *),Read,Grep,Glob" --mcp-config ${{ steps.mcp.outputs.file }}
+            --json-schema '{"type":"object","properties":{"verdict":{"type":"string"},"what_it_does":{"type":"string"},"areas":{"type":"string"},"effort":{"type":"string","enum":["low","medium","high"]},"effort_reason":{"type":"string"},"risks":{"type":"array","items":{"type":"string"}},"look_first":{"type":"array","items":{"type":"string"}},"not_checked":{"type":"array","items":{"type":"string"}}},"required":["verdict","what_it_does","areas","effort","effort_reason","risks","look_first","not_checked"],"additionalProperties":false}'
           settings: |
             {
               "hasCompletedOnboarding": true
@@ -198,6 +203,81 @@ jobs:
         with:
           name: claude-execution-log
           path: ${{ steps.claude-code.outputs.execution_file }}
+
+      # One comment per PR, rewritten on every review, that tells a human how much
+      # of their own review the PR needs. The text fields come from the model's
+      # structured output (rules: .claude/skills/review-mori-pr/TRIAGE.md); the
+      # size, the finding counts and the label are worked out here, so they do
+      # not depend on the model. The output is passed through the environment
+      # and only ever read by jq: it is model text about an untrusted PR.
+      - name: Post triage comment and effort label
+        if: always() && steps.claude-code.outputs.structured_output != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIAGE: ${{ steps.claude-code.outputs.structured_output }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.client_payload.pull_number || inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          marker='<!-- claude-review-triage -->'
+          effort="$(jq -r '.effort // empty' <<<"$TRIAGE")"
+          case "$effort" in
+            low|medium|high) ;;
+            *) echo "::warning::no usable triage in the review output; nothing posted"; exit 0 ;;
+          esac
+
+          pr_json="$(gh api "repos/$REPO/pulls/$PR")"
+          # Review threads this bot opened, by resolved state. GraphQL reports a
+          # bot's login without the "[bot]" suffix.
+          threads="$(gh api graphql -f owner="${REPO%/*}" -f name="${REPO#*/}" -F number="$PR" -f query='
+            query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { author { login } } } } }
+              } }
+            }' | jq -c '[.data.repository.pullRequest.reviewThreads.nodes[]
+                         | select((.comments.nodes[0].author.login // "") | test("^(github-actions|claude)(\\[bot\\])?$"))]
+                        | {open: (map(select(.isResolved | not)) | length), resolved: (map(select(.isResolved)) | length)}')"
+
+          body="$(jq -rn --arg marker "$marker" --argjson t "$TRIAGE" --argjson pr "$pr_json" --argjson th "$threads" '
+            def bullets: if length == 0 then "- none" else map("- " + (gsub("[\r\n]+"; " "))) | join("\n") end;
+            def oneline: gsub("[\r\n]+"; " ");
+            ($t.effort | (.[0:1] | ascii_upcase) + .[1:]) as $effort
+            | [ $marker,
+                "## Claude review: \($t.verdict | oneline)",
+                "",
+                "**Suggested human effort:** \($effort). \($t.effort_reason | oneline)",
+                "**What it does:** \($t.what_it_does | oneline)",
+                "**Size:** +\($pr.additions) / -\($pr.deletions) lines, \($pr.changed_files) files (\($t.areas | oneline))",
+                "",
+                "**Risk:**", ($t.risks | bullets),
+                "",
+                "**Look here first:**", ($t.look_first | bullets),
+                "",
+                "**Claude findings:** \($th.open) open, \($th.resolved) resolved (inline threads)",
+                "",
+                "**Not checked:**", ($t.not_checked | bullets),
+                "",
+                "<sub>A triage aid, not an approval: Claude read the code and did not build or run it. Reviewed at \($pr.head.sha[0:9]); comment `/claude-review` for a re-review.</sub>"
+              ] | join("\n")')"
+
+          existing="$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            | jq -s --arg marker "$marker" 'add // [] | map(select((.body // "") | startswith($marker))) | first | .id // empty')"
+          if [ -n "$existing" ]; then
+            jq -n --arg body "$body" '{body: $body}' | gh api -X PATCH "repos/$REPO/issues/comments/$existing" --input - >/dev/null
+            echo "updated triage comment $existing"
+          else
+            jq -n --arg body "$body" '{body: $body}' | gh api -X POST "repos/$REPO/issues/$PR/comments" --input - >/dev/null
+            echo "posted triage comment"
+          fi
+
+          # Exactly one review-effort-* label. A label that does not exist in the
+          # repository makes the POST fail; say which one instead of failing the job.
+          for l in low medium high; do
+            [ "$l" = "$effort" ] || gh api -X DELETE "repos/$REPO/issues/$PR/labels/review-effort-$l" >/dev/null 2>&1 || true
+          done
+          jq -n --arg l "review-effort-$effort" '{labels: [$l]}' \
+            | gh api -X POST "repos/$REPO/issues/$PR/labels" --input - >/dev/null \
+            || echo "::warning::could not add label review-effort-$effort (create it in the repository's labels)"
 
       - name: Remove claude-review label
         if: always() && github.event.client_payload.pull_number
