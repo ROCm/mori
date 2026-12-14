@@ -78,7 +78,7 @@
 #define MORI_V2SDMA_FIELDQ_MIN 1536
 #endif
 #ifndef MORI_V2SDMA_COOP_MIN
-#define MORI_V2SDMA_COOP_MIN 2048  // dispatch: from this many tokens the blocks split the count
+#define MORI_V2SDMA_COOP_MIN 2048  // dispatch: blocks split the count from here (above blockDim)
 #endif
 #ifndef MORI_V2SDMA_SMALL
 #define MORI_V2SDMA_SMALL 0  // DispatchSmall: few rows to a peer go as one post
@@ -686,15 +686,15 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   }
 
   // Count: this rank's tokens with an entry for p, ahead of the first placement (it needs the
-  // base). Up to warpSize tokens pass 0 holds them all and counts them itself. From COOP_MIN
-  // tokens block b counts its 1 / gridDim share for every peer into destPeTokenCounter (zero
-  // between rounds), then the blocks meet once on dispatchGridBarrier (the exit ticket then ends
-  // at 2 gridDim).
+  // base). Up to blockDim tokens pass 0 holds them all and counts them itself. Past blockDim,
+  // from COOP_MIN tokens block b counts its 1 / gridDim share for every peer into
+  // destPeTokenCounter (zero between rounds), then the blocks meet once on dispatchGridBarrier (the
+  // exit ticket then ends at 2 gridDim).
   // Replay (args.replayMode): the routing is the dest map the last fresh round wrote (the
   // handle's), not the indices; no count and no reservation; the slots come out the same, and the
   // rows go to the bases that round staged.
   const bool replay = args.replayMode != 0;
-  const bool early = !replay && tokens <= warpSize;
+  const bool early = !replay && tokens <= thdNum;
   const bool coop = !replay && !early && tokens >= MORI_V2SDMA_COOP_MIN;
   const bool vecIds = (reinterpret_cast<uintptr_t>(args.tokenIndices) & 15) == 0;
   constexpr int kCountU = 4;  // coop: tokens per thread per step, their loads issued together
@@ -812,7 +812,8 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   bool onePost = false, posted = false;
   const int nf = 1 + (args.weightsBuf != nullptr) + (args.scalesBuf != nullptr && scaleBytes > 0);
   int carry = 0;  // p's tokens before this pass
-  for (int base = 0, width = warpSize; base < tokens; base += width, width = thdNum) {
+  for (int base = 0, width = early ? thdNum : warpSize; base < tokens;
+       base += width, width = thdNum) {
     // Lane = token: its first entry for p. Block p nulls p's later entries, block 0 the dropped.
     const int tok = base + thdId;
     int first = -1;

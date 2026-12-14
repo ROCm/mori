@@ -96,8 +96,8 @@ MORI_JIT_EXTRA_FLAGS=-DMORI_V2SDMA_LMIN=1 so even the small shapes stream in
 several chunks. MORI_V2_SDMA_COMBINE=pair runs every scenario on the pair;
 MORI_V2_SDMA_STREAM_BLOCKS and MORI_V2_SDMA_RECV_BLOCKS ("tokens:blocks,...")
 set the streamed combine's and the pair receive's grids, and
--DMORI_V2SDMA_COOP_MIN=1 puts every dispatch of more than a wavefront of tokens
-on the blocks' shared count.
+-DMORI_V2SDMA_COOP_MIN=1 puts every dispatch of more than one block of tokens
+(256) on the blocks' shared count.
 
 The swept shapes are chosen for the two things that have actually broken:
 top-k that does not divide the wavefront (64 % 6 == 4, DeepSeek-V4's shape), and
