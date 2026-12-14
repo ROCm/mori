@@ -34,7 +34,10 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -132,8 +135,19 @@ class LoopPeer final : public PeerApi {
     if (restarted) return {Status::Error("owner incarnation changed"), "replacement"};
     return {owner->ReleaseRead(op, incarnation, drained), owner->Incarnation()};
   }
+  PeerHoldsResult Holds(const std::string& group, const std::vector<std::string>& keys,
+                        const std::vector<uint64_t>& units,
+                        const std::string& layout = "") override {
+    ++holds;
+    // The question is answered when it is asked; a test may hold the reply.
+    auto result = owner->Holds(group, keys, units, layout);
+    while (block_holds) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ++holds_answered;
+    return result;
+  }
   PoolManager* owner;
-  std::atomic<int> probes{0}, acquires{0}, releases{0};
+  std::atomic<int> probes{0}, acquires{0}, releases{0}, holds{0}, holds_answered{0};
+  std::atomic<bool> block_holds{false};
   std::atomic<bool> lose_release{false};
   std::atomic<bool> restarted{false};
   std::atomic<bool> throw_release{false};
@@ -1144,6 +1158,267 @@ INSTANTIATE_TEST_SUITE_P(UnlockedCalls, L1QuarantineWindowTest,
                          ::testing::Values("StoreProbe", "StoreFetch", "PeerProbe", "PeerFetch",
                                            "WriteBack"),
                          [](const auto& info) { return info.param; });
+
+// ---- Peer last copy (UMBP_L1_PEER_LAST_COPY): "dst" writes to a store, "src"
+// is the peer whose pools it asks about before it does.
+
+class RecordingStore final : public BackingStore {
+ public:
+  bool AddMemory(void*, uint64_t, int, std::string*, const ExternalMemory* = nullptr) override {
+    return true;
+  }
+  void RemoveMemory(void*) override {}
+  std::vector<bool> Write(const std::string&, const std::vector<Block>& blocks) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& block : blocks) keys_.insert(block.key);
+    return std::vector<bool>(blocks.size(), true);
+  }
+  std::vector<bool> Read(const std::string&, const std::vector<Block>& blocks) override {
+    return std::vector<bool>(blocks.size(), false);
+  }
+  std::vector<bool> Contains(const std::string&, const std::vector<std::string>& keys) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<bool> out;
+    for (const auto& key : keys) out.push_back(keys_.count(key) != 0);
+    return out;
+  }
+  bool Has(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return keys_.count(key) != 0;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::set<std::string> keys_;
+};
+
+// A peer from before Holds: it serves reads, and inherits the call's default.
+class PeerWithoutHolds final : public PeerApi {
+ public:
+  explicit PeerWithoutHolds(std::shared_ptr<PeerApi> real) : real_(std::move(real)) {}
+  PeerProbeResult Probe(const std::string& group, const std::vector<std::string>& keys,
+                        const std::vector<uint64_t>& units,
+                        const std::string& layout = "") override {
+    return real_->Probe(group, keys, units, layout);
+  }
+  PeerReadResult AcquireRead(const PeerReadRequest& request) override {
+    return real_->AcquireRead(request);
+  }
+  PeerReleaseResult ReleaseRead(const std::string& op, const std::string& incarnation,
+                                bool drained) override {
+    return real_->ReleaseRead(op, incarnation, drained);
+  }
+
+ private:
+  std::shared_ptr<PeerApi> real_;
+};
+
+class L1PeerLastCopyTest : public L1PeerTest {
+ protected:
+  static constexpr uint32_t kTtlMs = 10000;
+  void TearDown() override { dest.reset(); }  // its writer reads this fixture's clock
+  // Replace "dst" by one with a store under it, a writer ahead that reaches
+  // every slot, and a clock the test moves.
+  void Bring(bool peer_last_copy, std::shared_ptr<PeerApi> asked = nullptr) {
+    ASSERT_TRUE(dest->Detach("dst").ok);
+    dest = std::make_unique<PoolManager>(dest_api, [this] {
+      return PoolManager::Clock::time_point(std::chrono::milliseconds(clock_ms.load()));
+    });
+    dest->ConfigurePeers({asked ? asked : std::static_pointer_cast<PeerApi>(peer)});
+    store = std::make_shared<RecordingStore>();
+    BackingStoreOptions options;
+    options.ahead = 1.0;
+    options.peer_last_copy = peer_last_copy;
+    options.peer_last_copy_ttl_ms = kTtlMs;
+    dest->SetBackingStore(store, options);
+    Attach(*dest, "dst", 2);
+  }
+  // Publish `keys` in "dst" and release them: cached, the writer ahead's to look at.
+  std::vector<uint32_t> Cache(const std::vector<std::string>& keys) {
+    auto slots = Publish(*dest, "dst", keys);
+    for (uint32_t slot : slots) EXPECT_TRUE(dest->Apply("dst", {{OpKind::kRelease, slot, ""}}).ok);
+    return slots;
+  }
+  void Release(const std::vector<uint32_t>& slots) {
+    for (uint32_t slot : slots) EXPECT_TRUE(dest->Apply("dst", {{OpKind::kRelease, slot, ""}}).ok);
+  }
+  // Take every slot of "dst", which evicts what it caches, and give them back.
+  void EvictAll() {
+    auto got = dest->Allocate("dst", kSlots);
+    EXPECT_EQ(got.slots.size(), kSlots);
+    Release(got.slots);
+  }
+  PoolStats Dst() {
+    for (const auto& row : dest->Stats())
+      if (row.pool_id == "dst") return row;
+    ADD_FAILURE() << "no dst pool";
+    return {};
+  }
+  static bool Eventually(const std::function<bool()>& done) {
+    for (int i = 0; i < 1000; ++i) {
+      if (done()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return done();
+  }
+  std::atomic<int64_t> clock_ms{1000000};
+  std::shared_ptr<RecordingStore> store;
+};
+
+TEST_F(L1PeerLastCopyTest, HoldsAnswersEachKeyOnItsOwnAndPinsNothing) {
+  auto slots = Publish(*source, "src", {"a", "b"});
+  auto late = source->Allocate("src", 1).slots;
+  ASSERT_TRUE(source->Apply("src", {{OpKind::kPublish, late[0], "late"}}, /*stamp=*/900).ok);
+  auto answer = source->Holds("g", {"a", "missing", "b", "late"}, {16, 4});
+  ASSERT_TRUE(answer.status.ok) << answer.status.error;
+  EXPECT_EQ(answer.held, (std::vector<bool>{true, false, true, false}));  // no prefix rule
+  ASSERT_TRUE(source->Commit("src", 900).ok);  // the copy has landed: readable, so held
+  EXPECT_EQ(source->Holds("g", {"late"}, {16, 4}).held, (std::vector<bool>{true}));
+  // No read reference: the owner may change the content at once.
+  EXPECT_TRUE(source->Apply("src", {{OpKind::kPublish, slots[0], "replacement"}}).ok);
+  EXPECT_EQ(source->Holds("g", {"a", "replacement"}, {16, 4}).held,
+            (std::vector<bool>{false, true}));
+  // As Probe: another shape is refused, an unknown group holds nothing, and
+  // a server that is no fetch source holds nothing.
+  EXPECT_FALSE(source->Holds("g", {"b"}, {16, 5}).status.ok);
+  EXPECT_EQ(source->Holds("other", {"b"}, {16, 4}).held, (std::vector<bool>{false}));
+  source->SetPeerSource(false);
+  EXPECT_EQ(source->Holds("g", {"b"}, {16, 4}).held, (std::vector<bool>{false}));
+}
+
+TEST_F(L1PeerLastCopyTest, SwitchedOffNoPeerIsAskedAndEveryLastCopyIsWritten) {
+  Bring(/*peer_last_copy=*/false);
+  Publish(*source, "src", {"a"});
+  Cache({"a", "b"});
+  ASSERT_TRUE(Eventually([&] { return Dst().written_ahead_slots == 2; }));
+  EvictAll();
+  EXPECT_EQ(peer->holds, 0);
+  EXPECT_TRUE(store->Has("a"));
+  EXPECT_TRUE(store->Has("b"));
+  const PoolStats stats = Dst();
+  EXPECT_EQ(stats.offered_slots, 2u);
+  EXPECT_EQ(stats.written_back_slots, 0u);
+  EXPECT_EQ(stats.lost_slots, 0u);
+  EXPECT_EQ(stats.peer_held_ahead_slots, 0u);
+  EXPECT_EQ(stats.peer_held_evictions, 0u);
+  EXPECT_EQ(stats.peer_holds_calls, 0u);
+  EXPECT_EQ(stats.peer_holds_keys, 0u);
+}
+
+TEST_F(L1PeerLastCopyTest, AKeyThePeerHoldsIsNotWrittenAheadNorAtItsEviction) {
+  Bring(/*peer_last_copy=*/true);
+  Publish(*source, "src", {"a"});
+  Cache({"a", "b"});
+  ASSERT_TRUE(Eventually([&] {
+    const PoolStats stats = Dst();
+    return stats.peer_held_ahead_slots == 1 && stats.written_ahead_slots == 1;
+  }));
+  EXPECT_TRUE(store->Has("b"));  // the peer does not hold it: written as ever
+  EXPECT_FALSE(store->Has("a"));
+  // The answer is fresh: the writer does not ask about "a" again.
+  const int asked = peer->holds;
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(peer->holds, asked);
+  EvictAll();  // asks nobody
+  EXPECT_EQ(peer->holds, asked);
+  EXPECT_FALSE(store->Has("a"));
+  const PoolStats stats = Dst();
+  EXPECT_EQ(stats.peer_held_evictions, 1u);
+  EXPECT_EQ(stats.peer_held_ahead_slots, 1u);
+  EXPECT_EQ(stats.lost_slots, 0u);  // not counted lost
+  EXPECT_EQ(stats.written_back_slots, 0u);
+  EXPECT_EQ(stats.offered_slots, 1u);
+  EXPECT_EQ(stats.peer_holds_calls, static_cast<uint64_t>(asked));
+  EXPECT_GE(stats.peer_holds_keys, 2u);
+  // The peer still has it, which is where a fetch finds it.
+  EXPECT_EQ(Probe({"a"}).available, 1u);
+}
+
+TEST_F(L1PeerLastCopyTest, AnAnswerHalfItsAgeLimitOldIsAskedForAgainAndStillBelieved) {
+  Bring(/*peer_last_copy=*/true);
+  Publish(*source, "src", {"a"});
+  Cache({"a"});
+  ASSERT_TRUE(Eventually([&] { return Dst().peer_held_ahead_slots == 1; }));
+  const int asked = peer->holds;
+  clock_ms += kTtlMs / 2 + 1;
+  ASSERT_TRUE(Eventually([&] { return peer->holds_answered > asked; }));
+  ASSERT_TRUE(Eventually([&] { return Dst().peer_holds_calls > static_cast<uint64_t>(asked); }));
+  EXPECT_EQ(Dst().peer_held_ahead_slots, 1u);  // the same slot, counted once
+  EvictAll();
+  EXPECT_EQ(Dst().peer_held_evictions, 1u);
+  EXPECT_FALSE(store->Has("a"));
+}
+
+TEST_F(L1PeerLastCopyTest, AnAnswerOlderThanItsAgeLimitIsIgnoredAtEviction) {
+  Bring(/*peer_last_copy=*/true);
+  Publish(*source, "src", {"a"});
+  Cache({"a"});
+  ASSERT_TRUE(Eventually([&] { return Dst().peer_held_ahead_slots == 1; }));
+  // The writer asks again, and the reply does not come: the eviction has
+  // only the old answer.
+  const int asked = peer->holds;
+  peer->block_holds = true;
+  clock_ms += kTtlMs + 1;
+  ASSERT_TRUE(Eventually([&] { return peer->holds > asked; }));
+  EvictAll();
+  peer->block_holds = false;
+  EXPECT_TRUE(store->Has("a"));  // written as without the switch
+  PoolStats stats = Dst();
+  EXPECT_EQ(stats.written_back_slots, 1u);
+  EXPECT_EQ(stats.peer_held_evictions, 0u);
+  EXPECT_EQ(stats.lost_slots, 0u);
+  // The late reply finds the slot without the key: nothing is stamped.
+  ASSERT_TRUE(Eventually([&] { return peer->holds_answered == peer->holds; }));
+  EXPECT_EQ(Dst().peer_held_ahead_slots, 1u);
+}
+
+TEST_F(L1PeerLastCopyTest, APeerThatDoesNotAnswerHoldsCountsAsHoldingNothing) {
+  Bring(/*peer_last_copy=*/true, std::make_shared<PeerWithoutHolds>(peer));
+  Publish(*source, "src", {"a"});
+  Cache({"a", "b"});
+  ASSERT_TRUE(Eventually([&] { return Dst().written_ahead_slots == 2; }));
+  EXPECT_TRUE(store->Has("a"));
+  EXPECT_TRUE(store->Has("b"));
+  EvictAll();
+  PoolStats stats = Dst();
+  EXPECT_EQ(stats.peer_held_ahead_slots, 0u);
+  EXPECT_EQ(stats.peer_held_evictions, 0u);
+  EXPECT_EQ(stats.written_back_slots, 0u);
+  EXPECT_EQ(stats.lost_slots, 0u);
+  EXPECT_EQ(stats.peer_holds_calls, 1u);  // asked once, then left alone for a while
+  Cache({"c"});
+  ASSERT_TRUE(Eventually([&] { return Dst().written_ahead_slots == 3; }));
+  EXPECT_EQ(Dst().peer_holds_calls, 1u);
+  clock_ms += 31000;  // and asked again after that
+  Cache({"d"});
+  ASSERT_TRUE(Eventually([&] { return Dst().written_ahead_slots == 4; }));
+  EXPECT_EQ(Dst().peer_holds_calls, 2u);
+}
+
+TEST_F(L1PeerLastCopyTest, AnAnswerForAKeyItsSlotNoLongerHoldsIsDropped) {
+  Bring(/*peer_last_copy=*/true);
+  Publish(*source, "src", {"a"});
+  peer->block_holds = true;
+  const auto slots = Cache({"a"});
+  ASSERT_TRUE(Eventually([&] { return peer->holds == 1; }));  // asked about "a", no reply yet
+  // Meanwhile the slot is evicted and published again under another key.
+  auto got = dest->Allocate("dst", kSlots);
+  ASSERT_EQ(got.slots.size(), kSlots);
+  EXPECT_TRUE(store->Has("a"));  // no answer yet: its eviction wrote it
+  Fill("dst", slots[0], 77);
+  ASSERT_TRUE(dest->Apply("dst", {{OpKind::kPublish, slots[0], "b"}}).ok);
+  Release(got.slots);
+  peer->block_holds = false;  // "the peer holds a" arrives for a slot that holds "b"
+  ASSERT_TRUE(Eventually([&] { return store->Has("b"); }));  // asked about on its own: not held
+  PoolStats stats = Dst();
+  EXPECT_EQ(stats.peer_held_ahead_slots, 0u);
+  EXPECT_EQ(stats.written_back_slots, 1u);
+  ASSERT_TRUE(Eventually([&] { return Dst().written_ahead_slots == 1; }));
+  EvictAll();
+  stats = Dst();
+  EXPECT_EQ(stats.peer_held_evictions, 0u);
+  EXPECT_EQ(stats.lost_slots, 0u);
+}
 
 }  // namespace
 }  // namespace mori::umbp::l1

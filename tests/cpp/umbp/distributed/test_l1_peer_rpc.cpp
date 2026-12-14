@@ -258,6 +258,23 @@ TEST_F(L1PeerRpcTest, ReleaseTimeoutDoesNotUnpinAndConfirmedRetryIsIdempotent) {
   CheckReadTimeout(ControlledPeer::Block::kReleaseRequest);
 }
 
+TEST_F(L1PeerRpcTest, HoldsAnswersPerKeyAndAnOwnerFromBeforeTheCallHoldsNothing) {
+  auto service = MakeL1PoolService(std::shared_ptr<PoolManager>(owner.get(), [](PoolManager*) {}));
+  PeerServer current(*service);
+  const auto answer = current.peer->Holds("g", {"missing", "a"}, {16});
+  ASSERT_TRUE(answer.status.ok) << answer.status.error;
+  EXPECT_EQ(answer.held, (std::vector<bool>{false, true}));
+  EXPECT_FALSE(current.peer->Holds("g", {"a"}, {17}).status.ok);  // another shape, as PeerProbe
+  // ControlledPeer implements the service as it was before PeerHolds: the
+  // call comes back UNIMPLEMENTED, and nothing counts as held.
+  ControlledPeer old(owner.get());
+  PeerServer old_server(old);
+  const auto none = old_server.peer->Holds("g", {"a"}, {16});
+  EXPECT_FALSE(none.status.ok);
+  EXPECT_TRUE(none.held.empty());
+  EXPECT_TRUE(old_server.peer->Probe("g", {"a"}, {16}).status.ok);  // the peer itself is fine
+}
+
 class L1PeerWireTest : public ::testing::TestWithParam<std::tuple<uint32_t, uint32_t, uint32_t>> {};
 
 TEST_P(L1PeerWireTest, DictionaryRoundTripPreservesRegionsAndOneReplayableGrant) {

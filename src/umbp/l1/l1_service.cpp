@@ -190,6 +190,16 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
     return grpc::Status::OK;
   }
 
+  grpc::Status PeerHolds(grpc::ServerContext*, const pb::PeerHoldsRequest* request,
+                         pb::PeerHoldsResponse* response) override {
+    std::vector<std::string> keys(request->keys().begin(), request->keys().end());
+    std::vector<uint64_t> unit_bytes(request->unit_bytes().begin(), request->unit_bytes().end());
+    PeerHoldsResult result = manager_->Holds(request->group(), keys, unit_bytes, request->layout());
+    SetStatus(result.status, response);
+    for (bool held : result.held) response->add_held(held);
+    return grpc::Status::OK;
+  }
+
   grpc::Status AcquireRead(grpc::ServerContext*, const pb::AcquireReadRequest* request,
                            pb::AcquireReadResponse* response) override {
     PeerReadRequest read;
@@ -272,6 +282,10 @@ class L1PoolService final : public pb::UMBPL1Pool::Service {
       out->set_store_released_slots(stats.store_released_slots);
       out->set_store_dropped_held_slots(stats.store_dropped_held_slots);
       out->set_store_dropped_keys(stats.store_dropped_keys);
+      out->set_peer_held_ahead_slots(stats.peer_held_ahead_slots);
+      out->set_peer_held_evictions(stats.peer_held_evictions);
+      out->set_peer_holds_calls(stats.peer_holds_calls);
+      out->set_peer_holds_keys(stats.peer_holds_keys);
     }
     return grpc::Status::OK;
   }
@@ -382,6 +396,30 @@ class L1Peer final : public PeerApi {
     Bound(&context);
     const auto rpc = stub_->ReleaseRead(&context, request, &response);
     return {FromResponse(rpc, response), rpc.ok() ? response.owner_incarnation() : std::string{}};
+  }
+
+  // An owner that predates the call fails it (UNIMPLEMENTED), as an
+  // unreachable one does: either way the caller is told nothing is held.
+  PeerHoldsResult Holds(const std::string& group, const std::vector<std::string>& keys,
+                        const std::vector<uint64_t>& unit_bytes,
+                        const std::string& layout) override {
+    pb::PeerHoldsRequest request;
+    request.set_group(group);
+    request.set_layout(layout);
+    for (const std::string& key : keys) request.add_keys(key);
+    for (uint64_t bytes : unit_bytes) request.add_unit_bytes(bytes);
+    pb::PeerHoldsResponse response;
+    grpc::ClientContext context;
+    Bound(&context);
+    PeerHoldsResult result;
+    result.status = FromResponse(stub_->PeerHolds(&context, request, &response), response);
+    if (!result.status.ok) return result;
+    if (response.held_size() != static_cast<int>(keys.size())) {
+      result.status = Status::Error("native L1 peer answered Holds for another number of keys");
+      return result;
+    }
+    result.held.assign(response.held().begin(), response.held().end());
+    return result;
   }
 
  private:
@@ -735,6 +773,10 @@ Status L1Client::Stats(std::vector<PoolStats>* out) {
     stats.store_released_slots = in.store_released_slots();
     stats.store_dropped_held_slots = in.store_dropped_held_slots();
     stats.store_dropped_keys = in.store_dropped_keys();
+    stats.peer_held_ahead_slots = in.peer_held_ahead_slots();
+    stats.peer_held_evictions = in.peer_held_evictions();
+    stats.peer_holds_calls = in.peer_holds_calls();
+    stats.peer_holds_keys = in.peer_holds_keys();
     out->push_back(std::move(stats));
   }
   return Status{};
