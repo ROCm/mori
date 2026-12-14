@@ -582,27 +582,18 @@ The one hard limit is the workers' `startup_timeout_ms` (see Adoption and Master
   `recovery_seconds`, `unverified_keys`. Events: `recovery_io_error`, `recovery_discard_<reason>`,
   `crc_fail`.
 
-## Implementation plan
+## Implementation sequence
 
-The implementation has five items. Each item becomes one PR. This table tracks them: the PR column
-links to each PR when it is open.
+Each step is a separate PR, and each one is useful on its own:
 
-| # | Item | What it changes | PR |
-|---|---|---|---|
-| 1 | CRC fixes in the SSD tier | **Change:** A read that finds a CRC mismatch drops the key from the SSD tier, the sharded key map and the peer SSD manager. In master mode, the node also sends REMOVE SSD to the master. An I/O error does not drop the key. An in-place record from host memory gets a CRC-32C at commit, and reads check it. A second reservation of a key that the tier holds fails. An auto-started standalone server gets the `verify_crc` value of its client. **Why recovery needs it:** Recovery keeps only the records that have a CRC, and it checks each CRC on the first read. Without this item, in-place records have no CRC, and recovery must skip them. A record that fails its check must leave the index and the master. Otherwise each later read of it fails again. Recovery refuses `verify_crc=0`, so the server must use the value that the client sets. | [#1216](https://github.com/ROCm/mori/pull/1216) |
-| 2 | Lock each SSD directory | **Change:** Each drive directory gets a lock file, `umbp_ssd.lock`. The store holds a `flock` on it while it runs. A second store on a held directory waits 10 s, and then it fails to start. Without recovery, startup deletes the old segment files and does not read them first. **Why recovery needs it:** Recovery reads the files that the last run of the same store left. No other store may write to these files or delete them. On main, two stores on one directory delete the segment files of each other at startup. | [#1217](https://github.com/ROCm/mori/pull/1217) |
-| 3 | Keep the SSD tier across a restart | **Change:** A new switch, `ssd.recover` (`UMBP_SSD_RECOVER`), is off by default. With the switch on, each drive gets a manifest file that names the store (`ssd.store_id`). If one manifest check fails, startup discards the data of all drives. Startup reads the segments in large blocks and in parallel. It adds each committed record that has a CRC to the index before the server accepts requests. The first read of a recovered key checks its CRC. A clean shutdown syncs the written segments. Startup refuses `recover=1` with `verify_crc=0`, with a backend other than the file tier, and with a master until item 5 merges. **Why recovery needs it:** This item is the recovery itself. It uses the CRC checks of item 1 and the directory lock of item 2. | Not opened |
-| 4 | Reach a restarted peer | **Change:** Each peer process gets a start id when it starts. A caller sends the start id that it knows in the gRPC metadata of its calls. A restarted peer refuses a call with an old start id. The caller then loads the peer descriptors again and sends the read or the put once more. The peer proto gets one new field. **Why recovery needs it:** Only master mode needs it. A recovered peer starts again with its keys, at the same address and node id. But its memory keys and buffer descriptors are new. Other nodes keep the old descriptors, so their reads and puts to the peer fail. The master shows the recovered keys again, so the readers try them again and again. In a test without this item, a reader completed 0 prompts in 900 s. This item also fixes main: today every put to a restarted peer fails. | Not opened |
-| 5 | `ssd.recover` in master mode | **Change:** A restarted node tries its registration again every 1 s until the master removes the old row of the node. It tries for up to 5 min. Then the node sends its recovered keys to the master in batches. `Init` returns when the master has all the keys, or after 5 min. Other nodes can read from the peer before `Init` returns. This item removes the master-mode refusal of item 3. **Why recovery needs it:** In master mode, readers find each key through the master. After the restart, the master has no entries for the recovered keys. Without this item, no other node asks the restarted node for them. | Not opened |
-
-Order:
-
-- Items 1 and 2 do not depend on each other.
-- Item 3 needs items 1 and 2. Item 4 needs [#1157](https://github.com/ROCm/mori/pull/1157). Item 5
-  needs items 3 and 4.
-- Item 3 works without a master. Item 4 matters only for master mode, so it does not block item 3.
-- A restart of the server alone, while the workers stay up, also needs
-  [#941](https://github.com/ROCm/mori/pull/941).
+1. **Lock and a scan-free discard.** The lock protects a directory from a second process. The discard
+   makes startup faster with recovery off.
+2. **Three-way read and scan results, and a CRC for in-place commits.** A corrupt read drops its key.
+   These improve error handling today, even without recovery.
+3. **The clean shutdown.** With option B, also decommit on removal and add `TierBackend::Remove`.
+4. **Recovery behind `ssd.recover`:** the `verify_crc` check, the manifest, parallel drive open,
+   adoption, unverified reads, metrics and docs. Only recovery reads the manifest, so it lands here.
+5. **Master mode:** the start id, the registration retry and the batched republish.
 
 ## Validation and acceptance
 
