@@ -101,6 +101,7 @@ message RegisterClientResponse {
   bool supports_max_allocatable_bytes = 3;
   bool supports_logical_tiers = 4;
   bool supports_peer_driven_eviction = 5;
+  bool supports_full_sync_parts = 6;
 }
 
 message UnregisterClientRequest {
@@ -153,6 +154,12 @@ message HeartbeatRequest {
   // Sent only by a node whose eviction follows the master's recency, which
   // local reads would otherwise never reach.
   repeated string local_reads = 10;
+  // A full sync too large for one message is sent as parts 0..n of one epoch
+  // (non-zero, unique per sync); the master replaces the node's locations when
+  // the last part arrives.  Epoch 0 is a full sync in a single message.
+  uint64 full_sync_epoch     = 11;
+  uint32 full_sync_part      = 12;
+  bool   full_sync_last_part = 13;
 }
 
 // A peer over its watermark asks for its own keys on one medium, coldest first
