@@ -44,7 +44,8 @@ for proposal in cat.hints(window_values, window_seconds, in_force):
 From a shell, where `mori.umbp` imports, the `mori` command reads and writes a store that lives in
 a `umbp_standalone_server` (one store a call). The address is `--address` or the environment's
 `UMBP_STANDALONE_ADDRESS`; with neither it stops with a message (a client made without an address
-would be a new, empty store of the command's own process):
+would be a new, empty store of the command's own process). A server that does not answer is
+waited for 30 s, or `--wait-s`, and then reported:
 
 ```bash
 mori umbp state --address unix:/tmp/umbp.sock
