@@ -318,7 +318,7 @@ jobs:
               timeout 120 pytest tests/python/io/test_discrete_buffer.py -v -k 'not performance'
           "
 
-      - name: MORI-IO C++ (test_engine, test_transfer_wait, test_fence)
+      - name: MORI-IO C++ (test_engine, test_transfer_wait, test_fence, test_peer_failure)
         if: contains(fromJSON(needs.scope.outputs.groups), 'io')
         run: |
           # `pip install .` leaves BUILD_TESTS off, so the tests are built here.
@@ -332,7 +332,8 @@ jobs:
             set -e
             cd $GITHUB_WORKSPACE
             cmake -B build_io -DBUILD_IO=ON -DBUILD_TESTS=ON -DBUILD_EXAMPLES=OFF -DBUILD_PYBINDS=OFF -DBUILD_OPS=OFF -DBUILD_SHMEM=OFF -DBUILD_CCO=OFF -DBUILD_COLLECTIVE=OFF -DBUILD_METRICS=OFF
-            cmake --build build_io -j --target test_engine test_transfer_wait test_fence
+            cmake --build build_io -j --target test_engine test_transfer_wait test_fence test_peer_failure
+            timeout 60 ./build_io/tests/cpp/test_peer_failure
             timeout 300 ./build_io/tests/cpp/test_engine
             timeout 120 ./build_io/tests/cpp/test_transfer_wait
             MORI_IO_RDMA_NIC_IDX=0 timeout 120 ./build_io/tests/cpp/test_fence

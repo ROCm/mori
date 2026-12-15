@@ -116,6 +116,12 @@ bool PeerFailureTracker::Pop(PeerFailureEvent* out) {
 
 size_t PeerFailureTracker::DropPending(const std::string& remoteEngineKey) {
   std::lock_guard<std::mutex> lock(mu_);
+  // A failure of one of the engine's QPs reported from here on is as stale as those dropped
+  // below, e.g. a completion its poller had not read yet. Report folds a repeat for a QP
+  // into its first, so record these QPs as reported; ReleaseQp clears that with the QP.
+  for (const auto& [qp, owner] : qpOwners_) {
+    if (owner.remoteEngineKey == remoteEngineKey) failedQps_.insert(qp);
+  }
   const size_t before = pending_.size();
   pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
                                 [&](const PeerFailureEvent& event) {

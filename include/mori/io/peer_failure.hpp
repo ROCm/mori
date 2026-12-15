@@ -171,7 +171,8 @@ class PeerFailureTracker {
   // Takes the oldest pending failure. False when none is pending.
   bool Pop(PeerFailureEvent* out);
   // Drops the pending failures attributed to `remoteEngineKey`, e.g. once that engine was
-  // deregistered. Returns how many.
+  // deregistered, and queues no later failure of the QPs registered for it now. Returns
+  // how many it dropped.
   size_t DropPending(const std::string& remoteEngineKey);
 
   // False once this QP, or the port, CQ or device it uses, has been seen to fail.
