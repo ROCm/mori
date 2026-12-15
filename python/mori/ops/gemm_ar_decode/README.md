@@ -132,9 +132,10 @@ torchrun --standalone --nproc_per_node=4 benchmark/cco/gemm_ar_decode/bench_gemm
   ranks of a node build it once.
 - **Memory.** The peers' buffers are hipMalloc memory exchanged by IPC handles, as aiter's
   custom all-reduce does. No cco window is used.
-  - At M_max=768, N=5120, it allocates about 75 MiB per rank:
+  - At M_max=768, N=5120, it allocates about 37 MiB per rank:
     - the GEMM's output, two `M_max x N` BF16 buffers (cached, and uncached from M_max ≥ 384): 16 MiB;
-    - the Lamport inboxes, uncached: 46 MiB;
+    - the Lamport inboxes, uncached: 8 MiB. The two-shot's are sized for the largest M it
+      runs, 102, whatever M_max is;
     - the two-stage flags and parts: 2 MiB;
     - the outputs: 11 MiB.
 

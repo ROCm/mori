@@ -391,21 +391,22 @@ class GemmAllReduceDecodeOp:
         self._q = torch.empty(m_max, n, dtype=torch.uint8, device=dev)
         self._qs = torch.empty(m_max, n // 32, dtype=torch.uint8, device=dev)
         # Lamport inboxes, armed with 0xFF: the one-shot's [NBUF][ws][max_packs1] units, then
-        # the two-shot's reduce-scatter and all-gather [NBUF][ws][max_part] units each. A
-        # unit is 12 bytes; the regions are sized for 16.
+        # the two-shot's reduce-scatter and all-gather [NBUF][ws][max_part] units each, for
+        # the largest M the two-shot runs (TWO_STAGE_MIN_M - 1). A unit is 12 bytes; the
+        # regions are sized for 16.
         self._max_packs1 = ONESHOT_MAX_BYTES // _PACK
-        self._max_part = (m_max * n * 2 // _PACK + ws - 1) // ws
+        m_two_shot = min(m_max, TWO_STAGE_MIN_M - 1)
+        self._max_part = (m_two_shot * n * 2 // _PACK + ws - 1) // ws
         one = _NBUF * ws * self._max_packs1 * _PACK
         two = _NBUF * ws * self._max_part * _PACK
         self._inbox_bytes = (one + 2 * two + _ALIGN - 1) // _ALIGN * _ALIGN
         self._inbox = self._alloc(self._inbox_bytes, uncached=True)
         _check(lib.arq_memset_sync(self._inbox, 0xFF, self._inbox_bytes), "memset")
         inboxes = self._exchange(self._inbox)
-        # The two-stage's flags (Sig) and the owner's encoded part, per rank.
+        # The two-stage's flags (Sig) and the owner's encoded part at M = m_max, per rank.
         self._sig_bytes = int(lib.arq_sig_bytes())
-        meta_bytes = (
-            (self._sig_bytes + self._max_part * _PACK + _ALIGN - 1) // _ALIGN * _ALIGN
-        )
+        part = (m_max * n * 2 // _PACK + ws - 1) // ws
+        meta_bytes = (self._sig_bytes + part * _PACK + _ALIGN - 1) // _ALIGN * _ALIGN
         self._meta = self._alloc(meta_bytes, uncached=True)
         _check(lib.arq_memset_sync(self._meta, 0, meta_bytes), "memset")
         sigs = self._exchange(self._meta)
@@ -431,13 +432,12 @@ class GemmAllReduceDecodeOp:
             dtype=torch.int32,
             device=dev,
         )
-        # A Lamport grid must be resident at once: the largest two-shot grid against what
-        # the device holds.
+        # A Lamport grid must be resident at once: the largest two-shot grid (a round counter
+        # per block) against what the device holds.
         occ = ctypes.c_int(0)
         _check(lib.arq_twoshot_occupancy(ctypes.byref(occ)), "occupancy")
         cus = torch.cuda.get_device_properties(dev).multi_processor_count
-        top = min(TWO_STAGE_MIN_M - 1, m_max)
-        grid = ((top * n * 2 // _PACK) // ws + TWOSHOT_PPB - 1) // TWOSHOT_PPB
+        grid = self._rc2.numel()
         if grid > occ.value * cus:
             raise ValueError(
                 f"GemmAllReduceDecodeOp: N={n} needs a {grid}-block two-shot grid, "
