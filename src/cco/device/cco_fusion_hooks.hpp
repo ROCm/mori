@@ -136,14 +136,10 @@ __device__ __attribute__((always_inline)) inline void FusionSignalStore(uint64_t
   __hip_atomic_store(reinterpret_cast<uint32_t*>(addr), v, __ATOMIC_RELAXED,
                      __HIP_MEMORY_SCOPE_SYSTEM);
 }
-// gemm_ag / gemm_a2a credit and gemm_ar's _spin_until: unsigned, so a wrapped
-// counter still terminates.
-__device__ __attribute__((always_inline)) inline void FusionSpinUntil(uint64_t addr,
-                                                                      uint32_t target) {
-  while (FusionSignalLoad(addr) < target) {
-  }
-}
-// ag_gemm / a2a_gemm _spin_reach: (int32)(cur - target) < 0, across the wrap.
+// Wait for a counter that runs on to reach target: gemm_ag / gemm_a2a credit,
+// ag_gemm / a2a_gemm _spin_reach. (int32)(cur - target) < 0, so it holds across
+// the wrap at 2^32, where an unsigned cur < target passes at once while target
+// has wrapped and cur has not.
 __device__ __attribute__((always_inline)) inline void FusionSpinReach(uint64_t addr,
                                                                       uint32_t target) {
   while (static_cast<int32_t>(FusionSignalLoad(addr) - target) < 0) {
@@ -439,7 +435,7 @@ CCO_DEV int cco_fusion_ag_tile_done(uint64_t dc, uint64_t win, int blockM, int r
         if (emitPut) {
           if (credit) {
             for (int jj = 0; jj < ws - 1; ++jj)
-              FusionSpinUntil(
+              FusionSpinReach(
                   FusionAddr(fw, rank, creditOff) + static_cast<uint64_t>((rank + 1 + jj) % ws) * 4,
                   static_cast<uint32_t>(epoch));
           }
@@ -471,7 +467,7 @@ CCO_DEV int cco_fusion_ag_tile_done(uint64_t dc, uint64_t win, int blockM, int r
       if (emitPut) {
         const int d = (rank + 1 + j) % ws;
         if (credit)
-          FusionSpinUntil(FusionAddr(fw, rank, creditOff) + static_cast<uint64_t>(d) * 4,
+          FusionSpinReach(FusionAddr(fw, rank, creditOff) + static_cast<uint64_t>(d) * 4,
                           static_cast<uint32_t>(epoch));
         Sdma sdma{*AsDevComm(dc)};
         sdma.put<ccoCoopThread, false, false, ccoSdmaOptFlagsDefault>(
@@ -577,7 +573,7 @@ CCO_DEV int cco_fusion_a2a_tile_done(uint64_t dc, uint64_t win, int blockM, int 
         if (stampOff) FusionStamp(stamps, ts);
         if (credit) {
           const uint32_t e = FusionLocalLoad(FusionAddr(fw, rank, flagOff)) + 1u;
-          FusionSpinUntil(FusionAddr(fw, rank, creditOff) + static_cast<uint64_t>(dest) * 4, e);
+          FusionSpinReach(FusionAddr(fw, rank, creditOff) + static_cast<uint64_t>(dest) * 4, e);
         }
         if (chunks > 1) {
           while (__hip_atomic_exchange(lock, 1u, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != 0u)
