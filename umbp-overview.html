@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-UMBP Overview &mdash; MORI development (0a93187c) documentation</title>
+  <title>MORI-UMBP Overview &mdash; MORI development (6ad5846d) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=151278bc"></script>
+      <script src="_static/documentation_options.js?v=c0f0e556"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -162,9 +162,10 @@ with a <code class="docutils literal notranslate"><span class="pre">UMBPConfig</
 their batch forms.</p></li>
 <li><p><strong>The master</strong>, <code class="docutils literal notranslate"><span class="pre">umbp_master</span> <span class="pre">&lt;address&gt;</span> <span class="pre">[metrics_port]</span></code>, tracks which node
 holds which block, routes puts to nodes, and answers external-KV queries. It
-keeps that metadata in memory, or in Redis when MORI is built with
-<code class="docutils literal notranslate"><span class="pre">USE_REDIS_BACKEND=ON</span></code> and the master runs with <code class="docutils literal notranslate"><span class="pre">UMBP_METADATA_BACKEND=redis</span></code>
-(see the <a class="reference external" href="https://github.com/ROCm/mori/blob/main/src/umbp/doc/design-redis-metadata-store.md">Redis metadata store design</a>).</p></li>
+keeps that metadata in memory, so a restarted master starts empty. Block
+locations and client records come back with the peers’ next heartbeats;
+external-KV registrations and hit counts are lost until the application
+reports those blocks again.</p></li>
 <li><p><strong>Peers</strong> are each node’s storage backends (DRAM, HBM, SSD) and the transfer
 engines that move data to and from them: MORI-IO for RDMA between nodes, local
 and HBM copy engines within a node, and POSIX or GDS for SSD.</p></li>
