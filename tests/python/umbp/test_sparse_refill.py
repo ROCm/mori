@@ -20,8 +20,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 import os
+import sys
 import threading
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -51,6 +54,48 @@ def test_linux_aio_drains_short_reads_and_reuses_context(tmp_path):
             reader.read(f.fileno(), rows.numel(), pages, dst.numpy())
         reader.read(f.fileno(), PAGE, (0,), dst[:1].numpy())
         assert torch.equal(dst[0], rows[0])
+
+
+def test_hipfile_orders_scratch_on_a_private_stream(tmp_path, monkeypatch):
+    calls = []
+    io = SimpleNamespace(synchronize=lambda: calls.append("sync-io"))
+    compute = SimpleNamespace(synchronize=lambda: calls.append("sync-compute"))
+    current = compute
+
+    @contextmanager
+    def use(stream):
+        nonlocal current
+        current = stream
+        try:
+            yield
+        finally:
+            current = compute
+
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device: io)
+    monkeypatch.setattr(torch.cuda, "stream", use)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
+    monkeypatch.setitem(
+        sys.modules,
+        "mori.cpp",
+        SimpleNamespace(
+            umbp_hipfile_available=lambda: True,
+            umbp_read_hipfile_pages=lambda *args: calls.append("read"),
+        ),
+    )
+    tier = FileTier(tmp_path, device=torch.device("cpu"))
+    tier.direct = False  # skip O_DIRECT for this portable stream test
+    try:
+        segment = tier.seal(torch.zeros(PAGE, dtype=torch.uint8))
+        try:
+            for _ in range(2):
+                assert segment.submit((0,))().shape == (1, PAGE)
+                assert current is compute
+            assert calls == ["sync-io", "read"] * 2
+        finally:
+            segment.close()
+    finally:
+        tier.close()
 
 
 @pytest.mark.parametrize("slots", [(1, 2), (4, 1)])
@@ -230,8 +275,78 @@ def test_full_tier_keeps_host_admission(tmp_path, monkeypatch):
         store.submit(1, plan([1], [0]), host, dest)
         store.finish(1)
         assert dest[:, 0].tolist() == [8, 0]
+        # A failed mirror still owns prompt rows on every requested layer.
+        # Release supplies only the new decode tail (none in this case).
+        store.submit(2, plan([1], [1]), host, dest)
+        store.release(7)
+        host.fill_(99)
+        store.finish(2)
+        assert dest[:, 0].tolist() == [8, 0]
     finally:
         store.close()
+
+
+def test_host_only_release_preserves_other_layers_and_owners(tmp_path, monkeypatch):
+    host = torch.arange(6, dtype=torch.uint8).reshape(-1, 1)
+    dest = torch.full_like(host, 77)
+    store = SparseRefill(FileTier(tmp_path), 1)
+    try:
+        store.publish("other", [2], {1: host})
+        store.publish("different layer", [1], {2: host})
+
+        def full(data):
+            raise OSError("full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store.backend, "seal", full)
+            store.publish("old", [1], {1: host})
+        with pytest.raises(ValueError):
+            store.publish("overlap", [1], {1: host})
+        store.submit(1, plan([1, 2, 3], [0, 1, 2]), host, dest)
+        store.submit(2, plan([1], [3]), host, dest)
+        store.release("old", [3])
+        host.fill_(99)
+        store.publish("new", [1], {1: host})
+        store.finish(1)
+        store.finish(2)
+        assert dest[:, 0].tolist() == [77, 2, 77, 1, 77, 77]
+    finally:
+        store.close()
+
+
+def test_publish_rollback_retries_only_failed_segments():
+    calls = [0, 0]
+    closed = []
+    fail = True
+
+    def cleanup(i):
+        calls[i] += 1
+        if i == 0 and fail:
+            raise OSError("busy")
+
+    segments = [SimpleNamespace(close=lambda i=i: cleanup(i)) for i in range(2)]
+
+    def seal(data):
+        if not segments:
+            raise OSError("full")
+        return segments.pop(0)
+
+    store = SparseRefill(SimpleNamespace(seal=seal, close=lambda: closed.append(1)), 1)
+    host = torch.tensor([[3]], dtype=torch.uint8)
+    store.publish(7, [0], {1: host, 2: host, 3: host})
+    assert calls == [1, 1]
+    out = torch.zeros_like(host)
+    store.submit(1, plan([0], [0]), host, out)
+    store.finish(1)
+    assert out.item() == 3
+    store.release(7)
+    assert calls == [2, 1]
+    with pytest.raises(OSError, match="retry"):
+        store.close()
+    assert not closed
+    fail = False
+    store.close()
+    assert calls == [4, 1] and closed == [1]
 
 
 def test_umbp_range_client_contract():

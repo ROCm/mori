@@ -150,6 +150,7 @@ class FileTier:
             if not umbp_hipfile_available():
                 raise RuntimeError("hipFile runtime unavailable")
             self.read_gpu = umbp_read_hipfile_pages
+            self.io_stream = torch.cuda.Stream(device=device)
         self.worker = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="umbp-refill"
         )
@@ -231,7 +232,12 @@ class _FileSegment:
         return data
 
     def _read_gpu(self, pages, fd):
-        with torch.cuda.device(self.tier.device):
+        # Order allocator reuse before DMA without joining the default
+        # stream, which may be running the engine's independent compute.
+        with (
+            torch.cuda.device(self.tier.device),
+            torch.cuda.stream(self.tier.io_stream),
+        ):
             # The external DMA engine requires a page-aligned destination.
             allocation = torch.empty(
                 len(pages) * PAGE + PAGE - 1,
@@ -240,7 +246,7 @@ class _FileSegment:
             )
             offset = -allocation.data_ptr() % PAGE
             data = allocation.narrow(0, offset, len(pages) * PAGE).view(-1, PAGE)
-            torch.cuda.current_stream().synchronize()
+            self.tier.io_stream.synchronize()
             self.tier.read_gpu(fd, self.size, pages, data.data_ptr(), data.device.index)
             return data
 

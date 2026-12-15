@@ -141,6 +141,9 @@ for the skip layers. The owner is the live request pool slot. Publication is
 atomic across these layers. Release removes its bindings before the slot is
 returned to the allocator. A later admission creates fresh storage even
 when both the request slot and the host row numbers repeat.
+If the storage mirror fails, the host replica remains authoritative.
+The coordinator retains the prompt row bindings for cancellation. A retry
+may publish the same owner, layers and rows. Release before changing them.
 
 `submit(layer, plan, host, destination)` records one ticket per skip layer.
 `plan` is the pair `(src_rows, dst_rows)` returned by
@@ -203,7 +206,8 @@ as a distinct, whole 4 KiB page, refill publishes the validated batch
 directly to its destination slots. Contiguous slots use one copy and
 scattered slots use one indexed copy. `file` reads selected 4 KiB pages in a worker
 thread. `hipfile` takes the same directory and requires MORI built with
-hipFile headers and a working runtime. `umbp` uses the deployment from
+hipFile headers and a working runtime. A private HIP stream orders scratch
+allocation before DMA without synchronizing the compute stream. `umbp` uses the deployment from
 `UMBPConfig.from_environment()` and its configured range-read route.
 `cco` uses a rank-local, single-member CCO communicator, allocates a
 registered window and gathers pages with the GPU-side CCO `Window.lsa_ptr`
@@ -261,6 +265,10 @@ To reproduce an eager refill comparison, run the following from the MORI checkou
 python tests/python/umbp/bench_sparse_refill.py --directory /mnt/kv \
   --misses 64 --iterations 200 --warmup 20 --gemms 4 --direct
 ```
+
+For direct file reads the benchmark calls `fdatasync` on each buffered
+fixture before warmup. The reported read intervals exclude this preparation.
+Serving admission does not force a flush to storage for every layer.
 
 Add `--spdk-shm NAME --spdk-tenant ID` to include a provisioned SPDK daemon.
 The benchmark interleaves backend order on identical seeded 576-byte row plans,
