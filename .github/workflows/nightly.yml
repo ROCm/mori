@@ -258,6 +258,8 @@ jobs:
             base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
             rdma_devices: mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7
             socket_ifname: ens14np0
+            # Match ci.yml: mlx5 rejects 8192 send WRs with 64-byte notification inline data.
+            qp_max_send_wr: 4096
             timeout_minutes: 90
           # Runner 325_bnxt_108 is decommissioned.
           # - platform: MI325X_BNXT
@@ -275,6 +277,7 @@ jobs:
       MORI_RDMA_TC: ${{ matrix.rdma_tc }}
       MORI_SOCKET_IFNAME: ${{ matrix.socket_ifname }}
       NCCL_SOCKET_IFNAME: ${{ matrix.socket_ifname }}
+      MORI_IO_QP_MAX_SEND_WR: ${{ matrix.qp_max_send_wr }}
       # Perf dashboard capture (MI355X_AINIC only for now). Empty MORI_PERF_OUT
       # makes tests/python/perf_report.record_perf a no-op, so other platforms
       # are unaffected.
@@ -319,6 +322,7 @@ jobs:
             -e MORI_RDMA_TC=$MORI_RDMA_TC \
             ${MORI_SOCKET_IFNAME:+-e MORI_SOCKET_IFNAME=$MORI_SOCKET_IFNAME} \
             ${NCCL_SOCKET_IFNAME:+-e NCCL_SOCKET_IFNAME=$NCCL_SOCKET_IFNAME} \
+            ${MORI_IO_QP_MAX_SEND_WR:+-e MORI_IO_QP_MAX_SEND_WR=$MORI_IO_QP_MAX_SEND_WR} \
             -e MORI_PERF_OUT=$MORI_PERF_OUT \
             -e MORI_PERF_RUN_ID=$MORI_PERF_RUN_ID \
             -e MORI_PERF_COMMIT=$MORI_PERF_COMMIT \
