@@ -551,6 +551,23 @@ def tune(
             f"every class that is judged brings at least {cut:.0%} of that price for as long "
             "as its keys stay: no class is cut"
         )
+    # A store that had dropped a good part of the keys it was asked for again is short of space;
+    # where the classes that can be cut hold less than that, no table makes up for it.
+    given_keys = sum(r["given"] for r in rows.values())
+    lost_share = 1 - given_keys / asked if counts_lost and asked else None
+    why.update(lost_share=lost_share)
+    if lost_share is not None and lost_share >= proposals.LOSING:
+        text.append(
+            f"{lost_share:.0%} of the keys asked for again had been dropped by then (a key "
+            f"stays {life:.0f} s)"
+            + (
+                f"; the table gives up {freed / held:.0%} of the space, less than that: the "
+                "store is too small for what is asked of it, and a larger store or fewer "
+                "sessions is what is missing"
+                if freed / held < lost_share
+                else ""
+            )
+        )
     # what the counts single out beside it, on the table with the cut classes already off
     more = proposals.counted(
         v,
