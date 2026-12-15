@@ -340,5 +340,3 @@ a full fabric. `-LE integration` skips the tests needing real RDMA.
 - `page_backend.h` — `PageMemorySource`, `HostPageMemorySource`, `PageBackend`
 - `hbm_backend.{h,cpp}` — the minimal paged medium (shape 1)
 - `ssd_backend.{h,cpp}` — the staged, non-addressable medium (shape 2)
-- `doc/design-backend-agnostic-refactor.md` — §2 the descriptor/pointer rule,
-  §3 the three-component split, §8 what none of it fixes

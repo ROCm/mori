@@ -56,8 +56,7 @@ namespace mori::umbp {
 //
 // A backend is therefore the only layer that knows what kind of memory it is
 // holding, because it is the one that allocated it.  Everything downstream of
-// registration works off the descriptor and needs no per-medium branch (see
-// design doc §2 for the rule, §3 for the three-component split).
+// registration works off the descriptor and needs no per-medium branch.
 //
 // One instance == one medium.  That is why no method takes a TierType: the
 // tier is the identity of the object, and the caller has already dispatched on
@@ -79,7 +78,7 @@ namespace mori::umbp {
 // handler threads and the heartbeat thread concurrently.
 //
 // NOT part of this contract, deliberately.  The first three were each proposed
-// and then rejected once the transfer engine (§4) was settled; they are listed
+// and then rejected once the transfer engine was settled; they are listed
 // so they are not rediscovered and re-added:
 //   * LocalCopyIn / LocalCopyOut — local access is a transfer whose endpoints
 //     are both local; the engine's planner picks a memcpy or pread path for it.
@@ -100,8 +99,7 @@ namespace mori::umbp {
 // A backend also must not move bytes itself, and since Phase 6 that is a
 // COMPILE ERROR rather than a lint rule: Init receives a MemoryRegistrar, which
 // has only RegisterMemory/Deregister on it.  The object behind that pointer is
-// the same TransferEngine everything else holds — one object, two views (design
-// doc §5 Rule C).
+// the same TransferEngine everything else holds — one object, two views.
 
 // ---------------------------------------------------------------------------
 //  Data-plane value types
@@ -263,7 +261,7 @@ class MediumBackend : public MetricSource {
   // This is the inversion the refactor turns on.  Before Phase 2 allocation
   // lived in DistributedClient and registration in PoolClient::Init with
   // MemoryLocationType::CPU hardcoded, so a "backend" was a bookkeeper over
-  // memory it did not own (design doc §1 item 4).
+  // memory it did not own.
   virtual bool Init(MemoryRegistrar* registrar) = 0;
 
   // Deregister and release the pool.  Must tolerate being called after a failed
@@ -516,8 +514,8 @@ class MediumBackend : public MetricSource {
   // Returns an invalid ref for an out-of-range index.
   //
   // This is what replaced PageBackend::LocalBufferViews() in Phase 6, and the
-  // difference is the point: a TransferRef is medium-agnostic (§2: "bytes
-  // addressed by a descriptor are already medium-agnostic"), a raw base pointer
+  // difference is the point: a TransferRef is medium-agnostic (bytes addressed
+  // by a descriptor are already medium-agnostic), a raw base pointer
   // was not.  Publishing refs instead of pointers is what let PoolClient stop
   // naming a concrete backend type, and what makes a second medium's local
   // access work with no tier branch in a copy loop.
@@ -676,10 +674,10 @@ class BackendRegistry {
 // ---------------------------------------------------------------------------
 //  Heartbeat event aggregation
 //
-//  These absorb the deleted OwnedLocationSource free functions (design doc §3:
-//  "This interface absorbs the existing OwnedLocationSource — that type goes
-//  away").  Exposed rather than private to MasterClient so they can be unit
-//  tested against backends without standing up a master RPC.
+//  These absorb the deleted OwnedLocationSource free functions; MediumBackend
+//  carries the event contract that type had.  Exposed rather than private to
+//  MasterClient so they can be unit tested against backends without standing
+//  up a master RPC.
 // ---------------------------------------------------------------------------
 
 // Drain every backend and concat into ONE event list, in the given order.  The

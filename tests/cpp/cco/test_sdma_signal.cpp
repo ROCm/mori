@@ -35,6 +35,8 @@
 // Every part also calls quiet() after signals that target the peer — the core
 // requirement that a remote-targeted signal no longer deadlocks the sender.
 
+#include <algorithm>
+
 #include "cco_test_harness.hpp"
 
 static const size_t PER_RANK_VMM_SIZE = 256ULL * 1024 * 1024;
@@ -194,8 +196,8 @@ int run_test(int rank, int nranks, const mori::cco::ccoUniqueId& uid) {
     return 1;
   }
 
-  // Host patterns are keyed on `rank`, the device side on lsaRank; cco SDMA is
-  // intra-node so they coincide. Fail loudly if that ever stops holding.
+  // Host patterns are keyed on `rank`, the device side on lsaRank; the test runs
+  // in one LSA team so they coincide. Fail loudly if that ever stops holding.
   if (devComm.lsaRank != rank || devComm.lsaSize != nranks) {
     fprintf(stderr, "[rank %d] unexpected LSA mapping: lsaRank=%d lsaSize=%d\n", rank,
             devComm.lsaRank, devComm.lsaSize);
@@ -228,6 +230,26 @@ int run_test(int rank, int nranks, const mori::cco::ccoUniqueId& uid) {
       }
       return true;
     };
+
+    // Every LSA peer has a queue per channel, and its signal pool at the symmetric address. No
+    // two slots share a queue: this team is far smaller than a GPU's queue budget.
+    bool okL = true;
+    {
+      std::vector<void*> handles(static_cast<size_t>(nranks) * nq);
+      std::vector<uint64_t*> peerSig(nranks);
+      HIP_CHECK(hipMemcpy(handles.data(), devComm.sdma.deviceHandles,
+                          handles.size() * sizeof(void*), hipMemcpyDeviceToHost));
+      HIP_CHECK(hipMemcpy(peerSig.data(), devComm.sdma.peerSignalPtrs,
+                          peerSig.size() * sizeof(uint64_t*), hipMemcpyDeviceToHost));
+      for (int l = 0; l < nranks; l++) {
+        if (peerSig[l] != mori::cco::ccoGetPeerPtr(comm, devComm.sdma.signalBuf, l)) okL = false;
+        for (int q = 0; q < nq; q++) okL = okL && handles[l * nq + q] != nullptr;
+      }
+      std::vector<void*> sorted(handles);
+      std::sort(sorted.begin(), sorted.end());
+      okL = okL && std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end();
+      if (!okL) fprintf(stderr, "[rank %d] L: bad SDMA queue slots or pool pointers\n", rank);
+    }
 
     /* ---- part A: queueId x scope x aggregate x size, quiet via rptr ---- */
     const char* partsEnv = getenv("CCO_TEST_PARTS");
@@ -405,10 +427,11 @@ int run_test(int rank, int nranks, const mori::cco::ccoUniqueId& uid) {
       }
     }
 
-    ok = okA && okB && okC && okD && okE;
-    printf("[rank %d] A=%s B(remote)=%s C(local)=%s D(both)=%s E(group)=%s %s\n", rank,
-           okA ? "PASS" : "FAIL", okB ? "PASS" : "FAIL", okC ? "PASS" : "FAIL",
-           okD ? "PASS" : "FAIL", okE ? "PASS" : "FAIL", ok ? "PASSED" : "FAILED");
+    ok = okL && okA && okB && okC && okD && okE;
+    printf("[rank %d] L=%s A=%s B(remote)=%s C(local)=%s D(both)=%s E(group)=%s %s\n", rank,
+           okL ? "PASS" : "FAIL", okA ? "PASS" : "FAIL", okB ? "PASS" : "FAIL",
+           okC ? "PASS" : "FAIL", okD ? "PASS" : "FAIL", okE ? "PASS" : "FAIL",
+           ok ? "PASSED" : "FAILED");
     fflush(stdout);
 
     HIP_CHECK(hipFree(devRes));

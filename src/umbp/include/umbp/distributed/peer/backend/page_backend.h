@@ -141,7 +141,7 @@ class HostPageMemorySource final : public PageMemorySource {
 };
 
 // One medium's (DRAM or HBM) peer-owned allocator + key map.  One instance ==
-// one medium: the tier is the identity of the object (design doc §3), which is
+// one medium: the tier is the identity of the object, which is
 // why no method below takes a TierType — PeerDramAllocator's internal
 // map<TierType, ...> is gone, relocated to BackendRegistry (one PageBackend
 // instance per registry entry).
@@ -167,8 +167,7 @@ class HostPageMemorySource final : public PageMemorySource {
 // MediumBackend is the only base: the Phase 2 transitional second base
 // (OwnedLocationSource) is gone, along with the type itself — MasterClient now
 // consumes BackendRegistry directly and MediumBackend carries the heartbeat
-// event contract (design doc §3, "this interface absorbs the existing
-// OwnedLocationSource").
+// event contract.
 class PageBackend : public MediumBackend {
  public:
   // Buffers already known (bases/descs supplied by the caller at
@@ -177,7 +176,7 @@ class PageBackend : public MediumBackend {
   // Init() on an instance built this way is a no-op success (already
   // configured).  Production backends use the OwnershipConfig constructor
   // below instead, so no buffer pointer ever crosses PoolClientConfig
-  // (design doc §1 item 4 / Phase 2b).
+  // (backend-agnostic refactor Phase 2b).
   struct TierConfig {
     std::vector<uint64_t> buffer_sizes;
     std::vector<std::vector<uint8_t>> buffer_descs;  // packed mori::io::MemoryDesc bytes
@@ -186,10 +185,7 @@ class PageBackend : public MediumBackend {
     std::vector<void*> buffer_bases;
   };
 
-  // Init(TransferEngine*) self-allocates one HostMemAllocator buffer per entry
-  // and registers it with the engine —
-  // PageBackend is the allocator now, not a bookkeeper over memory handed to
-  // it from outside (design doc §1 item 4).
+  // Init() allocates the DRAM buffers and registers them with the supplied registrar.
   using OwnershipConfig = DramOwnershipConfig;
 
   // `pending_ttl` is the only TTL in the system.  After this elapses
@@ -279,8 +275,8 @@ class PageBackend : public MediumBackend {
   TransferRef BufferRef(uint32_t buffer_index) const override;
 
   // ==================== Single-key convenience ====================
-  // NOT part of MediumBackend (design doc §3: "single-key Allocate/Commit/
-  // Abort/Resolve — the single-key RPCs are served by one-element batches").
+  // NOT part of MediumBackend: the single-key Allocate/Commit/Abort/Resolve
+  // RPCs are served by one-element batches there.
   // Kept as dedicated (non-wrapping) methods for the hot single-key path in
   // PoolClient/PeerServiceServer — same shape as before, minus the tier
   // parameter.  `descs` is left empty on the AllocateResult/ResolvedEntry

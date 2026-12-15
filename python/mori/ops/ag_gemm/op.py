@@ -54,9 +54,10 @@ import flydsl.expr as fx
 import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+from mori.cco.device.flydsl.launch import PinnedLaunch
 from mori.tensor_utils import from_gpu_ptr
 
-from ..gemm_ar.op import FP8_DTYPES, MIN_K, _PinnedLaunch
+from ..gemm_ar.op import FP8_DTYPES, MIN_K
 from .kernels import BLOCK_K, N_GRANULE, build_phases, compile_ag_gemm
 from .layout import AgGemmConfig
 
@@ -247,10 +248,10 @@ class AgGemmOp:
         before = () if fused else ("push", "barrier0")
         hit = _Plan(
             cfg=cfg,
-            gemm=_PinnedLaunch(gemm),
+            gemm=PinnedLaunch(gemm),
             phases=(
-                tuple(_PinnedLaunch(phases[p]) for p in before),
-                _PinnedLaunch(phases["barrier1"]),
+                tuple(PinnedLaunch(phases[p]) for p in before),
+                PinnedLaunch(phases["barrier1"]),
             ),
             rows=from_gpu_ptr(
                 self.mem.ptr + cfg.recv_off, (cfg.m, self.k), torch.uint8

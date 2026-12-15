@@ -121,13 +121,7 @@ void EvictionManager::EvictionLoop() {
                    [this] { return !running_.load(std::memory_order_relaxed); });
     }
     if (!running_.load(std::memory_order_relaxed)) break;
-    // A metadata-store hiccup (e.g. RESP transport error) must not kill the
-    // eviction thread; log and retry on the next tick.
-    try {
-      RunOnce();
-    } catch (const std::exception& e) {
-      MORI_UMBP_ERROR("[EvictionManager] metadata-store error: {}", e.what());
-    }
+    RunOnce();
   }
 }
 
@@ -180,10 +174,9 @@ void EvictionManager::RunOnce() {
                  bytes_to_free.size(), budget_total);
 
   // Ask the store for eviction-eligible candidates in the overloaded buckets.
-  // The store is policy-neutral: it returns rows ordered by the hint (LRU here,
-  // so an indexed backend can push the ordering down) but makes no eviction
-  // decision and never sees the byte budget; the strategy trims to it, so
-  // there is no row cap.
+  // The store is policy-neutral: it returns rows ordered by the hint (LRU
+  // here) but makes no eviction decision and never sees the byte budget; the
+  // strategy trims to it, so there is no row cap.
   std::vector<NodeTierKey> buckets;
   buckets.reserve(bytes_to_free.size());
   for (const auto& [ntk, _bytes] : bytes_to_free) buckets.push_back(ntk);

@@ -1271,7 +1271,7 @@ at m_pad 8192 wins -17.6%), which is why the floors in SGLang's
 `mori_gemm_ar.py` are 8192 (bf16) and 2048 (fp8) rather than a single number
 plus a fill guard.
 
-> These numbers are only meaningful because `_PinnedLaunch` exists -- see
+> These numbers are only meaningful because `PinnedLaunch` exists -- see
 > [Measurement traps](#measurement-traps).
 
 #### Operator phase breakdown (2026-09-30)
@@ -1509,8 +1509,8 @@ collective to fuse with, so fusing could never have reached them.
 > re-walked: the two paths do not share a FlyDSL `JitFunction` or `CallState`
 > (two identical compiles return distinct objects); 30 rounds of interleaving
 > the two paths on four ranks is clean; so is 40 rounds of driving one layer
-> across the fusing threshold; `_PinnedLaunch` survives being pinned inside a
-> CUDA graph and reused eagerly, replaying bit-identical to a fresh call; and
+> across the fusing threshold; `PinnedLaunch` (on FlyDSL 0.4) survives being
+> pinned inside a CUDA graph and reused eagerly, replaying bit-identical to a fresh call; and
 > memory is not it -- the two servers' pools are byte-identical and 31.7 GB was
 > free at the fault. The standalone GEMM also served the same M distribution in
 > the run that did not fault as in the one that did.
@@ -1634,7 +1634,7 @@ shapes -- moved by less than a point, which is how the diagnosis was confirmed.
 
 **An eager layer benchmark is biased against the fused path.** It launches four
 FlyDSL kernels per call where the baseline launches two Triton ones, and before
-`_PinnedLaunch` that was 181.6us of per-dispatch Python on the critical path
+`PinnedLaunch` that was 181.6us of per-dispatch Python on the critical path
 (`JitFunction.__call__` re-derived its cache key every launch -- an `inspect`
 bind, a 35-global snapshot, a drift check -- 85.9us for the GEMM and 31.9us per
 phase against 5.9us of actual `hipModuleLaunchKernel`). The server does not pay

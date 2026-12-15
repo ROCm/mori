@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -333,6 +334,69 @@ inline bool ShouldAdmitReCache(bool cache_remote_fetches, CacheRemoteAdmission p
   return true;  // ALWAYS, or SIZE within cap
 }
 
+// What a remote RANGED read may spend on leaving a local copy behind, so the
+// next read of the key is served by this node instead of the peer.  A copy
+// always costs local capacity; the modes differ in what else they pay.
+//
+//   kNone             keep nothing, at the cost of pulling the key again on
+//                     every read: concurrent whole reads of one key each pull
+//                     it, so a TP-replicated key is pulled up to tp_size times.
+//   kWholeOnly        keep a copy only when the read itself brought the whole
+//                     object, i.e. its ranges tile the object in order from
+//                     byte 0.  The bytes are already here, so nothing more
+//                     crosses the wire; the copy still takes capacity.
+//   kWholeAndPartial  also pull the whole object in the background after a read
+//                     that took only part of it -- up to one more copy of it on
+//                     the wire -- gated by cache_remote_admission /
+//                     admission_max_block_bytes.
+//
+// Which reads are whole is a property of the caller: vLLM's connector reads a
+// block's every layer at once, sglang's layer-wise reader one layer group at a
+// time.  So for vLLM whole_only and whole_and_partial coincide, and for sglang
+// whole_only and none do.
+enum class CacheRemoteRangeFetches : int {
+  kNone = 0,
+  kWholeOnly = 1,
+  kWholeAndPartial = 2,
+};
+
+inline const char* CacheRemoteRangeFetchesName(CacheRemoteRangeFetches mode) {
+  switch (mode) {
+    case CacheRemoteRangeFetches::kNone:
+      return "none";
+    case CacheRemoteRangeFetches::kWholeOnly:
+      return "whole_only";
+    case CacheRemoteRangeFetches::kWholeAndPartial:
+      return "whole_and_partial";
+  }
+  return "unknown";
+}
+
+// Accepts the names CacheRemoteRangeFetchesName returns, in any case.
+inline bool ParseCacheRemoteRangeFetches(std::string value, CacheRemoteRangeFetches* out) {
+  for (char& ch : value) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  for (CacheRemoteRangeFetches mode :
+       {CacheRemoteRangeFetches::kNone, CacheRemoteRangeFetches::kWholeOnly,
+        CacheRemoteRangeFetches::kWholeAndPartial}) {
+    if (value == CacheRemoteRangeFetchesName(mode)) {
+      *out = mode;
+      return true;
+    }
+  }
+  return false;
+}
+
+// The mode a node runs with: `cache_remote_range_fetches`, lowered to kWholeOnly by the
+// deprecated `ranged_locality_prefetch = false` that predates it.
+inline CacheRemoteRangeFetches EffectiveCacheRemoteRangeFetches(
+    CacheRemoteRangeFetches cache_remote_range_fetches, bool ranged_locality_prefetch) {
+  if (!ranged_locality_prefetch &&
+      cache_remote_range_fetches == CacheRemoteRangeFetches::kWholeAndPartial) {
+    return CacheRemoteRangeFetches::kWholeOnly;
+  }
+  return cache_remote_range_fetches;
+}
+
 // User-facing HBM-tier knobs for distributed mode. Unlike dram/ssd, HBM has
 // no local (non-distributed) mode, so it lives only here rather than on the
 // top-level UMBPConfig. Mirrors HbmOwnershipConfig's shape (device +
@@ -421,22 +485,18 @@ struct UMBPDistributedConfig {
   // one. See PoolClientConfig::auto_peer_service_port.
   bool auto_peer_service_port = false;
 
-  bool cache_remote_fetches = true;  // cache remotely-fetched blocks locally
+  // Re-cache what a remote NON-ranged BatchGet fetched, by copying it out of the
+  // caller's destination buffer.  Ranged reads never use this path; their
+  // local copies are cache_remote_range_fetches's.
+  bool cache_remote_fetches = true;
 
-  // After a remote RANGED read, pull the whole object into this node's medium
-  // in the background so the next read of the key is a local hit.
-  //
-  // Separate from cache_remote_fetches on purpose.  That flag gates a re-cache
-  // that copies out of the caller's destination buffer, which a GPU-destination
-  // deployment cannot use and therefore has to turn off; this one never touches
-  // the caller's buffer — it reads the peer straight into a freshly allocated
-  // local slot — so the same deployment can keep locality.
-  //
-  // The traffic is duplicate: the layer-wise reader will pull the same object a
-  // slice at a time regardless, so this costs up to one extra copy of the
-  // object on the wire, in exchange for the object being local for the NEXT
-  // request. Best-effort throughout — bounded queue, drop on full, admission
-  // gated by cache_remote_admission / admission_max_block_bytes.
+  // Local copies of remote ranged reads; see CacheRemoteRangeFetches.  The default keeps
+  // every copy the ranged path has always kept.
+  CacheRemoteRangeFetches cache_remote_range_fetches = CacheRemoteRangeFetches::kWholeAndPartial;
+
+  // Deprecated: false lowers cache_remote_range_fetches from whole_and_partial to whole_only, which
+  // is all it ever switched off (the background pull after a partial read).  Kept so a config
+  // written before cache_remote_range_fetches keeps its meaning.
   bool ranged_locality_prefetch = true;
 
   // One remote pull per key per node at a time.  Concurrent whole-object ranged
@@ -445,7 +505,8 @@ struct UMBPDistributedConfig {
   // over RDMA and each commit it, and all but the first commit are thrown away.
   // With this on, the first read pulls and commits; the others wait for that
   // commit (up to remote_single_flight_wait_ms) and read the local copy, or
-  // pull it themselves if it did not land.
+  // pull it themselves if it did not land.  Under cache_remote_range_fetches = none nothing
+  // is committed, so there is nothing to wait for and every read pulls.
   bool remote_single_flight = true;
   uint32_t remote_single_flight_wait_ms = 30000;
 
