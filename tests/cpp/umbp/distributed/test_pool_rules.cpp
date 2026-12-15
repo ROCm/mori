@@ -160,6 +160,12 @@ struct Fixture {
     rules.OnDropped(&*placed);
     keys.erase(placed);
   }
+  // A demotion of the key was queued (leaving), or is over without having moved it.
+  void Leaving(const std::string& key, bool leaving) {
+    std::lock_guard<std::mutex> hold(lock);
+    auto placed = keys.find(key);
+    if (placed != keys.end()) rules.OnLeaving(&*placed, leaving);
+  }
   void Clear() {
     std::lock_guard<std::mutex> hold(lock);
     rules.ClearKeys();
@@ -1192,6 +1198,107 @@ TEST(PoolRules, AWindowKeyWaitsForTheFastAgeingKeysThatScoreAboveIt) {
   ASSERT_EQ(offers.size(), 74u);
   for (size_t i = 0; i < 10; ++i) EXPECT_EQ(offers[i].key, "fast" + std::to_string(90 + i));
   for (size_t i = 10; i < 74; ++i) EXPECT_EQ(offers[i].key, "plain" + std::to_string(i - 10));
+}
+
+// The pass hands a key's demotion to a worker and goes on; the key stays on the medium, at
+// the cold end of its class, until the copy is made.  Handed again on every fetch, such keys
+// were all a fetch held, and a pass spent its rounds (and the pool's lock) walking what it had
+// already sent away while the worker waited for that lock.  A key that is leaving is handed
+// no more, from its class's order or from the medium's window, and its bytes are counted once.
+TEST(PoolRules, AKeyWhoseDemotionIsQueuedIsHandedNoMoreAndCountedOnce) {
+  Fixture f;
+  ASSERT_TRUE(f.rules.SetTableJson("kv", R"({"rules": {"0": {"weight": 4}}})"));
+  for (int i = 0; i < 200; ++i) f.Store("kv", "fast" + std::to_string(i), 0, /*backend=*/3);
+  f.Store("state", "slow", 1, /*backend=*/3, TierType::DRAM, /*bytes=*/700);
+  f.now += 100 * kSecond;
+  const auto window = [] {
+    // The medium's own window: the weight-1 key and keys of no class, all below the class.
+    std::vector<EvictionOffer> offers{{"slow", 700, 100000}};
+    for (int i = 0; i < 63; ++i) offers.push_back({"plain" + std::to_string(i), 100, 99000});
+    return offers;
+  };
+  auto offers = window();
+  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
+  ASSERT_EQ(offers.size(), 64u);
+  for (size_t i = 0; i < 64; ++i) EXPECT_EQ(offers[i].key, "fast" + std::to_string(i));
+  EXPECT_EQ(f.rules.LeavingBytes(3), 0u);
+
+  // The pass queued their demotions: the next fetch is the 64 after them, and it has not
+  // weighed the 64 that are leaving.
+  for (int i = 0; i < 64; ++i) f.Leaving("fast" + std::to_string(i), true);
+  f.Leaving("fast0", true);  // told twice, counted once
+  EXPECT_EQ(f.rules.LeavingBytes(3), 6400u);
+  EXPECT_EQ(f.rules.LeavingBytes(4), 0u);
+  const uint64_t before = f.rules.KeysWeighedForTest();
+  offers = window();
+  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
+  ASSERT_EQ(offers.size(), 64u);
+  for (size_t i = 0; i < 64; ++i) EXPECT_EQ(offers[i].key, "fast" + std::to_string(64 + i));
+  EXPECT_EQ(f.rules.KeysWeighedForTest() - before, 65u) << "the keys taken and the first one left";
+
+  // A key of the window that is leaving is not handed back either.
+  for (int i = 64; i < 200; ++i) f.Drop("fast" + std::to_string(i));
+  f.Leaving("slow", true);
+  EXPECT_EQ(f.rules.LeavingBytes(3), 7100u);
+  offers = window();
+  f.rules.ApplyWeights(3, /*complete=*/true, &offers);
+  ASSERT_EQ(offers.size(), 63u);
+  for (const auto& offer : offers) EXPECT_EQ(offer.key.rfind("plain", 0), 0u) << offer.key;
+
+  // What ends it: the move (counted on the medium it left), a drop, a repoint, and a demotion
+  // that is over without having moved the key, after which the key is a candidate again.
+  f.Move("fast0", 4, TierType::SSD, /*promotion=*/false, 100);
+  f.Drop("fast1");
+  f.Repoint("fast2", 4, TierType::SSD);
+  EXPECT_EQ(f.rules.LeavingBytes(3), 6800u);
+  EXPECT_EQ(f.rules.LeavingBytes(4), 0u);
+  f.Leaving("slow", false);
+  f.Leaving("slow", false);
+  EXPECT_EQ(f.rules.LeavingBytes(3), 6100u);
+  for (int i = 3; i < 64; ++i) f.Leaving("fast" + std::to_string(i), false);
+  EXPECT_EQ(f.rules.LeavingBytes(3), 0u);
+  offers = window();
+  f.rules.ApplyWeights(3, /*complete=*/true, &offers);
+  ASSERT_EQ(offers.size(), 61u + 64u);
+  for (size_t i = 0; i < 61; ++i) EXPECT_EQ(offers[i].key, "fast" + std::to_string(3 + i));
+  EXPECT_EQ(offers[61].key, "slow");
+
+  // Emptying the pool forgets what was leaving.
+  f.Leaving("fast3", true);
+  f.Clear();
+  EXPECT_EQ(f.rules.LeavingBytes(3), 0u);
+}
+
+// One fetch gives the pass what it still has to free: a budget of many small keys is not
+// handed out 64 at a time, each fetch a walk of the class's order with the lock held.
+TEST(PoolRules, AFetchHandsTheFastAgeingKeysThePassStillNeeds) {
+  Fixture f;
+  ASSERT_TRUE(
+      f.rules.SetTableJson("kv", R"({"rules": {"10": {"weight": 2}, "30": {"weight": 8}}})"));
+  for (int i = 0; i < 1000; ++i) f.Store("kv", "far" + std::to_string(i), 30, /*backend=*/3);
+  for (int i = 0; i < 1000; ++i) f.Store("kv", "near" + std::to_string(i), 10, /*backend=*/3);
+  f.now += 100 * kSecond;  // class 30 scores 800 s, class 10 200 s
+  const auto window = [] {
+    std::vector<EvictionOffer> offers;
+    for (int i = 0; i < 64; ++i) offers.push_back({"plain" + std::to_string(i), 100, 150000});
+    return offers;
+  };
+  // 100 bytes a key: 30,000 bytes are 300 keys, all of class 30, the highest scores.
+  auto offers = window();
+  f.rules.ApplyWeights(3, /*complete=*/false, &offers, /*need_bytes=*/30000);
+  ASSERT_EQ(offers.size(), 300u);
+  for (size_t i = 0; i < 300; ++i) EXPECT_EQ(offers[i].key, "far" + std::to_string(i));
+  // More than class 30 holds: class 30 whole, then class 10 (100 s x 2 = 200 s, still above
+  // the window's 150 s), in score order.
+  offers = window();
+  f.rules.ApplyWeights(3, /*complete=*/false, &offers, /*need_bytes=*/150000);
+  ASSERT_EQ(offers.size(), 1500u);
+  for (size_t i = 0; i < 1000; ++i) EXPECT_EQ(offers[i].key, "far" + std::to_string(i));
+  for (size_t i = 1000; i < 1500; ++i) EXPECT_EQ(offers[i].key, "near" + std::to_string(i - 1000));
+  // Without a need the fetch is what it was: as many as the window holds.
+  offers = window();
+  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
+  EXPECT_EQ(offers.size(), 64u);
 }
 
 TEST(PoolRules, AWeightedPassLooksAtNoKeyOfAnotherMedium) {

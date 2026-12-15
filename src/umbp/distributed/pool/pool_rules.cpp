@@ -246,10 +246,39 @@ void PoolRules::RelinkLocked(Class* cls, PoolPlacedKey* key, PoolKeyOrder* targe
   if (source->second.empty()) cls->orders.erase(source);
 }
 
+void PoolRules::LeftLocked(PoolRuleRecord* record, uint32_t backend_id) {
+  if (!record->leaving) return;
+  record->leaving = false;
+  auto total = leaving_bytes_.find(backend_id);
+  if (total == leaving_bytes_.end()) return;
+  total->second -= std::min(total->second, record->bytes);
+  if (total->second == 0) leaving_bytes_.erase(total);
+}
+
+void PoolRules::OnLeaving(PoolPlacedKey* key, bool leaving) {
+  if (key->second.record == 0) return;
+  PoolRuleRecord& record = RecordAt(key->second.record);
+  if (!leaving) {
+    LeftLocked(&record, key->second.backend_id);
+  } else if (!record.leaving) {
+    record.leaving = true;
+    leaving_bytes_[key->second.backend_id] += record.bytes;
+  }
+}
+
+uint64_t PoolRules::LeavingBytes(uint32_t backend_id) const {
+  std::lock_guard<std::mutex> lock(*lock_);
+  const auto total = leaving_bytes_.find(backend_id);
+  return total == leaving_bytes_.end() ? 0 : total->second;
+}
+
 void PoolRules::RelocateLocked(PoolPlacedKey* key, uint32_t backend_id, TierType tier,
                                uint64_t bytes) {
   PoolRuleRecord& record = RecordAt(key->second.record);
   Class& cls = ClassOfLocked(record);
+  // It is where it was going, or the pool reads it elsewhere now: either way
+  // it is not leaving the medium the node still names.
+  LeftLocked(&record, key->second.backend_id);
   // Not a use: the key leaves the order of the medium it was on and joins the
   // other's where its last use puts it.
   if (key->second.backend_id != backend_id) RelinkLocked(&cls, key, &cls.orders[backend_id]);
@@ -479,7 +508,8 @@ void PoolRules::FreeRecordLocked(uint32_t number) {
 }
 
 void PoolRules::UnstoreLocked(PoolPlacedKey* key, Class* cls) {
-  const PoolRuleRecord& record = RecordAt(key->second.record);
+  PoolRuleRecord& record = RecordAt(key->second.record);
+  LeftLocked(&record, key->second.backend_id);
   auto& live = cls->stats.live[TierTypeName(record.tier)];
   if (live.first > 0) --live.first;
   live.second -= std::min(live.second, record.bytes);
@@ -598,8 +628,8 @@ double PoolRules::Weight(const PoolPlacedKey& key) const {
   return record == nullptr ? 1.0 : RuleOfLocked(*record).weight;
 }
 
-void PoolRules::ApplyWeights(uint32_t backend_id, bool complete,
-                             std::vector<EvictionOffer>* offers) {
+void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
+                             uint64_t need_bytes) {
   if (offers == nullptr || offers->empty()) return;
   for (const auto& offer : *offers) {
     if (offer.idle_ms < 0) return;  // this medium keeps no idle times: its order stands
@@ -615,11 +645,14 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete,
     for (auto& offer : *offers) {
       auto it = keys_->find(offer.key);
       const double weight = it == keys_->end() ? 1.0 : Weight(*it);
+      const bool here = it != keys_->end() && it->second.backend_id == backend_id;
+      // On its way out of this medium already, and counted as such.
+      if (here && it->second.record != 0 && RecordAt(it->second.record).leaving) continue;
       // Fast-ageing classes are collected from their own orders below.  An order
       // holds the keys the pool reads from this medium; a copy this medium holds of
       // a key read from another one (left by a promotion by copy, or waiting to be
       // freed) is in no order here, so its offer stays, scored with the weight.
-      if (weight > 1.0 && it->second.backend_id == backend_id) continue;
+      if (weight > 1.0 && here) continue;
       const double score = static_cast<double>(offer.idle_ms) * weight;
       if (score >= cut) scored.emplace_back(score, std::move(offer));
     }
@@ -640,6 +673,9 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete,
     std::vector<Next> heads;  // a heap, the highest score on top
     const auto look = [&](PoolKeyOrder::const_iterator at, PoolKeyOrder::const_iterator end,
                           double weight) {
+      // The keys that are leaving are at the cold end, where the pass took them
+      // from: passed over, and not among the keys weighed.
+      while (at != end && RecordAt(at->second->second.record).leaving) ++at;
       if (at == end) return;
       ++keys_weighed_;
       const double idle_ms =
@@ -660,13 +696,16 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete,
       }
     }
     const size_t of_window = scored.size();
-    for (size_t taken = 0; taken < limit && !heads.empty(); ++taken) {
+    uint64_t taken_bytes = 0;
+    for (size_t taken = 0; (taken < limit || taken_bytes < need_bytes) && !heads.empty(); ++taken) {
       std::pop_heap(heads.begin(), heads.end(), worse);
       const Next best = heads.back();
       heads.pop_back();
       const PoolPlacedKey* key = best.at->second;
-      scored.emplace_back(best.score, EvictionOffer{key->first, RecordAt(key->second.record).bytes,
-                                                    static_cast<int64_t>(best.idle_ms)});
+      const uint64_t bytes = RecordAt(key->second.record).bytes;
+      taken_bytes += bytes;
+      scored.emplace_back(best.score,
+                          EvictionOffer{key->first, bytes, static_cast<int64_t>(best.idle_ms)});
       look(std::next(best.at), best.end, best.weight);
     }
     // The pass uses the whole of what it is handed.  A key of the window that
@@ -696,6 +735,7 @@ void PoolRules::ClearKeys() {
   records_.store(0, std::memory_order_relaxed);
   dropped_.clear();
   dropped_fifo_.clear();
+  leaving_bytes_.clear();
   for (auto& pool : pools_) {
     for (auto& [tag, cls] : pool.classes) {
       cls.orders.clear();

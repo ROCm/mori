@@ -2892,6 +2892,104 @@ TEST(PeerPoolRules, LeasedFastAgeingKeysDoNotHoldUpEviction) {
   for (const auto& key : fast) EXPECT_TRUE(dram->Contains(key)) << key << " is leased";
 }
 
+// A weighted pass sends the keys it chose down and returns; they stay on the tier until the
+// worker has copied each.  The passes that run meanwhile must not walk them again: a pass that
+// re-weighed what was in flight on every fetch, to count it as covered, spent the rounds of a
+// full tier (and the pool's lock) on the keys it had already sent away, the worker that moves
+// them waited for that lock, and the tier stayed full.  What is in flight is counted once and
+// a fetch hands the pass what it still needs, so the classes' orders are looked at about once
+// a key that leaves.
+TEST(PeerPoolRules, AWeightedPassDoesNotWalkTheKeysItHasSentDown) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 2000,
+                      std::chrono::milliseconds(1));
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 4000);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  auto* hot = registry.Get("hot");
+  auto* cold = registry.Get("cold");
+  ASSERT_TRUE(pool.Rules().SetTableJson(
+      "kv", R"({"rules": {"10": {"weight": 2}, "20": {"weight": 4}, "30": {"weight": 8}}})"));
+  // Three fast-ageing classes fill the tier past its high watermark: 1,900 of 2,000 pages.
+  for (int i = 0; i < 1900; ++i) {
+    CommitClassed(&pool, "k" + std::to_string(i), "kv", 10 * (1 + i % 3));
+  }
+  ASSERT_EQ(hot->OwnedKeyCount(), 1900u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const uint64_t weighed_before = pool.Rules().KeysWeighedForTest();
+
+  // The pass has 900 pages to free (1,900 down to the low watermark of 1,000), key by key.
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(hot), 0.9, 0.5));
+  ASSERT_TRUE(WaitUntil([&] { return hot->OwnedKeyCount() <= 1000; }, std::chrono::seconds(20)))
+      << "owned " << hot->OwnedKeyCount() << ", rounds " << pool.LocalEvictionStats().rounds
+      << ", stalled " << pool.LocalEvictionStats().stalled;
+  // Not past the low watermark by more than a batch: what was in flight was counted, not sent
+  // down a second time by the rounds that ran while the worker copied.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_GE(hot->OwnedKeyCount(), 1000u - 64u);
+  const size_t moved = 1900 - hot->OwnedKeyCount();
+  EXPECT_EQ(cold->OwnedKeyCount(), moved);
+  const uint64_t weighed = pool.Rules().KeysWeighedForTest() - weighed_before;
+  EXPECT_LE(weighed, 2 * moved) << "the classes' orders were walked " << weighed << " keys for "
+                                << moved << " that left, in " << pool.LocalEvictionStats().rounds
+                                << " rounds";
+  EXPECT_EQ(pool.Rules().LeavingBytes(registry.BackendId(hot)), 0u);
+  EXPECT_EQ(pool.LocalEvictionStats().stalled, 0u);
+}
+
+// The bytes of a key whose demotion is queued are leaving its tier until the demotion is over,
+// however it ends: the copy lands, a failed copy is retried and lands, or it is given up and
+// the key dropped.  A count that outlived its demotion would be covered bytes that never
+// leave, and a full tier the passes take for one that is draining.
+TEST(PeerPoolRules, TheBytesOfAQueuedDemotionAreLeavingUntilItIsOver) {
+  constexpr uint64_t kPageSize = 4096;
+  FailingEngine engine(/*failures=*/0);
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kPageSize, 8);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kPageSize, 8);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  const uint32_t hot = registry.BackendId(registry.Get("hot"));
+  for (const char* key : {"lands", "retried", "given_up", "stays"}) {
+    CommitClassed(&pool, key, "kv", 30);
+  }
+  EXPECT_EQ(pool.Rules().LeavingBytes(hot), 0u);
+
+  // Held back by a copy that keeps failing: both are leaving, and a second request for one
+  // of them counts nothing more.
+  engine.FailNext(1000000);
+  auto evicted = pool.Evict(
+      {PoolEvictRequest{"lands", TierType::DRAM}, PoolEvictRequest{"retried", TierType::DRAM}},
+      PoolEvictMode::kReclaim);
+  EXPECT_EQ(evicted[0].outcome, PoolEvictOutcome::kDemotionQueued);
+  EXPECT_EQ(evicted[1].outcome, PoolEvictOutcome::kDemotionQueued);
+  EXPECT_EQ(pool.Rules().LeavingBytes(hot), 2 * kPageSize);
+  evicted = pool.Evict({PoolEvictRequest{"retried", TierType::DRAM}}, PoolEvictMode::kReclaim);
+  EXPECT_EQ(evicted[0].outcome, PoolEvictOutcome::kInFlight);
+  EXPECT_EQ(pool.Rules().LeavingBytes(hot), 2 * kPageSize);
+  // A demotion that failed and will be tried again is still leaving.
+  ASSERT_TRUE(WaitUntil([&] { return pool.TransitionMetrics().retried >= 2; }));
+  EXPECT_EQ(pool.Rules().LeavingBytes(hot), 2 * kPageSize);
+  // The copies land: nothing is leaving, and the keys are counted where they are.
+  engine.FailNext(0);
+  ASSERT_TRUE(WaitForKeyGone(&registry, "hot", "lands"));
+  ASSERT_TRUE(WaitForKeyGone(&registry, "hot", "retried"));
+  EXPECT_TRUE(WaitUntil([&] { return pool.Rules().LeavingBytes(hot) == 0; }));
+
+  // Given up: the key is dropped, and its bytes are leaving no more.
+  pool.SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds{50});
+  engine.FailNext(1000000);
+  pool.Evict({PoolEvictRequest{"given_up", TierType::DRAM}}, PoolEvictMode::kReclaim);
+  EXPECT_EQ(pool.Rules().LeavingBytes(hot), kPageSize);
+  ASSERT_TRUE(WaitForKeyGone(&registry, "hot", "given_up"));
+  EXPECT_TRUE(WaitUntil([&] { return pool.Rules().LeavingBytes(hot) == 0; }));
+  EXPECT_EQ(pool.TransitionMetrics().dropped, 1u);
+  EXPECT_TRUE(registry.Get("hot")->Contains("stays"));
+}
+
 TEST(PeerPoolRules, ASlowAgeingClassOutlivesYoungerUnclassifiedKeys) {
   LocalCopyEngine engine;
   BackendRegistry registry;

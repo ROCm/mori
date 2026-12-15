@@ -593,6 +593,16 @@ void PeerPool::TransitionWorkerLoop() {
           }
         }
       }
+      // An eviction's demotion that will not be tried again and left the key
+      // where it was (not run, or failed for good without dropping it): the key
+      // is a candidate again.  A move and a drop have said so themselves.
+      if (job.evict && !retry) {
+        auto placement = placements_.find(job.key);
+        if (placement != placements_.end() &&
+            placement->second.backend_id == job.source_backend_id) {
+          rules_.OnLeaving(&*placement, false);
+        }
+      }
     }
     if (dropped_key) {
       const auto observer = DropObserverNow();
@@ -1754,6 +1764,12 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     job.evict = true;
     if (EnqueueTransition(std::move(job))) {
       out[index].outcome = PoolEvictOutcome::kDemotionQueued;
+      // On its way out: a weighted pass counts its bytes once (LeavingBytes)
+      // and is not handed the key again while the copy is made.
+      auto placement = placements_.find(requests[index].key);
+      if (placement != placements_.end() && placement->second.backend_id == source_id) {
+        rules_.OnLeaving(&*placement, true);
+      }
     } else if (TransitionQueued(requests[index].key)) {
       // Another job will move it; deleting the source could lose the key.
       out[index].outcome = PoolEvictOutcome::kInFlight;
@@ -1990,13 +2006,23 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   if (static_cast<double>(used) < watermarks.high * total) return 0;
   const auto low_bytes = static_cast<uint64_t>(watermarks.low * total);
   if (used <= low_bytes) return 0;
-  local_evict_rounds_.fetch_add(1, std::memory_order_relaxed);
 
   // Stop once offers cover the starting overage (usage can lag deletes) or
   // usage reaches the low watermark.  Queued demotions count as covered.
   const uint64_t budget = used - low_bytes;
   const TierType tier = backend->Tier();
-  uint64_t covered = 0;
+  // Under weighted rules the keys whose demotion is queued are not offered
+  // again (PoolRules::ApplyWeights): their bytes are covered from the start.
+  // A pass that had to meet them on every fetch to count them walked the whole
+  // of what was in flight each round, with the pool's lock held, and the
+  // demotions it was waiting for waited for that lock.
+  const bool own_order = backend->OwnsEvictionOrder();
+  const bool weighted = !own_order && rules_.Weighted();
+  uint64_t covered = weighted ? rules_.LeavingBytes(backend_id) : 0;
+  // All of it is on its way already: nothing to look for, and no round to count
+  // (the worker wakes this pass with every key it lands).
+  if (covered >= budget) return 0;
+  local_evict_rounds_.fetch_add(1, std::memory_order_relaxed);
   size_t evicted_keys = 0;
   // The medium keeps offering settled keys until they leave; look past them.
   std::unordered_set<std::string> settled;
@@ -2047,7 +2073,6 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   // than one answer carries.  A medium whose own order is the only one that
   // frees space (the file SSD tier: a whole segment at a time) skips the
   // master: its per-key recency would leave every segment partly live.
-  const bool own_order = backend->OwnsEvictionOrder();
   using Ranking = std::optional<std::vector<EvictionOffer>>;
   const auto ranked_for = [&](uint64_t bytes, std::chrono::milliseconds wait) -> Ranking {
     if (own_order) return std::nullopt;
@@ -2074,7 +2099,9 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
     // Eviction decision: with weighted pool rules in force the order is idle
     // time x weight, not the medium's plain recency.  A medium that owns its
     // order (segments) keeps it.
-    if (!own_order && rules_.Weighted()) rules_.ApplyWeights(backend_id, exhausted, &offers);
+    if (weighted) {
+      rules_.ApplyWeights(backend_id, exhausted, &offers, covered < budget ? budget - covered : 0);
+    }
     offers.erase(std::remove_if(offers.begin(), offers.end(),
                                 [&](const EvictionOffer& o) { return settled.count(o.key) != 0; }),
                  offers.end());

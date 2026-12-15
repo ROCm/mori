@@ -128,6 +128,9 @@ struct PoolRuleRecord {
   // The tier the key was promoted from since its last read, so that read
   // counts for the tier that held the key, not the one it was moved to.
   TierType read_tier = TierType::UNKNOWN;
+  // A demotion of the key is queued or under way (PoolRules::OnLeaving): the
+  // key is on its way out of the medium it is on.
+  bool leaving = false;
   uint64_t bytes = 0;
   int64_t last_ns = 0;
   int64_t born_ns = 0;
@@ -232,12 +235,20 @@ class PoolRules {
   // than the offered window.  `complete` says the offers are everything the
   // medium has.  Offers without idle times are returned unchanged.  The keys
   // added are the fast-ageing classes' highest scores whatever class they are
-  // of, as many in all as were offered (64 at the least); an offer that scores
+  // of, as many in all as were offered (64 at the least) and on until they
+  // hold `need_bytes`, what the pass still has to free: one fetch gives the
+  // pass its budget, however many small keys that takes.  An offer that scores
   // below a fast-ageing key left for the next fetch is not returned, unless
-  // the offers are complete.  The pass that asked uses all that comes back, in
+  // the offers are complete.  A key that is leaving (OnLeaving) is neither
+  // added nor returned: its bytes are counted already (LeavingBytes), and a
+  // pass that met it again on every fetch would spend its time on the keys it
+  // has already sent away.  The pass that asked uses all that comes back, in
   // this order.  The lock is held while the offers are scored and the classes'
   // orders are read, and released before they are sorted.
-  void ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers);
+  void ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers,
+                    uint64_t need_bytes = 0);
+  // The bytes on `backend_id` of the keys that are leaving it.  Takes the lock.
+  uint64_t LeavingBytes(uint32_t backend_id) const;
 
   // True once any pool was named, by a table or by a put; lets the hot path
   // skip work that only classes need.  No lock.
@@ -277,6 +288,11 @@ class PoolRules {
   // The key is stored no more: its record is counted as dropped and removed.
   // The pool takes the node out of its table afterwards.
   void OnDropped(PoolPlacedKey* key);
+  // A demotion of the key off the medium it is on was queued (`leaving`), or
+  // is over without having moved it (not `leaving`).  A move, a repoint and a
+  // drop end it by themselves.  Until then ApplyWeights passes the key over
+  // and LeavingBytes counts it.
+  void OnLeaving(PoolPlacedKey* key, bool leaving);
   // An admitted put that no medium had room for.
   void OnRefused(ClassId cls, uint64_t bytes);
   // The key's class record, or null for a key stored without a class.
@@ -389,6 +405,10 @@ class PoolRules {
   // a second would take 584 years to wrap it.
   uint64_t uses_ = 0;
   uint64_t keys_weighed_ = 0;  // KeysWeighedForTest
+  // Backend id -> the bytes of its keys that are leaving it (OnLeaving).
+  std::map<uint32_t, uint64_t> leaving_bytes_;
+  // The record's key is leaving no more, whatever ended it.
+  void LeftLocked(PoolRuleRecord* record, uint32_t backend_id);
 };
 
 }  // namespace mori::umbp
