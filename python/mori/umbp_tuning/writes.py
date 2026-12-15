@@ -31,6 +31,17 @@ from .rules import MARK_STEP, RULE
 from .state import marks, read
 
 
+def by_pool(values: Mapping[str, object]) -> dict:
+    """pool -> its rule values of `values` (`umbp.<pool>.<tag>.<field>`), watermarks left out:
+    one table_write() and one write a pool, for a change that spans pools."""
+    out: dict = {}
+    for name, v in values.items():
+        parts = name.split(".")
+        if len(parts) == 4 and parts[1] != "watermarks":
+            out.setdefault(parts[1], {})[name] = v
+    return out
+
+
 def table_write(
     st: dict,
     pool: str,
@@ -40,7 +51,12 @@ def table_write(
 ):
     """The table to send for `values` (`umbp.<pool>.<tag>.<field>` -> value, all of one pool), or
     None when every one of them is in force already. Rules of the classes that are not written
-    stay as they are; `policy` is the free text the table carries (who wrote it)."""
+    stay as they are; `policy` is the free text the table carries (who wrote it). A value of
+    another pool raises ValueError: a table is one pool's, and values of several go through
+    by_pool() first."""
+    foreign = sorted(n for n in values if n.split(".")[1:2] != [pool])
+    if foreign:
+        raise ValueError(f"not values of pool {pool!r}: {', '.join(foreign)}")
     table = st["pools"][pool].get("table") or {}
     in_force = read(st, chain)[0]
     if all(in_force.get(n) == v for n, v in values.items()):

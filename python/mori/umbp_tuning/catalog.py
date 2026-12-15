@@ -143,7 +143,12 @@ class Catalog:
     shapes: tuple
     limits: tuple
     validate: Callable  # p -> why these values cannot be written, [] when they can
-    same: tuple  # pairs of metrics that count the same events through the two sources
+    # Pairs (a, b) of metrics on two sources that rise with the same events: a stored put is
+    # written to the top tier, so the page's write bytes and a class's admitted bytes both
+    # count it. They are for telling a source frozen under a fresh stamp: a source none of
+    # whose counts moved over a span while some paired count on the other source rose. One
+    # pair alone says nothing (the write bytes are of every class, and a class may get no put).
+    same: tuple
     hints: Callable  # (v, seconds, p) -> rule proposals (proposals.py)
 
 
@@ -156,7 +161,9 @@ def catalog(
     umbp.chain_pools      pools whose classes are always admitted and demoted (state.facts)
     umbp.tiers            the media, top first                               (state.facts)
     umbp.offload_trigger  tier -> on_evict | watermark                       (state.facts)
-    umbp.watermarks       tier -> (high, low) before anybody tuned           (state.facts)
+    umbp.watermarks       tier -> (high, low) before anybody tuned           (state.facts;
+                          the policy file's, by state.facts(start=), on a store whose state
+                          lists none: without it the top tier's eviction cannot be told)
     umbp.fault            the store reports SSD IO faults                    (state.facts)
     umbp.acts_from        the hit share under which no knob acts (ACTS_FROM)
     umbp.refused          fields of REFUSED this deployment sets
@@ -196,7 +203,12 @@ def catalog(
     def share(v, c: str):
         """Class c's part of the bytes put to the store: stored, declined and refused, so that a
         class that is not admitted now has the share it would write."""
-        xs = {k: [v.get(n) for n in names] for k, names in written.items()}
+        # stored and declined have to be known; a store that does not count refused bytes has
+        # none to add (they are the last of the three, and the smallest: there was no room)
+        xs = {
+            k: [v.get(n) for n in names[:-1]] + [v.get(names[-1]) or 0.0]
+            for k, names in written.items()
+        }
         whole = (
             None if any(None in x for x in xs.values()) else sum(map(sum, xs.values()))
         )
@@ -209,7 +221,12 @@ def catalog(
             return f"tier {top} demotes by {trigger.get(top)}, not on eviction"
         if fill is None:
             return f"the fill of tier {top} is unknown"
-        low = p.get(f"umbp.watermarks.{top}.low", 0.5)
+        # the pair in force where the store's can be set, else the one it started with (facts)
+        low = p.get(f"umbp.watermarks.{top}.low")
+        if low is None:
+            low = (marks.get(top) or (None, None))[1]
+        if low is None:
+            return f"the eviction watermark of tier {top} is unknown"
         return "" if fill >= low else f"tier {top} is below its eviction watermark"
 
     def turn(tier):
@@ -410,7 +427,10 @@ def catalog(
         lower = "" if len(tiers) > 1 else "there is no lower tier"
 
         def read_below(v, p):
-            if sum(v.get(f"{c}.reads_per_s.{t}", 0.0) for t in tiers[1:]) > 0:
+            reads = [v.get(f"{c}.reads_per_s.{t}") for t in tiers[1:]]
+            if tiers[1:] and all(x is None for x in reads):
+                return "which tier the class is read from is unknown"
+            if sum(x or 0.0 for x in reads) > 0:
                 return down(v) or ""
             return "the class is not read from a lower tier"
 
