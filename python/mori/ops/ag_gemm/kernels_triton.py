@@ -53,7 +53,12 @@ import triton.language as tl
 
 from mori.cco.device.fusion import Segment, segment_args
 from mori.ir.triton import cco
-from mori.ops.gemm_ar.kernels_triton_bf16 import _num_xcds, pid_grid, remap_xcd
+from mori.ops.gemm_ar.kernels_triton_bf16 import (
+    _check_stream,
+    _num_xcds,
+    pid_grid,
+    remap_xcd,
+)
 from mori.ops.gemm_ar.kernels_triton_fp8 import fp8_config
 
 from .layout import MAX_CHUNKS
@@ -328,7 +333,9 @@ def compile_triton_ag_gemm(
 
     Returns ``launch(A, B_T, C, A_scale, B_scale, dev_comm, win, stream=...)``
     as ``compile_ag_gemm``'s, but ``B_T`` is the plain ``[N, K]`` fp8 weight;
-    ``launch.config`` is the configuration it runs.
+    ``launch.config`` is the configuration it runs. The kernel runs on torch's
+    current stream; ``stream``, if given, has to be that one (``ValueError``
+    otherwise).
     """
     cfg.validate()
     if order not in ("hook", "own"):
@@ -391,8 +398,8 @@ def compile_triton_ag_gemm(
     grid = ((M // BM) * nb,)
 
     def launch(A, B_T, C, A_scale, B_scale, dev_comm, win, stream=None):
-        # Triton launches on torch's current stream, the one the caller's
-        # fx.Stream wraps.
+        # Triton launches on torch's current stream, so the caller's has to be it.
+        _check_stream(stream)
         import torch
 
         kw = {} if extern_libs is None else {"extern_libs": extern_libs}

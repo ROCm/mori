@@ -53,7 +53,12 @@ import triton
 import triton.language as tl
 
 from mori.ir.triton import cco
-from mori.ops.gemm_ar.kernels_triton_bf16 import _num_xcds, pid_grid, remap_xcd
+from mori.ops.gemm_ar.kernels_triton_bf16 import (
+    _check_stream,
+    _num_xcds,
+    pid_grid,
+    remap_xcd,
+)
 from mori.ops.gemm_ar.kernels_triton_fp8 import fp8_config
 
 #: The gate, as compile_a2a_gemm's ``wait``: per tile only (see 2. above).
@@ -331,9 +336,11 @@ def compile_triton_a2a_gemm(
     ``compile_a2a_gemm``'s, but ``B_T`` is the plain ``[N, K]`` fp8 weight (a flat
     int8 view); ``launch.config`` is the configuration it runs. ``A`` is the
     window from ``send_off`` (segmented) or the plain ``[m_local, K]`` A, a flat
-    int8 view either way. ``self_from_send`` and ``acquire`` are
-    ``compile_a2a_gemm``'s; ``wait`` is its ``"tile"`` only. ``gate=False``
-    drops the wait: a negative control that must fail validation.
+    int8 view either way. The kernel runs on torch's current stream;
+    ``stream``, if given, has to be that one (``ValueError`` otherwise).
+    ``self_from_send`` and ``acquire`` are ``compile_a2a_gemm``'s; ``wait`` is
+    its ``"tile"`` only. ``gate=False`` drops the wait: a negative control that
+    must fail validation.
     """
     import torch
 
@@ -399,9 +406,10 @@ def compile_triton_a2a_gemm(
     kernel_config = {k: v for k, v in config.items() if k != "config_source"}
 
     def launch(A, B_T, C, A_scale, B_scale, dev_comm, win, stream=None):
-        # Triton launches on torch's current stream, which the caller's
-        # fx.Stream wraps. Segmented, the [cco] lines address A themselves;
-        # the strides below only seed the kernel's first pointers.
+        # Triton launches on torch's current stream, so the caller's has to be
+        # it. Segmented, the [cco] lines address A themselves; the strides below
+        # only seed the kernel's first pointers.
+        _check_stream(stream)
         x = A.view(-1).view(torch.float8_e4m3fn)
         sam, sak = (cfg.k_shard, 1) if segmented else (K, 1)
         if not segmented:

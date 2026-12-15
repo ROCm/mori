@@ -19,12 +19,15 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""The Triton GEMMs of the fused ops (``--gemm-impl triton``), without aiter.
+"""The Triton GEMMs of the fused ops (``--gemm-impl triton``): their launch
+configurations without aiter, and the stream they launch on.
 
 CI's image has no aiter, so every launch configuration there is a pinned copy of
 aiter 99211b6f4's: ``bf16_config``'s, and ``fp8_config``'s for the four fp8
 quantisations (``ag_gemm_config`` is its ptpc). These cases hide aiter and check
-what the fallback gives, on the CPU.
+what the fallback gives, on the CPU. The launchers take the FlyDSL launchers'
+``stream`` but Triton launches on torch's current stream, so they refuse any
+other.
 """
 
 import sys
@@ -81,3 +84,23 @@ def test_ag_gemm_config_is_fp8_configs_ptpc(monkeypatch):
     _hide_aiter(monkeypatch)
     with pytest.warns(UserWarning):
         assert ag_gemm_config(4096, 6400, 7168) == fp8_config("ptpc", 4096, 6400, 7168)
+
+
+def test_the_launchers_refuse_a_stream_that_is_not_the_current_one():
+    torch = pytest.importorskip("torch")
+    fx = pytest.importorskip("flydsl.expr")
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    from mori.ops.gemm_ar.kernels_triton_bf16 import _check_stream
+
+    side = torch.cuda.Stream()
+    for given in (None, fx.Stream(torch.cuda.current_stream())):
+        _check_stream(given)
+    with pytest.raises(ValueError, match="current stream"):
+        _check_stream(fx.Stream(side))
+    with torch.cuda.stream(side):
+        for given in (fx.Stream(side), side, side.cuda_stream):
+            _check_stream(given)
+        with pytest.raises(ValueError, match="current stream"):
+            _check_stream(fx.Stream(None))  # the null stream

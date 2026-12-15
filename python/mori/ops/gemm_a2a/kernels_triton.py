@@ -63,7 +63,12 @@ import triton.language as tl
 
 from mori.cco.device.fusion import MAX_PLAN_CHUNKS, chunk_plan_args
 from mori.ir.triton import cco
-from mori.ops.gemm_ar.kernels_triton_bf16 import _num_xcds, pid_grid, remap_xcd
+from mori.ops.gemm_ar.kernels_triton_bf16 import (
+    _check_stream,
+    _num_xcds,
+    pid_grid,
+    remap_xcd,
+)
 from mori.ops.gemm_ar.kernels_triton_fp8 import MX_BLOCK, SCALE_BLOCK, fp8_config
 
 #: The op's quantisations, each with the Triton kernel it runs.
@@ -1011,6 +1016,8 @@ def compile_triton_gemm_a2a(
     is the window's base (a BF16 view of it) when ``cfg.staged``, else a plain
     ``[M, N]``. ``A`` / ``B_T`` are flat int8 views of fp8 ``[M, K]`` and the
     plain ``[N, K]`` weight; the scales are tensors in ``make_operands``' shapes.
+    The kernel runs on torch's current stream; ``stream``, if given, has to be
+    that one (``ValueError`` otherwise).
     The chunk plan is ``cfg.chunk_tiles``, counted in the window's row tiles
     (``cfg.block_m``, whole ``BLOCK_SIZE_M`` tiles of the config). ``self_to_recv``, ``n_stripe``,
     ``war_credit``, ``ctr_order`` are the FlyDSL kernel's
@@ -1098,9 +1105,10 @@ def compile_triton_gemm_a2a(
     kw = {} if extern_libs is None else {"extern_libs": extern_libs}
 
     def launch(A, B_T, C, A_scale, B_scale, c_m, c_n, dev_comm, win, stream=None):
-        # Triton launches on torch's current stream, which the caller's
-        # fx.Stream wraps. Staged, C is the window's base and the [cco] store
-        # map ignores the C strides passed below.
+        # Triton launches on torch's current stream, so the caller's has to be
+        # it. Staged, C is the window's base and the [cco] store map ignores the
+        # C strides passed below.
+        _check_stream(stream)
         if c_m != M or c_n != N:
             raise ValueError(f"compiled for [{M}, {N}], called with [{c_m}, {c_n}]")
         x = A.view(-1).view(torch.float8_e4m3fn).view(M, K)

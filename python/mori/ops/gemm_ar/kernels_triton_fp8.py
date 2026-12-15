@@ -68,7 +68,7 @@ import triton.language as tl
 from mori.cco.device.fusion import COUNTER_ORDERS
 from mori.ir.triton import cco
 
-from .kernels_triton_bf16 import _num_xcds, _pinned, pid_grid, remap_xcd
+from .kernels_triton_bf16 import _check_stream, _num_xcds, _pinned, pid_grid, remap_xcd
 
 #: The FlyDSL kernel's fp8 quantisations, each with the Triton kernel it runs.
 QUANTS = ("ptpc", "blockscale", "mxfp8", "mxfp8_raw")
@@ -1022,7 +1022,8 @@ def compile_triton_gemm_scatter_fp8(
     are the scale tensors in ``make_operands``' shapes, read through their
     strides: ptpc ``[M]`` and ``[N]``; blockscale ``[M, K/128]`` (column-major
     is fine) and ``[N/128, K/128]``; mxfp8 / mxfp8_raw e8m0 bytes ``[M, K/32]``
-    and ``[N/32, K/32]``.
+    and ``[N/32, K/32]``. The kernel runs on torch's current stream; ``stream``,
+    if given, has to be that one (``ValueError`` otherwise).
 
     ``fuse=False`` is the kernel unchanged: its own tile order, no tail.
     ``order="own"`` keeps the kernel's tile order with the tail. ``chunk_bands``,
@@ -1132,8 +1133,8 @@ def compile_triton_gemm_scatter_fp8(
     }
 
     def launch(A, B_T, C, A_scale, B_scale, c_m, c_n, dev_comm, win, stream=None):
-        # Triton launches on torch's current stream, which is the one the
-        # caller's fx.Stream wraps.
+        # Triton launches on torch's current stream, so the caller's has to be it.
+        _check_stream(stream)
         import torch
 
         if c_m != M or c_n != N:

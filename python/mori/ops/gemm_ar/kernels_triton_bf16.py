@@ -379,6 +379,32 @@ def _num_xcds() -> int:
     return get_num_xcds()
 
 
+def _check_stream(stream) -> None:
+    """Raise unless ``stream`` is the stream Triton will launch on: torch's
+    current one. The launchers take ``stream`` for the FlyDSL launchers'
+    signature -- None, or an ``fx.Stream`` or what one wraps (a torch stream, a
+    raw handle, None for the null stream) -- and check it rather than switch
+    torch's current stream to it on every call."""
+    if stream is None:
+        return
+    import torch
+
+    # Resolved as fx.Stream resolves it at a FlyDSL launch.
+    raw = stream.value if hasattr(stream, "_is_stream_param") else stream
+    raw = 0 if raw is None else getattr(raw, "cuda_stream", raw)
+    # And the current stream as Triton's launcher looks it up.
+    device = torch.cuda.current_device()
+    try:
+        current = torch._C._cuda_getCurrentRawStream(device)
+    except AttributeError:
+        current = torch.cuda.current_stream(device).cuda_stream
+    if raw != current:
+        raise ValueError(
+            f"stream {raw!r} is not torch's current stream ({current!r}), which "
+            f"Triton launches on: launch under torch.cuda.stream(...) instead"
+        )
+
+
 def compile_triton_gemm_scatter_bf16(
     cfg,
     rank: int,
@@ -393,7 +419,8 @@ def compile_triton_gemm_scatter_bf16(
 
     Returns a launcher with ``compile_fused_gemm_scatter_bf16``'s signature and
     the configuration it runs (``launch.config``). ``fuse=False`` is the kernel
-    unchanged: its own tile order and no tail.
+    unchanged: its own tile order and no tail. The kernel runs on torch's current
+    stream; ``stream``, if given, has to be that one (``ValueError`` otherwise).
     """
     if cfg.fp8_scatter or getattr(cfg, "compact_recv", False):
         raise ValueError("the Triton GEMM supports only the plain BF16 scatter")
@@ -444,8 +471,9 @@ def compile_triton_gemm_scatter_bf16(
     grid = ((M // BM) * n_blocks,)
 
     def launch(A, B_T, C, A_scale, B_scale, c_m, c_n, dev_comm, win, stream=None):
-        # Triton launches on torch's current stream, which is the one the
-        # caller's fx.Stream wraps; A_scale / B_scale are unread, as in BF16.
+        # Triton launches on torch's current stream, so the caller's has to be
+        # it; A_scale / B_scale are unread, as in BF16.
+        _check_stream(stream)
         import torch
 
         if c_m != M or c_n != N:

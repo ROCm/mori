@@ -62,6 +62,7 @@ import triton.language as tl
 from mori.cco.device.fusion import PRODUCER_FENCES
 from mori.ir.triton import cco
 from mori.ops.gemm_ar.kernels_triton_bf16 import (
+    _check_stream,
     _num_xcds,
     bf16_config,
     pid_grid,
@@ -1145,8 +1146,10 @@ def compile_triton_gemm_ag(
     ``"bf16"``; the configuration it runs is ``launch.config``. ``A`` / ``B_T``
     are flat int8 (fp8) or int16 (BF16) views of ``[M, K]`` and the plain
     ``[N, K]`` weight; the scales are tensors in ``make_operands``' shapes.
-    ``chunks``, ``post``, ``fence`` and ``war_credit`` are the FlyDSL kernel's
-    (``compile_fused_gemm_ag``), with its rules.
+    The kernel runs on torch's current stream; ``stream``, if given, has to be
+    that one (``ValueError`` otherwise). ``chunks``, ``post``, ``fence`` and
+    ``war_credit`` are the FlyDSL kernel's (``compile_fused_gemm_ag``), with its
+    rules.
     """
     import torch
 
@@ -1226,8 +1229,8 @@ def compile_triton_gemm_ag(
     kw = {} if extern_libs is None else {"extern_libs": extern_libs}
 
     def fp8_launch(A, B_T, C, A_scale, B_scale, c_m, c_n, dev_comm, win, stream=None):
-        # Triton launches on torch's current stream, which the caller's
-        # fx.Stream wraps.
+        # Triton launches on torch's current stream, so the caller's has to be it.
+        _check_stream(stream)
         if c_m != M or c_n != N:
             raise ValueError(f"compiled for [{M}, {N}], called with [{c_m}, {c_n}]")
         x = A.view(-1).view(torch.float8_e4m3fn).view(M, K)
@@ -1271,6 +1274,7 @@ def compile_triton_gemm_ag(
             )  # fmt: skip
 
     def bf16_launch(A, B_T, C, c_m, c_n, dev_comm, win, stream=None):
+        _check_stream(stream)
         if c_m != M or c_n != N:
             raise ValueError(f"compiled for [{M}, {N}], called with [{c_m}, {c_n}]")
         # As gemm_a16w16 calls it: w goes in transposed, (stride_bk, stride_bn) =
