@@ -56,7 +56,12 @@ from .stage2 import CDONE_STRIDE, MIN_SBM, WAVE, ArenaLayout, _align, build_comb
 _TILE_OPT = dict(
     hoist_prologue=True, kpipe=1, a_dbuf=1, xcd_order=True, xcd_steal=2, fin_off=True
 )
-_TILE_OPT_SBM = {128: dict(sa_pack=True, epi_remat=1), 64: dict(kunroll=2)}
+#: at 128 rows an expert's tail tile runs 32 or 64 rows of MFMAs when the rest is padding (aiter's short and
+#: mid tails): -40 to -60 us at 4096 tokens per rank, -40 us of GEMM1 at 8192
+_TILE_OPT_SBM = {
+    128: dict(sa_pack=True, epi_remat=1, short_rows=32, mid_rows=64),
+    64: dict(kunroll=2),
+}
 
 #: rows of one stage1 put, and how many of each run the prepare puts before GEMM1 starts
 _CHUNK_ROWS = 256
@@ -69,9 +74,16 @@ _FP8_ROW_GROUP = 32
 
 
 def sort_block_m_for(tokens: int) -> int:
-    """GEMM1's rows per M tile (and GEMM2's sort tile) for a call of ``tokens`` per rank: aiter's
-    a8w4 choice for the token bucket (64 up to 2048, 128 above)."""
-    return 64 if tokens <= 2048 else 128
+    """GEMM1's rows per M tile (and GEMM2's sort tile) for a call of ``tokens`` per rank: 64 up to
+    1024, 128 above. With the short tail tiles (``_TILE_OPT_SBM``) 128 pays from 2048 (-20 us
+    there); at 1024 it is 30 us slower."""
+    return 64 if tokens <= 1024 else 128
+
+
+def pad_skip_for(tokens: int) -> bool:
+    """Whether GEMM2 skips the MFMAs of a tile's padding rows (``pad_skip``): it slows a full tile by
+    ~5%, so it pays where many 256-row tiles are mostly padding (up to 2048 tokens per rank)."""
+    return tokens <= 2048
 
 
 def inv_pipe_for(tokens: int) -> bool:
@@ -408,8 +420,8 @@ class MegaMoeOp:
             None, prep=prep, fuse=fuse, collect=True, **kw,
         )
 
-    def _build(self, sbm: int, inv_pipe: bool, x, ids, wts) -> _Build:
-        key = (sbm, inv_pipe)
+    def _build(self, sbm: int, inv_pipe: bool, pad_skip: bool, x, ids, wts) -> _Build:
+        key = (sbm, inv_pipe, pad_skip)
         b = self._builds.get(key)
         if b is not None:
             return b
@@ -420,7 +432,7 @@ class MegaMoeOp:
             max_tok=self.max_tok, recv_cap=self.world_size * self.max_tok, SBM=sbm, rank=self.rank,
             layout=self.layout, chunk_tiles=_CHUNK_TILES, grid_ctas=self.num_cu,
             comb_bytes=self.comb_bytes, plan_free=True, total_segments=self.total_segments,
-            inv_pipe=inv_pipe, pad_skip=(sbm == 64), l2_state=self.l2_state.data_ptr(),
+            inv_pipe=inv_pipe, pad_skip=pad_skip, a_skip=True, l2_state=self.l2_state.data_ptr(),
             l2_bmx=self.l2_bmx,
         )
         info2 = _gemm2.BUILT[id(g2)]
@@ -464,7 +476,7 @@ class MegaMoeOp:
             raise RuntimeError("this MegaMoeOp has been closed")
         tokens = self._check_inputs(x, topk_ids, topk_weights)
         sbm, inv_pipe = self.sort_block_m(tokens), inv_pipe_for(tokens)
-        b = self._build(sbm, inv_pipe, x, topk_ids, topk_weights)
+        b = self._build(sbm, inv_pipe, pad_skip_for(tokens), x, topk_ids, topk_weights)
         _, args1 = self._gemm1_args(x, topk_ids, topk_weights, b.g1_kwargs)
         args2 = [
             self.tables.out.view(torch.uint8).view(-1), self.w2.view(-1), self.tables.out_scale,

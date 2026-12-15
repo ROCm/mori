@@ -41,6 +41,45 @@ from .act import tanh_via_sigmoid_f32
 from .tensor_shim import buf_copy_load
 from .tensor_shim import buf_copy_store
 from .tensor_shim import ptr_buf_tensor
+from . import comm_ops as _comm_ops
+
+#: below this ``b = 1 + exp2(.)`` 1 / b is a normal float, so the Markstein steps stay in the normal range
+_SILU_FAST_B = 2.0 ** 126
+
+
+@_comm_ops.traced
+def _silu4(g0, g1, g2, g3):
+    """``g * (1 / (1 + exp2(-g log2 e)))`` for 4 values, bit for bit the IEEE expression, in fewer instructions:
+
+    * exp2 without its denormal range reduction (``afn``): that only changes results below 2^-126, and ``1 + e``
+      rounds to 1 for every e < 2^-24 either way, so ``b`` is the same;
+    * 1 / b as the steps LLVM's IEEE fdiv runs when ``v_div_scale`` does not scale (rcp, then 6 fma), which round
+      correctly while 1 / b is a normal float (b < 2^126): the same value, without the two div_scale, div_fmas and
+      div_fixup. A lane with any b >= 2^126 (or inf) takes the IEEE division for its 4 values.
+    """
+    gs = [g0, g1, g2, g3]
+    bs = [fx.Float32(1.0) + fx.exp2(gs[i] * fx.Float32(-1.4426950408889634), fastmath="afn")
+          for i in range_constexpr(4)]
+    one = fx.Float32(1.0)
+    qs = []
+    for i in range_constexpr(4):
+        b = bs[i]
+        r = fx.Float32(rocdl.rcp(T.f32, b.ir_value()))
+        e0 = fx.Float32(fx.fma(-b, r, one))
+        r1 = fx.Float32(fx.fma(e0, r, r))
+        e1 = fx.Float32(fx.fma(-b, r1, one))
+        q1 = fx.Float32(fx.fma(e1, r1, r1))
+        e2 = fx.Float32(fx.fma(-b, q1, one))
+        qs.append(fx.Float32(fx.fma(e2, r1, q1)))
+    q0, q1_, q2, q3 = qs
+    big = (bs[0] >= fx.Float32(_SILU_FAST_B)) | (bs[1] >= fx.Float32(_SILU_FAST_B)) | (
+        bs[2] >= fx.Float32(_SILU_FAST_B)) | (bs[3] >= fx.Float32(_SILU_FAST_B))
+    if big:
+        q0 = one / bs[0]
+        q1_ = one / bs[1]
+        q2 = one / bs[2]
+        q3 = one / bs[3]
+    return g0 * q0, g1 * q1_, g2 * q2, g3 * q3
 
 
 _PACK = 2  # fp4 micro-scale pack (per-32 E8M0): pack_M = pack_N = pack_K = 2
@@ -734,10 +773,6 @@ class SiluQuantEpilogue:
         self._lane = fx.thread_idx.x % 64
         self._sorted_scale_cols_i32 = (inter_dim // 32 + 7) // 8 * 8
 
-    def _silu(self, g):
-        emu = (g * fx.Float32(-1.4426950408889634)).exp2()
-        return g * (fx.Float32(1.0) / (fx.Float32(1.0) + emu))
-
     def _combine(self, acc):
         gui_n = self._num_acc_n // _PACK
         out = []
@@ -766,14 +801,14 @@ class SiluQuantEpilogue:
                 for i in range_constexpr(4)
             ]
             return Vec.from_elements(elems, fx.Float32)
+        # ``_silu4``: the bits of g * (1 / (1 + exp2(-g log2 e))) in fewer instructions (-9 / -34 us at 2048 / 8192)
         if self._swiglu_limit <= 0:
-            elems = [self._silu(gv[i]) * uv[i] for i in range_constexpr(4)]
+            sil = _silu4(*[gv[i] for i in range_constexpr(4)])
+            elems = [sil[i] * uv[i] for i in range_constexpr(4)]
             return Vec.from_elements(elems, fx.Float32)
         limit = fx.Float32(self._swiglu_limit)
-        elems = [
-            self._silu(-(-gv[i]).maximumf(-limit)) * fx.clampf(uv[i], -limit, limit)
-            for i in range_constexpr(4)
-        ]
+        sil = _silu4(*[-(-gv[i]).maximumf(-limit) for i in range_constexpr(4)])
+        elems = [sil[i] * fx.clampf(uv[i], -limit, limit) for i in range_constexpr(4)]
         return Vec.from_elements(elems, fx.Float32)
 
     def _tile_out(self, tile_i32, elem, unit_elems=1):

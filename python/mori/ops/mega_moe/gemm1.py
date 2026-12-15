@@ -123,6 +123,9 @@ L2_CUR, L2_PREV = 192, 194
 HX_Q = 8
 #: ``xcd_steal`` 2: word of ``rf`` = 1 once thread 0 has seen the whole ready queue published
 HX_F = 9
+#: ``short_rows``: word of ``rf`` = the kind of the tile in HA_*: 0 full, 1 short (its row ``short_rows`` is
+#: padding), 2 mid (``mid_rows``)
+HA_SH = 10
 #: in the kernel name and closure of a ``hoist_prologue`` build: bump when ``tile_hoist`` changes
 HOIST_VER = 9
 #: F6 (addendum, pipeline pricing; phase-stamp builds with lever 2): past the per-workgroup stamps, per ready-queue
@@ -228,6 +231,7 @@ def compile_gemm1_sdma(
     hoist_prologue: bool = False, kpipe: int = 0, kunroll: int = 1, xcd_order: bool = False,
     xcd_steal: int = 1, fin_off: bool = False, sa_pack: bool = False, a_dbuf: int = 0,
     epi_remat: int = 0, device_arm: bool = False, ph_addr: int = 0, l2_state: int = 0, l2_bmx: int = 0,
+    short_rows: int = 0, mid_rows: int = 0,
 ):
     # fmt: on
     """Persistent GEMM1, one workgroup per CU, flat (m tile, n tile) work item per step.
@@ -324,6 +328,14 @@ def compile_gemm1_sdma(
     wait also waits for the hoisted loads and the output stores in flight (8 serialised waits in the
     sa-pack writer).
 
+    ``short_rows`` (with ``xcd_order``; 0 = off): an expert's tail tile whose row ``short_rows`` is
+    padding runs a ``tile_main`` of ``short_rows // 16`` m-repeats (aiter's ``g1_short_rows``): the
+    same A copies and B loads, fewer MFMAs, zero accumulators for the rows past it, so the epilogue
+    stores those padding rows as zeros. ``mid_rows`` (with ``short_rows``): a tail tile whose row
+    ``mid_rows`` is padding (and row ``short_rows`` not) runs ``mid_rows`` rows the same way. Thread 0
+    reads the tile's ``srcmap`` word(s) with its table entries (``HA_SH``). Padding sits at the end of
+    an expert's rows, and a row's output does not depend on the tile height: same results.
+
     ``trace`` (with ``gate_arena``): thread 0 of each workgroup writes the clock (100 MHz) to
     ``trace[bid * TRACE_STRIDE + ...]``: ``[0]`` kernel start, ``[1]`` layout done, ``[2]``
     end, ``[3]`` its number of work items, and from ``[8]`` per item ``(gate start, gate
@@ -364,6 +376,10 @@ def compile_gemm1_sdma(
                 f"the A-scale LDS ({n_scale_bytes // 4} words) at sort_block_m={sort_block_m}")
         if gate_npes > 8 or gate_epr >= 65536:
             raise ValueError("ready_first: npes <= 8 and fewer than 65536 experts per rank")
+    # the scheduler's fast path, when its need table fits behind the tile table
+    FAST_SCHED = bool(ready_first) and sched_lds_words(
+        (gate_arena.max_routes + sort_block_m - 1) // sort_block_m, xcd_order,
+        need_words=gate_npes * gate_epr) * 4 <= n_scale_bytes
     n_rounds = sort_block_m * (a_k_step_bytes // 16) // total_threads   # A k-step copy rounds
     if hoist_prologue:
         if not ready_first:
@@ -394,6 +410,12 @@ def compile_gemm1_sdma(
         raise ValueError("epi_remat: 0 / 1, with hoist_prologue")
     if kpipe not in (0, 1):
         raise ValueError("kpipe: 0 / 1")
+    SHORT = int(short_rows)
+    if SHORT and not (SHORT in (32, 64) and SHORT < sort_block_m and xcd_order and gate_arena is not None):
+        raise ValueError("short_rows: 32 or 64 below sort_block_m, with xcd_order and gate_arena")
+    MID = int(mid_rows)
+    if MID and not (SHORT and SHORT < MID < sort_block_m and MID % 32 == 0):
+        raise ValueError("mid_rows: between short_rows and sort_block_m, a multiple of 32")
     if a_dbuf not in (0, 1) or (a_dbuf and kpipe != 1):
         raise ValueError("a_dbuf: 0, or 1 with kpipe 1")
     if kunroll not in (1, 2) or (kunroll != 1 and kpipe != 1):
@@ -489,7 +511,8 @@ def compile_gemm1_sdma(
                       + (f"_er{epi_remat}" if epi_remat else "")
                       + ("_da1" if device_arm else "")
                       + ("_ph" if ph_addr else "")
-                      + ("_l2" if l2_state else ""),
+                      + ("_l2" if l2_state else "")
+                      + (f"_sh{SHORT}" if SHORT else "") + (f"m{MID}" if MID else ""),
                  known_block_size=[total_threads, 1, 1])
     def kernel(
         out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_w: fx.Tensor, tile_row_base: fx.Tensor,
@@ -557,6 +580,8 @@ def compile_gemm1_sdma(
             sort_block_m=sort_block_m, total_threads=total_threads, row_map_rsrc=row_map_rsrc,
         )
         mfma = MfmaScaleGU(m_repeat=m_repeat, num_acc_n=num_acc_n)
+        mfma_s = MfmaScaleGU(m_repeat=SHORT // 16, num_acc_n=num_acc_n) if SHORT else None
+        mfma_m = MfmaScaleGU(m_repeat=MID // 16, num_acc_n=num_acc_n) if MID else None
         epi = SiluQuantEpilogue(
             out_rsrc=None, out_scale_rsrc=os_rsrc, sorted_rsrc=trb_rsrc, tokens=0, inter_dim=inter_dim,
             m_repeat=m_repeat, num_acc_n=num_acc_n, sort_block_m=sort_block_m, tile_n=tile_n,
@@ -751,6 +776,17 @@ def compile_gemm1_sdma(
                 bid * fx.Int32(TRACE_STRIDE) + slot0, trace, hook, kpipe, kunroll, FINOFF_KEY, ADBUF_KEY,
             )
 
+        def hp_tile_rows(rows, mfma_r, b_row, r0, r1, r2, r3, slot0, hook):
+            # a short tile: the same A copies and B loads, rows // 16 m-repeats of MFMAs; the
+            # accumulators of the rows past ``rows`` are zero (padding rows: GEMM2 drops them)
+            a_gather.set_rows([r0, r1, r2, r3][:n_rounds])
+            acc_s = tile_main(
+                b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma_r, a_buf, a_scale_lds,
+                a_lds_i32, k_iters, rows // 16, num_acc_n, a_k_step_bytes, 63, trace_buf,
+                bid * fx.Int32(TRACE_STRIDE) + slot0, trace, hook, kpipe, kunroll, FINOFF_KEY, ADBUF_KEY,
+            )
+            return list(acc_s) + [mfma.zero_value for _ in range((m_repeat - rows // 16) * num_acc_n)]
+
         def hp_epi_c(acc):
             return epi_stage_c(epi, acc)
 
@@ -821,6 +857,7 @@ def compile_gemm1_sdma(
                             trace_base=bid * fx.Int32(TRACE_STRIDE),
                             full_wait=no_plan, expected=expected,
                             xcd_n=n_tiles if xcd_order else 0, xcd_base=XB, xcd_cap=XCAP,
+                            fast=FAST_SCHED,
                         )
                 ph(2)
             else:
@@ -1073,9 +1110,22 @@ def compile_gemm1_sdma(
                             table entries."""
                             wr(HA_T, t)
                             wr(HA_M, m)
-                            wr(HA_TRB, fx.Int32(trb_rsrc[m]))
+                            trb_m = fx.Int32(trb_rsrc[m])
+                            wr(HA_TRB, trb_m)
                             wr(HA_TIB, fx.Int32(tib_rsrc[m]))
                             wr(HA_EXP, hp_expert(m))
+                            if const_expr(SHORT):
+                                # padding sits at the end of an expert's rows: row SHORT padding = a short tile
+                                src_ = ptr_buf_tensor(arg_srcmap, fx.Int32)
+                                pad_ = fx.Int32(gate_npes * gate_arena.cap)
+                                sw_ = fx.Int32(src_[trb_m + fx.Int32(SHORT)])
+                                kind_ = ((sw_ & fx.Int32(0xFFFFFF)) >= pad_).select(fx.Int32(1), fx.Int32(0))
+                                if const_expr(MID):
+                                    # 2: a mid tile (row MID padding, row SHORT not)
+                                    swm_ = fx.Int32(src_[trb_m + fx.Int32(MID)])
+                                    kind_ = (((swm_ & fx.Int32(0xFFFFFF)) >= pad_) & (kind_ == fx.Int32(0))).select(
+                                        fx.Int32(2), kind_)
+                                wr(HA_SH, kind_)
 
                         def take(t):
                             """thread 0: ticket ``t`` is the next tile (blocking)"""
@@ -1147,7 +1197,21 @@ def compile_gemm1_sdma(
                                 # SGPRs, live across the K loop, spilled an SGPR into a VGPR lane and
                                 # re-scheduled the K loop (an A ds_read pair serialised)
                                 stamp(trace_buf, slot0)
-                            acc = hp_tile(b_row, r0, r1, r2, r3, slot0, hook)
+                            if const_expr(SHORT):
+                                acc = [mfma.zero_value for _ in range(m_repeat * num_acc_n)]
+                                kind = rd(HA_SH)
+                                if kind == fx.Int32(1):
+                                    acc = hp_tile_rows(SHORT, mfma_s, b_row, r0, r1, r2, r3, slot0, hook)
+                                else:
+                                    if const_expr(MID):
+                                        if kind == fx.Int32(2):
+                                            acc = hp_tile_rows(MID, mfma_m, b_row, r0, r1, r2, r3, slot0, hook)
+                                        else:
+                                            acc = hp_tile(b_row, r0, r1, r2, r3, slot0, hook)
+                                    else:
+                                        acc = hp_tile(b_row, r0, r1, r2, r3, slot0, hook)
+                            else:
+                                acc = hp_tile(b_row, r0, r1, r2, r3, slot0, hook)
                             if const_expr(L2_STATE):
                                 # lever 2: every wave's stores of the last tile have retired (written through):
                                 # publish it; this tile becomes the pending one

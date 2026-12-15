@@ -136,9 +136,10 @@ operator's buffer, and the next call overwrites it.
 - `T` may differ per rank and between calls. This differs from the other
   fused operators.
 - The first call at a new GEMM1 tile height compiles the kernel (about 10 s).
-  The heights are 64 rows up to 2048 tokens and 128 above. Above 4096 tokens
-  there is one more build. A new token count builds a small table with a
-  host copy. Call every token count once before you capture a CUDA graph.
+  The heights are 64 rows up to 1024 tokens and 128 above; 1025 to 2048
+  tokens and above 4096 tokens are one more build each. A new token count
+  builds a small table with a host copy. Call every token count once before
+  you capture a CUDA graph.
 
 ## 6. Other methods
 

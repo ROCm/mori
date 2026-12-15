@@ -589,6 +589,7 @@ def compile_gemm2_8wave_sdma(
     hold_comm_us: int = 0,
     hold_last: bool = False,
     pad_skip: bool = False,
+    a_skip: bool = False,
 ):
     """Build the launcher of the 8-wave GEMM2 + SDMA comm kernel.
 
@@ -608,6 +609,10 @@ def compile_gemm2_8wave_sdma(
     them before the first put. ``True``: chunk c+1's entries after chunk c's put, chunk 0's before
     the first chunk is ready. Either way every entry is complete before the signal-carrying put (and
     before the flag), and none is written before the peer has consumed the last call.
+
+    ``a_skip``: a lane whose A row of the tile is padding (past the tile's valid rows) loads from
+    past the end of A's buffer, which reads no memory, so an expert's last 256-row tile fetches its
+    valid rows only (-30 us at 4096 tokens per rank). The valid rows get the same bytes.
     """
     assert K % 256 == 0 and N % BLOCK_N == 0, f"K={K} needs % 256, N={N} % {BLOCK_N}"
     assert 256 % SBM == 0, f"SBM={SBM} must divide 256"
@@ -668,6 +673,7 @@ def compile_gemm2_8wave_sdma(
     # (with hold_us) hold the call's last ticket instead of WG 1's second item
     HOLD_LAST = int(bool(hold_last))
     PAD_SKIP = int(bool(pad_skip))
+    A_SKIP = int(bool(a_skip))
     # F6 (trace builds): the comm WG's chunk records (block 0's stamps, ``G2_TR_CHUNK``) and, with ``land_addr``, the
     # landing time of every R row this rank receives (one int64 per row, polled by the comm WG's spare wave).
     # ``hold_us`` / ``hold_comm_us`` (U17 control, with ``F14_SKIP_HANDOFF_B``): WG 1's second item, or every comm
@@ -690,7 +696,7 @@ def compile_gemm2_8wave_sdma(
         f"{'_pf' if plan_free else ''}{'_ip' if inv_pipe else ''}"
         f"{'_tr' if trace_addr else ''}{'_l2' if l2_state else ''}{'nw' if l2_nowait else ''}"
         f"{'_la' if land_addr else ''}{f'_h{hold_us}' if hold_us else ''}{f'_hc{hold_comm_us}' if hold_comm_us else ''}"
-        f"{'_hl' if HOLD_LAST else ''}{'_ps' if PAD_SKIP else ''}"
+        f"{'_hl' if HOLD_LAST else ''}{'_ps' if PAD_SKIP else ''}{'_as' if A_SKIP else ''}"
     )
 
     @fx.struct
@@ -1048,6 +1054,24 @@ def compile_gemm2_8wave_sdma(
 
             mfma = MxMfma(N_TILES_A, N_TILES_B)
             a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
+            a_g2s1 = a_g2s
+            if const_expr(A_SKIP):
+                # ``a_skip``: a lane whose A row is padding (past n_valid) loads from past the end of A's
+                # buffer: the load reads no memory (out of range returns 0), so a tail tile fetches its
+                # valid rows only. Those rows' outputs are never stored; the valid rows are unchanged.
+                far = fx.Int32(0x7FFFFF00)
+                rows_a = [lane_id // 8 + wave_id * 8 + r * 64 for r in range_constexpr(N_LDS_STEPS_A)]
+                a_g2s = G2SLoader(
+                    a_div,
+                    [(rows_a[r] < n_valid).select(gl_off_a[r], far) for r in range_constexpr(N_LDS_STEPS_A)],
+                    N_LDS_STEPS_A, F8_IR_t, wave_id,
+                )
+                a_g2s1 = G2SLoader(
+                    a_div,
+                    [(rows_a[r] + fx.Int32(LDS_BLOCK_M) < n_valid).select(gl_off_a[r], far)
+                     for r in range_constexpr(N_LDS_STEPS_A)],
+                    N_LDS_STEPS_A, F8_IR_t, wave_id,
+                )
             b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
             a_s2r = S2RLoader(wave_m, N_TILES_A)
             a_s2r.lane_id = lane_id
@@ -1089,7 +1113,7 @@ def compile_gemm2_8wave_sdma(
             # barriers stay, so every wait count holds; the valid rows get the same MFMAs in the same order
             # (bit-exact), and the skipped rows are never stored (their out row is -1). The branches cost a full
             # item ~5% (the step's wait insertion turns conservative at each block edge), so it pays only where
-            # most padded items have n_valid <= 64 (sort_block_m 64).
+            # padded items are a large share (up to 2048 tokens per rank: ``op.pad_skip_for``).
             act0 = act1 = None
             if const_expr(PAD_SKIP):
                 r0 = fx.Int32(rocdl.readfirstlane(T.i32, wave_m * fx.Int32(A_GRP_ROWS)))
@@ -1115,7 +1139,7 @@ def compile_gemm2_8wave_sdma(
             b_g2s.load(b_cur0, B0_gl_offset)
             a_g2s.load(a_cur0, A0_gl_offset)
             b_g2s.load(b_cur1, B1_gl_offset)
-            a_g2s.load(a_cur1, A1_gl_offset)
+            a_g2s1.load(a_cur1, A1_gl_offset)
             # The wave_m == 1 group runs one barrier behind the other from here on.
             if wave_m == 1:
                 rocdl.s_barrier()
@@ -1132,7 +1156,7 @@ def compile_gemm2_8wave_sdma(
                 sb0 = scale_read(sc_pf, k, "b0")
                 b0_frag = b_s2r.load(b_cur0)
                 a0_frag = a_s2r.load(a_cur0)
-                a_g2s.load(a_next1, A1_gl_offset + (k + 1) * BLOCK_K)
+                a_g2s1.load(a_next1, A1_gl_offset + (k + 1) * BLOCK_K)
                 rocdl.s_barrier()
 
                 c00_frag = mma(act0, a0_frag, b0_frag, c00_frag, sa0, sb0, k % 2)
@@ -1181,7 +1205,7 @@ def compile_gemm2_8wave_sdma(
             c01_frag = mma(act0, a0_frag, b1_frag, c01_frag, sa0, sb1, k % 2)
             sa1 = scale_read(sc_pf, k, "a1")
             a1_frag = a_s2r.load(a_cur1)
-            a_g2s.load(a_next1, A1_gl_offset + (K_ITERS - 1) * BLOCK_K)
+            a_g2s1.load(a_next1, A1_gl_offset + (K_ITERS - 1) * BLOCK_K)
             rocdl.s_barrier()
             c10_frag = mma(act1, a1_frag, b0_frag, c10_frag, sa1, sb0, k % 2)
             b0_frag = b_s2r.load(b_next0)
