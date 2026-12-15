@@ -334,6 +334,9 @@ def run(args) -> int:
         raise SystemExit(
             "--mode split-rccl moves bf16; --gather-dtype fp8 is SDMA only"
         )
+    # --no-put posts no chunk and no signal, so reduce_pipe would wait forever;
+    # --stop-after scatter would time reduce_pipe (the pipe's first phase) without
+    # pipe_drain and its end barrier, which is not the scatter.
     if args.pipe_groups and (
         args.mode != "fused-sdma"
         or rs
@@ -342,10 +345,13 @@ def run(args) -> int:
         or args.scatter_dtype != "bf16"
         or args.fuse_reduce_push
         or args.relaxed_rows
+        or args.no_put
+        or args.stop_after != "all"
     ):
         raise SystemExit(
             "--pipe-groups is for --mode fused-sdma, the all-reduce, an fp8 GEMM and "
-            "BF16 on both wire legs (no --fuse-reduce-push, no --relaxed-rows)"
+            "BF16 on both wire legs (no --fuse-reduce-push, no --relaxed-rows), with "
+            "the puts on (no --no-put) and the whole call timed (--stop-after all)"
         )
     local_rank, rank, world_size, uid = _setup_distributed()
     if args.scatter_dtype == "fp8" and args.mode != "fused-sdma":
