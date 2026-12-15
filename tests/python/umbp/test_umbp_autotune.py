@@ -149,7 +149,8 @@ def test_a_class_whose_space_gives_nothing_back_is_no_longer_stored():
     # what the last of those seconds brings, 9.1 MB/s over 256 s, for 100 MB of space
     assert why["life_s"] == pytest.approx(400.0)
     assert why["price_per_s"] == pytest.approx(9.1e6 / 256 / 1e8)
-    assert why["demand_idle_s"] == 1024 and why["asked_again"] == 1310
+    # asked for again: the reads, and the chain's keys put again after a drop
+    assert why["demand_idle_s"] == 1024 and why["asked_again"] == 1210
     assert why["store_lasts_s"] == pytest.approx(400.0)
     assert why["cut"] == ["umbp.state.20", "umbp.state.30"]
     assert why["freed_share"] == pytest.approx(15 / 40)
@@ -274,17 +275,21 @@ def test_a_store_that_does_not_evict_or_whose_classes_all_pay_keeps_its_table():
     assert autotune.tune(a_profile()[:1])["values"] == {}
 
 
-def test_keys_asked_for_after_the_store_dropped_them_count_for_their_class():
-    """state.40's keys are all asked for again after 512 to 1,024 s, when the store (it lasts
-    400 s) has dropped them: with the store's count of them the class pays for its space; an
-    older state does not count them, and its space looks idle."""
+def test_a_key_put_again_after_a_drop_was_asked_for_only_in_a_chain():
+    """state.40 is never read: its keys are put again 512 to 1,024 s later, when the store (a
+    key stays 400 s) has dropped them, as a checkpoint is whenever its prompt is computed
+    again. That is no reason to hold it. The chain's keys put again are: they count in the
+    idle time the store is asked to last for, and in the share it lost."""
     zero = idle()
     last = {
-        ("kv", 0): (50, 5000, idle(s512=500), zero, 100, 20),
+        ("kv", 0): (50, 5000, idle(s512=500), idle(s1024=600), 100, 20),
         ("state", 1): (30, 3000, idle(s512=400), zero, 100, 10),
         ("state", 40): (20, 2000, zero, idle(s1024=600), 0, 10),
     }
-    assert autotune.tune(profile(last))["values"] == {}
+    got = autotune.tune(profile(last))
+    assert got["values"] == {"umbp.state.40.admit": False}
+    assert got["why"]["asked_again"] == 1500 and got["why"]["demand_idle_s"] == 1024
+    assert got["why"]["lost_share"] == pytest.approx(600 / 1100)
     assert autotune.tune(profile(last, lost=False))["values"] == {
         "umbp.state.40.admit": False
     }
@@ -309,33 +314,74 @@ def test_a_window_reads_rates_last_values_and_series_with_more_labels():
 
 
 def test_a_store_too_small_for_its_load_is_told_so():
-    """A third of the keys asked for again had been dropped by then (400 of 1,310), and the two
-    classes that can be cut hold 15 GB of 40, a little more than that: nothing is said. Where
-    the chain holds nearly all of it, the table says that no rule makes up for the space.
+    """Three eighths of the chain keys asked for again had been dropped by then (300 of 800).
+    The two classes that are cut hold 15 GB of 40: a key then stays 640 s, not 400, which is
+    past a quarter of the bucket those 300 are in (512 to 1,024 s); the rest stays lost, and
+    the table says that no rule makes up for the space.
     """
     got = autotune.tune(a_profile())
-    assert got["why"]["lost_share"] == pytest.approx(400 / 1310)
-    assert not any("too small" in line for line in got["text"])
+    assert got["why"]["lost_share"] == pytest.approx(300 / 800)
+    assert got["why"]["stays_after_s"] == pytest.approx(640.0)
+    assert got["why"]["lost_share_after"] == pytest.approx(300 * 0.75 / 800)
+    assert any(
+        "38% of the chain keys asked for again had been dropped" in line
+        and "a key stays about 640 s" in line
+        and "28% of them had been idle longer" in line
+        and "too small" in line
+        for line in got["text"]
+    )
+    # a store that keeps nearly all it is asked for says nothing of it
     zero = idle()
-    short = autotune.tune(
+    roomy = autotune.tune(
         profile(
             {
-                ("kv", 0): (80, 8000, idle(s512=500), idle(s1024=500), 100, 36),
-                ("state", 1): (10, 1000, idle(s512=400), idle(s1024=100), 100, 3),
-                ("state", 20): (10, 1000, zero, zero, 0, 1),
+                ("kv", 0): (50, 5000, idle(s256=950), idle(s1024=50), 100, 30),
+                ("state", 1): (50, 5000, idle(s256=400), zero, 100, 10),
             }
         )
     )
-    assert short["values"] == {"umbp.state.20.admit": False}
-    assert short["why"]["lost_share"] == pytest.approx(0.4)
-    assert any(
-        "40% of the keys asked for again had been dropped" in line
-        and "gives up 2% of the space" in line
-        and "too small" in line
-        for line in short["text"]
-    )
+    assert roomy["why"]["lost_share"] == pytest.approx(0.05)
+    assert not any("dropped by then" in line for line in roomy["text"])
     # a store that does not count the keys it dropped cannot tell
     assert autotune.tune(a_profile(lost=False))["why"]["lost_share"] is None
+
+
+def test_a_short_store_weighs_whole_classes_against_the_chain_keys_they_displace():
+    """A key stays 400 s and the chain's keys are asked for again after 512 to 1,024 s: the last
+    second the store holds a key brings nothing, so a class with any read pays that price, and
+    state.32, read within 256 s, would only be dropped from then on. It holds half of the
+    store for those few reads; without it a key stays 800 s and more than half of the chain
+    keys put again would have been there: it is cut whole. (state.1 is the caller's.)"""
+    zero = idle()
+    got = autotune.tune(
+        profile(
+            {
+                ("kv", 0): (40, 4000, idle(s256=100), idle(s1024=2000), 0, 12),
+                ("state", 1): (20, 2000, idle(s256=900), zero, 0, 8),
+                ("state", 32): (40, 4000, idle(s256=20), zero, 0, 20),
+            }
+        ),
+        protect=("umbp.state.1",),
+    )
+    assert got["values"] == {"umbp.state.32.admit": False}
+    assert got["why"]["short_cut"] == ["umbp.state.32"]
+    assert got["why"]["stays_after_s"] == pytest.approx(800.0)
+    assert any(
+        "umbp.state.32 held 20.0 GB" in line and "the store is short of space" in line
+        for line in got["text"]
+    )
+    # with room for what is asked for again there is nothing to weigh: the class pays its way
+    roomy = autotune.tune(
+        profile(
+            {
+                ("kv", 0): (40, 4000, idle(s256=2100), zero, 0, 12),
+                ("state", 1): (20, 2000, idle(s256=900), zero, 0, 8),
+                ("state", 32): (40, 4000, idle(s512=200), zero, 0, 20),
+            }
+        ),
+        protect=("umbp.state.1",),
+    )
+    assert roomy["values"] == {} and "short_cut" not in roomy["why"]
 
 
 def test_a_store_that_does_not_count_lost_keys_reports_the_idle_time_of_its_reuses():
