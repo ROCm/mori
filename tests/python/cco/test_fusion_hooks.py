@@ -642,3 +642,54 @@ def test_device_candidate_hooks_run_next_to_the_installed_ones_flydsl(tmp_path):
     assert run.returncode == 0 and lines, run.stdout[-3000:] + run.stderr[-3000:]
     got = [tuple(p) for p in json.loads(lines[-1][len("RESULT ") :])]
     assert got == [(b % 7, b % 7 + _SKEW) for b in range(32)]
+
+
+# ---- candidate hooks: what a kernel builds and links, without a GPU ----
+
+
+def _stub_hooks_build(monkeypatch, tmp_path):
+    """build_hooks_bitcode without a compiler: one file per (prefix, arch) that
+    carries the ABI marker. Returns the archs it was asked for."""
+    from mori.cco.device import bitcode
+
+    asked = []
+
+    def build(source, *, prefix, symbols, arch=None, **_kwargs):
+        asked.append(arch)
+        path = tmp_path / "built" / f"{prefix}{arch}.bc"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(f"{prefix}cco_fusion_abi_v{FUSION_ABI_VERSION}".encode())
+        return str(path)
+
+    monkeypatch.setattr(bitcode, "build_hooks_bitcode", build)
+    return asked
+
+
+def test_flydsl_candidate_hooks_link_the_bitcode_of_the_arch_flydsl_compiles_for(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("flydsl")
+    from mori.cco.device.flydsl import _internal
+
+    lib = fusion.compile_hooks(_candidate_source(tmp_path), name="cand")
+    asked = _stub_hooks_build(monkeypatch, tmp_path)
+    linked = []
+
+    def link_extern(proto, bitcode_path, module_init_fn):
+        return lambda *args: linked.append(bitcode_path)
+
+    monkeypatch.setattr(
+        _internal, "_load_flydsl", lambda: (lambda *a, **k: None, link_extern)
+    )
+    spec = lib.hooks["ar_tile_n"]
+    extern = _internal._ffi(
+        lib.prefix + spec.symbol, spec.types, spec.ret, bitcode=lib.bitcode
+    )
+    monkeypatch.delenv("ARCH", raising=False)  # FlyDSL <= 0.4 reads it first
+    for arch in ("gfx950", "gfx1250", "gfx950"):
+        monkeypatch.setenv("FLYDSL_GPU_ARCH", arch)
+        extern(1, 7)
+    # The hooks of the arch the kernel is compiled for, as the cco bitcode beside
+    # them, not this machine's; built once per arch.
+    assert asked == ["gfx950", "gfx1250"]
+    assert linked == [lib.bitcode(arch=a) for a in ("gfx950", "gfx1250", "gfx950")]

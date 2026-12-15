@@ -69,11 +69,12 @@ def _load_flydsl():
 class _LazyExtern:
     """Builds the linked extern on first call (defers bitcode lookup), per bitcode.
 
-    ``bitcode`` is the path (or a callable returning it) of the bitcode that
-    defines ``symbol``. None is the cco device bitcode for the arch the kernel
-    is compiled for, with its NIC parameters. FlyDSL links it into each kernel
-    that calls the extern, so kernels in one process can link different
-    bitcodes. ``on_link(path)`` runs once per bitcode, before its first call.
+    ``bitcode`` is the path of the bitcode that defines ``symbol``, or a
+    callable that returns it for ``arch=`` (candidate hooks, built per arch).
+    None is the cco device bitcode, with its NIC parameters. Both are for the
+    arch the kernel is compiled for. FlyDSL links it into each kernel that
+    calls the extern, so kernels in one process can link different bitcodes.
+    ``on_link(path)`` runs once per bitcode, before its first call.
     """
 
     def __init__(self, symbol, args, ret, pure=False, bitcode=None, on_link=None):
@@ -82,22 +83,24 @@ class _LazyExtern:
         self._by_bitcode = {}
 
     def __call__(self, *args):
-        if self._bitcode is None:
-            # The arch FlyDSL compiles this kernel for: FLYDSL_GPU_ARCH, else this
-            # machine's GPU; FlyDSL <= 0.4 reads ARCH first, which get_rocm_arch()
-            # alone would miss.
-            try:
-                from flydsl.compiler.backends import get_backend
+        # The arch FlyDSL compiles this kernel for: FLYDSL_GPU_ARCH, else this
+        # machine's GPU; FlyDSL <= 0.4 reads ARCH first, which get_rocm_arch()
+        # alone would miss.
+        try:
+            from flydsl.compiler.backends import get_backend
 
-                arch = get_backend().target.arch
-            except (ImportError, RuntimeError):  # older FlyDSL, or no target named
-                arch = None  # this machine's, as find_cco_link_libs() detects it
+            arch = get_backend().target.arch
+        except (ImportError, RuntimeError):  # older FlyDSL, or no target named
+            arch = None  # this machine's, as find_cco_link_libs() detects it
+        if self._bitcode is None:
             # Asked on every call (the lookup caches): the arch and MORI_CCO_NIC may
             # differ from one kernel to the next.
             bitcode, *params = find_cco_link_libs(arch)
+        elif callable(self._bitcode):
+            # The same arch as the cco bitcode the kernel links next to it.
+            bitcode, params = self._bitcode(arch=arch), []
         else:
-            bitcode = self._bitcode() if callable(self._bitcode) else self._bitcode
-            params = []
+            bitcode, params = self._bitcode, []
         fn = self._by_bitcode.get(bitcode)
         if fn is None:
             if self._on_link is not None:
