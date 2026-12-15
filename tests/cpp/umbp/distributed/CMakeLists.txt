@@ -508,6 +508,13 @@ target_link_libraries(test_pool_rules PRIVATE umbp_common GTest::gtest_main)
 target_compile_features(test_pool_rules PRIVATE cxx_std_17)
 add_test(NAME umbp_pool_rules COMMAND test_pool_rules)
 
+# test_pool_replay — PoolReplay, the pool's own code as a replay model: no
+# payload, a clock the test moves, no thread, DRAM over the segment-log SSD.
+add_executable(test_pool_replay test_pool_replay.cpp)
+target_link_libraries(test_pool_replay PRIVATE umbp_common GTest::gtest_main)
+target_compile_features(test_pool_replay PRIVATE cxx_std_17)
+add_test(NAME umbp_pool_replay COMMAND test_pool_replay)
+
 # test_transfer_engine — the Phase 6 transfer layer without gRPC or RDMA:
 # every engine's planner, LocalCopyEngine's executor and the composite's routing.
 # MoriIoEngine's transfers need a fabric: see test_cross_node_smoke.

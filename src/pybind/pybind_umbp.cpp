@@ -23,7 +23,10 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <optional>
 #include <sstream>
 
 #include "src/pybind/mori.hpp"
@@ -33,6 +36,7 @@
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/types.h"
 #include "umbp/local/host_mem_allocator.h"
+#include "umbp/sim/pool_replay.h"
 #include "umbp/umbp_client.h"
 
 namespace py = pybind11;
@@ -49,6 +53,45 @@ KeyClasses ClassesOf(const std::string& pool, const std::vector<uint32_t>& tags,
                      const std::vector<uint64_t>& labels) {
   if (!pool.empty() && tags.empty()) return KeyClasses{pool, {0}, labels};
   return KeyClasses{pool, tags, labels};
+}
+
+// A PoolReplay argument that is one number for every key, or a list of them.
+template <typename T>
+std::vector<T> OneOrEach(const py::object& value) {
+  if (py::isinstance<py::int_>(value)) return {value.cast<T>()};
+  return value.cast<std::vector<T>>();
+}
+
+// One tier of a PoolReplay: {"name", "medium", "bytes"} and optionally "high", "low".
+PoolReplay::Tier ReplayTierOf(const py::dict& fields) {
+  PoolReplay::Tier tier;
+  for (const auto& [name, value] : fields) {
+    const std::string field = py::cast<std::string>(name);
+    if (field == "name") {
+      tier.name = py::cast<std::string>(value);
+    } else if (field == "medium") {
+      std::string medium = py::cast<std::string>(value);
+      std::transform(medium.begin(), medium.end(), medium.begin(),
+                     [](unsigned char c) { return std::tolower(c); });
+      tier.medium = medium == "dram"  ? TierType::DRAM
+                    : medium == "hbm" ? TierType::HBM
+                    : medium == "ssd" ? TierType::SSD
+                                      : TierType::UNKNOWN;
+      if (tier.medium == TierType::UNKNOWN) {
+        throw py::value_error("PoolReplay: medium '" + medium + "' is not dram, hbm or ssd");
+      }
+    } else if (field == "bytes") {
+      tier.bytes = py::cast<uint64_t>(value);
+    } else if (field == "high") {
+      tier.high_watermark = py::cast<double>(value);
+    } else if (field == "low") {
+      tier.low_watermark = py::cast<double>(value);
+    } else {
+      throw py::value_error("PoolReplay: tier field '" + field +
+                            "' is not name, medium, bytes, high or low");
+    }
+  }
+  return tier;
 }
 
 }  // namespace
@@ -645,6 +688,83 @@ void RegisterMoriUmbp(py::module_& m) {
             return entries;
           },
           py::arg("hashes"), py::call_guard<py::gil_scoped_release>());
+
+  py::class_<PoolReplay>(
+      m, "PoolReplay",
+      "UMBP's pool code as a fast model of one node's store (doc/pool-replay.md): keys and "
+      "sizes only, a clock the caller moves, no thread. Use from one thread; an instance "
+      "stays usable in the child of a fork.")
+      .def(py::init([](const std::vector<py::dict>& tiers, uint64_t page_size,
+                       uint64_t ssd_segment_bytes) {
+             PoolReplay::Config config;
+             for (const py::dict& tier : tiers) config.tiers.push_back(ReplayTierOf(tier));
+             config.page_size = page_size;
+             config.ssd_segment_bytes = ssd_segment_bytes;
+             return std::make_unique<PoolReplay>(config);
+           }),
+           py::arg("tiers"), py::arg("page_size") = 65536, py::arg("ssd_segment_bytes") = 0,
+           "tiers: hottest first, each {'name', 'medium': 'dram'|'hbm'|'ssd', 'bytes', 'high': "
+           "0.95, 'low': 0.90}; a tier offloads to the next when it evicts. ssd_segment_bytes 0 "
+           "is UMBP's default. Raises ValueError when the layout is rejected.")
+      .def("set_time", &PoolReplay::SetTime, py::arg("seconds"),
+           "Seconds since the replay began; a value before the present one is ignored.")
+      .def("now", &PoolReplay::Now)
+      .def(
+          "put",
+          [](PoolReplay& replay, const std::vector<std::string>& keys, const py::object& sizes,
+             const std::string& pool, const py::object& tags,
+             const std::optional<std::vector<uint64_t>>& labels,
+             const std::optional<std::string>& tier) {
+            return replay.Put(keys, OneOrEach<uint64_t>(sizes), pool, OneOrEach<uint32_t>(tags),
+                              labels.value_or(std::vector<uint64_t>{}),
+                              tier.value_or(std::string{}));
+          },
+          py::arg("keys"), py::arg("sizes"), py::arg("pool") = "", py::arg("tags") = 0,
+          py::arg("labels") = py::none(), py::arg("tier") = py::none(),
+          "Store keys. sizes and tags: one int for all, or a list. tier: None for the entry "
+          "tier (overflowing as the pool does), or a tier's name to place the keys from that "
+          "tier on. Per key: 1 stored, 0 not stored, 2 declined by its class's rule, 3 already "
+          "there.")
+      .def("read", &PoolReplay::Read, py::arg("keys"),
+           "Read keys as a local reader does (counted, made most recent). Per key the index "
+           "of the tier that served it, -1 when it is not stored.")
+      .def("where", &PoolReplay::Where, py::arg("keys"),
+           "The hottest tier holding each key, -1 for none. Changes nothing.")
+      .def("exists_prefix", &PoolReplay::ExistsPrefix, py::arg("keys"),
+           "How many leading keys are stored. Changes nothing.")
+      .def(
+          "retag",
+          [](PoolReplay& replay, const std::string& pool, const std::vector<std::string>& keys,
+             const py::object& tags, const std::optional<std::vector<uint64_t>>& labels) {
+            return replay.Retag(pool, keys, OneOrEach<uint32_t>(tags),
+                                labels.value_or(std::vector<uint64_t>{}));
+          },
+          py::arg("pool"), py::arg("keys"), py::arg("tags"), py::arg("labels") = py::none(),
+          "Change the class of stored keys, as batch_set_key_class does. Returns the keys now "
+          "in the class.")
+      .def("remove", &PoolReplay::Remove, py::arg("keys"),
+           "Drop keys from every tier. Returns how many were stored.")
+      .def("set_rules", &PoolReplay::SetRules, py::arg("pool"), py::arg("json_text"),
+           "Replace a pool's rule table. Raises ValueError with the reason when it is rejected.")
+      .def("state", &PoolReplay::State,
+           "The JSON document get_pool_rules_state returns: tables, per-class counters, "
+           "eviction watermarks.")
+      .def("set_watermarks", &PoolReplay::SetWatermarks, py::arg("tier_name"), py::arg("high"),
+           py::arg("low"), "Replace a tier's eviction watermarks. Raises ValueError when rejected.")
+      .def("settle", &PoolReplay::Settle,
+           "Run the background work (reapers, eviction, queued tier moves) until nothing more "
+           "moves. Returns the evictions and moves carried out.")
+      .def("usage", [](const PoolReplay& replay) {
+        py::list out;
+        for (const auto& tier : replay.Usage()) {
+          py::dict entry;
+          entry["name"] = tier.name;
+          entry["capacity_bytes"] = tier.capacity_bytes;
+          entry["used_bytes"] = tier.used_bytes;
+          out.append(std::move(entry));
+        }
+        return out;
+      });
 }
 
 }  // namespace mori
