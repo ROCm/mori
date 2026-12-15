@@ -7,11 +7,12 @@ loop; a controller calls it.
 
 ```text
 UMBP store --state JSON--> state --facts--> catalog --knobs, metrics, limits, proposals--> your controller
-your controller --changed values--> writes --one pool's table / a watermark pair--> ctl --> UMBP store
+your controller --changed values--> writes --one pool's table / a watermark pair--> mori umbp apply --> UMBP store
 ```
 
 It is pure Python and imports without the native module, so it works where the controller runs,
-which need not be where the store runs. Only `ctl` talks to a store.
+which need not be where the store runs. It talks to no store itself: the controller uses its own
+client, or the `mori umbp` command.
 
 ## Use
 
@@ -40,15 +41,16 @@ for proposal in cat.hints(window_values, window_seconds, in_force):
 
 `table_write` raises `ValueError` for a value of another pool than the one named.
 
-From a shell, where `mori.umbp` imports. `ctl` reaches a store that lives in a
-`umbp_standalone_server`, by `--address` or the environment's `UMBP_STANDALONE_ADDRESS`; with
-neither it stops with a message (a client made without an address would be a new, empty store
-of the `ctl` process itself):
+From a shell, where `mori.umbp` imports, the `mori` command reads and writes a store that lives in
+a `umbp_standalone_server` (one store a call). The address is `--address` or the environment's
+`UMBP_STANDALONE_ADDRESS`; with neither it stops with a message (a client made without an address
+would be a new, empty store of the command's own process):
 
 ```bash
-python -m mori.umbp_tuning.ctl state --address unix:/tmp/umbp.sock
+mori umbp state --address unix:/tmp/umbp.sock
 echo '{"pool": "state", "table": {"rules": {"2": {"retain_s": 128}}}}' | \
-  python -m mori.umbp_tuning.ctl apply --address unix:/tmp/umbp.sock
+  mori umbp apply --address unix:/tmp/umbp.sock
+mori umbp objects --address unix:/tmp/umbp.sock > objects.bin
 ```
 
 ## What is in it
@@ -60,7 +62,6 @@ echo '{"pool": "state", "table": {"rules": {"2": {"retain_s": 128}}}}' | \
 | `catalog` | `catalog(facts)`: metrics, one knob per rule field of every class and per watermark, weight shapes, limits, a validity check, proposals |
 | `proposals` | `counted()`: two findings from counts alone; `dense()`: changes ranked by what a class's bytes earn |
 | `writes` | The whole table to send for a few changed values; the watermark pairs to set, one step at a time |
-| `ctl` | `state`, `apply` and `objects` from the command line |
 
 Names are the same everywhere: a rule field is `umbp.<pool>.<tag>.<field>`, a watermark is
 `umbp.watermarks.<tier>.<high|low>`, a metric of a class is `umbp.<pool>.<tag>.<what>_per_s`.

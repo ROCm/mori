@@ -1,0 +1,137 @@
+# Copyright © Advanced Micro Devices, Inc. All rights reserved.
+#
+# MIT License
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""`mori umbp state | apply | objects` (mori/umbp_entry.py), with a stand-in for the native
+module: what it sends to the client, what it says when the store lacks a call, and that it never
+makes a store of its own."""
+
+import io
+import json
+import sys
+import types
+
+import pytest
+
+from mori import cli, umbp_entry
+
+
+def test_state_and_apply_go_through_the_client(monkeypatch, capsys):
+    calls = []
+
+    class Client:
+        def __init__(self, config):
+            calls.append(
+                (
+                    "client",
+                    config.standalone_process.address,
+                    config.standalone_process.auto_start,
+                )
+            )
+
+        def set_pool_rules(self, pool, table):
+            calls.append(("rules", pool, json.loads(table)))
+
+        def set_eviction_watermarks(self, tier, high, low):
+            if low >= high:
+                raise ValueError("watermarks must satisfy 0 < low < high <= 1")
+            calls.append(("marks", tier, high, low))
+
+        def get_pool_rules_state(self):
+            return '{"pools": {}}'
+
+    config = types.SimpleNamespace(
+        from_environment=lambda: types.SimpleNamespace(standalone_process=None)
+    )
+    fake = types.SimpleNamespace(
+        UMBPClient=Client,
+        UMBPStandaloneProcessConfig=types.SimpleNamespace,
+        UMBPConfig=config,
+    )
+    monkeypatch.setitem(sys.modules, "mori.umbp", fake)
+    args = ["--address", "unix:/tmp/u.sock"]
+    umbp_entry.main(["state", *args])
+    assert (
+        calls == [("client", "unix:/tmp/u.sock", False)]
+        and capsys.readouterr().out.strip() == '{"pools": {}}'
+    )
+    umbp_entry.main(
+        ["apply", *args], io.StringIO('{"pool": "kv", "table": {"rules": {}}}')
+    )
+    umbp_entry.main(
+        ["apply", *args], io.StringIO('{"tier": "DRAM", "high": 0.9, "low": 0.8}')
+    )
+    assert calls[2] == ("rules", "kv", {"rules": {}}) and calls[4] == (
+        "marks",
+        "DRAM",
+        0.9,
+        0.8,
+    )
+    with pytest.raises(SystemExit, match="rejected by UMBP"):
+        umbp_entry.main(
+            ["apply", *args], io.StringIO('{"tier": "DRAM", "high": 0.5, "low": 0.8}')
+        )
+    with pytest.raises(SystemExit, match="no run-time parameters"):
+        umbp_entry.main(
+            ["apply", *args], io.StringIO('{"param": "evict.batch_keys", "value": 128}')
+        )
+    del Client.set_eviction_watermarks
+    with pytest.raises(SystemExit, match="cannot be set at run time"):
+        umbp_entry.main(
+            ["apply", *args], io.StringIO('{"tier": "DRAM", "high": 0.9, "low": 0.8}')
+        )
+    with pytest.raises(SystemExit, match="lists no objects"):
+        umbp_entry.main(["objects", *args])
+
+
+def test_it_reaches_a_server_or_stops(monkeypatch):
+    made = []
+    config = types.SimpleNamespace(
+        from_environment=lambda: types.SimpleNamespace(standalone_process=None)
+    )
+    fake = types.SimpleNamespace(
+        UMBPClient=lambda cfg: made.append(cfg.standalone_process.address)
+        or types.SimpleNamespace(get_pool_rules_state=lambda: '{"pools": {}}'),
+        UMBPStandaloneProcessConfig=types.SimpleNamespace,
+        UMBPConfig=config,
+    )
+    monkeypatch.setitem(sys.modules, "mori.umbp", fake)
+    monkeypatch.delenv(umbp_entry.ADDRESS_ENV, raising=False)
+    # no address anywhere: no client is made (it would be an empty store of this process)
+    with pytest.raises(SystemExit, match="no store to reach"):
+        umbp_entry.main(["state"])
+    with pytest.raises(SystemExit, match="no store to reach"):
+        umbp_entry.main(
+            ["apply"], io.StringIO('{"pool": "kv", "table": {"rules": {}}}')
+        )
+    assert made == []
+    monkeypatch.setenv(umbp_entry.ADDRESS_ENV, "unix:/tmp/env.sock")
+    umbp_entry.main(["state"])
+    umbp_entry.main(["state", "--address", "unix:/tmp/arg.sock"])
+    assert made == ["unix:/tmp/env.sock", "unix:/tmp/arg.sock"]
+
+
+def test_the_mori_command_has_it(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(umbp_entry, "main", lambda argv: seen.append(argv))
+    assert cli.main(["umbp", "state", "--address", "unix:/tmp/u.sock"]) == 0
+    assert seen == [["state", "--address", "unix:/tmp/u.sock"]]
+    assert cli.main(["help"]) == 0
+    assert "umbp" in capsys.readouterr().out
