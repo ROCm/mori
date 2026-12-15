@@ -60,6 +60,8 @@ from mori.cco.device.ops import (
     gda_doorbell_tag,
 )
 
+from .runtime import _LIB_KEY
+
 _LIB_NAME = "libmori_cco_device"
 
 _TYPE_MAP = {
@@ -144,14 +146,25 @@ _all_ops = _build_all()
 globals().update(_all_ops)
 
 
+def _linked_bitcode(semantic, key, bitcode):
+    """The bitcode the kernel being compiled links under extern_libs ``key``:
+    the launch's entry, else ``bitcode(arch=...)`` for the arch Triton compiles
+    for (``HIPOptions.arch``, which ``TRITON_OVERRIDE_ARCH`` sets), not this
+    machine's."""
+    options = getattr(getattr(semantic, "builder", None), "options", None)
+    path = dict(getattr(options, "extern_libs", None) or ()).get(key)
+    return path if path else bitcode(arch=getattr(options, "arch", None))
+
+
 def _make_fusion_extern(spec, *, prefix="", bitcode=None, version=FUSION_ABI_VERSION):
     """Keyword-only call of fusion hook ``spec``, symbol ``prefix`` +
     ``cco_fusion_<name>``, defined in ``bitcode`` (a callable returning its
-    path; None: the cco device bitcode).
+    path for ``arch=``; None: the cco device bitcode).
 
     Binding the keywords happens while Triton compiles the kernel, so the
     extern the kernel calls is the positional one, with the same arguments a
-    positional call would pass. The first call checks the bitcode's ABI version.
+    positional call would pass. Each call first checks the ABI version of the
+    bitcode the kernel links (once per bitcode).
     """
     name = f"fusion_{spec.name}"
     meta = {
@@ -163,16 +176,21 @@ def _make_fusion_extern(spec, *, prefix="", bitcode=None, version=FUSION_ABI_VER
     raw = _make_extern(name, meta)
     if bitcode is None:
 
-        def bitcode():
+        def bitcode(arch=None):
             from mori.cco.device.bitcode import find_cco_bitcode
 
-            return find_cco_bitcode()
+            return find_cco_bitcode(arch=arch)
+
+    # A launch names the bitcode under the cco bitcode's key (get_extern_libs),
+    # or a candidate's under its prefix (HookLibrary.extern_libs).
+    key = prefix or _LIB_KEY
 
     @core.extern
     def _fn(*args, _semantic=None, **kwargs):
         if args:
             raise TypeError(f"{name} takes keyword arguments only: {spec.describe()}")
-        _check_fusion_bitcode(bitcode(), prefix=prefix, version=version)
+        linked = _linked_bitcode(_semantic, key, bitcode)
+        _check_fusion_bitcode(linked, prefix=prefix, version=version)
         values = _bind_fusion(spec, kwargs, unwrap=core._unwrap_if_constexpr)
         return raw(*values, _semantic=_semantic)
 

@@ -451,6 +451,53 @@ def test_a_bitcode_carries_its_abi_version(tmp_path):
         fusion_abi.check_bitcode(none)
 
 
+def test_triton_hooks_check_the_bitcode_the_kernel_links(monkeypatch, tmp_path):
+    pytest.importorskip("triton")
+    from types import SimpleNamespace
+
+    from mori.cco.device import bitcode
+    from mori.ir.triton.cco import ops as triton_ops
+
+    checked = []
+
+    class Checked(Exception):
+        """Ends the call after the check: no kernel is being compiled here."""
+
+    def check(path, *, prefix, version):
+        checked.append((path, prefix))
+        raise Checked
+
+    def compiling(arch, **extern_libs):
+        """What a builtin sees of the kernel Triton compiles: HIPOptions' arch
+        (TRITON_OVERRIDE_ARCH included) and extern_libs, as (name, path) pairs."""
+        options = SimpleNamespace(arch=arch, extern_libs=tuple(extern_libs.items()))
+        return SimpleNamespace(builder=SimpleNamespace(options=options))
+
+    monkeypatch.setattr(triton_ops, "_check_fusion_bitcode", check)
+    monkeypatch.setattr(
+        bitcode, "find_cco_bitcode", lambda cov=None, *, arch=None: f"/{arch}/cco.bc"
+    )
+    monkeypatch.setattr(
+        fusion.HookLibrary,
+        "bitcode",
+        lambda self, cov=None, *, arch=None: f"/{arch}/cand.bc",
+    )
+    lib = fusion.compile_hooks(_candidate_source(tmp_path), name="cand")
+    launch = {"cco": "/linked/cco.bc", lib.prefix: "/linked/cand.bc"}
+    for hook in (triton_ops.fusion_ar_tile_n, lib.triton.fusion_ar_tile_n):
+        # The launch's extern_libs entry, else the bitcode of the arch Triton
+        # compiles for, which need not be this machine's.
+        for semantic in (compiling("gfx942", **launch), compiling("gfx942")):
+            with pytest.raises(Checked):
+                hook(linear=0, n_blocks=7, _semantic=semantic)
+    assert checked == [
+        ("/linked/cco.bc", ""),
+        ("/gfx942/cco.bc", ""),
+        ("/linked/cand.bc", lib.prefix),
+        ("/gfx942/cand.bc", lib.prefix),
+    ]
+
+
 # ---- the device hooks against the mirrors ----
 
 
