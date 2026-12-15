@@ -58,6 +58,7 @@ import torch
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
 from mori.cco.device.flydsl.launch import PinnedLaunch
+from mori.cco.device.fusion import MAX_PLAN_CHUNKS
 from mori.tensor_utils import from_gpu_ptr
 
 from ..gemm_ar.op import MIN_K, FP8_DTYPES, _flatten_mxfp8_a_scale
@@ -130,8 +131,9 @@ class GemmA2AOp:
         ctr_order: str = "monotonic",
         schedule: str = "auto",
     ):
-        """``chunks`` fixes the fused path's chunk count: even chunks, rounded
-        down to a divisor of the row tiles. Without it ``chunk_rule`` picks
+        """``chunks`` fixes the fused path's chunk count: even chunks, at most
+        MAX_PLAN_CHUNKS (16, what a fused chunk plan holds), rounded down to a
+        divisor of the row tiles. Without it ``chunk_rule`` picks
         them: ``"waves"`` cuts one chunk per GEMM wave
         (``layout.waves_chunk_plan``), ``"even"`` is ``default_chunks``' even
         split. ``ctr_order`` is the election counter's ordering
@@ -250,9 +252,12 @@ class GemmA2AOp:
         chunks: int | None = None,
     ) -> int:
         """Window bytes the constructor will allocate, for sizing the
-        communicator's VMM before the op exists. The tile does not enter it:
-        payload is laid out for the capacity M and the counters for
-        COUNTER_CAPACITY chunks, whichever chunk rule the instance runs."""
+        communicator's VMM before the op exists. The tile does not enter it,
+        and neither does ``chunks``, which is taken so the constructor's
+        arguments can be passed as they are: payload is laid out for the
+        capacity M, and the counters for COUNTER_CAPACITY chunks whichever chunk
+        rule the instance runs, as many as a request is capped at
+        (MAX_PLAN_CHUNKS)."""
         g = MXFP8_BLOCK_M if quant == "mxfp8" else TILE_M_GRANULE
         cap = (m_max + g - 1) // g * g
         return a2a_config(
@@ -262,7 +267,7 @@ class GemmA2AOp:
             block_m=g,
             staged=True,
             counter_chunks=1,
-            counter_capacity=max(COUNTER_CAPACITY, chunks or 0),
+            counter_capacity=COUNTER_CAPACITY,
             counter_shape_slots=max_shapes,
             sched_capacity=_sched_capacity(cap, n),
             capacity_m=cap,
@@ -347,8 +352,10 @@ class GemmA2AOp:
         bm = self.block_m_for(m)
         if self.chunks is None:
             return default_chunks(m, self.n // self.world_size, bm)
-        # Round a request down to a divisor of the row tiles, as the bench does.
-        for c in range(min(self.chunks, m // bm), 0, -1):
+        # Cap a request at MAX_PLAN_CHUNKS, the most a fused chunk plan holds
+        # (and as many as the COUNTER_CAPACITY counters), then round it down to
+        # a divisor of the row tiles, as the bench does.
+        for c in range(min(self.chunks, m // bm, MAX_PLAN_CHUNKS), 0, -1):
             if (m // bm) % c == 0:
                 return c
         return 1
@@ -378,9 +385,9 @@ class GemmA2AOp:
             staged=True,
             counter_chunks=self.chunks_for(m),
             chunk_plan=self.chunk_plan_for(m),
-            # Pinned to the instance, not the shape: every M has to see the
-            # control region and payload at the same offsets.
-            counter_capacity=max(COUNTER_CAPACITY, self.chunks or 0),
+            # One capacity for every M, and the one window_bytes_for sizes: every
+            # M has to see the control region and payload at the same offsets.
+            counter_capacity=COUNTER_CAPACITY,
             counter_shape_slots=self.max_shapes,
             counter_shape_index=slot,
             capacity_m=self.m_max,

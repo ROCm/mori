@@ -148,7 +148,7 @@ can share one instance.
 | `mode` | `str` | `"fused"` | `"fused"`: puts posted from the GEMM epilogue, chunk by chunk. `"split"`: the GEMM, then one put per destination. Same window, same result. |
 | `sdma_queues` | `int` | `1` | SDMA queues per peer, at least 1. The first dev-comm on the communicator that asks for SDMA queues fixes the count, and the constructor raises if it has fewer. Leave it at 1 (section 8). |
 | `max_shapes` | `int` | `8` | How many distinct padded M values the instance serves, at least 1. Each takes a counter set in the window; `self_test()` takes one for `m_max`. Pass the same value to `window_bytes_for`. |
-| `chunks` | `int` or `None` | `None` | Puts per destination per call, at least 1. `None` picks per M (section 8). A number is rounded down per M to a divisor of the row tiles. No effect with `mode="split"`. Above 8 it enlarges the control region: pass the same value to `window_bytes_for`. |
+| `chunks` | `int` or `None` | `None` | Puts per destination per call, at least 1. `None` picks per M (section 8). A number means that many even chunks, at most 16, the most a fused chunk plan holds: a larger one is capped at 16, then rounded down per M to a divisor of the row tiles. No effect with `mode="split"`. It does not change the window. |
 | `war_credit` | `bool` | `True` | The receive-reuse credit. `False` exists only as the race test's negative control: a peer can then overwrite a result this rank has not read. |
 
 ### window_bytes_for()
@@ -159,11 +159,12 @@ GemmA2AOp.window_bytes_for(world_size, *, n, m_max, quant="ptpc", max_shapes=8, 
 
 Static. Returns the exact size the constructor allocates (`op.window_bytes`), so
 the communicator can be sized before the operator exists. `world_size` is P
-(the communicator's `nranks`); pass `n`, `m_max`, `quant`, `max_shapes` and
-`chunks` as you pass them to the constructor, with the same defaults. `quant`
-sets the M granule `m_max` is padded to, `max_shapes` the number of counter
-sets and `chunks` their capacity, `max(8, chunks)`. `k`, `mode` and the tile do
-not enter it. A bad `world_size` or `n` raises the constructor's `ValueError`.
+(the communicator's `nranks`); pass `n`, `m_max`, `quant` and `max_shapes` as
+you pass them to the constructor, with the same defaults. `quant` sets the M
+granule `m_max` is padded to, and `max_shapes` the number of counter sets, each
+sized for 16 chunks, the most `chunks` is capped at. `chunks` is accepted and
+does not enter it; neither do `k`, `mode` and the tile. A bad `world_size` or
+`n` raises the constructor's `ValueError`.
 
 ## 5. Calling the operator
 

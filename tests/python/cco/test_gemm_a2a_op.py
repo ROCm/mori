@@ -129,6 +129,19 @@ def test_op_lands_at_the_fp8_floor(mode, quant, cases):
 
 
 @requires_world
+def test_an_explicit_chunks_above_16_is_capped_and_lands(cases):
+    """chunks=32 at M=4096, 32 row tiles of 128: a fused chunk plan holds at
+    most 16 chunks, so the op cuts 16 rather than refusing in the kernel build,
+    and at M=2048 one per row tile; eager and replayed, every block lands."""
+    ranks = cases["correct/fused/ptpc/chunks32"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    for r in ranks:
+        assert r["chunks"] == {"4096": 16, "2048": 16}, r["chunks"]
+        assert all(p == [] for p in r["plans"].values()), r["plans"]
+
+
+@requires_world
 def test_fused_default_runs_one_chunk_per_wave(cases):
     """The fused default is the wave rule: uneven chunks at M=2048 (16 row tiles,
     2.5 waves on 256 CUs). The split mode has no chunk plan."""

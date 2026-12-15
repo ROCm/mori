@@ -57,6 +57,10 @@ import bench_gemm_a2a as B  # noqa: E402  (operands and reference only)
 #: Below fp8's own floor (1.66e-3 at these operands) with headroom; a missing or
 #: stale block lands near 1.0.
 TOL = 3e-3
+#: An explicit chunks= above the 16 a fused chunk plan holds, at an M whose row
+#: tiles have divisors above 16 (4096: 32 tiles of 128), then at 2048 (16).
+BIG_CHUNKS = 32
+BIG_CHUNKS_M_PLAN = ((4096, 1), (2048, 2), (4096, 3))
 
 
 def _setup():
@@ -97,17 +101,17 @@ def _worst(recv, rank, world, salt, m, n, k, quant):
     return max(rels), rels
 
 
-def case_correct(op, rank, world, n, k, quant):
+def case_correct(op, rank, world, n, k, quant, m_plan=None, graph_m=None):
     """Two M values on one instance, alternating, then a captured graph."""
     out = []
-    for m, salt in ((2048, 1), (1024, 2), (2048, 3)):
+    for m, salt in m_plan or ((2048, 1), (1024, 2), (2048, 3)):
         recv = op(*_inputs(rank, salt, m, n, k, quant))
         torch.cuda.synchronize()
         out.append(("eager", m, _worst(recv, rank, world, salt, m, n, k, quant)[0]))
     # Graph: capture on static inputs, then refill them and replay. The call
     # counter lives on the device, so the credit and the barrier advance per
     # replay exactly as they do per eager call.
-    m = 2048
+    m = graph_m or 2048
     static = [t.clone() for t in _inputs(rank, 4, m, n, k, quant)]
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
@@ -226,7 +230,8 @@ def main() -> int:
     # "all": every case but reject, an op each, keyed case/mode[/quant|/no-credit].
     # reject stays a launch of its own: it needs the communicator's first dev-comm.
     # The op's defaults run the wave rule's chunks and the relaxed counter;
-    # correct/fused/ptpc/even runs the earlier even chunks and acq_rel counter.
+    # correct/fused/ptpc/even runs the earlier even chunks and acq_rel counter,
+    # and correct/fused/ptpc/chunks32 asks for more chunks than a fused plan holds.
     if args.case == "all":
         runs = [("self_test", "fused", "ptpc", False, "self_test", {})]
         runs += [
@@ -251,6 +256,19 @@ def main() -> int:
                 "correct/fused/ptpc/boundary",
                 {"schedule": "boundary"},
             ),
+            (
+                "correct",
+                "fused",
+                "ptpc",
+                False,
+                "correct/fused/ptpc/chunks32",
+                {
+                    "chunks": BIG_CHUNKS,
+                    "m_max": 4096,
+                    "m_plan": BIG_CHUNKS_M_PLAN,
+                    "graph_m": 4096,
+                },
+            ),
         ]
         runs += [
             (
@@ -267,8 +285,14 @@ def main() -> int:
     else:
         runs = [(args.case, args.mode, args.quant, args.no_credit, args.case, {})]
     wb = max(
-        GemmA2AOp.window_bytes_for(world, n=args.n, m_max=m_max, quant=quant)
-        for _, _, quant, _, _, _ in runs
+        GemmA2AOp.window_bytes_for(
+            world,
+            n=kw.get("n", args.n),
+            m_max=kw.get("m_max", m_max),
+            quant=quant,
+            chunks=kw.get("chunks"),
+        )
+        for _, _, quant, _, _, kw in runs
     )
     vmm = (len(runs) + 1) * wb + (256 << 20)
     results = []
@@ -277,21 +301,33 @@ def main() -> int:
             if case == "reject":
                 results.append((key, case_reject(comm, args.n, args.k)))
                 continue
+            kw = dict(kw)
+            n, k = kw.pop("n", args.n), kw.pop("k", args.k)
+            op_m_max = kw.pop("m_max", m_max)
+            plan = {
+                "m_plan": kw.pop("m_plan", None),
+                "graph_m": kw.pop("graph_m", None),
+            }
             with GemmA2AOp(
                 comm,
-                n=args.n,
-                k=args.k,
-                m_max=m_max,
+                n=n,
+                k=k,
+                m_max=op_m_max,
                 quant=quant,
                 mode=mode,
                 war_credit=not no_credit,
                 **kw,
             ) as op:
+                # What window_bytes_for sized is what the op allocated, an
+                # explicit chunks= included.
+                assert op.window_bytes == GemmA2AOp.window_bytes_for(
+                    world, n=n, m_max=op_m_max, quant=quant, chunks=kw.get("chunks")
+                ), (key, op.window_bytes)
                 if case == "self_test":
                     op.self_test()
                     res = {"ok": True}
                 elif case == "correct":
-                    res = case_correct(op, rank, world, args.n, args.k, quant)
+                    res = case_correct(op, rank, world, n, k, quant, **plan)
                 else:
                     res = case_race(
                         op, rank, world, args.n, args.k, quant, args.victim_delay_ms

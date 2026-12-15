@@ -220,7 +220,9 @@ The tables above ran the fused path with even chunks (`default_chunks`) and an
 `acq_rel` chunk counter. Its defaults are now `chunk_rule="waves"` and
 `ctr_order="monotonic"`. The earlier ones stay selectable:
 `chunk_rule="even"` and `ctr_order="acq_rel"`. An explicit `chunks=` still
-means that many even chunks.
+means that many even chunks, up to 16: a fused chunk plan holds no more
+(`MAX_PLAN_CHUNKS`), so a larger request is capped there before it is rounded
+down to a divisor of the row tiles.
 
 **One chunk per wave.** The fused GEMM runs one block per CU, so its tiles start
 `num_cus` at a time and, all running the same K loop, finish about together:
