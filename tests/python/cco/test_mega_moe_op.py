@@ -20,7 +20,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 """``MegaMoeOp`` on 8 ranks (and 2), against a torch reference (``mega_moe_op_worker.py``):
-several token counts on one instance (up to 8192, ``inv_pipe``), graph replay with fresh
+several token counts on one instance (up to 8192, ``inv_pipe``), ``warmup()``, a graph
+captured at a new token count into an ``out`` allocated in the capture and replayed with fresh
 inputs, back-to-back calls with a late rank and a different token count per rank, every
 route on one rank's experts, ``-1`` ids, a rank with no tokens, the P2P fallback, two
 layers through one instance with ``out=``, the SDMA self-test, and what the constructor
@@ -113,8 +114,9 @@ def test_self_test_sees_every_peer(cases):
 
 @requires_world
 def test_token_counts_and_graph_replay_match_the_reference(cases):
-    """1 to 4096 tokens on one instance (both GEMM1 tile heights), then a graph replayed
-    with fresh inputs. Each check is [tokens, rows over tolerance, worst row, relL2]."""
+    """1 to 4096 tokens on one instance (both GEMM1 tile heights), then a graph captured at a
+    token count never called before (``out`` allocated in the capture), replayed with fresh
+    inputs. Each check is [tokens, rows over tolerance, worst row, relL2]."""
     bad = [(i, r["checks"]) for i, r in enumerate(cases["correct"]) if not r["ok"]]
     assert not bad, bad
 
@@ -126,8 +128,15 @@ def test_back_to_back_with_a_late_rank_and_uneven_tokens(cases):
 
 
 @requires_world
+def test_warmup_compiles_every_variant(cases):
+    """No call after ``warmup()`` compiled a new kernel variant."""
+    assert all(r["ok"] for r in cases["warmup"]), cases["warmup"]
+
+
+@requires_world
 def test_no_row_overflows_the_send_buffer(cases):
-    assert all(r["rows"] == 0 for r in cases["overflow_rows"])
+    recs = cases["overflow_rows"]
+    assert all(r["rows"] == 0 and r["ok"] for r in recs), recs
 
 
 @requires_world
@@ -149,13 +158,15 @@ def test_rows_past_the_send_buffer_take_the_p2p_fallback(cases):
     """``send_slack=0.25``: some rows must take the fallback, and the output stays right."""
     recs = cases["p2p"]
     assert sum(r["rows"] for r in recs) > 0, recs
+    assert all(r["misplaced"] == 0 for r in recs), recs
     bad = [(i, r["checks"]) for i, r in enumerate(recs) if not r["ok"]]
     assert not bad, bad
 
 
 @requires_world
 def test_large_calls_with_inv_pipe():
-    """``m_max=8192``: 8192 and 5000 tokens per rank (the ``inv_pipe`` build)."""
+    """``m_max=8192``: ``warmup()`` (every build, ``inv_pipe`` included, with nothing routed), then
+    8192 and 5000 tokens per rank (the ``inv_pipe`` build)."""
     recs = _run_cases("--case", "big")
     bad = [(i, r["checks"]) for i, r in enumerate(recs["big"]) if not r["ok"]]
     assert not bad, bad
@@ -167,7 +178,7 @@ def test_large_calls_with_inv_pipe():
 )
 def test_two_ranks():
     recs = _run_cases("--case", "all", world=2)
-    for key in ("correct", "skew", "routes", "layers", "p2p"):
+    for key in ("correct", "skew", "routes", "layers", "p2p", "warmup"):
         bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
         assert not bad, (key, bad)
 
@@ -183,9 +194,12 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
             "weights_wrong_size",
             "m_max_not_pow2",
             "m_max_too_large",
+            "swiglu_limit_zero",
+            "from_aiter_bad_shape",
         ):
             assert r[key].startswith("rejected: ValueError"), r
         assert r["weights_not_preshuffled_type"].startswith("rejected: TypeError"), r
+        assert r["from_aiter_ok"] == "accepted", r
 
 
 @requires_world

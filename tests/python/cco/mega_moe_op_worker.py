@@ -184,7 +184,9 @@ def check(out, ref):
 
 
 def case_correct(op, model, world):
-    """M_PLAN on one instance, then a graph replayed with fresh inputs."""
+    """M_PLAN on one instance, then a graph replayed with fresh inputs. The graph is captured at
+    a token count never called before, into an ``out`` allocated inside the capture: after
+    ``warmup()`` that needs no earlier call."""
     checks, ok = [], True
     for i, m in enumerate(M_PLAN):
         x, ids, wts = model.inputs(model.rank, m, salt=i)
@@ -192,13 +194,13 @@ def case_correct(op, model, world):
         r = check(out, model.reference([m] * world, salt=i))
         checks.append([m, *r[1:]])
         ok &= r[0]
-    m = 1024
+    m = 1000
     x, ids, wts = model.inputs(model.rank, m, salt=100)
-    op(x, wts, ids)
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        y = op(x, wts, ids)
+        y = torch.empty((m, NET["hidden"]), dtype=torch.bfloat16, device="cuda")
+        op(x, wts, ids, out=y)
     for salt in (101, 102):
         nx, nids, nwts = model.inputs(model.rank, m, salt=salt)
         x.copy_(nx), ids.copy_(nids), wts.copy_(nwts)
@@ -252,7 +254,7 @@ def case_routes(op, model, world):
 
 
 def case_layers(comm, model, model_b, world, m_max):
-    """One instance with no bound weights serving two layers (``weights=`` per call), the
+    """One instance with no bound weights serving two layers (``expert_weights=`` per call), the
     second into a caller-owned ``out=``, then layer A again."""
     checks, ok = [], True
     with MegaMoeOp(
@@ -268,13 +270,14 @@ def case_layers(comm, model, model_b, world, m_max):
         ):
             x, ids, wts = mdl.inputs(mdl.rank, m, salt=400)
             out = op(
-                x, wts, ids, weights=mdl.packed, out=buf if use_out else None
+                x, wts, ids, expert_weights=mdl.packed, out=buf if use_out else None
             ).clone()
             r = check(out, mdl.reference([m] * world, salt=400))
             checks.append([name, *r[1:]])
             ok &= r[0]
         ok &= (
-            op(x, wts, ids, weights=model.packed, out=buf).data_ptr() == buf.data_ptr()
+            op(x, wts, ids, expert_weights=model.packed, out=buf).data_ptr()
+            == buf.data_ptr()
         )
         torch.cuda.synchronize()
         comm.barrier()
@@ -286,16 +289,21 @@ def case_p2p(comm, model, world, m_max):
     the P2P fallback (CU stores into the token owner's ``comb_inp``)."""
     with MegaMoeOp(
         comm, experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"], inter=NET["inter"],
-        m_max=m_max, weights=model.packed, swiglu_limit=NET["swiglu_limit"], send_slack=0.25,
+        m_max=m_max, expert_weights=model.packed, swiglu_limit=NET["swiglu_limit"], send_slack=0.25,
     ) as op:  # fmt: skip
         m = m_max
         x, ids, wts = model.inputs(model.rank, m, salt=500)
         out = op(x, wts, ids).clone()
         r = check(out, model.reference([m] * world, salt=500))
-        rows = op.take_overflow_rows()
+        st = op.stats()
         torch.cuda.synchronize()
         comm.barrier()
-    return {"ok": r[0], "checks": [m, *r[1:]], "rows": rows}
+    return {
+        "ok": r[0],
+        "checks": [m, *r[1:]],
+        "rows": st["p2p_rows"],
+        "misplaced": st["misplaced_rows"],
+    }
 
 
 def case_big(op, model, world):
@@ -310,37 +318,50 @@ def case_big(op, model, world):
     return {"ok": ok, "checks": checks}
 
 
+def _outcome(fn):
+    try:
+        fn()
+        return "accepted"
+    except (ValueError, RuntimeError, TypeError) as e:
+        return f"rejected: {type(e).__name__}: {e}"
+
+
 def case_reject(comm, world):
-    """What the constructor refuses. ``ok_args`` has the right shapes: with SDMA off it is
-    refused too (every put would be a no-op and every wait would hang)."""
+    """What the constructor and ``MegaMoeWeights.from_aiter`` refuse. ``ok_args`` has the right
+    shapes: with SDMA off it is refused too (every put would be a no-op and every wait would
+    hang)."""
     H, inter, E = NET["hidden"], NET["inter"], NET["experts"]
     epr = E // world
     u8 = dict(dtype=torch.uint8, device="cuda")
-    weights = MegaMoeWeights(
-        torch.zeros(epr * 2 * inter * H // 2, **u8),
+    shaped = (
+        torch.zeros((epr, 2 * inter, H // 2), **u8),
         torch.zeros(epr * 2 * inter * H // 32, **u8),
-        torch.zeros(epr * H * inter // 2, **u8),
+        torch.zeros((epr, H, inter // 2), **u8),
         torch.zeros(epr * H * inter // 32, **u8),
-    )  # fmt: skip
-    base = dict(
-        experts=E, topk=NET["topk"], hidden=H, inter=inter, m_max=128, weights=weights
     )
+    weights = MegaMoeWeights(*(t.view(-1) for t in shaped))
+    base = dict(
+        experts=E, topk=NET["topk"], hidden=H, inter=inter, m_max=128, expert_weights=weights
+    )  # fmt: skip
     out = {}
     for name, kw in {
         "ok_args": {},
         "hidden_not_256": dict(hidden=H - 128),
         "experts_not_divisible": dict(experts=E - 1),
         "topk_zero": dict(topk=0),
-        "weights_wrong_size": dict(weights=weights._replace(w2=weights.w2[1:])),
-        "weights_not_preshuffled_type": dict(weights=tuple(weights)),
+        "weights_wrong_size": dict(expert_weights=weights._replace(w2=weights.w2[1:])),
+        "weights_not_preshuffled_type": dict(expert_weights=tuple(weights)),
         "m_max_not_pow2": dict(m_max=100),
         "m_max_too_large": dict(m_max=1 << 16),
-    }.items():
-        try:
-            MegaMoeOp(comm, **{**base, **kw}).close()
-            out[name] = "accepted"
-        except (ValueError, RuntimeError, TypeError) as e:
-            out[name] = f"rejected: {type(e).__name__}: {e}"
+        "swiglu_limit_zero": dict(swiglu_limit=0.0),
+    }.items():  # fmt: skip
+        out[name] = _outcome(lambda: MegaMoeOp(comm, **{**base, **kw}).close())
+    aiter_w = MegaMoeWeights.from_aiter(*shaped)
+    out["from_aiter_ok"] = _outcome(
+        lambda: MegaMoeOp(comm, **{**base, "expert_weights": aiter_w}).close()
+    )
+    bad = (shaped[0], shaped[1], shaped[2].view(epr, inter // 2, H), shaped[3])
+    out["from_aiter_bad_shape"] = _outcome(lambda: MegaMoeWeights.from_aiter(*bad))
     return out
 
 
@@ -350,7 +371,7 @@ def main():
     args = p.parse_args()
     rank, world, uid = _setup()
     m_max = 8192 if args.case == "big" else max(M_PLAN)
-    wb = MegaMoeOp.window_bytes_for(
+    vmm = MegaMoeOp.vmm_bytes_for(
         world,
         experts=NET["experts"],
         topk=NET["topk"],
@@ -358,26 +379,41 @@ def main():
         m_max=m_max,
     )
     results = []
-    with Communicator.init(world, rank, uid, per_rank_vmm=wb + (512 << 20)) as comm:
+    with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
         if args.case == "reject":
             results.append(("reject", case_reject(comm, world)))
         else:
             model = Model(rank, world)
             with MegaMoeOp(
                 comm, experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"],
-                inter=NET["inter"], m_max=m_max, weights=model.packed, swiglu_limit=NET["swiglu_limit"],
+                inter=NET["inter"], m_max=m_max, expert_weights=model.packed, swiglu_limit=NET["swiglu_limit"],
             ) as op:  # fmt: skip
                 if args.case == "big":
+                    # warmup() includes the inv_pipe build, with nothing routed
+                    op.warmup()
                     results.append(("big", case_big(op, model, world)))
                 else:
                     op.self_test()
                     results.append(("self_test", {"ok": True}))
+                    op.warmup()
+                    built = sorted(op._builds)
                     results.append(("correct", case_correct(op, model, world)))
                     results.append(("skew", case_skew(op, model, world)))
+                    st = op.stats()
                     results.append(
-                        ("overflow_rows", {"ok": True, "rows": op.take_overflow_rows()})
+                        (
+                            "overflow_rows",
+                            {"ok": st["misplaced_rows"] == 0, "rows": st["p2p_rows"]},
+                        )
                     )
                     results.append(("routes", case_routes(op, model, world)))
+                    # every call after warmup() used a variant it compiled
+                    results.append(
+                        (
+                            "warmup",
+                            {"ok": sorted(op._builds) == built, "builds": len(built)},
+                        )
+                    )
                 torch.cuda.synchronize()
                 comm.barrier()
             if args.case == "all":

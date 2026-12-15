@@ -43,7 +43,12 @@ has several LDS variables (scopes on) and the epilogue's table reads are known n
 Every workgroup passes a workgroup barrier between the phases, so no LDS byte is live in two phases.
 
 Arguments: the stage1 phase's are kernel arguments; GEMM2's scalars and the combine's are one int64 table
-(``G2_TAB``) read after the stage1 phase / after handoff B, so their live ranges start in their own phase.
+(``G2_TAB``) read after the stage1 phase / after handoff B, so their live ranges start in their own phase. The table
+is fixed per instance except ``c_out`` and ``c_tokens``: the call passes them in one kernel argument, ``g2_out`` =
+``out | tokens << 48``, and workgroup 0 writes them into the table after the stage1 phase; the combine reads them
+after handoff B (release / acquire). So every call can use its own output buffer and token count, in a CUDA graph too.
+The kernel is SGPR-bound: the stamps pointer is in the table and ``g2_out`` takes its argument slot, and nothing the
+stage1 phase does not use is touched before it ends (a value used there stays live across GEMM1: more spills).
 
 ``stage1_only`` (F8, measurement build: U13 and the per-phase L2 / SQ counters): the stage1 phase, handoff B and the
 lever-2 reset only -- no GEMM2, no combine (the layer's output is not produced).
@@ -88,6 +93,7 @@ G2_TAB = (
     "c_dev_comm",
     "c_nblocks",
     "c_tokens",
+    "stamp",
 )
 
 #: stamps per workgroup (int64): stage1 phase end, GEMM2 phase start, GEMM2 phase end, handoff B passed; a ``land``
@@ -278,7 +284,7 @@ def compile_fused(
         p_hist: fx.Int64, p_cursor: fx.Int64, p_bar: fx.Int64, p_wts: fx.Int64,
         p_trace: fx.Int64, p_done: fx.Int64, p_qdone: fx.Int64, p_tokens: fx.Int32,
         g2_A: fx.Tensor, g2_B_T: fx.Tensor, g2_A_scale: fx.Tensor, g2_B_scale: fx.Tensor, g2_p2p: fx.Int64,
-        g2_tab: fx.Int64, arg_hbar: fx.Int64, arg_stamp: fx.Int64,
+        g2_tab: fx.Int64, arg_hbar: fx.Int64, g2_out: fx.Int64,
     ):
     # fmt: on
         _ = COMB_KEY
@@ -301,13 +307,9 @@ def compile_fused(
                p_cursor=p_cursor, p_bar=p_bar, p_wts=p_wts, p_trace=p_trace, p_done=p_done, p_qdone=p_qdone,
                p_tokens=p_tokens)
         # stage1 -> GEMM2: this workgroup's own LDS only (GEMM2 items wait for their row tiles, lever 2)
-        st = ptr_buf_tensor(arg_stamp, fx.Int64)
         t_in = memrealtime()
         fx.barrier()
         t_out = memrealtime()
-        if tid == fx.Int32(0):
-            st[bid * fx.Int32(SW)] = t_in
-            st[bid * fx.Int32(SW) + fx.Int32(1)] = t_out
         tab = ptr_buf_tensor(g2_tab, fx.Int64)
 
         def tv(name):  # a uniform scalar of the table, loaded where its phase starts, not at the kernel entry
@@ -315,6 +317,15 @@ def compile_fused(
             lo = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v & fx.Int64(0xFFFFFFFF))))
             hi = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v >> fx.Int64(32))))
             return (fx.Int64(hi) << fx.Int64(32)) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF))
+
+        st = ptr_buf_tensor(tv("stamp"), fx.Int64)
+        if tid == fx.Int32(0):
+            st[bid * fx.Int32(SW)] = t_in
+            st[bid * fx.Int32(SW) + fx.Int32(1)] = t_out
+        # this call's output buffer and token count, for the combine after handoff B
+        if (tid == fx.Int32(0)) & (bid == fx.Int32(0)):
+            tab[fx.Int32(G2_TAB.index("c_out"))] = fx.Int64(g2_out) & fx.Int64((1 << 48) - 1)
+            tab[fx.Int32(G2_TAB.index("c_tokens"))] = fx.Int64(g2_out) >> fx.Int64(48)
 
         if const_expr(not S1_ONLY):
             _phase(k2, s2v, A=g2_A, B_T=g2_B_T, A_scale=g2_A_scale, B_scale=g2_B_scale, p2p=g2_p2p,
@@ -397,7 +408,7 @@ def compile_fused(
         p_hist: fx.Int64, p_cursor: fx.Int64, p_bar: fx.Int64, p_wts: fx.Int64,
         p_trace: fx.Int64, p_done: fx.Int64, p_qdone: fx.Int64, p_tokens: fx.Int32,
         g2_A: fx.Tensor, g2_B_T: fx.Tensor, g2_A_scale: fx.Tensor, g2_B_scale: fx.Tensor, g2_p2p: fx.Int64,
-        g2_tab: fx.Int64, arg_hbar: fx.Int64, arg_stamp: fx.Int64, stream: fx.Stream,
+        g2_tab: fx.Int64, arg_hbar: fx.Int64, g2_out: fx.Int64, stream: fx.Stream,
     ):
     # fmt: on
         fused(out, x, w, scale_w, tile_row_base, tile_input_base, expert_ids, num_valid_ids, out_scale, rowmap,
@@ -405,7 +416,7 @@ def compile_fused(
               arg_hist, arg_cursor, arg_lbar, arg_srcmap, arg_wts, arg_eids, arg_trb, arg_tib, arg_nv, arg_met,
               arg_ete, arg_sched, p_ids, p_x, p_row_tok, p_rowpos, p_cum, p_hist, p_cursor, p_bar, p_wts,
               p_trace, p_done, p_qdone, p_tokens, g2_A, g2_B_T, g2_A_scale, g2_B_scale, g2_p2p, g2_tab,
-              arg_hbar, arg_stamp,
+              arg_hbar, g2_out,
               value_attrs={"rocdl.waves_per_eu": WPE, "rocdl.flat_work_group_size": "512,512"},
               ).launch(grid=(num_cu, 1, 1), block=(512, 1, 1), stream=stream)
 

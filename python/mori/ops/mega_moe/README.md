@@ -28,13 +28,14 @@ upstream license notice.
 from mori.cco import Communicator, UniqueId
 from mori.ops.mega_moe import MegaMoeOp, preshuffle_weights
 
-vmm = MegaMoeOp.window_bytes_for(world, experts=E, topk=K, hidden=H, m_max=M) + (512 << 20)
+vmm = MegaMoeOp.vmm_bytes_for(world, experts=E, topk=K, hidden=H, m_max=M)
 with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
     layers = [preshuffle_weights(w1, w1s, w2, w2s) for (w1, w1s, w2, w2s) in experts_per_layer]
     with MegaMoeOp(comm, experts=E, topk=K, hidden=H, inter=I, m_max=M, swiglu_limit=10.0) as op:
-        op.self_test()                                       # collective; raises if the copy engines move nothing
-        for w in layers:                                     # one instance serves every layer of this shape
-            out = op(x, topk_weights, topk_ids, weights=w)   # bf16 [T, H]; aliases the op's buffer
+        op.self_test()                           # collective; raises if the copy engines move nothing
+        op.warmup(expert_weights=layers[0])      # collective; compiles every variant at load time
+        for w in layers:                         # one instance serves every layer of this shape
+            out = op(x, topk_weights, topk_ids, expert_weights=w)  # bf16 [T, H]; aliases the op's buffer
 ```
 
 - `preshuffle_weights(w1, w1_scale, w2, w2_scale)` returns a `MegaMoeWeights`
@@ -42,12 +43,20 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   `[gate | up]`. `w2`: `[E/world, H, I/2]`. Both are MX fp4 with e8m0 scales,
   one per 32 values along K. The op takes weights only as `MegaMoeWeights`, so
   tensors that were never preshuffled are refused rather than read in the wrong
-  order. The layout is aiter's `shuffle_weight_a16w4` / `shuffle_scale_a16w4`:
-  weights already shuffled for aiter's MegaMoE can be wrapped as
-  `MegaMoeWeights(w1, w1_scale, w2, w2_scale)`.
-- Weights are bound at construction (`weights=`) or passed per call
-  (`op(..., weights=w)`), so one instance (two windows, two device
-  communicators) can serve every MoE layer of a shape.
+  order. The layout is aiter's `shuffle_weight_a16w4` / `shuffle_scale_a16w4`
+  at aiter `bc55ab2cc`: wrap weights already shuffled for aiter's MegaMoE with
+  `MegaMoeWeights.from_aiter(w1, w1_scale, w2, w2_scale)`, which checks the
+  shapes.
+- Weights are bound at construction (`expert_weights=`) or passed per call
+  (`op(..., expert_weights=w)`), so one instance (two windows, two device
+  communicators) can serve every MoE layer of a shape. In a given call every
+  rank passes the same layer's weights; a mismatch is not detected and gives
+  wrong output.
+- Ids are physical expert slots: rank `r` owns experts
+  `[r * E/world, (r+1) * E/world)` and its `MegaMoeWeights` hold exactly
+  those, in order. With EPLB or redundant experts, map logical ids to physical
+  slots before the call; `experts` is the physical count (at most 64 per
+  rank).
 - `x`: bf16 `[T, H]`. `topk_weights`: fp32 `[T, K]`. `topk_ids`: int32
   `[T, K]`, global expert ids. The argument order is aiter's
   `MegaMoEV2.forward(x, wts, topk_ids)`. All on the op's device, which must be
@@ -55,8 +64,9 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
 - `topk_ids == -1` is no expert: the slot adds nothing (a token of only `-1`
   gets zeros). Ids `>= experts` are undefined. There is no
   `routed_scaling_factor`: fold it into `topk_weights`.
-- `swiglu_limit > 0` gives `silu(min(gate, L)) * clamp(up, -L, L)`, as in
-  DeepSeek-V4.
+- `swiglu_limit=L > 0` gives `silu(min(gate, L)) * clamp(up, -L, L)`, as in
+  DeepSeek-V4; `None` (the default) is plain SwiGLU. The limit is compiled into
+  the kernels, so it belongs to the instance.
 - `m_max` must be a power of two. Every rank calls the op the same number of
   times. The token count may differ per rank and between calls (0 to
   `m_max`): a rank with no tokens still calls, with `T = 0`, because the call
@@ -67,13 +77,25 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
 - Calls must not overlap: not two calls of one instance, and not calls of two
   instances on different streams (each call is a persistent grid that waits
   for the peers' grids). Two-batch overlap of two layer calls is not possible.
-- Each GEMM1 tile height (64 or 128 rows), and `inv_pipe` above 4096 tokens,
-  compiles once, at its first call. Each token count (and each `out=` buffer)
-  builds a small table once, with a host copy. Make that call once before you
-  capture a CUDA graph.
-- `take_overflow_rows()` returns the expert rows that did not fit the return
-  send buffer since the last check. Those rows take a slower path (CU stores);
-  nothing is lost.
+- A failure is fatal for the communicator. The kernel waits for its peers
+  without a time limit, so if one rank raises before its launch (a refused
+  input, an OOM) or dies, the other ranks wait in the kernel for good, and
+  nothing recovers the communicator. There is no peer-wait timeout yet.
+- Up to four kernel variants (by token count: up to 1024, 2048, 4096, and
+  above) compile at their first call. `warmup()` (collective) compiles all of
+  the ones `m_max` can reach, at load time. After it, any token count and any
+  `out=` buffer can be captured in a CUDA graph with no further call.
+- `stats(reset=True)` returns counters since the last reset, over every layer
+  the instance served, and waits for the device. `p2p_rows`: expert rows that
+  did not fit the return send buffer and took a slower path (CU stores;
+  nothing is lost). `misplaced_rows`: 0 unless the layout has a bug.
+- `vmm_bytes_for(...)` is the `per_rank_vmm` one instance needs: its two
+  windows plus its two device communicators' resources. Add the needs of every
+  other operator on the communicator.
+- The op creates two device communicators that ask for one SDMA queue per
+  peer. A communicator's queue count is fixed by the first device communicator
+  that asks for queues, so create an operator that needs more queues on the
+  same communicator before this one.
 
 ## How it works
 

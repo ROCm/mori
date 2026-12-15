@@ -124,7 +124,7 @@ with Communicator.init(world, rank, UniqueId.from_bytes(uid[0]), per_rank_vmm=vm
 | `GemmA2AOp` | `(world, n=, m_max=, quant=, max_shapes=, chunks=)` |
 | `GemmAgOp` | `(world, n=, m_max=, out_dtype=, max_chunks=)` |
 | `AgGemmOp`, `A2aGemmOp` | `(world, k=, m_max=)` |
-| `MegaMoeOp` | `(world, experts=, topk=, hidden=, m_max=, send_slack=, head_rows=)` |
+| `MegaMoeOp` | `(world, experts=, topk=, hidden=, m_max=, send_slack=)`; `vmm_bytes_for(...)` gives the whole `per_rank_vmm` |
 
 **Padding.** M has to be a multiple of a tile granule, and the same on every
 rank. `op.padded_m(m)` gives the padded count. `op.pad_rows(x, m_pad)`
@@ -145,7 +145,8 @@ guarantee rests on this ordering rule.
 same number of times, with the same M, in the same order (`MegaMoeOp`: the M
 may differ per rank). Work is issued on
 the current stream. One instance serves any M up to `m_max`, in any order,
-and compiles each M once. Warm every M before capturing a CUDA graph. Calls
+and compiles each M once. Warm every M before capturing a CUDA graph
+(`MegaMoeOp`: call `warmup()` once; then any M can be captured). Calls
 replay from a graph like fresh launches.
 
 **Cleanup.** `close()`, or leaving the `with` block, releases the window.

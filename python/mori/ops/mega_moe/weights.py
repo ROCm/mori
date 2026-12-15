@@ -76,13 +76,48 @@ def _shuffle_scale(s: torch.Tensor, experts: int, gate_up: bool) -> torch.Tensor
 
 class MegaMoeWeights(NamedTuple):
     """One MoE layer's experts on this rank, in the layout ``MegaMoeOp`` reads: what
-    :func:`preshuffle_weights` returns. The op accepts weights only in this type, so tensors that were never
-    preshuffled (same byte count, wrong order) are not taken by mistake."""
+    :func:`preshuffle_weights` returns, or :meth:`from_aiter` wraps. The op accepts weights only in this
+    type, so tensors that were never preshuffled (same byte count, wrong order) are not taken by mistake.
+    """
 
     w1: torch.Tensor
     w1_scale: torch.Tensor
     w2: torch.Tensor
     w2_scale: torch.Tensor
+
+    @classmethod
+    def from_aiter(cls, w1, w1_scale, w2, w2_scale) -> "MegaMoeWeights":
+        """Wrap weights already shuffled for aiter's MegaMoE, without shuffling them again: aiter's
+        ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4`` (the ``is_guinterleave`` path) as of aiter
+        ``bc55ab2cc``, the commit ``_vendor`` copies. Checks the shapes: ``w1`` ``[E, 2 * inter, hidden // 2]``
+        and ``w2`` ``[E, hidden, inter // 2]``, one byte per element (two fp4 values), and scales of
+        ``E * 2 * inter * hidden // 32`` and ``E * hidden * inter // 32`` bytes."""
+        if (
+            w1.dim() != 3
+            or w2.dim() != 3
+            or w1.element_size() != 1
+            or w2.element_size() != 1
+        ):
+            raise ValueError(
+                "w1 and w2 must be [E, N, K // 2] with one byte per element, "
+                f"got {tuple(w1.shape)} {w1.dtype} and {tuple(w2.shape)} {w2.dtype}"
+            )
+        E, n1, k1 = w1.shape
+        inter, hidden = n1 // 2, 2 * k1
+        if n1 % 2 or tuple(w2.shape) != (E, hidden, inter // 2):
+            raise ValueError(
+                f"w1 {tuple(w1.shape)} gives E={E}, inter={inter}, hidden={hidden}: "
+                f"w2 must be {(E, hidden, inter // 2)}, got {tuple(w2.shape)}"
+            )
+        for name, t, nbytes in (
+            ("w1_scale", w1_scale, E * n1 * hidden // 32),
+            ("w2_scale", w2_scale, E * hidden * inter // 32),
+        ):
+            if t.numel() * t.element_size() != nbytes:
+                raise ValueError(
+                    f"{name} must hold {nbytes} bytes, got {t.numel() * t.element_size()}"
+                )
+        return cls(w1, w1_scale, w2, w2_scale)
 
 
 def preshuffle_weights(w1, w1_scale, w2, w2_scale) -> MegaMoeWeights:

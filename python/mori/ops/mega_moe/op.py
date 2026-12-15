@@ -72,6 +72,9 @@ _CHUNK_TILES = 16
 #: the compact receive capacity's padding unit (aiter's ``capacity_tile_m``)
 _UNIT = 128
 _FP8_ROW_GROUP = 32
+#: per-rank VMM an instance needs besides its two windows: the two device communicators' resource windows and
+#: the rounding of every allocation to the VMM granularity (``vmm_bytes_for``)
+_VMM_EXTRA = 512 << 20
 
 
 def _sort_block_m_for(tokens: int) -> int:
@@ -245,34 +248,49 @@ class MegaMoeOp:
     call. It owns two cco windows, which cannot grow.
 
     Collective: every rank constructs it with the same shape and calls it the same number of
-    times, in the same order. Every rank needs its own token count only (it may differ per
-    rank, and may be 0). Without ``out=`` the result aliases the operator's buffer and the next
-    call overwrites it.
+    times, in the same order, with the same layer's ``expert_weights`` in a given call (a
+    mismatch gives wrong output, silently). Every rank needs its own token count only (it may
+    differ per rank, and may be 0). Without ``out=`` the result aliases the operator's buffer and
+    the next call overwrites it.
+
+    Experts: ids are physical expert slots. Rank ``r`` owns ``[r * experts / world, (r + 1) *
+    experts / world)``, and its weights hold exactly those, in order. With EPLB or redundant
+    experts, the caller maps logical ids to physical slots before the call, and ``experts`` is
+    the physical count.
 
     Concurrency: calls on one instance must not overlap, and neither may calls of two instances
     on different streams (each call is a persistent grid that waits for the peers' grids), so
     two-batch overlap of two layer calls is not possible. A kernel that waits on this one must
     not run at the same time either.
+
+    Failure: the kernel waits for its peers without a time limit. If a rank raises before its
+    launch (a refused input, an OOM) or dies, the other ranks wait in the kernel for good, and
+    nothing recovers the communicator: treat an exception from a call as fatal for the
+    communicator. There is no peer-wait timeout yet.
+
+    SDMA queues: the op creates two device communicators that ask for one SDMA queue per peer.
+    A communicator's queue count is fixed by the first device communicator that asks for
+    queues, so an op that needs more queues on the same communicator must be created first.
     """
 
     # fmt: off
     def __init__(self, comm, *, experts: int, topk: int, hidden: int, inter: int, m_max: int,
-                 weights: MegaMoeWeights | None = None, swiglu_limit: float = 0.0, send_slack: float = 4.0,
-                 head_rows: int | None = None):
+                 expert_weights: MegaMoeWeights | None = None, swiglu_limit: float | None = None,
+                 send_slack: float = 4.0, _head_rows: int | None = None):
         # fmt: on
-        """``m_max``: the most tokens a rank passes in one call, a power of two (the windows are
-        sized for it; token indices are packed with ``log2(m_max)`` bits). ``weights``: this rank's
-        experts (global ids ``rank * epr ...``) as :func:`mori.ops.mega_moe.preshuffle_weights`
+        """``m_max``: the most tokens a rank passes in one call, a power of two up to 32768 (the
+        windows are sized for it; token indices are packed with ``log2(m_max)`` bits). ``expert_weights``: this
+        rank's experts (global ids ``rank * epr ...``) as :func:`mori.ops.mega_moe.preshuffle_weights`
         returns them, bound to the instance; ``None`` binds none and every call passes its layer's
-        ``weights=``. ``swiglu_limit`` > 0 clamps the SwiGLU inputs (DeepSeek V4). ``send_slack``:
-        the return send buffer holds this many times ``m_max * topk`` rows; rows past it take a
-        slower path (CU stores into the token rank's window). ``head_rows``: rows of the first
-        dispatch put of each run (``None``: the measured default)."""
+        ``expert_weights=``. ``swiglu_limit``: ``None`` for plain SwiGLU, ``L > 0`` clamps the
+        SwiGLU inputs (DeepSeek V4); it is compiled into the kernels, so one instance serves the
+        layers of one limit. ``send_slack``: the return send buffer holds this many times
+        ``m_max * topk`` rows; rows past it take a slower path (CU stores into the token rank's
+        window). ``_head_rows`` (tuning, not API): rows of the first dispatch put of each run."""
         self._closed = True  # a failed constructor leaves close() a no-op
         self.prep = None
         self.mem = self.win = self.dev_comm = None
         self._builds: dict[tuple, _Build] = {}
-        self._tabs: dict[int, torch.Tensor] = {}
 
         world, rank = comm.nranks, comm.rank
         if not 2 <= world <= 8:
@@ -288,10 +306,14 @@ class MegaMoeOp:
             raise ValueError(f"hidden={hidden} and inter={inter} must be multiples of 256")
         if m_max < 1 or m_max & (m_max - 1):
             raise ValueError(f"m_max must be a power of two, got {m_max}")
+        if m_max > 1 << 15:
+            raise ValueError(f"m_max must be at most {1 << 15}, got {m_max}")
+        if swiglu_limit is not None and not swiglu_limit > 0:
+            raise ValueError(f"swiglu_limit must be None (no clamp) or > 0, got {swiglu_limit}")
         self.comm, self.rank, self.world_size = comm, rank, world
         self.experts, self.epr, self.topk = experts, epr, topk
         self.hidden, self.inter = hidden, inter
-        self.swiglu_limit = float(swiglu_limit)
+        self.swiglu_limit = None if swiglu_limit is None else float(swiglu_limit)
         # Token indices are packed with ``log2(max_tok)`` bits; the windows hold at least 16 rows.
         self.m_max = m_max
         self.max_tok = max(16, m_max)
@@ -299,8 +321,8 @@ class MegaMoeOp:
         self.num_cu = torch.cuda.get_device_properties(self.device).multi_processor_count
         if self.num_cu > 256:
             raise ValueError(f"at most 256 CUs, got {self.num_cu}")
-        self._weights = None if weights is None else self._bind(weights)
-        head_rows = _default_head_rows(self.max_tok) if head_rows is None else int(head_rows)
+        self._weights = None if expert_weights is None else self._bind(expert_weights)
+        head_rows = _default_head_rows(self.max_tok) if _head_rows is None else int(_head_rows)
         arena = _stage1_arena(world, self.max_tok, hidden, topk, epr, head_rows)
         if not _sbm_fits(arena, hidden, 128):
             raise ValueError(
@@ -358,7 +380,7 @@ class MegaMoeOp:
             )
             max_tiles = self.tables.nvm // MIN_SBM + 2
             self.cdone = torch.zeros((max_tiles + 1) * CDONE_STRIDE, **i32)
-            # [rows past the end of S, rows outside their closed-form run], read by take_overflow_rows
+            # [rows past the end of S, rows outside their closed-form run], read by stats()
             self.pf_counters = torch.zeros(4, **i32)
             self.combine_fin = torch.zeros(1, **i32)
             # No fanout pairs: GEMM2's pair config and the stage1 parity that selects an entry.
@@ -379,6 +401,7 @@ class MegaMoeOp:
             self.l2_state = torch.zeros(_lever2.l2_words(self.l2_bmx), **i32)
             self.hbar = torch.zeros(_fused.hbar_words(self.num_cu), **i32)
             self.stamps = torch.zeros(self.num_cu * _fused.STAMP_W, dtype=torch.int64, device=self.device)
+            self._tab = self._make_table()
             torch.cuda.synchronize()
             comm.barrier()
         except Exception:
@@ -391,17 +414,29 @@ class MegaMoeOp:
 
     @staticmethod
     def window_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
-                         send_slack: float = 4.0, head_rows: int | None = None) -> int:
-        """Bytes of the two windows the constructor allocates, for sizing the communicator's VMM
-        before the op exists (add room for the two device communicators' resource windows)."""
+                         send_slack: float = 4.0, _head_rows: int | None = None) -> int:
+        """Bytes of the two windows the constructor allocates. To size the communicator, use
+        :meth:`vmm_bytes_for`, which adds the device communicators' resources."""
         if m_max < 1 or m_max & (m_max - 1):
             raise ValueError(f"m_max must be a power of two, got {m_max}")
         max_tok = max(16, m_max)
-        head = _default_head_rows(max_tok) if head_rows is None else int(head_rows)
+        head = _default_head_rows(max_tok) if _head_rows is None else int(_head_rows)
         epr = experts // world_size
         a = _stage1_arena(world_size, max_tok, hidden, topk, epr, head)
         lay, off_comb = _stage2_layout(world_size, max_tok, topk, hidden, send_slack)
         return a.total_bytes + off_comb + lay.slot_cap * lay.row_bytes
+
+    @staticmethod
+    def vmm_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
+                      send_slack: float = 4.0, _head_rows: int | None = None) -> int:
+        """The ``per_rank_vmm`` for ``Communicator.init`` that one instance needs: its two windows
+        (:meth:`window_bytes_for`) plus its two device communicators' resource windows and the
+        rounding of each allocation to the VMM granularity. Add the needs of every other operator
+        alive on the same communicator."""
+        return MegaMoeOp.window_bytes_for(
+            world_size, experts=experts, topk=topk, hidden=hidden, m_max=m_max,
+            send_slack=send_slack, _head_rows=_head_rows,
+        ) + _VMM_EXTRA
 
     # --- builds -------------------------------------------------------------------------------
 
@@ -410,7 +445,7 @@ class MegaMoeOp:
             model_dim=self.hidden, inter_dim=self.inter, expert_offset=self.rank * self.epr,
             sort_block_m=sbm, tile_n=512, tile_k=256, num_waves=8, pipe_weights=True,
             mfma_amajor=True, swizzle_a=True, async_a_copy=True, use_tile_resource=True,
-            waves_per_eu_hint=2, b_cache_modifier=0, swiglu_limit=self.swiglu_limit,
+            waves_per_eu_hint=2, b_cache_modifier=0, swiglu_limit=self.swiglu_limit or 0.0,
             num_cu=self.num_cu, ready_first=True, device_arm=True,
             l2_state=self.l2_state.data_ptr(), l2_bmx=self.l2_bmx,
         )
@@ -428,11 +463,15 @@ class MegaMoeOp:
             None, prep=prep, fuse=fuse, collect=True, **kw,
         )
 
-    def _build(self, sbm: int, inv_pipe: bool, pad_skip: bool, x, ids, wts, w) -> _Build:
-        key = (sbm, inv_pipe, pad_skip)
+    def _key(self, tokens: int) -> tuple[int, bool, bool]:
+        """The build a call of ``tokens`` uses: (rows per GEMM1 M tile, ``inv_pipe``, ``pad_skip``)."""
+        return self._sort_block_m(tokens), _inv_pipe_for(tokens), _pad_skip_for(tokens)
+
+    def _build(self, key: tuple[int, bool, bool], x, ids, wts, w) -> _Build:
         b = self._builds.get(key)
         if b is not None:
             return b
+        sbm, inv_pipe, pad_skip = key
         kw = self._g1_kwargs(sbm)
         info1, _ = self._gemm1_args(x, ids, wts, w, kw)
         g2 = _gemm2.compile_gemm2_8wave_sdma(
@@ -451,13 +490,10 @@ class MegaMoeOp:
         b = self._builds[key] = _Build(launch, kw)
         return b
 
-    def _table(self, tokens: int, out_ptr: int) -> torch.Tensor:
+    def _make_table(self) -> torch.Tensor:
         """GEMM2's and the combine's scalars, the int64 table the kernel reads after its stage1
-        phase (``fused.G2_TAB`` order). Built once per (token count, output buffer), eagerly: a host
-        copy cannot be captured in a CUDA graph."""
-        tab = self._tabs.get((tokens, out_ptr))
-        if tab is not None:
-            return tab
+        phase (``fused.G2_TAB`` order). Built once: the kernel writes the two per-call entries
+        (``c_out``, ``c_tokens``) from its arguments."""
         t, lay = self.tables, self.layout
         vals = dict(
             c_m=(t.nvm + 255) // 256 * 256, tile_end=t.expert_tile_end.data_ptr(),
@@ -466,18 +502,17 @@ class MegaMoeOp:
             send_base=self.mem.ptr + lay.off_s, dev_comm=self.dev_comm.ptr, win=self.win.handle,
             cdone=self.cdone.data_ptr(), tile_base=self.pair_cfg.data_ptr(),
             cursor=self.parity.data_ptr(), idx_send=self.pf_counters.data_ptr(),
-            c_win=self.win.handle, c_inv=self.inv.data_ptr(), c_out=out_ptr,
+            c_win=self.win.handle, c_inv=self.inv.data_ptr(), c_out=0,
             c_comb_inp=self.mem.ptr + self.off_comb, c_fin=self.combine_fin.data_ptr(),
-            c_dev_comm=self.dev_comm.ptr, c_nblocks=self.comb_blocks, c_tokens=tokens,
+            c_dev_comm=self.dev_comm.ptr, c_nblocks=self.comb_blocks, c_tokens=0,
+            stamp=self.stamps.data_ptr(),
         )
-        tab = torch.tensor([int(vals[k]) for k in _fused.G2_TAB], dtype=torch.int64, device=self.device)
-        self._tabs[(tokens, out_ptr)] = tab
-        return tab
+        return torch.tensor([int(vals[k]) for k in _fused.G2_TAB], dtype=torch.int64, device=self.device)
 
     # --- the call -----------------------------------------------------------------------------
 
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
-                 weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
+                 expert_weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
                  stream: torch.cuda.Stream | None = None) -> torch.Tensor:
         """``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
         ``[T, topk]`` (global expert ids; ``-1`` = no expert: the slot adds nothing, a token of only
@@ -486,20 +521,22 @@ class MegaMoeOp:
         top-k weighted sum of the experts' outputs (a ``routed_scaling_factor`` must be folded into
         ``topk_weights``).
 
-        ``weights``: this call's layer (:func:`preshuffle_weights`), instead of the bound one.
-        ``out``: a caller-owned contiguous bf16 ``[T, hidden]`` to write; without it the result is
-        a view of the instance's buffer, overwritten by the next call. A new (T, ``out``) pair
-        builds a small table with a host copy: make that call before capturing a CUDA graph.
-        ``stream``: where to issue (default: the device's current stream)."""
+        ``expert_weights``: this call's layer (:func:`preshuffle_weights`), instead of the bound
+        one; every rank passes the same layer. ``out``: a caller-owned contiguous bf16
+        ``[T, hidden]`` to write; without it the result is a view of the instance's buffer,
+        overwritten by the next call. ``stream``: where to issue (default: the device's current
+        stream). The first call in a range of T compiles a kernel variant: call :meth:`warmup`
+        first, at load time and before capturing a CUDA graph. Then any T and ``out`` can be
+        captured."""
         if self.prep is None:
             raise RuntimeError("this MegaMoeOp has been closed")
         if torch.cuda.current_device() != self.device.index:
             raise RuntimeError(
                 f"the current device is cuda:{torch.cuda.current_device()}, this MegaMoeOp is on {self.device}"
             )
-        w = self._weights if weights is None else self._bind(weights)
+        w = self._weights if expert_weights is None else self._bind(expert_weights)
         if w is None:
-            raise ValueError("no weights: pass weights= here or bind them at construction")
+            raise ValueError("no weights: pass expert_weights= here or bind them at construction")
         tokens = self._check_inputs(x, topk_ids, topk_weights)
         if out is None:
             out_view = self.out[: tokens * self.hidden].view(tokens, self.hidden)
@@ -509,18 +546,16 @@ class MegaMoeOp:
             if out.device != self.device:
                 raise ValueError(f"out must be on {self.device}, got {out.device}")
             out_view = out
-        sbm, inv_pipe = self._sort_block_m(tokens), _inv_pipe_for(tokens)
-        b = self._build(sbm, inv_pipe, _pad_skip_for(tokens), x, topk_ids, topk_weights, w)
+        b = self._build(self._key(tokens), x, topk_ids, topk_weights, w)
         _, args1 = self._gemm1_args(x, topk_ids, topk_weights, w, b.g1_kwargs)
         out_ptr = self.out.data_ptr() if out is None else out.data_ptr()
         args2 = [
             self.tables.out.view(torch.uint8).view(-1), w.w2.view(-1), self.tables.out_scale,
-            w.w2_scale.view(-1), fx.Int64(self.p2p_comb.data_ptr()),
-            fx.Int64(self._table(tokens, out_ptr).data_ptr()),
+            w.w2_scale.view(-1), fx.Int64(self.p2p_comb.data_ptr()), fx.Int64(self._tab.data_ptr()),
         ]
         st = torch.cuda.current_stream(self.device) if stream is None else stream
         _run_compiled(
-            b.fused, *args1, *args2, fx.Int64(self.hbar.data_ptr()), fx.Int64(self.stamps.data_ptr()),
+            b.fused, *args1, *args2, fx.Int64(self.hbar.data_ptr()), fx.Int64(out_ptr | tokens << 48),
             fx.Stream(st.cuda_stream),
         )
         return out_view
@@ -532,16 +567,39 @@ class MegaMoeOp:
         sbm = _sort_block_m_for(tokens)
         return 128 if sbm == 64 and not self._sbm64 else sbm
 
-    def take_overflow_rows(self) -> int:
-        """Rows that went past the end of the return send buffer since the last check (they took
-        the CU-store path; nothing is dropped). Syncs the device. Raises if a row fell outside
-        the run its closed form placed it in, which would mean a wrong layout."""
-        torch.cuda.synchronize()
+    def warmup(self, *, expert_weights: MegaMoeWeights | None = None) -> None:
+        """Compile every kernel variant a call of this instance can use (up to four, by token
+        count), so that no call compiles while serving or inside a CUDA graph capture. Collective:
+        it makes one call per variant, with every id ``-1`` (nothing routed), so every rank calls it
+        at the same point. Uses ``expert_weights`` or the bound weights."""
+        if self.prep is None:
+            raise RuntimeError("this MegaMoeOp has been closed")
+        w = self._weights if expert_weights is None else self._bind(expert_weights)
+        if w is None:
+            raise ValueError("no weights: pass expert_weights= here or bind them at construction")
+        first: dict[tuple, int] = {}
+        for tokens in range(1, self.m_max + 1):
+            first.setdefault(self._key(tokens), tokens)
+        for tokens in first.values():
+            x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
+            ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
+            wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
+            self(x, wts, ids, expert_weights=w)
+        torch.cuda.synchronize(self.device)
+
+    def stats(self, reset: bool = True) -> dict[str, int]:
+        """Counters over the calls since the last reset (every layer this instance served). Waits
+        for the device.
+
+        ``p2p_rows``: expert rows that went past the end of the return send buffer and took the
+        CU-store path. Nothing is dropped; a large count means ``send_slack`` is small for the
+        routing. ``misplaced_rows``: rows outside the run their closed form placed them in. It is
+        0 unless the layout has a bug (the tests check it)."""
+        torch.cuda.synchronize(self.device)
         rows, bad = (int(v) for v in self.pf_counters[:2].tolist())
-        self.pf_counters.zero_()
-        if bad:
-            raise RuntimeError(f"rank {self.rank}: {bad} rows lie outside their closed-form run")
-        return rows
+        if reset:
+            self.pf_counters.zero_()
+        return {"p2p_rows": rows, "misplaced_rows": bad}
 
     # --- checks and lifetime --------------------------------------------------------------------
 
@@ -549,7 +607,8 @@ class MegaMoeOp:
         """``weights`` checked and viewed as the kernel's bytes."""
         if not isinstance(weights, MegaMoeWeights):
             raise TypeError(
-                f"weights must be the MegaMoeWeights preshuffle_weights returns, got {type(weights).__name__}"
+                "expert_weights must be a MegaMoeWeights (preshuffle_weights, or MegaMoeWeights.from_aiter), "
+                f"got {type(weights).__name__}"
             )
         e, h, i = self.epr, self.hidden, self.inter
         want = {
@@ -620,7 +679,6 @@ class MegaMoeOp:
             return
         self._closed = True
         self._builds.clear()
-        self._tabs.clear()
         if self.prep is not None:
             self.prep.close()
             self.prep = None
