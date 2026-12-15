@@ -37,15 +37,24 @@ import json
 import os
 import sys
 
+import flydsl.compiler as flyc
+import flydsl.expr as fx
 import torch
 import torch.distributed as dist
+from flydsl.expr import range_constexpr
+from flydsl.expr.typing import Int64
+
+import mori.cco.device.flydsl as cco
 from mori.cco import Communicator, UniqueId
+from mori.cco.device.flydsl.signals import local_store_u32, signal_ptr
 from mori.ops.gemm_ar import (
     GemmAllReduceOp,
     GemmReduceScatterOp,
     preshuffle_a_scale,
     preshuffle_b,
 )
+from mori.ops.gemm_ar.layout import MAX_WORLD
+from mori.tensor_utils import from_gpu_ptr
 
 SCALE_BK = 128
 MXFP8_BK = 32
@@ -552,6 +561,299 @@ def case_changing_data(op, rank, world, m, n, k, calls):
     _emit(rank, case="changing_data", **out)
 
 
+#: counter_wrap's shapes at TP4 mxfp8 (BLOCK_M 256, the default schedule): 8 and 3
+#: chunks, which pipe_groups=3 runs in 2 and 3 groups, and 1 chunk, which the
+#: case keeps on the default sequence.
+WRAP_MS = (8192, 3072, 1024)
+WRAP_DEFAULT_M = 1024
+WRAP_PIPE_GROUPS = 3
+#: Rounds per pass; a round calls every M twice, eagerly and by graph replay.
+WRAP_ROUNDS = 40
+#: Rounds of the pass whose pipe kicks on every poll.
+WRAP_KICK_ROUNDS = 10
+#: How far below the wrap a pass starts. A round moves the flag by 8 (one push
+#: kernel per pipelined call, two per default one) and the consumed totals by 10
+#: (the groups), so both cross it in the first half of the pass.
+WRAP_BELOW = 150
+
+
+def _u32(value: int) -> int:
+    return value & 0xFFFFFFFF
+
+
+def _as_i32(value: int) -> int:
+    """A u32 as the int32 a torch tensor holds."""
+    value = _u32(value)
+    return value - (1 << 32) if value >> 31 else value
+
+
+def _capture(call) -> torch.cuda.CUDAGraph:
+    """One call in a graph, after a warm call on a side stream (which runs)."""
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        call()
+    torch.cuda.current_stream().wait_stream(side)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    return graph
+
+
+def _sdma_signal_slots(op) -> list:
+    """This rank's u64 SDMA signal slots, one per source rank, on the queue the
+    pipe's senders post to (``rank % sdma_queues``).
+
+    They live in the device communicator's resource window, which only a kernel
+    can ask for the address of. The kernel's annotations are strings in this
+    file, and FlyDSL looks them up in the module's globals: ``Int64`` imported
+    in here instead would make both parameters i32 and cut the pointers to
+    their low 32 bits.
+    """
+    world, queue = op.world_size, op.rank % op.sdma_queues
+    addrs = torch.zeros(2 * world, device="cuda", dtype=torch.int32)
+
+    @flyc.kernel(known_block_size=[64, 1, 1])
+    def signal_slots(dev_comm: Int64, dst: Int64):
+        sdma = cco.DevComm(dev_comm).sdma()
+        if fx.thread_idx.x == 0:
+            for src in range_constexpr(world):
+                addr = fx.Uint64(sdma.signal_slot(fx.Int32(src), fx.Int32(queue)))
+                out = fx.Int64(dst) + fx.Int64(8 * src)
+                local_store_u32(signal_ptr(out), fx.Uint32(addr))
+                local_store_u32(signal_ptr(out + fx.Int64(4)), fx.Uint32(addr >> 32))
+
+    @flyc.jit
+    def run(dev_comm: Int64, dst: Int64, stream=fx.Stream(None)):
+        signal_slots(dev_comm, dst).launch(
+            grid=(1, 1, 1), block=[64, 1, 1], stream=stream
+        )
+
+    run(op.dev_comm.ptr, addrs.data_ptr())
+    torch.cuda.synchronize()
+    return [
+        from_gpu_ptr(addr, (1,), torch.int64)
+        for addr in addrs.view(torch.int64).tolist()
+    ]
+
+
+def _control(op, m: int) -> dict:
+    """The op's control region as int32 views: the counters that run on from
+    call to call, and the regions that every call must leave at zero (the tile
+    counters, the submit locks, the gather's tickets and posted counts)."""
+    cfg = op._make_cfg(m)
+    world = op.world_size
+    ctl = from_gpu_ptr(op.mem.ptr, (cfg.signal_bytes // 4,), torch.int32)
+
+    def at(off, count):
+        return ctl[off // 4 : off // 4 + count]
+
+    return dict(
+        flag=at(cfg.flag_off, 1),
+        start=at(cfg.start_off, world),
+        # Row 1 of the start array: the pipe's consumed signal totals.
+        consumed=at(cfg.start_off + MAX_WORLD * 4, world),
+        end=at(cfg.end_off, world),
+        zero=dict(
+            tile_counters=at(cfg.counter_region_off, cfg.counter_bytes // 4),
+            locks=at(cfg.lock_off, cfg.lock_bytes // 4),
+            gather_counters=at(
+                cfg.gather_counter_region_off, cfg.gather_counter_bytes // 4
+            ),
+        ),
+    )
+
+
+def _preset(ctl, slots, rank, value) -> None:
+    """Every running counter to ``value`` on every rank, between calls.
+
+    The flag and the start and end rows as if the last barrier had used
+    ``value``; the pipe's consumed totals and the signals they follow, which
+    agree between calls, both to ``value``. The counters that go back to zero
+    after every call are left there.
+    """
+    torch.cuda.synchronize()
+    dist.barrier()
+    for key in ("flag", "start", "end"):
+        ctl[key].fill_(_as_i32(value))
+    for src, slot in enumerate(slots):
+        if src != rank:
+            ctl["consumed"][src].fill_(_as_i32(value))
+            slot.fill_(value)
+    torch.cuda.synchronize()
+    dist.barrier()
+
+
+def _advance(expect, groups) -> None:
+    """One call's effect on the running counters. The default sequence runs
+    two push kernels, the drain on the start row and the gather on the end row;
+    the pipe runs one, pipe_drain on the end row, and every peer's consumed
+    total and signal move by the call's groups."""
+    expect["flag"] += 1
+    if groups:
+        expect["consumed"] += groups
+    else:
+        expect["start"] = expect["flag"]
+        expect["flag"] += 1
+    expect["end"] = expect["flag"]
+
+
+def _check_counters(ctl, slots, rank, label, expect, fails) -> None:
+    torch.cuda.synchronize()
+    dist.barrier()  # every rank's last barrier has written my rows
+    world = len(slots)
+    flag = [_u32(v) for v in ctl["flag"].tolist()]
+    if flag != [_u32(expect["flag"])]:
+        fails.append(f"{label}: flag {flag}, expected {_u32(expect['flag'])}")
+    for row in ("start", "end"):
+        got = [_u32(v) for v in ctl[row].tolist()]
+        if got != [_u32(expect[row])] * world:
+            fails.append(f"{label}: {row} row {got}, expected {_u32(expect[row])}")
+    for src, slot in enumerate(slots):
+        if src == rank:
+            continue
+        consumed = _u32(ctl["consumed"][src].item())
+        signal = slot.item()
+        if consumed != _u32(expect["consumed"]) or signal != expect["consumed"]:
+            fails.append(
+                f"{label}: from rank {src} consumed {consumed} and signal {signal}, "
+                f"expected {expect['consumed']}"
+            )
+    _check_zero(ctl, label, fails)
+
+
+def _check_zero(ctl, label, fails) -> None:
+    for name, region in ctl["zero"].items():
+        left = torch.count_nonzero(region).item()
+        if left:
+            fails.append(f"{label}: {left} {name} not back at zero")
+
+
+def case_counter_wrap(comm, rank, world, n, k):
+    """The counters that run on from call to call, started just below 2^32 and
+    then 2^31, with a few hundred calls across each wrap.
+
+    Those are the push kernels' flag and barrier rows and the pipe's consumed
+    totals with the signals the copy engine counts beside them; they are set
+    between calls, as if the op had been running that long. Everything else
+    goes back to zero after every call, which is checked, not set. One op runs
+    the pipe at 2 and 3 groups and the default sequence at one chunk (held
+    there whatever the op's rule for one chunk), eagerly and by graph replay,
+    flipping A's sign before every call so a read of the previous call's data
+    shows, and every output must equal, bit for bit, the one the fresh op
+    returned for that sign. A last pass rebuilds the pipe's reduce to kick its
+    queues on every poll that finds nothing has moved, beside the GEMM's scatter
+    and the gather posting to the same queues.
+    """
+    from mori.cco.device.flydsl.launch import PinnedLaunch
+    from mori.ops.gemm_ar.kernels_sdma import build_sdma_phases
+
+    fails, worst = [], 0.0
+    with GemmAllReduceOp(
+        comm,
+        n=n,
+        k=k,
+        m_max=max(WRAP_MS),
+        quant="mxfp8",
+        pipe_groups=WRAP_PIPE_GROUPS,
+    ) as op:
+        groups_for = op._pipe_groups_for
+        op._pipe_groups_for = lambda cfg, plan: (
+            0 if plan.m_pad == WRAP_DEFAULT_M else groups_for(cfg, plan)
+        )
+        calls, flips, outs, fresh, groups = {}, {}, {}, {}, {}
+        for m in WRAP_MS:
+            a, b, ea, eb = _mxfp8_operands(rank, m, n, k)
+            bp = preshuffle_b(b)
+            sa, sb = preshuffle_a_scale(ea), eb.t().reshape(-1).contiguous()
+
+            def call(a=a, bp=bp, sa=sa, sb=sb):
+                return op(a, bp, sa, sb)
+
+            def flip(bits=a.view(torch.uint8)):
+                bits.bitwise_xor_(0x80)
+
+            calls[m], flips[m] = call, flip
+            ref = _mxfp8_reference(world, m, n, k)
+            outs[m] = call()
+            fresh[m] = {1: outs[m].clone()}
+            flip()
+            fresh[m][-1] = call().clone()
+            flip()
+            worst = max(worst, _rel_l2(fresh[m][1], ref), _rel_l2(fresh[m][-1], -ref))
+            groups[m] = op._pipe_groups_for(op._make_cfg(m), op._row_plan(m))
+        graphs = {m: _capture(calls[m]) for m in WRAP_MS}
+        ctl, slots = _control(op, WRAP_MS[0]), _sdma_signal_slots(op)
+        _check_zero(ctl, "fresh op", fails)
+
+        sign = dict.fromkeys(WRAP_MS, 1)
+        expect = {}
+
+        def run(label, rounds, graphs):
+            bad = dict.fromkeys(WRAP_MS, 0)
+            for i in range(rounds):
+                for m in WRAP_MS:
+                    for how in ("eager", "graph"):
+                        flips[m]()
+                        sign[m] = -sign[m]
+                        if how == "eager":
+                            calls[m]()
+                        else:
+                            graphs[m].replay()
+                        _advance(expect, groups[m])
+                        torch.cuda.synchronize()
+                        if not torch.equal(outs[m], fresh[m][sign[m]]):
+                            if not bad[m]:
+                                fails.append(
+                                    f"{label}: M={m} round {i} {how} differs from "
+                                    "the fresh op's output"
+                                )
+                            bad[m] += 1
+            for m, count in bad.items():
+                if count > 1:
+                    fails.append(f"{label}: M={m} {count} calls differ in all")
+
+        for label, top in (("2^32", 1 << 32), ("2^31", 1 << 31)):
+            value = top - WRAP_BELOW
+            _preset(ctl, slots, rank, value)
+            expect.update(flag=value, start=value, end=value, consumed=value)
+            run(f"below {label}", WRAP_ROUNDS, graphs)
+            _check_counters(ctl, slots, rank, f"below {label}", expect, fails)
+
+        for m in WRAP_MS:
+            if groups[m]:
+                key = op._row_plan(m)
+                plan = op._compiled(m)
+                parts = build_sdma_phases(
+                    op._make_cfg(m),
+                    rank,
+                    queues=op.sdma_queues,
+                    pipe_groups=groups[m],
+                    pipe_kick_ticks=0,
+                )
+                op._cache[key] = plan._replace(
+                    parts=parts,
+                    tail=tuple(PinnedLaunch(parts[p]) for p in parts[op._FUSED_ORDER]),
+                )
+        kick_graphs = {}
+        for m in WRAP_MS:
+            kick_graphs[m] = _capture(calls[m])
+            _advance(expect, groups[m])  # the warm call
+        run("kick on every poll", WRAP_KICK_ROUNDS, kick_graphs)
+        _check_counters(ctl, slots, rank, "kick on every poll", expect, fails)
+
+    every = [None] * world
+    dist.all_gather_object(every, (fails, worst))
+    _emit(
+        rank,
+        case="counter_wrap",
+        rel_l2=max(w for _, w in every),
+        fails=[f"rank {r}: {f}" for r, (fs, _) in enumerate(every) for f in fs],
+        groups={str(m): g for m, g in groups.items()},
+    )
+
+
 #: Every case this worker knows, and the operands each wants, so the whole file
 #: can be served by one spawn.
 #:
@@ -613,6 +915,8 @@ def main() -> int:
     if args.case == "all":
         # The cases carry their own shapes; the command line has none.
         m_max = max(max(kw.get("m", 0), kw.get("m_large", 0)) for _, kw in ALL_CASES)
+    elif args.case == "counter_wrap":
+        m_max = max(WRAP_MS)
     else:
         m_max = max(args.m, args.m_large, args.m_small)
     vmm = 2 * GemmAllReduceOp.window_bytes_for(world, m_max=m_max, n=args.n) + (
@@ -621,6 +925,9 @@ def main() -> int:
     with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
         if args.case == "all":
             run_all(comm, rank, world, args.n, args.k)
+            return 0
+        if args.case == "counter_wrap":
+            case_counter_wrap(comm, rank, world, args.n, args.k)
             return 0
         if args.case == "close":
             case_close_is_idempotent(comm, rank, args.n, args.k, m_max)
