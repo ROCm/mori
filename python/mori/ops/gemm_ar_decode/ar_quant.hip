@@ -612,7 +612,8 @@ int arq_launch_two_stage(void* const* inputs_in, void* const* sigs_in, void* res
     sg.s[i] = reinterpret_cast<Sig*>(sigs_in[i]);
   }
   const int part = size / NG;
-  int b = (part + 64 * u - 1) / (64 * u);
+  const int step = 512 / NG * u;  // positions a block covers per step: arq_2stage_w's TG * U
+  int b = (part + step - 1) / step;
   if (b > blocks) b = blocks;
   if (b > MAXB) b = MAXB;
   hipStream_t s = reinterpret_cast<hipStream_t>(stream);
