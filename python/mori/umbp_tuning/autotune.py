@@ -32,8 +32,10 @@ counts, with no model of the store and no replay:
            bytes that second takes (what the store held, over the seconds a key stays): what a
            little more space would bring. Holding a class's keys from one idle time to the next
            takes the bytes it held (live, averaged over the window) over the time its keys stay,
-           a second, and brings the keys asked for again at that idle time (reuse_by_idle, and
-           lost_by_idle where the store counts the keys it had dropped by then). A class keeps
+           a second, and brings the keys asked for again at that idle time: its reads
+           (reuse_by_idle). A key put again after the store dropped it (lost_by_idle) was asked
+           for only in a chain pool, where it was computed again for want of it; a checkpoint is
+           written again whenever its prompt is computed again, read or not. A class keeps
            its keys up to the idle time where that adds most over CUT of the price; where no
            idle time pays, it is cut:
              - put by the caller: no longer stored (admit off)
@@ -49,6 +51,14 @@ counts, with no model of the store and no replay:
            Never a chain class (a gap in a chain loses what follows it) and never a class in
            `protect`: counts do not tell that a key of one class is needed to use a key of
            another (a resume point without which a prefix cannot be continued); the caller does.
+  short    A store that had dropped a good part of the chain keys it was asked for again is short
+           of space, and the price above says nothing of the seconds the store does not reach:
+           where keys are asked for again long after they were dropped, its last second brings
+           nothing and three times as long would bring most of them. There the classes that are
+           left are weighed whole, the ones that give back least for a byte first: a class is
+           cut for as long as the chain keys put again that the longer stay would have held
+           are more than the reads the cut classes lose. The result says how long a key stays
+           with the table, and whether the store is still too small for what is asked of it.
   counted  proposals.counted(): retain_s and demote-off for the classes its counts single out.
 
 One step a profile: the price is read under the table in force, so profile again under the new
@@ -232,37 +242,14 @@ def pressured(samples: Sequence[Mapping], tiers: Sequence[str]) -> tuple | None:
     return None
 
 
-def _demand(first: Mapping, last: Mapping, share: float) -> tuple:
-    """(seconds, asked): the idle time by which `share` of the keys that were asked for again in
-    the window had been asked, and how many were: the reuses of stored keys (reuse_by_idle) and,
-    where the store counts them, the puts of keys it had dropped (lost_by_idle). The upper edge
-    of the bucket; twice the last edge for the open one. (None, 0) where no key was."""
-    edges = list(last["state"].get("idle_bucket_upper_s") or ())
-    edges = edges + [2 * edges[-1]] if edges else []
-    counts = [0.0] * IDLE_BUCKETS
-    for sign, sample in ((-1, first), (1, last)):
-        for entry in sample["state"].get("pools", {}).values():
-            for c in entry.get("classes", {}).values():
-                for field in ("reuse_by_idle", "lost_by_idle"):
-                    for i, n in enumerate((c.get(field) or ())[:IDLE_BUCKETS]):
-                        counts[i] += sign * n
-    asked = sum(max(0.0, n) for n in counts)
-    if not asked or not edges:
-        return None, 0.0
-    got = 0.0
-    for i, n in enumerate(counts):
-        got += max(0.0, n)
-        if got >= share * asked:
-            return float(edges[min(i, len(edges) - 1)]), asked
-    return float(edges[-1]), asked
-
-
 # ----------------------------------------------------------------------------------------- tune
-def space(samples: Sequence[Mapping]) -> dict:
+def space(samples: Sequence[Mapping], chain: Sequence[str] = ()) -> dict:
     """What each class held and gave back over the samples of a window, from the states alone:
     {umbp.<pool>.<tag>: {"pool", "held" (bytes, the mean of its live bytes), "held_by_tier",
      "key_bytes" (the mean size of a key it held), "asks" (keys asked for again by idle bucket:
-     given back, and lost where the store counts them), "given" (keys given back), "arrived"
+     the ones given back, and for a class of a `chain` pool the ones put again after the store
+     had dropped them, where it counts them), "given" (keys given back), "gone" (keys put
+     again after a drop; "gone_by_idle" by idle bucket), "arrived"
      (keys declared in the class, put or re-tagged), "put" (keys put), "stays" (seconds a key
      stays, as the store reports it; None where it does not)}}. Classes that held nothing are
     left out."""
@@ -299,8 +286,15 @@ def space(samples: Sequence[Mapping]) -> dict:
                 "held": sum(held.values()),
                 "held_by_tier": held,
                 "key_bytes": sum(held.values()) / keys if keys else 0.0,
-                "asks": [a + b for a, b in zip(given, gone)],
+                # A key of a prefix chain that is put again was computed again: it was asked
+                # for.  A key of any other class is put again whenever its prompt is computed
+                # again, read or not: only its reads say it was asked for.
+                "asks": (
+                    [a + b for a, b in zip(given, gone)] if pool in chain else given
+                ),
                 "given": sum(given),
+                "gone": sum(gone),
+                "gone_by_idle": gone,
                 "arrived": d("declared") if "declared" in c else put,
                 "put": put,
                 "stays": c.get("mean_residency_s") or None,
@@ -379,7 +373,7 @@ def tune(
     pools = facts["umbp.pools"]
     by_tier = bool(facts["umbp.counts_reads_by_tier"])
     cap = {t: (capacity or {}).get(t, v.get(f"umbp.{t}.capacity_bytes")) for t in media}
-    rows = space(part)
+    rows = space(part, chain)
     held = sum(r["held"] for r in rows.values())
     given = sum(r["given"] * r["key_bytes"] for r in rows.values()) / seconds
     why = {
@@ -396,7 +390,14 @@ def tune(
         return _nothing("no key was given back in the window: no class is judged", why)
     edges = list(st.get("idle_bucket_upper_s") or ())
     edges = edges + [2 * edges[-1]] if edges else [1.0]
-    need, asked = _demand(first, last, demand)
+    # the idle time by which `demand` of the keys asked for again had been asked
+    by_idle = [sum(r["asks"][i] for r in rows.values()) for i in range(IDLE_BUCKETS)]
+    asked, need, got = sum(by_idle), None, 0.0
+    for i, n in enumerate(by_idle):
+        got += n
+        if asked and got >= demand * asked:
+            need = float(edges[min(i, len(edges) - 1)])
+            break
     put = sum(
         v.get(f"umbp.{pool}.{t}.admitted_bytes_per_s") or 0.0
         for pool, tags in pools.items()
@@ -456,9 +457,29 @@ def tune(
             f"or less; the store ({whole / 1e9:.0f} GB) takes {put / 1e6:.0f} MB/s and lasts "
             f"{lasts:.0f} s"
         )
+
+    def whole(c, r):
+        """(values, how, bytes freed): the class is cut whole."""
+        if r["put"] >= r["arrived"] / 2:
+            return {f"{c}.admit": False}, "it is no longer stored", r["held"]
+        return (
+            {f"{c}.demote": False, f"{c}.weight": rules.W_MAX},
+            "its keys are re-tagged into it, so it leaves the top tier first and is not "
+            "written below",
+            r["held"] - r["held_by_tier"].get(media[0], 0.0) / rules.W_MAX,
+        )
+
+    def said(c, r, back):
+        return (
+            f"{c} held {r['held'] / 1e9:.1f} GB ({r['held'] / held:.0%} of what the store held) "
+            f"and gave back {r['given'] * r['key_bytes'] / 1e9:.1f} GB in the window"
+            + (f", a byte once in {1 / back:.0f} s" if back else "")
+        )
+
     found = (
-        []
-    )  # (what the class gives back for a byte, class, its values, a sentence, bytes freed)
+        {}
+    )  # class -> what the class gives back for a byte, its values, a sentence, bytes freed
+    judged_classes = {}  # class -> what it gives back for a byte held (1/s)
     for c, r in rows.items():
         stays = r["stays"] or lasts
         back = r["given"] * r["key_bytes"] / seconds / r["held"]
@@ -473,6 +494,7 @@ def tune(
         )
         if judged:
             hold, net = _hold(r, cut * price, seconds, edges, stays, counts_lost)
+            judged_classes[c] = back
         why["classes"][c] = {
             "held_gb": r["held"] / 1e9,
             "held_share": r["held"] / held,
@@ -483,23 +505,10 @@ def tune(
         }
         if not judged or hold >= stays:
             continue
-        what = (
-            f"{c} held {r['held'] / 1e9:.1f} GB ({r['held'] / held:.0%} of what the store held) "
-            f"and gave back {r['given'] * r['key_bytes'] / 1e9:.1f} GB in the window"
-            + (f", a byte once in {1 / back:.0f} s" if back else "")
-        )
+        what = said(c, r, back)
         if hold == 0:
-            if r["put"] >= r["arrived"] / 2:
-                vals = {f"{c}.admit": False}
-                what += ": no idle time pays for its space, it is no longer stored"
-                freed = r["held"]
-            else:
-                vals = {f"{c}.demote": False, f"{c}.weight": rules.W_MAX}
-                what += (
-                    ": no idle time pays for its space; its keys are re-tagged into it, so it "
-                    "leaves the top tier first and is not written below"
-                )
-                freed = r["held"] - r["held_by_tier"].get(media[0], 0.0) / rules.W_MAX
+            vals, how, freed = whole(c, r)
+            what += f": no idle time pays for its space, {how}"
         elif len(media) > 1 and turn and hold <= turn:
             # a key of weight w leaves a tier at 1/w of the idle time the others leave it at
             weight = min(rules.W_MAX, float(2 ** math.floor(math.log2(turn / hold))))
@@ -523,23 +532,95 @@ def tune(
             freed = r["held"] * (1 - hold / stays)
         else:
             continue
-        found.append((back, c, vals, what, freed))
+        found[c] = {
+            "back": back,
+            "vals": vals,
+            "what": what,
+            "freed": freed,
+            "whole": hold == 0,
+        }
+
+    # A store that had dropped a good part of the chain keys it was asked for again is short of
+    # space, and the price above, what its LAST second brings, says nothing of the seconds it
+    # does not reach: where keys are asked for again long after the store has dropped them, one
+    # more second brings nothing and three times as long brings most of them. There the classes
+    # are weighed whole against the chain keys their space would have kept: the ones that give
+    # back least for a byte first, for as long as the chain keys put again that a longer stay
+    # would have held are more than the reads the cut classes lose.
+    links = [r for r in rows.values() if r["pool"] in chain]
+    chain_asked = sum(r["given"] + r["gone"] for r in links)
+    lost_share = (
+        sum(r["gone"] for r in links) / chain_asked
+        if counts_lost and chain_asked
+        else None
+    )
+    why.update(lost_share=lost_share)
+    if lost_share is not None and lost_share >= proposals.LOSING:
+
+        def regained(to_s):
+            """Bytes a second of chain keys put again after a drop that had been idle no
+            longer than `to_s`: the ones a store whose keys stayed that long would have had.
+            A bucket's are taken as spread evenly over the part of it past `life` (the ones
+            idle less were still there)."""
+            total, lo = 0.0, 0.0
+            for i, hi in enumerate(edges):
+                start = max(lo, life)
+                if hi > start and to_s > start:
+                    part = (min(hi, to_s) - start) / (hi - start)
+                    total += part * sum(
+                        r["gone_by_idle"][i] * r["key_bytes"] for r in links
+                    )
+                lo = hi
+            return total / seconds
+
+        def stay(freed):
+            return life * held / (held - freed)
+
+        freed = sum(f["freed"] for f in found.values())
+        rest = sorted(
+            (c for c in judged_classes if not found.get(c, {}).get("whole")),
+            key=lambda c: judged_classes[c],
+        )
+        best, reads = (0.0, 0, freed), 0.0
+        base = regained(stay(freed)) if freed < held else 0.0
+        for k, c in enumerate(rest, 1):
+            freed += whole(c, rows[c])[2] - found.get(c, {}).get("freed", 0.0)
+            reads += rows[c]["given"] * rows[c]["key_bytes"] / seconds
+            if freed >= held:
+                break
+            net = regained(stay(freed)) - base - reads
+            if net > best[0]:
+                best = (net, k, freed)
+        for c in rest[: best[1]]:
+            vals, how, freed = whole(c, rows[c])
+            found[c] = {
+                "back": judged_classes[c],
+                "vals": vals,
+                "what": said(c, rows[c], judged_classes[c])
+                + ": the store is short of space, and the chain keys this space would have "
+                f"kept are more than its reads; {how}",
+                "freed": freed,
+                "whole": True,
+            }
+        if best[1]:
+            why.update(short_cut=rest[: best[1]], short_net_bytes_per_s=best[0])
+
     # a pool must keep a class that reaches the lower tier (rules.structural): of the classes
     # cut, the one that gives back most keeps its rule until the table can be written
-    found.sort(key=lambda x: x[0])
+    cuts = sorted(found.items(), key=lambda x: x[1]["back"])
     values: dict = {}
-    while found:
-        values = {k: x for f in found for k, x in f[2].items()}
+    while cuts:
+        values = {k: x for _, f in cuts for k, x in f["vals"].items()}
         if not rules.structural(
             {**p, **values}, pools, chain, media, facts["umbp.watermarks"]
         ):
             break
-        found.pop()
+        cuts.pop()
         values = {}
-    freed = sum(f[4] for f in found)
-    text += [f[3] for f in found]
-    if found:
-        why.update(cut=[f[1] for f in found], freed_share=freed / held)
+    freed = sum(f["freed"] for _, f in cuts)
+    text += [f["what"] for _, f in cuts]
+    if cuts:
+        why.update(cut=[c for c, _ in cuts], freed_share=freed / held)
         text.append(
             f"the table gives up {freed / 1e9:.0f} GB of the {held / 1e9:.0f} GB held: the "
             f"rest has about {held / (held - freed):.1f} times the space"
@@ -551,20 +632,30 @@ def tune(
             f"every class that is judged brings at least {cut:.0%} of that price for as long "
             "as its keys stay: no class is cut"
         )
-    # A store that had dropped a good part of the keys it was asked for again is short of space;
-    # where the classes that can be cut hold less than that, no table makes up for it.
-    given_keys = sum(r["given"] for r in rows.values())
-    lost_share = 1 - given_keys / asked if counts_lost and asked else None
-    why.update(lost_share=lost_share)
     if lost_share is not None and lost_share >= proposals.LOSING:
+        # with what the table gives up a key stays longer: the chain keys asked for again that
+        # had been idle longer still are the ones no table of these classes keeps
+        after = life * held / (held - freed) if freed < held else float("inf")
+        still, lo = 0.0, 0.0
+        for i, hi in enumerate(edges):
+            start = max(lo, life)
+            if hi > start:
+                part = max(0.0, (hi - max(start, after)) / (hi - start))
+                still += part * sum(r["gone_by_idle"][i] for r in links)
+            else:  # dropped sooner than a key stays: no longer stay brings these back
+                still += sum(r["gone_by_idle"][i] for r in links)
+            lo = hi
+        beyond = still / chain_asked
+        why.update(stays_after_s=after, lost_share_after=beyond)
         text.append(
-            f"{lost_share:.0%} of the keys asked for again had been dropped by then (a key "
-            f"stays {life:.0f} s)"
+            f"{lost_share:.0%} of the chain keys asked for again had been dropped by then (a "
+            f"key stays {life:.0f} s); with what the table gives up a key stays about "
+            f"{after:.0f} s"
             + (
-                f"; the table gives up {freed / held:.0%} of the space, less than that: the "
-                "store is too small for what is asked of it, and a larger store or fewer "
-                "sessions is what is missing"
-                if freed / held < lost_share
+                f", and {beyond:.0%} of them had been idle longer than that: the store is too "
+                "small for what is asked of it, and a larger store or fewer sessions is what "
+                "is missing"
+                if beyond >= proposals.LOSING
                 else ""
             )
         )
@@ -580,7 +671,7 @@ def tune(
         by_tier,
     )
     if more:
-        cut_classes = {f[1] for f in found}
+        cut_classes = {c for c, _ in cuts}
         extra = {
             k: x
             for k, x in more[0]["values"].items()

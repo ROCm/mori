@@ -131,11 +131,12 @@ do not say what a rule would save. It uses no model of the store and no replay:
 |---|---|---|
 | The price of space | what the last second the store holds a key brings (bytes asked for again at that idle time, a second of idle time: `reuse_by_idle`, `lost_by_idle`, times the key size) over the bytes that second takes (`live`, averaged over the window, over the seconds a key stays) | - |
 | What holding a class longer takes | the bytes it held over the seconds its keys stay (`mean_residency_s`), for each second of idle time | - |
-| What it brings | the keys asked for again at that idle time (`reuse_by_idle`, and `lost_by_idle` where the store counts the keys it had dropped) | - |
+| What it brings | the keys asked for again at that idle time: the class's reads (`reuse_by_idle`); for a chain class also the keys put again after the store dropped them (`lost_by_idle`), which a checkpoint class is whether it is read or not | - |
 | No idle time brings half the price | a class put by the caller | `admit: false` |
 | | a class its keys are re-tagged into | `demote: false`, `weight: 16` |
 | It pays only while fresh | within the top tier's turnover | `demote: false`, `weight` = turnover over that idle time |
 | | longer, but less than its keys stay | `retain_s` |
+| A short store (a tenth or more of the chain keys asked for again had been dropped) | the classes left, weighed whole, least given back for a byte first: cut while the chain keys put again (`lost_by_idle`) that the longer stay would have held are more than the reads the cut classes lose | `admit: false` (or `demote: false`, `weight: 16`) |
 | Counted | `proposals.counted()` on the table with those classes changed | `retain_s`, `demote: false` |
 
 A class is judged by the space it holds, not by the bytes put to it: a class whose keys leave
@@ -155,8 +156,11 @@ a prefix is continued from). The price is read under the table in force, so one 
 one step: profile again under the new table and tune again. The result carries
 every count it used (`why`, and `text` in sentences).
 
-On an older store whose state has no `lost_by_idle`, a class whose keys are asked for again only
-after the store has dropped them looks idle; protect it, or profile on a store that counts them.
+A class whose keys are read only after longer than the store keeps them looks idle (a key put
+again says it was needed only in a chain): protect it. An older store whose state has no
+`lost_by_idle` cannot tell that it is short of space, and gets the first rule alone. Where the
+store stays too small with the table, the result says so (`why.lost_share_after`): no table of
+these classes makes up for the space.
 
 ## Limits it brings
 
