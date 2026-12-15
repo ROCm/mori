@@ -32,10 +32,11 @@ Per rank, two launches per call:
    - M <= 102: a Lamport two-shot on an 11-bit wire;
    - M >= 103: a two-stage pull whose all-gather goes over a 12-bit wire.
 
-The wires are narrower than BF16, so ``y`` is not the BF16 all-reduce's bits. Measured
-on DeepSeek-V4.1-Flash ``wo_b`` (N=5120, K=2048 per rank), the mean relative error of
-``y`` against fp32 math was 0.00242, against 0.00223 with a BF16 wire and aiter's gate
-of 0.003. Every rank decodes the same bytes, so every rank returns the same ``y``.
+The wires are narrower than BF16, so ``y`` is not the BF16 all-reduce's bits. With
+Gaussian operands at DeepSeek-V4.1-Flash ``wo_b``'s shape (N=5120, K=2048 per rank), the
+mean relative error of ``y`` against fp32 math was 0.00242, against 0.00223 with a BF16
+wire and aiter's gate of 0.003; real ``wo_b`` activations are not yet checked. Every
+rank decodes the same bytes, so every rank returns the same ``y``.
 ``y_fp8`` and ``y_scale`` are aiter's ``dynamic_mxfp8_quant`` of that ``y``, bit for bit.
 
 The peers' buffers are hipMalloc memory exchanged by IPC handles, as aiter's custom
