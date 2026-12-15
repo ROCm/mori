@@ -284,14 +284,16 @@ struct KeyClasses {
   std::vector<uint32_t> tags;
   // One 64-bit name per key, or none: kept with the key and given back by
   // ListPoolObjects.  UMBP never reads it.  Labels that do not fit the batch
-  // are ignored.  Not carried by a put the master routes to another node.
+  // (another count than its keys) are ignored whole, as BatchSetKeyClass
+  // ignores them.  Not carried by a put the master routes to another node.
   std::vector<uint64_t> labels;
 
   bool Any() const { return !pool.empty(); }
   // Whether the tags fit a put of `keys` keys.
   bool Fits(size_t keys) const { return pool.empty() || tags.size() == 1 || tags.size() == keys; }
   uint32_t TagAt(size_t i) const { return tags.size() == 1 ? tags[0] : tags[i]; }
-  uint64_t LabelAt(size_t i) const { return i < labels.size() ? labels[i] : 0; }
+  // Key `i`'s label in a put of `keys` keys; 0 when the labels do not fit it.
+  uint64_t LabelAt(size_t i, size_t keys) const { return labels.size() == keys ? labels[i] : 0; }
 };
 
 /// What a process that keeps a faster cache of its own above this node's store

@@ -105,8 +105,9 @@ message BatchKeysRequest {
 message PutClasses {
   string pool = 1;
   repeated uint32 tags = 2;
-  // One 64-bit name per key, or none (see KeyClassRequest.labels).
-  repeated uint64 labels = 3;
+  // One 64-bit name per key, or none (see KeyClassRequest.labels).  fixed64 as
+  // there: a label is a hash, and as a varint most would take ten bytes.
+  repeated fixed64 labels = 3;
 }
 
 message KeyClassRequest {

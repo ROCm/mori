@@ -666,6 +666,8 @@ void PoolRules::ListObjects(uint64_t cursor, uint64_t epoch, size_t max_objects,
   page->now_unix_s =
       std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
   const int64_t now = clock_();
+  // 0 asks for the default, as the standalone server takes it: a slice's worth.
+  if (max_objects == 0) max_objects = batch.size();
   max_objects = std::min(max_objects, batch.size());
   while (cursor < buckets && listed < max_objects) {
     // A bucket is taken whole (the cursor counts buckets), so room is left for one.

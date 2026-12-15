@@ -2549,6 +2549,15 @@ TEST(PeerPoolLocalEviction, AWatermarkOffloadTierFollowsTheReplacedWatermarks) {
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   EXPECT_EQ(registry.Get("hot")->OwnedKeyCount(), 6u);
   EXPECT_EQ(registry.Get("cold")->OwnedKeyCount(), 0u) << "offload still ran at the policy's 0.4";
+
+  // Lowered again, with no put after it: the tier is over the new pair now and moves down
+  // to it at once, not when the next commit happens to look.
+  ASSERT_TRUE(pool.SetEvictionWatermarks(TierType::DRAM, 0.4, 0.2));
+  for (int i = 0; i < 200 && registry.Get("cold")->OwnedKeyCount() < 4; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_GE(registry.Get("cold")->OwnedKeyCount(), 4u) << "an idle node kept the old level";
+  EXPECT_LE(registry.Get("hot")->OwnedKeyCount(), 2u);
 }
 
 // ---- Pool rules: the four management decisions follow the key's class ----

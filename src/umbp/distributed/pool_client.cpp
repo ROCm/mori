@@ -2550,8 +2550,8 @@ const std::string* RulePoolOf(const KeyClasses* classes) {
 uint32_t RuleTagOf(const KeyClasses* classes, size_t i) {
   return classes != nullptr && classes->Any() ? classes->TagAt(i) : 0;
 }
-uint64_t RuleLabelOf(const KeyClasses* classes, size_t i) {
-  return classes != nullptr && classes->Any() ? classes->LabelAt(i) : 0;
+uint64_t RuleLabelOf(const KeyClasses* classes, size_t i, size_t keys) {
+  return classes != nullptr && classes->Any() ? classes->LabelAt(i, keys) : 0;
 }
 
 }  // namespace
@@ -2665,7 +2665,7 @@ PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
                                               .route = route,
                                               .rule_pool = rule_pool,
                                               .rule_tag = RuleTagOf(classes, i),
-                                              .rule_label = RuleLabelOf(classes, i)});
+                                              .rule_label = RuleLabelOf(classes, i, keys.size())});
       continue;
     }
     // No tier filter: every medium a peer advertises publishes registered
@@ -2681,7 +2681,7 @@ PoolClient::BatchPutPlan PoolClient::PartitionBatchPutTargets(
         .numa_hint = numa_hints != nullptr && i < numa_hints->size() ? (*numa_hints)[i] : -1,
         .rule_pool = rule_pool,
         .rule_tag = RuleTagOf(classes, i),
-        .rule_label = RuleLabelOf(classes, i)});
+        .rule_label = RuleLabelOf(classes, i, keys.size())});
   }
   return plan;
 }
@@ -4555,7 +4555,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
     local_writes.push_back({original, &keys[original], object_sizes[original],
                             MakeWriteRanges(srcs[original], sizes[original], dst_offsets[original]),
                             route.tier, route.logical_tier, rule_pool, RuleTagOf(classes, original),
-                            RuleLabelOf(classes, original)});
+                            RuleLabelOf(classes, original, n)});
   }
   // One transfer for every locally-routed key in the batch, not one per key.
   if (dbg != nullptr) {
@@ -4614,7 +4614,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
                        .ranges = &direct_ranges[k],
                        .rule_pool = rule_pool,
                        .rule_tag = RuleTagOf(classes, original),
-                       .rule_label = RuleLabelOf(classes, original)});
+                       .rule_label = RuleLabelOf(classes, original, n)});
     }
     if (!plan.remote_groups.empty()) {
       PhaseTimer remote_timer(dbg ? &dbg->remote : nullptr);
@@ -4775,7 +4775,7 @@ std::vector<bool> PoolClient::BatchPutRanges(const std::vector<std::string>& key
       sub_originals.push_back(original);
       if (rule_pool != nullptr) {
         sub_classes.tags.push_back(RuleTagOf(classes, original));
-        sub_classes.labels.push_back(RuleLabelOf(classes, original));
+        sub_classes.labels.push_back(RuleLabelOf(classes, original, n));
       }
     }
 

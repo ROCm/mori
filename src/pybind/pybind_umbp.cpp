@@ -359,14 +359,16 @@ void RegisterMoriUmbp(py::module_& m) {
       // Python metadata providers reacquire it through pybind11/functional.h.
       // The puts take the keys' class (doc/pool-rules.md) as `pool` and `tags`:
       // one tag per key, or a single tag for all.  Left out, the keys have none.
-      // `labels`: one 64-bit name per key or none, given back by list_pool_objects().
+      // `labels` (`label` of the single put): one 64-bit name per key or none, given
+      // back by list_pool_objects().
       .def(
           "put_from_ptr",
           [](IUMBPClient& client, const std::string& key, uintptr_t src, size_t size,
-             const std::string& pool,
-             uint32_t tag) { return client.Put(key, src, size, KeyClasses{pool, {tag}}); },
+             const std::string& pool, uint32_t tag, uint64_t label) {
+            return client.Put(key, src, size, KeyClasses{pool, {tag}, {label}});
+          },
           py::arg("key"), py::arg("src"), py::arg("size"), py::arg("pool") = std::string(),
-          py::arg("tag") = 0, py::call_guard<py::gil_scoped_release>())
+          py::arg("tag") = 0, py::arg("label") = 0, py::call_guard<py::gil_scoped_release>())
       .def("get_into_ptr", &IUMBPClient::Get, py::arg("key"), py::arg("dst"), py::arg("size"),
            py::call_guard<py::gil_scoped_release>())
       .def("exists", &IUMBPClient::Exists, py::arg("key"), py::call_guard<py::gil_scoped_release>())
