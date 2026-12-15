@@ -463,10 +463,10 @@ pytest tests/python/cco/test_gemm_a2a_op.py   # GemmA2AOp on 8 ranks
 
 `test_gemm_a2a_op.py` needs 8 GPUs and FlyDSL, and skips without them. It runs
 `self_test()`; both modes in each quantisation at two M values, eager and
-through a CUDA graph; on the fused path, even chunks with the `acq_rel`
-counter, the boundary schedule and a `chunks=` above 16; the receive-reuse
-race (with `war_credit=False` as the negative control); and the constructor's
-refusals.
+through a CUDA graph (bf16 with a ragged shard and a partial row tile); on the
+fused path, even chunks with the `acq_rel` counter, the boundary schedule, a
+`chunks=` above 16 and bf16 in several chunks; the receive-reuse race (with
+`war_credit=False` as the negative control); and the constructor's refusals.
 Each runs through `tests/python/cco/gemm_a2a_op_worker.py` under
 `torch.distributed.run`. CI runs both files from `/tmp` with absolute paths, so
 the installed `mori` is tested.
@@ -476,7 +476,7 @@ not `GemmA2AOp`, and not all its defaults are the operator's: `--chunks`
 defaults to 1 and `--schedule` to `rotated`. Pass
 `--chunk-rule waves --schedule auto` for the operator's fused defaults, or
 `--chunks` with the count you want. `--block-m 0` (the default) applies the
-operator's tile rule.
+operator's fp8 tile rule; in bf16 pass `--block-m 256`, the operator's tile.
 `--mode` is `gemm-only`, `gemm-staging`, `split-sdma`, `split-rccl`,
 `fused-sdma` or `gemm-to-window`; other flags include `--quant`,
 `--chunk-plan`, `--ctr-order`, `--timing {sync,b2b,stream}`, `--timeline PATH`
