@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (b1d7b8aa) documentation</title>
+  <title>UMBP Runtime-Tunable Environment Variables &mdash; MORI development (4c90a0ef) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=f26e415e"></script>
+      <script src="_static/documentation_options.js?v=b6ebbf9d"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -98,6 +98,7 @@
 </ul>
 </li>
 <li class="toctree-l2"><a class="reference internal" href="#pre-existing-unrelated-knobs">Pre-existing / unrelated knobs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#fused-paged-gather">Fused paged gather</a></li>
 <li class="toctree-l2"><a class="reference internal" href="#testing">Testing</a></li>
 </ul>
 </li>
@@ -874,6 +875,31 @@ with what else is in flight.</p>
 owned by MORI-IO (<code class="docutils literal notranslate"><span class="pre">src/io/rdma/common.cpp</span></code>).</p>
 </section>
 <hr class="docutils" />
+<section id="fused-paged-gather">
+<h2>Fused paged gather<a class="headerlink" href="#fused-paged-gather" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">UMBP_FUSED_PAGED_GATHER=1</span></code> enables a local DRAM-to-GPU restore path that
+passes resolved pages and requested ranges directly to a HIP kernel. The
+kernel computes page fragments while copying, bypassing CPU transfer-item
+and transfer-plan construction. Only the page window from the first to the
+last requested byte of each object is translated and uploaded; range offsets
+are rebased onto that window. Gaps between requested ranges remain in the
+window. Default: off; cached on first ranged restore.
+For standalone mode set it on the UMBP server, not just the Python client.</p>
+<p>The kernel requires one DRAM backend, a common page size, complete local
+hits, registered destinations on one GPU, and kernel-addressable host pages.
+Helpers must be off (<code class="docutils literal notranslate"><span class="pre">UMBP_HBM_RESTORE_SCHEDULER=off</span></code>). Objects with a page
+that cannot be addressed by the kernel (for example, across host-registration
+pieces) use the existing path; eligible objects in the batch still use fused
+gather. Other unsupported batches use the existing path. An execution failure
+is reported as a failed restore, not retried as an unsupported batch. CPU
+validation, object resolution, and source-page lifetime holds remain in place
+through kernel completion.
+When both fused gather and <code class="docutils literal notranslate"><span class="pre">UMBP_HBM_COPY_HSA</span></code> are enabled, eligible restores
+use fused gather first and are not counted in the HBM copy-engine path statistics.</p>
+<p>If stream synchronization fails, the failed stream is discarded and the same
+process-wide failure latch used by the existing gather kernel is set. Subsequent
+restores skip both gather kernels and use the existing copy fallback.</p>
+</section>
 <section id="testing">
 <h2>Testing<a class="headerlink" href="#testing" title="Link to this heading"></a></h2>
 <ul class="simple">
