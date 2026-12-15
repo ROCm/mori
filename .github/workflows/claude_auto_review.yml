@@ -205,8 +205,9 @@ jobs:
                 did not introduce.
               A 2b finding keeps the level /code-review gave it (its `pre_existing` is
               `pre-existing` here). /review-mori-pr gives no levels, so level each 2a
-              finding by these definitions. A finding merged from both takes the higher
-              level; `important` is the highest, then `pre-existing`, then `nit`.
+              finding by these definitions; the exception is a UMBP mechanism finding,
+              which states its own level: keep it. A finding merged from both takes the
+              higher level; `important` is the highest, then `pre-existing`, then `nit`.
             - When /code-review reports a finding as plausible or unverified, say so in
               the first sentence after the level line.
 
