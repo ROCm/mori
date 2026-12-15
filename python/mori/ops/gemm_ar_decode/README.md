@@ -93,6 +93,21 @@ relative error was:
 
 The tests below check every plan against fp32 math.
 
+**NaN and Inf.** The wires have no code for NaN or Inf, and the encoders clamp what they
+get, so the op does not carry them through as aiter's BF16 chain does:
+- **A NaN** in any rank's GEMM output comes out finite, on every path.
+- **A single ±Inf** stays ±Inf, but it sets the shared exponent of the values encoded with
+  it, and they round to zero:
+  - the one-shot drops that rank's share of the other 7 values of its 8-value pack;
+  - the two-shot zeroes the other 7 values of the pack;
+  - the two-stage zeroes the other 31 values of the 32-group.
+- **A +Inf and a −Inf** at the same position on two ranks never give NaN. They give a
+  finite value, except in the two-shot when one of them is on the rank that reduces that
+  position: that rank's own term skips the wire, so the result is its infinity.
+
+These only arise once something upstream has overflowed, but a NaN check after the op does
+not see a NaN from before it.
+
 ## Measured
 
 DeepSeek-V4.1-Flash `wo_b` at TP4: N=5120, K=2048 per rank. The setup:

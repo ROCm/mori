@@ -39,6 +39,14 @@ wire and aiter's gate of 0.003; real ``wo_b`` activations are not yet checked. E
 rank decodes the same bytes, so every rank returns the same ``y``.
 ``y_fp8`` and ``y_scale`` are aiter's ``dynamic_mxfp8_quant`` of that ``y``, bit for bit.
 
+The wires have no code for NaN or Inf, so unlike aiter's BF16 chain the op does not carry
+them through. A NaN in any rank's GEMM output comes out finite. A single ±Inf stays
+±Inf, but the values encoded with it round to zero: the one-shot drops that rank's share
+of the other 7 values of its 8-value pack, the two-shot zeroes those 7 values, and the
+two-stage zeroes the other 31 values of its 32-group. A +Inf and a -Inf at the same
+position on two ranks never give NaN: they give a finite value, or in the two-shot, when
+one of them is on the rank that reduces that position, that rank's infinity.
+
 The peers' buffers are hipMalloc memory exchanged by IPC handles, as aiter's custom
 all-reduce does; nothing here uses a cco window. See README.md for the measurements.
 """
