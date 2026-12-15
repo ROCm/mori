@@ -165,6 +165,8 @@ def catalog(
                           the policy file's, by state.facts(start=), on a store whose state
                           lists none: without it the top tier's eviction cannot be told)
     umbp.fault            the store reports SSD IO faults                    (state.facts)
+    umbp.counts_refusals  the state counts refused puts                      (state.facts)
+    umbp.rule_defaults    pool -> its table's default rule                   (state.facts)
     umbp.acts_from        the hit share under which no knob acts (ACTS_FROM)
     umbp.refused          fields of REFUSED this deployment sets
     umbp.ssd_write_budget_tb_per_day
@@ -180,6 +182,9 @@ def catalog(
         "umbp.watermarks", {}
     )
     top = tiers[0] if tiers else ""
+    # whether the state counts refused puts (state.facts tells; taken as yes where it is not
+    # said): without, there is neither the refused share of a class nor a limit on it
+    counts_refusals = bool(facts.get("umbp.counts_refusals", True))
     fates = ("admitted", "declined", "refused")  # a put is one of the three
     written = {
         f"umbp.{p}.{t}": [f"umbp.{p}.{t}.{f}_bytes_per_s" for f in fates]
@@ -351,15 +356,21 @@ def catalog(
             rate("promoted_per_s", "promoted"),
             rate("lost_per_s", "lost"),
             # over every put, not the stored ones: a class whose puts all fail has stored none
-            m(
-                f"{c}.refused_share",
-                "z",
-                "ratio",
-                STATE,
-                f"{r}.refused_demotable",
-                den=f"{r}.puts",
-                unit="ratio",
-                better="low",
+            *(
+                [
+                    m(
+                        f"{c}.refused_share",
+                        "z",
+                        "ratio",
+                        STATE,
+                        f"{r}.refused_demotable",
+                        den=f"{r}.puts",
+                        unit="ratio",
+                        better="low",
+                    )
+                ]
+                if counts_refusals
+                else []
             ),
             m(
                 f"{c}.residency_s",
@@ -399,14 +410,17 @@ def catalog(
             )
 
         def stay(v) -> str:
-            """retain_s acts below the class's residency in the top tier."""
+            """retain_s cannot act on a class whose keys leave the store younger than its first
+            step. The figure is the store's mean residency, from the put to the drop with the
+            lower tiers in it, so this rules a class out and does not say that a step acts: its
+            keys may leave the top tier younger than they leave the store."""
             res = v.get(f"{c}.residency_s")
             if res is None:
-                return "the class's residency in the top tier is unknown"
+                return "the class's residency in the store is unknown"
             return (
                 ""
                 if RETAIN[0] < res
-                else "no step is below the class's residency in the top tier"
+                else "no step is below the class's residency in the store"
             )
 
         def k(fld, kind, active, effect, confirm, settle, revert, doc, **kw):
@@ -622,9 +636,21 @@ def catalog(
     no_admit = bool(facts.get("umbp.dense_no_admit"))
     least_s = float(facts.get("umbp.dense_s") or _proposals.DENSE_S)
 
+    rule_defaults = facts.get("umbp.rule_defaults") or {}
+
     def hints(v, seconds, p) -> list:
         return _proposals.proposals(
-            v, seconds, p, pools, chain, tiers, validate, protect, no_admit, least_s
+            v,
+            seconds,
+            p,
+            pools,
+            chain,
+            tiers,
+            validate,
+            protect,
+            no_admit,
+            least_s,
+            rule_defaults,
         )
 
     # a refused put of a class that may demote means there was no room for it; past the tolerance
@@ -640,6 +666,7 @@ def catalog(
         )
         for p, tags in pools.items()
         for t in tags
+        if counts_refusals  # else the limit's metric would never be there
     ]
     budget = facts.get("umbp.ssd_write_budget_tb_per_day")
     if budget:  # directions that write more to SSD; a lower watermark does too

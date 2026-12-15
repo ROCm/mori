@@ -19,8 +19,8 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""mori.umbp_tuning: the catalogue, the state helpers, the write helpers, the proposals and the
-control script. Pure Python: none of these tests needs the native module or a store."""
+"""mori.umbp_tuning: the catalogue, the state helpers, the write helpers and the proposals.
+Pure Python: none of these tests needs the native module or a store."""
 
 import subprocess
 import sys
@@ -463,14 +463,105 @@ def test_a_negative_density_ranks_as_its_size_and_adds_the_way_back():
     p = {rules.HINTS_DENSITY: 0.3, rules.HINTS_DENSE_ONLY: True, **moved}
     plus = [h["values"] for h in cat.hints(v, 900.0, p)]
     minus = [h["values"] for h in cat.hints(v, 900.0, {**p, rules.HINTS_DENSITY: -0.3})]
-    back = {"umbp.state.1.weight": 1.0, "umbp.state.12.retain_s": 0}
+    # the way back is to the pool's own default (the fixture's state table has weight 2), not
+    # to the built-in one
+    back = {"umbp.state.1.weight": 2, "umbp.state.12.retain_s": 0}
     assert back not in plus
     assert minus == plus + [
         back
     ]  # the same rankings, and the pool back to its defaults
+    # a class that only has the pool's default has not moved: nothing to put back
+    only = {rules.HINTS_DENSITY: -0.3, rules.HINTS_DENSE_ONLY: True}
+    at_default = [
+        h["values"] for h in cat.hints(v, 900.0, {**only, "umbp.state.12.weight": 2})
+    ]
+    assert {"umbp.state.12.weight": 1.0} not in at_default
+    assert {"umbp.state.12.weight": 2} not in at_default
+    # a caller that gives no defaults gets the built-in ones, as before
+    bare = catalog.catalog(
+        {k: x for k, x in facts.items() if k != "umbp.rule_defaults"}
+    )
+    assert {"umbp.state.1.weight": 1.0, "umbp.state.12.retain_s": 0} in [
+        h["values"] for h in bare.hints(v, 900.0, {**p, rules.HINTS_DENSITY: -0.3})
+    ]
     guarded = catalog.catalog({**facts, "umbp.dense_protect": ("umbp.state.1",)})
     found = [
         h["values"] for h in guarded.hints(v, 900.0, {**p, rules.HINTS_DENSITY: -0.3})
     ]
     assert {"umbp.state.12.retain_s": 0} in found  # the protected class keeps its rule
     assert not any(name.startswith("umbp.state.1.") for h in found for name in h)
+
+
+def test_few_costs_a_few_thousand_terms_whatever_the_counts():
+    import math
+    import time
+
+    def whole(k, n):  # the sum over every term from 0
+        lam = rules_unread() * n
+        return sum(
+            math.exp(i * math.log(lam) - lam - math.lgamma(i + 1))
+            for i in range(math.floor(k + 1e-6) + 1)
+        )
+
+    def rules_unread():
+        return proposals.UNREAD
+
+    for k, n in [
+        (0, 1),
+        (3, 100),
+        (30, 1000),
+        (399, 10000),
+        (400, 10000),
+        (450, 10000),
+        (1000, 10000),
+        (3800, 100000),
+        (4100, 100000),
+        (0, 20000),
+    ]:
+        assert proposals.few(k, n) == pytest.approx(whole(k, n), rel=1e-9, abs=1e-12)
+    began = time.perf_counter()
+    assert proposals.few(900_000, 900_000) == 1.0  # 900 s of 1,000 reads a second
+    assert proposals.few(35_000, 900_000) == pytest.approx(
+        whole(35_000, 900_000), abs=1e-9
+    )
+    assert proposals.few(9_000_000, 9_000_000) == 1.0
+    assert time.perf_counter() - began < 1.0
+
+
+def test_a_shape_parameter_is_no_rule_field():
+    st = a_state()
+    cat = catalog.catalog(state.facts(st))
+    name = f"{cat.shapes[0].name}.{cat.shapes[0].params[0].name.rsplit('.', 1)[-1]}"
+    assert writes.rule_name(name) is None
+    assert writes.rule_name("umbp.state.12.retain_s") == ("state", "12", "retain_s")
+    with pytest.raises(ValueError, match="not a rule field"):
+        writes.by_pool({name: 0.5, "umbp.state.12.retain_s": 64})
+    with pytest.raises(ValueError, match="not rule fields"):
+        writes.table_write(st, name.split(".")[1], {name: 0.5}, "t")
+    with pytest.raises(ValueError, match="not a rule field"):
+        writes.by_pool({"umbp.state.12.color": 1})
+    assert writes.by_pool({"umbp.watermarks.DRAM.low": 0.8}) == {}
+
+
+def test_a_store_that_counts_no_refusals_has_no_limit_on_them():
+    full = state.facts(a_state())
+    assert full["umbp.counts_refusals"] is True
+    cat = catalog.catalog(full)
+    assert "umbp_no_refused.state.12" in {x.name for x in cat.limits}
+    assert "umbp.state.12.refused_share" in {m.name for m in cat.metrics}
+    facts = state.facts(plain_state())
+    assert facts["umbp.counts_refusals"] is False
+    cat = catalog.catalog(facts)
+    assert not any(x.name.startswith("umbp_no_refused") for x in cat.limits)
+    names = {m.name for m in cat.metrics}
+    assert not any(n.endswith(".refused_share") for n in names)
+    assert all(
+        x.metric in names for x in cat.limits
+    )  # no limit on a metric that is not there
+    # facts that do not say (a caller's own): taken as counting them, as before
+    assert any(
+        x.name.startswith("umbp_no_refused")
+        for x in catalog.catalog(
+            {k: v for k, v in facts.items() if k != "umbp.counts_refusals"}
+        ).limits
+    )
