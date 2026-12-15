@@ -42,15 +42,28 @@ def idle(**at):
     return out
 
 
+KEY = 10**7  # the size of every key of the profiles below
+
+
 def sample(t, classes, used=(9.5, 28.0), cap=(10.0, 30.0), tables=None, lost=True):
     """One sample of a profile at second t. classes: (pool, tag) -> (GB put so far, keys put,
-    reuse_by_idle, lost_by_idle, keys read from the SSD). used / cap: GB of DRAM and of the SSD.
+    reuse_by_idle, lost_by_idle, keys read from the SSD, GB held[, keys re-tagged into it]).
+    A quarter of what a class holds is in DRAM. used / cap: GB of DRAM and of the SSD.
     """
     pools = {}
-    for (pool, tag), (put_gb, keys, reuse, gone, below) in classes.items():
+    for (pool, tag), (
+        put_gb,
+        keys,
+        reuse,
+        gone,
+        below,
+        held_gb,
+        *more,
+    ) in classes.items():
         c = {
             "admitted": keys,
             "admitted_bytes": int(put_gb * GB),
+            "declared": keys + (more[0] if more else 0),
             "declined": 0,
             "declined_bytes": 0,
             "refused": 0,
@@ -59,7 +72,14 @@ def sample(t, classes, used=(9.5, 28.0), cap=(10.0, 30.0), tables=None, lost=Tru
             "demoted_bytes": int(put_gb * GB),
             "reuse_by_idle": reuse,
             "reads_by_tier": {"DRAM": sum(reuse) - below, "SSD": below},
-            "live": {"DRAM": {"keys": 1, "bytes": 1}, "SSD": {"keys": 1, "bytes": 1}},
+            "mean_residency_s": 400.0,
+            "live": {
+                tier: {
+                    "keys": int(share * held_gb * GB / KEY),
+                    "bytes": int(share * held_gb * GB),
+                }
+                for tier, share in (("DRAM", 0.25), ("SSD", 0.75))
+            },
         }
         if lost:
             c.update(lost=sum(gone), lost_by_idle=gone)
@@ -86,41 +106,58 @@ def sample(t, classes, used=(9.5, 28.0), cap=(10.0, 30.0), tables=None, lost=Tru
     }
 
 
-def a_profile(**kw):
-    """1,000 s of a store of 10 + 30 GB that takes 100 MB/s, so it lasts 400 s, while the keys
-    that are asked for again are asked after up to 1,024 s:
-      kv.0      10 GB, 500 reuses    a chain class
-      state.1   10 GB, 400 reuses    earns most
-      state.20  30 GB,   0 reuses
-      state.30  50 GB,  10 reuses"""
+def profile(last, **kw):
+    """1,000 s of a store: `last` as sample() reads it; the first sample holds the same and has
+    counted nothing yet."""
     zero = idle()
     first = {
-        ("kv", 0): (0, 0, zero, zero, 0),
-        ("state", 1): (0, 0, zero, zero, 0),
-        ("state", 20): (0, 0, zero, zero, 0),
-        ("state", 30): (0, 0, zero, zero, 0),
-    }
-    last = {
-        ("kv", 0): (10, 1000, idle(s512=500), idle(s1024=300), 100),
-        ("state", 1): (10, 1000, idle(s512=400), idle(s1024=100), 100),
-        ("state", 20): (30, 3000, zero, zero, 0),
-        ("state", 30): (50, 5000, idle(s512=10), zero, 5),
+        c: (0, 0, zero, zero, 0, x[5], *([0] * len(x[6:]))) for c, x in last.items()
     }
     return [sample(0, first, **kw), sample(1000, last, **kw)]
 
 
-def test_the_classes_that_earn_least_are_shed_until_the_store_lasts():
+def a_profile(**kw):
+    """1,000 s of a store of 10 + 30 GB that takes 100 MB/s, so a key stays 400 s; keys of
+    10 MB. It held 40 GB and gave back 9.1 GB of keys asked for again, all idle 256 to 512 s.
+      kv.0      held 20 GB, 500 keys given back    a chain class
+      state.1   held  5 GB, 400 keys given back    half of the bytes put (its keys leave early)
+      state.20  held 10 GB,   0
+      state.30  held  5 GB,  10"""
+    zero = idle()
+    return profile(
+        {
+            ("kv", 0): (10, 1000, idle(s512=500), idle(s1024=300), 100, 20),
+            ("state", 1): (50, 5000, idle(s512=400), idle(s1024=100), 100, 5),
+            ("state", 20): (30, 3000, zero, zero, 0, 10),
+            ("state", 30): (10, 1000, idle(s512=10), zero, 5, 5),
+        },
+        **kw,
+    )
+
+
+def test_a_class_whose_space_gives_nothing_back_is_no_longer_stored():
     got = autotune.tune(a_profile())
     assert got["values"] == {
         "umbp.state.20.admit": False,
         "umbp.state.30.admit": False,
     }
     why = got["why"]
+    assert why["held_bytes"] == pytest.approx(40 * GB)
+    assert why["given_bytes_per_s"] == pytest.approx(9.1e6)
+    assert 1 / why["average_per_s"] == pytest.approx(40e9 / 9.1e6)
+    # a key stays 400 s (40 GB at 100 MB/s): the keys asked for again after 256 to 512 s are
+    # what the last of those seconds brings, 9.1 MB/s over 256 s, for 100 MB of space
+    assert why["life_s"] == pytest.approx(400.0)
+    assert why["price_per_s"] == pytest.approx(9.1e6 / 256 / 1e8)
     assert why["demand_idle_s"] == 1024 and why["asked_again"] == 1310
     assert why["store_lasts_s"] == pytest.approx(400.0)
-    assert why["shed"] == ["umbp.state.20", "umbp.state.30"]
-    assert why["shed_share"] == pytest.approx(0.8)
-    assert why["store_lasts_after_s"] == pytest.approx(2000.0)
+    assert why["cut"] == ["umbp.state.20", "umbp.state.30"]
+    assert why["freed_share"] == pytest.approx(15 / 40)
+    # state.1 puts half of the bytes and holds an eighth of the store: it pays for what it holds
+    one = why["classes"]["umbp.state.1"]
+    assert one["held_share"] == pytest.approx(0.125) and one["hold_s"] == 512
+    assert why["classes"]["umbp.state.30"]["hold_s"] == 0
+    assert why["classes"]["umbp.kv.0"]["hold_s"] is None  # a chain class is not judged
     # the table is the pool's whole table, ready for `mori umbp apply`
     table = got["tables"]["state"]
     assert table["policy"] == "autotune"
@@ -133,62 +170,124 @@ def test_the_classes_that_earn_least_are_shed_until_the_store_lasts():
     assert ops == [{"pool": "state", "table": table}]
 
 
-def test_only_as_much_is_shed_as_the_store_is_short_of():
-    """Keys asked for again within 512 s need the store to last 512 s: 22 GB of the 100 too many,
-    and the class that earns nothing covers them. The one that earns a little stays."""
-    prof = a_profile()
-    for c in prof[1]["state"]["pools"].values():
-        for x in c["classes"].values():
-            x["reuse_by_idle"] = idle(
-                s512=sum(x["reuse_by_idle"]) + sum(x["lost_by_idle"])
-            )
-            x["lost_by_idle"], x["lost"] = idle(), 0
-    got = autotune.tune(prof)
-    assert got["values"] == {"umbp.state.20.admit": False}
-    assert got["why"]["store_lasts_after_s"] == pytest.approx(40 / 0.07)
-
-
-def test_a_chain_class_and_a_class_that_earns_more_than_the_store_stay():
-    """Where what earns least is the chain pool, nothing is shed: a gap in a chain loses what
-    follows it. The table says the store stays too small."""
+def test_keys_retagged_into_a_class_that_gives_nothing_back_leave_first():
+    """state.9 takes no put: keys of state.1 are re-tagged into it. Declining it would decline
+    nothing; it is taken out of the top tier first and not written below."""
     zero = idle()
-    first = {("kv", 0): (0, 0, zero, zero, 0), ("state", 1): (0, 0, zero, zero, 0)}
-    last = {
-        ("kv", 0): (90, 9000, idle(s1024=90), zero, 0),
-        ("state", 1): (10, 1000, idle(s1024=400), zero, 0),
+    got = autotune.tune(
+        profile(
+            {
+                ("kv", 0): (50, 5000, idle(s512=500), zero, 100, 20),
+                ("state", 1): (50, 5000, idle(s512=400), zero, 100, 5),
+                ("state", 9): (0, 0, zero, zero, 0, 15, 4000),
+            }
+        )
+    )
+    assert got["values"] == {
+        "umbp.state.9.demote": False,
+        "umbp.state.9.weight": rules.W_MAX,
     }
-    got = autotune.tune([sample(0, first), sample(1000, last)])
-    assert got["values"] == {} and got["tables"] == {}
-    assert any("a larger store" in line for line in got["text"])
+    assert got["tables"]["state"]["rules"]["9"] == {
+        "weight": 16.0,
+        "demote": False,
+        "admit": True,
+        "retain_s": 0,
+        "promote": "tier",
+    }
 
 
-def test_a_store_that_does_not_evict_or_lasts_long_enough_keeps_its_table():
+def test_a_class_that_pays_only_while_fresh_is_held_that_long():
+    """state.5 is asked for again within 16 s and never later: the top tier turns over in 100 s
+    (10 GB at 100 MB/s), so it is not written below and leaves that tier 4 times as soon
+    (100 / 16, the power of two below). state.6 is asked for within 256 s and its keys stay
+    400 s: it is dropped, not written below, once it has been idle 256 s."""
+    zero = idle()
+    got = autotune.tune(
+        profile(
+            {
+                ("kv", 0): (40, 4000, idle(s512=500), zero, 100, 20),
+                ("state", 1): (20, 2000, idle(s512=400), zero, 100, 5),
+                ("state", 5): (20, 2000, idle(s16=300), zero, 0, 8),
+                ("state", 6): (20, 2000, idle(s256=300), zero, 0, 7),
+            }
+        )
+    )
+    assert got["values"] == {
+        "umbp.state.5.demote": False,
+        "umbp.state.5.weight": 4.0,
+        "umbp.state.6.retain_s": 256,
+    }
+    assert got["why"]["classes"]["umbp.state.5"]["hold_s"] == 16
+    assert got["why"]["classes"]["umbp.state.6"]["hold_s"] == 256
+
+
+def test_a_chain_class_a_protected_class_and_a_small_class_keep_their_rule():
+    """Nothing is given back by the chain class, by state.20 or by state.40: a gap in a chain
+    loses what follows it, the caller protects state.20, and state.40 holds 0.1 GB of 45.
+    """
+    zero = idle()
+    prof = profile(
+        {
+            ("kv", 0): (40, 4000, zero, zero, 0, 20),
+            ("state", 1): (20, 2000, idle(s512=400), zero, 100, 5),
+            ("state", 20): (30, 3000, zero, zero, 0, 10),
+            ("state", 30): (10, 1000, zero, zero, 0, 10),
+            ("state", 40): (1, 100, zero, zero, 0, 0.1),
+        }
+    )
+    got = autotune.tune(prof, protect=("umbp.state.20",))
+    assert got["values"] == {"umbp.state.30.admit": False}
+    assert autotune.tune(prof, chain=("kv", "state"))["values"] == {}
+
+
+def test_a_pool_keeps_a_class_that_reaches_the_lower_tier():
+    """Neither class of the pool pays for its space: the one that gives back more keeps its
+    rule, or the pool's table could not be written (rules.structural)."""
+    zero = idle()
+    got = autotune.tune(
+        profile(
+            {
+                ("kv", 0): (10, 1000, idle(s512=900), zero, 0, 10),
+                ("state", 20): (40, 4000, zero, zero, 0, 15),
+                ("state", 30): (50, 5000, idle(s512=10), zero, 0, 15),
+            }
+        )
+    )
+    assert got["values"] == {"umbp.state.20.admit": False}
+
+
+def test_a_store_that_does_not_evict_or_whose_classes_all_pay_keeps_its_table():
     idle_store = a_profile(used=(4.0, 0.0))
     got = autotune.tune(idle_store)
     assert got["values"] == {} and "never at its eviction watermark" in got["text"][0]
-    roomy = autotune.tune(a_profile(cap=(100.0, 3000.0), used=(95.0, 2800.0)))
-    assert roomy["values"] == {}
-    assert any("lasts long enough" in line for line in roomy["text"])
+    zero = idle()
+    even = autotune.tune(
+        profile(
+            {
+                ("kv", 0): (50, 5000, idle(s512=500), zero, 100, 20),
+                ("state", 1): (50, 5000, idle(s512=400), zero, 100, 20),
+            }
+        )
+    )
+    assert even["values"] == {}
+    assert any("no class is cut" in line for line in even["text"])
     assert autotune.tune(a_profile()[:1])["values"] == {}
 
 
-def test_a_protected_class_keeps_its_rule_and_a_pool_keeps_a_way_down():
-    got = autotune.tune(a_profile(), protect=("umbp.state.20",))
-    assert got["values"] == {"umbp.state.30.admit": False}
-    # every class of the pool earns less than the chain pool: the last one that can still reach
-    # the lower tier is not shed, or the pool could not be written (rules.structural)
+def test_keys_asked_for_after_the_store_dropped_them_count_for_their_class():
+    """state.40's keys are all asked for again after 512 to 1,024 s, when the store (it lasts
+    400 s) has dropped them: with the store's count of them the class pays for its space; an
+    older state does not count them, and its space looks idle."""
     zero = idle()
-    first = {
-        (p, t): (0, 0, zero, zero, 0)
-        for p, t in (("kv", 0), ("state", 20), ("state", 30))
-    }
     last = {
-        ("kv", 0): (10, 1000, idle(s1024=900), zero, 0),
-        ("state", 20): (40, 4000, zero, zero, 0),
-        ("state", 30): (50, 5000, idle(s1024=10), zero, 0),
+        ("kv", 0): (50, 5000, idle(s512=500), zero, 100, 20),
+        ("state", 1): (30, 3000, idle(s512=400), zero, 100, 10),
+        ("state", 40): (20, 2000, zero, idle(s1024=600), 0, 10),
     }
-    got = autotune.tune([sample(0, first), sample(1000, last)])
-    assert got["values"] == {"umbp.state.20.admit": False}
+    assert autotune.tune(profile(last))["values"] == {}
+    assert autotune.tune(profile(last, lost=False))["values"] == {
+        "umbp.state.40.admit": False
+    }
 
 
 def test_a_window_reads_rates_last_values_and_series_with_more_labels():
@@ -196,7 +295,7 @@ def test_a_window_reads_rates_last_values_and_series_with_more_labels():
     facts = state.facts(prof[-1]["state"])
     v, seconds = autotune.window(catalog.catalog(facts), prof[0], prof[-1])
     assert seconds == 1000.0
-    assert v["umbp.state.30.admitted_bytes_per_s"] == pytest.approx(50e6)
+    assert v["umbp.state.30.admitted_bytes_per_s"] == pytest.approx(10e6)
     assert v["umbp.kv.0.reuse_by_idle_per_s.9"] == pytest.approx(0.5)
     assert (
         v["umbp.DRAM.capacity_bytes"] == 10 * GB
@@ -209,12 +308,17 @@ def test_a_window_reads_rates_last_values_and_series_with_more_labels():
     assert v["umbp.state.30.admitted_bytes_per_s"] is None
 
 
-def test_a_store_that_does_not_count_lost_keys_is_tuned_on_its_reuses():
+def test_a_store_that_does_not_count_lost_keys_reports_the_idle_time_of_its_reuses():
     """An older state has no lost_by_idle: the idle time is of the reuses alone (the keys it kept
     long enough to give back), which reads the store's own lifetime at the most."""
     got = autotune.tune(a_profile(lost=False))
     assert got["why"]["demand_idle_s"] == 512 and got["why"]["asked_again"] == 910
-    assert got["values"] == {"umbp.state.20.admit": False}
+    # it has seen no key idle longer than its keys stay: the 9.1 MB/s are of 256 to 400 s
+    assert got["why"]["price_per_s"] == pytest.approx(9.1e6 / 144 / 1e8)
+    assert got["values"] == {
+        "umbp.state.20.admit": False,
+        "umbp.state.30.admit": False,
+    }
 
 
 def test_a_profile_is_recorded_and_read_back(tmp_path):
@@ -272,9 +376,9 @@ def test_two_profiles_are_compared():
     after[1]["state"]["pools"]["kv"]["classes"]["0"]["reuse_by_idle"] = idle(s1024=1500)
     got = autotune.compare(before, after)
     assert got["before"]["store_lasts_s"] == pytest.approx(400.0)
-    assert got["after"]["store_lasts_s"] == pytest.approx(2000.0)
+    assert got["after"]["store_lasts_s"] == pytest.approx(40 / 0.06)
     assert got["ratio"]["reuses_per_s"] == pytest.approx(1900 / 910)
-    assert got["ratio"]["stored_bytes_per_s"] == pytest.approx(0.2)
+    assert got["ratio"]["stored_bytes_per_s"] == pytest.approx(0.6)
 
 
 def test_the_command_line_tunes_a_profile_without_a_store(tmp_path, capsys):
@@ -285,4 +389,8 @@ def test_the_command_line_tunes_a_profile_without_a_store(tmp_path, capsys):
     ops = [json.loads(line) for line in out.out.splitlines()]
     assert [op["pool"] for op in ops] == ["state"]
     assert ops[0]["table"]["rules"]["30"]["admit"] is False
-    assert "umbp.state.30 is no longer stored" in out.err
+    assert "umbp.state.30 held 5.0 GB" in out.err and "no longer stored" in out.err
+    # a protected class keeps its rule
+    umbp_entry.main(["tune", "--profile", str(path), "--protect", "umbp.state.30"])
+    ops = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert "30" not in ops[0]["table"]["rules"] and "20" in ops[0]["table"]["rules"]

@@ -26,21 +26,33 @@ rule state (get_pool_rules_state) and its metrics page (`mori umbp profile`). tu
 part of it in which the top tier was evicting, and works out one table from the store's own
 counts, with no model of the store and no replay:
 
-  shed     A key is worth storing where it is asked for again before the store has turned over.
-           How long a key has to last is the idle time by which DEMAND of the keys that were asked
-           for again had been asked (reuse_by_idle, and lost_by_idle where the store counts the
-           keys it had dropped by then). How long the store lasts is its capacity, all tiers,
-           over the bytes put to it a second. Where it lasts less, the classes whose bytes earn
-           least (reuses over bytes put: proposals.ranking) are no longer stored, lowest first,
-           until what is still put lasts long enough. Never a chain class (a gap in a chain loses
-           what follows it), and never a class that earns more a byte than the store does on
-           average: where those are all that is left the store is too small, and the table says
-           how long it will last.
+  space    The store's space is what is short, so a class is judged by what the space it holds
+           brings. The price of space is what the last second the store holds a key brings (the
+           bytes of the keys asked for again at that idle time, a second of idle time) over the
+           bytes that second takes (what the store held, over the seconds a key stays): what a
+           little more space would bring. Holding a class's keys from one idle time to the next
+           takes the bytes it held (live, averaged over the window) over the time its keys stay,
+           a second, and brings the keys asked for again at that idle time (reuse_by_idle, and
+           lost_by_idle where the store counts the keys it had dropped by then). A class keeps
+           its keys up to the idle time where that adds most over CUT of the price; where no
+           idle time pays, it is cut:
+             - put by the caller: no longer stored (admit off)
+             - re-tagged into the class: first out of the top tier and not written below
+               (weight at its maximum, demote off)
+           and a class that pays only while it is fresh is dropped from then on instead of being
+           written below (retain_s), or, where it pays within the top tier's turnover, not
+           written below and taken out of that tier sooner (demote off and a weight).
+           Bytes put are no measure of it: a class whose keys leave early (re-tagged, replaced)
+           holds little for what it puts, and one that is never asked for again holds space
+           whatever it puts. Nor is the store's average: keys read again within a second raise
+           it and say nothing of what a second of holding is worth.
+           Never a chain class (a gap in a chain loses what follows it) and never a class in
+           `protect`: counts do not tell that a key of one class is needed to use a key of
+           another (a resume point without which a prefix cannot be continued); the caller does.
   counted  proposals.counted(): retain_s and demote-off for the classes its counts single out.
 
-Weights are left alone: under the table to improve on the counts say what a class earns, not what
-would be lost from the top tier under the new table. Profile again under the new table and tune
-again for the next step; compare() says what the store did under each.
+One step a profile: the price is read under the table in force, so profile again under the new
+table and tune again for the next step; compare() says what the store did under each.
 
 The result names every count it rests on (`why`), so a table is never written blindly.
 """
@@ -48,6 +60,7 @@ The result names every count it rests on (`why`), so a table is never written bl
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from typing import Callable, Iterable, Mapping, Sequence
@@ -56,8 +69,16 @@ from . import catalog as _catalog
 from . import proposals, rules, state, writes
 from .rules import IDLE_BUCKETS
 
-# The share of the times a key was asked for again that the store should last for.
+# The share of the times a key was asked for again that the store should last for (reported).
 DEMAND = 0.9
+# The share of the price of space a second of holding a class has to bring for the class to be
+# held that second: under 1, since the price is read under the table in force and from one
+# bucket of idle times, and a class near it is no finding.
+CUT = 0.5
+# A class is not judged on fewer keys than this in the window, nor where it held less than
+# SMALL of what the store held (there is nothing to gain from it).
+FEW = 20
+SMALL = 0.005
 POLICY = "autotune"
 _SERIES = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"')
 
@@ -237,6 +258,82 @@ def _demand(first: Mapping, last: Mapping, share: float) -> tuple:
 
 
 # ----------------------------------------------------------------------------------------- tune
+def space(samples: Sequence[Mapping]) -> dict:
+    """What each class held and gave back over the samples of a window, from the states alone:
+    {umbp.<pool>.<tag>: {"pool", "held" (bytes, the mean of its live bytes), "held_by_tier",
+     "key_bytes" (the mean size of a key it held), "asks" (keys asked for again by idle bucket:
+     given back, and lost where the store counts them), "given" (keys given back), "arrived"
+     (keys declared in the class, put or re-tagged), "put" (keys put), "stays" (seconds a key
+     stays, as the store reports it; None where it does not)}}. Classes that held nothing are
+    left out."""
+    first, last = samples[0]["state"], samples[-1]["state"]
+    out = {}
+    for pool, entry in last.get("pools", {}).items():
+        for tag, c in entry.get("classes", {}).items():
+            was = first.get("pools", {}).get(pool, {}).get("classes", {}).get(tag, {})
+            held, keys = {}, 0.0
+            for s in samples:
+                live = (
+                    s["state"].get("pools", {}).get(pool, {}).get("classes", {})
+                ).get(tag, {}).get("live") or {}
+                for tier, x in live.items():
+                    held[tier] = held.get(tier, 0.0) + x.get("bytes", 0) / len(samples)
+                    keys += x.get("keys", 0) / len(samples)
+            if not sum(held.values()) > 0:
+                continue
+
+            def d(field, c=c, was=was):
+                return max(0.0, (c.get(field) or 0) - (was.get(field) or 0))
+
+            def by_idle(field, c=c, was=was):
+                a, b = was.get(field) or (), c.get(field) or ()
+                return [
+                    max(0.0, (b[i] if i < len(b) else 0) - (a[i] if i < len(a) else 0))
+                    for i in range(IDLE_BUCKETS)
+                ]
+
+            given, gone = by_idle("reuse_by_idle"), by_idle("lost_by_idle")
+            put = d("admitted")
+            out[f"umbp.{pool}.{tag}"] = {
+                "pool": pool,
+                "held": sum(held.values()),
+                "held_by_tier": held,
+                "key_bytes": sum(held.values()) / keys if keys else 0.0,
+                "asks": [a + b for a, b in zip(given, gone)],
+                "given": sum(given),
+                "arrived": d("declared") if "declared" in c else put,
+                "put": put,
+                "stays": c.get("mean_residency_s") or None,
+            }
+    return out
+
+
+def _hold(
+    row: Mapping,
+    price: float,
+    seconds: float,
+    edges: Sequence[float],
+    stays: float,
+    counts_lost: bool,
+):
+    """(idle seconds, net): the idle time up to which holding the class's keys adds most over
+    `price` (bytes asked for again a second for each byte held), and what it adds there (bytes
+    a second); (0, 0) where no idle time adds anything. Holding from one bucket edge to the next
+    takes held / stays bytes for each second between them. A store that does not count the keys
+    it had dropped has seen no key idle longer than its keys stay: the bucket that time falls in
+    is charged up to there, and the ones after it bring nothing and cost nothing."""
+    per_s = row["held"] / stays
+    best, net, lo = (0.0, 0.0), 0.0, 0.0
+    for i, asked in enumerate(row["asks"]):
+        hi = float(edges[min(i, len(edges) - 1)])
+        to = hi if counts_lost else min(hi, max(stays, lo))
+        net += asked * row["key_bytes"] / seconds - price * per_s * (to - lo)
+        lo = hi
+        if net > best[1]:
+            best = (hi, net)
+    return best
+
+
 def tune(
     samples: Sequence[Mapping],
     chain: Sequence[str] = ("kv",),
@@ -245,18 +342,21 @@ def tune(
     protect: Sequence[str] = (),
     capacity: Mapping[str, float] | None = None,
     policy: str = POLICY,
+    cut: float = CUT,
 ) -> dict:
     """The table the profile `samples` speaks for (the module's head), as
     {"values": {umbp.<pool>.<tag>.<field>: value}, "tables": {pool: the table to write, whole},
      "why": the counts it rests on, "text": the same in sentences}.
     `values` is empty where the profile gives no reason to change the table in force: `text` says
-    why (the store was not evicting, no key was asked for again, the store lasts long enough).
+    why (the store was not evicting, nothing was given back, every class pays for its space).
 
-    chain     pools whose classes hold the blocks of prefix chains: never shed
+    chain     pools whose classes hold the blocks of prefix chains: never cut
     tiers     the deployment's media, top first, where the caller knows them (state.facts)
-    demand    the share of the keys asked for again that the store should last for
-    protect   classes (`umbp.<pool>.<tag>`) that keep their rule whatever they earn
+    demand    the share of the keys asked for again whose idle time is reported
+    protect   classes (`umbp.<pool>.<tag>`) that keep their rule whatever they give back: the
+              ones a key of another class cannot be used without
     capacity  tier -> bytes, for a profile without the metrics page
+    cut       the share of the price of space a second of holding a class has to bring
     """
     if len(samples) < 2:
         return _nothing("the profile has fewer than two samples")
@@ -272,102 +372,187 @@ def tune(
             "evicted, so the counts do not say what a rule would save"
         )
     first, last = span
+    part = samples[next(i for i, s in enumerate(samples) if s is first) :]
     cat = _catalog.catalog(facts)
     p, _ = state.read(st, chain)
     v, seconds = window(cat, first, last)
     pools = facts["umbp.pools"]
     by_tier = bool(facts["umbp.counts_reads_by_tier"])
-    rows, _ = proposals.ranking(
-        v, seconds, p, pools, media, protect, facts["umbp.rule_defaults"], by_tier
-    )
     cap = {t: (capacity or {}).get(t, v.get(f"umbp.{t}.capacity_bytes")) for t in media}
+    rows = space(part)
+    held = sum(r["held"] for r in rows.values())
+    given = sum(r["given"] * r["key_bytes"] for r in rows.values()) / seconds
     why = {
         "window_s": seconds,
         "window_from_s": first["t"] - samples[0]["t"],
-        "classes": {
-            r["c"]: {
-                "put_gb": r["put"] / 1e9,
-                "reuses": r["reuse"],
-                "reuses_per_gb": r["yield"] * 1e9,
-                "read_below": r["under"],
-            }
-            for r in rows
-        },
+        "held_bytes": held,
+        "given_bytes_per_s": given,
+        "capacity_bytes": cap,
+        "classes": {},
     }
-    if not rows:
-        return _nothing("no class had 20 puts in the window", why)
-    put = sum(r["put"] for r in rows) / seconds
-    earned = sum(r["reuse"] for r in rows) / sum(r["put"] for r in rows)
+    if not held:
+        return _nothing("the state tells no live bytes of any class", why)
+    if not given:
+        return _nothing("no key was given back in the window: no class is judged", why)
+    edges = list(st.get("idle_bucket_upper_s") or ())
+    edges = edges + [2 * edges[-1]] if edges else [1.0]
     need, asked = _demand(first, last, demand)
-    why.update(
-        put_bytes_per_s=put, demand_idle_s=need, asked_again=asked, capacity_bytes=cap
+    put = sum(
+        v.get(f"umbp.{pool}.{t}.admitted_bytes_per_s") or 0.0
+        for pool, tags in pools.items()
+        for t in tags
     )
-    values, text = {}, []
-    if None in cap.values() or not put:
-        text.append(
-            "the profile does not tell every tier's capacity (no metrics page, no `capacity`): "
-            "how long the store lasts is unknown, and no class is shed"
+    whole = sum(cap.values()) if None not in cap.values() else None
+    lasts = whole / put if whole and put else None
+    # the time the top tier turns over in: by its own writes, else by what is put to the store
+    turn = v.get(f"umbp.{media[0]}.turnover_s") or (
+        cap[media[0]] / put if put and cap.get(media[0]) else None
+    )
+    # how long a key stays: by what is put to the store, else as the classes report it
+    told = [r for r in rows.values() if r["stays"]]
+    life = lasts or (
+        sum(r["held"] * r["stays"] for r in told) / sum(r["held"] for r in told)
+        if told
+        else None
+    )
+    if not life:
+        return _nothing(
+            "the profile does not tell how long a key stays (no capacity and no residency)",
+            why,
         )
-    elif need is None:
-        text.append("no key was asked for again in the window: no class is shed")
-    else:
-        whole = sum(cap.values())
-        lasts = whole / put
-        why.update(store_lasts_s=lasts)
+    # The price of space: what the last second the store holds a key brings, over the bytes
+    # that second takes. Keys asked for again at that idle time, a second of idle time: those
+    # of the bucket the store's life falls in (a store that does not count the keys it had
+    # dropped by then has counted only the part of the bucket it reached).
+    at = next((i for i, e in enumerate(edges) if e >= life), len(edges) - 1)
+    lo = edges[at - 1] if at else 0.0
+    counts_lost = any(
+        "lost_by_idle" in c
+        for entry in st.get("pools", {}).values()
+        for c in entry.get("classes", {}).values()
+    )
+    reach = (edges[at] - lo) if counts_lost else max(min(life, edges[at]) - lo, 1.0)
+    there = sum(r["asks"][at] * r["key_bytes"] for r in rows.values()) / seconds / reach
+    price = there / (held / life)
+    why.update(
+        price_per_s=price,
+        average_per_s=given / held,
+        demand_idle_s=need,
+        asked_again=asked,
+        put_bytes_per_s=put,
+        store_lasts_s=lasts,
+        life_s=life,
+    )
+    text = [
+        f"the store held {held / 1e9:.0f} GB and gave back {given / 1e6:.0f} MB/s of keys asked "
+        f"for again (a held byte once in {held / given:.0f} s); a key stays {life:.0f} s, and the "
+        f"last of those seconds brings {there / 1e3:.1f} kB/s for the {held / life / 1e6:.0f} MB "
+        "it takes"
+        + (f": a byte once in {1 / price:.0f} s, the price of space" if price else "")
+    ]
+    if need is not None and lasts is not None:
         text.append(
             f"{demand:.0%} of the {asked:.0f} keys asked for again had been idle {need:.0f} s "
             f"or less; the store ({whole / 1e9:.0f} GB) takes {put / 1e6:.0f} MB/s and lasts "
             f"{lasts:.0f} s"
         )
-        if lasts >= need:
-            text.append("the store lasts long enough: no class is shed")
-        else:
-            over = (
-                (1.0 - lasts / need) * put * seconds
-            )  # the bytes of the window too many
-            shed, gone = [], 0.0
-            for r in sorted(rows, key=lambda r: r["yield"]):
-                if gone >= over:
-                    break
-                if r["pool"] in chain or r["yield"] >= earned:
-                    continue
-                shed.append(r)
-                gone += r["put"]
-            # a pool must keep a class that reaches the lower tier (rules.structural): the
-            # class that earns most of those shed comes back until the table can be written
-            while shed:
-                trial = {**p, **{f"{r['c']}.admit": False for r in shed}}
-                if not rules.structural(
-                    trial, pools, chain, media, facts["umbp.watermarks"]
-                ):
-                    break
-                gone -= shed.pop()["put"]
-            values.update({f"{r['c']}.admit": False for r in shed})
-            after = whole / (put - gone / seconds) if put > gone / seconds else None
-            why.update(
-                shed=[r["c"] for r in shed],
-                shed_share=gone / (put * seconds),
-                store_lasts_after_s=after,
-            )
-            for r in shed:
-                text.append(
-                    f"{r['c']} is no longer stored: {r['put'] / 1e9:.1f} GB put in the window, "
-                    f"{r['reuse']:.0f} reuses ({r['yield'] * 1e9:.2f} a GB; the store's average "
-                    f"{earned * 1e9:.2f})"
+    found = (
+        []
+    )  # (what the class gives back for a byte, class, its values, a sentence, bytes freed)
+    for c, r in rows.items():
+        stays = r["stays"] or lasts
+        back = r["given"] * r["key_bytes"] / seconds / r["held"]
+        hold, net = (None, None)
+        judged = (
+            r["pool"] not in chain
+            and c not in protect
+            and r["arrived"] >= FEW
+            and r["held"] >= SMALL * held
+            and p.get(f"{c}.admit", True)
+            and stays
+        )
+        if judged:
+            hold, net = _hold(r, cut * price, seconds, edges, stays, counts_lost)
+        why["classes"][c] = {
+            "held_gb": r["held"] / 1e9,
+            "held_share": r["held"] / held,
+            "given_gb": r["given"] * r["key_bytes"] / 1e9,
+            "byte_back_every_s": 1 / back if back else None,
+            "stays_s": stays,
+            "hold_s": hold,
+        }
+        if not judged or hold >= stays:
+            continue
+        what = (
+            f"{c} held {r['held'] / 1e9:.1f} GB ({r['held'] / held:.0%} of what the store held) "
+            f"and gave back {r['given'] * r['key_bytes'] / 1e9:.1f} GB in the window"
+            + (f", a byte once in {1 / back:.0f} s" if back else "")
+        )
+        if hold == 0:
+            if r["put"] >= r["arrived"] / 2:
+                vals = {f"{c}.admit": False}
+                what += ": no idle time pays for its space, it is no longer stored"
+                freed = r["held"]
+            else:
+                vals = {f"{c}.demote": False, f"{c}.weight": rules.W_MAX}
+                what += (
+                    ": no idle time pays for its space; its keys are re-tagged into it, so it "
+                    "leaves the top tier first and is not written below"
                 )
-            text.append(
-                f"with {gone / (put * seconds):.0%} of the bytes no longer put the store lasts "
-                + (f"{after:.0f} s" if after is not None else "as long as it is kept")
+                freed = r["held"] - r["held_by_tier"].get(media[0], 0.0) / rules.W_MAX
+        elif len(media) > 1 and turn and hold <= turn:
+            # a key of weight w leaves a tier at 1/w of the idle time the others leave it at
+            weight = min(rules.W_MAX, float(2 ** math.floor(math.log2(turn / hold))))
+            vals = {f"{c}.demote": False, f"{c}.weight": weight}
+            what += (
+                f": it pays for its space up to {hold:.0f} s idle, within the {turn:.0f} s the "
+                f"top tier turns over in, so it is not written below"
                 + (
-                    ""
-                    if after is None or after >= need
-                    else f": still under {need:.0f} s, with nothing left to shed but chain "
-                    "classes and classes that earn more than the average (a larger store, or "
-                    "fewer sessions, is what is missing)"
+                    f" and leaves that tier {weight:.0f} times as soon"
+                    if weight > 1
+                    else ""
                 )
             )
-    # what the counts single out beside it, on the table with the shed classes already off
-    found = proposals.counted(
+            freed = r["held"] - r["held_by_tier"].get(media[0], 0.0) / weight
+        elif len(media) > 1 and hold in rules.RETAIN:
+            vals = {f"{c}.retain_s": int(hold)}
+            what += (
+                f": it pays for its space up to {hold:.0f} s idle, and is dropped instead of "
+                "written below from then on"
+            )
+            freed = r["held"] * (1 - hold / stays)
+        else:
+            continue
+        found.append((back, c, vals, what, freed))
+    # a pool must keep a class that reaches the lower tier (rules.structural): of the classes
+    # cut, the one that gives back most keeps its rule until the table can be written
+    found.sort(key=lambda x: x[0])
+    values: dict = {}
+    while found:
+        values = {k: x for f in found for k, x in f[2].items()}
+        if not rules.structural(
+            {**p, **values}, pools, chain, media, facts["umbp.watermarks"]
+        ):
+            break
+        found.pop()
+        values = {}
+    freed = sum(f[4] for f in found)
+    text += [f[3] for f in found]
+    if found:
+        why.update(cut=[f[1] for f in found], freed_share=freed / held)
+        text.append(
+            f"the table gives up {freed / 1e9:.0f} GB of the {held / 1e9:.0f} GB held: the "
+            f"rest has about {held / (held - freed):.1f} times the space"
+            if freed < held
+            else "these classes held all there was"
+        )
+    else:
+        text.append(
+            f"every class that is judged brings at least {cut:.0%} of that price for as long "
+            "as its keys stay: no class is cut"
+        )
+    # what the counts single out beside it, on the table with the cut classes already off
+    more = proposals.counted(
         v,
         seconds,
         {**p, **values},
@@ -377,16 +562,18 @@ def tune(
         lambda q: rules.structural(q, pools, chain, media, facts["umbp.watermarks"]),
         by_tier,
     )
-    if found:
-        more = {
+    if more:
+        cut_classes = {f[1] for f in found}
+        extra = {
             k: x
-            for k, x in found[0]["values"].items()
-            if values.get(k.rsplit(".", 1)[0] + ".admit", True)
+            for k, x in more[0]["values"].items()
+            if k.rsplit(".", 1)[0] not in cut_classes
+            and k.rsplit(".", 1)[0] not in protect
         }
-        values.update(more)
-        why["counted"] = {k: found[0]["why"].get(k.rsplit(".", 1)[0]) for k in more}
+        values.update(extra)
+        why["counted"] = {k: more[0]["why"].get(k.rsplit(".", 1)[0]) for k in extra}
         text += [
-            f"{k} = {x} (the counts of proposals.counted)" for k, x in more.items()
+            f"{k} = {x} (the counts of proposals.counted)" for k, x in extra.items()
         ]
     values = {k: x for k, x in values.items() if p.get(k) != x}
     tables = {
