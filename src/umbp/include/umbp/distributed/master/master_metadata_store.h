@@ -321,6 +321,9 @@ class IMasterMetadataStore {
   // (e.g. 100k events) here, and have the peer fragment larger
   // resyncs into multiple full_sync calls or shift to a snapshot-
   // then-delta protocol before the Redis backend ships.
+  // On the wire the peer now sends a large full_sync as parts, and
+  // MasterServer gathers them into one call here, so this method still
+  // sees the whole set.
   virtual HeartbeatResult ApplyHeartbeat(
       const std::string& node_id, uint64_t seq, std::chrono::system_clock::time_point now,
       const std::map<TierType, TierCapacity>& caps, const std::vector<KvEvent>& events,

@@ -319,6 +319,18 @@ target_link_libraries(
           gtest_main)
 add_test(NAME umbp_peer_driven_eviction COMMAND test_umbp_peer_driven_eviction)
 
+# test_umbp_full_sync_parts — a full sync sent as several heartbeats: the
+# master's side, driven by hand against a real master.
+add_executable(test_umbp_full_sync_parts test_full_sync_parts.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_umbp_full_sync_parts PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_umbp_full_sync_parts
+  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
+          gtest_main)
+add_test(NAME umbp_full_sync_parts COMMAND test_umbp_full_sync_parts)
+
 # test_umbp_no_master — the distributed client with master_address empty: same
 # data plane, no routing/registration/heartbeat, a local miss is final.  No
 # master is started in that file, so reaching for one hangs or crashes rather

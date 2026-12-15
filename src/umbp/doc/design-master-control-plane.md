@@ -304,7 +304,13 @@ Membership ledger + heartbeat ingestion.
   stored cursor are skipped as retransmissions), advancing
   `last_applied_seq`. On `is_full_sync` it instead replays the full
   owned-key set via `ReplaceNodeLocations` and adopts
-  `delta_seq_baseline` as the new cursor. If a delta bundle's seq leaves
+  `delta_seq_baseline` as the new cursor. A full sync larger than one
+  delta heartbeat arrives as parts (`full_sync_epoch`, `full_sync_part`,
+  `full_sync_last_part`): `MasterServer` gathers them and makes the one
+  `ReplaceNodeLocations` call when the last part arrives, every other
+  part counts as a keepalive, a resent part is acked again, and a part
+  it cannot place (another epoch, or one past a missing part) gets
+  `out_request_full_sync = true`. If a delta bundle's seq leaves
   a gap (`!= last_applied_seq + 1`), the call requests recovery:
   `out_request_full_sync = true` and `out_acked_seq` echoes the stored
   cursor so the peer reships a full sync.
@@ -527,7 +533,7 @@ Master-facing service. Sources of truth are the proto file and the
 |---|---|
 | `RegisterClient(RegisterClientRequest)` | Membership announce. Carries `peer_address`, packed `engine_desc`, optional `tags`, and per-tier `tier_capacities` — **SSD capacity rides here as `TierCapacity{tier=TIER_SSD}`**, there is no separate `ssd_store_capacities` field. Response includes recommended heartbeat interval and the initial `ack_seq`. |
 | `UnregisterClient(UnregisterClientRequest)` | Graceful shutdown. |
-| `Heartbeat(HeartbeatRequest)` | The authoritative update channel. Carries `tier_capacities` (ground truth, including SSD) and `bundles[]` — seq-numbered `EventBundle`s of `KvEvent`s since the last ack, with DRAM/HBM and SSD events merged into one bundle under one monotonic seq. `is_full_sync` flips the request into a complete owned-key set replay; `delta_seq_baseline` carries the cursor for that replay. Response has `acked_seq` and `request_full_sync` for gap recovery. |
+| `Heartbeat(HeartbeatRequest)` | The authoritative update channel. Carries `tier_capacities` (ground truth, including SSD) and `bundles[]` — seq-numbered `EventBundle`s of `KvEvent`s since the last ack, with DRAM/HBM and SSD events merged into one bundle under one monotonic seq. `is_full_sync` flips the request into a complete owned-key set replay; `delta_seq_baseline` carries the cursor for that replay, and `full_sync_epoch` / `full_sync_part` / `full_sync_last_part` split a large replay over several requests when the master advertises `supports_full_sync_parts`. Response has `acked_seq` and `request_full_sync` for gap recovery. |
 | `RouteGet(RouteGetRequest)` | Pick a replica. Read-only against `GlobalBlockIndex`. |
 | `RoutePut(RoutePutRequest)` | Pick a target node + tier. Read-only against `ClientRegistry`. |
 | `BatchRouteGet`/`BatchRoutePut` | Parallel-key variants. `BatchRoutePut` also performs **master-side Put dedup**: any key already present in `GlobalBlockIndex` is returned with `already_exists=true` (and no node selection) so the caller can skip the Put entirely — primary defense against re-uploading the same kv-cache from multiple ranks (sglang DP-attention). Peer's `AllocateSlot` carries a key field and applies the same dedup as a defensive layer against master-index lag. |
