@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Choosing an EP API and backend &mdash; MORI development (6ad5846d) documentation</title>
+  <title>Choosing an EP API and backend &mdash; MORI development (c03ab4e8) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=c0f0e556"></script>
+      <script src="_static/documentation_options.js?v=62703c6c"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -185,7 +185,16 @@ scatter combine, the <code class="docutils literal notranslate"><span class="pre
 <code class="docutils literal notranslate"><span class="pre">local_expert_count()</span></code> and BF16 standard-MoE conversion. Dispatch can carry
 already-quantized FP8/FP4 payloads. Does not require FlyDSL.</p></td>
 </tr>
-<tr class="row-odd"><td><p>EPv2, HIP internode preview</p></td>
+<tr class="row-odd"><td><p>EPv2, HIP v2_sdma</p></td>
+<td><p>Same EPv2 import; <code class="docutils literal notranslate"><span class="pre">v2_sdma=True</span></code> (HIP backend)</p></td>
+<td><p>Intra-node, gfx942/gfx950</p></td>
+<td><p>Every byte between ranks moved by the SDMA copy engines, into the recv
+views of the HIP intranode path. Gather combine in BF16/FP32, no
+quantization or standard-MoE conversion, routing replay of the last
+dispatch. Needs <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_SDMA=1</span></code> (process-wide). See
+<a class="reference internal" href="api/communication.html"><span class="doc">Communication APIs</span></a>.</p></td>
+</tr>
+<tr class="row-even"><td><p>EPv2, HIP internode preview</p></td>
 <td><p>HIP backend with <code class="docutils literal notranslate"><span class="pre">gpu_per_node</span> <span class="pre">&lt;</span> <span class="pre">world_size</span></code></p></td>
 <td><p>Multiple physical nodes over CCO/GDA</p></td>
 <td><p>BF16/FP32/FP8 dispatch, plus packed FP4 dispatch with a BF16 or FP32

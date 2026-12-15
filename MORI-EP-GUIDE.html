@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-EP User Guide &mdash; MORI development (6ad5846d) documentation</title>
+  <title>MORI-EP User Guide &mdash; MORI development (c03ab4e8) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=c0f0e556"></script>
+      <script src="_static/documentation_options.js?v=62703c6c"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -418,6 +418,11 @@
 <td><p>HIP backend with <code class="docutils literal notranslate"><span class="pre">gpu_per_node</span> <span class="pre">&lt;</span> <span class="pre">world_size</span></code></p></td>
 <td><p>Multiple physical nodes over CCO/GDA</p></td>
 <td><p>BF16/FP32/FP8 dispatch, plus packed FP4 dispatch with a BF16 or FP32 combine (not with <code class="docutils literal notranslate"><span class="pre">async_ll</span></code>). No FP4 combine, quantization, standard-MoE conversion or scatter combine. The node grouping of the communicator must match the config.</p></td>
+</tr>
+<tr class="row-odd"><td><p>EPv2, HIP v2_sdma</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">v2_sdma=True</span></code> (HIP backend)</p></td>
+<td><p>Intra-node, gfx942/gfx950</p></td>
+<td><p>Every byte between ranks moved by the SDMA copy engines, into the same recv views as the HIP intranode path. Gather combine in BF16/FP32, no quantization or standard-MoE conversion; routing replay of the last dispatch. Needs <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_SDMA=1</span></code> (process-wide). Pass <code class="docutils literal notranslate"><span class="pre">max_num_inp_token_across_ranks</span></code>, the same on every rank.</p></td>
 </tr>
 </tbody>
 </table>

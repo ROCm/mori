@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Communication APIs &mdash; MORI development (6ad5846d) documentation</title>
+  <title>Communication APIs &mdash; MORI development (c03ab4e8) documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
 
   
       <script src="../_static/jquery.js?v=5d32c60e"></script>
       <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../_static/documentation_options.js?v=c0f0e556"></script>
+      <script src="../_static/documentation_options.js?v=62703c6c"></script>
       <script src="../_static/doctools.js?v=9bcbadda"></script>
       <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/js/theme.js"></script>
@@ -106,6 +106,7 @@
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Communication APIs</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="#mori-ep-expert-parallelism">MORI-EP (Expert Parallelism)</a><ul>
 <li class="toctree-l3"><a class="reference internal" href="#asyncll-v2-sdma-overlap">AsyncLL v2 SDMA overlap</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#v2-sdma-kernel-family">v2 SDMA kernel family</a></li>
 </ul>
 </li>
 <li class="toctree-l2"><a class="reference internal" href="#mori-shmem-symmetric-memory">MORI Shmem (Symmetric Memory)</a></li>
@@ -304,6 +305,133 @@ those another stream, kernel or process is occupying at the time.</p>
 when the device may be shared. On MI355X, two streams gained nothing from
 fusion over early notification, so dual-stream callers should use early
 notification alone, which is the gfx950 default.</p>
+</section>
+<section id="v2-sdma-kernel-family">
+<h3>v2 SDMA kernel family<a class="headerlink" href="#v2-sdma-kernel-family" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">v2_sdma=True</span></code> in <code class="docutils literal notranslate"><span class="pre">EpDispatchCombineConfig</span></code> moves every byte between ranks
+with the SDMA copy engines, so the transfers occupy no compute units. Dispatch is
+one launch: one block per peer reserves its rows in the peer’s output and posts
+them straight from the input, so the receive side copies nothing. Combine is one
+launch or two (<code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_COMBINE</span></code> below). The recv views, <code class="docutils literal notranslate"><span class="pre">total_recv</span></code>,
+the routing handle and the combine output, weight fold
+(<code class="docutils literal notranslate"><span class="pre">combine(...,</span> <span class="pre">weights=...)</span></code>) included, match the v2 intranode kernels; only
+the order of the received rows can differ. <code class="docutils literal notranslate"><span class="pre">kernel_config()</span></code> reports the family
+<code class="docutils literal notranslate"><span class="pre">&quot;v2_sdma&quot;</span></code>, and <code class="docutils literal notranslate"><span class="pre">capabilities</span></code> contains <code class="docutils literal notranslate"><span class="pre">&quot;v2_sdma&quot;</span></code>.</p>
+<p>Like <code class="docutils literal notranslate"><span class="pre">async_ll</span></code>, it is an op-level switch rather than a <code class="docutils literal notranslate"><span class="pre">*_kernel</span></code> value,
+because it needs host resources of its own: a device communicator with SDMA
+queues only (no GDA connections, signals or counters). It does not combine with
+<code class="docutils literal notranslate"><span class="pre">async_ll</span></code>.</p>
+<p>A dispatch with <code class="docutils literal notranslate"><span class="pre">routing=</span></code> replays the routing of the op’s last
+<code class="docutils literal notranslate"><span class="pre">dispatch(return_routing=True)</span></code> on every rank, with that dispatch’s indices (as
+for the v2 kernels): the rows land where that round put them, with no count or
+reservation. Only the handle of the op’s last fresh dispatch replays; one from an
+earlier round, one after a dispatch without <code class="docutils literal notranslate"><span class="pre">return_routing</span></code> or after
+<code class="docutils literal notranslate"><span class="pre">reset()</span></code>, and one rebuilt with <code class="docutils literal notranslate"><span class="pre">from_tensors</span></code> are refused on every rank
+alike. As for every kernel, a handle that aliases the op’s buffers stays valid
+only until the next <code class="docutils literal notranslate"><span class="pre">dispatch(return_routing=True)</span></code>.</p>
+<p>The weight fold is collective: every rank passes <code class="docutils literal notranslate"><span class="pre">weights=</span></code> to the same
+<code class="docutils literal notranslate"><span class="pre">combine()</span></code>, or none does. <code class="docutils literal notranslate"><span class="pre">dispatch()</span></code> needs <code class="docutils literal notranslate"><span class="pre">indices</span></code> on every rank (an
+empty <code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">topk]</span></code> tensor on a rank without tokens); a rank without tokens may
+pass <code class="docutils literal notranslate"><span class="pre">weights=None</span></code>. A rank with tokens that dispatched without weights still
+runs a weighted combine, so that its peers do not wait for it, and then raises:
+its <code class="docutils literal notranslate"><span class="pre">out_weights</span></code> are not valid.</p>
+<p>It runs on the HIP backend (picked when <code class="docutils literal notranslate"><span class="pre">kernel_backend</span></code> is unset), on one
+gfx942 or gfx950 node with <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_SDMA=1</span></code>, with a gather combine, without
+a <code class="docutils literal notranslate"><span class="pre">quant_type</span></code>, StdMoE or <code class="docutils literal notranslate"><span class="pre">low_latency=True</span></code>, and with at most 65534 tokens per
+rank. <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_SDMA</span></code> is process-wide: it also moves mori shmem’s same-host
+transport to SDMA and its heap to uncached memory. The launch geometry is fixed
+per kernel: leave <code class="docutils literal notranslate"><span class="pre">dispatch_block_num</span></code>, <code class="docutils literal notranslate"><span class="pre">combine_block_num</span></code>,
+<code class="docutils literal notranslate"><span class="pre">warp_num_per_block</span></code> and <code class="docutils literal notranslate"><span class="pre">schedule</span></code> unset (a value equal to the fixed one is
+accepted); <code class="docutils literal notranslate"><span class="pre">combine_warp_num_per_block</span></code> sets the pair receive’s block width.
+Each <code class="docutils literal notranslate"><span class="pre">dispatch()</span></code> pairs with the next <code class="docutils literal notranslate"><span class="pre">combine()</span></code>; the split calls,
+<code class="docutils literal notranslate"><span class="pre">segment_stride</span></code> and <code class="docutils literal notranslate"><span class="pre">snapshot=True</span></code> are refused.</p>
+<p>Pass <code class="docutils literal notranslate"><span class="pre">max_num_inp_token_across_ranks</span></code> to every <code class="docutils literal notranslate"><span class="pre">dispatch()</span></code>, the same on every
+rank: it picks the round’s copy queues and combine. Without it the op picks them
+from <code class="docutils literal notranslate"><span class="pre">max_num_inp_token_per_rank</span></code> and rank 0 warns once. A value above the
+capacity is refused; one below this rank’s token count is allowed. Ranks that
+pass different values are counted by <code class="docutils literal notranslate"><span class="pre">hint_mismatches()</span></code>, but values on both
+sides of <code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_DUAL_MIN</span></code> (gfx950) or, under
+<code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_COMBINE=auto</span></code>, of <code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_STREAM_MIN</span></code> make the ranks pick
+different dispatches or combines and hang.</p>
+<p>The op shares the process’s SDMA queues with every other SDMA user in the
+process, including ops on other streams. It asks its communicator for two queues
+per peer (<code class="docutils literal notranslate"><span class="pre">q</span></code> and <code class="docutils literal notranslate"><span class="pre">q</span> <span class="pre">^</span> <span class="pre">1</span></code>), or four with <code class="docutils literal notranslate"><span class="pre">v2_sdma_own_queue=True</span></code> so that
+two such ops take a pair each and neither waits behind the other’s copies; an
+own-queue op also avoids the queues of own-queue AsyncLL ops on the device while
+there are enough. <code class="docutils literal notranslate"><span class="pre">v2_sdma_queue_count</span></code>, else <code class="docutils literal notranslate"><span class="pre">MORI_SDMA_NUM_CHANNELS</span></code>, sets
+another count. The first device communicator on a communicator that asks for
+queues fixes their count, and rank 0 warns when the op got another count than it
+asked for: build an own-queue op (or any SDMA operator that needs more queues)
+first, or give it its own communicator. On MI308X (at most three queues per peer)
+the queues are not paired.</p>
+<p>On gfx950, from a <code class="docutils literal notranslate"><span class="pre">max_num_inp_token_across_ranks</span></code> of <code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_DUAL_MIN</span></code>,
+the dispatch splits each peer’s rows over queues <code class="docutils literal notranslate"><span class="pre">q</span></code> and <code class="docutils literal notranslate"><span class="pre">q</span> <span class="pre">^</span> <span class="pre">1</span></code> when the
+device communicator reports them on two engines on every rank
+(<code class="docutils literal notranslate"><span class="pre">DevCommHandle.sdma_paired_engines</span></code>; rank 0 warns when they are not).
+Otherwise, and always on gfx942 (MI300X), each peer’s rows stay on one queue. The
+combine sends each peer’s replies on one queue.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Environment variable</p></th>
+<th class="head"><p>Default and effect</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_COMBINE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>. <code class="docutils literal notranslate"><span class="pre">pair</span></code> sends the replies in one launch and reduces them in a
+second once all have landed. <code class="docutils literal notranslate"><span class="pre">stream</span></code> runs the combine as one launch:
+the replies go back in chunks, and each token is reduced as soon as its
+rows have landed. <code class="docutils literal notranslate"><span class="pre">auto</span></code> takes <code class="docutils literal notranslate"><span class="pre">stream</span></code> from a
+<code class="docutils literal notranslate"><span class="pre">max_num_inp_token_across_ranks</span></code> of <code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_STREAM_MIN</span></code> and
+<code class="docutils literal notranslate"><span class="pre">pair</span></code> below it. Every rank must use the same value.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_STREAM_MIN</span></code></p></td>
+<td><p>From the config: the <code class="docutils literal notranslate"><span class="pre">max_num_inp_token_across_ranks</span></code> at which each link
+carries about 13 MB of replies on MI355X (gfx950) and 9 MB on MI300X
+(gfx942) at 8 ranks, times sqrt(7 / (ranks − 1)) at other sizes. A link
+carries that value × P(a token has an expert on the peer) × <code class="docutils literal notranslate"><span class="pre">hidden_dim</span></code>
+× the combine element size. For DeepSeek-R1 (hidden 7168, top-8 of 256
+experts, bf16 combine, 8 ranks) that is 1371 on MI355X and 949 on MI300X.
+Every rank must use the same value.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_DUAL_MIN</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1536</span></code>. gfx950: rounds with a <code class="docutils literal notranslate"><span class="pre">max_num_inp_token_across_ranks</span></code> from this
+value run the dispatch on two queues per peer; a value above
+<code class="docutils literal notranslate"><span class="pre">max_num_inp_token_per_rank</span></code> keeps every round on one. Every rank must use
+the same value.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_STREAM_BLOCKS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">64</span></code>. The streamed combine’s grid (0 means 24 blocks).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_SMALL_MAX</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">16</span></code>. Rounds with a <code class="docutils literal notranslate"><span class="pre">max_num_inp_token_across_ranks</span></code> up to this value
+run the small dispatch: when a rank has at most 8 rows for a peer, it sends
+the rows, their index, weight and scale rows and the count in one post
+instead of two. 0 turns it off. On gfx950 rounds from
+<code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_DUAL_MIN</span></code> run the two-queue dispatch even when this value is
+higher, and a replay never runs the small dispatch. Every rank must use the
+same value.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_RECV_BLOCKS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">8:8,16:16,32:32,64:64,0:0</span></code>. The pair combine’s receive grid by this rank’s
+token count, as <code class="docutils literal notranslate"><span class="pre">tokens:blocks</span></code> pairs: the first bound at or above the
+count wins, bound 0 matches any count, and blocks 0 is the receive cap.</p></td>
+</tr>
+</tbody>
+</table>
+<p>Every grid is a multiple of the world size. The receive grids are capped at half
+the CUs the process can use (<code class="docutils literal notranslate"><span class="pre">HSA_CU_MASK</span></code> included), since a receive waits for
+its peers with its whole grid resident and must leave room for another stream’s
+sends. The <code class="docutils literal notranslate"><span class="pre">MORI_ASYNCLL_*</span></code> variables do not apply to a <code class="docutils literal notranslate"><span class="pre">v2_sdma</span></code> op. When
+<code class="docutils literal notranslate"><span class="pre">torch.distributed</span></code>’s default group is the op’s ranks, the op compares
+<code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_COMBINE</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_DUAL_MIN</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_STREAM_MIN</span></code>,
+<code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_SMALL_MAX</span></code> and <code class="docutils literal notranslate"><span class="pre">MORI_JIT_EXTRA_FLAGS</span></code> across ranks when it is
+built and refuses ranks that differ; an invalid <code class="docutils literal notranslate"><span class="pre">MORI_V2_SDMA_*</span></code> value on one
+rank then refuses the op on every rank. It also refuses a
+<code class="docutils literal notranslate"><span class="pre">MORI_JIT_EXTRA_FLAGS</span></code> that sets <code class="docutils literal notranslate"><span class="pre">MORI_V2SDMA_DUAL</span></code>,
+<code class="docutils literal notranslate"><span class="pre">MORI_V2SDMA_FIELDQ</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_V2SDMA_DUAL_MIN</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_V2SDMA_FIELDQ_MIN</span></code>,
+<code class="docutils literal notranslate"><span class="pre">MORI_V2SDMA_CDUAL</span></code> or <code class="docutils literal notranslate"><span class="pre">MORI_V2SDMA_CDUAL_MIN</span></code>: the op picks the dispatch’s
+queues itself.</p>
 </section>
 </section>
 <section id="mori-shmem-symmetric-memory">
