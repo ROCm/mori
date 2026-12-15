@@ -129,7 +129,7 @@ do not say what a rule would save. It uses no model of the store and no replay:
 
 | Step | The count it rests on | What it writes |
 |---|---|---|
-| The price of space | what the last second the store holds a key brings (bytes asked for again at that idle time, a second of idle time: `reuse_by_idle`, `lost_by_idle`, times the key size) over the bytes that second takes (`live`, averaged over the window, over the seconds a key stays) | - |
+| The price of space | what the last second the store holds a key brings (bytes asked for again at that idle time, a second of idle time: `reuse_by_idle`, and a chain class's `lost_by_idle`, times the key size) over the bytes that second takes (`live`, averaged over the window, over the seconds a key stays) | - |
 | What holding a class longer takes | the bytes it held over the seconds its keys stay (`mean_residency_s`), for each second of idle time | - |
 | What it brings | the keys asked for again at that idle time: the class's reads (`reuse_by_idle`); for a chain class also the keys put again after the store dropped them (`lost_by_idle`), which a checkpoint class is whether it is read or not | - |
 | No idle time brings half the price | a class put by the caller | `admit: false` |
