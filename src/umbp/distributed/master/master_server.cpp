@@ -121,6 +121,22 @@ int EvictKeyDeadlineMs() {
   return v;
 }
 
+// One exchange of pool rules with a node (pool_rules_exchange.h), for every
+// call that carries one: the report in `request`, the update in `response`.
+// A request without a report is from a node that predates the exchange.
+template <typename Request, typename Response>
+void ExchangePoolRules(ClusterPoolRules* rules, const std::string& node_id, const Request& request,
+                       Response* response) {
+  if (!request.has_pool_rules()) return;
+  const auto& in = request.pool_rules();
+  const PoolRulesUpdate update =
+      rules->Exchange(node_id, PoolRulesReport{in.generation(), in.state_json(), in.tables_json()});
+  auto* out = response->mutable_pool_rules();
+  out->set_generation(update.generation);
+  out->set_tables_json(update.tables_json);
+  out->set_want_tables(update.want_tables);
+}
+
 // Master-owned outbound stub pool.  EvictionManager calls into this to
 // ship EvictKey to peers; the pool keeps one stub per node_id and
 // drops it when the peer's address changes or the RPC fails (so the
@@ -229,8 +245,13 @@ MasterServerConfig& MasterServerConfig::operator=(MasterServerConfig&&) noexcept
 class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Service {
  public:
   UMBPMasterServiceImpl(IMasterMetadataStore& store, Router& router,
-                        const ClientRegistryConfig& config, mori::metrics::MetricsServer* metrics)
-      : store_(store), router_(router), config_(config), metrics_(metrics) {}
+                        const ClientRegistryConfig& config, mori::metrics::MetricsServer* metrics,
+                        ClusterPoolRules* pool_rules)
+      : store_(store),
+        router_(router),
+        config_(config),
+        metrics_(metrics),
+        pool_rules_(pool_rules) {}
 
   // -------- Client lifecycle --------
 
@@ -275,6 +296,10 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     UpdateClientCountMetric();
     UpdateClientCapacityMetrics(request->node_id(), caps);
     UpdateClientLogicalTierMetrics(request->node_id(), registration.logical_tier_capacities);
+    // A node that registers starts its counters anew: what an earlier one of
+    // this name reported is not its state.
+    pool_rules_->Forget(request->node_id());
+    ExchangePoolRules(pool_rules_, request->node_id(), *request, response);
 
     auto interval_ms =
         static_cast<uint64_t>(config_.heartbeat_ttl.count() * 1000) / HeartbeatIntervalDivisor();
@@ -291,6 +316,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
                                 ::umbp::UnregisterClientResponse* /*response*/) override {
     store_.UnregisterClient(request->node_id());
     NotePeerDriven(request->node_id(), false);
+    pool_rules_->Forget(request->node_id());
     UpdateClientCountMetric();
     return grpc::Status::OK;
   }
@@ -393,6 +419,11 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     response->set_status(static_cast<::umbp::ClientStatus>(client_status));
     response->set_acked_seq(acked_seq);
     response->set_request_full_sync(request_full_sync);
+    // Only with a node the registry knows: one it answers UNKNOWN registers
+    // anew, and exchanges then.
+    if (client_status != ClientStatus::UNKNOWN) {
+      ExchangePoolRules(pool_rules_, request->node_id(), *request, response);
+    }
 
     UpdateClientCapacityMetrics(request->node_id(), caps);
     UpdateClientLogicalTierMetrics(request->node_id(), logical_caps);
@@ -811,6 +842,34 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     return grpc::Status::OK;
   }
 
+  // -------- Pool rules for the cluster --------
+
+  grpc::Status SetPoolRules(grpc::ServerContext* /*ctx*/,
+                            const ::umbp::SetPoolRulesRequest* request,
+                            ::umbp::SetPoolRulesResponse* response) override {
+    std::string error;
+    if (!pool_rules_->SetTable(request->pool(), request->table_json(), &error)) {
+      MORI_UMBP_WARN("[Master] pool rules for '{}' rejected: {}", request->pool(), error);
+      response->set_error(error);
+    }
+    // After the write: the node that asked takes the table with this answer.
+    if (store_.IsClientAlive(request->node_id())) {
+      ExchangePoolRules(pool_rules_, request->node_id(), *request, response);
+    }
+    return grpc::Status::OK;
+  }
+
+  grpc::Status GetPoolRulesState(grpc::ServerContext* /*ctx*/,
+                                 const ::umbp::GetPoolRulesStateRequest* request,
+                                 ::umbp::GetPoolRulesStateResponse* response) override {
+    // Before the read: the sum has the asking node's counts as of this call.
+    if (store_.IsClientAlive(request->node_id())) {
+      ExchangePoolRules(pool_rules_, request->node_id(), *request, response);
+    }
+    response->set_json(pool_rules_->StateJson());
+    return grpc::Status::OK;
+  }
+
   void SetMetrics(mori::metrics::MetricsServer* metrics) { metrics_ = metrics; }
   void SetEvictionManager(EvictionManager* eviction_manager) {
     eviction_manager_ = eviction_manager;
@@ -893,6 +952,7 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   Router& router_;
   ClientRegistryConfig config_;
   mori::metrics::MetricsServer* metrics_ = nullptr;
+  ClusterPoolRules* pool_rules_;                 // non-owning; the server's
   EvictionManager* eviction_manager_ = nullptr;  // non-owning; set before Run()
 };
 
@@ -904,7 +964,7 @@ MasterServer::MasterServer(MasterServerConfig config)
       store_(std::make_unique<InMemoryMasterMetadataStore>()),
       router_(*store_, std::move(config_.get_strategy), std::move(config_.put_strategy)),
       service_(std::make_unique<UMBPMasterServiceImpl>(*store_, router_, config_.registry_config,
-                                                       nullptr)),
+                                                       nullptr, &pool_rules_)),
       peer_stub_pool_(std::make_unique<MasterPeerStubPool>()),
       eviction_manager_(std::make_unique<EvictionManager>(*store_, config_.eviction_config,
                                                           peer_stub_pool_.get(),
@@ -1049,6 +1109,7 @@ void MasterServer::ReaperLoop() {
     auto expired = store_->ExpireStaleClients(cutoff);
     for (const auto& node_id : expired) {
       MORI_UMBP_WARN("[Reaper] Expired client: {}", node_id);
+      pool_rules_.Forget(node_id);
     }
   }
 }

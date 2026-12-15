@@ -56,6 +56,7 @@ class HeartbeatResponse;
 namespace mori::umbp {
 
 class PeerPool;
+class PoolRulesFollower;
 
 inline constexpr std::size_t kMasterClientMaxPendingHistograms = 15000;
 
@@ -169,6 +170,20 @@ class MasterClient : public MetricSink {
   }
   bool SupportsMaxAllocatableCapacity() const { return supports_max_allocatable_capacity_; }
 
+  // --- Pool rules in a cluster (pool_rules_exchange.h) ---
+  // This node's end of the exchange.  Bound before RegisterSelf(): its report
+  // goes with the registration, with every heartbeat and with the two calls
+  // below, and the master's answer is applied each time.  nullptr unbinds.
+  void SetPoolRulesFollower(PoolRulesFollower* follower) { pool_rules_ = follower; }
+  // Replace `pool`'s table for every node of the cluster.  OK with *error
+  // empty: the master took it and this node runs it already.  OK with *error
+  // set: the master refused the table.  UNIMPLEMENTED: a master without pool
+  // rules.
+  grpc::Status SetPoolRules(const std::string& pool, const std::string& table_json,
+                            std::string* error);
+  // The cluster's state document, with this node's counts as of the call.
+  grpc::Status GetPoolRulesState(std::string* json);
+
   void StartHeartbeat();
   void StopHeartbeat();
   // Wake the heartbeat thread immediately to drain pending KV events.
@@ -258,6 +273,9 @@ class MasterClient : public MetricSink {
   // StartHeartbeat(); read-only afterwards (no lock needed).
   BackendRegistry* registry_ = nullptr;
   PeerPool* peer_pool_ = nullptr;
+  // Non-owning, PoolClient's; bound before RegisterSelf() and unbound after
+  // the heartbeat stopped.
+  PoolRulesFollower* pool_rules_ = nullptr;
   bool aggregate_backend_capacities_requested_ = false;
   bool aggregate_backend_capacities_ = false;
   bool supports_max_allocatable_capacity_ = false;

@@ -81,4 +81,48 @@ struct PoolRulesState {
 
 std::string PoolRulesStateJson(const PoolRulesState& state);
 
+// ---- The cluster's document ----
+//
+// What a master has of each of its nodes, with the cluster's own tables,
+// written out in the layout of one store's document: a reader of one store
+// reads a cluster with the same code.
+//
+//   pools.<pool>.classes   every count is the sum over the nodes, lists add by
+//                          position; mean_residency_s is the mean over all the
+//                          nodes' dropped keys
+//   pools.<pool>.table     the cluster's table for the pool.  For a pool the
+//                          cluster has no table for: the table of the first
+//                          node that has the pool, with "split": true where
+//                          another node's says something else
+//   now_unix_s             of the oldest node document in the sum, so nothing
+//                          in it is older; the master's clock when no node
+//                          sent one
+//   started_unix_s         the last moment the sum lost history: a node's
+//                          counters began, or a node that had sent a document
+//                          left.  A reader sees either as it sees one store
+//                          restart
+//   eviction_watermarks    every node's, as "<node>:<backend>"
+//
+// and two fields one store's document does not have:
+//
+//   generation             of the cluster's tables
+//   nodes.<node>           generation (of the tables that node runs) and, of
+//                          its document, started_unix_s, now_unix_s and age_s
+//                          (how long ago it arrived)
+struct PoolRulesClusterState {
+  struct Node {
+    std::string id;
+    uint64_t generation = 0;  // of the cluster's tables the node runs
+    std::string state_json;   // its last state document; empty: it sent none
+    double age_s = 0.0;       // since that document arrived
+  };
+  std::vector<Node> nodes;
+  PoolRuleTables tables;         // the cluster's
+  uint64_t generation = 0;       // of `tables`
+  int64_t last_loss_unix_s = 0;  // when a node that had sent a document last left; 0: never
+  double now_unix_s = 0.0;       // on the master's clock
+};
+
+std::string PoolRulesClusterStateJson(const PoolRulesClusterState& cluster);
+
 }  // namespace mori::umbp

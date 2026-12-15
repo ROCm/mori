@@ -151,6 +151,14 @@ class PoolRules {
   // {"pools": {"<pool>": <table>, ...}}
   bool LoadJson(std::string_view json, std::string* error = nullptr);
   bool LoadFile(const std::string& path, std::string* error = nullptr);
+  // The tables of the cluster this node is in, as its master gave them
+  // (PoolRulesFollower).  Each replaces its pool's table and keeps the version
+  // it came with, so every node of a cluster shows one version for one table.
+  // All of them in one hold of the lock, or none: false, with *error set, when
+  // one cannot be taken.
+  bool AdoptTables(const PoolRuleTables& tables, std::string* error = nullptr);
+  // The tables in force, by pool.
+  PoolRuleTables Tables() const;
 
   // Change the class of keys that are stored with one; they keep their
   // recency.  A key that is not stored, or was stored without a class, is left

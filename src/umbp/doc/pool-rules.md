@@ -31,7 +31,8 @@ decision uses the new table.
 
 The puts take the class, and three calls manage it, on `IUMBPClient` (C++) and
 `mori.umbp.UMBPClient` (Python). They work the same in-process and through
-`umbp_standalone_server`.
+`umbp_standalone_server`. With a master, `SetPoolRules` and
+`GetPoolRulesState` act on the whole cluster: see [In a cluster](#in-a-cluster).
 
 | C++ | Python | Purpose |
 |---|---|---|
@@ -131,7 +132,8 @@ Set `UMBP_POOL_RULES` to a file with one table per pool:
 The process that owns the storage reads it: `umbp_standalone_server` in
 standalone mode, the engine process when UMBP is embedded. A file that cannot
 be read or parsed stops the start with the reason in the log; the file is taken
-whole or not at all.
+whole or not at all. In a cluster each node reads its own file, and a table
+the cluster has for a pool replaces the file's.
 
 ### 4. Replace a table while the store runs
 
@@ -143,8 +145,9 @@ client.set_pool_rules("state", json.dumps({
 ```
 
 Python raises `ValueError` with the reason when the table is rejected; C++
-returns `false` and fills `*error`. Each accepted table gets the pool's next
-`version` number.
+returns `false` and fills `*error`. Each accepted table gets a `version`
+above the pool's last: the pool's next number on one node, the master's number
+for the write in a cluster.
 
 Any program that can reach the store can do this: an operator's script, a
 controller that computes tables from the counters below, or the engine itself.
@@ -266,6 +269,74 @@ the walk starts over and the reply says `restarted`.
 
 Keys that were never given a class are not listed.
 
+## In a cluster
+
+With a master, a pool's table is the cluster's and the state is the nodes'
+summed. The calls are the same two, made through any node.
+
+```
+          SetPoolRules(pool, table)                  GetPoolRulesState()
+  tuner ─▶ any node ───────────────▶  master  ◀─────────────── any node ◀─ tuner
+                                       │   ▲
+        the tables and their           │   │   the generation it runs
+        generation, to a node          │   │   and its state document,
+        that is behind                 ▼   │   on every heartbeat
+                                 node  node  node
+                     each applies the tables to its own keys
+                     and evicts by its own order, as without a master
+```
+
+| | Without a master | With a master |
+|---|---|---|
+| `SetPoolRules` | this node's table | the cluster's table: the node asked runs it when the call returns, the others after their next heartbeat (5 s by default) |
+| `GetPoolRulesState` | this node's state | one document of the same layout, counts summed over the nodes |
+| A node that joins | starts with `UMBP_POOL_RULES`, or with no table | has the cluster's tables before it stores its first key |
+| A table's `version` | counts the tables the pool was given | the master's number for the write, the same on every node |
+| The four decisions | on the node | on the node: the master is asked about no put, read or eviction |
+
+The master keeps two things: the tables, under a **generation** that grows
+with every write, and the last state document of each node. It keeps no key.
+A node keeps the generation it runs.
+
+**The cluster's state document** has the layout of section 5, so a program
+that reads one store reads a cluster unchanged. What differs:
+
+| Field | In the cluster's document |
+|---|---|
+| `pools.<pool>.classes` | every count is the sum over the nodes; `mean_residency_s` is the mean over all their dropped keys |
+| `pools.<pool>.table` | the cluster's table. For a pool the cluster has no table for: the first node's, with `"split": true` where another node's says something else |
+| `now_unix_s` | of the oldest node document in the sum |
+| `started_unix_s` | the last moment the sum lost history: a node's counters began, or a node that had reported left. A reader sees either as a restart |
+| `eviction_watermarks` | every node's, as `"<node>:<backend>"` |
+| `generation` | of the cluster's tables |
+| `nodes.<node>` | `generation`: the tables that node last said it runs; `started_unix_s`, `now_unix_s`, `age_s`: of its state document |
+
+How fresh it is: a node sends its state with its heartbeat, at most once a
+second (a heartbeat comes every 5 s on an idle node and sooner on one that
+stores keys). The node a read goes through is counted as of the read.
+
+What holds across failures and versions:
+
+- **The newest write wins, pool by pool.** A table's version is the time of
+  its write in milliseconds, raised to stay above the one before it, so a
+  write is newer than every earlier one without the master storing anything.
+- **A master that restarts learns the tables from its nodes**, as it learns
+  their keys. It asks each node that runs tables it did not give out, before
+  it gives that node any. For each pool it keeps the table with the highest
+  version, and a table written at the new master itself counts as newer than
+  all of them. A table is only ever replaced, never taken away: the tables of
+  a cluster only gain pools. The nodes run the tables they have meanwhile.
+- **A start-up file is the node's own.** A table from `UMBP_POOL_RULES` stays
+  in force on its node until the cluster has a table for that pool; pools the
+  cluster has no table for stay each node's.
+- **A table a node cannot take** (a node of another version) leaves that node
+  on the tables it has, with the reason in its log; `nodes.<node>.generation`
+  shows it behind.
+- **A master without pool rules** (an older one) leaves every node with its
+  own tables and its own state, as without a master. When the master does not
+  answer, `SetPoolRules` fails with the reason and `GetPoolRulesState` returns
+  nothing: a node's own state is not passed off as the cluster's.
+
 ## How the classes are kept
 
 The pool has one table of its stored keys, under one lock. An entry says which
@@ -310,10 +381,14 @@ which a put, a read, a move or a drop already holds when it tells the rules.
 
 ## Limits in this version
 
-- **Tables are per node.** A class is recorded on the node that stores the
-  key, and that node's tables decide. `SetPoolRules`, `UMBP_POOL_RULES`,
-  `GetPoolRulesState` and `BatchSetKeyClass` act on the node that receives the
-  call, so give every node the tables it should apply.
+- **Without a master, everything is per node.** A class is recorded on the
+  node that stores the key, and that node's tables decide.
+- **With a master, these are still per node.** `BatchSetKeyClass` re-tags the
+  keys stored on the node that receives the call, `ListPoolObjects` lists that
+  node's objects and `SetEvictionWatermarks` sets that node's watermarks.
+  `lost` counts a key put again on the node that dropped it, not on another.
+  `UMBP_POOL_RULES` is read by each node, not by the master. There is one
+  table for the cluster, not one per group of nodes.
 - **A re-cached copy has no class.** A node that keeps a copy of a key it read
   from another node stores that copy without a class: a read does not carry
   the class. On that node the copy ages at weight 1, follows the tier's own

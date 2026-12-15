@@ -415,6 +415,7 @@ add_library(
   distributed/benchmark/workload_trace.cpp
   distributed/benchmark/workload_trace_recorder.cpp
   distributed/master/in_memory_master_metadata_store.cpp
+  distributed/master/cluster_pool_rules.cpp
   distributed/master/master_server.cpp
   distributed/master/master_client.cpp
   distributed/master/rpc_latency_timer.cpp
@@ -448,6 +449,7 @@ add_library(
   distributed/pool/pool_rule_table.cpp
   distributed/pool/pool_rules_state.cpp
   distributed/pool/pool_rules.cpp
+  distributed/pool/pool_rules_follower.cpp
   distributed/pool/tier_transition.cpp
   distributed/pool/peer_pool.cpp
   distributed/peer/peer_service.cpp

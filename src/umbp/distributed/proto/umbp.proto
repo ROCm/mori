@@ -70,6 +70,51 @@ message BufferMemoryDesc {
 }
 
 // ============================================================
+//  Pool rules in a cluster
+// ============================================================
+
+// One exchange between a node and the master (pool_rules_exchange.h): the
+// report goes in a request and the update comes back in its response.  It
+// rides on RegisterClient, on every Heartbeat and on the two pool-rules calls
+// below.  A request without a report is from a node that predates this, and a
+// response without an update is from such a master: either side then goes on
+// as it did, each node with its own tables.
+message PoolRulesReport {
+  uint64 generation  = 1;  // of the cluster's tables the node runs; 0: none yet
+  string state_json  = 2;  // the node's state document; empty: nothing new to say
+  string tables_json = 3;  // the cluster's tables as the node runs them, after the master asked
+}
+message PoolRulesUpdate {
+  uint64 generation  = 1;  // of the cluster's tables at the master
+  string tables_json = 2;  // the tables, {"pools": {...}}, when the node is behind
+  bool   want_tables = 3;  // the node runs tables this master did not give it: it asks for them
+}
+
+// Replace one pool's table for every node.  `error` empty: the table was taken
+// and the response's update carries it to the node that called.
+message SetPoolRulesRequest {
+  string node_id             = 1;
+  string pool                = 2;
+  string table_json          = 3;
+  PoolRulesReport pool_rules = 4;
+}
+message SetPoolRulesResponse {
+  string error               = 1;
+  PoolRulesUpdate pool_rules = 2;
+}
+
+// The cluster's state document: the layout of one node's, counts summed.  The
+// caller's report goes in first, so the sum has its counts as of this call.
+message GetPoolRulesStateRequest {
+  string node_id             = 1;
+  PoolRulesReport pool_rules = 2;
+}
+message GetPoolRulesStateResponse {
+  string json                = 1;
+  PoolRulesUpdate pool_rules = 2;
+}
+
+// ============================================================
 //  Client lifecycle
 // ============================================================
 
@@ -94,6 +139,8 @@ message RegisterClientRequest {
   // The peer evicts at its own watermarks (GetEvictionCandidates); the master
   // stops pushing EvictKey to it.  Re-sent on every heartbeat.
   bool peer_driven_eviction = 15;
+  // So a node has the cluster's tables before it stores its first key.
+  PoolRulesReport pool_rules = 16;
 }
 message RegisterClientResponse {
   uint64 heartbeat_interval_ms = 1;  // Recommended heartbeat interval
@@ -101,6 +148,7 @@ message RegisterClientResponse {
   bool supports_max_allocatable_bytes = 3;
   bool supports_logical_tiers = 4;
   bool supports_peer_driven_eviction = 5;
+  PoolRulesUpdate pool_rules = 6;
 }
 
 message UnregisterClientRequest {
@@ -153,6 +201,7 @@ message HeartbeatRequest {
   // Sent only by a node whose eviction follows the master's recency, which
   // local reads would otherwise never reach.
   repeated string local_reads = 10;
+  PoolRulesReport pool_rules = 11;
 }
 
 // A peer over its watermark asks for its own keys on one medium, coldest first
@@ -173,6 +222,7 @@ message HeartbeatResponse {
   ClientStatus status            = 1;
   uint64       acked_seq         = 2;  // master applied up to this seq
   bool         request_full_sync = 3;  // master detected gap; peer reships
+  PoolRulesUpdate pool_rules     = 4;
 }
 
 // ============================================================
@@ -426,4 +476,9 @@ service UMBPMaster {
 
   // Client-side metrics reporting
   rpc ReportMetrics(ReportMetricsRequest) returns (ReportMetricsResponse);
+
+  // Pool rules for the whole cluster: one table for every node, one state
+  // document summed over them.  A master without them answers UNIMPLEMENTED.
+  rpc SetPoolRules     (SetPoolRulesRequest)      returns (SetPoolRulesResponse);
+  rpc GetPoolRulesState(GetPoolRulesStateRequest) returns (GetPoolRulesStateResponse);
 }

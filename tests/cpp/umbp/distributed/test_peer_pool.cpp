@@ -47,6 +47,7 @@
 #include <utility>
 #include <vector>
 
+#include "pool_rules_state_reader.h"
 #include "umbp/distributed/peer/backend/instrumented_backend.h"
 #include "umbp/distributed/peer/backend/mock_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
@@ -2565,33 +2566,6 @@ TEST(PeerPoolLocalEviction, AWatermarkOffloadTierFollowsTheReplacedWatermarks) {
 }
 
 // ---- Pool rules: the four management decisions follow the key's class ----
-
-// Reads one number out of PoolRules::StateJson() by path, e.g.
-// {"pools", "state", "classes", "7", "declined"}.  -1 when the path is absent.
-double StateNumber(const std::string& json, const std::vector<std::string>& path) {
-  google::protobuf::Struct root;
-  if (!google::protobuf::util::JsonStringToMessage(json, &root).ok()) return -1;
-  const google::protobuf::Struct* node = &root;
-  for (size_t i = 0; i < path.size(); ++i) {
-    auto it = node->fields().find(path[i]);
-    if (it == node->fields().end()) return -1;
-    if (i + 1 == path.size()) {
-      return it->second.kind_case() == google::protobuf::Value::kNumberValue
-                 ? it->second.number_value()
-                 : -1;
-    }
-    if (it->second.kind_case() != google::protobuf::Value::kStructValue) return -1;
-    node = &it->second.struct_value();
-  }
-  return -1;
-}
-
-double ClassNumber(const std::string& json, const std::string& pool, const std::string& tag,
-                   const std::vector<std::string>& field) {
-  std::vector<std::string> path = {"pools", pool, "classes", tag};
-  path.insert(path.end(), field.begin(), field.end());
-  return StateNumber(json, path);
-}
 
 // A put that names its class: the pool and tag travel in the request.
 PoolPlacementRequest ClassedRequest(std::string key, const std::string& rule_pool, uint32_t tag,

@@ -182,6 +182,27 @@ bool PoolRules::LoadFile(const std::string& path, std::string* error) {
   return LoadJson(text.str(), error);
 }
 
+bool PoolRules::AdoptTables(const PoolRuleTables& tables, std::string* error) {
+  for (const auto& [pool, table] : tables) {
+    std::string reason;
+    if (!CheckPoolRuleTable(pool, table, &reason)) {
+      if (error != nullptr) *error = "pools." + pool + ": " + reason;
+      return false;
+    }
+  }
+  std::lock_guard<std::mutex> lock(*lock_);
+  for (const auto& [pool, table] : tables) pools_[PoolIndexLocked(pool)].table = table;
+  RefreshFlagsLocked();
+  return true;
+}
+
+PoolRuleTables PoolRules::Tables() const {
+  PoolRuleTables tables;
+  std::lock_guard<std::mutex> lock(*lock_);
+  for (const auto& pool : pools_) tables.emplace(pool.name, pool.table);
+  return tables;
+}
+
 size_t PoolRules::Retag(const std::string& pool, const std::vector<std::string>& keys,
                         const std::vector<uint32_t>& tags, const std::vector<uint64_t>& labels) {
   if (pool.empty() || keys.empty()) return 0;

@@ -34,6 +34,7 @@
 
 #include "mori/metrics/prometheus_metrics_server.hpp"
 #include "umbp/distributed/config.h"
+#include "umbp/distributed/master/cluster_pool_rules.h"
 #include "umbp/distributed/master/eviction_manager.h"
 #include "umbp/distributed/master/in_memory_master_metadata_store.h"
 #include "umbp/distributed/master/master_metadata_store.h"
@@ -72,6 +73,10 @@ class MasterServer {
   // service_ so it outlives the references they hold.
   std::unique_ptr<IMasterMetadataStore> store_;
   Router router_;
+  // The cluster's pool-rule tables and its nodes' state documents.  It knows
+  // no key and nothing of the store above; the service and the reaper tell it
+  // which nodes there are.  Declared before service_, which points at it.
+  ClusterPoolRules pool_rules_;
 
   std::unique_ptr<mori::metrics::MetricsServer> metrics_server_;
   std::unique_ptr<grpc::Server> server_;

@@ -34,6 +34,7 @@
 #include <thread>
 #include <vector>
 
+#include "pool_rules_state_reader.h"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/master/master_client.h"
 #include "umbp/distributed/master/master_server.h"
@@ -245,13 +246,30 @@ TEST_F(CrossNodeSmoke, RemotePutOfAKeyAnotherWriterHoldsCountsAsStored) {
   EXPECT_TRUE(stub->AbortSlot(&abort_ctx, abort_req, &abort_resp).ok());
 }
 
-// The class a put names goes with it to the node the master routes it to: that
-// node's table decides, and the stored object is counted in its class there.
+// With a master a pool's table is the cluster's: written through one node it is
+// every node's, and the state read through any node is their sum.  The class a
+// put names goes with it to the node the master routes it to, where that table
+// decides and the stored object is counted.
 TEST_F(CrossNodeSmoke, ARoutedPutCarriesItsClassToTheNodeThatStoresIt) {
-  const char* const table = R"({"rules": {"7": {"admit": false}}})";
   std::string error;
-  ASSERT_TRUE(client_a_->SetPoolRules("state", table, &error)) << error;
-  ASSERT_TRUE(client_b_->SetPoolRules("state", table, &error)) << error;
+  ASSERT_TRUE(client_a_->SetPoolRules("state", R"({"rules": {"7": {"admit": false}}})", &error))
+      << error;
+  const double generation = StateNumber(client_a_->GetPoolRulesState(), {"generation"});
+  ASSERT_GT(generation, 0);
+  // Node b was not asked and follows on its next heartbeat.  The master lists
+  // for each node what it last said it runs.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  std::string state;
+  do {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    state = client_a_->GetPoolRulesState();
+  } while (StateNumber(state, {"nodes", "node-b", "generation"}) != generation &&
+           std::chrono::steady_clock::now() < deadline);
+  ASSERT_EQ(StateNumber(state, {"nodes", "node-b", "generation"}), generation) << state;
+  // A table the master refuses is refused whichever node passes it on, and
+  // the one in force stays.
+  EXPECT_FALSE(client_b_->SetPoolRules("state", R"({"default": {"weight": 0}})", &error));
+  EXPECT_NE(error.find("weight"), std::string::npos) << error;
 
   auto* src1 = static_cast<char*>(caller_buf_);
   auto* src2 = src1 + kBlockSize;
@@ -264,20 +282,20 @@ TEST_F(CrossNodeSmoke, ARoutedPutCarriesItsClassToTheNodeThatStoresIt) {
   EXPECT_TRUE(WaitForExists(client_b_.get(), "kept"));
   EXPECT_FALSE(client_b_->Exists("declined"));
 
-  const auto count = [](const std::string& text, const std::string& what) {
-    size_t found = 0;
-    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
-      ++found;
-    }
-    return found;
-  };
-  const std::string on_a = client_a_->GetPoolRulesState();
-  const std::string on_b = client_b_->GetPoolRulesState();
+  // A read counts the node it goes through as of the read: after one through
+  // each node the second has both nodes' counts.
+  client_a_->GetPoolRulesState();
+  state = client_b_->GetPoolRulesState();
   // Each put was decided once, by the node it was routed to, whichever that was.
-  EXPECT_EQ(count(on_a + on_b, "\"declined\":1"), 1u) << on_a << on_b;
-  EXPECT_EQ(count(on_a + on_b, "\"admitted\":1,"), 1u) << on_a << on_b;
-  // node-a has one page, so at least one of the two went over the wire to node-b.
-  EXPECT_GE(count(on_b, "\"declared\":1"), 1u) << on_b;
+  EXPECT_EQ(ClassNumber(state, "state", "7", {"declined"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "7", {"admitted"}), 0) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"admitted"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"declined"}), 0) << state;
+  EXPECT_EQ(StateNumber(state, {"pools", "state", "table", "version"}), generation) << state;
+  for (const char* node : {"node-a", "node-b"}) {
+    EXPECT_EQ(StateNumber(state, {"nodes", node, "generation"}), generation) << node;
+    EXPECT_GT(StateNumber(state, {"nodes", node, "now_unix_s"}), 0) << node;
+  }
 }
 
 // ===========================================================================
