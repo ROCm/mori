@@ -363,8 +363,7 @@ def _pipe_constraint(
     if not isinstance(pipe_groups, int) or not 2 <= pipe_groups <= 4:
         # One group is not a pipe: its reduce waits for the whole scatter, as the
         # default schedule's does, while it still pays for the pipe's in-order
-        # posts and remote signals, and runs without the drain, whose quiet
-        # re-rings a lost doorbell before any cross-rank wait.
+        # posts and remote signals.
         return (
             f"pipe_groups must be 0 (off) or 2-4, got {pipe_groups!r} "
             "(one group pipelines nothing)"

@@ -596,7 +596,9 @@ behind the scatter, without the phases in between:
 - **In the GEMM.** The epilogue posts every destination's chunks in chunk order. The last
   chunk of each of `N` groups carries a remote signal.
 - **In one kernel after the GEMM** (`reduce_pipe`), for each group:
-  1. wait for every peer's signal;
+  1. wait for every peer's signal. The drain kernel is what re-rings a queue whose last
+     doorbell was lost, so this wait does it instead: once the signals have stood still
+     for 1 ms, block 0 rings this rank's own queues again, one peer's queue per kick;
   2. reduce those rows of the rank's slice;
   3. the block that completes the group posts the group's gather to every peer, on the
      same SDMA queue as the scatter.
@@ -650,10 +652,9 @@ which times one call per graph, agrees: 1547.4 µs with `--pipe-groups 0` and 15
 `--pipe-groups 2`.
 
 The A/A noise was 0.02-0.10%. `pipe_groups=4` was worse than 2 at 4096-16384 (at 16384,
-1517.8 against 1508.0). `pipe_groups=1` equals the baseline: it pipelines nothing. One group
-still posts in order and signals, and it runs without the drain that re-rings a lost
-doorbell before the cross-rank wait, so the op refuses `pipe_groups=1` and runs the default
-schedule at an M whose chunks would give one group.
+1517.8 against 1508.0). `pipe_groups=1` equals the baseline: it pipelines nothing, while it
+still pays for the in-order posts and the remote signals. So the op refuses `pipe_groups=1`
+and runs the default schedule at an M whose chunks would give one group.
 
 Two more savings were measured with the pipe and are not in the op:
 - fewer scatter chunks at M=4096 and 8192;
