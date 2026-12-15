@@ -102,6 +102,7 @@ def counted(
     chain: Sequence[str],
     tiers: Sequence[str],
     structural: Callable[[Mapping[str, object]], list],
+    reads_by_tier: bool = True,
 ) -> list:
     """Two findings, each of a class whose rule in force still sends it down (demote on, retain_s
     0) and that is no chain class:
@@ -176,7 +177,8 @@ def counted(
                     )
                 )
             elif (
-                not n("admitted_per_s") > 0
+                reads_by_tier  # else "never read below" would be a counter that is not there
+                and not n("admitted_per_s") > 0
                 and n("demoted_per_s") > 0
                 and few(below, n("demoted_per_s")) <= UNREAD_P
             ):
@@ -222,6 +224,7 @@ def dense(
     no_admit: bool = False,
     least_s: float = DENSE_S,
     defaults: Mapping[str, Mapping[str, object]] | None = None,
+    reads_by_tier: bool = True,
 ) -> list:
     """Rule changes by what a class's bytes earn over the window, whatever its tag means.
     p[HINTS_DENSITY] is x, the share of the bytes put that one change may touch. Two rankings of
@@ -286,7 +289,8 @@ def dense(
                     "reuse": reuse,
                     "under": under,
                     "yield": reuse / put if put > 0 else 0.0,
-                    "below": under / down if down > 0 else None,
+                    # no ranking by reads below where the store does not count them by tier
+                    "below": under / down if down > 0 and reads_by_tier else None,
                 }
             )
     if not rows:
@@ -323,6 +327,7 @@ def dense(
             r
             for r in rows
             if r["down"] > 0
+            and r["below"] is not None
             and (r["pool"] in chain or p.get(f"{r['c']}.demote", True))
             and not p.get(f"{r['c']}.retain_s", 0)
         ),
@@ -412,12 +417,13 @@ def proposals(
     no_admit: bool = False,
     least_s: float = DENSE_S,
     defaults: Mapping[str, Mapping[str, object]] | None = None,
+    reads_by_tier: bool = True,
 ) -> list:
     """counted(), then dense() where p[HINTS_DENSITY] is given (p[HINTS_DENSE_ONLY]: dense alone)."""
     out = (
         []
         if p.get(HINTS_DENSE_ONLY)
-        else counted(values, seconds, p, pools, chain, tiers, structural)
+        else counted(values, seconds, p, pools, chain, tiers, structural, reads_by_tier)
     )
     if p.get(HINTS_DENSITY):
         out = out + dense(
@@ -432,5 +438,6 @@ def proposals(
             no_admit,
             least_s,
             defaults,
+            reads_by_tier,
         )
     return out

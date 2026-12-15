@@ -100,7 +100,7 @@ store's state. On a store without them:
 
 | Missing from the state | What changes |
 |---|---|
-| `lost`, reads by tier | the metrics that read them stay empty and the first two proposals stay silent; the ranking by yield works from the counters that are there; `promote` reports "which tier the class is read from is unknown" |
+| `lost`, reads by tier | the metrics that read them stay empty and the first two proposals stay silent. The ranking by yield still ranks by reuses per byte put (weight up, weight down, not stored); it makes no "never down" and no "promote on read" proposal, because a store that does not count reads by tier cannot show that a class is never read below. `promote` reports "which tier the class is read from is unknown" |
 | refused puts and bytes | a class's share of the bytes put (a knob's `effect`) counts stored and declined bytes only; the refused share of a class and the limit on it (`umbp_no_refused`) are not declared |
 | watermarks | the state shows a tier only once a key is on it, and `weight` reports "the eviction watermark of tier X is unknown". Give both to `state.facts()`: `tiers=("DRAM", "SSD")` and `start={"umbp.watermarks.DRAM.high": 0.95, "umbp.watermarks.DRAM.low": 0.9, ...}` from the policy file |
 

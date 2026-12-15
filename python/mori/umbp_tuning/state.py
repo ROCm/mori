@@ -260,6 +260,11 @@ def facts(
             for e in st.get("pools", {}).values()
             for c in e.get("classes", {}).values()
         ),
+        "umbp.counts_reads_by_tier": any(
+            "reads_by_tier" in c
+            for e in st.get("pools", {}).values()
+            for c in e.get("classes", {}).values()
+        ),
         "umbp.rule_defaults": {
             p: {**RULE, **((e.get("table") or {}).get("default") or {})}
             for p, e in st.get("pools", {}).items()

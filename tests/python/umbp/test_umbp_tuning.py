@@ -33,13 +33,15 @@ from mori.umbp_tuning import catalog, proposals, rules, state, writes
 
 def a_state(**over):
     """A pool-rules state as GetPoolRulesState gives it, with the fields a store with run-time
-    watermarks and refusal counts adds."""
+    watermarks and the extra counters (refusals, lost keys, reads by tier) adds."""
     cls = lambda **kw: {  # noqa: E731
         "admitted": 10,
         "admitted_bytes": 1000,
         "declined": 0,
         "declined_bytes": 0,
         "refused": 0,
+        "lost": 0,
+        "reads_by_tier": {"DRAM": 2, "SSD": 1},
         "demoted": 4,
         "demoted_bytes": 400,
         "reuse_by_idle": [1] * rules.IDLE_BUCKETS,
@@ -354,12 +356,14 @@ def test_few_is_a_poisson_tail():
 
 
 def plain_state():
-    """The state of a store without the extra fields: no watermarks, no refusal counts."""
+    """The state of a store without the extra fields: no watermarks, no counts of refusals, of
+    lost keys or of reads by tier."""
     st = a_state()
     del st["eviction_watermarks"]
     for pool in st["pools"].values():
         for c in pool["classes"].values():
-            del c["refused"]
+            for name in ("refused", "lost", "reads_by_tier"):
+                del c[name]
     return st
 
 
@@ -565,3 +569,40 @@ def test_a_store_that_counts_no_refusals_has_no_limit_on_them():
             {k: v for k, v in facts.items() if k != "umbp.counts_refusals"}
         ).limits
     )
+
+
+def test_no_class_is_never_read_below_where_reads_by_tier_are_not_counted():
+    """A window of such a store has no reads-by-tier series at all, which is not "0 reads from
+    the lower tier": nothing is taken off the lower tier or left to promote on that."""
+    full, plain = state.facts(a_state()), state.facts(plain_state())
+    assert (full["umbp.counts_reads_by_tier"], plain["umbp.counts_reads_by_tier"]) == (
+        True,
+        False,
+    )
+    pools = full["umbp.pools"]
+    v = window(pools, **{"umbp.state.12.reuse_by_idle_per_s.3": 5.0})
+    p = {rules.HINTS_DENSITY: 0.3, rules.HINTS_DENSE_ONLY: True}
+    with_counts = [h["values"] for h in catalog.catalog(full).hints(v, 900.0, p)]
+    # every class reads as never read below: with the counter that is a finding
+    assert {"umbp.kv.10.retain_s": 32} in with_counts
+    without = [h["values"] for h in catalog.catalog(plain).hints(v, 900.0, p)]
+    assert without  # the ranking by reuse a byte put is still made
+    assert {"umbp.kv.10.weight": 4.0} in without and {
+        "umbp.state.12.weight": 0.25
+    } in without
+    never_down = [
+        h
+        for h in without
+        if any(n.endswith((".demote", ".retain_s", ".promote")) for n in h)
+    ]
+    assert never_down == []
+    # the finding from counts alone: a class only re-tagged into, with no read below
+    v = window(
+        pools, **{"umbp.state.12.admitted_per_s": 0.0, "umbp.state.12.lost_per_s": 1.0}
+    )
+    v["umbp.state.1.reuse_by_idle_per_s.9"] = 1.0
+    losing = {rules.HINTS_LOSING: 0}
+    assert [h["values"] for h in catalog.catalog(full).hints(v, 900.0, losing)] == [
+        {"umbp.state.12.demote": False}
+    ]
+    assert catalog.catalog(plain).hints(v, 900.0, losing) == []
