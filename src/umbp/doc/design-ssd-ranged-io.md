@@ -33,8 +33,8 @@ bare `TierBackend` and must not pull in `LocalStorageManager` or
 the distributed path, not local mode leaking in. See §9 for the rest of the
 non-goals.
 
-Companion reading: [`design-backend-agnostic-refactor.md`](design-backend-agnostic-refactor.md)
-for the `MediumBackend` split, [`design-tree-connector-port.md`](design-tree-connector-port.md)
+Companion reading: `medium_backend.h` for the `MediumBackend` split,
+[`design-tree-connector-port.md`](design-tree-connector-port.md)
 §10.3/§12 for how ranged I/O entered the distributed data plane, and
 [`pure-ssd-mode.md`](pure-ssd-mode.md) for the deployment this work serves.
 

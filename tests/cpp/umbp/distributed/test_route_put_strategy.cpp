@@ -115,7 +115,7 @@ TEST(MostAvailableNoneTest, PicksTheOnlyTierWithRoom) {
 // INVERTS the old SsdIsNotADirectPutTarget.  Phase 4 treats every medium as
 // equivalent, so a tier a node advertises capacity for is a tier it accepts
 // puts on.  When SSD returns as an SsdBackend that genuinely takes no direct
-// puts, it advertises that itself (design doc §3 put_eligible) — the router
+// puts, it advertises that itself — the router
 // does not assume it.
 TEST(MostAvailableNoneTest, EveryAdvertisedTierIsAValidPutTarget) {
   ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
@@ -383,7 +383,7 @@ TEST(ConfigurableRoutePut, OrderAndDedupPreserved) {
 
 // INVERTS the old NeverRoutesToSsd.  Phase 4 removed the "SSD is not a direct
 // put target" rule from the router; a medium that cannot take direct puts will
-// advertise that itself when one exists (design doc §3 put_eligible).
+// advertise that itself when one exists.
 TEST(ConfigurableRoutePut, RoutesToSsdLikeAnyOtherAdvertisedTier) {
   ConfigurableRoutePutStrategy strat(Algo::kMostAvailable, Affinity::kNone);
   std::vector<ClientRecord> only_ssd{

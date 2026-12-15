@@ -949,7 +949,7 @@ bool PoolClient::Init() {
     if (!master_client_) backend->SetEventPublishing(false);
 
     // Narrowed to MemoryRegistrar: a backend publishes endpoints, it does not
-    // move bytes, and that is a compile-time fact (design doc §5 Rule C).
+    // move bytes, and that is a compile-time fact (see MemoryRegistrar).
     if (!backend->Init(static_cast<MemoryRegistrar*>(transfer_engine_.get()))) {
       MORI_UMBP_ERROR("[PoolClient] backend '{}' ({}) Init failed", backend_config.name,
                       TierTypeName(backend_config.tier));

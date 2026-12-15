@@ -411,7 +411,7 @@ class PoolClient {
 
   std::unique_ptr<PeerServiceServer> peer_service_;
 
-  // The one byte-moving path (design doc §4).  PoolClient owns the engine;
+  // The one byte-moving path (see transfer_engine.h).  PoolClient owns the engine;
   // backends receive it narrowed to MemoryRegistrar at Init, so they can
   // publish endpoints but cannot transfer.
   //

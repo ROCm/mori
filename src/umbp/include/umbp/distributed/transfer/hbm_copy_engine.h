@@ -52,9 +52,9 @@ struct ResolvedEntry;
 //
 // The REMOTE side of HBM already worked before this engine and still does not
 // route here: a peer's HBM is reached through mori-io, whose MemoryDesc carries
-// loc=GPU on the wire already (design doc §2, "this is why the remote path
-// already works against an HBM peer unmodified, and why the local fast path
-// does not").  This engine closes exactly the local half of that sentence.
+// loc=GPU on the wire already.  That is why the remote path already works
+// against an HBM peer unmodified, and why the local fast path did not.  This
+// engine closes exactly the local half of that sentence.
 //
 // SELECTION IS DISJOINT, not preference-ordered.  The three engines partition
 // the (src, dst) space with no overlap, so CompositeTransferEngine's
