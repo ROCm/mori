@@ -8,8 +8,8 @@ the other.
 
 Both core maintainers are lead core maintainers.
 
-- [@jhchouuu](https://github.com/jhchouuu) (lead)
 - [@TianDi101](https://github.com/TianDi101) (lead)
+- [@jhchouuu](https://github.com/jhchouuu) (lead)
 
 Core maintainers own each path that no module below claims. Examples are `docs`,
 `README.md`, `src/pybind`, `src/application`, `src/jit`, and the profiler code.
@@ -56,7 +56,6 @@ tables above, and it does not replace `CODEOWNERS`: the three complement each ot
 - [@yangyuhuiling](https://github.com/yangyuhuiling): MORI-CCO and MORI-FUSED
 - [@zhangfei829](https://github.com/zhangfei829): MORI-EP, MORI-CCL
 - [@kawhil-amd](https://github.com/kawhil-amd): MORI-EP, MORI-CCO and MORI-FUSED
-
 
 ## Responsibilities
 
