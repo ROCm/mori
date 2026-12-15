@@ -24,13 +24,18 @@ jobs:
     env:
       IMAGE: rocm/mori:manylinux-rocm${{ matrix.rocm }}
       MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64
-      # docker/Dockerfile.manylinux arguments for ROCm 7.2.4: the py3.10 lane's
-      # image, and the one both lanes build the cco device bitcode in.
+      # docker/Dockerfile.manylinux arguments for ROCm 7.2.4: the image both
+      # lanes build the cco device bitcode in.
       ROCM_7_2_4_ARGS: >-
         --build-arg ROCM_VERSION=7.2.4
         --build-arg ROCM_REPO=https://repo.radeon.com/rocm/rhel8/7.2.4/main
         --build-arg ROCM_GPG=https://repo.radeon.com/rocm/rocm.gpg.key
         --build-arg "ROCM_PACKAGES=rocm-hip-runtime-devel rocm-smi-lib"
+      # ... and for ROCm 7.14, the py3.11 lane's image.
+      ROCM_7_14_ARGS: >-
+        --build-arg ROCM_VERSION=7.14
+        --build-arg ROCM_REPO=https://repo.amd.com/rocm/packages-multi-arch/rhel8/x86_64
+        --build-arg ROCM_GPG=https://repo.amd.com/rocm/packages-multi-arch/gpg/rocm.gpg
     strategy:
       fail-fast: false
       matrix:
@@ -38,10 +43,12 @@ jobs:
           # Built in docker/Dockerfile.manylinux, so a wheel needs nothing newer
           # than glibc 2.28 instead of the glibc/libstdc++ of the Ubuntu image that
           # ships its Python. Each lane builds against the ROCm its test image
-          # below runs: 7.2.4 for py3.10, so a 7.x wheel is still built and tested
-          # every night, and 10.1, the Dockerfile's default, for py3.12.
-          - python: "3.10"
-            rocm: "7.2.4"
+          # below runs: 7.14 for py3.11, so a 7.x wheel is still built and tested
+          # every night, and 10.1, the Dockerfile's default, for py3.12. The 7.x
+          # lane is py3.11 because ROCm ships no ubuntu24.04 py3.10 image, and the
+          # MI355X-AINIC hosts' RDMA libraries need ubuntu24.04's glibc.
+          - python: "3.11"
+            rocm: "7.14"
           - python: "3.12"
             rocm: "10.1"
     steps:
@@ -74,15 +81,15 @@ jobs:
             rm -rf /runner_temp/dist /runner_temp/dist-pypi || true
 
       - name: Build manylinux image
-        run: $CT build --network=host ${{ matrix.rocm == '7.2.4' && env.ROCM_7_2_4_ARGS || '' }} -t $IMAGE -f docker/Dockerfile.manylinux .
+        run: $CT build --network=host ${{ matrix.rocm == '7.14' && env.ROCM_7_14_ARGS || '' }} -t $IMAGE -f docker/Dockerfile.manylinux .
 
       # The wheels carry the cco device bitcode, so a machine without hipcc can
       # still compile FlyDSL and Triton kernels. A bitcode can be read only by an
       # LLVM at least as new as the one that wrote it, and both frameworks bundle
       # their own (LLVM 23 and 24). So both lanes take it from the oldest ROCm,
-      # 7.2.4 (LLVM 22), not from the ROCm they build the wheel against; for the
-      # py3.10 lane this image is the one just built. setup.py keeps a build it
-      # finds in python/mori/cco/device/aot (MORI_CCO_AOT_ARCHS below).
+      # 7.2.4 (LLVM 22), not from the ROCm they build the wheel against.
+      # setup.py keeps a build it finds in python/mori/cco/device/aot
+      # (MORI_CCO_AOT_ARCHS below).
       - name: Build cco device bitcode (ROCm 7.2.4)
         env:
           BITCODE_IMAGE: rocm/mori:manylinux-rocm7.2.4
@@ -215,9 +222,16 @@ jobs:
           # TCP connections from the host itself, so rank 1 spins in "retrying
           # connection to root" for 1500 attempts instead of failing.
           - platform: MI355X_AINIC
-            python: "3.10"
+            python: "3.11"
             runner: [self-hosted, MI355X-AINIC-PIT-G17]
-            base_image: rocm/pytorch:rocm7.2.4_ubuntu22.04_py3.10_pytorch_release_2.8.0
+            base_image: rocm/pytorch:rocm7.14.1_ubuntu24.04_py3.11_pytorch_release_2.11.0
+            # ROCm 7.14's dev packages live in their own apt repo, as in ci.yml's
+            # intranode-test-rocm714. Single-quoted so the value also survives the
+            # double-quoted ssh command that builds node2's image.
+            build_args: &rocm714-build-args >-
+              --build-arg ROCM_APT_VERSION=7.14
+              --build-arg ROCM_APT_GPG=https://repo.amd.com/rocm/packages-multi-arch/gpg/rocm.gpg
+              --build-arg 'ROCM_APT_LIST=https://repo.amd.com/rocm/packages-multi-arch/ubuntu{ubuntu} stable main'
             rdma_devices: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
             rdma_sl: 3
             rdma_tc: 104
@@ -294,7 +308,7 @@ jobs:
           path: ${{ github.workspace }}/_wheels
 
       - name: Build CI image
-        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev .
+        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} ${{ matrix.build_args }} -t $IMAGE -f docker/Dockerfile.dev .
 
       - name: Start container
         run: |
@@ -463,9 +477,10 @@ jobs:
         include:
           # node1 is the runner itself (mi355-gpu-49); node2 is mi355-gpu-50.
           - platform: MI355X_AINIC
-            python: "3.10"
+            python: "3.11"
             runner: [self-hosted, MI355X-AINIC]
-            base_image: rocm/pytorch:rocm7.2.4_ubuntu22.04_py3.10_pytorch_release_2.8.0
+            base_image: rocm/pytorch:rocm7.14.1_ubuntu24.04_py3.11_pytorch_release_2.11.0
+            build_args: *rocm714-build-args
             node1_host: 10.2.228.18
             node2_host: 10.2.228.19
             node2_port: 22
@@ -484,10 +499,6 @@ jobs:
             # userptr instead. Not in the image: with SVM off every pageable copy is
             # pinned again. Drop it once the hosts' amdgpu-dkms carries the fix.
             hsa_use_svm: 0
-            # The hosts' libibverbs/libionic need glibc 2.38 (ubuntu24.04) and
-            # this base is ubuntu22.04: run the hosts' libionic against the
-            # image's libibverbs (see tools/make_ainic_compat.sh).
-            ionic_compat: true
           - platform: MI355X_AINIC
             python: "3.12"
             runner: [self-hosted, MI355X-AINIC]
@@ -502,7 +513,7 @@ jobs:
             rdma_tc: 104
             ct: podman
             timeout_minutes: 45
-            hsa_use_svm: 0  # as the py3.10 entry
+            hsa_use_svm: 0  # as the py3.11 entry
           # 8x ConnectX-7 NDR on InfiniBand, so no rdma_sl/rdma_tc: mlx5 applies
           # both only on the RoCE path. mlx5_8 is deliberately not in
           # rdma_devices -- it is the 100GbE port behind ens14np0 (the TCP
@@ -552,7 +563,6 @@ jobs:
       MORI_RDMA_TC: ${{ matrix.rdma_tc }}
       MORI_SOCKET_IFNAME: ${{ matrix.node1_ifname }}
       HSA_USE_SVM: ${{ matrix.hsa_use_svm }}
-      MORI_CI_IONIC_COMPAT_DIR: ${{ matrix.ionic_compat && format('{0}/_ionic_compat', github.workspace) || '' }}
       # Perf dashboard capture on node1/rank0 (MI355X_AINIC only for now).
       MORI_PERF_OUT: ${{ matrix.platform == 'MI355X_AINIC' && format('{0}/_perf/perf.jsonl', github.workspace) || '' }}
       MORI_PERF_RUN_ID: ${{ github.run_id }}
@@ -593,17 +603,7 @@ jobs:
           path: ${{ github.workspace }}/_wheels
 
       - name: Build CI image
-        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev .
-
-      # Into the workspace, so the rsync in "Start container on node2" carries it
-      # there too: both nodes run the same AINIC software.
-      - name: Build ionic compat lib
-        if: matrix.ionic_compat
-        run: |
-          $CT run --rm --network=host \
-            -v /opt/amd/ainic/deb-repo:/opt/amd/ainic/deb-repo:ro \
-            -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE -w $GITHUB_WORKSPACE $IMAGE \
-            bash tools/make_ainic_compat.sh /opt/amd/ainic/deb-repo $MORI_CI_IONIC_COMPAT_DIR
+        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} ${{ matrix.build_args }} -t $IMAGE -f docker/Dockerfile.dev .
 
       - name: Start container on node1
         run: |
@@ -667,8 +667,8 @@ jobs:
             $(whoami)@$NODE2_HOST:$GITHUB_WORKSPACE/
           ssh $SSH_OPTS -p $NODE2_PORT $(whoami)@$NODE2_HOST "
             cd $GITHUB_WORKSPACE &&
-            $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev . &&
-            MORI_CI_IONIC_COMPAT_DIR=$MORI_CI_IONIC_COMPAT_DIR CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
+            $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} ${{ matrix.build_args }} -t $IMAGE -f docker/Dockerfile.dev . &&
+            CONTAINER_RUNTIME=$CT ./docker/ci_run.sh --name $CONTAINER \
               -e MORI_RDMA_DEVICES=$MORI_RDMA_DEVICES \
               -e MORI_RDMA_SL=$MORI_RDMA_SL \
               -e MORI_RDMA_TC=$MORI_RDMA_TC \
@@ -1084,8 +1084,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - python: "3.10"
-            base_image: rocm/pytorch:rocm7.2.4_ubuntu22.04_py3.10_pytorch_release_2.8.0
+          - python: "3.11"
+            base_image: rocm/pytorch:rocm7.14.1_ubuntu24.04_py3.11_pytorch_release_2.11.0
+            build_args: *rocm714-build-args
           - python: "3.12"
             base_image: rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0
     env:
@@ -1104,7 +1105,7 @@ jobs:
           path: ${{ runner.temp }}/pypi-wheel
 
       - name: Build CI image
-        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} -t $IMAGE -f docker/Dockerfile.dev .
+        run: $CT build --network=host --build-arg BASE_IMAGE=${{ matrix.base_image }} ${{ matrix.build_args }} -t $IMAGE -f docker/Dockerfile.dev .
 
       - name: Test PyPI wheel
         run: |
