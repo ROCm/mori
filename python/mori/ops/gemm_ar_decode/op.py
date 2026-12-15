@@ -300,13 +300,15 @@ class GemmAllReduceDecodeOp:
 
     A call takes, per rank, ``a_fp8 [M, K]`` float8_e4m3fn with ``a_scale [M, K/32]``
     float8_e8m0fnu (1x32), and the rank's weight shard ``w [N, K]`` through
-    :func:`preshuffle_w` with ``w_scale [N/32, K/32]`` float8_e8m0fnu (32x32). It returns
+    :func:`preshuffle_w` with ``w_scale [N/32, K/32]`` float8_e8m0fnu (32x32), all on the
+    op's device; it checks their dtypes, shapes and device on the host. It returns
     ``y = sum over ranks of dequant(a) @ dequant(w).T`` as ``[M, N]`` BF16, and ``y_fp8``
     ``[M, N]`` float8_e4m3fn with ``y_scale [M, N/32]`` float8_e8m0fnu, its MXFP8 1x32
     quant. The outputs are views of buffers this op owns, rewritten by the next call.
 
-    The call runs on the current stream with no host synchronisation and can be captured
-    in a CUDA graph. Rows are independent: padding rows of ``a`` never reach other rows.
+    The call runs on the current stream of the op's device, whichever device is current,
+    with no host synchronisation, and can be captured in a CUDA graph. Rows are
+    independent: padding rows of ``a`` never reach other rows.
     """
 
     def __init__(
@@ -324,11 +326,12 @@ class GemmAllReduceDecodeOp:
         reason = supports(self.world_size, n=n, k=k, m_max=m_max)
         if reason:
             raise ValueError(f"GemmAllReduceDecodeOp: {reason}")
-        self.device = (
-            torch.device("cuda", torch.cuda.current_device())
-            if device is None
-            else torch.device(device)
-        )
+        dev = torch.device("cuda" if device is None else device)
+        if dev.type != "cuda":
+            raise ValueError(f"GemmAllReduceDecodeOp: device={dev}: a GPU")
+        if dev.index is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+        self.device = dev
         arch = torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0]
         if arch != ARCH:
             raise ValueError(f"GemmAllReduceDecodeOp: built for {ARCH}, not {arch}")
@@ -452,6 +455,26 @@ class GemmAllReduceDecodeOp:
             raise ValueError(f"M={m}: 1 to m_max={self.m_max}")
         return self._plans[m]
 
+    def _check_operands(self, a_fp8, w_preshuffled, a_scale, w_scale) -> int:
+        """M of a call, once its operands' dtypes, shapes and device are what the GEMM
+        takes (host-side only: nothing here runs in a graph replay)."""
+        n, k = self.n, self.k
+        m = a_fp8.shape[0] if a_fp8.dim() == 2 else None
+        fp8, e8m0 = torch.float8_e4m3fn, torch.float8_e8m0fnu
+        for name, t, dtype, shape in (
+            ("a_fp8", a_fp8, fp8, (m, k)),
+            ("a_scale", a_scale, e8m0, (m, k // 32)),
+            ("w_preshuffled", w_preshuffled, fp8, (n, k)),
+            ("w_scale", w_scale, e8m0, (n // 32, k // 32)),
+        ):
+            if t.dtype != dtype or tuple(t.shape) != shape or t.device != self.device:
+                want = ", ".join("M" if d is None else str(d) for d in shape)
+                raise ValueError(
+                    f"GemmAllReduceDecodeOp: {name} must be [{want}] {dtype} on "
+                    f"{self.device}, not {list(t.shape)} {t.dtype} on {t.device}"
+                )
+        return m
+
     def __call__(
         self,
         a_fp8: torch.Tensor,
@@ -459,13 +482,19 @@ class GemmAllReduceDecodeOp:
         a_scale: torch.Tensor,
         w_scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        m = a_fp8.shape[0]
+        m = self._check_operands(a_fp8, w_preshuffled, a_scale, w_scale)
+        # The GEMM and the all-reduce both go to this op's device and its current stream,
+        # whichever device is current.
+        with torch.cuda.device(self.device):
+            return self._launch(m, a_fp8, w_preshuffled, a_scale, w_scale)
+
+    def _launch(self, m, a_fp8, w_preshuffled, a_scale, w_scale):
         p = self.plan(m)
         y_in = (self._y_uc if p.uncached else self._y_in)[:m]
         _run_gemm(p.gemm, a_fp8, a_scale, w_preshuffled, w_scale, y_in)
         y, q, qs = self._y[:m], self._q[:m], self._qs[:m]
         packs = m * self.n * 2 // _PACK
-        stream = torch.cuda.current_stream().cuda_stream
+        stream = torch.cuda.current_stream(self.device).cuda_stream
         if p.ar == "two_stage":
             err = self._lib.arq_launch_two_stage(
                 self._ins_uc if p.uncached else self._ins,
@@ -514,23 +543,29 @@ class GemmAllReduceDecodeOp:
 
     def quant_only(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The op's MXFP8 1x32 quant alone, of a BF16 ``[R, N]`` tensor (for tests)."""
-        if x.dtype != torch.bfloat16 or x.dim() != 2 or x.shape[1] % 32:
-            raise ValueError("quant_only takes a BF16 [R, N] tensor with N % 32 == 0")
+        if (
+            x.dtype != torch.bfloat16
+            or x.dim() != 2
+            or x.shape[1] % 32
+            or x.device != self.device
+        ):
+            raise ValueError(
+                f"quant_only takes a BF16 [R, N] tensor with N % 32 == 0 on {self.device}"
+            )
         x = x.contiguous()
         q = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
         qs = torch.empty(
             x.shape[0], x.shape[1] // 32, dtype=torch.uint8, device=x.device
         )
-        _check(
-            self._lib.arq_quant(
+        with torch.cuda.device(self.device):
+            err = self._lib.arq_quant(
                 x.data_ptr(),
                 q.data_ptr(),
                 qs.data_ptr(),
                 x.numel() // 8,
-                torch.cuda.current_stream().cuda_stream,
-            ),
-            "quant",
-        )
+                torch.cuda.current_stream(self.device).cuda_stream,
+            )
+        _check(err, "quant")
         return q.view(torch.float8_e4m3fn), qs.view(torch.float8_e8m0fnu)
 
     def debug_preset_counters(self, value: int) -> None:
@@ -538,15 +573,17 @@ class GemmAllReduceDecodeOp:
         test can run calls across a 2^32 wrap."""
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
-        _check(
-            self._lib.arq_memset_sync(self._inbox, 0xFF, self._inbox_bytes), "memset"
-        )
-        _check(
-            self._lib.arq_memset32_sync(
-                self._meta, int(value) & 0xFFFFFFFF, self._sig_bytes // 4
-            ),
-            "memset",
-        )
+        with torch.cuda.device(self.device):  # the memsets sync the current device
+            _check(
+                self._lib.arq_memset_sync(self._inbox, 0xFF, self._inbox_bytes),
+                "memset",
+            )
+            _check(
+                self._lib.arq_memset32_sync(
+                    self._meta, int(value) & 0xFFFFFFFF, self._sig_bytes // 4
+                ),
+                "memset",
+            )
         self._rc1.fill_(int(value) % _NBUF)
         self._rc2.fill_(int(value) % _NBUF)
         torch.cuda.synchronize(self.device)

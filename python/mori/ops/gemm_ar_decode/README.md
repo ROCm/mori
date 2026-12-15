@@ -27,7 +27,9 @@ op.close()
 
 - **The outputs** are views of buffers the op owns, and the next call rewrites them.
 - **Rows are independent**, so padded rows of `a` never reach the valid ones.
-- **The call** runs on the current stream, with no host synchronisation.
+- **The call** runs on the current stream of the op's device, whichever device is current,
+  with no host synchronisation. It checks its operands' dtypes, shapes and device on the
+  host.
 
 ## How it works
 
