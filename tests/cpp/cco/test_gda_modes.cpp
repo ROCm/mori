@@ -29,8 +29,8 @@
 //
 // The 4 MiB buffer + multiple subsequent sub-buffers (resource window per DevComm)
 // also exercises the ROCm hipMemSetAccess sub-buffer regression path
-// (SWDEV-568260, rocm-systems#2516). On ROCm 7.0 - 7.2 it passes through cco's fallback
-// to hsa_amd_vmem_set_access (CcoMemSetAccess), with the stock libamdhip64.so.
+// (SWDEV-568260, rocm-systems#2516); requires the patched libamdhip64.so from
+// docker/Dockerfile.dev to pass.
 //
 // Single process, N threads.
 

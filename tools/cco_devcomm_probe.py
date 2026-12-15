@@ -29,11 +29,6 @@ construction with `ccoMemAlloc: hipMemSetAccess failed ... (invalid argument)`,
 and the stack trace points at whatever happened to call it rather than at the
 runtime.
 
-cco answers that refusal itself (CcoMemSetAccess in src/cco/cco_init.cpp), so
-with a mori that has the fallback the probe passes on those runtimes. A FAIL
-with that message means the installed mori predates the fallback, or that the
-fallback could not grant the access either.
-
 Running the full EP internode test to learn this costs a build plus several
 minutes per attempt. This costs seconds, and it names the cause.
 

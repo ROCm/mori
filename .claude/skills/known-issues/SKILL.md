@@ -11,8 +11,7 @@ description: >-
   scale with the number of peers, or when the user asks whether a perf problem is a MORI
   bug or an environment/toolchain problem. Also: (2) on ROCm 7.0-7.2.x a clr
   hipMemSetAccess sub-buffer bug makes mori-cco 2-node ccoDevCommCreate fail with
-  "hipMemSetAccess ... invalid argument" unless the MORI build has the cco fallback;
-  (3) on ROCm 7.2.x clr routes uncached VMM
+  "hipMemSetAccess ... invalid argument"; (3) on ROCm 7.2.x clr routes uncached VMM
   allocations to the coarse-grained pool, making cco combine ~10-15us slower; (4) amdgpu
   miscounts VRAM registered with a NIC (MoRI-IO, UMBP, Mooncake): later allocations, kernel
   loads or new streams fail with OOM, HIP error 209 or a segfault in HIPStream::stream()
@@ -343,15 +342,14 @@ stay idle, which is itself the tell that the peers are not the destination.
 
 ---
 
-## Issue 2 — ROCm 7.0–7.2.x: `hipMemSetAccess` sub-buffer bug (worked around in cco)
+## Issue 2 — ROCm 7.0–7.2.x: `hipMemSetAccess` sub-buffer bug (cco 2-node cannot start)
 
-**Affects:** `mori-cco` (EPv2) **multi-node**, in a MORI build without the fallback described
-under *What MORI does*. A clr/HIP-runtime bug present in **all ROCm
+**Affects:** `mori-cco` (EPv2) **multi-node**. A clr/HIP-runtime bug present in **all ROCm
 7.0 → 7.2.x releases** (regression from 6.4.x; fixed on clr `develop` 2026-01-26 but not
 back-ported to any 7.2.x release branch). ROCm **7.14+** already has the fix. `mori-shmem`
 (EPv1) is unaffected.
 
-**Symptom** (MORI build without the fallback): `ccoDevCommCreate` fails during window setup:
+**Symptom:** `ccoDevCommCreate` fails during window setup:
 
 ```
 [shmem] [error] ccoMemAlloc: hipMemSetAccess failed after retries: 1 (invalid argument)
@@ -359,9 +357,7 @@ back-ported to any 7.2.x release branch). ROCm **7.14+** already has the fix. `m
 RuntimeError: ccoDevCommCreate failed: -1
 ```
 
-Single-node cco usually still passes; the failure shows up cross-node, and on one node where
-windows of different sizes share a communicator (`tests/cpp/cco/test_gda_modes` and
-`test_lsa_memcheck` on stock 7.2.4). **`CCO_GDR_CAPABLE=0`
+Single-node cco usually still passes; the failure shows up cross-node. **`CCO_GDR_CAPABLE=0`
 does not help** — the trigger is sub-buffer geometry, not GPUDirect-RDMA.
 
 **Root cause:** `hipMemSetAccess` validates coverage by walking the parent reservation's
@@ -371,20 +367,7 @@ reserves one flat VA (`hipMemAddressReserve`) and maps several **different-sized
 (sub-buffers) into it, each with its own `hipMemSetAccess`, so every window after the first
 fails. (SWDEV-568260 / ROCm/rocm-systems#2451, commit `be8bcd059`.)
 
-**What MORI does:** cco answers the refusal itself (`CcoMemSetAccess`, `src/cco/cco_init.cpp`).
-
-- When `hipMemSetAccess` returns `hipErrorInvalidValue` and the HIP runtime reports version
-  7.0 – 7.2 (ROCm 7.0 – 7.2.x and the 7.9 – 7.11 previews), cco grants the access with
-  `hsa_amd_vmem_set_access`, the call `hipMemSetAccess` makes once its check has passed.
-- It warns once per process (`MORI_SHMEM_LOG_LEVEL=warn`): `this HIP runtime refuses
-  hipMemSetAccess on valid mappings ... cco grants the access through hsa_amd_vmem_set_access
-  instead`.
-- If the HSA call fails as well, the symptom above appears, preceded by a warning with the
-  HSA error.
-
-**Fix — upgrade, or rebuild clr with the upstream fix and swap `libamdhip64.so`.** A MORI
-build with the fallback needs neither for this issue. The rebuild is still the base for the
-Issue 3 fix.
+**Fix — upgrade, or rebuild clr with the upstream fix and swap `libamdhip64.so`.**
 
 Prefer **ROCm 7.14+**. If you must stay on 7.2.x, rebuild `clr` for your exact version and
 cherry-pick the fix (this is what `docker/Dockerfile.cco` did before the 7.14 move —
