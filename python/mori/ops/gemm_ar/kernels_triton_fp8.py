@@ -68,7 +68,7 @@ import triton.language as tl
 from mori.cco.device.fusion import COUNTER_ORDERS
 from mori.ir.triton import cco
 
-from .kernels_triton_bf16 import _num_xcds, pid_grid, remap_xcd
+from .kernels_triton_bf16 import _num_xcds, _pinned, pid_grid, remap_xcd
 
 #: The FlyDSL kernel's fp8 quantisations, each with the Triton kernel it runs.
 QUANTS = ("ptpc", "blockscale", "mxfp8", "mxfp8_raw")
@@ -907,41 +907,92 @@ def _gemm_afp8wfp8_kernel(
             )
 
 
+#: The tuned gfx950 GEMM-A8W8 DEFAULT.json of 99211b6f4 above M=512: what
+#: fp8_config falls back to for ptpc when the installed tables cannot be read.
+_PINNED_A8W8 = {
+    None: dict(
+        BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=128, GROUP_SIZE_M=4,
+        num_warps=8, num_stages=2, waves_per_eu=4, matrix_instr_nonkdim=16,
+        cache_modifier=None, NUM_KSPLIT=1,
+    ),
+}  # fmt: skip
+
+#: The same for blockscale: the GEMM-A8W8_BLOCKSCALE DEFAULT.json above M=512.
+_PINNED_A8W8_BLOCKSCALE = {
+    None: dict(
+        BLOCK_SIZE_M=128, BLOCK_SIZE_N=256, BLOCK_SIZE_K=128, GROUP_SIZE_M=1,
+        num_warps=4, num_stages=2, waves_per_eu=1, matrix_instr_nonkdim=16,
+        cache_modifier=None, NUM_KSPLIT=1,
+    ),
+}  # fmt: skip
+
+#: And for MX, whose DEFAULT.json has a single 16x32 tile that no fused copy has
+#: run: the 128x128 one both tuned N=5120 files of 99211b6f4 give at M=1024 and
+#: at M=4096, the tile the fused MX copies were checked with.
+_PINNED_AFP8WFP8 = {
+    None: dict(
+        BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=256, GROUP_SIZE_M=1,
+        num_warps=4, num_stages=1, waves_per_eu=0, matrix_instr_nonkdim=0,
+        cache_modifier=None, NUM_KSPLIT=1, N_FIRST=True, REDUCE_BLOCK_SIZE_M=32,
+        REDUCE_BLOCK_SIZE_N=32, FUSED_SPLITK=False,
+    ),
+}  # fmt: skip
+
+
 def fp8_config(quant: str, M: int, N: int, K: int) -> dict:
     """The tuned launch configuration for ``quant``'s fp8 GEMM of ``[M, K] x
     [N, K]^T``, looked up as the kernel's own entry point does in the installed
     aiter (``_get_config``, split-K normalized the way the entry point does).
+    Without the installed tables, 99211b6f4's values for M above 512
+    (``config_source`` says which): its DEFAULT.json for ptpc and blockscale, a
+    tuned tile for MX (``_PINNED_AFP8WFP8``).
 
     An MX configuration that runs the packed-K kernel (small M) gives its
     unpacked fields here, and ``config_source`` says so: the packed kernel is
     not copied.
     """
-    if quant == "ptpc":
-        from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a8w8 import _get_config
+    if quant not in QUANTS:
+        raise ValueError(f"quant={quant!r} is not one of {QUANTS}")
+    try:
+        if quant == "ptpc":
+            from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a8w8 import (
+                _get_config,
+            )
+        elif quant == "blockscale":
+            from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a8w8_blockscale import (
+                _get_config,
+            )
+            from aiter.ops.triton.utils.gemm_config_utils import compute_splitk_params
+        else:
+            from aiter.ops.triton._triton_kernels.gemm.basic.gemm_afp8wfp8 import (
+                _get_config,
+            )
+    except Exception as e:  # not installed, or fails to import
+        if M <= 512:
+            raise
+        import warnings
 
+        table, entry = {
+            "ptpc": (_PINNED_A8W8, "gemm_a8w8"),
+            "blockscale": (_PINNED_A8W8_BLOCKSCALE, "gemm_a8w8_blockscale"),
+        }.get(quant, (_PINNED_AFP8WFP8, "gemm_afp8wfp8"))
+        warnings.warn(
+            f"the tuned {entry} configs are unavailable ({e!r}); using the pinned copy"
+        )
+        return dict(_pinned(table, M, K), config_source="pinned-99211b6f4")
+    if quant == "ptpc":
         config, _ = _get_config(M, N, K)
         source = "tuned"
     elif quant == "blockscale":
-        from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a8w8_blockscale import (
-            _get_config,
-        )
-        from aiter.ops.triton.utils.gemm_config_utils import compute_splitk_params
-
         config, _ = _get_config(M, N, K)
         config = compute_splitk_params(copy.deepcopy(config), K)
         source = "tuned"
-    elif quant in ("mxfp8", "mxfp8_raw"):
-        from aiter.ops.triton._triton_kernels.gemm.basic.gemm_afp8wfp8 import (
-            _get_config,
-        )
-
+    else:
         config, _ = _get_config(M, N, K, config_name=MX_CONFIG)
         config = copy.deepcopy(config)
         source = "tuned"
         if config.pop("packed", None):
             source = "tuned, packed-K config (its unpacked fields)"
-    else:
-        raise ValueError(f"quant={quant!r} is not one of {QUANTS}")
     return dict(config, config_source=source)
 
 

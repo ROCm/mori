@@ -53,7 +53,8 @@ import triton.language as tl
 
 from mori.cco.device.fusion import Segment, segment_args
 from mori.ir.triton import cco
-from mori.ops.gemm_ar.kernels_triton_bf16 import _num_xcds, _pinned, pid_grid, remap_xcd
+from mori.ops.gemm_ar.kernels_triton_bf16 import _num_xcds, pid_grid, remap_xcd
+from mori.ops.gemm_ar.kernels_triton_fp8 import fp8_config
 
 from .layout import MAX_CHUNKS
 
@@ -297,35 +298,12 @@ def _gemm_a8w8_kernel(
         tl.store(c_ptrs, c, mask=c_mask)
 
 
-#: The tuned gfx950 GEMM-A8W8 DEFAULT.json of 99211b6f4 above M=512: the fallback
-#: when the installed tables cannot be read.
-_PINNED_A8W8 = {
-    None: dict(
-        BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=128, GROUP_SIZE_M=4,
-        num_warps=8, num_stages=2, waves_per_eu=4, matrix_instr_nonkdim=16,
-        cache_modifier=None, NUM_KSPLIT=1,
-    ),
-}  # fmt: skip
-
-
 def ag_gemm_config(M: int, N: int, K: int) -> dict:
     """The kernel's tuned launch configuration for an fp8 ``[M, K] x [N, K]^T``
     per-token / per-channel GEMM, looked up as its own entry point (aiter's
     ``gemm_a8w8``) does; without the installed tables, 99211b6f4's values for M
-    above 512."""
-    try:
-        from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a8w8 import _get_config
-    except Exception as e:  # not installed, or fails to import
-        if M <= 512:
-            raise
-        import warnings
-
-        warnings.warn(
-            f"the tuned gemm_a8w8 configs are unavailable ({e!r}); using the pinned copy"
-        )
-        return dict(_pinned(_PINNED_A8W8, M, K), config_source="pinned-99211b6f4")
-    config, _ = _get_config(M, N, K)
-    return dict(config, config_source="tuned")
+    above 512. ``fp8_config``'s for ptpc."""
+    return fp8_config("ptpc", M, N, K)
 
 
 def compile_triton_ag_gemm(
