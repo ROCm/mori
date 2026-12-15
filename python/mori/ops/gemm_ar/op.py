@@ -157,8 +157,8 @@ def padded_m(m: int, world_size: int, block_m: int = DEFAULT_BLOCK_M) -> int:
 def counter_chunks(m_pad: int, world_size: int, block_m: int = DEFAULT_BLOCK_M) -> int:
     """The largest chunk count that divides the row bands per destination.
 
-    Chunks must divide evenly or the completion counter's modulo test never
-    fires and the push is never issued. At small M there are fewer bands than
+    Chunks must divide evenly or the completion counter's test never fires
+    and the push is never issued. At small M there are fewer bands than
     ``MAX_CHUNKS``, so take the largest divisor rather than failing: a fixed 8
     has nothing to divide at ``m_pad = 4096`` (4 bands).
 
@@ -798,8 +798,8 @@ class GemmAllReduceOp:
         self.pipe_groups = pipe_groups
         self.max_shapes = max_shapes
         self.m_max = padded_m(m_max, self.world_size, block_m)
-        #: Which counter set each M uses, assigned in first-seen order. The sets
-        #: are disjoint, so two M values never elect on each other's residue.
+        #: Which counter set each M uses, assigned in first-seen order
+        #: (ArConfig.counter_shape_slots).
         self._shape_slot: dict[_RowPlan, int] = {}
 
         self.window_bytes = self._make_cfg(self.m_max).window_bytes

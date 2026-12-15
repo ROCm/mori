@@ -71,8 +71,9 @@ CCO_DEV int CCO_FUSION_ABI_SYMBOL(CCO_FUSION_ABI_VERSION)() { return CCO_FUSION_
 //
 // Layout, counters and locks are kernels_fused_bf16.py's (ArConfig). The
 // scalars come in as arguments, so a caller with compile-time values gets them
-// folded after inlining. Counters are never reset: "last tile of this chunk,
-// this epoch" is a modulo test, which keeps graph replay correct.
+// folded after inlining. The block that completes a chunk puts its counter back
+// to zero, so every call -- eager or a graph replay -- starts from zero, and a
+// counter never holds more than one chunk's tiles.
 CCO_DEV int cco_fusion_ar_tile_m(int linear, int nBlocks, int ws, int rank, int mTilesPerPeer) {
   const int rest = linear / nBlocks;
   const int tileI = rest / ws;
@@ -297,11 +298,15 @@ __device__ __attribute__((always_inline)) inline void FusionArPost(
 // touches exactly one chunk, and with constant arguments both loops fold to it.
 // The hook is keyed by the tile, so the walk is the caller's choice.
 //
-// The block whose arrival completes a chunk puts it into d's recv slot:
+// The block whose arrival completes a chunk (the count reaches the chunk's
+// tiles) puts the counter back to zero and puts the chunk into d's recv slot:
 // segment 0 (C) and optionally segment 1 (the fp8 wire's scales), on queue
-// d % queues, behind d's submit lock when d has several chunks. Counters are
-// never reset: "last tile of this chunk, this epoch" is a modulo test, which
-// keeps graph replay correct.
+// d % queues, behind d's submit lock when d has several chunks. It resets the
+// counter whether or not it puts (emitPut off, or d this rank), so every call
+// starts from zero: a graph replay is a whole call in stream order, and the
+// count cannot wrap. A modulo test on a count left to run on (this hook's
+// before) elects the wrong tile once the count wraps, unless the chunk's tiles
+// divide 2^32.
 //
 //   ctrOrder         the counter's ordering (FusionCount; gemm_ar's
 //                    atomic_order, 3 = acq_rel by default, whose release half
@@ -353,10 +358,14 @@ CCO_DEV int cco_fusion_ar_tile_done(uint64_t dc, uint64_t win, int blockM, int r
         const uint32_t expected = static_cast<uint32_t>((tileHi - tileLo) * nBlocks);
         uint32_t* ctr = reinterpret_cast<uint32_t*>(mine + counterOff) + (dest * chunks + chunk);
         const uint32_t seq = FusionCount(ctr, ctrOrder) + 1u;
-        if (seq % expected == 0u && emitPut && dest != rank) {
-          FusionArPost(dc, win, mine, rank, dest, chunk, chunks, segHi - segLo, chunkRows, lockOff,
-                       queues, pipeGroupChunks, postedOff, compactSkip, CCO_FUSION_SEG(0),
-                       CCO_FUSION_SEG(1));
+        if (seq == expected) {
+          // Every tile of the chunk has counted: back to zero for the next call.
+          __hip_atomic_fetch_add(ctr, 0u - expected, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          if (emitPut && dest != rank) {
+            FusionArPost(dc, win, mine, rank, dest, chunk, chunks, segHi - segLo, chunkRows,
+                         lockOff, queues, pipeGroupChunks, postedOff, compactSkip,
+                         CCO_FUSION_SEG(0), CCO_FUSION_SEG(1));
+          }
         }
       }
     }

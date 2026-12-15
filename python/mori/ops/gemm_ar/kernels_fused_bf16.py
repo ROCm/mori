@@ -37,11 +37,12 @@ Two halves, each reused rather than rewritten:
   ordering edges it needs are carried over verbatim from the kernel those
   blocks were validated in.
 * **The tile order and the epilogue tail** are ``kernels_fused.py``'s: the
-  destination-rotated chunk-major walk, one monotonic counter per
-  ``(dest, chunk)``, the ``acq_rel`` atomic as the release, and the elected
-  block's locked ``sdma.put`` from this rank's input region into the peer's
-  recv slot. Nothing there depends on the GEMM's precision -- C is BF16 either
-  way -- so the reduce and gather phases (``build_sdma_phases``) are unchanged.
+  destination-rotated chunk-major walk, one counter per ``(dest, chunk)`` that
+  the completing tile puts back to zero, the ``acq_rel`` atomic as the release,
+  and the elected block's locked ``sdma.put`` from this rank's input region
+  into the peer's recv slot. Nothing there depends on the GEMM's precision --
+  C is BF16 either way -- so the reduce and gather phases
+  (``build_sdma_phases``) are unchanged.
 
 Only the default fused-SDMA shape is supported: no ``chunk_bands``, no
 ``relaxed_rows``, no FP8 scatter, no LSA transport. Those are fp8-path

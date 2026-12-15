@@ -38,17 +38,19 @@ was tried and rejected. This docstring covers only what a caller must know.
 
 ## Completion protocol
 
-One monotonic counter per (destination, chunk) in the window
-(``cfg.counter_off``). Every block, after its four ``store_c.store`` calls::
+One counter per (destination, chunk) in the window (``cfg.counter_off``).
+Every block, after its four ``store_c.store`` calls::
 
     s_waitcnt vmcnt(0) ; s_barrier       -- this block's C tile has retired
     thread 0: prev = atomic_add_acq_rel(counter[dest][chunk], 1)
-    if (prev + 1) % tiles_per_chunk == 0 -- I am the last tile of that chunk
+    if prev + 1 == tiles_per_chunk       -- I am the last tile of that chunk
+        counter[dest][chunk] -= tiles_per_chunk   -- back to zero
         sdma.put(dest, ...)              -- fire and forget, no quiet
 
-Counters are never reset, so the modulo test works on every launch and the
-kernel stays CUDA-graph-safe, exactly like the barrier flags in
-``kernels_lsa``.
+The last tile puts the counter back to zero, so every launch starts from zero
+and the kernel stays CUDA-graph-safe: a replay is a whole call in stream order.
+A count left to run on and tested modulo ``tiles_per_chunk`` elects the wrong
+tile once it wraps at 2^32.
 
 ## Relationship to the vendored pipeline
 
@@ -1143,7 +1145,7 @@ def compile_fused_gemm_scatter(
     if N % BLOCK_N:
         raise ValueError(
             f"N={N} must be a multiple of BLOCK_N={BLOCK_N}: the tile count per "
-            "destination has to be a compile-time constant for the modulo test"
+            "destination has to be a compile-time constant for the completion test"
         )
     slice_rows = M // ws
     if rotated and not relaxed_rows and slice_rows % BLOCK_M:

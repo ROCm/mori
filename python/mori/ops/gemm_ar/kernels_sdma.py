@@ -550,7 +550,8 @@ def build_sdma_phases(
     # cross-rank dependency: nothing outside this rank has to happen before the
     # bytes can leave. That makes it the same shape as the GEMM's fused scatter
     # -- produce a contiguous range, elect one block, hand it to a copy engine --
-    # and it reuses that machinery: the submit lock and a monotonic counter.
+    # and it reuses that machinery: the submit lock and a counter the band's last
+    # block puts back to zero.
     #
     # The traversal is band-major rather than flat grid-strided, and that is the
     # whole trick. Under a flat stride every block touches every band, so no
@@ -560,7 +561,8 @@ def build_sdma_phases(
     # covers first.
     #
     # Cost of election is one atomic per (block, band), i.e. red_blocks *
-    # gather_bands per launch. Counting per pack instead would be ~1.8M atomics.
+    # gather_bands per launch, plus one per band for the reset. Counting per pack
+    # instead would be ~1.8M atomics.
 
     if fuse_reduce_push:
         if publish not in ("fence", "writethrough"):
@@ -725,10 +727,12 @@ def build_sdma_phases(
             if tid == fx.Int32(0):
                 ctr = signal_ptr(ctr_base + fx.Int64(band) * fx.Int64(4))
                 seq = fx.Int32(atomic_add_u32(ctr, 1)) + fx.Int32(1)
-                # Monotonic, never reset, so "last block of this band, this
-                # epoch" is a modulo rather than a compare -- the property that
-                # makes graph replay behave like a fresh launch.
-                if seq % fx.Int32(red_blocks) == fx.Int32(0):
+                # The last block of this band puts the ticket back to zero, so
+                # every launch -- a graph replay too -- starts from zero and the
+                # count never wraps (a modulo test on a count left to run on
+                # elects the wrong block once it does).
+                if seq == fx.Int32(red_blocks):
+                    atomic_add_u32(ctr, -red_blocks)
                     for j in range_constexpr(1, ws):
                         dest = (rank + j) % ws
                         # Two bands can be elected at nearly the same moment and

@@ -237,8 +237,8 @@ def case_alternating_m(op, rank, world, m_small, m_large, n, k):
     """Two M values through one instance, alternating, then repeated.
 
     The control region moves with counter_chunks unless it is sized for the
-    capacity, and the election counters carry a residue between shapes unless
-    each shape owns a set. Either one hangs or corrupts the second call.
+    capacity, and election counters that carry a residue between shapes elect
+    on it. Either one hangs or corrupts the second call.
     """
     results = {}
     for label, m in (

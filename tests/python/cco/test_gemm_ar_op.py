@@ -135,10 +135,12 @@ def test_control_region_does_not_move_between_m_values():
 
 
 def test_each_shape_slot_gets_its_own_counters():
-    """Counters are never reset and the election modulus depends on M.
+    """One disjoint counter set per shape, while everything after them stays put.
 
-    Two shapes sharing a set elect on the residue the other left, so the sets
-    have to be disjoint -- while everything after them stays put.
+    The sets were needed while the counters ran on and elected modulo the
+    chunk's tiles, which depend on M: two shapes sharing a set elected on the
+    residue the other left. The counters now return to zero after every call,
+    and the layout keeps the sets apart all the same.
     """
     cfgs = [
         ArConfig(

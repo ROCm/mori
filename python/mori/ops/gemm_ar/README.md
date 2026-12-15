@@ -1803,22 +1803,26 @@ where the copy engines move the same bytes in ~499.
 
 ### Completion protocol
 
-One monotonic counter per (destination, chunk) in the window (`cfg.counter_off`).
+One counter per (destination, chunk) in the window (`cfg.counter_off`).
 Every block, after its four `store_c.store` calls:
 
     s_waitcnt vmcnt(0) ; s_barrier       -- this block's C tile has retired
     __threadfence_system()               -- ...and is visible to the copy engine
     thread 0: prev = atomic_add(counter[dest][chunk], 1)
-    if (prev + 1) % tiles_per_chunk == 0 -- I am the last tile of that chunk
+    if prev + 1 == tiles_per_chunk       -- I am the last tile of that chunk
+        counter[dest][chunk] -= tiles_per_chunk   -- back to zero
         sdma.put(dest, ...)              -- fire and forget, no quiet
 
-Counters are never reset, so the modulo test works on every launch and the kernel
-stays CUDA-graph-safe, exactly like the barrier flags in `ar.kernels_lsa`.
+The last tile puts the counter back to zero, so every launch starts from zero and
+the kernel stays CUDA-graph-safe: a replay is a whole call in stream order. The
+counters used to run on and be tested modulo `tiles_per_chunk`, which elects the
+wrong tile once a count wraps at 2^32 (after 2^32 / `tiles_per_chunk` calls at one
+M), unless `tiles_per_chunk` divides 2^32.
 
 `quiet` is deliberately *not* called here: gcnasm measured fusing it into the
 GEMM as a 1.8-10.7% regression, so the drain kernel does it afterwards. No
 per-destination spin lock either -- gcnasm needed one because several CTAs could
-submit for one destination, whereas the modulo test elects exactly one.
+submit for one destination, whereas the count elects exactly one.
 
 Tiles are walked (chunk, destination, n) with the destination rotated by rank,
 rather than in aiter's linear order. Linear order finishes destination 0's whole
