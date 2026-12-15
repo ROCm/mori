@@ -206,6 +206,24 @@ UMBPConfig WithEmbeddedDefaults(const UMBPConfig& config) {
   return out;
 }
 
+// Keep the RTTI-dependent dispatch in the library so -fno-rtti consumers can
+// include the public header and use clients returned by the factory.
+LifetimeCapabilities IUMBPClient::GetLifetimeCapabilities() {
+  auto* client = dynamic_cast<IContextRetentionClient*>(this);
+  return client ? client->GetLifetimeCapabilities() : LifetimeCapabilities{};
+}
+
+ContextResult IUMBPClient::ReplaceContext(const ContextRevision& id,
+                                          const std::vector<std::string>& keys, uint32_t lease_ms) {
+  auto* client = dynamic_cast<IContextRetentionClient*>(this);
+  return client ? client->ReplaceContext(id, keys, lease_ms) : ContextResult::kUnsupported;
+}
+
+ContextResult IUMBPClient::EndContext(const ContextRevision& id) {
+  auto* client = dynamic_cast<IContextRetentionClient*>(this);
+  return client ? client->EndContext(id) : ContextResult::kUnsupported;
+}
+
 std::unique_ptr<IUMBPClient> CreateUMBPClient(const UMBPConfig& config) {
   std::unique_ptr<IUMBPClient> client;
   if (config.standalone_process.has_value()) {
