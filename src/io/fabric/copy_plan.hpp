@@ -56,7 +56,10 @@ struct SdmaOp {
 };
 // Entries one op carries, and the bytes one entry does: a longer segment is cut,
 // so no entry depends on how a ROCr splits a copy beyond one SDMA packet.
-inline constexpr size_t kSdmaEntriesPerOp = 1024;
+// 4096: on MI455X, 20 KB segments, the copy kernel does 460-570 GB/s; with
+// HSA_SDMA_LINEAR_B2B=0 ops of 1024 entries reach 400-450 and ops of 4096 to
+// 16384 the kernel's rate. With HSA_SDMA_LINEAR_B2B=1 no op size passes 190.
+inline constexpr size_t kSdmaEntriesPerOp = 4096;
 inline constexpr uint64_t kSdmaMaxEntryBytes = 512ull << 20;
 // A plan's segments as SDMA ops, in order. No address is dereferenced.
 std::vector<SdmaOp> PlanSdmaOps(const std::vector<CopySegment>& segments,
