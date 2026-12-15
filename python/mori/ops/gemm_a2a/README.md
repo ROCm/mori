@@ -302,7 +302,7 @@ sample was validated (relL2 1.66e-3).
   from the first wave on, and both rules post the first wave's rows when it
   ends; once the link is busy, when later rows become ready does not matter.
 
-Conditions: 8x MI355X, `crsuse2-m2m-v3-094`, 2026-12-01, image
+Conditions: one node of 8x MI355X, 2026-12-01, image
 `rocm/mori-dev:sglang-0.5.24-rocm10-mi35x-k31pro-de0f491-umbp-v4-moripd-opt4r2-20261114`
 (ROCm 10.0.0, torch 2.11.0+rocm10.0.0, FlyDSL 0.4.2). Timing is as in
 Conditions above, three rounds of at least 3 s per arm; P=4 ran on GPUs 0-3.
@@ -420,13 +420,12 @@ after it, on the same eight shapes at M=2048-16384, three interleaved rounds:
 - The other 18 cells run the same configuration before and after. Their medians
   differ by -0.28% to +0.04%, which is this table's noise.
 
-Conditions: 8x MI355X, `crsuse2-m2m-v3-088`, 2026-12-02, with the image and timing
-of the previous section; mori-op `xiangch/gemm-ar-gfx950` 61526919a plus this
-change. One launch of the fitting sweep at P=8 stopped making progress in
-`8B M=4096 256x256`, under one chunk per wave and the kernel's order, and was
-ended by its timeout. The resumed sweep ran that arm first and finished, and the
-confirmation sweeps finished in one launch each. This stall had the same cause
-as the previous section's (next section).
+Conditions: one node of 8x MI355X, 2026-12-02, with the image and timing of the
+previous section, before and with this change. One launch of the fitting sweep
+at P=8 stopped making progress in `8B M=4096 256x256`, under one chunk per wave
+and the kernel's order, and was ended by its timeout. The resumed sweep ran that
+arm first and finished, and the confirmation sweeps finished in one launch each.
+This stall had the same cause as the previous section's (next section).
 
 ## The bench's stream timing
 

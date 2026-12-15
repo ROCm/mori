@@ -631,7 +631,7 @@ op = GemmAllReduceOp(comm, n=5120, k=2048, m_max=16384, quant="mxfp8_raw", pipe_
 
 **Measured on DeepSeek-V4.1-Flash `wo_b`, TP4.**
 - Shape: `[M, 5120]`, K=2048, `mxfp8_raw`, BF16 on both legs.
-- Node: one MI355X node (crsuse2-m2m-v3-088), 4 of its 8 GPUs.
+- Node: one MI355X node, 4 of its 8 GPUs.
 - Timing: the harness case `gemm_ar_flash_prefill`'s op_harness, with 8 calls per graph, 21
   replays, 3 interleaved rounds with an A/A of the baseline, and the maximum over ranks.
 - Baseline: the same op with `pipe_groups=0`.
