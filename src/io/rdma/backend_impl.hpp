@@ -363,8 +363,8 @@ class ControlPlaneServer {
 
   // Tells `ekey` this engine has unfenced it, and which of its connections were cut.
   // Returns at once: a sender thread, started on first use, delivers it best effort, so
-  // an unreachable peer holds up only that thread, for at most the control-plane timeout,
-  // and is then logged. A notice still waiting absorbs a later one to the same peer;
+  // an unreachable peer holds up only that thread, for at most half a second, and is then
+  // logged. A notice still waiting absorbs a later one to the same peer;
   // those left at Shutdown are dropped.
   void NotifyUnfenced(const EngineKey& ekey, const CutConnections& cut) noexcept;
   // The same notice to an engine being deregistered, so that, if it is still up, it stops

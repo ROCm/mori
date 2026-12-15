@@ -22,6 +22,8 @@
 #include <fcntl.h>
 #include <hip/hip_runtime_api.h>
 #include <limits.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1647,6 +1649,35 @@ void CaseRdmaTransferBasic() {
               inbound.Message() + "'");
 }
 
+// A connection can ask for a shorter timeout than the control plane's, as the notice of cut
+// connections does, so that an unreachable peer does not hold its sender for seconds. One
+// that does not ask keeps the control plane's.
+void CaseCpConnectTakesAShorterTimeout() {
+  using mori::application::TCPContext;
+  constexpr int kCapMs = 500;
+  TCPContext listener("127.0.0.1", 0);
+  listener.Listen();
+  TCPContext client("127.0.0.1", 0);
+  auto sendTimeoutMs = [](int fd) {
+    timeval tv{};
+    socklen_t len = sizeof(tv);
+    Require(getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &len) == 0, "getsockopt(SO_SNDTIMEO)");
+    return static_cast<long>(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
+  };
+  auto plain = client.Connect("127.0.0.1", listener.GetPort());
+  auto capped = client.Connect("127.0.0.1", listener.GetPort(), kCapMs);
+  const long plainMs = sendTimeoutMs(plain.fd);
+  const long cappedMs = sendTimeoutMs(capped.fd);
+  // 0 is no timeout at all (MORI_IO_CP_TIMEOUT_MS=0); the cap still applies then.
+  const long expectedMs = (plainMs == 0 || plainMs > kCapMs) ? kCapMs : plainMs;
+  Require(std::labs(cappedMs - expectedMs) <= 10,
+          "a capped connection has a timeout of " + std::to_string(cappedMs) + " ms, expected " +
+              std::to_string(expectedMs) + " (uncapped: " + std::to_string(plainMs) + ")");
+  Require(plainMs == 0 || plainMs >= cappedMs, "the cap must not lengthen a timeout");
+  client.CloseEndpoint(plain);
+  client.CloseEndpoint(capped);
+}
+
 // Which registrations of a key reset its connections: another incarnation does, even with
 // the same address and pid (a peer restarted in place); the same incarnation under another
 // port does not (a description taken before the peer bound its port). Deregistering with the
@@ -3001,6 +3032,7 @@ int main(int argc, char* argv[]) {
       {"rdma_release_waits_out_an_async_event", CaseRdmaReleaseWaitsOutAnAsyncEvent},
       {"rdma_deregister_names_itself_in_the_status", CaseRdmaDeregisterNamesItselfInTheStatus},
       {"engine_registration_follows_the_incarnation", CaseEngineRegistrationFollowsTheIncarnation},
+      {"cp_connect_takes_a_shorter_timeout", CaseCpConnectTakesAShorterTimeout},
       {"xgmi_transfer_after_deregister_is_refused", CaseXgmiTransferAfterDeregisterIsRefused},
       {"rdma_dmabuf_interior_range_transfer", CaseRdmaDmabufInteriorRangeTransfer},
       {"rdma_dmabuf_vmm_interior_range_transfer", CaseRdmaDmabufVmmInteriorRangeTransfer},

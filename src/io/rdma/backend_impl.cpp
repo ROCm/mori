@@ -1547,6 +1547,15 @@ void ControlPlaneServer::BuildRdmaConn(EngineKey ekey, TopoKeyPair topo, int nic
                topo.local.deviceId, topo.local.loc, topo.remote.deviceId, topo.remote.loc);
 }
 
+namespace {
+// How long a notice of cut connections may wait on its peer. The notice is best effort, and
+// only worth having while it beats the peer's own discovery of the cut, its transport retry
+// budget (about 2 s at the defaults). A live peer accepts the connection within a round
+// trip, so this only bounds the wait on an unreachable one, which holds up the notices
+// queued behind it and Shutdown.
+constexpr int kCutNoticeTimeoutMs = 500;
+}  // namespace
+
 void ControlPlaneServer::NotifyUnfenced(const EngineKey& ekey, const CutConnections& cut) noexcept {
   QueueCutNotice(CutNotice{ekey, cut, {}, 0});
 }
@@ -1610,7 +1619,7 @@ void ControlPlaneServer::SendUnfenced(const CutNotice& notice) noexcept {
       host = it->second.host;
       port = it->second.port;
     }
-    application::TCPEndpointHandle tcph = ctx->Connect(host, port);
+    application::TCPEndpointHandle tcph = ctx->Connect(host, port, kCutNoticeTimeoutMs);
     TcpEndpointGuard tcpGuard(ctx.get(), tcph);
     Protocol(tcph).WriteMessageUnfenced({myEngKey, cut.peerQpns, cut.localQpns});
   } catch (const std::exception& e) {
