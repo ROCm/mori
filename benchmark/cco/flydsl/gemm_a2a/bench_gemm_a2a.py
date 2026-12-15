@@ -697,6 +697,10 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
                 flush=True,
             )
 
+    if args.print_hash:
+        got = c if args.mode == "gemm-only" else recv
+        tag = f"{args.mode}-m{args.m}"
+        print(f"OUTHASH {tag} rank={rank} {_outhash(got)}", flush=True)
     us = _median_us(once, args.warmup, args.iters, graph=not args.no_graph)
     stamps = None
     if args.timeline:
@@ -794,6 +798,15 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
     return None
 
 
+def _outhash(t):
+    """sha256 of a tensor's bytes, for a bit-exact A/B of two builds."""
+    import hashlib
+
+    return hashlib.sha256(
+        t.contiguous().view(-1).view(torch.uint8).cpu().numpy().tobytes()
+    ).hexdigest()
+
+
 def run(args) -> int:
     local_rank, rank, world_size, uid = _setup_distributed()
     if args.mode in NOT_YET:
@@ -884,6 +897,11 @@ def build_parser() -> argparse.ArgumentParser:
         "by construction and validation is skipped",
     )
     p.add_argument("--skip-validation", action="store_true")
+    p.add_argument(
+        "--print-hash",
+        action="store_true",
+        help="print OUTHASH <tag> rank=<r> <sha256> of the validated output",
+    )
     p.add_argument(
         "--no-war-credit",
         action="store_true",

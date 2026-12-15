@@ -330,6 +330,15 @@ def _reference(a, b, sa, sb, args):
     return reference_gemm(a, b, sa, sb, args.quant)
 
 
+def _outhash(t):
+    """sha256 of a tensor's bytes, for a bit-exact A/B of two builds."""
+    import hashlib
+
+    return hashlib.sha256(
+        t.contiguous().view(-1).view(torch.uint8).cpu().numpy().tobytes()
+    ).hexdigest()
+
+
 def run(args) -> int:
     local_rank, rank, world_size, uid = _setup_distributed()
     if args.mode in NOT_YET:
@@ -618,6 +627,10 @@ def run(args) -> int:
         once()
         torch.cuda.synchronize()
         comm.barrier()
+        if args.print_hash:
+            got = c if args.mode in ("gemm-only", "gemm-to-window") else recv
+            tag = f"{args.mode}-m{args.m}"
+            print(f"OUTHASH {tag} rank={rank} {_outhash(got)}", flush=True)
 
         rel_l2 = float("nan")
         validated = True
@@ -834,6 +847,11 @@ def build_parser() -> argparse.ArgumentParser:
         "by construction and validation is skipped",
     )
     p.add_argument("--skip-validation", action="store_true")
+    p.add_argument(
+        "--print-hash",
+        action="store_true",
+        help="print OUTHASH <tag> rank=<r> <sha256> of the validated output",
+    )
     #: fp8's own floor at these shapes is ~2e-3; 3e-3 leaves headroom for the
     #: accumulation order differing from the host reference without admitting a
     #: real error, which starts at 1e-2 and rises fast.

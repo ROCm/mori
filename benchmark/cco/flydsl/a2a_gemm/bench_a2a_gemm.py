@@ -306,6 +306,9 @@ class Bench:
                 ref = reference(world, rank, m, args.k, self.b, self.sb, salt)
                 rel.append(((c.float() - ref).norm() / ref.norm()).item())
                 del ref
+            if args.print_hash:
+                tag = f"{mode}-m{m}-c{chunks}"
+                print(f"OUTHASH {tag} rank={rank} {_outhash(c)}", flush=True)
         if args.back_to_back and mode not in ("gemm-only",) and not skip:
             # Calls issued back to back with no host sync, each with different
             # operands into its own C, one rank held on the GPU before each (a
@@ -376,6 +379,15 @@ def _cases(args, world):
     return out
 
 
+def _outhash(t):
+    """sha256 of a tensor's bytes, for a bit-exact A/B of two builds."""
+    import hashlib
+
+    return hashlib.sha256(
+        t.contiguous().view(-1).view(torch.uint8).cpu().numpy().tobytes()
+    ).hexdigest()
+
+
 def run(args) -> int:
     local_rank, rank, world, uid = _setup_distributed()
     bench = Bench(args, world, rank, uid)
@@ -437,6 +449,11 @@ def build_parser():
     p.add_argument("--min-seconds", type=float, default=3.0)
     p.add_argument("--out", default="")
     p.add_argument("--skip-validation", action="store_true")
+    p.add_argument(
+        "--print-hash",
+        action="store_true",
+        help="print OUTHASH <tag> rank=<r> <sha256> of the validated output",
+    )
     p.add_argument(
         "--back-to-back",
         type=int,

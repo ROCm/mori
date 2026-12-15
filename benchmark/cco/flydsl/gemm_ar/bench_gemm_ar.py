@@ -684,6 +684,17 @@ def run(args) -> int:
                 print(f"[rank {rank}] VALIDATION FAILED relL2={rel_l2:.3e}", flush=True)
             del acc
 
+        if args.print_hash:
+            import hashlib
+
+            # One run's bytes per rank, for a bit-exact A/B between two builds
+            # of the same arithmetic.
+            digest = hashlib.sha256(
+                result_t.contiguous().view(torch.uint8).cpu().numpy().tobytes()
+            ).hexdigest()
+            tag = f"{args.mode}-flydsl-m{args.m}"
+            print(f"OUTHASH {tag} rank={rank} {digest}", flush=True)
+
         comm.barrier()
         elapsed_us = _median_us(once, args.warmup, args.iters, graph=not args.eager)
         comm.barrier()
@@ -962,6 +973,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--iters", type=int, default=51)
     p.add_argument("--eager", action="store_true")
     p.add_argument("--skip-validation", action="store_true")
+    p.add_argument(
+        "--print-hash",
+        action="store_true",
+        help="print OUTHASH <mode>-flydsl-m<M> rank=<r> <sha256> of the result",
+    )
     p.add_argument("--json-out")
     return p
 

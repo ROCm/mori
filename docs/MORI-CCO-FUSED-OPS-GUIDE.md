@@ -34,6 +34,7 @@ measurement table and the negative results.
 - [GEMM + all-gather](fused-gemm-ag.md)
 - [All-gather + GEMM](fused-ag-gemm.md)
 - [All-to-all + GEMM](fused-a2a-gemm.md)
+- [Attaching your own GEMM: the fusion hooks](fused-hooks.md)
 - [Running the tests and benchmarks](fused-tests-and-benchmarks.md)
 
 ## Performance at a glance
@@ -89,6 +90,12 @@ refuse a communicator without the SDMA queues they need; `GemmAllReduceOp`
 and `GemmReduceScatterOp` do not check, so for them `self_test()` is the only
 guard. The standalone `Mxfp8GemmOp` / `Mxfp8GemvOp` move no data and need no
 SDMA.
+
+**The protocol is shared, the GEMM is not.** What each operator runs
+around its GEMM -- the tile order, the counters, the credits and flags, the
+SDMA puts -- is a set of device functions in the CCO bitcode, the fusion
+hooks. Every operator's FlyDSL GEMM is on them, and another GEMM of your
+own attaches with a few calls; see [Attaching your own GEMM](fused-hooks.md).
 
 **A window sized up front.** Each operator owns a symmetric window inside the
 communicator's VMM reservation, and the window cannot grow. Size the

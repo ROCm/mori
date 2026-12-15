@@ -134,6 +134,15 @@ def _median_us(fn, warmup, iters, *, graph=True):
     return statistics.median(samples)
 
 
+def _outhash(t):
+    """sha256 of a tensor's bytes, for a bit-exact A/B of two builds."""
+    import hashlib
+
+    return hashlib.sha256(
+        t.contiguous().view(-1).view(torch.uint8).cpu().numpy().tobytes()
+    ).hexdigest()
+
+
 def run(args) -> int:
     local_rank, rank, world, uid = _setup_distributed()
     cfg = AgGemmConfig(
@@ -232,6 +241,9 @@ def run(args) -> int:
             once()
             torch.cuda.synchronize()
             comm.barrier()
+            if args.print_hash:
+                tag = f"{args.mode}-m{args.m}-s{salt}"
+                print(f"OUTHASH {tag} rank={rank} {_outhash(c)}", flush=True)
             if not args.skip_validation:
                 ref = reference(world, args.m, args.k, b, sb, salt)
                 got = c.float()
@@ -285,6 +297,10 @@ def run(args) -> int:
                         flush=True,
                     )
                 del ref
+            if args.print_hash:
+                tag = f"{args.mode}-m{args.m}"
+                allout = torch.cat([o.reshape(-1) for o in outs])
+                print(f"OUTHASH {tag} rank={rank} {_outhash(allout)}", flush=True)
             del outs, stage
         rel_l2 = max(rel) if rel else float("nan")
         validated = (not rel) or rel_l2 < args.tolerance
@@ -339,6 +355,11 @@ def build_parser():
     p.add_argument("--iters", type=int, default=51)
     p.add_argument("--eager", action="store_true")
     p.add_argument("--skip-validation", action="store_true")
+    p.add_argument(
+        "--print-hash",
+        action="store_true",
+        help="print OUTHASH <tag> rank=<r> <sha256> of the validated output",
+    )
     p.add_argument(
         "--back-to-back",
         type=int,
