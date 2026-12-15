@@ -358,9 +358,12 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             timeout 120 pytest -v tests/python/cco/test_alloc_mem_cached.py"
 
-      - name: Run CCO Triton bindings, LSA, and SDMA tests
+      - name: Run CCO Triton bindings, fusion hooks, LSA, and SDMA tests
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |
+          # test_fusion_hooks.py checks the hooks' C++ signatures against the
+          # registry in ops.py and FUSION_ABI_VERSION, and runs the hooks on the
+          # GPU from Triton and FlyDSL against their Python mirrors.
           $CT exec \
             -e MORI_ENABLE_SDMA=1 \
             -e BUILD_CCO_SDMA=ON \
@@ -368,6 +371,7 @@ jobs:
               cd $GITHUB_WORKSPACE && \
               timeout 300 pytest -v \
                 tests/python/cco/test_triton_bindings.py \
+                tests/python/cco/test_fusion_hooks.py \
                 tests/python/cco/test_triton_lsa.py \
                 tests/python/cco/test_triton_sdma.py"
 
