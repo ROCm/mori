@@ -303,6 +303,73 @@ def test_default_chunks_keeps_every_put_at_least_a_mib(m, shard_n, block_m, want
     assert c == 1 or (m // c) * shard_n * 2 >= layout.MIN_CHUNK_BYTES
 
 
+@pytest.mark.parametrize(
+    "m_tiles, n_blocks, want",
+    [
+        # 70B (N=10240, 40 N tiles) at M=2048, 128x256: 2.5 waves on 256 CUs.
+        # Row 6 straddles the first wave's end, so chunk 0 is rows 0-5, where
+        # default_chunks' c4 sends rows 0-3 then and holds 4-5 a wave.
+        (16, 40, (6, 6, 4)),
+        # 70B at M=8192, 256x256: 5 waves.
+        (32, 40, (6, 6, 7, 6, 7)),
+        # MiniMax-M3 dense (N=9216 at P=4, 36 N tiles) at M=2048, 128x256.
+        (16, 36, (7, 7, 2)),
+        # 405B (N=18432, 72 N tiles) at M=2048, 256x256: 2.25 waves.
+        (8, 72, (3, 4, 1)),
+        # One row tile: one chunk.
+        (1, 40, (1,)),
+        # A row tile wider than a wave: waves that complete no row add no chunk.
+        (4, 600, (1, 1, 1, 1)),
+    ],
+)
+def test_waves_chunk_plan_cuts_where_each_wave_ends(m_tiles, n_blocks, want):
+    assert layout.waves_chunk_plan(m_tiles, n_blocks, 256) == want
+
+
+@pytest.mark.parametrize("num_cus", [256, 304])
+def test_waves_chunk_plan_posts_every_complete_row_with_its_wave(num_cus):
+    """Without merging: each chunk's last tile is in a later wave than the one
+    before, and the row tile after the chunk is not complete when that wave
+    ends -- so no complete row waits for a later wave."""
+    for m_tiles in (1, 2, 5, 16, 31, 64):
+        for n_blocks in (8, 36, 40, 72, 300):
+            plan = layout.waves_chunk_plan(m_tiles, n_blocks, num_cus, max_chunks=10**6)
+            assert sum(plan) == m_tiles and min(plan) >= 1
+            end, prev_wave = 0, -1
+            for rows in plan:
+                end += rows
+                wave = (end * n_blocks - 1) // num_cus
+                assert wave > prev_wave, (m_tiles, n_blocks, plan)
+                if end < m_tiles:
+                    assert (end + 1) * n_blocks > (wave + 1) * num_cus
+                prev_wave = wave
+
+
+def test_waves_chunk_plan_merges_neither_end():
+    """405B at M=16384, 256x256: 18 waves, merged down to WAVES_MAX_CHUNKS
+    without touching the first chunk (the first put) or the last (the tail)."""
+    full = layout.waves_chunk_plan(64, 72, 256, max_chunks=10**6)
+    plan = layout.waves_chunk_plan(64, 72, 256)
+    assert len(full) == 18 and len(plan) == layout.WAVES_MAX_CHUNKS == 16
+    assert sum(plan) == 64
+    assert plan[0] == full[0] and plan[-1] == full[-1]
+    assert layout.COUNTER_CAPACITY >= max(layout.MAX_CHUNKS, layout.WAVES_MAX_CHUNKS)
+
+
+@pytest.mark.parametrize(
+    "args, match",
+    [
+        ((0, 40, 256), "m_tiles"),
+        ((16, 0, 256), "n_blocks"),
+        ((16, 40, 0), "num_cus"),
+        ((16, 40, 256, 2), "max_chunks"),
+    ],
+)
+def test_waves_chunk_plan_rejects(args, match):
+    with pytest.raises(ValueError, match=match):
+        layout.waves_chunk_plan(*args)
+
+
 # --------------------------------------------------------------------------
 # multi-rank: the modes agree
 # --------------------------------------------------------------------------

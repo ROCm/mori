@@ -29,7 +29,9 @@ Two modes, both over the copy engines:
 
 ``fused`` (default)
     The GEMM epilogue pushes each chunk to its destination as soon as the
-    chunk's tiles are done, then a one-block kernel drains and barriers.
+    chunk's tiles are done, then a one-block kernel drains and barriers. A chunk
+    is a run of row tiles; by default there is one per wave of the GEMM, the
+    rows that wave completes (``layout.waves_chunk_plan``).
 ``split``
     The same GEMM writes the per-destination staging slabs, then one push per
     destination. The baseline ``fused`` is measured against, and a fallback.
@@ -62,20 +64,28 @@ from ..gemm_ar.op import MIN_K, FP8_DTYPES, _flatten_mxfp8_a_scale
 from .kernels_fused import BLOCK_K, compile_fused_gemm_a2a
 from .kernels_sdma import build_sdma_phases
 from .layout import (
+    COUNTER_CAPACITY,
     DEFAULT_BLOCK_N,
-    MAX_CHUNKS,
     MXFP8_BLOCK,
     MXFP8_BLOCK_M,
     TILE_M_GRANULE,
     a2a_config,
     default_block_m,
     default_chunks,
+    waves_chunk_plan,
 )
 
 #: Quantisations the op takes. blockscale compiles but has not been measured on
 #: this operator.
 QUANTS = ("ptpc", "mxfp8")
 MODES = ("fused", "split")
+#: How the fused path chunks a destination's slab when ``chunks`` is not given:
+#: one chunk per GEMM wave, or ``default_chunks``' even split (the rule before
+#: the wave one, kept for comparison).
+CHUNK_RULES = ("waves", "even")
+#: The election counter's memory ordering (kernels_fused). ``acq_rel`` is the
+#: ordering before ``monotonic`` became the default, kept for comparison.
+CTR_ORDERS = ("monotonic", "acq_rel")
 
 
 class _Plan(NamedTuple):
@@ -105,8 +115,17 @@ class GemmA2AOp:
         max_shapes: int = 8,
         chunks: int | None = None,
         war_credit: bool = True,
+        chunk_rule: str = "waves",
+        ctr_order: str = "monotonic",
     ):
-        """``war_credit=False`` drops the recv-reuse credit. It exists only so
+        """``chunks`` fixes the fused path's chunk count: even chunks, rounded
+        down to a divisor of the row tiles. Without it ``chunk_rule`` picks
+        them: ``"waves"`` cuts one chunk per GEMM wave
+        (``layout.waves_chunk_plan``), ``"even"`` is ``default_chunks``' even
+        split. ``ctr_order`` is the election counter's ordering
+        (``kernels_fused``); ``"acq_rel"`` reproduces the earlier one.
+
+        ``war_credit=False`` drops the recv-reuse credit. It exists only so
         the race test can show the credit is what keeps it from failing."""
         self._closed = True  # a failed constructor leaves close() a no-op
         self.mem = self.win = self.dev_comm = None
@@ -125,6 +144,10 @@ class GemmA2AOp:
             )
         if chunks is not None and not 1 <= chunks:
             raise ValueError(f"chunks must be >= 1, got {chunks}")
+        if chunk_rule not in CHUNK_RULES:
+            raise ValueError(f"chunk_rule={chunk_rule!r} is not one of {CHUNK_RULES}")
+        if ctr_order not in CTR_ORDERS:
+            raise ValueError(f"ctr_order={ctr_order!r} is not one of {CTR_ORDERS}")
         if k % BLOCK_K:
             raise ValueError(f"k={k} must be a multiple of {BLOCK_K}")
         if k < MIN_K:
@@ -143,6 +166,8 @@ class GemmA2AOp:
         self.max_shapes = max_shapes
         self.chunks = chunks
         self.war_credit = war_credit
+        self.chunk_rule = chunk_rule
+        self.ctr_order = ctr_order
         #: M rounds up to this: the tile's M granule, 256 under mxfp8.
         self.m_granule = MXFP8_BLOCK_M if quant == "mxfp8" else TILE_M_GRANULE
         self.m_max = self.padded_m(m_max)
@@ -205,7 +230,8 @@ class GemmA2AOp:
     ) -> int:
         """Window bytes the constructor will allocate, for sizing the
         communicator's VMM before the op exists. The tile does not enter it:
-        payload is laid out for the capacity M and the counters for MAX_CHUNKS."""
+        payload is laid out for the capacity M and the counters for
+        COUNTER_CAPACITY chunks, whichever chunk rule the instance runs."""
         g = MXFP8_BLOCK_M if quant == "mxfp8" else TILE_M_GRANULE
         cap = (m_max + g - 1) // g * g
         return a2a_config(
@@ -215,7 +241,7 @@ class GemmA2AOp:
             block_m=g,
             staged=True,
             counter_chunks=1,
-            counter_capacity=max(MAX_CHUNKS, chunks or 0),
+            counter_capacity=max(COUNTER_CAPACITY, chunks or 0),
             counter_shape_slots=max_shapes,
             capacity_m=cap,
         ).window_bytes
@@ -232,7 +258,20 @@ class GemmA2AOp:
     def block_m_for(self, m: int) -> int:
         return default_block_m(m, self.n, self.quant, num_cus=self._num_cus)
 
+    def chunk_plan_for(self, m: int) -> tuple[int, ...]:
+        """Row tiles per chunk for this M under the wave rule, or ``()`` for
+        even chunks: an explicit ``chunks``, ``chunk_rule="even"``, or the
+        split mode, which pushes after the GEMM and has no chunks to time."""
+        if self.mode != "fused" or self.chunks is not None or self.chunk_rule != "waves":
+            return ()
+        return waves_chunk_plan(
+            m // self.block_m_for(m), self.n // DEFAULT_BLOCK_N, self._num_cus
+        )
+
     def chunks_for(self, m: int) -> int:
+        plan = self.chunk_plan_for(m)
+        if plan:
+            return len(plan)
         bm = self.block_m_for(m)
         if self.chunks is None:
             return default_chunks(m, self.n // self.world_size, bm)
@@ -266,9 +305,10 @@ class GemmA2AOp:
             block_n=DEFAULT_BLOCK_N,
             staged=True,
             counter_chunks=self.chunks_for(m),
+            chunk_plan=self.chunk_plan_for(m),
             # Pinned to the instance, not the shape: every M has to see the
             # control region and payload at the same offsets.
-            counter_capacity=max(MAX_CHUNKS, self.chunks or 0),
+            counter_capacity=max(COUNTER_CAPACITY, self.chunks or 0),
             counter_shape_slots=self.max_shapes,
             counter_shape_index=slot,
             capacity_m=self.m_max,
@@ -300,6 +340,7 @@ class GemmA2AOp:
             chunks=cfg.counter_chunks,
             sdma_queues=self.sdma_queues,
             war_credit=self.war_credit,
+            ctr_order=self.ctr_order,
         )
         phases = build_sdma_phases(
             cfg, self.rank, queues=self.sdma_queues, war_credit=self.war_credit

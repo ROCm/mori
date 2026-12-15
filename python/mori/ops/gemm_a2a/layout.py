@@ -148,6 +148,56 @@ def default_chunks(m: int, shard_n: int, block_m: int) -> int:
     return best
 
 
+#: The most chunks ``waves_chunk_plan`` cuts, one per GEMM wave. Every shape in
+#: the README's tables has at most 16 waves except 405B at M=16384 (18).
+WAVES_MAX_CHUNKS = 16
+
+#: Chunks per (destination, shape) the counter region is sized for, under
+#: either chunk rule. A constant rather than the rule's own count, so the window
+#: size does not depend on which rule an instance runs.
+COUNTER_CAPACITY = max(MAX_CHUNKS, WAVES_MAX_CHUNKS)
+
+
+def waves_chunk_plan(
+    m_tiles: int, n_blocks: int, num_cus: int, max_chunks: int = WAVES_MAX_CHUNKS
+) -> tuple[int, ...]:
+    """Row tiles per chunk, one chunk for each wave of the fused GEMM.
+
+    The GEMM runs one block per CU, so ``num_cus`` tiles start together and, all
+    running the same K loop, end together: tiles complete in waves. The tile
+    order is M-major (a row tile's ``n_blocks`` tiles, every destination's, are
+    consecutive, under any ``rotated``/``n_stripe``), so when wave ``w`` ends the
+    first ``(w + 1) * num_cus // n_blocks`` row tiles are complete for every
+    destination. A chunk is posted by its last tile to finish. Cutting the
+    chunks at exactly those rows posts each wave's rows as that wave ends; an
+    even split posts a chunk that straddles a wave boundary one wave later, with
+    rows that were complete a wave earlier.
+
+    A wave that completes no new row tile adds no chunk. Above ``max_chunks``
+    the adjacent pair with the fewest row tiles is merged, never the first chunk
+    (it sets when the first put leaves) or the last (its transfer is the tail
+    the GEMM cannot hide).
+    """
+    if m_tiles < 1 or n_blocks < 1 or num_cus < 1:
+        raise ValueError(
+            f"m_tiles, n_blocks and num_cus must be >= 1; got m_tiles={m_tiles} "
+            f"n_blocks={n_blocks} num_cus={num_cus}"
+        )
+    if max_chunks < 3:
+        raise ValueError(f"max_chunks must be >= 3, got {max_chunks}")
+    grid = m_tiles * n_blocks
+    plan, done = [], 0
+    for end in [*range(num_cus, grid, num_cus), grid]:
+        rows = end // n_blocks
+        if rows > done:
+            plan.append(rows - done)
+            done = rows
+    while len(plan) > max_chunks:
+        i = min(range(1, len(plan) - 2), key=lambda j: plan[j] + plan[j + 1])
+        plan[i : i + 2] = [plan[i] + plan[i + 1]]
+    return tuple(plan)
+
+
 def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
@@ -554,8 +604,11 @@ __all__ = [
     "counter_chunks",
     "default_block_m",
     "default_chunks",
+    "waves_chunk_plan",
+    "COUNTER_CAPACITY",
     "MAX_CHUNKS",
     "MIN_CHUNK_BYTES",
+    "WAVES_MAX_CHUNKS",
     "DEFAULT_BLOCK_M",
     "DEFAULT_BLOCK_N",
     "LARGE_BLOCK_M",

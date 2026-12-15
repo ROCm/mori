@@ -41,6 +41,14 @@ resumes where it was.
         --alt-tile --rounds 3 --out models.jsonl
     torchrun --nproc_per_node=4 sweep_inproc.py --suite minimax --rounds 1 \\
         --round-offset 0 --out minimax.jsonl
+
+``--arms ab`` replaces each suite's arms with GemmA2AOp's chunking and counter
+before and after the wave rule, at the op's tile: ``default_chunks``' count with
+the ``acq_rel`` counter (before), the same count relaxed, and one chunk per wave
+relaxed (after), with ``gemm-only`` for scale:
+
+    torchrun --nproc_per_node=8 sweep_inproc.py --suite models --arms ab --out ab8.jsonl
+    torchrun --nproc_per_node=4 sweep_inproc.py --suite minimax --arms ab --out ab4.jsonl
 """
 
 from __future__ import annotations
@@ -62,7 +70,7 @@ from mori.cco import (  # noqa: E402
     Communicator,
     GDA_CONNECTION_NONE,
 )
-from mori.ops.gemm_a2a.layout import default_block_m  # noqa: E402
+from mori.ops.gemm_a2a.layout import default_block_m, default_chunks  # noqa: E402
 
 #: The two QKV shapes of the README's model tables, at P=8.
 MODELS = {"70B": dict(n=10240, k=8192), "405B": dict(n=18432, k=16384)}
@@ -122,9 +130,31 @@ def _done(path: str) -> set:
         return {(d["round"], d["key"]) for d in map(json.loads, f) if "us" in d}
 
 
+def _ab_arms(m: int, n: int, quant: str, world: int, num_cus: int):
+    """(label, mode, extra argv) of ``--arms ab`` at one shape, at the op's tile."""
+    bm = default_block_m(m, n, quant, num_cus=num_cus)
+    c = default_chunks(m, n // world, bm)
+    return [
+        ("gemm-only", "gemm-only", []),
+        (f"c{c} acq_rel", "fused-sdma", ["--chunks", str(c), "--ctr-order", "acq_rel"]),
+        (f"c{c}", "fused-sdma", ["--chunks", str(c)]),
+        ("waves", "fused-sdma", ["--chunk-rule", "waves"]),
+    ]
+
+
 def _cases(a, world: int, num_cus: int):
     out = []
-    if a.suite == "models":
+    if a.arms == "ab":
+        shapes = MODELS if a.suite == "models" else MINIMAX
+        ms = MS if a.suite == "models" else tuple(MINIMAX_ARMS)
+        for m in ms:
+            for name, shape in shapes.items():
+                n, k = shape["n"], shape["k"]
+                for label, mode, extra in _ab_arms(m, n, a.quant, world, num_cus):
+                    argv = ["--mode", mode, "-m", str(m), "-n", str(n), "-k", str(k)]
+                    argv += ["--quant", a.quant, "--block-m", "0", *extra]
+                    out.append((f"{name}@M{m} {label}", name, m, argv))
+    elif a.suite == "models":
         for m in MS:
             for name, shape in MODELS.items():
                 n, k = shape["n"], shape["k"]
@@ -171,6 +201,7 @@ def main() -> int:
     ap.add_argument("--suite", choices=("models", "minimax"), required=True)
     ap.add_argument("--quant", default="ptpc")
     ap.add_argument("--alt-tile", action="store_true")
+    ap.add_argument("--arms", choices=("default", "ab"), default="default")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--round-offset", type=int, default=0)
     ap.add_argument("--warmup", type=int, default=30)
