@@ -333,7 +333,10 @@ __global__ void __launch_bounds__(NG* WS, 1)
   }
   quant_pack(y, active, q + idx, qs + (idx >> 2));
 
-  if (wave != 0 && lane < ppb) {
+  // Re-arm the block's positions, active or not, but only inside the slot: when max_part is not a
+  // multiple of ppb, the last block's top lanes lie past it, and for peer NG - 1 that is source 0's
+  // units in a buffer this round uses.
+  if (wave != 0 && lane < ppb && pos < max_part) {
     const int64_t rearm_off = rearm * buffer_units + peer * max_part + pos;
     rearm3(self_inbox + 3 * rearm_off);
     rearm3(self_inbox + 3 * (inbox_units + rearm_off));

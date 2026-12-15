@@ -163,4 +163,5 @@ This op comes from an automated optimisation run of the cco-fusion harness case
   `benchmark/cco/fused/gemm_ar_flash_decode_tp4/op_tp4.py:ArqTp4R4Op` ("r10-early").
 
 `ar_quant.hip` keeps only the prototype's r10-early kernels. Built for gfx950, their ISA is
-identical to the prototype's, instruction for instruction.
+identical to the prototype's, instruction for instruction, except for one bound the prototype
+lacked: the two-shot re-arms only the positions inside its inbox slot (`pos < max_part`).
