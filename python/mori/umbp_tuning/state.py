@@ -39,12 +39,17 @@ def marks(st: dict) -> dict:
 
 
 def tiers(st: dict) -> tuple:
-    """The media this store has, top first: those with watermarks or with live keys of a class."""
+    """The media this store has, top first: those with watermarks or with live keys of a class.
+    A state that lists no watermarks shows a tier only once a key is on it: facts(tiers=) takes
+    the deployment's word then."""
     classes = [
         c for e in st.get("pools", {}).values() for c in e.get("classes", {}).values()
     ]
     seen = set(marks(st)) | {t for c in classes for t in c.get("live", {})}
     return tuple(t for t in MEDIA if t in seen)
+
+
+_tiers_of = tiers  # facts() has an argument of the name
 
 
 def fault(st: dict):
@@ -222,24 +227,33 @@ def facts(
     chain: Sequence[str] = ("kv",),
     trigger: Mapping[str, str] | None = None,
     start: Mapping[str, object] | None = None,
+    tiers: Sequence[str] | None = None,
 ) -> dict:
     """What catalog() needs to know of this store, from one read of its state: its pools and
     their classes, which pools are chain pools, its tiers, each tier's offload trigger (the
     policy file's; `trigger` gives it, on_evict where it does not) and the watermark pairs.
-    `start`: values that were in force before anybody tuned (a table of an earlier start);
-    its watermarks stand in for the ones read."""
+    `start`: values that were in force before anybody tuned (a table of an earlier start, or
+    the policy file's watermarks); its watermarks stand in for the ones read, and are the
+    only ones of a store whose state lists none.
+    `tiers`: the deployment's media, top first, where the caller knows them. A state without
+    watermarks shows a tier only once a key is on it, so a store that has demoted nothing yet
+    reads as one tier, and the knobs change when its first key goes down."""
     found, start, trigger = pools(st), start or {}, trigger or {}
-    pairs = {
-        t: tuple(
-            start.get(f"umbp.watermarks.{t}.{w}", v) for w, v in zip(("high", "low"), m)
+    media = _tiers_of(st) if tiers is None else tuple(tiers)
+    read = marks(st)
+    pairs = {}
+    for t in media:
+        pair = tuple(
+            start.get(f"umbp.watermarks.{t}.{w}", v)
+            for w, v in zip(("high", "low"), read.get(t, (None, None)))
         )
-        for t, m in marks(st).items()
-    }
+        if None not in pair:
+            pairs[t] = pair
     out = {
         "umbp.pools": found,
         "umbp.chain_pools": tuple(p for p in chain if p in found),
-        "umbp.tiers": tiers(st),
-        "umbp.offload_trigger": {t: trigger.get(t, "on_evict") for t in tiers(st)},
+        "umbp.tiers": media,
+        "umbp.offload_trigger": {t: trigger.get(t, "on_evict") for t in media},
         "umbp.watermarks": pairs,
     }
     if fault(st) is not None:

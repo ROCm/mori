@@ -69,6 +69,22 @@ def few(k: float, n: float) -> float:
     )
 
 
+def _untold(values: Mapping[str, float], c: str, tiers: Sequence[str]) -> bool:
+    """A count of class c that a finding rests on is in the window as None: the window cannot
+    tell it (a counter that was reset, one sample only). Such a class gets no finding: read as
+    0 it would look never reused or never put to. A name that is absent is a rate of 0.
+    """
+    names = (
+        "admitted_per_s",
+        "admitted_bytes_per_s",
+        "demoted_per_s",
+        "demoted_bytes_per_s",
+        *(f"reuse_by_idle_per_s.{i}" for i in range(IDLE_BUCKETS)),
+        *(f"reads_per_s.{x}" for x in tiers[1:]),
+    )
+    return any(values.get(f"{c}.{x}", 0.0) is None for x in names)
+
+
 def counted(
     values: Mapping[str, float],
     seconds: float,
@@ -97,7 +113,8 @@ def counted(
     s, turn, found = seconds, values.get(f"umbp.{top}.turnover_s") or 0.0, []
     puts, lost = (
         sum(
-            values.get(f"umbp.{pool}.{t}.{x}_per_s", 0.0)
+            values.get(f"umbp.{pool}.{t}.{x}_per_s")
+            or 0.0  # None: the window cannot tell
             for pool, tags in pools.items()
             for t in tags
         )
@@ -114,13 +131,14 @@ def counted(
             c = f"umbp.{pool}.{t}"
 
             def n(name, c=c):
-                return s * values.get(f"{c}.{name}", 0.0)
+                return s * (values.get(f"{c}.{name}") or 0.0)
 
             if (
                 pool in chain
                 or p.get(f"{c}.retain_s", 0)
                 or not p.get(f"{c}.demote", True)
                 or not p.get(f"{c}.admit", True)
+                or _untold(values, c, tiers)
             ):
                 continue
             # bucket i holds idle times over 2^(i-1) s
@@ -213,9 +231,12 @@ def dense(
 
     A class with fewer than 20 puts in the window is not ranked, and nothing is put forward on a
     window under `least_s`: a key is reused minutes after its put, so a short window reads every
-    class as never reused. `protect`: classes never ranked (`umbp.<pool>.<tag>`); `no_admit`:
-    never put "not stored" forward."""
-    s, x = seconds, float(p[HINTS_DENSITY])
+    class as never reused. `protect`: classes never ranked and never put back to their
+    defaults (`umbp.<pool>.<tag>`); `no_admit`: never put "not stored" forward. A negative
+    p[HINTS_DENSITY] is its size as the share, and puts "the pool back to its defaults" forward
+    besides."""
+    # the share is the density's size; its sign only adds "back to the defaults" (below)
+    s, x = seconds, abs(float(p[HINTS_DENSITY]))
     if s < least_s:
         return []
     rows, off = [], {}
@@ -231,12 +252,15 @@ def dense(
                 for f in RULE
                 if f"{c}.{f}" in p and p.get(f"{c}.{f}") != RULE[f]
             }
-            if moved:
+            if (
+                moved and c not in protect
+            ):  # a protected class keeps its rule in every proposal
                 off.setdefault(pool, {}).update({f"{c}.{f}": RULE[f] for f in moved})
             if (
                 not p.get(f"{c}.admit", True)
                 or n("admitted_per_s") < 20
                 or c in protect
+                or _untold(values, c, tiers)
             ):
                 continue
             put, down = n("admitted_bytes_per_s"), n("demoted_bytes_per_s")

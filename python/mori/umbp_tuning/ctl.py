@@ -21,8 +21,11 @@
 # SOFTWARE.
 """Read a UMBP store's pool-rules state and apply one change to it, from the command line.
 
-It runs where `mori.umbp` imports and the store is reachable: in the serving container, or
-anywhere with `--address` pointing at a standalone server's socket. Standard library and mori only.
+It runs where `mori.umbp` imports and reaches a store that lives in a `umbp_standalone_server`:
+`--address` names the server's socket, the environment's UMBP_STANDALONE_ADDRESS where it is not
+given. With neither it stops: a store embedded in another process cannot be reached from here, and
+a client made without an address would be a new, empty store of this process's own. Standard
+library and mori only.
 
     python -m mori.umbp_tuning.ctl state [--address unix:/path/umbp.sock]
         the pool-rules state, JSON on stdout
@@ -46,18 +49,35 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 
 
+ADDRESS_ENV = "UMBP_STANDALONE_ADDRESS"
+
+
+def address_of(address=None) -> str:
+    """The standalone server's address: the one given, else the environment's; "" with neither."""
+    return address or os.environ.get(ADDRESS_ENV, "")
+
+
 def client(address=None):
+    """A client of the store in the standalone server at `address` (address_of). Never a store
+    of its own: UMBPConfig.from_environment() does not read the address, and a client made
+    without one is an embedded store of this process, empty and gone when it exits."""
     from mori.umbp import UMBPClient, UMBPConfig, UMBPStandaloneProcessConfig
 
+    address = address_of(address)
+    if not address:
+        raise ValueError(
+            f"no store to reach: give --address or set {ADDRESS_ENV} "
+            "(the socket of the umbp_standalone_server that holds the store)"
+        )
     config = UMBPConfig.from_environment()
-    if address:  # the store lives in umbp_standalone_server: forward to it
-        server = config.standalone_process or UMBPStandaloneProcessConfig()
-        server.address, server.auto_start = address, False
-        config.standalone_process = server
+    server = config.standalone_process or UMBPStandaloneProcessConfig()
+    server.address, server.auto_start = address, False
+    config.standalone_process = server
     return UMBPClient(config)
 
 
@@ -68,7 +88,7 @@ def main(argv=None, stdin=None) -> None:
     ap.add_argument("cmd", choices=("state", "apply", "objects"))
     ap.add_argument(
         "--address",
-        help="the standalone server's socket (else UMBP's environment decides)",
+        help=f"the standalone server's socket (else the environment's {ADDRESS_ENV})",
     )
     ap.add_argument(
         "--slice-us",
@@ -86,7 +106,10 @@ def main(argv=None, stdin=None) -> None:
         help="objects: give the listing up after this long",
     )
     a = ap.parse_args(argv)
-    c = client(a.address)
+    try:
+        c = client(a.address)
+    except ValueError as e:
+        sys.exit(str(e))
     if a.cmd == "objects":
         return objects(c, a.slice_us, a.gap_us, a.budget_s)
     if a.cmd == "apply":

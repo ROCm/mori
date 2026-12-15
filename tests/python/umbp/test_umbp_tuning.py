@@ -418,3 +418,151 @@ def test_ctl_reads_and_writes_through_the_client(monkeypatch, capsys):
         )
     with pytest.raises(SystemExit, match="lists no objects"):
         ctl.main(["objects", *args])
+
+
+def plain_state():
+    """The state of a store without the extra fields: no watermarks, no refusal counts."""
+    st = a_state()
+    del st["eviction_watermarks"]
+    for pool in st["pools"].values():
+        for c in pool["classes"].values():
+            del c["refused"]
+    return st
+
+
+def test_ctl_reaches_a_server_or_stops(monkeypatch):
+    made = []
+    config = types.SimpleNamespace(
+        from_environment=lambda: types.SimpleNamespace(standalone_process=None)
+    )
+    fake = types.SimpleNamespace(
+        UMBPClient=lambda cfg: made.append(cfg.standalone_process.address)
+        or types.SimpleNamespace(get_pool_rules_state=lambda: '{"pools": {}}'),
+        UMBPStandaloneProcessConfig=types.SimpleNamespace,
+        UMBPConfig=config,
+    )
+    monkeypatch.setitem(sys.modules, "mori.umbp", fake)
+    monkeypatch.delenv(ctl.ADDRESS_ENV, raising=False)
+    # no address anywhere: no client is made (it would be an empty store of this process)
+    with pytest.raises(SystemExit, match="no store to reach"):
+        ctl.main(["state"])
+    with pytest.raises(SystemExit, match="no store to reach"):
+        ctl.main(["apply"], io.StringIO('{"pool": "kv", "table": {"rules": {}}}'))
+    assert made == []
+    monkeypatch.setenv(ctl.ADDRESS_ENV, "unix:/tmp/env.sock")
+    ctl.main(["state"])
+    ctl.main(["state", "--address", "unix:/tmp/arg.sock"])
+    assert made == ["unix:/tmp/env.sock", "unix:/tmp/arg.sock"]
+
+
+def test_a_table_takes_the_values_of_its_pool_only():
+    st = a_state()
+    mixed = {"umbp.kv.10.retain_s": 32, "umbp.state.12.retain_s": 64}
+    with pytest.raises(ValueError, match="umbp.kv.10.retain_s"):
+        writes.table_write(st, "state", mixed, "t")
+    split = writes.by_pool({**mixed, "umbp.watermarks.DRAM.low": 0.8})
+    assert split == {
+        "kv": {"umbp.kv.10.retain_s": 32},
+        "state": {"umbp.state.12.retain_s": 64},
+    }
+    tables = {
+        pool: writes.table_write(st, pool, v, "t", chain=("kv",))
+        for pool, v in split.items()
+    }
+    assert tables["kv"]["rules"]["10"]["retain_s"] == 32
+    assert tables["state"]["rules"]["12"]["retain_s"] == 64
+    assert "10" not in tables["state"]["rules"]
+
+
+def test_a_store_without_the_extra_fields_still_gets_effects_and_says_what_it_lacks():
+    st = plain_state()
+    # the state shows both tiers here (keys live on each); it has no watermark to give
+    bare = catalog.catalog(state.facts(st))
+    weight = next(k for k in bare.knobs if k.name == "umbp.state.12.weight")
+    busy = {catalog.HIT_SHARE: 0.5, "umbp.DRAM.fill": 0.6}
+    assert "eviction watermark of tier DRAM is unknown" in weight.active(busy, {})
+    # the deployment's word for the watermarks: 0.6 full is below 0.9, not "evicting"
+    start = {"umbp.watermarks.DRAM.high": 0.95, "umbp.watermarks.DRAM.low": 0.9}
+    facts = state.facts(st, start=start)
+    assert facts["umbp.watermarks"] == {"DRAM": (0.95, 0.9)}
+    cat = catalog.catalog(facts)
+    weight = next(k for k in cat.knobs if k.name == "umbp.state.12.weight")
+    assert "below its eviction watermark" in weight.active(busy, {})
+    assert weight.active({**busy, "umbp.DRAM.fill": 0.93}, {}) == ""
+    # a class's share of the bytes put, with no refused bytes counted anywhere
+    v = window(facts["umbp.pools"])
+    for c in ("kv.10", "kv.20", "state.1", "state.12"):
+        v[f"umbp.{c}.declined_bytes_per_s"] = 0.0
+    retain = next(k for k in cat.knobs if k.name == "umbp.state.12.retain_s")
+    assert retain.effect(0, 64, v) == pytest.approx(0.25)
+    del v["umbp.kv.10.admitted_bytes_per_s"]  # what is stored has to be known
+    assert retain.effect(0, 64, v) is None
+    # reads by tier are not counted: unknown, not "never read below"
+    promote = next(k for k in cat.knobs if k.name == "umbp.state.12.promote")
+    v = {catalog.HIT_SHARE: 0.5}
+    assert "unknown" in promote.active(v, {})
+    assert "not read from a lower tier" in promote.active(
+        {**v, "umbp.state.12.reads_per_s.SSD": 0.0}, {}
+    )
+
+
+def test_the_deployment_names_the_tiers_of_a_store_that_has_not_demoted_yet():
+    st = plain_state()
+    for pool in st["pools"].values():
+        for c in pool["classes"].values():
+            c["live"] = {"DRAM": {"keys": 3, "bytes": 300}}
+    assert state.facts(st)["umbp.tiers"] == ("DRAM",)  # what the state alone shows
+    facts = state.facts(st, tiers=("DRAM", "SSD"))
+    assert facts["umbp.tiers"] == ("DRAM", "SSD")
+    assert facts["umbp.offload_trigger"] == {"DRAM": "on_evict", "SSD": "on_evict"}
+    demote = next(
+        k for k in catalog.catalog(facts).knobs if k.name == "umbp.state.12.demote"
+    )
+    assert "no lower tier" not in demote.active({catalog.HIT_SHARE: 0.5}, {})
+
+
+def test_a_window_that_cannot_tell_a_rate_is_no_error():
+    facts = state.facts(a_state())
+    cat, pools = catalog.catalog(facts), facts["umbp.pools"]
+    v = window(pools, **{"umbp.state.1.lost_per_s": 1.0})
+    v["umbp.state.12.lost_per_s"] = None
+    v["umbp.state.12.admitted_per_s"] = None
+    v["umbp.state.12.reuse_by_idle_per_s.9"] = None
+    # no error, and no finding on the class whose counts are not told (as 0 puts it would
+    # read as a class only re-tagged into, and be taken off the lower tier)
+    assert [h["values"] for h in cat.hints(v, 900.0, {})] == [
+        {"umbp.state.1.retain_s": 128}
+    ]
+    p = {rules.HINTS_DENSITY: 0.3, rules.HINTS_DENSE_ONLY: True}
+    v = window(pools, **{"umbp.state.12.reuse_by_idle_per_s.3": None})
+    for t in ("kv.10", "kv.20", "state.1", "state.12"):
+        v[f"umbp.{t}.admitted_per_s"] = 1.0
+    found = [h["values"] for h in cat.hints(v, 900.0, p)]
+    assert found and not any(n.startswith("umbp.state.12.") for h in found for n in h)
+
+
+def test_a_negative_density_ranks_as_its_size_and_adds_the_way_back():
+    facts = state.facts(a_state())
+    cat, pools = catalog.catalog(facts), facts["umbp.pools"]
+    v = window(
+        pools,
+        **{
+            "umbp.state.12.reuse_by_idle_per_s.3": 5.0,
+            "umbp.state.12.reads_per_s.SSD": 0.2,
+        },
+    )
+    moved = {"umbp.state.1.weight": 4.0, "umbp.state.12.retain_s": 64}
+    p = {rules.HINTS_DENSITY: 0.3, rules.HINTS_DENSE_ONLY: True, **moved}
+    plus = [h["values"] for h in cat.hints(v, 900.0, p)]
+    minus = [h["values"] for h in cat.hints(v, 900.0, {**p, rules.HINTS_DENSITY: -0.3})]
+    back = {"umbp.state.1.weight": 1.0, "umbp.state.12.retain_s": 0}
+    assert back not in plus
+    assert minus == plus + [
+        back
+    ]  # the same rankings, and the pool back to its defaults
+    guarded = catalog.catalog({**facts, "umbp.dense_protect": ("umbp.state.1",)})
+    found = [
+        h["values"] for h in guarded.hints(v, 900.0, {**p, rules.HINTS_DENSITY: -0.3})
+    ]
+    assert {"umbp.state.12.retain_s": 0} in found  # the protected class keeps its rule
+    assert not any(name.startswith("umbp.state.1.") for h in found for name in h)

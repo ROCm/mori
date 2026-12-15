@@ -5,15 +5,9 @@ package holds what a tuner needs to know to replace those tables well: what can 
 to watch, and what the store's own counters suggest. It decides nothing by itself and runs no
 loop; a controller calls it.
 
-```mermaid
-flowchart LR
-    S[UMBP store] -- state JSON --> ST[state]
-    ST -- facts --> C[catalog]
-    C -- knobs, metrics, limits --> T[your controller]
-    C -- proposals --> T
-    T -- changed values --> W[writes]
-    W -- table / watermark pair --> CTL[ctl]
-    CTL --> S
+```text
+UMBP store --state JSON--> state --facts--> catalog --knobs, metrics, limits, proposals--> your controller
+your controller --changed values--> writes --one pool's table / a watermark pair--> ctl --> UMBP store
 ```
 
 It is pure Python and imports without the native module, so it works where the controller runs,
@@ -34,13 +28,22 @@ for knob in cat.knobs:
 
 # rule changes the counters put forward, over one window of rates
 for proposal in cat.hints(window_values, window_seconds, in_force):
-    table = writes.table_write(st, "state", proposal["values"], policy="my-tuner")
-    if table is not None and not cat.validate({**in_force, **proposal["values"]}):
-        client.set_pool_rules("state", json.dumps(table))
-        break
+    if cat.validate({**in_force, **proposal["values"]}):
+        continue                                  # cannot be written: the reasons are returned
+    # a proposal may hold values of several pools; a table is one pool's
+    for pool, values in writes.by_pool(proposal["values"]).items():
+        table = writes.table_write(st, pool, values, policy="my-tuner")
+        if table is not None:
+            client.set_pool_rules(pool, json.dumps(table))
+    break
 ```
 
-From a shell, where `mori.umbp` imports:
+`table_write` raises `ValueError` for a value of another pool than the one named.
+
+From a shell, where `mori.umbp` imports. `ctl` reaches a store that lives in a
+`umbp_standalone_server`, by `--address` or the environment's `UMBP_STANDALONE_ADDRESS`; with
+neither it stops with a message (a client made without an address would be a new, empty store
+of the `ctl` process itself):
 
 ```bash
 python -m mori.umbp_tuning.ctl state --address unix:/tmp/umbp.sock
@@ -82,9 +85,17 @@ Names are the same everywhere: a rule field is `umbp.<pool>.<tag>.<field>`, a wa
 | `demote: false` on a class | the class has no puts of its own and its demoted keys are next to never read below | `demoted`, reads by tier, `lost` |
 | by yield (`hints.density` given) | classes ranked by reuses per byte put and by reads per byte demoted | `reuse_by_idle`, `admitted_bytes`, `demoted_bytes`, reads by tier |
 
-`lost`, the refusal counts and reads by tier are not in every build of the store. Without them
-the metrics that read them stay empty, the first two proposals stay silent and the ranking by
-yield works from the counters that are there.
+`lost`, the refusal counts, reads by tier and the watermarks are not in every build of the
+store's state. On a store without them:
+
+| Missing from the state | What changes |
+|---|---|
+| `lost`, reads by tier | the metrics that read them stay empty and the first two proposals stay silent; the ranking by yield works from the counters that are there; `promote` reports "which tier the class is read from is unknown" |
+| refused bytes | a class's share of the bytes put (a knob's `effect`) counts stored and declined bytes only |
+| watermarks | the state shows a tier only once a key is on it, and `weight` reports "the eviction watermark of tier X is unknown". Give both to `state.facts()`: `tiers=("DRAM", "SSD")` and `start={"umbp.watermarks.DRAM.high": 0.95, "umbp.watermarks.DRAM.low": 0.9, ...}` from the policy file |
+
+A negative `hints.density` uses its size as the share and also puts "the pool back to its
+defaults" forward; protected classes (`umbp.dense_protect`) are neither ranked nor put back.
 
 ## Limits it brings
 
