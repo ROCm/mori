@@ -55,13 +55,6 @@ def _align(x, a=_ALIGN):
     return -(-x // a) * a
 
 
-def _recv_per_rank(cfg):
-    m = cfg.max_num_inp_token_per_rank
-    if cfg.max_total_recv_tokens > 0:
-        return min(-(-cfg.max_total_recv_tokens // cfg.world_size), m)
-    return m
-
-
 def v2sdma_words(world_size):
     """Indices (u64 words) in ``send_count``. Must match the slot helpers in
     ep_v2sdma_kernel.hpp (RowsSlot ... MarkTagSlot).
@@ -114,15 +107,13 @@ def v2sdma_regions(cfg):
     m = cfg.max_num_inp_token_per_rank
     topk = cfg.num_experts_per_token
     slots = w * m
-    per_rank = _recv_per_rank(cfg)
-    max_recv = w * per_rank
+    max_recv = cfg.effective_max_recv
     hidden_bytes = cfg.hidden_dim * cfg.max_token_type_size
     scale_bytes = cfg.scale_dim * cfg.scale_type_size
-    meta = topk * _I32 + topk * _F32 + _I32 + scale_bytes
     regions = [
         # Replies at the hidden stride, then the fold's weight rows (v2sdma::SyncWeightLanding).
         ("inter_combine_inp", slots * hidden_bytes + slots * topk * _F32),
-        ("inter_staging", max(slots * meta, v2sdma_staging_layout(cfg)["bytes"])),
+        ("inter_staging", v2sdma_staging_layout(cfg)["bytes"]),
         ("inter_dispatch_out", max_recv * cfg.token_nbytes),
         ("inter_combine_out", m * hidden_bytes),
         ("dispatch_out_weights", max_recv * topk * _F32),
@@ -138,9 +129,8 @@ def v2sdma_regions(cfg):
     return regions
 
 
-# ccoMemAlloc rounds an allocation to the VMM granularity (2 MiB past 2 GiB). Each
-# op also maps its device communicator's resource window; the slack is the same
-# headroom the other EPv2 tests give it, not a measured size.
+# ccoMemAlloc rounds to the VMM granularity (2 MiB past 2 GiB); each op also maps
+# its device communicator's window, given the other EPv2 tests' headroom.
 _VMM_ALLOC_ALIGN = 2 << 20
 _VMM_DEVCOMM_SLACK = 256 << 20
 

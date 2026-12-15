@@ -300,8 +300,7 @@ def asyncll_plan(name):
     return plan
 
 
-# v2_sdma (ep_v2sdma_spec.cpp): the internode Request and Args
-# schema, its own kernels. Made on first use, like the segmented passes.
+# v2_sdma passes (ep_v2sdma_spec.cpp, internode Args schema), made on first use.
 V2SDMA_PASSES = (
     "dispatch",
     "dispatch_small",

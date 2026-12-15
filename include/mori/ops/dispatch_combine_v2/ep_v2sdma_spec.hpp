@@ -22,11 +22,7 @@
 //
 // ---------------------------------------------------------------------------
 // Host side of v2_sdma (ep_v2sdma_kernel.hpp): the kernel enum, entry names, rendering
-// and launch geometry.
-//
-// The Request, the Cfg and the Args are the internode family's: the kernels are
-// specialised on the same shape and launched against the same argument struct.
-// MakeEpInterNodeCfg is told EpInterNodeFamily::V2Sdma, which checks one node.
+// and launch geometry. The Request, Cfg and Args are the internode family's.
 //
 // Host-only; the device TU must never include it.
 // ---------------------------------------------------------------------------
@@ -42,10 +38,8 @@ namespace mori {
 namespace ops {
 namespace v2 {
 
-// The entry points. The *Fold kinds are the combine passes built with the weight fold
-// (MORI_V2SDMA_FOLD=1), so the plain ones keep their registers. Dispatch and DispatchSmall send on
-// one queue per peer (MORI_V2SDMA_DUAL = FIELDQ = 0); DispatchDual on two (DUAL_MIN = FIELDQ_MIN =
-// 0), which the host builds on gfx950 only.
+// *Fold: the combine passes built with the weight fold (MORI_V2SDMA_FOLD=1), so the plain ones
+// keep their registers. The host builds DispatchDual on gfx950 only.
 enum class EpV2SdmaKernel {
   Dispatch,         // one launch: count, reserve, rows, fields, count trigger
   DispatchSmall,    // Dispatch for small rounds (MORI_V2SDMA_SMALL): few rows to a peer, one post
@@ -60,9 +54,8 @@ enum class EpV2SdmaKernel {
 
 std::string EpV2SdmaEntryName(const EpInterNodeCfg& cfg, EpV2SdmaKernel kind);
 std::string EpV2SdmaRenderSource(const EpInterNodeCfg& cfg, EpV2SdmaKernel kind);
-// Grids: the dispatches and CombineSend one block per peer (4 waves, 1 wave); CombineRecv and
-// CombineStream blockNum blocks (at most mpCount) aligned down to worldSize, of warpPerBlock
-// waves and 16 waves.
+// Dispatches and CombineSend: one block per peer. CombineRecv and CombineStream:
+// min(blockNum, mpCount) blocks, aligned down to worldSize.
 mori::jit::v2::LaunchGeometry EpV2SdmaGeometry(const EpInterNodeCfg& cfg, EpV2SdmaKernel kind);
 
 #define MORI_EP_V2SDMA_DECLARE_SPEC(ClassName, planName)                          \

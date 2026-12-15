@@ -375,7 +375,7 @@ struct EpInterNodeArgs {
   ep_index_t* interNodeDispDestTokIdMap{nullptr};
   ep_index_t* interNodeDispSendMap{nullptr};
   ep_index_t* interNodeChunkFlagCombine{nullptr};
-  ep_index_t* destPeTokenCounter{nullptr};  // AsyncLL; v2_sdma: coop count split
+  ep_index_t* destPeTokenCounter{nullptr};  // AsyncLL; v2_sdma: per-peer sums of the coop count
   ep_index_t* blockFlagCounter{nullptr};
   ep_index_t* totalRecvTokenNum{nullptr};
   uint32_t* dispatchGridBarrier{nullptr};

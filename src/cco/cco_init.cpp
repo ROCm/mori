@@ -87,15 +87,6 @@ void ccoSdmaReportNoQueues(bool asked, int requestedChannels, const char* why) {
 }
 
 #if BUILD_CCO_SDMA
-// This rank's queue slots [lsaSize * n], indexed by lsaRank; returns n, or 0 and sets `why`.
-//
-// SDMA reaches the LSA team: a copy engine addresses the same flat VA as the CUs. Queues are keyed
-// on host-global KFD node ids, so sliced HIP_VISIBLE_DEVICES is fine.
-// - gfx1250: every slot comes from this GPU's queue pool, for a peer on this host or across the
-//   fabric alike. Slot (lsa, q) takes pool queue (lsa * n + q) mod the pool size, so each slot has
-//   a queue of its own until the pool is full.
-// - Other GPUs: a peer on this host takes the queues of this GPU's KFD link to it. A peer on
-//   another host has no KFD node here and takes this GPU's own (loopback) queues.
 // Whether each LSA peer's queues q and q ^ 1 (q even) sit on different engines; the self slot
 // (loopback) is not checked. `engines` is lsaSize x n, like the slots.
 bool ccoSdmaPairsSplit(const ccoComm* comm, int n, const std::vector<uint32_t>& engines) {
@@ -108,7 +99,16 @@ bool ccoSdmaPairsSplit(const ccoComm* comm, int n, const std::vector<uint32_t>& 
   return true;
 }
 
-// `paired`: every peer's queues q and q ^ 1 (q even) sit on different engines.
+// This rank's queue slots [lsaSize * n], indexed by lsaRank; returns n, or 0 and sets `why`.
+//
+// SDMA reaches the LSA team: a copy engine addresses the same flat VA as the CUs. Queues are keyed
+// on host-global KFD node ids, so sliced HIP_VISIBLE_DEVICES is fine.
+// - gfx1250: every slot comes from this GPU's queue pool, for a peer on this host or across the
+//   fabric alike. Slot (lsa, q) takes pool queue (lsa * n + q) mod the pool size, so each slot has
+//   a queue of its own until the pool is full.
+// - Other GPUs: a peer on this host takes the queues of this GPU's KFD link to it. A peer on
+//   another host has no KFD node here and takes this GPU's own (loopback) queues.
+// `paired` is ccoSdmaPairsSplit of the slots.
 int ccoSdmaCollectSlots(ccoComm* comm, int requestedChannels,
                         std::vector<ccoSdmaQueueDeviceHandle*>& slots, bool& paired,
                         std::string& why) {

@@ -902,7 +902,7 @@ def resolve_schedule(
         spec = KernelConfig("asyncll", cfg.dispatch_block_num, cfg.warp_num_per_block)
         return (ScheduleEntry(None, spec, spec),)
     if getattr(cfg, "v2_sdma", False):
-        # One geometry; the combine's receive grid follows the token count apart.
+        # One geometry; the pair receive buckets its grid by token count itself.
         return (
             ScheduleEntry(
                 None,

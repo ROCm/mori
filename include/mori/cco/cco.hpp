@@ -1508,13 +1508,11 @@ typedef struct CCO_SDMA_PKT_COPY_BROADCAST_TAG {
 static_assert(sizeof(CCO_SDMA_PKT_COPY_BROADCAST) == 9 * sizeof(uint32_t),
               "SDMA copy-broadcast packet must be exactly 9 dwords");
 
-// Immediate writes: the value rides in the packet, so nothing has to be in memory before the
-// doorbell. gfx9 layouts (sdma_pkt_struct.h SDMA_PKT_CONSTANT_FILL / SDMA_PKT_FENCE); not
-// validated on gfx12.5. No WRITE_LINEAR: on MI355X (SDMA FW 12) one that ends just below a 2^32
-// multiple of the ring pointer, with the doorbell past it, stops the engine until a GPU reset.
-//
-// CONST_FILL of count + 1 bytes at a dword-aligned dst. fillsize 2 repeats the 32-bit DATA (0
-// would repeat its low byte); one dword is count 3.
+// Immediate writes (gfx9 layouts from sdma_pkt_struct.h, not validated on gfx12.5): the value
+// rides in the packet, so nothing has to be in memory before the doorbell. No WRITE_LINEAR: on
+// MI355X one ending just below a 2^32 multiple of the ring pointer stops the engine until reset.
+// CONST_FILL of count + 1 bytes at a dword-aligned dst; fillsize 2 repeats the 32-bit DATA (0
+// repeats its low byte), so one dword is count 3.
 typedef struct CCO_SDMA_PKT_CONST_FILL_TAG {
   union {
     struct {
@@ -1541,8 +1539,7 @@ static_assert(sizeof(CCO_SDMA_PKT_CONST_FILL) == 5 * sizeof(uint32_t),
               "SDMA const-fill packet must be exactly 5 dwords");
 
 // FENCE: a 32-bit immediate at a dword-aligned addr, written once the queue's earlier operations
-// have completed (the amdgpu driver's job-completion packet). Header is op only: SDMA 4.x
-// (vega10_sdma_pkt_open.h, sdma_v4_4_2 emit_fence) has no mtype field there.
+// have completed. The header is op only: SDMA 4.x has no mtype field there.
 typedef struct CCO_SDMA_PKT_FENCE_TAG {
   union {
     struct {
@@ -2174,15 +2171,12 @@ inline __device__ void ccoSdmaRingQueueDbr(ccoSdmaQueueDeviceHandle& handle) {
   }
 }
 
-// One thread's runs on one queue, through the commit chain, so other posters and puts on the queue
-// (other kernels and streams) stay correct. A commit() that rings everything reserved (Aggregate
-// puts) must not share the queue with a poster that holds an unpublished run. reserve is one
-// fetch_add, then a read of committedWptr that overlaps the placing; publish skips the chain's
-// wait when that read is exactly the run's base. Only the base's holder moves committedWptr past
-// it, and a kick (ccoSdmaKickQueue) rings base again only if nothing is reserved: read after the
-// reservation, base without CCO_SDMA_RINGING means no kick can still ring it. One reservation per
-// publish; a zero-byte reservation takes no chain position and publishes nothing. Each run holds
-// at least two packets (see ccoSdma::placeNop).
+// One thread's runs on one queue through the commit chain, one reservation per publish (a
+// zero-byte one takes no chain position); each run holds at least two packets. A commit()
+// (Aggregate puts) rings everything reserved, so it must not share the queue while a run is
+// unpublished. publish skips the chain's wait when committedWptr, read after reserving, is exactly
+// base (no CCO_SDMA_RINGING): only base's holder moves it past base, and a kick (ccoSdmaKickQueue)
+// rings base again only while nothing is reserved.
 struct ccoSdmaPoster {
   ccoSdmaQueueDeviceHandle h;
   uint64_t base, w;
@@ -3153,22 +3147,13 @@ struct ccoSdma {
     coop.sync();  // completion visible to the whole group before returning
   }
 
-  // Batched placement on one (peer, queueId), for a caller that places many packets at once:
-  // reserve once, let any lanes write packets into the reserved range, publish once. A run, the
-  // packets one doorbell covers, holds at least two packets (see CCO_SDMA_COPY_BYTES): split a
-  // lone COPY with placeCopyHalves, pad any other lone packet with placeNop.
-  //   queueHandle: the queue, looked up once per caller.
-  //   reserve:     one lane; the monotonic byte offset of `bytes` (less than
-  //                CCO_SDMA_QUEUE_SIZE) of ring space.
-  //   ring:        the ring the packets go into.
-  //   placeCopy:   any lane; a COPY packet at `at` (CCO_SDMA_COPY_BYTES each) of 1 to
-  //                CCO_SDMA_MAX_COPY_BYTES bytes (larger copies go through put).
-  //   placeCopyHalves: a lone COPY as two (2 * CCO_SDMA_COPY_BYTES + CCO_SDMA_COPY_TAIL).
-  //   placeNop:    one NOP dword (CCO_SDMA_NOP_BYTES).
-  //   publish:     one lane, after every placer's stores have drained (ccoSdmaPublishStores)
-  //                and are ordered before it (e.g. a barrier); rings the doorbell in
-  //                reservation order, like put. ccoSdmaPoster does the same for a poster that
-  //                publishes several runs.
+  // Batched placement on one (peer, queueId): one lane reserves less than CCO_SDMA_QUEUE_SIZE bytes
+  // (reserve, or a ccoSdmaPoster for several runs), any lanes place packets, and one lane publishes
+  // once every placer's stores have drained (ccoSdmaPublishStores) and are ordered before it. A run
+  // holds at least two packets (see CCO_SDMA_COPY_BYTES): split a lone COPY with placeCopyHalves,
+  // pad any other with placeNop. Ring bytes: placeCopy CCO_SDMA_COPY_BYTES (1 to
+  // CCO_SDMA_MAX_COPY_BYTES, more via put), placeCopyHalves 2 * CCO_SDMA_COPY_BYTES +
+  // CCO_SDMA_COPY_TAIL, placeNop CCO_SDMA_NOP_BYTES.
   __device__ inline ccoSdmaQueueDeviceHandle* queueHandle(int peer, int queueId) const {
     return *impl::global(comm.sdma.deviceHandles + peer * comm.sdma.sdmaNumQueue + queueId);
   }
@@ -3188,15 +3173,14 @@ struct ccoSdma {
     ccoSdmaWriteCopyHalves(ring, at, src, dst, bytes);
   }
   __device__ static inline void placeNop(uint32_t* ring, uint64_t at) { ccoSdmaWriteNop(ring, at); }
+  // Rings the doorbell in reservation order, like put.
   __device__ static inline void publish(ccoSdmaQueueDeviceHandle* q, uint64_t base, uint64_t end) {
     ccoSdmaQueueDeviceHandle h = *impl::global(q);
     h.submitPacket(base, end);
   }
-  // Immediate packets for the same reserved range; any lane, `dst` dword aligned, gfx9 only.
-  //   placeFill32: CONST_FILL of the 32-bit `value` (CCO_SDMA_FILL_BYTES); executed in ring
-  //                order like a COPY, but nothing waits for earlier writes to complete.
-  //   placeFence:  FENCE of the 32-bit `value` (CCO_SDMA_FENCE_BYTES); written only once
-  //                the queue's earlier operations have completed.
+  // Immediate 32-bit writes in the reserved range; any lane, `dst` dword aligned, gfx9 only.
+  // placeFill32 (CCO_SDMA_FILL_BYTES) runs in ring order like a COPY without waiting for earlier
+  // writes; placeFence (CCO_SDMA_FENCE_BYTES) writes once the queue's earlier operations complete.
   __device__ static inline void placeFill32(uint32_t* ring, uint64_t at, void* dst,
                                             uint32_t value) {
     ccoSdmaWriteFill32(ring, at, dst, value);

@@ -829,7 +829,7 @@ TEST(AsyncLLMode, HostCfgAndRequestFieldCountsMatchTheirVisitors) {
 // --------------------------------------------------------------------------
 
 namespace {
-EpInterNodeCfg V2SdmaCfg(int blockNum = 0, int warpPerBlock = 0) {
+EpInterNodeCfg V2SdmaCfg(int blockNum, int warpPerBlock = 0) {
   EpInterNodeRequest request;
   request.worldSize = 8;
   request.gpuPerNode = 8;
@@ -879,6 +879,9 @@ TEST(V2SdmaSpec, ReceiveAndStreamGridsAreBlockNumAlignedToTheWorld) {
 
 TEST(V2SdmaSpec, EntryNamesBodiesAndTheFoldDefine) {
   const auto cfg = V2SdmaCfg(16, 16);
+  const std::string oneQueue = "#define MORI_V2SDMA_DUAL 0\n#define MORI_V2SDMA_FIELDQ 0\n";
+  const std::string twoQueues =
+      "#define MORI_V2SDMA_DUAL_MIN 0\n#define MORI_V2SDMA_FIELDQ_MIN 0\n";
   for (const auto& [kind, tag, body, fold] :
        std::vector<std::tuple<EpV2SdmaKernel, std::string, std::string, bool>>{
            {EpV2SdmaKernel::Dispatch, "dispatch", "EpV2SdmaDispatch_body", false},
@@ -909,9 +912,6 @@ TEST(V2SdmaSpec, EntryNamesBodiesAndTheFoldDefine) {
     // The dispatch's queue count is fixed per plan, ahead of the kernel header; combines set none.
     const bool dual = kind == EpV2SdmaKernel::DispatchDual;
     const bool one = kind == EpV2SdmaKernel::Dispatch || kind == EpV2SdmaKernel::DispatchSmall;
-    const std::string oneQueue = "#define MORI_V2SDMA_DUAL 0\n#define MORI_V2SDMA_FIELDQ 0\n";
-    const std::string twoQueues =
-        "#define MORI_V2SDMA_DUAL_MIN 0\n#define MORI_V2SDMA_FIELDQ_MIN 0\n";
     const size_t include = source.find("#include");
     EXPECT_EQ(source.find(oneQueue) < include, one) << tag;
     EXPECT_EQ(source.find(twoQueues) < include, dual) << tag;
@@ -919,9 +919,7 @@ TEST(V2SdmaSpec, EntryNamesBodiesAndTheFoldDefine) {
   }
   // The plain and the two-queue dispatch's defines, up to the config.
   for (const auto& [kind, golden] : std::vector<std::pair<EpV2SdmaKernel, std::string>>{
-           {EpV2SdmaKernel::Dispatch, "#define MORI_V2SDMA_DUAL 0\n#define MORI_V2SDMA_FIELDQ 0\n"},
-           {EpV2SdmaKernel::DispatchDual,
-            "#define MORI_V2SDMA_DUAL_MIN 0\n#define MORI_V2SDMA_FIELDQ_MIN 0\n"}}) {
+           {EpV2SdmaKernel::Dispatch, oneQueue}, {EpV2SdmaKernel::DispatchDual, twoQueues}}) {
     const std::string source = EpV2SdmaRenderSource(cfg, kind);
     EXPECT_EQ(source.substr(0, source.find("constexpr")),
               "// mori jit — generated, do not edit.\n#define MORI_V2SDMA_FOLD 0\n" + golden +

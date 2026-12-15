@@ -49,14 +49,12 @@
 #error "v2_sdma uses the gfx9 SDMA CONST_FILL/FENCE packets"
 #endif
 
-// Built as two plans per combine pass: 0 without the weight fold, 1 with it (its registers stay out
-// of the plain combines).
+// 1: the combines also fold the weights (separate plans, so the plain ones keep their registers).
 #ifndef MORI_V2SDMA_FOLD
 #define MORI_V2SDMA_FOLD 0
 #endif
-// The dispatch's q ^ 1 queue, used only where q and q ^ 1 sit on two engines on every rank
-// (sdmaPairedEngines). Set per plan by the host: one-queue plans DUAL = FIELDQ = 0, two-queue
-// plans DUAL_MIN = FIELDQ_MIN = 0. Off on gfx942, where one engine fills a link.
+// The dispatch's q ^ 1 queue, only where it is another engine (sdmaPairedEngines); off on gfx942,
+// where one engine fills a link. Plans set DUAL = FIELDQ = 0 (one queue) or their _MIN = 0 (two).
 #if defined(__gfx942__)
 #define MORI_V2SDMA_TWO_ENGINES 0
 #else
@@ -137,17 +135,13 @@ __device__ __forceinline__ size_t SyncWordsSlot(const EpInterNodeDeviceCfg& conf
          static_cast<size_t>(which) * ((config.worldSize + 1) / 2) * sizeof(uint64_t) +
          static_cast<size_t>(srcPe) * sizeof(uint32_t);
 }
-// SyncProgress[srcPe]: the streamed combine's progress words srcPe's FENCEs write.
 __device__ __forceinline__ size_t SyncProgressSlot(const EpInterNodeDeviceCfg& config, int srcPe) {
   return SyncWordsSlot(config, 0, srcPe);
 }
-// SyncTrigger2[srcPe]: the trigger srcPe's second queue writes (DUAL, FIELDQ).
 __device__ __forceinline__ size_t SyncTrigger2Slot(const EpInterNodeDeviceCfg& config, int srcPe) {
   return SyncWordsSlot(config, 1, srcPe);
 }
-// SyncWordsSlot(config, 2, srcPe): reserved.
-// Mark[p] (u32): where block p's engine copies MarkTag (u32, the round's epoch + 1) behind every
-// read of p's round on q, ahead of its trigger.
+// Mark[p]: the engine copies MarkTag (epoch + 1) here once it has read p's round on q.
 __device__ __forceinline__ size_t MarkSlot(const EpInterNodeDeviceCfg& config, int destPe) {
   return SyncWordsSlot(config, 3, destPe);
 }
@@ -159,8 +153,7 @@ __device__ __forceinline__ size_t RecvCountSlot(int srcPe) {
   return static_cast<size_t>(srcPe) * sizeof(uint64_t);
 }
 
-// Counters, not sticky bits: the host keeps what it last saw, so it never has to clear a word the
-// device may be adding to.
+// Counters, not sticky bits: the host diffs them, so it never clears a word the device adds to.
 __device__ __forceinline__ void CountError(const EpDispatchCombineArgs& args,
                                            const EpInterNodeDeviceCfg& config, int which) {
   atomicAdd(reinterpret_cast<unsigned long long*>(
@@ -168,8 +161,7 @@ __device__ __forceinline__ void CountError(const EpDispatchCombineArgs& args,
             1ull);
 }
 
-// The round hint (max_num_inp_token_across_ranks, else the capacity), in args.segStride; clamped
-// to the per-source receive capacity.
+// The round hint, from args.segStride (max_num_inp_token_across_ranks, else the capacity).
 __device__ __forceinline__ int HintOf(const EpDispatchCombineArgs& args,
                                       const EpInterNodeDeviceCfg& config) {
   const uint64_t hint = args.segStride & 0xffffffffull;
@@ -177,18 +169,14 @@ __device__ __forceinline__ int HintOf(const EpDispatchCombineArgs& args,
   return static_cast<int>(hint < cap ? hint : cap);
 }
 
-// The reverse map's encoding: recv slot -> which rank's which input token (srcPe * M + tok), as
-// the intranode kernels publish it.
+// The reverse map's entry for a received row (srcPe * M + tok), as the intranode kernels write it.
 __device__ __forceinline__ int SrcTokenIndex(const EpInterNodeDeviceCfg& config, int pe,
                                              int srcTokId) {
   return pe * config.MaxNumTokensToSendPerRank() + srcTokId;
 }
 
-// The queue for traffic to `destPe`: the even channel of (destPe + offset) % n (n even), so
-// single-queue traffic stays on the link's first engine and q ^ 1 is the second queue (on another
-// engine when ccoSdmaContext.sdmaPairedEngines says so).
-// `offset` (args.sdmaQueueOffset) is per op; ops that ask for their own queues get even offsets
-// when n is even.
+// The queue to `destPe`: the even channel of (destPe + offset) % n (n even), so q ^ 1 is the
+// link's second queue (another engine when sdmaPairedEngines). `offset` is per op.
 __device__ __forceinline__ int QueueForPe(const ::mori::cco::ccoDevComm& comm, int destPe,
                                           int offset) {
   const uint32_t n = comm.sdma.sdmaNumQueue;
@@ -197,28 +185,23 @@ __device__ __forceinline__ int QueueForPe(const ::mori::cco::ccoDevComm& comm, i
   return static_cast<int>(n % 2 == 0 ? q & ~1u : q);
 }
 
-// A region's address in LSA rank `peer`'s memory as mapped here, and in this rank's.
+// A region's address in LSA rank `peer`'s memory, as mapped here.
 __device__ __forceinline__ void* RegionPeerPtr(const EpInterNodeRegion region, int peer,
                                                size_t offset) {
   return ::mori::cco::ccoGetLsaPeerPtr(EpInterNodeWindow(region), peer,
                                        EpInterNodeOffset(region, offset));
 }
-__device__ __forceinline__ void* RegionLocalPtr(const EpInterNodeRegion region, size_t offset) {
-  return ::mori::cco::ccoGetLocalPtr(EpInterNodeWindow(region), EpInterNodeOffset(region, offset));
-}
 
 // ---------------------------------------------------------------------------------------------
-// Posting. A run, the packets one doorbell covers, holds at least two packets (cco's rule: an
-// engine whose doorbells each cover one packet can stop): a lone COPY goes as two halves, a lone
-// FENCE gets a NOP behind it.
+// Posting. A doorbell covers at least two packets (cco: an engine fed one-packet doorbells can
+// stop), so a lone COPY goes as two halves and a lone FENCE gets a NOP behind it.
 // ---------------------------------------------------------------------------------------------
 using Poster = ::mori::cco::ccoSdmaPoster;
 constexpr uint64_t kCopyBytes = ::mori::cco::CCO_SDMA_COPY_BYTES;
 constexpr uint64_t kFenceBytes = ::mori::cco::CCO_SDMA_FENCE_BYTES;
 constexpr uint64_t kNopBytes = ::mori::cco::CCO_SDMA_NOP_BYTES;
-// A 64-bit trigger: high dword by CONST_FILL, then low dword by FENCE, written once every earlier
-// operation on the queue has completed. A poller seeing new-high/old-low never matches: an epoch's
-// low half changes every round. No WRITE_LINEAR (see cco.hpp).
+// A 64-bit trigger: high dword by CONST_FILL, then low dword by FENCE (after the queue's earlier
+// work; no WRITE_LINEAR, see cco.hpp). New-high/old-low never matches: low changes every round.
 constexpr uint64_t kTriggerBytes = ::mori::cco::CCO_SDMA_FILL_BYTES + kFenceBytes;
 __device__ __forceinline__ void PlaceTrigger(uint32_t* ring, uint64_t at, void* dst,
                                              uint64_t value) {
@@ -228,16 +211,13 @@ __device__ __forceinline__ void PlaceTrigger(uint32_t* ring, uint64_t at, void* 
                                    static_cast<uint32_t>(value));
 }
 
-// A combine reply: lane 0 places the rows, an optional second payload (the weight fold's rows)
-// and the epoch trigger in one reservation with one doorbell. Warp-collective; `bytes`
-// warp-uniform. The slot's high half already holds this epoch's (the previous round wrote it), so
-// one FENCE of the low half suffices except on the round the low half wraps to 0. A payload past
-// one COPY's reach goes through the chunked put first.
+// A combine reply: rows, an optional second payload and the epoch trigger in one doorbell.
+// Warp-collective, `bytes` warp-uniform. The slot holds epoch - 1 (pair or streamed), so a FENCE
+// of the low half suffices unless it wraps to 0. Past one COPY's reach: the chunked put first.
 __device__ __forceinline__ void PostReply(const ::mori::cco::ccoDevComm& comm, int peer,
                                           int queueId, void* dst, void* src, size_t bytes,
-                                          void* notifyDst, uint64_t notifyValue,
-                                          Poster* opened = nullptr, void* dst2 = nullptr,
-                                          void* src2 = nullptr, size_t bytes2 = 0) {
+                                          void* notifyDst, uint64_t notifyValue, Poster* opened,
+                                          void* dst2, void* src2, size_t bytes2) {
   const int lane = threadIdx.x & (warpSize - 1);
   const bool big =
       bytes > ::mori::cco::CCO_SDMA_MAX_COPY_BYTES || bytes2 > ::mori::cco::CCO_SDMA_MAX_COPY_BYTES;
@@ -253,7 +233,6 @@ __device__ __forceinline__ void PostReply(const ::mori::cco::ccoDevComm& comm, i
   const uint64_t copyBytes = copy1 + ((bytes2 != 0 && !big) ? kCopyBytes : 0);
   const bool lo = static_cast<uint32_t>(notifyValue) != 0;
   const uint64_t trigBytes = lo ? kFenceBytes : kTriggerBytes;
-  // A lone FENCE (no rows) gets a NOP: two packets per run.
   const uint64_t nopBytes = (lo && copyBytes == 0) ? kNopBytes : 0;
   Poster sq;
   if (opened)
@@ -295,10 +274,8 @@ __device__ __forceinline__ FieldLayout StagingLayoutOf(const EpInterNodeDeviceCf
   return layout;
 }
 
-// A dispatch tail: lanes < kFields carry a COPY each (zero bytes: none), then the count FENCE, in
-// one reservation in lane order; a run with no COPY gets a NOP behind the FENCE. Warp-collective;
-// lane 0 posts through `sp`. `countDst` is a peer address as mapped here. A COPY past one packet's
-// reach goes through the chunked put first.
+// A dispatch tail in one doorbell: each lane < kFields's COPY (none for 0 bytes), then the count
+// FENCE. Warp-collective. A COPY past one packet's reach goes by the chunked put first.
 __device__ __forceinline__ void PostFields(const ::mori::cco::ccoDevComm& comm, int peer,
                                            int queueId, ::mori::cco::ccoWindow_t win,
                                            size_t dstOffset, size_t srcOffset, size_t bytes,
@@ -341,7 +318,7 @@ __device__ __forceinline__ void PostFields(const ::mori::cco::ccoDevComm& comm, 
   if (lane == 0) sp->publish();
 }
 
-// A lone FENCE on (q, its poster): FENCE + NOP in one run.
+// A lone FENCE and its NOP on sp's queue.
 __device__ __forceinline__ void PostFence(Poster& sp, ::mori::cco::ccoSdmaQueueDeviceHandle* qh,
                                           uint32_t* ring, void* dst, uint32_t value) {
   const uint64_t at = sp.reserve(kFenceBytes + kNopBytes, qh);
@@ -353,8 +330,7 @@ __device__ __forceinline__ void PostFence(Poster& sp, ::mori::cco::ccoSdmaQueueD
 // ---------------------------------------------------------------------------------------------
 // The reduce, on source pointers held in registers (static indexing, null = no source).
 // ---------------------------------------------------------------------------------------------
-// The wave's value of a pointer every lane holds the same of, in scalar registers: a null test on
-// it is then a scalar branch.
+// A wave-uniform value in scalar registers, so a null test on it is a scalar branch.
 __device__ __forceinline__ uint64_t WaveUniformU64(uint64_t v) {
   const uint64_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(v)));
   const uint64_t hi =
@@ -366,8 +342,7 @@ __device__ __forceinline__ P* WaveUniform(P* p) {
   return reinterpret_cast<P*>(WaveUniformU64(reinterpret_cast<uint64_t>(p)));
 }
 
-// E floats to E T's in a 16-byte vector. bf16 on gfx950 uses the packed hardware convert (same
-// round-to-nearest-even as hip_bfloat16's, without its branchy software path).
+// E floats to E T's in 16 bytes; gfx950 bf16 by the packed hardware convert (RNE, as hip_bfloat16).
 template <typename T, int E>
 __device__ __forceinline__ uint4 PackAccum(const float (&acc)[E]) {
   uint4 r;
@@ -389,9 +364,8 @@ __device__ __forceinline__ uint4 PackAccum(const float (&acc)[E]) {
   return r;
 }
 
-// out = sum of the non-null rows, 16 B per lane per step through buffer loads and stores off
-// wave-uniform row bases (generic accesses make the compiler wait for every outstanding access
-// before each load, since a flat store may hit LDS).
+// out = sum of the non-null rows, 16 B per lane per step, by buffer loads/stores: with flat ones
+// the compiler waits for every outstanding access before each load (a flat store may hit LDS).
 template <typename T, int kTopk>
 __device__ __forceinline__ void CombineReduceRegs(T* out_, const T* const (&src_)[kTopk],
                                                   size_t nelems) {
@@ -472,18 +446,15 @@ __device__ __forceinline__ constexpr size_t CombineGranularity() {
   return 64 * (16 / sizeof(T));
 }
 
-// v2_sdma's weight fold: a reply's weight rows (topk floats) land past offCombineInp's hidden rows,
-// at [slot] = SendBufSlotOffset(pe, j) (v2_sdma_regions sizes it).
+// The fold landing: topk floats per slot past offCombineInp's hidden rows (v2_sdma_regions).
 __device__ __forceinline__ size_t SyncWeightLanding(const EpInterNodeDeviceCfg& config,
                                                     size_t slot) {
   return static_cast<size_t>(config.MaxNumTokensToSend()) * config.hiddenDim *
              config.maxTokenTypeSize +
          slot * config.numExpertPerToken * sizeof(float);
 }
-// The weight fold for one token (wave-uniform ids, one per top-k entry; later entries for a rank
-// are null): lane k sums element k of the token's weight row over its distinct destination ranks,
-// a peer's from the reply at landing[destTokId], own rows' from `own` at [destTokId] (the staged
-// received weights, shifted by the own rows' base).
+// The weight fold for one token: lane k sums weight k once per destination rank (dispatch nulls a
+// rank's later entries), a peer's from landing[destTokId], own rows' from `own` (shifted) there.
 template <int kTopk>
 __device__ __forceinline__ void SyncFoldWeights(const EpInterNodeDeviceCfg& config,
                                                 const index_t (&ids)[kTopk], int token, int myPe,
@@ -501,11 +472,8 @@ __device__ __forceinline__ void SyncFoldWeights(const EpInterNodeDeviceCfg& conf
   out[static_cast<size_t>(token) * kTopk + lane] = acc;
 }
 
-// The count trigger: (epoch + 1) & 0xff << 24 | hint % 251 << 16 | rows + 1 (rows <= 65534),
-// written by one FENCE. The hint (args.segStride) is a per-round value every rank shares: it picks
-// the queues and the combine, so ranks that disagree hang; the trigger carries it as hint % 251 to
-// count a mismatch.
-
+// The count trigger: (epoch + 1) & 0xff << 24 | hint % 251 << 16 | rows + 1 (rows <= 65534). The
+// hint picks the queues and the combine (ranks that disagree hang); a mismatch is counted.
 __device__ __forceinline__ uint32_t SyncHintFold(int hint) {
   return static_cast<uint32_t>(hint) % 251u;
 }
@@ -532,8 +500,7 @@ __device__ __forceinline__ void SyncGather(V* dst, Src src, int n, int t, int nt
   }
 }
 
-// A token's routing row in as few loads as its alignment allows: `vec` says the routing starts
-// on a 16-byte boundary (int4 rows when K % 4 == 0, int2 when K % 2 == 0).
+// A token's K expert ids, by int4/int2 loads when `vec` (the routing is 16 B aligned) and K allows.
 template <int K>
 __device__ __forceinline__ void SyncLoadIds(const index_t* row, index_t (&ids)[K], bool vec) {
   static_assert(sizeof(index_t) == 4, "32-bit expert ids");
@@ -583,7 +550,7 @@ static_assert(MORI_V2SDMA_KMAX >= 1 && MORI_V2SDMA_KMAX <= 16 && MORI_V2SDMA_LMI
                   MORI_V2SDMA_LMIN <= (1 << 14),
               "MORI_V2SDMA_KMAX in [1, 16], MORI_V2SDMA_LMIN in [1, 16384]");
 
-// Progress after the last chunk: above any row count (S <= 65534).
+// Progress after the last chunk: above any row count (rows <= 65534).
 constexpr uint32_t kSyncDone = 0xffffu;
 
 // Chunks of an n-row segment: the fewest with LMIN << K >= n, at most KMAX.
@@ -608,8 +575,7 @@ __host__ __device__ constexpr int SyncChunkBound(int n, int k) {
 
 }  // namespace v2sdma
 
-/* ------------------------------- EpV2SdmaDispatch ---------------------------------------------
- */
+// ------------------------------- EpV2SdmaDispatch ---------------------------------------------
 
 template <EpInterNodeKernelCfg kConfig, typename T>
 __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
@@ -619,7 +585,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   DEF_COMMON_VARS;
   constexpr int numEpt = kConfig.numExpertPerToken;
   constexpr uint64_t kPkt = ::mori::cco::CCO_SDMA_COPY_BYTES;
-  // As ReservePostRows: a receive cap below the send capacity can refuse rows.
+  // A receive cap below the send capacity can refuse rows.
   constexpr bool kCapped =
       kConfig.maxTotalRecvTokens > 0 &&
       (kConfig.maxTotalRecvTokens + kConfig.worldSize - 1) / kConfig.worldSize <
@@ -644,8 +610,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   uint8_t* rows =
       static_cast<uint8_t*>(v2sdma::RegionPeerPtr(args.reg(args.offDispatchOut), peer, 0));
   constexpr bool kSmall = MORI_V2SDMA_SMALL != 0;
-  // The window's bases, read here: past the first store a load waits for every earlier store's ack,
-  // so the posts' and the receive's addresses are these plus offsets.
+  // The window's bases, loaded before any store (a later load waits for earlier stores' acks).
   uint8_t* const winPeer =
       static_cast<uint8_t*>(::mori::cco::ccoGetLsaPeerPtr(EpInterNodeWindow(wordRegion), peer, 0));
   uint8_t* const winLocal =
@@ -658,19 +623,17 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   ::mori::cco::ccoSdma sdma{comm};
   ::mori::cco::ccoSdmaQueueDeviceHandle* const qh = v2sdma::WaveUniform(sdma.queueHandle(peer, q));
   uint32_t* const ring = v2sdma::WaveUniform(::mori::cco::ccoSdma::ring(qh));
-  // Thread 0 posts block p's packets on (peer, q) (v2sdma::Poster).
+  // Thread 0 posts block p's packets on (peer, q).
   v2sdma::Poster sq{};
-  // DUAL: some runs go on q ^ 1, a queue on the link's other engine (sdmaPairedEngines, the same
-  // on every rank).
+  // q2: q ^ 1 when that is the link's other engine (sdmaPairedEngines, the same on every rank).
   constexpr bool kDual = MORI_V2SDMA_DUAL != 0;
   constexpr bool kFieldQ = MORI_V2SDMA_FIELDQ != 0;
   constexpr bool kTwoQ = kDual || kFieldQ;
   const int q2 = kTwoQ && comm.sdma.sdmaPairedEngines != 0 ? (q ^ 1) : q;
-  // FIELDQ: p's field rows and count go on q2 (the link's other engine) so they land while the runs
-  // are still in flight; q's FENCE then only says the runs landed. Same rule on both ends.
+  // FIELDQ: p's field rows and count go on q2, landing while q's runs are in flight. Both ends
+  // derive fq and dq alike; neither for loopback, whose queues both sit on engine 0.
   const bool fq = kFieldQ && q2 != q && !self && hint >= MORI_V2SDMA_FIELDQ_MIN;
-  // DUAL: some runs on q2, behind which q2 writes its own trigger. Same rule on both ends.
-  // Not the loopback segment: both its queues sit on engine 0.
+  // DUAL: some runs go on q2, which then writes its own trigger.
   const bool dq = kDual && q2 != q && !self && hint >= MORI_V2SDMA_DUAL_MIN;
   // Loaded only for a two-queue round: below the thresholds they would sit on the critical path.
   [[maybe_unused]] ::mori::cco::ccoSdmaQueueDeviceHandle* const qh2 =
@@ -688,14 +651,10 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
     rowCount = 0;
   }
 
-  // Count: this rank's tokens with an entry for p, ahead of the first placement (it needs the
-  // base). Up to blockDim tokens pass 0 holds them all and counts them itself. Past blockDim,
-  // from COOP_MIN tokens block b counts its 1 / gridDim share for every peer into
-  // destPeTokenCounter (zero between rounds), then the blocks meet once on dispatchGridBarrier (the
-  // exit ticket then ends at 2 gridDim).
-  // Replay (args.replayMode): the routing is the dest map the last fresh round wrote (the
-  // handle's), not the indices; no count and no reservation; the slots come out the same, and the
-  // rows go to the bases that round staged.
+  // Count this rank's tokens for p before the first placement (it needs the base). Up to blockDim
+  // tokens pass 0 counts them; from COOP_MIN each block counts its share for every peer into
+  // destPeTokenCounter (zero between rounds) and all meet once on dispatchGridBarrier (so the exit
+  // ticket ends at 2 gridDim). Replay: the last fresh round's dest map and staged bases, no count.
   const bool replay = args.replayMode != 0;
   const bool early = !replay && tokens <= thdNum;
   const bool coop = !replay && !early && tokens >= MORI_V2SDMA_COOP_MIN;
@@ -809,9 +768,8 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   // Rows accepted (a shared read, past the first pass's barrier when capped).
   auto accepted = [&]() { return kCapped ? static_cast<int>(rowCount) : want; };
 
-  // Small: a one-pass round with few rows to p posts them as one reservation and one doorbell: the
-  // runs, each run's index, weight and scale rows straight from the inputs, the source-token rows
-  // (staged while the base is coming), the base, then the trigger. posted: that post went out.
+  // Small: a one-pass round with few rows to p posts the runs, their fields, the base and the
+  // trigger in one doorbell. posted: that post went out.
   bool onePost = false, posted = false;
   const int nf = 1 + (args.weightsBuf != nullptr) + (args.scalesBuf != nullptr && scaleBytes > 0);
   int carry = 0;  // p's tokens before this pass
@@ -885,8 +843,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
       constexpr int kB = MORI_V2SDMA_DUAL_B;
       auto runsOnB = [](int r) { return (r >> 4) * kB + min(r & 15, kB); };
       const int runsB = dq ? runsOnB(runs) : 0, runsA = runs - runsB;
-      // One post: runsA COPYs, nf field COPYs per run, the base, source-token and mark COPYs, the
-      // FENCE.
+      // One post: runsA COPYs, nf field COPYs per run, base, source-token and mark COPYs, FENCE.
       const int tailAt = runsA * (1 + nf);
       if (thdId == 0) {
         // The queue reservations first, so their round trips overlap the row reservation's. A
@@ -945,8 +902,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
         }
       }
       if (onePost && warpId == 0) {
-        // Behind the runs: lane 0 the base, lane 1 the source-token rows, lane 2 the mark, then the
-        // trigger.
+        // Behind the runs: lane 0 the base, 1 the source-token rows, 2 the mark, then the trigger.
         const uint64_t at = passBase + static_cast<uint64_t>(tailAt + laneId) * kPkt;
         if (laneId == 0)
           ::mori::cco::ccoSdma::placeCopy(
@@ -981,8 +937,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
         if (dq && runsB > 0) sq2.publish();
       }
     }
-    // p's field rows for the pass, flat gathers by the whole block: own rows straight into the
-    // packed output, peers' into the staging (their tail packets carry them). One post: none.
+    // p's field rows for the pass: own rows into the packed output, peers' into the staging.
     if (!onePost) {
       const int nRows = max(0, min(carry + total, accepted()) - carry);
       const v2sdma::FieldLayout lay = v2sdma::StagingLayoutOf(config);
@@ -1056,9 +1011,8 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");  // the staged field rows and base past L2
     size_t dst = 0, src = 0, bytes = 0;
-    // Lane 0: the base, staged in this rank's place slot for p, into p's base slot for this rank
-    // (a COPY with the fields: an immediate ahead of the FENCE costs a remote write's latency).
-    // Lanes 1..4: index, weight, scale, source-token rows, staging -> p's packed output.
+    // Lane 0: the base, place slot -> p's base slot (a COPY: an immediate before the FENCE costs a
+    // remote write's latency). Lanes 1..4: index, weight, scale, source-token rows -> p's output.
     if (!self && laneId == 0 && sent > 0) {
       dst = EpInterNodeOffset(wordRegion, v2sdma::ReserveBaseSlot(config, myPe));
       src = EpInterNodeOffset(wordRegion, v2sdma::ReservePlaceSlot(config, p));
@@ -1079,7 +1033,7 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
                               stagingOffsets[laneId] + static_cast<size_t>(p) *
                                                            config.MaxNumTokensToSendPerRank() *
                                                            fieldBytes);
-      // No weights given, none sent (the compact receive has none either).
+      // No weights given, none sent.
       const bool noWeights = laneId == 2 && args.weightsBuf == nullptr;
       bytes = noWeights ? 0 : static_cast<size_t>(sent) * fieldBytes;
     }
@@ -1139,11 +1093,9 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   const uint32_t n = self ? static_cast<uint32_t>(sent) : (got & 0xffffu) - 1;
   if (!self && ((got >> 16) & 0xffu) != v2sdma::SyncHintFold(hint))
     v2sdma::CountError(args, config, v2sdma::kErrHint);
-  // Exit ticket, n in the high 24 bits: the last block publishes the sum (every source's accepted
-  // rows, the counter's value without reading it back), resets the counter and moves the epoch
-  // on. Every source's fetch_add returned before it queued its count; no peer reserves for the
-  // next round before this rank's combine reply. Relaxed: nothing the blocks wrote is read
-  // through it (combine reads the rows words after this kernel).
+  // Exit ticket, n in the high 24 bits: the last block publishes the sum, resets the counter (every
+  // fetch_add is done, and none comes before our combine reply) and moves the epoch on. Relaxed:
+  // nothing the blocks wrote is read through it (combine reads the rows words after this kernel).
   const uint32_t ticket = __hip_atomic_fetch_add(args.dispatchGridBarrier, (n << 8) | 1u,
                                                  __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   // Combine's row count for p, past the ticket: waiting for the ticket then waits for no store.
@@ -1157,14 +1109,10 @@ __device__ void EpV2SdmaDispatch_body(EpDispatchCombineArgs args,
   }
 }
 
-/* ------------------------------- EpV2SdmaCombineSend ------------------------------------------
- */
-// The pair combine's send, after EpV2SdmaDispatch: block d (one wave) sends the rows d's dispatch
-// reserved in this rank's packed output, [ReserveBase(d), + Rows(d)) of the expert output, back
-// to d's offCombineInp at SendBufSlotOffset(myPe, 0), then the epoch trigger: one FENCE of its low
-// half at d's cross_device_barrier[myPe] (the slot's high half is already this epoch's: the
-// previous round, pair or streamed, left the slot at epoch - 1). kFold: the replies also carry the
-// rows' weights (the staged received weights) into d's fold landing.
+// ------------------------------- EpV2SdmaCombineSend ------------------------------------------
+// The pair combine's send: block d (one wave) sends rows [ReserveBase(d), + Rows(d)) of the expert
+// output back to d's offCombineInp at SendBufSlotOffset(myPe, 0), then the epoch trigger at d's
+// barrier[myPe]. kFold: the replies also carry the rows' weights into d's fold landing.
 template <EpInterNodeKernelCfg kConfig, typename T, bool kFold>
 __device__ void EpV2SdmaCombineSendImpl(EpDispatchCombineArgs args,
                                         const ::mori::cco::ccoDevComm& comm) {
@@ -1209,9 +1157,8 @@ __device__ void EpV2SdmaCombineSendImpl(EpDispatchCombineArgs args,
               : nullptr,
         wts, kFold ? tokenNum * kWtsRow : 0);
   }
-  // Only streamed rounds write the progress words, so clear them (after the doorbells: nothing
-  // writes them in a pair round): a word left from the last streamed round would match a later one
-  // whose 16-bit epoch tag wrapped onto it.
+  // Clear the progress words (only streamed rounds write them): a stale one would match a later
+  // round whose 16-bit epoch tag wrapped onto it.
   if (threadIdx.x == 0) {
     uint32_t* progress =
         reinterpret_cast<uint32_t*>(args.reg(args.offSendCount)->template GetAs<uint8_t*>() +
@@ -1227,11 +1174,9 @@ __device__ void EpV2SdmaCombineSend_body(EpDispatchCombineArgs args,
   EpV2SdmaCombineSendImpl<kConfig, T, MORI_V2SDMA_FOLD != 0>(args, comm);
 }
 
-/* ------------------------------- EpV2SdmaCombineRecv ------------------------------------------
- */
-// The queues this rank posted its dispatch and replies on, drained from wave 1 of the last block
-// beside its poll (that block has rows only when a round fills the whole grid). Called first,
-// before any block-size load; kSolo: a one-wave block drains from wave 0.
+// ------------------------------- EpV2SdmaCombineRecv ------------------------------------------
+// Drains this rank's dispatch and reply queues from wave 1 of the last block (rarely given rows)
+// beside its poll, before any block-size load; kSolo: a one-wave block drains from wave 0.
 template <EpInterNodeKernelCfg kConfig, bool kSolo>
 __device__ __forceinline__ void V2SdmaDrain(const EpDispatchCombineArgs& args,
                                             const ::mori::cco::ccoDevComm& comm) {
@@ -1248,11 +1193,9 @@ __device__ __forceinline__ void V2SdmaDrain(const EpDispatchCombineArgs& args,
   sdma.quietQueue<::mori::cco::ccoCoopThread>(lane - args.lsaBase, q);
 }
 
-// The pair combine's receive: once every source's epoch trigger (barrier[src]) holds this round's
-// epoch, each token's rows are reduced in registers: a peer's reply at [destTokId] of
-// offCombineInp, this rank's own rows in place at [base + slot] of the expert output. Block 0
-// always waits, so the kernel ends after every epoch; blocks with no work exit. kFold: the weight
-// fold (SyncFoldWeights) at each token's first slice.
+// The pair combine's receive: once every barrier[src] holds this epoch, each token's rows (peers'
+// replies, own rows in place) are reduced in registers. Block 0 always waits, so the kernel ends
+// after every epoch. kFold: SyncFoldWeights at each token's first slice.
 template <EpInterNodeKernelCfg kConfig, typename T, bool kFold>
 __device__ void EpV2SdmaCombineRecvImpl(EpDispatchCombineArgs args,
                                         const ::mori::cco::ccoDevComm& comm) {
@@ -1263,8 +1206,7 @@ __device__ void EpV2SdmaCombineRecvImpl(EpDispatchCombineArgs args,
   const uint64_t flag = args.crossDeviceBarrierFlag[0];
   const uint8_t* words = args.reg(args.offSendCount)->template GetAs<const uint8_t*>();
   T* peerBase = args.reg(args.offCombineInp)->template GetAs<T*>();
-  // Own slot j at [ownFirst + j] of the input, i.e. at [destTokId] of selfBase shifted by
-  // ownFirst - SendBufSlotOffset(myPe, 0), so a row is one base select and one multiply.
+  // selfBase is shifted so own rows, like peers', sit at [destTokId]: one base select per row.
   const int64_t ownShift = static_cast<int64_t>(*reinterpret_cast<const uint64_t*>(
                                words + v2sdma::ReserveBaseSlot(config, myPe))) -
                            static_cast<int64_t>(SendBufSlotOffset(config, myPe, 0));
@@ -1282,7 +1224,7 @@ __device__ void EpV2SdmaCombineRecvImpl(EpDispatchCombineArgs args,
     foldOwn = static_cast<const float*>(args.weightsBuf) + ownShift * kTopk;
   }
   V2SdmaDrain<kConfig, true>(args, comm);
-  // A warp's work in 32-bit arithmetic (size_t divisions cost ~400 instructions).
+  // A warp's work in 32-bit arithmetic (a size_t division is a long software sequence).
   const int tokens = args.curRankNumToken;
   const int dim = static_cast<int>(hiddenDim);
   constexpr int kGran = static_cast<int>(v2sdma::CombineGranularity<T>());
@@ -1374,8 +1316,7 @@ __device__ void EpV2SdmaCombineRecv_body(EpDispatchCombineArgs args,
   EpV2SdmaCombineRecvImpl<kConfig, T, MORI_V2SDMA_FOLD != 0>(args, comm);
 }
 
-/* ------------------------------- EpV2SdmaCombineStream ----------------------------------------
- */
+// ------------------------------- EpV2SdmaCombineStream ----------------------------------------
 template <EpInterNodeKernelCfg kConfig, typename T, bool kFold>
 __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
                                           const ::mori::cco::ccoDevComm& comm) {
@@ -1385,12 +1326,11 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
 
   // The epoch dispatch moved the flag to; nothing in combine moves it.
   const uint32_t tag = static_cast<uint32_t>(args.crossDeviceBarrierFlag[0]) & 0xffffu;
-  // Peers' replies at [SendBufSlotOffset(d, slot)] of inter_combine_inp; own rows in place, at
-  // [ReserveBase(myPe) + slot] of the combine input.
+  // Peers' replies at [destTokId] of offCombineInp; own rows in place in the expert output.
   T* peerBase = args.reg(args.offCombineInp)->template GetAs<T*>();
   const EpInterNodeRegion wordRegion = args.reg(args.offSendCount);
   uint8_t* words = wordRegion->template GetAs<uint8_t*>();
-  // Shifted so own rows, like peers', sit at [destTokId] (see the compact reserve receive).
+  // Shifted so own rows, like peers', sit at [destTokId].
   T* selfBase = const_cast<T*>(static_cast<const T*>(args.inpTokenBuf)) +
                 (static_cast<int64_t>(*reinterpret_cast<const uint64_t*>(
                      words + v2sdma::ReserveBaseSlot(config, myPe))) -
@@ -1402,12 +1342,10 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
   const bool poster = warpId == 0 && laneId == 0;
 
   // Weight fold (weightsBuf: the received weights, staged): replies carry their weight rows.
-  constexpr bool fold = kFold;
   constexpr size_t kWtsRow = kTopk * sizeof(float);
 
-  // Post: the rows received from b, back to b, in one reservation with one doorbell. The block's
-  // first wave places the chunks, lane k chunk k (one COPY each); lane 0 reserves and rings. A
-  // chunk past one COPY's reach goes through lane 0 alone.
+  // Wave 0 sends b's rows back to b in one doorbell, lane k chunk k (its COPYs, a progress FENCE);
+  // a chunk past one COPY's reach makes lane 0 place them all.
   if (warpId == 0) {
     constexpr uint64_t kCB = ::mori::cco::CCO_SDMA_COPY_BYTES;
     constexpr uint64_t kFB = ::mori::cco::CCO_SDMA_FENCE_BYTES;
@@ -1427,7 +1365,7 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
       const bool has = mine && hi > lo;
       const unsigned long long cm = __ballot(has);
       // Weight fold: each chunk's weight rows follow its rows, one more COPY.
-      const uint64_t perChunk = (fold ? 2 : 1) * kCB;
+      const uint64_t perChunk = (kFold ? 2 : 1) * kCB;
       uint64_t bytes =
           static_cast<uint64_t>(__popcll(cm)) * perChunk + static_cast<uint64_t>(chunks) * kFB;
       if (wide) {  // lane 0 alone, as many COPYs as each chunk needs
@@ -1435,10 +1373,10 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
         for (int k = 0; k < chunks; ++k) {
           const uint64_t l = v2sdma::SyncChunkBound(n, k), h = v2sdma::SyncChunkBound(n, k + 1);
           bytes +=
-              ((h - l) * hiddenBytes + kMaxCopy - 1) / kMaxCopy * kCB + (fold && h > l ? kCB : 0);
+              ((h - l) * hiddenBytes + kMaxCopy - 1) / kMaxCopy * kCB + (kFold && h > l ? kCB : 0);
         }
       }
-      // A run of one FENCE (no rows) gets a NOP behind it: two packets per run.
+      // A lone FENCE gets a NOP.
       const bool nop = bytes == kFB;
       bytes += nop ? v2sdma::kNopBytes : 0;
       v2sdma::Poster sq{};
@@ -1458,13 +1396,13 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
       uint8_t* src =
           const_cast<uint8_t*>(static_cast<const uint8_t*>(args.inpTokenBuf)) + first * hiddenBytes;
       [[maybe_unused]] uint8_t* wsrc =
-          fold ? reinterpret_cast<uint8_t*>(args.weightsBuf) + first * kWtsRow : nullptr;
+          kFold ? reinterpret_cast<uint8_t*>(args.weightsBuf) + first * kWtsRow : nullptr;
       [[maybe_unused]] uint8_t* wdst = static_cast<uint8_t*>(v2sdma::RegionPeerPtr(
           args.reg(args.offCombineInp), peer,
           v2sdma::SyncWeightLanding(config, SendBufSlotOffset(config, myPe, 0))));
       // Weight rows [l, h): one COPY at `at`, past it.
       auto placeWts = [&](uint64_t& at, int l, int h) {
-        if (!fold || h <= l) return;
+        if (!kFold || h <= l) return;
         ::mori::cco::ccoSdma::placeCopy(ring, at, wdst + static_cast<size_t>(l) * kWtsRow,
                                         wsrc + static_cast<size_t>(l) * kWtsRow,
                                         static_cast<size_t>(h - l) * kWtsRow);
@@ -1506,12 +1444,11 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
       if (laneId == 0) sq.publish();
     }
   }
-  // Items: the pair receive's first split capped at SPLIT elements; self rows are read in place.
+  // Items: the pair receive's first split, at most SPLIT elements so a round spans fewer tokens.
   const int tokens = args.curRankNumToken;
   const int dim = static_cast<int>(hiddenDim);
   constexpr int kGran = static_cast<int>(v2sdma::CombineGranularity<T>());
   int perItem = (globalWarpNum + (tokens > 0 ? tokens : 1) - 1) / (tokens > 0 ? tokens : 1);
-  // SPLIT: at most this many elements per item, so each round of items spans fewer tokens.
   if (MORI_V2SDMA_SPLIT > 0)
     perItem = max(perItem, (dim + MORI_V2SDMA_SPLIT - 1) / MORI_V2SDMA_SPLIT);
   int dimPerWarp = (dim + perItem - 1) / perItem;
@@ -1564,7 +1501,7 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
     v2sdma::CompactRows<T, kTopk, kN>(all, src);
     v2sdma::CombineReduceRegs<T, kN>(outBase + tokenId * hiddenDim + dimOffset, src,
                                      v2sdma::WaveUniformU64(dimSize));
-    if constexpr (fold)
+    if constexpr (kFold)
       if (dimOffset == 0)
         v2sdma::SyncFoldWeights<kTopk>(
             config, ids, tokenId, myPe,
@@ -1591,8 +1528,7 @@ __device__ void EpV2SdmaCombineStreamImpl(EpDispatchCombineArgs args,
              (v & 0xffffu) != v2sdma::kSyncDone)
         __builtin_amdgcn_s_sleep(1);
     }
-    // A pair round sends only the epoch's low half (CombineSendTransferSeg kSync), so leave the
-    // slots this round's epoch.
+    // A pair round's send writes only the epoch's low half, so leave the slots at this epoch.
     uint64_t* barrier = args.reg(args.offCrossDeviceBarrier)->template GetAs<uint64_t*>();
     for (int b = blockId; b < npes; b += blockNum)
       __hip_atomic_store(barrier + b, args.crossDeviceBarrierFlag[0], __ATOMIC_RELAXED,

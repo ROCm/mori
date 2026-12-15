@@ -350,8 +350,8 @@ class DevCommHandle(CCOResource):
 
     @property
     def sdma_paired_engines(self) -> bool:
-        """True when, on every rank, each peer's queues q and q ^ 1 (q even) sit on
-        different SDMA engines (the communicator agrees on it when it creates them)."""
+        """True when, on every rank, each peer's SDMA queues q and q ^ 1 (q even)
+        sit on different engines."""
         self._check_valid()
         return self._dev_comm.sdma_paired_engines
 

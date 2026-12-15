@@ -38,7 +38,7 @@ evaluating a migration.
      - Every byte between ranks moved by the SDMA copy engines, into the recv
        views of the HIP intranode path. Gather combine in BF16/FP32, no
        quantization or standard-MoE conversion, routing replay of the last
-       dispatch. Needs ``MORI_ENABLE_SDMA=1``, which is process-wide. See
+       dispatch. Needs ``MORI_ENABLE_SDMA=1`` (process-wide). See
        :doc:`api/communication`.
    * - EPv2, HIP internode preview
      - HIP backend with ``gpu_per_node < world_size``

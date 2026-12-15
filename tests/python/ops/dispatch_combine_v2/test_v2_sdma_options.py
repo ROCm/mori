@@ -81,8 +81,8 @@ def _op(arch="gfx950", mp=256, device=0):
     return op
 
 
-def _align(x, a=256):
-    return -(-x // a) * a
+def _align(x):
+    return -(-x // 256) * 256
 
 
 _PLAN_TYPES = {}
@@ -103,9 +103,6 @@ def _plan_type(name):
 
             def bind(self, **args):
                 self.bound.update(args)
-
-            def close(self):
-                pass
 
         _PLAN_TYPES[name] = Plan
     return _PLAN_TYPES[name]
@@ -153,7 +150,7 @@ class _Arena:
     def offset(self, name):
         return self.spans[name][0] - self.base
 
-    def zero(self, name=None):
+    def zero(self):
         self.zeroes += 1
 
 
@@ -184,11 +181,11 @@ def _no_gpu():
         yield
 
 
-def _build(env=None, mp=256, device=0, arch="gfx950", **overrides):
+def _build(env=None, mp=256, arch="gfx950", **overrides):
     """_v2sdma_build_kernels with fake plans and launch groups."""
     from mori.jit.v2 import plan_api
 
-    op = _op(arch=arch, mp=mp, device=device)
+    op = _op(arch=arch, mp=mp)
     op.cfg = _cfg(**overrides)
     op._plans = []
     op._dispatch_specs, op._combine_specs = ("d",), ("c",)
@@ -204,8 +201,7 @@ def _build(env=None, mp=256, device=0, arch="gfx950", **overrides):
 
 @contextlib.contextmanager
 def _dist(peers, seen=None):
-    """torch.distributed with this op's 8 ranks: this one is rank 0, and `peers`
-    (None: as this rank) are what ranks 1-7 send to all_gather_object."""
+    """Fake 8-rank torch.distributed as rank 0; ranks 1-7 send `peers` (None: mine)."""
     import torch.distributed as dist
 
     def gather(out, mine):
@@ -229,9 +225,7 @@ def _ready(env=None, queue_offset=0, **overrides):
     op, kernels, log = _build(env, **overrides)
     op.dev = torch.device("cpu")
     op.arena = _packed_arena(op.cfg)
-    op._dev_comm = SimpleNamespace(
-        sdma_num_queue=8, _dev_comm=SimpleNamespace(host_ptr=0xDC), close=lambda: None
-    )
+    op._dev_comm = SimpleNamespace(_dev_comm=SimpleNamespace(host_ptr=0xDC))
     op._sdma_queue_offset = queue_offset
     with _no_gpu():
         op._v2sdma_alloc_buffers(op.cfg)
@@ -856,10 +850,8 @@ class V2SdmaBuildTest(unittest.TestCase):
         self.assertIsInstance(ks, KernelSet)
         self.assertIs(ks.paired_rounds, True)
         self.assertIs(ks.stages_in_kernel, True)
-        self.assertEqual(
-            ks.capabilities,
-            frozenset({"v2_sdma", "gather", "scales", "replay", "recv_cap"}),
-        )
+        caps = frozenset({"v2_sdma", "gather", "scales", "replay", "recv_cap"})
+        self.assertEqual(ks.capabilities, caps)
         self.assertEqual(ks.unsupported, ())
         for split in ("dispatch_send", "dispatch_recv", "combine_send", "combine_recv"):
             self.assertIsNone(getattr(ks, split), split)
@@ -871,10 +863,7 @@ class V2SdmaBuildTest(unittest.TestCase):
         self.assertEqual(set(ks.dispatch_replay), {"d"})
         self.assertIsNot(ks.dispatch["d"], ks.dispatch_replay["d"])
         op._kernels = ks
-        self.assertEqual(
-            op.capabilities,
-            frozenset({"v2_sdma", "gather", "scales", "replay", "recv_cap"}),
-        )
+        self.assertEqual(op.capabilities, caps)
 
     def test_rank0_logs_and_ignores_asyncll_variables(self):
         env = {
@@ -1138,18 +1127,16 @@ class V2SdmaAllocTest(unittest.TestCase):
 
 
 class V2SdmaLaunchTest(unittest.TestCase):
-    def dispatch(self, op, ks, replay=False, n=4, dest=None, **kwargs):
+    def dispatch(self, op, ks, replay=False, n=4, **kwargs):
         x = torch.zeros(n, op.cfg.hidden_dim, dtype=torch.bfloat16)
         kwargs.setdefault("indices", torch.zeros(n, 8, dtype=torch.int32))
-        dest = op.routing_dest_map if dest is None else dest
         table = ks.dispatch_replay if replay else ks.dispatch
         with _no_gpu():
-            table["d"](input=x, num_tokens=n, dest_map=dest, **kwargs)
+            table["d"](input=x, num_tokens=n, dest_map=op.routing_dest_map, **kwargs)
         return x
 
-    def combine(self, op, ks, n=4, want_weights=False, inp=None):
-        if inp is None:
-            inp = torch.zeros(16, op.cfg.hidden_dim, dtype=torch.bfloat16)
+    def combine(self, op, ks, n=4, want_weights=False):
+        inp = torch.zeros(16, op.cfg.hidden_dim, dtype=torch.bfloat16)
         with _no_gpu():
             ks.combine["c"](
                 input=inp,
@@ -1271,7 +1258,7 @@ class V2SdmaLaunchTest(unittest.TestCase):
     def test_two_queue_dispatch_takes_rounds_from_its_hint(self):
         op, ks, log = _ready(max_num_inp_token_per_rank=4096, hidden_dim=256)
         self.assertEqual(op._v2sdma_thresholds.dual_min, 1536)
-        # Up across the threshold and back down, fresh rounds and replays alike.
+        # Up across the threshold and back down.
         for hint, want in (
             (16, "dispatch_small"),
             (1535, "dispatch"),
@@ -1350,8 +1337,7 @@ class V2SdmaLaunchTest(unittest.TestCase):
             op._tag_routing_handle(h)
             return h
 
-        # A from_tensors handle carries no tag. (Before a fresh dispatch no tagged
-        # handle of this op exists: a handle is tagged after a fresh round.)
+        # A from_tensors handle carries no tag.
         untagged = SimpleNamespace(disp_dest_tok_id_map=op.routing_dest_map)
         with self.assertRaisesRegex(ValueError, refused):
             op._check_replay_handle(untagged)
@@ -1469,8 +1455,7 @@ class V2SdmaLaunchTest(unittest.TestCase):
                 op._set_segment_stride(None, 1, peak)
                 self.combine(op, ks, n=1)
                 self.assertEqual(_names(log), want)
-        # A 256-wide token's threshold (38365) is above this op's capacity (4096):
-        # every hint, and no hint (the capacity), takes the pair.
+        # Hidden 256: threshold above capacity, so any hint, or none, takes the pair.
         op, ks, log = _ready(max_num_inp_token_per_rank=4096, hidden_dim=256)
         self.assertEqual(op._v2sdma_thresholds.stream_min, 38365)
         for peak, want in ((2048, _PAIR), (4096, _PAIR), (None, _PAIR)):
@@ -1724,8 +1709,7 @@ class V2SdmaArenaTest(unittest.TestCase):
             name for name, _ in v2sdma_regions(_cfg(scale_dim=56, scale_type_size=4))
         ]
         self.assertEqual(scaled, self._NAMES + ["out_scales", "send_count"])
-        # Peers place rows straight into the packed regions: no AsyncLL landing,
-        # and combine_in_view() is a local tensor.
+        # No AsyncLL landing (peers write packed regions); combine_in_view() is local.
         for gone in (
             "inter_dispatch_inp",
             "inp_weights",
@@ -1972,7 +1956,7 @@ class V2SdmaQueueOffsetTest(unittest.TestCase):
                     )
                     give(dev, held)
                 self.assertEqual(self.users(dev), {})
-        # AsyncLL alone gets what it always did.
+        # AsyncLL alone, at the default step and span: round-robin offsets.
         dev = self._DEV + 9
         self.assertEqual([take(dev, 4)[0] for _ in range(5)], [0, 1, 2, 3, 0])
 

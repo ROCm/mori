@@ -69,8 +69,7 @@ V2SdmaDescriptor DescriptorFor(EpV2SdmaKernel kind) {
   throw std::runtime_error("mori ep v2_sdma jit: unknown kernel");
 }
 
-// Same subtrees the internode family invalidates on: the kernel header includes
-// ep_internode_kernel.hpp and the cco headers.
+// The internode family's subtrees: the kernel header includes ep_internode_kernel.hpp and cco.
 const std::vector<std::string>& EpV2SdmaSourceDeps() {
   static const std::vector<std::string> deps{"include/mori", "src/ops/dispatch_combine_v2",
                                              "src/cco"};
@@ -135,7 +134,6 @@ std::string EpV2SdmaRenderSource(const EpInterNodeCfg& cfg, EpV2SdmaKernel kind)
 mori::jit::v2::LaunchGeometry EpV2SdmaGeometry(const EpInterNodeCfg& cfg, EpV2SdmaKernel kind) {
   mori::jit::v2::LaunchGeometry geometry;
   const int worldSize = cfg.kernelCfg.worldSize;
-  geometry.sharedBytes = 0;
   switch (kind) {
     // Block p = peer p; four waves (wave 1 drains while wave 0 waits).
     case EpV2SdmaKernel::Dispatch:
@@ -150,7 +148,7 @@ mori::jit::v2::LaunchGeometry EpV2SdmaGeometry(const EpInterNodeCfg& cfg, EpV2Sd
       geometry.gridX = static_cast<unsigned>(worldSize);
       geometry.blockX = static_cast<unsigned>(cfg.waveSize);
       break;
-    // blockNum is the grid the host resolved (receive schedule, the fused-receive cap).
+    // blockNum: the grid the host resolved, within the receive cap.
     case EpV2SdmaKernel::CombineRecv:
     case EpV2SdmaKernel::CombineRecvFold:
       geometry.gridX =

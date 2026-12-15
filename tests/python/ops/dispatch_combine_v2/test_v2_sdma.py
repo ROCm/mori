@@ -21,8 +21,7 @@
 # SOFTWARE.
 """v2_sdma correctness on one node (every byte moved by the SDMA copy engines).
 
-A torchrun script, not a pytest file -- it needs eight ranks and a cco
-communicator, like its neighbours here.
+A torchrun script, not a pytest file:
 
     MORI_ENABLE_SDMA=1 torchrun --standalone --nproc_per_node=8 test_v2_sdma.py
 
@@ -33,78 +32,29 @@ with no host sync, default 6; 0 skips) and TWO_OPS (layers of the two-op
 interleave, default 4; 0 skips; also twice as many rounds of two ops on two
 streams sharing the SDMA queues).
 
-What is checked, and why these and not more:
+Every round checks the arrival count (each token routed to this rank arrives
+exactly once), the origin decode (each slot's reverse map names a live (rank,
+token), which catches a slot allocated but never written), the received hidden,
+indices and weights byte for byte, and the round trip (an identity expert returns
+each token times its number of distinct destination ranks). Each shape runs
+weighted -> unweighted -> weighted rounds on one op. A small graph replays with a
+zero-input receiver and with all ranks empty, from an epoch that crosses the count
+trigger's 8-bit and the pair trigger's 32-bit wrap.
 
-  * **arrival count** -- every source token routed to any expert of mine arrives
-    exactly once. Top-k agnostic, so it is the check that survives a top-k the
-    positional comparison cannot handle, and an orphan or duplicated slot breaks
-    it. This is the invariant v1's lane-tiling regression was found with.
-  * **origin decode** -- the reverse map must decode to a live (rank, token).
-    It catches a slot that was allocated but never written, which the count alone
-    does not: an orphan leaves the recorded origin at whatever was there before.
-  * **round trip** -- an identity expert must return each token scaled by its
-    number of DISTINCT destination ranks. That is the end-to-end statement, and
-    it is what fails if dedup, the slot maps or the reduction disagree.
-  * **received fields** -- hidden, indices and optional top-k weights match the
-    source row exactly, including a zero-input rank receiving its peers' weights.
-
-Every round is dispatch() then combine(): the family has no split calls. Each
-shape runs weighted -> unweighted -> weighted rounds on one op. A small graph
-replays fresh payload/weights with a zero-input receiver and with all ranks empty,
-its epoch started so the replays cross the count trigger's 8-bit wrap and the
-pair trigger's 32-bit wrap. Graph replay is checked after every call.
-
-The scenarios that target the protocol rather than the data path:
-
-  * **back-to-back** -- several rounds with no host sync between them, checked
-    only after the last. Everything above syncs after each phase, which closes
-    the windows the count-trigger and combine-epoch races live in.
-  * **two ops interleaved** -- two ops, each on its own communicator and its own
-    SDMA queues (v2_sdma_own_queue), called in the single-stream order of a
-    two-batch overlap, with no host sync. SDMA queues are process-wide, so the
-    ops must take different queue offsets (even ones where the kernels pair
-    queue q with q ^ 1); an op on the shared queues takes offset 0.
-  * **two streams, shared queues** -- two ops on the shared queues, each on its
-    own stream, so their kernels post to the same queues at once; once more with
-    a hint of 2048 and few tokens, whose two-queue rounds (gfx950) leave a queue
-    idle.
-  * **call order** -- every out-of-order call (dispatch twice, combine twice,
-    combine before dispatch, ...) is refused on the host before launching, and
-    the op is usable afterwards, both by finishing the open round and by reset().
-  * **refusals** -- the split calls and segment_stride (NotImplementedError),
-    snapshot=True, and configs with async_ll, another backend, a quant_type, a
-    scatter combine or the segmented layout (ValueError); the op stays usable.
-  * **hints** -- one op whose rounds cross every hint threshold both ways (the
-    small, the one- and (gfx950) the two-queue dispatch, the pair and the
-    streamed combine), replays included, each picking by its own hint, with the
-    epoch moved so a streamed round's 16-bit progress tag equals an earlier
-    one's (a stale progress word must not pass); a hint one rank gets wrong must
-    be counted on every rank.
-  * **fold and replay** -- the weight fold and routing replay on fp8 dispatch
-    with scale rows; a fold without dispatched weights and a replay of another
-    routing are refused.
-  * **compact reserve** -- reservations out of rank order, a receive cap below
-    demand, fp8 with scale rows, and the expert run in place on the recv view.
+The protocol scenarios (back-to-back, two ops, two streams, call order, refusals,
+hints, fold and replay, compact reserve) are described on their run_* functions.
 
 The hint rounds and the graph replays first NaN-fill the combine landing, so a
 reduce that reads a row before it lands fails the round trip. Negative control,
 which must FAIL: MORI_JIT_EXTRA_FLAGS=-DMORI_V2SDMA_NO_GATE=1 with
-MORI_V2_SDMA_STREAM_MIN=0 builds and runs the streamed combine without its
-progress wait. MORI_V2_SDMA_COMBINE=stream, or MORI_V2_SDMA_STREAM_MIN=0, runs
-every scenario on the streamed combine; add
-MORI_JIT_EXTRA_FLAGS=-DMORI_V2SDMA_LMIN=1 so even the small shapes stream in
-several chunks. MORI_V2_SDMA_COMBINE=pair runs every scenario on the pair;
-MORI_V2_SDMA_STREAM_BLOCKS and MORI_V2_SDMA_RECV_BLOCKS ("tokens:blocks,...")
-set the streamed combine's and the pair receive's grids (with
-MORI_V2_SDMA_COMBINE=pair, MORI_V2_SDMA_RECV_BLOCKS=0:8 gives the larger rounds
-of four of the six shapes more token slices than receive waves, so they take
-the slice-width search), and
+MORI_V2_SDMA_STREAM_MIN=0 (the streamed combine without its progress wait).
+MORI_V2_SDMA_COMBINE=stream (or MORI_V2_SDMA_STREAM_MIN=0) or =pair runs every
+scenario on that combine; -DMORI_V2SDMA_LMIN=1 streams even the small shapes in
+several chunks. MORI_V2_SDMA_STREAM_BLOCKS and MORI_V2_SDMA_RECV_BLOCKS
+("tokens:blocks,...") set the streamed combine's and the pair receive's grids
+(with the pair, MORI_V2_SDMA_RECV_BLOCKS=0:8 exercises the slice-width search);
 -DMORI_V2SDMA_COOP_MIN=1 puts every dispatch of more than one block of tokens
 (256) on the blocks' shared count.
-
-The swept shapes are chosen for the two things that have actually broken:
-top-k that does not divide the wavefront (64 % 6 == 4, DeepSeek-V4's shape), and
-ranks that are handed no tokens at all.
 """
 
 import copy
@@ -133,8 +83,7 @@ _DEFAULT_SHAPES = [
 
 
 def _cfg(d, hidden, topk, epr, m, fp8=False, **extra):
-    """A v2_sdma config, bf16. fp8=True: fp8 dispatch with one e8m0 scale byte per
-    32 elements (the layout sglang dispatches) and a bf16 combine."""
+    """bf16 v2_sdma config; fp8=True: fp8 dispatch, e8m0 scale per 32, bf16 combine."""
     kw = dict(
         rank=d.rank,
         world_size=d.world,
@@ -173,22 +122,19 @@ def _poison_combine_landing(op):
 
 
 def _bytes(t):
-    # Bytes per row: CPU torch has few fp8 kernels, and recv_scales() is an int32
-    # view of the bytes the source passes.
+    # As bytes: CPU torch lacks most fp8 kernels, and received scales are int32 views.
     return t.contiguous().view(torch.uint8)
 
 
 def _combine_close(got, want):
-    """(ok, max |diff|) of a combine result against its bf16 reference: exact to
-    bf16 rounding."""
+    """(ok, max |diff|) of a combine result against its reference."""
     got, want = got.float(), want.float()
     diff = (got - want).abs().max().item() if got.numel() else 0.0
     return torch.allclose(got, want, atol=1e-2, rtol=1e-2), diff
 
 
 def _identity_want(idx, x, epr):
-    """An identity expert's round trip: each row times its number of distinct
-    destination ranks, in bf16."""
+    """Identity expert's round trip: each row times its count of distinct dest ranks."""
     uniq = torch.tensor(
         [len({int(e) // epr for e in row.tolist()}) for row in idx],
         dtype=torch.float32,
@@ -197,8 +143,7 @@ def _identity_want(idx, x, epr):
 
 
 def _check_arena(op, rank, tag):
-    """The op runs the v2_sdma family: its arena is v2sdma_regions, region for
-    region, packed as SymmArena packs it."""
+    """The op's arena is v2sdma_regions, region for region, packed as SymmArena does."""
     regions = v2sdma_regions(op.cfg)
     off = 0
     for _, nbytes in regions:
@@ -256,8 +201,8 @@ class Dist:
         return int(t.item())
 
 
-def _routing(rank, world, m, topk, epr, dev, gen, num_tokens):
-    """Random top-k over every expert, plus the per-rank token count."""
+def _routing(world, m, topk, epr, dev, gen, num_tokens):
+    """Random top-k over every expert for m tokens; the first num_tokens of them."""
     total_experts = epr * world
     idx = torch.stack(
         [
@@ -311,8 +256,7 @@ def _check_dispatch(
         print(f"[rank {d.rank}] {tag}: {bad_origin} invalid source origins", flush=True)
         failures += 1
 
-    # None means the caller did not request weight transport; its output weights
-    # are not defined. The next weighted call still has to replace every row.
+    # Unweighted rounds leave the output weights undefined; weighted ones check all.
     has_weights = gathered[d.rank][3] is not None
     actual = {"hidden": out[:recv].cpu(), "indices": out_indices[:recv].cpu()}
     if has_weights:
@@ -343,6 +287,29 @@ def _check_dispatch(
     return recv, failures
 
 
+def _check_kept(d, snap, gathered, m, epr, tag):
+    """_check_dispatch and the identity round trip on a round's stream-ordered copy."""
+    _, failures = _check_dispatch(
+        d,
+        snap["out"],
+        snap["indices"],
+        snap["weights"],
+        snap["total"],
+        snap["reverse"],
+        gathered,
+        m,
+        epr,
+        tag,
+    )
+    if gathered[d.rank][0]:
+        want = _identity_want(gathered[d.rank][1], gathered[d.rank][2], epr)
+        ok, diff = _combine_close(snap["combined"].cpu(), want)
+        if not ok:
+            print(f"[rank {d.rank}] {tag}: combine max |diff| {diff:.4f}", flush=True)
+            failures += 1
+    return failures
+
+
 def run_shape(d, comm, hidden, topk, epr, m, loops):
     rank, world = d.rank, d.world
     dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
@@ -351,16 +318,14 @@ def run_shape(d, comm, hidden, topk, epr, m, loops):
     with EpDispatchCombineOp(cfg, comm) as op:
         failures += _check_arena(op, rank, f"v2_sdma h={hidden} k={topk} m={m}")
         for it in range(loops):
-            # A different token count per rank per iteration, including zero:
-            # a rank with no tokens still has to publish its count or every peer
-            # waits on it forever, and the per-token divisions must not divide by
-            # that zero either.
+            # Token counts vary per rank and iteration, zero included: an empty rank
+            # must still publish its count, and nothing may divide by it.
             counts = [((r + it) * 7) % (m + 1) for r in range(world)]
             n = counts[rank]
             gen = torch.Generator(device=dev).manual_seed(1234 + rank * 17 + it)
             x = torch.randn(m, hidden, generator=gen, device=dev, dtype=torch.bfloat16)
             w = torch.rand(m, topk, generator=gen, device=dev, dtype=torch.float32)
-            idx_full = _routing(rank, world, m, topk, epr, dev, gen, m)
+            idx_full = _routing(world, m, topk, epr, dev, gen, m)
             idx, xin, win = idx_full[:n], x[:n], w[:n]
 
             weights = None if it % 3 == 1 else win
@@ -429,9 +394,8 @@ def run_graph(d, comm, empty_all, replays):
         last = {}
 
         def update(generation):
-            # Hidden <= 40 and at most six contributions: the identity sum is
-            # <= 240 and exact in bf16. Float32 weight watermarks change on every
-            # replay, even when the hidden watermark wraps after 32 generations.
+            # Hidden <= 40 times <= 6 ranks is exact in bf16; the fp32 weights change
+            # every replay, also after the hidden value wraps at 32 generations.
             x.copy_((base_x + generation % 32).to(torch.bfloat16))
             weights.copy_(base_w + generation * 1024)
 
@@ -439,9 +403,8 @@ def run_graph(d, comm, empty_all, replays):
             out, out_weights, _, out_indices, total, routing = op.dispatch(
                 x, weights, None, indices, return_routing=True
             )
-            # Capture the lazy reverse-map clone after the dispatch. Its GPU copy
-            # then executes on EACH replay; reading a cached host routing snapshot
-            # only after the first replay would retain the previous slot order.
+            # Read the lazy reverse map inside the capture so its copy reruns on each
+            # replay; a first read after a replay would cache a stale slot order.
             reverse = routing.disp_tok_id_to_src_tok_id_local
             stage.copy_(out)
             cout, _ = op.combine(stage, routing=routing)
@@ -515,34 +478,24 @@ def run_graph(d, comm, empty_all, replays):
 def run_back_to_back(d, comm, rounds):
     """Several rounds with NO host sync between them, every round checked after.
 
-    Every other scenario here synchronizes and barriers after each phase, which
-    is exactly what closes the windows v2_sdma's races live in: the count trigger
-    and the reservation counter are re-armed by each dispatch, the combine epoch
-    is published while a fast peer may already be starting the next round, and a
-    peer's next dispatch lands in this rank's recv views as soon as this rank's
-    replies are out. A race in that hand-off is invisible to a test that lets
-    every rank finish before anyone starts again. Here ranks are free to run
-    rounds ahead of each other, the way a model's layers do.
-
-    Results are copied off the arena on the stream as each round completes, so
-    nothing the next round overwrites is read late, and the host only looks once
-    every round has been enqueued. Each round has different data, a different
-    per-rank token count (some zero), and one round drops the weights.
+    The per-phase syncs elsewhere close the windows the count trigger, the
+    reservation counter and the combine-epoch hand-off race in; here ranks run
+    rounds ahead of each other, as a model's layers do. Results are copied off the
+    arena on the stream. Token counts vary (some zero); one round drops the weights.
     """
     hidden, topk, epr, m = 4096, 6, 16, 64  # 64 % 6 != 0, as in the sweep
     rank, world = d.rank, d.world
     dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
     cfg = _cfg(d, hidden, topk, epr, m)
 
-    # Every round's inputs, and every rank's view of them, exist before the
-    # first launch: all_gather_object is a host collective and would be a sync.
+    # All inputs are gathered before the first launch: all_gather_object is a sync.
     plans = []
     for r in range(rounds):
         n = ((rank + r) * 5) % (m + 1)
         gen = torch.Generator(device=dev).manual_seed(4321 + rank * 31 + r)
         x = torch.randn(n, hidden, generator=gen, device=dev, dtype=torch.bfloat16)
         w = torch.rand(n, topk, generator=gen, device=dev, dtype=torch.float32)
-        idx = _routing(rank, world, m, topk, epr, dev, gen, n)
+        idx = _routing(world, m, topk, epr, dev, gen, n)
         weights = None if r == 2 else w
         plans.append((x, weights, idx, _gather_inputs(x, idx, weights, world)))
     torch.cuda.synchronize()
@@ -556,8 +509,7 @@ def run_back_to_back(d, comm, rounds):
             out, out_w, _, out_idx, total, routing = op.dispatch(
                 x, weights, None, idx, return_routing=True
             )
-            # Stream-ordered copies: they run after this round's dispatch and
-            # before the next round's can overwrite the region.
+            # Stream-ordered copies, taken before the next round overwrites the region.
             snap = {
                 "out": out.clone(),
                 "weights": out_w.clone(),
@@ -573,30 +525,9 @@ def run_back_to_back(d, comm, rounds):
         torch.cuda.synchronize()
         dist.barrier()
 
-        for r, ((x, weights, idx, gathered), snap) in enumerate(zip(plans, kept)):
+        for r, ((_, weights, _, gathered), snap) in enumerate(zip(plans, kept)):
             tag = f"back_to_back round={r} weights={weights is not None}"
-            _, bad = _check_dispatch(
-                d,
-                snap["out"],
-                snap["indices"],
-                snap["weights"],
-                snap["total"],
-                snap["reverse"],
-                gathered,
-                m,
-                epr,
-                tag,
-            )
-            failures += bad
-            if x.shape[0]:
-                want = _identity_want(gathered[rank][1], gathered[rank][2], epr)
-                ok, diff = _combine_close(snap["combined"].cpu(), want)
-                if not ok:
-                    print(
-                        f"[rank {rank}] {tag}: combine max |diff| {diff:.4f}",
-                        flush=True,
-                    )
-                    failures += 1
+            failures += _check_kept(d, snap, gathered, m, epr, tag)
     return failures
 
 
@@ -626,7 +557,7 @@ def run_two_ops_interleaved(d, comm_a, comm_b, layers):
             )
             x = torch.randn(n, hidden, generator=gen, device=dev, dtype=torch.bfloat16)
             w = torch.rand(n, topk, generator=gen, device=dev, dtype=torch.float32)
-            idx = _routing(rank, world, m, topk, epr, dev, gen, n)
+            idx = _routing(world, m, topk, epr, dev, gen, n)
             per_op.append((x, w, idx, _gather_inputs(x, idx, w, world)))
         plans.append(per_op)
     torch.cuda.synchronize()
@@ -677,8 +608,7 @@ def run_two_ops_interleaved(d, comm_a, comm_b, layers):
 
         def expert_and_combine(k, layer, sent):
             out, out_w, _, out_idx, total, routing = sent
-            # Stream-ordered copies: they run before this op's next dispatch can
-            # overwrite the region.
+            # Stream-ordered copies, taken before this op's next dispatch overwrites.
             kept[k][layer] = {
                 "out": out.clone(),
                 "weights": out_w.clone(),
@@ -706,45 +636,17 @@ def run_two_ops_interleaved(d, comm_a, comm_b, layers):
         dist.barrier()
 
         for k, m in enumerate(caps):
-            for layer, ((x, w, idx, gathered), snap) in enumerate(
-                zip(plans[k], kept[k])
-            ):
+            for layer, (plan, snap) in enumerate(zip(plans[k], kept[k])):
                 tag = f"two_ops op={'AB'[k]} layer={layer}"
-                _, bad = _check_dispatch(
-                    d,
-                    snap["out"],
-                    snap["indices"],
-                    snap["weights"],
-                    snap["total"],
-                    snap["reverse"],
-                    gathered,
-                    m,
-                    epr,
-                    tag,
-                )
-                failures += bad
-                if x.shape[0]:
-                    want = _identity_want(gathered[rank][1], gathered[rank][2], epr)
-                    got = snap["combined"].cpu()
-                    if not torch.allclose(
-                        got.float(), want.float(), atol=1e-2, rtol=1e-2
-                    ):
-                        diff = (got.float() - want.float()).abs().max().item()
-                        print(
-                            f"[rank {rank}] {tag}: combine max |diff| {diff:.4f}",
-                            flush=True,
-                        )
-                        failures += 1
+                failures += _check_kept(d, snap, plan[3], m, epr, tag)
     return failures
 
 
-def run_two_streams_shared_queue(d, comm_a, comm_b, rounds, m=64, hint=None, n_max=64):
-    """Two ops on the shared SDMA queues (no v2_sdma_own_queue), each on its own
-    stream, issued back to back with no host sync: their kernels run at the same time
-    and post to the same queues, which the commit chain keeps apart. `hint`
-    (max_num_inp_token_across_ranks) of MORI_V2_SDMA_DUAL_MIN (1536) or more with few
-    tokens (`n_max`) gives two-queue rounds (gfx950) whose passes leave one queue
-    without runs."""
+def run_two_streams_shared_queue(d, comm_a, comm_b, rounds, m, hint, n_max):
+    """Two ops on the shared SDMA queues, each on its own stream, with no host sync:
+    their kernels post to the same queues at once, kept apart by the commit chain. A
+    `hint` of MORI_V2_SDMA_DUAL_MIN or more with few tokens (`n_max`) gives two-queue
+    rounds (gfx950) that leave one queue idle."""
     hidden, topk, epr = 4096, 6, 16
     rank, world = d.rank, d.world
     dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
@@ -759,7 +661,7 @@ def run_two_streams_shared_queue(d, comm_a, comm_b, rounds, m=64, hint=None, n_m
             )
             x = torch.randn(n, hidden, generator=gen, device=dev, dtype=torch.bfloat16)
             w = torch.rand(n, topk, generator=gen, device=dev, dtype=torch.float32)
-            idx = _routing(rank, world, m, topk, epr, dev, gen, n)
+            idx = _routing(world, m, topk, epr, dev, gen, n)
             per_op.append((x, w, idx, _gather_inputs(x, idx, w, world)))
         plans.append(per_op)
     torch.cuda.synchronize()
@@ -807,47 +709,19 @@ def run_two_streams_shared_queue(d, comm_a, comm_b, rounds, m=64, hint=None, n_m
         dist.barrier()
 
     for k in range(2):
-        for rnd, ((x, w, idx, gathered), snap) in enumerate(zip(plans[k], kept[k])):
+        for rnd, (plan, snap) in enumerate(zip(plans[k], kept[k])):
             tag = f"two_streams op={'AB'[k]} round={rnd} hint={hint}"
-            _, bad = _check_dispatch(
-                d,
-                snap["out"],
-                snap["indices"],
-                snap["weights"],
-                snap["total"],
-                snap["reverse"],
-                gathered,
-                m,
-                epr,
-                tag,
-            )
-            failures += bad
-            if x.shape[0]:
-                want = _identity_want(gathered[rank][1], gathered[rank][2], epr)
-                got = snap["combined"].cpu()
-                if not torch.allclose(got.float(), want.float(), atol=1e-2, rtol=1e-2):
-                    diff = (got.float() - want.float()).abs().max().item()
-                    print(
-                        f"[rank {rank}] {tag}: combine max |diff| {diff:.4f}",
-                        flush=True,
-                    )
-                    failures += 1
+            failures += _check_kept(d, snap, plan[3], m, epr, tag)
     return failures
 
 
 def run_call_order(d, comm):
-    """Every out-of-order call raises before launching, and reset() recovers.
+    """Every out-of-order call raises RuntimeError on the host before launching, and
+    the op stays usable, by finishing the open round and by reset().
 
-    v2_sdma's count triggers and combine epochs couple one call to the next
-    (KernelSet.paired_rounds), so an unpaired call does not fail where it is
-    made: it leaves state a LATER round misreads. So each sequence here must be
-    refused on the HOST, as a RuntimeError, before any kernel runs. The refusal
-    is deterministic and identical on every rank, which is what keeps this
-    collective-safe: no rank launches a call that its peers declined.
-
-    Then a refused call has to leave the op usable. Two ways back are checked:
-    finishing the round that was legally in progress, and reset() -- which the
-    error message names -- followed by a fully verified round.
+    An unpaired call would not fail where it is made but leave state a later round
+    misreads (KernelSet.paired_rounds). The refusal is identical on every rank, so
+    no rank launches a call its peers declined.
     """
     hidden, topk, epr, m = 2048, 8, 8, 32
     rank, world = d.rank, d.world
@@ -856,7 +730,7 @@ def run_call_order(d, comm):
     gen = torch.Generator(device=dev).manual_seed(777 + rank)
     x = torch.randn(m, hidden, generator=gen, device=dev, dtype=torch.bfloat16)
     w = torch.rand(m, topk, generator=gen, device=dev, dtype=torch.float32)
-    idx = _routing(rank, world, m, topk, epr, dev, gen, m)
+    idx = _routing(world, m, topk, epr, dev, gen, m)
     gathered = _gather_inputs(x, idx, w, world)
 
     failures = 0
@@ -904,9 +778,8 @@ def run_call_order(d, comm):
     with EpDispatchCombineOp(cfg, comm) as op:
         # Idle: nothing to combine.
         refused("combine before dispatch", lambda: op.combine(x, routing=None))
-        # Refused for its ARGUMENTS rather than its order: nothing launched, so
-        # the state must not move either, or the verified round below would be
-        # refused as a second dispatch.
+        # Refused for its arguments: the state must not move either, or the round
+        # below would be refused as a second dispatch.
         over = torch.zeros(m + 1, hidden, dtype=torch.bfloat16, device=dev)
         refused(
             "dispatch over capacity",
@@ -936,9 +809,8 @@ def run_call_order(d, comm):
 
         op.dispatch(x, w, None, idx)
         lockstep()
-        # Leave this round unfinished and recover the way the error says to. The
-        # dispatch is complete on every rank (it waits for every peer's count),
-        # so nothing is still in flight into the arena reset() is about to zero.
+        # Leave the round open and recover with reset(): the dispatch waits for every
+        # peer's count, so nothing is in flight into the arena reset() zeroes.
         refused("dispatch with a round open", lambda: op.dispatch(x, w, None, idx))
         op.reset()
         lockstep()
@@ -948,11 +820,8 @@ def run_call_order(d, comm):
 
 
 # --- compact reserve ----------------------------------------------------------
-#
-# Each source reserves its rows' range in every receiver's views and the copy engines
-# place them there. Inputs come from CPU generators seeded by (rank, round), so every
-# rank rebuilds every source's rows without a collective, and the "alias" case can run
-# its rounds with no barrier between them.
+# Inputs come from CPU generators seeded by (rank, round): every rank rebuilds every
+# source's rows without a collective, so "alias" runs with no barrier between rounds.
 _RES_HIDDEN, _RES_TOPK, _RES_EPR, _RES_M = 2048, 8, 8, 64
 _RES_CASES = ("order", "cap", "fp8", "alias")
 
@@ -1028,13 +897,11 @@ def _res_cfg(d, case):
 
 
 def run_compact_reserve(d, comm, case):
-    """order: rounds with skewed starts, so reservations land out of rank order, and the
-    combine must still use each source's base. cap: a receive cap below demand; rows past
-    it are dropped from the round trip, and one rank sends nothing in odd rounds. fp8:
-    fp8 dispatch with scale rows. alias: the expert output is the recv view itself (no
-    clone) and rounds run with no barrier between them; the combine is one call, so no
-    rank is held between its send and its reduce. Returns (failures, rounds out of rank
-    order)."""
+    """(failures, rounds out of rank order) of one case. order: skewed starts land
+    reservations out of rank order; the combine must use each source's base. cap: a
+    receive cap below demand drops rows from the round trip; rank 1 sends nothing in
+    odd rounds. fp8: scale rows. alias: the expert runs in place on the recv view and
+    rounds run with no barrier (the combine is one call, so no rank waits mid-way)."""
     rank, world = d.rank, d.world
     dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
     fp8 = case == "fp8"
@@ -1138,13 +1005,11 @@ def run_compact_reserve(d, comm, case):
 
 
 def _hint_round(d, op, dev, n, hint, seed, m, hidden, topk, epr, tag, keep=None):
-    """One round with `hint` as max_num_inp_token_across_ranks: the combine landing
-    NaN-filled first, then the dispatch and an identity round trip. `keep`: a list
-    the round's (routing, indices) are appended to, for _replay_round."""
+    """_round_trip of a fresh round at `hint`; `keep` gets its (routing, indices)."""
     gen = torch.Generator(device=dev).manual_seed(seed)
     x = torch.randn(n, hidden, generator=gen, device=dev, dtype=torch.bfloat16)
     w = torch.rand(n, topk, generator=gen, device=dev, dtype=torch.float32)
-    idx = _routing(d.rank, d.world, m, topk, epr, dev, gen, n)
+    idx = _routing(d.world, m, topk, epr, dev, gen, n)
     failures, routing = _round_trip(d, op, x, w, idx, hint, m, epr, tag)
     if keep is not None:
         keep.append((routing, idx))
@@ -1152,8 +1017,7 @@ def _hint_round(d, op, dev, n, hint, seed, m, hidden, topk, epr, tag, keep=None)
 
 
 def _replay_round(d, op, dev, kept, hint, seed, m, hidden, topk, epr, tag):
-    """A replay of `kept` (a fresh round's routing and indices) with new tokens and
-    weights and its own `hint`, checked as _hint_round checks a fresh round."""
+    """_round_trip of `kept` (routing, indices) replayed with new data at `hint`."""
     routing, idx = kept
     n = idx.shape[0]
     gen = torch.Generator(device=dev).manual_seed(seed)
@@ -1208,11 +1072,9 @@ def _round_trip(d, op, x, w, idx, hint, m, epr, tag, replay=None):
 
 
 def run_refused(d, comm):
-    """What v2_sdma does not serve is refused on the host before anything launches:
-    configs with async_ll, another backend, a quant_type, a scatter combine or the
-    segmented layout (ValueError; v2_sdma_own_queue off v2_sdma too), and on an op
-    the split calls and a segment_stride (NotImplementedError) and snapshot=True
-    (ValueError). The op is still usable after them."""
+    """Configs and calls v2_sdma does not serve are refused on the host before
+    anything launches (ValueError, or NotImplementedError for the split calls and
+    segment_stride), and the op stays usable."""
     rank = d.rank
     dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
     hidden, topk, epr, m = 2048, 8, 8, 32
@@ -1262,7 +1124,7 @@ def run_refused(d, comm):
     with EpDispatchCombineOp(_cfg(d, hidden, topk, epr, m), comm) as op:
         x = torch.randn(m, hidden, device=dev, dtype=torch.bfloat16)
         w = torch.rand(m, topk, device=dev)
-        idx = _routing(rank, d.world, m, topk, epr, dev, None, m)
+        idx = _routing(d.world, m, topk, epr, dev, None, m)
         refused(
             "dispatch_send",
             lambda: op.dispatch_send(x, w, None, idx),
@@ -1298,13 +1160,12 @@ def run_refused(d, comm):
 
 def run_hints(d, comm):
     """One op, rounds whose hint crosses every threshold both ways: the small dispatch
-    (MORI_V2_SDMA_SMALL_MAX, 16), one and (gfx950) two copy queues per link
-    (MORI_V2_SDMA_DUAL_MIN, 1536), the pair and the streamed combine
-    (MORI_V2_SDMA_STREAM_MIN, for this shape at 8 ranks 1371 on MI355X and 949 on
-    MI300X, under the default auto), and the epoch moved by 65534 after the first streamed round, so the next
-    streamed round's 16-bit progress tag equals it. One rank has no tokens. Some
-    rounds are replayed with a hint on the other side of a threshold: a replay picks
-    its dispatch and combine by its own hint."""
+    (MORI_V2_SDMA_SMALL_MAX), one and (gfx950) two copy queues per link
+    (MORI_V2_SDMA_DUAL_MIN), and the pair and the streamed combine
+    (MORI_V2_SDMA_STREAM_MIN). The epoch moves by 65534 after the first streamed
+    round, so the next streamed round's 16-bit progress tag equals it. One rank has
+    no tokens. Some rounds are replayed across a threshold: a replay picks its
+    dispatch and combine by its own hint."""
     rank, world = d.rank, d.world
     dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
     hidden, topk, epr, m = 7168, 8, 32, 2560
@@ -1397,19 +1258,16 @@ def run_hint_mismatch(d, comm):
 
 
 def run_fold_replay(d, comm):
-    """The weight fold and routing replay on fp8 dispatch with scale rows and a bf16
-    combine: the fold sums each token's forwarded weights over its distinct destination
-    ranks, as "v2" does; a replay of the last round's handle with new tokens, weights and
-    scales lands them in that round's layout (same reverse map and count) and combines
-    them, fold included. A replay routes by the handle, so other indices are payload and
-    move no row. A fold after a dispatch without weights, and a replay of another routing
-    than the last round's, are refused, and the op stays usable."""
+    """Weight fold (each token's weights summed over its distinct destination ranks)
+    and routing replay (the last handle's layout; other indices are payload only) on
+    fp8 dispatch with scale rows. A fold without dispatched weights and a replay of
+    another routing are refused, and the op stays usable."""
     rank, world = d.rank, d.world
     dev = torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
     hidden, topk, epr, m = 2048, 8, 8, 256
     sdim = hidden // 32
     failures = 0
-    idx = _routing(rank, world, m, topk, epr, dev, None, m)
+    idx = _routing(world, m, topk, epr, dev, None, m)
 
     def payload(seed):
         gen = torch.Generator(device=dev).manual_seed(seed)
@@ -1426,13 +1284,12 @@ def run_fold_replay(d, comm):
         return x, w, sc, gathered
 
     def arena_reverse(routing):
-        # The handle caches its first read of the reverse map; a replay rewrites the arena's.
+        # The handle caches its first reverse-map read; a replay rewrites the arena's.
         src, encode = routing._reverse_src_view, routing._reverse_encode
         return src.clone() if encode is None else encode(src)
 
     def check_recv(tag, outs, total, rev, gathered, ids=None):
-        """Rows, weights, scales and indices (`ids`' if given) against their sources, via
-        the reverse map."""
+        """Rows, weights, scales and indices (`ids`' if given) against their sources."""
         out, out_w, out_s, out_i = outs
         recv = int(total.item())
         want = sum(
@@ -1473,10 +1330,8 @@ def run_fold_replay(d, comm):
             dtype=torch.float32,
         )[:, None]
         if n:
-            want = gathered[rank][5] * uniq
-            got = cout[:n].cpu().float()
-            if not torch.allclose(got, want, atol=1e-2, rtol=1e-2):
-                diff = (got - want).abs().max().item()
+            ok, diff = _combine_close(cout[:n].cpu(), gathered[rank][5] * uniq)
+            if not ok:
                 print(f"[rank {rank}] {tag}: combine max |diff| {diff:.4f}", flush=True)
                 bad += 1
         if cw is None or not torch.allclose(
@@ -1519,7 +1374,7 @@ def run_fold_replay(d, comm):
         failures += round_trip("replay", outs[0], total, routing, w2, g2)
 
         # A replay with other indices: the handle's routing, the indices only payload.
-        idx_b = _routing(rank, world, m, topk, epr, dev, None, m)
+        idx_b = _routing(world, m, topk, epr, dev, None, m)
         ids_b = [None] * world
         dist.all_gather_object(ids_b, idx_b.cpu())
         x3, w3, s3, g3 = payload(53 + rank)
@@ -1614,10 +1469,8 @@ def main():
         return _cfg(d, hidden, topk, epr, m, **extra)
 
     failures = 0
-    # One communicator PER SHAPE, each with its own unique id. On ROCm 7.0-7.2.x
-    # mapping several differently-sized windows into one reservation trips a clr
-    # hipMemSetAccess bug (known-issues skill, Issue 2), so every scenario below
-    # also gets a communicator of its own.
+    # A communicator per shape and per scenario: on ROCm 7.0-7.2.x, differently-sized
+    # windows in one reservation trip a clr hipMemSetAccess bug.
     for hidden, topk, epr, m in shapes:
         failures += _own_comm(
             d,

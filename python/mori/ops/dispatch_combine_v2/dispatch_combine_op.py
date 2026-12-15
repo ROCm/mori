@@ -335,33 +335,15 @@ class EpDispatchCombineConfig:
     # "segmented" is refused on a config that does not support it; "auto" picks
     # it exactly when supported, and cfg.async_ll_recv_layout reads the outcome.
     async_ll_recv_layout: str = "compact"
-    # Opt in to the v2_sdma kernel family (hip backend only): every byte between
-    # ranks moves by SDMA, the copy engines, into the same compact recv views as
-    # the v2 intranode kernels. Dispatch is one launch on one block per peer;
-    # combine is one or two launches (MORI_V2_SDMA_COMBINE), so it takes few CUs.
-    #
-    # Why a switch and not an intranode_kernel value: a *_kernel field chooses
-    # between families that share the arena and the device communicator, which is
-    # what lets internode_kernel="auto" switch per call. v2_sdma has host
-    # resources of its own -- a device communicator with SDMA queues, which
-    # needs MORI_ENABLE_SDMA -- so, like async_ll, it is an op-level switch.
-    #
-    # Needs gfx942/gfx950, one node, combine_mode="gather", no quant_type or
-    # StdMoE, at most 65534 tokens per rank, MORI_ENABLE_SDMA=1 (process-wide:
-    # it also moves mori shmem's same-host transport to SDMA). Not with async_ll.
-    # dispatch() and combine() only; each dispatch pairs with the next combine,
-    # and a routing replay takes only the handle of the last fresh dispatch.
-    # max_num_inp_token_across_ranks (else the capacity, with a warning) picks
-    # each round's copy queues and combine, so every rank must pass the same
-    # value; one that differs only counts (hint_mismatches()) unless it puts
-    # ranks on both sides of MORI_V2_SDMA_DUAL_MIN or MORI_V2_SDMA_STREAM_MIN,
-    # which hangs.
-    # Launch geometry is fixed per kernel: leave the block and warp fields unset
-    # (or equal to world_size, world_size, 4); combine_warp_num_per_block sets
-    # the pair receive's block width (default 16 warps).
+    # The v2_sdma kernel family (hip backend): every byte between ranks moves by
+    # SDMA into the v2 intranode recv views. An op-level switch like async_ll, as
+    # it owns a device communicator with SDMA queues. Needs one gfx942/gfx950 node,
+    # MORI_ENABLE_SDMA=1 (process-wide), a gather combine, no quant_type or StdMoE;
+    # the block/warp fields stay unset except combine_warp_num_per_block (the pair
+    # receive's width). Every rank must pass the same max_num_inp_token_across_ranks:
+    # it picks the round's kernels. See docs/api/communication.rst.
     v2_sdma: bool = False
-    # v2_sdma: give this op its own SDMA queues per peer instead of the shared
-    # ones (two ops interleaving on one stream).
+    # v2_sdma: this op's own SDMA queues per peer, e.g. for two ops on one stream.
     v2_sdma_own_queue: bool = False
     # v2_sdma: SDMA queues per peer to ask cco for, 1..8. None =
     # MORI_SDMA_NUM_CHANNELS, else 2 (4 with v2_sdma_own_queue). The first device
@@ -647,10 +629,8 @@ class EpDispatchCombineConfig:
                 self.combine_rdma_block_num = 64
             return
         if self.v2_sdma:
-            # Fixed per kernel (ep_v2sdma_spec.cpp): one block per peer for dispatch and
-            # the combine send, the receive grid from MORI_V2_SDMA_RECV_BLOCKS. A pin
-            # that equals these is accepted, so dataclasses.replace() on a built
-            # config works.
+            # Fixed per kernel (ep_v2sdma_spec.cpp); a pin equal to it is accepted so
+            # dataclasses.replace() on a built config works.
             fixed = {
                 "dispatch_block_num": self.world_size,
                 "combine_block_num": self.world_size,
@@ -1213,17 +1193,15 @@ class EpDispatchCombineOp:
         return False
 
     def _check_replay_handle(self, routing):
-        """Refuse a replay handle this op cannot replay, before the launch. Only
-        on what every rank shares (the call sequence), never on this rank's
-        tokens or state: a rank that alone raises leaves its peers waiting."""
+        """Refuse, before the launch, a handle this op cannot replay; only on what
+        every rank shares, as a rank that alone raises leaves its peers waiting."""
 
     def _tag_routing_handle(self, handle):
         """Mark a handle dispatch(return_routing=True) returns, for
         _check_replay_handle."""
 
-    # A refusal found while launching that only this rank sees (its tokens, its
-    # last dispatch). The launch still runs, so no peer waits for this rank; the
-    # call raises once it has, with the op state moved on as for a good call.
+    # A refusal only this rank sees: the launch still runs so no peer waits, then
+    # the call raises with the op state moved on as for a good call.
     _error_after_launch = None
 
     def _raise_after_launch(self):
@@ -1550,11 +1528,10 @@ class EpDispatchCombineOp:
         it those ops run their regular kernels (with low_latency=True the
         gfx125x one raises). With v2_sdma it also picks the round's copy queues
         and combine (from max_num_inp_token_per_rank, with a warning, when not
-        given); there a value below this rank's n is allowed, since it only picks
-        code paths. Pass the same value on every rank: only n <= value <=
-        capacity is checked (value <= capacity on v2_sdma), and ranks that pass
-        different values, or pass it on some ranks only, can pick different
-        kernels and hang. The returned handle keeps it for combine.
+        given), and may be below this rank's n. Pass the same value on every rank:
+        only n <= value <= capacity is checked (value <= capacity on v2_sdma), and
+        ranks that pass different values, or pass it on some ranks only, can pick
+        different kernels and hang. The returned handle keeps it for combine.
 
         out_scales is [max_recv, scale_dim_i32] on both backends but is not always
         CONTIGUOUS -- a backend may lay the rows down wider and return a strided
@@ -1656,9 +1633,8 @@ class EpDispatchCombineOp:
                     f"routing replay needs the handle's {ct} tokens, got {n}"
                 )
         peak = max_num_inp_token_across_ranks
-        # Only peak <= cap may refuse when the peak just picks code paths: the
-        # capacity and the peak are the same on every rank, n is not, and a rank
-        # that alone raises leaves its peers waiting in the round.
+        # When the peak only picks code paths, check just peak <= cap (n differs by
+        # rank, and a rank that alone raises leaves its peers waiting).
         low = 0 if self._peak_picks_paths_only() else n
         if peak is not None and not low <= peak <= cap:
             raise ValueError(

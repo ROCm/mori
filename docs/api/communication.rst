@@ -151,80 +151,70 @@ v2 SDMA kernel family
 with the SDMA copy engines, so the transfers occupy no compute units. Dispatch is
 one launch: one block per peer reserves its rows in the peer's output and posts
 them straight from the input, so the receive side copies nothing. Combine is one
-launch or two (``MORI_V2_SDMA_COMBINE`` below). The recv views, ``total_recv`` and
-the routing handle are those of the v2 intranode kernels: a dense prefix of
-received rows, the same rows, indices, weights and scales (in another order) and
-the same combine output, weight fold (``combine(..., weights=...)``) included.
-``kernel_config()`` reports the family ``"v2_sdma"``, and ``capabilities``
-contains ``"v2_sdma"``.
+launch or two (``MORI_V2_SDMA_COMBINE`` below). The recv views, ``total_recv``,
+the routing handle and the combine output, weight fold
+(``combine(..., weights=...)``) included, match the v2 intranode kernels; only
+the order of the received rows can differ. ``kernel_config()`` reports the family
+``"v2_sdma"``, and ``capabilities`` contains ``"v2_sdma"``.
 
-It is an op-level switch, like ``async_ll``, and not a kernel name: a
-``*_kernel`` field chooses between families that share the arena and the device
-communicator (which is why ``internode_kernel="auto"`` can switch per call),
-while ``v2_sdma`` needs host resources of its own. Its device communicator asks
-for SDMA queues only, with no GDA connections, signals or counters. It does not
-combine with ``async_ll``.
+Like ``async_ll``, it is an op-level switch rather than a ``*_kernel`` value,
+because it needs host resources of its own: a device communicator with SDMA
+queues only (no GDA connections, signals or counters). It does not combine with
+``async_ll``.
 
 A dispatch with ``routing=`` replays the routing of the op's last
-``dispatch(return_routing=True)``, on every rank, with that dispatch's indices
-(as for the v2 kernels). It routes by the handle's dest map: the rows land where
-that round put them, and the replay skips the count and the reservation. Only
-the handle of the op's last fresh dispatch replays: one from an earlier round,
-one after a dispatch without ``return_routing`` or after ``reset()``, and one
-rebuilt with ``from_tensors`` are refused, on every rank alike, since the check
-follows the call sequence. As for every kernel, a handle that aliases the op's
-buffers stays valid only until the next ``dispatch(return_routing=True)``.
+``dispatch(return_routing=True)`` on every rank, with that dispatch's indices (as
+for the v2 kernels): the rows land where that round put them, with no count or
+reservation. Only the handle of the op's last fresh dispatch replays; one from an
+earlier round, one after a dispatch without ``return_routing`` or after
+``reset()``, and one rebuilt with ``from_tensors`` are refused on every rank
+alike. As for every kernel, a handle that aliases the op's buffers stays valid
+only until the next ``dispatch(return_routing=True)``.
 
 The weight fold is collective: every rank passes ``weights=`` to the same
-``combine()``, or none does. A reply carries its weight rows only when its sender
-asked for the fold. ``dispatch()`` needs ``indices`` on every rank (an empty
-``[0, topk]`` tensor on a rank without tokens); a rank without tokens may pass
-``weights=None``. A rank with tokens that dispatched without weights still runs a
-weighted combine, so that its peers do not wait for it, and then raises: its
-``out_weights`` are not valid.
+``combine()``, or none does. ``dispatch()`` needs ``indices`` on every rank (an
+empty ``[0, topk]`` tensor on a rank without tokens); a rank without tokens may
+pass ``weights=None``. A rank with tokens that dispatched without weights still
+runs a weighted combine, so that its peers do not wait for it, and then raises:
+its ``out_weights`` are not valid.
 
 It runs on the HIP backend (picked when ``kernel_backend`` is unset), on one
 gfx942 or gfx950 node with ``MORI_ENABLE_SDMA=1``, with a gather combine, without
 a ``quant_type``, StdMoE or ``low_latency=True``, and with at most 65534 tokens per
 rank. ``MORI_ENABLE_SDMA`` is process-wide: it also moves mori shmem's same-host
-transport to SDMA and its heap to uncached memory, for every mori user in the
-process. The launch geometry is fixed per kernel: leave ``dispatch_block_num``,
-``combine_block_num``, ``warp_num_per_block`` and ``schedule`` unset (a value equal
-to the fixed one is accepted); ``combine_warp_num_per_block`` sets the pair
-receive's block width. Each ``dispatch()`` pairs with the next ``combine()``; the
-split calls, ``segment_stride`` and ``snapshot=True`` are refused.
+transport to SDMA and its heap to uncached memory. The launch geometry is fixed
+per kernel: leave ``dispatch_block_num``, ``combine_block_num``,
+``warp_num_per_block`` and ``schedule`` unset (a value equal to the fixed one is
+accepted); ``combine_warp_num_per_block`` sets the pair receive's block width.
+Each ``dispatch()`` pairs with the next ``combine()``; the split calls,
+``segment_stride`` and ``snapshot=True`` are refused.
 
-Pass ``max_num_inp_token_across_ranks`` to every ``dispatch()``, with the same
-value on every rank. It picks the round's copy queues and combine. Without it the
-op picks them from ``max_num_inp_token_per_rank`` and rank 0 logs a warning once.
-A value above the capacity is refused; one below this rank's token count is
-allowed, since the value only picks code paths. Ranks that pass different values
-are counted by ``hint_mismatches()``, unless their values fall on both sides of
-``MORI_V2_SDMA_DUAL_MIN`` (gfx950) or, under ``MORI_V2_SDMA_COMBINE=auto``, of
-``MORI_V2_SDMA_STREAM_MIN``: then the ranks pick different dispatches or combines
-and hang.
+Pass ``max_num_inp_token_across_ranks`` to every ``dispatch()``, the same on every
+rank: it picks the round's copy queues and combine. Without it the op picks them
+from ``max_num_inp_token_per_rank`` and rank 0 warns once. A value above the
+capacity is refused; one below this rank's token count is allowed. Ranks that
+pass different values are counted by ``hint_mismatches()``, but values on both
+sides of ``MORI_V2_SDMA_DUAL_MIN`` (gfx950) or, under
+``MORI_V2_SDMA_COMBINE=auto``, of ``MORI_V2_SDMA_STREAM_MIN`` make the ranks pick
+different dispatches or combines and hang.
 
-The op posts to the process's SDMA queues through their commit chain. It shares
-them with the process's other SDMA users, including ops on other streams. It asks
-its communicator for two SDMA queues per peer (``q`` and ``q ^ 1``), four with
-``v2_sdma_own_queue=True``, so that two such ops take a pair each and one does not
-wait behind the other's copies; an own-queue op also takes queues that no
-own-queue AsyncLL op on the device uses, while there are enough.
-``v2_sdma_queue_count`` asks for another count, and without it
-``MORI_SDMA_NUM_CHANNELS`` does. The first device communicator on a communicator
-that asks for queues fixes their count, and rank 0 logs a warning when the op got
-another count than it asked for: build an own-queue op first, or give it its own
-communicator. Other SDMA operators that need more queues on the same communicator
-must also be built first. On MI308X (at most three queues per peer) the queues are
-not paired.
+The op shares the process's SDMA queues with every other SDMA user in the
+process, including ops on other streams. It asks its communicator for two queues
+per peer (``q`` and ``q ^ 1``), or four with ``v2_sdma_own_queue=True`` so that
+two such ops take a pair each and neither waits behind the other's copies; an
+own-queue op also avoids the queues of own-queue AsyncLL ops on the device while
+there are enough. ``v2_sdma_queue_count``, else ``MORI_SDMA_NUM_CHANNELS``, sets
+another count. The first device communicator on a communicator that asks for
+queues fixes their count, and rank 0 warns when the op got another count than it
+asked for: build an own-queue op (or any SDMA operator that needs more queues)
+first, or give it its own communicator. On MI308X (at most three queues per peer)
+the queues are not paired.
 
 On gfx950, from a ``max_num_inp_token_across_ranks`` of ``MORI_V2_SDMA_DUAL_MIN``,
-the dispatch splits each peer's rows over the link's queues ``q`` and ``q ^ 1`` when
-the device communicator reports them on two engines on every rank
-(``DevCommHandle.sdma_paired_engines``; rank 0 warns when they are not); otherwise
-each peer's rows stay on one queue, since two queues on one engine only slow each
-other down. On gfx942 (MI300X) a peer's rows always stay on one queue: one engine
-already fills a link there, and a second only adds its posts and trigger. The
+the dispatch splits each peer's rows over queues ``q`` and ``q ^ 1`` when the
+device communicator reports them on two engines on every rank
+(``DevCommHandle.sdma_paired_engines``; rank 0 warns when they are not).
+Otherwise, and always on gfx942 (MI300X), each peer's rows stay on one queue. The
 combine sends each peer's replies on one queue.
 
 .. list-table::
@@ -240,14 +230,13 @@ combine sends each peer's replies on one queue.
        ``max_num_inp_token_across_ranks`` of ``MORI_V2_SDMA_STREAM_MIN`` and
        ``pair`` below it. Every rank must use the same value.
    * - ``MORI_V2_SDMA_STREAM_MIN``
-     - By the config: the hint at which each link carries about 13 MB of replies
-       at 8 ranks on MI355X (gfx950) and 9 MB on MI300X (gfx942), times
-       sqrt(7 / (ranks − 1)) at other sizes. A token sends a peer its reply when one
-       of its ``num_experts_per_token`` experts is there, so a link carries hint ×
-       P(hit) × ``hidden_dim`` × the combine element size. With a bf16 combine at 8
-       ranks, for example 1371 (MI355X) and 949 (MI300X) for DeepSeek-R1 (hidden
-       7168, top-8 of 256 experts), and 2533 and 1754 for hidden 6144, top-4 of 128
-       experts. Every rank must use the same value.
+     - From the config: the ``max_num_inp_token_across_ranks`` at which each link
+       carries about 13 MB of replies on MI355X (gfx950) and 9 MB on MI300X
+       (gfx942) at 8 ranks, times sqrt(7 / (ranks − 1)) at other sizes. A link
+       carries that value × P(a token has an expert on the peer) × ``hidden_dim``
+       × the combine element size. For DeepSeek-R1 (hidden 7168, top-8 of 256
+       experts, bf16 combine, 8 ranks) that is 1371 on MI355X and 949 on MI300X.
+       Every rank must use the same value.
    * - ``MORI_V2_SDMA_DUAL_MIN``
      - ``1536``. gfx950: rounds with a ``max_num_inp_token_across_ranks`` from this
        value run the dispatch on two queues per peer; a value above
@@ -268,17 +257,16 @@ combine sends each peer's replies on one queue.
        token count, as ``tokens:blocks`` pairs: the first bound at or above the
        count wins, bound 0 matches any count, and blocks 0 is the receive cap.
 
-Every grid is a multiple of the world size, and the receive grids are capped at
-half the CUs the process can use (``HSA_CU_MASK`` included): a receive waits for
-its peers with its whole grid resident, which must leave room for another stream's
-sends. The ``MORI_ASYNCLL_*`` variables do not apply to a ``v2_sdma`` op. The op
-compares ``MORI_V2_SDMA_COMBINE``, ``MORI_V2_SDMA_DUAL_MIN``,
-``MORI_V2_SDMA_STREAM_MIN``, ``MORI_V2_SDMA_SMALL_MAX`` and
-``MORI_JIT_EXTRA_FLAGS`` across ranks when it is built, and refuses ranks that
-differ, when ``torch.distributed``'s default group is the op's ranks. It checks
-the ``MORI_V2_SDMA_*`` values there too, after the ranks have compared what each
-of them refuses, so an invalid value on one rank refuses the op on every rank. It
-also refuses a ``MORI_JIT_EXTRA_FLAGS`` that sets ``MORI_V2SDMA_DUAL``,
+Every grid is a multiple of the world size. The receive grids are capped at half
+the CUs the process can use (``HSA_CU_MASK`` included), since a receive waits for
+its peers with its whole grid resident and must leave room for another stream's
+sends. The ``MORI_ASYNCLL_*`` variables do not apply to a ``v2_sdma`` op. When
+``torch.distributed``'s default group is the op's ranks, the op compares
+``MORI_V2_SDMA_COMBINE``, ``MORI_V2_SDMA_DUAL_MIN``, ``MORI_V2_SDMA_STREAM_MIN``,
+``MORI_V2_SDMA_SMALL_MAX`` and ``MORI_JIT_EXTRA_FLAGS`` across ranks when it is
+built and refuses ranks that differ; an invalid ``MORI_V2_SDMA_*`` value on one
+rank then refuses the op on every rank. It also refuses a
+``MORI_JIT_EXTRA_FLAGS`` that sets ``MORI_V2SDMA_DUAL``,
 ``MORI_V2SDMA_FIELDQ``, ``MORI_V2SDMA_DUAL_MIN``, ``MORI_V2SDMA_FIELDQ_MIN``,
 ``MORI_V2SDMA_CDUAL`` or ``MORI_V2SDMA_CDUAL_MIN``: the op picks the dispatch's
 queues itself.

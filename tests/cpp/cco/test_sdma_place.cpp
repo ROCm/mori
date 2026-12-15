@@ -21,13 +21,10 @@
 // SOFTWARE.
 
 // ccoSdma placement and ccoSdmaPoster, rank 0 toward peer 1 (gfx9: CONST_FILL and FENCE packets).
-//   runs:   each case places one run through a poster on an idle queue; the ring between
-//           committedWptr before and after must parse into known packets, two or more.
-//   data:   the copies, CONST_FILL values (a dword, and a 64-bit word as two) and FENCE values
-//           land at peer 1.
-//   shared: several waves post COPY+FENCE runs through their own posters on one queue while
-//           another wave puts on it, past the ring end; every copy and the last FENCE of each
-//           wave land.
+//   runs:   each case's run, posted on an idle queue, parses into two or more known packets.
+//   data:   the copies, CONST_FILL values (a dword, a 64-bit word as two) and FENCEs land.
+//   shared: waves post COPY+FENCE runs through their own posters on one queue while another wave
+//           puts on it, past the ring end; every copy and each wave's last FENCE land.
 #include <string>
 
 #include "cco_test_harness.hpp"
@@ -65,7 +62,7 @@ __device__ __forceinline__ uint64_t Committed(ccoSdmaQueueDeviceHandle* q) {
 }
 
 // Packet length from its header, or 0 if unknown.
-__device__ uint32_t PacketBytes(uint32_t h, uint32_t next) {
+__device__ uint32_t PacketBytes(uint32_t h) {
   const uint32_t op = h & 0xff;
   if (op == 0) return 4;  // NOP
   if (op == CCO_SDMA_OP_COPY) return sizeof(CCO_SDMA_PKT_COPY_LINEAR);
@@ -123,7 +120,7 @@ __global__ void RunCase(ccoWindow_t send, ccoWindow_t recv, ccoWindow_t flag, cc
   uint64_t walk = before, n = 0, bad = 0;
   while (walk < after) {
     const uint32_t h = ring[(walk / 4) & (CCO_SDMA_RING_DWORDS - 1)];
-    const uint32_t len = PacketBytes(h, ring[(walk / 4 + 3) & (CCO_SDMA_RING_DWORDS - 1)]);
+    const uint32_t len = PacketBytes(h);
     if (len == 0) {
       bad = h | (1ull << 63);
       break;
@@ -211,7 +208,8 @@ int run_test(int rank, int nranks, const ccoUniqueId& uid) {
   const bool gfx9 = std::string(prop.gcnArchName).rfind("gfx9", 0) == 0;
   ccoBarrierAll(comm);
   if (!gfx9) {
-    printf("[rank %d] %s: the WRITE and FENCE packets are gfx9 only\n", rank, prop.gcnArchName);
+    printf("[rank %d] %s: the CONST_FILL and FENCE packets are gfx9 only\n", rank,
+           prop.gcnArchName);
   } else if (dc.sdma.sdmaNumQueue == 0) {
     printf("[rank %d] SKIP: no SDMA queues (set MORI_ENABLE_SDMA=1)\n", rank);
   } else {

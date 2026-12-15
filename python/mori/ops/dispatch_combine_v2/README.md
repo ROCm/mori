@@ -32,10 +32,7 @@ because it needs host resources the v2 kernels do not:
 | `async_ll=True` | AsyncLL: split send/recv calls | ccoSdma (or peer stores) on a node, GDA RDMA across nodes | a device communicator with SDMA queues and GDA |
 | `v2_sdma=True` | v2_sdma: one node, the v2 recv views, every byte by SDMA | ccoSdma only | a device communicator with SDMA queues only (`MORI_ENABLE_SDMA=1`) |
 
-A `*_kernel` field chooses between families that share the arena and the
-device communicator, which is what lets `internode_kernel="auto"` switch per
-call; a family with host resources of its own is an op-level switch. See
-`docs/api/communication.rst` ("v2 SDMA kernel family") for v2_sdma.
+See `docs/api/communication.rst` ("v2 SDMA kernel family") for v2_sdma.
 
 Select with `cfg.kernel_backend` or `MORI_V2_KERNEL_BACKEND`; unset, it is hip on
 gfx125x and flydsl elsewhere. Same-node peer addresses are computed in-kernel

@@ -26,14 +26,13 @@ inputs: the received rows and maps must agree byte for byte.
 
 SHAPE=v4|k3 and DISP=bf16|fp8 pick the problem; KERNELS lists the ops to build.
 
-Per token count, for a dispatch and for a replay of its routing with new tokens,
-weights and scales (REPLAY_IDX=other replays with other indices, which "v2" does not
-take): total_recv, the returned views' shapes/dtypes, the received rows (hidden bytes,
-indices, weights, scales) and the reverse map compared byte for byte in source-token
-order (the kernels place tokens in different slots), and the combine output of an
-identity expert bit for bit (each token's rows are equal, so the sum does not depend
-on the order) with the weight fold to 1e-5. Some ids are -1 (dropped) and at T=64 rank 1 has no
-tokens. An op in KERNELS that does not build, or has no replay, fails the run.
+Per token count, a dispatch and a replay of its routing with new tokens, weights and
+scales (REPLAY_IDX=other: with other indices, which "v2" does not take) compare
+total_recv, view shapes/dtypes, the received rows and the reverse map byte for byte
+in source-token order (slots differ per kernel), the identity combine bit for bit
+(each token's rows are equal, so order does not matter) and the weight fold to 1e-5.
+Some ids are -1 (dropped) and at T=64 rank 1 has no tokens. An op in KERNELS that
+does not build, or has no replay, fails the run.
 """
 
 import os
@@ -193,7 +192,7 @@ def main():
         )
 
     cfgs = {k: make_cfg(k, rank, world) for k in KERNELS}
-    # The intranode arenas come from compiled plans: sized as test_ep_backend_parity does.
+    # Intranode arenas come from compiled plans: sized as test_ep_backend_parity does.
     vmm = sum(
         (
             v2sdma_per_rank_vmm(c)

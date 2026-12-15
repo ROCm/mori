@@ -35,9 +35,8 @@
 //      RINGING bit left), the queue must hold exactly the posts' bytes (a kick posts nothing), and
 //      the data must be the posts'.
 //   4. The same with poster runs (ccoSdmaPoster, a COPY as two halves per run) in place of the
-//   puts:
-//      a poster publishes without the chain's wait when it holds the position, so a kick that rang
-//      the old position must not land after that publish.
+//      puts: a poster publishes without the chain's wait when it holds the position, so a kick
+//      that rang the old position must not land after that publish.
 //
 // Requires MORI_ENABLE_SDMA=1; otherwise the comm has no SDMA queues and SKIPs.
 

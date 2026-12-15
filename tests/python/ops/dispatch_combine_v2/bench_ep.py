@@ -104,19 +104,17 @@ COMB_MODE = os.environ.get("COMB_MODE", "push")
 # times the whole phase; the send/recv seam only pays off with real work in it,
 # and this bench has none to put there.
 ASYNC_LL = int(os.environ.get("ASYNC_LL", 0)) == 1
-# V2_SDMA=1 builds the ops with v2_sdma=True (hip backend; it fixes its own grid, so
-# leave DBN/DWPB/CBN unset). It pairs each dispatch with the next combine as AsyncLL
-# does, so the paired-round rules below apply to both (PAIRED): COMB_MODE=pull, no
-# combine weights, the NaN reply landing and CHECK_REPEAT.
+# V2_SDMA=1: v2_sdma ops (hip backend, own grid: leave DBN/DWPB/CBN unset). Like
+# AsyncLL it pairs each dispatch with the next combine, so PAIRED's rules apply:
+# COMB_MODE=pull, no combine weights, the NaN reply landing and CHECK_REPEAT.
 V2SDMA = int(os.environ.get("V2_SDMA", 0)) == 1
 PAIRED = ASYNC_LL or V2SDMA
 # "sdma" (copy engine, overlappable) or "lsa" (peer stores, faster on one node).
 ASYNC_LL_TRANSPORT = os.environ.get("ASYNC_LL_TRANSPORT", "sdma")
 # The AsyncLL combine's quant_type (none, fp8_blockwise_1x128, fp8_blockwise_1x32).
 #
-# ASYNC_LL=1 needs COMB_MODE=pull: the default push hands AsyncLL the push quant
-# type, which the op refuses. Its CHECK compares the combined rows only: AsyncLL's
-# combine takes no weights; with a quant_type, to fp8 accuracy.
+# ASYNC_LL=1 needs COMB_MODE=pull (push hands it a quant type it refuses); its CHECK
+# compares the combined rows only (no combine weights), to fp8 accuracy if quantized.
 ASYNC_LL_QUANT = os.environ.get("ASYNC_LL_QUANT", "none")
 if COMB_MODE not in ("pull", "push", "scatter"):
     raise ValueError(f"COMB_MODE={COMB_MODE!r}: want pull|push|scatter")
@@ -150,7 +148,7 @@ _PUSH_WIRE = (
 CHECK = int(os.environ.get("CHECK", 1))
 if (COMB_MODE == "push" and not _GFX125X) or _SCATTER:
     CHECK = 0
-# Checked rounds past the first (payload x * 2^k): push, and AsyncLL back to back.
+# Checked rounds past the first (payload x * 2^k): push, and PAIRED ops back to back.
 CHECK_REPEAT = int(os.environ.get("CHECK_REPEAT", 0))
 PUSH_QCHECK_DEV = int(os.environ.get("PUSH_QCHECK_DEV", 0))
 # ROUTE=rand (default): TOPK distinct experts per token, drawn at random.
