@@ -1826,7 +1826,10 @@ bool PeerPool::SetEvictionWatermarks(TierType tier, double high_watermark, doubl
   }
   MORI_UMBP_INFO("[PeerPool] eviction watermarks of {} set to high={} low={} ({} backends)", target,
                  high_watermark, low_watermark, changed);
-  WakeLocalEviction();  // a lowered pair takes effect now, not at the next poll
+  // A lowered pair takes effect now, not at the next poll, on a watermark-offload tier
+  // too: only backends that evict locally are changed here, and the pass this wakes
+  // moves what is over the pair down (ReclaimBackend demotes where the tier offloads).
+  WakeLocalEviction();
   return true;
 }
 

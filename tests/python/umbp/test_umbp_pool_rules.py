@@ -44,9 +44,9 @@ def _make_client(dram_capacity_bytes=4 * 1024 * 1024):
     return UMBPClient(config)
 
 
-def _put(client, key, data, pool="", tag=0):
+def _put(client, key, data, pool="", tag=0, label=0):
     return client.put_from_ptr(
-        key, ctypes.addressof(data), len(data), pool=pool, tag=tag
+        key, ctypes.addressof(data), len(data), pool=pool, tag=tag, label=label
     )
 
 
@@ -138,8 +138,9 @@ def test_a_dropped_key_that_is_put_again_is_counted_as_lost():
     data = (ctypes.c_ubyte * 65536)(*([7] * 65536))
     out = (ctypes.c_ubyte * 65536)()
 
-    assert client.batch_set_key_class("state", ["k"], [9]) == 1
-    assert _put(client, "k", data)
+    # the class comes with the put; a key that is not stored cannot be given one
+    assert client.batch_set_key_class("state", ["k"], [9]) == 0
+    assert _put(client, "k", data, "state", 9)
     assert client.get_into_ptr("k", ctypes.addressof(out), len(out))
 
     def counters():
@@ -158,9 +159,8 @@ def test_a_dropped_key_that_is_put_again_is_counted_as_lost():
     assert not client.exists("k")
     assert counters()["lost"] == 0
 
-    assert client.batch_set_key_class("state", ["k"], [9]) == 1
     for _ in range(300):  # the DRAM may still be full: wait for room
-        if _put(client, "k", data):
+        if _put(client, "k", data, "state", 9):
             break
         time.sleep(0.05)
     after = counters()
@@ -215,11 +215,23 @@ def test_stored_objects_are_listed_with_the_labels_their_classes_came_with():
     data = (ctypes.c_ubyte * 256)(*([7] * 256))
     keys = [f"key-{i}" for i in range(40)]
     labels = [2**63 + i for i in range(40)]  # any 64 bits
-    assert client.batch_set_key_class("kv", keys[:30], [10], labels[:30]) == 30
-    assert client.batch_set_key_class("state", keys[30:], [1], labels[30:]) == 10
-    for key in keys:
-        assert _put(client, key, data)
+    ptrs, sizes = [ctypes.addressof(data)] * 30, [len(data)] * 30
+    assert (
+        client.batch_put_from_ptr(
+            keys[:30], ptrs, sizes, pool="kv", tags=[10], labels=labels[:30]
+        )
+        == [True] * 30
+    )
+    for key, label in zip(keys[30:], labels[30:]):  # the single put takes one label
+        assert _put(client, key, data, "state", 1, label)
     assert _put(client, "unclassified", data)
+    # labels that are not one a key are ignored whole, on a put as on a re-tag
+    assert (
+        client.batch_put_from_ptr(
+            ["odd-0", "odd-1"], ptrs[:2], sizes[:2], pool="kv", tags=[30], labels=[77]
+        )
+        == [True] * 2
+    )
     time.sleep(0.05)
 
     def listing(step):
@@ -237,12 +249,18 @@ def test_stored_objects_are_listed_with_the_labels_their_classes_came_with():
     page, objects, calls = listing(1000)
     assert page["pools"] == ["kv", "state"] and calls == 1
     assert page["now_unix_s"] == pytest.approx(time.time(), abs=5)
-    assert sorted(o[0] for o in objects) == labels  # the unclassified key is not listed
+    # the unclassified key is not listed; the two with labels that did not fit have none
+    assert sorted(o[0] for o in objects) == [0, 0] + labels
+    assert [o[2] for o in objects if o[0] == 0] == [30, 30]
+    objects = [o for o in objects if o[0]]
     for label, size, tag, idle_ms, age_ms, reads, pool, tier in objects:
         assert (pool, tag) == ((0, 10) if label < 2**63 + 30 else (1, 1))
         assert size >= 256 and tier == 2 and reads == 0  # DRAM
         assert 40 <= idle_ms <= 5000 and idle_ms <= age_ms <= 5000
-    assert sorted(o[0] for o in listing(3)[1]) == labels and listing(3)[2] > 5
+    assert sorted(o[0] for o in listing(3)[1]) == [0, 0] + labels
+    assert listing(3)[2] > 5
+    # 0 asks for the default size of a step: the listing ends, it does not stand still
+    assert sorted(o[0] for o in listing(0)[1]) == [0, 0] + labels
     # a class given again without labels leaves them; with labels they are replaced
     assert client.batch_set_key_class("kv", keys[:2], [20]) == 2
     assert client.batch_set_key_class("kv", keys[2:3], [20], [5]) == 1

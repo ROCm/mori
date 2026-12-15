@@ -232,7 +232,8 @@ class IUMBPClient {
   /// (PoolObjectRecord), no key and no content.  Call it with cursor and epoch
   /// 0, then with page->cursor and page->epoch of the call before, until
   /// page->done; when page->restarted is set, drop the records of the earlier
-  /// calls.  It appends at most `max_objects` records to page->records.
+  /// calls.  It appends at most `max_objects` records to page->records; 0 asks
+  /// for the default, a slice's worth.
   ///
   /// The listing never holds the lock of the put and get decisions for the
   /// whole table: it takes it in slices of about `slice_us` microseconds
