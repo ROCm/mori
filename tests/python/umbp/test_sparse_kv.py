@@ -19,12 +19,40 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+import ctypes
+
 import pytest
 import torch
 from mori.umbp_sparse import SparseKV
 from mori.umbp_sparse.refill import PAGE
 
 DEVICES = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+
+
+@pytest.mark.skipif(not torch.version.hip, reason="requires the ROCm Python stack")
+def test_mapped_pointer_uses_loaded_hip_runtime(monkeypatch):
+    from mori.jit import hip_driver
+    from mori.umbp_sparse import mapped
+
+    # Wheel installations can map a versioned runtime without a linker alias.
+    path = "/wheel/lib/libamdhip64.so.7"
+    source = torch.empty(1, dtype=torch.uint8, device="cpu")
+
+    class Runtime:
+        def hipHostGetDevicePointer(self, dst, src, flags):
+            assert src.value == source.data_ptr() and flags == 0
+            ctypes.cast(dst, ctypes.POINTER(ctypes.c_void_p))[0] = 0x100001000
+            return 0
+
+    def load(name):
+        if name != path:
+            raise OSError("unversioned HIP runtime unavailable")
+        return Runtime()
+
+    monkeypatch.setattr(hip_driver, "_hip", None)
+    monkeypatch.setattr(hip_driver, "_already_loaded_libamdhip64", lambda: path)
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    assert mapped.device_pointer(source) == 0x100001000
 
 
 def test_no_implicit_device_window_fallback():
