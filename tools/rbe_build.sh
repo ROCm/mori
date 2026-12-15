@@ -9,11 +9,20 @@
 # wraps the compiler with `recc` (github.com/bloomberg/recc, now developed in
 # the BuildGrid/buildbox monorepo), a ccache/distcc-like client that turns
 # each compiler invocation into a remote-execution Action. recc has no
-# prebuilt binary/package, so this script builds it from source on first use
-# and caches it. Run this inside mori's own dev container
-# (docker/Dockerfile.dev via docker/ci_run.sh) rather than on bare metal --
-# recc's build (below) pulls in a pile of extra -dev packages and a
-# from-source abseil build that you don't want polluting a host.
+# prebuilt binary/package for any Linux distro (confirmed: the standalone
+# recc GitLab repo is now archived/"Obsolete, merged into buildbox", and
+# upstream's own install docs are "build it with CMake from source" -- the
+# only prebuilt packaging anywhere is a macOS Homebrew formula), so
+# tools/rbe_build_tools.sh builds it from source on first use and caches it.
+# That's a separate script -- see its own header -- so the RBE client
+# tooling (recc + its from-source abseil dependency) can be provisioned,
+# debugged, or rebuilt independently of mori's own cmake configure/build; a
+# cmake error during that step (e.g. "Could NOT find Protobuf"/"tomlplusplus
+# not found") is a tools/rbe_build_tools.sh problem, not a mori one. Run both
+# inside mori's own dev container (docker/Dockerfile.dev via
+# docker/ci_run.sh) rather than on bare metal -- recc's build pulls in a pile
+# of extra -dev packages and a from-source abseil build that you don't want
+# polluting a host.
 #
 # Auth is via short-lived JWS bearer tokens from the internal
 # token.bb-rbe.amd.com service (recc's RECC_ACCESS_TOKEN_PATH), the same
@@ -162,7 +171,24 @@
 # have it at the identical path.
 #
 # Usage:
-#   tools/rbe_build.sh [-- <extra cmake args>]
+#   tools/rbe_build_tools.sh                                     builds/caches recc (optional -- rbe_build.sh does this itself if needed)
+#   tools/rbe_build.sh [build] [-- <extra cmake args>]            builds mori (`build` is optional; no subcommand does the same thing)
+#   tools/rbe_build.sh test <path-to-test-binary> [-- <args for the test binary>]
+#   tools/rbe_build.sh test-all [build-dir] [-- <extra `ctest --show-only` args, e.g. -R <regex>>]
+#
+# The `test` form runs one already-built test binary on the cluster instead
+# of building -- see the "remote test execution" section below for why this
+# needs its own, different handling from a compile (recc's automatic
+# dependency upload and toolchain-path handling are compile-only features).
+# Hand-verified against alekstheod/mori-ci on linux_x64_gpu: both a pure-CPU
+# test (test_flat_yaml) and a real GPU test (test_l2_flush) ran remotely and
+# passed this way.
+#
+# The `test-all` form runs every CTest-registered test in a build dir
+# (default: the one `build`/no-subcommand would use) remotely, one `test`-
+# style run per test, and prints a pass/fail summary -- ctest itself is only
+# used locally to enumerate tests (--show-only=json-v1), never to execute
+# them.
 #
 # Env vars (all optional):
 #   MORI_RBE_BUILD_DIR      Build directory, relative to the repo root
@@ -205,23 +231,8 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # covers both the source tree and the build dir's generated deps (e.g.
 # FetchContent'd googletest headers) in one shot.
 BUILD_DIR="$SRC_DIR/${MORI_RBE_BUILD_DIR:-build_rbe}"
-JOBS="${MORI_RBE_JOBS:-$(nproc)}"
-CACHE_DIR="${MORI_RBE_CACHE_DIR:-$HOME/.cache/mori-rbe}"
-ABSEIL_SRC_DIR="$CACHE_DIR/abseil-src"
-ABSEIL_INSTALL_DIR="$CACHE_DIR/abseil-install"
-RECC_CHECKOUT_DIR="$CACHE_DIR/buildbox"
-RECC_BUILD_DIR="$CACHE_DIR/buildbox/build"
-RECC_BIN="$CACHE_DIR/bin/recc"
-TOKEN_FILE="$CACHE_DIR/token"
 TOKEN_URL="${BB_RBE_TOKEN_URL:-https://token.bb-rbe.amd.com/token}"
 TOKEN_REFRESH_SECONDS=1200 # 20 min; tokens are valid 3h
-
-# Pinned so repeated runs reuse a known-good build instead of silently
-# tracking upstream's master.
-BUILDBOX_REF="master"
-BUILDBOX_REPO="https://gitlab.com/BuildGrid/buildbox/buildbox.git"
-ABSEIL_TAG="20240722.0"
-ABSEIL_URL="https://github.com/abseil/abseil-cpp/archive/refs/tags/${ABSEIL_TAG}.tar.gz"
 
 RBE_POOL="${MORI_RBE_POOL:-linux_x64_gpu}"
 RBE_OSFAMILY="${MORI_RBE_OSFAMILY:-Linux}"
@@ -234,85 +245,14 @@ die() {
   exit 1
 }
 
-# ============================ recc ============================
-#
-# buildbox/master's `common` library hard-requires the absl/log module
-# (absl::log_initialize, absl::log_sink_registry -- see
-# cmake/BuildboxCommonConfig.cmake's ABSL_TARGET) which predates Ubuntu's
-# packaged abseil (20220623.1 on noble; absl/log landed in a later release).
-# Without it, configure fails with "Could not find ... absl::log_initialize".
-# So this builds a newer abseil from source into its own prefix first, ahead
-# of the system one on CMAKE_PREFIX_PATH. It also needs one patch to
-# BuildboxCommonConfig.cmake: ABSL_TARGET as shipped only lists
-# log_initialize/log_sink_registry, which pulls in LOG() call sites
-# (buildboxcommon_stageddirectory.cpp etc.) but not the absl::log /
-# absl::log_internal_message symbols they need, so linking recc fails with
-# "undefined reference to absl::log_internal::LogMessage::...". Both of
-# these are upstream build-tree gaps, not mori-specific; re-check them if a
-# newer buildbox release stops needing the abseil backport or fixes the
-# ABSL_TARGET list itself.
+# Provisions recc (builds/caches it from source if not already built) --
+# defines build_recc, RECC_BIN, CACHE_DIR, JOBS, etc. See that script's own
+# header for why this is split out: recc/abseil provisioning is independent
+# of mori's own cmake configure/build and is the thing most likely to break
+# on a host missing one of its -dev package dependencies.
+source "$SRC_DIR/tools/rbe_build_tools.sh"
 
-build_abseil() {
-  if [[ -f "$ABSEIL_INSTALL_DIR/lib/cmake/absl/abslConfig.cmake" ]]; then
-    return
-  fi
-  log "building abseil $ABSEIL_TAG from source (buildbox needs absl/log, which" \
-    "Ubuntu's packaged abseil predates)"
-  mkdir -p "$ABSEIL_SRC_DIR"
-  if [[ ! -f "$ABSEIL_SRC_DIR/CMakeLists.txt" ]]; then
-    curl -fsSL "$ABSEIL_URL" | tar -xz -C "$ABSEIL_SRC_DIR" --strip-components=1
-  fi
-  cmake -S "$ABSEIL_SRC_DIR" -B "$ABSEIL_SRC_DIR/build" \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-    -DABSL_BUILD_TESTING=OFF -DABSL_USE_GOOGLETEST_HEAD=OFF \
-    -DABSL_PROPAGATE_CXX_STD=ON -DCMAKE_CXX_STANDARD=17 \
-    -DCMAKE_INSTALL_PREFIX="$ABSEIL_INSTALL_DIR"
-  cmake --build "$ABSEIL_SRC_DIR/build" -j "$JOBS"
-  cmake --install "$ABSEIL_SRC_DIR/build"
-}
-
-build_recc() {
-  if [[ -x "$RECC_BIN" ]]; then
-    return
-  fi
-
-  build_abseil
-
-  log "recc not found at $RECC_BIN -- building it from source (one-time, cached under $CACHE_DIR)"
-  log "required apt packages: cmake g++ gcc googletest libgmock-dev" \
-    "libgrpc++-dev libprotobuf-dev protobuf-compiler-grpc libssl-dev pkg-config" \
-    "uuid-dev nlohmann-json3-dev libcurl4-openssl-dev zlib1g-dev libtomlplusplus-dev"
-  log "(not libabsl-dev -- build_abseil() above replaces it; installing it" \
-    "anyway doesn't hurt, it just won't be new enough to use)"
-
-  mkdir -p "$CACHE_DIR/bin"
-  if [[ ! -d "$RECC_CHECKOUT_DIR/.git" ]]; then
-    git clone --depth 1 --branch "$BUILDBOX_REF" "$BUILDBOX_REPO" "$RECC_CHECKOUT_DIR"
-  fi
-
-  # Upstream gap (see block comment above): ABSL_TARGET is missing the
-  # targets LOG()-macro call sites actually need to link.
-  local absl_cfg="$RECC_CHECKOUT_DIR/cmake/BuildboxCommonConfig.cmake"
-  if ! grep -q 'absl::log_internal_message' "$absl_cfg"; then
-    sed -i \
-      's/set(ABSL_TARGET absl::log_initialize absl::log_sink_registry)/set(ABSL_TARGET absl::log_initialize absl::log_sink_registry absl::log absl::log_internal_message)/' \
-      "$absl_cfg"
-  fi
-
-  mkdir -p "$RECC_BUILD_DIR"
-  # TOOLS=OFF + RECC=ON: this monorepo also has casd, workers, fuse, etc.
-  # that this script has no use for (and fuse needs libfuse3-dev, which
-  # isn't in the apt list above).
-  cmake -S "$RECC_CHECKOUT_DIR" -B "$RECC_BUILD_DIR" \
-    -DCMAKE_BUILD_TYPE=Release -DTOOLS=OFF -DRECC=ON -DBUILD_TESTING=OFF \
-    -DCMAKE_PREFIX_PATH="$ABSEIL_INSTALL_DIR"
-  cmake --build "$RECC_BUILD_DIR" --target recc -j "$JOBS"
-
-  find "$RECC_BUILD_DIR" -maxdepth 3 -type f -name recc -perm -u+x -print -quit \
-    | xargs -I{} cp {} "$RECC_BIN"
-  [[ -x "$RECC_BIN" ]] || die "recc build finished but $RECC_BIN was not produced"
-  log "built recc at $RECC_BIN"
-}
+TOKEN_FILE="$CACHE_DIR/token"
 
 # ============================ BES (dashboard visibility) ============================
 #
@@ -469,7 +409,238 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# ============================ remote test execution ============================
+#
+# `tools/rbe_build.sh test <binary>` runs one already-built test binary on
+# the cluster. This is a separate code path from the build above because
+# recc's automatic dependency upload and toolchain-path handling are
+# compile-only features -- running a plain binary is a "generic command" to
+# recc, which:
+#   - runs it LOCALLY by default (RECC_FORCE_REMOTE=1 below overrides that)
+#   - uploads NOTHING automatically: every project-local input (the binary
+#     itself, and any project-local .so it links) must be listed by hand via
+#     RECC_DEPS_OVERRIDE
+#   - does not fix up the binary's baked-in RUNPATH. CMake sets that to an
+#     ABSOLUTE path under $BUILD_DIR (confirmed via readelf -d), which
+#     doesn't exist on the remote worker, so LD_LIBRARY_PATH has to be
+#     overridden with a path *relative* to the binary's own directory --
+#     that's what the Merkle tree reconstructs the project's relative layout
+#     under, since RECC_PROJECT_ROOT-relative paths (not absolute ones) are
+#     what actually survives the trip to the worker (see the
+#     RECC_PROJECT_ROOT note at the top of this file). /opt/rocm/lib is
+#     assumed already present in RBE_DOCKER_IMAGE, same as the compiler
+#     toolchain -- not something this function needs to upload or relocate.
+# Hand-verified end to end against alekstheod/mori-ci on linux_x64_gpu: both
+# a pure-CPU test (test_flat_yaml) and a real GPU test (test_l2_flush,
+# L2Flush.OnlyUncachedAndOnlyWhenEnabled) ran remotely and passed this way.
+#
+# Dependency discovery below walks `readelf -d` NEEDED entries and searches
+# the binary's own build tree by filename, rather than asking `ldd`/the live
+# dynamic linker to resolve the binary's baked-in RUNPATH. That RUNPATH is an
+# ABSOLUTE, build-time path (e.g. /workspace/mori/..., the container mount
+# point that built this binary) -- if this script is run from somewhere else
+# where the project happens to sit at a different absolute path (confirmed:
+# running it directly on the bare host, where the same tree is at
+# /home/atheodor/projects/mori instead of /workspace/mori), `ldd` can't
+# resolve that path at all and prints "=> not found", silently dropping the
+# dependency instead of erroring -- it looked like a fully-working detection
+# step as long as every verification happened to run inside the one
+# container whose mount point matched the RUNPATH.
+is_assumed_remote_lib() {
+  local soname="$1" d
+  ldconfig -p 2>/dev/null | awk -v s="$soname" '$1==s{f=1} END{exit !f}' && return 0
+  # Also check well-known system/ROCm/amdgpu dirs directly by soname (not by
+  # resolving the binary's own RUNPATH): covers a host whose ldconfig cache
+  # doesn't list one of these for some reason. Mirrors what RBE_DOCKER_IMAGE
+  # is assumed to already provide, same spirit as the compiler-toolchain-path
+  # note at the top of this file.
+  for d in /opt/rocm/lib /opt/rocm/lib64 /opt/amdgpu/lib/x86_64-linux-gnu \
+    /opt/amdgpu/lib64 /usr/lib/x86_64-linux-gnu /usr/lib /usr/lib64 /lib /lib64; do
+    [[ -e "$d/$soname" ]] && return 0
+  done
+  return 1
+}
+needed_sonames() {
+  readelf -d "$1" 2>/dev/null | sed -n 's/.*(NEEDED)[^][]*\[\(.*\)\]/\1/p'
+}
+run_remote_test() {
+  local binary="${1:-}"
+  [[ -n "$binary" ]] || die "usage: tools/rbe_build.sh test <path-to-test-binary> [-- <args for the test binary>]"
+  shift
+  if [[ "${1:-}" == "--" ]]; then
+    shift
+  fi
+
+  local resolved_binary
+  resolved_binary="$(realpath -e "$binary" 2>/dev/null)" || die "test binary not found: $binary"
+  binary="$resolved_binary"
+  [[ -x "$binary" ]] || die "not an executable: $binary"
+  local binary_dir
+  binary_dir="$(dirname "$binary")"
+
+  mkdir -p "$CACHE_DIR"
+  build_recc
+  refresh_token
+
+  export RECC_SERVER="https://exec.bb-rbe.amd.com"
+  export RECC_CAS_SERVER="https://cas.bb-rbe.amd.com"
+  export RECC_ACTION_CACHE_SERVER="https://cas.bb-rbe.amd.com"
+  export RECC_INSTANCE="$RBE_INSTANCE"
+  export RECC_CAS_INSTANCE="$RBE_INSTANCE"
+  export RECC_ACTION_CACHE_INSTANCE="$RBE_INSTANCE"
+  export RECC_ACCESS_TOKEN_PATH="$TOKEN_FILE"
+  export RECC_REMOTE_PLATFORM_Pool="$RBE_POOL"
+  export RECC_REMOTE_PLATFORM_OSFamily="$RBE_OSFAMILY"
+  if [[ -n "$RBE_DOCKER_IMAGE" ]]; then
+    export RECC_REMOTE_ENV_RBE_DOCKER_IMAGE="$RBE_DOCKER_IMAGE"
+  fi
+  export RECC_PROJECT_ROOT="$SRC_DIR"
+  export RECC_FORCE_REMOTE=1
+
+  # Discover project-local shared-library deps by walking NEEDED entries
+  # (transitively) and searching this binary's own build dir by filename --
+  # see the function comment above for why this doesn't use ldd/RUNPATH
+  # resolution. test_build_dir is the top-level build directory the binary
+  # lives under (first path component under $SRC_DIR).
+  local rel_to_src test_build_dir
+  rel_to_src="${binary#"$SRC_DIR"/}"
+  test_build_dir="$SRC_DIR/${rel_to_src%%/*}"
+
+  local -A seen_soname=()
+  local queue=("$binary") deps="$binary" ld_path="/opt/rocm/lib"
+  local cur soname depfile rel
+  while ((${#queue[@]})); do
+    cur="${queue[0]}"
+    queue=("${queue[@]:1}")
+    while IFS= read -r soname; do
+      [[ -n "$soname" ]] || continue
+      [[ -n "${seen_soname[$soname]:-}" ]] && continue
+      seen_soname[$soname]=1
+      is_assumed_remote_lib "$soname" && continue
+      depfile=$(find "$test_build_dir" -name "$soname" -print -quit 2>/dev/null)
+      if [[ -z "$depfile" ]]; then
+        log "warning: couldn't locate '$soname' (not in ldconfig/known system" \
+          "dirs, not found under $test_build_dir) -- remote run may fail"
+        continue
+      fi
+      depfile="$(realpath -e "$depfile")"
+      deps="$deps,$depfile"
+      rel="$(realpath --relative-to="$binary_dir" "$(dirname "$depfile")")"
+      case ":$ld_path:" in *":$rel:"*) ;; *) ld_path="$ld_path:$rel" ;; esac
+      queue+=("$depfile")
+    done < <(needed_sonames "$cur")
+  done
+  export RECC_DEPS_OVERRIDE="$deps"
+  export RECC_REMOTE_ENV_LD_LIBRARY_PATH="$ld_path"
+
+  log "recc: $RECC_BIN"
+  log "running remotely: $binary $* (pool=$RBE_POOL${RBE_DOCKER_IMAGE:+ image=$RBE_DOCKER_IMAGE})"
+  log "deps: $deps"
+  log "LD_LIBRARY_PATH: $ld_path"
+
+  # recc rewrites an absolute argv[0] under RECC_PROJECT_ROOT into a path
+  # relative to cwd for the remote command -- once that cwd is $binary_dir
+  # itself, the rewritten path is a bare filename with no "/" in it, which a
+  # plain exec() won't find without an explicit "./" (the remote worker's
+  # $PATH correctly has no "." in it). Pass it pre-relativized instead.
+  cd "$binary_dir"
+  "$RECC_BIN" "./$(basename "$binary")" "$@"
+}
+
+# `tools/rbe_build.sh test-all [build-dir] [-- <extra ctest --show-only args,
+# e.g. -R <regex>>]` runs every CTest-registered test in a build dir
+# remotely, one run_remote_test() call per test (same mechanism as `test`
+# above, including its dependency discovery) -- ctest itself is only used
+# locally to *enumerate* tests (--show-only=json-v1 just reads
+# CTestTestfile.cmake, no execution), never to run them. Each test runs in
+# its own subshell so one die()/exit (e.g. a stale/missing binary) only
+# drops that test, not the whole run -- failures are collected and reported
+# in a summary at the end, matching ctest's own pass/fail-count style.
+run_all_remote_tests() {
+  local build_dir="$BUILD_DIR"
+  if [[ -n "${1:-}" && "$1" != "--" ]]; then
+    build_dir="$(realpath -e "$1" 2>/dev/null)" || die "build directory not found: $1"
+    shift
+  fi
+  if [[ "${1:-}" == "--" ]]; then
+    shift
+  fi
+  [[ -d "$build_dir" ]] || die "build directory not found: $build_dir"
+  command -v ctest >/dev/null 2>&1 || die "ctest not found (needed locally just to enumerate tests, not to run them)"
+
+  local json
+  json="$(cd "$build_dir" && ctest --show-only=json-v1 "$@" 2>/dev/null)" \
+    || die "ctest --show-only=json-v1 failed in $build_dir"
+
+  local lines
+  lines="$(python3 -c '
+import json, sys, base64
+d = json.load(sys.stdin)
+for t in d.get("tests", []):
+    name = t.get("name", "")
+    cmd = t.get("command", [])
+    fields = [base64.b64encode(name.encode()).decode()]
+    fields += [base64.b64encode(c.encode()).decode() for c in cmd]
+    print("\t".join(fields))
+' <<<"$json")" || die "failed to parse ctest --show-only=json-v1 output"
+
+  [[ -n "$lines" ]] || die "no tests found in $build_dir (ctest --show-only=json-v1 returned none)"
+
+  local total=0 passed=0 failed_names=()
+  local line field name cmd status
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    local -a fields=() cmd=()
+    IFS=$'\t' read -r -a fields <<<"$line"
+    name="$(base64 -d <<<"${fields[0]}")"
+    for field in "${fields[@]:1}"; do
+      cmd+=("$(base64 -d <<<"$field")")
+    done
+    [[ ${#cmd[@]} -gt 0 ]] || { log "skip $name: empty command"; continue; }
+
+    total=$((total + 1))
+    log "=== [$total] $name ==="
+    if (run_remote_test "${cmd[@]}"); then
+      passed=$((passed + 1))
+    else
+      failed_names+=("$name")
+    fi
+  done <<<"$lines"
+
+  log ""
+  log "$passed/$total tests passed"
+  if ((${#failed_names[@]} > 0)); then
+    log "failed: ${failed_names[*]}"
+    return 1
+  fi
+  return 0
+}
+
 # ============================ main ============================
+
+if [[ "${1:-}" == "test" ]]; then
+  shift
+  run_remote_test "$@"
+  exit $?
+fi
+
+if [[ "${1:-}" == "test-all" ]]; then
+  shift
+  run_all_remote_tests "$@"
+  exit $?
+fi
+
+# `build` is an explicit, optional spelling of the default action (no
+# subcommand does the same thing) -- exists for symmetry with `test`/
+# `test-all` so a caller can always name what it wants to do.
+if [[ "${1:-}" == "build" ]]; then
+  shift
+  # Same "--" stripping the top-of-file one does for the no-subcommand form
+  # (cmake doesn't understand a bare "--" argument).
+  if [[ "${1:-}" == "--" ]]; then
+    shift
+  fi
+fi
 
 mkdir -p "$CACHE_DIR"
 build_recc
