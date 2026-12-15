@@ -38,7 +38,7 @@ namespace mori::umbp {
 // its handle, and the handles are merged into one TransferRef (see the comment
 // on TransferRef for why that is a struct and not a variant).  Transfer
 // DISPATCHES — a (src, dst) pair goes to exactly one engine.  That asymmetry is
-// the whole reason this class exists; §4 argued it does not need a second class,
+// the whole reason this class exists; it does not need a second class,
 // only a second method shape.
 //
 // Selection is first-match in registration order, so order encodes preference:
@@ -48,8 +48,8 @@ namespace mori::umbp {
 // tie-break — but a future engine pair may genuinely overlap.
 //
 // NOT implemented: chaining, where no single engine spans the pair and the
-// layer composes two hops through a bounce buffer (§4's "3FS file on node A,
-// reader on node B").  It cannot arise while every endpoint is memory; it
+// layer composes two hops through a bounce buffer (e.g. a 3FS file on node A,
+// reader on node B).  It cannot arise while every endpoint is memory; it
 // arrives with the first non-memory endpoint, which is SsdBackend's FileRef.
 // It is also the transfer layer's OBSERVABILITY point, for the same reason it
 // is the dispatch point: it is the one place that knows which engine carried

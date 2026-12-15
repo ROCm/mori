@@ -282,7 +282,7 @@ bool PageBackend::Init(MemoryRegistrar* registrar) {
       std::vector<uint8_t> desc_bytes;
       if (registrar != nullptr) {
         // The backend supplies the facts a descriptor cannot recover — location
-        // type and device — because the backend is the allocator (design doc §6).
+        // type and device — because the backend is the allocator.
         // They come from the source, which is the thing that actually knows.
         TransferRef ref = registrar->RegisterMemory(base, size, loc, device);
         owned_refs_.push_back(ref);

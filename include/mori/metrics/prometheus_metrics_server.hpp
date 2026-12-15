@@ -122,7 +122,7 @@ class MetricsServer {
                double value);
 
   // Record one histogram observation into a LABELED series (e.g.
-  // {op=...,backend=...}). Same first-write-wins bucket layout as the unlabeled
+  // {node=...}). Same first-write-wins bucket layout as the unlabeled
   // observe(); reuses the labeled-histogram storage that observeAggregated uses.
   void observe(std::string_view name, std::string_view help, const Labels& labels,
                const std::vector<double>& bounds, double value);

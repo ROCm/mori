@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -64,6 +65,20 @@ struct ObjectExtent {
   uint64_t offset = 0;
   uint64_t length = 0;
 };
+
+// [first byte, last byte) of nonempty ranges; an empty extent means no ranges.
+inline ObjectExtent ReadExtent(const std::vector<size_t>& sizes,
+                               const std::vector<size_t>& offsets) {
+  uint64_t lo = std::numeric_limits<uint64_t>::max();
+  uint64_t hi = 0;
+  for (size_t r = 0; r < sizes.size() && r < offsets.size(); ++r) {
+    if (sizes[r] == 0) continue;
+    lo = std::min<uint64_t>(lo, offsets[r]);
+    hi = std::max<uint64_t>(hi, static_cast<uint64_t>(offsets[r]) + sizes[r]);
+  }
+  if (hi <= lo) return ObjectExtent{};
+  return ObjectExtent{lo, hi - lo};
+}
 
 struct TierCapacity {
   uint64_t total_bytes = 0;
@@ -307,8 +322,7 @@ struct LocalEvictionHooks {
 
 // Ordering hint for IMasterMetadataStore::EnumerateEvictionCandidates.  This is
 // a performance affordance, NOT eviction policy: it only tells the store what
-// order to return rows in so a backend with an index (e.g. a Redis ZSET keyed
-// by last_accessed_at) can serve the cheapest top-N rows instead of shipping
+// order to return rows in, so it can return the cheapest top-N rows instead of
 // every candidate.  The actual victim decision belongs to MasterEvictStrategy.
 enum class EvictionOrder : int {
   kNone = 0,                   // no ordering guarantee; store returns in any order
