@@ -1183,9 +1183,10 @@ __device__ __forceinline__ void DirectPostRowsPerWarp(
   }
 }
 
-// BATCH_POST DirectPostRows: batches per warp kept in registers between passes (reload group).
+// BATCH_POST DirectPostRows: batches per warp kept in registers between passes (reload group;
+// more spill in SendTransferSeg).
 #ifndef MORI_ASYNCLL_POST_REG_BATCHES
-#define MORI_ASYNCLL_POST_REG_BATCHES 4
+#define MORI_ASYNCLL_POST_REG_BATCHES 2
 #endif
 // BATCH_POST DirectPostRows: max packets' worth of runs per ring reservation (halved when scale
 // rows ride along), 0 = half the ring (else a test hook).
@@ -1201,10 +1202,10 @@ __device__ __forceinline__ void DirectPostRowsPerWarp(
 // returns true in the one block that reserved last (counted at `arrival`), so what that block
 // reserves next lands behind every block's rows. Always true with one part. The caller follows
 // with a block barrier before anything that must land behind the rows.
-// `late` (optional): thread 0 calls late(false) just after the first pass's loads and late(true)
-// after the first pass, before this block reserves ring space or is counted; the latter returns a
-// row offset added to both destinations (compact reserve's base, whose round trip the first pass
-// hides).
+// `late` (optional): thread 0 calls late(false) just after the first pass's loads and
+// late(true, shared) after the first pass, before this block reserves ring space or is counted; the
+// latter returns a row offset added to both destinations (compact reserve's base, whose round trip
+// the first pass hides). shared is false when no other part or later tail needs that offset.
 // `tail` (optional, one part): what the caller posts behind the rows. tail.bytes() (thread 0; 0 =
 // not here) and tail.place(ring, at, rowOffset) (one wave): when every run fits one reservation,
 // the tail goes in it behind them, placed by the last wave beside the rows, and this returns false
@@ -1349,8 +1350,9 @@ __device__ __forceinline__ bool DirectPostRows(
         if (carry > 0 && carry <= chunkRuns) tailBytes = tail.bytes();
         tailJoined = tailBytes != 0;
       }
-      // Before this block holds ring space: a part waiting on another must not hold any.
-      if constexpr (kLate) lateRows = late(true);
+      // Before this block holds ring space: a part waiting on another must not hold any. No other
+      // part, and the tail in the rows' reservation: nothing reads the place word.
+      if constexpr (kLate) lateRows = late(true, kSplit || tailBytes == 0);
       runBase = reserveFirst(carry);
       if (carry <= chunkRuns) lastBlock = arrive();
     }
@@ -1365,6 +1367,12 @@ __device__ __forceinline__ bool DirectPostRows(
   auto placeRange = [&](int lo, int hi, uint64_t base, bool regs) {
     const bool joined = kTail && tailJoined;
     const bool lone = !joined && hi - lo == 1 && perRun == 1;
+    // Thread 0 reads the commit chain now, after reserving (ccoSdmaPoster's rule): the read rides
+    // the placement, and an uncontended publish rings without another round trip.
+    uint64_t seen = 0;
+    if (threadIdx.x == 0)
+      seen = __hip_atomic_load(::mori::cco::impl::global(h.committedWptr), __ATOMIC_RELAXED,
+                               __HIP_MEMORY_SCOPE_AGENT);
     auto place = [&](int b, index_t srcTok, unsigned long long heads) {
       const int g = runStart[b] + __popcll(heads & below);
       if (!((heads >> laneId) & 1ull) || g < lo || g >= hi) return;
@@ -1420,8 +1428,11 @@ __device__ __forceinline__ bool DirectPostRows(
     // Every wave's ring stores drained before thread 0 rings the doorbell.
     ::mori::cco::ccoSdmaPublishStores();
     __syncthreads();
-    if (threadIdx.x == 0)
-      h.submitPacket(base, base + (joined ? rowsBytes + tailBytes : rangeBytes(hi - lo)));
+    if (threadIdx.x == 0) {
+      ::mori::cco::ccoSdmaPoster p{
+          h, base, base + (joined ? rowsBytes + tailBytes : rangeBytes(hi - lo)), seen};
+      p.publish();
+    }
   };
   const int total = runStart[nb];
   if (total <= chunkRuns) {
@@ -1551,14 +1562,15 @@ __device__ __forceinline__ bool ReservePostRows(const EpDispatchCombineArgs& arg
     };
     return parts > 1 ? post(std::true_type{}) : post(std::false_type{});
   } else {
-    auto late = [&](bool resolve) -> uint64_t {
+    // shared: some part or the tail reads the place word.
+    auto late = [&](bool resolve, bool shared = true) -> uint64_t {
       if (!resolve) {
         reserve();
         return 0;
       }
       if (part == 0) {
         const uint32_t base = want ? pending : 0u;  // waits for the fetch_add here
-        publish(base, want);
+        if (shared) publish(base, want);
         return base;
       }
       return ReserveAwait(tagWord(), placeWord(), tag()) >> 32;
@@ -3097,12 +3109,12 @@ struct SegField {
 };
 
 // SegPostSegmentInline's packets at `at` when every field fits one COPY (`copies`: the lanes with
-// bytes): the field copies, then the mode word and the count. Warp-collective.
+// bytes): the field copies (this lane's `dst` as mapped here, `src` local), then the mode word and
+// the count. Warp-collective.
 __device__ __forceinline__ void SegPlaceInline(uint32_t* ring, uint64_t at,
-                                               unsigned long long copies, int peer,
-                                               ::mori::cco::ccoWindow_t win, size_t dstOffset,
-                                               size_t srcOffset, size_t bytes, void* modeDst,
-                                               uint64_t mode, void* countDst, uint64_t count) {
+                                               unsigned long long copies, void* dst, void* src,
+                                               size_t bytes, void* modeDst, uint64_t mode,
+                                               void* countDst, uint64_t count) {
   const int lane = threadIdx.x & (warpSize - 1);
   const uint64_t copyBytes =
       static_cast<uint64_t>(__popcll(copies)) * ::mori::cco::CCO_SDMA_COPY_BYTES;
@@ -3111,12 +3123,18 @@ __device__ __forceinline__ void SegPlaceInline(uint32_t* ring, uint64_t at,
         ring,
         at + static_cast<uint64_t>(__popcll(copies & ((1ull << lane) - 1ull))) *
                  ::mori::cco::CCO_SDMA_COPY_BYTES,
-        ::mori::cco::ccoGetLsaPeerPtr(win, peer, dstOffset),
-        ::mori::cco::ccoGetLocalPtr(win, srcOffset), bytes);
+        dst, src, bytes);
   if (lane == 0) {
     PlaceInlineWord(ring, at + copyBytes, modeDst, mode);
     PlaceInlineTrigger(ring, at + copyBytes + kInlineWordBytes, countDst, count);
   }
+}
+
+// A joined tail's bases (the window as mapped for the peer and here) and the round's flag, which
+// the wave that places it loads at the unit's start.
+__device__ __forceinline__ uint64_t* TailPrepSlots() {
+  __shared__ uint64_t t[3];
+  return t;
 }
 
 // SegPostSegment for MORI_ASYNCLL_INLINE_COUNT: lanes < kSegFields carry the field blocks, then
@@ -3147,8 +3165,9 @@ __device__ __forceinline__ void SegPostSegmentInline(const ::mori::cco::ccoDevCo
   uint64_t base = 0;
   if (lane == 0) base = ::mori::cco::ccoSdma::reserve(qh, total);
   base = __shfl(static_cast<unsigned long long>(base), 0);
-  SegPlaceInline(ring, base, copies, peer, win, dstOffset, srcOffset, bytes, modeDst, mode,
-                 countDst, count);
+  SegPlaceInline(ring, base, copies, ::mori::cco::ccoGetLsaPeerPtr(win, peer, dstOffset),
+                 ::mori::cco::ccoGetLocalPtr(win, srcOffset), bytes, modeDst, mode, countDst,
+                 count);
   ::mori::cco::ccoSdmaPublishStores();  // every placer, as ccoSdmaPutThread's SameQueue batch
   __builtin_amdgcn_wave_barrier();
   if (lane == 0) ::mori::cco::ccoSdma::publish(qh, base, base + total);
@@ -3261,6 +3280,9 @@ __device__ void EpDispatchAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args
   constexpr bool kInline =
       asyncll::Direct<kConfig> && MORI_ASYNCLL_FUSE_META && asyncll::InlineCount<kConfig>;
   constexpr bool kReserve = asyncll::CompactReserve<kConfig>;
+  // DirectPostRows places one part's tail in its rows' reservation.
+  constexpr bool kJoinTail =
+      kInline && MORI_ASYNCLL_BATCH_POST && ::mori::cco::CCO_SDMA_COPY_TAIL == 0;
 
   // Direct sources: blockNum / npes blocks share each peer's rows (the send ceiling sets the
   // grid); the one that reserves last posts the peer's tail. Otherwise one block per peer.
@@ -3270,6 +3292,30 @@ __device__ void EpDispatchAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args
     const int destPe = unit % npes;
     const int part = unit / npes;
     const int raw = core::AtomicLoadRelaxed(args.destPeTokenCounter + destPe);
+    // The window as mapped here and for the peer (ccoGetLocalPtr / ccoGetLsaPeerPtr's fields, by a
+    // global load), loaded beside the counter.
+    [[maybe_unused]] uint8_t* localBase = nullptr;
+    [[maybe_unused]] uint8_t* peerBase = nullptr;
+    if constexpr (kJoinTail) {
+      const ::mori::cco::ccoWindowDevice* const w =
+          ::mori::cco::impl::global(EpInterNodeWindow(args.reg(args.offDispatchInp)));
+      char* const winBase = w->winBase;
+      const uint32_t stride4G = w->stride4G;
+      const int lsaRank = w->lsaRank;
+      __builtin_amdgcn_sched_barrier(0);  // the loads above out before any use below
+      const uint64_t rankStride = static_cast<uint64_t>(stride4G) << 32;
+      localBase = asyncll::WaveUniform(reinterpret_cast<uint8_t*>(winBase) +
+                                       static_cast<uint64_t>(lsaRank) * rankStride);
+      peerBase = asyncll::WaveUniform(reinterpret_cast<uint8_t*>(winBase) +
+                                      static_cast<uint64_t>(destPe - args.lsaBase) * rankStride);
+      // The last wave places a joined tail: from LDS, so placing it only stores.
+      if (threadIdx.x == blockDim.x - warpSize) {
+        uint64_t* const prep = asyncll::TailPrepSlots();
+        prep[0] = reinterpret_cast<uint64_t>(peerBase);
+        prep[1] = reinterpret_cast<uint64_t>(localBase);
+        prep[2] = args.crossDeviceBarrierFlag[0];
+      }
+    }
     // Compact reserve: every row this rank has for the peer, until ReservePostRows reserves them.
     size_t tokenNum = kReserve ? static_cast<size_t>(asyncll::SendTokenCount(config, raw))
                                : static_cast<size_t>(min(raw, stride));
@@ -3277,32 +3323,30 @@ __device__ void EpDispatchAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args
     bool postTail = true;
     // Field block f of the peer's tail (f < kSegFields; see SegPostSegment for the lanes), from
     // the staging to the peer's landing, or with compact reserve to its packed output at tailBase.
+    // Selects, not a lane-indexed local array (that lives in scratch).
     auto fieldOf = [&](int f, uint64_t tailBase) {
-      const size_t fieldOffsets[asyncll::kSegFields] = {layout.hidden, layout.index, layout.weight,
-                                                        layout.scale, layout.srcTok};
-      const size_t fieldRowBytes[asyncll::kSegFields] = {hiddenBytes, indexBytes, weightBytes,
-                                                         scaleBytes, srcTokenIdBytes};
-      const size_t field = fieldOffsets[f];
-      const size_t fieldBytes = fieldRowBytes[f];
+      auto pick = [&](size_t a0, size_t a1, size_t a2, size_t a3, size_t a4) -> size_t {
+        return f == 0 ? a0 : f == 1 ? a1 : f == 2 ? a2 : f == 3 ? a3 : a4;
+      };
+      const size_t field =
+          pick(layout.hidden, layout.index, layout.weight, layout.scale, layout.srcTok);
+      const size_t fieldBytes =
+          pick(hiddenBytes, indexBytes, weightBytes, scaleBytes, srcTokenIdBytes);
       asyncll::SegField r;
       r.dst = EpInterNodeOffset(args.reg(args.offDispatchInp),
                                 field + static_cast<size_t>(myPe) * stride * fieldBytes);
       if constexpr (kReserve) {
         // The fields' rows of the packed output (hidden and scales went with the runs above).
-        const uint64_t outOffsets[asyncll::kSegFields] = {
-            args.offDispatchOut, args.offOutIndices, args.offDispatchOutWeights, args.offOutScales,
-            args.offDispTokIdToSrcTokId};
-        r.dst = EpInterNodeOffset(args.reg(outOffsets[f]), tailBase * fieldBytes);
+        r.dst = EpInterNodeOffset(
+            args.reg(pick(args.offDispatchOut, args.offOutIndices, args.offDispatchOutWeights,
+                          args.offOutScales, args.offDispTokIdToSrcTokId)),
+            tailBase * fieldBytes);
       }
       // The peers' rows sit in the staging layout (no hidden block under direct sources).
       size_t stagingField = field;
       if constexpr (asyncll::Direct<kConfig>) {
-        const asyncll::SegLayout stagingLayout =
-            asyncll::SegStagingLayoutOf<kConfig>(config, hiddenBytes);
-        const size_t stagingOffsets[asyncll::kSegFields] = {
-            stagingLayout.hidden, stagingLayout.index, stagingLayout.weight, stagingLayout.scale,
-            stagingLayout.srcTok};
-        stagingField = stagingOffsets[f];
+        const asyncll::SegLayout sl = asyncll::SegStagingLayoutOf<kConfig>(config, hiddenBytes);
+        stagingField = pick(sl.hidden, sl.index, sl.weight, sl.scale, sl.srcTok);
       }
       r.src = EpInterNodeOffset(args.reg(args.offStaging),
                                 stagingField + static_cast<size_t>(destPe) *
@@ -3315,10 +3359,12 @@ __device__ void EpDispatchAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args
       r.bytes = (posted || noWeights) ? 0 : tokenNum * fieldBytes;
       return r;
     };
+    auto modeOfFlag = [&](uint64_t flag, uint64_t tailBase) {
+      return kReserve ? asyncll::ReserveModeWord(flag, static_cast<uint32_t>(tailBase))
+                      : asyncll::SegModeWord(flag, stride);
+    };
     auto modeOf = [&](uint64_t tailBase) {
-      return kReserve ? asyncll::ReserveModeWord(args.crossDeviceBarrierFlag[0],
-                                                 static_cast<uint32_t>(tailBase))
-                      : asyncll::SegModeWord(args.crossDeviceBarrierFlag[0], stride);
+      return modeOfFlag(args.crossDeviceBarrierFlag[0], tailBase);
     };
     // The inline tail, for DirectPostRows to post with one part's rows; own rows' is the count
     // alone, on the loopback queue.
@@ -3334,10 +3380,13 @@ __device__ void EpDispatchAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args
       return copies * ::mori::cco::CCO_SDMA_COPY_BYTES + asyncll::kInlineWordBytes +
              asyncll::kInlineTriggerBytes;
     };
+    // The last wave, from the bases and flag it kept at the start.
     auto tailPlace = [&](uint32_t* ring, uint64_t at, uint64_t tailBase) {
-      const int peer = destPe - args.lsaBase;
-      void* const countDst = asyncll::RegionPeerPtr(args.reg(args.offRecvTokenNum), peer,
-                                                    asyncll::RecvCountSlot(myPe));
+      const uint64_t* const prep = asyncll::TailPrepSlots();
+      uint8_t* const peerAt = reinterpret_cast<uint8_t*>(prep[0]);
+      uint8_t* const localAt = reinterpret_cast<uint8_t*>(prep[1]);
+      void* const countDst =
+          peerAt + EpInterNodeOffset(args.reg(args.offRecvTokenNum), asyncll::RecvCountSlot(myPe));
       if (countOnly) {
         if (laneId == 0)
           asyncll::PlaceInlineTrigger(ring, at, countDst, static_cast<uint64_t>(tokenNum) + 1);
@@ -3346,15 +3395,14 @@ __device__ void EpDispatchAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args
       const asyncll::SegField fl =
           laneId < asyncll::kSegFields ? fieldOf(laneId, tailBase) : asyncll::SegField{};
       asyncll::SegPlaceInline(
-          ring, at, __ballot(laneId < asyncll::kSegFields && fl.bytes != 0), peer,
-          EpInterNodeWindow(args.reg(args.offDispatchInp)), fl.dst, fl.src, fl.bytes,
-          asyncll::RegionPeerPtr(args.reg(args.offSendCount), peer,
-                                 asyncll::SegStrideSlot(config, myPe)),
-          modeOf(tailBase), countDst, static_cast<uint64_t>(tokenNum) + 1);
+          ring, at, __ballot(laneId < asyncll::kSegFields && fl.bytes != 0), peerAt + fl.dst,
+          localAt + fl.src, fl.bytes,
+          peerAt +
+              EpInterNodeOffset(args.reg(args.offSendCount), asyncll::SegStrideSlot(config, myPe)),
+          modeOfFlag(prep[2], tailBase), countDst, static_cast<uint64_t>(tokenNum) + 1);
     };
     auto rowsTail = [&](auto split) {
-      if constexpr (kInline && MORI_ASYNCLL_BATCH_POST && ::mori::cco::CCO_SDMA_COPY_TAIL == 0 &&
-                    !decltype(split)::value)
+      if constexpr (kJoinTail && !decltype(split)::value)
         return asyncll::RowsTail<decltype(tailBytes), decltype(tailPlace)>{tailBytes, tailPlace};
       else
         return asyncll::NoTail{};
