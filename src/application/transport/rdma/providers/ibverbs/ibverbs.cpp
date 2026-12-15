@@ -130,6 +130,11 @@ IBVerbsDeviceContext::IBVerbsDeviceContext(RdmaDevice* rdma_device, ibv_pd* inPd
 IBVerbsDeviceContext::~IBVerbsDeviceContext() {
   std::lock_guard<std::mutex> lock(poolMu);
   for (auto& it : qpPool) ibv_destroy_qp(it.second);
+  // Of the QPs destroyed just above; DestroyRdmaEndpointNoThrow frees the others'.
+  for (auto& it : atomicIbufs) {
+    ibv_dereg_mr(it.second.second);
+    free(it.second.first);
+  }
   for (auto& it : cqPool) ibv_destroy_cq(it.second);
   for (auto* compCh : compChPool) {
     if (compCh) ibv_destroy_comp_channel(compCh);

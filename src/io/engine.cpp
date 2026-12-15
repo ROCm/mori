@@ -514,16 +514,31 @@ bool SameProcess(const EngineDesc& a, const EngineDesc& b) {
 
 }  // namespace
 
-std::shared_ptr<std::mutex> IOEngine::RegistrationLock(const EngineKey& key) {
-  std::lock_guard<std::mutex> lock(remoteEnginesMu_);
-  std::shared_ptr<std::mutex>& mu = registrationMu_[key];
-  if (!mu) mu = std::make_shared<std::mutex>();
-  return mu;
+IOEngine::RegistrationGuard::RegistrationGuard(IOEngine* engine, const EngineKey& key)
+    : engine_(engine), key_(key) {
+  {
+    std::lock_guard<std::mutex> lock(engine_->remoteEnginesMu_);
+    std::shared_ptr<std::mutex>& mu = engine_->registrationMu_[key_];
+    if (!mu) mu = std::make_shared<std::mutex>();
+    mu_ = mu;
+  }
+  mu_->lock();
+}
+
+IOEngine::RegistrationGuard::~RegistrationGuard() {
+  mu_->unlock();
+  // Guards take and give up their copy under remoteEnginesMu_, so a count of one here means
+  // the map holds the only one: no thread holds the key's lock or waits for it.
+  std::lock_guard<std::mutex> lock(engine_->remoteEnginesMu_);
+  mu_.reset();
+  auto it = engine_->registrationMu_.find(key_);
+  if (it != engine_->registrationMu_.end() && it->second.use_count() == 1) {
+    engine_->registrationMu_.erase(it);
+  }
 }
 
 void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
-  std::shared_ptr<std::mutex> keyMu = RegistrationLock(remote.key);
-  std::lock_guard<std::mutex> keyGuard(*keyMu);
+  RegistrationGuard keyGuard(this, remote.key);
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   std::optional<EngineDesc> replaced;
   {
@@ -558,8 +573,7 @@ void IOEngine::RegisterRemoteEngine(const EngineDesc& remote) {
 }
 
 void IOEngine::DeregisterRemoteEngine(const EngineDesc& remote) {
-  std::shared_ptr<std::mutex> keyMu = RegistrationLock(remote.key);
-  std::lock_guard<std::mutex> keyGuard(*keyMu);
+  RegistrationGuard keyGuard(this, remote.key);
   std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu_);

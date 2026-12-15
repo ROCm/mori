@@ -1487,9 +1487,13 @@ void ControlPlaneServer::RegisterRemoteEngine(const EngineDesc& rdesc) {
   engines[rdesc.key] = rdesc;
 }
 
-void ControlPlaneServer::DeregisterRemoteEngine(const EngineDesc& rdesc) {
+std::optional<EngineDesc> ControlPlaneServer::DeregisterRemoteEngine(const EngineDesc& rdesc) {
   std::lock_guard<std::mutex> lock(mu);
-  engines.erase(rdesc.key);
+  auto it = engines.find(rdesc.key);
+  if (it == engines.end()) return std::nullopt;
+  EngineDesc registered = std::move(it->second);
+  engines.erase(it);
+  return registered;
 }
 
 std::optional<int> ControlPlaneServer::TryGetRemoteEnginePort(const EngineKey& ekey) const {
@@ -2204,8 +2208,12 @@ void RdmaBackend::RegisterRemoteEngine(const EngineDesc& rdesc) {
 
 void RdmaBackend::DeregisterRemoteEngine(const EngineDesc& rdesc) {
   const EngineKey& ekey = rdesc.key;
-  // Unregistered first, so no new connection to it starts.
-  server->DeregisterRemoteEngine(rdesc);
+  // Unregistered first, so no new connection to it starts. The notice below goes to the
+  // address the engine was registered with: the caller's description may be one taken
+  // before the engine bound its port.
+  const std::optional<EngineDesc> registered = server->DeregisterRemoteEngine(rdesc);
+  const EngineDesc& notified =
+      registered.has_value() && registered->port != 0 ? *registered : rdesc;
   {
     std::lock_guard<std::mutex> lock(registeredKeysMu_);
     registeredKeys_.erase(ekey);
@@ -2242,7 +2250,7 @@ void RdmaBackend::DeregisterRemoteEngine(const EngineDesc& rdesc) {
             "can still write through them",
             ekey, cut.endpointsFailed);
       }
-      UnfenceLocked(ekey, &rdesc);
+      UnfenceLocked(ekey, &notified);
     }
   }
   // Its queued failures are about connections that are gone. A caller that reconnects on a

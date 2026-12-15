@@ -186,7 +186,20 @@ class IOEngine {
   bool SupportsXgmiBackendByP2P() const;
   void EnsureXgmiBackendCreatedIfSupported();
   void CaptureBackendDesc(BackendType type);
-  std::shared_ptr<std::mutex> RegistrationLock(const EngineKey& key);
+  // Holds a key's registration lock, and drops the key's entry when it lets go of it and
+  // no other thread holds or waits for it.
+  class RegistrationGuard {
+   public:
+    RegistrationGuard(IOEngine* engine, const EngineKey& key);
+    ~RegistrationGuard();
+    RegistrationGuard(const RegistrationGuard&) = delete;
+    RegistrationGuard& operator=(const RegistrationGuard&) = delete;
+
+   private:
+    IOEngine* engine_;
+    EngineKey key_;
+    std::shared_ptr<std::mutex> mu_;
+  };
   // DeregisterRemoteEngine with the key's registration lock and backendsMu_ held.
   void DeregisterRemoteEngineLocked(const EngineDesc& remote);
   void InvalidateRouteCache();
@@ -203,13 +216,15 @@ class IOEngine {
   std::unordered_map<MemoryUniqueId, MemoryDesc> memPool;
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
   // Exclusive where `backends` changes, shared by RegisterRemoteEngine and
-  // DeregisterRemoteEngine, which run without the GIL and can take seconds.
+  // DeregisterRemoteEngine, which run without the GIL and can take seconds. The transfer,
+  // session, memory and fence calls read `backends` without it, as they did before it
+  // existed: a backend must not be created or removed while they run.
   std::shared_mutex backendsMu_;
   // The engines registered, to tell a key registered again for another process.
   std::mutex remoteEnginesMu_;
   std::unordered_map<EngineKey, EngineDesc> remoteEngines_;
-  // One per key, held through a registration or deregistration of it; taken before
-  // backendsMu_. Under remoteEnginesMu_.
+  // One per key with a registration or deregistration under way, held through it; taken
+  // before backendsMu_. Under remoteEnginesMu_.
   std::unordered_map<EngineKey, std::shared_ptr<std::mutex>> registrationMu_;
   mutable std::shared_mutex routeCacheMu;
   std::unordered_map<RouteCacheKey, BackendType, RouteCacheKeyHash> routeCache;

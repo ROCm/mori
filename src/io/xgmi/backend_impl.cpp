@@ -865,7 +865,6 @@ void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
   std::lock_guard<std::mutex> lifecycle(peerLifecycleMu_);
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
   remoteEngines[desc.key] = desc;
-  deregisteredPeers_.erase(desc.key);
   // Once seen on this node, always: re-registering the key from another node does not
   // revoke a mapping the earlier incarnation may still hold.
   bool& onThisNode = peerOnThisNodeSeen_[desc.key];
@@ -878,9 +877,10 @@ void XgmiBackend::RegisterRemoteEngine(const EngineDesc& desc) {
 std::shared_ptr<XgmiPeerState> XgmiBackend::PeerStateFor(const EngineKey& engineKey) {
   if (engineKey == myEngKey) return nullptr;
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
-  // Deregistered and not registered again: a transfer that chose this backend before the
-  // deregistration gets a dead state, not a new one that would map the old engine's memory.
-  if (deregisteredPeers_.count(engineKey) != 0) {
+  // Not registered, e.g. deregistered and not registered again: a transfer that chose this
+  // backend before the deregistration gets a dead state, not a new one that would map the
+  // old engine's memory. CanHandle offers this backend only for registered engines.
+  if (remoteEngines.count(engineKey) == 0) {
     auto dead = std::make_shared<XgmiPeerState>();
     dead->deregistered = true;
     return dead;
@@ -891,8 +891,9 @@ std::shared_ptr<XgmiPeerState> XgmiBackend::PeerStateFor(const EngineKey& engine
 }
 
 bool XgmiBackend::IsDeregistered(const EngineKey& engineKey) const {
+  if (engineKey == myEngKey) return false;
   std::lock_guard<std::mutex> lock(remoteEnginesMu);
-  return deregisteredPeers_.count(engineKey) != 0;
+  return remoteEngines.count(engineKey) == 0;
 }
 
 void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
@@ -902,7 +903,6 @@ void XgmiBackend::DeregisterRemoteEngine(const EngineDesc& desc) {
   {
     std::lock_guard<std::mutex> lock(remoteEnginesMu);
     remoteEngines.erase(ekey);
-    deregisteredPeers_.insert(ekey);
     auto it = peerStates_.find(ekey);
     if (it != peerStates_.end()) {
       state = std::move(it->second);

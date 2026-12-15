@@ -215,8 +215,6 @@ class XgmiBackend : public Backend {
 
   std::unordered_map<EngineKey, EngineDesc> remoteEngines;
   std::unordered_map<EngineKey, std::shared_ptr<XgmiPeerState>> peerStates_;  // remoteEnginesMu
-  // Keys deregistered and not registered again; one entry per such key, kept for good.
-  std::unordered_set<EngineKey> deregisteredPeers_;  // remoteEnginesMu
   mutable std::mutex remoteEnginesMu;
   // Held through a deregistration and a registration: the key is not registered again, so
   // no new mapping of its memory is opened, while the old ones are being closed.

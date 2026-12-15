@@ -1969,6 +1969,17 @@ void CaseRdmaReleaseWaitsOutAnAsyncEvent() {
     }
   } clearOnExit;
 
+  // The initiator's monitor holds the event between acknowledging and reporting it. Set
+  // before the backends start their monitor threads, which read the hook unsynchronized.
+  std::promise<void> acked;
+  std::atomic<bool> fired{false}, reported{false};
+  RdmaAsyncEventMonitor::testEventAcked = [&] {
+    if (fired.exchange(true)) return;
+    acked.set_value();
+    std::this_thread::sleep_for(kHold);
+    reported.store(true);
+  };
+
   DirectRdmaBackend a = MakeDirectRdmaBackend("async_initiator");
   DirectRdmaBackend b = MakeDirectRdmaBackend("async_target");
   a.backend->RegisterRemoteEngine(b.desc);
@@ -1978,15 +1989,6 @@ void CaseRdmaReleaseWaitsOutAnAsyncEvent() {
   MemoryDesc dstDesc = RegisterOnBackend(b, dst, kSize);
   std::unique_ptr<BackendSession> sess(a.backend->CreateSession(srcDesc, dstDesc));
 
-  // The initiator's monitor holds the event between acknowledging and reporting it.
-  std::promise<void> acked;
-  std::atomic<bool> fired{false}, reported{false};
-  RdmaAsyncEventMonitor::testEventAcked = [&] {
-    if (fired.exchange(true)) return;
-    acked.set_value();
-    std::this_thread::sleep_for(kHold);
-    reported.store(true);
-  };
   FaultInjector::Instance().Arm(ParseFaultRule("async_event:value=cq_err:op=write:count=1"));
   TransferStatus status;
   sess->Write(0, 0, kSize, &status, 1);

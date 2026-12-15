@@ -355,7 +355,8 @@ class ControlPlaneServer {
 
   // Remote engine meta management
   void RegisterRemoteEngine(const EngineDesc&);
-  void DeregisterRemoteEngine(const EngineDesc&);
+  // Returns the description the key was registered with, if it was.
+  std::optional<EngineDesc> DeregisterRemoteEngine(const EngineDesc&);
   std::optional<int> TryGetRemoteEnginePort(const EngineKey&) const;
 
   // Endpoint management
