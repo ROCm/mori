@@ -29,9 +29,12 @@ import triton.language as tl
 
 
 def device_pointer(snapshot):
+    # Use the HIP runtime that owns the pinned allocation. ROCm wheels
+    # may expose only its versioned path, without a libamdhip64.so alias.
+    from mori.jit.hip_driver import _get_hip_lib
+
     ptr = ctypes.c_void_p()
-    hip = ctypes.CDLL("libamdhip64.so")
-    status = hip.hipHostGetDevicePointer(
+    status = _get_hip_lib().hipHostGetDevicePointer(
         ctypes.byref(ptr), ctypes.c_void_p(snapshot.data_ptr()), 0
     )
     if status or not ptr.value:
