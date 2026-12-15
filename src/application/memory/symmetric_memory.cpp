@@ -52,8 +52,20 @@ SymmMemManager::SymmMemManager(BootstrapNetwork& bootNet, Context& context)
     : bootNet(bootNet), context(context) {}
 
 SymmMemManager::~SymmMemManager() {
+  // Objects still live at finalize go the way their free path would.
   while (!memObjPool.empty()) {
-    DeregisterSymmMemObj(memObjPool.begin()->first);
+    void* ptr = memObjPool.begin()->first;
+    auto kind = objKinds.find(ptr);
+    switch (kind == objKinds.end() ? ObjKind::Own : kind->second) {
+      case ObjKind::StaticHeapSubRegion:
+        DeregisterStaticHeapSubRegion(ptr);
+        break;
+      case ObjKind::VMM:
+        VMMDeregisterSymmMemObj(ptr);
+        break;
+      default:
+        DeregisterSymmMemObj(ptr);
+    }
   }
 }
 
@@ -357,6 +369,7 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
   SymmMemObjPtr result{cpuMemObj, gpuMemObj};
   if (!heap_begin) {
     memObjPool.insert({localPtr, result});
+    objKinds[localPtr] = ObjKind::Own;
     return memObjPool.at(localPtr);
   } else {
     return result;
@@ -365,11 +378,22 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
 
 void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
   if (memObjPool.find(localPtr) == memObjPool.end()) return;
+  ReleaseSymmMemObj(localPtr, memObjPool.at(localPtr));
+  memObjPool.erase(localPtr);
+  objKinds.erase(localPtr);
+}
 
+void SymmMemManager::DeregisterHeapObj(SymmMemObjPtr heapObj) {
+  if (!heapObj.IsValid()) return;
+  ReleaseSymmMemObj(heapObj.cpu->localPtr, heapObj);
+}
+
+// Undoes RegisterSymmMemObj for one object: RDMA registration, IPC mappings, SDMA resources and
+// metadata. The memory itself stays with its owner.
+void SymmMemManager::ReleaseSymmMemObj(void* localPtr, SymmMemObjPtr memObjPtr) {
   RdmaDeviceContext* rdmaDeviceContext = context.GetRdmaDeviceContext();
   if (rdmaDeviceContext) rdmaDeviceContext->DeregisterRdmaMemoryRegion(localPtr);
 
-  SymmMemObjPtr memObjPtr = memObjPool.at(localPtr);
   SymmMemObj gpuMemObjHost{};
   bool haveGpuMemObjHost = false;
   hipError_t copyErr =
@@ -406,6 +430,7 @@ void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
       if (closeErr != hipSuccess) {
         MORI_APP_WARN("hipIpcCloseMemHandle failed for peer {} ptr {:p}: {}", i, peerPtr,
                       hipGetErrorString(closeErr));
+        (void)hipGetLastError();  // tolerated: do not hand it to the caller's next HIP call
       } else {
         memObjPtr.cpu->p2pPeerPtrs[i] = 0;
       }
@@ -424,6 +449,7 @@ void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
         if (closeErr != hipSuccess) {
           MORI_APP_WARN("hipIpcCloseMemHandle failed for SDMA signal peer {}: {}", i,
                         hipGetErrorString(closeErr));
+          (void)hipGetLastError();
         }
       }
     }
@@ -447,8 +473,6 @@ void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
     freeGpuMetadata(gpuMemObjHost.peerRkeys, "peerRkeys");
   }
   freeGpuMetadata(memObjPtr.gpu, "SymmMemObj");
-
-  memObjPool.erase(localPtr);
 }
 
 SymmMemObjPtr SymmMemManager::RegisterStaticHeapSubRegion(void* localPtr, size_t size,
@@ -519,6 +543,7 @@ SymmMemObjPtr SymmMemManager::RegisterStaticHeapSubRegion(void* localPtr, size_t
   }
 
   memObjPool.insert({localPtr, SymmMemObjPtr{cpuMemObj, gpuMemObj}});
+  objKinds[localPtr] = ObjKind::StaticHeapSubRegion;
   return memObjPool.at(localPtr);
 }
 
@@ -539,6 +564,7 @@ void SymmMemManager::DeregisterStaticHeapSubRegion(void* localPtr) {
   HIP_RUNTIME_CHECK(hipFree(memObjPtr.gpu));
 
   memObjPool.erase(localPtr);
+  objKinds.erase(localPtr);
 }
 
 void SymmMemManager::VMMDeregisterSymmMemObj(void* localPtr) {
@@ -560,6 +586,7 @@ void SymmMemManager::VMMDeregisterSymmMemObj(void* localPtr) {
   HIP_RUNTIME_CHECK(hipFree(memObjPtr.gpu));
 
   memObjPool.erase(localPtr);
+  objKinds.erase(localPtr);
 }
 
 SymmMemObjPtr SymmMemManager::Get(void* localPtr) const {
@@ -1840,6 +1867,7 @@ SymmMemObjPtr SymmMemManager::VMMRegisterSymmMemObj(void* localPtr, size_t size,
   gpuMemObj->peerRkeys = nullptr;  // Not used for VMM allocations
 
   memObjPool.insert({localPtr, SymmMemObjPtr{cpuMemObj, gpuMemObj}});
+  objKinds[localPtr] = ObjKind::VMM;
   MORI_APP_TRACE("VMMRegister: rank={} done addr={:p} size={}", rank, localPtr, size);
   return memObjPool.at(localPtr);
 }

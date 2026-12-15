@@ -63,6 +63,8 @@ class SymmMemManager {
   SymmMemObjPtr RegisterSymmMemObj(void* localPtr, size_t size, bool heap_begin = false,
                                    bool rdmaRegister = true);
   void DeregisterSymmMemObj(void* localPtr);
+  // The static heap is registered outside the pool (heap_begin): release it like a pool object.
+  void DeregisterHeapObj(SymmMemObjPtr heapObj);
 
   // Static Heap Operations
   SymmMemObjPtr RegisterStaticHeapSubRegion(void* localPtr, size_t size, SymmMemObjPtr* heapObj);
@@ -104,6 +106,11 @@ class SymmMemManager {
   BootstrapNetwork& bootNet;
   Context& context;
   std::unordered_map<void*, SymmMemObjPtr> memObjPool;
+  // How each pool object was registered; the destructor releases it the same way its free path
+  // does. Heap sub-regions own no IPC mappings, RDMA registrations or SDMA resources.
+  enum class ObjKind { Own, StaticHeapSubRegion, VMM };
+  std::unordered_map<void*, ObjKind> objKinds;
+  void ReleaseSymmMemObj(void* localPtr, SymmMemObjPtr memObjPtr);
 
   // VMM Heap State
   struct VMMChunkInfo {

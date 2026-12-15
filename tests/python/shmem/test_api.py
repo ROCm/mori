@@ -190,6 +190,48 @@ def _test_uniqueid_init(rank, world_size, port):
                 shutil.rmtree(uid_dir, ignore_errors=True)
 
 
+def _hip_last_error():
+    """hipGetLastError() of the HIP runtime this process loaded (not a second copy)."""
+    import ctypes
+
+    with open("/proc/self/maps") as f:
+        path = next(ln.split()[-1] for ln in f if "libamdhip64.so" in ln)
+    hip = ctypes.CDLL(path)
+    hip.hipGetErrorName.restype = ctypes.c_char_p
+    return hip.hipGetErrorName(hip.hipGetLastError()).decode()
+
+
+def _test_finalize_with_live_allocations(rank, world_size, port, mode, sdma):
+    """shmem_finalize with allocations still live: no error is left pending for the caller's
+    next HIP call, and a second init/finalize cycle starts from the same free memory."""
+    import os
+
+    os.environ["MORI_SHMEM_MODE"] = mode
+    os.environ["MORI_ENABLE_SDMA"] = "1" if sdma else "0"
+    with TorchDistContext(rank=rank, world_size=world_size, master_port=port):
+        free = []
+        for _ in range(2):
+            shmem.shmem_torch_process_group_init("default")
+            live = [shmem.shmem_malloc(16 << 10) for _ in range(4)]
+            assert all(live), "shmem_malloc returned NULL"
+            shmem.shmem_free(shmem.shmem_malloc(16 << 10))
+            torch.cuda.synchronize()
+            assert _hip_last_error() == "hipSuccess"
+            shmem.shmem_finalize()
+            assert (
+                _hip_last_error() == "hipSuccess"
+            ), "shmem_finalize left a HIP error pending"
+            # The first kernel after finalize: torch checks the last error after the launch.
+            assert torch.ones(1024, device="cuda").sum().item() == 1024
+            torch.distributed.barrier()
+            torch.cuda.synchronize()
+            free.append(torch.cuda.mem_get_info()[0])
+        # Every rank closed its mappings of the peers' heaps, so no heap outlives its cycle.
+        assert abs(free[1] - free[0]) < (
+            256 << 20
+        ), f"free memory {free[0]} -> {free[1]}"
+
+
 @pytest.mark.parametrize("world_size", (2, 4, 8))
 def test_shmem_apis(world_size):
     """Test shmem APIs (init, malloc, barrier, stream barrier, buffer register)"""
@@ -207,6 +249,19 @@ def test_uniqueid_init(world_size):
     torch.multiprocessing.spawn(
         _test_uniqueid_init,
         args=(world_size, get_free_port()),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize("sdma", (False, True))
+@pytest.mark.parametrize("mode", ("static_heap", "vmm_heap"))
+@pytest.mark.parametrize("world_size", (2, 8))
+def test_finalize_with_live_allocations(world_size, mode, sdma):
+    """shmem_finalize releases allocations that are still live (issue #1169)"""
+    torch.multiprocessing.spawn(
+        _test_finalize_with_live_allocations,
+        args=(world_size, get_free_port(), mode, sdma),
         nprocs=world_size,
         join=True,
     )
