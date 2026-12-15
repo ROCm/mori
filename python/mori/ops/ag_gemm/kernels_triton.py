@@ -157,32 +157,26 @@ def _gemm_a8w8_kernel(
     pid_unified = tl.program_id(axis=0)
     if FUSE:
         # [cco] hooks 1-2: this call's epoch, and the poster (block 0).
-        epoch = cco.fusion_agg_epoch(win, RANK, EPOCH_OFF)
+        epoch = cco.fusion_agg_epoch(win=win, rank=RANK, epoch_off=EPOCH_OFF)
         cco.fusion_agg_post(
-            dev_comm,
-            win,
-            RANK,
-            WS,
-            epoch,
-            CHUNKS,
-            FLAG_OFF,
-            MAX_CHUNKS_,
-            QUEUES,
+            dc=dev_comm,
+            win=win,
+            rank=RANK,
+            ws=WS,
+            epoch=epoch,
+            chunks=CHUNKS,
+            flag_off=FLAG_OFF,
+            max_chunks=MAX_CHUNKS_,
+            queues=QUEUES,
             # the payload, as two segments: a band's rows, then its scales
-            ROWS_OFF,
-            0,
-            ROWS_OFF,
-            ROWS_CHUNK,
-            ROWS_CHUNK,
-            1,
-            0,
-            SCALES_OFF,
-            0,
-            SCALES_OFF,
-            SCALES_CHUNK,
-            SCALES_CHUNK,
-            1,
-            0,
+            s0_src=ROWS_OFF,
+            s0_dst=ROWS_OFF,
+            s0_chunk=ROWS_CHUNK,
+            s0_width=ROWS_CHUNK,
+            s1_src=SCALES_OFF,
+            s1_dst=SCALES_OFF,
+            s1_chunk=SCALES_CHUNK,
+            s1_width=SCALES_CHUNK,
         )
     if FUSE and not OWN_ORDER:
         # [cco] hook 3: the walk -- this rank's own rows first, then the bands
@@ -190,15 +184,17 @@ def _gemm_a8w8_kernel(
         # NUM_KSPLIT at 1).
         pid_k = pid_unified % NUM_KSPLIT
         pid_m = cco.fusion_agg_tile_m(
-            pid_unified,
-            LOCAL_TILES,
-            N_BLOCKS,
-            M_TILES_PER_CHUNK,
-            WS,
-            RANK,
-            M_TILES_LOCAL,
+            t=pid_unified,
+            local_tiles=LOCAL_TILES,
+            nb=N_BLOCKS,
+            mtpc=M_TILES_PER_CHUNK,
+            ws=WS,
+            rank=RANK,
+            mt_local=M_TILES_LOCAL,
         )
-        pid_n = cco.fusion_agg_tile_n(pid_unified, LOCAL_TILES, N_BLOCKS)
+        pid_n = cco.fusion_agg_tile_n(
+            t=pid_unified, local_tiles=LOCAL_TILES, nb=N_BLOCKS
+        )
     else:
         # remap so that XCDs get continous chunks of pids (of CHUNK_SIZE).
         pid_unified = remap_xcd(pid_unified, grid_mn * NUM_KSPLIT, NUM_XCDS=NUM_XCDS)
@@ -218,14 +214,14 @@ def _gemm_a8w8_kernel(
         # walk. Block-cooperative; a remote tile waits here for the band its
         # rows are in, before anything below reads A or its scale.
         cco.fusion_agg_wait_tile(
-            win,
-            RANK,
-            epoch,
-            pid_m,
-            M_TILES_LOCAL,
-            M_TILES_PER_CHUNK,
-            FLAG_OFF,
-            MAX_CHUNKS_,
+            win=win,
+            rank=RANK,
+            epoch=epoch,
+            block_m=pid_m,
+            mt_local=M_TILES_LOCAL,
+            mtpc=M_TILES_PER_CHUNK,
+            flag_off=FLAG_OFF,
+            max_chunks=MAX_CHUNKS_,
         )
 
     tl.assume(pid_m >= 0)

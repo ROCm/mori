@@ -176,14 +176,20 @@ def _gemm_a8w8_kernel(
     pid_unified = tl.program_id(axis=0)
     if FUSE and CREDIT:
         # [cco] hook 0: the recv-reuse credit; block 0 posts it to every peer.
-        cco.fusion_credit_begin(win, RANK, WS, CREDIT_OFF, FLAG_OFF)
+        cco.fusion_credit_begin(
+            win=win, rank=RANK, ws=WS, credit_off=CREDIT_OFF, flag_off=FLAG_OFF
+        )
     if FUSE and not OWN_ORDER:
         pid_k = pid_unified % NUM_KSPLIT  # [cco]
         # [cco] hook 1: the destination-rotated walk (a stripe of a
         # destination's shard, then the next destination), in place of the
         # kernel's own order (NUM_KSPLIT is 1).
-        pid_m = cco.fusion_a2a_tile_m(pid_unified, NBP, WS, RANK, N_STRIPE)
-        pid_n = cco.fusion_a2a_tile_n(pid_unified, NBP, WS, RANK, N_STRIPE)
+        pid_m = cco.fusion_a2a_tile_m(
+            linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
+        )
+        pid_n = cco.fusion_a2a_tile_n(
+            linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
+        )
     else:  # [cco] the kernel's own order, below
         # remap so that XCDs get continous chunks of pids (of CHUNK_SIZE).
         pid_unified = remap_xcd(pid_unified, grid_mn * NUM_KSPLIT, NUM_XCDS=NUM_XCDS)
@@ -293,32 +299,29 @@ def _gemm_a8w8_kernel(
             # (dest, chunk) over the chunk plan, then the chunk's put to dest,
             # behind dest's credit and submit lock.
             cco.fusion_a2a_tile_done(
-                dev_comm,
-                win,
-                pid_m,
-                pid_n,
-                RANK,
-                NBP,
-                CHUNKS,
-                PLAN0,
-                PLAN1,
-                PLAN2,
-                PLAN3,
-                ROW_TILE_BYTES,
-                RECV_OFF,
-                STAGING_OFF,
-                CAP_SLAB_BYTES,
-                COUNTER_OFF,
-                LOCK_OFF,
-                CREDIT_OFF,
-                FLAG_OFF,
-                QUEUES,
-                CREDIT,
-                EMIT_PUT,
-                CTR_ACQ_REL,
-                0,  # no timeline stamps
-                0,
-                0,
+                dc=dev_comm,
+                win=win,
+                block_m=pid_m,
+                block_n=pid_n,
+                rank=RANK,
+                nbp=NBP,
+                chunks=CHUNKS,
+                plan0=PLAN0,
+                plan1=PLAN1,
+                plan2=PLAN2,
+                plan3=PLAN3,
+                row_tile_bytes=ROW_TILE_BYTES,
+                recv_off=RECV_OFF,
+                staging_off=STAGING_OFF,
+                cap_slab_bytes=CAP_SLAB_BYTES,
+                counter_off=COUNTER_OFF,
+                lock_off=LOCK_OFF,
+                credit_off=CREDIT_OFF,
+                flag_off=FLAG_OFF,
+                queues=QUEUES,
+                credit=CREDIT,
+                emit_put=EMIT_PUT,
+                ctr_acq_rel=CTR_ACQ_REL,
             )
 
 
@@ -437,7 +440,9 @@ def _gemm_a8w8_blockscale_kernel(
     pid_unified = tl.program_id(axis=0)
     if FUSE and CREDIT:
         # [cco] hook 0: the recv-reuse credit; block 0 posts it to every peer.
-        cco.fusion_credit_begin(win, RANK, WS, CREDIT_OFF, FLAG_OFF)
+        cco.fusion_credit_begin(
+            win=win, rank=RANK, ws=WS, credit_off=CREDIT_OFF, flag_off=FLAG_OFF
+        )
     pid_k = pid_unified % NUM_KSPLIT
     pid = pid_unified // NUM_KSPLIT
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
@@ -447,8 +452,12 @@ def _gemm_a8w8_blockscale_kernel(
         # [cco] hook 1: the destination-rotated walk (a stripe of a
         # destination's shard, then the next destination), in place of the
         # kernel's own order (NUM_KSPLIT is 1).
-        pid_m = cco.fusion_a2a_tile_m(pid_unified, NBP, WS, RANK, N_STRIPE)
-        pid_n = cco.fusion_a2a_tile_n(pid_unified, NBP, WS, RANK, N_STRIPE)
+        pid_m = cco.fusion_a2a_tile_m(
+            linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
+        )
+        pid_n = cco.fusion_a2a_tile_n(
+            linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
+        )
     elif NUM_KSPLIT == 1:  # [cco] was: if
         pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M=GROUP_SIZE_M)
     else:
@@ -559,32 +568,29 @@ def _gemm_a8w8_blockscale_kernel(
             # (dest, chunk) over the chunk plan, then the chunk's put to dest,
             # behind dest's credit and submit lock.
             cco.fusion_a2a_tile_done(
-                dev_comm,
-                win,
-                pid_m,
-                pid_n,
-                RANK,
-                NBP,
-                CHUNKS,
-                PLAN0,
-                PLAN1,
-                PLAN2,
-                PLAN3,
-                ROW_TILE_BYTES,
-                RECV_OFF,
-                STAGING_OFF,
-                CAP_SLAB_BYTES,
-                COUNTER_OFF,
-                LOCK_OFF,
-                CREDIT_OFF,
-                FLAG_OFF,
-                QUEUES,
-                CREDIT,
-                EMIT_PUT,
-                CTR_ACQ_REL,
-                0,  # no timeline stamps
-                0,
-                0,
+                dc=dev_comm,
+                win=win,
+                block_m=pid_m,
+                block_n=pid_n,
+                rank=RANK,
+                nbp=NBP,
+                chunks=CHUNKS,
+                plan0=PLAN0,
+                plan1=PLAN1,
+                plan2=PLAN2,
+                plan3=PLAN3,
+                row_tile_bytes=ROW_TILE_BYTES,
+                recv_off=RECV_OFF,
+                staging_off=STAGING_OFF,
+                cap_slab_bytes=CAP_SLAB_BYTES,
+                counter_off=COUNTER_OFF,
+                lock_off=LOCK_OFF,
+                credit_off=CREDIT_OFF,
+                flag_off=FLAG_OFF,
+                queues=QUEUES,
+                credit=CREDIT,
+                emit_put=EMIT_PUT,
+                ctr_acq_rel=CTR_ACQ_REL,
             )
 
 
@@ -741,7 +747,9 @@ def _gemm_afp8wfp8_kernel(
     pid_unified = tl.program_id(axis=0)
     if FUSE and CREDIT:
         # [cco] hook 0: the recv-reuse credit; block 0 posts it to every peer.
-        cco.fusion_credit_begin(win, RANK, WS, CREDIT_OFF, FLAG_OFF)
+        cco.fusion_credit_begin(
+            win=win, rank=RANK, ws=WS, credit_off=CREDIT_OFF, flag_off=FLAG_OFF
+        )
     pid_k = pid_unified % NUM_KSPLIT
     pid = pid_unified // NUM_KSPLIT
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
@@ -751,8 +759,12 @@ def _gemm_afp8wfp8_kernel(
         # [cco] hook 1: the destination-rotated walk (a stripe of a
         # destination's shard, then the next destination), in place of the
         # kernel's own order (NUM_KSPLIT is 1).
-        pid_m = cco.fusion_a2a_tile_m(pid_unified, NBP, WS, RANK, N_STRIPE)
-        pid_n = cco.fusion_a2a_tile_n(pid_unified, NBP, WS, RANK, N_STRIPE)
+        pid_m = cco.fusion_a2a_tile_m(
+            linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
+        )
+        pid_n = cco.fusion_a2a_tile_n(
+            linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
+        )
     elif FUSED_SPLITS > 1:  # [cco] was: if
         pid_m, pid_n, tile, pid_k = _tile_on_xcd(N, BLOCK_SIZE_N, FUSED_SPLITS)
         if pid_m * BLOCK_SIZE_M >= M:
@@ -943,32 +955,29 @@ def _gemm_afp8wfp8_kernel(
             # (dest, chunk) over the chunk plan, then the chunk's put to dest,
             # behind dest's credit and submit lock.
             cco.fusion_a2a_tile_done(
-                dev_comm,
-                win,
-                pid_m,
-                pid_n,
-                RANK,
-                NBP,
-                CHUNKS,
-                PLAN0,
-                PLAN1,
-                PLAN2,
-                PLAN3,
-                ROW_TILE_BYTES,
-                RECV_OFF,
-                STAGING_OFF,
-                CAP_SLAB_BYTES,
-                COUNTER_OFF,
-                LOCK_OFF,
-                CREDIT_OFF,
-                FLAG_OFF,
-                QUEUES,
-                CREDIT,
-                EMIT_PUT,
-                CTR_ACQ_REL,
-                0,  # no timeline stamps
-                0,
-                0,
+                dc=dev_comm,
+                win=win,
+                block_m=pid_m,
+                block_n=pid_n,
+                rank=RANK,
+                nbp=NBP,
+                chunks=CHUNKS,
+                plan0=PLAN0,
+                plan1=PLAN1,
+                plan2=PLAN2,
+                plan3=PLAN3,
+                row_tile_bytes=ROW_TILE_BYTES,
+                recv_off=RECV_OFF,
+                staging_off=STAGING_OFF,
+                cap_slab_bytes=CAP_SLAB_BYTES,
+                counter_off=COUNTER_OFF,
+                lock_off=LOCK_OFF,
+                credit_off=CREDIT_OFF,
+                flag_off=FLAG_OFF,
+                queues=QUEUES,
+                credit=CREDIT,
+                emit_put=EMIT_PUT,
+                ctr_acq_rel=CTR_ACQ_REL,
             )
 
 

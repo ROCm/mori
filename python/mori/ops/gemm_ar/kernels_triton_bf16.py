@@ -190,8 +190,14 @@ def _gemm_a16_w16_kernel(
         # [cco] hook 1: the destination-rotated, chunk-major tile walk, in
         # place of the remap below (the host keeps NUM_KSPLIT at 1).
         pid_k = pid_unified % NUM_KSPLIT
-        pid_m = cco.fusion_ar_tile_m(pid_unified, num_pid_n, WS, RANK, M_TILES_PER_PEER)
-        pid_n = cco.fusion_ar_tile_n(pid_unified, num_pid_n)
+        pid_m = cco.fusion_ar_tile_m(
+            linear=pid_unified,
+            n_blocks=num_pid_n,
+            ws=WS,
+            rank=RANK,
+            m_tiles_per_peer=M_TILES_PER_PEER,
+        )
+        pid_n = cco.fusion_ar_tile_n(linear=pid_unified, n_blocks=num_pid_n)
     else:
         pid_unified = remap_xcd(
             pid_unified, num_pid_m * num_pid_n * NUM_KSPLIT, NUM_XCDS=NUM_XCDS
@@ -290,41 +296,28 @@ def _gemm_a16_w16_kernel(
             # [cco] hook 2: the epilogue tail. Block-cooperative -- every
             # thread calls it, after its stores of this tile.
             cco.fusion_ar_tile_done(
-                dev_comm,
-                win,
-                pid_m,
-                RANK,
-                WS * SLICE_ROWS,
-                SLICE_ROWS,
-                BLOCK_SIZE_M,
-                num_pid_n,
-                M_TILES_PER_CHUNK,
-                CHUNKS,
-                COUNTER_OFF,
-                LOCK_OFF,
-                QUEUES,
-                EMIT_PUT,
-                3,  # the counter acq_rel
-                0,  # no pipe
-                0,
-                0,  # no compact layout
+                dc=dev_comm,
+                win=win,
+                block_m=pid_m,
+                rank=RANK,
+                m=WS * SLICE_ROWS,
+                slice_rows=SLICE_ROWS,
+                block_rows=BLOCK_SIZE_M,
+                n_blocks=num_pid_n,
+                m_tiles_per_chunk=M_TILES_PER_CHUNK,
+                chunks=CHUNKS,
+                counter_off=COUNTER_OFF,
+                lock_off=LOCK_OFF,
+                queues=QUEUES,
+                emit_put=EMIT_PUT,
+                ctr_order=3,  # acq_rel
                 # segment 0, the chunk's C rows: this rank's input region (the
                 # destination's slice) -> the destination's recv slot
-                IN_OFF,
-                SLICE_BYTES,
-                RECV_OFF,
-                CHUNK_BYTES,
-                CHUNK_BYTES,
-                1,
-                0,
-                # segment 1: none
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
+                s0_src=IN_OFF,
+                s0_src_peer=SLICE_BYTES,
+                s0_dst=RECV_OFF,
+                s0_chunk=CHUNK_BYTES,
+                s0_width=CHUNK_BYTES,
             )
 
 

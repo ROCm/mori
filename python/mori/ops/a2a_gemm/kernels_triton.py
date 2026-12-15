@@ -166,17 +166,25 @@ def _gemm_a8w8_kernel(
         # into p's recv[rank], one put per band, each with a trailing remote
         # signal; the quiet is deferred to the drain (hook 3).
         cco.fusion_a2ag_post(
-            dev_comm, win, RANK, WS, CHUNKS, QUEUES,
-            P_SRC, P_SRC_PEER, P_DST, P_CHUNK, P_CHUNK, 1, 0,
-            0, 0, 0, 0, 0, 0, 0,
-        )  # fmt: skip
+            dc=dev_comm,
+            win=win,
+            rank=RANK,
+            ws=WS,
+            chunks=CHUNKS,
+            queues=QUEUES,
+            s0_src=P_SRC,
+            s0_src_peer=P_SRC_PEER,
+            s0_dst=P_DST,
+            s0_chunk=P_CHUNK,
+            s0_width=P_CHUNK,
+        )
     if FUSE and not OWN_ORDER:
         pid_k = pid_unified % NUM_KSPLIT  # [cco]
         # [cco] hook 1: the walk -- row-major, rotated by one so block 0 (the
         # poster) takes the last tile, which waits for the last band anyway --
         # in place of the kernel's own order (NUM_KSPLIT is 1).
-        pid_m = cco.fusion_a2ag_tile_m(pid_unified, TILES, NB)
-        pid_n = cco.fusion_a2ag_tile_n(pid_unified, TILES, NB)
+        pid_m = cco.fusion_a2ag_tile_m(t=pid_unified, tiles=TILES, nb=NB)
+        pid_n = cco.fusion_a2ag_tile_n(t=pid_unified, tiles=TILES, nb=NB)
     else:  # [cco] the kernel's own order, below
         # remap so that XCDs get continous chunks of pids (of CHUNK_SIZE).
         pid_unified = remap_xcd(pid_unified, grid_mn * NUM_KSPLIT, NUM_XCDS=NUM_XCDS)
@@ -202,8 +210,15 @@ def _gemm_a8w8_kernel(
             # [cco] hook 2: the gate per tile. Block-cooperative, before any A
             # load: every peer's band of this tile's rows.
             cco.fusion_a2ag_wait_tile(
-                dev_comm, win, RANK, WS, pid_m // MTPC, RANK % QUEUES, SIG_BASE_OFF, ACQUIRE
-            )  # fmt: skip
+                dc=dev_comm,
+                win=win,
+                rank=RANK,
+                ws=WS,
+                chunk=pid_m // MTPC,
+                qid=RANK % QUEUES,
+                sig_base_off=SIG_BASE_OFF,
+                acquire=ACQUIRE,
+            )
 
         # Create pointers for first block of A and B input matrices
         offs_k = tl.arange(0, BLOCK_SIZE_K)
@@ -289,7 +304,7 @@ def _gemm_a8w8_kernel(
         if FUSE and POST:
             # [cco] hook 3: the poster's deferred quiet, after block 0's own
             # tile. Block-cooperative.
-            cco.fusion_a2ag_drain(dev_comm, RANK, WS, QUEUES)
+            cco.fusion_a2ag_drain(dc=dev_comm, rank=RANK, ws=WS, queues=QUEUES)
 
 
 def compile_triton_a2a_gemm(
