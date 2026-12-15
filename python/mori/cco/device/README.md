@@ -122,7 +122,9 @@ CCO_DEVICE_FUNCTIONS (one scalar ABI table)
   `aggregate` + `commit`, `signal_per_copy`, `same_queue`). A signal bumps
   `signal_slot(<sender lsa rank>, qid)` -- ours for `local_signal`, the peer's
   for `remote_signal` -- which `wait_signal` polls; `quiet / quiet_queue` drain
-  regardless. See example 07.
+  regardless. `kick_queue` rings a queue's last doorbell again, in case it was
+  lost, for a caller that waits on a peer's signal rather than draining its own
+  queue. See example 07.
 
 ## Build & run
 

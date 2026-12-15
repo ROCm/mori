@@ -562,6 +562,14 @@ _add(
     _I32,
     family="sdma_quiet_queue",
 )
+# ccoSdmaKickQueue on one (peer, queueId): ring its last doorbell again, no wait.
+_add(
+    "sdma_kick_queue",
+    "cco_sdma_kick_queue",
+    [_U64, _I32, _I32],
+    _I32,
+    family="sdma_kick_queue",
+)
 # ccoSdma::putPtr / getPtr; the last argument is SdmaFlags.
 for _op in ("put", "get"):
     for _tag in COOP_TAGS:

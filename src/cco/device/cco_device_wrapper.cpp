@@ -235,6 +235,20 @@ CCO_DEV int cco_sdma_quiet_queue(uint64_t dc, int peer, int qid) {
   return 0;
 }
 
+// Ring a single (peer, queueId) queue's last doorbell again (ccoSdmaKickQueue),
+// as the drain does for a queue whose read pointer has stopped: for a caller
+// that waits on something else, such as a peer's remote signal, while its own
+// queue's last doorbell may have been lost. It posts nothing and never waits,
+// and it rings only when no reservation is pending, so other waves may post to
+// the queue meanwhile. Does nothing for an out-of-range queueId.
+CCO_DEV int cco_sdma_kick_queue(uint64_t dc, int peer, int qid) {
+  const ccoSdmaContext& s = AsDevComm(dc)->sdma;
+  const uint32_t n = s.sdmaNumQueue;
+  if (qid < 0 || static_cast<uint32_t>(qid) >= n) return 0;
+  ccoSdmaKickQueue(ccoSdmaLoadQueueHandle(s.deviceHandles + peer * n + qid));
+  return 0;
+}
+
 // ── SDMA commit: ring the doorbell for packets posted with the Aggregate flag ──
 #define CCO_DEF_SDMA_COMMIT(TAG, COOP)                                 \
   CCO_DEV int cco_sdma_commit__##TAG(uint64_t dc, int peer, int qid) { \

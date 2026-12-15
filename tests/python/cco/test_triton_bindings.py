@@ -239,7 +239,7 @@ def test_gda_doorbell_symbols_are_registered_per_mode():
 
 
 def test_all_cco_device_symbols_are_exported_to_triton():
-    assert len(CCO_DEVICE_FUNCTIONS) == 238
+    assert len(CCO_DEVICE_FUNCTIONS) == 239
     assert set(CCO_DEVICE_FUNCTIONS).issubset(cco.__all__)
     for name in CCO_DEVICE_FUNCTIONS:
         assert callable(getattr(cco, name))
@@ -273,6 +273,7 @@ def test_triton_facades_match_flydsl_handle_names():
         "commit",
         "quiet",
         "quiet_queue",
+        "kick_queue",
         "put_ptr",
         "get_ptr",
         "wait_signal",

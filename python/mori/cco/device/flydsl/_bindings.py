@@ -121,6 +121,7 @@ SDMA_XFER2D = {
 SDMA_QUIET = {s: _binding(f"sdma_quiet_{s}") for s in ("thread", "warp", "block")}
 SDMA_COMMIT = {s: _binding(f"sdma_commit_{s}") for s in ("thread", "warp", "block")}
 cco_sdma_quiet_queue = _binding("sdma_quiet_queue")
+cco_sdma_kick_queue = _binding("sdma_kick_queue")
 # ccoSdma::putPtr / getPtr by coop tag; the last argument is SdmaFlags.
 SDMA_PUT_PTR = {s: _binding(f"sdma_put_ptr_{s}") for s in ("thread", "warp", "block")}
 SDMA_GET_PTR = {s: _binding(f"sdma_get_ptr_{s}") for s in ("thread", "warp", "block")}
