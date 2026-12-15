@@ -212,6 +212,70 @@ def counted(
     ]
 
 
+def ranking(
+    values: Mapping[str, float],
+    seconds: float,
+    p: Mapping[str, object],
+    pools: Mapping[str, Sequence[str]],
+    tiers: Sequence[str],
+    protect: Sequence[str] = (),
+    defaults: Mapping[str, Mapping[str, object]] | None = None,
+    reads_by_tier: bool = True,
+) -> tuple:
+    """What each class's bytes earned over the window, whatever its tag means: (rows, off).
+
+    rows  one per class that is stored now, has 20 puts or more in the window, is not in `protect`
+          and whose counts the window can tell: {"c": umbp.<pool>.<tag>, "pool", "put" (bytes
+          stored), "down" (bytes demoted), "reuse" (reuses of its keys, every idle time), "under"
+          (reads from the lower tiers), "yield" (reuse over put), "below" (under over down; None
+          where there is nothing demoted or the store does not count reads by tier)}
+    off   pool -> the values that put its classes' rules back to the pool's defaults (the classes
+          whose rule in force differs from them and that are not protected)
+    """
+    s = seconds
+    rows, off = [], {}
+    for pool, tags in pools.items():
+        for t in tags:
+            c = f"umbp.{pool}.{t}"
+
+            def n(name, c=c):
+                return s * (values.get(f"{c}.{name}") or 0.0)
+
+            base = {**RULE, **((defaults or {}).get(pool) or {})}
+            moved = {
+                f: p.get(f"{c}.{f}")
+                for f in RULE
+                if f"{c}.{f}" in p and p.get(f"{c}.{f}") != base[f]
+            }
+            # a protected class keeps its rule in every proposal
+            if moved and c not in protect:
+                off.setdefault(pool, {}).update({f"{c}.{f}": base[f] for f in moved})
+            if (
+                not p.get(f"{c}.admit", True)
+                or n("admitted_per_s") < 20
+                or c in protect
+                or _untold(values, c, tiers)
+            ):
+                continue
+            put, down = n("admitted_bytes_per_s"), n("demoted_bytes_per_s")
+            reuse = sum(n(f"reuse_by_idle_per_s.{i}") for i in range(IDLE_BUCKETS))
+            under = sum(n(f"reads_per_s.{z}") for z in tiers[1:])
+            rows.append(
+                {
+                    "c": c,
+                    "pool": pool,
+                    "put": put,
+                    "down": down,
+                    "reuse": reuse,
+                    "under": under,
+                    "yield": reuse / put if put > 0 else 0.0,
+                    # no ranking by reads below where the store does not count them by tier
+                    "below": under / down if down > 0 and reads_by_tier else None,
+                }
+            )
+    return rows, off
+
+
 def dense(
     values: Mapping[str, float],
     seconds: float,
@@ -253,46 +317,9 @@ def dense(
     s, x = seconds, abs(float(p[HINTS_DENSITY]))
     if s < least_s:
         return []
-    rows, off = [], {}
-    for pool, tags in pools.items():
-        for t in tags:
-            c = f"umbp.{pool}.{t}"
-
-            def n(name, c=c):
-                return s * (values.get(f"{c}.{name}") or 0.0)
-
-            base = {**RULE, **((defaults or {}).get(pool) or {})}
-            moved = {
-                f: p.get(f"{c}.{f}")
-                for f in RULE
-                if f"{c}.{f}" in p and p.get(f"{c}.{f}") != base[f]
-            }
-            # a protected class keeps its rule in every proposal
-            if moved and c not in protect:
-                off.setdefault(pool, {}).update({f"{c}.{f}": base[f] for f in moved})
-            if (
-                not p.get(f"{c}.admit", True)
-                or n("admitted_per_s") < 20
-                or c in protect
-                or _untold(values, c, tiers)
-            ):
-                continue
-            put, down = n("admitted_bytes_per_s"), n("demoted_bytes_per_s")
-            reuse = sum(n(f"reuse_by_idle_per_s.{i}") for i in range(IDLE_BUCKETS))
-            under = sum(n(f"reads_per_s.{z}") for z in tiers[1:])
-            rows.append(
-                {
-                    "c": c,
-                    "pool": pool,
-                    "put": put,
-                    "down": down,
-                    "reuse": reuse,
-                    "under": under,
-                    "yield": reuse / put if put > 0 else 0.0,
-                    # no ranking by reads below where the store does not count them by tier
-                    "below": under / down if down > 0 and reads_by_tier else None,
-                }
-            )
+    rows, off = ranking(
+        values, seconds, p, pools, tiers, protect, defaults, reads_by_tier
+    )
     if not rows:
         return []
 

@@ -65,6 +65,7 @@ mori umbp objects --address unix:/tmp/umbp.sock > objects.bin
 | `catalog` | `catalog(facts)`: metrics, one knob per rule field of every class and per watermark, weight shapes, limits, a validity check, proposals |
 | `proposals` | `counted()`: two findings from counts alone; `dense()`: changes ranked by what a class's bytes earn |
 | `writes` | The whole table to send for a few changed values; the watermark pairs to set, one step at a time |
+| `autotune` | One table from a recorded profile of the store: `record()`, `tune()`, `compare()` |
 
 Names are the same everywhere: a rule field is `umbp.<pool>.<tag>.<field>`, a watermark is
 `umbp.watermarks.<tier>.<high|low>`, a metric of a class is `umbp.<pool>.<tag>.<what>_per_s`.
@@ -108,6 +109,41 @@ A negative `hints.density` uses its size as the share and also puts "the pool ba
 defaults" forward: each pool's own table default, as the state gives it, not the built-in one.
 Protected classes (`umbp.dense_protect`) are neither ranked nor put back.
 
+## A table from a profile: `autotune`
+
+For a store that nobody tunes while it runs: record what it does under the table it has, work
+out a better one from the record, write it, record again, compare.
+
+```bash
+mori umbp profile --out base.jsonl --for 3600 --every 30 --metrics-url http://127.0.0.1:9109/metrics
+mori umbp tune --profile base.jsonl > table.jsonl      # why, in sentences, on stderr
+while read -r op; do echo "$op" | mori umbp apply > /dev/null; done < table.jsonl
+mori umbp profile --out tuned.jsonl --for 3600 --every 30 --metrics-url http://127.0.0.1:9109/metrics
+python3 -c "from mori.umbp_tuning import autotune as a; print(a.compare(a.load('base.jsonl'), a.load('tuned.jsonl')))"
+```
+
+A profile is one line a sample: the rule state and, with `--metrics-url`, the metrics page
+(the tiers' capacities and fill are read from it). `tune()` reads the part of it in which the top
+tier was at its eviction watermark; a store that never evicted gets no table, since its counts
+do not say what a rule would save. It uses no model of the store and no replay:
+
+| Step | The count it rests on | What it writes |
+|---|---|---|
+| How long a key has to last | the idle time by which 90 % of the keys asked for again had been asked (`reuse_by_idle`, and `lost_by_idle` where the store counts the keys it had dropped) | - |
+| How long the store lasts | its capacity, all tiers, over the bytes put to it a second | - |
+| Shed | where the store lasts less: the classes whose bytes earn least (reuses over bytes put), lowest first, until what is still put lasts long enough | `admit: false` |
+| Counted | `proposals.counted()` on the table with the shed classes off | `retain_s`, `demote: false` |
+
+A chain class is never shed, nor a class that earns more a byte than the store does on average,
+nor the last class of a pool that can reach the lower tier. Where those are all that is left the
+result says how long the store will last and that it is too small. Weights are not set: under
+the table to improve on, the counts say what a class earns, not what the top tier would lose
+under the new one. The result carries every count it used (`why`, and `text` in sentences).
+
+On an older store whose state has no `lost_by_idle` the idle time is read from the reuses alone,
+which cannot be longer than the store's own lifetime: it sheds less than it should, and the next
+profile under the new table sheds the rest.
+
 ## Limits it brings
 
 - `umbp_no_refused.<pool>.<tag>`: the share of a class's puts that are refused for lack of room
@@ -117,5 +153,6 @@ Protected classes (`umbp.dense_protect`) are neither ranked nor put back.
 
 ## Tests
 
-`tests/python/umbp/test_umbp_tuning.py` (the package) and `tests/python/umbp/test_umbp_entry.py`
-(the `mori umbp` command) need no store and no native module.
+`tests/python/umbp/test_umbp_tuning.py` (the package), `tests/python/umbp/test_umbp_autotune.py`
+(`autotune`) and `tests/python/umbp/test_umbp_entry.py` (the `mori umbp` command) need no store
+and no native module.

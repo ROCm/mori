@@ -33,9 +33,11 @@ a shell through `mori umbp state | apply` (mori/umbp_entry.py).
     cat.metrics      # what to read, and from which source
     cat.hints(values, seconds, in_force)   # rule changes the counters put forward
 
+    autotune.tune(samples)                 # one table from a recorded profile of the store
+
 See src/umbp/doc/pool-rules-tuning.md.
 """
 
-from . import catalog, proposals, rules, state, writes  # noqa: F401
+from . import autotune, catalog, proposals, rules, state, writes  # noqa: F401
 
-__all__ = ["catalog", "proposals", "rules", "state", "writes"]
+__all__ = ["autotune", "catalog", "proposals", "rules", "state", "writes"]
