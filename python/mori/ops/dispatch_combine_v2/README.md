@@ -149,6 +149,44 @@ the payload pass walks the token map, the warps left without a token then send a
 of the metadata, so the token warps go straight to the payload. Geometries with at
 most 8 warps per block, such as EP4's tuned 64 × 8, keep the plain map.
 
+## Fault tolerance
+
+`peer_wait_timeout_ms` (flydsl backend, intranode; default 0 waits forever)
+bounds the three waits on a peer: the dispatch count signal in both directions
+and the combine cross-device barrier. A wait that runs out marks the peer in the
+op's fault mask. A masked peer is not waited on again and gets no more tokens.
+
+The mask is each rank's own verdict, and the peer is not told. A peer that is
+gone stays out. A peer that was only late (a host stall, a first-use JIT compile)
+keeps stepping against ranks that have stopped counting its tokens, and both
+sides then return wrong rows. So:
+
+- A set bit on any rank invalidates that step and every later one on every
+  rank, the late one included, until all of them have called `recover()`. The
+  caller carries that verdict between ranks (`any_peer_masked()` is the local
+  half); a collective here would wait on the rank that is gone.
+- The timeout must exceed the longest legitimate skew between ranks, warm-up
+  included. Under a framework with its own hang detection that restarts the
+  whole world, either set it above that framework's step timeout, so the
+  framework acts first, or check `any_peer_masked()` after every step.
+- A replay `dispatch(..., routing=handle)` is refused if a peer has been masked
+  since the handle was made: its cached routing still sends to that peer. A
+  handle made with the peer already masked replays as usual, so a world that
+  keeps a dead rank masked can go on replaying.
+
+Calls:
+
+- `query_mask_buffer(mask)` copies the mask (int32, `world_size` long, 1 =
+  masked); `update_mask_buffer(rank, masked)` and `clean_mask_buffer()` edit it.
+  `reset()` and `recover()` both keep it.
+- `recover()` is `reset()` without its barrier, which a dead rank would never
+  join: every live rank calls it with no dispatch or combine in flight, before
+  any of them resumes.
+
+The hip backend refuses a config with `peer_wait_timeout_ms` set. The deadline
+counts the device's steady counter, at the rate
+`hipDeviceAttributeWallClockRate` reports when the op is built.
+
 ## Low latency
 
 `low_latency` (config field, default `None`) asks for the low-latency kernels,

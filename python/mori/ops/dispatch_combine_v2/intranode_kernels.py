@@ -114,7 +114,13 @@ def make_dispatch(
     enable_signal=True,
     replay=False,
     fp4=False,
+    peer_wait_ticks=0,
+    off_fault_mask=0,
 ):
+    # peer_wait_ticks > 0 bounds every wait on a peer (in steady-counter ticks)
+    # and keeps a fault mask in the arena's fault_mask region: a peer that timed
+    # out is marked there, is not waited on again, and gets no more tokens.
+    fault_tolerant = peer_wait_ticks > 0
     # fp4 (e2m1) packs 2 values per byte, so a token is hidden_dim/2 bytes; dispatch
     # is a pure byte mover (no fp4 decode), matching mori v1's plain-fp4 path.
     nbytes = hidden_dim // 2 if fp4 else hidden_dim * hidden_elem_size
@@ -156,6 +162,10 @@ def make_dispatch(
         rsrc_tok_map = create_buffer_resource_from_addr(addr_tok_map)
         rsrc_dest_ctr = create_buffer_resource_from_addr(addr_dest_pe_ctr)
         rsrc_disp_bar = create_buffer_resource_from_addr(addr_disp_bar)
+        if const_expr(fault_tolerant):
+            rsrc_fault = create_buffer_resource_from_addr(
+                fx.Int64(window.lsa_ptr(my_lsa_rank, off_fault_mask))
+            )
 
         # ── Phase 1: P2P-scatter each (src_tok, k_slot) to its dest PE ──
         for work_idx in range(global_warp_id, work_limit, global_warp_num):
@@ -174,6 +184,21 @@ def make_dispatch(
                 dest_pe = arith.select(
                     do_publish, cached // max_recv, arith.constant(0)
                 )
+                if const_expr(fault_tolerant):
+                    # A masked peer takes no tokens: drop the slot.
+                    pe_masked = (
+                        buffer_load(rsrc_fault, dest_pe, vec_width=1, dtype=T.i32())
+                        != 0
+                    )
+                    is_dup_or_overflow = arith.select(
+                        pe_masked, pe_masked, is_dup_or_overflow
+                    )
+                    do_publish = (
+                        arith.select(
+                            is_dup_or_overflow, arith.constant(1), arith.constant(0)
+                        )
+                        == 0
+                    )
                 dest_tok_id = cached - dest_pe * max_recv
             else:
                 dest_expert = buffer_load(
@@ -200,6 +225,16 @@ def make_dispatch(
                 dest_pe = arith.select(
                     invalid, arith.constant(0), dest_expert // experts_per_rank
                 )
+                if const_expr(fault_tolerant):
+                    # A masked peer takes no tokens: drop the slot like an invalid id.
+                    pe_masked = (
+                        buffer_load(rsrc_fault, dest_pe, vec_width=1, dtype=T.i32())
+                        != 0
+                    )
+                    invalid = arith.select(pe_masked, pe_masked, invalid)
+                    valid = (
+                        arith.select(invalid, arith.constant(1), arith.constant(0)) == 0
+                    )
                 lane_dest_pe = lane_expert // experts_per_rank
                 lane_ok = arith.cmpi(arith.CmpIPredicate.ult, lane_expert, n_exp)
                 lane_dups = arith.select(lane_ok, lane_dest_pe == dest_pe, lane_ok)
@@ -367,7 +402,18 @@ def make_dispatch(
                     )
                     peer_recv_num = fx.Int64(window.lsa_ptr(dest_pe, off_recv_num))
                     recv_num_remote_addr = peer_recv_num + fx.Int64(rank) * fx.Int64(4)
-                    P.spin_until_eq_i32(recv_num_remote_addr, 0)
+                    if const_expr(fault_tolerant):
+                        pe_masked = (
+                            buffer_load(rsrc_fault, dest_pe, vec_width=1, dtype=T.i32())
+                            != 0
+                        )
+                        _, gave_up = P.wait_eq_i32(
+                            recv_num_remote_addr, 0, peer_wait_ticks, pe_masked
+                        )
+                        if gave_up:
+                            buffer_store(arith.constant(1), rsrc_fault, dest_pe)
+                    else:
+                        P.spin_until_eq_i32(recv_num_remote_addr, 0)
                     P.store_i32_system(
                         recv_num_remote_addr, arith.constant(0), signal_value
                     )
@@ -376,8 +422,22 @@ def make_dispatch(
             for src_pe in range(lane, npes, WAVE):
                 if global_warp_id == 0:
                     recv_num_src_addr = local_recv_num + fx.Int64(src_pe) * fx.Int64(4)
-                    signal_value = P.spin_until_gt_i32(recv_num_src_addr, 0)
-                    peer_recv_count = signal_value - 1
+                    if const_expr(fault_tolerant):
+                        pe_masked = (
+                            buffer_load(rsrc_fault, src_pe, vec_width=1, dtype=T.i32())
+                            != 0
+                        )
+                        signal_value, gave_up = P.wait_gt_i32(
+                            recv_num_src_addr, 0, peer_wait_ticks, pe_masked
+                        )
+                        if gave_up:
+                            buffer_store(arith.constant(1), rsrc_fault, src_pe)
+                        peer_recv_count = arith.select(
+                            gave_up, arith.constant(0), signal_value - 1
+                        )
+                    else:
+                        signal_value = P.spin_until_gt_i32(recv_num_src_addr, 0)
+                        peer_recv_count = signal_value - 1
                     P.store_i32_system(
                         recv_num_src_addr, arith.constant(0), arith.constant(0)
                     )
@@ -603,7 +663,10 @@ def make_combine(
     fp4=False,
     _s3_cache=2,
     _unroll=4,
+    peer_wait_ticks=0,
+    off_fault_mask=0,
 ):
+    fault_tolerant = peer_wait_ticks > 0  # see make_dispatch
     assert block_num <= xdb_flag_slots, (
         f"combine block_num {block_num} exceeds xdb_flag_slots {xdb_flag_slots}: "
         f"the per-block xdb flag array would overflow"
@@ -690,7 +753,20 @@ def make_combine(
                 xdb_peer_slot = fx.Int64(
                     window.lsa_ptr(my_lsa_rank, off_xdb_mem)
                 ) + fx.Int64(p) * fx.Int64(8)
-                P.spin_until_ge_i64(xdb_peer_slot, phase)
+                if const_expr(fault_tolerant):
+                    rsrc_fault = create_buffer_resource_from_addr(
+                        fx.Int64(window.lsa_ptr(my_lsa_rank, off_fault_mask))
+                    )
+                    pe_masked = (
+                        buffer_load(rsrc_fault, p, vec_width=1, dtype=T.i32()) != 0
+                    )
+                    _, gave_up = P.wait_ge_i64(
+                        xdb_peer_slot, phase, peer_wait_ticks, pe_masked
+                    )
+                    if gave_up:
+                        buffer_store(arith.constant(1), rsrc_fault, p)
+                else:
+                    P.spin_until_ge_i64(xdb_peer_slot, phase)
         fx.barrier()
         # No acquire fence needed here: the gather reads peer out_tok via
         # non-temporal loads (cache-bypassing, always fresh from HBM), and the
@@ -986,7 +1062,10 @@ def make_combine_scatter(
     fp8_blockwise=False,
     quant_group=128,
     _s3_cache=2,
+    peer_wait_ticks=0,
+    off_fault_mask=0,
 ):
+    fault_tolerant = peer_wait_ticks > 0  # see make_dispatch
     """Scatter combine (mori useExternalInpBuffer / _nop2p path).
 
     Stage 1  each computing rank P2P-WRITES its post-expert tokens back to the
@@ -1195,7 +1274,21 @@ def make_combine_scatter(
             xdb_slot = fx.Int64(window.lsa_ptr(my_lsa_rank, off_xdb_mem)) + fx.Int64(
                 grid_thread_id
             ) * fx.Int64(8)
-            P.spin_until_eq_i64(xdb_slot, xdb_cur_flag)
+            if const_expr(fault_tolerant):
+                rsrc_fault = create_buffer_resource_from_addr(
+                    fx.Int64(window.lsa_ptr(my_lsa_rank, off_fault_mask))
+                )
+                pe_masked = (
+                    buffer_load(rsrc_fault, grid_thread_id, vec_width=1, dtype=T.i32())
+                    != 0
+                )
+                _, gave_up = P.wait_eq_i64(
+                    xdb_slot, xdb_cur_flag, peer_wait_ticks, pe_masked
+                )
+                if gave_up:
+                    buffer_store(arith.constant(1), rsrc_fault, grid_thread_id)
+            else:
+                P.spin_until_eq_i64(xdb_slot, xdb_cur_flag)
         if bid == 0:
             fx.barrier()
             if tid == 0:
