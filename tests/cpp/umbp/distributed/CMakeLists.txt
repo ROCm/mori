@@ -1,7 +1,7 @@
 # --------------------------------------------------------------------------
 # Tests in this directory compile against the current MasterClient /
 # MasterServer / PoolClient / PeerDramAllocator surface (Route* / Batch* /
-# event-driven index). They are split into two groups:
+# event-driven index). They are split into three groups:
 #
 # * unit        - pure-logic tests (no gRPC / RDMA); always registered as CTest
 #   cases.
@@ -9,6 +9,8 @@
 #   + RDMA data path; registered as CTest cases under the "integration" label so
 #   environments without the required transport can skip them via `ctest -LE
 #   integration`.
+# * manual      - built but not registered with add_test, so `ctest` never runs
+#   it. One target: umbp_ualink_direct_driver.
 # --------------------------------------------------------------------------
 
 find_library(_TEST_PROTOBUF_LIB NAMES protobuf libprotobuf REQUIRED)
