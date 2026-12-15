@@ -824,13 +824,17 @@ jobs:
           # cases: receive cap, fp8 scales, out-of-order bases, a combine input aliasing the
           # recv view); SEND_BLOCKS=32 splits each peer over four send blocks, and
           # COMPACT_RESERVE=0 keeps the receive-copy compact path covered.
+          #
+          # MORI_FLUSH_L2_ON_UNCACHED_FREE=1: the script frees communicators as it goes, and
+          # without the write-back a freed uncached window's dirty L2 lines can land on memory
+          # torch reuses ("recv hidden mismatch" from the ranks that send the most rows).
           for run in "sdma" "sdma MORI_ASYNCLL_EARLY_NOTIFY=0" "sdma MORI_ASYNCLL_FUSED_RECV=1" \
                      "sdma MORI_ASYNCLL_FUSED_RECV=1 MORI_ASYNCLL_SEND_BLOCKS=32" \
                      "sdma MORI_ASYNCLL_COMPACT_RESERVE=0" \
                      "sdma MORI_ASYNCLL_DIRECT=1 MORI_ASYNCLL_FUSED_RECV=1 MORI_ASYNCLL_SEND_BLOCKS=8 MORI_ASYNCLL_RECV_BLOCKS=16 SEG_SHAPE=7168,8,32,2048" "lsa"; do
             set -- $run
             transport=$1; shift
-            envs="-e MORI_ENABLE_SDMA=1 -e TRANSPORT=$transport"
+            envs="-e MORI_ENABLE_SDMA=1 -e MORI_FLUSH_L2_ON_UNCACHED_FREE=1 -e TRANSPORT=$transport"
             for e in "$@"; do envs="$envs -e $e"; done
             echo "== test_asyncll $run"
             $CT exec $envs $CONTAINER bash -c "\
