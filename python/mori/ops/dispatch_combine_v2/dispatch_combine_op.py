@@ -1146,11 +1146,7 @@ class EpDispatchCombineOp:
         """
         backend = cls
         if cls is EpDispatchCombineOp:
-            backend = cls._resolve_backend(
-                getattr(cfg, "kernel_backend", None)
-                or os.environ.get("MORI_V2_KERNEL_BACKEND")
-                or _default_backend()
-            )
+            backend = cls._resolve_backend(_backend_for(cfg))
         return backend._per_rank_vmm(cfg, n_ops, arch)
 
     @classmethod

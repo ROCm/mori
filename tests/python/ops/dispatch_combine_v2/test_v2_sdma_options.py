@@ -1875,6 +1875,9 @@ class V2SdmaArenaTest(unittest.TestCase):
         )
         bigger = v2sdma_per_rank_vmm(_cfg(max_num_inp_token_per_rank=1024))
         self.assertGreater(bigger, one)
+        # The op-level entry point, on the backend the constructor picks (hip).
+        with patch.dict(os.environ, {"MORI_V2_KERNEL_BACKEND": "flydsl"}):
+            self.assertEqual(dcop.EpDispatchCombineOp.per_rank_vmm(cfg, 2), 2 * one)
 
 
 class V2SdmaWordViewTest(unittest.TestCase):

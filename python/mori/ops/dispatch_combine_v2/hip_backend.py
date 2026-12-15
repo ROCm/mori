@@ -86,7 +86,7 @@ from .internode_regions import (
     internode_regions,
 )
 from .symm_arena import SymmArena, align_up
-from .v2_sdma_regions import v2sdma_regions, v2sdma_words
+from .v2_sdma_regions import v2sdma_per_rank_vmm, v2sdma_regions, v2sdma_words
 
 logger = logging.getLogger(__name__)
 
@@ -1339,7 +1339,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
     @classmethod
     def _per_rank_vmm(cls, cfg, n_ops=1, arch=None):
         """EpDispatchCombineOp.per_rank_vmm for the formula-sized arenas (AsyncLL,
-        internode); the intranode arena comes from the compiled plans."""
+        internode, v2_sdma); the intranode arena comes from the compiled plans."""
+        if getattr(cfg, "v2_sdma", False):
+            return v2sdma_per_rank_vmm(cfg, n_ops)
         if not (cfg.async_ll or cfg.is_internode):
             return super()._per_rank_vmm(cfg, n_ops, arch)
         if arch is None:
