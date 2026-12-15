@@ -63,11 +63,13 @@ CHUNK_TOKENS = 64
 DISPATCH_PIECES_PER_CHUNK = CHUNK_TOKENS // 32
 
 
-def xfer_bytes_per_token(cfg):
-    """XferBytesPerToken(maxTokenTypeSize): hidden + index + weight + srcTokenId +
-    scale, padded to 16 B."""
+def xfer_bytes_per_token(cfg, hidden_nbytes=None):
+    """XferBytesPerToken: hidden + index + weight + srcTokenId + scale, padded to
+    16 B. ``hidden_nbytes`` defaults to ``hidden_dim * max_token_type_size``."""
+    if hidden_nbytes is None:
+        hidden_nbytes = cfg.hidden_dim * cfg.max_token_type_size
     raw = (
-        cfg.hidden_dim * cfg.max_token_type_size
+        hidden_nbytes
         + cfg.num_experts_per_token * (_I32 + _F32)
         + _I32
         + cfg.scale_dim * cfg.scale_type_size
@@ -301,9 +303,9 @@ def _asyncll_direct_regions(cfg, regions, order, per_rank, reserve=False):
     same direct flag (window registration maps each peer at this rank's size).
     """
     slots = cfg.world_size * cfg.max_num_inp_token_per_rank
-    topk = cfg.num_experts_per_token
-    # One record's metadata: index | weight | scale | source token (xferBytes - hiddenBytes).
-    meta = topk * _I32 + topk * _F32 + _I32 + cfg.scale_dim * cfg.scale_type_size
+    # One record's metadata: index | weight | scale | source token, plus the 16 B pad
+    # (the kernels' xferBytes - hiddenBytes).
+    meta = xfer_bytes_per_token(cfg, cfg.token_nbytes) - cfg.token_nbytes
     # Send staging: one metadata record per slot (asyncll::DirectStagingMetaOffset), or the
     # hidden-less field blocks (asyncll::SegStagingLayoutOf).
     regions["inter_staging"] = slots * meta

@@ -438,14 +438,14 @@ class AsyncLLSegmentedTest(unittest.TestCase):
             ("inter_node_chunk_flag", 800),
         ]
         golden = {
-            (0, 14336, 0): [("inter_dispatch_inp", 11510400)]
+            (0, 14336, 0): [("inter_dispatch_inp", 11520000)]
             + common[:1]
-            + [("inter_staging", 11510400)]
+            + [("inter_staging", 11520000)]
             + common[1:]
             + [("send_count", 128), ("inter_combine_staging", 11468800)],
-            (224, 7168, 1): [("inter_dispatch_inp", 11689600)]
+            (224, 7168, 1): [("inter_dispatch_inp", 11699200)]
             + common[:1]
-            + [("inter_staging", 11689600)]
+            + [("inter_staging", 11699200)]
             + common[1:]
             + [
                 ("out_scales", 179200),
@@ -488,8 +488,9 @@ class AsyncLLSegmentedTest(unittest.TestCase):
                 for name, nbytes in direct:
                     self.assertLessEqual(nbytes, full[name], name)
                 # Regions peers write keep the extent the non-direct kernels address.
-                meta = topk * 4 + topk * 4 + 4 + scale_dim
-                xd = token_nbytes + meta
+                # xd: XferBytesPerToken at the dispatch width, padded to 16 B.
+                xd = -(-(token_nbytes + topk * 4 + topk * 4 + 4 + scale_dim) // 16) * 16
+                meta = xd - token_nbytes
                 seg_land = asyncll_seg_layout(cfg)["bytes"] if segmented else 0
                 self.assertEqual(
                     regions["inter_dispatch_inp"], max(w * m * xd, seg_land)
