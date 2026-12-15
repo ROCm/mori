@@ -19,25 +19,33 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""The cco fusion hooks: the host helpers, the walks' and tails' arithmetic, and
-the device hooks against it.
+"""The cco fusion hooks: the host helpers, the walks' and tails' arithmetic, the
+signatures, and the device hooks against them.
 
-The hooks live in the device bitcode (``src/cco/device/cco_device_wrapper.cpp``).
+The hooks live in the device bitcode (``src/cco/device/cco_fusion_hooks.hpp``).
 This file mirrors their index arithmetic in Python and checks what the fused ops
 rely on: every walk visits each tile once, in the order its op needs; every
 counter's target is the number of tiles that count on it, so the last arrival
-posts; and the chunk plan finds every row tile's chunk. With a GPU and the SDMA
-bitcode, a Triton kernel evaluates the device hooks over whole grids and must
-agree with the mirrors.
+posts; and the chunk plan finds every row tile's chunk. It holds the registry
+(ops.py) to the C++ signatures and the ABI version to both, and checks the
+keyword binding. With a GPU and the SDMA bitcode, a Triton kernel evaluates the
+device hooks over whole grids and must agree with the mirrors, and hooks built
+from a changed copy of the source run next to the installed ones, in Triton and
+FlyDSL kernels of one process.
 """
 
 import itertools
+import json
+import os
+import subprocess
+import sys
 
 import pytest
 
-from mori.cco.device import fusion
+from mori.cco.device import fusion, fusion_abi
+from mori.cco.device.ops import FUSION_ABI_VERSION
 
-# ---- mirrors of the pure hooks (cco_device_wrapper.cpp) ----
+# ---- mirrors of the pure hooks (cco_fusion_hooks.hpp) ----
 
 
 def ar_tile(linear, nb, ws, rank, mtpp):
@@ -287,6 +295,119 @@ def test_segment_args_and_validation():
         fusion.segment_args(fusion.NO_SEGMENT)
 
 
+# ---- the signatures ----
+
+# The hooks' signature fingerprint at each ABI version. A change to a signature
+# fails test_abi_version_covers_the_signatures until the version is bumped (here,
+# in ops.py's FUSION_ABI_VERSION and in the C++'s CCO_FUSION_ABI_VERSION) and the
+# new fingerprint is recorded under it.
+ABI_FINGERPRINTS = {1: "a7c5dee167b451af"}
+
+
+def _hooks_source():
+    from mori.cco.device.bitcode import fusion_hooks_source
+
+    path = fusion_hooks_source()
+    if not path.is_file():
+        pytest.skip(f"no hooks source at {path}")
+    return path
+
+
+def test_registry_matches_the_hooks_source():
+    assert fusion_abi.registry_mismatches(_hooks_source().read_text()) == []
+
+
+def test_abi_version_covers_the_signatures():
+    got = fusion_abi.abi_fingerprint()
+    assert ABI_FINGERPRINTS.get(FUSION_ABI_VERSION) == got, (
+        f"the hooks' signatures are {got} at FUSION_ABI_VERSION "
+        f"{FUSION_ABI_VERSION}; a signature changed: bump the version in ops.py "
+        "and cco_fusion_hooks.hpp and record the fingerprint in ABI_FINGERPRINTS"
+    )
+
+
+def test_keywords_bind_in_order_with_defaults_and_composites():
+    spec = fusion_abi.HOOKS["ar_tile_done"]
+    required = {
+        p: i
+        for i, p in enumerate(spec.params)
+        if p not in spec.defaults and not p.startswith("s0_")
+    }
+    data = fusion.Segment(src=101, src_peer=102, dst=103, chunk=104, width=105)
+    got = fusion_abi.bind(spec, {**required, "seg0": data})
+    want = [spec.defaults.get(p) for p in spec.params]
+    for p, i in required.items():
+        want[spec.params.index(p)] = i
+    want[spec.params.index("s0_src") : spec.params.index("s0_pitch") + 1] = data.args()
+    assert got == tuple(want)
+    # The scalars name the same arguments; seg1 defaults to no segment.
+    scalars = dict(zip((f"s0_{f}" for f in fusion_abi.SEGMENT_FIELDS), data.args()))
+    assert fusion_abi.bind(spec, {**required, **scalars}) == got
+    assert got[spec.params.index("s1_src") :] == fusion.NO_SEGMENT.args()
+    # plan= packs a chunk plan.
+    a2a = fusion_abi.HOOKS["a2a_tile_done"]
+    kw = {p: 0 for p in a2a.params if p not in a2a.defaults}
+    del kw["plan0"], kw["plan1"], kw["plan2"], kw["plan3"]
+    bound = fusion_abi.bind(a2a, {**kw, "plan": (3, 4, 5)})
+    i = a2a.params.index("plan0")
+    assert bound[i : i + 4] == fusion.chunk_plan_args((3, 4, 5))
+
+
+def test_keywords_refuse_mistakes():
+    spec = fusion_abi.HOOKS["credit_begin"]
+    ok = dict(win=1, rank=2, ws=3, credit_off=4, flag_off=5)
+    assert fusion_abi.bind(spec, ok) == (1, 2, 3, 4, 5)
+    with pytest.raises(TypeError, match="did you mean credit_off"):
+        fusion_abi.bind(spec, {**ok, "creditoff": 4})
+    with pytest.raises(TypeError, match="missing keyword argument.*flag_off"):
+        fusion_abi.bind(spec, {k: v for k, v in ok.items() if k != "flag_off"})
+    post = fusion_abi.HOOKS["a2ag_post"]
+    seg = fusion.Segment(src=1, dst=2, width=3)
+    with pytest.raises(TypeError, match="not both"):
+        fusion_abi.bind(post, {"seg0": seg, "s0_src": 1})
+    with pytest.raises(TypeError, match="expected a Segment"):
+        fusion_abi.bind(post, {"seg0": (1, 2, 3)})
+    with pytest.raises(ValueError, match="must move something"):
+        fusion_abi.bind(post, {"seg0": fusion.NO_SEGMENT})
+
+
+def test_parse_a_changed_source():
+    text = _hooks_source().read_text()
+    old = "CCO_DEV int cco_fusion_ar_tile_n(int linear, int nBlocks) {"
+    assert old in text
+    changed = text.replace(
+        old, "CCO_DEV int cco_fusion_ar_tile_n(int linear, int nBlocks, int skewBy) {"
+    )
+    changed += "\nCCO_DEV int cco_fusion_ar_probe(uint64_t win, CCO_FUSION_SEG_PARAMS(0)) {\n  return 0;\n}\n"
+    version, hooks = fusion_abi.parse_hooks(changed)
+    assert version == FUSION_ABI_VERSION
+    assert hooks["ar_tile_n"].params == ("linear", "n_blocks", "skew_by")
+    assert hooks["ar_tile_n"].pure  # what the registry says of ar_tile_n
+    probe = hooks["ar_probe"]
+    assert probe.params[:2] == ("win", "s0_src") and len(probe.params) == 8
+    assert probe.types == ("uint64",) * 8 and not probe.pure and not probe.defaults
+    # Defaults follow the parameters a hook keeps.
+    assert hooks["ar_tile_done"].defaults == fusion_abi.HOOKS["ar_tile_done"].defaults
+    mismatches = fusion_abi.registry_mismatches(changed)
+    assert len(mismatches) == 2 and "ar_probe is in the source" in mismatches[0]
+
+
+def test_a_bitcode_carries_its_abi_version(tmp_path):
+    good = tmp_path / "good.bc"
+    good.write_bytes(b"BC\xc0\xde...cco_fusion_ar_tile_mcco_fusion_abi_v1_Z3foov...")
+    assert fusion_abi.bitcode_abi_version(good) == 1
+    fusion_abi.check_bitcode(good, version=1)
+    with pytest.raises(fusion_abi.FusionAbiError, match="ABI v1, the bindings v2"):
+        fusion_abi.check_bitcode(good, version=2)
+    pref = tmp_path / "cand.bc"
+    pref.write_bytes(b"...candx_cco_fusion_abi_v7candx_cco_fusion_ar...")
+    assert fusion_abi.bitcode_abi_version(pref, "candx_") == 7
+    none = tmp_path / "none.bc"
+    none.write_bytes(b"BC\xc0\xde cco_gda_put__iw__inc")
+    with pytest.raises(fusion_abi.FusionAbiError, match="no fusion hooks"):
+        fusion_abi.check_bitcode(none)
+
+
 # ---- the device hooks against the mirrors ----
 
 
@@ -317,20 +438,24 @@ def test_device_walk_hooks_match_the_mirrors():
         i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         ok = i < total
         if KIND == 0:
-            m = cco.fusion_ar_tile_m(i, A, B, C, D)
-            n = cco.fusion_ar_tile_n(i, A)
+            m = cco.fusion_ar_tile_m(
+                linear=i, n_blocks=A, ws=B, rank=C, m_tiles_per_peer=D
+            )
+            n = cco.fusion_ar_tile_n(linear=i, n_blocks=A)
         elif KIND == 1:
-            m = cco.fusion_rowmajor_tile_m(i, A)
-            n = cco.fusion_rowmajor_tile_n(i, A)
+            m = cco.fusion_rowmajor_tile_m(linear=i, n_blocks=A)
+            n = cco.fusion_rowmajor_tile_n(linear=i, n_blocks=A)
         elif KIND == 2:
-            m = cco.fusion_a2a_tile_m(i, A, B, C, D)
-            n = cco.fusion_a2a_tile_n(i, A, B, C, D)
+            m = cco.fusion_a2a_tile_m(linear=i, nbp=A, ws=B, rank=C, stripe=D)
+            n = cco.fusion_a2a_tile_n(linear=i, nbp=A, ws=B, rank=C, stripe=D)
         elif KIND == 3:
-            m = cco.fusion_agg_tile_m(i, A, B, C, D, E, F)
-            n = cco.fusion_agg_tile_n(i, A, B)
+            m = cco.fusion_agg_tile_m(
+                t=i, local_tiles=A, nb=B, mtpc=C, ws=D, rank=E, mt_local=F
+            )
+            n = cco.fusion_agg_tile_n(t=i, local_tiles=A, nb=B)
         else:
-            m = cco.fusion_a2ag_tile_m(i, A, B)
-            n = cco.fusion_a2ag_tile_n(i, A, B)
+            m = cco.fusion_a2ag_tile_m(t=i, tiles=A, nb=B)
+            n = cco.fusion_a2ag_tile_n(t=i, tiles=A, nb=B)
         tl.store(out + 2 * i, m, mask=ok)
         tl.store(out + 2 * i + 1, n, mask=ok)
 
@@ -363,3 +488,114 @@ def test_device_walk_hooks_match_the_mirrors():
         agg_tile(t, local, nb, mtpc, ws, rank, mt_local) for t in range(total)
     ]
     assert run(4, 64, 64, 8) == [a2ag_tile(t, 64, 8) for t in range(64)]
+
+
+# ---- candidate hooks next to the installed ones ----
+
+# The candidate: the installed source with one walk changed, so a kernel that
+# calls both tells them apart.
+_SKEW = 1000
+
+
+def _candidate_source(tmp_path):
+    text = _hooks_source().read_text()
+    old = "CCO_DEV int cco_fusion_ar_tile_n(int linear, int nBlocks) { return linear % nBlocks; }"
+    assert old in text
+    path = tmp_path / "cco_fusion_hooks.hpp"
+    path.write_text(
+        text.replace(
+            old,
+            "CCO_DEV int cco_fusion_ar_tile_n(int linear, int nBlocks) {\n"
+            f"  return linear % nBlocks + {_SKEW};\n}}",
+        )
+    )
+    return path
+
+
+_CANDIDATE = None  # the candidate's Triton module: a kernel reads it as a global
+
+
+@pytest.mark.skipif(not _device_available(), reason="needs a GPU and the SDMA bitcode")
+def test_device_candidate_hooks_run_next_to_the_installed_ones_triton(tmp_path):
+    import torch
+    import triton
+    import triton.language as tl
+
+    from mori.ir.triton import cco
+
+    global _CANDIDATE
+    lib = fusion.compile_hooks(_candidate_source(tmp_path), name="cand")
+    _CANDIDATE = lib.triton
+
+    @triton.jit
+    def both(out, NB: tl.constexpr, BLOCK: tl.constexpr):
+        i = tl.arange(0, BLOCK)
+        tl.store(out + 2 * i, cco.fusion_ar_tile_n(linear=i, n_blocks=NB))
+        tl.store(out + 2 * i + 1, _CANDIDATE.fusion_ar_tile_n(linear=i, n_blocks=NB))
+
+    @triton.jit
+    def installed(out, NB: tl.constexpr, BLOCK: tl.constexpr):
+        i = tl.arange(0, BLOCK)
+        tl.store(out + i, cco.fusion_ar_tile_n(linear=i, n_blocks=NB))
+
+    out = torch.full((128,), -1, dtype=torch.int32, device="cuda")
+    both[(1,)](out, 7, BLOCK=64, extern_libs=lib.extern_libs())
+    torch.cuda.synchronize()
+    assert [tuple(p) for p in out.view(-1, 2).tolist()] == [
+        (i % 7, i % 7 + _SKEW) for i in range(64)
+    ]
+    # A kernel of the installed hooks alone, in the same process, is untouched.
+    out = torch.full((64,), -1, dtype=torch.int32, device="cuda")
+    installed[(1,)](out, 7, BLOCK=64, extern_libs=cco.get_extern_libs())
+    torch.cuda.synchronize()
+    assert out.tolist() == [i % 7 for i in range(64)]
+
+
+# FlyDSL reads a kernel's source back, so its kernel lives in a file.
+_FLYDSL_WORKER = r"""
+import json, sys
+import torch
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr.typing import Int64
+from mori.cco.device.flydsl import _bindings as raw_cco, buffer
+from mori.cco.device.fusion import compile_hooks
+
+H = compile_hooks(sys.argv[1], name="cand").flydsl
+
+@flyc.kernel(known_block_size=[64, 1, 1])
+def both(addr: Int64):
+    rsrc = buffer.create_buffer_resource_from_addr(fx.Int64(addr))
+    b = fx.Int32(fx.block_idx.x)
+    mine = fx.Int32(raw_cco.cco_fusion_ar_tile_n(linear=b, n_blocks=7))
+    cand = fx.Int32(H.cco_fusion_ar_tile_n(linear=b, n_blocks=7))
+    buffer.buffer_store(mine, rsrc, b * fx.Int32(2))
+    buffer.buffer_store(cand, rsrc, b * fx.Int32(2) + fx.Int32(1))
+
+@flyc.jit
+def run(addr: Int64, stream=fx.Stream(None)):
+    both(addr).launch(grid=(32, 1, 1), block=[64, 1, 1], stream=stream)
+
+x = torch.full((64,), -1, dtype=torch.int32, device="cuda")
+run(x.data_ptr())
+torch.cuda.synchronize()
+print("RESULT " + json.dumps(x.view(-1, 2).tolist()))
+"""
+
+
+@pytest.mark.skipif(not _device_available(), reason="needs a GPU and the SDMA bitcode")
+def test_device_candidate_hooks_run_next_to_the_installed_ones_flydsl(tmp_path):
+    pytest.importorskip("flydsl")
+    worker = tmp_path / "worker.py"
+    worker.write_text(_FLYDSL_WORKER)
+    run = subprocess.run(
+        [sys.executable, str(worker), str(_candidate_source(tmp_path))],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env=os.environ.copy(),
+    )
+    lines = [x for x in run.stdout.splitlines() if x.startswith("RESULT ")]
+    assert run.returncode == 0 and lines, run.stdout[-3000:] + run.stderr[-3000:]
+    got = [tuple(p) for p in json.loads(lines[-1][len("RESULT ") :])]
+    assert got == [(b % 7, b % 7 + _SKEW) for b in range(32)]

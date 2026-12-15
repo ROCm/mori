@@ -63,7 +63,7 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Int64
 
 from mori.cco.device.flydsl import _bindings as raw_cco
-from mori.cco.device.fusion import COUNTER_ORDERS, Segment, segment_args
+from mori.cco.device.fusion import COUNTER_ORDERS, Segment
 
 from ._gemm_a8w8_8wave import (
     G2SLoader,
@@ -183,18 +183,16 @@ def compile_fused_gemm_scatter_bf16(
     slice_bytes = cfg.scatter_slice_bytes
     # The hook's payload, one segment: the chunk's C rows, from this rank's input
     # region (the destination's slice) into the destination's recv slot.
-    hook_segments = (
-        segment_args(
-            Segment(
-                src=in_off,
-                src_peer=slice_bytes,
-                dst=my_recv_slot,
-                chunk=chunk_bytes,
-                width=chunk_bytes,
-            )
+    hook_seg0 = (
+        Segment(
+            src=in_off,
+            src_peer=slice_bytes,
+            dst=my_recv_slot,
+            chunk=chunk_bytes,
+            width=chunk_bytes,
         )
         if fuse
-        else ()
+        else None
     )
 
     # The bf16 mainloop's waits (_gemm_a16w16_8wave's users carry the derivation).
@@ -258,16 +256,16 @@ def compile_fused_gemm_scatter_bf16(
         if const_expr(hook_walk):
             block_m = fx.Int32(
                 raw_cco.cco_fusion_ar_tile_m(
-                    fx.Int32(fx.block_idx.x),
-                    fx.Int32(n_blocks_const),
-                    fx.Int32(ws),
-                    fx.Int32(rank),
-                    fx.Int32(m_tiles_per_peer),
+                    linear=fx.block_idx.x,
+                    n_blocks=n_blocks_const,
+                    ws=ws,
+                    rank=rank,
+                    m_tiles_per_peer=m_tiles_per_peer,
                 )
             )
             block_n = fx.Int32(
                 raw_cco.cco_fusion_ar_tile_n(
-                    fx.Int32(fx.block_idx.x), fx.Int32(n_blocks_const)
+                    linear=fx.block_idx.x, n_blocks=n_blocks_const
                 )
             )
         elif const_expr(rotated):
@@ -436,25 +434,22 @@ def compile_fused_gemm_scatter_bf16(
         # calls it after its C stores); no pipe, no compact layout ----
         if const_expr(fuse):
             raw_cco.cco_fusion_ar_tile_done(
-                fx.Int64(dev_comm),
-                fx.Int64(win),
-                fx.Int32(block_m),
-                fx.Int32(rank),
-                fx.Int32(M),
-                fx.Int32(slice_rows),
-                fx.Int32(BLOCK_M),
-                fx.Int32(n_blocks_const),
-                fx.Int32(m_tiles_per_chunk),
-                fx.Int32(chunks),
-                fx.Int64(counter_off),
-                fx.Int64(lock_off),
-                fx.Int32(sdma_queues),
-                fx.Int32(1 if emit_put else 0),
-                fx.Int32(COUNTER_ORDERS[atomic_order]),
-                fx.Int32(0),
-                fx.Int64(0),
-                fx.Int64(0),
-                *[fx.Int64(v) for v in hook_segments],
+                dc=dev_comm,
+                win=win,
+                block_m=block_m,
+                rank=rank,
+                m=M,
+                slice_rows=slice_rows,
+                block_rows=BLOCK_M,
+                n_blocks=n_blocks_const,
+                m_tiles_per_chunk=m_tiles_per_chunk,
+                chunks=chunks,
+                counter_off=counter_off,
+                lock_off=lock_off,
+                queues=sdma_queues,
+                emit_put=1 if emit_put else 0,
+                ctr_order=COUNTER_ORDERS[atomic_order],
+                seg0=hook_seg0,
             )
 
     @flyc.jit

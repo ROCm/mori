@@ -28,9 +28,10 @@ Two pieces:
 
 * :func:`_ffi` — pairs a ``flydsl.expr.extern.ffi`` prototype with the cco device
   bitcode via ``link_extern`` so every binding auto-links
-  ``libmori_cco_device.bc``. Construction is lazy: the bitcode is located only on
-  first call (the ``.bc`` need not exist at import). cco has no global singleton
-  state, so ``module_init_fn`` is always ``None``.
+  ``libmori_cco_device.bc`` (or another bitcode it is given: candidate fusion
+  hooks, ``mori.cco.device.fusion.compile_hooks``). Construction is lazy: the
+  bitcode is located only on first call (the ``.bc`` need not exist at import).
+  cco has no global singleton state, so ``module_init_fn`` is always ``None``.
 
 * :func:`cco_struct` — a method-carrying FlyDSL struct decorator. ``@fx.struct``
   rebuilds a data-only class from the field annotations (dropping methods);
@@ -66,26 +67,41 @@ def _load_flydsl():
 
 
 class _LazyExtern:
-    """Builds the linked extern on first call (defers bitcode lookup), per bitcode."""
+    """Builds the linked extern on first call (defers bitcode lookup), per bitcode.
 
-    def __init__(self, symbol, args, ret, pure=False):
+    ``bitcode`` is the path (or a callable returning it) of the bitcode that
+    defines ``symbol``. None is the cco device bitcode for the arch the kernel
+    is compiled for, with its NIC parameters. FlyDSL links it into each kernel
+    that calls the extern, so kernels in one process can link different
+    bitcodes. ``on_link(path)`` runs once per bitcode, before its first call.
+    """
+
+    def __init__(self, symbol, args, ret, pure=False, bitcode=None, on_link=None):
         self._symbol, self._args, self._ret, self._pure = symbol, list(args), ret, pure
+        self._bitcode, self._on_link = bitcode, on_link
         self._by_bitcode = {}
 
     def __call__(self, *args):
-        # The arch FlyDSL compiles this kernel for: FLYDSL_GPU_ARCH, else this machine's
-        # GPU; FlyDSL <= 0.4 reads ARCH first, which get_rocm_arch() alone would miss.
-        try:
-            from flydsl.compiler.backends import get_backend
+        if self._bitcode is None:
+            # The arch FlyDSL compiles this kernel for: FLYDSL_GPU_ARCH, else this
+            # machine's GPU; FlyDSL <= 0.4 reads ARCH first, which get_rocm_arch()
+            # alone would miss.
+            try:
+                from flydsl.compiler.backends import get_backend
 
-            arch = get_backend().target.arch
-        except (ImportError, RuntimeError):  # older FlyDSL, or no target named
-            arch = None  # this machine's, as find_cco_link_libs() detects it
-        # Asked on every call (the lookup caches): the arch and MORI_CCO_NIC may
-        # differ from one kernel to the next.
-        bitcode, *params = find_cco_link_libs(arch)
+                arch = get_backend().target.arch
+            except (ImportError, RuntimeError):  # older FlyDSL, or no target named
+                arch = None  # this machine's, as find_cco_link_libs() detects it
+            # Asked on every call (the lookup caches): the arch and MORI_CCO_NIC may
+            # differ from one kernel to the next.
+            bitcode, *params = find_cco_link_libs(arch)
+        else:
+            bitcode = self._bitcode() if callable(self._bitcode) else self._bitcode
+            params = []
         fn = self._by_bitcode.get(bitcode)
         if fn is None:
+            if self._on_link is not None:
+                self._on_link(bitcode)
             ffi, link_extern = _load_flydsl()
             fn = self._by_bitcode[bitcode] = link_extern(
                 ffi(self._symbol, self._args, self._ret, is_pure=self._pure),
@@ -107,9 +123,10 @@ class _LazyExtern:
         return out
 
 
-def _ffi(symbol, args, ret, pure=False):
-    """Lazy ``link_extern(ffi(...), bitcode_path=libmori_cco_device.bc)`` plus its NIC parameters."""
-    return _LazyExtern(symbol, args, ret, pure=pure)
+def _ffi(symbol, args, ret, pure=False, bitcode=None, on_link=None):
+    """Lazy ``link_extern(ffi(...), bitcode_path=...)``: by default
+    libmori_cco_device.bc plus its NIC parameters."""
+    return _LazyExtern(symbol, args, ret, pure=pure, bitcode=bitcode, on_link=on_link)
 
 
 # ── method-carrying struct decorator ──

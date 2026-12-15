@@ -85,11 +85,7 @@ from flydsl.expr.typing import Vector as Vec
 
 import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
-from mori.cco.device.fusion import (
-    COUNTER_ORDERS,
-    Segment,
-    segment_args,
-)
+from mori.cco.device.fusion import COUNTER_ORDERS, Segment
 
 from ._compat import (
     CM_CACHED,
@@ -1233,32 +1229,27 @@ def compile_fused_gemm_scatter(
     # The compact recv layout keeps no slot for the receiver itself: a
     # destination below this rank takes the push one slot lower.
     compact_skip = recv_slot_stride if compact_recv else 0
-    hook_segments = ()
+    hook_seg0 = hook_seg1 = None
     if hook_tail:
-        hook_segments = segment_args(
-            Segment(
-                src=cfg.input_off,
-                src_peer=cfg.scatter_slice_bytes,
-                dst=(
-                    recv_base_off + rank * recv_slot_stride
-                    if compact_recv
-                    else cfg.recv_slot_off(rank) if cfg.recv_slots else 0
-                ),
-                chunk=chunk_bytes,
-                width=chunk_bytes,
+        hook_seg0 = Segment(
+            src=cfg.input_off,
+            src_peer=cfg.scatter_slice_bytes,
+            dst=(
+                recv_base_off + rank * recv_slot_stride
+                if compact_recv
+                else cfg.recv_slot_off(rank) if cfg.recv_slots else 0
             ),
-            (
-                Segment(
-                    src=cfg.input_scale_off,
-                    src_peer=cfg.scatter_scale_slice_bytes,
-                    dst=cfg.recv_scale_slot_off(rank),
-                    chunk=m_tiles_per_chunk * BLOCK_M * (N // BLOCK_N) * 4,
-                    width=chunk_bytes * 4 // BLOCK_N,
-                )
-                if fp8_scatter
-                else None
-            ),
+            chunk=chunk_bytes,
+            width=chunk_bytes,
         )
+        if fp8_scatter:
+            hook_seg1 = Segment(
+                src=cfg.input_scale_off,
+                src_peer=cfg.scatter_scale_slice_bytes,
+                dst=cfg.recv_scale_slot_off(rank),
+                chunk=m_tiles_per_chunk * BLOCK_M * (N // BLOCK_N) * 4,
+                width=chunk_bytes * 4 // BLOCK_N,
+            )
 
     # The kernel body reads these as compile-time constants. They are bound to
     # scalars here, not read off ``cfg`` inside it, because FlyDSL keys its
@@ -1355,16 +1346,16 @@ def compile_fused_gemm_scatter(
         if const_expr(hook_walk):
             block_m = fx.Int32(
                 raw_cco.cco_fusion_ar_tile_m(
-                    fx.Int32(fx.block_idx.x),
-                    fx.Int32(n_blocks_const),
-                    fx.Int32(ws),
-                    fx.Int32(rank),
-                    fx.Int32(m_tiles_per_peer),
+                    linear=fx.block_idx.x,
+                    n_blocks=n_blocks_const,
+                    ws=ws,
+                    rank=rank,
+                    m_tiles_per_peer=m_tiles_per_peer,
                 )
             )
             block_n = fx.Int32(
                 raw_cco.cco_fusion_ar_tile_n(
-                    fx.Int32(fx.block_idx.x), fx.Int32(n_blocks_const)
+                    linear=fx.block_idx.x, n_blocks=n_blocks_const
                 )
             )
         elif const_expr(relaxed_rows and rotated):
@@ -1941,25 +1932,26 @@ def compile_fused_gemm_scatter(
             # signals the pipelined reduce; with chunk_bands, a destination's
             # last chunk may be short.
             raw_cco.cco_fusion_ar_tile_done(
-                fx.Int64(dev_comm),
-                fx.Int64(win),
-                fx.Int32(block_m),
-                fx.Int32(rank),
-                fx.Int32(M),
-                fx.Int32(slice_rows),
-                fx.Int32(BLOCK_M),
-                fx.Int32(n_blocks_const),
-                fx.Int32(m_tiles_per_chunk),
-                fx.Int32(chunks),
-                fx.Int64(counter_off),
-                fx.Int64(lock_off),
-                fx.Int32(sdma_queues),
-                fx.Int32(1 if emit_put else 0),
-                fx.Int32(COUNTER_ORDERS[atomic_order]),
-                fx.Int32(pipe_group_chunks),
-                fx.Int64(pipe_posted_off if pipe_groups else 0),
-                fx.Int64(compact_skip),
-                *[fx.Int64(v) for v in hook_segments],
+                dc=dev_comm,
+                win=win,
+                block_m=block_m,
+                rank=rank,
+                m=M,
+                slice_rows=slice_rows,
+                block_rows=BLOCK_M,
+                n_blocks=n_blocks_const,
+                m_tiles_per_chunk=m_tiles_per_chunk,
+                chunks=chunks,
+                counter_off=counter_off,
+                lock_off=lock_off,
+                queues=sdma_queues,
+                emit_put=1 if emit_put else 0,
+                ctr_order=COUNTER_ORDERS[atomic_order],
+                pipe_group_chunks=pipe_group_chunks,
+                posted_off=pipe_posted_off if pipe_groups else 0,
+                compact_skip=compact_skip,
+                seg0=hook_seg0,
+                seg1=hook_seg1,
             )
 
     @flyc.jit
