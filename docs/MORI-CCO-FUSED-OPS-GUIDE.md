@@ -126,7 +126,8 @@ with Communicator.init(world, rank, UniqueId.from_bytes(uid[0]), per_rank_vmm=vm
 | `GemmReduceScatterOp` | `(world, m_max=, n=, k=, quant=, block_m=, max_shapes=)` |
 | `GemmA2AOp` | `(world, n=, m_max=, quant=, max_shapes=, chunks=)` |
 | `GemmAgOp` | `(world, n=, m_max=, out_dtype=, max_chunks=)` |
-| `AgGemmOp`, `A2aGemmOp` | `(world, k=, m_max=)` |
+| `AgGemmOp` | `(world, k=, m_max=)` |
+| `A2aGemmOp` | `(world, k=, m_max=, dtype=, chunks=)` |
 
 **Padding.** M has to be a multiple of a tile granule, and the same on every
 rank. `op.padded_m(m)` gives the padded count. `op.pad_rows(x, m_pad)`

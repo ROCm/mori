@@ -516,9 +516,11 @@ this branch's history.
 `kernels_fused_bf16.compile_bf16_gemm_a2a` is the fused path on a bf16 GEMM:
 `gemm_ag`'s 8-wave bf16 mainloop (bf16 `A [M, K]` and `B [N, K]` as stored, no
 preshuffle, no scales) with this op's destination map, staging store and tail,
-at 128x128, 128x256, 256x128 or 256x256. `GemmA2AOp` still takes fp8 only; the
-bf16 kernel is reached through `compile_bf16_gemm_a2a`, as the bench's
-`--quant bf16` and `tests/python/cco/test_gemm_a2a.py` do.
+at 128x128, 128x256, 256x128 or 256x256. `GemmA2AOp(quant="bf16")` runs it at
+256x256 with the fused defaults below: `op(a, b)`, bf16 `a [M, K]` and the
+weight `b [N, K]` as stored, no scales, `M` padded to 128 rows (`padded_m`).
+The bench's `--quant bf16` and `tests/python/cco/test_gemm_a2a.py` call
+`compile_bf16_gemm_a2a` directly.
 
 The shape it was built for is MiniMax-H3's DiT under Ulysses-8: `K = 5376`,
 `N = 21504` (q|k|v, 56 heads of 128 each), so a rank's shard is 2688 columns,
@@ -583,7 +585,7 @@ What is left, in three parts:
 (`n % (world_size * 128) == 0`), at least one tile wide, and an `m` of whole
 128-row granules. What a kernel stores is narrower:
 
-* **The fp8 kernel, and so `GemmA2AOp`, stores whole tiles:**
+* **The fp8 kernel, and so `GemmA2AOp` with an fp8 `quant`, stores whole tiles:**
   `n % (world_size * 256) == 0`, which for P=8 means **N must be a multiple of
   2048**, and `m % block_m == 0`. That is not an arbitrary tile rule: a
   destination's column run has to be a whole number of GEMM tiles or a tile
@@ -591,11 +593,12 @@ What is left, in three parts:
   checks N before it allocates, and `compile_fused_gemm_a2a` refuses a ragged
   shard or a partial row tile.
 * **The bf16 kernel also takes a ragged shard and a partial last row tile**
-  (above).
+  (above), and so does `GemmA2AOp(quant="bf16")`: N a multiple of
+  `world_size * 128` with a shard at least 256 wide, M a multiple of 128.
 
 Checked against real QKV widths at P=8:
 
-| model | K | N | s | fp8 (`GemmA2AOp`) | bf16 kernel, 256x256 |
+| model | K | N | s | fp8 kernel | bf16 kernel, 256x256 (`quant="bf16"`) |
 |---|---:|---:|---:|---|---|
 | Llama-3.1-8B | 4096 | 6144 | 768 | ok | ok |
 | Llama-3.1-70B | 8192 | 10240 | 1280 | ok | ok |

@@ -57,8 +57,16 @@ sys.path.insert(
 import bench_gemm_a2a as B  # noqa: E402  (operands and reference only)
 
 #: Below fp8's own floor (1.66e-3 at these operands) with headroom; a missing or
-#: stale block lands near 1.0.
+#: stale block lands near 1.0. bf16's output rounding lands at the same floor.
 TOL = 3e-3
+#: The bf16 cases' shape: a ragged shard (8 x 384 columns, 1.5 tiles of 256 per
+#: destination, as MiniMax-H3's 2688 is 10.5) and, in M_PLAN, a partial last row
+#: tile (896 rows, 3.5 tiles of 256, as its 3968 is 15.5).
+BF16_N, BF16_K = 3072, 1024
+#: (M, salt) of the eager calls, then the graph's M, per quant.
+M_PLAN = {"bf16": ((2048, 1), (896, 2), (2048, 3))}
+DEFAULT_M_PLAN = ((2048, 1), (1024, 2), (2048, 3))
+GRAPH_M = {"bf16": 896}
 #: An explicit chunks= above the 16 a fused chunk plan holds, at an M whose row
 #: tiles have divisors above 16 (4096: 32 tiles of 128), then at 2048 (16).
 BIG_CHUNKS = 32
@@ -83,6 +91,9 @@ def _seed(src: int, salt: int) -> int:
 
 def _inputs(src, salt, m, n, k, quant):
     a, b, sa, sb = B.make_operands(_seed(src, salt), m, n, k, quant)
+    if quant == "bf16":
+        # bf16 takes the weight as stored and no scales.
+        return a, b
     if quant == "mxfp8":
         sa_arg, sb_arg = preshuffle_a_scale(sa), sb.to(torch.int32).t().contiguous()
     else:
@@ -106,14 +117,14 @@ def _worst(recv, rank, world, salt, m, n, k, quant):
 def case_correct(op, rank, world, n, k, quant, m_plan=None, graph_m=None):
     """Two M values on one instance, alternating, then a captured graph."""
     out = []
-    for m, salt in m_plan or ((2048, 1), (1024, 2), (2048, 3)):
+    for m, salt in m_plan or M_PLAN.get(quant, DEFAULT_M_PLAN):
         recv = op(*_inputs(rank, salt, m, n, k, quant))
         torch.cuda.synchronize()
         out.append(("eager", m, _worst(recv, rank, world, salt, m, n, k, quant)[0]))
     # Graph: capture on static inputs, then refill them and replay. The call
     # counter lives on the device, so the credit and the barrier advance per
     # replay exactly as they do per eager call.
-    m = graph_m or 2048
+    m = graph_m or GRAPH_M.get(quant, 2048)
     static = [t.clone() for t in _inputs(rank, 4, m, n, k, quant)]
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
@@ -164,8 +175,9 @@ def case_reject(comm, n, k):
     first = comm.create_dev_comm(reqs)
 
     def verdict(**kw):
+        kw = {"n": n, **kw}
         try:
-            with GemmA2AOp(comm, n=n, m_max=256, **kw):
+            with GemmA2AOp(comm, m_max=256, **kw):
                 return "accepted"
         except (ValueError, RuntimeError) as e:
             return f"rejected: {type(e).__name__}"
@@ -175,6 +187,11 @@ def case_reject(comm, n, k):
         "k128": verdict(k=128),
         "one_queue": verdict(k=k, sdma_queues=1),
         "two_queues": verdict(k=k, sdma_queues=2),
+        # bf16: a ragged shard is fine, a shard that is not whole 128-column
+        # granules or K below two 64-wide steps is not.
+        "bf16_ragged": verdict(k=k, quant="bf16", n=BF16_N),
+        "bf16_n_not_granules": verdict(k=k, quant="bf16", n=BF16_N + 8 * 64),
+        "bf16_k64": verdict(k=64, quant="bf16", n=BF16_N),
     }
     first.close()
     return out
@@ -307,6 +324,17 @@ def main() -> int:
         runs += [
             (
                 "correct",
+                mode,
+                "bf16",
+                False,
+                f"correct/{mode}/bf16",
+                {"n": BF16_N, "k": BF16_K},
+            )
+            for mode in ("fused", "split")
+        ]
+        runs += [
+            (
+                "correct",
                 "fused",
                 "ptpc",
                 False,
@@ -398,9 +426,7 @@ def main() -> int:
                 elif case == "correct":
                     res = case_correct(op, rank, world, n, k, quant, **plan)
                 else:
-                    res = case_race(
-                        op, rank, world, args.n, args.k, quant, args.victim_delay_ms
-                    )
+                    res = case_race(op, rank, world, n, k, quant, args.victim_delay_ms)
                 torch.cuda.synchronize()
             results.append((key, res))
     for key, res in results:
