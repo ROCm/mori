@@ -19,8 +19,9 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Eager, rank-local refill of selected KV rows into engine-owned slots."""
+"""Rank-local sparse KV refill into engine-owned slots."""
 
 from .refill import SparseRefill, snapshot_plan
+from .store import SparseKV
 
-__all__ = ["SparseRefill", "snapshot_plan"]
+__all__ = ["SparseKV", "SparseRefill", "snapshot_plan"]
