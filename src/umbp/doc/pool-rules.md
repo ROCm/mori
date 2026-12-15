@@ -85,7 +85,9 @@ class, is skipped.
 key, or none. A label is the caller's own name for the object, for example a
 hash of what it holds. UMBP keeps it with the key and never reads it; the
 listing of section 6 gives it back. A call without labels leaves the labels
-the keys have.
+the keys have. A put takes the labels of its keys too (`labels` of the batch
+puts, `label` of `put_from_ptr`). Either way the labels are one per key or
+they are ignored whole: a list of another length labels nothing.
 
 ### 2. Write a table
 
@@ -245,7 +247,7 @@ slice at a time: `slice_us` microseconds (default 20, at most 1000) and at
 most 1024 objects, with nothing allocated while it is held. Through the
 standalone server one call takes as many slices as `max_objects` needs and
 sleeps `gap_us` between two; a client in the store's own process takes one
-slice a call. A put or a get therefore waits for one slice at most, however
+slice a call. `max_objects` 0, the default, is the default step either way. A put or a get therefore waits for one slice at most, however
 many objects there are.
 
 What is listed is not one instant: an object stored or dropped while the
