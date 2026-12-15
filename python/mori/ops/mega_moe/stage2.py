@@ -369,8 +369,9 @@ def build_combine(
                     # this counter once per call when the last put lands. One
                     # signal per (src, queue) per call, so the running total is
                     # the call number.
-                    cco.DevComm(arg_dev_comm).sdma().wait_signal(
-                        tid, 0, fx.Int64(phase)
+                    # (the slot's low 32 bits against the i32 call number, wrap-safe)
+                    comm_ops.spin_until_signal_i32(
+                        fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), phase
                     )
                     comm_ops.fence_system_acquire()
         fx.barrier()

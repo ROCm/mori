@@ -174,14 +174,16 @@ def kernel_of(launch):
     raise ValueError("no kernel function in the launcher's closure")
 
 
+def hbar_b_off(num_cu):
+    """Byte offset of handoff B's counters in the barrier buffer: past one ``tree_barrier`` region of ``num_cu``
+    workgroups (one counter line per group, then the top counter's)."""
+    return ((num_cu + BAR_GROUP - 1) // BAR_GROUP + 1) * BAR_STRIDE * 4
+
+
 def hbar_words(num_cu):
-    """int32 words of the grid barrier's counters (never reset: launch-numbered, as ``tree_barrier``'s); handoff
-    B's start at byte ``HBAR_B_OFF``."""
-    return 2 * ((num_cu + BAR_GROUP - 1) // BAR_GROUP + 1) * BAR_STRIDE
-
-
-#: byte offset of handoff B's counters in the barrier buffer (room for 256 workgroups' groups)
-HBAR_B_OFF = ((256 + BAR_GROUP - 1) // BAR_GROUP + 1) * BAR_STRIDE * 4
+    """int32 words of the grid barrier's counters (``tree_barrier``'s, launch-numbered); handoff B's start at
+    byte ``hbar_b_off(num_cu)``."""
+    return 2 * hbar_b_off(num_cu) // 4
 
 
 def compile_fused(
@@ -204,6 +206,9 @@ def compile_fused(
     """
     assert 512 % comb_block == 0
     COMB_KEY = 1 + int(bool(skip_handoff_b))
+    if num_cu > 256:
+        raise ValueError(f"num_cu={num_cu}: the fused kernel supports at most 256 workgroups")
+    HB_OFF = hbar_b_off(num_cu)  # a scalar of the JIT key: handoff B's counters
     S1_ONLY = int(bool(stage1_only))
     assert not (S1_ONLY and land), "stage1_only has no landing / combine stamps"
     # scalars (in the JIT key), not a tuple
@@ -320,7 +325,7 @@ def compile_fused(
             st[bid * fx.Int32(SW) + fx.Int32(2)] = t_g2
         # handoff B: GEMM2's rows and inv entries of every workgroup, then the combine (two blocks per WG)
         if const_expr(not skip_handoff_b):
-            tree_barrier(fx.Int64(arg_hbar) + fx.Int64(HBAR_B_OFF), fx.Int32(num_cu), tid, bid, release=True,
+            tree_barrier(fx.Int64(arg_hbar) + fx.Int64(HB_OFF), fx.Int32(num_cu), tid, bid, release=True,
                          acquire=True)
         else:
             fx.barrier()
@@ -346,7 +351,7 @@ def compile_fused(
                 ph_ = ph_ + fx.Int32(1)
                 comm_ops.spin_until_ge_i32_system(
                     fx.Int64(w_.lsa_ptr(LAND_RANK, LAND_FLAGS)) + fx.Int64(tid) * fx.Int64(4), ph_)
-                cco.DevComm(tv("c_dev_comm")).sdma().wait_signal(tid, 0, fx.Int64(ph_))
+                comm_ops.spin_until_signal_i32(fx.Int64(cco.DevComm(tv("c_dev_comm")).sdma().signal_slot(tid, 0)), ph_)
             fx.barrier()
             t_l = memrealtime()
             if tid == fx.Int32(0):

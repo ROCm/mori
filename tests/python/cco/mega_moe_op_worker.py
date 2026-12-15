@@ -44,7 +44,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from mori.cco import Communicator, UniqueId
-from mori.ops.mega_moe import MegaMoeOp, preshuffle_weights
+from mori.ops.mega_moe import MegaMoeOp, MegaMoeWeights, preshuffle_weights
 
 #: DeepSeek-V4-Flash's MoE layer, with fewer experts to keep the reference small.
 NET = dict(hidden=5120, inter=2304, experts=64, topk=6, swiglu_limit=10.0)
@@ -120,22 +120,29 @@ class Model:
             torch.stack(q1), torch.cat(s1), torch.stack(q2), torch.cat(s2)
         )
 
-    def inputs(self, src, tokens, salt):
-        """Rank ``src``'s ``(x, topk_ids, topk_weights)`` for ``salt``; any rank can rebuild them."""
+    def inputs(self, src, tokens, salt, kind="uniform"):
+        """Rank ``src``'s ``(x, topk_ids, topk_weights)`` for ``salt``; any rank can rebuild them.
+        ``kind``: ``uniform``; ``hot``: every route on rank 0's experts; ``minus1``: 30 % of the
+        slots and every 7th token's whole row are ``-1`` (no expert)."""
         H, E, K = NET["hidden"], NET["experts"], NET["topk"]
         g = torch.Generator(device="cuda").manual_seed(7919 * salt + src)
         x = torch.randn((tokens, H), device="cuda", generator=g).to(torch.bfloat16)
-        scores = torch.randn((tokens, E), device="cuda", generator=g)
+        scores = torch.randn((tokens, self.epr if kind == "hot" else E), device="cuda", generator=g)
         w, ids = torch.topk(scores, K, dim=-1)
-        return x, ids.to(torch.int32), w.softmax(-1)
+        ids = ids.to(torch.int32)
+        if kind == "minus1":
+            drop = torch.rand((tokens, K), device="cuda", generator=g) < 0.3
+            drop[::7] = True
+            ids = torch.where(drop, torch.full_like(ids, -1), ids)
+        return x, ids, w.softmax(-1)
 
-    def reference(self, tokens, salt):
+    def reference(self, tokens, salt, kind="uniform"):
         """This rank's output for every rank's ``tokens[src]`` inputs at ``salt``."""
         inter, lim = NET["inter"], NET["swiglu_limit"]
-        tmax = max(tokens)
+        tmax = max(max(tokens), 1)
         out = torch.zeros((self.world, tmax, NET["hidden"]), device="cuda")
         for src in range(self.world):
-            x, ids, wts = self.inputs(src, tokens[src], salt)
+            x, ids, wts = self.inputs(src, tokens[src], salt, kind)
             xq = mx_fp8(x.float())
             for le in range(self.epr):
                 t, k = (ids == self.rank * self.epr + le).nonzero(as_tuple=True)
@@ -154,11 +161,18 @@ class Model:
 
 
 def check(out, ref):
-    """(ok, rows over ROW_TOL, worst row rel. error, relL2) of this rank's output."""
+    """(ok, rows over ROW_TOL, worst row rel. error, relL2) of this rank's output. A reference
+    row of zeros (a token of only ``-1`` ids) must come back as zeros."""
     out, ref = out.float(), ref.float()
+    if out.shape != ref.shape:
+        return False, -2, float("nan"), float("nan")
+    if out.numel() == 0:
+        return True, 0, 0.0, 0.0
     if not torch.isfinite(out).all():
         return False, -1, float("nan"), float("nan")
+    zero = ref.norm(dim=1) == 0
     err = (out - ref).norm(dim=1) / ref.norm(dim=1).clamp_min(1e-6)
+    err = torch.where(zero, out.abs().amax(dim=1), err)
     bad = int((err > ROW_TOL).sum())
     rel = float((out - ref).norm() / ref.norm().clamp_min(1e-6))
     return bad == 0, bad, round(float(err.max()), 4), round(rel, 5)
@@ -172,17 +186,17 @@ def case_correct(op, model, world):
     checks, ok = [], True
     for i, m in enumerate(M_PLAN):
         x, ids, wts = model.inputs(model.rank, m, salt=i)
-        out = op(x, ids, wts).clone()
+        out = op(x, wts, ids).clone()
         r = check(out, model.reference([m] * world, salt=i))
         checks.append([m, *r[1:]])
         ok &= r[0]
     m = 1024
     x, ids, wts = model.inputs(model.rank, m, salt=100)
-    op(x, ids, wts)
+    op(x, wts, ids)
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        y = op(x, ids, wts)
+        y = op(x, wts, ids)
     for salt in (101, 102):
         nx, nids, nwts = model.inputs(model.rank, m, salt=salt)
         x.copy_(nx), ids.copy_(nids), wts.copy_(nwts)
@@ -211,10 +225,79 @@ def case_skew(op, model, world):
     for j, (x, ids, wts) in enumerate(ins):
         if j % world == model.rank:
             torch.cuda._sleep(20_000_000)
-        outs.append(op(x, ids, wts).clone())
+        outs.append(op(x, wts, ids).clone())
     torch.cuda.synchronize()
     res = [check(o, model.reference(tokens, salt=200 + j)) for j, o in enumerate(outs)]
     return {"ok": all(r[0] for r in res), "checks": [r[1:] for r in res]}
+
+
+def case_routes(op, model, world):
+    """Every route on rank 0's experts (rank 0 receives every row: P2P fallback rows), ``-1`` ids,
+    and the last rank with no tokens."""
+    checks, ok = [], True
+    for kind, tokens in (
+        ("hot", [2048] * world),
+        ("minus1", [1024] * world),
+        ("uniform", [1024] * (world - 1) + [0]),
+    ):
+        salt = 300 + len(checks)
+        x, ids, wts = model.inputs(model.rank, tokens[model.rank], salt, kind)
+        out = op(x, wts, ids).clone()
+        r = check(out, model.reference(tokens, salt, kind))
+        checks.append([kind, tokens[model.rank], *r[1:]])
+        ok &= r[0]
+    return {"ok": ok, "checks": checks}
+
+
+def case_layers(comm, model, model_b, world, m_max):
+    """One instance with no bound weights serving two layers (``weights=`` per call), the
+    second into a caller-owned ``out=``, then layer A again."""
+    checks, ok = [], True
+    with MegaMoeOp(
+        comm, experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"], inter=NET["inter"],
+        m_max=m_max, swiglu_limit=NET["swiglu_limit"],
+    ) as op:  # fmt: skip
+        m = 1024
+        buf = torch.empty((m, NET["hidden"]), dtype=torch.bfloat16, device="cuda")
+        for name, mdl, use_out in (("A", model, False), ("B", model_b, True), ("A2", model, False)):
+            x, ids, wts = mdl.inputs(mdl.rank, m, salt=400)
+            out = op(x, wts, ids, weights=mdl.packed, out=buf if use_out else None).clone()
+            r = check(out, mdl.reference([m] * world, salt=400))
+            checks.append([name, *r[1:]])
+            ok &= r[0]
+        ok &= op(x, wts, ids, weights=model.packed, out=buf).data_ptr() == buf.data_ptr()
+        torch.cuda.synchronize()
+        comm.barrier()
+    return {"ok": ok, "checks": checks}
+
+
+def case_p2p(comm, model, world, m_max):
+    """A return send buffer too small for every row (``send_slack=0.25``): the rows past it take
+    the P2P fallback (CU stores into the token owner's ``comb_inp``)."""
+    with MegaMoeOp(
+        comm, experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"], inter=NET["inter"],
+        m_max=m_max, weights=model.packed, swiglu_limit=NET["swiglu_limit"], send_slack=0.25,
+    ) as op:  # fmt: skip
+        m = m_max
+        x, ids, wts = model.inputs(model.rank, m, salt=500)
+        out = op(x, wts, ids).clone()
+        r = check(out, model.reference([m] * world, salt=500))
+        rows = op.take_overflow_rows()
+        torch.cuda.synchronize()
+        comm.barrier()
+    return {"ok": r[0], "checks": [m, *r[1:]], "rows": rows}
+
+
+def case_big(op, model, world):
+    """Above 4096 tokens per rank (``inv_pipe``) and a count that is not a power of two."""
+    checks, ok = [], True
+    for i, m in enumerate((8192, 5000)):
+        x, ids, wts = model.inputs(model.rank, m, salt=600 + i)
+        out = op(x, wts, ids).clone()
+        r = check(out, model.reference([m] * world, salt=600 + i))
+        checks.append([m, *r[1:]])
+        ok &= r[0]
+    return {"ok": ok, "checks": checks}
 
 
 def case_reject(comm, world):
@@ -223,14 +306,14 @@ def case_reject(comm, world):
     H, inter, E = NET["hidden"], NET["inter"], NET["experts"]
     epr = E // world
     u8 = dict(dtype=torch.uint8, device="cuda")
-    weights = dict(
-        w1=torch.zeros(epr * 2 * inter * H // 2, **u8),
-        w1_scale=torch.zeros(epr * 2 * inter * H // 32, **u8),
-        w2=torch.zeros(epr * H * inter // 2, **u8),
-        w2_scale=torch.zeros(epr * H * inter // 32, **u8),
+    weights = MegaMoeWeights(
+        torch.zeros(epr * 2 * inter * H // 2, **u8),
+        torch.zeros(epr * 2 * inter * H // 32, **u8),
+        torch.zeros(epr * H * inter // 2, **u8),
+        torch.zeros(epr * H * inter // 32, **u8),
     )  # fmt: skip
     base = dict(
-        experts=E, topk=NET["topk"], hidden=H, inter=inter, m_max=128, **weights
+        experts=E, topk=NET["topk"], hidden=H, inter=inter, m_max=128, weights=weights
     )
     out = {}
     for name, kw in {
@@ -238,23 +321,25 @@ def case_reject(comm, world):
         "hidden_not_256": dict(hidden=H - 128),
         "experts_not_divisible": dict(experts=E - 1),
         "topk_zero": dict(topk=0),
-        "weights_wrong_size": dict(w2=weights["w2"][1:]),
+        "weights_wrong_size": dict(weights=weights._replace(w2=weights.w2[1:])),
+        "weights_not_preshuffled_type": dict(weights=tuple(weights)),
+        "m_max_not_pow2": dict(m_max=100),
         "m_max_too_large": dict(m_max=1 << 16),
     }.items():
         try:
             MegaMoeOp(comm, **{**base, **kw}).close()
             out[name] = "accepted"
-        except (ValueError, RuntimeError) as e:
+        except (ValueError, RuntimeError, TypeError) as e:
             out[name] = f"rejected: {type(e).__name__}: {e}"
     return out
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--case", choices=("all", "reject"), required=True)
+    p.add_argument("--case", choices=("all", "big", "reject"), required=True)
     args = p.parse_args()
     rank, world, uid = _setup()
-    m_max = max(M_PLAN)
+    m_max = 8192 if args.case == "big" else max(M_PLAN)
     wb = MegaMoeOp.window_bytes_for(
         world,
         experts=NET["experts"],
@@ -270,18 +355,25 @@ def main():
             model = Model(rank, world)
             with MegaMoeOp(
                 comm, experts=NET["experts"], topk=NET["topk"], hidden=NET["hidden"],
-                inter=NET["inter"], m_max=m_max, w1=model.packed[0], w1_scale=model.packed[1],
-                w2=model.packed[2], w2_scale=model.packed[3], swiglu_limit=NET["swiglu_limit"],
+                inter=NET["inter"], m_max=m_max, weights=model.packed, swiglu_limit=NET["swiglu_limit"],
             ) as op:  # fmt: skip
-                op.self_test()
-                results.append(("self_test", {"ok": True}))
-                results.append(("correct", case_correct(op, model, world)))
-                results.append(("skew", case_skew(op, model, world)))
-                results.append(
-                    ("overflow_rows", {"ok": True, "rows": op.take_overflow_rows()})
-                )
+                if args.case == "big":
+                    results.append(("big", case_big(op, model, world)))
+                else:
+                    op.self_test()
+                    results.append(("self_test", {"ok": True}))
+                    results.append(("correct", case_correct(op, model, world)))
+                    results.append(("skew", case_skew(op, model, world)))
+                    results.append(
+                        ("overflow_rows", {"ok": True, "rows": op.take_overflow_rows()})
+                    )
+                    results.append(("routes", case_routes(op, model, world)))
                 torch.cuda.synchronize()
                 comm.barrier()
+            if args.case == "all":
+                # one instance at a time on a communicator sized for one
+                results.append(("layers", case_layers(comm, model, Model(rank, world, seed=1), world, m_max)))
+                results.append(("p2p", case_p2p(comm, model, world, m_max)))
     for key, res in results:
         gathered = [None] * world
         dist.all_gather_object(gathered, res)

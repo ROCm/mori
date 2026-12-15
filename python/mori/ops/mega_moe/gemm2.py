@@ -160,9 +160,10 @@ PF_MISC_W = 8
 def _spin_ge_from(addr_i64, cur0, val):
     """Spin until the system-scope i32 at ``addr_i64`` reaches ``val``; ``cur0`` is a first
     reading already loaded. Relaxed loads, no acquire (an acquire is a whole-L2 invalidate).
+    Compared as a signed difference: the call counters it waits on wrap at 2^31.
     """
     cur = fx.Int32(cur0)
-    while cur < fx.Int32(val):
+    while (cur - fx.Int32(val)) < fx.Int32(0):
         rocdl.s_sleep(1)
         cur = fx.Int32(comm_ops.load_i32_global_system(addr_i64))
     return cur
@@ -2066,19 +2067,17 @@ def compile_gemm2_8wave_sdma(
                             )
                         else:
                             # F7: row tile t_ // n_blocks (row order), waited for on its ``done`` word (set by
-                            # GEMM1 right after the counter's last add); bounded (~2 s): a flag never set is a bug
-                            # (the item then reads an unfinished row tile -> the checks fail) instead of a hang
+                            # GEMM1 right after the counter's last add). No bound: giving up would compute on a row
+                            # tile GEMM1 has not published (a long stall would return plausible wrong output)
                             v_ = l2_poll(
                                 L2_STATE, fx.Int32(l2_off_done(L2_BMX)) + t_ // n_blocks
                             )
-                            n_ = fx.Int32(0)
-                            while (v_ < fx.Int32(1)) & (n_ < fx.Int32(1 << 20)):
+                            while v_ < fx.Int32(1):
                                 rocdl.s_sleep(1)
                                 v_ = l2_poll(
                                     L2_STATE,
                                     fx.Int32(l2_off_done(L2_BMX)) + t_ // n_blocks,
                                 )
-                                n_ = n_ + fx.Int32(1)
                             comm_ops.store_i32_lds(l2w + fx.Int64(4), t_ // n_blocks)
                         comm_ops.store_i32_lds(
                             l2w, l2_add(L2_STATE, l2_off_head(L2_BMX), 1)

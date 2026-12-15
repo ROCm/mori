@@ -290,7 +290,8 @@ def tree_barrier(bar_addr, nblocks, tid, bid, *, release=True, acquire=True):
 
     Blocks are grouped ``BAR_GROUP`` to a counter; the last block of a group bumps a top
     counter; everyone polls only the top one. Counters are never reset: a group's counter
-    advances by its size per launch, so the launch number is ``old // size``. Each counter
+    advances by its size per launch, so the launch number is ``old // size``. The counters are
+    64-bit (an i32 one would wrap after ~2^26 launches and break the launch number). Each counter
     sits on its own cache line. (``tree_barrier`` of example 11's plan kernel.)
     """
     group = bid // fx.Int32(BAR_GROUP)
@@ -306,19 +307,20 @@ def tree_barrier(bar_addr, nblocks, tid, bid, *, release=True, acquire=True):
         # memory, so those barriers pass ``release=False``.
         if const_expr(release):
             comm_ops.fence_agent_release()
-        old = fx.Int32(
+        size64 = fx.Int64(size)
+        old = fx.Int64(
             comm_ops.atomic_add_agent(
-                bar_addr + fx.Int64(group) * fx.Int64(BAR_STRIDE * 4), fx.Int32(1)
+                bar_addr + fx.Int64(group) * fx.Int64(BAR_STRIDE * 4), fx.Int64(1)
             )
         )
-        launch = old // size
-        if old - launch * size == size - fx.Int32(1):
+        launch = old // size64
+        if old - launch * size64 == size64 - fx.Int64(1):
             comm_ops.atomic_add_agent(
-                bar_addr + fx.Int64(n_groups) * fx.Int64(BAR_STRIDE * 4), fx.Int32(1)
+                bar_addr + fx.Int64(n_groups) * fx.Int64(BAR_STRIDE * 4), fx.Int64(1)
             )
-        comm_ops.spin_until_ge_i32_agent(
+        comm_ops.spin_until_ge_i64_agent(
             bar_addr + fx.Int64(n_groups) * fx.Int64(BAR_STRIDE * 4),
-            (launch + fx.Int32(1)) * n_groups,
+            (launch + fx.Int64(1)) * fx.Int64(n_groups),
         )
         if const_expr(acquire):
             comm_ops.fence_agent_acquire()
@@ -1043,18 +1045,19 @@ def make_prepare_phase(
             if tid == fx.Int32(0):
                 # Two levels, like ``tree_barrier``: ``quant_blocks`` atomics on ONE line cost
                 # ~10 us of the staging phase, so the blocks of a group share a counter and
-                # only the last of each group touches the top one. Counters never reset.
+                # only the last of each group touches the top one. Counters never reset (64-bit, so
+                # they do not wrap).
                 g = (bid - fx.Int32(1)) // fx.Int32(BAR_GROUP)
                 gsize = fx.Int32(NW) - g * fx.Int32(BAR_GROUP)
                 gsize = (gsize < fx.Int32(BAR_GROUP)).select(gsize, fx.Int32(BAR_GROUP))
-                old = fx.Int32(comm_ops.atomic_add_agent(
-                    fx.Int64(arg_done) + fx.Int64(g) * fx.Int64(BAR_STRIDE * 4), fx.Int32(1)))
+                old = fx.Int64(comm_ops.atomic_add_agent(
+                    fx.Int64(arg_done) + fx.Int64(g) * fx.Int64(BAR_STRIDE * 4), fx.Int64(1)))
                 last = fx.Int32(0)
-                if (old + fx.Int32(1)) % gsize == fx.Int32(0):
-                    top = fx.Int32(comm_ops.atomic_add_agent(
+                if (old + fx.Int64(1)) % fx.Int64(gsize) == fx.Int64(0):
+                    top = fx.Int64(comm_ops.atomic_add_agent(
                         fx.Int64(arg_done) + fx.Int64(DONE_TOP) * fx.Int64(BAR_STRIDE * 4),
-                        fx.Int32(1)))
-                    last = ((top + fx.Int32(1)) % fx.Int32(n_done_groups) == fx.Int32(0)).select(
+                        fx.Int64(1)))
+                    last = ((top + fx.Int64(1)) % fx.Int64(n_done_groups) == fx.Int64(0)).select(
                         fx.Int32(1), fx.Int32(0))
                 comm_ops.store_i32_lds(l_last, last)
             fx.barrier()
@@ -1626,7 +1629,7 @@ def scheduler_phase(
         if const_expr(trace):
             for s_ in range_constexpr(npes):
                 if const_expr(s_ != rank):
-                    hit = lvl[s_] >= fx.Int64(sig_base[fx.Int32(s_)] + fx.Int32(1))
+                    hit = (fx.Int32(lvl[s_]) - (sig_base[fx.Int32(s_)] + fx.Int32(1))) >= fx.Int32(0)
                     fresh = hit & (
                         ((seen // fx.Int32(1 << s_)) % fx.Int32(2)) == fx.Int32(0)
                     )
@@ -1659,9 +1662,9 @@ def scheduler_phase(
                                 )
                             )
                         good = (
-                            (lvl[s_] >= fx.Int64(expected[fx.Int32(s_)]))
+                            ((fx.Int32(lvl[s_]) - expected[fx.Int32(s_)]) >= fx.Int32(0))
                             if full_wait
-                            else (lvl[s_] >= fx.Int64(sig_base[fx.Int32(s_)] + need))
+                            else ((fx.Int32(lvl[s_]) - (sig_base[fx.Int32(s_)] + need)) >= fx.Int32(0))
                         )
                         ok = good.select(ok, fx.Int32(0))
             nf = (pending & (ok != fx.Int32(0))).select(fx.Int32(1), fx.Int32(0))

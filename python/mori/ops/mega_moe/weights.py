@@ -26,6 +26,8 @@ The same layout as aiter's ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4`` (t
 because mori does not depend on aiter. For gfx950 only.
 """
 
+from typing import NamedTuple
+
 import torch
 
 _N_LANE, _K_PACK = 16, 16  # shuffle_weight's ``layout``
@@ -72,8 +74,19 @@ def _shuffle_scale(s: torch.Tensor, experts: int, gate_up: bool) -> torch.Tensor
     return x.contiguous().view(s.shape)
 
 
-def preshuffle_weights(w1, w1_scale, w2, w2_scale):
-    """Return ``(w1, w1_scale, w2, w2_scale)`` in the layout ``MegaMoeOp`` reads.
+class MegaMoeWeights(NamedTuple):
+    """One MoE layer's experts on this rank, in the layout ``MegaMoeOp`` reads: what
+    :func:`preshuffle_weights` returns. The op accepts weights only in this type, so tensors that were never
+    preshuffled (same byte count, wrong order) are not taken by mistake."""
+
+    w1: torch.Tensor
+    w1_scale: torch.Tensor
+    w2: torch.Tensor
+    w2_scale: torch.Tensor
+
+
+def preshuffle_weights(w1, w1_scale, w2, w2_scale) -> MegaMoeWeights:
+    """Return ``MegaMoeWeights(w1, w1_scale, w2, w2_scale)`` in the layout ``MegaMoeOp`` reads.
 
     Inputs, for this rank's ``E`` experts, row-major:
 
@@ -90,7 +103,7 @@ def preshuffle_weights(w1, w1_scale, w2, w2_scale):
     E = w1.shape[0]
     s1 = w1_scale.contiguous().view(torch.uint8).reshape(-1, w1_scale.shape[-1])
     s2 = w2_scale.contiguous().view(torch.uint8).reshape(-1, w2_scale.shape[-1])
-    return (
+    return MegaMoeWeights(
         _shuffle_weight(w1, gate_up=True),
         _shuffle_scale(s1, E, gate_up=True),
         _shuffle_weight(w2, gate_up=False),
@@ -98,4 +111,4 @@ def preshuffle_weights(w1, w1_scale, w2, w2_scale):
     )
 
 
-__all__ = ["preshuffle_weights"]
+__all__ = ["MegaMoeWeights", "preshuffle_weights"]

@@ -51,6 +51,7 @@ from . import lever2 as _lever2
 from ._vendor.tensor_shim import _run_compiled
 from .dispatch import Arena, Stage1SdmaPrepare, sched_lds_words
 from .stage2 import CDONE_STRIDE, MIN_SBM, WAVE, ArenaLayout, _align, build_combine
+from .weights import MegaMoeWeights
 
 #: GEMM1 tile loop changes of example 13's ``--tile-opt``, per sort block (rows per M tile)
 _TILE_OPT = dict(
@@ -73,27 +74,23 @@ _UNIT = 128
 _FP8_ROW_GROUP = 32
 
 
-def sort_block_m_for(tokens: int) -> int:
+def _sort_block_m_for(tokens: int) -> int:
     """GEMM1's rows per M tile (and GEMM2's sort tile) for a call of ``tokens`` per rank: 64 up to
     1024, 128 above. With the short tail tiles (``_TILE_OPT_SBM``) 128 pays from 2048 (-20 us
     there); at 1024 it is 30 us slower."""
     return 64 if tokens <= 1024 else 128
 
 
-def pad_skip_for(tokens: int) -> bool:
+def _pad_skip_for(tokens: int) -> bool:
     """Whether GEMM2 skips the MFMAs of a tile's padding rows (``pad_skip``): it slows a full tile by
     ~5%, so it pays where many 256-row tiles are mostly padding (up to 2048 tokens per rank)."""
     return tokens <= 2048
 
 
-def inv_pipe_for(tokens: int) -> bool:
+def _inv_pipe_for(tokens: int) -> bool:
     """Whether GEMM2's comm waves push the peers' inv entries between the return puts (pays where
     the return transfer bounds the call: measured at 8192 tokens per rank)."""
     return tokens > 4096
-
-
-def _next_pow2(v: int) -> int:
-    return 1 << (int(v) - 1).bit_length()
 
 
 class _Stage1Tables(NamedTuple):
@@ -242,26 +239,34 @@ class MegaMoeOp:
     """An EP MoE layer in one launch: SDMA dispatch, GEMM1 (+SiLU), GEMM2 and SDMA combine.
 
     Weights are MX fp4 (1x32 e8m0 scales), activations are quantised to 1x32 MX fp8 inside
-    the layer (a8w4); the output is bf16. One instance serves any token count up to ``m_max``
-    per rank; it owns two cco windows, which cannot grow.
+    the layer (a8w4); the output is bf16. One instance serves any token count from 0 to ``m_max``
+    per rank, and every MoE layer of a shape: the weights can be bound at construction or passed per
+    call. It owns two cco windows, which cannot grow.
 
     Collective: every rank constructs it with the same shape and calls it the same number of
     times, in the same order. Every rank needs its own token count only (it may differ per
-    rank). The result aliases the operator's buffer and the next call overwrites it.
+    rank, and may be 0). Without ``out=`` the result aliases the operator's buffer and the next
+    call overwrites it.
+
+    Concurrency: calls on one instance must not overlap, and neither may calls of two instances
+    on different streams (each call is a persistent grid that waits for the peers' grids), so
+    two-batch overlap of two layer calls is not possible. A kernel that waits on this one must
+    not run at the same time either.
     """
 
     # fmt: off
     def __init__(self, comm, *, experts: int, topk: int, hidden: int, inter: int, m_max: int,
-                 w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
-                 swiglu_limit: float = 0.0, send_slack: float = 4.0, head_rows: int | None = None):
+                 weights: MegaMoeWeights | None = None, swiglu_limit: float = 0.0, send_slack: float = 4.0,
+                 head_rows: int | None = None):
         # fmt: on
-        """``w1`` ``[epr, 2 * inter, hidden // 2]`` and ``w2`` ``[epr, hidden, inter // 2]`` are this
-        rank's experts (global ids ``rank * epr ...``) in MX fp4, and ``w1_scale`` / ``w2_scale``
-        their e8m0 scales, all four through :func:`mori.ops.mega_moe.preshuffle_weights`.
-        ``w1``'s rows are ``[gate | up]``. ``swiglu_limit`` > 0 clamps the SwiGLU inputs (DeepSeek
-        V4). ``send_slack``: the return send buffer holds this many times ``max_tok * topk`` rows;
-        rows past it take a slower path (CU stores into the token rank's window). ``head_rows``:
-        rows of the first dispatch put of each run (``None``: the measured default)."""
+        """``m_max``: the most tokens a rank passes in one call, a power of two (the windows are
+        sized for it; token indices are packed with ``log2(m_max)`` bits). ``weights``: this rank's
+        experts (global ids ``rank * epr ...``) as :func:`mori.ops.mega_moe.preshuffle_weights`
+        returns them, bound to the instance; ``None`` binds none and every call passes its layer's
+        ``weights=``. ``swiglu_limit`` > 0 clamps the SwiGLU inputs (DeepSeek V4). ``send_slack``:
+        the return send buffer holds this many times ``m_max * topk`` rows; rows past it take a
+        slower path (CU stores into the token rank's window). ``head_rows``: rows of the first
+        dispatch put of each run (``None``: the measured default)."""
         self._closed = True  # a failed constructor leaves close() a no-op
         self.prep = None
         self.mem = self.win = self.dev_comm = None
@@ -280,22 +285,20 @@ class MegaMoeOp:
             raise ValueError(f"topk must be in [1, 16], got {topk}")
         if hidden % 256 or inter % 256:
             raise ValueError(f"hidden={hidden} and inter={inter} must be multiples of 256")
-        if m_max < 1:
-            raise ValueError(f"m_max must be >= 1, got {m_max}")
+        if m_max < 1 or m_max & (m_max - 1):
+            raise ValueError(f"m_max must be a power of two, got {m_max}")
         self.comm, self.rank, self.world_size = comm, rank, world
         self.experts, self.epr, self.topk = experts, epr, topk
         self.hidden, self.inter = hidden, inter
         self.swiglu_limit = float(swiglu_limit)
-        # Token indices are packed with ``log2(max_tok)`` bits, so the capacity is a power of two.
-        self.max_tok = max(16, _next_pow2(m_max))
-        self.m_max = self.max_tok
+        # Token indices are packed with ``log2(max_tok)`` bits; the windows hold at least 16 rows.
+        self.m_max = m_max
+        self.max_tok = max(16, m_max)
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.num_cu = torch.cuda.get_device_properties(self.device).multi_processor_count
-        self._check_weights(w1, w1_scale, w2, w2_scale)
-        self.w1 = w1.contiguous().view(torch.uint8)
-        self.w1_scale = w1_scale.contiguous().view(torch.uint8)
-        self.w2 = w2.contiguous().view(torch.uint8)
-        self.w2_scale = w2_scale.contiguous().view(torch.uint8)
+        if self.num_cu > 256:
+            raise ValueError(f"at most 256 CUs, got {self.num_cu}")
+        self._weights = None if weights is None else self._bind(weights)
         head_rows = _default_head_rows(self.max_tok) if head_rows is None else int(head_rows)
         arena = _stage1_arena(world, self.max_tok, hidden, topk, epr, head_rows)
         if not _sbm_fits(arena, hidden, 128):
@@ -369,7 +372,9 @@ class MegaMoeOp:
                 signal_mode="remote", p2p_fallback=True, opt=opt,
             )
             # GEMM2 in GEMM1's tail: per-row-tile ready counters, zeroed by every call.
-            self.l2_bmx = _lever2.l2_bmx(world * self.max_tok, epr)
+            # GEMM2's row tiles are over the rows this rank RECEIVES (a token with several experts here is
+            # several rows): sized like the stage1 tables, not by the source tokens
+            self.l2_bmx = _lever2.l2_bmx(self.tables.nvm, epr)
             self.l2_state = torch.zeros(_lever2.l2_words(self.l2_bmx), **i32)
             self.hbar = torch.zeros(_fused.hbar_words(self.num_cu), **i32)
             self.stamps = torch.zeros(self.num_cu * _fused.STAMP_W, dtype=torch.int64, device=self.device)
@@ -388,7 +393,9 @@ class MegaMoeOp:
                          send_slack: float = 4.0, head_rows: int | None = None) -> int:
         """Bytes of the two windows the constructor allocates, for sizing the communicator's VMM
         before the op exists (add room for the two device communicators' resource windows)."""
-        max_tok = max(16, _next_pow2(m_max))
+        if m_max < 1 or m_max & (m_max - 1):
+            raise ValueError(f"m_max must be a power of two, got {m_max}")
+        max_tok = max(16, m_max)
         head = _default_head_rows(max_tok) if head_rows is None else int(head_rows)
         epr = experts // world_size
         a = _stage1_arena(world_size, max_tok, hidden, topk, epr, head)
@@ -410,23 +417,23 @@ class MegaMoeOp:
         kw.update(_TILE_OPT_SBM[sbm])
         return kw
 
-    def _gemm1_args(self, x, ids, wts, kw):
+    def _gemm1_args(self, x, ids, wts, w: MegaMoeWeights, kw):
         t, prep = self.tables, self.prep
         fuse = prep.fused_layout_args(t)
         fuse["prepare"] = prep.fused_prepare_args(x, ids, wts)
         return _gemm1.run_gemm1_sdma(
-            t.out, self.window.view(torch.float8_e4m3fn), self.w1, self.w1_scale, t.tile_row_base,
+            t.out, self.window.view(torch.float8_e4m3fn), w.w1, w.w1_scale, t.tile_row_base,
             t.tile_input_base, t.sorted_expert_ids, t.num_valid, t.out_scale, prep.rowmap, t.nvm,
             None, prep=prep, fuse=fuse, collect=True, **kw,
         )
 
-    def _build(self, sbm: int, inv_pipe: bool, pad_skip: bool, x, ids, wts) -> _Build:
+    def _build(self, sbm: int, inv_pipe: bool, pad_skip: bool, x, ids, wts, w) -> _Build:
         key = (sbm, inv_pipe, pad_skip)
         b = self._builds.get(key)
         if b is not None:
             return b
         kw = self._g1_kwargs(sbm)
-        info1, _ = self._gemm1_args(x, ids, wts, kw)
+        info1, _ = self._gemm1_args(x, ids, wts, w, kw)
         g2 = _gemm2.compile_gemm2_8wave_sdma(
             K=self.inter, N=self.hidden, experts=self.epr, topk=self.topk, npes=self.world_size,
             max_tok=self.max_tok, recv_cap=self.world_size * self.max_tok, SBM=sbm, rank=self.rank,
@@ -443,11 +450,11 @@ class MegaMoeOp:
         b = self._builds[key] = _Build(launch, kw)
         return b
 
-    def _table(self, tokens: int) -> torch.Tensor:
+    def _table(self, tokens: int, out_ptr: int) -> torch.Tensor:
         """GEMM2's and the combine's scalars, the int64 table the kernel reads after its stage1
-        phase (``fused.G2_TAB`` order). Built once per token count, eagerly: a host copy cannot be
-        captured in a CUDA graph."""
-        tab = self._tabs.get(tokens)
+        phase (``fused.G2_TAB`` order). Built once per (token count, output buffer), eagerly: a host
+        copy cannot be captured in a CUDA graph."""
+        tab = self._tabs.get((tokens, out_ptr))
         if tab is not None:
             return tab
         t, lay = self.tables, self.layout
@@ -458,43 +465,70 @@ class MegaMoeOp:
             send_base=self.mem.ptr + lay.off_s, dev_comm=self.dev_comm.ptr, win=self.win.handle,
             cdone=self.cdone.data_ptr(), tile_base=self.pair_cfg.data_ptr(),
             cursor=self.parity.data_ptr(), idx_send=self.pf_counters.data_ptr(),
-            c_win=self.win.handle, c_inv=self.inv.data_ptr(), c_out=self.out.data_ptr(),
+            c_win=self.win.handle, c_inv=self.inv.data_ptr(), c_out=out_ptr,
             c_comb_inp=self.mem.ptr + self.off_comb, c_fin=self.combine_fin.data_ptr(),
             c_dev_comm=self.dev_comm.ptr, c_nblocks=self.comb_blocks, c_tokens=tokens,
         )
         tab = torch.tensor([int(vals[k]) for k in _fused.G2_TAB], dtype=torch.int64, device=self.device)
-        self._tabs[tokens] = tab
+        self._tabs[(tokens, out_ptr)] = tab
         return tab
 
     # --- the call -----------------------------------------------------------------------------
 
-    def __call__(self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
-        """``x`` bf16 ``[T, hidden]``, ``topk_ids`` int32 ``[T, topk]`` (global expert ids) and
-        ``topk_weights`` fp32 ``[T, topk]``, ``T <= m_max``. Returns bf16 ``[T, hidden]``: the
-        top-k weighted sum of the experts' outputs. Issued on the current stream."""
+    def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
+                 weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
+                 stream: torch.cuda.Stream | None = None) -> torch.Tensor:
+        """``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
+        ``[T, topk]`` (global expert ids; ``-1`` = no expert: the slot adds nothing, a token of only
+        ``-1`` gets zeros; ids >= ``experts`` are undefined), ``0 <= T <= m_max``, all on the
+        instance's device, which must be the current device. Returns bf16 ``[T, hidden]``: the
+        top-k weighted sum of the experts' outputs (a ``routed_scaling_factor`` must be folded into
+        ``topk_weights``).
+
+        ``weights``: this call's layer (:func:`preshuffle_weights`), instead of the bound one.
+        ``out``: a caller-owned contiguous bf16 ``[T, hidden]`` to write; without it the result is
+        a view of the instance's buffer, overwritten by the next call. A new (T, ``out``) pair
+        builds a small table with a host copy: make that call before capturing a CUDA graph.
+        ``stream``: where to issue (default: the device's current stream)."""
         if self.prep is None:
             raise RuntimeError("this MegaMoeOp has been closed")
+        if torch.cuda.current_device() != self.device.index:
+            raise RuntimeError(
+                f"the current device is cuda:{torch.cuda.current_device()}, this MegaMoeOp is on {self.device}"
+            )
+        w = self._weights if weights is None else self._bind(weights)
+        if w is None:
+            raise ValueError("no weights: pass weights= here or bind them at construction")
         tokens = self._check_inputs(x, topk_ids, topk_weights)
-        sbm, inv_pipe = self.sort_block_m(tokens), inv_pipe_for(tokens)
-        b = self._build(sbm, inv_pipe, pad_skip_for(tokens), x, topk_ids, topk_weights)
-        _, args1 = self._gemm1_args(x, topk_ids, topk_weights, b.g1_kwargs)
+        if out is None:
+            out_view = self.out[: tokens * self.hidden].view(tokens, self.hidden)
+        else:
+            if out.dtype != torch.bfloat16 or tuple(out.shape) != (tokens, self.hidden) or not out.is_contiguous():
+                raise ValueError(f"out must be a contiguous bf16 [{tokens}, {self.hidden}]")
+            if out.device != self.device:
+                raise ValueError(f"out must be on {self.device}, got {out.device}")
+            out_view = out
+        sbm, inv_pipe = self._sort_block_m(tokens), _inv_pipe_for(tokens)
+        b = self._build(sbm, inv_pipe, _pad_skip_for(tokens), x, topk_ids, topk_weights, w)
+        _, args1 = self._gemm1_args(x, topk_ids, topk_weights, w, b.g1_kwargs)
+        out_ptr = self.out.data_ptr() if out is None else out.data_ptr()
         args2 = [
-            self.tables.out.view(torch.uint8).view(-1), self.w2.view(-1), self.tables.out_scale,
-            self.w2_scale.view(-1), fx.Int64(self.p2p_comb.data_ptr()),
-            fx.Int64(self._table(tokens).data_ptr()),
+            self.tables.out.view(torch.uint8).view(-1), w.w2.view(-1), self.tables.out_scale,
+            w.w2_scale.view(-1), fx.Int64(self.p2p_comb.data_ptr()),
+            fx.Int64(self._table(tokens, out_ptr).data_ptr()),
         ]
-        stream = fx.Stream(torch.cuda.current_stream().cuda_stream)
+        st = torch.cuda.current_stream(self.device) if stream is None else stream
         _run_compiled(
             b.fused, *args1, *args2, fx.Int64(self.hbar.data_ptr()), fx.Int64(self.stamps.data_ptr()),
-            stream,
+            fx.Stream(st.cuda_stream),
         )
-        return self.out[: tokens * self.hidden].view(tokens, self.hidden)
+        return out_view
 
-    def sort_block_m(self, tokens: int) -> int:
-        """Rows per GEMM1 M tile for a call of ``tokens``: :func:`sort_block_m_for`, but 128 when
+    def _sort_block_m(self, tokens: int) -> int:
+        """Rows per GEMM1 M tile for a call of ``tokens``: :func:`_sort_block_m_for`, but 128 when
         64-row tiles of this instance's capacity do not fit GEMM1's LDS table (a large
         ``m_max``)."""
-        sbm = sort_block_m_for(tokens)
+        sbm = _sort_block_m_for(tokens)
         return 128 if sbm == 64 and not self._sbm64 else sbm
 
     def take_overflow_rows(self) -> int:
@@ -510,25 +544,35 @@ class MegaMoeOp:
 
     # --- checks and lifetime --------------------------------------------------------------------
 
-    def _check_weights(self, w1, w1_scale, w2, w2_scale):
+    def _bind(self, weights) -> MegaMoeWeights:
+        """``weights`` checked and viewed as the kernel's bytes."""
+        if not isinstance(weights, MegaMoeWeights):
+            raise TypeError(
+                f"weights must be the MegaMoeWeights preshuffle_weights returns, got {type(weights).__name__}"
+            )
         e, h, i = self.epr, self.hidden, self.inter
         want = {
-            "w1": (w1, e * 2 * i * h // 2),
-            "w2": (w2, e * h * i // 2),
-            "w1_scale": (w1_scale, e * 2 * i * h // 32),
-            "w2_scale": (w2_scale, e * h * i // 32),
+            "w1": e * 2 * i * h // 2,
+            "w2": e * h * i // 2,
+            "w1_scale": e * 2 * i * h // 32,
+            "w2_scale": e * h * i // 32,
         }
-        for name, (t, numel) in want.items():
+        for name, numel in want.items():
+            t = getattr(weights, name)
             nbytes = t.numel() * t.element_size()
             if nbytes != numel:
                 raise ValueError(f"{name} must hold {numel} bytes, got {nbytes}")
-            if t.device.type != "cuda":
-                raise ValueError(f"{name} must be on a GPU, got {t.device}")
+            if t.device != self.device:
+                raise ValueError(f"{name} must be on {self.device}, got {t.device}")
+        return MegaMoeWeights(*(t.contiguous().view(torch.uint8) for t in weights))
 
     def _check_inputs(self, x, ids, wts) -> int:
         tokens = int(x.shape[0])
-        if not 0 < tokens <= self.max_tok:
-            raise ValueError(f"tokens={tokens} must be in [1, {self.max_tok}]")
+        if not 0 <= tokens <= self.m_max:
+            raise ValueError(f"tokens={tokens} must be in [0, {self.m_max}]")
+        for name, t in (("x", x), ("topk_ids", ids), ("topk_weights", wts)):
+            if t.device != self.device:
+                raise ValueError(f"{name} must be on {self.device}, got {t.device}")
         if x.dtype != torch.bfloat16 or tuple(x.shape) != (tokens, self.hidden) or not x.is_contiguous():
             raise ValueError(f"x must be a contiguous bf16 [{tokens}, {self.hidden}], got {x.dtype} {tuple(x.shape)}")
         if ids.dtype != torch.int32 or tuple(ids.shape) != (tokens, self.topk) or not ids.is_contiguous():
@@ -591,4 +635,4 @@ class MegaMoeOp:
         self.close()
 
 
-__all__ = ["MegaMoeOp", "inv_pipe_for", "sort_block_m_for"]
+__all__ = ["MegaMoeOp"]

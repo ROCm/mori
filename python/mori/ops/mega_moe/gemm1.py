@@ -711,8 +711,8 @@ def compile_gemm1_sdma(
                     if const_expr(no_plan):
                         # the prepare wrote no ``need`` (no counting sort): an expert's rows can be
                         # anywhere in a source's run, so wait for all of its chunks of this call
-                        cco.DevComm(arg_dev_comm).sdma().wait_signal(
-                            tid, 0, fx.Int64(expected[tid])
+                        comm_ops.spin_until_signal_i32(
+                            fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), expected[tid]
                         )
                     else:
                         need = fx.Int32(
@@ -721,8 +721,8 @@ def compile_gemm1_sdma(
                                 + fx.Int64(tid * fx.Int32(gate_epr) + e_local) * fx.Int64(4),
                             )
                         )
-                        cco.DevComm(arg_dev_comm).sdma().wait_signal(
-                            tid, 0, fx.Int64(sig_base[tid] + need)
+                        comm_ops.spin_until_signal_i32(
+                            fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), sig_base[tid] + need
                         )
                 fx.barrier()
                 stamp(trace_buf, slot0 + fx.Int32(1))
@@ -838,7 +838,8 @@ def compile_gemm1_sdma(
                     # here): ``trace[8 + peer]``. Not with ``ready_first``: this wait would hold
                     # the scheduler wave (wave 0) until EVERY chunk has landed.
                     if (tid < fx.Int32(gate_npes)) & (tid != fx.Int32(gate_rank)):
-                        cco.DevComm(arg_dev_comm).sdma().wait_signal(tid, 0, fx.Int64(expected[tid]))
+                        comm_ops.spin_until_signal_i32(
+                            fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), expected[tid])
                         stamp_at(trace_buf, fx.Int32(8) + tid)
                 if const_expr(ready_first):
                     # wave ``rank`` of the comm workgroup is the tile scheduler: it serves no peer, so it

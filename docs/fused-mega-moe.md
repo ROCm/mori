@@ -38,11 +38,11 @@ from mori.ops.mega_moe import MegaMoeOp, preshuffle_weights
 # rank, world and uid (a mori.cco.UniqueId) as in the guide
 vmm = MegaMoeOp.window_bytes_for(world, experts=384, topk=6, hidden=5120, m_max=2048) + (512 << 20)
 with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
-    w1, w1s, w2, w2s = preshuffle_weights(w1_fp4, w1_scale, w2_fp4, w2_scale)  # this rank's experts
+    w = preshuffle_weights(w1_fp4, w1_scale, w2_fp4, w2_scale)  # this rank's experts, MegaMoeWeights
     with MegaMoeOp(comm, experts=384, topk=6, hidden=5120, inter=2304, m_max=2048,
-                   w1=w1, w1_scale=w1s, w2=w2, w2_scale=w2s, swiglu_limit=10.0) as op:
+                   weights=w, swiglu_limit=10.0) as op:
         op.self_test()                       # collective; raises if no bytes move
-        out = op(x, topk_ids, topk_weights)  # [T, 5120] bf16, T <= 2048
+        out = op(x, topk_weights, topk_ids)  # [T, 5120] bf16, 0 <= T <= 2048
 ```
 
 | What | Import |
@@ -101,24 +101,26 @@ has more detail and the measurements.
 
 ```python
 MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
-          w1, w1_scale, w2, w2_scale, swiglu_limit=0.0, send_slack=4.0, head_rows=None)
+          weights=None, swiglu_limit=0.0, send_slack=4.0, head_rows=None)
 ```
 
 | Argument | Meaning |
 |---|---|
 | `experts`, `topk` | global expert count (a multiple of the world size, at most 64 per rank) and top-k (1 to 16) |
 | `hidden`, `inter` | `H` and `I`, multiples of 256 |
-| `m_max` | the largest token count per rank and call; rounded up to a power of two |
-| `w1`, `w1_scale`, `w2`, `w2_scale` | this rank's experts (global ids `rank*E/P ...`), from `preshuffle_weights` |
+| `m_max` | the largest token count per rank and call, a power of two |
+| `weights` | this rank's experts (global ids `rank*E/P ...`) as the `MegaMoeWeights` `preshuffle_weights` returns; `None`: every call passes `weights=` |
 | `swiglu_limit` | 0: plain SwiGLU; `L > 0`: the clamped form above |
 | `send_slack` | the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
 | `head_rows` | rows of the first dispatch put; `None` uses the measured default |
 
 `preshuffle_weights(w1, w1_scale, w2, w2_scale)` takes `w1 [E/P, 2*I, H/2]`
 and `w2 [E/P, H, I/2]` in MX fp4 (two values per byte, lower K in the low
-nibble) and their e8m0 scales `[E/P * rows, K/32]`. It returns them in the
-layout the GEMMs read, which is the same as aiter's
-`shuffle_weight_a16w4` / `shuffle_scale_a16w4`.
+nibble) and their e8m0 scales `[E/P * rows, K/32]`. It returns a
+`MegaMoeWeights` in the layout the GEMMs read, which is the same as aiter's
+`shuffle_weight_a16w4` / `shuffle_scale_a16w4` (wrap weights shuffled for
+aiter as `MegaMoeWeights(w1, w1_scale, w2, w2_scale)`). The op accepts weights
+only in this type.
 
 `MegaMoeOp.window_bytes_for(world, *, experts, topk, hidden, m_max)` gives the
 bytes of the two windows the op allocates. Add room for the two device
@@ -127,19 +129,32 @@ flash (`hidden=5120`, top-6) at `m_max=2048` on 8 ranks is 539 MiB.
 
 ## 5. Calling the operator
 
-`op(x, topk_ids, topk_weights)`: `x` is bf16 `[T, H]`, `topk_ids` is int32
-`[T, topk]` (global expert ids) and `topk_weights` is fp32 `[T, topk]`,
-`1 <= T <= m_max`, all contiguous. The result is bf16 `[T, H]`. It aliases the
-operator's buffer, and the next call overwrites it.
+`op(x, topk_weights, topk_ids, *, weights=None, out=None, stream=None)`: `x` is
+bf16 `[T, H]`, `topk_weights` is fp32 `[T, topk]` and `topk_ids` is int32
+`[T, topk]` (global expert ids), `0 <= T <= m_max`, all contiguous and on the
+op's device, which must be the current device. This is the argument order of
+aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
 
-- Every rank calls the op the same number of times, in the same order.
+- `weights`: this call's layer, instead of the bound one. One instance can
+  serve every MoE layer of a shape.
+- `out`: a caller-owned bf16 `[T, H]` to write. Without it the result aliases
+  the operator's buffer, and the next call overwrites it.
+- `stream`: where to issue; default: the current stream.
+- `topk_ids == -1` is no expert: the slot adds nothing, and a token of only
+  `-1` gets zeros. Ids `>= experts` are undefined. There is no
+  `routed_scaling_factor`: fold it into `topk_weights`.
+- Every rank calls the op the same number of times, in the same order. A rank
+  with no tokens calls with `T = 0`.
 - `T` may differ per rank and between calls. This differs from the other
   fused operators.
+- Calls must not overlap: not two calls of one instance, and not calls of two
+  instances on different streams (each call is a persistent grid that waits
+  for the peers' grids).
 - The first call at a new GEMM1 tile height compiles the kernel (about 10 s).
   The heights are 64 rows up to 1024 tokens and 128 above; 1025 to 2048
-  tokens and above 4096 tokens are one more build each. A new token count
-  builds a small table with a host copy. Call every token count once before
-  you capture a CUDA graph.
+  tokens and above 4096 tokens are one more build each. A new token count (or
+  `out` buffer) builds a small table with a host copy. Make that call once
+  before you capture a CUDA graph.
 
 ## 6. Other methods
 
@@ -148,8 +163,9 @@ operator's buffer, and the next call overwrites it.
 - `take_overflow_rows()`: rows that went past the return send buffer since
   the last check. They take the CU-store path, so nothing is lost. The call
   syncs the device.
-- `sort_block_m(tokens)`: the GEMM1 tile height a call of `tokens` uses.
-- `close()` and `with`: these release the windows. Synchronise first.
+- `close()` and `with`: these release the windows. Synchronise first. The two
+  device communicators belong to the communicator and are released with it;
+  creating and closing instances on one communicator does not leak them.
 
 ## 7. Shapes and limits
 
@@ -192,9 +208,14 @@ pytest tests/python/cco/test_mega_moe_op.py
 The test runs 8 ranks against a torch reference that emulates the three
 rounding points. It checks:
 
-- several token counts on one instance;
+- several token counts on one instance, up to 8192 (`inv_pipe`);
 - graph replay with fresh inputs;
 - back-to-back calls with a late rank and a different token count per rank;
+- every route on one rank's experts (hot rank), `-1` ids, and a rank with no
+  tokens;
+- rows that take the P2P fallback (a small `send_slack`);
+- two layers through one instance (`weights=` per call) and `out=`;
+- 2 ranks;
 - the self-test;
 - what the constructor refuses.
 

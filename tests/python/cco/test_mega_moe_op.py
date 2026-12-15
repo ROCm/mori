@@ -19,10 +19,12 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""``MegaMoeOp`` on 8 ranks, against a torch reference (``mega_moe_op_worker.py``):
-several token counts on one instance, graph replay with fresh inputs, back-to-back
-calls with a late rank and a different token count per rank, the SDMA self-test,
-and what the constructor refuses.
+"""``MegaMoeOp`` on 8 ranks (and 2), against a torch reference (``mega_moe_op_worker.py``):
+several token counts on one instance (up to 8192, ``inv_pipe``), graph replay with fresh
+inputs, back-to-back calls with a late rank and a different token count per rank, every
+route on one rank's experts, ``-1`` ids, a rank with no tokens, the P2P fallback, two
+layers through one instance with ``out=``, the SDMA self-test, and what the constructor
+refuses.
 """
 
 from __future__ import annotations
@@ -55,7 +57,7 @@ requires_world = pytest.mark.skipif(
 )
 
 
-def _spawn(*args: str, timeout: int = 1200, last: bool = False, env=None):
+def _spawn(*args: str, timeout: int = 1200, last: bool = False, env=None, world: int = WORLD):
     env = {**os.environ, **(env or {})}
     env.setdefault("MORI_SOCKET_IFNAME", "lo")
     env.setdefault("MORI_ENABLE_SDMA", "1")
@@ -65,7 +67,7 @@ def _spawn(*args: str, timeout: int = 1200, last: bool = False, env=None):
             "-m",
             "torch.distributed.run",
             "--standalone",
-            f"--nproc_per_node={WORLD}",
+            f"--nproc_per_node={world}",
             str(WORKER),
             *args,
         ],
@@ -88,11 +90,11 @@ def _spawn(*args: str, timeout: int = 1200, last: bool = False, env=None):
     }
 
 
-def _run_cases(*args: str, env=None):
-    recs = _spawn(*args, env=env)
+def _run_cases(*args: str, env=None, world: int = WORLD):
+    recs = _spawn(*args, env=env, world=world)
     if recs is None:
         time.sleep(_SETTLE_SECONDS * 3)
-        recs = _spawn(*args, last=True, env=env)
+        recs = _spawn(*args, last=True, env=env, world=world)
     return recs
 
 
@@ -127,6 +129,47 @@ def test_no_row_overflows_the_send_buffer(cases):
 
 
 @requires_world
+def test_hot_rank_minus1_ids_and_an_empty_rank(cases):
+    """Every route on rank 0's experts (it receives every row), 30 % ``-1`` slots plus whole
+    ``-1`` tokens, and the last rank calling with T = 0."""
+    bad = [(i, r["checks"]) for i, r in enumerate(cases["routes"]) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
+def test_one_instance_serves_two_layers_with_out(cases):
+    bad = [(i, r["checks"]) for i, r in enumerate(cases["layers"]) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
+def test_rows_past_the_send_buffer_take_the_p2p_fallback(cases):
+    """``send_slack=0.25``: some rows must take the fallback, and the output stays right."""
+    recs = cases["p2p"]
+    assert sum(r["rows"] for r in recs) > 0, recs
+    bad = [(i, r["checks"]) for i, r in enumerate(recs) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
+def test_large_calls_with_inv_pipe():
+    """``m_max=8192``: 8192 and 5000 tokens per rank (the ``inv_pipe`` build)."""
+    recs = _run_cases("--case", "big")
+    bad = [(i, r["checks"]) for i, r in enumerate(recs["big"]) if not r["ok"]]
+    assert not bad, bad
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="needs 2 GPUs"
+)
+def test_two_ranks():
+    recs = _run_cases("--case", "all", world=2)
+    for key in ("correct", "skew", "routes", "layers", "p2p"):
+        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
+
+
+@requires_world
 def test_constructor_refuses_what_the_kernel_cannot_express():
     for r in next(iter(_run_cases("--case", "reject").values())):
         assert r["ok_args"] == "accepted", r
@@ -135,9 +178,11 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
             "experts_not_divisible",
             "topk_zero",
             "weights_wrong_size",
+            "m_max_not_pow2",
             "m_max_too_large",
         ):
             assert r[key].startswith("rejected: ValueError"), r
+        assert r["weights_not_preshuffled_type"].startswith("rejected: TypeError"), r
 
 
 @requires_world

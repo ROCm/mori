@@ -30,28 +30,47 @@ from mori.ops.mega_moe import MegaMoeOp, preshuffle_weights
 
 vmm = MegaMoeOp.window_bytes_for(world, experts=E, topk=K, hidden=H, m_max=M) + (512 << 20)
 with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
-    w1, w1s, w2, w2s = preshuffle_weights(w1_fp4, w1_scale, w2_fp4, w2_scale)  # this rank's experts
-    with MegaMoeOp(comm, experts=E, topk=K, hidden=H, inter=I, m_max=M,
-                   w1=w1, w1_scale=w1s, w2=w2, w2_scale=w2s, swiglu_limit=10.0) as op:
-        op.self_test()                      # collective; raises if the copy engines move nothing
-        out = op(x, topk_ids, topk_weights)  # bf16 [T, H], T <= M; aliases the op's buffer
+    layers = [preshuffle_weights(w1, w1s, w2, w2s) for (w1, w1s, w2, w2s) in experts_per_layer]
+    with MegaMoeOp(comm, experts=E, topk=K, hidden=H, inter=I, m_max=M, swiglu_limit=10.0) as op:
+        op.self_test()                                       # collective; raises if the copy engines move nothing
+        for w in layers:                                     # one instance serves every layer of this shape
+            out = op(x, topk_weights, topk_ids, weights=w)   # bf16 [T, H]; aliases the op's buffer
 ```
 
-- `w1`: `[E/world, 2*I, H/2]`, rows `[gate | up]`. `w2`: `[E/world, H, I/2]`.
-  Both are MX fp4 with e8m0 scales, one per 32 values along K.
-  `preshuffle_weights` puts them in the layout the GEMMs read. That layout is
-  aiter's `shuffle_weight_a16w4` / `shuffle_scale_a16w4`, so weights already
-  shuffled for aiter's MegaMoE also work.
-- `x`: bf16 `[T, H]`. `topk_ids`: int32 `[T, K]` (global expert ids).
-  `topk_weights`: fp32 `[T, K]`.
+- `preshuffle_weights(w1, w1_scale, w2, w2_scale)` returns a `MegaMoeWeights`
+  (this rank's experts of one layer). `w1`: `[E/world, 2*I, H/2]`, rows
+  `[gate | up]`. `w2`: `[E/world, H, I/2]`. Both are MX fp4 with e8m0 scales,
+  one per 32 values along K. The op takes weights only as `MegaMoeWeights`, so
+  tensors that were never preshuffled are refused rather than read in the wrong
+  order. The layout is aiter's `shuffle_weight_a16w4` / `shuffle_scale_a16w4`:
+  weights already shuffled for aiter's MegaMoE can be wrapped as
+  `MegaMoeWeights(w1, w1_scale, w2, w2_scale)`.
+- Weights are bound at construction (`weights=`) or passed per call
+  (`op(..., weights=w)`), so one instance (two windows, two device
+  communicators) can serve every MoE layer of a shape.
+- `x`: bf16 `[T, H]`. `topk_weights`: fp32 `[T, K]`. `topk_ids`: int32
+  `[T, K]`, global expert ids. The argument order is aiter's
+  `MegaMoEV2.forward(x, wts, topk_ids)`. All on the op's device, which must be
+  the current device.
+- `topk_ids == -1` is no expert: the slot adds nothing (a token of only `-1`
+  gets zeros). Ids `>= experts` are undefined. There is no
+  `routed_scaling_factor`: fold it into `topk_weights`.
 - `swiglu_limit > 0` gives `silu(min(gate, L)) * clamp(up, -L, L)`, as in
   DeepSeek-V4.
-- Every rank calls the op the same number of times. The token count may
-  differ per rank and between calls (1 to `m_max`). There is no padding.
+- `m_max` must be a power of two. Every rank calls the op the same number of
+  times. The token count may differ per rank and between calls (0 to
+  `m_max`): a rank with no tokens still calls, with `T = 0`, because the call
+  is collective. There is no padding.
+- `out=`: a caller-owned bf16 `[T, H]` to write. Without it the result is a
+  view of the op's buffer and the next call overwrites it. `stream=`: where to
+  issue (default: the current stream).
+- Calls must not overlap: not two calls of one instance, and not calls of two
+  instances on different streams (each call is a persistent grid that waits
+  for the peers' grids). Two-batch overlap of two layer calls is not possible.
 - Each GEMM1 tile height (64 or 128 rows), and `inv_pipe` above 4096 tokens,
-  compiles once, at its first call. Each token count builds a small table
-  once, with a host copy. Call every token count once before you capture a
-  CUDA graph.
+  compiles once, at its first call. Each token count (and each `out=` buffer)
+  builds a small table once, with a host copy. Make that call once before you
+  capture a CUDA graph.
 - `take_overflow_rows()` returns the expert rows that did not fit the return
   send buffer since the last check. Those rows take a slower path (CU stores);
   nothing is lost.

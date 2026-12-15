@@ -128,9 +128,10 @@ def load_i32_system(addr_i64, index):
 
 @flyc.jit
 def spin_until_ge_i32_system(addr_i64, val, *, acquire=False, sleep=True):
-    """Spin on a system-visible i32 flag until it reaches ``val``."""
+    """Spin on a system-visible i32 flag until it reaches ``val``. Compared as a signed difference, so a running
+    total keeps working across the i32 wrap (mori: not in aiter bc55ab2cc)."""
     cur = fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
-    while cur < fx.Int32(val):
+    while (cur - fx.Int32(val)) < fx.Int32(0):
         if fx.const_expr(sleep):
             fx.rocdl.s_sleep(1)
         cur = fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
@@ -139,9 +140,10 @@ def spin_until_ge_i32_system(addr_i64, val, *, acquire=False, sleep=True):
 
 @flyc.jit
 def spin_until_ge_i32_agent(addr_i64, val, *, sleep=True):
-    """Spin on an agent-visible i32 flag until it reaches ``val``."""
+    """Spin on an agent-visible i32 flag until it reaches ``val``. Compared as a signed difference, so a running
+    total keeps working across the i32 wrap (mori: not in aiter bc55ab2cc)."""
     cur = fx.Int32(load_i32_global_agent(addr_i64))
-    while cur < fx.Int32(val):
+    while (cur - fx.Int32(val)) < fx.Int32(0):
         if fx.const_expr(sleep):
             fx.rocdl.s_sleep(1)
         cur = fx.Int32(load_i32_global_agent(addr_i64))
@@ -231,6 +233,40 @@ def traced(fn):
     to opt in.
     """
     return ASTRewriter.transform(fn)
+
+
+def load_i64_global_agent(addr_i64):
+    """Volatile monotonic i64 load with agent-one-as visibility."""
+    return fx.generic_load(
+        _to_ptr_global(addr_i64, fx.Int64, 8),
+        volatile=True,
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope=fx.rocdl.SyncScope.AgentOneAs,
+    )
+
+
+@flyc.jit
+def spin_until_ge_i64_agent(addr_i64, val, *, sleep=True):
+    """Spin on an agent-visible i64 counter until it reaches ``val`` (64-bit: never wraps in practice)."""
+    cur = fx.Int64(load_i64_global_agent(addr_i64))
+    while cur < fx.Int64(val):
+        if fx.const_expr(sleep):
+            fx.rocdl.s_sleep(1)
+        cur = fx.Int64(load_i64_global_agent(addr_i64))
+    return cur
+
+
+@flyc.jit
+def spin_until_signal_i32(slot_addr_i64, val, *, sleep=True):
+    """Spin until the low 32 bits of a 64-bit SDMA signal slot reach ``val``, an i32 running total kept by the
+    waiter, compared as a signed difference (correct across the i32 wrap of ``val``). System-scope loads: the
+    copy engine writes the slot in memory, past this XCD's L2."""
+    cur = fx.Int32(fx.Int64(load_i64_acquire(slot_addr_i64)))
+    while (cur - fx.Int32(val)) < fx.Int32(0):
+        if fx.const_expr(sleep):
+            fx.rocdl.s_sleep(1)
+        cur = fx.Int32(fx.Int64(load_i64_acquire(slot_addr_i64)))
+    return cur
 
 
 def wait_lds_wave():
