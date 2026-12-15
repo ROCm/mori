@@ -39,6 +39,7 @@
 #include "umbp/distributed/master/master_metrics.h"
 #include "umbp/distributed/master/rpc_latency_timer.h"
 #include "umbp/distributed/pool/peer_pool.h"
+#include "umbp/distributed/pool/pool_rules_follower.h"
 
 namespace mori::umbp {
 
@@ -154,6 +155,26 @@ void FillTierKvCounts(::google::protobuf::RepeatedPtrField<::umbp::TierKvCount>*
   }
 }
 
+// This node's half of a pool-rules exchange, for every call that carries one:
+// its report into `request`, and the master's update out of `response`.  A
+// response without an update is from a master that predates the exchange.
+template <typename Request>
+void FillPoolRules(PoolRulesFollower* follower, Request* request, bool with_state = false) {
+  if (follower == nullptr) return;
+  PoolRulesReport report = follower->Report(with_state);
+  auto* out = request->mutable_pool_rules();
+  out->set_generation(report.generation);
+  out->set_state_json(std::move(report.state_json));
+  out->set_tables_json(std::move(report.tables_json));
+}
+
+template <typename Response>
+void TakePoolRules(PoolRulesFollower* follower, const Response& response) {
+  if (follower == nullptr || !response.has_pool_rules()) return;
+  const auto& in = response.pool_rules();
+  follower->Apply(PoolRulesUpdate{in.generation(), in.tables_json(), in.want_tables()});
+}
+
 void FillBundle(::umbp::EventBundle* dst, const EventBundle& src, bool include_logical_tiers) {
   dst->set_seq(src.seq);
   for (const auto& ev : src.events) {
@@ -206,6 +227,7 @@ grpc::Status MasterClient::RegisterSelf(
   FillLogicalTierCapacities(req.mutable_logical_tier_capacities(), logical_tier_capacities);
   for (const auto& tag : config_.tags) req.add_tags(tag);
   req.set_peer_driven_eviction(peer_driven_requested_);
+  FillPoolRules(pool_rules_, &req);
 
   ::umbp::RegisterClientResponse resp;
   grpc::ClientContext ctx;
@@ -215,6 +237,8 @@ grpc::Status MasterClient::RegisterSelf(
     MORI_UMBP_WARN("[Client] RegisterSelf failed: {}", status.error_message());
     return status;
   }
+  // The cluster's tables, before this node stores its first key.
+  TakePoolRules(pool_rules_, resp);
 
   if (resp.heartbeat_interval_ms() > 0) heartbeat_interval_ms_ = resp.heartbeat_interval_ms();
   supports_max_allocatable_capacity_ = resp.supports_max_allocatable_bytes();
@@ -844,6 +868,7 @@ grpc::Status MasterClient::SendHeartbeatRpcLocked(::umbp::HeartbeatRequest& req,
   }
   req.mutable_local_reads()->Reserve(static_cast<int>(reads.size()));
   while (!reads.empty()) req.add_local_reads(std::move(reads.extract(reads.begin()).value()));
+  FillPoolRules(pool_rules_, &req);
   grpc::ClientContext ctx;
   ctx.set_deadline(std::chrono::system_clock::now() +
                    std::chrono::milliseconds(HeartbeatRpcTimeoutMs()));
@@ -854,6 +879,7 @@ grpc::Status MasterClient::SendHeartbeatRpcLocked(::umbp::HeartbeatRequest& req,
     _rpc_timer.SetStatus(status);
   }
   if (!status.ok()) return status;
+  TakePoolRules(pool_rules_, *resp);
   bool more_pending = false;
   bool made_progress = false;
   {
@@ -872,6 +898,47 @@ grpc::Status MasterClient::SendHeartbeatRpcLocked(::umbp::HeartbeatRequest& req,
     flush_requested_ = true;
     hb_cv_.notify_one();
   }
+  return status;
+}
+
+// ---------------------------------------------------------------------------
+//  Pool rules in a cluster
+// ---------------------------------------------------------------------------
+
+grpc::Status MasterClient::SetPoolRules(const std::string& pool, const std::string& table_json,
+                                        std::string* error) {
+  ScopedRpcTimer _rpc_timer(this, "SetPoolRules");
+  ::umbp::SetPoolRulesRequest req;
+  req.set_node_id(config_.node_id);
+  req.set_pool(pool);
+  req.set_table_json(table_json);
+  FillPoolRules(pool_rules_, &req);
+  ::umbp::SetPoolRulesResponse resp;
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() +
+                   std::chrono::milliseconds(HeartbeatRpcTimeoutMs()));
+  auto status = GetStub(stub_.get())->SetPoolRules(&ctx, req, &resp);
+  _rpc_timer.SetStatus(status);
+  if (!status.ok()) return status;
+  if (error != nullptr) *error = resp.error();
+  TakePoolRules(pool_rules_, resp);
+  return status;
+}
+
+grpc::Status MasterClient::GetPoolRulesState(std::string* json) {
+  ScopedRpcTimer _rpc_timer(this, "GetPoolRulesState");
+  ::umbp::GetPoolRulesStateRequest req;
+  req.set_node_id(config_.node_id);
+  FillPoolRules(pool_rules_, &req, /*with_state=*/true);
+  ::umbp::GetPoolRulesStateResponse resp;
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() +
+                   std::chrono::milliseconds(HeartbeatRpcTimeoutMs()));
+  auto status = GetStub(stub_.get())->GetPoolRulesState(&ctx, req, &resp);
+  _rpc_timer.SetStatus(status);
+  if (!status.ok()) return status;
+  if (json != nullptr) *json = resp.json();
+  TakePoolRules(pool_rules_, resp);
   return status;
 }
 

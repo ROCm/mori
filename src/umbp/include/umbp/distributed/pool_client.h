@@ -59,6 +59,7 @@ class WorkloadTraceRecorder;
 
 class PeerServiceServer;
 class PeerPool;
+class PoolRulesFollower;
 class KvIndexerReporter;
 
 // Short name for log output. Generic FAILED maps to "FAILED" — the
@@ -249,6 +250,9 @@ class PoolClient {
   // One slice of PoolRules::ListObjects of the default pool.
   bool ListPoolObjects(uint64_t cursor, uint64_t epoch, uint32_t max_objects, uint32_t slice_us,
                        PoolObjectPage* page);
+  // With a master these two are the cluster's: the table goes to the master and
+  // every node follows it, and the state is the nodes' summed (ClusterPoolRules).
+  // Without one, or with a master that predates this, they are this node's.
   bool SetPoolRules(const std::string& pool, const std::string& table_json, std::string* error);
   std::string GetPoolRulesState();
   // IUMBPClient::SetEvictionWatermarks; `tier` is HBM, DRAM, SSD or backend:<name>.
@@ -421,6 +425,11 @@ class PoolClient {
   // The implicit default logical pool. It borrows registry_, owns placement
   // state and policy, and is the dispatch surface for local and peer RPC paths.
   std::unique_ptr<PeerPool> default_pool_;
+  // This node's end of pool rules in a cluster; only with a master.  It works
+  // on default_pool_'s rules and master_client_ carries its exchanges.
+  std::unique_ptr<PoolRulesFollower> rules_follower_;
+  // This node's own state document: its rules' counters and its pool's watermarks.
+  std::string LocalPoolRulesState();
   std::unique_ptr<benchmark::WorkloadTraceRecorder> workload_recorder_;
 
   // Legacy default tier, cached from the first configured backend. Read by

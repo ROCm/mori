@@ -508,6 +508,19 @@ target_link_libraries(test_pool_rules PRIVATE umbp_common GTest::gtest_main)
 target_compile_features(test_pool_rules PRIVATE cxx_std_17)
 add_test(NAME umbp_pool_rules COMMAND test_pool_rules)
 
+# test_cluster_pool_rules — pool rules in a cluster without a GPU or an RDMA
+# device: the cluster's state document, the master's end and a node's end wired
+# directly, and the same two over gRPC (a real MasterServer, real MasterClients,
+# and a master that predates the exchange).
+add_executable(test_cluster_pool_rules test_cluster_pool_rules.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_cluster_pool_rules PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_cluster_pool_rules PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                                  ${_TEST_GRPCPP_LIB} gtest_main)
+add_test(NAME umbp_cluster_pool_rules COMMAND test_cluster_pool_rules)
+
 # test_transfer_engine — the Phase 6 transfer layer without gRPC or RDMA:
 # every engine's planner, LocalCopyEngine's executor and the composite's routing.
 # MoriIoEngine's transfers need a fabric: see test_cross_node_smoke.

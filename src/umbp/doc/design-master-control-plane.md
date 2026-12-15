@@ -534,6 +534,19 @@ Master-facing service. Sources of truth are the proto file and the
 | `BatchLookup(BatchLookupRequest)` | Read-only batched existence probe. Goes straight to `GlobalBlockIndex::BatchLookupExists` — no `RecordAccess`, no `GrantLease`, no per-node RouteGet counters. Used by `PoolClient::Exists` / `BatchExists` for the sglang probe path where the caller only wants to know "is the key resident?" and is not about to RDMA-read it. |
 | `ReportExternalKvBlocks`/`RevokeExternalKvBlocks`/`MatchExternalKv` | External (unmanaged) cache index. |
 | `ReportMetrics(ReportMetricsRequest)` | Client-side counters/gauges/histograms forwarded to master's Prometheus exposition. |
+| `SetPoolRules` / `GetPoolRulesState` | Pool rules for the whole cluster: one table for every node, one state document summed over them. See below. |
+
+**Pool rules in a cluster.** `RegisterClient`, `Heartbeat` and the two calls
+above each carry one exchange: a `PoolRulesReport` in the request (the
+generation of the cluster's tables the node runs, its state document when it
+has one to send) and a `PoolRulesUpdate` in the response (the tables, when the
+node is behind). `ClusterPoolRules` (`master/cluster_pool_rules.h`) is the
+master's end: it keeps the tables under a generation and each node's last
+state document, and no key. `PoolRulesFollower`
+(`pool/pool_rules_follower.h`) is a node's end. The decisions stay on the
+nodes. A request without a report, or a response without an update, is the
+other side predating the exchange: each node then keeps its own tables.
+[`pool-rules.md`](pool-rules.md#in-a-cluster) has what a caller sees.
 
 Existence checks go through `BatchLookup` (or `MatchExternalKv` for L1/L2
 lookups); the legacy per-key `Register`/`Unregister`/`Lookup` RPCs are

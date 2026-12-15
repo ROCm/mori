@@ -37,62 +37,23 @@
 #include <unordered_map>
 #include <vector>
 
+#include "umbp/distributed/pool/pool_rule_table.h"
+#include "umbp/distributed/pool/pool_rules_state.h"
 #include "umbp/distributed/types.h"
 
 namespace mori::umbp {
 
-// Pool rules: a pool is a name the caller chose for a group of keys, and each
-// key in it carries a tag, an opaque class label.  UMBP never interprets either.
-// A key gets its class from the put that stores it (KeyClasses).
-// Each pool has one table with a rule per tag, and the rule answers the four
-// management decisions for the objects of that class:
+// Pool rules on a node: the tables (pool_rule_table.h) applied to the keys this
+// node stores.  A table is plain data.  It can be loaded at start-up or
+// replaced at any time while the pool runs (SetTable); stored bytes are
+// untouched and the next decision uses the new table.  Keys stored without a
+// class behave exactly as before.
 //
-//   put    admit              store the object, or decline it
-//   evict  weight             the object with the largest idle time x weight leaves first
-//   move   demote, retain_s   on leaving a tier: go down to the next one, or be dropped
-//   get    promote            on a read from a lower tier: move up, or stay
-//
-// A table is plain data.  It can be loaded at start-up or replaced at any time
-// while the pool runs (SetTable); stored bytes are untouched and the next
-// decision uses the new table.  Keys stored without a class behave exactly as
-// before.
-
-enum class PoolRulePromote {
-  kTier,    // follow the logical tier's promote_trigger (the behaviour without rules)
-  kNever,   // stay where it is
-  kOnRead,  // move up on the first read
-};
-
-struct PoolRule {
-  bool admit = true;
-  // > 1 ages faster than an unclassified key, < 1 slower.  Must be > 0.
-  double weight = 1.0;
-  bool demote = true;
-  // Idle seconds after which the object is no longer worth a write to a lower
-  // tier and is dropped instead.  0 means no limit.
-  uint32_t retain_s = 0;
-  PoolRulePromote promote = PoolRulePromote::kTier;
-};
-
-struct PoolRuleTable {
-  std::string policy = "default";  // free text: who or what produced the table
-  uint64_t version = 0;            // assigned by PoolRules::SetTable
-  PoolRule fallback;               // tags without a rule of their own
-  std::map<uint32_t, PoolRule> by_tag;
-
-  const PoolRule& For(uint32_t tag) const {
-    auto it = by_tag.find(tag);
-    return it == by_tag.end() ? fallback : it->second;
-  }
-};
-
-// JSON form of one table:
-//   {"policy": "name",
-//    "default": {"admit": true, "weight": 1, "demote": true, "retain_s": 0, "promote": "tier"},
-//    "rules": {"3": {"weight": 8, "demote": false}, "7": {"admit": false}}}
-// Every field is optional; a rule inherits what it omits from "default".
-bool ParsePoolRuleTable(std::string_view json, PoolRuleTable* out, std::string* error);
-std::string PoolRuleTableJson(const PoolRuleTable& table);
+// The pieces, each in its own file:
+//   pool_rule_table.h   a table: plain data and its JSON form
+//   pool_rules_state.h  the state document: what is counted, and how it is written
+//   pool_rules.h        this file: class records on the pool's key table, the
+//                       four decisions, the order weighted eviction reads
 
 // ---- The pool's key table ----
 //
@@ -152,8 +113,7 @@ using PoolPlacements = std::unordered_map<std::string, PoolPlacement>;
 
 class PoolRules {
  public:
-  // Idle-time buckets of the reuse histogram: < 1 s, 1-2 s, 2-4 s, ... >= 4096 s.
-  static constexpr size_t kAgeBuckets = 14;
+  static constexpr size_t kAgeBuckets = kPoolRuleAgeBuckets;
   // Dropped keys are remembered up to here, to count the ones that are put again.
   static constexpr size_t kMaxDropped = size_t{1} << 18;
 
@@ -191,6 +151,14 @@ class PoolRules {
   // {"pools": {"<pool>": <table>, ...}}
   bool LoadJson(std::string_view json, std::string* error = nullptr);
   bool LoadFile(const std::string& path, std::string* error = nullptr);
+  // The tables of the cluster this node is in, as its master gave them
+  // (PoolRulesFollower).  Each replaces its pool's table and keeps the version
+  // it came with, so every node of a cluster shows one version for one table.
+  // All of them in one hold of the lock, or none: false, with *error set, when
+  // one cannot be taken.
+  bool AdoptTables(const PoolRuleTables& tables, std::string* error = nullptr);
+  // The tables in force, by pool.
+  PoolRuleTables Tables() const;
 
   // Change the class of keys that are stored with one; they keep their
   // recency.  A key that is not stored, or was stored without a class, is left
@@ -299,26 +267,8 @@ class PoolRules {
   uint64_t KeysWeighedForTest() const;
 
  private:
-  struct ClassStats {
-    uint64_t declared = 0;
-    uint64_t admitted = 0, admitted_bytes = 0;
-    uint64_t declined = 0, declined_bytes = 0;
-    uint64_t refused = 0, refused_bytes = 0;
-    uint64_t reads = 0, read_bytes = 0, touches = 0;
-    // tier name -> (reads, bytes read back)
-    std::map<std::string, std::pair<uint64_t, uint64_t>> reads_by_tier;
-    std::array<uint64_t, kAgeBuckets> reuse_by_idle{};
-    uint64_t demoted = 0, demoted_bytes = 0;
-    uint64_t promoted = 0, promoted_bytes = 0;
-    uint64_t dropped = 0, dropped_bytes = 0, dropped_unread = 0;
-    // Puts of a key that was dropped before, by how long it had been idle.
-    uint64_t lost = 0;
-    std::array<uint64_t, kAgeBuckets> lost_by_idle{};
-    double residency_s = 0.0;
-    std::map<std::string, std::pair<uint64_t, uint64_t>> live;  // tier name -> (keys, bytes)
-  };
   struct Class {
-    ClassStats stats;
+    PoolClassCounters stats;
     // The class's stored keys: backend id -> the ones on that medium.  One
     // order a medium, because eviction asks for the class's coldest keys on
     // the medium it evicts from (ApplyWeights).  A key that changes medium

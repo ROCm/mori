@@ -57,6 +57,7 @@
 #include "umbp/distributed/peer/batch_resolve_codec.h"
 #include "umbp/distributed/peer/peer_service.h"
 #include "umbp/distributed/pool/peer_pool.h"
+#include "umbp/distributed/pool/pool_rules_follower.h"
 #include "umbp/distributed/range_map.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp_peer.grpc.pb.h"
@@ -992,6 +993,14 @@ bool PoolClient::Init() {
     }
     MORI_UMBP_INFO("[PoolClient] pool rules loaded from {}", rules_path);
   }
+  // In a cluster a pool's table is the master's to give: this node follows it
+  // and reports its counters (pool_rules_exchange.h).  Bound before the
+  // registration below, which is the first exchange.
+  if (master_client_) {
+    rules_follower_ = std::make_unique<PoolRulesFollower>(&default_pool_->Rules(),
+                                                          [this] { return LocalPoolRulesState(); });
+    master_client_->SetPoolRulesFollower(rules_follower_.get());
+  }
 
   // Local watermark eviction, for every medium unless a master's rounds own
   // DRAM/HBM (eviction_mode kMaster; SSD always evicts locally).  A node that
@@ -1319,9 +1328,11 @@ void PoolClient::Shutdown() {
   // own destructor — this MUST run before transfer_engine_ is torn down below.
   // MasterClient borrows the registry, so unbind it first.
   if (master_client_) {
+    master_client_->SetPoolRulesFollower(nullptr);
     master_client_->SetPeerPool(nullptr);
     master_client_->SetBackendRegistry(nullptr);
   }
+  rules_follower_.reset();
   default_pool_.reset();
   registry_ = BackendRegistry{};
 
@@ -6043,18 +6054,44 @@ bool PoolClient::SetPoolRules(const std::string& pool, const std::string& table_
     return false;
   }
   std::string reason;
-  if (!default_pool_->Rules().SetTableJson(pool, table_json, &reason)) {
+  bool taken = false;
+  // With a master the table is the cluster's: the master takes it, this node
+  // runs it when the call returns and the others after their next heartbeat.
+  bool cluster = false;
+  if (master_client_) {
+    const grpc::Status status = master_client_->SetPoolRules(pool, table_json, &reason);
+    cluster = status.error_code() != grpc::StatusCode::UNIMPLEMENTED;
+    if (cluster && !status.ok()) reason = "the master did not answer: " + status.error_message();
+    taken = cluster && reason.empty();
+  }
+  // No master, or one that predates this: the table is this node's.
+  if (!cluster) taken = default_pool_->Rules().SetTableJson(pool, table_json, &reason);
+  if (!taken) {
     MORI_UMBP_WARN("[PoolClient] pool rules for '{}' rejected: {}", pool, reason);
     if (error != nullptr) *error = reason;
     return false;
   }
-  MORI_UMBP_INFO("[PoolClient] pool rules for '{}' replaced", pool);
+  MORI_UMBP_INFO("[PoolClient] pool rules for '{}' replaced{}", pool,
+                 cluster ? " for the cluster" : "");
   return true;
+}
+
+std::string PoolClient::LocalPoolRulesState() {
+  return default_pool_->Rules().StateJson(default_pool_->EvictionWatermarksInForce());
 }
 
 std::string PoolClient::GetPoolRulesState() {
   if (!initialized_ || default_pool_ == nullptr) return {};
-  return default_pool_->Rules().StateJson(default_pool_->EvictionWatermarksInForce());
+  if (master_client_) {
+    std::string json;
+    const grpc::Status status = master_client_->GetPoolRulesState(&json);
+    if (status.ok()) return json;
+    // No answer: no state, rather than one node's counts where the caller
+    // last read the cluster's.  A master that predates this has no state of
+    // the cluster; this node's is all there is.
+    if (status.error_code() != grpc::StatusCode::UNIMPLEMENTED) return {};
+  }
+  return LocalPoolRulesState();
 }
 
 bool PoolClient::SetEvictionWatermarks(const std::string& tier, double high_watermark,
