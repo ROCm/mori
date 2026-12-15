@@ -86,7 +86,7 @@ import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
 
 from mori.cco.device.flydsl.buffer import create_buffer_resource_from_addr
-from mori.cco.device.flydsl.signals import signal_ptr
+from mori.cco.device.flydsl.signals import i32_type, local_load_u32, signal_ptr
 from ..gemm_ar._compat import (
     atomic_add_u32,
     atomic_store_u32,
@@ -271,6 +271,7 @@ def compile_fused_gemm_a2a(
     stamp_off: int = 0,
     war_credit: bool = True,
     ctr_order: str = "monotonic",
+    sched_off: int = 0,
 ):
     """The GEMM with its C staged per destination and pushed by the copy engines.
 
@@ -281,6 +282,11 @@ def compile_fused_gemm_a2a(
     ``ctr_order`` is the memory ordering of the chunk counter's increment (fused
     path; see the epilogue). ``acq_rel`` was the ordering before ``monotonic``
     and is kept for comparison.
+
+    ``sched_off`` is the byte offset in this rank's window of a host-built tile
+    schedule (``layout.boundary_schedule``): block ``b`` computes the tile in
+    slot ``b``, coded ``block_m * n_blocks + block_n``. 0 keeps the kernel's own
+    order (``rotated``, ``n_stripe``, ``xcd_swizzle``).
 
     ``war_credit`` (fused SDMA path) posts this rank's credit to every peer at
     kernel entry and has each put wait for its destination's credit, so a push
@@ -413,7 +419,8 @@ def compile_fused_gemm_a2a(
         f"q{sdma_queues}{'S' if self_to_recv else 'A'}"
         f"{'p' if emit_put else 'x'}"
         f"{'_ts' if stamp_off else ''}{'' if credit or not fuse else '_nc'}"
-        f"{'_ar' if fuse and ctr_order == 'acq_rel' else ''}_r{rank}"
+        f"{'_ar' if fuse and ctr_order == 'acq_rel' else ''}"
+        f"{f'_sc{sched_off}' if sched_off else ''}_r{rank}"
     )
 
     @fx.struct
@@ -462,7 +469,25 @@ def compile_fused_gemm_a2a(
         wave_m = wave_id // 4
         wave_n = wave_id % 4
 
-        if const_expr(rotated):
+        if const_expr(sched_off):
+            # A host-built order: one u32 per block, read once and made
+            # wave-uniform, so block_m and block_n stay scalar.
+            sched = cco.CachedWindow(win)
+            code = fx.Int32(
+                rocdl.readfirstlane(
+                    i32_type(),
+                    fx.Int32(
+                        local_load_u32(
+                            signal_ptr(
+                                fx.Int64(sched.lsa_ptr(rank, sched_off))
+                                + fx.Int64(fx.block_idx.x) * fx.Int64(4)
+                            )
+                        )
+                    ),
+                )
+            )
+            block_m, block_n = split_row_major_2d(code, n_blocks)
+        elif const_expr(rotated):
             # Destination-rotated tile order. Linear order finishes destination
             # 0's whole column block, then 1's, so the last destination's link
             # only starts at the end of the GEMM and nothing overlaps. Walking

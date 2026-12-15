@@ -28,8 +28,8 @@ engines (below).
 
 ## Tile
 
-`layout.default_block_m(m, n, quant)` picks the GEMM tile, and the bench uses
-it unless `--block-m` is given:
+`layout.default_block_m(m, n, quant, world_size=, k=)` picks the GEMM tile, and
+the bench uses it unless `--block-m` is given:
 
 * **mxfp8: 256x256**, always. The packed A scale puts a lane's four M tiles in
   one dword and picks the byte with the MFMA's `opsel`, which is four tiles only
@@ -37,6 +37,8 @@ it unless `--block-m` is given:
 * **ptpc: 256x256 when that gives at least two waves of tiles, else 128x256.**
   256x256 moves a third less A+B per output element; below two waves its last
   wave runs on a fraction of the CUs and that costs more than the reuse saves.
+  A link-bound call takes 128x256 up to 8 waves of 256x256 tiles (below:
+  "A tile rule for link-bound calls").
 * **blockscale: 128x256.** Its per-K-block promotion doubles the accumulators
   and 256x256 spills (`gemm_ar/op.py`).
 
@@ -209,7 +211,8 @@ and the two configurations its profile listed per shape, agreed within about a
 point. The defaults leave time on the table at P=4 -- up to 6.6% (dense and
 indexer M=4096): 128x256 wins at every M (the tile rule was fitted at P=8), and
 at M=2048 four chunks beat the eight that `default_chunks` picks. A
-world-size-aware rule is left for a follow-up.
+world-size-aware rule is left for a follow-up. (The tile part of it is below, "A
+tile rule for link-bound calls".)
 
 ## One chunk per wave, and a relaxed chunk counter
 
@@ -319,6 +322,106 @@ With the fix, one launch of the P=4 sweep stopped making progress in
 70 minutes; the cause was not diagnosed. That arm then completed in four fresh
 launches of 20 s each, as did `c8 acq_rel` (four) and the wave rule (two), and
 the resumed sweep finished.
+
+## A tile rule for link-bound calls, and the boundary schedule
+
+Two more of the fused path's defaults, both rules rather than per-shape picks.
+
+**128x256 when the link bounds the call.**
+- A row of C takes `2*n*k` FLOPs to compute and `n/world_size*2` bytes per link to
+  send. So the call is link-bound when `world_size * k` is below the GEMM's FLOP
+  rate over one link's SDMA rate: about 40000 on MI355X (`layout.LINK_BOUND_WK`,
+  ~2.2 PFLOP/s over ~55 GB/s). MiniMax-M3 at P=4 is 24576, 70B at P=4 32768, and
+  8B at P=8 32768.
+- In such a call the link is the critical path from the first put on, and the
+  first put waits for the GEMM's first wave, which a 128-row tile ends sooner.
+- `default_block_m` therefore takes 128x256 for such a call up to 8 waves of
+  256x256 tiles (`LINK_BOUND_MAX_WAVES`). Past that, the 128-row GEMM is slow
+  enough, and long enough on the memory the copy engines share, that 256x256 wins.
+
+**The boundary schedule.**
+- In the kernel's order, XCD `x` computes destination slot `x % P`, so each XCD
+  streams one destination's B. Its last wave usually ends mid-row, and the
+  transfer of that wave's rows is the tail the GEMM cannot hide.
+- `layout.boundary_schedule` keeps about half of the last wave's row tiles,
+  whole, on the XCDs of each remote destination.
+  - The tiles of the row that would straddle move into the own-destination XCDs'
+    wave before the last.
+  - As many own-destination tiles, which are never sent, take their place.
+  - The chunk plan follows the order's waves (`layout.order_chunk_plan`).
+- The order is a table in the window, one u32 per block, which the kernel reads
+  once per block.
+- `schedule="auto"`, the default, uses it where every measured cell gained:
+  `world_size * k >= 60000` and at least 5 waves of tiles
+  (`layout.default_schedule`). `"boundary"` and `"rotated"` force either order.
+- The table is written on the first call of an M, so that call must not be under
+  CUDA graph capture. The op raises if it is.
+
+**Fitting the rules** (`sweep_inproc.py --arms tiles`). The sweep ran both tiles
+with one chunk per wave, and the boundary schedule at the rule's tile, at
+M=2048-16384, three interleaved rounds, all validated. First, the tile:
+
+| P | shape | world*K | M=4096: 128 / 256 | M=8192 | M=16384 | 256x256 waves |
+|---:|---|---:|---:|---:|---:|---|
+| 4 | 70B | 32768 | **425.3** / 462.1 | **785.7** / 821.8 | 1662.7 / **1548.4** | 2.5 / 5 / 10 |
+| 4 | M3 dense | 24576 | **378.2** / 407.0 | **698.6** / 727.4 | 1389.8 / **1380.7** | 2.25 / 4.5 / 9 |
+| 4 | M3 indexer | 24576 | **414.9** / 443.7 | **770.5** / 801.3 | 1531.3 / **1522.1** | 2.5 / 5 / 10 |
+| 8 | 8B | 32768 | **156.2** / 174.3 | **265.2** / 281.9 | **478.4** / 497.9 | 1.5 / 3 / 6 |
+| 8 | Qwen3-32B | 40960 | **241.0** / 257.1 | 449.8 / **437.3** | 871.4 / **800.0** | 2.5 / 5 / 10 |
+
+- 128 won up to 6 waves of 256x256 tiles, and lost or tied at 9-10; hence the cap
+  of 8.
+- Qwen3-32B at P=8 sits just above `LINK_BOUND_WK` and keeps the P=8 rule. That
+  leaves its M=4096 cell 6.3% slower than 128 would be; catching it would take a
+  per-M model, not a threshold.
+- 70B and 405B at P=8, and 405B at P=4, are well above the threshold. There 256
+  won from two waves on, as the P=8 rule says.
+
+Second, the boundary schedule against the kernel's order, at the rule's tile:
+
+| P | shape | world*K | M=2048 | M=4096 | M=8192 | M=16384 |
+|---:|---|---:|---:|---:|---:|---:|
+| 8 | 70B | 65536 | -2.5% | +1.0% | **-1.6%** | **-1.0%** |
+| 8 | 405B | 131072 | — | -0.1% | **-1.3%** | **-0.7%** |
+| 4 | 405B | 65536 | — | — | **-0.9%** | **-0.8%** |
+| 8 | Qwen3-32B | 40960 | +3.3% | 0.0% | 0.0% | +0.1% |
+| 8 | 8B | 32768 | — | — | +1.3% | +0.1% |
+| 4 | 70B, M3 dense, M3 indexer (128x256) | 24576-32768 | +0.2..+0.3% | 0.0..+0.2% | +0.1..+0.6% | 0.0..+0.3% |
+
+"—" means the schedule does not apply. The six bold cells are the rule's
+region. Outside it the schedule is mixed, so `auto` does not use it there.
+
+**Confirmed in a fresh launch** (`sweep_inproc.py --arms confirm`). The op's
+fused defaults before this change (the P=8 tile rule, the kernel's order) and
+after it, on the same eight shapes at M=2048-16384, three interleaved rounds:
+
+| P | shape | M | before (us) | after (us) | change | what changed |
+|---:|---|---:|---:|---:|---:|---|
+| 4 | 70B | 4096 | 462.6 | 425.2 | **-8.1%** | 128x256 |
+| 4 | 70B | 8192 | 821.4 | 793.2 | **-3.4%** | 128x256 |
+| 4 | M3 dense | 4096 | 407.8 | 379.0 | **-7.1%** | 128x256 |
+| 4 | M3 dense | 8192 | 728.6 | 699.5 | **-4.0%** | 128x256 |
+| 4 | M3 indexer | 4096 | 443.1 | 414.4 | **-6.5%** | 128x256 |
+| 4 | M3 indexer | 8192 | 802.3 | 770.4 | **-4.0%** | 128x256 |
+| 8 | 8B | 8192 | 282.8 | 265.0 | **-6.3%** | 128x256 |
+| 8 | 8B | 16384 | 498.4 | 479.7 | **-3.8%** | 128x256 |
+| 8 | 70B | 8192 | 551.0 | 539.0 | **-2.2%** | boundary schedule |
+| 8 | 70B | 16384 | 1089.7 | 1072.6 | **-1.6%** | boundary schedule |
+| 8 | 405B | 8192 | 1847.4 | 1821.5 | **-1.4%** | boundary schedule |
+| 8 | 405B | 16384 | 3609.7 | 3584.3 | **-0.7%** | boundary schedule |
+| 4 | 405B | 8192 | 1885.0 | 1871.1 | **-0.7%** | boundary schedule |
+| 4 | 405B | 16384 | 3641.2 | 3609.8 | **-0.9%** | boundary schedule |
+
+- Every changed cell was faster in each of the three rounds.
+- The other 18 cells run the same configuration before and after. Their medians
+  differ by -0.28% to +0.04%, which is this table's noise.
+
+Conditions: 8x MI355X, `crsuse2-m2m-v3-088`, 2026-12-02, with the image and timing
+of the previous section; mori-op `xiangch/gemm-ar-gfx950` 61526919a plus this
+change. One launch of the fitting sweep at P=8 stopped making progress in
+`8B M=4096 256x256`, under one chunk per wave and the kernel's order, and was
+ended by its timeout; the cause was not diagnosed. The resumed sweep ran that
+arm first and finished, and the confirmation sweeps finished in one launch each.
 
 ## Reading the tables
 
@@ -439,6 +542,15 @@ MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
 HIP_VISIBLE_DEVICES=0,1,2,3 MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
   python -m torch.distributed.run --standalone --nproc_per_node=4 \
   benchmark/cco/flydsl/gemm_a2a/sweep_inproc.py --suite minimax --arms ab --out ab4.jsonl
+
+# the tile rule and the boundary schedule: fitting, then the defaults before and after
+MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
+  python -m torch.distributed.run --standalone --nproc_per_node=8 \
+  benchmark/cco/flydsl/gemm_a2a/sweep_inproc.py --suite models --arms tiles --out t8.jsonl
+MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
+  python -m torch.distributed.run --standalone --nproc_per_node=8 \
+  benchmark/cco/flydsl/gemm_a2a/sweep_inproc.py --suite models --arms confirm --out c8.jsonl
+# ... and with HIP_VISIBLE_DEVICES=0,1,2,3, --nproc_per_node=4 and --suite minimax at P=4
 ```
 
 `sweep_inproc.py` skips the rows its `--out` already holds, so a sweep that was

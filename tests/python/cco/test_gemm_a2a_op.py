@@ -151,6 +151,18 @@ def test_even_chunks_and_the_acq_rel_counter_still_land(cases):
 
 
 @requires_world
+def test_the_boundary_schedule_lands(cases):
+    """schedule="boundary": a host-built tile order read from the window. It
+    applies at both M here (16 and 8 row tiles of 128, 40 N tiles), so every
+    tile was found through the table, and every block still landed."""
+    ranks = cases["correct/fused/ptpc/boundary"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    assert all(all(r["scheduled"].values()) for r in ranks), [r["scheduled"] for r in ranks]
+    assert not any(any(r["scheduled"].values()) for r in cases["correct/fused/ptpc"])
+
+
+@requires_world
 @pytest.mark.parametrize("mode", ["fused", "split"])
 def test_credit_keeps_a_slow_reader_intact(mode, cases):
     """The victim reads call 1's result 50 ms late while its peers run call 2."""

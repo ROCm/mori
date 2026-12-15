@@ -70,8 +70,11 @@ from .layout import (
     MXFP8_BLOCK_M,
     TILE_M_GRANULE,
     a2a_config,
+    boundary_schedule,
     default_block_m,
+    default_schedule,
     default_chunks,
+    order_chunk_plan,
     waves_chunk_plan,
 )
 
@@ -86,6 +89,14 @@ CHUNK_RULES = ("waves", "even")
 #: The election counter's memory ordering (kernels_fused). ``acq_rel`` is the
 #: ordering before ``monotonic`` became the default, kept for comparison.
 CTR_ORDERS = ("monotonic", "acq_rel")
+#: The fused GEMM's tile order: ``layout.default_schedule``'s pick, the kernel's
+#: own (destination-rotated), or ``layout.boundary_schedule`` where it applies.
+SCHEDULES = ("auto", "rotated", "boundary")
+
+
+def _sched_capacity(m_max: int, n: int) -> int:
+    """Schedule slots a shape needs at most: the grid at the smallest tile."""
+    return (m_max // TILE_M_GRANULE) * (n // DEFAULT_BLOCK_N)
 
 
 class _Plan(NamedTuple):
@@ -117,6 +128,7 @@ class GemmA2AOp:
         war_credit: bool = True,
         chunk_rule: str = "waves",
         ctr_order: str = "monotonic",
+        schedule: str = "auto",
     ):
         """``chunks`` fixes the fused path's chunk count: even chunks, rounded
         down to a divisor of the row tiles. Without it ``chunk_rule`` picks
@@ -124,6 +136,10 @@ class GemmA2AOp:
         (``layout.waves_chunk_plan``), ``"even"`` is ``default_chunks``' even
         split. ``ctr_order`` is the election counter's ordering
         (``kernels_fused``); ``"acq_rel"`` reproduces the earlier one.
+        ``schedule`` is the fused GEMM's tile order: ``"rotated"``, the kernel's
+        own, or ``"boundary"`` (``layout.boundary_schedule``), which leaves
+        about half as many rows to send in the last wave, where it applies;
+        ``"auto"`` takes ``layout.default_schedule``'s pick per M.
 
         ``war_credit=False`` drops the recv-reuse credit. It exists only so
         the race test can show the credit is what keeps it from failing."""
@@ -148,6 +164,8 @@ class GemmA2AOp:
             raise ValueError(f"chunk_rule={chunk_rule!r} is not one of {CHUNK_RULES}")
         if ctr_order not in CTR_ORDERS:
             raise ValueError(f"ctr_order={ctr_order!r} is not one of {CTR_ORDERS}")
+        if schedule not in SCHEDULES:
+            raise ValueError(f"schedule={schedule!r} is not one of {SCHEDULES}")
         if k % BLOCK_K:
             raise ValueError(f"k={k} must be a multiple of {BLOCK_K}")
         if k < MIN_K:
@@ -168,6 +186,8 @@ class GemmA2AOp:
         self.war_credit = war_credit
         self.chunk_rule = chunk_rule
         self.ctr_order = ctr_order
+        self.schedule = schedule
+        self._orders: dict = {}
         #: M rounds up to this: the tile's M granule, 256 under mxfp8.
         self.m_granule = MXFP8_BLOCK_M if quant == "mxfp8" else TILE_M_GRANULE
         self.m_max = self.padded_m(m_max)
@@ -175,6 +195,7 @@ class GemmA2AOp:
             torch.cuda.current_device()
         ).multi_processor_count
         # Validates n against world_size * block_n before anything is allocated.
+        self._sched_capacity = _sched_capacity(self.m_max, n)
         cap = self._cfg(self.m_max, slot=0)
         self.shard_n = cap.shard_n
         self.window_bytes = cap.window_bytes
@@ -243,6 +264,7 @@ class GemmA2AOp:
             counter_chunks=1,
             counter_capacity=max(COUNTER_CAPACITY, chunks or 0),
             counter_shape_slots=max_shapes,
+            sched_capacity=_sched_capacity(cap, n),
             capacity_m=cap,
         ).window_bytes
 
@@ -256,17 +278,59 @@ class GemmA2AOp:
         return (m + g - 1) // g * g
 
     def block_m_for(self, m: int) -> int:
-        return default_block_m(m, self.n, self.quant, num_cus=self._num_cus)
+        return default_block_m(
+            m,
+            self.n,
+            self.quant,
+            num_cus=self._num_cus,
+            world_size=self.world_size,
+            k=self.k,
+        )
+
+    def order_for(self, m: int):
+        """This M's host-built tile order, or None for the kernel's own: the
+        boundary schedule on the fused path where it applies."""
+        if self.mode != "fused" or self.schedule == "rotated":
+            return None
+        if m not in self._orders:
+            m_tiles = m // self.block_m_for(m)
+            pick = self.schedule
+            if pick == "auto":
+                pick = default_schedule(
+                    m_tiles, self.n // DEFAULT_BLOCK_N, self.world_size, self.k, self._num_cus
+                )
+            self._orders[m] = (
+                boundary_schedule(
+                    m_tiles,
+                    self.n // self.world_size // DEFAULT_BLOCK_N,
+                    self.world_size,
+                    self.rank,
+                    self._num_cus,
+                )
+                if pick == "boundary"
+                else None
+            )
+        return self._orders[m]
 
     def chunk_plan_for(self, m: int) -> tuple[int, ...]:
         """Row tiles per chunk for this M under the wave rule, or ``()`` for
         even chunks: an explicit ``chunks``, ``chunk_rule="even"``, or the
-        split mode, which pushes after the GEMM and has no chunks to time."""
+        split mode, which pushes after the GEMM and has no chunks to time.
+        Under a host-built order the waves are that order's."""
         if self.mode != "fused" or self.chunks is not None or self.chunk_rule != "waves":
             return ()
-        return waves_chunk_plan(
-            m // self.block_m_for(m), self.n // DEFAULT_BLOCK_N, self._num_cus
-        )
+        m_tiles = m // self.block_m_for(m)
+        order = self.order_for(m)
+        if order is not None:
+            return order_chunk_plan(
+                order,
+                m_tiles,
+                self.n // self.world_size // DEFAULT_BLOCK_N,
+                self.world_size,
+                self.rank,
+                self._num_cus,
+            )
+        return waves_chunk_plan(m_tiles, self.n // DEFAULT_BLOCK_N, self._num_cus)
 
     def chunks_for(self, m: int) -> int:
         plan = self.chunk_plan_for(m)
@@ -312,6 +376,7 @@ class GemmA2AOp:
             counter_shape_slots=self.max_shapes,
             counter_shape_index=slot,
             capacity_m=self.m_max,
+            sched_capacity=self._sched_capacity,
         )
 
     def _check_m(self, m: int) -> None:
@@ -329,6 +394,23 @@ class GemmA2AOp:
             return hit
         cfg = self._cfg(m, slot=self._slot(m))
         fused = self.mode == "fused"
+        order = self.order_for(m)
+        if order is not None:
+            # This rank's order into its own window, once per M. Like the
+            # kernel build, it happens on the first call of an M, so that call
+            # must not be under graph capture.
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"the first call with M={m} is under CUDA graph capture, but it "
+                    f"writes this M's tile schedule into the window; make one eager "
+                    f"call with this M first"
+                )
+            codes = torch.tensor(
+                [bm * cfg.n_blocks + bn for bm, bn in order], dtype=torch.int32
+            )
+            from_gpu_ptr(self.mem.ptr + cfg.sched_off, (len(order),), torch.int32).copy_(
+                codes
+            )
         gemm = compile_fused_gemm_a2a(
             cfg,
             self.rank,
@@ -341,6 +423,7 @@ class GemmA2AOp:
             sdma_queues=self.sdma_queues,
             war_credit=self.war_credit,
             ctr_order=self.ctr_order,
+            sched_off=cfg.sched_off if order is not None else 0,
         )
         phases = build_sdma_phases(
             cfg, self.rank, queues=self.sdma_queues, war_credit=self.war_credit
