@@ -43,10 +43,11 @@ and mori only; ``mori.umbp`` (the native module) is imported when a command runs
     mori umbp profile --out FILE [--for 3600] [--every 30] [--metrics-url URL] [--address ...]
         records a profile of the store: its state, and its metrics page where --metrics-url
         names it (the server's UMBP_STANDALONE_METRICS_PORT), one JSON line a sample
-    mori umbp tune --profile FILE [--pages FILE] [--demand 0.9] [--chain kv] [--tiers DRAM,SSD]
+    mori umbp tune --profile FILE [--pages FILE] [--chain kv] [--protect umbp.state.1] [--tiers DRAM,SSD]
         the rule table a profile speaks for (mori.umbp_tuning.autotune): its writes on stdout, one
         `apply` object a line, and why on stderr. It reaches no store. --pages: a log of metrics
-        pages beside a log of states alone.
+        pages beside a log of states alone. --protect: classes that keep their rule (the ones a
+        key of another class cannot be used without).
 
 Watermarks, run-time parameters and the object listing need a store that has them; without, the
 command says so and exits non-zero. A change the store rejects leaves what was in force.
@@ -146,6 +147,11 @@ def main(argv=None, stdin=None) -> None:
         "--chain", default="kv", help="tune: the chain pools, comma-separated"
     )
     ap.add_argument("--tiers", help="tune: the store's media, top first (DRAM,SSD)")
+    ap.add_argument(
+        "--protect",
+        default="",
+        help="tune: classes that keep their rule, comma-separated (umbp.<pool>.<tag>)",
+    )
     a = ap.parse_args(argv)
     if a.cmd == "tune":
         return tune(a)
@@ -238,6 +244,7 @@ def tune(a) -> None:
         chain=tuple(x for x in a.chain.split(",") if x),
         tiers=tuple(a.tiers.split(",")) if a.tiers else None,
         demand=a.demand,
+        protect=tuple(x for x in a.protect.split(",") if x),
     )
     for line in got["text"]:
         print(line, file=sys.stderr)
