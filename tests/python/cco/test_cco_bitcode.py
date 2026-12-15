@@ -289,16 +289,18 @@ def test_flydsl_binding_links_the_bitcode_of_the_arch_flydsl_compiles_for(monkey
     for arch in ("gfx950", "gfx1250", "gfx950"):
         monkeypatch.setenv("FLYDSL_GPU_ARCH", arch)
         extern(1)
-    # ARCH is FlyDSL's compile target when set, whatever FLYDSL_GPU_ARCH says.
+    # FlyDSL <= 0.4 compiles for ARCH when it is set, whatever FLYDSL_GPU_ARCH says;
+    # 0.5 dropped ARCH.
+    from flydsl.utils import env as flydsl_env
+
+    reads_arch = hasattr(type(flydsl_env.compile), "arch")
     monkeypatch.setenv("ARCH", "gfx942")
     extern(1)
-    calls = ("gfx950", "gfx1250", "gfx950", "gfx942")
+    calls = ("gfx950", "gfx1250", "gfx950", "gfx942" if reads_arch else "gfx950")
     assert asked == list(calls)  # every call asks: the lookup is what caches
     assert linked == [f"/{a}/libmori_cco_device.bc" for a in calls]
     # One extern per bitcode, built on its first call.
-    assert externs == [
-        f"/{a}/libmori_cco_device.bc" for a in ("gfx950", "gfx1250", "gfx942")
-    ]
+    assert externs == [f"/{a}/libmori_cco_device.bc" for a in dict.fromkeys(calls)]
 
 
 def test_flydsl_binding_links_the_nic_parameters_only_for_wrappers_that_read_them(
@@ -531,6 +533,7 @@ def test_build_leaves_nic_and_ccqe_as_link_time_parameters(tmp_path):
     defined = symbols(bc, "--defined-only")
     # SDMA is always compiled in, whatever the host library was built with.
     assert {"cco_gda_put__it__none", "cco_sdma_quiet_queue", "cco_lsa_ptr"} <= defined
+    assert {"cco_gda_put__it__wadd", "cco_gda_counter__warp", "cco_gda_rank"} <= defined
     text = subprocess.run(
         [dis, "-o", "-", str(bc)], check=True, capture_output=True, text=True
     ).stdout

@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -45,9 +46,94 @@
 #include "umbp/distributed/master/master_server.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/pool_client.h"
+#include "umbp/distributed/transfer/local_copy_engine.h"
+#include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/umbp_client.h"
 
 namespace mori::umbp {
+
+namespace {
+
+// GPU-labelled test buffers are ordinary host memory; copies need no GPU runtime.
+class HostTestEngine : public TransferEngine {
+ public:
+  const char* Name() const override { return "HostTestEngine"; }
+  TransferRef RegisterMemory(void* ptr, size_t size, mori::io::MemoryLocationType loc,
+                             int device) override {
+    return TransferRef::HostBytes(ptr, size, loc, device);
+  }
+  void Deregister(const TransferRef&) override {}
+  bool CanHandle(const TransferRef& src, const TransferRef& dst) const override {
+    return src.HasHostPtr() && dst.HasHostPtr();
+  }
+  std::unique_ptr<TransferPlanBuilder> CreatePlanBuilder(size_t) const override {
+    return MakePairPlanBuilder(*this, [](TransferPlan* plan, const TransferItem& item) {
+      AppendSegment(plan, item.src_offset, item.dst_offset, item.size, item.tag);
+    });
+  }
+  std::unique_ptr<TransferHandle> Submit(std::vector<TransferPlan> plans) override {
+    return copies_.Submit(std::move(plans));
+  }
+
+ private:
+  LocalCopyEngine copies_;
+};
+
+class GatherTestPlatform : public PoolPlatform {
+ public:
+  explicit GatherTestPlatform(bool copied) : copied_(copied), inner_(MakePoolPlatform({})) {}
+  Engines CreateTransferEngine(const PoolClientConfig&,
+                               const std::vector<BackendInstanceConfig>&) override {
+    return {std::make_unique<HostTestEngine>(), nullptr};
+  }
+  std::unique_ptr<MediumBackend> CreateBackend(const BackendInstanceConfig& config,
+                                               uint64_t page_size,
+                                               const PoolClientConfig& pool) override {
+    return inner_->CreateBackend(config, page_size, pool);
+  }
+  TransferRef LocalUserBytes(void* ptr, size_t size, const TransferRef& registered) const override {
+    return TransferRef::HostBytes(ptr, size, registered.loc, registered.device);
+  }
+  HostBufferHandle AllocateHost(size_t size, const HostBufferOptions& options) override {
+    return inner_->AllocateHost(size, options);
+  }
+  void FreeHost(HostBufferHandle& buffer) override { inner_->FreeHost(buffer); }
+  std::optional<bool> CopyPagedRanges(const MediumBackend&, std::vector<size_t>& candidates,
+                                      const std::vector<ResolvedEntry>&,
+                                      const std::vector<std::vector<void*>>&,
+                                      const std::vector<std::vector<size_t>>&,
+                                      const std::vector<std::vector<size_t>>&, int,
+                                      double*) override {
+    candidates.resize(1);  // Only the first key is attempted by fused gather.
+    return copied_;
+  }
+
+ private:
+  bool copied_;
+  std::shared_ptr<PoolPlatform> inner_;
+};
+
+TEST(PoolClientRangesUnit, FusedCopyDoesNotSkipUnattemptedKey) {
+  for (bool copied : {false, true}) {
+    PoolClientConfig config;
+    config.dram_page_size = 4096;
+    config.dram.buffer_sizes = {4 * config.dram_page_size};
+    PoolClient client(config, std::make_shared<GatherTestPlatform>(copied));
+    ASSERT_TRUE(client.Init());
+    std::vector<char> source(32, 0x2b), fused(32, 0), fallback(32, 0);
+    ASSERT_TRUE(client.Put("fused", source.data(), source.size()));
+    ASSERT_TRUE(client.Put("fallback", source.data(), source.size()));
+    for (auto* output : {&fused, &fallback})
+      ASSERT_TRUE(client.RegisterMemory(output->data(), output->size(),
+                                        mori::io::MemoryLocationType::GPU, 0));
+    EXPECT_EQ(client.BatchGetRanges({"fused", "fallback"}, {{fused.data()}, {fallback.data()}},
+                                    {{32}, {32}}, {{0}, {0}}),
+              (std::vector<bool>{copied, true}));
+    EXPECT_EQ(fallback, source);
+  }
+}
+
+}  // namespace
 
 TEST(PoolClientNuma, RegisteredGpuWritesSteerAndCrossBufferReadsPreserveBytes) {
   int count = 0;
@@ -755,6 +841,81 @@ TEST_F(PoolClientRangesTest, StaleSelfLocationIsExcludedBeforeRemoteFetch) {
   ASSERT_EQ(result, std::vector<bool>({true}));
   EXPECT_EQ(std::memcmp(out_a.data(), remote_object.data() + 123, out_a.size()), 0);
   EXPECT_EQ(std::memcmp(out_b.data(), remote_object.data() + 5000, out_b.size()), 0);
+}
+
+TEST_F(PoolClientRangesTest, GpuPagedRangesPreserveBytesAndFailures) {
+  if (!DeviceGatherEnabled() || !GatherPathAvailable()) GTEST_SKIP() << "gather unavailable";
+  std::vector<char> source(2 * kObjectSize);
+  for (size_t i = 0; i < source.size(); ++i)
+    source[i] = static_cast<char>(i * 43 + i / kPageSize * 11);
+  const std::vector<std::string> keys = {"paged-0", "paged-1"};
+  ASSERT_EQ(target_->BatchPut(keys, {source.data(), source.data() + kObjectSize},
+                              {kObjectSize, kObjectSize}),
+            std::vector<bool>({true, true}));
+  void* gpu = nullptr;
+  ASSERT_EQ(hipMalloc(&gpu, 512), hipSuccess);
+  std::unique_ptr<void, decltype(&hipFree)> allocation(gpu, hipFree);
+  ASSERT_TRUE(target_->RegisterMemory(gpu, 512, mori::io::MemoryLocationType::GPU, 0,
+                                      MemoryRegistration::kLocalCopyOnly));
+  auto* dst = static_cast<char*>(gpu);
+  const std::vector<std::vector<void*>> pointers = {{dst + 16, dst + 128}, {dst + 256}};
+  const std::vector<std::vector<size_t>> sizes = {{64, 31}, {79}};
+  const std::vector<std::vector<size_t>> offsets = {{kPageSize - 16, 19}, {kPageSize - 17}};
+  std::vector<char> actual(512);
+  for (bool missing : {false, true}) {
+    ASSERT_EQ(hipMemset(gpu, 0x5a, 512), hipSuccess);
+    const auto launches_before = DeviceGatherLaunchCount();
+    ASSERT_EQ(
+        target_->BatchGetRanges({keys[0], missing ? "absent" : keys[1]}, pointers, sizes, offsets),
+        std::vector<bool>({true, !missing}));
+    if (!missing) EXPECT_EQ(DeviceGatherLaunchCount(), launches_before + 1);
+    std::vector<char> expected(512, 0x5a);
+    std::memcpy(expected.data() + 16, source.data() + kPageSize - 16, 64);
+    std::memcpy(expected.data() + 128, source.data() + 19, 31);
+    if (!missing)
+      std::memcpy(expected.data() + 256, source.data() + kObjectSize + kPageSize - 17, 79);
+    ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+    EXPECT_EQ(actual, expected);
+  }
+  ASSERT_EQ(hipMemset(gpu, 0x5a, 512), hipSuccess);
+  for (const std::vector<size_t>& invalid : {std::vector<size_t>{kObjectSize - 8, 0}, {0, 4}}) {
+    const auto launches_before = DeviceGatherLaunchCount();
+    EXPECT_EQ(target_->BatchGetRanges({keys[0]}, {pointers[0]}, {{16, 16}}, {invalid}),
+              std::vector<bool>({false}));
+    EXPECT_EQ(DeviceGatherLaunchCount(), launches_before);
+  }
+  ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(actual, std::vector<char>(512, 0x5a));
+  EXPECT_TRUE(target_->BatchGetRanges({}, {}, {}, {}).empty());
+  EXPECT_EQ(target_->BatchGetRanges({keys[0]}, {{dst}}, {{}}, {{0}}), std::vector<bool>({false}));
+  target_->DeregisterMemory(gpu);
+}
+
+TEST_F(PoolClientRangesTest, GpuSingleRangeUsesPagedGather) {
+  if (!DeviceGatherEnabled() || !GatherPathAvailable()) GTEST_SKIP() << "gather unavailable";
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  std::vector<char> source(64);
+  for (size_t i = 0; i < source.size(); ++i) source[i] = static_cast<char>(i * 43);
+  ASSERT_TRUE(target_->Put("single-range", source.data(), source.size()));
+  void* gpu = nullptr;
+  ASSERT_EQ(hipMalloc(&gpu, 128), hipSuccess);
+  std::unique_ptr<void, decltype(&hipFree)> allocation(gpu, hipFree);
+  ASSERT_TRUE(target_->RegisterMemory(gpu, 128, mori::io::MemoryLocationType::GPU, 0,
+                                      MemoryRegistration::kLocalCopyOnly));
+  ASSERT_EQ(hipMemset(gpu, 0x5a, 128), hipSuccess);
+  const auto before = DeviceGatherLaunchCount();
+  ASSERT_EQ(target_->BatchGetRanges({"single-range"}, {{static_cast<char*>(gpu) + 16}},
+                                    {{source.size()}}, {{0}}),
+            std::vector<bool>{true});
+  // Regular gather needs multiple fragments; only paged gather can launch here.
+  const char* flag = std::getenv("UMBP_FUSED_PAGED_GATHER");
+  const bool fused = flag != nullptr && std::string(flag) == "1";
+  EXPECT_EQ(DeviceGatherLaunchCount(), before + (fused ? 1 : 0));
+  std::vector<char> actual(128), expected(128, 0x5a);
+  std::memcpy(expected.data() + 16, source.data(), source.size());
+  ASSERT_EQ(hipMemcpy(actual.data(), gpu, actual.size(), hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(actual, expected);
+  target_->DeregisterMemory(gpu);
 }
 
 TEST_F(PoolClientRangesTest, GpuRangesUseGatherKernel) {

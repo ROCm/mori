@@ -87,6 +87,10 @@ def _device_keys():
     return (f"{key}/{cu}cu", key) if cu else (key,)
 
 
+def split_card():
+    return "gfx1250/96cu" in _device_keys()
+
+
 def _first_bucket(table, devs, *shape):
     for dev in devs:
         found = _bucket_key(table.get(dev, {}), *shape)

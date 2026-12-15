@@ -301,6 +301,13 @@ class PoolClient {
   std::vector<bool> ExistsInPool(const std::vector<std::string>& keys, bool lease);
   // Whether this node's lookups lease what they find: not in the master mode.
   bool LookupsLease() const;
+  std::optional<bool> TryPagedGather(std::vector<size_t>& candidates,
+                                     const std::vector<MediumBackend*>& holders,
+                                     const std::vector<ResolvedEntry>& resolved,
+                                     const std::vector<std::vector<void*>>& dsts,
+                                     const std::vector<std::vector<size_t>>& sizes,
+                                     const std::vector<std::vector<size_t>>& offsets,
+                                     double* copy_seconds = nullptr);
   PoolClientConfig config_;
   std::shared_ptr<PoolPlatform> platform_;
   std::atomic<bool> initialized_{false};

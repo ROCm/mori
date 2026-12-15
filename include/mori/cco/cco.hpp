@@ -1053,6 +1053,10 @@ int ccoCommCreate(const ccoUniqueId& uniqueId, int nRanks, int rank, size_t perR
 // call on it after this.
 int ccoCommDestroy(ccoComm* comm);
 
+// Size of this rank's LSA team: the ranks whose windows it reaches through the flat VA.
+// Not collective. -1 for a null comm.
+int ccoCommLsaSize(const ccoComm* comm);
+
 // ── Phase 1.5 (optional): VMM allocation + P2P flat-space mapping ──
 int ccoMemAlloc(ccoComm* comm, size_t size, void** ptr);
 int ccoMemFree(ccoComm* comm, void* ptr);
@@ -2374,6 +2378,60 @@ inline __device__ void ccoSdmaCommitBlock(ccoSdmaQueueDeviceHandle** deviceHandl
 /* ---------------------------------------------------------------------------------------------- */
 /*                                         Completion Queue                                       */
 /* ---------------------------------------------------------------------------------------------- */
+// Re-ring for the drain. A doorbell write can be lost: on MI355X, SDMA queues rung around a KFD
+// runlist update on the device, from any process (creating a HIP stream causes one), were left
+// idle one submission short of committedWptr, and only a doorbell rung again with that value moved
+// the engine on. A queue that keeps receiving submissions recovers by itself; a lost doorbell shows
+// when it was the last one before a drain, as a read pointer that stops short of the target until
+// the queue is rung again or the next runlist update. So the drain re-rings a queue whose read
+// pointer has not moved for CCO_SDMA_KICK_TICKS.
+//
+// The kick rings the last published value, committedWptr, again. It posts nothing, so it needs no
+// ring space; on an engine that did take that doorbell and is only slow, the write repeats the
+// value the engine holds. A doorbell must still never walk backwards (see ccoSdmaRingQueueDbr), so
+// the kick rings only when no reservation is pending. It takes the doorbell first
+// (CCO_SDMA_RINGING on committedWptr: publishers wait for committedWptr to equal their base,
+// ccoSdmaRingQueueDbr backs off), then checks with a CAS of cachedWptr from base to base that
+// nothing is reserved past base. The bit alone is not enough: a publisher that passed its wait
+// before our CAS may have rung past base without having released committedWptr yet. The CAS fails
+// while that or any other reservation is pending, and its owner rings past base anyway. Neither
+// step waits, so the lanes of a wave that drain one queue kick at most once between them and cannot
+// deadlock on its chain.
+//
+// Expect about one kick per drain in flight per runlist update anywhere on the device: an update
+// takes each SDMA queue off its engine until its turn in the map order, up to about 2 ms with 56
+// queues, so most drains that span one wait over 1 ms. Each such kick is one doorbell write.
+constexpr uint64_t CCO_SDMA_KICK_TICKS = 100000;  // the 100 MHz steady counter: 1 ms
+
+inline __device__ void ccoSdmaKickQueue(const ccoSdmaQueueDeviceHandle& handle) {
+  const uint64_t base = __hip_atomic_load(impl::global(handle.committedWptr), __ATOMIC_RELAXED,
+                                          __HIP_MEMORY_SCOPE_AGENT);
+  if (base & CCO_SDMA_RINGING) return;
+  uint64_t seen = base;
+  if (!__hip_atomic_compare_exchange_strong(impl::global(handle.committedWptr), &seen,
+                                            base | CCO_SDMA_RINGING, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) {
+    return;  // a commit got there first, and its doorbell is newer
+  }
+  uint64_t reserved = base;
+  if (__hip_atomic_compare_exchange_strong(impl::global(handle.cachedWptr), &reserved, base,
+                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED,
+                                           __HIP_MEMORY_SCOPE_AGENT)) {
+    __hip_atomic_store(impl::global(handle.doorbell), base, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    __hip_atomic_store(impl::global(handle.committedWptr), base, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_AGENT);  // release
+    return;
+  }
+  // A reservation is pending: hand the doorbell back. A publisher that passed its wait before our
+  // CAS may have released committedWptr past base already, so undo only our own bit.
+  seen = base | CCO_SDMA_RINGING;
+  __hip_atomic_compare_exchange_strong(impl::global(handle.committedWptr), &seen, base,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_AGENT);
+}
+
 // Local completion: wait until the engine has consumed everything the CU
 // published on this queue (rptr >= committedWptr). Independent of signals, so it
 // works whatever a put's signal targets (local / peer / none).
@@ -2393,9 +2451,21 @@ inline __device__ void ccoSdmaDrainQueue(ccoSdmaQueueDeviceHandle& handle) {
       __builtin_trap();  // un-committed Aggregate puts: call commit() first
     }
   }
-  while (__hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) <
-         target) {
+  uint64_t seen =
+      __hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+  uint64_t since = __builtin_readsteadycounter();
+  while (seen < target) {
     __builtin_amdgcn_s_sleep(1);
+    const uint64_t r =
+        __hip_atomic_load(impl::global(handle.rptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t now = __builtin_readsteadycounter();
+    if (r != seen) {
+      seen = r;
+      since = now;
+    } else if (now - since > CCO_SDMA_KICK_TICKS) {
+      ccoSdmaKickQueue(handle);  // no progress: the last doorbell may be lost
+      since = now;
+    }
   }
 }
 
@@ -2774,18 +2844,26 @@ struct ccoSdma {
   __device__ inline void put2d(int peer, ccoWindow_t dstWin, size_t dstOffset, uint32_t dstPitch,
                                ccoWindow_t srcWin, size_t srcOffset, uint32_t srcPitch,
                                uint32_t widthBytes, uint32_t height, int queueId = 0) {
+    put2dPtr<Coop, localSignal, remoteSignal, optFlags>(
+        peer, ccoGetLsaPeerPtr(dstWin, peer, dstOffset), dstPitch,
+        ccoGetLocalPtr(srcWin, srcOffset), srcPitch, widthBytes, height, queueId);
+  }
+
+  // put2dPtr: put2d() on addresses the caller already resolved, as putPtr is to
+  // put(). `dst` must be in `peer`'s memory as mapped here, `src` local. Neither
+  // is checked.
+  template <typename Coop = ccoCoopThread, bool localSignal = false, bool remoteSignal = false,
+            uint32_t optFlags = ccoSdmaOptFlagsDefault>
+  __device__ inline void put2dPtr(int peer, void* dst, uint32_t dstPitch, void* src,
+                                  uint32_t srcPitch, uint32_t widthBytes, uint32_t height,
+                                  int queueId = 0) {
     static_assert(std::is_same_v<Coop, ccoCoopThread> || std::is_same_v<Coop, ccoCoopWarp> ||
                       std::is_same_v<Coop, ccoCoopBlock>,
-                  "ccoSdma::put2d supports ccoCoopThread, ccoCoopWarp, or ccoCoopBlock");
+                  "ccoSdma::put2d/put2dPtr supports ccoCoopThread, ccoCoopWarp, or ccoCoopBlock");
     static_assert((optFlags & ~static_cast<uint32_t>(ccoSdmaOptFlagsAggregate)) == 0,
-                  "ccoSdma::put2d: only ccoSdmaOptFlagsAggregate is supported");
+                  "ccoSdma::put2d/put2dPtr: only ccoSdmaOptFlagsAggregate is supported");
     const ccoSdmaContext& s = comm.sdma;
-    const ccoSdmaRect rect{ccoGetLocalPtr(srcWin, srcOffset),
-                           ccoGetLsaPeerPtr(dstWin, peer, dstOffset),
-                           srcPitch,
-                           dstPitch,
-                           widthBytes,
-                           height};
+    const ccoSdmaRect rect{src, dst, srcPitch, dstPitch, widthBytes, height};
     ccoSdmaDispatchPut2D<Coop, localSignal, remoteSignal, optFlags>(
         s, peer, s.sdmaNumQueue, rect, queueId, static_cast<uint32_t>(comm.lsaRank));
   }
@@ -2796,18 +2874,25 @@ struct ccoSdma {
   __device__ inline void get2d(int peer, ccoWindow_t dstWin, size_t dstOffset, uint32_t dstPitch,
                                ccoWindow_t srcWin, size_t srcOffset, uint32_t srcPitch,
                                uint32_t widthBytes, uint32_t height, int queueId = 0) {
+    get2dPtr<Coop, localSignal, remoteSignal, optFlags>(
+        peer, ccoGetLocalPtr(dstWin, dstOffset), dstPitch,
+        ccoGetLsaPeerPtr(srcWin, peer, srcOffset), srcPitch, widthBytes, height, queueId);
+  }
+
+  // get2dPtr: get2d() on resolved addresses, the mirror of put2dPtr: `dst`
+  // local, `src` in `peer`'s memory as mapped here. Unchecked the same way.
+  template <typename Coop = ccoCoopThread, bool localSignal = false, bool remoteSignal = false,
+            uint32_t optFlags = ccoSdmaOptFlagsDefault>
+  __device__ inline void get2dPtr(int peer, void* dst, uint32_t dstPitch, void* src,
+                                  uint32_t srcPitch, uint32_t widthBytes, uint32_t height,
+                                  int queueId = 0) {
     static_assert(std::is_same_v<Coop, ccoCoopThread> || std::is_same_v<Coop, ccoCoopWarp> ||
                       std::is_same_v<Coop, ccoCoopBlock>,
-                  "ccoSdma::get2d supports ccoCoopThread, ccoCoopWarp, or ccoCoopBlock");
+                  "ccoSdma::get2d/get2dPtr supports ccoCoopThread, ccoCoopWarp, or ccoCoopBlock");
     static_assert((optFlags & ~static_cast<uint32_t>(ccoSdmaOptFlagsAggregate)) == 0,
-                  "ccoSdma::get2d: only ccoSdmaOptFlagsAggregate is supported");
+                  "ccoSdma::get2d/get2dPtr: only ccoSdmaOptFlagsAggregate is supported");
     const ccoSdmaContext& s = comm.sdma;
-    const ccoSdmaRect rect{ccoGetLsaPeerPtr(srcWin, peer, srcOffset),
-                           ccoGetLocalPtr(dstWin, dstOffset),
-                           srcPitch,
-                           dstPitch,
-                           widthBytes,
-                           height};
+    const ccoSdmaRect rect{src, dst, srcPitch, dstPitch, widthBytes, height};
     ccoSdmaDispatchPut2D<Coop, localSignal, remoteSignal, optFlags>(
         s, peer, s.sdmaNumQueue, rect, queueId, static_cast<uint32_t>(comm.lsaRank));
   }
@@ -2854,6 +2939,11 @@ struct ccoSdma {
   // comm.rank) or by srcRank's remoteSignal. `expected` is the caller's to keep:
   // monotonic, never reset, one running total per (srcRank, queueId) — a counter
   // shared across queues never fires.
+  // It does not kick (see ccoSdmaKickQueue). A signal whose doorbell was lost
+  // lands only when its queue is rung again or at the next runlist update, so
+  // drain the queue that writes a localSignal before waiting on it (quietQueue,
+  // then waitSignal): the drain kicks it. A remoteSignal behind a lost doorbell
+  // lands when the sender next drains that queue.
   __device__ inline void waitSignal(int srcRank, int queueId, uint64_t expected) {
     const ccoSdmaContext& s = comm.sdma;
     const uint32_t n = s.sdmaNumQueue;
@@ -2872,7 +2962,8 @@ struct ccoSdma {
   // signalSlot: the counter waitSignal polls, for callers that poll it
   // themselves. The SDMA engine writes it, so read it with a system-scope
   // atomic load, with acquire ordering if the caller then reads the data the
-  // signal covers. nullptr when srcRank or queueId is out of range.
+  // signal covers. nullptr when srcRank or queueId is out of range. waitSignal's
+  // note on lost doorbells applies to such polls too.
   __device__ inline uint64_t* signalSlot(int srcRank, int queueId) const {
     const ccoSdmaContext& s = comm.sdma;
     const uint32_t n = s.sdmaNumQueue;
