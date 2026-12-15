@@ -166,6 +166,7 @@ def catalog(
                           lists none: without it the top tier's eviction cannot be told)
     umbp.fault            the store reports SSD IO faults                    (state.facts)
     umbp.counts_refusals  the state counts refused puts                      (state.facts)
+    umbp.counts_reads_by_tier  the state counts reads by the tier they came from (state.facts)
     umbp.rule_defaults    pool -> its table's default rule                   (state.facts)
     umbp.acts_from        the hit share under which no knob acts (ACTS_FROM)
     umbp.refused          fields of REFUSED this deployment sets
@@ -185,6 +186,8 @@ def catalog(
     # whether the state counts refused puts (state.facts tells; taken as yes where it is not
     # said): without, there is neither the refused share of a class nor a limit on it
     counts_refusals = bool(facts.get("umbp.counts_refusals", True))
+    # the same for reads by tier: without them no class is "never read below the top tier"
+    counts_reads_by_tier = bool(facts.get("umbp.counts_reads_by_tier", True))
     fates = ("admitted", "declined", "refused")  # a put is one of the three
     written = {
         f"umbp.{p}.{t}": [f"umbp.{p}.{t}.{f}_bytes_per_s" for f in fates]
@@ -651,6 +654,7 @@ def catalog(
             no_admit,
             least_s,
             rule_defaults,
+            counts_reads_by_tier,
         )
 
     # a refused put of a class that may demote means there was no room for it; past the tolerance
