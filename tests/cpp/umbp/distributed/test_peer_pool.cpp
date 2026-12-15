@@ -2762,6 +2762,66 @@ TEST(PeerPoolRules, AClassWithDemoteOffIsNotPlacedOnTheNextTierWhenItsOwnIsFull)
   EXPECT_FALSE(hot->Contains("kept-off"));
 }
 
+// "Its own tier" is the logical tier, not the medium: two tiers of one medium are two tiers.
+TEST(PeerPoolRules, AClassWithDemoteOffIsNotPlacedOnANextTierOfTheSameMedium) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 2);
+  RegisterPageBackend(&registry, &engine, "cold", TierType::DRAM, kHostPage, 20);
+  auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  auto* hot = registry.Get("hot");
+  auto* cold = registry.Get("cold");
+  ASSERT_TRUE(pool.Rules().SetTableJson("state", R"({"rules": {"1": {"demote": false}}})"));
+
+  CommitKey(&pool, "fill0");
+  CommitKey(&pool, "fill1");
+  ASSERT_EQ(hot->OwnedKeyCount(), 2u);
+  CommitKey(&pool, "plain");
+  EXPECT_TRUE(cold->Contains("plain")) << "an unclassified put overflows to the next tier";
+
+  auto result = pool.BatchAllocate({ClassedRequest("kept-off", "state", 1)}).front();
+  EXPECT_EQ(result.allocation.outcome, AllocateOutcome::kFailedNoSpace);
+  EXPECT_FALSE(cold->Contains("kept-off"));
+  // The other demote setting still overflows.
+  CommitClassed(&pool, "may-go-down", "state", 2);
+  EXPECT_TRUE(cold->Contains("may-go-down"));
+}
+
+// ...and one tier may hold several media: a put of the class may use any member of its tier.
+TEST(PeerPoolRules, AClassWithDemoteOffMayUseAnotherMediumOfItsOwnTier) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 2);
+  RegisterPageBackend(&registry, &engine, "ssd", TierType::SSD, kHostPage, 20);
+  LogicalTierConfig kv;
+  kv.members = {{"dram", 1}, {"ssd", 1}};
+  auto compiled = LogicalTierGraph::Compile({kv}, registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  auto order_of = MakeTieredPlacementPolicy(compiled.graph);
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  auto* dram = registry.Get("dram");
+  auto* ssd = registry.Get("ssd");
+  const uint32_t dram_id = registry.BackendId(dram);
+  ASSERT_TRUE(pool.Rules().SetTableJson("state", R"({"rules": {"1": {"demote": false}}})"));
+
+  // Keys whose first choice in the tier is the DRAM member: two fill it, the third finds it full.
+  std::vector<std::string> dram_first;
+  for (int i = 0; dram_first.size() < 3 && i < 1000; ++i) {
+    const std::string key = "k" + std::to_string(i);
+    const auto order = order_of->PutOrder(registry, ClassedRequest(key, "state", 1));
+    if (order.size() == 2 && order.front() == dram_id) dram_first.push_back(key);
+  }
+  ASSERT_EQ(dram_first.size(), 3u);
+  CommitClassed(&pool, dram_first[0], "state", 1);
+  CommitClassed(&pool, dram_first[1], "state", 1);
+  ASSERT_EQ(dram->OwnedKeyCount(), 2u);
+
+  CommitClassed(&pool, dram_first[2], "state", 1);
+  EXPECT_TRUE(ssd->Contains(dram_first[2])) << "the tier's other member is still its own tier";
+}
+
 TEST(PeerPoolRules, AFastAgeingClassLeavesBeforeOlderUnclassifiedKeys) {
   LocalCopyEngine engine;
   BackendRegistry registry;
@@ -3274,6 +3334,53 @@ TEST(PeerPoolRules, AReadOfAMixedBatchCountsItsClassedKeys) {
   EXPECT_EQ(ClassNumber(state, "kv", "4", {"dropped"}), 1) << state;
   EXPECT_EQ(ClassNumber(state, "kv", "4", {"live", "DRAM", "keys"}), 0) << state;
   ASSERT_TRUE(pool.BatchResolve({"plain"}, false).front().resolved.found);
+}
+
+// One key of a batch is busy; the others are found.
+class OneBusyKeyBackend final : public MockBackend {
+ public:
+  OneBusyKeyBackend(TierType tier, std::string busy) : MockBackend(tier), busy_(std::move(busy)) {}
+
+  std::vector<ResolvedEntry> BatchResolve(
+      const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
+      ResolveReader reader = ResolveReader::kRemote,
+      const std::vector<ObjectExtent>* extents = nullptr) override {
+    auto results = MockBackend::BatchResolve(keys, include_descs, allow_file_refs, reader, extents);
+    for (size_t i = 0; i < keys.size() && i < results.size(); ++i) {
+      if (keys[i] == busy_ && Contains(keys[i])) {
+        results[i] = ResolvedEntry{};
+        results[i].outcome = ResolveOutcome::kBusy;
+      }
+    }
+    return results;
+  }
+
+ private:
+  const std::string busy_;
+};
+
+// A remote reader throws away a response that holds a busy key and asks again.  The keys that
+// were found in it were not read: counting them would count every such read twice and make
+// the keys look more recently used than they are.
+TEST(PeerPoolRules, AResponseTheReaderDiscardsCountsNoReads) {
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register(std::make_unique<OneBusyKeyBackend>(TierType::DRAM, "busy")));
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+  CommitClassed(&pool, "found", "kv", 4);
+  CommitClassed(&pool, "busy", "kv", 4);
+
+  const auto remote = pool.BatchResolve({"found", "busy"}, false);
+  ASSERT_TRUE(remote[0].resolved.found);
+  ASSERT_EQ(EffectiveResolveOutcome(remote[1].resolved), ResolveOutcome::kBusy);
+  std::string state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"reads"}), 0) << state;
+
+  // A reader in the store's own process keeps the hits and comes back for the busy key.
+  const auto local = pool.BatchResolve({"found", "busy"}, false, false, ResolveReader::kLocal);
+  ASSERT_TRUE(local[0].resolved.found);
+  state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"reads"}), 1) << state;
+  EXPECT_EQ(pool.PlacementCount(), 2u) << "a busy key stays placed";
 }
 
 // A prefetched copy the budget drops leaves the key on the medium it was copied from: its

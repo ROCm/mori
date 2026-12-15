@@ -437,18 +437,30 @@ void StandaloneProcessClient::EncodeClasses(const KeyClasses& classes, ::umbp::P
   out->set_pool(classes.pool);
   for (uint32_t tag : classes.tags) out->add_tags(tag);
   for (uint64_t label : classes.labels) out->add_labels(label);
-  std::call_once(pool_rules_probe_, [this] {
-    grpc::ClientContext ctx;
-    ::umbp::Empty req;
-    ::umbp::PoolRulesStateResponse resp;
-    if (stub_->GetPoolRulesState(&ctx, req, &resp).error_code() ==
-        grpc::StatusCode::UNIMPLEMENTED) {
-      MORI_UMBP_WARN(
-          "[StandaloneProcessClient] server {} predates pool rules; the classes puts carry are "
-          "ignored",
-          address_);
-    }
-  });
+  // This runs on the put path with op_mutex_ held, so a server that does not
+  // answer must not hold the puts (and Close) behind it: two seconds at most,
+  // by the one thread that took the turn, and the next turn ten seconds on.
+  constexpr int64_t kProbeDeadlineMs = 2000;
+  constexpr int64_t kProbeAgainNs = 10'000'000'000;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  int64_t at = pool_rules_probe_at_.load(std::memory_order_relaxed);
+  if (now < at || !pool_rules_probe_at_.compare_exchange_strong(at, now + kProbeAgainNs)) return;
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(kProbeDeadlineMs));
+  ::umbp::Empty req;
+  ::umbp::PoolRulesStateResponse resp;
+  const grpc::Status status = stub_->GetPoolRulesState(&ctx, req, &resp);
+  // Any other failure (the server not up yet, the deadline) settles nothing.
+  if (!status.ok() && status.error_code() != grpc::StatusCode::UNIMPLEMENTED) return;
+  pool_rules_probe_at_.store(std::numeric_limits<int64_t>::max(), std::memory_order_relaxed);
+  if (!status.ok()) {
+    MORI_UMBP_WARN(
+        "[StandaloneProcessClient] server {} predates pool rules; the classes puts carry are "
+        "ignored",
+        address_);
+  }
 }
 
 bool StandaloneProcessClient::Put(const std::string& key, uintptr_t src, size_t size) {

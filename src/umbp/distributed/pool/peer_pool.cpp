@@ -713,15 +713,24 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
     PreferSourceDevice(requests[i].preferred_device, &put_orders[i]);
     // A class that is not written to a lower tier is not placed on one when
     // its entry tier is full either: that put fails instead of overflowing.
+    // "Its tier" is the logical tier of its first candidate: two tiers may be
+    // of one medium, and one tier may hold several media.  Without a tier
+    // graph it is the candidate's medium.
     if (decision.entry_tier_only && put_orders[i].size() > 1) {
-      const auto* entry = backends_->Get(put_orders[i].front());
+      const uint32_t first = put_orders[i].front();
+      const auto* entry = backends_->Get(first);
+      std::optional<LogicalTierGraph::TierIndex> entry_tier;
+      if (tier_graph_ != nullptr) entry_tier = tier_graph_->TierIndexForBackendId(first);
       if (entry != nullptr) {
-        const TierType entry_tier = entry->Tier();
         put_orders[i].erase(std::remove_if(put_orders[i].begin() + 1, put_orders[i].end(),
                                            [&](uint32_t id) {
                                              const auto* candidate = backends_->Get(id);
-                                             return candidate == nullptr ||
-                                                    candidate->Tier() != entry_tier;
+                                             if (candidate == nullptr) return true;
+                                             if (entry_tier.has_value()) {
+                                               return tier_graph_->TierIndexForBackendId(id) !=
+                                                      entry_tier;
+                                             }
+                                             return candidate->Tier() != entry->Tier();
                                            }),
                             put_orders[i].end());
       }
@@ -1278,10 +1287,13 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
     // a backend can still own a key whose descriptor shape it cannot return.
     // Finalize stale placements here instead of running the whole routing
     // pipeline and resolving the same backend a second time.
-    const bool finalize = !all_found && !(batch_busy && busy_discards);
+    // A remote reader throws away a response that holds a busy key and asks
+    // again: nothing of it is a read, and no placement is repaired from it.
+    const bool discarded = batch_busy && busy_discards;
+    const bool finalize = !all_found && !discarded;
     // The reads are counted for the keys' classes: one more hold of the lock,
     // and only for a batch the lookup above found a classed key in.
-    const bool counted = direct_classed;
+    const bool counted = direct_classed && !discarded;
     if (!finalize && !counted) return out;
     std::lock_guard<std::mutex> operation_lock(operation_mutex_);
     for (size_t i = 0; i < out.size() && i < keys.size(); ++i) {
