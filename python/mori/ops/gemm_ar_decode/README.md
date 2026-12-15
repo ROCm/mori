@@ -161,8 +161,23 @@ torchrun --standalone --nproc_per_node=4 benchmark/cco/gemm_ar_decode/bench_gemm
 `tests/python/cco/test_gemm_ar_decode.py`:
 - **Without a GPU:** `plan()` at every boundary, the GEMM table, `supports()`, and the
   kernels' build.
-- **On 4 ranks** (`gemm_ar_decode_worker.py`), at M = 1, 6, 7, 48, 96, 102, 103, 192, 383,
-  384, 385 and 768:
+- **On 4 ranks, without aiter** (`gemm_ar_decode_ar_worker.py`). The GEMM is stubbed out, so
+  each rank's BF16 term goes straight to the all-reduce. At N=5120 (M = 1, 6, 7, 102, 103,
+  384 and 768), N=2560 (M=7) and N=2688 (M = 102, 103 and 128):
+  - `y` against the fp32 sum of the terms, element by element, within a bound derived from
+    the plan's wire;
+  - `y_fp8` and `y_scale` against aiter's MX quant formula applied to `y`, byte for byte
+    (an fp8 value exactly halfway between two may round either way);
+  - the ranks' agreement;
+  - two input sets per M, alternated in place, so that repeated calls, graph replays and
+    the calls after a 2^32 counter preset each get new data, and repeat the eager bytes of
+    their own set;
+  - garbage padding rows, NaN and Inf included;
+  - the two-shot's inbox edges, a part that fills the inbox slot and ends mid-block, called
+    back to back, with the units an overrun would hit read back after each synchronised
+    call.
+- **On 4 ranks, with aiter** (`gemm_ar_decode_worker.py`), at M = 1, 6, 7, 48, 96, 102,
+  103, 192, 383, 384, 385 and 768:
   - accuracy against fp32 math;
   - the quant against aiter's `dynamic_mxfp8_quant`, bit for bit;
   - the ranks' agreement;

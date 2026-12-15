@@ -20,7 +20,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 """GemmAllReduceDecodeOp: the per-M plan and the constraints without a GPU, the
-kernels' build, then the op on real ranks through gemm_ar_decode_worker.py."""
+kernels' build, then the op on real ranks: its all-reduce and quant with the GEMM stubbed
+out (gemm_ar_decode_ar_worker.py), and the whole op with aiter's GEMM
+(gemm_ar_decode_worker.py)."""
 
 import os
 import shutil
@@ -120,18 +122,16 @@ def test_kernels_build(tmp_path):
     assert lib.arq_world() == 4
 
 
-# ── the op on real ranks (gemm_ar_decode_worker.py) ──────────────────────────
+# ── the op on real ranks ─────────────────────────────────────────────────────
 
-_WORKER = Path(__file__).resolve().parent / "gemm_ar_decode_worker.py"
+_HERE = Path(__file__).resolve().parent
 
 
-@pytest.mark.gpu_group
-def test_decode_worker_on_real_ranks():
-    """Accuracy against fp32 math, aiter's quant bit for bit, rank agreement, repeated
-    calls, graph replay, garbage padding rows and a counter wrap, at every plan."""
+def _run_ranks(worker, timeout):
+    """``worker`` on 4 ranks through torchrun; it prints RESULT_JSON and exits 0 on
+    success."""
     import torch
 
-    pytest.importorskip("aiter")
     if torch.cuda.device_count() < 4:
         pytest.skip("needs 4 GPUs")
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx950":
@@ -143,14 +143,31 @@ def test_decode_worker_on_real_ranks():
             "torch.distributed.run",
             "--standalone",
             "--nproc_per_node=4",
-            str(_WORKER),
+            str(_HERE / worker),
         ],
-        cwd=_WORKER.parent,
+        cwd=_HERE,
         env=os.environ.copy(),
         capture_output=True,
         text=True,
-        timeout=1200,
+        timeout=timeout,
     )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output[-4000:]
     assert "RESULT_JSON " in output, output[-4000:]
+
+
+@pytest.mark.gpu_group
+def test_decode_all_reduce_on_real_ranks():
+    """The all-reduce and the quant with the GEMM stubbed out, so no aiter: every plan
+    against a per-element bound from its wire, aiter's MX quant formula on y, rank
+    agreement, new data each call (repeated, graph replay, after a counter wrap), garbage
+    padding rows, and the two-shot's inbox edges called back to back."""
+    _run_ranks("gemm_ar_decode_ar_worker.py", timeout=600)
+
+
+@pytest.mark.gpu_group
+def test_decode_worker_on_real_ranks():
+    """Accuracy against fp32 math, aiter's quant bit for bit, rank agreement, repeated
+    calls, graph replay, garbage padding rows and a counter wrap, at every plan."""
+    pytest.importorskip("aiter")
+    _run_ranks("gemm_ar_decode_worker.py", timeout=1200)

@@ -591,8 +591,9 @@ jobs:
       NCCL_SOCKET_IFNAME: lo
       # Every step that picks from these files by mark lists all of them, so a
       # test's mark alone decides which step runs it. test_gemm_ar_decode.py's
-      # 4-rank case needs aiter's MXFP8 GEMM, which this image lacks, so here it
-      # skips; its plan, its constraints and its kernels' build run.
+      # 4-rank case with aiter's MXFP8 GEMM skips here, as this image has no
+      # aiter; its 4-rank all-reduce case stubs the GEMM out and runs, as do its
+      # plan, constraints and kernels' build.
       GEMM_AR_TESTS: >-
         ${{ github.workspace }}/tests/python/cco/test_gemm_ar.py
         ${{ github.workspace }}/tests/python/cco/test_gemm_ar_op.py
