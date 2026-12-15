@@ -91,7 +91,8 @@ relative error was:
 - the model-level gate (GSM8K);
 - real `wo_b` activations.
 
-The tests below check every plan against fp32 math.
+The tests below check every plan against fp32 math, element by element, within bounds
+from the wires' steps.
 
 **NaN and Inf.** The wires have no code for NaN or Inf, and the encoders clamp what they
 get, so the op does not carry them through as aiter's BF16 chain does:
@@ -177,14 +178,17 @@ torchrun --standalone --nproc_per_node=4 benchmark/cco/gemm_ar_decode/bench_gemm
     back to back, with the units an overrun would hit read back after each synchronised
     call.
 - **On 4 ranks, with aiter** (`gemm_ar_decode_worker.py`), at M = 1, 6, 7, 48, 96, 102,
-  103, 192, 383, 384, 385 and 768:
-  - accuracy against fp32 math;
+  103, 192, 383, 384, 385 and 768, with two activation sets per M alternated in place:
+  - the GEMM's output against fp32 math on the dequantised operands, element by element,
+    within a BF16 step and the fp32 accumulation error;
+  - `y` against the sum of the ranks' GEMM outputs, element by element, within the
+    wire's bound as above, and against fp32 math within aiter's gates (mean relative
+    error <= 0.003, isclose at 1e-2 on >= 95%);
   - the quant against aiter's `dynamic_mxfp8_quant`, bit for bit;
   - the ranks' agreement;
-  - repeated calls;
-  - a CUDA graph holding every plan, replayed against the eager bytes;
-  - garbage padding rows;
-  - a 2^32 wrap of the counters.
+  - repeated calls, a CUDA graph holding every plan, and the calls after a 2^32 counter
+    preset, each against the eager bytes of its own set;
+  - garbage padding rows.
 
 ## Origin
 
