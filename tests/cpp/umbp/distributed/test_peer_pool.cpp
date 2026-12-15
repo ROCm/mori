@@ -34,8 +34,12 @@
 #include <cstring>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -3232,6 +3236,248 @@ TEST(PeerPoolRules, AReadOfAPrefetchedCopyIsCountedWhereItIsServed) {
   EXPECT_EQ(ClassNumber(state, "state", "1", {"reads"}), 2) << state;
   EXPECT_EQ(ClassNumber(state, "state", "1", {"reads_by_tier", "DRAM"}), 1) << state;
   EXPECT_EQ(ClassNumber(state, "state", "1", {"reads_by_tier", "SSD"}), 1) << state;
+}
+
+// A pool of one medium answers a read without its routing.  The classed keys of a batch are
+// counted all the same, the others cost the rules nothing, and so does a batch without any.
+TEST(PeerPoolRules, AReadOfAMixedBatchCountsItsClassedKeys) {
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kHostPage, 10,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeSingleBackendPolicy(), &engine);
+  ASSERT_TRUE(pool.Rules().SetTableJson("kv", R"({"rules": {"4": {"weight": 2}}})"));
+  CommitKey(&pool, "plain");
+  CommitKey(&pool, "other");
+  EXPECT_FALSE(pool.Rules().HasRecords()) << "a table, and no key with a class yet";
+  CommitClassed(&pool, "a", "kv", 4);
+  EXPECT_TRUE(pool.Rules().HasRecords());
+
+  const auto mixed = pool.BatchResolve({"plain", "a", "absent"}, false);
+  ASSERT_TRUE(mixed[0].resolved.found);
+  ASSERT_TRUE(mixed[1].resolved.found);
+  ASSERT_FALSE(mixed[2].resolved.found);
+  ASSERT_TRUE(pool.BatchResolve({"plain", "other"}, false).front().resolved.found);
+  pool.BatchTouch({"plain", "a", "absent"});
+  std::string state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"reads"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"reads_by_tier", "DRAM"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"touches"}), 1) << state;
+  EXPECT_EQ(pool.PlacementCount(), 3u) << "the miss placed nothing";
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));  // past the read's lease
+  pool.Evict(std::vector<std::string>{"a"}, PoolEvictMode::kDiscard);
+  EXPECT_FALSE(pool.Rules().HasRecords());
+  state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"dropped"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "4", {"live", "DRAM", "keys"}), 0) << state;
+  ASSERT_TRUE(pool.BatchResolve({"plain"}, false).front().resolved.found);
+}
+
+// A prefetched copy the budget drops leaves the key on the medium it was copied from: its
+// class is counted and kept in order there again, as the pool reads it from there again.
+TEST(PeerPoolRules, APrefetchedCopyDroppedByTheBudgetLeavesTheClassWhereTheKeyIs) {
+  constexpr uint64_t kPageSize = 64;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kPageSize, 4);
+  RegisterPageBackend(&registry, &engine, "ssd", TierType::SSD, kPageSize, 4);
+  LogicalTierConfig kv;
+  kv.members = {{"dram", 1}, {"ssd", 1}};
+  auto compiled = LogicalTierGraph::Compile({kv}, registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  const uint32_t dram = registry.BackendId(registry.Get("dram"));
+  const uint32_t ssd = registry.BackendId(registry.Get("ssd"));
+  CommitClassed(&pool, "a", "state", 1, "ssd");
+  CommitClassed(&pool, "b", "state", 1, "ssd");
+
+  ASSERT_EQ(pool.Prefetch({"a"}, kPageSize), 1u);
+  // A one-key budget: b's copy pushes a back to its SSD copy.
+  ASSERT_EQ(pool.Prefetch({"b"}, kPageSize), 1u);
+  ASSERT_EQ(pool.PlacementBackend("a"), std::optional<uint32_t>{ssd});
+  ASSERT_EQ(pool.PlacementBackend("b"), std::optional<uint32_t>{dram});
+
+  std::string state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "DRAM", "keys"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
+  const auto orders = pool.Rules().OrdersForTest();
+  ASSERT_EQ(orders.size(), 2u);
+  EXPECT_EQ(orders.at(std::make_tuple("state", 1u, ssd)), (std::vector<std::string>{"a"}));
+  EXPECT_EQ(orders.at(std::make_tuple("state", 1u, dram)), (std::vector<std::string>{"b"}));
+
+  // ...and a later copy of it up is counted like the first one was.
+  ASSERT_EQ(pool.Prefetch({"a"}, kPageSize), 1u);
+  state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"promoted"}), 3) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "DRAM", "keys"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
+}
+
+// The class records against the pool's own placements, whatever the pool did before: puts
+// with and without a class, reads that promote by copy, touches, evictions that demote or
+// drop, scoped evictions of one copy, discards, prefetches with a budget, changes of class,
+// new tables and clears.  At every check (every 50 operations, and after each prefetch):
+//   - a classed key the pool has placed is in its class's order on the medium the placement
+//     names, and in no other;
+//   - no order holds a key the pool has not placed, or one stored without a class;
+//   - the live counts of each class say as many keys per tier, and a listing gives as many
+//     objects as there are classed keys.
+// The pool keeps one entry per key for both, so none of this can come apart; before, the
+// rules kept a table of their own and were told of some changes of medium and not of others.
+TEST(PeerPoolRules, TheClassRecordsFollowThePlacementsWhateverThePoolDoes) {
+  struct Cls {
+    std::string pool;
+    uint32_t tag;
+  };
+  using Where = std::tuple<std::string, uint32_t, uint32_t>;  // pool, tag, backend
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, kHostPage, 12,
+                      std::chrono::milliseconds(1));
+  RegisterPageBackend(&registry, &engine, "cold", TierType::SSD, kHostPage, 24,
+                      std::chrono::milliseconds(1));
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(CopyPromotingHotCold(&registry)), &engine);
+  pool.SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds(0));
+  const uint32_t hot = registry.BackendId(registry.Get("hot"));
+  const uint32_t cold = registry.BackendId(registry.Get("cold"));
+  const std::vector<std::string> pools = {"kv", "state"};
+  const std::vector<const char*> tables = {
+      R"({})",
+      R"({"rules": {"0": {"weight": 4}, "1": {"demote": false}}})",
+      R"({"rules": {"0": {"promote": "never"}, "2": {"retain_s": 1, "weight": 0.5}}})",
+      R"({"default": {"promote": "on_read"}, "rules": {"1": {"weight": 8}}})",
+  };
+  const int names = 48;
+  const int operations = 6000;
+  std::map<std::string, Cls> classed;  // the class each key was last stored or re-tagged with
+  std::mt19937 random(20261215);
+  const auto pick = [&random](size_t n) { return static_cast<size_t>(random() % n); };
+  const auto idle = [&pool] {
+    return WaitUntil([&pool] { return pool.TransitionsIdleForTest(); });
+  };
+
+  const auto check = [&](int operation) {
+    SCOPED_TRACE("after operation " + std::to_string(operation));
+    ASSERT_TRUE(idle());
+    std::map<Where, std::set<std::string>> expected;
+    std::map<std::tuple<std::string, uint32_t, std::string>, double> live;
+    size_t stored = 0;
+    for (auto it = classed.begin(); it != classed.end();) {
+      const auto placed = pool.PlacementBackend(it->first);
+      if (!placed.has_value()) {  // dropped since: its class went with it
+        it = classed.erase(it);
+        continue;
+      }
+      ASSERT_TRUE(*placed == hot || *placed == cold) << it->first;
+      expected[{it->second.pool, it->second.tag, *placed}].insert(it->first);
+      live[{it->second.pool, it->second.tag, *placed == hot ? "DRAM" : "SSD"}] += 1;
+      ++stored;
+      ++it;
+    }
+    std::map<Where, std::set<std::string>> kept;
+    for (const auto& [where, keys] : pool.Rules().OrdersForTest()) {
+      kept[where].insert(keys.begin(), keys.end());
+      ASSERT_EQ(kept[where].size(), keys.size()) << "a key twice in one order";
+    }
+    ASSERT_EQ(kept, expected);
+
+    const std::string state = pool.Rules().StateJson();
+    for (const auto& rule_pool : pools) {
+      for (uint32_t tag : {0u, 1u, 2u}) {
+        for (const char* tier : {"DRAM", "SSD"}) {
+          const double told =
+              ClassNumber(state, rule_pool, std::to_string(tag), {"live", tier, "keys"});
+          ASSERT_EQ(std::max(told, 0.0), live[std::make_tuple(rule_pool, tag, std::string(tier))])
+              << rule_pool << "." << tag << " " << tier << "\n"
+              << state;
+        }
+      }
+    }
+    PoolObjectPage page;
+    for (int call = 0; call < 100000 && !page.done; ++call) {
+      pool.Rules().ListObjects(page.cursor, page.epoch, 1000, 1000000, &page);
+    }
+    ASSERT_TRUE(page.done);
+    ASSERT_EQ(page.records.size() / sizeof(PoolObjectRecord), stored);
+  };
+
+  size_t moved_down = 0;
+  size_t copied_up = 0;
+  size_t prefetched = 0;
+  for (int operation = 1; operation <= operations; ++operation) {
+    bool look = operation % 50 == 0;
+    const std::string key = "k" + std::to_string(pick(names));
+    const std::string& rule_pool = pools[pick(pools.size())];
+    const uint32_t tag = static_cast<uint32_t>(pick(3));
+    const size_t what = pick(1000);
+    if (what < 260) {  // a put, most of them with a class
+      const bool with_class = what < 200;
+      const auto request = with_class ? ClassedRequest(key, rule_pool, tag) : PutRequest(key);
+      const auto allocation = pool.BatchAllocate({request}).front();
+      if (allocation.allocation.outcome == AllocateOutcome::kSuccessAllocated) {
+        const auto commit = pool.BatchCommit(
+            {PoolCommitRequest{{allocation.backend_id, allocation.allocation.slot_id}, key}});
+        if (commit.front().commit.success) {
+          if (with_class) {
+            classed[key] = Cls{rule_pool, tag};
+          } else {
+            classed.erase(key);
+          }
+        }
+      }
+    } else if (what < 520) {  // a read: from the cold tier it copies the key up
+      const auto before = pool.PlacementBackend(key);
+      pool.BatchResolve({key}, false);
+      if (before == std::optional<uint32_t>{cold} &&
+          pool.PlacementBackend(key) == std::optional<uint32_t>{hot}) {
+        ++copied_up;
+      }
+    } else if (what < 580) {
+      pool.BatchTouch({key, "k" + std::to_string(pick(names))});
+    } else if (what < 740) {  // evict: demoted from the hot tier, or dropped by its rule
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));  // past a read's lease
+      const auto before = pool.PlacementBackend(key);
+      pool.Evict(std::vector<std::string>{key}, PoolEvictMode::kReclaim);
+      ASSERT_TRUE(idle());
+      if (before == std::optional<uint32_t>{hot} &&
+          pool.PlacementBackend(key) == std::optional<uint32_t>{cold}) {
+        ++moved_down;
+      }
+    } else if (what < 800) {  // one copy of the two a promotion by copy leaves
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      pool.Evict({PoolEvictRequest{key, what < 770 ? TierType::DRAM : TierType::SSD}},
+                 PoolEvictMode::kReclaim);
+    } else if (what < 840) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      pool.Evict(std::vector<std::string>{key}, PoolEvictMode::kDiscard);
+    } else if (what < 900) {  // a copy ahead of a read; past the budget the oldest copy goes
+      // The budget counts the objects' bytes: room for one copy, so a second pushes one out.
+      const size_t copies =
+          pool.Prefetch({key, "k" + std::to_string(pick(names))}, PutRequest(key).size);
+      prefetched += copies;
+      look = look || copies != 0;
+    } else if (what < 970) {  // change class
+      if (pool.Rules().Retag(rule_pool, {key}, {tag}) == 1) classed[key] = Cls{rule_pool, tag};
+    } else if (what < 998) {
+      ASSERT_TRUE(pool.Rules().SetTableJson(rule_pool, tables[pick(tables.size())]));
+    } else {
+      ASSERT_TRUE(idle());
+      pool.ClearLocal();
+      // As the master's answer to the empty full sync does: the media take puts again.
+      for (auto* backend : registry.All()) backend->ClearFullSyncAcked();
+      classed.clear();
+    }
+    ASSERT_TRUE(idle());
+    if (look) {
+      check(operation);
+      if (::testing::Test::HasFatalFailure()) return;
+    }
+  }
+  check(operations);
+  EXPECT_GT(moved_down, 20u) << "too few demotions for the test to mean anything";
+  EXPECT_GT(copied_up, 20u) << "too few promotions by copy for the test to mean anything";
+  EXPECT_GT(prefetched, 20u) << "too few prefetched copies for the test to mean anything";
 }
 
 // A pool without a backend registry has nothing whose watermarks could be set.
