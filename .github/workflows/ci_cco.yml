@@ -727,6 +727,22 @@ jobs:
               $GITHUB_WORKSPACE/tests/python/cco/test_ag_gemm.py \
               $GITHUB_WORKSPACE/tests/python/cco/test_ag_gemm_op.py"
 
+      # After the GEMM+AR steps for the same reason as the two steps above:
+      # test_triton_fused.py settles and retries around slow-to-return SDMA
+      # queues (anvil.cpp); the gemm_ar tests do not.
+
+      - name: Run CCO fused ops' Triton GEMMs (8 ranks)
+        run: |
+          # From /tmp for the packaging reason above. test_triton_fused.py drives
+          # every op's benchmark with --gemm-impl triton: each fused output byte
+          # for byte the split one's (producers) or gemm-only's (consumers), the
+          # consumers back to back and without their gate. This image has no
+          # aiter, so the Triton GEMMs run the configs pinned from aiter's tables.
+          $CT exec -e MORI_ENABLE_SDMA=1 -e MORI_SOCKET_IFNAME=lo $CONTAINER bash -c "\
+            cd /tmp && \
+            timeout 1800 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_triton_fused.py"
+
       - *cco-cleanup
 
   cco-v2-test:
