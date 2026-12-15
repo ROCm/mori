@@ -69,6 +69,8 @@ client->BatchPut(keys, srcs, sizes, KeyClasses{"state", tags});
 - A put that the rule declines returns `False` for that key, like any put that
   did not store. A retry carries the class again and is declined again.
 - Tags that are neither one per key nor a single tag fail the whole call.
+  From Python, a batch put that names a pool and no tags uses tag 0 for every
+  key, as the single put does.
 - A key that is already stored keeps the class it has: a second put of it
   changes nothing, as without rules.
 - When a master routes the put to another node, the class goes with it and
@@ -108,6 +110,8 @@ they are ignored whole: a list of another length labels nothing.
 - Every field is optional. A rule inherits the fields it omits from `default`.
 - Unknown fields, a weight that is not above 0 and a `rules` key that is not a
   number are errors; the table is rejected whole and the one in force stays.
+  A tag is written in plain decimal (`"5"`, not `"05"`, `"+5"` or `" 5"`), so
+  that two keys of `rules` cannot name the same tag.
 
 This example reads: tag 2 ages eight times as fast as unclassified data and is
 dropped instead of being written to the next tier; tag 9 is not stored at all;
@@ -310,6 +314,10 @@ which a put, a read, a move or a drop already holds when it tells the rules.
   key, and that node's tables decide. `SetPoolRules`, `UMBP_POOL_RULES`,
   `GetPoolRulesState` and `BatchSetKeyClass` act on the node that receives the
   call, so give every node the tables it should apply.
+- **A re-cached copy has no class.** A node that keeps a copy of a key it read
+  from another node stores that copy without a class: a read does not carry
+  the class. On that node the copy ages at weight 1, follows the tier's own
+  move and promote settings, and is in no class's counters.
 - **Outside orders ignore weights.** The master's own ranking
   (`UMBP_EVICTION_MODE=master`, `master_ranked`) does not use weights: a
   medium whose candidates come from the master is evicted in the master's

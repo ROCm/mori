@@ -133,10 +133,13 @@ class StandaloneProcessClient : public IUMBPClient {
                                  const std::vector<size_t>& sizes, const KeyClasses& classes);
   // Writes `classes` into a put request.  The first put that names a class
   // also asks the server whether it has pool rules: one built before them
-  // would drop the class without a word, so that is logged once.  Call with
-  // op_mutex_ held.
+  // would drop the class without a word, so that is logged once.  The ask has
+  // a deadline, is made by one thread at a time, and is made again later when
+  // the server gave no answer.  Call with op_mutex_ held.
   void EncodeClasses(const KeyClasses& classes, ::umbp::PutClasses* out);
-  std::once_flag pool_rules_probe_;
+  // Steady-clock time (ns) before which the server is not asked; INT64_MAX
+  // once it has answered.
+  std::atomic<int64_t> pool_rules_probe_at_{0};
   // Resolves `ptr` against the registered host regions. On success writes the
   // region-relative `offset` and the matched region's worker VA `region_base`.
   bool OffsetFor(uintptr_t ptr, size_t size, uint64_t* offset, uint64_t* region_base) const;

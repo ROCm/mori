@@ -132,14 +132,15 @@ bool ParseTable(const Struct& root, PoolRuleTable* out, std::string* error) {
       return Fail(error, "rules must be an object keyed by tag");
     }
     for (const auto& [tag_text, value] : rules->second.struct_value().fields()) {
-      size_t used = 0;
-      unsigned long long tag = 0;
-      try {
-        tag = std::stoull(tag_text, &used);
-      } catch (...) {
-        used = 0;
-      }
-      if (used != tag_text.size() || tag_text.empty() || tag > 4294967295ULL) {
+      // Only the plain decimal form: no sign, no space, no leading zero.  Then two
+      // keys of the object cannot name one tag, and which of them would win (the
+      // order of a JSON object's members is not kept) is never a question.
+      const bool digits = !tag_text.empty() && tag_text.size() <= 10 &&
+                          std::all_of(tag_text.begin(), tag_text.end(),
+                                      [](char c) { return c >= '0' && c <= '9'; });
+      const bool canonical = digits && (tag_text.size() == 1 || tag_text.front() != '0');
+      const unsigned long long tag = canonical ? std::stoull(tag_text) : 0;
+      if (!canonical || tag > 4294967295ULL) {
         return Fail(error, "rules key \"" + tag_text + "\" is not a tag number");
       }
       PoolRule rule = table.fallback;
@@ -330,6 +331,8 @@ bool PoolRules::LoadJson(std::string_view json, std::string* error) {
   // Parse everything before applying anything: a file is taken whole or not at all.
   std::vector<std::pair<std::string, PoolRuleTable>> parsed;
   for (const auto& [name, value] : pools->second.struct_value().fields()) {
+    // Everything SetTable would refuse is refused here, before any table is applied.
+    if (name.empty()) return Fail(error, "a pool needs a name");
     if (value.kind_case() != Value::kStructValue) {
       return Fail(error, "pools." + name + " must be an object");
     }
@@ -612,8 +615,11 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete,
     for (auto& offer : *offers) {
       auto it = keys_->find(offer.key);
       const double weight = it == keys_->end() ? 1.0 : Weight(*it);
-      // Fast-ageing classes are collected from their own orders below.
-      if (weight > 1.0) continue;
+      // Fast-ageing classes are collected from their own orders below.  An order
+      // holds the keys the pool reads from this medium; a copy this medium holds of
+      // a key read from another one (left by a promotion by copy, or waiting to be
+      // freed) is in no order here, so its offer stays, scored with the weight.
+      if (weight > 1.0 && it->second.backend_id == backend_id) continue;
       const double score = static_cast<double>(offer.idle_ms) * weight;
       if (score >= cut) scored.emplace_back(score, std::move(offer));
     }

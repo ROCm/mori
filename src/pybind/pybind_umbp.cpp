@@ -40,6 +40,19 @@ namespace py = pybind11;
 namespace mori {
 using namespace umbp;
 
+namespace {
+
+// The class of a batch put as Python gives it.  A pool named without tags is
+// tag 0 for every key, the single put's default: an empty list would fit no
+// batch (KeyClasses::Fits), and every key of the put would fail to store.
+KeyClasses ClassesOf(const std::string& pool, const std::vector<uint32_t>& tags,
+                     const std::vector<uint64_t>& labels) {
+  if (!pool.empty() && tags.empty()) return KeyClasses{pool, {0}, labels};
+  return KeyClasses{pool, tags, labels};
+}
+
+}  // namespace
+
 void RegisterMoriUmbp(py::module_& m) {
   py::enum_<HostBufferBacking>(m, "UMBPHostBufferBacking")
       .value("Anonymous", HostBufferBacking::kAnonymous)
@@ -358,7 +371,9 @@ void RegisterMoriUmbp(py::module_& m) {
       // All I/O-path methods release the GIL: they block on RDMA, SSD, or gRPC
       // Python metadata providers reacquire it through pybind11/functional.h.
       // The puts take the keys' class (doc/pool-rules.md) as `pool` and `tags`:
-      // one tag per key, or a single tag for all.  Left out, the keys have none.
+      // one tag per key, or a single tag for all.  Left out, the keys have none;
+      // a pool named without tags is tag 0 for every key, as the single put's
+      // default is.
       // `labels` (`label` of the single put): one 64-bit name per key or none, given
       // back by list_pool_objects().
       .def(
@@ -378,7 +393,7 @@ void RegisterMoriUmbp(py::module_& m) {
              const std::vector<uintptr_t>& ptrs, const std::vector<size_t>& sizes,
              const std::string& pool, const std::vector<uint32_t>& tags,
              const std::vector<uint64_t>& labels) {
-            return client.BatchPut(keys, ptrs, sizes, KeyClasses{pool, tags, labels});
+            return client.BatchPut(keys, ptrs, sizes, ClassesOf(pool, tags, labels));
           },
           py::arg("keys"), py::arg("ptrs"), py::arg("sizes"), py::arg("pool") = std::string(),
           py::arg("tags") = std::vector<uint32_t>(), py::arg("labels") = std::vector<uint64_t>(),
@@ -390,7 +405,7 @@ void RegisterMoriUmbp(py::module_& m) {
              const std::vector<int>& depths, const std::string& pool,
              const std::vector<uint32_t>& tags, const std::vector<uint64_t>& labels) {
             return client.BatchPutWithDepth(keys, ptrs, sizes, depths,
-                                            KeyClasses{pool, tags, labels});
+                                            ClassesOf(pool, tags, labels));
           },
           py::arg("keys"), py::arg("ptrs"), py::arg("sizes"), py::arg("depths"),
           py::arg("pool") = std::string(), py::arg("tags") = std::vector<uint32_t>(),
@@ -409,7 +424,7 @@ void RegisterMoriUmbp(py::module_& m) {
              const std::vector<std::vector<size_t>>& dst_offsets, const std::string& pool,
              const std::vector<uint32_t>& tags, const std::vector<uint64_t>& labels) {
             return client.BatchPutRanges(keys, object_sizes, ptrs, sizes, dst_offsets,
-                                         KeyClasses{pool, tags, labels});
+                                         ClassesOf(pool, tags, labels));
           },
           py::arg("keys"), py::arg("object_sizes"), py::arg("ptrs"), py::arg("sizes"),
           py::arg("dst_offsets"), py::arg("pool") = std::string(),

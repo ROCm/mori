@@ -227,6 +227,20 @@ TEST(PoolRuleTable, MalformedTablesAreRejectedWithTheReason) {
   EXPECT_FALSE(ParsePoolRuleTable("{", &table, &error));
   EXPECT_FALSE(ParsePoolRuleTable(R"({"rules": {"x": {}}})", &table, &error));
   EXPECT_NE(error.find("not a tag number"), std::string::npos) << error;
+  // A tag has one spelling: with "5" and "05" both taken, two members of one object would
+  // name one tag, and which of them won would depend on the order a JSON object has not.
+  for (const char* spelling : {"05", "+5", " 5", "5 ", "-0", "4294967296", "12345678901", ""}) {
+    error.clear();
+    EXPECT_FALSE(ParsePoolRuleTable(
+        std::string(R"({"rules": {")") + spelling + R"(": {"admit": false}}})", &table, &error))
+        << '"' << spelling << '"';
+    EXPECT_NE(error.find("not a tag number"), std::string::npos) << error;
+  }
+  ASSERT_TRUE(ParsePoolRuleTable(
+      R"({"rules": {"0": {"admit": false}, "4294967295": {"weight": 2}}})", &table, &error))
+      << error;
+  EXPECT_FALSE(table.For(0).admit);
+  EXPECT_DOUBLE_EQ(table.For(4294967295u).weight, 2.0);
   EXPECT_FALSE(ParsePoolRuleTable(R"({"default": {"weight": 0}})", &table, &error));
   EXPECT_NE(error.find("weight"), std::string::npos) << error;
   EXPECT_FALSE(ParsePoolRuleTable(R"({"default": {"promote": "sometimes"}})", &table, &error));
@@ -333,6 +347,28 @@ TEST(PoolRules, ARepointedKeyIsCountedAndOfferedOnTheMediumItIsReadFrom) {
   f.Repoint("k", 4, TierType::SSD);
   state = f.rules.StateJson();
   EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
+}
+
+// A medium may hold a copy of a key that the pool reads from another medium: the source a
+// promotion by copy left behind, or a copy waiting to be freed.  That copy is in no order of
+// the class on this medium, so the medium's own offer of it must stay, or nothing could ever
+// evict it while a weight above 1 is in force.
+TEST(PoolRules, ACopyOnAMediumThePoolDoesNotReadFromIsStillOffered) {
+  Fixture f;
+  ASSERT_TRUE(f.rules.SetTableJson("state", R"({"rules": {"1": {"weight": 10}}})"));
+  f.Store("state", "copied-up", 1, /*backend=*/3);  // read from medium 3
+  f.Store("state", "here", 1, /*backend=*/4, TierType::SSD);
+  f.now += 20 * kSecond;
+  // Medium 4 offers what it holds: the copy of "copied-up" it kept, and the key it is read from.
+  std::vector<EvictionOffer> offers = {
+      {"old", 10, 100000}, {"copied-up", 100, 30000}, {"here", 100, 20000}};
+  f.rules.ApplyWeights(4, /*complete=*/true, &offers);
+  // 30 s x 10 and 20 s x 10 both outrank the unclassified key idle 100 s.
+  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"copied-up", "here", "old"}));
+  // On the medium the pool reads it from, the key comes from the class's order, once.
+  offers = {{"old", 10, 100000}, {"copied-up", 100, 20000}};
+  f.rules.ApplyWeights(3, /*complete=*/true, &offers);
+  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"copied-up", "old"}));
 }
 
 // A read that finds the key on a transition's target before the transition has finished
@@ -609,6 +645,15 @@ TEST(PoolRules, AFileIsTakenWholeOrNotAtAll) {
       &error));
   EXPECT_NE(error.find("pools.bad"), std::string::npos) << error;
   EXPECT_FALSE(rules.Weighted()) << "the good table must not have been applied";
+  // A pool without a name is refused before anything is applied too, not after the tables
+  // that came before it in the file.
+  error.clear();
+  EXPECT_FALSE(rules.LoadJson(
+      R"({"pools": {"good": {"default": {"weight": 2}}, "": {"default": {"weight": 3}}}})",
+      &error));
+  EXPECT_NE(error.find("a pool needs a name"), std::string::npos) << error;
+  EXPECT_FALSE(rules.Weighted()) << "the good table must not have been applied";
+  EXPECT_FALSE(rules.Active()) << "no pool was named";
   EXPECT_TRUE(rules.LoadJson(
       R"({"pools": {"kv": {}, "state": {"rules": {"1": {"weight": 8, "demote": false}}}}})",
       &error))

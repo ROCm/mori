@@ -1709,10 +1709,11 @@ PoolClient::PutAttemptOutcome PoolClient::ExecuteLocalPut(const std::string& key
   request.logical_tier = logical_tier;
   request.preferred_numa_node = PreferredNumaNodeFor(const_cast<void*>(src), size);
   request.preferred_device = SourceDeviceFor(src, size);
+  // No class: this stores a copy of a key that another node holds (a re-cache),
+  // and a read does not bring the key's class with it.  So no pool rule can
+  // decline it, and the copy is kept and counted as a key without a class.
   auto pool_alloc = default_pool_->BatchAllocate({request}).front();
   if (pool_alloc.in_flight) return PutAttemptOutcome::kSuccessAlreadyExists;
-  // Declined by the key's pool rule: final until the rule changes, so no retry.
-  if (pool_alloc.declined) return PutAttemptOutcome::kFatal;
   auto* backend = registry_.Get(pool_alloc.backend_id);
   // A medium that publishes no buffer endpoints cannot be reached in-process at
   // all; route the key elsewhere rather than allocating a slot we cannot fill.

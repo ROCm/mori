@@ -116,6 +116,25 @@ def test_state_reports_tables_and_counters():
     assert client.clear()
 
 
+def test_a_batch_put_that_names_a_pool_without_tags_is_tag_zero():
+    client = _make_client()
+    data = (ctypes.c_ubyte * 256)(*([7] * 256))
+    ptrs = [ctypes.addressof(data)] * 2
+    sizes = [len(data)] * 2
+
+    # As the single put's default tag is 0.  An empty tag list fits no batch,
+    # and every key of the put would fail to store without saying why.
+    assert client.batch_put_from_ptr(["a", "b"], ptrs, sizes, pool="kv") == [
+        True,
+        True,
+    ]
+    assert _put(client, "c", data, "kv")
+
+    classes = json.loads(client.get_pool_rules_state())["pools"]["kv"]["classes"]
+    assert classes["0"]["admitted"] == 3
+    assert list(classes) == ["0"]
+
+
 def test_a_malformed_table_is_rejected_with_the_reason():
     client = _make_client()
     client.set_pool_rules("state", json.dumps({"rules": {"1": {"weight": 2}}}))
