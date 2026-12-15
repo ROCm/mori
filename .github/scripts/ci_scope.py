@@ -213,7 +213,9 @@ AREAS = [
     (
         "shmem_tests",
         {"shmem"},
-        r"^tests/python/shmem/|^examples/shmem/|^benchmark/shmem/",
+        r"^tests/python/shmem/|^examples/shmem/|^benchmark/shmem/"
+        r"|^tests/cpp/ops/test_block_copy_alignment\.cpp$"
+        r"|^tests/cpp/ops/test_warp_accum\.cpp$",
     ),
     # The application layer includes it.
     ("core", ALL, r"^include/mori/shmem/internal\.hpp$"),
@@ -597,7 +599,7 @@ HINT = (
     "Lanes follow the changed files. Adding `ci:full` re-runs CI with every lane, "
     "the full internode sweeps and every fused GEMM case; adding `ci:mi300x` re-runs "
     "it with the MI300X lanes "
-    "added. `/ci-rerun` re-runs CI against the current main."
+    "added. `/ci-rerun` merges the current main into the branch and runs CI on it."
 )
 
 

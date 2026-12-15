@@ -72,7 +72,7 @@ class RandomRouteGetStrategy : public RouteGetStrategy {
 /// It does NOT rank tiers.  The former HBM > DRAM > SSD order was deleted in the
 /// backend-agnostic refactor Phase 4 rather than reimplemented, because every
 /// medium is currently equivalent.  Restoring a read preference is a matter of
-/// the backend advertising one (design doc §3 BackendProperties), not of adding
+/// the backend advertising one, not of adding
 /// a tier list back here.
 class LocalPreferringRouteGetStrategy : public RouteGetStrategy {
  public:

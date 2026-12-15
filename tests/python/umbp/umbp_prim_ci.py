@@ -656,7 +656,6 @@ class Deployment:
 
     def _start_server(self, master_address: str) -> None:
         env = {
-            "UMBP_ROLE": "standalone",
             # Not hugepages: CI has no reservation, and falling back is silent.
             "UMBP_DRAM_USE_HUGEPAGES": "0",
             # Pin the paged medium's page size instead of taking the 2 MiB

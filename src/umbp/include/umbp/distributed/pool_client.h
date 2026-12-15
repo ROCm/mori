@@ -246,6 +246,8 @@ class PoolClient {
   LocalEvictionMetrics LocalEvictionStats() const;
   // Cumulative remote single-flight outcomes (config remote_single_flight).
   SingleFlightActivity RemoteSingleFlightStats() const;
+  // Cumulative ranged reads by shape, and the local copies remote ones left.
+  RangedReadActivity RangedReadStats() const;
   std::map<std::string, uint64_t> TierReadHits() const;
   std::string LogicalTierForBackend(uint32_t backend_id) const;
 
@@ -299,6 +301,13 @@ class PoolClient {
   std::vector<bool> ExistsInPool(const std::vector<std::string>& keys, bool lease);
   // Whether this node's lookups lease what they find: not in the master mode.
   bool LookupsLease() const;
+  std::optional<bool> TryPagedGather(std::vector<size_t>& candidates,
+                                     const std::vector<MediumBackend*>& holders,
+                                     const std::vector<ResolvedEntry>& resolved,
+                                     const std::vector<std::vector<void*>>& dsts,
+                                     const std::vector<std::vector<size_t>>& sizes,
+                                     const std::vector<std::vector<size_t>>& offsets,
+                                     double* copy_seconds = nullptr);
   PoolClientConfig config_;
   std::shared_ptr<PoolPlatform> platform_;
   std::atomic<bool> initialized_{false};
@@ -402,7 +411,7 @@ class PoolClient {
 
   std::unique_ptr<PeerServiceServer> peer_service_;
 
-  // The one byte-moving path (design doc §4).  PoolClient owns the engine;
+  // The one byte-moving path (see transfer_engine.h).  PoolClient owns the engine;
   // backends receive it narrowed to MemoryRegistrar at Init, so they can
   // publish endpoints but cannot transfer.
   //
@@ -672,11 +681,11 @@ class PoolClient {
   // object_size`): the whole-object reader would otherwise pull every object
   // twice, once for itself and once for a cache it just filled.
   //
-  // Best-effort in every direction: gated by ranged_locality_prefetch and the
+  // Best-effort in every direction: gated by cache_remote_range_fetches = whole_and_partial and the
   // re-cache admission policy, deduplicated against both the queue and this
   // node's medium, bounded, and silent on failure.  It never runs on, and never
-  // blocks, the read that scheduled it.
-  void MaybePrefetchWholeObject(const std::string& key, size_t object_size,
+  // blocks, the read that scheduled it.  True if a pull was queued.
+  bool MaybePrefetchWholeObject(const std::string& key, size_t object_size,
                                 const RouteGetResult& route);
   // Queues the pull with no admission check; false if not queued.
   bool QueueWholeObjectPull(const std::string& key, size_t object_size,
@@ -685,22 +694,22 @@ class PoolClient {
   // whole object (the caller's ranges tiled it in order), so locality costs one
   // local copy instead of a second trip to the peer.  Synchronous because the
   // slice is live only until the next sub-batch reuses it.  Mutually exclusive
-  // with MaybePrefetchWholeObject — exactly one runs per fetched key.
-  void MaybeInstallCompleteArenaObject(const std::string& key, const void* arena_slice,
+  // with MaybePrefetchWholeObject — exactly one runs per fetched key.  True if
+  // this call committed the object.
+  bool MaybeInstallCompleteArenaObject(const std::string& key, const void* arena_slice,
                                        size_t object_size);
+  // The mode this node runs with; see CacheRemoteRangeFetches.
+  CacheRemoteRangeFetches CacheRemoteRangeFetchesMode() const;
   // The two locality paths are gated separately, because they do not cost the
   // same thing.
   //
   // Landing the object in this node's medium when it is ALREADY IN HAND -- the
   // arena slice is the whole object, or the peer can write straight into a slot
-  // -- costs nothing on the wire. The pre-ranged code did it on every remote
-  // ranged read, unconditionally, so gating it would be a silent regression
-  // against a switch whose documented job is something else. The only question
-  // worth asking is whether there is a medium to install into.
+  // -- costs nothing on the wire, only capacity.  Every mode but none keeps it.
   bool CanInstallLocally() const;
   // Fetching the object a SECOND time in the background costs up to one extra
-  // copy of it on the wire. That is what ranged_locality_prefetch switches off,
-  // and what the re-cache admission policy sizes.
+  // copy of it on the wire.  Only whole_and_partial does that, sized by the re-cache
+  // admission policy.
   bool LocalityPrefetchAdmits(size_t object_size) const;
   // Background worker that drains recache_queue_ and performs the DRAM install
   // via ExecuteLocalPut. Started in Init (when cache_remote_fetches), stopped in
@@ -917,6 +926,22 @@ class PoolClient {
   std::mutex remote_inflight_mutex_;
   std::unordered_map<std::string, std::shared_ptr<RemoteFetchEpisode>> remote_inflight_;
   SingleFlightCounters single_flight_stats_;
+
+  // See RangedReadActivity.  Accumulated per call and added once.
+  struct RangedReadCounters {
+    std::atomic<uint64_t> local_whole{0};
+    std::atomic<uint64_t> local_partial{0};
+    std::atomic<uint64_t> remote_whole{0};
+    std::atomic<uint64_t> remote_partial{0};
+    std::atomic<uint64_t> remote_whole_bytes{0};
+    std::atomic<uint64_t> remote_partial_bytes{0};
+    std::atomic<uint64_t> copied_from_slot{0};
+    std::atomic<uint64_t> copied_from_arena{0};
+    std::atomic<uint64_t> prefetch_queued{0};
+    std::atomic<uint64_t> prefetch_pulled{0};
+    std::atomic<uint64_t> prefetch_pulled_bytes{0};
+  };
+  RangedReadCounters ranged_read_stats_;
 
   struct BatchPutItem {
     size_t index;

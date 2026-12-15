@@ -169,7 +169,6 @@ class InProcessClusterTest : public ::testing::Test {
     MasterServerConfig config;
     config.listen_address = "127.0.0.1:0";
     config.metrics_port = 0;
-    config.registry_config.default_dram_page_size = kPageSize;
     config.registry_config.heartbeat_ttl = std::chrono::seconds(1);
     config.registry_config.advertise_max_allocatable_bytes = advertise_max_allocatable_bytes;
     config.put_strategy = std::make_unique<ConfigurableRoutePutStrategy>(
