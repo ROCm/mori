@@ -137,7 +137,7 @@ PageBackend::PageBackend(TierType tier, uint64_t page_size,
                          std::vector<uint64_t> buffer_sizes, std::chrono::milliseconds pending_ttl,
                          std::chrono::milliseconds read_lease_ttl,
                          std::chrono::milliseconds reaper_interval, uint64_t max_mr_bytes,
-                         std::vector<int> numa_nodes)
+                         std::vector<int> numa_nodes, PoolRuntime runtime)
     : tier_(tier),
       page_size_(page_size),
       pending_ttl_(pending_ttl),
@@ -145,7 +145,8 @@ PageBackend::PageBackend(TierType tier, uint64_t page_size,
       reaper_interval_(reaper_interval),
       source_(std::move(source)),
       source_buffer_sizes_(std::move(buffer_sizes)),
-      max_mr_bytes_(max_mr_bytes) {
+      max_mr_bytes_(max_mr_bytes),
+      runtime_(runtime) {
   if (page_size == 0) {
     throw std::invalid_argument("PageBackend: page_size must be > 0");
   }
@@ -490,7 +491,7 @@ AllocateResult PageBackend::AllocateLocked(const std::string& key, uint64_t size
   slot.slot_id = next_slot_id_.fetch_add(1, std::memory_order_relaxed);
   slot.pages = std::move(*pages);
   slot.size = size;
-  slot.deadline = std::chrono::steady_clock::now() + pending_ttl_;
+  slot.deadline = runtime_.clock->Now() + pending_ttl_;
   slot.generation = allocator_generation_;
   const uint64_t slot_id = slot.slot_id;
   const auto slot_pages = slot.pages;
@@ -589,7 +590,7 @@ bool PageBackend::BeginOwnerPull(uint64_t slot_id) {
   auto it = pending_.find(slot_id);
   if (it == pending_.end() || it->second.owner_pull ||
       it->second.generation != allocator_generation_ ||
-      it->second.deadline <= std::chrono::steady_clock::now())
+      it->second.deadline <= runtime_.clock->Now())
     return false;
   it->second.owner_pull = true;
   return true;
@@ -650,7 +651,7 @@ ResolvedEntry PageBackend::Resolve(const std::string& key) {
   // Extend the read lease so concurrent Evict reports bytes_freed=0 for
   // this key.  CAS-max rather than a plain store: with a shared lock two
   // readers can renew the same key at once, and neither may shorten it.
-  RenewLeaseAtomic(it->second, SteadyNs(std::chrono::steady_clock::now() + read_lease_ttl_));
+  RenewLeaseAtomic(it->second, SteadyNs(runtime_.clock->Now() + read_lease_ttl_));
   TouchLru(key, it->second);
   return r;
 }
@@ -669,7 +670,7 @@ std::vector<ResolvedEntry> PageBackend::BatchResolve(const std::vector<std::stri
   std::shared_lock<std::shared_mutex> lock(mutex_);
   // One now() for the batch: it runs in well under a millisecond against a
   // TTL measured in seconds, so the last key loses nothing worth a syscall.
-  const int64_t lease_deadline = SteadyNs(std::chrono::steady_clock::now() + read_lease_ttl_);
+  const int64_t lease_deadline = SteadyNs(runtime_.clock->Now() + read_lease_ttl_);
   // Collect the hits, then touch the LRU once for the whole batch instead of
   // taking lru_mutex_ per key.  Nothing here can invalidate the pointers: a
   // shared lock excludes every writer of owned_.
@@ -711,7 +712,7 @@ bool PageBackend::AcquireMigrationRead(const std::string& key, ResolvedEntry* re
   resolved->pages = owned->second.pages;
   resolved->size = owned->second.size;
   resolved->page_size = page_size_;
-  pins_[key] = PinState{next_pin_token_++, std::chrono::steady_clock::now()};
+  pins_[key] = PinState{next_pin_token_++, runtime_.clock->Now()};
   return true;
 }
 
@@ -766,7 +767,7 @@ std::vector<EvictResult> PageBackend::Evict(const std::vector<std::string>& keys
       out.push_back(std::move(r));
       continue;
     }
-    if (HasActiveReadLeaseLocked(it->second, std::chrono::steady_clock::now())) {
+    if (HasActiveReadLeaseLocked(it->second, runtime_.clock->Now())) {
       // Master will retry next round once the lease expires.  Emit no event.
       out.push_back(std::move(r));
       continue;
@@ -797,7 +798,7 @@ bool PageBackend::HasActivePinLocked(const std::string& key) const {
 
 void PageBackend::ClearLocal() {
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = runtime_.clock->Now();
 
   // Pending slots become pre-clear via generation mismatch; their pages
   // stay reserved (RDMA write may still be in flight) and are freed by the
@@ -914,7 +915,7 @@ std::vector<EvictionOffer> PageBackend::EvictionCandidates(size_t max_count) {
   if (max_count == 0) return out;
   std::shared_lock<std::shared_mutex> lock(mutex_);
   if (!track_eviction_order_) return out;
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = runtime_.clock->Now();
   const int64_t now_ns =
       std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
   std::lock_guard<std::mutex> lru_lock(lru_mutex_);
@@ -957,7 +958,7 @@ std::vector<bool> PageBackend::Lease(const std::vector<std::string>& keys,
   if (keys.empty()) return found;
   // Shared, like the resolve paths: the lease is an atomic, renewed CAS-max.
   std::shared_lock<std::shared_mutex> lock(mutex_);
-  const int64_t deadline = SteadyNs(std::chrono::steady_clock::now() + ttl);
+  const int64_t deadline = SteadyNs(runtime_.clock->Now() + ttl);
   for (size_t i = 0; i < keys.size(); ++i) {
     auto it = owned_.find(keys[i]);
     if (it != owned_.end()) {
@@ -970,9 +971,7 @@ std::vector<bool> PageBackend::Lease(const std::vector<std::string>& keys,
 
 void PageBackend::TouchLruLocked(const std::string& key, OwnedSlot& slot) {
   if (!track_eviction_order_) return;
-  slot.last_touch_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::steady_clock::now().time_since_epoch())
-                           .count();
+  slot.last_touch_ns = runtime_.clock->NowNs();
   if (slot.in_lru) {
     lru_.splice(lru_.begin(), lru_, slot.lru_it);
     return;
@@ -1107,6 +1106,7 @@ bool PageBackend::HasActiveReadLeaseLocked(const OwnedSlot& slot,
 // ---------------------------------------------------------------------------
 
 void PageBackend::StartReaper() {
+  if (!runtime_.own_threads) return;
   bool expected = false;
   if (!reaper_running_.compare_exchange_strong(expected, true)) return;
   reaper_thread_ = std::thread([this] { ReaperLoop(); });
@@ -1131,7 +1131,7 @@ void PageBackend::ReaperLoop() {
 
 void PageBackend::ReaperSweep() {
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = runtime_.clock->Now();
 
   // Expire pending slots whose deadline has passed.  No event is emitted:
   // the slot was never owned, master never indexed it.

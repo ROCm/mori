@@ -102,10 +102,11 @@ uint64_t UsedBytes(const TierCapacity& capacity) {
 }  // namespace
 
 PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy,
-                   TransferEngine* transfer_engine)
+                   TransferEngine* transfer_engine, PoolRuntime runtime)
     : backends_(backends),
       policy_(std::move(policy)),
       transfer_engine_(transfer_engine),
+      runtime_(runtime),
       tier_graph_(policy_ == nullptr ? nullptr : policy_->TierGraph()),
       transition_executor_(backends, transfer_engine),
       // How long a lookup keeps the keys it finds from eviction, so the load
@@ -114,7 +115,7 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
           std::min(GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", std::chrono::milliseconds(5000),
                                       /*min_allowed=*/0),
                    kMaxLookupLeaseTtl)),
-      rules_(&operation_mutex_, &placements_) {
+      rules_(&operation_mutex_, &placements_, runtime.clock) {
   if (backends_ != nullptr) {
     uint64_t keys = 0;
     for (uint32_t id = 0; id < BackendRegistry::kMaxBackends; ++id) {
@@ -147,7 +148,9 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
       }
     }
     evict_demotion_retry_budget_ = EvictDemotionRetryBudget();
-    transition_worker_ = std::thread(&PeerPool::TransitionWorkerLoop, this);
+    if (runtime_.own_threads) {
+      transition_worker_ = std::thread(&PeerPool::TransitionWorkerLoop, this);
+    }
   }
 }
 
@@ -287,7 +290,7 @@ size_t PeerPool::EnqueueWatermarkCandidatesLocked(LogicalTierGraph::TierIndex ti
 
 void PeerPool::MaybeEnqueueWatermarkOffloadLocked() {
   if (tier_graph_ == nullptr) return;
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = runtime_.clock->Now();
   for (size_t tier_index = 0; tier_index < tier_graph_->TierCount(); ++tier_index) {
     const auto& tier = tier_graph_->NodeAt(tier_index);
     if (tier.trigger != PoolOffloadTrigger::kWatermark || tier.offload_to.empty() ||
@@ -425,7 +428,7 @@ void PeerPool::PromoteForRead(const std::vector<std::string>& keys,
   // Several at once, so a batch keeps more than one device read in flight.
   constexpr int kPromoteThreads = 8;
   std::vector<TierTransitionResult> results(jobs.size());
-  ParallelFor(jobs.size(), kPromoteThreads, [&](size_t j) {
+  ParallelFor(jobs.size(), runtime_.own_threads ? kPromoteThreads : 1, [&](size_t j) {
     results[j] = transition_executor_.Execute(jobs[j].key, jobs[j].source_backend_id,
                                               plans[j].targets, plans[j].remove_source);
   });
@@ -477,7 +480,7 @@ size_t PeerPool::Prefetch(const std::vector<std::string>& keys, uint64_t budget_
     // Several at once, so one request's keys keep every drive busy.
     constexpr int kPrefetchThreads = 8;
     std::vector<TierTransitionResult> results(jobs.size());
-    ParallelFor(jobs.size(), kPrefetchThreads, [&](size_t j) {
+    ParallelFor(jobs.size(), runtime_.own_threads ? kPrefetchThreads : 1, [&](size_t j) {
       results[j] = transition_executor_.Execute(jobs[j].key, jobs[j].source_backend_id, targets[j],
                                                 /*remove_source=*/false);
     });
@@ -555,74 +558,128 @@ void PeerPool::TransitionWorkerLoop() {
       job = std::move(transition_queue_.front());
       transition_queue_.pop_front();
     }
-    bool retry = false;
-    bool evict_retry = false;
-    bool dropped_key = false;  // a demotion that could not be carried out dropped the copy
-    bool dropped_key_gone = false;
-    {
-      std::unique_lock<std::mutex> lock(operation_mutex_);
-      if (tier_graph_ != nullptr) {
-        const double low_watermark = tier_watermarks_[job.source_tier].low;
-        const bool watermark_driven = WatermarkDrivenLocked(job);
-        if (!watermark_driven || tier_graph_->AtOrAbove(job.source_tier, low_watermark)) {
-          if (job.evict && job.first_attempt == std::chrono::steady_clock::time_point{}) {
-            job.first_attempt = std::chrono::steady_clock::now();
-          }
-          const auto result = RunTransition(lock, job);
-          // The evicted copy is the only one: retry what can clear, and drop it
-          // only once the budget is spent or the target can never take it.
-          evict_retry =
-              job.evict && !result.success && result.retryable &&
-              std::chrono::steady_clock::now() - job.first_attempt < evict_demotion_retry_budget_;
-          if (evict_retry) ++transition_metrics_.retried;
-          if (job.evict && !result.success && !evict_retry) {
-            DropEvictedCopyLocked(job);
-            dropped_key_gone = FindOwnerLocked(job.key) == BackendRegistry::kMaxBackends;
-            dropped_key = true;
-          }
-          const bool still_pressured =
-              watermark_driven && tier_graph_->AtOrAbove(job.source_tier, low_watermark);
-          retry = (still_pressured && !result.success && job.attempts < 3) || evict_retry;
-          // Keep the drain going without waiting for the next commit batch to
-          // notice the tier is still above its low watermark. The scan skips
-          // whatever is still queued, so this tops the batch back up rather
-          // than duplicating it.
-          if (still_pressured && result.success) {
-            tier_scan_backoff_[job.source_tier] = std::chrono::steady_clock::time_point{};
-            EnqueueWatermarkCandidatesLocked(job.source_tier, kWatermarkCandidateBatch);
-          }
-        }
-      }
-    }
-    if (dropped_key) {
-      const auto observer = DropObserverNow();
-      if (observer != nullptr && observer->dropped) {
-        observer->dropped({job.key}, {dropped_key_gone});
-      }
-    }
-    if (evict_retry) {
+    const TransitionRetry retry = RunTransitionJob(job);
+    if (retry == TransitionRetry::kEvictRetry) {
       bool idle = false;
       {
         std::lock_guard<std::mutex> lock(transition_mutex_);
         idle = transition_queue_.empty();
       }
       if (idle) std::this_thread::sleep_for(kEvictRetryIdlePause);
-    } else if (retry) {
+    } else if (retry == TransitionRetry::kWatermarkRetry) {
       std::this_thread::sleep_for(std::chrono::milliseconds(uint64_t{1} << job.attempts));
     }
-    {
-      std::lock_guard<std::mutex> lock(transition_mutex_);
-      queued_transition_keys_.erase(job.key);
-      const size_t source_tier = job.source_tier;
-      if (retry && !stop_transition_worker_) {
-        if (job.attempts < UINT8_MAX) ++job.attempts;
-        queued_transition_keys_.insert(job.key);
-        transition_queue_.push_back(std::move(job));
-        transition_cv_.notify_one();
-      } else if (source_tier < queued_by_tier_.size() && queued_by_tier_[source_tier] > 0) {
-        --queued_by_tier_[source_tier];
+    SettleTransitionJob(std::move(job), retry != TransitionRetry::kNone);
+  }
+}
+
+// One job, tried once, with whatever that publishes or drops.  kNone: the job
+// is done with.  Otherwise it is to be tried again, after the pause its kind
+// of retry takes.  Either way the caller owes it SettleTransitionJob.
+PeerPool::TransitionRetry PeerPool::RunTransitionJob(TransitionJob& job) {
+  bool retry = false;
+  bool evict_retry = false;
+  bool dropped_key = false;  // a demotion that could not be carried out dropped the copy
+  bool dropped_key_gone = false;
+  {
+    std::unique_lock<std::mutex> lock(operation_mutex_);
+    if (tier_graph_ != nullptr) {
+      const double low_watermark = tier_watermarks_[job.source_tier].low;
+      const bool watermark_driven = WatermarkDrivenLocked(job);
+      if (!watermark_driven || tier_graph_->AtOrAbove(job.source_tier, low_watermark)) {
+        if (job.evict && job.first_attempt == std::chrono::steady_clock::time_point{}) {
+          job.first_attempt = runtime_.clock->Now();
+        }
+        const auto result = RunTransition(lock, job);
+        // The evicted copy is the only one: retry what can clear, and drop it
+        // only once the budget is spent or the target can never take it.
+        evict_retry = job.evict && !result.success && result.retryable &&
+                      runtime_.clock->Now() - job.first_attempt < evict_demotion_retry_budget_;
+        if (evict_retry) ++transition_metrics_.retried;
+        if (job.evict && !result.success && !evict_retry) {
+          DropEvictedCopyLocked(job);
+          dropped_key_gone = FindOwnerLocked(job.key) == BackendRegistry::kMaxBackends;
+          dropped_key = true;
+        }
+        const bool still_pressured =
+            watermark_driven && tier_graph_->AtOrAbove(job.source_tier, low_watermark);
+        retry = (still_pressured && !result.success && job.attempts < 3) || evict_retry;
+        // Keep the drain going without waiting for the next commit batch to
+        // notice the tier is still above its low watermark. The scan skips
+        // whatever is still queued, so this tops the batch back up rather
+        // than duplicating it.
+        if (still_pressured && result.success) {
+          tier_scan_backoff_[job.source_tier] = std::chrono::steady_clock::time_point{};
+          EnqueueWatermarkCandidatesLocked(job.source_tier, kWatermarkCandidateBatch);
+        }
       }
     }
+  }
+  if (dropped_key) {
+    const auto observer = DropObserverNow();
+    if (observer != nullptr && observer->dropped) {
+      observer->dropped({job.key}, {dropped_key_gone});
+    }
+  }
+  if (evict_retry) return TransitionRetry::kEvictRetry;
+  return retry ? TransitionRetry::kWatermarkRetry : TransitionRetry::kNone;
+}
+
+// A job that was tried leaves the queue's books, or goes back on the queue.
+void PeerPool::SettleTransitionJob(TransitionJob job, bool retry) {
+  std::lock_guard<std::mutex> lock(transition_mutex_);
+  queued_transition_keys_.erase(job.key);
+  const size_t source_tier = job.source_tier;
+  if (retry && !stop_transition_worker_) {
+    if (job.attempts < UINT8_MAX) ++job.attempts;
+    queued_transition_keys_.insert(job.key);
+    transition_queue_.push_back(std::move(job));
+    transition_cv_.notify_one();
+  } else if (source_tier < queued_by_tier_.size() && queued_by_tier_[source_tier] > 0) {
+    --queued_by_tier_[source_tier];
+  }
+}
+
+// The queue as it stands, each job tried once on the caller's thread.  A job
+// that is to be tried again goes back on the queue and is left there: when it
+// is tried next is the caller's to say.  Returns the jobs done with.
+size_t PeerPool::RunQueuedTransitions() {
+  size_t queued = 0;
+  {
+    std::lock_guard<std::mutex> lock(transition_mutex_);
+    queued = transition_queue_.size();
+  }
+  size_t finished = 0;
+  for (; queued > 0; --queued) {
+    TransitionJob job;
+    {
+      std::lock_guard<std::mutex> lock(transition_mutex_);
+      if (transition_queue_.empty()) break;
+      job = std::move(transition_queue_.front());
+      transition_queue_.pop_front();
+    }
+    const TransitionRetry retry = RunTransitionJob(job);
+    SettleTransitionJob(std::move(job), retry != TransitionRetry::kNone);
+    if (retry == TransitionRetry::kNone) ++finished;
+  }
+  return finished;
+}
+
+// What the backends' reapers and the two workers do, on the caller's thread:
+// one reap, then eviction passes and the moves they and the puts queued, until
+// a round moves nothing more.  A move that waits for room is tried once a
+// round and stays queued for the next call when the round before it freed
+// nothing.
+size_t PeerPool::RunBackgroundWork() {
+  // First: a lease that has run out no longer keeps its key from eviction.
+  if (backends_ != nullptr) {
+    for (auto* backend : backends_->All()) backend->Reap();
+  }
+  size_t total = 0;
+  for (;;) {
+    const size_t done = LocalEvictionPass() + RunQueuedTransitions();
+    if (done == 0) return total;
+    total += done;
   }
 }
 
@@ -667,7 +724,7 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
     }
     auto pending = pending_keys_.find(requests[i].key);
     if (pending != pending_keys_.end()) {
-      if (pending->second.expires_at <= std::chrono::steady_clock::now()) {
+      if (pending->second.expires_at <= runtime_.clock->Now()) {
         auto* pending_backend = backends_->Get(pending->second.backend_id);
         if (pending_backend != nullptr && pending->second.local_slot_id != 0) {
           pending_backend->BatchAbort({pending->second.local_slot_id});
@@ -793,9 +850,9 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
           case AllocateOutcome::kSuccessAllocated: {
             const uint64_t slot_id = out[index].allocation.slot_id;
             const auto ttl_ms = out[index].allocation.pending_ttl_ms;
-            const auto expires_at =
-                ttl_ms == 0 ? std::chrono::steady_clock::time_point::max()
-                            : std::chrono::steady_clock::now() + std::chrono::milliseconds(ttl_ms);
+            const auto expires_at = ttl_ms == 0
+                                        ? std::chrono::steady_clock::time_point::max()
+                                        : runtime_.clock->Now() + std::chrono::milliseconds(ttl_ms);
             pending_keys_[requests[index].key] =
                 PendingPlacement{backend_id, slot_id, expires_at,
                                  PlanOwnerPull(requests[index], &out[index]), classes[index]};
@@ -1062,7 +1119,7 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
         pending->second.local_slot_id != requests[i].slot.local_slot_id) {
       continue;
     }
-    if (pending->second.expires_at <= std::chrono::steady_clock::now()) {
+    if (pending->second.expires_at <= runtime_.clock->Now()) {
       auto* backend = backends_->Get(requests[i].slot.backend_id);
       if (backend != nullptr) backend->BatchAbort({requests[i].slot.local_slot_id});
       release_pending(requests[i].slot);
@@ -1825,7 +1882,7 @@ bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark,
   std::lock_guard<std::mutex> lock(local_evict_mutex_);
   if (stop_local_evict_) return false;
   local_evict_[backend_id] = LocalEvictionWatermarks{high_watermark, low_watermark};
-  if (!local_evict_worker_.joinable()) {
+  if (runtime_.own_threads && !local_evict_worker_.joinable()) {
     local_evict_worker_ = std::thread(&PeerPool::LocalEvictionLoop, this);
   }
   const auto* entry = backends_->GetEntry(backend_id);
@@ -2133,7 +2190,7 @@ std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
     // from waiting on, and every key this names is one the medium's own order
     // need not take.
     auto& asked = ranked_queries_[backend_id];
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = runtime_.clock->Now();
     if (now < asked.empty_until) return std::nullopt;
     const std::string logical =
         tier_graph_ == nullptr ? "" : tier_graph_->NameForBackend(backend_id);
@@ -2157,10 +2214,10 @@ std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
   // meanwhile.  The interval keeps the master from being asked continuously.
   auto& query = ranked_queries_[backend_id];
   if (!query.answer.valid()) {
-    if (std::chrono::steady_clock::now() - query.started < kRankedCandidatesMinInterval) {
+    if (runtime_.clock->Now() - query.started < kRankedCandidatesMinInterval) {
       return std::nullopt;
     }
-    query.started = std::chrono::steady_clock::now();
+    query.started = runtime_.clock->Now();
     const std::string logical =
         tier_graph_ == nullptr ? "" : tier_graph_->NameForBackend(backend_id);
     query.answer = std::async(std::launch::async, [source = std::move(source), tier, logical,
@@ -2170,7 +2227,7 @@ std::optional<std::vector<EvictionOffer>> PeerPool::RankedCandidates(
   }
   if (query.answer.wait_for(wait) != std::future_status::ready) return std::nullopt;
   auto offers = query.answer.get();
-  if (std::chrono::steady_clock::now() - query.started > kRankedCandidatesMaxAge) {
+  if (runtime_.clock->Now() - query.started > kRankedCandidatesMaxAge) {
     return std::nullopt;  // the index has moved on since
   }
   // The source reports value sizes; the budget counts whole pages.

@@ -43,6 +43,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "umbp/common/pool_clock.h"
 #include "umbp/distributed/pool/pool_policy.h"
 #include "umbp/distributed/pool/pool_rules.h"
 #include "umbp/distributed/pool/tier_transition.h"
@@ -142,8 +143,12 @@ struct PoolEvictRequest {
 // compatible while creating the seam for weighted and tiered policies.
 class PeerPool {
  public:
+  // `runtime`: the clock every decision here is made on, and whether the pool
+  // starts threads: its two workers (local eviction, tier transitions) and the
+  // helpers a batch of promotions is copied on.  Without them the owner calls
+  // RunBackgroundWork().
   PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy,
-           TransferEngine* transfer_engine = nullptr);
+           TransferEngine* transfer_engine = nullptr, PoolRuntime runtime = {});
   ~PeerPool();
 
   BackendRegistry* Backends() const { return backends_; }
@@ -274,6 +279,10 @@ class PeerPool {
     std::lock_guard<std::mutex> lock(operation_mutex_);
     return {tier_watermarks_.at(tier).high, tier_watermarks_.at(tier).low};
   }
+  // For a pool made without threads of its own: the backends' reapers' and the
+  // workers' work, done on the caller's thread until nothing more moves at the
+  // clock's present reading.  Returns the evictions and moves it carried out.
+  size_t RunBackgroundWork();
   // Test seam: one synchronous pass.  Returns keys dropped or queued.
   size_t RunLocalEvictionOnceForTest() { return LocalEvictionPass(); }
   // Test seam: no transition is queued or running.
@@ -379,6 +388,10 @@ class PeerPool {
   // False if the key already has a job or the worker is stopping.
   bool EnqueueTransition(TransitionJob job);
   bool TransitionQueued(const std::string& key);  // queued or running
+  enum class TransitionRetry { kNone, kWatermarkRetry, kEvictRetry };
+  TransitionRetry RunTransitionJob(TransitionJob& job);
+  void SettleTransitionJob(TransitionJob job, bool retry);
+  size_t RunQueuedTransitions();
   void TransitionWorkerLoop();
   void StopTransitionWorker();
   void DropEvictedCopyLocked(const TransitionJob& job);
@@ -443,6 +456,7 @@ class PeerPool {
   BackendRegistry* backends_;
   std::unique_ptr<PoolPolicy> policy_;
   TransferEngine* transfer_engine_;
+  const PoolRuntime runtime_;
   std::shared_ptr<const LogicalTierGraph> tier_graph_;
   TierTransitionExecutor transition_executor_;
   // UMBP_LOOKUP_LEASE_MS, read once per pool; zero turns lookup leases off.

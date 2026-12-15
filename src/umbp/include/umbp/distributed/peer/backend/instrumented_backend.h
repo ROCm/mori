@@ -73,6 +73,7 @@ class InstrumentedBackend final : public MediumBackend {
   // ---- ownership ----
   bool Init(MemoryRegistrar* registrar) override;
   void Shutdown() override { inner_->Shutdown(); }
+  void Reap() override { inner_->Reap(); }
 
   // ---- control plane ----
   TierCapacity Capacity() const override { return inner_->Capacity(); }
