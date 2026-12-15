@@ -40,6 +40,13 @@ and mori only; ``mori.umbp`` (the native module) is imported when a command runs
         now_unix_s, objects, and what the listing cost), then 32 bytes an object, little-endian:
         label u64, bytes u64, tag u32, idle_ms u32, age_ms u32, reads u16, pool u8, tier u8.
         No key and no content.
+    mori umbp profile --out FILE [--for 3600] [--every 30] [--metrics-url URL] [--address ...]
+        records a profile of the store: its state, and its metrics page where --metrics-url
+        names it (the server's UMBP_STANDALONE_METRICS_PORT), one JSON line a sample
+    mori umbp tune --profile FILE [--pages FILE] [--demand 0.9] [--chain kv] [--tiers DRAM,SSD]
+        the rule table a profile speaks for (mori.umbp_tuning.autotune): its writes on stdout, one
+        `apply` object a line, and why on stderr. It reaches no store. --pages: a log of metrics
+        pages beside a log of states alone.
 
 Watermarks, run-time parameters and the object listing need a store that has them; without, the
 command says so and exits non-zero. A change the store rejects leaves what was in force.
@@ -92,7 +99,7 @@ def main(argv=None, stdin=None) -> None:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("cmd", choices=("state", "apply", "objects"))
+    ap.add_argument("cmd", choices=("state", "apply", "objects", "profile", "tune"))
     ap.add_argument(
         "--address",
         help=f"the standalone server's socket (else the environment's {ADDRESS_ENV})",
@@ -117,7 +124,31 @@ def main(argv=None, stdin=None) -> None:
         default=30.0,
         help="objects: give the listing up after this long",
     )
+    ap.add_argument("--out", help="profile: the file the samples go to")
+    ap.add_argument(
+        "--for", dest="for_s", type=float, default=3600.0, help="profile: seconds"
+    )
+    ap.add_argument(
+        "--every", type=float, default=30.0, help="profile: seconds between two samples"
+    )
+    ap.add_argument("--metrics-url", help="profile: the store's Prometheus page")
+    ap.add_argument("--profile", help="tune: a profile file")
+    ap.add_argument(
+        "--pages", help="tune: a log of metrics pages beside a log of states"
+    )
+    ap.add_argument(
+        "--demand",
+        type=float,
+        default=0.9,
+        help="tune: the share of the keys asked for again the store should last for",
+    )
+    ap.add_argument(
+        "--chain", default="kv", help="tune: the chain pools, comma-separated"
+    )
+    ap.add_argument("--tiers", help="tune: the store's media, top first (DRAM,SSD)")
     a = ap.parse_args(argv)
+    if a.cmd == "tune":
+        return tune(a)
     try:
         c = client(a.address, a.wait_s)
     except ValueError as e:
@@ -128,6 +159,8 @@ def main(argv=None, stdin=None) -> None:
         sys.exit(f"cannot reach a store at {address_of(a.address)}: {e}")
     if a.cmd == "objects":
         return objects(c, a.slice_us, a.gap_us, a.budget_s)
+    if a.cmd == "profile":
+        return profile(c, a)
     wrote = ""
     if a.cmd == "apply":
         try:
@@ -165,6 +198,51 @@ def main(argv=None, stdin=None) -> None:
             return  # the write was made; this store has no rule state to show after it
         sys.exit("this store has no pool rules")
     print(text)
+
+
+def profile(c, a) -> None:
+    from urllib.request import urlopen
+
+    from mori.umbp_tuning import autotune
+
+    if not a.out:
+        sys.exit("profile: give --out, the file the samples go to")
+
+    def page() -> str:
+        with urlopen(a.metrics_url, timeout=10) as r:
+            return r.read().decode()
+
+    with open(a.out, "a") as f:
+
+        def write(line):
+            f.write(line)
+            f.flush()
+
+        n = autotune.record(
+            c.get_pool_rules_state,
+            page if a.metrics_url else None,
+            a.for_s,
+            a.every,
+            write,
+        )
+    print(f"{n} samples in {a.out}", file=sys.stderr)
+
+
+def tune(a) -> None:
+    from mori.umbp_tuning import autotune
+
+    if not a.profile:
+        sys.exit("tune: give --profile, a file `mori umbp profile` wrote")
+    got = autotune.tune(
+        autotune.load(a.profile, a.pages),
+        chain=tuple(x for x in a.chain.split(",") if x),
+        tiers=tuple(a.tiers.split(",")) if a.tiers else None,
+        demand=a.demand,
+    )
+    for line in got["text"]:
+        print(line, file=sys.stderr)
+    for op in autotune.ops(got["tables"]):
+        print(op)
 
 
 def objects(c, slice_us: int, gap_us: int, budget_s: float, out=None) -> None:
