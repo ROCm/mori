@@ -308,6 +308,36 @@ def test_a_window_reads_rates_last_values_and_series_with_more_labels():
     assert v["umbp.state.30.admitted_bytes_per_s"] is None
 
 
+def test_a_store_too_small_for_its_load_is_told_so():
+    """A third of the keys asked for again had been dropped by then (400 of 1,310), and the two
+    classes that can be cut hold 15 GB of 40, a little more than that: nothing is said. Where
+    the chain holds nearly all of it, the table says that no rule makes up for the space.
+    """
+    got = autotune.tune(a_profile())
+    assert got["why"]["lost_share"] == pytest.approx(400 / 1310)
+    assert not any("too small" in line for line in got["text"])
+    zero = idle()
+    short = autotune.tune(
+        profile(
+            {
+                ("kv", 0): (80, 8000, idle(s512=500), idle(s1024=500), 100, 36),
+                ("state", 1): (10, 1000, idle(s512=400), idle(s1024=100), 100, 3),
+                ("state", 20): (10, 1000, zero, zero, 0, 1),
+            }
+        )
+    )
+    assert short["values"] == {"umbp.state.20.admit": False}
+    assert short["why"]["lost_share"] == pytest.approx(0.4)
+    assert any(
+        "40% of the keys asked for again had been dropped" in line
+        and "gives up 2% of the space" in line
+        and "too small" in line
+        for line in short["text"]
+    )
+    # a store that does not count the keys it dropped cannot tell
+    assert autotune.tune(a_profile(lost=False))["why"]["lost_share"] is None
+
+
 def test_a_store_that_does_not_count_lost_keys_reports_the_idle_time_of_its_reuses():
     """An older state has no lost_by_idle: the idle time is of the reuses alone (the keys it kept
     long enough to give back), which reads the store's own lifetime at the most."""
