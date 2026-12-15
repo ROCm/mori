@@ -392,6 +392,29 @@ def test_parse_a_changed_source():
     assert len(mismatches) == 2 and "ar_probe is in the source" in mismatches[0]
 
 
+def test_the_segment_fields_come_from_the_sources_macro():
+    text = _hooks_source().read_text()
+    old = "uint64_t s##n##SrcPeer, uint64_t s##n##Dst"
+    assert old in text
+    swapped = text.replace(old, "uint64_t s##n##Dst, uint64_t s##n##SrcPeer")
+    _, hooks = fusion_abi.parse_hooks(swapped)
+    params = hooks["ar_tile_done"].params
+    i = params.index("s0_src")
+    assert params[i : i + 3] == ("s0_src", "s0_dst", "s0_src_peer")
+    # Every hook that takes a segment now differs from the registry.
+    assert [m.split(":")[0] for m in fusion_abi.registry_mismatches(swapped)] == [
+        "cco_fusion_a2ag_post",
+        "cco_fusion_agg_post",
+        "cco_fusion_ar_tile_done",
+    ]
+    # Without the macro there is no order to read.
+    renamed = text.replace(
+        "#define CCO_FUSION_SEG_PARAMS(n)", "#define CCO_FUSION_SEGMENT_PARAMS(n)"
+    )
+    with pytest.raises(fusion_abi.FusionAbiError, match="no `#define CCO_FUSION_SEG"):
+        fusion_abi.parse_hooks(renamed)
+
+
 def test_a_bitcode_carries_its_abi_version(tmp_path):
     good = tmp_path / "good.bc"
     good.write_bytes(b"BC\xc0\xde...cco_fusion_ar_tile_mcco_fusion_abi_v1_Z3foov...")

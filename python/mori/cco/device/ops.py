@@ -313,9 +313,9 @@ _add(
 # *_tile_m / *_tile_n are tile walks (pure); the tails, posters and gates are
 # block-cooperative (every thread calls them, the tails after the C stores, the
 # gates before the first A load), except the wave-level a2ag_wait_band. A
-# payload is up to two segments of seven uint64 each (src, src_peer, dst, chunk,
-# width, height, pitch; mori.cco.device.fusion.Segment). See
-# src/cco/device/cco_fusion_hooks.hpp for each contract.
+# payload is up to two segments of seven uint64 each (SEGMENT_FIELDS below;
+# mori.cco.device.fusion.Segment). See src/cco/device/cco_fusion_hooks.hpp for
+# each contract.
 #
 # The bindings take a hook's arguments as keywords, so each hook's signature
 # below names its parameters: the C++ names in snake_case, in the C++ order
@@ -328,13 +328,18 @@ _add(
 # in the C++; the bindings refuse a bitcode of another version.
 FUSION_ABI_VERSION = 1
 
+#: A segment's seven uint64, in the hooks' order: the fields of
+#: CCO_FUSION_SEG_PARAMS, which the tests read from the C++
+#: (mori.cco.device.fusion_abi.parse_hooks). Segment and the bindings take the
+#: order from here.
+SEGMENT_FIELDS = ("src", "src_peer", "dst", "chunk", "width", "height", "pitch")
+
 _FUSION_TYPES = {"i32": _I32, "u64": _U64}
 
 
 def _seg(n):
     """CCO_FUSION_SEG_PARAMS(n): segment n's seven uint64."""
-    fields = ("src", "src_peer", "dst", "chunk", "width", "height", "pitch")
-    return " ".join(f"s{n}_{f}:u64" for f in fields)
+    return " ".join(f"s{n}_{f}:u64" for f in SEGMENT_FIELDS)
 
 
 # Segment 0 is a plain run unless the caller gives it a shape (Segment's
@@ -344,8 +349,7 @@ _SEG_DEFAULTS = {
     "s0_chunk": 0,
     "s0_height": 1,
     "s0_pitch": 0,
-    **{f"s1_{f}": 0 for f in ("src", "src_peer", "dst", "chunk", "width", "pitch")},
-    "s1_height": 1,
+    **{f"s1_{f}": 1 if f == "height" else 0 for f in SEGMENT_FIELDS},
 }
 
 for _name, _sig, _pure, _defaults in (
@@ -837,6 +841,7 @@ __all__ = [
     "CCO_DEVICE_FUNCTIONS",
     "CCO_DEVICE_FUNCTIONS_BY_SYMBOL",
     "FUSION_ABI_VERSION",
+    "SEGMENT_FIELDS",
     "CoopScope",
     "SignalOp",
     "ThreadMode",

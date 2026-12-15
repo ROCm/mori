@@ -51,10 +51,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .ops import CCO_DEVICE_FUNCTIONS, FUSION_ABI_VERSION
+from .ops import CCO_DEVICE_FUNCTIONS, FUSION_ABI_VERSION, SEGMENT_FIELDS
 
-#: A segment's seven scalars, in the hooks' order (CCO_FUSION_SEG_PARAMS).
-SEGMENT_FIELDS = ("src", "src_peer", "dst", "chunk", "width", "height", "pitch")
 _PLAN = ("plan0", "plan1", "plan2", "plan3")
 _CPP_TYPES = {"int": "int32", "uint64_t": "uint64"}
 _ABI_MARKER = "cco_fusion_abi_v"
@@ -194,6 +192,12 @@ def bind(spec: HookSpec, kwargs: dict, *, unwrap=None) -> tuple:
 _HOOK_RE = re.compile(r"\bCCO_DEV\s+(\w+)\s+cco_fusion_(\w+)\s*\(")
 _VERSION_RE = re.compile(r"^\s*#\s*define\s+CCO_FUSION_ABI_VERSION\s+(\d+)\s*$", re.M)
 _SEG_RE = re.compile(r"CCO_FUSION_SEG_PARAMS\s*\(\s*(\d+)\s*\)")
+# The macro's definition: its parameter and its body, continuation lines included.
+_SEG_DEFINE_RE = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+CCO_FUSION_SEG_PARAMS\([ \t]*(\w+)[ \t]*\)"
+    r"((?:[^\n]*\\\n)*[^\n]*)",
+    re.M,
+)
 _PARAM_RE = re.compile(r"(int|uint64_t)\s+(\w+)")
 
 
@@ -216,20 +220,46 @@ def _split_params(text: str) -> list:
     return [" ".join(p.split()) for p in parts if p.strip()]
 
 
+def _segment_fields(code: str) -> list:
+    """``[(field, type)]`` of a segment, in the order the source's
+    ``#define CCO_FUSION_SEG_PARAMS(n)`` lists them: ``uint64_t s##n##SrcPeer``
+    is ``("src_peer", "uint64")``."""
+    found = _SEG_DEFINE_RE.findall(code)
+    if len(found) != 1:
+        raise FusionAbiError(
+            f"{'no' if not found else 'more than one'} "
+            "`#define CCO_FUSION_SEG_PARAMS(n)` in the source"
+        )
+    n, body = found[0]
+    field_re = re.compile(rf"(int|uint64_t)\s+s\s*##\s*{n}\s*##\s*(\w+)")
+    fields = []
+    for p in _split_params(body.replace("\\\n", " ")):
+        m = field_re.fullmatch(p)
+        if m is None:
+            raise FusionAbiError(
+                f"CCO_FUSION_SEG_PARAMS: parameter `{p}` is not "
+                f"`int s##{n}##<Name>` or `uint64_t s##{n}##<Name>`"
+            )
+        fields.append((snake(m.group(2)), _CPP_TYPES[m.group(1)]))
+    return fields
+
+
 def parse_hooks(text: str, *, registry: dict | None = None) -> tuple:
     """``(version, {name: HookSpec})`` of a hooks source.
 
     Every ``CCO_DEV int cco_fusion_<name>(...)`` is a hook; a parameter is
-    ``int <name>``, ``uint64_t <name>`` or ``CCO_FUSION_SEG_PARAMS(n)``. A hook
-    the registry (by default :data:`HOOKS`) knows keeps its purity and the
-    defaults of the parameters it still has; any other hook is impure and has
-    no defaults.
+    ``int <name>``, ``uint64_t <name>`` or ``CCO_FUSION_SEG_PARAMS(n)``, which
+    stands for the fields the source's ``#define`` of that macro lists, in its
+    order (``s<n>_src``, ...). A hook the registry (by default :data:`HOOKS`)
+    knows keeps its purity and the defaults of the parameters it still has; any
+    other hook is impure and has no defaults.
     """
     registry = HOOKS if registry is None else registry
     code = _strip_comments(text)
     version = _VERSION_RE.search(code)
     if version is None:
         raise FusionAbiError("no `#define CCO_FUSION_ABI_VERSION <n>` in the source")
+    seg_fields = _segment_fields(code)
     hooks = {}
     for m in _HOOK_RE.finditer(code):
         ret, name = m.group(1), m.group(2)
@@ -248,8 +278,8 @@ def parse_hooks(text: str, *, registry: dict | None = None) -> tuple:
         for p in _split_params(code[start : end - 1]):
             seg = _SEG_RE.fullmatch(p)
             if seg:
-                params += [f"s{seg.group(1)}_{f}" for f in SEGMENT_FIELDS]
-                types += ["uint64"] * len(SEGMENT_FIELDS)
+                params += [f"s{seg.group(1)}_{f}" for f, _ in seg_fields]
+                types += [t for _, t in seg_fields]
                 continue
             pm = _PARAM_RE.fullmatch(p)
             if pm is None:

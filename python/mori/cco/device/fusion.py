@@ -59,6 +59,8 @@ import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from .ops import SEGMENT_FIELDS
+
 
 @dataclass(frozen=True)
 class Segment:
@@ -73,7 +75,7 @@ class Segment:
     pitch: int = 0
 
     def __post_init__(self):
-        for name in ("src", "dst", "width", "chunk", "src_peer", "height", "pitch"):
+        for name in SEGMENT_FIELDS:
             v = getattr(self, name)
             if not isinstance(v, int) or v < 0:
                 raise ValueError(
@@ -85,16 +87,8 @@ class Segment:
             )
 
     def args(self) -> tuple:
-        """The seven FFI scalars, in the hooks' order."""
-        return (
-            self.src,
-            self.src_peer,
-            self.dst,
-            self.chunk,
-            self.width,
-            self.height,
-            self.pitch,
-        )
+        """The seven FFI scalars, in the hooks' order (``SEGMENT_FIELDS``)."""
+        return tuple(getattr(self, name) for name in SEGMENT_FIELDS)
 
 
 #: "No second segment": width 0.
