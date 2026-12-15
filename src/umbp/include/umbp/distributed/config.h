@@ -170,7 +170,7 @@ struct MasterServerConfig {
 // PageBackend::Init(TransferEngine*) self-allocates one HostMemAllocator
 // buffer per entry in `buffer_sizes` and registers it with the transfer
 // engine; PoolClientConfig never sees a buffer pointer (backend-agnostic
-// refactor Phase 2b — see design-backend-agnostic-refactor.md §1 item 4).
+// refactor Phase 2b).
 // `buffer_sizes` usually holds exactly one entry (one pool); more than one
 // exercises PageBitmapAllocator's cross-buffer scatter/gather strategy.
 struct DramOwnershipConfig {
