@@ -3488,19 +3488,6 @@ void FillReadRanges(const std::vector<void*>& dsts, const std::vector<size_t>& s
   for (size_t r = 0; r < dsts.size(); ++r) out->push_back({dsts[r], sizes[r], offsets[r]});
 }
 
-// [first byte, last byte) of a key's ranges: what a staging medium needs to read.
-ObjectExtent ReadExtent(const std::vector<size_t>& sizes, const std::vector<size_t>& offsets) {
-  uint64_t lo = std::numeric_limits<uint64_t>::max();
-  uint64_t hi = 0;
-  for (size_t r = 0; r < sizes.size() && r < offsets.size(); ++r) {
-    if (sizes[r] == 0) continue;
-    lo = std::min<uint64_t>(lo, offsets[r]);
-    hi = std::max<uint64_t>(hi, static_cast<uint64_t>(offsets[r]) + sizes[r]);
-  }
-  if (hi <= lo) return ObjectExtent{};  // nothing to read: let the medium decide
-  return ObjectExtent{lo, hi - lo};
-}
-
 // Whether a key's ranges tile [0, object_size) in order -- the shape a
 // whole-object reader asks for, and the one RangedReadActivity calls "whole".
 bool RangesTileObjectInOrder(size_t object_size, const std::vector<size_t>& sizes,
@@ -3703,6 +3690,38 @@ bool PoolClient::RouteMissedRanges(const std::vector<std::string>& route_keys,
   return true;
 }
 
+std::optional<bool> PoolClient::TryPagedGather(std::vector<size_t>& candidates,
+                                               const std::vector<MediumBackend*>& holders,
+                                               const std::vector<ResolvedEntry>& resolved,
+                                               const std::vector<std::vector<void*>>& dsts,
+                                               const std::vector<std::vector<size_t>>& sizes,
+                                               const std::vector<std::vector<size_t>>& offsets,
+                                               double* copy_seconds) {
+  auto* backend = holders[candidates.front()];
+  if (!backend || backend->Tier() != TierType::DRAM) return std::nullopt;
+  // ResolvedEntry::hold pins source pages. As on the normal transfer path,
+  // callers keep destination buffers registered and alive until completion.
+  // DRAM hits supply complete, pinned page lists at the backend's fixed page size.
+  if (!std::all_of(candidates.begin(), candidates.end(), [&](size_t i) {
+        return holders[i] == backend &&
+               RangesAreDisjointAndInBounds(resolved[i].size, sizes[i], offsets[i]);
+      }))
+    return std::nullopt;
+
+  int device = -1;
+  for (size_t i : candidates) {
+    for (size_t j = 0; j < sizes[i].size(); ++j) {
+      if (sizes[i][j] == 0) continue;
+      const int destination_device = SourceDeviceFor(dsts[i][j], sizes[i][j]);
+      if (destination_device < 0) return std::nullopt;
+      if (device < 0) device = destination_device;
+      if (device != destination_device) return std::nullopt;
+    }
+  }
+  return platform_->CopyPagedRanges(*backend, candidates, resolved, dsts, sizes, offsets, device,
+                                    copy_seconds);
+}
+
 std::vector<bool> PoolClient::BatchGetRanges(const std::vector<std::string>& keys,
                                              const std::vector<std::vector<void*>>& dsts,
                                              const std::vector<std::vector<size_t>>& sizes,
@@ -3825,8 +3844,39 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
           },
           &later, &extents);
     }
-    std::vector<char> is_later(later.empty() ? 0 : n, 0);
-    for (size_t i : later) is_later[i] = 1;
+
+    static const bool fused_paged_gather = RangedDebugEnvFlag("UMBP_FUSED_PAGED_GATHER", false);
+    auto gathered = fused_paged_gather && later.empty() ? candidates : std::vector<size_t>{};
+    std::optional<bool> copied;
+    if (fused_paged_gather && later.empty()) {
+      PhaseTimer build_timer(dbg ? &dbg->build : nullptr);
+      double copy_seconds = 0.0;
+      copied = TryPagedGather(gathered, holders, resolutions, dsts, sizes, src_offsets,
+                              dbg ? &copy_seconds : nullptr);
+      if (dbg != nullptr) {
+        dbg->build -= copy_seconds;
+        dbg->xfer += copy_seconds;
+      }
+    }
+    // No value means fallback; an attempted copy settles only its gathered keys.
+    if (copied.has_value()) {
+      // A fused attempt requires all candidates to be resolved local hits.
+      if (dbg != nullptr && dbg->object_size == 0)
+        dbg->object_size = resolutions[candidates.front()].size;
+      if (*copied) {
+        for (size_t i : gathered) {
+          results[i] = true;
+          record_local_get(i);
+        }
+        if (dbg != nullptr) dbg->local_keys += gathered.size();
+      }
+      if (gathered.size() == candidates.size()) break;
+    }
+    std::vector<char> skip(later.empty() && !copied.has_value() ? 0 : n, 0);
+    for (size_t i : later) skip[i] = 1;
+    if (copied.has_value()) {
+      for (size_t i : gathered) skip[i] = 1;
+    }
 
     // The range count is a reservation hint for buffered engines; HBM builds
     // plans directly and ignores it.
@@ -3837,7 +3887,8 @@ std::vector<bool> PoolClient::BatchGetRangesImpl(
     local_keys.clear();
     local_key_whole.clear();
     for (size_t i : candidates) {
-      if (!later.empty() && is_later[i]) continue;
+      if (results[i]) continue;
+      if (!skip.empty() && skip[i]) continue;
 
       MediumBackend* const holder = holders[i];
       const ResolvedEntry& resolved = resolutions[i];
