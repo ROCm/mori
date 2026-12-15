@@ -743,10 +743,11 @@ def test_flydsl_candidate_hooks_link_the_bitcode_of_the_arch_flydsl_compiles_for
     assert linked == [lib.bitcode(arch=a) for a in ("gfx950", "gfx1250", "gfx950")]
 
 
-def _stub_compiler(monkeypatch, tmp_path):
+def _stub_compiler(monkeypatch, tmp_path, includes=()):
     """build_hooks_bitcode with its compiler stubbed: hipcc records its command
-    and the text it compiles, and makes a module that defines every renamed
-    symbol, which is what the build checks; opt passes it on."""
+    and the text it compiles, reports (-H) that text and then ``includes`` as
+    what it included, and makes a module that defines every renamed symbol,
+    which is what the build checks; opt passes it on."""
     from mori.cco.device import bitcode
 
     monkeypatch.setenv("MORI_JIT_CACHE_DIR", str(tmp_path / "jit"))
@@ -765,7 +766,10 @@ def _stub_compiler(monkeypatch, tmp_path):
         out.write_text(
             "".join(f"define i32 @{s}() {{\n  ret i32 0\n}}\n" for s in renamed)
         )
-        return ""
+        return "".join(
+            f"{'.' if i == 0 else '..'} {path}\n"
+            for i, path in enumerate([included, *includes])
+        )
 
     monkeypatch.setattr(bitcode, "_run", run)
     return builds
@@ -788,3 +792,33 @@ def test_a_candidate_builds_the_text_compile_hooks_read(monkeypatch, tmp_path):
     # A header beside the source still comes before the installed one.
     cmd = builds[0]["cmd"]
     assert cmd[cmd.index("-iquote") + 1] == str(source.parent.resolve())
+
+
+def test_a_candidate_refuses_a_header_its_key_does_not_hash(monkeypatch, tmp_path):
+    import tempfile
+
+    from mori.cco.device import bitcode
+    from mori.jit.config import get_mori_source_root
+
+    source = _candidate_source(tmp_path)
+    beside = tmp_path / "cco_device_common.hpp"
+    beside.write_text("")
+    nested = tmp_path / "sub" / "extra.hpp"
+    nested.parent.mkdir()
+    nested.write_text("")
+    installed = bitcode.fusion_hooks_source().with_name("cco_device_common.hpp")
+    system = Path("/opt/rocm/include/hip/hip_runtime.h")
+    includes = [beside, installed, system]
+    _stub_compiler(monkeypatch, tmp_path, includes)
+    # The build's own copy of the text lands under the source's directory when
+    # that is where temporary files go (a source in /tmp): it is hashed.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    fusion.compile_hooks(source, name="cand").bitcode(arch="gfx950")
+    # Deeper in the source's directory, or in mori's sources outside the device
+    # bitcode's key: an edit there would leave the cached bitcode in place.
+    unhashed = get_mori_source_root() / "src" / "unhashed" / "x.hpp"
+    for n, header in enumerate((nested, unhashed)):
+        includes.append(header)
+        with pytest.raises(RuntimeError, match=f"{header.name} is included by"):
+            fusion.compile_hooks(source, name=f"cand{n}").bitcode(arch="gfx950")
+        includes.remove(header)

@@ -242,8 +242,10 @@ kernel[grid](..., extern_libs=hooks.extern_libs())
   from that text, though the bitcode is built later, at a kernel's first
   call: an edit to the file afterwards takes a new `compile_hooks`.
 - The bitcode is cached by the content of the copy, the headers beside it
-  and the installed headers. A compile error raises, with the compiler's
-  output on stdout.
+  and the installed headers. The build refuses any other header from the
+  copy's directory tree or mori's sources, since the cache would not see it
+  change: keep the copy in a directory of its own. A compile error raises,
+  with the compiler's output on stdout.
 - An unchanged copy compiles each hook to the same IR as the installed
   bitcode does, so its kernels match the installed ones.
 

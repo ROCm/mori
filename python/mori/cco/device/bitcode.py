@@ -229,14 +229,26 @@ def _build_key(mori_root: Path, arch: str) -> str:
     return h.hexdigest()[:12]
 
 
-def _check_key_covers(mori_root: Path, include_trace: str) -> None:
+def _check_key_covers(
+    mori_root: Path,
+    include_trace: str,
+    *,
+    source: "Path | None" = None,
+    hashed=(),
+) -> None:
     """Fail if the compile read a mori file that the build key does not hash.
 
     *include_trace* is the compiler's -H output. Without this a new #include
     outside _key_sources would leave stale bitcode in place after an edit.
+
+    For a fusion hooks *source* (build_hooks_bitcode), what its key hashes
+    besides _key_files() is *hashed*, and the files under the source's directory,
+    at any depth, are checked as well.
     """
     own = [(mori_root / d).resolve() for d in ("include", "src", "3rdparty")]
-    hashed = {f.resolve() for f in _key_files(mori_root)}
+    if source is not None:
+        own.append(source.parent.resolve())
+    covered = {f.resolve() for f in (*_key_files(mori_root), *hashed)}
     for line in include_trace.splitlines():
         match = re.match(r"^\.+ (\S.*)$", line)
         if match is None:
@@ -244,11 +256,19 @@ def _check_key_covers(mori_root: Path, include_trace: str) -> None:
         path = Path(match.group(1)).resolve()
         if not any(tree in path.parents for tree in own):
             continue  # a system or HIP header
-        if path not in hashed:
+        if path in covered:
+            continue
+        if source is None:
             raise RuntimeError(
                 f"{path} is included by {_WRAPPER} but is not in the bitcode's build "
                 "key: add it to _key_sources() or _KEY_SUFFIXES"
             )
+        raise RuntimeError(
+            f"{path} is included by {source} but is not in its bitcode's key, so an "
+            "edit to it would leave a stale bitcode in place. The key hashes the "
+            "source, the headers beside it and the installed sources: include only "
+            "those, and keep the source in a directory of its own"
+        )
 
 
 def build_dir(root: Path, arch: str, mori_root: Path) -> Path:
@@ -603,8 +623,10 @@ def build_hooks_bitcode(
     Like the device bitcode, one build serves both code object versions (*cov* is
     accepted for older callers and ignored). It reads no NIC parameter: a hook
     that called a GDA wrapper would fail to link. Cached in the JIT cache by the
-    text, the headers beside the source and the installed sources. Raises on a
-    compile error, with the compiler's output.
+    text, the headers beside the source and the installed sources; the build
+    refuses to include any other file under the source's directory or mori's
+    sources, which the cache would not see change. Raises on a compile error,
+    with the compiler's output.
     """
     from mori.jit.config import detect_gpu_arch, get_mori_source_root
     from mori.jit.core import FileBaton, _atomic_output
@@ -651,7 +673,7 @@ def build_hooks_bitcode(
             snapshot.parent.mkdir()
             snapshot.write_text(text)
             tu.write_text(f'#include "{snapshot}"\n')
-            cmd = [hipcc, *flags, "-iquote", str(source.parent)]
+            cmd = [hipcc, *flags, "-H", "-iquote", str(source.parent)]
             for d in (
                 mori_root,
                 mori_root / "include",
@@ -659,7 +681,13 @@ def build_hooks_bitcode(
                 (mori_root / _WRAPPER).parent,
             ):
                 cmd += ["-I", str(d)]
-            _run([*cmd, str(tu), "-o", str(raw_bc)])
+            trace = _run([*cmd, str(tu), "-o", str(raw_bc)])
+            # The key hashes the text (the snapshot), the headers beside the
+            # source and the installed sources; anything else it includes from
+            # the source's directory or mori's would go stale unseen.
+            _check_key_covers(
+                mori_root, trace, source=source, hashed=(snapshot, source, *siblings)
+            )
             _run([opt, "-S", str(raw_bc), "-o", str(raw_ll)])
             ir_text = _strip_fixed_parameters(raw_ll.read_text())
             _check_hooks_ir(ir_text, source, prefix, symbols)
