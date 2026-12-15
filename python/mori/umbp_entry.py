@@ -128,25 +128,41 @@ def main(argv=None, stdin=None) -> None:
         sys.exit(f"cannot reach a store at {address_of(a.address)}: {e}")
     if a.cmd == "objects":
         return objects(c, a.slice_us, a.gap_us, a.budget_s)
+    wrote = ""
     if a.cmd == "apply":
-        op = json.load(stdin or sys.stdin)
         try:
+            op = json.load(stdin or sys.stdin)
             if "pool" in op:
-                c.set_pool_rules(op["pool"], json.dumps(op["table"]))
+                wrote, args = "table", (op["pool"], json.dumps(op["table"]))
             elif "param" in op:
-                if not hasattr(c, "set_runtime_param"):
-                    sys.exit("this store has no run-time parameters")
-                c.set_runtime_param(op["param"], op["value"])
+                wrote, args = "param", (op["param"], op["value"])
             else:
-                if not hasattr(c, "set_eviction_watermarks"):
-                    sys.exit("this store's watermarks cannot be set at run time")
-                c.set_eviction_watermarks(op["tier"], op["high"], op["low"])
-        except (
-            ValueError
-        ) as e:  # a table or a pair is taken whole or not at all: what was in force stays
+                wrote, args = "marks", (op["tier"], op["high"], op["low"])
+        except (ValueError, KeyError, TypeError) as e:
+            sys.exit(
+                f"apply: stdin is not one write ({type(e).__name__}: {e}); it is one of "
+                '{"pool": P, "table": {...}}, {"tier": T, "high": H, "low": L}, '
+                '{"param": NAME, "value": V}'
+            )
+        call, lacking = {
+            "table": ("set_pool_rules", "this store has no pool rules"),
+            "param": ("set_runtime_param", "this store has no run-time parameters"),
+            "marks": (
+                "set_eviction_watermarks",
+                "this store's watermarks cannot be set at run time",
+            ),
+        }[wrote]
+        if not hasattr(c, call):
+            sys.exit(lacking)
+        try:
+            getattr(c, call)(*args)
+        except ValueError as e:
+            # a table or a pair is taken whole or not at all: what was in force stays
             sys.exit(f"rejected by UMBP: {e}")
     text = c.get_pool_rules_state()
     if not text:
+        if wrote in ("param", "marks"):
+            return  # the write was made; this store has no rule state to show after it
         sys.exit("this store has no pool rules")
     print(text)
 
@@ -180,13 +196,14 @@ def objects(c, slice_us: int, gap_us: int, budget_s: float, out=None) -> None:
             parts, restarts = [], restarts + 1
         parts.append(page["records"])
         hold, slices = max(hold, page["max_hold_ns"]), slices + page["slices"]
+        if page["done"]:  # all of it is here: the budget is for a listing that goes on
+            break
         if time.monotonic() - began > budget_s or restarts > 3:
             sys.exit(
                 f"the listing was given up after {time.monotonic() - began:.1f} s and {restarts} restarts"
             )
-        if not page["done"]:
-            # a client in the store's own process takes one hold a call: the pause is here
-            time.sleep(gap_us * 1e-6)
+        # a client in the store's own process takes one hold a call: the pause is here
+        time.sleep(gap_us * 1e-6)
     body = b"".join(parts)
     head = {
         "format": 1,

@@ -163,3 +163,109 @@ def test_the_mori_command_has_it(monkeypatch, capsys):
     assert seen == [["state", "--address", "unix:/tmp/u.sock"]]
     assert cli.main(["help"]) == 0
     assert "umbp" in capsys.readouterr().out
+
+
+def _fake(monkeypatch, client):
+    fake = types.SimpleNamespace(
+        UMBPClient=lambda config: client,
+        UMBPStandaloneProcessConfig=types.SimpleNamespace,
+        UMBPConfig=types.SimpleNamespace(
+            from_environment=lambda: types.SimpleNamespace(standalone_process=None)
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "mori.umbp", fake)
+    return ["--address", "unix:/tmp/u.sock"]
+
+
+def test_apply_says_what_a_write_looks_like(monkeypatch):
+    calls = []
+    client = types.SimpleNamespace(
+        set_pool_rules=lambda *a: calls.append(a),
+        set_eviction_watermarks=lambda *a: calls.append(a),
+        get_pool_rules_state=lambda: '{"pools": {}}',
+    )
+    args = _fake(monkeypatch, client)
+    for text in (
+        "{not json",
+        '{"tier": "DRAM", "high": 0.9}',  # no low
+        '{"pool": "kv"}',  # no table
+        '{"param": "evict.batch_keys"}',  # no value
+        "[1, 2]",
+        "null",
+    ):
+        with pytest.raises(SystemExit, match="apply: stdin is not one write"):
+            umbp_entry.main(["apply", *args], io.StringIO(text))
+    assert calls == []  # nothing was sent to the store
+
+
+def test_a_write_that_is_no_rule_write_succeeds_on_a_store_without_rule_state(
+    monkeypatch, capsys
+):
+    calls = []
+    client = types.SimpleNamespace(
+        set_eviction_watermarks=lambda *a: calls.append(("marks", *a)),
+        set_runtime_param=lambda *a: calls.append(("param", *a)),
+        get_pool_rules_state=lambda: "",
+    )
+    args = _fake(monkeypatch, client)
+    umbp_entry.main(
+        ["apply", *args], io.StringIO('{"tier": "DRAM", "high": 0.9, "low": 0.8}')
+    )
+    umbp_entry.main(
+        ["apply", *args], io.StringIO('{"param": "evict.batch_keys", "value": 128}')
+    )
+    assert calls == [("marks", "DRAM", 0.9, 0.8), ("param", "evict.batch_keys", 128)]
+    assert capsys.readouterr().out == ""
+    with pytest.raises(SystemExit, match="no pool rules"):  # state itself still says so
+        umbp_entry.main(["state", *args])
+
+
+def test_a_listing_that_ends_past_its_budget_is_still_written(monkeypatch):
+    pages = [
+        {
+            "cursor": 1,
+            "epoch": 7,
+            "done": False,
+            "restarted": False,
+            "records": b"a" * 32,
+            "max_hold_ns": 1000,
+            "slices": 1,
+            "pools": ["kv"],
+            "now_unix_s": 5.0,
+        },
+        {
+            "cursor": 2,
+            "epoch": 7,
+            "done": True,
+            "restarted": False,
+            "records": b"b" * 32,
+            "max_hold_ns": 2000,
+            "slices": 1,
+            "pools": ["kv"],
+            "now_unix_s": 5.0,
+        },
+    ]
+    clock = iter([0.0, 1.0, 40.0, 40.0, 40.0, 40.0])  # the last page comes back at 40 s
+    monkeypatch.setattr(umbp_entry.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(umbp_entry.time, "sleep", lambda s: None)
+    client = types.SimpleNamespace(list_pool_objects=lambda **kw: pages.pop(0))
+    out = io.BytesIO()
+    umbp_entry.objects(client, 20, 50, 30.0, out)
+    head, body = out.getvalue().split(b"\n", 1)
+    assert json.loads(head)["objects"] == 2 and body == b"a" * 32 + b"b" * 32
+    # a listing that goes on past its budget is given up, as before
+    more = {
+        "cursor": 1,
+        "epoch": 7,
+        "done": False,
+        "restarted": False,
+        "records": b"",
+        "max_hold_ns": 0,
+        "slices": 1,
+        "pools": [],
+        "now_unix_s": 5.0,
+    }
+    clock = iter([0.0, 40.0, 40.0, 40.0])
+    client = types.SimpleNamespace(list_pool_objects=lambda **kw: dict(more))
+    with pytest.raises(SystemExit, match="given up"):
+        umbp_entry.objects(client, 20, 50, 30.0, io.BytesIO())

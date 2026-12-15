@@ -39,7 +39,9 @@ for proposal in cat.hints(window_values, window_seconds, in_force):
     break
 ```
 
-`table_write` raises `ValueError` for a value of another pool than the one named.
+`table_write` raises `ValueError` for a value of another pool than the one named, and for a
+name that is no rule field of a class. A shape's parameter (`umbp.<pool>.shape.<axis>`) is such a
+name: expand it into the weights it sets first (`Shape.expand`).
 
 From a shell, where `mori.umbp` imports, the `mori` command reads and writes a store that lives in
 a `umbp_standalone_server` (one store a call). The address is `--address` or the environment's
@@ -79,6 +81,12 @@ Names are the same everywhere: a rule field is `umbp.<pool>.<tag>.<field>`, a wa
 
 `v` is the values of one window by metric name, `p` the values in force.
 
+Every knob's `active` first asks how much of the cache hits the store supplies, and reports "the
+UMBP hit share is unknown" unless `v` has it. That value is not one of `cat.metrics`: the engines
+know it, the store does not. Put it into `v` under `umbp_hit_share` (or the name given to
+`catalog(facts, hit_share=...)`), as a share from 0 to 1; knobs act from `umbp.acts_from` (0.05)
+on. A deployment whose rules matter whatever that share sets the fact `umbp.acts_from` to 0.
+
 ## The proposals
 
 | Proposal | When | Needs from the state |
@@ -93,11 +101,12 @@ store's state. On a store without them:
 | Missing from the state | What changes |
 |---|---|
 | `lost`, reads by tier | the metrics that read them stay empty and the first two proposals stay silent; the ranking by yield works from the counters that are there; `promote` reports "which tier the class is read from is unknown" |
-| refused bytes | a class's share of the bytes put (a knob's `effect`) counts stored and declined bytes only |
+| refused puts and bytes | a class's share of the bytes put (a knob's `effect`) counts stored and declined bytes only; the refused share of a class and the limit on it (`umbp_no_refused`) are not declared |
 | watermarks | the state shows a tier only once a key is on it, and `weight` reports "the eviction watermark of tier X is unknown". Give both to `state.facts()`: `tiers=("DRAM", "SSD")` and `start={"umbp.watermarks.DRAM.high": 0.95, "umbp.watermarks.DRAM.low": 0.9, ...}` from the policy file |
 
 A negative `hints.density` uses its size as the share and also puts "the pool back to its
-defaults" forward; protected classes (`umbp.dense_protect`) are neither ranked nor put back.
+defaults" forward: each pool's own table default, as the state gives it, not the built-in one.
+Protected classes (`umbp.dense_protect`) are neither ranked nor put back.
 
 ## Limits it brings
 
@@ -108,4 +117,5 @@ defaults" forward; protected classes (`umbp.dense_protect`) are neither ranked n
 
 ## Tests
 
-`tests/python/umbp/test_umbp_tuning.py`: 15 tests, no store and no native module needed.
+`tests/python/umbp/test_umbp_tuning.py` (the package) and `tests/python/umbp/test_umbp_entry.py`
+(the `mori umbp` command) need no store and no native module.

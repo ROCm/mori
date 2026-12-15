@@ -31,14 +31,29 @@ from .rules import MARK_STEP, RULE
 from .state import marks, read
 
 
+def rule_name(name: str):
+    """(pool, tag, field) of `umbp.<pool>.<tag>.<field>` where it names a rule field of a class
+    (a tag that is a number, a field of RULE); None for anything else: a watermark, a shape's
+    parameter (`umbp.<pool>.shape.<axis>`, to be expanded into weights first), a metric.
+    """
+    parts = name.split(".")
+    if len(parts) != 4 or parts[0] != "umbp" or not parts[2].isdigit():
+        return None
+    return (parts[1], parts[2], parts[3]) if parts[3] in RULE else None
+
+
 def by_pool(values: Mapping[str, object]) -> dict:
-    """pool -> its rule values of `values` (`umbp.<pool>.<tag>.<field>`), watermarks left out:
-    one table_write() and one write a pool, for a change that spans pools."""
+    """pool -> its rule values of `values` (`umbp.<pool>.<tag>.<field>`): one table_write() and
+    one write a pool, for a change that spans pools. Watermarks are left out (marks_plan takes
+    them); a name that is neither raises ValueError, a shape's parameter among them: expand it
+    into weights first (catalog's Shape.expand)."""
     out: dict = {}
     for name, v in values.items():
-        parts = name.split(".")
-        if len(parts) == 4 and parts[1] != "watermarks":
-            out.setdefault(parts[1], {})[name] = v
+        rule = rule_name(name)
+        if rule is not None:
+            out.setdefault(rule[0], {})[name] = v
+        elif not name.startswith("umbp.watermarks."):
+            raise ValueError(f"not a rule field of a class: {name}")
     return out
 
 
@@ -52,11 +67,14 @@ def table_write(
     """The table to send for `values` (`umbp.<pool>.<tag>.<field>` -> value, all of one pool), or
     None when every one of them is in force already. Rules of the classes that are not written
     stay as they are; `policy` is the free text the table carries (who wrote it). A value of
-    another pool raises ValueError: a table is one pool's, and values of several go through
-    by_pool() first."""
-    foreign = sorted(n for n in values if n.split(".")[1:2] != [pool])
+    another pool raises ValueError, and so does a name that is no rule field of a class (a
+    shape's parameter, to be expanded first): a table is one pool's rules, and values of
+    several pools go through by_pool() first."""
+    foreign = sorted(n for n in values if (rule_name(n) or ("",))[0] != pool)
     if foreign:
-        raise ValueError(f"not values of pool {pool!r}: {', '.join(foreign)}")
+        raise ValueError(
+            f"not rule fields of pool {pool!r}'s classes: {', '.join(foreign)}"
+        )
     table = st["pools"][pool].get("table") or {}
     in_force = read(st, chain)[0]
     if all(in_force.get(n) == v for n, v in values.items()):

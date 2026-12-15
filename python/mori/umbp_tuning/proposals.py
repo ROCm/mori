@@ -59,13 +59,22 @@ DENSE_S = 900.0  # the shortest window the classes are ranked on by what their b
 
 def few(k: float, n: float) -> float:
     """P(X <= k) for X ~ Poisson(UNREAD x n): how likely k reads or fewer of n keys are when
-    UNREAD of them are read."""
+    UNREAD of them are read. The sum runs over the terms within 12 standard deviations of the
+    mean only (what is left out is under 1e-30), so a count in the millions costs a few
+    thousand terms and not one a read."""
     lam = UNREAD * n
     if not lam > 0:
         return 1.0
+    top = math.floor(k + 1e-6)
+    spread = 12.0 * math.sqrt(lam) + 12.0
+    if top >= lam + spread:
+        return 1.0
     return sum(
-        math.exp(i * math.log(lam) - lam - math.lgamma(i + 1))
-        for i in range(math.floor(k + 1e-6) + 1)
+        (
+            math.exp(i * math.log(lam) - lam - math.lgamma(i + 1))
+            for i in range(max(0, math.floor(lam - spread)), top + 1)
+        ),
+        0.0,
     )
 
 
@@ -212,6 +221,7 @@ def dense(
     protect: Sequence[str] = (),
     no_admit: bool = False,
     least_s: float = DENSE_S,
+    defaults: Mapping[str, Mapping[str, object]] | None = None,
 ) -> list:
     """Rule changes by what a class's bytes earn over the window, whatever its tag means.
     p[HINTS_DENSITY] is x, the share of the bytes put that one change may touch. Two rankings of
@@ -234,7 +244,8 @@ def dense(
     class as never reused. `protect`: classes never ranked and never put back to their
     defaults (`umbp.<pool>.<tag>`); `no_admit`: never put "not stored" forward. A negative
     p[HINTS_DENSITY] is its size as the share, and puts "the pool back to its defaults" forward
-    besides."""
+    besides: `defaults` (pool -> rule) is each pool's table default, what a class without a
+    rule of its own has; the built-in RULE for a pool it does not name."""
     # the share is the density's size; its sign only adds "back to the defaults" (below)
     s, x = seconds, abs(float(p[HINTS_DENSITY]))
     if s < least_s:
@@ -247,15 +258,15 @@ def dense(
             def n(name, c=c):
                 return s * (values.get(f"{c}.{name}") or 0.0)
 
+            base = {**RULE, **((defaults or {}).get(pool) or {})}
             moved = {
                 f: p.get(f"{c}.{f}")
                 for f in RULE
-                if f"{c}.{f}" in p and p.get(f"{c}.{f}") != RULE[f]
+                if f"{c}.{f}" in p and p.get(f"{c}.{f}") != base[f]
             }
-            if (
-                moved and c not in protect
-            ):  # a protected class keeps its rule in every proposal
-                off.setdefault(pool, {}).update({f"{c}.{f}": RULE[f] for f in moved})
+            # a protected class keeps its rule in every proposal
+            if moved and c not in protect:
+                off.setdefault(pool, {}).update({f"{c}.{f}": base[f] for f in moved})
             if (
                 not p.get(f"{c}.admit", True)
                 or n("admitted_per_s") < 20
@@ -400,6 +411,7 @@ def proposals(
     protect: Sequence[str] = (),
     no_admit: bool = False,
     least_s: float = DENSE_S,
+    defaults: Mapping[str, Mapping[str, object]] | None = None,
 ) -> list:
     """counted(), then dense() where p[HINTS_DENSITY] is given (p[HINTS_DENSE_ONLY]: dense alone)."""
     out = (
@@ -419,5 +431,6 @@ def proposals(
             protect,
             no_admit,
             least_s,
+            defaults,
         )
     return out
