@@ -186,18 +186,39 @@ jobs:
             (e.g. skill `code-review`, arguments `high 640`). Do not pass `--comment` or
             `--fix`: the skill only reports its findings back to you. Wait for its report.
 
-            **2c. One list.** Merge the findings of 2a and 2b into one list:
+            **2c. One list, a level on every finding.** Merge the findings of 2a and 2b into one list:
             - A defect both passes report is one finding. Keep the more specific wording.
-            - Keep a 2b finding only when it concerns lines this PR adds or changes, the
-              scope /review-mori-pr works to, and anchor it to such a line. Drop a 2b
-              finding about code the PR did not touch.
+            - Keep a 2b finding only when it can be anchored to a line of this PR's diff:
+              a line the PR adds or changes or, for a bug the PR did not introduce, the
+              changed line nearest to it in the same function. Drop a 2b finding that has
+              no such line.
             - Do not drop a 2b finding because 2a did not report it, or because it would
               not pass /review-mori-pr's practicality rule: 2b is the wider net.
+            - Give every finding exactly one level:
+              - `important`: a bug that should be fixed before merging, because this PR
+                adds it or makes it worse. A rare trigger does not lower the level if
+                someone can hit it. A bug in unchanged code that the PR re-exposes is
+                `important` too.
+              - `nit`: a minor issue, worth fixing but not blocking: a convention or
+                documentation point, a missing corner-case test, a bug that harms nobody.
+              - `pre-existing`: a real bug that was already in the code and that this PR
+                did not introduce.
+              A 2b finding keeps the level /code-review gave it (its `pre_existing` is
+              `pre-existing` here). /review-mori-pr gives no levels, so level each 2a
+              finding by these definitions. A finding merged from both takes the higher
+              level; `important` is the highest, then `pre-existing`, then `nit`.
             - When /code-review reports a finding as plausible or unverified, say so in
-              the first sentence of the comment.
-            - No severity labels, as in /review-mori-pr.
+              the first sentence after the level line.
 
             ## Step 3 — Post Results
+
+            **Every new inline comment starts with its level.** The first line is one of
+            these three, copied character for character, then an empty line, then the
+            finding. The line tells a reader who does not know the levels what the level
+            means, and the workflow counts the findings by level from it:
+            - `**Level: important** (should be fixed before merging: this change adds the problem or makes it worse)`
+            - `**Level: nit** (worth fixing, but not blocking)`
+            - `**Level: pre-existing** (a real bug that this PR did not introduce)`
 
             **If Step 1 returned 0 (no previous Claude comments — initial review):**
             Post all findings of the merged list directly:
@@ -265,11 +286,23 @@ jobs:
           threads="$(gh api graphql -f owner="${REPO%/*}" -f name="${REPO#*/}" -F number="$PR" -f query='
             query($owner: String!, $name: String!, $number: Int!) {
               repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-                reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { author { login } } } } }
+                reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { author { login } body } } } }
               } }
-            }' | jq -c '[.data.repository.pullRequest.reviewThreads.nodes[]
-                         | select((.comments.nodes[0].author.login // "") | test("^(github-actions|claude)(\\[bot\\])?$"))]
-                        | {open: (map(select(.isResolved | not)) | length), resolved: (map(select(.isResolved)) | length)}')"
+            }' | jq -c '
+              # The level is the first line of a finding (see Step 3 of the prompt).
+              # Threads from before the levels have none.
+              def level: (.comments.nodes[0].body // "")
+                | if   startswith("**Level: important**")    then "important"
+                  elif startswith("**Level: pre-existing**") then "pre-existing"
+                  elif startswith("**Level: nit**")          then "nit"
+                  else "no level" end;
+              [.data.repository.pullRequest.reviewThreads.nodes[]
+               | select((.comments.nodes[0].author.login // "") | test("^(github-actions|claude)(\\[bot\\])?$"))]
+              | (map(select(.isResolved | not))) as $open
+              | {open: ($open | length), resolved: (map(select(.isResolved)) | length),
+                 by_level: ([ "important", "pre-existing", "nit", "no level" ]
+                            | map(. as $l | {level: $l, n: ($open | map(select(level == $l)) | length)})
+                            | map(select(.n > 0)) | map("\(.n) \(.level)") | join(", "))}')"
 
           body="$(jq -rn --arg marker "$marker" --argjson t "$TRIAGE" --argjson pr "$pr_json" --argjson th "$threads" '
             def bullets: if length == 0 then "- none" else map("- " + (gsub("[\r\n]+"; " "))) | join("\n") end;
@@ -289,7 +322,8 @@ jobs:
                 "",
                 "**Look here first:**", ($t.look_first | bullets),
                 "",
-                "**Claude findings:** \($th.open) open, \($th.resolved) resolved (inline threads)",
+                "**Claude findings:** \($th.open) open\(if $th.by_level != "" then " (" + $th.by_level + ")" else "" end), \($th.resolved) resolved (inline threads)",
+                "<sub>important: should be fixed before merging, this change adds the problem or makes it worse. nit: worth fixing, but not blocking. pre-existing: a real bug that this PR did not introduce.</sub>",
                 "",
                 "**Not checked:**", ($t.not_checked | bullets),
                 "",
