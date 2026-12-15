@@ -230,9 +230,13 @@ class PoolRules {
   // Reorders one medium's eviction offers (coldest first, each with idle_ms)
   // by idle time x weight, adding keys of fast-ageing classes that sit deeper
   // than the offered window.  `complete` says the offers are everything the
-  // medium has.  Offers without idle times are returned unchanged.  The lock is
-  // held while the offers are scored and the classes' orders are read, a
-  // bounded number of keys of each, and released before they are sorted.
+  // medium has.  Offers without idle times are returned unchanged.  The keys
+  // added are the fast-ageing classes' highest scores whatever class they are
+  // of, as many in all as were offered (64 at the least); an offer that scores
+  // below a fast-ageing key left for the next fetch is not returned, unless
+  // the offers are complete.  The pass that asked uses all that comes back, in
+  // this order.  The lock is held while the offers are scored and the classes'
+  // orders are read, and released before they are sorted.
   void ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers);
 
   // True once any pool was named, by a table or by a put; lets the hot path

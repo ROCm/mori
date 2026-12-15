@@ -840,7 +840,7 @@ TEST(PoolRules, ClearForgetsKeysButKeepsTables) {
   EXPECT_FALSE(f.Put("state", 1, 1).admit) << "the table survived the clear";
 }
 
-// The keys of a weighted class a pass is offered at the least: as many as its window has, and
+// The keys of the weighted classes a pass is handed at the most: as many as its window has, and
 // never fewer than this (ApplyWeights).
 constexpr size_t kClassKeysAPass = 64;
 
@@ -1041,9 +1041,9 @@ TEST(PoolRules, AKeyThatChangesMediumLandsWhereItsLastUsePutsIt) {
   // key that moved scores 110 s x 4 = 440 s, below it.
   std::vector<EvictionOffer> offers = {{"window", 10, 600000}};
   f.rules.ApplyWeights(3, /*complete=*/false, &offers);
-  // A window of one key: old64 .. old127.
+  // A window of one key: old64 .. old127, and not the window's key, which scores below the old
+  // keys left for the next fetch.
   std::vector<std::string> expected(order.begin(), order.begin() + kClassKeysAPass);
-  expected.push_back("window");
   EXPECT_EQ(Keys(offers), expected);
   // With fewer old keys left than a pass may take, it takes those and stops at the key that
   // moved: that one and every key after it score below the window's end.
@@ -1124,6 +1124,76 @@ TEST(PoolRules, AWeightTakenAwayAndGivenBackFindsTheKeysWhereTheyAreNow) {
 // class anywhere else, however many there are: here 30,000 on the medium below, every one of
 // them colder than the 100 on the medium the pass evicts from.  (What the pass costs in time is
 // measured by bench_pool_rules.cpp.)
+// Three fast-ageing classes of very different sizes, the largest with the largest weight (the KV
+// of a long prompt far from its end is most of what is put).  A pass is handed the highest
+// scores whatever class they are of: so many keys of EACH class would take as many of a small
+// class as of the large one, and the large one, the one meant to leave first, would be the one
+// that stays.
+TEST(PoolRules, SeveralFastAgeingClassesLeaveInScoreOrderWhateverTheirSize) {
+  Fixture f;
+  ASSERT_TRUE(f.rules.SetTableJson(
+      "kv", R"({"rules": {"10": {"weight": 2}, "20": {"weight": 4}, "30": {"weight": 8}}})"));
+  // All put at one moment and idle 100 s: class 30 scores 800 s, 20 400 s, 10 200 s.
+  std::vector<std::string> heavy;
+  for (int i = 0; i < 300; ++i) {
+    heavy.push_back("far" + std::to_string(i));
+    f.Store("kv", heavy.back(), 30, /*backend=*/3);
+  }
+  for (int i = 0; i < 80; ++i) f.Store("kv", "mid" + std::to_string(i), 20, /*backend=*/3);
+  for (int i = 0; i < 80; ++i) f.Store("kv", "near" + std::to_string(i), 10, /*backend=*/3);
+  f.now += 100 * kSecond;
+  const auto window = [] {
+    // Keys of no class, idle 150 s down to 120 s: below every class 30 key, above the others'
+    // only in idle time.
+    std::vector<EvictionOffer> offers;
+    for (int i = 0; i < 64; ++i)
+      offers.push_back({"plain" + std::to_string(i), 100, 150000 - i * 476});
+    return offers;
+  };
+  // Pass after pass, what was handed is dropped: class 30 goes first, to its last key.
+  size_t next = 0;
+  for (int pass = 0; pass < 4; ++pass) {
+    auto offers = window();
+    f.rules.ApplyWeights(3, /*complete=*/false, &offers);
+    ASSERT_EQ(offers.size(), 64u) << "pass " << pass;
+    for (const auto& offer : offers) {
+      ASSERT_EQ(offer.key, heavy[next]) << "pass " << pass;
+      f.Drop(heavy[next++]);
+    }
+  }
+  // 44 of class 30 are left (800 s), then class 20 (400 s): the next pass is those and 20 of
+  // class 20.
+  auto offers = window();
+  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
+  ASSERT_EQ(offers.size(), 64u);
+  for (size_t i = 0; i < 44; ++i) EXPECT_EQ(offers[i].key, heavy[next + i]);
+  for (size_t i = 44; i < 64; ++i) EXPECT_EQ(offers[i].key, "mid" + std::to_string(i - 44));
+}
+
+// A key of the window does not go before a fast-ageing key that scores above it: the pass
+// uses all it is handed, so a window key is handed only once no such key is left behind.
+TEST(PoolRules, AWindowKeyWaitsForTheFastAgeingKeysThatScoreAboveIt) {
+  Fixture f;
+  ASSERT_TRUE(f.rules.SetTableJson("kv", R"({"rules": {"0": {"weight": 4}}})"));
+  for (int i = 0; i < 100; ++i) f.Store("kv", "fast" + std::to_string(i), 0, /*backend=*/3);
+  f.now += 100 * kSecond;  // the class scores 400 s
+  std::vector<EvictionOffer> offers;
+  for (int i = 0; i < 64; ++i)
+    offers.push_back({"plain" + std::to_string(i), 100, 390000 - i * 1000});
+  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
+  ASSERT_EQ(offers.size(), 64u);
+  for (size_t i = 0; i < 64; ++i) EXPECT_EQ(offers[i].key, "fast" + std::to_string(i));
+  // With the class down to 10 keys the window's own follow them, coldest first.
+  for (int i = 0; i < 90; ++i) f.Drop("fast" + std::to_string(i));
+  offers.clear();
+  for (int i = 0; i < 64; ++i)
+    offers.push_back({"plain" + std::to_string(i), 100, 390000 - i * 1000});
+  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
+  ASSERT_EQ(offers.size(), 74u);
+  for (size_t i = 0; i < 10; ++i) EXPECT_EQ(offers[i].key, "fast" + std::to_string(90 + i));
+  for (size_t i = 10; i < 74; ++i) EXPECT_EQ(offers[i].key, "plain" + std::to_string(i - 10));
+}
+
 TEST(PoolRules, AWeightedPassLooksAtNoKeyOfAnotherMedium) {
   Fixture f;
   ASSERT_TRUE(f.rules.SetTableJson("kv", R"({"rules": {"0": {"weight": 4}}})"));
@@ -1133,9 +1203,9 @@ TEST(PoolRules, AWeightedPassLooksAtNoKeyOfAnotherMedium) {
   f.now += kSecond;
   for (int i = 0; i < 100; ++i) f.Store("kv", "here" + std::to_string(i), 0, /*backend=*/3);
   f.now += 100 * kSecond;
-  // The medium's window: as many keys of no class as a pass takes of a class at the least, idle
-  // 400 s down to 300 s.  The class's keys on the medium score 100 s x 4 = 400 s: all of them
-  // outrank the window's end.
+  // The medium's window: as many keys of no class as a pass is handed of the classes at the
+  // least, idle 400 s down to 300 s.  The class's keys on the medium score 100 s x 4 = 400 s:
+  // the window's first key ties with them, the others wait for the class's keys left behind.
   const int limit = static_cast<int>(kClassKeysAPass);
   std::vector<EvictionOffer> offers;
   for (int i = 0; i < limit; ++i) {
@@ -1143,8 +1213,10 @@ TEST(PoolRules, AWeightedPassLooksAtNoKeyOfAnotherMedium) {
   }
   const uint64_t before = f.rules.KeysWeighedForTest();
   f.rules.ApplyWeights(3, /*complete=*/false, &offers);
-  EXPECT_EQ(offers.size(), 2u * limit) << "the window's keys and as many of the class";
-  EXPECT_EQ(f.rules.KeysWeighedForTest() - before, static_cast<uint64_t>(limit));
+  EXPECT_EQ(offers.size(), static_cast<size_t>(limit) + 1) << "the class's keys and window0";
+  EXPECT_EQ(offers.front().key, "window0");
+  EXPECT_EQ(f.rules.KeysWeighedForTest() - before, static_cast<uint64_t>(limit) + 1)
+      << "the keys taken and the first one left";
 }
 
 }  // namespace

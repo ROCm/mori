@@ -624,26 +624,61 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete,
       if (score >= cut) scored.emplace_back(score, std::move(offer));
     }
     const int64_t now = clock_();
+    // The fast-ageing classes' keys on this medium, the highest scores first
+    // whatever class they are of.  A class's order is coldest first, so its
+    // next key is its best: the best of the classes' next keys is taken until
+    // `limit` are.  (So many of EACH class would take as many keys of a small
+    // class as of a large one, and the large one, however heavy its weight,
+    // would be the one that stays.)
+    struct Next {
+      double score;
+      double idle_ms;
+      PoolKeyOrder::const_iterator at, end;
+      double weight;
+    };
+    const auto worse = [](const Next& a, const Next& b) { return a.score < b.score; };
+    std::vector<Next> heads;  // a heap, the highest score on top
+    const auto look = [&](PoolKeyOrder::const_iterator at, PoolKeyOrder::const_iterator end,
+                          double weight) {
+      if (at == end) return;
+      ++keys_weighed_;
+      const double idle_ms =
+          static_cast<double>(now - RecordAt(at->second->second.record).last_ns) / 1e6;
+      const double score = idle_ms * weight;
+      if (score < cut) return;  // coldest first: the rest of the class scores lower still
+      heads.push_back({score, idle_ms, at, end, weight});
+      std::push_heap(heads.begin(), heads.end(), worse);
+    };
     for (auto& pool : pools_) {
       for (auto& [tag, cls] : pool.classes) {
         const double weight = pool.table.For(tag).weight;
         if (weight <= 1.0) continue;
-        size_t taken = 0;
-        // The class's keys on this medium and no others, coldest first.
+        // The class's keys on this medium and no others.
         auto order = cls.orders.find(backend_id);
         if (order == cls.orders.end()) continue;
-        for (const auto& [use, key] : order->second) {
-          if (taken == limit) break;
-          ++keys_weighed_;
-          const PoolRuleRecord& record = RecordAt(key->second.record);
-          const double idle_ms = static_cast<double>(now - record.last_ns) / 1e6;
-          const double score = idle_ms * weight;
-          if (score < cut) break;  // coldest first: the rest score lower still
-          scored.emplace_back(
-              score, EvictionOffer{key->first, record.bytes, static_cast<int64_t>(idle_ms)});
-          ++taken;
-        }
+        look(order->second.begin(), order->second.end(), weight);
       }
+    }
+    const size_t of_window = scored.size();
+    for (size_t taken = 0; taken < limit && !heads.empty(); ++taken) {
+      std::pop_heap(heads.begin(), heads.end(), worse);
+      const Next best = heads.back();
+      heads.pop_back();
+      const PoolPlacedKey* key = best.at->second;
+      scored.emplace_back(best.score, EvictionOffer{key->first, RecordAt(key->second.record).bytes,
+                                                    static_cast<int64_t>(best.idle_ms)});
+      look(std::next(best.at), best.end, best.weight);
+    }
+    // The pass uses the whole of what it is handed.  A key of the window that
+    // scores below a fast-ageing key left for the next fetch waits for it: it
+    // is not handed now.  Not so where the medium offered all it has: there
+    // nothing wider can be asked for, and the keys left behind may be ones a
+    // lookup has leased, which must not keep the others from leaving.
+    if (!complete && !heads.empty()) {
+      const double left = heads.front().score;  // the best of what was not taken
+      scored.erase(std::remove_if(scored.begin(), scored.begin() + of_window,
+                                  [left](const auto& entry) { return entry.first < left; }),
+                   scored.begin() + of_window);
     }
   }
   // Sorted with the lock released: what was collected is this call's own.
