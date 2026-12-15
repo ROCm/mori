@@ -39,6 +39,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -740,3 +741,50 @@ def test_flydsl_candidate_hooks_link_the_bitcode_of_the_arch_flydsl_compiles_for
     # them, not this machine's; built once per arch.
     assert asked == ["gfx950", "gfx1250"]
     assert linked == [lib.bitcode(arch=a) for a in ("gfx950", "gfx1250", "gfx950")]
+
+
+def _stub_compiler(monkeypatch, tmp_path):
+    """build_hooks_bitcode with its compiler stubbed: hipcc records its command
+    and the text it compiles, and makes a module that defines every renamed
+    symbol, which is what the build checks; opt passes it on."""
+    from mori.cco.device import bitcode
+
+    monkeypatch.setenv("MORI_JIT_CACHE_DIR", str(tmp_path / "jit"))
+    monkeypatch.setattr(bitcode, "_toolchain", lambda rocm_path=None: ("hipcc", "opt"))
+    builds = []
+
+    def run(cmd):
+        out = Path(cmd[cmd.index("-o") + 1])
+        if cmd[0] != "hipcc":  # opt [-S] <in> -o <out>
+            out.write_text(Path(cmd[-3]).read_text())
+            return ""
+        tu = Path(cmd[cmd.index("-o") - 1])
+        included = Path(tu.read_text().split('"')[1])
+        builds.append({"cmd": cmd, "text": included.read_text()})
+        renamed = [a.partition("=")[2] for a in cmd if a.startswith("-Dcco_fusion_")]
+        out.write_text(
+            "".join(f"define i32 @{s}() {{\n  ret i32 0\n}}\n" for s in renamed)
+        )
+        return ""
+
+    monkeypatch.setattr(bitcode, "_run", run)
+    return builds
+
+
+def test_a_candidate_builds_the_text_compile_hooks_read(monkeypatch, tmp_path):
+    source = _candidate_source(tmp_path)
+    builds = _stub_compiler(monkeypatch, tmp_path)
+    read = source.read_text()
+    a = fusion.compile_hooks(source, name="cand")
+    # The file changes after compile_hooks and before a's first build.
+    edited = read.replace(f"+ {_SKEW};", f"+ {2 * _SKEW};")
+    source.write_text(edited)
+    b = fusion.compile_hooks(source, name="cand")
+    assert a.prefix != b.prefix
+    a.bitcode(arch="gfx950")
+    b.bitcode(arch="gfx950")
+    # Each builds the text its bindings come from, not the file as it is now.
+    assert [build["text"] for build in builds] == [read, edited]
+    # A header beside the source still comes before the installed one.
+    cmd = builds[0]["cmd"]
+    assert cmd[cmd.index("-iquote") + 1] == str(source.parent.resolve())

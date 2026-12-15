@@ -238,6 +238,9 @@ kernel[grid](..., extern_libs=hooks.extern_libs())
 - The headers stay the installed ones. The exception is a
   `cco_device_common.hpp` beside the copy, which replaces that one. A change
   to `cco.hpp` or another header needs a rebuild of mori.
+- `compile_hooks` reads the copy once. The bindings and the bitcode both come
+  from that text, though the bitcode is built later, at a kernel's first
+  call: an edit to the file afterwards takes a new `compile_hooks`.
 - The bitcode is cached by the content of the copy, the headers beside it
   and the installed headers. A compile error raises, with the compiler's
   output on stdout.

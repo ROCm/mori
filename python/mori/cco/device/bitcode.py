@@ -586,27 +586,32 @@ def build_hooks_bitcode(
     symbols,
     cov: "int | None" = None,
     arch: "str | None" = None,
+    text: "str | None" = None,
 ) -> str:
     """Compile a fusion hooks source alone, every name in ``symbols`` prefixed.
 
-    ``source`` is a copy of ``cco_fusion_hooks.hpp``, changed or not. It is
-    compiled for *arch* (default: this machine's GPU) with the flags of the device
-    bitcode, and its ``#include "cco_device_common.hpp"`` finds a header beside it
-    first, then the installed one. ``symbols`` (the hooks and the ABI marker) are
-    renamed by the preprocessor, ``-D<name>=<prefix><name>``, so the source needs
-    no change. Any other function it defines with external linkage would collide
-    with the device bitcode's, so the build refuses one.
+    ``source`` is a copy of ``cco_fusion_hooks.hpp``, changed or not, and *text*
+    its content (default: the file's, read now): ``compile_hooks`` passes what it
+    read, so a later edit to the file does not change what it builds. The text
+    is compiled for *arch* (default: this machine's GPU) with the flags of the
+    device bitcode, and its ``#include "cco_device_common.hpp"`` finds a header
+    beside the source first, then the installed one. ``symbols`` (the hooks and
+    the ABI marker) are renamed by the preprocessor, ``-D<name>=<prefix><name>``,
+    so the source needs no change. Any other function it defines with external
+    linkage would collide with the device bitcode's, so the build refuses one.
 
     Like the device bitcode, one build serves both code object versions (*cov* is
     accepted for older callers and ignored). It reads no NIC parameter: a hook
     that called a GDA wrapper would fail to link. Cached in the JIT cache by the
-    content of the source, the headers beside it and the installed sources.
-    Raises on a compile error, with the compiler's output.
+    text, the headers beside the source and the installed sources. Raises on a
+    compile error, with the compiler's output.
     """
     from mori.jit.config import detect_gpu_arch, get_mori_source_root
     from mori.jit.core import FileBaton, _atomic_output
 
     source = Path(source).resolve()
+    if text is None:
+        text = source.read_text()
     if not prefix.isidentifier():
         raise ValueError(f"the prefix {prefix!r} is not an identifier")
     mori_root = get_mori_source_root()
@@ -620,7 +625,8 @@ def build_hooks_bitcode(
     symbols = sorted(set(symbols))
     flags = [*_compile_flags(arch), *(f"-D{s}={prefix}{s}" for s in symbols)]
     h = hashlib.sha256()
-    for f in (source, *siblings, *_key_files(mori_root)):
+    h.update(source.name.encode() + b"\0" + text.encode())
+    for f in (*siblings, *_key_files(mori_root)):
         h.update(f.name.encode() + b"\0" + f.read_bytes())
     h.update(Path(__file__).read_bytes())
     h.update("|".join(flags).encode())
@@ -637,10 +643,15 @@ def build_hooks_bitcode(
             tu, raw_bc, raw_ll, out_ll = (
                 Path(tmp) / n for n in ("tu.cpp", "raw.bc", "raw.ll", "out.ll")
             )
-            tu.write_text(f'#include "{source}"\n')
-            cmd = [hipcc, *flags]
-            # The source's own directory comes first for its quoted includes; the
-            # installed device directory supplies the headers it does not have.
+            # The text, in a directory of its own, is what compiles; -iquote
+            # keeps the source's own directory first for its quoted includes,
+            # and the installed device directory supplies the headers it does
+            # not have.
+            snapshot = Path(tmp) / "source" / source.name
+            snapshot.parent.mkdir()
+            snapshot.write_text(text)
+            tu.write_text(f'#include "{snapshot}"\n')
+            cmd = [hipcc, *flags, "-iquote", str(source.parent)]
             for d in (
                 mori_root,
                 mori_root / "include",

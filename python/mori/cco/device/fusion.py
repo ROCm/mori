@@ -166,7 +166,9 @@ class HookLibrary:
         from .fusion_abi import parse_hooks
 
         self.source = Path(source).resolve()
-        text = self.source.read_text()
+        # What the bindings and the prefix come from, so it is also what the
+        # bitcode is built from, whenever that happens.
+        self._text = text = self.source.read_text()
         self.version, self.hooks = parse_hooks(text)
         if not name.isidentifier():
             raise ValueError(f"name {name!r} is not an identifier")
@@ -189,8 +191,9 @@ class HookLibrary:
 
     def bitcode(self, cov=None, *, arch=None) -> str:
         """The hooks' bitcode for ``arch`` (default: this machine's GPU), built
-        once. Like the cco device bitcode, one build serves FlyDSL and Triton
-        (both code object versions; ``cov`` is accepted and ignored)."""
+        once, from the source as it was when this library read it. Like the cco
+        device bitcode, one build serves FlyDSL and Triton (both code object
+        versions; ``cov`` is accepted and ignored)."""
         if arch not in self._paths:
             from .bitcode import build_hooks_bitcode
             from .fusion_abi import check_bitcode
@@ -198,7 +201,11 @@ class HookLibrary:
             symbols = [f"cco_fusion_{n}" for n in self.hooks]
             symbols.append(f"cco_fusion_abi_v{self.version}")
             path = build_hooks_bitcode(
-                self.source, prefix=self.prefix, symbols=symbols, arch=arch
+                self.source,
+                prefix=self.prefix,
+                symbols=symbols,
+                arch=arch,
+                text=self._text,
             )
             check_bitcode(path, prefix=self.prefix, version=self.version)
             self._paths[arch] = path
