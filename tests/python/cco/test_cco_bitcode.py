@@ -67,11 +67,14 @@ _ENV = (
 
 
 @pytest.fixture
-def fresh(monkeypatch):
-    """No cached lookup and none of the settings a lookup reads."""
+def fresh(monkeypatch, tmp_path):
+    """No cached lookup, none of the settings a lookup reads, and an empty
+    package AOT dir: a wheel may ship builds there (gfx1250 among them), and
+    _aot_roots() searches it whatever MORI_CCO_AOT_DIR says."""
     monkeypatch.setattr(bitcode, "_cached_libs", {})
     for name in _ENV:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(bitcode, "default_aot_dir", lambda: tmp_path / "no-aot")
     return monkeypatch
 
 
@@ -184,7 +187,6 @@ def test_build_on_first_use_goes_to_the_jit_cache(fresh, tmp_path):
     fresh.setenv("MORI_JIT_CACHE_DIR", str(tmp_path / "jit"))
     fresh.setenv("MORI_GPU_ARCHS", "gfx942")
     fresh.setenv("MORI_CCO_NIC", "mlx5")
-    fresh.setattr(bitcode, "default_aot_dir", lambda: tmp_path / "none")
     built = []
 
     def fake_build(arch, root, **_kwargs):
@@ -204,7 +206,6 @@ def test_nothing_built_and_jit_off_is_an_error_not_an_old_file(fresh, tmp_path):
     fresh.setenv("MORI_JIT_CACHE_DIR", str(tmp_path / "jit"))
     fresh.setenv("MORI_GPU_ARCHS", "gfx950")
     fresh.setenv("MORI_DISABLE_JIT", "1")
-    fresh.setattr(bitcode, "default_aot_dir", lambda: tmp_path / "none")
     fresh.setattr(bitcode, "build_cco_bitcode", _no_compiler)
     with pytest.raises(FileNotFoundError, match="mori.cco.device.aot --arch gfx950"):
         bitcode.find_cco_link_libs()
