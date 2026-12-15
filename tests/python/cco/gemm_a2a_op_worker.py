@@ -67,6 +67,11 @@ BF16_N, BF16_K = 3072, 1024
 M_PLAN = {"bf16": ((2048, 1), (896, 2), (2048, 3))}
 DEFAULT_M_PLAN = ((2048, 1), (1024, 2), (2048, 3))
 GRAPH_M = {"bf16": 896}
+#: bf16 in several chunks: MiniMax-H3's own shard, 2688 columns (10.5 tiles, 88
+#: N tiles over 8 destinations), is 2.75 waves of 256x256 tiles at M=2048 and
+#: 1.4 at M_PLAN's partial 896 on 256 CUs. BF16_N's is under one wave at both,
+#: so one chunk.
+BF16_WIDE_N = 8 * 2688
 #: An explicit chunks= above the 16 a fused chunk plan holds, at an M whose row
 #: tiles have divisors above 16 (4096: 32 tiles of 128), then at 2048 (16).
 BIG_CHUNKS = 32
@@ -313,7 +318,8 @@ def main() -> int:
     # reject stays a launch of its own: it needs the communicator's first dev-comm.
     # The op's defaults run the wave rule's chunks and the relaxed counter;
     # correct/fused/ptpc/even runs the earlier even chunks and acq_rel counter,
-    # and correct/fused/ptpc/chunks32 asks for more chunks than a fused plan holds.
+    # correct/fused/ptpc/chunks32 asks for more chunks than a fused plan holds,
+    # and correct/fused/bf16/wide runs bf16 in several chunks.
     if args.case == "all":
         runs = [("self_test", "fused", "ptpc", False, "self_test", {})]
         runs += [
@@ -361,6 +367,14 @@ def main() -> int:
                     "m_plan": BIG_CHUNKS_M_PLAN,
                     "graph_m": 4096,
                 },
+            ),
+            (
+                "correct",
+                "fused",
+                "bf16",
+                False,
+                "correct/fused/bf16/wide",
+                {"n": BF16_WIDE_N, "k": BF16_K},
             ),
         ]
         runs += [
