@@ -243,10 +243,11 @@ for label, size, tag, idle_ms, age_ms, reads, pool, tier in struct.iter_unpack("
     ...                            # page["pools"][pool] is the pool's name (pool < 255); tier 2 = DRAM, 3 = SSD
 ```
 
-The listing never holds the lock of the put and get decisions for the whole
-table. It walks the key table bucket by bucket and holds the lock for one
-slice at a time: `slice_us` microseconds (default 20, at most 1000) and at
-most 1024 objects, with nothing allocated while it is held. Through the
+The listing never holds the pool's lock for the whole table. It walks the
+pool's key table bucket by bucket, passing over keys stored without a class,
+and holds the lock for one slice at a time: `slice_us` microseconds (default
+20, at most 1000) and at most 1024 objects, with nothing allocated while it
+is held. Through the
 standalone server one call takes as many slices as `max_objects` needs and
 sleeps `gap_us` between two; a client in the store's own process takes one
 slice a call. `max_objects` is 16384 by default in Python; 0 asks for the store's own default
@@ -260,6 +261,28 @@ slice was taken. When the key table grows past its buckets during a listing
 the walk starts over and the reply says `restarted`.
 
 Keys that were never given a class are not listed.
+
+## How the classes are kept
+
+The pool has one table of its stored keys, under one lock. An entry says which
+medium holds the key. For a key whose put named a class, the entry also
+carries the key's class record: pool, tag, label, size, the times of its put
+and of its last use, and its read count. The rules have no table of keys and
+no lock of their own: they work on the pool's entries, under the pool's lock,
+which a put, a read, a move or a drop already holds when it tells the rules.
+
+- A key's medium is written in one place, so the class record cannot say a
+  key is on one medium while the pool reads it from another. When the pool
+  starts reading a key from another of its copies (a prefetched copy the
+  budget dropped, a copy left behind by a promotion), the record goes with
+  it: the class's live counts and its eviction order are those of the medium
+  the key is read from.
+- Each class keeps its keys in the order of their last use, one order per
+  medium, for weighted eviction. An order holds no copy of a key; it points at
+  the pool's entry.
+- The calls that walk many keys hold the lock in bounded pieces: the listing
+  for one slice (section 6), a weighted eviction pass for the keys of one
+  window, and the sort of what it collected runs after the lock is released.
 
 ## How the decisions are applied
 
@@ -296,9 +319,11 @@ Keys that were never given a class are not listed.
 - **Paged media only for weights.** Weights apply on DRAM and HBM. The file
   SSD tier frees whole segments in its own order and ignores them; `admit`,
   `demote`, `retain_s` and `promote` apply everywhere.
-- **Memory.** Each stored key with a class costs one more map entry in the
-  pool (the key string plus about 100 bytes). Keys without a class cost
-  nothing.
+- **Memory.** Each stored key with a class costs about 130 bytes: its
+  record (64 bytes) and its place in the class's order. The key string is
+  kept once, in the pool's own table. Keys without a class cost nothing. The
+  records are kept in blocks that are reused and not given back while the
+  pool runs.
 - **Not persistent.** Classes and counters are in memory. After a restart,
   keys recovered from SSD have no class; tables come back from
   `UMBP_POOL_RULES`.

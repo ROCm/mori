@@ -94,6 +94,62 @@ struct PoolRuleTable {
 bool ParsePoolRuleTable(std::string_view json, PoolRuleTable* out, std::string* error);
 std::string PoolRuleTableJson(const PoolRuleTable& table);
 
+// ---- The pool's key table ----
+//
+// A pool keeps one entry per stored key, in one table under one lock
+// (PeerPool: placements_, operation_mutex_).  The entry says which medium
+// holds the key and, for a key whose put named a class, which class record is
+// the key's.  The pool makes and removes the entries and says where a key is;
+// the rules give out the records and read and write them, and nothing else.
+// There is no second table of keys and no second lock behind the rules.
+
+struct PoolPlacement;
+// One node of the table: a key with its entry.  A node stays where it is in
+// memory for as long as the key is in the table, whatever is stored or dropped
+// around it, so a class's order names its keys by their nodes.
+using PoolPlacedKey = std::pair<const std::string, PoolPlacement>;
+// Keys in the order of their last use, the least recently used first:
+// (use, key).  `use` is the number PoolRules gave the key's last store or
+// access.  A store and an access set the key's last_ns and take the number
+// together, so on a clock that does not go back the order by number is the
+// order by last_ns, and keys used at one reading of the clock are in the order
+// they were used.  PoolRules::ApplyWeights relies on it: it stops at the first
+// key of an order that scores below its cut.
+using PoolKeyOrder = std::map<uint64_t, const PoolPlacedKey*>;
+
+// The class record of a stored key: what the rules keep for it.  The records
+// are the rules' (PoolRules::RecordOf), in blocks that never move; an entry
+// names its record by number.
+struct PoolRuleRecord {
+  uint32_t pool = 0;  // index of the pool the put named
+  uint32_t tag = 0;
+  uint32_t reads = 0;
+  TierType tier = TierType::UNKNOWN;  // of the medium the key is on
+  // The tier the key was promoted from since its last read, so that read
+  // counts for the tier that held the key, not the one it was moved to.
+  TierType read_tier = TierType::UNKNOWN;
+  uint64_t bytes = 0;
+  int64_t last_ns = 0;
+  int64_t born_ns = 0;
+  uint64_t label = 0;  // the caller's name for the object (given on the put, or by Retag)
+  // The key's entry in its class's order on the medium its placement names.
+  PoolKeyOrder::iterator place{};
+};
+
+struct PoolPlacement {
+  // The medium that holds the key.  The pool writes it in three places: when
+  // a put is stored, when a transition finishes, and when it starts reading
+  // the key from another copy (PeerPool::RepointLocked).  Each tells the
+  // rules first, so a class record is always in the order of the medium
+  // named here.
+  uint32_t backend_id = kMaxBackendsPerPeer;
+  // The number of the key's class record, 0 for a key stored without a class.
+  // Four bytes beside the four of the medium: an entry is as large as it was
+  // before there were rules, so such a key costs nothing more.
+  uint32_t record = 0;
+};
+using PoolPlacements = std::unordered_map<std::string, PoolPlacement>;
+
 class PoolRules {
  public:
   // Idle-time buckets of the reuse histogram: < 1 s, 1-2 s, 2-4 s, ... >= 4096 s.
@@ -122,9 +178,12 @@ class PoolRules {
     bool entry_tier_only = false;
   };
 
-  PoolRules();
+  // The rules of one pool.  `lock` and `keys` are that pool's lock and key
+  // table; both outlive the rules.  The calls under "any thread" take the lock
+  // themselves; the ones under "called by the pool" are made with it held.
+  PoolRules(std::mutex* lock, PoolPlacements* keys);
 
-  // ---- configuration (any thread, any time) ----
+  // ---- configuration and reports (any thread, any time) ----
 
   // Replace `pool`'s table.  False, with *error set, when the table is malformed.
   bool SetTable(const std::string& pool, PoolRuleTable table, std::string* error = nullptr);
@@ -149,15 +208,16 @@ class PoolRules {
 
   // One slice of a listing of the stored objects: from `cursor` (0 to begin) it
   // appends up to `max_objects` records to page->records and returns where to
-  // go on.  The lock every put and get decision takes is held once, for about
-  // `slice_ns` (kMinListSliceNs..kMaxListSliceNs) and kMaxListSliceObjects
-  // objects at most, never for the whole table: the walk goes by the buckets
-  // of the key table and stops between two of them.  Nothing is allocated
-  // while the lock is held.  `epoch` is page->epoch of the call before (0 to begin); when the
-  // table was rebuilt in between the walk starts over and page->restarted says
-  // so.  What is listed is not one instant: an object stored or dropped while
-  // the listing runs may or may not be in it; every record is true of the
-  // moment its slice was taken (page->now_unix_s).
+  // go on.  The pool's lock is held once, for about `slice_ns`
+  // (kMinListSliceNs..kMaxListSliceNs) and kMaxListSliceObjects objects at
+  // most, never for the whole table: the walk goes by the buckets of the pool's
+  // key table and stops between two of them.  Keys stored without a class are
+  // passed over.  Nothing is allocated while the lock is held.  `epoch` is
+  // page->epoch of the call before (0 to begin); when the table was rebuilt in
+  // between the walk starts over and page->restarted says so.  What is listed
+  // is not one instant: an object stored or dropped while the listing runs may
+  // or may not be in it; every record is true of the moment its slice was
+  // taken (page->now_unix_s).
   static constexpr int64_t kMinListSliceNs = 1'000;
   static constexpr int64_t kMaxListSliceNs = 1'000'000;
   static constexpr size_t kMaxListSliceObjects = 1024;  // of one slice, whatever its time
@@ -167,43 +227,64 @@ class PoolRules {
   void ListObjects(uint64_t cursor, uint64_t epoch, size_t max_objects, int64_t slice_ns,
                    PoolObjectPage* page) const;
 
-  // ---- decisions and events (called by PeerPool) ----
-
-  // True once any pool was named, by a table or by a put; lets the hot path
-  // skip the lock.
-  bool Active() const { return active_.load(std::memory_order_relaxed); }
-  // True while some rule in force has a weight other than 1.
-  bool Weighted() const { return weighted_.load(std::memory_order_relaxed); }
-
-  // A put of `bytes` arrives carrying this class (`pool` is not empty).
-  PutDecision OnPut(const std::string& pool, uint32_t tag, uint64_t bytes);
-  // The put was stored.  Without a class the key has no record: one left over
-  // from an earlier object of that name is forgotten.
-  void OnStored(const std::string& key, ClassId cls, uint32_t backend_id, TierType tier,
-                uint64_t bytes);
-  // `bytes`: what a read takes back (ResolvedReadBytes), value bytes not pages.
-  // `served`: the medium this read was answered from; UNKNOWN = where the record says the key is.
-  void OnAccess(const std::string& key, bool read, uint64_t bytes = 0,
-                TierType served = TierType::UNKNOWN);
-  // `for_read`: the promotion was made for a read in progress, which is then counted on
-  // the tier the key was on; false for a copy made ahead of any read (a prefetch), whose
-  // later reads count where they are served.
-  void OnMoved(const std::string& key, uint32_t backend_id, TierType tier, bool promotion,
-               uint64_t bytes, bool for_read = true);
-  void OnDropped(const std::string& key);
-  // An admitted put that no medium had room for.
-  void OnRefused(ClassId cls, uint64_t bytes);
-  bool ShouldDemote(const std::string& key);
-  PoolRulePromote Promote(const std::string& key);
-  double Weight(const std::string& key);
-
   // Reorders one medium's eviction offers (coldest first, each with idle_ms)
   // by idle time x weight, adding keys of fast-ageing classes that sit deeper
   // than the offered window.  `complete` says the offers are everything the
-  // medium has.  Offers without idle times are returned unchanged.
+  // medium has.  Offers without idle times are returned unchanged.  The lock is
+  // held while the offers are scored and the classes' orders are read, a
+  // bounded number of keys of each, and released before they are sorted.
   void ApplyWeights(uint32_t backend_id, bool complete, std::vector<EvictionOffer>* offers);
 
-  // Forget every key (ClearLocal); tables and totals stay.
+  // True once any pool was named, by a table or by a put; lets the hot path
+  // skip work that only classes need.  No lock.
+  bool Active() const { return active_.load(std::memory_order_relaxed); }
+  // True while some rule in force has a weight other than 1.  No lock.
+  bool Weighted() const { return weighted_.load(std::memory_order_relaxed); }
+  // True while some stored key has a class record.  No lock: a hint that lets
+  // the pool skip a lookup made only to tell the rules of a read or a touch.
+  bool HasRecords() const { return records_.load(std::memory_order_relaxed) != 0; }
+
+  // ---- decisions and events (called by the pool, with its lock held) ----
+  //
+  // `key` is the key's node in the pool's table.  A key stored without a class
+  // (no record) is left as it is by every call here, and decided as the tier
+  // decides.  A call that names a medium is made while the node still names
+  // the one before; the pool points the node at the new medium afterwards.
+
+  // A put of `bytes` arrives carrying this class (`pool` is not empty).
+  PutDecision OnPut(const std::string& pool, uint32_t tag, uint64_t bytes);
+  // The put was stored on `backend_id`.  A record left over from an earlier
+  // object of that name is replaced; without a class it is only forgotten.
+  void OnStored(PoolPlacedKey* key, ClassId cls, uint32_t backend_id, TierType tier,
+                uint64_t bytes);
+  // `bytes`: what a read takes back (ResolvedReadBytes), value bytes not pages.
+  // `served`: the medium this read was answered from; UNKNOWN = where the record says the key is.
+  void OnAccess(PoolPlacedKey* key, bool read, uint64_t bytes = 0,
+                TierType served = TierType::UNKNOWN);
+  // A transition moved the key to `backend_id`, from a medium of tier `from`.
+  // `for_read`: the promotion was made for a read in progress, which is then counted on
+  // the tier the key was on; false for a copy made ahead of any read (a prefetch), whose
+  // later reads count where they are served.
+  void OnMoved(PoolPlacedKey* key, uint32_t backend_id, TierType tier, TierType from,
+               bool promotion, uint64_t bytes, bool for_read = true);
+  // The pool now reads the key from another of its copies, on `backend_id`.
+  // Not a move: nothing is counted but where the key is.
+  void OnRepointed(PoolPlacedKey* key, uint32_t backend_id, TierType tier);
+  // The key is stored no more: its record is counted as dropped and removed.
+  // The pool takes the node out of its table afterwards.
+  void OnDropped(PoolPlacedKey* key);
+  // An admitted put that no medium had room for.
+  void OnRefused(ClassId cls, uint64_t bytes);
+  // The key's class record, or null for a key stored without a class.
+  const PoolRuleRecord* RecordOf(const PoolPlacedKey& key) const {
+    return key.second.record == 0 ? nullptr : &RecordAt(key.second.record);
+  }
+  bool ShouldDemote(const PoolPlacedKey& key) const;
+  PoolRulePromote Promote(const PoolPlacedKey& key) const;
+  double Weight(const PoolPlacedKey& key) const;
+
+  // The pool is emptying its key table (ClearLocal), and with it every class
+  // record: the orders and the live counts go; tables and totals stay.
   void ClearKeys();
 
   // When the counters began: the started_unix_s of the state document.
@@ -236,14 +317,6 @@ class PoolRules {
     double residency_s = 0.0;
     std::map<std::string, std::pair<uint64_t, uint64_t>> live;  // tier name -> (keys, bytes)
   };
-  // Keys in the order of their last use, the least recently used first:
-  // (use, key).  `use` is the number PoolRules gave the key's last store or
-  // access (uses_).  A store and an access set the key's last_ns and take the
-  // number together, so on a clock that does not go back (Clock) the order by
-  // number is the order by last_ns, and keys used at one reading of the clock
-  // are in the order they were used.  ApplyWeights relies on it: it stops at
-  // the first key of an order that scores below its cut.
-  using Order = std::map<uint64_t, std::string>;
   struct Class {
     ClassStats stats;
     // The class's stored keys: backend id -> the ones on that medium.  One
@@ -252,55 +325,63 @@ class PoolRules {
     // (OnMoved) or class (Retag) keeps its number, so it joins the other
     // order exactly where its last use puts it, in O(log n); a store or an
     // access gives it the highest number there is, which goes on the end in
-    // amortized O(1).  No order is kept empty.
-    std::map<uint32_t, Order> orders;
+    // amortized O(1).  No order is kept empty.  An order holds no copy of a
+    // key: it points at the key's node in the pool's table.
+    std::map<uint32_t, PoolKeyOrder> orders;
   };
   struct Pool {
     std::string name;
     PoolRuleTable table;
     std::map<uint32_t, Class> classes;
   };
-  // One per stored key that has a class.
-  struct Record {
-    uint32_t pool = 0;
-    uint32_t tag = 0;
-    uint32_t backend_id = 0;
-    TierType tier = TierType::UNKNOWN;
-    uint64_t bytes = 0;
-    int64_t last_ns = 0;
-    int64_t born_ns = 0;
-    uint32_t reads = 0;
-    // The tier the key was promoted from since its last read, so that read
-    // counts for the tier that held the key, not the one it was moved to.
-    TierType read_tier = TierType::UNKNOWN;
-    uint64_t label = 0;       // the caller's name for the object (given on the put, or by Retag)
-    Order::iterator place{};  // while stored: the key's entry in its class's order on its medium
-  };
 
   uint32_t PoolIndexLocked(const std::string& pool);
-  Class& ClassOfLocked(const Record& record);
+  Class& ClassOfLocked(const PoolRuleRecord& record);
   // A stored key of `cls` leaves the class's order on the medium it is on.
-  void UnlinkLocked(Class* cls, Record* record);
+  void UnlinkLocked(Class* cls, PoolPlacedKey* key);
   // The same, and its entry joins `target` where its number puts it.  The
-  // caller gives the record its new class or medium afterwards.
-  void RelinkLocked(Class* cls, Record* record, Order* target);
-  const PoolRule& RuleOfLocked(const Record& record) const;
-  void UnstoreLocked(Record* record, Class* cls);
+  // caller gives the record its new class, or the pool the node its new
+  // medium, afterwards.
+  void RelinkLocked(Class* cls, PoolPlacedKey* key, PoolKeyOrder* target);
+  // The key's record follows it to `backend_id`: the order it is in and the
+  // class's live counts.  `bytes` other than 0 replaces what the record has.
+  void RelocateLocked(PoolPlacedKey* key, uint32_t backend_id, TierType tier, uint64_t bytes);
+  const PoolRule& RuleOfLocked(const PoolRuleRecord& record) const;
+  // Class records, by number.  They are kept in blocks so that a record stays
+  // where it is while others come and go, and a dropped key's record is given
+  // to the next put: no allocation for a put in the steady state.  shortcut:
+  // the blocks are kept for the life of the pool; give back the ones a long
+  // run of drops emptied if a pool is ever seen to shrink for good.
+  static constexpr uint32_t kRecordsPerBlock = 4096;
+  PoolRuleRecord& RecordAt(uint32_t number) {
+    return record_blocks_[number / kRecordsPerBlock][number % kRecordsPerBlock];
+  }
+  const PoolRuleRecord& RecordAt(uint32_t number) const {
+    return record_blocks_[number / kRecordsPerBlock][number % kRecordsPerBlock];
+  }
+  uint32_t NewRecordLocked();
+  void FreeRecordLocked(uint32_t number);
+  void UnstoreLocked(PoolPlacedKey* key, Class* cls);
   void RefreshFlagsLocked();
   static size_t Bucket(double idle_s);
 
-  mutable std::mutex mutex_;
+  // The pool's: its lock guards everything below as it guards the key table.
+  std::mutex* const lock_;
+  PoolPlacements* const keys_;
   std::vector<Pool> pools_;
   std::unordered_map<std::string, uint32_t> pool_index_;
-  std::unordered_map<std::string, Record> keys_;
+  std::vector<std::unique_ptr<PoolRuleRecord[]>> record_blocks_;
+  std::vector<uint32_t> free_records_;  // numbers of records given back
+  uint32_t next_record_ = 1;            // the first number never given out; 0 is "no record"
   // Hash of each dropped key -> when it was last used; dropped_fifo_ bounds it.
   std::unordered_map<uint64_t, int64_t> dropped_;
   std::deque<std::pair<uint64_t, int64_t>> dropped_fifo_;
   const int64_t started_unix_s_;
   std::atomic<bool> active_{false};
   std::atomic<bool> weighted_{false};
+  std::atomic<uint32_t> records_{0};  // class records in use (HasRecords)
   Clock clock_;
-  // The number of the last store or access (Order).  64 bits: a billion uses
+  // The number of the last store or access (PoolKeyOrder).  64 bits: a billion uses
   // a second would take 584 years to wrap it.
   uint64_t uses_ = 0;
   uint64_t keys_weighed_ = 0;  // KeysWeighedForTest

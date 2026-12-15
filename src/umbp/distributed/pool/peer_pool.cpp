@@ -113,7 +113,8 @@ PeerPool::PeerPool(BackendRegistry* backends, std::unique_ptr<PoolPolicy> policy
       lookup_lease_ttl_(
           std::min(GetEnvMilliseconds("UMBP_LOOKUP_LEASE_MS", std::chrono::milliseconds(5000),
                                       /*min_allowed=*/0),
-                   kMaxLookupLeaseTtl)) {
+                   kMaxLookupLeaseTtl)),
+      rules_(&operation_mutex_, &placements_) {
   if (backends_ != nullptr) {
     uint64_t keys = 0;
     for (uint32_t id = 0; id < BackendRegistry::kMaxBackends; ++id) {
@@ -212,9 +213,10 @@ void PeerPool::ForgetAccessLocked(const std::string& key) {
 bool PeerPool::PromoteOnReadLocked(const std::string& key,
                                    LogicalTierGraph::TierIndex source_tier) {
   const auto& tier = tier_graph_->NodeAt(source_tier);
-  if (rules_.Active()) {
+  if (rules_.HasRecords()) {
     // A pool rule, where the key has one, overrides the tier's trigger.
-    switch (rules_.Promote(key)) {
+    const auto placement = placements_.find(key);
+    switch (placement == placements_.end() ? PoolRulePromote::kTier : rules_.Promote(*placement)) {
       case PoolRulePromote::kNever:
         return false;
       case PoolRulePromote::kOnRead:
@@ -256,7 +258,9 @@ size_t PeerPool::EnqueueWatermarkCandidatesLocked(LogicalTierGraph::TierIndex ti
   if (tier.trigger != PoolOffloadTrigger::kWatermark || tier.offload_to.empty()) return 0;
 
   std::vector<TransitionJob> candidates;
-  const auto consider = [&](const std::string& key, uint32_t backend_id) {
+  const auto consider = [&](const PoolPlacedKey& placed) {
+    const std::string& key = placed.first;
+    const uint32_t backend_id = placed.second.backend_id;
     if (tier_graph_->TierIndexForBackendId(backend_id) != tier_index) return;
     // Draining a member that is not itself under pressure frees nothing that
     // was scarce, and in a mixed-medium tier it would move keys off the roomy
@@ -264,7 +268,7 @@ size_t PeerPool::EnqueueWatermarkCandidatesLocked(LogicalTierGraph::TierIndex ti
     if (!tier_graph_->MemberAtOrAbove(backend_id, tier_watermarks_[tier_index].low)) return;
     if (migrating_keys_.count(key) != 0) return;
     // A class that is dropped rather than demoted is not offloaded ahead of time either.
-    if (rules_.Active() && !rules_.ShouldDemote(key)) return;
+    if (!rules_.ShouldDemote(placed)) return;
     candidates.push_back({TierTransitionKind::kOffload, key, backend_id, tier_index});
   };
 
@@ -274,7 +278,7 @@ size_t PeerPool::EnqueueWatermarkCandidatesLocked(LogicalTierGraph::TierIndex ti
     const std::string& key = *it;
     auto placement = placements_.find(key);
     if (placement == placements_.end()) continue;
-    consider(key, placement->second);
+    consider(*placement);
     if (candidates.size() >= max_count) break;
   }
   for (auto& candidate : candidates) EnqueueTransition(std::move(candidate));
@@ -313,7 +317,7 @@ PeerPool::TransitionPlan PeerPool::PlanTransitionLocked(const TransitionJob& job
   TransitionPlan plan;
   if (tier_graph_ == nullptr) return plan;
   auto placement = placements_.find(job.key);
-  if (placement == placements_.end() || placement->second != job.source_backend_id) {
+  if (placement == placements_.end() || placement->second.backend_id != job.source_backend_id) {
     return plan;
   }
   if (!migrating_keys_.insert(job.key).second) return plan;
@@ -359,16 +363,18 @@ void PeerPool::FinishTransitionLocked(const TransitionJob& job,
   auto placement = placements_.find(job.key);
   // A read that found the key on the target before this point has already repaired the
   // placement to it; the rules still have to hear of the move.
-  if (placement != placements_.end() && (placement->second == job.source_backend_id ||
-                                         placement->second == result.target_backend_id)) {
-    placement->second = result.target_backend_id;
-    if (rules_.Active()) {
+  if (placement != placements_.end() &&
+      (placement->second.backend_id == job.source_backend_id ||
+       placement->second.backend_id == result.target_backend_id)) {
+    if (placement->second.record != 0) {
       auto* target = backends_ == nullptr ? nullptr : backends_->Get(result.target_backend_id);
-      rules_.OnMoved(job.key, result.target_backend_id,
+      rules_.OnMoved(&*placement, result.target_backend_id,
                      target == nullptr ? TierType::UNKNOWN : target->Tier(),
+                     source == nullptr ? TierType::UNKNOWN : source->Tier(),
                      job.kind == TierTransitionKind::kPromotion,
                      CapacityBytes(target, result.bytes_moved), job.for_read);
     }
+    placement->second.backend_id = result.target_backend_id;
   }
   if (result.source_draining) {
     draining_sources_[job.key].insert(job.source_backend_id);
@@ -447,7 +453,7 @@ size_t PeerPool::Prefetch(const std::vector<std::string>& keys, uint64_t budget_
       for (const auto& key : keys) {
         const auto placement = placements_.find(key);
         if (placement == placements_.end()) continue;
-        const uint32_t source_id = placement->second;
+        const uint32_t source_id = placement->second.backend_id;
         auto* source = backends_->Get(source_id);
         const auto tier = tier_graph_->TierIndexForBackendId(source_id);
         if (source == nullptr || source->Tier() != TierType::SSD || !tier.has_value()) continue;
@@ -494,8 +500,8 @@ size_t PeerPool::Prefetch(const std::vector<std::string>& keys, uint64_t budget_
       if (source == nullptr || !source->Contains(oldest.key)) continue;
       // Back on the source, so a tier with offload_to drops the copy instead of demoting it.
       auto placement = placements_.find(oldest.key);
-      if (placement != placements_.end() && placement->second == oldest.copy_id) {
-        placement->second = oldest.source_id;
+      if (placement != placements_.end() && placement->second.backend_id == oldest.copy_id) {
+        RepointLocked(&*placement, oldest.source_id);
       }
       victims.push_back(std::move(oldest));
     }
@@ -515,8 +521,8 @@ size_t PeerPool::Prefetch(const std::vector<std::string>& keys, uint64_t budget_
     auto* copy = backends_->Get(victims[i].copy_id);
     if (copy == nullptr || !copy->Contains(victims[i].key)) continue;
     auto placement = placements_.find(victims[i].key);
-    if (placement != placements_.end() && placement->second == victims[i].source_id) {
-      placement->second = victims[i].copy_id;
+    if (placement != placements_.end() && placement->second.backend_id == victims[i].source_id) {
+      RepointLocked(&*placement, victims[i].copy_id);
     }
     prefetched_bytes_ += victims[i].bytes;
     prefetched_.push_front(std::move(victims[i]));
@@ -651,14 +657,13 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
   for (size_t i = 0; i < requests.size(); ++i) {
     auto existing = placements_.find(requests[i].key);
     if (existing != placements_.end()) {
-      auto* existing_backend = backends_->Get(existing->second);
+      auto* existing_backend = backends_->Get(existing->second.backend_id);
       if (existing_backend != nullptr && existing_backend->Contains(requests[i].key)) {
-        out[i].backend_id = existing->second;
+        out[i].backend_id = existing->second.backend_id;
         out[i].allocation.outcome = AllocateOutcome::kSuccessAlreadyExists;
         continue;
       }
-      placements_.erase(existing);
-      if (rules_.Active()) rules_.OnDropped(requests[i].key);
+      ForgetLocked(existing);
     }
     auto pending = pending_keys_.find(requests[i].key);
     if (pending != pending_keys_.end()) {
@@ -683,7 +688,7 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
     // backend may still own the key even though this process has no record.
     const uint32_t owner = FindOwnerLocked(requests[i].key);
     if (owner != BackendRegistry::kMaxBackends) {
-      placements_[requests[i].key] = owner;
+      PlaceLocked(requests[i].key, owner);
       out[i].backend_id = owner;
       out[i].allocation.outcome = AllocateOutcome::kSuccessAlreadyExists;
       continue;
@@ -789,7 +794,7 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
             break;
           }
           case AllocateOutcome::kSuccessAlreadyExists:
-            placements_[requests[index].key] = backend_id;
+            PlaceLocked(requests[index].key, backend_id);
             pending_keys_.erase(requests[index].key);
             break;
           case AllocateOutcome::kFailed:
@@ -1140,15 +1145,18 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
         out[indices[i]].backend_id = backend_id;
         out[indices[i]].commit = backend_results[i];
         if (backend_results[i].success) {
-          placements_[request.key] = backend_id;
+          PoolPlacedKey& placed = *placements_.try_emplace(request.key).first;
           TouchLocked(request.key);
           const PoolRules::ClassId cls = reserved ? pending->second.cls : PoolRules::ClassId{};
-          if (cls || rules_.Active()) {
+          // The class comes with this put; a record an earlier object of the
+          // name left behind goes either way.
+          if (cls || placed.second.record != 0) {
             auto* stored_on = backends_->Get(backend_id);
-            rules_.OnStored(request.key, cls, backend_id,
+            rules_.OnStored(&placed, cls, backend_id,
                             stored_on == nullptr ? TierType::UNKNOWN : stored_on->Tier(),
                             CapacityBytes(stored_on, backend_results[i].bytes_committed));
           }
+          placed.second.backend_id = backend_id;
         }
       }
       if (unconfirmed.count(indices[i]) == 0 && reserved) pending_keys_.erase(pending);
@@ -1223,6 +1231,7 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
   // 100%-hit restore shape.
   uint32_t direct_backend_id = BackendRegistry::kMaxBackends;
   MediumBackend* direct_backend = nullptr;
+  bool direct_classed = false;  // some key of the batch has a class: its read is counted
   {
     std::lock_guard<std::mutex> operation_lock(operation_mutex_);
     if (backends_ != nullptr && policy_ != nullptr &&
@@ -1234,10 +1243,11 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
         bool all_placed_here = true;
         for (const auto& key : keys) {
           const auto placement = placements_.find(key);
-          if (placement == placements_.end() || placement->second != backend_id) {
+          if (placement == placements_.end() || placement->second.backend_id != backend_id) {
             all_placed_here = false;
             break;
           }
+          direct_classed = direct_classed || placement->second.record != 0;
         }
         if (all_placed_here) {
           direct_backend_id = backend_id;
@@ -1264,29 +1274,36 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
       out[i].resolved = std::move(resolved[i]);
       out[i].resolved.outcome = outcome;
     }
-    if (rules_.Active()) {
-      for (size_t i = 0; i < out.size() && i < keys.size(); ++i) {
-        if (!out[i].resolved.found) continue;
-        rules_.OnAccess(
-            keys[i], /*read=*/true,
-            ResolvedReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),
-            out[i].tier);
-      }
-    }
-    if (all_found || (batch_busy && busy_discards)) return out;
     // A plain miss is authoritative, while kFailed needs one ownership probe:
     // a backend can still own a key whose descriptor shape it cannot return.
     // Finalize stale placements here instead of running the whole routing
     // pipeline and resolving the same backend a second time.
+    const bool finalize = !all_found && !(batch_busy && busy_discards);
+    // The reads are counted for the keys' classes: one more hold of the lock,
+    // and only for a batch the lookup above found a classed key in.
+    const bool counted = direct_classed;
+    if (!finalize && !counted) return out;
     std::lock_guard<std::mutex> operation_lock(operation_mutex_);
-    for (size_t i = 0; i < out.size(); ++i) {
-      if (out[i].resolved.found || failed_but_owned[i]) continue;
-      if (EffectiveResolveOutcome(out[i].resolved) == ResolveOutcome::kBusy) continue;
+    for (size_t i = 0; i < out.size() && i < keys.size(); ++i) {
+      const bool found = out[i].resolved.found;
+      if (found ? !counted
+                : (!finalize || failed_but_owned[i] ||
+                   EffectiveResolveOutcome(out[i].resolved) == ResolveOutcome::kBusy)) {
+        continue;
+      }
       const auto placement = placements_.find(keys[i]);
-      if (placement == placements_.end() || placement->second != direct_backend_id) continue;
-      placements_.erase(placement);
+      if (placement == placements_.end()) continue;
+      if (found) {
+        if (placement->second.record == 0) continue;
+        rules_.OnAccess(
+            &*placement, /*read=*/true,
+            ResolvedReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),
+            out[i].tier);
+        continue;
+      }
+      if (placement->second.backend_id != direct_backend_id) continue;
       ForgetAccessLocked(keys[i]);
-      if (rules_.Active()) rules_.OnDropped(keys[i]);
+      ForgetLocked(placement);
     }
     return out;
   }
@@ -1300,7 +1317,7 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
     planned_clear_epoch = clear_epoch_;
     for (size_t i = 0; i < keys.size(); ++i) {
       auto it = placements_.find(keys[i]);
-      if (it != placements_.end()) preferred[i] = it->second;
+      if (it != placements_.end()) preferred[i] = it->second.backend_id;
     }
     read_order = policy_->ReadOrder(*backends_);
   }
@@ -1408,28 +1425,31 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
   // against future lifecycle paths that may invalidate an in-flight plan.
   if (clear_epoch_ != planned_clear_epoch) return out;
 
-  const auto placement_unchanged = [&](size_t index) {
-    auto current = placements_.find(keys[index]);
+  // `current`: where the key is in the table now, or end().
+  const auto placement_unchanged = [&](size_t index, PoolPlacements::iterator current) {
     if (!preferred[index].has_value()) return current == placements_.end();
-    return current != placements_.end() && current->second == *preferred[index];
+    return current != placements_.end() && current->second.backend_id == *preferred[index];
   };
 
   for (size_t i = 0; i < keys.size(); ++i) {
+    auto current = placements_.find(keys[i]);
     if (out[i].resolved.found) {
       // A migration or commit may have published a newer owner while backend
       // IO ran. Repair only the placement snapshot this resolve actually used;
       // never move the logical owner backwards to a source that is draining.
-      const bool metadata_current = placement_unchanged(i);
-      if (metadata_current) placements_[keys[i]] = out[i].backend_id;
+      if (placement_unchanged(i, current)) {
+        current = PlaceLocked(current, keys[i], out[i].backend_id);
+      }
       // A concurrent discard may have removed the key entirely. Do not
       // resurrect only its LRU entry from a resolve that started earlier.
-      const bool still_placed = metadata_current || placements_.find(keys[i]) != placements_.end();
-      if (still_placed) TouchLocked(keys[i]);
-      if (still_placed && rules_.Active()) {
-        rules_.OnAccess(
-            keys[i], /*read=*/true,
-            ResolvedReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),
-            out[i].tier);
+      if (current != placements_.end()) {
+        TouchLocked(keys[i]);
+        if (current->second.record != 0) {
+          rules_.OnAccess(
+              &*current, /*read=*/true,
+              ResolvedReadBytes(out[i].resolved, extents == nullptr ? nullptr : &(*extents)[i]),
+              out[i].tier);
+        }
       }
       if (tier_graph_ != nullptr) {
         ++tier_read_hits_[tier_graph_->NameForBackend(out[i].backend_id)];
@@ -1437,18 +1457,17 @@ std::vector<PoolResolvedEntry> PeerPool::BatchResolve(const std::vector<std::str
     } else {
       // A concurrent commit or transition changed the placement after the
       // snapshot; its publication is newer than this miss and must win.
-      if (!placement_unchanged(i)) continue;
+      if (!placement_unchanged(i, current)) continue;
       // Held, just not staged yet: the local reader comes back for it.
       if (EffectiveResolveOutcome(out[i].resolved) == ResolveOutcome::kBusy) continue;
       if (repaired[i].has_value()) {
-        placements_[keys[i]] = *repaired[i];
+        PlaceLocked(current, keys[i], *repaired[i]);
         continue;
       }
       // A key the backends no longer hold must leave the access index too, or
       // it accumulates there for the life of the process and skews LRU order.
-      placements_.erase(keys[i]);
       ForgetAccessLocked(keys[i]);
-      if (rules_.Active()) rules_.OnDropped(keys[i]);
+      if (current != placements_.end()) ForgetLocked(current);
     }
   }
   return out;
@@ -1552,7 +1571,9 @@ uint32_t PeerPool::EvictSourceLocked(const PoolEvictRequest& request) const {
   if (request.backend_id < kNone) return holds(request.backend_id) ? request.backend_id : kNone;
   // Prefer the placement: the only copy a demotion can start from.
   auto placement = placements_.find(request.key);
-  if (placement != placements_.end() && holds(placement->second)) return placement->second;
+  if (placement != placements_.end() && holds(placement->second.backend_id)) {
+    return placement->second.backend_id;
+  }
   if (request.tier == TierType::UNKNOWN) return FindOwnerLocked(request.key);
   for (auto* backend : backends_->All()) {
     const uint32_t backend_id = backends_->BackendId(backend);
@@ -1569,15 +1590,16 @@ size_t PeerPool::BatchTouch(const std::vector<std::string>& keys) {
   // operation_mutex_, as in BatchContains.
   size_t touched = 0;
   for (auto* backend : backends_->All()) touched += backend->Touch(keys);
-  if (rules_.Active()) {
-    for (const auto& key : keys) rules_.OnAccess(key, /*read=*/false);
-  }
-  if (track_access_order_) {
-    // Watermark offload picks from this order, which a read moves too.  Only
-    // placed keys: the access index must not keep ones that are not stored.
+  if (rules_.HasRecords() || track_access_order_) {
+    // Watermark offload picks from the access order, which a read moves too,
+    // and a class counts the touch.  Only placed keys: the access index must
+    // not keep ones that are not stored.
     std::lock_guard<std::mutex> operation_lock(operation_mutex_);
     for (const auto& key : keys) {
-      if (placements_.count(key) != 0) TouchLocked(key);
+      const auto placement = placements_.find(key);
+      if (placement == placements_.end()) continue;
+      rules_.OnAccess(&*placement, /*read=*/false);
+      TouchLocked(key);
     }
   }
   return touched;
@@ -1594,18 +1616,48 @@ void PeerPool::RepairAfterDropLocked(const std::string& key) {
   }
   auto placement = placements_.find(key);
   if (placement != placements_.end()) {
-    auto* backend = backends_->Get(placement->second);
+    auto* backend = backends_->Get(placement->second.backend_id);
     if (backend != nullptr && backend->Contains(key)) return;
   }
   const uint32_t owner = FindOwnerLocked(key);
   if (owner != BackendRegistry::kMaxBackends) {
-    placements_[key] = owner;
+    PlaceLocked(placement, key, owner);
     return;
   }
-  placements_.erase(key);
   ForgetAccessLocked(key);
   draining_sources_.erase(key);
-  if (rules_.Active()) rules_.OnDropped(key);
+  if (placement != placements_.end()) ForgetLocked(placement);
+}
+
+TierType PeerPool::TierOfLocked(uint32_t backend_id) const {
+  auto* backend = backends_ == nullptr ? nullptr : backends_->Get(backend_id);
+  return backend == nullptr ? TierType::UNKNOWN : backend->Tier();
+}
+
+void PeerPool::RepointLocked(PoolPlacedKey* placed, uint32_t backend_id) {
+  if (placed->second.backend_id == backend_id) return;
+  // Told before the entry changes: the record is still in the order of the
+  // medium the entry names.
+  if (placed->second.record != 0) {
+    rules_.OnRepointed(placed, backend_id, TierOfLocked(backend_id));
+  }
+  placed->second.backend_id = backend_id;
+}
+
+PoolPlacements::iterator PeerPool::PlaceLocked(PoolPlacements::iterator at, const std::string& key,
+                                               uint32_t backend_id) {
+  if (at == placements_.end()) at = placements_.try_emplace(key).first;
+  RepointLocked(&*at, backend_id);
+  return at;
+}
+
+PoolPlacements::iterator PeerPool::PlaceLocked(const std::string& key, uint32_t backend_id) {
+  return PlaceLocked(placements_.end(), key, backend_id);
+}
+
+void PeerPool::ForgetLocked(PoolPlacements::iterator placement) {
+  rules_.OnDropped(&*placement);
+  placements_.erase(placement);
 }
 
 std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<std::string>& keys,
@@ -1666,12 +1718,12 @@ std::vector<PoolEvictResult> PeerPool::Evict(const std::vector<PoolEvictRequest>
     if (tier_graph_ != nullptr) {
       auto placement = placements_.find(request.key);
       const auto tier_index = tier_graph_->TierIndexForBackendId(source_id);
-      demote = placement != placements_.end() && placement->second == source_id &&
+      demote = placement != placements_.end() && placement->second.backend_id == source_id &&
                tier_index.has_value() && !tier_graph_->NodeAt(*tier_index).offload_to.empty();
+      // Move decision: the key's pool rule may say its class is dropped, not
+      // written to the next tier (PoolRule::demote, retain_s).
+      if (demote && !rules_.ShouldDemote(*placement)) demote = false;
     }
-    // Move decision: the key's pool rule may say its class is dropped, not
-    // written to the next tier (PoolRule::demote, retain_s).
-    if (demote && rules_.Active() && !rules_.ShouldDemote(request.key)) demote = false;
     if (demote) {
       demotions.emplace_back(i, source_id);
     } else {
@@ -2154,11 +2206,11 @@ void PeerPool::ClearLocal() {
   if (backends_ != nullptr) {
     for (auto* backend : backends_->All()) backend->ClearLocal();
   }
+  rules_.ClearKeys();  // before the table: the classes' orders name its entries
   placements_.clear();
   draining_sources_.clear();
   pending_keys_.clear();
   pending_slots_.clear();
-  rules_.ClearKeys();
   last_access_.clear();
   access_order_.clear();
   promote_hit_counts_.clear();
@@ -2250,7 +2302,7 @@ std::string PeerPool::LogicalTierForBackend(uint32_t backend_id) const {
 std::optional<uint32_t> PeerPool::PlacementBackend(const std::string& key) const {
   std::lock_guard<std::mutex> lock(operation_mutex_);
   auto it = placements_.find(key);
-  return it == placements_.end() ? std::nullopt : std::optional<uint32_t>{it->second};
+  return it == placements_.end() ? std::nullopt : std::optional<uint32_t>{it->second.backend_id};
 }
 
 size_t PeerPool::PlacementCount() const {

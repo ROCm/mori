@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -91,28 +92,114 @@ std::vector<std::string> Keys(const std::vector<EvictionOffer>& offers) {
   return keys;
 }
 
-// A PoolRules on a clock the test moves by hand.
+// A PoolRules on a clock the test moves by hand, with the part of the pool it
+// works beside: the key table and its lock.  Each method does what PeerPool
+// does around its call to the rules: it holds the lock, finds the key's entry,
+// tells the rules, and then makes the change to the table that is its own.
 struct Fixture {
-  Fixture() {
+  Fixture() : rules(&lock, &keys) {
     rules.SetClockForTest([this] { return now; });
+  }
+  PoolRules::PutDecision Put(const std::string& pool, uint32_t tag, uint64_t bytes) {
+    std::lock_guard<std::mutex> hold(lock);
+    return rules.OnPut(pool, tag, bytes);
+  }
+  void Refuse(PoolRules::ClassId cls, uint64_t bytes) {
+    std::lock_guard<std::mutex> hold(lock);
+    rules.OnRefused(cls, bytes);
   }
   // A put that names its class, as PeerPool runs it: decide, then store.
   void Store(const std::string& pool, const std::string& key, uint32_t tag, uint32_t backend = 0,
              TierType tier = TierType::DRAM, uint64_t bytes = 100) {
-    const auto decision = rules.OnPut(pool, tag, bytes);
-    ASSERT_TRUE(decision.admit);
-    rules.OnStored(key, decision.cls, backend, tier, bytes);
+    StoreLabelled(pool, key, tag, /*label=*/0, backend, tier, bytes);
   }
   // The same with the caller's name for the object, which rides in the put's class.
   void StoreLabelled(const std::string& pool, const std::string& key, uint32_t tag, uint64_t label,
                      uint32_t backend = 0, TierType tier = TierType::DRAM, uint64_t bytes = 100) {
+    std::lock_guard<std::mutex> hold(lock);
     auto decision = rules.OnPut(pool, tag, bytes);
     ASSERT_TRUE(decision.admit);
     decision.cls.label = label;
-    rules.OnStored(key, decision.cls, backend, tier, bytes);
+    CommitLocked(key, decision.cls, backend, tier, bytes);
   }
+  // A put that named no class.
+  void StorePlain(const std::string& key, uint32_t backend = 0, TierType tier = TierType::DRAM,
+                  uint64_t bytes = 10) {
+    std::lock_guard<std::mutex> hold(lock);
+    CommitLocked(key, PoolRules::ClassId{}, backend, tier, bytes);
+  }
+  void Access(const std::string& key, bool read, uint64_t bytes = 0,
+              TierType served = TierType::UNKNOWN) {
+    std::lock_guard<std::mutex> hold(lock);
+    auto placed = keys.find(key);
+    if (placed != keys.end()) rules.OnAccess(&*placed, read, bytes, served);
+  }
+  // A transition moved the key to another medium.
+  void Move(const std::string& key, uint32_t backend, TierType tier, bool promotion, uint64_t bytes,
+            bool for_read = true) {
+    std::lock_guard<std::mutex> hold(lock);
+    auto placed = keys.find(key);
+    if (placed == keys.end()) return;
+    const PoolRuleRecord* record = rules.RecordOf(*placed);
+    const TierType from = record == nullptr ? TierType::UNKNOWN : record->tier;
+    rules.OnMoved(&*placed, backend, tier, from, promotion, bytes, for_read);
+    placed->second.backend_id = backend;
+  }
+  // The pool reads the key from another of its copies from now on.
+  void Repoint(const std::string& key, uint32_t backend, TierType tier) {
+    std::lock_guard<std::mutex> hold(lock);
+    auto placed = keys.find(key);
+    if (placed == keys.end()) return;
+    rules.OnRepointed(&*placed, backend, tier);
+    placed->second.backend_id = backend;
+  }
+  void Drop(const std::string& key) {
+    std::lock_guard<std::mutex> hold(lock);
+    auto placed = keys.find(key);
+    if (placed == keys.end()) return;
+    rules.OnDropped(&*placed);
+    keys.erase(placed);
+  }
+  void Clear() {
+    std::lock_guard<std::mutex> hold(lock);
+    rules.ClearKeys();
+    keys.clear();
+  }
+  bool ShouldDemote(const std::string& key) {
+    std::lock_guard<std::mutex> hold(lock);
+    auto placed = keys.find(key);
+    return placed == keys.end() || rules.ShouldDemote(*placed);
+  }
+  PoolRulePromote Promote(const std::string& key) {
+    std::lock_guard<std::mutex> hold(lock);
+    auto placed = keys.find(key);
+    return placed == keys.end() ? PoolRulePromote::kTier : rules.Promote(*placed);
+  }
+  double Weight(const std::string& key) {
+    std::lock_guard<std::mutex> hold(lock);
+    auto placed = keys.find(key);
+    return placed == keys.end() ? 1.0 : rules.Weight(*placed);
+  }
+  // Keys in the table that carry a class record.
+  size_t Classed() {
+    std::lock_guard<std::mutex> hold(lock);
+    size_t classed = 0;
+    for (const auto& placed : keys) classed += placed.second.record != 0;
+    return classed;
+  }
+
   int64_t now = 1000 * kSecond;
+  std::mutex lock;
+  PoolPlacements keys;
   PoolRules rules;
+
+ private:
+  void CommitLocked(const std::string& key, PoolRules::ClassId cls, uint32_t backend, TierType tier,
+                    uint64_t bytes) {
+    PoolPlacedKey& placed = *keys.try_emplace(key).first;
+    if (cls || placed.second.record != 0) rules.OnStored(&placed, cls, backend, tier, bytes);
+    placed.second.backend_id = backend;
+  }
 };
 
 TEST(PoolRuleTable, RulesInheritWhatTheyOmitFromTheDefault) {
@@ -169,45 +256,133 @@ TEST(PoolRules, UnclassifiedKeysAreUntouchedByAnyTable) {
   ASSERT_TRUE(f.rules.SetTableJson(
       "state", R"({"default": {"weight": 9, "demote": false, "promote": "never"}})"));
   // Stored by a put that named no class.
-  f.rules.OnStored("plain", PoolRules::ClassId{}, 0, TierType::DRAM, 10);
-  EXPECT_TRUE(f.rules.ShouldDemote("plain"));
-  EXPECT_EQ(f.rules.Promote("plain"), PoolRulePromote::kTier);
-  EXPECT_DOUBLE_EQ(f.rules.Weight("plain"), 1.0);
+  f.StorePlain("plain");
+  EXPECT_TRUE(f.ShouldDemote("plain"));
+  EXPECT_EQ(f.Promote("plain"), PoolRulePromote::kTier);
+  EXPECT_DOUBLE_EQ(f.Weight("plain"), 1.0);
   EXPECT_EQ(f.rules.Retag("state", {"plain"}, {1}), 0u) << "its class would have come with the put";
-  EXPECT_DOUBLE_EQ(f.rules.Weight("plain"), 1.0);
+  EXPECT_DOUBLE_EQ(f.Weight("plain"), 1.0);
+}
+
+// The pool has an entry for every stored key; only a key whose put named a class has a record
+// in it.  The others are not in any order, are not listed, and their drops count for no class.
+TEST(PoolRules, AKeyStoredWithoutAClassHasNoRecord) {
+  Fixture f;
+  ASSERT_TRUE(f.rules.SetTableJson("kv", R"({"rules": {"1": {"weight": 10}}})"));
+  for (int i = 0; i < 100; ++i) f.StorePlain("plain" + std::to_string(i), 3);
+  EXPECT_FALSE(f.rules.HasRecords()) << "a table in force, and no key with a class";
+  f.StoreLabelled("kv", "classed", 1, 0xC1, 3);
+  EXPECT_TRUE(f.rules.HasRecords());
+  EXPECT_EQ(f.keys.size(), 101u);
+  EXPECT_EQ(f.Classed(), 1u);
+  const auto orders = f.rules.OrdersForTest();
+  ASSERT_EQ(orders.size(), 1u);
+  EXPECT_EQ(orders.at(std::make_tuple("kv", 1u, 3u)), (std::vector<std::string>{"classed"}));
+  PoolObjectPage page;
+  const auto listed = ListAll(f.rules, 1000, &page);
+  ASSERT_EQ(listed.size(), 1u);
+  EXPECT_EQ(listed.front().label, 0xC1u);
+  // A read, a move and a drop of a key without a class leave the counters as they are.
+  f.Access("plain0", /*read=*/true, 10);
+  f.Move("plain1", 4, TierType::SSD, /*promotion=*/false, 10);
+  f.Drop("plain2");
+  const std::string state = f.rules.StateJson();
+  EXPECT_EQ(ClassNumber(state, "kv", "1", {"reads"}), 0) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "1", {"demoted"}), 0) << state;
+  EXPECT_EQ(ClassNumber(state, "kv", "1", {"dropped"}), 0) << state;
+  // A class that comes later, with a put of the same name, gets its record then.
+  f.Store("kv", "plain3", 1, 3);
+  EXPECT_EQ(f.Classed(), 2u);
+  // A record goes with its key: by a drop, by a put of the name without a class, by a clear.
+  f.Drop("classed");
+  f.StorePlain("plain3", 3);
+  EXPECT_EQ(f.Classed(), 0u);
+  EXPECT_FALSE(f.rules.HasRecords());
+  f.Store("kv", "again", 1, 3);
+  EXPECT_TRUE(f.rules.HasRecords());
+  f.Clear();
+  EXPECT_FALSE(f.rules.HasRecords());
+  EXPECT_TRUE(f.rules.OrdersForTest().empty());
+}
+
+// The pool may hold a key on two media and read it from either (a prefetched copy, a copy a
+// promotion left behind).  When it changes which one it reads from, the key is in the class's
+// order and live count of that medium, and nothing is counted as moved.
+TEST(PoolRules, ARepointedKeyIsCountedAndOfferedOnTheMediumItIsReadFrom) {
+  Fixture f;
+  ASSERT_TRUE(f.rules.SetTableJson("state", R"({"rules": {"1": {"weight": 10}}})"));
+  f.Store("state", "k", 1, /*backend=*/3, TierType::DRAM, 4096);
+  f.now += 20 * kSecond;
+  f.Repoint("k", 4, TierType::SSD);
+  EXPECT_EQ(f.rules.OrdersForTest().count(std::make_tuple("state", 1u, 3u)), 0u);
+  EXPECT_EQ(f.rules.OrdersForTest().at(std::make_tuple("state", 1u, 4u)),
+            (std::vector<std::string>{"k"}));
+  std::string state = f.rules.StateJson();
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "DRAM", "keys"}), 0) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "bytes"}), 4096) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"demoted"}), 0) << "a repoint is not a move";
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"promoted"}), 0) << state;
+  std::vector<EvictionOffer> offers = {{"old", 10, 100000}};
+  f.rules.ApplyWeights(3, /*complete=*/false, &offers);
+  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"old"}));
+  offers = {{"old", 10, 100000}};
+  f.rules.ApplyWeights(4, /*complete=*/false, &offers);
+  EXPECT_EQ(Keys(offers), (std::vector<std::string>{"k", "old"}));
+  // To where it is already: nothing changes.
+  f.Repoint("k", 4, TierType::SSD);
+  state = f.rules.StateJson();
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
+}
+
+// A read that finds the key on a transition's target before the transition has finished
+// repoints it there; the transition is still counted as a move when it finishes, once, with
+// the bytes the target holds.
+TEST(PoolRules, AMoveToWhereAReadAlreadyRepointedTheKeyIsStillCounted) {
+  Fixture f;
+  f.Store("state", "k", 1, /*backend=*/3, TierType::DRAM, 4096);
+  f.Repoint("k", 4, TierType::SSD);
+  f.Move("k", 4, TierType::SSD, /*promotion=*/false, 8192);
+  const std::string state = f.rules.StateJson();
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"demoted"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"demoted_bytes"}), 8192) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "keys"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "SSD", "bytes"}), 8192) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "DRAM", "keys"}), 0) << state;
+  EXPECT_EQ(f.rules.OrdersForTest().size(), 1u);
 }
 
 TEST(PoolRules, InactiveUntilATableOrAPutNamesAPool) {
-  PoolRules rules;
-  EXPECT_FALSE(rules.Active());
-  EXPECT_FALSE(rules.Weighted());
-  ASSERT_TRUE(rules.SetTableJson("p", R"({"rules": {"1": {"weight": 4}}})"));
-  EXPECT_TRUE(rules.Active());
-  EXPECT_TRUE(rules.Weighted());
-  ASSERT_TRUE(rules.SetTableJson("p", "{}"));
-  EXPECT_FALSE(rules.Weighted()) << "the replaced table had the only weight";
+  Fixture f;
+  EXPECT_FALSE(f.rules.Active());
+  EXPECT_FALSE(f.rules.Weighted());
+  ASSERT_TRUE(f.rules.SetTableJson("p", R"({"rules": {"1": {"weight": 4}}})"));
+  EXPECT_TRUE(f.rules.Active());
+  EXPECT_TRUE(f.rules.Weighted());
+  ASSERT_TRUE(f.rules.SetTableJson("p", "{}"));
+  EXPECT_FALSE(f.rules.Weighted()) << "the replaced table had the only weight";
 
-  PoolRules by_put;
-  EXPECT_EQ(by_put.Retag("p", {"not-stored"}, {1}), 0u);
-  EXPECT_FALSE(by_put.Active()) << "a re-tag that matches nothing names no pool";
-  EXPECT_FALSE(by_put.OnPut("", 1, 10).cls) << "an empty pool is no class";
-  EXPECT_FALSE(by_put.Active());
-  EXPECT_TRUE(by_put.OnPut("p", 1, 10).cls);
-  EXPECT_TRUE(by_put.Active());
+  Fixture by_put;
+  EXPECT_EQ(by_put.rules.Retag("p", {"not-stored"}, {1}), 0u);
+  EXPECT_FALSE(by_put.rules.Active()) << "a re-tag that matches nothing names no pool";
+  EXPECT_FALSE(by_put.Put("", 1, 10).cls) << "an empty pool is no class";
+  EXPECT_FALSE(by_put.rules.Active());
+  EXPECT_TRUE(by_put.Put("p", 1, 10).cls);
+  EXPECT_TRUE(by_put.rules.Active());
 }
 
 TEST(PoolRules, PutDecisionFollowsTheTableInForce) {
   Fixture f;
   ASSERT_TRUE(f.rules.SetTableJson(
       "state", R"({"rules": {"7": {"admit": false}, "8": {"demote": false}}})"));
-  EXPECT_FALSE(f.rules.OnPut("state", 7, 64).admit);
-  EXPECT_FALSE(f.rules.OnPut("state", 7, 64).admit) << "a retry carries its class again";
-  EXPECT_TRUE(f.rules.OnPut("state", 1, 64).admit);
-  EXPECT_FALSE(f.rules.OnPut("state", 1, 64).entry_tier_only);
-  EXPECT_TRUE(f.rules.OnPut("state", 8, 64).entry_tier_only) << "demote: false keeps to one tier";
+  EXPECT_FALSE(f.Put("state", 7, 64).admit);
+  EXPECT_FALSE(f.Put("state", 7, 64).admit) << "a retry carries its class again";
+  EXPECT_TRUE(f.Put("state", 1, 64).admit);
+  EXPECT_FALSE(f.Put("state", 1, 64).entry_tier_only);
+  EXPECT_TRUE(f.Put("state", 8, 64).entry_tier_only) << "demote: false keeps to one tier";
   // Replaced while running: the same class is admitted from the next put on.
   ASSERT_TRUE(f.rules.SetTableJson("state", "{}"));
-  EXPECT_TRUE(f.rules.OnPut("state", 7, 64).admit);
+  EXPECT_TRUE(f.Put("state", 7, 64).admit);
   const std::string state = f.rules.StateJson();
   EXPECT_EQ(ClassNumber(state, "state", "7", {"declared"}), 3) << state;
   EXPECT_EQ(ClassNumber(state, "state", "7", {"declined"}), 2) << state;
@@ -239,13 +414,13 @@ TEST(PoolRules, MoveDecisionDropsInsteadOfDemoting) {
   f.Store("state", "never-down", 1);
   f.Store("state", "down-while-fresh", 2);
   f.Store("state", "plain", 3);
-  EXPECT_FALSE(f.rules.ShouldDemote("never-down"));
-  EXPECT_TRUE(f.rules.ShouldDemote("down-while-fresh"));
-  EXPECT_TRUE(f.rules.ShouldDemote("plain"));
+  EXPECT_FALSE(f.ShouldDemote("never-down"));
+  EXPECT_TRUE(f.ShouldDemote("down-while-fresh"));
+  EXPECT_TRUE(f.ShouldDemote("plain"));
   f.now += 31 * kSecond;
-  EXPECT_FALSE(f.rules.ShouldDemote("down-while-fresh")) << "idle past retain_s";
-  f.rules.OnAccess("down-while-fresh", /*read=*/true);
-  EXPECT_TRUE(f.rules.ShouldDemote("down-while-fresh")) << "a use restarts the clock";
+  EXPECT_FALSE(f.ShouldDemote("down-while-fresh")) << "idle past retain_s";
+  f.Access("down-while-fresh", /*read=*/true);
+  EXPECT_TRUE(f.ShouldDemote("down-while-fresh")) << "a use restarts the clock";
 }
 
 TEST(PoolRules, GetDecisionOverridesTheTierOnlyWhereARuleSaysSo) {
@@ -255,9 +430,9 @@ TEST(PoolRules, GetDecisionOverridesTheTierOnlyWhereARuleSaysSo) {
   f.Store("state", "a", 1);
   f.Store("state", "b", 2);
   f.Store("state", "c", 3);
-  EXPECT_EQ(f.rules.Promote("a"), PoolRulePromote::kNever);
-  EXPECT_EQ(f.rules.Promote("b"), PoolRulePromote::kOnRead);
-  EXPECT_EQ(f.rules.Promote("c"), PoolRulePromote::kTier);
+  EXPECT_EQ(f.Promote("a"), PoolRulePromote::kNever);
+  EXPECT_EQ(f.Promote("b"), PoolRulePromote::kOnRead);
+  EXPECT_EQ(f.Promote("c"), PoolRulePromote::kTier);
 }
 
 TEST(PoolRules, EvictionOrderIsIdleTimeTimesWeight) {
@@ -312,10 +487,10 @@ TEST(PoolRules, CountersFollowAKeyThroughItsLife) {
   Fixture f;
   f.Store("state", "k", 9, /*backend=*/0, TierType::DRAM, 4096);
   f.now += 3 * kSecond;
-  f.rules.OnAccess("k", /*read=*/true);  // idle 3 s: bucket 2 (2-4 s)
+  f.Access("k", /*read=*/true);  // idle 3 s: bucket 2 (2-4 s)
   f.now += 100 * kSecond;
-  f.rules.OnAccess("k", /*read=*/false);  // idle 100 s: bucket 7 (64-128 s)
-  f.rules.OnMoved("k", 1, TierType::SSD, /*promotion=*/false, 4096);
+  f.Access("k", /*read=*/false);  // idle 100 s: bucket 7 (64-128 s)
+  f.Move("k", 1, TierType::SSD, /*promotion=*/false, 4096);
   std::string state = f.rules.StateJson();
   const auto number = [&state](const std::vector<std::string>& field) {
     return ClassNumber(state, "state", "9", field);
@@ -332,7 +507,7 @@ TEST(PoolRules, CountersFollowAKeyThroughItsLife) {
   EXPECT_EQ(number({"live", "DRAM", "keys"}), 0);
 
   f.now += 17 * kSecond;
-  f.rules.OnDropped("k");
+  f.Drop("k");
   state = f.rules.StateJson();
   EXPECT_EQ(number({"dropped"}), 1) << state;
   EXPECT_EQ(number({"dropped_unread"}), 0);
@@ -350,9 +525,9 @@ TEST(PoolRules, APutOverALostObjectReplacesItsRecord) {
   std::string state = f.rules.StateJson();
   EXPECT_EQ(ClassNumber(state, "state", "1", {"live", "DRAM", "keys"}), 0) << state;
   EXPECT_EQ(ClassNumber(state, "state", "2", {"live", "SSD", "bytes"}), 8192) << state;
-  EXPECT_DOUBLE_EQ(f.rules.Weight("k"), 1.0);
+  EXPECT_DOUBLE_EQ(f.Weight("k"), 1.0);
   // ...and once more, by a put that names no class: nothing is left of it.
-  f.rules.OnStored("k", PoolRules::ClassId{}, 0, TierType::DRAM, 4096);
+  f.StorePlain("k", 0, TierType::DRAM, 4096);
   state = f.rules.StateJson();
   EXPECT_EQ(ClassNumber(state, "state", "2", {"live", "SSD", "keys"}), 0) << state;
   EXPECT_EQ(f.rules.Retag("state", {"k"}, {1}), 0u);
@@ -362,9 +537,9 @@ TEST(PoolRules, ADroppedKeyThatIsPutAgainIsCountedAsLost) {
   Fixture f;
   f.Store("state", "k", 9);
   f.now += 5 * kSecond;
-  f.rules.OnAccess("k", /*read=*/true);
+  f.Access("k", /*read=*/true);
   f.now += 40 * kSecond;
-  f.rules.OnDropped("k");
+  f.Drop("k");
   f.now += 60 * kSecond;
   f.Store("state", "k", 9);      // back 100 s after its last use: bucket 7 (64-128 s)
   f.Store("state", "k", 9);      // an overwrite of a stored key is not a loss
@@ -379,14 +554,14 @@ TEST(PoolRules, ADroppedKeyThatIsPutAgainIsCountedAsLost) {
 TEST(PoolRules, AReadCountsForTheTierThatHeldTheKey) {
   Fixture f;
   f.Store("state", "k", 9, /*backend=*/1, TierType::SSD);
-  f.rules.OnAccess("k", /*read=*/true, /*bytes=*/70);
+  f.Access("k", /*read=*/true, /*bytes=*/70);
   // Promoted for a read: that read was only possible because the SSD held the key.
-  f.rules.OnMoved("k", 0, TierType::DRAM, /*promotion=*/true, 100);
-  f.rules.OnAccess("k", /*read=*/true, /*bytes=*/100);
-  f.rules.OnAccess("k", /*read=*/true, /*bytes=*/30);
-  f.rules.OnAccess("k", /*read=*/false);  // a touch reads nothing back
+  f.Move("k", 0, TierType::DRAM, /*promotion=*/true, 100);
+  f.Access("k", /*read=*/true, /*bytes=*/100);
+  f.Access("k", /*read=*/true, /*bytes=*/30);
+  f.Access("k", /*read=*/false);  // a touch reads nothing back
   // A put that was admitted and found no room: counted in the class it named.
-  f.rules.OnRefused(f.rules.OnPut("state", 9, 300).cls, 300);
+  f.Refuse(f.Put("state", 9, 300).cls, 300);
   const std::string state = f.rules.StateJson();
   EXPECT_EQ(ClassNumber(state, "state", "9", {"reads_by_tier", "SSD"}), 2) << state;
   EXPECT_EQ(ClassNumber(state, "state", "9", {"reads_by_tier", "DRAM"}), 1) << state;
@@ -426,7 +601,8 @@ TEST(PoolRules, AStoredKeyCanChangeClassAndKeepsItsRecency) {
 }
 
 TEST(PoolRules, AFileIsTakenWholeOrNotAtAll) {
-  PoolRules rules;
+  Fixture f;
+  PoolRules& rules = f.rules;
   std::string error;
   EXPECT_FALSE(rules.LoadJson(
       R"({"pools": {"good": {"default": {"weight": 2}}, "bad": {"default": {"weight": -1}}}})",
@@ -453,7 +629,7 @@ TEST(PoolRules, AListingGivesEveryStoredObjectWithItsLabelClassTierAndAges) {
   EXPECT_EQ(f.rules.Retag("state", {"pending"}, {1}, {0xD4}), 0u);
   f.Store("kv", "unnamed", 10);
   f.now += 2 * kSecond;
-  f.rules.OnAccess("a", /*read=*/true, 4096);
+  f.Access("a", /*read=*/true, 4096);
   f.now += 3 * kSecond;
 
   PoolObjectPage page;
@@ -483,8 +659,8 @@ TEST(PoolRules, AListingGivesEveryStoredObjectWithItsLabelClassTierAndAges) {
   // A class given again without labels keeps the label; with one, it is replaced. A move shows.
   ASSERT_EQ(f.rules.Retag("kv", {"a"}, {20}), 1u);
   ASSERT_EQ(f.rules.Retag("kv", {"b"}, {20}, {0xBB}), 1u);
-  f.rules.OnMoved("a", 1, TierType::SSD, /*promotion=*/false, 4096);
-  f.rules.OnDropped("s");
+  f.Move("a", 1, TierType::SSD, /*promotion=*/false, 4096);
+  f.Drop("s");
   by_label.clear();
   for (const auto& record : ListAll(f.rules, 100, &page)) by_label[record.label] = record;
   ASSERT_EQ(by_label.size(), 3u);
@@ -574,7 +750,7 @@ TEST(PoolRules, AListingDoesNotNameAPoolPastThe255th) {
 }
 
 TEST(PoolRules, AListingRunsWhilePutsReadsAndDropsGoOn) {
-  PoolRules rules;
+  Fixture f;
   const size_t count = 20000;
   std::vector<std::string> keys;
   std::vector<uint64_t> labels;
@@ -582,10 +758,8 @@ TEST(PoolRules, AListingRunsWhilePutsReadsAndDropsGoOn) {
     keys.push_back("key-" + std::to_string(i));
     labels.push_back(i + 1);
   }
-  const auto store = [&rules](const std::string& key, uint64_t label) {
-    auto cls = rules.OnPut("kv", 0, 64).cls;
-    cls.label = label;
-    rules.OnStored(key, cls, 0, TierType::DRAM, 64);
+  const auto store = [&f](const std::string& key, uint64_t label) {
+    f.StoreLabelled("kv", key, 0, label, 0, TierType::DRAM, 64);
   };
   for (size_t i = 0; i < count; ++i) store(keys[i], labels[i]);
   std::atomic<bool> stop{false};
@@ -593,15 +767,15 @@ TEST(PoolRules, AListingRunsWhilePutsReadsAndDropsGoOn) {
     for (size_t round = 0; !stop.load(); ++round) {
       const size_t at = count / 2 + round % (count / 2);
       const std::string& key = keys[at];
-      rules.OnDropped(key);
+      f.Drop(key);
       store(key, labels[at]);
-      rules.OnAccess(keys[round % (count / 2)], /*read=*/true, 64);
+      f.Access(keys[round % (count / 2)], /*read=*/true, 64);
     }
   });
   for (int listing = 0; listing < 20; ++listing) {
     PoolObjectPage page;
     std::map<uint64_t, int> seen;
-    for (const auto& record : ListAll(rules, 4096, &page, nullptr, 20000)) ++seen[record.label];
+    for (const auto& record : ListAll(f.rules, 4096, &page, nullptr, 20000)) ++seen[record.label];
     for (size_t i = 0; i < count / 2; ++i) {
       ASSERT_EQ(seen[i + 1], 1) << "an object that stayed is in every listing once";
     }
@@ -616,9 +790,9 @@ TEST(PoolRules, ClearForgetsKeysButKeepsTables) {
   Fixture f;
   ASSERT_TRUE(f.rules.SetTableJson("state", R"({"rules": {"1": {"admit": false}}})"));
   f.Store("state", "k", 2);
-  f.rules.ClearKeys();
+  f.Clear();
   EXPECT_EQ(f.rules.Retag("state", {"k"}, {2}), 0u);
-  EXPECT_FALSE(f.rules.OnPut("state", 1, 1).admit) << "the table survived the clear";
+  EXPECT_FALSE(f.Put("state", 1, 1).admit) << "the table survived the clear";
 }
 
 // The keys of a weighted class a pass is offered at the least: as many as its window has, and
@@ -632,7 +806,7 @@ TEST(PoolRules, AKeyThatChangesMediumIsOfferedWhereItIs) {
   f.Store("state", "moved", 1, /*backend=*/3);
   f.Store("state", "stays", 1, /*backend=*/3);
   f.now += 20 * kSecond;
-  f.rules.OnMoved("moved", 4, TierType::SSD, /*promotion=*/false, 100);
+  f.Move("moved", 4, TierType::SSD, /*promotion=*/false, 100);
   std::vector<EvictionOffer> offers = {{"old", 10, 100000}};
   f.rules.ApplyWeights(3, /*complete=*/false, &offers);
   EXPECT_EQ(Keys(offers), (std::vector<std::string>{"stays", "old"}))
@@ -646,14 +820,14 @@ TEST(PoolRules, AKeyThatChangesMediumIsOfferedWhereItIs) {
   f.rules.ApplyWeights(4, /*complete=*/false, &offers);
   EXPECT_EQ(Keys(offers), (std::vector<std::string>{"moved", "old"}));
   // Back up, read there, dropped: it leaves the orders with nothing behind.
-  f.rules.OnMoved("moved", 3, TierType::DRAM, /*promotion=*/true, 100);
-  f.rules.OnAccess("moved", /*read=*/true, 100, TierType::DRAM);
+  f.Move("moved", 3, TierType::DRAM, /*promotion=*/true, 100);
+  f.Access("moved", /*read=*/true, 100, TierType::DRAM);
   f.now += 20 * kSecond;
   offers = {{"old", 10, 100000}};
   f.rules.ApplyWeights(3, /*complete=*/false, &offers);
   EXPECT_EQ(Keys(offers), (std::vector<std::string>{"stays", "moved", "old"}));
-  f.rules.OnDropped("moved");
-  f.rules.OnDropped("stays");
+  f.Drop("moved");
+  f.Drop("stays");
   offers = {{"old", 10, 100000}};
   f.rules.ApplyWeights(3, /*complete=*/false, &offers);
   EXPECT_EQ(Keys(offers), (std::vector<std::string>{"old"}));
@@ -661,8 +835,8 @@ TEST(PoolRules, AKeyThatChangesMediumIsOfferedWhereItIs) {
 }
 
 // The orders a weighted eviction pass reads (one for each class and medium), against a model that
-// knows nothing of how they are kept.  Whatever stores, reads, changes of class, moves, drops,
-// clears and new tables came before:
+// knows nothing of how they are kept.  Whatever stores, reads, changes of class, moves,
+// repoints, drops, clears and new tables came before:
 //   - every order holds exactly the stored keys of its class on its medium, the least recently
 //     used first, and no order is empty;
 //   - the class's live counts say as many keys for each tier;
@@ -753,15 +927,18 @@ TEST(PoolRules, EveryOrderHoldsItsClassAndMediumsKeysByLastUse) {
     auto at = stored.find(key);
     const size_t what = pick(100000);
     if (what < 2) {  // clear
-      f.rules.ClearKeys();
+      f.Clear();
       stored.clear();
     } else if (what < 20) {  // a new table
       ASSERT_TRUE(f.rules.SetTableJson(pool, tables[pick(tables.size())]));
+    } else if (what < 2000) {  // store without a class: the key has no place in any order
+      f.StorePlain(key, medium.backend, medium.tier);
+      if (at != stored.end()) stored.erase(at);
     } else if (what < 30000) {  // store, again if it is stored
       f.Store(pool, key, tag, medium.backend, medium.tier);
       stored[key] = Stored{pool, tag, medium.backend, ++used};
     } else if (what < 55000) {  // access: a read or a touch
-      f.rules.OnAccess(key, /*read=*/what < 50000, 100, medium.tier);
+      f.Access(key, /*read=*/what < 50000, 100, medium.tier);
       if (at != stored.end()) at->second.used = ++used;
     } else if (what < 70000) {  // change class: the place by last use is kept
       // Only a key that is stored changes class: the class of any other comes with its put.
@@ -771,10 +948,14 @@ TEST(PoolRules, EveryOrderHoldsItsClassAndMediumsKeysByLastUse) {
         at->second.tag = tag;
       }
     } else if (what < 90000) {  // change medium: the place by last use is kept
-      f.rules.OnMoved(key, medium.backend, medium.tier, medium.tier == TierType::DRAM, 100);
+      if (what < 82000) {       // by a transition
+        f.Move(key, medium.backend, medium.tier, medium.tier == TierType::DRAM, 100);
+      } else {  // by the pool reading another of its copies from now on
+        f.Repoint(key, medium.backend, medium.tier);
+      }
       if (at != stored.end()) at->second.backend = medium.backend;
     } else {  // drop
-      f.rules.OnDropped(key);
+      f.Drop(key);
       if (at != stored.end()) stored.erase(at);
     }
     if (what < 20 || operation % check_every == 0) {
@@ -808,8 +989,8 @@ TEST(PoolRules, AKeyThatChangesMediumLandsWhereItsLastUsePutsIt) {
     order.push_back("new" + std::to_string(i));
   }
   f.now += 10 * kSecond;
-  f.rules.OnMoved("moved", 3, TierType::DRAM, /*promotion=*/false, 100);
-  for (int i = 0; i < 64; ++i) f.rules.OnDropped("old" + std::to_string(i));
+  f.Move("moved", 3, TierType::DRAM, /*promotion=*/false, 100);
+  for (int i = 0; i < 64; ++i) f.Drop("old" + std::to_string(i));
   EXPECT_EQ(f.rules.OrdersForTest()[std::make_tuple("state", 1u, 3u)], order);
   // The window ends at a key idle 600 s.  The old keys score 210 s x 4 = 840 s, above it; the
   // key that moved scores 110 s x 4 = 440 s, below it.
@@ -821,7 +1002,7 @@ TEST(PoolRules, AKeyThatChangesMediumLandsWhereItsLastUsePutsIt) {
   EXPECT_EQ(Keys(offers), expected);
   // With fewer old keys left than a pass may take, it takes those and stops at the key that
   // moved: that one and every key after it score below the window's end.
-  for (int i = 64; i < 160; ++i) f.rules.OnDropped("old" + std::to_string(i));
+  for (int i = 64; i < 160; ++i) f.Drop("old" + std::to_string(i));
   offers = {{"window", 10, 600000}};
   const uint64_t before = f.rules.KeysWeighedForTest();
   f.rules.ApplyWeights(3, /*complete=*/false, &offers);
@@ -855,7 +1036,7 @@ TEST(PoolRules, AClearEmptiesTheOrdersOfEveryMedium) {
   ASSERT_TRUE(f.rules.SetTableJson("state", R"({"rules": {"1": {"weight": 10}}})"));
   f.Store("state", "a", 1, /*backend=*/3);
   f.Store("state", "b", 1, /*backend=*/4, TierType::SSD);
-  f.rules.ClearKeys();
+  f.Clear();
   EXPECT_TRUE(f.rules.OrdersForTest().empty());
   // The same names again, each on the other medium: nothing of where they were is left.
   f.Store("state", "a", 1, /*backend=*/4, TierType::SSD);
@@ -882,7 +1063,7 @@ TEST(PoolRules, AWeightTakenAwayAndGivenBackFindsTheKeysWhereTheyAreNow) {
   std::vector<EvictionOffer> offers = {{"old", 10, 100000}};
   f.rules.ApplyWeights(3, /*complete=*/false, &offers);
   EXPECT_EQ(Keys(offers), (std::vector<std::string>{"old"})) << "weight 1 adds no candidate";
-  f.rules.OnMoved("down", 4, TierType::SSD, /*promotion=*/false, 100);
+  f.Move("down", 4, TierType::SSD, /*promotion=*/false, 100);
   f.Store("state", "fresh", 1, /*backend=*/3);
   f.now += 20 * kSecond;
   ASSERT_TRUE(f.rules.SetTableJson("state", weighted));

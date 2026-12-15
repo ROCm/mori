@@ -184,7 +184,9 @@ class PeerPool {
   }
 
   // Per-pool management rules and the per-class counters behind them; see
-  // pool_rules.h.  Safe to call from any thread while the pool runs.
+  // pool_rules.h.  They work on this pool's key table under this pool's lock:
+  // the calls a caller makes through here (tables, re-tag, state, listing) are
+  // safe from any thread while the pool runs.
   PoolRules& Rules() { return rules_; }
   const PoolRules& Rules() const { return rules_; }
 
@@ -274,6 +276,11 @@ class PeerPool {
   }
   // Test seam: one synchronous pass.  Returns keys dropped or queued.
   size_t RunLocalEvictionOnceForTest() { return LocalEvictionPass(); }
+  // Test seam: no transition is queued or running.
+  bool TransitionsIdleForTest() {
+    std::lock_guard<std::mutex> lock(transition_mutex_);
+    return queued_transition_keys_.empty();
+  }
   // UMBP_EVICT_DEMOTION_RETRY_MS override; set it before queueing work.
   void SetEvictDemotionRetryBudgetForTest(std::chrono::milliseconds budget) {
     evict_demotion_retry_budget_ = budget;
@@ -407,6 +414,18 @@ class PeerPool {
   // Re-points the placement at a surviving copy (or forgets the key); drops
   // run unlocked, so it re-checks the backends.
   void RepairAfterDropLocked(const std::string& key);
+  // The one place a stored key's medium changes outside a store or a
+  // transition: the key's class record, if it has one, follows it there.
+  void RepointLocked(PoolPlacedKey* placed, uint32_t backend_id);
+  // The key's entry, made if it has none, pointing at `backend_id`.  `at` is
+  // where a lookup the caller already made found the key, or end().
+  PoolPlacements::iterator PlaceLocked(PoolPlacements::iterator at, const std::string& key,
+                                       uint32_t backend_id);
+  PoolPlacements::iterator PlaceLocked(const std::string& key, uint32_t backend_id);
+  // The key is stored no more: its class record is closed as dropped and its
+  // entry leaves the table.
+  void ForgetLocked(PoolPlacements::iterator placement);
+  TierType TierOfLocked(uint32_t backend_id) const;
   // Queues at most `max_count` offload candidates for one tier, oldest first,
   // and reports how many it queued. Bounded on purpose: a peer can hold
   // millions of placements, so neither the scan nor the queue may be
@@ -423,7 +442,6 @@ class PeerPool {
 
   BackendRegistry* backends_;
   std::unique_ptr<PoolPolicy> policy_;
-  PoolRules rules_;
   TransferEngine* transfer_engine_;
   std::shared_ptr<const LogicalTierGraph> tier_graph_;
   TierTransitionExecutor transition_executor_;
@@ -443,9 +461,15 @@ class PeerPool {
   // it; later policies can shard the protected state by key without changing
   // the public interface.
   mutable std::mutex operation_mutex_;
-  // Every use is a point lookup, insert or erase. Keeping this unordered avoids
-  // string comparisons in BatchResolve's publish critical section.
-  std::unordered_map<std::string, uint32_t> placements_;
+  // The pool's key table: one entry per stored key, with the medium that holds
+  // it and, for a key stored with a class, its pool-rules record (see
+  // pool_rules.h).  Every use by the pool is a point lookup, insert or erase.
+  // Keeping this unordered avoids string comparisons in BatchResolve's publish
+  // critical section.
+  PoolPlacements placements_;
+  // Work on placements_ under operation_mutex_; they keep no key table and no
+  // lock of their own.
+  PoolRules rules_;
   // A migration may install its target while an independent read lease delays
   // source deletion. Eviction retries must drain only that source, never fan
   // out and delete the durable target.
