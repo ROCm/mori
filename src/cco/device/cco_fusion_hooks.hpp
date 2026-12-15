@@ -251,7 +251,7 @@ __device__ __attribute__((always_inline)) inline void FusionArPost(
     // for an earlier chunk is already running, since the walk dispatches chunk
     // c's tiles before c+1's, and the wait comes before the submit lock.
     uint32_t cur = __hip_atomic_fetch_add(posted, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    while (cur % static_cast<uint32_t>(chunks) != static_cast<uint32_t>(chunk)) {
+    while (cur != static_cast<uint32_t>(chunk)) {
       __builtin_amdgcn_s_sleep(1);
       cur = __hip_atomic_fetch_add(posted, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
@@ -278,8 +278,12 @@ __device__ __attribute__((always_inline)) inline void FusionArPost(
   } else {
     FusionPutChunk<false>(sdma, win, dest, a, b, chunk, dest % queues);
   }
-  if (pipeGroupChunks > 0)
-    __hip_atomic_fetch_add(posted, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+  if (pipeGroupChunks > 0) {
+    // Count the post. d's last chunk puts the count back to zero instead, so
+    // the next call's chunk 0 finds its turn at zero.
+    const uint32_t step = chunk + 1 == chunks ? 1u - static_cast<uint32_t>(chunks) : 1u;
+    __hip_atomic_fetch_add(posted, step, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+  }
   if (chunks > 1) __hip_atomic_store(lock, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 }  // namespace
@@ -313,10 +317,11 @@ __device__ __attribute__((always_inline)) inline void FusionArPost(
 //                    publishes the C stores to the copy engine).
 //   pipeGroupChunks  > 0 is gemm_ar's pipe_groups: d's chunks are posted in
 //                    chunk order (the elected block waits until d's posted
-//                    count, at postedOff, is at its chunk mod chunks), the last
-//                    chunk of every group of pipeGroupChunks carries a remote
-//                    signal, which the pipelined reduce waits on, and each post
-//                    counts itself (release). The queue is FIFO, so the signal
+//                    count, at postedOff, is at its chunk), the last chunk of
+//                    every group of pipeGroupChunks carries a remote signal,
+//                    which the pipelined reduce waits on, and each post counts
+//                    itself (release), d's last chunk back to zero, so every
+//                    call starts from zero. The queue is FIFO, so the signal
 //                    also means every earlier chunk of d has landed. It needs a
 //                    chunk-major walk, so whole-tile slices.
 //   compactSkip      the compact recv layout's slot stride: a peer keeps no
