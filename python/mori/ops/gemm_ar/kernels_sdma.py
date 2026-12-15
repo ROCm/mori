@@ -89,6 +89,7 @@ import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
 
 from flydsl._mlir import ir
+from flydsl._mlir.dialects import scf
 
 from ._compat import (
     CM_CACHED,
@@ -102,6 +103,7 @@ from ._compat import (
     i32_type,
     local_load_u32,
     local_store_u32,
+    signal_load_u32,
     signal_ptr,
     signal_store_u32,
     wave_uniform_i64,
@@ -210,6 +212,30 @@ def _wave_amax(value, lane):
 #: parallel (cco's ccoSdmaThreadIndependent shape). 64 is the wave size; only the
 #: first `world_size` lanes do anything.
 PUSH_THREADS = 64
+
+
+def _spin_reach(rsrc, flag):
+    """Block until the u32 at ``rsrc`` has reached ``flag``.
+
+    For the pipe's signal totals, which run on: compared as
+    ``(int32)(cur - flag) < 0``, so it holds across the wrap at 2^32, where a
+    plain unsigned ``cur < flag`` passes at once while ``flag`` has wrapped and
+    ``cur`` has not, or waits for good once ``cur`` has wrapped past it.
+    ``>=`` rather than ``==`` so an increment can never be missed.
+    """
+    i32 = i32_type()
+    first = signal_load_u32(rsrc)
+    first_v = first.ir_value() if hasattr(first, "ir_value") else first
+    loop = scf.WhileOp([i32], [first_v])
+    cond = ir.Block.create_at_start(loop.before, [i32])
+    body = ir.Block.create_at_start(loop.after, [i32])
+    with ir.InsertionPoint(cond):
+        cur = fx.Int32(cond.arguments[0])
+        should_wait = (cur - fx.Int32(flag)) < fx.Int32(0)
+        scf.ConditionOp(should_wait.ir_value(), [cond.arguments[0]])
+    with ir.InsertionPoint(body):
+        nxt = signal_load_u32(rsrc)
+        scf.YieldOp([nxt.ir_value() if hasattr(nxt, "ir_value") else nxt])
 
 
 def build_sdma_phases(
@@ -1193,7 +1219,9 @@ def build_sdma_phases(
     # idle gap, no drain kernel and no barrier between the legs. The running signal
     # totals are kept in ``consumed[src]`` (row 1 of the ``start`` array, which the
     # push kernels leave alone) and advanced by the block that completes the last
-    # group. The end barrier (quiet, fence, flags) follows as its own kernel.
+    # group. Both run on, since the copy engine writes the signal, so the wait
+    # compares them as a signed difference (``_spin_reach``); the group tickets go
+    # back to zero. The end barrier (quiet, fence, flags) follows as its own kernel.
     if pipe_groups:
         pg_packs = part // pipe_groups
         pg_bytes = pg_packs * PACK_BYTES
@@ -1244,7 +1272,7 @@ def build_sdma_phases(
                 if tid == fx.Int32(0):
                     for j in range_constexpr(ws - 1):
                         want = fx.Int32(local_load_u32(cons_ptrs[j])) + fx.Int32(g + 1)
-                        _spin_until(signal_ptr(sig_addrs[j]), want)
+                        _spin_reach(signal_ptr(sig_addrs[j]), want)
                 fgpu.barrier()
                 base = g * pg_packs
                 for pk in range(gtid + base, base + pg_packs, red_blocks * threads):
@@ -1277,7 +1305,10 @@ def build_sdma_phases(
                 if tid == fx.Int32(0):
                     ctr = signal_ptr(ctr_base + fx.Int64(g) * fx.Int64(4))
                     seq = fx.Int32(atomic_add_u32(ctr, 1)) + fx.Int32(1)
-                    if seq % fx.Int32(red_blocks) == fx.Int32(0):
+                    # The group's last block puts its ticket back to zero, so every
+                    # call -- a graph replay too -- starts from zero.
+                    if seq == fx.Int32(red_blocks):
+                        atomic_add_u32(ctr, -red_blocks)
                         for j in range_constexpr(1, ws):
                             dest = (rank + j) % ws
                             lock = signal_ptr(lock_base + fx.Int64(dest) * fx.Int64(4))
