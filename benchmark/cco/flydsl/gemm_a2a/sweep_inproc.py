@@ -26,7 +26,8 @@ launches, so a box spends most of a sweep with its GPUs idle -- which a cluster
 that reclaims idle GPUs reads, correctly, as idle. Here one job builds every
 case on the same communicator, window and dev-comm, interleaves the rounds
 in-process, and times each case with ``bench_gemm_a2a``'s ``stream`` mode
-(launches back to back, an event between each, for at least ``--min-seconds``),
+(launches back to back, an event between each, for about ``--min-seconds``,
+in a batch count every rank agrees on),
 so the GPUs stay busy from the first case to the last.
 
 The window is sized for the largest case and zeroed before each one: the
