@@ -418,8 +418,8 @@ target_link_libraries(umbp_master_metadata_store_self_compile
 target_compile_features(umbp_master_metadata_store_self_compile
                         PRIVATE cxx_std_17)
 
-# test_in_memory_master_metadata_store — Phase 2 behavioral suite for the
-# InMemoryMasterMetadataStore implementation of IMasterMetadataStore (§6a).
+# test_in_memory_master_metadata_store — behavioral suite for the
+# InMemoryMasterMetadataStore implementation of IMasterMetadataStore.
 add_executable(test_in_memory_master_metadata_store
                test_in_memory_master_metadata_store.cpp)
 target_link_libraries(test_in_memory_master_metadata_store
@@ -686,27 +686,6 @@ target_link_libraries(
                                    GTest::gtest_main)
 target_compile_features(test_batch_resolve_codec PRIVATE cxx_std_17)
 add_test(NAME test_batch_resolve_codec COMMAND test_batch_resolve_codec)
-# test_redis_master_metadata_store — Phase 1 targeted tests for the RESP/Redis
-# backend. Built only when the Redis backend is compiled in; the test itself
-# skips at runtime when no RESP store is reachable at UMBP_REDIS_URI.
-if(USE_REDIS_BACKEND)
-  add_executable(test_redis_master_metadata_store
-                 test_redis_master_metadata_store.cpp)
-  target_link_libraries(test_redis_master_metadata_store
-                        PRIVATE umbp_common GTest::gtest_main)
-  target_compile_features(test_redis_master_metadata_store PRIVATE cxx_std_17)
-  add_test(NAME test_redis_master_metadata_store COMMAND test_redis_master_metadata_store)
-
-  # test_sharded_read — pure unit tests for the block-read fan-out
-  # (redis/sharded_read.h) against a fake IRespClient. No live store needed, so
-  # it always runs (unlike test_redis_master_metadata_store, which skips without
-  # a reachable backend).
-  add_executable(test_sharded_read test_sharded_read.cpp)
-  target_link_libraries(test_sharded_read PRIVATE umbp_common GTest::gtest_main)
-  target_compile_features(test_sharded_read PRIVATE cxx_std_17)
-  add_test(NAME test_sharded_read COMMAND test_sharded_read)
-endif()
-
 # Virtual storage and modeled transfers through the production control plane; no GPU needed.
 add_executable(test_umbp_sim test_sim.cpp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

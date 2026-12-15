@@ -782,7 +782,6 @@ class CMakeBuild(build_ext):
         build_xgmi_netmon = "ON" if _env_flag("BUILD_XGMI_NETMON", "ON") else "OFF"
         build_umbp = "ON" if build_umbp_enabled else "OFF"
         build_umbp_spdk = "ON" if build_umbp_spdk_enabled else "OFF"
-        use_redis_backend = os.environ.get("USE_REDIS_BACKEND", "OFF")
         build_xla_ffi_ops = os.environ.get("BUILD_XLA_FFI_OPS", "OFF")
         build_cco_proxy_enabled = _env_flag("BUILD_CCO_PROXY", "ON")
         build_ops_kiwi_enabled = _env_flag("BUILD_OPS_KIWI", "OFF")
@@ -844,7 +843,6 @@ class CMakeBuild(build_ext):
             f"-DBUILD_NETMON={build_netmon}",
             f"-DBUILD_XGMI_NETMON={build_xgmi_netmon}",
             f"-DBUILD_UMBP={build_umbp}",
-            f"-DUSE_REDIS_BACKEND={use_redis_backend}",
             f"-DUSE_SPDK={build_umbp_spdk}",
             f"-DWITH_MPI={with_mpi}",
             "-DBUILD_TORCH_BOOTSTRAP=OFF",
