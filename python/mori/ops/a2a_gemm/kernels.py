@@ -168,8 +168,8 @@ def _spin_reach(rsrc, target):
     Compared as ``(int32)(cur - target) < 0``, so it holds across the counter's
     wrap at 2^32. The copy engines' signal counters are never reset and
     ``target`` is offset from wherever they stood when last snapshotted, so a
-    plain unsigned ``cur < target`` (``gemm_ar``'s ``_spin_until``) spins forever
-    once ``target`` sits just below 2^32 and the counter has already wrapped.
+    plain unsigned ``cur < target`` spins forever once ``target`` sits just
+    below 2^32 and the counter has already wrapped.
     """
     i32 = i32_type()
     first = signal_load_u32(rsrc)
