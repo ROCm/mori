@@ -393,7 +393,9 @@ def test_waves_chunk_plan_rejects(args, match):
         (8, 6144, 4096, True, (128, 128, 128, 128)),
     ],
 )
-def test_the_tile_rule_takes_128_where_the_link_bounds_the_call(world_size, n, k, link, picks):
+def test_the_tile_rule_takes_128_where_the_link_bounds_the_call(
+    world_size, n, k, link, picks
+):
     assert layout.link_bound(world_size, k) is link
     got = tuple(
         layout.default_block_m(m, n, num_cus=256, world_size=world_size, k=k)
@@ -434,7 +436,16 @@ def test_rotated_order_is_the_kernels_destination_rotated_walk():
 
 @pytest.mark.parametrize(
     "m_tiles, npp, world",
-    [(16, 5, 8), (32, 5, 8), (64, 5, 8), (16, 9, 8), (64, 9, 8), (32, 9, 4), (16, 10, 4), (8, 5, 8)],
+    [
+        (16, 5, 8),
+        (32, 5, 8),
+        (64, 5, 8),
+        (16, 9, 8),
+        (64, 9, 8),
+        (32, 9, 4),
+        (16, 10, 4),
+        (8, 5, 8),
+    ],
 )
 def test_boundary_schedule_leaves_whole_rows_in_the_last_wave(m_tiles, npp, world):
     """A permutation of the kernel's tiles in which the last wave of the XCDs
@@ -475,11 +486,14 @@ def test_boundary_schedule_leaves_whole_rows_in_the_last_wave(m_tiles, npp, worl
 def test_boundary_schedule_is_none_where_it_does_not_apply(m_tiles, npp, world):
     """One wave per XCD, or more moved tiles than the own XCDs' wave can take."""
     assert all(
-        layout.boundary_schedule(m_tiles, npp, world, r, 256) is None for r in range(world)
+        layout.boundary_schedule(m_tiles, npp, world, r, 256) is None
+        for r in range(world)
     )
 
 
-@pytest.mark.parametrize("m_tiles, npp, world", [(16, 5, 8), (32, 9, 4), (64, 9, 8), (128, 9, 4)])
+@pytest.mark.parametrize(
+    "m_tiles, npp, world", [(16, 5, 8), (32, 9, 4), (64, 9, 8), (128, 9, 4)]
+)
 def test_order_chunk_plan_on_the_kernels_order_is_the_wave_plan(m_tiles, npp, world):
     for rank in (0, world - 1):
         order = layout.rotated_order(m_tiles, npp, world, rank)

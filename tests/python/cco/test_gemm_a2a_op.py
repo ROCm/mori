@@ -158,7 +158,9 @@ def test_the_boundary_schedule_lands(cases):
     ranks = cases["correct/fused/ptpc/boundary"]
     bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
     assert not bad, bad
-    assert all(all(r["scheduled"].values()) for r in ranks), [r["scheduled"] for r in ranks]
+    assert all(all(r["scheduled"].values()) for r in ranks), [
+        r["scheduled"] for r in ranks
+    ]
     assert not any(any(r["scheduled"].values()) for r in cases["correct/fused/ptpc"])
 
 

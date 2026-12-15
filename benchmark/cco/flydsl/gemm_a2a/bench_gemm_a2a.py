@@ -415,7 +415,9 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
                 num_cus,
             )
         else:
-            plan = waves_chunk_plan(args.m // args.block_m, args.n // args.block_n, num_cus)
+            plan = waves_chunk_plan(
+                args.m // args.block_m, args.n // args.block_n, num_cus
+            )
         chunks = len(plan)
     cfg = a2a_config(
         world_size=world_size,

@@ -297,7 +297,11 @@ class GemmA2AOp:
             pick = self.schedule
             if pick == "auto":
                 pick = default_schedule(
-                    m_tiles, self.n // DEFAULT_BLOCK_N, self.world_size, self.k, self._num_cus
+                    m_tiles,
+                    self.n // DEFAULT_BLOCK_N,
+                    self.world_size,
+                    self.k,
+                    self._num_cus,
                 )
             self._orders[m] = (
                 boundary_schedule(
@@ -317,7 +321,11 @@ class GemmA2AOp:
         even chunks: an explicit ``chunks``, ``chunk_rule="even"``, or the
         split mode, which pushes after the GEMM and has no chunks to time.
         Under a host-built order the waves are that order's."""
-        if self.mode != "fused" or self.chunks is not None or self.chunk_rule != "waves":
+        if (
+            self.mode != "fused"
+            or self.chunks is not None
+            or self.chunk_rule != "waves"
+        ):
             return ()
         m_tiles = m // self.block_m_for(m)
         order = self.order_for(m)
@@ -408,9 +416,9 @@ class GemmA2AOp:
             codes = torch.tensor(
                 [bm * cfg.n_blocks + bn for bm, bn in order], dtype=torch.int32
             )
-            from_gpu_ptr(self.mem.ptr + cfg.sched_off, (len(order),), torch.int32).copy_(
-                codes
-            )
+            from_gpu_ptr(
+                self.mem.ptr + cfg.sched_off, (len(order),), torch.int32
+            ).copy_(codes)
         gemm = compile_fused_gemm_a2a(
             cfg,
             self.rank,

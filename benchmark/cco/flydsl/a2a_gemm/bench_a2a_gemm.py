@@ -146,6 +146,7 @@ def _median_us(fn, warmup, iters, min_seconds):
     for _ in range(warmup):
         g.replay()
     torch.cuda.synchronize()
+
     # Every rank runs the same number of batches: each call ends in a cross-rank
     # barrier, and a loop stopping on each rank's own clock can stop one batch
     # apart on two ranks and deadlock (gemm_a2a's bench_gemm_a2a._stream_batches).
