@@ -1,4 +1,4 @@
-# Sparse KV refill for SGLang HiSparse
+# Sparse KV refill for HiSparse and engine-owned windows
 
 Design for the shared-index MLA decode path. Reference revisions are SGLang
 [8e172904](https://github.com/sgl-project/sglang/tree/8e172904b7794449f5f18976b3a9ffb46743f99d)
@@ -6,7 +6,82 @@ and MORI e2d0b005. The engine owns Top-K selection, LRU, slot assignment
 and attention's page table. UMBP binds sealed KV ranges to a physical source
 and fills exactly the selected slots. The reference integration runs eagerly.
 
-## One decode step
+## Choosing a refill path
+
+Both entry points use the same backend factory. The engine supplies logical
+selections, owns the destination and orders attention after the read.
+
+* Use `SparseRefill` when the engine already maintains a live host pool.
+  Keys are layer and host row. Keep the host rows valid until release so
+  a failed read can recover from that replica. Existing callers keep their
+  `publish(owner, rows, layers)`, `submit(layer, plan, host, dst)`,
+  `finish(layer)` and `release(owner)` calls.
+* Use `SparseKV` when the store owns the sealed history. A handle identifies
+  one immutable publication. A failed read invalidates the result. Never
+  consume the reserved slots after an exception. Drain or discard each
+  ticket before releasing its handle.
+
+For example, the same two rows can be placed into nonconsecutive slots
+using the DRAM backend and either ownership model.
+
+```python
+import torch
+from mori.umbp_sparse import SparseKV, SparseRefill
+from mori.umbp_sparse.backends import make_tier
+
+host = torch.arange(4).byte()[:, None].expand(-1, 4096).contiguous()
+rows, slots = (3, 0), (1, 2)
+dst = torch.zeros_like(host)
+refill = SparseRefill(make_tier({"backend": "dram"}, "cpu"), 4096)
+try:
+    refill.publish("request", range(4), {7: host})
+    refill.submit(7, (rows, slots), host, dst)
+    refill.finish(7)
+    refill.release("request")
+finally:
+    refill.close()
+
+out = torch.zeros_like(host)
+store = SparseKV("cpu")
+try:
+    handle = store.publish(host)
+    ticket = store.submit(handle, rows, out, slots)
+    store.finish(ticket)
+    store.release(handle)
+finally:
+    store.close()
+assert torch.equal(out, dst)
+assert torch.equal(out[list(slots)], host[list(rows)])
+```
+
+For shared selections, `store.step({consumer: (source, ...)})` declares
+dependencies. Submit one selection with a mapping of source IDs to handles.
+Acquire the sources by consumer ID on the consuming stream. A repeated
+consumer of the same publication may share the read-only result. Different
+layers with identical indices still need their own source handles.
+
+### Fixed windows on ROCm
+
+For HIP graph capture, `store.bind_window(dst, history)` binds a contiguous
+GPU uint8 tensor of shape `[batch, slots, 4096]`. Logical block i maps to
+slot i. Keep live suffix slots outside the sealed range. The binding owns
+its storage independently of the store. The default DRAM implementation
+uses pinned CPU memory and Triton. Unsupported backends raise an error.
+
+1. Call `window.reset(building=True)` before warmup and capture. Capture
+   `window.refill(ids, ordinal)` with stable device tensors. Use one int32
+   ordinal per request, starting at zero. Increment it after each visit.
+2. Drain the previous run, reset the ordinals and call
+   `window.reset(reuse=True)`, then `window.publish(blocks)` before replay.
+   Keep the same request order, batch size and addresses throughout replay.
+3. Order the consumer after refill. Reuse skips a selected immutable slot
+   only if it was visited in the immediately preceding step. Do not mutate
+   the retained slots. Duplicate picks within a step have one writer.
+4. Drain the streams and destroy the graphs before `window.close()`.
+   Fixed windows reserve storage for all history slots. This experiment
+   does not measure a reduction in device memory.
+
+## One HiSparse decode step
 
 1. The DSA indexer supplies the final logical Top-K to DSA decode.
    `forward_decode` asks `swap_in_selected_pages` for the page table before

@@ -26,6 +26,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
+from operator import index as integer_index
 
 import torch
 
@@ -142,8 +143,7 @@ class SparseRefill:
     def submit(self, layer, plan, host, destination):
         if layer in self.pending:
             raise RuntimeError("previous refill for layer is still pending")
-        self.cancelled_layers.discard(layer)
-        src, dst = plan
+        src, dst = (tuple(map(integer_index, values)) for values in plan)
         host = _rows(host, self.width)
         destination = _rows(destination, self.width)
         if len(src) != len(dst) or len(set(dst)) != len(dst):
@@ -165,6 +165,7 @@ class SparseRefill:
         # The eager reference keeps the live host replica for mixed plans and
         # whole-layer recovery. No backend writes to an engine slot.
         ticket = (src, dst, host, destination, reads)
+        self.cancelled_layers.discard(layer)
         self.pending[layer] = ticket
         try:
             for segment, ranges in groups.items():
@@ -286,13 +287,16 @@ class SparseRefill:
         # The engine also supplies its live decode-tail rows before recycling.
         entries, segments = self.owners.get(owner, ((), ()))
         if self.pending:
-            recycled = {row for _, row in entries}
-            recycled.update(
+            live = set(
                 host_rows.tolist() if isinstance(host_rows, torch.Tensor) else host_rows
             )
+            by_layer = defaultdict(set)
+            for layer, row in entries:
+                by_layer[layer].add(row)
             for layer, (src, dst, host, destination, reads) in tuple(
                 self.pending.items()
             ):
+                recycled = live | by_layer[layer]
                 if recycled.isdisjoint(src):
                     continue
                 self._join(reads)

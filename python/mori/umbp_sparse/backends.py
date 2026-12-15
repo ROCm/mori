@@ -34,6 +34,83 @@ import torch
 from .refill import PAGE
 
 
+class DramTier:
+    """Keep sealed pages in worker memory and gather into private staging."""
+
+    def __init__(self, pin_memory):
+        self.pin_memory = pin_memory
+
+    def seal(self, data):
+        size = data.numel()
+        snapshot = torch.empty(
+            size + (-size % PAGE),
+            device="cpu",
+            dtype=torch.uint8,
+            pin_memory=self.pin_memory,
+        )
+        snapshot[:size].copy_(data.flatten())
+        snapshot[size:].zero_()
+        return _DramSegment(snapshot.view(-1, PAGE), self.pin_memory)
+
+    # Accept an unpadded device tensor directly, avoiding an intermediate CPU copy.
+    seal_blocks = seal
+
+    def bind_window(self, destination, history):
+        from .mapped import DeviceWindow
+
+        return DeviceWindow(destination, history)
+
+    def close(self):
+        pass
+
+
+class _DramSegment:
+    def __init__(self, data, pin_memory):
+        self.data = data
+        self.pin_memory = pin_memory
+        self._mapping = None
+        self._readers = {}
+
+    def gather(self, rows, count, width):
+        from .mapped import device_pointer, gather
+
+        if self._mapping is None:
+            self._mapping = device_pointer(self.data)
+        stream = torch.cuda.current_stream(rows.device)
+        ready = torch.cuda.Event()
+        values = gather(self._mapping, rows, count, width, width)
+        rows.record_stream(stream)
+        ready.record(stream)
+        # HIP doesn't track PyTorch's pinned allocator for raw pointer reads.
+        # The last event in each stream covers every earlier read there.
+        self._readers[stream] = ready
+
+        def join():
+            consumer = torch.cuda.current_stream(rows.device)
+            consumer.wait_event(ready)
+            values.record_stream(consumer)
+            return values
+
+        return join
+
+    def submit(self, pages):
+        batch = torch.empty(
+            (len(pages), PAGE),
+            dtype=torch.uint8,
+            device="cpu",
+            pin_memory=self.pin_memory,
+        )
+        indices = torch.tensor(pages, dtype=torch.long, device="cpu")
+        torch.index_select(self.data, 0, indices, out=batch)
+        return lambda: batch
+
+    def close(self):
+        for event in self._readers.values():
+            event.synchronize()
+        self._readers.clear()
+        self.data = None
+
+
 class FileTier:
     """One reader thread per coordinator. Each live layer owns a private, unlinked file."""
 
@@ -304,6 +381,8 @@ class _WindowSegment:
 def make_tier(config, device):
     options = dict(config)
     name = options.pop("backend")
+    if name == "dram" and not options:
+        return DramTier(torch.device(device).type == "cuda")
     if name in (
         "hipfile",
         "xio-native",
