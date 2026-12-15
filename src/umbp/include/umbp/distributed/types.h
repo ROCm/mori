@@ -262,8 +262,7 @@ struct LocalEvictionHooks {
 
 // Ordering hint for IMasterMetadataStore::EnumerateEvictionCandidates.  This is
 // a performance affordance, NOT eviction policy: it only tells the store what
-// order to return rows in so a backend with an index (e.g. one sorted by
-// last_accessed_at) can serve the cheapest top-N rows instead of shipping
+// order to return rows in, so it can return the cheapest top-N rows instead of
 // every candidate.  The actual victim decision belongs to MasterEvictStrategy.
 enum class EvictionOrder : int {
   kNone = 0,                   // no ordering guarantee; store returns in any order

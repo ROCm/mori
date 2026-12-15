@@ -234,8 +234,8 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
 
   // Run a handler body, converting any exception that escapes the metadata
   // store into a clean grpc::UNAVAILABLE instead of letting it propagate out of
-  // the gRPC handler and terminate the whole master process. The in-memory
-  // store does not throw in normal operation, so this costs nothing there.
+  // the gRPC handler and terminate the whole master process. The store does
+  // not throw in normal operation, so this costs nothing.
   template <typename Fn>
   static grpc::Status GuardStore(const char* rpc, Fn&& fn) {
     try {
@@ -1055,8 +1055,8 @@ void MasterServer::HitIndexGcLoop() {
     // cutoff is a system_clock time_point now (hazard #7) so it's comparable
     // to the last_seen the store stamps in MatchExternalKv(count_as_hit=true).
     const auto cutoff = std::chrono::system_clock::now() - ttl;
-    // A store hiccup (e.g. RESP transport error) must not kill the GC thread;
-    // swallow, log, and retry on the next tick.
+    // An exception from the store must not kill the GC thread; log it and
+    // retry on the next tick.
     try {
       const size_t dropped = store_->GarbageCollectHits(cutoff);
       if (dropped > 0) {
@@ -1102,7 +1102,8 @@ void MasterServer::ReaperLoop() {
     if (!reaper_running_) break;
 
     const auto cutoff = std::chrono::system_clock::now() - expiry;
-    // A store hiccup must not kill the reaper thread; log and retry next tick.
+    // An exception from the store must not kill the reaper thread; log it and
+    // retry on the next tick.
     try {
       auto expired = store_->ExpireStaleClients(cutoff);
       for (const auto& node_id : expired) {

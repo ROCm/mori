@@ -15,8 +15,10 @@ including in prefill-decode disaggregated serving.
   their batch forms.
 - **The master**, `umbp_master <address> [metrics_port]`, tracks which node
   holds which block, routes puts to nodes, and answers external-KV queries. It
-  keeps that metadata in memory, so a restarted master starts empty and learns
-  it again from the peers' heartbeats.
+  keeps that metadata in memory, so a restarted master starts empty. Block
+  locations and client records come back with the peers' next heartbeats;
+  external-KV registrations and hit counts are lost until the application
+  reports those blocks again.
 - **Peers** are each node's storage backends (DRAM, HBM, SSD) and the transfer
   engines that move data to and from them: MORI-IO for RDMA between nodes, local
   and HBM copy engines within a node, and POSIX or GDS for SSD.

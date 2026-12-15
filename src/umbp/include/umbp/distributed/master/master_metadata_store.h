@@ -27,8 +27,11 @@
 // with the leases and access times that eviction reads. The router, the
 // reaper, the eviction manager and the gRPC handlers reach that state only
 // through this interface. There is one implementation,
-// InMemoryMasterMetadataStore, so the state lives in the master process and is
-// rebuilt from the peers' heartbeats after a restart.
+// InMemoryMasterMetadataStore, so the state lives in the master process and a
+// restarted master starts empty. Block locations and client records come back
+// when the peers re-register and full-sync on their next heartbeat.
+// External-KV registrations and hit counts do not: they are lost until the
+// application reports those blocks again (ReportExternalKvBlocks).
 //
 // =====================================================================
 // Why one interface and not three (BlockLocations / ClientRecords /
@@ -168,7 +171,7 @@ namespace mori::umbp {
 // serializes its heartbeats via hb_send_mutex_ and the RPC returns only after
 // apply.)
 //
-// The conformance test (test_in_memory_master_metadata_store.cpp) races a
+// The store test (test_in_memory_master_metadata_store.cpp) races a
 // reader against an in-flight full_sync/heartbeat and asserts RouteGet sees
 // old-or-new locations (never torn) and never resolves a peer for an
 // unregistered node.
@@ -190,11 +193,11 @@ class IMasterMetadataStore {
   //     today's RegisterClient permits (see hazard #2 in header
   //     preamble).
   //   - Returns false if an ALIVE non-stale record already exists.
-  // `now` is supplied by the caller so tests can inject time. Uses
-  // system_clock because the value is persisted in the backend; see
-  // hazard #7 in header preamble. The store sets last_heartbeat and
-  // registered_at to `now`, status to ALIVE, and last_applied_seq to 0
-  // — the caller does not (and cannot) populate those fields.
+  // `now` is supplied by the caller so tests can inject time; it is a
+  // system_clock time, see hazard #7 in header preamble. The store sets
+  // last_heartbeat and registered_at to `now`, status to ALIVE, and
+  // last_applied_seq to 0 — the caller does not (and cannot) populate
+  // those fields.
   // In production, callers derive `stale_after` from
   // ClientRegistryConfig::ExpiryDuration() (heartbeat_ttl ×
   // max_missed_heartbeats); tests inject their own value.
@@ -353,9 +356,9 @@ class IMasterMetadataStore {
   // byte budget nor trims to it. The caller (EvictionManager) hands the
   // returned candidates to a MasterEvictStrategy, which owns victim
   // selection. `order` and `max_per_bucket` are purely a performance
-  // affordance — they let a backend with an index serve the cheapest
-  // rows instead of shipping every candidate; the eviction policy lives
-  // in the strategy, not here.
+  // affordance — they let the store return only the cheapest rows
+  // instead of every candidate; the eviction policy lives in the
+  // strategy, not here.
   //
   // No EraseBlock on this interface — peers ship REMOVEs on their
   // next heartbeat after EvictKey executes, so the only mutation
