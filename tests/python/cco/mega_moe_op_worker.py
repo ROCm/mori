@@ -127,7 +127,9 @@ class Model:
         H, E, K = NET["hidden"], NET["experts"], NET["topk"]
         g = torch.Generator(device="cuda").manual_seed(7919 * salt + src)
         x = torch.randn((tokens, H), device="cuda", generator=g).to(torch.bfloat16)
-        scores = torch.randn((tokens, self.epr if kind == "hot" else E), device="cuda", generator=g)
+        scores = torch.randn(
+            (tokens, self.epr if kind == "hot" else E), device="cuda", generator=g
+        )
         w, ids = torch.topk(scores, K, dim=-1)
         ids = ids.to(torch.int32)
         if kind == "minus1":
@@ -259,13 +261,21 @@ def case_layers(comm, model, model_b, world, m_max):
     ) as op:  # fmt: skip
         m = 1024
         buf = torch.empty((m, NET["hidden"]), dtype=torch.bfloat16, device="cuda")
-        for name, mdl, use_out in (("A", model, False), ("B", model_b, True), ("A2", model, False)):
+        for name, mdl, use_out in (
+            ("A", model, False),
+            ("B", model_b, True),
+            ("A2", model, False),
+        ):
             x, ids, wts = mdl.inputs(mdl.rank, m, salt=400)
-            out = op(x, wts, ids, weights=mdl.packed, out=buf if use_out else None).clone()
+            out = op(
+                x, wts, ids, weights=mdl.packed, out=buf if use_out else None
+            ).clone()
             r = check(out, mdl.reference([m] * world, salt=400))
             checks.append([name, *r[1:]])
             ok &= r[0]
-        ok &= op(x, wts, ids, weights=model.packed, out=buf).data_ptr() == buf.data_ptr()
+        ok &= (
+            op(x, wts, ids, weights=model.packed, out=buf).data_ptr() == buf.data_ptr()
+        )
         torch.cuda.synchronize()
         comm.barrier()
     return {"ok": ok, "checks": checks}
@@ -372,7 +382,14 @@ def main():
                 comm.barrier()
             if args.case == "all":
                 # one instance at a time on a communicator sized for one
-                results.append(("layers", case_layers(comm, model, Model(rank, world, seed=1), world, m_max)))
+                results.append(
+                    (
+                        "layers",
+                        case_layers(
+                            comm, model, Model(rank, world, seed=1), world, m_max
+                        ),
+                    )
+                )
                 results.append(("p2p", case_p2p(comm, model, world, m_max)))
     for key, res in results:
         gathered = [None] * world

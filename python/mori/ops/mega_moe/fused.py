@@ -207,7 +207,9 @@ def compile_fused(
     assert 512 % comb_block == 0
     COMB_KEY = 1 + int(bool(skip_handoff_b))
     if num_cu > 256:
-        raise ValueError(f"num_cu={num_cu}: the fused kernel supports at most 256 workgroups")
+        raise ValueError(
+            f"num_cu={num_cu}: the fused kernel supports at most 256 workgroups"
+        )
     HB_OFF = hbar_b_off(num_cu)  # a scalar of the JIT key: handoff B's counters
     S1_ONLY = int(bool(stage1_only))
     assert not (S1_ONLY and land), "stage1_only has no landing / combine stamps"

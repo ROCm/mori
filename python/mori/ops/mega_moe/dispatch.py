@@ -1607,8 +1607,14 @@ def scheduler_phase(
     if const_expr(fast and not full_wait):
         for i_ in range(lane, fx.Int32(npes * epr), fx.Int32(SCHED_WAVE_LANES)):
             i_ = fx.Int32(i_)
-            lst(fx.Int32(W_NEED) + i_, fx.Int32(comm_ops.load_i32_global_system(
-                win + fx.Int64(OFF_NEED) + fx.Int64(i_) * fx.Int64(4))))
+            lst(
+                fx.Int32(W_NEED) + i_,
+                fx.Int32(
+                    comm_ops.load_i32_global_system(
+                        win + fx.Int64(OFF_NEED) + fx.Int64(i_) * fx.Int64(4)
+                    )
+                ),
+            )
     rocdl.s_waitcnt(0)
     stamp(trace_buf, SCH_TR_INIT)
     stamp_nt(trace_buf, total_q)
@@ -1629,7 +1635,9 @@ def scheduler_phase(
         if const_expr(trace):
             for s_ in range_constexpr(npes):
                 if const_expr(s_ != rank):
-                    hit = (fx.Int32(lvl[s_]) - (sig_base[fx.Int32(s_)] + fx.Int32(1))) >= fx.Int32(0)
+                    hit = (
+                        fx.Int32(lvl[s_]) - (sig_base[fx.Int32(s_)] + fx.Int32(1))
+                    ) >= fx.Int32(0)
                     fresh = hit & (
                         ((seen // fx.Int32(1 << s_)) % fx.Int32(2)) == fx.Int32(0)
                     )
@@ -1662,25 +1670,42 @@ def scheduler_phase(
                                 )
                             )
                         good = (
-                            ((fx.Int32(lvl[s_]) - expected[fx.Int32(s_)]) >= fx.Int32(0))
+                            (
+                                (fx.Int32(lvl[s_]) - expected[fx.Int32(s_)])
+                                >= fx.Int32(0)
+                            )
                             if full_wait
-                            else ((fx.Int32(lvl[s_]) - (sig_base[fx.Int32(s_)] + need)) >= fx.Int32(0))
+                            else (
+                                (fx.Int32(lvl[s_]) - (sig_base[fx.Int32(s_)] + need))
+                                >= fx.Int32(0)
+                            )
                         )
                         ok = good.select(ok, fx.Int32(0))
             nf = (pending & (ok != fx.Int32(0))).select(fx.Int32(1), fx.Int32(0))
             if const_expr(fast):
                 incl = _wave_inclusive_scan_i32(nf, lane)
-                cnt = fx.Int32(rocdl.readfirstlane(
-                    T.i32, fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), incl))))
+                cnt = fx.Int32(
+                    rocdl.readfirstlane(
+                        T.i32,
+                        fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), incl)),
+                    )
+                )
                 if nf > fx.Int32(0):
                     comm_ops.store_i32_global_system_monotonic(
-                        sched + fx.Int64(SCH_RQ * 4) + fx.Int64(pos + incl - nf) * fx.Int64(4), t,
+                        sched
+                        + fx.Int64(SCH_RQ * 4)
+                        + fx.Int64(pos + incl - nf) * fx.Int64(4),
+                        t,
                     )
                     lst(t, w + fx.Int32(PUB))
                     if const_expr(xcd_n):
                         for n_ in range_constexpr(xcd_n):
                             xy = (e * fx.Int32(xcd_n) + fx.Int32(n_)) % fx.Int32(8)
-                            xp = fx.Int32(comm_ops.atomic_add_lds(lw(fx.Int32(W_X) + xy), fx.Int32(1)))
+                            xp = fx.Int32(
+                                comm_ops.atomic_add_lds(
+                                    lw(fx.Int32(W_X) + xy), fx.Int32(1)
+                                )
+                            )
                             comm_ops.store_i32_global_system_monotonic(
                                 sched
                                 + fx.Int64(xcd_base + SCH_XLISTS) * fx.Int64(4)
@@ -1736,7 +1761,8 @@ def scheduler_phase(
                                 comm_ops.store_i32_global_system_monotonic(
                                     sched
                                     + fx.Int64(xcd_base + SCH_XLISTS) * fx.Int64(4)
-                                    + fx.Int64(xy * fx.Int32(xcd_cap) + xp) * fx.Int64(4),
+                                    + fx.Int64(xy * fx.Int32(xcd_cap) + xp)
+                                    * fx.Int64(4),
                                     t * fx.Int32(xcd_n) + fx.Int32(n_),
                                 )
             pos = pos + cnt

@@ -83,7 +83,8 @@ def _sort_block_m_for(tokens: int) -> int:
 
 def _pad_skip_for(tokens: int) -> bool:
     """Whether GEMM2 skips the MFMAs of a tile's padding rows (``pad_skip``): it slows a full tile by
-    ~5%, so it pays where many 256-row tiles are mostly padding (up to 2048 tokens per rank)."""
+    ~5%, so it pays where many 256-row tiles are mostly padding (up to 2048 tokens per rank).
+    """
     return tokens <= 2048
 
 

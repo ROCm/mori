@@ -57,7 +57,9 @@ requires_world = pytest.mark.skipif(
 )
 
 
-def _spawn(*args: str, timeout: int = 1200, last: bool = False, env=None, world: int = WORLD):
+def _spawn(
+    *args: str, timeout: int = 1200, last: bool = False, env=None, world: int = WORLD
+):
     env = {**os.environ, **(env or {})}
     env.setdefault("MORI_SOCKET_IFNAME", "lo")
     env.setdefault("MORI_ENABLE_SDMA", "1")
@@ -160,7 +162,8 @@ def test_large_calls_with_inv_pipe():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="needs 2 GPUs"
+    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+    reason="needs 2 GPUs",
 )
 def test_two_ranks():
     recs = _run_cases("--case", "all", world=2)

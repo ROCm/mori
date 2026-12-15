@@ -44,7 +44,7 @@ from .tensor_shim import ptr_buf_tensor
 from . import comm_ops as _comm_ops
 
 #: below this ``b = 1 + exp2(.)`` 1 / b is a normal float, so the Markstein steps stay in the normal range
-_SILU_FAST_B = 2.0 ** 126
+_SILU_FAST_B = 2.0**126
 
 
 @_comm_ops.traced
@@ -58,8 +58,11 @@ def _silu4(g0, g1, g2, g3):
       div_fixup. A lane with any b >= 2^126 (or inf) takes the IEEE division for its 4 values.
     """
     gs = [g0, g1, g2, g3]
-    bs = [fx.Float32(1.0) + fx.exp2(gs[i] * fx.Float32(-1.4426950408889634), fastmath="afn")
-          for i in range_constexpr(4)]
+    bs = [
+        fx.Float32(1.0)
+        + fx.exp2(gs[i] * fx.Float32(-1.4426950408889634), fastmath="afn")
+        for i in range_constexpr(4)
+    ]
     one = fx.Float32(1.0)
     qs = []
     for i in range_constexpr(4):
@@ -72,8 +75,12 @@ def _silu4(g0, g1, g2, g3):
         e2 = fx.Float32(fx.fma(-b, q1, one))
         qs.append(fx.Float32(fx.fma(e2, r1, q1)))
     q0, q1_, q2, q3 = qs
-    big = (bs[0] >= fx.Float32(_SILU_FAST_B)) | (bs[1] >= fx.Float32(_SILU_FAST_B)) | (
-        bs[2] >= fx.Float32(_SILU_FAST_B)) | (bs[3] >= fx.Float32(_SILU_FAST_B))
+    big = (
+        (bs[0] >= fx.Float32(_SILU_FAST_B))
+        | (bs[1] >= fx.Float32(_SILU_FAST_B))
+        | (bs[2] >= fx.Float32(_SILU_FAST_B))
+        | (bs[3] >= fx.Float32(_SILU_FAST_B))
+    )
     if big:
         q0 = one / bs[0]
         q1_ = one / bs[1]

@@ -1061,17 +1061,31 @@ def compile_gemm2_8wave_sdma(
                 # buffer: the load reads no memory (out of range returns 0), so a tail tile fetches its
                 # valid rows only. Those rows' outputs are never stored; the valid rows are unchanged.
                 far = fx.Int32(0x7FFFFF00)
-                rows_a = [lane_id // 8 + wave_id * 8 + r * 64 for r in range_constexpr(N_LDS_STEPS_A)]
+                rows_a = [
+                    lane_id // 8 + wave_id * 8 + r * 64
+                    for r in range_constexpr(N_LDS_STEPS_A)
+                ]
                 a_g2s = G2SLoader(
                     a_div,
-                    [(rows_a[r] < n_valid).select(gl_off_a[r], far) for r in range_constexpr(N_LDS_STEPS_A)],
-                    N_LDS_STEPS_A, F8_IR_t, wave_id,
+                    [
+                        (rows_a[r] < n_valid).select(gl_off_a[r], far)
+                        for r in range_constexpr(N_LDS_STEPS_A)
+                    ],
+                    N_LDS_STEPS_A,
+                    F8_IR_t,
+                    wave_id,
                 )
                 a_g2s1 = G2SLoader(
                     a_div,
-                    [(rows_a[r] + fx.Int32(LDS_BLOCK_M) < n_valid).select(gl_off_a[r], far)
-                     for r in range_constexpr(N_LDS_STEPS_A)],
-                    N_LDS_STEPS_A, F8_IR_t, wave_id,
+                    [
+                        (rows_a[r] + fx.Int32(LDS_BLOCK_M) < n_valid).select(
+                            gl_off_a[r], far
+                        )
+                        for r in range_constexpr(N_LDS_STEPS_A)
+                    ],
+                    N_LDS_STEPS_A,
+                    F8_IR_t,
+                    wave_id,
                 )
             b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
             a_s2r = S2RLoader(wave_m, N_TILES_A)
