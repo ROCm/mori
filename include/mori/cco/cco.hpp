@@ -101,6 +101,9 @@ namespace cco {
 // pointers across the boundary (sizeof-based hipMemcpy), so no typed coupling.
 struct ccoSdmaQueueDeviceHandle;  // ccoSdmaContext / ccoComm member (pointer)
 
+// Bytes in an SDMA queue's ring. anvil allocates the ring; cco_init.cpp asserts the sizes match.
+constexpr uint32_t CCO_SDMA_QUEUE_SIZE = 256 * 1024;
+
 /* ════════════════════════════════════════════════════════════════════════════
  *  0. Device intrinsic wrappers (clang AMDGCN builtins)
  *
@@ -1059,6 +1062,10 @@ int ccoCommCreate(const ccoUniqueId& uniqueId, int nRanks, int rank, size_t perR
 // call on it after this.
 int ccoCommDestroy(ccoComm* comm);
 
+// Size of this rank's LSA team: the ranks whose windows it reaches through the flat VA.
+// Not collective. -1 for a null comm.
+int ccoCommLsaSize(const ccoComm* comm);
+
 // ── Phase 1.5 (optional): VMM allocation + P2P flat-space mapping ──
 int ccoMemAlloc(ccoComm* comm, size_t size, void** ptr);
 int ccoMemFree(ccoComm* comm, void* ptr);
@@ -1509,10 +1516,8 @@ static_assert(sizeof(CCO_SDMA_PKT_COPY_BROADCAST) == 9 * sizeof(uint32_t),
               "SDMA copy-broadcast packet must be exactly 9 dwords");
 
 // Immediate writes (gfx9 layouts from sdma_pkt_struct.h, not validated on gfx12.5): the value
-// rides in the packet, so nothing has to be in memory before the doorbell. No WRITE_LINEAR: on
-// MI355X one ending just below a 2^32 multiple of the ring pointer stops the engine until reset.
-// CONST_FILL of count + 1 bytes at a dword-aligned dst; fillsize 2 repeats the 32-bit DATA (0
-// repeats its low byte), so one dword is count 3.
+// rides in the packet, so nothing has to be in memory before the doorbell. CONST_FILL of count + 1
+// bytes at a dword-aligned dst; fillsize 2 repeats the 32-bit DATA, so one dword is count 3.
 typedef struct CCO_SDMA_PKT_CONST_FILL_TAG {
   union {
     struct {
@@ -1557,7 +1562,6 @@ static_assert(sizeof(CCO_SDMA_PKT_FENCE) == 4 * sizeof(uint32_t),
               "SDMA fence packet must be exactly 4 dwords");
 
 // ── from anvil_device.hpp (device path only; host queue-setup constants omitted) ──
-constexpr uint32_t CCO_SDMA_QUEUE_SIZE = 256 * 1024;  // 256KB; must equal anvil::SDMA_QUEUE_SIZE
 // Top bit of committedWptr: a commit owns the doorbell while it is set.
 constexpr uint64_t CCO_SDMA_RINGING = 1ull << 63;
 constexpr int CCO_SDMA_MAX_RETRIES = 1 << 30;

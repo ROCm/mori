@@ -47,7 +47,8 @@
 
 namespace anvil {
 
-constexpr uint32_t SDMA_QUEUE_SIZE = 256 * 1024;  // 256KB; must equal cco's CCO_SDMA_QUEUE_SIZE
+// cco_init.cpp asserts that cco's CCO_SDMA_QUEUE_SIZE equals this.
+constexpr uint32_t SDMA_QUEUE_SIZE = 256 * 1024;  // 256KB
 constexpr HSA_QUEUE_PRIORITY DEFAULT_PRIORITY = HSA_QUEUE_PRIORITY_NORMAL;
 constexpr unsigned int DEFAULT_QUEUE_PERCENTAGE = 100;
 constexpr long long MAX_RETRIES = 1LL << 34;

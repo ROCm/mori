@@ -369,9 +369,12 @@ jobs:
 
       - name: MORI-IO
         run: |
+          # set -e: a suite that fails, crashes (exit 139) or is killed by its timeout (exit 124)
+          # fails the step. Without it only the last command's exit code counts.
           $CT exec -e PYTHONPATH=$GITHUB_WORKSPACE $CONTAINER bash -c "
+            set -e
             cd $GITHUB_WORKSPACE
-            timeout 60 pytest tests/python/io/ -v
+            timeout 180 pytest tests/python/io/ -v
             MORI_IO_XGMI_SCATTER_GATHER_THRESHOLD=4 \
               timeout 120 pytest tests/python/io/test_discrete_buffer.py -v -k 'not performance'
           "

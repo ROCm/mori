@@ -25,12 +25,16 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "umbp/common/host_registration.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
 
 namespace mori::umbp {
+
+class MediumBackend;
+struct ResolvedEntry;
 
 // The one-endpoint-is-GPU implementation of TransferEngine.
 //
@@ -48,9 +52,9 @@ namespace mori::umbp {
 //
 // The REMOTE side of HBM already worked before this engine and still does not
 // route here: a peer's HBM is reached through mori-io, whose MemoryDesc carries
-// loc=GPU on the wire already (design doc §2, "this is why the remote path
-// already works against an HBM peer unmodified, and why the local fast path
-// does not").  This engine closes exactly the local half of that sentence.
+// loc=GPU on the wire already.  That is why the remote path already works
+// against an HBM peer unmodified, and why the local fast path did not.  This
+// engine closes exactly the local half of that sentence.
 //
 // SELECTION IS DISJOINT, not preference-ordered.  The three engines partition
 // the (src, dst) space with no overlap, so CompositeTransferEngine's
@@ -112,6 +116,16 @@ class HbmCopyEngine final : public TransferEngine {
   // host memory (UMBP_DRAM_HOST_REGISTER_MAX_MB); for tests.
   void AddHostGatherRegion(void* base, size_t bytes, HostRegistrationBudget* budget);
   void ClearHostGatherRegions();
+
+  // nullopt: no copy; false: failed; true: candidates contains the copied objects.
+  // copy_seconds optionally accumulates stream acquisition, metadata upload, kernel launch, and
+  // synchronization time.
+  std::optional<bool> CopyPagedRanges(const MediumBackend& backend, std::vector<size_t>& candidates,
+                                      const std::vector<ResolvedEntry>& resolved,
+                                      const std::vector<std::vector<void*>>& dsts,
+                                      const std::vector<std::vector<size_t>>& sizes,
+                                      const std::vector<std::vector<size_t>>& offsets, int device,
+                                      double* copy_seconds = nullptr);
 
   // Both endpoints addressable in this process, at least one of them GPU.
   //
