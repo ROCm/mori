@@ -162,6 +162,8 @@ class PoolRules {
   static constexpr int64_t kMaxListSliceNs = 1'000'000;
   static constexpr size_t kMaxListSliceObjects = 1024;  // of one slice, whatever its time
   static constexpr size_t kListBucketRoom = 64;
+  // PoolObjectRecord::pool of an object whose pool is past the 255th: no name in the page.
+  static constexpr uint32_t kUnnamedListPool = 255;
   void ListObjects(uint64_t cursor, uint64_t epoch, size_t max_objects, int64_t slice_ns,
                    PoolObjectPage* page) const;
 
@@ -183,8 +185,11 @@ class PoolRules {
   // `served`: the medium this read was answered from; UNKNOWN = where the record says the key is.
   void OnAccess(const std::string& key, bool read, uint64_t bytes = 0,
                 TierType served = TierType::UNKNOWN);
+  // `for_read`: the promotion was made for a read in progress, which is then counted on
+  // the tier the key was on; false for a copy made ahead of any read (a prefetch), whose
+  // later reads count where they are served.
   void OnMoved(const std::string& key, uint32_t backend_id, TierType tier, bool promotion,
-               uint64_t bytes);
+               uint64_t bytes, bool for_read = true);
   void OnDropped(const std::string& key);
   // An admitted put that no medium had room for.
   void OnRefused(ClassId cls, uint64_t bytes);

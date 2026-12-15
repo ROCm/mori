@@ -476,7 +476,7 @@ void PoolRules::OnAccess(const std::string& key, bool read, uint64_t bytes, Tier
 }
 
 void PoolRules::OnMoved(const std::string& key, uint32_t backend_id, TierType tier, bool promotion,
-                        uint64_t bytes) {
+                        uint64_t bytes, bool for_read) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = keys_.find(key);
   if (it == keys_.end()) return;
@@ -490,7 +490,7 @@ void PoolRules::OnMoved(const std::string& key, uint32_t backend_id, TierType ti
   auto& from = stats.live[TierTypeName(record.tier)];
   if (from.first > 0) --from.first;
   from.second -= std::min(from.second, record.bytes);
-  if (!promotion) {
+  if (!promotion || !for_read) {
     record.read_tier = TierType::UNKNOWN;
   } else if (record.read_tier == TierType::UNKNOWN) {
     record.read_tier = record.tier;
@@ -659,9 +659,13 @@ void PoolRules::ListObjects(uint64_t cursor, uint64_t epoch, size_t max_objects,
     cursor = 0;
   }
   page->epoch = buckets;
-  if (page->pools.size() != pools_.size()) {
+  // A record names its pool in one byte.  Pools past the 255th are listed as pool 255,
+  // which this list does not name: their objects read as "another pool", not as a
+  // wrong one.
+  const size_t named = std::min<size_t>(pools_.size(), kUnnamedListPool);
+  if (page->pools.size() != named) {
     page->pools.clear();
-    for (const auto& pool : pools_) page->pools.push_back(pool.name);
+    for (size_t i = 0; i < named; ++i) page->pools.push_back(pools_[i].name);
   }
   page->now_unix_s =
       std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -684,7 +688,7 @@ void PoolRules::ListObjects(uint64_t cursor, uint64_t epoch, size_t max_objects,
       out.idle_ms = static_cast<uint32_t>(saturate((now - record.last_ns) / 1'000'000, UINT32_MAX));
       out.age_ms = static_cast<uint32_t>(saturate((now - record.born_ns) / 1'000'000, UINT32_MAX));
       out.reads = static_cast<uint16_t>(std::min<uint32_t>(record.reads, UINT16_MAX));
-      out.pool = static_cast<uint8_t>(std::min<uint32_t>(record.pool, UINT8_MAX));
+      out.pool = static_cast<uint8_t>(std::min<uint32_t>(record.pool, kUnnamedListPool));
       out.tier = static_cast<uint8_t>(record.tier);
       ++listed;
     }

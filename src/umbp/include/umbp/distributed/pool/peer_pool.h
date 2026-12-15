@@ -357,6 +357,9 @@ class PeerPool {
     // An eviction demotion's retries are bounded by time from its first attempt.
     std::chrono::steady_clock::time_point first_attempt{};
     bool evict = false;  // from Evict(): ignores watermarks; drops once retries run out
+    // A promotion made for a read in progress (PromoteForRead), which pool rules count
+    // where the key was; false for a copy made ahead of any read (Prefetch).
+    bool for_read = false;
   };
 
   // What the copy phase needs, resolved while the pool lock is still held.

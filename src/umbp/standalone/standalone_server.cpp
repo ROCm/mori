@@ -1146,9 +1146,16 @@ class StandaloneServer::Impl final : public ::umbp::UMBPStandalone::Service {
       if (page.done || listed >= wanted) break;
       {
         DataPathLock lock(client_mu_, LookupLocking());
-        if (shutdown_.load()) break;
+        // Not "no pool rules": a listing that runs into the shutdown must not read as an
+        // older server, nor go on asking for a page that will not come.
+        if (shutdown_.load()) {
+          return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the store is shutting down");
+        }
         if (!client_->ListPoolObjects(cursor, epoch, wanted - static_cast<uint32_t>(listed),
                                       slice_us, 0, &page)) {
+          if (shutdown_.load()) {
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the store is shutting down");
+          }
           return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "no pool rules on this node");
         }
       }
