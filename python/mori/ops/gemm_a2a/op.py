@@ -200,7 +200,14 @@ class GemmA2AOp:
         self._num_cus = torch.cuda.get_device_properties(
             torch.cuda.current_device()
         ).multi_processor_count
-        # Validates n against world_size * block_n before anything is allocated.
+        # The fp8 GEMM stores whole 256-wide tiles (the layout also takes a
+        # ragged shard, for the bf16 GEMM): check before anything is allocated.
+        if n % (self.world_size * DEFAULT_BLOCK_N):
+            raise ValueError(
+                f"n={n} must be a multiple of world_size*{DEFAULT_BLOCK_N}="
+                f"{self.world_size * DEFAULT_BLOCK_N}: each destination's shard is whole "
+                f"{DEFAULT_BLOCK_N}-wide tiles of the fp8 GEMM"
+            )
         self._sched_capacity = _sched_capacity(self.m_max, n)
         cap = self._cfg(self.m_max, slot=0)
         self.shard_n = cap.shard_n

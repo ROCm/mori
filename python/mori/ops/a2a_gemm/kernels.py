@@ -94,7 +94,7 @@ from ..gemm_ar._gemm_a8w8_8wave import (
     wait_barrier,
 )
 from ..gemm_ar.kernels_fused import _LaneTransposeStoreC, _SwappedMfma
-from .layout import BLOCK_K, MAX_CHUNKS, MAX_WORLD
+from .layout import BLOCK_K, FP8_BYTES, MAX_CHUNKS, MAX_WORLD
 
 #: Wave width; the push kernel and the barriers use one wave, a lane per peer.
 PUSH_THREADS = 64
@@ -245,6 +245,16 @@ def compile_a2a_gemm(
     the ``[N, K]`` weight through ``preshuffle_b``; ``C`` ``[m_local, N]`` bf16.
     """
     cfg.validate()
+    if cfg.partial_m:
+        raise ValueError(
+            f"m_local={cfg.m_local} must be whole block_m={cfg.block_m} row tiles "
+            f"for the fp8 GEMM (a partial last tile is the bf16 GEMM's)"
+        )
+    if cfg.elem_bytes != FP8_BYTES:
+        raise ValueError(
+            f"the fp8 GEMM needs a config with elem_bytes={FP8_BYTES}, got "
+            f"{cfg.elem_bytes}; bf16 is kernels_bf16.compile_bf16_a2a_gemm"
+        )
     if wait not in WAIT_MODES + (_DIAG_WAIT,):
         raise ValueError(f"wait must be one of {WAIT_MODES}, got {wait!r}")
     if acquire not in ACQUIRE_MODES:
