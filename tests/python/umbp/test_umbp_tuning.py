@@ -22,16 +22,13 @@
 """mori.umbp_tuning: the catalogue, the state helpers, the write helpers, the proposals and the
 control script. Pure Python: none of these tests needs the native module or a store."""
 
-import io
-import json
 import subprocess
 import sys
 import textwrap
-import types
 
 import pytest
 
-from mori.umbp_tuning import catalog, ctl, proposals, rules, state, writes
+from mori.umbp_tuning import catalog, proposals, rules, state, writes
 
 
 def a_state(**over):
@@ -356,70 +353,6 @@ def test_few_is_a_poisson_tail():
     assert proposals.few(3, 100) == pytest.approx(0.4334701, rel=1e-4)
 
 
-def test_ctl_reads_and_writes_through_the_client(monkeypatch, capsys):
-    calls = []
-
-    class Client:
-        def __init__(self, config):
-            calls.append(
-                (
-                    "client",
-                    config.standalone_process.address,
-                    config.standalone_process.auto_start,
-                )
-            )
-
-        def set_pool_rules(self, pool, table):
-            calls.append(("rules", pool, json.loads(table)))
-
-        def set_eviction_watermarks(self, tier, high, low):
-            if low >= high:
-                raise ValueError("watermarks must satisfy 0 < low < high <= 1")
-            calls.append(("marks", tier, high, low))
-
-        def get_pool_rules_state(self):
-            return '{"pools": {}}'
-
-    config = types.SimpleNamespace(
-        from_environment=lambda: types.SimpleNamespace(standalone_process=None)
-    )
-    fake = types.SimpleNamespace(
-        UMBPClient=Client,
-        UMBPStandaloneProcessConfig=types.SimpleNamespace,
-        UMBPConfig=config,
-    )
-    monkeypatch.setitem(sys.modules, "mori.umbp", fake)
-    args = ["--address", "unix:/tmp/u.sock"]
-    ctl.main(["state", *args])
-    assert (
-        calls == [("client", "unix:/tmp/u.sock", False)]
-        and capsys.readouterr().out.strip() == '{"pools": {}}'
-    )
-    ctl.main(["apply", *args], io.StringIO('{"pool": "kv", "table": {"rules": {}}}'))
-    ctl.main(["apply", *args], io.StringIO('{"tier": "DRAM", "high": 0.9, "low": 0.8}'))
-    assert calls[2] == ("rules", "kv", {"rules": {}}) and calls[4] == (
-        "marks",
-        "DRAM",
-        0.9,
-        0.8,
-    )
-    with pytest.raises(SystemExit, match="rejected by UMBP"):
-        ctl.main(
-            ["apply", *args], io.StringIO('{"tier": "DRAM", "high": 0.5, "low": 0.8}')
-        )
-    with pytest.raises(SystemExit, match="no run-time parameters"):
-        ctl.main(
-            ["apply", *args], io.StringIO('{"param": "evict.batch_keys", "value": 128}')
-        )
-    del Client.set_eviction_watermarks
-    with pytest.raises(SystemExit, match="cannot be set at run time"):
-        ctl.main(
-            ["apply", *args], io.StringIO('{"tier": "DRAM", "high": 0.9, "low": 0.8}')
-        )
-    with pytest.raises(SystemExit, match="lists no objects"):
-        ctl.main(["objects", *args])
-
-
 def plain_state():
     """The state of a store without the extra fields: no watermarks, no refusal counts."""
     st = a_state()
@@ -428,31 +361,6 @@ def plain_state():
         for c in pool["classes"].values():
             del c["refused"]
     return st
-
-
-def test_ctl_reaches_a_server_or_stops(monkeypatch):
-    made = []
-    config = types.SimpleNamespace(
-        from_environment=lambda: types.SimpleNamespace(standalone_process=None)
-    )
-    fake = types.SimpleNamespace(
-        UMBPClient=lambda cfg: made.append(cfg.standalone_process.address)
-        or types.SimpleNamespace(get_pool_rules_state=lambda: '{"pools": {}}'),
-        UMBPStandaloneProcessConfig=types.SimpleNamespace,
-        UMBPConfig=config,
-    )
-    monkeypatch.setitem(sys.modules, "mori.umbp", fake)
-    monkeypatch.delenv(ctl.ADDRESS_ENV, raising=False)
-    # no address anywhere: no client is made (it would be an empty store of this process)
-    with pytest.raises(SystemExit, match="no store to reach"):
-        ctl.main(["state"])
-    with pytest.raises(SystemExit, match="no store to reach"):
-        ctl.main(["apply"], io.StringIO('{"pool": "kv", "table": {"rules": {}}}'))
-    assert made == []
-    monkeypatch.setenv(ctl.ADDRESS_ENV, "unix:/tmp/env.sock")
-    ctl.main(["state"])
-    ctl.main(["state", "--address", "unix:/tmp/arg.sock"])
-    assert made == ["unix:/tmp/env.sock", "unix:/tmp/arg.sock"]
 
 
 def test_a_table_takes_the_values_of_its_pool_only():

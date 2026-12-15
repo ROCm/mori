@@ -22,7 +22,8 @@
 """Tuning a UMBP store's pool rules: what can be changed, what to watch, what the counters suggest.
 
 Pure Python and no native module: it imports where a controller runs, which need not be where the
-store runs. Only `ctl` talks to a store, and it imports `mori.umbp` when it is called.
+store runs. It talks to no store: a controller reads and writes through its own client, or from
+a shell through `mori umbp state | apply` (mori/umbp_entry.py).
 
     from mori.umbp_tuning import catalog, state
 

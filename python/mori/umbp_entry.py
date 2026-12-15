@@ -19,23 +19,23 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Read a UMBP store's pool-rules state and apply one change to it, from the command line.
+"""``mori umbp ...``: read a UMBP store and change it while it runs, from the command line.
 
-It runs where `mori.umbp` imports and reaches a store that lives in a `umbp_standalone_server`:
-`--address` names the server's socket, the environment's UMBP_STANDALONE_ADDRESS where it is not
-given. With neither it stops: a store embedded in another process cannot be reached from here, and
-a client made without an address would be a new, empty store of this process's own. Standard
-library and mori only.
+It reaches a store that lives in a ``umbp_standalone_server``: ``--address`` names the server's
+socket, the environment's UMBP_STANDALONE_ADDRESS where it is not given. With neither it stops:
+a store embedded in another process cannot be reached from here, and a client made without an
+address would be a new, empty store of this process's own. One store a call. Standard library
+and mori only; ``mori.umbp`` (the native module) is imported when a command runs.
 
-    python -m mori.umbp_tuning.ctl state [--address unix:/path/umbp.sock]
+    mori umbp state [--address unix:/path/umbp.sock]
         the pool-rules state, JSON on stdout
-    python -m mori.umbp_tuning.ctl apply [--address ...]
+    mori umbp apply [--address ...]
         one write, JSON on stdin, then the state after it:
           {"pool": P, "table": {...}}                  replaces the pool's table
           {"tier": "DRAM", "high": 0.9, "low": 0.8}    sets a watermark pair on every backend of the
                                                        medium; "tier": "backend:<name>" sets one
           {"param": "evict.batch_keys", "value": 128}  sets one run-time parameter
-    python -m mori.umbp_tuning.ctl objects [--address ...]
+    mori umbp objects [--address ...]
         the stored objects of the pool-rules classes: one line of JSON (format, pools by index,
         now_unix_s, objects, and what the listing cost), then 32 bytes an object, little-endian:
         label u64, bytes u64, tag u32, idle_ms u32, age_ms u32, reads u16, pool u8, tier u8.
@@ -43,6 +43,7 @@ library and mori only.
 
 Watermarks, run-time parameters and the object listing need a store that has them; without, the
 command says so and exits non-zero. A change the store rejects leaves what was in force.
+``python -m mori.umbp_entry ...`` is the same command.
 """
 
 from __future__ import annotations
@@ -83,7 +84,9 @@ def client(address=None):
 
 def main(argv=None, stdin=None) -> None:
     ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        prog="mori umbp",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("cmd", choices=("state", "apply", "objects"))
     ap.add_argument(
