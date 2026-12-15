@@ -116,6 +116,34 @@ from ._gemm_a8w8_8wave import (
 from ._mxfp8_scale_lds import Mxfp8ScaleLds
 
 
+def _wait_posted_turn(posted_ptr, chunk, chunks):
+    """Spin until ``posted % chunks == chunk``: with ``pipe_groups`` a destination's
+    chunks are posted to its queue in chunk order, so the remote signal on a group's
+    last chunk also means that every earlier chunk of the destination has landed (the
+    queue is FIFO).
+
+    Termination: chunk c's tiles are dispatched before chunk c+1's, so the block
+    elected for an earlier chunk is already running when a later one spins, and the
+    spin comes before the submit lock is taken. The polls are relaxed, with one acquire
+    after the loop rather than a cache operation on every trip.
+    """
+    i32 = i32_type()
+    first = atomic_add_u32(posted_ptr, 0)
+    loop = scf.WhileOp([i32], [first])
+    cond = ir.Block.create_at_start(loop.before, [i32])
+    body = ir.Block.create_at_start(loop.after, [i32])
+    with ir.InsertionPoint(cond):
+        cur = fx.Int32(cond.arguments[0])
+        turn = fx.Uint32(cur) % fx.Uint32(fx.Int32(chunks))
+        wait = turn != fx.Uint32(chunk)
+        scf.ConditionOp(wait.ir_value(), [cond.arguments[0]])
+    with ir.InsertionPoint(body):
+        fx.rocdl.s_sleep(1)
+        nxt = atomic_add_u32(posted_ptr, 0)
+        scf.YieldOp([nxt])
+    atomic_add_u32(posted_ptr, 0, ordering="acquire")
+
+
 def _acquire_peer_lock(lock_ptr):
     """Test-and-set spin on one destination's submit lock.
 
@@ -950,6 +978,7 @@ def compile_fused_gemm_scatter(
     chunk_bands: int = 0,
     relaxed_rows: bool = False,
     scale_prefetch: bool | None = None,
+    pipe_groups: int = 0,
 ):
     """Compile the GEMM, with (``fuse=True``) or without the scatter epilogue.
 
@@ -1242,6 +1271,30 @@ def compile_fused_gemm_scatter(
         _kname_tag += "R"
     if fp8_scatter:
         _kname_tag += "F"
+    # ``pipe_groups`` (``build_sdma_phases``' pipelined reduce and gather): every
+    # destination's chunks are posted in chunk order and each group's last one carries
+    # a remote signal, which replaces the drain and the barrier between the legs.
+    if pipe_groups:
+        if relaxed_rows or direct_lsa or not fuse or fp8_scatter:
+            raise ValueError(
+                "pipe_groups is for the plain fused SDMA scatter with BF16 on the wire"
+            )
+        if pipe_groups > 4 or ws > 4 or chunks % pipe_groups:
+            raise ValueError(
+                f"pipe_groups={pipe_groups} must be <= 4 and divide chunks={chunks}, "
+                f"at world_size <= 4 (got {ws})"
+            )
+        if cfg.gather_bands < 8:
+            raise ValueError(
+                "pipe_groups keeps its counters in the gather's band counters: "
+                f"gather_bands must be >= 8, got {cfg.gather_bands}"
+            )
+        _kname_tag += f"g{pipe_groups}"
+    # The pipe's counters, in this shape's gather band counters (unused without
+    # fuse_reduce_push, which the pipe excludes): 4 group tickets for the reduce, then
+    # one posted-chunk count per destination.
+    pipe_posted_off = cfg.gather_counter_off + 4 * 4
+    pipe_group_chunks = chunks // pipe_groups if pipe_groups else 0
 
     _kname = (
         f"mori_fused_{(transport if fuse else 'split')}_8w_"
@@ -1961,6 +2014,7 @@ def compile_fused_gemm_scatter(
             # single MLIR values (see cco.CachedWindow).
             ctr_base = fx.Int64(w_pre.lsa_ptr(rank, counter_off))
             lock_base = fx.Int64(w_pre.lsa_ptr(rank, lock_off))
+            posted_base = fx.Int64(w_pre.lsa_ptr(rank, pipe_posted_off))
             sdma = cco.DevComm(dev_comm).sdma()
             if fx.thread_idx.x == 0:
                 dest = block_m // fx.Int32(m_tiles_per_peer)
@@ -2006,25 +2060,67 @@ def compile_fused_gemm_scatter(
                                 remote_index
                             ) * fx.Int64(recv_slot_stride)
                         lock = signal_ptr(lock_base + fx.Int64(dest) * fx.Int64(4))
+                        if const_expr(pipe_groups > 0):
+                            posted = signal_ptr(
+                                posted_base + fx.Int64(dest) * fx.Int64(4)
+                            )
+                            _wait_posted_turn(posted, chunk, chunks)
                         if const_expr(chunks > 1):
                             _acquire_peer_lock(lock)
-                        sdma.put(
-                            dest,
-                            win,
-                            remote_recv_slot + off,
-                            win,
-                            fx.Int64(in_off)
-                            + fx.Int64(dest) * fx.Int64(slice_bytes)
-                            + off,
-                            put_bytes,
-                            # Queues are per (source, destination) pair, so
-                            # every peer gets its own even at sdma_queues=1;
-                            # allocating one per peer *per pair* only wastes
-                            # hardware queues. See build_sdma_phases.
-                            dest % fx.Int32(sdma_queues),
-                            coop=cco.CoopScope.THREAD,
-                            signal=False,
-                        )
+                        if const_expr(pipe_groups > 0):
+                            # A group's last chunk carries a remote signal: one
+                            # ATOMIC into the peer's signal_slot(rank, queue), which
+                            # the pipelined reduce waits on.
+                            if (chunk + fx.Int32(1)) % fx.Int32(
+                                pipe_group_chunks
+                            ) == fx.Int32(0):
+                                sdma.put(
+                                    dest,
+                                    win,
+                                    remote_recv_slot + off,
+                                    win,
+                                    fx.Int64(in_off)
+                                    + fx.Int64(dest) * fx.Int64(slice_bytes)
+                                    + off,
+                                    put_bytes,
+                                    dest % fx.Int32(sdma_queues),
+                                    coop=cco.CoopScope.THREAD,
+                                    local_signal=False,
+                                    remote_signal=True,
+                                )
+                            else:
+                                sdma.put(
+                                    dest,
+                                    win,
+                                    remote_recv_slot + off,
+                                    win,
+                                    fx.Int64(in_off)
+                                    + fx.Int64(dest) * fx.Int64(slice_bytes)
+                                    + off,
+                                    put_bytes,
+                                    dest % fx.Int32(sdma_queues),
+                                    coop=cco.CoopScope.THREAD,
+                                    signal=False,
+                                )
+                            atomic_add_u32(posted, 1, ordering="release")
+                        else:
+                            sdma.put(
+                                dest,
+                                win,
+                                remote_recv_slot + off,
+                                win,
+                                fx.Int64(in_off)
+                                + fx.Int64(dest) * fx.Int64(slice_bytes)
+                                + off,
+                                put_bytes,
+                                # Queues are per (source, destination) pair, so
+                                # every peer gets its own even at sdma_queues=1;
+                                # allocating one per peer *per pair* only wastes
+                                # hardware queues. See build_sdma_phases.
+                                dest % fx.Int32(sdma_queues),
+                                coop=cco.CoopScope.THREAD,
+                                signal=False,
+                            )
                         if const_expr(fp8_scatter):
                             scale_off = fx.Int64(
                                 chunk * m_tiles_per_chunk * BLOCK_M

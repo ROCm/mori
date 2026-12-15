@@ -55,6 +55,8 @@ def main():
     parser.add_argument("--scatter", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument("--gather", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument("--schedule", choices=("default", "wo_b"), default="wo_b")
+    parser.add_argument("--pipe-groups", type=int, default=0)
+    parser.add_argument("--sdma-queues", type=int, default=1)
     args = parser.parse_args()
     _, rank, world, uid = _setup_distributed()
     quant = args.quant
@@ -71,7 +73,9 @@ def main():
         schedule=args.schedule,
         scatter_dtype=args.scatter,
         gather_dtype=args.gather,
+        pipe_groups=args.pipe_groups,
     )
+    queues = dict(sdma_queues=args.sdma_queues)
     refs, operands = {}, {}
     for m in ms:
         operands[m] = make_operands(rank, m, n, k, quant)
@@ -85,7 +89,7 @@ def main():
         # and uses its unmodified window_bytes layout.
         alloc_mem = comm.alloc_mem
         comm.alloc_mem = lambda size: alloc_mem(size + 4096)
-        with GemmAllReduceOp(comm, **settings) as op:
+        with GemmAllReduceOp(comm, **settings, **queues) as op:
             comm.alloc_mem = alloc_mem
             assert op.window_bytes == GemmAllReduceOp.window_bytes_for(
                 world, **settings
@@ -135,6 +139,7 @@ def main():
                         physical_m=mp,
                         chunks=cfg.counter_chunks,
                         slot=cfg.counter_shape_index,
+                        pipe_groups=op._pipe_groups_for(cfg, op._row_plan(mp, m)),
                     )
                 )
             worst = 0.0
@@ -196,6 +201,8 @@ def main():
                             schedule=args.schedule,
                             scatter=args.scatter,
                             gather=args.gather,
+                            pipe_groups=args.pipe_groups,
+                            sdma_queues=args.sdma_queues,
                             plans=plans,
                             per_rank_max_rel_l2=values,
                             wire_checks=wires,
