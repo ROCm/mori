@@ -23,6 +23,7 @@
 
 import argparse
 import json
+import os
 import random
 from collections import defaultdict
 from contextlib import ExitStack
@@ -31,7 +32,7 @@ from time import perf_counter_ns
 import numpy as np
 import torch
 from mori.umbp_sparse import SparseRefill
-from mori.umbp_sparse.backends import make_tier
+from mori.umbp_sparse.backends import FileTier, make_tier
 
 
 def main():
@@ -97,6 +98,11 @@ def main():
             store.publish(0, range(rows), {0: host})
             if 0 not in store.owners:
                 raise RuntimeError(f"{name} failed publication")
+            # Direct reads may otherwise pay for buffered fixture writeback
+            # on first access. Keep this barrier out of serving admission.
+            if isinstance(store.backend, FileTier) and store.backend.direct:
+                for segment in store.owners[0][1]:
+                    os.fdatasync(segment.file.fileno())
             stores[name] = store
         host.zero_()
         for iteration in range(args.warmup + args.iterations):

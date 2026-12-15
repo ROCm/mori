@@ -92,22 +92,50 @@ class SparseRefill:
         self.width = width
         self.directory = {}
         self.owners = {}
+        # Failed mirrors still own prompt rows until release. Keep them out
+        # of the storage directory so a retry can publish the same binding.
+        self._host_only = {}
+        self._retired = {}
         self.pending = {}
         self.cancelled_layers = set()
 
+    def _close_unpublished(self, owner, segments):
+        # A cleanup failure must not mask the admission error or strand
+        # sibling segments. These segments were never visible to readers.
+        for segment in segments:
+            try:
+                segment.close()
+            except Exception:
+                self._retired.setdefault(owner, []).append(segment)
+                logger.warning("Deferring KV segment cleanup", exc_info=True)
+
     def publish(self, owner, host_rows, layers):
-        rows = tuple(host_rows)
-        if owner in self.owners or len(set(rows)) != len(rows):
+        rows = tuple(map(integer_index, host_rows))
+        row_set = frozenset(rows)
+        layer_set = frozenset(layers)
+        if owner in self.owners or len(row_set) != len(rows):
             raise ValueError("request or host rows already published")
+        for other, (reserved_layers, reserved_rows) in self._host_only.items():
+            if other == owner:
+                if (layer_set, row_set) != (reserved_layers, reserved_rows):
+                    raise ValueError(
+                        "release the previous admission before replacing it"
+                    )
+            elif not layer_set.isdisjoint(reserved_layers) and not row_set.isdisjoint(
+                reserved_rows
+            ):
+                raise ValueError("overlapping host-only rows")
+        # Validate all bindings before any backend can fail partway through.
+        for layer, host in layers.items():
+            if any(
+                (layer, row) in self.directory or not 0 <= row < host.size(0)
+                for row in rows
+            ):
+                raise ValueError("invalid or overlapping host rows")
         entries = {}
         segments = []
         try:
             for layer, host in layers.items():
-                if any(
-                    (layer, row) in self.directory or not 0 <= row < host.size(0)
-                    for row in rows
-                ):
-                    raise ValueError("invalid or overlapping host rows")
                 if not rows:
                     continue
                 values = _rows(host, self.width)[list(rows)].reshape(-1)
@@ -126,19 +154,19 @@ class SparseRefill:
                     }
                 )
         except (OSError, MemoryError, torch.OutOfMemoryError):
-            for segment in segments:
-                segment.close()
+            self._host_only[owner] = (layer_set, row_set)
+            self._close_unpublished(owner, segments)
             logger.warning(
                 "Could not mirror prefill; retaining host KV for this admission",
                 exc_info=True,
             )
             return
         except BaseException:
-            for segment in segments:
-                segment.close()
+            self._close_unpublished(owner, segments)
             raise
         self.directory.update(entries)
         self.owners[owner] = (tuple(entries), segments)
+        self._host_only.pop(owner, None)
 
     def submit(self, layer, plan, host, destination):
         if layer in self.pending:
@@ -286,6 +314,7 @@ class SparseRefill:
     def release(self, owner, host_rows=()):
         # The engine also supplies its live decode-tail rows before recycling.
         entries, segments = self.owners.get(owner, ((), ()))
+        fallback = self._host_only.get(owner)
         if self.pending:
             live = set(
                 host_rows.tolist() if isinstance(host_rows, torch.Tensor) else host_rows
@@ -297,6 +326,8 @@ class SparseRefill:
                 self.pending.items()
             ):
                 recycled = live | by_layer[layer]
+                if fallback is not None and layer in fallback[0]:
+                    recycled.update(fallback[1])
                 if recycled.isdisjoint(src):
                     continue
                 self._join(reads)
@@ -322,9 +353,16 @@ class SparseRefill:
                 self.owners[owner] = ((), segments[i:])
                 raise
         self.owners.pop(owner, None)
+        self._host_only.pop(owner, None)
+        self._close_unpublished(owner, self._retired.pop(owner, ()))
 
     def close(self):
         self.drain()
+        self._host_only.clear()
         for owner in tuple(self.owners):
             self.release(owner)
+        for owner in tuple(self._retired):
+            self._close_unpublished(owner, self._retired.pop(owner))
+        if self._retired:
+            raise OSError("unpublished KV segments still live, retry close")
         self.backend.close()
