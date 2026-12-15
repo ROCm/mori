@@ -21,9 +21,27 @@
 // SOFTWARE.
 #pragma once
 
+#include <functional>
+
 #include "umbp/distributed/peer/backend/ssd_backend.h"
 
 namespace mori::umbp {
 class SimTransferEngine;
+
+// The payload side of a simulated SSD tier.  Everything else about the tier
+// (segments, dead records, eviction order, staging) is the real code.
+struct SimSsdPayload {
+  // The device I/O of one batch: returns once its time has passed, false if
+  // the I/O fails.
+  using Io = std::function<bool(bool read, uint64_t bytes, size_t operations, bool staged)>;
+  Io io;
+  // A single-flight follower's copy out of its leader's buffer.
+  PeerSsdManager::FanoutCopy copy;
+};
+// The engine's calibrated model: I/O takes its time on the real clock.
+SimSsdPayload SimSsdPayloadOf(SimTransferEngine& engine);
+
+std::unique_ptr<MediumBackend> MakeSimSsdBackend(SsdBackend::Config cfg, SimSsdPayload payload,
+                                                 PoolRuntime runtime = {});
 std::unique_ptr<MediumBackend> MakeSimSsdBackend(SsdBackend::Config cfg, SimTransferEngine& engine);
 }  // namespace mori::umbp

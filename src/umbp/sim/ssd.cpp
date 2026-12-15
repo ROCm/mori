@@ -40,10 +40,10 @@ namespace {
 // Reuse the real segment index; only payload I/O and file identities are virtual.
 class SimSsdTier final : public TierBackend {
  public:
-  SimSsdTier(UMBPSsdConfig cfg, SimTransferEngine& engine)
+  SimSsdTier(UMBPSsdConfig cfg, SimSsdPayload::Io io)
       : TierBackend(StorageTier::LOCAL_SSD),
         cfg_(std::move(cfg)),
-        engine_(engine),
+        io_(std::move(io)),
         index_(cfg_.capacity_bytes),
         segment_size_(cfg_.segment_size_bytes) {
     std::string error;
@@ -95,7 +95,7 @@ class SimSsdTier final : public TierBackend {
     }
     Retire(retired);
     if (writes.empty()) return out;
-    const bool ok = engine_.SimulateStorage(false, bytes, writes.size());
+    const bool ok = io_(false, bytes, writes.size(), true);
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!ok)
@@ -190,7 +190,7 @@ class SimSsdTier final : public TierBackend {
     if (pinned.empty()) return out;
     bool ok = true;
     for (size_t i = 0; i < bytes.size(); ++i)
-      if (bytes[i]) ok = engine_.SimulateStorage(true, bytes[i], operations[i], i != 0) && ok;
+      if (bytes[i]) ok = io_(true, bytes[i], operations[i], i != 0) && ok;
     std::vector<int> retired;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -274,7 +274,7 @@ class SimSsdTier final : public TierBackend {
     }
     Retire(retired);
     if (!prepared) return std::nullopt;
-    const bool ok = engine_.SimulateStorage(false, segment::PrefixBytes(key.size()), 1, false);
+    const bool ok = io_(false, segment::PrefixBytes(key.size()), 1, false);
     std::optional<RecordReservation> out;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -301,8 +301,8 @@ class SimSsdTier final : public TierBackend {
       pending = std::move(it->second);
       pending_.erase(it);
     }
-    const bool ok = engine_.SimulateStorage(false, segment::PrefixBytes(key.size()), 1,
-                                            cfg_.durability.mode == UMBPDurabilityMode::Strict);
+    const bool ok = io_(false, segment::PrefixBytes(key.size()), 1,
+                        cfg_.durability.mode == UMBPDurabilityMode::Strict);
     std::vector<int> retired;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -410,7 +410,7 @@ class SimSsdTier final : public TierBackend {
     retired.clear();
   }
   UMBPSsdConfig cfg_;
-  SimTransferEngine& engine_;
+  SimSsdPayload::Io io_;
   mutable std::mutex mutex_;
   segment::Index index_;
   uint64_t segment_size_;
@@ -421,8 +421,25 @@ class SimSsdTier final : public TierBackend {
 };
 }  // namespace
 
+SimSsdPayload SimSsdPayloadOf(SimTransferEngine& engine) {
+  return {[&engine](bool read, uint64_t bytes, size_t operations, bool staged) {
+            return engine.SimulateStorage(read, bytes, operations, staged);
+          },
+          [&engine](void* dst, const void* src, size_t size) {
+            std::vector<size_t> failed;
+            return engine.Transfer({{TransferRef::HostBytes(const_cast<void*>(src), size), 0,
+                                     TransferRef::HostBytes(dst, size), 0, size, 0}},
+                                   &failed);
+          }};
+}
+
 std::unique_ptr<MediumBackend> MakeSimSsdBackend(SsdBackend::Config cfg,
                                                  SimTransferEngine& engine) {
+  return MakeSimSsdBackend(std::move(cfg), SimSsdPayloadOf(engine));
+}
+
+std::unique_ptr<MediumBackend> MakeSimSsdBackend(SsdBackend::Config cfg, SimSsdPayload payload,
+                                                 PoolRuntime runtime) {
   if (!cfg.ssd.enabled || !cfg.ssd.ssd.enabled || cfg.ssd.ssd.ssd_backend != "file" ||
       cfg.ssd.ssd.layout_mode != UMBPSsdLayoutMode::SegmentedLog) {
     throw std::invalid_argument("sim SSD requires an enabled segmented file backend");
@@ -433,23 +450,17 @@ std::unique_ptr<MediumBackend> MakeSimSsdBackend(SsdBackend::Config cfg,
     auto shard_cfg = cfg.ssd.ssd;
     shard_cfg.capacity_bytes = cfg.ssd.ssd.capacity_bytes / dirs.size();
     if (i == 0) shard_cfg.capacity_bytes += cfg.ssd.ssd.capacity_bytes % dirs.size();
-    shards.push_back(std::make_unique<SimSsdTier>(std::move(shard_cfg), engine));
+    shards.push_back(std::make_unique<SimSsdTier>(std::move(shard_cfg), payload.io));
   }
   std::unique_ptr<TierBackend> tier;
   if (shards.size() == 1)
     tier = std::move(shards[0]);
   else
     tier = std::make_unique<ShardedSsdTier>(std::move(shards), cfg.ssd.ssd.shard_io_threads);
-  auto manager = std::make_unique<PeerSsdManager>(
-      std::move(tier), cfg.ssd.ssd.single_flight_reads,
-      [&engine](void* dst, const void* src, size_t size) {
-        std::vector<size_t> failed;
-        return engine.Transfer({{TransferRef::HostBytes(const_cast<void*>(src), size), 0,
-                                 TransferRef::HostBytes(dst, size), 0, size, 0}},
-                               &failed);
-      });
+  auto manager = std::make_unique<PeerSsdManager>(std::move(tier), cfg.ssd.ssd.single_flight_reads,
+                                                  std::move(payload.copy));
   return std::make_unique<SsdBackend>(
       std::move(cfg), std::move(manager),
-      std::make_unique<SimPageMemorySource>(mori::io::MemoryLocationType::CPU, -1));
+      std::make_unique<SimPageMemorySource>(mori::io::MemoryLocationType::CPU, -1), runtime);
 }
 }  // namespace mori::umbp

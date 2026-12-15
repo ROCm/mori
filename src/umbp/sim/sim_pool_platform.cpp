@@ -52,32 +52,7 @@ class SimPoolPlatform final : public PoolPlatform {
   std::unique_ptr<MediumBackend> CreateBackend(const BackendInstanceConfig& config,
                                                uint64_t page_size,
                                                const PoolClientConfig& pool_config) override {
-    if (config.tier == TierType::SSD) {
-      SsdBackend::Config ssd;
-      ssd.page_size = page_size;
-      ssd.staging_pages = SsdStagingPages(config.ssd_staging_buffer_slots,
-                                          config.ssd.ssd.capacity_bytes, page_size);
-      ssd.staging_use_hugepages = pool_config.ssd_staging_use_hugepages;
-      ssd.staging_hugepage_size = pool_config.ssd_staging_hugepage_size;
-      ssd.ssd = config.ssd;
-      ssd.ssd.enabled = true;
-      ssd.read_lease_ttl =
-          GetEnvMilliseconds("UMBP_SSD_READ_LEASE_MS", std::chrono::milliseconds(3000), 1);
-      return MakeSimSsdBackend(std::move(ssd), *sim_engine_);
-    }
-    const bool hbm = config.tier == TierType::HBM;
-    if (!hbm && config.tier != TierType::DRAM) return nullptr;
-    auto source = std::make_unique<SimPageMemorySource>(
-        hbm ? mori::io::MemoryLocationType::GPU : mori::io::MemoryLocationType::CPU,
-        hbm ? config.hbm.device : -1);
-    static const auto read_lease_ttl = GetEnvMilliseconds(
-        "UMBP_DRAM_READ_LEASE_MS", std::chrono::milliseconds(500), /*min_allowed=*/1);
-    return std::make_unique<PageBackend>(config.tier, page_size, std::move(source),
-                                         hbm ? config.hbm.buffer_sizes : config.dram.buffer_sizes,
-                                         std::chrono::milliseconds{30000}, read_lease_ttl,
-                                         std::chrono::milliseconds{200},
-                                         hbm ? kDefaultDramMaxMrBytes : config.dram.max_mr_bytes,
-                                         hbm ? std::vector<int>{} : config.dram.numa_nodes);
+    return MakeSimBackend(config, page_size, pool_config, SimSsdPayloadOf(*sim_engine_));
   }
   TransferRef LocalUserBytes(void* ptr, size_t size,
                              const TransferRef& registered_ref) const override {
@@ -106,6 +81,39 @@ class SimPoolPlatform final : public PoolPlatform {
 };
 
 }  // namespace
+
+std::unique_ptr<MediumBackend> MakeSimBackend(const BackendInstanceConfig& config,
+                                              uint64_t page_size,
+                                              const PoolClientConfig& pool_config,
+                                              const SimSsdPayload& ssd_payload,
+                                              PoolRuntime runtime) {
+  if (config.tier == TierType::SSD) {
+    SsdBackend::Config ssd;
+    ssd.page_size = page_size;
+    ssd.staging_pages =
+        SsdStagingPages(config.ssd_staging_buffer_slots, config.ssd.ssd.capacity_bytes, page_size);
+    ssd.staging_use_hugepages = pool_config.ssd_staging_use_hugepages;
+    ssd.staging_hugepage_size = pool_config.ssd_staging_hugepage_size;
+    ssd.ssd = config.ssd;
+    ssd.ssd.enabled = true;
+    ssd.read_lease_ttl =
+        GetEnvMilliseconds("UMBP_SSD_READ_LEASE_MS", std::chrono::milliseconds(3000), 1);
+    return MakeSimSsdBackend(std::move(ssd), ssd_payload, runtime);
+  }
+  const bool hbm = config.tier == TierType::HBM;
+  if (!hbm && config.tier != TierType::DRAM) return nullptr;
+  auto source = std::make_unique<SimPageMemorySource>(
+      hbm ? mori::io::MemoryLocationType::GPU : mori::io::MemoryLocationType::CPU,
+      hbm ? config.hbm.device : -1);
+  static const auto read_lease_ttl = GetEnvMilliseconds(
+      "UMBP_DRAM_READ_LEASE_MS", std::chrono::milliseconds(500), /*min_allowed=*/1);
+  return std::make_unique<PageBackend>(config.tier, page_size, std::move(source),
+                                       hbm ? config.hbm.buffer_sizes : config.dram.buffer_sizes,
+                                       std::chrono::milliseconds{30000}, read_lease_ttl,
+                                       std::chrono::milliseconds{200},
+                                       hbm ? kDefaultDramMaxMrBytes : config.dram.max_mr_bytes,
+                                       hbm ? std::vector<int>{} : config.dram.numa_nodes, runtime);
+}
 
 std::shared_ptr<PoolPlatform> MakeSimPoolPlatform(const UMBPSimConfig& sim) {
   return std::make_shared<SimPoolPlatform>(sim);

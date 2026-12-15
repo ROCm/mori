@@ -36,8 +36,20 @@
 
 namespace mori::umbp {
 
+struct BackendInstanceConfig;
+struct PoolClientConfig;
+struct SimSsdPayload;
+
 // Same ownership/freeing contract as HostMemAllocator, without payload pages.
 HostBufferHandle AllocateSimMemory(size_t size);
+
+// One configured backend instance as the simulator builds it: the real
+// DRAM/HBM/SSD metadata code over address space that holds no payload.  `ssd`
+// is an SSD instance's payload side (sim/ssd.h).  Null for any other medium.
+std::unique_ptr<MediumBackend> MakeSimBackend(const BackendInstanceConfig& config,
+                                              uint64_t page_size,
+                                              const PoolClientConfig& pool_config,
+                                              const SimSsdPayload& ssd, PoolRuntime runtime = {});
 
 // Address identities only. PROT_NONE makes accidental payload access fail.
 class SimPageMemorySource final : public PageMemorySource {
