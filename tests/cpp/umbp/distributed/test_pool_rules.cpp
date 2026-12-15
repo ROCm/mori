@@ -265,6 +265,69 @@ TEST(PoolRuleTable, PrintsEveryFieldOfEveryRule) {
   EXPECT_EQ(StateNumber(json, {"default", "weight"}), 0.5) << json;
 }
 
+TEST(PoolRuleTable, ThePrintedFormReadsBackWithItsVersion) {
+  PoolRuleTable table;
+  table.policy = "t";
+  table.version = 1765800000123;  // a master's: a time in milliseconds
+  table.fallback.weight = 0.5;
+  table.by_tag[4] = PoolRule{false, 3.0, false, 30, PoolRulePromote::kOnRead};
+  PoolRuleTable parsed;
+  std::string error;
+  ASSERT_TRUE(
+      ParsePoolRuleTable(PoolRuleTableJson(table), &parsed, &error, PoolRuleTableForm::kPrinted))
+      << error;
+  EXPECT_EQ(parsed.version, table.version);
+  EXPECT_TRUE(SamePoolRules(parsed, table)) << PoolRuleTableJson(parsed);
+  // The same rules whatever the version; not the same once a rule differs.
+  PoolRuleTable other = table;
+  other.version = 1;
+  EXPECT_TRUE(SamePoolRules(other, table));
+  other.by_tag[4].retain_s = 31;
+  EXPECT_FALSE(SamePoolRules(other, table));
+  other = table;
+  other.by_tag.erase(4);
+  EXPECT_FALSE(SamePoolRules(other, table));
+  other = table;
+  other.policy = "u";
+  EXPECT_FALSE(SamePoolRules(other, table));
+  for (const char* bad : {R"({"version": 1.5})", R"({"version": -1})", R"({"version": "7"})"}) {
+    EXPECT_FALSE(ParsePoolRuleTable(bad, &parsed, &error, PoolRuleTableForm::kPrinted)) << bad;
+    EXPECT_NE(error.find("version"), std::string::npos) << error;
+  }
+}
+
+TEST(PoolRuleTable, SeveralPoolsAreOneDocumentTakenWholeOrNotAtAll) {
+  PoolRuleTables tables;
+  tables["kv"].version = 3;
+  tables["state"].version = 9;
+  tables["state"].by_tag[2] = PoolRule{true, 8.0, false, 0, PoolRulePromote::kTier};
+  PoolRuleTables parsed;
+  std::string error;
+  ASSERT_TRUE(
+      ParsePoolRuleTables(PoolRuleTablesJson(tables), &parsed, &error, PoolRuleTableForm::kPrinted))
+      << error;
+  ASSERT_EQ(parsed.size(), 2u);
+  EXPECT_EQ(parsed.at("kv").version, 3u);
+  EXPECT_EQ(parsed.at("state").version, 9u);
+  EXPECT_TRUE(SamePoolRules(parsed.at("kv"), tables.at("kv")));
+  EXPECT_TRUE(SamePoolRules(parsed.at("state"), tables.at("state")));
+  EXPECT_FALSE(parsed.at("state").For(2).demote);
+
+  // As a caller writes them the tables carry no version, and one that cannot
+  // be taken leaves what the caller had.
+  PoolRuleTables kept = {{"mine", PoolRuleTable{}}};
+  EXPECT_FALSE(ParsePoolRuleTables(PoolRuleTablesJson(tables), &kept, &error));
+  EXPECT_NE(error.find("version"), std::string::npos) << error;
+  EXPECT_FALSE(ParsePoolRuleTables(R"({"pools": {"a": {}, "b": {"default": {"weight": 0}}}})",
+                                   &kept, &error));
+  EXPECT_NE(error.find("pools.b"), std::string::npos) << error;
+  EXPECT_FALSE(ParsePoolRuleTables(R"({"pools": {"": {}}})", &kept, &error));
+  EXPECT_NE(error.find("a pool needs a name"), std::string::npos) << error;
+  EXPECT_FALSE(ParsePoolRuleTables(R"({"tables": {}})", &kept, &error));
+  ASSERT_EQ(kept.size(), 1u);
+  EXPECT_EQ(kept.count("mine"), 1u);
+}
+
 TEST(PoolRules, UnclassifiedKeysAreUntouchedByAnyTable) {
   Fixture f;
   ASSERT_TRUE(f.rules.SetTableJson(

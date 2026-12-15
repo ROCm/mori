@@ -21,9 +21,6 @@
 // SOFTWARE.
 #include "umbp/distributed/pool/pool_rules.h"
 
-#include <google/protobuf/struct.pb.h>
-#include <google/protobuf/util/json_util.h>
-
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -35,161 +32,13 @@
 namespace mori::umbp {
 namespace {
 
-using google::protobuf::Struct;
-using google::protobuf::Value;
-
 int64_t SteadyNowNs() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
 }
 
-const char* PromoteName(PoolRulePromote promote) {
-  switch (promote) {
-    case PoolRulePromote::kNever:
-      return "never";
-    case PoolRulePromote::kOnRead:
-      return "on_read";
-    case PoolRulePromote::kTier:
-      break;
-  }
-  return "tier";
-}
-
-bool Fail(std::string* error, std::string message) {
-  if (error != nullptr) *error = std::move(message);
-  return false;
-}
-
-bool ParseStruct(std::string_view json, Struct* out, std::string* error) {
-  const auto status = google::protobuf::util::JsonStringToMessage(std::string(json), out);
-  if (!status.ok()) return Fail(error, "not valid JSON: " + std::string(status.message()));
-  return true;
-}
-
-// `rule` starts as the inherited default; only the fields present overwrite it.
-bool ParseRule(const Value& value, const std::string& where, PoolRule* rule, std::string* error) {
-  if (value.kind_case() != Value::kStructValue) return Fail(error, where + " must be an object");
-  for (const auto& [name, field] : value.struct_value().fields()) {
-    if (name == "admit" || name == "demote") {
-      if (field.kind_case() != Value::kBoolValue) {
-        return Fail(error, where + "." + name + " must be true or false");
-      }
-      (name == "admit" ? rule->admit : rule->demote) = field.bool_value();
-    } else if (name == "weight") {
-      if (field.kind_case() != Value::kNumberValue || !(field.number_value() > 0.0) ||
-          !std::isfinite(field.number_value())) {
-        return Fail(error, where + ".weight must be a number above 0");
-      }
-      rule->weight = field.number_value();
-    } else if (name == "retain_s") {
-      if (field.kind_case() != Value::kNumberValue || field.number_value() < 0.0 ||
-          field.number_value() > 4294967295.0) {
-        return Fail(error, where + ".retain_s must be a number of seconds, 0 or more");
-      }
-      rule->retain_s = static_cast<uint32_t>(field.number_value());
-    } else if (name == "promote") {
-      const std::string text =
-          field.kind_case() == Value::kStringValue ? field.string_value() : std::string();
-      if (text == "tier") {
-        rule->promote = PoolRulePromote::kTier;
-      } else if (text == "never") {
-        rule->promote = PoolRulePromote::kNever;
-      } else if (text == "on_read") {
-        rule->promote = PoolRulePromote::kOnRead;
-      } else {
-        return Fail(error, where + ".promote must be \"tier\", \"never\" or \"on_read\"");
-      }
-    } else {
-      return Fail(error, where + " has an unknown field \"" + name + "\"");
-    }
-  }
-  return true;
-}
-
-bool ParseTable(const Struct& root, PoolRuleTable* out, std::string* error) {
-  PoolRuleTable table;
-  for (const auto& [name, field] : root.fields()) {
-    if (name != "policy" && name != "default" && name != "rules") {
-      return Fail(error, "unknown field \"" + name + "\"");
-    }
-  }
-  auto policy = root.fields().find("policy");
-  if (policy != root.fields().end()) {
-    if (policy->second.kind_case() != Value::kStringValue) {
-      return Fail(error, "policy must be a string");
-    }
-    table.policy = policy->second.string_value();
-  }
-  auto fallback = root.fields().find("default");
-  if (fallback != root.fields().end() &&
-      !ParseRule(fallback->second, "default", &table.fallback, error)) {
-    return false;
-  }
-  auto rules = root.fields().find("rules");
-  if (rules != root.fields().end()) {
-    if (rules->second.kind_case() != Value::kStructValue) {
-      return Fail(error, "rules must be an object keyed by tag");
-    }
-    for (const auto& [tag_text, value] : rules->second.struct_value().fields()) {
-      // Only the plain decimal form: no sign, no space, no leading zero.  Then two
-      // keys of the object cannot name one tag, and which of them would win (the
-      // order of a JSON object's members is not kept) is never a question.
-      const bool digits = !tag_text.empty() && tag_text.size() <= 10 &&
-                          std::all_of(tag_text.begin(), tag_text.end(),
-                                      [](char c) { return c >= '0' && c <= '9'; });
-      const bool canonical = digits && (tag_text.size() == 1 || tag_text.front() != '0');
-      const unsigned long long tag = canonical ? std::stoull(tag_text) : 0;
-      if (!canonical || tag > 4294967295ULL) {
-        return Fail(error, "rules key \"" + tag_text + "\" is not a tag number");
-      }
-      PoolRule rule = table.fallback;
-      if (!ParseRule(value, "rules." + tag_text, &rule, error)) return false;
-      table.by_tag[static_cast<uint32_t>(tag)] = rule;
-    }
-  }
-  *out = std::move(table);
-  return true;
-}
-
-void RuleToStruct(const PoolRule& rule, Struct* out) {
-  auto& fields = *out->mutable_fields();
-  fields["admit"].set_bool_value(rule.admit);
-  fields["weight"].set_number_value(rule.weight);
-  fields["demote"].set_bool_value(rule.demote);
-  fields["retain_s"].set_number_value(rule.retain_s);
-  fields["promote"].set_string_value(PromoteName(rule.promote));
-}
-
-void TableToStruct(const PoolRuleTable& table, Struct* out) {
-  auto& fields = *out->mutable_fields();
-  fields["policy"].set_string_value(table.policy);
-  fields["version"].set_number_value(static_cast<double>(table.version));
-  RuleToStruct(table.fallback, fields["default"].mutable_struct_value());
-  auto* rules = fields["rules"].mutable_struct_value();
-  for (const auto& [tag, rule] : table.by_tag) {
-    RuleToStruct(rule, (*rules->mutable_fields())[std::to_string(tag)].mutable_struct_value());
-  }
-}
-
-std::string StructJson(const Struct& message) {
-  std::string json;
-  google::protobuf::util::MessageToJsonString(message, &json);
-  return json;
-}
-
 }  // namespace
-
-bool ParsePoolRuleTable(std::string_view json, PoolRuleTable* out, std::string* error) {
-  Struct root;
-  return ParseStruct(json, &root, error) && ParseTable(root, out, error);
-}
-
-std::string PoolRuleTableJson(const PoolRuleTable& table) {
-  Struct root;
-  TableToStruct(table, &root);
-  return StructJson(root);
-}
 
 PoolRules::PoolRules(std::mutex* lock, PoolPlacements* keys)
     : lock_(lock),
@@ -297,16 +146,7 @@ void PoolRules::RefreshFlagsLocked() {
 }
 
 bool PoolRules::SetTable(const std::string& pool, PoolRuleTable table, std::string* error) {
-  if (pool.empty()) return Fail(error, "a pool needs a name");
-  const auto valid = [](const PoolRule& rule) {
-    return rule.weight > 0.0 && std::isfinite(rule.weight);
-  };
-  if (!valid(table.fallback)) return Fail(error, "default.weight must be a number above 0");
-  for (const auto& [tag, rule] : table.by_tag) {
-    if (!valid(rule)) {
-      return Fail(error, "rules." + std::to_string(tag) + ".weight must be a number above 0");
-    }
-  }
+  if (!CheckPoolRuleTable(pool, table, error)) return false;
   std::lock_guard<std::mutex> lock(*lock_);
   Pool& target = pools_[PoolIndexLocked(pool)];
   table.version = target.table.version + 1;
@@ -322,28 +162,10 @@ bool PoolRules::SetTableJson(const std::string& pool, std::string_view json, std
 }
 
 bool PoolRules::LoadJson(std::string_view json, std::string* error) {
-  Struct root;
-  if (!ParseStruct(json, &root, error)) return false;
-  auto pools = root.fields().find("pools");
-  if (pools == root.fields().end() || pools->second.kind_case() != Value::kStructValue) {
-    return Fail(error, "expected {\"pools\": {\"<pool>\": {...}}}");
-  }
-  // Parse everything before applying anything: a file is taken whole or not at all.
-  std::vector<std::pair<std::string, PoolRuleTable>> parsed;
-  for (const auto& [name, value] : pools->second.struct_value().fields()) {
-    // Everything SetTable would refuse is refused here, before any table is applied.
-    if (name.empty()) return Fail(error, "a pool needs a name");
-    if (value.kind_case() != Value::kStructValue) {
-      return Fail(error, "pools." + name + " must be an object");
-    }
-    PoolRuleTable table;
-    std::string reason;
-    if (!ParseTable(value.struct_value(), &table, &reason)) {
-      return Fail(error, "pools." + name + ": " + reason);
-    }
-    parsed.emplace_back(name, std::move(table));
-  }
-  for (auto& [name, table] : parsed) {
+  // Parsed and checked before anything is applied: a file is taken whole or not at all.
+  PoolRuleTables tables;
+  if (!ParsePoolRuleTables(json, &tables, error)) return false;
+  for (auto& [name, table] : tables) {
     if (!SetTable(name, std::move(table), error)) return false;
   }
   return true;
@@ -351,7 +173,10 @@ bool PoolRules::LoadJson(std::string_view json, std::string* error) {
 
 bool PoolRules::LoadFile(const std::string& path, std::string* error) {
   std::ifstream in(path);
-  if (!in) return Fail(error, "cannot read " + path);
+  if (!in) {
+    if (error != nullptr) *error = "cannot read " + path;
+    return false;
+  }
   std::ostringstream text;
   text << in.rdbuf();
   return LoadJson(text.str(), error);
@@ -402,7 +227,7 @@ PoolRules::PutDecision PoolRules::OnPut(const std::string& pool, uint32_t tag, u
   decision.cls.tag = tag;
   Pool& owner = pools_[decision.cls.pool];
   const PoolRule& rule = owner.table.For(tag);
-  ClassStats& stats = owner.classes[tag].stats;
+  PoolClassCounters& stats = owner.classes[tag].stats;
   ++stats.declared;
   decision.admit = rule.admit;
   decision.entry_tier_only = !rule.demote;
@@ -531,7 +356,7 @@ void PoolRules::OnMoved(PoolPlacedKey* key, uint32_t backend_id, TierType tier, 
   // A read that found the key on the target first has repointed it already
   // (OnRepointed); the move is counted all the same.
   RelocateLocked(key, backend_id, tier, bytes);
-  ClassStats& stats = ClassOfLocked(record).stats;
+  PoolClassCounters& stats = ClassOfLocked(record).stats;
   if (promotion) {
     ++stats.promoted;
     stats.promoted_bytes += bytes;
@@ -573,7 +398,7 @@ void PoolRules::OnDropped(PoolPlacedKey* key) {
 
 void PoolRules::OnRefused(ClassId cls, uint64_t bytes) {
   if (!cls) return;
-  ClassStats& stats = pools_[cls.pool].classes[cls.tag].stats;
+  PoolClassCounters& stats = pools_[cls.pool].classes[cls.tag].stats;
   ++stats.refused;
   stats.refused_bytes += bytes;
 }
@@ -747,98 +572,23 @@ void PoolRules::ListObjects(uint64_t cursor, uint64_t epoch, size_t max_objects,
 std::string PoolRules::StateJson(const std::vector<EvictionWatermarks>& eviction) const {
   // Copied under the lock and written out after it: every put and get decision
   // waits on this mutex, and building the JSON takes far longer than the copy.
-  struct PoolCopy {
-    std::string name;
-    PoolRuleTable table;
-    std::vector<std::pair<uint32_t, ClassStats>> classes;
-  };
-  std::vector<PoolCopy> pools;
-  double now_unix_s = 0;
+  PoolRulesState state;
+  state.started_unix_s = started_unix_s_;
+  state.eviction = eviction;
   {
     std::lock_guard<std::mutex> lock(*lock_);
-    now_unix_s =
+    state.now_unix_s =
         std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-    pools.reserve(pools_.size());
+    state.pools.reserve(pools_.size());
     for (const auto& pool : pools_) {
-      pools.push_back({pool.name, pool.table, {}});
-      pools.back().classes.reserve(pool.classes.size());
-      for (const auto& [tag, cls] : pool.classes) pools.back().classes.emplace_back(tag, cls.stats);
-    }
-  }
-  Struct root;
-  auto& top = *root.mutable_fields();
-  // When this document was made, on the clock started_unix_s is on.
-  top["now_unix_s"].set_number_value(now_unix_s);
-  auto* watermarks = top["eviction_watermarks"].mutable_struct_value();
-  for (const auto& entry : eviction) {
-    auto& fields =
-        *(*watermarks->mutable_fields())[entry.backend].mutable_struct_value()->mutable_fields();
-    fields["tier"].set_string_value(TierTypeName(entry.tier));
-    fields["high"].set_number_value(entry.high);
-    fields["low"].set_number_value(entry.low);
-  }
-  auto* edges = top["idle_bucket_upper_s"].mutable_list_value();
-  for (size_t bucket = 0; bucket + 1 < kAgeBuckets; ++bucket) {
-    edges->add_values()->set_number_value(static_cast<double>(uint64_t{1} << bucket));
-  }
-  top["started_unix_s"].set_number_value(static_cast<double>(started_unix_s_));
-  auto* pools_json = top["pools"].mutable_struct_value();
-  for (const auto& pool : pools) {
-    auto& entry =
-        *(*pools_json->mutable_fields())[pool.name].mutable_struct_value()->mutable_fields();
-    TableToStruct(pool.table, entry["table"].mutable_struct_value());
-    auto* classes = entry["classes"].mutable_struct_value();
-    for (const auto& [tag, stats] : pool.classes) {
-      auto& fields = *(*classes->mutable_fields())[std::to_string(tag)]
-                          .mutable_struct_value()
-                          ->mutable_fields();
-      const auto number = [&fields](const char* name, double value) {
-        fields[name].set_number_value(value);
-      };
-      number("declared", static_cast<double>(stats.declared));
-      number("admitted", static_cast<double>(stats.admitted));
-      number("admitted_bytes", static_cast<double>(stats.admitted_bytes));
-      number("declined", static_cast<double>(stats.declined));
-      number("declined_bytes", static_cast<double>(stats.declined_bytes));
-      number("refused", static_cast<double>(stats.refused));
-      number("refused_bytes", static_cast<double>(stats.refused_bytes));
-      number("reads", static_cast<double>(stats.reads));
-      number("read_bytes", static_cast<double>(stats.read_bytes));
-      number("touches", static_cast<double>(stats.touches));
-      number("demoted", static_cast<double>(stats.demoted));
-      number("demoted_bytes", static_cast<double>(stats.demoted_bytes));
-      number("promoted", static_cast<double>(stats.promoted));
-      number("promoted_bytes", static_cast<double>(stats.promoted_bytes));
-      number("dropped", static_cast<double>(stats.dropped));
-      number("dropped_bytes", static_cast<double>(stats.dropped_bytes));
-      number("dropped_unread", static_cast<double>(stats.dropped_unread));
-      number("mean_residency_s",
-             stats.dropped == 0 ? 0.0 : stats.residency_s / static_cast<double>(stats.dropped));
-      auto* reuse = fields["reuse_by_idle"].mutable_list_value();
-      for (uint64_t count : stats.reuse_by_idle) {
-        reuse->add_values()->set_number_value(static_cast<double>(count));
-      }
-      number("lost", static_cast<double>(stats.lost));
-      auto* lost = fields["lost_by_idle"].mutable_list_value();
-      for (uint64_t count : stats.lost_by_idle) {
-        lost->add_values()->set_number_value(static_cast<double>(count));
-      }
-      auto& by_tier = *fields["reads_by_tier"].mutable_struct_value()->mutable_fields();
-      auto& bytes_by_tier = *fields["read_bytes_by_tier"].mutable_struct_value()->mutable_fields();
-      for (const auto& [tier, counts] : stats.reads_by_tier) {
-        by_tier[tier].set_number_value(static_cast<double>(counts.first));
-        bytes_by_tier[tier].set_number_value(static_cast<double>(counts.second));
-      }
-      auto* live = fields["live"].mutable_struct_value();
-      for (const auto& [tier, counts] : stats.live) {
-        auto& tier_fields =
-            *(*live->mutable_fields())[tier].mutable_struct_value()->mutable_fields();
-        tier_fields["keys"].set_number_value(static_cast<double>(counts.first));
-        tier_fields["bytes"].set_number_value(static_cast<double>(counts.second));
+      state.pools.push_back({pool.name, pool.table, {}});
+      state.pools.back().classes.reserve(pool.classes.size());
+      for (const auto& [tag, cls] : pool.classes) {
+        state.pools.back().classes.emplace_back(tag, cls.stats);
       }
     }
   }
-  return StructJson(root);
+  return PoolRulesStateJson(state);
 }
 
 }  // namespace mori::umbp
