@@ -177,20 +177,22 @@ class DeviceWindow:
             or not ids.size(1)
         ):
             raise ValueError("invalid device selection or ordinal")
-        _refill[(ids.numel(),)](
-            self.addr,
-            ids,
-            self.out,
-            ids.stride(0),
-            self.history,
-            self.out.size(1),
-            self.tags,
-            ordinal,
-            ordinal.stride(0),
-            self.reuse,
-            self.stats,
-            ids.size(1),
-        )
+        # Launch on the device that owns the mapping and its consumer stream.
+        with torch.cuda.device(self.out.device):
+            _refill[(ids.numel(),)](
+                self.addr,
+                ids,
+                self.out,
+                ids.stride(0),
+                self.history,
+                self.out.size(1),
+                self.tags,
+                ordinal,
+                ordinal.stride(0),
+                self.reuse,
+                self.stats,
+                ids.size(1),
+            )
 
     def close(self):
         if self.source is not None:

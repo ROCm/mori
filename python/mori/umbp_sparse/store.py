@@ -103,11 +103,15 @@ class SparseKV:
         )
         self._allocations = {}
         self._pending = {}
+        self._closing = False
+
+    def _require_open(self):
+        if self._closing:
+            raise RuntimeError("store closed")
 
     def publish(self, blocks):
         """Seal a snapshot in logical block order. Source may be reused on return."""
-        if self._tier is None:
-            raise RuntimeError("store closed")
+        self._require_open()
         if blocks.ndim < 2 or not blocks.numel():
             raise ValueError("expected nonempty blocks")
         count = len(blocks)
@@ -127,6 +131,7 @@ class SparseKV:
 
     def submit(self, handle, rows, destination, slots):
         """Queue a gather. Indices are host integers. Slots must be distinct."""
+        self._require_open()
         entry = self._allocations[handle]
         src = tuple(map(index, rows))
         dst = tuple(map(index, slots))
@@ -158,6 +163,7 @@ class SparseKV:
         completion. Calls on different streams require producer ordering.
         A backend without device indexing stages the plan on the host.
         """
+        self._require_open()
         entry = self._allocations[handle]
         if (
             rows.device != self._device
@@ -217,8 +223,7 @@ class SparseKV:
         The caller orders requests and retains the returned binding until all
         uses finish. The binding owns its storage independently of this store.
         """
-        if self._tier is None:
-            raise RuntimeError("store closed")
+        self._require_open()
         bind = (
             provider
             if provider is not None
@@ -241,6 +246,7 @@ class SparseKV:
 
     def step(self, consumers):
         """Bind consumer IDs to ordered source IDs for one decode generation."""
+        self._require_open()
         return SparseStep(self, consumers)
 
     def discard(self, ticket):
@@ -256,15 +262,21 @@ class SparseKV:
         self._allocations[handle].segment.close()
         del self._allocations[handle]
 
+    def _close_tier(self):
+        # A failed segment release still needs its backend on the next close.
+        if not self._allocations:
+            self._tier.close()
+            self._tier = None
+
     def close(self):
-        """Discard pending reads without writing slots, then release storage."""
+        """Drain reads and release storage. Retry close after a cleanup failure."""
         if self._tier is None:
             return
+        self._closing = True
         # Unwind every read before closing any of its segments, including
         # when a backend reports a failed read during cancellation.
         with ExitStack() as cleanup:
-            cleanup.callback(self._tier.close)
-            self._tier = None
+            cleanup.callback(self._close_tier)
             for handle in self._allocations:
                 cleanup.callback(self.release, handle)
             while self._pending:
