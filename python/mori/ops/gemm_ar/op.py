@@ -360,8 +360,15 @@ def _pipe_constraint(
     """Why the op cannot run ``pipe_groups``, or None (always None when it is 0)."""
     if not pipe_groups:
         return None
-    if not isinstance(pipe_groups, int) or not 1 <= pipe_groups <= 4:
-        return f"pipe_groups must be 0 (off) or 1-4, got {pipe_groups!r}"
+    if not isinstance(pipe_groups, int) or not 2 <= pipe_groups <= 4:
+        # One group is not a pipe: its reduce waits for the whole scatter, as the
+        # default schedule's does, while it still pays for the pipe's in-order
+        # posts and remote signals, and runs without the drain, whose quiet
+        # re-rings a lost doorbell before any cross-rank wait.
+        return (
+            f"pipe_groups must be 0 (off) or 2-4, got {pipe_groups!r} "
+            "(one group pipelines nothing)"
+        )
     if quant == BF16_QUANT:
         return (
             "pipe_groups needs an fp8 quantisation: the BF16 GEMM has no pipe epilogue"
@@ -677,14 +684,15 @@ class GemmAllReduceOp:
     The window cannot grow once allocated, so size ``m_max`` for the largest M
     the deployment will see, not for the first one it does.
 
-    ``pipe_groups`` (off by default; 1-4, BF16 on both wire legs, world_size <= 4)
+    ``pipe_groups`` (off by default; 2-4, BF16 on both wire legs, world_size <= 4)
     pipelines the reduce and the gather behind the scatter. The GEMM posts every
     destination's chunks in order and signals each of ``pipe_groups`` groups; one
     kernel then reduces each group as it lands and posts its gather on the scatter's
     own queue, with no drain kernel and no barrier between the legs. An M whose plan
-    cannot pipeline (relaxed rows, or chunk bands that do not divide) keeps the
-    default schedule. Measured on DeepSeek-V4.1-Flash ``wo_b`` at TP4: see the
-    README's "Pipelined reduce and gather".
+    cannot pipeline (relaxed rows, chunk bands that do not divide, or a chunk count
+    with no divisor from 2 to ``pipe_groups``, such as 3, 5 or 7 chunks at 2 groups)
+    keeps the default schedule. Measured on DeepSeek-V4.1-Flash ``wo_b`` at TP4: see
+    the README's "Pipelined reduce and gather".
     """
 
     #: Which of ``build_sdma_phases``' sequences this op runs: the split one is
@@ -1018,17 +1026,20 @@ class GemmAllReduceOp:
     def _pipe_groups_for(self, cfg: ArConfig, row_plan: _RowPlan) -> int:
         """The signal groups this M's plan runs: the largest g <= ``pipe_groups``
         that divides its chunks, or 0 where the plan cannot pipeline (relaxed rows,
-        chunk bands that do not divide, the BF16 GEMM), which keeps the default
-        schedule."""
+        chunk bands that do not divide, the BF16 GEMM, or a g of 1), which keeps the
+        default schedule."""
         if not self.pipe_groups or self.quant == BF16_QUANT or row_plan.relaxed_rows:
             return 0
         bands = row_plan.m_pad // self.world_size // self.block_m
         if row_plan.chunk_bands and bands % row_plan.chunk_bands:
             return 0
         chunks = cfg.counter_chunks
-        return max(
+        groups = max(
             g for g in range(1, min(self.pipe_groups, chunks) + 1) if chunks % g == 0
         )
+        # One group pipelines nothing (an odd chunk count at 2 groups; 1, 5 or 7
+        # chunks at any): such an M keeps the default schedule, and its drain.
+        return groups if groups > 1 else 0
 
     def _output_view(self, cfg: ArConfig, m: int) -> torch.Tensor:
         """What :meth:`__call__` returns: the whole all-reduced ``[m, n]``."""

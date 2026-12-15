@@ -57,7 +57,15 @@ def main():
     parser.add_argument("--schedule", choices=("default", "wo_b"), default="wo_b")
     parser.add_argument("--pipe-groups", type=int, default=0)
     parser.add_argument("--sdma-queues", type=int, default=1)
+    parser.add_argument(
+        "--ms",
+        default="",
+        help="comma-separated M values instead of 4200,8200,11264,16384 (and, at "
+        "TP8, 13312 and 9216)",
+    )
     args = parser.parse_args()
+    if args.ms and args.scatter == "fp8":
+        parser.error("--scatter fp8 checks the wire at M=4200 and 8200: no --ms")
     _, rank, world, uid = _setup_distributed()
     quant = args.quant
     n, k = (7168 if quant == "blockscale" else 5120), 2048
@@ -65,6 +73,8 @@ def main():
     ms = [4200, 8200, 11264, 16384]
     if world == 8:
         ms += [13312, 9216]  # same physical M as tuned 8200, different counters
+    if args.ms:
+        ms = [int(m) for m in args.ms.split(",")]
     settings = dict(
         n=n,
         k=k,

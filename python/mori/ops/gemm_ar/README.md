@@ -611,14 +611,15 @@ What goes away:
 
 | | |
 |---|---|
-| `pipe_groups` | 1-4 |
+| `pipe_groups` | 2-4; 1 is refused, it pipelines nothing |
 | Quantisation | an fp8 one; the BF16 GEMM has no pipe epilogue |
 | Wire | BF16 on both legs |
 | World size | ≤ 4. Its counters live in the gather's band counters, so `gather_bands` must be ≥ 8 (the default). |
 
 - **Per M.** Each M takes the largest group count ≤ `pipe_groups` that divides its chunks.
   An M whose plan cannot pipeline keeps the default schedule on the same instance: `wo_b`'s
-  relaxed-row plans, or chunk bands that do not divide.
+  relaxed-row plans, chunk bands that do not divide, or a chunk count with no divisor from
+  2 to `pipe_groups` (3, 5 or 7 chunks at `pipe_groups=2`; 1, 5 or 7 at any).
 - **The window** is unchanged.
 - **The benchmark:** `bench_gemm_ar.py --pipe-groups N` (fused-sdma).
 
@@ -649,7 +650,10 @@ which times one call per graph, agrees: 1547.4 µs with `--pipe-groups 0` and 15
 `--pipe-groups 2`.
 
 The A/A noise was 0.02-0.10%. `pipe_groups=4` was worse than 2 at 4096-16384 (at 16384,
-1517.8 against 1508.0). `pipe_groups=1` equals the baseline: it pipelines nothing.
+1517.8 against 1508.0). `pipe_groups=1` equals the baseline: it pipelines nothing. One group
+still posts in order and signals, and it runs without the drain that re-rings a lost
+doorbell before the cross-rank wait, so the op refuses `pipe_groups=1` and runs the default
+schedule at an M whose chunks would give one group.
 
 Two more savings were measured with the pipe and are not in the op:
 - fewer scatter chunks at M=4096 and 8192;

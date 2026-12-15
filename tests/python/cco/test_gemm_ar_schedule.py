@@ -187,8 +187,12 @@ def test_invalid_modes_fail_before_allocation(make_op, kwargs):
         # wo_b's Flash plans at 4200/8200 relax the rows and 11264's chunk bands do
         # not divide its 11 bands: those keep the default schedule.
         ("wo_b", {4200: 0, 8200: 0, 11264: 0, 16384: 2}),
-        # 5, 3 and 1 chunks take 1 group; 16384's 8 chunks take 2.
-        ("default", {4200: 1, 8200: 1, 11264: 1, 16384: 2}),
+        # 5, 3 and 1 chunks would take 1 group, which pipelines nothing: those keep
+        # the default schedule too. 16384's 8 chunks take 2.
+        ("default", {4200: 0, 8200: 0, 11264: 0, 16384: 2}),
+        # 2, 4, 6 and 8 chunks (padded to 2048, 4096, 12288 and 16384): every M
+        # pipelines, as in the tp4-mxfp8-pipe-default case below.
+        ("default", {2000: 2, 4000: 2, 12000: 2, 16384: 2}),
     ],
 )
 def test_pipe_groups_per_plan(make_op, schedule, expect):
@@ -208,7 +212,8 @@ def test_pipe_groups_per_plan(make_op, schedule, expect):
 @pytest.mark.parametrize(
     "world,kwargs,match",
     [
-        (4, dict(pipe_groups=5), r"0 \(off\) or 1-4"),
+        (4, dict(pipe_groups=5), r"0 \(off\) or 2-4"),
+        (4, dict(pipe_groups=1), r"0 \(off\) or 2-4, got 1 \(one group pipelines"),
         (4, dict(pipe_groups=2, gather_dtype="fp8"), "BF16 on both"),
         (4, dict(pipe_groups=2, scatter_dtype="fp8"), "BF16 on both"),
         (8, dict(pipe_groups=2), "world_size <= 4"),
@@ -290,7 +295,8 @@ _WORKER = Path(__file__).resolve().parent / "gemm_ar_schedule_worker.py"
             marks=pytest.mark.gpu_group,
         ),
         # pipe_groups beside wo_b's relaxed-row plans (mixed pipelined and default
-        # calls on one op), and with every M pipelined.
+        # calls on one op), and with every M pipelined, at 2-8 chunks: at the
+        # worker's own M values the default schedule pipelines only 16384.
         pytest.param(
             4,
             ["--quant", "mxfp8", "--pipe-groups", "2"],
@@ -299,7 +305,16 @@ _WORKER = Path(__file__).resolve().parent / "gemm_ar_schedule_worker.py"
         ),
         pytest.param(
             4,
-            ["--quant", "mxfp8", "--schedule", "default", "--pipe-groups", "2"],
+            [
+                "--quant",
+                "mxfp8",
+                "--schedule",
+                "default",
+                "--pipe-groups",
+                "2",
+                "--ms",
+                "2000,4000,12000,16384",
+            ],
             id="tp4-mxfp8-pipe-default",
             marks=pytest.mark.gpu_group,
         ),
