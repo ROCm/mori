@@ -41,7 +41,7 @@ class PeerServiceServer {
   //
   // SSD read staging (PrepareSsdRead/ReleaseSsdLease) was removed in the
   // backend-agnostic refactor Phase 0 — SSD is unwired from the distributed
-  // data plane.
+  // data plane (see design-backend-agnostic-refactor.md).
   PeerServiceServer(PeerPool& pool, std::vector<uint8_t> engine_desc_bytes = {},
                     MetricSink* metric_sink = nullptr);
   // Source-compatible adapter for embedders that have not created a Pool yet.

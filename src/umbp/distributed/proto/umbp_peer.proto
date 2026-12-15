@@ -8,9 +8,10 @@ service UMBPPeer {
 
   // PrepareSsdRead / ReleaseSsdLease (SSD read-staging lease protocol) were
   // removed in the backend-agnostic refactor Phase 0: SSD is unwired from the
-  // distributed data plane. SSD returns post-refactor as an
-  // SsdBackend : MediumBackend adapter that will not reuse this lease shape —
-  // do not reuse these RPC names for anything else in the meantime.
+  // distributed data plane (see design-backend-agnostic-refactor.md). SSD
+  // returns post-refactor as an SsdBackend : MediumBackend adapter that will
+  // not reuse this lease shape — do not reuse these RPC names for anything
+  // else in the meantime.
 
   // DRAM/HBM allocator + key map (new — peer is now the canonical owner).
   rpc AllocateSlot(AllocateSlotRequest) returns (AllocateSlotResponse);
@@ -42,7 +43,7 @@ message GetPeerInfoResponse {
   // SSD capacity is reported via heartbeat tier_capacities, not here.
   reserved 6, 7;  // ssd_staging_mem_desc, ssd_staging_size — SSD read-staging
                   // buffer publication, removed with the lease protocol
-                  // (Phase 0 of the backend-agnostic refactor)
+                  // (Phase 0 of design-backend-agnostic-refactor.md)
   reserved "ssd_staging_mem_desc", "ssd_staging_size";
 
   reserved 8, 9;  // dram_memory_descs, dram_page_size — a flat, single-medium

@@ -337,3 +337,4 @@ docker exec <mori-container> bash -c "cd <repo> && ninja -C build && \
 - `transfer/mori_io_engine.{h,cpp}` — RDMA, bounce buffers, `PeerDirectory`
 - `transfer/composite_transfer_engine.{h,cpp}` — fan-out registration,
   per-pair dispatch; the "no chaining" note is here
+- `doc/design-backend-agnostic-refactor.md` §4
