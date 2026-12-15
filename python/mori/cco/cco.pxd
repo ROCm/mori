@@ -77,6 +77,7 @@ cdef extern from "mori/cco/cco.hpp" namespace "mori::cco":
 
     cdef struct ccoSdmaContext:
         uint32_t sdmaNumQueue
+        uint32_t sdmaPairedEngines
         SdmaQueueDeviceHandle** deviceHandles
         uint64_t* signalBuf
         uint64_t** peerSignalPtrs

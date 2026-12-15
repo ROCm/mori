@@ -88,6 +88,18 @@ void ccoSdmaReportNoQueues(bool asked, int requestedChannels, const char* why) {
 }
 
 #if BUILD_CCO_SDMA
+// Whether each LSA peer's queues q and q ^ 1 (q even) sit on different engines; the self slot
+// (loopback) is not checked. `engines` is lsaSize x n, like the slots.
+bool ccoSdmaPairsSplit(const ccoComm* comm, int n, const std::vector<uint32_t>& engines) {
+  if (n < 2 || n % 2 != 0) return false;
+  for (int lsa = 0; lsa < comm->lsaSize; lsa++) {
+    if (lsa == comm->lsaRank) continue;
+    for (int q = 0; q < n; q += 2)
+      if (engines[lsa * n + q] == engines[lsa * n + q + 1]) return false;
+  }
+  return true;
+}
+
 // This rank's queue slots [lsaSize * n], indexed by lsaRank; returns n, or 0 and sets `why`.
 //
 // SDMA reaches the LSA team: a copy engine addresses the same flat VA as the CUs. Queues are keyed
@@ -97,8 +109,10 @@ void ccoSdmaReportNoQueues(bool asked, int requestedChannels, const char* why) {
 //   a queue of its own until the pool is full.
 // - Other GPUs: a peer on this host takes the queues of this GPU's KFD link to it. A peer on
 //   another host has no KFD node here and takes this GPU's own (loopback) queues.
+// `paired` is ccoSdmaPairsSplit of the slots.
 int ccoSdmaCollectSlots(ccoComm* comm, int requestedChannels,
-                        std::vector<ccoSdmaQueueDeviceHandle*>& slots, std::string& why) {
+                        std::vector<ccoSdmaQueueDeviceHandle*>& slots, bool& paired,
+                        std::string& why) {
   if (!comm->ctx->IsSdmaEnabled()) {
     why = "MORI_ENABLE_SDMA is not enabled";
     return 0;
@@ -118,14 +132,18 @@ int ccoSdmaCollectSlots(ccoComm* comm, int requestedChannels,
       why = "no SDMA engine of this GPU has a free queue slot";
       return 0;
     }
+    std::vector<uint32_t> engines;
     for (int i = 0; i < want; i++) {
       auto* queue = anvil::anvil.getPoolQueue(srcNode, i % pool);
       slots.push_back(reinterpret_cast<ccoSdmaQueueDeviceHandle*>(queue->deviceHandle()));
+      engines.push_back(queue->engineId());
     }
+    paired = ccoSdmaPairsSplit(comm, n, engines);
     return n;
   }
   comm->ctx->EnsureSdmaTransport(requestedChannels);
   const int numQueue = comm->ctx->SdmaChannels();
+  std::vector<uint32_t> engines;
   for (int lsa = 0; lsa < comm->lsaSize; lsa++) {
     const int pe = comm->myNodeStart + lsa;
     const int dstNode =
@@ -140,8 +158,10 @@ int ccoSdmaCollectSlots(ccoComm* comm, int requestedChannels,
       }
       // anvil's SdmaQueueDeviceHandle is layout-compatible with ccoSdmaQueueDeviceHandle.
       slots.push_back(reinterpret_cast<ccoSdmaQueueDeviceHandle*>(queue->deviceHandle()));
+      engines.push_back(queue->engineId());
     }
   }
+  paired = ccoSdmaPairsSplit(comm, numQueue, engines);
   return numQueue;
 }
 #endif  // BUILD_CCO_SDMA
@@ -167,9 +187,10 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
   std::vector<ccoSdmaQueueDeviceHandle*> slots;
   std::string why;
   int built = 0;
+  bool paired = false;
   if (asked > 0) {
 #if BUILD_CCO_SDMA
-    built = ccoSdmaCollectSlots(comm, asked, slots, why);
+    built = ccoSdmaCollectSlots(comm, asked, slots, paired, why);
 #else
     why = "this mori was built BUILD_CCO_SDMA=OFF";
 #endif
@@ -179,8 +200,8 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
   // end with the same count: the signal pool sizes the symmetric resource window, and a missing
   // slot faults the first put to its peer. Any disagreement leaves every rank with none.
   struct Count {
-    int asked, built;
-  } mine{asked, built};
+    int asked, built, paired;
+  } mine{asked, built, paired ? 1 : 0};
   std::vector<Count> all(comm->worldSize);
   comm->bootNet->Allgather(&mine, all.data(), sizeof(Count));
   for (int r = 0; r < comm->worldSize && why.empty(); r++) {
@@ -203,6 +224,11 @@ void ccoSdmaSetupCommQueues(ccoComm* comm, int requestedChannels) {
   HIP_RUNTIME_CHECK(hipMalloc(&comm->sdmaDevHandles, bytes));
   HIP_RUNTIME_CHECK(hipMemcpy(comm->sdmaDevHandles, slots.data(), bytes, hipMemcpyHostToDevice));
   comm->sdmaNumQueue = built;
+  // Kernels pick a peer's queue by it on both ends, so it holds only if every rank is paired.
+  comm->sdmaPairedEngines = true;
+  for (const Count& c : all) comm->sdmaPairedEngines = comm->sdmaPairedEngines && c.paired;
+  MORI_SHMEM_INFO("SDMA queues q and q ^ 1 on different engines: {} (this rank {})",
+                  comm->sdmaPairedEngines ? "every rank" : "not on every rank", paired);
 }
 }  // namespace
 
@@ -2354,6 +2380,7 @@ int ccoDevCommCreate(ccoComm* comm, const ccoDevCommRequirements* reqs, ccoDevCo
                                 sizeof(uint64_t*) * comm->lsaSize, hipMemcpyHostToDevice));
 
     sdma.deviceHandles = comm->sdmaDevHandles;
+    sdma.sdmaPairedEngines = comm->sdmaPairedEngines ? 1 : 0;
     MORI_SHMEM_TRACE("ccoDevCommCreate: SDMA pool signalBuf={} peerSignalPtrs={} numQueue={}",
                      (void*)sdma.signalBuf, (void*)sdma.peerSignalPtrs, sdma.sdmaNumQueue);
   }

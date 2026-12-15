@@ -390,7 +390,9 @@ struct ccoGdaBarrierHandle {
 // SDMA context: per-DevComm signal pool in the resource window + its LSA peer addresses.
 // Empty when SDMA is not used by this DevComm.
 struct ccoSdmaContext {
-  uint32_t sdmaNumQueue;                     // 0 when SDMA disabled
+  uint32_t sdmaNumQueue;  // 0 when SDMA disabled
+  // 1 when, on every rank, each peer's queues q and q ^ 1 (q even) sit on different engines.
+  uint32_t sdmaPairedEngines;
   ccoSdmaQueueDeviceHandle** deviceHandles;  // [lsaSize * sdmaNumQueue], shared from comm
   // signalBuf: local pool indexed by SENDER src: signalBuf[srcLsaRank * n + qId].
   // Written by a put's trailing ATOMIC (localSignal → own pool; remoteSignal →
@@ -987,6 +989,8 @@ struct ccoComm {
   // peer on another host of the LSA team shares this GPU's loopback queues.
   ccoSdmaQueueDeviceHandle** sdmaDevHandles{nullptr};
   int sdmaNumQueue{0};
+  // On every rank, each peer's queues q and q ^ 1 (q even) sit on different engines.
+  bool sdmaPairedEngines{false};
 
   struct AllocMeta {
     hipMemGenericAllocationHandle_t physHandle;
@@ -1189,7 +1193,7 @@ typedef uint64_t HSAuint64;
 namespace mori {
 namespace cco {
 
-// ── from sdma_pkt_struct.h — only the two packets cco posts ──
+// ── from sdma_pkt_struct.h — only the packets cco posts ──
 const unsigned int CCO_SDMA_OP_COPY = 1;
 const unsigned int CCO_SDMA_OP_POLL_REGMEM = 8;
 const unsigned int CCO_SDMA_OP_ATOMIC = 10;
@@ -1199,6 +1203,8 @@ const unsigned int CCO_SDMA_OP_ATOMIC = 10;
 // CONST_FILL at fillsize 2 (fillsize 0 repeats the dword's low byte). Rings of 4 MiB and up do
 // not stop (2 MiB and less do): a path that needs WRITE_LINEAR raises CCO_SDMA_QUEUE_SIZE and
 // anvil::SDMA_QUEUE_SIZE together to 4 MiB, at 4 MiB of VRAM per queue.
+const unsigned int CCO_SDMA_OP_FENCE = 5;
+const unsigned int CCO_SDMA_OP_CONST_FILL = 11;
 
 const unsigned int CCO_SDMA_SUBOP_COPY_LINEAR = 0;
 const unsigned int CCO_SDMA_ATOMIC_ADD64 = 47;
@@ -1508,6 +1514,52 @@ typedef struct CCO_SDMA_PKT_COPY_BROADCAST_TAG {
 } CCO_SDMA_PKT_COPY_BROADCAST;
 static_assert(sizeof(CCO_SDMA_PKT_COPY_BROADCAST) == 9 * sizeof(uint32_t),
               "SDMA copy-broadcast packet must be exactly 9 dwords");
+
+// Immediate writes (gfx9 layouts from sdma_pkt_struct.h, not validated on gfx12.5): the value
+// rides in the packet, so nothing has to be in memory before the doorbell. CONST_FILL of count + 1
+// bytes at a dword-aligned dst; fillsize 2 repeats the 32-bit DATA, so one dword is count 3.
+typedef struct CCO_SDMA_PKT_CONST_FILL_TAG {
+  union {
+    struct {
+      unsigned int op : 8;
+      unsigned int sub_op : 8;
+      unsigned int sw : 2;
+      unsigned int reserved_0 : 12;
+      unsigned int fillsize : 2;
+    };
+    unsigned int DW_0_DATA;
+  } HEADER_UNION;
+  unsigned int DST_ADDR_LO;
+  unsigned int DST_ADDR_HI;
+  unsigned int DATA;
+  union {
+    struct {
+      unsigned int count : 22;
+      unsigned int reserved_0 : 10;
+    };
+    unsigned int DW_4_DATA;
+  } COUNT_UNION;
+} CCO_SDMA_PKT_CONST_FILL;
+static_assert(sizeof(CCO_SDMA_PKT_CONST_FILL) == 5 * sizeof(uint32_t),
+              "SDMA const-fill packet must be exactly 5 dwords");
+
+// FENCE: a 32-bit immediate at a dword-aligned addr, written once the queue's earlier operations
+// have completed. The header is op only: SDMA 4.x has no mtype field there.
+typedef struct CCO_SDMA_PKT_FENCE_TAG {
+  union {
+    struct {
+      unsigned int op : 8;
+      unsigned int sub_op : 8;
+      unsigned int reserved_0 : 16;
+    };
+    unsigned int DW_0_DATA;
+  } HEADER_UNION;
+  unsigned int ADDR_LO;
+  unsigned int ADDR_HI;
+  unsigned int DATA;
+} CCO_SDMA_PKT_FENCE;
+static_assert(sizeof(CCO_SDMA_PKT_FENCE) == 4 * sizeof(uint32_t),
+              "SDMA fence packet must be exactly 4 dwords");
 
 // ── from anvil_device.hpp (device path only; host queue-setup constants omitted) ──
 // Top bit of committedWptr: a commit owns the doorbell while it is set.
@@ -2027,6 +2079,31 @@ inline __device__ void ccoSdmaWriteBroadcast(uint32_t* queueBuf, uint64_t at, vo
   ccoSdmaWritePacket(queueBuf, at, pkt);
 }
 
+constexpr uint64_t CCO_SDMA_FILL_BYTES = sizeof(CCO_SDMA_PKT_CONST_FILL);
+constexpr uint64_t CCO_SDMA_FENCE_BYTES = sizeof(CCO_SDMA_PKT_FENCE);
+
+inline __device__ void ccoSdmaWriteFill32(uint32_t* queueBuf, uint64_t at, void* dstPtr,
+                                          uint32_t value) {
+  CCO_SDMA_PKT_CONST_FILL pkt = {};
+  pkt.HEADER_UNION.op = CCO_SDMA_OP_CONST_FILL;
+  pkt.HEADER_UNION.fillsize = 2;
+  pkt.DST_ADDR_LO = (uint32_t)(uintptr_t)dstPtr;
+  pkt.DST_ADDR_HI = (uint32_t)((uintptr_t)dstPtr >> 32);
+  pkt.DATA = value;
+  pkt.COUNT_UNION.count = sizeof(uint32_t) - 1;
+  ccoSdmaWritePacket(queueBuf, at, pkt);
+}
+
+inline __device__ void ccoSdmaWriteFence(uint32_t* queueBuf, uint64_t at, void* dstPtr,
+                                         uint32_t value) {
+  CCO_SDMA_PKT_FENCE pkt = {};
+  pkt.HEADER_UNION.op = CCO_SDMA_OP_FENCE;
+  pkt.ADDR_LO = (uint32_t)(uintptr_t)dstPtr;
+  pkt.ADDR_HI = (uint32_t)((uintptr_t)dstPtr >> 32);
+  pkt.DATA = value;
+  ccoSdmaWritePacket(queueBuf, at, pkt);
+}
+
 template <bool localSignal, bool remoteSignal>
 inline __device__ void ccoSdmaWriteSignals(uint32_t* queueBuf, uint64_t at, HSAuint64* localTarget,
                                            HSAuint64* remoteTarget) {
@@ -2097,6 +2174,45 @@ inline __device__ void ccoSdmaRingQueueDbr(ccoSdmaQueueDeviceHandle& handle) {
     base = seen;  // lost the race; re-check what is still unrung and try again
   }
 }
+
+// One thread's runs on one queue through the commit chain, one reservation per publish (a
+// zero-byte one takes no chain position); each run holds at least two packets. A commit()
+// (Aggregate puts) rings everything reserved, so it must not share the queue while a run is
+// unpublished. publish skips the chain's wait when committedWptr, read after reserving, is exactly
+// base (no CCO_SDMA_RINGING): only base's holder moves it past base, and a kick (ccoSdmaKickQueue)
+// rings base again only while nothing is reserved.
+struct ccoSdmaPoster {
+  ccoSdmaQueueDeviceHandle h;
+  uint64_t base, w;
+  uint64_t seen;  // committedWptr, read after reserving
+  __device__ __forceinline__ void open(ccoSdmaQueueDeviceHandle* qh) { h = *impl::global(qh); }
+  __device__ __forceinline__ uint64_t reserve(uint64_t bytes, ccoSdmaQueueDeviceHandle* qh) {
+    if (bytes == 0) {
+      base = w = ~0ull;
+      return base;
+    }
+    base = h.ReserveSlot(bytes, qh);  // returns once the fetch_add is done (it uses base)
+    w = base + bytes;
+    seen = __hip_atomic_load(impl::global(h.committedWptr), __ATOMIC_RELAXED,
+                             __HIP_MEMORY_SCOPE_AGENT);
+    return base;
+  }
+  // Rings for the reservation; every placer's stores drained and ordered before it.
+  __device__ __forceinline__ void publish() {
+    if (w == base) return;
+    if (seen != base) {
+      h.submitPacket(base, w);
+    } else {
+      ccoSdmaPublishStores();
+      __atomic_signal_fence(__ATOMIC_SEQ_CST);
+      __hip_atomic_store(impl::global(h.wptr), w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_store(impl::global(h.doorbell), w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+      __atomic_signal_fence(__ATOMIC_SEQ_CST);
+      __hip_atomic_store(impl::global(h.committedWptr), w, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_AGENT);
+    }
+  }
+};
 
 // Queue this lane/thread drives for warp/block scope, or -1 when beyond queNum.
 inline __device__ int ccoSdmaWarpQueueId(uint32_t queNum) {
@@ -3033,6 +3149,48 @@ struct ccoSdma {
       ccoSdmaDrainQueue(handle);
     }
     coop.sync();  // completion visible to the whole group before returning
+  }
+
+  // Batched placement on one (peer, queueId): one lane reserves less than CCO_SDMA_QUEUE_SIZE bytes
+  // (reserve, or a ccoSdmaPoster for several runs), any lanes place packets, and one lane publishes
+  // once every placer's stores have drained (ccoSdmaPublishStores) and are ordered before it. A run
+  // holds at least two packets (see CCO_SDMA_COPY_BYTES): split a lone COPY with placeCopyHalves,
+  // pad any other with placeNop. Ring bytes: placeCopy CCO_SDMA_COPY_BYTES (1 to
+  // CCO_SDMA_MAX_COPY_BYTES, more via put), placeCopyHalves 2 * CCO_SDMA_COPY_BYTES +
+  // CCO_SDMA_COPY_TAIL, placeNop CCO_SDMA_NOP_BYTES.
+  __device__ inline ccoSdmaQueueDeviceHandle* queueHandle(int peer, int queueId) const {
+    return *impl::global(comm.sdma.deviceHandles + peer * comm.sdma.sdmaNumQueue + queueId);
+  }
+  __device__ static inline uint64_t reserve(ccoSdmaQueueDeviceHandle* q, uint64_t bytes) {
+    ccoSdmaQueueDeviceHandle h = *impl::global(q);
+    return h.ReserveSlot(bytes, q);
+  }
+  __device__ static inline uint32_t* ring(ccoSdmaQueueDeviceHandle* q) {
+    return impl::global(q)->queueBuf;
+  }
+  __device__ static inline void placeCopy(uint32_t* ring, uint64_t at, void* dst, void* src,
+                                          size_t bytes) {
+    ccoSdmaWriteCopy(ring, at, src, dst, bytes);
+  }
+  __device__ static inline void placeCopyHalves(uint32_t* ring, uint64_t at, void* dst, void* src,
+                                                size_t bytes) {
+    ccoSdmaWriteCopyHalves(ring, at, src, dst, bytes);
+  }
+  __device__ static inline void placeNop(uint32_t* ring, uint64_t at) { ccoSdmaWriteNop(ring, at); }
+  // Rings the doorbell in reservation order, like put.
+  __device__ static inline void publish(ccoSdmaQueueDeviceHandle* q, uint64_t base, uint64_t end) {
+    ccoSdmaQueueDeviceHandle h = *impl::global(q);
+    h.submitPacket(base, end);
+  }
+  // Immediate 32-bit writes in the reserved range; any lane, `dst` dword aligned, gfx9 only.
+  // placeFill32 (CCO_SDMA_FILL_BYTES) runs in ring order like a COPY without waiting for earlier
+  // writes; placeFence (CCO_SDMA_FENCE_BYTES) writes once the queue's earlier operations complete.
+  __device__ static inline void placeFill32(uint32_t* ring, uint64_t at, void* dst,
+                                            uint32_t value) {
+    ccoSdmaWriteFill32(ring, at, dst, value);
+  }
+  __device__ static inline void placeFence(uint32_t* ring, uint64_t at, void* dst, uint32_t value) {
+    ccoSdmaWriteFence(ring, at, dst, value);
   }
 
   // quietQueue: drain one (peer, queueId). Cheaper than quiet() when you used a
