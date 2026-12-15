@@ -2818,11 +2818,13 @@ TEST(PeerPoolRules, LeasedFastAgeingKeysDoNotHoldUpEviction) {
   }
   EXPECT_EQ(pool.Lookup(fast), std::vector<bool>(fast.size(), true));
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  // 11 plain keys take the tier over its high watermark (180 of 200 pages).
-  for (int i = 0; i < 11; ++i) CommitKey(&pool, "plain" + std::to_string(i));
+  // 10 plain keys take the tier to its high watermark (180 of 200 pages) with the last of them:
+  // a pass that started one put earlier would take its budget from 180 pages and leave the
+  // tier one key over the low watermark when the last put lands.
+  for (int i = 0; i < 10; ++i) CommitKey(&pool, "plain" + std::to_string(i));
   ASSERT_GE(dram->OwnedKeyCount(), 180u);
 
-  // 111 keys are unleased; reaching the low watermark (100 pages) needs 81 of them.
+  // 110 keys are unleased; reaching the low watermark (100 pages) needs 80 of them.
   EXPECT_TRUE(WaitUntil([&] { return dram->OwnedKeyCount() <= 100; }, std::chrono::seconds(3)))
       << "owned " << dram->OwnedKeyCount() << ", stalled " << pool.LocalEvictionStats().stalled
       << ", rounds " << pool.LocalEvictionStats().rounds << ", evicted "
