@@ -1011,7 +1011,17 @@ bool StandaloneProcessClient::ListPoolObjects(uint64_t cursor, uint64_t epoch, u
   req.set_slice_us(slice_us);
   req.set_gap_us(gap_us);
   ::umbp::PoolObjectsResponse resp;
-  if (!stub_->ListPoolObjects(&ctx, req, &resp).ok()) return false;  // an older server too
+  const grpc::Status status = stub_->ListPoolObjects(&ctx, req, &resp);
+  if (!status.ok()) {
+    // UNIMPLEMENTED: an older server, or one without pool rules; the caller's "unsupported".
+    // Anything else (the server shutting down, the call failing) is said, so that it is
+    // not taken for a store that cannot list.
+    if (status.error_code() != grpc::StatusCode::UNIMPLEMENTED) {
+      MORI_UMBP_WARN("[StandaloneProcessClient] ListPoolObjects failed: {} ({})",
+                     status.error_message(), static_cast<int>(status.error_code()));
+    }
+    return false;
+  }
   if (resp.restarted()) page->records.clear();
   page->records.append(resp.records());
   page->cursor = resp.cursor();

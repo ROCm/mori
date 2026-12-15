@@ -544,6 +544,35 @@ TEST(PoolRules, AListingGoesOnInSlicesAndStartsOverWhenTheTableIsRebuilt) {
   EXPECT_EQ(Records(part).size(), 5 * count) << "nothing of before the restart is left in the page";
 }
 
+// A record names its pool in one byte: the objects of a pool past the 255th are listed as
+// pool 255, which the page does not name, and not under another pool's name.
+TEST(PoolRules, AListingDoesNotNameAPoolPastThe255th) {
+  Fixture f;
+  for (int i = 0; i < 300; ++i) {
+    const std::string pool = "tenant-" + std::to_string(i);
+    f.StoreLabelled(pool, "key-" + std::to_string(i), 0, 1000 + i, 0, TierType::DRAM, 64);
+  }
+  PoolObjectPage page;
+  size_t calls = 0;
+  std::map<uint64_t, uint8_t> pool_of;
+  for (const auto& record : ListAll(f.rules, 100000, &page, &calls)) {
+    pool_of[record.label] = record.pool;
+  }
+  ASSERT_EQ(pool_of.size(), 300u);
+  ASSERT_EQ(page.pools.size(), size_t{PoolRules::kUnnamedListPool});
+  for (int i = 0; i < 300; ++i) {
+    const uint8_t pool = pool_of[1000 + i];
+    if (pool < page.pools.size()) {
+      EXPECT_EQ(page.pools[pool], "tenant-" + std::to_string(i));
+    } else {
+      EXPECT_EQ(pool, PoolRules::kUnnamedListPool) << i;  // no name: not somebody else's
+    }
+  }
+  size_t unnamed = 0;
+  for (const auto& entry : pool_of) unnamed += entry.second == PoolRules::kUnnamedListPool;
+  EXPECT_EQ(unnamed, 300u - PoolRules::kUnnamedListPool);
+}
+
 TEST(PoolRules, AListingRunsWhilePutsReadsAndDropsGoOn) {
   PoolRules rules;
   const size_t count = 20000;

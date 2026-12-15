@@ -234,11 +234,13 @@ import struct
 records, page = b"", {"cursor": 0, "epoch": 0, "done": False}
 while not page["done"]:
     page = client.list_pool_objects(cursor=page["cursor"], epoch=page["epoch"])
+    if page is None:               # a store without the listing, or without pool rules
+        raise RuntimeError("this store lists no objects")
     if page["restarted"]:          # the key table was rebuilt: start over
         records = b""
     records += page["records"]
 for label, size, tag, idle_ms, age_ms, reads, pool, tier in struct.iter_unpack("<QQIIIHBB", records):
-    ...                            # page["pools"][pool] is the pool's name; tier 2 = DRAM, 3 = SSD
+    ...                            # page["pools"][pool] is the pool's name (pool < 255); tier 2 = DRAM, 3 = SSD
 ```
 
 The listing never holds the lock of the put and get decisions for the whole
@@ -247,7 +249,9 @@ slice at a time: `slice_us` microseconds (default 20, at most 1000) and at
 most 1024 objects, with nothing allocated while it is held. Through the
 standalone server one call takes as many slices as `max_objects` needs and
 sleeps `gap_us` between two; a client in the store's own process takes one
-slice a call. `max_objects` 0, the default, is the default step either way. A put or a get therefore waits for one slice at most, however
+slice a call. `max_objects` is 16384 by default in Python; 0 asks for the store's own default
+step. A record names its pool in one byte: objects of a pool past the 255th are listed as pool
+255, which `page["pools"]` does not name. A put or a get therefore waits for one slice at most, however
 many objects there are.
 
 What is listed is not one instant: an object stored or dropped while the

@@ -364,9 +364,10 @@ void PeerPool::FinishTransitionLocked(const TransitionJob& job,
     placement->second = result.target_backend_id;
     if (rules_.Active()) {
       auto* target = backends_ == nullptr ? nullptr : backends_->Get(result.target_backend_id);
-      rules_.OnMoved(
-          job.key, result.target_backend_id, target == nullptr ? TierType::UNKNOWN : target->Tier(),
-          job.kind == TierTransitionKind::kPromotion, CapacityBytes(target, result.bytes_moved));
+      rules_.OnMoved(job.key, result.target_backend_id,
+                     target == nullptr ? TierType::UNKNOWN : target->Tier(),
+                     job.kind == TierTransitionKind::kPromotion,
+                     CapacityBytes(target, result.bytes_moved), job.for_read);
     }
   }
   if (result.source_draining) {
@@ -405,6 +406,7 @@ void PeerPool::PromoteForRead(const std::vector<std::string>& keys,
         continue;
       }
       TransitionJob job{TierTransitionKind::kPromotion, keys[i], *(*preferred)[i], *source_tier};
+      job.for_read = true;
       TransitionPlan plan = PlanTransitionLocked(job);
       if (!plan.valid) continue;
       at.push_back(i);
@@ -1782,6 +1784,7 @@ bool PeerPool::SetEvictionWatermarks(TierType tier, double high_watermark, doubl
   const std::string target =
       backend_name.empty() ? std::string(TierTypeName(tier)) : "'" + backend_name + "'";
   size_t changed = 0;
+  if (backends_ == nullptr) return fail("no " + target + " backend evicts locally on this node");
   {
     // Both pairs in one commit, so two callers cannot leave eviction on one pair and offload
     // on the other.  operation_mutex_ first: the order FinishTransitionLocked wakes eviction in.

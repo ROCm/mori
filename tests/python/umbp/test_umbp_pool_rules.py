@@ -237,8 +237,13 @@ def test_stored_objects_are_listed_with_the_labels_their_classes_came_with():
     def listing(step):
         records, page, calls = b"", {"cursor": 0, "epoch": 0, "done": False}, 0
         while not page["done"]:
+            # a long slice: how many calls a listing takes is then the step's doing alone,
+            # not the scheduler's (the store ends a slice on the clock too)
             page = client.list_pool_objects(
-                cursor=page["cursor"], epoch=page["epoch"], max_objects=step
+                cursor=page["cursor"],
+                epoch=page["epoch"],
+                max_objects=step,
+                slice_us=1000,
             )
             assert page is not None and not page["restarted"]
             records += page["records"]

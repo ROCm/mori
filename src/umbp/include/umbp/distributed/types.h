@@ -152,7 +152,7 @@ struct PoolObjectRecord {
   uint32_t idle_ms;  // since its last use; saturates
   uint32_t age_ms;   // since it was stored; saturates
   uint16_t reads;    // since it was stored; saturates
-  uint8_t pool;      // index into PoolObjectPage::pools
+  uint8_t pool;      // index into PoolObjectPage::pools; 255 = a pool past the 255th, not named
   uint8_t tier;      // TierType
 };
 static_assert(sizeof(PoolObjectRecord) == 32, "the listing's record is 32 bytes");
@@ -164,7 +164,7 @@ struct PoolObjectPage {
   uint64_t epoch = 0;              // the shape of the key table this listing walks
   bool done = false;               // the walk reached the end
   bool restarted = false;          // the table was rebuilt: `records` starts over from here
-  std::vector<std::string> pools;  // pool names, by PoolObjectRecord::pool
+  std::vector<std::string> pools;  // pool names, by PoolObjectRecord::pool: the first 255
   double now_unix_s = 0;           // when the last slice was taken
   uint64_t max_hold_ns = 0;        // the longest one slice held the rules lock
   uint64_t slices = 0;             // lock holds this page took

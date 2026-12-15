@@ -3206,5 +3206,42 @@ TEST(PeerPoolRules, AMoveIsCountedWhenAReadRepairedThePlacementFirst) {
   EXPECT_EQ(ClassNumber(state, "state", "1", {"reads_by_tier", "DRAM"}), -1) << state;
 }
 
+// A copy made ahead of any read is not a read of the lower tier: the read that follows is
+// served from the copy and counted there.
+TEST(PeerPoolRules, AReadOfAPrefetchedCopyIsCountedWhereItIsServed) {
+  constexpr uint64_t kPageSize = 64;
+  LocalCopyEngine engine;
+  BackendRegistry registry;
+  RegisterPageBackend(&registry, &engine, "dram", TierType::DRAM, kPageSize, 4);
+  RegisterPageBackend(&registry, &engine, "ssd", TierType::SSD, kPageSize, 4);
+  LogicalTierConfig kv;
+  kv.members = {{"dram", 1}, {"ssd", 1}};
+  auto compiled = LogicalTierGraph::Compile({kv}, registry);
+  ASSERT_TRUE(compiled.ok()) << compiled.error;
+  PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+  CommitClassed(&pool, "a", "state", 1, "ssd");
+  CommitClassed(&pool, "b", "state", 1, "ssd");
+
+  ASSERT_EQ(pool.BatchResolve({"b"}, false).front().tier, TierType::SSD);  // a read of the SSD
+  ASSERT_EQ(pool.Prefetch({"a"}, kPageSize), 1u);
+  const auto read = pool.BatchResolve({"a"}, false);
+  ASSERT_TRUE(read.front().resolved.found);
+  ASSERT_EQ(read.front().tier, TierType::DRAM);
+
+  const std::string state = pool.Rules().StateJson();
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"reads"}), 2) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"reads_by_tier", "DRAM"}), 1) << state;
+  EXPECT_EQ(ClassNumber(state, "state", "1", {"reads_by_tier", "SSD"}), 1) << state;
+}
+
+// A pool without a backend registry has nothing whose watermarks could be set.
+TEST(PeerPoolLocalEviction, SettingWatermarksOnAPoolWithoutBackendsIsRefused) {
+  PeerPool pool(nullptr, nullptr, nullptr);
+  std::string error;
+  EXPECT_FALSE(pool.SetEvictionWatermarks(TierType::DRAM, 0.9, 0.8, &error));
+  EXPECT_NE(error.find("evicts locally"), std::string::npos) << error;
+  EXPECT_FALSE(pool.SetEvictionWatermarks(TierType::UNKNOWN, 0.9, 0.8, &error, "x"));
+}
+
 }  // namespace
 }  // namespace mori::umbp
