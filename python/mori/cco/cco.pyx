@@ -15,7 +15,7 @@ from .cco cimport (
     CCO_GDA_CONNECTION_NONE, CCO_GDA_CONNECTION_FULL,
     CCO_GDA_CONNECTION_CROSSNODE, CCO_GDA_CONNECTION_RAIL,
     CCO_MEM_DEFAULT, CCO_MEM_CACHED, CCO_MEM_UNCACHED,
-    ccoGetUniqueId, ccoCommCreate, ccoCommDestroy,
+    ccoGetUniqueId, ccoCommCreate, ccoCommDestroy, ccoCommLsaSize,
     ccoMemAlloc, ccoMemAllocEx, ccoMemIsUncached, ccoMemImport, ccoMemFree, ccoWindowUncached,
     ccoWindowDeregister, ccoDevCommCreate, ccoDevCommDestroy,
     ccoDevCommCopyToDevice, ccoDevCommFreeDeviceCopy,
@@ -284,6 +284,11 @@ def comm_create(UniqueId uid, int n_ranks, int rank, size_t per_rank_vmm_size):
         raise RuntimeError(f"ccoCommCreate failed: {ret}")
     comm._ptr = out_comm
     return comm
+
+
+def comm_lsa_size(Comm comm):
+    """Ranks in this rank's LSA team (reachable through the flat VA). Not collective."""
+    return ccoCommLsaSize(comm._ptr)
 
 
 def comm_destroy(Comm comm):

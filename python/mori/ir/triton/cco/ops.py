@@ -132,7 +132,7 @@ def _build_all():
 _all_ops = _build_all()
 globals().update(_all_ops)
 
-_GDA_FLUSH_FAMILIES = ("gda_flush", "gda_flush_peer", "gda_flush_async")
+_GDA_FLUSH_FAMILIES = ("gda_flush", "gda_flush_peer", "gda_flush_async", "gda_counter")
 
 
 @core.extern
