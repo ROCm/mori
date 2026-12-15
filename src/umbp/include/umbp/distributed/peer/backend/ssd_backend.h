@@ -34,6 +34,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "umbp/common/pool_clock.h"
 #include "umbp/distributed/config.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
@@ -80,8 +81,10 @@ class SsdBackend : public MediumBackend {
   };
 
   explicit SsdBackend(Config cfg);
+  // `runtime`: the clock every slot and lease deadline here is read on, and
+  // whether Init() starts the reaper thread (without it the owner calls Reap).
   SsdBackend(Config cfg, std::unique_ptr<PeerSsdManager> manager,
-             std::unique_ptr<PageMemorySource> staging_source);
+             std::unique_ptr<PageMemorySource> staging_source, PoolRuntime runtime = {});
   ~SsdBackend() override;
 
   SsdBackend(const SsdBackend&) = delete;
@@ -158,6 +161,7 @@ class SsdBackend : public MediumBackend {
   size_t BufferCount() const override { return buffer_ref_.Valid() ? 1 : 0; }
   TransferRef BufferRef(uint32_t buffer_index) const override;
 
+  void Reap() override { ReaperSweep(); }
   // Test seam: run one reaper sweep synchronously without the thread.
   void RunReaperOnceForTest() { ReaperSweep(); }
 
@@ -277,6 +281,7 @@ class SsdBackend : public MediumBackend {
   void ReaperSweep();
 
   Config cfg_;
+  const PoolRuntime runtime_;
 
   mutable std::mutex mutex_;
 

@@ -38,6 +38,7 @@
 
 #include "mori/io/engine.hpp"
 #include "umbp/common/config.h"
+#include "umbp/common/pool_clock.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/peer/backend/page_pool.h"
 #include "umbp/distributed/peer/backend/peer_page_allocator.h"
@@ -225,11 +226,14 @@ class PageBackend : public MediumBackend {
   // funnels into it, so DRAM and HBM share a single allocation/registration
   // path rather than two that must be kept in step.
   // NUMA labels steer the allocator; the source owns physical binding.
+  // `runtime`: the clock every deadline and idle time here is read on, and
+  // whether Init() starts the reaper thread (without it the owner calls Reap).
   PageBackend(TierType tier, uint64_t page_size, std::unique_ptr<PageMemorySource> source,
               std::vector<uint64_t> buffer_sizes, std::chrono::milliseconds pending_ttl,
               std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500},
               std::chrono::milliseconds reaper_interval = std::chrono::milliseconds{200},
-              uint64_t max_mr_bytes = kDefaultDramMaxMrBytes, std::vector<int> numa_nodes = {});
+              uint64_t max_mr_bytes = kDefaultDramMaxMrBytes, std::vector<int> numa_nodes = {},
+              PoolRuntime runtime = {});
 
   ~PageBackend() override;
 
@@ -332,6 +336,7 @@ class PageBackend : public MediumBackend {
 
   // ==================== Reaper ====================
 
+  void Reap() override { ReaperSweep(); }
   // Test seam: run one reaper sweep synchronously without the thread.
   void RunReaperOnceForTest() { ReaperSweep(); }
 
@@ -580,6 +585,7 @@ class PageBackend : public MediumBackend {
   std::unique_ptr<PageMemorySource> source_;
   std::vector<uint64_t> source_buffer_sizes_;
   uint64_t max_mr_bytes_ = kDefaultDramMaxMrBytes;
+  const PoolRuntime runtime_{};
 
   // Mirrored from source_ at construction (defaults suit the TierConfig ctor,
   // which is host memory by convention).  Read by BuildBufferRefs, which runs

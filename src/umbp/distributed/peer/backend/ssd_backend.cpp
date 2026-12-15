@@ -53,8 +53,11 @@ uint32_t SizeToPages(uint64_t size, uint64_t page_size) {
 SsdBackend::SsdBackend(Config cfg) : SsdBackend(std::move(cfg), nullptr, nullptr) {}
 
 SsdBackend::SsdBackend(Config cfg, std::unique_ptr<PeerSsdManager> manager,
-                       std::unique_ptr<PageMemorySource> staging_source)
-    : cfg_(std::move(cfg)), ssd_(std::move(manager)), staging_source_(std::move(staging_source)) {
+                       std::unique_ptr<PageMemorySource> staging_source, PoolRuntime runtime)
+    : cfg_(std::move(cfg)),
+      runtime_(runtime),
+      ssd_(std::move(manager)),
+      staging_source_(std::move(staging_source)) {
   if (cfg_.page_size == 0) {
     throw std::invalid_argument("SsdBackend: page_size must be > 0");
   }
@@ -241,7 +244,7 @@ SsdBackend::StagingSpan SsdBackend::AcquireStagingSpanLocked(uint32_t page_count
   StagingSpan span = fit_from(staging_cursor_);
   if (span.page_count == 0 && staging_cursor_ != 0) span = fit_from(0);
   // Finished local reads linger until the reaper; take their pages back now.
-  if (span.page_count == 0 && ReclaimReadLeasesLocked(std::chrono::steady_clock::now()) > 0) {
+  if (span.page_count == 0 && ReclaimReadLeasesLocked(runtime_.clock->Now()) > 0) {
     span = fit_from(0);
   }
   return span;
@@ -419,7 +422,7 @@ std::vector<AllocateResult> SsdBackend::BatchAllocate(const std::vector<Allocate
   }
 
   std::vector<size_t> unused_records;
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = runtime_.clock->Now();
   std::unique_lock<std::mutex> lock(mutex_);
   for (size_t i = 0; i < entries.size(); ++i) {
     const auto& req = entries[i];
@@ -626,7 +629,7 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
   const bool local = reader == ResolveReader::kLocal;
   std::vector<ResolvedEntry> results(keys.size());
   if (keys.empty()) return results;
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = runtime_.clock->Now();
   // Stage only the bytes an in-process reader names (design-ssd-ranged-io.md D1).
   // A remote reader's extent does not travel on the wire (D2), so it stages whole.
   const bool use_extents =
@@ -883,7 +886,7 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
     // was in flight; keep the winner and give this page back.  A local
     // reader's lease starts expired: only its hold keeps the page.
     const auto lease_deadline = local ? std::chrono::steady_clock::time_point{}
-                                      : std::chrono::steady_clock::now() + cfg_.read_lease_ttl;
+                                      : runtime_.clock->Now() + cfg_.read_lease_ttl;
     auto [it, inserted] = read_leases_.emplace(
         keys[read.results.front()], ReadLease{read.span, outcomes[j].size, lease_deadline,
                                               std::make_shared<char>(), NextCopyGeneration()});
@@ -1011,7 +1014,7 @@ std::vector<bool> SsdBackend::BatchStillHolds(const std::vector<std::string>& ke
 std::vector<bool> SsdBackend::BatchFinishReads(const std::vector<std::string>& keys,
                                                const std::vector<uint64_t>& generations) {
   std::vector<bool> out(keys.size(), false);
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = runtime_.clock->Now();
   uint64_t released = 0;
   std::lock_guard<std::mutex> lk(mutex_);
   for (size_t i = 0; i < keys.size(); ++i) {
@@ -1130,6 +1133,7 @@ void SsdBackend::DropGdsHandle(int fd) {
 // ---------------------------------------------------------------------------
 
 void SsdBackend::StartReaper() {
+  if (!runtime_.own_threads) return;
   bool expected = false;
   if (!reaper_running_.compare_exchange_strong(expected, true)) return;
   reaper_thread_ = std::thread([this] { ReaperLoop(); });
@@ -1157,7 +1161,7 @@ void SsdBackend::ReaperLoop() {
 // Commit (its staging span, or its reserved record), and a reader whose lease
 // has elapsed and whose holds are gone.
 void SsdBackend::ReaperSweep() {
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = runtime_.clock->Now();
   std::vector<PendingSlot> expired_records;
   std::unique_lock<std::mutex> lock(mutex_);
 

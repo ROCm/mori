@@ -281,6 +281,11 @@ class MediumBackend : public MetricSource {
   // Init, and must not run concurrently with any other method.
   virtual void Shutdown() = 0;
 
+  // What the medium's reaper thread does each round: takes back the slots,
+  // leases and holds whose time has passed.  A medium made without threads
+  // (PoolRuntime::own_threads) is reaped by its pool's RunBackgroundWork().
+  virtual void Reap() {}
+
   // ---- control plane (shipped by the heartbeat) ----
 
   // Live capacity, derived from the backend's own allocator so it always

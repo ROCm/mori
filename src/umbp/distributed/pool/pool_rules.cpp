@@ -38,12 +38,6 @@ namespace {
 using google::protobuf::Struct;
 using google::protobuf::Value;
 
-int64_t SteadyNowNs() {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
-
 const char* PromoteName(PoolRulePromote promote) {
   switch (promote) {
     case PoolRulePromote::kNever:
@@ -191,13 +185,12 @@ std::string PoolRuleTableJson(const PoolRuleTable& table) {
   return StructJson(root);
 }
 
-PoolRules::PoolRules(std::mutex* lock, PoolPlacements* keys)
+PoolRules::PoolRules(std::mutex* lock, PoolPlacements* keys, const PoolClock* time)
     : lock_(lock),
       keys_(keys),
-      started_unix_s_(std::chrono::duration_cast<std::chrono::seconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count()),
-      clock_(SteadyNowNs) {}
+      time_(time),
+      started_unix_s_(static_cast<int64_t>(time->UnixSeconds())),
+      clock_([time] { return time->NowNs(); }) {}
 
 void PoolRules::SetClockForTest(Clock clock) {
   std::lock_guard<std::mutex> lock(*lock_);
@@ -705,8 +698,7 @@ void PoolRules::ListObjects(uint64_t cursor, uint64_t epoch, size_t max_objects,
     page->pools.clear();
     for (size_t i = 0; i < named; ++i) page->pools.push_back(pools_[i].name);
   }
-  page->now_unix_s =
-      std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+  page->now_unix_s = time_->UnixSeconds();
   const int64_t now = clock_();
   // 0 asks for the default, as the standalone server takes it: a slice's worth.
   if (max_objects == 0) max_objects = batch.size();
@@ -756,8 +748,7 @@ std::string PoolRules::StateJson(const std::vector<EvictionWatermarks>& eviction
   double now_unix_s = 0;
   {
     std::lock_guard<std::mutex> lock(*lock_);
-    now_unix_s =
-        std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    now_unix_s = time_->UnixSeconds();
     pools.reserve(pools_.size());
     for (const auto& pool : pools_) {
       pools.push_back({pool.name, pool.table, {}});

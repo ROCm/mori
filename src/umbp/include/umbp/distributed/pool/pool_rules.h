@@ -37,6 +37,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "umbp/common/pool_clock.h"
 #include "umbp/distributed/types.h"
 
 namespace mori::umbp {
@@ -181,7 +182,8 @@ class PoolRules {
   // The rules of one pool.  `lock` and `keys` are that pool's lock and key
   // table; both outlive the rules.  The calls under "any thread" take the lock
   // themselves; the ones under "called by the pool" are made with it held.
-  PoolRules(std::mutex* lock, PoolPlacements* keys);
+  // `time` is the pool's clock: idle times, retain_s and the document's stamps.
+  PoolRules(std::mutex* lock, PoolPlacements* keys, const PoolClock* time = PoolClock::Real());
 
   // ---- configuration and reports (any thread, any time) ----
 
@@ -376,6 +378,7 @@ class PoolRules {
   // Hash of each dropped key -> when it was last used; dropped_fifo_ bounds it.
   std::unordered_map<uint64_t, int64_t> dropped_;
   std::deque<std::pair<uint64_t, int64_t>> dropped_fifo_;
+  const PoolClock* const time_;
   const int64_t started_unix_s_;
   std::atomic<bool> active_{false};
   std::atomic<bool> weighted_{false};
