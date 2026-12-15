@@ -51,6 +51,7 @@ the two, never the absolute times.
 
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
@@ -358,6 +359,22 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     # All three want the [dst][M][shard_n] slab; only two of them push it
     # with the copy engine.
     num_cus = torch.cuda.get_device_properties(local_rank).multi_processor_count
+    use_triton = args.gemm_impl == "triton"
+    triton_cfg = None
+    n_tile = args.block_n
+    if use_triton:
+        # The Triton GEMM (kernels_triton.py) runs its tuned tile for the shape:
+        # the window's row tile is its BLOCK_SIZE_M, which the chunk plan counts in;
+        # its BLOCK_SIZE_N only has to divide shard_n. No host-built order.
+        from mori.ops.gemm_a2a.kernels_triton import gemm_a2a_config
+
+        if args.schedule == "boundary":
+            raise SystemExit("--schedule boundary is the FlyDSL kernel's")
+        triton_cfg = gemm_a2a_config(args.quant, args.m, args.n, args.k)
+        # The window's row tile: whole Triton tiles and whole 128-row granules;
+        # the chunk plan counts in it and the GEMM scales it to its own tile.
+        args.block_m = math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)
+        n_tile = triton_cfg["BLOCK_SIZE_N"]
     if args.block_m == 0:
         # mxfp8's 256 is a property of the packed A scale; ptpc's is 128 when
         # the call is link-bound, else the larger tile whenever there are at
@@ -386,7 +403,7 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     # --schedule boundary: a host-built tile order where it applies (else the
     # kernel's own), written into the window by _run_case.
     order = None
-    schedule = args.schedule
+    schedule = "rotated" if use_triton else args.schedule
     if schedule == "auto":
         schedule = default_schedule(
             args.m // args.block_m, args.n // args.block_n, world_size, args.k, num_cus
@@ -415,9 +432,7 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
                 num_cus,
             )
         else:
-            plan = waves_chunk_plan(
-                args.m // args.block_m, args.n // args.block_n, num_cus
-            )
+            plan = waves_chunk_plan(args.m // args.block_m, args.n // n_tile, num_cus)
         chunks = len(plan)
     cfg = a2a_config(
         world_size=world_size,
@@ -436,7 +451,8 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
             [bm * cfg.n_blocks + bn for bm, bn in order], dtype=torch.int32
         )
     a, b, sa, sb = make_operands(rank, args.m, args.n, args.k, args.quant)
-    b_shuf = preshuffle_b(b)
+    # Triton reads the plain [N, K] weight; the preshuffle is the FlyDSL kernel's.
+    b_shuf = b if use_triton else preshuffle_b(b)
 
     # --timeline: a stamp region after the window proper, rank-local, read back
     # after the timed replays so it holds the last replay's steady state.
@@ -467,6 +483,7 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         stamp_grid=stamp_grid if args.timeline else 0,
         n_stamps=n_stamps if args.timeline else 0,
         sched_codes=sched_codes,
+        triton_cfg=triton_cfg,
     )
 
 
@@ -515,7 +532,29 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
         reqs.sdma_queue_count = args.sdma_queues
     dc = dev_comm if dev_comm is not None else comm.create_dev_comm(reqs)
 
-    if needs_staging:
+    use_triton = args.gemm_impl == "triton"
+    if use_triton:
+        # The Triton fp8 GEMM on the hooks: the same walk, staging map and tail
+        # as the FlyDSL kernel's, from the same bitcode. Unstaged it is the
+        # kernel unchanged.
+        from mori.ops.gemm_a2a.kernels_triton import compile_triton_gemm_a2a
+
+        gemm = compile_triton_gemm_a2a(
+            cfg,
+            rank,
+            K=args.k,
+            quant=args.quant,
+            fuse=args.mode == "fused-sdma",
+            self_to_recv=args.mode != "split-rccl",
+            sdma_queues=args.sdma_queues,
+            n_stripe=args.n_stripe,
+            war_credit=not args.no_war_credit,
+            emit_put=not args.no_put,
+            ctr_order=args.ctr_order,
+            config=P.triton_cfg,
+            order=args.triton_order,
+        )
+    elif needs_staging:
         # The same kernel for every staging mode, differing only in whether the
         # epilogue posts the puts. That is the point of a split baseline:
         # one changed thing, not two.
@@ -557,8 +596,12 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             swap_ab=args.swap_ab,
             permlane=args.permlane,
         )
-    gemm = PinnedLaunch(gemm)  # an unpinned eager call re-traces on FlyDSL 0.5
-    if needs_staging and args.staging_store == "copy":
+    if not use_triton:
+        gemm = PinnedLaunch(gemm)  # an unpinned eager call re-traces on FlyDSL 0.5
+    if use_triton and needs_staging:
+        # The Triton kernel's staging map addresses the window from its base.
+        c_for_gemm = from_gpu_ptr(mem.ptr, (alloc_bytes // 2,), torch.bfloat16)
+    elif needs_staging and args.staging_store == "copy":
         # The copy path's descriptor is the staging region, so that is what
         # the kernel's C argument has to be.
         # staging and recv, as one contiguous descriptor: the store
@@ -576,7 +619,11 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
     # The kernel indexes both scale buffers linearly, so it needs the
     # *physical* element order. sa is logically [M, K/128] but column-major,
     # so its physical order is sa.t().
-    if args.quant == "blockscale":
+    if use_triton:
+        # The Triton kernels read the scales through their strides, in the shapes
+        # make_operands built.
+        sa_arg, sb_arg = sa, sb
+    elif args.quant == "blockscale":
         sa_arg = sa.t().reshape(-1).contiguous()
         sb_arg = sb.reshape(-1).contiguous()
     elif args.quant == "mxfp8":
@@ -701,7 +748,7 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
 
     if args.print_hash:
         got = c if args.mode == "gemm-only" else recv
-        tag = f"{args.mode}-m{args.m}"
+        tag = f"{args.mode}{'-triton' if args.gemm_impl == 'triton' else ''}-m{args.m}"
         print(f"OUTHASH {tag} rank={rank} {_outhash(got)}", flush=True)
     us = _median_us(once, args.warmup, args.iters, graph=not args.no_graph)
     stamps = None
@@ -780,6 +827,9 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "n": args.n,
             "k": args.k,
             "quant": args.quant,
+            "gemm_impl": args.gemm_impl,
+            "triton_order": args.triton_order if args.gemm_impl == "triton" else None,
+            "gemm_config": P.triton_cfg,
             "world_size": world_size,
             "shard_n": cfg.shard_n,
             "block_m": args.block_m,
@@ -866,6 +916,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="waves: one chunk per GEMM wave (layout.waves_chunk_plan), "
         "GemmA2AOp's default; fused-sdma only, overrides --chunks but not "
         "--chunk-plan",
+    )
+    p.add_argument(
+        "--gemm-impl",
+        choices=("flydsl", "triton"),
+        default="flydsl",
+        help="the GEMM's language; both fuse through the cco fusion hooks. triton: "
+        "the Triton GEMM for the --quant (ptpc: _gemm_a8w8; blockscale: "
+        "_gemm_a8w8_blockscale; mxfp8: _gemm_afp8wfp8, 1x32 / 32x32) and its tuned "
+        "launch configuration, with the staging map (gemm-only: the kernel "
+        "unchanged). --block-m is its; no --schedule boundary",
+    )
+    p.add_argument(
+        "--triton-order",
+        choices=("hook", "own"),
+        default="hook",
+        help="--gemm-impl triton, fused: the hook's destination-rotated walk or "
+        "the kernel's own tile order (the tail is keyed by the tile)",
     )
     p.add_argument(
         "--schedule",

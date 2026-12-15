@@ -7,16 +7,22 @@ protocol does not depend on the GEMM, so it is written once, as device
 functions in the CCO bitcode, and a GEMM in any language that can call
 external device functions attaches to it with a few calls.
 
-Every operator has its GEMM in FlyDSL, on the hooks. The modules are under
-`mori.ops.<operator>`:
+Every operator has its GEMM in two kernel languages, FlyDSL and Triton, both
+on the hooks. The modules are under `mori.ops.<operator>`:
 
-| Operator | FlyDSL |
-|---|---|
-| gemm_ar / gemm_rs | `kernels_fused` (ptpc, blockscale, mxfp8), `kernels_fused_bf16` |
-| gemm_ag | `kernels_fused` (ptpc, blockscale, mxfp8), `_gemm_a16w16_8wave` (BF16) |
-| gemm_a2a | `kernels_fused` (ptpc, blockscale, mxfp8) |
-| ag_gemm | `kernels` (ptpc) |
-| a2a_gemm | `kernels` (ptpc) |
+| Operator | FlyDSL | Triton |
+|---|---|---|
+| gemm_ar / gemm_rs | `kernels_fused` (ptpc, blockscale, mxfp8), `kernels_fused_bf16` | `kernels_triton_fp8` (ptpc, blockscale, mxfp8), `kernels_triton_bf16` |
+| gemm_ag | `kernels_fused` (ptpc, blockscale, mxfp8), `_gemm_a16w16_8wave` (BF16) | `kernels_triton` (ptpc, blockscale, mxfp8, BF16) |
+| gemm_a2a | `kernels_fused` (ptpc, blockscale, mxfp8) | `kernels_triton` (ptpc, blockscale, mxfp8) |
+| ag_gemm | `kernels` (ptpc) | `kernels_triton` (ptpc) |
+| a2a_gemm | `kernels` (ptpc) | `kernels_triton` (ptpc) |
+
+A Triton kernel takes the formats its FlyDSL counterpart takes, the same
+window and the same launch signature, so the two multiply the same operands
+into the same C. The benchmarks pick one with `--gemm-impl flydsl|triton`. The
+Triton GEMMs are tuned open-source kernels (ROCm aiter's), copied unchanged
+except for the hook calls, and run their own tuned launch configurations.
 
 The mainloop never changes. Only the tile a block computes, where it stores C,
 and what it calls after the stores (a producer) or before its first load of A
@@ -99,7 +105,8 @@ A consumer's gate comes before any load of the operand it guards, so a
 compiler that hoists loads above calls would break it. The hooks' acquire is
 a fence inside the inlined code, which LLVM does not move loads across. The
 test of a new consumer is its negative control: drop the gate, and the
-validation must fail.
+validation must fail (`bench_ag_gemm.py` or `bench_a2a_gemm.py` with
+`--gemm-impl triton --no-gate`).
 
 A gate inside the K loop is another matter. `cco_fusion_a2a_gemm_wait_band` guards
 one K segment's loads, and Triton's software pipeliner issues a later
@@ -160,7 +167,8 @@ pitch=m * 4)`. A new format is a new description, not a new hook.
 
 ## A producer in Triton
 
-A Triton GEMM attaches to the all-reduce in three calls:
+`mori.ops.gemm_ar.kernels_triton_bf16` attaches its Triton GEMM to the
+all-reduce in three calls:
 
 ```python
 pid = tl.program_id(0)
@@ -180,16 +188,17 @@ cco.fusion_gemm_ar_tile_done(
 )
 ```
 
-With the FlyDSL kernel's launch signature and window, the phases after the
-GEMM and the operator around it do not change.
+The launch signature and the window are the FlyDSL kernel's, so the phases
+after the GEMM and the operator around it do not change.
 
 ## Checking an attachment
 
 - **Bits.** The GEMM decides the arithmetic, so a GEMM with the same tile
   and accumulation order gives the same output whatever order the tiles run
   in. The benchmarks print `OUTHASH` per rank with `--print-hash`. A copied
-  kernel unfused must match its original bit for bit, and its fused run must
-  match its own split run.
+  kernel unfused must match its original bit for bit
+  (`benchmark/cco/flydsl/gemm_ar/check_triton_kernels.py` does this for the
+  Triton kernels), and its fused run must match its own split run.
 - **Races.** Validate a consumer back to back with a held rank
   (`--back-to-back`), and keep a negative control that removes the gate.
 - **The arithmetic.** `tests/python/cco/test_fusion_hooks.py` mirrors the

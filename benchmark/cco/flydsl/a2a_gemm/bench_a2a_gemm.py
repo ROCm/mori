@@ -178,6 +178,9 @@ class Bench:
         self.args, self.world, self.rank = args, world, rank
         self.b, self.sb = weight(args.n, args.k)
         self.b_i8 = preshuffle_b(self.b).contiguous().view(torch.int8).view(-1)
+        # The Triton GEMM reads the plain [N, K] weight.
+        self.b_plain = self.b.contiguous().view(torch.int8).view(-1)
+        self.use_triton = args.gemm_impl == "triton"
         cap = max(
             A2aGemmConfig(world, m, args.k, args.block_m).window_bytes for m in args.m
         )
@@ -208,6 +211,24 @@ class Bench:
             self.args.acquire,
             self.args.no_post,
         )
+        if key not in self._kernels and self.use_triton:
+            # The Triton fp8 GEMM as the consumer, on the same poster, walk, gate
+            # and drain; it gates per tile only (kernels_triton.py).
+            from mori.ops.a2a_gemm.kernels_triton import compile_triton_a2a_gemm
+
+            if fuse and wait != "tile":
+                raise SystemExit("--gemm-impl triton gates per tile: use --wait tile")
+            self._kernels[key] = compile_triton_a2a_gemm(
+                cfg,
+                self.rank,
+                N=self.args.n,
+                fuse=fuse,
+                self_from_send=self_from_send,
+                acquire=self.args.acquire,
+                post=not self.args.no_post,
+                gate=not self.args.no_gate,
+                order=self.args.triton_order,
+            )
         if key not in self._kernels:
             # Pinned: an unpinned eager call re-traces on FlyDSL 0.5.
             self._kernels[key] = PinnedLaunch(
@@ -264,11 +285,13 @@ class Bench:
             send.copy_(head_shard(rank, world * m, cfg.k_shard, salt).view(torch.uint8))
             sa.copy_(token_scale(world * m, salt)[rank * m : (rank + 1) * m])
 
+        b_arg = self.b_plain if self.use_triton else self.b_i8
+
         def once(out=c):
             stream = fx.Stream(torch.cuda.current_stream())
 
             def run():
-                gemm(a_i8, self.b_i8, out.view(-1), sa, self.sb, dc, win, stream=stream)
+                gemm(a_i8, b_arg, out.view(-1), sa, self.sb, dc, win, stream=stream)
 
             if mode == "split-rccl":
                 dist.all_to_all_single(recv.view(-1), send.view(-1))
@@ -308,7 +331,7 @@ class Bench:
                 rel.append(((c.float() - ref).norm() / ref.norm()).item())
                 del ref
             if args.print_hash:
-                tag = f"{mode}-m{m}-c{chunks}"
+                tag = f"{mode}{_impl_tag(args)}-m{m}-c{chunks}"
                 print(f"OUTHASH {tag} rank={rank} {_outhash(c)}", flush=True)
         if args.back_to_back and mode not in ("gemm-only",) and not skip:
             # Calls issued back to back with no host sync, each with different
@@ -359,6 +382,9 @@ class Bench:
             "wait": wait if fused else None,
             "acquire": args.acquire if fused else None,
             "block_m": args.block_m,
+            "gemm_impl": args.gemm_impl,
+            "triton_order": args.triton_order if self.use_triton else None,
+            "gemm_config": getattr(gemm, "config", None),
             "us": max(g["us"] for g in gathered),
             "per_rank_us": [round(g["us"], 2) for g in gathered],
             "rel_l2": max(g["rel"] for g in gathered),
@@ -389,7 +415,17 @@ def _outhash(t):
     ).hexdigest()
 
 
+def _impl_tag(args):
+    """The OUTHASH tag's GEMM part: "" for the FlyDSL kernel, or the Triton one's."""
+    if args.gemm_impl == "triton":
+        own = "-own" if args.triton_order == "own" else ""
+        return f"-triton{own}{'-nogate' if args.no_gate else ''}"
+    return ""
+
+
 def run(args) -> int:
+    if args.gemm_impl != "triton" and (args.no_gate or args.triton_order != "hook"):
+        raise SystemExit("--no-gate and --triton-order are the Triton kernel's")
     local_rank, rank, world, uid = _setup_distributed()
     bench = Bench(args, world, rank, uid)
     cases = _cases(args, world)
@@ -438,6 +474,27 @@ def build_parser():
         help="'none' is diagnostic: no waits, so not validated",
     )
     p.add_argument("--acquire", choices=("inv", "none"), default="inv")
+    p.add_argument(
+        "--gemm-impl",
+        choices=("flydsl", "triton"),
+        default="flydsl",
+        help="the GEMM's language; both fuse through the cco fusion hooks. triton: "
+        "the Triton fp8 GEMM (_gemm_a8w8) and its tuned launch configuration, with "
+        "the segmented mainloop; it gates per tile (--wait tile)",
+    )
+    p.add_argument(
+        "--triton-order",
+        choices=("hook", "own"),
+        default="hook",
+        help="--gemm-impl triton, fused: the hook's walk (block 0 on the last tile) "
+        "or the kernel's own tile order (the gate is keyed by the tile)",
+    )
+    p.add_argument(
+        "--no-gate",
+        action="store_true",
+        help="negative control (--gemm-impl triton, fused-sdma): drop the wait, "
+        "which has to fail validation",
+    )
     p.add_argument(
         "--no-post",
         action="store_true",
