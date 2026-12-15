@@ -225,6 +225,12 @@ static_assert(static_cast<int>(CCO_PROVIDER_IBVERBS) ==
 static_assert(sizeof(ccoFabricHandle_t) == sizeof(hipMemFabricHandle_compat_t),
               "ccoFabricHandle_t / hipMemFabricHandle_compat_t size mismatch");
 
+#if BUILD_CCO_SDMA
+// cco's device code wraps its ring indices on the ring anvil allocates.
+static_assert(CCO_SDMA_QUEUE_SIZE == anvil::SDMA_QUEUE_SIZE,
+              "CCO_SDMA_QUEUE_SIZE drifted from anvil::SDMA_QUEUE_SIZE");
+#endif
+
 // Out-of-line dtor for the unique_ptr<HeapVAManager> member: ccoComm is defined
 // in cco.hpp with HeapVAManager only forward-declared, so its destruction must
 // be emitted here where HeapVAManager (va_manager.hpp) is complete.

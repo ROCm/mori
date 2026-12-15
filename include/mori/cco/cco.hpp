@@ -101,6 +101,9 @@ namespace cco {
 // pointers across the boundary (sizeof-based hipMemcpy), so no typed coupling.
 struct ccoSdmaQueueDeviceHandle;  // ccoSdmaContext / ccoComm member (pointer)
 
+// Bytes in an SDMA queue's ring. anvil allocates the ring; cco_init.cpp asserts the sizes match.
+constexpr uint32_t CCO_SDMA_QUEUE_SIZE = 256 * 1024;
+
 /* ════════════════════════════════════════════════════════════════════════════
  *  0. Device intrinsic wrappers (clang AMDGCN builtins)
  *
@@ -1503,7 +1506,6 @@ static_assert(sizeof(CCO_SDMA_PKT_COPY_BROADCAST) == 9 * sizeof(uint32_t),
               "SDMA copy-broadcast packet must be exactly 9 dwords");
 
 // ── from anvil_device.hpp (device path only; host queue-setup constants omitted) ──
-constexpr uint32_t CCO_SDMA_QUEUE_SIZE = 256 * 1024;  // 256KB; must equal anvil::SDMA_QUEUE_SIZE
 // Top bit of committedWptr: a commit owns the doorbell while it is set.
 constexpr uint64_t CCO_SDMA_RINGING = 1ull << 63;
 constexpr int CCO_SDMA_MAX_RETRIES = 1 << 30;
