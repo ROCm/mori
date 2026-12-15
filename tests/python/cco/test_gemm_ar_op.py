@@ -859,9 +859,11 @@ def test_counters_cross_the_2_32_and_2_31_wraps():
     3, a step of 3 per call that does not divide 2^32, beside the default
     sequence at one chunk, eagerly and by graph replay, with A's sign flipped
     before every call: a wait that passes early reads the previous call's data,
-    and the output differs from the fresh op's. A last pass kicks the queues on
-    every poll of the pipe's waits while the scatter and the gather post to
-    them.
+    and the output differs from the fresh op's. Then the start row alone is set
+    2^31 + 100 behind, as only default-sequence calls would ever write it if
+    pipe_drain did not: one pipelined call must bring it up to its flag. A last
+    pass kicks the queues on every poll of the pipe's waits while the scatter
+    and the gather post to them.
     """
     r = _run_worker(4, "counter_wrap")
     # The pipe ran where it was meant to; a plan that fell back to the default

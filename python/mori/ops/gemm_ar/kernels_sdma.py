@@ -397,10 +397,19 @@ def build_sdma_phases(
         rsrc = signal_ptr(base)
         return fx.Int32(local_load_u32(rsrc)) + fx.Int32(1), rsrc
 
-    def _signal_and_wait(w, arr_off, flag, tid):
-        """Row-0 barrier: publish to peer ``tid``, then wait on ``tid``'s slot."""
+    def _publish(w, arr_off, flag, tid):
+        """Store ``flag`` in this rank's slot of peer ``tid``'s row 0 at ``arr_off``.
+
+        A closure, like ``_signal_and_wait``, rather than inline in the kernel's
+        ``if``: a ``CachedWindow`` is three MLIR values, and FlyDSL's scf.if
+        state capture raises ``Cannot extract IR values from CachedWindow``.
+        """
         peer_arr = fx.Int64(w.lsa_ptr(tid, arr_off))
         signal_store_u32(signal_ptr(peer_arr + fx.Int64(rank * 4)), flag)
+
+    def _signal_and_wait(w, arr_off, flag, tid):
+        """Row-0 barrier: publish to peer ``tid``, then wait on ``tid``'s slot."""
+        _publish(w, arr_off, flag, tid)
         self_arr = fx.Int64(w.lsa_ptr(rank, arr_off))
         _spin_until(signal_ptr(self_arr + fx.Int64(tid) * fx.Int64(4)), flag)
 
@@ -410,6 +419,7 @@ def build_sdma_phases(
         src_off_expr=None,
         nbytes=None,
         extra=None,
+        refresh_off=None,
     ):
         """A push phase: one put per peer, drain, then the cross-rank barrier.
 
@@ -423,12 +433,17 @@ def build_sdma_phases(
         than its own so it cannot overtake the payload, and it is ~8 KiB against
         14 MiB -- about 2us of packet cost, against the ~210us the halved payload
         saves.
+
+        ``refresh_off`` is a second barrier row the kernel brings up to its flag
+        after the barrier, without waiting on it: ``pipe_drain``'s start row,
+        which nothing else in a pipelined call writes.
         """
         pushes = dst_off_of_peer is not None
         put_bytes = slice_bytes if nbytes is None else nbytes
+        refresh = "" if refresh_off is None else f"_r{refresh_off}"
 
         @flyc.kernel(
-            name=f"mori_sdma_push_{specialization}_{arr_off}_{int(pushes)}_b{put_bytes}_s{int(extra is not None)}",
+            name=f"mori_sdma_push_{specialization}_{arr_off}_{int(pushes)}_b{put_bytes}_s{int(extra is not None)}{refresh}",
             known_block_size=[PUSH_THREADS, 1, 1],
         )
         def push(dev_comm: Int64, win: Int64):
@@ -478,6 +493,16 @@ def build_sdma_phases(
                 # depends on.
                 raw_cco.cco_system_fence(fx.Int32(0))
                 _signal_and_wait(w, arr_off, flag, tid)
+                if const_expr(refresh_off is not None):
+                    # The same store on the other row, and no wait on it.
+                    # Without it a row that only the default sequence's drain
+                    # writes could fall 2^31 behind over pipelined calls, and
+                    # that drain's signed wait would pass at once. Every rank
+                    # moves _flag[0] the same way per call, so a peer a call
+                    # ahead waits there for a higher flag than this one; and the
+                    # wait above saw `tid`'s end-row store, so `tid` is in this
+                    # call's pipe_drain, past every earlier wait on the row.
+                    _publish(w, refresh_off, flag, tid)
             fgpu.barrier()
             if tid == 0:
                 local_store_u32(flag_rsrc, flag)
@@ -1437,7 +1462,11 @@ def build_sdma_phases(
     if pipe_groups:
         phases["reduce_pipe"] = _phase(reduce_pipe, red_blocks, threads)
         # The gather's puts are already out: drain them and run the end barrier.
-        phases["pipe_drain"] = _phase(_push_kernel(end_off), 1, PUSH_THREADS)
+        # A pipelined call has no drain on the start row, so this kernel brings
+        # that row up to its flag as well (``refresh_off``).
+        phases["pipe_drain"] = _phase(
+            _push_kernel(end_off, refresh_off=start_off), 1, PUSH_THREADS
+        )
     if fuse_reduce_push:
         phases["reduce_push"] = _phase(sdma_reduce_push, red_blocks, threads)
         # The puts are already out; this only drains the queues and runs the

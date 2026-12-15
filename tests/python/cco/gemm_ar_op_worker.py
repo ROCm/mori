@@ -665,18 +665,20 @@ def _control(op, m: int) -> dict:
     )
 
 
-def _preset(ctl, slots, rank, value) -> None:
+def _preset(ctl, slots, rank, value, start=None) -> None:
     """Every running counter to ``value`` on every rank, between calls.
 
     The flag and the start and end rows as if the last barrier had used
     ``value``; the pipe's consumed totals and the signals they follow, which
-    agree between calls, both to ``value``. The counters that go back to zero
-    after every call are left there.
+    agree between calls, both to ``value``. ``start`` sets the start row apart,
+    as a row left behind. The counters that go back to zero after every call
+    are left there.
     """
     torch.cuda.synchronize()
     dist.barrier()
-    for key in ("flag", "start", "end"):
+    for key in ("flag", "end"):
         ctl[key].fill_(_as_i32(value))
+    ctl["start"].fill_(_as_i32(value if start is None else start))
     for src, slot in enumerate(slots):
         if src != rank:
             ctl["consumed"][src].fill_(_as_i32(value))
@@ -688,13 +690,13 @@ def _preset(ctl, slots, rank, value) -> None:
 def _advance(expect, groups) -> None:
     """One call's effect on the running counters. The default sequence runs
     two push kernels, the drain on the start row and the gather on the end row;
-    the pipe runs one, pipe_drain on the end row, and every peer's consumed
-    total and signal move by the call's groups."""
+    the pipe runs one, pipe_drain, which writes its flag to both rows, and every
+    peer's consumed total and signal move by the call's groups."""
     expect["flag"] += 1
+    expect["start"] = expect["flag"]
     if groups:
         expect["consumed"] += groups
     else:
-        expect["start"] = expect["flag"]
         expect["flag"] += 1
     expect["end"] = expect["flag"]
 
@@ -742,9 +744,11 @@ def case_counter_wrap(comm, rank, world, n, k):
     there whatever the op's rule for one chunk), eagerly and by graph replay,
     flipping A's sign before every call so a read of the previous call's data
     shows, and every output must equal, bit for bit, the one the fresh op
-    returned for that sign. A last pass rebuilds the pipe's reduce to kick its
-    queues on every poll that finds nothing has moved, beside the GEMM's scatter
-    and the gather posting to the same queues.
+    returned for that sign. Then the start row alone is set 2^31 + 100 behind:
+    one pipelined call must bring it up to its flag, and a default-sequence call
+    after it must still come out right. A last pass rebuilds the pipe's reduce
+    to kick its queues on every poll that finds nothing has moved, beside the
+    GEMM's scatter and the gather posting to the same queues.
     """
     from mori.cco.device.flydsl.launch import PinnedLaunch
     from mori.ops.gemm_ar.kernels_sdma import build_sdma_phases
@@ -790,20 +794,25 @@ def case_counter_wrap(comm, rank, world, n, k):
         sign = dict.fromkeys(WRAP_MS, 1)
         expect = {}
 
+        def one(m, how, graphs=None) -> bool:
+            """One call at M with A's sign flipped; True if the output is the
+            fresh op's for that sign."""
+            flips[m]()
+            sign[m] = -sign[m]
+            if how == "eager":
+                calls[m]()
+            else:
+                graphs[m].replay()
+            _advance(expect, groups[m])
+            torch.cuda.synchronize()
+            return torch.equal(outs[m], fresh[m][sign[m]])
+
         def run(label, rounds, graphs):
             bad = dict.fromkeys(WRAP_MS, 0)
             for i in range(rounds):
                 for m in WRAP_MS:
                     for how in ("eager", "graph"):
-                        flips[m]()
-                        sign[m] = -sign[m]
-                        if how == "eager":
-                            calls[m]()
-                        else:
-                            graphs[m].replay()
-                        _advance(expect, groups[m])
-                        torch.cuda.synchronize()
-                        if not torch.equal(outs[m], fresh[m][sign[m]]):
+                        if not one(m, how, graphs):
                             if not bad[m]:
                                 fails.append(
                                     f"{label}: M={m} round {i} {how} differs from "
@@ -820,6 +829,20 @@ def case_counter_wrap(comm, rank, world, n, k):
             expect.update(flag=value, start=value, end=value, consumed=value)
             run(f"below {label}", WRAP_ROUNDS, graphs)
             _check_counters(ctl, slots, rank, f"below {label}", expect, fails)
+
+        # The start row 2^31 + 100 behind the flag, where a long enough run of
+        # pipelined calls would leave it if pipe_drain did not write it: the next
+        # pipelined call must bring it up to its flag, so the default sequence's
+        # drain after that waits as it should.
+        value = (1 << 32) - WRAP_BELOW
+        behind = value - (1 << 31) - 100
+        _preset(ctl, slots, rank, value, start=behind)
+        expect.update(flag=value, start=behind, end=value, consumed=value)
+        label = "start row behind"
+        for m in (WRAP_MS[0], WRAP_DEFAULT_M):
+            if not one(m, "eager"):
+                fails.append(f"{label}: M={m} differs from the fresh op's output")
+            _check_counters(ctl, slots, rank, f"{label}, after M={m}", expect, fails)
 
         for m in WRAP_MS:
             if groups[m]:
