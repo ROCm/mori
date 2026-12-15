@@ -13,6 +13,9 @@ pytest tests/python/cco/test_ag_gemm.py tests/python/cco/test_ag_gemm_op.py
 pytest tests/python/cco/test_a2a_gemm.py tests/python/cco/test_a2a_gemm_op.py
 ```
 
+The Triton GEMMs (`--gemm-impl triton`) run through the benchmarks, on 8 GPUs, in
+`tests/python/cco/test_triton_fused.py`.
+
 Each benchmark under `benchmark/cco/flydsl/<op>/` checks its modes against a
 reference and prints one `RESULT_JSON` line per configuration. All of them have
 `gemm-only`, `split-rccl`, `split-sdma` and `fused-sdma`; `gemm_ar` adds
