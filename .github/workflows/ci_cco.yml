@@ -590,12 +590,15 @@ jobs:
       MORI_SOCKET_IFNAME: lo
       NCCL_SOCKET_IFNAME: lo
       # Every step that picks from these files by mark lists all of them, so a
-      # test's mark alone decides which step runs it.
+      # test's mark alone decides which step runs it. test_gemm_ar_decode.py's
+      # 4-rank case needs aiter's MXFP8 GEMM, which this image lacks, so here it
+      # skips; its plan, its constraints and its kernels' build run.
       GEMM_AR_TESTS: >-
         ${{ github.workspace }}/tests/python/cco/test_gemm_ar.py
         ${{ github.workspace }}/tests/python/cco/test_gemm_ar_op.py
         ${{ github.workspace }}/tests/python/cco/test_gemm_ar_schedule.py
         ${{ github.workspace }}/tests/python/cco/test_flydsl_ar.py
+        ${{ github.workspace }}/tests/python/cco/test_gemm_ar_decode.py
       GEMM_AG_TESTS: >-
         ${{ github.workspace }}/tests/python/cco/test_gemm_ag.py
         ${{ github.workspace }}/tests/python/cco/test_gemm_ag_op.py
