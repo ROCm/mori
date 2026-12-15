@@ -341,8 +341,9 @@ class DevCommHandle(CCOResource):
         It is 0 when no device communicator on the communicator has asked
         (``sdma_queue_count`` 0), and also -- with a logged error but no
         failure -- when the library was built BUILD_CCO_SDMA=OFF,
-        MORI_ENABLE_SDMA is unset, or no peer reports SDMA. Every ccoSdma put on
-        such a communicator moves no bytes.
+        MORI_ENABLE_SDMA is unset, the ranks ask for different counts, or any
+        rank lacks a queue for one of its LSA peers. Every ccoSdma put on such a
+        communicator moves no bytes.
         """
         self._check_valid()
         return self._dev_comm.sdma_num_queue
@@ -420,6 +421,13 @@ class Communicator:
     def nranks(self) -> int:
         self._check_valid("get nranks")
         return self._nranks  # type: ignore[return-value]
+
+    @property
+    def lsa_size(self) -> int:
+        """Ranks whose windows this rank reaches through the flat VA (its LSA team):
+        the ranks on its host, or its UALink vPOD when that spans hosts."""
+        self._check_valid("get lsa_size")
+        return _cco.comm_lsa_size(self._raw)
 
     @property
     def ptr(self) -> int:

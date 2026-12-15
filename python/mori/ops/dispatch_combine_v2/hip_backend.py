@@ -874,7 +874,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
                 raise ValueError(
                     "async_ll_transport='sdma' but this communicator has no SDMA "
                     "queues (mori built with BUILD_CCO_SDMA=OFF, MORI_ENABLE_SDMA "
-                    "unset, or no peer reports SDMA capability -- the log above "
+                    "unset, or a rank has no queue for an LSA peer -- the log above "
                     "says which); every transfer would be a no-op and the receiver "
                     "would wait forever. Use async_ll_transport='lsa', which needs "
                     "no engine, or fix the SDMA setup"
@@ -1276,6 +1276,8 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             comb["combine_scatter_plain"] = True
         if self._card is not None and cfg.quant_type in _CARD_QUANT_TYPES:
             comb["card_combine"] = True
+        if tuning.split_card():
+            comb["combine_exit_barrier"] = True
         geom = self._ll128_geom
         if geom is not None and "dispatch" in geom:
             disp.update(

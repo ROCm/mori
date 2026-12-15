@@ -102,11 +102,11 @@ set(UMBP_CORE_SRCS
     local/tiers/tier_backend.cpp
     local/tiers/host_registration.cpp
     local/tiers/device_gather.hip
+    local/tiers/hsa_batch_copy.cpp
     local/host_mem_allocator.cpp
     local/tiers/ssd_tier.cpp
     local/tiers/sharded_ssd_tier.cpp
     local/tiers/ssd_backend_factory.cpp
-    local/tiers/dummy_ssd_tier.cpp
     storage/spdk/offset_allocator.cpp)
 
 # SPDK Proxy client (shared memory IPC, no SPDK dependency — Linux only)
@@ -127,6 +127,9 @@ target_link_libraries(umbp_core PRIVATE pthread)
 # in a kernel, so the core library needs the HIP runtime. PUBLIC because no
 # tier header exposes HIP types but device_gather.hip is linked in.
 target_link_libraries(umbp_core PUBLIC hip::host)
+# hsa_batch_copy.cpp drives ROCr's batch copy directly.
+find_package(hsa-runtime64 REQUIRED)
+target_link_libraries(umbp_core PUBLIC hsa-runtime64::hsa-runtime64)
 if(UNIX)
   target_link_libraries(umbp_core PRIVATE rt)
 endif()

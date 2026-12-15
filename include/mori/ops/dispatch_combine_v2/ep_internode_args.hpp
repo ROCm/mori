@@ -233,6 +233,18 @@ __device__ inline int NullSendBufSlotOffset(const EpInterNodeDeviceCfg& config) 
   return config.worldSize * config.MaxNumTokensToSendPerRank();
 }
 
+// An expert id outside [0, worldSize * numExpertPerRank) drops its slot.
+__device__ inline bool DroppedExpert(const EpInterNodeDeviceCfg& config, int expert) {
+  return static_cast<unsigned>(expert) >=
+         static_cast<unsigned>(config.worldSize) * static_cast<unsigned>(config.numExpertPerRank);
+}
+
+// The PE of a lane's expert, in [0, worldSize). A dropped lane gets a negative PE of
+// its own, so dedup never matches it and `pe < 0` rejects it.
+__device__ inline int LanePe(const EpInterNodeDeviceCfg& config, int expert, int laneId) {
+  return DroppedExpert(config, expert) ? (-1 - laneId) : (expert / config.numExpertPerRank);
+}
+
 // ---------------------------------------------------------------------------
 // The by-value kernel argument.
 //

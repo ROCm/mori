@@ -453,7 +453,7 @@ __device__ void EpDispatchBody(EpArgs args) {
   const unsigned long long win = args.window;
   const int numTokens = args.numTokens;
 
-  using Vec = typename core::VecTypeSelector<16>::dataType;
+  using Vec = core::VecTypeT<16>;
 
   __shared__ EpRoute<EpMaxDests(kCfg)> routeBuf[2];
 
@@ -745,9 +745,8 @@ __device__ void EpCombineBody(EpArgs args) {
 
     T* outPtr = reinterpret_cast<T*>(args.outTokenBuf) + tokenId * kHidden + hiddenOffset;
 
-    // WarpAccum stops at the first null, so dedup/drop holes have to be
-    // compacted to the front first. Only worth the ballot at small worldSize,
-    // where holes are common (v1 uses the same <= 4 cutoff).
+    // WarpAccum skips nulls; compacting the holes only shortens its loop, which
+    // pays at small worldSize (v1 uses the same <= 4 cutoff).
     int validAccumCount = kTopk;
     if constexpr (kNpes <= 4) {
       int isValid = 0;

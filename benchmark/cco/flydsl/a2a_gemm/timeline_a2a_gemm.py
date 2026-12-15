@@ -64,6 +64,7 @@ from mori.ops.a2a_gemm import A2aGemmConfig, build_phases, compile_a2a_gemm
 from mori.ops.a2a_gemm.layout import MAX_CHUNKS
 from mori.ops.gemm_ar import preshuffle_b
 from mori.tensor_utils import from_gpu_ptr
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 VARIANTS = ("idle", "nopost", "nowait", "tile", "segment")
 
@@ -177,22 +178,27 @@ def main():
         stamps = from_gpu_ptr(
             mem.ptr + cfg.stamp_off, (cfg.stamp_slots(tiles),), torch.int64
         )
-        phases = build_phases(cfg, rank)
+        # Pinned: an unpinned eager call re-traces on FlyDSL 0.5.
+        phases = {
+            name: PinnedLaunch(fn) for name, fn in build_phases(cfg, rank).items()
+        }
         torch.cuda.synchronize()
         comm.barrier()
         phases["arm"](dc.ptr, win.handle, stream=fx.Stream(torch.cuda.current_stream()))
         torch.cuda.synchronize()
         comm.barrier()
         for variant in args.variants:
-            kernel = compile_a2a_gemm(
-                cfg,
-                rank,
-                N=args.n,
-                wait="none" if variant in ("idle", "nowait", "nopost") else variant,
-                _post=variant != "nopost",
-                acquire="none",
-                _timeline=True,
-                _grid=1 if variant == "idle" else 0,
+            kernel = PinnedLaunch(
+                compile_a2a_gemm(
+                    cfg,
+                    rank,
+                    N=args.n,
+                    wait="none" if variant in ("idle", "nowait", "nopost") else variant,
+                    _post=variant != "nopost",
+                    acquire="none",
+                    _timeline=True,
+                    _grid=1 if variant == "idle" else 0,
+                )
             )
             runs = []
             for it in range(args.iters + 3):

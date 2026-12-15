@@ -136,7 +136,7 @@ value's actual bytes. `max_allocatable_bytes` is
 The workload controls are profile, seed, operation and key counts, minimum and
 maximum value size, value-size distribution, read ratio, client count, batch
 size, and QPS. Cluster controls select DRAM, HBM, or SSD; backend count,
-capacity, and page size; single or weighted placement; and Master put strategy,
+capacity, and page size; a single backend or a topology file; and Master put strategy,
 affinity, and get strategy.
 
 `run` defaults to max-throughput scheduling. `replay` defaults to open-loop

@@ -169,7 +169,6 @@ class InProcessClusterTest : public ::testing::Test {
     MasterServerConfig config;
     config.listen_address = "127.0.0.1:0";
     config.metrics_port = 0;
-    config.registry_config.default_dram_page_size = kPageSize;
     config.registry_config.heartbeat_ttl = std::chrono::seconds(1);
     config.registry_config.advertise_max_allocatable_bytes = advertise_max_allocatable_bytes;
     config.put_strategy = std::make_unique<ConfigurableRoutePutStrategy>(
@@ -184,9 +183,14 @@ class InProcessClusterTest : public ::testing::Test {
     ASSERT_NE(master_->GetBoundPort(), 0) << "in-process master failed to start";
   }
 
-  // Weighted placement across named DRAM backends, which is the configuration
-  // under test in every case; callers supply the backends.
-  void StartClient(const std::string& node_id, const std::vector<BackendInstanceConfig>& backends) {
+  struct WeightedBackend {
+    BackendInstanceConfig backend;
+    uint32_t weight = 1;
+  };
+
+  // One logical tier of weighted, named DRAM backends, which is the
+  // configuration under test in every case; callers supply the backends.
+  void StartClient(const std::string& node_id, const std::vector<WeightedBackend>& backends) {
     PoolClientConfig config;
     config.master_config.master_address = "127.0.0.1:" + std::to_string(master_->GetBoundPort());
     config.master_config.node_id = node_id;
@@ -197,8 +201,15 @@ class InProcessClusterTest : public ::testing::Test {
     config.auto_peer_service_port = true;
     config.dram_page_size = kPageSize;
     config.cache_remote_fetches = false;
-    config.placement_policy = PoolPlacementPolicy::WEIGHTED;
-    config.backends = backends;
+    config.placement_policy = PoolPlacementPolicy::TIERED;
+    LogicalTierConfig tier;
+    tier.name = "dram";
+    tier.entry = true;
+    for (const auto& entry : backends) {
+      config.backends.push_back(entry.backend);
+      tier.members.push_back({entry.backend.name, entry.weight});
+    }
+    config.logical_tiers = {tier};
     // Cases fill the pool on purpose; leave eviction to the master's rounds.
     config.eviction_mode = PeerEvictionMode::kMaster;
 
@@ -207,14 +218,13 @@ class InProcessClusterTest : public ::testing::Test {
     clients_.push_back(std::move(client));
   }
 
-  static BackendInstanceConfig DramBackend(const std::string& name, uint64_t capacity,
-                                           uint32_t weight) {
-    BackendInstanceConfig backend;
-    backend.name = name;
-    backend.tier = TierType::DRAM;
-    backend.dram.buffer_sizes = {capacity};
-    backend.placement_weight = weight;
-    return backend;
+  static WeightedBackend DramBackend(const std::string& name, uint64_t capacity, uint32_t weight) {
+    WeightedBackend entry;
+    entry.backend.name = name;
+    entry.backend.tier = TierType::DRAM;
+    entry.backend.dram.buffer_sizes = {capacity};
+    entry.weight = weight;
+    return entry;
   }
 
   void Settle(std::chrono::milliseconds wait) {

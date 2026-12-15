@@ -176,7 +176,6 @@ void SetEnv(const char* name, double value) { setenv(name, std::to_string(value)
 
 void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
   SetEnv("UMBP_STANDALONE_ADDRESS", address);
-  SetEnv("UMBP_ROLE", "standalone");
   SetEnv("UMBP_SIM_ENABLE", config.sim.enabled);
   setenv("UMBP_SIM_PROFILE", config.sim.profile_path.c_str(), 1);
   const std::string server_trace =
@@ -198,7 +197,6 @@ void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
   SetEnv("UMBP_SSD_BACKEND", config.ssd.ssd_backend);
   SetEnv("UMBP_SSD_HIGH_WM", config.ssd.high_watermark);
   SetEnv("UMBP_SSD_LOW_WM", config.ssd.low_watermark);
-  SetEnv("UMBP_EVICTION_POLICY", config.eviction.policy);
   SetEnv("UMBP_SPDK_BDEV", config.ssd.spdk_bdev_name);
   SetEnv("UMBP_SPDK_REACTOR_MASK", config.ssd.spdk_reactor_mask);
   SetEnv("UMBP_SPDK_MEM_MB", config.ssd.spdk_mem_size_mb);

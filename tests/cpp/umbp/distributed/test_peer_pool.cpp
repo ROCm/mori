@@ -78,6 +78,18 @@ void RegisterPageBackend(BackendRegistry* registry, TransferEngine* engine, cons
 // The topology most tier tests need: a 'hot' tier that offloads to a 'cold'
 // one. Watermarks are only consulted for the watermark trigger, so the same
 // pair of values suits both triggers.
+// A tiered policy with one tier holding `members`.
+std::unique_ptr<PoolPolicy> OneTierPolicy(const BackendRegistry& registry,
+                                          std::vector<LogicalTierBackendConfig> members) {
+  LogicalTierConfig tier;
+  tier.name = "tier";
+  tier.entry = true;
+  tier.members = std::move(members);
+  auto compiled = LogicalTierGraph::Compile({tier}, registry);
+  if (!compiled.ok()) ADD_FAILURE() << compiled.error;
+  return MakeTieredPlacementPolicy(compiled.graph);
+}
+
 std::vector<LogicalTierConfig> HotColdTiers(PoolOffloadTrigger trigger) {
   LogicalTierConfig hot;
   hot.name = "hot";
@@ -665,74 +677,6 @@ TEST(PeerPool, StalePlacementDoesNotSuppressNewAllocation) {
   EXPECT_EQ(replacement.backend_id, registry.BackendId(registry.Get("dram_b")));
 }
 
-TEST(WeightedPlacementPolicy, DistributesDeterministicallyWithinRequestedTier) {
-  BackendRegistry registry;
-  ASSERT_TRUE(registry.Register("dram_a", std::make_unique<MockBackend>(TierType::DRAM)));
-  ASSERT_TRUE(registry.Register("dram_b", std::make_unique<MockBackend>(TierType::DRAM)));
-  ASSERT_TRUE(registry.Register("ssd_a", std::make_unique<MockBackend>(TierType::SSD)));
-  auto policy = MakeWeightedPlacementPolicy({{"dram_a", 3}, {"dram_b", 7}, {"ssd_a", 100}});
-
-  const uint32_t dram_a = registry.BackendId(registry.Get("dram_a"));
-  const uint32_t dram_b = registry.BackendId(registry.Get("dram_b"));
-  size_t on_a = 0;
-  size_t on_b = 0;
-  for (size_t i = 0; i < 10000; ++i) {
-    auto request = PutRequest("weighted-" + std::to_string(i * 2654435761ULL));
-    auto order = policy->PutOrder(registry, request);
-    ASSERT_FALSE(order.empty());
-    if (order.front() == dram_a) ++on_a;
-    if (order.front() == dram_b) ++on_b;
-  }
-
-  EXPECT_EQ(on_a + on_b, 10000u);
-  EXPECT_NEAR(static_cast<double>(on_a) / 10000.0, 0.3, 0.03);
-
-  auto repeated = PutRequest("stable-key");
-  auto first = policy->PutOrder(registry, repeated);
-  for (int i = 0; i < 10; ++i) {
-    EXPECT_EQ(policy->PutOrder(registry, repeated), first);
-  }
-}
-
-TEST(WeightedPlacementPolicy, ExplicitBackendNameOverridesWeightedSelection) {
-  BackendRegistry registry;
-  ASSERT_TRUE(registry.Register("dram_a", std::make_unique<MockBackend>(TierType::DRAM)));
-  ASSERT_TRUE(registry.Register("dram_b", std::make_unique<MockBackend>(TierType::DRAM)));
-  auto policy = MakeWeightedPlacementPolicy({{"dram_a", 1}, {"dram_b", 100}});
-
-  auto order = policy->PutOrder(registry, PutRequest("forced", "dram_a"));
-  ASSERT_FALSE(order.empty());
-  EXPECT_EQ(order.front(), registry.BackendId(registry.Get("dram_a")));
-}
-
-TEST(PeerPool, WeightedPolicyPlacesNewKeysOnMultipleBackends) {
-  BackendRegistry registry;
-  ASSERT_TRUE(registry.Register("dram_a", std::make_unique<MockBackend>(TierType::DRAM)));
-  ASSERT_TRUE(registry.Register("dram_b", std::make_unique<MockBackend>(TierType::DRAM)));
-  PeerPool pool(&registry, MakeWeightedPlacementPolicy({{"dram_a", 1}, {"dram_b", 1}}));
-
-  std::vector<PoolPlacementRequest> requests;
-  for (size_t i = 0; i < 128; ++i) {
-    requests.push_back(PutRequest("pool-weighted-" + std::to_string(i)));
-  }
-  auto results = pool.BatchAllocate(requests);
-
-  const uint32_t dram_a = registry.BackendId(registry.Get("dram_a"));
-  const uint32_t dram_b = registry.BackendId(registry.Get("dram_b"));
-  size_t on_a = 0;
-  size_t on_b = 0;
-  std::vector<PoolSlotRef> slots;
-  for (const auto& result : results) {
-    ASSERT_EQ(result.allocation.outcome, AllocateOutcome::kSuccessAllocated);
-    if (result.backend_id == dram_a) ++on_a;
-    if (result.backend_id == dram_b) ++on_b;
-    slots.push_back(PoolSlotRef{result.backend_id, result.allocation.slot_id});
-  }
-  EXPECT_GT(on_a, 0u);
-  EXPECT_GT(on_b, 0u);
-  pool.BatchAbort(slots);
-}
-
 // One node with an HBM pool on each GPU: a key whose data is on GPU 2 goes to
 // the pool on GPU 2, whatever its hash would have picked.
 TEST(PeerPool, HbmPutGoesToThePoolOnTheSourceGpu) {
@@ -741,8 +685,10 @@ TEST(PeerPool, HbmPutGoesToThePoolOnTheSourceGpu) {
     ASSERT_TRUE(
         registry.Register("hbm@" + std::to_string(device), std::make_unique<GpuBackend>(device)));
   }
-  PeerPool pool(&registry, MakeWeightedPlacementPolicy(
-                               {{"hbm@0", 1}, {"hbm@1", 1}, {"hbm@2", 1}, {"hbm@3", 1}}));
+  LocalCopyEngine engine;
+  PeerPool pool(&registry,
+                OneTierPolicy(registry, {{"hbm@0", 1}, {"hbm@1", 1}, {"hbm@2", 1}, {"hbm@3", 1}}),
+                &engine);
 
   std::vector<PoolPlacementRequest> from_gpu2, no_preference;
   for (size_t i = 0; i < 64; ++i) {
@@ -768,7 +714,8 @@ TEST(PeerPool, HbmPutFallsBackWhenThePoolOnTheSourceGpuIsFull) {
   BackendRegistry registry;
   ASSERT_TRUE(registry.Register("hbm@0", std::make_unique<GpuBackend>(0)));
   ASSERT_TRUE(registry.Register("hbm@1", std::make_unique<GpuBackend>(1, /*full=*/true)));
-  PeerPool pool(&registry, MakeWeightedPlacementPolicy({{"hbm@0", 1}, {"hbm@1", 1}}));
+  LocalCopyEngine engine;
+  PeerPool pool(&registry, OneTierPolicy(registry, {{"hbm@0", 1}, {"hbm@1", 1}}), &engine);
 
   auto result = pool.BatchAllocate({HbmPutFromGpu("spills", 1)}).front();
   EXPECT_EQ(result.allocation.outcome, AllocateOutcome::kSuccessAllocated);
@@ -789,32 +736,6 @@ TEST(PeerPool, SourceGpuDoesNotLiftAPoolOverAnEarlierMedium) {
   EXPECT_EQ(result.backend_id, registry.BackendId(registry.Get("dram")));
 }
 
-TEST(PeerPool, WeightedPolicyFallsBackWhenPrimaryHasNoSpace) {
-  BackendRegistry registry;
-  ASSERT_TRUE(registry.Register("dram_a", std::make_unique<NoSpaceBackend>(TierType::DRAM)));
-  ASSERT_TRUE(registry.Register("dram_b", std::make_unique<MockBackend>(TierType::DRAM)));
-  auto policy = MakeWeightedPlacementPolicy({{"dram_a", 1}, {"dram_b", 1}});
-
-  PoolPlacementRequest request;
-  bool found_primary = false;
-  for (size_t i = 0; i < 100; ++i) {
-    request = PutRequest("fallback-" + std::to_string(i));
-    auto order = policy->PutOrder(registry, request);
-    if (!order.empty() && order.front() == registry.BackendId(registry.Get("dram_a"))) {
-      found_primary = true;
-      break;
-    }
-  }
-  ASSERT_TRUE(found_primary);
-  ASSERT_EQ(policy->PutOrder(registry, request).front(),
-            registry.BackendId(registry.Get("dram_a")));
-
-  PeerPool pool(&registry, std::move(policy));
-  auto result = pool.BatchAllocate({request}).front();
-  EXPECT_EQ(result.allocation.outcome, AllocateOutcome::kSuccessAllocated);
-  EXPECT_EQ(result.backend_id, registry.BackendId(registry.Get("dram_b")));
-}
-
 TEST(TieredPlacementPolicy, SmallObjectsSkipMembersWithMinObjectSize) {
   BackendRegistry registry;
   ASSERT_TRUE(registry.Register("dram", std::make_unique<MockBackend>(TierType::DRAM)));
@@ -829,6 +750,36 @@ TEST(TieredPlacementPolicy, SmallObjectsSkipMembersWithMinObjectSize) {
     EXPECT_EQ(compiled.graph->PutOrder(key, 4096), (std::vector<uint32_t>{dram, ssd}));
     // Large and unknown sizes keep the plain weighted order.
     EXPECT_EQ(compiled.graph->PutOrder(key, 1 << 20), compiled.graph->PutOrder(key));
+  }
+}
+
+// The members of a tier share new keys by weight, and a key always hashes to
+// the same member, so a retry lands where the first attempt did.
+TEST(TieredPlacementPolicy, SharesKeysByWeightAndKeepsAKeyOnOneMember) {
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("dram_a", std::make_unique<MockBackend>(TierType::DRAM)));
+  ASSERT_TRUE(registry.Register("dram_b", std::make_unique<MockBackend>(TierType::DRAM)));
+  auto policy = OneTierPolicy(registry, {{"dram_a", 3}, {"dram_b", 7}});
+
+  const uint32_t dram_a = registry.BackendId(registry.Get("dram_a"));
+  const uint32_t dram_b = registry.BackendId(registry.Get("dram_b"));
+  size_t on_a = 0;
+  size_t on_b = 0;
+  for (size_t i = 0; i < 10000; ++i) {
+    auto request = PutRequest("weighted-" + std::to_string(i * 2654435761ULL));
+    auto order = policy->PutOrder(registry, request);
+    ASSERT_FALSE(order.empty());
+    if (order.front() == dram_a) ++on_a;
+    if (order.front() == dram_b) ++on_b;
+  }
+
+  EXPECT_EQ(on_a + on_b, 10000u);
+  EXPECT_NEAR(static_cast<double>(on_a) / 10000.0, 0.3, 0.03);
+
+  auto repeated = PutRequest("stable-key");
+  auto first = policy->PutOrder(registry, repeated);
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(policy->PutOrder(registry, repeated), first);
   }
 }
 

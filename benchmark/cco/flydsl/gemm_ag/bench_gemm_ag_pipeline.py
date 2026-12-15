@@ -40,6 +40,7 @@ from mori.ops.gemm_ag import (
     compile_bf16_gemm_ag,
 )
 from mori.tensor_utils import from_gpu_ptr
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 
 def main():
@@ -83,14 +84,17 @@ def main():
         local_cfg = ag_config(
             world_size=world, m=rows, n=n, elem_bytes=4, block_m=128, block_n=128
         )
-        gemm = compile_bf16_gemm_ag(
-            local_cfg,
-            rank,
-            K=k,
-            BLOCK_M=128,
-            BLOCK_N=128,
-            out_dtype="fp32",
-            split_k=splits,
+        # Pinned: an unpinned eager call re-traces on FlyDSL 0.5.
+        gemm = PinnedLaunch(
+            compile_bf16_gemm_ag(
+                local_cfg,
+                rank,
+                K=k,
+                BLOCK_M=128,
+                BLOCK_N=128,
+                out_dtype="fp32",
+                split_k=splits,
+            )
         )
     partials = (
         torch.empty((args.split_k, rows, n), dtype=torch.float32, device="cuda")
@@ -115,8 +119,8 @@ def main():
         a_args = [v.view(torch.int16).view(-1) for v in aa]
         cc = [c[i * rows : (i + 1) * rows] for i in range(args.chunks)]
         c_args = [v.view(-1) for v in cc]
-        post = build_sdma_chunk_post(cfg, rank)
-        drain = build_sdma_phases(cfg, rank, queues=1)["drain"]
+        post = PinnedLaunch(build_sdma_chunk_post(cfg, rank))
+        drain = PinnedLaunch(build_sdma_phases(cfg, rank, queues=1)["drain"])
         tx = torch.cuda.Stream()
         ready = [torch.cuda.Event() for _ in range(args.chunks)]
         chunk_bytes = rows * n * 4

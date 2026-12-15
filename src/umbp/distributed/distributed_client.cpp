@@ -61,7 +61,7 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
   // Ownership (ptr, hugepages, NUMA, prefault) moved into PoolClient's DRAM
   // PageBackend — it self-allocates at Init() instead of DistributedClient
   // calling HostMemAllocator and handing over a buffer pointer
-  // (backend-agnostic refactor Phase 2b, design doc §1 item 4).  Only the
+  // (backend-agnostic refactor Phase 2b).  Only the
   // sizing/policy knobs cross this boundary now.
   DramOwnershipConfig dram_ownership;
   dram_ownership.numa_nodes = NormalizeNumaNodes(config.dram.numa_nodes);
@@ -107,7 +107,6 @@ DistributedClient::DistributedClient(const UMBPConfig& config)
                                       config.dram.high_watermark, config.dram.low_watermark);
   pc_config.ranged_get_scratch = ranged_get_scratch_;
   pc_config.ranged_put_scratch = ranged_put_scratch_;
-  pc_config.copy_pipeline = config_.copy_pipeline;
 
   pool_client_ = std::make_unique<PoolClient>(std::move(pc_config), platform_);
   if (!pool_client_->Init()) {
