@@ -1247,6 +1247,12 @@ __device__ __forceinline__ bool DirectPostRows(
   // Packets per run, and the runs a half-ring reservation holds.
   const int perRun = scaleBytes ? 2 : 1;
   const int chunkRuns = max(kChunkRuns / perRun, 1);
+  // Ring bytes of `runs` runs, by put's run rules: a lone COPY goes in as two halves
+  // (placeCopyHalves), and on gfx12.5 a range's copies end in a tail.
+  auto rangeBytes = [&](int runs) {
+    const uint64_t n = static_cast<uint64_t>(runs) * perRun;
+    return (n == 1 ? 2 : n) * kPkt + ::mori::cco::CCO_SDMA_COPY_TAIL;
+  };
   // Thread 0, after this block's last row reservation.
   auto arrive = [&]() {
     if constexpr (!kSplit) return true;
@@ -1317,9 +1323,7 @@ __device__ __forceinline__ bool DirectPostRows(
       runStart[0] = 0;
       // Before this block holds ring space: a part waiting on another must not hold any.
       if constexpr (kLate) lateRows = late(true);
-      runBase =
-          carry ? h.ReserveSlot(static_cast<uint64_t>(min(carry, chunkRuns)) * perRun * kPkt, qh)
-                : 0;
+      runBase = carry ? h.ReserveSlot(rangeBytes(min(carry, chunkRuns)), qh) : 0;
       if (carry <= chunkRuns) lastBlock = arrive();
     }
   }
@@ -1331,6 +1335,7 @@ __device__ __forceinline__ bool DirectPostRows(
 
   // Pass 2: run g in [lo, hi) to packet g - lo at base; regs: first kReg batches from pass 1.
   auto placeRange = [&](int lo, int hi, uint64_t base, bool regs) {
+    const bool lone = hi - lo == 1 && perRun == 1;
     auto place = [&](int b, index_t srcTok, unsigned long long heads) {
       const int g = runStart[b] + __popcll(heads & below);
       if (!((heads >> laneId) & 1ull) || g < lo || g >= hi) return;
@@ -1341,10 +1346,14 @@ __device__ __forceinline__ bool DirectPostRows(
       const int end = later ? (__ffsll(static_cast<long long>(later)) - 1) : active;
       const int slot = (bLo + b) * warpSize + laneId;
       const uint64_t at = base + static_cast<uint64_t>(g - lo) * perRun * kPkt;
-      ::mori::cco::ccoSdma::placeCopy(
-          ring, at, dst + static_cast<size_t>(slot) * hiddenBytes,
-          const_cast<uint8_t*>(input + static_cast<size_t>(srcTok) * hiddenBytes),
-          static_cast<size_t>(end - laneId) * hiddenBytes);
+      uint8_t* const rowDst = dst + static_cast<size_t>(slot) * hiddenBytes;
+      uint8_t* const rowSrc =
+          const_cast<uint8_t*>(input + static_cast<size_t>(srcTok) * hiddenBytes);
+      const size_t rowBytes = static_cast<size_t>(end - laneId) * hiddenBytes;
+      if (lone)
+        ::mori::cco::ccoSdma::placeCopyHalves(ring, at, rowDst, rowSrc, rowBytes);
+      else
+        ::mori::cco::ccoSdma::placeCopy(ring, at, rowDst, rowSrc, rowBytes);
       if (scaleBytes)
         ::mori::cco::ccoSdma::placeCopy(
             ring, at + kPkt, scaleDst + static_cast<size_t>(slot) * scaleBytes,
@@ -1372,11 +1381,14 @@ __device__ __forceinline__ bool DirectPostRows(
         if (b < nb) place(b, tok[i], heads);
       }
     }
+    if constexpr (::mori::cco::CCO_SDMA_COPY_TAIL != 0) {
+      if (threadIdx.x == 0 && !lone)
+        ::mori::cco::ccoSdma::placeNop(ring, base + static_cast<uint64_t>(hi - lo) * perRun * kPkt);
+    }
     // Every wave's ring stores drained before thread 0 rings the doorbell.
     ::mori::cco::ccoSdmaPublishStores();
     __syncthreads();
-    if (threadIdx.x == 0)
-      h.submitPacket(base, base + static_cast<uint64_t>(hi - lo) * perRun * kPkt);
+    if (threadIdx.x == 0) h.submitPacket(base, base + rangeBytes(hi - lo));
   };
   const int total = runStart[nb];
   if (total <= chunkRuns) {
@@ -1388,8 +1400,7 @@ __device__ __forceinline__ bool DirectPostRows(
       placeRange(lo, hi, runBase, false);
       if (hi < total) {
         if (threadIdx.x == 0) {
-          runBase =
-              h.ReserveSlot(static_cast<uint64_t>(min(chunkRuns, total - hi)) * perRun * kPkt, qh);
+          runBase = h.ReserveSlot(rangeBytes(min(chunkRuns, total - hi)), qh);
           if (total - hi <= chunkRuns) lastBlock = arrive();
         }
         __syncthreads();
