@@ -128,6 +128,34 @@ def test_it_reaches_a_server_or_stops(monkeypatch):
     assert made == ["unix:/tmp/env.sock", "unix:/tmp/arg.sock"]
 
 
+def test_a_server_that_does_not_answer_is_a_message_not_a_traceback(monkeypatch):
+    def refuse(config):
+        raise RuntimeError("StandaloneProcessClient: server is not ready at unix:/x")
+
+    fake = types.SimpleNamespace(
+        UMBPClient=refuse,
+        UMBPStandaloneProcessConfig=types.SimpleNamespace,
+        UMBPConfig=types.SimpleNamespace(
+            from_environment=lambda: types.SimpleNamespace(standalone_process=None)
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "mori.umbp", fake)
+    with pytest.raises(
+        SystemExit, match="cannot reach a store at unix:/x: .*not ready"
+    ):
+        umbp_entry.main(["state", "--address", "unix:/x"])
+    # --wait-s bounds the wait for the server; without it the client's own bound stands
+    seen = []
+    fake.UMBPClient = lambda config: seen.append(
+        getattr(config.standalone_process, "startup_timeout_ms", None)
+    ) or types.SimpleNamespace(get_pool_rules_state=lambda: "")
+    with pytest.raises(SystemExit, match="no pool rules"):
+        umbp_entry.main(["state", "--address", "unix:/x"])
+    with pytest.raises(SystemExit, match="no pool rules"):
+        umbp_entry.main(["state", "--address", "unix:/x", "--wait-s", "2.5"])
+    assert seen == [None, 2500]
+
+
 def test_the_mori_command_has_it(monkeypatch, capsys):
     seen = []
     monkeypatch.setattr(umbp_entry, "main", lambda argv: seen.append(argv))

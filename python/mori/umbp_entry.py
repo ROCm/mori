@@ -63,10 +63,12 @@ def address_of(address=None) -> str:
     return address or os.environ.get(ADDRESS_ENV, "")
 
 
-def client(address=None):
+def client(address=None, wait_s=None):
     """A client of the store in the standalone server at `address` (address_of). Never a store
     of its own: UMBPConfig.from_environment() does not read the address, and a client made
-    without one is an embedded store of this process, empty and gone when it exits."""
+    without one is an embedded store of this process, empty and gone when it exits.
+    `wait_s`: how long to wait for the server to answer (the client's own bound, 30 s, when
+    not given); RuntimeError when it does not."""
     from mori.umbp import UMBPClient, UMBPConfig, UMBPStandaloneProcessConfig
 
     address = address_of(address)
@@ -78,6 +80,8 @@ def client(address=None):
     config = UMBPConfig.from_environment()
     server = config.standalone_process or UMBPStandaloneProcessConfig()
     server.address, server.auto_start = address, False
+    if wait_s is not None:
+        server.startup_timeout_ms = max(1, int(wait_s * 1000))
     config.standalone_process = server
     return UMBPClient(config)
 
@@ -92,6 +96,11 @@ def main(argv=None, stdin=None) -> None:
     ap.add_argument(
         "--address",
         help=f"the standalone server's socket (else the environment's {ADDRESS_ENV})",
+    )
+    ap.add_argument(
+        "--wait-s",
+        type=float,
+        help="how long to wait for the server to answer (the client's own bound, 30 s, if not given)",
     )
     ap.add_argument(
         "--slice-us",
@@ -110,9 +119,13 @@ def main(argv=None, stdin=None) -> None:
     )
     a = ap.parse_args(argv)
     try:
-        c = client(a.address)
+        c = client(a.address, a.wait_s)
     except ValueError as e:
         sys.exit(str(e))
+    except (
+        RuntimeError
+    ) as e:  # nobody answers there: the client gives up after its own wait
+        sys.exit(f"cannot reach a store at {address_of(a.address)}: {e}")
     if a.cmd == "objects":
         return objects(c, a.slice_us, a.gap_us, a.budget_s)
     if a.cmd == "apply":
