@@ -23,6 +23,7 @@
 
 #include <fcntl.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -51,20 +52,77 @@ namespace application {
 SymmMemManager::SymmMemManager(BootstrapNetwork& bootNet, Context& context)
     : bootNet(bootNet), context(context) {}
 
+namespace {
+
+// Teardown frees warn and clear the error instead of exiting: the caller's next HIP call must not
+// see it.
+void FreeDeviceTolerant(void* ptr, const char* name) {
+  if (ptr == nullptr) return;
+  hipError_t err = hipFree(ptr);
+  if (err != hipSuccess) {
+    MORI_APP_WARN("hipFree failed for {} {:p}: {}", name, ptr, hipGetErrorString(err));
+    (void)hipGetLastError();
+  }
+}
+
+// Frees a SymmMemObj's device copy and the arrays it owns; withSdma also frees its SDMA buffers,
+// which heap sub-regions share with the heap.
+void FreeGpuMemObj(SymmMemObj* gpuMemObj, bool withSdma) {
+  if (gpuMemObj == nullptr) return;
+  SymmMemObj host{};
+  hipError_t err = hipMemcpy(&host, gpuMemObj, sizeof(SymmMemObj), hipMemcpyDeviceToHost);
+  if (err == hipSuccess) {
+    if (withSdma) {
+      FreeDeviceTolerant(host.signalPtrs, "signalPtrs");
+      FreeDeviceTolerant(host.expectSignalsPtr, "expectSignalsPtr");
+      FreeDeviceTolerant(host.peerSignalPtrs, "peerSignalPtrs");
+      FreeDeviceTolerant(host.deviceHandles_d, "deviceHandles_d");
+    }
+    FreeDeviceTolerant(host.peerPtrs, "peerPtrs");
+    FreeDeviceTolerant(host.p2pPeerPtrs, "p2pPeerPtrs");
+    FreeDeviceTolerant(host.peerRkeys, "peerRkeys");
+  } else {
+    MORI_APP_WARN("hipMemcpy failed for GPU SymmMemObj during deregistration: {}",
+                  hipGetErrorString(err));
+    (void)hipGetLastError();
+  }
+  FreeDeviceTolerant(gpuMemObj, "SymmMemObj");
+}
+
+// The host copy's arrays; vmmLkeyInfo/vmmRkeyInfo belong to the VMM heap object.
+void FreeCpuMemObj(SymmMemObj* cpuMemObj) {
+  free(cpuMemObj->peerPtrs);
+  free(cpuMemObj->p2pPeerPtrs);
+  free(cpuMemObj->peerRkeys);
+  free(cpuMemObj->ipcMemHandles);
+  free(cpuMemObj);
+}
+
+}  // namespace
+
 SymmMemManager::~SymmMemManager() {
   // Objects still live at finalize go the way their free path would.
   while (!memObjPool.empty()) {
     void* ptr = memObjPool.begin()->first;
-    auto kind = objKinds.find(ptr);
-    switch (kind == objKinds.end() ? ObjKind::Own : kind->second) {
+    auto info = objInfos.find(ptr);
+    ObjKind kind = info == objInfos.end() ? ObjKind::Registered : info->second.kind;
+    switch (kind) {
       case ObjKind::StaticHeapSubRegion:
         DeregisterStaticHeapSubRegion(ptr);
         break;
       case ObjKind::VMM:
         VMMDeregisterSymmMemObj(ptr);
         break;
+      case ObjKind::Malloc:
+        DropPoolObj(ptr);
+        FreeDeviceTolerant(ptr, "shmem_malloc buffer");
+        break;
+      case ObjKind::HostMalloc:
+        DropPoolObj(ptr);
+        free(ptr);
+        break;
       default:
-        DeregisterSymmMemObj(ptr);
+        DropPoolObj(ptr);
     }
   }
 }
@@ -78,12 +136,14 @@ SymmMemObjPtr SymmMemManager::HostMalloc(size_t size, size_t alignment) {
   int status = posix_memalign(&ptr, alignment, size);
   assert(!status);
   memset(ptr, 0, size);
-  return RegisterSymmMemObj(ptr, size);
+  SymmMemObjPtr obj = RegisterSymmMemObj(ptr, size);
+  objInfos[ptr] = {ObjKind::HostMalloc, 0};
+  return obj;
 }
 
 void SymmMemManager::HostFree(void* localPtr) {
   free(localPtr);
-  DeregisterSymmMemObj(localPtr);
+  DropPoolObj(localPtr);
 }
 
 SymmMemObjPtr SymmMemManager::Malloc(size_t size) {
@@ -100,19 +160,23 @@ SymmMemObjPtr SymmMemManager::Malloc(size_t size) {
     HIP_RUNTIME_CHECK(hipMalloc(&ptr, size));
   }
   HIP_RUNTIME_CHECK(hipMemset(ptr, 0, size));
-  return RegisterSymmMemObj(ptr, size);
+  SymmMemObjPtr obj = RegisterSymmMemObj(ptr, size);
+  objInfos[ptr] = {ObjKind::Malloc, 0};
+  return obj;
 }
 
 SymmMemObjPtr SymmMemManager::ExtMallocWithFlags(size_t size, unsigned int flags) {
   void* ptr = nullptr;
   HIP_RUNTIME_CHECK(hipExtMallocWithFlags(&ptr, size, flags));
   HIP_RUNTIME_CHECK(hipMemset(ptr, 0, size));
-  return RegisterSymmMemObj(ptr, size);
+  SymmMemObjPtr obj = RegisterSymmMemObj(ptr, size);
+  objInfos[ptr] = {ObjKind::Malloc, 0};
+  return obj;
 }
 
 void SymmMemManager::Free(void* localPtr) {
   HIP_RUNTIME_CHECK(hipFree(localPtr));
-  DeregisterSymmMemObj(localPtr);
+  DropPoolObj(localPtr);
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -123,6 +187,18 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
                                                  bool rdmaRegister) {
   int worldSize = bootNet.GetWorldSize();
   int rank = bootNet.GetLocalRank();
+
+  // Already registered on every PE, e.g. a shmem_malloc'd buffer: share the object instead of
+  // mapping it again. Agreed collectively, so the PEs stay in lockstep.
+  if (!heap_begin) {
+    uint8_t known = memObjPool.count(localPtr) ? 1 : 0;
+    std::vector<uint8_t> allKnown(worldSize);
+    bootNet.Allgather(&known, allKnown.data(), sizeof(uint8_t));
+    if (std::all_of(allKnown.begin(), allKnown.end(), [](uint8_t k) { return k != 0; })) {
+      objInfos[localPtr].extraRefs++;
+      return memObjPool.at(localPtr);
+    }
+  }
 
   SymmMemObj* cpuMemObj = new SymmMemObj();
   cpuMemObj->localPtr = localPtr;
@@ -358,6 +434,9 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
           hipIpcOpenMemHandle(&mappedPtr, signalHandles[i], hipIpcMemLazyEnablePeerAccess));
       peerSignalPtrsHost[i] = reinterpret_cast<HSAuint64*>(mappedPtr);
     }
+    // No exchange follows these opens: without the barrier a PE could free its signal memory
+    // (e.g. shmem_free right after shmem_malloc) while a peer still waits to import it.
+    bootNet.Barrier();
     free(rawSignalPtrs);
 
     HIP_RUNTIME_CHECK(hipMalloc(&gpuMemObj->peerSignalPtrs, sizeof(HSAuint64*) * worldSize));
@@ -367,24 +446,46 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
     free(signalHandles);
   }
   SymmMemObjPtr result{cpuMemObj, gpuMemObj};
-  if (!heap_begin) {
-    memObjPool.insert({localPtr, result});
-    objKinds[localPtr] = ObjKind::Own;
-    return memObjPool.at(localPtr);
-  } else {
-    return result;
+  if (heap_begin) return result;
+  auto known = memObjPool.find(localPtr);
+  if (known != memObjPool.end()) {
+    // Registered here but not on every PE: the existing object and its kind stay.
+    objInfos[localPtr].extraRefs++;
+    return known->second;
   }
+  return AddToPool(localPtr, result, ObjKind::Registered);
+}
+
+SymmMemObjPtr SymmMemManager::AddToPool(void* localPtr, SymmMemObjPtr obj, ObjKind kind) {
+  memObjPool[localPtr] = obj;
+  objInfos[localPtr] = {kind, 0};
+  return obj;
+}
+
+void SymmMemManager::DropPoolObj(void* localPtr) {
+  auto it = memObjPool.find(localPtr);
+  if (it == memObjPool.end()) return;
+  ReleaseSymmMemObj(localPtr, it->second);
+  memObjPool.erase(it);
+  objInfos.erase(localPtr);
 }
 
 void SymmMemManager::DeregisterSymmMemObj(void* localPtr) {
-  if (memObjPool.find(localPtr) == memObjPool.end()) return;
-  ReleaseSymmMemObj(localPtr, memObjPool.at(localPtr));
-  memObjPool.erase(localPtr);
-  objKinds.erase(localPtr);
+  auto it = objInfos.find(localPtr);
+  if (it == objInfos.end()) return;
+  if (it->second.extraRefs > 0) {
+    it->second.extraRefs--;
+    return;
+  }
+  if (it->second.kind == ObjKind::Registered) DropPoolObj(localPtr);
 }
 
 void SymmMemManager::DeregisterHeapObj(SymmMemObjPtr heapObj) {
   if (!heapObj.IsValid()) return;
+  // In proxy mode the heap is also registered on every NIC.
+  for (const auto& nicCtx : context.GetAllRdmaDeviceContexts()) {
+    if (nicCtx) nicCtx->DeregisterRdmaMemoryRegion(heapObj.cpu->localPtr);
+  }
   ReleaseSymmMemObj(heapObj.cpu->localPtr, heapObj);
 }
 
@@ -393,28 +494,6 @@ void SymmMemManager::DeregisterHeapObj(SymmMemObjPtr heapObj) {
 void SymmMemManager::ReleaseSymmMemObj(void* localPtr, SymmMemObjPtr memObjPtr) {
   RdmaDeviceContext* rdmaDeviceContext = context.GetRdmaDeviceContext();
   if (rdmaDeviceContext) rdmaDeviceContext->DeregisterRdmaMemoryRegion(localPtr);
-
-  SymmMemObj gpuMemObjHost{};
-  bool haveGpuMemObjHost = false;
-  hipError_t copyErr =
-      hipMemcpy(&gpuMemObjHost, memObjPtr.gpu, sizeof(SymmMemObj), hipMemcpyDeviceToHost);
-  if (copyErr == hipSuccess) {
-    haveGpuMemObjHost = true;
-  } else {
-    MORI_APP_WARN("hipMemcpy failed for GPU SymmMemObj during deregistration: {}",
-                  hipGetErrorString(copyErr));
-    (void)hipGetLastError();
-  }
-
-  auto freeGpuMetadata = [](void* ptr, const char* name) {
-    if (ptr == nullptr) return;
-    hipError_t err = hipFree(ptr);
-    if (err != hipSuccess) {
-      MORI_APP_WARN("hipFree failed for GPU metadata {} ptr {:p}: {}", name, ptr,
-                    hipGetErrorString(err));
-      (void)hipGetLastError();
-    }
-  };
 
   // Close IPC handles for peers that had P2P connection.
   // Skip same-process peers: their p2pPeerPtrs are direct VA pointers, not
@@ -437,7 +516,7 @@ void SymmMemManager::ReleaseSymmMemObj(void* localPtr, SymmMemObjPtr memObjPtr) 
     }
   }
 
-  // Close SDMA signal IPC handles for non-same-process peers and free SDMA GPU resources
+  // Close SDMA signal IPC handles for non-same-process peers
   if (memObjPtr.cpu->peerSignalPtrsHost) {
     for (int i = 0; i < worldSize; i++) {
       if (context.GetTransportType(i) != TransportType::SDMA) continue;
@@ -455,24 +534,9 @@ void SymmMemManager::ReleaseSymmMemObj(void* localPtr, SymmMemObjPtr memObjPtr) 
     }
     free(memObjPtr.cpu->peerSignalPtrsHost);
   }
-  if (haveGpuMemObjHost) {
-    freeGpuMetadata(gpuMemObjHost.signalPtrs, "signalPtrs");
-    freeGpuMetadata(gpuMemObjHost.expectSignalsPtr, "expectSignalsPtr");
-    freeGpuMetadata(gpuMemObjHost.peerSignalPtrs, "peerSignalPtrs");
-    freeGpuMetadata(gpuMemObjHost.deviceHandles_d, "deviceHandles_d");
-  }
 
-  free(memObjPtr.cpu->peerPtrs);
-  free(memObjPtr.cpu->p2pPeerPtrs);
-  free(memObjPtr.cpu->peerRkeys);
-  free(memObjPtr.cpu->ipcMemHandles);
-  free(memObjPtr.cpu);
-  if (haveGpuMemObjHost) {
-    freeGpuMetadata(gpuMemObjHost.peerPtrs, "peerPtrs");
-    freeGpuMetadata(gpuMemObjHost.p2pPeerPtrs, "p2pPeerPtrs");
-    freeGpuMetadata(gpuMemObjHost.peerRkeys, "peerRkeys");
-  }
-  freeGpuMetadata(memObjPtr.gpu, "SymmMemObj");
+  FreeCpuMemObj(memObjPtr.cpu);
+  FreeGpuMemObj(memObjPtr.gpu, /*withSdma=*/true);
 }
 
 SymmMemObjPtr SymmMemManager::RegisterStaticHeapSubRegion(void* localPtr, size_t size,
@@ -542,51 +606,27 @@ SymmMemObjPtr SymmMemManager::RegisterStaticHeapSubRegion(void* localPtr, size_t
     }
   }
 
-  memObjPool.insert({localPtr, SymmMemObjPtr{cpuMemObj, gpuMemObj}});
-  objKinds[localPtr] = ObjKind::StaticHeapSubRegion;
-  return memObjPool.at(localPtr);
+  return AddToPool(localPtr, SymmMemObjPtr{cpuMemObj, gpuMemObj}, ObjKind::StaticHeapSubRegion);
 }
 
 void SymmMemManager::DeregisterStaticHeapSubRegion(void* localPtr) {
-  if (memObjPool.find(localPtr) == memObjPool.end()) return;
-
-  // No need to deregister RDMA memory region - this is a sub-region of the static heap
-  // No need to close IPC handles - they are owned by the heap object
-  SymmMemObjPtr memObjPtr = memObjPool.at(localPtr);
-  free(memObjPtr.cpu->peerPtrs);
-  free(memObjPtr.cpu->p2pPeerPtrs);
-  free(memObjPtr.cpu->peerRkeys);
-  free(memObjPtr.cpu->ipcMemHandles);
-  free(memObjPtr.cpu);
-  HIP_RUNTIME_CHECK(hipFree(memObjPtr.gpu->peerPtrs));
-  HIP_RUNTIME_CHECK(hipFree(memObjPtr.gpu->p2pPeerPtrs));
-  HIP_RUNTIME_CHECK(hipFree(memObjPtr.gpu->peerRkeys));
-  HIP_RUNTIME_CHECK(hipFree(memObjPtr.gpu));
-
-  memObjPool.erase(localPtr);
-  objKinds.erase(localPtr);
+  auto it = memObjPool.find(localPtr);
+  if (it == memObjPool.end()) return;
+  // RDMA region, IPC mappings and SDMA resources belong to the heap object.
+  FreeCpuMemObj(it->second.cpu);
+  FreeGpuMemObj(it->second.gpu, /*withSdma=*/false);
+  memObjPool.erase(it);
+  objInfos.erase(localPtr);
 }
 
 void SymmMemManager::VMMDeregisterSymmMemObj(void* localPtr) {
-  if (memObjPool.find(localPtr) == memObjPool.end()) return;
-
-  // No need to deregister RDMA memory region - this is a sub-region of the VMM heap
-
-  SymmMemObjPtr memObjPtr = memObjPool.at(localPtr);
-  free(memObjPtr.cpu->peerPtrs);
-  free(memObjPtr.cpu->p2pPeerPtrs);
-  free(memObjPtr.cpu->peerRkeys);  // nullptr for VMM allocations (safe to free)
-  free(memObjPtr.cpu->ipcMemHandles);
-  // Note: vmmLkeyInfo and vmmRkeyInfo are NOT freed here - they point to shared vmmHeapObj arrays
-  free(memObjPtr.cpu);
-  HIP_RUNTIME_CHECK(hipFree(memObjPtr.gpu->peerPtrs));
-  HIP_RUNTIME_CHECK(hipFree(memObjPtr.gpu->p2pPeerPtrs));
-  HIP_RUNTIME_CHECK(
-      hipFree(memObjPtr.gpu->peerRkeys));  // nullptr for VMM allocations (safe to free)
-  HIP_RUNTIME_CHECK(hipFree(memObjPtr.gpu));
-
-  memObjPool.erase(localPtr);
-  objKinds.erase(localPtr);
+  auto it = memObjPool.find(localPtr);
+  if (it == memObjPool.end()) return;
+  // RDMA keys and IPC mappings belong to the VMM heap object.
+  FreeCpuMemObj(it->second.cpu);
+  FreeGpuMemObj(it->second.gpu, /*withSdma=*/false);
+  memObjPool.erase(it);
+  objInfos.erase(localPtr);
 }
 
 SymmMemObjPtr SymmMemManager::Get(void* localPtr) const {
@@ -1388,6 +1428,15 @@ bool SymmMemManager::RegisterP2PPeerMemory(const std::vector<int>& localShareabl
     }
   }
 
+  // An import holds its own reference; a received FD left open keeps the peer's chunk allocated
+  // after both sides have released it.
+  for (int pe : p2pPeers) {
+    if (pe == rank) continue;  // allFds[rank] are our own exported FDs
+    for (int fd : allFds[pe]) {
+      if (fd >= 0) close(fd);
+    }
+  }
+
   // Clean up LocalBootstrapNetwork
   localBootstrap.Finalize();
   MORI_APP_TRACE("VMMAlloc: rank={} LocalBootstrap finalized", rank);
@@ -1866,10 +1915,8 @@ SymmMemObjPtr SymmMemManager::VMMRegisterSymmMemObj(void* localPtr, size_t size,
   gpuMemObj->vmmRkeyInfo = vmmHeapObj.gpu->vmmRkeyInfo;
   gpuMemObj->peerRkeys = nullptr;  // Not used for VMM allocations
 
-  memObjPool.insert({localPtr, SymmMemObjPtr{cpuMemObj, gpuMemObj}});
-  objKinds[localPtr] = ObjKind::VMM;
   MORI_APP_TRACE("VMMRegister: rank={} done addr={:p} size={}", rank, localPtr, size);
-  return memObjPool.at(localPtr);
+  return AddToPool(localPtr, SymmMemObjPtr{cpuMemObj, gpuMemObj}, ObjKind::VMM);
 }
 
 }  // namespace application
