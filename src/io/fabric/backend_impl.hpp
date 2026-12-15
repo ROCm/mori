@@ -130,6 +130,9 @@ class FabricBackend : public Backend {
   };
   CopyFunctions GetFabricCopyFunctions(int deviceId);
   uint32_t FabricCopyMaxBlocks() const { return fabricCopyMaxBlocks_; }
+  // MORI_IO_FABRIC_COPY_SDMA: copies go to the SDMA engines of the GPU that
+  // would run the copy kernel, and to the kernel when those do not take one.
+  bool FabricCopySdma() const { return fabricCopySdma_; }
 
  private:
   void Initialize();
@@ -230,6 +233,7 @@ class FabricBackend : public Backend {
   std::vector<CopyModule> fabricCopyModules_;  // all generations, with their owning device
   std::vector<CopyFunctions> fabricCopyFuncs_;
   uint32_t fabricCopyMaxBlocks_;
+  bool fabricCopySdma_;
   std::mutex moduleMu_;
 };
 
