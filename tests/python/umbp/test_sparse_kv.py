@@ -35,6 +35,40 @@ def test_no_implicit_device_window_fallback():
 
 
 @pytest.mark.skipif(
+    not torch.version.hip or torch.cuda.device_count() < 2, reason="needs two HIP GPUs"
+)
+def test_window_uses_destination_gpu_and_restores_current_device(monkeypatch):
+    from mori.umbp_sparse import mapped
+
+    launches = []
+    kernel = mapped._refill
+
+    class ObservedKernel:
+        def __getitem__(self, grid):
+            launches.append(torch.cuda.current_device())
+            assert launches[-1] == 1
+            return kernel[grid]
+
+    monkeypatch.setattr(mapped, "_refill", ObservedKernel())
+    with torch.cuda.device(0):
+        out = torch.zeros(1, 2, PAGE, device="cuda:1", dtype=torch.uint8)
+        store = SparseKV(out.device)
+        window = store.bind_window(out, 2)
+        store.close()
+        try:
+            window.reset()
+            window.publish(torch.full_like(out, 17, device="cpu"))
+            ids = torch.tensor([[1]], device=out.device)
+            step = torch.zeros(1, dtype=torch.int32, device=out.device)
+            window.refill(ids, step)
+            assert torch.cuda.current_device() == 0
+            assert launches == [1]
+            assert out[0, :, 0].tolist() == [0, 17]
+        finally:
+            window.close()
+
+
+@pytest.mark.skipif(
     not torch.version.hip or not torch.cuda.is_available(), reason="HIP"
 )
 def test_window_graph_previous_visit_and_republication():
@@ -115,6 +149,42 @@ def test_opaque_snapshot_and_slot_order(tmp_path, file, width, device):
         store.submit(first, [1], dst, [1])
     store.close()
     store.close()
+
+
+def test_close_retries_deferred_spdk_cleanup(monkeypatch):
+    from mori.umbp_sparse import store
+    from mori.umbp_sparse.spdk import SpdkTier
+
+    class Proxy:
+        def __init__(self):
+            self.keys = set()
+            self.online = False
+
+        def transfer(self, keys, data, write):
+            assert write
+            self.keys.update(keys)
+            return [True] * len(keys)
+
+        def remove(self, keys):
+            if self.online:
+                self.keys.difference_update(keys)
+            return [self.online] * len(keys)
+
+    proxy = Proxy()
+    tier = SpdkTier(proxy, "cpu")
+    monkeypatch.setattr(store, "make_tier", lambda config, device: tier)
+    kv = SparseKV("cpu")
+    data = torch.zeros(2, PAGE, dtype=torch.uint8)
+    kv.publish(data)
+    with pytest.raises(OSError, match="retry backend close"):
+        kv.close()
+    assert len(proxy.keys) == 2
+    with pytest.raises(RuntimeError, match="closed"):
+        kv.publish(data)
+    proxy.online = True
+    kv.close()
+    kv.close()
+    assert not proxy.keys and not tier.cleanup
 
 
 def test_no_mixed_generation_or_partial_write():
