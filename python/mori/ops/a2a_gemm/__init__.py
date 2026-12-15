@@ -35,6 +35,9 @@ _LAZY = {
     "compile_bf16_a2a_gemm": "kernels_bf16",
     "build_phases": "kernels",
     "A2aGemmOp": "op",
+    "BF16_CHUNKS": "op",
+    "BF16_WAIT": "op",
+    "bf16_bands": "op",
     "default_chunks": "op",
     "default_wait": "op",
 }
@@ -42,9 +45,12 @@ _LAZY = {
 __all__ = [
     "A2aGemmConfig",
     "A2aGemmOp",
+    "BF16_CHUNKS",
+    "BF16_WAIT",
     "BLOCK_K",
     "MAX_CHUNKS",
     "MAX_WORLD",
+    "bf16_bands",
     "build_phases",
     "compile_a2a_gemm",
     "compile_bf16_a2a_gemm",

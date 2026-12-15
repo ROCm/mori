@@ -158,6 +158,19 @@ def test_validate_rejects_what_the_kernel_cannot_express(kwargs):
         A2aGemmConfig(**kwargs).validate()
 
 
+def test_the_bf16_defaults_import_from_the_package():
+    """docs/fused-a2a-gemm.md imports BF16_CHUNKS, BF16_WAIT and bf16_bands from
+    the package, beside default_chunks and default_wait; like them, they
+    resolve from op.py on first access. No GPU."""
+    pytest.importorskip("flydsl")
+    import mori.ops.a2a_gemm as pkg
+    from mori.ops.a2a_gemm import op
+
+    assert [name for name in pkg.__all__ if not hasattr(pkg, name)] == []
+    for name in ("BF16_CHUNKS", "BF16_WAIT", "bf16_bands"):
+        assert name in pkg.__all__ and getattr(pkg, name) is getattr(op, name)
+
+
 requires_gpus = pytest.mark.skipif(
     torch.cuda.device_count() < 2, reason="needs at least 2 GPUs"
 )

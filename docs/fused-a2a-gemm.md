@@ -162,7 +162,7 @@ For this operator:
 | Requirement | Detail |
 |---|---|
 | GPU | gfx950 (MI355X). The GEMM is `gemm_ar`'s 8-wave fp8 FlyDSL kernel, or for bf16 the 8-wave bf16 one `gemm_ag` uses, both written for gfx950 only, and every measurement is on MI355X. The operator does not check the architecture. |
-| FlyDSL | `pip install 'amd_mori[flydsl]'` ([Install MORI](installation.md#optional-flydsl-integration)). `import mori.ops.a2a_gemm` works without it, for `A2aGemmConfig` and the constants. `A2aGemmOp`, `default_chunks`, `default_wait` and the kernel builders import FlyDSL. |
+| FlyDSL | `pip install 'amd_mori[flydsl]'` ([Install MORI](installation.md#optional-flydsl-integration)). `import mori.ops.a2a_gemm` works without it, for `A2aGemmConfig` and the constants. `A2aGemmOp`, the default picks (`default_chunks`, `default_wait`, `BF16_CHUNKS`, `BF16_WAIT`, `bf16_bands`) and the kernel builders import FlyDSL. |
 | SDMA | MORI built with `BUILD_CCO_SDMA=ON` (the default), and `MORI_ENABLE_SDMA=1` set before the communicator is created. The operator asks for one SDMA queue per peer, and its constructor raises if the communicator has none. `self_test()` checks that bytes actually move. |
 | Ranks | P from 2 to 8, all in one node (one LSA domain). |
 | Communicator | A `mori.cco.Communicator` whose `per_rank_vmm` (4 GiB by default) holds the window: `2 * m_max * K` elements (1 byte fp8, 2 bytes bf16) plus 4 KiB, a little more in bf16 when the receive slots are padded. Size it from `window_bytes_for()`. |
