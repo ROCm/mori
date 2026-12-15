@@ -264,20 +264,25 @@ TEST_F(CrossNodeSmoke, ARoutedPutCarriesItsClassToTheNodeThatStoresIt) {
   EXPECT_TRUE(WaitForExists(client_b_.get(), "kept"));
   EXPECT_FALSE(client_b_->Exists("declined"));
 
-  const auto count = [](const std::string& text, const std::string& what) {
+  // How many classes of the state document `text` have the counter `name` at 1.  The document's
+  // fields come in no fixed order, so the counter may be the last of its class: what follows
+  // the 1 is a comma or a brace, and not another digit.
+  const auto ones = [](const std::string& text, const std::string& name) {
+    const std::string what = "\"" + name + "\":1";
     size_t found = 0;
     for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
-      ++found;
+      const size_t next = at + what.size();
+      if (next >= text.size() || text[next] == ',' || text[next] == '}') ++found;
     }
     return found;
   };
   const std::string on_a = client_a_->GetPoolRulesState();
   const std::string on_b = client_b_->GetPoolRulesState();
   // Each put was decided once, by the node it was routed to, whichever that was.
-  EXPECT_EQ(count(on_a + on_b, "\"declined\":1"), 1u) << on_a << on_b;
-  EXPECT_EQ(count(on_a + on_b, "\"admitted\":1,"), 1u) << on_a << on_b;
+  EXPECT_EQ(ones(on_a + on_b, "declined"), 1u) << on_a << on_b;
+  EXPECT_EQ(ones(on_a + on_b, "admitted"), 1u) << on_a << on_b;
   // node-a has one page, so at least one of the two went over the wire to node-b.
-  EXPECT_GE(count(on_b, "\"declared\":1"), 1u) << on_b;
+  EXPECT_GE(ones(on_b, "declared"), 1u) << on_b;
 }
 
 // ===========================================================================
