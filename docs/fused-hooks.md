@@ -225,8 +225,12 @@ kernel[grid](..., extern_libs=hooks.extern_libs())
 ```
 
 - The copy may change any hook's body, add or drop parameters and add hooks.
-  A hook it keeps has the registry's purity and the defaults of the
-  parameters it still has; a new hook is impure and has no defaults.
+  A hook it keeps has the defaults of the parameters it still has, and the
+  registry's purity only while its parameters and their types are the
+  registry's. Any other hook is impure, and a new hook has no defaults.
+- A compiler may hoist, merge or drop a call to a pure hook (Triton does). A
+  hook whose body gains a side effect under the same signature needs
+  `compile_hooks(..., pure={"a2a_tile_m": False})`.
 - Only the hooks are renamed. The copy may add helpers that are `static`,
   inline or in an anonymous namespace, but no other function with external
   linkage: its name would collide with the installed bitcode's, and the build

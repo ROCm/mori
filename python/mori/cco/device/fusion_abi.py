@@ -251,8 +251,9 @@ def parse_hooks(text: str, *, registry: dict | None = None) -> tuple:
     ``int <name>``, ``uint64_t <name>`` or ``CCO_FUSION_SEG_PARAMS(n)``, which
     stands for the fields the source's ``#define`` of that macro lists, in its
     order (``s<n>_src``, ...). A hook the registry (by default :data:`HOOKS`)
-    knows keeps its purity and the defaults of the parameters it still has; any
-    other hook is impure and has no defaults.
+    knows keeps the defaults of the parameters it still has, and its purity only
+    if its parameters and their types are the registry's. Any other hook is
+    impure, and a hook the registry does not know has no defaults.
     """
     registry = HOOKS if registry is None else registry
     code = _strip_comments(text)
@@ -295,13 +296,15 @@ def parse_hooks(text: str, *, registry: dict | None = None) -> tuple:
         defaults = (
             {k: v for k, v in known.defaults.items() if k in params} if known else {}
         )
-        hooks[name] = HookSpec(
-            name,
-            tuple(params),
-            tuple(types),
-            defaults,
-            pure=known.pure if known else False,
+        # A compiler may hoist, merge or drop a call to a pure hook, so a hook
+        # keeps the registry's purity only with the registry's signature: one
+        # whose parameters changed may have a body with side effects.
+        pure = (
+            known is not None
+            and known.pure
+            and (known.params, known.types) == (tuple(params), tuple(types))
         )
+        hooks[name] = HookSpec(name, tuple(params), tuple(types), defaults, pure=pure)
     if not hooks:
         raise FusionAbiError("no `CCO_DEV int cco_fusion_<name>(...)` in the source")
     return int(version.group(1)), hooks

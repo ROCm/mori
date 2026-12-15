@@ -56,7 +56,7 @@ changed ones run side by side in one process (docs/fused-hooks.md).
 
 import functools
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .ops import SEGMENT_FIELDS
@@ -158,9 +158,11 @@ class HookLibrary:
     The headers stay the installed ones (a ``cco_device_common.hpp`` beside the
     source replaces that one), and only the hooks are renamed: the source may
     not define other functions with external linkage.
+
+    ``pure`` ({hook: bool}) overrides the purity :func:`compile_hooks` describes.
     """
 
-    def __init__(self, source, *, name: str = "hooks"):
+    def __init__(self, source, *, name: str = "hooks", pure: dict | None = None):
         from .fusion_abi import parse_hooks
 
         self.source = Path(source).resolve()
@@ -168,8 +170,21 @@ class HookLibrary:
         self.version, self.hooks = parse_hooks(text)
         if not name.isidentifier():
             raise ValueError(f"name {name!r} is not an identifier")
-        #: Every symbol's prefix, from the source's content.
-        self.prefix = f"{name}{hashlib.sha256(text.encode()).hexdigest()[:8]}_"
+        pure = {hook: bool(v) for hook, v in (pure or {}).items()}
+        unknown = sorted(set(pure) - set(self.hooks))
+        if unknown:
+            raise ValueError(
+                f"pure= names {', '.join(unknown)}, which {self.source} does not define"
+            )
+        for hook, value in pure.items():
+            self.hooks[hook] = replace(self.hooks[hook], pure=value)
+        #: Every symbol's prefix, from the source's content and ``pure``. Purity
+        #: changes a Triton kernel's code, but its cache keys on the bitcodes'
+        #: paths, which hold the prefix.
+        digest = hashlib.sha256(text.encode())
+        if pure:
+            digest.update(repr(sorted(pure.items())).encode())
+        self.prefix = f"{name}{digest.hexdigest()[:8]}_"
         self._paths = {}
 
     def bitcode(self, cov=None, *, arch=None) -> str:
@@ -228,10 +243,18 @@ class HookLibrary:
         return f"HookLibrary({str(self.source)!r}, prefix={self.prefix!r})"
 
 
-def compile_hooks(source, *, name: str = "hooks") -> HookLibrary:
+def compile_hooks(
+    source, *, name: str = "hooks", pure: dict | None = None
+) -> HookLibrary:
     """A :class:`HookLibrary` of the hooks in ``source``; the bitcode is built
-    (and cached) when a kernel first calls one of them."""
-    return HookLibrary(source, name=name)
+    (and cached) when a kernel first calls one of them.
+
+    A compiler may hoist, merge or drop a call to a pure hook (Triton does), so
+    a hook keeps the registry's purity only while its parameters and their
+    types are the registry's; any other hook is impure. ``pure`` ({hook: bool},
+    e.g. ``{"a2a_tile_m": False}``) overrides that, for a hook whose body gains
+    or loses side effects under the same signature."""
+    return HookLibrary(source, name=name, pure=pure)
 
 
 __all__ = [

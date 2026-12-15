@@ -382,7 +382,9 @@ def test_parse_a_changed_source():
     version, hooks = fusion_abi.parse_hooks(changed)
     assert version == FUSION_ABI_VERSION
     assert hooks["ar_tile_n"].params == ("linear", "n_blocks", "skew_by")
-    assert hooks["ar_tile_n"].pure  # what the registry says of ar_tile_n
+    # A hook keeps the registry's purity only with the registry's signature.
+    assert not hooks["ar_tile_n"].pure
+    assert hooks["ar_tile_m"].pure
     probe = hooks["ar_probe"]
     assert probe.params[:2] == ("win", "s0_src") and len(probe.params) == 8
     assert probe.types == ("uint64",) * 8 and not probe.pure and not probe.defaults
@@ -413,6 +415,24 @@ def test_the_segment_fields_come_from_the_sources_macro():
     )
     with pytest.raises(fusion_abi.FusionAbiError, match="no `#define CCO_FUSION_SEG"):
         fusion_abi.parse_hooks(renamed)
+
+
+def test_compile_hooks_overrides_purity(tmp_path):
+    source = tmp_path / "cco_fusion_hooks.hpp"
+    source.write_text(_hooks_source().read_text())
+    lib = fusion.compile_hooks(source, name="cand")
+    assert {n: h.pure for n, h in lib.hooks.items()} == {
+        n: h.pure for n, h in fusion_abi.HOOKS.items()
+    }
+    # A walk that now takes its tile from a counter, say.
+    impure = fusion.compile_hooks(source, name="cand", pure={"a2a_tile_m": False})
+    assert not impure.hooks["a2a_tile_m"].pure
+    changed = {n for n, h in impure.hooks.items() if h.pure != lib.hooks[n].pure}
+    assert changed == {"a2a_tile_m"}
+    # Triton's kernel cache keys on the bitcodes' paths, so the symbols differ.
+    assert impure.prefix != lib.prefix
+    with pytest.raises(ValueError, match="a2a_tile_x"):
+        fusion.compile_hooks(source, pure={"a2a_tile_x": False})
 
 
 def test_a_bitcode_carries_its_abi_version(tmp_path):
