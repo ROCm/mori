@@ -31,21 +31,86 @@
 # command execution on this cluster does not reliably get real file content
 # out of RBE_DOCKER_IMAGE (see note below) -- unresolved.
 #
-# KNOWN GAP: a full default build also hand-verified through this script
-# end to end (not just test_l2_flush.cpp in isolation) -- most of the project
-# compiled remotely without issue (tests, mori_jit, spdlog, gtest/gmock,
-# netmon tools, ...), but mori_application's RDMA code
-# (src/application/transport/rdma/..., ibv_shim, the mlx5 provider) still
-# fails remotely: it needs libibverbs-dev's /usr/include/infiniband/*.h,
-# which is neither in RBE_DOCKER_IMAGE (rocm/tensorflow-build has no
-# InfiniBand packages -- it's a ROCm build image) nor auto-uploaded by recc
-# (recc auto-includes the compiler binary and its own /opt/rocm-* tree
-# regardless of RECC_PROJECT_ROOT, but not unrelated host system libraries
-# like this one -- see the RECC_PROJECT_ROOT note below). mori's CMake has
-# no ibverbs-less stub to fall back to (unlike its PCI-topology one). Left
-# as a known gap rather than worked around -- options if this needs fixing:
-# get libibverbs-dev into the worker image, or explicitly add its headers to
-# the uploaded action (e.g. RECC_DEPS_OVERRIDE), or add a CMake-level stub.
+# KNOWN GAP, CLOSED: mori_application's RDMA code
+# (src/application/transport/rdma/..., ibv_shim, the mlx5 provider,
+# proxy_thread.cpp) used to fail remotely against rocm/tensorflow-build
+# (the original RBE_DOCKER_IMAGE default): it needs libibverbs-dev's
+# /usr/include/infiniband/*.h and openmpi's mpi.h, which that image doesn't
+# have (it's a plain ROCm build image, no InfiniBand/MPI packages), and recc
+# doesn't upload for you (see the toolchain-path note below for why).
+#
+# Fix: RBE_DOCKER_IMAGE now defaults to alekstheod/mori-ci:rocm10.1.0-ubuntu24.04
+# -- mori's own CI image (docker/Dockerfile.dev +
+# BASE_IMAGE=rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0,
+# the exact recipe .github/workflows/ci.yml uses for its primary job), built
+# and pushed public to Docker Hub since mori's CI never publishes it anywhere
+# itself (confirmed via exhaustive grep of every workflow file: it builds
+# `rocm/mori:ci` fresh/ephemerally every run). It has both missing headers.
+#
+# Simply swapping the image regressed *worse* at first though: EVERY file in
+# mori_application_objs failed with "/opt/rocm-7.2.3/llvm/bin/clang++: No
+# such file or directory", not just the ibverbs-dependent ones. Root cause
+# (confirmed by direct inspection, not guessed): recc does not upload the
+# compiler binary -- it treats absolute toolchain paths like
+# /opt/rocm-7.2.3/... as something the *worker's own image* is expected to
+# already provide, and just ships the path string. That path only existed
+# on rocm/tensorflow-build because it's the exact same image this project's
+# local dev container is built from, and CMake's own HIP-language detection
+# had resolved+cached the real, versioned path
+# (/opt/rocm-7.2.3/llvm/bin/clang++, reached locally via an
+# update-alternatives symlink chain: /opt/rocm -> /etc/alternatives/rocm ->
+# /opt/rocm-7.2.3) rather than the portable unversioned one. alekstheod/mori-ci
+# only has ROCm at /opt/rocm directly (no /opt/rocm-7.2.3), so that exact
+# resolved path didn't exist there -- every compile failed identically to a
+# wrong $PATH, for a completely unrelated reason to the original gap.
+#
+# Real fix (see ROCM_CMAKE_ARGS in the main section below): force CMake onto
+# the portable /opt/rocm path explicitly at configure time
+# (-DROCM_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/amdclang++
+# -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++
+# -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang), matching how mori's own CI
+# images lay ROCm out (unversioned, directly under /opt/rocm -- see
+# CMakeLists.txt's own MORI_ROCM_PATH default and its -DROCM_PATH= override,
+# which this script's flags are just pre-filling). This path resolves on
+# BOTH rocm/tensorflow-build (via the alternatives symlink) and
+# alekstheod/mori-ci (as the real location), so it works for either image.
+# Hand-verified end to end on a fresh build dir against alekstheod/mori-ci:
+# mori_ibv_shim and mori_application (rdma.cpp, mlx5.cpp, mlx5_abi_parity.cpp,
+# proxy_thread.cpp included) all compiled remotely with zero "No such file"
+# errors. NOTE: this requires a *fresh* build dir -- CMake won't silently
+# re-point an existing cache's already-resolved compiler path.
+#
+# WITH_MPI/BUILD_EXAMPLES note: alekstheod/mori-ci's openmpi mpi.h is at the
+# standard Debian path (/usr/lib/x86_64-linux-gnu/openmpi/include/mpi.h, not
+# /usr/include -- CMake's find_package(MPI) locates it via mpicc/pkg-config
+# either way) and was NOT part of this gap. A WITH_MPI=OFF + BUILD_EXAMPLES=ON
+# combination fails remotely on this image with "mpi.h file not found" /
+# unknown MPI_COMM_WORLD -- but that's a self-inflicted CMake flag
+# contradiction (mori's own CMakeLists.txt makes every example require MPI
+# regardless of WITH_MPI), not an image or recc problem. Pass
+# -DBUILD_EXAMPLES=OFF if you don't want MPI, or leave WITH_MPI on its
+# default (which mori's CMakeLists.txt already turns on automatically
+# whenever BUILD_EXAMPLES/BUILD_BENCHMARK are on).
+#
+# SECOND GAP, ALSO CLOSED: BUILD_PYBINDS (default ON) hit the exact same
+# local-vs-remote toolchain-path problem, for Python instead of ROCm:
+# src/pybind/CMakeLists.txt auto-detects Python via
+# `python3 -c "import sys; print(sys.executable)"`. This dev pilot container
+# has a second, from-source Python 3.11 under /usr/local that shadows the
+# system package's python3.12 on $PATH, so CMake cached
+# `-I/usr/local/include/python3.11` -- a path unique to this one container.
+# alekstheod/mori-ci has no such from-source Python, so every mori_pybinds
+# file failed remotely with "Python.h file not found". mori's own CI never
+# hits this: its containers only ever have the one, system Python. Fix (see
+# PYTHON_CMAKE_ARGS/detect_portable_python() below): walk /usr/bin/python3*
+# for one whose sysconfig include dir is a real system path
+# (/usr/include/pythonX.Y, not /usr/local/...) with Python.h actually there,
+# skipping any whose symlink secretly resolves outside /usr/bin. Also needed
+# `python3.12 -m pip install --break-system-packages pybind11` locally (the
+# from-source Python had it; the system one didn't) -- that's a one-time
+# container setup step, not something this script automates. Hand-verified
+# end to end: a full build (application/RDMA, tests, pybinds, io, collective)
+# against alekstheod/mori-ci exits 0 with both fixes in place.
 #
 # Pool/image notes (hand-verified, not guesses):
 #   - Pool=default is this cluster's host-only ROCm-less compile pool
@@ -69,22 +134,32 @@
 #     (e.g. just running `rocminfo` or `/usr/bin/env` with no compile
 #     involved) reproducibly fails with "No such file or directory" even
 #     though directory/symlink structure resolves correctly -- true even for
-#     XLA's own default rocmless image, so it's not an image problem. Actual
-#     *compiles* work anyway because recc uploads the compiler binary (and
-#     detected header deps) itself rather than depending on the image's own
-#     filesystem content for them -- see the RECC_PROJECT_ROOT note below.
+#     XLA's own default rocmless image, so it's not an image problem.
+#   - IMPORTANT, CORRECTING AN EARLIER WRONG CLAIM IN THIS FILE: a real
+#     compile's compiler binary (/opt/rocm-7.2.3/llvm/bin/clang++ etc.) is
+#     NOT actually uploaded by recc regardless of RECC_PROJECT_ROOT -- that
+#     was a guess based on compiles happening to work, never confirmed by
+#     actually swapping the image. Confirmed instead (see the
+#     alekstheod/mori-ci paragraph above): recc treats toolchain paths like
+#     /opt/rocm-7.2.3/... as something the worker's *image* is expected to
+#     already provide, and does not upload their content -- so
+#     RBE_DOCKER_IMAGE must actually contain the exact same toolchain path
+#     CMAKE_CXX_COMPILER/CMAKE_HIP_COMPILER were configured with (which is
+#     whatever local container built this project's CMakeCache.txt), or
+#     every compile fails with "No such file or directory" for the
+#     compiler itself, not just missing headers.
 #
 # RECC_PROJECT_ROOT is set to $SRC_DIR (not left default, not "/"): recc only
 # includes a detected dependency (source file, project header) in the
 # uploaded action if it falls inside RECC_PROJECT_ROOT -- anything outside is
 # silently skipped (confirmed: compiling with an out-of-root source path
 # fails remotely with clang++'s own "no such file" for the source, since it
-# was never uploaded). But the *compiler binary itself* (and apparently its
-# own system headers) get included regardless of RECC_PROJECT_ROOT, as an
-# external toolchain input -- so RECC_PROJECT_ROOT is set to cover exactly
-# the project's own tree (source + build dir, which the build dir setup
-# below keeps nested under $SRC_DIR), deliberately leaving ROCm's
-# /opt/rocm-* install outside it.
+# was never uploaded). RECC_PROJECT_ROOT is set to cover exactly the
+# project's own tree (source + build dir, which the build dir setup below
+# keeps nested under $SRC_DIR), deliberately leaving ROCm's /opt/rocm-*
+# install outside it -- it doesn't need to be uploaded since, per the
+# RBE_DOCKER_IMAGE note above, the worker's image is relied on to already
+# have it at the identical path.
 #
 # Usage:
 #   tools/rbe_build.sh [-- <extra cmake args>]
@@ -102,12 +177,18 @@
 #   MORI_RBE_OSFAMILY       RECC_REMOTE_PLATFORM_OSFamily (default: "Linux")
 #   MORI_RBE_DOCKER_IMAGE   RECC_REMOTE_ENV_RBE_DOCKER_IMAGE, the worker's
 #                           container image (default:
-#                           rocm/tensorflow-build:latest-noble-python3.11-rocm7.2.3,
-#                           hand-verified above). Set empty to leave the
-#                           worker's own default image in place (e.g. for
-#                           Pool=default).
+#                           alekstheod/mori-ci:rocm10.1.0-ubuntu24.04, a public
+#                           rebuild of mori's own CI image -- see the KNOWN
+#                           GAP note above, and ROCM_CMAKE_ARGS below for why
+#                           the compiler path keeps resolving against it).
+#                           Set empty to leave the worker's own default image
+#                           in place (e.g. for Pool=default).
 #   BB_RBE_TOKEN_URL        Token service URL
 #                           (default: https://token.bb-rbe.amd.com/token)
+#   MORI_RBE_NO_BES         Set to disable dashboard (BES) reporting of this
+#                           build's start/finish on portal.bb-rbe.amd.com --
+#                           see the BES section below. Best-effort either
+#                           way; never fails the build.
 
 set -euo pipefail
 
@@ -145,7 +226,7 @@ ABSEIL_URL="https://github.com/abseil/abseil-cpp/archive/refs/tags/${ABSEIL_TAG}
 RBE_POOL="${MORI_RBE_POOL:-linux_x64_gpu}"
 RBE_OSFAMILY="${MORI_RBE_OSFAMILY:-Linux}"
 RBE_INSTANCE="${MORI_RBE_INSTANCE:-}"
-RBE_DOCKER_IMAGE="${MORI_RBE_DOCKER_IMAGE:-rocm/tensorflow-build:latest-noble-python3.11-rocm7.2.3}"
+RBE_DOCKER_IMAGE="${MORI_RBE_DOCKER_IMAGE:-alekstheod/mori-ci:rocm10.1.0-ubuntu24.04}"
 
 log() { echo "[rbe_build] $*" >&2; }
 die() {
@@ -233,6 +314,132 @@ build_recc() {
   log "built recc at $RECC_BIN"
 }
 
+# ============================ BES (dashboard visibility) ============================
+#
+# Optional, best-effort: reports each build's start/finish to the BES (Build
+# Event Service) stream at bes.bb-rbe.amd.com so it shows up as an
+# "invocation" on portal.bb-rbe.amd.com -- confirmed working end to end
+# against that cluster's real, unmodified buildbarn/bb-portal instance (see
+# tools/rbe_bes_wrapper.py's own docstring for the full story, including
+# what bb-portal's own source turned out to actually require). recc itself
+# has zero BES support -- rbe_bes_wrapper.py is a separate component this
+# just shells out to around the real build.
+#
+# This never fails the build: proto-stub setup and every BES RPC are
+# best-effort -- any failure just logs a warning and the actual remote
+# compile proceeds regardless. Disable entirely with MORI_RBE_NO_BES=1.
+
+BES_PROTO_PATH="$CACHE_DIR/bes_pb_out"
+BES_STATE_FILE="$CACHE_DIR/bes_state.json"
+BES_WRAPPER="$SRC_DIR/tools/rbe_bes_wrapper.py"
+BES_ENABLED=
+
+build_bes_protos() {
+  [[ -f "$BES_PROTO_PATH/google/devtools/build/v1/publish_build_event_pb2.py" ]] && return 0
+
+  python3 -c "import grpc, grpc_tools.protoc" >/dev/null 2>&1 \
+    || python3 -m pip install --quiet grpcio grpcio-tools \
+    || { log "BES: couldn't install grpcio/grpcio-tools, skipping dashboard reporting"; return 1; }
+
+  # Mirrors tools/rbe_bes_wrapper.py's documented one-time setup exactly.
+  local src="$CACHE_DIR/bes_proto_src"
+  local gapi="https://raw.githubusercontent.com/googleapis/googleapis/master"
+  local bazel="https://raw.githubusercontent.com/bazelbuild/bazel/master"
+  local fetch_gapi=(
+    google/devtools/build/v1/publish_build_event.proto
+    google/devtools/build/v1/build_status.proto
+    google/devtools/build/v1/build_events.proto
+    google/api/annotations.proto google/api/http.proto
+    google/api/client.proto google/api/field_behavior.proto
+    google/api/launch_stage.proto google/rpc/status.proto
+  )
+  local fetch_bazel=(
+    src/main/java/com/google/devtools/build/lib/buildeventstream/proto/build_event_stream.proto
+    src/main/protobuf/command_line.proto
+    src/main/protobuf/invocation_policy.proto
+    src/main/protobuf/option_filters.proto
+    src/main/protobuf/action_cache.proto
+    src/main/protobuf/failure_details.proto
+    src/main/protobuf/strategy_policy.proto
+    src/main/java/com/google/devtools/build/lib/packages/metrics/package_load_metrics.proto
+    src/main/java/com/google/devtools/build/lib/skyframe/serialization/analysis/proto/analysis_cache_service_metadata_status.proto
+  )
+  mkdir -p "$src"
+  local f
+  for f in "${fetch_gapi[@]}"; do
+    [[ -f "$src/$f" ]] && continue
+    mkdir -p "$src/$(dirname "$f")"
+    curl -fsSL "$gapi/$f" -o "$src/$f" || { log "BES: failed to fetch $f, skipping dashboard reporting"; return 1; }
+  done
+  for f in "${fetch_bazel[@]}"; do
+    [[ -f "$src/$f" ]] && continue
+    mkdir -p "$src/$(dirname "$f")"
+    curl -fsSL "$bazel/$f" -o "$src/$f" || { log "BES: failed to fetch $f, skipping dashboard reporting"; return 1; }
+  done
+
+  mkdir -p "$BES_PROTO_PATH"
+  (
+    cd "$src" && python3 -m grpc_tools.protoc -I. \
+      --python_out="$BES_PROTO_PATH" --grpc_python_out="$BES_PROTO_PATH" \
+      google/devtools/build/v1/publish_build_event.proto \
+      google/devtools/build/v1/build_status.proto \
+      google/devtools/build/v1/build_events.proto \
+      src/main/java/com/google/devtools/build/lib/buildeventstream/proto/build_event_stream.proto \
+      src/main/protobuf/command_line.proto src/main/protobuf/invocation_policy.proto \
+      src/main/protobuf/option_filters.proto src/main/protobuf/action_cache.proto \
+      src/main/protobuf/failure_details.proto src/main/protobuf/strategy_policy.proto \
+      src/main/java/com/google/devtools/build/lib/packages/metrics/package_load_metrics.proto \
+      src/main/java/com/google/devtools/build/lib/skyframe/serialization/analysis/proto/analysis_cache_service_metadata_status.proto \
+      google/api/annotations.proto google/api/http.proto google/api/client.proto \
+      google/api/field_behavior.proto google/api/launch_stage.proto
+  ) || { log "BES: protoc compile failed, skipping dashboard reporting"; return 1; }
+}
+
+report_bes_start() {
+  [[ -n "${MORI_RBE_NO_BES:-}" ]] && return 0
+  [[ -f "$BES_WRAPPER" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || { log "BES: python3 not found, skipping dashboard reporting"; return 0; }
+  build_bes_protos || return 0
+  if BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
+      python3 "$BES_WRAPPER" start; then
+    BES_ENABLED=1
+  else
+    log "BES: failed to start dashboard reporting (continuing build without it)"
+  fi
+}
+
+report_bes_finish() {
+  [[ -n "$BES_ENABLED" ]] || return 0
+  local flag=--success
+  [[ "$1" -eq 0 ]] || flag=--failure
+  BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
+    python3 "$BES_WRAPPER" finish "$flag" \
+    || log "BES: failed to report build finish (non-fatal)"
+}
+
+# Sends the real cmake invocation(s) as the invocation's displayed command
+# line -- see tools/rbe_bes_wrapper.py's docstring/`cmdline` subcommand for
+# why this (an OptionsParsed bazel_event) is what bb-portal actually reads
+# for that, as opposed to BuildStarted's own (unused by bb-portal) fields.
+report_bes_cmdline() {
+  [[ -n "$BES_ENABLED" ]] || return 0
+  BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
+    python3 "$BES_WRAPPER" cmdline "$@" \
+    || log "BES: failed to report command line (non-fatal)"
+}
+
+# Relays a captured build-log file (real cmake configure+build stdout/stderr)
+# as the invocation's build log -- see tools/rbe_bes_wrapper.py's docstring/
+# `log` subcommand for the Progress/opaque_count mechanism this uses.
+report_bes_log() {
+  [[ -n "$BES_ENABLED" ]] || return 0
+  local file="$1"
+  [[ -s "$file" ]] || return 0
+  BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
+    python3 "$BES_WRAPPER" log "$file" \
+    || log "BES: failed to report build log (non-fatal)"
+}
+
 # ============================ auth token ============================
 
 refresh_token() {
@@ -296,21 +503,115 @@ if [[ -n "$RBE_DOCKER_IMAGE" ]]; then
 fi
 # See the RECC_PROJECT_ROOT note at the top of this file: must cover the
 # source tree and build dir (both under $SRC_DIR -- see BUILD_DIR above) so
-# recc doesn't silently skip project sources/headers, but must NOT cover
-# /opt/rocm-*, so the compiler toolchain keeps getting auto-included as an
-# external input regardless of what's actually in the worker's image.
+# recc doesn't silently skip project sources/headers. /opt/rocm-* is
+# deliberately left outside it -- the worker's image is relied on to already
+# have the toolchain at the identical path (see ROCM_CMAKE_ARGS below for how
+# that path is kept portable between the local container and the worker).
 export RECC_PROJECT_ROOT="$SRC_DIR"
 
 log "recc: $RECC_BIN"
 log "executor: $RECC_SERVER  cas: $RECC_CAS_SERVER  instance: '${RBE_INSTANCE}'"
 log "platform: Pool=$RBE_POOL OSFamily=$RBE_OSFAMILY${RBE_DOCKER_IMAGE:+ RBE_DOCKER_IMAGE=$RBE_DOCKER_IMAGE}"
 
+report_bes_start
+
+# Captured so `log` can relay the real cmake output to the dashboard
+# afterward -- tee'd rather than plain-redirected so it still shows up live
+# on the user's own terminal exactly as before.
+BUILD_LOG="$CACHE_DIR/last_build.log"
+mkdir -p "$CACHE_DIR" "$BUILD_DIR"
+: >"$BUILD_LOG"
+
+# ROCM_CMAKE_ARGS: force CMake onto the portable, unversioned /opt/rocm path
+# (see the KNOWN GAP note at the top of this file) instead of whatever
+# absolute, possibly-versioned path its own HIP-language detection would
+# otherwise resolve and cache (e.g. /opt/rocm-7.2.3/llvm/bin/clang++ on a
+# container that reaches ROCm through an update-alternatives symlink). recc
+# ships that exact path string to the remote worker, so it only resolves
+# there if RBE_DOCKER_IMAGE's own ROCm also lives at /opt/rocm -- true both
+# for rocm/tensorflow-build (via the same alternatives symlink) and for
+# alekstheod/mori-ci (as the real, unversioned install location). Guarded on
+# the local path actually existing so this is a no-op off a ROCm-less
+# container (e.g. Pool=default).
+ROCM_CMAKE_ARGS=()
+if [[ -x /opt/rocm/llvm/bin/amdclang++ ]]; then
+  ROCM_CMAKE_ARGS=(
+    -DROCM_PATH=/opt/rocm
+    -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/amdclang++
+    -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++
+    -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang
+  )
+fi
+
+# PYTHON_CMAKE_ARGS: same portable-path problem as ROCM_CMAKE_ARGS above, for
+# BUILD_PYBINDS. src/pybind/CMakeLists.txt auto-detects Python via
+# `python3 -c "import sys; print(sys.executable)"`, i.e. whatever `python3`
+# resolves to first on $PATH -- hand-verified to matter: this dev pilot
+# container has a second, from-source Python 3.11 under /usr/local (shadowing
+# the system package's /usr/bin/python3.12 on $PATH), and CMake happily
+# detected and cached that one, baking in `-I/usr/local/include/python3.11`.
+# That path is specific to this one container; alekstheod/mori-ci has no such
+# from-source Python at all, so every mori_pybinds file failed remotely with
+# "Python.h file not found" -- not an image or recc problem, same
+# local-vs-remote path mismatch as the ROCm one. mori's own CI never hits
+# this because its containers only ever have the one, system Python.
+#
+# Fix: walk /usr/bin/python3* for one whose sysconfig include dir is an
+# actual portable system path (/usr/include/pythonX.Y, as opposed to e.g.
+# /usr/local/include/pythonX.Y) and has Python.h there, skipping any that's
+# secretly a symlink resolving outside /usr/bin (that's what shadowed us
+# here). Hand-verified end to end against alekstheod/mori-ci: resolves to
+# /usr/bin/python3.12 on both this container and that image, with matching
+# /usr/include/python3.12 on both sides.
+detect_portable_python() {
+  local cand resolved inc
+  for cand in /usr/bin/python3 /usr/bin/python3.*; do
+    [[ -x "$cand" ]] || continue
+    resolved=$(readlink -f "$cand") || continue
+    [[ "$resolved" == /usr/bin/* ]] || continue
+    inc=$("$cand" -c 'import sysconfig; print(sysconfig.get_path("include"))' 2>/dev/null) || continue
+    [[ "$inc" == /usr/include/* && -f "$inc/Python.h" ]] || continue
+    echo "$cand"
+    return 0
+  done
+  return 1
+}
+PYTHON_CMAKE_ARGS=()
+if PORTABLE_PYTHON=$(detect_portable_python); then
+  PYTHON_CMAKE_ARGS=(-DPYTHON_EXECUTABLE="$PORTABLE_PYTHON")
+fi
+
+CONFIGURE_CMDLINE="cmake -S $SRC_DIR -B $BUILD_DIR -DCMAKE_C_COMPILER_LAUNCHER=$RECC_BIN -DCMAKE_CXX_COMPILER_LAUNCHER=$RECC_BIN -DCMAKE_HIP_COMPILER_LAUNCHER=$RECC_BIN ${ROCM_CMAKE_ARGS[*]} ${PYTHON_CMAKE_ARGS[*]} $*"
+BUILD_CMDLINE="cmake --build $BUILD_DIR -j $JOBS"
+report_bes_cmdline "$CONFIGURE_CMDLINE" "$BUILD_CMDLINE"
+
+BUILD_STATUS=0
+# set +e/-e around each piped command: under `pipefail` (set at the top of
+# this script), `set -e` would abort on a non-zero pipeline exit status
+# before PIPESTATUS could be read, taking the cmake exit code with it.
+set +e
 cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
   -DCMAKE_C_COMPILER_LAUNCHER="$RECC_BIN" \
   -DCMAKE_CXX_COMPILER_LAUNCHER="$RECC_BIN" \
   -DCMAKE_HIP_COMPILER_LAUNCHER="$RECC_BIN" \
-  "$@"
+  "${ROCM_CMAKE_ARGS[@]}" \
+  "${PYTHON_CMAKE_ARGS[@]}" \
+  "$@" 2>&1 | tee -a "$BUILD_LOG"
+BUILD_STATUS=${PIPESTATUS[0]}
+set -e
 
-cmake --build "$BUILD_DIR" -j "$JOBS"
+if [[ "$BUILD_STATUS" -eq 0 ]]; then
+  set +e
+  cmake --build "$BUILD_DIR" -j "$JOBS" 2>&1 | tee -a "$BUILD_LOG"
+  BUILD_STATUS=${PIPESTATUS[0]}
+  set -e
+fi
+
+report_bes_log "$BUILD_LOG"
+report_bes_finish "$BUILD_STATUS"
+
+if [[ "$BUILD_STATUS" -ne 0 ]]; then
+  exit "$BUILD_STATUS"
+fi
 
 log "done. Binaries are in $BUILD_DIR; run tests locally, e.g.:  cd $BUILD_DIR && ctest --output-on-failure"
