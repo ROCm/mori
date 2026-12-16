@@ -727,6 +727,12 @@ PROTOCOL_KWARGS = ("comb_flag_first", "plan_fast", "prod_lean", "comb_lean", "pr
 #: Cap 512 buckets 64 / 128 (and 176, 128's build): an XCD slice of 32-48 GEMM1 units dealt statically at 1-2 units a
 #: CU, none idle (g1_hand 16; chain 8, both orders, warm and cold: T 88-176 -1.1..-6.0 us a call, T 128 -3.0..-4.3 in
 #: 10 rounds; T 64 and 192-208 within noise; not bucket 32: +0.7..+2.2).
+#: Routed, fewer producer CTAs, each wave a token (prod_early 3): 64 in bucket 256 and (cap 512) 32 in bucket 512, and
+#: 64 in bucket 32 (prod_early 7). Chain 8, both orders, warm and cold, against 224 / 224 / 384: cap 512 T 256-376
+#: -1.5..-7.7 us a call, T 216 -0.7..-3.7, T 384-512 -3.8..-13.3; cap 256 T 192-208 / 248-256 -0.4..-4.2, T 216-240
+#: -2.6..+1.2 (mean -0.6); T 24 -1.0..-3.4, T 32-40 within the A/A spread at both caps. 16 / 48 at bucket 512 and 32 /
+#: 48 at 256 lose at some T; buckets 64-176 gain nothing from 64-256 producers. Zipf at cap 512: bucket 512 -5..-9,
+#: bucket 256 level (T 288 +1..+3).
 #: Together vs aiter's rows + bucket 128's b_nt: T 1-5 -4..-21 us, 8-24 within ~2 (noise), 32-224 -2..-8, 240-256
 #: -27..-36 when a rank has more m-tiles than one grid round (21), else -1..-7 (cap 512 T 256-448 -14..-35)
 OVERRIDES = {
@@ -770,7 +776,7 @@ OVERRIDES = {
             prod_ptr=True,
         ),
         32: dict(
-            num_dispatch_cu=384,
+            num_dispatch_cu=64,
             prod_early=7,
             plan_fast=3,
             prod_lean=True,
@@ -800,6 +806,7 @@ OVERRIDES = {
         256: dict(
             pair_plan=497,
             g2_pf=2,
+            num_dispatch_cu=64,
             prod_early=3,
             plan_fast=3,
             prod_lean=True,
@@ -848,7 +855,7 @@ OVERRIDES = {
             prod_ptr=True,
         ),
         32: dict(
-            num_dispatch_cu=384,
+            num_dispatch_cu=64,
             prod_early=7,
             plan_fast=3,
             prod_lean=True,
@@ -881,6 +888,8 @@ OVERRIDES = {
         256: dict(
             pair_plan=497,
             g2_pf=2,
+            num_dispatch_cu=64,
+            prod_early=3,
             plan_fast=3,
             prod_lean=True,
             comb_lean=3,
@@ -890,6 +899,8 @@ OVERRIDES = {
         512: dict(
             pair_plan=497,
             g2_pf=2,
+            num_dispatch_cu=32,
+            prod_early=3,
             plan_fast=3,
             prod_lean=True,
             comb_lean=3,
@@ -1587,17 +1598,29 @@ KERNEL_KWARGS_EP4 = {
 #: a producer barrier): the plan and GEMM1 start on the first part, each GEMM1 unit checks the final flags before K
 #: step 32. Per call (chain 8, both orders) warm T 112-184 -1.6..-4.7 us, cold T 128-184 -1.5..-5.3; T 96-112 within
 #: +-2. Not bucket 64 (sign follows the arm order), bucket 256 (T 192-224 0..+2.8) nor EP8.
+#: Bucket 512 (cap 512): 128 producer CTAs, each wave a token (prod_early 3), against 224: T 384-512 -0.5..-7.3 us a
+#: call, mean -3 (chain 8, both orders, warm and cold, three runs); 160 / 192 smaller, 64 / 96 / 32 +6..+8 at T 384.
+#: Buckets 32-128 lose with fewer producers (bucket 128: +5..+10 us at T 128-176 with 64-176 and prod_early 3); bucket
+#: 256 keeps its row (prod_early 3 at 224: -0.1..-3.2, below 1 %).
 _EP4_ROWS = {
     64: dict(g1_rev=64, g2_pf=2, w1_touch=6),
     128: dict(
         g1_rev=64, g2_early=(0, 0), g2_pf=2, w1_touch=6, g_deal=1, front_split=20
     ),
     256: dict(g1_rev=64, w1_touch=3),
+    512: dict(num_dispatch_cu=128, prod_early=3),
 }
+#: EP8's overrides EP4 does not take: every bucket's producer CTAs and g1_hand, and cap 512 bucket 256's prod_early
+_EP8_ONLY = ("num_dispatch_cu", "g1_hand")
+_EP8_ONLY_AT = {(512, 256): ("prod_early",)}
 OVERRIDES_EP4 = {
     cap: {
         b: {
-            **{k: v for k, v in o.items() if k not in ("num_dispatch_cu", "g1_hand")},
+            **{
+                k: v
+                for k, v in o.items()
+                if k not in _EP8_ONLY + _EP8_ONLY_AT.get((cap, b), ())
+            },
             **_EP4_ROWS.get(b, {}),
         }
         for b, o in rows.items()
@@ -1816,6 +1839,8 @@ SH_AITER_KEYS = {
 #:   64 up: T 32-320 -12..-34 (T 128 165 -> 142 warm); 96 / 112 / 152 / 160 / 192 producers lose 2-30 us to it at
 #:   T 64-320 (152 is level at T 192-208), prod_early 7 with 128 loses 13-14 at T 72-88;
 #: - bucket 512: 32 producers (T 384-512 -22..-36)
+#: prod_early 0 in bucket 512 (EP8 and EP4): the shared builds keep the value they were measured with, not the routed
+#: rows' 3
 SH_KWARGS = {
     LAYOUT: {
         32: {"pg_touch": 16, "num_dispatch_cu": 128},
@@ -1823,7 +1848,7 @@ SH_KWARGS = {
             b: {"pg_touch": 16, "num_dispatch_cu": 128, "prod_early": 3}
             for b in (64, 128, 176, 256)
         },
-        512: {"num_dispatch_cu": 32},
+        512: {"num_dispatch_cu": 32, "prod_early": 0},
     },
     LAYOUT_EP4: {
         16: {"pg_touch": 16, "num_dispatch_cu": 160},
@@ -1831,7 +1856,7 @@ SH_KWARGS = {
         64: {"pg_touch": 16, "num_dispatch_cu": 192},
         128: {"pg_touch": 16, "num_dispatch_cu": 176, "prod_early": 3},
         256: {"pg_touch": 16, "num_dispatch_cu": 64},
-        512: {"num_dispatch_cu": 32},
+        512: {"num_dispatch_cu": 32, "prod_early": 0},
     },
 }
 
