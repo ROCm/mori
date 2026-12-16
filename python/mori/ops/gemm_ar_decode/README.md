@@ -163,8 +163,8 @@ torchrun --standalone --nproc_per_node=4 benchmark/cco/gemm_ar_decode/bench_gemm
 ## Tests
 
 `tests/python/cco/test_gemm_ar_decode.py`:
-- **Without a GPU:** `plan()` at every boundary, the GEMM table, `supports()`, and the
-  kernels' build.
+- **Without a GPU:** `plan()` at every boundary, the GEMM table, `shape_constraint()` and
+  `supports()`, and the kernels' build.
 - **On 4 ranks, without aiter** (`gemm_ar_decode_ar_worker.py`). The GEMM is stubbed out, so
   each rank's BF16 term goes straight to the all-reduce. At N=5120 (M = 1, 6, 7, 102, 103,
   384 and 768), N=2560 (M=7) and N=2688 (M = 102, 103 and 128):

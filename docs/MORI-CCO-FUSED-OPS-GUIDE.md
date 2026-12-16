@@ -24,8 +24,8 @@ For decode-sized M there is a seventh operator, built differently:
 then one HIP kernel that all-reduces the BF16 result over IPC peer buffers and
 quantises it to MXFP8 1x32 for the next layer, in place of aiter's GEMM, custom
 all-reduce and `dynamic_mxfp8_quant`. It takes 4 ranks on gfx950, needs aiter at
-call time, and N a multiple of 128 and K of 32 (`supports()` says why a shape is
-refused). Its
+call time, and N a multiple of 128 and K of 32 (`shape_constraint()` says why a
+shape is refused). Its
 [README](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ar_decode/README.md)
 has the design and the measurements.
 

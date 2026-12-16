@@ -33,7 +33,12 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("torch")
-from mori.ops.gemm_ar_decode import GEMM_TABLES, plan, supports  # noqa: E402
+from mori.ops.gemm_ar_decode import (  # noqa: E402
+    GEMM_TABLES,
+    plan,
+    shape_constraint,
+    supports,
+)
 from mori.ops.gemm_ar_decode import op as decode_op  # noqa: E402
 
 WO_B = dict(n=5120, k=2048)  # DeepSeek-V4.1-Flash wo_b per rank at TP4
@@ -90,13 +95,15 @@ def test_gemm_table_rows_and_fallback():
         (4, dict(n=5120, k=2048 + 16), "K="),
     ],
 )
-def test_supports_rejects(world, kw, match):
-    reason = supports(world, m_max=768, **kw)
+def test_shape_constraint_rejects(world, kw, match):
+    reason = shape_constraint(world, m_max=768, **kw)
     assert reason is not None and match in reason
+    assert supports(kw["n"], kw["k"], world, m_max=768) is False
 
 
 def test_supports_accepts_wo_b():
-    assert supports(4, m_max=768, **WO_B) is None
+    assert shape_constraint(4, m_max=768, **WO_B) is None
+    assert supports(WO_B["n"], WO_B["k"], 4, m_max=768) is True
 
 
 @pytest.mark.skipif(shutil.which("hipcc") is None, reason="needs hipcc")

@@ -31,6 +31,7 @@ from .op import (
     GemmAllReduceDecodeOp,
     plan,
     preshuffle_w,
+    shape_constraint,
     supports,
 )
 
@@ -42,5 +43,6 @@ __all__ = [
     "GemmAllReduceDecodeOp",
     "plan",
     "preshuffle_w",
+    "shape_constraint",
     "supports",
 ]

@@ -142,7 +142,7 @@ def plan(m: int, *, n: int, k: int, gemm_table=None) -> DecodePlan:
     return DecodePlan(gemm, "two_stage", blocks, u, m >= UNCACHED_MIN_M)
 
 
-def supports(world_size: int, *, n: int, k: int, m_max: int) -> str | None:
+def shape_constraint(world_size: int, *, n: int, k: int, m_max: int) -> str | None:
     """Why the op cannot take this configuration, or ``None`` if it can."""
     if world_size not in WORLD_SIZES:
         return f"world_size={world_size}: the op is tuned and tested at {WORLD_SIZES}"
@@ -154,6 +154,12 @@ def supports(world_size: int, *, n: int, k: int, m_max: int) -> str | None:
     if m_max < 1:
         return f"m_max={m_max}: at least 1"
     return None
+
+
+def supports(n: int, k: int, world_size: int, *, m_max: int) -> bool:
+    """Whether the op can take this configuration, as the other fused ops'
+    ``supports``; :func:`shape_constraint` says why not."""
+    return shape_constraint(world_size, n=n, k=k, m_max=m_max) is None
 
 
 def preshuffle_w(w_fp8: torch.Tensor) -> torch.Tensor:
@@ -339,7 +345,7 @@ class GemmAllReduceDecodeOp:
     ):
         self.world_size = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
-        reason = supports(self.world_size, n=n, k=k, m_max=m_max)
+        reason = shape_constraint(self.world_size, n=n, k=k, m_max=m_max)
         if reason:
             raise ValueError(f"GemmAllReduceDecodeOp: {reason}")
         dev = torch.device("cuda" if device is None else device)
