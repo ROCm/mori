@@ -19,8 +19,11 @@ is bit for bit that of aiter's `MegaMoEV2` (a8w4, fp8 return).
 The package does not depend on aiter, and all communication is cco. The
 helpers the kernels need from aiter (FlyDSL buffer ops, the MegaMoE GEMM1 tile,
 the SiLU + quant epilogue, the activation quant) are copied into `_vendor/` from
-aiter `bc55ab2cc`, unchanged except for black formatting. Each copy carries the
-upstream license notice.
+aiter `bc55ab2cc`, unchanged except for black formatting. The small path's
+kernel is copied into `_vendor/small/` from aiter `66f3ad1ee5`, with imports
+rewritten and compile options added (`swiglu_alpha`, `coh`, W2 as launch
+arguments, and the settings under Small calls, which `config.py` turns on).
+Each copy carries the upstream license notice.
 
 ## Usage
 
@@ -48,8 +51,8 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   `MegaMoeWeights.from_aiter(w1, w1_scale, w2, w2_scale)`, which checks the
   shapes.
 - Weights are bound at construction (`expert_weights=`) or passed per call
-  (`op(..., expert_weights=w)`), so one instance (two windows, two device
-  communicators) can serve every MoE layer of a shape. In a given call every
+  (`op(..., expert_weights=w)`), so one instance (two windows, three with the small
+  path; two device communicators) can serve every MoE layer of a shape. In a given call every
   rank passes the same layer's weights; a mismatch is not detected and gives
   wrong output.
 - Ids are physical expert slots: rank `r` owns experts
@@ -67,6 +70,10 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
 - `swiglu_limit=L > 0` gives `silu(min(gate, L)) * clamp(up, -L, L)`, as in
   DeepSeek-V4; `None` (the default) is plain SwiGLU. The limit is compiled into
   the kernels, so it belongs to the instance.
+- `act="swigluoai"` (MiniMax M3 / M3.1, with `swiglu_alpha=1.702` and
+  `swiglu_limit=7.0`) gives `g * sigmoid(alpha * g) * (u + 1)` with
+  `g = min(gate, L)`, `u = clamp(up, -L, L)`, as aiter's `MegaMoEV2`
+  `act="swigluoai"`. It needs a `swiglu_limit`. The default is `act="silu"`.
 - `m_max` must be a power of two. Every rank calls the op the same number of
   times. The token count may differ per rank and between calls (0 to
   `m_max`): a rank with no tokens still calls, with `T = 0`, because the call
@@ -74,6 +81,8 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
 - `out=`: a caller-owned bf16 `[T, H]` to write. Without it the result is a
   view of the op's buffer and the next call overwrites it. `stream=`: where to
   issue (default: the current stream).
+- `max_tokens=`: the largest `T` any rank passes in this call, the same on
+  every rank. It only picks the path (Small calls); `None` stands for `m_max`.
 - Calls must not overlap: not two calls of one instance, and not calls of two
   instances on different streams (each call is a persistent grid that waits
   for the peers' grids). Two-batch overlap of two layer calls is not possible.
@@ -115,18 +124,116 @@ every phase.
    their rows landed. Each tile does SwiGLU and MX fp8 quant, then publishes
    its GEMM2 row tile.
 5. **GEMM2 in GEMM1's tail.** A workgroup whose GEMM1 tiles are done takes
-   GEMM2 items by ticket. An item waits only for its own 256-row tile, not for
-   the whole of GEMM1. Each row is weighted, quantised to fp8 1x32 and written
+   GEMM2 items by ticket (128 rows by 512 columns when `inter >= 3072`, else
+   256 by 256). An item waits only for its own row tile, not for the whole of
+   GEMM1. Each row is weighted, quantised to fp8 1x32 and written
    to `S`. Workgroup 0 puts finished chunks back to the token owners with
    remote signals. A row past the end of `S` is stored by the CUs into the
    owner's `comb_inp` instead.
 6. **Handoff.** One grid barrier, then the combine sums each token's top-k rows
    in fp32 and writes bf16.
 
+**Per call.** Every rank first picks the path, the same one on every rank: the
+small path when the instance has one and `max_tokens` (else `m_max`) fits its
+capacity (Small calls). On the big path each choice below is by this rank's
+token count T, a separate build compiled at its first use. Ranks may choose
+differently in one call.
+
+| T | choice |
+|---|---|
+| any, when `max_tokens` (else `m_max`) <= the small capacity | the small path: the kernel of T's token bucket (1, 4, 8, ..., 256; 512 at capacity 512) |
+| <= 2 | GEMM1 tiles 256 columns wide (twice the work units; when `inter <= 4096`), and 64-row tiles with at most 32 valid rows run 32 rows of MFMAs |
+| 4 .. 128 | W1 and W2 loads streamed (`nt`, no L2 allocation) |
+| <= 256 | the prepare publishes each run as one put (no counting sort), and GEMM1 publishes each tile to GEMM2 at once |
+| < 512 | the combine waits and counts only in the blocks that own tokens |
+| <= 1024 | one workgroup builds the receiver's layout in LDS |
+
+At every T, the layout acquires once per workgroup, a block releases only
+what it wrote, and the layout-done count is one atomic. Above 1024 tokens
+(the grid layout), the tile scheduler starts at the layout's first rendezvous. The combine counts done blocks in
+two levels and polls its flags relaxed, with one acquire per workgroup, and
+issues all of a token's loads before its math. The prepare computes peer
+addresses from the window's base and stride, and issues its reads before its
+remote stores. With 128-row tiles, GEMM1 runs each k-step K-half major, so the
+next step's weights are issued half a step before their use, and issues its
+scheduler round trips before the epilogue instead of after it. It copies the
+next A k-step straight to LDS, with alias scopes that let the k-step's LDS reads
+run while the copy is in flight. Its quant store takes each 32-value group's
+max across lanes with DPP, and keeps the tile index in a scalar register.
+With 128 x 512 items, GEMM2's epilogue computes the row scales in one pass, and
+an item whose second 64-row half is padding runs only its first half. These
+keep the results bit-identical.
+
 The op owns two cco windows: the dispatch window and the return window, with
 `comb_inp` behind it. Each window has its own device communicator, so the two
 stages keep separate SDMA signal counters. The two stages share the per-peer
-queue.
+queue. The small path adds a third window.
+
+## Small calls
+
+MiniMax M3 / M3.1 Flash at EP8 (hidden 6144, inter 3072, 128 experts, top-4,
+`act="swigluoai"`) has a second path for decode-sized calls: aiter's
+small-input kernel (`mega_moe_small_m.py`, aiter `66f3ad1ee5`), copied into
+`_vendor/small/`, on a third cco window. One launch does the quant, the
+dispatch (CU stores into the peers' windows), GEMM1, GEMM2 and the combine,
+with no host work. The weights are the same `MegaMoeWeights`.
+
+- **Instance.** `MegaMoeOp(..., small=None)` (auto) gives a small capacity of
+  256 tokens per rank when `m_max <= 256` and 512 when `m_max <= 512`, if the
+  instance is supported: gfx950 with 256 CUs, (world, experts per rank, hidden,
+  inter, topk) = (8, 16, 6144, 3072, 4), uncached cco windows and
+  `act="swigluoai"`. Otherwise it is off. `small=0` is off: the op is exactly
+  the one without the path. `small=256` / `small=512` turn it on (for example
+  at `m_max` 4096) and raise `ValueError` when the instance is not
+  supported. `MM_SMALL=auto|0|256|512` overrides `small=`; set
+  it alike on every rank.
+- **Call.** A call takes the small path iff the instance has one and
+  `max_tokens` (`m_max` without it) <= the capacity. Every input of the rule
+  is the same on every rank, so every rank takes the same path. With auto
+  (`m_max <= 512`) every call is small, hint or not. With `m_max` 4096 and
+  `small=512` a call is small only with `max_tokens <= 512`. A CUDA graph
+  keeps the path it captured.
+- **The hint.** `max_tokens` is the largest `T` any rank passes in this call,
+  the same on every rank, like `topk`. The op checks
+  `T <= max_tokens <= m_max` (`ValueError`). It cannot see the other ranks'
+  values: a rank passing a different `max_tokens` hangs the call.
+- **Kernels.** Each rank runs the kernel of its own `T`'s token bucket (1, 4,
+  8, 16, 32, 64, 128, 256, and 512 at capacity 512; a rank with `T = 0` runs
+  bucket 1). Each bucket compiles at its first use, in seconds.
+- **Settings.** `_vendor/small/config.py` holds aiter's compile settings per
+  bucket and mori's changes on top of them (`OVERRIDES`), each measured at M3
+  EP8: one source-flag poll per XCD and lighter flag fences (every bucket),
+  three W2 steps in flight and split-K for the second round of GEMM1 tiles
+  (buckets 1 and 4), producers that send their rows before reading the launch
+  state (1-128, and 256 at capacity 256), each wave quantizing a share of the
+  row (1-128), more producer CTAs (32, 64, 128), two W2 steps in flight
+  (256 and 512), and 128-row GEMM1 pairs once
+  the tiles exceed one round of the grid (256, and 512 at capacity 512; not
+  on a rank that reads W1 through the cache: a hot expert or many rows). The flag and fence settings
+  (`PROTOCOL_KWARGS`) are kept the same in every bucket; the others may differ
+  per bucket, so per rank in one call.
+- **Memory.** The window holds every source's token rows, the routes, the
+  counters and the combine input: 36.9 MiB at capacity 256, 73.8 MiB at 512.
+  GEMM1's output reuses the op's buffer. `vmm_bytes_for(..., small=)`
+  counts the window (auto: every M3-shaped `m_max <= 512`). A VMM sized
+  without it fails at construction, with an error that names `small=0`.
+  Outside the window each instance also allocates 16 MiB of device memory
+  for the split-K partials of buckets 1 and 4.
+- **BF16 rows.** The expert rows come back in bf16, not fp8 1x32, so the
+  output differs from the big path's by the fp8 rounding of the rows.
+- **Contract.** The rest is the big path's: without `out=` the result aliases
+  the op's buffer; after `warmup()` (which compiles every bucket) any T and
+  `out=` can be captured, the output pointer being a launch argument.
+  `stats()` counts no small call, and `MM_TRACE` does not cover the path. An expert takes at most world x capacity
+  rows a call, which distinct ids per token always respect.
+- **Cache scope.** Every store into a small window is written through to
+  memory (rows as 16-byte `sc0 sc1` stores, scales and route words as 4-byte
+  ones, counters and flags as system atomics or stores), so no dirty window
+  line is left in L2 after a call; this costs nothing measurable. For A/B
+  runs: `MM_SMALL_COH=0` is aiter's cache scope (without the lighter flag
+  fences, which rely on the written-through stores), `2` adds a system-scope
+  acquire after the source and combine waits (+2..6 us). Ranks that disagree
+  on `small=` / `MM_SMALL` / `MM_SMALL_COH` get a ValueError at construction.
 
 ## Limits
 
@@ -135,7 +242,7 @@ queue.
   multiples of 256.
 - `m_max` is limited by GEMM1's LDS table at 128-row tiles. The constructor
   raises `ValueError` beyond that limit. For top-6: flash up to 8192, v4_pro
-  up to 16384.
+  up to 16384. M3 (top-4) is measured at 16384.
 - Small calls on a large `m_max` cost more: some per-call work scales with the
   capacity, and if 64-row tiles of the capacity do not fit GEMM1's LDS table,
   small calls use 128-row tiles too. Size `m_max` to the largest batch you
@@ -162,7 +269,14 @@ queue.
   per rank. Example 14 ran one token count per process.
 - The 64 -> 128 tile fallback (above).
 - Development switches that read the environment are gone: the land-offset
-  skew control.
+  skew control. The choices above can be turned off for A/B runs, at
+  construction: `MM_FX=0` (the fixed-cost set), `MM_COMB_ACT=0`,
+  `MM_LAY1_MAX=0`, `MM_W1_NT=0 MM_W2_NT=0`, `MM_G1_TN=0 MM_G1_SH=0`,
+  `MM_G1_KHM=0 MM_G1_ET0=0`, `MM_COMB_LDF=0`, `MM_G1_LEAN=0`, `MM_G1_DMA=0`,
+  `MM_G2_SHAPE=256x256 MM_G2_EPI_LR=0` (GEMM2 items of 256 x 256, as in
+  example 14; `MM_G2_HK=0` alone keeps 128 x 512 without the half items).
+  Below `inter` 3072 the items stay 256 x 256: flash (`inter` 2304) ran 5-12 %
+  slower with 128 x 512 at up to 1024 tokens.
 
 ## Validation
 
@@ -172,7 +286,8 @@ queue.
   - graph replay with fresh inputs;
   - back-to-back calls with a late rank and a different token count per rank;
   - the self-test;
-  - what the constructor refuses, with SDMA on and off.
+  - what the constructor refuses, with SDMA on and off;
+  - every case again with `act="swigluoai"`.
 
   Per-row relative error is at most 1.8 % (tolerance 8 %). relL2 is 0.35 %.
   It passes under FlyDSL 0.4.0, 0.4.1 and 0.5.5.
@@ -185,6 +300,31 @@ queue.
   - example 14's boundary-crossing chain with a held rank.
 
   The weight preshuffle is checked against aiter's shuffles.
+- The small path (`--case small`, `--case mixed`, MiniMax M3 shape), against
+  the reference with bf16 expert rows:
+  - `m_max` 256 (auto): every token bucket from 0 to 256 tokens, graphs at 1,
+    256 and uneven counts, calls mixing every size class on the ranks (0
+    included), a late rank, hot / `-1` / zipf routes, two layers into an
+    `out=` whose tail must stay untouched, a second instance in the same
+    process, and 200 back-to-back calls of 0-16 tokens with no host sync;
+  - `m_max` 4096 with `small=512`: small and big calls back to back on one
+    instance, the path chosen by `max_tokens=`, a late rank, one graph holding
+    a small and a big call, and what the call and the constructor refuse.
+
+  Per-row relative error is at most 0.44 % (tolerance 2 %). relL2 is 0.24 to
+  0.34 %. With mori's settings off and `MM_SMALL_COH=0` the copied kernel is
+  bit for bit aiter's on the same window. With them on, the outputs are still
+  bit for bit aiter's at 1, 8 and 64 tokens, uneven and hot (the split-K of
+  buckets 1 and 4 adds its fp32 parts in a fixed order, so where it splits a
+  result can differ in the last bit). The big path's tests pass unchanged with
+  the small path present.
+- The per-call choices (How it works) on and off give bit-identical outputs:
+  m3 and flash, 1 to 1024 tokens, `m_max` 256 and 4096, eager and graph.
+  With them on, the M3 shape passes the reference at 1 to 4096 tokens, with
+  uneven counts per rank (with ranks taking different choices in one call),
+  zipf routing, and `experts == world`. GEMM1's K-half-major k-step and early
+  round trips and the combine's loads-first loop on and off give bit-identical
+  outputs at M3, `m_max` 16384, 1 to 16384 tokens and uneven counts.
 
 ## Files
 
@@ -198,4 +338,6 @@ queue.
 | `lever2.py` | GEMM2 row-tile readiness inside GEMM1's tail |
 | `gemm2.py` | the 8-wave GEMM2 with SDMA return puts |
 | `stage2.py` | the return window layout, the SDMA helpers, the combine |
+| `small.py` | the small path: its window, tables, selection rule and launch |
 | `_vendor/` | the aiter helpers, copied |
+| `_vendor/small/` | aiter's small-input kernel and its helpers, copied; `config.py` = the token buckets' compile settings |

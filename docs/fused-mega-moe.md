@@ -58,7 +58,10 @@ For each token `t` of this rank:
 
 `W1[e]` is `[2*I, H]` with rows `[gate | up]`. `W2[e]` is `[H, I]`.
 `SwiGLU(g, u) = silu(g) * u`. With `swiglu_limit = L > 0`, it is
-`silu(min(g, L)) * clamp(u, -L, L)`, as in DeepSeek-V4.
+`silu(min(g, L)) * clamp(u, -L, L)`, as in DeepSeek-V4. With
+`act="swigluoai"` (MiniMax M3, which needs `L`) it is
+`g' * sigmoid(alpha * g') * (u' + 1)` with `g' = min(g, L)`,
+`u' = clamp(u, -L, L)` and `alpha = swiglu_alpha`.
 
 The layer rounds in three places, all 1x32 MX fp8 (e4m3, e8m0 scales):
 
@@ -101,7 +104,8 @@ has more detail and the measurements.
 
 ```python
 MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
-          expert_weights=None, swiglu_limit=None, send_slack=4.0)
+          expert_weights=None, swiglu_limit=None, send_slack=4.0,
+          act="silu", swiglu_alpha=1.702, small=None)
 ```
 
 | Argument | Meaning |
@@ -112,6 +116,8 @@ MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
 | `expert_weights` | this rank's experts (global ids `rank*E/P ...`) as a `MegaMoeWeights`; `None`: every call passes `expert_weights=` |
 | `swiglu_limit` | `None`: plain SwiGLU; `L > 0`: the clamped form above. Compiled into the kernels, so it belongs to the instance |
 | `send_slack` | the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
+| `act`, `swiglu_alpha` | `"silu"` or `"swigluoai"` (section 1); `swiglu_alpha` is used by `"swigluoai"` |
+| `small` | the small path's token capacity per rank (MiniMax M3 at EP8 only): `None` (auto: 256 / 512 when `m_max` <= 256 / 512 on a supported instance), `0` (off), `256` or `512` (on; `ValueError` when unsupported) |
 
 `preshuffle_weights(w1, w1_scale, w2, w2_scale)` takes `w1 [E/P, 2*I, H/2]`
 and `w2 [E/P, H, I/2]` in MX fp4 (two values per byte, lower K in the low
@@ -128,8 +134,9 @@ experts, the caller maps logical ids to physical slots before the call, and
 `experts` is the physical count.
 
 `MegaMoeOp.vmm_bytes_for(world, *, experts, topk, hidden, m_max)` gives the
-`per_rank_vmm` one instance needs: its two windows
-(`window_bytes_for(...)`) plus its two device communicators' resources. Add
+`per_rank_vmm` one instance needs: its two windows, three with the small path
+(`window_bytes_for(...)`; pass the same `small=`), plus its two device
+communicators' resources. Add
 the needs of every other operator on the communicator. Example: flash
 (`hidden=5120`, top-6) at `m_max=2048` on 8 ranks has 539 MiB of windows.
 
@@ -140,7 +147,7 @@ communicator before this one.
 
 ## 5. Calling the operator
 
-`op(x, topk_weights, topk_ids, *, expert_weights=None, out=None, stream=None)`: `x` is
+`op(x, topk_weights, topk_ids, *, expert_weights=None, out=None, stream=None, max_tokens=None)`: `x` is
 bf16 `[T, H]`, `topk_weights` is fp32 `[T, topk]` and `topk_ids` is int32
 `[T, topk]` (global expert ids), `0 <= T <= m_max`, all contiguous and on the
 op's device, which must be the current device. This is the argument order of
@@ -152,6 +159,10 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
 - `out`: a caller-owned bf16 `[T, H]` to write. Without it the result aliases
   the operator's buffer, and the next call overwrites it.
 - `stream`: where to issue; default: the current stream.
+- `max_tokens`: the largest `T` any rank passes in this call, the same on
+  every rank (`T <= max_tokens <= m_max`; a rank passing another value hangs
+  the call). It only picks the path: the small path when the instance has one
+  and `max_tokens` (`m_max` without it) fits its capacity.
 - `topk_ids == -1` is no expert: the slot adds nothing, and a token of only
   `-1` gets zeros. Ids `>= experts` are undefined. There is no
   `routed_scaling_factor`: fold it into `topk_weights`.
@@ -166,9 +177,9 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
   without a time limit: if one rank raises before its launch (a refused input,
   an OOM) or dies, the other ranks wait in the kernel for good, and nothing
   recovers the communicator. There is no peer-wait timeout yet.
-- The first call in a token range compiles a kernel variant (about 10 s): up
-  to 1024, 1025 to 2048, 2049 to 4096 and above 4096 tokens. Call `warmup()`
-  at load time. After it, any token count and any `out` buffer can be
+- The first call in a token range compiles a kernel variant (about 10 s); the
+  ranges follow the per-call choices in the README, and the small path has
+  one variant per token bucket. Call `warmup()` at load time. After it, any token count and any `out` buffer can be
   captured in a CUDA graph with no earlier call.
 
 ## 6. Other methods
@@ -176,8 +187,8 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
 - `self_test()`: a collective that puts 64 bytes to every peer with SDMA and
   raises if they do not arrive.
 - `warmup(*, expert_weights=None)`: a collective that compiles every kernel
-  variant `m_max` can reach, with one call per variant that routes nothing
-  (every id `-1`).
+  variant `m_max` can reach (the small path's buckets included), with one call
+  per variant that routes nothing (every id `-1`).
 - `stats(reset=True)`: counters since the last reset, over every layer the
   instance served; waits for the device. `p2p_rows`: expert rows that went
   past the return send buffer and took the CU-store path (nothing is lost).
@@ -194,7 +205,8 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
 - With a large `m_max`, small calls cost more. Some per-call work scales with
   the capacity, and when 64-row tiles of the capacity do not fit the table,
   small calls use 128-row tiles. flash at 1 token per rank: 0.178 ms at
-  `m_max=1024` and 0.226 ms at `m_max=8192`.
+  `m_max=1024` and 0.226 ms at `m_max=8192`. For MiniMax M3, `small=512` with
+  `max_tokens` gives decode-sized calls their own kernel at any `m_max`.
 - The return is always fp8. aiter returns bf16 below a capacity of 1024
   tokens per rank, so its default output differs there by the fp8 rounding.
 - The shared expert is not in the launch.

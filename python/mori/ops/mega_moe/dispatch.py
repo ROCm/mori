@@ -87,7 +87,18 @@ PREP_SLOTS = 10
 #: Bump when ``layout_phase`` / ``prepare_phase`` (or anything else a kernel calls through a
 #: module-level helper) changes: FlyDSL's cache key sees the kernel's own source and closure
 #: scalars, not the source of the helpers it calls, so this goes into the kernel names.
-PHASES_VER = 10
+PHASES_VER = 11
+
+
+def lds_only_barrier():
+    """Workgroup barrier for LDS only (``fx.barrier`` also waits for vmcnt: a remote store round trip)."""
+    _llvm.inline_asm(
+        res=None,
+        operands_=[],
+        asm_string="s_waitcnt lgkmcnt(0)\ns_barrier",
+        constraints="",
+        has_side_effects=True,
+    )
 
 
 def memrealtime():
@@ -285,7 +296,9 @@ class Arena:
 
 
 @comm_ops.traced
-def tree_barrier(bar_addr, nblocks, tid, bid, *, release=True, acquire=True):
+def tree_barrier(
+    bar_addr, nblocks, tid, bid, *, release=True, acquire=True, release_pred=None
+):
     """All blocks of a resident grid rendezvous with two levels of small atomics.
 
     Blocks are grouped ``BAR_GROUP`` to a counter; the last block of a group bumps a top
@@ -305,8 +318,12 @@ def tree_barrier(bar_addr, nblocks, tid, bid, *, release=True, acquire=True):
         # what this barrier publishes was written with PLAIN stores -- each XCD has its own L2.
         # Atomics are already at the coherence point and write-through stores are already in
         # memory, so those barriers pass ``release=False``.
-        if const_expr(release):
+        if const_expr(release and release_pred is None):
             comm_ops.fence_agent_release()
+        if const_expr(release and release_pred is not None):
+            # MM_FX bit 2: only a block that wrote plain stores writes its L2 back
+            if release_pred:
+                comm_ops.fence_agent_release()
         size64 = fx.Int64(size)
         old = fx.Int64(
             comm_ops.atomic_add_agent(
@@ -480,6 +497,26 @@ def chunks_for_rows(n, arena):
     return (n > fx.Int32(0)).select(fx.Int32(1) + more, fx.Int32(0))
 
 
+def window_geometry(win, hoist):
+    """MM_FX bit 1024: the window's base and stride, read once (global loads) before any remote store;
+    ``(0, 0)`` otherwise (unused)."""
+    if hoist:
+        import mori.cco.device.flydsl as cco
+
+        cw = cco.CachedWindow(win)
+        return cw.base, cw.stride
+    return fx.Int64(0), fx.Int64(0)
+
+
+def peer_addr(w, wb, ws, hoist, p, off):
+    """``w.lsa_ptr(p, off)``. ``lsa_ptr`` reloads the window's base and stride with flat loads, and a load
+    waits behind every store before it (vmcnt is in order): behind a remote store, a link round trip. With
+    ``hoist`` (bit 1024) it is arithmetic on ``window_geometry``."""
+    if hoist:
+        return wb + fx.Int64(p) * ws + fx.Int64(off)
+    return fx.Int64(w.lsa_ptr(p, off))
+
+
 def put_chunk(sdma, win, peer, c, n, *, rank, arena, cco):
     """Put chunk ``c`` of my run for ``peer`` (``n`` rows in all) into the same place of its
     ``R``, with a remote signal: the peer's copy engine bumps a counter on the peer when the
@@ -542,6 +579,9 @@ def make_prepare_phase(
     prep_block=PREP_BLOCK,
     fused=False,
     no_plan=False,
+    solo=False,
+    pub1=False,
+    hoist=False,
 ):
     """The prepare as code a resident kernel can run: returns ``(prepare_phase, cfg)``.
     The fused GEMM1 (``gemm1``, ``fuse_prepare``) calls it at its front.
@@ -646,6 +686,18 @@ def make_prepare_phase(
     if npes > PW:
         raise ValueError(f"one comm wave per peer needs npes <= {PW} waves")
     NOPLAN = int(no_plan)
+    # MM_FX bit 256 (calls of at most PB tokens; with no_plan): the comm block alone places every token, stages
+    # every route and publishes the counts and flags (no done counter, no global atomics), before B1; the workers
+    # only quantise, reading the placement after B1
+    SOLO = int(solo)
+    if SOLO and not NOPLAN:
+        raise ValueError("solo needs no_plan")
+    # MM_FX bit 512 (no_plan): the last block's / comm block's publish in ONE remote-store round (no vmcnt
+    # barrier between the routes / need and the counts)
+    PUB1 = int(pub1)
+    # MM_FX bit 1024: peer addresses by arithmetic and the publish's loads / atomic reads before its remote stores
+    # (each load or returning atomic issued after a remote store waits for it)
+    HOIST = int(hoist)
     E = npes * epr
     NW = quant_blocks  # the blocks that own tokens (every worker)
     nblocks = quant_blocks + 1
@@ -655,7 +707,9 @@ def make_prepare_phase(
     bar2_off = (n_bar_groups + 1) * BAR_STRIDE * 4
     bar3_off = 2 * bar2_off
     # per-block counts | per-expert bases | per-block cursors | ``cum``
-    lds_bytes = 4 * E * 4
+    lds_bytes = (
+        4 * E * 4 + 4
+    )  # + stage_routes' last-block flag, own word (at epr 1, 3*npes words IS cum[0])
     # the quant store swizzle: one round of 64 groups per WAVE (2048 payload + 256 scale bytes),
     # reused round after round. Sizing it from the groups a wave owns in one go (RPS * 64 * 32 B)
     # would cost RPS times as much for nothing: a round is swizzled, read back into registers,
@@ -780,12 +834,107 @@ def make_prepare_phase(
                     f[dd] = hit.select(local, f[dd])
             return f
 
+        def solo_plan():
+            """bit 256: block 0 (512 threads, ``tokens <= PB``) places, stages and publishes alone. Thread t
+            owns token t. The run lengths stay in this block's LDS (``lds_hist[d]``) for the early puts."""
+            w = cco.Window(arg_win)
+            wb, ws = window_geometry(arg_win, HOIST)
+            weights = ptr_buf_tensor(arg_wts, fx.Float32)
+            l_rows = lds_hist
+            l_routes = lds_hist + fx.Int64(npes * 4)
+            if tid < fx.Int32(2 * npes):
+                comm_ops.store_i32_lds(lds_hist + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
+            if const_expr(PUB1):
+                lds_only_barrier()
+            else:
+                fx.barrier()
+            if tid < tokens:
+                t = fx.Int32(tid)
+                # every global load before the first store (a load waits behind the stores issued before it)
+                gs = [ids[t * fx.Int32(topk) + fx.Int32(k)] for k in range_constexpr(topk)]
+                wbits = [fx.Vector.from_elements([weights[t * fx.Int32(topk) + fx.Int32(k)]], fx.Float32)
+                         .bitcast(fx.Int32)[0] for k in range_constexpr(topk)]
+                f = firsts(t)
+                pos = []
+                for dd in range_constexpr(npes):
+                    p_ = fx.Int32(-1)
+                    if f[dd] < fx.Int32(epr):
+                        p_ = fx.Int32(comm_ops.atomic_add_lds(l_rows + fx.Int64(dd * 4), fx.Int32(1)))
+                        comm_ops.store_i32_global_system_monotonic(
+                            fx.Int64(arg_row_tok) + fx.Int64(fx.Int32(dd * cap) + p_) * fx.Int64(4), t)
+                    comm_ops.store_i32_global_system_monotonic(
+                        fx.Int64(arg_rowpos) + fx.Int64(t * fx.Int32(npes) + fx.Int32(dd)) * fx.Int64(4), p_)
+                    pos.append(p_)
+                for k in range_constexpr(topk):
+                    g = gs[k]
+                    weight_bits = wbits[k]
+                    if g >= fx.Int32(0):
+                        dst = g // fx.Int32(epr)
+                        e_local = g - dst * fx.Int32(epr)
+                        slot = fx.Int32(comm_ops.atomic_add_lds(l_routes + fx.Int64(dst) * fx.Int64(4), fx.Int32(1)))
+                        pd = pos[0]
+                        for dd in range_constexpr(1, npes):
+                            pd = (dst == fx.Int32(dd)).select(pos[dd], pd)
+                        landing = (dst == fx.Int32(rank)).select(
+                            fx.Int32(rank * cap), fx.Int32(arena.n_rows + rank * cap))
+                        at = peer_addr(w, wb, ws, HOIST, dst, arena.off_stage) + fx.Int64(
+                            fx.Int32(rank * arena.stage_routes) + slot) * fx.Int64(16)
+                        comm_ops.store_i32_global_system_monotonic(at, e_local)
+                        comm_ops.store_i32_global_system_monotonic(at + fx.Int64(4), landing + pd)
+                        comm_ops.store_i32_global_system_monotonic(at + fx.Int64(8), weight_bits)
+                        comm_ops.store_i32_global_system_monotonic(
+                            at + fx.Int64(12), (fx.Int32(rank * cap) + t) | (fx.Int32(k) << fx.Int32(24)))
+            # bit 512: the LDS totals only; the stores above retire with the ones below (one round trip)
+            if const_expr(PUB1):
+                lds_only_barrier()
+            else:
+                fx.barrier()
+            # need (a receiver running the plan build waits for my whole run) and the counts, then the flags
+            if tid < fx.Int32(E):
+                dn = tid // fx.Int32(epr)
+                n_dn = fx.Int32(comm_ops.load_i32_lds(l_rows + fx.Int64(dn) * fx.Int64(4)))
+                comm_ops.store_i32_global_system_monotonic(
+                    peer_addr(w, wb, ws, HOIST, dn, arena.off_need)
+                    + fx.Int64(fx.Int32(rank * epr) + tid - dn * fx.Int32(epr)) * fx.Int64(4),
+                    chunks_for_rows(n_dn, arena),
+                )
+            if tid < fx.Int32(npes):
+                d = tid
+                routes_d = fx.Int32(comm_ops.load_i32_lds(l_routes + fx.Int64(d) * fx.Int64(4)))
+                n_d = fx.Int32(comm_ops.load_i32_lds(l_rows + fx.Int64(d) * fx.Int64(4)))
+                # (no subscript store on a closure name: FlyDSL would make it this function's local)
+                comm_ops.store_i32_global_system_monotonic(fx.Int64(arg_cnt) + fx.Int64(d) * fx.Int64(4), n_d)
+                rv = (d != fx.Int32(rank)).select(routes_d, fx.Int32(0))
+                land_d = fx.Int32(0)
+                for dp in range_constexpr(npes - 1):
+                    vdp = fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(dp * 4), rv))
+                    land_d = land_d + (fx.Int32(dp) < d).select(vdp, fx.Int32(0))
+                comm_ops.store_i32_global_system_monotonic(
+                    peer_addr(w, wb, ws, HOIST, d, arena.off_scount) + fx.Int64(rank * 4), routes_d)
+                comm_ops.store_i32_global_system_monotonic(
+                    peer_addr(w, wb, ws, HOIST, d, arena.off_landoff) + fx.Int64(rank * 4), land_d)
+                nch_d = (d != fx.Int32(rank)).select(chunks_for_rows(n_d, arena), fx.Int32(0))
+                comm_ops.store_i32_global_system_monotonic(
+                    peer_addr(w, wb, ws, HOIST, d, arena.off_nchunks) + fx.Int64(rank * 4), nch_d)
+            rocdl.s_waitcnt(vmcnt=0)
+            fx.barrier()
+            if tid < fx.Int32(npes):
+                comm_ops.atomic_add_system(
+                    peer_addr(w, wb, ws, HOIST, tid, arena.off_flags) + fx.Int64(rank * 4), fx.Int32(epr))
+            stamp(trace_buf, bid * fx.Int32(PREP_SLOTS) + fx.Int32(5))
+
+        _ = SOLO
+        if const_expr(SOLO):
+            if bid == fx.Int32(0):
+                solo_plan()
+            # the workers read the placement after this (write-through stores, read with system loads)
+            tree_barrier(fx.Int64(arg_bar), fx.Int32(nblocks), tid, bid, release=False, acquire=False)
         # ---- plan 1: count
-        for g in range(tid, fx.Int32(E), fx.Int32(PB)):
+        for g in range(tid, fx.Int32(0 if SOLO else E), fx.Int32(PB)):
             comm_ops.store_i32_lds(lds_hist + fx.Int64(g) * fx.Int64(4), fx.Int32(0))
             comm_ops.store_i32_lds(lds_cursor + fx.Int64(g) * fx.Int64(4), fx.Int32(0))
         fx.barrier()
-        for t in range(t_first, tokens, t_step):
+        for t in range(t_first, fx.Int32(0) if SOLO else tokens, t_step):
             f = firsts(t)
             for dd in range_constexpr(npes):
                 if f[dd] < fx.Int32(epr):
@@ -806,7 +955,7 @@ def make_prepare_phase(
         stamp(trace_buf, bid * fx.Int32(PREP_SLOTS) + fx.Int32(1))
 
         # ---- plan 2: bases (and, in block 0, cum and cnt)
-        if const_expr(NOPLAN):
+        if const_expr(NOPLAN and not SOLO):
             # no expert sections: a block's rows of run ``d`` start where its reservation says
             for g in range(tid, fx.Int32(E), fx.Int32(PB)):
                 comm_ops.store_i32_lds(lds_base + fx.Int64(g) * fx.Int64(4), fx.Int32(0))
@@ -827,7 +976,7 @@ def make_prepare_phase(
         fx.barrier()
         # This block's tokens for ``g`` take the rows ``base[g] + (what earlier blocks took) ...``:
         # one atomic per (block, g) reserves them, instead of one per token.
-        for g in range(tid, fx.Int32(E), fx.Int32(PB)):
+        for g in range(tid, fx.Int32(0 if SOLO else E), fx.Int32(PB)):
             v = fx.Int32(comm_ops.load_i32_lds(lds_hist + fx.Int64(g) * fx.Int64(4)))
             if v > fx.Int32(0):
                 taken = fx.Int32(comm_ops.atomic_add_agent(cursor_addr + fx.Int64(g) * fx.Int64(4), v))
@@ -838,7 +987,7 @@ def make_prepare_phase(
         fx.barrier()
 
         # ---- plan 3: place every token
-        for t in range(t_first, tokens, t_step):
+        for t in range(t_first, fx.Int32(0) if SOLO else tokens, t_step):
             f = firsts(t)
             for dd in range_constexpr(npes):
                 pos = fx.Int32(-1)
@@ -914,6 +1063,11 @@ def make_prepare_phase(
                                 )
 
         def token_rows(t):
+            if const_expr(SOLO):
+                # the comm block's write-through stores, after B1: system loads (no stale line of the last call)
+                return [fx.Int32(comm_ops.load_i32_global_system(
+                    fx.Int64(arg_rowpos) + fx.Int64(t * fx.Int32(npes) + fx.Int32(dd)) * fx.Int64(4)))
+                    for dd in range_constexpr(npes)]
             return [rowpos[t * fx.Int32(npes) + fx.Int32(dd)] for dd in range_constexpr(npes)]
 
         def quant_pass(early_pass):
@@ -956,6 +1110,7 @@ def make_prepare_phase(
             stamp(trace_buf, bid * fx.Int32(PREP_SLOTS) + fx.Int32(4))
             weights = ptr_buf_tensor(arg_wts, fx.Float32)
             w = cco.Window(arg_win)
+            wb, ws = window_geometry(arg_win, HOIST)
             # this block's routes are those of ITS tokens, counted ``r = q * topk + k`` and
             # mapped back to the route number ``tok_of(q) * topk + k``
             r0 = tid
@@ -965,7 +1120,7 @@ def make_prepare_phase(
             l_cnt = lds_hist
             l_base = lds_hist + fx.Int64(npes * 4)
             l_slot = lds_hist + fx.Int64(2 * npes * 4)
-            l_last = lds_hist + fx.Int64(3 * npes * 4)   # "I am the last block" flag
+            l_last = lds_hist + fx.Int64(4 * E * 4)   # "I am the last block" flag, past ``cum``
             if tid < fx.Int32(npes):
                 comm_ops.store_i32_lds(l_cnt + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
                 comm_ops.store_i32_lds(l_slot + fx.Int64(tid) * fx.Int64(4), fx.Int32(0))
@@ -1008,7 +1163,7 @@ def make_prepare_phase(
                     landing = (dst == fx.Int32(rank)).select(
                         fx.Int32(rank * cap), fx.Int32(arena.n_rows + rank * cap)
                     )
-                    at = fx.Int64(w.lsa_ptr(dst, arena.off_stage)) + fx.Int64(
+                    at = peer_addr(w, wb, ws, HOIST, dst, arena.off_stage) + fx.Int64(
                         fx.Int32(rank * arena.stage_routes) + pos
                     ) * fx.Int64(16)
                     weight_bits = fx.Vector.from_elements([weights[i]], fx.Float32).bitcast(fx.Int32)[0]
@@ -1030,7 +1185,7 @@ def make_prepare_phase(
                     cum_ge = fx.Int32(comm_ops.load_i32_lds(lds_cum + fx.Int64(ge) * fx.Int64(4)))
                     chunks = chunks_for_rows(cum_ge, arena)
                     comm_ops.store_i32_global_system_monotonic(
-                        fx.Int64(w.lsa_ptr(dst, arena.off_need))
+                        peer_addr(w, wb, ws, HOIST, dst, arena.off_need)
                         + fx.Int64(rank * epr + (ge - dst * fx.Int32(epr))) * fx.Int64(4),
                         chunks,
                     )
@@ -1067,9 +1222,63 @@ def make_prepare_phase(
             if fx.Int32(comm_ops.load_i32_lds(l_last)) > fx.Int32(0):
                 if tid == fx.Int32(0):
                     comm_ops.fence_agent_acquire()
+                # bit 1024: lane d's two reads (my routes to d, my run for d) issued together, before any store
+                rd = fx.Int32(0)
+                nd = fx.Int32(0)
+                if const_expr(HOIST):
+                    if tid < fx.Int32(npes):
+                        rd = fx.Int32(comm_ops.atomic_add_agent(
+                            cursor_addr + fx.Int64(STAGE_CUR) * fx.Int64(4) + fx.Int64(tid) * fx.Int64(4), fx.Int32(0)))
+                        nd = (fx.Int32(comm_ops.atomic_add_agent(
+                            cursor_addr + fx.Int64(tid * fx.Int32(epr)) * fx.Int64(4), fx.Int32(0))) if NOPLAN
+                            else fx.Int32(comm_ops.load_i32_lds(
+                                lds_cum + fx.Int64(tid * fx.Int32(epr) + fx.Int32(epr - 1)) * fx.Int64(4))))
+                if const_expr(NOPLAN and HOIST):
+                    # ``need`` by wave 0: my run for expert e's rank from lane e // epr (no atomic per expert)
+                    if tid < fx.Int32(64):
+                        for j in range_constexpr((E + 63) // 64):
+                            e_ = tid + fx.Int32(64 * j)
+                            dn = e_ // fx.Int32(epr)
+                            dn = (dn < fx.Int32(npes)).select(dn, fx.Int32(0))
+                            n_dn = fx.Int32(rocdl.ds_bpermute(T.i32, dn * fx.Int32(4), nd))
+                            if e_ < fx.Int32(E):
+                                comm_ops.store_i32_global_system_monotonic(
+                                    peer_addr(w, wb, ws, HOIST, dn, arena.off_need)
+                                    + fx.Int64(fx.Int32(rank * epr) + e_ - dn * fx.Int32(epr)) * fx.Int64(4),
+                                    chunks_for_rows(n_dn, arena),
+                                )
+                if const_expr(NOPLAN and PUB1 and not HOIST):
+                    # bit 512: ``need`` by wave 0 alone, retired by the counts' s_waitcnt below (one round trip)
+                    if tid < fx.Int32(64):
+                        for j in range_constexpr((E + 63) // 64):
+                            e_ = tid + fx.Int32(64 * j)
+                            if e_ < fx.Int32(E):
+                                dn = e_ // fx.Int32(epr)
+                                n_dn = fx.Int32(comm_ops.atomic_add_agent(
+                                    cursor_addr + fx.Int64(dn * fx.Int32(epr)) * fx.Int64(4), fx.Int32(0)))
+                                comm_ops.store_i32_global_system_monotonic(
+                                    peer_addr(w, wb, ws, HOIST, dn, arena.off_need)
+                                    + fx.Int64(fx.Int32(rank * epr) + e_ - dn * fx.Int32(epr)) * fx.Int64(4),
+                                    chunks_for_rows(n_dn, arena),
+                                )
+                if const_expr(NOPLAN and not PUB1 and not HOIST):
+                    # no counting sort, but a receiver may run the plan build (its own call is larger): every
+                    # expert of mine there needs my WHOLE run, so ``need`` = the run's chunks, before the flag
+                    fx.barrier()
+                    if tid < fx.Int32(E):
+                        dn = tid // fx.Int32(epr)
+                        n_dn = fx.Int32(comm_ops.atomic_add_agent(
+                            cursor_addr + fx.Int64(dn * fx.Int32(epr)) * fx.Int64(4), fx.Int32(0)))
+                        comm_ops.store_i32_global_system_monotonic(
+                            peer_addr(w, wb, ws, HOIST, dn, arena.off_need)
+                            + fx.Int64(fx.Int32(rank * epr) + tid - dn * fx.Int32(epr)) * fx.Int64(4),
+                            chunks_for_rows(n_dn, arena),
+                        )
+                    rocdl.s_waitcnt(vmcnt=0)
+                    fx.barrier()
                 if tid < fx.Int32(npes):
                     d = tid
-                    routes_d = fx.Int32(
+                    routes_d = rd if HOIST else fx.Int32(
                         comm_ops.atomic_add_agent(cursor_addr + fx.Int64(STAGE_CUR) * fx.Int64(4)
                                                   + fx.Int64(d) * fx.Int64(4), fx.Int32(0))
                     )
@@ -1082,10 +1291,10 @@ def make_prepare_phase(
                         vdp = fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(dp * 4), rv))
                         land_d = land_d + (fx.Int32(dp) < d).select(vdp, fx.Int32(0))
                     comm_ops.store_i32_global_system_monotonic(
-                        fx.Int64(w.lsa_ptr(d, arena.off_scount)) + fx.Int64(rank * 4), routes_d
+                        peer_addr(w, wb, ws, HOIST, d, arena.off_scount) + fx.Int64(rank * 4), routes_d
                     )
                     comm_ops.store_i32_global_system_monotonic(
-                        fx.Int64(w.lsa_ptr(d, arena.off_landoff)) + fx.Int64(rank * 4), land_d
+                        peer_addr(w, wb, ws, HOIST, d, arena.off_landoff) + fx.Int64(rank * 4), land_d
                     )
                     # F2-A2: the puts of my run for d this call (0 for my own run: it never travels).
                     # F11: the run's length comes from this block's own LDS copy of ``cum`` (its last expert),
@@ -1094,11 +1303,14 @@ def make_prepare_phase(
                     # is harmless while both calls cut their run into the same number of chunks, but when the
                     # run crosses a chunk boundary between calls, ``expected`` counts a chunk that is never put
                     # (the next call's gates then wait forever) or misses one (its gates pass early).
-                    n_d = (fx.Int32(ptr_buf_tensor(arg_cnt, fx.Int32)[d]) if NOPLAN else fx.Int32(
+                    # no_plan: the run's length is every block's reservation on ``cursor[d * epr]`` (all made
+                    # before their done arrivals); ``cnt`` is block 0's store after B3 (the previous call's here)
+                    n_d = nd if HOIST else (fx.Int32(comm_ops.atomic_add_agent(
+                        cursor_addr + fx.Int64(d * fx.Int32(epr)) * fx.Int64(4), fx.Int32(0))) if NOPLAN else fx.Int32(
                         comm_ops.load_i32_lds(lds_cum + fx.Int64(d * fx.Int32(epr) + fx.Int32(epr - 1)) * fx.Int64(4))))
                     nch_d = (d != fx.Int32(rank)).select(chunks_for_rows(n_d, arena), fx.Int32(0))
                     comm_ops.store_i32_global_system_monotonic(
-                        fx.Int64(w.lsa_ptr(d, arena.off_nchunks)) + fx.Int64(rank * 4), nch_d
+                        peer_addr(w, wb, ws, HOIST, d, arena.off_nchunks) + fx.Int64(rank * 4), nch_d
                     )
                     # zero for the next call (a subscript store on a closure name would
                     # make FlyDSL treat ``cursor`` as this function's local)
@@ -1109,7 +1321,7 @@ def make_prepare_phase(
                     # the scount store is write-through, so retiring it is enough of a release
                     rocdl.s_waitcnt(vmcnt=0)
                     comm_ops.atomic_add_system(
-                        fx.Int64(w.lsa_ptr(d, arena.off_flags)) + fx.Int64(rank * 4),
+                        peer_addr(w, wb, ws, HOIST, d, arena.off_flags) + fx.Int64(rank * 4),
                         fx.Int32(epr),
                     )
             stamp(trace_buf, bid * fx.Int32(PREP_SLOTS) + fx.Int32(5))
@@ -1117,7 +1329,8 @@ def make_prepare_phase(
         def front():
             """What a quant block does before the rendezvous B3: the route staging and quant
             pass 1."""
-            stage_routes()
+            if const_expr(not SOLO):
+                stage_routes()
             quant_pass(True)
 
         def back():
@@ -1145,7 +1358,7 @@ def make_prepare_phase(
         stamp(trace_buf, bid * fx.Int32(PREP_SLOTS) + fx.Int32(8))   # trace: B3 passed
 
         if bid == fx.Int32(0):
-            if const_expr(NOPLAN):
+            if const_expr(NOPLAN and not SOLO):
                 # no_plan: run ``d`` holds what the blocks reserved on ``cursor[d * epr]``, every
                 # reservation an agent atomic made before B3. Read the totals with an atomic (no
                 # stale line), publish them as ``cnt`` (GEMM1's rest puts and the host read it)
@@ -1231,9 +1444,16 @@ def layout_phase(
     arg_ldone,
     device_arm=False,
     ph=None,
+    fx_bits=0,
+    lay1=0,
 ):
     """The receiver's layout, as code any resident kernel can run: ``nb`` blocks (this one is
     ``lbid``) of ``tpb`` threads, with ``L`` the LDS address of ``layout_lds_words`` words.
+
+    ``lay1`` (MM_LAY1_MAX; = the caller's worker count, ``nb`` must be 1): ONE block builds the whole
+    layout from its own LDS counts (no ``hist`` / ``cursor`` atomics, no grid rendezvous), every table
+    written through; the pads and tile tables first, then ``ldone`` += 1 (the scheduler may start),
+    then the routes, then ``ldone`` += ``lay1 - 1`` (the workers wait for ``lay1``, then acquire).
 
     1. every block waits for every source's flag of this call, so ``scount`` and the staged
        routes are visible (one acquire after the wait);
@@ -1290,6 +1510,17 @@ def layout_phase(
     def lst(i, v):
         comm_ops.store_i32_lds(lw(i), v)
 
+    SOLO = int(lay1)
+
+    def wst(t, base, i, v):
+        """``t[i] = v``; ``lay1``: written through (in memory once retired, no release)."""
+        if const_expr(SOLO):
+            comm_ops.store_i32_global_system_monotonic(
+                fx.Int64(base) + fx.Int64(i) * fx.Int64(4), fx.Int32(v)
+            )
+        else:
+            t[i] = v
+
     expected = ptr_buf_tensor(arg_expected, fx.Int32)
     # 1. every source's routes of this call are here
     if tid < fx.Int32(npes):
@@ -1301,7 +1532,15 @@ def layout_phase(
             expected[fx.Int32(npes) + tid],
         )
     fx.barrier()
-    comm_ops.fence_system_acquire()
+    if const_expr((fx_bits & 1) or SOLO):
+        # MM_FX bit 1: one wave per block invalidates (the caches are the CU's and the XCD's, not the
+        # wave's): 255 L2 invalidates a call instead of 8 per block
+        if tid == fx.Int32(0):
+            comm_ops.fence_system_acquire()
+            rocdl.s_waitcnt(0)
+        fx.barrier()
+    else:
+        comm_ops.fence_system_acquire()
     if const_expr(ph is not None):  # F5 (trace): the caller's phase stamp, routes seen
         ph(6)
     if const_expr(device_arm):
@@ -1352,32 +1591,42 @@ def layout_phase(
             lw(fx.Int32(L_H) + e * fx.Int32(npes) + src), fx.Int32(1)
         )
     fx.barrier()
-    for c in range(tid, fx.Int32(EP), fx.Int32(tpb)):
-        c = fx.Int32(c)
-        v = lld(fx.Int32(L_H) + c)
-        if v > fx.Int32(0):
-            comm_ops.atomic_add_agent(fx.Int64(arg_hist) + fx.Int64(c) * fx.Int64(4), v)
-    tree_barrier(fx.Int64(arg_bar), fx.Int32(nb), tid, lbid, release=False)
+    if const_expr(not SOLO):
+        for c in range(tid, fx.Int32(EP), fx.Int32(tpb)):
+            c = fx.Int32(c)
+            v = lld(fx.Int32(L_H) + c)
+            if v > fx.Int32(0):
+                comm_ops.atomic_add_agent(
+                    fx.Int64(arg_hist) + fx.Int64(c) * fx.Int64(4), v
+                )
+        tree_barrier(fx.Int64(arg_bar), fx.Int32(nb), tid, lbid, release=False)
     if const_expr(ph is not None):  # F5 (trace): counted
         ph(7)
 
     # 3. (F2) per expert: its rows ordered by source -- the exclusive source prefix of every (e, s) cell
     #    and the expert's total (threads e < epr); block 0 also writes the counts GEMM2's closed form
     #    reads (``pf`` behind ``hist``: [s][e] counts, then the land_off words the owners published)
-    pf = ptr_buf_tensor(fx.Int64(arg_hist) + fx.Int64(2 * EP * 4), fx.Int32)
+    pf_base = fx.Int64(arg_hist) + fx.Int64(2 * EP * 4)
+    pf = ptr_buf_tensor(pf_base, fx.Int32)
     if tid < fx.Int32(epr):
         run_s = fx.Int32(0)
         for s_ in range_constexpr(npes):
-            c_es = hist[tid * fx.Int32(npes) + fx.Int32(s_)]
+            if const_expr(SOLO):
+                c_es = lld(fx.Int32(L_H) + tid * fx.Int32(npes) + fx.Int32(s_))
+            else:
+                c_es = hist[tid * fx.Int32(npes) + fx.Int32(s_)]
             lst(fx.Int32(L_SB) + tid * fx.Int32(npes) + fx.Int32(s_), run_s)
             if lbid == fx.Int32(0):
-                pf[fx.Int32(s_ * epr) + tid] = c_es
+                wst(pf, pf_base, fx.Int32(s_ * epr) + tid, c_es)
             run_s = run_s + c_es
         lst(fx.Int32(L_T) + tid, run_s)
     if (lbid == fx.Int32(0)) & (tid < fx.Int32(npes)):
-        pf[fx.Int32(EP) + tid] = ptr_buf_tensor(win + fx.Int64(OFF_LANDOFF), fx.Int32)[
-            tid
-        ]
+        wst(
+            pf,
+            pf_base,
+            fx.Int32(EP) + tid,
+            ptr_buf_tensor(win + fx.Int64(OFF_LANDOFF), fx.Int32)[tid],
+        )
     fx.barrier()
     #    section bases (every block the same)
     if tid == fx.Int32(0):
@@ -1397,71 +1646,121 @@ def layout_phase(
         c = fx.Int32(c)
         v = lld(fx.Int32(L_H) + c)
         taken = fx.Int32(0)
-        if v > fx.Int32(0):
-            taken = fx.Int32(
-                comm_ops.atomic_add_agent(cursor_addr + fx.Int64(c) * fx.Int64(4), v)
-            )
+        if const_expr(not SOLO):
+            if v > fx.Int32(0):
+                taken = fx.Int32(
+                    comm_ops.atomic_add_agent(
+                        cursor_addr + fx.Int64(c) * fx.Int64(4), v
+                    )
+                )
         lst(
             fx.Int32(L_BASE) + c,
             lld(fx.Int32(L_EB) + c // fx.Int32(npes)) + lld(fx.Int32(L_SB) + c) + taken,
         )
     fx.barrier()
 
-    # 4. place every route
-    for i in range(gtid, total, fx.Int32(nthreads)):
-        w0, src = route_of(fx.Int32(i))
-        e = stage[w0]
-        cell = e * fx.Int32(npes) + src
-        slot = fx.Int32(
-            comm_ops.atomic_add_lds(lw(fx.Int32(L_SLOT) + cell), fx.Int32(1))
-        )
-        r = lld(fx.Int32(L_BASE) + cell) + slot
-        rowmap[r] = stage[w0 + fx.Int32(1)]
-        wts[r] = stage[w0 + fx.Int32(2)]
-        srcmap[r] = stage[w0 + fx.Int32(3)]
+    rowmap_base = win + fx.Int64(OFF_ROWMAP)
+
+    def place_routes():
+        # 4. place every route
+        for i in range(gtid, total, fx.Int32(nthreads)):
+            w0, src = route_of(fx.Int32(i))
+            e = stage[w0]
+            cell = e * fx.Int32(npes) + src
+            slot = fx.Int32(
+                comm_ops.atomic_add_lds(lw(fx.Int32(L_SLOT) + cell), fx.Int32(1))
+            )
+            r = lld(fx.Int32(L_BASE) + cell) + slot
+            wst(rowmap, rowmap_base, r, stage[w0 + fx.Int32(1)])
+            wst(wts, arg_wts, r, stage[w0 + fx.Int32(2)])
+            wst(srcmap, arg_srcmap, r, stage[w0 + fx.Int32(3)])
 
     # 5. padding rows and the tile tables, one expert per block in turn
     eids = ptr_buf_tensor(arg_eids, fx.Int32)
     trb = ptr_buf_tensor(arg_trb, fx.Int32)
     tib = ptr_buf_tensor(arg_tib, fx.Int32)
     ete = ptr_buf_tensor(arg_ete, fx.Int32)
-    for e in range(lbid, fx.Int32(epr), fx.Int32(nb)):
-        e = fx.Int32(e)
-        eb = lld(fx.Int32(L_EB) + e)
-        t_e = lld(fx.Int32(L_T) + e)
-        padded = (t_e + fx.Int32(sbm - 1)) // fx.Int32(sbm) * fx.Int32(sbm)
-        for r in range(eb + t_e + tid, eb + padded, fx.Int32(tpb)):
-            r = fx.Int32(r)
-            srcmap[r] = fx.Int32(pad_src)
-            wts[r] = fx.Int32(0)
-            rowmap[r] = fx.Int32(0)
-        t0 = eb // fx.Int32(sbm)
-        t1 = (eb + padded) // fx.Int32(sbm)
-        for tile in range(t0 + tid, t1, fx.Int32(tpb)):
-            tile = fx.Int32(tile)
-            eids[tile] = fx.Int32(rank * epr) + e
-            trb[tile] = tile * fx.Int32(sbm)
-            tib[tile] = tile * fx.Int32(sbm)
-        if tid == fx.Int32(0):
-            ete[e] = t1
-    if (lbid == fx.Int32(0)) & (tid == fx.Int32(0)):
-        ptr_buf_tensor(arg_nv, fx.Int32)[fx.Int32(0)] = lld(L_TOT)
-        ptr_buf_tensor(arg_met, fx.Int32)[fx.Int32(0)] = lld(L_MET)
-    tree_barrier(
-        fx.Int64(arg_bar) + fx.Int64(bar2_off),
-        fx.Int32(nb),
-        tid,
-        lbid,
-        release=final_release,
-    )
-    if const_expr(signal_done):
-        # every block's tables are released (the rendezvous above): tell the scheduler
+
+    def pad_tables():
+        for e in range(lbid, fx.Int32(epr), fx.Int32(nb)):
+            e = fx.Int32(e)
+            eb = lld(fx.Int32(L_EB) + e)
+            t_e = lld(fx.Int32(L_T) + e)
+            padded = (t_e + fx.Int32(sbm - 1)) // fx.Int32(sbm) * fx.Int32(sbm)
+            for r in range(eb + t_e + tid, eb + padded, fx.Int32(tpb)):
+                r = fx.Int32(r)
+                wst(srcmap, arg_srcmap, r, fx.Int32(pad_src))
+                wst(wts, arg_wts, r, fx.Int32(0))
+                wst(rowmap, rowmap_base, r, fx.Int32(0))
+            t0 = eb // fx.Int32(sbm)
+            t1 = (eb + padded) // fx.Int32(sbm)
+            for tile in range(t0 + tid, t1, fx.Int32(tpb)):
+                tile = fx.Int32(tile)
+                wst(eids, arg_eids, tile, fx.Int32(rank * epr) + e)
+                wst(trb, arg_trb, tile, tile * fx.Int32(sbm))
+                wst(tib, arg_tib, tile, tile * fx.Int32(sbm))
+            if tid == fx.Int32(0):
+                wst(ete, arg_ete, e, t1)
+        if (lbid == fx.Int32(0)) & (tid == fx.Int32(0)):
+            wst(ptr_buf_tensor(arg_nv, fx.Int32), arg_nv, fx.Int32(0), lld(L_TOT))
+            wst(ptr_buf_tensor(arg_met, fx.Int32), arg_met, fx.Int32(0), lld(L_MET))
+
+    if const_expr(SOLO):
+        # the tile tables (all the scheduler reads), retired, then the scheduler's go; then the routes
+        # (the workers' rows), retired, then the workers' go. No release: every store was written through.
+        pad_tables()
+        rocdl.s_waitcnt(0)
+        fx.barrier()
         if tid == fx.Int32(0):
             comm_ops.atomic_add_agent(fx.Int64(arg_ldone), fx.Int32(1))
-    if lbid == fx.Int32(0):
-        for e in range(tid, fx.Int32(EP), fx.Int32(tpb)):
-            hist[fx.Int32(e)] = fx.Int32(0)
-            ptr_buf_tensor(arg_cursor, fx.Int32)[fx.Int32(e)] = fx.Int32(0)
+        place_routes()
+        rocdl.s_waitcnt(0)
+        fx.barrier()
+        if tid == fx.Int32(0):
+            comm_ops.atomic_add_agent(fx.Int64(arg_ldone), fx.Int32(SOLO - 1))
+    else:
+        place_routes()
+        pad_tables()
+        if const_expr(fx_bits & 2):
+            # plain stores above: the routes it placed, the pads / tiles of its experts, block 0's words
+            wrote = (
+                (lbid == fx.Int32(0))
+                | (lbid < fx.Int32(epr))
+                | (lbid * fx.Int32(tpb) < total)
+            )
+            tree_barrier(
+                fx.Int64(arg_bar) + fx.Int64(bar2_off),
+                fx.Int32(nb),
+                tid,
+                lbid,
+                release=final_release,
+                release_pred=wrote,
+            )
+        else:
+            tree_barrier(
+                fx.Int64(arg_bar) + fx.Int64(bar2_off),
+                fx.Int32(nb),
+                tid,
+                lbid,
+                release=final_release,
+            )
+        if const_expr(signal_done):
+            # every block's tables are released (the rendezvous above): tell the scheduler
+            if const_expr(fx_bits & 8):
+                # MM_FX bit 8: past the rendezvous every block has arrived, so ONE block says so for all
+                # (255 atomics on one line cost several us)
+                if (lbid == fx.Int32(0)) & (tid == fx.Int32(0)):
+                    comm_ops.atomic_add_agent(fx.Int64(arg_ldone), fx.Int32(nb))
+            else:
+                if tid == fx.Int32(0):
+                    comm_ops.atomic_add_agent(fx.Int64(arg_ldone), fx.Int32(1))
+        if lbid == fx.Int32(0):
+            for e in range(tid, fx.Int32(EP), fx.Int32(tpb)):
+                if const_expr(
+                    not (fx_bits & 64)
+                ):  # bit 64: the scheduler zeroes ``hist`` after its early read
+                    hist[fx.Int32(e)] = fx.Int32(0)
+                ptr_buf_tensor(arg_cursor, fx.Int32)[fx.Int32(e)] = fx.Int32(0)
 
 
 #: ``Stage1SdmaPrepare.sched`` (i32 words): the ticket counter, the ready queue's tail and the
@@ -1536,6 +1835,8 @@ def scheduler_phase(
     xcd_base=0,
     xcd_cap=0,
     fast=False,
+    early=None,
+    lay1=False,
 ):
     """The tile scheduler: ONE wave (``lane`` 0..63) of the comm workgroup. The GEMM workers do
     not look at SDMA signals at all: they take tickets and read the READY QUEUE this wave
@@ -1594,13 +1895,67 @@ def scheduler_phase(
                 buf[trace_base + fx.Int32(SCH_TR_NT)] = fx.Int64(v)
 
     sched = fx.Int64(arg_sched)
-    comm_ops.spin_until_ge_i32_agent(sched + fx.Int64(SCH_LDONE * 4), fx.Int32(nb))
-    stamp(trace_buf, SCH_TR_LDONE)
-    comm_ops.fence_system_acquire()
-    total_q = nv_rsrc[fx.Int32(0)] // fx.Int32(sbm)
-    for t in range(lane, total_q, fx.Int32(SCHED_WAVE_LANES)):
-        t = fx.Int32(t)
-        lst(t, expert_of(t))
+    exp_v = None
+    if const_expr(early is not None):
+        # MM_FX bit 64: start at the layout's FIRST rendezvous (every block has added its (expert, source) counts
+        # to ``hist``; every source's flag was seen), not after the layout: the tile -> expert table from the
+        # counts (the layout's own section rule), so the queue fills while the layout places the routes. The
+        # workers claim only after the layout's last rendezvous, so nothing they read changes. ``early`` =
+        # (top counter address, target, hist address).
+        e_top, e_target, e_hist = early
+        comm_ops.spin_until_ge_i64_agent(fx.Int64(e_top), fx.Int64(e_target))
+        stamp(trace_buf, SCH_TR_LDONE)
+        t_e = fx.Int32(0)
+        if lane < fx.Int32(epr):
+            for s_ in range_constexpr(npes):
+                t_e = t_e + fx.Int32(
+                    comm_ops.atomic_add_agent(
+                        fx.Int64(e_hist)
+                        + fx.Int64(lane * fx.Int32(npes) + fx.Int32(s_)) * fx.Int64(4),
+                        fx.Int32(0),
+                    )
+                )
+        tiles_e = (t_e + fx.Int32(sbm - 1)) // fx.Int32(sbm)
+        incl_e = _wave_inclusive_scan_i32(tiles_e, lane)
+        total_q = fx.Int32(
+            rocdl.readfirstlane(
+                T.i32, fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(63 * 4), incl_e))
+            )
+        )
+        for t in range(incl_e - tiles_e, incl_e, fx.Int32(1)):
+            lst(fx.Int32(t), lane)
+        if const_expr(full_wait):
+            # this call's chunk totals: the sources published them with their flags (the layout adds them to
+            # ``expected`` with a plain store, not visible here yet)
+            exp_v = [None] * npes
+            for s_ in range_constexpr(npes):
+                if const_expr(s_ != rank):
+                    exp_v[s_] = sig_base[fx.Int32(s_)] + fx.Int32(
+                        comm_ops.load_i32_global_system(
+                            win + fx.Int64(arena.off_nchunks) + fx.Int64(s_ * 4)
+                        )
+                    )
+    else:
+        # ``lay1``: the one-block layout's first ``ldone`` step (its tile tables are in memory)
+        comm_ops.spin_until_ge_i32_agent(
+            sched + fx.Int64(SCH_LDONE * 4), fx.Int32(1 if lay1 else nb)
+        )
+        stamp(trace_buf, SCH_TR_LDONE)
+        comm_ops.fence_system_acquire()
+        total_q = nv_rsrc[fx.Int32(0)] // fx.Int32(sbm)
+        for t in range(lane, total_q, fx.Int32(SCHED_WAVE_LANES)):
+            t = fx.Int32(t)
+            lst(t, expert_of(t))
+        if const_expr(lay1 and full_wait):
+            # the layout's ``expected`` update is a plain store: take the chunk totals as bit 64 does
+            exp_v = [None] * npes
+            for s_ in range_constexpr(npes):
+                if const_expr(s_ != rank):
+                    exp_v[s_] = sig_base[fx.Int32(s_)] + fx.Int32(
+                        comm_ops.load_i32_global_system(
+                            win + fx.Int64(arena.off_nchunks) + fx.Int64(s_ * 4)
+                        )
+                    )
     if const_expr(xcd_n):
         if lane < fx.Int32(8):
             lst(fx.Int32(W_X) + lane, fx.Int32(0))
@@ -1671,7 +2026,14 @@ def scheduler_phase(
                             )
                         good = (
                             (
-                                (fx.Int32(lvl[s_]) - expected[fx.Int32(s_)])
+                                (
+                                    fx.Int32(lvl[s_])
+                                    - (
+                                        expected[fx.Int32(s_)]
+                                        if exp_v is None
+                                        else exp_v[s_]
+                                    )
+                                )
                                 >= fx.Int32(0)
                             )
                             if full_wait
@@ -1798,6 +2160,23 @@ def scheduler_phase(
                 stamp(trace_buf, SCH_TR_R1)
             rnd = rnd + fx.Int32(1)
         tail = pos
+    if const_expr(early is not None):
+        # every layout block has read ``hist`` (it passed the last rendezvous): zero it for the next call
+        # (bit 64 moves this here from the layout's block 0, which could otherwise zero it before the read above)
+        comm_ops.spin_until_ge_i32_agent(sched + fx.Int64(SCH_LDONE * 4), fx.Int32(nb))
+        # WG 0's one acquire after the layout's release: GEMM2's comm role reads the tables with plain loads
+        comm_ops.fence_agent_acquire()
+        _, _, e_hist = early
+        for i_ in range(lane, fx.Int32(npes * epr), fx.Int32(SCHED_WAVE_LANES)):
+            comm_ops.store_i32_global_system_monotonic(
+                fx.Int64(e_hist) + fx.Int64(i_) * fx.Int64(4), fx.Int32(0)
+            )
+        rocdl.s_waitcnt(vmcnt=0)
+    if const_expr(lay1):
+        # this workgroup's GEMM2 comm role reads ``srcmap`` (the inv push): not before the one-block layout has
+        # placed the routes (its last ``ldone`` step)
+        comm_ops.spin_until_ge_i32_agent(sched + fx.Int64(SCH_LDONE * 4), fx.Int32(nb))
+        comm_ops.fence_system_acquire()
 
 
 class Stage1SdmaPrepare:
@@ -1949,7 +2328,7 @@ class Stage1SdmaPrepare:
             cursor=self.cursor.data_ptr(),
             bar=self.bar.data_ptr(),
             wts=wts.data_ptr(),
-            trace=0,
+            trace=0 if self.trace_buf is None else self.trace_buf.data_ptr(),
             done=self.done.data_ptr(),
             qdone=self.qdone.data_ptr(),
             tokens=tokens,

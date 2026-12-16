@@ -1,0 +1,392 @@
+# Copyright © Advanced Micro Devices, Inc. All rights reserved.
+#
+# MIT License
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""CPU checks of the MegaMoE small path's window layout, capacity rules and bucket table.
+
+Loads ``mega_moe/small.py`` and ``_vendor/small/config.py`` by path: both import nothing heavy, so this
+runs without a GPU, torch or a built mori.
+"""
+
+import importlib.util
+import itertools
+import os
+
+import pytest
+
+_PKG = os.path.join(
+    os.path.dirname(__file__), "..", "..", "..", "python", "mori", "ops", "mega_moe"
+)
+
+
+def _load(name, rel):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(_PKG, rel))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+S = _load("mm_small", "small.py")
+C = _load("mm_small_config", os.path.join("_vendor", "small", "config.py"))
+W, E, H, NI, K = 8, 16, 6144, 3072, 4
+#: aiter's u32 bound on the token-row regions (mega_moe_small_m.py _TOKEN_REGION_END)
+_TOKEN_REGION_END = (1 << 31) - (1 << 16)
+
+
+@pytest.mark.parametrize("cap", [256, 512])
+def test_layout_sizes(cap):
+    lay = S.small_window_layout(W, E, K, H, cap)
+    slots = W * cap
+    meta = 2 * E * slots + 256
+    need = dict(
+        rows=W * cap * H,
+        scales=W * cap * H // 32,
+        srcmap=4 * meta,
+        wts=4 * meta,
+        running=4 * 2 * E * W,
+        count_done=4 * 2 * W,
+        comb_inp=max(W * cap, cap * K) * 2 * H,
+        tok_done=4 * 2 * cap,
+        xdb=8 * W,
+    )
+    names = list(need)
+    offs = [lay[n] for n in names] + [lay["total"]]
+    assert offs == sorted(offs) and offs[0] == 0
+    for i, n in enumerate(names):
+        assert lay[n] % 256 == 0, n
+        assert offs[i + 1] - offs[i] >= need[n], n
+        assert offs[i + 1] - offs[i] - need[n] < 256, n
+    assert lay["total"] % 256 == 0
+    assert (lay["slots"], lay["nvm"], lay["meta_rows"]) == (
+        slots,
+        E * slots + 256,
+        meta,
+    )
+    assert S.small_window_bytes(cap) == lay["total"]
+    # ~37 / ~74 MiB (plan sec. 1 A5: aiter's comb_inp size)
+    assert abs(lay["total"] / 2**20 - {256: 36.9, 512: 73.8}[cap]) < 0.1
+    # aiter's u32 offsets from the row / scale bases; 16 B aligned rows
+    assert need["rows"] <= _TOKEN_REGION_END and need["scales"] <= _TOKEN_REGION_END
+    assert H % 16 == 0 and (H // 32) % 16 == 0
+
+
+@pytest.mark.parametrize("cap", [256, 512])
+def test_tok_done_in_window(cap):
+    lay = S.small_window_layout(W, E, K, H, cap)
+    off = lay["tok_done"] - lay["comb_inp"]
+    # tok_done is reached from every peer's comb_inp base at one offset: one window, past comb_inp
+    assert off >= max(W * cap, cap * K) * 2 * H
+    assert lay["tok_done"] + 8 * cap <= lay["total"]
+    # both srcmap / wts parity halves (E * slots apart) fit
+    assert 2 * E * lay["slots"] <= lay["meta_rows"]
+
+
+def test_small_window_bytes_zero():
+    assert S.small_window_bytes(0) == 0
+
+
+def _grid():
+    for world, epr, hidden, inter, topk in itertools.product(
+        (2, 4, 8), (8, 16, 32), (5120, 6144, 7168), (2304, 3072), (4, 6)
+    ):
+        for m_max in (1 << i for i in range(0, 14)):
+            for small, act, limit, arch, num_cu, unc in itertools.product(
+                (None, 0, 256, 512, 128),
+                ("silu", "swigluoai"),
+                (0.0, 7.0),
+                ("gfx950", "gfx942"),
+                (256, 304),
+                (True, False),
+            ):
+                yield dict(
+                    world=world,
+                    epr=epr,
+                    hidden=hidden,
+                    inter=inter,
+                    topk=topk,
+                    m_max=m_max,
+                    small=small,
+                    act=act,
+                    swiglu_limit=limit,
+                    arch=arch,
+                    num_cu=num_cu,
+                    uncached=unc,
+                )
+
+
+def test_cap_rule_subset_of_window_rule():
+    """The constructor allocates the small window => window_bytes_for counted it (plan sec. 2)."""
+    n_on = 0
+    for g in _grid():
+        try:
+            cap = S.small_cap_rule(
+                g["small"],
+                m_max=g["m_max"],
+                world=g["world"],
+                epr=g["epr"],
+                hidden=g["hidden"],
+                inter=g["inter"],
+                topk=g["topk"],
+                act=g["act"],
+                swiglu_limit=g["swiglu_limit"],
+                arch=g["arch"],
+                num_cu=g["num_cu"],
+                uncached=g["uncached"],
+            )
+        except ValueError:
+            assert g["small"] not in (None, 0)
+            continue
+        wcap = S.small_window_cap(
+            g["small"],
+            m_max=g["m_max"],
+            world=g["world"],
+            epr=g["epr"],
+            hidden=g["hidden"],
+            topk=g["topk"],
+        )
+        if cap:
+            n_on += 1
+            assert wcap == cap, g
+            assert S.small_window_bytes(wcap) >= S.small_window_bytes(cap)
+    assert n_on > 0
+
+
+def test_cap_rule_values():
+    m3 = dict(
+        world=8,
+        epr=16,
+        hidden=6144,
+        inter=3072,
+        topk=4,
+        act="swigluoai",
+        swiglu_limit=7.0,
+        arch="gfx950",
+        num_cu=256,
+        uncached=True,
+    )
+    rule = S.small_cap_rule
+    assert [rule(None, m_max=m, **m3) for m in (1, 64, 256, 512, 1024, 4096)] == [
+        256,
+        256,
+        256,
+        512,
+        0,
+        0,
+    ]
+    assert rule(0, m_max=256, **m3) == 0
+    assert rule(512, m_max=4096, **m3) == 512
+    assert rule(256, m_max=4096, **m3) == 256
+    # auto needs the M3 activation; explicit takes silu
+    assert rule(None, m_max=256, **{**m3, "act": "silu"}) == 0
+    assert rule(256, m_max=256, **{**m3, "act": "silu"}) == 256
+    for bad in (
+        dict(uncached=False),
+        dict(num_cu=304),
+        dict(arch="gfx942"),
+        dict(topk=6),
+        dict(inter=2304),
+    ):
+        assert rule(None, m_max=256, **{**m3, **bad}) == 0
+        with pytest.raises(ValueError):
+            rule(256, m_max=256, **{**m3, **bad})
+    with pytest.raises(ValueError):
+        rule(128, m_max=256, **m3)
+
+
+def test_selection_rule():
+    sel = S.small_selected
+    assert sel(256, 256, None) and sel(256, 256, 0) and sel(256, 256, 256)
+    assert not sel(0, 256, None) and not sel(0, 256, 1)
+    assert not sel(512, 4096, None) and sel(512, 4096, 512) and not sel(512, 4096, 513)
+
+
+def test_env_override(monkeypatch):
+    monkeypatch.delenv("MM_SMALL", raising=False)
+    assert S.small_from_env(256) == 256 and S.small_from_env(None) is None
+    for v, want in (("auto", None), ("0", 0), ("512", 512)):
+        monkeypatch.setenv("MM_SMALL", v)
+        assert S.small_from_env(256) == want
+
+
+@pytest.mark.parametrize("cap", [256, 512])
+def test_bucket_table(cap):
+    rows = C.KERNEL_KWARGS[cap]
+    assert C.buckets(cap) == tuple(
+        b for b in (1, 4, 8, 16, 32, 64, 128, 256, 512) if b <= cap
+    )
+    assert tuple(C.LAYOUT) == S.LAYOUT
+    for b, kw in rows.items():
+        assert (
+            kw["fuse_mtpr"] == cap
+            and kw["fuse_cap"] == W * cap
+            and kw["fused"] == (256, 256, W * cap, 256)
+        )
+        assert (
+            kw["model_dim"],
+            kw["inter_dim"],
+            kw["experts_per_rank"],
+            kw["fuse_npes"],
+            kw["fuse_topk"],
+        ) == (H, NI, E, W, K)
+        assert (
+            kw["fuse_scale_dim"] == H // 32
+            and kw["num_cu"] == 256
+            and kw["grid_mult"] <= 2
+        )
+        assert kw["sort_block_m"] == (32 if b <= 16 else 64)
+        assert (
+            kw["tok_done"] == (b <= 4) and kw["tok_counters"] and kw["bf16_rows_always"]
+        )
+    # one launch protocol per capacity
+    assert (
+        len(
+            {
+                (
+                    bool(kw["direct_done"]),
+                    kw["tok_counters"],
+                    kw["bf16_head_tokens"],
+                    kw["local_counts"],
+                )
+                for kw in rows.values()
+            }
+        )
+        == 1
+    )
+    assert rows[64] == rows[256]  # one kernel (plan sec. 3 table)
+    assert rows[128]["b_nt"] == 0 and rows[128]["g2_early"] == (2, 2)
+    kw = C.kernel_kwargs(cap, 1, swiglu_limit=10.0, act="silu")
+    assert (
+        kw["act"] == "silu"
+        and kw["swiglu_limit"] == 10.0
+        and rows[1]["act"] == "swigluoai"
+    )
+    # kwargs order kept (aiter's _launcher order), mori's knobs after
+    assert list(kw)[: len(rows[1])] == list(rows[1])
+
+
+@pytest.mark.parametrize("cap", [256, 512])
+def test_overrides(cap):
+    # mori's tuning on top of aiter's table
+    def kw_of(b):
+        return C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai")
+
+    assert kw_of(128)["b_nt"] == 3
+    assert kw_of(256)["pair_plan"] == 497 and kw_of(cap)["pair_plan"] == 497
+    for b in (1, 4):
+        assert (kw_of(b)["g2_pf"], kw_of(b)["g1_sk"], kw_of(b)["g1_sk_alt"]) == (
+            3,
+            4,
+            True,
+        )
+    for b in C.buckets(cap):
+        kw, row = kw_of(b), C.KERNEL_KWARGS[cap][b]
+        # aiter's kwargs in aiter's order, then mori's
+        assert list(kw)[: len(row)] == list(row)
+        assert set(kw) - set(row) <= set(C.EXTRA_KWARGS)
+        assert {k for k in kw if k not in row or kw[k] != row[k]} == set(
+            C.OVERRIDES[cap].get(b, {})
+        )
+
+
+@pytest.mark.parametrize("cap", [256, 512])
+def test_protocol_knobs(cap):
+    # the flag / fence knobs are kept equal in every bucket, also at coh 0
+    rows = [
+        C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai")
+        for b in C.buckets(cap)
+    ]
+    assert len({C.protocol(kw) for kw in rows}) == 1
+    assert C.protocol(rows[0])[:4] == C.PROTOCOL[cap]
+    assert set(C.PROTOCOL_KWARGS) <= set(C.EXTRA_KWARGS)
+    coh0 = [{**kw, **C.coh0_kwargs(kw)} for kw in rows]
+    assert len({C.protocol(kw) for kw in coh0}) == 1
+    assert not any(kw.get("prod_lean") or kw.get("comb_lean", 0) & 1 for kw in coh0)
+
+
+@pytest.mark.parametrize("cap", [256, 512])
+def test_prod_early_bound(cap):
+    # prod_early bit 4 gives every token of a launch its own producer CTA: num_dispatch_cu >= the bucket's largest T
+    for b in C.buckets(cap):
+        kw = C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai")
+        assert max(
+            t
+            for t in range(1, cap + 1)
+            if C.nearest_token_bucket(t, C.buckets(cap)) == b
+        ) == C.max_tokens(cap, b)
+        if kw.get("prod_early", 0) & 4:
+            assert kw["num_dispatch_cu"] >= C.max_tokens(cap, b)
+        C.check_kwargs(cap, b, kw)
+    kw = C.kernel_kwargs(cap, cap, swiglu_limit=7.0, act="swigluoai")
+    with pytest.raises(ValueError, match="prod_early bit 4"):
+        C.check_kwargs(cap, cap, {**kw, "prod_early": 7})
+    assert (
+        C.max_tokens(cap, 1) == 2
+        and C.max_tokens(cap, 128) == 191
+        and C.max_tokens(cap, cap) == cap
+    )
+
+
+def test_config_kwargs_are_kernel_kwargs():
+    # every kwarg config passes is a keyword of the vendored compile function (SmallPath raises otherwise)
+    import ast
+
+    with open(os.path.join(_PKG, "_vendor", "small", "kernel.py")) as f:
+        tree = ast.parse(f.read())
+    fn = next(
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "compile_mega_moe_stage1"
+    )
+    args = {a.arg for a in fn.args.args + fn.args.kwonlyargs}
+    assert set(C.EXTRA_KWARGS) <= args
+    for cap in C.KERNEL_KWARGS:
+        for b in C.buckets(cap):
+            kw = C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai")
+            assert set(kw) <= args, (cap, b, set(kw) - args)
+
+
+def test_nearest_bucket():
+    bl = C.buckets(256)
+    got = {
+        t: C.nearest_token_bucket(max(t, 1), bl)
+        for t in (0, 1, 2, 3, 5, 6, 11, 12, 23, 24, 47, 48, 95, 96, 191, 192, 256)
+    }
+    assert got == {
+        0: 1,
+        1: 1,
+        2: 1,
+        3: 4,
+        5: 4,
+        6: 8,
+        11: 8,
+        12: 16,
+        23: 16,
+        24: 32,
+        47: 32,
+        48: 64,
+        95: 64,
+        96: 128,
+        191: 128,
+        192: 256,
+        256: 256,
+    }
+    assert C.nearest_token_bucket(512, C.buckets(512)) == 512
+    with pytest.raises(ValueError):
+        C.nearest_token_bucket(0, bl)

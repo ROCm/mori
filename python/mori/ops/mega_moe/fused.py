@@ -204,6 +204,8 @@ def compile_fused(
     comb_block=256,
     land=None,
     stage1_only=False,
+    end_stamp=False,
+    fx_tag="",
 ):
     """``g1`` / ``g2``: ``gemm1.BUILT[...]`` / ``gemm2.BUILT[...]`` of the lever-2 phase builds;
     ``combine``: the combine's kernel function (``kernel_of(MegaMoeOp._combine)``); ``l2`` = dict(state=,
@@ -235,7 +237,11 @@ def compile_fused(
     INV_SNAP, LAND_TOPK = (
         (int(land.get("inv_snap", 0)), int(land.get("topk", 0))) if land else (0, 0)
     )
-    SW = STAMP_W_LAND if LAND_ON else STAMP_W
+    END_ON = int(
+        bool(end_stamp)
+    )  # MM_TRACE: [5] = combine end, without the landing wait
+    FX_TAG = str(fx_tag)  # MM_FX: the phases' switches, in the name and the JIT key
+    SW = STAMP_W_LAND if (LAND_ON or END_ON) else STAMP_W
     k1, k2 = g1["kernel"], g2["kernel"]
     assert g1["threads"] == 512 and g1["num_cu"] == num_cu and g2["grid"] == num_cu
     WPE = int(g2["waves_per_eu"])
@@ -268,7 +274,7 @@ def compile_fused(
 
     # fmt: off
     @flyc.kernel(name=f"mega_moe_fused_c{num_cu}" + ("_nohandoffb" if skip_handoff_b else "") + ("_land" if land else "")
-                      + ("_s1only" if S1_ONLY else "")
+                      + ("_s1only" if S1_ONLY else "") + ("_es" if END_ON else "") + FX_TAG
                       + ("" if rank is None else f"_r{rank}"),  # one dump per rank
                  known_block_size=[512, 1, 1])
     def fused(
@@ -289,6 +295,8 @@ def compile_fused(
     # fmt: on
         _ = COMB_KEY
         _ = S1_ONLY
+        _ = END_ON
+        _ = FX_TAG
         _ = L2_WORDS
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -388,7 +396,7 @@ def compile_fused(
             _phase_remap(combine, vtid, vbid, win=tv("c_win"), arg_inv=tv("c_inv"), arg_out=tv("c_out"),
                          arg_comb_inp=tv("c_comb_inp"), arg_fin=tv("c_fin"), arg_dev_comm=tv("c_dev_comm"),
                          i32_nblocks=fx.Int32(tv("c_nblocks")), i32_tokens=fx.Int32(tv("c_tokens")))
-        if const_expr(LAND_ON):
+        if const_expr(LAND_ON or END_ON):
             fx.barrier()
             t_c = memrealtime()
             if tid == fx.Int32(0):

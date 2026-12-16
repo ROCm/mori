@@ -33,6 +33,7 @@ return puts leave while GEMM2 still computes. See ``README.md``.
 from __future__ import annotations
 
 import functools
+import os
 from typing import NamedTuple
 
 import flydsl.compiler as flyc
@@ -42,6 +43,7 @@ from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
 from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
+from mori.cco import cco as _cco
 from mori.tensor_utils import from_gpu_ptr
 
 from . import fused as _fused
@@ -49,7 +51,15 @@ from . import gemm1 as _gemm1
 from . import gemm2 as _gemm2
 from . import lever2 as _lever2
 from ._vendor.tensor_shim import _run_compiled
-from .dispatch import Arena, Stage1SdmaPrepare, sched_lds_words
+from .dispatch import PREP_SLOTS, Arena, Stage1SdmaPrepare, sched_lds_words
+from .small import (
+    SmallPath,
+    small_cap_rule,
+    small_from_env,
+    small_selected,
+    small_window_bytes,
+    small_window_cap,
+)
 from .stage2 import CDONE_STRIDE, MIN_SBM, WAVE, ArenaLayout, _align, build_combine
 from .weights import MegaMoeWeights
 
@@ -67,6 +77,8 @@ _TILE_OPT_SBM = {
 #: rows of one stage1 put, and how many of each run the prepare puts before GEMM1 starts
 _CHUNK_ROWS = 256
 _EARLY_CHUNKS = 2
+#: MM_FX bit 256: the largest call whose prepare runs in the comm block alone (one token a thread)
+_SOLO_MAX = 64
 #: sort tiles per stage2 return put
 _CHUNK_TILES = 16
 #: the compact receive capacity's padding unit (aiter's ``capacity_tile_m``)
@@ -95,6 +107,38 @@ def _inv_pipe_for(tokens: int) -> bool:
     """Whether GEMM2's comm waves push the peers' inv entries between the return puts (pays where
     the return transfer bounds the call: measured at 8192 tokens per rank)."""
     return tokens > 4096
+
+
+#: GEMM2's default item: (block_m, block_n, epi_lr, half_k)
+_G2_DEFAULT = (256, 256, 0, 0)
+#: 128 x 512 GEMM2 items by default from this K (12 k-steps); flash (inter 2304) ran 5-12 % slower with them at
+#: up to 1024 tokens
+_G2_WIDE_MIN_INTER = 3072
+
+
+def _g2_from_env(inter: int) -> tuple:
+    """MM_G2_SHAPE / MM_G2_EPI_LR / MM_G2_HK / MM_G2_TMIN / MM_G2_TMAX: ``()`` when off, else (block_m, block_n,
+    epi_lr, half_k, tmin, tmax). Read once per instance (alike on every rank: a build is collective).
+    """
+    wide_default = inter >= _G2_WIDE_MIN_INTER
+    shape = os.environ.get("MM_G2_SHAPE", "").strip() or (
+        "128x512" if wide_default else "256x256"
+    )
+    if shape not in ("256x256", "128x512"):
+        raise ValueError(f"MM_G2_SHAPE={shape!r}: 256x256 or 128x512")
+    wide = shape == "128x512"
+    lr = int(os.environ.get("MM_G2_EPI_LR", "") or int(wide_default))
+    hk = int(os.environ.get("MM_G2_HK", "") or (3 if wide else 0))
+    if lr not in (0, 1) or hk not in (0, 1, 3):
+        raise ValueError(f"MM_G2_EPI_LR={lr} (0 or 1), MM_G2_HK={hk} (0, 1 or 3)")
+    if shape == "256x256" and hk:
+        raise ValueError("MM_G2_HK needs MM_G2_SHAPE=128x512")
+    if shape == "256x256" and not lr:
+        return ()
+    tmin = int(os.environ.get("MM_G2_TMIN", "") or 0)
+    tmax = int(os.environ.get("MM_G2_TMAX", "") or (1 << 30))
+    bm, bn = (int(v) for v in shape.split("x"))
+    return (bm, bn, lr, hk, tmin, tmax)
 
 
 class _Stage1Tables(NamedTuple):
@@ -234,6 +278,22 @@ def _build_probe(rank: int, world_size: int):
     return launch
 
 
+#: MM_TRACE=1: per-process stamp buffers (one address, so instances share the JIT key)
+_TRACE_BUFS: dict = {}
+
+
+def _trace_bufs(device, num_cu):
+    b = _TRACE_BUFS.get(device.index)
+    if b is None:
+        i64 = dict(dtype=torch.int64, device=device)
+        b = _TRACE_BUFS[device.index] = (
+            torch.zeros(_gemm1.G1_T0 + num_cu * _gemm1.G1_T_MAX, **i64),
+            torch.zeros(PREP_SLOTS * num_cu + 64, **i64),
+            torch.zeros(num_cu * _fused.STAMP_W_LAND, **i64),
+        )
+    return b
+
+
 class _Build(NamedTuple):
     fused: object
     g1_kwargs: dict
@@ -245,7 +305,11 @@ class MegaMoeOp:
     Weights are MX fp4 (1x32 e8m0 scales), activations are quantised to 1x32 MX fp8 inside
     the layer (a8w4); the output is bf16. One instance serves any token count from 0 to ``m_max``
     per rank, and every MoE layer of a shape: the weights can be bound at construction or passed per
-    call. It owns two cco windows, which cannot grow.
+    call. It owns two cco windows (three with the small path), which cannot grow.
+
+    Small path (MiniMax M3 / M3.1 Flash at EP8 on gfx950): a call whose EP-wide token bound
+    (``max_tokens=``, else ``m_max``) fits the instance's small capacity runs aiter's small-input
+    kernel (``_vendor/small``) in one launch instead; its expert rows travel as bf16.
 
     Collective: every rank constructs it with the same shape and calls it the same number of
     times, in the same order, with the same layer's ``expert_weights`` in a given call (a
@@ -276,7 +340,8 @@ class MegaMoeOp:
     # fmt: off
     def __init__(self, comm, *, experts: int, topk: int, hidden: int, inter: int, m_max: int,
                  expert_weights: MegaMoeWeights | None = None, swiglu_limit: float | None = None,
-                 send_slack: float = 4.0, _head_rows: int | None = None):
+                 send_slack: float = 4.0, _head_rows: int | None = None, act: str = "silu",
+                 swiglu_alpha: float = 1.702, small: int | None = None):
         # fmt: on
         """``m_max``: the most tokens a rank passes in one call, a power of two up to 32768 (the
         windows are sized for it; token indices are packed with ``log2(m_max)`` bits). ``expert_weights``: this
@@ -286,11 +351,56 @@ class MegaMoeOp:
         SwiGLU inputs (DeepSeek V4); it is compiled into the kernels, so one instance serves the
         layers of one limit. ``send_slack``: the return send buffer holds this many times
         ``m_max * topk`` rows; rows past it take a slower path (CU stores into the token rank's
-        window). ``_head_rows`` (tuning, not API): rows of the first dispatch put of each run."""
+        window). ``_head_rows`` (tuning, not API): rows of the first dispatch put of each run.
+        ``act``: GEMM1's gated activation, ``"silu"`` (``silu(gate) * up``) or ``"swigluoai"``
+        (``gate * sigmoid(swiglu_alpha * gate) * (up + 1)``, MiniMax M3; needs a ``swiglu_limit``), with the
+        gate clamped above and up to +-``swiglu_limit``.
+        ``small``: the small path's token capacity per rank. ``None`` (auto): 256 / 512 when ``m_max`` <=
+        256 / 512 on a supported instance (gfx950 with 256 CUs, (world, experts per rank, hidden, inter,
+        topk) == (8, 16, 6144, 3072, 4), uncached cco windows, ``act="swigluoai"``), else off; ``0``: off
+        (the op without it); ``256`` / ``512``: on, ``ValueError`` when unsupported. Env ``MM_SMALL=auto|0|256|512``
+        overrides it (alike on every rank). It adds a third window (:meth:`vmm_bytes_for` counts it)."""
         self._closed = True  # a failed constructor leaves close() a no-op
         self.prep = None
+        self._small = None
         self.mem = self.win = self.dev_comm = None
         self._builds: dict[tuple, _Build] = {}
+        self._trace = int(os.environ.get("MM_TRACE", "0"))
+        # MM_FX bits (fixed per-call cost): 1 = the layout's acquire by one wave a block, 2 = its final
+        # release only by the blocks that wrote, 4 = no_plan prepare for T <= 256, 8 = one layout-done atomic,
+        # 16 = two-level combine done count, 32 = one combine acquire a workgroup, 64 = the scheduler starts at
+        # the layout's first rendezvous, 128 = GEMM1 tiles published at once (T <= 256), 256 = single-block
+        # prepare (T <= 64), 512 = no_plan publish in one remote-store round, 1024 = the prepare's peer addresses by
+        # arithmetic and its publish's reads before its remote stores
+        self._fx = int(os.environ.get("MM_FX", "1279"))  # default: the measured set; 0 = none of these bits
+        # MM_COMB_ACT=1|2: only the combine blocks that own a token wait for the flags and count toward the last-block-out
+        # (2: the counter resets after the done stores; the recommended one)
+        # MM_LAY1_MAX=N: calls of at most N tokens on this rank build the layout in ONE workgroup (receiver-local: it
+        # touches no counter the grid layout uses, so ranks and calls may differ); 0 = off
+        self._comb_act = int(os.environ.get("MM_COMB_ACT", "2"))
+        self._lay1_max = int(os.environ.get("MM_LAY1_MAX", "1024"))
+        # MM_W1_NT / MM_W2_NT: W1 / W2 load cache modifier (3 = nt|sc0) for T in MM_NT_TMIN..MM_NT_TMAX (4..128);
+        # MM_G1_TN=256: GEMM1 tile_n for T <= MM_G1_TN_T (2); MM_G1_SH=32: short 64-row tiles for T <= MM_G1_SH_T (2)
+        env = lambda k, d: int(os.environ.get(k, "") or d)  # noqa: E731
+        self._nt = (env("MM_W1_NT", 3), env("MM_W2_NT", 3))
+        self._nt_t = (env("MM_NT_TMIN", 4), env("MM_NT_TMAX", 128))
+        self._g1_tn, self._g1_tn_t = env("MM_G1_TN", 256), env("MM_G1_TN_T", 2)
+        self._g1_sh, self._g1_sh_t = env("MM_G1_SH", 32), env("MM_G1_SH_T", 2)
+        # MM_G1_KHM: GEMM1's k-step K-half major at 128-row tiles (3: all tiles, 1: full tiles only, 0: off)
+        self._g1_khm = env("MM_G1_KHM", 3)
+        # MM_G1_ET0=0: GEMM1 thread 0's scheduler round trips back on the tile's critical path (128-row tiles)
+        self._g1_et0 = env("MM_G1_ET0", 1)
+        # MM_G1_LEAN=0: GEMM1's quant store with its LDS lane max and the waterfall loop on the tile's output view
+        self._g1_lean = env("MM_G1_LEAN", 1)
+        # MM_G1_DMA=0: with MM_G1_KHM, GEMM1's next A k-step through registers instead of alias-scoped LDS DMA
+        self._g1_dma = env("MM_G1_DMA", 1)
+        self._comb_ldf = 0  # MM_COMB_LDF, read where the combine is built
+        # from inter 3072 (_G2_WIDE_MIN_INTER): GEMM2 items of 128 rows x 512 columns (MM_G2_SHAPE=256x256: 256 x
+        # 256; MM_G2_SHAPE=128x512 below 3072), the epilogue's row scales in one pass (MM_G2_EPI_LR=0: off), half
+        # items for row tiles whose second 64-row half is padding (MM_G2_HK=3: by
+        # n_valid and the sorted source map, 1: by n_valid, 0: off); MM_G2_TMIN..MM_G2_TMAX: the calls (tokens on
+        # this rank) that take them (default every call). Same bytes as 256 x 256.
+        self._g2 = _g2_from_env(inter)
 
         world, rank = comm.nranks, comm.rank
         if not 2 <= world <= 8:
@@ -313,7 +423,15 @@ class MegaMoeOp:
         self.comm, self.rank, self.world_size = comm, rank, world
         self.experts, self.epr, self.topk = experts, epr, topk
         self.hidden, self.inter = hidden, inter
+        # MM_G1_TN only where GEMM1's n-tiles divide 2 * inter and fit the XCD lists (at most 32)
+        if self._g1_tn and ((2 * inter) % self._g1_tn or (2 * inter) // self._g1_tn > 32):
+            self._g1_tn = 0
         self.swiglu_limit = None if swiglu_limit is None else float(swiglu_limit)
+        if act not in ("silu", "swigluoai"):
+            raise ValueError(f"act must be 'silu' or 'swigluoai', got {act!r}")
+        if act == "swigluoai" and self.swiglu_limit is None:
+            raise ValueError("swigluoai requires a swiglu_limit")
+        self.act, self.swiglu_alpha = act, float(swiglu_alpha)
         # Token indices are packed with ``log2(max_tok)`` bits; the windows hold at least 16 rows.
         self.m_max = m_max
         self.max_tok = max(16, m_max)
@@ -331,6 +449,15 @@ class MegaMoeOp:
             )
         # Small calls use 64-row tiles, unless the capacity has too many tiles for them.
         self._sbm64 = _sbm_fits(arena, hidden, 64)
+        # the small path's capacity (0 = off); MM_SMALL_COH: its cache-scope level (1 = window stores written through)
+        arch = torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0]
+        self._small_cap = small_cap_rule(
+            small_from_env(small), m_max=m_max, world=world, epr=epr, hidden=hidden, inter=inter, topk=topk,
+            act=act, swiglu_limit=self.swiglu_limit or 0.0, arch=arch, num_cu=self.num_cu, uncached=_cco.window_uncached(),
+        )
+        self._small_coh = env("MM_SMALL_COH", 1) if self._small_cap else 0
+        if self._small_coh not in (0, 1, 2):
+            raise ValueError(f"MM_SMALL_COH must be 0, 1 or 2, got {self._small_coh}")
 
         try:
             # Stage1: dispatch window, counters and the receiver's tables.
@@ -382,26 +509,57 @@ class MegaMoeOp:
             self.cdone = torch.zeros((max_tiles + 1) * CDONE_STRIDE, **i32)
             # [rows past the end of S, rows outside their closed-form run], read by stats()
             self.pf_counters = torch.zeros(4, **i32)
-            self.combine_fin = torch.zeros(1, **i32)
+            self.comb_blocks = 2 * self.num_cu
+            fin_group = 32 if (self._fx & 16) and self.comb_blocks % 32 == 0 else 0
+            self.combine_fin = torch.zeros((1 + self.comb_blocks // 32) * 32 if fin_group else 1, **i32)
             # No fanout pairs: GEMM2's pair config and the stage1 parity that selects an entry.
             self.pair_cfg = torch.zeros(2 * world, **i32)
             self.parity = torch.zeros(1, **i32)
             self.out = torch.empty(self.max_tok * hidden, dtype=torch.bfloat16, device=self.device)
             self.total_segments = world * epr + world
-            self.comb_blocks = 2 * self.num_cu
             opt = -(-self.max_tok // self.comb_blocks) * topk <= 2 * WAVE
+            # MM_COMB_LDF=0: the combine without its loads-first token loop
+            ldf = self._comb_ldf = int(os.environ.get("MM_COMB_LDF", "1") != "0") if opt else 0
             self._combine = build_combine(
                 layout=lay, rank=rank, hidden=hidden, topk=topk, quant="fp8_blockwise_1x32",
-                signal_mode="remote", p2p_fallback=True, opt=opt,
+                signal_mode="remote", p2p_fallback=True, opt=opt, fin_group=fin_group,
+                acq_pair=bool(self._fx & 32), ld_first=ldf,
             )
+            # MM_COMB_ACT: a second combine for the calls with fewer tokens than combine blocks (the only ones where
+            # some block owns no token), with its own counters (it zeroes them; the plain one counts modulo)
+            self._combine_act = None
+            if self._comb_act:
+                self._combine_act = build_combine(
+                    layout=lay, rank=rank, hidden=hidden, topk=topk, quant="fp8_blockwise_1x32",
+                    signal_mode="remote", p2p_fallback=True, opt=opt, fin_group=fin_group,
+                    acq_pair=bool(self._fx & 32), act_only=self._comb_act,
+                )
+                self.combine_fin_act = torch.zeros_like(self.combine_fin)
             # GEMM2 in GEMM1's tail: per-row-tile ready counters, zeroed by every call.
             # GEMM2's row tiles are over the rows this rank RECEIVES (a token with several experts here is
             # several rows): sized like the stage1 tables, not by the source tokens
-            self.l2_bmx = _lever2.l2_bmx(self.tables.nvm, epr)
+            self.l2_bmx = _lever2.l2_bmx(self.tables.nvm, epr, bm=self._g2[0] if self._g2 else 256)
             self.l2_state = torch.zeros(_lever2.l2_words(self.l2_bmx), **i32)
             self.hbar = torch.zeros(_fused.hbar_words(self.num_cu), **i32)
-            self.stamps = torch.zeros(self.num_cu * _fused.STAMP_W, dtype=torch.int64, device=self.device)
-            self._tab = self._make_table()
+            if self._trace:
+                self.ph_buf, self.prep.trace_buf, self.stamps = _trace_bufs(self.device, self.num_cu)
+                self.prep.trace = True
+            else:
+                self.stamps = torch.zeros(self.num_cu * _fused.STAMP_W, dtype=torch.int64, device=self.device)
+            # every rank must take the same small-path decision (env overrides are per process): checked through
+            # comb_inp's first word (rewritten by every call) so a mismatch raises on every rank instead of hanging
+            self._agree_small(world)
+            # the small path: its own window; GEMM1's output reuses self.tables.out
+            if self._small_cap:
+                try:
+                    self._small = SmallPath(self, self._small_cap, self._small_coh)
+                except RuntimeError as e:
+                    raise RuntimeError(
+                        f"the small path (a {small_window_bytes(self._small_cap) >> 20} MiB window) failed: {e}. "
+                        "Size the VMM with vmm_bytes_for(..., small=), or pass small=0"
+                    ) from e
+            # GEMM2's and the combine's scalars, by the combine's done counter (MM_COMB_ACT)
+            self._tabs = {c: self._make_table(c) for c in ((False, True) if self._comb_act else (False,))}
             torch.cuda.synchronize()
             comm.barrier()
         except Exception:
@@ -410,13 +568,28 @@ class MegaMoeOp:
             raise
         self._closed = False
 
+    def _agree_small(self, world: int) -> None:
+        word = torch.tensor([self._small_cap | (self._small_coh << 16)], dtype=torch.int32, device=self.device)
+        from_gpu_ptr(self.mem.ptr + self.off_comb, (1,), torch.int32).copy_(word)
+        torch.cuda.synchronize()
+        self.comm.barrier()
+        got = [int(from_gpu_ptr(int(p), (1,), torch.int32).item()) for p in self.p2p_comb.tolist()]
+        self.comm.barrier()
+        if len(set(got)) != 1:
+            raise ValueError(
+                "ranks disagree on the small path (capacity | coh << 16 per rank: "
+                f"{got}): set small= / MM_SMALL / MM_SMALL_COH alike on every rank"
+            )
+
     # --- sizing -------------------------------------------------------------------------------
 
     @staticmethod
     def window_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
-                         send_slack: float = 4.0, _head_rows: int | None = None) -> int:
-        """Bytes of the two windows the constructor allocates. To size the communicator, use
-        :meth:`vmm_bytes_for`, which adds the device communicators' resources."""
+                         send_slack: float = 4.0, _head_rows: int | None = None, small: int | None = None) -> int:
+        """Bytes of the windows the constructor allocates. To size the communicator, use
+        :meth:`vmm_bytes_for`, which adds the device communicators' resources. ``small`` (and
+        ``MM_SMALL``) as the constructor's; auto counts the small window for every M3-shaped
+        ``m_max`` <= 512 (at least what the constructor allocates)."""
         if m_max < 1 or m_max & (m_max - 1):
             raise ValueError(f"m_max must be a power of two, got {m_max}")
         max_tok = max(16, m_max)
@@ -424,23 +597,39 @@ class MegaMoeOp:
         epr = experts // world_size
         a = _stage1_arena(world_size, max_tok, hidden, topk, epr, head)
         lay, off_comb = _stage2_layout(world_size, max_tok, topk, hidden, send_slack)
-        return a.total_bytes + off_comb + lay.slot_cap * lay.row_bytes
+        cap = small_window_cap(small_from_env(small), m_max=m_max, world=world_size, epr=epr, hidden=hidden, topk=topk)
+        sw = small_window_bytes(cap, world=world_size, epr=epr, topk=topk, hidden=hidden)
+        return a.total_bytes + off_comb + lay.slot_cap * lay.row_bytes + sw
 
     @staticmethod
     def vmm_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
-                      send_slack: float = 4.0, _head_rows: int | None = None) -> int:
-        """The ``per_rank_vmm`` for ``Communicator.init`` that one instance needs: its two windows
+                      send_slack: float = 4.0, _head_rows: int | None = None, small: int | None = None) -> int:
+        """The ``per_rank_vmm`` for ``Communicator.init`` that one instance needs: its windows
         (:meth:`window_bytes_for`) plus its two device communicators' resource windows and the
         rounding of each allocation to the VMM granularity. Add the needs of every other operator
         alive on the same communicator."""
         return MegaMoeOp.window_bytes_for(
             world_size, experts=experts, topk=topk, hidden=hidden, m_max=m_max,
-            send_slack=send_slack, _head_rows=_head_rows,
+            send_slack=send_slack, _head_rows=_head_rows, small=small,
         ) + _VMM_EXTRA
 
     # --- builds -------------------------------------------------------------------------------
 
-    def _g1_kwargs(self, sbm: int) -> dict:
+    def _g2_for(self, tokens: int) -> tuple:
+        """This call's GEMM2 item (block_m, block_n, epi_lr, half_k) by its token count (MM_G2_*)."""
+        g = self._g2
+        if not g or not g[4] <= tokens <= g[5]:
+            return _G2_DEFAULT
+        return g[:4]
+
+    def _small_for(self, tokens: int) -> tuple:
+        """This call's g1small choices (w1_cm, w2_cm, tile_n, short_rows; 0 = off) by its token count."""
+        nt = self._nt if self._nt_t[0] <= tokens <= self._nt_t[1] else (0, 0)
+        tn = self._g1_tn if tokens <= self._g1_tn_t else 0
+        sh = self._g1_sh if tokens <= self._g1_sh_t and self._sort_block_m(tokens) == 64 else 0
+        return (*nt, tn, sh)
+
+    def _g1_kwargs(self, sbm: int, small: tuple = (0, 0, 0, 0)) -> dict:
         kw = dict(
             model_dim=self.hidden, inter_dim=self.inter, expert_offset=self.rank * self.epr,
             sort_block_m=sbm, tile_n=512, tile_k=256, num_waves=8, pipe_weights=True,
@@ -449,9 +638,38 @@ class MegaMoeOp:
             num_cu=self.num_cu, ready_first=True, device_arm=True,
             l2_state=self.l2_state.data_ptr(), l2_bmx=self.l2_bmx,
         )
+        if self.act != "silu":
+            kw.update(act=self.act, swiglu_alpha=self.swiglu_alpha)
         kw.update(_TILE_OPT)
         kw.update(_TILE_OPT_SBM[sbm])
+        if sbm == 128 and self._g1_khm:
+            kw["khm"] = self._g1_khm
+            if self._g1_dma:
+                kw["kpipe"] = 2
+        if sbm == 128 and self._g1_et0:
+            kw["epi_t0"] = 1
+        if self._g1_lean and kw.get("epi_remat"):
+            kw["epi_lean"] = 1
+        if self._trace:
+            kw["ph_addr"] = self.ph_buf.data_ptr()
+        if self._fx & 1611:  # the GEMM1 phase's bits (1, 2, 8, 64, 512, 1024; 4, 128, 256 per call in _build)
+            kw["fx_bits"] = self._fx & 1611
+        if small[0]:
+            kw["b_cache_modifier"] = small[0]
+        if small[2]:
+            kw["tile_n"] = small[2]
+        if small[3]:
+            kw["short_rows"] = small[3]
         return kw
+
+    def _comb_act_for(self, tokens: int) -> bool:
+        """MM_COMB_ACT (per call): the combine of the active blocks when some block owns no token."""
+        return bool(self._comb_act) and tokens < self.comb_blocks
+
+    def _no_plan_for(self, tokens: int) -> bool:
+        """MM_FX bit 4 (and 128, GEMM1 tiles published at once, by the same rule): the prepare without its counting sort (no B1, no ``need``) for a call whose runs
+        are one put (``tokens <= _CHUNK_ROWS``): the scheduler then waits for a source's whole run."""
+        return bool(self._fx & 4) and tokens <= _CHUNK_ROWS
 
     def _gemm1_args(self, x, ids, wts, w: MegaMoeWeights, kw):
         t, prep = self.tables, self.prep
@@ -463,37 +681,69 @@ class MegaMoeOp:
             None, prep=prep, fuse=fuse, collect=True, **kw,
         )
 
-    def _key(self, tokens: int) -> tuple[int, bool, bool]:
-        """The build a call of ``tokens`` uses: (rows per GEMM1 M tile, ``inv_pipe``, ``pad_skip``)."""
-        return self._sort_block_m(tokens), _inv_pipe_for(tokens), _pad_skip_for(tokens)
+    def _key(self, tokens: int) -> tuple:
+        """The build a big-path call of ``tokens`` uses: (rows per GEMM1 M tile, ``inv_pipe``, ``pad_skip``,
+        ``no_plan``, ``eager``, ``solo``, ``lay1``, ``cact``, the g1small choices, the GEMM2 item)."""
+        solo = bool(self._fx & 256) and tokens <= _SOLO_MAX
+        return (
+            self._sort_block_m(tokens), _inv_pipe_for(tokens), _pad_skip_for(tokens),
+            self._no_plan_for(tokens) or solo, bool(self._fx & 128) and tokens <= _CHUNK_ROWS, solo,
+            0 < self._lay1_max and tokens <= self._lay1_max,  # MM_LAY1_MAX: per call, by this rank's T
+            self._comb_act_for(tokens), self._small_for(tokens), self._g2_for(tokens),
+        )
 
-    def _build(self, key: tuple[int, bool, bool], x, ids, wts, w) -> _Build:
+    def _build(self, key: tuple, x, ids, wts, w) -> _Build:
+        sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2 = key
+        g2bm, g2bn, g2lr, g2hk = g2
+        if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
+            # a row tile of one sort tile has no padding half to skip; with MM_G2_HK the half item skips it
+            pad_skip = False
+        key = (sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2)
         b = self._builds.get(key)
         if b is not None:
             return b
-        sbm, inv_pipe, pad_skip = key
-        kw = self._g1_kwargs(sbm)
+        kw = self._g1_kwargs(sbm, small)
+        if g2bm != 256:
+            kw["l2_g2bm"] = g2bm
+        if no_plan:
+            kw["fx_bits"] = kw.get("fx_bits", 0) | 4  # in the kernel name: the no_plan path changed
+        if eager:
+            kw["fx_bits"] = kw.get("fx_bits", 0) | 128
+            kw.pop("epi_t0", None)
+        if solo:
+            kw["fx_bits"] = kw.get("fx_bits", 0) | 256
+        if lay1:
+            kw["lay1"] = True
         info1, _ = self._gemm1_args(x, ids, wts, w, kw)
-        g2 = _gemm2.compile_gemm2_8wave_sdma(
+        g2k = _gemm2.compile_gemm2_8wave_sdma(
             K=self.inter, N=self.hidden, experts=self.epr, topk=self.topk, npes=self.world_size,
             max_tok=self.max_tok, recv_cap=self.world_size * self.max_tok, SBM=sbm, rank=self.rank,
             layout=self.layout, chunk_tiles=_CHUNK_TILES, grid_ctas=self.num_cu,
             comb_bytes=self.comb_bytes, plan_free=True, total_segments=self.total_segments,
             inv_pipe=inv_pipe, pad_skip=pad_skip, a_skip=True, l2_state=self.l2_state.data_ptr(),
-            l2_bmx=self.l2_bmx,
+            l2_bmx=self.l2_bmx, w2_cm=small[1],
+            **({} if g2 == _G2_DEFAULT else dict(block_m=g2bm, block_n=g2bn, epi_lr=g2lr, half_k=g2hk)),
         )
-        info2 = _gemm2.BUILT[id(g2)]
+        info2 = _gemm2.BUILT[id(g2k)]
         launch = _fused.compile_fused(
-            info1, info2, _fused.kernel_of(self._combine), num_cu=self.num_cu,
+            info1, info2, _fused.kernel_of(self._combine_act if cact else self._combine), num_cu=self.num_cu,
             l2=dict(state=self.l2_state.data_ptr(), words=self.l2_state.numel()), rank=self.rank,
+            end_stamp=bool(self._trace),
+            fx_tag=(f"_fx{kw.get('fx_bits', 0) | (self._fx & 48)}" if (self._fx or no_plan) else "")
+            + (f"_ca{self._comb_act}" if cact else "") + ("_ly2" if lay1 else "")
+            + (f"_ws{small[0]}{small[1]}n{small[2]}" if any(small) else "") + (f"s{small[3]}" if small[3] else "")
+            + (f"_khm{kw['khm']}" if kw.get("khm") else "") + ("_et0" if kw.get("epi_t0") else "") + ("_el" if kw.get("epi_lean") else "")
+            + ("_dma" if kw.get("kpipe") == 2 else "")
+            + (f"_ldf{self._comb_ldf}" if self._comb_ldf else "")
+            + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}"),
         )
         b = self._builds[key] = _Build(launch, kw)
         return b
 
-    def _make_table(self) -> torch.Tensor:
+    def _make_table(self, cact: bool) -> torch.Tensor:
         """GEMM2's and the combine's scalars, the int64 table the kernel reads after its stage1
-        phase (``fused.G2_TAB`` order). Built once: the kernel writes the two per-call entries
-        (``c_out``, ``c_tokens``) from its arguments."""
+        phase (``fused.G2_TAB`` order), one per combine done counter (``cact``). Built once: the
+        kernel writes the two per-call entries (``c_out``, ``c_tokens``) from its arguments."""
         t, lay = self.tables, self.layout
         vals = dict(
             c_m=(t.nvm + 255) // 256 * 256, tile_end=t.expert_tile_end.data_ptr(),
@@ -503,7 +753,8 @@ class MegaMoeOp:
             cdone=self.cdone.data_ptr(), tile_base=self.pair_cfg.data_ptr(),
             cursor=self.parity.data_ptr(), idx_send=self.pf_counters.data_ptr(),
             c_win=self.win.handle, c_inv=self.inv.data_ptr(), c_out=0,
-            c_comb_inp=self.mem.ptr + self.off_comb, c_fin=self.combine_fin.data_ptr(),
+            c_comb_inp=self.mem.ptr + self.off_comb,
+            c_fin=(self.combine_fin_act if cact else self.combine_fin).data_ptr(),
             c_dev_comm=self.dev_comm.ptr, c_nblocks=self.comb_blocks, c_tokens=0,
             stamp=self.stamps.data_ptr(),
         )
@@ -513,7 +764,7 @@ class MegaMoeOp:
 
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
                  expert_weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
-                 stream: torch.cuda.Stream | None = None) -> torch.Tensor:
+                 stream: torch.cuda.Stream | None = None, max_tokens: int | None = None) -> torch.Tensor:
         """``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
         ``[T, topk]`` (global expert ids; ``-1`` = no expert: the slot adds nothing, a token of only
         ``-1`` gets zeros; ids >= ``experts`` are undefined), ``0 <= T <= m_max``, all on the
@@ -527,7 +778,10 @@ class MegaMoeOp:
         overwritten by the next call. ``stream``: where to issue (default: the device's current
         stream). The first call in a range of T compiles a kernel variant: call :meth:`warmup`
         first, at load time and before capturing a CUDA graph. Then any T and ``out`` can be
-        captured."""
+        captured.
+        ``max_tokens``: the largest T any rank passes in this call, the same on every rank
+        (``T <= max_tokens <= m_max``; a rank passing another value hangs the call). The call takes
+        the small path iff the instance has one and ``max_tokens`` (``None``: ``m_max``) <= its capacity."""
         if self.prep is None:
             raise RuntimeError("this MegaMoeOp has been closed")
         if torch.cuda.current_device() != self.device.index:
@@ -538,6 +792,10 @@ class MegaMoeOp:
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
         tokens = self._check_inputs(x, topk_ids, topk_weights)
+        if max_tokens is not None:
+            max_tokens = int(max_tokens)
+            if not tokens <= max_tokens <= self.m_max:
+                raise ValueError(f"max_tokens={max_tokens} must be in [T={tokens}, m_max={self.m_max}]")
         if out is None:
             out_view = self.out[: tokens * self.hidden].view(tokens, self.hidden)
         else:
@@ -546,12 +804,18 @@ class MegaMoeOp:
             if out.device != self.device:
                 raise ValueError(f"out must be on {self.device}, got {out.device}")
             out_view = out
-        b = self._build(self._key(tokens), x, topk_ids, topk_weights, w)
+        if self._small is not None and small_selected(self._small_cap, self.m_max, max_tokens):
+            st = torch.cuda.current_stream(self.device) if stream is None else stream
+            self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st)
+            return out_view
+        key = self._key(tokens)
+        self.prep.no_plan = key[3]  # read by the GEMM1 build / arguments below
+        b = self._build(key, x, topk_ids, topk_weights, w)
         _, args1 = self._gemm1_args(x, topk_ids, topk_weights, w, b.g1_kwargs)
         out_ptr = self.out.data_ptr() if out is None else out.data_ptr()
         args2 = [
             self.tables.out.view(torch.uint8).view(-1), w.w2.view(-1), self.tables.out_scale,
-            w.w2_scale.view(-1), fx.Int64(self.p2p_comb.data_ptr()), fx.Int64(self._tab.data_ptr()),
+            w.w2_scale.view(-1), fx.Int64(self.p2p_comb.data_ptr()), fx.Int64(self._tabs[key[7]].data_ptr()),
         ]
         st = torch.cuda.current_stream(self.device) if stream is None else stream
         _run_compiled(
@@ -568,8 +832,8 @@ class MegaMoeOp:
         return 128 if sbm == 64 and not self._sbm64 else sbm
 
     def warmup(self, *, expert_weights: MegaMoeWeights | None = None) -> None:
-        """Compile every kernel variant a call of this instance can use (up to four, by token
-        count), so that no call compiles while serving or inside a CUDA graph capture. Collective:
+        """Compile every kernel variant a call of this instance can use (by token count, and the
+        small path's buckets), so that no call compiles while serving or inside a CUDA graph capture. Collective:
         it makes one call per variant, with every id ``-1`` (nothing routed), so every rank calls it
         at the same point. Uses ``expert_weights`` or the bound weights."""
         if self.prep is None:
@@ -577,14 +841,20 @@ class MegaMoeOp:
         w = self._weights if expert_weights is None else self._bind(expert_weights)
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
-        first: dict[tuple, int] = {}
-        for tokens in range(1, self.m_max + 1):
-            first.setdefault(self._key(tokens), tokens)
-        for tokens in first.values():
+        calls: list[tuple[int, int | None]] = []  # (tokens, max_tokens)
+        if self._small is not None:
+            hint = min(self._small_cap, self.m_max)
+            calls += [(b, hint) for b in self._small.buckets if b <= hint]
+        if self._small is None or self.m_max > self._small_cap:
+            first: dict[tuple, int] = {}
+            for tokens in range(1, self.m_max + 1):
+                first.setdefault(self._key(tokens), tokens)
+            calls += [(tokens, None) for tokens in first.values()]
+        for tokens, hint in calls:
             x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
             ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
             wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
-            self(x, wts, ids, expert_weights=w)
+            self(x, wts, ids, expert_weights=w, max_tokens=hint)
         torch.cuda.synchronize(self.device)
 
     def stats(self, reset: bool = True) -> dict[str, int]:
@@ -600,6 +870,26 @@ class MegaMoeOp:
         if reset:
             self.pf_counters.zero_()
         return {"p2p_rows": rows, "misplaced_rows": bad}
+
+    def trace_snapshot(self) -> dict:
+        """MM_TRACE=1: this rank's stamps of the last call (100 MHz clock), as host int64 tensors:
+        ``ph`` [num_cu, 8] (gemm1 phase stamps), ``rq`` [G1_RQ_MAX, 2] (ready-queue publications),
+        ``tiles`` [num_cu, G1_T_MAX], ``prep`` [num_cu, PREP_SLOTS] (+ early puts), ``st`` [num_cu, 8]."""
+        n = self.num_cu
+        ph = self.ph_buf.cpu()
+        pr = self.prep.trace_buf.cpu()
+        return dict(
+            ph=ph[: 8 * n].view(n, 8),
+            rq=ph[_gemm1.G1_RQ0 : _gemm1.G1_RQ0 + 2 * _gemm1.G1_RQ_MAX].view(-1, 2),
+            tiles=ph[_gemm1.G1_T0 : _gemm1.G1_T0 + n * _gemm1.G1_T_MAX].view(n, -1),
+            prep=pr[: PREP_SLOTS * n].view(n, PREP_SLOTS),
+            puts=pr[PREP_SLOTS * n : PREP_SLOTS * n + self.world_size],
+            st=self.stamps.cpu().view(n, -1),
+        )
+
+    def trace_zero(self) -> None:
+        for b in (self.ph_buf, self.prep.trace_buf, self.stamps):
+            b.zero_()
 
     # --- checks and lifetime --------------------------------------------------------------------
 
@@ -679,6 +969,9 @@ class MegaMoeOp:
             return
         self._closed = True
         self._builds.clear()
+        if self._small is not None:
+            self._small.close()
+            self._small = None
         if self.prep is not None:
             self.prep.close()
             self.prep = None

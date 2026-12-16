@@ -37,6 +37,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from .act import situ_mul
+from .act import swiglu_mul_batch
 from .act import tanh_via_sigmoid_f32
 from .tensor_shim import buf_copy_load
 from .tensor_shim import buf_copy_store
@@ -741,7 +742,8 @@ class SiluQuantEpilogue:
     # fmt: off
     def __init__(self, *, out_rsrc, out_scale_rsrc, sorted_rsrc, tokens, inter_dim, m_repeat, num_acc_n,
         sort_block_m, tile_n, num_waves, lds_out, evec, swiglu_limit=0.0, always_valid=False,
-        out_tensor=None, out_dtype="fp8", act="silu", situ_beta=1.0, situ_linear_beta=1.0):
+        out_tensor=None, out_dtype="fp8", act="silu", situ_beta=1.0, situ_linear_beta=1.0,
+        swiglu_alpha=1.702):
     # fmt: on
         self._out_rsrc = out_rsrc
         self._out_scale_rsrc = out_scale_rsrc
@@ -758,7 +760,9 @@ class SiluQuantEpilogue:
         self._act = act
         self._situ_beta = float(situ_beta)
         self._situ_linear_beta = float(situ_linear_beta)
-        assert act in ("silu", "situv2"), f"unsupported mega_moe act {act!r}"
+        self._swiglu_alpha = float(swiglu_alpha)
+        assert act in ("silu", "situv2", "swigluoai"), f"unsupported mega_moe act {act!r}"
+        assert act != "swigluoai" or self._swiglu_limit > 0, "swigluoai requires a positive swiglu_limit"
         if act == "situv2":
             assert self._situ_beta > 0.0 and self._situ_linear_beta > 0.0, \
                 "situv2 requires positive beta / linear_beta"
@@ -805,6 +809,14 @@ class SiluQuantEpilogue:
             lbr = fx.Float32(1.0 / self._situ_linear_beta)
             elems = [
                 situ_mul(gv[i], uv[i], b, br, lb, lbr, tanh=tanh_via_sigmoid_f32)
+                for i in range_constexpr(4)
+            ]
+            return Vec.from_elements(elems, fx.Float32)
+        if const_expr(self._act == "swigluoai"):
+            # aiter main's gated_act_f32(act="swigluoai"), per element
+            neg = fx.Float32(-self._swiglu_limit)
+            elems = [
+                swiglu_mul_batch([gv[i]], [uv[i]], neg, self._swiglu_alpha)[0]
                 for i in range_constexpr(4)
             ]
             return Vec.from_elements(elems, fx.Float32)

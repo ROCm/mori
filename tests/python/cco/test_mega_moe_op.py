@@ -25,7 +25,8 @@ captured at a new token count into an ``out`` allocated in the capture and repla
 inputs, back-to-back calls with a late rank and a different token count per rank, every
 route on one rank's experts, ``-1`` ids, a rank with no tokens, the P2P fallback, two
 layers through one instance with ``out=``, the SDMA self-test, and what the constructor
-refuses.
+refuses. MiniMax M3's small path (``small=``, ``max_tokens=``), alone and mixed with the big
+one on an instance; skipped where the op has none.
 """
 
 from __future__ import annotations
@@ -172,6 +173,15 @@ def test_large_calls_with_inv_pipe():
     assert not bad, bad
 
 
+@requires_world
+def test_swigluoai_activation():
+    """MiniMax M3's ``act="swigluoai"`` (alpha 1.702, limit 7) through every case."""
+    recs = _run_cases("--case", "all", "--act", "swigluoai")
+    for key in ("correct", "skew", "routes", "layers", "p2p"):
+        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 4,
     reason="needs 4 GPUs",
@@ -193,6 +203,57 @@ def test_two_ranks():
     for key in ("correct", "skew", "routes", "layers", "p2p", "warmup"):
         bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
         assert not bad, (key, bad)
+
+
+def _small_ran(recs):
+    """Skip unless the launch ran the small path (an op without one, or the path off here)."""
+    skips = [r["skip"] for r in recs["path"] if "skip" in r]
+    if skips:
+        pytest.skip(skips[0])
+    return [r["cap"] for r in recs["path"]]
+
+
+@requires_world
+@pytest.mark.parametrize("coh", ["1", "0"])
+def test_small_path_m3(coh):
+    """MiniMax M3 on an m_max 256 instance (the small path, automatic): every token bucket,
+    graphs at 1, 256 and uneven counts, calls mixing every size class on the ranks (0 included),
+    uneven counts with a late rank, hot / ``-1`` / zipf routes,
+    two layers into an ``out=`` with a NaN tail that must stay NaN, and 200 back-to-back calls
+    of 0-16 tokens with no host sync, against the reference with BF16 expert rows; at the
+    default cache scope and at ``MM_SMALL_COH=0``."""
+    recs = _run_cases("--case", "small", "--net", "m3", env={"MM_SMALL_COH": coh})
+    assert all(c == 256 for c in _small_ran(recs)), recs["path"]
+    for key in ("correct", "uneven", "skew", "routes", "layers", "stress"):
+        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
+
+
+@requires_world
+def test_small_and_big_calls_on_one_instance():
+    """m_max 4096 with ``small=512``: small and big calls back to back on one instance, the
+    path picked by ``max_tokens=``, a late rank, then one graph holding a small and a big call,
+    captured after ``warmup()`` with no earlier call, into ``out`` buffers allocated inside the
+    capture; plus what a call and the constructor refuse."""
+    recs = _run_cases("--case", "mixed", "--net", "m3")
+    assert all(c == 512 for c in _small_ran(recs)), recs["path"]
+    for key in ("mixed", "mixed_graph"):
+        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
+    paths = [c[2] for c in recs["mixed"][0]["checks"]]
+    assert paths == [
+        "small",
+        "big",
+        "small",
+        "big",
+        "small",
+        "small",
+        "small",
+        "small",
+    ], paths
+    for key in ("hint_rejects", "small_reject"):
+        for r in recs[key]:
+            assert all(v.startswith("rejected: ValueError") for v in r.values()), r
 
 
 @requires_world
