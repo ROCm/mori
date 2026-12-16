@@ -1,0 +1,451 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dispatch + MoE + combine &mdash; MORI development (8c1686e0) documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=bd02d82f"></script>
+      <script src="_static/doctools.js?v=9bcbadda"></script>
+      <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="Running the tests and benchmarks" href="fused-tests-and-benchmarks.html" />
+    <link rel="prev" title="All-to-all + GEMM" href="fused-a2a-gemm.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search"  style="background: #C00000" >
+
+          
+          
+          <a href="index.html" class="icon icon-home">
+            MORI
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Install MORI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="quickstart.html">Quickstart</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-EP</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-EP-GUIDE.html">User guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ep_backends.html">Choosing an API and backend</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-EP-BENCHMARK.html">Benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="EPv2_PERF.html">V1 vs V2 inter-node performance</a></li>
+<li class="toctree-l1"><a class="reference internal" href="rdma_bandwidth_utilization.html">RDMA bandwidth in the kernels</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-FUSED</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-ar.html">GEMM + all-reduce</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-rs.html">GEMM + reduce-scatter</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-a2a.html">GEMM + all-to-all</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-gemm-ag.html">GEMM + all-gather</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-ag-gemm.html">All-gather + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-a2a-gemm.html">All-to-all + GEMM</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Dispatch + MoE + combine</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#table-of-contents">Table of Contents</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#quick-reference">Quick Reference</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#what-it-computes">1. What it computes</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#how-it-works">2. How it works</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#requirements">3. Requirements</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#constructor">4. Constructor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#calling-the-operator">5. Calling the operator</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#other-methods">6. Other methods</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#shapes-and-limits">7. Shapes and limits</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#testing">8. Testing</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#further-reading">Further reading</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-SHMEM-GUIDE.html">SHMEM guide</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-CCO</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-CCO-GUIDE.html">CCO guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-device-api.html">Device API for FlyDSL and Triton</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="cco-benchmarks.html">Benchmarks</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-IO</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI-IO-GUIDE.html">IO guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-IO-BENCHMARK.html">Benchmark</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">MORI-UMBP</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="umbp-overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-configuration.html">Configuration and environment variables</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-ualink-fabric.html">UALink fabric</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-simulation.html">Simulation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-calibration.html">Calibration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 sharing across trays</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Tools</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="PROFILER.html">MORI-VIZ kernel profiler</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">API Reference</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="api/communication.html">Communication APIs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/profiler.html">Profiler API</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/umbp.html">UMBP master client</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developer Guides</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="MORI_JIT_ARCHITECTURE.html">JIT compilation framework</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI_JIT_V2_DESIGN.html">JIT v2 (in Chinese)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-SINGLE-NODE-GUIDE.html">UMBP single-node smoke test</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu"  style="background: #C00000" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">MORI</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Dispatch + MoE + combine</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="_sources/fused-mega-moe.md.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="dispatch-moe-combine">
+<h1>Dispatch + MoE + combine<a class="headerlink" href="#dispatch-moe-combine" title="Link to this heading"></a></h1>
+<p><code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code> (<code class="docutils literal notranslate"><span class="pre">mori.ops.mega_moe</span></code>) runs an expert-parallel MoE layer in one
+persistent kernel launch: dispatch, GEMM1 + SwiGLU, GEMM2 and combine. Each
+rank passes its tokens <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">[T,</span> <span class="pre">H]</span></code> and their top-k routing, and gets back
+<code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code> in bf16: for each token, the top-k weighted sum of its experts’
+outputs. The SDMA copy engines move the tokens to the experts’ ranks and the
+expert rows back. GEMM1 starts on rows that have landed, GEMM2 on row tiles
+that GEMM1 has finished, and the return puts leave while GEMM2 still runs.</p>
+<p>Unlike the GEMM + collective operators, this one quantises its own activations
+(a8w4: MX fp8 activations, MX fp4 weights). It takes a token count per call
+that can differ per rank and needs no padding.</p>
+<section id="table-of-contents">
+<h2>Table of Contents<a class="headerlink" href="#table-of-contents" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><a class="reference internal" href="#quick-reference">Quick Reference</a></p></li>
+<li><p><a class="reference internal" href="#what-it-computes">1. What it computes</a></p></li>
+<li><p><a class="reference internal" href="#how-it-works">2. How it works</a></p></li>
+<li><p><a class="reference internal" href="#requirements">3. Requirements</a></p></li>
+<li><p><a class="reference internal" href="#constructor">4. Constructor</a></p></li>
+<li><p><a class="reference internal" href="#calling-the-operator">5. Calling the operator</a></p></li>
+<li><p><a class="reference internal" href="#other-methods">6. Other methods</a></p></li>
+<li><p><a class="reference internal" href="#shapes-and-limits">7. Shapes and limits</a></p></li>
+<li><p><a class="reference internal" href="#testing">8. Testing</a></p></li>
+<li><p><a class="reference internal" href="#further-reading">Further reading</a></p></li>
+</ul>
+</section>
+<section id="quick-reference">
+<h2>Quick Reference<a class="headerlink" href="#quick-reference" title="Link to this heading"></a></h2>
+<p>The snippet assumes the setup in
+<a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html#what-every-operator-has-in-common"><span class="std std-ref">What every operator has in common</span></a>.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">mori.cco</span><span class="w"> </span><span class="kn">import</span> <span class="n">Communicator</span><span class="p">,</span> <span class="n">UniqueId</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">mori.ops.mega_moe</span><span class="w"> </span><span class="kn">import</span> <span class="n">MegaMoeOp</span><span class="p">,</span> <span class="n">preshuffle_weights</span>
+
+<span class="c1"># rank, world and uid (a mori.cco.UniqueId) as in the guide</span>
+<span class="n">vmm</span> <span class="o">=</span> <span class="n">MegaMoeOp</span><span class="o">.</span><span class="n">vmm_bytes_for</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="n">experts</span><span class="o">=</span><span class="mi">384</span><span class="p">,</span> <span class="n">topk</span><span class="o">=</span><span class="mi">6</span><span class="p">,</span> <span class="n">hidden</span><span class="o">=</span><span class="mi">5120</span><span class="p">,</span> <span class="n">m_max</span><span class="o">=</span><span class="mi">2048</span><span class="p">)</span>
+<span class="k">with</span> <span class="n">Communicator</span><span class="o">.</span><span class="n">init</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="n">rank</span><span class="p">,</span> <span class="n">uid</span><span class="p">,</span> <span class="n">per_rank_vmm</span><span class="o">=</span><span class="n">vmm</span><span class="p">)</span> <span class="k">as</span> <span class="n">comm</span><span class="p">:</span>
+    <span class="n">w</span> <span class="o">=</span> <span class="n">preshuffle_weights</span><span class="p">(</span><span class="n">w1_fp4</span><span class="p">,</span> <span class="n">w1_scale</span><span class="p">,</span> <span class="n">w2_fp4</span><span class="p">,</span> <span class="n">w2_scale</span><span class="p">)</span>  <span class="c1"># this rank's experts, MegaMoeWeights</span>
+    <span class="k">with</span> <span class="n">MegaMoeOp</span><span class="p">(</span><span class="n">comm</span><span class="p">,</span> <span class="n">experts</span><span class="o">=</span><span class="mi">384</span><span class="p">,</span> <span class="n">topk</span><span class="o">=</span><span class="mi">6</span><span class="p">,</span> <span class="n">hidden</span><span class="o">=</span><span class="mi">5120</span><span class="p">,</span> <span class="n">inter</span><span class="o">=</span><span class="mi">2304</span><span class="p">,</span> <span class="n">m_max</span><span class="o">=</span><span class="mi">2048</span><span class="p">,</span>
+                   <span class="n">swiglu_limit</span><span class="o">=</span><span class="mf">10.0</span><span class="p">)</span> <span class="k">as</span> <span class="n">op</span><span class="p">:</span>
+        <span class="n">op</span><span class="o">.</span><span class="n">self_test</span><span class="p">()</span>                       <span class="c1"># collective; raises if no bytes move</span>
+        <span class="n">op</span><span class="o">.</span><span class="n">warmup</span><span class="p">(</span><span class="n">expert_weights</span><span class="o">=</span><span class="n">w</span><span class="p">)</span>          <span class="c1"># collective; compiles every kernel variant</span>
+        <span class="n">out</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">topk_weights</span><span class="p">,</span> <span class="n">topk_ids</span><span class="p">,</span> <span class="n">expert_weights</span><span class="o">=</span><span class="n">w</span><span class="p">)</span>  <span class="c1"># [T, 5120] bf16, 0 &lt;= T &lt;= 2048</span>
+</pre></div>
+</div>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>What</p></th>
+<th class="head"><p>Import</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>the operator</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">from</span> <span class="pre">mori.ops.mega_moe</span> <span class="pre">import</span> <span class="pre">MegaMoeOp</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p>the weight layout</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">from</span> <span class="pre">mori.ops.mega_moe</span> <span class="pre">import</span> <span class="pre">MegaMoeWeights,</span> <span class="pre">preshuffle_weights</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="what-it-computes">
+<h2>1. What it computes<a class="headerlink" href="#what-it-computes" title="Link to this heading"></a></h2>
+<p>For each token <code class="docutils literal notranslate"><span class="pre">t</span></code> of this rank:</p>
+<div class="highlight-none notranslate"><div class="highlight"><pre><span></span>out[t] = sum_k  w[t, k] * W2[e] @ SwiGLU(W1[e] @ x[t]),   e = topk_ids[t, k]
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">W1[e]</span></code> is <code class="docutils literal notranslate"><span class="pre">[2*I,</span> <span class="pre">H]</span></code> with rows <code class="docutils literal notranslate"><span class="pre">[gate</span> <span class="pre">|</span> <span class="pre">up]</span></code>. <code class="docutils literal notranslate"><span class="pre">W2[e]</span></code> is <code class="docutils literal notranslate"><span class="pre">[H,</span> <span class="pre">I]</span></code>.
+<code class="docutils literal notranslate"><span class="pre">SwiGLU(g,</span> <span class="pre">u)</span> <span class="pre">=</span> <span class="pre">silu(g)</span> <span class="pre">*</span> <span class="pre">u</span></code>. With <code class="docutils literal notranslate"><span class="pre">swiglu_limit</span> <span class="pre">=</span> <span class="pre">L</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>, it is
+<code class="docutils literal notranslate"><span class="pre">silu(min(g,</span> <span class="pre">L))</span> <span class="pre">*</span> <span class="pre">clamp(u,</span> <span class="pre">-L,</span> <span class="pre">L)</span></code>, as in DeepSeek-V4.</p>
+<p>The layer rounds in three places, all 1x32 MX fp8 (e4m3, e8m0 scales):</p>
+<ul class="simple">
+<li><p>the input token, before dispatch;</p></li>
+<li><p>the SwiGLU output;</p></li>
+<li><p>each expert’s weighted output, before the return.</p></li>
+</ul>
+<p>The combine sums in fp32 and writes bf16. For finite inputs the result is bit
+for bit that of aiter’s <code class="docutils literal notranslate"><span class="pre">MegaMoEV2</span></code> with <code class="docutils literal notranslate"><span class="pre">quant=&quot;a8w4&quot;</span></code> and the fp8 return.</p>
+</section>
+<section id="how-it-works">
+<h2>2. How it works<a class="headerlink" href="#how-it-works" title="Link to this heading"></a></h2>
+<p>One grid runs every phase: one 512-thread workgroup per CU, with workgroup 0 as
+the comm workgroup.</p>
+<ol class="arabic simple">
+<li><p>Every workgroup counts and places its tokens per destination rank, then
+quantises them into a send buffer grouped by destination. A token goes to
+a rank once, whatever the number of its experts there.</p></li>
+<li><p>Workgroup 0 puts each destination’s run with SDMA, in 256-row chunks, each
+with a remote signal. The first chunks leave before GEMM1.</p></li>
+<li><p>Each receiver lays out the landed rows expert-major from the counts the
+senders published. GEMM1 takes M tiles in the order their rows landed.</p></li>
+<li><p>When a workgroup has no GEMM1 tiles left, it starts GEMM2 items. An item
+waits only for its own row tile. GEMM2 writes weighted, fp8-quantised rows
+to a send buffer, and workgroup 0 puts them back to the token owners.</p></li>
+<li><p>After one grid barrier, the combine sums each token’s rows.</p></li>
+</ol>
+<p>The <a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/mega_moe/README.md">README</a>
+has more detail and the measurements.</p>
+</section>
+<section id="requirements">
+<h2>3. Requirements<a class="headerlink" href="#requirements" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>gfx950 (MI355X), FlyDSL, and SDMA, as for every
+<a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html#what-every-operator-has-in-common"><span class="std std-ref">fused operator</span></a>.
+The constructor refuses a communicator with no SDMA queues.</p></li>
+<li><p>2 to 8 ranks in one node (one LSA domain).</p></li>
+<li><p>The op does not need aiter.</p></li>
+</ul>
+</section>
+<section id="constructor">
+<h2>4. Constructor<a class="headerlink" href="#constructor" title="Link to this heading"></a></h2>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">MegaMoeOp</span><span class="p">(</span><span class="n">comm</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">experts</span><span class="p">,</span> <span class="n">topk</span><span class="p">,</span> <span class="n">hidden</span><span class="p">,</span> <span class="n">inter</span><span class="p">,</span> <span class="n">m_max</span><span class="p">,</span>
+          <span class="n">expert_weights</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">swiglu_limit</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">send_slack</span><span class="o">=</span><span class="mf">4.0</span><span class="p">)</span>
+</pre></div>
+</div>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Argument</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">experts</span></code>, <code class="docutils literal notranslate"><span class="pre">topk</span></code></p></td>
+<td><p>global expert count (a multiple of the world size, at most 64 per rank) and top-k (1 to 16)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">hidden</span></code>, <code class="docutils literal notranslate"><span class="pre">inter</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">H</span></code> and <code class="docutils literal notranslate"><span class="pre">I</span></code>, multiples of 256</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code></p></td>
+<td><p>the largest token count per rank and call, a power of two up to 32768</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">expert_weights</span></code></p></td>
+<td><p>this rank’s experts (global ids <code class="docutils literal notranslate"><span class="pre">rank*E/P</span> <span class="pre">...</span></code>) as a <code class="docutils literal notranslate"><span class="pre">MegaMoeWeights</span></code>; <code class="docutils literal notranslate"><span class="pre">None</span></code>: every call passes <code class="docutils literal notranslate"><span class="pre">expert_weights=</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">swiglu_limit</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">None</span></code>: plain SwiGLU; <code class="docutils literal notranslate"><span class="pre">L</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>: the clamped form above. Compiled into the kernels, so it belongs to the instance</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">send_slack</span></code></p></td>
+<td><p>the return send buffer holds this many times <code class="docutils literal notranslate"><span class="pre">m_max</span> <span class="pre">*</span> <span class="pre">topk</span></code> rows; rows past it take a slower CU-store path</p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">preshuffle_weights(w1,</span> <span class="pre">w1_scale,</span> <span class="pre">w2,</span> <span class="pre">w2_scale)</span></code> takes <code class="docutils literal notranslate"><span class="pre">w1</span> <span class="pre">[E/P,</span> <span class="pre">2*I,</span> <span class="pre">H/2]</span></code>
+and <code class="docutils literal notranslate"><span class="pre">w2</span> <span class="pre">[E/P,</span> <span class="pre">H,</span> <span class="pre">I/2]</span></code> in MX fp4 (two values per byte, lower K in the low
+nibble) and their e8m0 scales <code class="docutils literal notranslate"><span class="pre">[E/P</span> <span class="pre">*</span> <span class="pre">rows,</span> <span class="pre">K/32]</span></code>. It returns a
+<code class="docutils literal notranslate"><span class="pre">MegaMoeWeights</span></code> in the layout the GEMMs read, which is the same as aiter’s
+<code class="docutils literal notranslate"><span class="pre">shuffle_weight_a16w4</span></code> / <code class="docutils literal notranslate"><span class="pre">shuffle_scale_a16w4</span></code> at aiter <code class="docutils literal notranslate"><span class="pre">bc55ab2cc</span></code>. Wrap
+weights already shuffled for aiter with
+<code class="docutils literal notranslate"><span class="pre">MegaMoeWeights.from_aiter(w1,</span> <span class="pre">w1_scale,</span> <span class="pre">w2,</span> <span class="pre">w2_scale)</span></code>, which checks the
+shapes. The op accepts weights only in this type.</p>
+<p>Ids are physical expert slots: rank <code class="docutils literal notranslate"><span class="pre">r</span></code> owns experts <code class="docutils literal notranslate"><span class="pre">[r*E/P,</span> <span class="pre">(r+1)*E/P)</span></code>, and
+its <code class="docutils literal notranslate"><span class="pre">MegaMoeWeights</span></code> hold exactly those, in order. With EPLB or redundant
+experts, the caller maps logical ids to physical slots before the call, and
+<code class="docutils literal notranslate"><span class="pre">experts</span></code> is the physical count.</p>
+<p><code class="docutils literal notranslate"><span class="pre">MegaMoeOp.vmm_bytes_for(world,</span> <span class="pre">*,</span> <span class="pre">experts,</span> <span class="pre">topk,</span> <span class="pre">hidden,</span> <span class="pre">m_max)</span></code> gives the
+<code class="docutils literal notranslate"><span class="pre">per_rank_vmm</span></code> one instance needs: its two windows
+(<code class="docutils literal notranslate"><span class="pre">window_bytes_for(...)</span></code>) plus its two device communicators’ resources. Add
+the needs of every other operator on the communicator. Example: flash
+(<code class="docutils literal notranslate"><span class="pre">hidden=5120</span></code>, top-6) at <code class="docutils literal notranslate"><span class="pre">m_max=2048</span></code> on 8 ranks has 539 MiB of windows.</p>
+<p>The op creates two device communicators that ask for one SDMA queue per peer.
+A communicator’s queue count is fixed by the first device communicator that
+asks for queues, so create an operator that needs more queues on the same
+communicator before this one.</p>
+</section>
+<section id="calling-the-operator">
+<h2>5. Calling the operator<a class="headerlink" href="#calling-the-operator" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">op(x,</span> <span class="pre">topk_weights,</span> <span class="pre">topk_ids,</span> <span class="pre">*,</span> <span class="pre">expert_weights=None,</span> <span class="pre">out=None,</span> <span class="pre">stream=None)</span></code>: <code class="docutils literal notranslate"><span class="pre">x</span></code> is
+bf16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code>, <code class="docutils literal notranslate"><span class="pre">topk_weights</span></code> is fp32 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">topk]</span></code> and <code class="docutils literal notranslate"><span class="pre">topk_ids</span></code> is int32
+<code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">topk]</span></code> (global expert ids), <code class="docutils literal notranslate"><span class="pre">0</span> <span class="pre">&lt;=</span> <span class="pre">T</span> <span class="pre">&lt;=</span> <span class="pre">m_max</span></code>, all contiguous and on the
+op’s device, which must be the current device. This is the argument order of
+aiter’s <code class="docutils literal notranslate"><span class="pre">MegaMoEV2.forward</span></code>. The result is bf16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code>.</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">expert_weights</span></code>: this call’s layer, instead of the bound one. One instance
+can serve every MoE layer of a shape. Every rank passes the same layer’s
+weights in a given call; a mismatch is not detected and gives wrong output.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">out</span></code>: a caller-owned bf16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code> to write. Without it the result aliases
+the operator’s buffer, and the next call overwrites it.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">stream</span></code>: where to issue; default: the current stream.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">topk_ids</span> <span class="pre">==</span> <span class="pre">-1</span></code> is no expert: the slot adds nothing, and a token of only
+<code class="docutils literal notranslate"><span class="pre">-1</span></code> gets zeros. Ids <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">experts</span></code> are undefined. There is no
+<code class="docutils literal notranslate"><span class="pre">routed_scaling_factor</span></code>: fold it into <code class="docutils literal notranslate"><span class="pre">topk_weights</span></code>.</p></li>
+<li><p>Every rank calls the op the same number of times, in the same order. A rank
+with no tokens calls with <code class="docutils literal notranslate"><span class="pre">T</span> <span class="pre">=</span> <span class="pre">0</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">T</span></code> may differ per rank and between calls. This differs from the other
+fused operators.</p></li>
+<li><p>Calls must not overlap: not two calls of one instance, and not calls of two
+instances on different streams (each call is a persistent grid that waits
+for the peers’ grids).</p></li>
+<li><p>A failure is fatal for the communicator. The kernel waits for its peers
+without a time limit: if one rank raises before its launch (a refused input,
+an OOM) or dies, the other ranks wait in the kernel for good, and nothing
+recovers the communicator. There is no peer-wait timeout yet.</p></li>
+<li><p>The first call in a token range compiles a kernel variant (about 10 s): up
+to 1024, 1025 to 2048, 2049 to 4096 and above 4096 tokens. Call <code class="docutils literal notranslate"><span class="pre">warmup()</span></code>
+at load time. After it, any token count and any <code class="docutils literal notranslate"><span class="pre">out</span></code> buffer can be
+captured in a CUDA graph with no earlier call.</p></li>
+</ul>
+</section>
+<section id="other-methods">
+<h2>6. Other methods<a class="headerlink" href="#other-methods" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">self_test()</span></code>: a collective that puts 64 bytes to every peer with SDMA and
+raises if they do not arrive.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">warmup(*,</span> <span class="pre">expert_weights=None)</span></code>: a collective that compiles every kernel
+variant <code class="docutils literal notranslate"><span class="pre">m_max</span></code> can reach, with one call per variant that routes nothing
+(every id <code class="docutils literal notranslate"><span class="pre">-1</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">stats(reset=True)</span></code>: counters since the last reset, over every layer the
+instance served; waits for the device. <code class="docutils literal notranslate"><span class="pre">p2p_rows</span></code>: expert rows that went
+past the return send buffer and took the CU-store path (nothing is lost).
+<code class="docutils literal notranslate"><span class="pre">misplaced_rows</span></code>: 0 unless the layout has a bug.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">close()</span></code> and <code class="docutils literal notranslate"><span class="pre">with</span></code>: these release the windows. Synchronise first. The two
+device communicators belong to the communicator and are released with it;
+creating and closing instances on one communicator does not leak them.</p></li>
+</ul>
+</section>
+<section id="shapes-and-limits">
+<h2>7. Shapes and limits<a class="headerlink" href="#shapes-and-limits" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code> is limited by GEMM1’s LDS tile table, so the constructor raises
+<code class="docutils literal notranslate"><span class="pre">ValueError</span></code> above the limit. For top-6 the limit is 8192 for flash and
+16384 for v4_pro.</p></li>
+<li><p>With a large <code class="docutils literal notranslate"><span class="pre">m_max</span></code>, small calls cost more. Some per-call work scales with
+the capacity, and when 64-row tiles of the capacity do not fit the table,
+small calls use 128-row tiles. flash at 1 token per rank: 0.178 ms at
+<code class="docutils literal notranslate"><span class="pre">m_max=1024</span></code> and 0.226 ms at <code class="docutils literal notranslate"><span class="pre">m_max=8192</span></code>.</p></li>
+<li><p>The return is always fp8. aiter returns bf16 below a capacity of 1024
+tokens per rank, so its default output differs there by the fp8 rounding.</p></li>
+<li><p>The shared expert is not in the launch.</p></li>
+</ul>
+</section>
+<section id="testing">
+<h2>8. Testing<a class="headerlink" href="#testing" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">MORI_ENABLE_SDMA</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="nv">MORI_SOCKET_IFNAME</span><span class="o">=</span>lo
+pytest<span class="w"> </span>tests/python/cco/test_mega_moe_op.py
+</pre></div>
+</div>
+<p>The test runs 8 ranks against a torch reference that emulates the three
+rounding points. It checks:</p>
+<ul class="simple">
+<li><p>several token counts on one instance, up to 8192 (<code class="docutils literal notranslate"><span class="pre">inv_pipe</span></code>);</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">warmup()</span></code>, then a graph captured at a token count never called before,
+into an <code class="docutils literal notranslate"><span class="pre">out</span></code> allocated inside the capture, replayed with fresh inputs;</p></li>
+<li><p>back-to-back calls with a late rank and a different token count per rank;</p></li>
+<li><p>every route on one rank’s experts (hot rank), <code class="docutils literal notranslate"><span class="pre">-1</span></code> ids, and a rank with no
+tokens;</p></li>
+<li><p>rows that take the P2P fallback (a small <code class="docutils literal notranslate"><span class="pre">send_slack</span></code>);</p></li>
+<li><p>two layers through one instance (<code class="docutils literal notranslate"><span class="pre">expert_weights=</span></code> per call) and <code class="docutils literal notranslate"><span class="pre">out=</span></code>;</p></li>
+<li><p>2 ranks;</p></li>
+<li><p>the self-test;</p></li>
+<li><p>what the constructor refuses.</p></li>
+</ul>
+</section>
+<section id="further-reading">
+<h2>Further reading<a class="headerlink" href="#further-reading" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html#what-every-operator-has-in-common"><span class="std std-ref">What every operator has in common</span></a></p></li>
+<li><p>The operator’s <a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/mega_moe/README.md">README</a>:
+design, measurements, changes from the harness example, validation.</p></li>
+<li><p><a class="reference internal" href="cco-device-api.html"><span class="std std-doc">CCO device API</span></a> for the SDMA puts and signals.</p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="fused-a2a-gemm.html" class="btn btn-neutral float-left" title="All-to-all + GEMM" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="fused-tests-and-benchmarks.html" class="btn btn-neutral float-right" title="Running the tests and benchmarks" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, AMD.
+      <span class="lastupdated">Last updated on 2026-12-16.
+      </span></p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

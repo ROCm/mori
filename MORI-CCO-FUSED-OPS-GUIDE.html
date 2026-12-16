@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (e2e58a47) documentation</title>
+  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (8c1686e0) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=8bf9ff1c"></script>
+      <script src="_static/documentation_options.js?v=bd02d82f"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -69,6 +69,7 @@
 <li class="toctree-l1"><a class="reference internal" href="fused-gemm-ag.html">GEMM + all-gather</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-ag-gemm.html">All-gather + GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-a2a-gemm.html">All-to-all + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-mega-moe.html">Dispatch + MoE + combine</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
@@ -145,8 +146,8 @@
              
   <section id="mori-fused-fused-gemm-collective-operators">
 <h1>MORI-FUSED: Fused GEMM + Collective Operators<a class="headerlink" href="#mori-fused-fused-gemm-collective-operators" title="Link to this heading"></a></h1>
-<p>MORI fuses six collective patterns with the GEMM next to them, in one node,
-over the SDMA copy engines. Each one is a Python operator built on
+<p>MORI fuses six collective patterns with the GEMM next to them, and one MoE
+layer with its dispatch and combine, in one node, over the SDMA copy engines. Each one is a Python operator built on
 <a class="reference internal" href="MORI-CCO-GUIDE.html"><span class="std std-doc">CCO</span></a> and the FlyDSL 8-wave GEMM. The operator overlaps the
 transfer with the GEMM instead of running it before or after.</p>
 <table class="docutils align-default">
@@ -202,13 +203,20 @@ transfer with the GEMM instead of running it before or after.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">[P*M,</span> <span class="pre">K/P]</span></code> (all tokens, its heads), the same <code class="docutils literal notranslate"><span class="pre">B</span> <span class="pre">[N,</span> <span class="pre">K]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[M,</span> <span class="pre">N]</span></code>, its tokens over all of K</p></td>
 </tr>
+<tr class="row-even"><td><p>dispatch + MoE + combine</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">mori.ops.mega_moe</span></code></p></td>
+<td><p>EP MoE layer (a8w4)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">[M,</span> <span class="pre">H]</span></code>, top-k ids and weights, its experts’ MX fp4 weights</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">[M,</span> <span class="pre">H]</span></code>, the top-k weighted sum of its tokens’ experts</p></td>
+</tr>
 </tbody>
 </table>
 <p><code class="docutils literal notranslate"><span class="pre">P</span></code> is the number of ranks and <code class="docutils literal notranslate"><span class="pre">M</span></code> is rows per rank. Every operator except
-<code class="docutils literal notranslate"><span class="pre">GemmAllReduceOp</span></code> and <code class="docutils literal notranslate"><span class="pre">GemmReduceScatterOp</span></code> also has a <code class="docutils literal notranslate"><span class="pre">mode=&quot;split&quot;</span></code> (GEMM and
+<code class="docutils literal notranslate"><span class="pre">GemmAllReduceOp</span></code>, <code class="docutils literal notranslate"><span class="pre">GemmReduceScatterOp</span></code> and <code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code> also has a <code class="docutils literal notranslate"><span class="pre">mode=&quot;split&quot;</span></code> (GEMM and
 transfer run back to back over the same window) as a baseline and a fallback.
 All measurements are on <strong>MI355X (gfx950)</strong>.</p>
-<p>This page covers what the six have in common and the headline numbers. Each
+<p>This page covers what the seven have in common and the headline numbers. Each
 operator has its own page in this section, with how to call it and its
 measurements; its README, next to its code, has the full design, every
 measurement table and the negative results.</p>
@@ -223,6 +231,7 @@ measurement table and the negative results.</p>
 <li><p><a class="reference internal" href="fused-gemm-ag.html"><span class="std std-doc">GEMM + all-gather</span></a></p></li>
 <li><p><a class="reference internal" href="fused-ag-gemm.html"><span class="std std-doc">All-gather + GEMM</span></a></p></li>
 <li><p><a class="reference internal" href="fused-a2a-gemm.html"><span class="std std-doc">All-to-all + GEMM</span></a></p></li>
+<li><p><a class="reference internal" href="fused-mega-moe.html"><span class="std std-doc">Dispatch + MoE + combine</span></a></p></li>
 <li><p><a class="reference internal" href="fused-tests-and-benchmarks.html"><span class="std std-doc">Running the tests and benchmarks</span></a></p></li>
 </ul>
 </section>
@@ -296,8 +305,9 @@ do not average them. Times in µs; negative is faster.</p>
 </tbody>
 </table>
 <p>The <code class="docutils literal notranslate"><span class="pre">GemmAllReduceOp</span></code> baseline is the model as it ships (GEMM, then an NCCL
-all-reduce, measured in SGLang). The other rows’ baselines are <code class="docutils literal notranslate"><span class="pre">split-rccl</span></code>,
-measured in the same process as the fused path.</p>
+all-reduce, measured in SGLang). The
+other rows’ baselines are <code class="docutils literal notranslate"><span class="pre">split-rccl</span></code>. Every baseline except <code class="docutils literal notranslate"><span class="pre">GemmAllReduceOp</span></code>’s
+is measured in the same process as the fused path.</p>
 <p><strong>The gain depends on M.</strong> Fusion hides the transfer behind GEMM work that is
 still to come, so it needs a GEMM long enough to hide behind. The operators
 handle short GEMMs in different ways:</p>
@@ -343,7 +353,7 @@ largest per-rank M the deployment will see:</p>
 <span class="n">uid</span> <span class="o">=</span> <span class="p">[</span><span class="nb">bytes</span><span class="p">(</span><span class="n">Communicator</span><span class="o">.</span><span class="n">get_unique_id</span><span class="p">())</span> <span class="k">if</span> <span class="n">rank</span> <span class="o">==</span> <span class="mi">0</span> <span class="k">else</span> <span class="kc">None</span><span class="p">]</span>
 <span class="n">dist</span><span class="o">.</span><span class="n">broadcast_object_list</span><span class="p">(</span><span class="n">uid</span><span class="p">,</span> <span class="n">src</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
 
-<span class="n">vmm</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">Op</span><span class="o">.</span><span class="n">window_bytes_for</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="o">...</span><span class="p">)</span> <span class="o">+</span> <span class="p">(</span><span class="mi">256</span> <span class="o">&lt;&lt;</span> <span class="mi">20</span><span class="p">)</span>   <span class="c1"># Op: any of the six operators</span>
+<span class="n">vmm</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">Op</span><span class="o">.</span><span class="n">window_bytes_for</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="o">...</span><span class="p">)</span> <span class="o">+</span> <span class="p">(</span><span class="mi">256</span> <span class="o">&lt;&lt;</span> <span class="mi">20</span><span class="p">)</span>   <span class="c1"># Op: any of the seven operators</span>
 <span class="k">with</span> <span class="n">Communicator</span><span class="o">.</span><span class="n">init</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="n">rank</span><span class="p">,</span> <span class="n">UniqueId</span><span class="o">.</span><span class="n">from_bytes</span><span class="p">(</span><span class="n">uid</span><span class="p">[</span><span class="mi">0</span><span class="p">]),</span> <span class="n">per_rank_vmm</span><span class="o">=</span><span class="n">vmm</span><span class="p">)</span> <span class="k">as</span> <span class="n">comm</span><span class="p">:</span>
     <span class="k">with</span> <span class="n">Op</span><span class="p">(</span><span class="n">comm</span><span class="p">,</span> <span class="o">...</span><span class="p">,</span> <span class="n">m_max</span><span class="o">=</span><span class="n">M_MAX</span><span class="p">)</span> <span class="k">as</span> <span class="n">op</span><span class="p">:</span>
         <span class="n">op</span><span class="o">.</span><span class="n">self_test</span><span class="p">()</span>
@@ -372,13 +382,17 @@ largest per-rank M the deployment will see:</p>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">AgGemmOp</span></code>, <code class="docutils literal notranslate"><span class="pre">A2aGemmOp</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">(world,</span> <span class="pre">k=,</span> <span class="pre">m_max=)</span></code></p></td>
 </tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">(world,</span> <span class="pre">experts=,</span> <span class="pre">topk=,</span> <span class="pre">hidden=,</span> <span class="pre">m_max=,</span> <span class="pre">send_slack=)</span></code>; <code class="docutils literal notranslate"><span class="pre">vmm_bytes_for(...)</span></code> gives the whole <code class="docutils literal notranslate"><span class="pre">per_rank_vmm</span></code></p></td>
+</tr>
 </tbody>
 </table>
 <p><strong>Padding.</strong> M has to be a multiple of a tile granule, and the same on every
 rank. <code class="docutils literal notranslate"><span class="pre">op.padded_m(m)</span></code> gives the padded count. <code class="docutils literal notranslate"><span class="pre">op.pad_rows(x,</span> <span class="pre">m_pad)</span></code>
 zero-extends into a reused buffer, where the operator has it. Pad <em>before</em>
 quantising, so the scales are built over the padded rows. Padded rows come
-back as zero rows; slice them off.</p>
+back as zero rows; slice them off. <code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code> is the exception: it takes any
+token count up to <code class="docutils literal notranslate"><span class="pre">m_max</span></code>, and the count may differ per rank.</p>
 <p><strong>The result aliases the operator’s buffer</strong> and the next call overwrites it.
 Whatever reads it must be ordered before this rank’s next call: on the same
 stream, or behind an event the next call’s stream waits on. Clone it to keep
@@ -387,9 +401,11 @@ operators carry a receive-reuse credit or a closing barrier, so a rank that is
 a call ahead cannot overwrite rows a slower rank is still reading. That
 guarantee rests on this ordering rule.</p>
 <p><strong>Collective contract.</strong> Every rank constructs the operator and calls it the
-same number of times, with the same M, in the same order. Work is issued on
+same number of times, with the same M, in the same order (<code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code>: the M
+may differ per rank). Work is issued on
 the current stream. One instance serves any M up to <code class="docutils literal notranslate"><span class="pre">m_max</span></code>, in any order,
-and compiles each M once. Warm every M before capturing a CUDA graph. Calls
+and compiles each M once. Warm every M before capturing a CUDA graph
+(<code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code>: call <code class="docutils literal notranslate"><span class="pre">warmup()</span></code> once; then any M can be captured). Calls
 replay from a graph like fresh launches.</p>
 <p><strong>Cleanup.</strong> <code class="docutils literal notranslate"><span class="pre">close()</span></code>, or leaving the <code class="docutils literal notranslate"><span class="pre">with</span></code> block, releases the window.
 Synchronise first if a call may still be in flight. The communicator holds a

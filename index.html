@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI Documentation &mdash; MORI development (e2e58a47) documentation</title>
+  <title>MORI Documentation &mdash; MORI development (8c1686e0) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=8bf9ff1c"></script>
+      <script src="_static/documentation_options.js?v=bd02d82f"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -63,6 +63,7 @@
 <li class="toctree-l1"><a class="reference internal" href="fused-gemm-ag.html">GEMM + all-gather</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-ag-gemm.html">All-gather + GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-a2a-gemm.html">All-to-all + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-mega-moe.html">Dispatch + MoE + combine</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
@@ -182,7 +183,7 @@
 <td><p><a class="reference internal" href="MORI-EP-GUIDE.html"><span class="doc">MORI-EP User Guide</span></a> (EPv1 on MORI-SHMEM, EPv2 on MORI-CCO, and how to choose), then <a class="reference internal" href="ep_backends.html"><span class="doc">Choosing an EP API and backend</span></a></p></td>
 </tr>
 <tr class="row-odd"><td><p><strong>MORI-FUSED</strong></p></td>
-<td><p>GEMMs fused with the all-reduce, reduce-scatter, all-to-all or all-gather next to them, overlapping the transfer with the GEMM over the SDMA copy engines; built on MORI-CCO</p></td>
+<td><p>GEMMs fused with the all-reduce, reduce-scatter, all-to-all or all-gather next to them, and an EP MoE layer with its dispatch and combine in one launch, overlapping the transfer with the GEMM over the SDMA copy engines; built on MORI-CCO</p></td>
 <td><p><a class="reference internal" href="MORI-CCO-FUSED-OPS-GUIDE.html"><span class="doc">MORI-FUSED: Fused GEMM + Collective Operators</span></a></p></td>
 </tr>
 <tr class="row-even"><td><p><strong>MORI-SHMEM</strong></p></td>
