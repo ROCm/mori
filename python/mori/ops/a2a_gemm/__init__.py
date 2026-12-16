@@ -20,8 +20,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
-# All-to-all fused into the fp8 GEMM that consumes it: Ulysses' head-to-token
-# exchange straight into the o-projection. See kernels.py.
+# All-to-all fused into the fp8 or bf16 GEMM that consumes it: Ulysses'
+# head-to-token exchange straight into the o-projection. See kernels.py and
+# kernels_bf16.py.
 #
 # `layout` is pure arithmetic and stays eagerly importable; the kernels need
 # FlyDSL and resolve on first access, as in mori.ops.gemm_ar.
@@ -31,8 +32,12 @@ from .layout import BLOCK_K, MAX_CHUNKS, MAX_WORLD, A2aGemmConfig
 
 _LAZY = {
     "compile_a2a_gemm": "kernels",
+    "compile_bf16_a2a_gemm": "kernels_bf16",
     "build_phases": "kernels",
     "A2aGemmOp": "op",
+    "BF16_CHUNKS": "op",
+    "BF16_WAIT": "op",
+    "bf16_bands": "op",
     "default_chunks": "op",
     "default_wait": "op",
 }
@@ -40,11 +45,15 @@ _LAZY = {
 __all__ = [
     "A2aGemmConfig",
     "A2aGemmOp",
+    "BF16_CHUNKS",
+    "BF16_WAIT",
     "BLOCK_K",
     "MAX_CHUNKS",
     "MAX_WORLD",
+    "bf16_bands",
     "build_phases",
     "compile_a2a_gemm",
+    "compile_bf16_a2a_gemm",
     "default_chunks",
     "default_wait",
 ]

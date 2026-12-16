@@ -14,6 +14,9 @@ pytest tests/python/cco/test_a2a_gemm.py tests/python/cco/test_a2a_gemm_op.py
 pytest tests/python/cco/test_mega_moe_op.py
 ```
 
+The Triton GEMMs (`--gemm-impl triton`) run through the benchmarks, on 8 GPUs, in
+`tests/python/cco/test_triton_fused.py`.
+
 `GemmAllReduceDecodeOp` has one test file, `tests/python/cco/test_gemm_ar_decode.py`:
 its 4-rank cases check the all-reduce without aiter and the whole op with it. Its
 benchmark, `benchmark/cco/gemm_ar_decode/bench_gemm_ar_decode.py`, times the op against

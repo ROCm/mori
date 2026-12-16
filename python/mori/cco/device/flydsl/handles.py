@@ -1049,6 +1049,12 @@ class Sdma:
         """Wait on a single (peer, queueId) queue only."""
         raw.cco_sdma_quiet_queue(self.dev_comm, peer, qid)
 
+    def kick_queue(self, peer, qid):
+        """Ring the (peer, queueId) queue's last doorbell again, in case it was
+        lost, as ``quiet_queue`` does for a queue that stops draining. Posts
+        nothing and does not wait; safe while other waves post to the queue."""
+        raw.cco_sdma_kick_queue(self.dev_comm, peer, qid)
+
     def wait_signal(self, src_lsa_rank, qid, expected):
         """Spin until signal_slot(src_lsa_rank, qid) reaches ``expected`` (a
         running total the caller keeps; the counter is never reset)."""

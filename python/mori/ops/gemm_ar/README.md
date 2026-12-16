@@ -45,6 +45,7 @@ summary of what they say opens [Measured results](#measured-results).
     - [The fp8 wire's knobs](#the-fp8-wires-knobs)
     - [The GEMM on its own, benchmarked](#the-gemm-on-its-own-benchmarked)
 - [Measured results](#measured-results)
+  - [Pipelined reduce and gather (2026-11-26)](#pipelined-reduce-and-gather-2026-11-26)
   - [Follow-up experiments (2026-09-30)](#follow-up-experiments-2026-09-30)
   - [Target operator update (2026-09-29)](#target-operator-update-2026-09-29)
   - [The mxfp8 GEMM, on its own](#the-mxfp8-gemm-on-its-own)
@@ -587,6 +588,90 @@ is about 12% of the profile, and the two SGLang-side results stack without
 adding -- they split that layer by M rather than both working on it. One
 `both`-enabled server out of nine hit an illegal memory access under sustained
 load and has not reproduced; what has been ruled out is in that section.
+
+### Pipelined reduce and gather (2026-11-26)
+
+`pipe_groups=N` is opt-in and off by default. It runs the all-reduce's second half
+behind the scatter, without the phases in between:
+- **In the GEMM.** The epilogue posts every destination's chunks in chunk order. The last
+  chunk of each of `N` groups carries a remote signal.
+- **In one kernel after the GEMM** (`reduce_pipe`), for each group:
+  1. wait for every peer's signal. The drain kernel is what re-rings a queue whose last
+     doorbell was lost, so this wait does it instead: once the signals have stood still
+     for 1 ms, block 0 rings this rank's own queues again, one peer's queue per kick;
+  2. reduce those rows of the rank's slice;
+  3. the block that completes the group posts the group's gather to every peer, on the
+     same SDMA queue as the scatter.
+- **After that kernel**, the usual end barrier.
+
+What goes away:
+- the drain kernel and its flag barrier;
+- the exposed reduce;
+- the link's idle time between the scatter's last byte and the gather's first.
+
+**Settings.**
+
+| | |
+|---|---|
+| `pipe_groups` | 2-4; 1 is refused, it pipelines nothing |
+| Quantisation | an fp8 one; the BF16 GEMM has no pipe epilogue |
+| Wire | BF16 on both legs |
+| World size | ≤ 4. Its counters live in the gather's band counters, so `gather_bands` must be ≥ 8 (the default). |
+
+- **Per M.** Each M takes the largest group count ≤ `pipe_groups` that divides its chunks.
+  An M whose plan cannot pipeline keeps the default schedule on the same instance: `wo_b`'s
+  relaxed-row plans, chunk bands that do not divide, or a chunk count with no divisor from
+  2 to `pipe_groups` (3, 5 or 7 chunks at `pipe_groups=2`; 1, 5 or 7 at any).
+- **The window** is unchanged.
+- **The benchmark:** `bench_gemm_ar.py --pipe-groups N` (fused-sdma).
+
+```python
+op = GemmAllReduceOp(comm, n=5120, k=2048, m_max=16384, quant="mxfp8_raw", pipe_groups=2)
+```
+
+**Measured on DeepSeek-V4.1-Flash `wo_b`, TP4.**
+- Shape: `[M, 5120]`, K=2048, `mxfp8_raw`, BF16 on both legs.
+- Node: one MI355X node, 4 of its 8 GPUs.
+- Timing: the harness case `gemm_ar_flash_prefill`'s op_harness, with 8 calls per graph, 21
+  replays, 3 interleaved rounds with an A/A of the baseline, and the maximum over ranks.
+- Baseline: the same op with `pipe_groups=0`.
+- Without ROCm/mori#1083, the row is this op as merged. The prototype it was ported from
+  (`gemm_ar_flash_prefill`'s fork) timed within 0.1 points of it in the same launches.
+- With #1083 (SDMA packets back to back), the row is the prototype's: the same pipe code,
+  with other kernel names and a relaxed poll on the submit lock.
+
+| M | 2048 | 4096 | 8192 | 16384 |
+|---|---:|---:|---:|---:|
+| without #1083: baseline (µs) | 239.3 | 433.6 | 807.9 | 1541.8 |
+| without #1083: `pipe_groups=2` | -3.01% | -2.61% | -2.25% | -2.27% |
+| with #1083: baseline (µs) | 233.4 | 421.4 | 786.0 | 1519.8 |
+| with #1083: `pipe_groups=2` | -2.02% | -2.19% | -1.99% | -2.17% |
+
+`bench_gemm_ar.py --mode fused-sdma --quant mxfp8_raw --sdma-queues 1 -m 16384 -n 5120 -k 2048`,
+which times one call per graph, agrees: 1547.4 µs with `--pipe-groups 0` and 1514.7 µs with
+`--pipe-groups 2`.
+
+The A/A noise was 0.02-0.10%. `pipe_groups=4` was worse than 2 at 4096-16384 (at 16384,
+1517.8 against 1508.0). `pipe_groups=1` equals the baseline: it pipelines nothing, while it
+still pays for the in-order posts and the remote signals. So the op refuses `pipe_groups=1`
+and runs the default schedule at an M whose chunks would give one group.
+
+Two more savings were measured with the pipe and are not in the op:
+- fewer scatter chunks at M=4096 and 8192;
+- merging a destination's consecutive chunks into one put.
+
+Both remove SDMA packets. Without #1083 they added about 1 point, at 2.5-3 µs of link time
+per packet. With #1083 they added nothing (within ±0.15 points), because packets back to
+back cost about 0.1 µs each.
+
+The pipe's own two remote ATOMICs per link still cost a few µs.
+
+Its CU-store alternatives lost on this shape:
+- a reduce that stores the sum into every peer;
+- a band-posted hybrid gather;
+- CU stores for the scatter's tail.
+
+Inside the operator the stores reach about 54 GB/s per link, against SDMA's 58.5.
 
 ### Follow-up experiments (2026-09-30)
 
@@ -1179,6 +1264,29 @@ The fp8 rows at 4096 and 8192 are new; the rest reproduce an earlier run of the
 same matrix to within 2.5% on every cell, with the gains and ceilings identical
 to a tenth of a point.
 
+> **The bf16 `fused-sdma` cell at 16384 does not reproduce on today's main: it
+> measures 1548.2 µs, not 1500.7** (re-measured 2026-11-27).
+>
+> - **Setup:** ROCm 10.0.0, FlyDSL 0.4.2, 4 of 8 MI355X, 3 interleaved rounds.
+> - **Command:** the sweep's own point, `bench_gemm_ar.py --mode fused-sdma --quant mxfp8
+>   -m 16384 -n 5120 -k 2048`, with the bench's default of 8 SDMA queues.
+>
+> | Variant | µs |
+> |---|---:|
+> | the bench, as recorded (`mxfp8`, 8 queues) | 1548.2 |
+> | the bench, `mxfp8`, 1 queue | 1548.0 |
+> | the bench, `mxfp8_raw`, 8 queues | 1547.4 |
+> | the bench, `mxfp8_raw`, 1 queue | 1547.8 |
+> | the op at 8 calls per graph, 1 queue | 1542.7 |
+> | the op at 8 calls per graph, 8 queues | 1542.9 |
+>
+> Neither the queue count nor the scale layout moves it by more than 0.05%. The
+> [phase breakdown of 2026-09-30](#operator-phase-breakdown-2026-09-30) below already
+> measured 1549.6 µs, so the difference arose between 2026-09-21 and 09-30, from the code
+> or the software stack (then ROCm 7.2, FlyDSL 0.4.0). Which of the two is not
+> established. Compare against today's numbers, not this cell. The other bf16 cells were
+> not re-measured with the bench.
+
 **The fp8 wire and the fusion are close to independent, and the wire is the
 bigger of the two.** At M=16384 it is worth -17.8% on the split path on its own,
 before anything is fused. It then *raises* what fusing is worth -- +5.8% to
@@ -1696,22 +1804,26 @@ where the copy engines move the same bytes in ~499.
 
 ### Completion protocol
 
-One monotonic counter per (destination, chunk) in the window (`cfg.counter_off`).
+One counter per (destination, chunk) in the window (`cfg.counter_off`).
 Every block, after its four `store_c.store` calls:
 
     s_waitcnt vmcnt(0) ; s_barrier       -- this block's C tile has retired
     __threadfence_system()               -- ...and is visible to the copy engine
     thread 0: prev = atomic_add(counter[dest][chunk], 1)
-    if (prev + 1) % tiles_per_chunk == 0 -- I am the last tile of that chunk
+    if prev + 1 == tiles_per_chunk       -- I am the last tile of that chunk
+        counter[dest][chunk] -= tiles_per_chunk   -- back to zero
         sdma.put(dest, ...)              -- fire and forget, no quiet
 
-Counters are never reset, so the modulo test works on every launch and the kernel
-stays CUDA-graph-safe, exactly like the barrier flags in `ar.kernels_lsa`.
+The last tile puts the counter back to zero, so every launch starts from zero and
+the kernel stays CUDA-graph-safe: a replay is a whole call in stream order. The
+counters used to run on and be tested modulo `tiles_per_chunk`, which elects the
+wrong tile once a count wraps at 2^32 (after 2^32 / `tiles_per_chunk` calls at one
+M), unless `tiles_per_chunk` divides 2^32.
 
 `quiet` is deliberately *not* called here: gcnasm measured fusing it into the
 GEMM as a 1.8-10.7% regression, so the drain kernel does it afterwards. No
 per-destination spin lock either -- gcnasm needed one because several CTAs could
-submit for one destination, whereas the modulo test elects exactly one.
+submit for one destination, whereas the count elects exactly one.
 
 Tiles are walked (chunk, destination, n) with the destination rotated by rank,
 rather than in aiter's linear order. Linear order finishes destination 0's whole

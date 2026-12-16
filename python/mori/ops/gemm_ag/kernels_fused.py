@@ -89,14 +89,11 @@ from flydsl.expr import gpu as fgpu
 from flydsl.expr.typing import Int64
 
 import mori.cco.device.flydsl as cco
-from flydsl._mlir.dialects import llvm as _llvm
 from mori.cco.device.flydsl import _bindings as raw_cco
+from mori.cco.device.fusion import PRODUCER_FENCES
 
 from ..gemm_ar._compat import (
-    atomic_add_u32,
-    atomic_store_u32,
     create_buffer_resource_from_addr,
-    signal_ptr,
     wave_uniform_i64,
 )
 from ..gemm_ar._gemm_a8w8_8wave import (
@@ -119,14 +116,11 @@ from ..gemm_ar._gemm_a8w8_8wave import (
 # here are the two the a2a path builds on; if either changes shape, this file
 # fails at import rather than at runtime.
 from ..gemm_ar.kernels_fused import (
-    _acquire_peer_lock,
     _BlockScaleK,
     _Mxfp8ScaleK,
     _PermlaneStoreC,
     _SwappedMfma,
 )
-from ._credit import call_epoch, lsa, post_credit, wait_credit
-from .kernels_sdma import _spin_until
 from .layout import (  # noqa: F401
     DEFAULT_BLOCK_M,
     DEFAULT_BLOCK_N,
@@ -271,6 +265,11 @@ def compile_fused_gemm_ag(
     cfg.validate()
     if post not in ("lanes", "serial"):
         raise ValueError(f"post must be lanes or serial, got {post!r}")
+    # The fused path's protocol -- the credit, the row-major walk and the
+    # epilogue tail with its producer fence and post -- is the cco device
+    # bitcode's (cco_fusion_credit_begin, _rowmajor_tile_*, _gemm_ag_tile_done),
+    # written once for every kernel language. The tail is keyed by the tile, so
+    # an XCD swizzle keeps this file's walk.
     if post == "lanes" and chunks > 1 and sdma_queues < chunks:
         raise ValueError(
             f"post='lanes' with chunks={chunks} needs sdma_queues >= {chunks}, "
@@ -400,7 +399,18 @@ def compile_fused_gemm_ag(
         wave_m = wave_id // 4
         wave_n = wave_id % 4
 
-        if const_expr(xcd_swizzle > 0):
+        if const_expr(fuse and not xcd_swizzle):
+            block_m = fx.Int32(
+                raw_cco.cco_fusion_rowmajor_tile_m(
+                    linear=fx.block_idx.x, n_blocks=n_blocks_total
+                )
+            )
+            block_n = fx.Int32(
+                raw_cco.cco_fusion_rowmajor_tile_n(
+                    linear=fx.block_idx.x, n_blocks=n_blocks_total
+                )
+            )
+        elif const_expr(xcd_swizzle > 0):
             block_m, block_n = _xcd_swizzle_any(
                 ceildiv(c_m, BLOCK_M), n_blocks, wgm=xcd_swizzle
             )
@@ -447,19 +457,13 @@ def compile_fused_gemm_ag(
         # and gives 0.58 here.
         mfma = _SwappedMfma(Mfma16x16x128(N_TILES_B, N_TILES_A, opsel_b_per_tile=mxfp8))
         w_pre = cco.CachedWindow(win)
-        # Bases out here: the credit helpers run inside runtime `if`s.
-        wbase, wstride = w_pre.base, w_pre.stride
-        call_e = my_credits = None
+        call_e = None
         if const_expr(credit):
-            call_e = call_epoch(wbase, wstride, rank, flag_off)
-            my_credits = lsa(wbase, wstride, rank, credit_off)
-            # Block 0's first world lanes, before any GEMM work: block 0 is in
-            # the first wave, so a peer waiting on this never waits on a block
-            # that has not been scheduled.
-            if fx.block_idx.x == 0:
-                ctid = fx.thread_idx.x
-                if ctid < fx.Int32(ws) and ctid != fx.Int32(rank):
-                    post_credit(wbase, wstride, rank, ctid, credit_off, call_e)
+            call_e = fx.Int32(
+                raw_cco.cco_fusion_credit_begin(
+                    win=win, rank=rank, ws=ws, credit_off=credit_off, flag_off=flag_off
+                )
+            )
 
         a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, F8_IR_t, wave_id)
         b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, F8_IR_t, wave_id)
@@ -719,176 +723,40 @@ def compile_fused_gemm_ag(
         store_c.store(c11_frag, base_row + LDS_BLOCK_M, base_col + LDS_BLOCK_N)
         # ---- end pinned copy ----
 
-        # Retire this block's stores into the window slot, agree block-wide
-        # that they are retired, then publish them -- but only when this
-        # kernel is the thing that publishes.
-        #
-        # The fence is a *whole-L2* writeback issued by every lane of every
-        # block, so block k redundantly writes back every tile blocks
-        # 1..k-1 already wrote. At 1152 blocks that is quadratic and it is
-        # the single most expensive line in this epilogue: gating it on
-        # `fuse` is what took the unfused staging GEMM from 458 to ~320us,
-        # level with the plain one.
-        #
-        # With `fuse=False` nothing is published here at all -- the separate
-        # scatter kernel issues the puts and does its own ordering -- so the
-        # fence has no one to release to. With `fuse=True` it is not
-        # optional: gemm_ar measured dropping it as still validating on 2
-        # ranks while taking relL2 from 2.35e-3 to 3.76e-3 on 8, i.e. the
-        # copy engine reads some tiles stale.
-        wait_barrier(0)
-        if const_expr(fuse and fence == "all"):
-            raw_cco.cco_system_fence(fx.Int32(0))
-        elif const_expr(fuse and fence == "leader"):
-            # One wave per block, not every lane. Every lane costs a whole-L2
-            # writeback each, and at M=16384 there are 9216 blocks: the
-            # epilogue's bookkeeping measured 2358us against a 2798us GEMM,
-            # with the PUT itself worth 0.8us of that. Same mistake as the
-            # unfused path's unconditional fence; this is the second place it
-            # was written.
-            #
-            # Legal because the half-wave barrier pair is closed above, so
-            # wait_barrier(0) really does mean every wave's stores have
-            # retired into this CU's L2 and one wave writing it back covers
-            # all eight.
-            raw_cco.cco_system_fence(fx.Int32(1))
-        elif const_expr(fuse and fence == "release"):
-            if fx.thread_idx.x == fx.Int32(0):
-                _llvm.fence(_llvm.AtomicOrdering.release, syncscope="")
-        # "none": gemm_ar's own default here. Its stores go through the
-        # same L2 the copy engine reads, and it measured the fence as
-        # unnecessary on that path -- but it also measured dropping it as
-        # taking relL2 from 2.35e-3 to 3.76e-3 on 8 ranks, so it stays
-        # selectable rather than assumed.
-
-        # Both bases are rank-local and constant-offset, so they are the same
-        # for every thread. Taking them here rather than inside the `if` also
-        # keeps the window out of the branch's captured state, which has to
-        # be single MLIR values -- see CachedWindow.
-        ctr_base = fx.Int64(w_pre.lsa_ptr(rank, counter_off))
-        lock_base = fx.Int64(w_pre.lsa_ptr(rank, lock_off))
-        sdma = cco.DevComm(dev_comm).sdma()
-        # Block-uniform, so every lane can compute it.
-        chunk = block_m // fx.Int32(m_tiles_per_chunk)
-        off = fx.Int64(chunk) * fx.Int64(chunk_bytes)
-        # Lane j owns destination (rank+1+j) and counter slot (chunk, j).
-        # `post="serial"` uses one lane and one slot.
-        #
-        # This is the shape of gemm_a2a's counter, and adopting it is what
-        # makes the posting concurrent. The obvious layout for a broadcast
-        # is *one* counter per chunk -- a chunk completing arms every
-        # destination at once, so why count world-1 times? Because the
-        # thread that wins a single counter then has to tell world-2 other
-        # lanes that it won, and a broadcast through LDS costs a barrier
-        # and a copy atom for one dword. With a counter per (chunk, lane),
-        # every block increments all world-1 of them in one instruction,
-        # they cross the threshold together, and each lane learns from
-        # *its own* atomic that its block won. No broadcast, no barrier.
-        #
-        # Cost of the change: world-1 atomics per block on world-1 distinct
-        # addresses, which is one instruction's worth of lanes rather than
-        # world-1 instructions, and world*chunks counter dwords in the
-        # window instead of chunks.
-        lanes = ws - 1 if post == "lanes" else 1
-        if fx.thread_idx.x < fx.Int32(lanes) and const_expr(fuse):
-            j = fx.thread_idx.x
-            slot = chunk * fx.Int32(ws) + j
-            ctr = signal_ptr(ctr_base + fx.Int64(slot) * fx.Int64(4))
-            # acq_rel, matching gemm_ar's default rather than
-            # _compat's "monotonic": the election has to order
-            # against the stores the fence above published.
-            seq = fx.Int32(atomic_add_u32(ctr, 1, ordering="acq_rel")) + fx.Int32(1)
-            # The tiles_per_chunk-th arrival is the chunk's last tile this
-            # call, and it puts the counter back to zero: every one of this
-            # call's increments has already landed, and the next call's cannot
-            # start before this kernel ends, so a graph replay still behaves
-            # like a fresh launch -- and one counter set serves every M, at any
-            # chunk count. (It used to run on and be tested modulo
-            # tiles_per_chunk, which needed a counter set per M and elects the
-            # wrong tile once it crosses 2^31, or 2^32 unless tiles_per_chunk
-            # is a power of two. gemm_a2a resets the same way.)
-            if seq == fx.Int32(tiles_per_chunk):
-                atomic_add_u32(ctr, fx.Int32(0) - fx.Int32(tiles_per_chunk))
-                if const_expr(fuse and emit_put):
-                    if const_expr(post == "lanes"):
-                        # world-1 packets issued at once instead of one
-                        # thread issuing them back to back, which measured
-                        # 39-55us at 8 ranks and --chunks 4: 28 packets at
-                        # SDMA's ~2us each, a constant gemm_ar's layout
-                        # states and which this reproduced independently by
-                        # being flat across payloads differing 8x.
-                        #
-                        # Self is excluded by construction: lane j maps to
-                        # rank+1+j, which never lands on rank. The +rank
-                        # rotation keeps the ranks from all posting to the
-                        # same peer first.
-                        d = (fx.Int32(rank + 1) + j) % fx.Int32(ws)
-                        if const_expr(credit):
-                            wait_credit(my_credits, d, call_e, _spin_until)
-                        sdma.put(
-                            d,
-                            win,
-                            fx.Int64(my_recv_slot) + off,
-                            win,
-                            # Source and destination are the same offset:
-                            # recv is indexed by source, and a broadcast has
-                            # one source. gemm_a2a reads out of staging
-                            # here, at an offset that depends on `dest`.
-                            fx.Int64(my_recv_slot) + off,
-                            fx.Int64(chunk_bytes),
-                            # Keyed by **chunk**, not by destination. Queues
-                            # are per (source, destination) pair, so every
-                            # peer already has its own and this index only
-                            # disambiguates among queues *to one peer* --
-                            # which is exactly the collision that remains:
-                            # two chunks of the same destination elected at
-                            # nearly the same moment. Separating them by
-                            # queue is what lets this path drop the submit
-                            # lock, and dropping it is not optional here:
-                            # world-1 lanes retire in lockstep, so two waves
-                            # each holding part of a lock set and spinning
-                            # for the rest could never reach their release.
-                            # Hence the sdma_queues >= chunks check above.
-                            chunk % fx.Int32(sdma_queues),
-                            coop=cco.CoopScope.THREAD,
-                            signal=False,
-                        )
-                    else:
-                        # The original: one thread issues all world-1
-                        # packets back to back, under one submit lock. Kept
-                        # selectable so the change above stays a measured
-                        # difference rather than an asserted one. Safe with
-                        # a single lock because a single thread takes it.
-                        if const_expr(credit):
-                            # Before the lock, so a wait never holds it.
-                            for jj in range_constexpr(ws - 1):
-                                wait_credit(
-                                    my_credits,
-                                    fx.Int32((rank + 1 + jj) % ws),
-                                    call_e,
-                                    _spin_until,
-                                )
-                        lock = signal_ptr(lock_base)
-                        if const_expr(chunks > 1):
-                            _acquire_peer_lock(lock)
-                        for jj in range_constexpr(ws - 1):
-                            dd = (rank + 1 + jj) % ws
-                            sdma.put(
-                                fx.Int32(dd),
-                                win,
-                                fx.Int64(my_recv_slot) + off,
-                                win,
-                                fx.Int64(my_recv_slot) + off,
-                                fx.Int64(chunk_bytes),
-                                fx.Int32(dd % sdma_queues),
-                                coop=cco.CoopScope.THREAD,
-                                signal=False,
-                            )
-                        if const_expr(chunks > 1):
-                            atomic_store_u32(lock, 0)
-        # gcnasm closes its ChunkFused epilogue with a barrier here; its
-        # README lists removing it as a rejected experiment that deadlocked.
-        fgpu.barrier()
+        if const_expr(fuse):
+            # The tail from the bitcode: block-cooperative, after the C stores.
+            epoch_arg = fx.Int32(0)
+            if const_expr(credit):
+                epoch_arg = call_e
+            raw_cco.cco_fusion_gemm_ag_tile_done(
+                dc=dev_comm,
+                win=win,
+                block_m=block_m,
+                rank=rank,
+                ws=ws,
+                m_tiles_per_chunk=m_tiles_per_chunk,
+                tiles_per_chunk=tiles_per_chunk,
+                chunk_bytes=chunk_bytes,
+                recv_off=my_recv_slot,
+                counter_off=counter_off,
+                credit_off=credit_off,
+                queues=sdma_queues,
+                epoch=epoch_arg,
+                credit=1 if credit else 0,
+                emit_put=1 if emit_put else 0,
+                fence=PRODUCER_FENCES[fence],
+                serial=1 if post == "serial" else 0,
+                chunks=chunks,
+                lock_off=lock_off,
+            )
+        else:
+            # The GEMM into this rank's window slot: retire its stores and agree
+            # block-wide that they are retired; the push kernel publishes them.
+            # (The fused tail above retires, fences and posts in the hook.)
+            wait_barrier(0)
+            # gcnasm closes its ChunkFused epilogue with a barrier here; its
+            # README lists removing it as a rejected experiment that deadlocked.
+            fgpu.barrier()
 
     @flyc.jit
     def launch(
