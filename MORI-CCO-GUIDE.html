@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI CCO Guide &mdash; MORI development (45542fbb) documentation</title>
+  <title>MORI CCO Guide &mdash; MORI development (e2e58a47) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=2b1a265a"></script>
+      <script src="_static/documentation_options.js?v=8bf9ff1c"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -307,16 +307,31 @@ Rank 0 generates it; you broadcast it to all ranks with any out-of-band channel
 </section>
 <section id="memory-and-windows">
 <h2>3. Memory and Windows<a class="headerlink" href="#memory-and-windows" title="Link to this heading"></a></h2>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">mem</span> <span class="o">=</span> <span class="n">comm</span><span class="o">.</span><span class="n">alloc_mem</span><span class="p">(</span><span class="n">size</span><span class="p">)</span>          <span class="c1"># AllocatedMemory: .ptr, .size</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">mem</span> <span class="o">=</span> <span class="n">comm</span><span class="o">.</span><span class="n">alloc_mem</span><span class="p">(</span><span class="n">size</span><span class="p">)</span>                      <span class="c1"># AllocatedMemory: .ptr, .size, .uncached</span>
+<span class="n">mem_cached</span> <span class="o">=</span> <span class="n">comm</span><span class="o">.</span><span class="n">alloc_mem</span><span class="p">(</span><span class="n">size</span><span class="p">,</span> <span class="n">cached</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>  <span class="c1"># override CCO_UNCACHED_WINDOW per allocation</span>
 <span class="n">win</span> <span class="o">=</span> <span class="n">comm</span><span class="o">.</span><span class="n">register_window</span><span class="p">(</span><span class="n">mem</span><span class="o">.</span><span class="n">ptr</span><span class="p">,</span> <span class="n">mem</span><span class="o">.</span><span class="n">size</span><span class="p">)</span>   <span class="c1"># RegisteredWindow: .handle, .local_ptr</span>
 </pre></div>
 </div>
-<ul class="simple">
+<ul>
 <li><p><code class="docutils literal notranslate"><span class="pre">alloc_mem</span></code> / <code class="docutils literal notranslate"><span class="pre">register_window</span></code> are the two-step form; both track the resource
 on the communicator, so they are freed automatically on <code class="docutils literal notranslate"><span class="pre">comm.destroy()</span></code> (or
 context exit).</p></li>
-<li><p>Window registration is <strong>collective</strong>: all ranks must call it in the same order
-with the same size.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">alloc_mem(size,</span> <span class="pre">cached=None)</span></code> selects the cacheability of the allocation:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">None</span></code> (default): follows <code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">True</span></code>: always L2-cached memory.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">False</span></code>: requests uncached memory. Still yields cached memory on ROCm &lt; 7.14
+or when HIP rejects the uncached type (any fallback warning is logged once
+per process at <code class="docutils literal notranslate"><span class="pre">MORI_SHMEM_LOG_LEVEL=warn</span></code> or more verbose; silent by
+default).</p></li>
+</ul>
+<p>Check <code class="docutils literal notranslate"><span class="pre">mem.uncached</span></code> for the actual result.</p>
+</li>
+<li><p>Window registration is <strong>collective</strong>: every rank must allocate its buffer in
+the same order with the same size and cacheability, then register it in the
+same order with the same window size. Use the same <code class="docutils literal notranslate"><span class="pre">cached</span></code> argument and
+<code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW</span></code> on every rank; if the resulting cacheability or layout
+differs across ranks, <code class="docutils literal notranslate"><span class="pre">register_window</span></code> fails on every rank.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">win.handle</span></code> is the device-side window handle to hand to kernels;
 <code class="docutils literal notranslate"><span class="pre">win.local_ptr</span></code> is this rank’s local pointer into the window.</p></li>
 </ul>
@@ -674,6 +689,17 @@ include <code class="docutils literal notranslate"><span class="pre">cco.hpp</sp
 <span class="n">ccoCommDestroy</span><span class="p">(</span><span class="n">comm</span><span class="p">);</span>
 </pre></div>
 </div>
+<p>To override <code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW</span></code> for a single allocation, use
+<code class="docutils literal notranslate"><span class="pre">ccoMemAllocEx(comm,</span> <span class="pre">size,</span> <span class="pre">type,</span> <span class="pre">&amp;ptr)</span></code> with <code class="docutils literal notranslate"><span class="pre">CCO_MEM_DEFAULT</span></code>,
+<code class="docutils literal notranslate"><span class="pre">CCO_MEM_CACHED</span></code>, or <code class="docutils literal notranslate"><span class="pre">CCO_MEM_UNCACHED</span></code> (all ranks must pass the same <code class="docutils literal notranslate"><span class="pre">type</span></code>).
+When HIP rejects the uncached allocation type, <code class="docutils literal notranslate"><span class="pre">CCO_MEM_UNCACHED</span></code> falls back to
+cached memory, whereas <code class="docutils literal notranslate"><span class="pre">CCO_MEM_DEFAULT</span></code> (and <code class="docutils literal notranslate"><span class="pre">ccoMemAlloc</span></code>) returns an error
+(<code class="docutils literal notranslate"><span class="pre">&lt;</span> <span class="pre">0</span></code>).</p>
+<p><code class="docutils literal notranslate"><span class="pre">ccoMemIsUncached(comm,</span> <span class="pre">ptr,</span> <span class="pre">&amp;uncached)</span></code> returns <code class="docutils literal notranslate"><span class="pre">0</span></code> and sets <code class="docutils literal notranslate"><span class="pre">*uncached</span></code> to the
+allocation’s cacheability (<code class="docutils literal notranslate"><span class="pre">true</span></code> = uncached, <code class="docutils literal notranslate"><span class="pre">false</span></code> = cached), or returns
+<code class="docutils literal notranslate"><span class="pre">&lt;</span> <span class="pre">0</span></code> (leaving <code class="docutils literal notranslate"><span class="pre">*uncached</span></code> unchanged) if any argument is null, <code class="docutils literal notranslate"><span class="pre">ptr</span></code> is not a
+live pointer returned by <code class="docutils literal notranslate"><span class="pre">ccoMemAlloc</span></code>, <code class="docutils literal notranslate"><span class="pre">ccoMemAllocEx</span></code>, or <code class="docutils literal notranslate"><span class="pre">ccoMemImport</span></code> on
+<code class="docutils literal notranslate"><span class="pre">comm</span></code>, or its cacheability is unknown.</p>
 </section>
 <section id="environment-variables">
 <h2>9. Environment Variables<a class="headerlink" href="#environment-variables" title="Link to this heading"></a></h2>
@@ -684,31 +710,34 @@ include <code class="docutils literal notranslate"><span class="pre">cco.hpp</sp
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_SOCKET_IFNAME</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW</span></code></p></td>
+<td><p>Default cacheability of symmetric memory. Unset or a non-zero integer: uncached (cached on ROCm &lt; 7.14, which cannot provide uncached VMM memory). <code class="docutils literal notranslate"><span class="pre">0</span></code>: L2-cached pinned memory. Non-numeric values such as <code class="docutils literal notranslate"><span class="pre">true</span></code> or an empty string are read as <code class="docutils literal notranslate"><span class="pre">0</span></code>. Read once per process; must be the same on all ranks</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_SOCKET_IFNAME</span></code></p></td>
 <td><p>Network interface for the unique-id socket rendezvous</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_RDMA_DEVICES</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_RDMA_DEVICES</span></code></p></td>
 <td><p>Comma-separated RDMA devices to use (GDA)</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_RDMA_TC</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_RDMA_TC</span></code></p></td>
 <td><p>RDMA traffic class (GDA)</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_RDMA_SL</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_RDMA_SL</span></code></p></td>
 <td><p>RDMA service level (GDA)</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IGNORE_CPU_AFFINITY</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_IGNORE_CPU_AFFINITY</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> skips the CPU bind done at communicator creation, leaving placement to an outer <code class="docutils literal notranslate"><span class="pre">numactl</span></code>/<code class="docutils literal notranslate"><span class="pre">torchrun</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_CPU_AFFINITY_NO_SPLIT</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_CPU_AFFINITY_NO_SPLIT</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> binds to the whole NUMA node instead of this rank’s own slice of it</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_CCO_DISABLE_PROXY</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_CCO_PROXY_CPUS</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_CCO_DISABLE_PROXY</span></code>, <code class="docutils literal notranslate"><span class="pre">MORI_CCO_PROXY_CPUS</span></code></p></td>
 <td><p>ccoProxy; see <a class="reference internal" href="#ccoproxy-host-proxy-rdma">§10</a></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_FLUSH_L2_ON_UNCACHED_FREE</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_FLUSH_L2_ON_UNCACHED_FREE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> writes back and invalidates the owning GPU’s L2 before uncached window memory is released, on gfx942/gfx950. There an uncached window is cached in L2 on its own GPU, and nothing else cleans the L2 when memory is freed, so a stale line can later be written over whatever reuses the memory. Each release takes about 0.13 ms and keeps a code object (2 MB of VRAM) loaded; past 8 of them, each release also unloads the oldest (about 1.5 ms). Also flushes before a communicator frees its GPU-side RDMA rings. Partition modes where several GPUs share a memory partition are not covered. Off by default. See known issue 6 in <code class="docutils literal notranslate"><span class="pre">.claude/skills/known-issues</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_SDMA_ALIGN_DEVICE_DOORBELL</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MORI_SDMA_ALIGN_DEVICE_DOORBELL</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">1</span></code> lets a peer link use the odd SDMA engine on an amdgpu driver without <code class="docutils literal notranslate"><span class="pre">ee1379e6d7da</span></code>, on gfx942/gfx950. There a kernel cannot ring the first four queues of an odd engine; with <code class="docutils literal notranslate"><span class="pre">1</span></code>, MORI holds those queues while the link is built so the link gets one that works. Unset, the link stays on the even engine. A driver with the fix needs no variable. See the SDMA note below</p></td>
 </tr>
 </tbody>
