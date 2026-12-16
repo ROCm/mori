@@ -40,10 +40,10 @@ mxfp8, mxfp8_raw  ``_gemm_afp8wfp8_kernel``        ue8m0 1x32            ue8m0 3
 Each kernel is aiter 99211b6f4's (``ops/triton/_triton_kernels/gemm/basic/``),
 copied unchanged except the lines marked ``[cco]``:
 
-1. the tile walk: ``cco.fusion_ar_tile_m`` / ``_tile_n`` replace the kernel's
+1. the tile walk: ``cco.fusion_gemm_ar_tile_m`` / ``_tile_n`` replace the kernel's
    tile order, so every destination's first chunk is ready early -- or, with
    ``order="own"``, the kernel's order stays: the tail is keyed by the tile;
-2. the epilogue tail: ``cco.fusion_ar_tile_done`` after the kernel's store of C.
+2. the epilogue tail: ``cco.fusion_gemm_ar_tile_done`` after the kernel's store of C.
 
 C itself is the third part of the contract and needs no call: the host points
 ``C`` at this rank's input region of the window. ``FUSE=False`` compiles the
@@ -181,14 +181,14 @@ def _gemm_a8w8_kernel(
         pid_k = pid_unified % NUM_KSPLIT  # [cco]
         # [cco] hook 1: the destination-rotated, chunk-major tile walk, in
         # place of the kernel's own order (the host keeps NUM_KSPLIT at 1).
-        pid_m = cco.fusion_ar_tile_m(
+        pid_m = cco.fusion_gemm_ar_tile_m(
             linear=pid_unified,
             n_blocks=num_pid_n,
             ws=WS,
             rank=RANK,
             m_tiles_per_peer=M_TILES_PER_PEER,
         )
-        pid_n = cco.fusion_ar_tile_n(linear=pid_unified, n_blocks=num_pid_n)
+        pid_n = cco.fusion_gemm_ar_tile_n(linear=pid_unified, n_blocks=num_pid_n)
     else:  # [cco] the kernel's own order, below
         # remap so that XCDs get continous chunks of pids (of CHUNK_SIZE).
         pid_unified = remap_xcd(pid_unified, grid_mn * NUM_KSPLIT, NUM_XCDS=NUM_XCDS)
@@ -279,7 +279,7 @@ def _gemm_a8w8_kernel(
         if FUSE:
             # [cco] hook 2: the epilogue tail. Block-cooperative -- every
             # thread calls it, after its stores of this tile.
-            cco.fusion_ar_tile_done(
+            cco.fusion_gemm_ar_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=pid_m,
@@ -421,14 +421,14 @@ def _gemm_a8w8_blockscale_kernel(
     if FUSE and not OWN_ORDER:  # [cco]
         # [cco] hook 1: the destination-rotated, chunk-major tile walk, in
         # place of the kernel's own order (the host keeps NUM_KSPLIT at 1).
-        pid_m = cco.fusion_ar_tile_m(
+        pid_m = cco.fusion_gemm_ar_tile_m(
             linear=pid_unified,
             n_blocks=num_pid_n,
             ws=WS,
             rank=RANK,
             m_tiles_per_peer=M_TILES_PER_PEER,
         )
-        pid_n = cco.fusion_ar_tile_n(linear=pid_unified, n_blocks=num_pid_n)
+        pid_n = cco.fusion_gemm_ar_tile_n(linear=pid_unified, n_blocks=num_pid_n)
     elif NUM_KSPLIT == 1:  # [cco] was: if
         pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M=GROUP_SIZE_M)
     else:
@@ -520,7 +520,7 @@ def _gemm_a8w8_blockscale_kernel(
         if FUSE:
             # [cco] hook 2: the epilogue tail. Block-cooperative -- every
             # thread calls it, after its stores of this tile.
-            cco.fusion_ar_tile_done(
+            cco.fusion_gemm_ar_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=pid_m,
@@ -700,14 +700,14 @@ def _gemm_afp8wfp8_kernel(
     if FUSE and not OWN_ORDER:  # [cco]
         # [cco] hook 1: the destination-rotated, chunk-major tile walk, in
         # place of the kernel's own order (the host keeps NUM_KSPLIT at 1).
-        pid_m = cco.fusion_ar_tile_m(
+        pid_m = cco.fusion_gemm_ar_tile_m(
             linear=pid_unified,
             n_blocks=num_pid_n,
             ws=WS,
             rank=RANK,
             m_tiles_per_peer=M_TILES_PER_PEER,
         )
-        pid_n = cco.fusion_ar_tile_n(linear=pid_unified, n_blocks=num_pid_n)
+        pid_n = cco.fusion_gemm_ar_tile_n(linear=pid_unified, n_blocks=num_pid_n)
     elif FUSED_SPLITS > 1:  # [cco] was: if
         pid_m, pid_n, tile, pid_k = _tile_on_xcd(N, BLOCK_SIZE_N, FUSED_SPLITS)
         if pid_m * BLOCK_SIZE_M >= M:
@@ -879,7 +879,7 @@ def _gemm_afp8wfp8_kernel(
         if FUSE:
             # [cco] hook 2: the epilogue tail. Block-cooperative -- every
             # thread calls it, after its stores of this tile.
-            cco.fusion_ar_tile_done(
+            cco.fusion_gemm_ar_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=pid_m,

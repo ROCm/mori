@@ -210,7 +210,7 @@ def compile_bf16_a2a_gemm(
             # The protocol from the bitcode, as kernels.py calls it: the poster
             # (block 0), the walk with block 0 on the last tile, the gate.
             qid = fx.Int32(rank % sdma_queues)
-            raw_cco.cco_fusion_a2ag_post(
+            raw_cco.cco_fusion_a2a_gemm_post(
                 dc=dev_comm,
                 win=win,
                 rank=rank,
@@ -221,14 +221,14 @@ def compile_bf16_a2a_gemm(
             )
             t32 = fx.Int32(t)
             block_m = fx.Int32(
-                raw_cco.cco_fusion_a2ag_tile_m(t=t32, tiles=tiles, nb=nb)
+                raw_cco.cco_fusion_a2a_gemm_tile_m(t=t32, tiles=tiles, nb=nb)
             )
             block_n = fx.Int32(
-                raw_cco.cco_fusion_a2ag_tile_n(t=t32, tiles=tiles, nb=nb)
+                raw_cco.cco_fusion_a2a_gemm_tile_n(t=t32, tiles=tiles, nb=nb)
             )
             chunk = block_m // fx.Int32(mtpc)
             if const_expr(wait == "tile"):
-                raw_cco.cco_fusion_a2ag_wait_tile(
+                raw_cco.cco_fusion_a2a_gemm_wait_tile(
                     dc=dev_comm,
                     win=win,
                     rank=rank,
@@ -244,7 +244,7 @@ def compile_bf16_a2a_gemm(
         def wait_segment(j):
             """Every wave, before its first A load of step ``j``'s segment."""
             if const_expr(waits_before(j)):
-                raw_cco.cco_fusion_a2ag_wait_band(
+                raw_cco.cco_fusion_a2a_gemm_wait_band(
                     dc=dev_comm,
                     win=win,
                     rank=rank,
@@ -415,7 +415,7 @@ def compile_bf16_a2a_gemm(
 
         if const_expr(fuse):
             # The poster's deferred quiet, after block 0's own tile.
-            raw_cco.cco_fusion_a2ag_drain(
+            raw_cco.cco_fusion_a2a_gemm_drain(
                 dc=dev_comm, rank=rank, ws=ws, queues=sdma_queues
             )
 

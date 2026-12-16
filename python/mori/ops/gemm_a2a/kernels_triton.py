@@ -39,14 +39,14 @@ copied unchanged except the lines marked ``[cco]``:
 
 0. at entry, ``cco.fusion_credit_begin``: block 0 posts the recv-reuse credit
    to every peer;
-1. the tile walk: ``cco.fusion_a2a_tile_m`` / ``_tile_n`` -- destinations
+1. the tile walk: ``cco.fusion_gemm_a2a_tile_m`` / ``_tile_n`` -- destinations
    rotated by rank, so every link streams from the start -- in place of the
    kernel's order, or with ``order="own"`` the kernel's order stays: the tail is
    keyed by the tile;
 2. where C goes: with ``STAGED``, destination ``dest``'s ``[M, shard_n]`` slab of
    the staging region (``c_ptr`` is the window's base), or this rank's own recv
    slot for its own columns -- the op's ``[dst][M][shard_n]`` map;
-3. the epilogue tail: ``cco.fusion_a2a_tile_done`` after the kernel's store: the
+3. the epilogue tail: ``cco.fusion_gemm_a2a_tile_done`` after the kernel's store: the
    count on ``(dest, chunk)`` over the chunk plan, then the chunk's put to
    ``dest`` behind ``dest``'s credit and submit lock.
 
@@ -189,10 +189,10 @@ def _gemm_a8w8_kernel(
         # [cco] hook 1: the destination-rotated walk (a stripe of a
         # destination's shard, then the next destination), in place of the
         # kernel's own order (NUM_KSPLIT is 1).
-        pid_m = cco.fusion_a2a_tile_m(
+        pid_m = cco.fusion_gemm_a2a_tile_m(
             linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
         )
-        pid_n = cco.fusion_a2a_tile_n(
+        pid_n = cco.fusion_gemm_a2a_tile_n(
             linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
         )
     else:  # [cco] the kernel's own order, below
@@ -303,7 +303,7 @@ def _gemm_a8w8_kernel(
             # thread calls it, after its stores of this tile: the count on
             # (dest, chunk) over the chunk plan, then the chunk's put to dest,
             # behind dest's credit and submit lock.
-            cco.fusion_a2a_tile_done(
+            cco.fusion_gemm_a2a_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=pid_m,
@@ -457,10 +457,10 @@ def _gemm_a8w8_blockscale_kernel(
         # [cco] hook 1: the destination-rotated walk (a stripe of a
         # destination's shard, then the next destination), in place of the
         # kernel's own order (NUM_KSPLIT is 1).
-        pid_m = cco.fusion_a2a_tile_m(
+        pid_m = cco.fusion_gemm_a2a_tile_m(
             linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
         )
-        pid_n = cco.fusion_a2a_tile_n(
+        pid_n = cco.fusion_gemm_a2a_tile_n(
             linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
         )
     elif NUM_KSPLIT == 1:  # [cco] was: if
@@ -572,7 +572,7 @@ def _gemm_a8w8_blockscale_kernel(
             # thread calls it, after its stores of this tile: the count on
             # (dest, chunk) over the chunk plan, then the chunk's put to dest,
             # behind dest's credit and submit lock.
-            cco.fusion_a2a_tile_done(
+            cco.fusion_gemm_a2a_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=pid_m,
@@ -764,10 +764,10 @@ def _gemm_afp8wfp8_kernel(
         # [cco] hook 1: the destination-rotated walk (a stripe of a
         # destination's shard, then the next destination), in place of the
         # kernel's own order (NUM_KSPLIT is 1).
-        pid_m = cco.fusion_a2a_tile_m(
+        pid_m = cco.fusion_gemm_a2a_tile_m(
             linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
         )
-        pid_n = cco.fusion_a2a_tile_n(
+        pid_n = cco.fusion_gemm_a2a_tile_n(
             linear=pid_unified, nbp=NBP, ws=WS, rank=RANK, stripe=N_STRIPE
         )
     elif FUSED_SPLITS > 1:  # [cco] was: if
@@ -959,7 +959,7 @@ def _gemm_afp8wfp8_kernel(
             # thread calls it, after its stores of this tile: the count on
             # (dest, chunk) over the chunk plan, then the chunk's put to dest,
             # behind dest's credit and submit lock.
-            cco.fusion_a2a_tile_done(
+            cco.fusion_gemm_a2a_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=pid_m,

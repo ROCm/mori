@@ -28,12 +28,12 @@ wait for them, not just announce its own output. The kernel is the fp8 GEMM
 basic/gemm_a8w8.py``; per-token A scale, per-channel B scale), copied unchanged
 except for the lines marked ``[cco]``:
 
-1. ``cco.fusion_agg_epoch``: this call's epoch;
-2. ``cco.fusion_agg_post``: the poster -- block 0 pushes this rank's rows and
+1. ``cco.fusion_ag_gemm_epoch``: this call's epoch;
+2. ``cco.fusion_ag_gemm_post``: the poster -- block 0 pushes this rank's rows and
    their scales (two segments) to every peer, band by band;
-3. ``cco.fusion_agg_tile_m`` / ``_tile_n``: own rows first, then the bands in
+3. ``cco.fusion_ag_gemm_tile_m`` / ``_tile_n``: own rows first, then the bands in
    the order they arrive, in place of the kernel's XCD remap and grouped order;
-4. ``cco.fusion_agg_wait_tile``: the gate, before the tile's first load of A or
+4. ``cco.fusion_ag_gemm_wait_tile``: the gate, before the tile's first load of A or
    of its scale.
 
 The gate is keyed by the row tile, not by the walk, so ``order="own"`` keeps the
@@ -163,8 +163,8 @@ def _gemm_a8w8_kernel(
     pid_unified = tl.program_id(axis=0)
     if FUSE:
         # [cco] hooks 1-2: this call's epoch, and the poster (block 0).
-        epoch = cco.fusion_agg_epoch(win=win, rank=RANK, epoch_off=EPOCH_OFF)
-        cco.fusion_agg_post(
+        epoch = cco.fusion_ag_gemm_epoch(win=win, rank=RANK, epoch_off=EPOCH_OFF)
+        cco.fusion_ag_gemm_post(
             dc=dev_comm,
             win=win,
             rank=RANK,
@@ -189,7 +189,7 @@ def _gemm_a8w8_kernel(
         # in arrival order -- in place of the remap below (the host keeps
         # NUM_KSPLIT at 1).
         pid_k = pid_unified % NUM_KSPLIT
-        pid_m = cco.fusion_agg_tile_m(
+        pid_m = cco.fusion_ag_gemm_tile_m(
             t=pid_unified,
             local_tiles=LOCAL_TILES,
             nb=N_BLOCKS,
@@ -198,7 +198,7 @@ def _gemm_a8w8_kernel(
             rank=RANK,
             mt_local=M_TILES_LOCAL,
         )
-        pid_n = cco.fusion_agg_tile_n(
+        pid_n = cco.fusion_ag_gemm_tile_n(
             t=pid_unified, local_tiles=LOCAL_TILES, nb=N_BLOCKS
         )
     else:
@@ -219,7 +219,7 @@ def _gemm_a8w8_kernel(
         # [cco] hook 4: the gate, keyed by the row tile, so it serves either
         # walk. Block-cooperative; a remote tile waits here for the band its
         # rows are in, before anything below reads A or its scale.
-        cco.fusion_agg_wait_tile(
+        cco.fusion_ag_gemm_wait_tile(
             win=win,
             rank=RANK,
             epoch=epoch,

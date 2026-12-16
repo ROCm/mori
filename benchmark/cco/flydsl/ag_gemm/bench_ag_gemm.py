@@ -399,7 +399,7 @@ def build_parser():
         default="hook",
         help="--gemm-impl triton, fused: walk the hook's tile order (own rows "
         "first), or keep the kernel's own order (XCD remap, grouped); either way "
-        "each tile is gated by its row tile (cco_fusion_agg_wait_tile)",
+        "each tile is gated by its row tile (cco_fusion_ag_gemm_wait_tile)",
     )
     p.add_argument(
         "--no-gate",

@@ -30,7 +30,7 @@ C lands where the fp8 kernel's does: element ``(row, col)`` at
 ``row*shard_n + (col - dest*shard_n)`` of destination ``dest``'s slab of the
 staging region (or this rank's own recv slot for its own columns), and the
 tail -- the chunk counter, the credit, the put -- is the cco device bitcode's
-``cco_fusion_a2a_tile_done``. Without a staging region (``cfg.staged=False``)
+``cco_fusion_gemm_a2a_tile_done``. Without a staging region (``cfg.staged=False``)
 the GEMM stores a plain row-major ``[M, N]`` C, for ``gemm-only``.
 
 A destination's shard need not be a whole number of 256-wide tiles -- MiniMax
@@ -303,7 +303,7 @@ def compile_bf16_gemm_a2a(
             block_m, block_n = split_row_major_2d(code, n_blocks)
         elif const_expr(fuse and rotated):
             block_m = fx.Int32(
-                raw_cco.cco_fusion_a2a_tile_m(
+                raw_cco.cco_fusion_gemm_a2a_tile_m(
                     linear=fx.block_idx.x,
                     nbp=n_blocks_per_peer,
                     ws=ws,
@@ -312,7 +312,7 @@ def compile_bf16_gemm_a2a(
                 )
             )
             block_n = fx.Int32(
-                raw_cco.cco_fusion_a2a_tile_n(
+                raw_cco.cco_fusion_gemm_a2a_tile_n(
                     linear=fx.block_idx.x,
                     nbp=n_blocks_per_peer,
                     ws=ws,
@@ -525,7 +525,7 @@ def compile_bf16_gemm_a2a(
 
         def tail(unit):
             # The tail from the bitcode: block-cooperative, after the C stores.
-            raw_cco.cco_fusion_a2a_tile_done(
+            raw_cco.cco_fusion_gemm_a2a_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=unit,

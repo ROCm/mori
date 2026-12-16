@@ -43,7 +43,7 @@ copied unchanged except the lines marked ``[cco]``:
 1. the tile walk: ``cco.fusion_rowmajor_tile_m`` / ``_tile_n`` -- chunk-major,
    since a tile goes to every peer -- in place of the kernel's own order, or with
    ``order="own"`` the kernel's order stays: the tail is keyed by the tile;
-2. the epilogue tail: ``cco.fusion_ag_tile_done`` after the kernel's store of C:
+2. the epilogue tail: ``cco.fusion_gemm_ag_tile_done`` after the kernel's store of C:
    the producer fence, then each chunk's push to every peer, behind the peer's
    credit.
 
@@ -276,7 +276,7 @@ def _gemm_a8w8_kernel(
             # thread calls it, after its stores of this tile into this rank's
             # own recv slot: the producer fence, then the chunk's push to every
             # peer, behind each peer's credit.
-            cco.fusion_ag_tile_done(
+            cco.fusion_gemm_ag_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=pid_m,
@@ -515,7 +515,7 @@ def _gemm_a8w8_blockscale_kernel(
             # thread calls it, after its stores of this tile into this rank's
             # own recv slot: the producer fence, then the chunk's push to every
             # peer, behind each peer's credit.
-            cco.fusion_ag_tile_done(
+            cco.fusion_gemm_ag_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=pid_m,
@@ -872,7 +872,7 @@ def _gemm_afp8wfp8_kernel(
             # thread calls it, after its stores of this tile into this rank's
             # own recv slot: the producer fence, then the chunk's push to every
             # peer, behind each peer's credit.
-            cco.fusion_ag_tile_done(
+            cco.fusion_gemm_ag_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=pid_m,
@@ -1089,7 +1089,7 @@ def _gemm_a16_w16_kernel(
             # thread calls it, after its stores of this tile into this rank's
             # own recv slot: the producer fence, then the chunk's push to every
             # peer, behind each peer's credit.
-            cco.fusion_ag_tile_done(
+            cco.fusion_gemm_ag_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=pid_m,

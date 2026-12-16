@@ -27,18 +27,18 @@ gathered along K from the peers -- source ``s`` owns columns ``[s*k_shard,
 ``_gemm_a8w8_kernel`` of aiter 99211b6f4 (``ops/triton/_triton_kernels/gemm/
 basic/gemm_a8w8.py``), copied unchanged except the lines marked ``[cco]``:
 
-0. ``cco.fusion_a2ag_post``: the poster -- block 0's lanes push this rank's
+0. ``cco.fusion_a2a_gemm_post``: the poster -- block 0's lanes push this rank's
    ``send[p]`` into ``p``'s ``recv[rank]``, one put per band, with a trailing
    remote signal;
-1. ``cco.fusion_a2ag_tile_m`` / ``_tile_n``: row-major, block 0 on the last
+1. ``cco.fusion_a2a_gemm_tile_m`` / ``_tile_n``: row-major, block 0 on the last
    tile -- or, with ``order="own"``, the kernel's own order: the gates are keyed
    by the tile;
-2. ``cco.fusion_a2ag_wait_tile``: the gate before the mainloop, every peer's
+2. ``cco.fusion_a2a_gemm_wait_tile``: the gate before the mainloop, every peer's
    band of the tile's rows -- the FlyDSL kernel's ``wait="tile"``. Not its
    ``wait="segment"``: that gate sits inside the K loop, before a remote
    segment's first load, and Triton's software pipeliner issues a later
    iteration's loads before that iteration's body runs;
-3. ``cco.fusion_a2ag_drain`` after the store: the poster's deferred quiet.
+3. ``cco.fusion_a2a_gemm_drain`` after the store: the poster's deferred quiet.
 
 The mainloop reads A one source segment at a time, as the FlyDSL kernel does:
 this rank's own (in ``send``, never travelling) first, then the others
@@ -170,7 +170,7 @@ def _gemm_a8w8_kernel(
         # [cco] hook 0: the poster. Block 0's lanes push this rank's send[p]
         # into p's recv[rank], one put per band, each with a trailing remote
         # signal; the quiet is deferred to the drain (hook 3).
-        cco.fusion_a2ag_post(
+        cco.fusion_a2a_gemm_post(
             dc=dev_comm,
             win=win,
             rank=RANK,
@@ -188,8 +188,8 @@ def _gemm_a8w8_kernel(
         # [cco] hook 1: the walk -- row-major, rotated by one so block 0 (the
         # poster) takes the last tile, which waits for the last band anyway --
         # in place of the kernel's own order (NUM_KSPLIT is 1).
-        pid_m = cco.fusion_a2ag_tile_m(t=pid_unified, tiles=TILES, nb=NB)
-        pid_n = cco.fusion_a2ag_tile_n(t=pid_unified, tiles=TILES, nb=NB)
+        pid_m = cco.fusion_a2a_gemm_tile_m(t=pid_unified, tiles=TILES, nb=NB)
+        pid_n = cco.fusion_a2a_gemm_tile_n(t=pid_unified, tiles=TILES, nb=NB)
     else:  # [cco] the kernel's own order, below
         # remap so that XCDs get continous chunks of pids (of CHUNK_SIZE).
         pid_unified = remap_xcd(pid_unified, grid_mn * NUM_KSPLIT, NUM_XCDS=NUM_XCDS)
@@ -214,7 +214,7 @@ def _gemm_a8w8_kernel(
         if FUSE and GATE:
             # [cco] hook 2: the gate per tile. Block-cooperative, before any A
             # load: every peer's band of this tile's rows.
-            cco.fusion_a2ag_wait_tile(
+            cco.fusion_a2a_gemm_wait_tile(
                 dc=dev_comm,
                 win=win,
                 rank=RANK,
@@ -309,7 +309,7 @@ def _gemm_a8w8_kernel(
         if FUSE and POST:
             # [cco] hook 3: the poster's deferred quiet, after block 0's own
             # tile. Block-cooperative.
-            cco.fusion_a2ag_drain(dc=dev_comm, rank=RANK, ws=WS, queues=QUEUES)
+            cco.fusion_a2a_gemm_drain(dc=dev_comm, rank=RANK, ws=WS, queues=QUEUES)
 
 
 def compile_triton_a2a_gemm(

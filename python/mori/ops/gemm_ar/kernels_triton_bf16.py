@@ -27,9 +27,9 @@ The Triton counterpart of ``compile_fused_gemm_scatter_bf16``
 basic/gemm_a16w16.py``) with its ``remap_xcd`` / ``pid_grid`` helpers, copied
 unchanged except for the lines marked ``[cco]``:
 
-1. the tile walk: ``cco.fusion_ar_tile_m`` / ``_tile_n`` replace the kernel's
+1. the tile walk: ``cco.fusion_gemm_ar_tile_m`` / ``_tile_n`` replace the kernel's
    XCD remap and grouped order, so every destination's first chunk is ready early;
-2. the epilogue tail: ``cco.fusion_ar_tile_done`` after the kernel's store of C.
+2. the epilogue tail: ``cco.fusion_gemm_ar_tile_done`` after the kernel's store of C.
 
 C itself is the third part of the contract and needs no call: the host points
 ``c_ptr`` at this rank's input region of the window, as the other fused GEMMs do.
@@ -190,14 +190,14 @@ def _gemm_a16_w16_kernel(
         # [cco] hook 1: the destination-rotated, chunk-major tile walk, in
         # place of the remap below (the host keeps NUM_KSPLIT at 1).
         pid_k = pid_unified % NUM_KSPLIT
-        pid_m = cco.fusion_ar_tile_m(
+        pid_m = cco.fusion_gemm_ar_tile_m(
             linear=pid_unified,
             n_blocks=num_pid_n,
             ws=WS,
             rank=RANK,
             m_tiles_per_peer=M_TILES_PER_PEER,
         )
-        pid_n = cco.fusion_ar_tile_n(linear=pid_unified, n_blocks=num_pid_n)
+        pid_n = cco.fusion_gemm_ar_tile_n(linear=pid_unified, n_blocks=num_pid_n)
     else:
         pid_unified = remap_xcd(
             pid_unified, num_pid_m * num_pid_n * NUM_KSPLIT, NUM_XCDS=NUM_XCDS
@@ -295,7 +295,7 @@ def _gemm_a16_w16_kernel(
         if FUSE:
             # [cco] hook 2: the epilogue tail. Block-cooperative -- every
             # thread calls it, after its stores of this tile.
-            cco.fusion_ar_tile_done(
+            cco.fusion_gemm_ar_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=pid_m,
