@@ -571,3 +571,27 @@ def test_build_leaves_nic_and_ccqe_as_link_time_parameters(tmp_path):
         subprocess.run([link, str(bc), str(params), "-o", str(linked)], check=True)
         assert symbols(linked, "--undefined-only") == set()
     shutil.rmtree(bc.parent)
+
+
+def test_gfx1250s_bitcode_assembles(tmp_path):
+    """The bitcode is built for gfx1250 too, with -emit-llvm, which keeps inline
+    asm as text: an instruction gfx1250 lacks (gfx9's s_waitcnt in a fusion
+    hook) builds fine and fails only when a kernel links it. Assembling the
+    bitcode on its own parses every function's asm, the hooks' among them."""
+    root = get_mori_source_root()
+    rocm = os.environ.get("ROCM_PATH", "/opt/rocm")
+    if root is None or not os.path.isfile(os.path.join(rocm, "bin", "hipcc")):
+        pytest.skip("needs hipcc and the mori sources")
+    try:
+        clang = _find_tool(rocm, "clang")
+    except FileNotFoundError as e:
+        pytest.skip(f"built, but this ROCm cannot assemble it: {e}")
+    bc = bitcode.build_cco_bitcode("gfx1250", tmp_path)
+    run = subprocess.run(
+        [clang, "-target", "amdgcn-amd-amdhsa", "-mcpu=gfx1250", "-c", str(bc)]
+        + ["-o", str(tmp_path / "cco.o")],
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 0, run.stderr[-3000:]
+    shutil.rmtree(bc.parent)

@@ -145,8 +145,17 @@ __device__ __attribute__((always_inline)) inline void FusionSpinReach(uint64_t a
   while (static_cast<int32_t>(FusionSignalLoad(addr) - target) < 0) {
   }
 }
+// Every thread's stores of the tile have completed, then the block meets. The
+// bitcode is built for gfx1250 too, which has no s_waitcnt: there loads and
+// stores have their own counters, and the barrier is a signal and a wait.
 __device__ __attribute__((always_inline)) inline void FusionRetire() {
+#if defined(CCO_GFX125X)
+  asm volatile(
+      "s_wait_loadcnt 0x0\n\ts_wait_storecnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::
+          : "memory");
+#else
   asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier" ::: "memory");
+#endif
 }
 // A tile counter's increment at the ordering the kernel asks for (gemm_ar's
 // atomic_order, gemm_a2a's ctr_order): 0 relaxed, 1 acquire, 2 release,
