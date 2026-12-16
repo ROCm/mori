@@ -71,9 +71,9 @@ def _setup():
 
 
 class _Inputs:
-    def __init__(self, rank, world, n, k, dtype="fp8"):
+    def __init__(self, rank, world, n, k, quant="ptpc"):
         self.rank, self.world, self.k = rank, world, k
-        self.bf16 = dtype == "bf16"
+        self.bf16 = quant == "bf16"
         self.dt = torch.bfloat16 if self.bf16 else B.FP8
         self.b, self.sb = B.weight(n, k, self.dt)
         # bf16 takes the weight as stored.
@@ -180,9 +180,9 @@ def case_reject(comm, n, k):
         "bad_mode": verdict(mode="pull"),
         # bf16 steps K by 64: a segment of 64 more columns per source is whole
         # steps there, 32 more is not.
-        "bf16_ok": verdict(dtype="bf16", k=k + 64 * 8, m_max=384),
-        "bf16_k_not_whole_steps": verdict(dtype="bf16", k=k + 32 * 8),
-        "bad_dtype": verdict(dtype="fp16"),
+        "bf16_ok": verdict(quant="bf16", k=k + 64 * 8, m_max=384),
+        "bf16_k_not_whole_steps": verdict(quant="bf16", k=k + 32 * 8),
+        "bad_quant": verdict(quant="fp16"),
     }
 
 
@@ -194,7 +194,7 @@ def main() -> int:
         required=True,
     )
     p.add_argument("--mode", default="fused")
-    p.add_argument("--dtype", default="fp8", choices=("fp8", "bf16"))
+    p.add_argument("--quant", default="ptpc", choices=("ptpc", "bf16"))
     p.add_argument("-n", type=int, default=2048)
     p.add_argument("--k-shard", type=int, default=512)
     p.add_argument("--delay-ms", type=float, default=20.0)
@@ -206,28 +206,28 @@ def main() -> int:
     # "all": every case but reject, an op each, keyed case/mode. reject stays a
     # launch of its own: it needs the communicator's first dev-comm.
     if args.case == "all":
-        runs = [("self_test", "fused", "fp8"), ("self_test", "fused", "bf16")] + [
-            (case, mode, dtype)
+        runs = [("self_test", "fused", "ptpc"), ("self_test", "fused", "bf16")] + [
+            (case, mode, quant)
             for case in ("correct", "skew")
             for mode in ("fused", "split")
-            for dtype in ("fp8", "bf16")
+            for quant in ("ptpc", "bf16")
         ]
     else:
-        runs = [(args.case, args.mode, args.dtype)]
+        runs = [(args.case, args.mode, args.quant)]
     wb = max(
-        A2aGemmOp.window_bytes_for(world, k=k, m_max=m_max, dtype=dtype)
-        for _, _, dtype in runs
+        A2aGemmOp.window_bytes_for(world, k=k, m_max=m_max, quant=quant)
+        for _, _, quant in runs
     )
     vmm = (len(runs) + 1) * wb + (256 << 20)
     results = []
     with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
-        for case, mode, dtype in runs:
+        for case, mode, quant in runs:
             if case == "reject":
                 res = case_reject(comm, args.n, k)
             else:
-                x = _Inputs(rank, world, args.n, k, dtype)
+                x = _Inputs(rank, world, args.n, k, quant)
                 with A2aGemmOp(
-                    comm, n=args.n, k=k, m_max=m_max, mode=mode, dtype=dtype
+                    comm, n=args.n, k=k, m_max=m_max, mode=mode, quant=quant
                 ) as op:
                     if case == "self_test":
                         op.self_test()
@@ -240,10 +240,10 @@ def main() -> int:
             if args.case != "all" or case == "reject":
                 key = case
             elif case == "self_test":
-                # fp8 keeps the key it always had.
-                key = "self_test" + ("/bf16" if dtype == "bf16" else "")
+                # ptpc keeps the key it always had.
+                key = "self_test" + ("/bf16" if quant == "bf16" else "")
             else:
-                key = f"{case}/{mode}" + ("/bf16" if dtype == "bf16" else "")
+                key = f"{case}/{mode}" + ("/bf16" if quant == "bf16" else "")
             results.append((key, res))
     for key, res in results:
         gathered = [None] * world

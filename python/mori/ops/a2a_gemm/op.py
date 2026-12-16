@@ -26,8 +26,8 @@ After Ulysses attention every rank holds every token for its own head shard,
 of ``K``. Every rank passes its shard and the same ``B [N, K]`` and gets back
 ``C [M, N]`` bf16 for its own tokens.
 
-``dtype`` picks the GEMM: ``fp8`` with per-token x per-channel scales
-(``kernels.py``), or ``bf16``, plain bf16 operands and no scales
+``quant`` picks the GEMM, as on ``GemmA2AOp``: ``ptpc``, fp8 with per-token x
+per-channel scales (``kernels.py``), or ``bf16``, plain bf16 operands and no scales
 (``kernels_bf16.py``), which also takes an ``M`` that is not whole 256-row
 tiles, in 128-row granules (MiniMax-H3's 3968 tokens per rank).
 
@@ -69,7 +69,7 @@ from .layout import BF16_BYTES, FP8_BYTES, GRANULE_M, MAX_CHUNKS, A2aGemmConfig
 
 MODES = ("fused", "split")
 #: The GEMM's operands: per-token x per-channel scaled fp8, or plain bf16.
-DTYPES = ("fp8", "bf16")
+QUANTS = ("ptpc", "bf16")
 #: The tile the op compiles. ``BLOCK_M=128`` is expressible and slower (README).
 BLOCK_M = 256
 BLOCK_N = 256
@@ -127,9 +127,9 @@ def bf16_bands(m: int, want: int) -> int:
     return 1
 
 
-def _chunks(m: int, world_size: int, dtype: str, chunks: int | None) -> int:
-    """Bands for this M: the request or the dtype's default, made valid."""
-    if dtype == "bf16":
+def _chunks(m: int, world_size: int, quant: str, chunks: int | None) -> int:
+    """Bands for this M: the request or the quant's default, made valid."""
+    if quant == "bf16":
         return bf16_bands(m, BF16_CHUNKS if chunks is None else chunks)
     if chunks is None:
         return default_chunks(m, world_size)
@@ -140,25 +140,25 @@ def _chunks(m: int, world_size: int, dtype: str, chunks: int | None) -> int:
     return 1
 
 
-def _granule(dtype: str) -> int:
+def _granule(quant: str) -> int:
     """M rounds up to this: whole 256-row tiles for fp8, 128-row granules for
     bf16, whose last tile may be partial."""
-    return GRANULE_M if dtype == "bf16" else BLOCK_M
+    return GRANULE_M if quant == "bf16" else BLOCK_M
 
 
-def _window_bytes(world_size: int, k: int, m_max: int, dtype: str, chunks) -> int:
+def _window_bytes(world_size: int, k: int, m_max: int, quant: str, chunks) -> int:
     """The window every M up to ``m_max`` fits in. ``recv`` slots are whole
     bands (``recv_slot_bytes``), so with uneven bands a smaller M can need more
     than ``m_max`` at one band; take the largest."""
-    eb = BF16_BYTES if dtype == "bf16" else FP8_BYTES
-    g = _granule(dtype)
+    eb = BF16_BYTES if quant == "bf16" else FP8_BYTES
+    g = _granule(quant)
     return max(
         A2aGemmConfig(
             world_size,
             m,
             k,
             BLOCK_M,
-            _chunks(m, world_size, dtype, chunks),
+            _chunks(m, world_size, quant, chunks),
             elem_bytes=eb,
         ).window_bytes
         for m in range(g, m_max + 1, g)
@@ -185,18 +185,18 @@ class A2aGemmOp:
         chunks: int | None = None,
         wait: str | None = None,
         acquire: str = "inv",
-        dtype: str = "fp8",
+        quant: str = "ptpc",
     ):
         """``chunks`` / ``wait`` override the per-M defaults (``default_chunks``
-        and ``default_wait`` for fp8, ``BF16_CHUNKS`` and ``BF16_WAIT`` for
+        and ``default_wait`` for ptpc, ``BF16_CHUNKS`` and ``BF16_WAIT`` for
         bf16). ``acquire="none"`` is what the README's fp8 tables use; it relies
         on cco's default uncached window, so the default is ``inv``."""
         self._closed = True  # a failed constructor leaves close() a no-op
         self.mem = self.win = self.dev_comm = None
         self._cache: dict[int, _Plan] = {}
 
-        if dtype not in DTYPES:
-            raise ValueError(f"dtype={dtype!r} is not one of {DTYPES}")
+        if quant not in QUANTS:
+            raise ValueError(f"quant={quant!r} is not one of {QUANTS}")
         if mode not in MODES:
             raise ValueError(f"mode={mode!r} is not one of {MODES}")
         if wait is not None and wait not in WAIT_MODES:
@@ -214,15 +214,15 @@ class A2aGemmOp:
         self.world_size = comm.nranks
         self.n, self.k = n, k
         self.mode, self.chunks, self.wait, self.acquire = mode, chunks, wait, acquire
-        self.dtype = dtype
-        self.elem_bytes = BF16_BYTES if dtype == "bf16" else FP8_BYTES
+        self.quant = quant
+        self.elem_bytes = BF16_BYTES if quant == "bf16" else FP8_BYTES
         self.m_max = self.padded_m(m_max)
         # Validates world_size and K (a whole number of K steps per source, and
         # at least two of them) before anything is allocated.
         cap = self._config(self.m_max, 1)
         cap.validate()
         self.k_shard = cap.k_shard
-        self.window_bytes = _window_bytes(self.world_size, k, self.m_max, dtype, chunks)
+        self.window_bytes = _window_bytes(self.world_size, k, self.m_max, quant, chunks)
         try:
             self.mem = comm.alloc_mem(self.window_bytes)
             self.win = comm.register_window(self.mem.ptr, self.mem.size)
@@ -271,20 +271,20 @@ class A2aGemmOp:
         *,
         k: int,
         m_max: int,
-        dtype: str = "fp8",
+        quant: str = "ptpc",
         chunks: int | None = None,
     ) -> int:
         """Window bytes the constructor will allocate, for sizing the
         communicator's VMM before the op exists. Pass the constructor's
         ``chunks``: bf16's uneven bands pad the recv slots, so its window
         depends on them."""
-        if dtype not in DTYPES:
-            raise ValueError(f"dtype={dtype!r} is not one of {DTYPES}")
+        if quant not in QUANTS:
+            raise ValueError(f"quant={quant!r} is not one of {QUANTS}")
         if chunks is not None and not 1 <= chunks <= MAX_CHUNKS:
             raise ValueError(f"chunks must be in [1, {MAX_CHUNKS}], got {chunks}")
-        g = _granule(dtype)
+        g = _granule(quant)
         cap = (m_max + g - 1) // g * g
-        return _window_bytes(world_size, k, cap, dtype, chunks)
+        return _window_bytes(world_size, k, cap, quant, chunks)
 
     # --- shapes ------------------------------------------------------------
 
@@ -293,16 +293,16 @@ class A2aGemmOp:
         (fp8) or to a 128-row granule (bf16)."""
         if m < 1:
             raise ValueError(f"m must be >= 1, got {m}")
-        g = _granule(self.dtype)
+        g = _granule(self.quant)
         return (m + g - 1) // g * g
 
     def chunks_for(self, m: int) -> int:
-        return _chunks(m, self.world_size, self.dtype, self.chunks)
+        return _chunks(m, self.world_size, self.quant, self.chunks)
 
     def wait_for(self, m: int) -> str:
         if self.wait is not None:
             return self.wait
-        return BF16_WAIT if self.dtype == "bf16" else default_wait(m, self.world_size)
+        return BF16_WAIT if self.quant == "bf16" else default_wait(m, self.world_size)
 
     def _config(self, m: int, chunks: int) -> A2aGemmConfig:
         return A2aGemmConfig(
@@ -310,7 +310,7 @@ class A2aGemmOp:
         )
 
     def _check_m(self, m: int) -> None:
-        g = _granule(self.dtype)
+        g = _granule(self.quant)
         if m % g:
             raise ValueError(f"M={m} must be a multiple of {g}; use padded_m()")
         if m > self.m_max:
@@ -337,7 +337,7 @@ class A2aGemmOp:
             wait=self.wait_for(m),
             acquire=self.acquire,
         )
-        if self.dtype == "bf16":
+        if self.quant == "bf16":
             gemm = compile_bf16_a2a_gemm(cfg, self.rank, **common)
         else:
             gemm = compile_a2a_gemm(cfg, self.rank, **common)
@@ -350,7 +350,7 @@ class A2aGemmOp:
 
     def send_buffer(self, m: int) -> torch.Tensor:
         """The ``[world*m, k_shard]`` slab ``__call__`` exchanges from, fp8 or
-        bf16 as the op's ``dtype``.
+        bf16 as the op's ``quant``.
 
         Rows ``[d*m, (d+1)*m)`` go to rank ``d``. Writing the attention output
         here directly, then passing this tensor as ``a``, skips a copy.
@@ -362,7 +362,7 @@ class A2aGemmOp:
         return from_gpu_ptr(
             self.mem.ptr + cfg.send_off,
             (self.world_size * m, self.k_shard),
-            torch.bfloat16 if self.dtype == "bf16" else torch.float8_e4m3fn,
+            torch.bfloat16 if self.quant == "bf16" else torch.float8_e4m3fn,
         )
 
     # --- the call ----------------------------------------------------------
@@ -379,13 +379,13 @@ class A2aGemmOp:
         ``a`` is ``[world*M, K/world]``: every token, this rank's head columns,
         M from :meth:`padded_m`. ``b`` is ``[N, K]``, identical on every rank.
 
-        fp8: ``a`` is fp8 and ``b`` went through
+        ``ptpc``: ``a`` is fp8 and ``b`` went through
         :func:`~mori.ops.gemm_ar.preshuffle_b`. ``a_scale`` is ``[M]`` fp32, one
         per token over all of K -- computed before quantization from the row
         maxima gathered across ranks, so it is local and never travels;
         ``b_scale`` is ``[N]`` fp32, per channel.
 
-        bf16: ``a`` and ``b`` are bf16, ``b`` as stored (no preshuffle), and
+        ``bf16``: ``a`` and ``b`` are bf16, ``b`` as stored (no preshuffle), and
         there are no scales.
 
         The result is overwritten by the next call with the same M.
@@ -410,7 +410,7 @@ class A2aGemmOp:
             send.copy_(a.contiguous().view(torch.uint8))
         # The GEMM's A: the window from send through recv, as int8 (fp8) or
         # int16 (bf16) elements.
-        op_view = torch.int16 if self.dtype == "bf16" else torch.int8
+        op_view = torch.int16 if self.quant == "bf16" else torch.int8
         operand = from_gpu_ptr(
             self.mem.ptr + cfg.send_off, (cfg.operand_bytes // eb,), op_view
         )
@@ -419,7 +419,7 @@ class A2aGemmOp:
         if self.mode == "split":
             plan.phases["push"](dc, win, stream=stream)
             plan.phases["barrier0"](dc, win, stream=stream)
-        if self.dtype == "bf16":
+        if self.quant == "bf16":
             plan.gemm(
                 operand,
                 b.contiguous().view(torch.int16).view(-1),
@@ -446,23 +446,23 @@ class A2aGemmOp:
         """Reject what the launch would reinterpret as bytes."""
         if tuple(b.shape) != (self.n, self.k):
             raise ValueError(f"b must be {(self.n, self.k)}, got {tuple(b.shape)}")
-        bf16 = self.dtype == "bf16"
+        bf16 = self.quant == "bf16"
         dtypes = (torch.bfloat16,) if bf16 else FP8_DTYPES
         for name, t in (("a", a), ("b", b)):
             if t.dtype not in dtypes:
                 raise ValueError(
                     f"{name} must be one of {[str(d) for d in dtypes]} for "
-                    f"dtype={self.dtype!r}, got {t.dtype}; the launch reinterprets "
+                    f"quant={self.quant!r}, got {t.dtype}; the launch reinterprets "
                     f"it as raw bytes"
                 )
             if t.device.type != "cuda":
                 raise ValueError(f"{name} must be on a GPU, got {t.device}")
         if bf16:
             if a_scale is not None or b_scale is not None:
-                raise ValueError("dtype='bf16' takes no scales")
+                raise ValueError("quant='bf16' takes no scales")
             return
         if a_scale is None or b_scale is None:
-            raise ValueError("dtype='fp8' needs a_scale and b_scale")
+            raise ValueError("quant='ptpc' needs a_scale and b_scale")
         for name, t, numel in (("a_scale", a_scale, m), ("b_scale", b_scale, self.n)):
             if t.dtype != torch.float32:
                 raise ValueError(f"{name} must be float32, got {t.dtype}")
@@ -546,7 +546,7 @@ class A2aGemmOp:
 __all__ = [
     "BF16_CHUNKS",
     "BF16_WAIT",
-    "DTYPES",
+    "QUANTS",
     "MODES",
     "A2aGemmOp",
     "bf16_bands",

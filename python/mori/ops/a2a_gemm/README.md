@@ -264,7 +264,7 @@ epilogue under Ulysses) rather than from block 0.
 mainloop: bf16 A per source segment, bf16 `B [N, K]` as stored (no preshuffle,
 no scales), bf16 C, over the same window (`A2aGemmConfig(elem_bytes=2)`) with
 the same poster, waits and closing barrier; `build_phases` serves both dtypes.
-Its tile is 128 or 256 rows by 128 or 256 columns. `A2aGemmOp(dtype="bf16")`
+Its tile is 128 or 256 rows by 128 or 256 columns. `A2aGemmOp(quant="bf16")`
 runs it at 256x256: `op(a, b)`, bf16 `a [world*M, K/world]` and the weight
 `b [N, K]` as stored, no scales, `M` padded to 128 rows (`padded_m`), four
 bands (`BF16_CHUNKS`, fewer when M has fewer row tiles) and `wait="tile"`
@@ -324,7 +324,7 @@ a = op.send_buffer(m)                # [world*m, K/world] fp8, in the window
 quantize_attention_output_into(a)    # or pass any [world*m, K/world] fp8 tensor
 c = op(a, b, a_scale, b_scale)       # [m, N] bf16; a_scale [m], b_scale [N]
 
-op16 = A2aGemmOp(comm, n=N, k=K, m_max=max_tokens_per_rank, dtype="bf16")
+op16 = A2aGemmOp(comm, n=N, k=K, m_max=max_tokens_per_rank, quant="bf16")
 a16 = op16.send_buffer(op16.padded_m(tokens_per_rank))  # bf16, in the window
 c16 = op16(a16, w_o_bf16)            # the weight as stored, no scales
 ```

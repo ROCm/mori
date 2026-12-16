@@ -129,7 +129,7 @@ def test_op_lands_at_the_fp8_floor(mode, cases):
 @requires_world
 @pytest.mark.parametrize("mode", ["fused", "split"])
 def test_bf16_op_lands_with_partial_tiles_and_uneven_bands(mode, cases):
-    """dtype="bf16": three M on one instance, two of them a partial last row
+    """quant="bf16": three M on one instance, two of them a partial last row
     tile, with 4, 4 and 2 bands; a call from ``send_buffer`` and graph replays
     at the partial M."""
     ranks = cases[f"correct/{mode}/bf16"]
@@ -141,10 +141,10 @@ def test_bf16_op_lands_with_partial_tiles_and_uneven_bands(mode, cases):
 
 @requires_world
 @pytest.mark.parametrize("mode", ["fused", "split"])
-@pytest.mark.parametrize("dtype", ["fp8", "bf16"])
-def test_back_to_back_with_a_late_rank(mode, dtype, cases):
+@pytest.mark.parametrize("quant", ["ptpc", "bf16"])
+def test_back_to_back_with_a_late_rank(mode, quant, cases):
     """No host sync between calls, and a different rank 20 ms late each time."""
-    key = f"skew/{mode}" + ("/bf16" if dtype == "bf16" else "")
+    key = f"skew/{mode}" + ("/bf16" if quant == "bf16" else "")
     bad = [(i, r["rels"]) for i, r in enumerate(cases[key]) if not r["ok"]]
     assert not bad, bad
 
@@ -158,7 +158,7 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
         assert r["bad_mode"].startswith("rejected: ValueError"), r
         assert r["bf16_ok"] == "accepted", r
         assert r["bf16_k_not_whole_steps"].startswith("rejected: ValueError"), r
-        assert r["bad_dtype"].startswith("rejected: ValueError"), r
+        assert r["bad_quant"].startswith("rejected: ValueError"), r
 
 
 @requires_world
