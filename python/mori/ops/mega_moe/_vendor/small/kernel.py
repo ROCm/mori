@@ -1478,13 +1478,13 @@ def compile_mega_moe_stage1(
     # fetch-add returns behind one row of its wave instead of all the token's rows.
     PROD_SPREAD = int(prod_spread)
     assert PROD_SPREAD >= 0
-    # mori g1_rev (role E2): the first G1_REV claims of an XCD slice take its first-round positions in reverse
+    # mori g1_rev: the first G1_REV claims of an XCD slice take its first-round positions in reverse
     # order. The producers claim last (after their sends), and a producer CTA is the older one of its CU, whose
     # weight stream runs ~1.5x faster than its sibling's: reversed, they take the slice's first m-tiles whole, so
     # those m-tiles' GEMM2 can start a round earlier. (A permutation of the claims: every unit runs as before.)
     G1_REV = int(g1_rev)
     assert G1_REV >= 0
-    # mori w1_touch (role E4; name _w1t{N}): while wave 0 waits for the plan, the other waves load the first
+    # mori w1_touch (name _w1t{N}): while wave 0 waits for the plan, the other waves load the first
     # W1_TOUCH & 31 128-K steps of W1 (and their scales) of the CTA's first GEMM1 unit into L2, one dword a 128 B
     # line, so the unit's first steps hit L2. The unit is the claim's position with every local expert one m-tile
     # (no counts needed); a wrong guess only costs the touch's bandwidth. Bit 32: the producer CTAs (which claim
@@ -1494,7 +1494,7 @@ def compile_mega_moe_stage1(
     assert W1_TOUCH & ~63 == 0 and W1_STEPS <= min(16, model_dim // 128) and (not W1_TOUCH or (W1_STEPS > 0
         and num_waves > 1 and not (n_major or g1_pair or en_order or int(g1_sk) > 1 or sh_slice_w
         or sh_prod_xcd))), "w1_touch: plain m-major claims only"
-    # mori pg_touch (role r18e; name _pgt{N}): while wave 0 waits for the plan, waves 1-3 of the first PG_CTAS
+    # mori pg_touch (name _pgt{N}): while wave 0 waits for the plan, waves 1-3 of the first PG_CTAS
     # claimers of each XCD load one dword every 64 KiB (bit 3: 2 MiB) of weights read later in the call, so their
     # pages' translations (and lines) are warm: bit 0 the shared down weight and its scales, bit 1 the shared
     # gate_up and its scales, bit 2 the routed W2 and its scale. Bit 4: one dword a 128 B line of the shared gate_up
@@ -1504,11 +1504,11 @@ def compile_mega_moe_stage1(
     PG_CTAS = (PG_TOUCH >> 8) & 15 or 8
     PG_LCTAS = (PG_TOUCH >> 12) & 63 or 48
     assert PG_TOUCH & ~((1 << 18) - 1) == 0 and (not PG_TOUCH & 19 or v41_shared) and num_waves > 1, "pg_touch"
-    # mori sh_wcm (role r18e; name _swc{N}): the shared GEMM1 / GEMM2 weight loads' cache policy (bits 0-4 / 8-12;
+    # mori sh_wcm (name _swc{N}): the shared GEMM1 / GEMM2 weight loads' cache policy (bits 0-4 / 8-12;
     # 0: the default, as before).
     SH_WCM1, SH_WCM2 = int(sh_wcm) & 31, (int(sh_wcm) >> 8) & 31
     assert not sh_wcm or v41_shared, "sh_wcm: shared mode only"
-    # mori front_split (role r18h; name _fs{S}): the producers send the rows' 1024-value chunks 0..S-1 (with every
+    # mori front_split (name _fs{S}): the producers send the rows' 1024-value chunks 0..S-1 (with every
     # scale, count and slot) first, meet at a rank-local barrier and flag the destinations (source flag = expected -
     # _FS_FLAG_OFF), then the chunks S..; the plan waits for that flag, and a GEMM1 unit waits for the final source
     # flags only before its activation loads of K step 8 * S. Routed-only, one token a producer wave.
@@ -1521,7 +1521,7 @@ def compile_mega_moe_stage1(
         "front_split: routed-only, global counters, one token a producer wave"
     assert not FRONT_SPLIT or int(direct_done) <= _FS_FLAG_OFF, "front_split: direct_done sums must stay below the phase-1 flag"
     assert not (FRONT_SPLIT and int(g1_hand)), "front_split and g1_hand are untested together"
-    # mori w2s_touch (role r18g; name _w2s{N}): GEMM2 reads the W2 scales through L2 (default policy; the weights are
+    # mori w2s_touch (name _w2s{N}): GEMM2 reads the W2 scales through L2 (default policy; the weights are
     # nt), so a cold call misses them in every K step. While wave 0 waits for the plan, waves 1-3 of the chosen CTAs
     # load one dword of every 128 B line of the W2 scales of their XCD's predicted GEMM2 experts (as w1_touch: every
     # local expert one m-tile). N bit 0: the consumer CTAs, bit 1: the producers (after their sends).
@@ -1739,7 +1739,7 @@ def compile_mega_moe_stage1(
     plan_src_words = plan_chunks * 64 * fz_npes if LOCAL_COUNTS else 4
     # pair_plan (no local_counts): plan_src holds per expert slot its inclusive work-item tile count.
     plan_src_words = plan_chunks * 64 if PAIR_PLAN else plan_src_words
-    # mori g_deal (role r18f; name _gd1): when every local expert is one m-tile, the XCD slices take the m-tiles
+    # mori g_deal (name _gd1): when every local expert is one m-tile, the XCD slices take the m-tiles
     # dealt by row count (most rows first, snake order over the 8 XCDs) instead of in expert order, so no XCD holds
     # most of the full-height m-tiles. A permutation of the m-tiles: every unit computes as before. The table
     # (virtual m-tile -> m-tile) sits past the GEMM2 scratch words.

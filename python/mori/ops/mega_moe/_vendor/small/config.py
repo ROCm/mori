@@ -1584,7 +1584,7 @@ KERNEL_KWARGS_EP4 = {
 #: (front_split=20: chunks 0-3 of 6 with the scales, counts and slots, a phase-1 source flag, then chunks 4-5 without
 #: a producer barrier): the plan and GEMM1 start on the first part, each GEMM1 unit checks the final flags before K
 #: step 32. Per call (chain 8, both orders) warm T 112-184 -1.6..-4.7 us, cold T 128-184 -1.5..-5.3; T 96-112 within
-#: +-2. Not bucket 64 (sign follows the arm order), bucket 256 (T 192-224 0..+2.8) nor EP8 (r18h, records/c26_r18h.md).
+#: +-2. Not bucket 64 (sign follows the arm order), bucket 256 (T 192-224 0..+2.8) nor EP8.
 _EP4_ROWS = {
     64: dict(g1_rev=64, g2_pf=2, w1_touch=6),
     128: dict(
