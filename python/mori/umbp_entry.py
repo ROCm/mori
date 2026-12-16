@@ -59,7 +59,10 @@ and mori only; ``mori.umbp`` (the native module) is imported when a command runs
 
 Watermarks, run-time parameters and the object listing need a store that has them; without, the
 command says so and exits non-zero. A change the store rejects leaves what was in force.
-``python -m mori.umbp_entry ...`` is the same command.
+``python -m mori.umbp_entry ...`` is the same command. A command's options follow its name.
+
+Each command is one entry of COMMANDS: what it adds to its own parser, and what it runs. A new
+command is one more entry.
 """
 
 from __future__ import annotations
@@ -69,6 +72,8 @@ import json
 import os
 import sys
 import time
+from dataclasses import dataclass
+from typing import Callable
 
 
 ADDRESS_ENV = "UMBP_STANDALONE_ADDRESS"
@@ -102,138 +107,35 @@ def client(address=None, wait_s=None):
     return UMBPClient(config)
 
 
-def main(argv=None, stdin=None) -> None:
-    ap = argparse.ArgumentParser(
-        prog="mori umbp",
-        description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    ap.add_argument(
-        "cmd", choices=("state", "apply", "objects", "profile", "tune", "settings")
-    )
-    ap.add_argument(
-        "--address",
-        help=f"the standalone server's socket (else the environment's {ADDRESS_ENV})",
-    )
-    ap.add_argument(
-        "--wait-s",
-        type=float,
-        help="how long to wait for the server to answer (the client's own bound, 30 s, if not given)",
-    )
-    ap.add_argument(
-        "--slice-us",
-        type=int,
-        default=20,
-        help="objects: how long the store's lock is held at a time",
-    )
-    ap.add_argument(
-        "--gap-us", type=int, default=50, help="objects: the pause between two holds"
-    )
-    ap.add_argument(
-        "--budget-s",
-        type=float,
-        default=30.0,
-        help="objects: give the listing up after this long",
-    )
-    ap.add_argument("--out", help="profile: the file the samples go to")
-    ap.add_argument(
-        "--for", dest="for_s", type=float, default=3600.0, help="profile: seconds"
-    )
-    ap.add_argument(
-        "--every",
-        type=float,
-        default=30.0,
-        help="profile, settings: seconds between two samples",
-    )
-    ap.add_argument(
-        "--metrics-url", help="profile, settings: the store's Prometheus page"
-    )
-    ap.add_argument("--host", default="127.0.0.1", help="settings: where it listens")
-    ap.add_argument("--port", type=int, default=9400, help="settings: its port")
-    ap.add_argument(
-        "--admin-key-env",
-        help="settings: the environment variable that holds the management credential",
-    )
-    ap.add_argument(
-        "--open-writes",
-        action="store_true",
-        help="settings: a write needs no credential (only behind a gateway that checks)",
-    )
-    ap.add_argument(
-        "--window",
-        type=float,
-        default=3600.0,
-        help="settings: seconds of samples the advice is read from",
-    )
-    ap.add_argument("--profile", help="tune: a profile file")
-    ap.add_argument(
-        "--pages", help="tune: a log of metrics pages beside a log of states"
-    )
-    ap.add_argument(
-        "--demand",
-        type=float,
-        default=0.9,
-        help="tune: the share of the keys asked for again the store should last for",
-    )
-    ap.add_argument(
-        "--chain", default="kv", help="tune, settings: the chain pools, comma-separated"
-    )
-    ap.add_argument(
-        "--tiers", help="tune, settings: the store's media, top first (DRAM,SSD)"
-    )
-    ap.add_argument(
+def _lists(text: str) -> tuple:
+    """A comma-separated option as its items."""
+    return tuple(x for x in (text or "").split(",") if x)
+
+
+def _tuning(p) -> None:
+    """What `tune` and `settings` are told of the deployment."""
+    p.add_argument("--chain", default="kv", help="the chain pools, comma-separated")
+    p.add_argument("--tiers", help="the store's media, top first (DRAM,SSD)")
+    p.add_argument(
         "--protect",
         default="",
-        help="tune, settings: classes that keep their rule, comma-separated (umbp.<pool>.<tag>)",
+        help="classes that keep their rule, comma-separated (umbp.<pool>.<tag>)",
     )
-    a = ap.parse_args(argv)
-    if a.cmd == "tune":
-        return tune(a)
-    try:
-        c = client(a.address, a.wait_s)
-    except ValueError as e:
-        sys.exit(str(e))
-    except (
-        RuntimeError
-    ) as e:  # nobody answers there: the client gives up after its own wait
-        sys.exit(f"cannot reach a store at {address_of(a.address)}: {e}")
-    if a.cmd == "objects":
-        return objects(c, a.slice_us, a.gap_us, a.budget_s)
-    if a.cmd == "profile":
-        return profile(c, a)
-    if a.cmd == "settings":
-        return settings(c, a)
-    wrote = ""
-    if a.cmd == "apply":
-        try:
-            op = json.load(stdin or sys.stdin)
-            if "pool" in op:
-                wrote, args = "table", (op["pool"], json.dumps(op["table"]))
-            elif "param" in op:
-                wrote, args = "param", (op["param"], op["value"])
-            else:
-                wrote, args = "marks", (op["tier"], op["high"], op["low"])
-        except (ValueError, KeyError, TypeError) as e:
-            sys.exit(
-                f"apply: stdin is not one write ({type(e).__name__}: {e}); it is one of "
-                '{"pool": P, "table": {...}}, {"tier": T, "high": H, "low": L}, '
-                '{"param": NAME, "value": V}'
-            )
-        call, lacking = {
-            "table": ("set_pool_rules", "this store has no pool rules"),
-            "param": ("set_runtime_param", "this store has no run-time parameters"),
-            "marks": (
-                "set_eviction_watermarks",
-                "this store's watermarks cannot be set at run time",
-            ),
-        }[wrote]
-        if not hasattr(c, call):
-            sys.exit(lacking)
-        try:
-            getattr(c, call)(*args)
-        except ValueError as e:
-            # a table or a pair is taken whole or not at all: what was in force stays
-            sys.exit(f"rejected by UMBP: {e}")
+
+
+def _page_reader(url: str):
+    """() -> the text of the metrics page at `url`."""
+    from urllib.request import urlopen
+
+    def page() -> str:
+        with urlopen(url, timeout=10) as r:
+            return r.read().decode()
+
+    return page
+
+
+# ------------------------------------------------------------------------------ state, apply
+def _print_state(c, wrote: str = "") -> None:
     text = c.get_pool_rules_state()
     if not text:
         if wrote in ("param", "marks"):
@@ -242,18 +144,68 @@ def main(argv=None, stdin=None) -> None:
     print(text)
 
 
-def profile(c, a) -> None:
-    from urllib.request import urlopen
+def state(c, a, stdin=None) -> None:
+    _print_state(c)
 
+
+# What `apply` writes, by the keys of its object: (the client's call, the call's arguments of
+# the object, what a store without the call is told).
+WRITES = {
+    "table": (
+        "set_pool_rules",
+        lambda op: (op["pool"], json.dumps(op["table"])),
+        "this store has no pool rules",
+    ),
+    "param": (
+        "set_runtime_param",
+        lambda op: (op["param"], op["value"]),
+        "this store has no run-time parameters",
+    ),
+    "marks": (
+        "set_eviction_watermarks",
+        lambda op: (op["tier"], op["high"], op["low"]),
+        "this store's watermarks cannot be set at run time",
+    ),
+}
+
+
+def apply(c, a, stdin=None) -> None:
+    try:
+        op = json.load(stdin or sys.stdin)
+        wrote = "table" if "pool" in op else "param" if "param" in op else "marks"
+        call, arguments, lacking = WRITES[wrote]
+        args = arguments(op)
+    except (ValueError, KeyError, TypeError) as e:
+        sys.exit(
+            f"apply: stdin is not one write ({type(e).__name__}: {e}); it is one of "
+            '{"pool": P, "table": {...}}, {"tier": T, "high": H, "low": L}, '
+            '{"param": NAME, "value": V}'
+        )
+    if not hasattr(c, call):
+        sys.exit(lacking)
+    try:
+        getattr(c, call)(*args)
+    except ValueError as e:
+        # a table or a pair is taken whole or not at all: what was in force stays
+        sys.exit(f"rejected by UMBP: {e}")
+    _print_state(c, wrote)
+
+
+# ---------------------------------------------------------------------------------- profile
+def _profile_options(p) -> None:
+    p.add_argument("--out", help="the file the samples go to")
+    p.add_argument("--for", dest="for_s", type=float, default=3600.0, help="seconds")
+    p.add_argument(
+        "--every", type=float, default=30.0, help="seconds between two samples"
+    )
+    p.add_argument("--metrics-url", help="the store's Prometheus page")
+
+
+def profile(c, a, stdin=None) -> None:
     from mori.umbp_tuning import autotune
 
     if not a.out:
         sys.exit("profile: give --out, the file the samples go to")
-
-    def page() -> str:
-        with urlopen(a.metrics_url, timeout=10) as r:
-            return r.read().decode()
-
     with open(a.out, "a") as f:
 
         def write(line):
@@ -262,7 +214,7 @@ def profile(c, a) -> None:
 
         n = autotune.record(
             c.get_pool_rules_state,
-            page if a.metrics_url else None,
+            _page_reader(a.metrics_url) if a.metrics_url else None,
             a.for_s,
             a.every,
             write,
@@ -270,9 +222,65 @@ def profile(c, a) -> None:
     print(f"{n} samples in {a.out}", file=sys.stderr)
 
 
-def settings(c, a) -> None:
+# ------------------------------------------------------------------------------------- tune
+def _tune_options(p) -> None:
+    p.add_argument("--profile", help="a profile file")
+    p.add_argument("--pages", help="a log of metrics pages beside a log of states")
+    p.add_argument(
+        "--demand",
+        type=float,
+        default=0.9,
+        help="the share of the keys asked for again the store should last for",
+    )
+    _tuning(p)
+
+
+def tune(a) -> None:
+    from mori.umbp_tuning import autotune
+
+    if not a.profile:
+        sys.exit("tune: give --profile, a file `mori umbp profile` wrote")
+    got = autotune.tune(
+        autotune.load(a.profile, a.pages),
+        chain=_lists(a.chain),
+        tiers=_lists(a.tiers) or None,
+        demand=a.demand,
+        protect=_lists(a.protect),
+    )
+    for line in got["text"]:
+        print(line, file=sys.stderr)
+    for op in autotune.ops(got["tables"]):
+        print(op)
+
+
+# --------------------------------------------------------------------------------- settings
+def _settings_options(p) -> None:
+    p.add_argument("--host", default="127.0.0.1", help="where it listens")
+    p.add_argument("--port", type=int, default=9400, help="its port")
+    p.add_argument(
+        "--admin-key-env",
+        help="the environment variable that holds the management credential",
+    )
+    p.add_argument(
+        "--open-writes",
+        action="store_true",
+        help="a write needs no credential (only behind a gateway that checks)",
+    )
+    p.add_argument(
+        "--window",
+        type=float,
+        default=3600.0,
+        help="seconds of samples the advice is read from",
+    )
+    p.add_argument(
+        "--every", type=float, default=30.0, help="seconds between two samples"
+    )
+    p.add_argument("--metrics-url", help="the store's Prometheus page")
+    _tuning(p)
+
+
+def settings(c, a, stdin=None) -> None:
     import threading
-    from urllib.request import urlopen
 
     from mori.umbp_tuning import settings as api
 
@@ -284,17 +292,12 @@ def settings(c, a) -> None:
             "settings: no --admin-key-env: every write is refused (403)",
             file=sys.stderr,
         )
-
-    def page() -> str:
-        with urlopen(a.metrics_url, timeout=10) as r:
-            return r.read().decode()
-
     store = api.Store(
         c,
-        chain=tuple(x for x in a.chain.split(",") if x),
-        tiers=tuple(a.tiers.split(",")) if a.tiers else None,
-        protect=tuple(x for x in a.protect.split(",") if x),
-        page=page if a.metrics_url else None,
+        chain=_lists(a.chain),
+        tiers=_lists(a.tiers) or None,
+        protect=_lists(a.protect),
+        page=_page_reader(a.metrics_url) if a.metrics_url else None,
         window_s=a.window,
         every_s=a.every,
     )
@@ -304,22 +307,84 @@ def settings(c, a) -> None:
     server.serve_forever()
 
 
-def tune(a) -> None:
-    from mori.umbp_tuning import autotune
-
-    if not a.profile:
-        sys.exit("tune: give --profile, a file `mori umbp profile` wrote")
-    got = autotune.tune(
-        autotune.load(a.profile, a.pages),
-        chain=tuple(x for x in a.chain.split(",") if x),
-        tiers=tuple(a.tiers.split(",")) if a.tiers else None,
-        demand=a.demand,
-        protect=tuple(x for x in a.protect.split(",") if x),
+# ---------------------------------------------------------------------------------- objects
+def _objects_options(p) -> None:
+    p.add_argument(
+        "--slice-us",
+        type=int,
+        default=20,
+        help="how long the store's lock is held at a time",
     )
-    for line in got["text"]:
-        print(line, file=sys.stderr)
-    for op in autotune.ops(got["tables"]):
-        print(op)
+    p.add_argument("--gap-us", type=int, default=50, help="the pause between two holds")
+    p.add_argument(
+        "--budget-s",
+        type=float,
+        default=30.0,
+        help="give the listing up after this long",
+    )
+
+
+def _objects(c, a, stdin=None) -> None:
+    objects(c, a.slice_us, a.gap_us, a.budget_s)
+
+
+@dataclass(frozen=True)
+class Command:
+    run: Callable  # (client, args, stdin) for a command that reaches a store, else (args)
+    help: str
+    options: Callable = (
+        lambda parser: None
+    )  # adds the command's own options to its parser
+    store: bool = (
+        True  # it reaches a store: --address and --wait-s, and a client to run with
+    )
+
+
+COMMANDS = {
+    "state": Command(state, "the pool-rules state, JSON on stdout"),
+    "apply": Command(apply, "one write, JSON on stdin, then the state after it"),
+    "objects": Command(_objects, "the stored objects of the classes", _objects_options),
+    "profile": Command(profile, "record a profile of the store", _profile_options),
+    "tune": Command(
+        tune, "the rule table a profile speaks for", _tune_options, store=False
+    ),
+    "settings": Command(settings, "serve the settings document", _settings_options),
+}
+
+
+def main(argv=None, stdin=None) -> None:
+    ap = argparse.ArgumentParser(
+        prog="mori umbp",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="|".join(COMMANDS))
+    for name, command in COMMANDS.items():
+        p = sub.add_parser(name, help=command.help, description=command.help)
+        if command.store:
+            p.add_argument(
+                "--address",
+                help=f"the standalone server's socket (else the environment's {ADDRESS_ENV})",
+            )
+            p.add_argument(
+                "--wait-s",
+                type=float,
+                help="how long to wait for the server to answer (the client's own bound, 30 s, if not given)",
+            )
+        command.options(p)
+    a = ap.parse_args(argv)
+    command = COMMANDS[a.cmd]
+    if not command.store:
+        return command.run(a)
+    try:
+        c = client(a.address, a.wait_s)
+    except ValueError as e:
+        sys.exit(str(e))
+    except (
+        RuntimeError
+    ) as e:  # nobody answers there: the client gives up after its own wait
+        sys.exit(f"cannot reach a store at {address_of(a.address)}: {e}")
+    return command.run(c, a, stdin)
 
 
 def objects(c, slice_us: int, gap_us: int, budget_s: float, out=None) -> None:
