@@ -243,7 +243,13 @@ op.warmup(expert_weights=layers[0])
 ```
 
 - `m_max` is the largest token count one rank passes in one call, rounded up
-  to a power of two: the per-rank share of the largest prefill chunk.
+  to a power of two: the per-rank share of the largest prefill chunk. With
+  `--max-num-batched-tokens 32768` that is `m_max=32768`: at EP8 a call above
+  16384 tokens runs as two passes (section 7), at the same time as two calls.
+- EP4 (4 ranks x 32 experts) is the same code with `world=4`; one pass holds
+  32768 tokens. `MM_PASS_MAX=16384` (the same on every rank) runs larger calls
+  as 16384-token passes instead: 0.7-2 % faster at T 4096-16384 and 32768,
+  0.3 % slower at 24576.
 - `warmup()` compiles every variant. For M3 at `m_max` 16384 with
   `small=512` that is 7 builds and 10 small-path buckets (bucket 176 reuses
   bucket 128's kernel): about 110 s with an empty JIT cache, 50 s with a filled one. Keep `MORI_JIT_CACHE_DIR` (default
@@ -287,8 +293,13 @@ def moe_forward(layer, x, topk_weights, topk_ids, max_tokens):
   ATOM's `MiniMaxM3MLP` output added to the routed output in bf16
   (`routed.add_(shared)`). It runs on the small path only: the constructor
   refuses `shared_inter=` (`ValueError`) unless the small path is on and
-  `m_max` is at most its capacity. Its cost is in the table after this
-  list.
+  `m_max` is at most its capacity. To use it next to prefill, create a second
+  instance with `m_max=512` and `shared_inter=`, pick the instance per call by
+  `max_tokens` (the same on every rank: `<= 512` takes it), and add the shared
+  expert in the model for the large instance's calls; size the communicator
+  for both. Its cost is in the table after this list: at EP4 it saves 2-17 us
+  per layer at 16-88 and 160-256 tokens; at EP8 the routed-only call plus the
+  model's shared expert is as fast or faster at most token counts.
 - **Shared expert.** Otherwise compute it in the model and add it to the
   output, on the same stream, before or after the call. It cannot run beside
   the call on a side stream. The grid fills every CU, and a workgroup that
