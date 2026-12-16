@@ -38,7 +38,11 @@ case (N, m_max, the M called):
   M = m_max = 7 at N=2560, and M=102 at N=2688 with m_max=128 (the slot is sized for
   M=102). A re-arm past the slot only hangs when it races a unit in flight, so the edge
   M is called back to back many times; after each synchronised call there, the units
-  such a re-arm would hit are read back (:func:`_edge_units_hold_data`).
+  such a re-arm would hit are read back (:func:`_edge_units_hold_data`);
+- **refusals:** a transposed ``a_scale`` raises ValueError, a call after ``close()``
+  RuntimeError;
+- **a launch's own error:** with a HIP error left on the thread just before it, the
+  quant's launch still returns 0.
 
 Prints ``RESULT_JSON {...}`` on rank 0 and exits non-zero on any failure. Every rank
 dumps its stacks and exits after ``--timeout`` seconds, so a hung kernel fails the run
@@ -246,7 +250,43 @@ def run_case(case, gloo, rank, world, dev, fails, stats):
                 fails.append(f"{tag} M={m}: call {i} after the counter preset differs")
     torch.cuda.synchronize()
     del graph
+
+    # A strided operand is refused, not read in the wrong order: a transposed a_scale.
+    m = max(ms)
+    strided = (
+        torch.full((n // 16, m), 127, dtype=torch.uint8, device=dev).view(E8M0).t()
+    )
+    try:
+        op(x_in[m].view(FP8), w, strided, w_scale)
+        fails.append(f"{tag}: a non-contiguous a_scale was accepted")
+    except ValueError as e:
+        if "non-contiguous" not in str(e):
+            fails.append(f"{tag}: a non-contiguous a_scale was refused with {e}")
+
+    # A launch reports its own error, not one an earlier call left on this thread: plant
+    # one (hipSetDevice of a device that does not exist), then launch the quant at once.
+    x = sets[m][0]
+    q8 = torch.empty(x.shape, dtype=torch.uint8, device=dev)
+    sc = torch.empty(x.shape[0], x.shape[1] // 32, dtype=torch.uint8, device=dev)
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    torch.cuda.synchronize()
+    lib = op._lib  # its HIP runtime's symbols, through the library's own dependencies
+    if lib.hipSetDevice(9999) == 0 or lib.hipPeekAtLastError() == 0:
+        fails.append(f"{tag}: could not leave a HIP error behind")
+    elif lib.arq_quant(
+        x.data_ptr(), q8.data_ptr(), sc.data_ptr(), x.numel() // 8, stream
+    ):
+        fails.append(f"{tag}: the quant's launch reported an earlier call's error")
+    lib.hipGetLastError()  # never leave it for torch's next launch check
+    torch.cuda.synchronize()
+
     op.close()
+    try:
+        op(x_in[m].view(FP8), w, a_scale[m], w_scale)
+        fails.append(f"{tag}: a call after close() was accepted")
+    except RuntimeError as e:
+        if "closed" not in str(e):
+            fails.append(f"{tag}: a call after close() raised {e}")
 
 
 def main():
