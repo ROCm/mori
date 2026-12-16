@@ -309,11 +309,12 @@ class GemmAllReduceDecodeOp:
 
     A call takes, per rank, ``a_fp8 [M, K]`` float8_e4m3fn with ``a_scale [M, K/32]``
     float8_e8m0fnu (1x32), and the rank's weight shard ``w [N, K]`` through
-    :func:`preshuffle_w` with ``w_scale [N/32, K/32]`` float8_e8m0fnu (32x32), all on the
-    op's device; it checks their dtypes, shapes and device on the host. It returns
-    ``y = sum over ranks of dequant(a) @ dequant(w).T`` as ``[M, N]`` BF16, and ``y_fp8``
-    ``[M, N]`` float8_e4m3fn with ``y_scale [M, N/32]`` float8_e8m0fnu, its MXFP8 1x32
-    quant. The outputs are views of buffers this op owns, rewritten by the next call.
+    :func:`preshuffle_w` with ``w_scale [N/32, K/32]`` float8_e8m0fnu (32x32), all
+    contiguous on the op's device; it checks their dtypes, shapes, device and layout on
+    the host. It returns ``y = sum over ranks of dequant(a) @ dequant(w).T`` as
+    ``[M, N]`` BF16, and ``y_fp8`` ``[M, N]`` float8_e4m3fn with ``y_scale [M, N/32]``
+    float8_e8m0fnu, its MXFP8 1x32 quant. The outputs are views of buffers this op owns,
+    rewritten by the next call.
 
     The call runs on the current stream of the op's device, whichever device is current,
     with no host synchronisation, and can be captured in a CUDA graph. Rows are
@@ -465,8 +466,10 @@ class GemmAllReduceDecodeOp:
         return self._plans[m]
 
     def _check_operands(self, a_fp8, w_preshuffled, a_scale, w_scale) -> int:
-        """M of a call, once its operands' dtypes, shapes and device are what the GEMM
-        takes (host-side only: nothing here runs in a graph replay)."""
+        """M of a call, once its operands' dtypes, shapes, device and layout are what the
+        GEMM takes (host-side only: nothing here runs in a graph replay). The GEMMs read
+        raw row-major pointers, so a strided view (a transposed scale, a column slice)
+        would be read in the wrong order."""
         n, k = self.n, self.k
         m = a_fp8.shape[0] if a_fp8.dim() == 2 else None
         fp8, e8m0 = torch.float8_e4m3fn, torch.float8_e8m0fnu
@@ -476,11 +479,18 @@ class GemmAllReduceDecodeOp:
             ("w_preshuffled", w_preshuffled, fp8, (n, k)),
             ("w_scale", w_scale, e8m0, (n // 32, k // 32)),
         ):
-            if t.dtype != dtype or tuple(t.shape) != shape or t.device != self.device:
+            if (
+                t.dtype != dtype
+                or tuple(t.shape) != shape
+                or t.device != self.device
+                or not t.is_contiguous()
+            ):
                 want = ", ".join("M" if d is None else str(d) for d in shape)
+                strided = "" if t.is_contiguous() else "a non-contiguous "
                 raise ValueError(
-                    f"GemmAllReduceDecodeOp: {name} must be [{want}] {dtype} on "
-                    f"{self.device}, not {list(t.shape)} {t.dtype} on {t.device}"
+                    f"GemmAllReduceDecodeOp: {name} must be a contiguous [{want}] {dtype} "
+                    f"on {self.device}, not {strided}{list(t.shape)} {t.dtype} on "
+                    f"{t.device}"
                 )
         return m
 

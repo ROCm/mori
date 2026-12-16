@@ -29,7 +29,8 @@ op.close()
 - **Rows are independent**, so padded rows of `a` never reach the valid ones.
 - **The call** runs on the current stream of the op's device, whichever device is current,
   with no host synchronisation. It checks its operands' dtypes, shapes and device on the
-  host.
+  host, and that they are contiguous: the GEMMs read raw row-major pointers, so a strided
+  view (a transposed scale, a column slice) is refused rather than read in the wrong order.
 
 ## How it works
 
