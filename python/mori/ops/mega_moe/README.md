@@ -125,6 +125,140 @@ tokens per rank:
 Size `m_max` to the largest batch you serve. Use a second instance for
 decode-sized batches if the gap matters.
 
+### `combine_fast` (off by default)
+
+`op.combine_fast = True` builds the combine with `stage2.build_combine(fast=3)`.
+The output bits are the same (the f32 sum keeps its order).
+
+- Phase A: lane p of a block reads peer p's flag and its SDMA signal slot in one
+  pass (one window read gives every address), then one acquire and one barrier.
+  A block that holds no token waits for nothing.
+- Phase B: every load of a token (3 chunks x 6 rows and scales, the shared row)
+  is issued before the first wait. The inv-slot reset moves behind phase C's
+  barrier (one barrier less).
+
+Block time on 8 x MI355X, steady, us (whole MoE block with the router and the
+shared expert; base = direct dispatch + `sched_fast`, with `ordered_landing`
+from 256 tokens; 5 interleaved rounds, FlyDSL 0.4.0 image, 2026-12-15):
+
+| tokens per rank | 1 | 4 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| base | 121.6 | 190.8 | 282.4 | 288.1 | 294.1 | 310.5 | 310.1 | 355.5 | 458.8 |
+| `combine_fast` | 113.3 | 182.5 | 274.4 | 280.3 | 285.8 | 302.1 | 306.1 | 353.1 | 453.7 |
+
+The gain at 512 tokens is under 1 %. With every return landed, phase A takes
+0.9 us in place of 7.1 us at 64 tokens (last block). Phase A alone gives -5.9
+to -8.4 us up to 128 tokens; phase B alone gives -0.6 to -1.6 us. A block with
+one token still takes 7.0 to 7.9 us in phase B (11.4 us before): about 4 us of
+it is one wait at the first read of the token's rows, whatever the number of
+loads in flight.
+
+Measured, under 1 % each, and removed:
+
+- only block 0 reads the flags and signals and the other blocks follow one
+  word: -0.2 to +0.8 us against the per-block read;
+- no acquire in phase A on an uncached window: -1.8 to +0.2 us;
+- the combine's addresses and a first read of the flags before handoff B:
+  -6.4 to +0.8 us (median -0.9 us over 18 comparisons);
+- a thread takes consecutive units of a row: -0.2 to +1.6 us against the same
+  form without it (+5.7 us at 1 token).
+
+### `fc2_late_claim`, `fc1_one_list`, `fc2_half_tile`, `fc1_late_claim` (off by default)
+
+Flags for the decode range. Each gives the same output bits, applies to
+one-launch calls (`op(...)`), and can be set between calls.
+
+- `op.fc2_late_claim = True`: a workgroup claims its next GEMM2 work item after
+  the current one (`gemm2`'s `late_claim`). Before, it claimed the next ticket
+  when an item started. With fewer items than workgroups (1 token per rank: 20
+  to 220 items for 255 workgroups) one rank then ran a second round while
+  workgroups were idle, and every rank waited for its return.
+- `op.fc1_one_list = True`: GEMM1's work items go on one ticket list (`gemm1`
+  without `xcd_order`) for calls of up to `op.fc1_one_list_max` tokens per rank
+  (default 448). GEMM1 then ends at about the same time on every rank, and
+  GEMM2 (which takes the experts in order) starts ~25 us sooner at 64 tokens.
+  At 1 token use it with `fc2_late_claim`: alone it gives no gain.
+- `op.fc2_half_tile = True`: a GEMM2 work item whose tile has at most 128 valid
+  rows runs a K pipeline with one A half (`gemm2`'s `half_tile`): 4.8 barriers
+  a K step in place of 7.8, 16 MFMAs in place of 32. The kernel chooses per
+  item, so a call of any size can have both kinds. Only with 64-row sort tiles
+  (up to 2048 tokens per rank).
+- `op.fc1_late_claim = True` (with `fc1_one_list`; calls of up to
+  `op.fc1_late_claim_max` tokens per rank, default 1): GEMM1 claims its next
+  work item after the current K loop and holds none ahead (`gemm1`'s
+  `late_claim`). A ticket held ahead kept a workgroup on a second item while
+  others were idle.
+
+Block time on 8 x MI355X, steady, us (whole MoE block, fixed routing; base =
+`combine_fast` as above; 5 interleaved rounds, FlyDSL 0.4.0 image, 2026-12-15):
+
+| tokens per rank | 1 | 4 | 16 | 32 | 64 | 128 | 256 | 384 | 448 | 512 | 1024 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| base | 110.5 | 183.2 | 274.5 | 279.2 | 286.3 | 300.4 | 307.5 | 323.7 | 342.6 | 355.6 | 454.3 |
+| `fc2_late_claim` | 99.1 | 181.9 | 271.8 | 277.6 | 283.9 | 300.0 | 304.4 | 321.6 | 339.1 | 352.4 | 452.0 |
+| `fc1_one_list` | 108.4 | 169.2 | 265.1 | 270.0 | 276.3 | 292.9 | 303.8 | 320.4 | 334.7 | - | - |
+| `fc2_half_tile` | 105.2 | 179.7 | 265.4 | 271.0 | 275.7 | 291.3 | 300.4 | 316.2 | 332.5 | 346.5 | 448.8 |
+| all three | 92.4 | 167.1 | 257.4 | 263.2 | 269.0 | 282.9 | 292.5 | 310.8 | 321.1 | 344.6 | 447.9 |
+
+At 1024 tokens the difference (-4.9 to -6.4 us in three sessions) is at the
+level of the rounds' spread. With the router inside the launch the three flags
+give -13.7 to -17.6 us from 1 to 128 tokens.
+
+At 1 and 4 tokens the block time depends on the routing (how many experts each
+rank gets), and at 1 token the fixed routing's base is 100 to 113 us from
+session to session (whether one rank runs a second round). Over 24 redrawn
+routings (the end of the launch, latest rank, mean over the routings):
+
+| tokens per rank | base | all three | routings lower |
+|---|---:|---:|---:|
+| 1 | 114.1 | 90.9 | 23 of 23 |
+| 4 | 183.3 | 163.6 | 24 of 24 |
+
+At 1 token, without the flags, one rank ran a second GEMM2 round in 17 to 19 of
+23 routings and passed handoff B ~20 us after the others; with them the ranks
+pass it within 2.6 us (median).
+
+`fc1_late_claim` on top of the three flags, 1 token per rank, 23 redrawn
+routings: the end of the launch is 1.3 to 2.8 us sooner (three sessions: 90.8
+to 91.7 us without, 88.8 to 89.5 us with; 21 of 23 routings lower in each). At
+2 and 4 tokens it gives nothing (+0.2 to +1.0 us: the claim's round trips are
+then on every item's path), so it is active at 1 token only.
+
+`fc1_one_list_max`: with the list forced at every size, the gain on top of the
+two other flags is -6.1 to -13.0 us from 4 to 256 tokens, -4.0 to -5.4 us at
+320, -3.5 to -4.5 us at 384 and -8.8 to -9.4 us at 448. At 512 it is under 1 %
+(-0.9 to -1.9 us). From 640 the one list is a loss: +10 us at 640, +16 us at
+768, +30 to +33 us at 1024 (the per-XCD lists keep an expert slice in one XCD's
+L2).
+
+Measured, no gain:
+
+- the next GEMM2 ticket claimed ahead only while more than a round of tickets
+  is left: +8.4 us at 4 tokens (early workgroups take a third item);
+- `fc1_one_list` alone at 1 token: +1.3 us over 23 routings (GEMM2's second
+  round stays); on the fixed routing +11 to +12 us in two sessions, -2.1 us in
+  the one above;
+- GEMM2's weights straight from memory to registers on the half-tile path
+  (GEMM1's way; 0.9 barriers a K step in place of 4.8): an item's K loop is 1.6
+  to 2.1 us longer at 64 tokens and the block +10 us from 16 to 128 tokens. At
+  decode the four waves of padding rows copy half of the weights into LDS for
+  the four waves that compute; with the weights in registers the computing
+  waves load them all and wait for memory;
+- the combine without its acquire (uncached window): a token block's wait
+  before its first row load goes from 4.3 to 1.2 us at 64 tokens, but the block
+  gains under 1 % (-0.1 to -1.9 us);
+- every thread reads one word a page of the receive rows while the returns
+  land: no change.
+
+Not built: a GEMM2 pipeline for a 64-row tile. It removes half of the A traffic
+of the half tile and none of its barriers; with no A traffic at all an item was
+0.7 us shorter.
+
+The return's last put of a peer takes 3.3 us at 64 tokens: 0.2 us for the two
+addresses, the rest to place the copy and signal packets in the ring and ring
+the doorbell (as its own call the doorbell takes 1.6 us). The flag store after
+it takes 1.6 us.
+
 ## Limits
 
 - gfx950 only. 2 to 8 ranks in one node (one LSA domain). Measured on 8.

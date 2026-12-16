@@ -128,9 +128,9 @@ G2_LAND_NB = 16
 #: F6 (addendum, pipeline pricing): past the 256 workgroups' rows of the stamp buffer, every chunk's record (peer p,
 #: chunk ci < G2_TR_CH_MAX: [G2_TR_CH0 + (p G2_TR_CH_MAX + ci) G2_TR_CHUNK_F + f], the ring's fields), and per
 #: lever-2 ticket t < G2_TR_TK_MAX: [G2_TR_TK0 + G2_TR_TK_F t + f] = (loop top, item start, item end, workgroup,
-#: row base, valid rows)
+#: row base, valid rows; DEV (round 5): [6 + j] the epilogue's step j (``epi_stamp``), [14] the K loop starts)
 G2_TR_CH0, G2_TR_CH_MAX = 256 * G2_TR_W, 64
-G2_TR_TK0, G2_TR_TK_MAX, G2_TR_TK_F = G2_TR_CH0 + 4096, 16384, 6
+G2_TR_TK0, G2_TR_TK_MAX, G2_TR_TK_F = G2_TR_CH0 + 4096, 16384, 16
 
 
 def memrealtime():
@@ -178,6 +178,11 @@ def _st_i32(addr_i64, idx, v):
 def _st_i64(addr_i64, idx, v):
     """F4 stamps: ``((int64*)addr_i64)[idx] = v`` (a helper for the same reason as ``_st_i32``)."""
     global_typed_ptr(addr_i64, T.i64, 8)[idx] = fx.Int64(v)
+
+
+def _dev_i64(addr, idx, v):
+    """DEV stamps: ``((int64*)addr)[idx] = v`` (a helper, for the same reason as ``_st_i32``)."""
+    ptr_buf_tensor(fx.Int64(addr), fx.Int64)[idx] = fx.Int64(v)
 
 
 def _box_set(box, v):
@@ -589,6 +594,10 @@ def compile_gemm2_8wave_sdma(
     hold_comm_us: int = 0,
     hold_last: bool = False,
     pad_skip: bool = False,
+    dev_ret: int = 0,
+    dev_ret_poll: bool = False,
+    late_claim: bool = False,
+    half_tile: bool = False,
 ):
     """Build the launcher of the 8-wave GEMM2 + SDMA comm kernel.
 
@@ -608,6 +617,19 @@ def compile_gemm2_8wave_sdma(
     them before the first put. ``True``: chunk c+1's entries after chunk c's put, chunk 0's before
     the first chunk is ready. Either way every entry is complete before the signal-carrying put (and
     before the flag), and none is written before the peer has consumed the last call.
+
+    ``late_claim`` (with ``l2_state``): a workgroup claims its next ticket after its work item, not when the item
+    starts. A ticket claimed ahead waits for its workgroup's item while other workgroups are idle: with fewer
+    items than workgroups one rank ran a second round (1 token per rank: its handoff B ~18 us late in 18-22 of
+    23 routings). The claim's round trip is then between two items (measured: no cost at 16-128 tokens). A
+    claim ahead only while more than a round of tickets is left was worse at 4 tokens (+8 us: early workgroups
+    took a third item). Same results.
+
+    ``half_tile`` (with ``pad_skip``): a work item whose tile has at most 128 valid rows runs the K pipeline of
+    one A half (``k_half``): the second half's loads, LDS reads, MFMA groups and barriers are dropped (5 barriers a
+    K step, not 8). The first half's MFMAs are the same in the same order and ``pad_skip`` already left the second
+    half's accumulators at zero for such a tile, so the results are the same bits. A tile with more rows runs the
+    full pipeline (the choice is per item, on ``n_valid``).
     """
     assert K % 256 == 0 and N % BLOCK_N == 0, f"K={K} needs % 256, N={N} % {BLOCK_N}"
     assert 256 % SBM == 0, f"SBM={SBM} must divide 256"
@@ -673,6 +695,13 @@ def compile_gemm2_8wave_sdma(
     # ``hold_us`` / ``hold_comm_us`` (U17 control, with ``F14_SKIP_HANDOFF_B``): WG 1's second item, or every comm
     # wave's last put, held that long.
     LAND_ADDR, HOLD_US, HOLD_COMM_US = int(land_addr), int(hold_us), int(hold_comm_us)
+    # DEV: the return's stamps of the comm waves (``gemm1.DEV_P1_RET``'s words at this address); ``dev_ret_poll``:
+    # the comm workgroup's spare wave also polls every source's return flag and signal
+    DEV_RET = int(dev_ret)
+    DEV_RET_POLL = int(bool(dev_ret_poll) and DEV_RET)
+    LATE_CLAIM = int(bool(late_claim) and bool(l2_state))
+    HALF_TILE = int(bool(half_tile))
+    assert not HALF_TILE or PAD_SKIP, "half_tile needs pad_skip (the second half's accumulators stay zero)"
     # the landing poller samples one row per LAND_NB (its last), LAND_K blocks per lane (a 64-bit seen mask)
     LAND_NB = G2_LAND_NB
     LAND_K = min(63, max(1, -(-int(layout.recv_rows) // (LAND_NB * 64))))
@@ -691,6 +720,7 @@ def compile_gemm2_8wave_sdma(
         f"{'_tr' if trace_addr else ''}{'_l2' if l2_state else ''}{'nw' if l2_nowait else ''}"
         f"{'_la' if land_addr else ''}{f'_h{hold_us}' if hold_us else ''}{f'_hc{hold_comm_us}' if hold_comm_us else ''}"
         f"{'_hl' if HOLD_LAST else ''}{'_ps' if PAD_SKIP else ''}"
+        f"{'_dr' if DEV_RET else ''}{'p' if DEV_RET_POLL else ''}{'_lc' if LATE_CLAIM else ''}{'_ht' if HALF_TILE else ''}"
     )
 
     @fx.struct
@@ -1111,134 +1141,213 @@ def compile_gemm2_8wave_sdma(
                 rocdl.s_barrier()
                 return c
 
-            sc_pf = scale_prefetch({}, 0)
-            b_g2s.load(b_cur0, B0_gl_offset)
-            a_g2s.load(a_cur0, A0_gl_offset)
-            b_g2s.load(b_cur1, B1_gl_offset)
-            a_g2s.load(a_cur1, A1_gl_offset)
-            # The wave_m == 1 group runs one barrier behind the other from here on.
-            if wave_m == 1:
-                rocdl.s_barrier()
-            wait_barrier(N_LDS_STEPS_A + N_LDS_STEPS_B)
-            b_g2s.load(b_next0, B0_gl_offset + B_K_STEP)
-            a_g2s.load(a_next0, A0_gl_offset + BLOCK_K)
-            b_g2s.load(b_next1, B1_gl_offset + B_K_STEP)
-            wait_barrier(N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
+            def k_half(cc, a_cur0, a_next0, b_cur0, b_next0, b_cur1, b_next1):
+                """``half_tile``: the K pipeline of a tile with at most LDS_BLOCK_M valid rows. The second A half is
+                dropped: its loads, its LDS reads, its two MFMA groups and their barriers (5 barriers a K step, not
+                8). The first half runs the same MFMAs in the same order: the same bits. Waits: every
+                ``wait_barrier`` leaves only the loads just issued in flight (they are for step k + 2), so step
+                k + 1's tiles have landed one barrier before either wave group reads them. The wave_m == 1 group
+                runs one barrier behind the other (as in ``k_full``); the prologue has two waits, so the group
+                ahead reads step 0's first tiles after the other group's loads of them have landed. ``cc``: the
+                four accumulator groups in one list (c00, c01, c10, c11); returns it with c00 and c01 updated."""
+                c00_frag = cc[0:N_ACCUMS]
+                c01_frag = cc[N_ACCUMS : 2 * N_ACCUMS]
+                sc_pf = scale_prefetch({}, 0)
+                b_g2s.load(b_cur0, B0_gl_offset)
+                a_g2s.load(a_cur0, A0_gl_offset)
+                b_g2s.load(b_cur1, B1_gl_offset)
+                # The wave_m == 1 group runs one barrier behind the other from here on (as below): two waits, so
+                # the group ahead reads step 0's first tiles after the other group's loads of them have landed.
+                if wave_m == 1:
+                    rocdl.s_barrier()
+                wait_barrier(N_LDS_STEPS_B)
+                b_g2s.load(b_next0, B0_gl_offset + B_K_STEP)
+                a_g2s.load(a_next0, A0_gl_offset + BLOCK_K)
+                b_g2s.load(b_next1, B1_gl_offset + B_K_STEP)
+                wait_barrier(N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
+                if const_expr(TRACE_ADDR and tk_box[0] is not None):
+                    tk_rec(tk_box[0], 14, memrealtime())
+                for k in range_constexpr(K_ITERS):
+                    if const_expr(k % 2 == 1):
+                        sc_pf = scale_prefetch(sc_pf, k + 1)
+                    sa0 = scale_read(sc_pf, k, "a0")
+                    sb0 = scale_read(sc_pf, k, "b0")
+                    b0_frag = b_s2r.load(b_cur0)
+                    a0_frag = a_s2r.load(a_cur0)
+                    rocdl.s_barrier()
+                    c00_frag = mma(act0, a0_frag, b0_frag, c00_frag, sa0, sb0, k % 2)
+                    sb1 = scale_read(sc_pf, k, "b1")
+                    b1_frag = b_s2r.load(b_cur1)
+                    if const_expr(k + 2 < K_ITERS):
+                        b_g2s.load(b_cur0, B0_gl_offset + (k + 2) * B_K_STEP)
+                        a_g2s.load(a_cur0, A0_gl_offset + (k + 2) * BLOCK_K)
+                        wait_barrier(N_LDS_STEPS_A + N_LDS_STEPS_B)
+                    else:
+                        wait_barrier(0)
+                    c01_frag = mma(act0, a0_frag, b1_frag, c01_frag, sa0, sb1, k % 2)
+                    if const_expr(k + 2 < K_ITERS):
+                        b_g2s.load(b_cur1, B1_gl_offset + (k + 2) * B_K_STEP)
+                        wait_barrier(N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
+                    else:
+                        wait_barrier(0)
+                    a_cur0, a_next0 = a_next0, a_cur0
+                    b_cur0, b_next0 = b_next0, b_cur0
+                    b_cur1, b_next1 = b_next1, b_cur1
+                if wave_m == 0:
+                    rocdl.s_barrier()
+                return list(c00_frag) + list(c01_frag) + list(cc[2 * N_ACCUMS :])
 
-            for k in range_constexpr(K_ITERS - 2):
-                if const_expr(k % 2 == 1):
-                    sc_pf = scale_prefetch(sc_pf, k + 1)
+            def k_full(cc, a_cur0, a_next0, a_cur1, a_next1, b_cur0, b_next0, b_cur1, b_next1):
+                """The K pipeline of a 256-row tile (two A halves x two B halves). ``cc`` as in ``k_half``."""
+                c00_frag = cc[0:N_ACCUMS]
+                c01_frag = cc[N_ACCUMS : 2 * N_ACCUMS]
+                c10_frag = cc[2 * N_ACCUMS : 3 * N_ACCUMS]
+                c11_frag = cc[3 * N_ACCUMS :]
+                sc_pf = scale_prefetch({}, 0)
+                b_g2s.load(b_cur0, B0_gl_offset)
+                a_g2s.load(a_cur0, A0_gl_offset)
+                b_g2s.load(b_cur1, B1_gl_offset)
+                a_g2s.load(a_cur1, A1_gl_offset)
+                # The wave_m == 1 group runs one barrier behind the other from here on.
+                if wave_m == 1:
+                    rocdl.s_barrier()
+                wait_barrier(N_LDS_STEPS_A + N_LDS_STEPS_B)
+                b_g2s.load(b_next0, B0_gl_offset + B_K_STEP)
+                a_g2s.load(a_next0, A0_gl_offset + BLOCK_K)
+                b_g2s.load(b_next1, B1_gl_offset + B_K_STEP)
+                wait_barrier(N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
+                if const_expr(TRACE_ADDR and tk_box[0] is not None):   # DEV (round 5): the K loop starts
+                    tk_rec(tk_box[0], 14, memrealtime())
+
+                for k in range_constexpr(K_ITERS - 2):
+                    if const_expr(k % 2 == 1):
+                        sc_pf = scale_prefetch(sc_pf, k + 1)
+                    sa0 = scale_read(sc_pf, k, "a0")
+                    sb0 = scale_read(sc_pf, k, "b0")
+                    b0_frag = b_s2r.load(b_cur0)
+                    a0_frag = a_s2r.load(a_cur0)
+                    a_g2s.load(a_next1, A1_gl_offset + (k + 1) * BLOCK_K)
+                    rocdl.s_barrier()
+
+                    c00_frag = mma(act0, a0_frag, b0_frag, c00_frag, sa0, sb0, k % 2)
+
+                    sb1 = scale_read(sc_pf, k, "b1")
+                    b1_frag = b_s2r.load(b_cur1)
+                    b_g2s.load(b_cur0, B0_gl_offset + (k + 2) * B_K_STEP)
+                    rocdl.s_barrier()
+
+                    c01_frag = mma(act0, a0_frag, b1_frag, c01_frag, sa0, sb1, k % 2)
+
+                    sa1 = scale_read(sc_pf, k, "a1")
+                    a1_frag = a_s2r.load(a_cur1)
+                    a_g2s.load(a_cur0, A0_gl_offset + (k + 2) * BLOCK_K)
+                    # This barrier of the lagging group pairs with the other group's
+                    # end-of-step wait, after which that group reads step k + 1's
+                    # b_cur0 / a_cur0, loaded in step k - 1: drain everything but this
+                    # step's three loads and step k - 1's b_cur1.
+                    wait_barrier(2 * N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
+
+                    c10_frag = mma(act1, a1_frag, b0_frag, c10_frag, sa1, sb0, k % 2)
+
+                    b_g2s.load(b_cur1, B1_gl_offset + (k + 2) * B_K_STEP)
+                    wait_barrier(2 * N_LDS_STEPS_A + N_LDS_STEPS_B)
+
+                    c11_frag = mma(act1, a1_frag, b1_frag, c11_frag, sa1, sb1, k % 2)
+
+                    a_cur0, a_next0 = a_next0, a_cur0
+                    a_cur1, a_next1 = a_next1, a_cur1
+                    b_cur0, b_next0 = b_next0, b_cur0
+                    b_cur1, b_next1 = b_next1, b_cur1
+
+                # Step K_ITERS - 2: no loads left to overlap but the last A1 tile.
+                k = K_ITERS - 2
                 sa0 = scale_read(sc_pf, k, "a0")
                 sb0 = scale_read(sc_pf, k, "b0")
                 b0_frag = b_s2r.load(b_cur0)
                 a0_frag = a_s2r.load(a_cur0)
-                a_g2s.load(a_next1, A1_gl_offset + (k + 1) * BLOCK_K)
-                rocdl.s_barrier()
-
+                # The lagging group loaded step K_ITERS - 1's tiles in step K_ITERS - 3:
+                # drain them here, the barrier the other group's next reads pair with.
+                wait_barrier(0)
                 c00_frag = mma(act0, a0_frag, b0_frag, c00_frag, sa0, sb0, k % 2)
-
                 sb1 = scale_read(sc_pf, k, "b1")
                 b1_frag = b_s2r.load(b_cur1)
-                b_g2s.load(b_cur0, B0_gl_offset + (k + 2) * B_K_STEP)
                 rocdl.s_barrier()
-
                 c01_frag = mma(act0, a0_frag, b1_frag, c01_frag, sa0, sb1, k % 2)
-
                 sa1 = scale_read(sc_pf, k, "a1")
                 a1_frag = a_s2r.load(a_cur1)
-                a_g2s.load(a_cur0, A0_gl_offset + (k + 2) * BLOCK_K)
-                # This barrier of the lagging group pairs with the other group's
-                # end-of-step wait, after which that group reads step k + 1's
-                # b_cur0 / a_cur0, loaded in step k - 1: drain everything but this
-                # step's three loads and step k - 1's b_cur1.
-                wait_barrier(2 * N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
-
+                a_g2s.load(a_next1, A1_gl_offset + (K_ITERS - 1) * BLOCK_K)
+                rocdl.s_barrier()
                 c10_frag = mma(act1, a1_frag, b0_frag, c10_frag, sa1, sb0, k % 2)
-
-                b_g2s.load(b_cur1, B1_gl_offset + (k + 2) * B_K_STEP)
-                wait_barrier(2 * N_LDS_STEPS_A + N_LDS_STEPS_B)
-
+                b0_frag = b_s2r.load(b_next0)
+                rocdl.s_barrier()
                 c11_frag = mma(act1, a1_frag, b1_frag, c11_frag, sa1, sb1, k % 2)
-
                 a_cur0, a_next0 = a_next0, a_cur0
                 a_cur1, a_next1 = a_next1, a_cur1
                 b_cur0, b_next0 = b_next0, b_cur0
                 b_cur1, b_next1 = b_next1, b_cur1
 
-            # Step K_ITERS - 2: no loads left to overlap but the last A1 tile.
-            k = K_ITERS - 2
-            sa0 = scale_read(sc_pf, k, "a0")
-            sb0 = scale_read(sc_pf, k, "b0")
-            b0_frag = b_s2r.load(b_cur0)
-            a0_frag = a_s2r.load(a_cur0)
-            # The lagging group loaded step K_ITERS - 1's tiles in step K_ITERS - 3:
-            # drain them here, the barrier the other group's next reads pair with.
-            wait_barrier(0)
-            c00_frag = mma(act0, a0_frag, b0_frag, c00_frag, sa0, sb0, k % 2)
-            sb1 = scale_read(sc_pf, k, "b1")
-            b1_frag = b_s2r.load(b_cur1)
-            rocdl.s_barrier()
-            c01_frag = mma(act0, a0_frag, b1_frag, c01_frag, sa0, sb1, k % 2)
-            sa1 = scale_read(sc_pf, k, "a1")
-            a1_frag = a_s2r.load(a_cur1)
-            a_g2s.load(a_next1, A1_gl_offset + (K_ITERS - 1) * BLOCK_K)
-            rocdl.s_barrier()
-            c10_frag = mma(act1, a1_frag, b0_frag, c10_frag, sa1, sb0, k % 2)
-            b0_frag = b_s2r.load(b_next0)
-            rocdl.s_barrier()
-            c11_frag = mma(act1, a1_frag, b1_frag, c11_frag, sa1, sb1, k % 2)
-            a_cur0, a_next0 = a_next0, a_cur0
-            a_cur1, a_next1 = a_next1, a_cur1
-            b_cur0, b_next0 = b_next0, b_cur0
-            b_cur1, b_next1 = b_next1, b_cur1
-
-            # Step K_ITERS - 1
-            k = K_ITERS - 1
-            sa0 = scale_read(sc_pf, k, "a0")
-            sb0 = scale_read(sc_pf, k, "b0")
-            a0_frag = a_s2r.load(a_cur0)
-            wait_barrier(0)
-            c00_frag = mma(act0, a0_frag, b0_frag, c00_frag, sa0, sb0, k % 2)
-            sb1 = scale_read(sc_pf, k, "b1")
-            b1_frag = b_s2r.load(b_cur1)
-            rocdl.s_barrier()
-            c01_frag = mma(act0, a0_frag, b1_frag, c01_frag, sa0, sb1, k % 2)
-            sa1 = scale_read(sc_pf, k, "a1")
-            a1_frag = a_s2r.load(a_cur1)
-            rocdl.s_barrier()
-            rocdl.s_setprio(1)
-            if const_expr(PAD_SKIP):
-                if act1:
+                # Step K_ITERS - 1
+                k = K_ITERS - 1
+                sa0 = scale_read(sc_pf, k, "a0")
+                sb0 = scale_read(sc_pf, k, "b0")
+                a0_frag = a_s2r.load(a_cur0)
+                wait_barrier(0)
+                c00_frag = mma(act0, a0_frag, b0_frag, c00_frag, sa0, sb0, k % 2)
+                sb1 = scale_read(sc_pf, k, "b1")
+                b1_frag = b_s2r.load(b_cur1)
+                rocdl.s_barrier()
+                c01_frag = mma(act0, a0_frag, b1_frag, c01_frag, sa0, sb1, k % 2)
+                sa1 = scale_read(sc_pf, k, "a1")
+                a1_frag = a_s2r.load(a_cur1)
+                rocdl.s_barrier()
+                rocdl.s_setprio(1)
+                if const_expr(PAD_SKIP):
+                    if act1:
+                        c10_frag = mfma_call(
+                            a1_frag,
+                            b0_frag,
+                            c10_frag,
+                            sa1,
+                            sb0,
+                            k_pack=k % 2,
+                            set_prio=False,
+                        )
+                        c11_frag = mfma_call(
+                            a1_frag,
+                            b1_frag,
+                            c11_frag,
+                            sa1,
+                            sb1,
+                            k_pack=k % 2,
+                            set_prio=False,
+                        )
+                else:
                     c10_frag = mfma_call(
-                        a1_frag,
-                        b0_frag,
-                        c10_frag,
-                        sa1,
-                        sb0,
-                        k_pack=k % 2,
-                        set_prio=False,
+                        a1_frag, b0_frag, c10_frag, sa1, sb0, k_pack=k % 2, set_prio=False
                     )
                     c11_frag = mfma_call(
-                        a1_frag,
-                        b1_frag,
-                        c11_frag,
-                        sa1,
-                        sb1,
-                        k_pack=k % 2,
-                        set_prio=False,
+                        a1_frag, b1_frag, c11_frag, sa1, sb1, k_pack=k % 2, set_prio=False
                     )
-            else:
-                c10_frag = mfma_call(
-                    a1_frag, b0_frag, c10_frag, sa1, sb0, k_pack=k % 2, set_prio=False
-                )
-                c11_frag = mfma_call(
-                    a1_frag, b1_frag, c11_frag, sa1, sb1, k_pack=k % 2, set_prio=False
-                )
-            rocdl.s_setprio(0)
-            rocdl.s_barrier()
-            # Even the two groups' barrier counts again before the epilogue's barriers.
-            if wave_m == 0:
+                rocdl.s_setprio(0)
                 rocdl.s_barrier()
+                # Even the two groups' barrier counts again before the epilogue's barriers.
+                if wave_m == 0:
+                    rocdl.s_barrier()
+                return list(c00_frag) + list(c01_frag) + list(c10_frag) + list(c11_frag)
+
+            # (one carried name with one plain assignment in each branch: what FlyDSL yields from a dynamic if)
+            cc = c00_frag + c01_frag + c10_frag + c11_frag
+            if const_expr(HALF_TILE):
+                if n_valid > fx.Int32(LDS_BLOCK_M):
+                    cc = k_full(cc, a_cur0, a_next0, a_cur1, a_next1, b_cur0, b_next0, b_cur1, b_next1)
+                else:
+                    cc = k_half(cc, a_cur0, a_next0, b_cur0, b_next0, b_cur1, b_next1)
+            else:
+                cc = k_full(cc, a_cur0, a_next0, a_cur1, a_next1, b_cur0, b_next0, b_cur1, b_next1)
+            c00_frag = cc[0:N_ACCUMS]
+            c01_frag = cc[N_ACCUMS : 2 * N_ACCUMS]
+            c10_frag = cc[2 * N_ACCUMS : 3 * N_ACCUMS]
+            c11_frag = cc[3 * N_ACCUMS :]
 
             epilogue(
                 (c00_frag, c01_frag),
@@ -1264,6 +1373,8 @@ def compile_gemm2_8wave_sdma(
                         + fx.Int32(j),
                         memrealtime(),
                     )
+                if const_expr(tk_box[0] is not None):   # DEV (round 5): the same step in the ticket's record
+                    tk_rec(tk_box[0], 6 + j, memrealtime())
 
         def epilogue(half0, half1, row_base, n_valid, block_n, mfma_idx):
             epi_stamp(0)
@@ -1760,6 +1871,19 @@ def compile_gemm2_8wave_sdma(
                     lane,
                 )
 
+        def dev_ret_poll_wave(lane):
+            """DEV (``dev_ret_poll``): the comm workgroup's spare wave, lane s: when it sees source s's return flag
+            of this call, then its return signal."""
+            if (lane < fx.Int32(npes)) & (lane != fx.Int32(rank)):
+                w_ = cco.Window(win)
+                ph_ = fx.Int32(comm_ops.load_i32_global_system(
+                    fx.Int64(w_.lsa_ptr(rank, layout.off_counter)))) + fx.Int32(1)
+                comm_ops.spin_until_ge_i32_system(
+                    fx.Int64(w_.lsa_ptr(rank, layout.off_flags)) + fx.Int64(lane) * fx.Int64(4), ph_)
+                _dev_i64(DEV_RET, fx.Int32(64) + lane, memrealtime())
+                cco.DevComm(dev_comm).sdma().wait_signal(lane, 0, fx.Int64(ph_))
+                _dev_i64(DEV_RET, fx.Int32(72) + lane, memrealtime())
+
         def comm_role_pf():
             """Plan-free comm workgroup: the plan's offsets, chunk bounds and inverse map in
             closed form from the section table; wave p < npes serves peer p (wave ``rank``
@@ -1832,6 +1956,9 @@ def compile_gemm2_8wave_sdma(
                     # Do not overwrite the peer's landing rows or inv before it has read the last call's.
                     if is_lane0:
                         sdma_wait_consumed(w, p, phase, layout=lay, rank=rank)
+                    if const_expr(DEV_RET):
+                        if is_lane0:
+                            _dev_i64(DEV_RET, p * fx.Int32(8), memrealtime())
                     if const_expr(not inv_pipe):
                         # inv entries go out while the GEMM computes its first chunk; they must be
                         # visible before any put or signal of mine, hence the vmcnt wait.
@@ -1891,6 +2018,9 @@ def compile_gemm2_8wave_sdma(
                                 chunk_rec(p, ci, 3, lo)
                                 chunk_rec(p, ci, 4, hi)
                                 chunk_rec(p, ci, 5, land_p)
+                        if const_expr(DEV_RET):
+                            if is_lane0 & (ci == last):
+                                _dev_i64(DEV_RET, p * fx.Int32(8) + fx.Int32(2), memrealtime())
                         comm_ops.fence_agent_acquire()
                         if const_expr(HOLD_COMM_US):
                             if ci == last:
@@ -1900,6 +2030,10 @@ def compile_gemm2_8wave_sdma(
                             if is_last:
                                 # Every inv entry of this call is complete.
                                 rocdl.s_waitcnt(vmcnt=0)
+                        if const_expr(DEV_RET):
+                            # DEV: the last chunk's put is about to be issued (the acquire and the inv wait are over)
+                            if is_lane0 & (ci == last):
+                                _dev_i64(DEV_RET, p * fx.Int32(8) + fx.Int32(7), memrealtime())
                         if (hi > lo) & is_lane0:
                             # The last chunk's put carries the completion signal.
                             if ci == last:
@@ -1932,6 +2066,11 @@ def compile_gemm2_8wave_sdma(
                         if const_expr(TRACE_ADDR):  # F6: the put is issued
                             if is_lane0:
                                 chunk_rec(p, ci, 2, memrealtime())
+                        if const_expr(DEV_RET):
+                            if is_lane0 & (ci == fx.Int32(0)):
+                                _dev_i64(DEV_RET, p * fx.Int32(8) + fx.Int32(1), memrealtime())
+                            if is_lane0 & (ci == last):
+                                _dev_i64(DEV_RET, p * fx.Int32(8) + fx.Int32(3), memrealtime())
                         if const_expr(inv_pipe):
                             # The next chunk's entries while the copy engine moves this one
                             # (none after the last chunk).
@@ -1961,6 +2100,10 @@ def compile_gemm2_8wave_sdma(
                                 sdma, win, p, queue, layout=lay, rank=rank, cco=cco
                             )
                         publish_flag(w, p, phase, layout=lay, rank=rank)
+                        if const_expr(DEV_RET):
+                            _dev_i64(DEV_RET, p * fx.Int32(8) + fx.Int32(4), memrealtime())
+                            _dev_i64(DEV_RET, p * fx.Int32(8) + fx.Int32(5), hi_l)
+                            _dev_i64(DEV_RET, p * fx.Int32(8) + fx.Int32(6), n_chunks)
                 else:
                     # My own run stays in S; the combine finds its rows through inv (what the
                     # plan wrote). Its last readers ran before this kernel (stream order).
@@ -1976,6 +2119,8 @@ def compile_gemm2_8wave_sdma(
                     )
                     if const_expr(LAND_ADDR):
                         land_poll(lane)
+                    if const_expr(DEV_RET_POLL):
+                        dev_ret_poll_wave(lane)
             # Every comm wave has passed every chunk's spin, so every increment of this call
             # has landed: zero this call's counters for the next one (the plan zeroed them at
             # the start of each call; the kernel boundary orders these stores before them).
@@ -2056,9 +2201,10 @@ def compile_gemm2_8wave_sdma(
                                 )
                                 n_ = n_ + fx.Int32(1)
                             comm_ops.store_i32_lds(l2w + fx.Int64(4), t_ // n_blocks)
-                        comm_ops.store_i32_lds(
-                            l2w, l2_add(L2_STATE, l2_off_head(L2_BMX), 1)
-                        )
+                        if const_expr(not LATE_CLAIM):
+                            comm_ops.store_i32_lds(
+                                l2w, l2_add(L2_STATE, l2_off_head(L2_BMX), 1)
+                            )
                     fx.barrier()
                     bm_ = fx.Int32(comm_ops.load_i32_lds(l2w + fx.Int64(4)))
                     if const_expr(TRACE_ADDR):
@@ -2096,6 +2242,14 @@ def compile_gemm2_8wave_sdma(
                             )
                         tk_rec(t_, 2, memrealtime())
                     kk_ = kk_ + fx.Int32(1)
+                    if const_expr(LATE_CLAIM):
+                        # ``late_claim``: the next ticket now, when this workgroup is free to run it (a ticket
+                        # claimed ahead would wait for this item while other workgroups are idle)
+                        if fx.Int32(fx.thread_idx.x) == fx.Int32(0):
+                            comm_ops.store_i32_lds(
+                                l2w, l2_add(L2_STATE, l2_off_head(L2_BMX), 1)
+                            )
+                        fx.barrier()
                     t_ = fx.Int32(comm_ops.load_i32_lds(l2w))
             else:
                 for w in range(

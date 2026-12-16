@@ -196,15 +196,63 @@ def compile_fused(
     comb_block=256,
     land=None,
     stage1_only=False,
+    back=False,
+    shared=False,
+    sh_sync=(0, 0),
+    sh_late=(),
+    dev_p1=0,
+    dev_m3=(),
+    comb_fast=0,
+    g2_key=0,
 ):
     """``g1`` / ``g2``: ``gemm1.BUILT[...]`` / ``gemm2.BUILT[...]`` of the lever-2 phase builds;
     ``combine``: the combine's kernel function (``kernel_of(MegaMoeOp._combine)``); ``l2`` = dict(state=,
     words=): the lever-2 state (``lever2``), zeroed after handoff B. ``land`` = dict(off_flags=, off_counter=,
     npes=, rank=) of the combine's window layout (remote signals): the trace build's landing stamps.
+    ``back`` (``"back"`` / ``"lback"``): ``g1`` is a build of that part (``gemm1``), so this kernel starts at the
+    tile scheduler and the tile loop (or at the layout); a ``"front"`` (``"prep"``) launch of the same call ran
+    what comes before.
+    ``shared``: ``combine`` is a ``shared_add`` build; it adds the bf16 rows at ``arg_shared``.
+    ``sh_sync`` = (address, words): the in-kernel shared expert's sync words (``gemm1.SH_*``), zeroed with the
+    lever-2 state, so the next call starts from zeros.
+    ``dev_p1`` (DEV, with ``sh_late``): the address of ``gemm1.DEV_P1_OFF``'s words (see there): the late shared
+    GEMM2 units, and the tail of the launch (arrival at handoff B, the returns' landing, the combine's end).
+    ``comb_fast``: ``combine``'s ``fast`` (``stage2.build_combine``), for the kernel's name and its JIT key.
+    ``g2_key``: ``g2``'s build variant (``gemm2``'s ``late_claim`` 1, ``half_tile`` 2; DEV: its trace build 4), for
+    the kernel's name and its JIT key.
+    ``dev_m3`` (DEV, with ``dev_p1``) = (off_flags, off_counter, npes, rank) of the combine's window layout: the
+    combine's first wait is done before it, per source, and stamped (as ``land``).
     """
     assert 512 % comb_block == 0
     COMB_KEY = 1 + int(bool(skip_handoff_b))
     S1_ONLY = int(bool(stage1_only))
+    BACK_KEY = {False: 0, "back": 1, "lback": 2}[back]
+    SHARED_KEY = int(bool(shared))
+    CF_KEY = int(comb_fast)
+    G2_KEY = int(g2_key)
+    SH_SYNC, SH_WORDS = int(sh_sync[0]), int(sh_sync[1])
+    # ``sh_late`` = (address table, m-tile rows, GEMM1 unit columns, GEMM2 unit columns, model_dim, inter_dim): the
+    # in-kernel shared expert's GEMM2 units run here, after a workgroup's routed GEMM2 and before handoff B (the
+    # stage1 build left them: ``gemm1``'s ``sh_g2_late``). Handoff B is then their join: the combine adds rows
+    # that are in memory.
+    from . import gemm1 as _g1
+    from ._vendor import shared_tiles as _st
+
+    SH_LATE = bool(sh_late)
+    SHL_TAB = SHL_BM = SHL_N1 = SHL_N2 = SHL_HEAD2 = SHL_DONE1 = 0
+    shl_g2 = None
+    if SH_LATE:
+        SHL_TAB, SHL_BM, shl_g1c, shl_g2c, shl_md, shl_id = (int(v) for v in sh_late)
+        SHL_N1, SHL_N2 = _st.v41_shared_units(shl_md, shl_id, shl_g1c, shl_g2c)
+        shl_g2 = _st.make_v41_shared_gemm2(model_dim=shl_md, inter_dim=shl_id, bm=SHL_BM, g2_cols=shl_g2c, nw=8)
+        SHL_HEAD2, SHL_DONE1 = _g1.SH_HEAD2, _g1.SH_DONE1
+        assert SH_SYNC, "sh_late needs the sync words"
+    SHL_KEY = SHL_TAB + SHL_BM + SHL_N1 + SHL_N2
+    DEV_P1 = int(dev_p1) if SH_LATE else 0
+    M3_FLAGS, M3_CNT, M3_NPES, M3_RANK = (int(v) for v in dev_m3) if (dev_m3 and DEV_P1) else (0, 0, 0, 0)
+    DEV_M3 = M3_FLAGS + 4096 * M3_CNT + M3_NPES + M3_RANK
+    from .gemm1 import DEV_P1_G2 as P1_G2, DEV_P1_M3 as P1_M3
+    assert SH_WORDS <= 512 * num_cu
     assert not (S1_ONLY and land), "stage1_only has no landing / combine stamps"
     # scalars (in the JIT key), not a tuple
     LAND_ON = int(land is not None)
@@ -256,6 +304,11 @@ def compile_fused(
     # fmt: off
     @flyc.kernel(name=f"mega_moe_fused_c{num_cu}" + ("_nohandoffb" if skip_handoff_b else "") + ("_land" if land else "")
                       + ("_s1only" if S1_ONLY else "")
+                      + (f"_{back}" if BACK_KEY else "")
+                      + ("_sh" if SHARED_KEY else "")
+                      + (f"_cf{CF_KEY}" if CF_KEY else "")
+                      + (f"_g{G2_KEY}" if G2_KEY else "")
+                      + ("_shk" if SH_WORDS else "")
                       + ("" if rank is None else f"_r{rank}"),  # one dump per rank
                  known_block_size=[512, 1, 1])
     def fused(
@@ -271,11 +324,19 @@ def compile_fused(
         p_hist: fx.Int64, p_cursor: fx.Int64, p_bar: fx.Int64, p_wts: fx.Int64,
         p_trace: fx.Int64, p_done: fx.Int64, p_qdone: fx.Int64, p_tokens: fx.Int32,
         g2_A: fx.Tensor, g2_B_T: fx.Tensor, g2_A_scale: fx.Tensor, g2_B_scale: fx.Tensor, g2_p2p: fx.Int64,
-        g2_tab: fx.Int64, arg_hbar: fx.Int64, arg_stamp: fx.Int64,
+        g2_tab: fx.Int64, arg_hbar: fx.Int64, arg_stamp: fx.Int64, arg_shared: fx.Int64,
     ):
     # fmt: on
         _ = COMB_KEY
+        _ = SHARED_KEY
+        _ = CF_KEY
+        _ = G2_KEY
+        _ = SH_WORDS
+        _ = SHL_KEY
+        _ = DEV_P1
+        _ = DEV_M3
         _ = S1_ONLY
+        _ = BACK_KEY
         _ = L2_WORDS
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -318,6 +379,62 @@ def compile_fused(
         t_g2 = memrealtime()
         if tid == fx.Int32(0):
             st[bid * fx.Int32(SW) + fx.Int32(2)] = t_g2
+        if const_expr(SH_LATE and not S1_ONLY):
+            # the shared expert's GEMM2 units, by ticket, in the stage1 LDS (free now): this workgroup's routed
+            # work is done, and the combine waits for the peers' rows anyway
+            from ._vendor import comm_ops as _co
+
+            def shl_ptr(i):
+                v = fx.Int64(ptr_buf_tensor(fx.Int64(SHL_TAB), fx.Int64)[fx.Int32(i)])
+                lo = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v & fx.Int64(0xFFFFFFFF))))
+                hi = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v >> fx.Int64(32))))
+                return (fx.Int64(hi) << fx.Int64(32)) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF))
+
+            shl_lds = s1v.peek()   # the stage1 LDS: its pool and the ticket box, both free now
+            shl_base = fx.Int32(fx.ptrtoint(shl_lds.pool.ptr))
+            shl_i8 = fx.recast_iter(fx.Int8, shl_lds.pool.ptr)
+            shl_box = fx.Int64(fx.ptrtoint(shl_lds.rf.ptr))
+            shl_mt = (p_tokens + fx.Int32(SHL_BM - 1)) // fx.Int32(SHL_BM)
+            # every GEMM1 unit of the call is in memory (long ago: this only makes it certain)
+            if tid == fx.Int32(0):
+                _co.spin_until_ge_i32_system(fx.Int64(SH_SYNC + 4 * SHL_DONE1), shl_mt * fx.Int32(SHL_N1))
+            fx.barrier()
+            _st.invalidate_l1()
+            if const_expr(DEV_P1):
+                if tid == fx.Int32(0):
+                    ptr_buf_tensor(fx.Int64(DEV_P1), fx.Int64)[fx.Int32(bid) * fx.Int32(8)] = memrealtime()
+            shl_go = fx.Int32(1)
+            while shl_go != fx.Int32(0):
+                if tid == fx.Int32(0):
+                    _co.store_i32_lds(shl_box, fx.Int32(_co.atomic_add_agent(
+                        fx.Int64(SH_SYNC + 4 * SHL_HEAD2), fx.Int32(1))))
+                rocdl.s_waitcnt(lgkmcnt=0)
+                fx.barrier()
+                shl_u = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(_co.load_i32_lds(shl_box))))
+                if shl_u < shl_mt * fx.Int32(SHL_N2):
+                    shl_m = shl_u // fx.Int32(SHL_N2)
+                    if const_expr(DEV_P1):
+                        if tid == fx.Int32(0):
+                            ptr_buf_tensor(fx.Int64(DEV_P1), fx.Int64)[fx.Int32(P1_G2) + shl_u * fx.Int32(2)] = (
+                                memrealtime())
+                    shl_g2(lds_base=shl_base, lds_i8=shl_i8, q=shl_ptr(4), qs=shl_ptr(5), w=shl_ptr(2),
+                           sw=shl_ptr(3), out=shl_ptr(6), m_tile=shl_m, n_tile=shl_u - shl_m * fx.Int32(SHL_N2),
+                           rows=p_tokens)
+                    rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                    fx.barrier()
+                    if const_expr(DEV_P1):
+                        if tid == fx.Int32(0):
+                            ptr_buf_tensor(fx.Int64(DEV_P1), fx.Int64)[fx.Int32(P1_G2 + 1) + shl_u * fx.Int32(2)] = (
+                                memrealtime())
+                            ptr_buf_tensor(fx.Int64(DEV_P1), fx.Int64)[fx.Int32(bid) * fx.Int32(8) + fx.Int32(2)] = (
+                                memrealtime())
+                else:
+                    shl_go = fx.Int32(0)
+                fx.barrier()
+        if const_expr(DEV_P1):
+            # DEV: this workgroup arrives at handoff B
+            if tid == fx.Int32(0):
+                ptr_buf_tensor(fx.Int64(DEV_P1), fx.Int64)[fx.Int32(bid) * fx.Int32(8) + fx.Int32(1)] = memrealtime()
         # handoff B: GEMM2's rows and inv entries of every workgroup, then the combine (two blocks per WG)
         if const_expr(not skip_handoff_b):
             tree_barrier(fx.Int64(arg_hbar) + fx.Int64(HBAR_B_OFF), fx.Int32(num_cu), tid, bid, release=True,
@@ -332,6 +449,10 @@ def compile_fused(
         li_ = fx.Int32(bid) * fx.Int32(512) + fx.Int32(tid)
         if li_ < fx.Int32(L2_WORDS):
             _st_i32(fx.Int64(L2_STATE), li_, fx.Int32(0))
+        if const_expr(SH_WORDS):
+            # the shared expert's units of this call are all done (every workgroup ran them before its tiles)
+            if li_ < fx.Int32(SH_WORDS):
+                _st_i32(fx.Int64(SH_SYNC), li_, fx.Int32(0))
         vtid = fx.Int32(tid) % fx.Int32(comb_block)
         vbid = fx.Int32(bid) * fx.Int32(512 // comb_block) + fx.Int32(tid) // fx.Int32(comb_block)
         if const_expr(LAND_ON):
@@ -365,10 +486,37 @@ def compile_fused(
                     j_ = fx.Int32(j)
                     slot = (ivb + (j_ // fx.Int32(LAND_TOPK)) * nbk) * fx.Int32(LAND_TOPK) + j_ % fx.Int32(LAND_TOPK)
                     _st_i32(fx.Int64(INV_SNAP), slot, global_typed_ptr(inv_g, T.i32)[slot])
+        if const_expr(DEV_M3 and not S1_ONLY):
+            # DEV: the combine's first wait (every peer's flag, then its return signal of this call), done here per
+            # source and stamped by workgroup 0's lanes; then every workgroup: the returns have landed
+            import mori.cco.device.flydsl as cco_m
+            from ._vendor import comm_ops as co_m
+
+            dvm = ptr_buf_tensor(fx.Int64(DEV_P1), fx.Int64)
+            wm = cco_m.Window(tv("c_win"))
+            flm = fx.Int64(wm.lsa_ptr(M3_RANK, M3_FLAGS))
+            cnm = fx.Int64(wm.lsa_ptr(M3_RANK, M3_CNT))
+            if (tid < fx.Int32(M3_NPES)) & (tid != fx.Int32(M3_RANK)):
+                phm = fx.Int32(co_m.load_i32_global_system(cnm)) + fx.Int32(1)
+                co_m.spin_until_ge_i32_system(flm + fx.Int64(tid) * fx.Int64(4), phm)
+                if bid == fx.Int32(0):
+                    dvm[fx.Int32(P1_M3 + 8) + fx.Int32(tid)] = memrealtime()
+                cco_m.DevComm(tv("c_dev_comm")).sdma().wait_signal(tid, 0, fx.Int64(phm))
+                if bid == fx.Int32(0):
+                    dvm[fx.Int32(P1_M3 + 16) + fx.Int32(tid)] = memrealtime()
+            fx.barrier()
+            if tid == fx.Int32(0):
+                dvm[fx.Int32(bid) * fx.Int32(8) + fx.Int32(4)] = memrealtime()
         if const_expr(not S1_ONLY):
             _phase_remap(combine, vtid, vbid, win=tv("c_win"), arg_inv=tv("c_inv"), arg_out=tv("c_out"),
                          arg_comb_inp=tv("c_comb_inp"), arg_fin=tv("c_fin"), arg_dev_comm=tv("c_dev_comm"),
-                         i32_nblocks=fx.Int32(tv("c_nblocks")), i32_tokens=fx.Int32(tv("c_tokens")))
+                         i32_nblocks=fx.Int32(tv("c_nblocks")), i32_tokens=fx.Int32(tv("c_tokens")),
+                         arg_shared=arg_shared)
+        if const_expr(DEV_M3 and not S1_ONLY):
+            # DEV: this workgroup's two combine blocks are done
+            if (tid == fx.Int32(0)) | (tid == fx.Int32(256)):
+                ptr_buf_tensor(fx.Int64(DEV_P1), fx.Int64)[
+                    fx.Int32(bid) * fx.Int32(8) + fx.Int32(5) + fx.Int32(tid) // fx.Int32(256)] = memrealtime()
         if const_expr(LAND_ON):
             fx.barrier()
             t_c = memrealtime()
@@ -390,7 +538,7 @@ def compile_fused(
         p_hist: fx.Int64, p_cursor: fx.Int64, p_bar: fx.Int64, p_wts: fx.Int64,
         p_trace: fx.Int64, p_done: fx.Int64, p_qdone: fx.Int64, p_tokens: fx.Int32,
         g2_A: fx.Tensor, g2_B_T: fx.Tensor, g2_A_scale: fx.Tensor, g2_B_scale: fx.Tensor, g2_p2p: fx.Int64,
-        g2_tab: fx.Int64, arg_hbar: fx.Int64, arg_stamp: fx.Int64, stream: fx.Stream,
+        g2_tab: fx.Int64, arg_hbar: fx.Int64, arg_stamp: fx.Int64, arg_shared: fx.Int64, stream: fx.Stream,
     ):
     # fmt: on
         fused(out, x, w, scale_w, tile_row_base, tile_input_base, expert_ids, num_valid_ids, out_scale, rowmap,
@@ -398,7 +546,7 @@ def compile_fused(
               arg_hist, arg_cursor, arg_lbar, arg_srcmap, arg_wts, arg_eids, arg_trb, arg_tib, arg_nv, arg_met,
               arg_ete, arg_sched, p_ids, p_x, p_row_tok, p_rowpos, p_cum, p_hist, p_cursor, p_bar, p_wts,
               p_trace, p_done, p_qdone, p_tokens, g2_A, g2_B_T, g2_A_scale, g2_B_scale, g2_p2p, g2_tab,
-              arg_hbar, arg_stamp,
+              arg_hbar, arg_stamp, arg_shared,
               value_attrs={"rocdl.waves_per_eu": WPE, "rocdl.flat_work_group_size": "512,512"},
               ).launch(grid=(num_cu, 1, 1), block=(512, 1, 1), stream=stream)
 
