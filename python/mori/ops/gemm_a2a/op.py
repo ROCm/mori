@@ -51,6 +51,7 @@ event the next call's stream waits on. Clone the result to keep it longer.
 
 from __future__ import annotations
 
+import warnings
 from typing import NamedTuple
 
 import flydsl.expr as fx
@@ -141,7 +142,10 @@ class GemmA2AOp:
         ``schedule`` is the fused GEMM's tile order: ``"rotated"``, the kernel's
         own, or ``"boundary"`` (``layout.boundary_schedule``), which leaves
         about half as many rows to send in the last wave, where it applies;
-        ``"auto"`` takes ``layout.default_schedule``'s pick per M.
+        ``"auto"`` takes ``layout.default_schedule``'s pick per M. An M's first
+        call writes a host-built order into the window, which a CUDA graph
+        capture cannot record: when that call is captured, ``"auto"`` keeps the
+        kernel's own order for the M (with a warning), ``"boundary"`` raises.
 
         ``war_credit=False`` drops the recv-reuse credit. It exists only so
         the race test can show the credit is what keeps it from failing."""
@@ -407,19 +411,31 @@ class GemmA2AOp:
         hit = self._cache.get(m)
         if hit is not None:
             return hit
-        cfg = self._cfg(m, slot=self._slot(m))
-        fused = self.mode == "fused"
-        order = self.order_for(m)
-        if order is not None:
-            # This rank's order into its own window, once per M. Like the
-            # kernel build, it happens on the first call of an M, so that call
-            # must not be under graph capture.
-            if torch.cuda.is_current_stream_capturing():
+        if self.order_for(m) is not None and torch.cuda.is_current_stream_capturing():
+            # The host-built order goes into the window with a copy from the
+            # host, which a capture cannot record. Asked for by name, that is an
+            # error; under "auto" this M keeps the kernel's own order instead,
+            # in this capture and every later call.
+            if self.schedule == "boundary":
                 raise RuntimeError(
                     f"the first call with M={m} is under CUDA graph capture, but it "
                     f"writes this M's tile schedule into the window; make one eager "
                     f"call with this M first"
                 )
+            warnings.warn(
+                f"GemmA2AOp: the first call with M={m} is under CUDA graph capture, "
+                f"so this M runs the kernel's own tile order, not the boundary "
+                f"schedule; make one eager call with this M before capturing to "
+                f"get it",
+                stacklevel=3,
+            )
+            self._orders[m] = None
+        cfg = self._cfg(m, slot=self._slot(m))
+        fused = self.mode == "fused"
+        order = self.order_for(m)
+        if order is not None:
+            # This rank's order into its own window, once per M, on the M's
+            # first call (eager: see above).
             codes = torch.tensor(
                 [bm * cfg.n_blocks + bn for bm, bn in order], dtype=torch.int32
             )

@@ -158,7 +158,7 @@ can share one instance.
 | `war_credit` | `bool` | `True` | The receive-reuse credit. `False` exists only as the race test's negative control: a peer can then overwrite a result this rank has not read. |
 | `chunk_rule` | `str` | `"waves"` | How the chunks are picked when `chunks` is `None`. `"waves"`: one per GEMM wave, the rows that wave completes for every destination, at most 16 (section 8). `"even"`: the earlier default, the largest count up to 8 that divides the row tiles and keeps every put at least 1 MiB. No effect with `mode="split"`. |
 | `ctr_order` | `str` | `"monotonic"` | The memory ordering of the fused epilogue's chunk counter. `"monotonic"` (relaxed): each block's system fence, issued before the increment, is its release. `"acq_rel"`: the earlier ordering, which adds an L2 writeback and invalidate per block; kept for comparison. The relaxed counter was 0.3-3.6% faster in every measured cell. |
-| `schedule` | `str` | `"auto"` | The fused GEMM's tile order. `"rotated"`: the kernel's own (section 2). `"boundary"`: a host-built order that leaves about half as many rows to send in the last wave, where it applies, else the kernel's own. `"auto"`: `"boundary"` where `P * K >= 60000` and the grid is at least 5 waves, else `"rotated"` (section 8). The first call at an M that runs the host-built order must not be under CUDA graph capture (section 5). No effect with `mode="split"`. |
+| `schedule` | `str` | `"auto"` | The fused GEMM's tile order. `"rotated"`: the kernel's own (section 2). `"boundary"`: a host-built order that leaves about half as many rows to send in the last wave, where it applies, else the kernel's own. `"auto"`: `"boundary"` where `P * K >= 60000` and the grid is at least 5 waves, else `"rotated"` (section 8). When the first call at an M that would run the host-built order is under CUDA graph capture, `"auto"` runs the kernel's own order at that M and warns, and `"boundary"` raises (section 5). No effect with `mode="split"`. |
 
 ### window_bytes_for()
 
@@ -206,9 +206,11 @@ quantiser maps a zero row to zeros with a finite scale. Drop them per source:
 
 The first call at each M compiles that M's kernels (FlyDSL JIT): warm every M
 before timing or capturing a CUDA graph. Where an M runs the boundary schedule
-(section 8), its first call also writes the M's tile order into the window, so
-under CUDA graph capture it raises `RuntimeError` instead: make one eager call
-at each M first. A replayed call behaves like a fresh one, because the call
+(section 8), its first call also writes the M's tile order into the window,
+which a capture cannot record. If that call is captured, `schedule="auto"`
+keeps the kernel's own order at that M from then on and warns, and
+`schedule="boundary"` raises `RuntimeError`: make one eager call at each M
+first. A replayed call behaves like a fresh one, because the call
 counter behind the credit and the barrier lives on the device.
 
 ## 6. Other methods
@@ -274,7 +276,7 @@ constructor arguments are kept under their own names.
 | VMM reservation | holds the window | `RuntimeError`: `ccoMemAlloc failed`, with `slot exhausted` in the log |
 | M per call | a multiple of 128 (256 for mxfp8), at most `op.m_max` | `ValueError`: `M=... must be a multiple of 128; use padded_m() and pad_rows()`, or `M=... exceeds the window's m_max=...` |
 | Distinct M per instance | at most `max_shapes` | `ValueError`: `this op already serves 8 distinct M values ...; Raise max_shapes or pad to fewer distinct M.` |
-| First call at an M that runs the boundary schedule | not under CUDA graph capture | `RuntimeError`: `the first call with M=... is under CUDA graph capture, but it writes this M's tile schedule into the window; make one eager call with this M first` |
+| First call at an M that runs the boundary schedule, `schedule="boundary"` | not under CUDA graph capture | `RuntimeError`: `the first call with M=... is under CUDA graph capture, but it writes this M's tile schedule into the window; make one eager call with this M first` (`"auto"` warns and runs the kernel's own order at that M) |
 | `a_fp8`, `b_preshuffled` | `[M, K]` and `[N, K]`, `float8_e4m3fn`, on the GPU | `ValueError`: `a_fp8 must be (M, K), got ...`, `... must be one of ['torch.float8_e4m3fn'], got ...`, or `... must be on a GPU` |
 | Scales | dtype and element count as in section 5, on the GPU | `ValueError`: `a_scale must be torch.float32, got ...`, `a_scale must have M elements, got ...`; mxfp8: `a_scale must be the flat buffer preshuffle_a_scale returns` |
 | Instance open | not closed | `RuntimeError`: `this GemmA2AOp has been closed` |
@@ -499,7 +501,8 @@ on a pure GEMM and changed which chunk count won.
 | `RuntimeError: GemmA2AOp needs every rank in one LSA domain (one node)` | The ranks span nodes. The operator is single-node. |
 | `RuntimeError: ccoMemAlloc failed` at construction, `slot exhausted` in the log | `per_rank_vmm` is too small. Size it from `window_bytes_for` with the constructor's settings, plus other operators' windows. |
 | `ValueError: ... got torch.float8_e4m3fnuz` | The kernel reads OCP `float8_e4m3fn`; the same FNUZ byte means a different value, so FNUZ is rejected. |
-| `RuntimeError: the first call with M=... is under CUDA graph capture, but it writes this M's tile schedule into the window` | That M runs the boundary schedule (section 8), and its first call writes the tile order into the window, which a capture cannot hold. Make one eager call at each M before capturing, as for the compile (section 5); or pass `schedule="rotated"`. |
+| `RuntimeError: the first call with M=... is under CUDA graph capture, but it writes this M's tile schedule into the window` | With `schedule="boundary"`, that M runs the boundary schedule (section 8), and its first call writes the tile order into the window, which a capture cannot hold. Make one eager call at each M before capturing, as for the compile (section 5); or pass `schedule="auto"` or `"rotated"`. |
+| `UserWarning: GemmA2AOp: the first call with M=... is under CUDA graph capture, so this M runs the kernel's own tile order` | Under `schedule="auto"`, the same case: the call works, but that M keeps the kernel's own order (section 8). Make one eager call at each M before capturing to get the boundary schedule. |
 | A launch fails in `hsaKmtCreateQueueExt` (`anvil.cpp`) | The previous run's SDMA queues are not reclaimed yet. Wait for its processes to exit and retry. Keep `sdma_queues=1`. |
 | A call hangs, or rows land in the wrong place | The ranks did not make the same calls, with the same M, in the same order. Every call waits on every peer. |
 | The result changes after you read it | It was read after this rank's next call, or on a stream not ordered before it. Read it on the same stream, or clone it. |

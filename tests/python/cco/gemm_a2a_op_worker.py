@@ -34,6 +34,7 @@ import argparse
 import json
 import os
 import sys
+import warnings
 from pathlib import Path
 
 import torch
@@ -47,6 +48,7 @@ from mori.cco import (
 )
 from mori.tensor_utils import from_gpu_ptr
 from mori.ops.gemm_a2a import GemmA2AOp
+from mori.ops.gemm_a2a import op as op_mod
 from mori.ops.gemm_ar import preshuffle_a_scale, preshuffle_b
 
 sys.path.insert(
@@ -210,11 +212,74 @@ def case_race(op, rank, world, n, k, quant, victim_delay_ms):
     return {"victim": True, "worst": worst, "per_source": rels, "ok": worst < TOL}
 
 
+def case_capture_first(comm, rank, world, n, k, quant, m=2048):
+    """The first call at an M, captured into a CUDA graph. A host-built order is
+    copied into the window from the host, which a capture cannot record: under
+    "auto" (made to pick the boundary schedule here) the M keeps the kernel's own
+    order, with a warning, and the replays and a later eager call land;
+    schedule="boundary" refuses the call."""
+    out = []
+    picked = []
+    real_pick = op_mod.default_schedule
+
+    def boundary(*args, **kw):
+        picked.append(real_pick(*args, **kw))
+        return "boundary"
+
+    op_mod.default_schedule = boundary
+    try:
+        with GemmA2AOp(comm, n=n, k=k, m_max=m, quant=quant, mode="fused") as op:
+            static = [t.clone() for t in _inputs(rank, 7, m, n, k, quant)]
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with torch.cuda.graph(g):
+                    recv = op(*static)
+            for salt in (8, 9):
+                for dst, src in zip(static, _inputs(rank, salt, m, n, k, quant)):
+                    dst.copy_(src)
+                g.replay()
+                torch.cuda.synchronize()
+                worst = _worst(recv, rank, world, salt, m, n, k, quant)[0]
+                out.append(("graph", m, worst))
+            recv = op(*_inputs(rank, 10, m, n, k, quant))
+            torch.cuda.synchronize()
+            out.append(("eager", m, _worst(recv, rank, world, 10, m, n, k, quant)[0]))
+            warned = any("under CUDA graph capture" in str(w.message) for w in caught)
+            scheduled = op.order_for(m) is not None
+            del g
+    finally:
+        op_mod.default_schedule = real_pick
+    with GemmA2AOp(
+        comm, n=n, k=k, m_max=m, quant=quant, mode="fused", schedule="boundary"
+    ) as op:
+        static = [t.clone() for t in _inputs(rank, 11, m, n, k, quant)]
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(g):
+                op(*static)
+            refused = "accepted"
+        except RuntimeError as e:
+            refused = f"rejected: {e}"
+        torch.cuda.synchronize()
+        del g
+    return {
+        "checks": out,
+        "warned": warned,
+        "scheduled": scheduled,
+        "auto_would_pick": picked[:1],
+        "boundary": refused,
+        "ok": all(w < TOL for *_, w in out),
+    }
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument(
         "--case",
-        choices=("correct", "race", "self_test", "reject", "all"),
+        choices=("correct", "race", "self_test", "reject", "capture_first", "all"),
         required=True,
     )
     p.add_argument("--mode", default="fused")
@@ -300,6 +365,10 @@ def main() -> int:
         for case, mode, quant, no_credit, key, kw in runs:
             if case == "reject":
                 results.append((key, case_reject(comm, args.n, args.k)))
+                continue
+            if case == "capture_first":
+                res = case_capture_first(comm, rank, world, args.n, args.k, quant)
+                results.append((key, res))
                 continue
             kw = dict(kw)
             n, k = kw.pop("n", args.n), kw.pop("k", args.k)

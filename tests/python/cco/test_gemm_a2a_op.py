@@ -178,6 +178,22 @@ def test_the_boundary_schedule_lands(cases):
 
 
 @requires_world
+def test_a_first_call_under_capture_keeps_the_kernels_own_order():
+    """The first call at an M, captured into a CUDA graph: its host-built order
+    would be copied from the host, which a capture cannot record. Under "auto"
+    (made to pick the boundary schedule) the M keeps the kernel's own order, with
+    a warning, and two replays and a later eager call land; schedule="boundary"
+    refuses the call. Its own launch: a capture that goes wrong can leave the
+    process unusable for the other cases."""
+    ranks = _run("--case", "capture_first")
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    for r in ranks:
+        assert r["warned"] and not r["scheduled"], r
+        assert r["boundary"].startswith("rejected: the first call with M="), r
+
+
+@requires_world
 @pytest.mark.parametrize("mode", ["fused", "split"])
 def test_credit_keeps_a_slow_reader_intact(mode, cases):
     """The victim reads call 1's result 50 ms late while its peers run call 2."""
