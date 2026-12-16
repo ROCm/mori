@@ -699,6 +699,7 @@ EXTRA_KWARGS = (
     "pair_plan",
     "prod_early",
     "g1_rev",
+    "w1_touch",
 )
 #: flag / fence kwargs kept equal in every bucket of a capacity, by choice (one flag scheme per capacity; peers and the
 #: next call read the same words either way); the others (ring depths, split-K, pairing, num_dispatch_cu) may differ
@@ -1558,10 +1559,16 @@ KERNEL_KWARGS_EP4 = {
 #: 64 and 128 are then one build (aiter's bucket 64 already has g2_early off).
 #: Per call vs without: T 48-95 -2 / -4 us (warm / cold), 96-176 -1..-9 / -7..-14, 192-208 -1..-4 / -3..-7, 256
 #: -1..-5, 216 neutral.
+#: Buckets 64 and 128 also load the first 6 K steps of each CTA's first GEMM1 unit into L2 while the plan waits,
+#: bucket 256 the first 3 (w1_touch; GEMM1's first round streams W1 from HBM; 6 steps change bucket 256's K-loop
+#: waits). Per extra call of a chain of 8, both build orders: 6 steps (two rounds) cold T 48-144 -5.2..-7.4 us (5/5
+#: rounds), T 160-176 -0.9..-4.4; 3 steps (four rounds) cold T 192-256 +0.6..-3.6, mostly below 0; warm -3.0..+2.3
+#: with no common sign (A/A at T 16: up to +2.7). Not at EP8 (+1..+7 us cold) nor bucket 512 (two m-tiles an
+#: expert: the guessed unit is wrong).
 _EP4_ROWS = {
-    64: dict(g1_rev=64, g2_pf=2),
-    128: dict(g1_rev=64, g2_early=(0, 0), g2_pf=2),
-    256: dict(g1_rev=64),
+    64: dict(g1_rev=64, g2_pf=2, w1_touch=6),
+    128: dict(g1_rev=64, g2_early=(0, 0), g2_pf=2, w1_touch=6),
+    256: dict(g1_rev=64, w1_touch=3),
 }
 OVERRIDES_EP4 = {
     cap: {
@@ -1725,8 +1732,15 @@ def kernel_kwargs(
 SH_DISPATCH_CU, SH_DISPATCH_CU_BELOW = 224, 128
 #: shared-expert mode takes these keys of a bucket back to aiter's row: EP4 bucket 64's g1_rev / g2_pf (_EP4_ROWS)
 #: rest on the producers claiming GEMM1 last, which the shared units change (M3 EP4 chain of 8 layers, warm, both
-#: orders: T 48-64 -12..-15 us, T 80-88 -4..-6; g2_pf alone -1..-5, g1_rev alone -1..+3)
-SH_AITER_KEYS = {LAYOUT_EP4: {64: ("g1_rev", "g2_pf")}}
+#: orders: T 48-64 -12..-15 us, T 80-88 -4..-6; g2_pf alone -1..-5, g1_rev alone -1..+3); and w1_touch, which the
+#: kernel refuses next to the shared units
+SH_AITER_KEYS = {
+    LAYOUT_EP4: {
+        64: ("g1_rev", "g2_pf", "w1_touch"),
+        128: ("w1_touch",),
+        256: ("w1_touch",),
+    }
+}
 
 
 def shared_kwargs(

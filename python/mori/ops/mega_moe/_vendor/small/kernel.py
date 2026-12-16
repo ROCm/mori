@@ -1296,7 +1296,7 @@ def compile_mega_moe_stage1(
     swiglu_alpha: float = 1.702, coh: int = 0, w2_args: bool = False, wide_wt: int = -1, stamps: int = 0,
     skew_rows: int = 0, g1_pf: int = 0, g2_pf: int = 0, g1_sk: int = 0, g1_sk_alt: bool = False,
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
-    prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0,
+    prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1350,6 +1350,15 @@ def compile_mega_moe_stage1(
     # those m-tiles' GEMM2 can start a round earlier. (A permutation of the claims: every unit runs as before.)
     G1_REV = int(g1_rev)
     assert G1_REV >= 0
+    # mori w1_touch (role E4; name _w1t{N}): while wave 0 waits for the plan, the other waves load the first
+    # W1_TOUCH & 31 128-K steps of W1 (and their scales) of the CTA's first GEMM1 unit into L2, one dword a 128 B
+    # line, so the unit's first steps hit L2. The unit is the claim's position with every local expert one m-tile
+    # (no counts needed); a wrong guess only costs the touch's bandwidth. Bit 32: the producer CTAs (which claim
+    # after their sends, near the plan) do not touch.
+    W1_TOUCH, W1_STEPS = int(w1_touch), int(w1_touch) & 31
+    assert W1_TOUCH & ~63 == 0 and W1_STEPS <= min(16, model_dim // 128) and (not W1_TOUCH or (W1_STEPS > 0
+        and num_waves > 1 and not (n_major or g1_pair or en_order or int(g1_sk) > 1 or v41_shared or sh_slice_w
+        or sh_prod_xcd))), "w1_touch: plain m-major claims only"
     assert not STAMPS or num_cu * grid_mult <= STAMP_MAX_CTAS
     # mori: coh >= 1 wide BF16 scatter store: 0 plain, 1 two 8 B system stores (slow), 2 (default) one 16 B sc0 sc1
     assert wide_wt in (-1, 0, 1, 2)
@@ -1631,7 +1640,7 @@ def compile_mega_moe_stage1(
         f"{f'_pp{PAIR_PLAN}' if PAIR_PLAN else ''}"
         f"{f'_pf{PLAN_FAST}' if PLAN_FAST else ''}{'_pl' if PROD_LEAN else ''}{f'_cl{COMB_LEAN}' if COMB_LEAN > 1 else '_cl' if COMB_LEAN else ''}"
         f"{'_ptr' if PROD_PTR else ''}{f'_pe{PROD_EARLY}' if PROD_EARLY else ''}{f'_ps{PROD_SPREAD}' if PROD_SPREAD else ''}"
-        f"{f'_g1r{G1_REV}' if G1_REV else ''}"
+        f"{f'_g1r{G1_REV}' if G1_REV else ''}{f'_w1t{W1_TOUCH}' if W1_TOUCH else ''}"
     )
 
     @flyc.jit
@@ -2015,6 +2024,50 @@ def compile_mega_moe_stage1(
 
         first_local = fx.Int32(0)
         nv_ptr = lds_typed_ptr(fx.Int32(g2_scratch_off + 4), T.i32, align=4)
+        if const_expr(W1_TOUCH):
+            # Word 1 of the work word: the CTA's first claim, for the touch waves.
+            wt_word = lds_typed_ptr(fx.Int32(fx.ptrtoint(lds.work_word.ptr)) + fx.Int32(4), T.i32, align=4)
+
+            def _w1_touch(claim):
+                # The predicted first unit (see W1_TOUCH): the claim's position in its XCD's slice of
+                # fz_epr * N_TILES units, g1_rev applied.
+                spec = fz_epr * N_TILES
+                cut = 4 if N_TILES % 4 == 0 else 2
+                shard = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
+                lo = ((shard * fx.Int32(spec)) // fx.Int32(8)) & fx.Int32(-cut)
+                hi = (((shard + fx.Int32(1)) * fx.Int32(spec)) // fx.Int32(8)) & fx.Int32(-cut)
+                pos = claim
+                if const_expr(G1_REV):
+                    rev_n = (hi - lo < fx.Int32(G1_REV)).select(hi - lo, fx.Int32(G1_REV))
+                    pos = (claim < rev_n).select(rev_n - fx.Int32(1) - claim, claim)
+                unit = lo + pos
+                e = unit // fx.Int32(N_TILES)
+                n = unit - e * fx.Int32(N_TILES)
+                blk = e * fx.Int32(2 * inter_dim // 16) + n * fx.Int32(tile_n // 16)
+                t = tid - fx.Int32(64)
+                nt = (NUM_WAVES - 1) * 64
+                # W1: tile_n / 16 blocks of 16 rows, 1 KiB a block a step (256 dwords), 8 lines of 128 B.
+                lines = W1_STEPS * (tile_n // 16) * 8
+                wt = ptr_buf_tensor(w, fx.Int32)
+                acc = fx.Int32(0)
+                if claim < hi - lo:
+                    for i in range_constexpr(ceildiv(lines, nt)):
+                        q = t + fx.Int32(i * nt)
+                        q = (q < fx.Int32(lines)).select(q, q - fx.Int32(lines))
+                        r = q & fx.Int32(tile_n // 16 * 8 - 1)
+                        idx = (blk + (r >> fx.Int32(3))) * fx.Int32(2 * model_dim) + (
+                            q // fx.Int32(tile_n // 16 * 8)) * fx.Int32(256) + (r & fx.Int32(7)) * fx.Int32(32)
+                        acc = acc ^ buf_copy_load(wt, idx)
+                    # Scales: tile_n / 32 blocks of 32 rows, 256 B a block a step pair (2 lines).
+                    s_lines = ceildiv(W1_STEPS, 2) * (tile_n // 32) * 2
+                    if t < fx.Int32(s_lines):
+                        r = t & fx.Int32(tile_n // 32 * 2 - 1)
+                        idx = ((blk >> fx.Int32(1)) + (r >> fx.Int32(1))) * fx.Int32(model_dim // 4) + (
+                            t // fx.Int32(tile_n // 32 * 2)) * fx.Int32(64) + (r & fx.Int32(1)) * fx.Int32(32)
+                        acc = acc ^ buf_copy_load(ptr_buf_tensor(scale_w, fx.Int32), idx)
+                # The loads feed a store that never runs (no launch has this epoch), so they stay.
+                if (acc == fx.Int32(0x5EED5EED)) & (launch_epoch == fx.Int32(-0x7FFFFFFF)):
+                    fx.ptr_store(acc, wt_word)
 
         if const_expr(v41_shared):
             # The shared expert of this rank's rows. A GEMM1 unit's activation goes past L2 (its GEMM2 units may run
@@ -2244,6 +2297,15 @@ def compile_mega_moe_stage1(
             # The previous launch left the counters zeroed: the first work fetch overlaps the plan wait.
             first_local = fx.Int32(
                 comm_ops.atomic_add_agent(a_work_head + fx.Int64(xcd) * fx.Int64(64), fx.Int32(1)))
+            if const_expr(W1_TOUCH):
+                fx.ptr_store(first_local, wt_word)
+        if const_expr(W1_TOUCH):
+            fx.barrier()
+            wt_go = tid >= fx.Int32(64)
+            if const_expr(W1_TOUCH & 32):
+                wt_go = wt_go & ((cta < fx.Int32(1)) | (cta > fx.Int32(dispatch_blocks)))
+            if wt_go:
+                _w1_touch(fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(wt_word).ir_value())))
         if tid < fx.Int32(64):
             plan_low_local = _local_plan(first_local)
             if tid == fx.Int32(0):

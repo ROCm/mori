@@ -253,7 +253,13 @@ with no host work. The weights are the same `MegaMoeWeights`.
   last and stream weights ~1.5x faster than the other CTA of their CU, so they
   take the slice's first m-tiles. Buckets 64 and 128 (one build) also keep
   every CTA in GEMM1 until the slice is claimed (`g2_early` off), so the
-  producers run the second round, and keep two W2 steps in flight.
+  producers run the second round, and keep two W2 steps in flight. While a
+  CTA waits for the plan, its other waves load the first K steps of its
+  first GEMM1 unit's W1 into L2 (`w1_touch`: 6 steps in buckets 64 and 128,
+  3 in 256; the unit follows from the CTA's claim when every expert has one
+  m-tile), so GEMM1, which streams W1 from HBM, starts with them in L2:
+  -5..-7 us per call at T 48-144 cold, neutral warm. It is off at EP8,
+  where it lost 1-7 us cold.
 - **Memory.** The window holds every source's token rows, the routes, the
   counters and the combine input: 36.9 MiB at capacity 256, 73.8 MiB at 512
   (EP4: 18.7 and 37.4 MiB).
