@@ -709,7 +709,8 @@ PROTOCOL_KWARGS = ("comb_flag_first", "plan_fast", "prod_lean", "comb_lean", "pr
 #: entry state's loads, each wave quantizing a share of the row (prod_early 7: front -1.5..-2.2 us; per call
 #: -1..-3 cold at T 1-64, -1..-1.6 warm at T 2-8, warm T 16-64 within noise; bucket 256 at cap 256 without the
 #: per-wave share, prod_early 3: -0.4..-3.3 at T 192-256, neutral at cap 512); buckets 32-128: more producer
-#: CTAs (num_dispatch_cu); buckets 256 / 512: two W2 steps in flight (g2_pf; bucket 512: -10..-12 us at T 384-512)
+#: CTAs (num_dispatch_cu); buckets 256 / 512 and cap 512's 128: two W2 steps in flight (g2_pf; bucket 512: -10..-12
+#: us at T 384-512; bucket 128: the GEMM2 K loop 21-24 -> 17-19 us at T 96-176)
 #: and 128-row GEMM1 pairs
 #: past one round of units, not on a rank that reads W1 cached (pair_plan; zipf T 192-256: +10..+37 us with pairs
 #: there).
@@ -853,6 +854,7 @@ OVERRIDES = {
         ),
         128: dict(
             b_nt=3,
+            g2_pf=2,
             num_dispatch_cu=384,
             prod_early=7,
             plan_fast=3,
@@ -1547,9 +1549,11 @@ KERNEL_KWARGS_EP4 = {
 #: (-3..-10), streamed W1 in bucket 128 (warm -6..-15, cold -46..-60 us at T 96-176), 128-row pairs + two W2 steps at
 #: T 512 (-41..-49), the lean flag set (-2..-8 where it shows); not the extra producer CTAs of buckets 32-128 (no
 #: gain in either order: -4..+6 us), so their num_dispatch_cu stays aiter's.
+_EP8_ONLY = {(cap, b): {"num_dispatch_cu"} for cap in OVERRIDES for b in OVERRIDES[cap]}
+_EP8_ONLY[512, 128] = {"num_dispatch_cu", "g2_pf"}
 OVERRIDES_EP4 = {
     cap: {
-        b: {k: v for k, v in o.items() if k != "num_dispatch_cu"}
+        b: {k: v for k, v in o.items() if k not in _EP8_ONLY[cap, b]}
         for b, o in rows.items()
     }
     for cap, rows in OVERRIDES.items()
@@ -1560,6 +1564,24 @@ TABLES = {
     LAYOUT_EP4: (PROTOCOL_EP4, KERNEL_KWARGS_EP4, OVERRIDES_EP4),
 }
 LAYOUTS = tuple(TABLES)
+#: mori's token buckets past aiter's, {layout: {cap: {bucket: source}}}: the bucket runs its source's row, OVERRIDES
+#: included (its own entry on top). EP8 cap 512's 176: T 152-215 on bucket 128's build (prod_early, 384 producer
+#: CTAs), so T 192-215 leave bucket 256 (per extra call T 192-208: -1..-3 us, front -1.4, GEMM1 -3..-5). Not T 216+:
+#: without pair_plan a rank past 21 m-tiles runs two GEMM1 rounds (+10..+15 us; simulated: 0.45 % of uniform calls at
+#: T 216, 6 % at 224), and with it the build loses its gain (+1..+2 us when no pairs form).
+EXTRA_BUCKETS = {LAYOUT: {512: {176: 128}}}
+
+
+def _extra(cap: int, layout: tuple) -> dict:
+    return EXTRA_BUCKETS.get(tuple(layout), {}).get(cap, {})
+
+
+def _row(cap: int, bucket: int, layout: tuple = LAYOUT) -> dict:
+    _, rows, ovr = TABLES[tuple(layout)]
+    src = _extra(cap, layout).get(bucket, bucket)
+    ov = ovr.get(cap, {})
+    row = {**rows[cap][src], **ov.get(src, {})}
+    return row if src == bucket else {**row, **ov.get(bucket, {})}
 
 
 def caps(layout: tuple = LAYOUT) -> tuple:
@@ -1568,8 +1590,8 @@ def caps(layout: tuple = LAYOUT) -> tuple:
 
 
 def _rows(cap: int, layout: tuple = LAYOUT) -> dict:
-    _, rows, ovr = TABLES[tuple(layout)]
-    return {b: {**kw, **ovr.get(cap, {}).get(b, {})} for b, kw in rows[cap].items()}
+    keys = sorted({*TABLES[tuple(layout)][1][cap], *_extra(cap, layout)})
+    return {b: _row(cap, b, layout) for b in keys}
 
 
 def protocol(kw: dict) -> tuple:
@@ -1597,8 +1619,12 @@ def _check_protocol(layout: tuple):
     # every bucket of a runtime speaks one launch protocol (aiter SM:2318-2326)
     proto, table, ovr = TABLES[layout]
     for cap in table:
+        extra = _extra(cap, layout)
+        for b, src in extra.items():
+            assert b not in table[cap] and src in table[cap], (cap, b, src)
         for b, o in ovr.get(cap, {}).items():
-            assert b in table[cap] and set(o) <= set(table[cap][b]) | set(
+            src = extra.get(b, b)
+            assert src in table[cap] and set(o) <= set(table[cap][src]) | set(
                 EXTRA_KWARGS
             ), f"OVERRIDES[{cap}][{b}]: {o}"
         rows = _rows(cap, layout)
@@ -1619,7 +1645,7 @@ for _lay in LAYOUTS:
 
 def buckets(cap: int, layout: tuple = LAYOUT) -> tuple:
     """Token buckets of a capacity, ascending."""
-    return tuple(sorted(TABLES[tuple(layout)][1][cap]))
+    return tuple(sorted({*TABLES[tuple(layout)][1][cap], *_extra(cap, layout)}))
 
 
 def nearest_token_bucket(tokens: int, bucket_list) -> int:
@@ -1671,8 +1697,6 @@ def kernel_kwargs(
     Not yet the kernel's: SmallPath applies coh0_kwargs on a coh-0 runtime and small.compile_kwargs turns
     prod_ptr=True into the window offsets.
     """
-    _, rows, ovr = TABLES[tuple(layout)]
-    kw = dict(rows[cap][bucket])
-    kw.update(ovr.get(cap, {}).get(bucket, {}))
+    kw = _row(cap, bucket, layout)
     kw.update(swiglu_limit=float(swiglu_limit), act=act, num_cu=int(num_cu))
     return kw

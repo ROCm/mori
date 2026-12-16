@@ -362,7 +362,9 @@ class SmallPath:
                 layout=layout,
             )
             if drop:
-                row = cfg.TABLES[layout][1][self.cap][b]
+                row = cfg.TABLES[layout][1][self.cap][
+                    cfg._extra(self.cap, layout).get(b, b)
+                ]
                 for k in {k for bb, k in drop if bb in (0, b) and k in kw}:
                     if k in row:
                         kw[k] = row[k]

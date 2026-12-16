@@ -264,9 +264,12 @@ def test_env_override(monkeypatch):
 def test_bucket_table(cap, layout):
     W, E, H, NI, K = layout
     rows = C.TABLES[layout][1][cap]
-    assert C.buckets(cap, layout) == tuple(
-        b for b in (1, 4, 8, 16, 32, 64, 128, 256, 512) if b <= cap
-    )
+    aiter_buckets = tuple(b for b in (1, 4, 8, 16, 32, 64, 128, 256, 512) if b <= cap)
+    assert tuple(sorted(rows)) == aiter_buckets
+    # mori's extra buckets: EP8 cap 512's 176 runs bucket 128's build
+    extra = {176: 128} if (layout == C.LAYOUT and cap == 512) else {}
+    assert C._extra(cap, layout) == extra
+    assert C.buckets(cap, layout) == tuple(sorted({*aiter_buckets, *extra}))
     for b, kw in rows.items():
         assert (
             kw["fuse_mtpr"] == cap
@@ -332,15 +335,23 @@ def test_overrides(cap, layout):
             4,
             True,
         )
+    # two W2 steps in flight in bucket 128: EP8 cap 512 only (measured there)
+    assert kw_of(128).get("g2_pf") == (
+        2 if (layout == C.LAYOUT and cap == 512) else None
+    )
     _, table, ovr = C.TABLES[layout]
     for b in C.buckets(cap, layout):
-        kw, row = kw_of(b), table[cap][b]
+        src = C._extra(cap, layout).get(b, b)
+        kw, row = kw_of(b), table[cap][src]
+        own = ovr[cap].get(b, {}) if src != b else {}
+        if src != b:
+            assert kw == {**kw_of(src), **own}
         # aiter's kwargs in aiter's order, then mori's
         assert list(kw)[: len(row)] == list(row)
         assert set(kw) - set(row) <= set(C.EXTRA_KWARGS)
         assert {k for k in kw if k not in row or kw[k] != row[k]} == set(
-            ovr[cap].get(b, {})
-        )
+            ovr[cap].get(src, {})
+        ) | set(own)
     # EP4: aiter's producer CTAs (EP8's extra ones measured no gain there)
     if layout == EP4:
         assert all(kw_of(b)["num_dispatch_cu"] <= 224 for b in C.buckets(cap, layout))
@@ -381,7 +392,8 @@ def test_prod_early_bound(cap, layout):
         C.check_kwargs(cap, cap, {**kw, "prod_early": 7})
     assert (
         C.max_tokens(cap, 1) == 2
-        and C.max_tokens(cap, 128) == 191
+        and C.max_tokens(cap, 128) == (151 if cap == 512 else 191)
+        and (cap != 512 or C.max_tokens(cap, 176) == 215)
         and C.max_tokens(cap, cap) == cap
     )
 
