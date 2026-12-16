@@ -618,15 +618,18 @@ def aiter_fn(layer_fn, copies=None):
 def dense_shared_fn(model, inner, mode=1, copies=1):
     """r17: ``inner`` (a routed-only op call) + the standalone shared expert with aiter's dense kernels, as the
     framework runs it: dynamic_mxfp8_quant -> MXFP8 GEMM (bf16) -> act + quant -> MXFP8 GEMM (bf16) -> bf16 add
-    (one rounding of f32(routed) + f32(shared)). ``mode`` 2: act + quant = ATOM's one Triton kernel
-    (``atom_swiglu_oai.swiglu_oai_split_mxfp8``, MiniMaxM3MLP's path); 1: aiter swiglu_and_mul (swigluoai 1.702 / 7)
-    then dynamic_mxfp8_quant. ``copies`` > 1 (``--chain``): layer l runs shared-expert weight copy l % copies.
+    (one rounding of f32(routed) + f32(shared)). ``mode`` 2: ATOM's path, x quant = ATOM's quantize_fp8 (aiter's
+    dynamic_mxfp8_quant takes the next scale when a group's amax / 448 is a power of 2) and act + quant =
+    ATOM's one Triton kernel (``atom_swiglu_oai.swiglu_oai_split_mxfp8``, MiniMaxM3MLP's path); 1: aiter
+    swiglu_and_mul (swigluoai 1.702 / 7) then dynamic_mxfp8_quant. ``copies`` > 1 (``--chain``): layer l runs
+    shared-expert weight copy l % copies.
     """
     from aiter.ops.activation import swiglu_and_mul
     from atom_swiglu_oai import swiglu_oai_split_mxfp8
     from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
     from aiter.ops.shuffle import shuffle_weight
     from aiter.ops.triton.quant import dynamic_mxfp8_quant
+    from mm_atom_ref import quantize_fp8
 
     sh = model.shared
     e8 = getattr(torch, "float8_e8m0fnu", torch.uint8)
@@ -643,7 +646,7 @@ def dense_shared_fn(model, inner, mode=1, copies=1):
         if x.shape[0] == 0:
             return y
         w1, w2, s1, s2 = sets[layer % len(sets)]
-        xq, xs = dynamic_mxfp8_quant(x)
+        xq, xs = quantize_fp8(x) if mode == 2 else dynamic_mxfp8_quant(x)
         h = gemm_a8w8_blockscale_bpreshuffle(xq, w1, xs.view(e8), s1)
         if mode == 2:
             aq, as_ = swiglu_oai_split_mxfp8(h, 1.702, 1.0, 7.0)
@@ -746,7 +749,8 @@ def main():
     p.add_argument(
         "--dump",
         default="",
-        help="with --check: save every checked output to DIR/<arm>_<check>_<T>_r<rank>.pt",
+        help="with --check: save every checked output to DIR/<arm>_<check>_<T>_r<rank>.pt "
+        "(uneven: <arm>_uneven_<T>_mt<max_tokens>_r<rank>.pt)",
     )
     p.add_argument(
         "--uneven",
@@ -842,7 +846,7 @@ def main():
                     experts=net["experts"],
                     topk=net["topk"],
                     hidden=net["hidden"],
-                    m_max=mm // int(a["kw"].get("split", 1)),
+                    m_max=int(a["kw"].get("m_max", mm)) // int(a["kw"].get("split", 1)),
                     **kw,
                 )
     n_inst = len(m_maxes) * len(arms_spec)
@@ -902,12 +906,14 @@ def main():
                     dense = int(akw.pop("dense", 0))
                     sh17 = int(akw.pop("sh17", 0))
                     split = int(akw.pop("split", 1))
+                    # an arm keyword m_max= overrides --m-max
+                    mm_a = int(akw.pop("m_max", mm))
                     fused_sh = bool(akw.get("shared_inter"))
                     if fused_sh:
                         # hook for the fused shared mode (agent S, shared_inter=3072): the op's weights carry the expert
                         akw[_WKEY] = model.packed_shared
                     with env_set(a["env"]):
-                        op = MegaMoeOp(comm, m_max=mm // split, **{**op_kw, **akw})
+                        op = MegaMoeOp(comm, m_max=mm_a // split, **{**op_kw, **akw})
                     if sh17:
                         op._sh17 = model.sh17
                     name = uniq(f"{a['name']}@{mm}" if multi_m else a["name"])
@@ -920,11 +926,13 @@ def main():
                     if dense:
                         fn = dense_shared_fn(model, fn, dense, n_copies)
                     arms.append(
-                        Arm(name, a["env"], fn, op, mm, shared=bool(dense) or fused_sh)
+                        Arm(
+                            name, a["env"], fn, op, mm_a, shared=bool(dense) or fused_sh
+                        )
                     )
                     arms[-1].split = split
                     if fused_sh and small_cap(op):
-                        arms[-1].t_max = min(mm, small_cap(op))
+                        arms[-1].t_max = min(mm_a, small_cap(op))
                     if small_cap(op):
                         log(rank, f"NOTE: {name}: small path cap {small_cap(op)}")
 
@@ -1034,7 +1042,12 @@ def main():
                     os.makedirs(args.dump, exist_ok=True)
                     torch.save(
                         out.cpu(),
-                        os.path.join(args.dump, f"{arm.name}_{label}_{T}_r{rank}.pt"),
+                        # an uneven dump carries the call's hint: arms capped at another t_max make other calls
+                        os.path.join(
+                            args.dump,
+                            f"{arm.name}_{label}_{T}"
+                            f"{f'_mt{mt}' if label == 'uneven' and mt else ''}_r{rank}.pt",
+                        ),
                     )
                 refs = model.reference(x, ids, w, act, lim, alpha)
                 if arm.shared and T > 0:

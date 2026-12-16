@@ -280,8 +280,10 @@ with no host work. The weights are the same `MegaMoeWeights`.
   rows a call, which distinct ids per token always respect.
 - **Shared expert.** `MegaMoeOp(..., shared_inter=inter)` (M3: 3072, `act="swigluoai"`) computes the rank's
   shared expert in the same launch and returns `bf16(f32(routed) + f32(shared))`, bit for bit what ATOM's
-  `MiniMaxM3MLP` + `routed.add_(shared)` give (ATOM's Triton MXFP8 quant and swigluoai, AITER's 1x32 MXFP8 GEMMs
-  with their split-K). Weights: `preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale)` (E4M3 in aiter's (16,
+  `MiniMaxM3MLP` + `routed.add_(shared)` give on the routed small-path output (ATOM's Triton `quantize_fp8`,
+  swigluoai and MXFP8 quant; AITER's 1x32 MXFP8 GEMMs with the split-K of their tuned row for the rank's own
+  T). It differs from a dense chain that quantizes x with aiter's `dynamic_mxfp8_quant` (that takes the next
+  E8M0 scale when a group's amax / 448 is a power of 2), and from big-path routed output (fp8 rows). Weights: `preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale)` (E4M3 in aiter's (16,
   16) preshuffle, row-major E8M0 1x32 scales, as ATOM holds them) passed as `preshuffle_weights(..., shared=)`.
   The kernel quantizes x, runs the GEMM1 + swigluoai + quant units while the dispatch is in flight and the GEMM2
   units into the output rows, and the combine adds the routed sum (`_vendor/small/shared_expert.py`). Small calls

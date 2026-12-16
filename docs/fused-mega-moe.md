@@ -296,8 +296,9 @@ def moe_forward(layer, x, topk_weights, topk_ids, max_tokens):
   `preshuffle_weights(..., shared=preshuffle_shared_weights(ws1, ws1_scale,
   ws2, ws2_scale))` (or `MegaMoeSharedWeights.from_preshuffled` on tensors
   already in ATOM's preshuffled MXFP8 layout). The result is bit for bit
-  ATOM's `MiniMaxM3MLP` output added to the routed output in bf16
-  (`routed.add_(shared)`). It runs on the small path only: the constructor
+  ATOM's `MiniMaxM3MLP` output (ATOM's `quantize_fp8` for x, AITER's MXFP8
+  GEMMs with the split-K of the rank's own T) added to the routed small-path
+  output in bf16 (`routed.add_(shared)`). It runs on the small path only: the constructor
   refuses `shared_inter=` (`ValueError`) unless the small path is on and
   `m_max` is at most its capacity. To use it next to prefill, create a second
   instance with `m_max=512` and `shared_inter=`, pick the instance per call by
