@@ -700,6 +700,8 @@ EXTRA_KWARGS = (
     "prod_early",
     "g1_rev",
     "w1_touch",
+    "pg_touch",
+    "sh_wcm",
 )
 #: flag / fence kwargs kept equal in every bucket of a capacity, by choice (one flag scheme per capacity; peers and the
 #: next call read the same words either way); the others (ring depths, split-K, pairing, num_dispatch_cu) may differ
@@ -1732,13 +1734,36 @@ def kernel_kwargs(
 SH_DISPATCH_CU, SH_DISPATCH_CU_BELOW = 224, 128
 #: shared-expert mode takes these keys of a bucket back to aiter's row: EP4 bucket 64's g1_rev / g2_pf (_EP4_ROWS)
 #: rest on the producers claiming GEMM1 last, which the shared units change (M3 EP4 chain of 8 layers, warm, both
-#: orders: T 48-64 -12..-15 us, T 80-88 -4..-6; g2_pf alone -1..-5, g1_rev alone -1..+3); and w1_touch, which the
-#: kernel refuses next to the shared units
+#: orders: T 48-64 -12..-15 us, T 80-88 -4..-6; g2_pf alone -1..-5, g1_rev alone -1..+3); and w1_touch (routed
+#: 6 / 6 / 3 next to the shared units: cold T 64-128 -1..-6 us, warm T 88-176 +0..+5)
 SH_AITER_KEYS = {
     LAYOUT_EP4: {
         64: ("g1_rev", "g2_pf", "w1_touch"),
         128: ("w1_touch",),
         256: ("w1_touch",),
+    }
+}
+#: shared-expert mode adds these compile kwargs to a bucket's row (M3 EP4 chain of 8 layers, both orders, us a call;
+#: nearest buckets: 16 = T 12-23, 32 = 24-47, 64 = 48-95, 128 = 96-191, 256 = 192-383, 512 = 384-512). A call has
+#: 48 shared GEMM1 units per 64 rows; the 2 x (255 - producers) CTAs on producer-free CUs take them when they fit.
+#: - pg_touch=16: in the plan wait the first 48 claimers of each XCD load one dword of every 128 B line of the XCD's
+#:   eighth of the shared gate_up and its scales (cold T 16-192 -4..-16, T 256 -1..-4; warm -4..+3; T 512 +0..+5,
+#:   so not in bucket 512);
+#: - producer CTAs (num_dispatch_cu; the rows': 96 / 128 / 224 in buckets 16 / 32 / 64-512): bucket 16 160, its rows
+#:   sent sooner (T 12-23 -1..-5 warm and cold; bucket 32 at 160 +-1). Fewer elsewhere, so the units fit the
+#:   producer-free CTAs and more CTAs take them while the rows are sent: bucket 64 192 (126 CTAs, 96 units: T 65-128;
+#:   T 88 -11..-14, T 48-64 +0..+1 with the touch); bucket 128 176 (158, 144 units: T 129-192) with prod_early 3, as
+#:   bit 4's token a producer needs 191 (T 144-176 -16..-20, T 96-128 +0..+3; 128 / 96 / 64: +0..+11); bucket 256 64
+#:   (382, 288 units: T 383; T 257-383 -18..-24 against 152, T 192-208 -0..+3, T 256 -3..0); bucket 512 32 (446, 384
+#:   units: T 512; T 384-512 -21..-40 against 192, which was -0..-7 against 224)
+SH_KWARGS = {
+    LAYOUT_EP4: {
+        16: {"pg_touch": 16, "num_dispatch_cu": 160},
+        32: {"pg_touch": 16},
+        64: {"pg_touch": 16, "num_dispatch_cu": 192},
+        128: {"pg_touch": 16, "num_dispatch_cu": 176, "prod_early": 3},
+        256: {"pg_touch": 16, "num_dispatch_cu": 64},
+        512: {"num_dispatch_cu": 32},
     }
 }
 

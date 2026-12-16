@@ -1296,7 +1296,7 @@ def compile_mega_moe_stage1(
     swiglu_alpha: float = 1.702, coh: int = 0, w2_args: bool = False, wide_wt: int = -1, stamps: int = 0,
     skew_rows: int = 0, g1_pf: int = 0, g2_pf: int = 0, g1_sk: int = 0, g1_sk_alt: bool = False,
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
-    prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0,
+    prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1354,11 +1354,26 @@ def compile_mega_moe_stage1(
     # W1_TOUCH & 31 128-K steps of W1 (and their scales) of the CTA's first GEMM1 unit into L2, one dword a 128 B
     # line, so the unit's first steps hit L2. The unit is the claim's position with every local expert one m-tile
     # (no counts needed); a wrong guess only costs the touch's bandwidth. Bit 32: the producer CTAs (which claim
-    # after their sends, near the plan) do not touch.
+    # after their sends, near the plan) do not touch. With v41_shared a CTA's shared GEMM1 units run first, so it
+    # claims (and touches) after them; the shared units use the pool and work word 0, the touch word 1.
     W1_TOUCH, W1_STEPS = int(w1_touch), int(w1_touch) & 31
     assert W1_TOUCH & ~63 == 0 and W1_STEPS <= min(16, model_dim // 128) and (not W1_TOUCH or (W1_STEPS > 0
-        and num_waves > 1 and not (n_major or g1_pair or en_order or int(g1_sk) > 1 or v41_shared or sh_slice_w
+        and num_waves > 1 and not (n_major or g1_pair or en_order or int(g1_sk) > 1 or sh_slice_w
         or sh_prod_xcd))), "w1_touch: plain m-major claims only"
+    # mori pg_touch (role r18e; name _pgt{N}): while wave 0 waits for the plan, waves 1-3 of the first PG_CTAS
+    # claimers of each XCD load one dword every 64 KiB (bit 3: 2 MiB) of weights read later in the call, so their
+    # pages' translations (and lines) are warm: bit 0 the shared down weight and its scales, bit 1 the shared
+    # gate_up and its scales, bit 2 the routed W2 and its scale. Bit 4: one dword a 128 B line of the shared gate_up
+    # and its scales, each XCD a 1/8 share, over its first PG_LCTAS claimers (into the memory-side cache for the
+    # shared GEMM1 units). Bits 8-11: PG_CTAS (0: 8); bits 12-17: PG_LCTAS (0: 48).
+    PG_TOUCH = int(pg_touch)
+    PG_CTAS = (PG_TOUCH >> 8) & 15 or 8
+    PG_LCTAS = (PG_TOUCH >> 12) & 63 or 48
+    assert PG_TOUCH & ~((1 << 18) - 1) == 0 and (not PG_TOUCH & 19 or v41_shared) and num_waves > 1, "pg_touch"
+    # mori sh_wcm (role r18e; name _swc{N}): the shared GEMM1 / GEMM2 weight loads' cache policy (bits 0-4 / 8-12;
+    # 0: the default, as before).
+    SH_WCM1, SH_WCM2 = int(sh_wcm) & 31, (int(sh_wcm) >> 8) & 31
+    assert not sh_wcm or v41_shared, "sh_wcm: shared mode only"
     assert not STAMPS or num_cu * grid_mult <= STAMP_MAX_CTAS
     # mori: coh >= 1 wide BF16 scatter store: 0 plain, 1 two 8 B system stores (slow), 2 (default) one 16 B sc0 sc1
     assert wide_wt in (-1, 0, 1, 2)
@@ -1641,6 +1656,7 @@ def compile_mega_moe_stage1(
         f"{f'_pf{PLAN_FAST}' if PLAN_FAST else ''}{'_pl' if PROD_LEAN else ''}{f'_cl{COMB_LEAN}' if COMB_LEAN > 1 else '_cl' if COMB_LEAN else ''}"
         f"{'_ptr' if PROD_PTR else ''}{f'_pe{PROD_EARLY}' if PROD_EARLY else ''}{f'_ps{PROD_SPREAD}' if PROD_SPREAD else ''}"
         f"{f'_g1r{G1_REV}' if G1_REV else ''}{f'_w1t{W1_TOUCH}' if W1_TOUCH else ''}"
+        f"{f'_pgt{PG_TOUCH}' if PG_TOUCH else ''}{f'_swc{int(sh_wcm)}' if sh_wcm else ''}"
     )
 
     @flyc.jit
@@ -2024,9 +2040,58 @@ def compile_mega_moe_stage1(
 
         first_local = fx.Int32(0)
         nv_ptr = lds_typed_ptr(fx.Int32(g2_scratch_off + 4), T.i32, align=4)
-        if const_expr(W1_TOUCH):
+        if const_expr(W1_TOUCH or PG_TOUCH):
             # Word 1 of the work word: the CTA's first claim, for the touch waves.
             wt_word = lds_typed_ptr(fx.Int32(fx.ptrtoint(lds.work_word.ptr)) + fx.Int32(4), T.i32, align=4)
+
+        if const_expr(PG_TOUCH):
+
+            def _pg_touch(claim):
+                # The regions (address, bytes) and one dword a stride of each, over the touch threads of the XCD's
+                # first PG_CTAS claimers.
+                regions = []
+                if const_expr(PG_TOUCH & 1):
+                    regions += [(sh_args[4], model_dim * inter_dim), (sh_args[5], model_dim * inter_dim // 32)]
+                if const_expr(PG_TOUCH & 2):
+                    regions += [(sh_args[2], 2 * inter_dim * model_dim),
+                        (sh_args[3], 2 * inter_dim * model_dim // 32)]
+                if const_expr(PG_TOUCH & 4):
+                    w2_addr = (_disp_ptr(DispatchSlot.G2_BQ), _disp_ptr(DispatchSlot.G2_BSCALE)) if const_expr(
+                        w2_ptrs is None) else w2_ptrs[:2]
+                    regions += [(w2_addr[0], fz_epr * model_dim * inter_dim // 2),
+                        (w2_addr[1], fz_epr * model_dim * inter_dim // 32)]
+                stride = (2 << 20) if PG_TOUCH & 8 else (64 << 10)
+                nt = (NUM_WAVES - 1) * 64
+                t = claim * fx.Int32(nt) + tid - fx.Int32(64)
+                acc = fx.Int32(0)
+                if claim < fx.Int32(PG_CTAS):
+                    for base, nbytes in regions:
+                        n = ceildiv(nbytes, stride)
+                        buf = ptr_buf_tensor(fx.Int64(comm_ops.wave_uniform_i64(base)), fx.Int32)
+                        for i in range_constexpr(ceildiv(n, PG_CTAS * nt)):
+                            q = t + fx.Int32(i * PG_CTAS * nt)
+                            q = (q < fx.Int32(n)).select(q, fx.Int32(n - 1))
+                            acc = acc ^ buf_copy_load(buf, q * fx.Int32(stride // 4))
+                if const_expr(PG_TOUCH & 16):
+                    # Lines of the shared gate_up (and scales): XCD x touches its eighth, one dword a 128 B line.
+                    xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
+                    if claim < fx.Int32(PG_LCTAS):
+                        for base, nbytes in ((sh_args[2], 2 * inter_dim * model_dim),
+                                (sh_args[3], 2 * inter_dim * model_dim // 32)):
+                            n8 = ceildiv(ceildiv(nbytes, 128), 8)
+                            buf = ptr_buf_tensor(fx.Int64(comm_ops.wave_uniform_i64(base)), fx.Int32)
+                            for i in range_constexpr(ceildiv(n8, PG_LCTAS * nt)):
+                                q = t + fx.Int32(i * PG_LCTAS * nt)
+                                q = (q < fx.Int32(n8)).select(q, fx.Int32(n8 - 1))
+                                line = xcd * fx.Int32(n8) + q
+                                line = (line < fx.Int32(ceildiv(nbytes, 128))).select(line,
+                                    fx.Int32(ceildiv(nbytes, 128) - 1))
+                                acc = acc ^ buf_copy_load(buf, line * fx.Int32(32))
+                # The loads feed a store that never runs (no launch has this epoch), so they stay.
+                if (acc == fx.Int32(0x5EED5EED)) & (launch_epoch == fx.Int32(-0x7FFFFFFF)):
+                    fx.ptr_store(acc, wt_word)
+
+        if const_expr(W1_TOUCH):
 
             def _w1_touch(claim):
                 # The predicted first unit (see W1_TOUCH): the claim's position in its XCD's slice of
@@ -2076,9 +2141,11 @@ def compile_mega_moe_stage1(
             # combine ticket (the reducers add the routed sum after every flag, this rank's last).
             sh_g1 = make_shared_gemm1(model_dim=model_dim, inter_dim=inter_dim, ksplit=v41_shared,
                 swiglu_limit=swiglu_limit, swiglu_alpha=swiglu_alpha, bm=sh_bm, g1_cols=sh_g1_cols,
-                out_cm=_SC0_SC1_CACHE, **({"pf": sh_ring[0], "nbuf": sh_ring[1]} if sh_ring else {}))
+                out_cm=_SC0_SC1_CACHE, **({"pf": sh_ring[0], "nbuf": sh_ring[1]} if sh_ring else {}),
+                **({"w_cm": SH_WCM1} if SH_WCM1 else {}))
             sh_g2 = make_shared_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sh_bm, g2_cols=sh_g2_cols,
-                **({"pf": sh_ring[2], "nbuf": sh_ring[3]} if sh_ring else {}))
+                **({"pf": sh_ring[2], "nbuf": sh_ring[3]} if sh_ring else {}),
+                **({"w_cm": SH_WCM2} if SH_WCM2 else {}))
             # mori: x's MXFP8 rows for GEMM1, quantized here (4 rows a claim, a wave a row), past L2.
             sh_xq_row = make_shared_xquant(model_dim=model_dim, out_cm=_SC0_SC1_CACHE)
             lds_f32 = fx.recast_iter(fx.Float32, lds.pool.ptr)
@@ -2297,7 +2364,7 @@ def compile_mega_moe_stage1(
             # The previous launch left the counters zeroed: the first work fetch overlaps the plan wait.
             first_local = fx.Int32(
                 comm_ops.atomic_add_agent(a_work_head + fx.Int64(xcd) * fx.Int64(64), fx.Int32(1)))
-            if const_expr(W1_TOUCH):
+            if const_expr(W1_TOUCH or PG_TOUCH):
                 fx.ptr_store(first_local, wt_word)
         if const_expr(W1_TOUCH):
             fx.barrier()
@@ -2306,6 +2373,11 @@ def compile_mega_moe_stage1(
                 wt_go = wt_go & ((cta < fx.Int32(1)) | (cta > fx.Int32(dispatch_blocks)))
             if wt_go:
                 _w1_touch(fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(wt_word).ir_value())))
+        if const_expr(PG_TOUCH):
+            if const_expr(not W1_TOUCH):
+                fx.barrier()
+            if tid >= fx.Int32(64):
+                _pg_touch(fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(wt_word).ir_value())))
         if tid < fx.Int32(64):
             plan_low_local = _local_plan(first_local)
             if tid == fx.Int32(0):
