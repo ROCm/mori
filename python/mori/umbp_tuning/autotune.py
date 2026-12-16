@@ -371,7 +371,7 @@ def tune(
     p, _ = state.read(st, chain)
     v, seconds = window(cat, first, last)
     pools = facts["umbp.pools"]
-    by_tier = bool(facts["umbp.counts_reads_by_tier"])
+    store = state.Facts.of(facts)
     cap = {t: (capacity or {}).get(t, v.get(f"umbp.{t}.capacity_bytes")) for t in media}
     rows = space(part, chain)
     held = sum(r["held"] for r in rows.values())
@@ -621,9 +621,7 @@ def tune(
     values: dict = {}
     while cuts:
         values = {k: x for _, f in cuts for k, x in f["vals"].items()}
-        if not rules.structural(
-            {**p, **values}, pools, chain, media, facts["umbp.watermarks"]
-        ):
+        if not store.structural({**p, **values}):
             break
         cuts.pop()
         values = {}
@@ -670,16 +668,7 @@ def tune(
             )
         )
     # what the counts single out beside it, on the table with the cut classes already off
-    more = proposals.counted(
-        v,
-        seconds,
-        {**p, **values},
-        pools,
-        chain,
-        media,
-        lambda q: rules.structural(q, pools, chain, media, facts["umbp.watermarks"]),
-        by_tier,
-    )
+    more = proposals.counted(v, seconds, {**p, **values}, store)
     if more:
         cut_classes = {c for c, _ in cuts}
         extra = {

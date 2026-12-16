@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Mapping, Sequence
 
 from . import autotune, catalog, state, writes
-from .rules import MARK_STEP
+from .rules import CHAIN_FIXED, FIELD, MARK_STEP
 
 API = "settings/1"
 PREFIX = "umbp."  # of the library's names; a name of the document is without it
@@ -80,11 +80,6 @@ OPERATIONS = 16  # the writes remembered by their operation_id
 MARK_GAP = 0.01  # a pair's low stays this far under its high
 BODY_MAX = 1 << 20  # bytes of a request body that are read
 _TYPE = {"float": "number", "bool": "boolean", "cat": "string", "ladder": "integer"}
-_BELOW = (
-    "demote",
-    "retain_s",
-    "promote",
-)  # the rule fields that act through a lower tier
 
 
 def _with(steps: list, told: Sequence) -> list:
@@ -136,16 +131,17 @@ def entries(
         e["current_value"] = now
         if first is not None:
             e["initial_value"] = first
-        if not lower and k.name.rsplit(".", 1)[1] in _BELOW:
+        field = FIELD.get(k.name.rsplit(".", 1)[1])  # None: a watermark
+        if not lower and field and field.lower:
             e.update(applicable=False, reason="the store has no lower tier")
         e["description"] = k.doc
         out[k.name[len(PREFIX) :]] = e
     for pool in facts["umbp.chain_pools"]:  # fixed, and there to be read
         for tag in facts["umbp.pools"][pool]:
-            for field in ("admit", "demote"):
+            for field in CHAIN_FIXED:
                 out[f"{pool}.{tag}.{field}"] = {
-                    "type": "boolean",
-                    "current_value": True,
+                    "type": _TYPE[FIELD[field].kind],
+                    "current_value": FIELD[field].default,
                     "writable": False,
                     "description": "fixed: a gap in a prefix chain loses what follows it",
                 }

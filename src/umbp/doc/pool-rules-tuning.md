@@ -60,13 +60,16 @@ mori umbp objects --address unix:/tmp/umbp.sock > objects.bin
 
 | Module | What it gives |
 |---|---|
-| `rules` | A rule's fields with defaults and ranges; `structural()`: why a set of values cannot be written |
-| `state` | From the state JSON: tiers, pools and classes, the values in force, the counters as flat series, several stores as one |
+| `rules` | What a rule is, once: `FIELDS`, one record a rule field (default, kind, range or steps, whether it acts through a lower tier, whether a chain class has it, its text); `structural()`: why a set of values cannot be written |
+| `state` | From the state JSON: tiers, pools and classes, the values in force, the counters as flat series, several stores as one; `facts()` and its typed form `Facts`, the description of a store that the catalogue, the proposals and the tuner are handed whole |
 | `catalog` | `catalog(facts)`: metrics, one knob per rule field of every class and per watermark, weight shapes, limits, a validity check, proposals |
 | `proposals` | `counted()`: two findings from counts alone; `dense()`: changes ranked by what a class's bytes earn |
 | `writes` | The whole table to send for a few changed values; the watermark pairs to set, one step at a time |
 | `autotune` | One table from a recorded profile of the store: `record()`, `tune()`, `compare()` |
 | `settings` | The rules and watermarks as one settings document over HTTP: `Store.get()`, `Store.post()`, `serve()` |
+
+A new rule field is one more entry of `rules.FIELDS` (and, in `catalog`, how a change of it
+behaves); a new `mori umbp` command is one more entry of `umbp_entry.COMMANDS`.
 
 Names are the same everywhere: a rule field is `umbp.<pool>.<tag>.<field>`, a watermark is
 `umbp.watermarks.<tier>.<high|low>`, a metric of a class is `umbp.<pool>.<tag>.<what>_per_s`.

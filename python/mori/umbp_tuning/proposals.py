@@ -32,7 +32,7 @@ declares its metrics (`umbp.<pool>.<tag>.admitted_per_s` and so on), and the win
 from __future__ import annotations
 
 import math
-from typing import Callable, Mapping, Sequence
+from typing import Mapping, Sequence
 
 from .rules import (
     HINTS_DENSE_ONLY,
@@ -44,6 +44,7 @@ from .rules import (
     W_MAX,
     W_MIN,
 )
+from .state import Facts
 
 # A class is put forward by its counts when its keys are next to never read once they have left
 # the top tier: were the reads UNREAD of the keys or more, counts as low as the window's would be
@@ -95,14 +96,7 @@ def _untold(values: Mapping[str, float], c: str, tiers: Sequence[str]) -> bool:
 
 
 def counted(
-    values: Mapping[str, float],
-    seconds: float,
-    p: Mapping[str, object],
-    pools: Mapping[str, Sequence[str]],
-    chain: Sequence[str],
-    tiers: Sequence[str],
-    structural: Callable[[Mapping[str, object]], list],
-    reads_by_tier: bool = True,
+    values: Mapping[str, float], seconds: float, p: Mapping[str, object], facts: Facts
 ) -> list:
     """Two findings, each of a class whose rule in force still sends it down (demote on, retain_s
     0) and that is no chain class:
@@ -117,6 +111,8 @@ def counted(
     The first proposal holds every class found, the others one class each, the one that sends
     most bytes down first. None while the store loses next to no key it is asked for again.
     """
+    pools, chain, tiers = facts.pools, facts.chain, facts.tiers
+    structural, reads_by_tier = facts.structural, facts.counts_reads_by_tier
     if len(tiers) < 2:
         return []
     top = tiers[0]
@@ -213,18 +209,7 @@ def counted(
 
 
 def dense(
-    values: Mapping[str, float],
-    seconds: float,
-    p: Mapping[str, object],
-    pools: Mapping[str, Sequence[str]],
-    chain: Sequence[str],
-    tiers: Sequence[str],
-    structural: Callable[[Mapping[str, object]], list],
-    protect: Sequence[str] = (),
-    no_admit: bool = False,
-    least_s: float = DENSE_S,
-    defaults: Mapping[str, Mapping[str, object]] | None = None,
-    reads_by_tier: bool = True,
+    values: Mapping[str, float], seconds: float, p: Mapping[str, object], facts: Facts
 ) -> list:
     """Rule changes by what a class's bytes earn over the window, whatever its tag means.
     p[HINTS_DENSITY] is x, the share of the bytes put that one change may touch. Two rankings of
@@ -243,12 +228,19 @@ def dense(
       the DENSE_SINGLES lowest-yield classes              not stored, each alone
 
     A class with fewer than 20 puts in the window is not ranked, and nothing is put forward on a
-    window under `least_s`: a key is reused minutes after its put, so a short window reads every
-    class as never reused. `protect`: classes never ranked and never put back to their
-    defaults (`umbp.<pool>.<tag>`); `no_admit`: never put "not stored" forward. A negative
-    p[HINTS_DENSITY] is its size as the share, and puts "the pool back to its defaults" forward
-    besides: `defaults` (pool -> rule) is each pool's table default, what a class without a
-    rule of its own has; the built-in RULE for a pool it does not name."""
+    window under the fact `umbp.dense_s` (DENSE_S): a key is reused minutes after its put, so a
+    short window reads every class as never reused. The facts `umbp.dense_protect`: classes
+    never ranked and never put back to their defaults (`umbp.<pool>.<tag>`);
+    `umbp.dense_no_admit`: never put "not stored" forward. A negative p[HINTS_DENSITY] is its
+    size as the share, and puts "the pool back to its defaults" forward besides: each pool's
+    table default (Facts.rule_defaults), what a class without a rule of its own has; the
+    built-in RULE for a pool that has none."""
+    pools, chain, tiers = facts.pools, facts.chain, facts.tiers
+    structural, reads_by_tier = facts.structural, facts.counts_reads_by_tier
+    defaults = facts.rule_defaults
+    protect = frozenset(facts.given.get("umbp.dense_protect") or ())
+    no_admit = bool(facts.given.get("umbp.dense_no_admit"))
+    least_s = float(facts.given.get("umbp.dense_s") or DENSE_S)
     # the share is the density's size; its sign only adds "back to the defaults" (below)
     s, x = seconds, abs(float(p[HINTS_DENSITY]))
     if s < least_s:
@@ -406,38 +398,10 @@ def dense(
 
 
 def proposals(
-    values: Mapping[str, float],
-    seconds: float,
-    p: Mapping[str, object],
-    pools: Mapping[str, Sequence[str]],
-    chain: Sequence[str],
-    tiers: Sequence[str],
-    structural: Callable[[Mapping[str, object]], list],
-    protect: Sequence[str] = (),
-    no_admit: bool = False,
-    least_s: float = DENSE_S,
-    defaults: Mapping[str, Mapping[str, object]] | None = None,
-    reads_by_tier: bool = True,
+    values: Mapping[str, float], seconds: float, p: Mapping[str, object], facts: Facts
 ) -> list:
     """counted(), then dense() where p[HINTS_DENSITY] is given (p[HINTS_DENSE_ONLY]: dense alone)."""
-    out = (
-        []
-        if p.get(HINTS_DENSE_ONLY)
-        else counted(values, seconds, p, pools, chain, tiers, structural, reads_by_tier)
-    )
+    out = [] if p.get(HINTS_DENSE_ONLY) else counted(values, seconds, p, facts)
     if p.get(HINTS_DENSITY):
-        out = out + dense(
-            values,
-            seconds,
-            p,
-            pools,
-            chain,
-            tiers,
-            structural,
-            protect,
-            no_admit,
-            least_s,
-            defaults,
-            reads_by_tier,
-        )
+        out = out + dense(values, seconds, p, facts)
     return out

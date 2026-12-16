@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from typing import Mapping, Sequence
 
-from .rules import MARK_STEP, RULE
+from .rules import FIELD, MARK_STEP, RULE
 from .state import marks, read
 
 
@@ -83,7 +83,8 @@ def table_write(
     rules = {t: {**default, **r} for t, r in (table.get("rules") or {}).items()}
     for name, v in values.items():
         tag, fld = name.split(".")[2:]
-        rules.setdefault(tag, dict(default))[fld] = int(v) if fld == "retain_s" else v
+        whole = FIELD[fld].kind == "ladder"  # its steps are whole numbers
+        rules.setdefault(tag, dict(default))[fld] = int(v) if whole else v
     return {"policy": policy, "default": default, "rules": rules}
 
 

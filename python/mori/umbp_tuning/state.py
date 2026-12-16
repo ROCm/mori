@@ -20,13 +20,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 """Reading the pool-rules state (GetPoolRulesState): the tiers, the tables in force as flat
-values, the counters as series, and several stores' states as one."""
+values, the counters as series, several stores' states as one, and what the library has to know
+of a store to tune it (facts(), Facts)."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Mapping, Sequence
 
-from .rules import MEDIA, RULE
+from .rules import FIELD, MEDIA, RULE, structural
 
 
 def marks(st: dict) -> dict:
@@ -201,7 +203,7 @@ def read(st: dict, chain: Sequence[str] = ()) -> tuple:
                 {
                     f"umbp.{pool}.{tag}.{f}": rule[f]
                     for f in RULE
-                    if pool not in chain or f not in ("admit", "demote")
+                    if pool not in chain or FIELD[f].chain
                 }
             )
         versions[f"umbp.{pool}"] = table.get("version", 0)
@@ -298,3 +300,46 @@ def facts(
     if fault(st) is not None:
         out["umbp.fault"] = True
     return out
+
+
+@dataclass(frozen=True)
+class Facts:
+    """One store as the catalogue, the proposals and the tuner need it: facts() and what the
+    deployment adds, read once and handed on whole. `given` is the mapping it was read from, for
+    the keys that are one module's own (catalog.catalog lists them all)."""
+
+    pools: Mapping[str, tuple]  # pool -> its class tags
+    chain: frozenset  # the pools whose classes hold prefix chains
+    tiers: tuple  # the media, top first
+    trigger: Mapping[str, str]  # tier -> on_evict | watermark
+    marks: Mapping[str, tuple]  # tier -> (high, low) before anybody tuned
+    counts_refusals: (
+        bool  # the state counts refused puts (taken as yes where it is not said)
+    )
+    counts_reads_by_tier: bool  # ... and reads by the tier they came from
+    rule_defaults: Mapping[str, Mapping]  # pool -> its table's default rule
+    fault: bool  # the store reports SSD IO faults
+    given: Mapping[str, object]
+
+    @classmethod
+    def of(cls, facts: Mapping[str, object]) -> "Facts":
+        return cls(
+            pools={p: tuple(tags) for p, tags in facts.get("umbp.pools", {}).items()},
+            chain=frozenset(facts.get("umbp.chain_pools", ())),
+            tiers=tuple(facts.get("umbp.tiers", ())),
+            trigger=facts.get("umbp.offload_trigger", {}),
+            marks=facts.get("umbp.watermarks", {}),
+            counts_refusals=bool(facts.get("umbp.counts_refusals", True)),
+            counts_reads_by_tier=bool(facts.get("umbp.counts_reads_by_tier", True)),
+            rule_defaults=facts.get("umbp.rule_defaults") or {},
+            fault=bool(facts.get("umbp.fault")),
+            given=facts,
+        )
+
+    @property
+    def top(self) -> str:
+        return self.tiers[0] if self.tiers else ""
+
+    def structural(self, p: Mapping[str, object]) -> list:
+        """rules.structural() of this store: why a complete set of values cannot be written."""
+        return structural(p, self.pools, self.chain, self.tiers, self.marks)

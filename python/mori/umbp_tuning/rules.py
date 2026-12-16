@@ -19,17 +19,17 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""What a pool rule is, as numbers: the fields with their defaults and ranges, and the limits a
-table or a watermark pair has to keep. See src/umbp/doc/pool-rules.md for the rules themselves.
+"""What a pool rule is, as data: its fields with their defaults, ranges and steps, and the limits a
+watermark pair has to keep. Every other module reads a field from here: a new field of PoolRule
+(pool_rules.h) is one more entry of FIELDS. See src/umbp/doc/pool-rules.md for the rules themselves.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 MEDIA = ("HBM", "DRAM", "SSD")  # tiers, top first
-# A rule's fields and their defaults (PoolRule in pool_rules.h).
-RULE = {"weight": 1, "demote": True, "admit": True, "retain_s": 0, "promote": "tier"}
 W_MIN, W_MAX = 1 / 16, 16.0  # the range a class weight is searched in
 # retain_s steps: idle seconds after which a key is dropped instead of demoted; 0 = never.
 RETAIN = (32, 64, 128, 256, 512, 1024, 2048, 4096, 0)
@@ -37,6 +37,81 @@ PROMOTE = ("tier", "never", "on_read")
 MARK_MAX = 0.99  # room above the high watermark for one eviction poll of writes
 MARK_STEP = 0.02  # one write moves a watermark by at most this share of the tier
 IDLE_BUCKETS = 14  # buckets of the state's reuse_by_idle (kAgeBuckets in pool_rules.h)
+
+
+@dataclass(frozen=True)
+class Field:
+    """One field of a rule, as a tuner sees it."""
+
+    name: str
+    default: object
+    kind: str  # float | bool | cat (one of a few words) | ladder (one of a few whole numbers)
+    lo: float | None = None  # float: the range it is searched in
+    hi: float | None = None
+    log: bool = False  # float: a step is a ratio
+    choices: (
+        tuple
+    ) = ()  # cat, ladder: the values it takes, neighbours next to each other
+    lower: bool = (
+        False  # it acts through a lower tier: nothing to change on a store of one tier
+    )
+    chain: bool = (
+        True  # a class of a chain pool has it; False: fixed there at its default,
+    )
+    #                     since a gap in a prefix chain loses everything after it
+    doc: str = ""
+
+
+FIELDS = (
+    Field(
+        "weight",
+        1,
+        "float",
+        lo=W_MIN,
+        hi=W_MAX,
+        log=True,
+        doc="eviction order in the top tier: a larger weight makes the class leave earlier",
+    ),
+    Field(
+        "demote",
+        True,
+        "bool",
+        lower=True,
+        chain=False,
+        doc="false: the class no longer spills to the lower tier and its puts are refused when "
+        "the top tier is full; fewer SSD writes",
+    ),
+    Field(
+        "admit",
+        True,
+        "bool",
+        chain=False,
+        doc="false: puts of the class are declined, nothing of it is stored",
+    ),
+    Field(
+        "retain_s",
+        0,
+        "ladder",
+        choices=RETAIN,
+        lower=True,
+        doc="a key idle for this many seconds is dropped instead of demoted when it leaves a "
+        "tier; 0 never drops",
+    ),
+    Field(
+        "promote",
+        "tier",
+        "cat",
+        choices=PROMOTE,
+        lower=True,
+        doc="what a read from a lower tier does: follow the tier's rule, never promote, or "
+        "promote on the first read",
+    ),
+)
+FIELD = {f.name: f for f in FIELDS}
+# A rule's fields and their defaults (PoolRule in pool_rules.h).
+RULE = {f.name: f.default for f in FIELDS}
+# The fields a class of a chain pool has fixed at their defaults.
+CHAIN_FIXED = tuple(sorted(f.name for f in FIELDS if not f.chain))
 
 # Names of the parameters and facts a caller may give with a table (see catalog.catalog).
 HINTS_LOSING = "hints.losing"
@@ -63,8 +138,8 @@ def structural(
             out += [
                 f"{g}.{t}.{f}: chain classes are always admitted and demoted"
                 for t in tags
-                for f in ("admit", "demote")
-                if p.get(f"{g}.{t}.{f}", True) is not True
+                for f in CHAIN_FIXED
+                if p.get(f"{g}.{t}.{f}", FIELD[f].default) is not FIELD[f].default
             ]
         elif (
             tags

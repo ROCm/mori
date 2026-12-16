@@ -38,17 +38,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Mapping, Sequence
 
 from . import proposals as _proposals
-from .rules import (
-    IDLE_BUCKETS,
-    MARK_MAX,
-    MARK_STEP,
-    PROMOTE,
-    RETAIN,
-    RULE,
-    W_MAX,
-    W_MIN,
-    structural,
-)
+from .rules import FIELD, IDLE_BUCKETS, MARK_MAX, MARK_STEP, RETAIN, W_MAX, W_MIN
+from .state import Facts
 
 STATE, PAGE = (
     "umbp_state",
@@ -175,19 +166,9 @@ def catalog(
     umbp.dense_no_admit   proposals.dense() never proposes "not stored"
     umbp.dense_s          the shortest window proposals.dense() ranks on
     """
-    pools = {p: tuple(tags) for p, tags in facts.get("umbp.pools", {}).items()}
-    chain, tiers = set(facts.get("umbp.chain_pools", ())), tuple(
-        facts.get("umbp.tiers", ())
-    )
-    trigger, marks = facts.get("umbp.offload_trigger", {}), facts.get(
-        "umbp.watermarks", {}
-    )
-    top = tiers[0] if tiers else ""
-    # whether the state counts refused puts (state.facts tells; taken as yes where it is not
-    # said): without, there is neither the refused share of a class nor a limit on it
-    counts_refusals = bool(facts.get("umbp.counts_refusals", True))
-    # the same for reads by tier: without them no class is "never read below the top tier"
-    counts_reads_by_tier = bool(facts.get("umbp.counts_reads_by_tier", True))
+    store = Facts.of(facts)  # what the proposals are handed too, whole
+    pools, chain, tiers, top = store.pools, store.chain, store.tiers, store.top
+    trigger, marks = store.trigger, store.marks
     fates = ("admitted", "declined", "refused")  # a put is one of the three
     written = {
         f"umbp.{p}.{t}": [f"umbp.{p}.{t}.{f}_bytes_per_s" for f in fates]
@@ -264,7 +245,7 @@ def catalog(
     ]
     # the SSD's IO is failing (the run-time parameter fault.ssd, where the store has it): given
     # from outside, as a tier's capacity is; what acts through the lower tier does not act then
-    if facts.get("umbp.fault"):
+    if store.fault:
         metrics.append(
             m("umbp.ssd_fault", "d", "last", STATE, "fault.ssd", detect="step")
         )
@@ -372,7 +353,7 @@ def catalog(
                         better="low",
                     )
                 ]
-                if counts_refusals
+                if store.counts_refusals
                 else []
             ),
             m(
@@ -426,19 +407,25 @@ def catalog(
                 else "no step is below the class's residency in the store"
             )
 
-        def k(fld, kind, active, effect, confirm, settle, revert, doc, **kw):
+        def k(fld, active, effect, confirm, settle, revert):
+            """The knob of one rule field: what the field is (rules.FIELD), and how a change
+            of it behaves for this class."""
+            f = FIELD[fld]
             return Knob(
                 name=f"{c}.{fld}",
                 group=f"umbp.{pool}",
-                kind=kind,
-                baseline=RULE[fld],
+                kind=f.kind,
+                baseline=f.default,
                 active=lambda v, p: hit(v) or active(v, p),
                 effect=effect,
                 settle_s=settle,
                 revert_s=revert,
+                lo=f.lo,
+                hi=f.hi,
+                log=f.log,
+                choices=f.choices,
                 confirm=tuple(f"{c}.{x}" for x in confirm),
-                doc=doc,
-                **kw,
+                doc=f.doc,
             )
 
         lower = "" if len(tiers) > 1 else "there is no lower tier"
@@ -454,63 +441,40 @@ def catalog(
         ks = [
             k(
                 "weight",
-                "float",
                 evicting,
                 scaled,
                 (*(f"live_bytes.{t}" for t in tiers), "lost_per_s"),
                 turn(top),
                 turn(top),
-                lo=W_MIN,
-                hi=W_MAX,
-                log=True,
-                doc="eviction order in the top tier: a larger weight makes the class leave earlier",
             ),
             k(
                 "retain_s",
-                "ladder",
                 lambda v, p: lower or down(v) or stay(v),
                 flip,
                 ("demoted_bytes_per_s",),
                 whole,
                 whole,
-                choices=RETAIN,
-                doc="a key idle for this many seconds is dropped instead of demoted when it leaves a tier; 0 never drops",
             ),
             k(
                 "promote",
-                "cat",
                 read_below,
                 flip,
                 ("promoted_per_s", f"live_bytes.{top}"),
                 at_once,
                 at_once,
-                choices=PROMOTE,
-                doc="what a read from a lower tier does: follow the tier's rule, never promote, or promote on the first read",
             ),
         ]
         if pool not in chain:  # chain classes are always admitted and always demoted
             ks += [
                 k(
                     "demote",
-                    "bool",
                     lambda v, p: lower or down(v),
                     flip,
                     ("demoted_bytes_per_s", "refused_per_s"),
                     whole,
                     whole,
-                    doc="false: the class no longer spills to the lower tier and its puts are refused when the top tier is full; "
-                    "fewer SSD writes",
                 ),
-                k(
-                    "admit",
-                    "bool",
-                    lambda v, p: "",
-                    flip,
-                    ("declined_per_s",),
-                    at_once,
-                    whole,
-                    doc="false: puts of the class are declined, nothing of it is stored",
-                ),
+                k("admit", lambda v, p: "", flip, ("declined_per_s",), at_once, whole),
             ]
         return ms, ks
 
@@ -632,30 +596,8 @@ def catalog(
         if tags and all(t.isdigit() for t in tags)
     )
 
-    def validate(p) -> list:
-        return structural(p, pools, chain, tiers, marks)
-
-    protect = frozenset(facts.get("umbp.dense_protect") or ())
-    no_admit = bool(facts.get("umbp.dense_no_admit"))
-    least_s = float(facts.get("umbp.dense_s") or _proposals.DENSE_S)
-
-    rule_defaults = facts.get("umbp.rule_defaults") or {}
-
     def hints(v, seconds, p) -> list:
-        return _proposals.proposals(
-            v,
-            seconds,
-            p,
-            pools,
-            chain,
-            tiers,
-            validate,
-            protect,
-            no_admit,
-            least_s,
-            rule_defaults,
-            counts_reads_by_tier,
-        )
+        return _proposals.proposals(v, seconds, p, store)
 
     # a refused put of a class that may demote means there was no room for it; past the tolerance
     tol = {**REFUSED, **(facts.get("umbp.refused") or {})}
@@ -670,7 +612,7 @@ def catalog(
         )
         for p, tags in pools.items()
         for t in tags
-        if counts_refusals  # else the limit's metric would never be there
+        if store.counts_refusals  # else the limit's metric would never be there
     ]
     budget = facts.get("umbp.ssd_write_budget_tb_per_day")
     if budget:  # directions that write more to SSD; a lower watermark does too
@@ -700,7 +642,7 @@ def catalog(
         knobs=tuple(knobs),
         shapes=shapes,
         limits=tuple(limits),
-        validate=validate,
+        validate=store.structural,
         same=same,
         hints=hints,
     )
