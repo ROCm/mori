@@ -205,6 +205,26 @@ every AsyncLL op. The resolved notification mode is part of every native Plan's
 configuration and generated source, so different ops can coexist without
 changing the protocol of an already constructed Plan.
 
+Migrating from earlier releases: on single-node gfx950 SDMA without a
+``quant_type``, an AsyncLL op runs direct sources (segmented layout) or compact
+reserve (compact layout) by default. Three behaviors a caller may rely on change:
+
+* Compact row order. Sources appear in arrival order, so the row order of the
+  compact recv views can differ between runs; each source's rows stay
+  contiguous. Locate a row through the reverse map, not by its position.
+* Compact recv view lifetime. Peers write the compact recv views (tokens,
+  indices, weights, scales, reverse map), so they are valid only until this
+  rank's ``combine_send``, not until the next dispatch. Copy what is needed
+  later before ``combine_send``.
+* Source buffers, in both layouts. The copy engines read the dispatch input
+  and scales until ``dispatch_recv``, and the combine input until
+  ``combine_recv``, so do not write them in between. The op keeps them alive
+  until then.
+
+``MORI_ASYNCLL_COMPACT_RESERVE=0`` restores the earlier compact behavior, and
+``MORI_ASYNCLL_DIRECT=0`` restores the earlier source-buffer behavior in both
+layouts. Neither is checked at run time.
+
 For two-batch overlap on the fewest compute units on gfx950, either receive
 layout works: the segmented one turns on direct sources by default, and the
 compact one compact reserve, which runs the same send and combine passes and
