@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (8c1686e0) documentation</title>
+  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (87d39119) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=bd02d82f"></script>
+      <script src="_static/documentation_options.js?v=16d00193"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -70,6 +70,7 @@
 <li class="toctree-l1"><a class="reference internal" href="fused-ag-gemm.html">All-gather + GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-a2a-gemm.html">All-to-all + GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-mega-moe.html">Dispatch + MoE + combine</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-hooks.html">Attaching your own GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
@@ -232,6 +233,7 @@ measurement table and the negative results.</p>
 <li><p><a class="reference internal" href="fused-ag-gemm.html"><span class="std std-doc">All-gather + GEMM</span></a></p></li>
 <li><p><a class="reference internal" href="fused-a2a-gemm.html"><span class="std std-doc">All-to-all + GEMM</span></a></p></li>
 <li><p><a class="reference internal" href="fused-mega-moe.html"><span class="std std-doc">Dispatch + MoE + combine</span></a></p></li>
+<li><p><a class="reference internal" href="fused-hooks.html"><span class="std std-doc">Attaching your own GEMM: the fusion hooks</span></a></p></li>
 <li><p><a class="reference internal" href="fused-tests-and-benchmarks.html"><span class="std std-doc">Running the tests and benchmarks</span></a></p></li>
 </ul>
 </section>
@@ -340,6 +342,11 @@ refuse a communicator without the SDMA queues they need; <code class="docutils l
 and <code class="docutils literal notranslate"><span class="pre">GemmReduceScatterOp</span></code> do not check, so for them <code class="docutils literal notranslate"><span class="pre">self_test()</span></code> is the only
 guard. The standalone <code class="docutils literal notranslate"><span class="pre">Mxfp8GemmOp</span></code> / <code class="docutils literal notranslate"><span class="pre">Mxfp8GemvOp</span></code> move no data and need no
 SDMA.</p>
+<p><strong>The protocol is shared, the GEMM is not.</strong> What each operator runs
+around its GEMM – the tile order, the counters, the credits and flags, the
+SDMA puts – is a set of device functions in the CCO bitcode, the fusion
+hooks. Every operator’s FlyDSL GEMM is on them, and another GEMM of your
+own attaches with a few calls; see <a class="reference internal" href="fused-hooks.html"><span class="std std-doc">Attaching your own GEMM</span></a>.</p>
 <p><strong>A window sized up front.</strong> Each operator owns a symmetric window inside the
 communicator’s VMM reservation, and the window cannot grow. Size the
 reservation from the operator’s static <code class="docutils literal notranslate"><span class="pre">window_bytes_for(...)</span></code>, called with
