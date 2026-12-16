@@ -704,6 +704,7 @@ EXTRA_KWARGS = (
     "sh_wcm",
     "g_deal",
     "g1_hand",
+    "front_split",
 )
 #: flag / fence kwargs kept equal in every bucket of a capacity, by choice (one flag scheme per capacity; peers and the
 #: next call read the same words either way); the others (ring depths, split-K, pairing, num_dispatch_cu) may differ
@@ -1565,7 +1566,7 @@ KERNEL_KWARGS_EP4 = {
 #: faster CTA of their CU (~48 vs ~77 us a unit), claim last: g1_rev hands them a slice's first m-tiles, and in
 #: buckets 64 / 128 every CTA stays in GEMM1 until its slice is claimed (g2_early off), so the producers also run the
 #: second round (T 128: the last m-tile's GEMM1 ends ~27 us earlier), with two W2 steps in flight (g2_pf); buckets
-#: 64 and 128 are then one build (aiter's bucket 64 already has g2_early off).
+#: 64 and 128 are then one build but for bucket 128's front_split (aiter's bucket 64 already has g2_early off).
 #: Per call vs without: T 48-95 -2 / -4 us (warm / cold), 96-176 -1..-9 / -7..-14, 192-208 -1..-4 / -3..-7, 256
 #: -1..-5, 216 neutral.
 #: Buckets 64 and 128 also load the first 6 K steps of each CTA's first GEMM1 unit into L2 while the plan waits,
@@ -1578,9 +1579,16 @@ KERNEL_KWARGS_EP4 = {
 #: (correlation +0.4..+0.8 over the XCDs of a rank at T 128-256), and the expert-order slices of 4 m-tiles hold
 #: 48-83 rows at T 128 against 59-70 dealt. Chain of 8, both orders, three runs: warm T 128-160 -1..-4 us, cold
 #: T 96-176 -2..-7. Not bucket 64 (T 64-88 -2..+0.7 warm), 256 (+1..+3 warm at T 208-256) nor EP8 (+1..+5).
+#: Bucket 128 (T 96-159, and its copy 192 T 160-223) sends the token rows in two K halves
+#: (front_split=20: chunks 0-3 of 6 with the scales, counts and slots, a phase-1 source flag, then chunks 4-5 without
+#: a producer barrier): the plan and GEMM1 start on the first part, each GEMM1 unit checks the final flags before K
+#: step 32. Per call (chain 8, both orders) warm T 112-184 -1.6..-4.7 us, cold T 128-184 -1.5..-5.3; T 96-112 within
+#: +-2. Not bucket 64 (sign follows the arm order), bucket 256 (T 192-224 0..+2.8) nor EP8 (r18h, records/c26_r18h.md).
 _EP4_ROWS = {
     64: dict(g1_rev=64, g2_pf=2, w1_touch=6),
-    128: dict(g1_rev=64, g2_early=(0, 0), g2_pf=2, w1_touch=6, g_deal=1),
+    128: dict(
+        g1_rev=64, g2_early=(0, 0), g2_pf=2, w1_touch=6, g_deal=1, front_split=20
+    ),
     256: dict(g1_rev=64, w1_touch=3),
 }
 OVERRIDES_EP4 = {
@@ -1604,11 +1612,21 @@ LAYOUTS = tuple(TABLES)
 #: CTAs), so T 192-215 leave bucket 256 (per extra call T 192-208: -1..-3 us, front -1.4, GEMM1 -3..-5). Not T 216+:
 #: without pair_plan a rank past 21 m-tiles runs two GEMM1 rounds (+10..+15 us; simulated: 0.45 % of uniform calls at
 #: T 216, 6 % at 224), and with it the build loses its gain (+1..+2 us when no pairs form).
-EXTRA_BUCKETS = {LAYOUT: {512: {176: 128}}}
+#: EP4's 192: T 160-223 on bucket 128's build, so T 192-223 leave bucket 256 for front_split (per call, chain of 8,
+#: both orders, caps 256 and 512: uniform warm -1.9..-5.8 us, cold -3.2..-7.7; zipf -2.2..-12.7 as the mean of the
+#: two orders; hot within the A/A spread; the build without front_split: -1.6..+0.1). Routed only (SH_SKIP_EXTRA).
+EXTRA_BUCKETS = {
+    LAYOUT: {512: {176: 128}},
+    LAYOUT_EP4: {256: {192: 128}, 512: {192: 128}},
+}
+#: extra buckets the shared-expert mode does not take: EP4's 192 is for bucket 128's front_split, which shared drops
+SH_SKIP_EXTRA = {LAYOUT_EP4: (192,)}
 
 
-def _extra(cap: int, layout: tuple) -> dict:
-    return EXTRA_BUCKETS.get(tuple(layout), {}).get(cap, {})
+def _extra(cap: int, layout: tuple, shared: bool = False) -> dict:
+    extra = EXTRA_BUCKETS.get(tuple(layout), {}).get(cap, {})
+    skip = SH_SKIP_EXTRA.get(tuple(layout), ()) if shared else ()
+    return {b: src for b, src in extra.items() if b not in skip}
 
 
 def _row(cap: int, bucket: int, layout: tuple = LAYOUT) -> dict:
@@ -1678,9 +1696,9 @@ for _lay in LAYOUTS:
     _check_protocol(_lay)
 
 
-def buckets(cap: int, layout: tuple = LAYOUT) -> tuple:
-    """Token buckets of a capacity, ascending."""
-    return tuple(sorted({*TABLES[tuple(layout)][1][cap], *_extra(cap, layout)}))
+def buckets(cap: int, layout: tuple = LAYOUT, shared: bool = False) -> tuple:
+    """Token buckets of a capacity, ascending (``shared``: the shared-expert mode's)."""
+    return tuple(sorted({*TABLES[tuple(layout)][1][cap], *_extra(cap, layout, shared)}))
 
 
 def nearest_token_bucket(tokens: int, bucket_list) -> int:
@@ -1696,15 +1714,19 @@ def nearest_token_bucket(tokens: int, bucket_list) -> int:
     return upper if upper - tokens <= tokens - lower else lower
 
 
-def max_tokens(cap: int, bucket: int, layout: tuple = LAYOUT) -> int:
+def max_tokens(
+    cap: int, bucket: int, layout: tuple = LAYOUT, shared: bool = False
+) -> int:
     """The largest token count a rank sends to the bucket (nearest_token_bucket, at most cap)."""
-    bl = buckets(cap, layout)
+    bl = buckets(cap, layout, shared)
     return max(t for t in range(1, cap + 1) if nearest_token_bucket(t, bl) == bucket)
 
 
-def check_kwargs(cap: int, bucket: int, kw: dict, layout: tuple = LAYOUT) -> None:
+def check_kwargs(
+    cap: int, bucket: int, kw: dict, layout: tuple = LAYOUT, shared: bool = False
+) -> None:
     """Host-side limits of a bucket's kwargs: prod_early bit 4 puts every token on its own producer CTA."""
-    top = max_tokens(cap, bucket, layout)
+    top = max_tokens(cap, bucket, layout, shared)
     if int(kw.get("prod_early", 0)) & 4 and kw["num_dispatch_cu"] < top:
         raise ValueError(
             f"cap {cap} bucket {bucket}: prod_early bit 4 needs num_dispatch_cu >= {top}, "
@@ -1746,14 +1768,14 @@ SH_DISPATCH_CU, SH_DISPATCH_CU_BELOW = 224, 128
 #: shared-expert mode takes these keys of a bucket back to aiter's row: EP4 bucket 64's g1_rev / g2_pf (_EP4_ROWS)
 #: rest on the producers claiming GEMM1 last, which the shared units change (M3 EP4 chain of 8 layers, warm, both
 #: orders: T 48-64 -12..-15 us, T 80-88 -4..-6; g2_pf alone -1..-5, g1_rev alone -1..+3); w1_touch (routed
-#: 6 / 6 / 3 next to the shared units: cold T 64-128 -1..-6 us, warm T 88-176 +0..+5); and g_deal, which the
-#: kernel refuses next to the shared units
+#: 6 / 6 / 3 next to the shared units: cold T 64-128 -1..-6 us, warm T 88-176 +0..+5); and g_deal and
+#: front_split, which the kernel refuses next to the shared units
 SH_AITER_KEYS = {
     # g1_hand: routed-only (the kernel refuses it next to the shared units)
     LAYOUT: {0: ("g1_hand",)},
     LAYOUT_EP4: {
         64: ("g1_rev", "g2_pf", "w1_touch"),
-        128: ("w1_touch", "g_deal"),
+        128: ("w1_touch", "g_deal", "front_split"),
         256: ("w1_touch",),
     },
 }

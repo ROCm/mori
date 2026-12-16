@@ -132,6 +132,12 @@ ST = dict(
     sh1e=23,
     sh2s=24,
     sh2e=25,
+    fs1=26,
+    fs2=27,
+    fsw=28,
+    fsx=29,
+    fsv=30,
+    rec=31,
 )
 # mori plan_fast bit 0: per-XCD plan records (one i64 per expert: launch epoch << 32 | count) at this byte stride in
 # the buffer at dispatch-table word SH_SYNC (unused without v41_shared).
@@ -551,8 +557,22 @@ def prefetch_direct_fixed_slot_token(
 # fmt: off
 @flyc.jit
 def _send_token_rows(rpf, source_token, lane, spread, warp_u, *, num_waves, fz_k, fz_mtpr, rank, fz_nbytes,
-    fz_scale_n_i32, fz_enable_scales, store_cm=0):
-    """Store a prefetched token's row (and scales) once to each of its destinations."""
+    fz_scale_n_i32, fz_enable_scales, store_cm=0, phase=0, fs=0):
+    """Store a prefetched token's row (and scales) once to each of its destinations.
+
+    mori front_split ``fs`` > 0: ``phase`` 1 stores the row's 1024-value chunks 0..fs-1 and the scales, phase 2 the
+    chunks fs.. (0: all)."""
+    assert phase in (0, 1, 2) and (phase == 0) == (fs == 0)
+    n_rows = len(rpf["row_values"])
+
+    def _chunk_in_phase(chunk):
+        # A (wave-uniform) chunk index's phase test; True without the split.
+        if const_expr(phase == 1):
+            return chunk < fx.Int32(fs)
+        if const_expr(phase == 2):
+            return chunk >= fx.Int32(fs)
+        return fx.Int32(1) == fx.Int32(1)
+
     # The token row goes once to each destination, into its token-row region; its place does not depend
     # on the expert offsets, so it is sent before the counter atomics and overlaps their round trip.
     token_row = fx.Int64(rank * fx.Int32(fz_mtpr) + source_token)
@@ -568,10 +588,10 @@ def _send_token_rows(rpf, source_token, lane, spread, warp_u, *, num_waves, fz_k
                     _readlane_i64(rpf["remote"]["rx"], j) + rpf["token_rows"] + token_row * fx.Int64(fz_nbytes),
                     fx.Int32, unit_elems=lane_i32)
                 for i in range_constexpr(len(rpf["row_values"])):
-                    if rpf["chunk_ok"][i]:
+                    if rpf["chunk_ok"][i] & _chunk_in_phase(rpf["chunk_ids"][i]):
                         buf_copy_store(destination_row, lane + rpf["chunk_ids"][i] * fx.Int32(64), rpf["row_values"][i],
                             fx.Int32, unit_elems=lane_i32, cache_modifier=store_cm)
-                if const_expr(fz_enable_scales):
+                if const_expr(fz_enable_scales and phase != 2):
                     mine = (lane >> fx.Int32(3)) == rpf["chunk_ids"][0]
                     for i in range_constexpr(1, len(rpf["chunk_ids"])):
                         mine = mine | (rpf["chunk_ok"][i] & ((lane >> fx.Int32(3)) == rpf["chunk_ids"][i]))
@@ -584,10 +604,11 @@ def _send_token_rows(rpf, source_token, lane, spread, warp_u, *, num_waves, fz_k
                 destination_row = ptr_buf_tensor(
                     _readlane_i64(rpf["remote"]["rx"], j) + rpf["token_rows"] + token_row * fx.Int64(fz_nbytes),
                     fx.Int32, unit_elems=lane_i32)
-                for i in range_constexpr(len(rpf["row_values"])):
-                    buf_copy_store(destination_row, lane + fx.Int32(i * 64), rpf["row_values"][i], fx.Int32,
-                        unit_elems=lane_i32, cache_modifier=store_cm)
-                if const_expr(fz_enable_scales):
+                for i in range_constexpr(n_rows):
+                    if const_expr(phase == 0 or (i < fs) == (phase == 1)):
+                        buf_copy_store(destination_row, lane + fx.Int32(i * 64), rpf["row_values"][i], fx.Int32,
+                            unit_elems=lane_i32, cache_modifier=store_cm)
+                if const_expr(fz_enable_scales and phase != 2):
                     if lane < fx.Int32(fz_scale_n_i32):
                         if const_expr(store_cm):
                             # mori coh >= 1: written through.
@@ -600,13 +621,112 @@ def _send_token_rows(rpf, source_token, lane, spread, warp_u, *, num_waves, fz_k
 # fmt: on
 
 
+@flyc.jit
+def _wait_i32_either(addr_i64, a, b):
+    """mori front_split: spin until an i32 flag equals ``a`` or ``b``."""
+    cur = fx.Int32(comm_ops.load_i32_acquire(addr_i64))
+    while (cur != fx.Int32(a)) & (cur != fx.Int32(b)):
+        cur = fx.Int32(comm_ops.load_i32_acquire(addr_i64))
+    return cur
+
+
+@flyc.jit
+def _fs_wait_final(addr_lane, expected, npes):
+    """mori front_split: lane p < npes polls source p's flag (``addr_lane``) until each one equals ``expected``.
+    Returns 1 (it waited)."""
+    cur = fx.Int32(comm_ops.load_i32_acquire(addr_lane))
+    while _fs_count(cur, expected, npes) != fx.Int32(npes):
+        fx.rocdl.s_sleep(1)
+        cur = fx.Int32(comm_ops.load_i32_acquire(addr_lane))
+    return fx.Int32(1)
+
+
+def _fs_count(cur, expected, npes):
+    n = fx.Int32(0)
+    for p in range_constexpr(npes):
+        n = n + (
+            fx.Int32(fx.rocdl.readlane(T.i32, cur, p)) == fx.Int32(expected)
+        ).select(fx.Int32(1), fx.Int32(0))
+    return n
+
+
+# mori front_split: the phase-1 source-flag value is expected - _FS_FLAG_OFF. direct_done's partial sums stay within
+# _DIRECT_DONE_INC / 8 of expected (at most 8 direct producers), so they never equal it.
+_FS_FLAG_OFF = 32
+# mori front_split: the rank-local producer barrier, i32 words at these offsets into the plan-record buffer (dispatch
+# table word SH_SYNC; past XCD 0's routed-only record and the shared mode's sync words): the arrival count (the last
+# producer zeroes it) and the go word (expected * 2 + parity of the launch that passed).
+FS_SYNC_CNT = 512
+FS_SYNC_GO = 640
+# mori front_split = chunks | _FS_NOWAIT: the phase-1 chunks; with _FS_NOWAIT a producer starts its phase 2 when it
+# has arrived, without waiting for the last one (whose phase-1 flag then follows the others' phase-2 rows).
+_FS_CHUNKS = 15
+_FS_NOWAIT = 16
+
+
+# fmt: off
+@flyc.jit
+def _front_split_phase2(rpf, lane, warp, warp_u, spread, *, num_waves, fz_npes, fz_k, fz_mtpr, rank, fz_nbytes,
+    fz_scale_n_i32, fz_enable_scales, i32_cur_tok, dispatch_blocks, producer_slot, parity, expected, direct_done,
+    store_cm, lean_done, p_source_done, front_split, fs_sync, stamp):
+# fmt: on
+    """mori front_split: drain phase 1, meet the rank's other producers, flag it (the last one), then send phase 2."""
+    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+    fx.barrier()
+    if const_expr(stamp is not None):
+        stamp(ST["fs1"])
+    sync_t = ptr_buf_tensor(fs_sync, fx.Int32)
+    tag = expected * fx.Int32(2) + parity
+    # The flag goes only where no direct_done producer adds shares to it (never in a bucket of more tokens).
+    active = (i32_cur_tok < fx.Int32(dispatch_blocks)).select(i32_cur_tok, fx.Int32(dispatch_blocks))
+    flagged = active > fx.Int32(direct_done)
+    has_token = producer_slot < i32_cur_tok
+    if warp == fx.Int32(0):
+        arrived = fx.Int32(-1)
+        if lane == fx.Int32(0):
+            if const_expr(lean_done is None):
+                comm_ops.fence_system_release()
+            arrived = fx.Int32(comm_ops.atomic_add_agent(fs_sync + fx.Int64(FS_SYNC_CNT), fx.Int32(1)))
+        arrived = fx.Int32(fx.rocdl.readlane(T.i32, arrived, 0))
+        if arrived == fx.Int32(dispatch_blocks - 1):
+            # Every producer drained its phase 1 before its arrival.
+            if flagged & (lane < fx.Int32(fz_npes)):
+                done_index = parity * fx.Int32(fz_npes) + rank
+                if const_expr(lean_done is not None):
+                    comm_ops.store_i32_global_system_monotonic(lean_done + fx.Int64(done_index) * fx.Int64(4),
+                        expected - fx.Int32(_FS_FLAG_OFF))
+                else:
+                    comm_ops.fence_agent_acquire()
+                    remote_done = load_at(AddrBuffer(p_source_done), lane, fx.Int64, 1)
+                    comm_ops.store_i32_system(remote_done, done_index, expected - fx.Int32(_FS_FLAG_OFF))
+            if lane == fx.Int32(0):
+                buf_copy_store(sync_t, fx.Int32(FS_SYNC_CNT // 4), fx.Int32(0), cache_modifier=_SC0_SC1_CACHE)
+                buf_copy_store(sync_t, fx.Int32(FS_SYNC_GO // 4), tag, cache_modifier=_SC0_SC1_CACHE)
+        else:
+            if const_expr(not front_split & _FS_NOWAIT):
+                if has_token & (lane == fx.Int32(0)):
+                    go_addr = fs_sync + fx.Int64(FS_SYNC_GO)
+                    seen = fx.Int32(comm_ops.load_i32_global_agent(go_addr))
+                    while seen != tag:
+                        fx.rocdl.s_sleep(1)
+                        seen = fx.Int32(comm_ops.load_i32_global_agent(go_addr))
+    fx.barrier()
+    if const_expr(stamp is not None):
+        stamp(ST["fs2"])
+    token = spread.select(producer_slot, producer_slot + fx.Int32(dispatch_blocks) * warp)
+    if token < i32_cur_tok:
+        _send_token_rows(rpf, token, lane, spread, warp_u, num_waves=num_waves, fz_k=fz_k, fz_mtpr=fz_mtpr,
+            rank=rank, fz_nbytes=fz_nbytes, fz_scale_n_i32=fz_scale_n_i32, fz_enable_scales=fz_enable_scales,
+            store_cm=store_cm, phase=2, fs=front_split & _FS_CHUNKS)
+
+
 # fmt: off
 @flyc.jit
 def emit_direct_fixed_slot_payload(
     *, num_waves, fz_npes, fz_epr, fz_k, fz_cap, fz_mtpr, rank, fz_nbytes, fz_scale_n_i32, fz_enable_scales,
     i32_cur_tok, dispatch_blocks, producer_slot, parity, expected, prefetched, route_rounds, prefetch_args,
     direct_done=0, running_half=None, send_cnt=None, done_word=None, cnt_first=False, store_cm=0, lean=False,
-    stamp=None,
+    stamp=None, front_split=0, fs_sync=None,
 ):
 # fmt: on
     """Allocate and publish routes directly into destination fixed slots: each token's row once to every
@@ -627,8 +747,15 @@ def emit_direct_fixed_slot_payload(
     ``lean`` (mori prod_lean, store_cm != 0): every store to a destination is written through and drained before the
     source flag, so the flag needs no release fence; the destinations' flag pointers load before the drain.
     ``stamp`` (mori stamps): stamp(word) of thread 0 after the first token's rows, its slots, and the flag.
+    ``front_split`` S > 0 (mori; ``fs_sync``: the rank-local barrier words FS_SYNC_CNT / FS_SYNC_GO): phase 1 sends
+    the rows' 1024-value chunks 0..S-1 with every scale, count and slot; the producers drain and meet, and the last
+    one stores expected - _FS_FLAG_OFF into every destination's source flag (counts final, phase-1 bytes landed);
+    then phase 2 sends chunks S.., and the source flag ends at expected as without the split. One token a wave
+    (route_rounds 1).
     """
     assert not lean or (store_cm and send_cnt is None), "prod_lean: written-through stores, global counts"
+    assert not front_split or (route_rounds == 1 and not cnt_first and send_cnt is None and fs_sync is not None)
+    fs_rows = {"phase": 1, "fs": front_split & _FS_CHUNKS} if front_split else {}
     # prefetch_direct_fixed_slot_token loaded this wave's first len(prefetched) tokens ahead of the loop.
     p_source_done = prefetched[0]["tables"]["source_done"]
     a_producer_done = prefetched[0]["tables"]["producer_done"]
@@ -670,7 +797,7 @@ def emit_direct_fixed_slot_payload(
             if const_expr(not cnt_first):
                 _send_token_rows(rpf, source_token, lane, spread, warp_u, num_waves=num_waves, fz_k=fz_k, fz_mtpr=fz_mtpr,
                     rank=rank, fz_nbytes=fz_nbytes, fz_scale_n_i32=fz_scale_n_i32, fz_enable_scales=fz_enable_scales,
-                    store_cm=store_cm)
+                    store_cm=store_cm, **fs_rows)
                 if const_expr(stamp is not None and rr == 0):
                     stamp(ST["prow"])
             # Lane j counts and publishes route j.
@@ -734,6 +861,12 @@ def emit_direct_fixed_slot_payload(
             lean_done = prefetched[0]["peer"] + fx.Int64(prefetch_args["peer_off"]["source_done"])
         else:
             lean_done = ptr_buf_tensor(p_source_done, fx.Int64)[(lane < fx.Int32(fz_npes)).select(lane, fx.Int32(0))]
+    if const_expr(front_split):
+        _front_split_phase2(prefetched[0], lane, warp, warp_u, spread, num_waves=num_waves, fz_npes=fz_npes, fz_k=fz_k,
+            fz_mtpr=fz_mtpr, rank=rank, fz_nbytes=fz_nbytes, fz_scale_n_i32=fz_scale_n_i32,
+            fz_enable_scales=fz_enable_scales, i32_cur_tok=i32_cur_tok, dispatch_blocks=dispatch_blocks,
+            producer_slot=producer_slot, parity=parity, expected=expected, direct_done=direct_done, store_cm=store_cm,
+            lean_done=lean_done, p_source_done=p_source_done, front_split=front_split, fs_sync=fs_sync, stamp=stamp)
     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
     fx.barrier()
     if const_expr(stamp is not None):
@@ -1297,7 +1430,7 @@ def compile_mega_moe_stage1(
     skew_rows: int = 0, g1_pf: int = 0, g2_pf: int = 0, g1_sk: int = 0, g1_sk_alt: bool = False,
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
     prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
-    g_deal: int = 0, g1_hand: int = 0,
+    g_deal: int = 0, g1_hand: int = 0, front_split: int = 0,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1375,6 +1508,19 @@ def compile_mega_moe_stage1(
     # 0: the default, as before).
     SH_WCM1, SH_WCM2 = int(sh_wcm) & 31, (int(sh_wcm) >> 8) & 31
     assert not sh_wcm or v41_shared, "sh_wcm: shared mode only"
+    # mori front_split (role r18h; name _fs{S}): the producers send the rows' 1024-value chunks 0..S-1 (with every
+    # scale, count and slot) first, meet at a rank-local barrier and flag the destinations (source flag = expected -
+    # _FS_FLAG_OFF), then the chunks S..; the plan waits for that flag, and a GEMM1 unit waits for the final source
+    # flags only before its activation loads of K step 8 * S. Routed-only, one token a producer wave.
+    FRONT_SPLIT = int(front_split)
+    assert FRONT_SPLIT & ~(_FS_CHUNKS | _FS_NOWAIT) == 0 and (FRONT_SPLIT & _FS_CHUNKS) < model_dim // 1024
+    assert (FRONT_SPLIT == 0) == (FRONT_SPLIT & _FS_CHUNKS == 0)
+    FS_GATE_STEP = (FRONT_SPLIT & _FS_CHUNKS) * (1024 // 128)
+    assert not FRONT_SPLIT or (not local_counts and not prod_cnt_first and not v41_shared and not int(g1_sk) > 1
+        and not sh_prod_xcd and ceildiv(fuse_mtpr, int(num_dispatch_cu) * int(num_waves)) == 1), \
+        "front_split: routed-only, global counters, one token a producer wave"
+    assert not FRONT_SPLIT or int(direct_done) <= _FS_FLAG_OFF, "front_split: direct_done sums must stay below the phase-1 flag"
+    assert not (FRONT_SPLIT and int(g1_hand)), "front_split and g1_hand are untested together"
     assert not STAMPS or num_cu * grid_mult <= STAMP_MAX_CTAS
     # mori: coh >= 1 wide BF16 scatter store: 0 plain, 1 two 8 B system stores (slow), 2 (default) one 16 B sc0 sc1
     assert wide_wt in (-1, 0, 1, 2)
@@ -1685,6 +1831,7 @@ def compile_mega_moe_stage1(
         f"{f'_g1r{G1_REV}' if G1_REV else ''}{f'_w1t{W1_TOUCH}' if W1_TOUCH else ''}"
         f"{f'_pgt{PG_TOUCH}' if PG_TOUCH else ''}{f'_swc{int(sh_wcm)}' if sh_wcm else ''}{f'_gd{G_DEAL}' if G_DEAL else ''}"
         f"{f'_gh{G1_HAND}' if G1_HAND else ''}"
+        f"{f'_fs{FRONT_SPLIT}' if FRONT_SPLIT else ''}"
     )
 
     @flyc.jit
@@ -1796,6 +1943,8 @@ def compile_mega_moe_stage1(
                 send_cnt=_disp_ptr(DispatchSlot.SEND_CNT) if LOCAL_COUNTS else None,
                 done_word=lds_typed_ptr(fx.Int32(g2_scratch_off + 12), T.i32, align=4) if LOCAL_COUNTS else None,
                 cnt_first=PROD_CNT_FIRST, store_cm=win_cm, lean=PROD_LEAN, stamp=_stamp if STAMPS else None,
+                **({"front_split": FRONT_SPLIT, "fs_sync": fx.Int64(comm_ops.wave_uniform_i64(
+                    _disp_ptr(DispatchSlot.SH_SYNC)))} if FRONT_SPLIT else {}),
             )
             _stamp(ST["prod"])
 
@@ -2031,12 +2180,12 @@ def compile_mega_moe_stage1(
             # g1_cache_follow: the output through the cache, the weight scales by the body's weight policy.
             return {"q_cm": 0, "sw_cm": 3 if w_cm else 0} if g1_cache_follow else {}
 
-        ring_g1 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
+        ring_g1 = {cm: make_ring_gemm1(gate_step=FS_GATE_STEP, a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit,
             act=act, tight=G1_TIGHT, swiglu_alpha=swiglu_alpha, **_g1_cm(cm))
             for cm in {b_cache_modifier, 0}}
         # An m-tile of at most half the rows is its expert's only one: its half-height bodies stream the weights.
-        ring_g1_half = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
+        ring_g1_half = make_ring_gemm1(gate_step=FS_GATE_STEP, a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=half_rows, pf=ring_pf1, nbuf=ring_nb1, w_cm=b_cache_modifier,
             swiglu_limit=swiglu_limit, act=act, tile_rows=sort_block_m, tight=G1_TIGHT, swiglu_alpha=swiglu_alpha,
             **_g1_cm(b_cache_modifier)) if half_rows else None
@@ -2046,7 +2195,7 @@ def compile_mega_moe_stage1(
             **_g1_cm(b_cache_modifier)) if G1_SK else None
         # pair_plan: the pair body streams W1 as the single bodies do (bit 4: through the cache).
         pair_cm = b_cache_modifier if PAIR_PLAN and not PAIR_PLAN & 4 else 0
-        ring_g1_pair = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
+        ring_g1_pair = make_ring_gemm1(gate_step=FS_GATE_STEP, a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=2 * sort_block_m, pf=ring_pfp, nbuf=ring_nbp, w_cm=pair_cm, swiglu_limit=swiglu_limit,
             act=act, tile_rows=sort_block_m, tight=G1_TIGHT, swiglu_alpha=swiglu_alpha,
             **_g1_cm(pair_cm), **({"w_gap": PAIR_WGAP} if PAIR_WGAP else {}),
@@ -2068,6 +2217,31 @@ def compile_mega_moe_stage1(
 
         first_local = fx.Int32(0)
         nv_ptr = lds_typed_ptr(fx.Int32(g2_scratch_off + 4), T.i32, align=4)
+        fs_gate_kw = {}
+        if const_expr(FRONT_SPLIT):
+            # front_split: a GEMM1 unit's gate (gemm_ring GATE_AHEAD): lane p < npes of each wave loads source p's
+            # flag a few K steps ahead, past L2 (a plain load: no wait follows it); before the activation loads of
+            # the phase-2 chunks the wave goes on if every one is final, else spins (volatile) until they are.
+            fs_done_a = _sgpr_ptr(DispatchSlot.COUNT_DONE)
+            fs_done_t = ptr_buf_tensor(fs_done_a, fx.Int32)
+
+            fs_lane = tid & fx.Int32(63)
+            fs_index = payload_parity * fx.Int32(fz_npes) + (fs_lane < fx.Int32(fz_npes)).select(
+                fs_lane, fx.Int32(fz_npes - 1))
+
+            def _fs_gate_pre():
+                return fx.Int32(buf_copy_load(fs_done_t, fs_index, cache_modifier=_SC0_SC1_CACHE))
+
+            def _fs_gate_check(v):
+                if _fs_count(v, payload_expected, fz_npes) != fx.Int32(fz_npes):
+                    if const_expr(STAMPS):
+                        _stamp(ST["fsw"])
+                    waited = _fs_wait_final(fs_done_a + fx.Int64(fs_index) * fx.Int64(4), payload_expected, fz_npes)
+                    if const_expr(STAMPS):
+                        _stamp(ST["fsx"])
+                        _stamp(ST["fsv"], waited)
+
+            fs_gate_kw = {"gate": (_fs_gate_pre, _fs_gate_check)}
         if const_expr(W1_TOUCH or PG_TOUCH):
             # Word 1 of the work word: the CTA's first claim, for the touch waves.
             wt_word = lds_typed_ptr(fx.Int32(fx.ptrtoint(lds.work_word.ptr)) + fx.Int32(4), T.i32, align=4)
@@ -2309,7 +2483,12 @@ def compile_mega_moe_stage1(
                 a_done = _disp_ptr(DispatchSlot.COUNT_DONE)
                 for source in range(lane, fz_npes, 64):
                     done_index = payload_parity * fx.Int32(fz_npes) + source
-                    comm_ops.wait_i32_until_equals(a_done + fx.Int64(done_index) * fx.Int64(4), payload_expected)
+                    if const_expr(FRONT_SPLIT):
+                        # front_split: the source's phase-1 flag (counts final) or its final one.
+                        _wait_i32_either(a_done + fx.Int64(done_index) * fx.Int64(4), payload_expected,
+                            payload_expected - fx.Int32(_FS_FLAG_OFF))
+                    else:
+                        comm_ops.wait_i32_until_equals(a_done + fx.Int64(done_index) * fx.Int64(4), payload_expected)
                 _stamp(ST["src"])
                 if const_expr(coh >= 2):
                     # mori coh 2: system acquire after the source-flag wait.
@@ -2334,6 +2513,7 @@ def compile_mega_moe_stage1(
                     if lane < fx.Int32(fz_epr):
                         buf_copy_store(ptr_buf_tensor(rec, fx.Int64), lane, (fx.Int64(launch_epoch) << fx.Int64(32))
                             | (fx.Int64(count_in) & fx.Int64(0xFFFFFFFF)), fx.Int64, cache_modifier=_SC0_SC1_CACHE)
+                    _stamp(ST["rec"])
                 else:
                     rec_addr = rec + fx.Int64(safe) * fx.Int64(8)
                     seen = _load_i64_agent(rec_addr)
@@ -2596,7 +2776,7 @@ def compile_mega_moe_stage1(
                 body(lds_base=lds_base_i32, lds_i8=lds_i8, x=x, sx=scale_x, w=w, sw=scale_w, q=out,
                     qs=out_scale, srcmap=ring_srcmap, x_token=x_token, scale_token=scale_token, x_bytes=x_bytes,
                     expert=expert, m_tile=m_tile, n_tile=n_tile, tile_row_base=tile_row_base, rows=rows,
-                    row_stride=row_stride, slot_of=slot_of, row_ok=row_ok)
+                    row_stride=row_stride, slot_of=slot_of, row_ok=row_ok, **fs_gate_kw)
 
             def run_full():
                 if const_expr(b_cache_modifier != 0):

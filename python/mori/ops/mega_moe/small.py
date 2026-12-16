@@ -290,6 +290,20 @@ def _knobs_from_env() -> dict:
     return out
 
 
+def _set_from_env() -> dict:
+    """Dev A/B: ``MM_SMALL_SET=key=v+bucket.key=v+...`` sets compile kwargs (every bucket, or ``bucket``'s), alike
+    on every rank; ``a/b/c`` is a tuple. ``{bucket or 0: {key: value}}``."""
+    out: dict = {}
+    for tok in os.environ.get("MM_SMALL_SET", "").split("+"):
+        tok = tok.strip()
+        if tok:
+            bk, _, v = tok.partition("=")
+            b, _, k = bk.rpartition(".")
+            val = tuple(int(x) for x in v.split("/")) if "/" in v else int(v)
+            out.setdefault(int(b) if b else 0, {})[k] = val
+    return out
+
+
 def _params(f) -> set:
     try:
         return set(inspect.signature(f).parameters)
@@ -396,11 +410,12 @@ class SmallPath:
             knobs = {**knobs, b: {**knobs.get(b, {}), **kv}}
         self.layout = layout
         self._cfg_layout = layout  # self.layout becomes the window layout below
-        self.buckets = cfg.buckets(self.cap, layout)
+        self.buckets = cfg.buckets(self.cap, layout, shared=self.shared)
         self._nearest = cfg.nearest_token_bucket
         self._kw = {}
         drop = _drop_from_env()
         env_knobs = _knobs_from_env()
+        env_set = _set_from_env()
         if self.shared:
             sh_keys = cfg.SH_AITER_KEYS.get(tuple(layout), {})
             drop |= {(b, k) for b, keys in sh_keys.items() for k in keys}
@@ -443,8 +458,10 @@ class SmallPath:
             kw.update(knobs.get(b, {}))
             kw.update(env_knobs.get(0, {}))
             kw.update(env_knobs.get(b, {}))
+            kw.update(env_set.get(0, {}))
+            kw.update(env_set.get(b, {}))
             kw.update(extra)
-            cfg.check_kwargs(self.cap, b, kw, layout)
+            cfg.check_kwargs(self.cap, b, kw, layout, shared=self.shared)
             self._kw[b] = kw
         xb = _extra_bucket_from_env()
         if xb and xb[1] in self._kw and xb[0] not in self._kw:
@@ -629,7 +646,9 @@ class SmallPath:
                     kw["v41_sh_ring"] = self._sh_ring
                 if self._sh_dcu:
                     kw["num_dispatch_cu"] = min(kw["num_dispatch_cu"], self._sh_dcu)
-                    cfg.check_kwargs(self.cap, bucket, kw, self._cfg_layout)
+                    cfg.check_kwargs(
+                        self.cap, bucket, kw, self._cfg_layout, shared=True
+                    )
             f = self._launchers[(bucket, ksplit)] = self.kmod.compile_mega_moe_stage1(
                 **compile_kwargs(kw)
             )

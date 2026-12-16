@@ -266,10 +266,12 @@ def test_bucket_table(cap, layout):
     rows = C.TABLES[layout][1][cap]
     aiter_buckets = tuple(b for b in (1, 4, 8, 16, 32, 64, 128, 256, 512) if b <= cap)
     assert tuple(sorted(rows)) == aiter_buckets
-    # mori's extra buckets: EP8 cap 512's 176 runs bucket 128's build
-    extra = {176: 128} if (layout == C.LAYOUT and cap == 512) else {}
-    assert C._extra(cap, layout) == extra
+    # mori's extra buckets on bucket 128's build: EP8 cap 512's 176; EP4's 192, routed only
+    extra = {192: 128} if layout == EP4 else {176: 128} if cap == 512 else {}
+    sh_extra = {} if layout == EP4 else extra
+    assert C._extra(cap, layout) == extra and C._extra(cap, layout, True) == sh_extra
     assert C.buckets(cap, layout) == tuple(sorted({*aiter_buckets, *extra}))
+    assert C.buckets(cap, layout, True) == tuple(sorted({*aiter_buckets, *sh_extra}))
     for b, kw in rows.items():
         assert (
             kw["fuse_mtpr"] == cap
@@ -338,11 +340,12 @@ def test_overrides(cap, layout):
     # two W2 steps in flight in bucket 128: EP8 cap 512 and EP4 (measured at each)
     assert kw_of(128).get("g2_pf") == (2 if (layout == EP4 or cap == 512) else None)
     if layout == EP4:
-        # the producers take each XCD slice's first m-tiles (g1_rev); bucket 128 = bucket 64 + g_deal
+        # the producers take each XCD slice's first m-tiles (g1_rev); bucket 128 = bucket 64 + g_deal + front_split
         assert all(kw_of(b)["g1_rev"] == 64 for b in (64, 128, 256))
-        assert kw_of(128) == {**kw_of(64), "g_deal": 1}
+        assert kw_of(128) == {**kw_of(64), "g_deal": 1, "front_split": 20}
     else:
         assert not any(kw_of(b).get("g1_rev") for b in C.buckets(cap, layout))
+        assert not any(kw_of(b).get("front_split") for b in C.buckets(cap, layout))
     _, table, ovr = C.TABLES[layout]
     for b in C.buckets(cap, layout):
         src = C._extra(cap, layout).get(b, b)
@@ -395,12 +398,15 @@ def test_prod_early_bound(cap, layout):
     kw = C.kernel_kwargs(cap, cap, swiglu_limit=7.0, act="swigluoai")
     with pytest.raises(ValueError, match="prod_early bit 4"):
         C.check_kwargs(cap, cap, {**kw, "prod_early": 7})
-    assert (
-        C.max_tokens(cap, 1, layout) == 2
-        and C.max_tokens(cap, 128, layout) == (151 if extra else 191)
-        and (not extra or C.max_tokens(cap, 176, layout) == 215)
-        and C.max_tokens(cap, cap, layout) == cap
-    )
+    tops = {b: C.max_tokens(cap, b, layout) for b in (1, 128, *extra, cap)}
+    want = {176: {128: 151, 176: 215}, 192: {128: 159, 192: 223}}
+    assert tops == {
+        1: 2,
+        128: 191,
+        cap: cap,
+        **(want[next(iter(extra))] if extra else {}),
+    }
+    assert C.max_tokens(cap, 128, layout, shared=True) == (151 if 176 in extra else 191)
 
 
 def test_config_kwargs_are_kernel_kwargs():
