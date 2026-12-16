@@ -1807,7 +1807,8 @@ SH_DISPATCH_CU, SH_DISPATCH_CU_BELOW = 224, 128
 #: rest on the producers claiming GEMM1 last, which the shared units change (M3 EP4 chain of 8 layers, warm, both
 #: orders: T 48-64 -12..-15 us, T 80-88 -4..-6; g2_pf alone -1..-5, g1_rev alone -1..+3); w1_touch (routed
 #: 6 / 6 / 3 next to the shared units: cold T 64-128 -1..-6 us, warm T 88-176 +0..+5); and g_deal and
-#: front_split, which the kernel refuses next to the shared units; w2s_touch (every bucket: 0), likewise
+#: front_split, which the kernel refuses next to the shared units; w2s_touch (every bucket: 0), likewise; EP4
+#: bucket 256's g1_rev (its 64 producers: T 288-383 -2..-7 us warm and cold, both orders; T 192-256 within +-1.5)
 SH_AITER_KEYS = {
     # g1_hand: routed-only (the kernel refuses it next to the shared units)
     LAYOUT: {0: ("g1_hand", "w2s_touch")},
@@ -1815,7 +1816,7 @@ SH_AITER_KEYS = {
         0: ("w2s_touch",),
         64: ("g1_rev", "g2_pf", "w1_touch"),
         128: ("w1_touch", "g_deal", "front_split"),
-        256: ("w1_touch",),
+        256: ("w1_touch", "g1_rev"),
     },
 }
 #: shared-expert mode adds these compile kwargs to a bucket's row (M3 EP4 chain of 8 layers, both orders, us a call;
@@ -1823,7 +1824,11 @@ SH_AITER_KEYS = {
 #: 48 shared GEMM1 units per 64 rows; the 2 x (255 - producers) CTAs on producer-free CUs take them when they fit.
 #: - pg_touch=16: in the plan wait the first 48 claimers of each XCD load one dword of every 128 B line of the XCD's
 #:   eighth of the shared gate_up and its scales (cold T 16-192 -4..-16, T 256 -1..-4; warm -4..+3; T 512 +0..+5,
-#:   so not in bucket 512);
+#:   so not in bucket 512); bucket 128 17, also one dword a 64 KiB of the shared down weight and its scales (T 96-191
+#:   -0.1..-3.2 warm and cold, both orders; buckets 16-64 / 256 -0.9..+1.1, so not there);
+#: - sh_wcm=515 in buckets 16 / 32 (one shared m-tile, so each weight line is read once): the shared GEMM1 weights
+#:   sc0 nt, GEMM2 nt (T 12-47 cold -3..-6, warm -0.4..-3.7; not bucket 64, whose T 65-95 read them twice: T 88
+#:   warm +3..+4);
 #: - producer CTAs (num_dispatch_cu; the rows': 96 / 128 / 224 in buckets 16 / 32 / 64-512): bucket 16 160, its rows
 #:   sent sooner (T 12-23 -1..-5 warm and cold; bucket 32 at 160 +-1). Fewer elsewhere, so the units fit the
 #:   producer-free CTAs and more CTAs take them while the rows are sent: bucket 64 192 (126 CTAs, 96 units: T 65-128;
@@ -1832,29 +1837,36 @@ SH_AITER_KEYS = {
 #:   (382, 288 units: T 383; T 257-383 -18..-24 against 152, T 192-208 -0..+3, T 256 -3..0); bucket 512 32 (446, 384
 #:   units: T 512; T 384-512 -21..-40 against 192, which was -0..-7 against 224)
 #: EP8 (M3 EP8 cap 512 chain of 8 layers, both orders, warm and cold, us a call against 423ee58fc's shared config;
-#: buckets 32 = T 24-47, 64 = 48-95, 128 = 96-151 (cap 256: 96-191), 176 = 152-215, 256 = 216-383, 512 = 384-512);
+#: buckets 16 = T 12-23, 32 = 24-47, 64 = 48-95, 128 = 96-151 (cap 256: 96-191), 176 = 152-215, 256 = 216-383,
+#: 512 = 384-512);
 #: num_dispatch_cu here replaces SH_DISPATCH_CU's cap:
 #: - pg_touch=16 in buckets 32-256 (not 16: T 12-23 warm +1..+4, cold -2..-6; not 512: +3..+5);
 #: - 128 producers (254 producer-free CTAs hold the 48-240 shared GEMM1 units of T 33-320), prod_early 3 from bucket
 #:   64 up: T 32-320 -12..-34 (T 128 165 -> 142 warm); 96 / 112 / 152 / 160 / 192 producers lose 2-30 us to it at
 #:   T 64-320 (152 is level at T 192-208), prod_early 7 with 128 loses 13-14 at T 72-88;
 #: - bucket 512: 32 producers (T 384-512 -22..-36)
+#: - bucket 16: 120 producers (rows' 96): T 12-23 -2..-4 warm and cold, caps 512 and 256 (104 -0..-3, 112 / 128 -1..-4,
+#:   160 -2..+3, 192 +5..+11);
+#: - fewer line-touch CTAs (pg_touch bits 12-17; 0 = 48): bucket 128 32 (T 128-144 -1..-4, T 96-120 -2..+1; 24 / 16:
+#:   cold T 96-112 +1..+2, 8: +8..+12), bucket 176 24 (T 152-208 -2..-4; 16 alike), bucket 256 36 (T 216-320
+#:   -1..-4, T 344-383 -2..+2 with the order; 24 / 32 lose 1-4 at T 352-383, 40 gains less); 63 loses (T 128 +6..+10)
 #: prod_early 0 in bucket 512 (EP8 and EP4): the shared builds keep the value they were measured with, not the routed
 #: rows' 3
 SH_KWARGS = {
     LAYOUT: {
+        16: {"num_dispatch_cu": 120},
         32: {"pg_touch": 16, "num_dispatch_cu": 128},
         **{
-            b: {"pg_touch": 16, "num_dispatch_cu": 128, "prod_early": 3}
-            for b in (64, 128, 176, 256)
+            b: {"pg_touch": 16 | lc << 12, "num_dispatch_cu": 128, "prod_early": 3}
+            for b, lc in ((64, 0), (128, 32), (176, 24), (256, 36))
         },
         512: {"num_dispatch_cu": 32, "prod_early": 0},
     },
     LAYOUT_EP4: {
-        16: {"pg_touch": 16, "num_dispatch_cu": 160},
-        32: {"pg_touch": 16},
+        16: {"pg_touch": 16, "num_dispatch_cu": 160, "sh_wcm": 515},
+        32: {"pg_touch": 16, "sh_wcm": 515},
         64: {"pg_touch": 16, "num_dispatch_cu": 192},
-        128: {"pg_touch": 16, "num_dispatch_cu": 176, "prod_early": 3},
+        128: {"pg_touch": 17, "num_dispatch_cu": 176, "prod_early": 3},
         256: {"pg_touch": 16, "num_dispatch_cu": 64},
         512: {"num_dispatch_cu": 32, "prod_early": 0},
     },
