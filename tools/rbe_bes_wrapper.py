@@ -1209,6 +1209,20 @@ def cmd_finish(success):
               f"code={e.code()} details={e.details()!r}")
         ok = False
 
+    # This was missing before: without it, next_tool_seq/next_opaque_count in
+    # the state file stay stale at their pre-finish values, so any later
+    # call reusing this same state file (auto_trace_and_profile's `profile`
+    # call right after `finish` in the same build run, or a standalone
+    # `tools/rbe_build.sh trace` run afterwards) resends an already-consumed
+    # sequence number on this StreamId -- the server acks it (no visible
+    # error) but silently drops it as a duplicate/out-of-order event, which
+    # is why an attached profile never showed up on the portal despite a
+    # clean-looking ack. Confirmed: two events were sent here at `seq` and
+    # `seq+1`, so the next call must start at `seq+2`.
+    state["next_tool_seq"] = seq + 2
+    state["next_opaque_count"] = opaque_count + 1
+    save_state(state)
+
     channel.close()
     url = f"https://portal.bb-rbe.amd.com/invocation/{invocation_uuid}"
     print(f"[bes] portal url (unverified rendering): {url}")

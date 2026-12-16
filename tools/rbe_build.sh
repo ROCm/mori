@@ -187,9 +187,10 @@
 #
 # The `test-all` form runs every CTest-registered test in a build dir
 # (default: the one `build`/no-subcommand would use) remotely, one `test`-
-# style run per test, and prints a pass/fail summary -- ctest itself is only
-# used locally to enumerate tests (--show-only=json-v1), never to execute
-# them.
+# style run per test -- concurrently, bounded by $MORI_RBE_TEST_JOBS (default
+# 4), each with its own log file under $CACHE_DIR/test_logs/ -- and prints a
+# pass/fail summary at the end. ctest itself is only used locally to
+# enumerate tests (--show-only=json-v1), never to execute them.
 #
 # Env vars (all optional):
 #   MORI_RBE_BUILD_DIR      Build directory, relative to the repo root
@@ -212,6 +213,12 @@
 #                           in place (e.g. for Pool=default).
 #   BB_RBE_TOKEN_URL        Token service URL
 #                           (default: https://token.bb-rbe.amd.com/token)
+#   MORI_RBE_TEST_JOBS      How many `test-all` tests to run concurrently
+#                           (default: 4). Each is an independent remote call
+#                           on $MORI_RBE_POOL, so this is really "how many
+#                           GPU test slots to use on that pool at once", not
+#                           a local-CPU knob like MORI_RBE_JOBS above --
+#                           raise it cautiously if the pool is shared.
 #   MORI_RBE_NO_BES         Set to disable dashboard (BES) reporting of this
 #                           build's start/finish on portal.bb-rbe.amd.com --
 #                           see the BES section below. Best-effort either
@@ -232,10 +239,16 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # covers both the source tree and the build dir's generated deps (e.g.
 # FetchContent'd googletest headers) in one shot.
 BUILD_DIR="$SRC_DIR/${MORI_RBE_BUILD_DIR:-build_rbe}"
+# Name of the per-action worker-identity log recc's patched build writes into
+# the build dir (see tools/rbe_build_tools.sh's RECC_WORKER_LOG_FILE patch,
+# and run_trace's merge step below) -- shared between the main build flow
+# (which sets $RECC_WORKER_LOG_FILE to this, under $BUILD_DIR) and run_trace
+# (which looks for it under whatever build-dir it was given).
+RECC_WORKER_LOG_BASENAME=".recc_worker_log.tsv"
 TOKEN_URL="${BB_RBE_TOKEN_URL:-https://token.bb-rbe.amd.com/token}"
 TOKEN_REFRESH_SECONDS=1200 # 20 min; tokens are valid 3h
 
-RBE_POOL="${MORI_RBE_POOL:-linux_x64_gpu}"
+RBE_POOL="${MORI_RBE_POOL:-linux_x64_multigpu_2}"
 RBE_OSFAMILY="${MORI_RBE_OSFAMILY:-Linux}"
 RBE_INSTANCE="${MORI_RBE_INSTANCE:-}"
 RBE_DOCKER_IMAGE="${MORI_RBE_DOCKER_IMAGE:-alekstheod/mori-ci:rocm10.1.0-ubuntu24.04}"
@@ -272,6 +285,17 @@ TOKEN_FILE="$CACHE_DIR/token"
 
 BES_PROTO_PATH="$CACHE_DIR/bes_pb_out"
 BES_STATE_FILE="$CACHE_DIR/bes_state.json"
+# Every report_bes_* call below is prefixed with `flock "$BES_LOCK_FILE"`:
+# each one is a one-shot `python3 rbe_bes_wrapper.py <subcommand>` process
+# that reads $BES_STATE_FILE, bumps its sequence counters, and writes it back
+# -- fine when callers are strictly sequential (the old test-all loop), but
+# run_all_remote_tests below now runs tests concurrently, so without a lock,
+# two of these processes could race on that read-modify-write and corrupt
+# the sequence counters -- the exact class of bug tools/rbe_bes_wrapper.py's
+# cmd_finish had (see its own comment) before it was fixed to save state.
+# flock serializes just this cheap bookkeeping call, not the slow remote
+# test run itself, so parallelism is unaffected.
+BES_LOCK_FILE="$BES_STATE_FILE.lock"
 BES_WRAPPER="$SRC_DIR/tools/rbe_bes_wrapper.py"
 BES_ENABLED=
 
@@ -345,7 +369,7 @@ report_bes_start() {
   command -v python3 >/dev/null 2>&1 || { log "BES: python3 not found, skipping dashboard reporting"; return 0; }
   build_bes_protos || return 0
   if BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
-      python3 "$BES_WRAPPER" start; then
+      flock "$BES_LOCK_FILE" python3 "$BES_WRAPPER" start; then
     BES_ENABLED=1
   else
     log "BES: failed to start dashboard reporting (continuing build without it)"
@@ -357,7 +381,7 @@ report_bes_finish() {
   local flag=--success
   [[ "$1" -eq 0 ]] || flag=--failure
   BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
-    python3 "$BES_WRAPPER" finish "$flag" \
+    flock "$BES_LOCK_FILE" python3 "$BES_WRAPPER" finish "$flag" \
     || log "BES: failed to report build finish (non-fatal)"
 }
 
@@ -368,7 +392,7 @@ report_bes_finish() {
 report_bes_cmdline() {
   [[ -n "$BES_ENABLED" ]] || return 0
   BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
-    python3 "$BES_WRAPPER" cmdline "$@" \
+    flock "$BES_LOCK_FILE" python3 "$BES_WRAPPER" cmdline "$@" \
     || log "BES: failed to report command line (non-fatal)"
 }
 
@@ -380,7 +404,7 @@ report_bes_log() {
   local file="$1"
   [[ -s "$file" ]] || return 0
   BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
-    python3 "$BES_WRAPPER" log "$file" \
+    flock "$BES_LOCK_FILE" python3 "$BES_WRAPPER" log "$file" \
     || log "BES: failed to report build log (non-fatal)"
 }
 
@@ -416,7 +440,7 @@ report_bes_profile() {
   BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
     CAS_BACKEND="${CAS_BACKEND:-cas.bb-rbe.amd.com:443}" RECC_CAS_INSTANCE="$RBE_INSTANCE" \
     BB_RBE_TOKEN_URL="$TOKEN_URL" \
-    python3 "$BES_WRAPPER" profile "$file" \
+    flock "$BES_LOCK_FILE" python3 "$BES_WRAPPER" profile "$file" \
     || log "BES: failed to attach profile to invocation (non-fatal)"
 }
 
@@ -428,7 +452,7 @@ report_bes_profile() {
 report_bes_configuration() {
   [[ -n "$BES_ENABLED" ]] || return 0
   BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
-    python3 "$BES_WRAPPER" configuration \
+    flock "$BES_LOCK_FILE" python3 "$BES_WRAPPER" configuration \
     || log "BES: failed to report configuration (non-fatal)"
 }
 
@@ -441,7 +465,7 @@ report_bes_target_configured() {
   [[ -n "$BES_ENABLED" ]] || return 0
   local label="$1"
   BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
-    python3 "$BES_WRAPPER" target-configured "$label" test \
+    flock "$BES_LOCK_FILE" python3 "$BES_WRAPPER" target-configured "$label" test \
     || log "BES: failed to report target-configured for $label (non-fatal)"
 }
 
@@ -454,7 +478,7 @@ report_bes_target_completed() {
   [[ -n "$BES_ENABLED" ]] || return 0
   local label="$1" success="$2"
   BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
-    python3 "$BES_WRAPPER" target-completed "$label" "$success" \
+    flock "$BES_LOCK_FILE" python3 "$BES_WRAPPER" target-completed "$label" "$success" \
     || log "BES: failed to report target-completed for $label (non-fatal)"
 }
 
@@ -472,7 +496,7 @@ report_bes_test_result() {
   BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
     CAS_BACKEND="${CAS_BACKEND:-cas.bb-rbe.amd.com:443}" RECC_CAS_INSTANCE="$RBE_INSTANCE" \
     BB_RBE_TOKEN_URL="$TOKEN_URL" \
-    python3 "$BES_WRAPPER" test-result "$label" "$status" "$duration_ms" "$exit_code" "${extra[@]}" \
+    flock "$BES_LOCK_FILE" python3 "$BES_WRAPPER" test-result "$label" "$status" "$duration_ms" "$exit_code" "${extra[@]}" \
     || log "BES: failed to report test result for $label (non-fatal)"
 }
 
@@ -482,7 +506,7 @@ report_bes_test_summary() {
   [[ -n "$BES_ENABLED" ]] || return 0
   local label="$1" status="$2" total_run_count="${3:-1}"
   BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
-    python3 "$BES_WRAPPER" test-summary "$label" "$status" "$total_run_count" \
+    flock "$BES_LOCK_FILE" python3 "$BES_WRAPPER" test-summary "$label" "$status" "$total_run_count" \
     || log "BES: failed to report test summary for $label (non-fatal)"
 }
 
@@ -653,10 +677,13 @@ run_remote_test() {
 
   # test_label lets a caller (run_all_remote_tests) report the ctest-given
   # test name to BES instead of the raw binary basename -- falls back to the
-  # basename for a standalone `test <binary>` invocation.
+  # basename for a standalone `test <binary>` invocation. test_log similarly
+  # lets run_all_remote_tests give each concurrently-running test its own
+  # log file -- this single shared default path is only safe for a
+  # standalone `test <binary>` call (one process, nothing else writing it).
   local test_label="${BES_TEST_LABEL:-$(basename "$binary")}"
-  local test_log="$CACHE_DIR/last_test_output.log"
-  mkdir -p "$CACHE_DIR"
+  local test_log="${BES_TEST_LOG:-$CACHE_DIR/last_test_output.log}"
+  mkdir -p "$CACHE_DIR" "$(dirname "$test_log")"
 
   local start_ms end_ms duration_ms status_code test_status
   start_ms=$(date +%s%3N)
@@ -681,10 +708,28 @@ run_remote_test() {
 # remotely, one run_remote_test() call per test (same mechanism as `test`
 # above, including its dependency discovery) -- ctest itself is only used
 # locally to *enumerate* tests (--show-only=json-v1 just reads
-# CTestTestfile.cmake, no execution), never to run them. Each test runs in
-# its own subshell so one die()/exit (e.g. a stale/missing binary) only
-# drops that test, not the whole run -- failures are collected and reported
-# in a summary at the end, matching ctest's own pass/fail-count style.
+# CTestTestfile.cmake, no execution), never to run them.
+#
+# Tests run concurrently, bounded by $MORI_RBE_TEST_JOBS (default 4) -- each
+# is an independent remote call on $RBE_POOL, so there's no reason to wait
+# for one to finish before dispatching the next. Two things that were fine
+# for the old strictly-sequential loop needed to change to make that safe:
+#   - Each test now gets its own log file under $CACHE_DIR/test_logs/
+#     (run_remote_test's test_log used to be one fixed shared path --
+#     concurrent tests would have stomped on each other's output).
+#   - Every report_bes_* call is wrapped in `flock "$BES_LOCK_FILE"` (see
+#     that var's own comment) -- they all read-modify-write the same
+#     $BES_STATE_FILE sequence counters for this one shared invocation, and
+#     unlocked concurrent writers would corrupt them exactly like the
+#     cmd_finish bug tools/rbe_bes_wrapper.py was fixed for. The lock only
+#     serializes that cheap bookkeeping call, not the slow remote test run.
+#
+# Each test runs in its own subshell (now backgrounded) so one die()/exit
+# (e.g. a stale/missing binary) only drops that test, not the whole run --
+# results are collected via a small per-test status file (background jobs'
+# own exit codes aren't otherwise recoverable once more than one is in
+# flight) and a pass/fail summary is printed at the end, matching ctest's
+# own pass/fail-count style.
 run_all_remote_tests() {
   local build_dir="$BUILD_DIR"
   if [[ -n "${1:-}" && "$1" != "--" ]]; then
@@ -715,12 +760,58 @@ for t in d.get("tests", []):
 
   [[ -n "$lines" ]] || die "no tests found in $build_dir (ctest --show-only=json-v1 returned none)"
 
+  # Build recc and grab a token once, up front -- each run_remote_test call
+  # below does this too (both are no-ops once already done: build_recc
+  # returns immediately if $RECC_BIN exists, refresh_token is cheap), but
+  # without this, running test-all before recc has ever been built would
+  # let several parallel jobs race to `git clone`/`cmake --build` it at once.
+  mkdir -p "$CACHE_DIR"
+  build_recc
+  refresh_token
+
   report_bes_start
   report_bes_configuration
   report_bes_cmdline "ctest --show-only=json-v1 (test-all) in $build_dir"
 
-  local total=0 passed=0 failed_names=()
-  local line field name cmd status test_exit test_status
+  local test_jobs="${MORI_RBE_TEST_JOBS:-4}"
+  (( test_jobs >= 1 )) || test_jobs=1
+
+  local log_dir status_dir
+  log_dir="$CACHE_DIR/test_logs"
+  mkdir -p "$log_dir"
+  status_dir="$(mktemp -d "$CACHE_DIR/test_status.XXXXXX")"
+  # Belt-and-suspenders cleanup of the per-run status_dir -- RETURN fires
+  # when this function returns, covering both the pass and fail exit paths
+  # below without needing a second trap/cleanup helper.
+  trap 'rm -rf "$status_dir"' RETURN
+
+  # Runs one test in the background: isolates it in a subshell (same
+  # die()/exit containment the old sequential version relied on), gives it
+  # its own log file, and drops its outcome into $status_dir/$idx.result so
+  # the main loop can tally results after everything completes -- a
+  # background job's own exit status can only be read once, by the specific
+  # `wait` call for its PID, which doesn't fit this bounded-concurrency loop.
+  run_one_test() {
+    local idx="$1" name="$2"
+    shift 2
+    local safe_name
+    safe_name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')"
+    local test_log="$log_dir/${idx}_${safe_name}.log"
+    local exit_code=0
+    (
+      BES_TEST_LABEL="$name"
+      BES_TEST_LOG="$test_log"
+      run_remote_test "$@"
+    ) || exit_code=$?
+    local test_status=PASSED
+    [[ "$exit_code" -eq 0 ]] || test_status=FAILED
+    report_bes_test_summary "$name" "$test_status" 1
+    printf '%s\t%s\n' "$exit_code" "$test_log" >"$status_dir/$idx.result"
+  }
+
+  local total=0 running=0
+  local -a all_names=()
+  local line field name cmd
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     local -a fields=() cmd=()
@@ -732,25 +823,33 @@ for t in d.get("tests", []):
     [[ ${#cmd[@]} -gt 0 ]] || { log "skip $name: empty command"; continue; }
 
     total=$((total + 1))
-    log "=== [$total] $name ==="
-    # Subshell so a die()/exit from run_remote_test (e.g. a stale/missing
-    # binary) only drops this one test, not the whole test-all run.
-    # BES_TEST_LABEL is a plain prefix assignment, visible to the subshell
-    # (which, unlike a fresh `bash -c`, still shares this script's functions).
-    test_status=PASSED
-    if (BES_TEST_LABEL="$name"; run_remote_test "${cmd[@]}"); then
-      test_exit=0
-    else
-      test_exit=$?
+    all_names+=("$name")
+    log "=== [$total] $name (dispatched) ==="
+    if (( running >= test_jobs )); then
+      wait -n || true
+      running=$((running - 1))
     fi
-    if [[ "$test_exit" -eq 0 ]]; then
+    run_one_test "$total" "$name" "${cmd[@]}" &
+    running=$((running + 1))
+  done <<<"$lines"
+
+  wait || true
+
+  local passed=0 failed_names=()
+  local i exit_code test_log
+  for ((i = 1; i <= total; i++)); do
+    if [[ -f "$status_dir/$i.result" ]]; then
+      IFS=$'\t' read -r exit_code test_log <"$status_dir/$i.result"
+    else
+      exit_code=1
+      test_log="(no result file -- job crashed before reporting)"
+    fi
+    if [[ "$exit_code" -eq 0 ]]; then
       passed=$((passed + 1))
     else
-      test_status=FAILED
-      failed_names+=("$name")
+      failed_names+=("${all_names[$((i - 1))]} (log: $test_log)")
     fi
-    report_bes_test_summary "$name" "$test_status" 1
-  done <<<"$lines"
+  done
 
   log ""
   log "$passed/$total tests passed"
@@ -780,6 +879,17 @@ for t in d.get("tests", []):
 # would need recc to surface REAPI's ExecutedActionMetadata timestamps,
 # which this does not attempt. Open the resulting trace.json by
 # drag-and-drop at https://ui.perfetto.dev or chrome://tracing.
+#
+# Each slice's thread (tid) lane is still just ninja's own internal
+# parallel-slot assignment, not a remote worker -- ninja has no concept of
+# "which worker" at all. To show that too, tools/rbe_build_tools.sh's
+# build_recc() patches our own recc build to log each action's
+# ExecutedActionMetadata.worker (the one REAPI field recc normally discards --
+# confirmed by reading its source, see that patch's own comment) to
+# $RECC_WORKER_LOG_FILE during the build, and run_trace below merges it into
+# trace.json's per-event `args` via tools/rbe_trace_workers.py, matched by
+# output path. Click a slice in the Perfetto UI and its worker shows up under
+# Arguments.
 NINJATRACING_URL="https://raw.githubusercontent.com/nico/ninjatracing/main/ninjatracing"
 NINJATRACING_PATH="$CACHE_DIR/ninjatracing"
 
@@ -801,6 +911,13 @@ run_trace() {
 
   local out="$build_dir/trace.json"
   python3 "$NINJATRACING_PATH" --showall "$log_file" >"$out"
+
+  local worker_log="$build_dir/$RECC_WORKER_LOG_BASENAME"
+  if [[ -s "$worker_log" ]]; then
+    python3 "$SRC_DIR/tools/rbe_trace_workers.py" "$out" "$worker_log" \
+      || log "warning: failed to merge per-action worker info into $out (non-fatal)"
+  fi
+
   log "wrote $out -- open it at https://ui.perfetto.dev (drag-and-drop) or chrome://tracing"
   report_bes_profile "$out"
 }
@@ -907,6 +1024,13 @@ report_bes_start
 BUILD_LOG="$CACHE_DIR/last_build.log"
 mkdir -p "$CACHE_DIR" "$BUILD_DIR"
 : >"$BUILD_LOG"
+
+# Truncated fresh for every build (not appended across builds) so run_trace's
+# merge step only ever sees this build's own actions -- see the
+# RECC_WORKER_LOG_BASENAME comment above and tools/rbe_build_tools.sh's
+# RECC_WORKER_LOG_FILE patch for what writes into this.
+export RECC_WORKER_LOG_FILE="$BUILD_DIR/$RECC_WORKER_LOG_BASENAME"
+: >"$RECC_WORKER_LOG_FILE"
 
 # ROCM_CMAKE_ARGS: force CMake onto the portable, unversioned /opt/rocm path
 # (see the KNOWN GAP note at the top of this file) instead of whatever

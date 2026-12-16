@@ -135,6 +135,89 @@ build_recc() {
       || die "failed to patch ABSL_TARGET in $absl_cfg (upstream format changed more than expected -- check cmake/BuildboxCommonConfig.cmake by hand)"
   fi
 
+  # recc executes every Action remotely and gets back a full ActionResult
+  # (including REAPI's ExecutedActionMetadata, which carries the remote
+  # worker's identity in its `worker` field -- confirmed by reading
+  # buildboxcommon_executionclient.cpp's getActionResult(), which extracts
+  # `executeResponse.result()` whole), but recc itself never reads or logs
+  # that `worker` field anywhere (confirmed: grepping the entire recc/ and
+  # common/ source trees for "worker"/"execution_metadata" turns up nothing
+  # outside of comments) -- unlike Bazel's own RE client, which captures it to
+  # show "which worker ran this" in its json-trace-profile. Since
+  # tools/rbe_build.sh's trace command builds its Perfetto trace from ninja's
+  # own .ninja_log (which has no concept of remote workers at all, only
+  # ninja's internal parallel-slot assignment), there is no way to show
+  # per-action worker identity without this. This patch makes recc append one
+  # TSV line per action (digest, cache-hit flag, worker, \x1f-joined output
+  # paths) to $RECC_WORKER_LOG_FILE when that env var is set -- a no-op
+  # (checked once via getenv(), nothing opened/written) when it's unset, so
+  # this has zero effect on any other recc invocation (e.g. `rbe_build.sh
+  # test`). tools/rbe_trace_workers.py later merges this file into trace.json.
+  local exec_ctx="$RECC_CHECKOUT_DIR/recc/executioncontext.cpp"
+  if ! grep -q 'RECC_WORKER_LOG_FILE' "$exec_ctx"; then
+    python3 - "$exec_ctx" <<'PYEOF'
+import sys
+
+path = sys.argv[1]
+with open(path) as f:
+    src = f.read()
+
+include_anchor = "#include <sys/stat.h>\n#include <unistd.h>\n"
+assert include_anchor in src, (
+    "executioncontext.cpp's include block changed -- update the "
+    "RECC_WORKER_LOG_FILE patch in tools/rbe_build_tools.sh"
+)
+extra_includes = "#include <fcntl.h>\n#include <sstream>\n#include <sys/file.h>\n"
+src = src.replace(include_anchor, include_anchor + extra_includes, 1)
+
+anchor = "    this->d_actionResult = result;\n"
+assert src.count(anchor) == 1, (
+    "executioncontext.cpp's execute() changed -- update the "
+    "RECC_WORKER_LOG_FILE patch in tools/rbe_build_tools.sh"
+)
+patch = anchor + r'''
+    // -- mori RBE patch: see tools/rbe_build_tools.sh's RECC_WORKER_LOG_FILE
+    // comment for why this exists. Best-effort: never throws, never changes
+    // the action's result/exit code.
+    if (const char *workerLogPath = getenv("RECC_WORKER_LOG_FILE")) {
+        const int workerLogFd =
+            open(workerLogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (workerLogFd >= 0) {
+            if (flock(workerLogFd, LOCK_EX) == 0) {
+                std::ostringstream outputsJoined;
+                bool firstOutput = true;
+                for (const auto &outputPath : products) {
+                    if (!firstOutput) {
+                        outputsJoined << '\x1f';
+                    }
+                    outputsJoined << outputPath;
+                    firstOutput = false;
+                }
+                std::ostringstream workerLogLine;
+                workerLogLine << actionDigest.hash() << '\t'
+                              << (action_in_cache ? "1" : "0") << '\t'
+                              << result.execution_metadata().worker() << '\t'
+                              << outputsJoined.str() << '\n';
+                const std::string workerLogRecord = workerLogLine.str();
+                const ssize_t workerLogWritten = write(
+                    workerLogFd, workerLogRecord.data(),
+                    workerLogRecord.size());
+                (void)workerLogWritten;
+                flock(workerLogFd, LOCK_UN);
+            }
+            close(workerLogFd);
+        }
+    }
+'''
+src = src.replace(anchor, patch, 1)
+
+with open(path, "w") as f:
+    f.write(src)
+PYEOF
+    grep -q 'RECC_WORKER_LOG_FILE' "$exec_ctx" \
+      || die "failed to patch executioncontext.cpp for RECC_WORKER_LOG_FILE (upstream format changed -- check tools/rbe_build_tools.sh by hand)"
+  fi
+
   mkdir -p "$RECC_BUILD_DIR"
   # TOOLS=OFF + RECC=ON: this monorepo also has casd, workers, fuse, etc.
   # that this script has no use for (and fuse needs libfuse3-dev, which
