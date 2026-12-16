@@ -276,7 +276,7 @@ inline __device__ void DispatchInterNodeSend(EpDispatchCombineArgs<T>& args) {
         index_t destTokIdOffset = flagSlotId * warpSize;
 
         uint64_t warpOffset = 0;
-        if (laneId > 0) warpOffset = __popcll(mask << (warpSize - laneId));
+        if (laneId > 0) warpOffset = __popcll(mask & ((uint64_t{1} << laneId) - 1));
         index_t destTokId = destTokIdOffset + warpOffset;
 
         if (shouldSend) {
