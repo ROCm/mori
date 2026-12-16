@@ -35,8 +35,11 @@ Tests cover:
 """
 
 import os
-import pytest
 import time
+import traceback
+from queue import Empty
+
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -74,6 +77,13 @@ def xgmi_engine():
     yield engine
 
 
+def _register_initialized_tensor(engine, tensor):
+    # XGMI uses non-blocking HIP streams. Publishing a pointer does not order
+    # them after PyTorch's randint/zero-fill, which can overwrite a batch read.
+    torch.cuda.current_stream(tensor.device).synchronize()
+    return engine.register_torch_tensor(tensor)
+
+
 def _alloc_pair(engine, src_gpu, dst_gpu, num_elements):
     """Allocate a src tensor filled with random data and a zeroed dst tensor."""
     src = torch.randint(
@@ -88,8 +98,8 @@ def _alloc_pair(engine, src_gpu, dst_gpu, num_elements):
         dtype=torch.uint8,
         device=torch.device("cuda", dst_gpu),
     )
-    src_mem = engine.register_torch_tensor(src)
-    dst_mem = engine.register_torch_tensor(dst)
+    src_mem = _register_initialized_tensor(engine, src)
+    dst_mem = _register_initialized_tensor(engine, dst)
     return src, dst, src_mem, dst_mem
 
 
@@ -382,7 +392,7 @@ def _mp_discrete_worker(rank, world_size, master_port, result_queue):
                 dtype=torch.uint8,
                 device=torch.device("cuda", gpu_id),
             )
-            mem = engine.register_torch_tensor(tensor)
+            mem = _register_initialized_tensor(engine, tensor)
             mem_bytes = mem.pack()
 
             if rank == 0:
@@ -397,6 +407,9 @@ def _mp_discrete_worker(rank, world_size, master_port, result_queue):
             offsets = [i * stride for i in range(num_segments)]
             sizes = [seg_size] * num_segments
 
+            # Only rank 0 issues transfers; Wait() orders the write and read.
+            # Rank 1 keeps its IPC buffer alive at TorchDistContext's exit
+            # barrier, which rank 0 reaches even if an assertion fails.
             if rank == 0:
                 # batch_write: GPU 0 -> GPU 1
                 sess = engine.create_session(mem, remote_mem)
@@ -405,16 +418,13 @@ def _mp_discrete_worker(rank, world_size, master_port, result_queue):
                 status.Wait()
                 assert status.Succeeded(), f"MP batch_write: {status.Message()}"
 
-            dist.barrier()
-
-            if rank == 0:
                 # batch_read: read back from GPU 1 -> GPU 0
                 read_tensor = torch.zeros(
                     total,
                     dtype=torch.uint8,
                     device=torch.device("cuda", gpu_id),
                 )
-                read_mem = engine.register_torch_tensor(read_tensor)
+                read_mem = _register_initialized_tensor(engine, read_tensor)
                 sess2 = engine.create_session(read_mem, remote_mem)
                 uid2 = sess2.allocate_transfer_uid()
                 status2 = sess2.batch_read(offsets, offsets, sizes, uid2)
@@ -430,51 +440,76 @@ def _mp_discrete_worker(rank, world_size, master_port, result_queue):
                         read_cpu[off : off + seg_size],
                     ), f"MP read-back mismatch at segment {i}"
 
-            dist.barrier()
-            result_queue.put(("PASS", ""))
-
-    except Exception as e:
-        import traceback
-
-        result_queue.put(("FAIL", f"{e}\n{traceback.format_exc()}"))
+    except Exception:
+        result_queue.put((rank, "FAIL", traceback.format_exc()))
+    else:
+        # A failed __exit__ must not publish a second result for this rank.
+        result_queue.put((rank, "PASS", ""))
 
 
-def test_discrete_batch_multiprocess():
-    """Two-process XGMI test: process 0 (GPU 0) and process 1 (GPU 1) each
-    create their own IOEngine and exchange MemoryDesc via torch.distributed.
-    Initiator does batch_write then batch_read with discrete offsets."""
-    if torch.cuda.device_count() < 2:
-        pytest.skip("requires at least 2 GPUs")
-
+def _run_mp_workers(worker, timeout):
+    world_size = 2
     master_port = get_free_port()
     ctx = mp.get_context("spawn")
     result_queue = ctx.Queue()
-
     processes = []
-    for rank in range(2):
-        p = ctx.Process(
-            target=_mp_discrete_worker, args=(rank, 2, master_port, result_queue)
-        )
-        p.start()
-        processes.append(p)
-
-    for p in processes:
-        p.join(timeout=120)
-        if p.is_alive():
-            p.terminate()
-            p.join()
-            pytest.fail(
-                f"Multi-process test timed out: worker {p.pid} did not finish within 120s"
+    results = {}
+    try:
+        for rank in range(world_size):
+            p = ctx.Process(
+                target=worker, args=(rank, world_size, master_port, result_queue)
             )
-        assert p.exitcode == 0, f"Worker process {p.pid} exited with code {p.exitcode}"
+            p.start()
+            processes.append(p)
 
-    world_size = 2
-    results = []
-    for _ in range(world_size):
-        results.append(result_queue.get(timeout=10))
+        # Drain before joining: a long traceback can fill the queue's pipe and
+        # prevent a worker from exiting until the parent reads it.
+        deadline = time.monotonic() + timeout
+        while len(results) < world_size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                missing = sorted(set(range(world_size)) - results.keys())
+                pytest.fail(f"No result from ranks {missing} within {timeout}s")
+            try:
+                rank, status, msg = result_queue.get(timeout=min(1, remaining))
+            except Empty:
+                # A native crash cannot send a traceback. Report it promptly.
+                for rank, p in enumerate(processes):
+                    if p.exitcode not in (None, 0):
+                        pytest.fail(f"rank {rank} exited with code {p.exitcode}")
+                continue
+            assert rank not in results, f"duplicate result from rank {rank}"
+            results[rank] = (status, msg)
 
-    for status, msg in results:
-        assert status == "PASS", f"Multi-process test failed: {msg}"
+        for rank, p in enumerate(processes):
+            p.join(timeout=max(0, deadline - time.monotonic()))
+            if p.is_alive():
+                pytest.fail(f"rank {rank} did not exit within {timeout}s")
+            assert p.exitcode == 0, f"rank {rank} exited with code {p.exitcode}"
+    finally:
+        for p in processes:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join()
+        result_queue.close()
+
+    errors = [
+        f"rank {rank}:\n{msg}"
+        for rank, (status, msg) in sorted(results.items())
+        if status != "PASS"
+    ]
+    assert not errors, "\n".join(errors)
+    for _, msg in results.values():
+        if msg:
+            print(msg)
+
+
+def test_discrete_batch_multiprocess():
+    """Round-trip discrete offsets across two processes on GPUs 0 and 1."""
+    _run_mp_workers(_mp_discrete_worker, timeout=120)
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +583,7 @@ def _mp_perf_worker(rank, world_size, master_port, result_queue):
                         dtype=torch.uint8,
                         device=torch.device("cuda", gpu_id),
                     )
-                    mem = engine.register_torch_tensor(tensor)
+                    mem = _register_initialized_tensor(engine, tensor)
                     mem_bytes = mem.pack()
 
                     if rank == 0:
@@ -588,15 +623,10 @@ def _mp_perf_worker(rank, world_size, master_port, result_queue):
                     dist.barrier()
                     engine.deregister_memory(mem)
 
-            if rank == 0:
-                result_queue.put(("PASS", "\n".join(perf_lines)))
-            else:
-                result_queue.put(("PASS", ""))
-
-    except Exception as e:
-        import traceback
-
-        result_queue.put(("FAIL", f"{e}\n{traceback.format_exc()}"))
+    except Exception:
+        result_queue.put((rank, "FAIL", traceback.format_exc()))
+    else:
+        result_queue.put((rank, "PASS", "\n".join(perf_lines) if rank == 0 else ""))
 
 
 @pytest.mark.skipif(
@@ -606,37 +636,4 @@ def _mp_perf_worker(rank, world_size, master_port, result_queue):
 def test_discrete_batch_multiprocess_performance():
     """Multi-process XGMI performance benchmark for discrete buffer
     batch_write and batch_read."""
-    if torch.cuda.device_count() < 2:
-        pytest.skip("requires at least 2 GPUs")
-
-    master_port = get_free_port()
-    ctx = mp.get_context("spawn")
-    result_queue = ctx.Queue()
-
-    processes = []
-    for rank in range(2):
-        p = ctx.Process(
-            target=_mp_perf_worker, args=(rank, 2, master_port, result_queue)
-        )
-        p.start()
-        processes.append(p)
-
-    for p in processes:
-        p.join(timeout=300)
-        if p.is_alive():
-            p.terminate()
-            p.join()
-            pytest.fail(
-                f"Multi-process perf test timed out: worker {p.pid} did not finish within 300s"
-            )
-        assert p.exitcode == 0, f"Worker process {p.pid} exited with code {p.exitcode}"
-
-    world_size = 2
-    results = []
-    for _ in range(world_size):
-        results.append(result_queue.get(timeout=10))
-
-    for status, msg in results:
-        assert status == "PASS", f"Multi-process perf test failed: {msg}"
-        if msg:
-            print(msg)
+    _run_mp_workers(_mp_perf_worker, timeout=300)

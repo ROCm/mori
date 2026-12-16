@@ -29,7 +29,8 @@ Protocol parity with ``aiter/csrc/include/custom_all_reduce.cuh``:
 
 * per-(block, peer) signal slots and a **monotonic** ``_flag[block]`` that is
   never reset, which is what makes CUDA-graph replay safe (``start_sync``
-  :160-201, ``end_sync`` :204-240);
+  :160-201, ``end_sync`` :204-240); the wait compares it as a signed
+  difference, where aiter's is unsigned, so the flag's wrap at 2^32 is harmless;
 * the signal store is uncached (SC0|SC1, i.e. system-visible) and the spin load
   bypasses L2 (SC1) -- aiter uses ``__MEMORY_SCOPE_SYSTEM`` / ``_DEVICE`` for the
   same reason;
@@ -89,10 +90,13 @@ from .layout import MAX_WORLD
 
 
 def _spin_until(rsrc, flag):
-    """Block until the u32 at ``rsrc`` reaches ``flag`` (unsigned compare).
+    """Block until the u32 at ``rsrc`` has reached ``flag``.
 
-    Unsigned so a wrapped counter still terminates; ``>=`` so an increment can
-    never be missed, matching aiter's ``while (load < flag);``.
+    Compared as ``(int32)(cur - flag) < 0``, so it holds across the flag's wrap
+    at 2^32: aiter's plain unsigned ``while (load < flag);`` passes at once on
+    the call whose ``flag`` wraps to 0 while ``cur`` still holds the previous
+    epoch near 2^32. ``>=`` rather than ``==`` so an increment can never be
+    missed.
     """
     i32 = i32_type()
     first = signal_load_u32(rsrc)
@@ -102,7 +106,7 @@ def _spin_until(rsrc, flag):
     body = ir.Block.create_at_start(loop.after, [i32])
     with ir.InsertionPoint(cond):
         cur = fx.Int32(cond.arguments[0])
-        should_wait = fx.Uint32(cur) < fx.Uint32(flag)
+        should_wait = (cur - fx.Int32(flag)) < fx.Int32(0)
         scf.ConditionOp(should_wait.ir_value(), [cond.arguments[0]])
     with ir.InsertionPoint(body):
         nxt = signal_load_u32(rsrc)

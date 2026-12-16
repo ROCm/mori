@@ -87,6 +87,10 @@ def _device_keys():
     return (f"{key}/{cu}cu", key) if cu else (key,)
 
 
+def split_card():
+    return "gfx1250/96cu" in _device_keys()
+
+
 def _first_bucket(table, devs, *shape):
     for dev in devs:
         found = _bucket_key(table.get(dev, {}), *shape)
@@ -900,11 +904,23 @@ def resolve_schedule(
     selection never depend on the declared token capacity; that includes the
     combine load-first choice, which comes from each bucket's rule
     (combine_load_first). AsyncLL is one entry: it compiles a single geometry,
-    and its specs derive every pass's grid themselves.
+    and its specs derive every pass's grid themselves. So is v2_sdma, as family
+    "v2_sdma".
     """
     if getattr(cfg, "async_ll", False):
         spec = KernelConfig("asyncll", cfg.dispatch_block_num, cfg.warp_num_per_block)
         return (ScheduleEntry(None, spec, spec),)
+    if getattr(cfg, "v2_sdma", False):
+        # One geometry; the pair receive buckets its grid by token count itself.
+        return (
+            ScheduleEntry(
+                None,
+                KernelConfig("v2_sdma", cfg.dispatch_block_num, cfg.warp_num_per_block),
+                KernelConfig(
+                    "v2_sdma", cfg.combine_block_num, cfg.combine_warp_num_per_block
+                ),
+            ),
+        )
     if not cfg.is_internode:
         rows = cfg.schedule or (
             (

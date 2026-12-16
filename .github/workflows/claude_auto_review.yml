@@ -1,0 +1,360 @@
+name: Claude Auto Review
+
+on:
+  # Triggered by claude_trigger.yml via repository_dispatch.
+  # Expected client_payload schema:
+  #   pull_number: number
+  repository_dispatch:
+    types: [claude-review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'PR number to review'
+        required: true
+        type: number
+      code_review_effort:
+        description: 'Effort of the /code-review pass: low, medium, high, xhigh, max, or off. Empty: the repository setting.'
+        required: false
+        type: string
+        default: ''
+
+# Two reviews of one PR running at once would both post the same findings.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.client_payload.pull_number || inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  claude-review:
+    # The LLM gateway behind ANTHROPIC_BASE_URL resolves only on the internal
+    # network, so GitHub-hosted runners cannot reach it. claude-runner is a
+    # CPU-only self-hosted runner registered on this repository.
+    runs-on: [self-hosted, claude-runner]
+    # The review posts with this job's GITHUB_TOKEN (see github_token below), so
+    # no id-token permission: nothing here exchanges an OIDC token.
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # Without git, actions/checkout falls back to a tarball with no .git; the
+      # setup-bun step inside claude-code-action extracts with unzip; the review
+      # itself runs gh and jq. Name what is missing instead of failing later.
+      # The same step names an unset secret and an unreachable gateway: either
+      # one otherwise shows up minutes later as an opaque API error in the review.
+      - name: Check runner tools, secrets and gateway
+        env:
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          LLM_GATEWAY_KEY: ${{ secrets.LLM_GATEWAY_KEY }}
+          USER_NTID: ${{ secrets.USER_NTID }}
+        run: |
+          missing=""
+          for t in git gh jq curl unzip; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          if [ -n "$missing" ]; then
+            echo "::error::runner $RUNNER_NAME is missing:$missing"
+            exit 1
+          fi
+          unset_secrets=""
+          for s in ANTHROPIC_BASE_URL LLM_GATEWAY_KEY USER_NTID; do [ -n "${!s}" ] || unset_secrets="$unset_secrets $s"; done
+          if [ -n "$unset_secrets" ]; then
+            echo "::error::repository secrets not set:$unset_secrets"
+            exit 1
+          fi
+          # Any HTTP status means the gateway answered; only a connection
+          # failure (DNS, routing, TLS) fails here.
+          if ! curl -sS -o /dev/null --max-time 20 "$ANTHROPIC_BASE_URL"; then
+            echo "::error::runner $RUNNER_NAME cannot reach the LLM gateway (ANTHROPIC_BASE_URL)"
+            exit 1
+          fi
+
+      # refs/pull/<number>/head is a GitHub-managed ref that always exists in the base
+      # repo for every PR, including those from forks. Using the branch name would fail
+      # for fork PRs since the branch lives in the fork, not here.
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.client_payload.pull_number || inputs.pr_number }}/head
+
+      # Take .claude/ (the review skills) from the commit this workflow runs
+      # from, never from the PR: the PR branch may predate the skills, and a PR
+      # must not be able to rewrite the instructions it is reviewed with. Under
+      # repository_dispatch that commit is the default branch's head; under a
+      # workflow_dispatch from another ref it is that ref, which is how a change
+      # to the skills is tried before it merges.
+      - name: Take .claude config from the workflow's commit
+        run: |
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git restore --source=FETCH_HEAD --worktree -- .claude
+          find .claude -type f | sort
+
+      # claude-code-action auto-configures the GitHub inline comment MCP server only
+      # when triggered by pull_request or pull_request_target events, where it can
+      # infer the PR number from the event context. When triggered by repository_dispatch
+      # or workflow_dispatch, there is no PR event context, so the action cannot set up
+      # the MCP server automatically. We create the config manually, passing the PR number
+      # from the dispatch payload so the inline comment tool knows which PR to annotate.
+      #
+      # CLASSIFY_INLINE_COMMENTS=false makes the server post each comment when it is
+      # called. Otherwise it buffers comments for the action's post step, which reads the
+      # PR number from the pull_request or issue event and so, under repository_dispatch,
+      # drops every buffered comment with only a warning. The `v1` in the server path is
+      # the ref of `anthropics/claude-code-action@v1` below.
+      - name: Create MCP config
+        id: mcp
+        run: |
+          server="$(dirname "$RUNNER_WORKSPACE")/_actions/anthropics/claude-code-action/v1/src/mcp/github-inline-comment-server.ts"
+          if [ ! -f "$server" ]; then
+            echo "::error::inline comment MCP server not found at $server"
+            exit 1
+          fi
+          config="$RUNNER_TEMP/mcp-config.json"
+          cat > "$config" << EOF
+          {
+            "mcpServers": {
+              "github_inline_comment": {
+                "command": "bun",
+                "args": ["run", "$server"],
+                "env": {
+                  "REPO_OWNER": "${{ github.repository_owner }}",
+                  "REPO_NAME": "${{ github.event.repository.name }}",
+                  "PR_NUMBER": "${{ github.event.client_payload.pull_number || inputs.pr_number }}",
+                  "GITHUB_API_URL": "${{ github.api_url }}",
+                  "CLASSIFY_INLINE_COMMENTS": "false"
+                }
+              }
+            }
+          }
+          EOF
+          echo "file=$config" >> "$GITHUB_OUTPUT"
+
+      # The review is two passes in one session: /review-mori-pr, this repository's
+      # skill, which knows MORI's contracts and conventions, and /code-review, the
+      # general correctness review bundled with Claude Code. The effort of
+      # /code-review comes from the repository variable CLAUDE_CODE_REVIEW_EFFORT
+      # (low, medium, high, xhigh or max; high when unset), and `off` drops the
+      # pass. Like CLAUDE_AUTO_REVIEW it is a variable, so the gateway quota a
+      # review spends can be changed without a commit. `Task` in --allowedTools is
+      # for the reviewer subagents /code-review starts.
+      - name: Review Pull Request
+        id: claude-code
+        # Two review passes; /code-review at high effort runs reviewer subagents.
+        timeout-minutes: 60
+        uses: anthropics/claude-code-action@v1
+        env:
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          ANTHROPIC_CUSTOM_HEADERS: |
+            Ocp-Apim-Subscription-Key: ${{ secrets.LLM_GATEWAY_KEY }}
+            user: ${{ secrets.USER_NTID }}
+          ANTHROPIC_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "Claude-Opus-5.5"
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "Claude-Sonnet-4.6"
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: "Claude-Haiku-4.5"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          anthropic_api_key: "sk-ant-dummy-gateway-key"
+          # Post with this job's token, so the comments come from
+          # github-actions[bot]. Without this input the action exchanges an OIDC
+          # token for a claude[bot] token, which needs the Claude GitHub App
+          # installed on the repository; it is not. To move to claude[bot] once
+          # it is: remove this input and add `id-token: write` above. Earlier
+          # threads stay findable, since the review looks for both logins.
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          # When triggered via repository_dispatch, the actor is github-actions[bot],
+          # not a human. Without this, claude-code-action rejects the run.
+          allowed_bots: "github-actions[bot]"
+          classify_inline_comments: "false"
+          show_full_output: true
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.client_payload.pull_number || inputs.pr_number }}
+
+            Note: The PR branch is already checked out in the current working directory.
+
+            ## Step 1 — Check for previous Claude review comments
+            Run this command to determine whether previous Claude inline comments exist on this PR:
+            ```
+            gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.client_payload.pull_number || inputs.pr_number }}/comments" | jq -s 'add // [] | [.[] | select((.user.login == "github-actions[bot]" or .user.login == "claude[bot]") and .in_reply_to_id == null)] | length'
+            ```
+
+            ## Step 2 — Fresh Review, two passes
+            Do NOT post anything to GitHub in this step.
+
+            **2a. MORI review.** Run the /review-mori-pr skill with only the PR number as
+            the argument (e.g. /review-mori-pr 640). It reviews the diff against MORI's
+            contracts and conventions.
+
+            **2b. General code review.** Effort level: `${{ inputs.code_review_effort || vars.CLAUDE_CODE_REVIEW_EFFORT || 'high' }}`.
+            If the level is `off`, skip 2b. Otherwise run the bundled /code-review skill
+            through the Skill tool, with the level and the PR number as its arguments
+            (e.g. skill `code-review`, arguments `high 640`). Do not pass `--comment` or
+            `--fix`: the skill only reports its findings back to you. Wait for its report.
+
+            **2c. One list, a level on every finding.** Merge the findings of 2a and 2b into one list:
+            - A defect both passes report is one finding. Keep the more specific wording.
+            - Keep a 2b finding only when it can be anchored to a line of this PR's diff:
+              a line the PR adds or changes or, for a bug the PR did not introduce, the
+              changed line nearest to it in the same function. Drop a 2b finding that has
+              no such line.
+            - Do not drop a 2b finding because 2a did not report it, or because it would
+              not pass /review-mori-pr's practicality rule: 2b is the wider net.
+            - Give every finding exactly one level:
+              - `important`: a bug that should be fixed before merging, because this PR
+                adds it or makes it worse. A rare trigger does not lower the level if
+                someone can hit it. A bug in unchanged code that the PR re-exposes is
+                `important` too.
+              - `nit`: a minor issue, worth fixing but not blocking: a convention or
+                documentation point, a missing corner-case test, a bug that harms nobody.
+              - `pre-existing`: a real bug that was already in the code and that this PR
+                did not introduce.
+              A 2b finding keeps the level /code-review gave it (its `pre_existing` is
+              `pre-existing` here). /review-mori-pr gives no levels, so level each 2a
+              finding by these definitions; the exception is a UMBP mechanism finding,
+              which states its own level: keep it. A finding merged from both takes the
+              higher level; `important` is the highest, then `pre-existing`, then `nit`.
+            - When /code-review reports a finding as plausible or unverified, say so in
+              the first sentence after the level line.
+
+            ## Step 3 — Post Results
+
+            **Every new inline comment starts with its level.** The first line is one of
+            these three, copied character for character, then an empty line, then the
+            finding. The line tells a reader who does not know the levels what the level
+            means, and the workflow counts the findings by level from it:
+            - `**Level: important** (should be fixed before merging: this change adds the problem or makes it worse)`
+            - `**Level: nit** (worth fixing, but not blocking)`
+            - `**Level: pre-existing** (a real bug that this PR did not introduce)`
+
+            **If Step 1 returned 0 (no previous Claude comments — initial review):**
+            Post all findings of the merged list directly:
+            - Use `mcp__github_inline_comment__create_inline_comment` to post each finding
+              inline on the relevant diff lines.
+
+            **If Step 1 returned > 0 (previous Claude comments exist — re-review):**
+            Run the /update-pr-review skill with only the PR number as the argument
+            (e.g. /update-pr-review 640), passing the merged list from Step 2c as context.
+            This skill handles thread-aware updates (resolved replies, follow-up replies) and
+            returns only genuinely new findings. Then use
+            `mcp__github_inline_comment__create_inline_comment` to post those new findings only.
+            Do NOT post inline comments for findings already handled as thread updates.
+
+            **Always (both cases):**
+            - Do NOT post a top-level comment (no `gh pr comment`). The workflow posts
+              one itself, from the triage in Step 4.
+            - Do NOT post intermediate analysis steps or thinking-out-loud to the PR.
+            - NEVER post the same issue twice as a new inline comment.
+
+            ## Step 4 — Triage for the human reviewer
+            Read `.claude/skills/review-mori-pr/TRIAGE.md` and return the triage it
+            describes as your final structured output. It covers the PR as it stands
+            now, on a re-review too, and counts every inline finding that is still open.
+          claude_args: |
+            --allowedTools "Skill,Task,mcp__github_inline_comment__create_inline_comment,Bash(gh *),Bash(git *),Bash(jq *),Bash(head *),Bash(grep *),Read,Grep,Glob" --mcp-config ${{ steps.mcp.outputs.file }}
+            --json-schema '{"type":"object","properties":{"verdict":{"type":"string"},"what_it_does":{"type":"string"},"areas":{"type":"string"},"effort":{"type":"string","enum":["low","medium","high"]},"effort_reason":{"type":"string"},"risks":{"type":"array","items":{"type":"string"}},"look_first":{"type":"array","items":{"type":"string"}},"not_checked":{"type":"array","items":{"type":"string"}}},"required":["verdict","what_it_does","areas","effort","effort_reason","risks","look_first","not_checked"],"additionalProperties":false}'
+          settings: |
+            {
+              "hasCompletedOnboarding": true
+            }
+
+      - name: Upload Claude Execution Log
+        if: always() && steps.claude-code.outputs.execution_file != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-execution-log
+          path: ${{ steps.claude-code.outputs.execution_file }}
+
+      # One comment per PR, rewritten on every review, that tells a human how much
+      # of their own review the PR needs. The text fields come from the model's
+      # structured output (rules: .claude/skills/review-mori-pr/TRIAGE.md); the
+      # size, the finding counts and the label are worked out here, so they do
+      # not depend on the model. The output is passed through the environment
+      # and only ever read by jq: it is model text about an untrusted PR.
+      - name: Post triage comment and effort label
+        if: always() && steps.claude-code.outputs.structured_output != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIAGE: ${{ steps.claude-code.outputs.structured_output }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.client_payload.pull_number || inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          marker='<!-- claude-review-triage -->'
+          effort="$(jq -r '.effort // empty' <<<"$TRIAGE")"
+          case "$effort" in
+            low|medium|high) ;;
+            *) echo "::warning::no usable triage in the review output; nothing posted"; exit 0 ;;
+          esac
+
+          pr_json="$(gh api "repos/$REPO/pulls/$PR")"
+          # Review threads this bot opened, by resolved state. GraphQL reports a
+          # bot's login without the "[bot]" suffix.
+          threads="$(gh api graphql -f owner="${REPO%/*}" -f name="${REPO#*/}" -F number="$PR" -f query='
+            query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { author { login } body } } } }
+              } }
+            }' | jq -c '
+              # The level is the first line of a finding (see Step 3 of the prompt).
+              # Threads from before the levels have none.
+              def level: (.comments.nodes[0].body // "")
+                | if   startswith("**Level: important**")    then "important"
+                  elif startswith("**Level: pre-existing**") then "pre-existing"
+                  elif startswith("**Level: nit**")          then "nit"
+                  else "no level" end;
+              [.data.repository.pullRequest.reviewThreads.nodes[]
+               | select((.comments.nodes[0].author.login // "") | test("^(github-actions|claude)(\\[bot\\])?$"))]
+              | (map(select(.isResolved | not))) as $open
+              | {open: ($open | length), resolved: (map(select(.isResolved)) | length),
+                 by_level: ([ "important", "pre-existing", "nit", "no level" ]
+                            | map(. as $l | {level: $l, n: ($open | map(select(level == $l)) | length)})
+                            | map(select(.n > 0)) | map("\(.n) \(.level)") | join(", "))}')"
+
+          body="$(jq -rn --arg marker "$marker" --argjson t "$TRIAGE" --argjson pr "$pr_json" --argjson th "$threads" '
+            def bullets: if length == 0 then "- none" else map("- " + (gsub("[\r\n]+"; " "))) | join("\n") end;
+            def oneline: gsub("[\r\n]+"; " ");
+            # The effort level is the headline: it is what a reviewer scanning
+            # the PR has to see first.
+            ({low: "🟢", medium: "🟡", high: "🔴"}[$t.effort]) as $mark
+            | [ $marker,
+                "## \($mark) Human review effort: \($t.effort | ascii_upcase)",
+                "**Why:** \($t.effort_reason | oneline)",
+                "",
+                "**Claude review:** \($t.verdict | oneline)",
+                "**What it does:** \($t.what_it_does | oneline)",
+                "**Size:** +\($pr.additions) / -\($pr.deletions) lines, \($pr.changed_files) files (\($t.areas | oneline))",
+                "",
+                "**Risk:**", ($t.risks | bullets),
+                "",
+                "**Look here first:**", ($t.look_first | bullets),
+                "",
+                "**Claude findings:** \($th.open) open\(if $th.by_level != "" then " (" + $th.by_level + ")" else "" end), \($th.resolved) resolved (inline threads)",
+                "<sub>important: should be fixed before merging, this change adds the problem or makes it worse. nit: worth fixing, but not blocking. pre-existing: a real bug that this PR did not introduce.</sub>",
+                "",
+                "**Not checked:**", ($t.not_checked | bullets),
+                "",
+                "<sub>A triage aid, not an approval: Claude read the code and did not build or run it. Reviewed at \($pr.head.sha[0:9]); comment `/claude-review` for a re-review.</sub>"
+              ] | join("\n")')"
+
+          existing="$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            | jq -s --arg marker "$marker" 'add // [] | map(select((.body // "") | startswith($marker))) | first | .id // empty')"
+          if [ -n "$existing" ]; then
+            jq -n --arg body "$body" '{body: $body}' | gh api -X PATCH "repos/$REPO/issues/comments/$existing" --input - >/dev/null
+            echo "updated triage comment $existing"
+          else
+            jq -n --arg body "$body" '{body: $body}' | gh api -X POST "repos/$REPO/issues/$PR/comments" --input - >/dev/null
+            echo "posted triage comment"
+          fi
+
+          # Exactly one review-effort-* label. A label that does not exist in the
+          # repository makes the POST fail; say which one instead of failing the job.
+          for l in low medium high; do
+            [ "$l" = "$effort" ] || gh api -X DELETE "repos/$REPO/issues/$PR/labels/review-effort-$l" >/dev/null 2>&1 || true
+          done
+          jq -n --arg l "review-effort-$effort" '{labels: [$l]}' \
+            | gh api -X POST "repos/$REPO/issues/$PR/labels" --input - >/dev/null \
+            || echo "::warning::could not add label review-effort-$effort (create it in the repository's labels)"
+
+      - name: Remove claude-review label
+        if: always() && github.event.client_payload.pull_number
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method DELETE \
+            "/repos/${{ github.repository }}/issues/${{ github.event.client_payload.pull_number }}/labels/claude-review" \
+            || true

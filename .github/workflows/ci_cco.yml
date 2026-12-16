@@ -29,24 +29,47 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Single node, so it shares ci.yml's intranode runner. MI355X-AINIC
-          # keeps the two internode jobs, which need that pair, and cco-v2-test.
+          # Single node and no NIC-to-NIC traffic, so it runs on whichever
+          # MI355X-1N host is free: PIT-G17 (ci.yml's intranode runner) or
+          # mi355-gpu-49 (MI355X-AINIC, between its internode jobs).
           - platform: MI355X_AINIC
-            runner: [self-hosted, MI355X-AINIC-PIT-G17]
+            runner: [self-hosted, MI355X-1N]
             rdma_devices: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
             rdma_sl: 3
             rdma_tc: 104
     env:
-      CT: docker
       MORI_RDMA_DEVICES: ${{ matrix.rdma_devices }}
       MORI_RDMA_SL: ${{ matrix.rdma_sl }}
       MORI_RDMA_TC: ${{ matrix.rdma_tc }}
-      # Pinned for the same reason as ci.yml's intranode-test socket_ifname: on
-      # this host auto-detection picks eno1, which does not accept local TCP.
-      MORI_SOCKET_IFNAME: eno0
-      NCCL_SOCKET_IFNAME: eno0
     timeout-minutes: 60
     steps:
+      # MI355X-1N is on two hosts, so a job learns its host only here. A value
+      # written to $GITHUB_ENV overrides the env above in the steps that follow.
+      - &mi355x-1n-host
+        name: Host settings
+        run: |
+          case "$RUNNER_NAME" in
+            pit2-p03-g17)
+              echo CT=docker >> "$GITHUB_ENV"
+              # Auto-detection picks eno1, which does not accept local TCP, so a
+              # job that pins no interface gets eno0.
+              if [ -z "$MORI_SOCKET_IFNAME" ]; then
+                printf 'MORI_SOCKET_IFNAME=eno0\nNCCL_SOCKET_IFNAME=eno0\n' >> "$GITHUB_ENV"
+              fi
+              echo CI_GDA_DEVICE=rdma0 >> "$GITHUB_ENV"
+              ;;
+            mi355-gpu-49)
+              # Rootless podman, and interface auto-detection works. Its NICs are
+              # ionic_*, so MORI_RDMA_DEVICES matches none and cco runs without a
+              # NIC, as in cco-v2-test; HSA_USE_SVM=0 for the reason given there.
+              printf 'CT=podman\nHSA_USE_SVM=0\nCI_GDA_DEVICE=ionic_0\n' >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "::error::no host settings for runner $RUNNER_NAME"
+              exit 1
+              ;;
+          esac
+
       - &cco-fix-perms
         name: Fix workspace permissions
         run: |
@@ -131,15 +154,17 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             timeout 120 python -m pytest -v \
               tests/python/ops/dispatch_combine_v2/test_internode_regions.py \
-              tests/python/ops/dispatch_combine_v2/test_active_qp_config.py"
+              tests/python/ops/dispatch_combine_v2/test_active_qp_config.py \
+              tests/python/ops/dispatch_combine_v2/test_ep_plans_lsa.py"
 
       - name: Check arch detection, tuning tables and AsyncLL options
         if: contains(fromJSON(inputs.groups), 'epv2')
         run: |
           # No GPU needed: arch-string matching, the ASIC-revision table keys and their
           # CU fit, the per-target macro guard, the FlyDSL schedules' bounds, the AsyncLL
-          # defaults per arch, the peak / capped tuning profiles, and the combine quant
-          # type names. The tables load from the installed package, so a build that
+          # defaults per arch, the v2_sdma config and launch selection, the
+          # peak / capped tuning profiles, and the combine quant type names. The
+          # tables load from the installed package, so a build that
           # ships no tables, or a table that fails to parse, fails here.
           $CT exec $CONTAINER bash -c "\
             cd $GITHUB_WORKSPACE && \
@@ -148,6 +173,7 @@ jobs:
               tests/python/ops/dispatch_combine_v2/test_v2_tuning_tables.py \
               tests/python/ops/dispatch_combine_v2/test_tuning_configs.py \
               tests/python/ops/dispatch_combine_v2/test_asyncll_options.py \
+              tests/python/ops/dispatch_combine_v2/test_v2_sdma_options.py \
               tests/python/ops/dispatch_combine_v2/test_tuning_profile.py \
               tests/python/ops/dispatch_combine_v2/test_quant_types.py"
 
@@ -159,6 +185,14 @@ jobs:
           # multiprocess) can't form FULL connections there. Not yet tried on PIT-G17.
           $CT exec -e MORI_CCO_SKIP_GDA_FULL=1 $CONTAINER bash $GITHUB_WORKSPACE/tools/run_cco_tests.sh $GITHUB_WORKSPACE/build 4 2>&1
 
+      - name: Run CCO per-allocation cacheability stress test with CCO_UNCACHED_WINDOW=0
+        if: contains(fromJSON(inputs.groups), 'cco')
+        run: |
+          # Exercise CCO_MEM_UNCACHED as the non-default allocation type.
+          $CT exec -e CCO_UNCACHED_WINDOW=0 $CONTAINER bash -c "\
+            cd $GITHUB_WORKSPACE/build && \
+            timeout -k 10 120 ./tests/cpp/cco/test_mem_alloc_ex_stress 4"
+
       - name: Run CCO SDMA C++ tests (fork mode, 8 ranks)
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |
@@ -169,8 +203,26 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             for t in test_sdma_put test_sdma_get test_sdma_put_mt test_sdma_block test_sdma_edge \
                      test_sdma_signal test_sdma_warp_issue test_sdma_put2d \
-                     test_sdma_put2d_shapes test_sdma_wait_broadcast; do \
+                     test_sdma_put2d_shapes test_sdma_wait_broadcast test_sdma_kick \
+                     test_sdma_run_packets test_sdma_signal_order test_sdma_place; do \
               echo \"=== \$t ===\" && \
+              out=\$(timeout 240 ./build/tests/cpp/cco/\$t 8 2>&1) || { echo \"\$out\"; exit 1; }; \
+              echo \"\$out\"; \
+              case \"\$out\" in *SKIP*) echo \"\$t SKIPped: SDMA is not active\"; exit 1;; esac; \
+            done"
+
+      - name: Run CCO SDMA C++ tests across a 2^32 ring-pointer multiple (8 ranks)
+        if: contains(fromJSON(inputs.groups), 'cco')
+        run: |
+          # Every queue starts 512 B short of 2^32 (anvil.cpp, MORI_SDMA_TEST_START), so each
+          # test's packets cross a 2^32 multiple of the ring pointer. Getting a queue there takes
+          # ~1.5 s, so only these six run (~5 min): run_packets calls every post path once and
+          # the others post in bulk. put_mt alone would take ~4.5 min (184 queues in one process).
+          $CT exec -e MORI_ENABLE_SDMA=1 -e MORI_SDMA_TEST_START=4294966784 $CONTAINER bash -c "\
+            cd $GITHUB_WORKSPACE && \
+            for t in test_sdma_put test_sdma_warp_issue test_sdma_signal test_sdma_put2d \
+                     test_sdma_wait_broadcast test_sdma_run_packets; do \
+              echo \"=== \$t (2^32 - 512) ===\" && \
               out=\$(timeout 240 ./build/tests/cpp/cco/\$t 8 2>&1) || { echo \"\$out\"; exit 1; }; \
               echo \"\$out\"; \
               case \"\$out\" in *SKIP*) echo \"\$t SKIPped: SDMA is not active\"; exit 1;; esac; \
@@ -273,13 +325,15 @@ jobs:
             cd /tmp && \
             timeout 600 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_sdma_allgather_op.py"
 
-      - name: Run CCO FlyDSL buffer cache-policy check
+      - name: Run CCO FlyDSL buffer cache-policy and pinned-launch checks
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |
           # A wrong cache policy still runs, so check the bits in the emitted ISA.
           $CT exec $CONTAINER bash -c "\
             cd /tmp && \
-            timeout 600 python -m pytest -v $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_buffer.py"
+            timeout 600 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_buffer.py \
+              $GITHUB_WORKSPACE/tests/python/cco/test_flydsl_launch.py"
 
       - name: Validate CCO ROCm runtime import order
         if: contains(fromJSON(inputs.groups), 'cco')
@@ -297,9 +351,19 @@ jobs:
             cd $GITHUB_WORKSPACE && \
             timeout 300 pytest -v tests/python/cco/test_cco_bitcode.py"
 
-      - name: Run CCO Triton bindings, LSA, and SDMA tests
+      - name: Run CCO alloc_mem cached tests
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |
+          $CT exec $CONTAINER bash -c "\
+            cd $GITHUB_WORKSPACE && \
+            timeout 120 pytest -v tests/python/cco/test_alloc_mem_cached.py"
+
+      - name: Run CCO Triton bindings, fusion hooks, LSA, and SDMA tests
+        if: contains(fromJSON(inputs.groups), 'cco')
+        run: |
+          # test_fusion_hooks.py checks the hooks' C++ signatures against the
+          # registry in ops.py and FUSION_ABI_VERSION, and runs the hooks on the
+          # GPU from Triton and FlyDSL against their Python mirrors.
           $CT exec \
             -e MORI_ENABLE_SDMA=1 \
             -e BUILD_CCO_SDMA=ON \
@@ -307,6 +371,7 @@ jobs:
               cd $GITHUB_WORKSPACE && \
               timeout 300 pytest -v \
                 tests/python/cco/test_triton_bindings.py \
+                tests/python/cco/test_fusion_hooks.py \
                 tests/python/cco/test_triton_lsa.py \
                 tests/python/cco/test_triton_sdma.py"
 
@@ -325,12 +390,12 @@ jobs:
         run: |
           # Runtime GDA-FULL tests and examples are gated above: on the MI355X-AINIC
           # runner the intranode AINIC path faults even when both ranks use one HCA.
-          # Still create the resources and compile/link every Triton GDA variant.
-          FIRST_RDMA_DEVICE="${MORI_RDMA_DEVICES%%,*}"
+          # Still create the resources and compile/link every Triton GDA variant,
+          # on a NIC the host has (Host settings).
           $CT exec \
-            -e MORI_CCO_TRITON_GDA_DEVICE=$FIRST_RDMA_DEVICE \
+            -e MORI_CCO_TRITON_GDA_DEVICE=$CI_GDA_DEVICE \
             -e MORI_CCO_TRITON_GDA_COMPILE_ONLY=1 \
-            -e MORI_RDMA_DEVICES=$FIRST_RDMA_DEVICE \
+            -e MORI_RDMA_DEVICES=$CI_GDA_DEVICE \
             -e MORI_DISABLE_TOPO=1 \
             -e MORI_DEVICE_NIC=ionic \
             -e BUILD_CCO_SDMA=ON \
@@ -460,7 +525,7 @@ jobs:
           # BACK_TO_BACK=0 because of this runner, not because of the combine. The
           # comment on cco-v2-test records why that job exists at all: "on
           # MI355X-AINIC-PIT-G17, test_asyncll's back_to_back check fails", and
-          # PIT-G17 is the runner this job uses. Everything else the script checks
+          # PIT-G17 is one of this job's two hosts. Everything else the script checks
           # still runs -- shapes, graph replays, two-op layers, call order, the
           # segmented receive layouts.
           #
@@ -522,7 +587,7 @@ jobs:
   cco-fused-test:
     name: CCO fused GEMM test (${{ matrix.platform }})
     # The fused GEMM + collective ops use SDMA over loopback only, so they need no
-    # NIC and leave MI355X-AINIC to the jobs that need its two nodes.
+    # NIC and run on whichever MI355X-1N host is free (see cco-unit-test).
     if: contains(fromJSON(inputs.groups), 'fused')
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -530,12 +595,11 @@ jobs:
       matrix:
         include:
           - platform: MI355X_AINIC
-            runner: [self-hosted, MI355X-AINIC-PIT-G17]
+            runner: [self-hosted, MI355X-1N]
             rdma_devices: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
             rdma_sl: 3
             rdma_tc: 104
     env:
-      CT: docker
       CONTAINER: mori_cco_fused_${{ github.run_id }}
       # 0 skips the ci_full cases (tests/python/cco/conftest.py).
       MORI_CI_FULL: ${{ (github.event_name != 'pull_request' || inputs.full) && '1' || '0' }}
@@ -556,6 +620,7 @@ jobs:
         ${{ github.workspace }}/tests/python/cco/test_gemm_ag_op.py
     timeout-minutes: 60
     steps:
+      - *mi355x-1n-host
       - *cco-fix-perms
       - *cco-checkout
       - *cco-build-image
@@ -662,6 +727,36 @@ jobs:
               $GITHUB_WORKSPACE/tests/python/cco/test_ag_gemm.py \
               $GITHUB_WORKSPACE/tests/python/cco/test_ag_gemm_op.py"
 
+      # After the GEMM+AR steps for the same reason as the two steps above:
+      # test_triton_fused.py settles and retries around slow-to-return SDMA
+      # queues (anvil.cpp); the gemm_ar tests do not.
+
+      - name: Run CCO fused ops' Triton GEMMs (8 ranks)
+        run: |
+          # From /tmp for the packaging reason above. test_triton_fused.py drives
+          # every op's benchmark with --gemm-impl triton: each fused output byte
+          # for byte the split one's (producers) or gemm-only's (consumers), the
+          # consumers back to back and without their gate. This image has no
+          # aiter, so the Triton GEMMs run the configs pinned from aiter's tables.
+          $CT exec -e MORI_ENABLE_SDMA=1 -e MORI_SOCKET_IFNAME=lo $CONTAINER bash -c "\
+            cd /tmp && \
+            timeout 1800 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_triton_fused.py"
+
+      # After the other 8-rank steps for the same reason: test_mega_moe_op.py
+      # settles and retries around slow-to-return SDMA queues (anvil.cpp).
+
+      - name: Run CCO MegaMoE op against a torch reference (8 ranks)
+        run: |
+          # From /tmp for the packaging reason above. test_mega_moe_op.py runs the
+          # public MegaMoeOp on 8 ranks: several token counts on one instance,
+          # graph replay, back-to-back calls with a late rank and uneven token
+          # counts, and the constructor's refusals with SDMA on and off.
+          $CT exec -e MORI_ENABLE_SDMA=1 -e MORI_SOCKET_IFNAME=lo $CONTAINER bash -c "\
+            cd /tmp && python -c 'import mori.ops.mega_moe as g; print(g.MegaMoeOp)' && \
+            timeout 1500 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_op.py"
+
       - *cco-cleanup
 
   cco-v2-test:
@@ -670,8 +765,7 @@ jobs:
     # passed in as part of the CCO unit test: on MI355X-AINIC-PIT-G17,
     # test_asyncll's back_to_back check fails. The other EPv2 steps run in
     # cco-unit-test.
-    # Off: MI355X-AINIC, this job's only runner, is down.
-    if: false && contains(fromJSON(inputs.groups), 'epv2')
+    if: contains(fromJSON(inputs.groups), 'epv2')
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -752,21 +846,20 @@ jobs:
         # internode job, which is the configuration those hosts are known to talk
         # over.
         include:
-          # Off: MI355X-AINIC is down; MI300X_MLX runs the job meanwhile. Its
-          # device names differ from the single-node job's rdma0-7 above.
-          # - platform: MI355X_AINIC
-          #   runner: [self-hosted, MI355X-AINIC]
-          #   node1_host: 10.2.80.20
-          #   node2_host: 10.2.80.10
-          #   node2_port: 22
-          #   node1_ifname: enp193s0f1np1
-          #   node2_ifname: enp193s0f1np1
-          #   rdma_devices: rocep105s0,rocep121s0,rocep137s0,rocep153s0,rocep233s0,rocep249s0,rocep25s0,rocep9s0
-          #   rdma_sl: 3
-          #   rdma_tc: 104
-          #   hsa_use_svm: 0  # the amdgpu-dkms workaround, see cco-v2-test
-          #   ct: podman
-          #   gpu_archs: gfx950 gfx1250
+          # Its device names differ from the single-node job's rdma0-7 above.
+          - platform: MI355X_AINIC
+            runner: [self-hosted, MI355X-AINIC]
+            node1_host: 10.2.228.18
+            node2_host: 10.2.228.19
+            node2_port: 22
+            node1_ifname: enp193s0f1np1
+            node2_ifname: enp193s0f1np1
+            rdma_devices: ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
+            rdma_sl: 3
+            rdma_tc: 104
+            hsa_use_svm: 0  # the amdgpu-dkms workaround, see cco-v2-test
+            ct: podman
+            gpu_archs: gfx950 gfx1250
           # ci.yml's internode-test-mi300x pair: InfiniBand, so no rdma_sl/rdma_tc,
           # and mlx5_8 is the TCP rendezvous port, not a rail.
           - platform: MI300X_MLX

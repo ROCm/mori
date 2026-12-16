@@ -162,7 +162,7 @@ struct MasterServerConfig {
 // PageBackend::Init(TransferEngine*) self-allocates one HostMemAllocator
 // buffer per entry in `buffer_sizes` and registers it with the transfer
 // engine; PoolClientConfig never sees a buffer pointer (backend-agnostic
-// refactor Phase 2b — see design-backend-agnostic-refactor.md §1 item 4).
+// refactor Phase 2b).
 // `buffer_sizes` usually holds exactly one entry (one pool); more than one
 // exercises PageBitmapAllocator's cross-buffer scatter/gather strategy.
 struct DramOwnershipConfig {
@@ -306,9 +306,9 @@ struct PoolClientConfig {
   // See UMBPDistributedConfig::prefetch_budget_bytes.
   size_t prefetch_budget_bytes = 16ULL << 30;
 
-  // Background whole-object pull after a remote ranged read; see
-  // UMBPDistributedConfig::ranged_locality_prefetch for why it is not folded
-  // into cache_remote_fetches.
+  // See UMBPDistributedConfig::cache_remote_range_fetches and ranged_locality_prefetch;
+  // PoolClient runs with EffectiveCacheRemoteRangeFetches() of the two.
+  CacheRemoteRangeFetches cache_remote_range_fetches = CacheRemoteRangeFetches::kWholeAndPartial;
   bool ranged_locality_prefetch = true;
 
   // See UMBPDistributedConfig::remote_single_flight.
@@ -405,6 +405,7 @@ inline PoolClientConfig ToPoolClientConfig(const UMBPDistributedConfig& dc,
   pc.cache_remote_admission = dc.cache_remote_admission;
   pc.admission_max_block_bytes = dc.admission_max_block_bytes;
   pc.prefetch_budget_bytes = dc.prefetch_budget_bytes;
+  pc.cache_remote_range_fetches = dc.cache_remote_range_fetches;
   pc.ranged_locality_prefetch = dc.ranged_locality_prefetch;
   pc.remote_single_flight = dc.remote_single_flight;
   pc.remote_single_flight_wait_ms = dc.remote_single_flight_wait_ms;

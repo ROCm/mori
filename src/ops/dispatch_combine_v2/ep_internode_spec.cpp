@@ -142,6 +142,10 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   if (request.proxyTransport && family == EpInterNodeFamily::AsyncLL) {
     throw std::runtime_error("mori ep v2: AsyncLL has no ccoProxy (proxyTransport) variant");
   }
+  if (family == EpInterNodeFamily::V2Sdma &&
+      (request.noRdmaAtomics || cfg.kernelCfg.worldSize != cfg.kernelCfg.gpuPerNode)) {
+    throw std::runtime_error("mori ep v2: v2_sdma plans are single-node and have no RDMA leg");
+  }
   if (cfg.asyncLlMode != 0 && family != EpInterNodeFamily::AsyncLL) {
     throw std::runtime_error("mori ep v2: asyncLlMode is only supported by AsyncLL plans");
   }
@@ -202,8 +206,10 @@ EpInterNodeCfg MakeEpInterNodeCfg(const std::string& arch, const EpInterNodeRequ
   // nothing AND makes the dispatch fan-in wait on rdmaBlockNum * warpNum
   // arrivals that can never occur, so every peer spins forever. Strict, because
   // rdmaBlockNum == blockNum is equally broken: it leaves xgmiBlockNum == 0.
-  // Kiwi does not split its grid, so the rule does not reach it.
-  if (family != EpInterNodeFamily::Kiwi && cfg.rdmaBlockNum >= cfg.blockNum) {
+  // Kiwi does not split its grid, and v2_sdma has no RDMA leg, so the rule does
+  // not reach either.
+  if (family != EpInterNodeFamily::Kiwi && family != EpInterNodeFamily::V2Sdma &&
+      cfg.rdmaBlockNum >= cfg.blockNum) {
     throw std::runtime_error("mori ep internode v2: rdmaBlockNum " +
                              std::to_string(cfg.rdmaBlockNum) + " must be < blockNum " +
                              std::to_string(cfg.blockNum) +

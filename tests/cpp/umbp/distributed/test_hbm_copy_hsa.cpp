@@ -42,7 +42,8 @@ namespace {
 
 constexpr size_t kFragment = 8448;         // an indexer row of the KV pool
 constexpr size_t kStride = 2 * kFragment;  // gaps keep neighbouring fragments apart
-constexpr int kFragments = 3000;           // three ops: 1024 + 1024 + 952
+// Two ops: 4096 + 904.
+constexpr int kFragments = 5000;
 
 // Why these tests cannot run here, or null.
 const char* Unavailable(int devices_needed = 1) {
@@ -231,6 +232,17 @@ TEST(HsaBatchCopy, OneLargeFragmentAcrossHostAndTwoGpus) {
   (void)hipFree(a);
   (void)hipFree(back);
   (void)hipFree(b);
+}
+
+// The ROCr mode follows the GPU: back-to-back on gfx9, fan-out on gfx1250.  Ops are 4096
+// entries on both.
+TEST(HsaBatchCopy, B2bModeFollowsTheGpu) {
+  SKIP_UNLESS_READY()
+  hipDeviceProp_t properties{};
+  ASSERT_EQ(hipGetDeviceProperties(&properties, 0), hipSuccess);
+  const bool gfx125 = std::string(properties.gcnArchName).find("gfx125") != std::string::npos;
+  EXPECT_STREQ(HsaSdmaLinearB2bValue(), gfx125 ? "0" : "1") << properties.gcnArchName;
+  EXPECT_EQ(HsaBatchCopyEntriesPerOp(), size_t{4096});
 }
 
 TEST(HsaBatchCopy, UnknownDeviceIsNotTaken) {
@@ -541,12 +553,12 @@ TEST(HbmCopyEngineHsa, FragmentsAboveTheGatherCapTakeTheBatchCopy) {
 
 // A Submit has one plan for each pair of buffers it touches, a load from several
 // pool regions for one.  The plans of one (source, destination) pair of devices
-// are one batch, so the counter moves once for all of them.  1200 fragments are
-// more than the 1024 an op carries.
+// are one batch, so the counter moves once for all of them.  4400 fragments are
+// more than the 4096 an op carries.
 TEST(HbmCopyEngineHsa, PlansOfOnePairShareOneBatchCopy) {
   SKIP_UNLESS_READY()
   constexpr int kPlans = 4;
-  constexpr int kPerPlan = 300;
+  constexpr int kPerPlan = 1100;
   const size_t span = kStride * kPerPlan;
   HostBuffer host(span);
   ASSERT_NE(host.data(), nullptr);
@@ -693,7 +705,7 @@ TEST(HbmCopyEngineHsa, GpuToGpuPlansShareOneBatchCopy) {
 
 int main(int argc, char** argv) {
   ::setenv("UMBP_HBM_COPY_HSA", "1", 1);
-  ::setenv("HSA_SDMA_LINEAR_B2B", "1", 1);
+  ::setenv("HSA_SDMA_LINEAR_B2B", mori::umbp::HsaSdmaLinearB2bValue(), 1);
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
