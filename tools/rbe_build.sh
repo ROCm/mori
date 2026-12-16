@@ -175,6 +175,7 @@
 #   tools/rbe_build.sh [build] [-- <extra cmake args>]            builds mori (`build` is optional; no subcommand does the same thing)
 #   tools/rbe_build.sh test <path-to-test-binary> [-- <args for the test binary>]
 #   tools/rbe_build.sh test-all [build-dir] [-- <extra `ctest --show-only` args, e.g. -R <regex>>]
+#   tools/rbe_build.sh trace [build-dir]                          converts a Ninja build's .ninja_log into a Perfetto/Chrome trace.json
 #
 # The `test` form runs one already-built test binary on the cluster instead
 # of building -- see the "remote test execution" section below for why this
@@ -275,7 +276,8 @@ BES_WRAPPER="$SRC_DIR/tools/rbe_bes_wrapper.py"
 BES_ENABLED=
 
 build_bes_protos() {
-  [[ -f "$BES_PROTO_PATH/google/devtools/build/v1/publish_build_event_pb2.py" ]] && return 0
+  [[ -f "$BES_PROTO_PATH/google/devtools/build/v1/publish_build_event_pb2.py" \
+    && -f "$BES_PROTO_PATH/google/bytestream/bytestream_pb2.py" ]] && return 0
 
   python3 -c "import grpc, grpc_tools.protoc" >/dev/null 2>&1 \
     || python3 -m pip install --quiet grpcio grpcio-tools \
@@ -292,6 +294,7 @@ build_bes_protos() {
     google/api/annotations.proto google/api/http.proto
     google/api/client.proto google/api/field_behavior.proto
     google/api/launch_stage.proto google/rpc/status.proto
+    google/bytestream/bytestream.proto
   )
   local fetch_bazel=(
     src/main/java/com/google/devtools/build/lib/buildeventstream/proto/build_event_stream.proto
@@ -331,7 +334,8 @@ build_bes_protos() {
       src/main/java/com/google/devtools/build/lib/packages/metrics/package_load_metrics.proto \
       src/main/java/com/google/devtools/build/lib/skyframe/serialization/analysis/proto/analysis_cache_service_metadata_status.proto \
       google/api/annotations.proto google/api/http.proto google/api/client.proto \
-      google/api/field_behavior.proto google/api/launch_stage.proto
+      google/api/field_behavior.proto google/api/launch_stage.proto \
+      google/bytestream/bytestream.proto
   ) || { log "BES: protoc compile failed, skipping dashboard reporting"; return 1; }
 }
 
@@ -378,6 +382,108 @@ report_bes_log() {
   BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
     python3 "$BES_WRAPPER" log "$file" \
     || log "BES: failed to report build log (non-fatal)"
+}
+
+# Attaches a Chrome/Perfetto trace (e.g. the trace.json `tools/rbe_build.sh
+# trace` produces) to an invocation as a BuildToolLogs event, so bb-portal's
+# CriticalPath/"Performance" view renders it -- confirmed by reading
+# bb-portal's own source (buildeventrecorder/saveBuildToolLogs.go): it
+# matches a BuildToolLogs log entry named exactly "command.profile.json" (or
+# ".gz"), stores only a `bytestream://` digest reference from its `uri`
+# field (never inline `contents`, despite the File proto supporting that),
+# and the frontend fetches the real bytes from CAS on render. See
+# tools/rbe_bes_wrapper.py's `profile` subcommand docstring for the CAS
+# upload + exact resource-name format (confirmed from buildbarn/bb-storage's
+# own digest.go, not guessed).
+#
+# Unlike the other report_bes_* functions, this does NOT gate on
+# $BES_ENABLED -- `trace` runs as its own, separate invocation of this
+# script (after a prior `build` already started and finished the BES
+# invocation), so BES_ENABLED from that earlier process isn't available
+# here. Instead it checks that a BES state file already exists (i.e. some
+# prior `build` actually started an invocation to attach this to).
+report_bes_profile() {
+  [[ -n "${MORI_RBE_NO_BES:-}" ]] && return 0
+  [[ -f "$BES_WRAPPER" ]] || return 0
+  local file="$1"
+  [[ -s "$file" ]] || return 0
+  if [[ ! -f "$BES_STATE_FILE" ]]; then
+    log "BES: no existing invocation ($BES_STATE_FILE not found) -- run a build first so there's an invocation to attach the profile to"
+    return 0
+  fi
+  command -v python3 >/dev/null 2>&1 || return 0
+  build_bes_protos || return 0
+  BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
+    CAS_BACKEND="${CAS_BACKEND:-cas.bb-rbe.amd.com:443}" RECC_CAS_INSTANCE="$RBE_INSTANCE" \
+    BB_RBE_TOKEN_URL="$TOKEN_URL" \
+    python3 "$BES_WRAPPER" profile "$file" \
+    || log "BES: failed to attach profile to invocation (non-fatal)"
+}
+
+# Required once per invocation, before any target-configured/
+# target-completed/test-result/test-summary call -- save_target_completed.go
+# looks up a `configurations` row by (bazel_invocation_id, configuration_id)
+# and errors FailedPrecondition without it, and save_test_result.go's bulk
+# insert joins against the same row.
+report_bes_configuration() {
+  [[ -n "$BES_ENABLED" ]] || return 0
+  BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
+    python3 "$BES_WRAPPER" configuration \
+    || log "BES: failed to report configuration (non-fatal)"
+}
+
+# Required before report_bes_test_result/report_bes_test_summary for a given
+# label -- bb-portal's save_test_result.go/save_test_summary.go join against
+# the Target/TargetKindMapping rows save_target_configured.go creates, and
+# silently insert/update 0 rows without it (confirmed by hitting exactly
+# that server-side error before this function existed).
+report_bes_target_configured() {
+  [[ -n "$BES_ENABLED" ]] || return 0
+  local label="$1"
+  BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
+    python3 "$BES_WRAPPER" target-configured "$label" test \
+    || log "BES: failed to report target-configured for $label (non-fatal)"
+}
+
+# Required before report_bes_test_result/report_bes_test_summary for a given
+# label -- save_target_completed.go is what creates the InvocationTarget and
+# TestSummary rows those two join against/update (confirmed by hitting the
+# "Expected to insert/update ... but 0 were" server errors before this
+# function existed, even with configuration+target-configured already sent).
+report_bes_target_completed() {
+  [[ -n "$BES_ENABLED" ]] || return 0
+  local label="$1" success="$2"
+  BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
+    python3 "$BES_WRAPPER" target-completed "$label" "$success" \
+    || log "BES: failed to report target-completed for $label (non-fatal)"
+}
+
+# Sends one TestResult event for a single test run -- see
+# tools/rbe_bes_wrapper.py's `test-result` subcommand docstring. Unlike
+# report_bes_profile, this always runs in the same process as
+# report_bes_start (run_remote_test/run_all_remote_tests own their BES
+# lifecycle directly), so it's safe to gate on $BES_ENABLED like the other
+# in-process report_bes_* functions.
+report_bes_test_result() {
+  [[ -n "$BES_ENABLED" ]] || return 0
+  local label="$1" status="$2" duration_ms="$3" exit_code="$4" log_file="${5:-}"
+  local -a extra=()
+  [[ -n "$log_file" && -s "$log_file" ]] && extra=("$log_file")
+  BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
+    CAS_BACKEND="${CAS_BACKEND:-cas.bb-rbe.amd.com:443}" RECC_CAS_INSTANCE="$RBE_INSTANCE" \
+    BB_RBE_TOKEN_URL="$TOKEN_URL" \
+    python3 "$BES_WRAPPER" test-result "$label" "$status" "$duration_ms" "$exit_code" "${extra[@]}" \
+    || log "BES: failed to report test result for $label (non-fatal)"
+}
+
+# Sends one TestSummary event aggregating a label's run(s) -- see
+# tools/rbe_bes_wrapper.py's `test-summary` subcommand docstring.
+report_bes_test_summary() {
+  [[ -n "$BES_ENABLED" ]] || return 0
+  local label="$1" status="$2" total_run_count="${3:-1}"
+  BES_PROTO_PATH="$BES_PROTO_PATH" BES_STATE_FILE="$BES_STATE_FILE" \
+    python3 "$BES_WRAPPER" test-summary "$label" "$status" "$total_run_count" \
+    || log "BES: failed to report test summary for $label (non-fatal)"
 }
 
 # ============================ auth token ============================
@@ -544,7 +650,30 @@ run_remote_test() {
   # plain exec() won't find without an explicit "./" (the remote worker's
   # $PATH correctly has no "." in it). Pass it pre-relativized instead.
   cd "$binary_dir"
-  "$RECC_BIN" "./$(basename "$binary")" "$@"
+
+  # test_label lets a caller (run_all_remote_tests) report the ctest-given
+  # test name to BES instead of the raw binary basename -- falls back to the
+  # basename for a standalone `test <binary>` invocation.
+  local test_label="${BES_TEST_LABEL:-$(basename "$binary")}"
+  local test_log="$CACHE_DIR/last_test_output.log"
+  mkdir -p "$CACHE_DIR"
+
+  local start_ms end_ms duration_ms status_code test_status
+  start_ms=$(date +%s%3N)
+  set +e
+  "$RECC_BIN" "./$(basename "$binary")" "$@" 2>&1 | tee "$test_log"
+  status_code=${PIPESTATUS[0]}
+  set -e
+  end_ms=$(date +%s%3N)
+  duration_ms=$((end_ms - start_ms))
+
+  test_status=PASSED
+  [[ "$status_code" -eq 0 ]] || test_status=FAILED
+  report_bes_target_configured "$test_label"
+  report_bes_target_completed "$test_label" "$([[ "$status_code" -eq 0 ]] && echo true || echo false)"
+  report_bes_test_result "$test_label" "$test_status" "$duration_ms" "$status_code" "$test_log"
+
+  return "$status_code"
 }
 
 # `tools/rbe_build.sh test-all [build-dir] [-- <extra ctest --show-only args,
@@ -586,8 +715,12 @@ for t in d.get("tests", []):
 
   [[ -n "$lines" ]] || die "no tests found in $build_dir (ctest --show-only=json-v1 returned none)"
 
+  report_bes_start
+  report_bes_configuration
+  report_bes_cmdline "ctest --show-only=json-v1 (test-all) in $build_dir"
+
   local total=0 passed=0 failed_names=()
-  local line field name cmd status
+  local line field name cmd status test_exit test_status
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     local -a fields=() cmd=()
@@ -600,15 +733,32 @@ for t in d.get("tests", []):
 
     total=$((total + 1))
     log "=== [$total] $name ==="
-    if (run_remote_test "${cmd[@]}"); then
+    # Subshell so a die()/exit from run_remote_test (e.g. a stale/missing
+    # binary) only drops this one test, not the whole test-all run.
+    # BES_TEST_LABEL is a plain prefix assignment, visible to the subshell
+    # (which, unlike a fresh `bash -c`, still shares this script's functions).
+    test_status=PASSED
+    if (BES_TEST_LABEL="$name"; run_remote_test "${cmd[@]}"); then
+      test_exit=0
+    else
+      test_exit=$?
+    fi
+    if [[ "$test_exit" -eq 0 ]]; then
       passed=$((passed + 1))
     else
+      test_status=FAILED
       failed_names+=("$name")
     fi
+    report_bes_test_summary "$name" "$test_status" 1
   done <<<"$lines"
 
   log ""
   log "$passed/$total tests passed"
+
+  local overall_exit=0
+  if ((${#failed_names[@]} > 0)); then overall_exit=1; fi
+  report_bes_finish "$overall_exit"
+
   if ((${#failed_names[@]} > 0)); then
     log "failed: ${failed_names[*]}"
     return 1
@@ -616,17 +766,82 @@ for t in d.get("tests", []):
   return 0
 }
 
+# ============================ perfetto / build trace ============================
+#
+# `tools/rbe_build.sh trace [build-dir]` converts a Ninja-generated
+# .ninja_log (see GENERATOR_CMAKE_ARGS below -- the build must have been
+# configured with -G Ninja) into a Chrome/Perfetto trace via ninjatracing
+# (github.com/nico/ninjatracing, Apache-2.0, single-file script, fetched once
+# and cached). This gives one slice per compile action with real start/end
+# wall-clock time -- works for remote (recc-wrapped) actions the same as
+# local ones, since ninja only times how long each subprocess (i.e. each
+# recc invocation) took, not where it actually ran. It does NOT break down a
+# single remote action's own queue-wait/CAS-upload/execution time -- that
+# would need recc to surface REAPI's ExecutedActionMetadata timestamps,
+# which this does not attempt. Open the resulting trace.json by
+# drag-and-drop at https://ui.perfetto.dev or chrome://tracing.
+NINJATRACING_URL="https://raw.githubusercontent.com/nico/ninjatracing/main/ninjatracing"
+NINJATRACING_PATH="$CACHE_DIR/ninjatracing"
+
+fetch_ninjatracing() {
+  [[ -f "$NINJATRACING_PATH" ]] && return
+  mkdir -p "$CACHE_DIR"
+  curl -fsSL "$NINJATRACING_URL" -o "$NINJATRACING_PATH" \
+    || die "failed to fetch ninjatracing from $NINJATRACING_URL"
+}
+
+run_trace() {
+  local build_dir="${1:-$BUILD_DIR}"
+  build_dir="$(realpath -e "$build_dir" 2>/dev/null)" || die "build directory not found: ${1:-$BUILD_DIR}"
+  local log_file="$build_dir/.ninja_log"
+  [[ -f "$log_file" ]] || die "$log_file not found -- this build dir wasn't configured with" \
+    "-G Ninja (see GENERATOR_CMAKE_ARGS), or hasn't been built yet"
+  command -v python3 >/dev/null 2>&1 || die "python3 not found (needed by ninjatracing)"
+  fetch_ninjatracing
+
+  local out="$build_dir/trace.json"
+  python3 "$NINJATRACING_PATH" --showall "$log_file" >"$out"
+  log "wrote $out -- open it at https://ui.perfetto.dev (drag-and-drop) or chrome://tracing"
+  report_bes_profile "$out"
+}
+
+# Called automatically at the end of every successful `build` run (see
+# "main" below) -- unlike run_trace, this is silent (not a die()) when the
+# build dir has no .ninja_log, since non-Ninja generators have no trace to
+# produce and that's not an error in this automatic context.
+auto_trace_and_profile() {
+  local build_dir="$1"
+  [[ -f "$build_dir/.ninja_log" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  run_trace "$build_dir" || log "automatic trace/profile upload failed (non-fatal)"
+}
+
 # ============================ main ============================
 
 if [[ "${1:-}" == "test" ]]; then
   shift
-  run_remote_test "$@"
-  exit $?
+  test_label="$(basename "${1:-test}")"
+  report_bes_start
+  report_bes_configuration
+  report_bes_cmdline "tools/rbe_build.sh test $*"
+  test_exit=0
+  run_remote_test "$@" || test_exit=$?
+  test_status=PASSED
+  [[ "$test_exit" -eq 0 ]] || test_status=FAILED
+  report_bes_test_summary "$test_label" "$test_status" 1
+  report_bes_finish "$test_exit"
+  exit "$test_exit"
 fi
 
 if [[ "${1:-}" == "test-all" ]]; then
   shift
   run_all_remote_tests "$@"
+  exit $?
+fi
+
+if [[ "${1:-}" == "trace" ]]; then
+  shift
+  run_trace "$@"
   exit $?
 fi
 
@@ -704,6 +919,27 @@ mkdir -p "$CACHE_DIR" "$BUILD_DIR"
 # alekstheod/mori-ci (as the real, unversioned install location). Guarded on
 # the local path actually existing so this is a no-op off a ROCm-less
 # container (e.g. Pool=default).
+# GENERATOR_CMAKE_ARGS: use Ninja instead of CMake's default Unix Makefiles
+# generator when it's available, purely so the build dir gets a .ninja_log
+# (written automatically on every `cmake --build`/`ninja` run) -- that log is
+# what `tools/rbe_build.sh trace` (see below) converts into a Chrome/Perfetto
+# trace via ninjatracing. No effect on recc/remote compilation itself: the
+# compiler-launcher flags work identically under either generator. NOTE:
+# like ROCM_CMAKE_ARGS below, this only takes effect on a *fresh* build dir
+# -- CMake refuses to silently switch an existing cache's generator
+# ("does not match the generator used previously"), so delete/recreate
+# $BUILD_DIR if it was already configured with Makefiles.
+GENERATOR_CMAKE_ARGS=()
+if command -v ninja >/dev/null 2>&1; then
+  # Don't add a second -G if the caller already passed their own (cmake
+  # rejects multiple -G options outright).
+  has_own_generator=
+  for arg in "$@"; do
+    [[ "$arg" == "-G" || "$arg" == -G* ]] && has_own_generator=1
+  done
+  [[ -n "$has_own_generator" ]] || GENERATOR_CMAKE_ARGS=(-G Ninja)
+fi
+
 ROCM_CMAKE_ARGS=()
 if [[ -x /opt/rocm/llvm/bin/amdclang++ ]]; then
   ROCM_CMAKE_ARGS=(
@@ -752,7 +988,7 @@ if PORTABLE_PYTHON=$(detect_portable_python); then
   PYTHON_CMAKE_ARGS=(-DPYTHON_EXECUTABLE="$PORTABLE_PYTHON")
 fi
 
-CONFIGURE_CMDLINE="cmake -S $SRC_DIR -B $BUILD_DIR -DCMAKE_C_COMPILER_LAUNCHER=$RECC_BIN -DCMAKE_CXX_COMPILER_LAUNCHER=$RECC_BIN -DCMAKE_HIP_COMPILER_LAUNCHER=$RECC_BIN ${ROCM_CMAKE_ARGS[*]} ${PYTHON_CMAKE_ARGS[*]} $*"
+CONFIGURE_CMDLINE="cmake -S $SRC_DIR -B $BUILD_DIR -DCMAKE_C_COMPILER_LAUNCHER=$RECC_BIN -DCMAKE_CXX_COMPILER_LAUNCHER=$RECC_BIN -DCMAKE_HIP_COMPILER_LAUNCHER=$RECC_BIN ${GENERATOR_CMAKE_ARGS[*]} ${ROCM_CMAKE_ARGS[*]} ${PYTHON_CMAKE_ARGS[*]} $*"
 BUILD_CMDLINE="cmake --build $BUILD_DIR -j $JOBS"
 report_bes_cmdline "$CONFIGURE_CMDLINE" "$BUILD_CMDLINE"
 
@@ -765,6 +1001,7 @@ cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
   -DCMAKE_C_COMPILER_LAUNCHER="$RECC_BIN" \
   -DCMAKE_CXX_COMPILER_LAUNCHER="$RECC_BIN" \
   -DCMAKE_HIP_COMPILER_LAUNCHER="$RECC_BIN" \
+  "${GENERATOR_CMAKE_ARGS[@]}" \
   "${ROCM_CMAKE_ARGS[@]}" \
   "${PYTHON_CMAKE_ARGS[@]}" \
   "$@" 2>&1 | tee -a "$BUILD_LOG"
@@ -780,6 +1017,10 @@ fi
 
 report_bes_log "$BUILD_LOG"
 report_bes_finish "$BUILD_STATUS"
+
+if [[ "$BUILD_STATUS" -eq 0 ]]; then
+  auto_trace_and_profile "$BUILD_DIR"
+fi
 
 if [[ "$BUILD_STATUS" -ne 0 ]]; then
   exit "$BUILD_STATUS"

@@ -100,7 +100,7 @@ recc's own from-source build in rbe_build.sh). Fetch and compile them once:
            google/devtools/build/v1/build_events.proto \
            google/api/annotations.proto google/api/http.proto \
            google/api/client.proto google/api/field_behavior.proto \
-           google/api/launch_stage.proto; do
+           google/api/launch_stage.proto google/bytestream/bytestream.proto; do
     mkdir -p "$(dirname "$f")"; curl -fsSL "$GAPI/$f" -o "$f"
   done
   curl -fsSL "$GAPI/google/rpc/status.proto" --create-dirs -o google/rpc/status.proto
@@ -129,7 +129,8 @@ recc's own from-source build in rbe_build.sh). Fetch and compile them once:
     src/main/java/com/google/devtools/build/lib/packages/metrics/package_load_metrics.proto \
     src/main/java/com/google/devtools/build/lib/skyframe/serialization/analysis/proto/analysis_cache_service_metadata_status.proto \
     google/api/annotations.proto google/api/http.proto google/api/client.proto \
-    google/api/field_behavior.proto google/api/launch_stage.proto
+    google/api/field_behavior.proto google/api/launch_stage.proto \
+    google/bytestream/bytestream.proto
 
   BES_PROTO_PATH defaults to /tmp/bes_pb_out (override via env var if you put
   the generated stubs elsewhere).
@@ -162,6 +163,55 @@ Usage:
                                         between `start` and `finish` (e.g.
                                         once after capturing real build
                                         output to a file).
+  python3 rbe_bes_wrapper.py profile <trace.json>
+                                     -> uploads the given Chrome/Perfetto
+                                        trace (e.g. what `tools/rbe_build.sh
+                                        trace` produces from a Ninja build's
+                                        .ninja_log) to the Buildbarn CAS via
+                                        ByteStream.Write, then sends one
+                                        BuildToolLogs event referencing it by
+                                        `bytestream://` digest, named
+                                        "command.profile.json" -- the exact
+                                        name bb-portal's own
+                                        saveBuildToolLogs.go matches on to
+                                        populate an invocation's
+                                        CriticalPath/"Performance" view. Can
+                                        be called from a separate process
+                                        than `start` (it only needs the
+                                        state file `start` left behind), so
+                                        this works even after the build
+                                        itself has already finished -- e.g.
+                                        run `tools/rbe_build.sh build` then
+                                        later `tools/rbe_build.sh trace` to
+                                        attach a profile to that same,
+                                        already-finished invocation.
+  python3 rbe_bes_wrapper.py test-result <label> <status> <duration_ms> <exit_code> [<log_file>]
+                                     -> sends one TestResult event for a
+                                        single test run (label is an
+                                        arbitrary string id, e.g. the ctest
+                                        test name; status is one of
+                                        PASSED/FAILED/TIMEOUT/FLAKY/
+                                        INCOMPLETE/REMOTE_FAILURE/
+                                        FAILED_TO_BUILD/
+                                        TOOL_HALTED_BEFORE_TESTING). If
+                                        <log_file> is given, it's uploaded to
+                                        CAS the same way `profile` uploads a
+                                        trace, and attached as the test's
+                                        output log. Must be called between
+                                        `start` and `finish` -- like all
+                                        other event types, bb-portal rejects
+                                        anything received after the
+                                        invocation's bep_completed flag is
+                                        set (which `finish` does not itself
+                                        set, but don't rely on that).
+  python3 rbe_bes_wrapper.py test-summary <label> <overall_status> <total_run_count>
+                                     -> sends one TestSummary event
+                                        aggregating all runs of a label, so
+                                        bb-portal's Tests tab shows an
+                                        overall per-target status. Call once
+                                        per label, after that label's
+                                        test-result call(s) and before
+                                        `finish`.
   python3 rbe_bes_wrapper.py finish [--success|--failure]
                                      -> sends a "build finished" Progress
                                         event (fresh opaque_count) + BuildFinished
@@ -179,7 +229,14 @@ Env vars:
   BES_STATE_FILE      default: /tmp/rbe_bes_state.json
   BES_LOG_CHUNK_BYTES default: 32768 (approx. max UTF-8-encoded size per
                                 Progress chunk sent by `log`)
+  CAS_BACKEND         default: cas.bb-rbe.amd.com:443 (used only by `profile`,
+                                same cluster recc's own CAS calls go to)
+  RECC_CAS_INSTANCE   default: "" (Buildbarn instance name, used only by
+                                `profile` to build the bytestream resource
+                                name/URI -- matches whatever RECC_CAS_INSTANCE
+                                tools/rbe_build.sh itself used for the build)
 """
+import hashlib
 import json
 import os
 import sys
@@ -188,6 +245,7 @@ import uuid
 import urllib.request
 
 import grpc
+from google.protobuf import duration_pb2
 
 BES_PROTO_PATH = os.environ.get("BES_PROTO_PATH", "/tmp/bes_pb_out")
 sys.path.insert(0, BES_PROTO_PATH)
@@ -206,13 +264,25 @@ from google.devtools.build.v1 import build_status_pb2 as bs
 from google.protobuf import timestamp_pb2
 from google.protobuf import any_pb2
 import build_event_stream_pb2 as bep
+from google.bytestream import bytestream_pb2 as bsp
+from google.bytestream import bytestream_pb2_grpc as bsp_grpc
 
 BES_BACKEND = os.environ.get("BES_BACKEND", "bes.bb-rbe.amd.com:443")
 TOKEN_URL = os.environ.get("BB_RBE_TOKEN_URL", "https://token.bb-rbe.amd.com/token")
+CAS_BACKEND = os.environ.get("CAS_BACKEND", "cas.bb-rbe.amd.com:443")
+CAS_INSTANCE = os.environ.get("RECC_CAS_INSTANCE", "")
 PROJECT_ID = os.environ.get("BES_PROJECT_ID", "")
 STATE_FILE = os.environ.get("BES_STATE_FILE", "/tmp/rbe_bes_state.json")
 LOG_CHUNK_BYTES = int(os.environ.get("BES_LOG_CHUNK_BYTES", 32 * 1024))
 BUILD_TOOL_VERSION = "mori-rbe-bes-wrapper/0.1 (non-Bazel, recc-driven)"
+
+# Fixed configuration id used for every test event this script sends --
+# real Bazel mints one per actual build configuration, but
+# save_test_result.go's/save_test_summary.go's bulk queries only need SOME
+# configurations row to exist per invocation that every TargetCompleted/
+# TestResult/TestSummary event for that invocation agrees on, so one
+# constant id for the whole process is sufficient here.
+TEST_CONFIG_ID = "mori-rbe"
 
 
 def fetch_token():
@@ -224,13 +294,13 @@ def fetch_token():
     return token
 
 
-def make_channel():
+def make_channel(backend=None):
     token = fetch_token()
     creds = grpc.composite_channel_credentials(
         grpc.ssl_channel_credentials(),
         grpc.access_token_call_credentials(token),
     )
-    return grpc.secure_channel(BES_BACKEND, creds)
+    return grpc.secure_channel(backend or BES_BACKEND, creds)
 
 
 def now_ts():
@@ -564,6 +634,448 @@ def cmd_log(path):
     return 0 if errored is None else 1
 
 
+def upload_blob_to_cas(data):
+    """Uploads `data` to the Buildbarn CAS via ByteStream.Write, returning
+    (sha256_hex, size_bytes). The write resource-name format
+    (`{instance/}uploads/{uuid}/blobs/{hash}/{size}`) and the fact that the
+    digest function is correctly inferred from the hash's length (64 hex
+    chars -> sha256) when no explicit digest-function segment is given are
+    both confirmed directly from buildbarn/bb-storage's own
+    pkg/digest/digest.go (NewDigestFromByteStreamWritePath /
+    newDigestFromByteStreamPathCommon) -- not guessed, and not just copied
+    from Bazel's convention (which happens to match, but wasn't trusted on
+    its own given this is a non-Bazel client).
+    """
+    sha256_hex = hashlib.sha256(data).hexdigest()
+    size_bytes = len(data)
+    prefix = f"{CAS_INSTANCE}/" if CAS_INSTANCE else ""
+    resource_name = f"{prefix}uploads/{uuid.uuid4()}/blobs/{sha256_hex}/{size_bytes}"
+
+    channel = make_channel(CAS_BACKEND)
+    stub = bsp_grpc.ByteStreamStub(channel)
+
+    chunk_size = 2 * 1024 * 1024
+
+    def reqs():
+        if not data:
+            yield bsp.WriteRequest(resource_name=resource_name, write_offset=0,
+                                    finish_write=True, data=b"")
+            return
+        offset = 0
+        while offset < len(data):
+            chunk = data[offset:offset + chunk_size]
+            next_offset = offset + len(chunk)
+            yield bsp.WriteRequest(
+                resource_name=resource_name,
+                write_offset=offset,
+                finish_write=(next_offset >= len(data)),
+                data=chunk,
+            )
+            offset = next_offset
+
+    resp = stub.Write(reqs(), timeout=120)
+    if resp.committed_size != size_bytes:
+        raise RuntimeError(
+            f"CAS upload incomplete: committed_size={resp.committed_size}, "
+            f"expected {size_bytes}")
+    channel.close()
+    return sha256_hex, size_bytes
+
+
+def cmd_profile(path):
+    """Uploads a Chrome/Perfetto trace (e.g. the trace.json `tools/
+    rbe_build.sh trace` produces from a Ninja build's .ninja_log) to the
+    Buildbarn CAS and attaches it to the CURRENT invocation (from the state
+    file -- i.e. whatever `start` last ran, possibly in an earlier,
+    already-finished process) as a BuildToolLogs event.
+
+    bb-portal's own source (buildeventrecorder/saveBuildToolLogs.go) is what
+    dictates the exact contract here, confirmed by reading it directly: it
+    matches a BuildToolLogs log entry whose `name` is exactly
+    "command.profile.gz" or "command.profile.json", reads ONLY that entry's
+    `uri` field (a `bytestream://{instance}/blobs/{hash}/{size}` reference --
+    never the File proto's `contents` field, even though that exists), and
+    stores just the digest, linking it to the invocation
+    (BazelInvocation.SetProfileID). The actual bytes are fetched from CAS
+    on demand when the frontend's CriticalPath/"Performance" view renders
+    it -- and that view reads plain `name`/`ts`/`dur` fields per event,
+    exactly the Chrome Trace Event shape ninjatracing already produces, so
+    no Bazel-specific reformatting is needed.
+    """
+    with open(path, "rb") as f:
+        data = f.read()
+    sha256_hex, size_bytes = upload_blob_to_cas(data)
+    print(f"[bes] profile: uploaded {path} to CAS as sha256:{sha256_hex}/{size_bytes}"
+          f" (instance={CAS_INSTANCE!r})")
+
+    uri = (f"bytestream://{CAS_INSTANCE}/blobs/{sha256_hex}/{size_bytes}"
+           if CAS_INSTANCE else f"bytestream:///blobs/{sha256_hex}/{size_bytes}")
+
+    state = load_state()
+    invocation_uuid = state["invocation_uuid"]
+    build_id = state["build_id"]
+    seq = state.get("next_tool_seq", 3)
+
+    channel = make_channel()
+    stub = pbe_grpc.PublishBuildEventStub(channel)
+    stream_id = be.StreamId(
+        build_id=build_id,
+        invocation_id=invocation_uuid,
+        component=be.StreamId.BuildComponent.TOOL,
+    )
+    payload = bep.BuildEvent(
+        id=bep.BuildEventId(build_tool_logs=bep.BuildEventId.BuildToolLogsId()),
+        build_tool_logs=bep.BuildToolLogs(
+            log=[bep.File(name="command.profile.json", uri=uri)],
+        ),
+    )
+    req = pbe.PublishBuildToolEventStreamRequest(
+        ordered_build_event=pbe.OrderedBuildEvent(
+            stream_id=stream_id,
+            sequence_number=seq,
+            event=be.BuildEvent(
+                event_time=now_ts(),
+                bazel_event=pack_bazel_event(payload),
+            ),
+        ),
+        project_id=PROJECT_ID,
+    )
+
+    errored = None
+    try:
+        for resp in stub.PublishBuildToolEventStream(iter([req]), timeout=30):
+            print(f"[bes] PublishBuildToolEventStream(profile) ack: "
+                  f"invocation={resp.stream_id.invocation_id} seq={resp.sequence_number}")
+    except grpc.RpcError as e:
+        errored = e
+        print(f"[bes] PublishBuildToolEventStream(profile): ERROR "
+              f"code={e.code()} details={e.details()!r}")
+
+    state["next_tool_seq"] = seq + 1
+    save_state(state)
+    channel.close()
+
+    url = f"https://portal.bb-rbe.amd.com/invocation/{invocation_uuid}"
+    print(f"[bes] portal url (unverified rendering): {url}")
+    return 0 if errored is None else 1
+
+
+def cmd_configuration():
+    """Sends one Configuration bazel_event (id=TEST_CONFIG_ID). Required
+    before target-completed/test-result/test-summary: save_target_completed.go
+    looks up a `configurations` row by (bazel_invocation_id, configuration_id)
+    and errors FailedPrecondition if it's missing, and save_test_result.go's
+    bulk insert joins against the same row. Call once per invocation, before
+    any target-configured/target-completed/test-result/test-summary call.
+    """
+    state = load_state()
+    invocation_uuid = state["invocation_uuid"]
+    build_id = state["build_id"]
+    seq = state.get("next_tool_seq", 3)
+
+    channel = make_channel()
+    stub = pbe_grpc.PublishBuildEventStub(channel)
+    stream_id = be.StreamId(
+        build_id=build_id,
+        invocation_id=invocation_uuid,
+        component=be.StreamId.BuildComponent.TOOL,
+    )
+    payload = bep.BuildEvent(
+        id=bep.BuildEventId(
+            configuration=bep.BuildEventId.ConfigurationId(id=TEST_CONFIG_ID),
+        ),
+        configuration=bep.Configuration(
+            mnemonic="mori-rbe", platform_name="linux_x86_64", cpu="k8",
+        ),
+    )
+    req = pbe.PublishBuildToolEventStreamRequest(
+        ordered_build_event=pbe.OrderedBuildEvent(
+            stream_id=stream_id,
+            sequence_number=seq,
+            event=be.BuildEvent(
+                event_time=now_ts(),
+                bazel_event=pack_bazel_event(payload),
+            ),
+        ),
+        project_id=PROJECT_ID,
+    )
+
+    errored = None
+    try:
+        for resp in stub.PublishBuildToolEventStream(iter([req]), timeout=30):
+            print(f"[bes] PublishBuildToolEventStream(configuration) ack: "
+                  f"invocation={resp.stream_id.invocation_id} seq={resp.sequence_number}")
+    except grpc.RpcError as e:
+        errored = e
+        print(f"[bes] PublishBuildToolEventStream(configuration): ERROR "
+              f"code={e.code()} details={e.details()!r}")
+
+    state["next_tool_seq"] = seq + 1
+    save_state(state)
+    channel.close()
+    return 0 if errored is None else 1
+
+
+def cmd_target_completed(label, success):
+    """Sends one TargetComplete bazel_event for `label`, announcing the
+    initial TestResultId(attempt=1)/TestSummaryId as children -- this is
+    what makes save_target_completed.go create the InvocationTarget and
+    TestSummary rows that test-result/test-summary join against. Must be
+    called after `configuration` and `target-configured` for the same
+    label, and before `test-result`/`test-summary`.
+    """
+    state = load_state()
+    invocation_uuid = state["invocation_uuid"]
+    build_id = state["build_id"]
+    seq = state.get("next_tool_seq", 3)
+
+    channel = make_channel()
+    stub = pbe_grpc.PublishBuildEventStub(channel)
+    stream_id = be.StreamId(
+        build_id=build_id,
+        invocation_id=invocation_uuid,
+        component=be.StreamId.BuildComponent.TOOL,
+    )
+    config_ref = bep.BuildEventId.ConfigurationId(id=TEST_CONFIG_ID)
+    payload = bep.BuildEvent(
+        id=bep.BuildEventId(
+            target_completed=bep.BuildEventId.TargetCompletedId(label=label, configuration=config_ref),
+        ),
+        children=[
+            bep.BuildEventId(test_result=bep.BuildEventId.TestResultId(
+                label=label, configuration=config_ref, run=1, shard=0, attempt=1)),
+            bep.BuildEventId(test_summary=bep.BuildEventId.TestSummaryId(
+                label=label, configuration=config_ref)),
+        ],
+        completed=bep.TargetComplete(success=success),
+    )
+    req = pbe.PublishBuildToolEventStreamRequest(
+        ordered_build_event=pbe.OrderedBuildEvent(
+            stream_id=stream_id,
+            sequence_number=seq,
+            event=be.BuildEvent(
+                event_time=now_ts(),
+                bazel_event=pack_bazel_event(payload),
+            ),
+        ),
+        project_id=PROJECT_ID,
+    )
+
+    errored = None
+    try:
+        for resp in stub.PublishBuildToolEventStream(iter([req]), timeout=30):
+            print(f"[bes] PublishBuildToolEventStream(target_completed:{label}) ack: "
+                  f"invocation={resp.stream_id.invocation_id} seq={resp.sequence_number}")
+    except grpc.RpcError as e:
+        errored = e
+        print(f"[bes] PublishBuildToolEventStream(target_completed:{label}): ERROR "
+              f"code={e.code()} details={e.details()!r}")
+
+    state["next_tool_seq"] = seq + 1
+    save_state(state)
+    channel.close()
+    return 0 if errored is None else 1
+
+
+def cmd_target_configured(label, target_kind="test"):
+    """Sends one TargetConfigured bazel_event for `label`. This is a
+    required prerequisite, not cosmetic: bb-portal's save_target_configured.go
+    is what creates the Target/TargetKindMapping rows that
+    save_test_result.go's and save_test_summary.go's bulk insert/update
+    queries join against -- without it, CreateTestResultsBulk silently
+    inserts 0 rows ("Expected to insert 1 test results, but 0 were
+    inserted") and the test never shows up, confirmed by hitting exactly
+    that error with this script before this function was added.
+    """
+    state = load_state()
+    invocation_uuid = state["invocation_uuid"]
+    build_id = state["build_id"]
+    seq = state.get("next_tool_seq", 3)
+
+    channel = make_channel()
+    stub = pbe_grpc.PublishBuildEventStub(channel)
+    stream_id = be.StreamId(
+        build_id=build_id,
+        invocation_id=invocation_uuid,
+        component=be.StreamId.BuildComponent.TOOL,
+    )
+    payload = bep.BuildEvent(
+        id=bep.BuildEventId(
+            target_configured=bep.BuildEventId.TargetConfiguredId(label=label),
+        ),
+        configured=bep.TargetConfigured(target_kind=target_kind),
+    )
+    req = pbe.PublishBuildToolEventStreamRequest(
+        ordered_build_event=pbe.OrderedBuildEvent(
+            stream_id=stream_id,
+            sequence_number=seq,
+            event=be.BuildEvent(
+                event_time=now_ts(),
+                bazel_event=pack_bazel_event(payload),
+            ),
+        ),
+        project_id=PROJECT_ID,
+    )
+
+    errored = None
+    try:
+        for resp in stub.PublishBuildToolEventStream(iter([req]), timeout=30):
+            print(f"[bes] PublishBuildToolEventStream(target_configured:{label}) ack: "
+                  f"invocation={resp.stream_id.invocation_id} seq={resp.sequence_number}")
+    except grpc.RpcError as e:
+        errored = e
+        print(f"[bes] PublishBuildToolEventStream(target_configured:{label}): ERROR "
+              f"code={e.code()} details={e.details()!r}")
+
+    state["next_tool_seq"] = seq + 1
+    save_state(state)
+    channel.close()
+    return 0 if errored is None else 1
+
+
+def cmd_test_result(label, status_name, duration_ms, exit_code, log_path=None):
+    """Sends one TestResult bazel_event for a single test run, attached to
+    the CURRENT invocation (same state file as `start`/`profile`/`finish`).
+    Must be called BEFORE `finish` -- like TargetCompleted/Progress/
+    BuildToolLogs, saveTestResult.go rejects events for an invocation whose
+    bep_completed flag is already set, so this only works while the
+    invocation this state file points at is still open.
+    """
+    state = load_state()
+    invocation_uuid = state["invocation_uuid"]
+    build_id = state["build_id"]
+    seq = state.get("next_tool_seq", 3)
+
+    test_action_output = []
+    if log_path and os.path.isfile(log_path):
+        with open(log_path, "rb") as f:
+            data = f.read()
+        if data:
+            sha256_hex, size_bytes = upload_blob_to_cas(data)
+            uri = (f"bytestream://{CAS_INSTANCE}/blobs/{sha256_hex}/{size_bytes}"
+                   if CAS_INSTANCE else f"bytestream:///blobs/{sha256_hex}/{size_bytes}")
+            test_action_output.append(bep.File(name="test.log", uri=uri))
+
+    duration = duration_pb2.Duration()
+    duration.FromMilliseconds(int(duration_ms))
+    status_value = bep.TestStatus.Value(status_name)
+
+    channel = make_channel()
+    stub = pbe_grpc.PublishBuildEventStub(channel)
+    stream_id = be.StreamId(
+        build_id=build_id,
+        invocation_id=invocation_uuid,
+        component=be.StreamId.BuildComponent.TOOL,
+    )
+    payload = bep.BuildEvent(
+        id=bep.BuildEventId(
+            test_result=bep.BuildEventId.TestResultId(
+                label=label, configuration=bep.BuildEventId.ConfigurationId(id=TEST_CONFIG_ID),
+                run=1, shard=0, attempt=1),
+        ),
+        test_result=bep.TestResult(
+            status=status_value,
+            test_attempt_start=now_ts(),
+            test_attempt_duration=duration,
+            test_action_output=test_action_output,
+            execution_info=bep.TestResult.ExecutionInfo(
+                strategy="remote",
+                exit_code=int(exit_code),
+                hostname=os.uname().nodename,
+            ),
+        ),
+    )
+    req = pbe.PublishBuildToolEventStreamRequest(
+        ordered_build_event=pbe.OrderedBuildEvent(
+            stream_id=stream_id,
+            sequence_number=seq,
+            event=be.BuildEvent(
+                event_time=now_ts(),
+                bazel_event=pack_bazel_event(payload),
+            ),
+        ),
+        project_id=PROJECT_ID,
+    )
+
+    errored = None
+    try:
+        for resp in stub.PublishBuildToolEventStream(iter([req]), timeout=30):
+            print(f"[bes] PublishBuildToolEventStream(test_result:{label}) ack: "
+                  f"invocation={resp.stream_id.invocation_id} seq={resp.sequence_number}")
+    except grpc.RpcError as e:
+        errored = e
+        print(f"[bes] PublishBuildToolEventStream(test_result:{label}): ERROR "
+              f"code={e.code()} details={e.details()!r}")
+
+    state["next_tool_seq"] = seq + 1
+    save_state(state)
+    channel.close()
+    return 0 if errored is None else 1
+
+
+def cmd_test_summary(label, status_name, total_run_count):
+    """Sends one TestSummary bazel_event aggregating all runs of a single
+    test label -- this is what makes bb-portal's Tests tab show an overall
+    pass/fail status per target, separate from the per-run TestResult
+    events. Must be called BEFORE `finish`, same reasoning as
+    cmd_test_result.
+    """
+    state = load_state()
+    invocation_uuid = state["invocation_uuid"]
+    build_id = state["build_id"]
+    seq = state.get("next_tool_seq", 3)
+
+    status_value = bep.TestStatus.Value(status_name)
+
+    channel = make_channel()
+    stub = pbe_grpc.PublishBuildEventStub(channel)
+    stream_id = be.StreamId(
+        build_id=build_id,
+        invocation_id=invocation_uuid,
+        component=be.StreamId.BuildComponent.TOOL,
+    )
+    payload = bep.BuildEvent(
+        id=bep.BuildEventId(
+            test_summary=bep.BuildEventId.TestSummaryId(
+                label=label, configuration=bep.BuildEventId.ConfigurationId(id=TEST_CONFIG_ID)),
+        ),
+        test_summary=bep.TestSummary(
+            overall_status=status_value,
+            total_run_count=int(total_run_count),
+            run_count=int(total_run_count),
+            shard_count=1,
+            first_start_time=now_ts(),
+            last_stop_time=now_ts(),
+        ),
+    )
+    req = pbe.PublishBuildToolEventStreamRequest(
+        ordered_build_event=pbe.OrderedBuildEvent(
+            stream_id=stream_id,
+            sequence_number=seq,
+            event=be.BuildEvent(
+                event_time=now_ts(),
+                bazel_event=pack_bazel_event(payload),
+            ),
+        ),
+        project_id=PROJECT_ID,
+    )
+
+    errored = None
+    try:
+        for resp in stub.PublishBuildToolEventStream(iter([req]), timeout=30):
+            print(f"[bes] PublishBuildToolEventStream(test_summary:{label}) ack: "
+                  f"invocation={resp.stream_id.invocation_id} seq={resp.sequence_number}")
+    except grpc.RpcError as e:
+        errored = e
+        print(f"[bes] PublishBuildToolEventStream(test_summary:{label}): ERROR "
+              f"code={e.code()} details={e.details()!r}")
+
+    state["next_tool_seq"] = seq + 1
+    save_state(state)
+    channel.close()
+    return 0 if errored is None else 1
+
+
 def cmd_finish(success):
     state = load_state()
     invocation_uuid = state["invocation_uuid"]
@@ -704,7 +1216,10 @@ def cmd_finish(success):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2 or sys.argv[1] not in ("start", "cmdline", "log", "finish"):
+    if len(sys.argv) < 2 or sys.argv[1] not in (
+        "start", "cmdline", "log", "profile", "configuration",
+        "target-configured", "target-completed", "test-result", "test-summary", "finish",
+    ):
         print(__doc__)
         sys.exit(2)
     if sys.argv[1] == "start":
@@ -719,6 +1234,35 @@ if __name__ == "__main__":
             print(__doc__)
             sys.exit(2)
         sys.exit(cmd_log(sys.argv[2]))
+    elif sys.argv[1] == "profile":
+        if len(sys.argv) != 3:
+            print(__doc__)
+            sys.exit(2)
+        sys.exit(cmd_profile(sys.argv[2]))
+    elif sys.argv[1] == "configuration":
+        sys.exit(cmd_configuration())
+    elif sys.argv[1] == "target-completed":
+        if len(sys.argv) != 4:
+            print(__doc__)
+            sys.exit(2)
+        sys.exit(cmd_target_completed(sys.argv[2], sys.argv[3].lower() in ("1", "true", "yes")))
+    elif sys.argv[1] == "target-configured":
+        if len(sys.argv) not in (3, 4):
+            print(__doc__)
+            sys.exit(2)
+        kind = sys.argv[3] if len(sys.argv) == 4 else "test"
+        sys.exit(cmd_target_configured(sys.argv[2], kind))
+    elif sys.argv[1] == "test-result":
+        if len(sys.argv) not in (6, 7):
+            print(__doc__)
+            sys.exit(2)
+        log_path = sys.argv[6] if len(sys.argv) == 7 else None
+        sys.exit(cmd_test_result(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], log_path))
+    elif sys.argv[1] == "test-summary":
+        if len(sys.argv) != 5:
+            print(__doc__)
+            sys.exit(2)
+        sys.exit(cmd_test_summary(sys.argv[2], sys.argv[3], sys.argv[4]))
     else:
         success = "--failure" not in sys.argv[2:]
         sys.exit(cmd_finish(success))
