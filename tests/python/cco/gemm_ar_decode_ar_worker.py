@@ -242,7 +242,7 @@ def run_case(case, gloo, rank, world, dev, fails, stats):
             fails.append(f"{tag} M={m}: garbage padding rows reached valid rows")
 
     # counters across a 2^32 wrap
-    op.debug_preset_counters(2**32 - 3)
+    op._debug_preset_counters(2**32 - 3)
     for i in range(6):
         for m in ms:
             x_in[m].copy_(sets[m][i % SETS])

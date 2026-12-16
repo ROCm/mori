@@ -577,35 +577,7 @@ class GemmAllReduceDecodeOp:
         _check(err, f"launch {p.ar}")
         return y, q.view(torch.float8_e4m3fn), qs.view(torch.float8_e8m0fnu)
 
-    def quant_only(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The op's MXFP8 1x32 quant alone, of a BF16 ``[R, N]`` tensor (for tests)."""
-        self._check_open()
-        if (
-            x.dtype != torch.bfloat16
-            or x.dim() != 2
-            or x.shape[1] % 32
-            or x.device != self.device
-        ):
-            raise ValueError(
-                f"quant_only takes a BF16 [R, N] tensor with N % 32 == 0 on {self.device}"
-            )
-        x = x.contiguous()
-        q = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
-        qs = torch.empty(
-            x.shape[0], x.shape[1] // 32, dtype=torch.uint8, device=x.device
-        )
-        with torch.cuda.device(self.device):
-            err = self._lib.arq_quant(
-                x.data_ptr(),
-                q.data_ptr(),
-                qs.data_ptr(),
-                x.numel() // 8,
-                torch.cuda.current_stream(self.device).cuda_stream,
-            )
-        _check(err, "quant")
-        return q.view(torch.float8_e4m3fn), qs.view(torch.float8_e8m0fnu)
-
-    def debug_preset_counters(self, value: int) -> None:
+    def _debug_preset_counters(self, value: int) -> None:
         """Set every round counter and flag on the device to ``value`` (collective), so a
         test can run calls across a 2^32 wrap."""
         self._check_open()

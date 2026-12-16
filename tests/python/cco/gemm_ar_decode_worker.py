@@ -262,7 +262,7 @@ def main():
             fails.append(f"M={m}: garbage padding rows reached valid rows")
 
     # counters across a 2^32 wrap
-    op.debug_preset_counters(2**32 - 3)
+    op._debug_preset_counters(2**32 - 3)
     for i in range(6):
         for m in (6, 48, 192, 768):
             load(m, i % SETS)
