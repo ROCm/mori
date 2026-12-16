@@ -207,6 +207,12 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
   M3 at EP4.
   A call above it runs as `n = ceil(max_tokens / pass)` passes of
   `ceil(max_tokens / n)` rows (`m_max` without `max_tokens`).
+- At 4 ranks, calls of 2048 or more tokens per rank start GEMM2 on 96 of the
+  256 workgroups at once, so the combine's puts overlap GEMM1: the combine
+  has 3 links instead of 7.
+  - M3 EP4: -3 % at 2048 tokens, -9 % at 4096, -12 to -14 % at 8192-32768.
+  - Outputs bit for bit equal.
+  - `MM_G1_EARLY=0` turns it off.
 - With a large `m_max`, small calls cost more. Some per-call work scales with
   the capacity, and when 64-row tiles of the capacity do not fit the table,
   small calls use 128-row tiles. flash at 1 token per rank: 0.178 ms at

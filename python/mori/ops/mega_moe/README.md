@@ -88,6 +88,23 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   every rank) caps a pass at N tokens: M3 at EP4 with 16384 against one 32768
   pass is 2.3 % faster at T 32768, about 1 % at 4096-16384 and 28672, and
   2.4 % slower at 20480 (both orders); the default stays one pass.
+- At 4 ranks, in calls of 2048 or more tokens per rank:
+  - The last 96 of 256 workgroups run no GEMM1 tile. They start GEMM2 at once, with lever 2 waiting for each row
+    tile, so GEMM2 items, and with them the combine's puts, start while GEMM1 runs.
+  - Why it pays at 4 ranks: the combine moves its rows over 3 links instead of 7, at the copy engine's ~57 GB/s a
+    link. In M3 at T 32768 it landed 1.3 ms after GEMM2's end; now it lands 0.3 ms after.
+  - M3 EP4 against none (chain 8, both orders, outputs bit for bit equal):
+
+    | tokens per rank | change |
+    |---|---|
+    | 2048 | -3 % |
+    | 4096 | -9 % |
+    | 8192-32768 | -12..-14 % |
+    | 640-1024 | +1..+2 % (hence the 2048 floor) |
+
+  - 80 and 112 early workgroups lose to 96.
+  - At EP8, 32 or 64 early workgroups cost 0.4-3 %, so other world sizes keep it off.
+  - `MM_G1_EARLY=K` (0 = off) and `MM_G1_EARLY_MIN=N` override it.
 - `out=`: a caller-owned bf16 `[T, H]` to write. Without it the result is a
   view of the op's buffer and the next call overwrites it. `stream=`: where to
   issue (default: the current stream).

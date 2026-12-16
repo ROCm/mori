@@ -234,7 +234,7 @@ def compile_gemm1_sdma(
     xcd_steal: int = 1, fin_off: bool = False, sa_pack: bool = False, a_dbuf: int = 0,
     epi_remat: int = 0, epi_lean: int = 0, device_arm: bool = False, ph_addr: int = 0, l2_state: int = 0, l2_bmx: int = 0,
     short_rows: int = 0, mid_rows: int = 0, fx_bits: int = 0, act: str = "silu", swiglu_alpha: float = 1.702,
-    lay1: bool = False, khm: int = 0, epi_t0: int = 0, l2_g2bm: int = 256,
+    lay1: bool = False, khm: int = 0, epi_t0: int = 0, l2_g2bm: int = 256, early_wgs: int = 0,
 ):
     # fmt: on
     """Persistent GEMM1, one workgroup per CU, flat (m tile, n tile) work item per step.
@@ -468,6 +468,11 @@ def compile_gemm1_sdma(
     # (issued before the epilogue, used between its halves); same words, same values
     EPI_T0 = int(bool(epi_t0) and l2_state and hoist_prologue and xcd_order and xcd_steal == 2)
     KHM_FULL, KHM_SHORT = int(khm & 1), int(bool(khm & 2))
+    # MM_G1_EARLY (``early_wgs``, 0 = off): the last ``early_wgs`` workgroups claim no GEMM1 ticket and go to GEMM2 at
+    # once, where lever 2 waits for each row tile: GEMM2 items, and so the combine's puts, start in GEMM1's time
+    G1_EARLY = int(early_wgs)
+    if G1_EARLY and not (hoist_prologue and l2_state and 0 < G1_EARLY < num_cu - 1):
+        raise ValueError("early_wgs: with hoist_prologue and lever 2, fewer than num_cu - 1")
     ER_KEY = int(epi_remat)
     EL_KEY = int(bool(epi_lean))
     # the GEMM1 epilogue's activation (closure scalars, so in the JIT key): "silu" or "swigluoai"
@@ -537,6 +542,7 @@ def compile_gemm1_sdma(
                       + (f"_ku{kunroll}" if kunroll != 1 else "")
                       + ("_xo1" if xcd_order else "")
                       + ("_xs2" if XS2 else "")
+                      + (f"_ew{G1_EARLY}" if G1_EARLY else "")
                       + ("_fo1" if fin_off else "")
                       + ("_sp1" if sa_pack else "")
                       + (f"_ad{a_dbuf}" if a_dbuf else "")
@@ -1229,8 +1235,17 @@ def compile_gemm1_sdma(
                                 wr(HX_Q, bid & fx.Int32(7))
                             if const_expr(XS2):
                                 wr(HX_F, fx.Int32(0))
-                            take(claim_t())
-                            wr(HB_T, claim_t())
+                            if const_expr(G1_EARLY):
+                                # an early workgroup: a dead first ticket (the m-tile 0 placeholder, no claim)
+                                if bid >= fx.Int32(num_cu - G1_EARLY):
+                                    publish(total_work, fx.Int32(0))
+                                    wr(HB_T, total_work)
+                                else:
+                                    take(claim_t())
+                                    wr(HB_T, claim_t())
+                            else:
+                                take(claim_t())
+                                wr(HB_T, claim_t())
                             wr(HB_M, fx.Int32(0))
                             wr(HB_OK, fx.Int32(0))
                         fx.barrier()

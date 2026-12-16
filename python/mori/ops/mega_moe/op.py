@@ -76,6 +76,10 @@ _TILE_OPT_SBM = {
 
 #: rows of one stage1 put, and how many of each run the prepare puts before GEMM1 starts
 _CHUNK_ROWS = 256
+#: (workgroups of 256, from tokens) of MM_G1_EARLY at 4 ranks. M3 EP4 against 0: -3 % at 2048, -9 % at 4096, -12..-14 % at
+#: 8192-32768, +1..+2 % below 1536 (both orders, outputs bit for bit equal); 80 and 112 lose to 96, 128 and 160 more.
+#: M3 EP8: K 32 / 64 cost +0.4..+3 %, so other sizes keep 0
+_G1_EARLY_EP4 = (96, 2048)
 _EARLY_CHUNKS = 2
 #: MM_FX bit 256: the largest call whose prepare runs in the comm block alone (one token a thread)
 _SOLO_MAX = 64
@@ -422,6 +426,11 @@ class MegaMoeOp:
         self._g1_lean = env("MM_G1_LEAN", 1)
         # MM_G1_DMA=0: with MM_G1_KHM, GEMM1's next A k-step through registers instead of alias-scoped LDS DMA
         self._g1_dma = env("MM_G1_DMA", 1)
+        # MM_G1_EARLY=K (0 = off): the last K workgroups run no GEMM1 tile and start GEMM2 at once (lever 2 waits for
+        # each row tile), so the combine's puts start while GEMM1 runs; big-path calls of at least MM_G1_EARLY_MIN
+        # tokens. Default: 96 of 256 CUs from 2048 tokens at 4 ranks, off at other sizes (_G1_EARLY_EP4)
+        e_k, e_min = _G1_EARLY_EP4 if comm.nranks == 4 else (0, 0)
+        self._g1_early, self._g1_early_min = env("MM_G1_EARLY", -e_k), env("MM_G1_EARLY_MIN", e_min)
         self._comb_ldf = 0  # MM_COMB_LDF, read where the combine is built
         # from inter 3072 (_G2_WIDE_MIN_INTER): GEMM2 items of 128 rows x 512 columns (MM_G2_SHAPE=256x256: 256 x
         # 256; MM_G2_SHAPE=128x512 below 3072), the epilogue's row scales in one pass (MM_G2_EPI_LR=0: off), half
@@ -474,6 +483,8 @@ class MegaMoeOp:
         self.max_tok = _pass_tok(world, max(16, min(m_max, env("MM_PASS_MAX", 1 << 15))), hidden, topk, epr, inter)
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.num_cu = torch.cuda.get_device_properties(self.device).multi_processor_count
+        if self._g1_early < 0:  # the default: scaled to this device's CUs
+            self._g1_early = -self._g1_early * self.num_cu // 256
         if self.num_cu > 256:
             raise ValueError(f"at most 256 CUs, got {self.num_cu}")
         self._weights = None if expert_weights is None else self._bind(expert_weights)
@@ -738,19 +749,22 @@ class MegaMoeOp:
             self._no_plan_for(tokens) or solo, bool(self._fx & 128) and tokens <= _CHUNK_ROWS, solo,
             0 < self._lay1_max and tokens <= self._lay1_max,  # MM_LAY1_MAX: per call, by this rank's T
             self._comb_act_for(tokens), self._small_for(tokens), self._g2_for(tokens),
+            self._g1_early if tokens >= self._g1_early_min else 0,
         )
 
     def _build(self, key: tuple, x, ids, wts, w) -> _Build:
-        sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2 = key
+        sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early = key
         g2bm, g2bn, g2lr, g2hk = g2
         if g2 != _G2_DEFAULT and (g2bm == sbm or g2hk):
             # a row tile of one sort tile has no padding half to skip; with MM_G2_HK the half item skips it
             pad_skip = False
-        key = (sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2)
+        key = (sbm, inv_pipe, pad_skip, no_plan, eager, solo, lay1, cact, small, g2, early)
         b = self._builds.get(key)
         if b is not None:
             return b
         kw = self._g1_kwargs(sbm, small)
+        if early:
+            kw["early_wgs"] = early
         if g2bm != 256:
             kw["l2_g2bm"] = g2bm
         if no_plan:
@@ -783,7 +797,8 @@ class MegaMoeOp:
             + (f"_khm{kw['khm']}" if kw.get("khm") else "") + ("_et0" if kw.get("epi_t0") else "") + ("_el" if kw.get("epi_lean") else "")
             + ("_dma" if kw.get("kpipe") == 2 else "")
             + (f"_ldf{self._comb_ldf}" if self._comb_ldf else "")
-            + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}"),
+            + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}")
+            + (f"_ew{early}" if early else ""),
         )
         b = self._builds[key] = _Build(launch, kw)
         return b
