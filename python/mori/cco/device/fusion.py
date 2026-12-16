@@ -62,9 +62,13 @@ from pathlib import Path
 from .ops import SEGMENT_FIELDS
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Segment:
-    """One run (or a 2D rectangle) of a chunk's payload; offsets in bytes."""
+    """One run (or a 2D rectangle) of a chunk's payload; offsets in bytes.
+
+    Keyword-only: the fields are not in the hooks' order (``SEGMENT_FIELDS``:
+    src, src_peer, dst, ...), so a positional ``Segment(a, b, c)`` would put
+    ``b`` where the hooks read the source peer's offset."""
 
     src: int
     dst: int

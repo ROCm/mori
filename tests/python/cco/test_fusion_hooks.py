@@ -294,6 +294,9 @@ def test_segment_args_and_validation():
         fusion.Segment(src=0, dst=0, width=8, height=2, pitch=4)
     with pytest.raises(ValueError):
         fusion.segment_args(fusion.NO_SEGMENT)
+    # Keyword-only: the fields' order is not the hooks' order.
+    with pytest.raises(TypeError):
+        fusion.Segment(10, 20, 30)
 
 
 # ---- the signatures ----
