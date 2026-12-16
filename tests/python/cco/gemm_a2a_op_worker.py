@@ -34,6 +34,7 @@ import argparse
 import json
 import os
 import sys
+import warnings
 from pathlib import Path
 
 import torch
@@ -47,6 +48,7 @@ from mori.cco import (
 )
 from mori.tensor_utils import from_gpu_ptr
 from mori.ops.gemm_a2a import GemmA2AOp
+from mori.ops.gemm_a2a import op as op_mod
 from mori.ops.gemm_ar import preshuffle_a_scale, preshuffle_b
 
 sys.path.insert(
@@ -57,6 +59,10 @@ import bench_gemm_a2a as B  # noqa: E402  (operands and reference only)
 #: Below fp8's own floor (1.66e-3 at these operands) with headroom; a missing or
 #: stale block lands near 1.0.
 TOL = 3e-3
+#: An explicit chunks= above the 16 a fused chunk plan holds, at an M whose row
+#: tiles have divisors above 16 (4096: 32 tiles of 128), then at 2048 (16).
+BIG_CHUNKS = 32
+BIG_CHUNKS_M_PLAN = ((4096, 1), (2048, 2), (4096, 3))
 
 
 def _setup():
@@ -97,17 +103,17 @@ def _worst(recv, rank, world, salt, m, n, k, quant):
     return max(rels), rels
 
 
-def case_correct(op, rank, world, n, k, quant):
+def case_correct(op, rank, world, n, k, quant, m_plan=None, graph_m=None):
     """Two M values on one instance, alternating, then a captured graph."""
     out = []
-    for m, salt in ((2048, 1), (1024, 2), (2048, 3)):
+    for m, salt in m_plan or ((2048, 1), (1024, 2), (2048, 3)):
         recv = op(*_inputs(rank, salt, m, n, k, quant))
         torch.cuda.synchronize()
         out.append(("eager", m, _worst(recv, rank, world, salt, m, n, k, quant)[0]))
     # Graph: capture on static inputs, then refill them and replay. The call
     # counter lives on the device, so the credit and the barrier advance per
     # replay exactly as they do per eager call.
-    m = 2048
+    m = graph_m or 2048
     static = [t.clone() for t in _inputs(rank, 4, m, n, k, quant)]
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
@@ -136,6 +142,10 @@ def case_correct(op, rank, world, n, k, quant):
     return {
         "checks": out,
         "counters_left": left,
+        # The chunks each M ran with: the wave rule's plan, or [] for even ones.
+        "plans": {str(m): list(op.chunk_plan_for(m)) for m in op._shape_slot},
+        "scheduled": {str(m): op.order_for(m) is not None for m in op._shape_slot},
+        "chunks": {str(m): op.chunks_for(m) for m in op._shape_slot},
         "ok": all(w < TOL for *_, w in out) and left == 0,
     }
 
@@ -202,11 +212,74 @@ def case_race(op, rank, world, n, k, quant, victim_delay_ms):
     return {"victim": True, "worst": worst, "per_source": rels, "ok": worst < TOL}
 
 
+def case_capture_first(comm, rank, world, n, k, quant, m=2048):
+    """The first call at an M, captured into a CUDA graph. A host-built order is
+    copied into the window from the host, which a capture cannot record: under
+    "auto" (made to pick the boundary schedule here) the M keeps the kernel's own
+    order, with a warning, and the replays and a later eager call land;
+    schedule="boundary" refuses the call."""
+    out = []
+    picked = []
+    real_pick = op_mod.default_schedule
+
+    def boundary(*args, **kw):
+        picked.append(real_pick(*args, **kw))
+        return "boundary"
+
+    op_mod.default_schedule = boundary
+    try:
+        with GemmA2AOp(comm, n=n, k=k, m_max=m, quant=quant, mode="fused") as op:
+            static = [t.clone() for t in _inputs(rank, 7, m, n, k, quant)]
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with torch.cuda.graph(g):
+                    recv = op(*static)
+            for salt in (8, 9):
+                for dst, src in zip(static, _inputs(rank, salt, m, n, k, quant)):
+                    dst.copy_(src)
+                g.replay()
+                torch.cuda.synchronize()
+                worst = _worst(recv, rank, world, salt, m, n, k, quant)[0]
+                out.append(("graph", m, worst))
+            recv = op(*_inputs(rank, 10, m, n, k, quant))
+            torch.cuda.synchronize()
+            out.append(("eager", m, _worst(recv, rank, world, 10, m, n, k, quant)[0]))
+            warned = any("under CUDA graph capture" in str(w.message) for w in caught)
+            scheduled = op.order_for(m) is not None
+            del g
+    finally:
+        op_mod.default_schedule = real_pick
+    with GemmA2AOp(
+        comm, n=n, k=k, m_max=m, quant=quant, mode="fused", schedule="boundary"
+    ) as op:
+        static = [t.clone() for t in _inputs(rank, 11, m, n, k, quant)]
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(g):
+                op(*static)
+            refused = "accepted"
+        except RuntimeError as e:
+            refused = f"rejected: {e}"
+        torch.cuda.synchronize()
+        del g
+    return {
+        "checks": out,
+        "warned": warned,
+        "scheduled": scheduled,
+        "auto_would_pick": picked[:1],
+        "boundary": refused,
+        "ok": all(w < TOL for *_, w in out),
+    }
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument(
         "--case",
-        choices=("correct", "race", "self_test", "reject", "all"),
+        choices=("correct", "race", "self_test", "reject", "capture_first", "all"),
         required=True,
     )
     p.add_argument("--mode", default="fused")
@@ -221,45 +294,109 @@ def main() -> int:
     m_max = 2048
     # "all": every case but reject, an op each, keyed case/mode[/quant|/no-credit].
     # reject stays a launch of its own: it needs the communicator's first dev-comm.
+    # The op's defaults run the wave rule's chunks and the relaxed counter;
+    # correct/fused/ptpc/even runs the earlier even chunks and acq_rel counter,
+    # and correct/fused/ptpc/chunks32 asks for more chunks than a fused plan holds.
     if args.case == "all":
-        runs = [("self_test", "fused", "ptpc", False, "self_test")]
+        runs = [("self_test", "fused", "ptpc", False, "self_test", {})]
         runs += [
-            ("correct", mode, quant, False, f"correct/{mode}/{quant}")
+            ("correct", mode, quant, False, f"correct/{mode}/{quant}", {})
             for mode in ("fused", "split")
             for quant in ("ptpc", "mxfp8")
         ]
         runs += [
-            ("race", mode, "ptpc", nc, f"race/{mode}" + ("/no-credit" if nc else ""))
+            (
+                "correct",
+                "fused",
+                "ptpc",
+                False,
+                "correct/fused/ptpc/even",
+                {"chunk_rule": "even", "ctr_order": "acq_rel"},
+            ),
+            (
+                "correct",
+                "fused",
+                "ptpc",
+                False,
+                "correct/fused/ptpc/boundary",
+                {"schedule": "boundary"},
+            ),
+            (
+                "correct",
+                "fused",
+                "ptpc",
+                False,
+                "correct/fused/ptpc/chunks32",
+                {
+                    "chunks": BIG_CHUNKS,
+                    "m_max": 4096,
+                    "m_plan": BIG_CHUNKS_M_PLAN,
+                    "graph_m": 4096,
+                },
+            ),
+        ]
+        runs += [
+            (
+                "race",
+                mode,
+                "ptpc",
+                nc,
+                f"race/{mode}" + ("/no-credit" if nc else ""),
+                {},
+            )
             for mode in ("fused", "split")
             for nc in (False, True)
         ]
     else:
-        runs = [(args.case, args.mode, args.quant, args.no_credit, args.case)]
+        runs = [(args.case, args.mode, args.quant, args.no_credit, args.case, {})]
     wb = max(
-        GemmA2AOp.window_bytes_for(world, n=args.n, m_max=m_max, quant=quant)
-        for _, _, quant, _, _ in runs
+        GemmA2AOp.window_bytes_for(
+            world,
+            n=kw.get("n", args.n),
+            m_max=kw.get("m_max", m_max),
+            quant=quant,
+            chunks=kw.get("chunks"),
+        )
+        for _, _, quant, _, _, kw in runs
     )
     vmm = (len(runs) + 1) * wb + (256 << 20)
     results = []
     with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
-        for case, mode, quant, no_credit, key in runs:
+        for case, mode, quant, no_credit, key, kw in runs:
             if case == "reject":
                 results.append((key, case_reject(comm, args.n, args.k)))
                 continue
+            if case == "capture_first":
+                res = case_capture_first(comm, rank, world, args.n, args.k, quant)
+                results.append((key, res))
+                continue
+            kw = dict(kw)
+            n, k = kw.pop("n", args.n), kw.pop("k", args.k)
+            op_m_max = kw.pop("m_max", m_max)
+            plan = {
+                "m_plan": kw.pop("m_plan", None),
+                "graph_m": kw.pop("graph_m", None),
+            }
             with GemmA2AOp(
                 comm,
-                n=args.n,
-                k=args.k,
-                m_max=m_max,
+                n=n,
+                k=k,
+                m_max=op_m_max,
                 quant=quant,
                 mode=mode,
                 war_credit=not no_credit,
+                **kw,
             ) as op:
+                # What window_bytes_for sized is what the op allocated, an
+                # explicit chunks= included.
+                assert op.window_bytes == GemmA2AOp.window_bytes_for(
+                    world, n=n, m_max=op_m_max, quant=quant, chunks=kw.get("chunks")
+                ), (key, op.window_bytes)
                 if case == "self_test":
                     op.self_test()
                     res = {"ok": True}
                 elif case == "correct":
-                    res = case_correct(op, rank, world, args.n, args.k, quant)
+                    res = case_correct(op, rank, world, n, k, quant, **plan)
                 else:
                     res = case_race(
                         op, rank, world, args.n, args.k, quant, args.victim_delay_ms

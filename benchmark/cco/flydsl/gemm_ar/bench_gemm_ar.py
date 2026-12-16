@@ -334,6 +334,25 @@ def run(args) -> int:
         raise SystemExit(
             "--mode split-rccl moves bf16; --gather-dtype fp8 is SDMA only"
         )
+    # --no-put posts no chunk and no signal, so reduce_pipe would wait forever;
+    # --stop-after scatter would time reduce_pipe (the pipe's first phase) without
+    # pipe_drain and its end barrier, which is not the scatter.
+    if args.pipe_groups and (
+        args.mode != "fused-sdma"
+        or rs
+        or args.quant == "bf16"
+        or args.gather_dtype != "bf16"
+        or args.scatter_dtype != "bf16"
+        or args.fuse_reduce_push
+        or args.relaxed_rows
+        or args.no_put
+        or args.stop_after != "all"
+    ):
+        raise SystemExit(
+            "--pipe-groups is for --mode fused-sdma, the all-reduce, an fp8 GEMM and "
+            "BF16 on both wire legs (no --fuse-reduce-push, no --relaxed-rows), with "
+            "the puts on (no --no-put) and the whole call timed (--stop-after all)"
+        )
     local_rank, rank, world_size, uid = _setup_distributed()
     if args.scatter_dtype == "fp8" and args.mode != "fused-sdma":
         raise ValueError("FP8 scatter experiment is wired only through fused-sdma")
@@ -493,6 +512,7 @@ def run(args) -> int:
                 atomic_order=args.atomic,
                 chunk_bands=args.chunk_bands,
                 relaxed_rows=args.relaxed_rows,
+                pipe_groups=args.pipe_groups,
             )
         if not args.raw_jit:
             gemm = PinnedLaunch(gemm)
@@ -558,6 +578,7 @@ def run(args) -> int:
                 fuse_quantize=args.fuse_quantize,
                 fuse_reduce_push=args.fuse_reduce_push,
                 publish=args.publish,
+                pipe_groups=args.pipe_groups,
             )
             if not args.raw_jit:
                 orders = ("order", "fused_order", "rs_order", "fused_rs_order")
@@ -669,6 +690,17 @@ def run(args) -> int:
                 print(f"[rank {rank}] VALIDATION FAILED relL2={rel_l2:.3e}", flush=True)
             del acc
 
+        if args.print_hash:
+            import hashlib
+
+            # One run's bytes per rank, for a bit-exact A/B between two builds
+            # of the same arithmetic.
+            digest = hashlib.sha256(
+                result_t.contiguous().view(torch.uint8).cpu().numpy().tobytes()
+            ).hexdigest()
+            tag = f"{args.mode}-flydsl-m{args.m}"
+            print(f"OUTHASH {tag} rank={rank} {digest}", flush=True)
+
         comm.barrier()
         elapsed_us = _median_us(once, args.warmup, args.iters, graph=not args.eager)
         comm.barrier()
@@ -711,6 +743,7 @@ def run(args) -> int:
                 "fuse_quantize": args.fuse_quantize,
                 "fuse_reduce_push": args.fuse_reduce_push,
                 "publish": args.publish,
+                "pipe_groups": args.pipe_groups,
                 "gather_bands": args.gather_bands,
                 "sdma_queues": args.sdma_queues,
                 "atomic_order": args.atomic,
@@ -781,6 +814,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="experimental fixed bands per PUT, allowing a short final chunk",
     )
     p.add_argument("--relaxed-rows", action="store_true")
+    p.add_argument(
+        "--pipe-groups",
+        type=int,
+        default=0,
+        help="fused-sdma, BF16 wire: pipeline the reduce and the gather behind the "
+        "scatter in this many signal groups (GemmAllReduceOp's pipe_groups; 0 = off)",
+    )
     p.add_argument("--waves-per-eu", type=int, default=2)
     p.add_argument("--xcd-swizzle", type=int, default=0)
     p.add_argument(
@@ -939,6 +979,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--iters", type=int, default=51)
     p.add_argument("--eager", action="store_true")
     p.add_argument("--skip-validation", action="store_true")
+    p.add_argument(
+        "--print-hash",
+        action="store_true",
+        help="print OUTHASH <mode>-flydsl-m<M> rank=<r> <sha256> of the result",
+    )
     p.add_argument("--json-out")
     return p
 

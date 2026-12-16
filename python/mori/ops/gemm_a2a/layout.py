@@ -60,7 +60,7 @@ it has to solve. Two things make it tractable:
 
 ## Window layout
 
-    [ signal | counters | locks | staging | recv ]
+    [ signal | counters | locks | credits | schedules | staging | recv ]
 
 ``staging`` is zero-sized when nothing on the configured path needs it (the
 GEMM alone), and ``recv`` is always present -- it is the operation's output.
@@ -111,8 +111,53 @@ LARGE_BLOCK_M = 256
 LARGE_TILE_MIN_WAVES = 2
 
 
-def default_block_m(m: int, n: int, quant: str = "ptpc", *, num_cus: int = 256) -> int:
+#: The fused GEMM's fp8 rate over one link's SDMA rate on MI355X, in FLOP per
+#: byte: ~2.2 PFLOP/s (ptpc) over ~55 GB/s per xGMI link (split SDMA's comm
+#: phase; README). A row of C takes 2*n*k FLOPs to compute and n/world_size*2
+#: bytes per link to send, so a call is link-bound when
+#: world_size * k < LINK_BOUND_WK, whatever n and m.
+LINK_BOUND_WK = 40_000
+
+#: Waves of 256x256 tiles up to which a link-bound call takes 128x256. Past it
+#: the 128-row GEMM is slow enough, and long enough on the memory the copy
+#: engines share, that 256x256 wins: 128 won at 2.25-6 waves (M3 dense and
+#: indexer, 70B at P=4 up to M=8192; 8B at P=8 up to M=16384) and lost or tied
+#: at 9-10 (the P=4 shapes at M=16384), 8x MI355X (README).
+LINK_BOUND_MAX_WAVES = 8
+
+#: The boundary schedule's region (``default_schedule``): a call clearly
+#: GEMM-bound (world_size * k at least 1.5 LINK_BOUND_WK) with at least
+#: BOUNDARY_MIN_WAVES waves of tiles. It was 0.7-1.6% faster in all six such
+#: cells measured and mixed outside them (README).
+BOUNDARY_MIN_WK = 60_000
+BOUNDARY_MIN_WAVES = 5
+
+
+def link_bound(world_size: int, k: int) -> bool:
+    """Whether a row's transfer over one link outlasts its GEMM (LINK_BOUND_WK).
+
+    MiniMax-M3's QKV at P=4 is (4*6144 = 24576), Llama-70B's at P=8 is not
+    (8*8192 = 65536).
+    """
+    return world_size * k < LINK_BOUND_WK
+
+
+def default_block_m(
+    m: int,
+    n: int,
+    quant: str = "ptpc",
+    *,
+    num_cus: int = 256,
+    world_size: int | None = None,
+    k: int | None = None,
+) -> int:
     """BLOCK_M for a shape: 256 for mxfp8, 256 for ptpc/blockscale with enough work.
+
+    ptpc takes 128 when the call is link-bound (``world_size`` and ``k`` given,
+    ``link_bound``) and has at most LINK_BOUND_MAX_WAVES waves of 256x256
+    tiles: the link is then the critical path from the first put on, and the
+    first put waits for the GEMM's first wave, which a 128-row tile ends
+    sooner. Without ``world_size`` and ``k`` the rule is the one fitted at P=8.
 
     blockscale is left at 128: its per-K-block promotion doubles the
     accumulators and 256x256 spills there (``gemm_ar/op.py``).
@@ -122,6 +167,13 @@ def default_block_m(m: int, n: int, quant: str = "ptpc", *, num_cus: int = 256) 
     if quant != "ptpc" or m % LARGE_BLOCK_M:
         return DEFAULT_BLOCK_M
     tiles = (m // LARGE_BLOCK_M) * (n // DEFAULT_BLOCK_N)
+    if (
+        world_size is not None
+        and k is not None
+        and link_bound(world_size, k)
+        and tiles <= LINK_BOUND_MAX_WAVES * num_cus
+    ):
+        return DEFAULT_BLOCK_M
     if tiles < LARGE_TILE_MIN_WAVES * num_cus:
         return DEFAULT_BLOCK_M
     return LARGE_BLOCK_M
@@ -146,6 +198,191 @@ def default_chunks(m: int, shard_n: int, block_m: int) -> int:
         if m_tiles % c == 0 and (m // c) * shard_n * 2 >= MIN_CHUNK_BYTES:
             best = c
     return best
+
+
+#: The most chunks ``waves_chunk_plan`` cuts, one per GEMM wave. Every shape in
+#: the README's tables has at most 16 waves except 405B at M=16384 (18).
+WAVES_MAX_CHUNKS = 16
+
+#: Chunks per (destination, shape) the counter region is sized for, under
+#: either chunk rule. A constant rather than the rule's own count, so the window
+#: size does not depend on which rule an instance runs.
+COUNTER_CAPACITY = max(MAX_CHUNKS, WAVES_MAX_CHUNKS)
+
+
+def waves_chunk_plan(
+    m_tiles: int, n_blocks: int, num_cus: int, max_chunks: int = WAVES_MAX_CHUNKS
+) -> tuple[int, ...]:
+    """Row tiles per chunk, one chunk for each wave of the fused GEMM.
+
+    The GEMM runs one block per CU, so ``num_cus`` tiles start together and, all
+    running the same K loop, end together: tiles complete in waves. The tile
+    order is M-major (a row tile's ``n_blocks`` tiles, every destination's, are
+    consecutive, under any ``rotated``/``n_stripe``), so when wave ``w`` ends the
+    first ``(w + 1) * num_cus // n_blocks`` row tiles are complete for every
+    destination. A chunk is posted by its last tile to finish. Cutting the
+    chunks at exactly those rows posts each wave's rows as that wave ends; an
+    even split posts a chunk that straddles a wave boundary one wave later, with
+    rows that were complete a wave earlier.
+
+    A wave that completes no new row tile adds no chunk. Above ``max_chunks``
+    the adjacent pair with the fewest row tiles is merged, never the first chunk
+    (it sets when the first put leaves) or the last (its transfer is the tail
+    the GEMM cannot hide).
+    """
+    if m_tiles < 1 or n_blocks < 1 or num_cus < 1:
+        raise ValueError(
+            f"m_tiles, n_blocks and num_cus must be >= 1; got m_tiles={m_tiles} "
+            f"n_blocks={n_blocks} num_cus={num_cus}"
+        )
+    if max_chunks < 3:
+        raise ValueError(f"max_chunks must be >= 3, got {max_chunks}")
+    grid = m_tiles * n_blocks
+    plan, done = [], 0
+    for end in [*range(num_cus, grid, num_cus), grid]:
+        rows = end // n_blocks
+        if rows > done:
+            plan.append(rows - done)
+            done = rows
+    return _merge_middle(plan, max_chunks)
+
+
+def _merge_middle(plan: list, max_chunks: int) -> tuple[int, ...]:
+    """Merge the adjacent pair with the fewest row tiles until ``max_chunks``
+    remain, never the first chunk or the last."""
+    while len(plan) > max_chunks:
+        i = min(range(1, len(plan) - 2), key=lambda j: plan[j] + plan[j + 1])
+        plan[i : i + 2] = [plan[i] + plan[i + 1]]
+    return tuple(plan)
+
+
+#: XCDs on MI355X (gfx950). Workgroups are dispatched to them round-robin, so
+#: block ``b`` runs on XCD ``b % XCDS``, and each XCD runs its blocks in order,
+#: ``num_cus // XCDS`` at a time.
+XCDS = 8
+
+
+def rotated_order(
+    m_tiles: int, n_blocks_per_peer: int, world_size: int, rank: int
+) -> list[tuple[int, int]]:
+    """The fused kernel's own tile order (``rotated=True``, ``n_stripe=1``):
+    position -> ``(block_m, block_n)``, destination fastest (offset by
+    ``rank``), then the N tile within the shard, then M."""
+    out = []
+    for p in range(m_tiles * world_size * n_blocks_per_peer):
+        dseq, rest = p % world_size, p // world_size
+        bm, n_in = divmod(rest, n_blocks_per_peer)
+        out.append((bm, ((dseq + rank) % world_size) * n_blocks_per_peer + n_in))
+    return out
+
+
+def boundary_schedule(
+    m_tiles: int, n_blocks_per_peer: int, world_size: int, rank: int, num_cus: int
+) -> list[tuple[int, int]] | None:
+    """The kernel's order with a shorter tail, or None where it does not apply.
+
+    In the kernel's order XCD ``x`` computes destination slot ``x % world_size``
+    (``XCDS`` is a multiple of ``world_size``), so each XCD streams one
+    destination's B. Its last wave usually ends mid-row, and the transfer of that
+    wave's rows is the tail the GEMM cannot hide. This order keeps about half of
+    each remote-destination XCD's last-wave row tiles, whole, and moves the rest
+    -- the tiles of the row that would straddle -- into the wave before the last
+    on the own-destination XCDs (``x % world_size == 0``), whose tiles are never
+    sent. As many own-destination tiles take their place. The last wave then
+    holds half the rows to send, and the moved tiles' slower wave (they read
+    another destination's B) runs while the tail transfers.
+
+    Applies when the grid is a multiple of ``XCDS``, there is more than one wave
+    per XCD, and the moved tiles fit in the own-destination XCDs' second-to-last
+    wave.
+    """
+    order = rotated_order(m_tiles, n_blocks_per_peer, world_size, rank)
+    grid = len(order)
+    if grid % XCDS or world_size > XCDS or XCDS % world_size or num_cus % XCDS:
+        return None
+    per = grid // XCDS
+    wave = num_cus // XCDS
+    last = per % wave or wave
+    if per <= last:
+        return None
+    # rows kept: about half of the last wave's
+    keep = -(-last // (2 * n_blocks_per_peer))
+    moved_each = last - keep * n_blocks_per_peer
+    lists = [[order[XCDS * i + x] for i in range(per)] for x in range(XCDS)]
+    own = [x for x in range(XCDS) if x % world_size == 0]
+    remote = [x for x in range(XCDS) if x % world_size != 0]
+    moved = len(remote) * moved_each
+    if moved_each <= 0 or moved % len(own) or moved // len(own) > per - last:
+        return None
+    take = moved // len(own)
+    cut = per - keep * n_blocks_per_peer
+    displaced, fillers = [], []
+    for x in remote:
+        displaced += lists[x][cut - moved_each : cut]
+    for x in own:
+        fillers += lists[x][per - take :]
+    for j, x in enumerate(own):
+        head = lists[x][: per - take]
+        mine = displaced[j * take : (j + 1) * take]
+        lists[x] = head[: per - take - last] + mine + head[per - take - last :]
+    for j, x in enumerate(remote):
+        r = lists[x]
+        lists[x] = (
+            r[: cut - moved_each]
+            + fillers[j * moved_each : (j + 1) * moved_each]
+            + r[cut:]
+        )
+    out = [None] * grid
+    for x in range(XCDS):
+        for i, t in enumerate(lists[x]):
+            out[XCDS * i + x] = t
+    return out
+
+
+def default_schedule(
+    m_tiles: int, n_blocks: int, world_size: int, k: int, num_cus: int
+) -> str:
+    """``"boundary"`` in its region (BOUNDARY_MIN_WK, BOUNDARY_MIN_WAVES), else
+    ``"rotated"``; ``boundary_schedule`` may still find it does not apply."""
+    if (
+        world_size * k >= BOUNDARY_MIN_WK
+        and m_tiles * n_blocks >= BOUNDARY_MIN_WAVES * num_cus
+    ):
+        return "boundary"
+    return "rotated"
+
+
+def order_chunk_plan(
+    order: list[tuple[int, int]],
+    m_tiles: int,
+    n_blocks_per_peer: int,
+    world_size: int,
+    rank: int,
+    num_cus: int,
+    max_chunks: int = WAVES_MAX_CHUNKS,
+) -> tuple[int, ...]:
+    """``waves_chunk_plan`` for an explicit tile order: one chunk per wave, the
+    leading row tiles every remote destination has complete when it ends."""
+    done = {}
+    for p, (bm, bn) in enumerate(order):
+        key = (bn // n_blocks_per_peer, bm)
+        done[key] = max(done.get(key, -1), p // num_cus)
+    plan, prev = [], 0
+    for w in range(max(done.values()) + 1):
+        rows = m_tiles
+        for d in range(world_size):
+            if d == rank:
+                continue
+            r = 0
+            while r < m_tiles and done[(d, r)] <= w:
+                r += 1
+            rows = min(rows, r)
+        if rows > prev:
+            plan.append(rows - prev)
+            prev = rows
+    if prev < m_tiles:
+        plan.append(m_tiles - prev)
+    return _merge_middle(plan, max_chunks)
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -199,6 +436,10 @@ class A2aConfig:
     #: another's calls having completed.
     counter_shape_slots: int = 1
     counter_shape_index: int = 0
+    #: Positions of a host-built tile schedule (``boundary_schedule``) each
+    #: shape slot holds, one u32 per tile (``block_m * n_blocks + block_n``);
+    #: 0 reserves none. Rank-local: a rank's tables are its own order.
+    sched_capacity: int = 0
     #: Lay the payload regions out for this ``m`` instead of for ``m``. Pinning
     #: them to the largest ``m`` an instance will serve makes every shape's map
     #: identical, so a region only ever aliases *itself*. Sizes stay ``m``-based:
@@ -294,7 +535,7 @@ class A2aConfig:
         if not 0 <= r < self.world_size:
             raise IndexError(f"rank {r} outside [0, {self.world_size})")
 
-    # --- symmetric window layout: [ signal | counters | locks | staging | recv ]
+    # --- symmetric window layout: [ signal | counters | locks | credits | schedules | staging | recv ]
 
     @property
     def start_off(self) -> int:
@@ -369,9 +610,27 @@ class A2aConfig:
         return _align_up(self.world_size * 4, SIGNAL_ALIGN)
 
     @property
-    def signal_bytes(self) -> int:
-        """Everything before the payload: barriers, counters, locks, credits."""
+    def sched_region_off(self) -> int:
         return self.credit_off + self.credit_bytes
+
+    @property
+    def sched_off(self) -> int:
+        """This shape slot's schedule table."""
+        return (
+            self.sched_region_off + self.counter_shape_index * self.sched_capacity * 4
+        )
+
+    @property
+    def sched_bytes(self) -> int:
+        return _align_up(
+            self.sched_capacity * 4 * self.counter_shape_slots, SIGNAL_ALIGN
+        )
+
+    @property
+    def signal_bytes(self) -> int:
+        """Everything before the payload: barriers, counters, locks, credits,
+        schedule tables."""
+        return self.sched_region_off + self.sched_bytes
 
     @property
     def staging_off(self) -> int:
@@ -471,6 +730,8 @@ class A2aConfig:
             )
         if self.counter_chunks < 1:
             raise ValueError(f"counter_chunks must be >= 1, got {self.counter_chunks}")
+        if self.sched_capacity < 0:
+            raise ValueError(f"sched_capacity must be >= 0, got {self.sched_capacity}")
         if self.chunk_plan:
             if len(self.chunk_plan) != self.counter_chunks:
                 raise ValueError(
@@ -554,8 +815,21 @@ __all__ = [
     "counter_chunks",
     "default_block_m",
     "default_chunks",
+    "waves_chunk_plan",
+    "boundary_schedule",
+    "default_schedule",
+    "link_bound",
+    "order_chunk_plan",
+    "rotated_order",
+    "BOUNDARY_MIN_WAVES",
+    "BOUNDARY_MIN_WK",
+    "LINK_BOUND_MAX_WAVES",
+    "LINK_BOUND_WK",
+    "XCDS",
+    "COUNTER_CAPACITY",
     "MAX_CHUNKS",
     "MIN_CHUNK_BYTES",
+    "WAVES_MAX_CHUNKS",
     "DEFAULT_BLOCK_M",
     "DEFAULT_BLOCK_N",
     "LARGE_BLOCK_M",

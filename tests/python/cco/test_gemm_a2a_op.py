@@ -129,6 +129,71 @@ def test_op_lands_at_the_fp8_floor(mode, quant, cases):
 
 
 @requires_world
+def test_an_explicit_chunks_above_16_is_capped_and_lands(cases):
+    """chunks=32 at M=4096, 32 row tiles of 128: a fused chunk plan holds at
+    most 16 chunks, so the op cuts 16 rather than refusing in the kernel build,
+    and at M=2048 one per row tile; eager and replayed, every block lands."""
+    ranks = cases["correct/fused/ptpc/chunks32"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    for r in ranks:
+        assert r["chunks"] == {"4096": 16, "2048": 16}, r["chunks"]
+        assert all(p == [] for p in r["plans"].values()), r["plans"]
+
+
+@requires_world
+def test_fused_default_runs_one_chunk_per_wave(cases):
+    """The fused default is the wave rule: uneven chunks at M=2048 (16 row tiles,
+    2.5 waves on 256 CUs). The split mode has no chunk plan."""
+    for r in cases["correct/fused/ptpc"]:
+        plan = r["plans"]["2048"]
+        assert sum(plan) == 2048 // 128 and len(set(plan)) > 1, r["plans"]
+        assert r["chunks"]["2048"] == len(plan), r
+    for r in cases["correct/split/ptpc"]:
+        assert all(p == [] for p in r["plans"].values()), r["plans"]
+
+
+@requires_world
+def test_even_chunks_and_the_acq_rel_counter_still_land(cases):
+    """chunk_rule="even" with ctr_order="acq_rel" is the configuration before
+    the wave rule; it stays selectable, so it stays tested."""
+    ranks = cases["correct/fused/ptpc/even"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    assert all(p == [] for r in ranks for p in r["plans"].values())
+
+
+@requires_world
+def test_the_boundary_schedule_lands(cases):
+    """schedule="boundary": a host-built tile order read from the window. It
+    applies at both M here (16 and 8 row tiles of 128, 40 N tiles), so every
+    tile was found through the table, and every block still landed."""
+    ranks = cases["correct/fused/ptpc/boundary"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    assert all(all(r["scheduled"].values()) for r in ranks), [
+        r["scheduled"] for r in ranks
+    ]
+    assert not any(any(r["scheduled"].values()) for r in cases["correct/fused/ptpc"])
+
+
+@requires_world
+def test_a_first_call_under_capture_keeps_the_kernels_own_order():
+    """The first call at an M, captured into a CUDA graph: its host-built order
+    would be copied from the host, which a capture cannot record. Under "auto"
+    (made to pick the boundary schedule) the M keeps the kernel's own order, with
+    a warning, and two replays and a later eager call land; schedule="boundary"
+    refuses the call. Its own launch: a capture that goes wrong can leave the
+    process unusable for the other cases."""
+    ranks = _run("--case", "capture_first")
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    for r in ranks:
+        assert r["warned"] and not r["scheduled"], r
+        assert r["boundary"].startswith("rejected: the first call with M="), r
+
+
+@requires_world
 @pytest.mark.parametrize("mode", ["fused", "split"])
 def test_credit_keeps_a_slow_reader_intact(mode, cases):
     """The victim reads call 1's result 50 ms late while its peers run call 2."""

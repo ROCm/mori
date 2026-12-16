@@ -78,7 +78,13 @@ from mori.ops.gemm_a2a import (
     preshuffle_b,
 )
 from mori.ops.gemm_a2a import timeline
-from mori.ops.gemm_a2a.layout import default_block_m
+from mori.ops.gemm_a2a.layout import (
+    boundary_schedule,
+    default_block_m,
+    default_schedule,
+    order_chunk_plan,
+    waves_chunk_plan,
+)
 from mori.ops.gemm_a2a.kernels_fused import (
     compile_fused_gemm_a2a,
     compile_gemm_local,
@@ -219,12 +225,52 @@ def reference_gemm(a, b, sa, sb, quant: str) -> torch.Tensor:
 #: launch, which also charges it the host's submit gap. ``b2b`` (--b2b):
 #: ``iters`` launches back to back under one event pair, five repeats, median
 #: of the per-launch mean -- how aiter's sp_qkv standalone times its epochs.
-#: ``stream``: launches back to back with an event between each, kept going
-#: for at least ``MIN_SECONDS``; median of the per-launch gaps. The GPU never
-#: waits on the host, which is what keeps a long sweep from looking idle.
+#: ``stream``: launches back to back with an event between each, for about
+#: ``MIN_SECONDS`` (a batch count every rank agrees on: ``_stream_batches``);
+#: median of the per-launch gaps. The GPU never waits on the host, which is
+#: what keeps a long sweep from looking idle.
 B2B = False
 TIMING = "sync"
 MIN_SECONDS = 3.0
+
+
+def _stream_batches(first_s: float, iters: int, min_seconds: float) -> int:
+    """Batches of 50 launches a stream loop runs, agreed by every rank.
+
+    Each fused call ends in a cross-rank barrier, so every rank has to launch
+    the same number of calls. A loop that stops on each rank's own clock
+    ("until MIN_SECONDS have passed") can stop one batch apart on two ranks
+    when MIN_SECONDS falls between their clocks at a batch's end; the rank with
+    the extra batch then waits in its barrier for peers that are waiting for it
+    in comm.barrier(), for ever. So the count comes from the first batch's time
+    and is the max over ranks.
+    """
+    n = max(-(-min_seconds // max(first_s, 1e-6)), -(-iters // 50), 1)
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        t = torch.tensor([int(n)], dtype=torch.int64)  # a CPU tensor: gloo
+        dist.all_reduce(t, op=dist.ReduceOp.MAX)
+        n = int(t.item())
+    return int(n)
+
+
+def _stream_median_us(fn, iters: int, min_seconds: float) -> float:
+    """Launches back to back with an event between each, ``_stream_batches``
+    batches of 50; the median launch gap."""
+
+    def batch():
+        ev = [torch.cuda.Event(enable_timing=True) for _ in range(51)]
+        ev[0].record()
+        for i in range(50):
+            fn()
+            ev[i + 1].record()
+        ev[-1].synchronize()
+        return [ev[i].elapsed_time(ev[i + 1]) * 1000.0 for i in range(50)]
+
+    t0 = time.monotonic()
+    gaps = batch()
+    for _ in range(_stream_batches(time.monotonic() - t0, iters, min_seconds) - 1):
+        gaps += batch()
+    return statistics.median(gaps)
 
 
 def _median_us(fn, warmup: int, iters: int, *, graph: bool = True) -> float:
@@ -246,16 +292,7 @@ def _median_us(fn, warmup: int, iters: int, *, graph: bool = True) -> float:
         fn()
     torch.cuda.synchronize()
     if TIMING == "stream":
-        gaps, t0 = [], time.monotonic()
-        while time.monotonic() - t0 < MIN_SECONDS or len(gaps) < iters:
-            ev = [torch.cuda.Event(enable_timing=True) for _ in range(51)]
-            ev[0].record()
-            for i in range(50):
-                fn()
-                ev[i + 1].record()
-            ev[-1].synchronize()
-            gaps += [ev[i].elapsed_time(ev[i + 1]) * 1000.0 for i in range(50)]
-        return statistics.median(gaps)
+        return _stream_median_us(fn, iters, MIN_SECONDS)
     if B2B or TIMING == "b2b":
         means = []
         for _ in range(5):
@@ -320,14 +357,18 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     """Everything one case needs before any window exists."""
     # All three want the [dst][M][shard_n] slab; only two of them push it
     # with the copy engine.
+    num_cus = torch.cuda.get_device_properties(local_rank).multi_processor_count
     if args.block_m == 0:
-        # mxfp8's 256 is a property of the packed A scale; ptpc's is the larger
-        # tile whenever there are at least two waves of it.
+        # mxfp8's 256 is a property of the packed A scale; ptpc's is 128 when
+        # the call is link-bound, else the larger tile whenever there are at
+        # least two waves of it -- GemmA2AOp's rule.
         args.block_m = default_block_m(
             args.m,
             args.n,
             args.quant,
-            num_cus=torch.cuda.get_device_properties(local_rank).multi_processor_count,
+            num_cus=num_cus,
+            world_size=world_size,
+            k=args.k,
         )
     needs_staging = args.mode in (
         "split-sdma",
@@ -342,9 +383,41 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     # An explicit plan is a requirement, not a preference: it is validated
     # rather than rounded, because a silently different plan is a different
     # experiment.
+    # --schedule boundary: a host-built tile order where it applies (else the
+    # kernel's own), written into the window by _run_case.
+    order = None
+    schedule = args.schedule
+    if schedule == "auto":
+        schedule = default_schedule(
+            args.m // args.block_m, args.n // args.block_n, world_size, args.k, num_cus
+        )
+    if args.mode == "fused-sdma" and schedule == "boundary":
+        order = boundary_schedule(
+            args.m // args.block_m,
+            args.n // world_size // args.block_n,
+            world_size,
+            rank,
+            num_cus,
+        )
     plan = ()
     if needs_sdma and args.chunk_plan:
         plan = tuple(int(t) for t in args.chunk_plan.split(","))
+        chunks = len(plan)
+    elif args.mode == "fused-sdma" and args.chunk_rule == "waves":
+        # GemmA2AOp's default: one chunk per GEMM wave, of the order it runs.
+        if order is not None:
+            plan = order_chunk_plan(
+                order,
+                args.m // args.block_m,
+                args.n // world_size // args.block_n,
+                world_size,
+                rank,
+                num_cus,
+            )
+        else:
+            plan = waves_chunk_plan(
+                args.m // args.block_m, args.n // args.block_n, num_cus
+            )
         chunks = len(plan)
     cfg = a2a_config(
         world_size=world_size,
@@ -355,7 +428,13 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         staged=needs_staging,
         counter_chunks=chunks,
         chunk_plan=plan,
+        sched_capacity=len(order) if order is not None else 0,
     )
+    sched_codes = None
+    if order is not None:
+        sched_codes = torch.tensor(
+            [bm * cfg.n_blocks + bn for bm, bn in order], dtype=torch.int32
+        )
     a, b, sa, sb = make_operands(rank, args.m, args.n, args.k, args.quant)
     b_shuf = preshuffle_b(b)
 
@@ -387,6 +466,7 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         stamp_drain=stamp_drain,
         stamp_grid=stamp_grid if args.timeline else 0,
         n_stamps=n_stamps if args.timeline else 0,
+        sched_codes=sched_codes,
     )
 
 
@@ -406,6 +486,10 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
     # case: the election counters, flags and credits are read before they are
     # written, and a previous case's residue would elect on the wrong count.
     from_gpu_ptr(mem.ptr, (alloc_bytes,), torch.uint8).zero_()
+    if P.sched_codes is not None:
+        from_gpu_ptr(
+            mem.ptr + cfg.sched_off, (P.sched_codes.numel(),), torch.int32
+        ).copy_(P.sched_codes)
     recv = from_gpu_ptr(
         mem.ptr + cfg.recv_off,
         (world_size * args.m, cfg.shard_n),
@@ -457,6 +541,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             stamp_off=stamp_off,
             war_credit=not args.no_war_credit,
             emit_put=not args.no_put,
+            ctr_order=args.ctr_order,
+            sched_off=cfg.sched_off if P.sched_codes is not None else 0,
         )
     else:
         gemm = compile_gemm_local(
@@ -613,6 +699,10 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
                 flush=True,
             )
 
+    if args.print_hash:
+        got = c if args.mode == "gemm-only" else recv
+        tag = f"{args.mode}-m{args.m}"
+        print(f"OUTHASH {tag} rank={rank} {_outhash(got)}", flush=True)
     us = _median_us(once, args.warmup, args.iters, graph=not args.no_graph)
     stamps = None
     if args.timeline:
@@ -695,6 +785,9 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "block_m": args.block_m,
             "chunks": chunks,
             "chunk_plan": list(cfg.chunk_tiles) if needs_sdma else [],
+            "chunk_rule": args.chunk_rule,
+            "ctr_order": args.ctr_order,
+            "schedule": "boundary" if P.sched_codes is not None else "rotated",
             "us": max(g["us"] for g in gathered),
             "rel_l2": rel_l2,
             "validated": all(g["ok"] for g in gathered),
@@ -705,6 +798,15 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
         return result
 
     return None
+
+
+def _outhash(t):
+    """sha256 of a tensor's bytes, for a bit-exact A/B of two builds."""
+    import hashlib
+
+    return hashlib.sha256(
+        t.contiguous().view(-1).view(torch.uint8).cpu().numpy().tobytes()
+    ).hexdigest()
 
 
 def run(args) -> int:
@@ -757,6 +859,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="row tiles per chunk, comma-separated, e.g. 1,3,8,3,1; must sum to "
         "m/block_m and overrides --chunks",
     )
+    p.add_argument(
+        "--chunk-rule",
+        choices=("", "waves"),
+        default="",
+        help="waves: one chunk per GEMM wave (layout.waves_chunk_plan), "
+        "GemmA2AOp's default; fused-sdma only, overrides --chunks but not "
+        "--chunk-plan",
+    )
+    p.add_argument(
+        "--schedule",
+        choices=("rotated", "boundary", "auto"),
+        default="rotated",
+        help="fused-sdma's tile order: the kernel's own, layout.boundary_schedule "
+        "where it applies, or auto (layout.default_schedule, GemmA2AOp's default); "
+        "the result row says which ran",
+    )
+    p.add_argument(
+        "--ctr-order",
+        choices=("monotonic", "acq_rel"),
+        default="monotonic",
+        help="the chunk counter's ordering; acq_rel is the earlier default",
+    )
     p.add_argument("--staging-store", choices=("buffer", "copy"), default="buffer")
     p.add_argument("--sdma-queues", type=int, default=1)
     p.add_argument("--warmup", type=int, default=3)
@@ -775,6 +899,11 @@ def build_parser() -> argparse.ArgumentParser:
         "by construction and validation is skipped",
     )
     p.add_argument("--skip-validation", action="store_true")
+    p.add_argument(
+        "--print-hash",
+        action="store_true",
+        help="print OUTHASH <tag> rank=<r> <sha256> of the validated output",
+    )
     p.add_argument(
         "--no-war-credit",
         action="store_true",
