@@ -129,6 +129,39 @@ def test_op_lands_at_the_fp8_floor(mode, quant, cases):
 
 
 @requires_world
+@pytest.mark.parametrize("mode", ["fused", "split"])
+def test_bf16_op_lands_with_a_ragged_shard_and_a_partial_tile(mode, cases):
+    """quant="bf16": a shard of 1.5 tiles (ragged) and an M of 3.5 row tiles
+    (partial), alternating with a whole-tile M, then graph replays at the
+    partial M; every received block, from every source, against fp32."""
+    ranks = cases[f"correct/{mode}/bf16"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    for r in ranks:
+        assert sorted(r["plans"]) == ["2048", "896"], r["plans"]
+        if mode == "fused":
+            # One chunk per wave over the partial M's 4 row tiles of 256.
+            assert sum(r["plans"]["896"]) == 4, r["plans"]
+        else:
+            assert all(p == [] for p in r["plans"].values()), r["plans"]
+
+
+@requires_world
+def test_bf16_op_lands_in_several_chunks(cases):
+    """quant="bf16" at MiniMax-H3's shard, 2688 columns (88 N tiles over 8
+    destinations): more than one wave at both M, so the wave rule cuts several
+    chunks, at the partial M too, where the last ends in the partial tile."""
+    ranks = cases["correct/fused/bf16/wide"]
+    bad = [(i, r["checks"]) for i, r in enumerate(ranks) if not r["ok"]]
+    assert not bad, bad
+    for r in ranks:
+        plans = r["plans"]
+        assert sorted(plans) == ["2048", "896"], plans
+        assert sum(plans["2048"]) == 8 and sum(plans["896"]) == 4, plans
+        assert all(len(p) > 1 for p in plans.values()), plans
+
+
+@requires_world
 def test_an_explicit_chunks_above_16_is_capped_and_lands(cases):
     """chunks=32 at M=4096, 32 row tiles of 128: a fused chunk plan holds at
     most 16 chunks, so the op cuts 16 rather than refusing in the kernel build,
@@ -220,6 +253,9 @@ def test_constructor_refuses_what_would_return_wrong_bytes():
         assert r["k128"].startswith("rejected: ValueError"), r
         assert r["one_queue"] == "accepted", r
         assert r["two_queues"].startswith("rejected: RuntimeError"), r
+        assert r["bf16_ragged"] == "accepted", r
+        assert r["bf16_n_not_granules"].startswith("rejected: ValueError"), r
+        assert r["bf16_k64"].startswith("rejected: ValueError"), r
 
 
 @requires_world

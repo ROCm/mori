@@ -85,6 +85,10 @@ PACK_BYTES = 16  # the 16B pack the copy kernels index in
 # for the same reason.
 DEFAULT_BLOCK_M = 128
 DEFAULT_BLOCK_N = 256
+#: The bf16 GEMM's narrow N tile (gemm_ar's ``narrow_bf16_store``). The fp8 GEMM
+#: takes DEFAULT_BLOCK_N only.
+BLOCK_N_NARROW = 128
+BLOCK_N_CHOICES = (BLOCK_N_NARROW, DEFAULT_BLOCK_N)
 
 #: mxfp8's BLOCK_M, and it is not a preference. The kernel packs a lane's four
 #: M tiles into one dword and selects the byte with the MFMA's ``opsel``, which
@@ -478,16 +482,55 @@ class A2aConfig:
 
     @property
     def m_tiles(self) -> int:
-        return self.m // self.block_m
+        """Row tiles, the last one partial when ``block_m`` does not divide ``m``
+        (``partial_m``)."""
+        return -(-self.m // self.block_m)
 
     @property
     def n_blocks(self) -> int:
-        return self.n // self.block_n
+        """N tiles over all destinations: ``n_blocks_per_peer`` each."""
+        return self.world_size * self.n_blocks_per_peer
 
     @property
     def n_blocks_per_peer(self) -> int:
-        """N tiles inside one destination's shard. A tile never straddles two."""
-        return self.shard_n // self.block_n
+        """N tiles inside one destination's shard. A tile never straddles two:
+        when ``block_n`` does not divide the shard (``ragged_n``), the shard's
+        last tile is shifted back to end on its last column and overlaps the
+        one before it."""
+        return -(-self.shard_n // self.block_n)
+
+    @property
+    def ragged_n(self) -> bool:
+        """The shard is not whole N tiles: its last tile starts at
+        ``shard_n - block_n`` (the bf16 GEMM only, see ``tile_col``)."""
+        return self.shard_n % self.block_n != 0
+
+    @property
+    def partial_m(self) -> bool:
+        """The last row tile runs past ``m``: its rows past ``m`` read zeros and
+        are not stored, and the chunks are counted in 128-row granules (the bf16
+        GEMM only, see ``granule_plan``)."""
+        return self.m % self.block_m != 0
+
+    def tile_col(self, block_n: int) -> int:
+        """First output column of N tile ``block_n``: ``j * block_n`` into its
+        destination's shard, or, for a ragged shard's last tile, the shard's
+        last ``block_n`` columns."""
+        dest, j = divmod(block_n, self.n_blocks_per_peer)
+        return dest * self.shard_n + min(j * self.block_n, self.shard_n - self.block_n)
+
+    @property
+    def m_granules(self) -> int:
+        return self.m // TILE_M_GRANULE
+
+    def granule_plan(self) -> tuple[int, ...]:
+        """``chunk_tiles`` in 128-row granules, the partial last tile's missing
+        granules taken off the last chunk: the plan a GEMM with ``partial_m``
+        counts and posts in, so every put is the chunk's exact rows."""
+        per = self.block_m // TILE_M_GRANULE
+        plan = [t * per for t in self.chunk_tiles]
+        plan[-1] -= self.m_tiles * per - self.m_granules
+        return tuple(plan)
 
     @property
     def tiles_per_peer(self) -> int:
@@ -694,39 +737,41 @@ class A2aConfig:
             )
         if self.m < 1 or self.n < 1:
             raise ValueError(f"m and n must be positive, got m={self.m} n={self.n}")
-        for name, value, granule in (
-            ("block_m", self.block_m, TILE_M_GRANULE),
-            ("block_n", self.block_n, DEFAULT_BLOCK_N),
-        ):
-            if value < granule or value % granule:
-                raise ValueError(
-                    f"{name}={value} must be a positive multiple of {granule}: the "
-                    f"GEMM's MFMA tiling and LDS staging are written for that "
-                    f"granule"
-                )
-        if self.block_n != DEFAULT_BLOCK_N:
+        if self.block_m < TILE_M_GRANULE or self.block_m % TILE_M_GRANULE:
             raise ValueError(
-                f"block_n must be exactly {DEFAULT_BLOCK_N}: the epilogue always "
-                f"compiles with permlane, whose lane transpose is written for "
-                f"that width"
+                f"block_m={self.block_m} must be a positive multiple of "
+                f"{TILE_M_GRANULE}: the GEMM's MFMA tiling and LDS staging are "
+                f"written for that granule"
+            )
+        if self.block_n not in BLOCK_N_CHOICES:
+            raise ValueError(
+                f"block_n must be one of {BLOCK_N_CHOICES}, got {self.block_n}: the "
+                f"fp8 epilogue's permlane transpose is written for "
+                f"{DEFAULT_BLOCK_N}, and the bf16 GEMM also stores a {BLOCK_N_NARROW}-"
+                f"wide tile, for a shard that is not a whole number of "
+                f"{DEFAULT_BLOCK_N}-wide ones"
             )
         # The rule this operation turns on. A destination owns a contiguous run
-        # of columns; if that run were not a whole number of N tiles, one GEMM
-        # tile would span two destinations and its 256-wide store would have to
-        # be split -- which is the case the compact receive layout exists to
-        # avoid.
-        if self.n % (self.world_size * self.block_n):
+        # of columns, and no GEMM tile may span two of them -- its store would
+        # have to be split, which is the case the compact receive layout exists
+        # to avoid. A shard that is not whole N tiles shifts its last tile back
+        # inside it (``tile_col``): whole 128-column granules, at least a tile.
+        if self.n % self.world_size or self.shard_n % BLOCK_N_NARROW:
             raise ValueError(
-                f"n={self.n} must be a multiple of world_size*block_n="
-                f"{self.world_size * self.block_n} so each destination's shard is "
-                f"a whole number of N tiles; with n%world_size==0 alone a tile can "
-                f"straddle two destinations and its store cannot stay contiguous"
+                f"n={self.n} must be a multiple of world_size*{BLOCK_N_NARROW}="
+                f"{self.world_size * BLOCK_N_NARROW} so each destination's shard is "
+                f"whole {BLOCK_N_NARROW}-column granules; a tile that straddled two "
+                f"destinations could not keep its store contiguous"
             )
-        if self.m % self.block_m:
+        if self.shard_n < self.block_n:
             raise ValueError(
-                f"m={self.m} must be a multiple of block_m={self.block_m}: the "
-                f"completion counters count whole tiles, so a partial row tile "
-                f"would never complete its chunk"
+                f"shard_n={self.shard_n} is narrower than block_n={self.block_n}: "
+                f"a tile cannot fit inside one destination's shard"
+            )
+        if self.m % TILE_M_GRANULE:
+            raise ValueError(
+                f"m={self.m} must be a multiple of {TILE_M_GRANULE}: the completion "
+                f"counters count whole {TILE_M_GRANULE}-row granules"
             )
         if self.counter_chunks < 1:
             raise ValueError(f"counter_chunks must be >= 1, got {self.counter_chunks}")
@@ -832,6 +877,8 @@ __all__ = [
     "WAVES_MAX_CHUNKS",
     "DEFAULT_BLOCK_M",
     "DEFAULT_BLOCK_N",
+    "BLOCK_N_NARROW",
+    "BLOCK_N_CHOICES",
     "LARGE_BLOCK_M",
     "LARGE_TILE_MIN_WAVES",
     "MXFP8_BLOCK",

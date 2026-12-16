@@ -1,7 +1,8 @@
-# mori.ops.gemm_a2a — fp8 GEMM fused with an all-to-all
+# mori.ops.gemm_a2a — fp8 or bf16 GEMM fused with an all-to-all
 
 Measurements for `mori.ops.gemm_a2a`, the column-sharded all-to-all fused into
-the epilogue of mori's 8-wave fp8 GEMM.
+the epilogue of mori's 8-wave fp8 GEMM (`GemmA2AOp`), and of its 8-wave bf16
+GEMM (`compile_bf16_gemm_a2a`; see "BF16 — MiniMax-H3's QKV at P=8" below).
 
 ## What the operator is
 
@@ -510,23 +511,102 @@ copy engine's per-put cost dominates and LSA may be the better transport --
 aiter #6689 uses peer stores below 256 rows per rank. The removed kernels are in
 this branch's history.
 
+## BF16 — MiniMax-H3's QKV at P=8
+
+`kernels_fused_bf16.compile_bf16_gemm_a2a` is the fused path on a bf16 GEMM:
+`gemm_ag`'s 8-wave bf16 mainloop (bf16 `A [M, K]` and `B [N, K]` as stored, no
+preshuffle, no scales) with this op's destination map, staging store and tail,
+at 128x128, 128x256, 256x128 or 256x256. `GemmA2AOp(quant="bf16")` runs it at
+256x256 with the fused defaults below: `op(a, b)`, bf16 `a [M, K]` and the
+weight `b [N, K]` as stored, no scales, `M` padded to 128 rows (`padded_m`).
+The bench's `--quant bf16` and `tests/python/cco/test_gemm_a2a.py` call
+`compile_bf16_gemm_a2a` directly.
+
+The shape it was built for is MiniMax-H3's DiT under Ulysses-8: `K = 5376`,
+`N = 21504` (q|k|v, 56 heads of 128 each), so a rank's shard is 2688 columns,
+and `M = 3968 / 7808 / 11520` tokens per rank (5 / 10 / 15 s of 768p video).
+Neither is whole 256-wide tiles -- the shard is 10.5 of them, M 15.5 and 30.5
+-- and the bf16 kernel takes both:
+
+* **A ragged shard** (`cfg.ragged_n`). A destination gets
+  `ceil(shard_n / BLOCK_N)` column tiles and the last is shifted back to end on
+  the shard's last column, so it recomputes and stores its neighbour's last 128
+  columns again -- the same bytes, since every tile accumulates the same K
+  steps in the same order. 2688 columns take 11 tiles where 10.5 would do:
+  4.8% more tiles, which cost the GEMM 1–4% here (below).
+* **A partial last row tile** (`cfg.partial_m`). Its rows past `M` load zeros
+  and are not stored, and the tail counts that tile in 128-row granules
+  (`A2aConfig.granule_plan()`), so the last chunk's put moves exactly the rows
+  that exist.
+
+The shard must still be whole 128-column granules and `M` whole 128-row
+granules (2688 = 21 x 128, 3968 = 31 x 128).
+
+**The tile is most of it.** At 256x256 the FlyDSL bf16 GEMM runs close to
+hipBLASLt; at smaller tiles it does not. The GEMM alone in plain memory at
+M = 11520: hipBLASLt (`torch.mm`) 1866 us, FlyDSL 256x256 1932, 256x128 2367,
+128x256 2976, 128x128 3133 us. A first cut at 128x128 put the fused path at
+about 1290 us at M = 3968, against 835 us at 256x256 below.
+
+Measured on one node of 8x MI355X (bare metal; torch 2.11.0+rocm10.0.0, FlyDSL
+0.4.2; 2026-12-11), stream timing as above, two interleaved rounds, the better
+one shown (spread 0.0–2.9%). Every case validated against an fp32 reference
+(relL2 1.66e-3), and `split-rccl`, `split-sdma` and the fused path received the
+same bytes on every rank. The **torch path** is what SGLang runs around this
+projection under Ulysses: `torch.mm` (hipBLASLt) into `[M, N]`, a copy into
+`[dst][M][shard]`, then `all_to_all_single` (`bench_torch_ulysses.py`; same
+node, same timing, two runs within 0.7%). Times in us:
+
+| M | torch path | its torch.mm | gemm-only | split-rccl | split-sdma | fused | vs torch path |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 3968 | 1266 | 664 | 740 | 1216 | 1096 | **835** | -34.1% |
+| 7808 | 2467 | 1324 | 1405 | 2310 | 2098 | **1554** | -37.0% |
+| 11520 | 3648 | 1943 | 2021 | 3388 | 3103 | **2215** | -39.3% |
+
+"fused" is the op's default chunk rule and schedule (`--chunk-rule waves
+--schedule auto`): one chunk per GEMM wave, 6 / 11 / 16 chunks, and the rotated
+schedule, which `auto` picks here (`world_size * K` is below the boundary
+schedule's region).
+
+What is left, in three parts:
+
+* `gemm-only` (the GEMM with a plain `[M, N]` C) is 4–11% slower than
+  hipBLASLt at these shapes, its partial row tile included.
+* Staged per destination, as the split modes and the fused path store C, the
+  ragged shard adds 1–4%. In one process, in another run on this node,
+  `gemm-staging` took 760 / 1439 / 2105 us against `gemm-only`'s 740 / 1426 /
+  2023 us.
+* The fused path is 73–121 us over that staged GEMM (834 / 1560 / 2217 us in
+  the same run).
+
 ## Shape constraints
 
-`validate()` rejects `n % (world_size * block_n) != 0`, which for P=8 and
-block_n=256 means **N must be a multiple of 2048**. That is not an arbitrary
-tile rule: a destination's column run has to be a whole number of GEMM tiles or
-a tile straddles two destinations and its store cannot stay contiguous.
+`validate()` takes a shard of whole 128-column granules
+(`n % (world_size * 128) == 0`), at least one tile wide, and an `m` of whole
+128-row granules. What a kernel stores is narrower:
+
+* **The fp8 kernel, and so `GemmA2AOp` with an fp8 `quant`, stores whole tiles:**
+  `n % (world_size * 256) == 0`, which for P=8 means **N must be a multiple of
+  2048**, and `m % block_m == 0`. That is not an arbitrary tile rule: a
+  destination's column run has to be a whole number of GEMM tiles or a tile
+  straddles two destinations and its store cannot stay contiguous. The op
+  checks N before it allocates, and `compile_fused_gemm_a2a` refuses a ragged
+  shard or a partial row tile.
+* **The bf16 kernel also takes a ragged shard and a partial last row tile**
+  (above), and so does `GemmA2AOp(quant="bf16")`: N a multiple of
+  `world_size * 128` with a shard at least 256 wide, M a multiple of 128.
 
 Checked against real QKV widths at P=8:
 
-| model | K | N | s | validate |
-|---|---:|---:|---:|---|
-| Llama-3.1-8B | 4096 | 6144 | 768 | ok |
-| Llama-3.1-70B | 8192 | 10240 | 1280 | ok |
-| Qwen2.5-72B | 8192 | 10240 | 1280 | ok |
-| Qwen3-32B | 5120 | 10240 | 1280 | ok |
-| Llama-3.1-405B | 16384 | 18432 | 2304 | ok |
-| Qwen3-235B-A22B | 4096 | 9216 | 1152 | **rejected** |
+| model | K | N | s | fp8 kernel | bf16 kernel, 256x256 (`quant="bf16"`) |
+|---|---:|---:|---:|---|---|
+| Llama-3.1-8B | 4096 | 6144 | 768 | ok | ok |
+| Llama-3.1-70B | 8192 | 10240 | 1280 | ok | ok |
+| Qwen2.5-72B | 8192 | 10240 | 1280 | ok | ok |
+| Qwen3-32B | 5120 | 10240 | 1280 | ok | ok |
+| Llama-3.1-405B | 16384 | 18432 | 2304 | ok | ok |
+| Qwen3-235B-A22B | 4096 | 9216 | 1152 | **rejected** | ragged, 4.5 tiles |
+| MiniMax-H3 (DiT) | 5376 | 21504 | 2688 | **rejected** | ragged, 10.5 tiles |
 
 Qwen3-235B has 4 KV heads, so `N = (64 + 2*4) * 128 = 9216` and `9216 / 2048`
 is not an integer. The deeper constraint is that it has fewer KV heads than
@@ -536,8 +616,9 @@ condition showing up in this kernel, not a separate limitation.
 Head alignment is exact for the others and needs no padding: 70B's `s = 1280`
 is 8 q heads + 1 k + 1 v at 128 each, which is one whole GQA group per rank.
 
-`m` must also be a multiple of `block_m`; `default_block_m` only picks 256 when
-it divides `m`.
+For the fp8 kernel `m` must also be a multiple of `block_m`; `default_block_m`
+only picks 256 when it divides `m`. The bf16 kernel takes any `m` of whole
+128-row granules at either tile height.
 
 ## Reproducing
 
@@ -586,6 +667,17 @@ MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
   python -m torch.distributed.run --standalone --nproc_per_node=8 \
   benchmark/cco/flydsl/gemm_a2a/sweep_inproc.py --suite models --arms confirm --out c8.jsonl
 # ... and with HIP_VISIBLE_DEVICES=0,1,2,3, --nproc_per_node=4 and --suite minimax at P=4
+
+# bf16: one cell of the MiniMax-H3 table (--mode gemm-only | split-sdma |
+# split-rccl for its other columns), then the torch path around both projections
+MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo \
+  python -m torch.distributed.run --standalone --nproc_per_node=8 \
+  benchmark/cco/flydsl/gemm_a2a/bench_gemm_a2a.py --quant bf16 --block-m 256 \
+  --block-n 256 -m 7808 -n 21504 -k 5376 --mode fused-sdma --chunk-rule waves \
+  --schedule auto --timing stream
+MORI_SOCKET_IFNAME=lo \
+  python -m torch.distributed.run --standalone --nproc_per_node=8 \
+  benchmark/cco/flydsl/gemm_a2a/bench_torch_ulysses.py --out torch_path.jsonl
 ```
 
 `sweep_inproc.py` skips the rows its `--out` already holds, so a sweep that was

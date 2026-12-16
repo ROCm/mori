@@ -20,8 +20,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
-# Fused fp8 GEMM + all-to-all over cco. See README.md for the design and the
-# measurements.
+# Fused fp8 or bf16 GEMM + all-to-all over cco. See README.md for the design and
+# the measurements.
 #
 # The GEMM itself is `gemm_ar`'s: this op differs in where C goes, not in how it
 # is computed, so `_gemm_a8w8_8wave.py`, `_compat.py` and `_shuffle.py` are
@@ -45,6 +45,7 @@ from ..gemm_ar import preshuffle_b
 _LAZY = {
     "GemmA2AOp": "op",
     "build_sdma_phases": "kernels_sdma",
+    "compile_bf16_gemm_a2a": "kernels_fused_bf16",
     "compile_fused_gemm_a2a": "kernels_fused",
     "compile_gemm_local": "kernels_fused",
 }
@@ -55,6 +56,7 @@ __all__ = [
     "MAX_WORLD",
     "a2a_config",
     "build_sdma_phases",
+    "compile_bf16_gemm_a2a",
     "compile_fused_gemm_a2a",
     "compile_gemm_local",
     "counter_chunks",
