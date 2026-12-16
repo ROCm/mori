@@ -1283,7 +1283,7 @@ def compile_mega_moe_stage1(
     swiglu_alpha: float = 1.702, coh: int = 0, w2_args: bool = False, wide_wt: int = -1, stamps: int = 0,
     skew_rows: int = 0, g1_pf: int = 0, g2_pf: int = 0, g1_sk: int = 0, g1_sk_alt: bool = False,
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
-    prod_early: int = 0, prod_spread: int = 0,
+    prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1331,6 +1331,12 @@ def compile_mega_moe_stage1(
     # fetch-add returns behind one row of its wave instead of all the token's rows.
     PROD_SPREAD = int(prod_spread)
     assert PROD_SPREAD >= 0
+    # mori g1_rev (role E2): the first G1_REV claims of an XCD slice take its first-round positions in reverse
+    # order. The producers claim last (after their sends), and a producer CTA is the older one of its CU, whose
+    # weight stream runs ~1.5x faster than its sibling's: reversed, they take the slice's first m-tiles whole, so
+    # those m-tiles' GEMM2 can start a round earlier. (A permutation of the claims: every unit runs as before.)
+    G1_REV = int(g1_rev)
+    assert G1_REV >= 0
     assert not STAMPS or (num_cu * grid_mult <= STAMP_MAX_CTAS and not v41_shared)
     # mori: coh >= 1 wide BF16 scatter store: 0 plain, 1 two 8 B system stores (slow), 2 (default) one 16 B sc0 sc1
     assert wide_wt in (-1, 0, 1, 2)
@@ -1461,6 +1467,7 @@ def compile_mega_moe_stage1(
     # pieces fit one round over its CTAs (see G1_SK_SLOT); 0 = off.
     G1_SK = int(g1_sk) if int(g1_sk) > 1 else 0
     assert G1_SK in (0, 2, 4)
+    assert not (G1_SK and G1_REV), "g1_rev: the claims of a g1_sk slice are not positions"
     # g1_sk_alt: odd XCD slices split their first units (the m-tile they share with the even slice before them, so
     # one m-tile per slice pair waits for pieces) and start GEMM2 past those m-tiles.
     G1_SK_ALT = bool(g1_sk_alt) and bool(G1_SK)
@@ -1604,6 +1611,7 @@ def compile_mega_moe_stage1(
         f"{f'_pp{PAIR_PLAN}' if PAIR_PLAN else ''}"
         f"{f'_pf{PLAN_FAST}' if PLAN_FAST else ''}{'_pl' if PROD_LEAN else ''}{f'_cl{COMB_LEAN}' if COMB_LEAN > 1 else '_cl' if COMB_LEAN else ''}"
         f"{'_ptr' if PROD_PTR else ''}{f'_pe{PROD_EARLY}' if PROD_EARLY else ''}{f'_ps{PROD_SPREAD}' if PROD_SPREAD else ''}"
+        f"{f'_g1r{G1_REV}' if G1_REV else ''}"
     )
 
     @flyc.jit
@@ -2476,6 +2484,9 @@ def compile_mega_moe_stage1(
                     if pend_m2 >= fx.Int32(0):
                         _count_tile(pend_m2)
                 unit = shard_base + local_work
+                if const_expr(G1_REV):
+                    rev_n = (shard_work < fx.Int32(G1_REV)).select(shard_work, fx.Int32(G1_REV))
+                    unit = shard_base + (local_work < rev_n).select(rev_n - fx.Int32(1) - local_work, local_work)
                 if const_expr(N_MAJOR):
                     # Only a rank with a hot expert pays for the reordering.
                     if skew != fx.Int32(0):

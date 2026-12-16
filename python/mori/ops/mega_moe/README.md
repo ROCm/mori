@@ -230,7 +230,13 @@ with no host work. The weights are the same `MegaMoeWeights`.
   per bucket, so per rank in one call. EP4 has its own tables
   (`KERNEL_KWARGS_EP4`, from aiter's EP4 tune of the same kernel) and
   `OVERRIDES_EP4`: EP8's settings, measured again at EP4, except the extra
-  producer CTAs (no gain at EP4).
+  producer CTAs (no gain at EP4). At EP4, buckets 64, 128 and 256 (every rank
+  has 32 one-expert m-tiles, so 1.5 rounds of GEMM1 units) reverse the first
+  round of GEMM1 claims of each XCD slice (`g1_rev`): the producer CTAs claim
+  last and stream weights ~1.5x faster than the other CTA of their CU, so they
+  take the slice's first m-tiles. Buckets 64 and 128 (one build) also keep
+  every CTA in GEMM1 until the slice is claimed (`g2_early` off), so the
+  producers run the second round, and keep two W2 steps in flight.
 - **Memory.** The window holds every source's token rows, the routes, the
   counters and the combine input: 36.9 MiB at capacity 256, 73.8 MiB at 512
   (EP4: 18.7 and 37.4 MiB).

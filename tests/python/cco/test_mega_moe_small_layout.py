@@ -335,10 +335,14 @@ def test_overrides(cap, layout):
             4,
             True,
         )
-    # two W2 steps in flight in bucket 128: EP8 cap 512 only (measured there)
-    assert kw_of(128).get("g2_pf") == (
-        2 if (layout == C.LAYOUT and cap == 512) else None
-    )
+    # two W2 steps in flight in bucket 128: EP8 cap 512 and EP4 (measured at each)
+    assert kw_of(128).get("g2_pf") == (2 if (layout == EP4 or cap == 512) else None)
+    if layout == EP4:
+        # the producers take each XCD slice's first m-tiles (g1_rev); buckets 64 and 128 one build
+        assert all(kw_of(b)["g1_rev"] == 64 for b in (64, 128, 256))
+        assert kw_of(64) == kw_of(128)
+    else:
+        assert not any(kw_of(b).get("g1_rev") for b in C.buckets(cap, layout))
     _, table, ovr = C.TABLES[layout]
     for b in C.buckets(cap, layout):
         src = C._extra(cap, layout).get(b, b)

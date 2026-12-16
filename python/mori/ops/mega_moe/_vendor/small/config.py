@@ -698,6 +698,7 @@ EXTRA_KWARGS = (
     "g1_sk_alt",
     "pair_plan",
     "prod_early",
+    "g1_rev",
 )
 #: flag / fence kwargs kept equal in every bucket of a capacity, by choice (one flag scheme per capacity; peers and the
 #: next call read the same words either way); the others (ring depths, split-K, pairing, num_dispatch_cu) may differ
@@ -1549,11 +1550,28 @@ KERNEL_KWARGS_EP4 = {
 #: (-3..-10), streamed W1 in bucket 128 (warm -6..-15, cold -46..-60 us at T 96-176), 128-row pairs + two W2 steps at
 #: T 512 (-41..-49), the lean flag set (-2..-8 where it shows); not the extra producer CTAs of buckets 32-128 (no
 #: gain in either order: -4..+6 us), so their num_dispatch_cu stays aiter's.
+#: EP4 only (4 ranks, cap 512, chain of 4 back-to-back calls, both build orders, warm and 1 GiB cold): in
+#: buckets 64-256 every rank has 32 one-expert m-tiles, 1.5 rounds of GEMM1 units over the grid. The producers, the
+#: faster CTA of their CU (~48 vs ~77 us a unit), claim last: g1_rev hands them a slice's first m-tiles, and in
+#: buckets 64 / 128 every CTA stays in GEMM1 until its slice is claimed (g2_early off), so the producers also run the
+#: second round (T 128: the last m-tile's GEMM1 ends ~27 us earlier), with two W2 steps in flight (g2_pf); buckets
+#: 64 and 128 are then one build (aiter's bucket 64 already has g2_early off).
+#: Per call vs without: T 48-95 -2 / -4 us (warm / cold), 96-176 -1..-9 / -7..-14, 192-208 -1..-4 / -3..-7, 256
+#: -1..-5, 216 neutral.
+_EP4_ROWS = {
+    64: dict(g1_rev=64, g2_pf=2),
+    128: dict(g1_rev=64, g2_early=(0, 0), g2_pf=2),
+    256: dict(g1_rev=64),
+}
+#: EP8's keys not carried to EP4 (measured only at EP8, or no gain at EP4)
 _EP8_ONLY = {(cap, b): {"num_dispatch_cu"} for cap in OVERRIDES for b in OVERRIDES[cap]}
 _EP8_ONLY[512, 128] = {"num_dispatch_cu", "g2_pf"}
 OVERRIDES_EP4 = {
     cap: {
-        b: {k: v for k, v in o.items() if k not in _EP8_ONLY[cap, b]}
+        b: {
+            **{k: v for k, v in o.items() if k not in _EP8_ONLY[cap, b]},
+            **_EP4_ROWS.get(b, {}),
+        }
         for b, o in rows.items()
     }
     for cap, rows in OVERRIDES.items()
