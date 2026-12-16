@@ -162,6 +162,24 @@ again says it was needed only in a chain): protect it. An older store whose stat
 store stays too small with the table, the result says so (`why.lost_share_after`): no table of
 these classes makes up for the space.
 
+Measured on one node (Kimi-K3.1-Pro on vLLM, TP8 on 8 MI355X, the connector's classes, 64 GB DRAM
+over 400 GB SSD, agentic traces with 1 output token, periodic checkpoints every 9,216 tokens; an
+hour of load under the default tables, `tune` on its profile with the prompt-end resume point
+protected, an hour under that table; one run each):
+
+| Sessions | | Requests | Prompt tokens a second | From a cache | SSD written |
+|---|---|---|---|---|---|
+| 96 | default tables | 385 | 19,155 | 6.1 % | 4,636 GB |
+| 96 | tuned | 475 | 24,418 | 24.8 % | 1,394 GB |
+| 48 | default tables | 362 | 20,282 | 8.8 % | 4,653 GB |
+| 48 | tuned | 1,021 | 50,440 | 64.1 % | 999 GB |
+
+Both tables decline the six mid-prompt checkpoint classes (two thirds of what the store held, 2 to
+9 GB of reads in the hour). At 96 sessions the result says the store stays too small (83 % of the
+chain keys asked for again were dropped under the tuned table too); at 48 what is left fits. On
+the engine's stock settings (no periodic checkpoints) the same 96 sessions leave 5 % of the space
+to cut, and the result says the store is too small rather than offer that as a remedy.
+
 ## Limits it brings
 
 - `umbp_no_refused.<pool>.<tag>`: the share of a class's puts that are refused for lack of room
