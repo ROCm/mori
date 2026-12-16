@@ -478,8 +478,9 @@ class MegaMoeOp:
         # Token indices are packed with ``log2(max_tok)`` bits; the windows hold at least 16 rows, and one
         # pass's tokens (a call of more runs as several passes, _call_passes)
         self.m_max = m_max
-        # MM_PASS_MAX: at most this many tokens a pass (a power of two; alike on every rank). M3 EP4, 16384 vs one
-        # 32768 pass (both orders): -2.3 % at T 32768, -1 % at 4096-16384 and 28672, +2.4 % at 20480
+        # MM_PASS_MAX: at most this many tokens a pass (a power of two; alike on every rank). M3 EP4 (with the
+        # 4-rank MM_G1_EARLY default), 16384 vs one 32768 pass, both orders: -0.4..-0.9 % at T 8192, 16384 and 32768,
+        # 0..+1.3 % at 24576
         self.max_tok = _pass_tok(world, max(16, min(m_max, env("MM_PASS_MAX", 1 << 15))), hidden, topk, epr, inter)
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.num_cu = torch.cuda.get_device_properties(self.device).multi_processor_count

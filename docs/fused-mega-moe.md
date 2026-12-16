@@ -254,8 +254,8 @@ op.warmup(expert_weights=layers[0])
   16384 tokens runs as two passes (section 7), at the same time as two calls.
 - EP4 (4 ranks x 32 experts) is the same code with `world=4`; one pass holds
   32768 tokens. `MM_PASS_MAX=16384` (the same on every rank) runs larger calls
-  as 16384-token passes instead: 0.7-2 % faster at T 4096-16384 and 32768,
-  0.3 % slower at 24576.
+  as 16384-token passes instead: 0.4-0.9 % faster at T 8192, 16384 and
+  32768, 0-1.3 % slower at 24576.
 - `warmup()` compiles every variant. For M3 at `m_max` 16384 with
   `small=512` that is 7 builds and 10 small-path buckets (bucket 176 reuses
   bucket 128's kernel): about 110 s with an empty JIT cache, 50 s with a filled one. Keep `MORI_JIT_CACHE_DIR` (default

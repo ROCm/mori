@@ -86,8 +86,8 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   Two passes cost the same as two calls of half the tokens (M3 EP8, T 20000
   to 32768, both orders, outputs bit for bit equal). `MM_PASS_MAX=N` (alike on
   every rank) caps a pass at N tokens: M3 at EP4 with 16384 against one 32768
-  pass is 2.3 % faster at T 32768, about 1 % at 4096-16384 and 28672, and
-  2.4 % slower at 20480 (both orders); the default stays one pass.
+  pass is 0.4-0.9 % faster at T 8192, 16384 and 32768 and 0-1.3 % slower at
+  24576 (both orders); the default stays one pass.
 - At 4 ranks, in calls of 2048 or more tokens per rank:
   - The last 96 of 256 workgroups run no GEMM1 tile. They start GEMM2 at once, with lever 2 waiting for each row
     tile, so GEMM2 items, and with them the combine's puts, start while GEMM1 runs.
@@ -104,6 +104,9 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
 
   - 80 and 112 early workgroups lose to 96.
   - At EP8, 32 or 64 early workgroups cost 0.4-3 %, so other world sizes keep it off.
+  - Moving the combine's puts to a second SDMA channel, issued by the last early workgroup, measured
+    1.000-1.005 at EP4 T 2048-32768: dispatch and combine share one copy engine per link, which is
+    busy 88-94 % of the call from T 8192.
   - `MM_G1_EARLY=K` (0 = off) and `MM_G1_EARLY_MIN=N` override it.
 - `out=`: a caller-owned bf16 `[T, H]` to write. Without it the result is a
   view of the op's buffer and the next call overwrites it. `stream=`: where to
