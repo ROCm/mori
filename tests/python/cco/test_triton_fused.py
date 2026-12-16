@@ -164,7 +164,8 @@ def _launch(bench, runs, records=None, last=False):
     out = result.stdout + result.stderr
     # pytest shows a test's output only when it fails: a failed check then comes
     # with every rank's lines, including the benchmark's account of its wrong rows.
-    print(out)
+    # Labelled, as a launch whose queues ran out is retried once.
+    print(f"--- {bench}, launch {2 if last else 1} ---\n{out}")
     if result.returncode != 0 and _QUEUE_EXHAUSTED in out and not last:
         time.sleep(_SETTLE_SECONDS * 3)
         return _launch(bench, runs, records, last=True)

@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
@@ -102,14 +103,16 @@ def reference(world, m, k, b, sb, salt):
     return (a @ b.float().T) * sa[:, None] * sb[None, :]
 
 
-def rows_off(got, args, world, b, sb, salt, prev_salt, tol=0.05):
+def rows_off(got, ref, args, world, b, sb, salt, prev_salt, next_salt=None, tol=0.05):
     """Where a failed call's wrong rows came from. A row is off when its relL2
-    against the reference is ``tol`` or more: a right row sits at the fp8 floor,
-    a wrong one near 1. Per source rank with rows off, they are counted as the
-    previous call's (operand set ``prev_salt``: its rows and scales were read
-    before this call's landed), this call's rows with the previous call's scales,
-    the previous call's rows with this call's scales, zero (``prev_salt`` None:
-    the zeroed window, nothing landed), or other, with the first and last row."""
+    against ``ref`` is ``tol`` or more: a right row sits at the fp8 floor, a wrong
+    one near 1. Per source rank with rows off, they are counted as another call's:
+    ``prev_salt``'s (the call before: its rows were read before this call's
+    landed) or ``next_salt``'s (the call after: its rows landed before this call
+    read its own) -- its rows and scales, its scales with this call's rows, or its
+    rows with this call's scales -- then zero (``prev_salt`` None: the zeroed
+    window, nothing landed), or other, with the first and last row. With no row
+    off, the largest row relL2."""
 
     def row_rel(x, y):
         return (x - y).norm(dim=1) / y.norm(dim=1).clamp_min(1e-30)
@@ -119,17 +122,22 @@ def rows_off(got, args, world, b, sb, salt, prev_salt, tol=0.05):
     def scales(salt):
         return torch.cat([activation(s, m, k, salt)[1] for s in range(world)])
 
-    ref = reference(world, m, k, b, sb, salt)
-    off = row_rel(got, ref) >= tol
+    rel = row_rel(got, ref)
+    off = rel >= tol
+    if not off.any():
+        return f"none (largest row relL2 {rel.max().item():.2e})"
     kinds = []
-    if prev_salt is not None:
-        prev = reference(world, m, k, b, sb, prev_salt)
-        ratio = (scales(prev_salt) / scales(salt))[:, None]
-        kinds = [
-            ("stale", row_rel(got, prev) < tol),
-            ("stale scales", row_rel(got, ref * ratio) < tol),
-            ("stale rows", row_rel(got, prev / ratio) < tol),
+    for tag, other in (("stale", prev_salt), ("next", next_salt)):
+        if other is None:
+            continue
+        o = reference(world, m, k, b, sb, other)
+        ratio = (scales(other) / scales(salt))[:, None]
+        kinds += [
+            (tag, row_rel(got, o) < tol),
+            (f"{tag} scales", row_rel(got, ref * ratio) < tol),
+            (f"{tag} rows", row_rel(got, o / ratio) < tol),
         ]
+        del o, ratio
     kinds.append(("zero", got.abs().amax(dim=1) == 0))
     parts = []
     for s in range(world):
@@ -150,6 +158,57 @@ def rows_off(got, args, world, b, sb, salt, prev_salt, tol=0.05):
             f"{int(idx[0])}-{int(idx[-1])}"
         )
     return "; ".join(parts) or "none"
+
+
+def _diag(fn, *args):
+    """``fn(*args)``, or why it could not run: a diagnostic must not take the run
+    down (one rank out of memory would leave the others waiting in the barrier)."""
+    try:
+        return fn(*args)
+    except Exception as e:
+        return f"unavailable ({type(e).__name__}: {e})"
+
+
+def own_operands(rows, scales, private_rows, private_scales, args, rank, salt):
+    """This rank's operands for ``salt`` as they are now, against what it wrote:
+    its window slot and its private copy (both copied from the same tensor), each
+    with the 4 KiB pages of rows that differ (how many all zero, which) and the
+    scales that differ. Empty when both are intact. A source whose rows every rank
+    reads wrong may have them wrong in its own memory, and the two copies tell the
+    window from the tensor they came from."""
+    a, sa = activation(rank, args.m, args.k, salt)
+    want = a.view(torch.uint8).reshape(-1)
+    page = math.gcd(want.numel(), 4096)
+    want = want.view(-1, page)
+    parts = []
+    for name, got, got_s in (
+        ("window slot", rows, scales),
+        ("private copy", private_rows, private_scales),
+    ):
+        got = got.reshape(-1).view(-1, page)
+        bad = (got != want).any(dim=1)
+        n_scales = int((got_s != sa).sum())
+        if not bad.any() and not n_scales:
+            continue
+        zero = int((bad & (got == 0).all(dim=1)).sum())
+        idx = bad.nonzero().flatten().tolist()
+        parts.append(
+            f"{name}: {len(idx)} of {len(bad)} pages differ ({zero} zero) {idx[:32]}, "
+            f"{n_scales} scales differ"
+        )
+    return "; ".join(parts)
+
+
+def host_driver():
+    """The host's kernel and amdgpu module, as a container sees them."""
+    ver = []
+    for name in ("version", "srcversion"):
+        try:
+            with open(f"/sys/module/amdgpu/{name}") as f:
+                ver.append(f.read().strip())
+        except OSError:
+            pass
+    return f"kernel {os.uname().release}, amdgpu {' '.join(ver) or 'unknown'}"
 
 
 def _median_us(fn, warmup, iters, *, graph=True):
@@ -338,13 +397,23 @@ def run(args) -> int:
                 if rel[-1] >= args.tolerance:
                     # Before salt 0 the window holds zeros; before salt 1, salt 0.
                     prev_salt = salt - 1 if salt else None
-                    off = rows_off(got, args, world, b, sb, salt, prev_salt)
+                    off = _diag(rows_off, got, ref, args, world, b, sb, salt, prev_salt)
+                    drv = f"; {host_driver()}" if rank == 0 else ""
                     print(
                         f"[rank {rank}] salt {salt} per-source relL2: {[f'{x:.2e}' for x in per_src]}; "
-                        f"rows off: {off}",
+                        f"rows off: {off}{drv}",
                         flush=True,
                     )
                 del ref, got
+                own = _diag(
+                    own_operands, my_rows, my_scale, local_a, local_s, args, rank, salt
+                )
+                if own:
+                    print(
+                        f"[rank {rank}] salt {salt} own operands now: {own}; window at "
+                        f"{mem.ptr:#x}, slot at +{cfg.recv_slot_off(rank):#x}; {host_driver()}",
+                        flush=True,
+                    )
         if args.back_to_back and args.mode != "gemm-only":
             # Calls issued back to back with no host sync, each with different
             # operands into its own C, and one rank held on the GPU before each
@@ -377,7 +446,10 @@ def run(args) -> int:
                 rel.append(r)
                 if r >= args.tolerance:
                     prev_salt = 9 + i if i else last_single
-                    off = rows_off(got, args, world, b, sb, 10 + i, prev_salt)
+                    # A rank a call ahead may refill a slot this call still reads.
+                    next_salt = 11 + i if i + 1 < args.back_to_back else None
+                    salts = (10 + i, prev_salt, next_salt)
+                    off = _diag(rows_off, got, ref, args, world, b, sb, *salts)
                     print(
                         f"[rank {rank}] back-to-back call {i} (rank {i % world} held): "
                         f"relL2 {r:.2e}; rows off: {off}",
