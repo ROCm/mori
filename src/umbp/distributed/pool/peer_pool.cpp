@@ -83,6 +83,9 @@ constexpr auto kWatermarkScanInterval = std::chrono::milliseconds(5);
 
 // Keys per Evict() call, so one call never holds the pool lock for a whole drain.
 constexpr size_t kLocalEvictBatch = 64;
+// The least a weighted eviction round is started for while keys are on their
+// way: one part in this many of the band between the watermarks.
+constexpr double kWeightedRoundShare = 8.0;
 // Wakes are the main signal; the poll catches growth no wake reported.
 constexpr auto kLocalEvictPollInterval = std::chrono::milliseconds(100);
 constexpr auto kLocalEvictMinGap = std::chrono::milliseconds(1);  // between passes
@@ -2034,6 +2037,17 @@ size_t PeerPool::ReclaimBackend(uint32_t backend_id, const LocalEvictionWatermar
   // All of it is on its way already: nothing to look for, and no round to count
   // (the worker wakes this pass with every key it lands).
   if (covered >= budget) return 0;
+  // With keys on their way, what is still missing is what was put since the
+  // last round.  The medium offers the keys in flight first (they are its
+  // coldest), so a round has to step past all of them, with the pool's lock
+  // held, to reach a key it can send: a round for every few keys put did that
+  // thousands of times for each key that left, and the worker, which needs the
+  // same lock, landed half as many.  A round waits until a share of the band
+  // between the watermarks is missing; the tier is then at most that far over
+  // its low watermark when everything has landed.
+  const auto round_bytes =
+      static_cast<uint64_t>((watermarks.high - watermarks.low) * total / kWeightedRoundShare);
+  if (covered > 0 && budget - covered < round_bytes) return 0;
   local_evict_rounds_.fetch_add(1, std::memory_order_relaxed);
   size_t evicted_keys = 0;
   // The medium keeps offering settled keys until they leave; look past them.

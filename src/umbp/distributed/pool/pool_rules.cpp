@@ -307,6 +307,11 @@ PoolRules::OrdersForTest() const {
   return orders;
 }
 
+uint64_t PoolRules::OffersWeighedForTest() const {
+  std::lock_guard<std::mutex> lock(*lock_);
+  return offers_weighed_;
+}
+
 uint64_t PoolRules::KeysWeighedForTest() const {
   std::lock_guard<std::mutex> lock(*lock_);
   return keys_weighed_;
@@ -645,6 +650,7 @@ void PoolRules::ApplyWeights(uint32_t backend_id, bool complete, std::vector<Evi
   scored.reserve(offers->size() + limit);
   {
     std::lock_guard<std::mutex> lock(*lock_);
+    offers_weighed_ += offers->size();
     for (auto& offer : *offers) {
       auto it = keys_->find(offer.key);
       const double weight = it == keys_->end() ? 1.0 : Weight(*it);

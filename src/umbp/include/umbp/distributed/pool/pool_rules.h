@@ -320,6 +320,8 @@ class PoolRules {
       const;
   // The keys ApplyWeights has looked at so far in the classes' orders.
   uint64_t KeysWeighedForTest() const;
+  // The offers of the medium's windows that ApplyWeights has looked up so far.
+  uint64_t OffersWeighedForTest() const;
 
  private:
   struct ClassStats {
@@ -408,7 +410,8 @@ class PoolRules {
   // The number of the last store or access (PoolKeyOrder).  64 bits: a billion uses
   // a second would take 584 years to wrap it.
   uint64_t uses_ = 0;
-  uint64_t keys_weighed_ = 0;  // KeysWeighedForTest
+  uint64_t keys_weighed_ = 0;    // KeysWeighedForTest
+  uint64_t offers_weighed_ = 0;  // OffersWeighedForTest
   // Backend id -> the bytes of its keys that are leaving it (OnLeaving).
   std::map<uint32_t, uint64_t> leaving_bytes_;
   // The record's key is leaving no more, whatever ended it.
