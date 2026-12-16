@@ -83,7 +83,7 @@ class IOEngine {
   void CreateBackend(BackendType, const BackendConfig&);
   void RemoveBackend(BackendType);
 
-  EngineDesc GetEngineDesc() const { return desc; }
+  EngineDesc GetEngineDesc() const;
 
   // Registering a key already registered for another process (another incarnation, see
   // EngineDesc::incarnation) deregisters that one first, as DeregisterRemoteEngine does: a
@@ -213,13 +213,11 @@ class IOEngine {
  private:
   std::atomic<uint32_t> nextTransferUid{0};
   std::atomic<uint32_t> nextMemUid{0};
-  std::unordered_map<MemoryUniqueId, MemoryDesc> memPool;
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
-  // Exclusive where `backends` changes, shared by RegisterRemoteEngine and
-  // DeregisterRemoteEngine, which run without the GIL and can take seconds. The transfer,
-  // session, memory and fence calls read `backends` without it, as they did before it
-  // existed: a backend must not be created or removed while they run.
-  std::shared_mutex backendsMu_;
+  // Exclusive where `backends`, a kernel module or `desc` changes; shared by the other
+  // GIL-free engine calls. Transfers and the Pop* polls skip it: no backend may be created
+  // or removed while they run.
+  mutable std::shared_mutex backendsMu_;
   // The engines registered, to tell a key registered again for another process.
   std::mutex remoteEnginesMu_;
   std::unordered_map<EngineKey, EngineDesc> remoteEngines_;

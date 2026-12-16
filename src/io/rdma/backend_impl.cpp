@@ -415,6 +415,8 @@ std::optional<application::RdmaMemoryRegion> RdmaManager::GetLocalMemory(int dev
 application::RdmaMemoryRegion RdmaManager::RegisterLocalMemory(int devId, const MemoryDesc& desc) {
   std::unique_lock<std::shared_mutex> lock(mu);
   MemoryKey key{devId, desc.id};
+  // A concurrent CreateSession may have registered it since the caller's lookup.
+  if (auto it = mTable.find(key); it != mTable.end()) return it->second;
   application::RdmaDeviceContext* devCtx = GetOrCreateDeviceContext(devId);
   mTable[key] = devCtx->RegisterRdmaMemoryRegionAuto(reinterpret_cast<void*>(desc.data), desc.size);
   return mTable[key];
