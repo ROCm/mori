@@ -131,11 +131,12 @@ _RECORD = re.compile(r"OUTHASH (\S+?) rank=(\d+) ([0-9a-f]{64})|RESULT_JSON (\{.
 TRITON = "--gemm-impl triton --print-hash --warmup 2 --iters 3".split()
 
 
-def _launch(bench, runs, records=None, last=False):
+def _launch(bench, runs, records=None, last=False, extra_env=None):
     """``bench`` once per argument list in ``runs``, all from one torchrun launch
-    on 8 GPUs; ``records`` RESULT_JSON records (one per run by default), in
-    order. Each carries the hashes printed before it as ``outhash``: {rank: [sha,
-    ...]}, in the order the rank printed them."""
+    on 8 GPUs, with ``extra_env`` added to its environment; ``records``
+    RESULT_JSON records (one per run by default), in order. Each carries the
+    hashes printed before it as ``outhash``: {rank: [sha, ...]}, in the order the
+    rank printed them."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
     pytest.importorskip("flydsl")
@@ -144,6 +145,7 @@ def _launch(bench, runs, records=None, last=False):
     env = os.environ.copy()
     env.setdefault("MORI_SOCKET_IFNAME", "lo")
     env.setdefault("MORI_ENABLE_SDMA", "1")
+    env.update(extra_env or {})
     result = kfd_settle.run(
         [
             sys.executable,
@@ -168,7 +170,7 @@ def _launch(bench, runs, records=None, last=False):
     print(f"--- {bench}, launch {2 if last else 1} ---\n{out}")
     if result.returncode != 0 and _QUEUE_EXHAUSTED in out and not last:
         time.sleep(_SETTLE_SECONDS * 3)
-        return _launch(bench, runs, records, last=True)
+        return _launch(bench, runs, records, last=True, extra_env=extra_env)
     got, hashes = [], {}
     for tag, rank, sha, record in _RECORD.findall(result.stdout):
         if not record:
@@ -265,7 +267,23 @@ def test_a_fused_producer_lands_its_split_runs_bytes(op, formats):
 AG_GEMM = [*TRITON, *"-m 512 -N 1024 -k 1024".split()]
 
 
-def test_ag_gemm_lands_gemm_onlys_bytes_and_needs_its_gate():
+#: Known issue 6 (.claude/skills/known-issues): lines of a freed uncached window
+#: can stay dirty in its GPU's L2 and be written back, at the next code-object
+#: load, over whatever has since taken the memory. Each run closes its
+#: communicator before the next opens one. The case runs as CI runs it, with the
+#: release flushing the L2 first, and with a cached window, which leaves no such
+#: lines.
+AG_GEMM_ENVS = {
+    "default": {},
+    "l2-flush-on-free": {"MORI_FLUSH_L2_ON_UNCACHED_FREE": "1"},
+    "cached-window": {"CCO_UNCACHED_WINDOW": "0"},
+}
+
+
+@pytest.mark.parametrize(
+    "extra_env", list(AG_GEMM_ENVS.values()), ids=list(AG_GEMM_ENVS)
+)
+def test_ag_gemm_lands_gemm_onlys_bytes_and_needs_its_gate(extra_env):
     """Split and fused validate, the fused GEMM on the hook's walk (two bands) and
     on its own order (one), with gemm-only's output for both operand sets. Their
     calls back to back, a different rank held before each, validate and land
@@ -282,7 +300,9 @@ def test_ag_gemm_lands_gemm_onlys_bytes_and_needs_its_gate():
         "--back-to-back 8",
     }
     records = _launch(
-        "ag_gemm/bench_ag_gemm.py", [[*AG_GEMM, *a.split()] for a in runs.values()]
+        "ag_gemm/bench_ag_gemm.py",
+        [[*AG_GEMM, *a.split()] for a in runs.values()],
+        extra_env=extra_env,
     )
     got = dict(zip(runs, records))
     want = got["gemm-only"]["outhash"]
