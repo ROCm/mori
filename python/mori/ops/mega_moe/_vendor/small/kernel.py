@@ -1297,7 +1297,7 @@ def compile_mega_moe_stage1(
     skew_rows: int = 0, g1_pf: int = 0, g2_pf: int = 0, g1_sk: int = 0, g1_sk_alt: bool = False,
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
     prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
-    g_deal: int = 0,
+    g_deal: int = 0, g1_hand: int = 0,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1536,6 +1536,20 @@ def compile_mega_moe_stage1(
     # bit 64: the pair body reads a row tile's activations one row tile ahead (gemm_ring a_ahead).
     assert not PAIR_PLAN or (sort_block_m == 64 and not g1_pair and not n_major and not en_order and not g2_steal
         and not local_counts), "pair_plan: 64-row m-tiles, without the pair / order knobs"
+    # mori g1_hand (r18 P1; name _gh{N}): bit 16 deals an XCD slice of 32 < U <= 48 GEMM1 units statically when W1
+    # streams: CTA j = b >> 3 of the XCD runs unit j (none when j >= U) and claims no more. Under round-robin dispatch
+    # (CTA b's XCD is (b - 1) % 8 in every stamped replay; any fixed offset gives each XCD j = 0..63 once) j (older)
+    # and j + 32 (younger) share CU c = j & 31: 2 units on U - 32 CUs, 1 on the rest, none idle (the claims, at
+    # T 128: 163 CUs ran 2 units, 58 ran 1, 35 none). A CTA off that dispatch would leave a unit unclaimed. A
+    # permutation of the units: bit-identical. Other slices claim as before. (The K hand-off bits 1 / 2 / 4 / 8 of
+    # plan P1 are not here: a CU's older CTA streams ~2x its younger sibling's rate, so a half unit waits on or ends
+    # with its sibling's whole unit; records c27_r18i.md.)
+    G1_HAND = int(g1_hand)
+    assert G1_HAND in (0, 16)
+    assert not G1_HAND or (fuse_npes == 8 and num_cu * grid_mult == 512 and sort_block_m == 64 and tile_n == 256
+        and not a_fp4 and not G1_SK and not G1_REV and not PAIR_PLAN and not g1_pair and not n_major
+        and not en_order and not v41_shared and not W1_TOUCH and not g2_steal and not sh_slice_w
+        and not local_counts), "g1_hand: EP8 m-major claims only (no g1_sk / g1_rev / pair / order / shared knobs)"
     g1_a_bytes = gemm1_ring_lds_bytes(a_fp4=a_fp4, model_dim=model_dim, bm=sort_block_m, nw=NUM_WAVES, nbuf=ring_nb1)
     if g1_pair or PAIR_PLAN:
         g1_a_bytes = max(g1_a_bytes, gemm1_ring_lds_bytes(a_fp4=a_fp4, model_dim=model_dim, bm=2 * sort_block_m,
@@ -1579,6 +1593,7 @@ def compile_mega_moe_stage1(
     assert G_DEAL in (0, 1) and (not G_DEAL or (fz_epr % 8 == 0 and fz_epr <= 64 and sort_block_m == 64 and not (
         g2_steal or n_major or g1_pair or en_order or G1_SK or v41_shared or sh_slice_w or sh_prod_xcd))), \
         "g_deal: routed, m-major claims, 64-row m-tiles"
+    assert not (G_DEAL and G1_HAND), "g_deal and g1_hand both deal the GEMM1 units: one of them"
     DEAL_OFF = (g2_scratch_off + 24 + 15) // 16 * 16
     if G_DEAL:
         lds_pool_bytes = max(lds_pool_bytes, DEAL_OFF + 4 * fz_epr)
@@ -1669,6 +1684,7 @@ def compile_mega_moe_stage1(
         f"{'_ptr' if PROD_PTR else ''}{f'_pe{PROD_EARLY}' if PROD_EARLY else ''}{f'_ps{PROD_SPREAD}' if PROD_SPREAD else ''}"
         f"{f'_g1r{G1_REV}' if G1_REV else ''}{f'_w1t{W1_TOUCH}' if W1_TOUCH else ''}"
         f"{f'_pgt{PG_TOUCH}' if PG_TOUCH else ''}{f'_swc{int(sh_wcm)}' if sh_wcm else ''}{f'_gd{G_DEAL}' if G_DEAL else ''}"
+        f"{f'_gh{G1_HAND}' if G1_HAND else ''}"
     )
 
     @flyc.jit
@@ -1846,7 +1862,7 @@ def compile_mega_moe_stage1(
             if tx < fx.Int32(8):
                 # The XCD's work counter and its counts of its own GEMM1 units in the m-tiles cut at its slice ends.
                 work_head_t = ptr_buf_tensor(_disp_ptr(DispatchSlot.WORK_HEAD), fx.Int32)
-                for word in range_constexpr(5 if G1_PAIR_FIRST else 4 if G2_EARLY_K > 0 else 3):
+                for word in range_constexpr(5 if G1_PAIR_FIRST else 4 if G2_EARLY_K > 0 or G1_HAND else 3):
                     buf_copy_store(work_head_t, tx * fx.Int32(16) + fx.Int32(word), fx.Int32(0),
                         cache_modifier=_SC0_SC1_CACHE)
             if const_expr(LOCAL_COUNTS):
@@ -2683,6 +2699,14 @@ def compile_mega_moe_stage1(
                     row_stride=row_stride, slot_of=slot_of, k_base=piece * fx.Int32(model_dim // 128 // G1_SK),
                     finish=lambda acc, epilogue: _sk_sum(acc, epilogue, cnt_addr, slots, piece, G1_SK))
 
+        if const_expr(G1_HAND):
+            # g1_hand, a static slice (32 < U <= 48 units, W1 streamed): the first claim is CTA j = b >> 3's own
+            # position j (none when j >= U), and g1_fetch 2 / 3 (first / later pass) instead of 0 / 1 marks the slice.
+            gh_r = shard_work - fx.Int32(launch_grid_x // 16)
+            gh_on = (gh_r > fx.Int32(0)) & (gh_r <= fx.Int32(launch_grid_x // 32)) & (cached_w == fx.Int32(0))
+            first_local = gh_on.select(fx.Int32(fx.block_idx.x) >> fx.Int32(3), first_local)
+            g1_fetch = gh_on.select(fx.Int32(2), g1_fetch)
+
         # g1_pair: the second unit of a claim that did not run as a pair, and a pair's second m-tile to count.
         carry = fx.Int32(-1)
         pend_m2 = fx.Int32(-1)
@@ -2692,6 +2716,8 @@ def compile_mega_moe_stage1(
             if tid == fx.Int32(0):
                 local_work = first_local
                 g1_refetch = g1_fetch != fx.Int32(0)
+                if const_expr(G1_HAND):
+                    g1_refetch = g1_fetch == fx.Int32(1)
                 g1_head = a_work_head + fx.Int64(work_shard) * fx.Int64(64)
                 if const_expr(G1_PAIR_FIRST):
                     g1_refetch = g1_refetch | (skew != fx.Int32(0))
@@ -2722,6 +2748,9 @@ def compile_mega_moe_stage1(
                 if const_expr(G1_PAIR):
                     if pend_m2 >= fx.Int32(0):
                         _count_tile(pend_m2)
+                if const_expr(G1_HAND):
+                    # A static slice: no GEMM1 work past the CTA's own position.
+                    local_work = (g1_fetch == fx.Int32(3)).select(shard_work, local_work)
                 unit = shard_base + local_work
                 if const_expr(G1_REV):
                     rev_n = (shard_work < fx.Int32(G1_REV)).select(shard_work, fx.Int32(G1_REV))
@@ -2838,7 +2867,10 @@ def compile_mega_moe_stage1(
             else:
                 pend_m = (has_work != fx.Int32(0)).select(work // fx.Int32(N_TILES), fx.Int32(-1))
             consumer_active = has_work != fx.Int32(0)
-            g1_fetch = fx.Int32(1)
+            if const_expr(G1_HAND):
+                g1_fetch = (g1_fetch >= fx.Int32(2)).select(fx.Int32(3), fx.Int32(1))
+            else:
+                g1_fetch = fx.Int32(1)
             if const_expr(G2_EARLY_K > 0):
                 g1_leave = ((has_work != fx.Int32(0)) & (work - shard_base >= early_thr)).select(
                     fx.Int32(1), fx.Int32(0))
@@ -2872,6 +2904,12 @@ def compile_mega_moe_stage1(
             g2_head = g2_head + fx.Int64(12)
             g2_fetch = fx.Int32(1)
             g2_claim_base = fx.Int32(0)
+        elif const_expr(G1_HAND):
+            # A static g1_hand slice made no GEMM1 claim: its GEMM2 claims count from 0 on word 3 (as g2_early).
+            gh_on = (g1_fetch >= fx.Int32(2)).select(fx.Int32(1), fx.Int32(0))
+            g2_head = g2_head + fx.Int64(gh_on * fx.Int32(12))
+            g2_fetch = gh_on
+            g2_claim_base = (gh_on != fx.Int32(0)).select(fx.Int32(0), g2_claim_base)
         # A rank that receives many rows sends its GEMM2 rows as FP8: they halve the traffic it would otherwise
         # spend most of its GEMM2 sending; the other ranks keep BF16 rows.
         fp8_rows = (plan_low >> fx.Int32(_PLAN_FP8_ROWS_BIT)) & fx.Int32(1)

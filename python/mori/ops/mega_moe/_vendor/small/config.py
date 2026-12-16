@@ -703,6 +703,7 @@ EXTRA_KWARGS = (
     "pg_touch",
     "sh_wcm",
     "g_deal",
+    "g1_hand",
 )
 #: flag / fence kwargs kept equal in every bucket of a capacity, by choice (one flag scheme per capacity; peers and the
 #: next call read the same words either way); the others (ring depths, split-K, pairing, num_dispatch_cu) may differ
@@ -719,6 +720,9 @@ PROTOCOL_KWARGS = ("comb_flag_first", "plan_fast", "prod_lean", "comb_lean", "pr
 #: and 128-row GEMM1 pairs
 #: past one round of units, not on a rank that reads W1 cached (pair_plan; zipf T 192-256: +10..+37 us with pairs
 #: there).
+#: Cap 512 buckets 64 / 128 (and 176, 128's build): an XCD slice of 32-48 GEMM1 units dealt statically at 1-2 units a
+#: CU, none idle (g1_hand 16; chain 8, both orders, warm and cold: T 88-176 -1.1..-6.0 us a call, T 128 -3.0..-4.3 in
+#: 10 rounds; T 64 and 192-208 within noise; not bucket 32: +0.7..+2.2).
 #: Together vs aiter's rows + bucket 128's b_nt: T 1-5 -4..-21 us, 8-24 within ~2 (noise), 32-224 -2..-8, 240-256
 #: -27..-36 when a rank has more m-tiles than one grid round (21), else -1..-7 (cap 512 T 256-448 -14..-35)
 OVERRIDES = {
@@ -850,6 +854,7 @@ OVERRIDES = {
         ),
         64: dict(
             num_dispatch_cu=384,
+            g1_hand=16,
             prod_early=7,
             plan_fast=3,
             prod_lean=True,
@@ -861,6 +866,7 @@ OVERRIDES = {
             b_nt=3,
             g2_pf=2,
             num_dispatch_cu=384,
+            g1_hand=16,
             prod_early=7,
             plan_fast=3,
             prod_lean=True,
@@ -1580,7 +1586,7 @@ _EP4_ROWS = {
 OVERRIDES_EP4 = {
     cap: {
         b: {
-            **{k: v for k, v in o.items() if k != "num_dispatch_cu"},
+            **{k: v for k, v in o.items() if k not in ("num_dispatch_cu", "g1_hand")},
             **_EP4_ROWS.get(b, {}),
         }
         for b, o in rows.items()
@@ -1743,11 +1749,13 @@ SH_DISPATCH_CU, SH_DISPATCH_CU_BELOW = 224, 128
 #: 6 / 6 / 3 next to the shared units: cold T 64-128 -1..-6 us, warm T 88-176 +0..+5); and g_deal, which the
 #: kernel refuses next to the shared units
 SH_AITER_KEYS = {
+    # g1_hand: routed-only (the kernel refuses it next to the shared units)
+    LAYOUT: {0: ("g1_hand",)},
     LAYOUT_EP4: {
         64: ("g1_rev", "g2_pf", "w1_touch"),
         128: ("w1_touch", "g_deal"),
         256: ("w1_touch",),
-    }
+    },
 }
 #: shared-expert mode adds these compile kwargs to a bucket's row (M3 EP4 chain of 8 layers, both orders, us a call;
 #: nearest buckets: 16 = T 12-23, 32 = 24-47, 64 = 48-95, 128 = 96-191, 256 = 192-383, 512 = 384-512). A call has
