@@ -278,6 +278,18 @@ def _extra_bucket_from_env():
     return int(a), int(b)
 
 
+def _knobs_from_env() -> dict:
+    """Dev A/B, alike on every rank: ``MM_SMALL_KNOBS=B:k=v+k=v|...`` compile-kwarg overrides of bucket ``B``
+    (0: every bucket); values are Python literals."""
+    out = {}
+    for ent in os.environ.get("MM_SMALL_KNOBS", "").split("|"):
+        head, _, body = ent.strip().partition(":")
+        for it in (i for i in body.split("+") if head and i.strip()):
+            k, _, v = it.partition("=")
+            out.setdefault(int(head), {})[k.strip()] = ast.literal_eval(v.strip())
+    return out
+
+
 def _params(f) -> set:
     try:
         return set(inspect.signature(f).parameters)
@@ -388,6 +400,7 @@ class SmallPath:
         self._nearest = cfg.nearest_token_bucket
         self._kw = {}
         drop = _drop_from_env()
+        env_knobs = _knobs_from_env()
         if self.shared:
             sh_keys = cfg.SH_AITER_KEYS.get(tuple(layout), {})
             drop |= {(b, k) for b, keys in sh_keys.items() for k in keys}
@@ -428,6 +441,8 @@ class SmallPath:
                 kw.update({k: v for k, v in sh_kw.items() if own or k in params})
             kw.update(knobs.get(0, {}))
             kw.update(knobs.get(b, {}))
+            kw.update(env_knobs.get(0, {}))
+            kw.update(env_knobs.get(b, {}))
             kw.update(extra)
             cfg.check_kwargs(self.cap, b, kw, layout)
             self._kw[b] = kw

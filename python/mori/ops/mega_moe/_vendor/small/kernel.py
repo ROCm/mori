@@ -1297,6 +1297,7 @@ def compile_mega_moe_stage1(
     skew_rows: int = 0, g1_pf: int = 0, g2_pf: int = 0, g1_sk: int = 0, g1_sk_alt: bool = False,
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
     prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
+    g_deal: int = 0,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1570,6 +1571,17 @@ def compile_mega_moe_stage1(
     plan_src_words = plan_chunks * 64 * fz_npes if LOCAL_COUNTS else 4
     # pair_plan (no local_counts): plan_src holds per expert slot its inclusive work-item tile count.
     plan_src_words = plan_chunks * 64 if PAIR_PLAN else plan_src_words
+    # mori g_deal (role r18f; name _gd1): when every local expert is one m-tile, the XCD slices take the m-tiles
+    # dealt by row count (most rows first, snake order over the 8 XCDs) instead of in expert order, so no XCD holds
+    # most of the full-height m-tiles. A permutation of the m-tiles: every unit computes as before. The table
+    # (virtual m-tile -> m-tile) sits past the GEMM2 scratch words.
+    G_DEAL = int(g_deal)
+    assert G_DEAL in (0, 1) and (not G_DEAL or (fz_epr % 8 == 0 and fz_epr <= 64 and sort_block_m == 64 and not (
+        g2_steal or n_major or g1_pair or en_order or G1_SK or v41_shared or sh_slice_w or sh_prod_xcd))), \
+        "g_deal: routed, m-major claims, 64-row m-tiles"
+    DEAL_OFF = (g2_scratch_off + 24 + 15) // 16 * 16
+    if G_DEAL:
+        lds_pool_bytes = max(lds_pool_bytes, DEAL_OFF + 4 * fz_epr)
     lds_bytes = lds_pool_bytes + 16 + 2 * plan_chunks * 64 * 4 + (plan_src_words * 4 if LOCAL_COUNTS or PAIR_PLAN else 0)
     assert grid_mult <= 2 and 2 * lds_bytes <= 160 * 1024, (grid_mult, lds_bytes)
     assert grid_mult == 1 or waves_per_eu_hint >= 2, "two CTAs a CU need two waves a SIMD"
@@ -1656,7 +1668,7 @@ def compile_mega_moe_stage1(
         f"{f'_pf{PLAN_FAST}' if PLAN_FAST else ''}{'_pl' if PROD_LEAN else ''}{f'_cl{COMB_LEAN}' if COMB_LEAN > 1 else '_cl' if COMB_LEAN else ''}"
         f"{'_ptr' if PROD_PTR else ''}{f'_pe{PROD_EARLY}' if PROD_EARLY else ''}{f'_ps{PROD_SPREAD}' if PROD_SPREAD else ''}"
         f"{f'_g1r{G1_REV}' if G1_REV else ''}{f'_w1t{W1_TOUCH}' if W1_TOUCH else ''}"
-        f"{f'_pgt{PG_TOUCH}' if PG_TOUCH else ''}{f'_swc{int(sh_wcm)}' if sh_wcm else ''}"
+        f"{f'_pgt{PG_TOUCH}' if PG_TOUCH else ''}{f'_swc{int(sh_wcm)}' if sh_wcm else ''}{f'_gd{G_DEAL}' if G_DEAL else ''}"
     )
 
     @flyc.jit
@@ -2400,6 +2412,38 @@ def compile_mega_moe_stage1(
                 fx.Int32(plan_chunks * 64 - 1))))) & fx.Int32(0xFFFF)
             total_work = (num_m_tiles > fx.Int32(0)).select(total_items * fx.Int32(N_TILES), fx.Int32(0))
 
+        def _deal_setup():
+            # g_deal: on when every expert is one m-tile (rows 1..64); wave 1 writes the table, which the G1 loop's
+            # first barrier publishes.
+            dl_lane = tid & fx.Int32(63)
+            dl_valid = dl_lane < fx.Int32(fz_epr)
+            dl_cnt = dl_valid.select(fx.Int32(fx.ptr_load(plan_ptr(count_base, dl_valid.select(dl_lane, fx.Int32(0))))),
+                fx.Int32(1))
+            dl_bad = rocdl.ballot(T.i64, (dl_cnt < fx.Int32(1)) | (dl_cnt > fx.Int32(sort_block_m)))
+            if (tid >> fx.Int32(6)) == fx.Int32(1):
+                dl_rank = fx.Int32(0)
+                for dj in range_constexpr(fz_epr):
+                    dl_cj = fx.Int32(fx.rocdl.readlane(T.i32, dl_cnt, dj))
+                    dl_before = (dl_cj > dl_cnt) | ((dl_cj == dl_cnt) & (dl_lane > fx.Int32(dj)))
+                    dl_rank = dl_rank + dl_before.select(fx.Int32(1), fx.Int32(0))
+                dl_k = dl_rank >> fx.Int32(3)
+                dl_j = dl_rank & fx.Int32(7)
+                dl_x = ((dl_k & fx.Int32(1)) != fx.Int32(0)).select(fx.Int32(7) - dl_j, dl_j)
+                if dl_valid:
+                    fx.ptr_store(dl_lane, lds_typed_ptr(fx.Int32(DEAL_OFF) + (dl_x * fx.Int32(fz_epr // 8) + dl_k)
+                        * fx.Int32(4), T.i32, align=4))
+            return (fx.Int32(fx.Int64(fx.math.ctpop(dl_bad))) == fx.Int32(0)) & (num_m_tiles == fx.Int32(fz_epr))
+
+        deal_on = fx.Int32(1) == fx.Int32(1)
+        if const_expr(G_DEAL):
+            deal_on = _deal_setup()
+
+        def _deal_tile(m):
+            # The m-tile dealt to virtual m-tile m (wave-uniform; clamped).
+            m = (m < fx.Int32(fz_epr - 1)).select(m, fx.Int32(fz_epr - 1))
+            return fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(lds_typed_ptr(fx.Int32(DEAL_OFF) + m * fx.Int32(4),
+                T.i32, align=4))))
+
         # Control CTAs join the work pool after dispatch.
         consumer_active = fx.Int32(1) == fx.Int32(1)
         work_scratch = fx.recast_iter(fx.Int32, lds.work_word.ptr)
@@ -2713,6 +2757,10 @@ def compile_mega_moe_stage1(
             fx.barrier()
             work = Vec(work_scratch_view.load())[0]
             has_work = (work < total_work).select(fx.Int32(1), fx.Int32(0))
+            if const_expr(G_DEAL):
+                dw_m = fx.Int32(rocdl.readfirstlane(T.i32, work)) // fx.Int32(N_TILES)
+                work = (deal_on & (has_work != fx.Int32(0))).select(
+                    work + (_deal_tile(dw_m) - dw_m) * fx.Int32(N_TILES), work)
             if const_expr(G1_SK):
                 sk_piece = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(sk_piece_ptr).ir_value()))
             g1_cached = None
@@ -2999,6 +3047,10 @@ def compile_mega_moe_stage1(
                     if const_expr(en_order & 4):
                         g2_cw = cached_w | (g2_grp >= fx.Int32(2)).select(fx.Int32(1), fx.Int32(0))
                 g2_m = g2_u // fx.Int32(g2_n_blocks)
+                if const_expr(G_DEAL):
+                    g2_dm = deal_on.select(_deal_tile(g2_m), g2_m)
+                    g2_u = g2_u + (g2_dm - g2_m) * fx.Int32(g2_n_blocks)
+                    g2_m = g2_dm
                 _stamp_unit(STAMP_G2_LOG, g2_u, 1)
                 _run_g2(g2_m, g2_u - g2_m * fx.Int32(g2_n_blocks), g2_cw, u_stolen)
                 _stamp_unit(STAMP_G2_LOG, g2_u, 3)

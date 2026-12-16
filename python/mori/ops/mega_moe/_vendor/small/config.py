@@ -702,6 +702,7 @@ EXTRA_KWARGS = (
     "w1_touch",
     "pg_touch",
     "sh_wcm",
+    "g_deal",
 )
 #: flag / fence kwargs kept equal in every bucket of a capacity, by choice (one flag scheme per capacity; peers and the
 #: next call read the same words either way); the others (ring depths, split-K, pairing, num_dispatch_cu) may differ
@@ -1567,9 +1568,13 @@ KERNEL_KWARGS_EP4 = {
 #: rounds), T 160-176 -0.9..-4.4; 3 steps (four rounds) cold T 192-256 +0.6..-3.6, mostly below 0; warm -3.0..+2.3
 #: with no common sign (A/A at T 16: up to +2.7). Not at EP8 (+1..+7 us cold) nor bucket 512 (two m-tiles an
 #: expert: the guessed unit is wrong).
+#: Bucket 128 deals the m-tiles to the XCD slices by row count (g_deal): a slice's GEMM2 end follows its rows
+#: (correlation +0.4..+0.8 over the XCDs of a rank at T 128-256), and the expert-order slices of 4 m-tiles hold
+#: 48-83 rows at T 128 against 59-70 dealt. Chain of 8, both orders, three runs: warm T 128-160 -1..-4 us, cold
+#: T 96-176 -2..-7. Not bucket 64 (T 64-88 -2..+0.7 warm), 256 (+1..+3 warm at T 208-256) nor EP8 (+1..+5).
 _EP4_ROWS = {
     64: dict(g1_rev=64, g2_pf=2, w1_touch=6),
-    128: dict(g1_rev=64, g2_early=(0, 0), g2_pf=2, w1_touch=6),
+    128: dict(g1_rev=64, g2_early=(0, 0), g2_pf=2, w1_touch=6, g_deal=1),
     256: dict(g1_rev=64, w1_touch=3),
 }
 OVERRIDES_EP4 = {
@@ -1734,12 +1739,13 @@ def kernel_kwargs(
 SH_DISPATCH_CU, SH_DISPATCH_CU_BELOW = 224, 128
 #: shared-expert mode takes these keys of a bucket back to aiter's row: EP4 bucket 64's g1_rev / g2_pf (_EP4_ROWS)
 #: rest on the producers claiming GEMM1 last, which the shared units change (M3 EP4 chain of 8 layers, warm, both
-#: orders: T 48-64 -12..-15 us, T 80-88 -4..-6; g2_pf alone -1..-5, g1_rev alone -1..+3); and w1_touch (routed
-#: 6 / 6 / 3 next to the shared units: cold T 64-128 -1..-6 us, warm T 88-176 +0..+5)
+#: orders: T 48-64 -12..-15 us, T 80-88 -4..-6; g2_pf alone -1..-5, g1_rev alone -1..+3); w1_touch (routed
+#: 6 / 6 / 3 next to the shared units: cold T 64-128 -1..-6 us, warm T 88-176 +0..+5); and g_deal, which the
+#: kernel refuses next to the shared units
 SH_AITER_KEYS = {
     LAYOUT_EP4: {
         64: ("g1_rev", "g2_pf", "w1_touch"),
-        128: ("w1_touch",),
+        128: ("w1_touch", "g_deal"),
         256: ("w1_touch",),
     }
 }
