@@ -352,9 +352,16 @@ class GemmAllReduceDecodeOp:
         self._lib = lib = _load_lib(self.world_size)
         self._opened: list[int] = []
         self._owned: list[int] = []
+        # Closed until _setup has finished; a failed one frees what it took.
+        self._closed = True
         ws, dev = self.world_size, self.device
         with torch.cuda.device(dev):
-            self._setup(lib, ws, dev)
+            try:
+                self._setup(lib, ws, dev)
+            except BaseException:
+                self._release()
+                raise
+        self._closed = False
 
     def _alloc(self, nbytes: int, uncached: bool) -> int:
         p = ctypes.c_void_p()
@@ -387,6 +394,20 @@ class GemmAllReduceDecodeOp:
 
     def _setup(self, lib, ws, dev):
         n, m_max = self.n, self.m_max
+        # The two-shot's inboxes hold the largest M it runs (TWO_STAGE_MIN_M - 1). A Lamport
+        # grid must be resident at once: its largest grid (a round counter per block)
+        # against what the device holds, checked before anything is allocated.
+        m_two_shot = min(m_max, TWO_STAGE_MIN_M - 1)
+        self._max_part = (m_two_shot * n * 2 // _PACK + ws - 1) // ws
+        grid = (self._max_part + TWOSHOT_PPB - 1) // TWOSHOT_PPB
+        occ = ctypes.c_int(0)
+        _check(lib.arq_twoshot_occupancy(ctypes.byref(occ)), "occupancy")
+        cus = torch.cuda.get_device_properties(dev).multi_processor_count
+        if grid > occ.value * cus:
+            raise ValueError(
+                f"GemmAllReduceDecodeOp: N={n} needs a {grid}-block two-shot grid, "
+                f"above the {occ.value} x {cus} resident blocks"
+            )
         # The GEMM's output is read by the peers (the two-stage pull), so it is memory this
         # op allocates and frees itself: an IPC-shared block of torch's caching allocator can
         # be handed to another owner while a peer still maps it.
@@ -408,8 +429,6 @@ class GemmAllReduceDecodeOp:
         # the largest M the two-shot runs (TWO_STAGE_MIN_M - 1). A unit is 12 bytes; the
         # regions are sized for 16.
         self._max_packs1 = ONESHOT_MAX_BYTES // _PACK
-        m_two_shot = min(m_max, TWO_STAGE_MIN_M - 1)
-        self._max_part = (m_two_shot * n * 2 // _PACK + ws - 1) // ws
         one = _NBUF * ws * self._max_packs1 * _PACK
         two = _NBUF * ws * self._max_part * _PACK
         self._inbox_bytes = (one + 2 * two + _ALIGN - 1) // _ALIGN * _ALIGN
@@ -440,22 +459,7 @@ class GemmAllReduceDecodeOp:
             dtype=torch.int32,
             device=dev,
         )
-        self._rc2 = torch.zeros(
-            (self._max_part + TWOSHOT_PPB - 1) // TWOSHOT_PPB,
-            dtype=torch.int32,
-            device=dev,
-        )
-        # A Lamport grid must be resident at once: the largest two-shot grid (a round counter
-        # per block) against what the device holds.
-        occ = ctypes.c_int(0)
-        _check(lib.arq_twoshot_occupancy(ctypes.byref(occ)), "occupancy")
-        cus = torch.cuda.get_device_properties(dev).multi_processor_count
-        grid = self._rc2.numel()
-        if grid > occ.value * cus:
-            raise ValueError(
-                f"GemmAllReduceDecodeOp: N={n} needs a {grid}-block two-shot grid, "
-                f"above the {occ.value} x {cus} resident blocks"
-            )
+        self._rc2 = torch.zeros(grid, dtype=torch.int32, device=dev)
         torch.cuda.synchronize(dev)
         dist.barrier(group=self.group)  # every inbox armed before any rank sends
 
@@ -501,6 +505,7 @@ class GemmAllReduceDecodeOp:
         a_scale: torch.Tensor,
         w_scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self._check_open()
         m = self._check_operands(a_fp8, w_preshuffled, a_scale, w_scale)
         # The GEMM and the all-reduce both go to this op's device and its current stream,
         # whichever device is current.
@@ -562,6 +567,7 @@ class GemmAllReduceDecodeOp:
 
     def quant_only(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The op's MXFP8 1x32 quant alone, of a BF16 ``[R, N]`` tensor (for tests)."""
+        self._check_open()
         if (
             x.dtype != torch.bfloat16
             or x.dim() != 2
@@ -590,6 +596,7 @@ class GemmAllReduceDecodeOp:
     def debug_preset_counters(self, value: int) -> None:
         """Set every round counter and flag on the device to ``value`` (collective), so a
         test can run calls across a 2^32 wrap."""
+        self._check_open()
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
         with torch.cuda.device(self.device):  # the memsets sync the current device
@@ -608,16 +615,32 @@ class GemmAllReduceDecodeOp:
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
 
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError(
+                "GemmAllReduceDecodeOp: closed; its buffers and peer mappings are gone"
+            )
+
     def close(self) -> None:
-        """Release the IPC mappings and the buffers (collective)."""
-        if not self._owned:
+        """Release the IPC mappings and the buffers (collective). Calls after it raise."""
+        if self._closed:
             return
+        self._closed = True
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
         for p in self._opened:
             self._lib.arq_ipc_close(p)
+        self._opened = []
         dist.barrier(group=self.group)  # no peer maps our buffers any more
+        self._release()
+
+    def _release(self) -> None:
+        """Close this rank's peer mappings and free its buffers, with no collective:
+        what close() has left, or what a constructor that failed part way took."""
+        for p in self._opened:
+            self._lib.arq_ipc_close(p)
         self._y_in = self._y_uc = None
+        self._arrays = ()
         for p in self._owned:
             self._lib.arq_free(p)
         self._opened, self._owned = [], []

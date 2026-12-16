@@ -145,7 +145,7 @@ torchrun --standalone --nproc_per_node=4 benchmark/cco/gemm_ar_decode/bench_gemm
 - **Shapes:** N must be a multiple of 128, and K a multiple of 32.
 - **aiter** at call time: the GEMM and `preshuffle_w`.
 - **The two-shot grid** must be resident at once. The constructor checks it against the
-  device.
+  device before it allocates anything.
 - **The build.** At first use, hipcc builds `ar_quant.hip` into
   `$MORI_JIT_CACHE_DIR/gemm_ar_decode/` (default `~/.mori/jit/`), under a file lock, so the
   ranks of a node build it once.
