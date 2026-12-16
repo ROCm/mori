@@ -102,6 +102,56 @@ def reference(world, m, k, b, sb, salt):
     return (a @ b.float().T) * sa[:, None] * sb[None, :]
 
 
+def rows_off(got, args, world, b, sb, salt, prev_salt, tol=0.05):
+    """Where a failed call's wrong rows came from. A row is off when its relL2
+    against the reference is ``tol`` or more: a right row sits at the fp8 floor,
+    a wrong one near 1. Per source rank with rows off, they are counted as the
+    previous call's (operand set ``prev_salt``: its rows and scales were read
+    before this call's landed), this call's rows with the previous call's scales,
+    the previous call's rows with this call's scales, zero (``prev_salt`` None:
+    the zeroed window, nothing landed), or other, with the first and last row."""
+
+    def row_rel(x, y):
+        return (x - y).norm(dim=1) / y.norm(dim=1).clamp_min(1e-30)
+
+    m, k = args.m, args.k
+
+    def scales(salt):
+        return torch.cat([activation(s, m, k, salt)[1] for s in range(world)])
+
+    ref = reference(world, m, k, b, sb, salt)
+    off = row_rel(got, ref) >= tol
+    kinds = []
+    if prev_salt is not None:
+        prev = reference(world, m, k, b, sb, prev_salt)
+        ratio = (scales(prev_salt) / scales(salt))[:, None]
+        kinds = [
+            ("stale", row_rel(got, prev) < tol),
+            ("stale scales", row_rel(got, ref * ratio) < tol),
+            ("stale rows", row_rel(got, prev / ratio) < tol),
+        ]
+    kinds.append(("zero", got.abs().amax(dim=1) == 0))
+    parts = []
+    for s in range(world):
+        rows = slice(s * m, (s + 1) * m)
+        left = off[rows].clone()
+        n = int(left.sum())
+        if not n:
+            continue
+        idx = left.nonzero().flatten()
+        counts = []
+        for name, match in kinds:
+            hit = left & match[rows]
+            counts.append(f"{name} {int(hit.sum())}")
+            left &= ~hit
+        counts.append(f"other {int(left.sum())}")
+        parts.append(
+            f"source {s}: {n} of {m} rows off ({', '.join(counts)}), rows "
+            f"{int(idx[0])}-{int(idx[-1])}"
+        )
+    return "; ".join(parts) or "none"
+
+
 def _median_us(fn, warmup, iters, *, graph=True):
     if graph:
         side = torch.cuda.Stream()
@@ -286,8 +336,12 @@ def run(args) -> int:
                     for s in range(world)
                 ]
                 if rel[-1] >= args.tolerance:
+                    # Before salt 0 the window holds zeros; before salt 1, salt 0.
+                    prev_salt = salt - 1 if salt else None
+                    off = rows_off(got, args, world, b, sb, salt, prev_salt)
                     print(
-                        f"[rank {rank}] salt {salt} per-source relL2: {[f'{x:.2e}' for x in per_src]}",
+                        f"[rank {rank}] salt {salt} per-source relL2: {[f'{x:.2e}' for x in per_src]}; "
+                        f"rows off: {off}",
                         flush=True,
                     )
                 del ref, got
@@ -314,16 +368,22 @@ def run(args) -> int:
                 once(out.view(-1))
             torch.cuda.synchronize()
             comm.barrier()
+            # The call before back-to-back call 0 is the last single call.
+            last_single = 0 if args.skip_validation else 1
             for i, out in enumerate(outs):
                 ref = reference(world, args.m, args.k, b, sb, 10 + i)
-                r = ((out.float() - ref).norm() / ref.norm()).item()
+                got = out.float()
+                r = ((got - ref).norm() / ref.norm()).item()
                 rel.append(r)
                 if r >= args.tolerance:
+                    prev_salt = 9 + i if i else last_single
+                    off = rows_off(got, args, world, b, sb, 10 + i, prev_salt)
                     print(
-                        f"[rank {rank}] back-to-back call {i}: relL2 {r:.2e}",
+                        f"[rank {rank}] back-to-back call {i} (rank {i % world} held): "
+                        f"relL2 {r:.2e}; rows off: {off}",
                         flush=True,
                     )
-                del ref
+                del ref, got
             if args.print_hash:
                 tag = f"{args.mode}{_impl_tag(args)}-m{args.m}"
                 allout = torch.cat([o.reshape(-1) for o in outs])
