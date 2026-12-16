@@ -155,7 +155,11 @@ __global__ void CollectivePermutePushKernel(int npes, int dstPe, int srcPe,
       uint64_t* sig = PeerPtr(permSlot(kArrivedFlag, myLsa), dstPe, myLsa, stride4G);
       const uint32_t* gate =
           dstPe != myLsa ? reinterpret_cast<const uint32_t*>(permSlot(kReadyFlag, dstPe)) : nullptr;
-      SubmitPackedCopies(devComm.sdma, dstPe, sub, TupleCopyPackets(tuple), sig, sendK, gate,
+      uint32_t nPkts = 0;
+      for (int i = 0; i < tuple.n; i++) {
+        nPkts += NumCopyPackets(tuple.p[i].bytes);
+      }
+      SubmitPackedCopies(devComm.sdma, dstPe, sub, nPkts, sig, sendK, gate,
                          static_cast<uint32_t>(sendK), [&](SdmaCopyPacker& packer) {
         for (int i = 0; i < tuple.n; i++) {
           const auto& entry = tuple.p[i];

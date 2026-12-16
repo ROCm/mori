@@ -744,8 +744,8 @@ struct SdmaCopyPacker {
 // by that peer's 4 lanes in lockstep (sub == 0 is the queue's only producer).
 // One reservation and one doorbell cover every slot. nPkts is the total
 // NumCopyPackets over the segments copyAll(packer) passes to packer.copy(sub,
-// ...); with nPkts == 0 the signal goes through a copy-free slot. `gate` /
-// `gateValue` as in ScatterPeer.
+// ...); with nPkts == 0, copyAll must call packer.signalOnly(sub) instead.
+// `gate` / `gateValue` as in ScatterPeer.
 template <class CopyFn>
 __device__ __forceinline__ void SubmitPackedCopies(cco::ccoSdmaContext sdma, int peer, int sub,
                                                    uint32_t nPkts, const uint64_t* sig,
@@ -771,11 +771,7 @@ __device__ __forceinline__ void SubmitPackedCopies(cco::ccoSdmaContext sdma, int
     WritePollPacket(sub, gate, gateValue, queueBuf, pktBase);
   }
   SdmaCopyPacker packer{queueBuf, pktBase + pollBytes, nPkts, sig, value};
-  if (nPkts == 0) {
-    packer.signalOnly(sub);
-  } else {
-    copyAll(packer);
-  }
+  copyAll(packer);
   cco::ccoSdmaPublishStores();
   __builtin_amdgcn_wave_barrier();
   if (sub == 0) {
@@ -888,6 +884,10 @@ __device__ __forceinline__ void StartSdmaRaggedScatter(cco::ccoSdmaContext sdma,
     }
     SubmitPackedCopies(sdma, peer, sub, nPkts, p.sig, value, p.gate, p.gateValue,
                        [&](SdmaCopyPacker& packer) {
+      if (nPkts == 0) {
+        packer.signalOnly(sub);
+        return;
+      }
       for (int u = 0; u < U; u++) {
         packer.copy(sub, p.src + ins[u] * rowBytes, p.dst + outs[u] * rowBytes, 
                          sizes[u] * rowBytes);
@@ -898,14 +898,6 @@ __device__ __forceinline__ void StartSdmaRaggedScatter(cco::ccoSdmaContext sdma,
 
 static_assert((CopyTuple::Size + 1) * kSDMACopySignalPkt < cco::CCO_SDMA_QUEUE_SIZE,
               "A tupled push must fit into the SDMA ring");
-
-__device__ __forceinline__ uint32_t TupleCopyPackets(const CopyTuple& tuple) {
-  uint32_t nPkts = 0;
-  for (int i = 0; i < tuple.n; i++) {
-    nPkts += NumCopyPackets(tuple.p[i].bytes);
-  }
-  return nPkts;
-}
 
 // One peer of a tupled push scatter (see StartSdmaTupleScatter).
 struct TuplePeer {
@@ -930,7 +922,10 @@ __device__ __forceinline__ void StartSdmaTupleScatter(cco::ccoSdmaContext sdma, 
                                                       PeerFn peerOf) {
   const int tid = static_cast<int>(threadIdx.x), B = static_cast<int>(blockDim.x);
   const int nWork = npes << 2;
-  const uint32_t nPkts = TupleCopyPackets(tuple);
+  uint32_t nPkts = 0;
+  for (int e = 0; e < tuple.n; e++) {
+    nPkts += NumCopyPackets(tuple.p[e].bytes);
+  }
   for (int i = tid; i < nWork; i += B) {
     const int peer = i >> 2, sub = i & 3;
     const TuplePeer p = peerOf(peer);

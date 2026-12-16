@@ -512,6 +512,8 @@ hipError_t CollectivesFacade::RunAllReduce(const void* input, void* output, size
 hipError_t CollectivesFacade::RunAllGather(const void* input, void* output, size_t chunkBytes,
                                            hipStream_t stream, bool isAsync) {
   isAsync = isAsync && AsyncEnabled();
+  // Every tuple entry must emit a copy: the completion signal trails the last one.
+  if (chunkBytes == 0) return hipSuccess;
   if (groupDepth_ == 0) {
     AllGatherGroup g;
     g.tuple.p[0] = {.send = input, .recv = output, .bytes = chunkBytes};
@@ -635,6 +637,8 @@ hipError_t CollectivesFacade::AsyncDone(hipStream_t stream) {
 hipError_t CollectivesFacade::RunAllToAll(const AddressVector& addrs, size_t chunkBytes,
                                           hipStream_t stream, bool isAsync) {
   isAsync = isAsync && AsyncEnabled();
+  // The push path must emit a copy per peer: the completion signal trails it.
+  if (chunkBytes == 0) return hipSuccess;
   if (isAsync && groupDepth_ > 0) {
     return deferAsync([this, addrs, chunkBytes, stream](bool a) {
       return RunAllToAll(addrs, chunkBytes, stream, a);
@@ -750,7 +754,8 @@ hipError_t CollectivesFacade::RunCollectivePermute(const void* sendBuf, void* re
   }
   // Empty dstPes: receive-only rank (nobody receives from us).
   const int dstPe = dstPes.empty() ? -1 : dstPes[0];
-  if (dstPe < 0 && srcPe < 0) {
+  // Every tuple entry must emit a copy: the completion signal trails the last one.
+  if ((dstPe < 0 && srcPe < 0) || numBytes == 0) {
     return hipSuccess;
   }
   if (dstPe >= nPes_ || srcPe >= nPes_) {
