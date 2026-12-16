@@ -610,10 +610,11 @@ __device__ __forceinline__ void StartSdmaScatter(cco::ccoSdmaContext sdma, int n
   for (int i = tid; i < nWork; i += B) {
     const int peer = i >> 2, sub = i & 3;
     const ScatterPeer p = peerOf(peer);
-    const bool active = p.active;
+    // active is uniform across the peer's 4 lanes, so the quad stays together.
+    if (!p.active) continue;
 
     // Per-peer slice geometry derived from the destination shard's length.
-    const size_t chunkElems = active ? p.elems : 0;
+    const size_t chunkElems = p.elems;
     const size_t sliceLen = ((chunkElems >> logS) / vecSize) * vecSize,
             sliceBytes = sliceLen * ElemBytes,
             lastBytes = (chunkElems - (sliceLen << logS) + sliceLen) * ElemBytes;
@@ -628,7 +629,7 @@ __device__ __forceinline__ void StartSdmaScatter(cco::ccoSdmaContext sdma, int n
     SdmaCollectiveHandle h, *shared = nullptr;
     uint32_t* queueBuf = nullptr;
     uint64_t hint0 = 0, pktBase = 0;
-    if (active && sub == 0) {
+    if (sub == 0) {
       shared = GetSharedHandle(sdma.deviceHandles + peer/* *sdma.sdmaNumQueue*/);
       h = *cco::impl::global(shared);
       hint0 = h.cachedHwReadIndex;
@@ -640,43 +641,38 @@ __device__ __forceinline__ void StartSdmaScatter(cco::ccoSdmaContext sdma, int n
 
     // Doorbell 1: the POLL and slice 0 alone, so the engine fetches them (and
     // parks on the poll) while the remaining slices are still being written.
-    if (active) {
-      if (pollBytes) {
-        WritePollPacket(sub, p.gate, p.gateValue, queueBuf, pktBase);
-      }
-      const uint64_t pos = pktBase + pollBytes;
-      const size_t sz = S == 1 ? lastBytes : sliceBytes;
-      WriteFusedPacket(sub, p.src, p.dst, sz, p.sigBase, value, queueBuf, pos);
+    if (pollBytes) {
+      WritePollPacket(sub, p.gate, p.gateValue, queueBuf, pktBase);
     }
+    const size_t sz0 = S == 1 ? lastBytes : sliceBytes;
+    WriteFusedPacket(sub, p.src, p.dst, sz0, p.sigBase, value, queueBuf, pktBase + pollBytes);
     cco::ccoSdmaPublishStores();
     __builtin_amdgcn_wave_barrier();
-    if (active && sub == 0) {
+    if (sub == 0) {
       h.submitPacket(pktBase, pktBase + headBytes);
     }
 
     // Doorbell 2: slices 1..S-1. It starts where doorbell 1 ended and this lane
     // is the queue's only producer, so the commit chain is already ours.
     if (S > 1) {
-      if (active) {
-        const auto *psrc = p.src + sliceBytes;
-        auto *pdst = p.dst + sliceBytes;
-        for (int s = 1; s < S; s++, psrc += sliceBytes, pdst += sliceBytes) {
-          const uint64_t pos = pktBase + pollBytes + s * kSDMACopySignalPkt;
-          const size_t sz = (s == S - 1) ? lastBytes : sliceBytes;
-          WriteFusedPacket(sub, psrc, pdst, sz, p.sigBase + s, value, queueBuf, pos);
-        }
+      const auto *psrc = p.src + sliceBytes;
+      auto *pdst = p.dst + sliceBytes;
+      for (int s = 1; s < S; s++, psrc += sliceBytes, pdst += sliceBytes) {
+        const uint64_t pos = pktBase + pollBytes + s * kSDMACopySignalPkt;
+        const size_t sz = (s == S - 1) ? lastBytes : sliceBytes;
+        WriteFusedPacket(sub, psrc, pdst, sz, p.sigBase + s, value, queueBuf, pos);
       }
       cco::ccoSdmaPublishStores();
       __builtin_amdgcn_wave_barrier();
-      if (active && sub == 0) {
+      if (sub == 0) {
         h.submitPacket(pktBase + headBytes, pktBase + totalBytes);
       }
     }
 
-    if (active && sub == 0 && h.cachedHwReadIndex != hint0) {
+    if (sub == 0 && h.cachedHwReadIndex != hint0) {
       AtomicStore<EAgentScope>(&shared->cachedHwReadIndex, h.cachedHwReadIndex);
     }
-  }
+  } // for
 }
 
 __device__ __forceinline__ uint32_t NumCopyPackets(size_t bytes) {
@@ -1010,12 +1006,8 @@ __device__ __forceinline__ void StartSdmaBatchScatter(cco::ccoSdmaContext sdma, 
       const size_t bytes = en.elems * elemBytes;
       const uint32_t nPkts = NumCopyPackets(bytes);
       SdmaCopyPacker packer{queueBuf, pos, nPkts, p.sigBase + e, value};
-      if (nPkts == 0) {
-        packer.signalOnly(sub);
-      } else {
-        packer.copy(sub, static_cast<const uint8_t*>(en.input) + peer * bytes,
-                    p.staging + en.stagingOfs + p.slot * bytes, bytes);
-      }
+      packer.copy(sub, static_cast<const uint8_t*>(en.input) + peer * bytes,
+                  p.staging + en.stagingOfs + p.slot * bytes, bytes);
       pos = packer.pos;
       if (e == 0) {
         headEnd = pos;
