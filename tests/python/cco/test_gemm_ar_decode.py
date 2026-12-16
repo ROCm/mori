@@ -96,13 +96,13 @@ def test_gemm_table_rows_and_fallback():
     ],
 )
 def test_shape_constraint_rejects(world, kw, match):
-    reason = shape_constraint(world, m_max=768, **kw)
+    reason = shape_constraint(kw["n"], kw["k"], world, m_max=768)
     assert reason is not None and match in reason
     assert supports(kw["n"], kw["k"], world, m_max=768) is False
 
 
 def test_supports_accepts_wo_b():
-    assert shape_constraint(4, m_max=768, **WO_B) is None
+    assert shape_constraint(WO_B["n"], WO_B["k"], 4, m_max=768) is None
     assert supports(WO_B["n"], WO_B["k"], 4, m_max=768) is True
 
 
