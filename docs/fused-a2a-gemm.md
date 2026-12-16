@@ -592,3 +592,5 @@ command.
 - [GEMM + all-to-all](fused-gemm-a2a.md), the QKV projection on the other side
   of Ulysses attention, and
   [Running the tests and benchmarks](fused-tests-and-benchmarks.md).
+- [MiniMax-H3 in SGLang](fused-sglang-minimax-h3.md): this operator and
+  `GemmA2AOp` around Ulysses attention in SGLang Diffusion, as a plugin.

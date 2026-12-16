@@ -15,7 +15,8 @@ pytest tests/python/cco/test_mega_moe_op.py
 ```
 
 The Triton GEMMs (`--gemm-impl triton`) run through the benchmarks, on 8 GPUs, in
-`tests/python/cco/test_triton_fused.py`.
+`tests/python/cco/test_triton_fused.py`. The SGLang plugin for MiniMax-H3 has its
+own tests and block benchmark, see [MiniMax-H3 in SGLang](fused-sglang-minimax-h3.md).
 
 Each benchmark under `benchmark/cco/flydsl/<op>/` checks its modes against a
 reference and prints one `RESULT_JSON` line per configuration. All of them have

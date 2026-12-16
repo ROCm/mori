@@ -37,6 +37,7 @@ measurement table and the negative results.
 - [All-to-all + GEMM](fused-a2a-gemm.md)
 - [Dispatch + MoE + combine](fused-mega-moe.md)
 - [Attaching your own GEMM: the fusion hooks](fused-hooks.md)
+- [MiniMax-H3 in SGLang: GEMM + all-to-all and all-to-all + GEMM as a plugin](fused-sglang-minimax-h3.md)
 - [Running the tests and benchmarks](fused-tests-and-benchmarks.md)
 
 ## Performance at a glance
