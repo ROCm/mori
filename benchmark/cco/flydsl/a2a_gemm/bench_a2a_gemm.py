@@ -460,11 +460,13 @@ class Bench:
         }
 
 
-def _bands_fit(m, block_m, chunks):
+def _bands_fit(m, block_m, chunks, dtype):
     """``chunks`` bands of whole row tiles, none empty (the last band may be
-    short, and the last tile partial: A2aGemmConfig)."""
+    short: A2aGemmConfig). The last tile may be partial only in bf16: the fp8
+    GEMMs take whole row tiles, and would refuse the case mid-sweep."""
     tiles = -(-m // block_m)
-    return m % 128 == 0 and (chunks - 1) * -(-tiles // chunks) < tiles
+    whole = dtype == "bf16" or m % block_m == 0
+    return m % 128 == 0 and whole and (chunks - 1) * -(-tiles // chunks) < tiles
 
 
 def _cases(args, world):
@@ -473,7 +475,7 @@ def _cases(args, world):
         for mode in args.modes:
             if mode == "fused-sdma":
                 for c in args.chunks:
-                    if _bands_fit(m, args.block_m, c):
+                    if _bands_fit(m, args.block_m, c, args.dtype):
                         out.extend((mode, m, c, w) for w in args.wait)
             else:
                 out.append((mode, m, 1, None))
