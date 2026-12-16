@@ -1698,8 +1698,17 @@ def compile_mega_moe_stage1(
     # permutation of the units: bit-identical. Other slices claim as before. (The K hand-off bits 1 / 2 / 4 / 8 of
     # plan P1 are not here: a CU's older CTA streams ~2x its younger sibling's rate, so a half unit waits on or ends
     # with its sibling's whole unit; records c27_r18i.md.)
+    # Bit 32 (with 16; name _gh48) drops the dispatch premise: a CTA claims its position in the XCD's position mask
+    # (atomic OR at entry, one winner a position), and a CTA without a won unit, and every CTA past its unit, sweeps
+    # the mask for unclaimed units of the slice (one read when the deal held), so every unit runs exactly once
+    # whatever the CTA -> XCD dispatch. A CTA with no static unit waits (<= GH_WAIT_TICKS) for the late static claims
+    # (producers claim past their dispatch) before it sweeps. Bits 64 / 128 (test only) fault the positions: 64
+    # moves position 8k + 5 to 8k + 4 (8 collisions and 8 holes an XCD), 128 gives CTA b position
+    # ((b & 7) << 3) | (b >> 6) (8 positions an XCD, 8 claimers each).
     G1_HAND = int(g1_hand)
-    assert G1_HAND in (0, 16)
+    assert G1_HAND in (0, 16, 48, 112, 176), "g1_hand: 16, 48 (safe), 112 / 176 (48 + a test fault)"
+    GH_SAFE = bool(G1_HAND & 32)
+    GH_WAIT_TICKS = 2000
     assert not G1_HAND or (fuse_npes == 8 and num_cu * grid_mult == 512 and sort_block_m == 64 and tile_n == 256
         and not a_fp4 and not G1_SK and not G1_REV and not PAIR_PLAN and not g1_pair and not n_major
         and not en_order and not v41_shared and not W1_TOUCH and not g2_steal and not sh_slice_w
@@ -1727,7 +1736,9 @@ def compile_mega_moe_stage1(
     G2_STEAL = bool(g2_steal)
     max_m_tiles = (fz_npes * fz_mtpr * min(fz_k, fz_epr) + sort_block_m - 1) // sort_block_m + fz_epr
     assert not G2_STEAL or max_m_tiles * g2_n_blocks < 1 << 16
-    lds_pool_bytes = max(g1_a_bytes, (g2_scratch_off + (24 if G1_SK else 20 if G2_STEAL else 16) + 15) // 16 * 16)
+    # g1_hand bit 32: the static claim's result at +16 (g2_steal and g1_sk are off there).
+    g2_scratch_words = 6 if G1_SK else 5 if G2_STEAL or GH_SAFE else 4
+    lds_pool_bytes = max(g1_a_bytes, (g2_scratch_off + 4 * g2_scratch_words + 15) // 16 * 16)
     # The shared units run before and after the routed work, in the pool.
     if v41_shared:
         lds_pool_bytes = max(lds_pool_bytes, shared_lds_bytes(model_dim=model_dim, inter_dim=inter_dim,
@@ -2022,6 +2033,11 @@ def compile_mega_moe_stage1(
                 for word in range_constexpr(5 if G1_PAIR_FIRST else 4 if G2_EARLY_K > 0 or G1_HAND else 3):
                     buf_copy_store(work_head_t, tx * fx.Int32(16) + fx.Int32(word), fx.Int32(0),
                         cache_modifier=_SC0_SC1_CACHE)
+                if const_expr(GH_SAFE):
+                    # g1_hand bit 32: the XCD's GEMM1 position mask (words 128 + 16 x, 129 + 16 x).
+                    for word in range_constexpr(2):
+                        buf_copy_store(work_head_t, fx.Int32(128 + word) + tx * fx.Int32(16), fx.Int32(0),
+                            cache_modifier=_SC0_SC1_CACHE)
             if const_expr(LOCAL_COUNTS):
                 send_t = ptr_buf_tensor(_disp_ptr(DispatchSlot.SEND_CNT), fx.Int32)
                 # The counters and the word past them (routes past _LOCAL_COUNT_ROUTE_ADDS).
@@ -2618,6 +2634,26 @@ def compile_mega_moe_stage1(
                     for src in range_constexpr(1, fz_npes):
                         fx.ptr_store(before[src], plan_ptr(src_base, slot * fx.Int32(fz_npes) + fx.Int32(src)))
             return plan_low
+        def _gh_addr():
+            # g1_hand bit 32: this XCD's position mask (work-head words 128 + 16 x, off the counters' lines; zeroed by
+            # _retire).
+            return a_work_head + fx.Int64(fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)) * fx.Int64(64) + fx.Int64(512)
+
+        def _gh_or(bits):
+            # (fetch-or: the claims)
+            ptr = comm_ops._to_ptr_global(_gh_addr(), fx.Int64, 8)
+            return fx.Int64(fx.atomic_or(ptr, fx.Int64(bits), syncscope=fx.rocdl.SyncScope.Agent))
+
+        def _gh_pos():
+            # g1_hand: the CTA's static position (bits 64 / 128: test faults, see G1_HAND).
+            gb = fx.Int32(fx.block_idx.x)
+            gj = gb >> fx.Int32(3)
+            if const_expr(G1_HAND & 64):
+                gj = ((gj & fx.Int32(7)) == fx.Int32(5)).select(gj - fx.Int32(1), gj)
+            if const_expr(G1_HAND & 128):
+                gj = ((gb & fx.Int32(7)) << fx.Int32(3)) | (gb >> fx.Int32(6))
+            return gj
+
         if tid == fx.Int32(0):
             xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
             # The previous launch left the counters zeroed: the first work fetch overlaps the plan wait.
@@ -2625,6 +2661,15 @@ def compile_mega_moe_stage1(
                 comm_ops.atomic_add_agent(a_work_head + fx.Int64(xcd) * fx.Int64(64), fx.Int32(1)))
             if const_expr(W1_TOUCH or PG_TOUCH):
                 fx.ptr_store(first_local, wt_word)
+        if const_expr(GH_SAFE):
+            # g1_hand bit 32, the static claim (wave 1, off wave 0's plan path; positions 48+ never hold a unit): the
+            # first CTA of this XCD to set the position's bit owns its unit. Read past the plan barrier.
+            gh_won_ptr = lds_typed_ptr(fx.Int32(g2_scratch_off + 16), T.i32, align=4)
+            if (tid == fx.Int32(64)) & (_gh_pos() < fx.Int32(launch_grid_x * 3 // 32)):
+                gh_bit = fx.Int64(1) << fx.Int64(_gh_pos())
+                fx.ptr_store(((_gh_or(gh_bit) & gh_bit) == fx.Int64(0)).select(fx.Int32(1), fx.Int32(0)), gh_won_ptr)
+            elif tid == fx.Int32(64):
+                fx.ptr_store(fx.Int32(0), gh_won_ptr)
         if const_expr(W1_TOUCH):
             fx.barrier()
             wt_go = tid >= fx.Int32(64)
@@ -2944,8 +2989,35 @@ def compile_mega_moe_stage1(
             # position j (none when j >= U), and g1_fetch 2 / 3 (first / later pass) instead of 0 / 1 marks the slice.
             gh_r = shard_work - fx.Int32(launch_grid_x // 16)
             gh_on = (gh_r > fx.Int32(0)) & (gh_r <= fx.Int32(launch_grid_x // 32)) & (cached_w == fx.Int32(0))
-            first_local = gh_on.select(fx.Int32(fx.block_idx.x) >> fx.Int32(3), first_local)
+            if const_expr(GH_SAFE):
+                # (bit 32: a lost or no claim has no static unit, position 64)
+                gh_won = fx.Int32(fx.ptr_load(gh_won_ptr))
+                first_local = gh_on.select((gh_won != fx.Int32(0)).select(_gh_pos(), fx.Int32(64)), first_local)
+            else:
+                first_local = gh_on.select(fx.Int32(fx.block_idx.x) >> fx.Int32(3), first_local)
             g1_fetch = gh_on.select(fx.Int32(2), g1_fetch)
+
+        def _gh_sweep(m, wait):
+            # g1_hand bit 32: claim the lowest unclaimed position < U of the slice (mask m read past this CTA's last
+            # unit or its lost / empty static claim); shard_work when none is left. ``wait`` (no static unit): first
+            # let the static claims in, up to GH_WAIT_TICKS.
+            full = (fx.Int64(1) << fx.Int64(shard_work)) - fx.Int64(1)
+            if wait:
+                t0 = comm_ops.memrealtime()
+                pend = (m & full) != full
+                while pend:
+                    fx.rocdl.s_sleep(2)
+                    m = _load_i64_agent(_gh_addr())
+                    pend = ((m & full) != full) & (comm_ops.memrealtime() - t0 < fx.Int64(GH_WAIT_TICKS))
+            pos = shard_work
+            free = (m ^ fx.Int64(-1)) & full
+            while free != fx.Int64(0):
+                low = free & (fx.Int64(0) - free)
+                old = _gh_or(low)
+                won = (old & low) == fx.Int64(0)
+                pos = won.select(fx.Int32(fx.Int64(fx.math.ctpop(low - fx.Int64(1)))), pos)
+                free = won.select(fx.Int64(0), ((old | low) ^ fx.Int64(-1)) & full)
+            return pos
 
         # g1_pair: the second unit of a claim that did not run as a pair, and a pair's second m-tile to count.
         carry = fx.Int32(-1)
@@ -2962,6 +3034,15 @@ def compile_mega_moe_stage1(
                 if const_expr(G1_PAIR_FIRST):
                     g1_refetch = g1_refetch | (skew != fx.Int32(0))
                     g1_head = g1_head + fx.Int64((skew != fx.Int32(0)).select(fx.Int32(16), fx.Int32(0)))
+                gh_sweep = fx.Int32(0)
+                gh_m = fx.Int64(0)
+                if const_expr(GH_SAFE):
+                    # bit 32: past a unit, or without a static one, read the position mask (a load, waited on past
+                    # the count's atomic: one round trip for both).
+                    gh_sweep = ((g1_fetch == fx.Int32(3)) | ((g1_fetch == fx.Int32(2)) & (local_work >= shard_work))
+                        ).select(fx.Int32(1), fx.Int32(0))
+                    if gh_sweep != fx.Int32(0):
+                        gh_m = _load_i64_agent(_gh_addr())
                 if g1_refetch:
                     if const_expr(G2_EARLY_K > 0):
                         local_work = shard_work
@@ -2988,7 +3069,11 @@ def compile_mega_moe_stage1(
                 if const_expr(G1_PAIR):
                     if pend_m2 >= fx.Int32(0):
                         _count_tile(pend_m2)
-                if const_expr(G1_HAND):
+                if const_expr(GH_SAFE):
+                    # A static slice: past the CTA's own position, only units no one claimed.
+                    if gh_sweep != fx.Int32(0):
+                        local_work = _gh_sweep(gh_m, g1_fetch == fx.Int32(2))
+                elif const_expr(G1_HAND):
                     # A static slice: no GEMM1 work past the CTA's own position.
                     local_work = (g1_fetch == fx.Int32(3)).select(shard_work, local_work)
                 unit = shard_base + local_work

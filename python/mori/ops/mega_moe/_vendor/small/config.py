@@ -722,6 +722,8 @@ PROTOCOL_KWARGS = ("comb_flag_first", "plan_fast", "prod_lean", "comb_lean", "pr
 #: and 128-row GEMM1 pairs
 #: past one round of units, not on a rank that reads W1 cached (pair_plan; zipf T 192-256: +10..+37 us with pairs
 #: there).
+#: g1_hand 48 (cap 512 buckets 64 / 128 below) is g1_hand 16 with each unit claimed exactly once whatever the
+#: CTA -> XCD dispatch: vs 16, T 64-208 -1.0..+1.2 us a call (mean +0.3; A/A -2.6..+2.5).
 #: Cap 512 buckets 64 / 128 (and 176, 128's build): an XCD slice of 32-48 GEMM1 units dealt statically at 1-2 units a
 #: CU, none idle (g1_hand 16; chain 8, both orders, warm and cold: T 88-176 -1.1..-6.0 us a call, T 128 -3.0..-4.3 in
 #: 10 rounds; T 64 and 192-208 within noise; not bucket 32: +0.7..+2.2).
@@ -856,7 +858,7 @@ OVERRIDES = {
         ),
         64: dict(
             num_dispatch_cu=384,
-            g1_hand=16,
+            g1_hand=48,
             prod_early=7,
             plan_fast=3,
             prod_lean=True,
@@ -868,7 +870,7 @@ OVERRIDES = {
             b_nt=3,
             g2_pf=2,
             num_dispatch_cu=384,
-            g1_hand=16,
+            g1_hand=48,
             prod_early=7,
             plan_fast=3,
             prod_lean=True,
