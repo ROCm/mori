@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GEMM + all-reduce &mdash; MORI development (87d39119) documentation</title>
+  <title>GEMM + all-reduce &mdash; MORI development (17e46af5) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=16d00193"></script>
+      <script src="_static/documentation_options.js?v=f7eee522"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -261,11 +261,11 @@ the reduce adds the <code class="docutils literal notranslate"><span class="pre"
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p>A (<code class="docutils literal notranslate"><span class="pre">a_fp8</span></code>)</p></td>
+<tr class="row-even"><td><p>A (<code class="docutils literal notranslate"><span class="pre">a</span></code>)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[M,</span> <span class="pre">K]</span></code>, <code class="docutils literal notranslate"><span class="pre">M</span> <span class="pre">=</span> <span class="pre">op.padded_m(rows)</span></code>, the same on every rank</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code>; bf16 with <code class="docutils literal notranslate"><span class="pre">quant=&quot;bf16&quot;</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>B (<code class="docutils literal notranslate"><span class="pre">b_preshuffled</span></code>)</p></td>
+<tr class="row-odd"><td><p>B (<code class="docutils literal notranslate"><span class="pre">b</span></code>)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">K]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code> through <code class="docutils literal notranslate"><span class="pre">preshuffle_b</span></code>; with <code class="docutils literal notranslate"><span class="pre">quant=&quot;bf16&quot;</span></code> the row-major bf16 weight</p></td>
 </tr>
@@ -449,7 +449,7 @@ take; N and K against the GEMM are the constructor’s checks.</p>
 </section>
 <section id="calling-the-operator">
 <h2>5. Calling the operator<a class="headerlink" href="#calling-the-operator" title="Link to this heading"></a></h2>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">out</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">a_fp8</span><span class="p">,</span> <span class="n">b_preshuffled</span><span class="p">,</span> <span class="n">a_scale</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">b_scale</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">logical_m</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">out</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">a_scale</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">b_scale</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">logical_m</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
 </pre></div>
 </div>
 <table class="docutils align-default">
@@ -461,12 +461,12 @@ take; N and K against the GEMM are the constructor’s checks.</p>
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a_fp8</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[M,</span> <span class="pre">K]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code> (bf16 with <code class="docutils literal notranslate"><span class="pre">quant=&quot;bf16&quot;</span></code>)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">M</span> <span class="pre">=</span> <span class="pre">op.padded_m(rows)</span></code>, the same on every rank, at most <code class="docutils literal notranslate"><span class="pre">op.m_max</span></code>. On the GPU; a non-contiguous tensor is copied.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">b_preshuffled</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">b</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">K]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code> (bf16 with <code class="docutils literal notranslate"><span class="pre">quant=&quot;bf16&quot;</span></code>)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">preshuffle_b(w)</span></code>, once per weight (the byte order of aiter’s <code class="docutils literal notranslate"><span class="pre">shuffle_weight(x,</span> <span class="pre">layout=(16,</span> <span class="pre">16))</span></code>); for <code class="docutils literal notranslate"><span class="pre">&quot;bf16&quot;</span></code> the checkpoint’s row-major weight, not shuffled.</p></td>
@@ -633,7 +633,7 @@ shape is expressible, not whether fusing it is faster.</p>
 </tr>
 <tr class="row-even"><td><p>A and B</p></td>
 <td><p>exact shape; dtype per <code class="docutils literal notranslate"><span class="pre">quant</span></code> (<code class="docutils literal notranslate"><span class="pre">float8_e4m3fnuz</span></code> refused); on the GPU</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: <code class="docutils literal notranslate"><span class="pre">a_fp8</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">(M,</span> <span class="pre">K),</span> <span class="pre">got</span> <span class="pre">...</span></code>, <code class="docutils literal notranslate"><span class="pre">a_fp8</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">one</span> <span class="pre">of</span> <span class="pre">['torch.float8_e4m3fn'],</span> <span class="pre">got</span> <span class="pre">...</span></code>, <code class="docutils literal notranslate"><span class="pre">...</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">on</span> <span class="pre">a</span> <span class="pre">GPU</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: <code class="docutils literal notranslate"><span class="pre">a</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">(M,</span> <span class="pre">K),</span> <span class="pre">got</span> <span class="pre">...</span></code>, <code class="docutils literal notranslate"><span class="pre">a</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">one</span> <span class="pre">of</span> <span class="pre">['torch.float8_e4m3fn'],</span> <span class="pre">got</span> <span class="pre">...</span></code>, <code class="docutils literal notranslate"><span class="pre">...</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">on</span> <span class="pre">a</span> <span class="pre">GPU</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p>Scales</p></td>
 <td><p>dtype, element count and layout per <code class="docutils literal notranslate"><span class="pre">quant</span></code></p></td>

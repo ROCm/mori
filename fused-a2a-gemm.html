@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>All-to-all + GEMM &mdash; MORI development (87d39119) documentation</title>
+  <title>All-to-all + GEMM &mdash; MORI development (17e46af5) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=16d00193"></script>
+      <script src="_static/documentation_options.js?v=f7eee522"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -171,7 +171,7 @@
   <section id="all-to-all-gemm">
 <h1>All-to-all + GEMM<a class="headerlink" href="#all-to-all-gemm" title="Link to this heading"></a></h1>
 <p><code class="docutils literal notranslate"><span class="pre">A2aGemmOp</span></code> (<code class="docutils literal notranslate"><span class="pre">mori.ops.a2a_gemm</span></code>) fuses the all-to-all at the end of Ulysses
-attention into the fp8 GEMM of the o-projection. Every rank passes its head
+attention into the fp8 or bf16 GEMM of the o-projection. Every rank passes its head
 shard for every token, <code class="docutils literal notranslate"><span class="pre">[P*M,</span> <span class="pre">K/P]</span></code>, and the same weight <code class="docutils literal notranslate"><span class="pre">B</span> <span class="pre">[N,</span> <span class="pre">K]</span></code>, and gets
 back <code class="docutils literal notranslate"><span class="pre">C</span> <span class="pre">[M,</span> <span class="pre">N]</span></code> in bf16: its own M tokens over all of K. Block 0 of the GEMM
 posts every band of rows to every peer over the SDMA copy engines. The GEMM
@@ -231,6 +231,17 @@ FlyDSL and SDMA, a communicator whose VMM reservation is sized with
         <span class="n">c</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">a_scale</span><span class="p">,</span> <span class="n">b_scale</span><span class="p">)</span>             <span class="c1"># [m, N] bf16; a_scale [m], b_scale [N]</span>
 </pre></div>
 </div>
+<p>In bf16 (<code class="docutils literal notranslate"><span class="pre">quant=&quot;bf16&quot;</span></code>) the weight goes in as stored and there are no scales:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">vmm</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">A2aGemmOp</span><span class="o">.</span><span class="n">window_bytes_for</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="n">k</span><span class="o">=</span><span class="n">K</span><span class="p">,</span> <span class="n">m_max</span><span class="o">=</span><span class="n">max_tokens_per_rank</span><span class="p">,</span> <span class="n">quant</span><span class="o">=</span><span class="s2">"bf16"</span><span class="p">)</span> <span class="o">+</span> <span class="p">(</span><span class="mi">256</span> <span class="o">&lt;&lt;</span> <span class="mi">20</span><span class="p">)</span>
+<span class="k">with</span> <span class="n">Communicator</span><span class="o">.</span><span class="n">init</span><span class="p">(</span><span class="n">world</span><span class="p">,</span> <span class="n">rank</span><span class="p">,</span> <span class="n">uid</span><span class="p">,</span> <span class="n">per_rank_vmm</span><span class="o">=</span><span class="n">vmm</span><span class="p">)</span> <span class="k">as</span> <span class="n">comm</span><span class="p">:</span>
+    <span class="k">with</span> <span class="n">A2aGemmOp</span><span class="p">(</span><span class="n">comm</span><span class="p">,</span> <span class="n">n</span><span class="o">=</span><span class="n">N</span><span class="p">,</span> <span class="n">k</span><span class="o">=</span><span class="n">K</span><span class="p">,</span> <span class="n">m_max</span><span class="o">=</span><span class="n">max_tokens_per_rank</span><span class="p">,</span> <span class="n">quant</span><span class="o">=</span><span class="s2">"bf16"</span><span class="p">)</span> <span class="k">as</span> <span class="n">op</span><span class="p">:</span>
+        <span class="n">op</span><span class="o">.</span><span class="n">self_test</span><span class="p">()</span>
+        <span class="n">m</span> <span class="o">=</span> <span class="n">op</span><span class="o">.</span><span class="n">padded_m</span><span class="p">(</span><span class="n">tokens_per_rank</span><span class="p">)</span>           <span class="c1"># a multiple of 128</span>
+        <span class="n">a</span> <span class="o">=</span> <span class="n">op</span><span class="o">.</span><span class="n">send_buffer</span><span class="p">(</span><span class="n">m</span><span class="p">)</span>                      <span class="c1"># [P*m, K/P] bf16, in the window</span>
+        <span class="n">attention_into</span><span class="p">(</span><span class="n">a</span><span class="p">)</span>                          <span class="c1"># e.g. the attention kernel's out=</span>
+        <span class="n">c</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">w_o</span><span class="p">)</span>                             <span class="c1"># [m, N] bf16; w_o [N, K] bf16</span>
+</pre></div>
+</div>
 <table class="docutils align-default">
 <thead>
 <tr class="row-odd"><th class="head"><p>What</p></th>
@@ -248,7 +259,7 @@ FlyDSL and SDMA, a communicator whose VMM reservation is sized with
 <td><p><code class="docutils literal notranslate"><span class="pre">from</span> <span class="pre">mori.cco</span> <span class="pre">import</span> <span class="pre">Communicator,</span> <span class="pre">UniqueId</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p>Default bands and wait per M</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">from</span> <span class="pre">mori.ops.a2a_gemm</span> <span class="pre">import</span> <span class="pre">default_chunks,</span> <span class="pre">default_wait</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">from</span> <span class="pre">mori.ops.a2a_gemm</span> <span class="pre">import</span> <span class="pre">default_chunks,</span> <span class="pre">default_wait</span></code> (fp8); <code class="docutils literal notranslate"><span class="pre">BF16_CHUNKS</span></code>, <code class="docutils literal notranslate"><span class="pre">BF16_WAIT</span></code>, <code class="docutils literal notranslate"><span class="pre">bf16_bands</span></code> (bf16)</p></td>
 </tr>
 <tr class="row-even"><td><p>Limits (<code class="docutils literal notranslate"><span class="pre">MAX_WORLD</span></code> 8, <code class="docutils literal notranslate"><span class="pre">MAX_CHUNKS</span></code> 16, <code class="docutils literal notranslate"><span class="pre">BLOCK_K</span></code> 128)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">from</span> <span class="pre">mori.ops.a2a_gemm</span> <span class="pre">import</span> <span class="pre">MAX_WORLD,</span> <span class="pre">MAX_CHUNKS,</span> <span class="pre">BLOCK_K</span></code></p></td>
@@ -266,7 +277,8 @@ holding all <code class="docutils literal notranslate"><span class="pre">P*M</sp
 needs this rank’s M tokens over all of K, times the replicated weight
 <code class="docutils literal notranslate"><span class="pre">B</span> <span class="pre">[N,</span> <span class="pre">K]</span></code>. Rank <code class="docutils literal notranslate"><span class="pre">d</span></code> computes</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>C_d = concat_s(A_s[d*M:(d+1)*M]) @ B.T                  # [M, N]
-C_d[i, j] = a_scale[i] * b_scale[j] * sum_k A[i, k] * B[j, k]
+C_d[i, j] = a_scale[i] * b_scale[j] * sum_k A[i, k] * B[j, k]   # fp8
+C_d[i, j] = sum_k A[i, k] * B[j, k]                           # bf16
 </pre></div>
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">A_s</span></code> is source rank <code class="docutils literal notranslate"><span class="pre">s</span></code>’s input. The concatenation is along K: source <code class="docutils literal notranslate"><span class="pre">s</span></code>
@@ -281,25 +293,25 @@ Unfused, this is <code class="docutils literal notranslate"><span class="pre">al
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a_fp8</span></code> (input)</p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a</span></code> (input)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[P*M,</span> <span class="pre">K/P]</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code> or <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code></p></td>
 <td><p>Every token, this rank’s head columns. Rows <code class="docutils literal notranslate"><span class="pre">[d*M,</span> <span class="pre">(d+1)*M)</span></code> are rank <code class="docutils literal notranslate"><span class="pre">d</span></code>’s tokens.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">b_preshuffled</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">b</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">K]</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code></p></td>
-<td><p>The o-projection weight through <code class="docutils literal notranslate"><span class="pre">preshuffle_b</span></code>, identical on every rank</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code> or <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code></p></td>
+<td><p>The o-projection weight, identical on every rank: fp8 through <code class="docutils literal notranslate"><span class="pre">preshuffle_b</span></code>, bf16 as stored</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a_scale</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[M]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float32</span></code></p></td>
-<td><p>One scale per token of this rank, over all of K</p></td>
+<td><p>fp8 only. One scale per token of this rank, over all of K</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">b_scale</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[N]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float32</span></code></p></td>
-<td><p>One scale per output channel</p></td>
+<td><p>fp8 only. One scale per output channel</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">C</span></code> (output)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[M,</span> <span class="pre">N]</span></code></p></td>
@@ -308,19 +320,23 @@ Unfused, this is <code class="docutils literal notranslate"><span class="pre">al
 </tr>
 </tbody>
 </table>
-<p>fp8 ptpc is the only precision. The README measures the MiniMax-M3
-o-projection at Ulysses SP4 and the Llama-3.1-70B o-projection at P=8.</p>
+<p>Two precisions, picked at construction with <code class="docutils literal notranslate"><span class="pre">quant</span></code>, as on <code class="docutils literal notranslate"><span class="pre">GemmA2AOp</span></code>: fp8
+ptpc (<code class="docutils literal notranslate"><span class="pre">&quot;ptpc&quot;</span></code>, the default) and bf16 (<code class="docutils literal notranslate"><span class="pre">&quot;bf16&quot;</span></code>). The README measures the MiniMax-M3 o-projection
+at Ulysses SP4 and the Llama-3.1-70B o-projection at P=8 in fp8, and
+MiniMax-H3’s at P=8 in bf16.</p>
 </section>
 <section id="how-it-works">
 <h2>2. How it works<a class="headerlink" href="#how-it-works" title="Link to this heading"></a></h2>
 <p>The operator’s window keeps what this rank sends and what it receives side by
 side, in the same per-source layout:</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>[ control | send: [P][M][K/P] fp8 | recv: [P][M][K/P] fp8 ]
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>[ control | send: [P][M][K/P] | recv: [P][M][K/P] ]     # fp8 or bf16 elements
 </pre></div>
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">send[d]</span></code>, the rows bound for rank <code class="docutils literal notranslate"><span class="pre">d</span></code>, is one contiguous slab, and
 <code class="docutils literal notranslate"><span class="pre">send_buffer(M)</span></code> is the whole send region as <code class="docutils literal notranslate"><span class="pre">[P*M,</span> <span class="pre">K/P]</span></code>. <code class="docutils literal notranslate"><span class="pre">recv[s]</span></code> receives
-source <code class="docutils literal notranslate"><span class="pre">s</span></code>’s rows. The GEMM reads A one K segment at a time: <code class="docutils literal notranslate"><span class="pre">send[rank]</span></code> for
+source <code class="docutils literal notranslate"><span class="pre">s</span></code>’s rows. In bf16 a band is <code class="docutils literal notranslate"><span class="pre">ceil(row</span> <span class="pre">tiles</span> <span class="pre">/</span> <span class="pre">chunks)</span></code> tiles, so the
+last band can be short and the last row tile partial; every put moves a whole
+band, and each <code class="docutils literal notranslate"><span class="pre">recv[s]</span></code> slot is padded to whole bands. The GEMM reads A one K segment at a time: <code class="docutils literal notranslate"><span class="pre">send[rank]</span></code> for
 this rank’s own columns, which never travel, and <code class="docutils literal notranslate"><span class="pre">recv[s]</span></code> for every other
 source. One call with <code class="docutils literal notranslate"><span class="pre">mode=&quot;fused&quot;</span></code>:</p>
 <ol class="arabic simple">
@@ -366,10 +382,10 @@ For this operator:</p>
 </thead>
 <tbody>
 <tr class="row-even"><td><p>GPU</p></td>
-<td><p>gfx950 (MI355X). The GEMM is <code class="docutils literal notranslate"><span class="pre">gemm_ar</span></code>’s 8-wave fp8 FlyDSL kernel, written for gfx950 only, and every measurement is on MI355X. The operator does not check the architecture.</p></td>
+<td><p>gfx950 (MI355X). The GEMM is <code class="docutils literal notranslate"><span class="pre">gemm_ar</span></code>’s 8-wave fp8 FlyDSL kernel, or for bf16 the 8-wave bf16 one <code class="docutils literal notranslate"><span class="pre">gemm_ag</span></code> uses, both written for gfx950 only, and every measurement is on MI355X. The operator does not check the architecture.</p></td>
 </tr>
 <tr class="row-odd"><td><p>FlyDSL</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">'amd_mori[flydsl]'</span></code> (<a class="reference internal" href="installation.html#optional-flydsl-integration"><span class="std std-ref">Install MORI</span></a>). <code class="docutils literal notranslate"><span class="pre">import</span> <span class="pre">mori.ops.a2a_gemm</span></code> works without it, for <code class="docutils literal notranslate"><span class="pre">A2aGemmConfig</span></code> and the constants. <code class="docutils literal notranslate"><span class="pre">A2aGemmOp</span></code>, <code class="docutils literal notranslate"><span class="pre">default_chunks</span></code>, <code class="docutils literal notranslate"><span class="pre">default_wait</span></code> and the kernel builders import FlyDSL.</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">'amd_mori[flydsl]'</span></code> (<a class="reference internal" href="installation.html#optional-flydsl-integration"><span class="std std-ref">Install MORI</span></a>). <code class="docutils literal notranslate"><span class="pre">import</span> <span class="pre">mori.ops.a2a_gemm</span></code> works without it, for <code class="docutils literal notranslate"><span class="pre">A2aGemmConfig</span></code> and the constants. <code class="docutils literal notranslate"><span class="pre">A2aGemmOp</span></code>, the default picks (<code class="docutils literal notranslate"><span class="pre">default_chunks</span></code>, <code class="docutils literal notranslate"><span class="pre">default_wait</span></code>, <code class="docutils literal notranslate"><span class="pre">BF16_CHUNKS</span></code>, <code class="docutils literal notranslate"><span class="pre">BF16_WAIT</span></code>, <code class="docutils literal notranslate"><span class="pre">bf16_bands</span></code>) and the kernel builders import FlyDSL.</p></td>
 </tr>
 <tr class="row-even"><td><p>SDMA</p></td>
 <td><p>MORI built with <code class="docutils literal notranslate"><span class="pre">BUILD_CCO_SDMA=ON</span></code> (the default), and <code class="docutils literal notranslate"><span class="pre">MORI_ENABLE_SDMA=1</span></code> set before the communicator is created. The operator asks for one SDMA queue per peer, and its constructor raises if the communicator has none. <code class="docutils literal notranslate"><span class="pre">self_test()</span></code> checks that bytes actually move.</p></td>
@@ -378,14 +394,14 @@ For this operator:</p>
 <td><p>P from 2 to 8, all in one node (one LSA domain).</p></td>
 </tr>
 <tr class="row-even"><td><p>Communicator</p></td>
-<td><p>A <code class="docutils literal notranslate"><span class="pre">mori.cco.Communicator</span></code> whose <code class="docutils literal notranslate"><span class="pre">per_rank_vmm</span></code> (4 GiB by default) holds the window: <code class="docutils literal notranslate"><span class="pre">2</span> <span class="pre">*</span> <span class="pre">m_max</span> <span class="pre">*</span> <span class="pre">K</span></code> bytes plus 4 KiB. Size it from <code class="docutils literal notranslate"><span class="pre">window_bytes_for()</span></code>.</p></td>
+<td><p>A <code class="docutils literal notranslate"><span class="pre">mori.cco.Communicator</span></code> whose <code class="docutils literal notranslate"><span class="pre">per_rank_vmm</span></code> (4 GiB by default) holds the window: <code class="docutils literal notranslate"><span class="pre">2</span> <span class="pre">*</span> <span class="pre">m_max</span> <span class="pre">*</span> <span class="pre">K</span></code> elements (1 byte fp8, 2 bytes bf16) plus 4 KiB, a little more in bf16 when the receive slots are padded. Size it from <code class="docutils literal notranslate"><span class="pre">window_bytes_for()</span></code>.</p></td>
 </tr>
 </tbody>
 </table>
 </section>
 <section id="constructor">
 <h2>4. Constructor<a class="headerlink" href="#constructor" title="Link to this heading"></a></h2>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">A2aGemmOp</span><span class="p">(</span><span class="n">comm</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">n</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">m_max</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"fused"</span><span class="p">,</span> <span class="n">chunks</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">wait</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">acquire</span><span class="o">=</span><span class="s2">"inv"</span><span class="p">)</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">A2aGemmOp</span><span class="p">(</span><span class="n">comm</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">n</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">m_max</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"fused"</span><span class="p">,</span> <span class="n">chunks</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">wait</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">acquire</span><span class="o">=</span><span class="s2">"inv"</span><span class="p">,</span> <span class="n">quant</span><span class="o">=</span><span class="s2">"ptpc"</span><span class="p">)</span>
 </pre></div>
 </div>
 <table class="docutils align-default">
@@ -410,12 +426,12 @@ For this operator:</p>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">k</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p>required</p></td>
-<td><p>K, the full reduction dimension (every head). A multiple of <code class="docutils literal notranslate"><span class="pre">P</span> <span class="pre">*</span> <span class="pre">128</span></code>, at least 256. Each rank owns <code class="docutils literal notranslate"><span class="pre">K/P</span></code> columns (<code class="docutils literal notranslate"><span class="pre">op.k_shard</span></code>).</p></td>
+<td><p>K, the full reduction dimension (every head). fp8: a multiple of <code class="docutils literal notranslate"><span class="pre">P</span> <span class="pre">*</span> <span class="pre">128</span></code>, at least 256. bf16: a multiple of <code class="docutils literal notranslate"><span class="pre">P</span> <span class="pre">*</span> <span class="pre">64</span></code>, at least 128. Each rank owns <code class="docutils literal notranslate"><span class="pre">K/P</span></code> columns (<code class="docutils literal notranslate"><span class="pre">op.k_shard</span></code>).</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p>required</p></td>
-<td><p>The largest M (tokens per rank) the operator will see, at least 1. Rounded up to a multiple of 256 (<code class="docutils literal notranslate"><span class="pre">op.m_max</span></code>). It sizes the window, which cannot grow.</p></td>
+<td><p>The largest M (tokens per rank) the operator will see, at least 1. Rounded up to a multiple of 256 in fp8, 128 in bf16 (<code class="docutils literal notranslate"><span class="pre">op.m_max</span></code>). It sizes the window, which cannot grow.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mode</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">str</span></code></p></td>
@@ -425,17 +441,22 @@ For this operator:</p>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">chunks</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code> or <code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
-<td><p>Bands per peer per call, 1 to 16. <code class="docutils literal notranslate"><span class="pre">None</span></code> picks a count per M with <code class="docutils literal notranslate"><span class="pre">default_chunks</span></code>. A number is an upper bound: at each M the operator uses the largest divisor of <code class="docutils literal notranslate"><span class="pre">M/256</span></code> that does not exceed it. In <code class="docutils literal notranslate"><span class="pre">&quot;split&quot;</span></code> it sets the number of puts per peer.</p></td>
+<td><p>Bands per peer per call, 1 to 16. <code class="docutils literal notranslate"><span class="pre">None</span></code> picks a count per M: <code class="docutils literal notranslate"><span class="pre">default_chunks</span></code> in fp8, <code class="docutils literal notranslate"><span class="pre">BF16_CHUNKS</span></code> (4) in bf16. A number is an upper bound: at each M the operator uses the largest divisor of <code class="docutils literal notranslate"><span class="pre">M/256</span></code> that does not exceed it in fp8, and in bf16 the largest count that leaves no band empty (<code class="docutils literal notranslate"><span class="pre">bf16_bands</span></code>). In <code class="docutils literal notranslate"><span class="pre">&quot;split&quot;</span></code> it sets the number of puts per peer.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">wait</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">str</span></code> or <code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
-<td><p>How a tile waits in <code class="docutils literal notranslate"><span class="pre">&quot;fused&quot;</span></code>: <code class="docutils literal notranslate"><span class="pre">&quot;segment&quot;</span></code> (each wave, before its first load of a remote segment) or <code class="docutils literal notranslate"><span class="pre">&quot;tile&quot;</span></code> (once per tile, for every source, before the tile starts). <code class="docutils literal notranslate"><span class="pre">None</span></code> picks per M with <code class="docutils literal notranslate"><span class="pre">default_wait</span></code>. No effect in <code class="docutils literal notranslate"><span class="pre">&quot;split&quot;</span></code>.</p></td>
+<td><p>How a tile waits in <code class="docutils literal notranslate"><span class="pre">&quot;fused&quot;</span></code>: <code class="docutils literal notranslate"><span class="pre">&quot;segment&quot;</span></code> (each wave, before its first load of a remote segment) or <code class="docutils literal notranslate"><span class="pre">&quot;tile&quot;</span></code> (once per tile, for every source, before the tile starts). <code class="docutils literal notranslate"><span class="pre">None</span></code> picks per M with <code class="docutils literal notranslate"><span class="pre">default_wait</span></code> in fp8, and <code class="docutils literal notranslate"><span class="pre">&quot;tile&quot;</span></code> (<code class="docutils literal notranslate"><span class="pre">BF16_WAIT</span></code>) in bf16. No effect in <code class="docutils literal notranslate"><span class="pre">&quot;split&quot;</span></code>.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">acquire</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">str</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">&quot;inv&quot;</span></code></p></td>
-<td><p>What a tile does after a band has landed, in <code class="docutils literal notranslate"><span class="pre">&quot;fused&quot;</span></code>. <code class="docutils literal notranslate"><span class="pre">&quot;inv&quot;</span></code>: an acquire fence that invalidates the caches. <code class="docutils literal notranslate"><span class="pre">&quot;none&quot;</span></code>: nothing, which is correct only while cco windows are uncached, the default (not with <code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW=0</span></code>). The README’s tables use <code class="docutils literal notranslate"><span class="pre">&quot;none&quot;</span></code>.</p></td>
+<td><p>What a tile does after a band has landed, in <code class="docutils literal notranslate"><span class="pre">&quot;fused&quot;</span></code>. <code class="docutils literal notranslate"><span class="pre">&quot;inv&quot;</span></code>: an acquire fence that invalidates the caches. <code class="docutils literal notranslate"><span class="pre">&quot;none&quot;</span></code>: nothing, which is correct only while cco windows are uncached, the default (not with <code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW=0</span></code>). The README’s fp8 tables use <code class="docutils literal notranslate"><span class="pre">&quot;none&quot;</span></code>, its bf16 tables <code class="docutils literal notranslate"><span class="pre">&quot;inv&quot;</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">quant</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">str</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;ptpc&quot;</span></code></p></td>
+<td><p>The GEMM’s operands: <code class="docutils literal notranslate"><span class="pre">&quot;ptpc&quot;</span></code> (<code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code> with per-token and per-channel scales) or <code class="docutils literal notranslate"><span class="pre">&quot;bf16&quot;</span></code> (<code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>, no scales).</p></td>
 </tr>
 </tbody>
 </table>
@@ -447,7 +468,8 @@ between two host barriers. One instance serves any M up to <code class="docutils
 layer with this N and K: the weight is a call argument.</p>
 <section id="window-bytes-for">
 <h3>window_bytes_for()<a class="headerlink" href="#window-bytes-for" title="Link to this heading"></a></h3>
-<p><code class="docutils literal notranslate"><span class="pre">A2aGemmOp.window_bytes_for(world_size,</span> <span class="pre">*,</span> <span class="pre">k,</span> <span class="pre">m_max)</span> <span class="pre">-&gt;</span> <span class="pre">int</span></code> is a static method.</p>
+<p><code class="docutils literal notranslate"><span class="pre">A2aGemmOp.window_bytes_for(world_size,</span> <span class="pre">*,</span> <span class="pre">k,</span> <span class="pre">m_max,</span> <span class="pre">quant=&quot;ptpc&quot;,</span> <span class="pre">chunks=None)</span> <span class="pre">-&gt;</span> <span class="pre">int</span></code>
+is a static method.</p>
 <table class="docutils align-default">
 <thead>
 <tr class="row-odd"><th class="head"><p>Name</p></th>
@@ -462,21 +484,28 @@ layer with this N and K: the weight is a call argument.</p>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">k</span></code>, <code class="docutils literal notranslate"><span class="pre">m_max</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
-<td><p>As passed to the constructor; <code class="docutils literal notranslate"><span class="pre">m_max</span></code> is rounded up to 256 the same way</p></td>
+<td><p>As passed to the constructor; <code class="docutils literal notranslate"><span class="pre">m_max</span></code> is rounded up the same way</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">quant</span></code>, <code class="docutils literal notranslate"><span class="pre">chunks</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">str</span></code>, <code class="docutils literal notranslate"><span class="pre">int</span></code> or <code class="docutils literal notranslate"><span class="pre">None</span></code></p></td>
+<td><p>As passed to the constructor</p></td>
 </tr>
 </tbody>
 </table>
-<p>It returns the bytes the constructor allocates: 4 KiB of control plus
-<code class="docutils literal notranslate"><span class="pre">2</span> <span class="pre">*</span> <span class="pre">M</span> <span class="pre">*</span> <span class="pre">K</span></code>, with M the padded <code class="docutils literal notranslate"><span class="pre">m_max</span></code>, a send and a receive copy of the fp8
-operand. The window does not depend on <code class="docutils literal notranslate"><span class="pre">n</span></code>, <code class="docutils literal notranslate"><span class="pre">mode</span></code>, <code class="docutils literal notranslate"><span class="pre">chunks</span></code>, <code class="docutils literal notranslate"><span class="pre">wait</span></code> or
-<code class="docutils literal notranslate"><span class="pre">acquire</span></code>. The method does not validate its arguments. Size the communicator
+<p>It returns the bytes the constructor allocates: 4 KiB of control plus a send
+and a receive copy of the operand, <code class="docutils literal notranslate"><span class="pre">2</span> <span class="pre">*</span> <span class="pre">M</span> <span class="pre">*</span> <span class="pre">K</span></code> elements with M the padded
+<code class="docutils literal notranslate"><span class="pre">m_max</span></code>. In bf16 the receive slots are whole bands, so it takes the largest
+window any M up to <code class="docutils literal notranslate"><span class="pre">m_max</span></code> needs; that depends on <code class="docutils literal notranslate"><span class="pre">chunks</span></code>, so pass the
+constructor’s. The window does not depend on <code class="docutils literal notranslate"><span class="pre">n</span></code>, <code class="docutils literal notranslate"><span class="pre">mode</span></code>, <code class="docutils literal notranslate"><span class="pre">wait</span></code> or <code class="docutils literal notranslate"><span class="pre">acquire</span></code>.
+The method does not validate its arguments. Size the communicator
 with <code class="docutils literal notranslate"><span class="pre">per_rank_vmm</span> <span class="pre">=</span> <span class="pre">2</span> <span class="pre">*</span> <span class="pre">window_bytes_for(...)</span> <span class="pre">+</span> <span class="pre">(256</span> <span class="pre">&lt;&lt;</span> <span class="pre">20)</span></code>, as the overview
 and the tests do.</p>
 </section>
 </section>
 <section id="calling-the-operator">
 <h2>5. Calling the operator<a class="headerlink" href="#calling-the-operator" title="Link to this heading"></a></h2>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">c</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">a_fp8</span><span class="p">,</span> <span class="n">b_preshuffled</span><span class="p">,</span> <span class="n">a_scale</span><span class="p">,</span> <span class="n">b_scale</span><span class="p">)</span>    <span class="c1"># torch.Tensor [M, N] bf16</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">c</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">a_scale</span><span class="p">,</span> <span class="n">b_scale</span><span class="p">)</span>    <span class="c1"># fp8: torch.Tensor [M, N] bf16</span>
+<span class="n">c</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">)</span>                      <span class="c1"># bf16</span>
 </pre></div>
 </div>
 <table class="docutils align-default">
@@ -488,29 +517,29 @@ and the tests do.</p>
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a_fp8</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[P*M,</span> <span class="pre">K/P]</span></code>, 2-D</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">torch.float8_e4m3fn</span></code>, on the GPU</p></td>
-<td><p>Every token, this rank’s <code class="docutils literal notranslate"><span class="pre">K/P</span></code> head columns. Rows <code class="docutils literal notranslate"><span class="pre">[d*M,</span> <span class="pre">(d+1)*M)</span></code> go to rank <code class="docutils literal notranslate"><span class="pre">d</span></code>. <code class="docutils literal notranslate"><span class="pre">M</span> <span class="pre">=</span> <span class="pre">rows</span> <span class="pre">/</span> <span class="pre">P</span></code> must be a multiple of 256 and at most <code class="docutils literal notranslate"><span class="pre">m_max</span></code>. Pass <code class="docutils literal notranslate"><span class="pre">op.send_buffer(M)</span></code> to skip the copy into the window; any other tensor is made contiguous and copied in.</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">torch.float8_e4m3fn</span></code> (fp8) or <code class="docutils literal notranslate"><span class="pre">torch.bfloat16</span></code> (bf16), on the GPU</p></td>
+<td><p>Every token, this rank’s <code class="docutils literal notranslate"><span class="pre">K/P</span></code> head columns. Rows <code class="docutils literal notranslate"><span class="pre">[d*M,</span> <span class="pre">(d+1)*M)</span></code> go to rank <code class="docutils literal notranslate"><span class="pre">d</span></code>. <code class="docutils literal notranslate"><span class="pre">M</span> <span class="pre">=</span> <span class="pre">rows</span> <span class="pre">/</span> <span class="pre">P</span></code> must be a multiple of 256 (fp8) or 128 (bf16) and at most <code class="docutils literal notranslate"><span class="pre">m_max</span></code>. Pass <code class="docutils literal notranslate"><span class="pre">op.send_buffer(M)</span></code> to skip the copy into the window; any other tensor is made contiguous and copied in.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">b_preshuffled</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">b</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">K]</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">torch.float8_e4m3fn</span></code>, on the GPU</p></td>
-<td><p>The replicated weight through <code class="docutils literal notranslate"><span class="pre">mori.ops.gemm_ar.preshuffle_b</span></code>, identical on every rank. Shuffle it once, at load time.</p></td>
+<td><p>as <code class="docutils literal notranslate"><span class="pre">a</span></code>, on the GPU</p></td>
+<td><p>The replicated weight, identical on every rank. fp8: through <code class="docutils literal notranslate"><span class="pre">mori.ops.gemm_ar.preshuffle_b</span></code>, once, at load time. bf16: as stored.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a_scale</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[M]</span></code> (any shape with M elements)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">torch.float32</span></code>, on the GPU</p></td>
-<td><p>One scale per token of this rank, over all of K. See below.</p></td>
+<td><p>fp8 only (bf16 refuses scales). One scale per token of this rank, over all of K. See below.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">b_scale</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[N]</span></code> (N elements)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">torch.float32</span></code>, on the GPU</p></td>
-<td><p>One scale per output channel</p></td>
+<td><p>fp8 only. One scale per output channel</p></td>
 </tr>
 </tbody>
 </table>
-<p><strong>The A scale covers all of K.</strong> Each rank quantises only its own head
+<p><strong>The fp8 A scale covers all of K.</strong> Each rank quantises only its own head
 columns, but a token has one scale over every head, so every rank must
 quantise token <code class="docutils literal notranslate"><span class="pre">t</span></code> with the same <code class="docutils literal notranslate"><span class="pre">scale[t]</span></code>. Compute it before quantising:
 take each row’s absolute maximum over this rank’s heads (<code class="docutils literal notranslate"><span class="pre">[P*M]</span></code>), max-reduce
@@ -525,17 +554,17 @@ computed per head shard gives wrong results without an error.
 rank’s next call, on the same stream or behind an event, or <code class="docutils literal notranslate"><span class="pre">clone()</span></code> it.</p>
 <p><strong>Ordering.</strong> The call is a collective: every rank makes the same calls, with
 the same M, in the same order. The work goes on the current stream: a copy
-into the window unless <code class="docutils literal notranslate"><span class="pre">a_fp8</span></code> is <code class="docutils literal notranslate"><span class="pre">send_buffer(M)</span></code>, the GEMM (which posts the
+into the window unless <code class="docutils literal notranslate"><span class="pre">a</span></code> is <code class="docutils literal notranslate"><span class="pre">send_buffer(M)</span></code>, the GEMM (which posts the
 bands) and the closing barrier. <code class="docutils literal notranslate"><span class="pre">&quot;split&quot;</span></code> runs a push and a barrier first. The
 send region may be refilled on the same stream as soon as a call is issued:
 the closing barrier holds every rank until every GEMM has finished reading.
 The first call at each M compiles its kernels. There are no call-time
 options: <code class="docutils literal notranslate"><span class="pre">mode</span></code>, <code class="docutils literal notranslate"><span class="pre">chunks</span></code>, <code class="docutils literal notranslate"><span class="pre">wait</span></code> and <code class="docutils literal notranslate"><span class="pre">acquire</span></code> are fixed at construction.</p>
 <p><strong>Padding.</strong> Pad per destination. Rank <code class="docutils literal notranslate"><span class="pre">d</span></code>’s block, rows <code class="docutils literal notranslate"><span class="pre">[d*M,</span> <span class="pre">(d+1)*M)</span></code>,
-holds its real tokens first and zeros after them. Pad before computing the
-scales. Zero rows come back as zero rows of C; slice <code class="docutils literal notranslate"><span class="pre">c[:tokens]</span></code>.</p>
+holds its real tokens first and zeros after them. In fp8, pad before computing
+the scales. Zero rows come back as zero rows of C; slice <code class="docutils literal notranslate"><span class="pre">c[:tokens]</span></code>.</p>
 <p><strong>CUDA graphs.</strong> A captured call replays like a fresh call. Warm each M
-eagerly first, then refill the captured <code class="docutils literal notranslate"><span class="pre">a_fp8</span></code> (or <code class="docutils literal notranslate"><span class="pre">send_buffer(M)</span></code>) and
+eagerly first, then refill the captured <code class="docutils literal notranslate"><span class="pre">a</span></code> (or <code class="docutils literal notranslate"><span class="pre">send_buffer(M)</span></code>) and, in fp8,
 <code class="docutils literal notranslate"><span class="pre">a_scale</span></code> in place before each replay, the same number of times on every rank.</p>
 </section>
 <section id="other-methods">
@@ -543,18 +572,19 @@ eagerly first, then refill the captured <code class="docutils literal notranslat
 <section id="padded-m">
 <h3>padded_m()<a class="headerlink" href="#padded-m" title="Link to this heading"></a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">op.padded_m(m:</span> <span class="pre">int)</span> <span class="pre">-&gt;</span> <span class="pre">int</span></code> rounds a per-rank token count up to a multiple of
-256: the M to pass. It raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> for <code class="docutils literal notranslate"><span class="pre">m</span> <span class="pre">&lt;</span> <span class="pre">1</span></code>. It does not check
+256 (fp8) or 128 (bf16): the M to pass. It raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> for <code class="docutils literal notranslate"><span class="pre">m</span> <span class="pre">&lt;</span> <span class="pre">1</span></code>. It does not check
 <code class="docutils literal notranslate"><span class="pre">m_max</span></code>; the call does.</p>
 </section>
 <section id="send-buffer">
 <h3>send_buffer()<a class="headerlink" href="#send-buffer" title="Link to this heading"></a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">op.send_buffer(m:</span> <span class="pre">int)</span> <span class="pre">-&gt;</span> <span class="pre">torch.Tensor</span></code> returns the window’s send region for
-<code class="docutils literal notranslate"><span class="pre">M</span> <span class="pre">=</span> <span class="pre">m</span></code>, <code class="docutils literal notranslate"><span class="pre">[P*m,</span> <span class="pre">K/P]</span></code> <code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code>. Rows <code class="docutils literal notranslate"><span class="pre">[d*m,</span> <span class="pre">(d+1)*m)</span></code> go to rank <code class="docutils literal notranslate"><span class="pre">d</span></code>.
-Quantise the attention output straight into it and pass the same tensor as
-<code class="docutils literal notranslate"><span class="pre">a_fp8</span></code>: the call then skips its copy into the window. Views for different <code class="docutils literal notranslate"><span class="pre">m</span></code>
+<code class="docutils literal notranslate"><span class="pre">M</span> <span class="pre">=</span> <span class="pre">m</span></code>, <code class="docutils literal notranslate"><span class="pre">[P*m,</span> <span class="pre">K/P]</span></code>, <code class="docutils literal notranslate"><span class="pre">float8_e4m3fn</span></code> or <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> per <code class="docutils literal notranslate"><span class="pre">quant</span></code>. Rows
+<code class="docutils literal notranslate"><span class="pre">[d*m,</span> <span class="pre">(d+1)*m)</span></code> go to rank <code class="docutils literal notranslate"><span class="pre">d</span></code>. Write the attention output straight into it
+(quantised, in fp8) and pass the same tensor as <code class="docutils literal notranslate"><span class="pre">a</span></code>: the call then skips its
+copy into the window. Views for different <code class="docutils literal notranslate"><span class="pre">m</span></code>
 share the same memory. Write into it on the stream of the previous call, or
-from a stream that waits on that one. <code class="docutils literal notranslate"><span class="pre">m</span></code> must be a multiple of 256 and at most
-<code class="docutils literal notranslate"><span class="pre">m_max</span></code> (<code class="docutils literal notranslate"><span class="pre">ValueError</span></code>).</p>
+from a stream that waits on that one. <code class="docutils literal notranslate"><span class="pre">m</span></code> must be a multiple of 256 (fp8) or
+128 (bf16) and at most <code class="docutils literal notranslate"><span class="pre">m_max</span></code> (<code class="docutils literal notranslate"><span class="pre">ValueError</span></code>).</p>
 </section>
 <section id="self-test">
 <h3>self_test()<a class="headerlink" href="#self-test" title="Link to this heading"></a></h3>
@@ -569,9 +599,10 @@ which it overwrites.</p>
 <section id="chunks-for-and-wait-for">
 <h3>chunks_for() and wait_for()<a class="headerlink" href="#chunks-for-and-wait-for" title="Link to this heading"></a></h3>
 <p><code class="docutils literal notranslate"><span class="pre">op.chunks_for(m:</span> <span class="pre">int)</span> <span class="pre">-&gt;</span> <span class="pre">int</span></code> and <code class="docutils literal notranslate"><span class="pre">op.wait_for(m:</span> <span class="pre">int)</span> <span class="pre">-&gt;</span> <span class="pre">str</span></code> return the
-band count and wait mode a call at M uses. These are the constructor’s <code class="docutils literal notranslate"><span class="pre">chunks</span></code>
-(rounded down to a divisor of <code class="docutils literal notranslate"><span class="pre">M/256</span></code>) and <code class="docutils literal notranslate"><span class="pre">wait</span></code> if given, otherwise
-<code class="docutils literal notranslate"><span class="pre">default_chunks(M,</span> <span class="pre">P)</span></code> and <code class="docutils literal notranslate"><span class="pre">default_wait(M,</span> <span class="pre">P)</span></code>. Log them to record what a
+band count and wait mode a call at M uses. In fp8 these are the constructor’s
+<code class="docutils literal notranslate"><span class="pre">chunks</span></code> (rounded down to a divisor of <code class="docutils literal notranslate"><span class="pre">M/256</span></code>) and <code class="docutils literal notranslate"><span class="pre">wait</span></code> if given, otherwise
+<code class="docutils literal notranslate"><span class="pre">default_chunks(M,</span> <span class="pre">P)</span></code> and <code class="docutils literal notranslate"><span class="pre">default_wait(M,</span> <span class="pre">P)</span></code>. In bf16 they are
+<code class="docutils literal notranslate"><span class="pre">bf16_bands(M,</span> <span class="pre">chunks</span> <span class="pre">or</span> <span class="pre">BF16_CHUNKS)</span></code> and <code class="docutils literal notranslate"><span class="pre">wait</span></code> or <code class="docutils literal notranslate"><span class="pre">BF16_WAIT</span></code>. Log them to record what a
 deployment runs with.</p>
 </section>
 <section id="close-and-the-context-manager">
@@ -597,15 +628,18 @@ fails releases the window before it raises.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">K/P</span></code>, the head columns each rank owns</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">op.m_max</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code> rounded up to a multiple of 256</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code> rounded up to a multiple of 256 (fp8) or 128 (bf16)</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">op.window_bytes</span></code></p></td>
-<td><p>The window’s size, <code class="docutils literal notranslate"><span class="pre">window_bytes_for(P,</span> <span class="pre">k=k,</span> <span class="pre">m_max=m_max)</span></code></p></td>
+<td><p>The window’s size, <code class="docutils literal notranslate"><span class="pre">window_bytes_for(P,</span> <span class="pre">k=k,</span> <span class="pre">m_max=m_max,</span> <span class="pre">quant=quant,</span> <span class="pre">chunks=chunks)</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">op.rank</span></code>, <code class="docutils literal notranslate"><span class="pre">op.world_size</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">op.quant</span></code>, <code class="docutils literal notranslate"><span class="pre">op.elem_bytes</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;ptpc&quot;</span></code> (1 byte) or <code class="docutils literal notranslate"><span class="pre">&quot;bf16&quot;</span></code> (2 bytes)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">op.rank</span></code>, <code class="docutils literal notranslate"><span class="pre">op.world_size</span></code></p></td>
 <td><p>This rank and P, from the communicator</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">op.n</span></code>, <code class="docutils literal notranslate"><span class="pre">op.k</span></code>, <code class="docutils literal notranslate"><span class="pre">op.mode</span></code>, <code class="docutils literal notranslate"><span class="pre">op.chunks</span></code>, <code class="docutils literal notranslate"><span class="pre">op.wait</span></code>, <code class="docutils literal notranslate"><span class="pre">op.acquire</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">op.n</span></code>, <code class="docutils literal notranslate"><span class="pre">op.k</span></code>, <code class="docutils literal notranslate"><span class="pre">op.mode</span></code>, <code class="docutils literal notranslate"><span class="pre">op.chunks</span></code>, <code class="docutils literal notranslate"><span class="pre">op.wait</span></code>, <code class="docutils literal notranslate"><span class="pre">op.acquire</span></code></p></td>
 <td><p>The constructor’s arguments; <code class="docutils literal notranslate"><span class="pre">chunks</span></code> and <code class="docutils literal notranslate"><span class="pre">wait</span></code> stay <code class="docutils literal notranslate"><span class="pre">None</span></code> when defaulted</p></td>
 </tr>
 </tbody>
@@ -638,66 +672,71 @@ fails releases the window before it raises.</p>
 <td><p>multiple of 256</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: n must be a multiple of 256</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">k</span></code></p></td>
-<td><p>multiple of <code class="docutils literal notranslate"><span class="pre">P</span> <span class="pre">*</span> <span class="pre">128</span></code>, at least 256</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: K must be a multiple of world_size*128, or must be at least 256</p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">quant</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;ptpc&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;bf16&quot;</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: quant=… is not one of (‘ptpc’, ‘bf16’)</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">k</span></code></p></td>
+<td><p>fp8: multiple of <code class="docutils literal notranslate"><span class="pre">P</span> <span class="pre">*</span> <span class="pre">128</span></code>, at least 256; bf16: multiple of <code class="docutils literal notranslate"><span class="pre">P</span> <span class="pre">*</span> <span class="pre">64</span></code>, at least 128</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: K must be a multiple of world_size*128 (64), or must be at least 256 (128)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">m_max</span></code></p></td>
 <td><p>at least 1</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: m_max must be &gt;= 1</p></td>
 </tr>
-<tr class="row-even"><td><p>Window span</p></td>
+<tr class="row-odd"><td><p>Window span</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">2</span> <span class="pre">*</span> <span class="pre">m_max</span> <span class="pre">*</span> <span class="pre">K</span></code> below 2 GiB</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: send+recv span … bytes; the A buffer descriptor takes 32-bit offsets</p></td>
 </tr>
-<tr class="row-odd"><td><p>Per-rank VMM</p></td>
+<tr class="row-even"><td><p>Per-rank VMM</p></td>
 <td><p>holds the window</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">RuntimeError</span></code>: ccoMemAlloc failed, with “slot exhausted … Increase perRankVmmSize” in the log</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mode</span></code>, <code class="docutils literal notranslate"><span class="pre">wait</span></code>, <code class="docutils literal notranslate"><span class="pre">acquire</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mode</span></code>, <code class="docutils literal notranslate"><span class="pre">wait</span></code>, <code class="docutils literal notranslate"><span class="pre">acquire</span></code></p></td>
 <td><p>the values in <a class="reference internal" href="#constructor">section 4</a></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: … is not one of …</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">chunks</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">chunks</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">None</span></code> or 1 to 16</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: chunks must be in [1, 16]</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a_fp8</span></code> shape</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">a</span></code> shape</p></td>
 <td><p>2-D <code class="docutils literal notranslate"><span class="pre">[P*M,</span> <span class="pre">K/P]</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: a_fp8 must be [world*M, K/P]</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: a must be [world*M, K/P]</p></td>
 </tr>
-<tr class="row-odd"><td><p>M per call</p></td>
-<td><p>multiple of 256, at most <code class="docutils literal notranslate"><span class="pre">m_max</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: M must be a multiple of 256; use padded_m(), or M exceeds the window’s m_max</p></td>
+<tr class="row-even"><td><p>M per call</p></td>
+<td><p>multiple of 256 (fp8) or 128 (bf16), at most <code class="docutils literal notranslate"><span class="pre">m_max</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: M must be a multiple of 256 (128); use padded_m(), or M exceeds the window’s m_max</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">b_preshuffled</span></code> shape</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">b</span></code> shape</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">(N,</span> <span class="pre">K)</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: b_preshuffled must be (N, K)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: b must be (N, K)</p></td>
 </tr>
-<tr class="row-odd"><td><p>fp8 operands</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">torch.float8_e4m3fn</span></code>, not <code class="docutils literal notranslate"><span class="pre">fnuz</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: must be one of [‘torch.float8_e4m3fn’] …; the launch reinterprets it as raw bytes</p></td>
+<tr class="row-even"><td><p>Operand dtypes</p></td>
+<td><p>fp8: <code class="docutils literal notranslate"><span class="pre">torch.float8_e4m3fn</span></code>, not <code class="docutils literal notranslate"><span class="pre">fnuz</span></code>; bf16: <code class="docutils literal notranslate"><span class="pre">torch.bfloat16</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: must be one of […] for dtype=…; the launch reinterprets it as raw bytes</p></td>
 </tr>
-<tr class="row-even"><td><p>Scales</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">float32</span></code>, M and N elements</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: must be float32, or must have M (N) elements</p></td>
+<tr class="row-odd"><td><p>Scales</p></td>
+<td><p>ptpc: <code class="docutils literal notranslate"><span class="pre">float32</span></code>, M and N elements; bf16: none</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: quant=’ptpc’ needs a_scale and b_scale, must be float32, must have M (N) elements, or quant=’bf16’ takes no scales</p></td>
 </tr>
-<tr class="row-odd"><td><p>Device</p></td>
+<tr class="row-even"><td><p>Device</p></td>
 <td><p>every tensor on the GPU</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: must be on a GPU</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">padded_m(m)</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">padded_m(m)</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">m</span> <span class="pre">&gt;=</span> <span class="pre">1</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError</span></code>: m must be &gt;= 1</p></td>
 </tr>
-<tr class="row-odd"><td><p>After <code class="docutils literal notranslate"><span class="pre">close()</span></code></p></td>
+<tr class="row-even"><td><p>After <code class="docutils literal notranslate"><span class="pre">close()</span></code></p></td>
 <td><p>—</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">RuntimeError</span></code>: this A2aGemmOp has been closed</p></td>
 </tr>
 </tbody>
 </table>
 <p>Not implemented: blockscale and mxfp8, N that is not a multiple of 256, a tile
-other than 256x256, and a per-shard A scale.</p>
+other than 256x256 (the bf16 kernel takes 128 and 256 tiles, the operator runs
+256x256), a partial row tile in fp8, and a per-shard A scale.</p>
 </section>
 <section id="choosing-settings">
 <h2>8. Choosing settings<a class="headerlink" href="#choosing-settings" title="Link to this heading"></a></h2>
@@ -721,7 +760,9 @@ settings per M. They are fitted on the README’s two shapes:</p>
 </tr>
 </tbody>
 </table>
-<p>The band count is capped at 16 and rounded down to a divisor of <code class="docutils literal notranslate"><span class="pre">M/256</span></code>. At
+<p>The band count is capped at 16 and rounded down to a divisor of <code class="docutils literal notranslate"><span class="pre">M/256</span></code>.
+bf16 defaults to four bands (<code class="docutils literal notranslate"><span class="pre">BF16_CHUNKS</span></code>, fewer when M has fewer row tiles)
+and <code class="docutils literal notranslate"><span class="pre">wait=&quot;tile&quot;</span></code> (<code class="docutils literal notranslate"><span class="pre">BF16_WAIT</span></code>), from the README’s MiniMax-H3 sweep. At
 the six measured points the defaults pick the best cell of the sweep in
 <a class="reference internal" href="#performance">section 9</a>, except for the 70B shape at M = 4096. There they
 pick <code class="docutils literal notranslate"><span class="pre">tile</span></code> c4 (259.0 µs) against the best, <code class="docutils literal notranslate"><span class="pre">tile</span></code> c2 (258.6 µs).</p>
@@ -1156,8 +1197,8 @@ command.</p>
 <td><p>M above the window</p></td>
 <td><p>Construct with a larger <code class="docutils literal notranslate"><span class="pre">m_max</span></code>; the window cannot grow</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ValueError:</span> <span class="pre">a_fp8</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">[world*M,</span> <span class="pre">...]</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">a_fp8</span></code> is <code class="docutils literal notranslate"><span class="pre">[M,</span> <span class="pre">K]</span></code>, or has the wrong width</p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">ValueError:</span> <span class="pre">a</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">[world*M,</span> <span class="pre">...]</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">a</span></code> is <code class="docutils literal notranslate"><span class="pre">[M,</span> <span class="pre">K]</span></code>, or has the wrong width</p></td>
 <td><p>Pass every token, with this rank’s <code class="docutils literal notranslate"><span class="pre">K/P</span></code> columns</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">ValueError:</span> <span class="pre">a_scale</span> <span class="pre">must</span> <span class="pre">have</span> <span class="pre">M</span> <span class="pre">elements,</span> <span class="pre">got</span> <span class="pre">P*M</span></code></p></td>
@@ -1169,7 +1210,7 @@ command.</p>
 <td><p>Same arguments and the same calls on every rank</p></td>
 </tr>
 <tr class="row-odd"><td><p>Wrong results, no error</p></td>
-<td><p>A per-shard A scale; the same scale slice on every rank; (fused) a sender with more <code class="docutils literal notranslate"><span class="pre">chunks</span></code> than its receiver, whose band waits then pass before the rows have landed; a weight not through <code class="docutils literal notranslate"><span class="pre">preshuffle_b</span></code> or not identical on every rank; <code class="docutils literal notranslate"><span class="pre">acquire=&quot;none&quot;</span></code> with <code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW=0</span></code>; <code class="docutils literal notranslate"><span class="pre">c</span></code> read after the next call at that M; <code class="docutils literal notranslate"><span class="pre">send_buffer</span></code> written from a stream not ordered after the previous call</p></td>
+<td><p>A per-shard A scale; the same scale slice on every rank; (fused) a sender with more <code class="docutils literal notranslate"><span class="pre">chunks</span></code> than its receiver, whose band waits then pass before the rows have landed; an fp8 weight not through <code class="docutils literal notranslate"><span class="pre">preshuffle_b</span></code>, or a weight not identical on every rank; <code class="docutils literal notranslate"><span class="pre">acquire=&quot;none&quot;</span></code> with <code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW=0</span></code>; <code class="docutils literal notranslate"><span class="pre">c</span></code> read after the next call at that M; <code class="docutils literal notranslate"><span class="pre">send_buffer</span></code> written from a stream not ordered after the previous call</p></td>
 <td><p>See <a class="reference internal" href="#calling-the-operator">5. Calling the operator</a></p></td>
 </tr>
 <tr class="row-even"><td><p>The first call at a new M is slow</p></td>

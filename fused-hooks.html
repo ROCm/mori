@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Attaching your own GEMM: the fusion hooks &mdash; MORI development (87d39119) documentation</title>
+  <title>Attaching your own GEMM: the fusion hooks &mdash; MORI development (17e46af5) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=16d00193"></script>
+      <script src="_static/documentation_options.js?v=f7eee522"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -159,32 +159,43 @@ flags between ranks, and the copy-engine puts that move the chunk. The
 protocol does not depend on the GEMM, so it is written once, as device
 functions in the CCO bitcode, and a GEMM in any language that can call
 external device functions attaches to it with a few calls.</p>
-<p>Every operator has its GEMM in FlyDSL, on the hooks. The modules are under
-<code class="docutils literal notranslate"><span class="pre">mori.ops.&lt;operator&gt;</span></code>:</p>
+<p>Every operator has its GEMM in two kernel languages, FlyDSL and Triton, both
+on the hooks. The modules are under <code class="docutils literal notranslate"><span class="pre">mori.ops.&lt;operator&gt;</span></code>:</p>
 <table class="docutils align-default">
 <thead>
 <tr class="row-odd"><th class="head"><p>Operator</p></th>
 <th class="head"><p>FlyDSL</p></th>
+<th class="head"><p>Triton</p></th>
 </tr>
 </thead>
 <tbody>
 <tr class="row-even"><td><p>gemm_ar / gemm_rs</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">kernels_fused</span></code> (ptpc, blockscale, mxfp8), <code class="docutils literal notranslate"><span class="pre">kernels_fused_bf16</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">kernels_triton_fp8</span></code> (ptpc, blockscale, mxfp8), <code class="docutils literal notranslate"><span class="pre">kernels_triton_bf16</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p>gemm_ag</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">kernels_fused</span></code> (ptpc, blockscale, mxfp8), <code class="docutils literal notranslate"><span class="pre">_gemm_a16w16_8wave</span></code> (BF16)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">kernels_triton</span></code> (ptpc, blockscale, mxfp8, BF16)</p></td>
 </tr>
 <tr class="row-even"><td><p>gemm_a2a</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">kernels_fused</span></code> (ptpc, blockscale, mxfp8)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">kernels_triton</span></code> (ptpc, blockscale, mxfp8)</p></td>
 </tr>
 <tr class="row-odd"><td><p>ag_gemm</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">kernels</span></code> (ptpc)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">kernels_triton</span></code> (ptpc)</p></td>
 </tr>
 <tr class="row-even"><td><p>a2a_gemm</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">kernels</span></code> (ptpc)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">kernels_triton</span></code> (ptpc)</p></td>
 </tr>
 </tbody>
 </table>
+<p>A Triton kernel takes the formats its FlyDSL counterpart takes, the same
+window and the same launch signature, so the two multiply the same operands
+into the same C. The benchmarks pick one with <code class="docutils literal notranslate"><span class="pre">--gemm-impl</span> <span class="pre">flydsl|triton</span></code>. The
+Triton GEMMs are tuned open-source kernels (ROCm aiter’s), copied unchanged
+except for the hook calls, and run their own tuned launch configurations.</p>
 <p>The mainloop never changes. Only the tile a block computes, where it stores C,
 and what it calls after the stores (a producer) or before its first load of A
 (a consumer) come from the hooks. The one exception is the all-to-all’s
@@ -286,7 +297,8 @@ has no barrier inside.</p></li>
 compiler that hoists loads above calls would break it. The hooks’ acquire is
 a fence inside the inlined code, which LLVM does not move loads across. The
 test of a new consumer is its negative control: drop the gate, and the
-validation must fail.</p>
+validation must fail (<code class="docutils literal notranslate"><span class="pre">bench_ag_gemm.py</span></code> or <code class="docutils literal notranslate"><span class="pre">bench_a2a_gemm.py</span></code> with
+<code class="docutils literal notranslate"><span class="pre">--gemm-impl</span> <span class="pre">triton</span> <span class="pre">--no-gate</span></code>).</p>
 <p>A gate inside the K loop is another matter. <code class="docutils literal notranslate"><span class="pre">cco_fusion_a2a_gemm_wait_band</span></code> guards
 one K segment’s loads, and Triton’s software pipeliner issues a later
 iteration’s loads before that iteration’s body runs, ahead of its gate. A
@@ -371,7 +383,8 @@ band. A K-block-major scale band is one run of <code class="docutils literal not
 </section>
 <section id="a-producer-in-triton">
 <h2>A producer in Triton<a class="headerlink" href="#a-producer-in-triton" title="Link to this heading"></a></h2>
-<p>A Triton GEMM attaches to the all-reduce in three calls:</p>
+<p><code class="docutils literal notranslate"><span class="pre">mori.ops.gemm_ar.kernels_triton_bf16</span></code> attaches its Triton GEMM to the
+all-reduce in three calls:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">pid</span> <span class="o">=</span> <span class="n">tl</span><span class="o">.</span><span class="n">program_id</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
 <span class="n">pid_m</span> <span class="o">=</span> <span class="n">cco</span><span class="o">.</span><span class="n">fusion_gemm_ar_tile_m</span><span class="p">(</span><span class="n">linear</span><span class="o">=</span><span class="n">pid</span><span class="p">,</span> <span class="n">n_blocks</span><span class="o">=</span><span class="n">num_pid_n</span><span class="p">,</span> <span class="n">ws</span><span class="o">=</span><span class="n">WS</span><span class="p">,</span> <span class="n">rank</span><span class="o">=</span><span class="n">RANK</span><span class="p">,</span>
                                   <span class="n">m_tiles_per_peer</span><span class="o">=</span><span class="n">M_TILES_PER_PEER</span><span class="p">)</span>   <span class="c1"># the walk</span>
@@ -389,8 +402,8 @@ band. A K-block-major scale band is one run of <code class="docutils literal not
 <span class="p">)</span>
 </pre></div>
 </div>
-<p>With the FlyDSL kernel’s launch signature and window, the phases after the
-GEMM and the operator around it do not change.</p>
+<p>The launch signature and the window are the FlyDSL kernel’s, so the phases
+after the GEMM and the operator around it do not change.</p>
 </section>
 <section id="checking-an-attachment">
 <h2>Checking an attachment<a class="headerlink" href="#checking-an-attachment" title="Link to this heading"></a></h2>
@@ -398,8 +411,9 @@ GEMM and the operator around it do not change.</p>
 <li><p><strong>Bits.</strong> The GEMM decides the arithmetic, so a GEMM with the same tile
 and accumulation order gives the same output whatever order the tiles run
 in. The benchmarks print <code class="docutils literal notranslate"><span class="pre">OUTHASH</span></code> per rank with <code class="docutils literal notranslate"><span class="pre">--print-hash</span></code>. A copied
-kernel unfused must match its original bit for bit, and its fused run must
-match its own split run.</p></li>
+kernel unfused must match its original bit for bit
+(<code class="docutils literal notranslate"><span class="pre">benchmark/cco/flydsl/gemm_ar/check_triton_kernels.py</span></code> does this for the
+Triton kernels), and its fused run must match its own split run.</p></li>
 <li><p><strong>Races.</strong> Validate a consumer back to back with a held rank
 (<code class="docutils literal notranslate"><span class="pre">--back-to-back</span></code>), and keep a negative control that removes the gate.</p></li>
 <li><p><strong>The arithmetic.</strong> <code class="docutils literal notranslate"><span class="pre">tests/python/cco/test_fusion_hooks.py</span></code> mirrors the

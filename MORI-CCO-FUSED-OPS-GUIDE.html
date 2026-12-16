@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (87d39119) documentation</title>
+  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (17e46af5) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=16d00193"></script>
+      <script src="_static/documentation_options.js?v=f7eee522"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -345,8 +345,9 @@ SDMA.</p>
 <p><strong>The protocol is shared, the GEMM is not.</strong> What each operator runs
 around its GEMM – the tile order, the counters, the credits and flags, the
 SDMA puts – is a set of device functions in the CCO bitcode, the fusion
-hooks. Every operator’s FlyDSL GEMM is on them, and another GEMM of your
-own attaches with a few calls; see <a class="reference internal" href="fused-hooks.html"><span class="std std-doc">Attaching your own GEMM</span></a>.</p>
+hooks. Every operator has its GEMM in two kernel languages on them, FlyDSL
+and Triton, and another GEMM of your own attaches with a few calls; see
+<a class="reference internal" href="fused-hooks.html"><span class="std std-doc">Attaching your own GEMM</span></a>.</p>
 <p><strong>A window sized up front.</strong> Each operator owns a symmetric window inside the
 communicator’s VMM reservation, and the window cannot grow. Size the
 reservation from the operator’s static <code class="docutils literal notranslate"><span class="pre">window_bytes_for(...)</span></code>, called with
@@ -386,10 +387,13 @@ largest per-rank M the deployment will see:</p>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">GemmAgOp</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">(world,</span> <span class="pre">n=,</span> <span class="pre">m_max=,</span> <span class="pre">out_dtype=,</span> <span class="pre">max_chunks=)</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">AgGemmOp</span></code>, <code class="docutils literal notranslate"><span class="pre">A2aGemmOp</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">AgGemmOp</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">(world,</span> <span class="pre">k=,</span> <span class="pre">m_max=)</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">A2aGemmOp</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">(world,</span> <span class="pre">k=,</span> <span class="pre">m_max=,</span> <span class="pre">quant=,</span> <span class="pre">chunks=)</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">(world,</span> <span class="pre">experts=,</span> <span class="pre">topk=,</span> <span class="pre">hidden=,</span> <span class="pre">m_max=,</span> <span class="pre">send_slack=)</span></code>; <code class="docutils literal notranslate"><span class="pre">vmm_bytes_for(...)</span></code> gives the whole <code class="docutils literal notranslate"><span class="pre">per_rank_vmm</span></code></p></td>
 </tr>
 </tbody>

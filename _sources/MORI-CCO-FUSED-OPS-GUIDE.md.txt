@@ -97,8 +97,9 @@ SDMA.
 **The protocol is shared, the GEMM is not.** What each operator runs
 around its GEMM -- the tile order, the counters, the credits and flags, the
 SDMA puts -- is a set of device functions in the CCO bitcode, the fusion
-hooks. Every operator's FlyDSL GEMM is on them, and another GEMM of your
-own attaches with a few calls; see [Attaching your own GEMM](fused-hooks.md).
+hooks. Every operator has its GEMM in two kernel languages on them, FlyDSL
+and Triton, and another GEMM of your own attaches with a few calls; see
+[Attaching your own GEMM](fused-hooks.md).
 
 **A window sized up front.** Each operator owns a symmetric window inside the
 communicator's VMM reservation, and the window cannot grow. Size the
@@ -128,7 +129,8 @@ with Communicator.init(world, rank, UniqueId.from_bytes(uid[0]), per_rank_vmm=vm
 | `GemmReduceScatterOp` | `(world, m_max=, n=, k=, quant=, block_m=, max_shapes=)` |
 | `GemmA2AOp` | `(world, n=, m_max=, quant=, max_shapes=, chunks=)` |
 | `GemmAgOp` | `(world, n=, m_max=, out_dtype=, max_chunks=)` |
-| `AgGemmOp`, `A2aGemmOp` | `(world, k=, m_max=)` |
+| `AgGemmOp` | `(world, k=, m_max=)` |
+| `A2aGemmOp` | `(world, k=, m_max=, quant=, chunks=)` |
 | `MegaMoeOp` | `(world, experts=, topk=, hidden=, m_max=, send_slack=)`; `vmm_bytes_for(...)` gives the whole `per_rank_vmm` |
 
 **Padding.** M has to be a multiple of a tile granule, and the same on every

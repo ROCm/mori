@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>All-gather + GEMM &mdash; MORI development (87d39119) documentation</title>
+  <title>All-gather + GEMM &mdash; MORI development (17e46af5) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=16d00193"></script>
+      <script src="_static/documentation_options.js?v=f7eee522"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -444,7 +444,7 @@ bytes of fp8 rows and <code class="docutils literal notranslate"><span class="pr
 </section>
 <section id="calling-the-operator">
 <h2>5. Calling the operator<a class="headerlink" href="#calling-the-operator" title="Link to this heading"></a></h2>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">c</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">a_fp8</span><span class="p">,</span> <span class="n">b_preshuffled</span><span class="p">,</span> <span class="n">a_scale</span><span class="p">,</span> <span class="n">b_scale</span><span class="p">,</span> <span class="n">out</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">c</span> <span class="o">=</span> <span class="n">op</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">a_scale</span><span class="p">,</span> <span class="n">b_scale</span><span class="p">,</span> <span class="n">out</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
 </pre></div>
 </div>
 <table class="docutils align-default">
@@ -456,12 +456,12 @@ bytes of fp8 rows and <code class="docutils literal notranslate"><span class="pr
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a_fp8</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[M,</span> <span class="pre">K]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">torch.float8_e4m3fn</span></code></p></td>
-<td><p>This rank’s tokens. M is <code class="docutils literal notranslate"><span class="pre">a_fp8.shape[0]</span></code>: a multiple of 256, at most <code class="docutils literal notranslate"><span class="pre">op.m_max</span></code>, the same on every rank. Copied into this rank’s window slot unless it is that slot (<code class="docutils literal notranslate"><span class="pre">local_rows(M)[0]</span></code>), so any strides work.</p></td>
+<td><p>This rank’s tokens. M is <code class="docutils literal notranslate"><span class="pre">a.shape[0]</span></code>: a multiple of 256, at most <code class="docutils literal notranslate"><span class="pre">op.m_max</span></code>, the same on every rank. Copied into this rank’s window slot unless it is that slot (<code class="docutils literal notranslate"><span class="pre">local_rows(M)[0]</span></code>), so any strides work.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">b_preshuffled</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">b</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">K]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">torch.float8_e4m3fn</span></code></p></td>
 <td><p>This rank’s weight shard through <code class="docutils literal notranslate"><span class="pre">preshuffle_b</span></code>. A non-contiguous one is copied on every call; <code class="docutils literal notranslate"><span class="pre">preshuffle_b</span></code> returns a contiguous tensor.</p></td>
@@ -484,7 +484,7 @@ bytes of fp8 rows and <code class="docutils literal notranslate"><span class="pr
 </tbody>
 </table>
 <p>Every tensor must be on the GPU. The scales multiply back:
-<code class="docutils literal notranslate"><span class="pre">A</span> <span class="pre">≈</span> <span class="pre">a_fp8.float()</span> <span class="pre">*</span> <span class="pre">a_scale[:,</span> <span class="pre">None]</span></code>, and likewise each row of B with
+<code class="docutils literal notranslate"><span class="pre">A</span> <span class="pre">≈</span> <span class="pre">a.float()</span> <span class="pre">*</span> <span class="pre">a_scale[:,</span> <span class="pre">None]</span></code>, and likewise each row of B with
 <code class="docutils literal notranslate"><span class="pre">b_scale</span></code>.</p>
 <p><strong>Returns</strong> <code class="docutils literal notranslate"><span class="pre">C_r</span></code>, <code class="docutils literal notranslate"><span class="pre">[P*M,</span> <span class="pre">N]</span></code> bf16, rows <code class="docutils literal notranslate"><span class="pre">[s*M,</span> <span class="pre">(s+1)*M)</span></code> from rank <code class="docutils literal notranslate"><span class="pre">s</span></code>.
 Without <code class="docutils literal notranslate"><span class="pre">out=</span></code> it is a view of the operator’s own output buffer, allocated once
@@ -620,7 +620,7 @@ They say whether a shape is expressible, not whether fused is faster.</p>
 <td><p>the same on every rank</p></td>
 <td><p>not checked: wrong results or a hang</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a_fp8</span></code>, <code class="docutils literal notranslate"><span class="pre">b_preshuffled</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">a</span></code>, <code class="docutils literal notranslate"><span class="pre">b</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">[M,</span> <span class="pre">K]</span></code> and <code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">K]</span></code>, <code class="docutils literal notranslate"><span class="pre">torch.float8_e4m3fn</span></code>, on the GPU</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ValueError:</span> <span class="pre">...</span> <span class="pre">must</span> <span class="pre">be</span> <span class="pre">(...,</span> <span class="pre">...)</span></code>, <code class="docutils literal notranslate"><span class="pre">must</span> <span class="pre">be</span> <span class="pre">one</span> <span class="pre">of</span> <span class="pre">['torch.float8_e4m3fn']</span></code>, or <code class="docutils literal notranslate"><span class="pre">must</span> <span class="pre">be</span> <span class="pre">on</span> <span class="pre">a</span> <span class="pre">GPU</span></code></p></td>
 </tr>

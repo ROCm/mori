@@ -1,6 +1,6 @@
 # GEMM + all-to-all
 
-`GemmA2AOp` (`mori.ops.gemm_a2a`) is an fp8 GEMM with a column-sharded
+`GemmA2AOp` (`mori.ops.gemm_a2a`) is an fp8 or bf16 GEMM with a column-sharded
 all-to-all fused into it. Every rank computes `C = A @ B.T` for its own rows
 and receives, from every rank, the block of columns it owns. This is the QKV
 projection under Ulysses sequence parallelism. The GEMM epilogue stages C per
@@ -48,6 +48,15 @@ with GemmA2AOp(comm, n=10240, k=8192, m_max=16384, quant="ptpc") as op:
     qkv = op(a_fp8, b_shuffled, a_scale, b_scale)          # [P*m, N/P] bf16
 ```
 
+In bf16 (`quant="bf16"`) the operands go in as they are, with no scales:
+
+```python
+with GemmA2AOp(comm, n=21504, k=5376, m_max=11520, quant="bf16") as op:
+    op.self_test()
+    m = op.padded_m(x.shape[0])                            # a multiple of 128
+    qkv = op(op.pad_rows(x, m), w_qkv)                     # [P*m, N/P] bf16
+```
+
 | What | Import |
 |---|---|
 | Operator | `from mori.ops.gemm_a2a import GemmA2AOp` |
@@ -62,7 +71,7 @@ columns each rank receives. Rank `r` passes its own `A_r [M, K]` and the same
 `B [N, K]` as every other rank, and computes `C_r = A_r @ B.T` (`[M, N]`, never
 as one tensor). Column block `d` of `C_r` goes to rank `d`. Rank `d` gets
 `[P*M, s]` bf16, source rank `r` at rows `[r*M, (r+1)*M)`, its own block
-included. With ptpc, rank `d` gets, up to rounding:
+included. With ptpc, rank `d` gets, up to rounding (bf16 drops the scales):
 
 ```python
 c = [(A[r].float() @ B.float().T) * a_scale[r][:, None] * b_scale[None, :] for r in range(P)]
@@ -74,15 +83,20 @@ shard and `M = S/P`, so a rank gets every token for its own heads. Output
 column `i` comes from weight row `i`, so order the weight's rows per
 destination: rank `j`'s Q, K and V heads in rows `[j*s, (j+1)*s)`. For
 Llama-3.1-70B at P=8, `s = 1280` is 8 q heads, 1 k head and 1 v head of 128:
-one whole GQA group per rank. `A` and `B` are `torch.float8_e4m3fn`; the output
-is bf16.
+one whole GQA group per rank. `A` and `B` are `torch.float8_e4m3fn`, or
+`torch.bfloat16` with `quant="bf16"`; the output is bf16. MiniMax-H3 at P=8,
+`N = 21504`, gives each rank `s = 2688`: 7 heads each of q, k and v.
 
 ## 2. How it works
 
-The GEMM is `gemm_ar`'s 8-wave fp8 kernel; only where C goes is different.
+The GEMM is `gemm_ar`'s 8-wave fp8 kernel, or with `quant="bf16"` the 8-wave
+bf16 kernel `gemm_ag` uses; only where C goes is different.
 
 1. **Staging.** Tiles are 256 columns wide and `s` is a whole number of tiles,
-   so each tile belongs to one destination. The epilogue stores it into this
+   so each tile belongs to one destination. In bf16, `s` need only be whole
+   128-column granules: the shard's last tile is shifted back inside it, and
+   the columns it shares with the tile before are stored twice, with the same
+   bytes. The epilogue stores it into this
    rank's staging slab for that destination, `[P][M][s]` in the window, so a
    destination's bytes are one contiguous range: a copy engine cannot gather.
    This rank's own columns go straight into its receive region. Blocks visit
@@ -125,7 +139,7 @@ For this operator:
 
 | Requirement | Detail |
 |---|---|
-| GPU | gfx950 (MI355X). The GEMM is `gemm_ar`'s FlyDSL 8-wave fp8 kernel, which is gfx950 only. |
+| GPU | gfx950 (MI355X). The GEMM is `gemm_ar`'s FlyDSL 8-wave fp8 kernel or the 8-wave bf16 one, both gfx950 only. |
 | FlyDSL | `pip install 'amd_mori[flydsl]'`. `import mori.ops.gemm_a2a` works without it; importing `GemmA2AOp` raises `ModuleNotFoundError`. |
 | SDMA | MORI built with `BUILD_CCO_SDMA=ON` (the default), and `MORI_ENABLE_SDMA=1` set before the communicator is created. The constructor raises if the communicator has fewer SDMA queues than `sdma_queues`; `self_test()` checks that bytes actually move. |
 | Ranks | P from 2 to 8, all in one node (one LSA domain), one process per GPU. Set the device before constructing: the operator reads its CU count, which the tile, the chunks and the schedule depend on. |
@@ -147,10 +161,10 @@ can share one instance.
 | Name | Type | Default | Description |
 |---|---|---|---|
 | `comm` | `mori.cco.Communicator` | *(required)* | Every rank in one node. Its VMM reservation must hold `window_bytes_for(...)`. |
-| `n` | `int` | *(required)* | N, the full output width (the QKV width). A multiple of `P * 256`. |
-| `k` | `int` | *(required)* | K, the hidden size. A multiple of 128, at least 256. |
+| `n` | `int` | *(required)* | N, the full output width (the QKV width). fp8: a multiple of `P * 256`. bf16: a multiple of `P * 128`, with `N/P` at least 256. |
+| `k` | `int` | *(required)* | K, the hidden size. fp8: a multiple of 128, at least 256. bf16: a multiple of 64, at least 128. |
 | `m_max` | `int` | *(required)* | The largest per-rank M any call passes, at least 1. Rounded up to the M granule (128, or 256 for mxfp8). Sizes the window, which cannot grow. |
-| `quant` | `str` | `"ptpc"` | `"ptpc"`: fp32 per-token A scale and per-channel B scale. `"mxfp8"`: ue8m0 scales, 1x32 blocks for A and 32x32 for B; raises the M granule to 256. |
+| `quant` | `str` | `"ptpc"` | `"ptpc"`: fp32 per-token A scale and per-channel B scale. `"mxfp8"`: ue8m0 scales, 1x32 blocks for A and 32x32 for B; raises the M granule to 256. `"bf16"`: bf16 A and B as stored, no scales, a 256x256 tile, and a last row tile that may be partial (M in 128-row granules). |
 | `mode` | `str` | `"fused"` | `"fused"`: puts posted from the GEMM epilogue, chunk by chunk. `"split"`: the GEMM, then one put per destination. Same window, same result. |
 | `sdma_queues` | `int` | `1` | SDMA queues per peer, at least 1. The first dev-comm on the communicator that asks for SDMA queues fixes the count, and the constructor raises if it has fewer. Leave it at 1 (section 8). |
 | `max_shapes` | `int` | `8` | How many distinct padded M values the instance serves, at least 1. Each takes a counter set and a tile-order table in the window; `self_test()` takes one for `m_max`. Pass the same value to `window_bytes_for`. |
@@ -179,7 +193,8 @@ raises the constructor's `ValueError`.
 ## 5. Calling the operator
 
 ```python
-out = op(a_fp8, b_preshuffled, a_scale, b_scale)   # [P*M, N/P] bf16
+out = op(a, b, a_scale, b_scale)   # fp8: [P*M, N/P] bf16
+out = op(a, b)                     # bf16
 ```
 
 A call is collective (every rank calls, with the same M, in the same order) and
@@ -188,12 +203,13 @@ and no stream argument.
 
 | Argument | Shape | dtype | Notes |
 |---|---|---|---|
-| `a_fp8` | `[M, K]` | `torch.float8_e4m3fn` | This rank's rows. M is a multiple of `op.m_granule`, at most `op.m_max`, the same on every rank: use `padded_m()` and `pad_rows()`. Copied if not contiguous. |
-| `b_preshuffled` | `[N, K]` | `torch.float8_e4m3fn` | The whole weight through `preshuffle_b`, identical on every rank (not checked). |
+| `a` | `[M, K]` | `torch.float8_e4m3fn`; bf16: `torch.bfloat16` | This rank's rows. M is a multiple of `op.m_granule`, at most `op.m_max`, the same on every rank: use `padded_m()` and `pad_rows()`. Copied if not contiguous. |
+| `b` | `[N, K]` | `torch.float8_e4m3fn`; bf16: `torch.bfloat16` | The whole weight, identical on every rank (not checked): fp8 through `preshuffle_b`, bf16 as stored. |
 | `a_scale` | ptpc: `[M]` or `[M, 1]`; mxfp8: flat, `M*K/128` elements | ptpc: `float32`; mxfp8: `int32` | ptpc: one dequantisation scale per row. mxfp8: `preshuffle_a_scale(e)` of the `[M, K/32]` ue8m0 bytes. Pass it contiguous. |
 | `b_scale` | ptpc: `[N]` or `[1, N]`; mxfp8: `(N/32)*(K/32)` elements | ptpc: `float32`; mxfp8: `int32` | ptpc: one scale per output channel. mxfp8: the `[N/32, K/32]` ue8m0 bytes, K-block major and widened: `e.t().contiguous().to(torch.int32)`. |
 
-All four must be on the GPU. FNUZ fp8 (`float8_e4m3fnuz`) is rejected.
+The scales are fp8 only: with `quant="bf16"` pass none. Every tensor must be on
+the GPU. FNUZ fp8 (`float8_e4m3fnuz`) is rejected.
 
 **The return value** is a `[P*M, N/P]` bf16 view of the operator's window, rows
 `[r*M, (r+1)*M)` from rank `r`. Every call at the same M returns the same
@@ -240,7 +256,7 @@ and registers `m_max` as one of the `max_shapes` M values.
 
 ### block_m_for() and chunks_for()
 
-`op.block_m_for(m: int) -> int` is the tile's M (128 or 256) and
+`op.block_m_for(m: int) -> int` is the tile's M (128 or 256; always 256 in bf16) and
 `op.chunks_for(m: int) -> int` the puts per destination that a call at padded
 `m` uses; `op.chunk_plan_for(m: int)` gives their row tiles under the wave rule,
 or `()` for even chunks. Host-side only; use them to log or check what a shape
@@ -268,17 +284,17 @@ constructor arguments are kept under their own names.
 |---|---|---|
 | Ranks | P from 2 to 8 | `ValueError`: `world_size must be in [2, 8]` |
 | One node | every rank in one LSA domain | `RuntimeError`: needs every rank in one LSA domain (one node) |
-| N | a multiple of `P * 256` (2048 at P=8) | `ValueError`: `n=... must be a multiple of world_size*block_n=...` |
-| K | a multiple of 128, at least 256 | `ValueError`: `k=... must be a multiple of 128`, or `k=... is below the minimum 256` |
-| `quant`, `mode`, `chunk_rule`, `ctr_order`, `schedule` | `ptpc` or `mxfp8`; `fused` or `split`; `waves` or `even`; `monotonic` or `acq_rel`; `auto`, `rotated` or `boundary` | `ValueError`: `... is not one of ...` |
+| N | fp8: a multiple of `P * 256` (2048 at P=8); bf16: a multiple of `P * 128`, `N/P` at least 256 | `ValueError`: `n=... must be a multiple of world_size*256=...` (bf16: `world_size*128=... and give each destination at least 256 columns`) |
+| K | fp8: a multiple of 128, at least 256; bf16: a multiple of 64, at least 128 | `ValueError`: `k=... must be a multiple of 128` (64), or `k=... is below the minimum 256` (128) |
+| `quant`, `mode`, `chunk_rule`, `ctr_order`, `schedule` | `ptpc`, `mxfp8` or `bf16`; `fused` or `split`; `waves` or `even`; `monotonic` or `acq_rel`; `auto`, `rotated` or `boundary` | `ValueError`: `... is not one of ...` |
 | `m_max`, `sdma_queues`, `max_shapes`, `chunks` | at least 1 (`chunks` may be `None`) | `ValueError`: `... must be >= 1` |
 | SDMA queues on the communicator | at least `sdma_queues` | `RuntimeError`: `GemmA2AOp needs 1 SDMA queue(s) per peer but the communicator has 0: build mori with BUILD_CCO_SDMA=ON, set MORI_ENABLE_SDMA=1, ...` |
 | VMM reservation | holds the window | `RuntimeError`: `ccoMemAlloc failed`, with `slot exhausted` in the log |
 | M per call | a multiple of 128 (256 for mxfp8), at most `op.m_max` | `ValueError`: `M=... must be a multiple of 128; use padded_m() and pad_rows()`, or `M=... exceeds the window's m_max=...` |
 | Distinct M per instance | at most `max_shapes` | `ValueError`: `this op already serves 8 distinct M values ...; Raise max_shapes or pad to fewer distinct M.` |
 | First call at an M that runs the boundary schedule, `schedule="boundary"` | not under CUDA graph capture | `RuntimeError`: `the first call with M=... is under CUDA graph capture, but it writes this M's tile schedule into the window; make one eager call with this M first` (`"auto"` warns and runs the kernel's own order at that M) |
-| `a_fp8`, `b_preshuffled` | `[M, K]` and `[N, K]`, `float8_e4m3fn`, on the GPU | `ValueError`: `a_fp8 must be (M, K), got ...`, `... must be one of ['torch.float8_e4m3fn'], got ...`, or `... must be on a GPU` |
-| Scales | dtype and element count as in section 5, on the GPU | `ValueError`: `a_scale must be torch.float32, got ...`, `a_scale must have M elements, got ...`; mxfp8: `a_scale must be the flat buffer preshuffle_a_scale returns` |
+| `a`, `b` | `[M, K]` and `[N, K]`, `float8_e4m3fn` (bf16: `bfloat16`), on the GPU | `ValueError`: `a must be (M, K), got ...`, `... must be one of [...] for quant=..., got ...`, or `... must be on a GPU` |
+| Scales | fp8: dtype and element count as in section 5, on the GPU; bf16: none | `ValueError`: `quant=... needs a_scale and b_scale`, `a_scale must be torch.float32, got ...`, `a_scale must have M elements, got ...`; mxfp8: `a_scale must be the flat buffer preshuffle_a_scale returns`; bf16: `quant='bf16' takes no scales` |
 | Instance open | not closed | `RuntimeError`: `this GemmA2AOp has been closed` |
 
 At P=8 the QKV widths of Llama-3.1-8B, 70B and 405B, Qwen2.5-72B and Qwen3-32B
@@ -289,7 +305,7 @@ Ulysses at P=8 would have to replicate KV.
 
 | Setting | What the default does | When to change it |
 |---|---|---|
-| Tile (not a parameter; `block_m_for()` shows it) | mxfp8: 256x256, always (the packed A scale needs it). ptpc: 256x256 when M is a multiple of 256 and that grid is at least two waves, `(M/256) * (N/256) >= 2 * CUs` (MI355X has 256 CUs), unless the call is link-bound, `P * K < 40000`, and the grid is at most 8 waves, `<= 8 * CUs`; else 128x256. MiniMax-M3 at P=4 (`P * K` = 24576) and Llama-3.1-8B at P=8 (32768) are link-bound, Llama-3.1-70B at P=8 (65536) is not. | Only the benchmark's `--block-m` overrides it; the operator takes no tile. The two-wave rule was fitted at P=8, where the pick had the faster fused path in all eight model cells. The link-bound one was fitted on 70B and MiniMax-M3 at P=4 and 8B at P=8, where 128x256 won up to 6 waves of 256x256 tiles and lost or tied at 9-10. Where it changes the pick, 70B and MiniMax-M3 at P=4 at M=4096 and 8192 and 8B at P=8 at M=8192 and 16384, it measured 3.4-8.1% faster than the two-wave rule. |
+| Tile (not a parameter; `block_m_for()` shows it) | mxfp8 and bf16: 256x256, always (the packed A scale needs it in mxfp8; in bf16, smaller tiles were up to 1.6x slower). ptpc: 256x256 when M is a multiple of 256 and that grid is at least two waves, `(M/256) * (N/256) >= 2 * CUs` (MI355X has 256 CUs), unless the call is link-bound, `P * K < 40000`, and the grid is at most 8 waves, `<= 8 * CUs`; else 128x256. MiniMax-M3 at P=4 (`P * K` = 24576) and Llama-3.1-8B at P=8 (32768) are link-bound, Llama-3.1-70B at P=8 (65536) is not. | Only the benchmark's `--block-m` overrides it; the operator takes no tile. The two-wave rule was fitted at P=8, where the pick had the faster fused path in all eight model cells. The link-bound one was fitted on 70B and MiniMax-M3 at P=4 and 8B at P=8, where 128x256 won up to 6 waves of 256x256 tiles and lost or tied at 9-10. Where it changes the pick, 70B and MiniMax-M3 at P=4 at M=4096 and 8192 and 8B at P=8 at M=8192 and 16384, it measured 3.4-8.1% faster than the two-wave rule. |
 | `chunks=None`, `chunk_rule="waves"` | One chunk per GEMM wave. The GEMM runs one block per CU, so its tiles complete in waves, and each chunk is the rows a wave completes for every destination, posted when that wave ends; under the boundary schedule, that order's waves. Above 16 waves the adjacent pair with the fewest rows is merged, never the first chunk or the last. On the README's shapes that is 2-5 chunks at M=2048 and 4096 and 9-16 at M=16384, where 405B's 18 waves are merged to 16. | `chunk_rule="even"` restores the earlier default (the largest count up to 8 that divides the row tiles and keeps every put at least 1 MiB), and `chunks=c` fixes `c` even chunks. With the same counter, the wave rule measured from -1.5% to +0.7% against the earlier count at P=8 and P=4; together with the relaxed counter (`ctr_order`), 0.3-4.5% faster than the earlier defaults in all 14 cells. |
 | `schedule="auto"` | The boundary schedule where the call is clearly GEMM-bound, `P * K >= 60000`, with at least 5 waves of tiles at the operator's tile (70B and 405B at P=8 and 405B at P=4, each at M=8192 and 16384); else the kernel's own order. | `"rotated"` keeps the kernel's order everywhere, `"boundary"` takes the host-built one wherever it applies. It was faster in all six cells of its region, by 0.7-2.2% in a fresh launch, and mixed outside it (-2.5% to +3.3%). Make one eager call at each M before capturing a CUDA graph (section 5). |
 | `mode="fused"` | Puts from the epilogue. | Keep it: it beat `split` in every measured cell. `split` is the baseline and a fallback. |
@@ -447,10 +463,10 @@ pytest tests/python/cco/test_gemm_a2a_op.py   # GemmA2AOp on 8 ranks
 
 `test_gemm_a2a_op.py` needs 8 GPUs and FlyDSL, and skips without them. It runs
 `self_test()`; both modes in each quantisation at two M values, eager and
-through a CUDA graph; on the fused path, even chunks with the `acq_rel`
-counter, the boundary schedule and a `chunks=` above 16; the receive-reuse
-race (with `war_credit=False` as the negative control); and the constructor's
-refusals.
+through a CUDA graph (bf16 with a ragged shard and a partial row tile); on the
+fused path, even chunks with the `acq_rel` counter, the boundary schedule, a
+`chunks=` above 16 and bf16 in several chunks; the receive-reuse race (with
+`war_credit=False` as the negative control); and the constructor's refusals.
 Each runs through `tests/python/cco/gemm_a2a_op_worker.py` under
 `torch.distributed.run`. CI runs both files from `/tmp` with absolute paths, so
 the installed `mori` is tested.
@@ -460,7 +476,7 @@ not `GemmA2AOp`, and not all its defaults are the operator's: `--chunks`
 defaults to 1 and `--schedule` to `rotated`. Pass
 `--chunk-rule waves --schedule auto` for the operator's fused defaults, or
 `--chunks` with the count you want. `--block-m 0` (the default) applies the
-operator's tile rule.
+operator's fp8 tile rule; in bf16 pass `--block-m 256`, the operator's tile.
 `--mode` is `gemm-only`, `gemm-staging`, `split-sdma`, `split-rccl`,
 `fused-sdma` or `gemm-to-window`; other flags include `--quant`,
 `--chunk-plan`, `--ctr-order`, `--timing {sync,b2b,stream}`, `--timeline PATH`
