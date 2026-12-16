@@ -54,11 +54,9 @@ do not average them. Times in µs; negative is faster.
 | `GemmAgOp` | DeepSeek-V4-Pro `wkv_gate`, M=16384, N=2048, K=7168 | bf16 in, fp32 out | 8 | 3008.2 | **2527.7** | **-16.0%** |
 | `AgGemmOp` | Kimi-K3 MLA, global M=32768, N=3840, K=7168 | fp8 ptpc | 8 | 1316.6 | **896.9** | **-31.9%** |
 | `A2aGemmOp` | MiniMax-M3 o-proj, M=8192, N=K=6144 | fp8 ptpc | 4 | 479.0 | **300.2** | **-37.3%** |
-| `MegaMoeOp` | DeepSeek-V4-Pro MoE, M=8192, H=7168, I=3072, 384 experts, top-6 | a8w4 (MX fp8 x MX fp4) | 8 | 4572.4 | **3258.2** | **-28.7%** |
 
 The `GemmAllReduceOp` baseline is the model as it ships (GEMM, then an NCCL
-all-reduce, measured in SGLang). The `MegaMoeOp` baseline is aiter's
-`MegaMoEV2`, a one-node MoE layer whose dispatch and combine are CU stores. The
+all-reduce, measured in SGLang). The
 other rows' baselines are `split-rccl`. Every baseline except `GemmAllReduceOp`'s
 is measured in the same process as the fused path.
 

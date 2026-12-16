@@ -128,44 +128,6 @@ The op owns two cco windows: the dispatch window and the return window, with
 stages keep separate SDMA signal counters. The two stages share the per-peer
 queue.
 
-## Performance
-
-8x MI355X, EP8, ROCm 10.0.0, torch 2.11, FlyDSL 0.4.1. One call per CUDA-graph
-replay, sync and host barrier between replays. A round is the slowest rank's
-median of 30 replays. The table shows the median of 4 rounds, interleaved with
-aiter's `MegaMoEV2` in the same process, with aiter's stage2 config as
-example 14 times it (aligned pair off). `m_max` is the op's capacity.
-
-| network | `m_max` | tokens/rank | `MegaMoeOp` ms | aiter ms | speedup |
-|---|---:|---:|---:|---:|---:|
-| flash | 2048 | 128 | 0.346 | 0.392 | 1.13x |
-| flash | 2048 | 1024 | 0.466 | 0.673 | 1.44x |
-| flash | 2048 | 2048 | 0.692 | 1.073 | 1.55x |
-| flash | 8192 | 4096 | 1.121 | 1.663 | 1.48x |
-| flash | 8192 | 8192 | 1.987 | 2.933 | 1.48x |
-| v4_pro | 2048 | 1024 | 0.697 | 0.947 | 1.36x |
-| v4_pro | 2048 | 2048 | 1.072 | 1.588 | 1.48x |
-| v4_pro | 8192 | 4096 | 1.831 | 2.527 | 1.38x |
-| v4_pro | 8192 | 8192 | 3.258 | 4.572 | 1.40x |
-
-flash: hidden 5120, inter 2304. v4_pro: hidden 7168, inter 3072. Both have
-384 experts, top-6 and SwiGLU limit 10. These match example 14's one-launch
-times (flash 2048: 0.689 ms in the same session).
-
-**Small calls on a large `m_max`.** Some per-call work scales with the
-capacity, not with the tokens. If 64-row tiles of the capacity do not fit
-GEMM1's LDS table, small calls also use 128-row tiles. flash, 1 / 128 / 256
-tokens per rank:
-
-| `m_max` | 1 | 128 | 256 |
-|---:|---:|---:|---:|
-| 256 | 0.185 (aiter 0.183) | 0.343 (0.427) | 0.358 (0.471) |
-| 1024 | 0.178 (0.185) | 0.347 (0.416) | - |
-| 8192 | 0.226 (0.177) | 0.412 (0.390) | 0.426 (0.466) |
-
-Size `m_max` to the largest batch you serve. Use a second instance for
-decode-sized batches if the gap matters.
-
 ## Limits
 
 - gfx950 only. 2 to 8 ranks in one node (one LSA domain). Measured on 8.
@@ -174,6 +136,10 @@ decode-sized batches if the gap matters.
 - `m_max` is limited by GEMM1's LDS table at 128-row tiles. The constructor
   raises `ValueError` beyond that limit. For top-6: flash up to 8192, v4_pro
   up to 16384.
+- Small calls on a large `m_max` cost more: some per-call work scales with the
+  capacity, and if 64-row tiles of the capacity do not fit GEMM1's LDS table,
+  small calls use 128-row tiles too. Size `m_max` to the largest batch you
+  serve.
 - The return is always fp8 1x32. aiter's default returns bf16 below a capacity
   of 1024 tokens per rank. In that range the outputs differ from aiter's
   default by the fp8 rounding of the expert rows (relL2 about 2.7e-2).

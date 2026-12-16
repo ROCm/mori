@@ -22,8 +22,7 @@ that can differ per rank and needs no padding.
 - [5. Calling the operator](#5-calling-the-operator)
 - [6. Other methods](#6-other-methods)
 - [7. Shapes and limits](#7-shapes-and-limits)
-- [8. Performance](#8-performance)
-- [9. Testing](#9-testing)
+- [8. Testing](#8-testing)
 - [Further reading](#further-reading)
 
 ## Quick Reference
@@ -195,30 +194,12 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
 - With a large `m_max`, small calls cost more. Some per-call work scales with
   the capacity, and when 64-row tiles of the capacity do not fit the table,
   small calls use 128-row tiles. flash at 1 token per rank: 0.178 ms at
-  `m_max=1024` and 0.226 ms at `m_max=8192` (aiter: 0.18 ms).
+  `m_max=1024` and 0.226 ms at `m_max=8192`.
 - The return is always fp8. aiter returns bf16 below a capacity of 1024
   tokens per rank, so its default output differs there by the fp8 rounding.
 - The shared expert is not in the launch.
 
-## 8. Performance
-
-8x MI355X, EP8, one call per CUDA-graph replay, interleaved with aiter's
-`MegaMoEV2` in the same process. Both networks have 384 experts, top-6 and
-SwiGLU limit 10.
-
-| network (H, I) | `m_max` | tokens/rank | `MegaMoeOp` ms | aiter ms | speedup |
-|---|---:|---:|---:|---:|---:|
-| flash (5120, 2304) | 2048 | 128 | 0.346 | 0.392 | 1.13x |
-| flash | 2048 | 1024 | 0.466 | 0.673 | 1.44x |
-| flash | 2048 | 2048 | 0.692 | 1.073 | 1.55x |
-| flash | 8192 | 4096 | 1.121 | 1.663 | 1.48x |
-| flash | 8192 | 8192 | 1.987 | 2.933 | 1.48x |
-| v4_pro (7168, 3072) | 2048 | 1024 | 0.697 | 0.947 | 1.36x |
-| v4_pro | 2048 | 2048 | 1.072 | 1.588 | 1.48x |
-| v4_pro | 8192 | 4096 | 1.831 | 2.527 | 1.38x |
-| v4_pro | 8192 | 8192 | 3.258 | 4.572 | 1.40x |
-
-## 9. Testing
+## 8. Testing
 
 ```bash
 export MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo
