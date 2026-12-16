@@ -22,7 +22,8 @@ that can differ per rank and needs no padding.
 - [5. Calling the operator](#5-calling-the-operator)
 - [6. Other methods](#6-other-methods)
 - [7. Shapes and limits](#7-shapes-and-limits)
-- [8. Testing](#8-testing)
+- [8. Integrating into a serving framework](#8-integrating-into-a-serving-framework)
+- [9. Testing](#9-testing)
 - [Further reading](#further-reading)
 
 ## Quick Reference
@@ -211,7 +212,108 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
   tokens per rank, so its default output differs there by the fp8 rounding.
 - The shared expert is not in the launch.
 
-## 8. Testing
+## 8. Integrating into a serving framework
+
+The op replaces the routed half of a model's MoE layer: dispatch, the expert
+GEMMs and combine. The router, the routed scaling factor and the shared expert
+stay in the model. One instance serves every MoE layer of a shape.
+
+**At load time, once per process.** Set up the communicator as in
+[What every operator has in common](MORI-CCO-FUSED-OPS-GUIDE.md#what-every-operator-has-in-common).
+MiniMax M3 / M3.1 Flash at EP8 (both have the same MoE):
+
+```python
+from mori.cco import Communicator, UniqueId
+from mori.ops.mega_moe import MegaMoeOp, preshuffle_weights
+
+SHAPE = dict(experts=128, topk=4, hidden=6144, m_max=16384)
+vmm = MegaMoeOp.vmm_bytes_for(world, **SHAPE, small=512)  # plus other cco operators' needs
+comm = Communicator.init(world, rank, uid, per_rank_vmm=vmm)
+op = MegaMoeOp(comm, **SHAPE, inter=3072, act="swigluoai", swiglu_limit=7.0, small=512)
+layers = [preshuffle_weights(w1, w1_scale, w2, w2_scale)  # this rank's 16 experts per layer
+          for (w1, w1_scale, w2, w2_scale) in moe_layer_weights]
+op.self_test()
+op.warmup(expert_weights=layers[0])
+```
+
+- `m_max` is the largest token count one rank passes in one call, rounded up
+  to a power of two: the per-rank share of the largest prefill chunk.
+- `warmup()` compiles every variant. For M3 at `m_max` 16384 with
+  `small=512` that is 7 builds and 9 small-path buckets: about 110 s with an
+  empty JIT cache, 50 s with a filled one. Keep `MORI_JIT_CACHE_DIR` (default
+  `~/.mori/jit`) on storage that outlives the process.
+
+**In the MoE layer.**
+
+```python
+def moe_forward(layer, x, topk_weights, topk_ids, max_tokens):
+    w = (topk_weights * routed_scaling_factor).float()  # M3: 2.0
+    routed = op(x, w, topk_ids.int(), expert_weights=layers[layer], max_tokens=max_tokens)
+    return routed + shared_expert(layer, x)
+```
+
+- **Every rank calls every MoE layer, in the same order.** A rank with no
+  tokens, such as an idle DP rank, calls with `T = 0`. A rank that skips a
+  layer hangs every rank.
+- **Rows.** Each rank gets back the output of the rows it passes. With DP
+  attention every rank passes its own tokens, and the counts may differ. With
+  TP attention every rank holds the same tokens: pass each rank a disjoint
+  share and gather the outputs, since passing every row on every rank computes
+  each token `world` times.
+- **`max_tokens`.** Pass the largest `T` of any rank in this call, as the same
+  value on every rank. With DP attention it is the maximum of the per-rank
+  token counts the framework already gathers. In a CUDA graph it is the
+  graph's padded batch size. Without it a call takes the path of `m_max`. For
+  M3 at `m_max` 16384 that is the big path, which costs 60-70 us more per call
+  from 1 to 256 tokens.
+- **CUDA graphs.** A captured call keeps its token count and its path. Replay
+  a graph only with the row count it was captured with. Pad each rank to the
+  graph's batch size and give the padded rows `topk_ids = -1`: they route
+  nothing and come back as zeros. Capture after `warmup()`. Any `out=` can be
+  captured.
+- **Output lifetime.** Without `out=`, the result is a view of the op's
+  buffer, and the next MoE layer overwrites it. Pass `out=` to keep it longer.
+- **Shared expert.** Compute it in the model and add it to the output, on the
+  same stream, before or after the call. It cannot run beside the call on a
+  side stream. The grid fills every CU, and a workgroup that waits for its
+  peers still holds its CU, so the two kernels only take turns. Worse, the
+  grid's running workgroups wait for any workgroup that the other kernel
+  delays. A checkpoint that folds the shared expert in as an extra
+  routed expert (129 experts, top-5) does not fit: `experts` must divide by the
+  world size, and the small path needs 16 experts per rank and top-4.
+- **Routed scaling.** Fold the model's `routed_scaling_factor` into
+  `topk_weights` (fp32).
+- **EPLB and redundant experts.** Map logical ids to physical slots before the
+  call, and construct with the physical count. The small path needs exactly
+  16 experts per rank at EP8, so with redundant experts it is off.
+- **Numerics.** The small path returns the expert rows in bf16 and the big path
+  in fp8 1x32. The same tokens can give slightly different outputs on the two
+  paths.
+- **Concurrency.** No call may overlap another MegaMoE call, so two-batch
+  overlap of two layers is not possible. No kernel that waits on this one may
+  run at the same time.
+- **Environment.**
+  - `MORI_ENABLE_SDMA=1` is required.
+  - The small path needs uncached cco windows: HIP runtime 7.14 or later, and
+    `CCO_UNCACHED_WINDOW` not set to `0`. With `small=256` / `512` the
+    constructor raises without them.
+  - If the process closes an op or a communicator and keeps running, set
+    `MORI_FLUSH_L2_ON_UNCACHED_FREE=1` (see the [CCO guide](MORI-CCO-GUIDE.md)).
+    An example is a profiling instance created before the serving one.
+- **Failures.** An exception from a call leaves the other ranks waiting in the
+  kernel. Treat it as fatal for the process group.
+
+**Coming from aiter's `MegaMoEV2`.**
+
+| aiter `MegaMoEV2` | `MegaMoeOp` |
+|---|---|
+| weights shuffled for aiter | `MegaMoeWeights.from_aiter(w1, w1_scale, w2, w2_scale)` |
+| `forward(x, wts, topk_ids, max_tokens=)` | `op(x, wts, topk_ids, max_tokens=)`, with the same meaning of `max_tokens` |
+| `forward(shared_in=)` | none: add the shared expert's output in the model |
+| `mask_invalid_slots` | none: `-1` ids are always skipped |
+| `slice_output=False` | none: the output is `[T, H]`; pass `out=` to keep it |
+
+## 9. Testing
 
 ```bash
 export MORI_ENABLE_SDMA=1 MORI_SOCKET_IFNAME=lo

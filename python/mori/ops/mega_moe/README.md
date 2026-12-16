@@ -90,10 +90,15 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   without a time limit, so if one rank raises before its launch (a refused
   input, an OOM) or dies, the other ranks wait in the kernel for good, and
   nothing recovers the communicator. There is no peer-wait timeout yet.
-- Up to four kernel variants (by token count: up to 1024, 2048, 4096, and
-  above) compile at their first call. `warmup()` (collective) compiles all of
-  the ones `m_max` can reach, at load time. After it, any token count and any
-  `out=` buffer can be captured in a CUDA graph with no further call.
+- Each per-call choice (How it works) is a separate build that compiles at
+  its first call. `warmup()` (collective) compiles all of the builds `m_max`
+  can reach, at load time. MiniMax M3 at `m_max` 16384 with `small=512` has
+  7 builds and 9 small-path buckets: about 110 s with an empty JIT cache, 50 s
+  with a filled one. After `warmup()`, any token count and any `out=` buffer
+  can be captured in a CUDA graph with no further call.
+- Integrating into a serving framework (`max_tokens` from DP attention, CUDA
+  graph padding, the shared expert and routed scaling outside the op): see
+  `docs/fused-mega-moe.md`, section 8.
 - `stats(reset=True)` returns counters since the last reset, over every layer
   the instance served, and waits for the device. `p2p_rows`: expert rows that
   did not fit the return send buffer and took a slower path (CU stores;
