@@ -3394,12 +3394,12 @@ __device__ void EpDispatchAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args
       }
       const asyncll::SegField fl =
           laneId < asyncll::kSegFields ? fieldOf(laneId, tailBase) : asyncll::SegField{};
-      asyncll::SegPlaceInline(
-          ring, at, __ballot(laneId < asyncll::kSegFields && fl.bytes != 0), peerAt + fl.dst,
-          localAt + fl.src, fl.bytes,
-          peerAt +
-              EpInterNodeOffset(args.reg(args.offSendCount), asyncll::SegStrideSlot(config, myPe)),
-          modeOfFlag(prep[2], tailBase), countDst, static_cast<uint64_t>(tokenNum) + 1);
+      asyncll::SegPlaceInline(ring, at, __ballot(laneId < asyncll::kSegFields && fl.bytes != 0),
+                              peerAt + fl.dst, localAt + fl.src, fl.bytes,
+                              peerAt + EpInterNodeOffset(args.reg(args.offSendCount),
+                                                         asyncll::SegStrideSlot(config, myPe)),
+                              modeOfFlag(prep[2], tailBase), countDst,
+                              static_cast<uint64_t>(tokenNum) + 1);
     };
     auto rowsTail = [&](auto split) {
       if constexpr (kJoinTail && !decltype(split)::value)
@@ -3440,10 +3440,9 @@ __device__ void EpDispatchAsyncLLSendTransferSeg_body(EpDispatchCombineArgs args
         // With fused metadata the scale rows ride the same runs instead of the staging.
         const bool scaleRuns = MORI_ASYNCLL_FUSE_META && args.scalesBuf && scaleBytes > 0;
         if constexpr (kReserve) {
-          postTail = asyncll::ReservePostRows<kConfig>(args, comm, destPe, part, parts, srcTokAt,
-                                                       tokenNum, hiddenBytes,
-                                                       scaleRuns ? scaleBytes : 0,
-                                                       rowsTail(std::false_type{}));
+          postTail = asyncll::ReservePostRows<kConfig>(
+              args, comm, destPe, part, parts, srcTokAt, tokenNum, hiddenBytes,
+              scaleRuns ? scaleBytes : 0, rowsTail(std::false_type{}));
         } else {
           auto post = [&](auto split) {
             return asyncll::DirectPostRows<kConfig, decltype(split)::value>(
