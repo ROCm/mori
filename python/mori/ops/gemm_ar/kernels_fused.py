@@ -1277,6 +1277,13 @@ def compile_fused_gemm_scatter(
             raise ValueError(
                 "pipe_groups is for the plain fused SDMA scatter with BF16 on the wire"
             )
+        if not emit_put:
+            # Without the puts no group's last chunk posts its remote signal,
+            # and the next kernel's reduce_pipe waits on it for good.
+            raise ValueError(
+                "pipe_groups needs emit_put: the reduce waits on the signals the "
+                "puts carry"
+            )
         if pipe_groups > 4 or ws > 4 or chunks % pipe_groups:
             raise ValueError(
                 f"pipe_groups={pipe_groups} must be <= 4 and divide chunks={chunks}, "

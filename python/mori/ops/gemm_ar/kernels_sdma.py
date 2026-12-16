@@ -364,6 +364,13 @@ def build_sdma_phases(
             f"pipe_groups={pipe_groups} must be <= 4 and divide the slice's packs, at "
             f"world_size <= 4 (got {ws})"
         )
+    if pipe_groups and cfg.gather_bands < 8:
+        # The group tickets and the posted counts live in the gather's band
+        # counters (pg_ctr_off below), as compile_fused_gemm_scatter checks too.
+        raise ValueError(
+            "pipe_groups keeps its counters in the gather's band counters: "
+            f"gather_bands must be >= 8, got {cfg.gather_bands}"
+        )
     if cfg.fp8_scatter and (fuse_quantize or fuse_reduce_push):
         # These fused reducers still consume BF16 receive data. FP8 decoding
         # and scale application are implemented in the separate reduce only.
