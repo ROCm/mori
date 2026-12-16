@@ -1429,7 +1429,7 @@ def compile_mega_moe_stage1(
     swiglu_alpha: float = 1.702, coh: int = 0, w2_args: bool = False, wide_wt: int = -1, stamps: int = 0,
     skew_rows: int = 0, g1_pf: int = 0, g2_pf: int = 0, g1_sk: int = 0, g1_sk_alt: bool = False,
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
-    prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
+    prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, w2s_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
     g_deal: int = 0, g1_hand: int = 0, front_split: int = 0,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
@@ -1521,6 +1521,14 @@ def compile_mega_moe_stage1(
         "front_split: routed-only, global counters, one token a producer wave"
     assert not FRONT_SPLIT or int(direct_done) <= _FS_FLAG_OFF, "front_split: direct_done sums must stay below the phase-1 flag"
     assert not (FRONT_SPLIT and int(g1_hand)), "front_split and g1_hand are untested together"
+    # mori w2s_touch (role r18g; name _w2s{N}): GEMM2 reads the W2 scales through L2 (default policy; the weights are
+    # nt), so a cold call misses them in every K step. While wave 0 waits for the plan, waves 1-3 of the chosen CTAs
+    # load one dword of every 128 B line of the W2 scales of their XCD's predicted GEMM2 experts (as w1_touch: every
+    # local expert one m-tile). N bit 0: the consumer CTAs, bit 1: the producers (after their sends).
+    W2S = int(w2s_touch)
+    assert W2S & ~3 == 0 and (not W2S or (num_waves == 4 and (model_dim * inter_dim) % 4096 == 0 and not (
+        n_major or g1_pair or en_order or int(g1_sk) > 1 or v41_shared or sh_slice_w or sh_prod_xcd))), (
+        "w2s_touch: plain m-major claims only")
     assert not STAMPS or num_cu * grid_mult <= STAMP_MAX_CTAS
     # mori: coh >= 1 wide BF16 scatter store: 0 plain, 1 two 8 B system stores (slow), 2 (default) one 16 B sc0 sc1
     assert wide_wt in (-1, 0, 1, 2)
@@ -1743,7 +1751,7 @@ def compile_mega_moe_stage1(
     DEAL_OFF = (g2_scratch_off + 24 + 15) // 16 * 16
     if G_DEAL:
         lds_pool_bytes = max(lds_pool_bytes, DEAL_OFF + 4 * fz_epr)
-    lds_bytes = lds_pool_bytes + 16 + 2 * plan_chunks * 64 * 4 + (plan_src_words * 4 if LOCAL_COUNTS or PAIR_PLAN else 0)
+    lds_bytes = lds_pool_bytes + (48 if W2S else 16) + 2 * plan_chunks * 64 * 4 + (plan_src_words * 4 if LOCAL_COUNTS or PAIR_PLAN else 0)
     assert grid_mult <= 2 and 2 * lds_bytes <= 160 * 1024, (grid_mult, lds_bytes)
     assert grid_mult == 1 or waves_per_eu_hint >= 2, "two CTAs a CU need two waves a SIMD"
     # Every launch ends in a cross-rank exchange, so a rank can only enter launch N+1 after every peer has
@@ -1795,7 +1803,7 @@ def compile_mega_moe_stage1(
         pool: fx.Array[fx.Int8, lds_pool_bytes, 16]
         # Work-unit broadcast word, kept out of the pool: a fast wave's next ring copy must not race the slower
         # waves' read of the unit it starts.
-        work_word: fx.Array[fx.Int8, 16, 16]
+        work_word: fx.Array[fx.Int8, 48 if W2S else 16, 16]
         # Per expert slot (64-expert chunks): its inclusive tile count and its row count.
         plan_incl: fx.Array[fx.Int32, plan_chunks * 64, 16]
         plan_count: fx.Array[fx.Int32, plan_chunks * 64, 16]
@@ -1828,7 +1836,7 @@ def compile_mega_moe_stage1(
         f"{f'_pp{PAIR_PLAN}' if PAIR_PLAN else ''}"
         f"{f'_pf{PLAN_FAST}' if PLAN_FAST else ''}{'_pl' if PROD_LEAN else ''}{f'_cl{COMB_LEAN}' if COMB_LEAN > 1 else '_cl' if COMB_LEAN else ''}"
         f"{'_ptr' if PROD_PTR else ''}{f'_pe{PROD_EARLY}' if PROD_EARLY else ''}{f'_ps{PROD_SPREAD}' if PROD_SPREAD else ''}"
-        f"{f'_g1r{G1_REV}' if G1_REV else ''}{f'_w1t{W1_TOUCH}' if W1_TOUCH else ''}"
+        f"{f'_g1r{G1_REV}' if G1_REV else ''}{f'_w1t{W1_TOUCH}' if W1_TOUCH else ''}{f'_w2s{W2S}' if W2S else ''}"
         f"{f'_pgt{PG_TOUCH}' if PG_TOUCH else ''}{f'_swc{int(sh_wcm)}' if sh_wcm else ''}{f'_gd{G_DEAL}' if G_DEAL else ''}"
         f"{f'_gh{G1_HAND}' if G1_HAND else ''}"
         f"{f'_fs{FRONT_SPLIT}' if FRONT_SPLIT else ''}"
@@ -2336,6 +2344,49 @@ def compile_mega_moe_stage1(
                 if (acc == fx.Int32(0x5EED5EED)) & (launch_epoch == fx.Int32(-0x7FFFFFFF)):
                     fx.ptr_store(acc, wt_word)
 
+        if const_expr(W2S):
+            # Words 4-9 of the work word: W2, its scale and the output pointer (w2_args; else the scale only), which
+            # GEMM2 and the combine reload from there. Read at the front, the launch arguments would otherwise stay
+            # in SGPRs through GEMM1 (its K loop rescheduled).
+            def _w2s_word(i):
+                return lds_typed_ptr(fx.Int32(fx.ptrtoint(lds.work_word.ptr)) + fx.Int32(16 + 8 * i), T.i64, align=8)
+
+            def _w2s_late(i):
+                return fx.Int64(comm_ops.wave_uniform_i64(fx.Int64(fx.ptr_load(_w2s_word(i)))))
+
+            def _w2s_touch(sw_ptr):
+                # The XCD's GEMM1 slice as in w1_touch; its experts' W2 scales are contiguous (model_dim / 32 rows of
+                # inter_dim bytes an expert). The chosen CTAs of an XCD share its lines by their index wi >> 3.
+                spec = fz_epr * N_TILES
+                cut = 4 if N_TILES % 4 == 0 else 2
+                shard = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
+                lo = ((shard * fx.Int32(spec)) // fx.Int32(8)) & fx.Int32(-cut)
+                hi = (((shard + fx.Int32(1)) * fx.Int32(spec)) // fx.Int32(8)) & fx.Int32(-cut)
+                e_lo = lo // fx.Int32(N_TILES)
+                e_lines = model_dim * inter_dim // 4096
+                n_lines = ((hi + fx.Int32(N_TILES - 1)) // fx.Int32(N_TILES) - e_lo) * fx.Int32(e_lines)
+                if const_expr(W2S == 3):
+                    wi, n_pf = cta, launch_grid_x
+                elif const_expr(W2S == 1):
+                    wi, n_pf = cta - fx.Int32(dispatch_blocks + 1), launch_grid_x - 1 - dispatch_blocks
+                else:
+                    wi, n_pf = cta - fx.Int32(1), dispatch_blocks
+                per_x = max(n_pf // 8, 1)
+                lanes = per_x * (NUM_WAVES - 1) * 64
+                ci = wi >> fx.Int32(3)
+                g = ci * fx.Int32((NUM_WAVES - 1) * 64) + tid - fx.Int32(64)
+                swb = ptr_buf_tensor(sw_ptr, fx.Int32, num_records_bytes=fz_epr * model_dim * inter_dim // 32)
+                base = e_lo * fx.Int32(e_lines * 32)
+                acc = fx.Int32(0)
+                if (wi >= fx.Int32(0)) & (ci < fx.Int32(per_x)):
+                    for r in range_constexpr(ceildiv((ceildiv(fz_epr, 8) + 1) * e_lines, lanes)):
+                        q = g + fx.Int32(r * lanes)
+                        acc = acc ^ buf_copy_load(swb, (q < n_lines).select(base + q * fx.Int32(32),
+                            fx.Int32(0x3FFFFFF0)))
+                # The loads feed a store that never runs (no launch has this epoch), so they stay.
+                if (acc == fx.Int32(0x5EED5EED)) & (launch_epoch == fx.Int32(-0x7FFFFFFF)):
+                    fx.ptr_store(acc, g2_scratch)
+
         if const_expr(v41_shared):
             # The shared expert of this rank's rows. A GEMM1 unit's activation goes past L2 (its GEMM2 units may run
             # on another XCD); the m-tile's last GEMM1 unit raises its ready epoch and rewinds its count. A GEMM2
@@ -2586,6 +2637,15 @@ def compile_mega_moe_stage1(
                 fx.barrier()
             if tid >= fx.Int32(64):
                 _pg_touch(fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(wt_word).ir_value())))
+        if const_expr(W2S):
+            w2s_ptrs = (None, _sgpr_ptr(DispatchSlot.G2_BSCALE), None) if const_expr(w2_ptrs is None) else tuple(
+                fx.Int64(comm_ops.wave_uniform_i64(ptr)) for ptr in w2_ptrs[:3])
+            if tid == fx.Int32(0):
+                for i in range_constexpr(3):
+                    if const_expr(w2s_ptrs[i] is not None):
+                        fx.ptr_store(w2s_ptrs[i], _w2s_word(i))
+            if tid >= fx.Int32(64):
+                _w2s_touch(w2s_ptrs[1])
         if tid < fx.Int32(64):
             plan_low_local = _local_plan(first_local)
             if tid == fx.Int32(0):
@@ -3114,6 +3174,9 @@ def compile_mega_moe_stage1(
                 *(fx.Int64(comm_ops.wave_uniform_i64(ptr)) for ptr in w2_ptrs[:2]),
                 *(fx.Int64(comm_ops.wave_uniform_i64(_slot_meta_ptr(slot))) for slot in (
                 DispatchSlot.G2_STIDS, DispatchSlot.G2_SWEIGHTS)), a_g2_ready)
+        if const_expr(W2S):
+            g2_ring_args = (*g2_ring_args[:2], g2_ring_args[2] if const_expr(w2_ptrs is None) else _w2s_late(0),
+                _w2s_late(1), *g2_ring_args[4:])
 
         def _g2_tail(g2_m, g2_n, ctx, w_ring, rows, packed, weight, w_cm, half=False):
             aq_u, ascale_u = g2_ring_args[:2]
@@ -3295,7 +3358,8 @@ def compile_mega_moe_stage1(
         fc_flag = fx.Int64(launch_epoch) + fx.Int64(1 << 40)
         fused_combine_tail(tid, g2_lane, g2_wave, _disp_ptr(DispatchSlot.FC_CNT), fc_flag,
             _disp_ptr(DispatchSlot.FC_XDB), _disp_ptr(DispatchSlot.FC_P2P_XDB), _disp_ptr(DispatchSlot.FC_INP),
-            _disp_ptr(DispatchSlot.FC_OUT) if const_expr(w2_ptrs is None) else fx.Int64(w2_ptrs[2]),
+            _disp_ptr(DispatchSlot.FC_OUT) if const_expr(w2_ptrs is None) else _w2s_late(2) if const_expr(
+                W2S) else fx.Int64(w2_ptrs[2]),
             _disp_ptr(DispatchSlot.FC_TRECV), addr_in_idx, i32_cur_tok,
             fx.Int32(launch_grid_x), fp8_rows, reset_running_addr(), tok_off, tok_reset,
             _disp_ptr(DispatchSlot.FC_XDB_OFF), retire=_retire, stamp=_stamp if STAMPS else None)

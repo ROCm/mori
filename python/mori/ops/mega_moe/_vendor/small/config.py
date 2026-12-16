@@ -705,6 +705,7 @@ EXTRA_KWARGS = (
     "g_deal",
     "g1_hand",
     "front_split",
+    "w2s_touch",
 )
 #: flag / fence kwargs kept equal in every bucket of a capacity, by choice (one flag scheme per capacity; peers and the
 #: next call read the same words either way); the others (ring depths, split-K, pairing, num_dispatch_cu) may differ
@@ -1601,6 +1602,18 @@ OVERRIDES_EP4 = {
     }
     for cap, rows in OVERRIDES.items()
 }
+#: mori w2s_touch=3 (cap 512): GEMM2 reads the W2 scales through L2 and a cold call misses them (GEMM2 unit median
+#: EP8 T 128 20.7 us warm, 24.0 cold); every CTA loads its XCD's share of them while the plan waits. Per call of a
+#: chain of 8, both orders, 1 GiB cold: EP8 T 64-88 -5..-7 us, T 256 -3; EP4 T 16-32 -9..-12, T 88-256 -1..-5;
+#: warm within +-2. Not EP8 8 / 16 (warm +1..+3) nor 512 (cold -1.4), EP8 128 / 176 (cold 0, warm +1..+3), EP4 8
+#: (warm +2.6 in one order) or 512 (two m-tiles an expert: the guess misses).
+W2S_BUCKETS = {LAYOUT: (64, 256), LAYOUT_EP4: (16, 32, 64, 128, 256)}
+for _rows, _bs in (
+    (OVERRIDES[512], W2S_BUCKETS[LAYOUT]),
+    (OVERRIDES_EP4[512], W2S_BUCKETS[LAYOUT_EP4]),
+):
+    for _b in _bs:
+        _rows[_b] = {**_rows[_b], "w2s_touch": 3}
 #: {layout: (PROTOCOL, KERNEL_KWARGS, OVERRIDES)}
 TABLES = {
     LAYOUT: (PROTOCOL, KERNEL_KWARGS, OVERRIDES),
@@ -1769,11 +1782,12 @@ SH_DISPATCH_CU, SH_DISPATCH_CU_BELOW = 224, 128
 #: rest on the producers claiming GEMM1 last, which the shared units change (M3 EP4 chain of 8 layers, warm, both
 #: orders: T 48-64 -12..-15 us, T 80-88 -4..-6; g2_pf alone -1..-5, g1_rev alone -1..+3); w1_touch (routed
 #: 6 / 6 / 3 next to the shared units: cold T 64-128 -1..-6 us, warm T 88-176 +0..+5); and g_deal and
-#: front_split, which the kernel refuses next to the shared units
+#: front_split, which the kernel refuses next to the shared units; w2s_touch (every bucket: 0), likewise
 SH_AITER_KEYS = {
     # g1_hand: routed-only (the kernel refuses it next to the shared units)
-    LAYOUT: {0: ("g1_hand",)},
+    LAYOUT: {0: ("g1_hand", "w2s_touch")},
     LAYOUT_EP4: {
+        0: ("w2s_touch",),
         64: ("g1_rev", "g2_pf", "w1_touch"),
         128: ("w1_touch", "g_deal", "front_split"),
         256: ("w1_touch",),
