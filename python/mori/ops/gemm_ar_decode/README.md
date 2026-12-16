@@ -148,7 +148,9 @@ torchrun --standalone --nproc_per_node=4 benchmark/cco/gemm_ar_decode/bench_gemm
   device before it allocates anything.
 - **The build.** At first use, hipcc builds `ar_quant.hip` into
   `$MORI_JIT_CACHE_DIR/gemm_ar_decode/` (default `~/.mori/jit/`), under a file lock, so the
-  ranks of a node build it once.
+  ranks of a node build it once. The build is keyed on the source, the flags and the HIP and
+  clang versions `hipcc --version` reports, so containers on different ROCm releases can
+  share the cache.
 - **Memory.** The peers' buffers are hipMalloc memory exchanged by IPC handles, as aiter's
   custom all-reduce does. No cco window is used.
   - At M_max=768, N=5120, it allocates about 37 MiB per rank:

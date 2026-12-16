@@ -200,15 +200,21 @@ def _hipcc() -> str:
 
 
 def _load_lib(world_size: int) -> ctypes.CDLL:
-    """Build ``ar_quant.hip`` for ``world_size`` ranks once per source and flags (under a file
-    lock, so the ranks of a node build it once) and load it."""
+    """Build ``ar_quant.hip`` for ``world_size`` ranks once per source, flags and compiler
+    (under a file lock, so the ranks of a node build it once) and load it."""
     if world_size in _LIBS:
         return _LIBS[world_size]
     from mori.jit.cache import get_cache_root
     from mori.jit.core import FileBaton
+    from mori.cco.device.bitcode import _toolchain_id
 
     flags = ["-O3", f"--offload-arch={ARCH}", f"-DNG={world_size}", "-shared", "-fPIC"]
-    key = hashlib.sha256(_SRC.read_bytes() + " ".join(flags).encode()).hexdigest()[:12]
+    hipcc = _hipcc()
+    # The compiler's HIP and clang versions are in the key too: containers on two ROCm
+    # releases often share one JIT cache, and must not load each other's library.
+    key = hashlib.sha256(
+        _SRC.read_bytes() + " ".join(flags).encode() + _toolchain_id(hipcc).encode()
+    ).hexdigest()[:12]
     root = get_cache_root() / "gemm_ar_decode"
     lib = root / f"libarq_{key}.so"
     if not lib.exists():
@@ -220,7 +226,7 @@ def _load_lib(world_size: int) -> ctypes.CDLL:
                 )
                 try:
                     run = subprocess.run(
-                        [_hipcc(), *flags, str(_SRC), "-o", str(tmp)],
+                        [hipcc, *flags, str(_SRC), "-o", str(tmp)],
                         capture_output=True,
                         text=True,
                     )
