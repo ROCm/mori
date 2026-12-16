@@ -1563,13 +1563,10 @@ _EP4_ROWS = {
     128: dict(g1_rev=64, g2_early=(0, 0), g2_pf=2),
     256: dict(g1_rev=64),
 }
-#: EP8's keys not carried to EP4 (measured only at EP8, or no gain at EP4)
-_EP8_ONLY = {(cap, b): {"num_dispatch_cu"} for cap in OVERRIDES for b in OVERRIDES[cap]}
-_EP8_ONLY[512, 128] = {"num_dispatch_cu", "g2_pf"}
 OVERRIDES_EP4 = {
     cap: {
         b: {
-            **{k: v for k, v in o.items() if k not in _EP8_ONLY[cap, b]},
+            **{k: v for k, v in o.items() if k != "num_dispatch_cu"},
             **_EP4_ROWS.get(b, {}),
         }
         for b, o in rows.items()

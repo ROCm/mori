@@ -242,8 +242,8 @@ op.warmup(expert_weights=layers[0])
 - `m_max` is the largest token count one rank passes in one call, rounded up
   to a power of two: the per-rank share of the largest prefill chunk.
 - `warmup()` compiles every variant. For M3 at `m_max` 16384 with
-  `small=512` that is 7 builds and 9 small-path buckets: about 110 s with an
-  empty JIT cache, 50 s with a filled one. Keep `MORI_JIT_CACHE_DIR` (default
+  `small=512` that is 7 builds and 10 small-path buckets (bucket 176 reuses
+  bucket 128's kernel): about 110 s with an empty JIT cache, 50 s with a filled one. Keep `MORI_JIT_CACHE_DIR` (default
   `~/.mori/jit`) on storage that outlives the process.
 
 **In the MoE layer.**

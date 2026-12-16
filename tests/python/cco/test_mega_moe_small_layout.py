@@ -380,6 +380,7 @@ def test_protocol_knobs(cap, layout):
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("cap", [256, 512])
 def test_prod_early_bound(cap, layout):
+    extra = C._extra(cap, layout)
     # prod_early bit 4 gives every token of a launch its own producer CTA: num_dispatch_cu >= the bucket's largest T
     for b in C.buckets(cap, layout):
         kw = C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai", layout=layout)
@@ -395,10 +396,10 @@ def test_prod_early_bound(cap, layout):
     with pytest.raises(ValueError, match="prod_early bit 4"):
         C.check_kwargs(cap, cap, {**kw, "prod_early": 7})
     assert (
-        C.max_tokens(cap, 1) == 2
-        and C.max_tokens(cap, 128) == (151 if cap == 512 else 191)
-        and (cap != 512 or C.max_tokens(cap, 176) == 215)
-        and C.max_tokens(cap, cap) == cap
+        C.max_tokens(cap, 1, layout) == 2
+        and C.max_tokens(cap, 128, layout) == (151 if extra else 191)
+        and (not extra or C.max_tokens(cap, 176, layout) == 215)
+        and C.max_tokens(cap, cap, layout) == cap
     )
 
 

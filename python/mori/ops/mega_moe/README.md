@@ -104,8 +104,8 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
 - Each per-call choice (How it works) is a separate build that compiles at
   its first call. `warmup()` (collective) compiles all of the builds `m_max`
   can reach, at load time. MiniMax M3 at `m_max` 16384 with `small=512` has
-  7 builds and 9 small-path buckets: about 110 s with an empty JIT cache, 50 s
-  with a filled one. After `warmup()`, any token count and any `out=` buffer
+  7 builds and 10 small-path buckets (bucket 176 reuses bucket 128's kernel):
+  about 110 s with an empty JIT cache, 50 s with a filled one. After `warmup()`, any token count and any `out=` buffer
   can be captured in a CUDA graph with no further call.
 - Integrating into a serving framework (`max_tokens` from DP attention, CUDA
   graph padding, the shared expert and routed scaling outside the op): see
@@ -157,7 +157,7 @@ differently in one call.
 
 | T | choice |
 |---|---|
-| any, when `max_tokens` (else `m_max`) <= the small capacity | the small path: the kernel of T's token bucket (1, 4, 8, ..., 256; 512 at capacity 512) |
+| any, when `max_tokens` (else `m_max`) <= the small capacity | the small path: the kernel of T's token bucket (1, 4, 8, ..., 256; 512 at capacity 512; at EP8 capacity 512 also 176, bucket 128's kernel for T 152-215) |
 | <= 2 | GEMM1 tiles 256 columns wide (twice the work units; when `inter <= 4096`), and 64-row tiles with at most 32 valid rows run 32 rows of MFMAs |
 | 4 .. 128 | W1 and W2 loads streamed (`nt`, no L2 allocation) |
 | <= 256 | the prepare publishes each run as one put (no counting sort), and GEMM1 publishes each tile to GEMM2 at once |
