@@ -11,6 +11,7 @@ pytest tests/python/cco/test_gemm_a2a.py tests/python/cco/test_gemm_a2a_op.py
 pytest tests/python/cco/test_gemm_ag.py tests/python/cco/test_gemm_ag_op.py
 pytest tests/python/cco/test_ag_gemm.py tests/python/cco/test_ag_gemm_op.py
 pytest tests/python/cco/test_a2a_gemm.py tests/python/cco/test_a2a_gemm_op.py
+pytest tests/python/cco/test_mega_moe_op.py
 ```
 
 `GemmAllReduceDecodeOp` has one test file, `tests/python/cco/test_gemm_ar_decode.py`:

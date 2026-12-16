@@ -185,6 +185,14 @@ jobs:
           # multiprocess) can't form FULL connections there. Not yet tried on PIT-G17.
           $CT exec -e MORI_CCO_SKIP_GDA_FULL=1 $CONTAINER bash $GITHUB_WORKSPACE/tools/run_cco_tests.sh $GITHUB_WORKSPACE/build 4 2>&1
 
+      - name: Run CCO per-allocation cacheability stress test with CCO_UNCACHED_WINDOW=0
+        if: contains(fromJSON(inputs.groups), 'cco')
+        run: |
+          # Exercise CCO_MEM_UNCACHED as the non-default allocation type.
+          $CT exec -e CCO_UNCACHED_WINDOW=0 $CONTAINER bash -c "\
+            cd $GITHUB_WORKSPACE/build && \
+            timeout -k 10 120 ./tests/cpp/cco/test_mem_alloc_ex_stress 4"
+
       - name: Run CCO SDMA C++ tests (fork mode, 8 ranks)
         if: contains(fromJSON(inputs.groups), 'cco')
         run: |
@@ -342,6 +350,13 @@ jobs:
           $CT exec $CONTAINER bash -c "\
             cd $GITHUB_WORKSPACE && \
             timeout 300 pytest -v tests/python/cco/test_cco_bitcode.py"
+
+      - name: Run CCO alloc_mem cached tests
+        if: contains(fromJSON(inputs.groups), 'cco')
+        run: |
+          $CT exec $CONTAINER bash -c "\
+            cd $GITHUB_WORKSPACE && \
+            timeout 120 pytest -v tests/python/cco/test_alloc_mem_cached.py"
 
       - name: Run CCO Triton bindings, LSA, and SDMA tests
         if: contains(fromJSON(inputs.groups), 'cco')
@@ -711,6 +726,20 @@ jobs:
             timeout 1500 python -m pytest -v \
               $GITHUB_WORKSPACE/tests/python/cco/test_ag_gemm.py \
               $GITHUB_WORKSPACE/tests/python/cco/test_ag_gemm_op.py"
+
+      # After the other 8-rank steps for the same reason: test_mega_moe_op.py
+      # settles and retries around slow-to-return SDMA queues (anvil.cpp).
+
+      - name: Run CCO MegaMoE op against a torch reference (8 ranks)
+        run: |
+          # From /tmp for the packaging reason above. test_mega_moe_op.py runs the
+          # public MegaMoeOp on 8 ranks: several token counts on one instance,
+          # graph replay, back-to-back calls with a late rank and uneven token
+          # counts, and the constructor's refusals with SDMA on and off.
+          $CT exec -e MORI_ENABLE_SDMA=1 -e MORI_SOCKET_IFNAME=lo $CONTAINER bash -c "\
+            cd /tmp && python -c 'import mori.ops.mega_moe as g; print(g.MegaMoeOp)' && \
+            timeout 1500 python -m pytest -v \
+              $GITHUB_WORKSPACE/tests/python/cco/test_mega_moe_op.py"
 
       - *cco-cleanup
 
