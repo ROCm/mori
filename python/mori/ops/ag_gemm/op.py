@@ -277,16 +277,16 @@ class AgGemmOp:
 
     def __call__(
         self,
-        a_fp8: torch.Tensor,
-        b_preshuffled: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
         a_scale: torch.Tensor,
         b_scale: torch.Tensor,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """One all-gather + GEMM; returns ``[world*M, N]`` bf16.
 
-        ``a_fp8`` is this rank's ``[M, K]`` tokens, M from :meth:`padded_m`, the
-        same M on every rank. ``b_preshuffled`` is this rank's ``[N, K]`` weight
+        ``a`` is this rank's ``[M, K]`` tokens, M from :meth:`padded_m`, the
+        same M on every rank. ``b`` is this rank's ``[N, K]`` weight
         shard through :func:`~mori.ops.gemm_ar.preshuffle_b`. ``a_scale`` is
         ``[M]`` (or ``[M, 1]``) and ``b_scale`` ``[N]`` (or ``[1, N]``), fp32.
 
@@ -297,14 +297,14 @@ class AgGemmOp:
         otherwise the result is this op's buffer, overwritten by the next call.
         """
         self._check_open()
-        m = a_fp8.shape[0]
+        m = a.shape[0]
         self._check_m(m)
-        a_scale, b_scale = self._check_operands(a_fp8, b_preshuffled, a_scale, b_scale)
+        a_scale, b_scale = self._check_operands(a, b, a_scale, b_scale)
         plan = self._compiled(m)
         rows, scales = self.local_rows(m)
         # Skipped when the caller quantised into the window already.
-        if a_fp8.data_ptr() != rows.data_ptr():
-            rows.copy_(a_fp8)
+        if a.data_ptr() != rows.data_ptr():
+            rows.copy_(a)
         if a_scale.data_ptr() != scales.data_ptr():
             scales.copy_(a_scale)
         c = self._output(m, out)
@@ -314,7 +314,7 @@ class AgGemmOp:
             phase(self.dev_comm.ptr, self.win.handle, stream=stream)
         plan.gemm(
             plan.rows.view(torch.int8).view(-1),
-            b_preshuffled.contiguous().view(torch.int8).view(-1),
+            b.contiguous().view(torch.int8).view(-1),
             c.view(-1),
             plan.scales,
             b_scale,
@@ -345,12 +345,12 @@ class AgGemmOp:
             )
         return buf[: shape[0] * shape[1]].view(shape)
 
-    def _check_operands(self, a_fp8, b_preshuffled, a_scale, b_scale):
+    def _check_operands(self, a, b, a_scale, b_scale):
         """Reject what the launch would reinterpret as bytes; return flat scales."""
-        m = a_fp8.shape[0]
+        m = a.shape[0]
         for name, t, shape in (
-            ("a_fp8", a_fp8, (m, self.k)),
-            ("b_preshuffled", b_preshuffled, (self.n, self.k)),
+            ("a", a, (m, self.k)),
+            ("b", b, (self.n, self.k)),
         ):
             if t.dim() != 2 or tuple(t.shape) != shape:
                 raise ValueError(f"{name} must be {shape}, got {tuple(t.shape)}")

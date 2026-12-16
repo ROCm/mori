@@ -1198,8 +1198,8 @@ class GemmAllReduceOp:
 
     def __call__(
         self,
-        a_fp8: torch.Tensor,
-        b_preshuffled: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
         a_scale: torch.Tensor | None = None,
         b_scale: torch.Tensor | None = None,
         *,
@@ -1207,8 +1207,8 @@ class GemmAllReduceOp:
     ) -> torch.Tensor:
         """One fused GEMM + all-reduce; returns a view of the window's output.
 
-        ``a_fp8`` is ``[M, K]`` with ``M`` a multiple of ``world_size *
-        block_m`` (see :meth:`padded_m`), ``b_preshuffled`` is ``[N, K]``
+        ``a`` is ``[M, K]`` with ``M`` a multiple of ``world_size *
+        block_m`` (see :meth:`padded_m`), ``b`` is ``[N, K]``
         through :func:`preshuffle_b`.
 
         The scales follow ``quant``:
@@ -1234,7 +1234,7 @@ class GemmAllReduceOp:
             flat.
 
         ``bf16``
-            ``a_fp8`` is BF16 ``[M, K]`` and ``b_preshuffled`` the BF16 weight
+            ``a`` is BF16 ``[M, K]`` and ``b`` the BF16 weight
             as the checkpoint stores it, ``[N, K]`` row major -- *not* through
             :func:`preshuffle_b`. No scales; pass None.
 
@@ -1247,11 +1247,11 @@ class GemmAllReduceOp:
         window, the kernel cache and the padding buffer are all shared, and the
         phases run on the current stream.
         """
-        m = a_fp8.shape[0]
+        m = a.shape[0]
         self._row_plan(m, logical_m)
-        self._check_operands(a_fp8, b_preshuffled, a_scale, b_scale, m)
+        self._check_operands(a, b, a_scale, b_scale, m)
         if self.quant == BF16_QUANT:
-            return self._call_bf16(a_fp8, b_preshuffled, m, logical_m)
+            return self._call_bf16(a, b, m, logical_m)
         if self.quant == "mxfp8_raw":
             a_scale = _flatten_mxfp8_raw_scale(
                 "a_scale", a_scale, m, self.k // MXFP8_BLOCK
@@ -1266,8 +1266,8 @@ class GemmAllReduceOp:
         plan = self._compiled(m, logical_m)
         stream = fx.Stream(torch.cuda.current_stream())
         plan.gemm(
-            a_fp8.contiguous().view(torch.int8).view(-1),
-            b_preshuffled.contiguous().view(torch.int8).view(-1),
+            a.contiguous().view(torch.int8).view(-1),
+            b.contiguous().view(torch.int8).view(-1),
             plan.input.view(-1),
             a_scale,
             b_scale.reshape(-1),
@@ -1304,10 +1304,10 @@ class GemmAllReduceOp:
             phase(self.dev_comm.ptr, self.win.handle, stream=stream)
         return plan.output
 
-    def _check_operands(self, a_fp8, b_preshuffled, a_scale, b_scale, m: int) -> None:
+    def _check_operands(self, a, b, a_scale, b_scale, m: int) -> None:
         """Reject what the launch boundary would otherwise reinterpret as bytes.
 
-        ``a_fp8``/``b_preshuffled`` go in as ``int8``, so a bf16 tensor of the
+        ``a``/``b`` go in as ``int8``, so a bf16 tensor of the
         right shape reaches the kernel and comes back finite and wrong. These
         are all metadata checks -- no device work, nothing that shows in a
         profile.
@@ -1318,8 +1318,8 @@ class GemmAllReduceOp:
             # Reinterpreted as int16 at the launch, so anything but bf16 of the
             # right shape would run and return finite nonsense.
             for name, t, shape in (
-                ("a", a_fp8, (m, self.k)),
-                ("b", b_preshuffled, (self.n, self.k)),
+                ("a", a, (m, self.k)),
+                ("b", b, (self.n, self.k)),
             ):
                 if t.dim() != 2 or tuple(t.shape) != shape:
                     raise ValueError(f"{name} must be {shape}, got {tuple(t.shape)}")
@@ -1334,8 +1334,8 @@ class GemmAllReduceOp:
             return
         kb = self.k // SCALE_BLOCK_K
         for name, t, shape in (
-            ("a_fp8", a_fp8, (m, self.k)),
-            ("b_preshuffled", b_preshuffled, (self.n, self.k)),
+            ("a", a, (m, self.k)),
+            ("b", b, (self.n, self.k)),
         ):
             if t.dim() != 2 or tuple(t.shape) != shape:
                 raise ValueError(f"{name} must be {shape}, got {tuple(t.shape)}")
@@ -1468,8 +1468,8 @@ class GemmReduceScatterOp(GemmAllReduceOp):
 
     def __call__(
         self,
-        a_fp8: torch.Tensor,
-        b_preshuffled: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
         a_scale: torch.Tensor | None = None,
         b_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -1485,7 +1485,7 @@ class GemmReduceScatterOp(GemmAllReduceOp):
         padding decides where the bands split -- a caller whose own split is over
         the unpadded token count has to pad to this granule before it shards.
         """
-        return super().__call__(a_fp8, b_preshuffled, a_scale, b_scale)
+        return super().__call__(a, b, a_scale, b_scale)
 
     def _row_plan(self, m: int, logical_m: int | None = None) -> _RowPlan:
         # The inherited message points at ``logical_m``, which this op's
