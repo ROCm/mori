@@ -30,8 +30,8 @@ slot, so its K loop points A (and B's K columns) at each segment in turn.
 |---|---|
 | Source | `src/cco/device/cco_fusion_hooks.hpp`, the `cco_fusion_*` functions (SDMA builds, `BUILD_CCO_SDMA=ON`), which `cco_device_wrapper.cpp` includes |
 | Registry | `mori.cco.device.ops.CCO_DEVICE_FUNCTIONS`, family `sdma_fusion`: each hook's parameters (names and types), defaults and purity; `FUSION_ABI_VERSION` |
-| FlyDSL | `from mori.cco.device.flydsl import _bindings as raw_cco`; `raw_cco.cco_fusion_ar_tile_done(dc=..., win=..., ...)` |
-| Triton | `from mori.ir.triton import cco`; `cco.fusion_ar_tile_done(dc=..., win=..., ...)`, launched with `extern_libs=cco.get_extern_libs()` |
+| FlyDSL | `from mori.cco.device.flydsl import _bindings as raw_cco`; `raw_cco.cco_fusion_gemm_ar_tile_done(dc=..., win=..., ...)` |
+| Triton | `from mori.ir.triton import cco`; `cco.fusion_gemm_ar_tile_done(dc=..., win=..., ...)`, launched with `extern_libs=cco.get_extern_libs()` |
 | Host helpers | `mori.cco.device.fusion`: `Segment`, `chunk_plan_args`, `PRODUCER_FENCES`, `COUNTER_ORDERS`, `compile_hooks` |
 | Signatures | `mori.cco.device.fusion_abi`: the keyword binding, the C++ signatures, the ABI check |
 
@@ -91,7 +91,7 @@ existing calls stay valid.
      (`s_waitcnt vmcnt(0)` and a barrier, with a memory clobber, so the
      caller's compiler cannot sink a store past it), elects the threads that
      count or post, and ends with a barrier.
-   - The exception is `cco_fusion_a2ag_wait_band`, which is **wave-level**:
+   - The exception is `cco_fusion_a2a_gemm_wait_band`, which is **wave-level**:
      every wave calls it before its first load of a remote K segment, and it
      has no barrier inside.
 
@@ -101,34 +101,34 @@ a fence inside the inlined code, which LLVM does not move loads across. The
 test of a new consumer is its negative control: drop the gate, and the
 validation must fail.
 
-A gate inside the K loop is another matter. `cco_fusion_a2ag_wait_band` guards
+A gate inside the K loop is another matter. `cco_fusion_a2a_gemm_wait_band` guards
 one K segment's loads, and Triton's software pipeliner issues a later
 iteration's loads before that iteration's body runs, ahead of its gate. A
-Triton consumer gates per tile (`a2ag_wait_tile`), before the mainloop.
+Triton consumer gates per tile (`a2a_gemm_wait_tile`), before the mainloop.
 
 ## The hooks per operator
 
 | Operator | Walk | Before the mainloop | After the C stores |
 |---|---|---|---|
-| GEMM + all-reduce / reduce-scatter (`gemm_ar`) | `ar_tile_m` / `_n` | | `ar_tile_done` |
-| GEMM + all-gather (`gemm_ag`) | `rowmajor_tile_m` / `_n` | `credit_begin` | `ag_tile_done` |
-| GEMM + all-to-all (`gemm_a2a`) | `a2a_tile_m` / `_n`, or `sched_code` (a host-built order) | `credit_begin` | `a2a_tile_done` |
-| all-gather + GEMM (`ag_gemm`) | `agg_tile_m` / `_n` | `agg_epoch`, `agg_post` (block 0 posts), then `agg_wait_tile` | |
-| all-to-all + GEMM (`a2a_gemm`) | `a2ag_tile_m` / `_n` | `a2ag_post`, then `a2ag_wait_tile` (per tile) or `a2ag_wait_band` (per K segment, wave-level) | `a2ag_drain` |
+| GEMM + all-reduce / reduce-scatter (`gemm_ar`) | `gemm_ar_tile_m` / `_n` | | `gemm_ar_tile_done` |
+| GEMM + all-gather (`gemm_ag`) | `rowmajor_tile_m` / `_n` | `credit_begin` | `gemm_ag_tile_done` |
+| GEMM + all-to-all (`gemm_a2a`) | `gemm_a2a_tile_m` / `_n`, or `sched_code` (a host-built order) | `credit_begin` | `gemm_a2a_tile_done` |
+| all-gather + GEMM (`ag_gemm`) | `ag_gemm_tile_m` / `_n` | `ag_gemm_epoch`, `ag_gemm_post` (block 0 posts), then `ag_gemm_wait_tile` | |
+| all-to-all + GEMM (`a2a_gemm`) | `a2a_gemm_tile_m` / `_n` | `a2a_gemm_post`, then `a2a_gemm_wait_tile` (per tile) or `a2a_gemm_wait_band` (per K segment, wave-level) | `a2a_gemm_drain` |
 
 All names carry the `cco_fusion_` prefix. One hook per role and operator,
 whose arguments cover the operator's options:
 
-- `ar_tile_done`: chunks with a short last one (`chunk_bands`), relaxed rows
+- `gemm_ar_tile_done`: chunks with a short last one (`chunk_bands`), relaxed rows
   (a slice that is not whole row tiles: a tile holding rows of two
   destinations counts on both), pipe groups (`pipe_groups`), the counter's
   ordering (`atomic_order`, as `COUNTER_ORDERS`) and the compact receive
   layout.
-- `ag_tile_done`: the producer fence (`fence`, as `PRODUCER_FENCES`) and
+- `gemm_ag_tile_done`: the producer fence (`fence`, as `PRODUCER_FENCES`) and
   `post="lanes"` or `"serial"`.
-- `a2a_tile_done`: an even or uneven chunk plan (`chunk_plan_args`), either
+- `gemm_a2a_tile_done`: an even or uneven chunk plan (`chunk_plan_args`), either
   counter ordering (`ctr_order`), and the timeline stamps.
-- `agg_wait_tile`: keyed by the row tile, so it serves the hook's walk and a
+- `ag_gemm_wait_tile`: keyed by the row tile, so it serves the hook's walk and a
   GEMM's own order alike.
 
 ## The payload
@@ -146,7 +146,7 @@ data = Segment(src=in_off, src_peer=slice_bytes, dst=recv_off,
                chunk=chunk_bytes, width=chunk_bytes)
 scales = Segment(src=scale_off, src_peer=scale_slice, dst=recv_scale_off,
                  chunk=scale_chunk, width=scale_chunk)
-raw_cco.cco_fusion_ar_tile_done(..., seg0=data, seg1=scales)  # FlyDSL
+raw_cco.cco_fusion_gemm_ar_tile_done(..., seg0=data, seg1=scales)  # FlyDSL
 ```
 
 A Triton kernel passes the fourteen scalars instead: `s0_src`, `s0_src_peer`,
@@ -164,12 +164,12 @@ A Triton GEMM attaches to the all-reduce in three calls:
 
 ```python
 pid = tl.program_id(0)
-pid_m = cco.fusion_ar_tile_m(linear=pid, n_blocks=num_pid_n, ws=WS, rank=RANK,
-                             m_tiles_per_peer=M_TILES_PER_PEER)   # the walk
-pid_n = cco.fusion_ar_tile_n(linear=pid, n_blocks=num_pid_n)
+pid_m = cco.fusion_gemm_ar_tile_m(linear=pid, n_blocks=num_pid_n, ws=WS, rank=RANK,
+                                  m_tiles_per_peer=M_TILES_PER_PEER)   # the walk
+pid_n = cco.fusion_gemm_ar_tile_n(linear=pid, n_blocks=num_pid_n)
 # ... the GEMM's own mainloop over (pid_m, pid_n) ...
 tl.store(c_ptrs, c)                       # C: this rank's input region of the window
-cco.fusion_ar_tile_done(
+cco.fusion_gemm_ar_tile_done(
     dc=dev_comm, win=win, block_m=pid_m, rank=RANK,
     m=WS * SLICE_ROWS, slice_rows=SLICE_ROWS, block_rows=BLOCK_SIZE_M,  # the rows
     n_blocks=num_pid_n, m_tiles_per_chunk=M_TILES_PER_CHUNK, chunks=CHUNKS,
@@ -215,12 +215,12 @@ from mori.cco.device.fusion import compile_hooks
 hooks = compile_hooks("cand/cco_fusion_hooks.hpp")  # a copy, changed
 
 # FlyDSL: hooks.flydsl in place of raw_cco
-hooks.flydsl.cco_fusion_ar_tile_done(dc=dev_comm, win=win, ...)
+hooks.flydsl.cco_fusion_gemm_ar_tile_done(dc=dev_comm, win=win, ...)
 
 # Triton: the kernel reads the module as a global; the launch links both bitcodes
 H = hooks.triton
 ...
-H.fusion_ar_tile_done(dc=dev_comm, win=win, ...)    # in the @triton.jit kernel
+H.fusion_gemm_ar_tile_done(dc=dev_comm, win=win, ...)    # in the @triton.jit kernel
 kernel[grid](..., extern_libs=hooks.extern_libs())
 ```
 
@@ -230,7 +230,7 @@ kernel[grid](..., extern_libs=hooks.extern_libs())
   registry's. Any other hook is impure, and a new hook has no defaults.
 - A compiler may hoist, merge or drop a call to a pure hook (Triton does). A
   hook whose body gains a side effect under the same signature needs
-  `compile_hooks(..., pure={"a2a_tile_m": False})`.
+  `compile_hooks(..., pure={"gemm_a2a_tile_m": False})`.
 - Only the hooks are renamed. The copy may add helpers that are `static`,
   inline or in an anonymous namespace, but no other function with external
   linkage: its name would collide with the installed bitcode's, and the build

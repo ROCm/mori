@@ -35,7 +35,7 @@ The C++ wrapper monomorphizes CCO template axes into symbol names.  For example,
 The fusion hooks (``fusion_*``) take keyword arguments only, named as the C++
 parameters in snake_case (:mod:`mori.cco.device.fusion_abi`)::
 
-    cco.fusion_ar_tile_n(linear=pid, n_blocks=num_pid_n)
+    cco.fusion_gemm_ar_tile_n(linear=pid, n_blocks=num_pid_n)
 """
 
 import types

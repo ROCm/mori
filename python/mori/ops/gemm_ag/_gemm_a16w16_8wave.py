@@ -158,7 +158,7 @@ def compile_bf16_gemm_ag(
         raise ValueError(f"invalid producer fence: {fence!r}")
     # The fused path's protocol -- the credit, the row-major walk (an XCD swizzle
     # keeps its own) and the epilogue tail -- is the cco device bitcode's
-    # (cco_fusion_credit_begin, _rowmajor_tile_*, _ag_tile_done), the
+    # (cco_fusion_credit_begin, _rowmajor_tile_*, _gemm_ag_tile_done), the
     # same protocol as kernels_fused.py's.
     if fuse and post == "lanes" and chunks > 1 and sdma_queues < chunks:
         raise ValueError(
@@ -494,7 +494,7 @@ def compile_bf16_gemm_ag(
             epoch_arg = fx.Int32(0)
             if const_expr(credit):
                 epoch_arg = call_e
-            raw_cco.cco_fusion_ag_tile_done(
+            raw_cco.cco_fusion_gemm_ag_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=block_m,

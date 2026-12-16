@@ -312,7 +312,7 @@ _add(
 # collective op's protocol, which a GEMM in any kernel language attaches to.
 # *_tile_m / *_tile_n are tile walks (pure); the tails, posters and gates are
 # block-cooperative (every thread calls them, the tails after the C stores, the
-# gates before the first A load), except the wave-level a2ag_wait_band. A
+# gates before the first A load), except the wave-level a2a_gemm_wait_band. A
 # payload is up to two segments of seven uint64 each (SEGMENT_FIELDS below;
 # mori.cco.device.fusion.Segment). See src/cco/device/cco_fusion_hooks.hpp for
 # each contract.
@@ -355,14 +355,14 @@ _SEG_DEFAULTS = {
 for _name, _sig, _pure, _defaults in (
     # GEMM + all-reduce / reduce-scatter (gemm_ar).
     (
-        "ar_tile_m",
+        "gemm_ar_tile_m",
         "linear:i32 n_blocks:i32 ws:i32 rank:i32 m_tiles_per_peer:i32",
         True,
         {},
     ),
-    ("ar_tile_n", "linear:i32 n_blocks:i32", True, {}),
+    ("gemm_ar_tile_n", "linear:i32 n_blocks:i32", True, {}),
     (
-        "ar_tile_done",
+        "gemm_ar_tile_done",
         "dc:u64 win:u64 block_m:i32 rank:i32 m:i32 slice_rows:i32 block_rows:i32"
         " n_blocks:i32 m_tiles_per_chunk:i32 chunks:i32 counter_off:u64"
         " lock_off:u64 queues:i32 emit_put:i32 ctr_order:i32"
@@ -388,7 +388,7 @@ for _name, _sig, _pure, _defaults in (
         {},
     ),
     (
-        "ag_tile_done",
+        "gemm_ag_tile_done",
         "dc:u64 win:u64 block_m:i32 rank:i32 ws:i32 m_tiles_per_chunk:i32"
         " tiles_per_chunk:i32 chunk_bytes:u64 recv_off:u64 counter_off:u64"
         " credit_off:u64 queues:i32 epoch:i32 credit:i32 emit_put:i32 fence:i32"
@@ -398,11 +398,11 @@ for _name, _sig, _pure, _defaults in (
     ),
     # GEMM + all-to-all (gemm_a2a): the rotated walk or a host-built order, and
     # the tail over a chunk plan (four words of u16 sizes; chunk_plan_args).
-    ("a2a_tile_m", "linear:i32 nbp:i32 ws:i32 rank:i32 stripe:i32", True, {}),
-    ("a2a_tile_n", "linear:i32 nbp:i32 ws:i32 rank:i32 stripe:i32", True, {}),
+    ("gemm_a2a_tile_m", "linear:i32 nbp:i32 ws:i32 rank:i32 stripe:i32", True, {}),
+    ("gemm_a2a_tile_n", "linear:i32 nbp:i32 ws:i32 rank:i32 stripe:i32", True, {}),
     ("sched_code", "win:u64 rank:i32 sched_off:u64 linear:i32", False, {}),
     (
-        "a2a_tile_done",
+        "gemm_a2a_tile_done",
         "dc:u64 win:u64 block_m:i32 block_n:i32 rank:i32 nbp:i32 chunks:i32"
         " plan0:u64 plan1:u64 plan2:u64 plan3:u64 row_tile_bytes:u64"
         " recv_off:u64 staging_off:u64 cap_slab_bytes:u64 counter_off:u64"
@@ -413,23 +413,23 @@ for _name, _sig, _pure, _defaults in (
         {"stamp_off": 0, "stamp_grid": 0, "stamp_chunk0": 0},
     ),
     # All-gather + GEMM (ag_gemm).
-    ("agg_epoch", "win:u64 rank:i32 epoch_off:u64", False, {}),
+    ("ag_gemm_epoch", "win:u64 rank:i32 epoch_off:u64", False, {}),
     (
-        "agg_post",
+        "ag_gemm_post",
         "dc:u64 win:u64 rank:i32 ws:i32 epoch:i32 chunks:i32 flag_off:u64"
         " max_chunks:i32 queues:i32 " + _seg(0) + " " + _seg(1),
         False,
         dict(_SEG_DEFAULTS),
     ),
     (
-        "agg_tile_m",
+        "ag_gemm_tile_m",
         "t:i32 local_tiles:i32 nb:i32 mtpc:i32 ws:i32 rank:i32 mt_local:i32",
         True,
         {},
     ),
-    ("agg_tile_n", "t:i32 local_tiles:i32 nb:i32", True, {}),
+    ("ag_gemm_tile_n", "t:i32 local_tiles:i32 nb:i32", True, {}),
     (
-        "agg_wait_tile",
+        "ag_gemm_wait_tile",
         "win:u64 rank:i32 epoch:i32 block_m:i32 mt_local:i32 mtpc:i32"
         " flag_off:u64 max_chunks:i32",
         False,
@@ -437,7 +437,7 @@ for _name, _sig, _pure, _defaults in (
     ),
     # All-to-all + GEMM (a2a_gemm).
     (
-        "a2ag_post",
+        "a2a_gemm_post",
         "dc:u64 win:u64 rank:i32 ws:i32 chunks:i32 queues:i32 "
         + _seg(0)
         + " "
@@ -445,23 +445,23 @@ for _name, _sig, _pure, _defaults in (
         False,
         dict(_SEG_DEFAULTS),
     ),
-    ("a2ag_tile_m", "t:i32 tiles:i32 nb:i32", True, {}),
-    ("a2ag_tile_n", "t:i32 tiles:i32 nb:i32", True, {}),
+    ("a2a_gemm_tile_m", "t:i32 tiles:i32 nb:i32", True, {}),
+    ("a2a_gemm_tile_n", "t:i32 tiles:i32 nb:i32", True, {}),
     (
-        "a2ag_wait_band",
+        "a2a_gemm_wait_band",
         "dc:u64 win:u64 rank:i32 src:i32 chunk:i32 qid:i32 sig_base_off:u64"
         " acquire:i32",
         False,
         {},
     ),
     (
-        "a2ag_wait_tile",
+        "a2a_gemm_wait_tile",
         "dc:u64 win:u64 rank:i32 ws:i32 chunk:i32 qid:i32 sig_base_off:u64"
         " acquire:i32",
         False,
         {},
     ),
-    ("a2ag_drain", "dc:u64 rank:i32 ws:i32 queues:i32", False, {}),
+    ("a2a_gemm_drain", "dc:u64 rank:i32 ws:i32 queues:i32", False, {}),
 ):
     _params = [p.split(":") for p in _sig.split()]
     _add(

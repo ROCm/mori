@@ -365,10 +365,10 @@ def compile_fused_gemm_a2a(
     stamp_grid = cfg.m_tiles * cfg.n_blocks
     stamp_chunk0 = chunk_slot(stamp_grid)
     # The fused path's protocol is the cco device bitcode's: the rotated walk
-    # (cco_fusion_a2a_tile_m / _n) or the host-built order (_sched_code), the
+    # (cco_fusion_gemm_a2a_tile_m / _n) or the host-built order (_sched_code), the
     # credit (_credit_begin), and the tail over the chunk plan, even or uneven,
     # with either counter ordering and the timeline's stamps
-    # (_a2a_tile_done). The tail is keyed by the tile, so an unrotated walk
+    # (_gemm_a2a_tile_done). The tail is keyed by the tile, so an unrotated walk
     # is this file's own. A plan holds MAX_PLAN_CHUNKS chunks, as the counter
     # region does.
     if fuse and len(cfg.chunk_tiles) > MAX_PLAN_CHUNKS:
@@ -464,7 +464,7 @@ def compile_fused_gemm_a2a(
             block_m, block_n = split_row_major_2d(code, n_blocks)
         elif const_expr(fuse and rotated):
             block_m = fx.Int32(
-                raw_cco.cco_fusion_a2a_tile_m(
+                raw_cco.cco_fusion_gemm_a2a_tile_m(
                     linear=fx.block_idx.x,
                     nbp=n_blocks_per_peer,
                     ws=ws,
@@ -473,7 +473,7 @@ def compile_fused_gemm_a2a(
                 )
             )
             block_n = fx.Int32(
-                raw_cco.cco_fusion_a2a_tile_n(
+                raw_cco.cco_fusion_gemm_a2a_tile_n(
                     linear=fx.block_idx.x,
                     nbp=n_blocks_per_peer,
                     ws=ws,
@@ -887,7 +887,7 @@ def compile_fused_gemm_a2a(
 
         if const_expr(fuse):
             # The tail from the bitcode: block-cooperative, after the C stores.
-            raw_cco.cco_fusion_a2a_tile_done(
+            raw_cco.cco_fusion_gemm_a2a_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=block_m,

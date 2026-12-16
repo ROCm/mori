@@ -267,7 +267,7 @@ def compile_fused_gemm_ag(
         raise ValueError(f"post must be lanes or serial, got {post!r}")
     # The fused path's protocol -- the credit, the row-major walk and the
     # epilogue tail with its producer fence and post -- is the cco device
-    # bitcode's (cco_fusion_credit_begin, _rowmajor_tile_*, _ag_tile_done),
+    # bitcode's (cco_fusion_credit_begin, _rowmajor_tile_*, _gemm_ag_tile_done),
     # written once for every kernel language. The tail is keyed by the tile, so
     # an XCD swizzle keeps this file's walk.
     if post == "lanes" and chunks > 1 and sdma_queues < chunks:
@@ -728,7 +728,7 @@ def compile_fused_gemm_ag(
             epoch_arg = fx.Int32(0)
             if const_expr(credit):
                 epoch_arg = call_e
-            raw_cco.cco_fusion_ag_tile_done(
+            raw_cco.cco_fusion_gemm_ag_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=block_m,

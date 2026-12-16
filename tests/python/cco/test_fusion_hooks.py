@@ -49,8 +49,8 @@ from mori.cco.device.ops import FUSION_ABI_VERSION
 # ---- mirrors of the pure hooks (cco_fusion_hooks.hpp) ----
 
 
-def ar_tile(linear, nb, ws, rank, mtpp):
-    """cco_fusion_ar_tile_m / _n: destination-rotated, chunk-major."""
+def gemm_ar_tile(linear, nb, ws, rank, mtpp):
+    """cco_fusion_gemm_ar_tile_m / _n: destination-rotated, chunk-major."""
     rest = linear // nb
     return ((rest % ws + rank) % ws) * mtpp + rest // ws, linear % nb
 
@@ -59,8 +59,8 @@ def rowmajor_tile(linear, nb):
     return linear // nb, linear % nb
 
 
-def a2a_tile(linear, nbp, ws, rank, stripe):
-    """cco_fusion_a2a_tile_m / _n: stripe, destination (rotated), shard, row."""
+def gemm_a2a_tile(linear, nbp, ws, rank, stripe):
+    """cco_fusion_gemm_a2a_tile_m / _n: stripe, destination (rotated), shard, row."""
     s = min(stripe, nbp)
     rest = linear // s
     m = linear // s // ws // (nbp // s)
@@ -68,8 +68,8 @@ def a2a_tile(linear, nbp, ws, rank, stripe):
     return m, n
 
 
-def agg_tile(t, local_tiles, nb, mtpc, ws, rank, mt_local):
-    """cco_fusion_agg_tile_m / _n: own rows first, then (chunk, source)."""
+def ag_gemm_tile(t, local_tiles, nb, mtpc, ws, rank, mt_local):
+    """cco_fusion_ag_gemm_tile_m / _n: own rows first, then (chunk, source)."""
     if t < local_tiles:
         return rank * mt_local + t // nb, t % nb
     rest = (t - local_tiles) // nb
@@ -79,7 +79,7 @@ def agg_tile(t, local_tiles, nb, mtpc, ws, rank, mt_local):
     return m, (t - local_tiles) % nb
 
 
-def agg_walk_band(t, local_tiles, nb, mtpc, ws, rank):
+def ag_gemm_walk_band(t, local_tiles, nb, mtpc, ws, rank):
     """(src, chunk) of the band the agg walk visits at position t, in arrival
     order, or None for an own tile."""
     if t < local_tiles:
@@ -88,20 +88,20 @@ def agg_walk_band(t, local_tiles, nb, mtpc, ws, rank):
     return (rank + 1 + k % (ws - 1)) % ws, k // (ws - 1)
 
 
-def agg_wait_tile_band(block_m, rank, mt_local, mtpc):
-    """(src, chunk) cco_fusion_agg_wait_tile waits on, or None for an own tile."""
+def ag_gemm_wait_tile_band(block_m, rank, mt_local, mtpc):
+    """(src, chunk) cco_fusion_ag_gemm_wait_tile waits on, or None for an own tile."""
     src = block_m // mt_local
     return None if src == rank else (src, (block_m % mt_local) // mtpc)
 
 
-def a2ag_tile(t, tiles, nb):
-    """cco_fusion_a2ag_tile_m / _n: row-major, block 0 on the last tile."""
+def a2a_gemm_tile(t, tiles, nb):
+    """cco_fusion_a2a_gemm_tile_m / _n: row-major, block 0 on the last tile."""
     u = (t + tiles - 1) % tiles
     return u // nb, u % nb
 
 
 def plan_chunk(block_m, sizes):
-    """cco_fusion_a2a_tile_done's chunk plan lookup: (chunk, rows, first row)."""
+    """cco_fusion_gemm_a2a_tile_done's chunk plan lookup: (chunk, rows, first row)."""
     chunk, rows, start, nxt = 0, sizes[0], 0, sizes[0]
     for i in range(1, len(sizes)):
         if block_m >= nxt:
@@ -110,8 +110,8 @@ def plan_chunk(block_m, sizes):
     return chunk, rows, start
 
 
-def ar_targets(block_m, m, slice_rows, block_rows, nb, mtpc, fold=True):
-    """cco_fusion_ar_tile_done: the (dest, chunk, expected, rows) a tile counts
+def gemm_ar_targets(block_m, m, slice_rows, block_rows, nb, mtpc, fold=True):
+    """cco_fusion_gemm_ar_tile_done: the (dest, chunk, expected, rows) a tile counts
     on. With whole-tile slices the hook folds both loops to one pass (fold);
     fold=False is the general loop, for checking that the fold is exact."""
     whole = fold and slice_rows % block_rows == 0
@@ -145,7 +145,7 @@ def _is_permutation(cells, rows, cols):
 @pytest.mark.parametrize("ws,mtpp,nb", [(8, 1, 28), (8, 4, 28), (4, 8, 20), (2, 3, 5)])
 def test_ar_walk_visits_every_tile_rotated_and_chunk_major(ws, mtpp, nb):
     for rank in range(ws):
-        cells = [ar_tile(i, nb, ws, rank, mtpp) for i in range(ws * mtpp * nb)]
+        cells = [gemm_ar_tile(i, nb, ws, rank, mtpp) for i in range(ws * mtpp * nb)]
         assert _is_permutation(cells, ws * mtpp, nb)
         # The first ws * nb tiles hold every destination's first row band,
         # starting at this rank's own index and rotating from there.
@@ -160,7 +160,7 @@ def test_ar_walk_visits_every_tile_rotated_and_chunk_major(ws, mtpp, nb):
 @pytest.mark.parametrize("ws,nbp,stripe,mt", [(8, 9, 1, 4), (8, 9, 3, 2), (4, 6, 6, 3)])
 def test_a2a_walk_visits_every_tile_rotated(ws, nbp, stripe, mt):
     for rank in range(ws):
-        cells = [a2a_tile(i, nbp, ws, rank, stripe) for i in range(mt * ws * nbp)]
+        cells = [gemm_a2a_tile(i, nbp, ws, rank, stripe) for i in range(mt * ws * nbp)]
         assert _is_permutation(cells, mt, ws * nbp)
         assert cells[0][1] // nbp == rank
         assert [m for m, _ in cells] == sorted(m for m, _ in cells)
@@ -174,17 +174,19 @@ def test_agg_walk_own_rows_first_and_gates_agree(ws, mt_local, chunks, nb):
     local = mt_local * nb
     for rank in range(ws):
         tiles = ws * mt_local * nb
-        cells = [agg_tile(t, local, nb, mtpc, ws, rank, mt_local) for t in range(tiles)]
+        cells = [
+            ag_gemm_tile(t, local, nb, mtpc, ws, rank, mt_local) for t in range(tiles)
+        ]
         assert _is_permutation(cells, ws * mt_local, nb)
         assert all(m // mt_local == rank for m, _ in cells[:local])
         # The tile-keyed gate waits on the band the walk visits each tile for.
         for t, (m, _) in enumerate(cells):
-            assert agg_walk_band(t, local, nb, mtpc, ws, rank) == agg_wait_tile_band(
-                m, rank, mt_local, mtpc
-            )
+            assert ag_gemm_walk_band(
+                t, local, nb, mtpc, ws, rank
+            ) == ag_gemm_wait_tile_band(m, rank, mt_local, mtpc)
         # Remote tiles come in band (arrival) order: chunk-major, then source.
         order = [
-            agg_walk_band(t, local, nb, mtpc, ws, rank) for t in range(local, tiles)
+            ag_gemm_walk_band(t, local, nb, mtpc, ws, rank) for t in range(local, tiles)
         ]
         keys = [(c, (s - rank - 1) % ws) for s, c in order]
         assert keys == sorted(keys)
@@ -192,7 +194,7 @@ def test_agg_walk_own_rows_first_and_gates_agree(ws, mt_local, chunks, nb):
 
 @pytest.mark.parametrize("tiles,nb", [(64, 8), (7, 7), (30, 5)])
 def test_a2ag_walk_gives_block0_the_last_tile(tiles, nb):
-    cells = [a2ag_tile(t, tiles, nb) for t in range(tiles)]
+    cells = [a2a_gemm_tile(t, tiles, nb) for t in range(tiles)]
     assert _is_permutation(cells, tiles // nb, nb)
     assert cells[0] == ((tiles - 1) // nb, (tiles - 1) % nb)
 
@@ -218,11 +220,13 @@ def test_ar_whole_slices_count_once_with_short_chunks(mtpp, mtpc, nb):
     m = ws * slice_rows
     counts, targets = {}, {}
     for i in range(ws * mtpp * nb):
-        block_m, _ = ar_tile(i, nb, ws, rank, mtpp)
-        hits = ar_targets(block_m, m, slice_rows, block_rows, nb, mtpc)
+        block_m, _ = gemm_ar_tile(i, nb, ws, rank, mtpp)
+        hits = gemm_ar_targets(block_m, m, slice_rows, block_rows, nb, mtpc)
         # Whole-tile slices: one (dest, chunk) per tile, the folded pass is the
         # general loop's, and it is the tile's own (dest, chunk) ...
-        assert hits == ar_targets(block_m, m, slice_rows, block_rows, nb, mtpc, False)
+        assert hits == gemm_ar_targets(
+            block_m, m, slice_rows, block_rows, nb, mtpc, False
+        )
         ((dest, chunk, expected, rows),) = hits
         assert (dest, chunk) == (block_m // mtpp, (block_m % mtpp) // mtpc)
         # ... and the target is the live row tiles of a possibly short chunk.
@@ -242,7 +246,7 @@ def test_ar_relaxed_rows_counters_meet_their_targets(m, ws, block_rows, mtpc):
     nb = 3
     seen, rows_moved = {}, {}
     for block_m in range(-(-m // block_rows)):
-        for dest, chunk, expected, rows in ar_targets(
+        for dest, chunk, expected, rows in gemm_ar_targets(
             block_m, m, slice_rows, block_rows, nb, mtpc
         ):
             got = seen.setdefault((dest, chunk), [expected, 0])
@@ -305,7 +309,7 @@ def test_segment_args_and_validation():
 # fails test_abi_version_covers_the_signatures until the version is bumped (here,
 # in ops.py's FUSION_ABI_VERSION and in the C++'s CCO_FUSION_ABI_VERSION) and the
 # new fingerprint is recorded under it.
-ABI_FINGERPRINTS = {1: "a7c5dee167b451af"}
+ABI_FINGERPRINTS = {1: "2f46f3f51c21ea71"}
 
 
 def _hooks_source():
@@ -331,7 +335,7 @@ def test_abi_version_covers_the_signatures():
 
 
 def test_keywords_bind_in_order_with_defaults_and_composites():
-    spec = fusion_abi.HOOKS["ar_tile_done"]
+    spec = fusion_abi.HOOKS["gemm_ar_tile_done"]
     required = {
         p: i
         for i, p in enumerate(spec.params)
@@ -349,7 +353,7 @@ def test_keywords_bind_in_order_with_defaults_and_composites():
     assert fusion_abi.bind(spec, {**required, **scalars}) == got
     assert got[spec.params.index("s1_src") :] == fusion.NO_SEGMENT.args()
     # plan= packs a chunk plan.
-    a2a = fusion_abi.HOOKS["a2a_tile_done"]
+    a2a = fusion_abi.HOOKS["gemm_a2a_tile_done"]
     kw = {p: 0 for p in a2a.params if p not in a2a.defaults}
     del kw["plan0"], kw["plan1"], kw["plan2"], kw["plan3"]
     bound = fusion_abi.bind(a2a, {**kw, "plan": (3, 4, 5)})
@@ -365,7 +369,7 @@ def test_keywords_refuse_mistakes():
         fusion_abi.bind(spec, {**ok, "creditoff": 4})
     with pytest.raises(TypeError, match="missing keyword argument.*flag_off"):
         fusion_abi.bind(spec, {k: v for k, v in ok.items() if k != "flag_off"})
-    post = fusion_abi.HOOKS["a2ag_post"]
+    post = fusion_abi.HOOKS["a2a_gemm_post"]
     seg = fusion.Segment(src=1, dst=2, width=3)
     with pytest.raises(TypeError, match="not both"):
         fusion_abi.bind(post, {"seg0": seg, "s0_src": 1})
@@ -377,25 +381,29 @@ def test_keywords_refuse_mistakes():
 
 def test_parse_a_changed_source():
     text = _hooks_source().read_text()
-    old = "CCO_DEV int cco_fusion_ar_tile_n(int linear, int nBlocks) {"
+    old = "CCO_DEV int cco_fusion_gemm_ar_tile_n(int linear, int nBlocks) {"
     assert old in text
     changed = text.replace(
-        old, "CCO_DEV int cco_fusion_ar_tile_n(int linear, int nBlocks, int skewBy) {"
+        old,
+        "CCO_DEV int cco_fusion_gemm_ar_tile_n(int linear, int nBlocks, int skewBy) {",
     )
-    changed += "\nCCO_DEV int cco_fusion_ar_probe(uint64_t win, CCO_FUSION_SEG_PARAMS(0)) {\n  return 0;\n}\n"
+    changed += "\nCCO_DEV int cco_fusion_gemm_ar_probe(uint64_t win, CCO_FUSION_SEG_PARAMS(0)) {\n  return 0;\n}\n"
     version, hooks = fusion_abi.parse_hooks(changed)
     assert version == FUSION_ABI_VERSION
-    assert hooks["ar_tile_n"].params == ("linear", "n_blocks", "skew_by")
+    assert hooks["gemm_ar_tile_n"].params == ("linear", "n_blocks", "skew_by")
     # A hook keeps the registry's purity only with the registry's signature.
-    assert not hooks["ar_tile_n"].pure
-    assert hooks["ar_tile_m"].pure
-    probe = hooks["ar_probe"]
+    assert not hooks["gemm_ar_tile_n"].pure
+    assert hooks["gemm_ar_tile_m"].pure
+    probe = hooks["gemm_ar_probe"]
     assert probe.params[:2] == ("win", "s0_src") and len(probe.params) == 8
     assert probe.types == ("uint64",) * 8 and not probe.pure and not probe.defaults
     # Defaults follow the parameters a hook keeps.
-    assert hooks["ar_tile_done"].defaults == fusion_abi.HOOKS["ar_tile_done"].defaults
+    assert (
+        hooks["gemm_ar_tile_done"].defaults
+        == fusion_abi.HOOKS["gemm_ar_tile_done"].defaults
+    )
     mismatches = fusion_abi.registry_mismatches(changed)
-    assert len(mismatches) == 2 and "ar_probe is in the source" in mismatches[0]
+    assert len(mismatches) == 2 and "gemm_ar_probe is in the source" in mismatches[0]
 
 
 def test_the_segment_fields_come_from_the_sources_macro():
@@ -404,14 +412,14 @@ def test_the_segment_fields_come_from_the_sources_macro():
     assert old in text
     swapped = text.replace(old, "uint64_t s##n##Dst, uint64_t s##n##SrcPeer")
     _, hooks = fusion_abi.parse_hooks(swapped)
-    params = hooks["ar_tile_done"].params
+    params = hooks["gemm_ar_tile_done"].params
     i = params.index("s0_src")
     assert params[i : i + 3] == ("s0_src", "s0_dst", "s0_src_peer")
     # Every hook that takes a segment now differs from the registry.
     assert [m.split(":")[0] for m in fusion_abi.registry_mismatches(swapped)] == [
-        "cco_fusion_a2ag_post",
-        "cco_fusion_agg_post",
-        "cco_fusion_ar_tile_done",
+        "cco_fusion_a2a_gemm_post",
+        "cco_fusion_ag_gemm_post",
+        "cco_fusion_gemm_ar_tile_done",
     ]
     # Without the macro there is no order to read.
     renamed = text.replace(
@@ -429,25 +437,27 @@ def test_compile_hooks_overrides_purity(tmp_path):
         n: h.pure for n, h in fusion_abi.HOOKS.items()
     }
     # A walk that now takes its tile from a counter, say.
-    impure = fusion.compile_hooks(source, name="cand", pure={"a2a_tile_m": False})
-    assert not impure.hooks["a2a_tile_m"].pure
+    impure = fusion.compile_hooks(source, name="cand", pure={"gemm_a2a_tile_m": False})
+    assert not impure.hooks["gemm_a2a_tile_m"].pure
     changed = {n for n, h in impure.hooks.items() if h.pure != lib.hooks[n].pure}
-    assert changed == {"a2a_tile_m"}
+    assert changed == {"gemm_a2a_tile_m"}
     # Triton's kernel cache keys on the bitcodes' paths, so the symbols differ.
     assert impure.prefix != lib.prefix
-    with pytest.raises(ValueError, match="a2a_tile_x"):
-        fusion.compile_hooks(source, pure={"a2a_tile_x": False})
+    with pytest.raises(ValueError, match="gemm_a2a_tile_x"):
+        fusion.compile_hooks(source, pure={"gemm_a2a_tile_x": False})
 
 
 def test_a_bitcode_carries_its_abi_version(tmp_path):
     good = tmp_path / "good.bc"
-    good.write_bytes(b"BC\xc0\xde...cco_fusion_ar_tile_mcco_fusion_abi_v1_Z3foov...")
+    good.write_bytes(
+        b"BC\xc0\xde...cco_fusion_gemm_ar_tile_mcco_fusion_abi_v1_Z3foov..."
+    )
     assert fusion_abi.bitcode_abi_version(good) == 1
     fusion_abi.check_bitcode(good, version=1)
     with pytest.raises(fusion_abi.FusionAbiError, match="ABI v1, the bindings v2"):
         fusion_abi.check_bitcode(good, version=2)
     pref = tmp_path / "cand.bc"
-    pref.write_bytes(b"...candx_cco_fusion_abi_v7candx_cco_fusion_ar...")
+    pref.write_bytes(b"...candx_cco_fusion_abi_v7candx_cco_fusion_gemm_ar...")
     assert fusion_abi.bitcode_abi_version(pref, "candx_") == 7
     none = tmp_path / "none.bc"
     none.write_bytes(b"BC\xc0\xde cco_gda_put__iw__inc")
@@ -488,7 +498,7 @@ def test_triton_hooks_check_the_bitcode_the_kernel_links(monkeypatch, tmp_path):
     )
     lib = fusion.compile_hooks(_candidate_source(tmp_path), name="cand")
     launch = {"cco": "/linked/cco.bc", lib.prefix: "/linked/cand.bc"}
-    for hook in (triton_ops.fusion_ar_tile_n, lib.triton.fusion_ar_tile_n):
+    for hook in (triton_ops.fusion_gemm_ar_tile_n, lib.triton.fusion_gemm_ar_tile_n):
         # The launch's extern_libs entry, else the bitcode of the arch Triton
         # compiles for, which need not be this machine's.
         for semantic in (compiling("gfx942", **launch), compiling("gfx942")):
@@ -532,24 +542,24 @@ def test_device_walk_hooks_match_the_mirrors():
         i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         ok = i < total
         if KIND == 0:
-            m = cco.fusion_ar_tile_m(
+            m = cco.fusion_gemm_ar_tile_m(
                 linear=i, n_blocks=A, ws=B, rank=C, m_tiles_per_peer=D
             )
-            n = cco.fusion_ar_tile_n(linear=i, n_blocks=A)
+            n = cco.fusion_gemm_ar_tile_n(linear=i, n_blocks=A)
         elif KIND == 1:
             m = cco.fusion_rowmajor_tile_m(linear=i, n_blocks=A)
             n = cco.fusion_rowmajor_tile_n(linear=i, n_blocks=A)
         elif KIND == 2:
-            m = cco.fusion_a2a_tile_m(linear=i, nbp=A, ws=B, rank=C, stripe=D)
-            n = cco.fusion_a2a_tile_n(linear=i, nbp=A, ws=B, rank=C, stripe=D)
+            m = cco.fusion_gemm_a2a_tile_m(linear=i, nbp=A, ws=B, rank=C, stripe=D)
+            n = cco.fusion_gemm_a2a_tile_n(linear=i, nbp=A, ws=B, rank=C, stripe=D)
         elif KIND == 3:
-            m = cco.fusion_agg_tile_m(
+            m = cco.fusion_ag_gemm_tile_m(
                 t=i, local_tiles=A, nb=B, mtpc=C, ws=D, rank=E, mt_local=F
             )
-            n = cco.fusion_agg_tile_n(t=i, local_tiles=A, nb=B)
+            n = cco.fusion_ag_gemm_tile_n(t=i, local_tiles=A, nb=B)
         else:
-            m = cco.fusion_a2ag_tile_m(t=i, tiles=A, nb=B)
-            n = cco.fusion_a2ag_tile_n(t=i, tiles=A, nb=B)
+            m = cco.fusion_a2a_gemm_tile_m(t=i, tiles=A, nb=B)
+            n = cco.fusion_a2a_gemm_tile_n(t=i, tiles=A, nb=B)
         tl.store(out + 2 * i, m, mask=ok)
         tl.store(out + 2 * i + 1, n, mask=ok)
 
@@ -567,21 +577,21 @@ def test_device_walk_hooks_match_the_mirrors():
     nb, mtpp = 28, 4
     total = ws * mtpp * nb
     assert run(0, total, nb, ws, rank, mtpp) == [
-        ar_tile(i, nb, ws, rank, mtpp) for i in range(total)
+        gemm_ar_tile(i, nb, ws, rank, mtpp) for i in range(total)
     ]
     assert run(1, 300, 12) == [rowmajor_tile(i, 12) for i in range(300)]
     nbp, stripe, mt = 9, 3, 4
     total = mt * ws * nbp
     assert run(2, total, nbp, ws, rank, stripe) == [
-        a2a_tile(i, nbp, ws, rank, stripe) for i in range(total)
+        gemm_a2a_tile(i, nbp, ws, rank, stripe) for i in range(total)
     ]
     mt_local, mtpc, nb = 4, 2, 7
     local = mt_local * nb
     total = ws * local
     assert run(3, total, local, nb, mtpc, ws, rank, mt_local) == [
-        agg_tile(t, local, nb, mtpc, ws, rank, mt_local) for t in range(total)
+        ag_gemm_tile(t, local, nb, mtpc, ws, rank, mt_local) for t in range(total)
     ]
-    assert run(4, 64, 64, 8) == [a2ag_tile(t, 64, 8) for t in range(64)]
+    assert run(4, 64, 64, 8) == [a2a_gemm_tile(t, 64, 8) for t in range(64)]
 
 
 # ---- candidate hooks next to the installed ones ----
@@ -593,13 +603,13 @@ _SKEW = 1000
 
 def _candidate_source(tmp_path):
     text = _hooks_source().read_text()
-    old = "CCO_DEV int cco_fusion_ar_tile_n(int linear, int nBlocks) { return linear % nBlocks; }"
+    old = "CCO_DEV int cco_fusion_gemm_ar_tile_n(int linear, int nBlocks) { return linear % nBlocks; }"
     assert old in text
     path = tmp_path / "cco_fusion_hooks.hpp"
     path.write_text(
         text.replace(
             old,
-            "CCO_DEV int cco_fusion_ar_tile_n(int linear, int nBlocks) {\n"
+            "CCO_DEV int cco_fusion_gemm_ar_tile_n(int linear, int nBlocks) {\n"
             f"  return linear % nBlocks + {_SKEW};\n}}",
         )
     )
@@ -624,13 +634,15 @@ def test_device_candidate_hooks_run_next_to_the_installed_ones_triton(tmp_path):
     @triton.jit
     def both(out, NB: tl.constexpr, BLOCK: tl.constexpr):
         i = tl.arange(0, BLOCK)
-        tl.store(out + 2 * i, cco.fusion_ar_tile_n(linear=i, n_blocks=NB))
-        tl.store(out + 2 * i + 1, _CANDIDATE.fusion_ar_tile_n(linear=i, n_blocks=NB))
+        tl.store(out + 2 * i, cco.fusion_gemm_ar_tile_n(linear=i, n_blocks=NB))
+        tl.store(
+            out + 2 * i + 1, _CANDIDATE.fusion_gemm_ar_tile_n(linear=i, n_blocks=NB)
+        )
 
     @triton.jit
     def installed(out, NB: tl.constexpr, BLOCK: tl.constexpr):
         i = tl.arange(0, BLOCK)
-        tl.store(out + i, cco.fusion_ar_tile_n(linear=i, n_blocks=NB))
+        tl.store(out + i, cco.fusion_gemm_ar_tile_n(linear=i, n_blocks=NB))
 
     out = torch.full((128,), -1, dtype=torch.int32, device="cuda")
     both[(1,)](out, 7, BLOCK=64, extern_libs=lib.extern_libs())
@@ -661,8 +673,8 @@ H = compile_hooks(sys.argv[1], name="cand").flydsl
 def both(addr: Int64):
     rsrc = buffer.create_buffer_resource_from_addr(fx.Int64(addr))
     b = fx.Int32(fx.block_idx.x)
-    mine = fx.Int32(raw_cco.cco_fusion_ar_tile_n(linear=b, n_blocks=7))
-    cand = fx.Int32(H.cco_fusion_ar_tile_n(linear=b, n_blocks=7))
+    mine = fx.Int32(raw_cco.cco_fusion_gemm_ar_tile_n(linear=b, n_blocks=7))
+    cand = fx.Int32(H.cco_fusion_gemm_ar_tile_n(linear=b, n_blocks=7))
     buffer.buffer_store(mine, rsrc, b * fx.Int32(2))
     buffer.buffer_store(cand, rsrc, b * fx.Int32(2) + fx.Int32(1))
 
@@ -732,7 +744,7 @@ def test_flydsl_candidate_hooks_link_the_bitcode_of_the_arch_flydsl_compiles_for
     monkeypatch.setattr(
         _internal, "_load_flydsl", lambda: (lambda *a, **k: None, link_extern)
     )
-    spec = lib.hooks["ar_tile_n"]
+    spec = lib.hooks["gemm_ar_tile_n"]
     extern = _internal._ffi(
         lib.prefix + spec.symbol, spec.types, spec.ret, bitcode=lib.bitcode
     )

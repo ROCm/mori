@@ -36,6 +36,11 @@
 // names in snake_case. A change to a signature, or to what an argument means,
 // bumps CCO_FUSION_ABI_VERSION below and FUSION_ABI_VERSION there.
 // tests/python/cco/test_fusion_hooks.py checks that the two files agree.
+//
+// A hook is named after the operator it serves, cco_fusion_<op>_<event>, with
+// <op> one of gemm_ar, gemm_ag, gemm_a2a, ag_gemm and a2a_gemm. The rest are not
+// tied to one operator: rowmajor_tile_m / _n (a plain row-major walk),
+// credit_begin and sched_code (a host-built tile order).
 #pragma once
 
 #if !BUILD_CCO_SDMA
@@ -56,11 +61,11 @@ CCO_DEV int CCO_FUSION_ABI_SYMBOL(CCO_FUSION_ABI_VERSION)() { return CCO_FUSION_
 // epilogue tail -- written once. A kernel in any language that links this
 // bitcode (FlyDSL, Triton, Gluon, HIP) attaches by calling:
 //
-//   cco_fusion_ar_tile_m / _tile_n
+//   cco_fusion_gemm_ar_tile_m / _tile_n
 //       The destination-rotated, chunk-major walk: linear block id ->
 //       (block_m, block_n). Every link starts streaming in the first
 //       1/(chunks * world) of the GEMM. Pure; any thread may call.
-//   cco_fusion_ar_tile_done (below, after the payload segments)
+//   cco_fusion_gemm_ar_tile_done (below, after the payload segments)
 //       Block-cooperative: every thread of the workgroup calls it, with the
 //       same arguments, after issuing its stores of the tile's C into this
 //       rank's input region. It retires the stores (s_waitcnt vmcnt(0) +
@@ -74,14 +79,15 @@ CCO_DEV int CCO_FUSION_ABI_SYMBOL(CCO_FUSION_ABI_VERSION)() { return CCO_FUSION_
 // folded after inlining. The block that completes a chunk puts its counter back
 // to zero, so every call -- eager or a graph replay -- starts from zero, and a
 // counter never holds more than one chunk's tiles.
-CCO_DEV int cco_fusion_ar_tile_m(int linear, int nBlocks, int ws, int rank, int mTilesPerPeer) {
+CCO_DEV int cco_fusion_gemm_ar_tile_m(int linear, int nBlocks, int ws, int rank,
+                                      int mTilesPerPeer) {
   const int rest = linear / nBlocks;
   const int tileI = rest / ws;
   const int destI = (rest % ws + rank) % ws;
   return destI * mTilesPerPeer + tileI;
 }
 
-CCO_DEV int cco_fusion_ar_tile_n(int linear, int nBlocks) { return linear % nBlocks; }
+CCO_DEV int cco_fusion_gemm_ar_tile_n(int linear, int nBlocks) { return linear % nBlocks; }
 
 // ── Fusion hooks: the other fused ops ──
 // The same contract as the all-reduce's, for the other four fused GEMM +
@@ -113,10 +119,10 @@ __device__ __attribute__((always_inline)) inline uint64_t FusionAddr(const Fusio
                                                                      uint64_t off) {
   return w.base + static_cast<uint64_t>(peer) * w.stride + off;
 }
-// The gates (agg_wait_tile, a2ag_wait_band, a2ag_wait_tile) read the window
+// The gates (ag_gemm_wait_tile, a2a_gemm_wait_band, a2a_gemm_wait_tile) read the window
 // through a generic pointer (flat loads) where they use it. They run on the
 // consumer GEMM's A-load path, and there FusionWin measured slower: with it,
-// a2a_gemm at P=8, M=8192, 8 chunks, wait="segment" (a2ag_wait_band) took about
+// a2a_gemm at P=8, M=8192, 8 chunks, wait="segment" (a2a_gemm_wait_band) took about
 // 0.8% longer than with this read, in two A/B runs on 8x MI355X. The cause was
 // not established.
 __device__ __attribute__((always_inline)) inline uint64_t FusionAddrGeneric(uint64_t win, int peer,
@@ -242,7 +248,7 @@ __device__ __attribute__((always_inline)) inline void FusionPutChunk(Sdma& sdma,
 
 namespace {
 // Post chunk `chunk` of destination `dest` (`rows` of its chunkRows rows) for
-// cco_fusion_ar_tile_done: the pipe's turn, the submit lock, the segments
+// cco_fusion_gemm_ar_tile_done: the pipe's turn, the submit lock, the segments
 // (moved down a slot in the compact layout, shrunk with a short chunk), the
 // pipe group's signal and count. Thread 0 of the completing block.
 __device__ __attribute__((always_inline)) inline void FusionArPost(
@@ -332,12 +338,13 @@ __device__ __attribute__((always_inline)) inline void FusionArPost(
 //   compactSkip      the compact recv layout's slot stride: a peer keeps no
 //                    slot for itself, so for d below this rank the segments
 //                    land one slot lower.
-CCO_DEV int cco_fusion_ar_tile_done(uint64_t dc, uint64_t win, int blockM, int rank, int m,
-                                    int sliceRows, int blockRows, int nBlocks, int mTilesPerChunk,
-                                    int chunks, uint64_t counterOff, uint64_t lockOff, int queues,
-                                    int emitPut, int ctrOrder, int pipeGroupChunks,
-                                    uint64_t postedOff, uint64_t compactSkip,
-                                    CCO_FUSION_SEG_PARAMS(0), CCO_FUSION_SEG_PARAMS(1)) {
+CCO_DEV int cco_fusion_gemm_ar_tile_done(uint64_t dc, uint64_t win, int blockM, int rank, int m,
+                                         int sliceRows, int blockRows, int nBlocks,
+                                         int mTilesPerChunk, int chunks, uint64_t counterOff,
+                                         uint64_t lockOff, int queues, int emitPut, int ctrOrder,
+                                         int pipeGroupChunks, uint64_t postedOff,
+                                         uint64_t compactSkip, CCO_FUSION_SEG_PARAMS(0),
+                                         CCO_FUSION_SEG_PARAMS(1)) {
   const FusionWin fw = FusionLoadWin(win);
   // Retire this wave's stores, then agree block-wide that every wave has. The
   // memory clobber keeps a caller's compiler from sinking a C store past it.
@@ -417,11 +424,11 @@ CCO_DEV int cco_fusion_credit_begin(uint64_t win, int rank, int ws, uint64_t cre
 // block completing the chunk waits for every peer's credit, takes the one
 // submit lock at lockOff (chunks > 1) and pushes the chunk to the peers back to
 // back, peer d on queue d % queues.
-CCO_DEV int cco_fusion_ag_tile_done(uint64_t dc, uint64_t win, int blockM, int rank, int ws,
-                                    int mTilesPerChunk, int tilesPerChunk, uint64_t chunkBytes,
-                                    uint64_t recvOff, uint64_t counterOff, uint64_t creditOff,
-                                    int queues, int epoch, int credit, int emitPut, int fence,
-                                    int serial, int chunks, uint64_t lockOff) {
+CCO_DEV int cco_fusion_gemm_ag_tile_done(uint64_t dc, uint64_t win, int blockM, int rank, int ws,
+                                         int mTilesPerChunk, int tilesPerChunk, uint64_t chunkBytes,
+                                         uint64_t recvOff, uint64_t counterOff, uint64_t creditOff,
+                                         int queues, int epoch, int credit, int emitPut, int fence,
+                                         int serial, int chunks, uint64_t lockOff) {
   const FusionWin fw = FusionLoadWin(win);
   FusionRetire();
   if (fence == 2) {
@@ -492,11 +499,11 @@ CCO_DEV int cco_fusion_ag_tile_done(uint64_t dc, uint64_t win, int blockM, int r
 // destination's shard, then the destination (rotated by rank), then the rest of
 // the shard, then the row tile. A stripe of at least the shard is the unstriped
 // (m, dest, n-in-shard) walk.
-CCO_DEV int cco_fusion_a2a_tile_m(int linear, int nbp, int ws, int rank, int stripe) {
+CCO_DEV int cco_fusion_gemm_a2a_tile_m(int linear, int nbp, int ws, int rank, int stripe) {
   const int s = stripe < nbp ? stripe : nbp;
   return linear / s / ws / (nbp / s);
 }
-CCO_DEV int cco_fusion_a2a_tile_n(int linear, int nbp, int ws, int rank, int stripe) {
+CCO_DEV int cco_fusion_gemm_a2a_tile_n(int linear, int nbp, int ws, int rank, int stripe) {
   const int s = stripe < nbp ? stripe : nbp;
   const int rest = linear / s;
   const int nGrp = (rest / ws) % (nbp / s);
@@ -533,14 +540,12 @@ __device__ __attribute__((always_inline)) inline int FusionPlanSize(uint64_t p0,
 // block completing the chunk resets the counter, waits for dest's credit, and
 // pushes the chunk's rows behind dest's submit lock. With constant arguments
 // the plan lookup folds to a compare and select per boundary.
-CCO_DEV int cco_fusion_a2a_tile_done(uint64_t dc, uint64_t win, int blockM, int blockN, int rank,
-                                     int nbp, int chunks, uint64_t plan0, uint64_t plan1,
-                                     uint64_t plan2, uint64_t plan3, uint64_t rowTileBytes,
-                                     uint64_t recvOff, uint64_t stagingOff, uint64_t capSlabBytes,
-                                     uint64_t counterOff, uint64_t lockOff, uint64_t creditOff,
-                                     uint64_t flagOff, int queues, int credit, int emitPut,
-                                     int ctrAcqRel, uint64_t stampOff, int stampGrid,
-                                     int stampChunk0) {
+CCO_DEV int cco_fusion_gemm_a2a_tile_done(
+    uint64_t dc, uint64_t win, int blockM, int blockN, int rank, int nbp, int chunks,
+    uint64_t plan0, uint64_t plan1, uint64_t plan2, uint64_t plan3, uint64_t rowTileBytes,
+    uint64_t recvOff, uint64_t stagingOff, uint64_t capSlabBytes, uint64_t counterOff,
+    uint64_t lockOff, uint64_t creditOff, uint64_t flagOff, int queues, int credit, int emitPut,
+    int ctrAcqRel, uint64_t stampOff, int stampGrid, int stampChunk0) {
   const FusionWin fw = FusionLoadWin(win);
   FusionRetire();
   if (threadIdx.x == 0) {
@@ -604,7 +609,7 @@ CCO_DEV int cco_fusion_a2a_tile_done(uint64_t dc, uint64_t win, int blockM, int 
 
 // All-gather + GEMM (ag_gemm), the consumer side.
 // This call's epoch: the local counter + 1. Any thread.
-CCO_DEV int cco_fusion_agg_epoch(uint64_t win, int rank, uint64_t epochOff) {
+CCO_DEV int cco_fusion_ag_gemm_epoch(uint64_t win, int rank, uint64_t epochOff) {
   const FusionWin fw = FusionLoadWin(win);
   return static_cast<int>(FusionLocalLoad(FusionAddr(fw, rank, epochOff)) + 1u);
 }
@@ -612,9 +617,9 @@ CCO_DEV int cco_fusion_agg_epoch(uint64_t win, int rank, uint64_t epochOff) {
 // lane p pushes this rank's payload to peer p band by band -- the band's
 // segments (rows, then scales), quiet, fence, then the band's arrival flag
 // into p, system scope.
-CCO_DEV int cco_fusion_agg_post(uint64_t dc, uint64_t win, int rank, int ws, int epoch, int chunks,
-                                uint64_t flagOff, int maxChunks, int queues,
-                                CCO_FUSION_SEG_PARAMS(0), CCO_FUSION_SEG_PARAMS(1)) {
+CCO_DEV int cco_fusion_ag_gemm_post(uint64_t dc, uint64_t win, int rank, int ws, int epoch,
+                                    int chunks, uint64_t flagOff, int maxChunks, int queues,
+                                    CCO_FUSION_SEG_PARAMS(0), CCO_FUSION_SEG_PARAMS(1)) {
   const FusionWin fw = FusionLoadWin(win);
   const int tid = threadIdx.x;
   if (blockIdx.x == 0 && tid < ws && tid != rank) {
@@ -634,15 +639,15 @@ CCO_DEV int cco_fusion_agg_post(uint64_t dc, uint64_t win, int rank, int ws, int
 }
 // Tile walk: this rank's own rows first (they never wait), then (chunk, source,
 // row tile, column tile) with the source rotated by rank.
-CCO_DEV int cco_fusion_agg_tile_m(int t, int localTiles, int nb, int mtpc, int ws, int rank,
-                                  int mtLocal) {
+CCO_DEV int cco_fusion_ag_gemm_tile_m(int t, int localTiles, int nb, int mtpc, int ws, int rank,
+                                      int mtLocal) {
   if (t < localTiles) return rank * mtLocal + t / nb;
   const int rest = (t - localTiles) / nb;
   const int k = rest / mtpc;
   const int src = (rank + 1 + k % (ws - 1)) % ws;
   return src * mtLocal + (k / (ws - 1)) * mtpc + rest % mtpc;
 }
-CCO_DEV int cco_fusion_agg_tile_n(int t, int localTiles, int nb) {
+CCO_DEV int cco_fusion_ag_gemm_tile_n(int t, int localTiles, int nb) {
   return (t < localTiles ? t : t - localTiles) % nb;
 }
 // The gate. Block-cooperative, before the tile's first A load: row tile blockM
@@ -650,8 +655,8 @@ CCO_DEV int cco_fusion_agg_tile_n(int t, int localTiles, int nb) {
 // until its band's flag reaches the epoch, then acquire; the block meets at a
 // barrier either way. Keyed by the tile, so it serves any walk -- the hook's
 // (own rows first) or a GEMM's own order.
-CCO_DEV int cco_fusion_agg_wait_tile(uint64_t win, int rank, int epoch, int blockM, int mtLocal,
-                                     int mtpc, uint64_t flagOff, int maxChunks) {
+CCO_DEV int cco_fusion_ag_gemm_wait_tile(uint64_t win, int rank, int epoch, int blockM, int mtLocal,
+                                         int mtpc, uint64_t flagOff, int maxChunks) {
   const int src = blockM / mtLocal;
   if (src != rank && threadIdx.x == 0) {
     const int chunk = (blockM % mtLocal) / mtpc;
@@ -668,9 +673,10 @@ CCO_DEV int cco_fusion_agg_wait_tile(uint64_t win, int rank, int epoch, int bloc
 // The poster. Block-cooperative (block 0's lanes 0..ws-1 but rank): lane p
 // pushes send[p] into p's recv[rank], one put per band, each with a trailing
 // remote signal on the same queue (template args: coop, local signal,
-// remote signal, flags); no quiet here (cco_fusion_a2ag_drain).
-CCO_DEV int cco_fusion_a2ag_post(uint64_t dc, uint64_t win, int rank, int ws, int chunks,
-                                 int queues, CCO_FUSION_SEG_PARAMS(0), CCO_FUSION_SEG_PARAMS(1)) {
+// remote signal, flags); no quiet here (cco_fusion_a2a_gemm_drain).
+CCO_DEV int cco_fusion_a2a_gemm_post(uint64_t dc, uint64_t win, int rank, int ws, int chunks,
+                                     int queues, CCO_FUSION_SEG_PARAMS(0),
+                                     CCO_FUSION_SEG_PARAMS(1)) {
   const int tid = threadIdx.x;
   if (blockIdx.x == 0 && tid < ws && tid != rank) {
     __threadfence_system();  // the caller wrote send with an ordinary kernel
@@ -683,17 +689,17 @@ CCO_DEV int cco_fusion_a2ag_post(uint64_t dc, uint64_t win, int rank, int ws, in
 }
 // Tile walk: row-major, rotated by one so block 0 takes the last tile (which
 // waits for the last band anyway, so posting costs it nothing).
-CCO_DEV int cco_fusion_a2ag_tile_m(int t, int tiles, int nb) {
+CCO_DEV int cco_fusion_a2a_gemm_tile_m(int t, int tiles, int nb) {
   return ((t + tiles - 1) % tiles) / nb;
 }
-CCO_DEV int cco_fusion_a2ag_tile_n(int t, int tiles, int nb) {
+CCO_DEV int cco_fusion_a2a_gemm_tile_n(int t, int tiles, int nb) {
   return ((t + tiles - 1) % tiles) % nb;
 }
 // The gate. Wave-level: every wave calls it before its first A load of a remote
 // source's K segment. Spins until src's signal counter on queue qid reaches the
 // snapshot + chunk + 1, then (acquire != 0) acquires.
-CCO_DEV int cco_fusion_a2ag_wait_band(uint64_t dc, uint64_t win, int rank, int src, int chunk,
-                                      int qid, uint64_t sigBaseOff, int acquire) {
+CCO_DEV int cco_fusion_a2a_gemm_wait_band(uint64_t dc, uint64_t win, int rank, int src, int chunk,
+                                          int qid, uint64_t sigBaseOff, int acquire) {
   Sdma sdma{*AsDevComm(dc)};
   const uint32_t target =
       FusionLocalLoad(FusionAddrGeneric(win, rank, sigBaseOff + static_cast<uint64_t>(src) * 4)) +
@@ -706,8 +712,8 @@ CCO_DEV int cco_fusion_a2ag_wait_band(uint64_t dc, uint64_t win, int rank, int s
 // tile's first A load: thread 0 waits for the tile's band from every peer, in
 // the order rank+1 .. rank+ws-1, then (acquire != 0) acquires once; the block
 // meets at a barrier.
-CCO_DEV int cco_fusion_a2ag_wait_tile(uint64_t dc, uint64_t win, int rank, int ws, int chunk,
-                                      int qid, uint64_t sigBaseOff, int acquire) {
+CCO_DEV int cco_fusion_a2a_gemm_wait_tile(uint64_t dc, uint64_t win, int rank, int ws, int chunk,
+                                          int qid, uint64_t sigBaseOff, int acquire) {
   if (threadIdx.x == 0) {
     Sdma sdma{*AsDevComm(dc)};
     for (int j = 1; j < ws; ++j) {
@@ -723,7 +729,7 @@ CCO_DEV int cco_fusion_a2ag_wait_tile(uint64_t dc, uint64_t win, int rank, int w
   return 0;
 }
 // The poster's deferred quiet, after block 0's own tile. Block-cooperative.
-CCO_DEV int cco_fusion_a2ag_drain(uint64_t dc, int rank, int ws, int queues) {
+CCO_DEV int cco_fusion_a2a_gemm_drain(uint64_t dc, int rank, int ws, int queues) {
   const int tid = threadIdx.x;
   if (blockIdx.x == 0 && tid < ws && tid != rank) {
     Sdma sdma{*AsDevComm(dc)};

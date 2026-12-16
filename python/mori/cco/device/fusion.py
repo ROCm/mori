@@ -31,8 +31,8 @@ Segment ``s`` of chunk ``c`` to peer ``p`` moves ``width`` bytes x ``height``
 rows with row pitch ``pitch``, from window offset ``src + p*src_peer +
 c*chunk`` to ``dst + c*chunk``. One row is a plain put, more rows a 2D put.
 
-The hooks that move a payload (``cco_fusion_ar_tile_done``, ``_agg_post``,
-``_a2ag_post``) take two segments as fourteen uint64 scalars, ``s0_src`` ..
+The hooks that move a payload (``cco_fusion_gemm_ar_tile_done``, ``_ag_gemm_post``,
+``_a2a_gemm_post``) take two segments as fourteen uint64 scalars, ``s0_src`` ..
 ``s1_pitch``. A FlyDSL kernel passes :class:`Segment` values, a Triton kernel
 the scalars; either way they are compile-time constants that fold after
 inlining::
@@ -41,8 +41,8 @@ inlining::
                    chunk=chunk_bytes, width=chunk_bytes)
     scales = Segment(src=scale_off, src_peer=scale_slice, dst=recv_scale_off,
                      chunk=scale_chunk, width=scale_chunk)
-    raw_cco.cco_fusion_agg_post(..., seg0=data, seg1=scales)          # FlyDSL
-    cco.fusion_agg_post(..., s0_src=IN_OFF, s0_src_peer=SLICE_BYTES,  # Triton
+    raw_cco.cco_fusion_ag_gemm_post(..., seg0=data, seg1=scales)          # FlyDSL
+    cco.fusion_ag_gemm_post(..., s0_src=IN_OFF, s0_src_peer=SLICE_BYTES,  # Triton
                         s0_dst=RECV_OFF, s0_chunk=CHUNK, s0_width=CHUNK)
 
 A blockscale band -- one run of ``rows * 4`` bytes per K block, ``M * 4``
@@ -106,7 +106,7 @@ def segment_args(first: Segment, second: Segment | None = None) -> tuple:
     return first.args() + (second or NO_SEGMENT).args()
 
 
-#: The producer fences as cco_fusion_ag_tile_done numbers them: none,
+#: The producer fences as cco_fusion_gemm_ag_tile_done numbers them: none,
 #: leader (thread 0's system fence), all (every lane's), release (thread 0's
 #: system-scope release).
 PRODUCER_FENCES = {"none": 0, "leader": 1, "all": 2, "release": 3}
@@ -115,7 +115,7 @@ PRODUCER_FENCES = {"none": 0, "leader": 1, "all": 2, "release": 3}
 #: gemm_a2a's ctr_order; "monotonic" is relaxed).
 COUNTER_ORDERS = {"monotonic": 0, "acquire": 1, "release": 2, "acq_rel": 3}
 
-#: Chunks a chunk plan holds (cco_fusion_a2a_tile_done).
+#: Chunks a chunk plan holds (cco_fusion_gemm_a2a_tile_done).
 MAX_PLAN_CHUNKS = 16
 
 
@@ -154,9 +154,9 @@ class HookLibrary:
     copy on these, for a same-process A/B of a hook change.
 
     * FlyDSL: :attr:`flydsl` in place of ``mori.cco.device.flydsl._bindings``,
-      ``hooks.flydsl.cco_fusion_ar_tile_done(...)``.
+      ``hooks.flydsl.cco_fusion_gemm_ar_tile_done(...)``.
     * Triton: :attr:`triton` in place of ``mori.ir.triton.cco``,
-      ``H.fusion_ar_tile_done(...)`` with ``H = hooks.triton`` a global of the
+      ``H.fusion_gemm_ar_tile_done(...)`` with ``H = hooks.triton`` a global of the
       kernel's module, and the launch takes ``extern_libs=hooks.extern_libs()``.
 
     The headers stay the installed ones (a ``cco_device_common.hpp`` beside the
@@ -263,7 +263,7 @@ def compile_hooks(
     A compiler may hoist, merge or drop a call to a pure hook (Triton does), so
     a hook keeps the registry's purity only while its parameters and their
     types are the registry's; any other hook is impure. ``pure`` ({hook: bool},
-    e.g. ``{"a2a_tile_m": False}``) overrides that, for a hook whose body gains
+    e.g. ``{"gemm_a2a_tile_m": False}``) overrides that, for a hook whose body gains
     or loses side effects under the same signature."""
     return HookLibrary(source, name=name, pure=pure)
 

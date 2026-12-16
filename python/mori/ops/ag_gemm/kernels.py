@@ -288,11 +288,11 @@ def compile_ag_gemm(
             # The protocol from the bitcode. Block-cooperative calls: epoch,
             # poster (block 0), tile walk, then the gate before any A load.
             ep = fx.Int32(
-                raw_cco.cco_fusion_agg_epoch(
+                raw_cco.cco_fusion_ag_gemm_epoch(
                     win=win, rank=rank, epoch_off=cfg.epoch_off
                 )
             )
-            raw_cco.cco_fusion_agg_post(
+            raw_cco.cco_fusion_ag_gemm_post(
                 dc=dev_comm,
                 win=win,
                 rank=rank,
@@ -307,7 +307,7 @@ def compile_ag_gemm(
             )
             t32 = fx.Int32(t)
             block_m = fx.Int32(
-                raw_cco.cco_fusion_agg_tile_m(
+                raw_cco.cco_fusion_ag_gemm_tile_m(
                     t=t32,
                     local_tiles=local_tiles,
                     nb=nb,
@@ -318,9 +318,9 @@ def compile_ag_gemm(
                 )
             )
             block_n = fx.Int32(
-                raw_cco.cco_fusion_agg_tile_n(t=t32, local_tiles=local_tiles, nb=nb)
+                raw_cco.cco_fusion_ag_gemm_tile_n(t=t32, local_tiles=local_tiles, nb=nb)
             )
-            raw_cco.cco_fusion_agg_wait_tile(
+            raw_cco.cco_fusion_ag_gemm_wait_tile(
                 win=win,
                 rank=rank,
                 epoch=ep,

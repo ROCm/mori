@@ -30,7 +30,7 @@ takes the payload as segments instead (``mori.cco.device.fusion``), and a
 strided band is a 2D segment. This probe checks exactly that, with no GEMM:
 every rank posts its rows (a 1D segment) and its blockscale-shaped scales (a 2D
 segment: ``rows*4`` bytes per K block, ``M*4`` bytes apart) through
-``cco_fusion_agg_post``, then checks every byte of the gathered rows, every
+``cco_fusion_ag_gemm_post``, then checks every byte of the gathered rows, every
 cell of the gathered scale matrix and every band flag.
 
 ``--negative`` describes the scales as one contiguous run instead, which must
@@ -85,7 +85,7 @@ def _post(
     b5,
     b6,
 ):
-    cco.fusion_agg_post(
+    cco.fusion_ag_gemm_post(
         dc=dc,
         win=win,
         rank=rank,

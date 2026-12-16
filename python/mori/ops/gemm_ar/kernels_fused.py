@@ -1220,9 +1220,9 @@ def compile_fused_gemm_scatter(
     if fp8_scatter and BLOCK_N != cfg.scatter_scale_n:
         raise ValueError("scatter scale tile must match BLOCK_N")
     # The fused SDMA path's protocol is the cco device bitcode's: the tile walk
-    # (cco_fusion_ar_tile_m / _n, for the rotated, unstriped order -- the tail
+    # (cco_fusion_gemm_ar_tile_m / _n, for the rotated, unstriped order -- the tail
     # is keyed by the tile, so the other walks are this file's own) and the
-    # epilogue tail (cco_fusion_ar_tile_done, relaxed rows included).
+    # epilogue tail (cco_fusion_gemm_ar_tile_done, relaxed rows included).
     # The payload goes as segments: the chunk's C and, on the fp8 wire, its
     # scales. Direct LSA moves the bytes with the GEMM's own stores -- another
     # transport, not this protocol -- and keeps its own tail below.
@@ -1354,7 +1354,7 @@ def compile_fused_gemm_scatter(
         wave_n = wave_id % 4
         if const_expr(hook_walk):
             block_m = fx.Int32(
-                raw_cco.cco_fusion_ar_tile_m(
+                raw_cco.cco_fusion_gemm_ar_tile_m(
                     linear=fx.block_idx.x,
                     n_blocks=n_blocks_const,
                     ws=ws,
@@ -1363,7 +1363,7 @@ def compile_fused_gemm_scatter(
                 )
             )
             block_n = fx.Int32(
-                raw_cco.cco_fusion_ar_tile_n(
+                raw_cco.cco_fusion_gemm_ar_tile_n(
                     linear=fx.block_idx.x, n_blocks=n_blocks_const
                 )
             )
@@ -1940,7 +1940,7 @@ def compile_fused_gemm_scatter(
             # each destination's chunks post in order and every group's last one
             # signals the pipelined reduce; with chunk_bands, a destination's
             # last chunk may be short.
-            raw_cco.cco_fusion_ar_tile_done(
+            raw_cco.cco_fusion_gemm_ar_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=block_m,

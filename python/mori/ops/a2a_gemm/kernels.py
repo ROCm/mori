@@ -360,7 +360,7 @@ def compile_a2a_gemm(
                     if tid == fx.Int32(0):
                         _stamp(stamps, 0)
             if const_expr(_post):
-                raw_cco.cco_fusion_a2ag_post(
+                raw_cco.cco_fusion_a2a_gemm_post(
                     dc=dev_comm,
                     win=win,
                     rank=rank,
@@ -382,10 +382,10 @@ def compile_a2a_gemm(
                                 )
             t32 = fx.Int32(t)
             block_m = fx.Int32(
-                raw_cco.cco_fusion_a2ag_tile_m(t=t32, tiles=tiles, nb=nb)
+                raw_cco.cco_fusion_a2a_gemm_tile_m(t=t32, tiles=tiles, nb=nb)
             )
             block_n = fx.Int32(
-                raw_cco.cco_fusion_a2ag_tile_n(t=t32, tiles=tiles, nb=nb)
+                raw_cco.cco_fusion_a2a_gemm_tile_n(t=t32, tiles=tiles, nb=nb)
             )
             chunk = block_m // fx.Int32(mtpc)
             if const_expr(_timeline):
@@ -397,7 +397,7 @@ def compile_a2a_gemm(
             if const_expr(wait == "tile"):
                 # The gate per tile, before the mainloop: every peer's band for
                 # this tile's rows (block-cooperative).
-                raw_cco.cco_fusion_a2ag_wait_tile(
+                raw_cco.cco_fusion_a2a_gemm_wait_tile(
                     dc=dev_comm,
                     win=win,
                     rank=rank,
@@ -414,7 +414,7 @@ def compile_a2a_gemm(
             """Every wave, before its first A load of step ``j``'s segment."""
             if const_expr(waits_before(j)):
                 # Wave-level: every wave runs it, no barrier inside.
-                raw_cco.cco_fusion_a2ag_wait_band(
+                raw_cco.cco_fusion_a2a_gemm_wait_band(
                     dc=dev_comm,
                     win=win,
                     rank=rank,
@@ -583,7 +583,7 @@ def compile_a2a_gemm(
                 if tid == fx.Int32(0):
                     _stamp(stamps, tile_slot + fx.Int32(1))
             if const_expr(_post):
-                raw_cco.cco_fusion_a2ag_drain(
+                raw_cco.cco_fusion_a2a_gemm_drain(
                     dc=dev_comm, rank=rank, ws=ws, queues=sdma_queues
                 )
                 if const_expr(_timeline):

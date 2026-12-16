@@ -116,7 +116,7 @@ def compile_fused_gemm_scatter_bf16(
     fused number, since a GEMM bug and a transport bug otherwise look the same.
 
     The fused path's tile walk and epilogue tail are the cco device bitcode's
-    (``cco_fusion_ar_tile_m`` / ``_tile_n`` / ``_tile_done``): the same
+    (``cco_fusion_gemm_ar_tile_m`` / ``_tile_n`` / ``_tile_done``): the same
     protocol, written once for every kernel language. This file keeps the GEMM.
     """
     if wait_policy not in ("tuned", "safe", "conservative"):
@@ -256,7 +256,7 @@ def compile_fused_gemm_scatter_bf16(
         # ---- tile order: kernels_fused.py's, or the bitcode hook's ----
         if const_expr(hook_walk):
             block_m = fx.Int32(
-                raw_cco.cco_fusion_ar_tile_m(
+                raw_cco.cco_fusion_gemm_ar_tile_m(
                     linear=fx.block_idx.x,
                     n_blocks=n_blocks_const,
                     ws=ws,
@@ -265,7 +265,7 @@ def compile_fused_gemm_scatter_bf16(
                 )
             )
             block_n = fx.Int32(
-                raw_cco.cco_fusion_ar_tile_n(
+                raw_cco.cco_fusion_gemm_ar_tile_n(
                     linear=fx.block_idx.x, n_blocks=n_blocks_const
                 )
             )
@@ -434,7 +434,7 @@ def compile_fused_gemm_scatter_bf16(
         # ---- epilogue tail: the bitcode hook (block-cooperative: every thread
         # calls it after its C stores); no pipe, no compact layout ----
         if const_expr(fuse):
-            raw_cco.cco_fusion_ar_tile_done(
+            raw_cco.cco_fusion_gemm_ar_tile_done(
                 dc=dev_comm,
                 win=win,
                 block_m=block_m,
