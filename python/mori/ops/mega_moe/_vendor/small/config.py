@@ -1715,3 +1715,40 @@ def kernel_kwargs(
     kw = _row(cap, bucket, layout)
     kw.update(swiglu_limit=float(swiglu_limit), act=act, num_cu=int(num_cu))
     return kw
+
+
+# --- shared-expert mode (MegaMoeOp(shared_inter=inter)); kept apart from the routed tables above ---------------
+
+
+#: shared-expert mode, buckets below 128 rows: at most this many producer CTAs, so the GEMM1 units find CTAs
+#: without a producer (M3 EP8 chain of 8 layers, T 24-88: -2..-4 us; bucket 128: +3..+6, kept at 384, as its copy 176)
+SH_DISPATCH_CU, SH_DISPATCH_CU_BELOW = 224, 128
+#: shared-expert mode takes these keys of a bucket back to aiter's row: EP4 bucket 64's g1_rev / g2_pf (_EP4_ROWS)
+#: rest on the producers claiming GEMM1 last, which the shared units change (M3 EP4 chain of 8 layers, warm, both
+#: orders: T 48-64 -12..-15 us, T 80-88 -4..-6; g2_pf alone -1..-5, g1_rev alone -1..+3)
+SH_AITER_KEYS = {LAYOUT_EP4: {64: ("g1_rev", "g2_pf")}}
+
+
+def shared_kwargs(
+    bucket: int, ksplit: int = 1, large_from: int = 0, num_dispatch_cu: int = 0
+) -> dict:
+    """A bucket's changes in shared-expert mode: the shared expert's tile and rings by the bucket's rows and the
+    GEMM1 K split (shared_expert.shared_tile / shared_ring); the GEMM1 units on the CTAs of the CUs without a
+    producer when one turn holds them, else on every CTA (``v41_sh_free`` 1; M3 chain of 8 layers: EP8 T 16 -10 us,
+    EP4 T 16-40 -6..-11; aiter's 2 turns: +19..+32 us where they take two); below 128 rows at most
+    SH_DISPATCH_CU producers (``num_dispatch_cu``: the bucket's); reducers that wait for every flag (no tok_done:
+    the combine adds the routed sum to the shared rows once this rank's CTAs are past their shared units). The K
+    split (``v41_shared``, 1 or 2) is the call's (SmallPath). ``large_from``: the 64-row tiles' first bucket (0:
+    shared_expert's)."""
+    from .shared_expert import shared_ring, shared_tile
+
+    lf = {"large_from": large_from} if large_from else {}
+    kw = dict(
+        v41_shared_tile=tuple(shared_tile(bucket, ksplit, **lf)),
+        v41_sh_ring=tuple(shared_ring(bucket, ksplit, **lf)),
+        v41_sh_free=1,
+        tok_done=False,
+    )
+    if num_dispatch_cu and bucket < SH_DISPATCH_CU_BELOW:
+        kw["num_dispatch_cu"] = min(int(num_dispatch_cu), SH_DISPATCH_CU)
+    return kw

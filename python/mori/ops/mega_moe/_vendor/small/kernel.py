@@ -73,12 +73,13 @@ from .scatter import (
     Stage2Meta,
     p2p_scatter_epilog,
 )
-from .v41_stub import (
-    make_v41_shared_gemm1,
-    make_v41_shared_gemm2,
-    v41_shared_in_layout,
-    v41_shared_lds_bytes,
-    v41_shared_units,
+from .shared_expert import (
+    make_shared_gemm1,
+    make_shared_gemm2,
+    make_shared_xquant,
+    shared_in_layout,
+    shared_lds_bytes,
+    shared_units,
 )
 
 __all__ = [
@@ -96,7 +97,7 @@ SMALL_VER = 1
 # clock at phase points, thread 0 of each CTA, into a rank-local i32 buffer at dispatch-table word STAMP_SLOT.
 # Layout: STAMP_CTA_WORDS words per CTA (ST), then a GEMM1 and a GEMM2 unit log of STAMP_MAX_UNITS rows of 4
 # words each: (cta + 1, start, end, 0) / (cta + 1, start, ready seen, end), one row per unit id.
-STAMP_VER = 3
+STAMP_VER = 4
 STAMP_SLOT = 43
 STAMP_CTA_WORDS = 32
 STAMP_MAX_CTAS = 512
@@ -126,11 +127,19 @@ ST = dict(
     pflag=18,
     pent=19,
     pdrn=20,
+    sh1s=21,
+    sh1q=22,
+    sh1e=23,
+    sh2s=24,
+    sh2e=25,
 )
 # mori plan_fast bit 0: per-XCD plan records (one i64 per expert: launch epoch << 32 | count) at this byte stride in
 # the buffer at dispatch-table word SH_SYNC (unused without v41_shared).
 PLAN_REC_STRIDE = 4096
 PLAN_REC_BYTES = 8 * PLAN_REC_STRIDE
+# mori shared expert: the records start this many bytes into the buffer, past the shared sync words.
+PLAN_REC_SHARED_OFF = 4096
+SH_SYNC_BYTES = PLAN_REC_SHARED_OFF + PLAN_REC_BYTES
 # mori prod_ptr: peer p's small-window base at dispatch-table word PEER_BASE_SLOTS[p] (past STAMP_SLOT).
 PEER_BASE_SLOTS = tuple(range(STAMP_SLOT + 1, STAMP_SLOT + 9))
 # mori g1_sk (role C): K-split of the GEMM1 units past one per CTA of an XCD slice (the second round). Scratch at
@@ -235,6 +244,9 @@ DISPATCH_TABLE_SIZE = max(DispatchSlot) + 1
 # per 32-row m-tile.
 _SH_HEAD = 0
 _SH_HEAD2 = 1
+# mori shared expert: the x quant's claim head (4 rows a claim) and its count of rows written.
+_SH_XQ = 2
+_SH_XQ_DONE = 3
 # GEMM1 units stay on the producer-free CUs' CTAs while those CTAs take them all in this many turns each.
 _SH_FREE_ROUNDS = 2
 _SH_CNT = 16
@@ -1274,7 +1286,8 @@ def compile_mega_moe_stage1(
     num_dispatch_cu: int = 32, b_nt: int = 3, swiglu_limit: float = 0.0,
     g2_early: tuple = (0, 0), head_uniform: bool = False, g2_epi_lean: int = 0, direct_done: int = 0,
     tok_done: bool = False, tok_counters: bool = False, bf16_head_tokens: int = 0, stream_w: bool = False,
-    a_dtype: str = "fp8", act: str = "silu", v41_shared: int = 0, v41_shared_tile: tuple = (32, 128, 256),
+    a_dtype: str = "fp8", act: str = "silu", v41_shared: int = 0, v41_shared_tile: tuple = (32, 128, 256), v41_sh_free: int = 2,
+    v41_sh_ring: tuple = (),
     n_major: int = 0, comb_fp8_flat: bool = False,
     local_counts: bool = False, g1_pair: bool = False, g2_wide_fp8: bool = False,
     n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False, g2_steal: bool = False,
@@ -1291,7 +1304,7 @@ def compile_mega_moe_stage1(
     # mori: coh 0 = aiter's cache scope; 1 = every store into the small window written through; 2 = 1 plus system
     # acquires after the plan and combine waits. w2_args: W2, its scale and the output are launch arguments, not
     # table slots.
-    assert coh in (0, 1, 2) and not (w2_args and v41_shared)
+    assert coh in (0, 1, 2)
     # mori stamps (test only): see STAMP_VER.
     STAMPS = bool(stamps)
     # mori experiment (role P): skew_rows > 0 sets the n_major skew bit (and so g1_pair) from that many rows of the
@@ -1306,7 +1319,7 @@ def compile_mega_moe_stage1(
     # instead of loading them again past L2 (the kernel ends that much earlier).
     PLAN_FAST, PROD_LEAN, COMB_LEAN = int(plan_fast), bool(prod_lean), int(comb_lean)
     assert PLAN_FAST in (0, 1, 2, 3) and COMB_LEAN in (0, 1, 2, 3) and (coh or not (PROD_LEAN or COMB_LEAN & 1))
-    assert not PLAN_FAST & 1 or (not local_counts and not v41_shared and experts_per_rank <= 64)
+    assert not PLAN_FAST & 1 or (not local_counts and experts_per_rank <= 64)
     # prod_ptr: the producers' remote pointers from the peers' window bases (dispatch table, PEER_BASE_SLOTS) plus
     # the regions' offsets in the window (its value: mori small.peer_offsets; one load level less), and the counter
     # half from the parity word (= epoch & 1).
@@ -1325,7 +1338,7 @@ def compile_mega_moe_stage1(
     # bit 4 (with bit 1): every wave of a producer takes its CTA's token and quantizes and sends its share of the
     # row's chunks (wave w: chunks w, w + num_waves, ...); route j counts on wave j % num_waves. Only for a bucket
     # of at most num_dispatch_cu tokens (a launch of more traps).
-    assert not PROD_EARLY & 1 or (PROD_PTR and not local_counts and not sh_prod_xcd and not v41_shared)
+    assert not PROD_EARLY & 1 or (PROD_PTR and not local_counts and not sh_prod_xcd)
     # mori prod_spread (role F): a launch of at most this many tokens a rank spreads each token over the waves of its
     # producer CTA (route j's row and count on wave j % num_waves; 0: _SPREAD_MAX_TOKENS), so a route's counter
     # fetch-add returns behind one row of its wave instead of all the token's rows.
@@ -1337,7 +1350,7 @@ def compile_mega_moe_stage1(
     # those m-tiles' GEMM2 can start a round earlier. (A permutation of the claims: every unit runs as before.)
     G1_REV = int(g1_rev)
     assert G1_REV >= 0
-    assert not STAMPS or (num_cu * grid_mult <= STAMP_MAX_CTAS and not v41_shared)
+    assert not STAMPS or num_cu * grid_mult <= STAMP_MAX_CTAS
     # mori: coh >= 1 wide BF16 scatter store: 0 plain, 1 two 8 B system stores (slow), 2 (default) one 16 B sc0 sc1
     assert wide_wt in (-1, 0, 1, 2)
     wide_mode = (2 if wide_wt < 0 else wide_wt) if coh else 0
@@ -1376,14 +1389,19 @@ def compile_mega_moe_stage1(
     # before the CTA's combine ticket; each kind is claimed from its own counter of the rank.
     assert v41_shared in (0, 1, 2)
     if v41_shared:
-        assert swiglu_limit > 0 and not tok_done and NUM_WAVES == 4, "v41_shared: clamped SwiGLU, no tok_done"
-        assert v41_shared_in_layout(fuse_npes, experts_per_rank, model_dim, inter_dim), "v41_shared: V4.1 layouts"
+        # mori: the shared expert of MiniMax M3 (swigluoai, per-row 1x32 weight scales, shared_expert.py); its x is
+        # quantized in the kernel (make_shared_xquant) into the buffer of sh_args[0:2].
+        assert swiglu_limit > 0 and not tok_done and NUM_WAVES == 4, "v41_shared: clamped act, no tok_done"
+        assert act == "swigluoai", "v41_shared: the swigluoai shared expert"
+        assert shared_in_layout(fuse_npes, experts_per_rank, model_dim, inter_dim), "v41_shared: tile layout"
     # g1_pair 2: the pair unit only in the kernel with the shared expert.
     g1_pair = bool(v41_shared) if g1_pair == 2 else bool(g1_pair)
     sh_bm, sh_g1_cols, sh_g2_cols = (int(v) for v in v41_shared_tile)
     # 128-row m-tiles: the GEMM1 ring one weight step ahead over three stages, which fits the CTA's LDS.
     sh_ring = (1, 3, 2, 4) if sh_bm == 128 else None
-    sh_n1, sh_n2 = v41_shared_units(model_dim, inter_dim, sh_g1_cols, sh_g2_cols)
+    # mori v41_sh_ring (pf1, nbuf1, pf2, nbuf2): the GEMM1 / GEMM2 rings' weight steps in flight and A stages.
+    sh_ring = tuple(int(v) for v in v41_sh_ring) or sh_ring
+    sh_n1, sh_n2 = shared_units(model_dim, inter_dim, sh_g1_cols, sh_g2_cols)
     # sh_prod_xcd (v41_shared): the producers are the first-half workgroups of XCDs 1 .. sh_prod_xcds (workgroup b
     # runs on XCD b % 8, CU b // 8 of it), so the other XCDs' CUs, where the shared GEMM1 units run, hold none.
     SH_PROD_XCD = bool(sh_prod_xcd)
@@ -1473,7 +1491,7 @@ def compile_mega_moe_stage1(
     G1_SK_ALT = bool(g1_sk_alt) and bool(G1_SK)
     assert not G1_SK_ALT or g2_n_blocks == N_TILES, "g1_sk_alt: GEMM2 slices in GEMM1 unit space"
     assert not G1_SK or (sort_block_m == 32 and tile_n == 256 and not a_fp4 and not g1_pair and not n_major
-        and not g2_early[0] and not en_order and not v41_shared and not g2_steal and not sh_slice_w
+        and not g2_early[0] and not en_order and not g2_steal and not sh_slice_w
         and b_nt != 0), "g1_sk: bm 32 streamed GEMM1 only, no reordering / pairing / early / steal knobs"
     # The FP8 pair unit's ring (twice the rows, twice the bytes a row) fits the pool with 3 stages, weights 1 step ahead.
     ring_pfp, ring_nbp = (ring_pf1, ring_nb1) if a_fp4 else (1, 3)
@@ -1492,7 +1510,7 @@ def compile_mega_moe_stage1(
     assert not (PAIR_PLAN & 8 and PAIR_PLAN & 128), "pair_plan: bits 8 and 128 are two budgets"
     # bit 64: the pair body reads a row tile's activations one row tile ahead (gemm_ring a_ahead).
     assert not PAIR_PLAN or (sort_block_m == 64 and not g1_pair and not n_major and not en_order and not g2_steal
-        and not v41_shared and not local_counts), "pair_plan: 64-row m-tiles, without the pair / order knobs"
+        and not local_counts), "pair_plan: 64-row m-tiles, without the pair / order knobs"
     g1_a_bytes = gemm1_ring_lds_bytes(a_fp4=a_fp4, model_dim=model_dim, bm=sort_block_m, nw=NUM_WAVES, nbuf=ring_nb1)
     if g1_pair or PAIR_PLAN:
         g1_a_bytes = max(g1_a_bytes, gemm1_ring_lds_bytes(a_fp4=a_fp4, model_dim=model_dim, bm=2 * sort_block_m,
@@ -1519,7 +1537,7 @@ def compile_mega_moe_stage1(
     lds_pool_bytes = max(g1_a_bytes, (g2_scratch_off + (24 if G1_SK else 20 if G2_STEAL else 16) + 15) // 16 * 16)
     # The shared units run before and after the routed work, in the pool.
     if v41_shared:
-        lds_pool_bytes = max(lds_pool_bytes, v41_shared_lds_bytes(model_dim=model_dim, inter_dim=inter_dim,
+        lds_pool_bytes = max(lds_pool_bytes, shared_lds_bytes(model_dim=model_dim, inter_dim=inter_dim,
             bm=sh_bm, g1_cols=sh_g1_cols, ring=sh_ring))
     # The combine reducers spin until every CTA has taken its ticket, so no CTA may still be waiting for a
     # slot: the whole grid must be co-resident (2 CTAs per CU: <= 256 VGPRs and half the 160 KiB LDS, the
@@ -1604,6 +1622,8 @@ def compile_mega_moe_stage1(
         f"{'_px' if sh_prod_xcd else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
         f"{'_pc' if PROD_CNT_FIRST else ''}{f'_et{epi_tight}' if epi_tight else ''}"
         f"{f'_v41sh{v41_shared}m{sh_bm}n{sh_g1_cols}x{sh_g2_cols}' if v41_shared else ''}"
+        f"{f'f{v41_sh_free}' if v41_shared and v41_sh_free != _SH_FREE_ROUNDS else ''}"
+        f"{'r' + ''.join(str(int(v)) for v in v41_sh_ring) if v41_shared and v41_sh_ring else ''}"
         f"_a{str(float(swiglu_alpha)).replace('.', 'p')}_c{coh}{'_w2o' if w2_args else ''}{({0: '_ww0', 1: '', 2: '_wt16'}[wide_mode]) if coh else ''}"
         f"{f'_st{STAMP_VER}' if STAMPS else ''}{f'_sk{SKEW_ROWS}' if SKEW_ROWS else ''}"
         f"{f'_g1pf{G1_PF}' if G1_PF else ''}{f'_g2pf{G2_PF}' if G2_PF else ''}{f'_g1sk{G1_SK}' if G1_SK else ''}"
@@ -1813,7 +1833,7 @@ def compile_mega_moe_stage1(
                     launch_epoch, cache_modifier=_SC0_SC1_CACHE)
                 if const_expr(v41_shared):
                     # Every CTA made its last shared claims before its ticket.
-                    for head in range_constexpr(_SH_HEAD, _SH_HEAD2 + 1):
+                    for head in range_constexpr(_SH_HEAD, _SH_XQ_DONE + 1):
                         buf_copy_store(ptr_buf_tensor(_disp_ptr(DispatchSlot.SH_SYNC), fx.Int32), fx.Int32(head),
                             fx.Int32(0), cache_modifier=_SC0_SC1_CACHE)
 
@@ -2001,11 +2021,13 @@ def compile_mega_moe_stage1(
             # on another XCD); the m-tile's last GEMM1 unit raises its ready epoch and rewinds its count. A GEMM2
             # unit waits for that epoch and writes its BF16 rows into the combine output, past L2, before the CTA's
             # combine ticket (the reducers add the routed sum after every flag, this rank's last).
-            sh_g1 = make_v41_shared_gemm1(model_dim=model_dim, inter_dim=inter_dim, ksplit=v41_shared,
-                swiglu_limit=swiglu_limit, bm=sh_bm, g1_cols=sh_g1_cols, out_cm=_SC0_SC1_CACHE,
-                **({"pf": sh_ring[0], "nbuf": sh_ring[1]} if sh_ring else {}))
-            sh_g2 = make_v41_shared_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sh_bm, g2_cols=sh_g2_cols,
+            sh_g1 = make_shared_gemm1(model_dim=model_dim, inter_dim=inter_dim, ksplit=v41_shared,
+                swiglu_limit=swiglu_limit, swiglu_alpha=swiglu_alpha, bm=sh_bm, g1_cols=sh_g1_cols,
+                out_cm=_SC0_SC1_CACHE, **({"pf": sh_ring[0], "nbuf": sh_ring[1]} if sh_ring else {}))
+            sh_g2 = make_shared_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sh_bm, g2_cols=sh_g2_cols,
                 **({"pf": sh_ring[2], "nbuf": sh_ring[3]} if sh_ring else {}))
+            # mori: x's MXFP8 rows for GEMM1, quantized here (4 rows a claim, a wave a row), past L2.
+            sh_xq_row = make_shared_xquant(model_dim=model_dim, out_cm=_SC0_SC1_CACHE)
             lds_f32 = fx.recast_iter(fx.Float32, lds.pool.ptr)
             sh_tiles = (i32_cur_tok + fx.Int32(sh_bm - 1)) // fx.Int32(sh_bm)
             sh_g1_units = sh_tiles * fx.Int32(sh_n1)
@@ -2021,10 +2043,39 @@ def compile_mega_moe_stage1(
                 fx.barrier()
                 return fx.Int32(rocdl.readfirstlane(T.i32, Vec(sh_word_view.load())[0]))
 
+            def _sh_xquant():
+                # mori: claim 4 rows at a time, a wave quantizes a row; the CTA counts its rows once they are stored.
+                xq_active = fx.Int32(1) == fx.Int32(1)
+                while xq_active:
+                    xq_base = _sh_claim(_SH_XQ) * fx.Int32(NUM_WAVES)
+                    if xq_base < i32_cur_tok:
+                        xq_row = xq_base + fx.Int32(rocdl.readfirstlane(T.i32, tid // fx.Int32(64)))
+                        if xq_row < i32_cur_tok:
+                            sh_xq_row(
+                                x=fx.Int64(addr_in_tok) + fx.Int64(xq_row) * fx.Int64(model_dim * 2),
+                                xq=fx.Int64(comm_ops.wave_uniform_i64(sh_args[0])) + fx.Int64(xq_row)
+                                * fx.Int64(model_dim),
+                                xs=fx.Int64(comm_ops.wave_uniform_i64(sh_args[1])) + fx.Int64(xq_row)
+                                * fx.Int64(model_dim // 32),
+                                lane=tid & fx.Int32(63))
+                        fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                        fx.barrier()
+                        if tid == fx.Int32(0):
+                            xq_left = i32_cur_tok - xq_base
+                            comm_ops.atomic_add_agent(_sgpr_ptr(DispatchSlot.SH_SYNC) + fx.Int64(_SH_XQ_DONE * 4),
+                                (xq_left < fx.Int32(NUM_WAVES)).select(xq_left, fx.Int32(NUM_WAVES)))
+                    fx.barrier()
+                    xq_active = xq_base < i32_cur_tok
+
             def _sh_g1_unit(sh_u):
                 sh_x, sh_xs, sh_gu, sh_gus = (fx.Int64(comm_ops.wave_uniform_i64(a)) for a in sh_args[:4])
                 sh_sync = _sgpr_ptr(DispatchSlot.SH_SYNC)
                 sh_m1 = sh_u // fx.Int32(sh_n1)
+                # mori: every row of x quantized (written past L2) before the unit's loads.
+                if tid == fx.Int32(0):
+                    comm_ops.wait_i32_until_equals(sh_sync + fx.Int64(_SH_XQ_DONE * 4), i32_cur_tok)
+                fx.barrier()
+                comm_ops.invalidate_l1()
                 sh_g1(lds_base=lds_base_i32, lds_i8=lds_i8, lds_f32=lds_f32, x=sh_x, xs=sh_xs, w=sh_gu, sw=sh_gus,
                     q=_sgpr_ptr(DispatchSlot.SH_ACT), qs=_sgpr_ptr(DispatchSlot.SH_ACT_SCALE), m_tile=sh_m1,
                     n_tile=sh_u - sh_m1 * fx.Int32(sh_n1), rows=i32_cur_tok)
@@ -2046,12 +2097,17 @@ def compile_mega_moe_stage1(
                 fx.barrier()
                 # The activation went past L2 before the epoch: only this CU's L1 can be stale.
                 comm_ops.invalidate_l1()
+                sh_out = _sgpr_ptr(DispatchSlot.FC_OUT) if const_expr(w2_ptrs is None) else fx.Int64(
+                    comm_ops.wave_uniform_i64(w2_ptrs[2]))
                 sh_g2(lds_base=lds_base_i32, lds_i8=lds_i8, q=_sgpr_ptr(DispatchSlot.SH_ACT),
-                    qs=_sgpr_ptr(DispatchSlot.SH_ACT_SCALE), w=sh_dn, sw=sh_dns, out=_sgpr_ptr(DispatchSlot.FC_OUT),
+                    qs=_sgpr_ptr(DispatchSlot.SH_ACT_SCALE), w=sh_dn, sw=sh_dns, out=sh_out,
                     m_tile=sh_m2, n_tile=sh_v - sh_m2 * fx.Int32(sh_n2), rows=i32_cur_tok, out_cm=_SC0_SC1_CACHE)
                 fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
 
             def _sh_gemm1():
+                _stamp(ST["sh1s"])
+                _sh_xquant()
+                _stamp(ST["sh1q"])
                 sh_active = fx.Int32(1) == fx.Int32(1)
                 while sh_active:
                     sh_u = _sh_claim(_SH_HEAD)
@@ -2059,8 +2115,10 @@ def compile_mega_moe_stage1(
                         _sh_g1_unit(sh_u)
                     fx.barrier()
                     sh_active = sh_u < sh_g1_units
+                _stamp(ST["sh1e"])
 
             def _sh_gemm2():
+                _stamp(ST["sh2s"])
                 sh_active = fx.Int32(1) == fx.Int32(1)
                 while sh_active:
                     sh_v = _sh_claim(_SH_HEAD2)
@@ -2068,10 +2126,11 @@ def compile_mega_moe_stage1(
                         _sh_g2_unit(sh_v)
                     fx.barrier()
                     sh_active = sh_v < sh_g2_units
+                _stamp(ST["sh2e"])
 
             # Workgroups b and b + grid / 2 share a CU. A GEMM1 unit on a producer's CU slows its sends, and the
             # source flag waits for the slowest producer: the units go to the CTAs of the CUs without a producer,
-            # or to every CTA when those would need more than _SH_FREE_ROUNDS turns each.
+            # or to every CTA when those would need more than v41_sh_free (_SH_FREE_ROUNDS) turns each.
             sh_half = launch_grid_x // 2
             sh_free_ctas = 2 * (sh_half - planner_blocks - dispatch_blocks) if grid_mult == 2 else 0
             if const_expr(sh_free_ctas > 0):
@@ -2081,7 +2140,7 @@ def compile_mega_moe_stage1(
                     sh_lo = (cta < fx.Int32(sh_half)).select(cta, sh_mate)
                     sh_xcd = sh_lo & fx.Int32(7)
                     sh_free = ((sh_xcd == fx.Int32(0)) | (sh_xcd > fx.Int32(sh_prod_xcds))) & (sh_lo != fx.Int32(0))
-                if sh_free | (sh_g1_units > fx.Int32(_SH_FREE_ROUNDS * sh_free_ctas)):
+                if sh_free | (sh_g1_units > fx.Int32(v41_sh_free * sh_free_ctas)):
                     _sh_gemm1()
             else:
                 _sh_gemm1()
@@ -2117,6 +2176,8 @@ def compile_mega_moe_stage1(
                 safe = (lane < fx.Int32(fz_epr)).select(lane, fx.Int32(0))
                 rec = fx.Int64(comm_ops.wave_uniform_i64(_disp_ptr(DispatchSlot.SH_SYNC))) + fx.Int64(
                     fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)) * fx.Int64(PLAN_REC_STRIDE)
+                if const_expr(v41_shared):
+                    rec = rec + fx.Int64(PLAN_REC_SHARED_OFF)
                 count_in = fx.Int32(0)
                 if fx.Int32(rocdl.readfirstlane(T.i32, first_claim)) == fx.Int32(0):
                     _sources_acquire()
@@ -2847,6 +2908,41 @@ def compile_mega_moe_stage1(
         # operands between the halves.
         "llvm.passthrough": [["amdgpu-agpr-alloc", "0"]],
     }
+    if v41_shared and w2_args:
+        # mori: the shared expert's six addresses (x's MXFP8 buffer, its scales, gate_up and its scales, down and
+        # its scales), then W2, its scale and the output.
+
+        @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
+        def kernel_shw2(
+            out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
+            out_scale: fx.Tensor, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
+            addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_parity: fx.Int64, addr_expected: fx.Int64,
+            i32_rank: fx.Int32, addr_sh_x: fx.Int64, addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64,
+            addr_sh_gus: fx.Int64, addr_sh_dn: fx.Int64, addr_sh_dns: fx.Int64, addr_w2: fx.Int64,
+            addr_w2_scale: fx.Int64, addr_out: fx.Int64,
+        ):
+            stage1_body(out, x, w, scale_x, scale_w, out_scale, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx,
+                addr_in_wts, addr_parity, addr_expected, i32_rank,
+                (addr_sh_x, addr_sh_xs, addr_sh_gu, addr_sh_gus, addr_sh_dn, addr_sh_dns),
+                (addr_w2, addr_w2_scale, addr_out))
+
+        @flyc.jit
+        def launch_shw2(
+            out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
+            out_scale: fx.Tensor, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
+            addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_parity: fx.Int64, addr_expected: fx.Int64,
+            i32_rank: fx.Int32, addr_sh_x: fx.Int64, addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64,
+            addr_sh_gus: fx.Int64, addr_sh_dn: fx.Int64, addr_sh_dns: fx.Int64, addr_w2: fx.Int64,
+            addr_w2_scale: fx.Int64, addr_out: fx.Int64, stream: fx.Stream,
+        ):
+            kernel_shw2(
+                out, x, w, scale_x, scale_w, out_scale, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx,
+                addr_in_wts, addr_parity, addr_expected, i32_rank, addr_sh_x, addr_sh_xs, addr_sh_gu, addr_sh_gus,
+                addr_sh_dn, addr_sh_dns, addr_w2, addr_w2_scale, addr_out, value_attrs=value_attrs,
+            ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
+
+        return launch_shw2
+
     if v41_shared:
 
         @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])

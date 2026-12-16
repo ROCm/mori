@@ -361,7 +361,7 @@ class MegaMoeOp:
     def __init__(self, comm, *, experts: int, topk: int, hidden: int, inter: int, m_max: int,
                  expert_weights: MegaMoeWeights | None = None, swiglu_limit: float | None = None,
                  send_slack: float = 4.0, _head_rows: int | None = None, act: str = "silu",
-                 swiglu_alpha: float = 1.702, small: int | None = None):
+                 swiglu_alpha: float = 1.702, small: int | None = None, shared_inter: int | None = None):
         # fmt: on
         """``m_max``: the most tokens a rank passes in one call, a power of two up to 32768 (the
         windows are sized for it; token indices are packed with ``log2(m_max)`` bits). Past what one pass of
@@ -381,7 +381,13 @@ class MegaMoeOp:
         256 / 512 on a supported instance (gfx950 with 256 CUs, (world, experts per rank, hidden, inter,
         topk) == (8, 16, 6144, 3072, 4), uncached cco windows, ``act="swigluoai"``), else off; ``0``: off
         (the op without it); ``256`` / ``512``: on, ``ValueError`` when unsupported. Env ``MM_SMALL=auto|0|256|512``
-        overrides it (alike on every rank). It adds a third window (:meth:`vmm_bytes_for` counts it)."""
+        overrides it (alike on every rank). It adds a third window (:meth:`vmm_bytes_for` counts it).
+        ``shared_inter``: ``None`` / ``0`` (default): routed experts only. ``inter``: the call also computes the
+        layer's shared expert (weight 1.0, ``act`` / ``swiglu_alpha`` / ``swiglu_limit`` as the routed ones, MXFP8
+        weights in ``expert_weights.shared``: :func:`mori.ops.mega_moe.preshuffle_shared_weights`) and returns
+        ``bf16(f32(routed) + f32(shared))``, routed and shared each rounded to bf16 first (the framework's
+        ``routed.add_(shared)``). Needs ``act="swigluoai"`` and every call on the small path (the small path on,
+        ``m_max`` at most its capacity); otherwise ``ValueError``."""
         self._closed = True  # a failed constructor leaves close() a no-op
         self.prep = None
         self._small = None
@@ -454,6 +460,12 @@ class MegaMoeOp:
         if act == "swigluoai" and self.swiglu_limit is None:
             raise ValueError("swigluoai requires a swiglu_limit")
         self.act, self.swiglu_alpha = act, float(swiglu_alpha)
+        self.shared_inter = int(shared_inter or 0)
+        if self.shared_inter and (self.shared_inter != inter or act != "swigluoai"):
+            raise ValueError(
+                f"shared_inter={shared_inter}: the shared expert needs shared_inter == inter ({inter}) and "
+                f"act='swigluoai', got act={act!r}"
+            )
         # Token indices are packed with ``log2(max_tok)`` bits; the windows hold at least 16 rows, and one
         # pass's tokens (a call of more runs as several passes, _call_passes)
         self.m_max = m_max
@@ -483,6 +495,11 @@ class MegaMoeOp:
         self._small_coh = env("MM_SMALL_COH", 1) if self._small_cap else 0
         if self._small_coh not in (0, 1, 2):
             raise ValueError(f"MM_SMALL_COH must be 0, 1 or 2, got {self._small_coh}")
+        if self.shared_inter and not 0 < m_max <= self._small_cap:
+            raise ValueError(
+                f"shared_inter: the shared expert runs on the small path only; m_max={m_max} needs a small "
+                f"capacity >= m_max (small={self._small_cap})"
+            )
 
         try:
             # Stage1: dispatch window, counters and the receiver's tables.
@@ -595,6 +612,7 @@ class MegaMoeOp:
 
     def _agree_small(self, world: int) -> None:
         word = self._small_cap | (self._small_coh << 16) | (self.max_tok.bit_length() << 20)  # + the pass size
+        word |= bool(self.shared_inter) << 28  # the pass size takes bits 20-24
         word = torch.tensor([word], dtype=torch.int32, device=self.device)
         from_gpu_ptr(self.mem.ptr + self.off_comb, (1,), torch.int32).copy_(word)
         torch.cuda.synchronize()
@@ -603,19 +621,22 @@ class MegaMoeOp:
         self.comm.barrier()
         if len(set(got)) != 1:
             raise ValueError(
-                "ranks disagree on the small path or the pass size (capacity | coh << 16 | log2(pass) + 1 << 20 "
-                f"per rank: {got}): set small= / MM_SMALL / MM_SMALL_COH / MM_PASS_MAX alike on every rank"
+                "ranks disagree on the small path or the pass size (capacity | coh << 16 | log2(pass) + 1 << 20 | "
+                f"shared << 28 per rank: {got}): set small= / MM_SMALL / MM_SMALL_COH / MM_PASS_MAX / shared_inter= "
+                "alike on every rank"
             )
 
     # --- sizing -------------------------------------------------------------------------------
 
     @staticmethod
     def window_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
-                         send_slack: float = 4.0, _head_rows: int | None = None, small: int | None = None) -> int:
+                         send_slack: float = 4.0, _head_rows: int | None = None, small: int | None = None,
+                         shared_inter: int | None = None) -> int:
         """Bytes of the windows the constructor allocates. To size the communicator, use
         :meth:`vmm_bytes_for`, which adds the device communicators' resources. ``small`` (and
         ``MM_SMALL``) as the constructor's; auto counts the small window for every M3-shaped
-        ``m_max`` <= 512 (at least what the constructor allocates)."""
+        ``m_max`` <= 512 (at least what the constructor allocates). ``shared_inter`` as the constructor's: the
+        small path keeps the shared expert's buffers outside the windows (0 bytes here)."""
         if m_max < 1 or m_max & (m_max - 1):
             raise ValueError(f"m_max must be a power of two, got {m_max}")
         epr = experts // world_size
@@ -629,14 +650,15 @@ class MegaMoeOp:
 
     @staticmethod
     def vmm_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
-                      send_slack: float = 4.0, _head_rows: int | None = None, small: int | None = None) -> int:
+                      send_slack: float = 4.0, _head_rows: int | None = None, small: int | None = None,
+                      shared_inter: int | None = None) -> int:
         """The ``per_rank_vmm`` for ``Communicator.init`` that one instance needs: its windows
         (:meth:`window_bytes_for`) plus its two device communicators' resource windows and the
         rounding of each allocation to the VMM granularity. Add the needs of every other operator
         alive on the same communicator."""
         return MegaMoeOp.window_bytes_for(
             world_size, experts=experts, topk=topk, hidden=hidden, m_max=m_max,
-            send_slack=send_slack, _head_rows=_head_rows, small=small,
+            send_slack=send_slack, _head_rows=_head_rows, small=small, shared_inter=shared_inter,
         ) + _VMM_EXTRA
 
     # --- builds -------------------------------------------------------------------------------
@@ -837,6 +859,8 @@ class MegaMoeOp:
             st = torch.cuda.current_stream(self.device) if stream is None else stream
             self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st)
             return out_view
+        if self.shared_inter:
+            raise ValueError("shared_inter: the shared expert runs on the small path only (max_tokens > m_max?)")
         key = self._key(tokens)
         self.prep.no_plan = key[3]  # read by the GEMM1 build / arguments below
         b = self._build(key, x, topk_ids, topk_weights, w)
@@ -886,7 +910,7 @@ class MegaMoeOp:
         calls: list[tuple[int, int | None]] = []  # (tokens, max_tokens)
         if self._small is not None:
             hint = min(self._small_cap, self.m_max)
-            calls += [(b, hint) for b in self._small.buckets if b <= hint]
+            calls += [(t, hint) for t in self._small.warm_tokens(hint)]
         if self._small is None or self.m_max > self._small_cap:
             first: dict[tuple, int] = {}
             for tokens in range(1, min(self.m_max, self.max_tok) + 1):
@@ -956,7 +980,22 @@ class MegaMoeOp:
                 raise ValueError(f"{name} must hold {numel} bytes, got {nbytes}")
             if t.device != self.device:
                 raise ValueError(f"{name} must be on {self.device}, got {t.device}")
-        return MegaMoeWeights(*(t.contiguous().view(torch.uint8) for t in weights))
+        shared = None
+        if self.shared_inter:
+            if weights.shared is None:
+                raise ValueError(
+                    "this MegaMoeOp computes the shared expert (shared_inter): expert_weights needs shared= "
+                    "(preshuffle_weights(..., shared=preshuffle_shared_weights(...)))"
+                )
+            sw = weights.shared
+            n, h = 2 * self.shared_inter, self.hidden
+            for name, t, shape in (("w1", sw.w1, (n, h)), ("w1_scale", sw.w1_scale, (n, h // 32)),
+                                   ("w2", sw.w2, (h, n // 2)), ("w2_scale", sw.w2_scale, (h, n // 64))):
+                if tuple(t.shape) != shape or t.element_size() != 1 or t.device != self.device:
+                    raise ValueError(f"shared.{name} must be a one-byte {shape} on {self.device}, got "
+                                     f"{tuple(t.shape)} {t.dtype} on {t.device}")
+            shared = type(sw)(*(t.contiguous().view(torch.uint8) for t in sw))
+        return MegaMoeWeights(*(t.contiguous().view(torch.uint8) for t in weights[:4]), shared)
 
     def _check_inputs(self, x, ids, wts) -> int:
         tokens = int(x.shape[0])

@@ -26,6 +26,8 @@ The same layout as aiter's ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4`` (t
 because mori does not depend on aiter. For gfx950 only.
 """
 
+from __future__ import annotations
+
 from typing import NamedTuple
 
 import torch
@@ -74,11 +76,25 @@ def _shuffle_scale(s: torch.Tensor, experts: int, gate_up: bool) -> torch.Tensor
     return x.contiguous().view(s.shape)
 
 
-class MegaMoeWeights(NamedTuple):
-    """One MoE layer's experts on this rank, in the layout ``MegaMoeOp`` reads: what
-    :func:`preshuffle_weights` returns, or :meth:`from_aiter` wraps. The op accepts weights only in this
-    type, so tensors that were never preshuffled (same byte count, wrong order) are not taken by mistake.
-    """
+def _shuffle_fp8(w: torch.Tensor) -> torch.Tensor:
+    """``[N, K]`` one byte an element -> aiter's ``shuffle_weight(w, (16, 16))``: 16-row x 32-byte tiles, each
+    as two 16 x 16-byte halves."""
+    n, k = w.shape
+    return (
+        w.view(n // 16, 16, k // 32, 2, 16)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
+        .view(n, k)
+    )
+
+
+class MegaMoeSharedWeights(NamedTuple):
+    """One layer's shared expert in the layout ``MegaMoeOp(shared_inter=...)`` reads, the same on every rank:
+    E4M3 bytes in aiter's (16, 16) preshuffle (``shuffle_weight(w, (16, 16))``, as the dense MXFP8 GEMM reads
+    them) and row-major E8M0 1x32 scales, all ``uint8``: ``w1`` ``[2 * shared_inter, hidden]`` (rows
+    ``[gate | up]``), ``w1_scale`` ``[2 * shared_inter, hidden // 32]``, ``w2`` ``[hidden, shared_inter]``,
+    ``w2_scale`` ``[hidden, shared_inter // 32]``. Build it with :func:`preshuffle_shared_weights`, or wrap
+    tensors already in that layout with :meth:`from_preshuffled`."""
 
     w1: torch.Tensor
     w1_scale: torch.Tensor
@@ -86,7 +102,68 @@ class MegaMoeWeights(NamedTuple):
     w2_scale: torch.Tensor
 
     @classmethod
-    def from_aiter(cls, w1, w1_scale, w2, w2_scale) -> "MegaMoeWeights":
+    def from_preshuffled(cls, w1, w1_scale, w2, w2_scale) -> "MegaMoeSharedWeights":
+        """Wrap weights already in this layout (e.g. a framework's (16, 16)-preshuffled MXFP8 linears), checking
+        the shapes only."""
+        return _shared_checked(w1, w1_scale, w2, w2_scale)
+
+
+def _shared_checked(w1, w1_scale, w2, w2_scale) -> MegaMoeSharedWeights:
+    """The four tensors as contiguous ``uint8`` views, shapes checked (see :class:`MegaMoeSharedWeights`)."""
+    t = [x.contiguous().view(torch.uint8) for x in (w1, w1_scale, w2, w2_scale)]
+    if any(x.dim() != 2 for x in t):
+        raise ValueError("shared expert weights and scales must be 2-D")
+    n1, hidden = t[0].shape
+    inter = n1 // 2
+    want = (
+        (2 * inter, hidden),
+        (2 * inter, hidden // 32),
+        (hidden, inter),
+        (hidden, inter // 32),
+    )
+    if (
+        n1 % 32
+        or hidden % 32
+        or inter % 32
+        or any(tuple(x.shape) != w for x, w in zip(t, want))
+    ):
+        raise ValueError(
+            f"shared expert: w1 [2 * inter, hidden], w1_scale [2 * inter, hidden // 32], w2 [hidden, inter], "
+            f"w2_scale [hidden, inter // 32] (inter, hidden multiples of 32), got {[tuple(x.shape) for x in t]}"
+        )
+    return MegaMoeSharedWeights(*t)
+
+
+def preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale) -> MegaMoeSharedWeights:
+    """The shared expert's checkpoint weights in the layout ``MegaMoeOp(shared_inter=...)`` reads.
+
+    Inputs, row-major: ``ws1`` ``[2 * shared_inter, hidden]`` E4M3 (``torch.float8_e4m3fn`` or ``uint8``), rows
+    ``[gate | up]``; ``ws1_scale`` ``[2 * shared_inter, hidden // 32]`` E8M0 (``torch.float8_e8m0fnu`` or
+    ``uint8``), one per 32 values along K; ``ws2`` ``[hidden, shared_inter]`` and ``ws2_scale``
+    ``[hidden, shared_inter // 32]``: the same. About 58 MB a layer at MiniMax M3's shape. Run it once, at load
+    time."""
+    c = _shared_checked(ws1, ws1_scale, ws2, ws2_scale)
+    return MegaMoeSharedWeights(
+        _shuffle_fp8(c.w1), c.w1_scale, _shuffle_fp8(c.w2), c.w2_scale
+    )
+
+
+class MegaMoeWeights(NamedTuple):
+    """One MoE layer's experts on this rank, in the layout ``MegaMoeOp`` reads: what
+    :func:`preshuffle_weights` returns, or :meth:`from_aiter` wraps. The op accepts weights only in this
+    type, so tensors that were never preshuffled (same byte count, wrong order) are not taken by mistake.
+    ``shared``: the layer's shared expert (:class:`MegaMoeSharedWeights`), which an op built with
+    ``shared_inter`` needs and a routed-only op ignores.
+    """
+
+    w1: torch.Tensor
+    w1_scale: torch.Tensor
+    w2: torch.Tensor
+    w2_scale: torch.Tensor
+    shared: MegaMoeSharedWeights | None = None
+
+    @classmethod
+    def from_aiter(cls, w1, w1_scale, w2, w2_scale, *, shared=None) -> "MegaMoeWeights":
         """Wrap weights already shuffled for aiter's MegaMoE, without shuffling them again: aiter's
         ``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4`` (the ``is_guinterleave`` path) as of aiter
         ``bc55ab2cc``, the commit ``_vendor`` copies. Checks the shapes: ``w1`` ``[E, 2 * inter, hidden // 2]``
@@ -117,10 +194,10 @@ class MegaMoeWeights(NamedTuple):
                 raise ValueError(
                     f"{name} must hold {nbytes} bytes, got {t.numel() * t.element_size()}"
                 )
-        return cls(w1, w1_scale, w2, w2_scale)
+        return cls(w1, w1_scale, w2, w2_scale, shared)
 
 
-def preshuffle_weights(w1, w1_scale, w2, w2_scale) -> MegaMoeWeights:
+def preshuffle_weights(w1, w1_scale, w2, w2_scale, *, shared=None) -> MegaMoeWeights:
     """Return ``MegaMoeWeights(w1, w1_scale, w2, w2_scale)`` in the layout ``MegaMoeOp`` reads.
 
     Inputs, for this rank's ``E`` experts, row-major:
@@ -131,7 +208,8 @@ def preshuffle_weights(w1, w1_scale, w2, w2_scale) -> MegaMoeWeights:
       one per 32 values along K;
     * ``w2`` ``[E, hidden, inter // 2]`` and ``w2_scale`` ``[E * hidden, inter // 32]``: the same.
 
-    Run it once, at load time.
+    ``shared``: the layer's shared expert as :func:`preshuffle_shared_weights` returns it (for an op built with
+    ``shared_inter``). Run it once, at load time.
     """
     w1 = w1.contiguous().view(torch.uint8)
     w2 = w2.contiguous().view(torch.uint8)
@@ -143,7 +221,13 @@ def preshuffle_weights(w1, w1_scale, w2, w2_scale) -> MegaMoeWeights:
         _shuffle_scale(s1, E, gate_up=True),
         _shuffle_weight(w2, gate_up=False),
         _shuffle_scale(s2, E, gate_up=False),
+        shared,
     )
 
 
-__all__ = ["MegaMoeWeights", "preshuffle_weights"]
+__all__ = [
+    "MegaMoeSharedWeights",
+    "MegaMoeWeights",
+    "preshuffle_shared_weights",
+    "preshuffle_weights",
+]

@@ -252,6 +252,20 @@ with no host work. The weights are the same `MegaMoeWeights`.
   `out=` can be captured, the output pointer being a launch argument.
   `stats()` counts no small call, and `MM_TRACE` does not cover the path. An expert takes at most world x capacity
   rows a call, which distinct ids per token always respect.
+- **Shared expert.** `MegaMoeOp(..., shared_inter=inter)` (M3: 3072, `act="swigluoai"`) computes the rank's
+  shared expert in the same launch and returns `bf16(f32(routed) + f32(shared))`, bit for bit what ATOM's
+  `MiniMaxM3MLP` + `routed.add_(shared)` give (ATOM's Triton MXFP8 quant and swigluoai, AITER's 1x32 MXFP8 GEMMs
+  with their split-K). Weights: `preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale)` (E4M3 in aiter's (16,
+  16) preshuffle, row-major E8M0 1x32 scales, as ATOM holds them) passed as `preshuffle_weights(..., shared=)`.
+  The kernel quantizes x, runs the GEMM1 + swigluoai + quant units while the dispatch is in flight and the GEMM2
+  units into the output rows, and the combine adds the routed sum (`_vendor/small/shared_expert.py`). Small calls
+  only: the constructor refuses `shared_inter=` unless the small path is on and `m_max` <= its capacity.
+  Cost: the table at the end of this section. It costs more over the routed-only call than the ~11 us of HBM time
+  of its 58 MB: each unit streams its weight slice through a register ring (6 steps of GEMM1, 4 of GEMM2), so it is
+  bound by load latency, and each 64-row m-tile reads the weights again. Defaults (`config.shared_kwargs`): 32 x 64
+  x 128 tiles below 32 rows, 64 x 64 x 128 from 32; GEMM1 units on the CTAs of the CUs without a producer when one
+  turn holds them, else on every CTA; below 128 rows at most 224 producer CTAs; at EP4 bucket 64 (T 48-95) aiter's
+  GEMM1 claim order and W2 prefetch (`SH_AITER_KEYS`; the routed-only `g1_rev` / `g2_pf` there cost 4-15 us).
 - **Cache scope.** Every store into a small window is written through to
   memory (rows as 16-byte `sc0 sc1` stores, scales and route words as 4-byte
   ones, counters and flags as system atomics or stores), so no dirty window
@@ -260,6 +274,32 @@ with no host work. The weights are the same `MegaMoeWeights`.
   fences, which rely on the written-through stores), `2` adds a system-scope
   acquire after the source and combine waits (+2..6 us). Ranks that disagree
   on `small=` / `MM_SMALL` / `MM_SMALL_COH` get a ValueError at construction.
+- **Shared expert, measured without gain** (chain of 8 layers, EP8 unless noted): aiter's GEMM1 placement (the
+  producer-free CTAs for up to two turns: +19..+32 us where units take two turns); 64 x 128 x 256 units with ring 2
+  / 4 (9-19 us behind the narrow units); deeper GEMM2 ring 6 / 8 (level; split 2 spills); the shared GEMM2 right
+  after GEMM1 (+53..+65 us) or between the routed GEMM1 and GEMM2 (+50..+78, single call); 32-row tiles with ring
+  6 / 8 (level); 224 producers at bucket 128 (+3..+6 us).
+
+Shared expert in the launch, per call (MiniMax M3, a graph of 8 layer calls with their own weights,
+`mega_moe_bench.py --chain 8`, warm caches, `m_max` 512; us, the slowest rank's median; "+ dense": the routed-only
+call followed by ATOM's shared expert and the add; "fused - dense" with the arms in forward / reverse order). EP8:
+ahead of "+ dense" only at 16, 192 and 216 tokens (1-3 us), level at 160-176, 1-12 us behind elsewhere. EP4: ahead
+at 16-88 and 160-256 tokens (2-17 us), up to 5 us behind at 96-128, within 3 us at 1 and 512.
+
+| Tokens a rank | EP8 routed | EP8 + dense | EP8 `shared_inter=` | EP8 fused - dense | EP4 routed | EP4 + dense | EP4 `shared_inter=` | EP4 fused - dense |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 49.7 | 72.5 | 73.6 | +1.1 / +1.1 | 48.7 | 68.4 | 71.0 | +2.6 / -0.1 |
+| 16 | 95.8 | 118.2 | 116.7 | -1.5 / -1.1 | 158.1 | 179.6 | 173.0 | -6.6 / -4.3 |
+| 64 | 103.7 | 132.8 | 139.2 | +6.4 / +6.8 | 167.8 | 193.8 | 187.4 | -6.4 / -8.4 |
+| 88 | 111.9 | 146.9 | 150.6 | +3.7 / +2.8 | 172.9 | 206.0 | 204.0 | -2.0 / -2.6 |
+| 96 | 114.4 | 150.0 | 156.9 | +6.9 / +5.3 | 174.2 | 207.3 | 209.8 | +2.5 / +2.7 |
+| 128 | 121.6 | 158.1 | 163.8 | +5.7 / +5.8 | 180.6 | 214.1 | 218.7 | +4.6 / +0.5 |
+| 160 | 128.2 | 173.0 | 174.1 | +1.1 / -0.3 | 192.1 | 234.6 | 230.0 | -4.6 / -5.8 |
+| 176 | 133.3 | 178.2 | 178.6 | +0.4 / -0.9 | 200.9 | 244.5 | 236.2 | -8.3 / -8.3 |
+| 192 | 138.7 | 184.8 | 184.2 | -0.6 / -2.9 | 206.4 | 251.5 | 235.1 | -16.4 / -16.4 |
+| 216 | 150.8 | 195.9 | 192.8 | -3.1 / -3.3 | 215.9 | 258.9 | 247.6 | -11.3 / -11.0 |
+| 256 | 170.2 | 217.2 | 219.8 | +2.6 / +3.0 | 231.0 | 274.5 | 257.8 | -16.7 / -17.3 |
+| 512 | 277.8 | 337.5 | 349.0 | +11.5 / +7.4 | 332.2 | 394.6 | 391.3 | -3.3 / +0.2 |
 
 ## Limits
 
@@ -284,7 +324,7 @@ with no host work. The weights are the same `MegaMoeWeights`.
   group, so only that element is NaN.
 - The grid is persistent and has grid barriers. A kernel that waits on this
   one must not run at the same time.
-- The shared expert is not in the launch.
+- The shared expert is in the launch only on the small path (`shared_inter=`, Small calls).
 
 ## Changes from example 14
 
@@ -364,6 +404,14 @@ with no host work. The weights are the same `MegaMoeWeights`.
   zipf routing, and `experts == world`. GEMM1's K-half-major k-step and early
   round trips and the combine's loads-first loop on and off give bit-identical
   outputs at M3, `m_max` 16384, 1 to 16384 tokens and uneven counts.
+- Shared mode (`tests/python/cco/test_mega_moe_shared.py`, EP8 and EP4): bit
+  for bit against the routed-only op + ATOM's dense shared expert
+  (`mm_atom_ref.py`) + `routed.add_(shared)`: one instance, 1 to 512 tokens
+  (GEMM1 split 2 at 33-64 and 177-192), per-rank counts with empty ranks, a
+  late rank, 4 graph replays back to back with fresh inputs, and what the
+  constructor and a call refuse. In chains of 8 layers every fused call
+  matches its eager call bit for bit. The routed-only op compiles to the same
+  ISA and gives bit-identical outputs with the shared mode present.
 
 ## Files
 

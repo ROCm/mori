@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import re
 
 #: (world, experts per rank, hidden, inter, topk) of MiniMax M3 / M3.1 Flash at EP8
 LAYOUT = (8, 16, 6144, 3072, 4)
@@ -280,6 +281,13 @@ class SmallPath:
     ``cap``: token capacity per rank (256 / 512). ``coh``: cache-scope level of the kernel (0 = aiter as is).
     ``kmod``: the kernel module (``_vendor.small.kernel`` by default; aiter's ``mega_moe_small_m`` in the
     probe). ``knobs``: compile-kwarg overrides, ``{0: every bucket, bucket: that bucket}``.
+
+    Shared-expert mode (``op.shared_inter``): every launch also computes the rank's shared expert (MXFP8 weights in
+    ``w.shared``) and adds it to the routed sum (``_vendor/small/shared_expert.py``); its GEMM1 K split follows the
+    dense GEMM's for the call's rows (one kernel per bucket and split). Experiments: env ``MM_SH_TILE=rows,g1,g2``
+    sets the tile, ``MM_SH_RING=pf1,nb1,pf2,nb2`` the rings, ``MM_SH_FROM=rows`` the first bucket of the 64-row
+    tiles, ``MM_SH_FREE=n`` aiter's GEMM1 placement, ``MM_SH_DCU=n`` at most n producer CTAs, ``MM_SH_KSPLIT=1|2``
+    the split (then not bit-exact to the dense path).
     """
 
     def __init__(
@@ -294,6 +302,17 @@ class SmallPath:
         own = kmod is None
         if own:
             from ._vendor.small import kernel as kmod
+        self.shared = bool(getattr(op, "shared_inter", 0))
+        if self.shared and not own:
+            raise ValueError("shared-expert mode: the vendored small kernel only")
+        self._ks_forced = int(os.environ.get("MM_SH_KSPLIT", "0") or 0)
+        tile = os.environ.get("MM_SH_TILE", "").strip()
+        self._sh_tile = tuple(int(v) for v in re.split("[,x]", tile)) if tile else None
+        self._sh_free = os.environ.get("MM_SH_FREE", "").strip()
+        ring = os.environ.get("MM_SH_RING", "").strip()
+        self._sh_ring = tuple(int(v) for v in re.split("[,x]", ring)) if ring else None
+        self._sh_from = int(os.environ.get("MM_SH_FROM", "0") or 0)
+        self._sh_dcu = int(os.environ.get("MM_SH_DCU", "0") or 0)
         self.mem = self.win = None
         self._tabs: dict[tuple, torch.Tensor] = {}
         W, E, K, H, NI = op.world_size, op.epr, op.topk, op.hidden, op.inter
@@ -352,6 +371,9 @@ class SmallPath:
         self._nearest = cfg.nearest_token_bucket
         self._kw = {}
         drop = _drop_from_env()
+        if self.shared:
+            sh_keys = cfg.SH_AITER_KEYS.get(tuple(layout), {})
+            drop |= {(b, k) for b, keys in sh_keys.items() for k in keys}
         for b in self.buckets:
             kw = cfg.kernel_kwargs(
                 self.cap,
@@ -383,6 +405,8 @@ class SmallPath:
                 )
             for k in missing:
                 kw.pop(k)
+            if self.shared:
+                kw.update(cfg.shared_kwargs(b, num_dispatch_cu=kw["num_dispatch_cu"]))
             kw.update(knobs.get(0, {}))
             kw.update(knobs.get(b, {}))
             kw.update(extra)
@@ -449,10 +473,32 @@ class SmallPath:
             self.g2_ready = torch.zeros(blocks, **i32)
             self.plan_nv = torch.zeros(1, dtype=torch.int64, device=dev)
             self.send_cnt = torch.zeros(W * E + 1, **i32)
-            # plan_fast's per-XCD plan records (table word SH_SYNC, unused without the shared expert)
+            # plan_fast's per-XCD plan records (table word SH_SYNC); shared mode: the shared sync words, then them
             self.plan_rec = torch.zeros(
-                max(getattr(kmod, "PLAN_REC_BYTES", 0) // 4, 1), **i32
+                max(
+                    getattr(
+                        kmod, "SH_SYNC_BYTES" if self.shared else "PLAN_REC_BYTES", 0
+                    )
+                    // 4,
+                    1,
+                ),
+                **i32,
             )
+            self.sh_bufs = ()
+            if self.shared:
+                # x's MXFP8 rows and scales (the kernel quantizes them), the activation and its scales (m-tile
+                # padded); rank-local, outside the window
+                pad = -(-self.cap // 128) * 128
+                NS = op.shared_inter
+                self.sh_bufs = tuple(
+                    torch.zeros(n, dtype=torch.uint8, device=dev)
+                    for n in (
+                        self.cap * H,
+                        self.cap * H // 32,
+                        pad * NS,
+                        pad * NS // 32,
+                    )
+                )
             self.parity = torch.zeros(1, **i32)
             self.expected = torch.zeros(2, **i32)
             self.fc_cnt = torch.zeros(1, **i32)
@@ -471,6 +517,9 @@ class SmallPath:
                 device=dev,
             )
             t = [0] * max([_TABLE_SIZE] + [s + 1 for s in self._peer_slots])
+            if self.shared:
+                t[_SLOT["SH_ACT"]] = self.sh_bufs[2].data_ptr()
+                t[_SLOT["SH_ACT_SCALE"]] = self.sh_bufs[3].data_ptr()
             for i, (s, _) in enumerate(_P2P):
                 t[_SLOT[s]] = self.p2p[i].data_ptr()
             # prod_ptr: the peers' window bases
@@ -525,13 +574,52 @@ class SmallPath:
     def kwargs(self, bucket: int) -> dict:
         return dict(self._kw[bucket])
 
-    def _launcher(self, bucket: int):
-        f = self._launchers.get(bucket)
+    def _launcher(self, bucket: int, ksplit: int = 0):
+        f = self._launchers.get((bucket, ksplit))
         if f is None:
-            f = self._launchers[bucket] = self.kmod.compile_mega_moe_stage1(
-                **compile_kwargs(self._kw[bucket])
+            kw = dict(self._kw[bucket])
+            if ksplit:
+                from ._vendor.small import config as cfg
+
+                kw["v41_shared"] = ksplit
+                kw.update(
+                    cfg.shared_kwargs(
+                        bucket, ksplit, self._sh_from, kw["num_dispatch_cu"]
+                    )
+                )
+                if self._sh_tile:
+                    kw["v41_shared_tile"] = self._sh_tile
+                if self._sh_free:
+                    kw["v41_sh_free"] = int(self._sh_free)
+                if self._sh_ring:
+                    kw["v41_sh_ring"] = self._sh_ring
+                if self._sh_dcu:
+                    kw["num_dispatch_cu"] = min(kw["num_dispatch_cu"], self._sh_dcu)
+                    cfg.check_kwargs(self.cap, bucket, kw, self.layout)
+            f = self._launchers[(bucket, ksplit)] = self.kmod.compile_mega_moe_stage1(
+                **compile_kwargs(kw)
             )
         return f
+
+    def ksplit(self, tokens: int) -> int:
+        """Shared-expert mode: the call's GEMM1 K split (that of the dense gate_up GEMM for its rows; env
+        ``MM_SH_KSPLIT``); 0 without the shared expert."""
+        if not self.shared:
+            return 0
+        if self._ks_forced:
+            return self._ks_forced
+        from ._vendor.small.shared_expert import gate_up_ksplit
+
+        return gate_up_ksplit(
+            max(int(tokens), 1), self.op.hidden, self.op.shared_inter
+        )[0]
+
+    def warm_tokens(self, hint: int) -> list:
+        """One token count per kernel variant a call of at most ``hint`` tokens can launch (bucket, K split)."""
+        first = {}
+        for t in range(1, hint + 1):
+            first.setdefault((self.bucket(t), self.ksplit(t)), t)
+        return sorted(first.values())
 
     def table(self, out_ptr: int, w):
         """The dispatch table: one for every call when W2 and the output are launch arguments, else one per output
@@ -565,7 +653,7 @@ class SmallPath:
 
         if tokens == 0:
             x, topk_weights, topk_ids = self._idle
-        launch = self._launcher(self.bucket(tokens))
+        launch = self._launcher(self.bucket(tokens), self.ksplit(tokens))
         tab = self.table(out_ptr, w)
         st = torch.cuda.current_stream(self.device) if stream is None else stream
         args = [
@@ -584,6 +672,12 @@ class SmallPath:
             fx.Int64(self.expected.data_ptr()),
             fx.Int32(self.rank),
         ]
+        if self.shared:
+            sw = w.shared
+            args += [
+                fx.Int64(t.data_ptr())
+                for t in (*self.sh_bufs[:2], sw.w1, sw.w1_scale, sw.w2, sw.w2_scale)
+            ]
         if self._w2_args:
             args += [
                 fx.Int64(w.w2.data_ptr()),
