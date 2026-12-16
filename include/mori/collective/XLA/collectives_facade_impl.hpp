@@ -311,6 +311,8 @@ hipError_t CollectivesFacade::RunReduceScatter(const void* input, void* output, 
   if (groupDepth_ == 0) {
     return runReduceScatter(input, output, count, dt, op, stream, isAsync);
   }
+  // Every batch entry must emit a copy and its completion signal.
+  if (count == 0) return hipSuccess;
 
   // Inside a group: collect into the batch, issued when the group flushes it.
   // The pack check runs here so a bad call fails at its own call site.
