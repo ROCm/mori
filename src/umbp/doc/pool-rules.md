@@ -203,8 +203,16 @@ and `now_unix_s` is when this document was made, on the same clock: a reader
 takes rates over the difference of two `now_unix_s`, and sees a restart as a
 changed `started_unix_s`.
 
+`table_at_start`, beside each pool's `table`, is the table the store started
+with: the one `UMBP_POOL_RULES` gave the pool, or the built-in table. It does
+not change while the store runs, so a writer can put a pool back the way it
+started, and `table.version - table_at_start.version` is the number of times
+the pool's table has been replaced since.
+
 `eviction_watermarks`, at the top level, is the pair in force for each
-backend that evicts locally: `{"dram": {"tier": "DRAM", "high": 0.95, "low": 0.9}}`.
+backend that evicts locally, the pair it started with, and how many times the
+pair has been replaced since:
+`{"dram": {"tier": "DRAM", "high": 0.95, "low": 0.9, "version": 0, "at_start": {"high": 0.95, "low": 0.9}}}`.
 `SetEvictionWatermarks(tier, high, low, &error)` (Python
 `set_eviction_watermarks(tier, high, low)`) replaces, while the store runs, the
 pair of every backend of one medium (`"HBM"`, `"DRAM"` or `"SSD"`), or of the

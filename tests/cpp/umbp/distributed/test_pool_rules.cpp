@@ -617,11 +617,43 @@ TEST(PoolRules, AReadCountsForTheTierThatHeldTheKey) {
 
 TEST(PoolRules, TheStateCarriesItsTimeAndTheEvictionWatermarks) {
   Fixture f;
-  const std::string state = f.rules.StateJson({{"dram", TierType::DRAM, 0.9, 0.5}});
+  const std::string state = f.rules.StateJson({{"dram", TierType::DRAM, 0.9, 0.5, 0.95, 0.9, 2}});
   EXPECT_GE(StateNumber(state, {"now_unix_s"}), StateNumber(state, {"started_unix_s"})) << state;
   EXPECT_EQ(StateNumber(state, {"eviction_watermarks", "dram", "high"}), 0.9) << state;
   EXPECT_EQ(StateNumber(state, {"eviction_watermarks", "dram", "low"}), 0.5) << state;
+  EXPECT_EQ(StateNumber(state, {"eviction_watermarks", "dram", "at_start", "high"}), 0.95) << state;
+  EXPECT_EQ(StateNumber(state, {"eviction_watermarks", "dram", "at_start", "low"}), 0.9) << state;
+  EXPECT_EQ(StateNumber(state, {"eviction_watermarks", "dram", "version"}), 2) << state;
   EXPECT_NE(state.find("\"tier\":\"DRAM\""), std::string::npos) << state;
+}
+
+TEST(PoolRules, TheStateTellsTheTablesTheStoreStartedWith) {
+  // A writer puts a store back the way it started, and reads how far a table
+  // is from its start; neither can be told from the table in force alone.
+  Fixture f;
+  std::string error;
+  ASSERT_TRUE(f.rules.LoadJson(
+      R"({"pools": {"state": {"policy": "start", "rules": {"2": {"weight": 8}}}}})", &error))
+      << error;
+  ASSERT_TRUE(f.rules.SetTableJson("state", R"({"policy": "tuned", "rules": {"2": {"weight": 2}}})",
+                                   &error))
+      << error;
+  ASSERT_TRUE(
+      f.rules.SetTableJson("late", R"({"policy": "tuned", "default": {"weight": 4}})", &error))
+      << error;
+  const std::string state = f.rules.StateJson();
+  const auto table = [&state](const char* pool, const char* which, std::vector<std::string> path) {
+    path.insert(path.begin(), {"pools", pool, which});
+    return StateNumber(state, path);
+  };
+  EXPECT_EQ(table("state", "table", {"rules", "2", "weight"}), 2) << state;
+  EXPECT_EQ(table("state", "table", {"version"}), 2) << state;
+  EXPECT_EQ(table("state", "table_at_start", {"rules", "2", "weight"}), 8) << state;
+  EXPECT_EQ(table("state", "table_at_start", {"version"}), 1) << state;
+  // A pool the start-up tables did not name started with the built-in table.
+  EXPECT_EQ(table("late", "table", {"default", "weight"}), 4) << state;
+  EXPECT_EQ(table("late", "table_at_start", {"default", "weight"}), 1) << state;
+  EXPECT_EQ(table("late", "table_at_start", {"version"}), 0) << state;
 }
 
 TEST(PoolRules, AStoredKeyCanChangeClassAndKeepsItsRecency) {

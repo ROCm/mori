@@ -2533,6 +2533,12 @@ TEST(PeerPoolLocalEviction, WatermarksCanBeReplacedWhileThePoolRuns) {
   EXPECT_EQ(in_force.front().backend, "dram");
   EXPECT_EQ(in_force.front().tier, TierType::DRAM);
   EXPECT_EQ(in_force.front().high, 0.6);
+  // The pair it started with stands, and the one accepted change is counted
+  // (the two refused ones are not): what a writer needs to put it back, and to
+  // see that somebody else wrote.
+  EXPECT_EQ(in_force.front().high_at_start, 0.9);
+  EXPECT_EQ(in_force.front().low_at_start, 0.5);
+  EXPECT_EQ(in_force.front().version, 1u);
   EXPECT_EQ(in_force.front().low, 0.3);
 }
 

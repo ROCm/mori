@@ -374,6 +374,9 @@ bool PoolRules::LoadJson(std::string_view json, std::string* error) {
   }
   for (auto& [name, table] : parsed) {
     if (!SetTable(name, std::move(table), error)) return false;
+    std::lock_guard<std::mutex> lock(*lock_);
+    Pool& pool = pools_[PoolIndexLocked(name)];
+    pool.at_start = pool.table;
   }
   return true;
 }
@@ -825,6 +828,7 @@ std::string PoolRules::StateJson(const std::vector<EvictionWatermarks>& eviction
   struct PoolCopy {
     std::string name;
     PoolRuleTable table;
+    PoolRuleTable at_start;
     std::vector<std::pair<uint32_t, ClassStats>> classes;
   };
   std::vector<PoolCopy> pools;
@@ -835,7 +839,7 @@ std::string PoolRules::StateJson(const std::vector<EvictionWatermarks>& eviction
         std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     pools.reserve(pools_.size());
     for (const auto& pool : pools_) {
-      pools.push_back({pool.name, pool.table, {}});
+      pools.push_back({pool.name, pool.table, pool.at_start, {}});
       pools.back().classes.reserve(pool.classes.size());
       for (const auto& [tag, cls] : pool.classes) pools.back().classes.emplace_back(tag, cls.stats);
     }
@@ -851,6 +855,10 @@ std::string PoolRules::StateJson(const std::vector<EvictionWatermarks>& eviction
     fields["tier"].set_string_value(TierTypeName(entry.tier));
     fields["high"].set_number_value(entry.high);
     fields["low"].set_number_value(entry.low);
+    fields["version"].set_number_value(static_cast<double>(entry.version));
+    auto& at_start = *fields["at_start"].mutable_struct_value()->mutable_fields();
+    at_start["high"].set_number_value(entry.high_at_start);
+    at_start["low"].set_number_value(entry.low_at_start);
   }
   auto* edges = top["idle_bucket_upper_s"].mutable_list_value();
   for (size_t bucket = 0; bucket + 1 < kAgeBuckets; ++bucket) {
@@ -862,6 +870,7 @@ std::string PoolRules::StateJson(const std::vector<EvictionWatermarks>& eviction
     auto& entry =
         *(*pools_json->mutable_fields())[pool.name].mutable_struct_value()->mutable_fields();
     TableToStruct(pool.table, entry["table"].mutable_struct_value());
+    TableToStruct(pool.at_start, entry["table_at_start"].mutable_struct_value());
     auto* classes = entry["classes"].mutable_struct_value();
     for (const auto& [tag, stats] : pool.classes) {
       auto& fields = *(*classes->mutable_fields())[std::to_string(tag)]

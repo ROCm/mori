@@ -135,12 +135,17 @@ struct LocalEvictionMetrics {
   uint64_t master_keys = 0;   // of `keys`, those the candidate source ranked
 };
 
-// The eviction watermarks in force for one locally evicting backend.
+// The eviction watermarks in force for one locally evicting backend, the pair
+// it started with, and how many times the pair has been replaced since
+// (SetEvictionWatermarks): 0 = as started.
 struct EvictionWatermarks {
   std::string backend;
   TierType tier = TierType::UNKNOWN;
   double high = 0.0;
   double low = 0.0;
+  double high_at_start = 0.0;
+  double low_at_start = 0.0;
+  uint64_t version = 0;
 };
 
 // One stored object of a pool-rules class, as ListPoolObjects gives it: 32 bytes,

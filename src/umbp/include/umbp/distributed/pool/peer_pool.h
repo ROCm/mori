@@ -387,6 +387,12 @@ class PeerPool {
     double high = 0.0;
     double low = 0.0;
   };
+  // A locally evicting backend: its pair in force, the pair it was enabled
+  // with, and how many times SetEvictionWatermarks has replaced it since.
+  struct LocalEviction : LocalEvictionWatermarks {
+    LocalEvictionWatermarks at_start;
+    uint64_t version = 0;
+  };
   void WakeLocalEviction();  // put path: one atomic exchange, no capacity read
   void LocalEvictionLoop();
   void StopLocalEviction();
@@ -526,7 +532,7 @@ class PeerPool {
   // stop_local_evict_ and the worker's start.
   mutable std::mutex local_evict_mutex_;
   std::condition_variable local_evict_cv_;
-  std::map<uint32_t, LocalEvictionWatermarks> local_evict_;
+  std::map<uint32_t, LocalEviction> local_evict_;
   bool stop_local_evict_ = false;
   std::atomic<bool> local_evict_wake_{false};  // lets a put skip the lock
   std::thread local_evict_worker_;

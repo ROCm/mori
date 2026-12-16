@@ -191,7 +191,9 @@ class PoolRules {
   // Replace `pool`'s table.  False, with *error set, when the table is malformed.
   bool SetTable(const std::string& pool, PoolRuleTable table, std::string* error = nullptr);
   bool SetTableJson(const std::string& pool, std::string_view json, std::string* error = nullptr);
-  // {"pools": {"<pool>": <table>, ...}}
+  // {"pools": {"<pool>": <table>, ...}}: the tables a store is started with
+  // (UMBP_POOL_RULES).  The state tells each as its pool's table_at_start; a
+  // pool the file does not name started with the built-in table.
   bool LoadJson(std::string_view json, std::string* error = nullptr);
   bool LoadFile(const std::string& path, std::string* error = nullptr);
 
@@ -206,7 +208,8 @@ class PoolRules {
                const std::vector<uint32_t>& tags, const std::vector<uint64_t>& labels = {});
 
   // Tables and per-class counters as JSON (see doc/pool-rules.md), with the
-  // pool's eviction watermarks so one read shows every setting in force.
+  // pool's eviction watermarks so one read shows every setting in force, and
+  // beside each the one the store started with.
   std::string StateJson(const std::vector<EvictionWatermarks>& eviction = {}) const;
 
   // One slice of a listing of the stored objects: from `cursor` (0 to begin) it
@@ -352,6 +355,7 @@ class PoolRules {
   struct Pool {
     std::string name;
     PoolRuleTable table;
+    PoolRuleTable at_start;  // what LoadJson gave it; the built-in table without
     std::map<uint32_t, Class> classes;
   };
 

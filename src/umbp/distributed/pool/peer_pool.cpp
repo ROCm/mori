@@ -1840,7 +1840,16 @@ bool PeerPool::EnableLocalEviction(uint32_t backend_id, double high_watermark,
 
   std::lock_guard<std::mutex> lock(local_evict_mutex_);
   if (stop_local_evict_) return false;
-  local_evict_[backend_id] = LocalEvictionWatermarks{high_watermark, low_watermark};
+  // The pair a backend is first enabled with is the one it started with: the
+  // state tells it beside the one in force, so a tuned pair can be put back.
+  const auto [evicting, first] = local_evict_.try_emplace(backend_id);
+  evicting->second.high = high_watermark;
+  evicting->second.low = low_watermark;
+  if (first) {
+    evicting->second.at_start = LocalEvictionWatermarks{high_watermark, low_watermark};
+  } else {
+    ++evicting->second.version;
+  }
   if (!local_evict_worker_.joinable()) {
     local_evict_worker_ = std::thread(&PeerPool::LocalEvictionLoop, this);
   }
@@ -1894,7 +1903,9 @@ bool PeerPool::SetEvictionWatermarks(TierType tier, double high_watermark, doubl
     }
     for (auto& [backend_id, watermarks] : local_evict_) {
       if (!named(backends_->Get(backend_id))) continue;
-      watermarks = LocalEvictionWatermarks{high_watermark, low_watermark};
+      watermarks.high = high_watermark;
+      watermarks.low = low_watermark;
+      ++watermarks.version;
       ++changed;
       if (tier_graph_ == nullptr) continue;
       // The same pair for watermark offload, or a tier would go on offloading at
@@ -1924,7 +1935,8 @@ std::vector<EvictionWatermarks> PeerPool::EvictionWatermarksInForce() const {
     if (backend == nullptr) continue;
     const auto* entry = backends_->GetEntry(backend_id);
     out.push_back({entry == nullptr ? std::string(backend->Name()) : entry->name, backend->Tier(),
-                   watermarks.high, watermarks.low});
+                   watermarks.high, watermarks.low, watermarks.at_start.high,
+                   watermarks.at_start.low, watermarks.version});
   }
   return out;
 }
