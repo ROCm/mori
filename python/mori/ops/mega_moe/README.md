@@ -182,11 +182,11 @@ Three changes after example 14, for large token counts per rank:
 flash, EP8, `m_max` 8192, one MI355X node. Layer time is the slowest rank's
 median of 30 graph replays, 5 interleaved rounds:
 
-| tokens per rank | before (ms) | after (ms) | change |
+| tokens per rank | before (ms) | after (ms) | change (median of rounds) |
 |---:|---:|---:|---:|
-| 2048 | 0.678 | 0.670 | -8.2 us (-1.2 %), 5 / 5 rounds |
-| 4096 | 1.084 | 1.039 | -43.3 us (-4.0 %), 5 / 5 |
-| 8192 | 1.926 | 1.841 | -93.1 us (-4.8 %), 5 / 5 |
+| 2048 | 0.668 | 0.660 | -10.2 us (-1.5 %), faster in 4 / 5 rounds |
+| 4096 | 1.079 | 1.036 | -43.5 us (-4.0 %), 5 / 5 |
+| 8192 | 1.930 | 1.823 | -108.0 us (-5.6 %), 5 / 5 |
 
 ## Validation
 
