@@ -333,12 +333,15 @@ with no host work. The weights are the same `MegaMoeWeights`.
   turn holds them, else on every CTA; below 128 rows at most 224 producer CTAs; at EP4 bucket 64 (T 48-95) aiter's
   GEMM1 claim order and W2 prefetch (`SH_AITER_KEYS`; the routed-only `g1_rev` / `g2_pf` there cost 4-15 us). Per
   bucket on top (`SH_KWARGS`): fewer producer CTAs, so the units fit the producer-free CTAs and run while the rows
-  are sent (EP8 128 in buckets 32-256 and 32 in 512; EP4 160 / 192 / 176 / 64 / 32 in buckets 16 / 64 / 128 / 256
-  / 512), `prod_early=3` (EP8 buckets 64-256, EP4 128: its bit 4 needs a producer per row), and, during the plan
-  wait, one dword of every 128-byte line of the XCD's eighth of the shared gate_up
-  and its scales loaded (`pg_touch=16`; not bucket 512, nor EP8 bucket 16). Against the earlier defaults: EP8 T
-  32-512 -12..-35 us warm, EP4 T 72-512 -11..-41. Shared mode drops the routed-only `g1_hand`, `g_deal`,
-  `front_split` and `w2s_touch`.
+  are sent (EP8 128 in buckets 32-256 and 32 in 512, but 120 in bucket 16 so its rows go out sooner; EP4 160 /
+  192 / 176 / 64 / 32 in buckets 16 / 64 / 128 / 256 / 512), `prod_early=3` (EP8 buckets 64-256, EP4 128: its bit
+  4 needs a producer per row), and, during the plan wait, one dword of every 128-byte line of the XCD's eighth of
+  the shared gate_up and its scales loaded (`pg_touch=16`; not bucket 512, nor EP8 bucket 16; at EP8 buckets 128 /
+  176 / 256 spread over 32 / 24 / 36 CTAs of the XCD, and at EP4 bucket 128 also a dword per 64 KiB of the shared
+  down weight). EP4 buckets 16 / 32 (one shared m-tile, so each weight line is read once) stream the shared
+  weights past the caches (`sh_wcm=515`), and EP4 bucket 256 takes aiter's GEMM1 claim order. Against the earlier
+  defaults: EP8 T 32-512 -12..-35 us warm, EP4 T 72-512 -11..-41, and these rows another -1..-8 at T 12-47 and
+  -0.3..-8 at T 96-383. Shared mode drops the routed-only `g1_hand`, `g_deal`, `front_split` and `w2s_touch`.
 - **Cache scope.** Every store into a small window is written through to
   memory (rows as 16-byte `sc0 sc1` stores, scales and route words as 4-byte
   ones, counters and flags as system atomics or stores), so no dirty window
@@ -356,46 +359,53 @@ with no host work. The weights are the same `MegaMoeWeights`.
 Shared expert in the launch, per call (MiniMax M3, a graph of 8 layer calls with their own weights,
 `mega_moe_bench.py --chain 8`, warm caches, `m_max` 512; us, the slowest rank's median, mean of 4 runs: both arm
 orders on two nodes; "+ dense": the routed-only call followed by ATOM's shared expert and the add). EP8: ahead of
-"+ dense" from 64 tokens (10-20 us), level at 16, 3 us behind at 1. EP4: ahead from 16 tokens (7-38 us), 3 us
-behind at 1. Cold caches (1 GiB flushed before every replay): EP8 -6..-19 us from 64 tokens, +2 / +6 at 16 / 1;
-EP4 -5..-38 from 64, -1 / +7 at 16 / 1.
+"+ dense" at 16-320 tokens (3-28 us) and 384-512 (9-19 us), 3 us behind at 1, and 4-9 us behind at 321-383, where
+the sixth 64-row shared m-tile makes more shared GEMM1 units (288) than CTAs without a producer (254). EP4: ahead
+from 16 tokens (9-46 us), 3 us behind at 1. Cold caches (1 GiB flushed before every replay): the same signs, except
+EP8 at 16 tokens (level); at 1 token both EPs are 6 us behind.
 
 | Tokens a rank | EP8 routed | EP8 + dense | EP8 `shared_inter=` | EP8 fused - dense | EP4 routed | EP4 + dense | EP4 `shared_inter=` | EP4 fused - dense |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 51.2 | 69.8 | 72.9 | +3.1 | 48.6 | 66.8 | 69.6 | +2.8 |
-| 16 | 96.2 | 117.5 | 117.0 | -0.5 | 159.5 | 180.2 | 173.1 | -7.2 |
-| 64 | 104.9 | 132.7 | 122.6 | -10.1 | 168.8 | 197.3 | 186.7 | -10.6 |
-| 88 | 110.7 | 144.1 | 128.9 | -15.1 | 171.5 | 204.8 | 192.4 | -12.4 |
-| 96 | 112.3 | 147.1 | 132.0 | -15.1 | 172.4 | 205.2 | 195.7 | -9.4 |
-| 128 | 119.5 | 154.8 | 142.1 | -12.6 | 176.6 | 211.0 | 201.5 | -9.5 |
-| 144 | 122.4 | 166.0 | 154.1 | -11.9 | 180.3 | 222.4 | 209.8 | -12.6 |
-| 160 | 125.7 | 169.7 | 157.4 | -12.3 | 187.6 | 230.0 | 213.2 | -16.8 |
-| 176 | 130.4 | 175.2 | 161.3 | -13.8 | 194.4 | 238.0 | 219.0 | -19.0 |
-| 192 | 139.2 | 185.8 | 168.3 | -17.5 | 202.3 | 248.1 | 225.3 | -22.7 |
-| 208 | 146.9 | 190.0 | 177.6 | -12.5 | 207.6 | 250.6 | 232.4 | -18.2 |
-| 216 | 150.5 | 193.0 | 182.4 | -10.6 | 208.5 | 252.0 | 233.7 | -18.3 |
-| 256 | 167.9 | 211.2 | 197.1 | -14.1 | 229.7 | 275.0 | 244.3 | -30.6 |
-| 512 | 270.4 | 333.1 | 313.2 | -20.0 | 328.4 | 392.4 | 354.1 | -38.3 |
+| 1 | 50.5 | 69.0 | 71.7 | +2.6 | 48.0 | 66.5 | 69.0 | +2.5 |
+| 16 | 96.7 | 117.3 | 114.1 | -3.3 | 158.7 | 178.3 | 169.7 | -8.6 |
+| 64 | 104.8 | 133.3 | 122.9 | -10.4 | 170.1 | 196.6 | 187.3 | -9.3 |
+| 88 | 110.9 | 144.6 | 129.1 | -15.4 | 171.6 | 203.7 | 192.2 | -11.5 |
+| 96 | 112.7 | 146.9 | 132.1 | -14.8 | 171.7 | 203.7 | 194.4 | -9.3 |
+| 128 | 120.0 | 154.8 | 139.3 | -15.4 | 176.5 | 210.1 | 200.3 | -9.8 |
+| 144 | 122.5 | 165.9 | 151.2 | -14.7 | 180.3 | 221.8 | 207.9 | -13.9 |
+| 160 | 126.5 | 169.7 | 154.4 | -15.3 | 186.8 | 228.6 | 210.8 | -17.8 |
+| 176 | 131.3 | 175.5 | 157.9 | -17.5 | 194.2 | 237.1 | 216.6 | -20.5 |
+| 192 | 139.2 | 184.9 | 164.5 | -20.3 | 202.0 | 246.4 | 224.9 | -21.4 |
+| 208 | 145.9 | 189.7 | 174.5 | -15.2 | 206.8 | 249.5 | 231.1 | -18.4 |
+| 216 | 149.7 | 193.1 | 181.2 | -11.9 | 208.8 | 251.7 | 233.1 | -18.6 |
+| 256 | 168.1 | 211.2 | 193.8 | -17.4 | 230.8 | 274.0 | 244.5 | -29.6 |
+| 320 | 189.1 | 242.6 | 214.2 | -28.4 | 256.4 | 312.0 | 266.1 | -45.9 |
+| 352 | 196.1 | 251.3 | 255.9 | +4.5 | 269.3 | 326.1 | 284.5 | -41.6 |
+| 384 | 201.4 | 254.2 | 245.6 | -8.7 | 279.7 | 334.1 | 292.7 | -41.4 |
+| 512 | 265.7 | 327.9 | 308.7 | -19.2 | 329.4 | 391.0 | 354.9 | -36.2 |
 
 Against aiter's MegaMoE small kernel (the same setup; aiter: the faster of its M3.1 EP4 tune `small_m31` and `auto`
 per token count, with the same dense shared expert; in brackets the ratio mori / aiter):
 
 | Tokens a rank | EP8 routed | aiter routed | EP8 best with shared | aiter + dense | EP4 routed | aiter routed | EP4 best with shared | aiter + dense |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 51.2 | 58.1 (0.88) | 69.8 (+ dense) | 76.4 (0.91) | 48.6 | 55.1 (0.88) | 66.8 (+ dense) | 73.1 (0.91) |
-| 16 | 96.2 | 101.0 (0.95) | 117.0 (fused) | 122.0 (0.96) | 159.5 | 162.3 (0.98) | 173.1 (fused) | 182.9 (0.95) |
-| 64 | 104.9 | 111.3 (0.94) | 122.6 (fused) | 140.2 (0.87) | 168.8 | 173.3 (0.97) | 186.7 (fused) | 201.2 (0.93) |
-| 88 | 110.7 | 118.6 (0.93) | 128.9 (fused) | 154.0 (0.84) | 171.5 | 177.2 (0.97) | 192.4 (fused) | 211.7 (0.91) |
-| 96 | 112.3 | 127.3 (0.88) | 132.0 (fused) | 160.5 (0.82) | 172.4 | 192.4 (0.90) | 195.7 (fused) | 225.7 (0.87) |
-| 128 | 119.5 | 134.3 (0.89) | 142.1 (fused) | 169.9 (0.84) | 176.6 | 198.9 (0.89) | 201.5 (fused) | 234.1 (0.86) |
-| 144 | 122.4 | 138.8 (0.88) | 154.1 (fused) | 182.6 (0.84) | 180.3 | 202.7 (0.89) | 209.8 (fused) | 246.6 (0.85) |
-| 160 | 125.7 | 143.6 (0.88) | 157.4 (fused) | 188.7 (0.83) | 187.6 | 208.4 (0.90) | 213.2 (fused) | 252.3 (0.85) |
-| 176 | 130.4 | 148.1 (0.88) | 161.3 (fused) | 193.4 (0.83) | 194.4 | 215.1 (0.90) | 219.0 (fused) | 260.3 (0.84) |
-| 192 | 139.2 | 148.3 (0.94) | 168.3 (fused) | 194.7 (0.86) | 202.3 | 214.6 (0.94) | 225.3 (fused) | 260.2 (0.87) |
-| 208 | 146.9 | 154.1 (0.95) | 177.6 (fused) | 198.0 (0.90) | 207.6 | 219.9 (0.94) | 232.4 (fused) | 263.6 (0.88) |
-| 216 | 150.5 | 158.3 (0.95) | 182.4 (fused) | 202.8 (0.90) | 208.5 | 221.7 (0.94) | 233.7 (fused) | 266.0 (0.88) |
-| 256 | 167.9 | 204.5 (0.82) | 197.1 (fused) | 250.9 (0.79) | 229.7 | 238.8 (0.96) | 244.3 (fused) | 284.9 (0.86) |
-| 512 | 270.4 | 291.5 (0.93) | 313.2 (fused) | 354.4 (0.88) | 328.4 | 372.9 (0.88) | 354.1 (fused) | 435.4 (0.81) |
+| 1 | 50.5 | 57.2 (0.88) | 69.0 (+ dense) | 75.8 (0.91) | 48.0 | 54.8 (0.88) | 66.5 (+ dense) | 72.9 (0.91) |
+| 16 | 96.7 | 100.8 (0.96) | 114.1 (fused) | 121.8 (0.94) | 158.7 | 161.9 (0.98) | 169.7 (fused) | 182.6 (0.93) |
+| 64 | 104.8 | 111.7 (0.94) | 122.9 (fused) | 141.0 (0.87) | 170.1 | 173.6 (0.98) | 187.3 (fused) | 200.4 (0.93) |
+| 88 | 110.9 | 118.8 (0.93) | 129.1 (fused) | 154.8 (0.83) | 171.6 | 177.3 (0.97) | 192.2 (fused) | 212.7 (0.90) |
+| 96 | 112.7 | 127.3 (0.89) | 132.1 (fused) | 160.6 (0.82) | 171.7 | 193.1 (0.89) | 194.4 (fused) | 226.1 (0.86) |
+| 128 | 120.0 | 134.1 (0.89) | 139.3 (fused) | 170.0 (0.82) | 176.5 | 199.2 (0.89) | 200.3 (fused) | 235.3 (0.85) |
+| 144 | 122.5 | 138.5 (0.88) | 151.2 (fused) | 182.3 (0.83) | 180.3 | 203.0 (0.89) | 207.9 (fused) | 246.4 (0.84) |
+| 160 | 126.5 | 143.9 (0.88) | 154.4 (fused) | 188.5 (0.82) | 186.8 | 208.3 (0.90) | 210.8 (fused) | 252.7 (0.83) |
+| 176 | 131.3 | 147.8 (0.89) | 157.9 (fused) | 194.1 (0.81) | 194.2 | 214.7 (0.90) | 216.6 (fused) | 260.4 (0.83) |
+| 192 | 139.2 | 149.5 (0.93) | 164.5 (fused) | 194.8 (0.84) | 202.0 | 213.7 (0.95) | 224.9 (fused) | 259.6 (0.87) |
+| 208 | 145.9 | 153.8 (0.95) | 174.5 (fused) | 197.5 (0.88) | 206.8 | 219.6 (0.94) | 231.1 (fused) | 262.9 (0.88) |
+| 216 | 149.7 | 158.4 (0.95) | 181.2 (fused) | 202.4 (0.90) | 208.8 | 222.0 (0.94) | 233.1 (fused) | 266.4 (0.88) |
+| 256 | 168.1 | 204.6 (0.82) | 193.8 (fused) | 250.9 (0.77) | 230.8 | 239.1 (0.97) | 244.5 (fused) | 285.4 (0.86) |
+| 320 | 189.1 | 221.5 (0.85) | 214.2 (fused) | 277.9 (0.77) | 256.4 | 265.5 (0.97) | 266.1 (fused) | 323.2 (0.82) |
+| 352 | 196.1 | 229.2 (0.86) | 251.3 (+ dense) | 288.1 (0.87) | 269.3 | 278.9 (0.97) | 284.5 (fused) | 338.0 (0.84) |
+| 384 | 201.4 | 236.5 (0.85) | 245.6 (fused) | 292.9 (0.84) | 279.7 | 291.1 (0.96) | 292.7 (fused) | 346.3 (0.85) |
+| 512 | 265.7 | 288.8 (0.92) | 308.7 (fused) | 352.3 (0.88) | 329.4 | 376.5 (0.87) | 354.9 (fused) | 438.9 (0.81) |
 
 ## Limits
 

@@ -304,9 +304,10 @@ def moe_forward(layer, x, topk_weights, topk_ids, max_tokens):
   instance with `m_max=512` and `shared_inter=`, pick the instance per call by
   `max_tokens` (the same on every rank: `<= 512` takes it), and add the shared
   expert in the model for the large instance's calls; size the communicator
-  for both. Its cost is in the table after this list: it saves 10-20 us per
-  layer at EP8 from 64 tokens a rank and 7-38 us at EP4 from 16, so it is the
-  faster choice for decode graphs from those sizes.
+  for both. Its cost is in the table after this list: for decode graphs it is
+  the faster choice at EP4 from 16 tokens a rank (by 9-46 us per layer) and at
+  EP8 from 16 tokens (by 3-28 us), except EP8 graphs of 321-383 tokens, where
+  the routed-only call plus the model's shared expert is 4-9 us faster.
 - **Shared expert.** Otherwise compute it in the model and add it to the
   output, on the same stream, before or after the call. It cannot run beside
   the call on a side stream. The grid fills every CU, and a workgroup that
@@ -342,27 +343,31 @@ def moe_forward(layer, x, topk_weights, topk_ids, max_tokens):
 calls with their own weights, warm caches, `m_max` 512; us per call, the
 slowest rank's median, mean of 4 runs (both arm orders on two nodes). "+ dense"
 is the routed-only call followed by ATOM's shared expert and the add. At EP8
-`shared_inter=` is ahead of "+ dense" from 64 tokens (by 10-20 us), level at
-16 and 3 us behind at 1. At EP4 it is ahead from 16 tokens (by 7-38 us) and 3
-us behind at 1. With cold caches the signs are the same, except EP8 at 16
-tokens (+2 us).
+`shared_inter=` is ahead of "+ dense" at 16-320 tokens (by 3-28 us) and at
+384-512 (by 9-19 us), 3 us behind at 1 and 4-9 us behind at 321-383. At EP4 it
+is ahead from 16 tokens (by 9-46 us) and 3 us behind at 1. With cold caches the
+signs are the same, except EP8 at 16 tokens (level); at 1 token both EPs are 6
+us behind.
 
 | Tokens a rank | EP8 routed | EP8 + dense | EP8 `shared_inter=` | EP8 fused - dense | EP4 routed | EP4 + dense | EP4 `shared_inter=` | EP4 fused - dense |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 51.2 | 69.8 | 72.9 | +3.1 | 48.6 | 66.8 | 69.6 | +2.8 |
-| 16 | 96.2 | 117.5 | 117.0 | -0.5 | 159.5 | 180.2 | 173.1 | -7.2 |
-| 64 | 104.9 | 132.7 | 122.6 | -10.1 | 168.8 | 197.3 | 186.7 | -10.6 |
-| 88 | 110.7 | 144.1 | 128.9 | -15.1 | 171.5 | 204.8 | 192.4 | -12.4 |
-| 96 | 112.3 | 147.1 | 132.0 | -15.1 | 172.4 | 205.2 | 195.7 | -9.4 |
-| 128 | 119.5 | 154.8 | 142.1 | -12.6 | 176.6 | 211.0 | 201.5 | -9.5 |
-| 144 | 122.4 | 166.0 | 154.1 | -11.9 | 180.3 | 222.4 | 209.8 | -12.6 |
-| 160 | 125.7 | 169.7 | 157.4 | -12.3 | 187.6 | 230.0 | 213.2 | -16.8 |
-| 176 | 130.4 | 175.2 | 161.3 | -13.8 | 194.4 | 238.0 | 219.0 | -19.0 |
-| 192 | 139.2 | 185.8 | 168.3 | -17.5 | 202.3 | 248.1 | 225.3 | -22.7 |
-| 208 | 146.9 | 190.0 | 177.6 | -12.5 | 207.6 | 250.6 | 232.4 | -18.2 |
-| 216 | 150.5 | 193.0 | 182.4 | -10.6 | 208.5 | 252.0 | 233.7 | -18.3 |
-| 256 | 167.9 | 211.2 | 197.1 | -14.1 | 229.7 | 275.0 | 244.3 | -30.6 |
-| 512 | 270.4 | 333.1 | 313.2 | -20.0 | 328.4 | 392.4 | 354.1 | -38.3 |
+| 1 | 50.5 | 69.0 | 71.7 | +2.6 | 48.0 | 66.5 | 69.0 | +2.5 |
+| 16 | 96.7 | 117.3 | 114.1 | -3.3 | 158.7 | 178.3 | 169.7 | -8.6 |
+| 64 | 104.8 | 133.3 | 122.9 | -10.4 | 170.1 | 196.6 | 187.3 | -9.3 |
+| 88 | 110.9 | 144.6 | 129.1 | -15.4 | 171.6 | 203.7 | 192.2 | -11.5 |
+| 96 | 112.7 | 146.9 | 132.1 | -14.8 | 171.7 | 203.7 | 194.4 | -9.3 |
+| 128 | 120.0 | 154.8 | 139.3 | -15.4 | 176.5 | 210.1 | 200.3 | -9.8 |
+| 144 | 122.5 | 165.9 | 151.2 | -14.7 | 180.3 | 221.8 | 207.9 | -13.9 |
+| 160 | 126.5 | 169.7 | 154.4 | -15.3 | 186.8 | 228.6 | 210.8 | -17.8 |
+| 176 | 131.3 | 175.5 | 157.9 | -17.5 | 194.2 | 237.1 | 216.6 | -20.5 |
+| 192 | 139.2 | 184.9 | 164.5 | -20.3 | 202.0 | 246.4 | 224.9 | -21.4 |
+| 208 | 145.9 | 189.7 | 174.5 | -15.2 | 206.8 | 249.5 | 231.1 | -18.4 |
+| 216 | 149.7 | 193.1 | 181.2 | -11.9 | 208.8 | 251.7 | 233.1 | -18.6 |
+| 256 | 168.1 | 211.2 | 193.8 | -17.4 | 230.8 | 274.0 | 244.5 | -29.6 |
+| 320 | 189.1 | 242.6 | 214.2 | -28.4 | 256.4 | 312.0 | 266.1 | -45.9 |
+| 352 | 196.1 | 251.3 | 255.9 | +4.5 | 269.3 | 326.1 | 284.5 | -41.6 |
+| 384 | 201.4 | 254.2 | 245.6 | -8.7 | 279.7 | 334.1 | 292.7 | -41.4 |
+| 512 | 265.7 | 327.9 | 308.7 | -19.2 | 329.4 | 391.0 | 354.9 | -36.2 |
 
 **Coming from aiter's `MegaMoEV2`.**
 
