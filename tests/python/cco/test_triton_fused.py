@@ -38,8 +38,8 @@ tile order and the transport must not change a bit:
   output has to be the split one's on every rank.
 * A consumer (ag_gemm, a2a_gemm) runs gemm-only, split and fused, and every
   output has to be gemm-only's. Then ``--back-to-back`` calls, a different rank
-  held before each, have to validate, and the negative control, ``--no-gate``,
-  has to fail.
+  held before each, have to validate, and the negative control, ``--no-gate``
+  with the same held calls, has to fail.
 
 A pull request runs ptpc, the one format of every op; ``ci_full`` adds the
 producers' BF16, blockscale and mxfp8.
@@ -267,13 +267,15 @@ def test_ag_gemm_lands_gemm_onlys_bytes_and_needs_its_gate():
     calls back to back, a different rank held before each, validate and land
     the same bytes. The fused kernel without its gate fails: it reads the peers'
     rows before they arrive. It runs in its own order because the hook's walk
-    puts this rank's own rows first, which gives the peers' rows time to land."""
+    puts this rank's own rows first, which gives the peers' rows time to land,
+    and back to back, so a held rank's rows are certain to be late."""
     runs = {
         "gemm-only": "--mode gemm-only",
         "split": "--mode split-sdma --back-to-back 8",
         "fused": "--mode fused-sdma --chunks 2 --back-to-back 8",
         "fused-own": "--mode fused-sdma --chunks 1 --triton-order own --back-to-back 8",
-        "no-gate": "--mode fused-sdma --chunks 1 --triton-order own --no-gate",
+        "no-gate": "--mode fused-sdma --chunks 1 --triton-order own --no-gate "
+        "--back-to-back 8",
     }
     records = _launch(
         "ag_gemm/bench_ag_gemm.py", [[*AG_GEMM, *a.split()] for a in runs.values()]
@@ -300,11 +302,12 @@ def test_a2a_gemm_lands_gemm_onlys_bytes_and_needs_its_gate():
     """Split and fused validate, the fused GEMM on the hook's walk (two bands) and
     on its own order (one), with gemm-only's output for both operand sets, then
     back to back, a different rank held before each call. The fused kernel
-    without its gate fails: it reads the peers' K segments before they arrive."""
+    without its gate fails: it reads the peers' K segments before they arrive,
+    certainly a held rank's in its back-to-back calls."""
     runs = [
         "--modes gemm-only split-sdma fused-sdma --chunks 2 --back-to-back 8",
         "--modes fused-sdma --chunks 1 --triton-order own --back-to-back 8",
-        "--modes fused-sdma --chunks 1 --triton-order own --no-gate",
+        "--modes fused-sdma --chunks 1 --triton-order own --no-gate --back-to-back 8",
     ]
     records = _launch(
         "a2a_gemm/bench_a2a_gemm.py",
