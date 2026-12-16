@@ -48,6 +48,14 @@ and mori only; ``mori.umbp`` (the native module) is imported when a command runs
         `apply` object a line, and why on stderr. It reaches no store. --pages: a log of metrics
         pages beside a log of states alone. --protect: classes that keep their rule (the ones a
         key of another class cannot be used without).
+    mori umbp settings [--host 127.0.0.1] [--port 9400] [--admin-key-env NAME | --open-writes]
+                       [--metrics-url URL] [--window 3600] [--every 30] [--chain kv] [--tiers ...]
+                       [--protect ...] [--address ...]
+        serves the store's rules and watermarks as one settings document at /settings
+        (mori.umbp_tuning.settings): GET reads it, POST writes several values whole or not at
+        all. It runs until stopped. A write needs the credential the environment variable NAME
+        holds; --open-writes checks none (an address that only a gateway reaches). Its advice
+        is read from the samples of the last --window seconds, one every --every.
 
 Watermarks, run-time parameters and the object listing need a store that has them; without, the
 command says so and exits non-zero. A change the store rejects leaves what was in force.
@@ -100,7 +108,9 @@ def main(argv=None, stdin=None) -> None:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("cmd", choices=("state", "apply", "objects", "profile", "tune"))
+    ap.add_argument(
+        "cmd", choices=("state", "apply", "objects", "profile", "tune", "settings")
+    )
     ap.add_argument(
         "--address",
         help=f"the standalone server's socket (else the environment's {ADDRESS_ENV})",
@@ -130,9 +140,31 @@ def main(argv=None, stdin=None) -> None:
         "--for", dest="for_s", type=float, default=3600.0, help="profile: seconds"
     )
     ap.add_argument(
-        "--every", type=float, default=30.0, help="profile: seconds between two samples"
+        "--every",
+        type=float,
+        default=30.0,
+        help="profile, settings: seconds between two samples",
     )
-    ap.add_argument("--metrics-url", help="profile: the store's Prometheus page")
+    ap.add_argument(
+        "--metrics-url", help="profile, settings: the store's Prometheus page"
+    )
+    ap.add_argument("--host", default="127.0.0.1", help="settings: where it listens")
+    ap.add_argument("--port", type=int, default=9400, help="settings: its port")
+    ap.add_argument(
+        "--admin-key-env",
+        help="settings: the environment variable that holds the management credential",
+    )
+    ap.add_argument(
+        "--open-writes",
+        action="store_true",
+        help="settings: a write needs no credential (only behind a gateway that checks)",
+    )
+    ap.add_argument(
+        "--window",
+        type=float,
+        default=3600.0,
+        help="settings: seconds of samples the advice is read from",
+    )
     ap.add_argument("--profile", help="tune: a profile file")
     ap.add_argument(
         "--pages", help="tune: a log of metrics pages beside a log of states"
@@ -144,13 +176,15 @@ def main(argv=None, stdin=None) -> None:
         help="tune: the share of the keys asked for again the store should last for",
     )
     ap.add_argument(
-        "--chain", default="kv", help="tune: the chain pools, comma-separated"
+        "--chain", default="kv", help="tune, settings: the chain pools, comma-separated"
     )
-    ap.add_argument("--tiers", help="tune: the store's media, top first (DRAM,SSD)")
+    ap.add_argument(
+        "--tiers", help="tune, settings: the store's media, top first (DRAM,SSD)"
+    )
     ap.add_argument(
         "--protect",
         default="",
-        help="tune: classes that keep their rule, comma-separated (umbp.<pool>.<tag>)",
+        help="tune, settings: classes that keep their rule, comma-separated (umbp.<pool>.<tag>)",
     )
     a = ap.parse_args(argv)
     if a.cmd == "tune":
@@ -167,6 +201,8 @@ def main(argv=None, stdin=None) -> None:
         return objects(c, a.slice_us, a.gap_us, a.budget_s)
     if a.cmd == "profile":
         return profile(c, a)
+    if a.cmd == "settings":
+        return settings(c, a)
     wrote = ""
     if a.cmd == "apply":
         try:
@@ -232,6 +268,40 @@ def profile(c, a) -> None:
             write,
         )
     print(f"{n} samples in {a.out}", file=sys.stderr)
+
+
+def settings(c, a) -> None:
+    import threading
+    from urllib.request import urlopen
+
+    from mori.umbp_tuning import settings as api
+
+    key = os.environ.get(a.admin_key_env, "") if a.admin_key_env else ""
+    if a.admin_key_env and not key:
+        sys.exit(f"settings: the environment has no {a.admin_key_env}")
+    if not key and not a.open_writes:
+        print(
+            "settings: no --admin-key-env: every write is refused (403)",
+            file=sys.stderr,
+        )
+
+    def page() -> str:
+        with urlopen(a.metrics_url, timeout=10) as r:
+            return r.read().decode()
+
+    store = api.Store(
+        c,
+        chain=tuple(x for x in a.chain.split(",") if x),
+        tiers=tuple(a.tiers.split(",")) if a.tiers else None,
+        protect=tuple(x for x in a.protect.split(",") if x),
+        page=page if a.metrics_url else None,
+        window_s=a.window,
+        every_s=a.every,
+    )
+    server = api.serve(store, a.host, a.port, admin_key=key, open_writes=a.open_writes)
+    threading.Thread(target=store.keep_sampling, daemon=True).start()
+    print("http://%s:%d/settings" % server.server_address[:2], flush=True)
+    server.serve_forever()
 
 
 def tune(a) -> None:

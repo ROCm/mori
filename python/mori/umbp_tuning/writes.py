@@ -87,17 +87,23 @@ def table_write(
     return {"policy": policy, "default": default, "rules": rules}
 
 
-def marks_plan(st: dict, values: Mapping[str, float]):
+def marks_plan(st: dict, values: Mapping[str, float], start: dict | None = None):
     """(error, tier -> [high, low] to set) for `values` (`umbp.watermarks.<tier>.<high|low>`).
-    A watermark may drop by at most MARK_STEP in one write: a drop evicts at once."""
-    old, want = marks(st), {}
+    A watermark may drop by at most MARK_STEP in one write: a drop evicts at once. `start`: the
+    state as the store started (state.at_start); a drop that ends no lower than the value the
+    store started with is taken whatever its size: that pair is the operator's own."""
+    old, want, began = marks(st), {}, marks(start) if start else {}
     for name, v in values.items():
         tier, which = name.split(".")[2:]
         if tier not in old:
             return f"tier {tier}: its backends' watermarks disagree or are missing", {}
         want.setdefault(tier, list(old[tier]))[which == "low"] = v
     for tier, pair in want.items():
-        if any(o - n > MARK_STEP + 1e-9 for o, n in zip(old[tier], pair)):
+        floor = began.get(tier, (None, None))
+        if any(
+            o - n > MARK_STEP + 1e-9 and (s is None or n < s - 1e-9)
+            for o, n, s in zip(old[tier], pair, floor)
+        ):
             return (
                 f"invalid: tier {tier}: a watermark may drop by at most {MARK_STEP} in one write",
                 {},

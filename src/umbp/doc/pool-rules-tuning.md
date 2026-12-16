@@ -66,6 +66,7 @@ mori umbp objects --address unix:/tmp/umbp.sock > objects.bin
 | `proposals` | `counted()`: two findings from counts alone; `dense()`: changes ranked by what a class's bytes earn |
 | `writes` | The whole table to send for a few changed values; the watermark pairs to set, one step at a time |
 | `autotune` | One table from a recorded profile of the store: `record()`, `tune()`, `compare()` |
+| `settings` | The rules and watermarks as one settings document over HTTP: `Store.get()`, `Store.post()`, `serve()` |
 
 Names are the same everywhere: a rule field is `umbp.<pool>.<tag>.<field>`, a watermark is
 `umbp.watermarks.<tier>.<high|low>`, a metric of a class is `umbp.<pool>.<tag>.<what>_per_s`.
@@ -180,6 +181,46 @@ chain keys asked for again were dropped under the tuned table too); at 48 what i
 the engine's stock settings (no periodic checkpoints) the same 96 sessions leave 5 % of the space
 to cut, and the result says the store is too small rather than offer that as a remedy.
 
+## One settings document: `mori umbp settings`
+
+A tool that tunes several components the same way needs none of the names above if each
+component tells its settings in one shape. `mori umbp settings` serves a store's rules and
+watermarks that way (`mori.umbp_tuning.settings`), over HTTP:
+
+| | |
+|---|---|
+| `GET /settings` | every setting with its type, its range or its steps, `current_value` and `initial_value`; `revision` and `boot_id`; `advice`; the last `operations` |
+| `POST /settings` | `{"values": {name: value}, "if_revision", "if_boot_id", "operation_id"}`: taken whole (`200`) or not at all (`400` invalid, `409` conflict, `401` / `403` no credential, `415` not JSON) |
+
+```bash
+UMBP_ADMIN_KEY=... mori umbp settings --address unix:/tmp/umbp.sock --port 9400 \
+    --admin-key-env UMBP_ADMIN_KEY --metrics-url http://127.0.0.1:9092/metrics --tiers DRAM,SSD
+curl -s http://127.0.0.1:9400/settings | python3 -m json.tool
+```
+
+- A name is the library's without `umbp.`: `state.32.admit`, `watermarks.DRAM.high`. The
+  document's `component` is `umbp`, so a reader that names a setting `<component>.<name>` has
+  the library's names again.
+- Types, ranges and texts are `catalog()`'s knobs; `retain_s` is told as its steps. A chain
+  pool's `admit` and `demote` are listed as fixed. A class is a setting once the store has seen
+  a key of it, so the document grows while the store runs.
+- A watermark's range is what one write may set now: the pair stays in order, and a drop is
+  one `MARK_STEP` or as far as the value the store started with.
+- Nothing is kept but the last 16 operations; every request reads the store. `initial_value`
+  is the store's `table_at_start` and `at_start`, `revision` the sum of the versions the store
+  counts, `boot_id` its `started_unix_s`. A change by another path (`mori umbp apply`, an
+  engine) is in the next read, and a write held to an older `revision` is refused.
+- `advice` is `autotune.tune()` over the samples the command takes of the store (`--window`,
+  `--every`, `--metrics-url`), one item a class, the class that holds most first. Nothing is
+  written for it.
+- A write needs `Authorization: Bearer <key>`, the key in the environment variable
+  `--admin-key-env` names. `--open-writes` checks none: for an address only a gateway that
+  checks can reach. Reads are open.
+
+What it does not do: it speaks for one store (the stores of a cluster are not written all or
+none), and the check of `if_revision` and the write are two calls, so a writer on the store's
+own socket can get between them: the store replaces a table without comparing versions.
+
 ## Limits it brings
 
 - `umbp_no_refused.<pool>.<tag>`: the share of a class's puts that are refused for lack of room
@@ -190,5 +231,6 @@ to cut, and the result says the store is too small rather than offer that as a r
 ## Tests
 
 `tests/python/umbp/test_umbp_tuning.py` (the package), `tests/python/umbp/test_umbp_autotune.py`
-(`autotune`) and `tests/python/umbp/test_umbp_entry.py` (the `mori umbp` command) need no store
-and no native module.
+(`autotune`), `tests/python/umbp/test_umbp_settings.py` (the settings document, over a stand-in
+for the store) and `tests/python/umbp/test_umbp_entry.py` (the `mori umbp` command) need no
+store and no native module.
