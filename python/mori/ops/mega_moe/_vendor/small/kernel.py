@@ -1690,14 +1690,14 @@ def compile_mega_moe_stage1(
     # bit 64: the pair body reads a row tile's activations one row tile ahead (gemm_ring a_ahead).
     assert not PAIR_PLAN or (sort_block_m == 64 and not g1_pair and not n_major and not en_order and not g2_steal
         and not local_counts), "pair_plan: 64-row m-tiles, without the pair / order knobs"
-    # mori g1_hand (r18 P1; name _gh{N}): bit 16 deals an XCD slice of 32 < U <= 48 GEMM1 units statically when W1
+    # mori g1_hand (name _gh{N}): bit 16 deals an XCD slice of 32 < U <= 48 GEMM1 units statically when W1
     # streams: CTA j = b >> 3 of the XCD runs unit j (none when j >= U) and claims no more. Under round-robin dispatch
     # (CTA b's XCD is (b - 1) % 8 in every stamped replay; any fixed offset gives each XCD j = 0..63 once) j (older)
     # and j + 32 (younger) share CU c = j & 31: 2 units on U - 32 CUs, 1 on the rest, none idle (the claims, at
     # T 128: 163 CUs ran 2 units, 58 ran 1, 35 none). A CTA off that dispatch would leave a unit unclaimed. A
-    # permutation of the units: bit-identical. Other slices claim as before. (The K hand-off bits 1 / 2 / 4 / 8 of
-    # plan P1 are not here: a CU's older CTA streams ~2x its younger sibling's rate, so a half unit waits on or ends
-    # with its sibling's whole unit; records c27_r18i.md.)
+    # permutation of the units: bit-identical. Other slices claim as before. (A K hand-off between the CTAs of a CU
+    # does not pay: a CU's older CTA streams ~2x its younger sibling's rate, so a half unit waits on or ends with its
+    # sibling's whole unit.)
     # Bit 32 (with 16; name _gh48) drops the dispatch premise: a CTA claims its position in the XCD's position mask
     # (atomic OR at entry, one winner a position), and a CTA without a won unit, and every CTA past its unit, sweeps
     # the mask for unclaimed units of the slice (one read when the deal held), so every unit runs exactly once

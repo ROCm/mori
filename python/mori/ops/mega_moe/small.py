@@ -256,19 +256,6 @@ def _drop_from_env() -> set:
     return out
 
 
-def _knobs_from_env() -> dict:
-    """Dev A/B: ``MM_SMALL_KNOB=key=v+bucket.key=v+...`` sets compile kwargs (every bucket, or ``bucket``'s; a
-    value is a Python literal), alike on every rank. ``{bucket or 0: {key: value}}``."""
-    out = {}
-    for tok in os.environ.get("MM_SMALL_KNOB", "").split("+"):
-        tok = tok.strip()
-        if tok:
-            kb, _, v = tok.partition("=")
-            b, _, k = kb.rpartition(".")
-            out.setdefault(int(b) if b else 0, {})[k] = ast.literal_eval(v)
-    return out
-
-
 def _extra_bucket_from_env():
     """Dev A/B: ``MM_SMALL_XB=new:src`` adds token bucket ``new`` with bucket ``src``'s kwargs."""
     v = os.environ.get("MM_SMALL_XB", "").strip()
@@ -414,11 +401,12 @@ class SmallPath:
         self._nearest = cfg.nearest_token_bucket
         self._kw = {}
         drop = _drop_from_env()
-        env_knobs = _knobs_from_env()
         env_set = _set_from_env()
+        sh_drop = set()
         if self.shared:
             sh_keys = cfg.SH_AITER_KEYS.get(tuple(layout), {})
-            drop |= {(b, k) for b, keys in sh_keys.items() for k in keys}
+            sh_drop = {(b, k) for b, keys in sh_keys.items() for k in keys}
+            drop |= sh_drop
         for b in self.buckets:
             kw = cfg.kernel_kwargs(
                 self.cap,
@@ -428,15 +416,18 @@ class SmallPath:
                 num_cu=op.num_cu,
                 layout=layout,
             )
-            if drop:
-                row = cfg.TABLES[layout][1][self.cap][
-                    cfg._extra(self.cap, layout).get(b, b)
-                ]
-                for k in {k for bb, k in drop if bb in (0, b) and k in kw}:
+            row = cfg.TABLES[layout][1][self.cap][
+                cfg._extra(self.cap, layout).get(b, b)
+            ]
+
+            def _drop(keys):
+                for k in {k for bb, k in keys if bb in (0, b) and k in kw}:
                     if k in row:
                         kw[k] = row[k]
                     else:
                         kw.pop(k)
+
+            _drop(drop)
             if not self.coh:
                 # the lean fences need written-through window stores (coh >= 1)
                 kw.update(cfg.coh0_kwargs(kw))
@@ -456,10 +447,10 @@ class SmallPath:
                 kw.update({k: v for k, v in sh_kw.items() if own or k in params})
             kw.update(knobs.get(0, {}))
             kw.update(knobs.get(b, {}))
-            kw.update(env_knobs.get(0, {}))
-            kw.update(env_knobs.get(b, {}))
             kw.update(env_set.get(0, {}))
             kw.update(env_set.get(b, {}))
+            # a dev knob set for the routed instance does not reach a shared one's refused keys
+            _drop(sh_drop)
             kw.update(extra)
             cfg.check_kwargs(self.cap, b, kw, layout, shared=self.shared)
             self._kw[b] = kw
