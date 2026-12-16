@@ -1770,7 +1770,23 @@ SH_AITER_KEYS = {
 #:   bit 4's token a producer needs 191 (T 144-176 -16..-20, T 96-128 +0..+3; 128 / 96 / 64: +0..+11); bucket 256 64
 #:   (382, 288 units: T 383; T 257-383 -18..-24 against 152, T 192-208 -0..+3, T 256 -3..0); bucket 512 32 (446, 384
 #:   units: T 512; T 384-512 -21..-40 against 192, which was -0..-7 against 224)
+#: EP8 (M3 EP8 cap 512 chain of 8 layers, both orders, warm and cold, us a call against 423ee58fc's shared config;
+#: buckets 32 = T 24-47, 64 = 48-95, 128 = 96-151 (cap 256: 96-191), 176 = 152-215, 256 = 216-383, 512 = 384-512);
+#: num_dispatch_cu here replaces SH_DISPATCH_CU's cap:
+#: - pg_touch=16 in buckets 32-256 (not 16: T 12-23 warm +1..+4, cold -2..-6; not 512: +3..+5);
+#: - 128 producers (254 producer-free CTAs hold the 48-240 shared GEMM1 units of T 33-320), prod_early 3 from bucket
+#:   64 up: T 32-320 -12..-34 (T 128 165 -> 142 warm); 96 / 112 / 152 / 160 / 192 producers lose 2-30 us to it at
+#:   T 64-320 (152 is level at T 192-208), prod_early 7 with 128 loses 13-14 at T 72-88;
+#: - bucket 512: 32 producers (T 384-512 -22..-36)
 SH_KWARGS = {
+    LAYOUT: {
+        32: {"pg_touch": 16, "num_dispatch_cu": 128},
+        **{
+            b: {"pg_touch": 16, "num_dispatch_cu": 128, "prod_early": 3}
+            for b in (64, 128, 176, 256)
+        },
+        512: {"num_dispatch_cu": 32},
+    },
     LAYOUT_EP4: {
         16: {"pg_touch": 16, "num_dispatch_cu": 160},
         32: {"pg_touch": 16},
@@ -1778,8 +1794,20 @@ SH_KWARGS = {
         128: {"pg_touch": 16, "num_dispatch_cu": 176, "prod_early": 3},
         256: {"pg_touch": 16, "num_dispatch_cu": 64},
         512: {"num_dispatch_cu": 32},
-    }
+    },
 }
+
+# every capacity's bucket rows stay valid in shared-expert mode (prod_early bit 4 needs a producer a token: EP8 cap
+# 256's bucket 128 serves T 96-191, cap 512's T 96-151)
+for _lay, _sh in SH_KWARGS.items():
+    _bs = {b for c in caps(_lay) for b in buckets(c, _lay)}
+    assert set(_sh) <= _bs, f"SH_KWARGS {_lay}: buckets {set(_sh) - _bs}"
+    for _cap in caps(_lay):
+        for _b in buckets(_cap, _lay):
+            _kw = _row(_cap, _b, _lay)
+            _bad = set(_sh.get(_b, {})) - set(_kw) - set(EXTRA_KWARGS)
+            assert not _bad, f"SH_KWARGS {_lay} {_b}: unknown kwargs {_bad}"
+            check_kwargs(_cap, _b, {**_kw, **_sh.get(_b, {})}, _lay)
 
 
 def shared_kwargs(
