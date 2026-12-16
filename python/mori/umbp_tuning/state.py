@@ -38,6 +38,31 @@ def marks(st: dict) -> dict:
     return {t: next(iter(pairs)) for t, pairs in by.items() if len(pairs) == 1}
 
 
+def at_start(st: dict):
+    """The state with the tables and watermark pairs the store started with in the place of the
+    ones in force (each pool's `table_at_start`, each backend's `at_start`): read() and marks()
+    of it give the values at start. None where the store does not tell them."""
+    pools, pairs = st.get("pools", {}), st.get("eviction_watermarks") or {}
+    if any("table_at_start" not in e for e in pools.values()) or any(
+        "at_start" not in w for w in pairs.values()
+    ):
+        return None
+    return {
+        **st,
+        "pools": {p: {**e, "table": e["table_at_start"]} for p, e in pools.items()},
+        "eviction_watermarks": {b: {**w, **w["at_start"]} for b, w in pairs.items()},
+    }
+
+
+def revision(st: dict) -> int:
+    """A number that every accepted change of a rule table or of a watermark pair makes larger,
+    by whoever made it: the sum of the versions the store counts (a table's, a backend's pair's).
+    It starts again when the store does (started_unix_s)."""
+    tables = (e.get("table") or {} for e in st.get("pools", {}).values())
+    pairs = (st.get("eviction_watermarks") or {}).values()
+    return sum(int(x.get("version", 0)) for x in (*tables, *pairs))
+
+
 def tiers(st: dict) -> tuple:
     """The media this store has, top first: those with watermarks or with live keys of a class.
     A state that lists no watermarks shows a tier only once a key is on it: facts(tiers=) takes
