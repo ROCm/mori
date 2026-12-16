@@ -28,8 +28,8 @@
 #     Copyright (C) 2025-2026 FlyDSL Project Contributors
 
 """Vendored from aiter ``aiter/ops/flydsl/kernels/act.py`` at bc55ab2cc: only the definitions the
-MegaMoE operator uses, unchanged. mori does not depend on aiter, so they are
-copied rather than imported."""
+MegaMoE operator uses, unchanged (``clamp_gate_up`` / ``swiglu_mul_batch`` from 66f3ad1ee5, alpha a
+parameter). mori does not depend on aiter, so they are copied rather than imported."""
 
 import flydsl.expr as fx
 from flydsl.expr import rocdl
@@ -78,3 +78,19 @@ def situ_mul(g, u, beta, beta_rcp, lbeta, lbeta_rcp, *, tanh=tanh_f32):
     gate = beta * tanh(g * beta_rcp) * sigmoid_f32(g)
     up = lbeta * tanh(u * lbeta_rcp)
     return gate * up
+
+
+def clamp_gate_up(g, u, neg_limit):
+    """Upper-bound the gate and symmetrically clamp the up value."""
+    return -fx.max(-g, neg_limit), fx.max(-fx.max(-u, neg_limit), neg_limit)
+
+
+def swiglu_mul_batch(gs, us, neg_clamp_limit, alpha=1.702):
+    """SwiGLU-OAI: g = min(g, limit), u = clamp(u, -limit, limit), g * sigmoid(alpha * g) * (u + 1)."""
+    out = []
+    for i in range(len(gs)):
+        gate, up = clamp_gate_up(gs[i], us[i], neg_clamp_limit)
+        out.append(
+            gate * sigmoid_f32(fx.Float32(alpha) * gate) * (up + fx.Float32(1.0))
+        )
+    return out

@@ -301,6 +301,10 @@ def build_combine(
     signal_mode="remote",
     p2p_fallback=False,
     opt=False,
+    fin_group=0,
+    acq_pair=False,
+    act_only=False,
+    ld_first=0,
 ):
     """Kernel 3: finish the transfer and reduce.
 
@@ -323,6 +327,23 @@ def build_combine(
     import mori.cco.device.flydsl as cco
 
     P6S = bool(opt)
+    # MM_FX bit 16: the blocks-done count in two levels (groups of ``fin_group`` blocks, each counter on its own
+    # line, ``arg_fin`` = [top | group 0 | group 1 ...] at BAR_STRIDE ints), not 512 atomics on one line
+    FING = int(fin_group)
+    # MM_FX bit 32 (only inside the fused kernel: two 256-thread blocks per 512-thread workgroup): the flag spins
+    # relaxed (an acquire load invalidates L1 + L2 at every poll), then ONE system acquire per workgroup
+    ACQP = int(bool(acq_pair))
+    # MM_COMB_ACT: only the blocks that own a token (block 0 at least) wait for the flags and count toward the
+    # last-block-out; the call's active count varies, so the last one resets the counters it used.
+    # 2: the resets after the done stores (off the critical tail), and one group (<= fin_group active
+    # blocks) skips the top counter
+    ACT = int(act_only)
+    # ``ld_first`` (with ``opt``, fp8 rows): every load of a token is issued before its math
+    LDF = int(bool(ld_first))
+    if LDF and not (opt and quant == "fp8_blockwise_1x32"):
+        raise ValueError("ld_first needs opt and quant fp8_blockwise_1x32")
+    if ACT not in (0, 1, 2):
+        raise ValueError(f"act_only must be 0, 1 or 2, got {act_only}")
     if hidden % 8:
         raise ValueError(f"hidden must be a multiple of 8, got {hidden}")
     quant_fp8 = quant == "fp8_blockwise_1x32"
@@ -341,12 +362,17 @@ def build_combine(
 
     # fmt: off
     @flyc.kernel(name=f"mega_combine_p{npes}_s{layout.send_rows}r{layout.recv_rows}_h{hidden}_k{topk}_{quant}_{signal_mode}"
-                 f"_f{int(p2p_fallback)}_r{rank}{'_p6s' if P6S else ''}",
+                 f"_f{int(p2p_fallback)}_r{rank}{'_p6s' if P6S else ''}{f'_fg{FING}' if FING else ''}{'_ap' if ACQP else ''}"
+                 f"{f'_act{ACT}' if ACT else ''}{f'_ldf{LDF}' if LDF else ''}",
                  known_block_size=[BLOCK, 1, 1])
     def combine(win: fx.Int64, arg_inv: fx.Int64, arg_out: fx.Int64, arg_comb_inp: fx.Int64,
         arg_fin: fx.Int64, arg_dev_comm: fx.Int64,
         i32_nblocks: fx.Int32, i32_tokens: fx.Int32):
     # fmt: on
+        _ = FING
+        _ = ACQP
+        _ = ACT
+        _ = LDF
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         w = cco.Window(win)
@@ -357,12 +383,16 @@ def build_combine(
         phase = fx.Int32(buffer_load(rsrc_counter, 0, vec_width=1, dtype=T.i32)) + fx.Int32(1)
         flags_base = fx.Int64(w.lsa_ptr(rank, layout.off_flags))
 
+        # MM_COMB_ACT: blocks [0, nact) own a token (tokens strided over the blocks); the others skip A and C
+        nact = (i32_tokens < i32_nblocks).select(i32_tokens, i32_nblocks)
+        nact = (nact < fx.Int32(1)).select(fx.Int32(1), nact)
+        active = (fx.Int32(bid) < nact) | (fx.Int32(ACT) == fx.Int32(0))
         # A. the peers' data has landed
-        if tid < fx.Int32(npes):
+        if (tid < fx.Int32(npes)) & active:
             if tid != fx.Int32(rank):
                 # The flag is the call number (and, under "quiet", data-readiness too).
                 comm_ops.spin_until_ge_i32_system(
-                    flags_base + fx.Int64(tid) * fx.Int64(4), phase, acquire=True
+                    flags_base + fx.Int64(tid) * fx.Int64(4), phase, acquire=not ACQP
                 )
                 if const_expr(signal_mode == "remote"):
                     # The sender did not drain its queue; its copy engine bumps
@@ -373,8 +403,15 @@ def build_combine(
                     comm_ops.spin_until_signal_i32(
                         fx.Int64(cco.DevComm(arg_dev_comm).sdma().signal_slot(tid, 0)), phase
                     )
-                    comm_ops.fence_system_acquire()
+                    if const_expr(not ACQP):
+                        comm_ops.fence_system_acquire()
         fx.barrier()
+        if const_expr(ACQP):
+            # both blocks of the workgroup have seen every flag and signal: one invalidate for the CU and its L2
+            if (fx.Int32(bid) % fx.Int32(2) == fx.Int32(0)) & (tid == fx.Int32(0)) & active:
+                comm_ops.fence_system_acquire()
+                rocdl.s_waitcnt(0)
+            fx.barrier()
 
         inv_buf = ptr_buf_tensor(arg_inv, fx.Int32)
         if const_expr(P6S):
@@ -435,57 +472,129 @@ def build_combine(
                 fx.Vector(parts[1]), [0, 1, 2, 3, 4, 5, 6, 7]
             )
             return fx.Vector(vals), scale
-        for tok in range(bid, i32_tokens, i32_nblocks):
-            slots = []
-            if const_expr(P6S):
+        if const_expr(LDF):
+            # every load of a token (all chunks, all k) before its first convert / store; same sums, same order
+            FULL = units % BLOCK == 0
+
+            def tok_slots(tok):
                 it = (tok - fx.Int32(bid)) // i32_nblocks
+                sl = []
                 for k in range_constexpr(topk):
                     idx = it * fx.Int32(topk) + fx.Int32(k)
                     vlo = fx.Int32(rocdl.readlane(T.i32, pv[0], idx & fx.Int32(WAVE - 1)))
                     vhi = fx.Int32(rocdl.readlane(T.i32, pv[1], idx & fx.Int32(WAVE - 1)))
-                    slots.append((idx < fx.Int32(WAVE)).select(vlo, vhi))
-            else:
+                    sl.append((idx < fx.Int32(WAVE)).select(vlo, vhi))
+                return sl
+
+            def tok_loads(sl, u):
+                per = []
                 for k in range_constexpr(topk):
-                    slots.append(inv_buf[tok * fx.Int32(topk) + fx.Int32(k)])
-            for chunk in range_constexpr(chunks):
-                u = fx.Int32(chunk * BLOCK) + tid
-                if u < fx.Int32(units):
-                    acc = fx.Vector.filled(8, 0.0, fx.Float32)
-                    for k in range_constexpr(topk):
-                        ok = slots[k] >= fx.Int32(0)
-                        safe = ok.select(slots[k], fx.Int32(0))
-                        keep = ok.select(fx.Float32(1.0), fx.Float32(0.0))
-                        if const_expr(quant_fp8):
-                            vals, scale = fp8_row(rows, scales, safe * fx.Int32(row_bytes), u)
-                            acc = acc + vals * (scale * keep)
-                        else:
-                            raw = buf_copy_load(
-                                rows, safe * fx.Int32(units) + u, fx.BFloat16, unit_elems=8
-                            )
-                            acc = acc + fx.Vector(raw).to(fx.Float32) * keep
+                    ok = sl[k] >= fx.Int32(0)
+                    row0 = ok.select(sl[k], fx.Int32(0)) * fx.Int32(row_bytes)
+                    raw = fx.Vector(buf_copy_load(rows, (row0 + u * fx.Int32(8)) // fx.Int32(8), fx.Int32, unit_elems=2))
+                    sc = scales[row0 + fx.Int32(hidden) + u // fx.Int32(4)]
+                    per.append((raw, sc, ok))
+                return per
+
+            def tok_reduce(per):
+                acc = fx.Vector.filled(8, 0.0, fx.Float32)
+                for k in range_constexpr(len(per)):
+                    raw, sc, ok = per[k]
+                    scale = (fx.Uint8(sc).to(fx.Uint32).bitcast(fx.Int32) << fx.Int32(23)).bitcast(fx.Float32)
+                    parts = []
+                    for word in range_constexpr(2):
+                        lo = cvt_pk_f32_fp8(res=v2f32, src=raw[word], word_sel=False)
+                        hi = cvt_pk_f32_fp8(res=v2f32, src=raw[word], word_sel=True)
+                        parts.append(lo.shuffle(hi, [0, 1, 2, 3]))
+                    vals = fx.Vector(fx.Vector(parts[0]).shuffle(fx.Vector(parts[1]), [0, 1, 2, 3, 4, 5, 6, 7]))
+                    keep = ok.select(fx.Float32(1.0), fx.Float32(0.0))
+                    acc = acc + vals * (scale * keep)
+                return acc
+
+            def tok_finish(tok, sl, per_chunks):
+                for chunk in range_constexpr(chunks):
+                    u = fx.Int32(chunk * BLOCK) + tid
+                    acc = tok_reduce(per_chunks[chunk])
                     if const_expr(p2p_fallback):
-                        # Rare: rows past the end of S, in comb_inp[slot]. The
-                        # slots are the same for the whole block, so this branch is uniform.
-                        direct = [slots[k] == fx.Int32(INV_P2P) for k in range_constexpr(topk)]
+                        direct = [sl[k] == fx.Int32(INV_P2P) for k in range_constexpr(topk)]
                         any_direct = direct[0]
                         for k in range_constexpr(1, topk):
                             any_direct = any_direct | direct[k]
                         if any_direct:
                             for k in range_constexpr(topk):
-                                slot = direct[k].select(
-                                    tok * fx.Int32(topk) + fx.Int32(k), fx.Int32(0)
-                                )
-                                pvals, pscale = fp8_row(c_rows, c_scales, slot * fx.Int32(row_bytes), u)
+                                slot = direct[k].select(tok * fx.Int32(topk) + fx.Int32(k), fx.Int32(0))
+                                pvals, pscale = fp8_row(c_rows, c_scales, slot * fx.Int32(row_bytes),
+                                                        (u < fx.Int32(units)).select(u, fx.Int32(0)))
                                 keep = direct[k].select(fx.Float32(1.0), fx.Float32(0.0))
                                 acc = acc + pvals * (pscale * keep)
-                    buf_copy_store(
-                        out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16, unit_elems=8
-                    )
-            if const_expr(not P6S):
-                # Every thread has the slots in registers; only then may they be reset.
-                fx.barrier()
-                if tid < fx.Int32(topk):
-                    inv_buf[tok * fx.Int32(topk) + tid] = fx.Int32(-1)
+                    if const_expr(FULL):
+                        buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16, unit_elems=8)
+                    else:
+                        if u < fx.Int32(units):
+                            buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16,
+                                           unit_elems=8)
+
+            for tok in range(bid, i32_tokens, i32_nblocks):
+                sl = tok_slots(tok)
+                per_chunks = []
+                for chunk in range_constexpr(chunks):
+                    u = fx.Int32(chunk * BLOCK) + tid
+                    if const_expr(not FULL):
+                        u = (u < fx.Int32(units)).select(u, fx.Int32(0))
+                    per_chunks.append(tok_loads(sl, u))
+                tok_finish(tok, sl, per_chunks)
+        else:
+            for tok in range(bid, i32_tokens, i32_nblocks):
+                slots = []
+                if const_expr(P6S):
+                    it = (tok - fx.Int32(bid)) // i32_nblocks
+                    for k in range_constexpr(topk):
+                        idx = it * fx.Int32(topk) + fx.Int32(k)
+                        vlo = fx.Int32(rocdl.readlane(T.i32, pv[0], idx & fx.Int32(WAVE - 1)))
+                        vhi = fx.Int32(rocdl.readlane(T.i32, pv[1], idx & fx.Int32(WAVE - 1)))
+                        slots.append((idx < fx.Int32(WAVE)).select(vlo, vhi))
+                else:
+                    for k in range_constexpr(topk):
+                        slots.append(inv_buf[tok * fx.Int32(topk) + fx.Int32(k)])
+                for chunk in range_constexpr(chunks):
+                    u = fx.Int32(chunk * BLOCK) + tid
+                    if u < fx.Int32(units):
+                        acc = fx.Vector.filled(8, 0.0, fx.Float32)
+                        for k in range_constexpr(topk):
+                            ok = slots[k] >= fx.Int32(0)
+                            safe = ok.select(slots[k], fx.Int32(0))
+                            keep = ok.select(fx.Float32(1.0), fx.Float32(0.0))
+                            if const_expr(quant_fp8):
+                                vals, scale = fp8_row(rows, scales, safe * fx.Int32(row_bytes), u)
+                                acc = acc + vals * (scale * keep)
+                            else:
+                                raw = buf_copy_load(
+                                    rows, safe * fx.Int32(units) + u, fx.BFloat16, unit_elems=8
+                                )
+                                acc = acc + fx.Vector(raw).to(fx.Float32) * keep
+                        if const_expr(p2p_fallback):
+                            # Rare: rows past the end of S, in comb_inp[slot]. The
+                            # slots are the same for the whole block, so this branch is uniform.
+                            direct = [slots[k] == fx.Int32(INV_P2P) for k in range_constexpr(topk)]
+                            any_direct = direct[0]
+                            for k in range_constexpr(1, topk):
+                                any_direct = any_direct | direct[k]
+                            if any_direct:
+                                for k in range_constexpr(topk):
+                                    slot = direct[k].select(
+                                        tok * fx.Int32(topk) + fx.Int32(k), fx.Int32(0)
+                                    )
+                                    pvals, pscale = fp8_row(c_rows, c_scales, slot * fx.Int32(row_bytes), u)
+                                    keep = direct[k].select(fx.Float32(1.0), fx.Float32(0.0))
+                                    acc = acc + pvals * (pscale * keep)
+                        buf_copy_store(
+                            out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16, unit_elems=8
+                        )
+                if const_expr(not P6S):
+                    # Every thread has the slots in registers; only then may they be reset.
+                    fx.barrier()
+                    if tid < fx.Int32(topk):
+                        inv_buf[tok * fx.Int32(topk) + tid] = fx.Int32(-1)
         if const_expr(P6S):
             # Every slot of the block was read; reset them all, written through to memory so no inv line is dirty
             # in L2 when done goes out (the s_waitcnt below retires them before the counter atomic).
@@ -496,11 +605,42 @@ def build_combine(
         # C. the last block out tells the peers this call's data has been consumed
         rocdl.s_waitcnt(0)
         fx.barrier()
-        if tid == fx.Int32(0):
+        if (tid == fx.Int32(0)) & active:
             if const_expr(not P6S):
                 comm_ops.fence_agent_release()
-            old = fx.Int32(comm_ops.atomic_add_agent(arg_fin, fx.Int32(1)))
-            if (old + fx.Int32(1)) % i32_nblocks == fx.Int32(0):
+            # ACT: counted over the active blocks; every counter used is reset by its last arrival
+            if const_expr(ACT):
+                ncnt = nact
+            else:
+                ncnt = i32_nblocks
+            if const_expr(FING):
+                grp = fx.Int32(bid) // fx.Int32(FING)
+                n_grp = (ncnt + fx.Int32(FING - 1)) // fx.Int32(FING)
+                gsz = ncnt - grp * fx.Int32(FING)
+                gsz = (gsz < fx.Int32(FING)).select(gsz, fx.Int32(FING))
+                g_addr = fx.Int64(arg_fin) + fx.Int64(grp + fx.Int32(1)) * fx.Int64(BAR_STRIDE * 4)
+                og = fx.Int32(comm_ops.atomic_add_agent(g_addr, fx.Int32(1)))
+                glast = (og + fx.Int32(1)) % gsz == fx.Int32(0)
+                lastf = fx.Int32(0)
+                if const_expr(ACT == 2):
+                    lastf = (glast & (n_grp == fx.Int32(1))).select(fx.Int32(1), fx.Int32(0))
+                    if glast & (n_grp > fx.Int32(1)):
+                        ot = fx.Int32(comm_ops.atomic_add_agent(arg_fin, fx.Int32(1)))
+                        lastf = ((ot + fx.Int32(1)) % n_grp == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+                else:
+                    if glast:
+                        if const_expr(ACT):
+                            comm_ops.atomic_add_agent(g_addr, fx.Int32(0) - gsz)
+                        ot = fx.Int32(comm_ops.atomic_add_agent(arg_fin, fx.Int32(1)))
+                        lastf = ((ot + fx.Int32(1)) % n_grp == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+                n_top = n_grp
+            else:
+                old = fx.Int32(comm_ops.atomic_add_agent(arg_fin, fx.Int32(1)))
+                lastf = ((old + fx.Int32(1)) % ncnt == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
+                n_top = ncnt
+            if lastf != fx.Int32(0):
+                if const_expr(ACT == 1):
+                    comm_ops.atomic_add_agent(arg_fin, fx.Int32(0) - n_top)
                 if const_expr(P6S):
                     # One read of the window, before the fences: the stores below then go out back to back.
                     done_addr = {}
@@ -519,6 +659,16 @@ def build_combine(
                             comm_ops.store_i32_global_system_release(
                                 fx.Int64(w.lsa_ptr(peer, layout.off_done)) + fx.Int64(rank * 4), phase
                             )
+            if const_expr(ACT == 2):
+                # every arrival of this call is in: zero what this block used (the next call is the next launch)
+                if const_expr(FING):
+                    if glast:
+                        comm_ops.atomic_add_agent(g_addr, fx.Int32(0) - gsz)
+                    if (lastf != fx.Int32(0)) & (n_grp > fx.Int32(1)):
+                        comm_ops.atomic_add_agent(arg_fin, fx.Int32(0) - n_top)
+                else:
+                    if lastf != fx.Int32(0):
+                        comm_ops.atomic_add_agent(arg_fin, fx.Int32(0) - n_top)
 
     # fmt: off
     @flyc.jit

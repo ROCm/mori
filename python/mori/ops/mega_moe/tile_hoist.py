@@ -33,7 +33,10 @@ indirect input, no ``pair_k``, fp8 output (``evec`` 8).
 * ``KPIPE`` (0 = aiter's K loop): 1 = the next A k-step goes global -> registers at the step start and to
   LDS (``ds_write``) at its end, instead of ``buffer_load ... lds``. LLVM's waitcnt pass makes the step's
   first A ``ds_read`` wait for the outstanding LDS DMA (it cannot prove the other A buffer disjoint), so
-  with the DMA every step waits out the A load latency up front.
+  with the DMA every step waits out the A load latency up front. 2 (with ``KHM``) = the copy goes straight to
+  LDS (``buffer_load ... lds``) in ``KHM``'s two halves, with alias scopes that tell LLVM the DMA and the
+  step's A operand ``ds_read`` are disjoint; the step-end ``vmcnt`` and barrier order the copy before the
+  next step's reads.
 * ``FINOFF`` (any ``KPIPE``; same results): the final k-step's A buffer parity goes through an empty inline
   asm (the offset is that times ``a_lds_i32``, so its alignment stays known). Otherwise
   ``(last & 1) * a_lds_i32`` is a constant: LLVM folds it into the final step's A ``ds_read`` addresses
@@ -163,6 +166,34 @@ def opaque_lane():
         has_side_effects=True,
     )
     return fx.Int32(r)
+
+
+def quad_absmax(vals):
+    """``_group_absmax(vals, (1, 2), c64)`` without LDS: |x| as an operand modifier and the lane quad's max with two
+    DPP moves (quad_perm [1,0,3,2], [2,3,0,1]) folded into ``v_max_f32``. The operands are finite absolute values
+    (>= +0), so maxnum gives the max the NaN-propagating maximum gives: same bits."""
+    from flydsl._mlir import ir as _ir
+    from flydsl._mlir.dialects import llvm as _llvm
+    from flydsl.expr import arith as fxa
+
+    from ._vendor.mxfp4_gemm_common import _fabs_f32
+
+    nnan = _ir.Attribute.parse("#arith.fastmath<nnan>")
+    m = _fabs_f32(vals[0])
+    for v in vals[1:]:
+        m = fx.Float32(fxa.maxnumf(m, _fabs_f32(v), fastmath=nnan))
+    for ctrl in (0xB1, 0x4E):
+        src = fx.Int32(m.bitcast(fx.Int32)).ir_value()
+        nb = fx.Int32(
+            rocdl.update_dpp(T.i32, _llvm.mlir_undef(T.i32), src, ctrl, 0xF, 0xF, True)
+        ).bitcast(fx.Float32)
+        m = fx.Float32(fxa.maxnumf(m, nb, fastmath=nnan))
+    return m
+
+
+def uniform_i32(v):
+    """``v`` (the same in every lane) as an SGPR: buffer resources built on it need no waterfall loop."""
+    return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v)))
 
 
 def sa_pack_rows(a_gather, tile_row_base_i32, remat=False):
@@ -334,7 +365,7 @@ def epi_stage_c(epi, acc):
 
 
 def store_quant_remat(
-    epi, tile_i32, tile_row_base_i32, n_tile_base_i32, cbase, cptr, cs_tile_n
+    epi, tile_i32, tile_row_base_i32, n_tile_base_i32, cbase, cptr, cs_tile_n, lean=0
 ):
     """aiter's ``SiluQuantEpilogue._store_quant_vec8`` (``epi_remat``) with the lane id from ``opaque_lane``:
     same values, same stores in the same order, but the lane constants are recomputed per tile instead of
@@ -344,6 +375,8 @@ def store_quant_remat(
     assert 64 % NLANE == 0 and NLANE * EVEC == cs_tile_n
     tx = opaque_lane()
     c64 = fx.Int32(64)
+    if const_expr(lean):
+        tile_i32 = uniform_i32(tile_i32)
     n32 = fx.Int32(epi._sorted_scale_cols_i32 * 32)
     rows_per_iter = epi._num_waves * 64 // NLANE
     mlane = tx // fx.Int32(NLANE)
@@ -368,12 +401,14 @@ def store_quant_remat(
         )
         frag = fx.make_view(f32_iter, fx.make_layout(EVEC, 1)).load()
         vals = [frag[i] for i in range_constexpr(EVEC)]
-        m = _group_absmax(vals, (1, 2), c64)
+        m = quad_absmax(vals) if const_expr(lean) else _group_absmax(vals, (1, 2), c64)
         e8m0_v, quant_scale = _e8m0_scale(m)
         words = []
         for w in range_constexpr(2):
             sc = [vals[w * 4 + i] * quant_scale for i in range_constexpr(4)]
-            packed = rocdl.cvt_pk_fp8_f32(T.i32, sc[0], sc[1], fx.Int32(0), 0)
+            # lean: the second pack overwrites the high word, so any ``old`` gives the same word
+            seed = sc[0].bitcast(fx.Int32) if const_expr(lean) else fx.Int32(0)
+            packed = rocdl.cvt_pk_fp8_f32(T.i32, sc[0], sc[1], seed, 0)
             packed = rocdl.cvt_pk_fp8_f32(T.i32, sc[2], sc[3], packed, 1)
             words.append(fx.Int32(packed))
         d0 = row_g >> fx.Int32(5)
@@ -443,6 +478,158 @@ def _pipe_am_dbuf(mfma, a_load, b_prev, acc, sa, sb, load_next=None):
     return acc, b_next
 
 
+def a_scopes():
+    """``KPIPE`` 2: (DMA, read) alias-scope arrays of one domain, for the A k-step copy and the A operand reads."""
+    from flydsl._mlir import ir as _ir
+
+    dom = '#llvm.alias_scope_domain<id = distinct[1]<>, description = "mm_a">'
+    arr = _ir.ArrayAttr(
+        _ir.Attribute.parse(
+            f'[#llvm.alias_scope<id = distinct[0]<>, domain = {dom}, description = "dma">, '
+            f'#llvm.alias_scope<id = distinct[2]<>, domain = {dom}, description = "read">]'
+        )
+    )
+    return _ir.ArrayAttr.get([arr[0]]), _ir.ArrayAttr.get([arr[1]])
+
+
+def _lds_i8():
+    return fx.PointerType.get(T.i8, fx.AddressSpace.Shared)
+
+
+def a_dma_scoped(g, koff, lds_dst, base_i32, rounds, scopes):
+    """``ATileLoader.prefetch_to_lds`` for the copy rounds ``rounds``: the same bytes to the same LDS slots, each
+    ``buffer_load ... lds`` with the DMA alias scope."""
+    from ._vendor.buffer_ops import create_buffer_resource_from_addr
+
+    assert g._indexed_input and g._swizzle and not g._is_fp4
+    dma_s, read_s = scopes
+    cpr = g._k_step_bytes // 16
+    rsrc = create_buffer_resource_from_addr(
+        fx.Int64(fx.ptrtoint(fx.get_iter(g._x_tensor))).ir_value(),
+        num_records_bytes=g._source_rows * g._row_bytes,
+    )
+    lds0 = fx.Int32(fx.ptrtoint(lds_dst.ptr)) + fx.Int32(base_i32) * fx.Int32(4)
+    for ri in rounds:
+        rb = ri * g._total_threads
+        physical = fx.Int32(rb) + fx.Int32(g._tx)
+        row = physical // fx.Int32(cpr)
+        logical = (physical % fx.Int32(cpr)) ^ (row & fx.Int32(15))
+        source_row = g._chunks[ri][1] // fx.Int32(g._row_bytes)
+        vo = source_row * fx.Int32(g._row_bytes) + logical * fx.Int32(16)
+        wave_lds = lds0 + fx.Int32(rb * 16) + g._wave * fx.Int32(64 * 16)
+        lds_ptr = fx.to_llvm_ptr(fx.inttoptr(_lds_i8(), fx.Int64(wave_lds)))
+        rocdl.raw_ptr_buffer_load_lds(
+            rsrc,
+            lds_ptr,
+            size=16,
+            voffset=vo,
+            soffset=fx.Int32(koff),
+            offset=0,
+            aux=0,
+            alias_scopes=dma_s,
+            noalias_scopes=read_s,
+        )
+
+
+def a_load_scoped(a_s2r, lds_src, mi, ksub, base_i32, scopes):
+    """``AS2RLoader.load_operand`` (fp8): the same two 16-byte ``ds_read``, with the read alias scope."""
+    from flydsl._mlir import ir as _ir
+    from flydsl._mlir.dialects import llvm as _llvm
+
+    dma_s, read_s = scopes
+    lane = a_s2r._lane
+    row = fx.Int32(mi * 16) + fx.Int32(lane % 16)
+    row_i32 = row * fx.Int32(a_s2r._k_step_bytes // 4) + fx.Int32(base_i32)
+    klane4 = fx.Int32(lane // 16) * 4
+    base = fx.Int32(fx.ptrtoint(lds_src.ptr))
+    vt = _ir.VectorType.get([4], _ir.IntegerType.get_signless(32))
+
+    def ld(col):
+        if const_expr(a_s2r._swizzle):
+            col = col ^ ((row & 15) << 2)
+        p = fx.to_llvm_ptr(
+            fx.inttoptr(_lds_i8(), fx.Int64(base + (row_i32 + col) * fx.Int32(4)))
+        )
+        v = _llvm.load(vt, p, alignment=16, alias_scopes=read_s, noalias_scopes=dma_s)
+        return Vec(v).bitcast(fx.Int64)
+
+    col_lo = klane4 + fx.Int32(ksub * 32)
+    lo, hi = ld(col_lo), ld(col_lo + 16)
+    return Vec.from_elements([lo[0], lo[1], hi[0], hi[1]], fx.Int64).bitcast(fx.Int32)
+
+
+def _pipe_am_khm(mfma, a_load, b_prev, acc, sa, sb, load_half=None, a_copy=None):
+    """``_pipe_am_dbuf`` with the MFMAs K-half major (every group's K half 0, then every group's K half 1), so a
+    step never holds two k-steps of B: at mid-step the next step's K-half-0 B is issued into the dead half, the
+    K-half-1 B after the last group. The next A k-step (``a_copy`` = (a_gather, a_buf, k-step byte offset, the
+    other buffer's offset)) is copied in two halves the same way. Every load is issued half a step before its use.
+    Each accumulator still adds K half 0 before K half 1: same sums in the same order. ``load_half`` None = the
+    final k-step (no loads, no copy)."""
+    nn = mfma._num_acc_n
+    ng = mfma._m_repeat
+    order = [(mi, ks) for ks in range(_PACK) for mi in range(ng)]
+    ngrp = len(order)
+    b_next = [[None] * _PACK for _ in range(nn)]
+    regs = None
+    dma = (
+        a_copy is not None and len(a_copy) == 5
+    )  # (..., alias scopes): the copy as LDS DMA
+    if a_copy is not None:
+        a_gather, a_buf, koff, nxt_off = a_copy[:4]
+        full = a_gather._chunks
+        half = (len(full) + 1) // 2
+        assert len(full) >= 2
+        if dma:
+            a_dma_scoped(a_gather, koff, a_buf, nxt_off, range(half), a_copy[4])
+        else:
+            a_gather._chunks = full[:half]
+            regs = a_gather.load_regs(koff)
+    a_cur = a_load(*order[0])
+    for g in range(ngrp):
+        mi, ksub = order[g]
+        a_nxt = a_load(*order[g + 1]) if g + 1 < ngrp else None
+        rocdl.sched_barrier(0)
+        for ni in range_constexpr(nn):
+            aidx = mfma.idx(mi, ni)
+            acc[aidx] = mfma._mfma(
+                a_cur,
+                b_prev[ni][ksub],
+                acc[aidx],
+                sa[mi // _PACK],
+                sb[ni // _PACK],
+                ksub,
+                mi % _PACK,
+                ni % _PACK,
+            )
+        rocdl.sched_barrier(0)
+        a_cur = a_nxt
+        if g == ng - 1:
+            # mid-step: the first A rounds to the other buffer, the rest issued, then the next K-half-0 B
+            if dma:
+                a_dma_scoped(
+                    a_gather, koff, a_buf, nxt_off, range(half, len(full)), a_copy[4]
+                )
+                rocdl.sched_barrier(
+                    0
+                )  # keeps the step-end vmcnt's count: only B loads after this DMA
+            elif a_copy is not None:
+                a_gather.store(a_buf, regs, nxt_off)
+                a_gather._chunks = full[half:]
+                regs = a_gather.load_regs(koff)
+            if load_half is not None:
+                for ni in range(nn):
+                    b_next[ni][0] = load_half(ni, 0)
+            rocdl.sched_barrier(0)
+    if a_copy is not None and not dma:
+        a_gather.store(a_buf, regs, nxt_off)
+        a_gather._chunks = full
+    if load_half is None:
+        return acc
+    for ni in range(nn):
+        b_next[ni][1] = load_half(ni, 1)
+    return acc, b_next
+
+
 def _opaque_i32(v):
     """``v`` through an empty inline asm (an SGPR tied to itself): same value, unknown to LLVM."""
     from flydsl._mlir import ir
@@ -462,14 +649,17 @@ def _opaque_i32(v):
 @flyc.jit
 def tile_main(b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, a_buf, a_scale_lds, a_lds_i32,
               K_ITERS, M_REPEAT, NUM_ACC_N, A_K_STEP_BYTES, front_vmcnt, tbuf, tslot, ttrace, hook,
-              KPIPE, KUNROLL, FINOFF, ADBUF):
+              KPIPE, KUNROLL, FINOFF, ADBUF, KHM=0):
 # fmt: on
+    # ``KHM`` (with KPIPE 1, KUNROLL 1, ADBUF): the k-step K-half major (``_pipe_am_khm``); same sums, same order
+    assert not KHM or (KPIPE and KUNROLL == 1 and ADBUF)
     N_ACC = M_REPEAT * NUM_ACC_N
     NUM_B_SCALE = NUM_ACC_N // _PACK
     NUM_A_SCALE = M_REPEAT // _PACK
     B_STATE_END = N_ACC + NUM_ACC_N * _PACK
     SB_STATE_END = B_STATE_END + NUM_B_SCALE
     last = fx.Int32(K_ITERS - 1)
+    scopes = a_scopes() if KPIPE == 2 else None
     # closes the prologue: ``do_tile`` waits for its A DMA (vmcnt 0); a front written with ds_write
     # (``stage_store``) needs only the LDS counter (63 = no VMEM wait)
     wait_lds_barrier(front_vmcnt)
@@ -500,10 +690,14 @@ def tile_main(b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, a_buf, a
         sa = [fx.Int32(state[SB_STATE_END + group]) for group in range_constexpr(NUM_A_SCALE)]
 
         def a_load(mi, ks, _base=cur_off):
+            if const_expr(KPIPE == 2):
+                return a_load_scoped(a_s2r, a_buf, mi, ks, _base, scopes)
             return a_s2r.load_operand(a_buf, mi, ks, _base)
 
         rocdl.sched_barrier(0)
-        if const_expr(KPIPE):
+        if const_expr(KHM):
+            pass  # _pipe_am_khm copies the next A k-step itself, in two halves
+        elif const_expr(KPIPE):
             # A k-step sp + 1 global -> registers; to LDS (ds_write) at the end of the step
             a_next = a_gather.load_regs(spn * fx.Int32(A_K_STEP_BYTES))
         else:
@@ -515,11 +709,23 @@ def tile_main(b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, a_buf, a
         def load_next(ni, _kn=spn):
             return b_loader.load_ni(b_row, ni, _kn)
 
-        if const_expr(ADBUF):
+        def load_half(ni, ks, _kn=spn):
+            return b_loader._load_pack(b_row, ni, _kn, ks)
+
+        if const_expr(KHM):
+            acc, b_next = _pipe_am_khm(mfma, a_load, b_prev, acc, sa, sb, load_half,
+                                       (a_gather, a_buf, spn * fx.Int32(A_K_STEP_BYTES), nxt_off)
+                                       + ((scopes,) if KPIPE == 2 else ()))
+        elif const_expr(ADBUF):
             acc, b_next = _pipe_am_dbuf(mfma, a_load, b_prev, acc, sa, sb, load_next)
         else:
             acc, b_next = mfma.call_pipe_am(a_load, b_prev, acc, sa, sb, load_next)
-        if const_expr(KPIPE):
+        if const_expr(KHM and KPIPE == 2):
+            # the mid-step DMA half is older than the next step's 2 x NUM_ACC_N B loads
+            wait_lds_barrier(NUM_ACC_N * _PACK)
+        elif const_expr(KHM):
+            wait_lds_barrier()
+        elif const_expr(KPIPE):
             # the other A buffer was last read in step sp - 1, before that step's closing barrier
             if const_expr(KUNROLL == 2):
                 rocdl.sched_barrier(0)
@@ -559,7 +765,9 @@ def tile_main(b_row, a_gather, a_s2r, b_loader, b_scale, a_scale, mfma, a_buf, a
 
     sb = [fx.Int32(state[B_STATE_END + group]) for group in range_constexpr(NUM_B_SCALE)]
     sa = [fx.Int32(state[SB_STATE_END + group]) for group in range_constexpr(NUM_A_SCALE)]
-    if const_expr(ADBUF):
+    if const_expr(KHM):
+        acc = _pipe_am_khm(mfma, final_a_load, b_prev, acc, sa, sb)
+    elif const_expr(ADBUF):
         acc = _pipe_am_dbuf(mfma, final_a_load, b_prev, acc, sa, sb)
     else:
         acc = mfma.call_pipe_am_final(final_a_load, b_prev, acc, sa, sb)

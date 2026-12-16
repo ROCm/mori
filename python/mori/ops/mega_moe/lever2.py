@@ -49,15 +49,15 @@ from ._vendor import comm_ops
 from ._vendor.buffer_ops import buffer_store
 from ._vendor.gemm_util import _e8m0_scale, _group_absmax, wait_lds_barrier
 
-from .tile_hoist import opaque_lane
+from .tile_hoist import opaque_lane, quad_absmax, uniform_i32
 
 #: sc0 | sc1: written through to memory (example 11's ``SEND_CM``)
 WT_CM = 1 | 16
 
 
-def l2_bmx(recv_cap, experts):
-    """Row tiles at most: every expert's rows padded to 256."""
-    return (int(recv_cap) + 255) // 256 + int(experts) + 1
+def l2_bmx(recv_cap, experts, *, bm):
+    """Row tiles at most: every expert's rows padded to 256 (``bm``, MM_G2_SHAPE: the row tile's height)."""
+    return (int(recv_cap) + bm - 1) // bm + int(experts) + 1
 
 
 def l2_words(bmx):
@@ -88,7 +88,7 @@ def _a(base, word):
 # --- GEMM1 side -------------------------------------------------------------------------------------------------
 
 
-def l2_table(ete_addr, lane, lds_i32_addr, scan, *, sbm, experts):
+def l2_table(ete_addr, lane, lds_i32_addr, scan, *, sbm, experts, bm):
     """Wave 0, after the layout (its tables are acquired): per local expert e (lane e) its first m-tile, its m-tiles
     and its first GEMM2 row tile -> LDS words e, 64 + e, 128 + e. ``gemm2.tile_table``'s numbering from the same
     ``expert_tile_end``; ``scan`` is its ``_wave_inclusive_scan_i32``."""
@@ -100,7 +100,9 @@ def l2_table(ete_addr, lane, lds_i32_addr, scan, *, sbm, experts):
         fx.Int32(comm_ops.load_i32_global_system(_a(ete_addr, lp))), fx.Int32(0)
     )
     tiles_m = ok.select(end_l - prev_l, fx.Int32(0))
-    tiles2 = (tiles_m * fx.Int32(sbm) + fx.Int32(255)) >> fx.Int32(8)
+    tiles2 = (tiles_m * fx.Int32(sbm) + fx.Int32(bm - 1)) >> fx.Int32(
+        bm.bit_length() - 1
+    )
     cum = scan(tiles2, lane)
     comm_ops.store_i32_lds(_a(lds_i32_addr, lane), prev_l)
     comm_ops.store_i32_lds(_a(lds_i32_addr, fx.Int32(64) + lane), tiles_m)
@@ -111,12 +113,12 @@ def l2_lds(lds_i32_addr, word):
     return fx.Int32(comm_ops.load_i32_lds(_a(lds_i32_addr, word)))
 
 
-def l2_row_tile(m_tile, expert, lds_i32_addr, *, sbm, n_tiles):
+def l2_row_tile(m_tile, expert, lds_i32_addr, *, sbm, n_tiles, bm):
     """(row tile, its counter target) of a GEMM1 tile of m-tile ``m_tile`` (local expert ``expert``)."""
     prev = l2_lds(lds_i32_addr, expert)
     tiles_m = l2_lds(lds_i32_addr, fx.Int32(64) + expert)
     bm0 = l2_lds(lds_i32_addr, fx.Int32(128) + expert)
-    g = 256 // sbm
+    g = bm // sbm
     t_in = (m_tile - prev) // fx.Int32(g)
     left = tiles_m - t_in * fx.Int32(g)
     n_m = (left < fx.Int32(g)).select(left, fx.Int32(g))
@@ -134,7 +136,15 @@ def l2_poll(state, word):
 
 
 def store_quant_wt(
-    epi, tile_i32, tile_row_base_i32, n_tile_base_i32, cbase, cptr, cs_tile_n, remat
+    epi,
+    tile_i32,
+    tile_row_base_i32,
+    n_tile_base_i32,
+    cbase,
+    cptr,
+    cs_tile_n,
+    remat,
+    lean=0,
 ):
     """Example 13's ``store_quant_remat`` (= aiter's ``SiluQuantEpilogue._store_quant_vec8`` with the lane id from
     ``opaque_lane`` when ``remat``) with both stores written through (``WT_CM``): the same values to the same
@@ -145,6 +155,8 @@ def store_quant_wt(
     assert 64 % NLANE == 0 and NLANE * EVEC == cs_tile_n
     tx = opaque_lane() if remat else fx.Int32(fx.thread_idx.x)
     c64 = fx.Int32(64)
+    if lean:
+        tile_i32 = uniform_i32(tile_i32)
     n32 = fx.Int32(epi._sorted_scale_cols_i32 * 32)
     rows_per_iter = epi._num_waves * 64 // NLANE
     mlane = tx // fx.Int32(NLANE)
@@ -171,12 +183,14 @@ def store_quant_wt(
         )
         frag = fx.make_view(f32_iter, fx.make_layout(EVEC, 1)).load()
         vals = [frag[i] for i in range_constexpr(EVEC)]
-        m = _group_absmax(vals, (1, 2), c64)
+        m = quad_absmax(vals) if lean else _group_absmax(vals, (1, 2), c64)
         e8m0_v, quant_scale = _e8m0_scale(m)
         words = []
         for w in range_constexpr(2):
             sc = [vals[w * 4 + i] * quant_scale for i in range_constexpr(4)]
-            packed = rocdl.cvt_pk_fp8_f32(T.i32, sc[0], sc[1], fx.Int32(0), 0)
+            # lean: the second pack overwrites the high word, so any ``old`` gives the same word
+            seed = sc[0].bitcast(fx.Int32) if lean else fx.Int32(0)
+            packed = rocdl.cvt_pk_fp8_f32(T.i32, sc[0], sc[1], seed, 0)
             packed = rocdl.cvt_pk_fp8_f32(T.i32, sc[2], sc[3], packed, 1)
             words.append(fx.Int32(packed))
         d0 = row_g >> fx.Int32(5)
