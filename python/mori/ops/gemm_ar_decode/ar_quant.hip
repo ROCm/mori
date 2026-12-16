@@ -583,6 +583,9 @@ int arq_launch_lamport(int one_shot, const void* input, void* result, void* q, v
   auto out = reinterpret_cast<u32x4*>(result);
   auto q8 = reinterpret_cast<uint2*>(q);
   auto sc = reinterpret_cast<uint8_t*>(qs);
+  // hipGetLastError reports the last error of any earlier call on this thread, torch's,
+  // aiter's or Triton's included: clear it, so the check after the launch sees the launch.
+  (void)hipGetLastError();
   if (one_shot)
     hipLaunchKernelGGL(arq_oneshot_n11, grid, block, 0, s, in, out, q8, sc, peers, rc, rank, count,
                        cap, ppb);
@@ -620,6 +623,7 @@ int arq_launch_two_stage(void* const* inputs_in, void* const* sigs_in, void* res
   auto out = reinterpret_cast<u32x4*>(result);
   auto q8 = reinterpret_cast<uint2*>(q);
   auto sc = reinterpret_cast<uint8_t*>(qs);
+  (void)hipGetLastError();  // as in arq_launch_lamport
   if (u == 2)
     hipLaunchKernelGGL(arq_2stage_w<2>, dim3(b), dim3(512), 0, s, in, sg, out, q8, sc, rank, size);
   else
@@ -629,6 +633,7 @@ int arq_launch_two_stage(void* const* inputs_in, void* const* sigs_in, void* res
 
 int arq_quant(const void* x, void* q, void* qs, int packs, uint64_t stream) {
   if (packs <= 0) return 0;
+  (void)hipGetLastError();  // as in arq_launch_lamport
   hipLaunchKernelGGL(arq_quant_only, dim3((packs + WS - 1) / WS), dim3(WS), 0,
                      reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const u32x4*>(x),
                      reinterpret_cast<uint2*>(q), reinterpret_cast<uint8_t*>(qs), packs);
