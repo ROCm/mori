@@ -3190,6 +3190,9 @@ __device__ __forceinline__ void EpCrossDeviceBarrier1250x(EpArgs args, bool need
 
   if (needGridRendezvous) __syncthreads();
   const unsigned long long phase = args.xdbFlag[blockIdx.x];
+  // Thread 0 overwrites this slot below. A wave that reads it afterwards takes phase + 1, and in
+  // block 0 its lanes then publish fan lines the other blocks never match.
+  __syncthreads();
 
   if (needGridRendezvous) {
     unsigned _gridArvl = 0;
@@ -3267,6 +3270,9 @@ __device__ __forceinline__ void EpFp4CrossDeviceBarrier1250x(EpArgs args, bool n
 
   if (needGridRendezvous) __syncthreads();
   const unsigned long long phase = args.xdbFlag[blockIdx.x];
+  // Thread 0 overwrites this slot below. A wave that reads it afterwards takes phase + 1, and in
+  // block 0 its lanes then publish fan lines the other blocks never match.
+  __syncthreads();
 
   auto signalPeer = [&](int pe, bool fence) {
     if (fence) __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
