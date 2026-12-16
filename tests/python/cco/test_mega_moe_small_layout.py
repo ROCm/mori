@@ -46,12 +46,17 @@ def _load(name, rel):
 S = _load("mm_small", "small.py")
 C = _load("mm_small_config", os.path.join("_vendor", "small", "config.py"))
 W, E, H, NI, K = 8, 16, 6144, 3072, 4
+#: M3 / M3.1 Flash at EP8 and EP4
+EP4 = (4, 32, H, NI, K)
+LAYOUTS = [(W, E, H, NI, K), EP4]
 #: aiter's u32 bound on the token-row regions (mega_moe_small_m.py _TOKEN_REGION_END)
 _TOKEN_REGION_END = (1 << 31) - (1 << 16)
 
 
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("cap", [256, 512])
-def test_layout_sizes(cap):
+def test_layout_sizes(cap, layout):
+    W, E, H, _, K = layout
     lay = S.small_window_layout(W, E, K, H, cap)
     slots = W * cap
     meta = 2 * E * slots + 256
@@ -79,16 +84,19 @@ def test_layout_sizes(cap):
         E * slots + 256,
         meta,
     )
-    assert S.small_window_bytes(cap) == lay["total"]
-    # ~37 / ~74 MiB (plan sec. 1 A5: aiter's comb_inp size)
-    assert abs(lay["total"] / 2**20 - {256: 36.9, 512: 73.8}[cap]) < 0.1
+    assert S.small_window_bytes(cap, world=W, epr=E, topk=K, hidden=H) == lay["total"]
+    # ~37 / ~74 MiB at EP8 (plan sec. 1 A5: aiter's comb_inp size), ~21 / ~42 at EP4
+    want = {(8, 256): 36.9, (8, 512): 73.8, (4, 256): 18.7, (4, 512): 37.4}[(W, cap)]
+    assert abs(lay["total"] / 2**20 - want) < 0.1, lay["total"] / 2**20
     # aiter's u32 offsets from the row / scale bases; 16 B aligned rows
     assert need["rows"] <= _TOKEN_REGION_END and need["scales"] <= _TOKEN_REGION_END
     assert H % 16 == 0 and (H // 32) % 16 == 0
 
 
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("cap", [256, 512])
-def test_tok_done_in_window(cap):
+def test_tok_done_in_window(cap, layout):
+    W, E, H, _, K = layout
     lay = S.small_window_layout(W, E, K, H, cap)
     off = lay["tok_done"] - lay["comb_inp"]
     # tok_done is reached from every peer's comb_inp base at one offset: one window, past comb_inp
@@ -208,6 +216,32 @@ def test_cap_rule_values():
             rule(256, m_max=256, **{**m3, **bad})
     with pytest.raises(ValueError):
         rule(128, m_max=256, **m3)
+    # M3.1 at EP4: the same rules
+    ep4 = {**m3, "world": 4, "epr": 32}
+    assert [rule(None, m_max=m, **ep4) for m in (1, 256, 512, 1024)] == [
+        256,
+        256,
+        512,
+        0,
+    ]
+    assert rule(512, m_max=32768, **ep4) == 512
+    for bad in (dict(epr=16), dict(world=2, epr=64), dict(num_cu=304)):
+        assert rule(None, m_max=256, **{**ep4, **bad}) == 0
+        with pytest.raises(ValueError):
+            rule(256, m_max=256, **{**ep4, **bad})
+    wcap = S.small_window_cap
+    assert wcap(None, m_max=512, world=4, epr=32, hidden=H, topk=K) == 512
+    assert wcap(None, m_max=512, world=4, epr=16, hidden=H, topk=K) == 0
+
+
+def test_layouts_agree():
+    assert tuple(S.LAYOUTS) == tuple(C.LAYOUTS) == tuple(map(tuple, LAYOUTS))
+    assert S.LAYOUT == C.LAYOUT == LAYOUTS[0] and C.LAYOUT_EP4 == EP4
+    # EP8's table is the default of every entry point
+    assert C.buckets(512) == C.buckets(512, LAYOUTS[0])
+    assert C.kernel_kwargs(
+        512, 8, swiglu_limit=7.0, act="swigluoai"
+    ) == C.kernel_kwargs(512, 8, swiglu_limit=7.0, act="swigluoai", layout=LAYOUTS[0])
 
 
 def test_selection_rule():
@@ -225,13 +259,14 @@ def test_env_override(monkeypatch):
         assert S.small_from_env(256) == want
 
 
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("cap", [256, 512])
-def test_bucket_table(cap):
-    rows = C.KERNEL_KWARGS[cap]
-    assert C.buckets(cap) == tuple(
+def test_bucket_table(cap, layout):
+    W, E, H, NI, K = layout
+    rows = C.TABLES[layout][1][cap]
+    assert C.buckets(cap, layout) == tuple(
         b for b in (1, 4, 8, 16, 32, 64, 128, 256, 512) if b <= cap
     )
-    assert tuple(C.LAYOUT) == S.LAYOUT
     for b, kw in rows.items():
         assert (
             kw["fuse_mtpr"] == cap
@@ -250,7 +285,8 @@ def test_bucket_table(cap):
             and kw["num_cu"] == 256
             and kw["grid_mult"] <= 2
         )
-        assert kw["sort_block_m"] == (32 if b <= 16 else 64)
+        # aiter's _small_m_block_m: 32-row m-tiles up to 128 tokens an EP group
+        assert kw["sort_block_m"] == (32 if b * W <= 128 else 64)
         assert (
             kw["tok_done"] == (b <= 4) and kw["tok_counters"] and kw["bf16_rows_always"]
         )
@@ -271,7 +307,7 @@ def test_bucket_table(cap):
     )
     assert rows[64] == rows[256]  # one kernel (plan sec. 3 table)
     assert rows[128]["b_nt"] == 0 and rows[128]["g2_early"] == (2, 2)
-    kw = C.kernel_kwargs(cap, 1, swiglu_limit=10.0, act="silu")
+    kw = C.kernel_kwargs(cap, 1, swiglu_limit=10.0, act="silu", layout=layout)
     assert (
         kw["act"] == "silu"
         and kw["swiglu_limit"] == 10.0
@@ -281,11 +317,12 @@ def test_bucket_table(cap):
     assert list(kw)[: len(rows[1])] == list(rows[1])
 
 
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("cap", [256, 512])
-def test_overrides(cap):
+def test_overrides(cap, layout):
     # mori's tuning on top of aiter's table
     def kw_of(b):
-        return C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai")
+        return C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai", layout=layout)
 
     assert kw_of(128)["b_nt"] == 3
     assert kw_of(256)["pair_plan"] == 497 and kw_of(cap)["pair_plan"] == 497
@@ -295,44 +332,50 @@ def test_overrides(cap):
             4,
             True,
         )
-    for b in C.buckets(cap):
-        kw, row = kw_of(b), C.KERNEL_KWARGS[cap][b]
+    _, table, ovr = C.TABLES[layout]
+    for b in C.buckets(cap, layout):
+        kw, row = kw_of(b), table[cap][b]
         # aiter's kwargs in aiter's order, then mori's
         assert list(kw)[: len(row)] == list(row)
         assert set(kw) - set(row) <= set(C.EXTRA_KWARGS)
         assert {k for k in kw if k not in row or kw[k] != row[k]} == set(
-            C.OVERRIDES[cap].get(b, {})
+            ovr[cap].get(b, {})
         )
+    # EP4: aiter's producer CTAs (EP8's extra ones measured no gain there)
+    if layout == EP4:
+        assert all(kw_of(b)["num_dispatch_cu"] <= 224 for b in C.buckets(cap, layout))
 
 
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("cap", [256, 512])
-def test_protocol_knobs(cap):
+def test_protocol_knobs(cap, layout):
     # the flag / fence knobs are kept equal in every bucket, also at coh 0
     rows = [
-        C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai")
-        for b in C.buckets(cap)
+        C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai", layout=layout)
+        for b in C.buckets(cap, layout)
     ]
     assert len({C.protocol(kw) for kw in rows}) == 1
-    assert C.protocol(rows[0])[:4] == C.PROTOCOL[cap]
+    assert C.protocol(rows[0])[:4] == C.TABLES[layout][0][cap]
     assert set(C.PROTOCOL_KWARGS) <= set(C.EXTRA_KWARGS)
     coh0 = [{**kw, **C.coh0_kwargs(kw)} for kw in rows]
     assert len({C.protocol(kw) for kw in coh0}) == 1
     assert not any(kw.get("prod_lean") or kw.get("comb_lean", 0) & 1 for kw in coh0)
 
 
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("cap", [256, 512])
-def test_prod_early_bound(cap):
+def test_prod_early_bound(cap, layout):
     # prod_early bit 4 gives every token of a launch its own producer CTA: num_dispatch_cu >= the bucket's largest T
-    for b in C.buckets(cap):
-        kw = C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai")
+    for b in C.buckets(cap, layout):
+        kw = C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai", layout=layout)
         assert max(
             t
             for t in range(1, cap + 1)
-            if C.nearest_token_bucket(t, C.buckets(cap)) == b
-        ) == C.max_tokens(cap, b)
+            if C.nearest_token_bucket(t, C.buckets(cap, layout)) == b
+        ) == C.max_tokens(cap, b, layout)
         if kw.get("prod_early", 0) & 4:
-            assert kw["num_dispatch_cu"] >= C.max_tokens(cap, b)
-        C.check_kwargs(cap, b, kw)
+            assert kw["num_dispatch_cu"] >= C.max_tokens(cap, b, layout)
+        C.check_kwargs(cap, b, kw, layout)
     kw = C.kernel_kwargs(cap, cap, swiglu_limit=7.0, act="swigluoai")
     with pytest.raises(ValueError, match="prod_early bit 4"):
         C.check_kwargs(cap, cap, {**kw, "prod_early": 7})
@@ -356,10 +399,13 @@ def test_config_kwargs_are_kernel_kwargs():
     )
     args = {a.arg for a in fn.args.args + fn.args.kwonlyargs}
     assert set(C.EXTRA_KWARGS) <= args
-    for cap in C.KERNEL_KWARGS:
-        for b in C.buckets(cap):
-            kw = C.kernel_kwargs(cap, b, swiglu_limit=7.0, act="swigluoai")
-            assert set(kw) <= args, (cap, b, set(kw) - args)
+    for layout in C.LAYOUTS:
+        for cap in C.caps(layout):
+            for b in C.buckets(cap, layout):
+                kw = C.kernel_kwargs(
+                    cap, b, swiglu_limit=7.0, act="swigluoai", layout=layout
+                )
+                assert set(kw) <= args, (cap, b, set(kw) - args)
 
 
 def test_nearest_bucket():

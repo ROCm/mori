@@ -97,6 +97,8 @@ SMALL_M_MAX = 256
 SMALL_PLAN = (0, 1, 2, 3, 5, 8, 16, 24, 64, 128, 200, 256)
 #: ``--case mixed``: one instance with both paths (small up to 512 tokens by the hint).
 MIXED_M_MAX, MIXED_CAP = 4096, 512
+#: ``--case passes`` (M3, m_max 32768): tokens per rank past one pass (16384 on 8 ranks)
+PASSES_T = 17000
 #: the uneven small call of the plan (one rank at the capacity, two at 0)
 UNEVEN = (256, 1, 0, 17, 3, 0, 128, 5)
 _HAS_SMALL = "small" in inspect.signature(MegaMoeOp.__init__).parameters
@@ -464,6 +466,44 @@ def case_big(op, model, world):
     return {"ok": ok, "checks": checks}
 
 
+def case_passes(op, model, world):
+    """Past one pass (``op.max_tok``; M3 on 8 ranks: 16384) a call runs as several, split by
+    ``max_tokens`` (else ``m_max``): every rank at ``PASSES_T``, uneven counts (0 and 1
+    included), a call without ``max_tokens`` (its second pass empty), then a graph of a two-pass
+    call replayed with fresh inputs. ``out`` starts as NaN, so a pass that writes no row fails.
+    """
+    m, hidden = PASSES_T, NET["hidden"]
+    checks, ok = [["pass", op.max_tok]], op.max_tok < m
+    uneven = [m, 0, m // 2, 1, 16385, 777, 12000, 16384][:world]
+    for i, (ts, hint) in enumerate(
+        (([m] * world, m), (uneven, m), ([1000] * world, None))
+    ):
+        t = ts[model.rank]
+        x, ids, wts = model.inputs(model.rank, t, salt=800 + i)
+        out = torch.full((t, hidden), float("nan"), dtype=torch.bfloat16, device="cuda")
+        op(x, wts, ids, out=out, **({} if hint is None else dict(max_tokens=hint)))
+        r = check(out, model.reference(ts, salt=800 + i))
+        checks.append([t, hint, *r[1:]])
+        ok &= r[0]
+    x, ids, wts = model.inputs(model.rank, m, salt=810)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        y = torch.empty((m, hidden), dtype=torch.bfloat16, device="cuda")
+        op(x, wts, ids, out=y, max_tokens=m)
+    nx, nids, nwts = model.inputs(model.rank, m, salt=811)
+    x.copy_(nx), ids.copy_(nids), wts.copy_(nwts)
+    y.fill_(float("nan"))
+    torch.cuda.synchronize()
+    dist.barrier()
+    g.replay()
+    torch.cuda.synchronize()
+    r = check(y, model.reference([m] * world, salt=811))
+    checks.append(["graph", m, *r[1:]])
+    ok &= r[0]
+    return {"ok": ok, "checks": checks}
+
+
 def _outcome(fn):
     try:
         fn()
@@ -669,7 +709,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument(
         "--case",
-        choices=("all", "big", "max_tokens", "reject", "small", "mixed"),
+        choices=("all", "big", "max_tokens", "reject", "small", "mixed", "passes"),
         required=True,
     )
     p.add_argument(
@@ -709,6 +749,7 @@ def main():
     m_max = {
         "big": 8192,
         "max_tokens": 1 << 15,
+        "passes": 1 << 15,
         "small": SMALL_M_MAX,
         "mixed": MIXED_M_MAX,
     }.get(args.case, max(M_PLAN))
@@ -785,6 +826,8 @@ def main():
                         results.append(("hint_rejects", case_hint_rejects(op, model)))
                 elif args.case == "max_tokens":
                     results.append(("max_tokens", case_max_tokens(op, model, world)))
+                elif args.case == "passes":
+                    results.append(("passes", case_passes(op, model, world)))
                 elif args.case == "all":
                     op.self_test()
                     results.append(("self_test", {"ok": True}))

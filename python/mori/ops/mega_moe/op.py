@@ -223,6 +223,26 @@ def _sbm_fits(arena: Arena, hidden: int, sbm: int) -> bool:
     )
 
 
+def _pass_tok(
+    world_size: int, max_tok: int, hidden: int, topk: int, epr: int, inter: int = 0
+) -> int:
+    """Tokens per rank one pass of the kernel serves: ``max_tok``, halved until GEMM1's tile table fits
+    at 128-row tiles and the dispatch window and GEMM1's output (``inter``; 0: not checked, an upper
+    bound) each stay under 2 GiB (32-bit buffer offsets). A call of more tokens runs as several passes
+    (M3 on 8 ranks: 16384)."""
+    while max_tok > 16:
+        a = _stage1_arena(world_size, max_tok, hidden, topk, epr, 0)
+        nvm = _receive_rows(world_size, max_tok, topk, epr)
+        if (
+            _sbm_fits(a, hidden, 128)
+            and a.total_bytes < 1 << 31
+            and nvm * inter < 1 << 31
+        ):
+            break
+        max_tok //= 2
+    return max_tok
+
+
 def _default_head_rows(max_tok: int) -> int:
     """Rows of the first put of each run: 128 pays at 2048 tokens per rank (the first GEMM1 tiles
     start sooner); at 1024 the later tiles wait on data, at 4096 and up the data lands before the
@@ -344,7 +364,9 @@ class MegaMoeOp:
                  swiglu_alpha: float = 1.702, small: int | None = None):
         # fmt: on
         """``m_max``: the most tokens a rank passes in one call, a power of two up to 32768 (the
-        windows are sized for it; token indices are packed with ``log2(m_max)`` bits). ``expert_weights``: this
+        windows are sized for it; token indices are packed with ``log2(m_max)`` bits). Past what one pass of
+        the kernel holds (M3 on 8 ranks: 16384), a call runs as passes of at most that many tokens, by
+        ``max_tokens`` (else ``m_max``). ``expert_weights``: this
         rank's experts (global ids ``rank * epr ...``) as :func:`mori.ops.mega_moe.preshuffle_weights`
         returns them, bound to the instance; ``None`` binds none and every call passes its layer's
         ``expert_weights=``. ``swiglu_limit``: ``None`` for plain SwiGLU, ``L > 0`` clamps the
@@ -432,9 +454,12 @@ class MegaMoeOp:
         if act == "swigluoai" and self.swiglu_limit is None:
             raise ValueError("swigluoai requires a swiglu_limit")
         self.act, self.swiglu_alpha = act, float(swiglu_alpha)
-        # Token indices are packed with ``log2(max_tok)`` bits; the windows hold at least 16 rows.
+        # Token indices are packed with ``log2(max_tok)`` bits; the windows hold at least 16 rows, and one
+        # pass's tokens (a call of more runs as several passes, _call_passes)
         self.m_max = m_max
-        self.max_tok = max(16, m_max)
+        # MM_PASS_MAX: at most this many tokens a pass (a power of two; alike on every rank). M3 EP4, 16384 vs one
+        # 32768 pass (both orders): -2.3 % at T 32768, -1 % at 4096-16384 and 28672, +2.4 % at 20480
+        self.max_tok = _pass_tok(world, max(16, min(m_max, env("MM_PASS_MAX", 1 << 15))), hidden, topk, epr, inter)
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.num_cu = torch.cuda.get_device_properties(self.device).multi_processor_count
         if self.num_cu > 256:
@@ -515,7 +540,7 @@ class MegaMoeOp:
             # No fanout pairs: GEMM2's pair config and the stage1 parity that selects an entry.
             self.pair_cfg = torch.zeros(2 * world, **i32)
             self.parity = torch.zeros(1, **i32)
-            self.out = torch.empty(self.max_tok * hidden, dtype=torch.bfloat16, device=self.device)
+            self.out = torch.empty(max(self.max_tok, m_max) * hidden, dtype=torch.bfloat16, device=self.device)
             self.total_segments = world * epr + world
             opt = -(-self.max_tok // self.comb_blocks) * topk <= 2 * WAVE
             # MM_COMB_LDF=0: the combine without its loads-first token loop
@@ -569,7 +594,8 @@ class MegaMoeOp:
         self._closed = False
 
     def _agree_small(self, world: int) -> None:
-        word = torch.tensor([self._small_cap | (self._small_coh << 16)], dtype=torch.int32, device=self.device)
+        word = self._small_cap | (self._small_coh << 16) | (self.max_tok.bit_length() << 20)  # + the pass size
+        word = torch.tensor([word], dtype=torch.int32, device=self.device)
         from_gpu_ptr(self.mem.ptr + self.off_comb, (1,), torch.int32).copy_(word)
         torch.cuda.synchronize()
         self.comm.barrier()
@@ -577,8 +603,8 @@ class MegaMoeOp:
         self.comm.barrier()
         if len(set(got)) != 1:
             raise ValueError(
-                "ranks disagree on the small path (capacity | coh << 16 per rank: "
-                f"{got}): set small= / MM_SMALL / MM_SMALL_COH alike on every rank"
+                "ranks disagree on the small path or the pass size (capacity | coh << 16 | log2(pass) + 1 << 20 "
+                f"per rank: {got}): set small= / MM_SMALL / MM_SMALL_COH / MM_PASS_MAX alike on every rank"
             )
 
     # --- sizing -------------------------------------------------------------------------------
@@ -592,9 +618,9 @@ class MegaMoeOp:
         ``m_max`` <= 512 (at least what the constructor allocates)."""
         if m_max < 1 or m_max & (m_max - 1):
             raise ValueError(f"m_max must be a power of two, got {m_max}")
-        max_tok = max(16, m_max)
-        head = _default_head_rows(max_tok) if _head_rows is None else int(_head_rows)
         epr = experts // world_size
+        max_tok = _pass_tok(world_size, max(16, m_max), hidden, topk, epr)
+        head = _default_head_rows(max_tok) if _head_rows is None else int(_head_rows)
         a = _stage1_arena(world_size, max_tok, hidden, topk, epr, head)
         lay, off_comb = _stage2_layout(world_size, max_tok, topk, hidden, send_slack)
         cap = small_window_cap(small_from_env(small), m_max=m_max, world=world_size, epr=epr, hidden=hidden, topk=topk)
@@ -804,6 +830,9 @@ class MegaMoeOp:
             if out.device != self.device:
                 raise ValueError(f"out must be on {self.device}, got {out.device}")
             out_view = out
+        hint = self.m_max if max_tokens is None else max_tokens
+        if hint > self.max_tok:
+            return self._call_passes(x, topk_weights, topk_ids, w, out_view, stream, hint)
         if self._small is not None and small_selected(self._small_cap, self.m_max, max_tokens):
             st = torch.cuda.current_stream(self.device) if stream is None else stream
             self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st)
@@ -823,6 +852,19 @@ class MegaMoeOp:
             fx.Stream(st.cuda_stream),
         )
         return out_view
+
+    def _call_passes(self, x, wts, ids, w, out, stream, hint: int) -> torch.Tensor:
+        """A call of more tokens than one pass holds (``max_tok``): ``n = ceil(hint / max_tok)`` passes of
+        ``ceil(hint / n)`` rows, ``hint`` = ``max_tokens`` (else ``m_max``), so every rank runs the same ``n``."""
+        n = -(-hint // self.max_tok)
+        step, tokens = -(-hint // n), int(x.shape[0])
+        for i in range(n):
+            a, b = min(tokens, i * step), min(tokens, (i + 1) * step)
+            self(
+                x[a:b], wts[a:b], ids[a:b], expert_weights=w, out=out[a:b], stream=stream,
+                max_tokens=max(0, min(step, hint - i * step)),
+            )
+        return out
 
     def _sort_block_m(self, tokens: int) -> int:
         """Rows per GEMM1 M tile for a call of ``tokens``: :func:`_sort_block_m_for`, but 128 when
@@ -847,7 +889,7 @@ class MegaMoeOp:
             calls += [(b, hint) for b in self._small.buckets if b <= hint]
         if self._small is None or self.m_max > self._small_cap:
             first: dict[tuple, int] = {}
-            for tokens in range(1, self.m_max + 1):
+            for tokens in range(1, min(self.m_max, self.max_tok) + 1):
                 first.setdefault(self._key(tokens), tokens)
             calls += [(tokens, None) for tokens in first.values()]
         for tokens, hint in calls:

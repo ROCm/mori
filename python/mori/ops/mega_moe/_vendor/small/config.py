@@ -883,11 +883,693 @@ OVERRIDES = {
 }
 
 
-def _rows(cap: int) -> dict:
-    return {
-        b: {**kw, **OVERRIDES.get(cap, {}).get(b, {})}
-        for b, kw in KERNEL_KWARGS[cap].items()
+# --- MiniMax M3.1 EP4 (mori) ----------------------------------------------------------------------
+# Generated from aiter 66f3ad1ee5 mega_moe_config.py: _fused_config(bucket, cap, 4, 32, 6144, 3072, "a8w4") (aiter's
+# native layout of this kernel, with _tune_m31_ep4_small) through _launcher / _kernel_knobs, by
+# ~/tmp/mm1214/work/r17e_tools/gen_small_config_ep4.py. Differs from the EP8 rows in the layout fields and bucket 32's
+# 32-row m-tiles (aiter: 32 rows up to 128 tokens an EP group).
+LAYOUT_EP4 = (4, 32, 6144, 3072, 4)
+PROTOCOL_EP4 = {256: (True, True, 4, False), 512: (True, True, 4, False)}
+KERNEL_KWARGS_EP4 = {
+    256: {
+        1: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=1024,
+            fuse_mtpr=256,
+            fuse_scale_dim=192,
+            fused=(256, 256, 1024, 256),
+            num_cu=256,
+            sort_block_m=32,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=1,
+            num_dispatch_cu=64,
+            waves_per_eu_hint=1,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=True,
+            g2_epi_lean=2,
+            direct_done=8,
+            tok_done=True,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        4: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=1024,
+            fuse_mtpr=256,
+            fuse_scale_dim=192,
+            fused=(256, 256, 1024, 256),
+            num_cu=256,
+            sort_block_m=32,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=1,
+            num_dispatch_cu=128,
+            waves_per_eu_hint=1,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=2,
+            direct_done=8,
+            tok_done=True,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        8: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=1024,
+            fuse_mtpr=256,
+            fuse_scale_dim=192,
+            fused=(256, 256, 1024, 256),
+            num_cu=256,
+            sort_block_m=32,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=128,
+            waves_per_eu_hint=2,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        16: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=1024,
+            fuse_mtpr=256,
+            fuse_scale_dim=192,
+            fused=(256, 256, 1024, 256),
+            num_cu=256,
+            sort_block_m=32,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=96,
+            waves_per_eu_hint=2,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        32: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=1024,
+            fuse_mtpr=256,
+            fuse_scale_dim=192,
+            fused=(256, 256, 1024, 256),
+            num_cu=256,
+            sort_block_m=32,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=128,
+            waves_per_eu_hint=2,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        64: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=1024,
+            fuse_mtpr=256,
+            fuse_scale_dim=192,
+            fused=(256, 256, 1024, 256),
+            num_cu=256,
+            sort_block_m=64,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=224,
+            waves_per_eu_hint=2,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        128: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=1024,
+            fuse_mtpr=256,
+            fuse_scale_dim=192,
+            fused=(256, 256, 1024, 256),
+            num_cu=256,
+            sort_block_m=64,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=224,
+            waves_per_eu_hint=2,
+            b_nt=0,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(2, 2),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        256: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=1024,
+            fuse_mtpr=256,
+            fuse_scale_dim=192,
+            fused=(256, 256, 1024, 256),
+            num_cu=256,
+            sort_block_m=64,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=224,
+            waves_per_eu_hint=2,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+    },
+    512: {
+        1: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=2048,
+            fuse_mtpr=512,
+            fuse_scale_dim=192,
+            fused=(256, 256, 2048, 256),
+            num_cu=256,
+            sort_block_m=32,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=1,
+            num_dispatch_cu=64,
+            waves_per_eu_hint=1,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=True,
+            g2_epi_lean=2,
+            direct_done=8,
+            tok_done=True,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        4: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=2048,
+            fuse_mtpr=512,
+            fuse_scale_dim=192,
+            fused=(256, 256, 2048, 256),
+            num_cu=256,
+            sort_block_m=32,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=1,
+            num_dispatch_cu=128,
+            waves_per_eu_hint=1,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=2,
+            direct_done=8,
+            tok_done=True,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        8: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=2048,
+            fuse_mtpr=512,
+            fuse_scale_dim=192,
+            fused=(256, 256, 2048, 256),
+            num_cu=256,
+            sort_block_m=32,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=128,
+            waves_per_eu_hint=2,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        16: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=2048,
+            fuse_mtpr=512,
+            fuse_scale_dim=192,
+            fused=(256, 256, 2048, 256),
+            num_cu=256,
+            sort_block_m=32,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=96,
+            waves_per_eu_hint=2,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        32: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=2048,
+            fuse_mtpr=512,
+            fuse_scale_dim=192,
+            fused=(256, 256, 2048, 256),
+            num_cu=256,
+            sort_block_m=32,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=128,
+            waves_per_eu_hint=2,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        64: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=2048,
+            fuse_mtpr=512,
+            fuse_scale_dim=192,
+            fused=(256, 256, 2048, 256),
+            num_cu=256,
+            sort_block_m=64,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=224,
+            waves_per_eu_hint=2,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        128: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=2048,
+            fuse_mtpr=512,
+            fuse_scale_dim=192,
+            fused=(256, 256, 2048, 256),
+            num_cu=256,
+            sort_block_m=64,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=224,
+            waves_per_eu_hint=2,
+            b_nt=0,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(2, 2),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        256: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=2048,
+            fuse_mtpr=512,
+            fuse_scale_dim=192,
+            fused=(256, 256, 2048, 256),
+            num_cu=256,
+            sort_block_m=64,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=224,
+            waves_per_eu_hint=2,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(0, 0),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+        512: dict(
+            model_dim=6144,
+            inter_dim=3072,
+            experts_per_rank=32,
+            fuse_npes=4,
+            fuse_topk=4,
+            fuse_cap=2048,
+            fuse_mtpr=512,
+            fuse_scale_dim=192,
+            fused=(256, 256, 2048, 256),
+            num_cu=256,
+            sort_block_m=64,
+            tile_n=256,
+            num_waves=4,
+            grid_mult=2,
+            num_dispatch_cu=224,
+            waves_per_eu_hint=2,
+            b_nt=3,
+            swiglu_limit=7.0,
+            a_dtype="fp8",
+            act="swigluoai",
+            g2_early=(2, 8),
+            head_uniform=False,
+            g2_epi_lean=0,
+            direct_done=8,
+            tok_done=False,
+            tok_counters=True,
+            bf16_head_tokens=4,
+            stream_w=False,
+            n_major=0,
+            comb_fp8_flat=False,
+            local_counts=False,
+            g1_pair=False,
+            g2_wide_fp8=False,
+            n_major_halves=False,
+            comb_hot_reducers=0,
+            bf16_rows_always=True,
+        ),
+    },
+}
+#: mori's changes at EP4: EP8's, measured again at EP4 (4 ranks, cap 512, T 1-512, warm and 1 GiB cold, both arm
+#: orders; each set dropped alone): split-K + three W2 steps at T 1-4 (-3..-7 us), producers first at T 4-176
+#: (-3..-10), streamed W1 in bucket 128 (warm -6..-15, cold -46..-60 us at T 96-176), 128-row pairs + two W2 steps at
+#: T 512 (-41..-49), the lean flag set (-2..-8 where it shows); not the extra producer CTAs of buckets 32-128 (no
+#: gain in either order: -4..+6 us), so their num_dispatch_cu stays aiter's.
+OVERRIDES_EP4 = {
+    cap: {
+        b: {k: v for k, v in o.items() if k != "num_dispatch_cu"}
+        for b, o in rows.items()
     }
+    for cap, rows in OVERRIDES.items()
+}
+#: {layout: (PROTOCOL, KERNEL_KWARGS, OVERRIDES)}
+TABLES = {
+    LAYOUT: (PROTOCOL, KERNEL_KWARGS, OVERRIDES),
+    LAYOUT_EP4: (PROTOCOL_EP4, KERNEL_KWARGS_EP4, OVERRIDES_EP4),
+}
+LAYOUTS = tuple(TABLES)
+
+
+def caps(layout: tuple = LAYOUT) -> tuple:
+    """The token capacities of a layout's tables."""
+    return tuple(TABLES[tuple(layout)][1])
+
+
+def _rows(cap: int, layout: tuple = LAYOUT) -> dict:
+    _, rows, ovr = TABLES[tuple(layout)]
+    return {b: {**kw, **ovr.get(cap, {}).get(b, {})} for b, kw in rows[cap].items()}
 
 
 def protocol(kw: dict) -> tuple:
@@ -911,31 +1593,33 @@ def coh0_kwargs(kw: dict) -> dict:
     return out
 
 
-def _check_protocol():
+def _check_protocol(layout: tuple):
     # every bucket of a runtime speaks one launch protocol (aiter SM:2318-2326)
-    for cap in KERNEL_KWARGS:
-        for b, o in OVERRIDES.get(cap, {}).items():
-            assert b in KERNEL_KWARGS[cap] and set(o) <= set(
-                KERNEL_KWARGS[cap][b]
-            ) | set(EXTRA_KWARGS), f"OVERRIDES[{cap}][{b}]: {o}"
-        rows = _rows(cap)
+    proto, table, ovr = TABLES[layout]
+    for cap in table:
+        for b, o in ovr.get(cap, {}).items():
+            assert b in table[cap] and set(o) <= set(table[cap][b]) | set(
+                EXTRA_KWARGS
+            ), f"OVERRIDES[{cap}][{b}]: {o}"
+        rows = _rows(cap, layout)
         assert all(
             kw["grid_mult"] == 1 or kw["waves_per_eu_hint"] >= 2 for kw in rows.values()
         )
         p = {protocol(kw) for kw in rows.values()}
         assert (
-            len(p) == 1 and next(iter(p))[:4] == PROTOCOL[cap]
+            len(p) == 1 and next(iter(p))[:4] == proto[cap]
         ), f"cap {cap}: buckets disagree on the protocol: {p}"
         td = {kw["fused"][0] for kw in rows.values() if kw["tok_done"]}
         assert len(td) <= 1, f"cap {cap}: tok_done buckets disagree on block_n: {td}"
 
 
-_check_protocol()
+for _lay in LAYOUTS:
+    _check_protocol(_lay)
 
 
-def buckets(cap: int) -> tuple:
+def buckets(cap: int, layout: tuple = LAYOUT) -> tuple:
     """Token buckets of a capacity, ascending."""
-    return tuple(sorted(KERNEL_KWARGS[cap]))
+    return tuple(sorted(TABLES[tuple(layout)][1][cap]))
 
 
 def nearest_token_bucket(tokens: int, bucket_list) -> int:
@@ -951,37 +1635,44 @@ def nearest_token_bucket(tokens: int, bucket_list) -> int:
     return upper if upper - tokens <= tokens - lower else lower
 
 
-def max_tokens(cap: int, bucket: int) -> int:
+def max_tokens(cap: int, bucket: int, layout: tuple = LAYOUT) -> int:
     """The largest token count a rank sends to the bucket (nearest_token_bucket, at most cap)."""
-    bl = buckets(cap)
+    bl = buckets(cap, layout)
     return max(t for t in range(1, cap + 1) if nearest_token_bucket(t, bl) == bucket)
 
 
-def check_kwargs(cap: int, bucket: int, kw: dict) -> None:
+def check_kwargs(cap: int, bucket: int, kw: dict, layout: tuple = LAYOUT) -> None:
     """Host-side limits of a bucket's kwargs: prod_early bit 4 puts every token on its own producer CTA."""
-    if int(kw.get("prod_early", 0)) & 4 and kw["num_dispatch_cu"] < max_tokens(
-        cap, bucket
-    ):
+    top = max_tokens(cap, bucket, layout)
+    if int(kw.get("prod_early", 0)) & 4 and kw["num_dispatch_cu"] < top:
         raise ValueError(
-            f"cap {cap} bucket {bucket}: prod_early bit 4 needs num_dispatch_cu >= {max_tokens(cap, bucket)}, "
+            f"cap {cap} bucket {bucket}: prod_early bit 4 needs num_dispatch_cu >= {top}, "
             f"got {kw['num_dispatch_cu']}"
         )
 
 
-for _cap in KERNEL_KWARGS:
-    for _b, _kw in _rows(_cap).items():
-        check_kwargs(_cap, _b, _kw)
+for _lay in LAYOUTS:
+    for _cap in caps(_lay):
+        for _b, _kw in _rows(_cap, _lay).items():
+            check_kwargs(_cap, _b, _kw, _lay)
 
 
 def kernel_kwargs(
-    cap: int, bucket: int, *, swiglu_limit: float, act: str, num_cu: int = 256
+    cap: int,
+    bucket: int,
+    *,
+    swiglu_limit: float,
+    act: str,
+    num_cu: int = 256,
+    layout: tuple = LAYOUT,
 ) -> dict:
     """A copy of the bucket's kwargs (OVERRIDES applied) with the op's activation.
 
     Not yet the kernel's: SmallPath applies coh0_kwargs on a coh-0 runtime and small.compile_kwargs turns
     prod_ptr=True into the window offsets.
     """
-    kw = dict(KERNEL_KWARGS[cap][bucket])
-    kw.update(OVERRIDES.get(cap, {}).get(bucket, {}))
+    _, rows, ovr = TABLES[tuple(layout)]
+    kw = dict(rows[cap][bucket])
+    kw.update(ovr.get(cap, {}).get(bucket, {}))
     kw.update(swiglu_limit=float(swiglu_limit), act=act, num_cu=int(num_cu))
     return kw

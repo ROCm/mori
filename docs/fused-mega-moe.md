@@ -113,12 +113,12 @@ MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
 |---|---|
 | `experts`, `topk` | global expert count (a multiple of the world size, at most 64 per rank) and top-k (1 to 16) |
 | `hidden`, `inter` | `H` and `I`, multiples of 256 |
-| `m_max` | the largest token count per rank and call, a power of two up to 32768 |
+| `m_max` | the largest token count per rank and call, a power of two up to 32768; past what one pass holds (section 7) a call runs as several passes |
 | `expert_weights` | this rank's experts (global ids `rank*E/P ...`) as a `MegaMoeWeights`; `None`: every call passes `expert_weights=` |
 | `swiglu_limit` | `None`: plain SwiGLU; `L > 0`: the clamped form above. Compiled into the kernels, so it belongs to the instance |
 | `send_slack` | the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
 | `act`, `swiglu_alpha` | `"silu"` or `"swigluoai"` (section 1); `swiglu_alpha` is used by `"swigluoai"` |
-| `small` | the small path's token capacity per rank (MiniMax M3 at EP8 only): `None` (auto: 256 / 512 when `m_max` <= 256 / 512 on a supported instance), `0` (off), `256` or `512` (on; `ValueError` when unsupported) |
+| `small` | the small path's token capacity per rank (MiniMax M3 at EP8 or EP4 only): `None` (auto: 256 / 512 when `m_max` <= 256 / 512 on a supported instance), `0` (off), `256` or `512` (on; `ValueError` when unsupported) |
 
 `preshuffle_weights(w1, w1_scale, w2, w2_scale)` takes `w1 [E/P, 2*I, H/2]`
 and `w2 [E/P, H, I/2]` in MX fp4 (two values per byte, lower K in the low
@@ -200,9 +200,12 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
 
 ## 7. Shapes and limits
 
-- `m_max` is limited by GEMM1's LDS tile table, so the constructor raises
-  `ValueError` above the limit. For top-6 the limit is 8192 for flash and
-  16384 for v4_pro.
+- One pass of the kernel holds as many tokens per rank as GEMM1's LDS tile
+  table and 2 GiB for the dispatch window and GEMM1's output (32-bit buffer
+  offsets) allow: 8192 for flash and v4_pro, 16384 for M3 at EP8, 32768 for
+  M3 at EP4.
+  A call above it runs as `n = ceil(max_tokens / pass)` passes of
+  `ceil(max_tokens / n)` rows (`m_max` without `max_tokens`).
 - With a large `m_max`, small calls cost more. Some per-call work scales with
   the capacity, and when 64-row tiles of the capacity do not fit the table,
   small calls use 128-row tiles. flash at 1 token per rank: 0.178 ms at
@@ -280,12 +283,13 @@ def moe_forward(layer, x, topk_weights, topk_ids, max_tokens):
   grid's running workgroups wait for any workgroup that the other kernel
   delays. A checkpoint that folds the shared expert in as an extra
   routed expert (129 experts, top-5) does not fit: `experts` must divide by the
-  world size, and the small path needs 16 experts per rank and top-4.
+  world size, and the small path needs 16 (EP8) or 32 (EP4) experts per rank
+  and top-4.
 - **Routed scaling.** Fold the model's `routed_scaling_factor` into
   `topk_weights` (fp32).
 - **EPLB and redundant experts.** Map logical ids to physical slots before the
   call, and construct with the physical count. The small path needs exactly
-  16 experts per rank at EP8, so with redundant experts it is off.
+  16 experts per rank at EP8 (32 at EP4), so with redundant experts it is off.
 - **Numerics.** The small path returns the expert rows in bf16 and the big path
   in fp8 1x32. The same tokens can give slightly different outputs on the two
   paths.

@@ -229,13 +229,33 @@ def test_small_path_m3(coh):
         assert not bad, (key, bad)
 
 
-@requires_world
-def test_small_and_big_calls_on_one_instance():
+def _gpus(world):
+    return pytest.mark.skipif(
+        not torch.cuda.is_available() or torch.cuda.device_count() < world,
+        reason=f"needs {world} GPUs",
+    )
+
+
+@_gpus(4)
+def test_small_path_m3_ep4():
+    """The small path's EP4 layout (4 ranks x 32 experts, its own tables): ``test_small_path_m3``'s
+    cases at the default cache scope."""
+    recs = _run_cases("--case", "small", "--net", "m3", world=4)
+    assert all(c == 256 for c in _small_ran(recs)), recs["path"]
+    for key in ("correct", "uneven", "skew", "routes", "layers", "stress"):
+        bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
+
+
+@pytest.mark.parametrize(
+    "world", [pytest.param(8, marks=_gpus(8)), pytest.param(4, marks=_gpus(4))]
+)
+def test_small_and_big_calls_on_one_instance(world):
     """m_max 4096 with ``small=512``: small and big calls back to back on one instance, the
     path picked by ``max_tokens=``, a late rank, then one graph holding a small and a big call,
     captured after ``warmup()`` with no earlier call, into ``out`` buffers allocated inside the
-    capture; plus what a call and the constructor refuse."""
-    recs = _run_cases("--case", "mixed", "--net", "m3")
+    capture; plus what a call and the constructor refuse. On 8 ranks and on 4 (EP4)."""
+    recs = _run_cases("--case", "mixed", "--net", "m3", world=world)
     assert all(c == 512 for c in _small_ran(recs)), recs["path"]
     for key in ("mixed", "mixed_graph"):
         bad = [(i, r["checks"]) for i, r in enumerate(recs[key]) if not r["ok"]]
@@ -254,6 +274,15 @@ def test_small_and_big_calls_on_one_instance():
     for key in ("hint_rejects", "small_reject"):
         for r in recs[key]:
             assert all(v.startswith("rejected: ValueError") for v in r.values()), r
+
+
+@requires_world
+def test_calls_past_one_pass():
+    """M3 at m_max 32768 on 8 ranks: one pass holds 16384 tokens, so larger calls run as two
+    (``case_passes``)."""
+    recs = _run_cases("--case", "passes", "--net", "m3")
+    bad = [(i, r["checks"]) for i, r in enumerate(recs["passes"]) if not r["ok"]]
+    assert not bad, bad
 
 
 @requires_world

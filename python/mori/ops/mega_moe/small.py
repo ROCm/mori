@@ -34,8 +34,10 @@ from __future__ import annotations
 import inspect
 import os
 
-#: (world, experts per rank, hidden, inter, topk) the small path supports (MiniMax M3 / M3.1 Flash at EP8)
+#: (world, experts per rank, hidden, inter, topk) of MiniMax M3 / M3.1 Flash at EP8
 LAYOUT = (8, 16, 6144, 3072, 4)
+#: the layouts the small path supports (config.TABLES): M3 / M3.1 Flash at EP8 and EP4
+LAYOUTS = (LAYOUT, (4, 32, 6144, 3072, 4))
 #: token capacities per rank (aiter's DEFAULT_SMALL_M_MTPRS)
 CAPS = (256, 512)
 _ALIGN = 256
@@ -165,12 +167,12 @@ def small_from_env(small):
 
 
 def small_supported(*, world, epr, hidden, inter, topk, arch, num_cu, uncached) -> bool:
-    """Whether the small path can run: gfx950 with 256 CUs (the kernel splits work over 8 XCDs), the M3 EP8
-    shape, and uncached cco windows (peer stores bypass the writer's L2)."""
+    """Whether the small path can run: gfx950 with 256 CUs (the kernel splits work over 8 XCDs), an M3 shape
+    (:data:`LAYOUTS`), and uncached cco windows (peer stores bypass the writer's L2)."""
     return (
         arch == "gfx950"
         and num_cu == 256
-        and (world, epr, hidden, inter, topk) == LAYOUT
+        and (world, epr, hidden, inter, topk) in LAYOUTS
         and bool(uncached)
     )
 
@@ -214,8 +216,8 @@ def small_cap_rule(
         raise ValueError(f"small must be None, 0, 256 or 512, got {small}")
     if not ok:
         raise ValueError(
-            f"small={small} needs gfx950 with 256 CUs, (world, experts per rank, hidden, inter, topk) == "
-            f"{LAYOUT} and uncached cco windows; got {arch}, {num_cu} CUs, "
+            f"small={small} needs gfx950 with 256 CUs, (world, experts per rank, hidden, inter, topk) in "
+            f"{LAYOUTS} and uncached cco windows; got {arch}, {num_cu} CUs, "
             f"{(world, epr, hidden, inter, topk)}, uncached={bool(uncached)}: pass small=0"
         )
     return small
@@ -225,7 +227,9 @@ def small_window_cap(small, *, m_max, world, epr, hidden, topk) -> int:
     """``window_bytes_for``'s capacity: a superset of :func:`small_cap_rule` (it knows no inter, act or
     hardware, so auto counts every M3-shaped instance with ``m_max`` <= 512)."""
     if small is None:
-        if (world, epr, hidden, topk) != (LAYOUT[0], LAYOUT[1], LAYOUT[2], LAYOUT[4]):
+        if (world, epr, hidden, topk) not in {
+            (w, e, h, k) for w, e, h, _, k in LAYOUTS
+        }:
             return 0
         return 256 if m_max <= 256 else 512 if m_max <= 512 else 0
     small = int(small)
@@ -236,6 +240,27 @@ def small_selected(cap: int, m_max: int, max_tokens) -> bool:
     """A call takes the small path iff the instance has one and the EP-wide hint (``m_max`` without one)
     fits it: every input is the same on every rank."""
     return cap > 0 and (m_max if max_tokens is None else max_tokens) <= cap
+
+
+def _drop_from_env() -> set:
+    """Dev A/B: ``MM_SMALL_DROP=key+bucket.key+...`` takes these OVERRIDES keys back to aiter's row (every bucket,
+    or ``bucket``'s), alike on every rank. ``{(bucket or 0, key)}``."""
+    out = set()
+    for tok in os.environ.get("MM_SMALL_DROP", "").replace(",", "+").split("+"):
+        tok = tok.strip()
+        if tok:
+            b, _, k = tok.rpartition(".")
+            out.add((int(b) if b else 0, k))
+    return out
+
+
+def _extra_bucket_from_env():
+    """Dev A/B: ``MM_SMALL_XB=new:src`` adds token bucket ``new`` with bucket ``src``'s kwargs."""
+    v = os.environ.get("MM_SMALL_XB", "").strip()
+    if not v:
+        return None
+    a, _, b = v.partition(":")
+    return int(a), int(b)
 
 
 def _params(f) -> set:
@@ -272,14 +297,13 @@ class SmallPath:
         self.mem = self.win = None
         self._tabs: dict[tuple, torch.Tensor] = {}
         W, E, K, H, NI = op.world_size, op.epr, op.topk, op.hidden, op.inter
-        if (W, E, H, NI, K) != tuple(cfg.LAYOUT):
+        layout = (W, E, H, NI, K)
+        if layout not in cfg.LAYOUTS:
             raise ValueError(
-                f"the small path needs (world, epr, hidden, inter, topk) == {cfg.LAYOUT}"
+                f"the small path needs (world, epr, hidden, inter, topk) in {cfg.LAYOUTS}"
             )
-        if cap not in cfg.KERNEL_KWARGS:
-            raise ValueError(
-                f"cap must be one of {tuple(cfg.KERNEL_KWARGS)}, got {cap}"
-            )
+        if cap not in cfg.caps(layout):
+            raise ValueError(f"cap must be one of {cfg.caps(layout)}, got {cap}")
         if op.num_cu != 256:
             raise ValueError(f"the small kernel needs 256 CUs, got {op.num_cu}")
         slot = getattr(kmod, "DispatchSlot", None)
@@ -323,9 +347,11 @@ class SmallPath:
         if self._w2_args:
             extra["w2_args"] = True  # W2, W2-scale and output pointers after i32_rank
         knobs = knobs or {}
-        self.buckets = cfg.buckets(self.cap)
+        self.layout = layout
+        self.buckets = cfg.buckets(self.cap, layout)
         self._nearest = cfg.nearest_token_bucket
         self._kw = {}
+        drop = _drop_from_env()
         for b in self.buckets:
             kw = cfg.kernel_kwargs(
                 self.cap,
@@ -333,7 +359,15 @@ class SmallPath:
                 swiglu_limit=op.swiglu_limit or 0.0,
                 act=op.act,
                 num_cu=op.num_cu,
+                layout=layout,
             )
+            if drop:
+                row = cfg.TABLES[layout][1][self.cap][b]
+                for k in {k for bb, k in drop if bb in (0, b) and k in kw}:
+                    if k in row:
+                        kw[k] = row[k]
+                    else:
+                        kw.pop(k)
             if not self.coh:
                 # the lean fences need written-through window stores (coh >= 1)
                 kw.update(cfg.coh0_kwargs(kw))
@@ -350,8 +384,12 @@ class SmallPath:
             kw.update(knobs.get(0, {}))
             kw.update(knobs.get(b, {}))
             kw.update(extra)
-            cfg.check_kwargs(self.cap, b, kw)
+            cfg.check_kwargs(self.cap, b, kw, layout)
             self._kw[b] = kw
+        xb = _extra_bucket_from_env()
+        if xb and xb[1] in self._kw and xb[0] not in self._kw:
+            self._kw[xb[0]] = dict(self._kw[xb[1]])
+            self.buckets = tuple(sorted(self._kw))
         proto = {cfg.protocol(kw) for kw in self._kw.values()}
         if len(proto) != 1:
             raise ValueError(
@@ -569,6 +607,7 @@ class SmallPath:
 __all__ = [
     "CAPS",
     "LAYOUT",
+    "LAYOUTS",
     "SmallPath",
     "compile_kwargs",
     "peer_offsets",

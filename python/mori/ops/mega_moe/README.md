@@ -78,11 +78,22 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   times. The token count may differ per rank and between calls (0 to
   `m_max`): a rank with no tokens still calls, with `T = 0`, because the call
   is collective. There is no padding.
+- A pass of the kernel holds as many tokens per rank as GEMM1's LDS tile
+  table and the 2 GiB of a 32-bit buffer offset allow (M3: 16384 at EP8, 32768
+  at EP4). Past that, a call runs as `n = ceil(max_tokens / pass)` passes of
+  `ceil(max_tokens / n)` rows, one after the other on the stream (`m_max`
+  without `max_tokens`: then every call runs `n` passes, so pass the hint).
+  Two passes cost the same as two calls of half the tokens (M3 EP8, T 20000
+  to 32768, both orders, outputs bit for bit equal). `MM_PASS_MAX=N` (alike on
+  every rank) caps a pass at N tokens: M3 at EP4 with 16384 against one 32768
+  pass is 2.3 % faster at T 32768, about 1 % at 4096-16384 and 28672, and
+  2.4 % slower at 20480 (both orders); the default stays one pass.
 - `out=`: a caller-owned bf16 `[T, H]` to write. Without it the result is a
   view of the op's buffer and the next call overwrites it. `stream=`: where to
   issue (default: the current stream).
 - `max_tokens=`: the largest `T` any rank passes in this call, the same on
-  every rank. It only picks the path (Small calls); `None` stands for `m_max`.
+  every rank. It picks the path (Small calls) and the number of passes;
+  `None` stands for `m_max`.
 - Calls must not overlap: not two calls of one instance, and not calls of two
   instances on different streams (each call is a persistent grid that waits
   for the peers' grids). Two-batch overlap of two layer calls is not possible.
@@ -186,8 +197,8 @@ with no host work. The weights are the same `MegaMoeWeights`.
 - **Instance.** `MegaMoeOp(..., small=None)` (auto) gives a small capacity of
   256 tokens per rank when `m_max <= 256` and 512 when `m_max <= 512`, if the
   instance is supported: gfx950 with 256 CUs, (world, experts per rank, hidden,
-  inter, topk) = (8, 16, 6144, 3072, 4), uncached cco windows and
-  `act="swigluoai"`. Otherwise it is off. `small=0` is off: the op is exactly
+  inter, topk) = (8, 16, 6144, 3072, 4) (EP8) or (4, 32, 6144, 3072, 4) (EP4),
+  uncached cco windows and `act="swigluoai"`. Otherwise it is off. `small=0` is off: the op is exactly
   the one without the path. `small=256` / `small=512` turn it on (for example
   at `m_max` 4096) and raise `ValueError` when the instance is not
   supported. `MM_SMALL=auto|0|256|512` overrides `small=`; set
@@ -216,9 +227,13 @@ with no host work. The weights are the same `MegaMoeWeights`.
   the tiles exceed one round of the grid (256, and 512 at capacity 512; not
   on a rank that reads W1 through the cache: a hot expert or many rows). The flag and fence settings
   (`PROTOCOL_KWARGS`) are kept the same in every bucket; the others may differ
-  per bucket, so per rank in one call.
+  per bucket, so per rank in one call. EP4 has its own tables
+  (`KERNEL_KWARGS_EP4`, from aiter's EP4 tune of the same kernel) and
+  `OVERRIDES_EP4`: EP8's settings, measured again at EP4, except the extra
+  producer CTAs (no gain at EP4).
 - **Memory.** The window holds every source's token rows, the routes, the
-  counters and the combine input: 36.9 MiB at capacity 256, 73.8 MiB at 512.
+  counters and the combine input: 36.9 MiB at capacity 256, 73.8 MiB at 512
+  (EP4: 18.7 and 37.4 MiB).
   GEMM1's output reuses the op's buffer. `vmm_bytes_for(..., small=)`
   counts the window (auto: every M3-shaped `m_max <= 512`). A VMM sized
   without it fails at construction, with an error that names `small=0`.
@@ -242,12 +257,15 @@ with no host work. The weights are the same `MegaMoeWeights`.
 
 ## Limits
 
-- gfx950 only. 2 to 8 ranks in one node (one LSA domain). Measured on 8.
+- gfx950 only. 2 to 8 ranks in one node (one LSA domain). Measured on 8, and
+  on 4 for MiniMax M3.
 - At most 64 experts per rank. `topk` up to 16. `hidden` and `inter` must be
   multiples of 256.
-- `m_max` is limited by GEMM1's LDS table at 128-row tiles. The constructor
-  raises `ValueError` beyond that limit. For top-6: flash up to 8192, v4_pro
-  up to 16384. M3 (top-4) is measured at 16384.
+- A pass is limited by GEMM1's LDS table at 128-row tiles and by 2 GiB for
+  the dispatch window and GEMM1's output; a larger `m_max` runs larger calls as
+  several passes (Usage). One pass on 8 ranks: flash 8192, v4_pro 8192 (its
+  GEMM1 output passes 2 GiB at 16384: fa28211fb failed there at the first
+  call), M3 16384; M3 at EP4: 32768.
 - Small calls on a large `m_max` cost more: some per-call work scales with the
   capacity, and if 64-row tiles of the capacity do not fit GEMM1's LDS table,
   small calls use 128-row tiles too. Size `m_max` to the largest batch you
@@ -323,6 +341,16 @@ with no host work. The weights are the same `MegaMoeWeights`.
   buckets 1 and 4 adds its fp32 parts in a fixed order, so where it splits a
   result can differ in the last bit). The big path's tests pass unchanged with
   the small path present.
+- EP4 (4 ranks, M3): the small path's cases (`test_small_path_m3_ep4`, and
+  `--case mixed` on 4 ranks) pass; the bench checks 1 to 512 tokens eager,
+  graph and uneven (relL2 0.18 to 0.23 %), and the big path at `m_max` 32768
+  1024 to 32768 tokens eager and graph, uneven (one rank at 0) and back to
+  back with a late rank (relL2 0.38 to 0.40 %).
+- Passes (`--case passes`, M3 on 8 ranks at `m_max` 32768): 17000 tokens a
+  rank, uneven counts with 0 and 1, a call without `max_tokens`, and a graph
+  of a two-pass call. The bench adds 1 to 32768 tokens, hot routing and a late
+  rank; one call of two passes is bit for bit two calls of an `m_max` 16384
+  instance. v4_pro at `m_max` 16384 (passes of 8192) passes the reference.
 - The per-call choices (How it works) on and off give bit-identical outputs:
   m3 and flash, 1 to 1024 tokens, `m_max` 256 and 4096, eager and graph.
   With them on, the M3 shape passes the reference at 1 to 4096 tokens, with
