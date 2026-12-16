@@ -53,6 +53,8 @@ ROW_TOL = 0.08
 #: Spans both GEMM1 tile heights (64 rows up to 2048 tokens, 128 above), one token,
 #: a count that is not a multiple of anything, and a return to a count seen before.
 M_PLAN = (1024, 1, 4096, 777, 128, 1024)
+#: ``--case max_tokens``: a shape whose GEMM1 tile table fits at the largest ``m_max`` (1 << 15) on 4 ranks
+MAX_TOKENS_NET = dict(hidden=2048, inter=256, experts=16, topk=1)
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
@@ -326,6 +328,23 @@ def _outcome(fn):
         return f"rejected: {type(e).__name__}: {e}"
 
 
+def case_max_tokens(op, model, world):
+    """``T == m_max == 1 << 15``: the token count is packed into the top 16 bits of a kernel
+    argument, so this sets its bit 63. ``out`` starts as NaN, so a call that writes no row fails.
+    Then half of it, on the same instance."""
+    checks, ok = [], True
+    for i, m in enumerate((op.m_max, op.m_max // 2)):
+        x, ids, wts = model.inputs(model.rank, m, salt=700 + i)
+        out = torch.full(
+            (m, NET["hidden"]), float("nan"), dtype=torch.bfloat16, device="cuda"
+        )
+        op(x, wts, ids, out=out)
+        r = check(out, model.reference([m] * world, salt=700 + i))
+        checks.append([m, *r[1:]])
+        ok &= r[0]
+    return {"ok": ok, "checks": checks}
+
+
 def case_reject(comm, world):
     """What the constructor and ``MegaMoeWeights.from_aiter`` refuse. ``ok_args`` has the right
     shapes: with SDMA off it is refused too (every put would be a no-op and every wait would
@@ -367,10 +386,14 @@ def case_reject(comm, world):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--case", choices=("all", "big", "reject"), required=True)
+    p.add_argument(
+        "--case", choices=("all", "big", "max_tokens", "reject"), required=True
+    )
     args = p.parse_args()
     rank, world, uid = _setup()
-    m_max = 8192 if args.case == "big" else max(M_PLAN)
+    m_max = {"big": 8192, "max_tokens": 1 << 15}.get(args.case, max(M_PLAN))
+    if args.case == "max_tokens":
+        NET.update(MAX_TOKENS_NET)
     vmm = MegaMoeOp.vmm_bytes_for(
         world,
         experts=NET["experts"],
@@ -392,6 +415,8 @@ def main():
                     # warmup() includes the inv_pipe build, with nothing routed
                     op.warmup()
                     results.append(("big", case_big(op, model, world)))
+                elif args.case == "max_tokens":
+                    results.append(("max_tokens", case_max_tokens(op, model, world)))
                 else:
                     op.self_test()
                     results.append(("self_test", {"ok": True}))

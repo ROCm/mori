@@ -173,6 +173,18 @@ def test_large_calls_with_inv_pipe():
 
 
 @pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < 4,
+    reason="needs 4 GPUs",
+)
+def test_the_largest_token_count():
+    """``T == m_max == 1 << 15`` on 4 ranks (hidden 2048, inter 256, 16 experts, top-1): the
+    token count fills the 16 bits of the kernel argument it is packed into."""
+    recs = _run_cases("--case", "max_tokens", world=4)
+    bad = [(i, r["checks"]) for i, r in enumerate(recs["max_tokens"]) if not r["ok"]]
+    assert not bad, bad
+
+
+@pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 2,
     reason="needs 2 GPUs",
 )

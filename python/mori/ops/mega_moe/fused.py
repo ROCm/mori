@@ -325,7 +325,8 @@ def compile_fused(
         # this call's output buffer and token count, for the combine after handoff B
         if (tid == fx.Int32(0)) & (bid == fx.Int32(0)):
             tab[fx.Int32(G2_TAB.index("c_out"))] = fx.Int64(g2_out) & fx.Int64((1 << 48) - 1)
-            tab[fx.Int32(G2_TAB.index("c_tokens"))] = fx.Int64(g2_out) >> fx.Int64(48)
+            # masked: tokens == 1 << 15 sets bit 63, and >> is an arithmetic shift
+            tab[fx.Int32(G2_TAB.index("c_tokens"))] = (fx.Int64(g2_out) >> fx.Int64(48)) & fx.Int64(0xFFFF)
 
         if const_expr(not S1_ONLY):
             _phase(k2, s2v, A=g2_A, B_T=g2_B_T, A_scale=g2_A_scale, B_scale=g2_B_scale, p2p=g2_p2p,
