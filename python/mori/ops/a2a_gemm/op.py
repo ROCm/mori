@@ -275,7 +275,13 @@ class A2aGemmOp:
         chunks: int | None = None,
     ) -> int:
         """Window bytes the constructor will allocate, for sizing the
-        communicator's VMM before the op exists."""
+        communicator's VMM before the op exists. Pass the constructor's
+        ``chunks``: bf16's uneven bands pad the recv slots, so its window
+        depends on them."""
+        if dtype not in DTYPES:
+            raise ValueError(f"dtype={dtype!r} is not one of {DTYPES}")
+        if chunks is not None and not 1 <= chunks <= MAX_CHUNKS:
+            raise ValueError(f"chunks must be in [1, {MAX_CHUNKS}], got {chunks}")
         g = _granule(dtype)
         cap = (m_max + g - 1) // g * g
         return _window_bytes(world_size, k, cap, dtype, chunks)

@@ -106,6 +106,21 @@ def test_a_bf16_slab_is_twice_the_bytes_in_twice_the_k_steps():
         assert bf16.segment_off(src, 3, self_from_send=True) % BF16_BYTES == 0
 
 
+def test_window_bytes_for_refuses_what_the_constructor_refuses():
+    """bf16's window depends on ``chunks`` (uneven bands pad the recv slots), so
+    sizing takes the constructor's ``chunks``, and refuses a count or a dtype
+    the constructor would refuse rather than size a window for it."""
+    from mori.ops.a2a_gemm import A2aGemmOp
+
+    size = dict(k=7168, m_max=3968, dtype="bf16")
+    assert A2aGemmOp.window_bytes_for(8, chunks=MAX_CHUNKS, **size) > 0
+    for bad in (0, MAX_CHUNKS + 1):
+        with pytest.raises(ValueError, match="chunks must be in"):
+            A2aGemmOp.window_bytes_for(8, chunks=bad, **size)
+    with pytest.raises(ValueError, match="dtype="):
+        A2aGemmOp.window_bytes_for(8, k=7168, m_max=4096, dtype="fp16")
+
+
 def test_uneven_bands_pad_the_recv_slots_and_the_last_put_stays_in_the_window():
     """MiniMax-H3's 3968 rows per rank are 31 tiles of 128, a prime: four bands
     are 8, 8, 8 and 7 tiles, and the last band's put still moves 8 tiles' bytes.
