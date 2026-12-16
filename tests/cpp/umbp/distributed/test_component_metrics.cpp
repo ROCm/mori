@@ -465,6 +465,26 @@ TEST_F(InstrumentedBackendMetrics, PublishesCallDurationsAsCumulativeBuckets) {
   EXPECT_LE(bucket("commit", "0.001024"), bucket("commit", "1.048576"));
 }
 
+TEST_F(InstrumentedBackendMetrics, TheBucketsComeWithTheirSumAndTheirCount) {
+  // A reader of a Prometheus page takes <base>_bucket for a histogram only
+  // with <base>_sum beside it, and reads the mean from _sum over _count.
+  const auto of = [this](const char* name, const char* op) {
+    return collector_.Counter(Identity(
+        name,
+        {{"tier", TierTypeName(backend_->Tier())}, {"backend", backend_->Name()}, {"op", op}}));
+  };
+  PutKey("a", 64);
+  PutKey("b", 64);
+  Publish();
+  EXPECT_DOUBLE_EQ(of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT, "commit"), 2.0);
+  EXPECT_DOUBLE_EQ(of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT, "resolve"), 0.0);
+  EXPECT_GT(of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM, "commit"), 0.0);
+  EXPECT_DOUBLE_EQ(of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM, "commit"),
+                   of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_TOTAL, "commit"));
+  EXPECT_DOUBLE_EQ(of(MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM, "evict"), -1.0)
+      << "only the ops that publish buckets";
+}
+
 TEST_F(InstrumentedBackendMetrics, ForwardsEveryCallToTheWrappedBackend) {
   // The decorator is on the live data path; behaviour must be untouched.
   PutKey("k", 100);

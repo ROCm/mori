@@ -99,9 +99,11 @@ namespace mori::umbp {
 
 // op=<commit|resolve>, le=<upper bound in seconds|+Inf>.  The distribution
 // behind _op_seconds_total: one count per batch call, cumulative over `le` as
-// in a Prometheus histogram, with _op_seconds_total as its sum and
-// _batches_total as its count.  Sent as counters, so it needs no second
+// in a Prometheus histogram.  Sent as counters, so it needs no second
 // transport; histogram_quantile() reads it like any other bucket series.
+// Its sum and count go out under the names a reader of a histogram looks for,
+// _op_seconds_sum and _op_seconds_count (the op's _op_seconds_total and its
+// +Inf bucket): a page whose buckets have no _sum is not a histogram to it.
 // A commit's time includes the write of its bytes on both write paths: inside
 // the call when the medium copies them from staging, and ahead of it when a
 // tier move wrote them into the medium's file (CommitRequest::in_place_write_nanos).
@@ -109,6 +111,14 @@ namespace mori::umbp {
 #define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_BUCKET_HELP                              \
   "Storage-backend batch calls that took at most `le` seconds, by op (cumulative). " \
   "Buckets double from 1 microsecond; the write (commit) and read (resolve) calls only"
+
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM "mori_umbp_backend_op_seconds_sum"
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM_HELP \
+  "Seconds spent inside the calls counted in mori_umbp_backend_op_seconds_bucket, by op"
+
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT "mori_umbp_backend_op_seconds_count"
+#define MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT_HELP \
+  "Calls counted in mori_umbp_backend_op_seconds_bucket, by op"
 
 // --- Medium-specific detail, under generic names ---------------------------
 // A medium reports what its interface cannot show from outside.  The medium

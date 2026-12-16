@@ -283,7 +283,7 @@ std::vector<MetricSample> InstrumentedBackend::SampleMetrics() const {
   std::vector<MetricSample> out;
   static_assert(kOpCount == 5 && kStatusCount == 5,
                 "kProduces / kCarriesBytes must list every op and status");
-  out.reserve(kOpCount * 4 + 2 * kLatencyBuckets + 8);
+  out.reserve(kOpCount * 4 + 2 * (kLatencyBuckets + 2) + 8);
 
   for (int op = 0; op < kOpCount; ++op) {
     const char* op_name = OpName(op);
@@ -335,6 +335,18 @@ std::vector<MetricSample> InstrumentedBackend::SampleMetrics() const {
                                  {{"op", op_name}, {"le", le}},
                                  at_most});
     }
+    // What makes the buckets a histogram to whoever reads the page: the sum of
+    // what they count, and their count (the +Inf bucket, so the two agree).
+    out.push_back(MetricSample{MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM,
+                               MORI_UMBP_METRIC_BACKEND_OP_SECONDS_SUM_HELP,
+                               {{"op", op_name}},
+                               nanos,
+                               MetricKind::kCounter,
+                               1.0 / kNanosPerSecond});
+    out.push_back(MetricSample{MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT,
+                               MORI_UMBP_METRIC_BACKEND_OP_SECONDS_COUNT_HELP,
+                               {{"op", op_name}},
+                               at_most});
   }
 
   // The medium's own view, appended unchanged.  The publisher stamps tier= and

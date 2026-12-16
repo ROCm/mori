@@ -1003,7 +1003,8 @@ the medium — see `umbp/distributed/metrics/component_metrics.h`:
   (`op=commit|resolve|evict`), `mori_umbp_backend_op_seconds_total` and its
   distribution `mori_umbp_backend_op_seconds_bucket` (`op=commit|resolve`,
   `le=<seconds|+Inf>`, cumulative as in a Prometheus histogram, with
-  `_op_seconds_total` as its sum and `_batches_total` as its count). A
+  `mori_umbp_backend_op_seconds_sum` and `_count` beside it: the op's
+  `_op_seconds_total` and its `+Inf` bucket). A
   commit's seconds include the write of its bytes on both write paths: inside
   the call when the medium copies them from staging, and ahead of the call
   when a tier move wrote them into the medium's file
