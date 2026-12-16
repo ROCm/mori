@@ -748,7 +748,7 @@ jobs:
         run: |
           # Exercise the InterNodeV1 training path (two extra routing maps + dummy
           # weights) by splitting one host into logical nodes, as the tests do.
-          $CT exec ${CONTAINER}_jax bash -c "
+          $CT exec $CONTAINER bash -c "
             cd $GITHUB_WORKSPACE
             MORI_KERNEL_DIR=\$(ls -d $GITHUB_WORKSPACE/build/lib/gfx* | head -1) \
             MORI_KERNEL_TYPE=InterNodeV1 MORI_GPU_PER_NODE=4 \
