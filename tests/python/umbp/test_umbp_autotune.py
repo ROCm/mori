@@ -384,6 +384,37 @@ def test_a_short_store_weighs_whole_classes_against_the_chain_keys_they_displace
     assert roomy["values"] == {} and "short_cut" not in roomy["why"]
 
 
+def test_a_store_that_gives_nothing_back_is_judged_by_the_chain_keys_put_again():
+    """Full thrash: no key is read at all, and every chain key is put again after it was dropped.
+    That is what was asked of the store: the checkpoint class that holds half of it for no read
+    is cut, and the result says how long a key stays then. With no key asked for again in any
+    way there is nothing to judge by."""
+    zero = idle()
+    got = autotune.tune(
+        profile(
+            {
+                ("kv", 0): (40, 4000, zero, idle(s1024=2000), 0, 12),
+                ("state", 1): (20, 2000, zero, zero, 0, 8),
+                ("state", 32): (40, 4000, zero, zero, 0, 20),
+            }
+        ),
+        protect=("umbp.state.1",),
+    )
+    assert got["values"] == {"umbp.state.32.admit": False}
+    assert got["why"]["lost_share"] == 1.0
+    assert got["why"]["stays_after_s"] == pytest.approx(800.0)
+    assert any("none of what it held" in line for line in got["text"])
+    silent = autotune.tune(
+        profile(
+            {
+                ("kv", 0): (40, 4000, zero, zero, 0, 12),
+                ("state", 32): (40, 4000, zero, zero, 0, 20),
+            }
+        )
+    )
+    assert silent["values"] == {} and "no key was asked for again" in silent["text"][0]
+
+
 def test_a_store_that_does_not_count_lost_keys_reports_the_idle_time_of_its_reuses():
     """An older state has no lost_by_idle: the idle time is of the reuses alone (the keys it kept
     long enough to give back), which reads the store's own lifetime at the most."""
