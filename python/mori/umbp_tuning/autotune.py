@@ -386,8 +386,12 @@ def tune(
     }
     if not held:
         return _nothing("the state tells no live bytes of any class", why)
-    if not given:
-        return _nothing("no key was given back in the window: no class is judged", why)
+    # A store in full thrash gives no key back at all; the chain keys put again after a drop are
+    # what was asked of it then.
+    if not given and not any(r["gone"] for r in rows.values() if r["pool"] in chain):
+        return _nothing(
+            "no key was asked for again in the window: no class is judged", why
+        )
     edges = list(st.get("idle_bucket_upper_s") or ())
     edges = edges + [2 * edges[-1]] if edges else [1.0]
     # the idle time by which `demand` of the keys asked for again had been asked
@@ -446,7 +450,13 @@ def tune(
     )
     text = [
         f"the store held {held / 1e9:.0f} GB and gave back {given / 1e6:.0f} MB/s of keys asked "
-        f"for again (a held byte once in {held / given:.0f} s); a key stays {life:.0f} s, and the "
+        "for again ("
+        + (
+            f"a held byte once in {held / given:.0f} s"
+            if given
+            else "none of what it held"
+        )
+        + f"); a key stays {life:.0f} s, and the "
         f"last of those seconds brings {there / 1e3:.1f} kB/s for the {held / life / 1e6:.0f} MB "
         "it takes"
         + (f": a byte once in {1 / price:.0f} s, the price of space" if price else "")
