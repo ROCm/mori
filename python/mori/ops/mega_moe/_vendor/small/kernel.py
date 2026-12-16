@@ -148,7 +148,7 @@ PLAN_REC_SHARED_OFF = 4096
 SH_SYNC_BYTES = PLAN_REC_SHARED_OFF + PLAN_REC_BYTES
 # mori prod_ptr: peer p's small-window base at dispatch-table word PEER_BASE_SLOTS[p] (past STAMP_SLOT).
 PEER_BASE_SLOTS = tuple(range(STAMP_SLOT + 1, STAMP_SLOT + 9))
-# mori g1_sk (role C): K-split of the GEMM1 units past one per CTA of an XCD slice (the second round). Scratch at
+# mori g1_sk: K-split of the GEMM1 units past one per CTA of an XCD slice (the second round). Scratch at
 # dispatch-table word G1_SK_SLOT (an unused slot; rank-local, zeroed once): G1_SK_CNT_BYTES of arrival counters
 # (one i32 per XCD and overflow unit), then fp32 partials, G1_SK_PIECE_BYTES a piece, S pieces an overflow unit.
 G1_SK_SLOT = 27
@@ -1441,11 +1441,11 @@ def compile_mega_moe_stage1(
     assert coh in (0, 1, 2)
     # mori stamps (test only): see STAMP_VER.
     STAMPS = bool(stamps)
-    # mori experiment (role P): skew_rows > 0 sets the n_major skew bit (and so g1_pair) from that many rows of the
+    # mori experiment: skew_rows > 0 sets the n_major skew bit (and so g1_pair) from that many rows of the
     # rank's largest expert instead of _HOT_EXPERT_MIN_ROWS (the cached-weight / FP8-row decisions keep theirs).
     SKEW_ROWS = int(skew_rows)
     assert SKEW_ROWS == 0 or n_major
-    # mori fixed per-call costs (role D), coh >= 1 for the lean ones (every store into the window written through):
+    # mori fixed per-call costs, coh >= 1 for the lean ones (every store into the window written through):
     # plan_fast bit 0: per XCD one CTA (its first claim is unit 0) waits for the sources and reads the expert counts,
     # the XCD's other CTAs read them from its record; bit 1: no plan CTA flag (finalize) and no GEMM2 wait for it.
     # prod_lean: no release fences before the source flags. comb_lean: none before the combine flags.
@@ -1463,7 +1463,7 @@ def compile_mega_moe_stage1(
         assert isinstance(prod_ptr, tuple) and len(prod_ptr) == 6, "prod_ptr: (rows, scales, wts, srcmap, running, done)"
         assert fuse_npes <= len(PEER_BASE_SLOTS) and tok_counters and not local_counts and not sh_prod_xcd
         peer_off = dict(zip(("rx", "sc", "wts", "sm", "running", "source_done"), (int(v) for v in prod_ptr)))
-    # mori prod_early (role F): bit 1: the producer CTAs send their tokens before the entry state's loads (epoch,
+    # mori prod_early: bit 1: the producer CTAs send their tokens before the entry state's loads (epoch,
     # parity, expected: a chain of past-L2 round trips), loading the parity / expected they need themselves, with
     # a scalar token-row resource; bit 2: the entry state's loads issued together (epoch pointer in SGPRs, then
     # parity / expected), so their round trips overlap.
@@ -1473,7 +1473,7 @@ def compile_mega_moe_stage1(
     # row's chunks (wave w: chunks w, w + num_waves, ...); route j counts on wave j % num_waves. Only for a bucket
     # of at most num_dispatch_cu tokens (a launch of more traps).
     assert not PROD_EARLY & 1 or (PROD_PTR and not local_counts and not sh_prod_xcd)
-    # mori prod_spread (role F): a launch of at most this many tokens a rank spreads each token over the waves of its
+    # mori prod_spread: a launch of at most this many tokens a rank spreads each token over the waves of its
     # producer CTA (route j's row and count on wave j % num_waves; 0: _SPREAD_MAX_TOKENS), so a route's counter
     # fetch-add returns behind one row of its wave instead of all the token's rows.
     PROD_SPREAD = int(prod_spread)
@@ -1654,13 +1654,13 @@ def compile_mega_moe_stage1(
     # rows through an nbuf-stage LDS DMA ring; each wave owns the m-tile's rows x 32 intermediate (GEMM1) or 64 hidden
     # (GEMM2) columns. At V4-Pro's model dim the GEMM2 weights go one step ahead (two spill).
     ring_pf1, ring_nb1, ring_pf2, ring_nb2 = 2, 4, (2 if model_dim <= 5120 else 1), 6
-    # mori (role C): g1_pf / g2_pf > 0 = W1 / W2 128-K steps in flight (0: the defaults above); ring stages follow.
+    # mori: g1_pf / g2_pf > 0 = W1 / W2 128-K steps in flight (0: the defaults above); ring stages follow.
     G1_PF, G2_PF = int(g1_pf), int(g2_pf)
     if G1_PF:
         ring_pf1, ring_nb1 = G1_PF, max(ring_nb1, G1_PF + 2)
     if G2_PF:
         ring_pf2, ring_nb2 = G2_PF, max(ring_nb2, G2_PF + 2)
-    # mori (role C): g1_sk = S in (2, 4): an XCD slice's GEMM1 units past its CTAs run as S K-pieces each when the
+    # mori: g1_sk = S in (2, 4): an XCD slice's GEMM1 units past its CTAs run as S K-pieces each when the
     # pieces fit one round over its CTAs (see G1_SK_SLOT); 0 = off.
     G1_SK = int(g1_sk) if int(g1_sk) > 1 else 0
     assert G1_SK in (0, 2, 4)

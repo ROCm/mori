@@ -593,7 +593,7 @@ class SmallPath:
                 ("TOK_DONE_OFF", lay["tok_done"] - lay["comb_inp"]),
             ):
                 t[_SLOT[s]] = v if isinstance(v, int) else v.data_ptr()
-            # mori g1_sk (role C): the K-split scratch of the largest split factor, at its unused table word
+            # mori g1_sk: the K-split scratch of the largest split factor, at its unused table word
             sk = max(int(kw.get("g1_sk", 0) or 0) for kw in self._kw.values())
             self.g1_sk_buf = None
             if sk > 1:

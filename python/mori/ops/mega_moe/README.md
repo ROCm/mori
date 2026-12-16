@@ -233,24 +233,31 @@ with no host work. The weights are the same `MegaMoeWeights`.
   the same on every rank, like `topk`. The op checks
   `T <= max_tokens <= m_max` (`ValueError`). It cannot see the other ranks'
   values: a rank passing a different `max_tokens` hangs the call.
-- **Kernels.** Each rank runs the kernel of its own `T`'s token bucket (1, 4,
-  8, 16, 32, 64, 128, 256, and 512 at capacity 512; a rank with `T = 0` runs
-  bucket 1). Each bucket compiles at its first use, in seconds.
+- **Kernels.** Each rank runs the kernel of its own `T`'s nearest token
+  bucket (1, 4, 8, 16, 32, 64, 128, 256, and 512 at capacity 512; a rank with
+  `T = 0` runs bucket 1). Two extra buckets run bucket 128's kernel
+  (`EXTRA_BUCKETS`): EP8 176 at capacity 512 (T 152-215) and EP4 192 at
+  capacities 256 and 512 (T 160-223). Each bucket compiles at its first use,
+  in seconds.
 - **Settings.** `_vendor/small/config.py` holds aiter's compile settings per
   bucket and mori's changes on top of them (`OVERRIDES`), each measured at M3
   EP8: one source-flag poll per XCD and lighter flag fences (every bucket),
   three W2 steps in flight and split-K for the second round of GEMM1 tiles
   (buckets 1 and 4), producers that send their rows before reading the launch
   state (1-128, and 256 at capacity 256), each wave quantizing a share of the
-  row (1-128), more producer CTAs (32, 64, 128), two W2 steps in flight
-  (256 and 512), and 128-row GEMM1 pairs once
+  row (1-128), more producer CTAs (64, 128), fewer elsewhere (64 in bucket
+  32; 64 in 256 and 32 in 512, each wave sending its own token, the
+  producers first: T 384-512 -4..-13 us per call, T 216-376 -1..-8, T 24
+  -1..-3), two W2 steps in flight (256 and 512), and 128-row GEMM1 pairs
+  once
   the tiles exceed one round of the grid (256, and 512 at capacity 512; not
   on a rank that reads W1 through the cache: a hot expert or many rows). The flag and fence settings
   (`PROTOCOL_KWARGS`) are kept the same in every bucket; the others may differ
   per bucket, so per rank in one call. EP4 has its own tables
   (`KERNEL_KWARGS_EP4`, from aiter's EP4 tune of the same kernel) and
-  `OVERRIDES_EP4`: EP8's settings, measured again at EP4, except the extra
-  producer CTAs (no gain at EP4). At EP4, buckets 64, 128 and 256 (every rank
+  `OVERRIDES_EP4`: EP8's settings, measured again at EP4, except the
+  producer counts (bucket 512: 128 producers, each wave sending its own
+  token; T 384-512 -1..-7 us). At EP4, buckets 64, 128 and 256 (every rank
   has 32 one-expert m-tiles, so 1.5 rounds of GEMM1 units) reverse the first
   round of GEMM1 claims of each XCD slice (`g1_rev`): the producer CTAs claim
   last and stream weights ~1.5x faster than the other CTA of their CU, so they
@@ -263,6 +270,37 @@ with no host work. The weights are the same `MegaMoeWeights`.
   m-tile), so GEMM1, which streams W1 from HBM, starts with them in L2:
   -5..-7 us per call at T 48-144 cold, neutral warm. It is off at EP8,
   where it lost 1-7 us cold.
+- **Work placement and cache warm-up** (capacity 512 unless noted; each is a
+  permutation of the work or a load that only warms a cache, so the outputs
+  are bit-identical with it off). Gains are per call of a chain of 8 layers,
+  both arm orders, measured alone:
+  - `g1_hand=48` (EP8 buckets 64 and 128, and 176 on 128's build): an XCD
+    slice of 33-48 GEMM1 units is dealt statically, CTA `j = b >> 3` of the
+    XCD runs unit `j`, so with the hardware's round-robin dispatch of
+    workgroups to XCDs the two CTAs of a CU hold at most two units and no CU
+    idles (claimed, T 128 left 35 CUs idle and 163 with two units). A CTA
+    owns its unit only if its atomic OR on the XCD's position mask set the
+    bit, and a CTA past its unit, or without one, takes the unclaimed ones,
+    so any dispatch order runs each unit exactly once. T 88-192 -1.3..-6.8
+    us.
+  - `g_deal` (EP4 bucket 128, and 192 on its build): when every local expert
+    is one m-tile, the XCD slices take the m-tiles dealt by row count (most
+    rows first, snake order over the 8 XCDs) instead of in expert order, so
+    no XCD holds most of the full-height m-tiles. T 128-160 -2..-3 us warm,
+    T 96-176 -3..-6 cold.
+  - `front_split=20` (EP4 bucket 128, and 192 on its build): the producers
+    send the first 4 of the row's 6 chunks of 1024 values (with every scale,
+    count and slot), and the last producer of the rank to arrive at a
+    rank-local barrier flags the destinations; each producer sends the rest
+    once it has arrived (bit 16). The plan
+    starts on that flag, and a GEMM1 unit waits for the final source flags only
+    before its activation loads of K step 32. EP4 T 160-223 run bucket 128's
+    build (`EXTRA_BUCKETS`) to keep it. T 128-223 -1.5..-5.8 us warm,
+    -1..-8 cold; no gain at EP8.
+  - `w2s_touch=3` (EP8 buckets 64 and 256, EP4 16-256): while the plan
+    waits, every CTA loads one dword of each 128-byte line of its XCD's
+    predicted share of the W2 scales, which GEMM2 reads through L2. Cold
+    EP8 T 64-88 -5..-7 us, EP4 T 16-32 -9..-12; warm within the A/A spread.
 - **Memory.** The window holds every source's token rows, the routes, the
   counters and the combine input: 36.9 MiB at capacity 256, 73.8 MiB at 512
   (EP4: 18.7 and 37.4 MiB).
@@ -293,7 +331,14 @@ with no host work. The weights are the same `MegaMoeWeights`.
   bound by load latency, and each 64-row m-tile reads the weights again. Defaults (`config.shared_kwargs`): 32 x 64
   x 128 tiles below 32 rows, 64 x 64 x 128 from 32; GEMM1 units on the CTAs of the CUs without a producer when one
   turn holds them, else on every CTA; below 128 rows at most 224 producer CTAs; at EP4 bucket 64 (T 48-95) aiter's
-  GEMM1 claim order and W2 prefetch (`SH_AITER_KEYS`; the routed-only `g1_rev` / `g2_pf` there cost 4-15 us).
+  GEMM1 claim order and W2 prefetch (`SH_AITER_KEYS`; the routed-only `g1_rev` / `g2_pf` there cost 4-15 us). Per
+  bucket on top (`SH_KWARGS`): fewer producer CTAs, so the units fit the producer-free CTAs and run while the rows
+  are sent (EP8 128 in buckets 32-256 and 32 in 512; EP4 160 / 192 / 176 / 64 / 32 in buckets 16 / 64 / 128 / 256
+  / 512), `prod_early=3` (EP8 buckets 64-256, EP4 128: its bit 4 needs a producer per row), and, during the plan
+  wait, one dword of every 128-byte line of the XCD's eighth of the shared gate_up
+  and its scales loaded (`pg_touch=16`; not bucket 512, nor EP8 bucket 16). Against the earlier defaults: EP8 T
+  32-512 -12..-35 us warm, EP4 T 72-512 -11..-41. Shared mode drops the routed-only `g1_hand`, `g_deal`,
+  `front_split` and `w2s_touch`.
 - **Cache scope.** Every store into a small window is written through to
   memory (rows as 16-byte `sc0 sc1` stores, scales and route words as 4-byte
   ones, counters and flags as system atomics or stores), so no dirty window
@@ -309,25 +354,48 @@ with no host work. The weights are the same `MegaMoeWeights`.
   6 / 8 (level); 224 producers at bucket 128 (+3..+6 us).
 
 Shared expert in the launch, per call (MiniMax M3, a graph of 8 layer calls with their own weights,
-`mega_moe_bench.py --chain 8`, warm caches, `m_max` 512; us, the slowest rank's median; "+ dense": the routed-only
-call followed by ATOM's shared expert and the add; "fused - dense" with the arms in forward / reverse order). EP8:
-ahead of "+ dense" only at 16, 192 and 216 tokens (1-3 us), level at 160-176, 1-12 us behind elsewhere. EP4: ahead
-at 16-88 and 160-256 tokens (2-17 us), up to 5 us behind at 96-128, within 3 us at 1 and 512.
+`mega_moe_bench.py --chain 8`, warm caches, `m_max` 512; us, the slowest rank's median, mean of 4 runs: both arm
+orders on two nodes; "+ dense": the routed-only call followed by ATOM's shared expert and the add). EP8: ahead of
+"+ dense" from 64 tokens (10-20 us), level at 16, 3 us behind at 1. EP4: ahead from 16 tokens (7-38 us), 3 us
+behind at 1. Cold caches (1 GiB flushed before every replay): EP8 -6..-19 us from 64 tokens, +2 / +6 at 16 / 1;
+EP4 -5..-38 from 64, -1 / +7 at 16 / 1.
 
 | Tokens a rank | EP8 routed | EP8 + dense | EP8 `shared_inter=` | EP8 fused - dense | EP4 routed | EP4 + dense | EP4 `shared_inter=` | EP4 fused - dense |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 49.7 | 72.5 | 73.6 | +1.1 / +1.1 | 48.7 | 68.4 | 71.0 | +2.6 / -0.1 |
-| 16 | 95.8 | 118.2 | 116.7 | -1.5 / -1.1 | 158.1 | 179.6 | 173.0 | -6.6 / -4.3 |
-| 64 | 103.7 | 132.8 | 139.2 | +6.4 / +6.8 | 167.8 | 193.8 | 187.4 | -6.4 / -8.4 |
-| 88 | 111.9 | 146.9 | 150.6 | +3.7 / +2.8 | 172.9 | 206.0 | 204.0 | -2.0 / -2.6 |
-| 96 | 114.4 | 150.0 | 156.9 | +6.9 / +5.3 | 174.2 | 207.3 | 209.8 | +2.5 / +2.7 |
-| 128 | 121.6 | 158.1 | 163.8 | +5.7 / +5.8 | 180.6 | 214.1 | 218.7 | +4.6 / +0.5 |
-| 160 | 128.2 | 173.0 | 174.1 | +1.1 / -0.3 | 192.1 | 234.6 | 230.0 | -4.6 / -5.8 |
-| 176 | 133.3 | 178.2 | 178.6 | +0.4 / -0.9 | 200.9 | 244.5 | 236.2 | -8.3 / -8.3 |
-| 192 | 138.7 | 184.8 | 184.2 | -0.6 / -2.9 | 206.4 | 251.5 | 235.1 | -16.4 / -16.4 |
-| 216 | 150.8 | 195.9 | 192.8 | -3.1 / -3.3 | 215.9 | 258.9 | 247.6 | -11.3 / -11.0 |
-| 256 | 170.2 | 217.2 | 219.8 | +2.6 / +3.0 | 231.0 | 274.5 | 257.8 | -16.7 / -17.3 |
-| 512 | 277.8 | 337.5 | 349.0 | +11.5 / +7.4 | 332.2 | 394.6 | 391.3 | -3.3 / +0.2 |
+| 1 | 51.2 | 69.8 | 72.9 | +3.1 | 48.6 | 66.8 | 69.6 | +2.8 |
+| 16 | 96.2 | 117.5 | 117.0 | -0.5 | 159.5 | 180.2 | 173.1 | -7.2 |
+| 64 | 104.9 | 132.7 | 122.6 | -10.1 | 168.8 | 197.3 | 186.7 | -10.6 |
+| 88 | 110.7 | 144.1 | 128.9 | -15.1 | 171.5 | 204.8 | 192.4 | -12.4 |
+| 96 | 112.3 | 147.1 | 132.0 | -15.1 | 172.4 | 205.2 | 195.7 | -9.4 |
+| 128 | 119.5 | 154.8 | 142.1 | -12.6 | 176.6 | 211.0 | 201.5 | -9.5 |
+| 144 | 122.4 | 166.0 | 154.1 | -11.9 | 180.3 | 222.4 | 209.8 | -12.6 |
+| 160 | 125.7 | 169.7 | 157.4 | -12.3 | 187.6 | 230.0 | 213.2 | -16.8 |
+| 176 | 130.4 | 175.2 | 161.3 | -13.8 | 194.4 | 238.0 | 219.0 | -19.0 |
+| 192 | 139.2 | 185.8 | 168.3 | -17.5 | 202.3 | 248.1 | 225.3 | -22.7 |
+| 208 | 146.9 | 190.0 | 177.6 | -12.5 | 207.6 | 250.6 | 232.4 | -18.2 |
+| 216 | 150.5 | 193.0 | 182.4 | -10.6 | 208.5 | 252.0 | 233.7 | -18.3 |
+| 256 | 167.9 | 211.2 | 197.1 | -14.1 | 229.7 | 275.0 | 244.3 | -30.6 |
+| 512 | 270.4 | 333.1 | 313.2 | -20.0 | 328.4 | 392.4 | 354.1 | -38.3 |
+
+Against aiter's MegaMoE small kernel (the same setup; aiter: the faster of its M3.1 EP4 tune `small_m31` and `auto`
+per token count, with the same dense shared expert; in brackets the ratio mori / aiter):
+
+| Tokens a rank | EP8 routed | aiter routed | EP8 best with shared | aiter + dense | EP4 routed | aiter routed | EP4 best with shared | aiter + dense |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 51.2 | 58.1 (0.88) | 69.8 (+ dense) | 76.4 (0.91) | 48.6 | 55.1 (0.88) | 66.8 (+ dense) | 73.1 (0.91) |
+| 16 | 96.2 | 101.0 (0.95) | 117.0 (fused) | 122.0 (0.96) | 159.5 | 162.3 (0.98) | 173.1 (fused) | 182.9 (0.95) |
+| 64 | 104.9 | 111.3 (0.94) | 122.6 (fused) | 140.2 (0.87) | 168.8 | 173.3 (0.97) | 186.7 (fused) | 201.2 (0.93) |
+| 88 | 110.7 | 118.6 (0.93) | 128.9 (fused) | 154.0 (0.84) | 171.5 | 177.2 (0.97) | 192.4 (fused) | 211.7 (0.91) |
+| 96 | 112.3 | 127.3 (0.88) | 132.0 (fused) | 160.5 (0.82) | 172.4 | 192.4 (0.90) | 195.7 (fused) | 225.7 (0.87) |
+| 128 | 119.5 | 134.3 (0.89) | 142.1 (fused) | 169.9 (0.84) | 176.6 | 198.9 (0.89) | 201.5 (fused) | 234.1 (0.86) |
+| 144 | 122.4 | 138.8 (0.88) | 154.1 (fused) | 182.6 (0.84) | 180.3 | 202.7 (0.89) | 209.8 (fused) | 246.6 (0.85) |
+| 160 | 125.7 | 143.6 (0.88) | 157.4 (fused) | 188.7 (0.83) | 187.6 | 208.4 (0.90) | 213.2 (fused) | 252.3 (0.85) |
+| 176 | 130.4 | 148.1 (0.88) | 161.3 (fused) | 193.4 (0.83) | 194.4 | 215.1 (0.90) | 219.0 (fused) | 260.3 (0.84) |
+| 192 | 139.2 | 148.3 (0.94) | 168.3 (fused) | 194.7 (0.86) | 202.3 | 214.6 (0.94) | 225.3 (fused) | 260.2 (0.87) |
+| 208 | 146.9 | 154.1 (0.95) | 177.6 (fused) | 198.0 (0.90) | 207.6 | 219.9 (0.94) | 232.4 (fused) | 263.6 (0.88) |
+| 216 | 150.5 | 158.3 (0.95) | 182.4 (fused) | 202.8 (0.90) | 208.5 | 221.7 (0.94) | 233.7 (fused) | 266.0 (0.88) |
+| 256 | 167.9 | 204.5 (0.82) | 197.1 (fused) | 250.9 (0.79) | 229.7 | 238.8 (0.96) | 244.3 (fused) | 284.9 (0.86) |
+| 512 | 270.4 | 291.5 (0.93) | 313.2 (fused) | 354.4 (0.88) | 328.4 | 372.9 (0.88) | 354.1 (fused) | 435.4 (0.81) |
 
 ## Limits
 
