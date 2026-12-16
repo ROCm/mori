@@ -85,8 +85,13 @@ from .internode_regions import (
     asyncll_seg_words,
     internode_regions,
 )
-from .symm_arena import SymmArena, align_up
-from .v2_sdma_regions import v2sdma_per_rank_vmm, v2sdma_regions, v2sdma_words
+from .symm_arena import SymmArena
+from .v2_sdma_regions import (
+    arena_per_rank_vmm,
+    v2sdma_per_rank_vmm,
+    v2sdma_regions,
+    v2sdma_words,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -128,11 +133,6 @@ SEGMENT_ERR_MISMATCH = 2
 # EpInterNodeArgs.segStride bit 63: the op has the segmented layout, so compact
 # rounds on it still exchange the mode word (asyncll::kSegCapableBit).
 SEG_CAPABLE_BIT = 1 << 63
-
-# per_rank_vmm: ccoMemAlloc rounds an allocation to the VMM granularity, and to
-# 2 MiB past 2 GiB; each op also maps its DevComm resource window.
-_VMM_ALLOC_ALIGN = 2 << 20
-_VMM_DEVCOMM_SLACK = 256 << 20
 
 # C++ offset-argument stem -> arena region name. The C++ side names the offsets
 # after its own EpArgs fields (offTokOff -> "tokOff"); the region names match the
@@ -1362,12 +1362,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             regions = asyncll_regions(cfg, direct=reserve or direct, reserve=reserve)
         else:
             regions = internode_regions(cfg)
-        # SymmArena's packing.
-        off = 0
-        for _, nbytes in regions:
-            off = align_up(off, SymmArena._ALIGN) + nbytes
-        arena = max(align_up(off, SymmArena._ALIGN), SymmArena._ALIGN)
-        return n_ops * (align_up(arena, _VMM_ALLOC_ALIGN) + _VMM_DEVCOMM_SLACK)
+        return arena_per_rank_vmm(regions, n_ops)
 
     def _asyncll_unsupported(self, cfg) -> tuple[str, ...]:
         """AsyncLL's own range. Checked before the arena or the communicator is
@@ -2302,7 +2297,11 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
             if stride and "combine_send" in groups:
                 input = self._seg_combine_input(input, stride)
             elif phase == "combine" and self._reserve_on():
-                input = self._reserve_combine_input(input, "combine_send" in groups)
+                # Compact reserve reads the combine input until combine_recv, which reads the
+                # copy combine_send made.
+                input = self._stage_off_peer_written(
+                    input, copy="combine_send" in groups
+                )
             if phase == "dispatch":
                 if groups[0] == "dispatch_recv":
                     # dispatch_recv() launches this half with only input/dest_map/
@@ -2452,7 +2451,9 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
     # Regions of this rank's arena that peers write during a compact-reserve dispatch: the recv
     # views (the reverse map included).
-    _RESERVE_PEER_WRITTEN = (
+    # Recv views a peer may write for its next round once this rank's combine replies are out
+    # (v2_sdma, compact reserve), while the combine still reads its input.
+    _PEER_WRITTEN_VIEWS = (
         "inter_dispatch_out",
         "out_indices",
         "dispatch_out_weights",
@@ -2460,19 +2461,17 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         "disp_tok_id_to_src_tok_id",
     )
 
-    def _reserve_combine_input(self, input, copy):
-        """Compact reserve reads the combine input in place until combine_recv, while a peer may
-        write this rank's recv views for its next round as soon as this rank's combine_send is
-        out. An input inside those views (an expert run in place on recv_tokens()) moves to
-        combine_in_view(), which peers never write: copied on the stream ahead of combine_send,
-        before any peer can start its next round; combine_recv (copy=False) reads the copy.
-        """
+    def _stage_off_peer_written(self, input, copy=True):
+        """An input inside a peer-written recv view (an expert run in place on recv_tokens())
+        moves to combine_in_view(), which peers never write. Copied on the stream ahead of the
+        sends, before any peer can start its next round; copy=False returns the view only, for
+        a later launch of the same combine that reads the copy already made."""
         if input.numel() == 0:
             return input
         span = sum((n - 1) * st for n, st in zip(input.shape, input.stride())) + 1
         lo = input.data_ptr()
         hi = lo + span * input.element_size()
-        for name in self._RESERVE_PEER_WRITTEN:
+        for name in self._PEER_WRITTEN_VIEWS:
             if not self.arena.has(name):
                 continue
             base = self.arena.local_ptr(name)
@@ -3268,7 +3267,7 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
     def _v2sdma_combine_fn(self):
         def run(*, input, num_tokens, dest_map, want_weights=False, **_):
-            input = self._v2sdma_stage_input(input)
+            input = self._stage_off_peer_written(input)
             fold = "_fold" if want_weights else ""
             args = dict(
                 curRankNumToken=num_tokens,
@@ -3341,33 +3340,6 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
 
     def _gate_subject(self):
         return "v2_sdma" if self._v2sdma else super()._gate_subject()
-
-    _V2SDMA_PEER_WRITTEN = (
-        "inter_dispatch_out",
-        "out_indices",
-        "dispatch_out_weights",
-        "out_scales",
-        "disp_tok_id_to_src_tok_id",
-    )
-
-    def _v2sdma_stage_input(self, input):
-        """An input inside the recv views moves first to combine_in_view(), which
-        peers never write: a peer may write the recv views for its next round once
-        this rank's replies are out, while the combine still reads its input."""
-        if input.numel() == 0:
-            return input
-        span = sum((n - 1) * st for n, st in zip(input.shape, input.stride())) + 1
-        lo = input.data_ptr()
-        hi = lo + span * input.element_size()
-        for name in self._V2SDMA_PEER_WRITTEN:
-            if not self.arena.has(name):
-                continue
-            base = self.arena.local_ptr(name)
-            if lo < base + self.arena.size(name) and base < hi:
-                view = self.combine_in_view()[: input.shape[0]]
-                view.copy_(input)
-                return view
-        return input
 
     def _v2sdma_fold_source(self):
         """The delivered weights, copied first: own rows are read during the reduce,
