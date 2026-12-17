@@ -179,7 +179,7 @@ AllReducePushKernel(int myPe, int npes, int logS, const T* __restrict__ input,
     // S==1, where b=0 does not exist). Both go out per peer as one reservation
     // and one doorbell.
     const size_t myElems = shardLen(myPe),
-          lastOfs = (S - 1) * (((myElems >> logS) / vecSize) * vecSize) * sizeof(T);
+          lastOfs = (S - 1) * ((myElems >> logS) / vecSize) * VecBytes;
     auto* myShard = reinterpret_cast<uint8_t*>(output + myPe * strideElems);
 
     // One gated piece of every peer's copy: bytes [ofs, ofs+bytes) of src/dst,

@@ -411,7 +411,7 @@ ReduceScatterPushKernel(int myPe, int npes, int logS, T* __restrict__ output,
   const uint32_t lstride = FORCE_SGPR(gridDim.x * blockDim.x);  // loop-invariant
   for (uint32_t s = 0; s < S; s++) {
     const size_t sOfs = FORCE_SGPR(s * sliceLen);
-    const size_t sCnt = FORCE_SGPR((s == S - 1) ? (chunkElems - sOfs) : sliceLen);
+    const size_t sCnt = FORCE_SGPR(s == S - 1 ? chunkElems - sOfs : sliceLen);
     detail::WaitAndReduceSlice<NumVecs, ReduceOp>(arrived, pushGen, s, myPe,
                                                  npes, input, staging, output, sOfs, sCnt,
                                                  chunkElems, chunkElems, lstride);

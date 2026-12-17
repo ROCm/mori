@@ -129,21 +129,21 @@ int CollectivesFacade::resolveLogS(size_t chunkBytes, bool allReduce) const {
 }
 
 // Largest slice StartSdmaScatter copies from a shard of `elems` elements at
-// logS: the last slice, which absorbs the remainder of the vecSize-aligned split.
-static size_t MaxPushSliceBytes(size_t elems, int logS, size_t vecSize, size_t elemBytes) {
-  const size_t sliceLen = ((elems >> logS) / vecSize) * vecSize;
-  return (elems - (sliceLen << logS) + sliceLen) * elemBytes;
+// logS: the last slice, which absorbs the remainder of the VecBytes-aligned split.
+static size_t MaxPushSliceBytes(size_t elems, int logS, size_t elemBytes) {
+  const size_t sliceBytes = ((elems >> logS) / (VecBytes / elemBytes)) * VecBytes;
+  return elems * elemBytes - ((size_t{1} << logS) - 1) * sliceBytes;
 }
 
 // Raises logS until every push scatter slice of shards up to `elems` long fits
 // one SDMA copy (kSdmaMaxCopyBytes); each slice is a single COPY_LINEAR.
 // Returns -1 if even kPushMaxSlices slices do not fit.
-static int FitPushLogS(int logS, size_t elems, size_t vecSize, size_t elemBytes) {
+static int FitPushLogS(int logS, size_t elems, size_t elemBytes) {
   constexpr int kMaxLogS = __builtin_ctz(kPushMaxSlices);
-  while (logS < kMaxLogS && MaxPushSliceBytes(elems, logS, vecSize, elemBytes) > kSdmaMaxCopyBytes) {
+  while (logS < kMaxLogS && MaxPushSliceBytes(elems, logS, elemBytes) > kSdmaMaxCopyBytes) {
     logS++;
   }
-  return MaxPushSliceBytes(elems, logS, vecSize, elemBytes) > kSdmaMaxCopyBytes ? -1 : logS;
+  return MaxPushSliceBytes(elems, logS, elemBytes) > kSdmaMaxCopyBytes ? -1 : logS;
 }
 
 template <class T, class Op>
@@ -199,7 +199,7 @@ hipError_t CollectivesFacade::reduceScatterImpl(const void* input_v, void* outpu
   // the reduction. 
   //if (phase != kSync) logS = 0;
   if (mode != RsMode::kPull) {
-    logS = FitPushLogS(logS, chunkElemsC, VecSize, sizeof(ComputeT));
+    logS = FitPushLogS(logS, chunkElemsC, sizeof(ComputeT));
     if (logS < 0) {
       FACADE_PRINTF("ReduceScatter: shard of %zu bytes exceeds %d SDMA copies of %zu bytes",
                     chunkBytesC, kPushMaxSlices, kSdmaMaxCopyBytes);
@@ -476,8 +476,8 @@ hipError_t CollectivesFacade::allReduceImpl(const void* input_v, void* output_v,
   const size_t maxSlicesByData = std::max<size_t>(1, minShardC / VecSize);
   while (logS > 0 && (1ULL << logS) > maxSlicesByData) logS--;
   // Both shard lengths: the shorter last shard splits on its own slice length.
-  logS = FitPushLogS(logS, strideElemsC, VecSize, sizeof(ComputeT));
-  if (logS >= 0) logS = FitPushLogS(logS, minShardC, VecSize, sizeof(ComputeT));
+  logS = FitPushLogS(logS, strideElemsC, sizeof(ComputeT));
+  if (logS >= 0) logS = FitPushLogS(logS, minShardC, sizeof(ComputeT));
   if (logS < 0) {
     FACADE_PRINTF("AllReduce: shard of %zu bytes exceeds %d SDMA copies of %zu bytes",
                   chunkBytes, kPushMaxSlices, kSdmaMaxCopyBytes);
