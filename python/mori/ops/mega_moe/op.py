@@ -764,7 +764,8 @@ class MegaMoeOp:
 
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
                  expert_weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
-                 stream: torch.cuda.Stream | None = None, max_tokens: int | None = None) -> torch.Tensor:
+                 stream: torch.cuda.Stream | None = None, max_tokens: int | None = None,
+                 pre_rows: bool = False, fuse_router: int = 0) -> torch.Tensor:
         """``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
         ``[T, topk]`` (global expert ids; ``-1`` = no expert: the slot adds nothing, a token of only
         ``-1`` gets zeros; ids >= ``experts`` are undefined), ``0 <= T <= m_max``, all on the
@@ -806,7 +807,8 @@ class MegaMoeOp:
             out_view = out
         if self._small is not None and small_selected(self._small_cap, self.m_max, max_tokens):
             st = torch.cuda.current_stream(self.device) if stream is None else stream
-            self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st)
+            self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st,
+                        pre_rows=pre_rows, fuse_router=fuse_router)
             return out_view
         key = self._key(tokens)
         self.prep.no_plan = key[3]  # read by the GEMM1 build / arguments below

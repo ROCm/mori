@@ -269,7 +269,7 @@ class SmallPath:
         own = kmod is None
         if own:
             from ._vendor.small import kernel as kmod
-        self.mem = self.win = None
+        self.mem = self.win = self.ag_dev_comm = None
         self._tabs: dict[tuple, torch.Tensor] = {}
         W, E, K, H, NI = op.world_size, op.epr, op.topk, op.hidden, op.inter
         if (W, E, H, NI, K) != tuple(cfg.LAYOUT):
@@ -292,10 +292,25 @@ class SmallPath:
             raise RuntimeError(
                 "the kernel module's DispatchSlot differs from small.py's"
             )
-        # mori's table words (prod_ptr peer bases, g1_sk scratch, test stamps): none shared, none of aiter's slots
+        # mori's table words (prod_ptr peer bases, g1_sk scratch, test stamps, ag slots): none shared
         self._peer_slots = tuple(getattr(kmod, "PEER_BASE_SLOTS", ()))
-        mine = [*self._peer_slots] + [
-            getattr(kmod, n) for n in ("G1_SK_SLOT", "STAMP_SLOT") if hasattr(kmod, n)
+        self._ag_dc_slot = getattr(kmod, "AG_DEV_COMM_SLOT", None)
+        self._ag_ep_slot = getattr(kmod, "AG_EPOCH_SLOT", None)
+        self._rt_slots = tuple(
+            getattr(kmod, n)
+            for n in (
+                "RT_W_SLOT",
+                "RT_BIAS_SLOT",
+                "RT_PART_SLOT",
+                "RT_SYNC_SLOT",
+                "RT_WIN_SLOT",
+            )
+            if hasattr(kmod, n)
+        )
+        mine = [*self._peer_slots, *self._rt_slots] + [
+            getattr(kmod, n)
+            for n in ("G1_SK_SLOT", "STAMP_SLOT", "AG_DEV_COMM_SLOT", "AG_EPOCH_SLOT")
+            if hasattr(kmod, n)
         ]
         used = {int(s) for s in slot} if slot is not None else set(_SLOT.values())
         if len(set(mine)) != len(mine) or used & set(mine):
@@ -376,6 +391,22 @@ class SmallPath:
         try:
             self.mem = comm.alloc_mem(lay["total"])
             self.win = comm.register_window(self.mem.ptr, self.mem.size)
+            if self._ag_dc_slot is not None:
+                from mori.cco import CCODevCommRequirements, GDA_CONNECTION_NONE
+
+                ag_reqs = CCODevCommRequirements()
+                ag_reqs.gda_connection_type = GDA_CONNECTION_NONE
+                ag_reqs.gda_signal_count = 0
+                ag_reqs.gda_counter_count = 0
+                ag_reqs.sdma_queue_count = 1
+                self.ag_dev_comm = comm.create_dev_comm(ag_reqs)
+            self.ag_epoch = torch.zeros(1, **i32)
+            self.ag_ready = torch.zeros(1, **i32)
+            self.rt_part = torch.zeros(
+                -(-self.cap // 16) * 16 * 12 * (W * E), dtype=torch.float32, device=dev
+            )
+            self.rt_sync = torch.zeros(4, **i32)
+            self._rt_w = self._rt_bias = None
             base = self.mem.ptr
             from_gpu_ptr(base, (self.mem.size,), torch.uint8).zero_()
 
@@ -393,6 +424,17 @@ class SmallPath:
                 .view(torch.int32)
                 .view(W * self.cap, H // 128)
             )
+            # Contiguous interleaved [row (H) | scale (H//32)] views over the same rows+scales region
+            assert (
+                lay["scales"] == lay["rows"] + W * self.cap * H
+            ), "rows and scales must be adjacent"
+            packed_total = W * self.cap * (H + H // 32)
+            self.packed_rows = from_gpu_ptr(
+                base + lay["rows"], (packed_total,), torch.uint8
+            ).view(torch.float8_e4m3fn)
+            self.packed_scales = from_gpu_ptr(
+                base + lay["rows"] + H, (packed_total - H,), torch.uint8
+            ).view(torch.int32)
             # views for audits
             meta = lay["meta_rows"]
             self.srcmap = u8("srcmap", 4 * meta).view(torch.int32)
@@ -430,7 +472,23 @@ class SmallPath:
                 dtype=torch.int64,
                 device=dev,
             )
-            t = [0] * max([_TABLE_SIZE] + [s + 1 for s in self._peer_slots])
+            t = [0] * max(
+                [_TABLE_SIZE]
+                + [s + 1 for s in self._peer_slots]
+                + [s + 1 for s in self._rt_slots]
+                + (
+                    [self._ag_dc_slot + 1, self._ag_ep_slot + 1]
+                    if self._ag_dc_slot is not None
+                    else []
+                )
+            )
+            if self._ag_dc_slot is not None:
+                t[self._ag_dc_slot] = self.ag_dev_comm.ptr
+                t[self._ag_ep_slot] = self.ag_epoch.data_ptr()
+            if len(self._rt_slots) == 5:
+                t[self._rt_slots[2]] = self.rt_part.data_ptr()
+                t[self._rt_slots[3]] = self.rt_sync.data_ptr()
+                t[self._rt_slots[4]] = self.win.handle
             for i, (s, _) in enumerate(_P2P):
                 t[_SLOT[s]] = self.p2p[i].data_ptr()
             # prod_ptr: the peers' window bases
@@ -485,12 +543,23 @@ class SmallPath:
     def kwargs(self, bucket: int) -> dict:
         return dict(self._kw[bucket])
 
-    def _launcher(self, bucket: int):
-        f = self._launchers.get(bucket)
+    def bind_router(self, router_w, router_bias) -> None:
+        """Bind M3 router gate weight bf16 [128, 6144] and bias fp32 [128] for single-launch fused calls."""
+        self._rt_w, self._rt_bias = router_w.contiguous(), router_bias.contiguous()
+        self._template[self._rt_slots[0]] = self._rt_w.data_ptr()
+        self._template[self._rt_slots[1]] = self._rt_bias.data_ptr()
+        self._tabs.clear()
+
+    def _launcher(self, bucket: int, pre_rows: bool = False, fuse_router: int = 0):
+        key = (bucket, bool(pre_rows), int(fuse_router))
+        f = self._launchers.get(key)
         if f is None:
-            f = self._launchers[bucket] = self.kmod.compile_mega_moe_stage1(
-                **compile_kwargs(self._kw[bucket])
-            )
+            kw = compile_kwargs(self._kw[bucket])
+            if pre_rows:
+                kw["pre_rows"] = True
+            if fuse_router:
+                kw["fuse_router"] = int(fuse_router)
+            f = self._launchers[key] = self.kmod.compile_mega_moe_stage1(**kw)
         return f
 
     def table(self, out_ptr: int, w):
@@ -515,7 +584,16 @@ class SmallPath:
         return tab
 
     def __call__(
-        self, x, topk_weights, topk_ids, tokens: int, w, out_ptr: int, stream=None
+        self,
+        x,
+        topk_weights,
+        topk_ids,
+        tokens: int,
+        w,
+        out_ptr: int,
+        stream=None,
+        pre_rows: bool = False,
+        fuse_router: int = 0,
     ) -> None:
         """One launch: this rank's ``tokens`` rows of ``x`` / ``topk_ids`` / ``topk_weights`` (checked by the
         op), weights ``w`` (MegaMoeWeights), the combined bf16 rows to ``out_ptr`` ([tokens, hidden]).
@@ -525,14 +603,18 @@ class SmallPath:
 
         if tokens == 0:
             x, topk_weights, topk_ids = self._idle
-        launch = self._launcher(self.bucket(tokens))
+        launch = self._launcher(
+            self.bucket(tokens), pre_rows=pre_rows, fuse_router=fuse_router
+        )
         tab = self.table(out_ptr, w)
         st = torch.cuda.current_stream(self.device) if stream is None else stream
+        rows_arg = self.packed_rows if fuse_router == 2 else self.rows
+        scales_arg = self.packed_scales if fuse_router == 2 else self.scales
         args = [
             self.op.tables.out,
-            self.rows,
+            rows_arg,
             w.w1,
-            self.scales,
+            scales_arg,
             w.w1_scale,
             self.op.tables.out_scale,
             fx.Int64(tab.data_ptr()),
@@ -560,10 +642,10 @@ class SmallPath:
         """Release the window. Idempotent; synchronise first if a call may still be in flight."""
         self._tabs.clear()
         self._launchers.clear()
-        for h in (self.win, self.mem):
+        for h in (self.ag_dev_comm, self.win, self.mem):
             if h is not None:
                 h.close()
-        self.win = self.mem = None
+        self.ag_dev_comm = self.win = self.mem = None
 
 
 __all__ = [

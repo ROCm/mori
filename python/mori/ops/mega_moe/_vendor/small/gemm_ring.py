@@ -264,6 +264,7 @@ def make_ring_gemm1(
     k_split=1,
     w_gap=0,
     a_ahead=None,
+    row_packed=False,
 ):
     """GEMM1 + ``act`` (gated_act_f32) + MXFP8 quant of one unit (``bm`` rows x ``tile_n // 2``
     intermediate columns), traced in the kernel by the returned ``tile``; its output
@@ -289,6 +290,8 @@ def make_ring_gemm1(
     row_bytes = model_dim // (2 if a_fp4 else 1)
     sc_row = model_dim // 32
     sc_chunks = sc_row // 16
+    x_stride = (row_bytes + sc_row) if row_packed else row_bytes
+    sc_stride_16 = (x_stride // 16) if row_packed else sc_chunks
     sc_rounds = _rounds(bm * sc_row, nw)
     sc_base = nbuf * ring.pitch
     kt2 = inter_dim // _STEP_K
@@ -462,7 +465,7 @@ def make_ring_gemm1(
         a_src = [
             (
                 d,
-                real(r).select(x_token + word * fx.Int32(row_bytes) + k_off, x_bytes),
+                real(r).select(x_token + word * fx.Int32(x_stride) + k_off, x_bytes),
             )
             for (d, r, k_off), word in zip(a_rows, words)
         ]
@@ -470,7 +473,7 @@ def make_ring_gemm1(
             (
                 c,
                 real(r).select(
-                    (scale_token + word * fx.Int32(sc_chunks) + col) * 16, x_bytes
+                    (scale_token + word * fx.Int32(sc_stride_16) + col) * 16, x_bytes
                 ),
             )
             for (c, r, col), word in zip(sc_rows, words[len(a_rows) :])
