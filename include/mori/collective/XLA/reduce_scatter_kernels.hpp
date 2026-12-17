@@ -471,18 +471,14 @@ __global__ void ReduceScatterPushStart(int myPe, int npes, int logS, size_t chun
 
 // ---------------------------------------------------------------------------
 // Batched push reduce-scatter: batch.n (<= RsBatch::Size) independent
-// reduce-scatters of the same type and op in one launch. Entry e takes the
-// role a slice has in ReduceScatterPushKernel: block 0 scatters every entry to
-// every peer (StartSdmaBatchScatter, entry e signalling scatter slot e), and
-// every block then walks the entries in queue order, waiting for entry e from
-// all senders and reducing it with the whole grid (WaitAndReduceSlice), so
-// entry e's reduce overlaps the transfer of entries e+1.. An entry is not
-// sliced any further.
+// reduce-scatters of the same type and op in one launch. The host chooses S
+// independently for each entry. Block 0 queues entry e's slices before e+1's;
+// every block waits and reduces in that same order, overlapping later copies.
 //
 // Entry e's staging is its own region at stagingOfs_e (npes-1 slots of
 // elems_e, densely packed as in ReduceScatterPushKernel); the host lays the
 // regions out and checks they fit. Generation, gate and completion handling are
-// ReduceScatterPushKernel's: block 0 returns only once the last entry landed at
+// ReduceScatterPushKernel's: block 0 returns only once the last slice landed at
 // every peer (the queue is in-order, so that covers every entry), and the last
 // block out advances the generation.
 //
@@ -495,13 +491,27 @@ ReduceScatterBatchPushKernel(int myPe, int npes, RsBatch batch, uint32_t* __rest
                              cco::ccoDevComm devComm, cco::ccoWindow_t heapWin,
                              T* __restrict__ staging, uint64_t* __restrict__ barrierCtr,
                              uint64_t* __restrict__ arrived) {
+  MORI_PT(if (PtTimedBlock() && threadIdx.x == 0) {
+    if constexpr (Flags == kAsyncStart) {
+      PT().tStart = wall_clock64();
+    } else {
+      PT().t0[blockIdx.x] = wall_clock64();
+      if (blockIdx.x == 0) PT().grid = gridDim.x;
+    }
+  })
   const uint64_t pushGen = LoadPushGen(barrierCtr, myPe);
   const uint32_t stride4G = heapWin->stride4G;
 
   if constexpr (Flags & kAsyncStart) {
     if (blockIdx.x == 0) {
+      MORI_PT_IF(
+        size_t bytes = 0;
+        for (int e = 0; e < batch.n; ++e) bytes += batch.p[e].elems * sizeof(T);
+        PtShape(PushTimingKind::kReduceScatter, npes, batch.totalSlices, bytes, Flags == kAsyncStart);
+      )
       PostArrival(barrierCtr, pushGen - 1, myPe, npes, stride4G);
       __syncthreads();
+      MORI_PT_IF(PT().tPost = wall_clock64();)
       StartSdmaBatchScatter(devComm.sdma, npes, batch, sizeof(T), pushGen, [=](int peer) {
         auto [stagingP, arrivedP] =
             PeerPtrs(reinterpret_cast<uint8_t*>(staging), arrived + myPe * kArrivedStride,
@@ -510,6 +520,7 @@ ReduceScatterBatchPushKernel(int myPe, int npes, RsBatch batch, uint32_t* __rest
                          stagingP, arrivedP, BarrierGate(barrierCtr, peer),
                          static_cast<uint32_t>(pushGen - 1)};
       });
+      MORI_PT_IF(PT().tIssue = wall_clock64();)
     }
   }
   if constexpr ((Flags & kAsyncDone) == 0) return;
@@ -519,17 +530,22 @@ ReduceScatterBatchPushKernel(int myPe, int npes, RsBatch batch, uint32_t* __rest
     const auto& en = batch.p[e];
     const T* entryStaging = reinterpret_cast<const T*>(
         reinterpret_cast<const uint8_t*>(staging) + en.stagingOfs);
-    detail::WaitAndReduceSlice<NumVecs, ReduceOp>(
-        arrived, pushGen, static_cast<uint32_t>(e), myPe, npes,
-        static_cast<const T*>(en.input), entryStaging, static_cast<T*>(en.output),
-        0, en.elems, en.elems, en.elems, lstride);
+    for (uint32_t s = 0; s < en.slices; ++s) {
+      const size_t ofs = s * en.sliceLen;
+      const size_t count = s + 1 == en.slices ? en.elems - ofs : en.sliceLen;
+      detail::WaitAndReduceSlice<NumVecs, ReduceOp>(
+          arrived, pushGen, en.firstSlot + s, myPe, npes, static_cast<const T*>(en.input),
+          entryStaging, static_cast<T*>(en.output), ofs, count, en.elems, en.elems, lstride);
+    }
   }
 
   if (blockIdx.x == 0 && threadIdx.x < warpSize) {
-    WaitDelivered(arrived, batch.n - 1, pushGen, myPe, npes, stride4G,
+    WaitDelivered(arrived, batch.totalSlices - 1, pushGen, myPe, npes, stride4G,
                   [=](int peer) { return peer != myPe; } MORI_PT_ARGS(PT().dlv));
+    MORI_PT_IF(PT().tDlv = wall_clock64();)
   }
 
+  __syncthreads();
   if (threadIdx.x == 0 &&
       atomicInc(&groupCtr[kArrivalIdx], gridDim.x - 1) == gridDim.x - 1) {
     AtomicStore<ESystemScope>(&barrierCtr[myPe], pushGen);

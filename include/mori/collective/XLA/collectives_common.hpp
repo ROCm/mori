@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -38,8 +39,10 @@
 namespace mori {
 namespace ccl {
 
-// Push-kernel phase timing (debug, see push_timing.hpp). 
+// Push-kernel phase timing (debug, see push_timing.hpp).
+#ifndef MORI_PUSH_TIMING
 #define MORI_PUSH_TIMING 0
+#endif
 #if MORI_PUSH_TIMING
 #define MORI_PT(...) __VA_ARGS__
 #define MORI_PT_IF(...) if (threadIdx.x == 0) { __VA_ARGS__ }
@@ -77,8 +80,27 @@ static_assert((kRaggedMaxUpdates + 1) * kSDMACopySignalPkt < cco::CCO_SDMA_QUEUE
               "Ragged all-to-all updates must fit into the SDMA ring");
 #endif
 
-static constexpr int kCCLMaxPeers = 16, 
-                     kPushMaxSlices = 8;
+static constexpr int kCCLMaxPeers = 16, kPushMaxSlices = 8;
+constexpr uint32_t VecBytes = 16;
+
+// Passed by value. The host converts each shard count to compute packs and
+// assigns a contiguous range of completion slots before launching the batch.
+struct RsBatch {
+  static constexpr int Size = 8;
+  struct Entry {
+    const void* input;
+    void* output;
+    size_t elems;       // full shard stride in packs
+    size_t stagingOfs;  // byte offset of this entry's npes-1 staging slots
+    size_t sliceLen;    // packs per aligned slice; last takes the remainder
+    uint32_t slices;
+    uint32_t firstSlot;
+  } p[Size];
+  int n;
+  uint32_t totalSlices;
+  size_t maxElems;
+};
+static constexpr int kRsBatchMaxSlices = RsBatch::Size * kPushMaxSlices;
 
 // SDMA ATOMIC `operation` takes TC atomic opcodes (SDMA_ATOMIC_ADD64 = 47 is
 // TC_OP_ATOMIC_ADD_RTN_64); this is TC_OP_ATOMIC_SWAP_RTN_64. A swap stores the
@@ -102,11 +124,11 @@ enum PhaseFlags : int {
 // grow, so nothing is ever cleared. 64 bits because a slot a launch does not use
 // (e.g. slice 3 under logS < 2) falls arbitrarily far behind the generation; a
 // 32-bit wrap-safe compare would misread it as reached after 2^31 launches.
-//   [0, kPushMaxSlices) : scatter slice s (all push collectives, launch gen)
-//   kBcastArrived + b     : all-reduce broadcast b (launch gen)
+//   [0, kRsBatchMaxSlices) : scatter slice (batched RS: entry.firstSlot + s)
+//   kBcastArrived + b      : all-reduce broadcast b (launch gen)
 enum ArrivedIdx {
-  kBcastArrived = kPushMaxSlices,
-  kArrivedStride = 16,
+  kBcastArrived = kRsBatchMaxSlices,
+  kArrivedStride = kBcastArrived + 8,  // keep rows 64B aligned
 };
 static_assert(kBcastArrived + 2 <= kArrivedStride, "arrived row too small");
 
@@ -166,24 +188,6 @@ struct CopyTuple {
   int n;
 };
 
-// Entries of one batched push reduce-scatter launch (see
-// ReduceScatterBatchPushKernel). Entry e reduces input[npes*elems] into
-// output[elems], elems in the kernel's compute-type units; its npes-1 staging
-// slots start stagingOfs bytes into the staging buffer. Entry e signals scatter
-// slot e of the arrived row, so a batch holds at most kPushMaxSlices entries.
-// Passed BY VALUE as a kernel argument.
-struct RsBatch {
-  static constexpr int Size = 8;
-  struct {
-    const void* input;
-    void* output;
-    size_t elems;
-    size_t stagingOfs;
-  } p[Size];
-  int n;
-};
-static_assert(RsBatch::Size <= kPushMaxSlices, "batch entry e signals scatter slot e");
-
 // All endpoints of one all-to-all launch, passed BY VALUE as a kernel argument
 // so every queued or graph-captured launch keeps its own pointers (a shared
 // host table would be read at run/replay time, after later calls rewrote it).
@@ -206,8 +210,6 @@ struct AddressPairs {
 #error "Global b128 load/store not supported on this architecture"
 #endif
 #endif
-
-constexpr uint32_t VecBytes = 16;
 
 template <int TVecBytes>
 using TVecType = std::conditional_t<
@@ -924,7 +926,7 @@ __device__ __forceinline__ void StartSdmaTupleScatter(cco::ccoSdmaContext sdma, 
   }
 }
 
-static_assert((RsBatch::Size + 1) * kSDMACopySignalPkt < cco::CCO_SDMA_QUEUE_SIZE,
+static_assert(kSDMAPollPkt + kRsBatchMaxSlices * kSDMACopySignalPkt < cco::CCO_SDMA_QUEUE_SIZE,
               "A batched reduce-scatter push must fit into the SDMA ring");
 
 // One peer of a batched reduce-scatter push (see StartSdmaBatchScatter).
@@ -932,31 +934,21 @@ struct BatchPeer {
   bool active;           // issue this peer's copies
   size_t slot;           // my slot in each entry's staging on the peer
   uint8_t* staging;      // peer's staging base
-  uint64_t* sigBase;     // peer's copy of my arrived row; entry e signals sigBase[e]
+  uint64_t* sigBase;     // peer's copy of my arrived row
   const uint32_t* gate;  // as ScatterPeer::gate
   uint32_t gateValue;
 };
 
-// Batched variant of StartSdmaScatter for reduce-scatter, same lane mapping
-// (4 lanes per peer, sub==0 the queue's only producer). Peer p's queue gets
-// [POLL] then, per entry e, its shard input_e + p*bytes_e copied into
-// staging + stagingOfs_e + slot*bytes_e on p, packed by SdmaCopyPacker and
-// trailed by a swap of `value` into sigBase[e]. Each entry thus completes on its
-// own slot, the way a slice does in StartSdmaScatter, so the receiver reduces
-// entry e while later entries are still in flight. One reservation; doorbell 1
-// covers [POLL] + entry 0 so the engine starts early, doorbell 2 the rest.
+// Same lane mapping as StartSdmaScatter. One reservation per peer holds
+// [POLL] followed by one fused copy+signal per host-planned slice, in entry
+// order. Ring after the first slice so the engine starts early, then the last.
 template <class PeerFn>
 __device__ __forceinline__ void StartSdmaBatchScatter(cco::ccoSdmaContext sdma, int npes,
                                                       const RsBatch& batch, size_t elemBytes,
                                                       uint64_t value, PeerFn peerOf) {
   const int tid = static_cast<int>(threadIdx.x), B = static_cast<int>(blockDim.x);
   const int nWork = npes << 2;
-  const int n = batch.n;
-  uint64_t entriesBytes = 0;
-  for (int e = 0; e < n; e++) {
-    entriesBytes += PackedCopyBytes(NumCopyPackets(batch.p[e].elems * elemBytes));
-  }
-  const uint64_t totalBytes = kSDMAPollPkt + entriesBytes;
+  const uint64_t totalBytes = kSDMAPollPkt + batch.totalSlices * kSDMACopySignalPkt;
 
   for (int i = tid; i < nWork; i += B) {
     const int peer = i >> 2, sub = i & 3;
@@ -978,26 +970,28 @@ __device__ __forceinline__ void StartSdmaBatchScatter(cco::ccoSdmaContext sdma, 
     pktBase = BroadcastQuad(pktBase);
 
     WritePollPacket(sub, p.gate, p.gateValue, queueBuf, pktBase);
-    uint64_t pos = pktBase + kSDMAPollPkt, headEnd = 0;
-    for (int e = 0; e < n; e++) {
+    uint64_t pos = pktBase + kSDMAPollPkt;
+    for (int e = 0; e < batch.n; e++) {
       const auto& en = batch.p[e];
       const size_t bytes = en.elems * elemBytes;
-      const uint32_t nPkts = NumCopyPackets(bytes);
-      SdmaCopyPacker packer{queueBuf, pos, nPkts, p.sigBase + e, value};
-      packer.copy(sub, static_cast<const uint8_t*>(en.input) + peer * bytes,
-                  p.staging + en.stagingOfs + p.slot * bytes, bytes);
-      pos = packer.pos;
-      if (e == 0) {
-        headEnd = pos;
-        cco::ccoSdmaPublishStores();
-        __builtin_amdgcn_wave_barrier();
-        if (sub == 0) h.submitPacket(pktBase, headEnd);
+      const auto* src = static_cast<const uint8_t*>(en.input) + peer * bytes;
+      auto* dst = p.staging + en.stagingOfs + p.slot * bytes;
+      const size_t sliceBytes = en.sliceLen * elemBytes;
+      size_t ofs = 0;
+      for (uint32_t s = 0; s < en.slices; ++s, ofs += sliceBytes) {
+        const uint32_t slot = en.firstSlot + s;
+        const size_t len = s + 1 == en.slices ? bytes - ofs : sliceBytes;
+        WriteFusedPacket(sub, src + ofs, dst + ofs, len, p.sigBase + slot, value, queueBuf, pos);
+        pos += kSDMACopySignalPkt;
+        if (slot == 0 || slot + 1 == batch.totalSlices) {
+          cco::ccoSdmaPublishStores();
+          __builtin_amdgcn_wave_barrier();
+          if (sub == 0) {
+            h.submitPacket(pktBase, pos);
+            pktBase = pos;
+          }
+        }
       }
-    }
-    if (n > 1) {
-      cco::ccoSdmaPublishStores();
-      __builtin_amdgcn_wave_barrier();
-      if (sub == 0) h.submitPacket(headEnd, pktBase + totalBytes);
     }
     if (sub == 0 && h.cachedHwReadIndex != hint0) {
       AtomicStore<EAgentScope>(&shared->cachedHwReadIndex, h.cachedHwReadIndex);

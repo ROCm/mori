@@ -58,6 +58,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <string>
@@ -86,9 +87,10 @@ struct PushTiming {
   uint64_t tStart;
   uint64_t t0[kPushTimingBlocks];
   uint64_t tPost, tIssue;
-  uint64_t arr[kPushMaxSlices][kCCLMaxPeers];
-  uint64_t t3[kPushTimingBlocks][kPushMaxSlices];
-  uint64_t t4[kPushTimingBlocks][kPushMaxSlices];
+  // Batched RS indexes these by the flattened (entry, slice) completion slot.
+  uint64_t arr[kRsBatchMaxSlices][kCCLMaxPeers];
+  uint64_t t3[kPushTimingBlocks][kRsBatchMaxSlices];
+  uint64_t t4[kPushTimingBlocks][kRsBatchMaxSlices];
   uint64_t dlv[kCCLMaxPeers], tDlv;
   // All-reduce push. tBPost: block 0 after pre-posting both broadcasts.
   // tCount[b][blk]: just before that block's count-in for broadcast b. The tail
@@ -202,7 +204,7 @@ inline void PushTimingDump(int myPe, FILE* out = stderr) {
   char tag[48];
   snprintf(tag, sizeof(tag), "[PT %s pe=%d]", name, myPe);
   std::string s;
-  const uint32_t S = T.S < 1 ? 1 : (T.S > kPushMaxSlices ? kPushMaxSlices : T.S);
+  const uint32_t S = std::clamp<uint32_t>(T.S, 1, kRsBatchMaxSlices);
   PtAppend(s, "%s npes=%u S=%u grid=%u bytes=%lu async=%u post=%.2f issue=%.2f us\n", tag,
            T.npes, S, T.grid, T.bytes, T.async,
            at(T.tPost), us(T.tIssue, T.tPost));

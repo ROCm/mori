@@ -9,6 +9,11 @@ FetchContent_Declare(
   GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(googletest)
 
+# Host-only RS slice and staging layout, including multi-GiB shard boundaries.
+add_executable(test_reduce_scatter_plan collective/test_reduce_scatter_plan.cpp)
+target_include_directories(test_reduce_scatter_plan PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME reduce_scatter_plan COMMAND test_reduce_scatter_plan)
+
 add_library(test_sdma_allreduce_public_header_compile OBJECT
             collective/test_sdma_allreduce_public_header.hip)
 set_source_files_properties(
