@@ -392,9 +392,10 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         args.block_m = math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)
         n_tile = triton_cfg["BLOCK_SIZE_N"]
     if args.block_m == 0:
-        # mxfp8's 256 is a property of the packed A scale; ptpc's is 128 when
-        # the call is link-bound, else the larger tile whenever there are at
-        # least two waves of it -- GemmA2AOp's rule.
+        # mxfp8's 256 is a property of the packed A scale and bf16's is its
+        # GEMM's tile at every M; ptpc's is 128 when the call is link-bound,
+        # else the larger tile whenever there are at least two waves of it --
+        # GemmA2AOp's rule.
         args.block_m = default_block_m(
             args.m,
             args.n,

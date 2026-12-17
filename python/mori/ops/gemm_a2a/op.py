@@ -77,7 +77,7 @@ from .layout import (
     BLOCK_N_NARROW,
     COUNTER_CAPACITY,
     DEFAULT_BLOCK_N,
-    LARGE_BLOCK_M,
+    BF16_BLOCK_M,  # noqa: F401 -- the tile's home was here
     MXFP8_BLOCK,
     MXFP8_BLOCK_M,
     TILE_M_GRANULE,
@@ -94,9 +94,6 @@ from .layout import (
 #: mxfp8 scales, or plain ``bf16``. blockscale compiles but has not been
 #: measured on this operator.
 QUANTS = ("ptpc", "mxfp8", "bf16")
-#: The bf16 GEMM's tile, at every M: 256x256 runs at hipBLASLt's speed and the
-#: 128-wide tiles do not (README, "BF16").
-BF16_BLOCK_M = LARGE_BLOCK_M
 MODES = ("fused", "split")
 #: How the fused path chunks a destination's slab when ``chunks`` is not given:
 #: one chunk per GEMM wave, or ``default_chunks``' even split (the rule before
@@ -333,8 +330,6 @@ class GemmA2AOp:
         return (m + g - 1) // g * g
 
     def block_m_for(self, m: int) -> int:
-        if self.quant == "bf16":
-            return BF16_BLOCK_M
         return default_block_m(
             m,
             self.n,
