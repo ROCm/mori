@@ -596,6 +596,102 @@ TEST(ConfigurableRoutePut, LocalUnknownRequesterFallsBack) {
   }
 }
 
+// ---- An offset_allocator SSD tier reports its largest free range as
+//      max_allocatable_bytes.  TierCapacity{total, available, max_allocatable}.
+//      When no tier can place a value now, an SSD tier with enough free bytes
+//      gets it, so the owner can start the eviction that makes a free range. ----
+
+constexpr uint64_t KiB = 1024;
+
+// The reproduction in the review: 128 KiB free, largest free range 8 KiB, and a
+// 12 KiB value.  Before this change, routing returned no target.
+TEST(SsdReclaimRoute, AFragmentedSsdGetsAValueNoTierCanPlaceNow) {
+  ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
+  const std::vector<ClientRecord> clients = {
+      MakeClient("a", "a-addr", {{TierType::SSD, TierCapacity{256 * KiB, 128 * KiB, 8 * KiB}}})};
+  auto result = SelectOne(strategy, clients, 12 * KiB, {});
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->node_id, "a");
+  EXPECT_EQ(result->tier, TierType::SSD);
+}
+
+TEST(SsdReclaimRoute, ATierThatCanPlaceTheValueNowStillWins) {
+  ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
+  const std::vector<ClientRecord> clients = {
+      MakeClient("fragmented", "f-addr",
+                 {{TierType::SSD, TierCapacity{256 * KiB, 200 * KiB, 8 * KiB}}}),
+      MakeClient("fits", "t-addr", {{TierType::SSD, TierCapacity{256 * KiB, 64 * KiB, 64 * KiB}}})};
+  auto result = SelectOne(strategy, clients, 12 * KiB, {});
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->node_id, "fits");
+}
+
+TEST(SsdReclaimRoute, PicksTheSsdWithTheMostFreeBytes) {
+  for (const auto algo : {Algo::kMostAvailable, Algo::kRandom}) {
+    ConfigurableRoutePutStrategy strategy(algo, Affinity::kNone, /*rng_seed=*/1);
+    const std::vector<ClientRecord> clients = {
+        MakeClient("a", "a-addr", {{TierType::SSD, TierCapacity{256 * KiB, 100 * KiB, 8 * KiB}}}),
+        MakeClient("b", "b-addr", {{TierType::SSD, TierCapacity{256 * KiB, 150 * KiB, 8 * KiB}}})};
+    auto result = SelectOne(strategy, clients, 12 * KiB, {});
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->node_id, "b");
+  }
+}
+
+TEST(SsdReclaimRoute, NeedsEnoughFreeBytes) {
+  ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
+  const std::vector<ClientRecord> clients = {
+      MakeClient("a", "a-addr", {{TierType::SSD, TierCapacity{256 * KiB, 8 * KiB, 8 * KiB}}})};
+  EXPECT_FALSE(SelectOne(strategy, clients, 12 * KiB, {}).has_value());
+}
+
+TEST(SsdReclaimRoute, SkipsExcludedNodes) {
+  ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
+  const std::vector<ClientRecord> clients = {
+      MakeClient("a", "a-addr", {{TierType::SSD, TierCapacity{256 * KiB, 200 * KiB, 8 * KiB}}}),
+      MakeClient("b", "b-addr", {{TierType::SSD, TierCapacity{256 * KiB, 100 * KiB, 8 * KiB}}})};
+  auto result = SelectOne(strategy, clients, 12 * KiB, {"a"});
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->node_id, "b");
+  EXPECT_FALSE(SelectOne(strategy, clients, 12 * KiB, {"a", "b"}).has_value());
+}
+
+// For DRAM and HBM, max_allocatable_bytes is the limit of the largest single
+// backend (RejectsValueLargerThanAnyBackendInAggregatedTier).  It is not a
+// free range that eviction can make.
+TEST(SsdReclaimRoute, NeverAppliesToDramOrHbm) {
+  ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
+  const std::vector<ClientRecord> clients = {
+      MakeClient("a", "a-addr",
+                 {{TierType::DRAM, TierCapacity{20 * GB, 20 * GB, 10 * GB}},
+                  {TierType::HBM, TierCapacity{80 * GB, 50 * GB, 8 * GB}}})};
+  EXPECT_FALSE(SelectOne(strategy, clients, 11 * GB, {}).has_value());
+}
+
+TEST(SsdReclaimRoute, SkipsALogicalTierThatTakesNoPuts) {
+  ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
+  auto client = MakeClient("a", "a-addr", {});
+  client.logical_tier_capacities["cold"] =
+      LogicalTierCapacity{TierType::SSD, TierCapacity{256 * KiB, 128 * KiB, 8 * KiB}, false};
+  EXPECT_FALSE(SelectOne(strategy, {client}, 12 * KiB, {}).has_value());
+  client.logical_tier_capacities["cold"].put_eligible = true;
+  auto result = SelectOne(strategy, {client}, 12 * KiB, {});
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->logical_tier, "cold");
+}
+
+// The batch deducts each routed value from the free bytes, so the SSD does not
+// get more values than its free bytes hold.
+TEST(SsdReclaimRoute, TheBatchDeductsTheFreeBytes) {
+  ConfigurableRoutePutStrategy strategy(Algo::kMostAvailable, Affinity::kNone);
+  const std::vector<ClientRecord> clients = {
+      MakeClient("a", "a-addr", {{TierType::SSD, TierCapacity{256 * KiB, 20 * KiB, 8 * KiB}}})};
+  auto out = strategy.SelectBatch("req", {12 * KiB, 12 * KiB}, {false, false}, clients, {});
+  ASSERT_EQ(out.size(), 2u);
+  EXPECT_TRUE(out[0].has_value());
+  EXPECT_FALSE(out[1].has_value());
+}
+
 // ---- GetEnvEnum tests ----
 
 TEST(GetEnvEnum, ResolvesValidEmptyAndUnknown) {

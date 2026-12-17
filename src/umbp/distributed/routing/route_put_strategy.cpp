@@ -218,6 +218,48 @@ bool ApplyProjectedDeduction(std::vector<ClientRecord>& candidates, const RouteP
   return true;
 }
 
+// Use this only when no tier can place the value now.  An offset_allocator SSD
+// tier reports its largest free range as max_allocatable_bytes.  Such a tier
+// can have enough free bytes but no free range for the value.  Only the owner
+// can start the eviction that makes a free range: a refused write records a
+// need, and the need starts one eviction pass.  So send the value to the SSD
+// tier with the most free bytes.  Then a retry can fit.  Do not do this for a
+// DRAM or HBM tier.  For those tiers, max_allocatable_bytes is the limit of the
+// largest single backend.
+std::optional<RoutePutResult> SelectSsdForReclaim(
+    const std::vector<ClientRecord>& candidates, uint64_t block_size, bool honor_floor,
+    const std::unordered_set<std::string>& exclude_nodes) {
+  const ClientRecord* best = nullptr;
+  TierType best_tier = TierType::UNKNOWN;
+  std::string best_logical;
+  uint64_t best_available = 0;
+  const auto consider = [&](const ClientRecord& client, TierType tier, const std::string& logical,
+                            uint64_t available) {
+    if (tier != TierType::SSD || available < block_size || available <= best_available) return;
+    best = &client;
+    best_tier = tier;
+    best_logical = logical;
+    best_available = available;
+  };
+  for (const auto& client : candidates) {
+    if (exclude_nodes.count(client.node_id)) continue;
+    if (!client.logical_tier_capacities.empty()) {
+      for (const auto& [name, logical] : client.logical_tier_capacities) {
+        if (!logical.put_eligible || (honor_floor && block_size < logical.min_object_bytes)) {
+          continue;
+        }
+        consider(client, logical.representative_tier, name, logical.capacity.available_bytes);
+      }
+    } else {
+      for (const auto& [tier, cap] : client.tier_capacities) {
+        consider(client, tier, {}, cap.available_bytes);
+      }
+    }
+  }
+  if (best == nullptr) return std::nullopt;
+  return MakeRouted(*best, best_tier, best_logical);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -455,6 +497,9 @@ std::vector<std::optional<RoutePutResult>> ConfigurableRoutePutStrategy::SelectB
       }
     } else {
       selected = SelectByAlgo(candidates, block_size, honor_floor, exclude_nodes);
+    }
+    if (!selected) {
+      selected = SelectSsdForReclaim(candidates, block_size, honor_floor, exclude_nodes);
     }
 
     // Apply projected capacity, then log against the FINAL returned value: a

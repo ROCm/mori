@@ -43,6 +43,7 @@
 #include "umbp/distributed/peer/backend/ssd_backend.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/pool/tier_transition.h"
+#include "umbp/distributed/routing/route_put_strategy.h"
 #include "umbp/distributed/transfer/composite_transfer_engine.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/posix_engine.h"
@@ -1060,6 +1061,70 @@ TEST_F(SsdBackendTest, PoolEvictsAFragmentedOffsetAllocatorTierUnderItsWatermark
   std::vector<char> out;
   ASSERT_TRUE(Get(ssd, "big", &out));
   EXPECT_EQ(out, big);
+}
+
+// The same fragmented tier behind a master.  The router reads the heartbeat
+// capacity, where max_allocatable_bytes is the largest free range.  No tier can
+// place the value now, so the router sends it to the SSD tier with enough free
+// bytes.  The owner refuses it, records the need, and one eviction pass makes a
+// free range.  The retry reads the same heartbeat, because the next heartbeat
+// comes later.  It gets the same route, and the owner stores the value.
+TEST_F(SsdBackendTest, RouterSendsAValueToAFragmentedTierSoItsRetryFits) {
+  constexpr uint64_t kRecord = 8 * 1024;  // a 4 KiB value's record
+  constexpr uint64_t kCapacity = 16 * kRecord;
+  SsdBackend::Config cfg;
+  cfg.page_size = kPageSize;
+  cfg.staging_pages = 8;
+  cfg.read_lease_ttl = std::chrono::milliseconds{500};
+  cfg.ssd.enabled = true;
+  cfg.ssd.ssd.enabled = true;
+  cfg.ssd.ssd.storage_dir = dir_.string();
+  cfg.ssd.ssd.capacity_bytes = kCapacity;
+  cfg.ssd.ssd.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+  cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+  cfg.ssd.ssd.direct_io = false;
+  auto owned = std::make_unique<SsdBackend>(std::move(cfg));
+  ASSERT_TRUE(owned->Init(&registrar_));
+  SsdBackend* ssd = owned.get();
+  BackendRegistry registry;
+  ASSERT_TRUE(registry.Register("ssd", std::move(owned)));
+  PeerPool pool(&registry, MakeSingleBackendPolicy());
+
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_TRUE(Put(ssd, "k" + std::to_string(i), Payload(4096, static_cast<char>(i))));
+  }
+  for (int i = 1; i < 16; i += 2) ASSERT_EQ(ssd->Evict({"k" + std::to_string(i)}).size(), 1u);
+
+  ClientRecord owner;
+  owner.node_id = "owner";
+  owner.node_address = owner.peer_address = "owner-addr";
+  owner.status = ClientStatus::ALIVE;
+  owner.tier_capacities[TierType::SSD] = ssd->Capacity();  // the heartbeat
+  ASSERT_EQ(owner.tier_capacities[TierType::SSD].max_allocatable_bytes, kRecord);
+  ConfigurableRoutePutStrategy router(ConfigurableRoutePutStrategy::SelectAlgo::kMostAvailable,
+                                      ConfigurableRoutePutStrategy::NodeAffinity::kNone);
+  const auto route = [&] {
+    auto out = router.SelectBatch("client", {12 * 1024}, {false}, {owner}, {});
+    return out.size() == 1 && out[0] && out[0]->node_id == "owner" && out[0]->tier == TierType::SSD;
+  };
+
+  // Eight 8 KiB holes: a 12 KiB value (a 16 KiB record) fits none of them.
+  const auto big = Payload(12 * 1024, 42);
+  ASSERT_TRUE(route()) << "the router did not send the value to the owner";
+  ASSERT_FALSE(Put(ssd, "big", big));
+  EXPECT_EQ(ssd->Capacity().contiguous_need_bytes, 2 * kRecord) << "no need recorded";
+  ASSERT_TRUE(pool.EnableLocalEviction(registry.BackendId(ssd), 0.97, 0.9));
+  pool.RunLocalEvictionOnceForTest();  // the pass the refused put wakes
+  EXPECT_EQ(pool.LocalEvictionStats().rounds, 1u);
+  EXPECT_EQ(ssd->Capacity().contiguous_need_bytes, 0u);
+
+  ASSERT_TRUE(route()) << "the retry got no route";
+  ASSERT_TRUE(Put(ssd, "big", big));
+  std::vector<char> out;
+  ASSERT_TRUE(Get(ssd, "big", &out));
+  EXPECT_EQ(out, big);
+  EXPECT_FALSE(ssd->Contains("k0")) << "the coldest key survived";
+  EXPECT_TRUE(ssd->Contains("k14")) << "evicted past the hole it needed";
 }
 
 // Under GDS a freed allocation waits for the end of the read lease before it
