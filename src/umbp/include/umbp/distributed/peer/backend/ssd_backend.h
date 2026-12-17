@@ -153,6 +153,8 @@ class SsdBackend : public MediumBackend {
   std::vector<MetricSample> SampleMetrics() const override;
 
   uint64_t PageSize() const override { return cfg_.page_size; }
+  // PageSize() is the staging page; the file charges a record (prefix and padded value).
+  uint64_t ChargedBytes(const std::string& key, uint64_t bytes) const override;
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override;
 
   size_t BufferCount() const override { return buffer_ref_.Valid() ? 1 : 0; }

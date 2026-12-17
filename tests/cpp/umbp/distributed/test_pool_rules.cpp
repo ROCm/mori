@@ -255,6 +255,25 @@ TEST(PoolRuleTable, MalformedTablesAreRejectedWithTheReason) {
   EXPECT_FALSE(ParsePoolRuleTable(R"({"tables": {}})", &table, &error));
 }
 
+// Review of 2026-12-17, finding 4. retain_s is whole seconds, and 0 means "no limit": half a
+// second must not be taken for it.
+TEST(PoolRuleTableReview1217, F4AFractionOfASecondIsNotReadAsNoLimit) {
+  for (const char* value : {"0.5", "0.999", "1.5", "59.9"}) {
+    PoolRuleTable table;
+    std::string error;
+    const bool taken = ParsePoolRuleTable(
+        std::string(R"({"rules": {"7": {"retain_s": )") + value + "}}}", &table, &error);
+    std::cout << "[F4] retain_s " << value << ": "
+              << (taken ? "accepted, read as " + std::to_string(table.For(7).retain_s)
+                        : "refused (" + error + ")")
+              << std::endl;
+    if (taken) {
+      EXPECT_GE(static_cast<double>(table.For(7).retain_s), std::stod(value))
+          << "retain_s " << value << " was cut down to " << table.For(7).retain_s;
+    }
+  }
+}
+
 TEST(PoolRuleTable, PrintsEveryFieldOfEveryRule) {
   PoolRuleTable table;
   table.policy = "t";

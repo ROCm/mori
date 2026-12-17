@@ -89,9 +89,11 @@ bool ParseRule(const Value& value, const std::string& where, PoolRule* rule, std
       }
       rule->weight = field.number_value();
     } else if (name == "retain_s") {
+      // Whole seconds: half a second would be cut down to 0, which means "no limit".
       if (field.kind_case() != Value::kNumberValue || field.number_value() < 0.0 ||
-          field.number_value() > 4294967295.0) {
-        return Fail(error, where + ".retain_s must be a number of seconds, 0 or more");
+          field.number_value() > 4294967295.0 ||
+          field.number_value() != std::floor(field.number_value())) {
+        return Fail(error, where + ".retain_s must be a whole number of seconds, 0 or more");
       }
       rule->retain_s = static_cast<uint32_t>(field.number_value());
     } else if (name == "promote") {

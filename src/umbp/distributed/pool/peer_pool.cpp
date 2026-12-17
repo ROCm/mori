@@ -59,11 +59,11 @@ constexpr std::chrono::milliseconds kMaxLookupLeaseTtl{std::chrono::minutes(10)}
 
 // One tier over one backend that never offloads or promotes (pure SSD): no
 // transition to plan, so a resolve can take the policy-free direct path.
-// `bytes` as the medium charges them: whole pages.  Pool rules count and
-// budget in these units so they add up with the medium's own offers.
-uint64_t CapacityBytes(const MediumBackend* backend, uint64_t bytes) {
-  const uint64_t page = backend == nullptr ? 0 : backend->PageSize();
-  return page == 0 ? bytes : (bytes + page - 1) / page * page;
+// `bytes` of `key` as the medium charges them: whole pages, or a record on a
+// file of records.  Pool rules count and budget in these units so they add up
+// with the medium's own figures.
+uint64_t CapacityBytes(const MediumBackend* backend, const std::string& key, uint64_t bytes) {
+  return backend == nullptr ? bytes : backend->ChargedBytes(key, bytes);
 }
 
 bool TrivialTierGraph(const LogicalTierGraph& graph) {
@@ -375,7 +375,7 @@ void PeerPool::FinishTransitionLocked(const TransitionJob& job,
                      target == nullptr ? TierType::UNKNOWN : target->Tier(),
                      source == nullptr ? TierType::UNKNOWN : source->Tier(),
                      job.kind == TierTransitionKind::kPromotion,
-                     CapacityBytes(target, result.bytes_moved), job.for_read);
+                     CapacityBytes(target, job.key, result.bytes_moved), job.for_read);
     }
     placement->second.backend_id = result.target_backend_id;
   }
@@ -735,12 +735,13 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
     }
 
     put_orders[i] = policy_->PutOrder(*backends_, requests[i]);
-    PreferSourceDevice(requests[i].preferred_device, &put_orders[i]);
     // A class that is not written to a lower tier is not placed on one when
     // its entry tier is full either: that put fails instead of overflowing.
-    // "Its tier" is the logical tier of its first candidate: two tiers may be
-    // of one medium, and one tier may hold several media.  Without a tier
-    // graph it is the candidate's medium.
+    // "Its tier" is the logical tier of the policy's first candidate: two tiers
+    // may be of one medium, and one tier may hold several media.  Without a
+    // tier graph it is the candidate's medium.  Taken before the writer's GPU
+    // is preferred: that moves a pool of a lower tier of the same medium to
+    // the front, and the class would be held to the lower tier.
     if (decision.entry_tier_only && put_orders[i].size() > 1) {
       const uint32_t first = put_orders[i].front();
       const auto* entry = backends_->Get(first);
@@ -760,6 +761,7 @@ std::vector<PoolAllocateResult> PeerPool::BatchAllocate(
                             put_orders[i].end());
       }
     }
+    PreferSourceDevice(requests[i].preferred_device, &put_orders[i]);
     if (!put_orders[i].empty()) {
       const uint32_t selected = put_orders[i].front();
       pending_keys_[requests[i].key] = PendingPlacement{
@@ -1186,9 +1188,10 @@ std::vector<PoolCommitResult> PeerPool::BatchCommit(const std::vector<PoolCommit
           // name left behind goes either way.
           if (cls || placed.second.record != 0) {
             auto* stored_on = backends_->Get(backend_id);
-            rules_.OnStored(&placed, cls, backend_id,
-                            stored_on == nullptr ? TierType::UNKNOWN : stored_on->Tier(),
-                            CapacityBytes(stored_on, backend_results[i].bytes_committed));
+            rules_.OnStored(
+                &placed, cls, backend_id,
+                stored_on == nullptr ? TierType::UNKNOWN : stored_on->Tier(),
+                CapacityBytes(stored_on, request.key, backend_results[i].bytes_committed));
           }
           placed.second.backend_id = backend_id;
         }

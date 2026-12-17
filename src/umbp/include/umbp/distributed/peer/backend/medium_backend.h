@@ -507,6 +507,14 @@ class MediumBackend : public MetricSource {
   // Page size of this medium.  Also mirrored into every AllocateResult /
   // ResolvedEntry so a batch spanning backends stays self-describing.
   virtual uint64_t PageSize() const = 0;
+  // What `bytes` of value stored under `key` take of this medium's capacity, as Capacity()
+  // counts them: whole pages.  A medium that charges something else (a file of records)
+  // says what, so that the bytes a class holds on it add up with the tier's own figures.
+  virtual uint64_t ChargedBytes(const std::string& key, uint64_t bytes) const {
+    (void)key;
+    const uint64_t page = PageSize();
+    return page == 0 ? bytes : (bytes + page - 1) / page * page;
+  }
 
   // Descs for ALL configured buffers, ascending by buffer_index, so a
   // first-contact writer can hydrate its peer-side cache in one round trip

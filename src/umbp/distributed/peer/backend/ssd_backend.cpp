@@ -29,6 +29,7 @@
 
 #include "mori/utils/mori_log.hpp"
 #include "umbp/distributed/master/master_metrics.h"
+#include "umbp/local/tiers/segment/segment_format.h"
 
 namespace mori::umbp {
 
@@ -1069,6 +1070,10 @@ bool SsdBackend::OwnsEvictionOrder() const { return ssd_ != nullptr && ssd_->Ord
 
 size_t SsdBackend::Touch(const std::vector<std::string>& keys) {
   return ssd_ == nullptr ? 0 : ssd_->Touch(keys);
+}
+
+uint64_t SsdBackend::ChargedBytes(const std::string& key, uint64_t bytes) const {
+  return segment::RecordBytes(key.size(), bytes);
 }
 
 std::vector<EvictionOffer> SsdBackend::EvictionCandidates(size_t max_count) {

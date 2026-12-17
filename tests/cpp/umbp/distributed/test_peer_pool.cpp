@@ -32,6 +32,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <map>
@@ -50,6 +51,7 @@
 #include "umbp/distributed/peer/backend/instrumented_backend.h"
 #include "umbp/distributed/peer/backend/mock_backend.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
+#include "umbp/distributed/peer/backend/ssd_backend.h"
 #include "umbp/distributed/pool/peer_pool.h"
 #include "umbp/distributed/transfer/local_copy_engine.h"
 #include "umbp/distributed/transfer/plan_builder.h"
@@ -4002,6 +4004,115 @@ TEST(PeerPoolReview1217, F3APutBetweenAMovesCopyAndItsFinishKeepsTheKeysClassAnd
   ASSERT_EQ(listed, 1u) << "the stored key is not listed: it has no record";
   EXPECT_EQ(record.label, 42u);
   EXPECT_EQ(record.tag, 1u);
+}
+
+// Finding 6. Two logical tiers of one medium: hot on GPU 0, cold on GPU 1. A put from GPU 1 has
+// the pool on its own GPU moved to the front of the candidates. A class that is kept off lower
+// tiers is then held to "the tier of its first candidate", which is cold: it is stored on the
+// lower tier and never on its entry tier.
+TEST(PeerPoolReview1217, F6AClassKeptOffLowerTiersEntersTheTierThePolicyNamesFirst) {
+  for (const bool hot_full : {false, true}) {
+    BackendRegistry registry;
+    ASSERT_TRUE(registry.Register("hot", std::make_unique<GpuBackend>(0, hot_full)));
+    ASSERT_TRUE(registry.Register("cold", std::make_unique<GpuBackend>(1)));
+    auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    LocalCopyEngine engine;
+    PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+    ASSERT_TRUE(pool.Rules().SetTableJson("state", R"({"rules": {"3": {"demote": false}}})"));
+    const uint32_t hot_id = registry.BackendId(registry.Get("hot"));
+    const uint32_t cold_id = registry.BackendId(registry.Get("cold"));
+    const auto put = [&](const std::string& key, int device, uint32_t tag) {
+      auto request = HbmPutFromGpu(key, device);
+      request.rule_pool = "state";
+      request.rule_tag = tag;
+      return pool.BatchAllocate({request}).front();
+    };
+    const auto where = [&](const PoolAllocateResult& r) {
+      if (r.allocation.outcome != AllocateOutcome::kSuccessAllocated) return std::string("refused");
+      return std::string(r.backend_id == hot_id ? "hot" : r.backend_id == cold_id ? "cold" : "?");
+    };
+    const auto from_gpu0 = put("a", 0, 3), from_gpu1 = put("b", 1, 3), no_gpu = put("c", -1, 3);
+    const auto plain_gpu1 = put("d", 1, 4);  // a class that may be written below
+    std::cout << "[F6] hot " << (hot_full ? "full" : "has room")
+              << ": demote=false put from GPU 0 -> " << where(from_gpu0) << ", from GPU 1 -> "
+              << where(from_gpu1) << ", no GPU -> " << where(no_gpu)
+              << "; a class that may go below, from GPU 1 -> " << where(plain_gpu1) << std::endl;
+    // Its entry tier is hot whichever GPU the bytes come from; with hot full the put fails.
+    EXPECT_EQ(where(from_gpu0), hot_full ? "refused" : "hot");
+    EXPECT_EQ(where(no_gpu), hot_full ? "refused" : "hot");
+    EXPECT_EQ(where(from_gpu1), hot_full ? "refused" : "hot");
+  }
+}
+
+// Finding 5. "Bytes are counted as the medium charges them (whole pages), so they add up with
+// the tier's capacity figures" (pool-rules.md). On the file SSD the page a class is rounded up to
+// is the staging page, and the file charges a record: prefix and padded value.
+TEST(PeerPoolReview1217, F5AClasssBytesOnTheSsdAddUpWithWhatTheTierSaysItUses) {
+  namespace fs = std::filesystem;
+  const fs::path dir =
+      fs::temp_directory_path() / ("umbp_review1217_ssd_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  for (const uint64_t staging_page : {64ull * 1024, 2ull * 1024 * 1024}) {
+    LocalCopyEngine engine;
+    BackendRegistry registry;
+    // Every backend of a node has one page size: the upper tier's pages are the staging page.
+    const int keys = 100;
+    const uint64_t size = 120 * 1000;  // a KV block of the serving runs: 120 kB
+    RegisterPageBackend(&registry, &engine, "hot", TierType::DRAM, staging_page,
+                        (size / staging_page + 1) * keys + 8, std::chrono::milliseconds(1));
+    SsdBackend::Config cfg;
+    cfg.page_size = staging_page;
+    cfg.staging_pages = 16;
+    cfg.read_lease_ttl = std::chrono::milliseconds(1);
+    cfg.ssd.enabled = true;
+    cfg.ssd.ssd.enabled = true;
+    cfg.ssd.ssd.storage_dir = (dir / std::to_string(staging_page)).string();
+    cfg.ssd.ssd.capacity_bytes = 256ull * 1024 * 1024;
+    cfg.ssd.ssd.io.backend = UMBPIoBackend::Posix;
+    auto ssd = std::make_unique<SsdBackend>(std::move(cfg));
+    ASSERT_TRUE(ssd->Init(&engine));
+    ASSERT_TRUE(registry.Register("cold", std::move(ssd)));
+    auto compiled = LogicalTierGraph::Compile(HotColdTiers(PoolOffloadTrigger::kOnEvict), registry);
+    ASSERT_TRUE(compiled.ok()) << compiled.error;
+    {
+      PeerPool pool(&registry, MakeTieredPlacementPolicy(compiled.graph), &engine);
+      auto* cold = registry.Get("cold");
+      const uint32_t hot_id = registry.BackendId(registry.Get("hot"));
+      std::vector<PoolEvictRequest> down;
+      for (int i = 0; i < keys; ++i) {
+        const std::string key = "k" + std::to_string(i);
+        auto request = ClassedRequest(key, "kv", 0);
+        request.size = size;
+        const auto got = pool.BatchAllocate({request}).front();
+        ASSERT_EQ(got.allocation.outcome, AllocateOutcome::kSuccessAllocated) << key;
+        ASSERT_TRUE(
+            pool.BatchCommit({PoolCommitRequest{{got.backend_id, got.allocation.slot_id}, key}})
+                .front()
+                .commit.success);
+        down.push_back(PoolEvictRequest{key, TierType::DRAM, hot_id});
+      }
+      pool.Evict(down, PoolEvictMode::kReclaim);
+      ASSERT_TRUE(WaitUntil(
+          [&] { return pool.TransitionMetrics().succeeded == static_cast<uint64_t>(keys); },
+          std::chrono::seconds(20)))
+          << pool.TransitionMetrics().succeeded << " of " << keys << " moved";
+      const std::string state = pool.Rules().StateJson();
+      const double live = ClassNumber(state, "kv", "0", {"live", "SSD", "bytes"});
+      const double demoted = ClassNumber(state, "kv", "0", {"demoted_bytes"});
+      const TierCapacity cap = cold->Capacity();
+      const double used = static_cast<double>(cap.total_bytes - cap.available_bytes);
+      std::cout << "[F5] staging page " << staging_page / 1024 << " KiB, " << keys << " keys of "
+                << size << " bytes on the SSD: the class counts " << live << " live bytes ("
+                << live / keys << " a key) and " << demoted << " demoted; the tier uses " << used
+                << " (" << used / keys << " a key); payload " << keys * size << "; the class is "
+                << live / used << " times the tier's figure" << std::endl;
+      EXPECT_LE(live, used * 1.05) << "the class's bytes are over what the tier says it uses";
+      EXPECT_GE(live, used * 0.95);
+    }
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
 }
 
 // Non-blocking item of the review. A key put with no class has no record, so it is never marked

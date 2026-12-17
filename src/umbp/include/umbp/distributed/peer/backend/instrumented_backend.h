@@ -148,6 +148,9 @@ class InstrumentedBackend final : public MediumBackend {
 
   // ---- bootstrap / local endpoints: pass-through ----
   uint64_t PageSize() const override { return inner_->PageSize(); }
+  uint64_t ChargedBytes(const std::string& key, uint64_t bytes) const override {
+    return inner_->ChargedBytes(key, bytes);
+  }
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override {
     return inner_->AllBufferDescs();
   }
