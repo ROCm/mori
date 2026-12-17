@@ -241,6 +241,9 @@ Off by default, for A/B runs:
 - `MM_SILU_RCP=1`: GEMM1's SiLU with a reciprocal in place of the IEEE
   divide (`act="silu"`). The SiLU differs by one ulp, so the outputs are not
   bit for bit aiter's.
+- `MM_RET_MERGE=R`: a token's first R rows bound for one other rank return
+  as one row; this changes the rounding
+  ([Return merge](#return-merge-mm_ret_merge-opt-in)).
 
 Bits 2048 and 4096 give bit-identical outputs (V4.1 Flash, V4 Pro and M3 at
 EP8 and EP4, 1 to 16384 tokens, uneven counts, rotated calls, zipf and hot
@@ -711,6 +714,95 @@ With per-rank rows T x (1, .5, .5, 0) at `max_tokens` = T, mori / aiter is
 1.41 (T 2048) and 1.70 (T 8192) on V4.1 Flash, 0.70 and 0.65 on V4 Pro (the
 same arms, FP8 rows on both, warm).
 
+**Big path settings (`MM_RULE`).** On these four layouts two settings of the
+big path are on by default (the table above ran without them); every other
+shape, M3 included, runs without them. `MM_RULE=N` (alike on every rank)
+sets them on any shape and `MM_RULE=0` turns them off; an explicit
+`MM_LAY1_MAX`, `MM_G2_SHAPE`, `MM_G2_TMIN` / `MM_G2_TMAX` or `MM_NT_TMAX` wins
+over the bit that sets it. They pick kernel variants only: outputs are bit
+for bit equal with and without them (BF16 and FP8 rows, EP4 and EP8, even and
+uneven token counts, a late rank).
+
+- Bit 1, from 65 experts a rank: no single-workgroup layout (as
+  `MM_LAY1_MAX=0`).
+- Bit 1, below `inter` 3072 (V4.1 Flash): GEMM2 items of 128 x 512 with half
+  items and the grid layout, in calls of 513-1024 tokens a rank at EP4 and
+  1024-2048 at EP8, with FP8 rows also 2048-4096 at EP4. At EP4 they were
+  slower at 1280-1792 tokens with BF16 rows (+0.9 to +2.7 %) and at 1280 with
+  FP8 rows (+2.0 %; +0.8 % at 1536), and within 0.5 % from 2048 with BF16
+  rows.
+- Bit 2: W1 and W2 streamed (as `MM_W1_NT` / `MM_W2_NT`) while an expert's
+  rows average at most 3/4 of a GEMM1 M tile (`4 T topk world <= 3 sbm
+  experts`): at `m_max` 16384 up to 1536 tokens at EP4 and 768 at EP8, half
+  that while GEMM1's tiles are 64 rows high (V4 Pro EP4 with BF16 rows, up to
+  1024 tokens).
+- The spans and the bound were timed at `m_max` 16384 and apply at every
+  `m_max`.
+
+| Layout | Default `MM_RULE`, BF16 and FP8 rows |
+|---|---|
+| V4.1 Flash EP4, V4 Pro EP4, V4.1 Flash EP8 | 3 |
+| V4 Pro EP8 | 2 (bit 1 changes nothing there) |
+
+The defaults against `MM_RULE=0` on the big path at `m_max` 16384, us per
+call, the slowest rank's median, chain of 8 layers: every arm reads the same
+weight copies, two arms a side, the first-built arm thrown away, the arms
+alternating, the mean of the forward and mirrored build orders (separate
+processes). Both arms send the rows the table names. "cold" is the ratio with
+1 GiB written before every replay; "1 order": the mirrored order did not
+finish. Identical arms spread by up to 2.0 % (BF16 rows) and 3.1 % (FP8
+rows), and every ratio here is beyond its token count's spread in every
+build order measured. Outside the ranges above the defaults choose as `MM_RULE=0` does. A
+call of 512 tokens or fewer runs the small path when the instance has
+`small=512` and the hint allows it.
+
+BF16 rows, EP4:
+
+| T | Flash off | Flash default | ratio | cold | Pro off | Pro default | ratio | cold |
+|---|---|---|---|---|---|---|---|---|
+| 136 | 501.9 | 462.6 | 0.922 | - | 677.3 | 631.9 | 0.933 | - |
+| 384 | 538.5 | 502.4 | 0.933 | - | 734.0 | 694.0 | 0.946 | 0.957 |
+| 513 | 552.4 | 474.1 | 0.858 | 0.882 | 758.0 | 717.2 | 0.946 | 0.957 |
+| 768 | 594.1 | 553.9 | 0.932 | 0.943 | 866.9 | 823.6 | 0.950 | 0.958 |
+| 1024 | 680.5 | 643.5 | 0.946 | 0.951 | 1042.0 | 1030.0 | 0.988 | 0.989 |
+| 1280 | 746.0 | 728.9 | 0.977 | - | 1119.4 | 1099.3 | 0.982 | 0.986 |
+| 1536 | 827.6 | 809.6 | 0.978 | - | 1240.2 | 1220.7 | 0.984 | 0.988 |
+
+BF16 rows, EP8:
+
+| T | Flash off | Flash default | ratio | cold | Pro off | Pro default | ratio | cold |
+|---|---|---|---|---|---|---|---|---|
+| 136 | 305.4 | 289.5 | 0.948 | - | 410.9 | 391.6 | 0.953 | 0.967 (1 order) |
+| 384 | 339.6 | 323.6 | 0.953 | 0.981 | 478.0 | 456.8 | 0.955 | 0.956 |
+| 513 | - | - | - | - | 522.2 | 500.6 | 0.958 | 0.959 |
+| 768 | 403.3 | 385.6 | 0.956 | 0.960 | 562.7 | 541.2 | 0.962 | 0.966 |
+| 1024 | 465.6 | 447.8 | 0.962 | 0.957 | - | - | - | - |
+| 2048 | 709.2 | 698.3 | 0.985 | 0.983 | - | - | - | - |
+
+FP8 rows (`comb_rows="fp8"` on both arms), warm:
+
+| T | EP4 Flash off | default | ratio | EP4 Pro off | default | ratio | EP8 Flash off | default | ratio | EP8 Pro off | default | ratio |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 136 | - | - | - | - | - | - | 300.8 | 286.2 | 0.951 | 412.0 | 386.0 | 0.937 (1 order) |
+| 384 | 539.2 | 506.0 | 0.938 | 749.6 | 700.6 | 0.935 | 333.6 | 317.3 | 0.951 | 475.6 | 449.7 | 0.946 |
+| 513 | 556.4 | 454.5 | 0.817 | 772.1 | 721.5 | 0.934 | - | - | - | 514.4 | 488.9 | 0.950 |
+| 768 | 578.2 | 485.6 | 0.840 | 811.6 | 758.7 | 0.935 | 377.9 | 363.7 | 0.963 | 543.0 | 520.9 | 0.959 |
+| 1024 | 605.8 | 541.8 | 0.894 | 866.8 | 817.1 | 0.943 | 427.8 | 400.0 | 0.935 | - | - | - |
+| 1280 | 603.2 | 584.5 | 0.969 | 908.8 | 888.4 | 0.978 | - | - | - | - | - | - |
+| 1536 | 654.9 | 636.7 | 0.972 | 970.5 | 950.1 | 0.979 | - | - | - | - | - | - |
+| 2048 | 762.9 | 744.3 | 0.976 | - | - | - | 616.8 | 583.6 | 0.946 | - | - | - |
+| 4096 | 1196.3 | 1167.2 | 0.976 | - | - | - | - | - | - | - | - | - |
+
+Against aiter in the same processes (EP4, `m_max` 16384 on both sides, warm):
+with BF16 rows on both (aiter `combine_wire="bf16"`), the defaults are 0.73 /
+0.75 / 0.68 of aiter on V4.1 Flash at T 513 / 768 / 1024 (`MM_RULE=0`: 0.85 /
+0.81 / 0.72) and 0.73 / 0.78 / 0.75 / 0.66 / 0.67 on V4 Pro at T 513 / 768 /
+1024 / 1280 / 1536 (`MM_RULE=0`: 0.77 / 0.82 / 0.76 / 0.67 / 0.68); with FP8
+rows on both (aiter `combine_wire="auto"`), 1.15 / 1.13 / 1.15 / 1.13 / 1.02
+on V4.1 Flash at T 513 / 768 / 1024 / 2048 / 4096 (`MM_RULE=0`: 1.41 / 1.35
+/ 1.29 / 1.16 / 1.05) and 0.71 / 0.72 / 0.59 / 0.51 / 0.51 on V4 Pro at T 513
+/ 768 / 1024 / 1280 / 1536 (`MM_RULE=0`: 0.76 / 0.76 / 0.63 / 0.52 / 0.52).
+
 ## Performance
 
 us per call: the slowest rank's median over the replays of a CUDA graph of 8 layer calls, each layer on its own
@@ -721,6 +813,12 @@ to round; the two build orders (mori first, aiter first) run as separate process
 one on each half of the node), and each cell pools them. "cold": 1 GiB written before every replay (L2 and MALL
 cold), else warm. A ratio is mori / aiter; "=" marks a ratio within the spread of two arms of one build (A/A) in a
 build order, so the two are level there.
+
+The big-path cells (T > 512) ran with the settings of `MM_RULE=0`. On DeepSeek V4 its defaults
+([Big path settings](#deepseek-v4)) are faster at some of them, default / `MM_RULE=0` with the same rows on both
+arms: bf16 rows, V4.1 Flash 0.946 at EP4 T 1024 and 0.962 / 0.985 at EP8 T 1024 / 2048, V4 Pro EP4 0.988 at T 1024;
+fp8 rows, V4.1 Flash 0.894 / 0.976 / 0.976 at EP4 T 1024 / 2048 / 4096 and 0.935 / 0.946 at EP8 T 1024 / 2048, V4 Pro
+EP4 0.943 at T 1024. Every other cell, M3's included, runs the same builds with the defaults.
 
 ### BF16 combine rows (the default)
 
@@ -937,7 +1035,108 @@ Measured at EP8 and EP4 (the tables above):
   the big path, against aiter's default: V4.1 Flash (aiter's large route) 1.21 at T 1024, 0.99 at 2048-4096,
   0.91-0.98 at 8192-16384 at EP8, and 1.28 / 1.17 / 1.05 at T 1024 / 2048 / 4096, 0.99-1.01 from 8192 at EP4; V4 Pro
   1.11 at 1024, 1.01 at 2048, 0.96-0.98 from 4096 at EP8 (large route), 0.48-0.62 at EP4 (staged route); M3 (staged
-  route) 0.56-0.78 at EP8, 0.48-0.71 at EP4.
+  route) 0.56-0.78 at EP8, 0.48-0.71 at EP4. With `MM_RULE`'s defaults V4.1 Flash EP4 is 1.15 / 1.13 / 1.02 of
+  aiter at T 1024 / 2048 / 4096 with fp8 rows and 0.68 at T 1024 with bf16 rows (Big path settings).
+
+## Return merge (`MM_RET_MERGE`, opt-in)
+
+`MM_RET_MERGE=R` (R from 2 to 4, alike on every rank) returns a token's first
+R expert rows bound for one other rank as one row. It is off by default: it
+changes the rounding, so its outputs are bit for bit neither aiter's nor
+those of the op without it.
+
+- **What it does.** A unit is a token's first R routes, in top-k slot order,
+  to one other rank: at least two, with a unique largest expert id, whose row
+  is the unit's anchor (on a tie at the largest id the routes stay single
+  rows; a rank's own routes never merge). GEMM2 computes every row as before.
+  A unit's other rows go to a merge arena on the expert's rank instead of the
+  send buffer; the last of the unit's rows to finish (per 256 columns, an
+  arrival counter, no waits) sums the members in f32 in slot order and writes
+  the unit over the anchor's row. The return then carries one row per unit.
+  Return bytes at R=3, uniform routing: 384 experts top-6 -42 % at EP4 and
+  -26 % at EP8, MiniMax M3 -31 % / -16 %. R=2 cuts 31 % / 22 % (384 experts
+  top-6), R=4 45 % / 26 %.
+- **Rounding.** `r_k = bf16(f32(acc_k) * f32(w_k))` is route k's bf16 row.
+  bf16 rows: a unit is `bf16(f32 sum of its members' r_k in slot order)`, and
+  the combine sums in f32, in slot order, the unit at the anchor's slot,
+  nothing at its other members' slots and `r_k` at every other slot, then
+  rounds once (so a unit's rows are rounded twice). fp8 rows: a unit is the
+  1x32 fp8 quant (the kernel's rule) of that f32 sum; every other row and the
+  combine are as without the merge.
+- **Where it pays.** bf16 rows at EP4 from T 2048 (table), at V4.1 Flash
+  EP4 from T 1024 (With `MM_RULE`, below). At EP8 only near T 2048: bf16
+  rows on / off 0.92 (V4.1 Flash) and 0.95 (V4 Pro) at T 2048, 1.01 to 1.02
+  at T 4096 (same rule and aiter arm as the table: on / aiter 0.61 and 0.65
+  at T 2048; A/A 0.5 %); `MM_RET_MERGE_MAX=2048` with `max_tokens=` per call
+  keeps it to such calls. With fp8 rows it does not pay: on / off 1.00 to
+  1.03 at EP4 and 1.04 to 1.15 at EP8 (T 2048 to 8192, against the fp8-row
+  op; V4 Pro EP8 merged runs pass 4096 against 8192). The figures in this
+  bullet and the table ran with the builds of `MM_RULE=0`; at EP4 with bf16
+  rows from T 2048 the defaults build the same.
+- **Bounds.** `MM_RET_MERGE_MIN=T` / `MM_RET_MERGE_MAX=T` (0: none; alike on
+  every rank): the merge runs only in passes whose `max_tokens` is in
+  [MIN, MAX]. Each pass of a call compares its own share of the call's
+  `max_tokens` (else `m_max`), so a MIN above the pass size never merges a
+  multi-pass call. `warmup()` compiles the merged and unmerged builds
+  the bounds can select. Neither bound is set by default.
+- **Memory.** The merge arena, `(world - 1) x pass x (R - 1) x 2 x hidden`
+  bytes a rank with bf16 rows (`R` rows with fp8 rows), is allocated at
+  construction whenever `MM_RET_MERGE` is set, whatever the bounds; plus
+  8 bytes a (peer, token, 256 columns) for the arrival counters. R=3,
+  `m_max` 16384, bf16 rows: 0.50 GB (V4.1 Flash EP4), 0.70 GB (V4 Pro EP4),
+  1.21 GB (M3 EP4), 1.17 / 1.64 / 1.41 GB at EP8; fp8 rows at EP4 (pass
+  16384): 1.51 GB and 2.11 GB.
+- **Pass size and LDS.** With the merge on, a pass is also halved until the
+  arena is under 2 GiB (32-bit buffer offsets). At `m_max` 16384 this binds
+  at V4 Pro EP8 with fp8 rows (4096, else 8192) and at M3 EP8 in both modes
+  (8192, else 16384); the other layouts here keep their pass. The layout
+  phase takes 3 more words a (expert, source rank) cell of GEMM1's LDS pool
+  (7 instead of 4; 4.6 KB at 384 cells), checked at build; GEMM2's LDS is
+  unchanged.
+- **Limits.** `topk` up to 8 (`ValueError` otherwise). The merge builds carry
+  `_rm{R}` in their kernel names; with the switch off the kernels are those
+  without the merge code.
+
+mori bf16 rows with the merge (on, R=3) and without (off) against aiter
+`MegaMoEV2`'s staged route with `combine_wire="bf16"` (bf16 rows on every
+side), EP4, `m_max` 16384, uniform routes; chain 8, both build orders, two
+arms a side on the same weights, warm ("A/A": the largest gap between two
+arms of one side; cold, 1 GiB flushed, within 0.008):
+
+| net | T | off us | on us | aiter us | on / off | on / aiter | A/A |
+|---|---|---|---|---|---|---|---|
+| V4.1 Flash | 2048 | 885.3 | 828.8 | 1492.5 | 0.936 | 0.555 | 0.2 % |
+| V4.1 Flash | 4096 | 1700.2 | 1337.5 | 2653.2 | 0.787 | 0.504 | 0.3 % |
+| V4.1 Flash | 8192 | 3143.9 | 2334.4 | 4793.1 | 0.743 | 0.487 | 0.2 % |
+| V4.1 Flash | 16384 | 6283.5 | 4675.3 | 9562.9 | 0.744 | 0.489 | 0.3 % |
+| V4 Pro | 2048 | 1283.9 | 1252.7 | 2177.5 | 0.976 | 0.575 | 0.2 % |
+| V4 Pro | 4096 | 2295.7 | 2006.8 | 3845.2 | 0.874 | 0.522 | 0.3 % |
+| V4 Pro | 8192 | 4306.0 | 3512.2 | 7116.6 | 0.816 | 0.494 | 0.2 % |
+| V4 Pro | 16384 | 8613.5 | 7042.9 | 14226.3 | 0.818 | 0.495 | 0.2 % |
+| M3 | 2048 | 748.9 | 710.1 | 1177.5 | 0.948 | 0.603 | 0.5 % |
+| M3 | 4096 | 1418.9 | 1123.9 | 2175.1 | 0.792 | 0.517 | 0.5 % |
+| M3 | 8192 | 2655.8 | 2095.7 | 4153.4 | 0.789 | 0.505 | 0.2 % |
+
+**With `MM_RULE`.** The two compose. With the merge on, `MM_RULE`'s builds
+return the merged rows bit for bit by the contract above (V4.1 Flash, whose
+calls in `MM_RULE`'s token ranges run 128 x 512 GEMM2 items: bf16 rows at
+EP4 T 513 / 1024 and EP8 T 1024 / 2048, fp8 rows at EP4 T 768 / 2048; even
+and uneven counts, a rank at 0 tokens, ranks of one call on different
+builds). V4.1 Flash EP4, bf16 rows on every arm (aiter as in the table),
+`m_max` 16384, measured as the table, warm (cold within 0.004 of each
+ratio; A/A 0.9 %; "=": level within it); "off": `MM_RULE=0`; "default": `MM_RULE`'s default (3
+here); "merge": `MM_RULE=0` with `MM_RET_MERGE=3`; "both": the default with
+`MM_RET_MERGE=3`:
+
+| T | off us | default us | merge us | both us | aiter us | both / default | both / merge | both / off | both / aiter |
+|---|---|---|---|---|---|---|---|---|---|
+| 1024 | 679.0 | 643.4 | 630.9 | 559.7 | 947.4 | 0.870 | 0.887 | 0.824 | 0.591 |
+| 4096 | 1696.7 | 1696.6 | 1323.3 | 1324.0 | 2625.6 | 0.780 | 1.001= | 0.780 | 0.504 |
+
+At T 1024 the merge pays alone too (merge / off 0.929), and the two together
+gain more than each alone multiplied (0.824 against 0.948 x 0.929 = 0.881).
+At T 4096 the default builds as `MM_RULE=0` (default / off 1.000), so both /
+merge is level.
 
 ## Limits
 
@@ -991,12 +1190,14 @@ Measured at EP8 and EP4 (the tables above):
 - Development switches that read the environment are gone: the land-offset
   skew control. The choices above can be turned off for A/B runs, at
   construction: `MM_FX=0` (the fixed-cost set), `MM_COMB_ACT=0`,
-  `MM_LAY1_MAX=0`, `MM_W1_NT=0 MM_W2_NT=0`, `MM_G1_TN=0 MM_G1_SH=0`,
+  `MM_RULE=0` (DeepSeek V4's layout settings), `MM_LAY1_MAX=0`,
+  `MM_W1_NT=0 MM_W2_NT=0`, `MM_G1_TN=0 MM_G1_SH=0`,
   `MM_G1_KHM=0 MM_G1_ET0=0`, `MM_COMB_LDF=0`, `MM_G1_LEAN=0`, `MM_G1_DMA=0`,
   `MM_G2_SHAPE=256x256 MM_G2_EPI_LR=0` (GEMM2 items of 256 x 256, as in
   example 14; `MM_G2_HK=0` alone keeps 128 x 512 without the half items).
-  Below `inter` 3072 the items stay 256 x 256: flash (`inter` 2304) ran 5-12 %
-  slower with 128 x 512 at up to 1024 tokens.
+  Below `inter` 3072 the items stay 256 x 256 (V4.1 Flash: but see
+  `MM_RULE`, DeepSeek V4): with the single-workgroup layout flash (`inter`
+  2304) ran 5-12 % slower with 128 x 512 at up to 1024 tokens.
 
 ## Validation
 
@@ -1006,6 +1207,10 @@ Measured at EP8 and EP4 (the tables above):
   - one instance, token counts 1, 128, 777, 1024 and 4096;
   - graph replay with fresh inputs;
   - back-to-back calls with a late rank and a different token count per rank;
+  - the same with the ranks' token counts (0 to 4096) on both sides of every
+    per-call build threshold, so that the ranks of one call run different
+    builds (GEMM1 tile height, layout, streamed weights; the GEMM2 item at
+    V4.1 Flash EP4 and wherever `MM_RULE`'s bit 1 is set);
   - the self-test;
   - what the constructor refuses, with SDMA on and off;
   - every case again with `act="swigluoai"`, and with `comb_rows="fp8"`.
@@ -1152,6 +1357,27 @@ Measured at EP8 and EP4 (the tables above):
   big path compiles buffer addresses in as constants, so its files differ
   from run to run; the small path's are byte for byte the same); the outputs
   are bit for bit the same.
+- Return merge (`tests/python/cco/mm_merge_check.py`): with `MM_RET_MERGE=3`
+  the output equals bit for bit the rounding contract built from the same
+  call's single-route rows, and so does a second merged call; the op without
+  the merge equals the same sum with no unit. V4.1 Flash, V4 Pro and M3 at
+  EP4 and EP8 with bf16 and fp8 rows (M3 EP8: bf16), 1, 1024 and 8192
+  tokens, even and uneven counts and a rank with 0 tokens, repeated expert
+  ids (ties at a unit's largest id), `send_slack` 0.25 (rows past the send
+  buffer), the single-block prepare (`MM_FX` bit 256) and bits 2048 / 4096:
+  137 cases, none failed. With the switch off the kernels have the names and
+  masked instruction streams they have without the merge code, and the
+  outputs are bit for bit the same (V4.1 Flash, V4 Pro and M3 at EP4, both
+  row modes, 1 to 16384 tokens, uneven counts, rotated calls).
+- `MM_RULE` with the return merge: `mm_merge_check.py` at `MM_RULE`'s
+  defaults (V4.1 Flash, bf16 rows at EP4 T 513 / 1024 and EP8 T 1024 / 2048,
+  fp8 rows at EP4 T 768 / 2048; even, uneven and a rank at 0 tokens) passes
+  bit for bit; the bench's checks with both on (eager, graph, uneven and
+  rotated calls with a late rank, 1 to 16384 tokens) pass for V4.1 Flash,
+  V4 Pro and M3 at EP4 and EP8; `test_mega_moe_op.py`'s big-path tests (the
+  module launch, fp8 rows, large calls, calls past one pass, 96 experts a
+  rank, the largest token count, two ranks, small and big calls on one
+  instance at 4 ranks, the refusals) pass with `MM_RULE=3 MM_RET_MERGE=3`.
 
 ## Files
 
@@ -1169,3 +1395,5 @@ Measured at EP8 and EP4 (the tables above):
 | `_vendor/` | the aiter helpers, copied |
 | `_vendor/small/` | aiter's small-input kernel and its helpers, copied; `config.py` = the token buckets' compile settings |
 | `tests/python/cco/gen_small_config_dsv4.py` | regenerates and checks `config.py`'s DeepSeek V4 rows from aiter's `mega_moe_config.py` (CPU) |
+| `tests/python/cco/mm_merge_check.py` | `MM_RET_MERGE`: the merged op against its rounding contract, bit for bit |
+| `tests/python/cco/mm_trace.py` | per-phase stamps of a big-path call (`MM_TRACE=1`; `MM_LAND=1` adds the time every peer's rows have landed, `MM_G2_TR=1` stamps GEMM2's items); its nets and inputs serve `mm_merge_check.py` |

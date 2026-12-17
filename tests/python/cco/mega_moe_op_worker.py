@@ -117,6 +117,9 @@ MIXED_M_MAX, MIXED_CAP = 4096, 512
 PASSES_T = 17000
 #: the uneven small call of the plan (one rank at the capacity, two at 0)
 UNEVEN = (256, 1, 0, 17, 3, 0, 128, 5)
+#: an uneven big-path call whose ranks fall on both sides of the per-call build thresholds (GEMM1 tile height,
+#: single-workgroup layout, GEMM2 item, streamed weights): rank r runs SPREAD[r]
+SPREAD = (2048, 700, 300, 0, 4096, 17, 1024, 129)
 _HAS_SMALL = "small" in inspect.signature(MegaMoeOp.__init__).parameters
 _HAS_HINT = "max_tokens" in inspect.signature(MegaMoeOp.__call__).parameters
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -1022,6 +1025,8 @@ def main():
                     built = sorted(op._builds)
                     results.append(("correct", case_correct(op, model, world)))
                     results.append(("skew", case_skew(op, model, world)))
+                    spread = list(SPREAD[:world])
+                    results.append(("spread", case_skew(op, model, world, spread)))
                     st = op.stats()
                     results.append(
                         (

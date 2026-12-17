@@ -224,6 +224,13 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
   - With bf16 rows 8 ranks start them from 4096 tokens too.
   - Outputs bit for bit equal.
   - `MM_G1_EARLY=0` turns it off.
+- On the four DeepSeek V4 layouts (V4.1 Flash and V4 Pro at EP4 and EP8)
+  the big path has two settings on by default (`MM_RULE`, README "DeepSeek
+  V4"): from 65 experts a rank no single-workgroup layout, V4.1 Flash's
+  GEMM2 items of 128 x 512 with the grid layout in the token ranges where
+  they ran faster, and W1 / W2 streamed while an expert's rows average at
+  most 3/4 of a GEMM1 tile. Outputs are bit for bit equal; `MM_RULE=0`
+  turns both off. Other shapes, M3 included, run without them.
 - With a large `m_max`, small calls cost more. Some per-call work scales with
   the capacity, and when 64-row tiles of the capacity do not fit the table,
   small calls use 128-row tiles. flash at 1 token per rank: 0.178 ms at
@@ -243,6 +250,15 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
   them in range at every shape the constructor accepts.
 - The shared expert is in the launch only on the small path (`shared_inter=`,
   section 8), at MiniMax M3 and DeepSeek V4.
+- Return merge (`MM_RET_MERGE=R`, opt-in; README, "Return merge"): on the big
+  path a token's first R rows to one other rank return as one row, their bf16
+  rows summed in f32 and rounded once (to bf16, or the fp8 1x32 quant with
+  fp8 rows). It changes the rounding, so it is off by default. It holds a
+  merge arena of `(P - 1) x pass x (R - 1) x 2 x H` bytes (`R` rows with fp8
+  rows), and with it on a pass is also halved until that arena is under
+  2 GiB (at `m_max` 16384: V4 Pro EP8 with fp8 rows 4096, M3 EP8 8192).
+  `MM_RET_MERGE_MIN` / `MM_RET_MERGE_MAX` bound the passes it runs in, by
+  each pass's `max_tokens`. Under `MM_RULE`'s builds it rounds the same way.
 
 ## 8. Integrating into a serving framework
 
@@ -456,7 +472,9 @@ top-1 net) and a call above relL2 1 %. It checks:
 - several token counts on one instance, up to 8192 (`inv_pipe`);
 - `warmup()`, then a graph captured at a token count never called before,
   into an `out` allocated inside the capture, replayed with fresh inputs;
-- back-to-back calls with a late rank and a different token count per rank;
+- back-to-back calls with a late rank and a different token count per rank,
+  among them calls whose ranks run different builds (0 to 4096 tokens: GEMM1
+  tile height, layout, GEMM2 item, streamed weights);
 - every route on one rank's experts (hot rank), `-1` ids, and a rank with no
   tokens;
 - rows that take the P2P fallback (a small `send_slack`);
@@ -485,6 +503,10 @@ top-1 net) and a call above relL2 1 %. It checks:
   at the default run against the bf16-row reference;
 - the shared expert in the launch (`test_mega_moe_shared.py`: MiniMax M3,
   V4.1 Flash and V4 Pro, 8 and 4 ranks).
+
+`tests/python/cco/mm_merge_check.py` (torchrun, 4 or 8 ranks) checks the
+return merge bit for bit against its rounding contract, built from the
+merge-off op's rows one top-k slot at a time.
 
 ## Further reading
 

@@ -39,8 +39,9 @@ A ``MegaMoeOp`` call on the small path, and an aiter arm's call on its small-inp
 ``bf16y`` (BF16 expert rows, per-row 2 %), or in a call where a rank sends FP8 rows (the kernel's rule;
 ``fp8_ranks`` in the record) also ``mixy`` (those ranks' rows MX fp8, the others BF16; per row 2 % plus twice the
 row's own FP8 rounding, and no farther than bf16y: ``check``), a big-path call against ``fp8y`` (8 %; with BF16
-rows, ``comb_rows="bf16"``: ``bf16y`` at 2 %), aiter's other routes against ``fp8y`` / ``y32``; every check also
-needs relL2 <= 2 %, and the closest reference passed decides. ``--rounds 0`` skips timing.
+rows, ``comb_rows="bf16"``: ``bf16y`` at 2 %; with MM_RET_MERGE: ``fp8m`` / ``bf16m``, the same with each unit
+returned as one row), aiter's other routes against ``fp8y`` / ``y32``; every check also needs relL2 <= 2 %, and
+the closest reference passed decides. ``--rounds 0`` skips timing.
 
 Arm spec: ``--arms "a:MM_X=1,MM_Y=2;b:"``; an UPPERCASE key is an env var, a lowercase key is a
 ``MegaMoeOp`` constructor keyword (value parsed as a python literal, e.g. ``head_rows=128``).
@@ -369,13 +370,15 @@ class Model:
             return obj(x)
         return obj(x, pre=pre, act="fused").dense()
 
-    def reference(self, x, ids, wts, act, limit, alpha, fp8_from=None):
+    def reference(self, x, ids, wts, act, limit, alpha, fp8_from=None, merge=0):
         """This rank's output for its own (x, ids, wts) (fp32): {"fp8y": the PR's three MX fp8 rounding
         points (input, activation, each weighted expert row), "y32": the same without the expert-row
         rounding (a combine that carries bf16 / fp32 rows, e.g. aiter's), "bf16y": the expert rows
         rounded to bf16 (aiter's and the small path's BF16 rows)}; with ``fp8_from`` ({sender rank: its
         bf16_head_tokens}) also "mixy": a small-path call's own mix, the rows those ranks' experts send to
-        tokens from their head on rounded to MX fp8, every other row to bf16."""
+        tokens from their head on rounded to MX fp8, every other row to bf16; ``merge`` R (MM_RET_MERGE): also
+        "bf16m" / "fp8m", bf16y / fp8y with each unit returned as one row (``merged``).
+        """
         inter = self.net["inter"]
         T = x.shape[0]
         out = torch.zeros((T, self.net["hidden"]), device="cuda")
@@ -385,8 +388,15 @@ class Model:
         refs = dict(fp8y=out, y32=out32, bf16y=outb)
         if outm is not None:
             refs["mixy"] = outm
+        if merge:
+            refs.update(bf16m=outb, fp8m=out)
         if T == 0:
             return refs
+        ys = (
+            torch.zeros((T, ids.shape[1], out.shape[1]), device="cuda")
+            if merge
+            else None
+        )
         xq = mx_fp8(x.float())
         for e in torch.unique(ids[ids >= 0]).tolist():
             t, k = (ids == e).nonzero(as_tuple=True)
@@ -402,7 +412,33 @@ class Model:
                 if head is not None:
                     ym = torch.where((t >= head)[:, None], mx_fp8(y), ym)
                 outm.index_add_(0, t, ym)
+            if merge:
+                ys[t, k] = y
+        if merge:
+            refs.update(self.merged(ys, ids, merge))
         return refs
+
+    def merged(self, ys, ids, R):
+        """{"bf16m", "fp8m"} from the weighted rows ``ys`` [T, topk, H]: a unit (a token's first R routes to one
+        other rank, at least 2, a unique largest expert) returns the f32 sum of its members' bf16 rows at its
+        anchor (the largest expert), rounded once (bf16 / MX fp8); every other route its own row.
+        """
+        K = ids.shape[1]
+        d = torch.where(ids >= 0, ids // self.epr, -1)
+        eq = d[:, :, None] == d[:, None, :]
+        lower = torch.ones(K, K, dtype=torch.bool, device=ids.device).tril(-1)
+        mem = (d >= 0) & (d != self.rank) & ((eq & lower).sum(-1) < R)
+        grp = eq & mem[:, :, None] & mem[:, None, :]
+        idm = torch.where(grp, ids[:, None, :], -1)
+        mx = idm.max(-1).values
+        unit = mem & (grp.sum(-1) >= 2) & ((idm == mx[..., None]).sum(-1) == 1)
+        anc = (unit & (ids == mx))[..., None]
+        keep = (~unit)[..., None]
+        yb = ys.bfloat16().float()
+        u = torch.einsum("tkj,tjh->tkh", grp.float(), yb)
+        b = torch.where(keep, yb, 0.0) + torch.where(anc, u.bfloat16().float(), 0.0)
+        f = torch.where(keep, mx_fp8(ys), 0.0) + torch.where(anc, mx_fp8(u), 0.0)
+        return dict(bf16m=b.sum(1), fp8m=f.sum(1))
 
 
 def track_corruption(watch, arm, label, T, out, rank):
@@ -655,10 +691,23 @@ def small_fp8_ranks(arm, mt, ids, tokens):
     return out
 
 
-def check_refs(arm, fp8_ranks=None) -> dict:
+def arm_merge(arm, mt):
+    """MM_RET_MERGE R of a mori arm's big-path call (0: none), by its first pass's max_tokens (per slice with
+    ``split``)."""
+    if arm.kind != "mega" or arm.small(mt) or not getattr(arm.op, "_rm", 0):
+        return 0
+    op = arm.op
+    hint = op.m_max if mt is None else mt
+    if arm.split > 1:
+        hint = -(-hint // arm.split)
+    n = -(-hint // op.max_tok)
+    return op._rm_for(-(-hint // n))
+
+
+def check_refs(arm, fp8_ranks=None, merge=0) -> dict:
     """{reference: per-row tolerance} of an arm's call; the closest reference it passes decides (see best_ref).
-    ``fp8_ranks`` None: no small path (mori's big path: fp8y, bf16y with BF16 rows; aiter's other routes: fp8y /
-    y32). A small path
+    ``fp8_ranks`` None: no small path (mori's big path: fp8y, bf16y with BF16 rows, bf16m / fp8m with ``merge``;
+    aiter's other routes: fp8y / y32). A small path
     (mori's, or aiter's small-input route): bf16y, and in a call where a rank sends FP8 rows (``fp8_ranks``) also
     mixy, both at 2 % (mixy plus each row's own FP8 rounding: check_all); calls on row slices (``split``) decide FP8
     rows per slice, so they take fp8y / y32 at aiter's tolerance instead.
@@ -666,9 +715,10 @@ def check_refs(arm, fp8_ranks=None) -> dict:
     if fp8_ranks is None:
         if arm.kind != "mega":
             return {"fp8y": ROW_TOL, "y32": ROW_TOL}
+        m = "m" if merge else "y"
         if getattr(arm.op, "comb_rows", "fp8") == "bf16":
-            return {"bf16y": SMALL_ROW_TOL}
-        return {"fp8y": ROW_TOL}
+            return {f"bf16{m}": SMALL_ROW_TOL}
+        return {f"fp8{m}": ROW_TOL}
     if fp8_ranks and arm.split > 1:
         return {"bf16y": SMALL_ROW_TOL, "fp8y": ROW_TOL, "y32": ROW_TOL}
     return {"bf16y": SMALL_ROW_TOL, **({"mixy": SMALL_ROW_TOL} if fp8_ranks else {})}
@@ -1445,7 +1495,8 @@ def main():
                     )
                 fp8r = small_fp8_ranks(arm, mt, ids, T)
                 small = fp8r is not None
-                refs = model.reference(x, ids, w, act, lim, alpha, fp8r)
+                rm = arm_merge(arm, mt)
+                refs = model.reference(x, ids, w, act, lim, alpha, fp8r, rm)
                 if arm.shared and T > 0:
                     # out = bf16(f32(bf16(routed)) + f32(shared_bf16)), the framework's routed + shared add
                     sr = model.shared_ref(x)
@@ -1493,7 +1544,7 @@ def main():
                         (arm.name, out, x, w, ids, refs["fp8y"])
                     )
                 # check_refs: big path fp8y; small paths bf16y (+ mixy with FP8 rows); aiter's others fp8y / y32
-                tols = check_refs(arm, fp8r)
+                tols = check_refs(arm, fp8r, rm)
                 names = list(tols)
                 rs = check_all(out, refs, tols)
                 gat = [None] * world
@@ -1565,9 +1616,10 @@ def main():
                 for j, ((x, w, ids), ts, out) in enumerate(zip(ins, tss, outs)):
                     mt = max(ts) if hint else None
                     fp8r = small_fp8_ranks(arm, mt, ids, ts[rank])
-                    tols = check_refs(arm, fp8r)
+                    rm = arm_merge(arm, mt)
+                    tols = check_refs(arm, fp8r, rm)
                     names = list(tols)
-                    refs = model.reference(x, ids, w, act, lim, alpha, fp8r)
+                    refs = model.reference(x, ids, w, act, lim, alpha, fp8r, rm)
                     if arm.shared and x.shape[0] > 0:
                         sr = model.shared_ref(x)
                         refs = {
@@ -1792,15 +1844,16 @@ def main():
         dist.barrier()
         for arm in arms:
             if arm.op is not None and getattr(arm.op, "_builds", None):
-                # the GEMM2 item of every build this arm ran (rank 0): (block_m, block_n, epi_lr, half_k), pad_skip
+                # every big-path build this arm ran (rank 0): GEMM1 tile rows, single-workgroup layout, the
+                # g1small choices (w1_cm, w2_cm, tile_n, short_rows), the GEMM2 item, early GEMM2 workgroups
                 g2s = sorted(
                     {
-                        (k[0], k[2], k[-1])
+                        (k[0], k[6], k[8], k[9], k[10])
                         for k in arm.op._builds
-                        if isinstance(k[-1], tuple)
+                        if len(k) > 10 and isinstance(k[9], tuple)
                     }
                 )
-                log(rank, f"BUILDS {arm.name}: (sbm, pad_skip, g2) {g2s}")
+                log(rank, f"BUILDS {arm.name}: (sbm, lay1, small, g2, early) {g2s}")
         for arm in arms:
             if arm.op is not None:
                 arm.op.close()

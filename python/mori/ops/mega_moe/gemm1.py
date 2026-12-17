@@ -236,6 +236,7 @@ def compile_gemm1_sdma(
     short_rows: int = 0, mid_rows: int = 0, fx_bits: int = 0, act: str = "silu", swiglu_alpha: float = 1.702,
     lay1: bool = False, khm: int = 0, epi_t0: int = 0, l2_g2bm: int = 256, early_wgs: int = 0,
     silu_rcp: int = 0,
+    ret_merge: int = 0,
 ):
     # fmt: on
     """Persistent GEMM1, one workgroup per CU, flat (m tile, n tile) work item per step.
@@ -431,7 +432,7 @@ def compile_gemm1_sdma(
     # the tile split (``do_tile_split``) only covers this config; aiter turns it off at small batches
     split_ok = bool(pipe_weights and async_a_copy and mfma_amajor)
     if gate_arena:
-        if lds_pool_bytes < layout_lds_words(gate_arena) * 4:
+        if lds_pool_bytes < layout_lds_words(gate_arena, ret_merge) * 4:
             raise ValueError("the LDS pool is too small to lend the layout its words")
     prepare_phase = None
     if fuse_prepare:
@@ -442,6 +443,7 @@ def compile_gemm1_sdma(
             trace=prep_trace, split=prep_split, unroll=prep_unroll, prep_block=total_threads,
             fused=True, no_plan=no_plan, solo=bool(fx_bits & 256), pub1=bool(fx_bits & 512),
             hoist=bool(fx_bits & 1024), lists=bool(fx_bits & 2048), lds_limit=lds_pool_bytes,
+            ret_merge=ret_merge,
         )
         if pcfg.nblocks != num_cu or pcfg.PB != total_threads:
             raise ValueError("the prepare's grid must be the GEMM1's grid")
@@ -561,6 +563,7 @@ def compile_gemm1_sdma(
                       + ("_ph" if ph_addr else "")
                       + ("_l2" if l2_state else "")
                       + (f"_g2bm{L2_G2BM}" if L2_G2BM != 256 else "")
+                      + (f"_rm{ret_merge}" if ret_merge else "")
                       + (f"_sh{SHORT}" if SHORT else "") + (f"m{MID}" if MID else "")
                       + (f"_fx{FX_BITS}" if FX_BITS else "")
                       + ("_ly2" if LAY1_KEY else "")
@@ -951,6 +954,7 @@ def compile_gemm1_sdma(
                             signal_done=ready_first,
                             arg_ldone=fx.Int64(arg_sched) + fx.Int64(SCH_LDONE * 4),
                             device_arm=device_arm, ph=ph, fx_bits=FX_BITS, lay1=num_cu - 1,
+                            ret_merge=ret_merge,
                         )
                     # every worker: the tables are written through and retired before the last ``ldone`` step
                     if tid == fx.Int32(0):
@@ -969,7 +973,7 @@ def compile_gemm1_sdma(
                         arg_met=arg_met, arg_ete=arg_ete, final_release=True,
                         signal_done=ready_first,
                         arg_ldone=fx.Int64(arg_sched) + fx.Int64(SCH_LDONE * 4),
-                        device_arm=device_arm, ph=ph, fx_bits=FX_BITS,
+                        device_arm=device_arm, ph=ph, fx_bits=FX_BITS, ret_merge=ret_merge,
                     )
                 stamp(trace_buf, fx.Int32(1))
                 ph(1)

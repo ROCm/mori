@@ -137,6 +137,15 @@ def test_back_to_back_with_a_late_rank_and_uneven_tokens(cases):
 
 
 @requires_world
+def test_uneven_tokens_across_the_build_thresholds(cases):
+    """Back-to-back calls in which the ranks run 0 to 4096 tokens, so that they take different builds in one
+    call (GEMM1 tile height, single-workgroup or grid layout, GEMM2 item, streamed weights).
+    """
+    bad = [(i, r["checks"]) for i, r in enumerate(cases["spread"]) if not r["ok"]]
+    assert not bad, bad
+
+
+@requires_world
 def test_warmup_compiles_every_variant(cases):
     """No call after ``warmup()`` compiled a new kernel variant."""
     assert all(r["ok"] for r in cases["warmup"]), cases["warmup"]
@@ -177,7 +186,16 @@ def test_fp8_combine_rows():
     """The FP8 version (``comb_rows="fp8"``: 1x32 MX fp8 return rows): every case of the default launch, checked
     against the reference with fp8 expert rows."""
     recs = _run_cases("--case", "all", env={"MM_COMB_ROWS": "fp8"})
-    for key in ("self_test", "correct", "skew", "routes", "layers", "p2p", "warmup"):
+    for key in (
+        "self_test",
+        "correct",
+        "skew",
+        "spread",
+        "routes",
+        "layers",
+        "p2p",
+        "warmup",
+    ):
         bad = [(i, r) for i, r in enumerate(recs[key]) if not r["ok"]]
         assert not bad, (key, bad)
     assert sum(r["rows"] for r in recs["p2p"]) > 0, recs["p2p"]
@@ -202,6 +220,7 @@ def test_96_experts_per_rank():
     for key in (
         "correct",
         "skew",
+        "spread",
         "routes",
         "layers",
         "p2p",
