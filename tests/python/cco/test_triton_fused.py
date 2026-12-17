@@ -144,11 +144,6 @@ def _launch(bench, runs, records=None, last=False):
     env = os.environ.copy()
     env.setdefault("MORI_SOCKET_IFNAME", "lo")
     env.setdefault("MORI_ENABLE_SDMA", "1")
-    # A launch's runs share one process, each closing its communicator before the
-    # next opens one: known issue 6 (.claude/skills/known-issues). Lines of a freed
-    # uncached window can stay dirty in the GPU's L2 and are written back, at the
-    # next code-object load, over memory a later run has taken since.
-    env.setdefault("MORI_FLUSH_L2_ON_UNCACHED_FREE", "1")
     result = kfd_settle.run(
         [
             sys.executable,
