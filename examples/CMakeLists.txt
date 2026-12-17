@@ -133,7 +133,7 @@ target_compile_options(collectives_benchmark PRIVATE -Rpass-analysis=kernel-reso
 # setup.py does not forward arbitrary -D options.
 if(DEFINED ENV{MORI_PUSH_TIMING_BENCH})
   add_executable(collectives_benchmark_timing collective/XLA/collectives_benchmark.cpp)
-  target_link_libraries(collectives_benchmark_timing mori_cco hip::host hip::device)
+  target_link_libraries(collectives_benchmark_timing mori_application_static mori_cco hip::host hip::device)
   target_compile_definitions(collectives_benchmark_timing PRIVATE MORI_PUSH_TIMING=1)
 endif()
 

@@ -48,6 +48,10 @@
 //   --tuple  all_gather / collective_permute / reduce_scatter: issue <n> calls
 //            (separate buffers) inside one GroupStart/GroupEnd, so they are
 //            batched into tuples of at most Size per launch            [1]
+//   --mixed-sizes  reduce_scatter: halve the shard size within each batch
+//            (whole packs, minimum one); use --logS -1 for auto S
+//            e.g. --coll rs --npes 8 --size 67108872 --tuple 3 --mixed-sizes
+//                 --logS -1 --async  (f32: S = 4, 2, 1)
 //   --async  reduce_scatter: issue the calls async and finish with AsyncDone
 //   --staging <bytes> push staging size; 0 = sized for the run           [0]
 //            (smaller values exercise the "staging too small" error)
@@ -132,6 +136,7 @@ struct Config {
   int subN{0};
   bool mix{false};
   int tuple{1};  // --tuple: grouped all_gather / collective_permute / reduce_scatter calls
+  bool mixedSizes{false};
   bool async{false};          // --async: reduce_scatter async start + AsyncDone
   size_t stagingOverride{0};  // --staging: push staging bytes (0 = sized for the run)
   // ragged_all_to_all
@@ -158,7 +163,10 @@ struct Config {
 // order-independent property. Used by reduce-scatter/all-reduce (input),
 // all-gather (my shard) and collective-permute (send buffer).
 template <class ElemT>
-__host__ __device__ __forceinline__ float PatternValue(int pe, size_t idx) {
+__host__ __device__ __forceinline__ float PatternValue(int pe, size_t idx, int entry = -1) {
+  // Tag each RS tuple item at a different position so swapped outputs fail
+  // verification even when the reduction removes the peer-dependent pattern.
+  if (entry >= 0 && idx % RsBatch::Size == static_cast<size_t>(entry % RsBatch::Size)) return 0;
   const int exp = (pe + static_cast<int>(idx % 8)) % 3;  // 0, 1, 2
   if constexpr (std::is_integral_v<ElemT>) {
     return static_cast<float>(1 << exp);
@@ -180,10 +188,10 @@ __host__ __device__ __forceinline__ ElemT ToElem(float v) {
 }
 
 template <class ElemT>
-__global__ void FillCommonKernel(ElemT* buf, size_t numElements, int myPe) {
+__global__ void FillCommonKernel(ElemT* buf, size_t numElements, int myPe, int entry) {
   for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < numElements;
        i += (size_t)gridDim.x * blockDim.x) {
-    buf[i] = ToElem<ElemT>(PatternValue<ElemT>(myPe, i));
+    buf[i] = ToElem<ElemT>(PatternValue<ElemT>(myPe, i, entry));
   }
 }
 
@@ -206,14 +214,14 @@ __global__ void FillA2AKernel(ElemT* send, size_t chunkElems, int npes, int myPe
 // a round-trip through ElemT after each op (matches packed per-op rounding).
 template <class ElemT>
 __global__ void VerifyReduceKernel(const ElemT* output, size_t count, size_t globalOffset,
-                                   int npes, ReduceOpKind op, uint32_t* errorCount) {
+                                   int npes, ReduceOpKind op, uint32_t* errorCount, int entry) {
   
   for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
        i += (size_t)gridDim.x * blockDim.x) {
     const size_t globalIdx = globalOffset + i;
-    float acc = PatternValue<ElemT>(0, globalIdx);  // PE 0 seed
+    float acc = PatternValue<ElemT>(0, globalIdx, entry);  // PE 0 seed
     for (int p = 1; p < npes; p++) {
-      float term = PatternValue<ElemT>(p, globalIdx);
+      float term = PatternValue<ElemT>(p, globalIdx, entry);
       auto err = detail::DispatchReduceOp<float>(op, [&acc, term](auto reduceOp) {
         acc = reduceOp(acc, term);
         return hipSuccess;
@@ -318,10 +326,10 @@ __global__ void VerifyRaggedKernel(const ElemT* output, const int64_t* expect, s
 // facade Run* methods already dispatch dtype/op internally).
 // ---------------------------------------------------------------------------
 static void LaunchFillCommon(DataType dt, void* buf, size_t n, int myPe, int blocks, int threads,
-                             hipStream_t s) {
+                             hipStream_t s, int entry = -1) {
   (void)detail::DispatchReduceType(dt, [&](auto tag) {
     using ElemT = decltype(tag);
-    FillCommonKernel<ElemT><<<blocks, threads, 0, s>>>(static_cast<ElemT*>(buf), n, myPe);
+    FillCommonKernel<ElemT><<<blocks, threads, 0, s>>>(static_cast<ElemT*>(buf), n, myPe, entry);
     return hipSuccess;
   });
 }
@@ -338,11 +346,11 @@ static void LaunchFillA2A(DataType dt, void* send, size_t chunkElems, int npes, 
 
 static void LaunchVerifyReduce(DataType dt, const void* output, size_t count, size_t globalOffset,
                                int npes, ReduceOpKind op, uint32_t* errorCount, int blocks,
-                               int threads, hipStream_t s) {
+                               int threads, hipStream_t s, int entry = -1) {
   (void)detail::DispatchReduceType(dt, [&](auto tag) {
     using ElemT = decltype(tag);
     VerifyReduceKernel<ElemT><<<blocks, threads, 0, s>>>(static_cast<const ElemT*>(output), count,
-                                                         globalOffset, npes, op, errorCount);
+                                                         globalOffset, npes, op, errorCount, entry);
     return hipSuccess;
   });
 }
@@ -531,6 +539,13 @@ static int BenchAndVerify(const Config& cfg, ccoComm* comm, int myPe, hipStream_
 
 static size_t DtypeSize(DataType dt);  // defined below (CLI helpers)
 
+static size_t RsChunk(const Config& cfg, size_t npes, int entry) {
+  const size_t chunk = cfg.numElems / npes;
+  if (!cfg.mixedSizes) return chunk;
+  const size_t pack = std::max<size_t>(1, 4 / DtypeSize(cfg.dt));
+  return std::max<size_t>(1, (chunk / pack) >> (entry % RsBatch::Size)) * pack;
+}
+
 // ---------------------------------------------------------------------------
 // Per-collective body: allocate symmetric buffers, fill, benchmark + verify.
 // Type-agnostic: buffers are raw bytes (the facade Run* methods dispatch dtype/op
@@ -560,34 +575,38 @@ static int RunCollective(const Config& cfg, CollectivesFacade* facade, ccoComm* 
 
   switch (cfg.coll) {
     case Collective::kReduceScatter: {
-      const size_t chunk = size / npes, N = size;
       const int T = cfg.tuple;
       std::vector<void*> ins(T), outs(T);
+      std::vector<size_t> chunks(T);
+      double totalBytes = 0;
       for (int t = 0; t < T; t++) {
+        const size_t chunk = RsChunk(cfg, npes, t);
+        chunks[t] = chunk;
+        const size_t N = chunk * npes;
+        totalBytes += static_cast<double>(N) * elemSize;
         ins[t] = allocBytes(N);
         outs[t] = allocBytes(chunk);
         if (ins[t] == nullptr || outs[t] == nullptr) { XPUT("ERROR: Allocate failed"); return 1; }
         HIP_RUNTIME_CHECK(hipMemsetAsync(ins[t], 0, N * elemSize, stream));
         HIP_RUNTIME_CHECK(hipMemsetAsync(outs[t], 0, chunk * elemSize, stream));
-        LaunchFillCommon(dt, ins[t], N, myPe, blocksFor(N), kThreads, stream);
+        LaunchFillCommon(dt, ins[t], N, myPe, blocksFor(N), kThreads, stream, T > 1 ? t : -1);
       }
       HIP_RUNTIME_CHECK(hipStreamSynchronize(stream));
       ccoBarrierAll(comm);
       const bool async = cfg.async;
       return BenchAndVerify(
-          cfg, comm, myPe, stream, static_cast<double>(N) * elemSize * T,
-          detail::ReduceOpName(cfg.op),
+          cfg, comm, myPe, stream, totalBytes, detail::ReduceOpName(cfg.op),
           [&] {
             toggle();
             if (T == 1) {
-              const hipError_t err =
-                  facade->RunReduceScatter(ins[0], outs[0], chunk, cfg.dt, cfg.op, stream, async);
+              const hipError_t err = facade->RunReduceScatter(
+                  ins[0], outs[0], chunks[0], cfg.dt, cfg.op, stream, async);
               return err != hipSuccess || !async ? err : facade->AsyncDone(stream);
             }
             (void)facade->GroupStart();
             for (int t = 0; t < T; t++) {
-              const hipError_t err = facade->RunReduceScatter(ins[t], outs[t], chunk, cfg.dt,
-                                                              cfg.op, stream, async);
+              const hipError_t err = facade->RunReduceScatter(
+                  ins[t], outs[t], chunks[t], cfg.dt, cfg.op, stream, async);
               if (err != hipSuccess) {
                 (void)facade->GroupEnd(/*discard=*/true);
                 return err;
@@ -598,8 +617,9 @@ static int RunCollective(const Config& cfg, CollectivesFacade* facade, ccoComm* 
           },
           [&](uint32_t* e) {
             for (int t = 0; t < T; t++) {
+              const size_t chunk = chunks[t];
               LaunchVerifyReduce(dt, outs[t], chunk, static_cast<size_t>(myPe) * chunk, npes,
-                                 cfg.op, e, blocksFor(chunk), kThreads, stream);
+                                 cfg.op, e, blocksFor(chunk), kThreads, stream, T > 1 ? t : -1);
             }
           });
     }
@@ -964,7 +984,7 @@ static void Usage(const char* prog) {
        "[--dtype f32|bf16|f16|s32|s64|u8] [--op sum|prod|min|max] "
        "[--mode push|pull|auto|alt (alt: flip push/pull every call)] "
        "[--logS <n>, -1 = auto] [--warmup <n>] [--iters <n>] [--sub base:n [--mix]] "
-       "[--tuple <n>] [--async] [--staging <bytes>] "
+       "[--tuple <n>] [--mixed-sizes] [--async] [--staging <bytes>] "
        "[--row <elems>] [--updates <n>] [--zero-frac <f>] [--seed <n>] [--uniform]\n"
        "  coll: reduce_scatter|all_reduce|all_gather|all_to_all|collective_permute|"
        "ragged_all_to_all (rs|ar|ag|a2a|cp|ra2a)",
@@ -991,9 +1011,20 @@ static std::pair<size_t, size_t> CollectiveBytes(const Config& cfg, size_t npes)
 
   size_t bufBytes = 0;
   switch (cfg.coll) {
-    case Collective::kReduceScatter:
-      bufBytes = cfg.tuple * (N + chunkBytes + 2 * CollectivesFacade::kDefAlign);
-      break;
+    case Collective::kReduceScatter: {
+      // A batch always pushes, even when singleton calls would pull. Staging
+      // is reused after each full batch flush.
+      const bool push = cfg.tuple > 1 || cfg.async || cfg.mode != RsMode::kPull;
+      size_t staging = 0;
+      for (int t = 0; t < cfg.tuple; ++t) {
+        const size_t shard = RsChunk(cfg, npes, t) * elemSize;
+        bufBytes += (npes + 1) * shard + 2 * CollectivesFacade::kDefAlign;
+        if (push && t < RsBatch::Size) {
+          staging += AlignUp((npes - 1) * shard, CollectivesFacade::kDefAlign);
+        }
+      }
+      return {bufBytes, staging};
+    }
     case Collective::kAllGather:
       bufBytes = cfg.tuple * (chunkBytes + N + 2 * CollectivesFacade::kDefAlign);
       break;
@@ -1008,30 +1039,10 @@ static std::pair<size_t, size_t> CollectiveBytes(const Config& cfg, size_t npes)
       break;
   }
 
-  // Only the reduce paths in PUSH mode stage through peer-writable scratch
-  // (pull reads the peers directly). The others still get a token region:
-  // Create reads 0 as "use heapBytes / 4", so asking for nothing would silently
-  // burn a quarter of the heap.
-  const bool isReduce =
-      (cfg.coll == Collective::kReduceScatter || cfg.coll == Collective::kAllReduce) &&
-      cfg.mode != RsMode::kPull;
-  // Match the facade's rounded per-shard scatter size so a non-divisible/odd
-  // count never trips the "staging too small" check. The compute pack is 4B
-  // (bf16/f16/f32/s32) or 8B (s64); reduce-scatter rounds each shard up to a
-  // whole pack, all-reduce rounds its uniform shard stride up to 16B.
-  const size_t packBytes = std::max<size_t>(4, elemSize);
-  size_t shardStage = 0;
-  if (isReduce) {
-    shardStage = (cfg.coll == Collective::kAllReduce)
-                     ? (((N + npes - 1) / npes + 15) & ~size_t(15))
-                     : (((chunkBytes + packBytes - 1) / packBytes) * packBytes);
-  }
-  // A reduce-scatter batch gives every entry its own kDefAlign-aligned region.
-  const size_t staging =
-      !isReduce ? 0
-      : cfg.coll == Collective::kReduceScatter
-          ? cfg.tuple * AlignUp((npes - 1) * shardStage, CollectivesFacade::kDefAlign)
-          : (npes - 1) * shardStage;
+  // Of the remaining collectives only push all-reduce uses staging.
+  const size_t staging = cfg.coll == Collective::kAllReduce && cfg.mode != RsMode::kPull
+                             ? (npes - 1) * AlignUp((N + npes - 1) / npes, 16)
+                             : 0;
   return {bufBytes, staging};
 }
 
@@ -1093,6 +1104,8 @@ int main(int argc, char* argv[]) {
       cfg.mix = true;
     } else if (!std::strcmp(argv[i], "--tuple")) {
       cfg.tuple = std::atoi(need("--tuple"));
+    } else if (!std::strcmp(argv[i], "--mixed-sizes")) {
+      cfg.mixedSizes = true;
     } else if (!std::strcmp(argv[i], "--async")) {
       cfg.async = true;
     } else if (!std::strcmp(argv[i], "--staging")) {
@@ -1143,6 +1156,10 @@ int main(int argc, char* argv[]) {
   }
   if (cfg.async && cfg.coll != Collective::kReduceScatter) {
     XPUT("ERROR: --async is only supported for reduce_scatter");
+    return 1;
+  }
+  if (cfg.mixedSizes && (cfg.coll != Collective::kReduceScatter || cfg.tuple < 2)) {
+    XPUT("ERROR: --mixed-sizes needs reduce_scatter with --tuple >= 2");
     return 1;
   }
   if (cfg.mix && cfg.subN == cfg.npes) {
