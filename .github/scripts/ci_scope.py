@@ -161,7 +161,7 @@ AREAS = [
     (
         "fused",
         {"fused"},
-        rf"^python/mori/ops/{FUSED_OPS}/|^tests/python/cco/(test_)?({FUSED_OPS}|flydsl_ar)"
+        rf"^python/mori/ops/{FUSED_OPS}/|^tests/python/cco/(test_)?({FUSED_OPS}|flydsl_ar|triton_fused)"
         r"|^tests/python/cco/bench_runs\.py$|^benchmark/cco/flydsl/|^python/mori/ir/flydsl/",
     ),
     (
