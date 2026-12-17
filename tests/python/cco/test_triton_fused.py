@@ -279,11 +279,74 @@ AG_GEMM_ENVS = {
     "cached-window": {"CCO_UNCACHED_WINDOW": "0"},
 }
 
+#: amdgpu module parameters the host line shows.
+_AMDGPU_PARAMS = ("mtype_local", "noretry", "sched_policy", "cwsr_enable", "mes")
+
+
+def _host_line():
+    """One line about the host, to tell CI runners apart: the kernel, the amdgpu
+    module and some of its parameters, whether the CPU runs under a hypervisor
+    and the DMI vendor and product, and the first GPU's device id, XCCs,
+    firmware, partition modes and SR-IOV state (a VF has no ``sriov_*`` files).
+    A value that cannot be read is "?"."""
+
+    def read(path):
+        try:
+            return Path(path).read_text().strip()
+        except OSError:
+            return "?"
+
+    try:
+        sysfs = Path("/sys")
+        params = " ".join(
+            f"{p}={read(sysfs / 'module/amdgpu/parameters' / p)}"
+            for p in _AMDGPU_PARAMS
+        )
+        flags = next(
+            (
+                line
+                for line in read("/proc/cpuinfo").splitlines()
+                if line.startswith("flags")
+            ),
+            "",
+        )
+        dmi = sysfs / "class/dmi/id"
+        parts = [
+            f"kernel {os.uname().release}",
+            f"amdgpu {read(sysfs / 'module/amdgpu/version')} "
+            f"{read(sysfs / 'module/amdgpu/srcversion')} ({params})",
+            f"hypervisor flag {'yes' if 'hypervisor' in flags.split() else 'no'}",
+            f"DMI {read(dmi / 'sys_vendor')} / {read(dmi / 'product_name')}",
+        ]
+        nodes = (sysfs / "class/kfd/kfd/topology/nodes").glob("*")
+        for node in sorted(nodes, key=lambda p: int(p.name)):
+            props = dict(
+                line.split(maxsplit=1)
+                for line in read(node / "properties").splitlines()
+                if " " in line
+            )
+            if props.get("simd_count", "0") == "0":
+                continue
+            dev = sysfs / f"class/drm/renderD{props.get('drm_render_minor')}/device"
+            parts.append(
+                f"GPU {int(props.get('device_id', 0)):#06x} "
+                f"gfx {props.get('gfx_target_version')} xcc {props.get('num_xcc')} "
+                f"fw mec {props.get('fw_version')} sdma {props.get('sdma_fw_version')} "
+                f"{read(dev / 'current_compute_partition')}/"
+                f"{read(dev / 'current_memory_partition')} "
+                f"sriov_numvfs {read(dev / 'sriov_numvfs')} of "
+                f"{read(dev / 'sriov_totalvfs')}"
+            )
+            break
+        return "; ".join(parts)
+    except Exception as e:  # noqa: BLE001 - the line is a diagnostic only
+        return f"unavailable ({type(e).__name__}: {e})"
+
 
 @pytest.mark.parametrize(
     "extra_env", list(AG_GEMM_ENVS.values()), ids=list(AG_GEMM_ENVS)
 )
-def test_ag_gemm_lands_gemm_onlys_bytes_and_needs_its_gate(extra_env):
+def test_ag_gemm_lands_gemm_onlys_bytes_and_needs_its_gate(extra_env, capsys):
     """Split and fused validate, the fused GEMM on the hook's walk (two bands) and
     on its own order (one), with gemm-only's output for both operand sets. Their
     calls back to back, a different rank held before each, validate and land
@@ -291,6 +354,10 @@ def test_ag_gemm_lands_gemm_onlys_bytes_and_needs_its_gate(extra_env):
     rows before they arrive. It runs in its own order because the hook's walk
     puts this rank's own rows first, which gives the peers' rows time to land,
     and back to back, so a held rank's rows are certain to be late."""
+    if not extra_env:
+        # Shown passing or not: the case fails on one CI runner, not the other.
+        with capsys.disabled():
+            print(f"\nhost: {_host_line()}")
     runs = {
         "gemm-only": "--mode gemm-only",
         "split": "--mode split-sdma --back-to-back 8",
