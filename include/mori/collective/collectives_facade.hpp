@@ -346,7 +346,7 @@ class CollectivesFacade {
   }
   // logS < 0 selects the slice count automatically per call.
   bool SetPushLogSlices(int logS) {
-    if (logS >= 0 && (1 << logS) > kPushMaxSlices) {
+    if (logS > __builtin_ctz(kPushMaxSlices)) {
       FACADE_PRINTF("logS out of range!");
       return false;
     }
@@ -369,10 +369,11 @@ class CollectivesFacade {
   // RsBatch::Size (all with the same stream and isAsync, else
   // hipErrorInvalidValue; a call with another dt or op, or one that finds the
   // batch full, flushes it synchronously and starts the next one). A batch of
-  // one runs as above; two or more always push, in one batched launch whose
-  // entries need (npes-1)*shardBytes of staging each: if they do not all fit in
-  // maxStagingBytes the batch fails with hipErrorInvalidConfiguration (it is
-  // never split).
+  // one runs as above; two or more always push. Each nonempty entry uses
+  // standalone RS slice selection and (npes-1)*shardBytes of staging at a
+  // kDefAlign-aligned offset. If any shard exceeds the per-slice copy limit at
+  // kPushMaxSlices or the batch doesn't fit in maxStagingBytes, the flush
+  // returns hipErrorInvalidConfiguration without launching or splitting it.
   hipError_t RunReduceScatter(const void* input, void* output, size_t count,
                               DataType dt, ReduceOpKind op, hipStream_t stream,
                               bool isAsync = false);
@@ -668,11 +669,11 @@ class CollectivesFacade {
     hipStream_t stream = nullptr;
     bool isAsync = false;
   };
-  hipError_t launchReduceScatterBatch(const RsGroup& g, bool isAsync);
+  hipError_t launchReduceScatterBatch(RsGroup& g, bool isAsync);
   // One ungrouped reduce-scatter (RunReduceScatter outside a group).
   hipError_t runReduceScatter(const void* input, void* output, size_t count, DataType dt,
                               ReduceOpKind op, hipStream_t stream, bool isAsync);
-  // `batch` as in RsGroup; `phase` as in reduceScatterImpl.
+  // Prepared batch in compute packs; `phase` as in reduceScatterImpl.
   template <class T, class Op>
   hipError_t reduceScatterBatchImpl(const RsBatch& batch, hipStream_t stream, int phase);
 
@@ -708,7 +709,7 @@ private:
     // kReduceScatter and kReduceScatterBatch.
     DataType dt{};
     ReduceOpKind reduceOp{};
-    // kReduceScatterBatch only: the batch as in RsGroup.
+    // kReduceScatterBatch only: retain the start's exact slice and staging layout.
     RsBatch batch{};
   };
   PendingAsync pending_;

@@ -54,6 +54,7 @@
 #include "mori/collective/XLA/all_to_all_kernels.hpp"
 #include "mori/collective/XLA/collective_permute_kernels.hpp"
 #include "mori/collective/XLA/reduce_scatter_kernels.hpp"
+#include "mori/collective/XLA/reduce_scatter_plan.hpp"
 
 // ---------------------------------------------------------------------------
 // Real Run* definitions: the host pass and gfx942/gfx950/gfx1250 device compile
@@ -123,27 +124,7 @@ auto CollectivesFacade::resolveMode(size_t totalBytes, bool allReduce) const -> 
 int CollectivesFacade::resolveLogS(size_t chunkBytes, bool allReduce) const {
   if (logS_ >= 0) return logS_;
   if (allReduce) return kAutoAllReduceLogS;
-  int logS = 0;
-  while (logS < kAutoMaxLogS && (chunkBytes >> (logS + 1)) >= kAutoMinSliceBytes) logS++;
-  return logS;
-}
-
-// Largest slice StartSdmaScatter copies from a shard of `elems` elements at
-// logS: the last slice, which absorbs the remainder of the VecBytes-aligned split.
-static size_t MaxPushSliceBytes(size_t elems, int logS, size_t elemBytes) {
-  const size_t sliceBytes = ((elems >> logS) / (VecBytes / elemBytes)) * VecBytes;
-  return elems * elemBytes - ((size_t{1} << logS) - 1) * sliceBytes;
-}
-
-// Raises logS until every push scatter slice of shards up to `elems` long fits
-// one SDMA copy (kSdmaMaxCopyBytes); each slice is a single COPY_LINEAR.
-// Returns -1 if even kPushMaxSlices slices do not fit.
-static int FitPushLogS(int logS, size_t elems, size_t elemBytes) {
-  constexpr int kMaxLogS = __builtin_ctz(kPushMaxSlices);
-  while (logS < kMaxLogS && MaxPushSliceBytes(elems, logS, elemBytes) > kSdmaMaxCopyBytes) {
-    logS++;
-  }
-  return MaxPushSliceBytes(elems, logS, elemBytes) > kSdmaMaxCopyBytes ? -1 : logS;
+  return detail::AutoRsLogS(chunkBytes, kAutoMaxLogS, kAutoMinSliceBytes);
 }
 
 template <class T, class Op>
@@ -161,8 +142,11 @@ hipError_t CollectivesFacade::reduceScatterImpl(const void* input_v, void* outpu
                   count, kPack, sizeof(T));
     return hipErrorInvalidValue;
   }
-  const size_t chunkElems = count;
-  const size_t chunkBytes = chunkElems * sizeof(T);
+  if (count > SIZE_MAX / sizeof(T) / nPes_) {
+    FACADE_PRINTF("ReduceScatter: input byte count overflows size_t (shard count %zu)", count);
+    return hipErrorInvalidConfiguration;
+  }
+  const size_t chunkBytes = count * sizeof(T);
   // Async always pushes: only the push path splits into start and done.
   const RsMode mode =
       phase != kSync ? RsMode::kPush : resolveMode(chunkBytes * nPes_, /*allReduce=*/false);
@@ -170,18 +154,7 @@ hipError_t CollectivesFacade::reduceScatterImpl(const void* input_v, void* outpu
   // The reduce runs on a compute type derived from T (float reduces as float,
   // bf16 reduces as a packed pair). Data buffers stay physically T; counts
   // passed to the kernels are in packs (kPack = sizeof(ComputeT)/sizeof(T)).
-  // Round the per-shard pack count UP (ceil) so an odd bf16/f16 count keeps its
-  // final straddling pack instead of truncating it; for a pack-aligned count
-  // (the common case: caller guarantees count % kPack == 0) this is a no-op.
-  const size_t chunkElemsC = (chunkBytes + sizeof(ComputeT) - 1) / sizeof(ComputeT);
-  const size_t chunkBytesC = chunkElemsC * sizeof(ComputeT);
-
-  // Staging is only needed by the push path; pull reads peers directly (no
-  // staging). Size it by the rounded pack bytes the scatter actually copies.
-  if (mode != RsMode::kPull && (nPes_ - 1) * chunkBytesC > state_.stagingBytes) {
-    FACADE_PRINTF("ReduceScatter: staging too small; increase maxStagingBytes");
-    return hipErrorInvalidConfiguration;
-  }
+  const size_t chunkElemsC = count / kPack;
 
   constexpr int NumVecs = 8;
   constexpr int VecSize = VecBytes / sizeof(ComputeT);
@@ -191,21 +164,6 @@ hipError_t CollectivesFacade::reduceScatterImpl(const void* input_v, void* outpu
   int blocks = std::min(wantBlocks, std::max(1, state_.MP_count));
   // MORI_CCL_MAX_NBLOCKS tightens (never raises) the grid; it stays co-resident.
   if (state_.maxNBlocks > 0) blocks = std::min(blocks, state_.maxNBlocks);
-
-  int logS = resolveLogS(chunkBytes, /*allReduce=*/false);
-  const size_t maxSlicesByData = std::max<size_t>(1, chunkElemsC / VecSize);
-  while (logS > 0 && (1ULL << logS) > maxSlicesByData) logS--;
-  // Slicing only helps the SYNC path, where it overlaps SDMA-copy latency with
-  // the reduction. 
-  //if (phase != kSync) logS = 0;
-  if (mode != RsMode::kPull) {
-    logS = FitPushLogS(logS, chunkElemsC, sizeof(ComputeT));
-    if (logS < 0) {
-      FACADE_PRINTF("ReduceScatter: shard of %zu bytes exceeds %d SDMA copies of %zu bytes",
-                    chunkBytesC, kPushMaxSlices, kSdmaMaxCopyBytes);
-      return hipErrorInvalidConfiguration;
-    }
-  }
 
   if (mode == RsMode::kPull) {
     // The kernel resolves peer pe's copy of `input` device-side by the same
@@ -219,7 +177,20 @@ hipError_t CollectivesFacade::reduceScatterImpl(const void* input_v, void* outpu
                                   state_.groupCtr, barrierCtr_);
       return hipGetLastError();
     });
-  } else if (phase == kAsyncStart) {
+  }
+
+  const int logS = detail::FitRsLogS(resolveLogS(chunkBytes, /*allReduce=*/false),
+                                     chunkElemsC, sizeof(ComputeT));
+  if (logS < 0) {
+    FACADE_PRINTF("ReduceScatter: shard of %zu bytes exceeds %d SDMA copies of %zu bytes",
+                  chunkBytes, kPushMaxSlices, kSdmaMaxCopyBytes);
+    return hipErrorInvalidConfiguration;
+  }
+  if ((nPes_ - 1) * chunkBytes > state_.stagingBytes) {
+    FACADE_PRINTF("ReduceScatter: staging too small; increase maxStagingBytes");
+    return hipErrorInvalidConfiguration;
+  }
+  if (phase == kAsyncStart) {
     // Start only: issue the SDMA scatter and exit; AsyncDone reduces.
     ReduceScatterPushStart<ComputeT><<<1, 64, 0, stream>>>(
         myPe_, nPes_, logS, chunkElemsC, devComm_, state_.heapWin,
@@ -240,37 +211,14 @@ hipError_t CollectivesFacade::reduceScatterImpl(const void* input_v, void* outpu
 }
 
 template <class T, class Op>
-hipError_t CollectivesFacade::reduceScatterBatchImpl(const RsBatch& calls, hipStream_t stream,
+hipError_t CollectivesFacade::reduceScatterBatchImpl(const RsBatch& batch, hipStream_t stream,
                                                      int phase) {
   using ComputeT = typename detail::ReduceComputeType<T>::type;
   constexpr int NumVecs = 8;
   constexpr int VecSize = VecBytes / sizeof(ComputeT);
   constexpr int kThreads = 256;
 
-  // Counts become ComputeT packs (rounded up, as in reduceScatterImpl), and
-  // entry e's npes-1 staging slots get their own kDefAlign-aligned region.
-  RsBatch batch = calls;
-  size_t stagingEnd = 0, maxElemsC = 0;
-  for (int e = 0; e < batch.n; e++) {
-    auto& en = batch.p[e];
-    en.elems = (en.elems * sizeof(T) + sizeof(ComputeT) - 1) / sizeof(ComputeT);
-    en.stagingOfs = (stagingEnd + kDefAlign - 1) & ~(kDefAlign - 1);
-    stagingEnd = en.stagingOfs + (nPes_ - 1) * en.elems * sizeof(ComputeT);
-    maxElemsC = std::max(maxElemsC, en.elems);
-  }
-  if (stagingEnd > state_.stagingBytes) {
-    FACADE_PRINTF("ReduceScatter: batch of %d needs %zu staging bytes but only %zu are "
-                  "available; increase maxStagingBytes (batches are never split)",
-                  batch.n, stagingEnd, state_.stagingBytes);
-    for (int e = 0; e < batch.n; e++) {
-      const size_t shardBytes = batch.p[e].elems * sizeof(ComputeT);
-      FACADE_PRINTF("  entry %d: shard %zu bytes, staging %zu bytes at offset %zu", e,
-                    shardBytes, (nPes_ - 1) * shardBytes, batch.p[e].stagingOfs);
-    }
-    return hipErrorInvalidConfiguration;
-  }
-
-  const size_t totalVecs = maxElemsC / (VecSize * NumVecs);
+  const size_t totalVecs = batch.maxElems / (VecSize * NumVecs);
   int wantBlocks = static_cast<int>(std::max<size_t>(1, (totalVecs + kThreads - 1) / kThreads));
   int blocks = std::min(wantBlocks, std::max(1, state_.MP_count));
   if (state_.maxNBlocks > 0) blocks = std::min(blocks, state_.maxNBlocks);
@@ -336,7 +284,7 @@ hipError_t CollectivesFacade::RunReduceScatter(const void* input, void* output, 
   // The batched kernel is per type and op, so another dt/op starts a new batch.
   if (g.batch.n == 0 || g.batch.n == RsBatch::Size || g.dt != dt || g.op != op) {
     err = deferAsync([this](bool a) {
-      const RsGroup batch = std::exchange(rsGroup_, RsGroup{});
+      RsGroup batch = std::exchange(rsGroup_, RsGroup{});
       return launchReduceScatterBatch(batch, a && batch.isAsync);
     });
     if (err != hipSuccess) return err;
@@ -345,11 +293,14 @@ hipError_t CollectivesFacade::RunReduceScatter(const void* input, void* output, 
     g.stream = stream;
     g.isAsync = isAsync;
   }
-  g.batch.p[g.batch.n++] = {.input = input, .output = output, .elems = count, .stagingOfs = 0};
+  auto& entry = g.batch.p[g.batch.n++];
+  entry.input = input;
+  entry.output = output;
+  entry.elems = count;
   return hipSuccess;
 }
 
-hipError_t CollectivesFacade::launchReduceScatterBatch(const RsGroup& g, bool isAsync) {
+hipError_t CollectivesFacade::launchReduceScatterBatch(RsGroup& g, bool isAsync) {
   if (g.batch.n == 1) {
     const auto& en = g.batch.p[0];
     return runReduceScatter(en.input, en.output, en.elems, g.dt, g.op, g.stream, isAsync);
@@ -357,6 +308,12 @@ hipError_t CollectivesFacade::launchReduceScatterBatch(const RsGroup& g, bool is
   const int phase = isAsync ? kAsyncStart : kSync;
   hipError_t err = detail::DispatchReduceType(g.dt, [&](auto typeTag) {
     using T = decltype(typeTag);
+    using ComputeT = typename detail::ReduceComputeType<T>::type;
+    if (!detail::PrepareRsBatch<T, ComputeT, kDefAlign>(
+            g.batch, nPes_, state_.stagingBytes,
+            [this](size_t bytes) { return resolveLogS(bytes, /*allReduce=*/false); })) {
+      return hipErrorInvalidConfiguration;
+    }
     return detail::DispatchReduceOp<T>(g.op, [&](auto reduceOp) {
       return this->reduceScatterBatchImpl<T, decltype(reduceOp)>(g.batch, g.stream, phase);
     });
@@ -476,8 +433,8 @@ hipError_t CollectivesFacade::allReduceImpl(const void* input_v, void* output_v,
   const size_t maxSlicesByData = std::max<size_t>(1, minShardC / VecSize);
   while (logS > 0 && (1ULL << logS) > maxSlicesByData) logS--;
   // Both shard lengths: the shorter last shard splits on its own slice length.
-  logS = FitPushLogS(logS, strideElemsC, sizeof(ComputeT));
-  if (logS >= 0) logS = FitPushLogS(logS, minShardC, sizeof(ComputeT));
+  logS = detail::FitPushLogS(logS, strideElemsC, sizeof(ComputeT));
+  if (logS >= 0) logS = detail::FitPushLogS(logS, minShardC, sizeof(ComputeT));
   if (logS < 0) {
     FACADE_PRINTF("AllReduce: shard of %zu bytes exceeds %d SDMA copies of %zu bytes",
                   chunkBytes, kPushMaxSlices, kSdmaMaxCopyBytes);
