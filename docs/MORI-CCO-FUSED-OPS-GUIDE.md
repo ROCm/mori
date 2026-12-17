@@ -20,6 +20,16 @@ transfer with the GEMM instead of running it before or after.
 transfer run back to back over the same window) as a baseline and a fallback.
 All measurements are on **MI355X (gfx950)**.
 
+For decode-sized M there is one more operator, built differently:
+`GemmAllReduceDecodeOp` (`mori.ops.gemm_ar_decode`). It runs aiter's MXFP8 GEMM,
+then one HIP kernel that all-reduces the BF16 result over IPC peer buffers and
+quantises it to MXFP8 1x32 for the next layer, in place of aiter's GEMM, custom
+all-reduce and `dynamic_mxfp8_quant`. It takes 4 ranks on gfx950, needs aiter at
+call time, and N a multiple of 128 and K of 32 (`shape_constraint()` says why a
+shape is refused). Its
+[README](https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ar_decode/README.md)
+has the design and the measurements.
+
 This page covers what the seven have in common and the headline numbers. Each
 operator has its own page in this section, with how to call it and its
 measurements; its README, next to its code, has the full design, every
