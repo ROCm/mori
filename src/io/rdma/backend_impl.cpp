@@ -415,7 +415,7 @@ std::optional<application::RdmaMemoryRegion> RdmaManager::GetLocalMemory(int dev
 application::RdmaMemoryRegion RdmaManager::RegisterLocalMemory(int devId, const MemoryDesc& desc) {
   std::unique_lock<std::shared_mutex> lock(mu);
   MemoryKey key{devId, desc.id};
-  // A concurrent CreateSession may have registered it since the caller's lookup.
+  // Once only: a second ibv_reg_mr would replace the first MR in mTable and leak it.
   if (auto it = mTable.find(key); it != mTable.end()) return it->second;
   application::RdmaDeviceContext* devCtx = GetOrCreateDeviceContext(devId);
   mTable[key] = devCtx->RegisterRdmaMemoryRegionAuto(reinterpret_cast<void*>(desc.data), desc.size);
@@ -1647,6 +1647,18 @@ void ControlPlaneServer::DeregisterMemory(const MemoryDesc& desc) {
   mems.erase(desc.id);
 }
 
+std::optional<application::RdmaMemoryRegion> ControlPlaneServer::LocalMemoryRegion(
+    int devId, MemoryUniqueId id) {
+  // Under mu: DeregisterMemory erases `mems` before it drops the MR, so an MR registered
+  // here is dropped with it.
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = mems.find(id);
+  if (it == mems.end()) return std::nullopt;
+  auto mr = rdma->GetLocalMemory(devId, id);
+  if (!mr.has_value()) mr = rdma->RegisterLocalMemory(devId, it->second);
+  return mr;
+}
+
 application::RdmaMemoryRegion ControlPlaneServer::AskRemoteMemoryRegion(EngineKey ekey, int rdevId,
                                                                         MemoryUniqueId id) {
   application::TCPEndpointHandle tcph;
@@ -1761,19 +1773,11 @@ void ControlPlaneServer::HandleControlPlaneProtocol(int fd) {
       break;
     }
     case MessageType::AskMemoryRegion: {
-      std::lock_guard<std::mutex> lock(mu);
       MessageAskMemoryRegion msg = p.ReadMessageAskMemoryRegion(hdr.len);
-      if (mems.find(msg.id) != mems.end()) {
-        MemoryDesc& desc = mems[msg.id];
-        auto localMr = rdma->GetLocalMemory(msg.devId, msg.id);
-        if (!localMr.has_value()) {
-          localMr = rdma->RegisterLocalMemory(msg.devId, desc);
-        }
-        p.WriteMessageAskMemoryRegion({msg.ekey, msg.devId, msg.id, *localMr});
-      } else {
-        // TODO: we should add status code for NOT_FOUND
-        p.WriteMessageAskMemoryRegion({msg.ekey, msg.devId, msg.id, {}});
-      }
+      // TODO: we should add status code for NOT_FOUND
+      auto localMr = LocalMemoryRegion(msg.devId, msg.id);
+      p.WriteMessageAskMemoryRegion(
+          {msg.ekey, msg.devId, msg.id, localMr.value_or(application::RdmaMemoryRegion{})});
       break;
     }
     default:
@@ -2305,9 +2309,9 @@ void RdmaBackend::BatchReadWrite(const MemoryDesc& localDest, const SizeVec& loc
 }
 
 BackendSession* RdmaBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remote) {
-  RdmaBackendSession* sess = new RdmaBackendSession();
+  auto sess = std::make_unique<RdmaBackendSession>();
   CreateSession(local, remote, *sess);
-  return sess;
+  return sess.release();
 }
 
 namespace {
@@ -2450,9 +2454,10 @@ void RdmaBackend::CreateSession(const MemoryDesc& local, const MemoryDesc& remot
 
   for (const auto& ep : epSet) {
     if (localMrByDev.find(ep.ldevId) == localMrByDev.end()) {
-      auto localMr = rdma->GetLocalMemory(ep.ldevId, local.id);
+      auto localMr = server->LocalMemoryRegion(ep.ldevId, local.id);
       if (!localMr.has_value()) {
-        localMr = rdma->RegisterLocalMemory(ep.ldevId, local);
+        throw std::runtime_error("RdmaBackend::CreateSession: local memory " +
+                                 std::to_string(local.id) + " is not registered");
       }
       localMrByDev[ep.ldevId] = *localMr;
     }

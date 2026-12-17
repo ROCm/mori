@@ -214,9 +214,10 @@ class IOEngine {
   std::atomic<uint32_t> nextTransferUid{0};
   std::atomic<uint32_t> nextMemUid{0};
   std::unordered_map<BackendType, std::unique_ptr<Backend>> backends;
-  // Exclusive where `backends`, a kernel module or `desc` changes; shared by the other
-  // GIL-free engine calls. Transfers and the Pop* polls skip it: no backend may be created
-  // or removed while they run.
+  // Exclusive where `backends`, a kernel module or `desc` changes; shared by every other
+  // engine call, transfers and Pop* polls included. Session calls skip it: a session must
+  // not outlive its backend. Readers are preferred (glibc), so a steady stream of
+  // overlapping connection builds can hold off CreateBackend and the module loads.
   mutable std::shared_mutex backendsMu_;
   // The engines registered, to tell a key registered again for another process.
   std::mutex remoteEnginesMu_;

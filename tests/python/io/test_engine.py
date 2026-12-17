@@ -946,6 +946,60 @@ def test_fence_while_another_thread_waits():
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires 2 GPUs")
+def test_sessions_built_at_once_on_one_local_buffer():
+    """Threads build sessions from one local buffer to several peers at once, and each
+    writes. Once deregistered the buffer gets no session; registered again, it does."""
+    n = 4
+    config = IOEngineConfig(host="127.0.0.1", port=0)
+    rdma_config = RdmaBackendConfig(
+        qp_per_transfer=2, post_batch_size=-1, num_worker_threads=1
+    )
+    initiator = IOEngine(key="shared_local_initiator", config=config)
+    targets = [IOEngine(key=f"shared_local_target{i}", config=config) for i in range(n)]
+    with temporary_env("MORI_DISABLE_AUTO_XGMI", "1"):
+        for eng in [initiator, *targets]:
+            eng.create_backend(BackendType.RDMA, rdma_config)
+    for target in targets:
+        initiator.register_remote_engine(target.get_engine_desc())
+        target.register_remote_engine(initiator.get_engine_desc())
+    ndev = torch.cuda.device_count()
+    src = torch.randint(1, 256, (4096,), dtype=torch.uint8, device="cuda:0")
+    dsts = [torch.zeros_like(src, device=f"cuda:{(i + 1) % ndev}") for i in range(n)]
+    dst_mems = [t.register_torch_tensor(d) for t, d in zip(targets, dsts)]
+
+    def build_at_once_and_write(src_mem):
+        barrier = threading.Barrier(n)
+        sessions, errors = [None] * n, []
+
+        def build(i):
+            try:
+                barrier.wait()
+                sessions[i] = initiator.create_session(src_mem, dst_mems[i])
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=build, args=(i,)) for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, errors
+        for sess, dst in zip(sessions, dsts):
+            dst.zero_()
+            torch.cuda.synchronize(dst.device)
+            status = sess.write(0, 0, src.numel(), initiator.allocate_transfer_uid())
+            wait_status(status)
+            assert status.Succeeded(), status.Message()
+            assert torch.equal(src.cpu(), dst.cpu())
+
+    src_mem = initiator.register_torch_tensor(src)
+    build_at_once_and_write(src_mem)
+    initiator.deregister_memory(src_mem)
+    with pytest.raises(RuntimeError, match="not registered"):
+        initiator.create_session(src_mem, dst_mems[0])
+    build_at_once_and_write(initiator.register_torch_tensor(src))
+
+
 def test_deregister_remote_engine_tears_down_its_sessions():
     """A session to a deregistered engine is dead and fails at once; registering the
     engine again gives sessions on new QPs."""

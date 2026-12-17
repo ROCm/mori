@@ -780,6 +780,7 @@ void IOEngine::Read(const MemoryDesc& localDest, size_t localOffset, const Memor
   MORI_IO_FUNCTION_TIMER;
   std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
   internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine read");
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   Backend* backend = nullptr;
   SELECT_BACKEND_AND_RETURN_IF_NONE(localDest, remoteSrc, status, backend);
   backend->Read(localDest, localOffset, remoteSrc, remoteOffset, size, status, id);
@@ -795,6 +796,7 @@ void IOEngine::Write(const MemoryDesc& localSrc, size_t localOffset, const Memor
   MORI_IO_FUNCTION_TIMER;
   std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
   internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine write");
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   Backend* backend = nullptr;
   SELECT_BACKEND_AND_RETURN_IF_NONE(localSrc, remoteDest, status, backend);
   backend->Write(localSrc, localOffset, remoteDest, remoteOffset, size, status, id);
@@ -817,6 +819,7 @@ void IOEngine::BatchRead(const MemDescVec& localDest, const BatchSizeVec& localO
   assert(batchSize == status.size());
   assert(batchSize == ids.size());
 
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
     internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine batch read");
@@ -846,6 +849,7 @@ void IOEngine::BatchWrite(const MemDescVec& localSrc, const BatchSizeVec& localO
   assert(batchSize == status.size());
   assert(batchSize == ids.size());
 
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (size_t i = 0; i < batchSize; i++) {
     std::shared_ptr<internal::IoCallDiagnostics> diagnostics;
     internal::ScopedIoCallDiagnosticsCapture capture(&diagnostics, "Engine batch write");
@@ -900,7 +904,7 @@ void IOEngine::LoadFabricCopyModule(const std::string& hsacoPath) {
 
 bool IOEngine::PopInboundTransferStatus(EngineKey remote, TransferUniqueId id,
                                         TransferStatus* status) {
-  // status->SetCode(StatusCode::SUCCESS);
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     bool popped = it.second->PopInboundTransferStatus(remote, id, status);
     if (popped) return true;
@@ -910,6 +914,7 @@ bool IOEngine::PopInboundTransferStatus(EngineKey remote, TransferUniqueId id,
 
 bool IOEngine::PopPeerFailure(PeerFailureEvent* out) {
   if (out == nullptr) return false;
+  std::shared_lock<std::shared_mutex> backendsGuard(backendsMu_);
   for (auto& it : backends) {
     if (it.second->PopPeerFailure(out)) return true;
   }

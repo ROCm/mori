@@ -651,14 +651,21 @@ WAITING_CALLS = {
     "register_remote_engine": lambda a, c: a.register_remote_engine(c["peer"]),
     "fence_remote_engine": lambda a, c: a.fence_remote_engine(c["peer"].key),
     "load_module": lambda a, c: a._engine.LoadScatterGatherModule("/nonexistent"),
+    # These read the backends, so they must not run while one is destroyed.
+    "write": lambda a, c: a.write(c["local"], 0, c["remote"], 0, MiB, 0),
+    "pop_peer_failure": lambda a, c: a.pop_peer_failure(),
+    "pop_inbound_transfer_status": lambda a, c: a.pop_inbound_transfer_status(
+        c["peer"].key, 0
+    ),
 }
 
 
-@pytest.mark.parametrize("call", list(WAITING_CALLS))
-def test_calls_waiting_on_a_backend_change_let_other_threads_run(call):
+HANG_UP_AFTER_S = 0.2
+
+
+def _call_during_backend_removal(call):
     # A peer stalled mid-frame holds a's control-plane thread, and with it the removal of
-    # a's RDMA backend that joins that thread, until a Python thread hangs up. `call` waits
-    # for the removal, so it returns early only if it lets that thread run.
+    # a's RDMA backend that joins that thread, until a Python thread hangs up.
     a, b = make_engine("gil_a"), make_engine("gil_b")
     peer = b.get_engine_desc()
     a.register_remote_engine(peer)
@@ -666,30 +673,48 @@ def test_calls_waiting_on_a_backend_change_let_other_threads_run(call):
     stalled = socket.create_connection(("127.0.0.1", a.get_engine_desc().port))
     stalled.sendall(struct.pack("!BI", SIM_ASK_MEMORY, 16))
     time.sleep(0.2)
-    removed = []
-    remover = threading.Thread(
-        target=lambda: (
-            a.remove_backend(BackendType.RDMA),
-            removed.append(time.perf_counter()),
-        )
-    )
-    t_remove = time.perf_counter()
-    remover.start()
-    time.sleep(0.1)
-    hung_up = []
+    removed, errors, hung_up = [], [], []
+
+    def remove():
+        try:
+            a.remove_backend(BackendType.RDMA)
+            removed.append(time.perf_counter())
+        except Exception as e:
+            errors.append(e)
 
     def hang_up():
-        time.sleep(0.2)
+        time.sleep(HANG_UP_AFTER_S)
         hung_up.append(time.perf_counter())
         stalled.close()
 
-    threading.Thread(target=hang_up, daemon=True).start()
+    remover = threading.Thread(target=remove)
+    t_remove = time.perf_counter()
+    remover.start()
+    time.sleep(0.1)
+    hanger = threading.Thread(target=hang_up, daemon=True)
+    hanger.start()
     t0 = time.perf_counter()
     WAITING_CALLS[call](a, ctx)
     done = time.perf_counter()
     remover.join()
-    assert hung_up and hung_up[0] < done, "no other thread ran while the call waited"
-    assert removed[0] - t_remove < CP_TIMEOUT_S / 2, "remove_backend held the GIL"
+    hanger.join()
+    if errors:
+        raise errors[0]
+    return t0, done, hung_up[0], removed[0] - t_remove
+
+
+@pytest.mark.parametrize("call", list(WAITING_CALLS))
+def test_calls_waiting_on_a_backend_change_let_other_threads_run(call):
+    # `call` waits for the removal, so it returns early only if it lets the hang-up run.
+    for _ in range(3):
+        t0, done, hung_up, remove_s = _call_during_backend_removal(call)
+        # Back well before the hang-up was due: the removal had not started, nothing waited.
+        if done - t0 >= HANG_UP_AFTER_S / 2:
+            break
+    else:
+        pytest.fail(f"{call} never waited for the backend removal")
+    assert hung_up < done, "no other thread ran while the call waited"
+    assert remove_s < CP_TIMEOUT_S / 2, "remove_backend held the GIL"
     assert done - t0 < CP_TIMEOUT_S / 2
 
 

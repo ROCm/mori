@@ -382,6 +382,9 @@ class ControlPlaneServer {
   // MemoryRegion management
   void RegisterMemory(MemoryDesc&);
   void DeregisterMemory(const MemoryDesc&);
+  // The MR of registered local memory on devId, registered on first use; nullopt once the
+  // memory is deregistered.
+  std::optional<application::RdmaMemoryRegion> LocalMemoryRegion(int devId, MemoryUniqueId);
   application::RdmaMemoryRegion AskRemoteMemoryRegion(EngineKey, int rdevId, MemoryUniqueId);
 
   // Server management
