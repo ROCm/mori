@@ -72,13 +72,11 @@ class ScopeExit {
 
 }  // namespace
 
-SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config,
-                 SSDAccessMode access_mode)
+SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config)
     : TierBackend(StorageTier::LOCAL_SSD),
       dir_(dir),
       capacity_(capacity),
       ssd_config_(ssd_config),
-      access_mode_(access_mode),
       io_driver_(CreateStorageIoDriver(ssd_config.io.backend,
                                        static_cast<uint32_t>(ssd_config.io.queue_depth))),
       index_(capacity) {
@@ -137,19 +135,17 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
   std::vector<segment::Meta> doomed;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    RefreshFromDiskLocked(true);
+    ScanDiskLocked();
     DropUnparsedTailsLocked();
-    if (!IsReadOnlyShared() && index_.Segments().empty()) {
+    if (index_.Segments().empty()) {
       OpenOrCreateSegmentLocked(0);
     }
     // A segment the scan found no live record in -- every record superseded by
     // a later one, or dropped as an unreadable tail -- is dead weight.
-    if (!IsReadOnlyShared()) {
-      std::vector<uint64_t> ids;
-      ids.reserve(index_.Segments().size());
-      for (const auto& kv : index_.Segments()) ids.push_back(kv.first);
-      for (uint64_t id : ids) CollectReclaimableLocked(id, &doomed);
-    }
+    std::vector<uint64_t> ids;
+    ids.reserve(index_.Segments().size());
+    for (const auto& kv : index_.Segments()) ids.push_back(kv.first);
+    for (uint64_t id : ids) CollectReclaimableLocked(id, &doomed);
   }
   DisposeSegments(&doomed);
 }
@@ -187,10 +183,6 @@ bool SSDTier::ProbeDirectIo() const {
 }
 
 void SSDTier::DropUnparsedTailsLocked() {
-  // A follower must never rewrite the shared log; the owner does this once at
-  // startup, before any write can land.
-  if (IsReadOnlyShared()) return;
-
   for (auto& kv : index_.MutableSegments()) {
     auto& seg = kv.second;
     if (seg.fd < 0) continue;
@@ -253,7 +245,7 @@ bool SSDTier::OpenOrCreateSegmentLocked(uint64_t segment_id) {
   seg.id = segment_id;
   seg.path = dir_ + "/" + segment::BuildFileName(segment_id);
 
-  int flags = (IsReadOnlyShared() ? O_RDONLY : (O_RDWR | O_CREAT)) | SegmentOpenFlags();
+  int flags = O_RDWR | O_CREAT | SegmentOpenFlags();
   seg.fd = open(seg.path.c_str(), flags, 0644);
   if (seg.fd < 0) {
     // Every write that needed this segment now fails, and the caller sees only
@@ -277,11 +269,8 @@ bool SSDTier::OpenOrCreateSegmentLocked(uint64_t segment_id) {
 
   seg.write_offset = static_cast<uint64_t>(st.st_size);
   index_.InsertSegment(seg);
-  index_.MarkKnownSegment(segment_id);
   index_.AdvanceNextSegmentId(segment_id + 1);
-  if (!IsReadOnlyShared()) {
-    index_.set_active_segment_id(std::max(index_.active_segment_id(), segment_id));
-  }
+  index_.set_active_segment_id(std::max(index_.active_segment_id(), segment_id));
   return true;
 }
 
@@ -332,7 +321,7 @@ bool SSDTier::HasRoomForNewSegment() const {
 }
 
 void SSDTier::CollectReclaimableLocked(uint64_t segment_id, std::vector<segment::Meta>* doomed) {
-  if (IsReadOnlyShared() || doomed == nullptr) return;
+  if (doomed == nullptr) return;
   if (segment_id == index_.active_segment_id()) {
     // Still being appended to, so it cannot go -- unless everything written to
     // it is already gone, in which case roll past it and let it go.
@@ -421,31 +410,14 @@ void SSDTier::SetRetiredFileHook(std::function<void(int fd)> on_close,
   retired_grace_ = grace.count() > 0 ? grace : std::chrono::milliseconds{0};
 }
 
-bool SSDTier::RefreshFromDiskLocked(bool force_full_rescan) {
-  if (force_full_rescan) {
-    for (auto& kv : index_.MutableSegments()) {
-      if (kv.second.fd >= 0) {
-        close(kv.second.fd);
-        kv.second.fd = -1;
-      }
-    }
-    index_.ResetAll();
-  }
-
+bool SSDTier::ScanDiskLocked() {
   std::string error_message;
-  bool ok = scanner_.RefreshFromDisk(dir_, *io_driver_, index_, IsReadOnlyShared(),
-                                     force_full_rescan, &error_message, SegmentOpenFlags());
+  bool ok = scanner_.ScanDisk(dir_, *io_driver_, index_, &error_message, SegmentOpenFlags());
   index_.RecomputeDiskBytes();  // the scanner sets segment cursors directly
   return ok;
 }
 
-bool SSDTier::RefreshFollowerLocked() const {
-  return const_cast<SSDTier*>(this)->RefreshFromDiskLocked(false);
-}
-
 bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
-  if (IsReadOnlyShared()) return false;
-
   const size_t record_size = static_cast<size_t>(segment::RecordBytes(key.size(), size));
   segment::PreparedRecord pr;
 
@@ -504,7 +476,7 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
                                       const std::vector<const void*>& data_ptrs,
                                       const std::vector<size_t>& sizes) {
   std::vector<bool> results(keys.size(), false);
-  if (keys.empty() || IsReadOnlyShared()) return results;
+  if (keys.empty()) return results;
 
   // Padded size: what the batch will actually occupy on disk, and therefore what
   // the segment-roll check has to be made against.
@@ -670,10 +642,6 @@ bool SSDTier::ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto* meta = index_.FindKey(key);
-    if (!meta && IsReadOnlyShared()) {
-      RefreshFromDiskLocked(false);
-      meta = index_.FindMutableKey(key);
-    }
     if (!meta) return false;
     if (size != meta->size) return false;
     auto* seg = GetSegmentLocked(meta->segment_id);
@@ -729,20 +697,6 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
     std::lock_guard<std::mutex> lock(mu_);
     const auto t_locked = ssdperf::Now();
     lock_ms = ssdperf::MsBetween(t_begin, t_locked);
-
-    // Follower: do a single refresh if any key is missing.
-    if (IsReadOnlyShared()) {
-      bool any_missing = false;
-      for (size_t i = 0; i < keys.size(); ++i) {
-        if (!index_.FindKey(keys[i])) {
-          any_missing = true;
-          break;
-        }
-      }
-      if (any_missing) {
-        RefreshFromDiskLocked(false);
-      }
-    }
 
     for (size_t i = 0; i < keys.size(); ++i) {
       auto* meta = index_.FindKey(keys[i]);
@@ -943,16 +897,6 @@ std::vector<bool> SSDTier::ReadBatchRangesIntoPtr(
     std::lock_guard<std::mutex> lock(mu_);
     const auto t_locked = ssdperf::Now();
     lock_ms = ssdperf::MsBetween(t_begin, t_locked);
-
-    // Follower: one refresh covers the whole batch, same as ReadBatchIntoPtr.
-    if (IsReadOnlyShared()) {
-      for (size_t i = 0; i < n; ++i) {
-        if (!sizes[i].empty() && !index_.FindKey(keys[i])) {
-          RefreshFromDiskLocked(false);
-          break;
-        }
-      }
-    }
 
     for (size_t i = 0; i < n; ++i) {
       if (sizes[i].empty()) continue;  // asked for nothing; stays false
@@ -1162,9 +1106,6 @@ std::vector<bool> SSDTier::ReadBatchRangesIntoPtr(
 
 bool SSDTier::Exists(const std::string& key) const {
   std::lock_guard<std::mutex> lock(mu_);
-  if (index_.HasKey(key)) return true;
-  if (!IsReadOnlyShared()) return false;
-  RefreshFollowerLocked();
   return index_.HasKey(key);
 }
 
@@ -1204,7 +1145,6 @@ TierSpaceStats SSDTier::SpaceStats() const {
 }
 
 std::vector<EvictionHint> SSDTier::EvictionOrder(size_t max_keys) {
-  if (IsReadOnlyShared()) return {};
   std::vector<std::pair<std::string, uint64_t>> picks;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1231,17 +1171,11 @@ void SSDTier::Clear() {
         close(kv.second.fd);
         kv.second.fd = -1;
       }
-      if (!IsReadOnlyShared()) {
-        std::remove(kv.second.path.c_str());
-      }
+      std::remove(kv.second.path.c_str());
     }
     index_.ResetAll();
     pending_records_.clear();
-    if (!IsReadOnlyShared()) {
-      OpenOrCreateSegmentLocked(0);
-    } else {
-      RefreshFromDiskLocked(true);
-    }
+    OpenOrCreateSegmentLocked(0);
   }
   // Callers quiesce I/O before a Clear and drop per-fd reader state themselves.
   SweepGraveyard(/*all=*/true, /*run_hook=*/false);
@@ -1257,10 +1191,6 @@ std::vector<char> SSDTier::Read(const std::string& key) {
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto* meta = index_.FindKey(key);
-    if (!meta && IsReadOnlyShared()) {
-      RefreshFromDiskLocked(false);
-      meta = index_.FindMutableKey(key);
-    }
     if (!meta) return {};
     auto* seg = GetSegmentLocked(meta->segment_id);
     if (!seg || seg->fd < 0) return {};
@@ -1290,7 +1220,7 @@ TierCapabilities SSDTier::Capabilities() const {
   caps.batch_write = true;
   caps.batch_read = true;
   caps.ranged_read = true;
-  caps.orders_eviction = !IsReadOnlyShared();
+  caps.orders_eviction = true;
   return caps;
 }
 
@@ -1310,10 +1240,6 @@ std::vector<std::string> SSDTier::GetLRUCandidates(size_t max_candidates) const 
 std::optional<RecordLocation> SSDTier::LocateRecord(const std::string& key) {
   std::lock_guard<std::mutex> lock(mu_);
   const auto* meta = index_.FindKey(key);
-  if (!meta && IsReadOnlyShared()) {
-    RefreshFromDiskLocked(false);
-    meta = index_.FindKey(key);
-  }
   if (!meta) return std::nullopt;
   const auto* seg = GetSegmentLocked(meta->segment_id);
   if (!seg || seg->fd < 0) return std::nullopt;
@@ -1362,7 +1288,7 @@ IoStatus SSDTier::WritePrepared(int fd, const segment::PreparedRecord& pr, bool 
 }
 
 std::optional<RecordReservation> SSDTier::ReserveRecord(const std::string& key, size_t size) {
-  if (IsReadOnlyShared() || size == 0) return std::nullopt;
+  if (size == 0) return std::nullopt;
   PendingRecord pending;
   writer_->BuildPrefix(key, size, &pending.prefix);
   std::vector<segment::Meta> doomed;

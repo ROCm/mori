@@ -41,6 +41,12 @@ target_include_directories(sdma_latency
                            PRIVATE ${CMAKE_SOURCE_DIR}/examples/utils)
 target_link_libraries(sdma_latency mori_application hip::host hip::device)
 
+# Experimental probe: device-posted copies on odd SDMA engines. Contains device
+# code, so it is compiled as HIP.
+add_executable(sdma_odd_engine sdma/sdma_odd_engine.cpp)
+set_source_files_properties(sdma/sdma_odd_engine.cpp PROPERTIES LANGUAGE HIP)
+target_link_libraries(sdma_odd_engine mori_application hip::host hip::device)
+
 # --- Dist RDMA examples ---
 add_executable(dist_write dist_rdma_ops/dist_write.cpp utils/args_parser.cpp)
 target_include_directories(dist_write
@@ -127,7 +133,7 @@ target_include_directories(intra_node_benchmark
 
 # --- CCO examples ---
 # The CCO LSA test variants (lsa_barrier / lsa_allreduce / lsa_memcheck) live in
-# tests/cpp/cco/test_cco_lsa_*.cpp (auto-discovery harness). The two C++ examples
+# tests/cpp/cco/test_cco_lsa_*.cpp (auto-discovery harness). The C++ examples
 # below are HIP, MPI-bootstrapped, and link mori_cco. LSA uses only cco.hpp; GDA
 # uses only cco_scale_out.hpp and needs the NIC define for provider dispatch.
 add_executable(cco_lsa_put cco/cpp/01_lsa_put.cpp)
@@ -143,10 +149,15 @@ if(MORI_DEVICE_NIC_DEFINE)
   target_compile_definitions(cco_gda_put PRIVATE ${MORI_DEVICE_NIC_DEFINE})
 endif()
 
+add_executable(cco_proxy_put cco/cpp/03_proxy_put.cpp)
+set_source_files_properties(cco/cpp/03_proxy_put.cpp PROPERTIES LANGUAGE HIP)
+target_include_directories(cco_proxy_put PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(cco_proxy_put mori_cco MPI::MPI_CXX hip::host hip::device)
+
 # Add an $ORIGIN-relative rpath (kept alongside the build-tree rpath) so the
 # binaries still find libmori_*.so after `pip install .` copies them to
 # site-packages/mori/examples/cco/ (the libs live at site-packages/mori/).
-set_target_properties(cco_lsa_put cco_gda_put
+set_target_properties(cco_lsa_put cco_gda_put cco_proxy_put
                       PROPERTIES BUILD_RPATH "$ORIGIN/../..;${ROCM_PATH}/lib")
 
 # --- Application examples ---

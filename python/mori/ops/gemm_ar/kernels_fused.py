@@ -38,17 +38,19 @@ was tried and rejected. This docstring covers only what a caller must know.
 
 ## Completion protocol
 
-One monotonic counter per (destination, chunk) in the window
-(``cfg.counter_off``). Every block, after its four ``store_c.store`` calls::
+One counter per (destination, chunk) in the window (``cfg.counter_off``).
+Every block, after its four ``store_c.store`` calls::
 
     s_waitcnt vmcnt(0) ; s_barrier       -- this block's C tile has retired
     thread 0: prev = atomic_add_acq_rel(counter[dest][chunk], 1)
-    if (prev + 1) % tiles_per_chunk == 0 -- I am the last tile of that chunk
+    if prev + 1 == tiles_per_chunk       -- I am the last tile of that chunk
+        counter[dest][chunk] -= tiles_per_chunk   -- back to zero
         sdma.put(dest, ...)              -- fire and forget, no quiet
 
-Counters are never reset, so the modulo test works on every launch and the
-kernel stays CUDA-graph-safe, exactly like the barrier flags in
-``kernels_lsa``.
+The last tile puts the counter back to zero, so every launch starts from zero
+and the kernel stays CUDA-graph-safe: a replay is a whole call in stream order.
+A count left to run on and tested modulo ``tiles_per_chunk`` elects the wrong
+tile once it wraps at 2^32.
 
 ## Relationship to the vendored pipeline
 
@@ -80,24 +82,21 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm_d
 from flydsl._mlir.dialects import scf
 from flydsl.expr import arith, const_expr, range_constexpr, rocdl
-from flydsl.expr import gpu as fgpu
 from flydsl.expr.typing import Int64
 from flydsl.expr.typing import Vector as Vec
 
 import mori.cco.device.flydsl as cco
 from mori.cco.device.flydsl import _bindings as raw_cco
+from mori.cco.device.fusion import COUNTER_ORDERS, Segment
 
 from ._compat import (
     CM_CACHED,
     CM_SC0_SC1,
-    atomic_add_u32,
-    atomic_store_u32,
     atomic_xchg_u32,
     buffer_store,
     buffer_load,
     create_buffer_resource_from_addr,
     i32_type,
-    signal_ptr,
     wave_uniform_i64,
 )
 from ._gemm_a8w8_8wave import (
@@ -950,6 +949,7 @@ def compile_fused_gemm_scatter(
     chunk_bands: int = 0,
     relaxed_rows: bool = False,
     scale_prefetch: bool | None = None,
+    pipe_groups: int = 0,
 ):
     """Compile the GEMM, with (``fuse=True``) or without the scatter epilogue.
 
@@ -1145,7 +1145,7 @@ def compile_fused_gemm_scatter(
     if N % BLOCK_N:
         raise ValueError(
             f"N={N} must be a multiple of BLOCK_N={BLOCK_N}: the tile count per "
-            "destination has to be a compile-time constant for the modulo test"
+            "destination has to be a compile-time constant for the completion test"
         )
     slice_rows = M // ws
     if rotated and not relaxed_rows and slice_rows % BLOCK_M:
@@ -1204,7 +1204,6 @@ def compile_fused_gemm_scatter(
             f"BLOCK_M={BLOCK_M} row-bands in each peer's slice"
         )
     m_tiles_per_chunk = chunk_bands or max(1, m_tiles_per_peer // chunks)
-    tiles_per_chunk = m_tiles_per_chunk * n_blocks_const
     chunk_bytes = m_tiles_per_chunk * BLOCK_M * N * cfg.scatter_elem_bytes
 
     _kname_tag = f"{'B' if blockscale else ''}{'S' if swap_ab else ''}{'P' if permlane else ''}{'T' if lane_transpose else ''}{'H' if hoist_scales else ''}{'R' if mxfp8_raw else ''}{'U' if peer_uncached else ''}{direct_fence[0]}{'W' if store_probe else ''}c{chunks}{'r' if rotated else 'l'}q{sdma_queues}{'' if n_stripe == 1 else f's{n_stripe}'}"
@@ -1212,7 +1211,6 @@ def compile_fused_gemm_scatter(
     lock_off = cfg.lock_off
     in_off = cfg.input_off
     my_recv_slot = cfg.recv_slot_off(rank) if cfg.recv_slots else 0
-    slice_bytes = cfg.scatter_slice_bytes
     compact_recv = getattr(cfg, "compact_recv", False)
     recv_base_off = cfg.recv_off
     recv_slot_stride = cfg._cap.scatter_slice_bytes
@@ -1221,6 +1219,39 @@ def compile_fused_gemm_scatter(
         raise ValueError("FP8 scatter requires non-compact fused SDMA")
     if fp8_scatter and BLOCK_N != cfg.scatter_scale_n:
         raise ValueError("scatter scale tile must match BLOCK_N")
+    # The fused SDMA path's protocol is the cco device bitcode's: the tile walk
+    # (cco_fusion_gemm_ar_tile_m / _n, for the rotated, unstriped order -- the tail
+    # is keyed by the tile, so the other walks are this file's own) and the
+    # epilogue tail (cco_fusion_gemm_ar_tile_done, relaxed rows included).
+    # The payload goes as segments: the chunk's C and, on the fp8 wire, its
+    # scales. Direct LSA moves the bytes with the GEMM's own stores -- another
+    # transport, not this protocol -- and keeps its own tail below.
+    hook_tail = fuse and not direct_lsa
+    hook_walk = hook_tail and rotated and not relaxed_rows and n_stripe == N // BLOCK_N
+    # The compact recv layout keeps no slot for the receiver itself: a
+    # destination below this rank takes the push one slot lower.
+    compact_skip = recv_slot_stride if compact_recv else 0
+    hook_seg0 = hook_seg1 = None
+    if hook_tail:
+        hook_seg0 = Segment(
+            src=cfg.input_off,
+            src_peer=cfg.scatter_slice_bytes,
+            dst=(
+                recv_base_off + rank * recv_slot_stride
+                if compact_recv
+                else cfg.recv_slot_off(rank) if cfg.recv_slots else 0
+            ),
+            chunk=chunk_bytes,
+            width=chunk_bytes,
+        )
+        if fp8_scatter:
+            hook_seg1 = Segment(
+                src=cfg.input_scale_off,
+                src_peer=cfg.scatter_scale_slice_bytes,
+                dst=cfg.recv_scale_slot_off(rank),
+                chunk=m_tiles_per_chunk * BLOCK_M * (N // BLOCK_N) * 4,
+                width=chunk_bytes * 4 // BLOCK_N,
+            )
 
     # The kernel body reads these as compile-time constants. They are bound to
     # scalars here, not read off ``cfg`` inside it, because FlyDSL keys its
@@ -1229,10 +1260,6 @@ def compile_fused_gemm_scatter(
     # share a cached kernel.
     output_off = cfg.output_off
     input_scale_off = cfg.input_scale_off
-    scatter_elem_bytes = cfg.scatter_elem_bytes
-    scatter_scale_slice_bytes = cfg.scatter_scale_slice_bytes
-    # Only the FP8 scatter has scale slots; the call raises without recv slots.
-    recv_scale_slot = cfg.recv_scale_slot_off(rank) if fp8_scatter else 0
     slice_bytes_rec = cfg.slice_bytes
     # Options off by default add to the name only when on, so the default
     # kernels keep the names profiles and traces filter on.
@@ -1242,6 +1269,37 @@ def compile_fused_gemm_scatter(
         _kname_tag += "R"
     if fp8_scatter:
         _kname_tag += "F"
+    # ``pipe_groups`` (``build_sdma_phases``' pipelined reduce and gather): every
+    # destination's chunks are posted in chunk order and each group's last one carries
+    # a remote signal, which replaces the drain and the barrier between the legs.
+    if pipe_groups:
+        if relaxed_rows or direct_lsa or not fuse or fp8_scatter:
+            raise ValueError(
+                "pipe_groups is for the plain fused SDMA scatter with BF16 on the wire"
+            )
+        if not emit_put:
+            # Without the puts no group's last chunk posts its remote signal,
+            # and the next kernel's reduce_pipe waits on it for good.
+            raise ValueError(
+                "pipe_groups needs emit_put: the reduce waits on the signals the "
+                "puts carry"
+            )
+        if pipe_groups > 4 or ws > 4 or chunks % pipe_groups:
+            raise ValueError(
+                f"pipe_groups={pipe_groups} must be <= 4 and divide chunks={chunks}, "
+                f"at world_size <= 4 (got {ws})"
+            )
+        if cfg.gather_bands < 8:
+            raise ValueError(
+                "pipe_groups keeps its counters in the gather's band counters: "
+                f"gather_bands must be >= 8, got {cfg.gather_bands}"
+            )
+        _kname_tag += f"g{pipe_groups}"
+    # The pipe's counters, in this shape's gather band counters (unused without
+    # fuse_reduce_push, which the pipe excludes): 4 group tickets for the reduce, then
+    # one posted-chunk count per destination.
+    pipe_posted_off = cfg.gather_counter_off + 4 * 4
+    pipe_group_chunks = chunks // pipe_groups if pipe_groups else 0
 
     _kname = (
         f"mori_fused_{(transport if fuse else 'split')}_8w_"
@@ -1294,7 +1352,22 @@ def compile_fused_gemm_scatter(
         wave_id = fx.thread_idx.x // 64
         wave_m = wave_id // 4
         wave_n = wave_id % 4
-        if const_expr(relaxed_rows and rotated):
+        if const_expr(hook_walk):
+            block_m = fx.Int32(
+                raw_cco.cco_fusion_gemm_ar_tile_m(
+                    linear=fx.block_idx.x,
+                    n_blocks=n_blocks_const,
+                    ws=ws,
+                    rank=rank,
+                    m_tiles_per_peer=m_tiles_per_peer,
+                )
+            )
+            block_n = fx.Int32(
+                raw_cco.cco_fusion_gemm_ar_tile_n(
+                    linear=fx.block_idx.x, n_blocks=n_blocks_const
+                )
+            )
+        elif const_expr(relaxed_rows and rotated):
             raw_m, block_n = split_row_major_2d(fx.block_idx.x, n_blocks)
             block_m = fx.Int32(relaxed_order[-1])
             for ii in range_constexpr(len(relaxed_order) - 1):
@@ -1859,194 +1932,36 @@ def compile_fused_gemm_scatter(
             # what made it look like a per-wave release was mandatory.
             raw_cco.cco_system_fence(fx.Int32(1 if direct_fence == "leader" else 0))
 
-        if const_expr(fuse and not direct_lsa and relaxed_rows):
-            # A tile can contribute to two owners and to two chunk boundaries.
-            # Count tile/segment intersections instead of requiring row slices
-            # to be multiples of BLOCK_M. Only boundary tiles publish twice.
-            wait_barrier(0)
-            ctr_base = fx.Int64(w_pre.lsa_ptr(rank, counter_off))
-            lock_base = fx.Int64(w_pre.lsa_ptr(rank, lock_off))
-            sdma = cco.DevComm(dev_comm).sdma()
-            if fx.thread_idx.x == 0:
-                row_lo = block_m * fx.Int32(BLOCK_M)
-                row_end = row_lo + fx.Int32(BLOCK_M)
-                row_hi = (row_end < fx.Int32(M)).select(row_end, fx.Int32(M))
-                dest_begin = row_lo // fx.Int32(slice_rows)
-                dest_end = (row_hi - 1) // fx.Int32(slice_rows)
-                for dest in range(dest_begin, dest_end + 1):
-                    local_lo = row_lo - dest * fx.Int32(slice_rows)
-                    local_lo = (local_lo > 0).select(local_lo, fx.Int32(0))
-                    local_hi = row_hi - dest * fx.Int32(slice_rows)
-                    local_hi = (local_hi < fx.Int32(slice_rows)).select(
-                        local_hi, fx.Int32(slice_rows)
-                    )
-                    first_chunk = local_lo // fx.Int32(m_tiles_per_chunk * BLOCK_M)
-                    last_chunk = (local_hi - 1) // fx.Int32(m_tiles_per_chunk * BLOCK_M)
-                    for chunk in range(first_chunk, last_chunk + 1):
-                        seg_lo = chunk * fx.Int32(m_tiles_per_chunk * BLOCK_M)
-                        seg_end = seg_lo + fx.Int32(m_tiles_per_chunk * BLOCK_M)
-                        seg_hi = (seg_end < fx.Int32(slice_rows)).select(
-                            seg_end, fx.Int32(slice_rows)
-                        )
-                        global_lo = dest * fx.Int32(slice_rows) + seg_lo
-                        global_hi = dest * fx.Int32(slice_rows) + seg_hi
-                        expected = (
-                            (global_hi + BLOCK_M - 1) // BLOCK_M - global_lo // BLOCK_M
-                        ) * fx.Int32(n_blocks_const)
-                        slot = dest * fx.Int32(chunks) + chunk
-                        ctr = signal_ptr(ctr_base + fx.Int64(slot) * 4)
-                        seq = (
-                            fx.Int32(atomic_add_u32(ctr, 1, ordering=atomic_order)) + 1
-                        )
-                        if seq % expected == 0:
-                            if dest != fx.Int32(rank):
-                                lock = signal_ptr(lock_base + fx.Int64(dest) * 4)
-                                _acquire_peer_lock(lock)
-                                byte_off = fx.Int64(seg_lo) * fx.Int64(
-                                    N * scatter_elem_bytes
-                                )
-                                sdma.put(
-                                    dest,
-                                    win,
-                                    fx.Int64(my_recv_slot) + byte_off,
-                                    win,
-                                    fx.Int64(in_off)
-                                    + fx.Int64(global_lo)
-                                    * fx.Int64(N * scatter_elem_bytes),
-                                    fx.Int64(seg_hi - seg_lo)
-                                    * fx.Int64(N * scatter_elem_bytes),
-                                    dest % fx.Int32(sdma_queues),
-                                    coop=cco.CoopScope.THREAD,
-                                    signal=False,
-                                )
-                                if const_expr(fp8_scatter):
-                                    sdma.put(
-                                        dest,
-                                        win,
-                                        fx.Int64(recv_scale_slot)
-                                        + fx.Int64(seg_lo)
-                                        * fx.Int64((N // BLOCK_N) * 4),
-                                        win,
-                                        fx.Int64(input_scale_off)
-                                        + fx.Int64(global_lo)
-                                        * fx.Int64((N // BLOCK_N) * 4),
-                                        fx.Int64(seg_hi - seg_lo)
-                                        * fx.Int64((N // BLOCK_N) * 4),
-                                        dest % fx.Int32(sdma_queues),
-                                        coop=cco.CoopScope.THREAD,
-                                        signal=False,
-                                    )
-                                atomic_store_u32(lock, 0)
-            fgpu.barrier()
-
-        if const_expr(fuse and not direct_lsa and not relaxed_rows):
-            # Retire every lane's C stores, then agree block-wide that they are
-            # retired. `wait_barrier` is aiter's own `s_waitcnt vmcnt(0);
-            # s_barrier` pair, reused so the tail matches the main loop's idiom.
-            wait_barrier(0)
-            # No explicit release here, because the counter below already is one.
-            # The `acq_rel` atomic_add emits its own `buffer_wbl2`/`buffer_inv`
-            # pair -- on thread 0 only -- so an added `__threadfence_system` does
-            # the same work again, per lane. gcnasm's `opus_chunk_sdma_submit`
-            # has the same shape and no fence, which is what pointed at this.
-            #
-            # Measured at m=16384 blockscale on 8 ranks, twice each: no fence
-            # 1143.5/1144.8us, agent 1797.0/1798.5, system 1936.1/1937.5 -- all
-            # three at relL2 2.350e-3. The fences cost 650-790us and moved
-            # accuracy by nothing.
-
-            # Both bases are rank-local and constant-offset, so they are the same
-            # for every thread; taking them here rather than inside the `if` also
-            # keeps the window out of the if's captured state, which has to be
-            # single MLIR values (see cco.CachedWindow).
-            ctr_base = fx.Int64(w_pre.lsa_ptr(rank, counter_off))
-            lock_base = fx.Int64(w_pre.lsa_ptr(rank, lock_off))
-            sdma = cco.DevComm(dev_comm).sdma()
-            if fx.thread_idx.x == 0:
-                dest = block_m // fx.Int32(m_tiles_per_peer)
-                chunk = (block_m % fx.Int32(m_tiles_per_peer)) // fx.Int32(
-                    m_tiles_per_chunk
-                )
-                slot = dest * fx.Int32(chunks) + chunk
-                ctr = signal_ptr(ctr_base + fx.Int64(slot) * fx.Int64(4))
-                seq = fx.Int32(
-                    atomic_add_u32(ctr, 1, ordering=atomic_order)
-                ) + fx.Int32(1)
-                # Monotonic: the counters are never reset, so "last tile of this
-                # chunk, this epoch" is a modulo test rather than a compare. Same
-                # reason the barrier flags in ar/kernels_lsa are never reset -- it
-                # is what makes graph replay behave like a fresh launch.
-                ready_tiles = fx.Int32(tiles_per_chunk)
-                put_bytes = fx.Int64(chunk_bytes)
-                if const_expr(chunk_bands > 0):
-                    remaining_bands = fx.Int32(m_tiles_per_peer) - chunk * fx.Int32(
-                        m_tiles_per_chunk
-                    )
-                    live_bands = (remaining_bands < fx.Int32(m_tiles_per_chunk)).select(
-                        remaining_bands, fx.Int32(m_tiles_per_chunk)
-                    )
-                    ready_tiles = live_bands * fx.Int32(n_blocks_const)
-                    put_bytes = fx.Int64(live_bands) * fx.Int64(
-                        BLOCK_M * N * scatter_elem_bytes
-                    )
-                if seq % ready_tiles == fx.Int32(0):
-                    if const_expr(emit_put) and dest != fx.Int32(rank):
-                        # One queue per destination. Two chunks of the same
-                        # destination can be elected at nearly the same moment and
-                        # will then post to the same queue; that serialises the
-                        # short issue only, and they share one xGMI link either
-                        # way, so a queue each would buy nothing.
-                        off = fx.Int64(chunk) * fx.Int64(chunk_bytes)
-                        remote_recv_slot = fx.Int64(my_recv_slot)
-                        if const_expr(compact_recv):
-                            remote_index = (fx.Int32(rank) < dest).select(
-                                fx.Int32(rank), fx.Int32(rank - 1)
-                            )
-                            remote_recv_slot = fx.Int64(recv_base_off) + fx.Int64(
-                                remote_index
-                            ) * fx.Int64(recv_slot_stride)
-                        lock = signal_ptr(lock_base + fx.Int64(dest) * fx.Int64(4))
-                        if const_expr(chunks > 1):
-                            _acquire_peer_lock(lock)
-                        sdma.put(
-                            dest,
-                            win,
-                            remote_recv_slot + off,
-                            win,
-                            fx.Int64(in_off)
-                            + fx.Int64(dest) * fx.Int64(slice_bytes)
-                            + off,
-                            put_bytes,
-                            # Queues are per (source, destination) pair, so
-                            # every peer gets its own even at sdma_queues=1;
-                            # allocating one per peer *per pair* only wastes
-                            # hardware queues. See build_sdma_phases.
-                            dest % fx.Int32(sdma_queues),
-                            coop=cco.CoopScope.THREAD,
-                            signal=False,
-                        )
-                        if const_expr(fp8_scatter):
-                            scale_off = fx.Int64(
-                                chunk * m_tiles_per_chunk * BLOCK_M
-                            ) * fx.Int64((N // BLOCK_N) * 4)
-                            sdma.put(
-                                dest,
-                                win,
-                                fx.Int64(recv_scale_slot) + scale_off,
-                                win,
-                                fx.Int64(input_scale_off)
-                                + fx.Int64(dest) * fx.Int64(scatter_scale_slice_bytes)
-                                + scale_off,
-                                put_bytes * fx.Int64(4) // fx.Int64(BLOCK_N),
-                                dest % fx.Int32(sdma_queues),
-                                coop=cco.CoopScope.THREAD,
-                                signal=False,
-                            )
-                        if const_expr(chunks > 1):
-                            atomic_store_u32(lock, 0)
-            # gcnasm closes its ChunkFused epilogue with a barrier here; its
-            # README lists removing it as a rejected experiment that deadlocked.
-            fgpu.barrier()
+        if const_expr(fuse and not direct_lsa):
+            # The tail from the bitcode: block-cooperative, after the C stores
+            # (and, on the fp8 wire, after the compression above). The tile
+            # counts on every (destination, chunk) whose rows it holds -- one,
+            # unless relaxed rows split a tile between two. With pipe_groups,
+            # each destination's chunks post in order and every group's last one
+            # signals the pipelined reduce; with chunk_bands, a destination's
+            # last chunk may be short.
+            raw_cco.cco_fusion_gemm_ar_tile_done(
+                dc=dev_comm,
+                win=win,
+                block_m=block_m,
+                rank=rank,
+                m=M,
+                slice_rows=slice_rows,
+                block_rows=BLOCK_M,
+                n_blocks=n_blocks_const,
+                m_tiles_per_chunk=m_tiles_per_chunk,
+                chunks=chunks,
+                counter_off=counter_off,
+                lock_off=lock_off,
+                queues=sdma_queues,
+                emit_put=1 if emit_put else 0,
+                ctr_order=COUNTER_ORDERS[atomic_order],
+                pipe_group_chunks=pipe_group_chunks,
+                posted_off=pipe_posted_off if pipe_groups else 0,
+                compact_skip=compact_skip,
+                seg0=hook_seg0,
+                seg1=hook_seg1,
+            )
 
     @flyc.jit
     def launch(

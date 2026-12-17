@@ -9,11 +9,21 @@
 #   + RDMA data path; registered as CTest cases under the "integration" label so
 #   environments without the required transport can skip them via `ctest -LE
 #   integration`.
-# * bench       - manual micro-benchmarks; built but NOT registered with
-#   add_test (never run under a plain `ctest`).
+# * manual      - built but not registered with add_test, so `ctest` never runs
+#   it. One target: umbp_ualink_direct_driver.
 # --------------------------------------------------------------------------
 
 find_library(_TEST_PROTOBUF_LIB NAMES protobuf libprotobuf REQUIRED)
+# Manual two-tray UALink validation: every DRAM/HBM combination with the fabric
+# as the only transport. Needs fabric-ready GPUs on two trays of one vPOD, so
+# it is built but not registered with add_test.
+add_executable(umbp_ualink_direct_driver ualink_direct_driver.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(umbp_ualink_direct_driver PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(umbp_ualink_direct_driver PRIVATE umbp_core umbp_common
+                      ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB})
+
 add_executable(test_kv_indexer_reporter test_kv_indexer_reporter.cpp)
 target_link_libraries(test_kv_indexer_reporter PRIVATE umbp_common GTest::gtest_main)
 target_compile_features(test_kv_indexer_reporter PRIVATE cxx_std_17)
@@ -334,7 +344,29 @@ target_link_libraries(
   test_umbp_pool_client_ranges
   PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
           gtest_main)
-add_test(NAME umbp_pool_client_ranges COMMAND test_umbp_pool_client_ranges)
+add_test(NAME umbp_pool_client_ranges COMMAND test_umbp_pool_client_ranges
+         --gtest_filter=-PoolClientRangesUnit.*)
+add_test(NAME umbp_pool_client_ranges_unit COMMAND test_umbp_pool_client_ranges
+         --gtest_filter=PoolClientRangesUnit.*)
+set_tests_properties(umbp_pool_client_ranges_unit PROPERTIES
+                     ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1")
+add_test(NAME umbp_pool_client_ranges_fused
+         COMMAND test_umbp_pool_client_ranges
+                 --gtest_filter=PoolClientRangesTest.GpuPagedRangesPreserveBytesAndFailures:PoolClientRangesTest.GpuSingleRangeUsesPagedGather)
+set_tests_properties(umbp_pool_client_ranges_fused PROPERTIES
+                     ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1;UMBP_HBM_RESTORE_SCHEDULER=off"
+                     LABELS "integration")
+
+# test_umbp_cache_remote_range_fetches — what each cache_remote_range_fetches mode leaves on the
+# reading node after a remote ranged read, for whole and partial reads.
+add_executable(test_umbp_cache_remote_range_fetches test_cache_remote_range_fetches.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_umbp_cache_remote_range_fetches PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_umbp_cache_remote_range_fetches PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                                    ${_TEST_GRPCPP_LIB} gtest_main)
+add_test(NAME umbp_cache_remote_range_fetches COMMAND test_umbp_cache_remote_range_fetches)
 
 # test_umbp_ssd_ranged_io — ranged multi-buffer I/O on an SSD-medium node
 # (doc/design-ssd-ranged-io.md, D0): the capability flag now turning on the
@@ -368,84 +400,6 @@ set_tests_properties(umbp_cross_node_smoke umbp_pool_client_batch_put
                        ENVIRONMENT
                          "MORI_IO_QP_MAX_SEND_WR=1024;MORI_IO_QP_MAX_CQE=4096")
 
-# --------------------------------------------------------------------------
-# Benchmarks (manual; built but NOT registered with add_test).
-# --------------------------------------------------------------------------
-
-# PoolClient::BatchPut micro-bench (standalone executable, not a CTest target).
-# Reports wall_ms / GiB/s; useful for integration regression tracking and NIC
-# tuning.
-add_executable(bench_umbp_pool_client_batch_put bench_pool_client_batch_put.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_pool_client_batch_put PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_pool_client_batch_put
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# PoolClient::BatchGet micro-bench (mirror of bench_pool_client_batch_put.cpp).
-# Single implementation path; for ablation against an older revision, git
-# checkout the previous release commit and re-run the binary built from that
-# revision.
-add_executable(bench_umbp_pool_client_batch_get bench_pool_client_batch_get.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_pool_client_batch_get PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_pool_client_batch_get
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# Layer-wise ranged-restore bench: drives BatchGetRanges the way the sglang
-# tree connector does (N ranks walking layer groups over the same keys) and
-# reports TTFL, wire bytes and repeat-remote alongside latency.  Standalone
-# executable, not a CTest target.
-add_executable(bench_umbp_pool_client_ranges bench_pool_client_ranges.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_pool_client_ranges PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_pool_client_ranges
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# Standalone-process ranged wire bench: what a layer-wise restore costs over
-# the unix socket, isolated from the GPU end-to-end harness that can only show
-# it diluted.  Host only -- no GPU, RDMA or hugepages -- so it runs anywhere.
-# Standalone executable; not a CTest target.
-add_executable(bench_umbp_standalone_ranged_wire bench_standalone_ranged_wire.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_standalone_ranged_wire PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_standalone_ranged_wire
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# RoutePut strategy bench: compares batch put / put-then-get performance and
-# placement distribution across UMBP_ROUTE_PUT_SELECT_ALGO x
-# UMBP_ROUTE_PUT_NODE_AFFINITY under roomy/tight capacity regimes.  Standalone
-# executable; not a CTest target.
-add_executable(bench_umbp_route_put_strategy bench_route_put_strategy.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_route_put_strategy PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_route_put_strategy
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# RouteGet strategy bench: per-key Select() loop vs the batched BatchSelect()
-# the router now calls once per BatchRouteGet. Pure logic (umbp_common only);
-# standalone executable, not a CTest target.
-add_executable(bench_umbp_route_strategy bench_route_strategy.cpp)
-target_link_libraries(bench_umbp_route_strategy PRIVATE umbp_common)
-
 # ===========================================================================
 # Metadata-store / external-KV / SSD-tier suite (migrated from src/umbp/tests).
 # These link umbp_common (pure logic). Each binary is registered as a single
@@ -464,8 +418,8 @@ target_link_libraries(umbp_master_metadata_store_self_compile
 target_compile_features(umbp_master_metadata_store_self_compile
                         PRIVATE cxx_std_17)
 
-# test_in_memory_master_metadata_store — Phase 2 behavioral suite for the
-# InMemoryMasterMetadataStore implementation of IMasterMetadataStore (§6a).
+# test_in_memory_master_metadata_store — behavioral suite for the
+# InMemoryMasterMetadataStore implementation of IMasterMetadataStore.
 add_executable(test_in_memory_master_metadata_store
                test_in_memory_master_metadata_store.cpp)
 target_link_libraries(test_in_memory_master_metadata_store
@@ -482,6 +436,18 @@ target_link_libraries(test_l1_pool PRIVATE umbp_l1 GTest::gtest_main)
 target_compile_features(test_l1_pool PRIVATE cxx_std_17)
 add_test(NAME umbp_l1_pool COMMAND test_l1_pool)
 
+# The L1 pools over the UMBP store: what they evict becomes objects of an
+# embedded client's DRAM medium and is read back out of it. Host memory
+# throughout, so it needs no GPU and no fabric.
+add_executable(test_l1_backing_store test_l1_backing_store.cpp)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(test_l1_backing_store PRIVATE -Wl,--no-as-needed)
+endif()
+target_link_libraries(
+  test_l1_backing_store PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
+                                ${_TEST_GRPCPP_LIB} gtest_main)
+add_test(NAME umbp_l1_backing_store COMMAND test_l1_backing_store)
+
 # HipMemoryApi::CopyBatch when the runtime fails under it, on real devices
 # (skipped with fewer than two GPUs). The two HIP calls are wrapped at link
 # time so the test can make one of them fail.
@@ -493,6 +459,16 @@ target_link_options(
   -Wl,--wrap=hipStreamCreateWithFlags)
 target_compile_features(test_l1_hip_copy PRIVATE cxx_std_17)
 add_test(NAME test_l1_hip_copy COMMAND test_l1_hip_copy)
+
+add_executable(test_l1_peer test_l1_peer.cpp)
+target_link_libraries(test_l1_peer PRIVATE umbp_l1 GTest::gtest_main)
+target_compile_features(test_l1_peer PRIVATE cxx_std_17)
+add_test(NAME test_l1_peer COMMAND test_l1_peer)
+
+add_executable(test_l1_peer_rpc test_l1_peer_rpc.cpp)
+target_link_libraries(test_l1_peer_rpc PRIVATE umbp_l1 GTest::gtest_main)
+target_compile_features(test_l1_peer_rpc PRIVATE cxx_std_17)
+add_test(NAME test_l1_peer_rpc COMMAND test_l1_peer_rpc)
 
 add_executable(test_page_backend test_page_backend.cpp)
 target_link_libraries(test_page_backend PRIVATE umbp_common
@@ -580,6 +556,34 @@ target_link_libraries(test_hbm_backend PRIVATE umbp_common hip::host
 target_compile_features(test_hbm_backend PRIVATE cxx_std_17)
 add_test(NAME test_hbm_backend COMMAND test_hbm_backend)
 
+# test_hbm_copy_hsa — the SDMA batch copy (UMBP_HBM_COPY_HSA): fragment batches
+# over one op's entries, host <-> GPU and GPU <-> GPU, and HbmCopyEngine taking plans
+# through it.  Its own main sets the environment ROCr reads at initialisation.
+# Skipped without a GPU or without ROCr's batch copy.
+add_executable(test_hbm_copy_hsa test_hbm_copy_hsa.cpp)
+target_link_libraries(test_hbm_copy_hsa PRIVATE umbp_common hip::host GTest::gtest)
+target_compile_features(test_hbm_copy_hsa PRIVATE cxx_std_17)
+add_test(NAME test_hbm_copy_hsa COMMAND test_hbm_copy_hsa)
+# And with ROCr registering host memory as userptr and not as SVM (HSA_USE_SVM=0,
+# which some hosts need and others get from their driver).  The GPU's address of
+# a registered host range is then not the host address, and the copy faults the
+# GPU if it is given the host one; the host's own setting would hide that.
+add_test(NAME test_hbm_copy_hsa_userptr COMMAND test_hbm_copy_hsa)
+set_tests_properties(test_hbm_copy_hsa_userptr PROPERTIES ENVIRONMENT "HSA_USE_SVM=0")
+
+# The two engine test binaries above again, with the SDMA batch copy on, so that
+# every copy HbmCopyEngine makes between GPUs or to registered host memory goes
+# through it where it can.  A run with it off covers the gather path.  The two
+# variables are set here and not by the tests because ROCr reads
+# HSA_SDMA_LINEAR_B2B once, before the first HIP call.  Fragments under 8 KiB on
+# average stay with the gather kernel, so the gather cases still run; the cases
+# for the batch copy itself are in test_hbm_copy_hsa and, between two GPUs, here.
+add_test(NAME test_transfer_engine_hsa COMMAND test_transfer_engine)
+add_test(NAME test_hbm_backend_hsa COMMAND test_hbm_backend)
+set_tests_properties(
+  test_transfer_engine_hsa test_hbm_backend_hsa
+  PROPERTIES ENVIRONMENT "UMBP_HBM_COPY_HSA=1;HSA_SDMA_LINEAR_B2B=1")
+
 # test_ssd_backend — SSD as a MediumBackend, staged through registered host
 # DRAM: Put spills to the tier, Get stages back under a read lease, and the
 # staging arena's exhaustion / reaping / eviction interactions.
@@ -647,6 +651,28 @@ target_link_libraries(test_standalone_shm_ipc PRIVATE umbp_common
 target_compile_features(test_standalone_shm_ipc PRIVATE cxx_std_17)
 add_test(NAME test_standalone_shm_ipc COMMAND test_standalone_shm_ipc)
 
+# test_standalone_gem_dmabuf — HIP GEM allocator buffers registered with a real
+# umbp_standalone_server through their dma-buf (they have no IPC handle). Skips
+# without a GPU and an RDMA NIC whose dma-buf MRs pin memory.
+add_executable(test_standalone_gem_dmabuf test_standalone_gem_dmabuf.cpp)
+target_link_libraries(test_standalone_gem_dmabuf PRIVATE umbp_common
+                                                         GTest::gtest_main)
+target_compile_features(test_standalone_gem_dmabuf PRIVATE cxx_std_17)
+add_test(NAME test_standalone_gem_dmabuf COMMAND test_standalone_gem_dmabuf)
+# The server's RPATH is $ORIGIN (right once installed next to its libraries); in the
+# build tree they sit in their own directories, so the test hands it their paths.
+set(_GEM_DMABUF_LIBS
+    "$<TARGET_FILE_DIR:mori_io>:$<TARGET_FILE_DIR:mori_application>:$<TARGET_FILE_DIR:mori_metrics>")
+if(DEFINED ENV{LD_LIBRARY_PATH} AND NOT "$ENV{LD_LIBRARY_PATH}" STREQUAL "")
+  string(APPEND _GEM_DMABUF_LIBS ":$ENV{LD_LIBRARY_PATH}")
+endif()
+set_tests_properties(
+  test_standalone_gem_dmabuf
+  PROPERTIES
+    ENVIRONMENT
+    "UMBP_STANDALONE_BIN=$<TARGET_FILE:umbp_standalone_server>;LD_LIBRARY_PATH=${_GEM_DMABUF_LIBS}"
+)
+
 # test_batch_resolve_codec — struct-of-arrays BatchResolveKeysResponse wire
 # codec (batch_resolve_codec.h): encode/decode round-trip, page flattening, desc
 # dedup / omit_descs, malformed-response rejection, and the payload-size win.
@@ -660,74 +686,6 @@ target_link_libraries(
                                    GTest::gtest_main)
 target_compile_features(test_batch_resolve_codec PRIVATE cxx_std_17)
 add_test(NAME test_batch_resolve_codec COMMAND test_batch_resolve_codec)
-# Multi-client agent KV-event pressure bench: in-process master + N PoolClients
-# driving a put -> LLM-gap -> get schedule (--pattern broadcast|rotate),
-# comparing baseline / compressed-heartbeat / flush kv-event propagation under
-# varying QPS. Reads master per-RPC latency back from the master's own
-# Prometheus endpoint (--metrics-port).  Standalone executable; not a CTest
-# target.  Heartbeat interval is env-driven (UMBP_HEARTBEAT_TTL_SEC /
-# UMBP_HEARTBEAT_INTERVAL_DIVISOR); launch one process per scenario.
-add_executable(bench_umbp_kvevent_master_pressure
-               bench_kvevent_master_pressure.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_kvevent_master_pressure PRIVATE
-                      -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_kvevent_master_pressure
-  PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB}
-          gtest_main)
-
-# bench_master_metadata_store — store-level microbench isolating the hot-path
-# IMasterMetadataStore methods (RouteGet / Exists / Heartbeat) across backends
-# (UMBP_METADATA_BACKEND). No gRPC / RDMA; links umbp_common only. Standalone
-# executable, not a CTest target.
-add_executable(bench_umbp_master_metadata_store bench_master_metadata_store.cpp)
-target_link_libraries(bench_umbp_master_metadata_store PRIVATE umbp_common)
-target_compile_features(bench_umbp_master_metadata_store PRIVATE cxx_std_17)
-
-# bench_master_metadata_store_extkv — sibling microbench isolating the
-# EXTERNAL-KV hot-path IMasterMetadataStore methods (MatchExternalKv /
-# RegisterExternalKvIfAlive / UnregisterExternalKv / GetExternalKvHitCounts)
-# across backends (UMBP_METADATA_BACKEND). No gRPC / RDMA; links umbp_common
-# only. Standalone executable, not a CTest target.
-add_executable(bench_umbp_master_metadata_store_extkv
-               bench_master_metadata_store_extkv.cpp)
-target_link_libraries(bench_umbp_master_metadata_store_extkv PRIVATE umbp_common)
-target_compile_features(bench_umbp_master_metadata_store_extkv PRIVATE cxx_std_17)
-
-# test_redis_master_metadata_store — Phase 1 targeted tests for the RESP/Redis
-# backend. Built only when the Redis backend is compiled in; the test itself
-# skips at runtime when no RESP store is reachable at UMBP_REDIS_URI.
-if(USE_REDIS_BACKEND)
-  add_executable(test_redis_master_metadata_store
-                 test_redis_master_metadata_store.cpp)
-  target_link_libraries(test_redis_master_metadata_store
-                        PRIVATE umbp_common GTest::gtest_main)
-  target_compile_features(test_redis_master_metadata_store PRIVATE cxx_std_17)
-  add_test(NAME test_redis_master_metadata_store COMMAND test_redis_master_metadata_store)
-
-  # test_sharded_read — pure unit tests for the block-read fan-out
-  # (redis/sharded_read.h) against a fake IRespClient. No live store needed, so
-  # it always runs (unlike test_redis_master_metadata_store, which skips without
-  # a reachable backend).
-  add_executable(test_sharded_read test_sharded_read.cpp)
-  target_link_libraries(test_sharded_read PRIVATE umbp_common GTest::gtest_main)
-  target_compile_features(test_sharded_read PRIVATE cxx_std_17)
-  add_test(NAME test_sharded_read COMMAND test_sharded_read)
-endif()
-
-# GDS-vs-staging A/B for SSD reads into device memory.  Run twice, once with
-# UMBP_ENABLE_GDS=1, and diff the CSV.  Standalone executable; not a CTest
-# target, because it needs a real block-backed --dir to measure anything.
-add_executable(bench_umbp_gds_ssd_get bench_gds_ssd_get.cpp)
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_link_options(bench_umbp_gds_ssd_get PRIVATE -Wl,--no-as-needed)
-endif()
-target_link_libraries(
-  bench_umbp_gds_ssd_get
-  PRIVATE umbp_core umbp_common hip::host ${_TEST_PROTOBUF_LIB} ${_TEST_GRPCPP_LIB})
-
 # Virtual storage and modeled transfers through the production control plane; no GPU needed.
 add_executable(test_umbp_sim test_sim.cpp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -736,3 +694,7 @@ endif()
 target_link_libraries(test_umbp_sim PRIVATE umbp_core umbp_common ${_TEST_PROTOBUF_LIB}
                                            ${_TEST_GRPCPP_LIB} GTest::gtest_main)
 add_test(NAME umbp_sim COMMAND test_umbp_sim)
+set_tests_properties(umbp_sim PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=0")
+add_test(NAME umbp_sim_fused COMMAND test_umbp_sim
+         --gtest_filter=SimClusterTest.FusedRetryStillFetchesEarlierRemoteMiss)
+set_tests_properties(umbp_sim_fused PROPERTIES ENVIRONMENT "UMBP_FUSED_PAGED_GATHER=1")

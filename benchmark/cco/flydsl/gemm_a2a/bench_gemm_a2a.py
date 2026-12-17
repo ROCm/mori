@@ -51,6 +51,7 @@ the two, never the absolute times.
 
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
@@ -68,6 +69,7 @@ from mori.cco import (
     UniqueId,
 )
 from mori.tensor_utils import from_gpu_ptr
+from mori.cco.device.flydsl.launch import PinnedLaunch
 
 from mori.ops.gemm_ar import preshuffle_a_scale
 from mori.ops.gemm_a2a import (
@@ -77,11 +79,18 @@ from mori.ops.gemm_a2a import (
     preshuffle_b,
 )
 from mori.ops.gemm_a2a import timeline
-from mori.ops.gemm_a2a.layout import default_block_m
+from mori.ops.gemm_a2a.layout import (
+    boundary_schedule,
+    default_block_m,
+    default_schedule,
+    order_chunk_plan,
+    waves_chunk_plan,
+)
 from mori.ops.gemm_a2a.kernels_fused import (
     compile_fused_gemm_a2a,
     compile_gemm_local,
 )
+from mori.ops.gemm_a2a.layout import DEFAULT_BLOCK_N
 
 #: gemm-staging exists to make the split-sdma subtraction honest. Its GEMM
 #: writes [dst][M][shard_n] and is a *different kernel* from gemm-only's
@@ -149,6 +158,11 @@ def make_operands(rank: int, m: int, n: int, k: int, quant: str = "ptpc"):
     """
     ga = torch.Generator(device="cuda").manual_seed(1234 + rank)
     gb = torch.Generator(device="cuda").manual_seed(9999)  # same on every rank
+    if quant == "bf16":
+        # bf16 A and B, no scales: the GEMM's own output rounding is the error.
+        a = (torch.randn(m, k, generator=ga, device="cuda") / 8).to(torch.bfloat16)
+        b = (torch.randn(n, k, generator=gb, device="cuda") / 8).to(torch.bfloat16)
+        return a, b, None, None
     a = (torch.randn(m, k, generator=ga, device="cuda") / 8).to(torch.float8_e4m3fn)
     b = (torch.randn(n, k, generator=gb, device="cuda") / 8).to(torch.float8_e4m3fn)
     if quant == "ptpc":
@@ -173,7 +187,9 @@ def make_operands(rank: int, m: int, n: int, k: int, quant: str = "ptpc"):
             _ue8m0_bytes((n // MXFP8_BK, kb), gb).contiguous(),
         )
     if quant != "blockscale":
-        raise ValueError(f"quant must be ptpc, blockscale or mxfp8, got {quant!r}")
+        raise ValueError(
+            f"quant must be ptpc, blockscale, mxfp8 or bf16, got {quant!r}"
+        )
     kb = k // SCALE_BK
     sa = (
         torch.rand(m, kb, generator=ga, device="cuda", dtype=torch.float32) * 0.01
@@ -190,6 +206,8 @@ def make_operands(rank: int, m: int, n: int, k: int, quant: str = "ptpc"):
 def reference_gemm(a, b, sa, sb, quant: str) -> torch.Tensor:
     """This rank's fp32 ``[M, N]``, matching ``make_operands``' quantisation."""
     af, bf = a.float(), b.float()
+    if quant == "bf16":
+        return af @ bf.T
     if quant == "ptpc":
         return (af @ bf.T) * sa[:, None] * sb[None, :]
     if quant == "mxfp8":
@@ -218,12 +236,52 @@ def reference_gemm(a, b, sa, sb, quant: str) -> torch.Tensor:
 #: launch, which also charges it the host's submit gap. ``b2b`` (--b2b):
 #: ``iters`` launches back to back under one event pair, five repeats, median
 #: of the per-launch mean -- how aiter's sp_qkv standalone times its epochs.
-#: ``stream``: launches back to back with an event between each, kept going
-#: for at least ``MIN_SECONDS``; median of the per-launch gaps. The GPU never
-#: waits on the host, which is what keeps a long sweep from looking idle.
+#: ``stream``: launches back to back with an event between each, for about
+#: ``MIN_SECONDS`` (a batch count every rank agrees on: ``_stream_batches``);
+#: median of the per-launch gaps. The GPU never waits on the host, which is
+#: what keeps a long sweep from looking idle.
 B2B = False
 TIMING = "sync"
 MIN_SECONDS = 3.0
+
+
+def _stream_batches(first_s: float, iters: int, min_seconds: float) -> int:
+    """Batches of 50 launches a stream loop runs, agreed by every rank.
+
+    Each fused call ends in a cross-rank barrier, so every rank has to launch
+    the same number of calls. A loop that stops on each rank's own clock
+    ("until MIN_SECONDS have passed") can stop one batch apart on two ranks
+    when MIN_SECONDS falls between their clocks at a batch's end; the rank with
+    the extra batch then waits in its barrier for peers that are waiting for it
+    in comm.barrier(), for ever. So the count comes from the first batch's time
+    and is the max over ranks.
+    """
+    n = max(-(-min_seconds // max(first_s, 1e-6)), -(-iters // 50), 1)
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        t = torch.tensor([int(n)], dtype=torch.int64)  # a CPU tensor: gloo
+        dist.all_reduce(t, op=dist.ReduceOp.MAX)
+        n = int(t.item())
+    return int(n)
+
+
+def _stream_median_us(fn, iters: int, min_seconds: float) -> float:
+    """Launches back to back with an event between each, ``_stream_batches``
+    batches of 50; the median launch gap."""
+
+    def batch():
+        ev = [torch.cuda.Event(enable_timing=True) for _ in range(51)]
+        ev[0].record()
+        for i in range(50):
+            fn()
+            ev[i + 1].record()
+        ev[-1].synchronize()
+        return [ev[i].elapsed_time(ev[i + 1]) * 1000.0 for i in range(50)]
+
+    t0 = time.monotonic()
+    gaps = batch()
+    for _ in range(_stream_batches(time.monotonic() - t0, iters, min_seconds) - 1):
+        gaps += batch()
+    return statistics.median(gaps)
 
 
 def _median_us(fn, warmup: int, iters: int, *, graph: bool = True) -> float:
@@ -245,16 +303,7 @@ def _median_us(fn, warmup: int, iters: int, *, graph: bool = True) -> float:
         fn()
     torch.cuda.synchronize()
     if TIMING == "stream":
-        gaps, t0 = [], time.monotonic()
-        while time.monotonic() - t0 < MIN_SECONDS or len(gaps) < iters:
-            ev = [torch.cuda.Event(enable_timing=True) for _ in range(51)]
-            ev[0].record()
-            for i in range(50):
-                fn()
-                ev[i + 1].record()
-            ev[-1].synchronize()
-            gaps += [ev[i].elapsed_time(ev[i + 1]) * 1000.0 for i in range(50)]
-        return statistics.median(gaps)
+        return _stream_median_us(fn, iters, MIN_SECONDS)
     if B2B or TIMING == "b2b":
         means = []
         for _ in range(5):
@@ -319,14 +368,40 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
     """Everything one case needs before any window exists."""
     # All three want the [dst][M][shard_n] slab; only two of them push it
     # with the copy engine.
+    num_cus = torch.cuda.get_device_properties(local_rank).multi_processor_count
+    use_triton = args.gemm_impl == "triton"
+    bf16 = args.quant == "bf16"
+    if args.block_n == 0:
+        # 256: the fp8 GEMM's only N tile, and the bf16 one's at a shard that is
+        # not whole 256-wide tiles too (a ragged shard; --block-n 128 for the
+        # narrow tile instead).
+        args.block_n = DEFAULT_BLOCK_N
+    triton_cfg = None
+    n_tile = args.block_n
+    if use_triton:
+        # The Triton GEMM (kernels_triton.py) runs its tuned tile for the shape:
+        # the window's row tile is its BLOCK_SIZE_M, which the chunk plan counts in;
+        # its BLOCK_SIZE_N only has to divide shard_n. No host-built order.
+        from mori.ops.gemm_a2a.kernels_triton import gemm_a2a_config
+
+        if args.schedule == "boundary":
+            raise SystemExit("--schedule boundary is the FlyDSL kernel's")
+        triton_cfg = gemm_a2a_config(args.quant, args.m, args.n, args.k)
+        # The window's row tile: whole Triton tiles and whole 128-row granules;
+        # the chunk plan counts in it and the GEMM scales it to its own tile.
+        args.block_m = math.lcm(triton_cfg["BLOCK_SIZE_M"], 128)
+        n_tile = triton_cfg["BLOCK_SIZE_N"]
     if args.block_m == 0:
-        # mxfp8's 256 is a property of the packed A scale; ptpc's is the larger
-        # tile whenever there are at least two waves of it.
+        # mxfp8's 256 is a property of the packed A scale; ptpc's is 128 when
+        # the call is link-bound, else the larger tile whenever there are at
+        # least two waves of it -- GemmA2AOp's rule.
         args.block_m = default_block_m(
             args.m,
             args.n,
             args.quant,
-            num_cus=torch.cuda.get_device_properties(local_rank).multi_processor_count,
+            num_cus=num_cus,
+            world_size=world_size,
+            k=args.k,
         )
     needs_staging = args.mode in (
         "split-sdma",
@@ -335,15 +410,50 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         "split-rccl",
     )
     needs_sdma = args.mode in ("split-sdma", "fused-sdma")
+    # Row tiles and N tiles per destination, the last of either partial or
+    # shifted when the tile does not divide (the bf16 GEMM; A2aConfig).
+    m_tiles = -(-args.m // args.block_m)
+    nbp = -(-(args.n // world_size) // args.block_n)
     # A chunk is a run of row tiles; the count has to divide them, and the
     # request is rounded down rather than rejected so a sweep stays usable.
-    chunks = counter_chunks(args.m // args.block_m, args.chunks) if needs_sdma else 1
+    chunks = counter_chunks(m_tiles, args.chunks) if needs_sdma else 1
     # An explicit plan is a requirement, not a preference: it is validated
     # rather than rounded, because a silently different plan is a different
     # experiment.
+    # --schedule boundary: a host-built tile order where it applies (else the
+    # kernel's own), written into the window by _run_case.
+    order = None
+    schedule = "rotated" if use_triton else args.schedule
+    if schedule == "auto":
+        schedule = default_schedule(
+            m_tiles, world_size * nbp, world_size, args.k, num_cus
+        )
+    if args.mode == "fused-sdma" and schedule == "boundary":
+        order = boundary_schedule(
+            m_tiles,
+            nbp,
+            world_size,
+            rank,
+            num_cus,
+        )
     plan = ()
     if needs_sdma and args.chunk_plan:
         plan = tuple(int(t) for t in args.chunk_plan.split(","))
+        chunks = len(plan)
+    elif args.mode == "fused-sdma" and args.chunk_rule == "waves":
+        # GemmA2AOp's default: one chunk per GEMM wave, of the order it runs.
+        if order is not None:
+            plan = order_chunk_plan(
+                order,
+                m_tiles,
+                nbp,
+                world_size,
+                rank,
+                num_cus,
+            )
+        else:
+            n_blocks = world_size * nbp if n_tile == args.block_n else args.n // n_tile
+            plan = waves_chunk_plan(m_tiles, n_blocks, num_cus)
         chunks = len(plan)
     cfg = a2a_config(
         world_size=world_size,
@@ -354,9 +464,17 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         staged=needs_staging,
         counter_chunks=chunks,
         chunk_plan=plan,
+        sched_capacity=len(order) if order is not None else 0,
     )
+    sched_codes = None
+    if order is not None:
+        sched_codes = torch.tensor(
+            [bm * cfg.n_blocks + bn for bm, bn in order], dtype=torch.int32
+        )
     a, b, sa, sb = make_operands(rank, args.m, args.n, args.k, args.quant)
-    b_shuf = preshuffle_b(b)
+    # Triton and the bf16 GEMM read the plain [N, K] weight; the preshuffle is
+    # the fp8 FlyDSL kernel's.
+    b_shuf = b if use_triton or bf16 else preshuffle_b(b)
 
     # --timeline: a stamp region after the window proper, rank-local, read back
     # after the timed replays so it holds the last replay's steady state.
@@ -386,6 +504,8 @@ def _plan_case(args, world_size: int, rank: int, local_rank: int):
         stamp_drain=stamp_drain,
         stamp_grid=stamp_grid if args.timeline else 0,
         n_stamps=n_stamps if args.timeline else 0,
+        sched_codes=sched_codes,
+        triton_cfg=triton_cfg,
     )
 
 
@@ -405,6 +525,10 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
     # case: the election counters, flags and credits are read before they are
     # written, and a previous case's residue would elect on the wrong count.
     from_gpu_ptr(mem.ptr, (alloc_bytes,), torch.uint8).zero_()
+    if P.sched_codes is not None:
+        from_gpu_ptr(
+            mem.ptr + cfg.sched_off, (P.sched_codes.numel(),), torch.int32
+        ).copy_(P.sched_codes)
     recv = from_gpu_ptr(
         mem.ptr + cfg.recv_off,
         (world_size * args.m, cfg.shard_n),
@@ -430,7 +554,67 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
         reqs.sdma_queue_count = args.sdma_queues
     dc = dev_comm if dev_comm is not None else comm.create_dev_comm(reqs)
 
-    if needs_staging:
+    use_triton = args.gemm_impl == "triton"
+    bf16 = args.quant == "bf16"
+    if bf16 and not use_triton:
+        # The bf16 GEMM (kernels_fused_bf16.py): the same walk, staging map and
+        # tail as the fp8 one; on gemm-only's unstaged config, the plain GEMM.
+        # Its launch takes no scales.
+        from mori.ops.gemm_a2a.kernels_fused_bf16 import compile_bf16_gemm_a2a
+
+        if args.mode == "gemm-to-window" or args.staging_store != "buffer":
+            raise SystemExit(
+                "--quant bf16 takes neither gemm-to-window nor --staging-store copy"
+            )
+        if stamp_off:
+            raise SystemExit("--quant bf16 has no --timeline")
+        launch_bf16 = PinnedLaunch(
+            compile_bf16_gemm_a2a(
+                cfg,
+                rank,
+                K=args.k,
+                BLOCK_M=args.block_m,
+                BLOCK_N=args.block_n,
+                waves_per_eu=args.waves_per_eu,
+                xcd_swizzle=args.xcd_swizzle,
+                rotated=args.rotated,
+                n_stripe=args.n_stripe,
+                fuse=args.mode == "fused-sdma",
+                chunks=chunks,
+                sdma_queues=args.sdma_queues,
+                self_to_recv=args.mode != "split-rccl",
+                war_credit=not args.no_war_credit,
+                emit_put=not args.no_put,
+                ctr_order=args.ctr_order,
+                sched_off=cfg.sched_off if P.sched_codes is not None else 0,
+            )
+        )
+
+        def gemm(A, B_T, C, _sa, _sb, c_m, c_n, dc_ptr, win_h, stream=None):
+            launch_bf16(A, B_T, C, c_m, c_n, dc_ptr, win_h, stream=stream)
+
+    elif use_triton:
+        # The Triton fp8 GEMM on the hooks: the same walk, staging map and tail
+        # as the FlyDSL kernel's, from the same bitcode. Unstaged it is the
+        # kernel unchanged.
+        from mori.ops.gemm_a2a.kernels_triton import compile_triton_gemm_a2a
+
+        gemm = compile_triton_gemm_a2a(
+            cfg,
+            rank,
+            K=args.k,
+            quant=args.quant,
+            fuse=args.mode == "fused-sdma",
+            self_to_recv=args.mode != "split-rccl",
+            sdma_queues=args.sdma_queues,
+            n_stripe=args.n_stripe,
+            war_credit=not args.no_war_credit,
+            emit_put=not args.no_put,
+            ctr_order=args.ctr_order,
+            config=P.triton_cfg,
+            order=args.triton_order,
+        )
+    elif needs_staging:
         # The same kernel for every staging mode, differing only in whether the
         # epilogue posts the puts. That is the point of a split baseline:
         # one changed thing, not two.
@@ -456,6 +640,8 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             stamp_off=stamp_off,
             war_credit=not args.no_war_credit,
             emit_put=not args.no_put,
+            ctr_order=args.ctr_order,
+            sched_off=cfg.sched_off if P.sched_codes is not None else 0,
         )
     else:
         gemm = compile_gemm_local(
@@ -470,7 +656,12 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             swap_ab=args.swap_ab,
             permlane=args.permlane,
         )
-    if needs_staging and args.staging_store == "copy":
+    if not (use_triton or bf16):
+        gemm = PinnedLaunch(gemm)  # an unpinned eager call re-traces on FlyDSL 0.5
+    if use_triton and needs_staging:
+        # The Triton kernel's staging map addresses the window from its base.
+        c_for_gemm = from_gpu_ptr(mem.ptr, (alloc_bytes // 2,), torch.bfloat16)
+    elif needs_staging and args.staging_store == "copy":
         # The copy path's descriptor is the staging region, so that is what
         # the kernel's C argument has to be.
         # staging and recv, as one contiguous descriptor: the store
@@ -482,13 +673,19 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
         )
     else:
         c_for_gemm = c
-    a_i8 = a.contiguous().view(torch.int8).view(-1)
-    b_i8 = b_shuf.contiguous().view(torch.int8).view(-1)
+    # bf16 goes in as int16 views (make_bf16_buffer_tensor), fp8 as int8.
+    op_view = torch.int16 if bf16 else torch.int8
+    a_i8 = a.contiguous().view(op_view).view(-1)
+    b_i8 = b_shuf.contiguous().view(op_view).view(-1)
     c_flat = c_for_gemm.reshape(-1)
     # The kernel indexes both scale buffers linearly, so it needs the
     # *physical* element order. sa is logically [M, K/128] but column-major,
     # so its physical order is sa.t().
-    if args.quant == "blockscale":
+    if use_triton:
+        # The Triton kernels read the scales through their strides, in the shapes
+        # make_operands built.
+        sa_arg, sb_arg = sa, sb
+    elif args.quant == "blockscale":
         sa_arg = sa.t().reshape(-1).contiguous()
         sb_arg = sb.reshape(-1).contiguous()
     elif args.quant == "mxfp8":
@@ -503,14 +700,17 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
         sa_arg, sb_arg = sa, sb
 
     parts = (
-        build_sdma_phases(
-            cfg,
-            rank,
-            queues=args.sdma_queues,
-            stamp_off=stamp_off,
-            stamp_drain=stamp_drain,
-            war_credit=not args.no_war_credit,
-        )
+        {
+            name: PinnedLaunch(fn)
+            for name, fn in build_sdma_phases(
+                cfg,
+                rank,
+                queues=args.sdma_queues,
+                stamp_off=stamp_off,
+                stamp_drain=stamp_drain,
+                war_credit=not args.no_war_credit,
+            ).items()
+        }
         if needs_sdma
         else None
     )
@@ -608,6 +808,10 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
                 flush=True,
             )
 
+    if args.print_hash:
+        got = c if args.mode == "gemm-only" else recv
+        tag = f"{args.mode}{'-triton' if args.gemm_impl == 'triton' else ''}-m{args.m}"
+        print(f"OUTHASH {tag} rank={rank} {_outhash(got)}", flush=True)
     us = _median_us(once, args.warmup, args.iters, graph=not args.no_graph)
     stamps = None
     if args.timeline:
@@ -685,11 +889,17 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "n": args.n,
             "k": args.k,
             "quant": args.quant,
+            "gemm_impl": args.gemm_impl,
+            "triton_order": args.triton_order if args.gemm_impl == "triton" else None,
+            "gemm_config": P.triton_cfg,
             "world_size": world_size,
             "shard_n": cfg.shard_n,
             "block_m": args.block_m,
             "chunks": chunks,
             "chunk_plan": list(cfg.chunk_tiles) if needs_sdma else [],
+            "chunk_rule": args.chunk_rule,
+            "ctr_order": args.ctr_order,
+            "schedule": "boundary" if P.sched_codes is not None else "rotated",
             "us": max(g["us"] for g in gathered),
             "rel_l2": rel_l2,
             "validated": all(g["ok"] for g in gathered),
@@ -700,6 +910,15 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
         return result
 
     return None
+
+
+def _outhash(t):
+    """sha256 of a tensor's bytes, for a bit-exact A/B of two builds."""
+    import hashlib
+
+    return hashlib.sha256(
+        t.contiguous().view(-1).view(torch.uint8).cpu().numpy().tobytes()
+    ).hexdigest()
 
 
 def run(args) -> int:
@@ -731,14 +950,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-m", type=int, default=2048)
     p.add_argument("-n", type=int, default=18432)
     p.add_argument("-k", type=int, default=8192)
-    p.add_argument("--quant", choices=("ptpc", "blockscale", "mxfp8"), default="ptpc")
+    p.add_argument(
+        "--quant",
+        choices=("ptpc", "blockscale", "mxfp8", "bf16"),
+        default="ptpc",
+        help="the operands: fp8 with ptpc / blockscale / mxfp8 scales, or bf16 "
+        "(kernels_fused_bf16.py; no scales)",
+    )
     p.add_argument(
         "--block-m",
         type=int,
         default=0,
         help="0 picks the tile from the shape (layout.default_block_m)",
     )
-    p.add_argument("--block-n", type=int, default=256)
+    p.add_argument(
+        "--block-n",
+        type=int,
+        default=0,
+        help="0: 256, or 128 for --quant bf16 when n/world is not a multiple of 256",
+    )
     p.add_argument("--waves-per-eu", type=int, default=2)
     p.add_argument("--xcd-swizzle", type=int, default=0)
     p.add_argument("--swap-ab", action=argparse.BooleanOptionalAction, default=True)
@@ -751,6 +981,45 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="row tiles per chunk, comma-separated, e.g. 1,3,8,3,1; must sum to "
         "m/block_m and overrides --chunks",
+    )
+    p.add_argument(
+        "--chunk-rule",
+        choices=("", "waves"),
+        default="",
+        help="waves: one chunk per GEMM wave (layout.waves_chunk_plan), "
+        "GemmA2AOp's default; fused-sdma only, overrides --chunks but not "
+        "--chunk-plan",
+    )
+    p.add_argument(
+        "--gemm-impl",
+        choices=("flydsl", "triton"),
+        default="flydsl",
+        help="the GEMM's language; both fuse through the cco fusion hooks. triton: "
+        "the Triton GEMM for the --quant (ptpc: _gemm_a8w8; blockscale: "
+        "_gemm_a8w8_blockscale; mxfp8: _gemm_afp8wfp8, 1x32 / 32x32) and its tuned "
+        "launch configuration, with the staging map (gemm-only: the kernel "
+        "unchanged). --block-m is its; no --schedule boundary",
+    )
+    p.add_argument(
+        "--triton-order",
+        choices=("hook", "own"),
+        default="hook",
+        help="--gemm-impl triton, fused: the hook's destination-rotated walk or "
+        "the kernel's own tile order (the tail is keyed by the tile)",
+    )
+    p.add_argument(
+        "--schedule",
+        choices=("rotated", "boundary", "auto"),
+        default="rotated",
+        help="fused-sdma's tile order: the kernel's own, layout.boundary_schedule "
+        "where it applies, or auto (layout.default_schedule, GemmA2AOp's default); "
+        "the result row says which ran",
+    )
+    p.add_argument(
+        "--ctr-order",
+        choices=("monotonic", "acq_rel"),
+        default="monotonic",
+        help="the chunk counter's ordering; acq_rel is the earlier default",
     )
     p.add_argument("--staging-store", choices=("buffer", "copy"), default="buffer")
     p.add_argument("--sdma-queues", type=int, default=1)
@@ -770,6 +1039,11 @@ def build_parser() -> argparse.ArgumentParser:
         "by construction and validation is skipped",
     )
     p.add_argument("--skip-validation", action="store_true")
+    p.add_argument(
+        "--print-hash",
+        action="store_true",
+        help="print OUTHASH <tag> rank=<r> <sha256> of the validated output",
+    )
     p.add_argument(
         "--no-war-credit",
         action="store_true",

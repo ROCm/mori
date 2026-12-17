@@ -21,8 +21,10 @@
 // SOFTWARE.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -63,6 +65,20 @@ struct ObjectExtent {
   uint64_t offset = 0;
   uint64_t length = 0;
 };
+
+// [first byte, last byte) of nonempty ranges; an empty extent means no ranges.
+inline ObjectExtent ReadExtent(const std::vector<size_t>& sizes,
+                               const std::vector<size_t>& offsets) {
+  uint64_t lo = std::numeric_limits<uint64_t>::max();
+  uint64_t hi = 0;
+  for (size_t r = 0; r < sizes.size() && r < offsets.size(); ++r) {
+    if (sizes[r] == 0) continue;
+    lo = std::min<uint64_t>(lo, offsets[r]);
+    hi = std::max<uint64_t>(hi, static_cast<uint64_t>(offsets[r]) + sizes[r]);
+  }
+  if (hi <= lo) return ObjectExtent{};
+  return ObjectExtent{lo, hi - lo};
+}
 
 struct TierCapacity {
   uint64_t total_bytes = 0;
@@ -220,10 +236,33 @@ struct EvictionOffer {
   }
 };
 
+/// What a process that keeps a faster cache of its own above this node's store
+/// (the L1 GPU pools of the standalone server) asks of the store's eviction on
+/// this node.  The store stays the one that decides when it evicts and does
+/// the evicting; these only let it choose better victims and say what it took.
+/// Every hook is called from the store's eviction threads with none of the
+/// store's locks held, and may be called from several threads at once.
+struct LocalEvictionHooks {
+  /// Keys the store should evict first when it has to free `bytes`: objects
+  /// the caller still holds in its own cache, so nothing is lost with them.
+  /// The hottest first; fewer than asked for, or none, is fine -- the store's
+  /// own order covers the rest.  Empty function: the store's own order only.
+  /// Asked on the store's eviction thread, each time the last answer runs out:
+  /// it must answer from memory, in bounded time.
+  std::function<std::vector<EvictionOffer>(uint64_t bytes)> candidates;
+  /// The store is about to drop `keys` from this node (they may still be
+  /// readable until `dropped` comes).
+  std::function<void(const std::vector<std::string>& keys)> will_drop;
+  /// What became of the keys last named to `will_drop`, and of keys a failed
+  /// demotion dropped: gone[i] says no copy of keys[i] is left on this node.
+  std::function<void(const std::vector<std::string>& keys, const std::vector<bool>& gone)> dropped;
+  /// Everything stored on this node was removed (`Clear`).
+  std::function<void()> cleared;
+};
+
 // Ordering hint for IMasterMetadataStore::EnumerateEvictionCandidates.  This is
 // a performance affordance, NOT eviction policy: it only tells the store what
-// order to return rows in so a backend with an index (e.g. a Redis ZSET keyed
-// by last_accessed_at) can serve the cheapest top-N rows instead of shipping
+// order to return rows in, so it can return the cheapest top-N rows instead of
 // every candidate.  The actual victim decision belongs to MasterEvictStrategy.
 enum class EvictionOrder : int {
   kNone = 0,                   // no ordering guarantee; store returns in any order

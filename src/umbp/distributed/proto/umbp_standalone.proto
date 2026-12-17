@@ -19,6 +19,8 @@ service UMBPStandalone {
   rpc BatchPrefetch(BatchKeysRequest) returns (CountResponse);
   // IUMBPClient::BatchTouch; a server without it answers UNIMPLEMENTED.
   rpc BatchTouch(BatchKeysRequest) returns (CountResponse);
+  // IUMBPClient::BatchRemove; a server without it answers UNIMPLEMENTED.
+  rpc BatchRemove(BatchKeysRequest) returns (CountResponse);
 
   rpc Clear(Empty) returns (BoolResponse);
   rpc Flush(Empty) returns (BoolResponse);
@@ -169,6 +171,9 @@ enum MemoryKind {
   MEMORY_KIND_HOST_SHM = 0;
   MEMORY_KIND_GPU_IPC = 1;
   MEMORY_KIND_VIRTUAL = 2;
+  // A HIP GEM allocator buffer, which has no IPC handle: its dma-buf went over the fd
+  // socket (FdRegistrationGpu) first, keyed by client_id, device_id and alloc_base.
+  MEMORY_KIND_GPU_DMABUF = 3;
 }
 
 message RegisterMemoryRequest {

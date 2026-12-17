@@ -102,11 +102,11 @@ set(UMBP_CORE_SRCS
     local/tiers/tier_backend.cpp
     local/tiers/host_registration.cpp
     local/tiers/device_gather.hip
+    local/tiers/hsa_batch_copy.cpp
     local/host_mem_allocator.cpp
     local/tiers/ssd_tier.cpp
     local/tiers/sharded_ssd_tier.cpp
     local/tiers/ssd_backend_factory.cpp
-    local/tiers/dummy_ssd_tier.cpp
     storage/spdk/offset_allocator.cpp)
 
 # SPDK Proxy client (shared memory IPC, no SPDK dependency — Linux only)
@@ -127,6 +127,9 @@ target_link_libraries(umbp_core PRIVATE pthread)
 # in a kernel, so the core library needs the HIP runtime. PUBLIC because no
 # tier header exposes HIP types but device_gather.hip is linked in.
 target_link_libraries(umbp_core PUBLIC hip::host)
+# hsa_batch_copy.cpp drives ROCr's batch copy directly.
+find_package(hsa-runtime64 REQUIRED)
+target_link_libraries(umbp_core PUBLIC hsa-runtime64::hsa-runtime64)
 if(UNIX)
   target_link_libraries(umbp_core PRIVATE rt)
 endif()
@@ -412,7 +415,6 @@ add_library(
   distributed/benchmark/workload_trace.cpp
   distributed/benchmark/workload_trace_recorder.cpp
   distributed/master/in_memory_master_metadata_store.cpp
-  distributed/master/master_metadata_store_factory.cpp
   distributed/master/master_server.cpp
   distributed/master/master_client.cpp
   distributed/master/rpc_latency_timer.cpp
@@ -451,6 +453,7 @@ add_library(
   distributed/distributed_client.cpp
   standalone/external_kv_identity_client.cpp
   standalone/ipc.cpp
+  standalone/l1_backing_store.cpp
   standalone/standalone_process_client.cpp
   standalone/standalone_server.cpp)
 add_dependencies(umbp_common umbp_workload_proto)
@@ -483,13 +486,13 @@ target_compile_features(umbp_common PUBLIC cxx_std_17)
 # of its own so an engine process can load the client without the rest of the
 # distributed stack (mori_io, the master/peer protos).
 add_library(umbp_l1 STATIC ${UMBP_L1_PROTO_SRCS} ${UMBP_L1_GRPC_SRCS} l1/l1_pool.cpp
-                           l1/l1_service.cpp)
+                           l1/l1_service.cpp l1/l1_fabric.cpp)
 set_target_properties(umbp_l1 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(
   umbp_l1 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${UMBP_PROTO_GEN_DIR}
                  ${_PROTOBUF_INCLUDE_DIR})
 target_include_directories(umbp_l1 BEFORE PUBLIC "${_PROTOBUF_COMPAT_DIR}")
-target_link_libraries(umbp_l1 PUBLIC mori_logging hip::host ${_PROTOBUF_LIBS}
+target_link_libraries(umbp_l1 PUBLIC mori_logging hip::host mori_fabric_helpers ${_PROTOBUF_LIBS}
                                      ${_GRPCPP_LIB})
 target_compile_features(umbp_l1 PUBLIC cxx_std_17)
 target_link_libraries(umbp_common PUBLIC umbp_l1)
@@ -521,6 +524,13 @@ if(BUILD_UMBP_L1_PYTHON)
   target_include_directories(mori_umbp_l1 PRIVATE ${Python_INCLUDE_DIRS}
                                                   ${_UMBP_L1_PYBIND11_INCLUDE})
   target_link_libraries(mori_umbp_l1 PRIVATE umbp_l1)
+  # Hide definitions from the static L1/fabric libraries as well as the pybind
+  # object. An application's older libmori_io may export identically named
+  # helpers with incompatible C++ layouts (for example ReadVpodKey).
+  # PyInit_mori_umbp_l1 lives in the module object and remains exported.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(mori_umbp_l1 PRIVATE LINKER:--exclude-libs,ALL)
+  endif()
 endif()
 
 # ---------- Optional hipfile GDS transfer engine -----------------------------
@@ -555,53 +565,6 @@ if(TARGET hip::hipfile)
   target_compile_definitions(umbp_common PUBLIC UMBP_ENABLE_GDS)
 else()
   message(STATUS "[UMBP] hipfile not found — GDS transfer engine disabled")
-endif()
-
-# ---------- Optional Redis / RESP master metadata backend --------------------
-# Makes the master stateless by storing all metadata in an external RESP store
-# (Redis / Dragonfly / Valkey). OFF by default so existing builds are
-# unaffected; enable with -DUSE_REDIS_BACKEND=ON. The RESP client seam is built
-# on hiredis (RespClient isolates the client library from the store).
-option(USE_REDIS_BACKEND
-       "Build the RESP-compatible Redis master metadata backend" OFF)
-if(USE_REDIS_BACKEND)
-  find_path(HIREDIS_INCLUDE_DIR hiredis/hiredis.h REQUIRED)
-  find_library(HIREDIS_LIB NAMES hiredis REQUIRED)
-  message(
-    STATUS
-      "UMBP Redis backend ENABLED (hiredis lib: ${HIREDIS_LIB}, include: ${HIREDIS_INCLUDE_DIR})"
-  )
-
-  # redis-plus-plus (3rdparty submodule) — the cluster/sentinel/pooling-capable
-  # client the Redis backend standardizes on. Built from source so any build
-  # image works without an extra system package; only the client library needs
-  # a submodule (hiredis stays the system lib). Static + PIC (umbp_common is
-  # linked into the shared pybind module), C++17, tests off. The store code does
-  # not depend on it yet (that migration is a later step); building it here
-  # de-risks the dependency (toolchain, -Werror, link) before the seam rebase.
-  set(_REDISPP_DIR "${CMAKE_SOURCE_DIR}/3rdparty/redis-plus-plus")
-  if(NOT EXISTS "${_REDISPP_DIR}/CMakeLists.txt")
-    message(
-      FATAL_ERROR
-        "USE_REDIS_BACKEND=ON but 3rdparty/redis-plus-plus is empty; run "
-        "'git submodule update --init --recursive 3rdparty/redis-plus-plus'")
-  endif()
-  set(REDIS_PLUS_PLUS_BUILD_TEST OFF CACHE BOOL "" FORCE)
-  set(REDIS_PLUS_PLUS_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-  set(REDIS_PLUS_PLUS_BUILD_STATIC ON CACHE BOOL "" FORCE)
-  set(REDIS_PLUS_PLUS_CXX_STANDARD 17 CACHE STRING "" FORCE)
-  add_subdirectory("${_REDISPP_DIR}"
-                   "${CMAKE_BINARY_DIR}/3rdparty/redis-plus-plus")
-
-  target_sources(
-    umbp_common PRIVATE distributed/master/redis/resp_client.cpp
-                        distributed/master/redis/resp_cluster_client.cpp
-                        distributed/master/redis_master_metadata_store.cpp)
-  target_include_directories(umbp_common PRIVATE ${HIREDIS_INCLUDE_DIR})
-  # redis++_static carries its own (and hiredis') include dirs; link it before
-  # hiredis so the static archive's hiredis symbols resolve.
-  target_link_libraries(umbp_common PUBLIC redis++_static ${HIREDIS_LIB})
-  target_compile_definitions(umbp_common PUBLIC USE_REDIS_BACKEND)
 endif()
 
 if(MORI_UMBP_TESTING)

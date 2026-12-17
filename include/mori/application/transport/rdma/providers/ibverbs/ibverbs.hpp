@@ -22,6 +22,7 @@
 #pragma once
 
 #include <mutex>
+#include <utility>
 
 #include "infiniband/verbs.h"
 #include "mori/application/transport/rdma/rdma.hpp"
@@ -31,13 +32,14 @@ namespace application {
 
 class IBVerbsDeviceContext : public RdmaDeviceContext {
  public:
-  IBVerbsDeviceContext(RdmaDevice* rdma_device, ibv_pd* inPd);
+  IBVerbsDeviceContext(RdmaDevice* rdma_device, ibv_pd* inPd, bool ownsPd = true);
   ~IBVerbsDeviceContext() override;
 
   virtual RdmaEndpoint CreateRdmaEndpoint(const RdmaEndpointConfig&) override;
   virtual void ConnectEndpoint(const RdmaEndpointHandle& local, const RdmaEndpointHandle& remote,
                                uint32_t qpId = 0) override;
   bool DestroyRdmaEndpointNoThrow(const RdmaEndpoint&) noexcept override;
+  bool SupportsEndpointDestroy() const override { return true; }
   bool ModifyEndpointToErrorNoThrow(const RdmaEndpoint&) noexcept override;
 
   struct ProxyRecvInfo {
@@ -46,13 +48,25 @@ class IBVerbsDeviceContext : public RdmaDeviceContext {
     uint32_t count;
   };
   ProxyRecvInfo GetProxyRecvInfo(uint32_t qpn) const;
+  // Off: later ConnectEndpoint calls skip the shmem proxy's receive buffer (for QPs
+  // that never receive).
+  void SetProxyRecvBuffersEnabled(bool enabled) { proxyRecvBuffersEnabled = enabled; }
 
  private:
+  struct ProxyRecvBuffer {
+    ProxyRecvInfo info;
+    ibv_mr* mr;
+  };
+  void FreeProxyRecvBufferLocked(uint32_t qpn);  // caller holds poolMu
+
   mutable std::mutex poolMu;
   std::unordered_map<void*, ibv_cq*> cqPool;
   std::unordered_map<uint32_t, ibv_qp*> qpPool;
   std::vector<ibv_comp_channel*> compChPool;
-  std::unordered_map<uint32_t, ProxyRecvInfo> proxyRecvInfo;
+  std::unordered_map<uint32_t, ProxyRecvBuffer> proxyRecvBuffers;
+  bool proxyRecvBuffersEnabled{true};
+  // Atomic internal buffer of each QP that has one, freed with the QP.
+  std::unordered_map<uint32_t, std::pair<void*, ibv_mr*>> atomicIbufs;
 };
 
 class IBVerbsDevice : public RdmaDevice {

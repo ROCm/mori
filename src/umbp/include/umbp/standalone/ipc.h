@@ -31,7 +31,10 @@
 namespace mori::umbp::standalone {
 
 constexpr uint32_t kFdRegistrationMagic = 0x554d4250;  // "UMBP"
-constexpr uint32_t kFdRegistrationVersion = 1;
+constexpr uint32_t kFdRegistrationVersion = 1;         // a host shm fd
+// A GPU buffer's dma-buf (a HIP GEM allocator buffer, which has no IPC handle): the
+// message is followed by an FdRegistrationGpu.
+constexpr uint32_t kFdRegistrationGpuDmabufVersion = 2;
 constexpr size_t kClientIdBytes = 64;
 
 struct FdRegistrationMessage {
@@ -39,7 +42,13 @@ struct FdRegistrationMessage {
   uint32_t version = kFdRegistrationVersion;
   char client_id[kClientIdBytes] = {};
   uint64_t worker_base = 0;
-  uint64_t size = 0;
+  uint64_t size = 0;  // for a dma-buf, the whole buffer's
+};
+
+struct FdRegistrationGpu {
+  int32_t device_id = -1;
+  uint32_t reserved = 0;
+  uint64_t alloc_base = 0;  // the buffer's base in the worker
 };
 
 std::string UnixPathFromGrpcAddress(const std::string& address);
@@ -48,9 +57,13 @@ std::string DefaultStandaloneAddress();
 
 bool EnsureParentDirectory(const std::string& path, std::string* error = nullptr);
 
+// With gpu, sends a version-2 (GPU dma-buf) registration.
 int SendFdRegistration(const std::string& socket_path, int fd, const std::string& client_id,
-                       uintptr_t worker_base, size_t size, int timeout_ms, std::string* error);
-int RecvFdRegistration(int socket_fd, FdRegistrationMessage* message, std::string* error);
+                       uintptr_t worker_base, size_t size, int timeout_ms, std::string* error,
+                       const FdRegistrationGpu* gpu = nullptr);
+// Accepts both versions; a version-2 message needs gpu, which receives its extension.
+int RecvFdRegistration(int socket_fd, FdRegistrationMessage* message, std::string* error,
+                       FdRegistrationGpu* gpu = nullptr);
 
 bool SendStatus(int socket_fd, int32_t status, std::string* error = nullptr);
 bool RecvStatus(int socket_fd, int32_t* status, std::string* error = nullptr);

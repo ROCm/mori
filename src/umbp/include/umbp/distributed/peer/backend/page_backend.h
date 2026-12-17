@@ -139,7 +139,7 @@ class HostPageMemorySource final : public PageMemorySource {
 };
 
 // One medium's (DRAM or HBM) peer-owned allocator + key map.  One instance ==
-// one medium: the tier is the identity of the object (design doc §3), which is
+// one medium: the tier is the identity of the object, which is
 // why no method below takes a TierType — PeerDramAllocator's internal
 // map<TierType, ...> is gone, relocated to BackendRegistry (one PageBackend
 // instance per registry entry).
@@ -165,8 +165,7 @@ class HostPageMemorySource final : public PageMemorySource {
 // MediumBackend is the only base: the Phase 2 transitional second base
 // (OwnedLocationSource) is gone, along with the type itself — MasterClient now
 // consumes BackendRegistry directly and MediumBackend carries the heartbeat
-// event contract (design doc §3, "this interface absorbs the existing
-// OwnedLocationSource").
+// event contract.
 class PageBackend : public MediumBackend {
  public:
   // Buffers already known (bases/descs supplied by the caller at
@@ -175,7 +174,7 @@ class PageBackend : public MediumBackend {
   // Init() on an instance built this way is a no-op success (already
   // configured).  Production backends use the OwnershipConfig constructor
   // below instead, so no buffer pointer ever crosses PoolClientConfig
-  // (design doc §1 item 4 / Phase 2b).
+  // (backend-agnostic refactor Phase 2b).
   struct TierConfig {
     std::vector<uint64_t> buffer_sizes;
     std::vector<std::vector<uint8_t>> buffer_descs;  // packed mori::io::MemoryDesc bytes
@@ -187,7 +186,7 @@ class PageBackend : public MediumBackend {
   // Ownership config: sizes only.  Init(TransferEngine*) self-allocates one
   // HostMemAllocator buffer per entry and registers it with the engine —
   // PageBackend is the allocator now, not a bookkeeper over memory handed to
-  // it from outside (design doc §1 item 4).
+  // it from outside.
   struct OwnershipConfig {
     std::vector<uint64_t> buffer_sizes;
     bool use_hugepages = false;
@@ -265,6 +264,8 @@ class PageBackend : public MediumBackend {
 
   std::vector<AllocateResult> BatchAllocate(const std::vector<AllocateRequest>& entries) override;
   std::vector<CommitResult> BatchCommit(const std::vector<CommitRequest>& entries) override;
+  bool BeginOwnerPull(uint64_t slot_id) override;
+  CommitResult FinishOwnerPull(uint64_t slot_id, const std::string& key, bool copied) override;
   std::vector<bool> BatchAbort(const std::vector<uint64_t>& slot_ids) override;
   std::vector<ResolvedEntry> BatchResolve(
       const std::vector<std::string>& keys, bool include_descs, bool allow_file_refs = false,
@@ -286,8 +287,8 @@ class PageBackend : public MediumBackend {
   TransferRef BufferRef(uint32_t buffer_index) const override;
 
   // ==================== Single-key convenience ====================
-  // NOT part of MediumBackend (design doc §3: "single-key Allocate/Commit/
-  // Abort/Resolve — the single-key RPCs are served by one-element batches").
+  // NOT part of MediumBackend: the single-key Allocate/Commit/Abort/Resolve
+  // RPCs are served by one-element batches there.
   // Kept as dedicated (non-wrapping) methods for the hot single-key path in
   // PoolClient/PeerServiceServer — same shape as before, minus the tier
   // parameter.  `descs` is left empty on the AllocateResult/ResolvedEntry
@@ -326,6 +327,8 @@ class PageBackend : public MediumBackend {
   // Moves held keys to the recent end of the order, as a read would, without
   // the read's lease.  0 until TrackEvictionOrder().
   size_t Touch(const std::vector<std::string>& keys) override;
+  std::vector<bool> Lease(const std::vector<std::string>& keys,
+                          std::chrono::milliseconds ttl) override;
 
   // ==================== Reaper ====================
 
@@ -346,6 +349,7 @@ class PageBackend : public MediumBackend {
     // Snapshot of allocator_generation_ at Allocate().  Commit() rejects
     // slots whose generation no longer matches the current.
     uint64_t generation = 0;
+    bool owner_pull = false;  // Held until copy completion is confirmed, never by TTL.
   };
 
   struct OwnedSlot {

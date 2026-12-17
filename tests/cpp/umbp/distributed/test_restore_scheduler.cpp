@@ -21,8 +21,10 @@
 // SOFTWARE.
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
+#include <sys/mman.h>
 
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -31,6 +33,7 @@
 #include "umbp/common/aligned_buffer.h"
 #include "umbp/common/device_gather.h"
 #include "umbp/common/host_registration.h"
+#include "umbp/distributed/transfer/plan_builder.h"
 #include "umbp/distributed/transfer/restore_scheduler.h"
 #include "umbp/distributed/transfer/transfer_engine.h"
 
@@ -47,6 +50,15 @@ TransferPlan HostToDevicePlan(int destination = 0) {
   plan.dst_offsets = {0};
   plan.sizes = {8};
   return plan;
+}
+
+// Adds one range to a plan the way HbmCopyEngine's plan builder does: cut where
+// the host side crosses a registration piece. The scheduler depends on it, as
+// no device alias covers two pieces, and the heap puts a buffer across such a
+// boundary now and then.
+void AppendRange(TransferPlan* plan, size_t src_offset, size_t dst_offset, size_t bytes) {
+  AppendWithinHostPieces(plan, TransferItem{plan->src, src_offset, plan->dst, dst_offset, bytes, 0},
+                         HostRegistrationChunkBytes());
 }
 
 void* UnexpectedMapping(const void*, size_t, int) {
@@ -132,9 +144,8 @@ TEST(RestoreScheduler, RestoresHostDataIntoDestinationGpu) {
   plan.dst =
       TransferRef::HostBytes(destination.get(), kBytes, mori::io::MemoryLocationType::GPU, 0);
   // Swap the two halves to check that source and destination offsets are honored.
-  plan.src_offsets = {0, kHalf};
-  plan.dst_offsets = {kHalf, 0};
-  plan.sizes = {kHalf, kHalf};
+  AppendRange(&plan, 0, kHalf, kHalf);
+  AppendRange(&plan, kHalf, 0, kHalf);
   auto map_host = [&](const void* host, size_t bytes, int device) {
     return registration.DeviceAddress(host, bytes, device);
   };
@@ -145,6 +156,62 @@ TEST(RestoreScheduler, RestoresHostDataIntoDestinationGpu) {
   ASSERT_EQ(hipMemcpy(copied.data(), destination.get(), kBytes, hipMemcpyDeviceToHost), hipSuccess);
   EXPECT_EQ(std::memcmp(copied.data(), source.data() + kHalf, kHalf), 0);
   EXPECT_EQ(std::memcmp(copied.data() + kHalf, source.data(), kHalf), 0);
+}
+
+// The source crosses a host registration piece inside a chunk. The heap puts a
+// buffer there only by chance, so this one is placed.
+TEST(RestoreScheduler, RestoresSourceAcrossRegistrationPieces) {
+  int devices = 0;
+  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) GTEST_SKIP() << "no GPU";
+  if (!DeviceGatherEnabled()) GTEST_SKIP() << "gather kernel disabled";
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+
+  constexpr size_t kBytes = 1 << 20;
+  constexpr size_t kChunk = 64 << 10;
+  const size_t piece = HostRegistrationChunkBytes();
+  if (piece > (size_t{1} << 30)) GTEST_SKIP() << "registration pieces too large to cross";
+
+  // Address space only: two pieces' worth always holds a boundary with room on
+  // both sides.
+  struct Reservation {
+    void* base;
+    size_t bytes;
+    ~Reservation() {
+      if (base != MAP_FAILED) munmap(base, bytes);
+    }
+  } reservation{
+      mmap(nullptr, 2 * piece, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0),
+      2 * piece};
+  ASSERT_NE(reservation.base, MAP_FAILED);
+  uintptr_t boundary = (reinterpret_cast<uintptr_t>(reservation.base) / piece + 1) * piece;
+  if (boundary - reinterpret_cast<uintptr_t>(reservation.base) < kBytes) boundary += piece;
+  // One page past a chunk edge, so a chunk has bytes on both sides.
+  constexpr size_t kBeforeBoundary = kBytes / 2 + 4096;
+  char* source = reinterpret_cast<char*>(boundary - kBeforeBoundary);
+  ASSERT_EQ(mprotect(source, kBytes, PROT_READ | PROT_WRITE), 0);
+  for (size_t i = 0; i < kBytes; ++i) source[i] = static_cast<char>((i * 37 + i / 4096) % 251);
+  HostTierRegistration registration(source, kBytes);
+  if (!registration.GatherableOn(0)) GTEST_SKIP() << "host region not gatherable";
+
+  void* ptr = nullptr;
+  ASSERT_EQ(hipMalloc(&ptr, kBytes), hipSuccess);
+  std::unique_ptr<void, decltype(&hipFree)> destination(ptr, hipFree);
+  ASSERT_EQ(hipMemset(ptr, 0, kBytes), hipSuccess);
+  ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
+
+  TransferPlan plan;
+  plan.src = TransferRef::HostBytes(source, kBytes);
+  plan.dst = TransferRef::HostBytes(ptr, kBytes, mori::io::MemoryLocationType::GPU, 0);
+  AppendRange(&plan, 0, 0, kBytes);
+  ASSERT_EQ(plan.sizes, (std::vector<size_t>{kBeforeBoundary, kBytes - kBeforeBoundary}));
+  auto map_host = [&](const void* host, size_t bytes, int device) {
+    return registration.DeviceAddress(host, bytes, device);
+  };
+  ASSERT_TRUE(TryStripedRestore({plan}, map_host, kChunk));
+
+  std::vector<char> copied(kBytes);
+  ASSERT_EQ(hipMemcpy(copied.data(), ptr, kBytes, hipMemcpyDeviceToHost), hipSuccess);
+  EXPECT_EQ(std::memcmp(copied.data(), source, kBytes), 0);
 }
 
 TEST(RestoreScheduler, ConcurrentRestoresReachTheirOwnDestinations) {
@@ -175,9 +242,7 @@ TEST(RestoreScheduler, ConcurrentRestoresReachTheirOwnDestinations) {
     auto& plan = plans[destination];
     plan.src = TransferRef::HostBytes(sources[destination].data(), kBytes);
     plan.dst = TransferRef::HostBytes(ptr, kBytes, mori::io::MemoryLocationType::GPU, destination);
-    plan.src_offsets = {0};
-    plan.dst_offsets = {0};
-    plan.sizes = {kBytes};
+    AppendRange(&plan, 0, 0, kBytes);
   }
 
   std::atomic<int> ready{0};
@@ -226,12 +291,14 @@ TEST(RestoreScheduler, StripedRestoreDrainsBeforeDirectFallback) {
   TransferPlan first;
   first.src = TransferRef::HostBytes(source.data(), kChunk);
   first.dst = TransferRef::HostBytes(ptr, 2 * kChunk, mori::io::MemoryLocationType::GPU, 0);
-  first.src_offsets = {0};
-  first.dst_offsets = {0};
-  first.sizes = {kChunk};
-  TransferPlan second = first;
+  AppendRange(&first, 0, 0, kChunk);
+  // Not registered, so it has no pieces to be cut at.
+  TransferPlan second;
   second.src = TransferRef::HostBytes(missing.data(), kChunk);
+  second.dst = first.dst;
+  second.src_offsets = {0};
   second.dst_offsets = {kChunk};
+  second.sizes = {kChunk};
 
   const auto launches_before = DeviceGatherLaunchCount();
   bool failed_after_submission = false;

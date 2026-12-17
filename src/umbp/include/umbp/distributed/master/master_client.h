@@ -160,7 +160,7 @@ class MasterClient : public MetricSink {
   void SetBackendRegistry(BackendRegistry* registry);
   void SetPeerPool(PeerPool* pool) { peer_pool_ = pool; }
 
-  // Weighted placement makes every same-tier instance reachable through one
+  // A tiered policy makes every same-tier instance reachable through one
   // tier route, so capacity heartbeats may aggregate them. Must be configured
   // before StartHeartbeat().
   void SetAggregateBackendCapacities(bool enabled) {

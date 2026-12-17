@@ -210,6 +210,14 @@ def run_backend(name, comm, rank, world, d):
         checks["older_handle_replay_weighted_combine"] = weighted_combine_ok(
             recv_c, ha, d["x_c"], d["u_a"], d["w_c"]
         )
+        # The routing is the handle's, whatever ids the replay is given: -1 where
+        # the handle routed moves no row and writes to no other rank.
+        recv_d, n_d, _ = dispatch(
+            d["x_c"], d["w_c"], torch.full_like(d["idx_a"], -1), routing=ha
+        )
+        checks["replay_routes_by_the_handle_not_the_ids"] = n_d == n_a and combine_ok(
+            recv_d, ha, d["x_c"], d["u_a"]
+        )
 
     op.close()
     failures = 0
