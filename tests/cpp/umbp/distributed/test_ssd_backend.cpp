@@ -312,8 +312,9 @@ class SsdInPlaceCrcTest : public SsdBackendTest {
     ASSERT_TRUE(dram->BatchCommit({CommitRequest{slot.slot_id, "k"}})[0].success);
 
     TierTransitionExecutor executor(&registry_, &engine_);
-    ASSERT_TRUE(executor.Execute("k", registry_.BackendId(dram), {registry_.BackendId(ssd_)},
-                                 /*remove_source=*/true)
+    ASSERT_TRUE(executor
+                    .Execute("k", registry_.BackendId(dram), {registry_.BackendId(ssd_)},
+                             /*remove_source=*/true)
                     .success);
     ASSERT_EQ(Samples(*ssd_, MORI_UMBP_METRIC_BACKEND_MEDIUM_EVENTS_TOTAL)["write_in_place"], 1u);
 

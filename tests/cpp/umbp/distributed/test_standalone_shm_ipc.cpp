@@ -27,15 +27,18 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1251,21 +1254,45 @@ TEST(StandaloneShmIpcTest, BatchRemoveDropsTheKeysTheServerHolds) {
   unlink(fd_path.c_str());
 }
 
+// Sets an environment variable, or unsets it for nullptr, until the end of
+// the scope.  Then it puts back the old value.
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+    if (const char* old = std::getenv(name)) old_ = old;
+    if (value) {
+      setenv(name, value, 1);
+    } else {
+      unsetenv(name);
+    }
+  }
+  ~ScopedEnv() {
+    if (old_) {
+      setenv(name_, old_->c_str(), 1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+
+ private:
+  const char* name_;
+  std::optional<std::string> old_;
+};
+
 // An auto-started server gets the verify_crc of the config that started it.
 // Before, verify_crc set in code reached only the client: the server used the
 // environment or the default.  The "server" here is a script that writes its
-// environment and exits.
+// environment and its pid, and exits.
 TEST(StandaloneShmIpcTest, AnAutoStartedServerGetsVerifyCrc) {
-  const auto dir = std::filesystem::temp_directory_path() /
-                   ("umbp_autostart_env_" + std::to_string(getpid()));
+  const auto dir =
+      std::filesystem::temp_directory_path() / ("umbp_autostart_env_" + std::to_string(getpid()));
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   const auto script = dir / "server.sh";
-  const auto dump = dir / "env.txt";
-  std::ofstream(script) << "#!/bin/sh\nenv > '" << dump.string() << ".tmp' && mv '"
-                        << dump.string() << ".tmp' '" << dump.string() << "'\n";
+  const std::string dump = (dir / "env.txt").string();
+  std::ofstream(script) << "#!/bin/sh\n{ env; echo \"SERVER_PID=$$\"; } > '" << dump
+                        << ".tmp' && mv '" << dump << ".tmp' '" << dump << "'\n";
   std::filesystem::permissions(script, std::filesystem::perms::owner_all);
-  ASSERT_EQ(setenv("UMBP_STANDALONE_BIN", script.c_str(), 1), 0);
 
   UMBPConfig config;
   config.ssd.verify_crc = false;  // not the default, so only the export can give it
@@ -1274,15 +1301,30 @@ TEST(StandaloneShmIpcTest, AnAutoStartedServerGetsVerifyCrc) {
   sp.auto_start = true;
   sp.startup_timeout_ms = 500;
   config.standalone_process = sp;
-  EXPECT_THROW(CreateUMBPClient(config), std::runtime_error) << "the script serves nothing";
-  unsetenv("UMBP_STANDALONE_BIN");
+  {
+    ScopedEnv bin("UMBP_STANDALONE_BIN", script.c_str());
+    // Only local rank 0 starts a server.  These are the variables that tell
+    // the local rank (IsLocalRankZero).  With none set, the rank is 0.
+    ScopedEnv local_rank("LOCAL_RANK", nullptr);
+    ScopedEnv ompi_rank("OMPI_COMM_WORLD_LOCAL_RANK", nullptr);
+    ScopedEnv slurm_rank("SLURM_LOCALID", nullptr);
+    ScopedEnv mpi_rank("MPI_LOCALRANKID", nullptr);
+    EXPECT_THROW(CreateUMBPClient(config), std::runtime_error) << "the script serves nothing";
+  }
 
   for (int i = 0; i < 100 && !std::filesystem::exists(dump); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   std::stringstream env;
   env << "\n" << std::ifstream(dump).rdbuf();  // each line now starts after a '\n'
-  EXPECT_NE(env.str().find("\nUMBP_SSD_VERIFY_CRC=0\n"), std::string::npos) << env.str();
+  const std::string text = env.str();
+  EXPECT_NE(text.find("\nUMBP_SSD_VERIFY_CRC=0\n"), std::string::npos) << text;
+  // The client does not keep the pid of the server that it started.  The
+  // script wrote it, so the test reaps the child here.
+  const size_t at = text.find("\nSERVER_PID=");
+  ASSERT_NE(at, std::string::npos) << text;
+  const pid_t pid = static_cast<pid_t>(std::stol(text.substr(at + 12)));
+  EXPECT_EQ(waitpid(pid, nullptr, 0), pid);
   std::filesystem::remove_all(dir);
 }
 

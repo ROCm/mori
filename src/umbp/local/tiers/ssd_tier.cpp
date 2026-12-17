@@ -424,8 +424,6 @@ void SSDTier::DropCorruptLocked(const std::string& key, uint64_t generation,
                                 std::vector<segment::Meta>* doomed) {
   const auto* meta = index_.FindKey(key);
   if (meta == nullptr || meta->generation != generation) return;
-  // The read came before the bytes of this record: a miss, not damage.
-  if (writing_.count(generation) != 0) return;
   const uint64_t segment_id = meta->segment_id;
   index_.EraseKey(key);
   CollectReclaimableLocked(segment_id, doomed);
@@ -435,8 +433,9 @@ void SSDTier::DropCorruptLocked(const std::string& key, uint64_t generation,
   }
 }
 
-void SSDTier::AfterRead(const std::string& key, uint64_t generation, ReadResult result) {
-  if (result != ReadResult::kCorrupt) return;
+void SSDTier::AfterRead(const std::string& key, uint64_t generation, bool writing,
+                        ReadResult result) {
+  if (result != ReadResult::kCorrupt || writing) return;
   std::vector<segment::Meta> doomed;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -457,6 +456,14 @@ bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
   // the record it replaces, which a failed write restores.
   std::vector<uint64_t> pinned;
   std::vector<segment::Meta> doomed;
+  // If the I/O throws, remove the write from writing_.  Else writing_ keeps a
+  // pointer to the destroyed `pr`, and EndReservationLocked uses it.
+  bool listed = false;
+  ScopeExit unlist([&] {
+    if (!listed) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    writing_.erase(pr.reservation.meta.generation);
+  });
   {
     // Phase 1b: reserve index space under mu_
     std::lock_guard<std::mutex> lock(mu_);
@@ -468,7 +475,8 @@ bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
       pinned.push_back(seg->id);
       if (pr.reservation.had_previous) pinned.push_back(pr.reservation.previous_meta.segment_id);
       for (uint64_t id : pinned) index_.PinSegment(id);
-      writing_.insert(pr.reservation.meta.generation);
+      writing_.emplace(pr.reservation.meta.generation, &pr.reservation);
+      listed = true;
     }
   }
   DisposeSegments(&doomed);
@@ -488,6 +496,7 @@ bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
   {
     std::lock_guard<std::mutex> lock(mu_);
     writing_.erase(pr.reservation.meta.generation);
+    listed = false;
     if (!ok) index_.RollbackWrite(pr.reservation);
     UnpinLocked(pinned, &doomed);
   }
@@ -541,6 +550,13 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
   std::vector<uint64_t> pinned;
   std::vector<segment::Meta> doomed;
   int write_fd = -1;
+  // If the I/O throws, remove the writes from writing_.  See Write.
+  bool listed = false;
+  ScopeExit unlist([&] {
+    if (!listed) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& p : prepared) writing_.erase(p.reservation.meta.generation);
+  });
   {
     // Phase 1b: reserve index/segment space under mu_ (cheap: no CRC, no copy).
     const auto t_lock = ssdperf::Now();
@@ -554,14 +570,16 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
       write_fd = seg->fd;
       prepared.reserve(keys.size());
       prepared_index.reserve(keys.size());
+      listed = true;
       // A key that does not fit is left false and the rest still go.
       for (size_t i = 0; i < keys.size(); ++i) {
         if (!writer_->Reserve(keys[i], sizes[i], seg, index_, &built[i])) continue;
         if (built[i].reservation.had_previous) {
           pinned.push_back(built[i].reservation.previous_meta.segment_id);
         }
-        writing_.insert(built[i].reservation.meta.generation);
+        // prepared has room for all keys, so the pointer stays valid.
         prepared.push_back(std::move(built[i]));
+        writing_.emplace(prepared.back().reservation.meta.generation, &prepared.back().reservation);
         prepared_index.push_back(i);
       }
       if (!prepared.empty()) pinned.push_back(seg->id);
@@ -603,6 +621,7 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
   {
     std::lock_guard<std::mutex> lock(mu_);
     for (const auto& p : prepared) writing_.erase(p.reservation.meta.generation);
+    listed = false;
     if (!ok) {
       // Newest first, so each rollback finds its record at the segment's tail
       // and can give the bytes back.
@@ -666,6 +685,7 @@ bool SSDTier::ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size
   uint32_t expected_crc = 0;
   bool crc_valid = true;
   uint64_t generation = 0;
+  bool writing = false;
   // The segment's fd is used below without mu_, so the segment must not be
   // deleted (and its fd closed, and the number reused) until the read is done.
   std::vector<uint64_t> pinned;
@@ -681,6 +701,7 @@ bool SSDTier::ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size
     expected_crc = meta->crc32;
     crc_valid = meta->crc_valid;
     generation = meta->generation;
+    writing = writing_.count(generation) != 0;
     index_.PinSegment(seg->id);
     pinned.push_back(seg->id);
     index_.TouchLRU(key);
@@ -688,7 +709,7 @@ bool SSDTier::ReadIntoPtr(const std::string& key, uintptr_t dst_ptr, size_t size
   ScopeExit release([&] { ReleasePins(pinned); });
   const ReadResult result = ReadRecordLocked(key, reinterpret_cast<void*>(dst_ptr), size,
                                              expected_crc, value_offset, read_fd, crc_valid);
-  AfterRead(key, generation, result);
+  AfterRead(key, generation, writing, result);
   return result == ReadResult::kOk;
 }
 
@@ -711,6 +732,7 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
     size_t io_size;  // bytes to transfer: size, or the padded value length
     bool crc_valid;
     uint64_t generation;
+    bool writing;          // in writing_ at the lookup (see AfterRead)
     AlignedBuffer bounce;  // only allocated when a bounce is actually needed
   };
 
@@ -752,6 +774,7 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
       lk.dst = reinterpret_cast<void*>(dst_ptrs[i]);
       lk.crc_valid = meta->crc_valid;
       lk.generation = meta->generation;
+      lk.writing = writing_.count(meta->generation) != 0;
       lk.io_dst = lk.dst;
       lk.io_size = lk.size;
       // Direct I/O demands an aligned buffer and length.  KV page buffers are
@@ -843,14 +866,14 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
   bool corrupt = false;
   for (size_t j = 0; j < lookups.size(); ++j) {
     if (key_ok[j] == 1) results[lookups[j].orig_idx] = true;
-    corrupt |= key_ok[j] == 2;
+    corrupt |= key_ok[j] == 2 && !lookups[j].writing;
   }
   if (corrupt) {
     std::vector<segment::Meta> doomed;
     {
       std::lock_guard<std::mutex> lock(mu_);
       for (size_t j = 0; j < lookups.size(); ++j) {
-        if (key_ok[j] == 2) {
+        if (key_ok[j] == 2 && !lookups[j].writing) {
           DropCorruptLocked(keys[lookups[j].orig_idx], lookups[j].generation, &doomed);
         }
       }
@@ -1238,6 +1261,7 @@ std::vector<char> SSDTier::Read(const std::string& key) {
   uint32_t expected_crc = 0;
   bool crc_valid = true;
   uint64_t generation = 0;
+  bool writing = false;
   std::vector<uint64_t> pinned;  // see ReadIntoPtr
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1251,6 +1275,7 @@ std::vector<char> SSDTier::Read(const std::string& key) {
     expected_crc = meta->crc32;
     crc_valid = meta->crc_valid;
     generation = meta->generation;
+    writing = writing_.count(generation) != 0;
     index_.PinSegment(seg->id);
     pinned.push_back(seg->id);
     index_.TouchLRU(key);
@@ -1263,7 +1288,7 @@ std::vector<char> SSDTier::Read(const std::string& key) {
   std::vector<char> out(read_size);
   const ReadResult result =
       ReadRecordLocked(key, out.data(), out.size(), expected_crc, value_offset, read_fd, crc_valid);
-  AfterRead(key, generation, result);
+  AfterRead(key, generation, writing, result);
   if (result != ReadResult::kOk) return {};
   return out;
 }
@@ -1380,7 +1405,7 @@ std::optional<RecordReservation> SSDTier::ReserveRecord(const std::string& key, 
       pending_records_.emplace(r.token, std::move(pending));
       return r;
     }
-    index_.RollbackWrite(pending.prefix.reservation);
+    EndReservationLocked(pending.prefix.reservation, /*committed=*/false, std::nullopt);
     UnpinLocked(pending.pinned, &doomed);
   }
   DisposeSegments(&doomed);
@@ -1410,12 +1435,7 @@ bool SSDTier::CommitRecord(const std::string& /*key*/, const RecordReservation& 
   std::vector<segment::Meta> doomed;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    const auto& reservation = pending.prefix.reservation;
-    if (!ok) {
-      index_.RollbackWrite(reservation);
-    } else if (r.crc32) {
-      index_.SetCrc(reservation.key, reservation.meta.generation, *r.crc32);
-    }
+    EndReservationLocked(pending.prefix.reservation, ok, ok ? r.crc32 : std::nullopt);
     UnpinLocked(pending.pinned, &doomed);
   }
   DisposeSegments(&doomed);
@@ -1428,11 +1448,37 @@ void SSDTier::AbortRecord(const std::string& /*key*/, const RecordReservation& r
     std::lock_guard<std::mutex> lock(mu_);
     auto it = pending_records_.find(r.token);
     if (it == pending_records_.end()) return;
-    index_.RollbackWrite(it->second.prefix.reservation);
+    EndReservationLocked(it->second.prefix.reservation, /*committed=*/false, std::nullopt);
     UnpinLocked(it->second.pinned, &doomed);
     pending_records_.erase(it);
   }
   DisposeSegments(&doomed);
+}
+
+void SSDTier::EndReservationLocked(const segment::WriteReservation& r, bool committed,
+                                   std::optional<uint32_t> crc) {
+  const auto* meta = index_.FindKey(r.key);
+  const bool replaced = meta == nullptr || meta->generation != r.meta.generation;
+  if (!committed) {
+    index_.RollbackWrite(r);
+  } else if (crc) {
+    index_.SetCrc(r.key, r.meta.generation, *crc);
+  }
+  if (!replaced) return;
+  // A write replaced the reservation before this end.  That write saved the
+  // meta of the reservation, and puts it back if the write fails.  Make the
+  // saved meta agree with this end: a commit gives it the CRC.  After an abort
+  // there is no record to put back.
+  for (auto& entry : writing_) {
+    segment::WriteReservation* write = entry.second;
+    if (!write->had_previous || write->previous_meta.generation != r.meta.generation) continue;
+    if (!committed) {
+      write->had_previous = false;
+    } else if (crc) {
+      write->previous_meta.crc32 = *crc;
+      write->previous_meta.crc_valid = true;
+    }
+  }
 }
 
 }  // namespace mori::umbp
