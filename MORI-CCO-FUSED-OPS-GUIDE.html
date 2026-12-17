@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (bf1fe67e) documentation</title>
+  <title>MORI-FUSED: Fused GEMM + Collective Operators &mdash; MORI development (f0061ee2) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=e502091d"></script>
+      <script src="_static/documentation_options.js?v=cf9a2942"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -217,6 +217,15 @@ transfer with the GEMM instead of running it before or after.</p>
 <code class="docutils literal notranslate"><span class="pre">GemmAllReduceOp</span></code>, <code class="docutils literal notranslate"><span class="pre">GemmReduceScatterOp</span></code> and <code class="docutils literal notranslate"><span class="pre">MegaMoeOp</span></code> also has a <code class="docutils literal notranslate"><span class="pre">mode=&quot;split&quot;</span></code> (GEMM and
 transfer run back to back over the same window) as a baseline and a fallback.
 All measurements are on <strong>MI355X (gfx950)</strong>.</p>
+<p>For decode-sized M there is one more operator, built differently:
+<code class="docutils literal notranslate"><span class="pre">GemmAllReduceDecodeOp</span></code> (<code class="docutils literal notranslate"><span class="pre">mori.ops.gemm_ar_decode</span></code>). It runs aiter’s MXFP8 GEMM,
+then one HIP kernel that all-reduces the BF16 result over IPC peer buffers and
+quantises it to MXFP8 1x32 for the next layer, in place of aiter’s GEMM, custom
+all-reduce and <code class="docutils literal notranslate"><span class="pre">dynamic_mxfp8_quant</span></code>. It takes 4 ranks on gfx950, needs aiter at
+call time, and N a multiple of 128 and K of 32 (<code class="docutils literal notranslate"><span class="pre">shape_constraint()</span></code> says why a
+shape is refused). Its
+<a class="reference external" href="https://github.com/ROCm/mori/blob/main/python/mori/ops/gemm_ar_decode/README.md">README</a>
+has the design and the measurements.</p>
 <p>This page covers what the seven have in common and the headline numbers. Each
 operator has its own page in this section, with how to call it and its
 measurements; its README, next to its code, has the full design, every
