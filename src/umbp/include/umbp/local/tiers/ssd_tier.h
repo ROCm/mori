@@ -57,6 +57,8 @@ namespace mori::umbp {
 // One process at a time uses a directory: the tier holds a lock file in it for
 // its whole life, and a second tier on the same directory fails to construct.
 // A child that fork() makes closes the lock file, so it does not hold the lock.
+// Thus a process that calls fork() without exec() and then ends the parent
+// loses the lock.  Neither process holds it.
 class SSDTier : public TierBackend {
  public:
   // discard_existing unlinks the segments that a previous process left, without
@@ -112,6 +114,12 @@ class SSDTier : public TierBackend {
   TierSpaceStats SpaceStats() const override;
   // How long a new tier waits for the directory lock (default 10 s).  For tests.
   static void SetDirLockWaitForTest(std::chrono::milliseconds wait);
+  // Runs each time a tier releases its directory lock, after the release.  For
+  // tests: a fork() in the hook is a fork() by another thread at that time.
+  static void SetDirLockReleaseHookForTest(void (*hook)());
+  // Replaces flock() in the lock of the directory.  nullptr sets flock() again.
+  // For tests: they make the lock fail as a filesystem without flock does.
+  static void SetDirLockFlockForTest(int (*flock_fn)(int fd, int operation));
   // Segment size in effect: ssd.segment_size_bytes, capped for a small tier.
   uint64_t segment_size() const { return segment_size_; }
   std::optional<RecordLocation> LocateRecord(const std::string& key) override;

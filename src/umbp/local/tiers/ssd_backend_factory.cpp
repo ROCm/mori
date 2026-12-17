@@ -97,6 +97,21 @@ std::unique_ptr<TierBackend> MakeFileSsdBackend(const UMBPSsdConfig& ssd_config,
                              std::to_string(dirs.size()) + " directories");
   }
 
+  // One directory listed twice would give two shards on one directory, and
+  // the second shard would wait for the lock of the first.  fs::equivalent
+  // compares the device and the inode, so "/mnt/a", "/mnt/a/" and a symlink to
+  // "/mnt/a" are the same directory.
+  for (size_t i = 0; i < dirs.size(); ++i) {
+    std::filesystem::create_directories(dirs[i]);
+    for (size_t j = 0; j < i; ++j) {
+      if (std::filesystem::equivalent(dirs[i], dirs[j])) {
+        throw std::runtime_error(
+            "[MakeFileSsdBackend] ssd.storage_dir names one directory twice: '" + dirs[j] +
+            "' and '" + dirs[i] + "'");
+      }
+    }
+  }
+
   std::vector<std::unique_ptr<TierBackend>> shards;
   shards.reserve(dirs.size());
   for (size_t i = 0; i < dirs.size(); ++i) {
