@@ -74,6 +74,12 @@ def create_connected_engine_pair(
     return initiator, target
 
 
+def wait_for_gpus():
+    # Transfers do not wait for torch's streams, so finish the kernels that fill buffers.
+    for dev in range(torch.cuda.device_count()):
+        torch.cuda.synchronize(dev)
+
+
 @contextmanager
 def temporary_env(env_name: str, value: str):
     old_value = os.environ.get(env_name)
@@ -233,6 +239,7 @@ def test_intra_node_prefers_xgmi_after_rdma_creation(monkeypatch):
 
     src = torch.arange(0, 4096, dtype=torch.float32, device=torch.device("cuda", 0))
     dst = torch.zeros_like(src, device=torch.device("cuda", 1))
+    wait_for_gpus()
     src_mem = engine.register_torch_tensor(src)
     dst_mem = engine.register_torch_tensor(dst)
 
@@ -321,6 +328,7 @@ def alloc_and_register_mem(engine_pair, shape):
     device2 = torch.device("cuda", 1)
     tensor1 = torch.randint(1, 256, shape, dtype=torch.uint8, device=device1)
     tensor2 = torch.randint(1, 256, shape, dtype=torch.uint8, device=device2)
+    wait_for_gpus()
 
     initiator_mem = initiator.register_torch_tensor(tensor1)
     target_mem = target.register_torch_tensor(tensor2)
@@ -412,6 +420,7 @@ def test_rdma_backend_ops(
     )
     initiator_tensor_copy = initiator_tensor.clone()
     target_tensor_copy = target_tensor.clone()
+    wait_for_gpus()
 
     sess = initiator.create_session(initiator_mem, target_mem)
     offsets = [i * buffer_size for i in range(batch_size)]
@@ -746,7 +755,7 @@ def test_fence_blocks_writes_until_unfenced():
 
     target_tensor.zero_()
     initiator_tensor.fill_(0x5A)
-    torch.cuda.synchronize()
+    wait_for_gpus()
     assert _write_refused(initiator, initiator_mem, target_mem)
     assert not target_tensor.any(), "a write from a fenced peer must not land"
 
@@ -770,7 +779,7 @@ def test_fencing_side_cannot_write_to_fenced_peer():
     assert target.fence_remote_engine(initiator_key).ok
 
     initiator_tensor.zero_()
-    torch.cuda.synchronize()
+    wait_for_gpus()
     assert _write_refused(target, target_mem, initiator_mem)
     assert not initiator_tensor.any(), "a write to a fenced peer must not land"
 
@@ -824,7 +833,7 @@ def test_repeated_fences_recover_quickly():
         assert target.unfence_remote_engine(initiator_key)
 
         initiator_tensor.fill_(cycle + 1)
-        torch.cuda.synchronize()
+        wait_for_gpus()
         secs = _seconds_until_write_lands(initiator, initiator_mem, target_mem)
         assert secs is not None and secs < FENCE_RECOVERY_BOUND_S, (cycle, secs)
         assert torch.equal(initiator_tensor.cpu(), target_tensor.cpu())
@@ -861,7 +870,7 @@ def test_restarted_peer_refused_until_unfenced():
     src_mem = restarted.register_torch_tensor(src_tensor)
 
     target_tensor.zero_()
-    torch.cuda.synchronize()
+    wait_for_gpus()
     assert _write_refused(restarted, src_mem, target_mem)
     assert not target_tensor.any(), "a peer restarted while fenced must not write"
 
@@ -883,6 +892,7 @@ def test_sessions_racing_a_fence_recover_after_unfence():
         enable_notification=False,
     )
     src_tensor = torch.full((64,), 0x2E, dtype=torch.uint8, device="cuda:1")
+    wait_for_gpus()
     src_mem = target.register_torch_tensor(src_tensor)
     initiator_key = initiator.get_engine_desc().key
     regions = []
@@ -899,6 +909,7 @@ def test_sessions_racing_a_fence_recover_after_unfence():
     # while those are being built.
     for trial in range(100):
         batch = [torch.zeros(64, dtype=torch.uint8, device="cuda:0") for _ in range(4)]
+        wait_for_gpus()
         regions.extend(batch)
         mems = [initiator.register_torch_tensor(t) for t in batch]
         writer = threading.Thread(target=write_each, args=(mems,))
@@ -970,7 +981,7 @@ def test_deregister_remote_engine_tears_down_its_sessions():
 
     initiator.register_remote_engine(target_desc)
     target_tensor.zero_()
-    torch.cuda.synchronize()
+    wait_for_gpus()
     new_sess = initiator.create_session(initiator_mem, target_mem)
     assert new_sess.alive()
     status = new_sess.write(0, 0, size, initiator.allocate_transfer_uid())
@@ -1059,7 +1070,7 @@ def test_engine_replaced_under_the_same_key_gets_the_writes():
     initiator.register_remote_engine(new_target.get_engine_desc())
     old_tensor.zero_()
     initiator_tensor.random_(1, 256)
-    torch.cuda.synchronize()
+    wait_for_gpus()
     status = initiator.write(
         initiator_mem, 0, new_mem, 0, size, initiator.allocate_transfer_uid()
     )
@@ -1104,7 +1115,7 @@ def test_engine_registered_over_by_its_replacement_gets_the_writes():
     assert not held.alive(), "a session to the replaced engine must be dead"
     old_tensor.zero_()
     initiator_tensor.random_(1, 256)
-    torch.cuda.synchronize()
+    wait_for_gpus()
     status = initiator.write(
         initiator_mem, 0, new_mem, 0, size, initiator.allocate_transfer_uid()
     )
@@ -1141,7 +1152,7 @@ def test_registering_the_same_engine_again_keeps_its_connections():
     assert sess.alive()
     target_tensor.zero_()
     initiator_tensor.random_(1, 256)
-    torch.cuda.synchronize()
+    wait_for_gpus()
     status = sess.write(0, 0, size, initiator.allocate_transfer_uid())
     wait_status(status)
     assert status.Succeeded(), status.Message()
@@ -1290,6 +1301,7 @@ def alloc_xgmi_mem(engine, src_gpu, dst_gpu, shape):
     dst_tensor = torch.zeros(
         shape, device=torch.device("cuda", dst_gpu), dtype=torch.float32
     )
+    wait_for_gpus()
     src_mem = engine.register_torch_tensor(src_tensor)
     dst_mem = engine.register_torch_tensor(dst_tensor)
     return src_tensor, dst_tensor, src_mem, dst_mem
@@ -1413,6 +1425,7 @@ def test_xgmi_cross_engine_transfer():
 
     src_tensor = torch.randn(1024, device=torch.device("cuda", 0), dtype=torch.float32)
     dst_tensor = torch.zeros(1024, device=torch.device("cuda", 1), dtype=torch.float32)
+    wait_for_gpus()
 
     src_mem = engine_a.register_torch_tensor(src_tensor)
     dst_mem = engine_b.register_torch_tensor(dst_tensor)
@@ -1444,6 +1457,7 @@ def test_xgmi_cross_engine_transfer():
     assert torch.equal(src_tensor.cpu(), dst_tensor.cpu())
 
     dst_tensor.zero_()
+    wait_for_gpus()
     assert not torch.equal(src_tensor.cpu(), dst_tensor.cpu())
     transfer_uid = engine_a.allocate_transfer_uid()
     status = engine_a.write(src_mem, 0, remote_dst_mem, 0, 1024 * 4, transfer_uid)
@@ -1452,6 +1466,7 @@ def test_xgmi_cross_engine_transfer():
     assert torch.equal(src_tensor.cpu(), dst_tensor.cpu())
 
     dst_tensor.zero_()
+    wait_for_gpus()
     sess = engine_b.create_session(dst_mem, remote_src_mem)
     assert sess is not None
     transfer_uid = sess.allocate_transfer_uid()
@@ -1461,6 +1476,7 @@ def test_xgmi_cross_engine_transfer():
     assert torch.equal(src_tensor.cpu(), dst_tensor.cpu())
 
     dst_tensor.zero_()
+    wait_for_gpus()
     sess = engine_a.create_session(src_mem, remote_dst_mem)
     assert sess is not None
     transfer_uid = sess.allocate_transfer_uid()
@@ -1470,6 +1486,7 @@ def test_xgmi_cross_engine_transfer():
     assert torch.equal(src_tensor.cpu(), dst_tensor.cpu())
 
     dst_tensor.zero_()
+    wait_for_gpus()
     offsets = [0 * 4, 256 * 4, 512 * 4, 768 * 4]
     sizes = [256 * 4, 256 * 4, 256 * 4, 256 * 4]
     transfer_uid = engine_b.allocate_transfer_uid()
@@ -1481,6 +1498,7 @@ def test_xgmi_cross_engine_transfer():
     assert torch.equal(src_tensor.cpu(), dst_tensor.cpu())
 
     dst_tensor.zero_()
+    wait_for_gpus()
     transfer_uid = engine_a.allocate_transfer_uid()
     status = engine_a.batch_write(
         [src_mem], [offsets], [remote_dst_mem], [offsets], [sizes], [transfer_uid]
@@ -1490,6 +1508,7 @@ def test_xgmi_cross_engine_transfer():
     assert torch.equal(src_tensor.cpu(), dst_tensor.cpu())
 
     dst_tensor.zero_()
+    wait_for_gpus()
     sess = engine_b.create_session(dst_mem, remote_src_mem)
     transfer_uid = sess.allocate_transfer_uid()
     status = sess.batch_read(offsets, offsets, sizes, transfer_uid)
@@ -1516,6 +1535,7 @@ def test_xgmi_deregister_remote_engine_ends_its_sessions():
     initiator.register_remote_engine(target_desc)
     initiator_tensor = torch.randn((1, 4096), device="cuda:0")
     target_tensor = torch.zeros((1, 4096), device="cuda:1")
+    wait_for_gpus()
     initiator_mem = initiator.register_torch_tensor(initiator_tensor)
     target_mem = target.register_torch_tensor(target_tensor)
     size = initiator_tensor.numel() * initiator_tensor.element_size()
@@ -1533,7 +1553,7 @@ def test_xgmi_deregister_remote_engine_ends_its_sessions():
 
     initiator.register_remote_engine(target_desc)
     target_tensor.zero_()
-    torch.cuda.synchronize()
+    wait_for_gpus()
     new_sess = initiator.create_session(initiator_mem, target_mem)
     assert new_sess.alive()
     status = new_sess.write(0, 0, size, initiator.allocate_transfer_uid())
@@ -1552,6 +1572,7 @@ def test_xgmi_engine_replaced_under_the_same_key_gets_the_writes():
     initiator.register_remote_engine(old_desc)
     initiator_tensor = torch.randn((1, 4096), device="cuda:0")
     old_tensor = torch.zeros((1, 4096), device="cuda:1")
+    wait_for_gpus()
     initiator_mem = initiator.register_torch_tensor(initiator_tensor)
     old_mem = old_target.register_torch_tensor(old_tensor)
     size = initiator_tensor.numel() * initiator_tensor.element_size()
@@ -1569,7 +1590,7 @@ def test_xgmi_engine_replaced_under_the_same_key_gets_the_writes():
     initiator.deregister_remote_engine(old_desc)
     initiator.register_remote_engine(new_target.get_engine_desc())
     old_tensor.zero_()
-    torch.cuda.synchronize()
+    wait_for_gpus()
     status = initiator.write(
         initiator_mem, 0, new_mem, 0, size, initiator.allocate_transfer_uid()
     )
@@ -1635,7 +1656,7 @@ def test_xgmi_replaced_engine_in_another_process_gets_the_writes(deregister):
 
         def write(value, remote_mem):
             src.fill_(value)
-            torch.cuda.synchronize()
+            wait_for_gpus()
             status = initiator.write(
                 src_mem, 0, remote_mem, 0, 4096, initiator.allocate_transfer_uid()
             )

@@ -198,6 +198,8 @@ def engines():
 
 def write_and_check(engines, src, dst, nbytes):
     initiator, target = engines
+    # The write does not wait for torch's stream, so finish the fills first.
+    torch.cuda.synchronize(DEVICE)
     src_mem = initiator.register_torch_tensor(src)
     dst_mem = target.register_torch_tensor(dst)
     status = initiator.write(
