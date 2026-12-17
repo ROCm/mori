@@ -614,17 +614,11 @@ __device__ __forceinline__ void StartSdmaScatter(cco::ccoSdmaContext sdma, int n
     if (!p.active) continue;
 
     // Per-peer slice geometry derived from the destination shard's length.
-    const size_t chunkElems = p.elems;
-    const size_t sliceLen = ((chunkElems >> logS) / vecSize) * vecSize,
-            sliceBytes = sliceLen * ElemBytes,
-            lastBytes = (chunkElems - (sliceLen << logS) + sliceLen) * ElemBytes;
-
+    const size_t sliceBytes = ((p.elems >> logS) / vecSize) * VecBytes;
     // One reservation for [POLL][slice 0 .. S-1]; a gated peer's segment starts
     // with its 32B POLL, so slice s sits at pollBytes + s*64.
     const uint32_t pollBytes =
         (AlwaysGated || p.gate != nullptr) ? kSDMAPollPkt : 0;
-    const uint64_t headBytes = pollBytes + kSDMACopySignalPkt,
-                   totalBytes = pollBytes + S * kSDMACopySignalPkt;
 
     SdmaCollectiveHandle h, *shared = nullptr;
     uint32_t* queueBuf = nullptr;
@@ -634,41 +628,30 @@ __device__ __forceinline__ void StartSdmaScatter(cco::ccoSdmaContext sdma, int n
       h = *cco::impl::global(shared);
       hint0 = h.cachedHwReadIndex;
       queueBuf = h.queueBuf;
-      pktBase = h.ReserveSingleProducer(totalBytes);
+      pktBase = h.ReserveSingleProducer(pollBytes + S * kSDMACopySignalPkt);
     }
     queueBuf = BroadcastQuad(queueBuf);
     pktBase = BroadcastQuad(pktBase);
 
-    // Doorbell 1: the POLL and slice 0 alone, so the engine fetches them (and
-    // parks on the poll) while the remaining slices are still being written.
     if (pollBytes) {
       WritePollPacket(sub, p.gate, p.gateValue, queueBuf, pktBase);
     }
-    const size_t sz0 = S == 1 ? lastBytes : sliceBytes;
-    WriteFusedPacket(sub, p.src, p.dst, sz0, p.sigBase, value, queueBuf, pktBase + pollBytes);
-    cco::ccoSdmaPublishStores();
-    __builtin_amdgcn_wave_barrier();
-    if (sub == 0) {
-      h.submitPacket(pktBase, pktBase + headBytes);
-    }
 
-    // Doorbell 2: slices 1..S-1. It starts where doorbell 1 ended and this lane
-    // is the queue's only producer, so the commit chain is already ours.
-    if (S > 1) {
-      const auto *psrc = p.src + sliceBytes;
-      auto *pdst = p.dst + sliceBytes;
-      for (int s = 1; s < S; s++, psrc += sliceBytes, pdst += sliceBytes) {
-        const uint64_t pos = pktBase + pollBytes + s * kSDMACopySignalPkt;
-        const size_t sz = (s == S - 1) ? lastBytes : sliceBytes;
-        WriteFusedPacket(sub, psrc, pdst, sz, p.sigBase + s, value, queueBuf, pos);
-      }
-      cco::ccoSdmaPublishStores();
-      __builtin_amdgcn_wave_barrier();
-      if (sub == 0) {
-        h.submitPacket(pktBase + headBytes, pktBase + totalBytes);
+    uint64_t pos = pktBase + pollBytes, ofs = 0;
+    for (int s = 0; s < S; s++, pos += kSDMACopySignalPkt, ofs += sliceBytes) {
+      const size_t sz = (s == S - 1) ? p.elems * ElemBytes - ofs : sliceBytes;
+      WriteFusedPacket(sub, p.src + ofs, p.dst + ofs, sz, p.sigBase + s,
+                                                         value, queueBuf, pos);
+      if (s == 0 || s == S - 1) {
+        cco::ccoSdmaPublishStores();
+        __builtin_amdgcn_wave_barrier();
+        if (sub == 0) {
+          // pktBase now marks where the next doorbell starts.
+          h.submitPacket(pktBase, pos + kSDMACopySignalPkt);
+          pktBase = pos + kSDMACopySignalPkt;
+        }
       }
     }
-
     if (sub == 0 && h.cachedHwReadIndex != hint0) {
       AtomicStore<EAgentScope>(&shared->cachedHwReadIndex, h.cachedHwReadIndex);
     }
