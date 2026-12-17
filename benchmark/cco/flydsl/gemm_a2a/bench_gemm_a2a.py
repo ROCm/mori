@@ -981,7 +981,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--chunk-plan",
         default="",
         help="row tiles per chunk, comma-separated, e.g. 1,3,8,3,1; must sum to "
-        "m/block_m and overrides --chunks",
+        "the row tiles, ceil(m/block_m), and overrides --chunks",
     )
     p.add_argument(
         "--chunk-rule",
