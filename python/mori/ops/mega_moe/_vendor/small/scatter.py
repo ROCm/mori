@@ -298,13 +298,14 @@ class Stage2Meta:
 
 # fmt: off
 def _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW, npes, topk, log2_max_tok,
-    mask_max_tok, recv_cap, token_nbytes, meta, c_pitch, N_OUT, bf16_head_tokens, spread=False, tight=False):
+    mask_max_tok, recv_cap, token_nbytes, meta, c_pitch, N_OUT, bf16_head_tokens, spread=False, tight=False, wt=0):
 # fmt: on
     """_scatter_bf16_rows_wide for FP8 rows (1x32 E8M0 scales after the values, BF16 row stride): every lane
     stores 8 columns of its row, two rows a store at BN 256, where the per-wave scatter covers one. The rows of
     destination tokens below ``bf16_head_tokens`` stay BF16. Same values and bytes as the per-wave scatter.
     ``tight``: every lane derives its group's scale itself (no leader branch and broadcast) and a head row's BF16
-    form is converted under its branch.
+    form is converted under its branch. mori ``wt`` (coh >= 1): the stores are written through (sc0 sc1), as
+    _scatter_bf16_rows_wide's.
     """
     vec = 8
     tpr = BN // vec
@@ -377,12 +378,25 @@ def _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW,
         def store_valid_row():
             if valid:
                 if head:
-                    fx.ptr_store(pk.to(fx.BFloat16) if const_expr(tight) else pk,
-                        global_typed_ptr(bf16_addr, T.bf16, align=16))
+                    hk = pk.to(fx.BFloat16) if const_expr(tight) else pk
+                    if const_expr(wt == 2):
+                        _store_v4_wt(bf16_addr, hk)
+                    elif const_expr(wt):
+                        words = hk.bitcast(fx.Int64)
+                        for h in range_constexpr(2):
+                            _store_i64_wt(bf16_addr + fx.Int64(8 * h), words[h])
+                    else:
+                        fx.ptr_store(hk, global_typed_ptr(bf16_addr, T.bf16, align=16))
                 else:
-                    fx.ptr_store(payload, global_typed_ptr(fp8_addr, T.i32, align=8))
+                    if const_expr(wt):
+                        _store_i64_wt(fp8_addr, payload.bitcast(fx.Int64)[0])
+                    else:
+                        fx.ptr_store(payload, global_typed_ptr(fp8_addr, T.i32, align=8))
                     if leader:
-                        fx.ptr_store(e8m0.to(fx.Int8), global_typed_ptr(scale_addr, T.i8, align=1))
+                        if const_expr(wt):
+                            _store_i8_wt(scale_addr, e8m0.to(fx.Int8))
+                        else:
+                            fx.ptr_store(e8m0.to(fx.Int8), global_typed_ptr(scale_addr, T.i8, align=1))
 
         store_valid_row()
 
@@ -390,6 +404,12 @@ def _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW,
 def _store_i64_wt(addr_i64, val):
     # mori: system monotonic i64 store, sc0 sc1 (written through).
     fx.generic_store(comm_ops._to_ptr_global(addr_i64, fx.Int64, 8), fx.Int64(val),
+        memory_order=fx.AtomicOrdering.Monotonic, syncscope=fx.rocdl.SyncScope.OneAs)
+
+
+def _store_i8_wt(addr_i64, val):
+    # mori: system monotonic byte store, sc0 sc1 (written through).
+    fx.generic_store(comm_ops._to_ptr_global(addr_i64, fx.Int8, 1), val,
         memory_order=fx.AtomicOrdering.Monotonic, syncscope=fx.rocdl.SyncScope.OneAs)
 
 
@@ -868,7 +888,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                     _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, BM=BM, BN=BN, NW=NW, npes=npes,
                         topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
                         token_nbytes=token_nbytes, meta=meta, c_pitch=c_pitch, N_OUT=N_OUT,
-                        bf16_head_tokens=bf16_head_tokens, spread=wide_spread, tight=wide_tight)
+                        bf16_head_tokens=bf16_head_tokens, spread=wide_spread, tight=wide_tight, wt=wide_wt)
                 else:
                     scatter_rows_by_wave()
             else:

@@ -173,6 +173,17 @@ def test_rows_past_the_send_buffer_take_the_p2p_fallback(cases):
 
 
 @requires_world
+def test_fp8_combine_rows():
+    """The FP8 version (``comb_rows="fp8"``: 1x32 MX fp8 return rows): every case of the default launch, checked
+    against the reference with fp8 expert rows."""
+    recs = _run_cases("--case", "all", env={"MM_COMB_ROWS": "fp8"})
+    for key in ("self_test", "correct", "skew", "routes", "layers", "p2p", "warmup"):
+        bad = [(i, r) for i, r in enumerate(recs[key]) if not r["ok"]]
+        assert not bad, (key, bad)
+    assert sum(r["rows"] for r in recs["p2p"]) > 0, recs["p2p"]
+
+
+@requires_world
 def test_large_calls_with_inv_pipe():
     """``m_max=8192``: ``warmup()`` (every build, ``inv_pipe`` included, with nothing routed), then
     8192 and 5000 tokens per rank (the ``inv_pipe`` build)."""
@@ -286,13 +297,17 @@ def test_small_path_v4_flash(world):
 @pytest.mark.parametrize(
     "world", [pytest.param(8, marks=_gpus(8)), pytest.param(4, marks=_gpus(4))]
 )
-def test_small_path_v4_flash_fp8_rows(world):
-    """V4.1 Flash on an m_max 256 instance, calls in which some rank sends FP8 rows (a zipf expert of 256 rows or
-    more, every route on rank 0, uneven zipf with ranks at 0-3 tokens; each call has an FP8 sender): each output
-    against the reference with those ranks' rows in MX fp8 and the rest in BF16, at 2 % a row plus twice the
-    row's own FP8 rounding, relL2 2 %, and no farther from it than from the BF16-row reference.
+@pytest.mark.parametrize("rows", ["fp8", "bf16"])
+def test_small_path_v4_flash_fp8_rows(world, rows):
+    """V4.1 Flash on an m_max 256 instance, calls in which some rank sends FP8 rows at ``comb_rows="fp8"`` (a zipf
+    expert of 256 rows or more, every route on rank 0, uneven zipf with ranks at 0-3 tokens; each call has an FP8
+    sender): each output against the reference with those ranks' rows in MX fp8 and the rest in BF16, at 2 % a row
+    plus twice the row's own FP8 rounding, relL2 2 %, and no farther from it than from the BF16-row reference. At
+    the default ``comb_rows="bf16"`` the same calls send BF16 rows only, against the BF16-row reference.
     """
-    recs = _run_cases("--case", "fp8rows", "--net", "v4flash", world=world)
+    recs = _run_cases(
+        "--case", "fp8rows", "--net", "v4flash", world=world, env={"MM_COMB_ROWS": rows}
+    )
     assert all(c == 256 for c in _small_ran(recs)), recs["path"]
     bad = [(i, r["checks"]) for i, r in enumerate(recs["fp8rows"]) if not r["ok"]]
     assert not bad, bad
@@ -363,7 +378,7 @@ def test_constructor_refuses_what_the_kernel_cannot_express():
         assert r["weights_not_preshuffled_type"].startswith("rejected: TypeError"), r
         assert r["from_aiter_ok"] == "accepted", r
         assert r["experts_128_per_rank"] == "accepted", r
-        assert "g2_wide_fp8" in r["small_coh_wide_fp8"], r
+        assert r["small_coh_wide_fp8"] == "accepted", r
         for key in ("small_wrong_act", "small_shared_v4_pro"):
             assert r[key].startswith("rejected: ValueError"), (key, r)
 

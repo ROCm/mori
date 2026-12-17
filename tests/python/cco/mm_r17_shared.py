@@ -21,13 +21,16 @@
 # SOFTWARE.
 """Round 17 S (test only): MegaMoeOp(shared_inter=) on the small path against ATOM's dense shared expert.
 
-torchrun --nproc_per_node=8 tests/python/cco/mm_r17_shared.py --part check|ab [--tokens 1,88,...]
+torchrun --nproc_per_node=8 tests/python/cco/mm_r17_shared.py --part check|ab [--net m3|flash|v4_pro] [--tokens ...]
 
 check: a routed-only op R and a shared op S (same routed weights, m_max 512 -> small cap 512, --hint). Per case,
-expected = bf16(f32(R's output) + f32(ATOM's dense shared expert)) (mm_atom_ref: ATOM's Triton quant / swigluoai,
-AITER's 1x32 MXFP8 GEMMs; the framework's routed.add_(shared)); S's output is compared bit for bit (and by relL2,
-worst element in BF16 ulps). Cases: eager per T; T lists that differ per rank (T = 0 ranks); a late rank (sleep
-before its call); back-to-back graph replays with fresh inputs per replay.
+expected = bf16(f32(R's output) + f32(ATOM's dense shared expert)) (M3, mm_atom_ref: ATOM's Triton quant / swigluoai,
+AITER's 1x32 MXFP8 GEMMs; DeepSeek V4.1 Flash / V4 Pro, mega_moe_bench.Model.dense_shared: ATOM's Expert on 32x32 /
+128x128 block-scaled weights; the framework's routed.add_(shared)); S's output is compared bit for bit (and by relL2,
+worst element in BF16 ulps). Cases: eager per T; T lists that differ per rank (T = 0 ranks, mixed GEMM1 K splits); a
+late rank (sleep before its call); back-to-back graph replays with fresh inputs per replay; back-to-back calls with
+per-rank T and a late rank, no host sync (skew); odd ranks on the routed-only variant + ``shared_dense`` (fallback);
+``shared_dense`` on every call, the layout's dense buckets on routed + dense (rule).
 ab: arm "d" = R + the ATOM dense chain + add, arm "s" = S, one CUDA graph each, rounds interleaved in both orders
 (d s / s d); a round = the slowest rank's median of the replays.
 """
@@ -48,6 +51,22 @@ import mm_atom_ref as ar  # noqa: E402
 
 from mori.cco import Communicator, UniqueId  # noqa: E402
 from mori.ops.mega_moe import MegaMoeOp, preshuffle_shared_weights  # noqa: E402
+
+
+#: the shared expert's format per net (mega_moe_bench --shared-fmt)
+_FMT = {"m3": "1x32", "flash": "v41", "v4_pro": "pro"}
+#: decode token counts per rank, the GEMM1 K-split rows and the bucket edges (M3: split 2 at 33-64, 177-192; V4.1
+#: Flash: split 2 at 33-64, split 4 at 193-240 / 449-480; V4 Pro: split 2 at 33-96, 129-160, 177-256)
+_TOKENS = {
+    "m3": "1,4,16,33,64,88,96,128,160,180,192,216,256,512",
+    "flash": "1,4,6,16,33,48,64,96,128,192,200,224,240,256,288,384,449,480,512",
+    "v4_pro": "1,4,16,32,33,48,64,96,112,128,160,176,192,256,320,384,448,512",
+}
+#: per-rank T lists mixing the K splits (rotated per rank)
+_SPLIT_PATS = {
+    "flash": ((1, 48, 200, 480, 0, 96, 240, 449), (64, 7, 224, 0)),
+    "v4_pro": ((1, 48, 128, 160, 0, 200, 32, 512), (96, 7, 256, 0)),
+}
 
 
 def log(rank, *a):
@@ -78,7 +97,8 @@ def compare(out, exp):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--part", choices=("check", "ab"), required=True)
-    p.add_argument("--tokens", default="1,4,16,33,64,88,96,128,160,180,192,216,256,512")
+    p.add_argument("--net", choices=sorted(_FMT), default="m3")
+    p.add_argument("--tokens", default="")
     p.add_argument("--m-max", type=int, default=512)
     p.add_argument("--rounds", type=int, default=5)
     p.add_argument("--replays", type=int, default=30)
@@ -98,7 +118,7 @@ def main():
         default=0,
         help="1: op.warmup() both ops first (compiles every variant)",
     )
-    p.add_argument("--cases", default="eager,uneven,late,graph")
+    p.add_argument("--cases", default="eager,uneven,late,graph,skew,fallback,rule")
     args = p.parse_args()
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     dist.init_process_group(backend="cpu:gloo")
@@ -106,12 +126,14 @@ def main():
     payload = [bytes(Communicator.get_unique_id()) if rank == 0 else None]
     dist.broadcast_object_list(payload, src=0)
     uid = UniqueId.from_bytes(payload[0])
-    net = dict(mb.NETS["m3"], shared_inter=3072)
+    inter = mb.NETS[args.net]["inter"]
+    net = dict(mb.NETS[args.net], shared_inter=inter, shared_fmt=_FMT[args.net])
     model = mb.Model(net, rank, world, seed=0)
     sh = model.shared
-    sw = preshuffle_shared_weights(
-        sh["ws1"], sh["ws1_scale"], sh["ws2"], sh["ws2_scale"]
-    )
+    if model.sh_obj is None:
+        sw = preshuffle_shared_weights(
+            sh["ws1"], sh["ws1_scale"], sh["ws2"], sh["ws2_scale"]
+        )
     kw = dict(
         experts=net["experts"],
         topk=net["topk"],
@@ -128,12 +150,14 @@ def main():
         topk=net["topk"],
         hidden=net["hidden"],
         m_max=args.m_max,
-        shared_inter=3072,
+        shared_inter=inter,
     ) + (256 << 20)
     env = dict(kv.split("=", 1) for kv in args.env.split(";") if kv.strip())
     hint = min(args.m_max, 512)
 
     def dense(x):
+        if model.sh_obj is not None:
+            return model.dense_shared(x)
         return ar.shared_expert(
             x,
             sw.w1,
@@ -150,7 +174,7 @@ def main():
         op_r = MegaMoeOp(comm, expert_weights=model.packed, **kw)
         with mb.env_set(env):
             op_s = MegaMoeOp(
-                comm, expert_weights=model.packed_shared, shared_inter=3072, **kw
+                comm, expert_weights=model.packed_shared, shared_inter=inter, **kw
             )
             if args.warmup:
                 op_s.warmup()
@@ -159,7 +183,7 @@ def main():
             env2 = dict(kv.split("=", 1) for kv in args.env2.split(";") if kv.strip())
             with mb.env_set(env2):
                 op_t = MegaMoeOp(
-                    comm, expert_weights=model.packed_shared, shared_inter=3072, **kw
+                    comm, expert_weights=model.packed_shared, shared_inter=inter, **kw
                 )
         if args.warmup:
             op_r.warmup()
@@ -167,7 +191,8 @@ def main():
             rank,
             f"ops built + warm in {time.time() - t0:.1f}s; S small cap {op_s._small_cap}",
         )
-        tokens = [int(v) for v in args.tokens.split(",")]
+        tokens = [int(v) for v in (args.tokens or _TOKENS[args.net]).split(",")]
+        log(rank, f"SPLITS {split_ranges(op_s, hint)}")
         if args.part == "check":
             run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint)
         else:
@@ -179,6 +204,19 @@ def main():
         op_s.close()
         op_r.close()
     dist.barrier()
+
+
+def split_ranges(op, hint):
+    """The shared GEMM1 K split per T 1..hint as ranges ("1-32:1 33-64:2 ..."; 0: routed-only + dense)."""
+    sp = op._small
+    out, start, cur = [], 1, None
+    for t in range(1, hint + 2):
+        v = (0 if sp.dense_rows(t) else sp.ksplit(t)) if t <= hint else None
+        if v != cur:
+            if cur is not None:
+                out.append(f"{start}-{t - 1}:{cur}")
+            start, cur = t, v
+    return " ".join(out)
 
 
 def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
@@ -219,6 +257,15 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
         exp = (r.float() + dense(x).float()).bfloat16() if T else r
         torch.cuda.synchronize()
         report(f"uneven{j}", T, compare(s, exp))
+    # 2b. per-rank T on different GEMM1 K splits (and the idle rank)
+    for j, pat in enumerate(_SPLIT_PATS.get(args.net, ()) if "uneven" in cases else ()):
+        T = pat[(rank + j) % len(pat)]
+        ((x, wts, ids),) = mb.make_inputs(net, T, "uniform", rank, 350 + j)
+        r = op_r(x, wts, ids, max_tokens=hint).clone()
+        s = op_s(x, wts, ids, max_tokens=hint).clone()
+        exp = (r.float() + dense(x).float()).bfloat16() if T else r
+        torch.cuda.synchronize()
+        report(f"splits{j}", T, compare(s, exp))
     # 3. a late rank
     for T in (16, 128) if "late" in cases else ():
         ((x, wts, ids),) = mb.make_inputs(net, T, "uniform", rank, 400 + T)
@@ -256,6 +303,61 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
         torch.cuda.synchronize()
         report("graph4", T, tuple(res))
         del g
+    # 4b. back-to-back calls, per-rank T rotated per call, rank (call % world) late, no host sync in between
+    if "skew" in cases:
+        pat = list(_SPLIT_PATS.get(args.net, ((1, 37, 200, 0),))[0])
+        tss = [
+            [pat[(r + j) % len(pat)] for r in range(world)] for j in range(2 * world)
+        ]
+        ins = [
+            mb.make_inputs(net, ts[rank], "uniform", rank, 800 + j)[0]
+            for j, ts in enumerate(tss)
+        ]
+        torch.cuda.synchronize()
+        dist.barrier()
+        outs = []
+        for j, (x, wts, ids) in enumerate(ins):
+            if j % world == rank:
+                torch.cuda._sleep(40_000_000)
+            outs.append(op_s(x, wts, ids, max_tokens=hint).clone())
+        torch.cuda.synchronize()
+        res = [0, 0, 0, 0.0]
+        for (x, wts, ids), s in zip(ins, outs):
+            r = op_r(x, wts, ids, max_tokens=hint).clone()
+            exp = (r.float() + dense(x).float()).bfloat16() if x.shape[0] else r
+            c = compare(s, exp)
+            res = [res[0] + c[0], res[1] + c[1], max(res[2], c[2]), max(res[3], c[3])]
+        torch.cuda.synchronize()
+        report(f"skew{len(tss)}", tss[0][rank], tuple(res))
+    # 4c. the routed-only variant + shared_dense on odd ranks (the fallback of rows the tiles do not reproduce)
+    if "fallback" in cases:
+        sp = op_s._small
+        real = sp.dense_rows
+        try:
+            for mode in ("all", "odd"):
+                sp.dense_rows = lambda t, m=mode: bool(t) and (
+                    m == "all" or rank % 2 == 1
+                )
+                for j, T in enumerate((5, 64, 200)):
+                    Tr = T + rank
+                    ((x, wts, ids),) = mb.make_inputs(net, Tr, "uniform", rank, 900 + j)
+                    r = op_r(x, wts, ids, max_tokens=hint).clone()
+                    s = op_s(x, wts, ids, max_tokens=hint, shared_dense=dense).clone()
+                    exp = (r.float() + dense(x).float()).bfloat16()
+                    torch.cuda.synchronize()
+                    report(f"fallback_{mode}{j}", Tr, compare(s, exp))
+        finally:
+            sp.dense_rows = real
+    # 4d. shared_dense on every call: the layout's dense token counts (SH_DENSE_TOKENS) run routed + dense, others fuse
+    if "rule" in cases:
+        for j, T in enumerate((1, 2, 3, 5, 8, 12, 48)):
+            Tr = T + rank % 2
+            ((x, wts, ids),) = mb.make_inputs(net, Tr, "uniform", rank, 950 + j)
+            r = op_r(x, wts, ids, max_tokens=hint).clone()
+            s = op_s(x, wts, ids, max_tokens=hint, shared_dense=dense).clone()
+            exp = (r.float() + dense(x).float()).bfloat16()
+            torch.cuda.synchronize()
+            report(f"rule{int(op_s._small.dense_rows(Tr))}", Tr, compare(s, exp))
     # 5. what the API refuses (before any window is allocated)
     if "reject" in cases:
 
@@ -277,19 +379,21 @@ def run_check(args, rank, world, net, model, op_r, op_s, dense, tokens, hint):
             swiglu_alpha=net["swiglu_alpha"],
         )
         comm = op_s.comm
+        other = "silu" if net["act"] == "swigluoai" else "swigluoai"
+        si = net["inter"]
         rej = {
             "shared_inter_ne_inter": outcome(
-                lambda: MegaMoeOp(comm, shared_inter=1536, **kw)
+                lambda: MegaMoeOp(comm, shared_inter=si // 2, **kw)
             ),
-            "shared_silu": outcome(
-                lambda: MegaMoeOp(comm, shared_inter=3072, **{**kw, "act": "silu"})
+            "shared_other_act": outcome(
+                lambda: MegaMoeOp(comm, shared_inter=si, **{**kw, "act": other})
             ),
             "shared_m_max_4096": outcome(
-                lambda: MegaMoeOp(comm, shared_inter=3072, **{**kw, "m_max": 4096})
+                lambda: MegaMoeOp(comm, shared_inter=si, **{**kw, "m_max": 4096})
             ),
             "shared_m_max_4096_small_512": outcome(
                 lambda: MegaMoeOp(
-                    comm, shared_inter=3072, small=512, **{**kw, "m_max": 4096}
+                    comm, shared_inter=si, small=512, **{**kw, "m_max": 4096}
                 )
             ),
             "weights_without_shared": outcome(

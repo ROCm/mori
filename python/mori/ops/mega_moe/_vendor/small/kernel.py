@@ -1420,7 +1420,7 @@ def compile_mega_moe_stage1(
     g2_early: tuple = (0, 0), head_uniform: bool = False, g2_epi_lean: int = 0, direct_done: int = 0,
     tok_done: bool = False, tok_counters: bool = False, bf16_head_tokens: int = 0, stream_w: bool = False,
     a_dtype: str = "fp8", act: str = "silu", v41_shared: int = 0, v41_shared_tile: tuple = (32, 128, 256), v41_sh_free: int = 2,
-    v41_sh_ring: tuple = (),
+    v41_sh_ring: tuple = (), sh_qgroup: int = 32,
     n_major: int = 0, comb_fp8_flat: bool = False,
     local_counts: bool = False, g1_pair: bool = False, g2_wide_fp8: bool = False,
     n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False, g2_steal: bool = False,
@@ -1430,7 +1430,7 @@ def compile_mega_moe_stage1(
     skew_rows: int = 0, g1_pf: int = 0, g2_pf: int = 0, g1_sk: int = 0, g1_sk_alt: bool = False,
     pair_plan: int = 0, plan_fast: int = 0, prod_lean: bool = False, comb_lean: bool = False, prod_ptr: tuple = (),
     prod_early: int = 0, prod_spread: int = 0, g1_rev: int = 0, w1_touch: int = 0, w2s_touch: int = 0, pg_touch: int = 0, sh_wcm: int = 0,
-    g_deal: int = 0, g1_hand: int = 0, front_split: int = 0,
+    g_deal: int = 0, g1_hand: int = 0, front_split: int = 0, sh_rec: bool = False,
 ):
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch != "gfx950":
@@ -1530,10 +1530,10 @@ def compile_mega_moe_stage1(
         n_major or g1_pair or en_order or int(g1_sk) > 1 or v41_shared or sh_slice_w or sh_prod_xcd))), (
         "w2s_touch: plain m-major claims only")
     assert not STAMPS or num_cu * grid_mult <= STAMP_MAX_CTAS
-    # mori: coh >= 1 wide BF16 scatter store: 0 plain, 1 two 8 B system stores (slow), 2 (default) one 16 B sc0 sc1
+    # mori: coh >= 1 wide BF16 (and FP8) scatter store: 0 plain, 1 8 B system stores (slow), 2 (default) 16 B sc0 sc1
     assert wide_wt in (-1, 0, 1, 2)
     wide_mode = (2 if wide_wt < 0 else wide_wt) if coh else 0
-    assert coh == 0 or not g2_wide_fp8, "coh >= 1: the wide FP8 row stores are not written through"
+    assert coh == 0 or not g2_wide_fp8 or wide_mode, "coh >= 1: the wide FP8 row stores must be written through"
     win_cm = _SC0_SC1_CACHE if coh else 0
     NUM_WAVES = int(num_waves)
     assert NUM_WAVES > 1, "planner needs one communication wave and at least one grouping wave"
@@ -1566,12 +1566,16 @@ def compile_mega_moe_stage1(
     # unit). Rank-local: the cross-rank protocol is the one without it. The GEMM1 units run from the kernel's entry
     # (they need no dispatch) on the CTAs of the CUs without a producer, the GEMM2 units after the routed work,
     # before the CTA's combine ticket; each kind is claimed from its own counter of the rank.
-    assert v41_shared in (0, 1, 2)
+    assert v41_shared in (0, 1, 2, 4)
+    # mori sh_rec (name _shr): a routed-only variant in a shared-mode runtime keeps its plan_fast records past the
+    # shared sync words, as the shared variants do.
+    SH_REC = bool(sh_rec) and not v41_shared and bool(PLAN_FAST & 1)
     if v41_shared:
-        # mori: the shared expert of MiniMax M3 (swigluoai, per-row 1x32 weight scales, shared_expert.py); its x is
-        # quantized in the kernel (make_shared_xquant) into the buffer of sh_args[0:2].
+        # mori: the shared expert of MiniMax M3 (swigluoai) and DeepSeek V4 (silu; sh_qgroup 128 for V4 Pro's group-128
+        # x and activation quant, name _q128), per-row 1x32 weight scales (shared_expert.py); its x is quantized in the
+        # kernel (make_shared_xquant) into the buffer of sh_args[0:2]. K split 4: V4.1 Flash's K-wave gate_up rows.
         assert swiglu_limit > 0 and not tok_done and NUM_WAVES == 4, "v41_shared: clamped act, no tok_done"
-        assert act == "swigluoai", "v41_shared: the swigluoai shared expert"
+        assert act in ("swigluoai", "silu") and sh_qgroup in (32, 128), "v41_shared: act / quant group"
         assert shared_in_layout(fuse_npes, experts_per_rank, model_dim, inter_dim), "v41_shared: tile layout"
     # g1_pair 2: the pair unit only in the kernel with the shared expert.
     g1_pair = bool(v41_shared) if g1_pair == 2 else bool(g1_pair)
@@ -1687,8 +1691,9 @@ def compile_mega_moe_stage1(
     # bit 256: no pairs on a rank whose plan reads W1 cached (cached_w: a hot expert or many rows).
     # bit 128 (not with 8): every expert's m-tiles paired when the rank's m-tiles exceed one round of the grid, else none.
     assert not (PAIR_PLAN & 8 and PAIR_PLAN & 128), "pair_plan: bits 8 and 128 are two budgets"
-    # bit 64: the pair body reads a row tile's activations one row tile ahead (gemm_ring a_ahead).
-    assert not PAIR_PLAN or (sort_block_m == 64 and not g1_pair and not n_major and not en_order and not g2_steal
+    # bit 64: the pair body reads a row tile's activations one row tile ahead (gemm_ring a_ahead). en_order bits 2 / 4
+    # (GEMM2 only) keep their meaning: GEMM2 stays in the m-tile unit space.
+    assert not PAIR_PLAN or (sort_block_m == 64 and not g1_pair and not n_major and not en_order & 1 and not g2_steal
         and not local_counts), "pair_plan: 64-row m-tiles, without the pair / order knobs"
     # mori g1_hand (name _gh{N}): bit 16 deals an XCD slice of 32 < U <= 48 GEMM1 units statically when W1
     # streams: CTA j = b >> 3 of the XCD runs unit j (none when j >= U) and claims no more. Under round-robin dispatch
@@ -1838,6 +1843,7 @@ def compile_mega_moe_stage1(
         f"{'_px' if sh_prod_xcd else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
         f"{'_pc' if PROD_CNT_FIRST else ''}{f'_et{epi_tight}' if epi_tight else ''}"
         f"{f'_v41sh{v41_shared}m{sh_bm}n{sh_g1_cols}x{sh_g2_cols}' if v41_shared else ''}"
+        f"{f'_q{sh_qgroup}' if v41_shared and sh_qgroup != 32 else ''}"
         f"{f'f{v41_sh_free}' if v41_shared and v41_sh_free != _SH_FREE_ROUNDS else ''}"
         f"{'r' + ''.join(str(int(v)) for v in v41_sh_ring) if v41_shared and v41_sh_ring else ''}"
         f"_a{str(float(swiglu_alpha)).replace('.', 'p')}_c{coh}{'_w2o' if w2_args else ''}{({0: '_ww0', 1: '', 2: '_wt16'}[wide_mode]) if coh else ''}"
@@ -1850,7 +1856,7 @@ def compile_mega_moe_stage1(
         f"{f'_g1r{G1_REV}' if G1_REV else ''}{f'_w1t{W1_TOUCH}' if W1_TOUCH else ''}{f'_w2s{W2S}' if W2S else ''}"
         f"{f'_pgt{PG_TOUCH}' if PG_TOUCH else ''}{f'_swc{int(sh_wcm)}' if sh_wcm else ''}{f'_gd{G_DEAL}' if G_DEAL else ''}"
         f"{f'_gh{G1_HAND}' if G1_HAND else ''}"
-        f"{f'_fs{FRONT_SPLIT}' if FRONT_SPLIT else ''}"
+        f"{f'_fs{FRONT_SPLIT}' if FRONT_SPLIT else ''}{'_shr' if SH_REC else ''}"
     )
 
     @flyc.jit
@@ -2411,12 +2417,14 @@ def compile_mega_moe_stage1(
             sh_g1 = make_shared_gemm1(model_dim=model_dim, inter_dim=inter_dim, ksplit=v41_shared,
                 swiglu_limit=swiglu_limit, swiglu_alpha=swiglu_alpha, bm=sh_bm, g1_cols=sh_g1_cols,
                 out_cm=_SC0_SC1_CACHE, **({"pf": sh_ring[0], "nbuf": sh_ring[1]} if sh_ring else {}),
-                **({"w_cm": SH_WCM1} if SH_WCM1 else {}))
+                **({"w_cm": SH_WCM1} if SH_WCM1 else {}),
+                **({"act": act} if act != "swigluoai" else {}), **({"qgroup": sh_qgroup} if sh_qgroup != 32 else {}))
             sh_g2 = make_shared_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sh_bm, g2_cols=sh_g2_cols,
                 **({"pf": sh_ring[2], "nbuf": sh_ring[3]} if sh_ring else {}),
                 **({"w_cm": SH_WCM2} if SH_WCM2 else {}))
             # mori: x's MXFP8 rows for GEMM1, quantized here (4 rows a claim, a wave a row), past L2.
-            sh_xq_row = make_shared_xquant(model_dim=model_dim, out_cm=_SC0_SC1_CACHE)
+            sh_xq_row = make_shared_xquant(model_dim=model_dim, out_cm=_SC0_SC1_CACHE,
+                **({"group": sh_qgroup} if sh_qgroup != 32 else {}))
             lds_f32 = fx.recast_iter(fx.Float32, lds.pool.ptr)
             sh_tiles = (i32_cur_tok + fx.Int32(sh_bm - 1)) // fx.Int32(sh_bm)
             sh_g1_units = sh_tiles * fx.Int32(sh_n1)
@@ -2570,7 +2578,7 @@ def compile_mega_moe_stage1(
                 safe = (lane < fx.Int32(fz_epr)).select(lane, fx.Int32(0))
                 rec = fx.Int64(comm_ops.wave_uniform_i64(_disp_ptr(DispatchSlot.SH_SYNC))) + fx.Int64(
                     fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)) * fx.Int64(PLAN_REC_STRIDE)
-                if const_expr(v41_shared):
+                if const_expr(v41_shared or SH_REC):
                     rec = rec + fx.Int64(PLAN_REC_SHARED_OFF)
                 count_in = fx.Int32(0)
                 if fx.Int32(rocdl.readfirstlane(T.i32, first_claim)) == fx.Int32(0):

@@ -80,17 +80,29 @@ _CHUNK_ROWS = 256
 #: 8192-32768, +1..+2 % below 1536 (both orders, outputs bit for bit equal); 80 and 112 lose to 96, 128 and 160 more.
 #: M3 EP8: K 32 / 64 cost +0.4..+3 %, so other sizes keep 0
 _G1_EARLY_EP4 = (96, 2048)
+#: the same at 8 ranks with bf16 rows (twice the return bytes), from 4096 tokens. Against 0 (both orders), Flash / V4 Pro /
+#: M3 EP8: -1.6 / +0.1 / +3.9 % at 2048 (hence the floor), -9 / -6 / -3 % at 4096, -15 / -8 / -7 % at 8192, -15 / -8 / -9 %
+#: at 16384; at Flash 64 and 128 lose to 96
+_G1_EARLY_B16_EP8 = (96, 4096)
 _EARLY_CHUNKS = 2
 #: MM_FX bit 256: the largest call whose prepare runs in the comm block alone (one token a thread)
 _SOLO_MAX = 64
 #: sort tiles per stage2 return put
 _CHUNK_TILES = 16
+#: with bf16 rows (twice the bytes a tile). Against 16, both orders: Flash EP8 -2.7 / -1.5 / -1.4 / -0.3 % at T 1024 / 2048 /
+#: 4096 / 8192; Flash / M3 EP4 -3.5 / -4.5 % at 1024, -2.3 / -6 % at 2048, +-0.2 % from 4096; 8 and 2 lose to 4 (Flash EP8)
+_CHUNK_TILES_B16 = 4
 #: the compact receive capacity's padding unit (aiter's ``capacity_tile_m``)
 _UNIT = 128
 _FP8_ROW_GROUP = 32
+#: comb_rows="bf16": a pass is halved until the return send buffer has room for this many times its even share of rows
+#: (max_tok * topk) beside R under 2 GiB (bf16 rows are 1.94x the bytes of fp8 1x32 rows); env MM_B16_SEND
+_B16_SEND_MIN = 1.5
 #: per-rank VMM an instance needs besides its two windows: the two device communicators' resource windows and
 #: the rounding of every allocation to the VMM granularity (``vmm_bytes_for``)
 _VMM_EXTRA = 512 << 20
+#: shared expert weight-scale grids (MegaMoeSharedWeights.scale_block) by the dense format's key (config SH_FORMAT)
+_SH_GRID = {1: "1x32", 32: "32x32", 128: "128x128"}
 
 
 def _sort_block_m_for(tokens: int) -> int:
@@ -161,6 +173,25 @@ class _Stage1Tables(NamedTuple):
     out_scale: torch.Tensor
 
 
+def _comb_rows_from(comb_rows: str | None) -> str:
+    """The combine-row format: env ``MM_COMB_ROWS`` (``bf16`` / ``fp8``), else ``comb_rows``, else bf16."""
+    v = os.environ.get("MM_COMB_ROWS", "").strip() or comb_rows or "bf16"
+    if v not in ("fp8", "bf16"):
+        raise ValueError(f"comb_rows / MM_COMB_ROWS must be 'fp8' or 'bf16', got {v!r}")
+    return v
+
+
+def _row_bytes(hidden: int, b16: bool) -> int:
+    """Bytes of one return row: bf16, or fp8 with one e8m0 scale per 32 values."""
+    return 2 * hidden if b16 else hidden + hidden // _FP8_ROW_GROUP
+
+
+def _send_room(max_tok: int, topk: int, hidden: int, b16: bool) -> int:
+    """Rows of ``S`` that fit beside ``R`` under 2 GiB (the combine's 32-bit offsets)."""
+    rb = _row_bytes(hidden, b16)
+    return ((1 << 31) - 1 - _align(max_tok * topk) * rb) // rb // 128 * 128
+
+
 def _receive_rows(world_size: int, max_tok: int, topk: int, epr: int) -> int:
     """Expert-major rows a rank can receive in one call: every (source token, k) plus the padding
     that rounds each expert's section up to a sort block."""
@@ -189,14 +220,14 @@ def _stage1_tables(world_size, max_tok, topk, epr, inter, device) -> _Stage1Tabl
 
 
 def _stage2_layout(
-    world_size, max_tok, topk, hidden, send_slack
+    world_size, max_tok, topk, hidden, send_slack, b16=False
 ) -> tuple[ArenaLayout, int]:
     """The return window ``[ S | R | inv | sig | flags | done | counter ]`` and the byte offset of
-    ``comb_inp`` behind it (the rows past the end of ``S``)."""
-    row_bytes = hidden + hidden // _FP8_ROW_GROUP
+    ``comb_inp`` behind it (the rows past the end of ``S``). ``b16``: bf16 rows."""
+    row_bytes = _row_bytes(hidden, b16)
     slot_cap = max_tok * topk
     recv_rows = _align(slot_cap)
-    fit = ((1 << 31) - 1 - recv_rows * row_bytes) // row_bytes // 128 * 128
+    fit = _send_room(max_tok, topk, hidden, b16)
     send_rows = min(_align(int(slot_cap * send_slack)), fit)
     if send_rows < 128:
         raise ValueError(f"max_tok={max_tok} leaves no room for the send buffer")
@@ -228,12 +259,20 @@ def _sbm_fits(arena: Arena, hidden: int, sbm: int) -> bool:
 
 
 def _pass_tok(
-    world_size: int, max_tok: int, hidden: int, topk: int, epr: int, inter: int = 0
+    world_size: int,
+    max_tok: int,
+    hidden: int,
+    topk: int,
+    epr: int,
+    inter: int = 0,
+    b16: bool = False,
 ) -> int:
     """Tokens per rank one pass of the kernel serves: ``max_tok``, halved until GEMM1's tile table fits
     at 128-row tiles and the dispatch window and GEMM1's output (``inter``; 0: not checked, an upper
-    bound) each stay under 2 GiB (32-bit buffer offsets). A call of more tokens runs as several passes
-    (M3 on 8 ranks: 16384)."""
+    bound) each stay under 2 GiB (32-bit buffer offsets), and with bf16 rows (``b16``) until the return
+    send buffer has room for ``_B16_SEND_MIN`` times the pass's rows. A call of more tokens runs as
+    several passes (M3 on 8 ranks: 16384)."""
+    smin = float(os.environ.get("MM_B16_SEND", _B16_SEND_MIN))
     while max_tok > 16:
         a = _stage1_arena(world_size, max_tok, hidden, topk, epr, 0)
         nvm = _receive_rows(world_size, max_tok, topk, epr)
@@ -241,6 +280,10 @@ def _pass_tok(
             _sbm_fits(a, hidden, 128)
             and a.total_bytes < 1 << 31
             and nvm * inter < 1 << 31
+            and (
+                not b16
+                or _send_room(max_tok, topk, hidden, True) >= smin * max_tok * topk
+            )
         ):
             break
         max_tok //= 2
@@ -327,7 +370,8 @@ class MegaMoeOp:
     """An EP MoE layer in one launch: SDMA dispatch, GEMM1 (+SiLU), GEMM2 and SDMA combine.
 
     Weights are MX fp4 (1x32 e8m0 scales), activations are quantised to 1x32 MX fp8 inside
-    the layer (a8w4); the output is bf16. One instance serves any token count from 0 to ``m_max``
+    the layer (a8w4); the output is bf16. The expert rows travel back as bf16 or, with
+    ``comb_rows="fp8"``, as fp8 1x32. One instance serves any token count from 0 to ``m_max``
     per rank, and every MoE layer of a shape: the weights can be bound at construction or passed per
     call. It owns two cco windows (three with the small path), which cannot grow.
 
@@ -367,7 +411,8 @@ class MegaMoeOp:
     def __init__(self, comm, *, experts: int, topk: int, hidden: int, inter: int, m_max: int,
                  expert_weights: MegaMoeWeights | None = None, swiglu_limit: float | None = None,
                  send_slack: float = 4.0, _head_rows: int | None = None, act: str = "silu",
-                 swiglu_alpha: float = 1.702, small: int | None = None, shared_inter: int | None = None):
+                 swiglu_alpha: float = 1.702, small: int | None = None, shared_inter: int | None = None,
+                 comb_rows: str | None = None):
         # fmt: on
         """``m_max``: the most tokens a rank passes in one call, a power of two up to 32768 (the
         windows are sized for it; token indices are packed with ``log2(m_max)`` bits). Past what one pass of
@@ -393,9 +438,19 @@ class MegaMoeOp:
         layer's shared expert (weight 1.0, ``act`` / ``swiglu_alpha`` / ``swiglu_limit`` as the routed ones, MXFP8
         weights in ``expert_weights.shared``: :func:`mori.ops.mega_moe.preshuffle_shared_weights`) and returns
         ``bf16(f32(routed) + f32(shared))``, routed and shared each rounded to bf16 first (the framework's
-        ``routed.add_(shared)``). Needs ``act="swigluoai"`` and every call on the small path (the small path on,
-        ``m_max`` at most its capacity); otherwise ``ValueError``."""
+        ``routed.add_(shared)``). The shared expert gives the bits of AITER's dense path for the layout (M3: 1x32
+        scales, swigluoai; DeepSeek V4.1 Flash: 32x32 blocks, V4 Pro: 128x128 blocks and group-128 quants, the
+        clamped SiLU-mul). Needs ``swiglu_limit`` > 0 and every call on the small path (the small path on, ``m_max``
+        at most its capacity); otherwise ``ValueError``.
+        ``comb_rows``: the format of the expert rows on their way back to the token's rank, ``"bf16"`` (default;
+        each row ``bf16(f32(row) * f32(weight))``, summed in f32 in top-k slot order and rounded once: aiter's
+        ``combine_wire="bf16"``; the small path sends bf16 rows on every rank) or ``"fp8"`` (1x32 MX fp8 with e8m0
+        scales on the big path; on the small path a rank with many routed rows sends them as fp8, as aiter's small
+        route). Env ``MM_COMB_ROWS=bf16|fp8`` overrides it (alike on every rank). bf16 rows are twice the bytes: a
+        pass holds fewer tokens where the return window would pass 2 GiB."""
         self._closed = True  # a failed constructor leaves close() a no-op
+        self.comb_rows = _comb_rows_from(comb_rows)
+        self._b16 = self.comb_rows == "bf16"
         self.prep = None
         self._small = None
         self.mem = self.win = self.dev_comm = None
@@ -437,8 +492,13 @@ class MegaMoeOp:
         self._g1_dma = env("MM_G1_DMA", 1)
         # MM_G1_EARLY=K (0 = off): the last K workgroups run no GEMM1 tile and start GEMM2 at once (lever 2 waits for
         # each row tile), so the combine's puts start while GEMM1 runs; big-path calls of at least MM_G1_EARLY_MIN
-        # tokens. Default: 96 of 256 CUs from 2048 tokens at 4 ranks, off at other sizes (_G1_EARLY_EP4)
-        e_k, e_min = _G1_EARLY_EP4 if comm.nranks == 4 else (0, 0)
+        # tokens. Default: 96 of 256 CUs from 2048 tokens at 4 ranks (_G1_EARLY_EP4) and, with bf16 rows, from 4096
+        # at 8 (_G1_EARLY_B16_EP8); off otherwise
+        e_k, e_min = (
+            _G1_EARLY_EP4
+            if comm.nranks == 4
+            else (_G1_EARLY_B16_EP8 if comm.nranks == 8 and self._b16 else (0, 0))
+        )
         self._g1_early, self._g1_early_min = env("MM_G1_EARLY", -e_k), env("MM_G1_EARLY_MIN", e_min)
         self._comb_ldf = 0  # MM_COMB_LDF, read where the combine is built
         # from inter 3072 (_G2_WIDE_MIN_INTER): GEMM2 items of 128 rows x 512 columns (MM_G2_SHAPE=256x256: 256 x
@@ -447,6 +507,8 @@ class MegaMoeOp:
         # n_valid and the sorted source map, 1: by n_valid, 0: off); MM_G2_TMIN..MM_G2_TMAX: the calls (tokens on
         # this rank) that take them (default every call). Same bytes as 256 x 256.
         self._g2 = _g2_from_env(inter)
+        # MM_G2_CT=N: sort tiles per return put (default _CHUNK_TILES; bf16 rows _CHUNK_TILES_B16)
+        self._g2_ct = env("MM_G2_CT", _CHUNK_TILES_B16 if self._b16 else _CHUNK_TILES)
 
         world, rank = comm.nranks, comm.rank
         if not 2 <= world <= 8:
@@ -482,18 +544,27 @@ class MegaMoeOp:
             raise ValueError("swigluoai requires a swiglu_limit")
         self.act, self.swiglu_alpha = act, float(swiglu_alpha)
         self.shared_inter = int(shared_inter or 0)
-        if self.shared_inter and (self.shared_inter != inter or act != "swigluoai"):
+        if self.shared_inter and (self.shared_inter != inter or not (self.swiglu_limit or 0) > 0):
             raise ValueError(
-                f"shared_inter={shared_inter}: the shared expert needs shared_inter == inter ({inter}) and "
-                f"act='swigluoai', got act={act!r}"
+                f"shared_inter={shared_inter}: the shared expert needs shared_inter == inter ({inter}) and a "
+                f"swiglu_limit > 0, got {self.swiglu_limit}"
             )
+        self._sh_block = 1
+        if self.shared_inter:
+            from ._vendor.small import config as _scfg
+
+            # the weight-scale grid of the layout's dense shared expert
+            key = _scfg.SH_FORMAT.get((world, epr, hidden, inter, topk), ("1x32", 32))[0]
+            self._sh_block = {v: k for k, v in _SH_GRID.items()}[key]
         # Token indices are packed with ``log2(max_tok)`` bits; the windows hold at least 16 rows, and one
         # pass's tokens (a call of more runs as several passes, _call_passes)
         self.m_max = m_max
         # MM_PASS_MAX: at most this many tokens a pass (a power of two; alike on every rank). M3 EP4 (with the
         # 4-rank MM_G1_EARLY default), 16384 vs one 32768 pass, both orders: -0.4..-0.9 % at T 8192, 16384 and 32768,
         # 0..+1.3 % at 24576
-        self.max_tok = _pass_tok(world, max(16, min(m_max, env("MM_PASS_MAX", 1 << 15))), hidden, topk, epr, inter)
+        self.max_tok = _pass_tok(
+            world, max(16, min(m_max, env("MM_PASS_MAX", 1 << 15))), hidden, topk, epr, inter, self._b16
+        )
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.num_cu = torch.cuda.get_device_properties(self.device).multi_processor_count
         if self._g1_early < 0:  # the default: scaled to this device's CUs
@@ -516,20 +587,14 @@ class MegaMoeOp:
             small_from_env(small), m_max=m_max, world=world, epr=epr, hidden=hidden, inter=inter, topk=topk,
             act=act, swiglu_limit=self.swiglu_limit or 0.0, arch=arch, num_cu=self.num_cu, uncached=_cco.window_uncached(),
         )
-        coh, wide = 0, False
+        coh = 0
         if self._small_cap:
             from ._vendor.small import config as _scfg
 
-            lay = (world, epr, hidden, inter, topk)
-            coh, wide = _scfg.default_coh(self._small_cap, lay), _scfg.wide_fp8(self._small_cap, lay)
+            coh = _scfg.default_coh(self._small_cap, (world, epr, hidden, inter, topk))
         self._small_coh = env("MM_SMALL_COH", coh) if self._small_cap else 0
         if self._small_coh not in (0, 1, 2):
             raise ValueError(f"MM_SMALL_COH must be 0, 1 or 2, got {self._small_coh}")
-        if self._small_coh and wide:
-            raise ValueError(
-                f"MM_SMALL_COH={self._small_coh}: small capacity {self._small_cap} of this layout sends wide FP8 rows "
-                "(g2_wide_fp8), which need MM_SMALL_COH=0"
-            )
         if self.shared_inter and not 0 < m_max <= self._small_cap:
             raise ValueError(
                 f"shared_inter: the shared expert runs on the small path only; m_max={m_max} needs a small "
@@ -549,7 +614,7 @@ class MegaMoeOp:
 
             # Stage2: the return window (with comb_inp behind it) and its own device communicator,
             # so its SDMA signal counters are not the dispatch's.
-            self.layout, self.off_comb = _stage2_layout(world, self.max_tok, topk, hidden, send_slack)
+            self.layout, self.off_comb = _stage2_layout(world, self.max_tok, topk, hidden, send_slack, self._b16)
             self.comb_bytes = self.layout.slot_cap * self.layout.row_bytes
             self.mem = comm.alloc_mem(self.off_comb + self.comb_bytes)
             self.win = comm.register_window(self.mem.ptr, self.mem.size)
@@ -597,8 +662,9 @@ class MegaMoeOp:
             opt = -(-self.max_tok // self.comb_blocks) * topk <= 2 * WAVE
             # MM_COMB_LDF=0: the combine without its loads-first token loop
             ldf = self._comb_ldf = int(os.environ.get("MM_COMB_LDF", "1") != "0") if opt else 0
+            cq = "none" if self._b16 else "fp8_blockwise_1x32"  # the return rows: bf16 or fp8 1x32
             self._combine = build_combine(
-                layout=lay, rank=rank, hidden=hidden, topk=topk, quant="fp8_blockwise_1x32",
+                layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
                 signal_mode="remote", p2p_fallback=True, opt=opt, fin_group=fin_group,
                 acq_pair=bool(self._fx & 32), ld_first=ldf,
             )
@@ -607,7 +673,7 @@ class MegaMoeOp:
             self._combine_act = None
             if self._comb_act:
                 self._combine_act = build_combine(
-                    layout=lay, rank=rank, hidden=hidden, topk=topk, quant="fp8_blockwise_1x32",
+                    layout=lay, rank=rank, hidden=hidden, topk=topk, quant=cq,
                     signal_mode="remote", p2p_fallback=True, opt=opt, fin_group=fin_group,
                     acq_pair=bool(self._fx & 32), act_only=self._comb_act,
                 )
@@ -649,6 +715,7 @@ class MegaMoeOp:
     def _agree_small(self, world: int) -> None:
         word = self._small_cap | (self._small_coh << 16) | (self.max_tok.bit_length() << 20)  # + the pass size
         word |= bool(self.shared_inter) << 28  # the pass size takes bits 20-24
+        word |= self._b16 << 29
         word = torch.tensor([word], dtype=torch.int32, device=self.device)
         from_gpu_ptr(self.mem.ptr + self.off_comb, (1,), torch.int32).copy_(word)
         torch.cuda.synchronize()
@@ -657,9 +724,9 @@ class MegaMoeOp:
         self.comm.barrier()
         if len(set(got)) != 1:
             raise ValueError(
-                "ranks disagree on the small path or the pass size (capacity | coh << 16 | log2(pass) + 1 << 20 | "
-                f"shared << 28 per rank: {got}): set small= / MM_SMALL / MM_SMALL_COH / MM_PASS_MAX / shared_inter= "
-                "alike on every rank"
+                "ranks disagree on the small path, the pass size or the combine rows (capacity | coh << 16 | "
+                f"log2(pass) + 1 << 20 | shared << 28 | bf16 rows << 29 per rank: {got}): set small= / MM_SMALL / "
+                "MM_SMALL_COH / MM_PASS_MAX / shared_inter= / comb_rows= / MM_COMB_ROWS alike on every rank"
             )
 
     # --- sizing -------------------------------------------------------------------------------
@@ -667,19 +734,21 @@ class MegaMoeOp:
     @staticmethod
     def window_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
                          send_slack: float = 4.0, _head_rows: int | None = None, small: int | None = None,
-                         shared_inter: int | None = None) -> int:
+                         shared_inter: int | None = None, comb_rows: str | None = None) -> int:
         """Bytes of the windows the constructor allocates. To size the communicator, use
         :meth:`vmm_bytes_for`, which adds the device communicators' resources. ``small`` (and
         ``MM_SMALL``) as the constructor's; auto counts the small window for every ``m_max`` <= 512 of a
         ``small.LAYOUTS`` shape (at least what the constructor allocates). ``shared_inter`` as the constructor's: the
-        small path keeps the shared expert's buffers outside the windows (0 bytes here)."""
+        small path keeps the shared expert's buffers outside the windows (0 bytes here). ``comb_rows`` (and
+        ``MM_COMB_ROWS``) as the constructor's."""
         if m_max < 1 or m_max & (m_max - 1):
             raise ValueError(f"m_max must be a power of two, got {m_max}")
         epr = experts // world_size
-        max_tok = _pass_tok(world_size, max(16, m_max), hidden, topk, epr)
+        b16 = _comb_rows_from(comb_rows) == "bf16"
+        max_tok = _pass_tok(world_size, max(16, m_max), hidden, topk, epr, b16=b16)
         head = _default_head_rows(max_tok) if _head_rows is None else int(_head_rows)
         a = _stage1_arena(world_size, max_tok, hidden, topk, epr, head)
-        lay, off_comb = _stage2_layout(world_size, max_tok, topk, hidden, send_slack)
+        lay, off_comb = _stage2_layout(world_size, max_tok, topk, hidden, send_slack, b16)
         cap = small_window_cap(small_from_env(small), m_max=m_max, world=world_size, epr=epr, hidden=hidden, topk=topk)
         sw = small_window_bytes(cap, world=world_size, epr=epr, topk=topk, hidden=hidden)
         return a.total_bytes + off_comb + lay.slot_cap * lay.row_bytes + sw
@@ -687,7 +756,7 @@ class MegaMoeOp:
     @staticmethod
     def vmm_bytes_for(world_size: int, *, experts: int, topk: int, hidden: int, m_max: int,
                       send_slack: float = 4.0, _head_rows: int | None = None, small: int | None = None,
-                      shared_inter: int | None = None) -> int:
+                      shared_inter: int | None = None, comb_rows: str | None = None) -> int:
         """The ``per_rank_vmm`` for ``Communicator.init`` that one instance needs: its windows
         (:meth:`window_bytes_for`) plus its two device communicators' resource windows and the
         rounding of each allocation to the VMM granularity. Add the needs of every other operator
@@ -695,6 +764,7 @@ class MegaMoeOp:
         return MegaMoeOp.window_bytes_for(
             world_size, experts=experts, topk=topk, hidden=hidden, m_max=m_max,
             send_slack=send_slack, _head_rows=_head_rows, small=small, shared_inter=shared_inter,
+            comb_rows=comb_rows,
         ) + _VMM_EXTRA
 
     # --- builds -------------------------------------------------------------------------------
@@ -807,11 +877,12 @@ class MegaMoeOp:
         g2k = _gemm2.compile_gemm2_8wave_sdma(
             K=self.inter, N=self.hidden, experts=self.epr, topk=self.topk, npes=self.world_size,
             max_tok=self.max_tok, recv_cap=self.world_size * self.max_tok, SBM=sbm, rank=self.rank,
-            layout=self.layout, chunk_tiles=_CHUNK_TILES, grid_ctas=self.num_cu,
+            layout=self.layout, chunk_tiles=self._g2_ct, grid_ctas=self.num_cu,
             comb_bytes=self.comb_bytes, plan_free=True, total_segments=self.total_segments,
             inv_pipe=inv_pipe, pad_skip=pad_skip, a_skip=True, l2_state=self.l2_state.data_ptr(),
             l2_bmx=self.l2_bmx, w2_cm=small[1],
             **({} if g2 == _G2_DEFAULT else dict(block_m=g2bm, block_n=g2bn, epi_lr=g2lr, half_k=g2hk)),
+            **(dict(b16_rows=True) if self._b16 else {}),
         )
         info2 = _gemm2.BUILT[id(g2k)]
         launch = _fused.compile_fused(
@@ -825,7 +896,8 @@ class MegaMoeOp:
             + ("_dma" if kw.get("kpipe") == 2 else "")
             + (f"_ldf{self._comb_ldf}" if self._comb_ldf else "")
             + ("" if g2 == _G2_DEFAULT else f"_g2m{g2bm}e{g2lr}h{g2hk}{'p' if pad_skip else ''}")
-            + (f"_ew{early}" if early else "") + ("_rcp" if kw.get("silu_rcp") else ""),
+            + (f"_ew{early}" if early else "") + ("_rcp" if kw.get("silu_rcp") else "")
+            + ("_cb16" if self._b16 else "") + (f"_ct{self._g2_ct}" if self._g2_ct != _CHUNK_TILES else ""),
         )
         b = self._builds[key] = _Build(launch, kw)
         return b
@@ -854,7 +926,8 @@ class MegaMoeOp:
 
     def __call__(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, *,
                  expert_weights: MegaMoeWeights | None = None, out: torch.Tensor | None = None,
-                 stream: torch.cuda.Stream | None = None, max_tokens: int | None = None) -> torch.Tensor:
+                 stream: torch.cuda.Stream | None = None, max_tokens: int | None = None,
+                 shared_dense=None) -> torch.Tensor:
         """``x`` bf16 ``[T, hidden]``, ``topk_weights`` fp32 ``[T, topk]`` and ``topk_ids`` int32
         ``[T, topk]`` (global expert ids; ``-1`` = no expert: the slot adds nothing, a token of only
         ``-1`` gets zeros; ids >= ``experts`` are undefined), ``0 <= T <= m_max``, all on the
@@ -871,7 +944,11 @@ class MegaMoeOp:
         captured.
         ``max_tokens``: the largest T any rank passes in this call, the same on every rank
         (``T <= max_tokens <= m_max``; a rank passing another value hangs the call). The call takes
-        the small path iff the instance has one and ``max_tokens`` (``None``: ``m_max``) <= its capacity."""
+        the small path iff the instance has one and ``max_tokens`` (``None``: ``m_max``) <= its capacity.
+        ``shared_dense``: shared-expert mode, the framework's dense shared expert (``x`` -> bf16 ``[T, hidden]``).
+        A rank whose ``T`` rows take dense kernels the fused tiles do not reproduce, or whose ``T`` runs faster as
+        routed + dense (config SH_DENSE_TOKENS), then runs the routed-only kernel and adds ``shared_dense(x)`` (bit
+        for bit the dense path); without it the rank fuses (at K split 1 where the rows are not reproduced)."""
         if self.prep is None:
             raise RuntimeError("this MegaMoeOp has been closed")
         if torch.cuda.current_device() != self.device.index:
@@ -899,7 +976,11 @@ class MegaMoeOp:
             return self._call_passes(x, topk_weights, topk_ids, w, out_view, stream, hint)
         if self._small is not None and small_selected(self._small_cap, self.m_max, max_tokens):
             st = torch.cuda.current_stream(self.device) if stream is None else stream
-            self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st)
+            dense = shared_dense is not None and self._small.dense_rows(tokens)
+            self._small(x, topk_weights, topk_ids, tokens, w, out_view.data_ptr(), st, routed_only=dense)
+            if dense:
+                with torch.cuda.stream(st):
+                    out_view.add_(shared_dense(x))
             return out_view
         if self.shared_inter:
             raise ValueError("shared_inter: the shared expert runs on the small path only (max_tokens > m_max?)")
@@ -950,9 +1031,11 @@ class MegaMoeOp:
         if w is None:
             raise ValueError("no weights: pass expert_weights= here or bind them at construction")
         calls: list[tuple[int, int | None]] = []  # (tokens, max_tokens)
+        dense_calls: list[int] = []
         if self._small is not None:
             hint = min(self._small_cap, self.m_max)
             calls += [(t, hint) for t in self._small.warm_tokens(hint)]
+            dense_calls = self._small.warm_tokens(hint, routed_only=True)
         if self._small is None or self.m_max > self._small_cap:
             first: dict[tuple, int] = {}
             for tokens in range(1, min(self.m_max, self.max_tok) + 1):
@@ -963,6 +1046,11 @@ class MegaMoeOp:
             ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
             wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
             self(x, wts, ids, expert_weights=w, max_tokens=hint)
+        for tokens in dense_calls:  # the routed-only variants of the shared mode's dense rows
+            x = torch.zeros((tokens, self.hidden), dtype=torch.bfloat16, device=self.device)
+            ids = torch.full((tokens, self.topk), -1, dtype=torch.int32, device=self.device)
+            wts = torch.zeros((tokens, self.topk), dtype=torch.float32, device=self.device)
+            self(x, wts, ids, expert_weights=w, max_tokens=hint, shared_dense=torch.zeros_like)
         torch.cuda.synchronize(self.device)
 
     def stats(self, reset: bool = True) -> dict[str, int]:
@@ -1036,7 +1124,12 @@ class MegaMoeOp:
                 if tuple(t.shape) != shape or t.element_size() != 1 or t.device != self.device:
                     raise ValueError(f"shared.{name} must be a one-byte {shape} on {self.device}, got "
                                      f"{tuple(t.shape)} {t.dtype} on {t.device}")
-            shared = type(sw)(*(t.contiguous().view(torch.uint8) for t in sw))
+            want = self._sh_block
+            if sw.scale_block != want:
+                raise ValueError(f"shared: this layout's dense shared expert takes {_SH_GRID[want]} weight scales, "
+                                 f"got {_SH_GRID.get(sw.scale_block, sw.scale_block)} (pass the checkpoint's scales "
+                                 "to preshuffle_shared_weights / from_preshuffled)")
+            shared = type(sw)(*(t.contiguous().view(torch.uint8) for t in sw[:4]), sw.scale_block)
         return MegaMoeWeights(*(t.contiguous().view(torch.uint8) for t in weights[:4]), shared)
 
     def _check_inputs(self, x, ids, wts) -> int:

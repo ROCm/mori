@@ -54,6 +54,84 @@ NOTE = {
 }
 
 
+#: mori's knobs on aiter's rows, {layout: {cap: ((buckets or None for all, kwargs), ...)}}, applied in order (a
+#: later rule wins); each one measured alone (config.py states the gains). Emitted as OVERRIDES_<N>.
+_LEAN = dict(
+    plan_fast=3,
+    prod_lean=True,
+    comb_lean=3,
+    comb_flag_first=True,
+    prod_ptr=True,
+    prod_early=7,
+)
+_W2S = dict(w2s_touch=3, en_order=0)
+_SMALL = (1, 4, 8, 16, 32, 64, 128)
+_PAIRS = dict(
+    stream_w=True,
+    n_major=0,
+    n_major_halves=False,
+    g1_pair=False,
+    en_order=2,
+)
+_V4P8 = ((None, {**_LEAN, "g2_pf": 2}), (_SMALL, _W2S), ((256,), dict(prod_early=3)))
+_V41F8 = (
+    (None, _LEAN),
+    ((32,), dict(num_dispatch_cu=64)),
+    (_SMALL, _W2S),
+    ((256,), dict(prod_early=3)),
+)
+_NO_LC = dict(local_counts=False, prod_cnt_first=False, g2_spread=False)
+_V41F4 = (
+    (None, {**_LEAN, "plan_fast": 2}),
+    ((32,), dict(num_dispatch_cu=64)),
+    ((64,), dict(num_dispatch_cu=128)),
+    ((128,), dict(num_dispatch_cu=224)),
+    ((4, 8, 16, 32, 64, 128, 256), _W2S),
+    ((256,), dict(prod_early=3)),
+)
+_V4P4 = (
+    (None, dict(plan_fast=2, prod_lean=True, comb_lean=3)),
+    ((1, 4), dict(g2_pf=2)),
+    ((8, 16, 32, 64, 128, 256), _W2S),
+)
+MORI_ROWS = {
+    "V4P8": {
+        256: _V4P8,
+        512: _V4P8
+        + (((512,), dict(prod_early=3, **_PAIRS, pair_plan=241, g2_steal=False)),),
+    },
+    "V41F8": {
+        256: _V41F8 + (((256,), _W2S),),
+        512: ((None, _NO_LC),)
+        + _V41F8
+        + (((512,), dict(prod_early=3, **_PAIRS, pair_plan=209, front_split=19)),),
+    },
+    "V41F4": {256: _V41F4, 512: _V41F4 + (((512,), dict(prod_early=3)),)},
+    "V4P4": {256: _V4P4, 512: _V4P4},
+}
+#: the gains of MORI_ROWS, written above OVERRIDES_<N> as comments, {layout: (line, ...)}
+MORI_NOTES = {
+    "V4P8": (
+        "against aiter's rows (chain 8, both build orders): warm -5..-9 us at T 1-16 and 64-128, -21 at T 512;",
+        "cold -4..-18 at T 1-128, -27 at T 512; T 192-384 level",
+    ),
+    "V41F8": (
+        "against aiter's rows (chain 8, both build orders): warm -2..-4 us at T 1-128, -17..-26 at T 448-512;",
+        "cold -4..-14 at T 1-128, -21..-35 at T 448-512; T 192-384 level",
+    ),
+    "V41F4": (
+        "against aiter's rows (chain 8, both build orders): warm -3..-5 us at T 24-512; cold -4..-22 at T 4-240,",
+        "-2..-3 at T 384-512; bucket 1 without the W2-scale touch (with it: cold +5 us at T 1-2)",
+    ),
+    "V4P4": (
+        "against aiter's rows (chain 8, both build orders): warm -4..-14 us at T 1-4, -1..-4 at T 32-512;",
+        "cold -3..-17 at T 1-256, -2 at T 384-512",
+    ),
+}
+#: the layouts whose default cache scope is 1 (config.COH)
+MORI_COH = ("V4P8", "V41F8", "V41F4", "V4P4")
+
+
 def _load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
@@ -174,6 +252,28 @@ def generate(C):
     return out
 
 
+def overrides(name, rows):
+    """OVERRIDES_<name>: {cap: {bucket: kwargs}} from MORI_ROWS over the buckets of ``rows`` (KERNEL_KWARGS)."""
+    out = {}
+    for cap, rules in MORI_ROWS.get(name, {}).items():
+        o = {}
+        for bks, kw in rules:
+            for b in rows[cap] if bks is None else bks:
+                assert b in rows[cap], (name, cap, b)
+                o.setdefault(b, {}).update(kw)
+        # a key at the row's value (absent from the row: the kernel's default, 0) changes nothing
+        o = {
+            b: {
+                k: v
+                for k, v in kw.items()
+                if not (rows[cap][b][k] == v if k in rows[cap][b] else not v)
+            }
+            for b, kw in o.items()
+        }
+        out[cap] = {b: o[b] for b in sorted(o) if o[b]}
+    return out
+
+
 def _fmt_kw(kw, ind):
     pad = " " * ind
     body = "".join(f"{pad}    {k}={v!r},\n" for k, v in kw.items())
@@ -195,6 +295,21 @@ def emit(gen, path):
                 f.write("    },\n")
             f.write("}\n")
             f.write(f"SH_AITER_ROWS_{name} = {sh_rows!r}\n")
+        f.write(
+            "# --- DeepSeek V4: mori's knobs on aiter's rows (gen_small_config_dsv4.py MORI_ROWS) ---\n"
+        )
+        for name in LAYS:
+            ovr = overrides(name, gen[name][1])
+            for line in MORI_NOTES.get(name, ()):
+                f.write(f"#: {line}\n")
+            f.write(f"OVERRIDES_{name} = {{\n")
+            for cap, rs in ovr.items():
+                f.write(f"    {cap}: {{\n")
+                for b, kw in rs.items():
+                    f.write(f"        {b}: {_fmt_kw(kw, 8)},\n")
+                f.write("    },\n")
+            f.write("}\n")
+        f.write(f"COH_DSV4 = ({''.join(f'LAYOUT_{n}, ' for n in MORI_COH)})\n")
 
 
 def check(gen):
@@ -212,11 +327,20 @@ def check(gen):
             getattr(T, f"PROTOCOL_{name}"),
             getattr(T, f"KERNEL_KWARGS_{name}"),
             getattr(T, f"SH_AITER_ROWS_{name}"),
+            getattr(T, f"OVERRIDES_{name}"),
+            lay in T.COH_DSV4,
         )
         for what, a, b in zip(
-            ("LAYOUT", "PROTOCOL", "KERNEL_KWARGS", "SH_AITER_ROWS"),
+            (
+                "LAYOUT",
+                "PROTOCOL",
+                "KERNEL_KWARGS",
+                "SH_AITER_ROWS",
+                "OVERRIDES",
+                "COH",
+            ),
             got,
-            (lay, proto, rows, sh_rows),
+            (lay, proto, rows, sh_rows, overrides(name, rows), name in MORI_COH),
         ):
             if a != b:
                 bad.append(f"{what}_{name}")

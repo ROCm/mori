@@ -7,14 +7,17 @@ A call takes this rank's tokens and their top-k routing, and returns
     out[t] = sum_k  w[t, k] * W2[e] @ SwiGLU(W1[e] @ x[t]),   e = ids[t, k]
 
 in bf16. Weights are MX fp4. The layer quantises activations to 1x32 MX fp8
-itself (a8w4). The SDMA copy engines move the tokens to the experts' ranks and
+itself (a8w4). The expert rows travel back as bf16 (`comb_rows="bf16"`, the
+default) or, with `comb_rows="fp8"`, as fp8 1x32. The SDMA copy engines move the tokens to the experts' ranks and
 the expert rows back, over cco. GEMM work starts on rows that have landed, and
 the return puts leave while GEMM2 still runs.
 
 The operator is example 14 of `mori-harness` (the SDMA MegaMoE layer in one
 launch) made into a library op. Its kernels are examples 13 and 11 of
 `examples/cco/python` with that example's changes. For finite inputs the output
-is bit for bit that of aiter's `MegaMoEV2` (a8w4, fp8 return).
+with `comb_rows="fp8"` is bit for bit that of aiter's `MegaMoEV2` (a8w4, fp8
+return); with bf16 rows, at up to 512 tokens a rank, that of its small route
+with `combine_wire="bf16"`.
 
 The package does not depend on aiter, and all communication is cco. The
 helpers the kernels need from aiter (FlyDSL buffer ops, the MegaMoE GEMM1 tile,
@@ -80,21 +83,21 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
   `m_max`): a rank with no tokens still calls, with `T = 0`, because the call
   is collective. There is no padding.
 - A pass of the kernel holds as many tokens per rank as GEMM1's LDS tile
-  table and the 2 GiB of a 32-bit buffer offset allow (M3: 16384 at EP8, 32768
-  at EP4). Past that, a call runs as `n = ceil(max_tokens / pass)` passes of
+  table and the 2 GiB of a 32-bit buffer offset allow (M3: 16384 at EP8 and
+  EP4; with fp8 rows 32768 at EP4). Past that, a call runs as `n = ceil(max_tokens / pass)` passes of
   `ceil(max_tokens / n)` rows, one after the other on the stream (`m_max`
   without `max_tokens`: then every call runs `n` passes, so pass the hint).
-  Two passes cost the same as two calls of half the tokens (M3 EP8, T 20000
+  Two passes cost the same as two calls of half the tokens (M3 EP8, fp8 rows, T 20000
   to 32768, both orders, outputs bit for bit equal). `MM_PASS_MAX=N` (alike on
-  every rank) caps a pass at N tokens: M3 at EP4 with 16384 against one 32768
+  every rank) caps a pass at N tokens: M3 at EP4 with fp8 rows, 16384 against one 32768
   pass is 0.4-0.9 % faster at T 8192, 16384 and 32768 and 0-1.3 % slower at
-  24576 (both orders); the default stays one pass.
+  24576 (both orders).
 - At 4 ranks, in calls of 2048 or more tokens per rank:
   - The last 96 of 256 workgroups run no GEMM1 tile. They start GEMM2 at once, with lever 2 waiting for each row
     tile, so GEMM2 items, and with them the combine's puts, start while GEMM1 runs.
   - Why it pays at 4 ranks: the combine moves its rows over 3 links instead of 7, at the copy engine's ~57 GB/s a
-    link. In M3 at T 32768 it landed 1.3 ms after GEMM2's end; now it lands 0.3 ms after.
-  - M3 EP4 against none (chain 8, both orders, outputs bit for bit equal):
+    link. In M3 at T 32768 (fp8 rows) it landed 1.3 ms after GEMM2's end; now it lands 0.3 ms after.
+  - M3 EP4 against none (fp8 rows, chain 8, both orders, outputs bit for bit equal):
 
     | tokens per rank | change |
     |---|---|
@@ -104,11 +107,35 @@ with Communicator.init(world, rank, uid, per_rank_vmm=vmm) as comm:
     | 640-1024 | +1..+2 % (hence the 2048 floor) |
 
   - 80 and 112 early workgroups lose to 96.
-  - At EP8, 32 or 64 early workgroups cost 0.4-3 %, so other world sizes keep it off.
+  - With bf16 rows (twice the return bytes) 8 ranks take 96 from 4096 tokens: Flash / V4 Pro / M3 against none,
+    both orders, -9 / -6 / -3 % at 4096, -15 / -8 / -7 % at 8192, -15 / -8 / -9 % at 16384; at 2048 -1.6 / +0.1 /
+    +3.9 % (hence the floor); at Flash 64 and 128 lose to 96. With fp8 rows 32 or 64 early workgroups cost 0.4-3 %
+    at EP8, so there only 4 ranks take them.
   - Moving the combine's puts to a second SDMA channel, issued by the last early workgroup, measured
     1.000-1.005 at EP4 T 2048-32768: dispatch and combine share one copy engine per link, which is
     busy 88-94 % of the call from T 8192.
   - `MM_G1_EARLY=K` (0 = off) and `MM_G1_EARLY_MIN=N` override it.
+- `comb_rows=` (env `MM_COMB_ROWS=bf16|fp8`, alike on every rank, wins; ranks that disagree get a
+  ValueError at construction) is the precision of the expert rows the combine sums.
+  - `"bf16"` (the default): each expert row returns as `bf16(f32(row) * f32(weight))` and the combine
+    sums a token's rows in f32 in top-k slot order and rounds once, as aiter's `combine_wire="bf16"`.
+    The small path sends bf16 rows on every rank and bucket (`bf16_rows_always`). bf16 rows are 1.94x
+    the bytes, so the return window (2 GiB) holds fewer rows: a pass is halved until the return send
+    buffer has room for 1.5x its rows (`MM_B16_SEND`). GEMM2 stages the rows one N-half of an item at a
+    time (the LDS stage holds half the rows' bytes), each put returns 4 sort tiles instead of 16
+    (`MM_G2_CT`; 1.5-6 % faster at T 1024-2048, at EP8 also 1.4 % at 4096, level from 8192), and 8
+    ranks start 96 early GEMM2 workgroups from 4096 tokens (above). The big path's kernels carry `_cb16`
+    (and `_ct4`) in their names.
+  - `"fp8"`: the rows return as fp8 1x32 (e8m0 scales), half the bytes, as aiter's fp8 return. The
+    big path's kernels, passes and outputs are the ones it had before bf16 rows existed. On the
+    small path a DeepSeek V4 rank may then send fp8 rows by aiter's rule (Small calls); M3's small
+    path sends bf16 rows in both modes.
+  - MiniMax M3: the default moves the big path's rows from fp8 1x32 to bf16 (the small path's were
+    bf16 already, and its kernels and outputs are the same in both modes). At EP4 a pass then holds
+    16384 tokens instead of 32768; at EP8 it stays 16384. relL2 against the f32 reference without row
+    rounding is at most 0.37 % with bf16 rows (EP8, T 1-16384); fp8 rows add their 1x32 rounding (2.7 %
+    at DeepSeek V4).
+  - `window_bytes_for` / `vmm_bytes_for` take the same `comb_rows=`.
 - `out=`: a caller-owned bf16 `[T, H]` to write. Without it the result is a
   view of the op's buffer and the next call overwrites it. `stream=`: where to
   issue (default: the current stream).
@@ -163,8 +190,9 @@ every phase.
 5. **GEMM2 in GEMM1's tail.** A workgroup whose GEMM1 tiles are done takes
    GEMM2 items by ticket (128 rows by 512 columns when `inter >= 3072`, else
    256 by 256). An item waits only for its own row tile, not for the whole of
-   GEMM1. Each row is weighted, quantised to fp8 1x32 and written
-   to `S`. Workgroup 0 puts finished chunks back to the token owners with
+   GEMM1. Each row is weighted, rounded to bf16 (one N-half of the item
+   through the LDS stage at a time; `comb_rows="fp8"`: quantised to fp8 1x32)
+   and written to `S`. Workgroup 0 puts finished chunks back to the token owners with
    remote signals. A row past the end of `S` is stored by the CUs into the
    owner's `comb_inp` instead.
 6. **Handoff.** One grid barrier, then the combine sums each token's top-k rows
@@ -216,7 +244,7 @@ Off by default, for A/B runs:
 
 Bits 2048 and 4096 give bit-identical outputs (V4.1 Flash, V4 Pro and M3 at
 EP8 and EP4, 1 to 16384 tokens, uneven counts, rotated calls, zipf and hot
-routes). Bit 2048 against the default (both arms the big path, FP8 1x32
+routes). Bit 2048 against the default (both arms the big path with fp8 1x32
 combine rows; chain 8, both build orders, two arms a side, all on the same
 weights; "A/A": the largest gap between two arms of one build; EP4: the two
 orders at once on the two halves of the node; EP8: warm caches only):
@@ -241,7 +269,7 @@ queue. The small path adds a third window.
 
 MiniMax M3 / M3.1 Flash (hidden 6144, inter 3072, 128 experts, top-4,
 `act="swigluoai"`) and DeepSeek V4 Pro / V4.1 Flash (384 experts, top-6,
-`act="silu"`, routed experts only) have a second path for decode-sized
+`act="silu"`) have a second path for decode-sized
 calls: aiter's small-input kernel (`mega_moe_small_m.py`, aiter `66f3ad1ee5`), copied into
 `_vendor/small/`, on a third cco window. One launch does the quant, the
 dispatch (CU stores into the peers' windows), GEMM1, GEMM2 and the combine,
@@ -257,8 +285,7 @@ with no host work. The weights are the same `MegaMoeWeights`.
   5120, 2304, 6) with `"silu"`. Otherwise it is off. `small=0` is off: the op is exactly
   the one without the path. `small=256` / `small=512` turn it on (for example
   at `m_max` 4096) and raise `ValueError` when the instance is not
-  supported, or on a DeepSeek V4 layout with an `act` other than `"silu"`
-  (so `shared_inter=` too, which needs `"swigluoai"`).
+  supported, or on a DeepSeek V4 layout with an `act` other than `"silu"`.
   `MM_SMALL=auto|0|256|512` overrides `small=`; set it alike on every rank.
 - **Call.** A call takes the small path iff the instance has one and
   `max_tokens` (`m_max` without it) <= the capacity. Every input of the rule
@@ -277,26 +304,52 @@ with no host work. The weights are the same `MegaMoeWeights`.
   capacities 256 and 512 (T 160-223). Each bucket compiles at its first use,
   in seconds.
 - **DeepSeek V4.** The tables are aiter's own rows (`_fused_config` through
-  its launcher and `_kernel_knobs`, aiter `0832c584ee`;
-  `tests/python/cco/gen_small_config_dsv4.py` regenerates and checks them)
-  with no mori changes, so the outputs are bit-identical to aiter's small
+  its launcher and `_kernel_knobs`, aiter `0832c584ee`) with mori's settings
+  on top (`OVERRIDES_V4P8`, `OVERRIDES_V41F8`, `OVERRIDES_V41F4`,
+  `OVERRIDES_V4P4`); `tests/python/cco/gen_small_config_dsv4.py` regenerates
+  and checks both from aiter's `mega_moe_config.py` and its `MORI_ROWS`. The
+  settings keep the math, so the outputs are bit-identical to aiter's small
   route at the same capacity. V4 Pro EP4 is not an aiter fused layout: its
   rows are aiter's untuned base rows. Buckets 1-256, and 512 at capacity 512;
   no extra buckets. aiter's V4.1 Flash EP8 capacity-512 rows set
   `comb_flag_first` in buckets 256 and 512 only: with double-buffered
   counters it only orders a rank's own last-workgroup steps, so it may differ
-  per bucket (`RANK_LOCAL_KWARGS`). Combine rows: BF16, except that a rank
-  whose experts get `512 * (topk + 1)` routed rows or more in a call (3584
-  at top-6), or one expert 256 rows or more, sends its rows back as FP8 1x32
-  when the bucket of its own T allows it (no `tok_done`, no
+  per bucket (`RANK_LOCAL_KWARGS`). Combine rows: bf16 at the default
+  `comb_rows="bf16"` (`bf16_rows_always` on every bucket, as aiter's
+  `combine_wire="bf16"`). With `comb_rows="fp8"` they follow aiter's rule: a
+  rank whose experts get `512 * (topk + 1)` routed rows or more in a call
+  (3584 at top-6), or one expert 256 rows or more, sends its rows back as FP8
+  1x32 when the bucket of its own T allows it (no `tok_done`, no
   `bf16_rows_always`: buckets 8-512, and every bucket at V4 Pro EP4); its
   rows to each rank's first `bf16_head_tokens` tokens (4; V4 Pro EP4: 0)
-  stay BF16. Uniform routing up to T 512 stays BF16 (about 6 T rows a
-  rank); a hot expert or zipf routing can reach the rule. The default cache scope
-  (`MM_SMALL_COH`, `COH`) is 0, aiter's. The constructor refuses 1 and 2
-  (`ValueError`) where a bucket sends wide FP8 rows (`g2_wide_fp8`): V4 Pro
-  EP8, and V4.1 Flash EP8 at capacity 512. Instances and timings:
-  [DeepSeek V4](#deepseek-v4).
+  stay BF16. Uniform routing up to T 512 stays BF16 (about 6 T rows a rank);
+  a hot expert or zipf routing can reach the rule. The cache scope (`COH`)
+  is 1, so wide FP8 rows are written through too (16-byte BF16 head rows and
+  8-byte FP8 rows as `sc0 sc1` stores, scale bytes as system byte stores).
+  mori's settings:
+  - V4 Pro EP8, V4.1 Flash EP8 and EP4, every bucket: one source-flag poll
+    per XCD and lighter flag fences (`plan_fast` 3, EP4 2), producers that
+    send their rows before reading the launch state (`prod_ptr`,
+    `prod_early` 7, 3 in buckets 256 and 512), the lean producer and combine
+    steps, and the combine's flag first (`comb_flag_first`);
+  - EP8 buckets 1-128 (and 256 at V4.1 Flash capacity 256), V4.1 Flash EP4
+    buckets 4-256, V4 Pro EP4 buckets 8-256: each CTA loads one dword of
+    every line of its W2 scale slice during the plan wait (`w2s_touch=3`,
+    with aiter's GEMM claim order `en_order=0`);
+  - V4 Pro EP8: two W2 steps in flight in every bucket (`g2_pf=2`); V4 Pro
+    EP4 (aiter's base rows have no per-token counters, so no `prod_ptr`,
+    `prod_early` or `comb_flag_first`): the lighter flag fences and lean
+    producer and combine steps in every bucket, `g2_pf=2` in buckets 1 and
+    4;
+  - 64 producer CTAs in bucket 32 (EP8 and EP4); 128 / 224 in buckets 64 /
+    128 at EP4;
+  - bucket 512 at EP8 (capacity 512): weights streamed past the caches
+    (`stream_w`), 128-row GEMM1 pairs that read an expert's W1 once for two
+    m-tiles (`pair_plan` 241 at V4 Pro, 209 at V4.1 Flash, with GEMM2
+    grouping `en_order=2`), V4 Pro without `g2_steal`, V4.1 Flash with
+    `front_split=19` and global expert counters (no `local_counts`, in every
+    bucket of capacity 512).
+  Instances: [DeepSeek V4](#deepseek-v4); timings: [Performance](#performance).
 - **Settings.** `_vendor/small/config.py` holds aiter's compile settings per
   bucket and mori's changes on top of them (`OVERRIDES`), each measured at M3
   EP8: one source-flag poll per XCD and lighter flag fences (every bucket),
@@ -368,9 +421,11 @@ with no host work. The weights are the same `MegaMoeWeights`.
   without it fails at construction, with an error that names `small=0`.
   Outside the window each instance also allocates 16 MiB of device memory
   for the split-K partials of buckets 1 and 4.
-- **BF16 rows.** The expert rows come back in bf16 (M3: always; DeepSeek V4:
-  by the rule above), not fp8 1x32 as on the big path, so the output differs
-  from the big path's by the fp8 rounding of the rows.
+- **BF16 rows.** The expert rows come back in bf16 at the default
+  `comb_rows="bf16"`, as on the big path. With `comb_rows="fp8"` the big
+  path's rows are fp8 1x32 and the small path's bf16 (M3: always; DeepSeek
+  V4: by the rule above), so the two paths' outputs differ by the fp8
+  rounding of the rows.
 - **Contract.** The rest is the big path's: without `out=` the result aliases
   the op's buffer; after `warmup()` (which compiles every bucket) any T and
   `out=` can be captured, the output pointer being a launch argument.
@@ -381,7 +436,8 @@ with no host work. The weights are the same `MegaMoeWeights`.
   `MiniMaxM3MLP` + `routed.add_(shared)` give on the routed small-path output (ATOM's Triton `quantize_fp8`,
   swigluoai and MXFP8 quant; AITER's 1x32 MXFP8 GEMMs with the split-K of their tuned row for the rank's own
   T). It differs from a dense chain that quantizes x with aiter's `dynamic_mxfp8_quant` (that takes the next
-  E8M0 scale when a group's amax / 448 is a power of 2), and from big-path routed output (fp8 rows). Weights: `preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale)` (E4M3 in aiter's (16,
+  E8M0 scale when a group's amax / 448 is a power of 2), and from big-path routed output with `comb_rows="fp8"` (fp8
+  rows). Weights: `preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale)` (E4M3 in aiter's (16,
   16) preshuffle, row-major E8M0 1x32 scales, as ATOM holds them) passed as `preshuffle_weights(..., shared=)`.
   The kernel quantizes x, runs the GEMM1 + swigluoai + quant units while the dispatch is in flight and the GEMM2
   units into the output rows, and the combine adds the routed sum (`_vendor/small/shared_expert.py`). Small calls
@@ -402,14 +458,31 @@ with no host work. The weights are the same `MegaMoeWeights`.
   weights past the caches (`sh_wcm=515`), and EP4 bucket 256 takes aiter's GEMM1 claim order. Against the earlier
   defaults: EP8 T 32-512 -12..-35 us warm, EP4 T 72-512 -11..-41, and these rows another -1..-8 at T 12-47 and
   -0.3..-8 at T 96-383. Shared mode drops the routed-only `g1_hand`, `g_deal`, `front_split` and `w2s_touch`.
-- **Cache scope.** At M3 (`COH` 1) every store into a small window is written through to
-  memory (rows as 16-byte `sc0 sc1` stores, scales and route words as 4-byte
-  ones, counters and flags as system atomics or stores), so no dirty window
-  line is left in L2 after a call; this costs nothing measurable. For A/B
-  runs: `MM_SMALL_COH=0` is aiter's cache scope, the DeepSeek V4 default (at M3
-  it also drops the lighter flag fences, which rely on the written-through stores), `2` adds a system-scope
-  acquire after the source and combine waits (+2..6 us at M3). Ranks that disagree
-  on `small=` / `MM_SMALL` / `MM_SMALL_COH` get a ValueError at construction.
+- **Shared expert, DeepSeek V4.** On the V4.1 Flash / V4 Pro layouts (EP8 and EP4) `shared_inter=` gives the bits
+  of ATOM's dense `Expert` on the small-path routed output: V4.1 Flash 32 x 32 E8M0 block scales with 1x32 x /
+  activation quants, V4 Pro 128 x 128 blocks with group-128 quants (`per_group_quant_hip`; name `_q128`, GEMM1
+  units 128 activation columns), both aiter's clamped SiLU-mul (limit 10, FP32 denormals flushed around it). The
+  block scales are expanded to 1x32 rows (`preshuffle_shared_weights`). GEMM1 takes the K split of AITER's tuned
+  row for the rank's T and the layout's key (`SH_FORMAT`): 1, 2, or 4 (the K-wave `_kw4` kernel), opus rows only
+  where AITER dispatches them. A rank whose rows no tile reproduces, or whose T is in `SH_DENSE_TOKENS` (T 1;
+  EP4 Flash T 1-2, EP4 Pro T 1 and 6-8), runs the routed-only kernel and adds the call's `shared_dense(x)` when
+  given one. Placement: aiter's two turns of producer-free CTAs (`SH_FREE`), the shared gate_up lines touched in
+  the plan wait (`pg_touch=16`), 160 producers in the large buckets, and at V4.1 Flash EP8 buckets 256 / 512 aiter's
+  shared rows (128-row tiles; `SH_CAP_KWARGS`). The shared kernels keep the routed rows' protocol and mori's
+  settings (cache scope 1 included), less those the kernel refuses next to the shared units: `w2s_touch` and
+  `front_split` (`SH_AITER_KEYS`), and aiter's producers on XCDs 1-5 (`sh_prod_xcd`) where the producers take
+  `prod_ptr` (V4.1 Flash EP8 buckets 256 / 512; `fit_shared`). A bucket's routed-only kernel is the routed
+  instance's kernel of that bucket with its plan records past the shared sync words (`_shr` in its name).
+- **Cache scope.** At `COH` 1 (every supported layout) every store into a
+  small window is written through to memory (rows as 16-byte `sc0 sc1`
+  stores, wide FP8 rows as 8-byte ones, scales and route words as 4-byte
+  ones, wide FP8 scales as bytes, counters and flags as system atomics or
+  stores), so no dirty window line is left in L2 after a call; at M3 this
+  costs nothing measurable. For A/B runs: `MM_SMALL_COH=0` is aiter's cache
+  scope (it also drops the lighter flag fences, which rely on the
+  written-through stores), `2` adds a system-scope acquire after the source
+  and combine waits (+2..6 us at M3). Ranks that disagree on `small=` /
+  `MM_SMALL` / `MM_SMALL_COH` get a ValueError at construction.
 - **Shared expert, measured without gain** (chain of 8 layers, EP8 unless noted): aiter's GEMM1 placement (the
   producer-free CTAs for up to two turns: +19..+32 us where units take two turns); 64 x 128 x 256 units with ring 2
   / 4 (9-19 us behind the narrow units); deeper GEMM2 ring 6 / 8 (level; split 2 spills); the shared GEMM2 right
@@ -423,7 +496,7 @@ orders on two nodes; "+ dense": the routed-only call followed by ATOM's shared e
 the sixth 64-row shared m-tile makes more shared GEMM1 units (288) than CTAs without a producer (254). EP4: ahead
 from 16 tokens (9-46 us), 3 us behind at 1. Cold caches (1 GiB flushed before every replay): the same signs, except
 EP8 at 16 tokens (level); at 1 token both EPs are 6 us behind. Combine rows: BF16 in every column (M3's
-small-path rows; the dense shared expert is added in BF16 on the rank).
+small-path rows in both `comb_rows` modes; the dense shared expert is added in BF16 on the rank).
 
 | Tokens a rank | EP8 routed | EP8 + dense | EP8 `shared_inter=` | EP8 fused - dense | EP4 routed | EP4 + dense | EP4 `shared_inter=` | EP4 fused - dense |
 |---|---|---|---|---|---|---|---|---|
@@ -472,15 +545,16 @@ sides (aiter's faster arm is a small route with BF16 rows at every token count):
 ## DeepSeek V4
 
 V4 Pro (hidden 7168, inter 3072) and V4.1 Flash (hidden 5120, inter 2304):
-384 experts, top-6, `act="silu"`, `swiglu_limit=10.0`, routed experts only
-(the shared expert stays in the model).
+384 experts, top-6, `act="silu"`, `swiglu_limit=10.0`. The shared expert runs
+in the launch on small calls with `shared_inter=` (Small calls), else in the
+model.
 
 | Model, EP | Experts a rank | Small path rows | Big path at `m_max` 16384 |
 |---|---|---|---|
 | V4 Pro, EP8 | 48 | aiter's tuned rows | passes of 8192 |
 | V4.1 Flash, EP8 | 48 | aiter's tuned rows | passes of 8192 |
-| V4.1 Flash, EP4 | 96 | aiter's tuned rows | one pass |
-| V4 Pro, EP4 | 96 | aiter's untuned base rows | one pass |
+| V4.1 Flash, EP4 | 96 | aiter's tuned rows | passes of 8192 (fp8 rows: one pass) |
+| V4 Pro, EP4 | 96 | aiter's untuned base rows | passes of 8192 (fp8 rows: one pass) |
 
 From 65 experts a rank, each per-expert wave scan of the big path runs as two
 64-lane chunks (lane `l` holds experts `l` and `64 + l`, the total carried
@@ -498,14 +572,13 @@ out = op(x, topk_weights, topk_ids, expert_weights=w, max_tokens=max_tokens)
 ```
 
 **Tokens.** A call with `max_tokens <= 512` runs the small path, any other the
-big path. The two paths send different combine rows (the small path bf16 by
-the rule in Small calls, the big path fp8 1x32), so their times are not set
-against each other here.
+big path.
 
-Capacity 256 against 512 (both the small path with bf16 rows; T 1, 2, 48,
-144, 192 and 240; measured like the small-path tables below, warm / cold;
-"A/A" as there, per T; a difference counts when both build orders put it
-beyond that T's A/A):
+Capacity 256 against 512 (the small path with bf16 rows on both, mori's
+settings off: `MM_SMALL_DROP`, `MM_SMALL_COH=0`; T 1, 2, 48, 144, 192 and
+240; measured like the small-path tables below, warm / cold; EP4: the two
+build orders ran at once, one on each half of the node; "A/A" as there, per
+T; a difference counts when both build orders put it beyond that T's A/A):
 
 - V4.1 Flash EP8: 256 is 4.6 / 3.5 % faster at T 1 and 2.6 / 2.6 % at T 2
   (A/A 1.1-1.8 %); level at T 48-240 (within 1.3 %, inside the A/A of
@@ -516,87 +589,114 @@ beyond that T's A/A):
   T 1-2, and at T 144-240, where 256 is 1.2-2.3 % ahead warm and 1.0-1.5 %
   cold, not beyond the A/A (1.2-2.6 %) in both build orders.
 
-**Small path** (capacity 512, the default cache scope), us per call, the
-slowest rank's median, warm. Every arm reads the same weight copies, the arm
-order alternates per round, the first-built arm is not used, each side has two
-arms, and each cell is the mean of both build orders. "aiter small" is aiter's
-small route at capacity 512 (the same rows); "/ small" is mori over it, warm
-and cold (1 GiB written before every replay); "A/A" is the largest gap between
-the two arms of one side, warm or cold. EP4: the two build orders ran at once,
-one on each half of the node (GPUs 0-3 and 4-7), so a gap between the orders
-there is not an order effect alone. Routing is uniform, so no rank reaches
-the FP8 rule: the combine rows are BF16 on both sides, and on aiter's other
-routes where a ratio is given. mori and aiter's small route are within 2 %
-(0.98-1.01) on every layout.
+The default build against aiter's BF16-row instances, and prefill: [Performance](#performance).
 
-V4.1 Flash EP8 ("aiter auto": aiter's default route at `m_max` 1024, its small
-route up to T 408; at T 480 and 512 it is its large route, whose rows are FP8
-1x32, so those cells are left out):
+**Small path** (capacity 512, the default settings), us per call, the
+slowest rank's median, chain of 8 layers: every arm reads the same weight
+copies, the arms alternate, the first-built arm is thrown away, two arms a
+side, the mean of the forward and mirrored build orders. "mori, aiter's
+rows" is mori with its settings off (`MM_SMALL_DROP`, `MM_SMALL_COH=0`);
+"aiter small" is aiter's small route at capacity 512 (the same rows); "aiter
+auto" its default route at `m_max` 1024; the ratio is mori against the
+faster aiter route; "cold" is that ratio with 1 GiB written before every
+replay. Identical arms spread by up to 5 %. Combine rows: BF16 in every
+column. Routing is uniform, so no rank reaches the FP8 rule: mori's builds
+of `comb_rows="fp8"` and aiter's routes at `combine_wire="auto"` send BF16
+rows here, except aiter's large route (left out). In these tables (mori at
+`m_max` 512, against the faster aiter route) mori's small path on BF16 rows
+is ahead of aiter or level with it at every T up to 512 on all four layouts.
 
-| T | mori | aiter small | / small | cold | aiter auto | / auto | cold | A/A |
-|---|---|---|---|---|---|---|---|---|
-| 1 | 51.4 | 51.0 | 1.01 | 1.01 | 49.8 | 1.03 | 1.03 | 2.7 % |
-| 6 | 115.6 | 115.5 | 1.00 | 1.00 | 114.8 | 1.01 | 1.00 | 1.2 % |
-| 18 | 166.8 | 167.5 | 0.99 | 0.99 | 165.4 | 1.01 | 1.01 | 0.8 % |
-| 48 | 169.4 | 170.1 | 1.00 | 1.00 | 169.7 | 1.00 | 1.00 | 1.9 % |
-| 120 | 180.1 | 180.1 | 1.00 | 1.00 | 179.5 | 1.00 | 1.00 | 0.9 % |
-| 240 | 200.3 | 200.6 | 1.00 | 1.00 | 204.5 | 0.98 | 0.99 | 1.1 % |
-| 384 | 234.1 | 234.4 | 1.00 | 1.00 | 234.0 | 1.00 | 1.00 | 0.8 % |
-| 480 | 287.1 | 287.1 | 1.00 | 1.00 | - | - | - | 1.1 % |
-| 512 | 303.9 | 304.1 | 1.00 | 1.00 | - | - | - | 1.2 % |
+V4.1 Flash EP8 (warm: two runs pooled):
 
-With BF16 rows on aiter's side too (`combine_wire="bf16"`: the same `m_max`
-1024 instance then runs its small route up to T 512), mori / aiter is 1.000,
-1.002 and 0.999 at T 408, 480 and 512 (warm, a separate run, same protocol).
+| T | mori | mori, aiter's rows | aiter small | aiter auto | mori / best aiter | cold |
+|---|---|---|---|---|---|---|
+| 1 | 48.1 | 51.3 | 51.1 | 49.7 | 0.97 | 0.95 |
+| 4 | 90.9 | 93.9 | 94.8 | 93.1 | 0.98 | 0.92 |
+| 12 | 146.1 | 150.4 | 151.1 | 149.9 | 0.97 | 0.93 |
+| 24 | 160.0 | 163.3 | 164.2 | 162.7 | 0.98 | 0.93 |
+| 48 | 167.3 | 170.3 | 169.9 | 168.9 | 0.99 | 0.94 |
+| 64 | 169.0 | 171.3 | 171.4 | 170.5 | 0.99 | 0.94 |
+| 96 | 173.7 | 176.5 | 175.0 | 174.1 | 1.00 | 0.95 |
+| 128 | 178.9 | 181.1 | 179.6 | 179.1 | 1.00 | 0.96 |
+| 192 | 190.6 | 191.0 | 188.6 | 191.8 | 1.01 | 1.00 |
+| 240 | 200.8 | 201.2 | 199.8 | 204.2 | 1.00 | 1.00 |
+| 384 | 231.7 | 233.8 | 233.5 | 234.2 | 0.99 | 0.99 |
+| 448 | 251.7 | 267.7 | 266.4 | - | 0.95 | 0.92 |
+| 480 | 262.0 | 287.1 | 285.2 | - | 0.92 | 0.89 |
+| 512 | 276.3 | 302.2 | 301.1 | - | 0.92 | 0.89 |
 
-V4 Pro EP8:
+From T 409 aiter's auto at `m_max` 1024 takes its large route, whose rows are
+FP8 1x32, so those cells are left out. With `combine_wire="bf16"` the same
+instance runs its small route up to T 512; against the faster of it and the
+small route at 512 (both BF16, a separate run on the final rows, two arms a
+side, both build orders) mori is 0.92 / 0.90 / 0.90 warm and 0.91 / 0.89 /
+0.89 cold at T 448 / 480 / 512 (A/A up to 1.7 %).
 
-| T | mori | aiter small | / small | cold | A/A |
+V4 Pro EP8 (aiter auto at T 32 and 256-512):
+
+| T | mori | mori, aiter's rows | aiter small | aiter auto | mori / best aiter | cold |
+|---|---|---|---|---|---|---|
+| 1 | 69.5 | 75.0 | 75.0 | - | 0.93 | 0.95 |
+| 4 | 152.0 | 161.1 | 162.1 | - | 0.94 | 0.92 |
+| 8 | 215.1 | 220.2 | 218.5 | - | 0.98 | 0.93 |
+| 16 | 263.9 | 270.1 | 269.0 | - | 0.98 | 0.94 |
+| 32 | 289.5 | 289.7 | 289.8 | 288.4 | 1.00 | 0.94 |
+| 64 | 297.8 | 304.7 | 303.7 | - | 0.98 | 0.95 |
+| 96 | 301.1 | 307.0 | 306.2 | - | 0.98 | 0.96 |
+| 128 | 304.2 | 309.9 | 309.5 | - | 0.98 | 0.97 |
+| 192 | 317.1 | 319.5 | 320.1 | - | 0.99 | 0.99 |
+| 256 | 335.5 | 336.6 | 337.4 | 336.3 | 1.00 | 1.00 |
+| 384 | 381.5 | 382.2 | 381.9 | 382.4 | 1.00 | 0.99 |
+| 448 | 405.6 | 429.9 | 428.0 | 426.6 | 0.95 | 0.94 |
+| 480 | 434.1 | 455.7 | 454.6 | 454.4 | 0.96 | 0.95 |
+| 512 | 458.1 | 480.9 | 480.3 | 478.7 | 0.96 | 0.95 |
+
+V4.1 Flash EP4 (T 1-2: a separate run; warm at T 4-64 the gain over aiter
+shows in one build order, level in the other):
+
+| T | mori | mori, aiter's rows | aiter small | mori / best aiter | cold |
 |---|---|---|---|---|---|
-| 1 | 74.5 | 74.9 | 0.99 | 1.00 | 1.9 % |
-| 4 | 161.6 | 161.1 | 1.00 | 1.00 | 0.8 % |
-| 16 | 271.9 | 275.5 | 0.99 | 0.99 | 0.7 % |
-| 48 | 300.1 | 301.6 | 0.99 | 1.00 | 1.5 % |
-| 128 | 308.0 | 309.5 | 0.99 | 1.00 | 0.8 % |
-| 256 | 335.9 | 336.8 | 1.00 | 1.00 | 0.4 % |
-| 384 | 385.4 | 385.5 | 1.00 | 1.00 | 1.0 % |
-| 512 | 482.5 | 481.9 | 1.00 | 1.01 | 0.9 % |
+| 1 | 44.1 | - | 46.3 | 0.95 | 0.94 |
+| 2 | 63.4 | - | 65.8 | 0.96 | 0.97 |
+| 4 | 93.1 | 93.6 | 94.0 | 0.99 | 0.96 |
+| 12 | 184.5 | 184.9 | 186.3 | 0.99 | 0.94 |
+| 24 | 243.3 | 246.1 | 248.0 | 0.98 | 0.93 |
+| 48 | 288.1 | 292.9 | 293.9 | 0.98 | 0.93 |
+| 64 | 297.3 | 301.6 | 302.7 | 0.98 | 0.93 |
+| 96 | 303.7 | 307.7 | 308.8 | 0.98 | 0.93 |
+| 128 | 309.8 | 313.8 | 313.6 | 0.99 | 0.94 |
+| 192 | 322.1 | 326.6 | 325.2 | 0.99 | 0.96 |
+| 240 | 333.7 | 337.6 | 335.8 | 0.99 | 0.97 |
+| 384 | 378.0 | 380.3 | 378.2 | 1.00 | 0.99 |
+| 480 | 416.5 | 420.8 | 419.1 | 0.99 | 0.99 |
+| 512 | 430.7 | 434.1 | 433.3 | 0.99 | 0.99 |
 
-V4.1 Flash EP4:
+V4 Pro EP4 ("aiter staged": aiter's default route at `m_max` 512, with BF16
+rows at that capacity; "aiter small": its small route forced on the base
+rows):
 
-| T | mori | aiter small | / small | cold | A/A |
-|---|---|---|---|---|---|
-| 1 | 46.3 | 46.5 | 1.00 | 0.99 | 1.8 % |
-| 6 | 119.1 | 119.3 | 1.00 | 1.00 | 0.5 % |
-| 18 | 224.4 | 229.0 | 0.98 | 0.99 | 2.4 % |
-| 48 | 291.4 | 296.8 | 0.98 | 0.99 | 3.2 % |
-| 120 | 314.4 | 316.9 | 0.99 | 0.99 | 1.8 % |
-| 240 | 339.2 | 339.7 | 1.00 | 1.00 | 0.6 % |
-| 384 | 380.1 | 380.8 | 1.00 | 1.00 | 0.4 % |
-| 480 | 419.7 | 420.5 | 1.00 | 1.00 | 0.6 % |
-| 512 | 432.5 | 434.0 | 1.00 | 1.00 | 0.6 % |
-
-V4 Pro EP4 ("aiter small": aiter's small route on its base rows; "aiter
-auto": its default route at `m_max` 512, staged, with BF16 rows at that
-capacity):
-
-| T | mori | aiter small | / small | cold | aiter auto | / auto | cold | A/A |
-|---|---|---|---|---|---|---|---|---|
-| 1 | 72.0 | 71.9 | 1.00 | 0.99 | 172.9 | 0.42 | 0.45 | 3.9 % |
-| 4 | 167.4 | 168.8 | 0.99 | 0.99 | 276.1 | 0.61 | 0.62 | 2.9 % |
-| 16 | 400.6 | 402.8 | 0.99 | 1.00 | 533.0 | 0.75 | 0.77 | 2.6 % |
-| 48 | 551.6 | 551.9 | 1.00 | 1.00 | 698.3 | 0.79 | 0.80 | 2.5 % |
-| 128 | 582.6 | 583.6 | 1.00 | 1.00 | 745.7 | 0.78 | 0.79 | 2.9 % |
-| 256 | 601.3 | 601.1 | 1.00 | 1.00 | 861.5 | 0.70 | 0.70 | 1.6 % |
-| 384 | 630.9 | 630.2 | 1.00 | 1.00 | 896.0 | 0.70 | 0.71 | 0.9 % |
-| 512 | 707.9 | 705.6 | 1.00 | 1.00 | 916.1 | 0.77 | 0.78 | 0.8 % |
+| T | mori | mori, aiter's rows | aiter small | aiter staged | mori / aiter small | mori / staged | cold |
+|---|---|---|---|---|---|---|---|
+| 1 | 66.4 | 70.4 | 71.3 | 170.2 | 0.93 | 0.39 | 0.95 |
+| 2 | 110.2 | 118.6 | 119.2 | 206.9 | 0.92 | 0.53 | 0.93 |
+| 4 | 169.2 | 182.9 | 183.1 | 282.2 | 0.92 | 0.60 | 0.94 |
+| 8 | 261.3 | 258.2 | 257.9 | 392.3 | 1.01 | 0.67 | 0.98 |
+| 16 | 398.3 | 395.7 | 395.9 | 528.1 | 1.01 | 0.75 | 0.98 |
+| 32 | 508.7 | 509.4 | 508.0 | 651.9 | 1.00 | 0.78 | 0.98 |
+| 64 | 560.1 | 564.1 | 560.8 | 706.4 | 1.00 | 0.79 | 0.98 |
+| 96 | 573.4 | 575.8 | 570.4 | 726.7 | 1.01 | 0.79 | 0.99 |
+| 128 | 576.7 | 579.3 | 572.4 | 734.4 | 1.01 | 0.79 | 0.99 |
+| 192 | 585.2 | 587.7 | 579.5 | 843.6 | 1.01 | 0.69 | 0.99 |
+| 256 | 595.2 | 598.6 | 589.6 | 840.6 | 1.01 | 0.71 | 0.99 |
+| 384 | 626.5 | 628.0 | 623.7 | 875.8 | 1.00 | 0.72 | 1.01 |
+| 512 | 701.7 | 702.5 | 700.5 | 897.5 | 1.00 | 0.78 | 1.01 |
 
 **Big path at EP4, FP8 rows** (96 experts a rank), us per call, warm caches
 only, measured the same way (same weights, two arms a side, both build
 orders); "aiter" is aiter's default route at `m_max` 16384 (V4.1 Flash: its
-large route; V4 Pro: its staged route), "mori" the op at `m_max` 16384; the
-ratio is mori / aiter. Both arms send FP8 1x32 combine rows (aiter's staged
-route from a capacity of 1024); the big path has no BF16-row mode.
+large route; V4 Pro: its staged route), "mori" the op at `m_max` 16384 with
+`comb_rows="fp8"`; the ratio is mori / aiter. Both arms send FP8 1x32
+combine rows (aiter's staged route from a capacity of 1024).
 
 | T | Flash mori | Flash aiter | ratio | Pro mori | Pro aiter | ratio | A/A |
 |---|---|---|---|---|---|---|---|
@@ -611,6 +711,234 @@ With per-rank rows T x (1, .5, .5, 0) at `max_tokens` = T, mori / aiter is
 1.41 (T 2048) and 1.70 (T 8192) on V4.1 Flash, 0.70 and 0.65 on V4 Pro (the
 same arms, FP8 rows on both, warm).
 
+## Performance
+
+us per call: the slowest rank's median over the replays of a CUDA graph of 8 layer calls, each layer on its own
+weight copy (5 rounds x 20 replays), one node of 8x MI355X (gfx950), uniform routing; aiter is `MegaMoEV2` at
+`0832c584ee` (a8w4) at the same `m_max` as the op. Every arm, mori's and aiter's, reads the same weight copies; each
+side has two arms; the first-built arm of a process is thrown away; the arms alternate their timing order from round
+to round; the two build orders (mori first, aiter first) run as separate processes on the same node (at EP4 at once,
+one on each half of the node), and each cell pools them. "cold": 1 GiB written before every replay (L2 and MALL
+cold), else warm. A ratio is mori / aiter; "=" marks a ratio within the spread of two arms of one build (A/A) in a
+build order, so the two are level there.
+
+### BF16 combine rows (the default)
+
+Both sides return bf16 expert rows: the op at `comb_rows="bf16"`, aiter at `combine_wire="bf16"` (its small route
+with BF16 rows up to 512 tokens a rank, its staged route above, no large route).
+
+**Decode, DeepSeek V4.** mori: the small path at capacity 512 on an instance of `m_max` 512; aiter: its instance at
+`m_max` 512 (the small route; at V4 Pro EP4, which has no aiter small-route tune, its staged route). "`m_max` 16384":
+the op with `small=512` against aiter at 16384, the same calls on both sides' prefill-sized instances. Fused: the op
+with `shared_inter=` and `shared_dense=` (at the T of `SH_DENSE_TOKENS` it runs the routed kernel and the dense
+shared expert, Small calls); aiter V4.1 Flash: its fused shared expert (`shared_in=`, the x pair from ATOM's seam
+outside the timing; aiter runs it dense at T 1, 4 and 480, EP8 and EP4); aiter V4 Pro: aiter routed after ATOM's
+dense shared expert, one stream (aiter has no V4 Pro fused shared expert).
+
+V4.1 Flash EP8 (A/A up to 2.9 %):
+
+| T | mori routed | aiter routed | ratio | cold | `m_max` 16384 (warm / cold) | mori fused | aiter + shared | ratio | cold |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 48.2 | 49.8 | 0.97= | 0.95 | 0.97 / 0.95 | 63.8 | 67.0 | 0.95 | 0.93 |
+| 4 | 90.9 | 93.1 | 0.98 | 0.94 | 0.98 / 0.94 | 102.5 | 110.6 | 0.93 | 0.94 |
+| 8 | 129.5 | 131.7 | 0.98 | 0.94 | 0.98 / 0.94 | 139.1 | 137.3 | 1.01= | 1.00= |
+| 16 | 154.9 | 157.9 | 0.98 | 0.94 | 0.98 / 0.94 | 165.2 | 167.2 | 0.99= | 0.98 |
+| 32 | 164.9 | 168.3 | 0.98 | 0.93 | 0.98 / 0.93 | 180.4 | 179.6 | 1.00= | 0.99= |
+| 64 | 168.8 | 170.9 | 0.99 | 0.94 | 0.99 / 0.93 | 177.1 | 181.9 | 0.97 | 0.95 |
+| 128 | 179.0 | 179.7 | 1.00= | 0.95 | 1.00= / 0.96 | 188.4 | 197.6 | 0.95 | 0.92 |
+| 192 | 191.3 | 192.2 | 1.00= | 0.99= | 0.99 / 0.99 | 207.4 | 209.5 | 0.99 | 0.94 |
+| 256 | 207.3 | 208.5 | 0.99= | 0.98 | 0.99= / 0.99 | 217.2 | 221.9 | 0.98= | 0.95 |
+| 288 | 211.6 | 209.8 | 1.01= | 1.00= | 1.01 / 1.00= | 221.9 | 213.0 | 1.04 | 1.03 |
+| 320 | 218.4 | 218.0 | 1.00= | 1.00= | 1.00= / 1.00= | 226.8 | 220.2 | 1.03 | 1.03 |
+| 352 | 225.5 | 225.6 | 1.00= | 0.99 | 1.00= / 1.00= | 233.5 | 228.6 | 1.02= | 1.02 |
+| 384 | 231.0 | 233.0 | 0.99= | 0.99 | 0.99 / 0.99 | 246.9 | 235.6 | 1.05 | 1.06 |
+| 416 | 237.1 | 241.9 | 0.98 | 0.97 | 0.98 / 0.97 | 257.6 | 250.1 | 1.03 | 1.04 |
+| 448 | 243.7 | 264.4 | 0.92 | 0.92 | 0.92 / 0.91 | 271.3 | 271.0 | 1.00= | 1.00= |
+| 480 | 256.2 | 282.9 | 0.91 | 0.89 | 0.91 / 0.89 | 288.4 | 337.4 | 0.85 | 0.85 |
+| 512 | 270.7 | 300.1 | 0.90 | 0.88 | 0.91 / 0.89 | 300.1 | 308.0 | 0.97 | 0.97 |
+
+At V4.1 Flash EP8 T 288-416 the routed calls are level with aiter's, but the fused ones are 3-5 % behind at T 288,
+320, 384 and 416 (T 384: 1.05 warm, 1.06 cold) and level at 352 warm (1.02 cold): the shared expert adds 8-21 us to
+the op's routed call there and 2-8 us to aiter's. No other setting of those buckets is faster beyond the A/A in both
+orders (warm, T 288-512, each against the default fused call): the routed kernel + the dense shared expert
+1.00-1.09, aiter's routed row of bucket 512 1.00-1.09, aiter's settings for the whole row (cache scope 0, none of
+the op's overrides) 1.01-1.09, a 64-row shared tile 1.01-1.03, 128 producers 1.01-1.03, producers on whole XCDs
+1.00-1.03, cache scope 0 1.00-1.02, one GEMM1 turn level; a deeper shared tile ring does not fit two workgroups a CU
+in LDS. So those token counts keep the fused kernel.
+
+V4 Pro EP8 (A/A up to 2.7 %):
+
+| T | mori routed | aiter routed | ratio | cold | `m_max` 16384 (warm / cold) | mori fused | aiter + shared | ratio | cold |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 71.2 | 75.7 | 0.94 | 0.96 | 0.93 / 0.95 | 94.6 | 99.3 | 0.95 | 0.96 |
+| 4 | 153.6 | 163.5 | 0.94 | 0.92 | 0.94 / 0.92 | 167.1 | 187.2 | 0.89 | 0.89 |
+| 8 | 220.9 | 225.3 | 0.98 | 0.94 | 0.98= / 0.95 | 238.9 | 250.0 | 0.96 | 0.92 |
+| 16 | 270.9 | 274.9 | 0.99= | 0.95 | 1.00= / 0.96 | 288.2 | 304.2 | 0.95 | 0.94 |
+| 32 | 291.6 | 292.8 | 1.00= | 0.95 | 1.00= / 0.95 | 309.7 | 325.6 | 0.95 | 0.94 |
+| 64 | 303.5 | 308.5 | 0.98 | 0.96 | 0.99 / 0.95 | 316.9 | 346.2 | 0.92 | 0.92 |
+| 128 | 308.7 | 314.1 | 0.98= | 0.96 | 0.99 / 0.96 | 321.5 | 357.3 | 0.90 | 0.90 |
+| 192 | 319.6 | 321.4 | 0.99= | 0.99 | 1.00= / 0.99 | 341.2 | 370.1 | 0.92 | 0.92 |
+| 256 | 340.3 | 339.0 | 1.00= | 1.00= | 1.01 / 1.00= | 365.7 | 393.1 | 0.93 | 0.94 |
+| 384 | 383.9 | 379.5 | 1.01= | 1.00= | 1.01 / 1.00= | 420.8 | 445.4 | 0.94 | 0.95 |
+| 480 | 431.2 | 450.8 | 0.96 | 0.95 | 0.95 / 0.95 | 493.1 | 528.2 | 0.93 | 0.93 |
+| 512 | 454.1 | 476.5 | 0.95 | 0.94 | 0.95 / 0.94 | 517.6 | 556.4 | 0.93 | 0.93 |
+
+V4.1 Flash EP4 (A/A up to 3.3 %):
+
+| T | mori routed | aiter routed | ratio | cold | `m_max` 16384 (warm / cold) | mori fused | aiter + shared | ratio | cold |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 44.0 | 46.2 | 0.95 | 0.94 | 0.95 / 0.95 | 58.9 | 63.2 | 0.93 | 0.92 |
+| 4 | 92.1 | 93.0 | 0.99= | 0.97 | 0.99= / 0.96 | 100.3 | 109.7 | 0.91 | 0.94 |
+| 8 | 141.7 | 143.7 | 0.99= | 0.95 | 0.99= / 0.95 | 150.5 | 152.1 | 0.99= | 0.97 |
+| 16 | 205.9 | 210.2 | 0.98 | 0.93 | 0.98= / 0.95 | 219.2 | 226.3 | 0.97= | 0.96 |
+| 32 | 273.6 | 280.5 | 0.98= | 0.92 | 0.98= / 0.94 | 294.0 | 292.1 | 1.01= | 1.00= |
+| 64 | 302.2 | 308.6 | 0.98= | 0.92 | 0.98= / 0.94 | 317.1 | 321.4 | 0.99= | 0.99= |
+| 128 | 312.2 | 316.5 | 0.99= | 0.94 | 0.98 / 0.95 | 321.7 | 331.5 | 0.97 | 0.96 |
+| 192 | 324.4 | 324.4 | 1.00= | 0.96 | 0.99= / 0.96 | 338.6 | 342.0 | 0.99= | 0.98 |
+| 256 | 339.1 | 338.8 | 1.00= | 0.97 | 1.00= / 0.98 | 353.2 | 358.2 | 0.99= | 0.98 |
+| 384 | 377.9 | 375.5 | 1.01= | 1.00= | 1.00= / 0.99= | 394.7 | 391.7 | 1.01= | 1.00= |
+| 480 | 413.8 | 411.3 | 1.01= | 1.01= | 1.00= / 1.01 | 438.7 | 466.6 | 0.94 | 0.94 |
+| 512 | 426.9 | 426.6 | 1.00= | 1.01= | 1.00= / 1.01 | 454.4 | 444.0 | 1.02 | 1.03 |
+
+V4 Pro EP4 (aiter's staged route; A/A up to 4.9 %):
+
+| T | mori routed | aiter routed | ratio | cold | `m_max` 16384 (warm / cold) | mori fused | aiter + shared | ratio | cold |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 67.3 | 173.3 | 0.39 | 0.43 | 0.39 / 0.42 | 91.6 | 198.0 | 0.46 | 0.49 |
+| 4 | 157.9 | 275.5 | 0.57 | 0.59 | 0.58 / 0.58 | 166.3 | 303.0 | 0.55 | 0.58 |
+| 8 | 262.6 | 382.8 | 0.69 | 0.67 | 0.71 / 0.68 | 278.0 | 403.6 | 0.69 | 0.69 |
+| 16 | 400.0 | 514.0 | 0.78 | 0.75 | 0.79 / 0.77 | 386.5 | 540.5 | 0.72 | 0.73 |
+| 32 | 505.9 | 651.6 | 0.78 | 0.78 | 0.82 / 0.79 | 502.5 | 682.5 | 0.74 | 0.75 |
+| 64 | 563.6 | 709.1 | 0.79 | 0.79 | 0.82 / 0.79 | 558.3 | 745.6 | 0.75 | 0.77 |
+| 128 | 589.0 | 736.7 | 0.80 | 0.78 | 0.81 / 0.78 | 575.5 | 779.5 | 0.74 | 0.76 |
+| 192 | 597.0 | 842.8 | 0.71 | 0.70 | 0.71 / 0.70 | 585.8 | 891.8 | 0.66 | 0.67 |
+| 256 | 605.6 | 846.0 | 0.72 | 0.71 | 0.72 / 0.71 | 603.0 | 900.4 | 0.67 | 0.68 |
+| 384 | 632.6 | 879.0 | 0.72 | 0.71 | 0.67 / 0.66 | 655.4 | 944.8 | 0.69 | 0.69 |
+| 480 | 684.0 | 899.9 | 0.76 | 0.76 | 0.71 / 0.71 | 730.2 | 970.8 | 0.75 | 0.75 |
+| 512 | 705.8 | 889.2 | 0.79 | 0.78 | 0.73 / 0.74 | 746.0 | 960.5 | 0.78 | 0.77 |
+
+- The op's small path is the same build at `m_max` 512 and at 16384 with `small=512`: level at every T above
+  (within the A/A) except V4 Pro EP8 T 16 warm and T 192 cold and V4.1 Flash EP4 T 32 cold, where the 16384
+  instance is 1.1 %, 0.4 % and 1.7 % slower. aiter's two instances are level too (V4.1 Flash EP8 T 448 warm: 0.5 %)
+  except at V4 Pro EP4, where its staged route at `m_max` 512 is up to 6 % slower than at 16384 at T 4-256 (cold
+  T 4: 3 % faster) and 6-8 % faster from T 384.
+- V4.1 Flash EP4 fused at T 512: 1.02 warm, 1.03 cold behind aiter's fused shared expert, the routed calls level.
+- More token counts: the small-path tables under [DeepSeek V4](#deepseek-v4) (BF16 rows on both sides there too,
+  the op built with `comb_rows="fp8"`).
+
+**Decode, MiniMax M3** (the op at `m_max` 512 with `act="swigluoai"`, fused: `shared_inter=3072` with
+`shared_dense=`; aiter: the faster per T of its `small_m31` route (the M3.1 EP4 tune) and its default route, both at
+`m_max` 512 with `combine_wire="bf16"`, `small_m31` unless marked; its fused column adds ATOM's dense shared expert,
+one stream; A/A up to 2.5 %). [Small calls](#small-calls) has more token counts.
+
+EP8 (warm):
+
+| T | mori routed | aiter routed | ratio | mori fused | aiter + dense | ratio |
+|---|---|---|---|---|---|---|
+| 1 | 50.7 | 57.4 | 0.88 | 72.7 | 76.8 | 0.95 |
+| 16 | 96.8 | 101.5 | 0.95 | 113.7 | 122.6 | 0.93 |
+| 64 | 104.6 | 110.6 | 0.95 | 121.6 | 140.4 | 0.87 |
+| 128 | 119.1 | 133.6 | 0.89 | 138.0 | 169.2 | 0.82 |
+| 192 | 138.4 | 147.2 | 0.94 | 162.0 | 193.5 | 0.84 |
+| 256 | 167.2 | 201.3 | 0.83 | 192.8 | 247.8 | 0.78 |
+| 384 | 200.6 | 234.5 | 0.86 | 245.8 | 291.7 | 0.84 |
+| 512 | 268.6 | 288.0 | 0.93 | 310.8 | 351.4 | 0.88 |
+
+EP4:
+
+| T | mori routed | aiter routed | ratio | cold | mori fused | aiter + dense | ratio | cold |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 48.6 | 54.6 (default) | 0.89 | 0.89 | 70.9 | 73.4 (default) | 0.97 | 1.01= |
+| 16 | 162.1 | 164.2 | 0.99 | 0.93 | 172.1 | 184.9 | 0.93 | 0.91 |
+| 64 | 172.3 | 176.3 | 0.98= | 0.93 | 187.7 | 203.8 | 0.92 | 0.89 |
+| 128 | 177.7 | 198.4 (default) | 0.90 | 0.88 | 200.2 | 233.2 | 0.86 | 0.86 |
+| 192 | 201.0 | 212.1 (default) | 0.95 | 0.93 | 223.5 | 258.7 (default) | 0.86 | 0.87 |
+| 256 | 231.4 | 239.1 (default) | 0.97 | 0.96 | 242.3 | 285.7 (default) | 0.85 | 0.85 |
+| 384 | 277.8 | 289.8 (default) | 0.96 | 0.96 | 289.3 | 346.0 (default) | 0.84 | 0.84 |
+| 512 | 323.2 | 372.6 (default) | 0.87 | 0.87 | 350.7 | 435.1 | 0.81 | 0.81 |
+
+**Prefill, EP8** (routed, `m_max` 16384 on both sides; aiter's staged route with BF16 rows; A/A up to 0.6 %):
+
+| T | V4.1 Flash mori | aiter | ratio | cold | V4 Pro mori | aiter | ratio | cold | M3 mori | aiter | ratio | cold |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1024 | 473 | 610 | 0.77 | 0.77 | 675 | 878 | 0.77 | 0.77 | 418 | 492 | 0.85 | 0.85 |
+| 2048 | 721 | 1078 | 0.67 | 0.67 | 1052 | 1534 | 0.69 | 0.69 | 624 | 855 | 0.73 | 0.73 |
+| 4096 | 1105 | 1739 | 0.64 | 0.64 | 1773 | 2673 | 0.66 | 0.66 | 1020 | 1597 | 0.64 | 0.65 |
+| 8192 | 1956 | 3221 | 0.61 | 0.60 | 3246 | 5160 | 0.63 | 0.63 | 1893 | 3053 | 0.62 | 0.63 |
+| 16384 | 3953 | 6099 | 0.65 | 0.65 | 6495 | 10138 | 0.64 | 0.64 | 3608 | 5948 | 0.61 | 0.61 |
+
+**Prefill, EP4** (the same; A/A up to 1.3 %):
+
+| T | V4.1 Flash mori | aiter | ratio | cold | V4 Pro mori | aiter | ratio | cold | M3 mori | aiter | ratio | cold |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1024 | 677 | 939 | 0.72 | 0.73 | 1036 | 1363 | 0.76 | 0.76 | 543 | 694 | 0.78 | 0.78 |
+| 2048 | 886 | 1494 | 0.59 | 0.59 | 1294 | 2169 | 0.60 | 0.59 | 747 | 1176 | 0.64 | 0.64 |
+| 4096 | 1698 | 2673 | 0.64 | 0.64 | 2295 | 3881 | 0.59 | 0.59 | 1422 | 2181 | 0.65 | 0.65 |
+| 8192 | 3145 | 4800 | 0.66 | 0.66 | 4305 | 7101 | 0.61 | 0.61 | 2652 | 4138 | 0.64 | 0.64 |
+| 16384 | 6278 | 9495 | 0.66 | 0.66 | 8609 | 14182 | 0.61 | 0.61 | 5244 | 8087 | 0.65 | 0.65 |
+
+### FP8 combine rows (`comb_rows="fp8"`)
+
+The op with fp8 1x32 rows against aiter's default (`combine_wire="auto"`) at `m_max` 16384, which returns fp8 1x32
+rows above 512 tokens a rank: V4.1 Flash its large route, V4 Pro its large route at EP8 and its staged route at EP4,
+M3 its staged route (fp8 rows from a capacity of 1024). Both sides fp8, but not the same numbers: aiter's large-route
+rows sit closer to the unrounded result than the staged or mori fp8 rows (relL2 0.8 % against 2.7 %). Decode has no
+fp8 pair at EP8: on uniform routing aiter's default route at `m_max` 512 or 16384 sends bf16 rows (its small route)
+at 512 tokens a rank or fewer, and so does the op's small path (at V4.1 Flash EP8 an aiter instance of `m_max` 1024
+takes its large route, fp8 rows, from 409 tokens; at V4 Pro EP4 aiter's staged route at `m_max` 16384 sends fp8 rows
+at every T).
+
+EP8 (A/A up to 1.5 %):
+
+| T | V4.1 Flash mori | aiter | ratio | cold | V4 Pro mori | aiter | ratio | cold | M3 mori | aiter | ratio | cold |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1024 | 431 | 356 | 1.21 | 1.22 | 630 | 568 | 1.11 | 1.11 | 382 | 491 | 0.78 | 0.78 |
+| 2048 | 612 | 620 | 0.99 | 0.99 | 937 | 923 | 1.01 | 1.01 | 538 | 849 | 0.63 | 0.64 |
+| 4096 | 984 | 994 | 0.99= | 1.00= | 1606 | 1645 | 0.98 | 0.98 | 913 | 1564 | 0.58 | 0.58 |
+| 8192 | 1782 | 1953 | 0.91 | 0.92 | 2947 | 3078 | 0.96 | 0.95 | 1689 | 2986 | 0.57 | 0.56 |
+| 16384 | 3568 | 3641 | 0.98 | 0.98 | 5878 | 6039 | 0.97 | 0.97 | 3233 | 5747 | 0.56 | 0.56 |
+
+EP4 (A/A up to 2.3 %):
+
+| T | V4.1 Flash mori | aiter | ratio | cold | V4 Pro mori | aiter | ratio | cold | M3 mori | aiter | ratio | cold |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1024 | 600 | 468 | 1.28 | 1.27 | 856 | 1377 | 0.62 | 0.62 | 458 | 648 | 0.71 | 0.71 |
+| 2048 | 766 | 655 | 1.17 | 1.16 | 1187 | 2093 | 0.57 | 0.57 | 658 | 1074 | 0.61 | 0.61 |
+| 4096 | 1182 | 1130 | 1.05 | 1.04 | 1875 | 3542 | 0.53 | 0.53 | 1022 | 1982 | 0.52 | 0.52 |
+| 8192 | 2073 | 2102 | 0.99 | 0.98 | 3274 | 6505 | 0.50 | 0.51 | 1842 | 3726 | 0.49 | 0.50 |
+| 16384 | 4081 | 4044 | 1.01 | 1.01 | 6107 | 12790 | 0.48 | 0.48 | 3489 | 7200 | 0.48 | 0.48 |
+
+### The cost of bf16 rows
+
+bf16 / fp8 rows on the op itself (both modes in the same processes as the BF16 prefill tables; warm / cold; A/A up to
+1.3 %): the rows are 1.94x the bytes, and the return carries them over the XGMI links. At EP4 each GPU
+returns its rows over 3 XGMI links instead of 7, and a DeepSeek V4 call of more than 8192 tokens a rank runs as
+passes of 8192 with bf16 rows and as one pass with fp8 rows.
+
+| T | V4.1 Flash EP8 | V4 Pro EP8 | MiniMax M3 EP8 | V4.1 Flash EP4 | V4 Pro EP4 | MiniMax M3 EP4 |
+|---|---|---|---|---|---|---|
+| 1024 | 1.09 / 1.09 | 1.07 / 1.07 | 1.10 / 1.10 | 1.12 / 1.12 | 1.21 / 1.20 | 1.19 / 1.18 |
+| 2048 | 1.17 / 1.16 | 1.12 / 1.12 | 1.17 / 1.16 | 1.16 / 1.16 | 1.09 / 1.09 | 1.15 / 1.14 |
+| 4096 | 1.12 / 1.12 | 1.11 / 1.10 | 1.13 / 1.13 | 1.41 / 1.44 | 1.22 / 1.22 | 1.38 / 1.39 |
+| 8192 | 1.10 / 1.09 | 1.10 / 1.10 | 1.12 / 1.13 | 1.52 / 1.52 | 1.32 / 1.33 | 1.43 / 1.44 |
+| 16384 | 1.11 / 1.11 | 1.10 / 1.11 | 1.12 / 1.12 | 1.54 / 1.54 | 1.39 / 1.40 | 1.50 / 1.50 |
+
+### Per token count
+
+Measured at EP8 and EP4 (the tables above):
+
+- BF16 rows (the default):
+  - T <= 512 (`max_tokens`): the small path. With the shared expert in the launch, a second instance of `m_max` 512
+    with `shared_inter=`, called with `shared_dense=`; without it, the prefill instance with `small=512` runs the
+    same kernels at the same speed (within the A/A but for 0.4-1.7 % at three cells, above).
+  - T > 512: the big path of the instance of `m_max` 16384, with the shared expert outside the op (0.59-0.85 of
+    aiter's staged route at T 1024-16384).
+- FP8 rows (`comb_rows="fp8"`): the same paths. The small path sends bf16 rows on uniform routing in both modes. On
+  the big path, against aiter's default: V4.1 Flash (aiter's large route) 1.21 at T 1024, 0.99 at 2048-4096,
+  0.91-0.98 at 8192-16384 at EP8, and 1.28 / 1.17 / 1.05 at T 1024 / 2048 / 4096, 0.99-1.01 from 8192 at EP4; V4 Pro
+  1.11 at 1024, 1.01 at 2048, 0.96-0.98 from 4096 at EP8 (large route), 0.48-0.62 at EP4 (staged route); M3 (staged
+  route) 0.56-0.78 at EP8, 0.48-0.71 at EP4.
+
 ## Limits
 
 - gfx950 only. 2 to 8 ranks in one node (one LSA domain). Measured on 8, and
@@ -621,20 +949,27 @@ same arms, FP8 rows on both, warm).
   be multiples of 256.
 - A pass is limited by GEMM1's LDS table at 128-row tiles and by 2 GiB for
   the dispatch window and GEMM1's output; a larger `m_max` runs larger calls as
-  several passes (Usage). One pass on 8 ranks: flash 8192, v4_pro 8192 (its
-  GEMM1 output passes 2 GiB at 16384: fa28211fb failed there at the first
-  call), M3 16384; at EP4: M3 32768, DeepSeek V4 (96 a rank) 16384 at
-  `m_max` 16384.
+  several passes (Usage). With bf16 rows (the default) the return send buffer
+  must also hold 1.5x a pass's rows beside the receive buffer under 2 GiB
+  (`MM_B16_SEND`). One pass on 8 ranks, both row types: flash 8192, v4_pro
+  8192 (its GEMM1 output passes 2 GiB at 16384: fa28211fb failed there at the
+  first call), M3 16384. At EP4 with bf16 rows: M3 16384, DeepSeek V4 (96 a
+  rank) 8192; with fp8 rows: M3 32768, DeepSeek V4 16384 at `m_max` 16384.
+  Flash EP4 with one 16384 pass
+  (`MM_B16_SEND=1`, room for 1.13x) is 1.6 / 0.9 % faster at T 12288 / 16384
+  (both orders), but a skewed call then sends more rows by CU stores, which
+  measured 2x slower (send_slack 0.8 at Flash EP8 T 8192 / 16384).
 - Small calls on a large `m_max` cost more: some per-call work scales with the
   capacity, and if 64-row tiles of the capacity do not fit GEMM1's LDS table,
   small calls use 128-row tiles too. Size `m_max` to the largest batch you
   serve.
-- The big path's combine rows are fp8 1x32 (the small path's: Small calls).
-  aiter's with `combine_wire="auto"`: its small route as mori's small path,
-  its staged route bf16 below a capacity of 1024 tokens per rank and fp8 from
-  1024, its large route fp8; with `combine_wire="bf16"`: bf16 on every route.
-  Where aiter's rows are bf16, the big path's output differs from aiter's by
-  the fp8 rounding of the expert rows (relL2 about 2.7e-2).
+- Combine rows: bf16 by default, fp8 1x32 with `comb_rows="fp8"` (Usage).
+  aiter's with `combine_wire="auto"`: its small route as mori's small path
+  with fp8 rows, its staged route bf16 below a capacity of 1024 tokens per
+  rank and fp8 from 1024, its large route fp8; with `combine_wire="bf16"`:
+  bf16 on every route. Where one side's rows are bf16 and the other's fp8,
+  the outputs differ by the fp8 rounding of the expert rows (relL2 about
+  2.7e-2).
 - NaN: when a 32-value group of GEMM2's output holds a NaN, aiter writes a NaN
   scale for the whole group. This kernel quantises the other values of the
   group, so only that element is NaN.
@@ -666,16 +1001,22 @@ same arms, FP8 rows on both, warm).
 ## Validation
 
 - `tests/python/cco/test_mega_moe_op.py` (8 ranks) checks against a torch
-  reference that emulates the three MX fp8 rounding points:
+  reference that emulates the three rounding points (MX fp8 at the input and
+  the SwiGLU output, each expert row as the call returns it):
   - one instance, token counts 1, 128, 777, 1024 and 4096;
   - graph replay with fresh inputs;
   - back-to-back calls with a late rank and a different token count per rank;
   - the self-test;
   - what the constructor refuses, with SDMA on and off;
-  - every case again with `act="swigluoai"`.
+  - every case again with `act="swigluoai"`, and with `comb_rows="fp8"`.
 
-  Per-row relative error is at most 1.8 % (tolerance 8 %). relL2 is 0.35 %.
-  It passes under FlyDSL 0.4.0, 0.4.1 and 0.5.5.
+  fp8 rows: a row fails above 8 % (a lost or stale row moves its token by
+  about `1 / sqrt(topk)`); measured per-row error at most 1.8 %, relL2
+  0.35 %. bf16 rows: a row fails above 3 % (8 % at `T` 32768 with top-1 and
+  `inter` 256, where a row sums few activations), a call above relL2 1 %
+  (fp8 rows in their place give 2.6 %); measured per-row error at most 0.8 %
+  (2.5 % at `T` 32768), relL2 0.18-0.28 %. The fp8-row cases pass under
+  FlyDSL 0.4.0, 0.4.1 and 0.5.5.
 - Bit for bit against aiter `MegaMoEV2` (dev script, not shipped): flash and
   v4_pro, 1 to 8192 tokens, on `m_max` 256 to 8192. Each run covers:
   - several token counts in one process;
@@ -705,14 +1046,15 @@ same arms, FP8 rows on both, warm).
   the small path present.
 - EP4 (4 ranks, M3): the small path's cases (`test_small_path_m3_ep4`, and
   `--case mixed` on 4 ranks) pass; the bench checks 1 to 512 tokens eager,
-  graph and uneven (relL2 0.18 to 0.23 %), and the big path at `m_max` 32768
-  1024 to 32768 tokens eager and graph, uneven (one rank at 0) and back to
+  graph and uneven (relL2 0.18 to 0.23 %), and the big path with fp8 rows at
+  `m_max` 32768 1024 to 32768 tokens eager and graph, uneven (one rank at 0) and back to
   back with a late rank (relL2 0.38 to 0.40 %).
 - Passes (`--case passes`, M3 on 8 ranks at `m_max` 32768): 17000 tokens a
   rank, uneven counts with 0 and 1, a call without `max_tokens`, and a graph
   of a two-pass call. The bench adds 1 to 32768 tokens, hot routing and a late
   rank; one call of two passes is bit for bit two calls of an `m_max` 16384
-  instance. v4_pro at `m_max` 16384 (passes of 8192) passes the reference.
+  instance. v4_pro at `m_max` 16384 with fp8 rows (passes of 8192) passes the
+  reference.
 - The per-call choices (How it works) on and off give bit-identical outputs:
   m3 and flash, 1 to 1024 tokens, `m_max` 256 and 4096, eager and graph.
   With them on, the M3 shape passes the reference at 1 to 4096 tokens, with
@@ -727,14 +1069,22 @@ same arms, FP8 rows on both, warm).
   late rank, 4 graph replays back to back with fresh inputs, and what the
   constructor and a call refuse. In chains of 8 layers every fused call
   matches its eager call bit for bit. The routed-only op compiles to the same
-  ISA and gives bit-identical outputs with the shared mode present.
+  ISA and gives bit-identical outputs with the shared mode present. V4.1
+  Flash and V4 Pro (EP8 and EP4) the same against ATOM's dense `Expert`, in
+  both `comb_rows` modes at cache scope 1: 41 to 44 cases a layout, every
+  output bit for bit, every T 1-512 at its GEMM1 K split; bench `--check`
+  (eager, graph, uneven, 8 rotated calls) with the fused output bit for bit
+  the routed small path + dense + add on 3248 dumps.
 - DeepSeek V4 small path (bench `--check`, aiter `0832c584ee`, a8w4): V4.1
   Flash and V4 Pro at EP8 and EP4, capacities 256 and 512, 1 to 512 tokens,
   uneven counts with an empty rank, 4 rotated calls with a late rank, zipf and
-  hot routes. Each call is checked against a reference that rounds each
-  expert row as the kernel sends it: MX fp8 for the rows of a rank that sends
-  FP8 rows (Small calls), except those to the first `bf16_head_tokens` tokens
-  of each rank, and bf16 for the rest. The check has three parts:
+  hot routes, in both `comb_rows` modes. At the default every rank sends
+  bf16 rows (zipf and hot included), checked against the reference with bf16
+  expert rows at 2 % a row and relL2 2 %: per-row error at most 0.63 %. With
+  `comb_rows="fp8"` each call is checked against a reference that rounds
+  each expert row as the kernel sends it: MX fp8 for the rows of a rank that
+  sends FP8 rows (Small calls), except those to the first `bf16_head_tokens`
+  tokens of each rank, and bf16 for the rest. The check has three parts:
   - Each row within 2 % plus twice its own fp8 rounding in that reference
     (`|mixed - bf16 rows| / |mixed|`): 2 % on a row of bf16 rows only, about
     7.4 % on a row of fp8 rows only, as the kernel and the reference round
@@ -759,18 +1109,35 @@ same arms, FP8 rows on both, warm).
   small-path cases also accept a call with FP8 rows against the all-bf16
   reference (the closer reference passed decides);
   `test_small_path_v4_flash_fp8_rows` (8 and 4 ranks) checks against the mixed
-  one only, and each of its calls has a rank that sends FP8 rows. Calls with
-  only bf16 rows: per-row error at most 0.62 %. Calls with FP8 rows (zipf and
-  hot; 128 bench calls on weight seeds 1-4, and the FP8-row case's 48 calls on
-  seeds 1-8 at 8 and 4 ranks): per-row error at most 2.0 %, at most 0.34 of
-  the row's bound; relL2 0.26 to 0.61 % against the mixed reference, 1.3 to
-  2.7 % against the all-bf16 one. Every bench output, eager, graph, uneven and
-  rotated, is bit for bit aiter's small route at the same capacity (V4 Pro
-  EP4: aiter's small route forced on its base rows), and aiter's small route
-  passes the same check (V4.1 Flash EP8, zipf and hot).
+  one only, and each of its calls has a rank that sends FP8 rows (at the
+  default its calls run against the bf16-row reference). Calls with FP8 rows
+  (zipf and hot; 152 bench calls on weight seeds 0-4, and the FP8-row case's
+  calls on seeds 0-8 at 8 and 4 ranks): per-row error at most 2.0 %, at most
+  0.34 of the row's bound; relL2 0.26 to 0.61 % against the mixed reference,
+  1.3 to 2.7 % against the all-bf16 one. Every bench output, eager, graph,
+  uneven and rotated, is bit for bit aiter's small route at the same capacity
+  and row precision (`combine_wire="bf16"` at the default, its default wire
+  with `comb_rows="fp8"`; V4 Pro EP4: aiter's small route forced on its base
+  rows), with mori's settings at cache scope 1, and aiter's small route
+  passes the same check (V4.1 Flash EP8, zipf and hot, both modes). With the
+  settings off (`MM_SMALL_DROP`, `MM_SMALL_COH=0`) the small kernels have the
+  names and ISA they had without them, and M3's are unchanged.
   `test_small_path_v4_flash` (8 and 4 ranks) and
   `test_small_and_big_calls_on_one_instance` (4 ranks, 96 experts a rank) run
   the small path's cases at V4.1 Flash.
+- Combine rows: bench `--check` (eager, graph with fresh inputs, uneven with
+  an empty rank, back-to-back rotated calls) and chains of 8 layers (the
+  graph's last call bit for bit its eager call), in both modes, at MiniMax
+  M3 EP8 and EP4 (small path at capacities 256 and 512 and with
+  `shared_inter=3072`, big path at `m_max` 16384) and V4.1 Flash / V4 Pro
+  EP8 and EP4 (small path, shared expert, big path at `m_max` 16384, 1 to
+  16384 tokens): 1949 checks, none failed. The big path with bf16 rows:
+  relL2 at most 0.43 % against the bf16-row reference and 0.42 % against the
+  f32 one without row rounding (fp8 rows: 2.7 %). With `comb_rows="fp8"` the
+  big path's kernels have the names and instruction streams (labels and
+  immediates masked) they have without the bf16-row code and the same
+  outputs bit for bit (M3 at EP8 and EP4, V4.1 Flash and V4 Pro at EP8); M3's
+  small path has the same kernels and outputs in both modes.
 - 65 to 128 experts a rank (bench `--check` against the reference with fp8
   rows): V4.1 Flash EP4 at 96 and 112 a rank and V4 Pro EP4 at 96 and 97, 1
   to 16384 tokens, `m_max` 1024 and 16384, uneven counts with an empty rank,

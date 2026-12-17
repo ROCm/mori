@@ -32,11 +32,13 @@ or stale expert row moves its token by about ``1 / sqrt(topk)``.
 ``--case small`` / ``--case mixed`` (``--net m3``) test the small path (``MegaMoeOp(small=)``,
 ``op(..., max_tokens=)``): a call on it is checked against the reference with BF16 expert rows
 (``rows="bf16"``) at ``SMALL_ROW_TOL`` a row and relL2 ``L2_TOL``; in a call where some rank sends FP8 rows
-(the kernel's rule, ``_fp8_senders``) also against that call's own mix (``fp8_from=``, ``check(...,
-bf16_ref=)``), the closer one passing decides, so these cases also accept such a call against the BF16-row
-reference. ``--case fp8rows`` sends such calls on purpose and checks them against the mix only (``--seed``:
-other weights and inputs).
+(the kernel's rule, ``_fp8_senders``; only with ``comb_rows="fp8"``) also against that call's own mix
+(``fp8_from=``, ``check(..., bf16_ref=)``), the closer one passing decides, so these cases also accept such a
+call against the BF16-row reference. ``--case fp8rows`` sends such calls on purpose and checks them against the
+mix only (``--seed``: other weights and inputs).
 On an op without those keywords they print a skip, or with ``--control`` run the same calls on the big path.
+An op with BF16 combine rows (``comb_rows="bf16"``, the default) is checked against the BF16-row reference on
+the big path too, at ``B16_ROW_TOL`` a row (``ROW_TOL`` on ``MAX_TOKENS_NET``) and relL2 ``B16_L2_TOL``.
 
 Prints one ``RESULT_JSON`` line per case from rank 0 with every rank's verdict.
 """
@@ -97,6 +99,10 @@ ROW_TOL = 0.08
 SMALL_ROW_TOL = 0.02
 #: relL2 limit of a small-path call against its reference (the bench's ``L2_TOL``).
 L2_TOL = 0.02
+#: A big-path call with BF16 rows against the BF16-row reference: per-row error (measured <= 0.8 %; ``ROW_TOL`` on
+#: ``MAX_TOKENS_NET``, whose top-1 rows of 256 activations reach 2.47 %) and relL2 (measured <= 0.28 %; FP8 rows 2.6 %).
+B16_ROW_TOL = 0.03
+B16_L2_TOL = 0.01
 #: Spans both GEMM1 tile heights (64 rows up to 2048 tokens, 128 above), one token,
 #: a count that is not a multiple of anything, and a return to a count seen before.
 M_PLAN = (1024, 1, 4096, 777, 128, 1024)
@@ -252,7 +258,8 @@ class Model:
 def check(out, ref, tol=ROW_TOL, bf16_ref=None, l2=None):
     """(ok, rows over their tolerance, worst row rel. error, relL2, worst row error / its tolerance) of this
     rank's output. A reference row of zeros (a token of only ``-1`` ids) must come back as zeros. ``l2``: a
-    limit on relL2 against ``ref`` too (``L2_TOL`` on the small path, as the bench).
+    limit on relL2 against ``ref`` too (``L2_TOL`` on the small path, as the bench; ``B16_L2_TOL`` on the big path
+    with BF16 rows).
 
     ``bf16_ref`` (collective): ``ref`` is a call's mixed reference (``fp8_from=``) and ``bf16_ref`` the same
     call with BF16 rows. Row ``i``'s tolerance is ``tol + 2 * q_i``, ``q_i = |ref_i - bf16_ref_i| / |ref_i|``
@@ -350,10 +357,18 @@ def _fp8_senders(op, model, tokens, salt, kind="uniform"):
 
 
 def _verify(op, model, out, tokens, salt, kind="uniform", max_tokens=None):
-    """:func:`check` of ``out`` against the reference of the path the call took (a small call with FP8 rows:
-    the closer of the BF16-row and the call's own mixed reference that passes)."""
+    """:func:`check` of ``out`` against the reference of the path the call took and its return rows (a small call with
+    FP8 rows: the closer of the BF16-row and the call's own mixed reference that passes).
+    """
+    b16 = getattr(op, "comb_rows", "fp8") == "bf16"
     if not _is_small(op, max_tokens):
-        return check(out, model.reference(tokens, salt, kind, rows="fp8"), ROW_TOL)
+        if not b16:
+            return check(out, model.reference(tokens, salt, kind, rows="fp8"), ROW_TOL)
+        top = all(NET[k] == v for k, v in MAX_TOKENS_NET.items())
+        tol = ROW_TOL if top else B16_ROW_TOL
+        return check(
+            out, model.reference(tokens, salt, kind, rows="bf16"), tol, l2=B16_L2_TOL
+        )
     rb = model.reference(tokens, salt, kind, rows="bf16")
     r = check(out, rb, SMALL_ROW_TOL, l2=L2_TOL)
     f8 = _fp8_senders(op, model, tokens, salt, kind)
@@ -476,8 +491,10 @@ def case_fp8_rows(op, model, world, seed=0):
     bf16_ref=)``, ``L2_TOL``); the BF16-row reference's relL2 is recorded next to it. A call without an FP8
     sender fails. The uneven counts are rotated so that the rank of the zipf's hottest expert has 256 tokens:
     that expert is in ~65 % of the tokens, about 590 / 330 rows of the call's 912 / 515 (EP8 / EP4), so its
-    rank sends FP8 rows at any ``seed`` (which moves the salts)."""
+    rank sends FP8 rows at any ``seed`` (which moves the salts). With BF16 combine rows (``comb_rows="bf16"``)
+    no rank sends FP8 rows: the same calls against the BF16-row reference."""
     ep8 = world == 8
+    fp8 = getattr(op, "comb_rows", "fp8") == "fp8"
     unev = (256, 64, 0, 3, 200, 256, 5, 128) if ep8 else (256, 3, 0, 256)
     routes = (
         ("zipf", [64 if ep8 else 256] * world),
@@ -498,7 +515,7 @@ def case_fp8_rows(op, model, world, seed=0):
         ref = model.reference(tokens, salt, kind, rows="bf16", fp8_from=f8)
         rm = check(out, ref, SMALL_ROW_TOL, bref, L2_TOL)
         checks.append([kind, tokens[model.rank], sorted(f8), *rm[1:], rb[3]])
-        ok &= rm[0] and bool(f8)
+        ok &= rm[0] and (bool(f8) or not fp8)
     return {"ok": ok, "checks": checks}
 
 
@@ -556,7 +573,7 @@ def case_p2p(comm, model, world, m_max):
         m = m_max
         x, ids, wts = model.inputs(model.rank, m, salt=500)
         out = op(x, wts, ids).clone()
-        r = check(out, model.reference([m] * world, salt=500))
+        r = _verify(op, model, out, [m] * world, salt=500)
         st = op.stats()
         torch.cuda.synchronize()
         comm.barrier()
@@ -574,7 +591,7 @@ def case_big(op, model, world):
     for i, m in enumerate((8192, 5000)):
         x, ids, wts = model.inputs(model.rank, m, salt=600 + i)
         out = op(x, wts, ids).clone()
-        r = check(out, model.reference([m] * world, salt=600 + i))
+        r = _verify(op, model, out, [m] * world, salt=600 + i)
         checks.append([m, *r[1:]])
         ok &= r[0]
     return {"ok": ok, "checks": checks}
@@ -596,7 +613,7 @@ def case_passes(op, model, world):
         x, ids, wts = model.inputs(model.rank, t, salt=800 + i)
         out = torch.full((t, hidden), float("nan"), dtype=torch.bfloat16, device="cuda")
         op(x, wts, ids, out=out, **({} if hint is None else dict(max_tokens=hint)))
-        r = check(out, model.reference(ts, salt=800 + i))
+        r = _verify(op, model, out, ts, salt=800 + i, max_tokens=hint)
         checks.append([t, hint, *r[1:]])
         ok &= r[0]
     x, ids, wts = model.inputs(model.rank, m, salt=810)
@@ -612,7 +629,7 @@ def case_passes(op, model, world):
     dist.barrier()
     g.replay()
     torch.cuda.synchronize()
-    r = check(y, model.reference([m] * world, salt=811))
+    r = _verify(op, model, y, [m] * world, salt=811, max_tokens=m)
     checks.append(["graph", m, *r[1:]])
     ok &= r[0]
     return {"ok": ok, "checks": checks}
@@ -637,7 +654,7 @@ def case_max_tokens(op, model, world):
             (m, NET["hidden"]), float("nan"), dtype=torch.bfloat16, device="cuda"
         )
         op(x, wts, ids, out=out)
-        r = check(out, model.reference([m] * world, salt=700 + i))
+        r = _verify(op, model, out, [m] * world, salt=700 + i)
         checks.append([m, *r[1:]])
         ok &= r[0]
     return {"ok": ok, "checks": checks}
@@ -679,8 +696,16 @@ def case_reject(comm, world):
     }.items():  # fmt: skip
         out[name] = _outcome(lambda: MegaMoeOp(comm, **{**base, **kw}).close())
     if world == 8:
-        # V4 Pro EP8 sends wide FP8 rows on the small path: MM_SMALL_COH >= 1 is refused
-        pro = dict(experts=384, topk=6, hidden=7168, inter=3072, m_max=256, small=256)
+        # V4 Pro EP8 sends wide FP8 rows on the small path, written through at MM_SMALL_COH >= 1
+        pro = dict(
+            experts=384,
+            topk=6,
+            hidden=7168,
+            inter=3072,
+            m_max=256,
+            small=256,
+            comb_rows="fp8",
+        )
         os.environ["MM_SMALL_COH"] = "1"
         try:
             out["small_coh_wide_fp8"] = _outcome(lambda: MegaMoeOp(comm, **pro).close())

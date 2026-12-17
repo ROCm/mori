@@ -64,14 +64,17 @@ For each token `t` of this rank:
 `g' * sigmoid(alpha * g') * (u' + 1)` with `g' = min(g, L)`,
 `u' = clamp(u, -L, L)` and `alpha = swiglu_alpha`.
 
-The layer rounds in three places, all 1x32 MX fp8 (e4m3, e8m0 scales):
+The layer rounds in three places:
 
-- the input token, before dispatch;
-- the SwiGLU output;
-- each expert's weighted output, before the return.
+- the input token, before dispatch: 1x32 MX fp8 (e4m3, e8m0 scales);
+- the SwiGLU output: 1x32 MX fp8;
+- each expert's weighted output, before the return: bf16 (`comb_rows="bf16"`,
+  the default) or 1x32 MX fp8 (`comb_rows="fp8"`).
 
-The combine sums in fp32 and writes bf16. For finite inputs the result is bit
-for bit that of aiter's `MegaMoEV2` with `quant="a8w4"` and the fp8 return.
+The combine sums in fp32 and writes bf16. For finite inputs the result with
+`comb_rows="fp8"` is bit for bit that of aiter's `MegaMoEV2` with
+`quant="a8w4"` and the fp8 return; with bf16 rows, at up to 512 tokens a rank,
+that of its small route with `combine_wire="bf16"`.
 
 ## 2. How it works
 
@@ -86,8 +89,9 @@ the comm workgroup.
 3. Each receiver lays out the landed rows expert-major from the counts the
    senders published. GEMM1 takes M tiles in the order their rows landed.
 4. When a workgroup has no GEMM1 tiles left, it starts GEMM2 items. An item
-   waits only for its own row tile. GEMM2 writes weighted, fp8-quantised rows
-   to a send buffer, and workgroup 0 puts them back to the token owners.
+   waits only for its own row tile. GEMM2 writes weighted rows (bf16, or
+   fp8-quantised with `comb_rows="fp8"`) to a send buffer, and workgroup 0
+   puts them back to the token owners.
 5. After one grid barrier, the combine sums each token's rows.
 
 The [README](https://github.com/ROCm/mori/blob/main/python/mori/ops/mega_moe/README.md)
@@ -106,7 +110,8 @@ has more detail and the measurements.
 ```python
 MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
           expert_weights=None, swiglu_limit=None, send_slack=4.0,
-          act="silu", swiglu_alpha=1.702, small=None, shared_inter=None)
+          act="silu", swiglu_alpha=1.702, small=None, shared_inter=None,
+          comb_rows="bf16")
 ```
 
 | Argument | Meaning |
@@ -119,7 +124,8 @@ MegaMoeOp(comm, *, experts, topk, hidden, inter, m_max,
 | `send_slack` | the return send buffer holds this many times `m_max * topk` rows; rows past it take a slower CU-store path |
 | `act`, `swiglu_alpha` | `"silu"` or `"swigluoai"` (section 1); `swiglu_alpha` is used by `"swigluoai"` |
 | `small` | the small path's token capacity per rank (MiniMax M3 and DeepSeek V4 Pro / V4.1 Flash, at EP8 or EP4 only): `None` (auto: 256 / 512 when `m_max` <= 256 / 512 on a supported instance), `0` (off), `256` or `512` (on; `ValueError` when unsupported, or on a DeepSeek V4 layout with an `act` other than `"silu"`) |
-| `shared_inter` | `None` / `0`: routed experts only. `inter` (M3: 3072, `act="swigluoai"`): every small call also computes the shared expert and returns routed + shared (section 8); other values raise `ValueError` |
+| `shared_inter` | `None` / `0`: routed experts only. `inter` with a `swiglu_limit > 0` (MiniMax M3: 3072; DeepSeek V4.1 Flash / V4 Pro: 2304 / 3072): every small call also computes the shared expert and returns routed + shared (section 8); other values raise `ValueError` |
+| `comb_rows` | the expert rows' precision on the way back (section 1): `"bf16"` (default) or `"fp8"`; env `MM_COMB_ROWS` wins; alike on every rank (`ValueError` otherwise). With bf16 rows a pass at EP4 holds half the tokens (section 7) |
 
 `preshuffle_weights(w1, w1_scale, w2, w2_scale)` takes `w1 [E/P, 2*I, H/2]`
 and `w2 [E/P, H, I/2]` in MX fp4 (two values per byte, lower K in the low
@@ -203,15 +209,19 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
 
 - One pass of the kernel holds as many tokens per rank as GEMM1's LDS tile
   table and 2 GiB for the dispatch window and GEMM1's output (32-bit buffer
-  offsets) allow: 8192 for flash and v4_pro (EP8), 16384 for M3 at EP8,
-  32768 for M3 at EP4, 16384 for DeepSeek V4 at EP4 (96 experts a rank) at
-  `m_max` 16384.
+  offsets) allow, and with bf16 rows as fit 1.5x their rows in the return
+  send buffer beside the receive buffer under 2 GiB: 8192 for flash and v4_pro
+  (EP8), 16384 for M3 at EP8, and at EP4 16384 for M3 and 8192 for DeepSeek V4
+  (96 experts a rank); with fp8 rows at EP4 32768 for M3 and 16384 for
+  DeepSeek V4 at `m_max` 16384.
   A call above it runs as `n = ceil(max_tokens / pass)` passes of
   `ceil(max_tokens / n)` rows (`m_max` without `max_tokens`).
 - At 4 ranks, calls of 2048 or more tokens per rank start GEMM2 on 96 of the
   256 workgroups at once, so the combine's puts overlap GEMM1: the combine
   has 3 links instead of 7.
-  - M3 EP4: -3 % at 2048 tokens, -9 % at 4096, -12 to -14 % at 8192-32768.
+  - M3 EP4 (fp8 rows): -3 % at 2048 tokens, -9 % at 4096, -12 to -14 % at
+    8192-32768.
+  - With bf16 rows 8 ranks start them from 4096 tokens too.
   - Outputs bit for bit equal.
   - `MM_G1_EARLY=0` turns it off.
 - With a large `m_max`, small calls cost more. Some per-call work scales with
@@ -220,19 +230,19 @@ aiter's `MegaMoEV2.forward`. The result is bf16 `[T, H]`.
   `m_max=1024` and 0.226 ms at `m_max=8192`. For MiniMax M3 and DeepSeek V4,
   `small=512` with `max_tokens` gives decode-sized calls their own kernel at
   any `m_max`.
-- The big path's combine rows are fp8 1x32 (the small path's: section 8,
-  Numerics). aiter's with `combine_wire="auto"`: its small route as the
-  small path's, its staged route bf16 below a capacity of 1024 tokens per
-  rank and fp8 from 1024, its large route fp8; with `combine_wire="bf16"`:
-  bf16 on every route. Where aiter's rows are bf16, the big path's output
-  differs from aiter's by the fp8 rounding.
+- Combine rows: bf16 by default, fp8 1x32 with `comb_rows="fp8"`. aiter's
+  with `combine_wire="auto"`: its small route as the small path's with fp8
+  rows, its staged route bf16 below a capacity of 1024 tokens per rank and
+  fp8 from 1024, its large route fp8; with `combine_wire="bf16"`: bf16 on
+  every route. Where one side's rows are bf16 and the other's fp8, the
+  outputs differ by the fp8 rounding.
 - Experts: at most 128 a rank, and a rank's W1 (`experts / P * inter *
   hidden` bytes) under 2 GiB, since the weight loaders' byte offsets are
   signed 32-bit: V4 Pro runs up to 97 a rank. From 65 experts a rank, lever
   2's table holds 16-bit fields; the LDS bound on a pass's GEMM1 m-tiles keeps
   them in range at every shape the constructor accepts.
 - The shared expert is in the launch only on the small path (`shared_inter=`,
-  section 8), at MiniMax M3.
+  section 8), at MiniMax M3 and DeepSeek V4.
 
 ## 8. Integrating into a serving framework
 
@@ -264,9 +274,13 @@ op.warmup(expert_weights=layers[0])
   `--max-num-batched-tokens 32768` that is `m_max=32768`: at EP8 a call above
   16384 tokens runs as two passes (section 7), at the same time as two calls.
 - EP4 (4 ranks x 32 experts) is the same code with `world=4`; one pass holds
-  32768 tokens. `MM_PASS_MAX=16384` (the same on every rank) runs larger calls
-  as 16384-token passes instead: 0.4-0.9 % faster at T 8192, 16384 and
-  32768, 0-1.3 % slower at 24576.
+  16384 tokens (32768 with `comb_rows="fp8"`). With fp8 rows,
+  `MM_PASS_MAX=16384` (the same on every rank) runs larger calls as
+  16384-token passes: 0.4-0.9 % faster at T 8192, 16384 and 32768, 0-1.3 %
+  slower at 24576.
+- MiniMax M3's big path returns bf16 rows by default (`comb_rows="fp8"`: fp8
+  1x32 rows, half the bytes); its small path returns bf16 rows in both
+  modes.
 - `warmup()` compiles every variant. For M3 at `m_max` 16384 with
   `small=512` that is 7 builds and 10 small-path buckets (bucket 176 reuses
   bucket 128's kernel): about 110 s with an empty JIT cache, 50 s with a filled one. Keep `MORI_JIT_CACHE_DIR` (default
@@ -319,6 +333,13 @@ def moe_forward(layer, x, topk_weights, topk_ids, max_tokens):
   the faster choice at EP4 from 16 tokens a rank (by 9-46 us per layer) and at
   EP8 from 16 tokens (by 3-28 us), except EP8 graphs of 321-383 tokens, where
   the routed-only call plus the model's shared expert is 4-9 us faster.
+  DeepSeek V4.1 Flash and V4 Pro (EP8 and EP4) take it the same way, with the
+  checkpoint's block-scaled weights (32x32 / 128x128) given to
+  `preshuffle_shared_weights`: the result is bit for bit ATOM's dense `Expert`
+  added to the routed output. A rank whose token count the fused tiles do not
+  reproduce, or at which routed + dense is faster (`SH_DENSE_TOKENS`), runs the
+  routed-only kernel and adds `shared_dense(x)`: pass the model's dense shared
+  expert as `op(..., shared_dense=fn)`.
 - **Shared expert.** Otherwise compute it in the model and add it to the
   output, on the same stream, before or after the call. It cannot run beside
   the call on a side stream. The grid fills every CU, and a workgroup that
@@ -334,14 +355,16 @@ def moe_forward(layer, x, topk_weights, topk_ids, max_tokens):
   call, and construct with the physical count. The small path needs exactly
   the layout's experts per rank (M3: 16 at EP8, 32 at EP4; DeepSeek V4: 48 at
   EP8, 96 at EP4), so with redundant experts it is off.
-- **Numerics.** The small path returns the expert rows in bf16. At MiniMax M3
+- **Numerics.** At the default `comb_rows="bf16"` both paths return the
+  expert rows in bf16 (aiter's `combine_wire="bf16"`). With `comb_rows="fp8"`
+  the big path returns fp8 1x32 rows and the small path bf16: at MiniMax M3
   always; at DeepSeek V4, as aiter's tunes, a rank whose experts get
   `512 * (topk + 1)` routed rows or more in a call, or one expert 256 rows or
   more, sends fp8 1x32 rows where the bucket of its own T allows them (buckets
   8-512; every bucket at V4 Pro EP4), except its rows to each rank's first
   `bf16_head_tokens` tokens (4; V4 Pro EP4: 0). Uniform routing up to T 512
-  stays bf16. The big path returns fp8 1x32 rows, so the same tokens give
-  slightly different outputs on the two paths.
+  stays bf16. In that mode the same tokens give slightly different outputs on
+  the two paths.
 - **Concurrency.** No call may overlap another MegaMoE call, so two-batch
   overlap of two layers is not possible. No kernel that waits on this one may
   run at the same time.
@@ -357,8 +380,9 @@ def moe_forward(layer, x, topk_weights, topk_ids, max_tokens):
   kernel. Treat it as fatal for the process group.
 
 **DeepSeek V4** (V4 Pro, V4.1 Flash: 384 experts, top-6, `act="silu"`,
-`swiglu_limit=10.0`, routed experts only). The same code at EP8 (48 experts a
-rank) and EP4 (96 a rank), with the shared expert in the model:
+`swiglu_limit=10.0`). The same code at EP8 (48 experts a rank) and EP4 (96 a
+rank), with the shared expert in the model (or in small calls with
+`shared_inter=`, above):
 
 ```python
 SHAPE = dict(experts=384, topk=6, hidden=5120, m_max=16384)  # V4 Pro: hidden=7168
@@ -367,12 +391,12 @@ op = MegaMoeOp(comm, **SHAPE, inter=2304, act="silu", swiglu_limit=10.0, small=5
 ```
 
 - Calls with `max_tokens <= 512` run the small path: aiter's rows (V4 Pro
-  EP4: its untuned base rows), bit for bit aiter's small route at the same
-  capacity. Larger calls run the big path: one pass up to 16384 at EP4, passes
-  of 8192 at EP8.
+  EP4: its untuned base rows) with mori's settings, bit for bit aiter's small
+  route at the same capacity and row precision (`combine_wire="bf16"`; with
+  `comb_rows="fp8"`, its default wire). Larger calls run the big path: passes
+  of 8192 at EP8 and at EP4 (16384 at EP4 with `comb_rows="fp8"`).
 - Keep `small=512` on an instance that also serves prefill: calls with
-  `max_tokens <= 512` then take the small path, whose rows are bf16 by the
-  rule above; the big path's are fp8 1x32.
+  `max_tokens <= 512` then take the small path.
 - The README's DeepSeek V4 section has the per-token-count timings against
   aiter.
 
@@ -413,6 +437,7 @@ us behind. Combine rows: bf16 in every column.
 | weights shuffled for aiter | `MegaMoeWeights.from_aiter(w1, w1_scale, w2, w2_scale)` |
 | `forward(x, wts, topk_ids, max_tokens=)` | `op(x, wts, topk_ids, max_tokens=)`, with the same meaning of `max_tokens` |
 | `forward(shared_in=)` | `shared_inter=inter` on the small path, or add the shared expert's output in the model |
+| `combine_wire="bf16"` / the fp8 return | `comb_rows="bf16"` (the default) / `comb_rows="fp8"` |
 | `mask_invalid_slots` | none: `-1` ids are always skipped |
 | `slice_output=False` | none: the output is `[T, H]`; pass `out=` to keep it |
 
@@ -424,7 +449,9 @@ pytest tests/python/cco/test_mega_moe_op.py
 ```
 
 The test runs 8 ranks against a torch reference that emulates the three
-rounding points. It checks:
+rounding points (the expert rows as the call returns them). A row fails above
+8 % with fp8 rows; with bf16 rows above 3 % (8 % on the largest-token case's
+top-1 net) and a call above relL2 1 %. It checks:
 
 - several token counts on one instance, up to 8192 (`inv_pipe`);
 - `warmup()`, then a graph captured at a token count never called before,
@@ -437,24 +464,27 @@ rounding points. It checks:
 - 2 ranks;
 - the self-test;
 - what the constructor refuses (among them more than 128 experts a rank, a
-  W1 of 2 GiB, `MM_SMALL_COH=1` with wide FP8 rows, and an explicit `small=`
-  on a DeepSeek V4 layout with `act="swigluoai"`, with or without
-  `shared_inter=`);
+  W1 of 2 GiB, and an explicit `small=` on a DeepSeek V4 layout with
+  `act="swigluoai"`, with or without `shared_inter=`);
+- every case above with fp8 combine rows (`comb_rows="fp8"`);
 - every case above at 96 experts a rank (4 ranks, 384 experts);
 - the small path at the MiniMax M3 and DeepSeek V4.1 Flash shapes, 8 and 4
   ranks, and small and big calls on one instance;
-- V4.1 Flash small calls in which some ranks send MX fp8 rows (zipf, hot and
-  uneven routes, each with a rank that sends them), against a reference with
-  those ranks' rows in MX fp8 and the others in bf16: 2 % a row plus twice
-  the row's own fp8 rounding in that reference (a lost, stale or doubled
-  expert row that moves its token by more than that fails it), relL2 2 %
-  (dense changes below each row's limit), and no farther from it than from
-  the all-bf16 reference (a margin of about `(2 phi - 1) |mixed - bf16|^2`,
-  `phi` the share of 1x32 groups rounded as the reference does: bf16 rows
-  sent in place of fp8 ones, or a rounding that differs from the reference's,
-  fail it when they cover more than about half of the call's fp8 rounding;
-  bf16 rows from one sender of several can pass);
-- the shared expert in the launch (`test_mega_moe_shared.py`).
+- V4.1 Flash small calls in which some ranks send MX fp8 rows at
+  `comb_rows="fp8"` (zipf, hot and uneven routes, each with a rank that sends
+  them), against a reference with those ranks' rows in MX fp8 and the others
+  in bf16: 2 % a row plus twice the row's own fp8 rounding in that reference
+  (a lost, stale or doubled expert row that moves its token by more than that
+  fails it), relL2 2 % (dense changes below each row's limit), and no farther
+  from it than from the all-bf16 reference (a margin of about
+  `(2 phi - 1) |mixed - bf16|^2`, `phi` the share of 1x32 groups rounded as
+  the reference does: bf16 rows sent in place of fp8 ones, or a rounding that
+  differs from the reference's, fail it when they cover more than about half
+  of the call's fp8 rounding; bf16 rows from one sender of several can pass).
+  The other small-path cases accept the bf16-row reference too. The same calls
+  at the default run against the bf16-row reference;
+- the shared expert in the launch (`test_mega_moe_shared.py`: MiniMax M3,
+  V4.1 Flash and V4 Pro, 8 and 4 ranks).
 
 ## Further reading
 

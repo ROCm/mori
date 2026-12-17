@@ -1118,7 +1118,8 @@ def main(argv=None) -> int:
 
         N = args.k_chain
         wsets = [op._weights] + [
-            MegaMoeWeights(*(t.clone() for t in op._weights)) for _ in range(N - 1)
+            MegaMoeWeights(*(None if t is None else t.clone() for t in op._weights))
+            for _ in range(N - 1)
         ]
         ev = (
             torch.cuda.Event(enable_timing=True),
@@ -1220,7 +1221,8 @@ def main(argv=None) -> int:
 
         N = args.p_chain
         wsets = [op._weights] + [
-            MegaMoeWeights(*(t.clone() for t in op._weights)) for _ in range(N - 1)
+            MegaMoeWeights(*(None if t is None else t.clone() for t in op._weights))
+            for _ in range(N - 1)
         ]
         ev = (
             torch.cuda.Event(enable_timing=True),
@@ -1632,7 +1634,8 @@ def main(argv=None) -> int:
         for name, _ in sps:
             verdict(f"q/kind_check_{name}", rk[name])
         wsets = [op._weights] + [
-            MegaMoeWeights(*(t.clone() for t in op._weights)) for _ in range(N - 1)
+            MegaMoeWeights(*(None if t is None else t.clone() for t in op._weights))
+            for _ in range(N - 1)
         ]
         ev = (
             torch.cuda.Event(enable_timing=True),

@@ -35,6 +35,7 @@ import ast
 import inspect
 import os
 import re
+import warnings
 
 #: (world, experts per rank, hidden, inter, topk) of MiniMax M3 / M3.1 Flash at EP8
 LAYOUT = (8, 16, 6144, 3072, 4)
@@ -53,6 +54,8 @@ LAYOUT_ACT = dict(zip(LAYOUTS, ("swigluoai",) * 2 + ("silu",) * 4))
 #: token capacities per rank (aiter's DEFAULT_SMALL_M_MTPRS)
 CAPS = (256, 512)
 _ALIGN = 256
+# pg_touch bits that read the shared expert's weights (the kernel takes them in shared mode only)
+_PG_SHARED_BITS = 19
 #: aiter's DispatchSlot (mega_moe_small_m.py:97-144); checked against the kernel module's
 _SLOT = dict(
     P2P_TOKEN=0,
@@ -332,8 +335,11 @@ class SmallPath:
     ``w.shared``) and adds it to the routed sum (``_vendor/small/shared_expert.py``); its GEMM1 K split follows the
     dense GEMM's for the call's rows (one kernel per bucket and split). Experiments: env ``MM_SH_TILE=rows,g1,g2``
     sets the tile, ``MM_SH_RING=pf1,nb1,pf2,nb2`` the rings, ``MM_SH_FROM=rows`` the first bucket of the 64-row
-    tiles, ``MM_SH_FREE=n`` aiter's GEMM1 placement, ``MM_SH_DCU=n`` at most n producer CTAs, ``MM_SH_KSPLIT=1|2``
-    the split (then not bit-exact to the dense path).
+    tiles, ``MM_SH_FREE=n`` aiter's GEMM1 placement, ``MM_SH_DCU=n`` at most n producer CTAs, ``MM_SH_KSPLIT=1|2|4``
+    the split (then not bit-exact to the dense path). A rank whose rows' dense kernels the tiles do not reproduce, or
+    whose token count runs faster as routed + dense (config SH_DENSE_TOKENS; env ``MM_SH_DENSE=lo-hi+lo-hi``, ``0``
+    none), can launch the routed-only variant of its bucket (``dense_rows``, ``routed_only``) and add the dense
+    shared expert.
     """
 
     def __init__(
@@ -359,6 +365,7 @@ class SmallPath:
         self._sh_ring = tuple(int(v) for v in re.split("[,x]", ring)) if ring else None
         self._sh_from = int(os.environ.get("MM_SH_FROM", "0") or 0)
         self._sh_dcu = int(os.environ.get("MM_SH_DCU", "0") or 0)
+        self._warned = False
         self.mem = self.win = None
         self._tabs: dict[tuple, torch.Tensor] = {}
         W, E, K, H, NI = op.world_size, op.epr, op.topk, op.hidden, op.inter
@@ -416,6 +423,16 @@ class SmallPath:
             knobs = {**knobs, b: {**knobs.get(b, {}), **kv}}
         self.layout = layout
         self._cfg_layout = layout  # self.layout becomes the window layout below
+        sh_dense = os.environ.get("MM_SH_DENSE", "").strip()
+        self._sh_dense = (
+            tuple(
+                tuple(int(v) for v in (r + "-" + r).split("-")[:2])
+                for r in sh_dense.split("+")
+                if r != "0"
+            )
+            if sh_dense
+            else cfg.SH_DENSE_TOKENS.get(layout, ())
+        )
         self.buckets = cfg.buckets(self.cap, layout, shared=self.shared)
         self._nearest = cfg.nearest_token_bucket
         self._kw = {}
@@ -425,7 +442,7 @@ class SmallPath:
         if self.shared:
             sh_keys = cfg.SH_AITER_KEYS.get(tuple(layout), {})
             sh_drop = {(b, k) for b, keys in sh_keys.items() for k in keys}
-            drop |= sh_drop
+        self._ro_kw = {}
         for b in self.buckets:
             kw = cfg.kernel_kwargs(
                 self.cap,
@@ -460,17 +477,31 @@ class SmallPath:
                 )
             for k in missing:
                 kw.pop(k)
+            ov = {**knobs.get(0, {}), **knobs.get(b, {})}
+            ov.update({**env_set.get(0, {}), **env_set.get(b, {})})
             if self.shared:
-                kw.update(cfg.shared_kwargs(b, num_dispatch_cu=kw["num_dispatch_cu"]))
+                # the routed row's rank-local keys, for the bucket's routed-only variant
+                self._ro_kw[b] = {k: ov.get(k, kw.get(k)) for k in cfg.SH_ROUTED_KEYS}
+                _drop(sh_drop)
+                kw.update(
+                    cfg.shared_kwargs(
+                        b,
+                        num_dispatch_cu=kw["num_dispatch_cu"],
+                        layout=layout,
+                        cap=self.cap,
+                    )
+                )
                 sh_kw = cfg.SH_KWARGS.get(tuple(layout), {}).get(b, {})
                 kw.update({k: v for k, v in sh_kw.items() if own or k in params})
-            kw.update(knobs.get(0, {}))
-            kw.update(knobs.get(b, {}))
-            kw.update(env_set.get(0, {}))
-            kw.update(env_set.get(b, {}))
+            kw.update(ov)
             # a dev knob set for the routed instance does not reach a shared one's refused keys
             _drop(sh_drop)
+            if self.shared:
+                kw = cfg.fit_shared(kw)
             kw.update(extra)
+            if getattr(op, "comb_rows", "fp8") == "bf16":
+                # comb_rows="bf16": no rank returns fp8 rows
+                kw["bf16_rows_always"] = True
             cfg.check_kwargs(self.cap, b, kw, layout, shared=self.shared)
             self._kw[b] = kw
         xb = _extra_bucket_from_env()
@@ -639,14 +670,35 @@ class SmallPath:
     def _launcher(self, bucket: int, ksplit: int = 0):
         f = self._launchers.get((bucket, ksplit))
         if f is None:
-            kw = dict(self._kw[bucket])
-            if ksplit:
-                from ._vendor.small import config as cfg
+            from ._vendor.small import config as cfg
 
+            kw = dict(self._kw[bucket])
+            if self.shared and not ksplit:
+                # the routed-only variant of a shared bucket: the runtime's protocol, the routed row's rank-local
+                # keys, none of the shared units' keys; plan records past the shared sync words
+                for k in cfg.SH_ONLY_KWARGS:
+                    kw.pop(k, None)
+                for k, v in self._ro_kw[bucket].items():
+                    if v is None:
+                        kw.pop(k, None)
+                    else:
+                        kw[k] = v
+                pg = int(kw.pop("pg_touch", 0)) & ~_PG_SHARED_BITS
+                if pg:
+                    kw["pg_touch"] = pg
+                if int(kw.get("plan_fast", 0)) & 1:
+                    kw["sh_rec"] = True
+                cfg.check_kwargs(self.cap, bucket, kw, self._cfg_layout, shared=True)
+            if ksplit:
                 kw["v41_shared"] = ksplit
                 kw.update(
                     cfg.shared_kwargs(
-                        bucket, ksplit, self._sh_from, kw["num_dispatch_cu"]
+                        bucket,
+                        ksplit,
+                        self._sh_from,
+                        kw["num_dispatch_cu"],
+                        layout=self._cfg_layout,
+                        cap=self.cap,
                     )
                 )
                 if self._sh_tile:
@@ -660,29 +712,49 @@ class SmallPath:
                     cfg.check_kwargs(
                         self.cap, bucket, kw, self._cfg_layout, shared=True
                     )
+                kw = cfg.fit_shared(kw)
             f = self._launchers[(bucket, ksplit)] = self.kmod.compile_mega_moe_stage1(
                 **compile_kwargs(kw)
             )
         return f
 
+    def _split(self, tokens: int):
+        from ._vendor.small import config as cfg
+        from ._vendor.small.shared_expert import shared_split
+
+        key = cfg.SH_FORMAT.get(tuple(self._cfg_layout), ("1x32", 32))[0]
+        return shared_split(
+            max(int(tokens), 1), self.op.hidden, self.op.shared_inter, key
+        )
+
     def ksplit(self, tokens: int) -> int:
-        """Shared-expert mode: the call's GEMM1 K split (that of the dense gate_up GEMM for its rows; env
-        ``MM_SH_KSPLIT``); 0 without the shared expert."""
+        """Shared-expert mode: the call's GEMM1 K split (that of the dense gate_up GEMM for its rows, by the layout's
+        SH_FORMAT key; 1 where none is known; env ``MM_SH_KSPLIT``); 0 without the shared expert.
+        """
         if not self.shared:
             return 0
         if self._ks_forced:
             return self._ks_forced
-        from ._vendor.small.shared_expert import gate_up_ksplit
+        return self._split(tokens) or 1
 
-        return gate_up_ksplit(
-            max(int(tokens), 1), self.op.hidden, self.op.shared_inter
-        )[0]
+    def dense_rows(self, tokens: int) -> bool:
+        """Shared-expert mode: whether a rank with ``tokens`` rows runs the routed-only variant and the dense shared
+        expert (given one): its rows take dense kernels the tiles do not reproduce (bit for bit), or ``tokens`` is
+        in the layout's SH_DENSE_TOKENS (routed + dense faster)."""
+        if not (self.shared and tokens) or self._ks_forced:
+            return False
+        t = int(tokens)
+        return self._split(t) == 0 or any(lo <= t <= hi for lo, hi in self._sh_dense)
 
-    def warm_tokens(self, hint: int) -> list:
-        """One token count per kernel variant a call of at most ``hint`` tokens can launch (bucket, K split)."""
+    def warm_tokens(self, hint: int, routed_only: bool = False) -> list:
+        """One token count per kernel variant a call of at most ``hint`` tokens can launch (bucket, K split);
+        ``routed_only``: per routed-only variant the ``dense_rows`` calls launch."""
         first = {}
         for t in range(1, hint + 1):
-            first.setdefault((self.bucket(t), self.ksplit(t)), t)
+            if not routed_only:
+                first.setdefault((self.bucket(t), self.ksplit(t)), t)
+            elif self.dense_rows(t):
+                first.setdefault(self.bucket(t), t)
         return sorted(first.values())
 
     def table(self, out_ptr: int, w):
@@ -707,17 +779,34 @@ class SmallPath:
         return tab
 
     def __call__(
-        self, x, topk_weights, topk_ids, tokens: int, w, out_ptr: int, stream=None
+        self,
+        x,
+        topk_weights,
+        topk_ids,
+        tokens: int,
+        w,
+        out_ptr: int,
+        stream=None,
+        routed_only: bool = False,
     ) -> None:
         """One launch: this rank's ``tokens`` rows of ``x`` / ``topk_ids`` / ``topk_weights`` (checked by the
         op), weights ``w`` (MegaMoeWeights), the combined bf16 rows to ``out_ptr`` ([tokens, hidden]).
+        ``routed_only``: shared-expert mode, this rank's routed sum only (its bucket's routed-only variant).
         """
         import flydsl.expr as fx
         import torch
 
         if tokens == 0:
             x, topk_weights, topk_ids = self._idle
-        launch = self._launcher(self.bucket(tokens), self.ksplit(tokens))
+        ks = 0 if routed_only else self.ksplit(tokens)
+        if ks and not self._ks_forced and not self._warned and self._split(tokens) == 0:
+            self._warned = True
+            warnings.warn(
+                f"shared expert: AITER's dense kernels for {int(tokens)} rows are not ones the fused tiles reproduce; "
+                "this call fuses at K split 1, not bit for bit the dense path (pass shared_dense= to run it)",
+                stacklevel=3,
+            )
+        launch = self._launcher(self.bucket(tokens), ks)
         tab = self.table(out_ptr, w)
         st = torch.cuda.current_stream(self.device) if stream is None else stream
         args = [
@@ -736,7 +825,7 @@ class SmallPath:
             fx.Int64(self.expected.data_ptr()),
             fx.Int32(self.rank),
         ]
-        if self.shared:
+        if ks:
             sw = w.shared
             args += [
                 fx.Int64(t.data_ptr())

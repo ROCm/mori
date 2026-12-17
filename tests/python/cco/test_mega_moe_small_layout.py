@@ -456,13 +456,45 @@ def test_overrides(cap, layout):
 
     _, table, ovr = C.TABLES[layout]
     if layout in DSV4:
-        # DSv4: aiter's rows, mori's knobs off
-        assert ovr == {}
+        # DSv4: mori's knobs on aiter's rows (gen_small_config_dsv4.py MORI_ROWS); each orders, caches or fences
+        # the same math, so the outputs stay aiter's
+        same_math = {
+            *C.EXTRA_KWARGS,
+            *C.DEFAULT_KWARGS,
+            "num_dispatch_cu",
+            "local_counts",
+            "prod_cnt_first",
+            "g2_spread",
+            "stream_w",
+            "n_major",
+            "n_major_halves",
+            "g1_pair",
+            "g2_steal",
+        }
         for b in C.buckets(cap, layout):
+            own = ovr.get(cap, {}).get(b, {})
+            assert set(own) <= same_math, (b, set(own) - same_math)
+            assert all(table[cap][b].get(k, 0) != v for k, v in own.items())
             assert kw_of(b) == {
                 **table[cap][b],
+                **own,
                 "swiglu_limit": 7.0,
                 "act": "swigluoai",
+            }
+        if layout in (V4P8, V41F8) and cap == 512:
+            # bucket 512: 128-row GEMM1 pairs over streamed weights
+            assert kw_of(512)["pair_plan"] & 1 and kw_of(512)["stream_w"]
+        if layout == V4P4:
+            # V4 Pro EP4 (aiter's untuned rows, no token counters): the lean fences, two W2 steps in flight in
+            # buckets 1 / 4, the W2-scale touch in 8-256
+            lean = {"plan_fast": 2, "prod_lean": True, "comb_lean": 3}
+            w2s = {"w2s_touch": 3}
+            assert {b: o for b, o in ovr[cap].items()} == {
+                b: {
+                    **lean,
+                    **({"g2_pf": 2} if b in (1, 4) else w2s if b <= 256 else {}),
+                }
+                for b in C.buckets(cap, V4P4)
             }
         return
     assert kw_of(128)["b_nt"] == 3
@@ -508,7 +540,11 @@ def test_protocol_knobs(cap, layout):
         for b in C.buckets(cap, layout)
     ]
     assert len({C.protocol(kw) for kw in rows}) == 1
-    assert C.protocol(rows[0])[:4] == C.TABLES[layout][0][cap]
+    # PROTOCOL is aiter's; OVERRIDES drop V4.1 Flash EP8 capacity 512's local counts in every bucket
+    head = C.TABLES[layout][0][cap]
+    if (layout, cap) == (V41F8, 512):
+        head = head[:3] + (False,)
+    assert C.protocol(rows[0])[:4] == head
     assert set(C.PROTOCOL_KWARGS) <= set(C.EXTRA_KWARGS)
     assert set(C.RANK_LOCAL_KWARGS) <= set(C.PROTOCOL_KWARGS)
     coh0 = [{**kw, **C.coh0_kwargs(kw)} for kw in rows]
@@ -519,7 +555,7 @@ def test_protocol_knobs(cap, layout):
 def test_rank_local_protocol():
     # comb_flag_first orders a rank's own counter reset against its publish: free per bucket with double-buffered
     # counters (aiter's V4.1 Flash EP8 capacity-512 rows), a protocol field without them
-    kw = C.kernel_kwargs(512, 128, swiglu_limit=10.0, act="silu", layout=V41F8)
+    kw = dict(C.TABLES[V41F8][1][512][128])
     assert kw["tok_counters"] and not kw.get("comb_flag_first")
     assert C.protocol({**kw, "comb_flag_first": True}) == C.protocol(kw)
     assert C.protocol({**kw, "plan_fast": 2}) != C.protocol(kw)
@@ -531,21 +567,20 @@ def test_default_coh():
     want = {
         M3_LAYOUTS[0]: (1, 1),
         EP4: (1, 1),
-        V4P8: (0, 0),
-        V41F8: (0, 0),
-        V41F4: (0, 0),
-        V4P4: (0, 0),
+        V4P8: (1, 1),
+        V41F8: (1, 1),
+        V41F4: (1, 1),
+        V4P4: (1, 1),
     }
     for layout, (c256, c512) in want.items():
         assert (C.default_coh(256, layout), C.default_coh(512, layout)) == (c256, c512)
-        # coh 0 where a bucket sends wide FP8 rows (coh >= 1 refuses them), else the layout's COH (M3: 1)
         for cap in (256, 512):
             wide = any(
                 kw.get("g2_wide_fp8") for kw in C.TABLES[layout][1][cap].values()
             )
             assert C.wide_fp8(cap, layout) == wide
-            assert C.default_coh(cap, layout) == (0 if wide else C.COH.get(layout, 0))
-    # the op refuses MM_SMALL_COH >= 1 there: V4 Pro EP8 at both caps, V4.1 Flash EP8 at 512
+            assert C.default_coh(cap, layout) == C.COH.get(layout, 0)
+    # wide FP8 rows (written through at coh >= 1): V4 Pro EP8 at both caps, V4.1 Flash EP8 at 512
     assert {
         (lay, cap) for lay in LAYOUTS for cap in (256, 512) if C.wide_fp8(cap, lay)
     } == {
@@ -553,7 +588,7 @@ def test_default_coh():
         (V4P8, 512),
         (V41F8, 512),
     }
-    assert set(C.COH) == set(M3_LAYOUTS)
+    assert set(C.COH) == set(M3_LAYOUTS) | set(C.COH_DSV4)
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
@@ -635,3 +670,73 @@ def test_nearest_bucket():
     assert C.nearest_token_bucket(512, C.buckets(512)) == 512
     with pytest.raises(ValueError):
         C.nearest_token_bucket(0, bl)
+
+
+def test_shared_format():
+    # the shared expert's dense format: M3 1x32, V4.1 Flash 32x32 blocks, V4 Pro 128x128 blocks + group-128 quants
+    assert set(C.SH_FORMAT) == set(LAYOUTS)
+    assert all(C.SH_FORMAT[lay] == ("1x32", 32) for lay in M3_LAYOUTS)
+    assert C.SH_FORMAT[V41F8] == C.SH_FORMAT[V41F4] == ("32x32", 32)
+    assert C.SH_FORMAT[V4P8] == C.SH_FORMAT[V4P4] == ("128x128", 128)
+
+
+def _shared_bucket(cap, b, layout):
+    """A shared-mode bucket's kwargs as SmallPath assembles them (no env knobs, no shared tiles)."""
+    kw = C.kernel_kwargs(cap, b, swiglu_limit=10.0, act="silu", layout=layout)
+    row = C.TABLES[layout][1][cap][C._extra(cap, layout).get(b, b)]
+    for bb, keys in C.SH_AITER_KEYS.get(layout, {}).items():
+        for k in keys:
+            if bb in (0, b) and k in kw:
+                if k in row:
+                    kw[k] = row[k]
+                else:
+                    kw.pop(k)
+    # shared_kwargs' rows without its tiles (shared_expert.py needs FlyDSL)
+    kw.update(C.SH_CAP_KWARGS.get(layout, {}).get(cap, {}).get(b, {}), tok_done=False)
+    kw.update(C.SH_KWARGS.get(layout, {}).get(b, {}))
+    return C.fit_shared(kw)
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("cap", [256, 512])
+def test_shared_rows(cap, layout):
+    # every shared bucket can take the shared units: none of the keys the kernel refuses next to them, no producers
+    # on whole XCDs with the peer-pointer protocol, one protocol; the routed rows' keys exist for the routed-only
+    # variant
+    proto = set()
+    for b in C.buckets(cap, layout, shared=True):
+        kw = _shared_bucket(cap, b, layout)
+        assert not any(
+            kw.get(k) for k in ("front_split", "w2s_touch", "g1_hand", "g_deal")
+        ), (b, kw)
+        assert not (kw.get("sh_prod_xcd") and kw.get("prod_ptr")), (b, kw)
+        assert not kw["tok_done"], (b, kw)
+        proto.add(C.protocol(kw))
+    assert len(proto) == 1, proto
+    assert set(C.SH_ROUTED_KEYS) >= {"tok_done", "pg_touch", "w2s_touch"}
+
+
+def test_dsv4_shared_cap_rows():
+    # per-capacity shared rows: producers on whole XCDs, 128-row tiles with aiter's rings, keys the routed-only
+    # variant drops; M3 keeps one turn of producer-free CTAs
+    assert all(C.SH_FREE.get(lay, 1) == 1 for lay in M3_LAYOUTS)
+    assert C.SH_CAP_KWARGS[V41F8][512][512]["sh_prod_xcd"]
+    # with mori's peer-pointer protocol (prod_ptr) the producers stay on every XCD
+    assert not _shared_bucket(512, 512, V41F8).get("sh_prod_xcd")
+    for lay, by_cap in C.SH_CAP_KWARGS.items():
+        for cap, rows in by_cap.items():
+            for b, kw in rows.items():
+                assert set(kw) - {"num_dispatch_cu", "pg_touch"} <= set(
+                    C.SH_ONLY_KWARGS
+                ), (lay, b)
+                if kw.get("sh_prod_xcd"):
+                    assert kw["num_dispatch_cu"] % 32 == 0, (lay, b)
+                    assert 0 < kw["num_dispatch_cu"] // 32 < 8, (lay, b)
+                    assert C._row(cap, b, lay)["grid_mult"] == 2, (lay, b)
+                if kw.get("v41_shared_tile", (0,))[0] == 128:
+                    assert kw["v41_sh_ring"] == C._SH_RING_128, (lay, b)
+    # the routed + dense token ranges: DSv4 only, inside every capacity
+    for lay, ranges in C.SH_DENSE_TOKENS.items():
+        assert lay in DSV4
+        for lo, hi in ranges:
+            assert 1 <= lo <= hi <= min(C.caps(lay)), (lay, lo, hi)

@@ -707,6 +707,8 @@ EXTRA_KWARGS = (
     "front_split",
     "w2s_touch",
 )
+#: aiter kernel kwargs that some of aiter's rows leave at the kernel's default (0), which OVERRIDES may set
+DEFAULT_KWARGS = ("en_order",)
 #: flag / fence kwargs kept equal in every bucket of a capacity, by choice (one flag scheme per capacity; peers and the
 #: next call read the same words either way); the others (ring depths, split-K, pairing, num_dispatch_cu) may differ
 PROTOCOL_KWARGS = ("comb_flag_first", "plan_fast", "prod_lean", "comb_lean", "prod_ptr")
@@ -4270,8 +4272,684 @@ KERNEL_KWARGS_V4P4 = {
     },
 }
 SH_AITER_ROWS_V4P4 = {}
-#: DSv4: aiter's rows as they are (mori's knobs off)
-OVERRIDES_V4P8, OVERRIDES_V41F8, OVERRIDES_V41F4, OVERRIDES_V4P4 = {}, {}, {}, {}
+# --- DeepSeek V4: mori's knobs on aiter's rows (gen_small_config_dsv4.py MORI_ROWS) ---
+#: against aiter's rows (chain 8, both build orders): warm -5..-9 us at T 1-16 and 64-128, -21 at T 512;
+#: cold -4..-18 at T 1-128, -27 at T 512; T 192-384 level
+OVERRIDES_V4P8 = {
+    256: {
+        1: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+        ),
+        4: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+        ),
+        8: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+        ),
+        16: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        32: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        64: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        128: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        256: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=3,
+            g2_pf=2,
+        ),
+    },
+    512: {
+        1: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+        ),
+        4: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+        ),
+        8: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+        ),
+        16: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        32: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        64: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        128: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            g2_pf=2,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        256: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=3,
+            g2_pf=2,
+        ),
+        512: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=3,
+            g2_pf=2,
+            stream_w=True,
+            n_major=0,
+            n_major_halves=False,
+            g1_pair=False,
+            en_order=2,
+            pair_plan=241,
+            g2_steal=False,
+        ),
+    },
+}
+#: against aiter's rows (chain 8, both build orders): warm -2..-4 us at T 1-128, -17..-26 at T 448-512;
+#: cold -4..-14 at T 1-128, -21..-35 at T 448-512; T 192-384 level
+OVERRIDES_V41F8 = {
+    256: {
+        1: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        4: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        8: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        16: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        32: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            num_dispatch_cu=64,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        64: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        128: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        256: dict(
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=3,
+            w2s_touch=3,
+            en_order=0,
+        ),
+    },
+    512: {
+        1: dict(
+            local_counts=False,
+            prod_cnt_first=False,
+            g2_spread=False,
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        4: dict(
+            local_counts=False,
+            prod_cnt_first=False,
+            g2_spread=False,
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        8: dict(
+            local_counts=False,
+            prod_cnt_first=False,
+            g2_spread=False,
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        16: dict(
+            local_counts=False,
+            prod_cnt_first=False,
+            g2_spread=False,
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        32: dict(
+            local_counts=False,
+            prod_cnt_first=False,
+            g2_spread=False,
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            num_dispatch_cu=64,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        64: dict(
+            local_counts=False,
+            prod_cnt_first=False,
+            g2_spread=False,
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        128: dict(
+            local_counts=False,
+            prod_cnt_first=False,
+            g2_spread=False,
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        256: dict(
+            local_counts=False,
+            prod_cnt_first=False,
+            g2_spread=False,
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            prod_ptr=True,
+            prod_early=3,
+        ),
+        512: dict(
+            local_counts=False,
+            prod_cnt_first=False,
+            g2_spread=False,
+            plan_fast=3,
+            prod_lean=True,
+            comb_lean=3,
+            prod_ptr=True,
+            prod_early=3,
+            stream_w=True,
+            n_major=0,
+            n_major_halves=False,
+            g1_pair=False,
+            en_order=2,
+            pair_plan=209,
+            front_split=19,
+        ),
+    },
+}
+#: against aiter's rows (chain 8, both build orders): warm -3..-5 us at T 24-512; cold -4..-22 at T 4-240,
+#: -2..-3 at T 384-512; bucket 1 without the W2-scale touch (with it: cold +5 us at T 1-2)
+OVERRIDES_V41F4 = {
+    256: {
+        1: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+        ),
+        4: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        8: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        16: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        32: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            num_dispatch_cu=64,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        64: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            num_dispatch_cu=128,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        128: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            num_dispatch_cu=224,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        256: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=3,
+            w2s_touch=3,
+        ),
+    },
+    512: {
+        1: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+        ),
+        4: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        8: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        16: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            w2s_touch=3,
+        ),
+        32: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            num_dispatch_cu=64,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        64: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            num_dispatch_cu=128,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        128: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=7,
+            num_dispatch_cu=224,
+            w2s_touch=3,
+            en_order=0,
+        ),
+        256: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=3,
+            w2s_touch=3,
+        ),
+        512: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            comb_flag_first=True,
+            prod_ptr=True,
+            prod_early=3,
+        ),
+    },
+}
+#: against aiter's rows (chain 8, both build orders): warm -4..-14 us at T 1-4, -1..-4 at T 32-512;
+#: cold -3..-17 at T 1-256, -2 at T 384-512
+OVERRIDES_V4P4 = {
+    256: {
+        1: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            g2_pf=2,
+        ),
+        4: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            g2_pf=2,
+        ),
+        8: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+        16: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+        32: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+        64: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+        128: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+        256: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+    },
+    512: {
+        1: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            g2_pf=2,
+        ),
+        4: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            g2_pf=2,
+        ),
+        8: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+        16: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+        32: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+        64: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+        128: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+        256: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+            w2s_touch=3,
+        ),
+        512: dict(
+            plan_fast=2,
+            prod_lean=True,
+            comb_lean=3,
+        ),
+    },
+}
+COH_DSV4 = (
+    LAYOUT_V4P8,
+    LAYOUT_V41F8,
+    LAYOUT_V41F4,
+    LAYOUT_V4P4,
+)
 #: mori w2s_touch=3 (cap 512): GEMM2 reads the W2 scales through L2 and a cold call misses them (GEMM2 unit median
 #: EP8 T 128 20.7 us warm, 24.0 cold); every CTA loads its XCD's share of them while the plan waits. Per call of a
 #: chain of 8, both orders, 1 GiB cold: EP8 T 64-88 -5..-7 us, T 256 -3; EP4 T 16-32 -9..-12, T 88-256 -1..-5;
@@ -4372,18 +5050,19 @@ def coh0_kwargs(kw: dict) -> dict:
     return out
 
 
-#: the cache-scope level when MM_SMALL_COH is unset: 1 at M3 (OVERRIDES were measured with it), else 0 (aiter's)
-COH = {LAYOUT: 1, LAYOUT_EP4: 1}
+#: the cache-scope level when MM_SMALL_COH is unset: 1 where OVERRIDES were measured with it (M3, COH_DSV4), else 0
+#: (aiter's)
+COH = {LAYOUT: 1, LAYOUT_EP4: 1, **dict.fromkeys(COH_DSV4, 1)}
 
 
 def wide_fp8(cap: int, layout: tuple = LAYOUT) -> bool:
-    """Whether a bucket of the capacity sends wide FP8 rows (g2_wide_fp8), which coh >= 1 refuses."""
+    """Whether a bucket of the capacity sends wide FP8 rows (g2_wide_fp8; written through at coh >= 1)."""
     return any(kw.get("g2_wide_fp8") for kw in _rows(cap, layout).values())
 
 
 def default_coh(cap: int, layout: tuple = LAYOUT) -> int:
-    """The runtime's cache-scope level when MM_SMALL_COH is unset: :data:`COH`, 0 where :func:`wide_fp8`."""
-    return 0 if wide_fp8(cap, layout) else COH.get(tuple(layout), 0)
+    """The runtime's cache-scope level when MM_SMALL_COH is unset: :data:`COH`."""
+    return COH.get(tuple(layout), 0)
 
 
 def _check_protocol(layout: tuple):
@@ -4396,16 +5075,16 @@ def _check_protocol(layout: tuple):
         for b, o in ovr.get(cap, {}).items():
             src = extra.get(b, b)
             assert src in table[cap] and set(o) <= set(table[cap][src]) | set(
-                EXTRA_KWARGS
+                EXTRA_KWARGS + DEFAULT_KWARGS
             ), f"OVERRIDES[{cap}][{b}]: {o}"
         rows = _rows(cap, layout)
         assert all(
             kw["grid_mult"] == 1 or kw["waves_per_eu_hint"] >= 2 for kw in rows.values()
         )
         p = {protocol(kw) for kw in rows.values()}
-        assert (
-            len(p) == 1 and next(iter(p))[:4] == proto[cap]
-        ), f"cap {cap}: buckets disagree on the protocol: {p}"
+        assert len(p) == 1, f"cap {cap}: buckets disagree on the protocol: {p}"
+        # PROTOCOL: aiter's rows (OVERRIDES may change it in every bucket, e.g. local_counts)
+        assert {protocol(kw)[:4] for kw in table[cap].values()} == {proto[cap]}, cap
         td = {kw["fused"][0] for kw in rows.values() if kw["tok_done"]}
         assert len(td) <= 1, f"cap {cap}: tok_done buckets disagree on block_n: {td}"
 
@@ -4480,6 +5159,16 @@ def kernel_kwargs(
 # --- shared-expert mode (MegaMoeOp(shared_inter=inter)); kept apart from the routed tables above ---------------
 
 
+#: the shared expert's dense format per layout: (AITER's tuned-GEMM weight-scale key, the x / activation quant group).
+#: M3: 1x32; DeepSeek V4.1 Flash: 32x32 blocks, group 32; V4 Pro: 128x128 blocks, group 128 (sh_qgroup)
+SH_FORMAT = {
+    LAYOUT: ("1x32", 32),
+    LAYOUT_EP4: ("1x32", 32),
+    LAYOUT_V41F8: ("32x32", 32),
+    LAYOUT_V41F4: ("32x32", 32),
+    LAYOUT_V4P8: ("128x128", 128),
+    LAYOUT_V4P4: ("128x128", 128),
+}
 #: shared-expert mode, buckets below 128 rows: at most this many producer CTAs, so the GEMM1 units find CTAs
 #: without a producer (M3 EP8 chain of 8 layers, T 24-88: -2..-4 us; bucket 128: +3..+6, kept at 384, as its copy 176)
 SH_DISPATCH_CU, SH_DISPATCH_CU_BELOW = 224, 128
@@ -4498,7 +5187,16 @@ SH_AITER_KEYS = {
         128: ("w1_touch", "g_deal", "front_split"),
         256: ("w1_touch", "g1_rev"),
     },
+    # DeepSeek V4: mori's w2s_touch and front_split, which the kernel refuses next to the shared units
+    **dict.fromkeys(
+        (LAYOUT_V4P8, LAYOUT_V41F8, LAYOUT_V41F4, LAYOUT_V4P4),
+        {0: ("w2s_touch", "front_split")},
+    ),
 }
+#: the routed-only variant of a shared bucket takes these keys from the bucket's routed row (rank-local; the shared
+#: mode changes them for its units only), so a dense-rule rank runs the routed row's kernel, with its plan records
+#: past the shared sync words (``sh_rec``) under ``plan_fast & 1``
+SH_ROUTED_KEYS = ("tok_done", "pg_touch", "w2s_touch", "num_dispatch_cu", "prod_early")
 #: shared-expert mode adds these compile kwargs to a bucket's row (M3 EP4 chain of 8 layers, both orders, us a call;
 #: nearest buckets: 16 = T 12-23, 32 = 24-47, 64 = 48-95, 128 = 96-191, 256 = 192-383, 512 = 384-512). A call has
 #: 48 shared GEMM1 units per 64 rows; the 2 x (255 - producers) CTAs on producer-free CUs take them when they fit.
@@ -4564,9 +5262,108 @@ for _lay, _sh in SH_KWARGS.items():
             assert not _bad, f"SH_KWARGS {_lay} {_b}: unknown kwargs {_bad}"
             check_kwargs(_cap, _b, {**_kw, **_sh.get(_b, {})}, _lay)
 
+#: the shared GEMM1 units' turns on the producer-free CTAs before they go to every CTA (``v41_sh_free``) by layout;
+#: M3: 1. DeepSeek V4: aiter's 2 (cap 512, chain of 8, warm, both orders, us a call against 1: V4.1 Flash EP8
+#: T 96-192 -16..-19, EP4 T 192 -11; V4 Pro EP8 T 16-192 -2..-21, EP4 T 16-288 -0..-23; elsewhere within +-1.5)
+SH_FREE = {LAYOUT_V41F8: 2, LAYOUT_V41F4: 2, LAYOUT_V4P8: 2, LAYOUT_V4P4: 2}
+#: shared-variant kwargs the routed-only variant of a shared bucket drops
+SH_ONLY_KWARGS = (
+    "v41_shared_tile",
+    "v41_sh_ring",
+    "v41_sh_free",
+    "sh_qgroup",
+    "sh_wcm",
+    "sh_prod_xcd",
+)
+#: aiter's rings of a 128-row shared tile
+_SH_RING_128 = (1, 3, 2, 4)
+
+
+def _aiter_shared(row: dict) -> dict:
+    """aiter's shared-mode keys (SH_AITER_ROWS) as compile kwargs."""
+    kw = {"num_dispatch_cu": int(row["shared_dispatch_cu"])}
+    if row.get("shared_dispatch_xcd"):
+        kw["sh_prod_xcd"] = True
+    if row.get("shared_tile"):
+        kw["v41_shared_tile"] = tuple(row["shared_tile"])
+        if row["shared_tile"][0] == 128:
+            kw["v41_sh_ring"] = _SH_RING_128
+    return kw
+
+
+def _sh_rows(touch: tuple, rows: dict) -> dict:
+    """{bucket: kwargs}: pg_touch 16 in the ``touch`` buckets, ``rows`` on top."""
+    out = {b: {"pg_touch": 16} for b in touch}
+    for b, kw in rows.items():
+        out[b] = {**out.get(b, {}), **kw}
+    return out
+
+
+#: DeepSeek V4 shared-variant kwargs, {layout: {cap: {bucket: kwargs}}} (cap 512, chain of 8, both orders, us a call,
+#: with SH_FREE):
+#: - V4.1 Flash EP8 buckets 256 / 512: aiter's shared rows (160 producers on XCDs 1-5, 128-row tiles; warm T 240-512
+#:   -6..-23); 160 producers in V4.1 Flash EP4 buckets 256 / 512 (T 288-512 -7..-18, T 192 +3), V4 Pro EP8 buckets
+#:   256 / 512 (T 288-512 -18..-32, T 192 +15) and V4 Pro EP4 bucket 512 (T 384-512 -14..-17);
+#: - pg_touch 16 (in the plan wait one dword a 128 B line of the shared gate_up and its scales, as M3): EP8 buckets
+#:   1-256 (cold T 1-383: Flash -2..-11, Pro -4..-25; warm Flash -1..+4, Pro -12..+3; bucket 512 +0..+3); V4.1 Flash
+#:   EP4 buckets 1-128 (T 48-96 -2..-7 warm and cold, T 1-12 -4..+2; buckets 256 / 512 +1..+8 warm); V4 Pro EP4
+#:   buckets 1 / 4 / 512 (-1..-6 warm and cold; T 48-192 warm +4..+14)
+_SH_DCU160 = {"num_dispatch_cu": 160}
+SH_CAP_KWARGS = {
+    LAYOUT_V41F8: {
+        cap: _sh_rows(
+            (1, 4, 8, 16, 32, 64, 128, 256),
+            {b: _aiter_shared(r) for b, r in rows.items()},
+        )
+        for cap, rows in SH_AITER_ROWS_V41F8.items()
+    },
+    LAYOUT_V41F4: {
+        512: _sh_rows((1, 4, 8, 16, 32, 64, 128), {256: _SH_DCU160, 512: _SH_DCU160})
+    },
+    LAYOUT_V4P8: {
+        512: _sh_rows(
+            (1, 4, 8, 16, 32, 64, 128, 256), {256: _SH_DCU160, 512: _SH_DCU160}
+        )
+    },
+    LAYOUT_V4P4: {512: _sh_rows((1, 4, 512), {512: _SH_DCU160})},
+}
+for _lay, _caps in SH_CAP_KWARGS.items():
+    for _cap, _sh in _caps.items():
+        _bs = set(buckets(_cap, _lay, shared=True))
+        assert set(_sh) <= _bs, f"SH_CAP_KWARGS {_lay} {_cap}: buckets {set(_sh) - _bs}"
+        for _b, _kw in _sh.items():
+            _bad = set(_kw) - set(SH_ONLY_KWARGS) - {"num_dispatch_cu", "pg_touch"}
+            assert not _bad, f"SH_CAP_KWARGS {_lay} {_cap} {_b}: unknown kwargs {_bad}"
+            check_kwargs(_cap, _b, {**_row(_cap, _b, _lay), **_kw}, _lay, shared=True)
+
+#: a rank's token counts (inclusive ranges) at which it runs the routed-only variant + the framework's dense shared
+#: expert when the call passes one (MegaMoeOp ``shared_dense``): routed + dense faster (chain of 8, both orders, us a
+#: call, fused - dense, warm / cold): EP8 T 1 (V4.1 Flash +0.6 / +4.6, V4 Pro +7.8 / +9.5; T 2 -4..-10); EP4 V4.1
+#: Flash T 1-2 (+2.4..+6.9; T 3 -5.1 / -1.9), V4 Pro T 1 (+9.0 / +6.8) and T 6-8 (T 6 +23.5 / +26.7, T 8 +4.8 / -1.4;
+#: T 5 -7.1 / -11.6, T 11 -4.4 / -6.2)
+SH_DENSE_TOKENS = {
+    LAYOUT_V41F8: ((1, 1),),
+    LAYOUT_V4P8: ((1, 1),),
+    LAYOUT_V41F4: ((1, 2),),
+    LAYOUT_V4P4: ((1, 1), (6, 8)),
+}
+
+
+def fit_shared(kw: dict) -> dict:
+    """A shared variant's kwargs fitted to its runtime's protocol: no ``sh_prod_xcd`` (producers on whole XCDs) where
+    the protocol takes ``prod_ptr``, which the kernel refuses with it."""
+    if kw.get("prod_ptr") and kw.get("sh_prod_xcd"):
+        kw = {k: v for k, v in kw.items() if k != "sh_prod_xcd"}
+    return kw
+
 
 def shared_kwargs(
-    bucket: int, ksplit: int = 1, large_from: int = 0, num_dispatch_cu: int = 0
+    bucket: int,
+    ksplit: int = 1,
+    large_from: int = 0,
+    num_dispatch_cu: int = 0,
+    layout: tuple = LAYOUT,
+    cap: int = 0,
 ) -> dict:
     """A bucket's changes in shared-expert mode: the shared expert's tile and rings by the bucket's rows and the
     GEMM1 K split (shared_expert.shared_tile / shared_ring); the GEMM1 units on the CTAs of the CUs without a
@@ -4574,17 +5371,24 @@ def shared_kwargs(
     EP4 T 16-40 -6..-11; aiter's 2 turns: +19..+32 us where they take two); below 128 rows at most
     SH_DISPATCH_CU producers (``num_dispatch_cu``: the bucket's); reducers that wait for every flag (no tok_done:
     the combine adds the routed sum to the shared rows once this rank's CTAs are past their shared units). The K
-    split (``v41_shared``, 1 or 2) is the call's (SmallPath). ``large_from``: the 64-row tiles' first bucket (0:
-    shared_expert's)."""
+    split (``v41_shared``, 1, 2 or 4) is the call's (SmallPath). ``large_from``: the 64-row tiles' first bucket (0:
+    shared_expert's). ``layout``: its SH_FORMAT quant group (128: ``sh_qgroup``), SH_FREE turns and, with ``cap``,
+    SH_CAP_KWARGS row."""
     from .shared_expert import shared_ring, shared_tile
 
     lf = {"large_from": large_from} if large_from else {}
+    qg = SH_FORMAT.get(tuple(layout), ("1x32", 32))[1]
+    if qg != 32:
+        lf["qgroup"] = qg
     kw = dict(
         v41_shared_tile=tuple(shared_tile(bucket, ksplit, **lf)),
         v41_sh_ring=tuple(shared_ring(bucket, ksplit, **lf)),
-        v41_sh_free=1,
+        v41_sh_free=SH_FREE.get(tuple(layout), 1),
         tok_done=False,
     )
+    if qg != 32:
+        kw["sh_qgroup"] = qg
     if num_dispatch_cu and bucket < SH_DISPATCH_CU_BELOW:
         kw["num_dispatch_cu"] = min(int(num_dispatch_cu), SH_DISPATCH_CU)
+    kw.update(SH_CAP_KWARGS.get(tuple(layout), {}).get(cap, {}).get(bucket, {}))
     return kw

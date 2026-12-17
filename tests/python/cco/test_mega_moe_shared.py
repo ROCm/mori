@@ -19,12 +19,14 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""MegaMoeOp(shared_inter=) on the small path (MiniMax M3): routed + shared expert in one launch, bit for bit
-against the routed-only op plus ATOM's dense shared expert (``mm_atom_ref``), with ``routed.add_(shared)``.
+"""MegaMoeOp(shared_inter=) on the small path (MiniMax M3, DeepSeek V4.1 Flash, V4 Pro): routed + shared expert in
+one launch, bit for bit against the routed-only op plus ATOM's dense shared expert (M3: ``mm_atom_ref``; DeepSeek V4:
+ATOM's Expert on block-scaled weights), with ``routed.add_(shared)``.
 
-Every case runs ``mm_r17_shared.py --part check`` (one torchrun): eager calls at the decode token counts and both
-GEMM1 K splits, per-rank token counts with empty ranks, a late rank, back-to-back graph replays with fresh inputs,
-and the arguments the constructor and a call refuse.
+Every case runs ``mm_r17_shared.py --part check`` (one torchrun): eager calls at the decode token counts and every
+GEMM1 K split, per-rank token counts with empty ranks and mixed splits, a late rank, back-to-back graph replays with
+fresh inputs, back-to-back calls with a late rank, the routed-only fallback with ``shared_dense``, and the arguments
+the constructor and a call refuse.
 """
 
 from __future__ import annotations
@@ -46,8 +48,15 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKER = pathlib.Path(__file__).with_name("mm_r17_shared.py")
 _QUEUE_EXHAUSTED = "anvil.cpp"
 _SETTLE_SECONDS = 20
-#: decode token counts per rank (M3 at c192 / c256), the K-split rows (33-64, 177-192) and the bucket edges
-_TOKENS = "1,4,16,33,64,88,96,128,160,180,192,216,256,512"
+#: the layouts' small-path keys (world, experts a rank, hidden, inter, topk) by net and world
+_LAYOUTS = {
+    ("m3", 8): (8, 16, 6144, 3072, 4),
+    ("m3", 4): (4, 32, 6144, 3072, 4),
+    ("flash", 8): (8, 48, 5120, 2304, 6),
+    ("flash", 4): (4, 96, 5120, 2304, 6),
+    ("v4_pro", 8): (8, 48, 7168, 3072, 6),
+    ("v4_pro", 4): (4, 96, 7168, 3072, 6),
+}
 
 
 def _gpus(world):
@@ -85,14 +94,19 @@ def _spawn(world, *args, last=False):
     return output
 
 
-def _check(world):
+def _check(world, net="m3"):
+    small = pytest.importorskip("mori.ops.mega_moe.small")
+    if _LAYOUTS[(net, world)] not in getattr(small, "LAYOUTS", (small.LAYOUT,)):
+        pytest.skip(f"the small path has no {net} EP{world} layout")
+    if net != "m3":
+        pytest.importorskip("aiter")
     args = (
         "--part",
         "check",
-        "--tokens",
-        _TOKENS,
+        "--net",
+        net,
         "--cases",
-        "eager,uneven,late,graph,reject",
+        "eager,uneven,late,graph,skew,fallback,rule,reject",
     )
     out = _spawn(world, *args)
     if out is None:
@@ -104,7 +118,7 @@ def _check(world):
     bad = [ln for ln in lines if " DIFF " in ln or " BAD " in ln]
     assert not bad and done[-1] == "CHECK_DONE bad_cases=0", "\n".join(bad or lines)
     eager = [ln for ln in lines if ln.startswith("CHECK eager")]
-    assert len(eager) == len(_TOKENS.split(",")), lines
+    assert len(eager) >= 14, lines
     return lines
 
 
@@ -117,7 +131,18 @@ def test_shared_mode_ep8_matches_the_dense_shared_expert():
 @_gpus(4)
 def test_shared_mode_ep4_matches_the_dense_shared_expert():
     """EP4 (32 experts a rank), when the small path supports the layout."""
-    small = pytest.importorskip("mori.ops.mega_moe.small")
-    if (4, 32, 6144, 3072, 4) not in getattr(small, "LAYOUTS", (small.LAYOUT,)):
-        pytest.skip("the small path has no EP4 layout")
     _check(4)
+
+
+@_gpus(8)
+@pytest.mark.parametrize("net", ["flash", "v4_pro"])
+def test_dsv4_shared_mode_ep8_matches_the_dense_shared_expert(net):
+    """DeepSeek V4.1 Flash (32x32 blocks, K splits 1 / 2 / 4) and V4 Pro (128x128 blocks, group-128 quants) at EP8."""
+    _check(8, net)
+
+
+@_gpus(4)
+@pytest.mark.parametrize("net", ["flash", "v4_pro"])
+def test_dsv4_shared_mode_ep4_matches_the_dense_shared_expert(net):
+    """DeepSeek V4.1 Flash and V4 Pro at EP4 (96 experts a rank)."""
+    _check(4, net)

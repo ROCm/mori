@@ -318,6 +318,8 @@ def build_combine(
 
     ``p2p_fallback``: a slot whose ``inv`` is ``INV_P2P`` is read from this rank's
     ``comb_inp[slot]`` (``arg_comb_inp``), where GEMM2 put a row past the end of ``S``.
+    ``quant="none"``: bf16 rows, summed in f32 in slot order ``k = 0 .. topk - 1`` wherever each
+    row lives (``S``, ``R`` or ``comb_inp``), then rounded once to bf16.
     ``opt`` (example 11's ``--combine-opt``; at most ``2 * WAVE`` inv slots per block): load the
     block's inv slots once (lane j holds slot j, read back per token) and reset them after one barrier
     at the end with write-through stores, so no inv line is dirty in L2 and no per-block release is
@@ -338,10 +340,10 @@ def build_combine(
     # 2: the resets after the done stores (off the critical tail), and one group (<= fin_group active
     # blocks) skips the top counter
     ACT = int(act_only)
-    # ``ld_first`` (with ``opt``, fp8 rows): every load of a token is issued before its math
+    # ``ld_first`` (with ``opt``): every load of a token is issued before its math
     LDF = int(bool(ld_first))
-    if LDF and not (opt and quant == "fp8_blockwise_1x32"):
-        raise ValueError("ld_first needs opt and quant fp8_blockwise_1x32")
+    if LDF and not opt:
+        raise ValueError("ld_first needs opt")
     if ACT not in (0, 1, 2):
         raise ValueError(f"act_only must be 0, 1 or 2, got {act_only}")
     if hidden % 8:
@@ -351,9 +353,9 @@ def build_combine(
         raise ValueError(f"unsupported quant={quant!r}")
     if quant_fp8 and hidden % 32:
         raise ValueError(f"fp8_blockwise_1x32 needs hidden % 32 == 0, got {hidden}")
-    if p2p_fallback and not quant_fp8:
+    if not quant_fp8 and layout.row_bytes != 2 * hidden:
         raise ValueError(
-            "the P2P fallback reads aiter's fp8 comb_inp rows: needs fp8_blockwise_1x32"
+            f"bf16 rows need row_bytes {2 * hidden}, got {layout.row_bytes}"
         )
     npes = layout.npes
     units = hidden // 8
@@ -445,9 +447,44 @@ def build_combine(
                 c_rows = ptr_buf_tensor(c_base, fx.Int32, unit_elems=2)
                 c_scales = ptr_buf_tensor(c_base, fx.Int8)
         else:
-            rows = ptr_buf_tensor(s_base, fx.BFloat16, unit_elems=8)
+            # bf16 rows: 16 bytes (8 values) a thread and unit
+            rows = ptr_buf_tensor(s_base, fx.Int32, unit_elems=4)
+            if const_expr(p2p_fallback):
+                c_rows = ptr_buf_tensor(_uniform_i64(arg_comb_inp), fx.Int32, unit_elems=4)
         out = ptr_buf_tensor(arg_out, fx.BFloat16, unit_elems=8)
         v2f32 = T.vec(2, T.f32)
+
+        def b16_load(rows_t, row, u):
+            """Unit ``u`` of bf16 row ``row`` as 4 i32."""
+            return fx.Vector(buf_copy_load(rows_t, row * fx.Int32(units) + u, fx.Int32, unit_elems=4))
+
+        def b16_f32(words, use):
+            """The 8 bf16 values of ``words`` in f32, zeros unless ``use``."""
+            w = fx.Vector.from_elements([use.select(words[i], fx.Int32(0)) for i in range_constexpr(4)], fx.Int32)
+            return w.bitcast(fx.BFloat16).to(fx.Float32)
+
+        def b16_sum(sl, words, tok, u, direct=None):
+            """f32 sum in slot order of a token's rows at unit ``u`` (``words[k]``: its S / R row); with
+            ``direct``, a slot of the P2P fallback reads its row from comb_inp in its place."""
+            acc = fx.Vector.filled(8, 0.0, fx.Float32)
+            for k in range_constexpr(topk):
+                ok = sl[k] >= fx.Int32(0)
+                w = words[k]
+                if const_expr(direct is not None):
+                    d = direct[k]
+                    wc = b16_load(c_rows, d.select(tok * fx.Int32(topk) + fx.Int32(k), fx.Int32(0)), u)
+                    w = fx.Vector.from_elements([d.select(wc[i], w[i]) for i in range_constexpr(4)], fx.Int32)
+                    ok = ok | d
+                acc = acc + b16_f32(w, ok)
+            return acc
+
+        def b16_direct(sl):
+            """(per-slot P2P flags, any of them): block-uniform."""
+            direct = [sl[k] == fx.Int32(INV_P2P) for k in range_constexpr(topk)]
+            any_direct = direct[0]
+            for k in range_constexpr(1, topk):
+                any_direct = any_direct | direct[k]
+            return direct, any_direct
 
         def fp8_row(rows_t, scales_t, row0, u):
             """8 dequantised values of unit ``u`` of the fp8 row at byte ``row0``, and
@@ -534,6 +571,28 @@ def build_combine(
                             buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16,
                                            unit_elems=8)
 
+            def b16_store(tok, u, acc):
+                if const_expr(FULL):
+                    buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16, unit_elems=8)
+                else:
+                    if u < fx.Int32(units):
+                        buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16,
+                                       unit_elems=8)
+
+            def tok_finish_b16(tok, sl, per_chunks):
+                if const_expr(p2p_fallback):
+                    bdir, bany = b16_direct(sl)
+                for chunk in range_constexpr(chunks):
+                    u = fx.Int32(chunk * BLOCK) + tid
+                    us = u if FULL else (u < fx.Int32(units)).select(u, fx.Int32(0))
+                    if const_expr(p2p_fallback):
+                        if bany:
+                            b16_store(tok, u, b16_sum(sl, per_chunks[chunk], tok, us, bdir))
+                        else:
+                            b16_store(tok, u, b16_sum(sl, per_chunks[chunk], tok, us))
+                    else:
+                        b16_store(tok, u, b16_sum(sl, per_chunks[chunk], tok, us))
+
             for tok in range(bid, i32_tokens, i32_nblocks):
                 sl = tok_slots(tok)
                 per_chunks = []
@@ -541,8 +600,17 @@ def build_combine(
                     u = fx.Int32(chunk * BLOCK) + tid
                     if const_expr(not FULL):
                         u = (u < fx.Int32(units)).select(u, fx.Int32(0))
-                    per_chunks.append(tok_loads(sl, u))
-                tok_finish(tok, sl, per_chunks)
+                    if const_expr(quant_fp8):
+                        per_chunks.append(tok_loads(sl, u))
+                    else:
+                        per_chunks.append(
+                            [b16_load(rows, (sl[k] >= fx.Int32(0)).select(sl[k], fx.Int32(0)), u)
+                             for k in range_constexpr(topk)]
+                        )
+                if const_expr(quant_fp8):
+                    tok_finish(tok, sl, per_chunks)
+                else:
+                    tok_finish_b16(tok, sl, per_chunks)
         else:
             for tok in range(bid, i32_tokens, i32_nblocks):
                 slots = []
@@ -556,40 +624,55 @@ def build_combine(
                 else:
                     for k in range_constexpr(topk):
                         slots.append(inv_buf[tok * fx.Int32(topk) + fx.Int32(k)])
+                if const_expr(not quant_fp8 and p2p_fallback):
+                    # own names: the fp8 branch below assigns direct / any_direct inside a dynamic if
+                    bdir, bany = b16_direct(slots)
                 for chunk in range_constexpr(chunks):
                     u = fx.Int32(chunk * BLOCK) + tid
-                    if u < fx.Int32(units):
-                        acc = fx.Vector.filled(8, 0.0, fx.Float32)
-                        for k in range_constexpr(topk):
-                            ok = slots[k] >= fx.Int32(0)
-                            safe = ok.select(slots[k], fx.Int32(0))
-                            keep = ok.select(fx.Float32(1.0), fx.Float32(0.0))
-                            if const_expr(quant_fp8):
+                    if const_expr(not quant_fp8):
+                        if u < fx.Int32(units):
+                            words = [b16_load(rows, (slots[k] >= fx.Int32(0)).select(slots[k], fx.Int32(0)), u)
+                                     for k in range_constexpr(topk)]
+                            if const_expr(p2p_fallback):
+                                if bany:
+                                    acc = b16_sum(slots, words, tok, u, bdir)
+                                    buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16),
+                                                   fx.BFloat16, unit_elems=8)
+                                else:
+                                    acc = b16_sum(slots, words, tok, u)
+                                    buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16),
+                                                   fx.BFloat16, unit_elems=8)
+                            else:
+                                acc = b16_sum(slots, words, tok, u)
+                                buf_copy_store(out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16,
+                                               unit_elems=8)
+                    else:
+                        if u < fx.Int32(units):
+                            acc = fx.Vector.filled(8, 0.0, fx.Float32)
+                            for k in range_constexpr(topk):
+                                ok = slots[k] >= fx.Int32(0)
+                                safe = ok.select(slots[k], fx.Int32(0))
+                                keep = ok.select(fx.Float32(1.0), fx.Float32(0.0))
                                 vals, scale = fp8_row(rows, scales, safe * fx.Int32(row_bytes), u)
                                 acc = acc + vals * (scale * keep)
-                            else:
-                                raw = buf_copy_load(
-                                    rows, safe * fx.Int32(units) + u, fx.BFloat16, unit_elems=8
-                                )
-                                acc = acc + fx.Vector(raw).to(fx.Float32) * keep
-                        if const_expr(p2p_fallback):
-                            # Rare: rows past the end of S, in comb_inp[slot]. The
-                            # slots are the same for the whole block, so this branch is uniform.
-                            direct = [slots[k] == fx.Int32(INV_P2P) for k in range_constexpr(topk)]
-                            any_direct = direct[0]
-                            for k in range_constexpr(1, topk):
-                                any_direct = any_direct | direct[k]
-                            if any_direct:
-                                for k in range_constexpr(topk):
-                                    slot = direct[k].select(
-                                        tok * fx.Int32(topk) + fx.Int32(k), fx.Int32(0)
-                                    )
-                                    pvals, pscale = fp8_row(c_rows, c_scales, slot * fx.Int32(row_bytes), u)
-                                    keep = direct[k].select(fx.Float32(1.0), fx.Float32(0.0))
-                                    acc = acc + pvals * (pscale * keep)
-                        buf_copy_store(
-                            out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16, unit_elems=8
-                        )
+                            if const_expr(p2p_fallback):
+                                # Rare: rows past the end of S, in comb_inp[slot]. The
+                                # slots are the same for the whole block, so this branch is uniform.
+                                direct = [slots[k] == fx.Int32(INV_P2P) for k in range_constexpr(topk)]
+                                any_direct = direct[0]
+                                for k in range_constexpr(1, topk):
+                                    any_direct = any_direct | direct[k]
+                                if any_direct:
+                                    for k in range_constexpr(topk):
+                                        slot = direct[k].select(
+                                            tok * fx.Int32(topk) + fx.Int32(k), fx.Int32(0)
+                                        )
+                                        pvals, pscale = fp8_row(c_rows, c_scales, slot * fx.Int32(row_bytes), u)
+                                        keep = direct[k].select(fx.Float32(1.0), fx.Float32(0.0))
+                                        acc = acc + pvals * (pscale * keep)
+                            buf_copy_store(
+                                out, tok * fx.Int32(units) + u, acc.to(fx.BFloat16), fx.BFloat16, unit_elems=8
+                            )
                 if const_expr(not P6S):
                     # Every thread has the slots in registers; only then may they be reset.
                     fx.barrier()

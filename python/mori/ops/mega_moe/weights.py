@@ -94,25 +94,52 @@ class MegaMoeSharedWeights(NamedTuple):
     them) and row-major E8M0 1x32 scales, all ``uint8``: ``w1`` ``[2 * shared_inter, hidden]`` (rows
     ``[gate | up]``), ``w1_scale`` ``[2 * shared_inter, hidden // 32]``, ``w2`` ``[hidden, shared_inter]``,
     ``w2_scale`` ``[hidden, shared_inter // 32]``. Build it with :func:`preshuffle_shared_weights`, or wrap
-    tensors already in that layout with :meth:`from_preshuffled`."""
+    tensors already in that layout with :meth:`from_preshuffled`. ``scale_block``: the scale grid the weights came
+    with (1: 1x32, 32: 32x32 blocks, 128: 128x128 blocks), checked against the layout's dense format by the op.
+    """
 
     w1: torch.Tensor
     w1_scale: torch.Tensor
     w2: torch.Tensor
     w2_scale: torch.Tensor
+    scale_block: int = 1
 
     @classmethod
     def from_preshuffled(cls, w1, w1_scale, w2, w2_scale) -> "MegaMoeSharedWeights":
         """Wrap weights already in this layout (e.g. a framework's (16, 16)-preshuffled MXFP8 linears), checking
-        the shapes only."""
+        the shapes only (32x32 / 128x128 block scales expanded to 1x32 rows)."""
         return _shared_checked(w1, w1_scale, w2, w2_scale)
 
 
+def _block_scales(s: torch.Tensor, rows: int, cols: int) -> tuple[torch.Tensor, int]:
+    """E8M0 ``s`` of a ``[rows, cols]`` weight as row-major 1x32 scales and its grid: 32x32 / 128x128 blocks
+    repeated over their rows (and 1x32 groups); a 1x32 tensor as it is (grid 1)."""
+    for b in (32, 128):
+        if (
+            s.dim() == 2
+            and rows % b == 0
+            and cols % b == 0
+            and tuple(s.shape) == (rows // b, cols // b)
+        ):
+            return (
+                s.repeat_interleave(b, 0).repeat_interleave(b // 32, 1).contiguous(),
+                b,
+            )
+    return s, 1
+
+
 def _shared_checked(w1, w1_scale, w2, w2_scale) -> MegaMoeSharedWeights:
-    """The four tensors as contiguous ``uint8`` views, shapes checked (see :class:`MegaMoeSharedWeights`)."""
+    """The four tensors as contiguous ``uint8`` views, shapes checked (see :class:`MegaMoeSharedWeights`); block
+    scales expanded to 1x32 rows."""
     t = [x.contiguous().view(torch.uint8) for x in (w1, w1_scale, w2, w2_scale)]
     if any(x.dim() != 2 for x in t):
         raise ValueError("shared expert weights and scales must be 2-D")
+    t[1], b1 = _block_scales(t[1], *t[0].shape)
+    t[3], b2 = _block_scales(t[3], *t[2].shape)
+    if b1 != b2:
+        raise ValueError(
+            f"shared expert: w1_scale and w2_scale have different grids ({b1} / {b2})"
+        )
     n1, hidden = t[0].shape
     inter = n1 // 2
     want = (
@@ -131,7 +158,7 @@ def _shared_checked(w1, w1_scale, w2, w2_scale) -> MegaMoeSharedWeights:
             f"shared expert: w1 [2 * inter, hidden], w1_scale [2 * inter, hidden // 32], w2 [hidden, inter], "
             f"w2_scale [hidden, inter // 32] (inter, hidden multiples of 32), got {[tuple(x.shape) for x in t]}"
         )
-    return MegaMoeSharedWeights(*t)
+    return MegaMoeSharedWeights(*t, scale_block=b1)
 
 
 def preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale) -> MegaMoeSharedWeights:
@@ -140,11 +167,12 @@ def preshuffle_shared_weights(ws1, ws1_scale, ws2, ws2_scale) -> MegaMoeSharedWe
     Inputs, row-major: ``ws1`` ``[2 * shared_inter, hidden]`` E4M3 (``torch.float8_e4m3fn`` or ``uint8``), rows
     ``[gate | up]``; ``ws1_scale`` ``[2 * shared_inter, hidden // 32]`` E8M0 (``torch.float8_e8m0fnu`` or
     ``uint8``), one per 32 values along K; ``ws2`` ``[hidden, shared_inter]`` and ``ws2_scale``
-    ``[hidden, shared_inter // 32]``: the same. About 58 MB a layer at MiniMax M3's shape. Run it once, at load
-    time."""
+    ``[hidden, shared_inter // 32]``: the same. Block scales (DeepSeek V4: 32x32 ``[rows // 32, cols // 32]``,
+    128x128 ``[rows // 128, cols // 128]``) are expanded to those. About 58 MB a layer at MiniMax M3's shape. Run it
+    once, at load time."""
     c = _shared_checked(ws1, ws1_scale, ws2, ws2_scale)
     return MegaMoeSharedWeights(
-        _shuffle_fp8(c.w1), c.w1_scale, _shuffle_fp8(c.w2), c.w2_scale
+        _shuffle_fp8(c.w1), c.w1_scale, _shuffle_fp8(c.w2), c.w2_scale, c.scale_block
     )
 
 
