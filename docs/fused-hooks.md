@@ -14,7 +14,7 @@ on the hooks. The modules are under `mori.ops.<operator>`:
 |---|---|---|
 | gemm_ar / gemm_rs | `kernels_fused` (ptpc, blockscale, mxfp8), `kernels_fused_bf16` | `kernels_triton_fp8` (ptpc, blockscale, mxfp8), `kernels_triton_bf16` |
 | gemm_ag | `kernels_fused` (ptpc, blockscale, mxfp8), `_gemm_a16w16_8wave` (BF16) | `kernels_triton` (ptpc, blockscale, mxfp8, BF16) |
-| gemm_a2a | `kernels_fused` (ptpc, blockscale, mxfp8) | `kernels_triton` (ptpc, blockscale, mxfp8) |
+| gemm_a2a | `kernels_fused` (ptpc, blockscale, mxfp8), `kernels_fused_bf16` and `kernels_fused_bf16_4w` (BF16, 8 and 4 waves) | `kernels_triton` (ptpc, blockscale, mxfp8) |
 | ag_gemm | `kernels` (ptpc) | `kernels_triton` (ptpc) |
 | a2a_gemm | `kernels` (ptpc) | `kernels_triton` (ptpc) |
 

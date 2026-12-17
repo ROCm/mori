@@ -669,17 +669,27 @@ def test_bf16_split_and_fused_land_the_same_bytes(m, n, block_m, block_n):
     (8-byte stores), or two 256-wide ones, the second shifted back over the
     first (a ragged shard); a 512-column one the 256-wide pair. 384 and 640
     rows at block_m=256 end in a partial row tile, whose chunks count and post
-    in 128-row granules."""
+    in 128-row granules. At 256x256 the 4-wave GEMM (kernels_fused_bf16_4w.py)
+    runs each element's MFMAs in the same order, so it lands the same bytes as
+    the 8-wave one, plain and fused."""
     by_mode = {}
-    for mode in ("gemm-only", "split-rccl", "split-sdma", "fused-sdma"):
-        extra = ["--quant", "bf16", "--print-hash"]
+    runs = [
+        (mode, 8) for mode in ("gemm-only", "split-rccl", "split-sdma", "fused-sdma")
+    ]
+    if (block_m, block_n) == (256, 256):
+        runs += [("gemm-only", 4), ("fused-sdma", 4)]
+    for mode, waves in runs:
+        extra = ["--quant", "bf16", "--print-hash", "--waves", str(waves)]
         extra += ["--block-m", str(block_m), "--block-n", str(block_n)]
         if mode == "fused-sdma":
             extra += ["--chunks", "2"]
         rec = _run_bench(8, mode, m, n, 1024, extra)
         assert rec["validated"] and rec["rel_l2"] < 3e-3, rec
-        assert rec["quant"] == "bf16", rec
-        by_mode[mode] = rec["outhash"]
+        assert rec["quant"] == "bf16" and rec["waves"] == waves, rec
+        by_mode[mode if waves == 8 else f"{mode}/4w"] = rec["outhash"]
     assert len(by_mode["split-rccl"]) == 8, by_mode
     assert by_mode["split-sdma"] == by_mode["split-rccl"], by_mode
     assert by_mode["fused-sdma"] == by_mode["split-rccl"], by_mode
+    if (block_m, block_n) == (256, 256):
+        assert by_mode["gemm-only/4w"] == by_mode["gemm-only"], by_mode
+        assert by_mode["fused-sdma/4w"] == by_mode["fused-sdma"], by_mode

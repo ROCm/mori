@@ -556,11 +556,14 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
 
     use_triton = args.gemm_impl == "triton"
     bf16 = args.quant == "bf16"
+    if args.waves != 8 and (not bf16 or use_triton):
+        raise SystemExit("--waves 4 is the FlyDSL bf16 GEMM's")
     if bf16 and not use_triton:
-        # The bf16 GEMM (kernels_fused_bf16.py): the same walk, staging map and
-        # tail as the fp8 one; on gemm-only's unstaged config, the plain GEMM.
-        # Its launch takes no scales.
+        # The bf16 GEMM (kernels_fused_bf16.py, or kernels_fused_bf16_4w.py on
+        # four waves): the same walk, staging map and tail as the fp8 one; on
+        # gemm-only's unstaged config, the plain GEMM. Its launch takes no scales.
         from mori.ops.gemm_a2a.kernels_fused_bf16 import compile_bf16_gemm_a2a
+        from mori.ops.gemm_a2a.kernels_fused_bf16_4w import compile_bf16_gemm_a2a_4w
 
         if args.mode == "gemm-to-window" or args.staging_store != "buffer":
             raise SystemExit(
@@ -568,14 +571,19 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             )
         if stamp_off:
             raise SystemExit("--quant bf16 has no --timeline")
+        if args.waves == 4:
+            compile_bf16, occupancy = compile_bf16_gemm_a2a_4w, {}
+        else:
+            compile_bf16 = compile_bf16_gemm_a2a
+            occupancy = {"waves_per_eu": args.waves_per_eu}
         launch_bf16 = PinnedLaunch(
-            compile_bf16_gemm_a2a(
+            compile_bf16(
                 cfg,
                 rank,
                 K=args.k,
                 BLOCK_M=args.block_m,
                 BLOCK_N=args.block_n,
-                waves_per_eu=args.waves_per_eu,
+                **occupancy,
                 xcd_swizzle=args.xcd_swizzle,
                 rotated=args.rotated,
                 n_stripe=args.n_stripe,
@@ -889,6 +897,7 @@ def _run_case(comm, mem, win, args, P, rank: int, world_size: int, dev_comm=None
             "n": args.n,
             "k": args.k,
             "quant": args.quant,
+            "waves": args.waves,
             "gemm_impl": args.gemm_impl,
             "triton_order": args.triton_order if args.gemm_impl == "triton" else None,
             "gemm_config": P.triton_cfg,
@@ -969,7 +978,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="0: 256, or 128 for --quant bf16 when n/world is not a multiple of 256",
     )
-    p.add_argument("--waves-per-eu", type=int, default=2)
+    p.add_argument(
+        "--waves",
+        type=int,
+        choices=(8, 4),
+        default=8,
+        help="the GEMM's waves per block; 4 is --quant bf16's 4-wave GEMM "
+        "(kernels_fused_bf16_4w.py, 256x256 only: pass --block-m 256), "
+        "GemmA2AOp(waves=4)",
+    )
+    p.add_argument(
+        "--waves-per-eu",
+        type=int,
+        default=2,
+        help="the 8-wave GEMMs' occupancy hint; the 4-wave one runs one wave per SIMD",
+    )
     p.add_argument("--xcd-swizzle", type=int, default=0)
     p.add_argument("--swap-ab", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--permlane", action=argparse.BooleanOptionalAction, default=True)
