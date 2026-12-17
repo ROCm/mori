@@ -115,9 +115,10 @@ class SymmMemManager {
   struct ObjInfo {
     ObjKind kind;
     int extraRefs;  // RegisterSymmMemObj calls on the pointer after the first
+    uint64_t key;   // Names the collective registration, the same on every PE
   };
   std::unordered_map<void*, ObjInfo> objInfos;
-  SymmMemObjPtr AddToPool(void* localPtr, SymmMemObjPtr obj, ObjKind kind);
+  SymmMemObjPtr AddToPool(void* localPtr, SymmMemObjPtr obj, ObjKind kind, uint64_t key);
   void DropPoolObj(void* localPtr);
   void ReleaseSymmMemObj(void* localPtr, SymmMemObjPtr memObjPtr);
 

@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -806,6 +807,8 @@ int ShmemInit(application::BootstrapNetwork* bootNet) {
     }
   }
 
+  static std::atomic<uint64_t> lastSessionId{0};
+  states->sessionId = ++lastSessionId;
   states->status = ShmemStatesStatus::Initialized;
   MORI_SHMEM_INFO("Shmem initialization completed");
   return 0;
@@ -813,6 +816,11 @@ int ShmemInit(application::BootstrapNetwork* bootNet) {
 
 bool ShmemIsInitialized() {
   return ShmemStatesSingleton::GetInstance()->status == ShmemStatesStatus::Initialized;
+}
+
+uint64_t ShmemSessionId() {
+  ShmemStates* states = ShmemStatesSingleton::GetInstance();
+  return states->status == ShmemStatesStatus::Initialized ? states->sessionId : 0;
 }
 
 /* ---------------------------------------------------------------------------------------------- */

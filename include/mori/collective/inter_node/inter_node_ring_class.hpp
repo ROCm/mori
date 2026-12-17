@@ -52,6 +52,7 @@ class InterNodeRingAllgather {
  private:
   int myPe_;
   int npes_;
+  uint64_t session_ = shmem::ShmemSessionId();  // frees only in this session
 
   // Sub-group descriptor: the ring runs over PEs {peBase_ + i*peStride_ :
   // i<ringSize_}, this PE at ringPos_. Flat default = 0/1/npes_/myPe_.
@@ -137,8 +138,9 @@ class InterNodeRingAllgather {
   ~InterNodeRingAllgather() {
     // Python GC may destroy this handle AFTER shmem_finalize(); ShmemFree then
     // hits a finalized state (assert, compiled out in Release -> free on a
-    // reclaimed heap). Skipping is safe: the heap is already gone.
-    if (!shmem::ShmemIsInitialized()) return;
+    // reclaimed heap). Skipping is safe: the heap is already gone. A later session
+    // may have reused the addresses, so it must not free them either.
+    if (!shmem::ShmemSessionLive(session_)) return;
     if (ring_) shmem::ShmemFree(ring_);
     if (flags_) shmem::ShmemFree(flags_);
   }

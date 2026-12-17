@@ -54,6 +54,25 @@ SymmMemManager::SymmMemManager(BootstrapNetwork& bootNet, Context& context)
 
 namespace {
 
+// Registration keys: what a PE contributes when a pointer is registered again. 0: not pooled.
+constexpr uint64_t kKeyConflict = ~uint64_t{0};  // pooled, but smaller than the request
+enum KeyTag : uint64_t { kTagRegistered = 1, kTagStaticHeap, kTagVMM };
+
+uint64_t Mix64(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ull;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+
+// Every PE computes the same key for one registration: its peers' pointers, or its heap offset.
+uint64_t RegKey(KeyTag tag, const uintptr_t* words, int n) {
+  uint64_t h = Mix64(tag);
+  for (int i = 0; i < n; i++) h = Mix64(h ^ words[i]);
+  return (h == 0 || h == kKeyConflict) ? 1 : h;
+}
+
 // Teardown frees warn and clear the error instead of exiting: the caller's next HIP call must not
 // see it.
 void FreeDeviceTolerant(void* ptr, const char* name) {
@@ -95,7 +114,7 @@ void FreeCpuMemObj(SymmMemObj* cpuMemObj) {
   free(cpuMemObj->p2pPeerPtrs);
   free(cpuMemObj->peerRkeys);
   free(cpuMemObj->ipcMemHandles);
-  free(cpuMemObj);
+  delete cpuMemObj;
 }
 
 }  // namespace
@@ -137,7 +156,11 @@ SymmMemObjPtr SymmMemManager::HostMalloc(size_t size, size_t alignment) {
   assert(!status);
   memset(ptr, 0, size);
   SymmMemObjPtr obj = RegisterSymmMemObj(ptr, size);
-  objInfos[ptr] = {ObjKind::HostMalloc, 0};
+  if (!obj.IsValid()) {
+    free(ptr);
+    return obj;
+  }
+  objInfos[ptr].kind = ObjKind::HostMalloc;
   return obj;
 }
 
@@ -161,7 +184,11 @@ SymmMemObjPtr SymmMemManager::Malloc(size_t size) {
   }
   HIP_RUNTIME_CHECK(hipMemset(ptr, 0, size));
   SymmMemObjPtr obj = RegisterSymmMemObj(ptr, size);
-  objInfos[ptr] = {ObjKind::Malloc, 0};
+  if (!obj.IsValid()) {
+    FreeDeviceTolerant(ptr, "rejected allocation");
+    return obj;
+  }
+  objInfos[ptr].kind = ObjKind::Malloc;
   return obj;
 }
 
@@ -170,7 +197,11 @@ SymmMemObjPtr SymmMemManager::ExtMallocWithFlags(size_t size, unsigned int flags
   HIP_RUNTIME_CHECK(hipExtMallocWithFlags(&ptr, size, flags));
   HIP_RUNTIME_CHECK(hipMemset(ptr, 0, size));
   SymmMemObjPtr obj = RegisterSymmMemObj(ptr, size);
-  objInfos[ptr] = {ObjKind::Malloc, 0};
+  if (!obj.IsValid()) {
+    FreeDeviceTolerant(ptr, "rejected allocation");
+    return obj;
+  }
+  objInfos[ptr].kind = ObjKind::Malloc;
   return obj;
 }
 
@@ -188,15 +219,28 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
   int worldSize = bootNet.GetWorldSize();
   int rank = bootNet.GetLocalRank();
 
-  // Already registered on every PE, e.g. a shmem_malloc'd buffer: share the object instead of
-  // mapping it again. Agreed collectively, so the PEs stay in lockstep.
+  // Already registered on every PE as one registration, e.g. a shmem_malloc'd buffer: share the
+  // object instead of mapping it again. The pool holds one peer set per pointer, so any other mix
+  // of pooled PEs is rejected on all of them before anything is acquired.
   if (!heap_begin) {
-    uint8_t known = memObjPool.count(localPtr) ? 1 : 0;
-    std::vector<uint8_t> allKnown(worldSize);
-    bootNet.Allgather(&known, allKnown.data(), sizeof(uint8_t));
-    if (std::all_of(allKnown.begin(), allKnown.end(), [](uint8_t k) { return k != 0; })) {
-      objInfos[localPtr].extraRefs++;
+    uint64_t key = 0;
+    auto info = objInfos.find(localPtr);
+    if (info != objInfos.end()) {
+      key = memObjPool.at(localPtr).cpu->size >= size ? info->second.key : kKeyConflict;
+    }
+    std::vector<uint64_t> keys(worldSize);
+    bootNet.Allgather(&key, keys.data(), sizeof(uint64_t));
+    bool same = std::all_of(keys.begin(), keys.end(), [&](uint64_t k) { return k == keys[0]; });
+    if (same && keys[0] != 0 && keys[0] != kKeyConflict) {
+      info->second.extraRefs++;
       return memObjPool.at(localPtr);
+    }
+    if (!same || keys[0] != 0) {
+      MORI_APP_ERROR(
+          "RegisterSymmMemObj {:p} ({} bytes): the PEs' pointers are pooled with different peers "
+          "or a smaller size; deregister them first",
+          localPtr, size);
+      return SymmMemObjPtr{};
     }
   }
 
@@ -208,7 +252,8 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
   // Exchange pointers (RDMA virtual addresses)
   cpuMemObj->peerPtrs = static_cast<uintptr_t*>(calloc(worldSize, sizeof(uintptr_t)));
   bootNet.Allgather(&localPtr, cpuMemObj->peerPtrs, sizeof(uintptr_t));
-  // cpuMemObj->peerPtrs[rank] = reinterpret_cast<uintptr_t>(cpuMemObj->localPtr);
+  // Before P2P peers' entries become local mappings.
+  uint64_t key = RegKey(kTagRegistered, cpuMemObj->peerPtrs, worldSize);
 
   // P2P context: exchange ipc mem handles and open them for all same-node peers
   // p2pPeerPtrs layout:
@@ -447,18 +492,13 @@ SymmMemObjPtr SymmMemManager::RegisterSymmMemObj(void* localPtr, size_t size, bo
   }
   SymmMemObjPtr result{cpuMemObj, gpuMemObj};
   if (heap_begin) return result;
-  auto known = memObjPool.find(localPtr);
-  if (known != memObjPool.end()) {
-    // Registered here but not on every PE: the existing object and its kind stay.
-    objInfos[localPtr].extraRefs++;
-    return known->second;
-  }
-  return AddToPool(localPtr, result, ObjKind::Registered);
+  return AddToPool(localPtr, result, ObjKind::Registered, key);
 }
 
-SymmMemObjPtr SymmMemManager::AddToPool(void* localPtr, SymmMemObjPtr obj, ObjKind kind) {
+SymmMemObjPtr SymmMemManager::AddToPool(void* localPtr, SymmMemObjPtr obj, ObjKind kind,
+                                        uint64_t key) {
   memObjPool[localPtr] = obj;
-  objInfos[localPtr] = {kind, 0};
+  objInfos[localPtr] = {kind, 0, key};
   return obj;
 }
 
@@ -606,7 +646,8 @@ SymmMemObjPtr SymmMemManager::RegisterStaticHeapSubRegion(void* localPtr, size_t
     }
   }
 
-  return AddToPool(localPtr, SymmMemObjPtr{cpuMemObj, gpuMemObj}, ObjKind::StaticHeapSubRegion);
+  return AddToPool(localPtr, SymmMemObjPtr{cpuMemObj, gpuMemObj}, ObjKind::StaticHeapSubRegion,
+                   RegKey(kTagStaticHeap, &offset, 1));
 }
 
 void SymmMemManager::DeregisterStaticHeapSubRegion(void* localPtr) {
@@ -1041,7 +1082,7 @@ void SymmMemManager::FinalizeVMMHeap() {
       free(vmmHeapObj.cpu->vmmRkeyInfo);
       free(vmmHeapObj.cpu->vmmLkeyInfo);
       free(vmmHeapObj.cpu->ipcMemHandles);
-      free(vmmHeapObj.cpu);
+      delete vmmHeapObj.cpu;
       vmmHeapObj.cpu = nullptr;
     }
 
@@ -1916,7 +1957,8 @@ SymmMemObjPtr SymmMemManager::VMMRegisterSymmMemObj(void* localPtr, size_t size,
   gpuMemObj->peerRkeys = nullptr;  // Not used for VMM allocations
 
   MORI_APP_TRACE("VMMRegister: rank={} done addr={:p} size={}", rank, localPtr, size);
-  return AddToPool(localPtr, SymmMemObjPtr{cpuMemObj, gpuMemObj}, ObjKind::VMM);
+  return AddToPool(localPtr, SymmMemObjPtr{cpuMemObj, gpuMemObj}, ObjKind::VMM,
+                   RegKey(kTagVMM, &localOffset, 1));
 }
 
 }  // namespace application
